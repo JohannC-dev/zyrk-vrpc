@@ -3,15 +3,15 @@
 //! Authentification par jeton partagé `Authorization: Bearer <INTERNAL_TOKEN>`
 //! (comparaison en temps constant). Écoute locale par défaut. Aucune donnée
 //! de compte ni de clé client n'est connue ici.
-use super::db::{SCHEMA_VERSION, now_ms, open_read};
 use super::query::{self, ApiError, Params};
+use super::{journal::Stream, query::now_ms};
+use crate::thp2::Store;
 use anyhow::Result;
-use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -19,14 +19,14 @@ use std::{
 };
 use tiny_http::{Header, Method, Request, Response, Server};
 
-pub const CONTRACT_VERSION: u32 = 1;
-/// Versions de contrat servies simultanément (courante et précédente).
-pub const CONTRACT_COMPATIBLE: &[u32] = &[1];
+pub const CONTRACT_VERSION: u32 = 2;
+/// Contract 1 required canonical RPC proofs and is intentionally not advertised.
+pub const CONTRACT_COMPATIBLE: &[u32] = &[2];
 pub const FUNCTIONS_QUERY_STEPS: u64 = 5_000_000;
 
 /// Bound work performed on behalf of hosted code, including scans returning few rows.
 pub fn route_with_budget(
-    db: &rusqlite::Connection,
+    store: &mut Store,
     cfg: &HttpConfig,
     draining: bool,
     path: &str,
@@ -38,7 +38,7 @@ pub fn route_with_budget(
     let counter = steps.clone();
     let stopped = interrupted.clone();
     let start = Instant::now();
-    db.progress_handler(
+    store.db.progress_handler(
         1000,
         Some(move || {
             let count = counter.fetch_add(1000, Ordering::Relaxed) + 1000;
@@ -49,8 +49,8 @@ pub fn route_with_budget(
             exceeded
         }),
     );
-    let result = route(db, cfg, draining, path, p);
-    db.progress_handler(0, None::<fn() -> bool>);
+    let result = route(store, cfg, draining, path, p);
+    store.db.progress_handler(0, None::<fn() -> bool>);
     let (status, mut body) = if interrupted.load(Ordering::Relaxed) {
         (
             429,
@@ -69,11 +69,11 @@ pub fn route_with_budget(
 }
 
 pub struct HttpConfig {
-    pub db_path: PathBuf,
+    pub thp2_path: PathBuf,
+    pub stream: Arc<Mutex<Stream>>,
     pub token: String,
     pub threads: usize,
     pub heartbeat_max_ms: i64,
-    pub signal_max_lag_ms: i64,
 }
 
 fn eq_ct(a: &[u8], b: &[u8]) -> bool {
@@ -131,7 +131,7 @@ fn respond(req: Request, status: u16, body: &Value) {
 
 /// Route une requête ; renvoie (statut, corps).
 pub fn route(
-    db: &rusqlite::Connection,
+    store: &mut Store,
     cfg: &HttpConfig,
     draining: bool,
     path: &str,
@@ -140,17 +140,21 @@ pub fn route(
     let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
     let r: Result<Value> = match seg.as_slice() {
         ["health", "live"] => Ok(json!({"status": "alive"})),
-        ["health", "ready"] => return readiness(db, cfg, draining),
+        ["health", "ready"] => return readiness(cfg, draining),
         ["internal", "v1", "contract"] => Ok(
             json!({"contract": CONTRACT_VERSION, "compatible": CONTRACT_COMPATIBLE,
-            "schema": SCHEMA_VERSION}),
+            "storage": "THP2", "order": "provider_hour_line_operation"}),
         ),
-        ["internal", "v1", "tokens", mint, "operations"] => query::token_operations(db, mint, p),
-        ["internal", "v1", "tokens", mint, "totals"] => query::token_totals(db, mint, p),
-        ["internal", "v1", "wallets", w, "buys"] => query::wallet_buys(db, w, p),
-        ["internal", "v1", "wallets", w, "operations"] => query::wallet_operations(db, w, p),
-        ["internal", "v1", "volume", "search"] => query::volume_search(db, p),
+        ["internal", "v1", "tokens", mint, "operations"] => query::token_operations(store, mint, p),
+        ["internal", "v1", "tokens", mint, "totals"] => query::token_totals(store, mint, p),
+        ["internal", "v1", "wallets", w, "buys"] => query::wallet_buys(store, w, p),
+        ["internal", "v1", "wallets", w, "operations"] => query::wallet_operations(store, w, p),
+        ["internal", "v1", "volume", "search"] => query::volume_search(store, p),
         ["internal", "v1", "events"] => {
+            let (status, body) = readiness(cfg, draining);
+            if status != 200 {
+                return (503, json!({"error":"publisher_unavailable", "detail":body}));
+            }
             let parse = |key: &str, default: i64| -> Result<i64> {
                 p.get(key)
                     .map(|v| {
@@ -165,7 +169,11 @@ pub fn route(
                     if after < 0 || !(1..=5000).contains(&lim) {
                         return Err(query::api_err(400, "invalid_parameter", json!({})));
                     }
-                    query::events(db, after, lim, cfg.signal_max_lag_ms)
+                    Ok(cfg
+                        .stream
+                        .lock()
+                        .unwrap()
+                        .events(after, lim as usize, now_ms()))
                 })
             })
         }
@@ -190,50 +198,24 @@ pub fn route(
     }
 }
 
-fn readiness(db: &rusqlite::Connection, cfg: &HttpConfig, draining: bool) -> (u16, Value) {
-    let read = || -> Result<_> {
-        let meta = |key: &str| -> Result<Option<String>> {
-            Ok(db
-                .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
-                .optional()?)
-        };
-        let number = |key| -> Result<Option<i64>> {
-            meta(key)?
-                .map(|v| v.parse().map_err(Into::into))
-                .transpose()
-        };
-        Ok((
-            number("writer_heartbeat_ms")?,
-            number("verifier_last_ok_ms")?,
-            meta("verifier_error")?,
-            meta("writer_error")?,
-            db.query_row(
-                "SELECT COUNT(*) FROM operations WHERE finality=0",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?,
-        ))
-    };
-    let (hb, ver_ok, ver_err, writer_error, pending) = match read() {
-        Ok(values) => values,
-        Err(e) => {
-            eprintln!("readiness storage error: {e:#}");
-            return (503, json!({"ready": false, "error": "storage_unavailable"}));
-        }
-    };
+fn readiness(cfg: &HttpConfig, draining: bool) -> (u16, Value) {
+    let stream = cfg.stream.lock().unwrap();
+    let rx = std::fs::read_to_string(cfg.thp2_path.join("live/last_rx"))
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok());
     let now = now_ms();
-    let writer_ok = hb.is_some_and(|h| now - h <= cfg.heartbeat_max_ms);
-    let ready = writer_ok && !draining && !writer_error.is_some_and(|s| !s.is_empty());
-    let body = json!({
-        "ready": ready, "draining": draining, "writerHeartbeatMs": hb, "writerFresh": writer_ok,
-        "verifier": {"lastOkMs": ver_ok, "error": ver_err.is_some_and(|s| !s.is_empty()),
-                     "publishing": ver_ok.is_some_and(|t| now - t <= cfg.heartbeat_max_ms * 4)},
-        "pendingFinality": pending, "contract": CONTRACT_VERSION,
-    });
-    (if ready { 200 } else { 503 }, body)
+    let fresh = rx.is_some_and(|t| t <= now && now - t <= cfg.heartbeat_max_ms);
+    let publisher = now - stream.heartbeat <= cfg.heartbeat_max_ms && stream.error.is_none();
+    let ready = fresh && publisher && !draining;
+    (
+        if ready { 200 } else { 503 },
+        json!({"ready":ready,"draining":draining,"collectorReceivedMs":rx,
+        "collectorFresh":fresh,"publisherFresh":publisher,"publisherError":stream.error,
+        "streamLosses":stream.losses,"contract":CONTRACT_VERSION}),
+    )
 }
 
-/// Sert jusqu'à `stop`. Chaque fil a sa propre connexion lecture seule (WAL).
+/// Each request opens a fresh read-only THP2 snapshot, including repaired hours.
 pub fn serve(
     addr: &str,
     cfg: HttpConfig,
@@ -251,7 +233,6 @@ pub fn serve(
         let (server, cfg, stop, draining) =
             (server.clone(), cfg.clone(), stop.clone(), draining.clone());
         hs.push(thread::spawn(move || {
-            let mut db = None;
             while !stop.load(Ordering::Relaxed) {
                 let req = match server.recv_timeout(Duration::from_millis(500)) {
                     Ok(Some(r)) => r,
@@ -281,15 +262,21 @@ pub fn serve(
                     respond(req, 405, &json!({"error": "method_not_allowed"}));
                     continue;
                 }
-                if db.is_none() {
-                    db = open_read(&cfg.db_path).ok();
+                if path == "/health/live" {
+                    respond(req, 200, &json!({"status":"alive"}));
+                    continue;
                 }
+                let mut store = if path == "/internal/v1/events" || path.starts_with("/health/") {
+                    Store::open(&cfg.thp2_path)
+                } else {
+                    Store::snapshot(&cfg.thp2_path)
+                };
                 let functions_query = req
                     .headers()
                     .iter()
                     .any(|h| h.field.equiv("X-Functions-Query") && h.value.as_str() == "1");
-                let (status, mut body) = match &db {
-                    Some(c) if functions_query => route_with_budget(
+                let (status, mut body) = match &mut store {
+                    Ok(c) if functions_query => route_with_budget(
                         c,
                         &cfg,
                         draining.load(Ordering::Relaxed),
@@ -297,18 +284,15 @@ pub fn serve(
                         &parse_query(q),
                         FUNCTIONS_QUERY_STEPS,
                     ),
-                    Some(c) => route(
+                    Ok(c) => route(
                         c,
                         &cfg,
                         draining.load(Ordering::Relaxed),
                         path,
                         &parse_query(q),
                     ),
-                    None => (503, json!({"error": "storage_unavailable"})),
+                    Err(_) => (503, json!({"error": "storage_unavailable"})),
                 };
-                if status == 503 {
-                    db = None; // réouverture au prochain appel
-                }
                 if let Some(o) = body.as_object_mut() {
                     o.insert(
                         "serverMs".into(),

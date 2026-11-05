@@ -7,3 +7,5 @@ pub mod pumpapi;
 pub mod rpc;
 pub mod serve;
 pub mod store;
+
+pub mod thp2;

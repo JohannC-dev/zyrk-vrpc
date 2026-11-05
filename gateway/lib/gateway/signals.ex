@@ -9,7 +9,7 @@ defmodule Gateway.Signals do
   * Global : uniquement les franchissements futurs (`prev < seuil <= cum`)
     d'opérations live (`signalEligible`), pas de rattrapage des tokens déjà
     au-dessus, une fois par mint et par abonnement.
-  * Cumul incomplet (création non couverte, trou, rejet de finalité) :
+  * Cumul incomplet (création non couverte, trou, rétention ou redémarrage Rust) :
     aucun signal ; l'abonnement ciblé reste « en attente ».
   * Abonnements liés à la connexion, aucun replay.
   """

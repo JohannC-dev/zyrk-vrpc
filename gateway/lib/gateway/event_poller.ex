@@ -40,10 +40,19 @@ defmodule Gateway.EventPoller do
 
   def handle_info(:poll, s) do
     case Gateway.Rust.get("/internal/v1/events", %{after_seq: s.after, limit: 1000}) do
-      # Base restaurée depuis une sauvegarde : la tête recule, on se recale sans replay.
+      # Volatile THP2 publication: a restart or an exhausted ring requires resync.
+      {:ok, 200, %{"gap" => true, "headSeq" => head}}
+      when is_integer(head) and head >= 0 ->
+        down(:publication_gap)
+        poll_soon(%{s | after: head, failures: 0}, 0)
+
+      # The clock can move backwards across a Rust restart.
       {:ok, 200, %{"items" => [], "headSeq" => head}}
       when is_integer(head) and head >= 0 and head < s.after ->
-        Logger.warning("rust publish head moved back (#{s.after} -> #{head}); restored data?")
+        Logger.warning(
+          "rust publish head moved back (#{s.after} -> #{head}); publisher restarted?"
+        )
+
         poll_soon(%{s | after: head}, 0)
 
       {:ok, 200, %{"items" => items}} when is_list(items) ->

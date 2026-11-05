@@ -1,21 +1,29 @@
 # API publique (Phoenix)
 
 Base : `https://<PHX_HOST>`. Authentification : `Authorization: Bearer thk_…` (ou
-`x-api-key`). Erreurs JSON `{"error": code}`. `429` et `503` portent `Retry-After`.
+`x-api-key`). Erreurs JSON `{"error": code}`. `429` et `503` portent `Retry-After` côté gateway.
 
-Toutes les opérations exposées sont **finalisées** (rapprochées d'un bloc finalisé).
-Chaque réponse de liste contient `coverage` : `complete=false` signifie que des
-opérations peuvent manquer dans la fenêtre (trou de collecte, opération en attente
-ou rejetée, fenêtre avant la rétention). Sans `allow_partial=true`, une fenêtre
-incomplète répond `409 partial_coverage` avec le détail.
+Les données proviennent de THP2 et de PumpAPI. L'API ne vérifie plus chaque
+opération par RPC et ne promet plus un ordre canonique de chaîne. Les archives
+PumpAPI sont retenues comme source après leur publication ; les événements
+WebSocket live peuvent précéder cette publication. `history2 compare-archive`
+reste le contrôle a posteriori.
+
+Les requêtes historiques lisent les **heures scellées**. Chaque liste contient
+`coverage` : `complete=false` indique un trou de collecte, une heure absente,
+une normalisation incomplète rencontrée, une fenêtre antérieure à la rétention
+ou une fin au-delà de `sealedUntilMs`. Sans `allow_partial=true`, elle répond
+`409 partial_coverage`. Les événements live deviennent consultables en
+historique après scellement, jusqu'à environ une heure et quelques minutes
+plus tard. Ils sont diffusés entre-temps sur le WebSocket.
 
 ## Historique d'un token
 
 `GET /v1/tokens/{mint}/operations?since_ms&until_ms&limit&cursor&allow_partial`
 
-* Ordre canonique stable (`order.ord`) ; `limit` ≤ 1000 (défaut 100).
-* `until_ms` par défaut : juste avant la plus ancienne opération en attente.
-* Fenêtre ≤ 31 jours. Pages successives via `nextCursor` (absent en fin).
+* Ordre fournisseur (`order.ord = heure:ligne:indexBreakdown`, composantes numériques) ; `limit` ≤ 1000, défaut 100.
+* `until_ms` par défaut : fin de la dernière heure scellée ; `since_ms` : sept jours avant.
+* Fenêtre ≤ 31 jours. Pages successives via `nextCursor`, `null` en fin. Après réparation ou rétention de l’heure du curseur : `409 cursor_expired`, recommencer la pagination. Les anciens curseurs canoniques sont refusés.
 
 ## Achats d'un wallet
 
@@ -28,31 +36,47 @@ le wallet est `trader`, sans déduplication par token.
 
 * `since`, `until` : secondes Unix **alignées sur la minute**, `[since, until)`, ≤ 31 jours.
 * Volume = achats + ventes, chaque opération une fois, tous pools du mint agrégés.
-* Devise : quote native, SOL par défaut ; `quote=<mint>` pour une autre ;
-  `currency=USD` : valorisation au moment du trade **seulement** si le fournisseur
-  donne `quotePriceUsd` (non validé) ; les opérations non valorisées sont comptées.
+* Devise : quote native, SOL par défaut ; `quote=<mint>` pour une autre.
+  `currency=USD` répond `400 usd_volume_unavailable` : les bougies THP2 ne
+  conservent pas les valorisations USD. Les valorisations des opérations
+  individuelles restent disponibles quand la source contient `quotePriceUsd`.
+* Les montants textuels sont exacts. `volumeRaw` utilise `scale=9` pour SOL,
+  `6` pour USDC, `18` pour une devise inconnue. La pagination volume doit être
+  recommencée si l'heure source a été réparée entre deux pages.
 * `min`, `max` : décimaux dans l'unité choisie. Tri volume décroissant puis mint.
 * Champs : `volume`, `buyVolume`, `sellVolume`, `buys`, `sells`.
 
 ## Cumul depuis création
 
-`GET /v1/tokens/{mint}/totals?quote` — `cumulativeRaw`, `sinceCreation.complete`.
+`GET /v1/tokens/{mint}/totals?quote` renvoie `cumulativeRaw`,
+`sinceCreation.complete`, `asOfMs` et `scope: retained_sealed_hours`.
+La somme couvre seulement les bougies retenues. Elle vaut un cumul depuis
+création uniquement si la création est encore observable et la couverture
+complète. La garantie est retirée après purge de cette création. Pour une
+devise autre que SOL/USDC, l'échelle est 18 et le cumul n'est pas déclaré
+complet pour les signaux.
 
 ## Opération
 
 ```json
-{"id":"…32 hex…","mint":"…","pool":"…","protocol":"pumpfun|pumpswap","trader":"…","signature":"…",
+{"id":"…32 hex…","mint":"…","pool":"…","protocol":"pumpfun|pumpswap","trader":"…","signature":null,
  "side":"buy|sell","token":{"raw":"…","amount":"…","decimals":6},
  "quote":{"mint":"So111…","raw":"…","amount":"…","decimals":9},
  "time":{"ms":…,"precision":"provider_timestamp_ms","receivedMs":…},
- "order":{"slot":…,"txIndex":…,"eventIndex":…,"ord":"…","basis":"canonical_decoder_finalized_block"},
+ "order":{"slot":…,"ord":"heure:ligne:op","basis":"provider_hour_line_operation"},
  "provenance":{"source":"pumpapi","collection":"live|catchup","providerOpIndex":0,"providerOpsInRow":2},
- "finality":{"status":"finalized","method":"matched_canonical_operation"},
+ "finality":{"status":"provider_reported","method":"provider_archive_policy","independentlyVerified":false},
  "prices":{"priceSol":{"value":"…","kind":"provider_reported_unvalidated"}|null, "...":"…"},
  "usdValue":{"amount":"…","method":"quoteAmount*quotePriceUsd","validated":false}|null}
 ```
 
 Les prix fournisseur ne sont pas des prix d'exécution. Aucune simulation n'est fournie.
+
+`signature` devient `null` lorsque THP2 supprime le sidecar, normalement deux
+heures après la fin de l'heure. `id` ne dépend pas de la signature mais peut
+changer si une heure live est remplacée par une archive. Les champs `txIndex`
+et `eventIndex` sont retirés. Dans l'historique, `publishSeq` et
+`cumulativeQuoteRawAfter` sont `null`.
 
 ## WebSocket
 
@@ -67,6 +91,11 @@ clients officiels `phoenix` JS ou équivalents).
   `pending_incomplete` (cumul depuis création non garanti : aucun signal).
   Événement `signal` : `{subscription, mint, thresholdRaw, cumulativeRaw, basis}`.
   Global : futurs franchissements uniquement, jamais sur collecte de rattrapage.
+  Les franchissements live sont garantis seulement pour les créations
+  observées sans interruption par le processus Rust courant. Après redémarrage,
+  trou ou dépassement de capacité des cumuls, les tokens concernés restent
+  incomplets. Les cumuls ne sont pas persistés. Une valeur inconnue vaut `null`,
+  jamais zéro prétendu complet.
 * `status` : `{upstream: available|unavailable}`.
 
 ### Heartbeat (obligatoire côté client)
@@ -86,7 +115,8 @@ réponse après deux heartbeats, considérer la connexion morte et reconnecter.
 
 Les abonnements vivent avec la connexion. À la déconnexion (déploiement, réseau,
 révocation), reconnecter avec backoff exponentiel plafonné (ex. 1 s, 2 s, 4 s … 30 s,
-avec gigue), puis **recréer chaque abonnement**. Aucun replay : les trades et
+avec gigue), puis **recréer chaque abonnement**. Le tampon interne est limité à 10 000 événements et 32 Mio ; une perte ou un
+redémarrage impose une resynchronisation signalée par `status`. Aucun replay : les trades et
 signaux émis pendant la coupure ne sont pas renvoyés ; récupérer l'historique
 manquant via `/v1/tokens/{mint}/operations` si nécessaire. Un signal ciblé déjà
 atteint est renvoyé immédiatement au réabonnement (`fired`).

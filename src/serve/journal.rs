@@ -1,122 +1,332 @@
-//! Lecture incrémentale des journaux live THP2 (`live/*.jsonl.zst` et
-//! `live/sealed/*.jsonl.zst`) : trames zstd concaténées, une trame par flush.
-//! La position durable est l'octet suivant la dernière trame complète, par nom
-//! d'heure ; elle est enregistrée dans la même transaction que les lignes.
-use super::{db::Writer, ops::Origin};
-use anyhow::{Context, Result};
-use serde_json::Value;
+//! Bounded, volatile publication from the collector's existing live journals.
+//! Startup and rewritten journals start at EOF. No replay or durable operation copy.
+use super::{
+    ops,
+    query::{self, HOUR},
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
 use std::{
+    collections::{HashMap, VecDeque},
     fs::{self, File},
     io::{Read, Seek, SeekFrom},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
+const MAX_EVENTS: usize = 10_000;
+const MAX_EVENT_BYTES: usize = 32 << 20;
+const MAX_TOTALS: usize = 100_000;
+const MAX_FRAME: usize = 8 << 20;
+const MAX_RAW: u64 = 64 << 20;
+
 pub fn journal_files(thp2: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let mut v = Vec::new();
-    for d in [thp2.join("live").join("sealed"), thp2.join("live")] {
-        let rd = match fs::read_dir(&d) {
-            Ok(rd) => rd,
+    let mut files = Vec::new();
+    for dir in [thp2.join("live/sealed"), thp2.join("live")] {
+        let rd = match fs::read_dir(&dir) {
+            Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("reading {}", d.display())),
+            Err(e) => return Err(e.into()),
         };
-        for e in rd {
-            let p = e?.path();
-            let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if let Some(h) = n.strip_suffix(".jsonl.zst") {
-                v.push((h.to_owned(), p));
+        for entry in rd {
+            let path = entry?.path();
+            if let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".jsonl.zst"))
+            {
+                files.push((name.to_owned(), path));
             }
         }
     }
-    // Prefer the sealed copy when both names exist.
-    v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
-    v.dedup_by(|a, b| a.0 == b.0);
-    Ok(v)
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    files.dedup_by(|a, b| a.0 == b.0);
+    Ok(files)
 }
-
-/// Ingère les trames complètes nouvelles. Retourne le nombre de lignes lues.
-pub fn tail_once(w: &mut Writer, thp2: &Path, max_bytes: usize) -> Result<u64> {
-    let mut total = 0;
-    for (hour, path) in journal_files(thp2)? {
-        let mut f = match File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
-        };
-        let meta = f.metadata()?;
-        // L'inode distingue un journal réécrit après crash (tmp+rename) : il
-        // est alors relu depuis le début, sans doublon (identités stables).
-        let key = format!("journal:{hour}:{}", meta.ino());
-        let pos = w.source_position(&key)?.unwrap_or(0) as u64;
-        let len = meta.len();
-        if len <= pos {
-            continue;
-        }
-        f.seek(SeekFrom::Start(pos))?;
-        let mut buf = Vec::new();
-        f.take(max_bytes as u64).read_to_end(&mut buf)?;
-        let mut off = 0usize;
-        let mut rows: Vec<Value> = Vec::new();
+fn complete_prefix(path: &Path) -> Result<u64> {
+    let mut file = File::open(path)?;
+    let mut buf = Vec::new();
+    let mut position = 0;
+    loop {
+        let room = MAX_FRAME - buf.len();
+        ensure!(room > 0, "journal frame exceeds read budget");
+        let before = buf.len();
+        (&mut file).take(room as u64).read_to_end(&mut buf)?;
+        let eof = buf.len() - before < room;
+        let mut off = 0;
         while off < buf.len() {
             let Ok(n) = zstd::zstd_safe::find_frame_compressed_size(&buf[off..]) else {
                 break;
             };
             if n == 0 || off + n > buf.len() {
-                break; // trame incomplète : en cours d'écriture
-            }
-            let raw = zstd::stream::decode_all(&buf[off..off + n]).context("journal frame")?;
-            for l in raw.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-                match serde_json::from_slice(l) {
-                    Ok(row) => rows.push(row),
-                    Err(e) => {
-                        eprintln!("malformed journal line in {}: {e}", path.display());
-                        w.record_gap(
-                            0,
-                            super::db::now_ms().saturating_add(1),
-                            "malformed journal line",
-                            &format!("journal:{hour}"),
-                        )?;
-                    }
-                }
+                break;
             }
             off += n;
         }
-        if off == 0 {
-            continue;
+        position += off as u64;
+        buf.drain(..off);
+        if eof {
+            return Ok(position);
         }
-        total += rows.len() as u64;
-        w.ingest_rows(
-            rows.iter(),
-            Origin::Live,
-            Some((&key, (pos + off as u64) as i64)),
-        )?;
     }
-    Ok(total)
 }
-
-/// Importe les trous déclarés par le collecteur THP2 (table `gaps`).
-pub fn import_gaps(w: &mut Writer, thp2: &Path) -> Result<u64> {
-    let p = thp2.join("index.sqlite");
-    if !p.exists() {
-        return Ok(0);
+#[derive(Default)]
+struct Total {
+    amount: i128,
+    complete: bool,
+    created: i64,
+}
+pub struct Stream {
+    head: i64,
+    items: VecDeque<(Value, usize, i64)>,
+    bytes: usize,
+    positions: HashMap<String, (u64, u64)>,
+    totals: HashMap<(String, String), Total>,
+    started: i64,
+    pub heartbeat: i64,
+    pub error: Option<String>,
+    pub losses: u64,
+}
+impl Default for Stream {
+    fn default() -> Self {
+        Self::new(query::now_ms())
     }
-    let db = rusqlite::Connection::open_with_flags(&p, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let has: bool = db
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name='gaps'",
-            [],
-            |r| r.get::<_, i64>(0),
-        )
-        .map(|n| n > 0)?;
-    if !has {
-        return Ok(0);
+}
+impl Stream {
+    pub fn new(now: i64) -> Self {
+        Self {
+            head: now * 1000,
+            items: VecDeque::new(),
+            bytes: 0,
+            positions: HashMap::new(),
+            totals: HashMap::new(),
+            started: now,
+            heartbeat: 0,
+            error: None,
+            losses: 0,
+        }
     }
-    let gaps: Vec<(i64, i64, String)> = db
-        .prepare("SELECT from_ms,to_ms,reason FROM gaps")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<_, _>>()?;
-    for (a, b, r) in &gaps {
-        w.record_gap(*a, *b, r, "thp2-live")?;
+    pub fn initialize(&mut self, dir: &Path) -> Result<()> {
+        for (name, path) in journal_files(dir)? {
+            let m = fs::metadata(&path)?;
+            let position = if path.parent().is_some_and(|p| p.ends_with("sealed")) {
+                m.len()
+            } else {
+                complete_prefix(&path)?
+            };
+            self.positions.insert(name, (m.ino(), position));
+        }
+        self.heartbeat = query::now_ms();
+        Ok(())
     }
-    Ok(gaps.len() as u64)
+    fn invalidate(&mut self) {
+        for total in self.totals.values_mut() {
+            total.complete = false;
+        }
+        self.losses += 1;
+    }
+    pub fn publish_row(&mut self, row: &Value, hour: i64, now: i64, max_lag: i64) -> Result<()> {
+        let Some(line) = row["_liveLine"].as_u64() else {
+            return Ok(());
+        };
+        let Some(rx) = row["_receivedMs"].as_i64() else {
+            return Ok(());
+        };
+        let Some(ts) = row["timestamp"].as_i64() else {
+            self.invalidate();
+            return Ok(());
+        };
+        // Rows already on disk at startup, including catch-up/repair, never fire live signals.
+        if rx < self.started {
+            return Ok(());
+        }
+        let mint = row["mint"].as_str().unwrap_or("");
+        let quote = row["quoteMint"].as_str().unwrap_or("");
+        let key = (mint.to_owned(), quote.to_owned());
+        if row["action"] == "create" && !mint.is_empty() && !quote.is_empty() {
+            if self.totals.len() >= MAX_TOTALS {
+                self.totals.clear();
+                self.losses += 1;
+            }
+            self.totals.entry(key.clone()).or_insert(Total {
+                amount: 0,
+                complete: true,
+                created: ts,
+            });
+        }
+        let mut ops = Vec::new();
+        let outcome = ops::row_ops(row, &mut ops);
+        if outcome.skipped_ops > 0 {
+            self.invalidate();
+        }
+        for op in ops {
+            let mut item = query::operation(&op, hour, line, "live");
+            let cumulative = if let Some(total) = self
+                .totals
+                .get_mut(&(op.mint.clone(), op.quote_mint.clone()))
+            {
+                total.amount = total
+                    .amount
+                    .checked_add(op.quote_raw as i128)
+                    .context("live cumulative overflow")?;
+                Some((total.amount, total.complete))
+            } else {
+                None
+            };
+            self.head = self
+                .head
+                .checked_add(1)
+                .context("publication sequence overflow")?;
+            item["publishSeq"] = self.head.into();
+            item["cumulativeQuoteRawAfter"] = cumulative
+                .map(|v| Value::String(v.0.to_string()))
+                .unwrap_or(Value::Null);
+            item["sinceCreationComplete"] = cumulative.is_some_and(|v| v.1).into();
+            item["signalEligible"] = (rx <= now && now - rx <= max_lag).into();
+            let bytes = serde_json::to_vec(&item)?.len();
+            self.bytes += bytes;
+            self.items.push_back((item, bytes, (hour + 3) * HOUR));
+            while self.items.len() > MAX_EVENTS || self.bytes > MAX_EVENT_BYTES {
+                self.bytes -= self.items.pop_front().unwrap().1;
+            }
+        }
+        Ok(())
+    }
+    fn read_new(&mut self, dir: &Path, max_lag: i64) -> Result<()> {
+        let mut remaining = MAX_FRAME;
+        let files = journal_files(dir)?;
+        self.positions
+            .retain(|name, _| files.iter().any(|f| &f.0 == name));
+        for (name, path) in files {
+            let mut file = match File::open(&path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let m = file.metadata()?;
+            let old = self.positions.get(&name).copied();
+            if old.is_some_and(|(ino, pos)| ino != m.ino() || pos > m.len()) {
+                self.invalidate();
+                self.positions
+                    .insert(name, (m.ino(), complete_prefix(&path)?));
+                continue;
+            }
+            let pos = old.map_or(0, |v| v.1);
+            if pos == m.len() || remaining == 0 {
+                continue;
+            }
+            file.seek(SeekFrom::Start(pos))?;
+            let mut buf = Vec::new();
+            file.take(remaining as u64).read_to_end(&mut buf)?;
+            remaining -= buf.len();
+            let mut off = 0;
+            while off < buf.len() {
+                let Ok(n) = zstd::zstd_safe::find_frame_compressed_size(&buf[off..]) else {
+                    ensure!(
+                        buf.len() - off < MAX_FRAME,
+                        "journal frame exceeds read budget"
+                    );
+                    break;
+                };
+                if n == 0 || off + n > buf.len() {
+                    break;
+                }
+                let mut raw = Vec::new();
+                zstd::stream::read::Decoder::new(&buf[off..off + n])?
+                    .take(MAX_RAW + 1)
+                    .read_to_end(&mut raw)?;
+                ensure!(raw.len() as u64 <= MAX_RAW, "journal frame decode limit");
+                // Parse a whole frame before publishing any row. A bad line must not partially replay.
+                let rows: Vec<Value> = raw
+                    .split(|b| *b == b'\n')
+                    .filter(|l| !l.is_empty())
+                    .map(serde_json::from_slice)
+                    .collect::<Result<_, _>>()?;
+                for row in &rows {
+                    self.publish_row(row, crate::thp2::hour_id(&name)?, query::now_ms(), max_lag)?;
+                }
+                off += n;
+                self.positions
+                    .insert(name.clone(), (m.ino(), pos + off as u64));
+            }
+        }
+        Ok(())
+    }
+    pub fn tick(&mut self, dir: &Path, max_lag: i64) -> Result<()> {
+        if self.heartbeat > 0 && query::now_ms() - self.heartbeat > 30_000 {
+            self.invalidate();
+        }
+        let result = (|| {
+            self.read_new(dir, max_lag)?;
+            let store = crate::thp2::Store::open(dir)?;
+            let has: bool = store.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='gaps')",
+                [],
+                |r| r.get(0),
+            )?;
+            if has {
+                let to: Option<i64> = store.db.query_row(
+                    "SELECT MAX(to_ms) FROM gaps WHERE to_ms>?1",
+                    [self.started],
+                    |r| r.get(0),
+                )?;
+                if let Some(to) = to {
+                    for total in self.totals.values_mut() {
+                        if total.created < to {
+                            total.complete = false;
+                        }
+                    }
+                }
+            }
+            // A stale collector can have an as-yet unrecorded disconnect.
+            let rx = fs::read_to_string(dir.join("live/last_rx"))?
+                .trim()
+                .parse::<i64>()?;
+            ensure!(
+                query::now_ms().saturating_sub(rx) <= 30_000,
+                "collector is stale"
+            );
+            Ok(())
+        })();
+        match &result {
+            Ok(()) => {
+                self.heartbeat = query::now_ms();
+                self.error = None;
+            }
+            Err(e) => {
+                self.invalidate();
+                self.error = Some(format!("{e:#}"));
+            }
+        }
+        result
+    }
+    pub fn events(&self, after: i64, limit: usize, now: i64) -> Value {
+        let oldest = self
+            .items
+            .front()
+            .and_then(|v| v.0["publishSeq"].as_i64())
+            .unwrap_or(self.head + 1);
+        let items: Vec<_> = self
+            .items
+            .iter()
+            .filter(|v| v.0["publishSeq"].as_i64().unwrap() > after)
+            .take(limit)
+            .map(|(v, _, signature_until)| {
+                let mut v = v.clone();
+                if now >= *signature_until {
+                    v["signature"] = Value::Null;
+                }
+                // Once coverage is lost, already buffered operations must not fire signals either.
+                let key = (
+                    v["mint"].as_str().unwrap_or("").to_owned(),
+                    v["quote"]["mint"].as_str().unwrap_or("").to_owned(),
+                );
+                if !self.totals.get(&key).is_some_and(|t| t.complete) {
+                    v["sinceCreationComplete"] = false.into();
+                }
+                v
+            })
+            .collect();
+        json!({"contract":2,"items":items,"headSeq":self.head,"oldestSeq":oldest,"gap":after<oldest-1,"streamLosses":self.losses,"durable":false})
+    }
 }
