@@ -1,21 +1,16 @@
 defmodule Gateway.Usage do
-  @moduledoc """
-  Consommation agrégée par clé et par jour UTC, en mémoire (ETS), remontée
-  vers Convex en deltas toutes les `usage_flush_interval_ms`. Jamais d'écriture
-  Convex par requête ou par trade. En cas d'échec, les deltas sont conservés
-  et renvoyés au tour suivant ; un crash de Phoenix perd au plus un intervalle
-  (compteur approximatif, pas de facturation en V1).
-  """
+  @moduledoc "Durable cumulative usage for one gateway instance."
   use GenServer
   require Logger
-
   @table :gateway_usage
+  @store :gateway_usage_store
   @kinds [:requests, :ws_messages, :rejected]
+  @batch_size 100
+  @report_window_days 30
 
   def init_table do
-    if :ets.whereis(@table) == :undefined do
-      :ets.new(@table, [:named_table, :public, write_concurrency: true])
-    end
+    if :ets.whereis(@table) == :undefined,
+      do: :ets.new(@table, [:named_table, :public, write_concurrency: true])
 
     :ok
   end
@@ -23,45 +18,144 @@ defmodule Gateway.Usage do
   def day(now_ms \\ System.system_time(:millisecond)),
     do: now_ms |> div(1000) |> DateTime.from_unix!() |> DateTime.to_date() |> Date.to_iso8601()
 
-  def incr(key_id, kind, n \\ 1) when kind in @kinds do
-    :ets.update_counter(@table, {key_id, day(), kind}, {2, n}, {{key_id, day(), kind}, 0})
+  def incr(id, kind, n \\ 1, d \\ day()) when kind in @kinds do
+    GenServer.call(__MODULE__, {:incr, {id, d, kind}, n}, :infinity)
   end
 
-  @doc "Total du jour pour une clé (deltas non remontés + base synchronisée)."
-  def today(key_id, kind) do
-    case :ets.lookup(@table, {key_id, day(), kind}) do
+  def today(id, kind, d \\ day()) do
+    case :ets.lookup(@table, {id, d, kind}) do
       [{_, n}] -> n
       _ -> 0
     end
   end
 
-  @doc "Extrait les deltas à remonter et les remet à zéro atomiquement."
-  def take_deltas do
-    for {{id, d, kind} = k, n} <- :ets.tab2list(@table), n > 0 do
-      :ets.update_counter(@table, k, {2, -n})
-      %{"keyId" => id, "day" => d, "kind" => Atom.to_string(kind), "count" => n}
-    end
-  end
-
+  def session, do: GenServer.call(__MODULE__, :session)
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @impl true
   def init(_) do
-    Process.flag(:trap_exit, true)
-    schedule()
-    {:ok, %{unsent: []}}
+    path = Application.get_env(:gateway, :usage_store_path, "gateway_usage.dets")
+    File.mkdir_p!(Path.dirname(path))
+
+    {:ok, @store} =
+      :dets.open_file(@store, file: String.to_charlist(path), type: :set, auto_save: :infinity)
+
+    session =
+      case :dets.lookup(@store, :session) do
+        [{:session, value}] ->
+          value
+
+        [] ->
+          value = Base.url_encode64(:crypto.strong_rand_bytes(16), padding: false)
+          :ok = :dets.insert(@store, {:session, value})
+          :ok = :dets.sync(@store)
+          value
+      end
+
+    :ets.delete_all_objects(@table)
+
+    :dets.foldl(
+      fn
+        {{_, _, _} = key, n}, _ ->
+          :ets.insert(@table, {key, n})
+          :ok
+
+        _, _ ->
+          :ok
+      end,
+      :ok,
+      @store
+    )
+
+    if Application.get_env(:gateway, :start_workers, true), do: schedule()
+
+    {:ok,
+     %{
+       session: session,
+       acknowledged: %{},
+       flushing: nil,
+       cursor: nil,
+       expired_days: MapSet.new()
+     }}
   end
 
   @impl true
-  def handle_info(:flush, s),
-    do:
-      (
-        schedule()
-        {:noreply, flush(s)}
-      )
+  def handle_call(:session, _, s), do: {:reply, s.session, s}
+
+  def handle_call({:incr, key, n}, _, s) do
+    current =
+      case :ets.lookup(@table, key) do
+        [{_, value}] -> value
+        [] -> 0
+      end
+
+    value = current + n
+    :ok = :dets.insert(@store, {key, value})
+    :ok = :dets.sync(@store)
+    :ets.insert(@table, {key, value})
+    {:reply, value, s}
+  end
 
   @impl true
-  def terminate(_reason, s), do: flush(s)
+  def handle_info(:flush, %{flushing: flushing} = s) when not is_nil(flushing) do
+    schedule()
+    {:noreply, s}
+  end
+
+  def handle_info(:flush, s) do
+    schedule()
+
+    rows =
+      :ets.tab2list(@table)
+      |> Enum.filter(fn {{_, d, _} = k, n} ->
+        n > Map.get(s.acknowledged, k, 0) and not MapSet.member?(s.expired_days, d)
+      end)
+      |> Enum.sort_by(&elem(&1, 0))
+      |> then(fn rows ->
+        {before, after_cursor} =
+          Enum.split_while(rows, fn {key, _} -> s.cursor != nil and key <= s.cursor end)
+
+        Enum.take(after_cursor ++ before, @batch_size)
+      end)
+
+    if rows == [] do
+      {:noreply, s}
+    else
+      parent = self()
+      session = s.session
+
+      {_pid, ref} =
+        spawn_monitor(fn -> send(parent, {:flush_result, rows, post(session, rows)}) end)
+
+      {:noreply, %{s | flushing: ref, cursor: rows |> List.last() |> elem(0)}}
+    end
+  end
+
+  def handle_info({:flush_result, rows, {:ok, %{status: 200}}}, s) do
+    Process.demonitor(s.flushing, [:flush])
+    ack = Enum.reduce(rows, s.acknowledged, fn {k, n}, acc -> Map.put(acc, k, n) end)
+    {:noreply, prune(%{s | acknowledged: ack, flushing: nil})}
+  end
+
+  def handle_info({:flush_result, _, {:ok, %{status: 410, body: %{"expiredDays" => days}}}}, s)
+      when is_list(days) do
+    Process.demonitor(s.flushing, [:flush])
+    Logger.error("usage reports expired and remain on disk for recovery: #{inspect(days)}")
+
+    {:noreply,
+     %{s | flushing: nil, expired_days: Enum.reduce(days, s.expired_days, &MapSet.put(&2, &1))}}
+  end
+
+  def handle_info({:flush_result, _, error}, s) do
+    Process.demonitor(s.flushing, [:flush])
+    Logger.warning("usage flush failed: #{inspect(error)}")
+    {:noreply, %{s | flushing: nil}}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{flushing: ref} = s) do
+    Logger.error("usage flush worker exited: #{inspect(reason)}")
+    {:noreply, %{s | flushing: nil}}
+  end
 
   defp schedule,
     do:
@@ -71,28 +165,43 @@ defmodule Gateway.Usage do
         Application.get_env(:gateway, :usage_flush_interval_ms, 60_000)
       )
 
-  defp flush(%{unsent: unsent} = s) do
-    batch = unsent ++ take_deltas()
+  defp post(session, rows) do
+    reports =
+      Enum.map(rows, fn {{id, d, kind}, n} ->
+        %{keyId: id, day: d, kind: Atom.to_string(kind), count: n}
+      end)
 
-    if batch == [] do
-      s
-    else
-      url = Application.fetch_env!(:gateway, :convex_site_url) <> "/gateway/usage"
-      secret = Application.fetch_env!(:gateway, :gateway_sync_secret)
+    url = Application.fetch_env!(:gateway, :convex_site_url) <> "/gateway/usage"
+    secret = Application.fetch_env!(:gateway, :gateway_sync_secret)
 
-      case Req.post(url,
-             json: %{"reports" => batch},
-             auth: {:bearer, secret},
-             receive_timeout: 10_000,
-             retry: false
-           ) do
-        {:ok, %{status: 200}} ->
-          %{s | unsent: []}
+    Req.post(
+      url,
+      [
+        json: %{sessionId: session, reports: reports},
+        auth: {:bearer, secret},
+        receive_timeout: 10_000,
+        retry: false
+      ] ++ Application.get_env(:gateway, :usage_req_options, [])
+    )
+  rescue
+    error -> {:error, error}
+  end
 
-        other ->
-          Logger.warning("usage flush failed: #{inspect(other)}")
-          %{s | unsent: Enum.take(batch, 50_000)}
-      end
-    end
+  defp prune(s) do
+    oldest = Date.utc_today() |> Date.add(-@report_window_days) |> Date.to_iso8601()
+
+    ack =
+      Enum.reduce(s.acknowledged, s.acknowledged, fn {{_, d, _} = k, n}, acc ->
+        if d < oldest and :ets.lookup(@table, k) == [{k, n}] do
+          :ok = :dets.delete(@store, k)
+          :ok = :dets.sync(@store)
+          :ets.delete_object(@table, {k, n})
+          Map.delete(acc, k)
+        else
+          acc
+        end
+      end)
+
+    %{s | acknowledged: ack}
   end
 end

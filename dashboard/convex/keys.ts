@@ -2,7 +2,7 @@ import { v } from "convex/values";
 import { action, internalMutation, mutation, query } from "./_generated/server";
 import { internal } from "./_generated/api";
 import { bumpAuthVersion, requireActive } from "./lib";
-import { generateKey } from "./keyformat";
+import { generateKey, keyPreview } from "./keyformat";
 
 const MAX_ACTIVE_KEYS = 5;
 
@@ -18,7 +18,7 @@ export const mine = query({
       status: k.status,
       createdAt: k.createdAt,
       revokedAt: k.revokedAt,
-      preview: `thk_${k.keyId}_…`,
+      preview: keyPreview(k.keyId),
     }));
   },
 });

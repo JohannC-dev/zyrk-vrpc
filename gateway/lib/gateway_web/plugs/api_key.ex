@@ -13,10 +13,10 @@ defmodule GatewayWeb.Plugs.ApiKey do
 
     with {:ok, key} <- Gateway.Keys.verify(raw),
          :ok <- Gateway.RateLimit.hit(key) do
-      Gateway.Usage.incr(key["keyId"], :requests)
       assign(conn, :api_key, key)
     else
       {:error, code, retry} ->
+        Gateway.Usage.incr(key_id(raw), :rejected)
         conn |> put_resp_header("retry-after", Integer.to_string(retry)) |> deny(429, code, raw)
 
       {:error, :auth_unavailable} ->
@@ -27,12 +27,9 @@ defmodule GatewayWeb.Plugs.ApiKey do
     end
   end
 
-  defp deny(conn, status, code, raw) do
-    case String.split(raw, "_", parts: 3) do
-      ["thk", id, _] -> if status == 429, do: Gateway.Usage.incr(id, :rejected)
-      _ -> :ok
-    end
+  defp key_id(raw), do: raw |> String.split("_", parts: 3) |> Enum.at(1)
 
+  defp deny(conn, status, code, _raw) do
     conn
     |> put_resp_content_type("application/json")
     |> send_resp(status, Jason.encode!(%{error: code}))

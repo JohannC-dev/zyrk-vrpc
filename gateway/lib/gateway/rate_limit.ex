@@ -1,60 +1,59 @@
 defmodule Gateway.RateLimit do
-  @moduledoc """
-  Quotas appliqués localement d'après les limites synchronisées depuis Convex :
-  `rpm` (requêtes par minute, fenêtre fixe), `daily` (requêtes par jour UTC),
-  `ws` (connexions WebSocket simultanées par clé), `subs` (abonnements par
-  connexion). Comptage par nœud : un seul nœud Phoenix en V1.
-  """
+  @moduledoc "Per-key admission limits for a single gateway node."
   @table :gateway_ratelimit
-
   def init_table do
-    if :ets.whereis(@table) == :undefined do
-      :ets.new(@table, [:named_table, :public, write_concurrency: true])
-    end
+    if :ets.whereis(@table) == :undefined,
+      do: :ets.new(@table, [:named_table, :public, write_concurrency: true])
 
     :ok
   end
 
-  @defaults %{"rpm" => 60, "daily" => 10_000, "ws" => 2, "subs" => 50}
+  def limit(key, name), do: Map.fetch!(key["limits"], name)
 
-  def limit(key, name), do: get_in(key, ["limits", name]) || @defaults[name]
-
-  @doc "Consomme une requête ; `{:error, :rate_limited | :daily_quota, retry_after_s}` si refus."
   def hit(key, now_ms \\ System.system_time(:millisecond)) do
     id = key["keyId"]
-    minute = div(now_ms, 60_000)
-    n = :ets.update_counter(@table, {:rpm, id, minute}, {2, 1}, {{:rpm, id, minute}, 0})
-    :ets.select_delete(@table, [{{{:rpm, id, :"$1"}, :_}, [{:<, :"$1", minute}], [true]}])
 
-    cond do
-      n > limit(key, "rpm") ->
-        {:error, :rate_limited, 60 - rem(div(now_ms, 1000), 60)}
+    :global.trans({{__MODULE__, id}, self()}, fn ->
+      minute = div(now_ms, 60_000)
+      day = Gateway.Usage.day(now_ms)
 
-      Gateway.Usage.today(id, :requests) + base_daily(key) >= limit(key, "daily") ->
-        {:error, :daily_quota, 86_400 - rem(div(now_ms, 1000), 86_400)}
+      rpm =
+        case :ets.lookup(@table, {:rpm, id}) do
+          [{{:rpm, ^id}, ^minute, n}] -> n + 1
+          _ -> 1
+        end
 
-      true ->
-        :ok
-    end
+      :ets.insert(@table, {{:rpm, id}, minute, rpm})
+      local = Gateway.Usage.today(id, :requests, day)
+      remote = if key["usageDay"] == day, do: key["usageToday"] || 0, else: 0
+      baseline_key = {:daily, id}
+
+      previous =
+        case :ets.lookup(@table, baseline_key) do
+          [{_, ^day, n}] -> n
+          _ -> 0
+        end
+
+      baseline = max(previous, max(0, remote - (key["usageSessionToday"] || 0)))
+      :ets.insert(@table, {baseline_key, day, baseline})
+
+      cond do
+        rpm > limit(key, "rpm") ->
+          {:error, :rate_limited, 60 - rem(div(now_ms, 1000), 60)}
+
+        baseline + local >= limit(key, "daily") ->
+          {:error, :daily_quota, 86_400 - rem(div(now_ms, 1000), 86_400)}
+
+        true ->
+          Gateway.Usage.incr(id, :requests, 1, day)
+          :ok
+      end
+    end)
   end
 
-  # Consommation du jour déjà remontée à Convex (fournie par la synchro).
-  defp base_daily(key) do
-    if key["usageDay"] == Gateway.Usage.day(), do: key["usageToday"] || 0, else: 0
+  def forget(id) do
+    :ets.delete(@table, {:rpm, id})
+    :ets.delete(@table, {:daily, id})
+    :ok
   end
-
-  def ws_open(key) do
-    id = key["keyId"]
-    n = :ets.update_counter(@table, {:ws, id}, {2, 1}, {{:ws, id}, 0})
-
-    if n > limit(key, "ws") do
-      :ets.update_counter(@table, {:ws, id}, {2, -1})
-      {:error, :too_many_connections}
-    else
-      :ok
-    end
-  end
-
-  def ws_close(key),
-    do: :ets.update_counter(@table, {:ws, key["keyId"]}, {2, -1}, {{:ws, key["keyId"]}, 1})
 end

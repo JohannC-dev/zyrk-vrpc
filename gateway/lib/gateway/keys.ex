@@ -28,15 +28,44 @@ defmodule Gateway.Keys do
 
   @doc "Remplace l'ensemble des clés (utilisé par la synchro et les tests)."
   def put_all(keys, now_ms \\ System.system_time(:millisecond)) do
-    entries = for k <- keys, do: {{:key, k["keyId"]}, k}
-    ids = MapSet.new(keys, & &1["keyId"])
+    with {:ok, keys} <- parse_keys(keys) do
+      replace(keys, now_ms)
+    end
+  end
+
+  defp parse_keys(keys) when is_list(keys) do
+    Enum.reduce_while(keys, {:ok, []}, fn row, {:ok, acc} ->
+      case Gateway.Key.parse(row) do
+        {:ok, key} -> {:cont, {:ok, [key | acc]}}
+        :error -> {:halt, {:error, :invalid_snapshot}}
+      end
+    end)
+  end
+
+  defp parse_keys(_), do: {:error, :invalid_snapshot}
+
+  defp replace(keys, now_ms) do
+    for key <- keys,
+        [{_, old}] <- [:ets.lookup(@table, {:key, key.key_id})],
+        old.hash != key.hash or key.status != "active" or key.account_status != "active" do
+      GatewayWeb.Endpoint.broadcast("key:" <> key.key_id, "disconnect", %{})
+    end
+
+    entries = for k <- keys, do: {{:key, k.key_id}, k}
+    ids = MapSet.new(keys, & &1.key_id)
 
     for {{:key, id}, _} <- :ets.match_object(@table, {{:key, :_}, :_}),
         not MapSet.member?(ids, id),
-        do: :ets.delete(@table, {:key, id})
+        do:
+          (
+            :ets.delete(@table, {:key, id})
+            Gateway.RateLimit.forget(id)
+            GatewayWeb.Endpoint.broadcast("key:" <> id, "disconnect", %{})
+          )
 
     :ets.insert(@table, entries)
     :ets.insert(@table, {:synced_at, now_ms})
+    if pid = Process.whereis(__MODULE__), do: send(pid, {:snapshot, now_ms})
     :ok
   end
 
@@ -47,7 +76,7 @@ defmodule Gateway.Keys do
     max = Application.get_env(:gateway, :key_max_staleness_ms, 300_000)
 
     with {:fresh, true} <- {:fresh, fresh?(now_ms, max)},
-         ["thk", id, secret] when byte_size(secret) >= 32 <- String.split(raw, "_", parts: 3),
+         [_, id, _] <- Regex.run(~r/^thk_([0-9a-f]{16})_([0-9a-f]{64})$/, raw),
          [{_, key}] <- :ets.lookup(@table, {:key, id}),
          true <- Plug.Crypto.secure_compare(hash(raw), key["hash"] || ""),
          "active" <- key["status"],
@@ -74,14 +103,36 @@ defmodule Gateway.Keys do
   @impl true
   def init(_) do
     send(self(), :sync)
-    {:ok, %{}}
+
+    case :ets.lookup(@table, :synced_at) do
+      [{:synced_at, timestamp}] -> send(self(), {:snapshot, timestamp})
+      _ -> :ok
+    end
+
+    {:ok, %{timer: nil, syncing: nil}}
   end
 
   @impl true
-  def handle_info(:sync, s) do
-    case fetch() do
-      {:ok, keys} -> put_all(keys)
-      {:error, e} -> Logger.warning("key sync failed: #{inspect(e)}")
+  def handle_info(:sync, %{syncing: nil} = s) do
+    parent = self()
+    {_pid, ref} = spawn_monitor(fn -> send(parent, {:sync_result, fetch()}) end)
+    {:noreply, %{s | syncing: ref}}
+  end
+
+  def handle_info(:sync, s), do: {:noreply, s}
+
+  def handle_info({:sync_result, result}, s) do
+    Process.demonitor(s.syncing, [:flush])
+
+    case result do
+      {:ok, keys} ->
+        case put_all(keys) do
+          :ok -> :ok
+          {:error, reason} -> Logger.warning("key sync failed: #{inspect(reason)}")
+        end
+
+      {:error, reason} ->
+        Logger.warning("key sync failed: #{inspect(reason)}")
     end
 
     Process.send_after(
@@ -90,14 +141,60 @@ defmodule Gateway.Keys do
       Application.get_env(:gateway, :key_sync_interval_ms, 15_000)
     )
 
-    {:noreply, s}
+    {:noreply, %{s | syncing: nil}}
+  end
+
+  def handle_info({:DOWN, ref, :process, _pid, reason}, %{syncing: ref} = s) do
+    Logger.warning("key sync worker exited: #{inspect(reason)}")
+
+    Process.send_after(
+      self(),
+      :sync,
+      Application.get_env(:gateway, :key_sync_interval_ms, 15_000)
+    )
+
+    {:noreply, %{s | syncing: nil}}
+  end
+
+  def handle_info({:snapshot, timestamp}, s) do
+    if :ets.lookup(@table, :synced_at) != [{:synced_at, timestamp}] do
+      {:noreply, s}
+    else
+      if s.timer, do: Process.cancel_timer(s.timer)
+      max = Application.get_env(:gateway, :key_max_staleness_ms, 300_000)
+      delay = max(timestamp + max + 1 - System.system_time(:millisecond), 0)
+      {:noreply, %{s | timer: Process.send_after(self(), {:expire, timestamp}, delay)}}
+    end
+  end
+
+  def handle_info({:expire, timestamp}, s) do
+    if :ets.lookup(@table, :synced_at) == [{:synced_at, timestamp}] do
+      for {{:key, id}, _} <- :ets.match_object(@table, {{:key, :_}, :_}) do
+        GatewayWeb.Endpoint.broadcast("key:" <> id, "disconnect", %{})
+      end
+    end
+
+    {:noreply, %{s | timer: nil}}
   end
 
   defp fetch do
     url = Application.fetch_env!(:gateway, :convex_site_url) <> "/gateway/keys"
     secret = Application.fetch_env!(:gateway, :gateway_sync_secret)
 
-    case Req.get(url, auth: {:bearer, secret}, receive_timeout: 10_000, retry: false) do
+    opts = Application.get_env(:gateway, :key_req_options, [])
+
+    case Req.get(
+           url,
+           Keyword.merge(
+             [
+               params: [sessionId: Gateway.Usage.session()],
+               auth: {:bearer, secret},
+               receive_timeout: 10_000,
+               retry: false
+             ],
+             opts
+           )
+         ) do
       {:ok, %{status: 200, body: %{"keys" => keys}}} when is_list(keys) -> {:ok, keys}
       {:ok, %{status: s}} -> {:error, {:status, s}}
       {:error, e} -> {:error, e}

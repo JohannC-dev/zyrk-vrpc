@@ -8,8 +8,8 @@ defmodule GatewayWeb.StreamSocket do
     connexion ; à la reconnexion le client doit les recréer, sans replay.
   * Message `status` `{upstream: available|unavailable}` sur chaque canal.
 
-  La clé est revérifiée périodiquement ; une clé révoquée ferme la connexion
-  au plus tard au contrôle suivant (30 s) après la synchronisation.
+  Une révocation synchronisée ferme les connexions concernées. Si la dernière
+  synchronisation devient trop ancienne, toutes les connexions sont fermées.
   """
   use Phoenix.Socket
 
@@ -19,9 +19,8 @@ defmodule GatewayWeb.StreamSocket do
   @impl true
   def connect(%{"api_key" => raw}, socket, _info) do
     with {:ok, key} <- Gateway.Keys.verify(raw),
-         :ok <- Gateway.RateLimit.ws_open(key) do
-      GatewayWeb.StreamSocket.Guard.watch(key, raw)
-      {:ok, assign(socket, key: key, raw_key: raw)}
+         :ok <- Gateway.Connections.open(key["keyId"], self(), Gateway.RateLimit.limit(key, "ws")) do
+      {:ok, assign(socket, key: key)}
     else
       _ -> :error
     end
@@ -31,32 +30,4 @@ defmodule GatewayWeb.StreamSocket do
 
   @impl true
   def id(socket), do: "key:" <> socket.assigns.key["keyId"]
-
-  defmodule Guard do
-    @moduledoc "Libère le compteur WS et coupe la connexion si la clé devient invalide."
-    def watch(key, raw) do
-      transport = self()
-
-      spawn(fn ->
-        ref = Process.monitor(transport)
-        loop(ref, transport, key, raw)
-      end)
-    end
-
-    defp loop(ref, transport, key, raw) do
-      receive do
-        {:DOWN, ^ref, _, _, _} -> Gateway.RateLimit.ws_close(key)
-      after
-        30_000 ->
-          case Gateway.Keys.verify(raw) do
-            {:ok, _} ->
-              loop(ref, transport, key, raw)
-
-            _ ->
-              Process.exit(transport, :shutdown)
-              Gateway.RateLimit.ws_close(key)
-          end
-      end
-    end
-  end
 end

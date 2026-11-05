@@ -14,6 +14,9 @@ defmodule Gateway.EventPoller do
   use GenServer
   require Logger
 
+  def status, do: :persistent_term.get({__MODULE__, :status}, %{"upstream" => "unknown"})
+  defp put_status(s), do: :persistent_term.put({__MODULE__, :status}, s)
+
   def start_link(_), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @impl true
@@ -25,7 +28,7 @@ defmodule Gateway.EventPoller do
   @impl true
   def handle_info(:poll, %{after: nil} = s) do
     case Gateway.Rust.get("/internal/v1/events", %{after_seq: 0, limit: 1}) do
-      {:ok, 200, %{"headSeq" => head}} ->
+      {:ok, 200, %{"headSeq" => head}} when is_integer(head) and head >= 0 ->
         up()
         poll_soon(%{s | after: head, failures: 0}, 0)
 
@@ -38,21 +41,29 @@ defmodule Gateway.EventPoller do
   def handle_info(:poll, s) do
     case Gateway.Rust.get("/internal/v1/events", %{after_seq: s.after, limit: 1000}) do
       # Base restaurée depuis une sauvegarde : la tête recule, on se recale sans replay.
-      {:ok, 200, %{"items" => [], "headSeq" => head}} when head < s.after ->
+      {:ok, 200, %{"items" => [], "headSeq" => head}}
+      when is_integer(head) and head >= 0 and head < s.after ->
         Logger.warning("rust publish head moved back (#{s.after} -> #{head}); restored data?")
         poll_soon(%{s | after: head}, 0)
 
-      {:ok, 200, %{"items" => items}} ->
-        up()
-        Enum.each(items, &broadcast/1)
-        last = items |> List.last() |> then(&(&1 && &1["publishSeq"])) || s.after
+      {:ok, 200, %{"items" => items}} when is_list(items) ->
+        case parse_events(items, s.after) do
+          {:ok, events} ->
+            up()
+            Enum.each(events, &broadcast/1)
+            last = events |> List.last() |> then(&(&1 && &1.publish_seq)) || s.after
 
-        delay =
-          if length(items) >= 1000,
-            do: 0,
-            else: Application.get_env(:gateway, :event_poll_interval_ms, 250)
+            delay =
+              if length(items) >= 1000,
+                do: 0,
+                else: Application.get_env(:gateway, :event_poll_interval_ms, 250)
 
-        poll_soon(%{s | after: last, failures: 0}, delay)
+            poll_soon(%{s | after: last, failures: 0}, delay)
+
+          :error ->
+            down(:invalid_events)
+            poll_soon(%{s | failures: s.failures + 1}, backoff(s.failures))
+        end
 
       other ->
         down(other)
@@ -60,8 +71,24 @@ defmodule Gateway.EventPoller do
     end
   end
 
+  defp parse_events(items, after_seq) do
+    Enum.reduce_while(items, {:ok, [], after_seq}, fn item, {:ok, acc, previous} ->
+      case Gateway.Event.parse(item) do
+        {:ok, event} when event.publish_seq > previous ->
+          {:cont, {:ok, [event | acc], event.publish_seq}}
+
+        _ ->
+          {:halt, :error}
+      end
+    end)
+    |> case do
+      {:ok, events, _} -> {:ok, Enum.reverse(events)}
+      :error -> :error
+    end
+  end
+
   defp broadcast(ev) do
-    Phoenix.PubSub.broadcast(Gateway.PubSub, "token:" <> ev["mint"], {:op, ev})
+    Phoenix.PubSub.broadcast(Gateway.PubSub, "token:" <> ev.mint, {:op, ev})
     Phoenix.PubSub.broadcast(Gateway.PubSub, "ops", {:op, ev})
   end
 
@@ -75,16 +102,16 @@ defmodule Gateway.EventPoller do
       )
 
   defp up do
-    if Gateway.Rust.status()["upstream"] != "available" do
-      Gateway.Rust.put_status(%{"upstream" => "available"})
+    if status()["upstream"] != "available" do
+      put_status(%{"upstream" => "available"})
       Phoenix.PubSub.broadcast(Gateway.PubSub, "system", {:upstream, "available"})
     end
   end
 
   defp down(reason) do
-    if Gateway.Rust.status()["upstream"] != "unavailable" do
+    if status()["upstream"] != "unavailable" do
       Logger.warning("rust upstream unavailable: #{inspect(reason)}")
-      Gateway.Rust.put_status(%{"upstream" => "unavailable"})
+      put_status(%{"upstream" => "unavailable"})
       Phoenix.PubSub.broadcast(Gateway.PubSub, "system", {:upstream, "unavailable"})
     end
   end

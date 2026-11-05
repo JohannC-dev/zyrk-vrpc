@@ -6,6 +6,7 @@
 use super::db::{SCHEMA_VERSION, now_ms, open_read};
 use super::query::{self, ApiError, Params};
 use anyhow::Result;
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
 use std::{
     path::PathBuf,
@@ -104,9 +105,23 @@ pub fn route(
         ["internal", "v1", "wallets", w, "buys"] => query::wallet_buys(db, w, p),
         ["internal", "v1", "volume", "search"] => query::volume_search(db, p),
         ["internal", "v1", "events"] => {
-            let after = p.get("after_seq").and_then(|v| v.parse().ok()).unwrap_or(0);
-            let lim = p.get("limit").and_then(|v| v.parse().ok()).unwrap_or(1000);
-            query::events(db, after, lim, cfg.signal_max_lag_ms)
+            let parse = |key: &str, default: i64| -> Result<i64> {
+                p.get(key)
+                    .map(|v| {
+                        v.parse().map_err(|_| {
+                            query::api_err(400, "invalid_parameter", json!({"parameter": key}))
+                        })
+                    })
+                    .unwrap_or(Ok(default))
+            };
+            parse("after_seq", 0).and_then(|after| {
+                parse("limit", 1000).and_then(|lim| {
+                    if after < 0 || !(1..=5000).contains(&lim) {
+                        return Err(query::api_err(400, "invalid_parameter", json!({})));
+                    }
+                    query::events(db, after, lim, cfg.signal_max_lag_ms)
+                })
+            })
         }
         _ => return (404, json!({"error": "not_found"})),
     };
@@ -117,7 +132,7 @@ pub fn route(
             None => {
                 let msg = format!("{e:#}");
                 // SQLITE_BUSY ou base en cours de remplacement : indisponibilité transitoire.
-                let busy = msg.contains("database is locked") || msg.contains("busy");
+                let busy = e.chain().any(|cause| matches!(cause.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(code, _)) if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)));
                 if busy {
                     (503, json!({"error": "storage_busy"}))
                 } else {
@@ -130,30 +145,42 @@ pub fn route(
 }
 
 fn readiness(db: &rusqlite::Connection, cfg: &HttpConfig, draining: bool) -> (u16, Value) {
-    let m = |k| query::meta_i64(db, k).ok().flatten();
-    let hb = m("writer_heartbeat_ms");
-    let ver_ok = m("verifier_last_ok_ms");
-    let ver_err: Option<String> = db
-        .query_row(
-            "SELECT value FROM meta WHERE key='verifier_error'",
-            [],
-            |r| r.get(0),
-        )
-        .ok()
-        .filter(|s: &String| !s.is_empty());
-    let pending: i64 = db
-        .query_row(
-            "SELECT COUNT(*) FROM operations WHERE finality=0",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(-1);
+    let read = || -> Result<_> {
+        let meta = |key: &str| -> Result<Option<String>> {
+            Ok(db
+                .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| r.get(0))
+                .optional()?)
+        };
+        let number = |key| -> Result<Option<i64>> {
+            meta(key)?
+                .map(|v| v.parse().map_err(Into::into))
+                .transpose()
+        };
+        Ok((
+            number("writer_heartbeat_ms")?,
+            number("verifier_last_ok_ms")?,
+            meta("verifier_error")?,
+            meta("writer_error")?,
+            db.query_row(
+                "SELECT COUNT(*) FROM operations WHERE finality=0",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?,
+        ))
+    };
+    let (hb, ver_ok, ver_err, writer_error, pending) = match read() {
+        Ok(values) => values,
+        Err(e) => {
+            eprintln!("readiness storage error: {e:#}");
+            return (503, json!({"ready": false, "error": "storage_unavailable"}));
+        }
+    };
     let now = now_ms();
     let writer_ok = hb.is_some_and(|h| now - h <= cfg.heartbeat_max_ms);
-    let ready = writer_ok && !draining && pending >= 0;
+    let ready = writer_ok && !draining && !writer_error.is_some_and(|s| !s.is_empty());
     let body = json!({
         "ready": ready, "draining": draining, "writerHeartbeatMs": hb, "writerFresh": writer_ok,
-        "verifier": {"lastOkMs": ver_ok, "error": ver_err.is_some(),
+        "verifier": {"lastOkMs": ver_ok, "error": ver_err.is_some_and(|s| !s.is_empty()),
                      "publishing": ver_ok.is_some_and(|t| now - t <= cfg.heartbeat_max_ms * 4)},
         "pendingFinality": pending, "contract": CONTRACT_VERSION,
     });

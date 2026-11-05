@@ -4,7 +4,7 @@
 import { ConvexError, v } from "convex/values";
 import { vGoogleProfile } from "@convex-dev/auth/methods/google/server";
 import { internalMutation } from "./_generated/server";
-import { adminEmails, bumpAuthVersion } from "./lib";
+import { adminEmails, bumpAuthVersion, DEFAULT_LIMITS } from "./lib";
 
 const provider = v.object({ name: v.literal("google"), accountId: v.string(), profile: vGoogleProfile });
 
@@ -23,6 +23,7 @@ export const createUserGoogle = internalMutation({
       image: profile.picture,
       role: admin ? "admin" : "user",
       status: admin ? "active" : "pending",
+      limits: DEFAULT_LIMITS,
     });
     await bumpAuthVersion(ctx);
     return id;

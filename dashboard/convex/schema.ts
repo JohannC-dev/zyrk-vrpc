@@ -58,6 +58,12 @@ export default defineSchema({
     .index("key_day", ["keyId", "day"])
     .index("user_day", ["userId", "day"])
     .index("day", ["day"]),
+  usageSessions: defineTable({
+    sessionId: v.string(), keyId: v.string(), day: v.string(),
+    kind: v.union(v.literal("requests"), v.literal("ws_messages"), v.literal("rejected")),
+    count: v.number(),
+  }).index("session_key_day_kind", ["sessionId", "keyId", "day", "kind"])
+    .index("day", ["day"]),
   // Version du jeu de clés : incrémentée à chaque changement d'autorisation.
   authVersion: defineTable({ version: v.number() }),
 });

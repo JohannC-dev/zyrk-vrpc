@@ -15,7 +15,11 @@ use std::{
 pub fn journal_files(thp2: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut v = Vec::new();
     for d in [thp2.join("live").join("sealed"), thp2.join("live")] {
-        let Ok(rd) = fs::read_dir(&d) else { continue };
+        let rd = match fs::read_dir(&d) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", d.display())),
+        };
         for e in rd {
             let p = e?.path();
             let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -24,7 +28,8 @@ pub fn journal_files(thp2: &Path) -> Result<Vec<(String, PathBuf)>> {
             }
         }
     }
-    v.sort();
+    // Prefer the sealed copy when both names exist.
+    v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
     v.dedup_by(|a, b| a.0 == b.0);
     Ok(v)
 }
@@ -35,7 +40,8 @@ pub fn tail_once(w: &mut Writer, thp2: &Path, max_bytes: usize) -> Result<u64> {
     for (hour, path) in journal_files(thp2)? {
         let mut f = match File::open(&path) {
             Ok(f) => f,
-            Err(_) => continue, // renommé entre-temps ; repris au prochain tour
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
         };
         let meta = f.metadata()?;
         // L'inode distingue un journal réécrit après crash (tmp+rename) : il
@@ -60,7 +66,18 @@ pub fn tail_once(w: &mut Writer, thp2: &Path, max_bytes: usize) -> Result<u64> {
             }
             let raw = zstd::stream::decode_all(&buf[off..off + n]).context("journal frame")?;
             for l in raw.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-                rows.push(serde_json::from_slice(l).context("journal line")?);
+                match serde_json::from_slice(l) {
+                    Ok(row) => rows.push(row),
+                    Err(e) => {
+                        eprintln!("malformed journal line in {}: {e}", path.display());
+                        w.record_gap(
+                            0,
+                            super::db::now_ms().saturating_add(1),
+                            "malformed journal line",
+                            &format!("journal:{hour}"),
+                        )?;
+                    }
+                }
             }
             off += n;
         }

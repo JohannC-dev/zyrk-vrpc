@@ -4,12 +4,13 @@
 //! attribué à la vérification et jamais modifié. Un curseur est opaque et
 //! versionné ; il ne dépend ni de l'heure physique ni du bloc THP2, donc une
 //! réparation qui réimporte une heure ne le change pas (identité de contenu).
-use super::db::{FIN_MISMATCH, FIN_PENDING, FIN_UNVERIFIABLE, now_ms};
-use super::ops::{SOL_MINT, id_text};
+use super::db::{Finality, now_ms};
+use super::ops::{Origin, SOL_MINT, Side, id_text, known_quote_decimals};
 use crate::history::dec;
 use anyhow::{Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, named_params, params};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -112,7 +113,7 @@ pub fn op_json(r: &Row) -> rusqlite::Result<Value> {
         "protocol": match r.get::<_, String>("protocol")?.as_str() { "pump" => "pumpfun", _ => "pumpswap" },
         "trader": r.get::<_, Option<String>>("trader")?,
         "signature": r.get::<_, String>("signature")?,
-        "side": if r.get::<_, i64>("side")? == 0 { "buy" } else { "sell" },
+        "side": if r.get::<_, Side>("side")? == Side::Buy { "buy" } else { "sell" },
         "token": {"raw": t.to_string(), "amount": amount_text(t, dec_t as u32), "decimals": dec_t},
         "quote": {"mint": r.get::<_, String>("quote_mint")?, "raw": q.to_string(),
                   "amount": amount_text(q, dec_q as u32), "decimals": dec_q},
@@ -121,7 +122,7 @@ pub fn op_json(r: &Row) -> rusqlite::Result<Value> {
         "order": {"slot": r.get::<_, i64>("slot")?, "txIndex": r.get::<_, Option<i64>>("tx_index")?,
                   "eventIndex": r.get::<_, Option<i64>>("event_index")?, "ord": r.get::<_, Option<i64>>("ord")?.map(|o| o.to_string()),
                   "basis": "canonical_decoder_finalized_block"},
-        "provenance": {"source": "pumpapi", "collection": if r.get::<_, i64>("origin")? == 1 { "live" } else { "catchup" },
+        "provenance": {"source": "pumpapi", "collection": if r.get::<_, Origin>("origin")? == Origin::Live { "live" } else { "catchup" },
                        "providerOpIndex": r.get::<_, i64>("op_index")?, "providerOpsInRow": r.get::<_, i64>("ops_in_row")?,
                        "providerLine": r.get::<_, Option<i64>>("provider_line")?},
         "finality": {"status": "finalized", "method": "matched_canonical_operation"},
@@ -141,47 +142,72 @@ pub fn op_json(r: &Row) -> rusqlite::Result<Value> {
     }))
 }
 
-/// Couverture d'une fenêtre : trous, opérations non publiables, rétention.
-/// `scope` restreint aux opérations d'un mint ou d'un trader.
-pub fn coverage(
-    db: &Connection,
-    since: i64,
-    until: i64,
-    scope: Option<(&str, &str)>,
-) -> Result<Value> {
-    let gaps: Vec<Value> = db
-        .prepare("SELECT from_ms,to_ms,reason FROM gaps WHERE from_ms < ?2 AND to_ms > ?1 ORDER BY from_ms")?
-        .query_map(params![since, until], |r| {
-            Ok(json!({"fromMs": r.get::<_, i64>(0)?, "toMs": r.get::<_, i64>(1)?, "reason": r.get::<_, String>(2)?}))
-        })?
-        .collect::<Result<_, _>>()?;
-    let filter = match scope {
-        Some((col, _)) => format!(" AND {col}=?3"),
-        None => String::new(),
+#[derive(Clone, Copy)]
+pub enum Scope<'a> {
+    All,
+    Mint(&'a str),
+    Trader(&'a str),
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Gap {
+    from_ms: i64,
+    to_ms: i64,
+    reason: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Coverage {
+    complete: bool,
+    gaps: Vec<Gap>,
+    pending_finality: i64,
+    rejected_by_finality: i64,
+    missing_canonical_operations: i64,
+    retention_horizon_ms: i64,
+    before_retention: bool,
+    note: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usd_unvalued_operations: Option<i64>,
+}
+
+pub fn coverage(db: &Connection, since: i64, until: i64, scope: Scope<'_>) -> Result<Coverage> {
+    let gaps = db.prepare("SELECT from_ms,to_ms,reason FROM gaps WHERE from_ms < ?2 AND to_ms > ?1 ORDER BY from_ms")?
+        .query_map(params![since, until], |r| Ok(Gap { from_ms: r.get(0)?, to_ms: r.get(1)?, reason: r.get(2)? }))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let (mint, trader) = match scope {
+        Scope::All => (None, None),
+        Scope::Mint(m) => (Some(m), None),
+        Scope::Trader(t) => (None, Some(t)),
     };
-    let sql = format!(
-        "SELECT finality, COUNT(*) FROM operations WHERE ts_ms>=?1 AND ts_ms<?2 AND finality IN (0,2,3){filter} GROUP BY finality"
-    );
     let mut counts = HashMap::new();
-    let mut st = db.prepare(&sql)?;
-    let mut rows = match scope {
-        Some((_, v)) => st.query(params![since, until, v])?,
-        None => st.query(params![since, until])?,
-    };
+    let mut st = db.prepare("SELECT finality,COUNT(*) FROM operations WHERE ts_ms>=?1 AND ts_ms<?2 AND finality IN (0,2,3) AND (?3 IS NULL OR mint=?3) AND (?4 IS NULL OR trader=?4) GROUP BY finality")?;
+    let mut rows = st.query(params![since, until, mint, trader])?;
     while let Some(r) = rows.next()? {
-        counts.insert(r.get::<_, i64>(0)?, r.get::<_, i64>(1)?);
+        counts.insert(r.get::<_, Finality>(0)?, r.get::<_, i64>(1)?);
     }
-    let horizon: i64 = meta_i64(db, "retention_horizon_ms")?.unwrap_or(0);
-    let pending = *counts.get(&FIN_PENDING).unwrap_or(&0);
-    let rejected =
-        counts.get(&FIN_MISMATCH).unwrap_or(&0) + counts.get(&FIN_UNVERIFIABLE).unwrap_or(&0);
-    let complete = gaps.is_empty() && pending == 0 && rejected == 0 && since >= horizon;
-    Ok(json!({
-        "complete": complete, "gaps": gaps, "pendingFinality": pending,
-        "rejectedByFinality": rejected, "retentionHorizonMs": horizon,
-        "beforeRetention": since < horizon,
-        "note": "finality and completeness are distinct; complete=false means some operations of the window may be absent"
-    }))
+    let pending = *counts.get(&Finality::Pending).unwrap_or(&0);
+    let rejected = counts.get(&Finality::Mismatch).unwrap_or(&0)
+        + counts.get(&Finality::Unverifiable).unwrap_or(&0);
+    // Canonical trades do not identify traders, so trader coverage must conservatively count all missing trades.
+    let missing: i64 = db.query_row("SELECT COUNT(*) FROM canonical_trades WHERE op_id IS NULL AND (?1 IS NULL OR mint=?1) AND (ts_ms IS NULL OR ts_ms=0 OR (ts_ms>=?2 AND ts_ms<?3))", params![mint, since, until], |r| r.get(0))?;
+    let horizon = meta_i64(db, "retention_horizon_ms")?.unwrap_or(0);
+    Ok(Coverage {
+        complete: gaps.is_empty()
+            && pending == 0
+            && rejected == 0
+            && missing == 0
+            && since >= horizon,
+        gaps,
+        pending_finality: pending,
+        rejected_by_finality: rejected,
+        missing_canonical_operations: missing,
+        retention_horizon_ms: horizon,
+        before_retention: since < horizon,
+        note: "finality and completeness are distinct; complete=false means some operations of the window may be absent",
+        usd_unvalued_operations: None,
+    })
 }
 
 pub fn meta_i64(db: &Connection, k: &str) -> Result<Option<i64>> {
@@ -219,8 +245,8 @@ fn window(db: &Connection, p: &Params) -> Result<(i64, i64)> {
     Ok((since, until))
 }
 
-fn require_coverage(cov: &Value, p: &Params) -> Result<bool> {
-    let complete = cov["complete"].as_bool().unwrap_or(false);
+fn require_coverage(cov: &Coverage, p: &Params) -> Result<bool> {
+    let complete = cov.complete;
     if !complete && !p_bool(p, "allow_partial") {
         bail!(api_err(
             409,
@@ -236,7 +262,7 @@ fn op_page(
     where_: &str,
     args: &[&dyn rusqlite::ToSql],
     p: &Params,
-    cov: Value,
+    cov: Coverage,
 ) -> Result<Value> {
     let lim = limit(p)?;
     let after: i64 = match dec_cursor(p, 1)? {
@@ -269,36 +295,25 @@ fn op_page(
     Ok(json!({"items": items, "nextCursor": next, "coverage": cov, "retentionHorizonMs": horizon}))
 }
 
-pub fn token_operations(db: &Connection, mint: &str, p: &Params) -> Result<Value> {
+fn scoped_operations(db: &Connection, scope: Scope<'_>, p: &Params) -> Result<Value> {
     let (since, until) = window(db, p)?;
-    let cov = coverage(db, since, until, Some(("mint", mint)))?;
+    let cov = coverage(db, since, until, scope)?;
     let partial = require_coverage(&cov, p)?;
-    let mut v = op_page(
-        db,
-        "mint=? AND ts_ms>=? AND ts_ms<?",
-        &[&mint, &since, &until],
-        p,
-        cov,
-    )?;
+    let (filter, value) = match scope {
+        Scope::Mint(mint) => ("mint=? AND ts_ms>=? AND ts_ms<?", mint),
+        Scope::Trader(wallet) => ("trader=? AND side=0 AND ts_ms>=? AND ts_ms<?", wallet),
+        Scope::All => unreachable!(),
+    };
+    let mut v = op_page(db, filter, &[&value, &since, &until], p, cov)?;
     v["partial"] = partial.into();
     v["window"] = json!({"sinceMs": since, "untilMs": until});
     Ok(v)
 }
-
+pub fn token_operations(db: &Connection, mint: &str, p: &Params) -> Result<Value> {
+    scoped_operations(db, Scope::Mint(mint), p)
+}
 pub fn wallet_buys(db: &Connection, wallet: &str, p: &Params) -> Result<Value> {
-    let (since, until) = window(db, p)?;
-    let cov = coverage(db, since, until, Some(("trader", wallet)))?;
-    let partial = require_coverage(&cov, p)?;
-    let mut v = op_page(
-        db,
-        "trader=? AND side=0 AND ts_ms>=? AND ts_ms<?",
-        &[&wallet, &since, &until],
-        p,
-        cov,
-    )?;
-    v["partial"] = partial.into();
-    v["window"] = json!({"sinceMs": since, "untilMs": until});
-    Ok(v)
+    scoped_operations(db, Scope::Trader(wallet), p)
 }
 
 fn parse_amount(s: &str, scale: u32) -> Result<i64> {
@@ -345,7 +360,7 @@ pub fn volume_search(db: &Connection, p: &Params) -> Result<Value> {
             )
             .optional()?;
         (
-            d.unwrap_or(if quote == SOL_MINT { 9 } else { 6 }) as u32,
+            d.unwrap_or(known_quote_decimals(&quote).unwrap_or(6) as i64) as u32,
             quote.clone(),
         )
     };
@@ -370,17 +385,17 @@ pub fn volume_search(db: &Connection, p: &Params) -> Result<Value> {
     };
     let since_ms = since * 1000;
     let until_ms = until * 1000;
-    let cov = coverage(db, since_ms, until_ms, None)?;
+    let cov = coverage(db, since_ms, until_ms, Scope::All)?;
     let (b, s, qfilter) = if usd {
         ("buy_usd_micro", "sell_usd_micro", "")
     } else {
-        ("buy_raw", "sell_raw", "quote_mint=?6 AND")
+        ("buy_raw", "sell_raw", "quote_mint=:quote AND")
     };
     let sql = format!(
         "SELECT mint, SUM({b}) AS b, SUM({s}) AS s, SUM(buys), SUM(sells), SUM(usd_missing), SUM({b})+SUM({s}) AS v
-         FROM minute_volume WHERE {qfilter} minute>=?1 AND minute<?2 GROUP BY mint
-         HAVING v>=?3 AND v<=?4 AND (v<?5 OR (v=?5 AND mint>?7))
-         ORDER BY v DESC, mint ASC LIMIT ?8"
+         FROM minute_volume WHERE {qfilter} minute>=:since AND minute<:until GROUP BY mint
+         HAVING v>=:min AND v<=:max AND (v<:cursor_volume OR (v=:cursor_volume AND mint>:cursor_mint))
+         ORDER BY v DESC, mint ASC LIMIT :limit"
     );
     let mut st = db.prepare(&sql)?;
     let map = |r: &Row| -> rusqlite::Result<(String, i64, i64, i64, i64, i64, i64)> {
@@ -396,22 +411,19 @@ pub fn volume_search(db: &Connection, p: &Params) -> Result<Value> {
     };
     let (m0, m1) = (since / 60, until / 60);
     let rows: Vec<_> = if usd {
-        st.query_map(
-            params![m0, m1, min, max, cv, Value::Null.as_str(), cm, lim + 1],
-            map,
-        )?
-        .collect::<Result<_, _>>()?
+        st.query_map(named_params! {":since": m0, ":until": m1, ":min": min, ":max": max, ":cursor_volume": cv, ":cursor_mint": cm, ":limit": lim + 1}, map)?.collect::<Result<_, _>>()?
     } else {
-        st.query_map(params![m0, m1, min, max, cv, quote, cm, lim + 1], map)?
-            .collect::<Result<_, _>>()?
+        st.query_map(named_params! {":since": m0, ":until": m1, ":min": min, ":max": max, ":cursor_volume": cv, ":cursor_mint": cm, ":limit": lim + 1, ":quote": quote}, map)?.collect::<Result<_, _>>()?
     };
-    let usd_missing: i64 = rows.iter().map(|r| r.5).sum();
+    let usd_missing: i64 = db.query_row(
+        "SELECT COALESCE(SUM(usd_missing),0) FROM minute_volume WHERE minute>=?1 AND minute<?2",
+        params![m0, m1],
+        |r| r.get(0),
+    )?;
     let mut cov = cov;
     if usd {
-        cov["usdUnvaluedOperationsInPage"] = usd_missing.into();
-        if usd_missing > 0 {
-            cov["complete"] = false.into();
-        }
+        cov.usd_unvalued_operations = Some(usd_missing);
+        cov.complete &= usd_missing == 0;
     }
     let partial = require_coverage(&cov, p)?;
     let mut items: Vec<Value> = rows
@@ -440,6 +452,43 @@ pub fn volume_search(db: &Connection, p: &Params) -> Result<Value> {
     )
 }
 
+struct LifetimeCoverage {
+    known: bool,
+    complete: bool,
+    created_ms: Option<i64>,
+    reason: Option<String>,
+}
+
+impl Coverage {
+    fn lifetime(db: &Connection, mint: &str) -> Result<LifetimeCoverage> {
+        let stored: Option<(Option<i64>, bool, Option<String>)> = db
+            .query_row(
+                "SELECT created_ms,complete,reason FROM token_coverage WHERE mint=?1",
+                [mint],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let unresolved: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM canonical_trades WHERE mint=?1 AND op_id IS NULL)
+             OR EXISTS(SELECT 1 FROM operations WHERE mint=?1 AND finality IN (0,2,3))",
+            [mint],
+            |r| r.get(0),
+        )?;
+        let known = stored.is_some();
+        let (created_ms, recorded_complete, reason) = stored.unwrap_or((None, false, None));
+        Ok(LifetimeCoverage {
+            known,
+            complete: recorded_complete && !unresolved,
+            created_ms,
+            reason: if recorded_complete && unresolved {
+                Some("unmatched or unverified operations".to_owned())
+            } else {
+                reason
+            },
+        })
+    }
+}
+
 /// Cumul depuis création (pour les signaux), distinct du volume par période.
 pub fn token_totals(db: &Connection, mint: &str, p: &Params) -> Result<Value> {
     let quote = p
@@ -453,29 +502,20 @@ pub fn token_totals(db: &Connection, mint: &str, p: &Params) -> Result<Value> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let c: Option<(Option<i64>, i64, Option<String>)> = db
-        .query_row(
-            "SELECT created_ms,complete,reason FROM token_coverage WHERE mint=?1",
-            [mint],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
+    let c = Coverage::lifetime(db, mint)?;
     let (b, s, nb, ns) = t.unwrap_or((0, 0, 0, 0));
     Ok(json!({"mint": mint, "quoteMint": quote,
         "cumulativeRaw": (b + s).to_string(), "buyRaw": b.to_string(), "sellRaw": s.to_string(), "buys": nb, "sells": ns,
-        "known": c.is_some(),
-        "sinceCreation": {"complete": c.as_ref().is_some_and(|c| c.1 == 1), "createdMs": c.as_ref().and_then(|c| c.0),
-                          "reason": c.and_then(|c| c.2)}}))
+        "known": c.known,
+        "sinceCreation": {"complete": c.complete, "createdMs": c.created_ms, "reason": c.reason}}))
 }
 
 /// Flux interne versionné : opérations publiées par numéro de publication.
 /// `live` est vrai si collecte live et publication dans `max_lag_ms` de la
 /// réception : seules ces opérations peuvent déclencher un signal global.
 pub fn events(db: &Connection, after: i64, lim: i64, max_lag_ms: i64) -> Result<Value> {
-    let sql = format!(
-        "SELECT {OP_COLS}, (SELECT complete FROM token_coverage c WHERE c.mint=o.mint) AS complete
-         FROM operations o WHERE pub_seq > ?1 ORDER BY pub_seq LIMIT ?2"
-    );
+    let sql =
+        format!("SELECT {OP_COLS} FROM operations WHERE pub_seq > ?1 ORDER BY pub_seq LIMIT ?2");
     let mut st = db.prepare(&sql)?;
     let items: Vec<Value> = st
         .query_map(params![after, lim.clamp(1, 5000)], |r| {
@@ -486,12 +526,17 @@ pub fn events(db: &Connection, after: i64, lim: i64, max_lag_ms: i64) -> Result<
             let live =
                 origin_live && matches!((rx, pubm), (Some(a), Some(b)) if b - a <= max_lag_ms);
             v["signalEligible"] = live.into();
-            v["sinceCreationComplete"] = (r.get::<_, Option<i64>>("complete")? == Some(1)).into();
+            v["sinceCreationComplete"] = Coverage::lifetime(db, &r.get::<_, String>("mint")?)
+                .map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?
+                .complete
+                .into();
             Ok(v)
         })?
         .collect::<Result<_, _>>()?;
-    let last: i64 = db.query_row("SELECT IFNULL(MAX(pub_seq),0) FROM operations", [], |r| {
-        r.get(0)
-    })?;
+    let last: i64 = db.query_row(
+        "SELECT CAST(value AS INTEGER) FROM meta WHERE key='publication_high_water'",
+        [],
+        |r| r.get(0),
+    )?;
     Ok(json!({"contract": 1, "items": items, "headSeq": last}))
 }

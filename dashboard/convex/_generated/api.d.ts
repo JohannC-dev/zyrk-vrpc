@@ -10,6 +10,7 @@
 
 import type * as admin from "../admin.js";
 import type * as auth from "../auth.js";
+import type * as crons from "../crons.js";
 import type * as gateway from "../gateway.js";
 import type * as http from "../http.js";
 import type * as keyformat from "../keyformat.js";
@@ -17,6 +18,7 @@ import type * as keys from "../keys.js";
 import type * as lib from "../lib.js";
 import type * as me from "../me.js";
 import type * as usage from "../usage.js";
+import type * as usageProtocol from "../usageProtocol.js";
 import type * as users from "../users.js";
 
 import type {
@@ -28,6 +30,7 @@ import type {
 declare const fullApi: ApiFromModules<{
   admin: typeof admin;
   auth: typeof auth;
+  crons: typeof crons;
   gateway: typeof gateway;
   http: typeof http;
   keyformat: typeof keyformat;
@@ -35,6 +38,7 @@ declare const fullApi: ApiFromModules<{
   lib: typeof lib;
   me: typeof me;
   usage: typeof usage;
+  usageProtocol: typeof usageProtocol;
   users: typeof users;
 }>;
 

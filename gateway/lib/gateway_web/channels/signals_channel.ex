@@ -16,7 +16,8 @@ defmodule GatewayWeb.SignalsChannel do
   @impl true
   def join("signals", _p, socket) do
     Phoenix.PubSub.subscribe(Gateway.PubSub, "system")
-    {:ok, %{replay: false}, assign(socket, subs: %{}, global: 0)}
+    Phoenix.PubSub.subscribe(Gateway.PubSub, "ops")
+    {:ok, %{replay: false}, assign(socket, subs: %{})}
   end
 
   @impl true
@@ -24,10 +25,13 @@ defmodule GatewayWeb.SignalsChannel do
     key = socket.assigns.key
     id = Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)
 
-    with true <-
-           map_size(socket.assigns.subs) < Gateway.RateLimit.limit(key, "subs") ||
-             {:error, :too_many_subscriptions},
-         {:ok, sub} <- Signals.new(id, p) do
+    with {:ok, sub} <- Signals.new(id, p),
+         :ok <-
+           Gateway.Connections.subscribe(
+             socket.transport_pid,
+             self(),
+             Gateway.RateLimit.limit(key, "subs")
+           ) do
       subscribe(sub, socket)
     else
       {:error, r} -> {:reply, {:error, %{reason: r}}, socket}
@@ -39,62 +43,58 @@ defmodule GatewayWeb.SignalsChannel do
       {nil, _} ->
         {:reply, {:error, %{reason: :unknown_subscription}}, socket}
 
-      {sub, rest} ->
+      {_sub, rest} ->
+        Gateway.Connections.release(socket.transport_pid, self())
         socket = assign(socket, :subs, rest)
-
-        socket =
-          if sub.scope == :global,
-            do: dec_global(socket),
-            else: maybe_unsub_token(socket, sub.mint)
 
         {:reply, :ok, socket}
     end
   end
 
-  defp subscribe(%{scope: :global} = sub, socket) do
-    if socket.assigns.global == 0, do: Phoenix.PubSub.subscribe(Gateway.PubSub, "ops")
+  def handle_in("unsubscribe", _, socket),
+    do: {:reply, {:error, %{reason: :unknown_subscription}}, socket}
 
-    socket =
-      assign(socket,
-        subs: Map.put(socket.assigns.subs, sub.id, sub),
-        global: socket.assigns.global + 1
-      )
+  defp subscribe(%{scope: :global} = sub, socket) do
+    socket = assign(socket, subs: Map.put(socket.assigns.subs, sub.id, sub))
 
     {:reply, {:ok, %{id: sub.id, state: "waiting", scope: "global"}}, socket}
   end
 
   defp subscribe(%{scope: :token, mint: mint} = sub, socket) do
-    # S'abonner AVANT de lire le cumul : aucun franchissement perdu entre les deux ;
-    # `fired` empêche la répétition.
-    Phoenix.PubSub.subscribe(Gateway.PubSub, "token:" <> mint)
-
     case Gateway.Rust.get("/internal/v1/tokens/#{mint}/totals", %{quote: sub.quote}) do
-      {:ok, 200, totals} ->
-        {state, sub} = Signals.on_subscribe(sub, totals)
+      {:ok, 200, %{"cumulativeRaw" => raw, "sinceCreation" => %{"complete" => complete}}}
+      when is_boolean(complete) ->
+        case Gateway.Event.nonnegative(raw) do
+          {:ok, cumulative} ->
+            totals = %{cumulative: cumulative, complete: complete}
+            {state, sub} = Signals.on_subscribe(sub, totals)
 
-        if state == :fire,
-          do:
-            push_signal(
-              socket,
-              sub,
-              mint,
-              String.to_integer(totals["cumulativeRaw"]),
-              "already_reached_at_subscribe"
-            )
+            if state == :fire,
+              do:
+                push_signal(
+                  socket,
+                  sub,
+                  mint,
+                  cumulative,
+                  "already_reached_at_subscribe"
+                )
 
-        socket = assign(socket, :subs, Map.put(socket.assigns.subs, sub.id, sub))
+            socket = assign(socket, :subs, Map.put(socket.assigns.subs, sub.id, sub))
 
-        {:reply,
-         {:ok,
-          %{
-            id: sub.id,
-            state: Atom.to_string(if(state == :fire, do: :fired, else: state)),
-            scope: "token"
-          }}, socket}
+            {:reply,
+             {:ok,
+              %{
+                id: sub.id,
+                state: Atom.to_string(if(state == :fire, do: :fired, else: state)),
+                scope: "token"
+              }}, socket}
+
+          :error ->
+            history_unavailable(socket)
+        end
 
       _ ->
-        maybe_unsub_token(socket, mint)
-        {:reply, {:error, %{reason: :history_unavailable}}, socket}
+        history_unavailable(socket)
     end
   end
 
@@ -107,8 +107,8 @@ defmodule GatewayWeb.SignalsChannel do
             push_signal(
               socket,
               sub,
-              ev["mint"],
-              String.to_integer(ev["cumulativeQuoteRawAfter"]),
+              ev.mint,
+              ev.cumulative,
               "live_crossing"
             )
 
@@ -119,7 +119,7 @@ defmodule GatewayWeb.SignalsChannel do
         end
       end)
 
-    {:noreply, assign(socket, :subs, subs)}
+    {:noreply, assign(socket, subs: subs)}
   end
 
   def handle_info({:upstream, s}, socket) do
@@ -136,15 +136,8 @@ defmodule GatewayWeb.SignalsChannel do
     push(socket, "signal", Signals.payload(sub, mint, cum, basis))
   end
 
-  defp dec_global(socket) do
-    n = socket.assigns.global - 1
-    if n == 0, do: Phoenix.PubSub.unsubscribe(Gateway.PubSub, "ops")
-    assign(socket, :global, n)
-  end
-
-  defp maybe_unsub_token(socket, mint) do
-    still = Enum.any?(socket.assigns.subs, fn {_, s} -> s.mint == mint end)
-    unless still, do: Phoenix.PubSub.unsubscribe(Gateway.PubSub, "token:" <> mint)
-    socket
+  defp history_unavailable(socket) do
+    Gateway.Connections.release(socket.transport_pid, self())
+    {:reply, {:error, %{reason: :history_unavailable}}, socket}
   end
 end

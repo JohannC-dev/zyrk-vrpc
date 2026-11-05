@@ -16,6 +16,7 @@ if config_env() == :prod do
     check_origin: false
 
   config :gateway,
+    usage_store_path: System.get_env("USAGE_STORE_PATH", "/data/usage.dets"),
     rust_url: System.get_env("RUST_API_URL", "http://token-api:8787"),
     internal_token: fetch.("INTERNAL_TOKEN"),
     convex_site_url: fetch.("CONVEX_SITE_URL"),

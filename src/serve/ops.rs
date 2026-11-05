@@ -13,18 +13,41 @@ pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[repr(i64)]
 pub enum Side {
-    Buy,
-    Sell,
+    Buy = 0,
+    Sell = 1,
 }
 
 /// Origine de collecte : `Live` (flux WS reçu en direct) ou `Catchup`
 /// (archive, rattrapage). Les signaux globaux ignorent `Catchup`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
 pub enum Origin {
     Catchup = 0,
     Live = 1,
 }
+
+macro_rules! sql_enum {
+    ($ty:ty, $($variant:path = $value:literal),+ $(,)?) => {
+        impl rusqlite::types::ToSql for $ty {
+            fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+                Ok((*self as i64).into())
+            }
+        }
+        impl rusqlite::types::FromSql for $ty {
+            fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+                match value.as_i64()? {
+                    $($value => Ok($variant),)+
+                    _ => Err(rusqlite::types::FromSqlError::OutOfRange(value.as_i64()?)),
+                }
+            }
+        }
+    };
+}
+pub(crate) use sql_enum;
+sql_enum!(Side, Side::Buy = 0, Side::Sell = 1);
+sql_enum!(Origin, Origin::Catchup = 0, Origin::Live = 1);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Op {
@@ -112,6 +135,10 @@ pub fn quote_decimals(row: &Value, quote_mint: &str) -> Option<u8> {
     if let Some(d) = row.get("quoteDecimals").and_then(Value::as_u64) {
         return u8::try_from(d).ok();
     }
+    known_quote_decimals(quote_mint)
+}
+
+pub fn known_quote_decimals(quote_mint: &str) -> Option<u8> {
     match quote_mint {
         SOL_MINT => Some(9),
         USDC_MINT => Some(6),
@@ -207,7 +234,10 @@ pub fn row_ops(row: &Value, origin: Origin, out: &mut Vec<Op>) -> RowOutcome {
         let side = match op.get("action").and_then(Value::as_str) {
             Some("buy") => Side::Buy,
             Some("sell") => Side::Sell,
-            _ => continue,
+            _ => {
+                o.skipped_ops += 1;
+                continue;
+            }
         };
         let (Some(t), Some(q)) = (
             op.get("tokenAmount").and_then(|v| raw_units(v, dec_t)),

@@ -10,13 +10,14 @@ defmodule Gateway.Application do
 
     workers =
       if Application.get_env(:gateway, :start_workers, true) do
-        [Gateway.Keys, Gateway.Usage, Gateway.EventPoller]
+        [Gateway.Keys, Gateway.EventPoller]
       else
         []
       end
 
     children =
-      [{Phoenix.PubSub, name: Gateway.PubSub}] ++ workers ++ [GatewayWeb.Endpoint]
+      [{Phoenix.PubSub, name: Gateway.PubSub}, Gateway.Connections, Gateway.Usage] ++
+        workers ++ [GatewayWeb.Endpoint]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Gateway.Supervisor)
   end

@@ -6,13 +6,17 @@ defmodule Gateway.SignalsTest do
   @sol "So11111111111111111111111111111111111111112"
 
   defp ev(cum, amount, opts \\ []) do
-    %{
-      "mint" => Keyword.get(opts, :mint, @mint),
-      "quote" => %{"mint" => @sol, "raw" => Integer.to_string(amount)},
-      "cumulativeQuoteRawAfter" => Integer.to_string(cum),
-      "signalEligible" => Keyword.get(opts, :live, true),
-      "sinceCreationComplete" => Keyword.get(opts, :complete, true)
-    }
+    {:ok, event} =
+      Gateway.Event.parse(%{
+        "publishSeq" => 1,
+        "mint" => Keyword.get(opts, :mint, @mint),
+        "quote" => %{"mint" => @sol, "raw" => Integer.to_string(amount)},
+        "cumulativeQuoteRawAfter" => Integer.to_string(cum),
+        "signalEligible" => Keyword.get(opts, :live, true),
+        "sinceCreationComplete" => Keyword.get(opts, :complete, true)
+      })
+
+    event
   end
 
   test "threshold parsing is exact" do
@@ -24,14 +28,14 @@ defmodule Gateway.SignalsTest do
 
   test "targeted: immediate when already reached, then never repeated" do
     {:ok, s} = Signals.new("a", %{"scope" => "token", "mint" => @mint, "threshold" => "1"})
-    totals = %{"cumulativeRaw" => "2000000000", "sinceCreation" => %{"complete" => true}}
+    totals = %{cumulative: 2_000_000_000, complete: true}
     assert {:fire, s} = Signals.on_subscribe(s, totals)
     assert {:none, _} = Signals.on_event(s, ev(3_000_000_000, 1_000_000_000))
   end
 
   test "targeted: incomplete cumulative stays pending and never fires" do
     {:ok, s} = Signals.new("a", %{"scope" => "token", "mint" => @mint, "threshold" => "1"})
-    totals = %{"cumulativeRaw" => "0", "sinceCreation" => %{"complete" => false}}
+    totals = %{cumulative: 0, complete: false}
     assert {:pending_incomplete, s} = Signals.on_subscribe(s, totals)
     assert {:none, _} = Signals.on_event(s, ev(2_000_000_000, 2_000_000_000, complete: false))
   end
@@ -40,7 +44,7 @@ defmodule Gateway.SignalsTest do
     {:ok, s} = Signals.new("a", %{"scope" => "token", "mint" => @mint, "threshold" => "1"})
 
     {:wait, s} =
-      Signals.on_subscribe(s, %{"cumulativeRaw" => "1", "sinceCreation" => %{"complete" => true}})
+      Signals.on_subscribe(s, %{cumulative: 1, complete: true})
 
     assert {:none, s} = Signals.on_event(s, ev(500_000_000, 499_999_999))
     assert {:fire, s} = Signals.on_event(s, ev(1_200_000_000, 700_000_000))
@@ -61,5 +65,22 @@ defmodule Gateway.SignalsTest do
   test "rejects invalid mint" do
     assert {:error, :invalid_mint} =
              Signals.new("x", %{"scope" => "token", "mint" => "../x", "threshold" => "1"})
+  end
+
+  test "malformed event quantities are rejected and null cumulative is safe" do
+    raw = %{
+      "publishSeq" => 1,
+      "mint" => @mint,
+      "quote" => %{"mint" => @sol, "raw" => "bad"},
+      "cumulativeQuoteRawAfter" => "1",
+      "signalEligible" => true,
+      "sinceCreationComplete" => true
+    }
+
+    assert :error = Gateway.Event.parse(raw)
+    raw = put_in(raw, ["quote", "raw"], "1") |> Map.put("cumulativeQuoteRawAfter", nil)
+    assert {:ok, event} = Gateway.Event.parse(raw)
+    assert {:ok, sub} = Signals.new("a", %{"scope" => "global", "threshold" => "1"})
+    assert {:none, _} = Signals.on_event(sub, event)
   end
 end

@@ -15,7 +15,7 @@ defmodule GatewayWeb.HealthController do
         Gateway.Keys.verify("thk_probe_" <> String.duplicate("0", 32))
       )
 
-    upstream = Gateway.Rust.status()["upstream"]
+    upstream = Gateway.EventPoller.status()["upstream"]
     body = %{ready: keys_fresh, keysFresh: keys_fresh, upstream: upstream}
     conn |> put_status(if(keys_fresh, do: 200, else: 503)) |> json(body)
   end

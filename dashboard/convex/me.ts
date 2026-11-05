@@ -6,6 +6,6 @@ export const get = query({
   handler: async (ctx) => {
     const u = await currentUser(ctx);
     if (!u) return null;
-    return { email: u.email, role: u.role ?? "user", status: u.status ?? "pending", limits: u.limits ?? DEFAULT_LIMITS };
+    return { email: u.email, role: u.role, status: u.status, limits: u.limits ?? DEFAULT_LIMITS };
   },
 });

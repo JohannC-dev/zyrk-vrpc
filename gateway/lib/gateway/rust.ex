@@ -9,17 +9,26 @@ defmodule Gateway.Rust do
     base = Application.fetch_env!(:gateway, :rust_url)
     token = Application.fetch_env!(:gateway, :internal_token)
 
-    case Req.get(base <> path,
-           params: params,
-           auth: {:bearer, token},
-           receive_timeout: 15_000,
-           retry: false,
-           decode_body: true
+    opts = Application.get_env(:gateway, :rust_req_options, [])
+
+    case Req.get(
+           base <> path,
+           Keyword.merge(
+             [
+               params: params,
+               auth: {:bearer, token},
+               receive_timeout: 15_000,
+               retry: false,
+               decode_body: true
+             ],
+             opts
+           )
          ) do
       {:ok, %{status: status, body: body} = r} ->
-        case contract(r) do
-          v when v in @contracts -> {:ok, status, body}
-          v -> {:error, {:contract_mismatch, v}}
+        case {status, contract(r)} do
+          {401, _} -> {:error, :upstream_unauthorized}
+          {_, v} when v in @contracts -> {:ok, status, body}
+          {_, v} -> {:error, {:contract_mismatch, v}}
         end
 
       {:error, e} ->
@@ -29,14 +38,14 @@ defmodule Gateway.Rust do
 
   defp contract(r) do
     case Req.Response.get_header(r, "x-contract-version") do
-      [v | _] -> String.to_integer(v)
-      _ -> nil
+      [v | _] ->
+        case Integer.parse(v) do
+          {n, ""} -> n
+          _ -> nil
+        end
+
+      _ ->
+        nil
     end
   end
-
-  def status do
-    :persistent_term.get({__MODULE__, :status}, %{"upstream" => "unknown"})
-  end
-
-  def put_status(s), do: :persistent_term.put({__MODULE__, :status}, s)
 end

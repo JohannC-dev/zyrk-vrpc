@@ -5,5 +5,5 @@ pub mod packed;
 pub mod packed2;
 pub mod pumpapi;
 pub mod rpc;
-pub mod store;
 pub mod serve;
+pub mod store;

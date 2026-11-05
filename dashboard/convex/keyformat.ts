@@ -8,6 +8,10 @@ export async function sha256Hex(s: string): Promise<string> {
   return hex(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s))));
 }
 
+export function keyPreview(keyId: string): string {
+  return `thk_${keyId}_…`;
+}
+
 export async function generateKey(): Promise<{ key: string; keyId: string; hash: string }> {
   const id = new Uint8Array(8);
   const secret = new Uint8Array(32);

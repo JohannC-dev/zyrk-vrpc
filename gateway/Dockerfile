@@ -18,6 +18,8 @@ RUN apk add --no-cache libstdc++ libgcc ncurses-libs openssl ca-certificates tin
 ENV LANG=C.UTF-8 MIX_ENV=prod PORT=4000
 WORKDIR /app
 COPY --from=build --chown=app:app /app/_build/prod/rel/gateway ./
+RUN mkdir -p /data && chown app:app /data
+VOLUME /data
 USER app
 EXPOSE 4000
 # SIGTERM : drainage HTTP borné 15 s, fermeture WS 10 s.

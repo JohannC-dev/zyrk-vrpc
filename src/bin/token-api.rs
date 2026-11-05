@@ -16,7 +16,7 @@ use std::{
 };
 use token_history::serve::{
     db::{Writer, now_ms},
-    finality::{RpcSource, verify_pass},
+    finality::{FinalizedSource, RpcSource, SLOT_SKIPPED, reconcile, store_block, verify_pass},
     http::{HttpConfig, serve},
     journal::{import_gaps, tail_once},
     ops::Origin,
@@ -85,53 +85,115 @@ fn run(a: &Args) -> Result<()> {
     };
     let (s2, d2) = (stop.clone(), draining.clone());
     let http = thread::spawn(move || serve(&listen, cfg, s2, d2));
-    let mut src = rpc_source()?;
-    if src.is_none() {
+    let src = rpc_source()?;
+    let (request_tx, request_rx) = std::sync::mpsc::sync_channel::<Option<u64>>(1);
+    let (result_tx, result_rx) = std::sync::mpsc::sync_channel(1);
+    let worker = src.map(|RpcSource(rpc)| {
+        let cancel = term.clone();
+        thread::spawn(move || {
+            let mut source = RpcSource(rpc.cancellable(cancel.clone()));
+            while !cancel.load(Ordering::Relaxed) {
+                let Ok(request) = request_rx.recv_timeout(Duration::from_millis(100)) else {
+                    continue;
+                };
+                let result = match request {
+                    None => source.finalized_slot().map(|head| (head, None)),
+                    Some(slot) => source
+                        .finalized_block(slot)
+                        .map(|block| (slot, Some(block))),
+                };
+                if result_tx.send(result).is_err() {
+                    break;
+                }
+            }
+        })
+    });
+    if worker.is_none() {
         w.set_meta(
             "verifier_error",
             "no finality source configured (TOKEN_HISTORY_RPC)",
         )?;
-        eprintln!(
-            "{}",
-            json!({"warning": "no finality source: nothing will be published"})
-        );
     }
+    let mut in_flight = false;
+    let mut head: Option<u64> = None;
     let mut last_gaps = Instant::now() - Duration::from_secs(3600);
     let mut last_purge = Instant::now() - Duration::from_secs(86_400);
-    let mut backoff = Duration::from_millis(250);
+    let mut fatal = None;
     while !term.load(Ordering::Relaxed) {
-        w.set_meta("writer_heartbeat_ms", &now_ms().to_string())?;
-        let rows = tail_once(&mut w, &thp2, 64 << 20)?;
-        if last_gaps.elapsed() > Duration::from_secs(60) {
-            import_gaps(&mut w, &thp2)?;
-            last_gaps = Instant::now();
-        }
-        if let Some(s) = src.as_mut() {
-            match verify_pass(&mut w, s, 200) {
-                Ok(st) if st.published > 0 || st.mismatched > 0 => {
-                    eprintln!("{}", json!({"rows": rows, "verify": format!("{st:?}")}));
-                    backoff = Duration::from_millis(250);
+        let cycle = (|| -> Result<()> {
+            w.set_meta("writer_heartbeat_ms", &now_ms().to_string())?;
+            tail_once(&mut w, &thp2, 64 << 20)?;
+            reconcile(&mut w)?;
+            if last_gaps.elapsed() > Duration::from_secs(60) {
+                import_gaps(&mut w, &thp2)?;
+                last_gaps = Instant::now();
+            }
+            let result = match result_rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) if worker.is_some() => {
+                    bail!("finality worker stopped unexpectedly");
                 }
-                Ok(_) => backoff = Duration::from_millis(250),
-                Err(e) => {
-                    eprintln!("{}", json!({"verifier_error": format!("{e:#}")}));
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                Err(_) => None,
+            };
+            if let Some(result) = result {
+                in_flight = false;
+                match result {
+                    Ok((value, None)) => {
+                        head = Some(value);
+                        w.verifier_ok()?;
+                    }
+                    Ok((slot, Some(block))) => {
+                        if let Some(block) = block {
+                            store_block(&mut w, &block)?;
+                        } else {
+                            w.db.execute(
+                                "INSERT OR REPLACE INTO slot_proofs VALUES(?1,NULL,NULL,?2,0,?3)",
+                                rusqlite::params![slot as i64, SLOT_SKIPPED, now_ms()],
+                            )?;
+                        }
+                        reconcile(&mut w)?;
+                        w.verifier_ok()?;
+                    }
+                    Err(e) => {
+                        w.set_meta("verifier_error", &format!("{e:#}"))?;
+                        head = None;
+                    }
                 }
             }
+            if worker.is_some() && !in_flight {
+                let slot = if let Some(h) = head {
+                    w.db.query_row("SELECT MIN(o.slot) FROM operations o LEFT JOIN slot_proofs p ON p.slot=o.slot WHERE o.finality=0 AND p.slot IS NULL AND o.slot<=?1", [h as i64], |r| r.get::<_, Option<i64>>(0))?.map(|s| s as u64)
+                } else {
+                    None
+                };
+                if slot.is_none() {
+                    head = None;
+                }
+                request_tx.send(slot)?;
+                in_flight = true;
+            }
+            if last_purge.elapsed() > Duration::from_secs(3600) {
+                w.purge(retention, now_ms())?;
+                last_purge = Instant::now();
+            }
+            Ok(())
+        })();
+        if let Err(e) = cycle {
+            eprintln!("{}", json!({"writer_error": format!("{e:#}")}));
+            let _ = w.set_meta("writer_error", &format!("{e:#}"));
+            let transient = e.chain().any(|cause| matches!(cause.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(code, _)) if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)));
+            if !transient {
+                fatal = Some(e);
+                term.store(true, Ordering::Relaxed);
+            }
+        } else {
+            let _ = w.set_meta("writer_error", "");
         }
-        if last_purge.elapsed() > Duration::from_secs(3600) {
-            let (o, m) = w.purge(retention, now_ms())?;
-            eprintln!(
-                "{}",
-                json!({"purged_ops": o, "purged_minutes": m, "retention_days": retention})
-            );
-            last_purge = Instant::now();
-        }
-        // Sommeil interruptible.
-        let t = Instant::now();
-        while t.elapsed() < backoff && !term.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(50));
-        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    drop(request_tx);
+    if let Some(worker) = worker {
+        let _ = worker.join();
     }
     // Arrêt : la dernière transaction est commitée ; on draine l'HTTP (borné).
     eprintln!("{}", json!({"shutdown": "draining"}));
@@ -141,6 +203,9 @@ fn run(a: &Args) -> Result<()> {
     stop.store(true, Ordering::Relaxed);
     let _ = http.join();
     eprintln!("{}", json!({"shutdown": "clean"}));
+    if let Some(e) = fatal {
+        return Err(e);
+    }
     Ok(())
 }
 

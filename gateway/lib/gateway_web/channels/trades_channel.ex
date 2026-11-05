@@ -2,19 +2,24 @@ defmodule GatewayWeb.TradesChannel do
   @moduledoc "Streaming des opérations finalisées d'un token demandé explicitement."
   use Phoenix.Channel
 
-  @mint ~r/^[1-9A-HJ-NP-Za-km-z]{32,44}$/
-
   @impl true
   def join("trades:" <> mint, _params, socket) do
     cond do
-      not Regex.match?(@mint, mint) ->
+      not Gateway.Address.valid?(mint) ->
         {:error, %{reason: "invalid_mint"}}
+
+      Gateway.Connections.subscribe(
+        socket.transport_pid,
+        self(),
+        Gateway.RateLimit.limit(socket.assigns.key, "subs")
+      ) != :ok ->
+        {:error, %{reason: "too_many_subscriptions"}}
 
       true ->
         Phoenix.PubSub.subscribe(Gateway.PubSub, "token:" <> mint)
         Phoenix.PubSub.subscribe(Gateway.PubSub, "system")
 
-        {:ok, %{mint: mint, upstream: Gateway.Rust.status()["upstream"], replay: false},
+        {:ok, %{mint: mint, upstream: Gateway.EventPoller.status()["upstream"], replay: false},
          assign(socket, :mint, mint)}
     end
   end
@@ -22,7 +27,7 @@ defmodule GatewayWeb.TradesChannel do
   @impl true
   def handle_info({:op, ev}, socket) do
     Gateway.Usage.incr(socket.assigns.key["keyId"], :ws_messages)
-    push(socket, "trade", Map.drop(ev, ["signalEligible", "sinceCreationComplete"]))
+    push(socket, "trade", Map.drop(ev.raw, ["signalEligible", "sinceCreationComplete"]))
     {:noreply, socket}
   end
 

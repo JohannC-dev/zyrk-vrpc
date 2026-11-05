@@ -18,10 +18,10 @@ defmodule Gateway.Signals do
 
   @sol "So11111111111111111111111111111111111111112"
 
-  @addr ~r/^[1-9A-HJ-NP-Za-km-z]{32,44}$/
-
   def new(id, %{"scope" => "token", "mint" => mint, "threshold" => t} = p) when is_binary(mint) do
-    if Regex.match?(@addr, mint), do: build(id, :token, mint, t, p), else: {:error, :invalid_mint}
+    if Gateway.Address.valid?(mint),
+      do: build(id, :token, mint, t, p),
+      else: {:error, :invalid_mint}
   end
 
   def new(id, %{"scope" => "global", "threshold" => t} = p), do: build(id, :global, nil, t, p)
@@ -32,7 +32,7 @@ defmodule Gateway.Signals do
     decimals = p["quoteDecimals"] || 9
 
     with true <-
-           is_binary(quote_mint) and (quote_mint == @sol or Regex.match?(@addr, quote_mint)),
+           is_binary(quote_mint) and (quote_mint == @sol or Gateway.Address.valid?(quote_mint)),
          true <- is_integer(decimals) and decimals in 0..18,
          {:ok, raw} <- parse_threshold(t, decimals),
          true <- raw > 0 do
@@ -63,8 +63,8 @@ defmodule Gateway.Signals do
 
   @doc "À l'abonnement ciblé : `{:fire, sub}`, `{:wait, sub}` ou `{:pending_incomplete, sub}`."
   def on_subscribe(%{scope: :token} = s, totals) do
-    cum = String.to_integer(totals["cumulativeRaw"] || "0")
-    complete = get_in(totals, ["sinceCreation", "complete"]) == true
+    cum = totals.cumulative
+    complete = totals.complete
 
     cond do
       not complete -> {:pending_incomplete, s}
@@ -77,13 +77,13 @@ defmodule Gateway.Signals do
 
   @doc "Sur une opération publiée : `{:fire, sub}` ou `{:none, sub}`."
   def on_event(s, ev) do
-    mint = ev["mint"]
-    cum = String.to_integer(ev["cumulativeQuoteRawAfter"] || "0")
-    amount = String.to_integer(get_in(ev, ["quote", "raw"]) || "0")
-    prev = cum - amount
+    mint = ev.mint
+    cum = ev.cumulative
+    amount = ev.amount
+    prev = if is_integer(cum), do: cum - amount, else: nil
 
     relevant =
-      get_in(ev, ["quote", "mint"]) == s.quote and ev["sinceCreationComplete"] == true and
+      is_integer(cum) and ev.quote_mint == s.quote and ev.complete and
         not MapSet.member?(s.fired, mint) and (s.scope == :global or s.mint == mint)
 
     cond do
@@ -91,7 +91,7 @@ defmodule Gateway.Signals do
         {:none, s}
 
       # Ciblé : premier franchissement live. Global : franchissement live strict.
-      ev["signalEligible"] == true and prev < s.threshold and cum >= s.threshold ->
+      ev.eligible and prev < s.threshold and cum >= s.threshold ->
         {:fire, %{s | fired: MapSet.put(s.fired, mint)}}
 
       true ->

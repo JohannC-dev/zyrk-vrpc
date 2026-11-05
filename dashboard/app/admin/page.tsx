@@ -2,7 +2,6 @@
 import { useState } from "react";
 import { useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
-import type { Id } from "@/convex/_generated/dataModel";
 import { Nav } from "@/components/nav";
 
 type Status = "pending" | "active" | "refused" | "suspended";
@@ -36,13 +35,13 @@ export default function Admin() {
               <td>
                 <LimitsEditor
                   value={u.limits}
-                  onSave={(l) => void setLimits({ userId: u.id as Id<"users">, limits: l })}
+                  onSave={(l) => void setLimits({ userId: u.id, limits: l })}
                 />
               </td>
               <td style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                {u.status !== "active" && <button onClick={() => void setStatus({ userId: u.id as Id<"users">, status: "active" })}>Approuver</button>}
-                {u.status === "pending" && <button onClick={() => void setStatus({ userId: u.id as Id<"users">, status: "refused" })}>Refuser</button>}
-                {u.status === "active" && <button onClick={() => void setStatus({ userId: u.id as Id<"users">, status: "suspended" })}>Suspendre</button>}
+                {u.status !== "active" && <button onClick={() => void setStatus({ userId: u.id, status: "active" })}>Approuver</button>}
+                {u.status === "pending" && <button onClick={() => void setStatus({ userId: u.id, status: "refused" })}>Refuser</button>}
+                {u.status === "active" && <button onClick={() => void setStatus({ userId: u.id, status: "suspended" })}>Suspendre</button>}
               </td>
             </tr>
           ))}

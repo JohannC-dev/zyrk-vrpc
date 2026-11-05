@@ -18,5 +18,3 @@ USER app
 VOLUME /data
 ENTRYPOINT ["/sbin/tini", "--"]
 CMD ["token-api", "run", "--data", "/data/serve", "--thp2", "/data/thp2", "--listen", "0.0.0.0:8787"]
-# wget de busybox : pas de curl à embarquer.
-HEALTHCHECK --interval=15s --timeout=3s --start-period=30s CMD wget -q -O /dev/null http://127.0.0.1:8787/health/live || exit 1

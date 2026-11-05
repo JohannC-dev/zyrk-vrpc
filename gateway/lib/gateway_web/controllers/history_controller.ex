@@ -7,7 +7,6 @@ defmodule GatewayWeb.HistoryController do
   use Phoenix.Controller, formats: [:json]
 
   @window ~w(since_ms until_ms limit cursor allow_partial)
-  @mint ~r/^[1-9A-HJ-NP-Za-km-z]{32,44}$/
 
   def token_operations(conn, %{"mint" => m} = p),
     do: proxy(conn, m, "/internal/v1/tokens/#{m}/operations", p, @window)
@@ -29,7 +28,7 @@ defmodule GatewayWeb.HistoryController do
       )
 
   defp proxy(conn, addr, path, params, allowed) do
-    if addr && not Regex.match?(@mint, addr) do
+    if addr && not Gateway.Address.valid?(addr) do
       conn |> put_status(400) |> json(%{error: "invalid_address"})
     else
       case Gateway.Rust.get(path, Map.take(params, allowed)) do

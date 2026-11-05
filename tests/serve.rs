@@ -360,7 +360,7 @@ fn backup_and_schema_guard() -> Result<()> {
     let b = rusqlite::Connection::open(&to)?;
     assert_eq!(
         b.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
-        1
+        token_history::serve::db::SCHEMA_VERSION
     );
     // Une base d'un schéma futur refuse un binaire plus ancien (rollback image != données).
     w.db.pragma_update(None, "user_version", 99)?;
@@ -406,5 +406,72 @@ fn real_finalized_block_matches_pumpapi_example() -> Result<()> {
     w.ingest_rows([&example()], Origin::Catchup, None)?;
     let st = verify_pass(&mut w, &mut One(b), 10)?;
     assert_eq!((st.verified, st.mismatched, st.published), (2, 0, 2));
+    Ok(())
+}
+
+#[test]
+fn canonical_identity_and_missing_coverage() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut w = Writer::open(dir.path())?;
+    let row = buy_row("identity", 100, 120_000, "1", BUYER);
+    w.ingest_rows([&row], Origin::Live, None)?;
+    let mut wrong = trade("identity", 0, 0, true, 1_000_500_000, 1_000_000_000);
+    wrong.instrument.quote = token_history::serve::ops::USDC_MINT.into();
+    let mut src = Fake {
+        head: 100,
+        blocks: HashMap::from([(100, vec![wrong])]),
+        calls: 0,
+    };
+    verify_pass(&mut w, &mut src, 1)?;
+    assert_eq!(
+        query::events(&w.db, 0, 100, 1000)?["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let c = serde_json::to_value(query::coverage(
+        &w.db,
+        0,
+        200_000,
+        query::Scope::Mint(MINT),
+    )?)?;
+    assert_eq!(c["complete"], false);
+    assert_eq!(c["missingCanonicalOperations"], 1);
+    assert_eq!(
+        query::token_totals(&w.db, MINT, &p(""))?["sinceCreation"]["complete"],
+        false
+    );
+    Ok(())
+}
+
+#[test]
+fn usd_coverage_is_independent_of_filters_and_cursor() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let w = Writer::open(dir.path())?;
+    w.db.execute(
+        "INSERT INTO minute_volume VALUES(?1,?2,1,0,1,0,1,0,0,1)",
+        rusqlite::params![MINT, SOL_MINT],
+    )?;
+    let result = query::volume_search(
+        &w.db,
+        &p("since=60&until=120&currency=USD&min=1&allow_partial=true"),
+    )?;
+    assert_eq!(result["items"].as_array().unwrap().len(), 0);
+    assert_eq!(result["partial"], true);
+    assert_eq!(result["coverage"]["usdUnvaluedOperations"], 1);
+    Ok(())
+}
+
+#[test]
+fn publication_head_survives_retention() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut w = Writer::open(dir.path())?;
+    w.db.execute(
+        "UPDATE meta SET value='7' WHERE key='publication_high_water'",
+        [],
+    )?;
+    w.purge(1, 200_000_000)?;
+    assert_eq!(query::events(&w.db, 7, 10, 1000)?["headSeq"], 7);
     Ok(())
 }

@@ -1,0 +1,10 @@
+{
+  "key": "thk_0123456789abcdef_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "keyId": "0123456789abcdef",
+  "hash": "c9ffa326edc99462c0e2953efba6e35b776312aeccd8b3c996308c727372d369",
+  "invalid": [
+    "THK_0123456789ABCDEF_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "thk_0123456789abcdef_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0",
+    "thk_bad_secret"
+  ]
+}

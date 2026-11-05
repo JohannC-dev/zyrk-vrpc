@@ -5,20 +5,26 @@
 # par la CI (scripts/coolify-deploy.sh) via l'API Coolify.
 services:
   thp2-live:
-    image: ghcr.io/OWNER/token-history-rust:${RUST_SHA:?}
+    image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
     command: ["history2", "live", "/data/thp2"]
     volumes: ["rust-data:/data"]
     stop_grace_period: 30s
     restart: unless-stopped
 
   token-api:
-    image: ghcr.io/OWNER/token-history-rust:${RUST_SHA:?}
+    image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
     command: ["token-api", "run", "--data", "/data/serve", "--thp2", "/data/thp2",
               "--listen", "0.0.0.0:8787", "--retention-days", "${RETENTION_DAYS:-30}"]
     environment:
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?}
       TOKEN_HISTORY_RPC: ${TOKEN_HISTORY_RPC:?}
     volumes: ["rust-data:/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8787/health/live || exit 1"]
+      interval: 15s
+      timeout: 3s
+      start_period: 30s
+      retries: 3
     stop_grace_period: 30s
     restart: unless-stopped
 

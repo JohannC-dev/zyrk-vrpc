@@ -3,7 +3,7 @@
 //! Un seul écrivain (verrou fichier exclusif), lecteurs multiples en WAL.
 //! Chaque lot d'écriture est une transaction : un crash laisse soit l'état
 //! précédent, soit l'état suivant, jamais un mélange.
-use super::ops::{Op, Origin, RowOutcome, Side, row_ops};
+use super::ops::{Op, Origin, RowOutcome, row_ops, sql_enum};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
 use serde_json::Value;
@@ -13,8 +13,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-/// Version du schéma. Les migrations sont strictement additives.
-pub const SCHEMA_VERSION: i64 = 1;
+/// Version du schéma.
+pub const SCHEMA_VERSION: i64 = 3;
 
 const MIGRATIONS: &[&str] = &[
     // v1
@@ -56,13 +56,42 @@ const MIGRATIONS: &[&str] = &[
      CREATE TABLE gaps(from_ms INTEGER NOT NULL, to_ms INTEGER NOT NULL, reason TEXT NOT NULL, source TEXT NOT NULL,
        UNIQUE(from_ms, to_ms, source));
      CREATE TABLE sources(name TEXT PRIMARY KEY, position INTEGER NOT NULL);",
+    "ALTER TABLE canonical_trades ADD COLUMN quote_mint TEXT;
+     ALTER TABLE canonical_trades ADD COLUMN base_decimals INTEGER;
+     ALTER TABLE canonical_trades ADD COLUMN quote_decimals INTEGER;
+     ALTER TABLE canonical_trades ADD COLUMN ts_ms INTEGER;
+     INSERT INTO meta(key,value) SELECT 'publication_high_water', CAST(IFNULL(MAX(pub_seq),0) AS TEXT) FROM operations;",
+    // Existing v1 proofs did not retain the quote instrument. Withdraw all
+    // prior publications and re-fetch proofs; retained aggregates cannot be
+    // reconstructed after retention, so lifetime coverage stays conservative.
+    "UPDATE meta SET value=CAST(MAX(CAST(value AS INTEGER), (SELECT IFNULL(MAX(pub_seq),0) FROM operations)) AS TEXT) WHERE key='publication_high_water';
+     INSERT OR IGNORE INTO gaps(from_ms,to_ms,reason,source)
+       SELECT 0,MAX(COALESCE((SELECT MAX(ts_ms) FROM operations),0),CAST(unixepoch('subsec')*1000 AS INTEGER))+1,'legacy proofs require re-verification','schema migration'
+       WHERE EXISTS(SELECT 1 FROM slot_proofs);
+     UPDATE token_coverage SET complete=0, reason='legacy proofs require re-verification';
+     DELETE FROM minute_volume;
+     DELETE FROM token_totals;
+     DELETE FROM canonical_trades;
+     DELETE FROM slot_proofs;
+     UPDATE operations SET finality=0, tx_index=NULL, event_index=NULL, ord=NULL,
+       pub_seq=NULL, published_ms=NULL, cum_quote_after=NULL;",
 ];
 
-pub const FIN_PENDING: i64 = 0;
-pub const FIN_VERIFIED: i64 = 1;
-pub const FIN_MISMATCH: i64 = 2;
-pub const FIN_UNVERIFIABLE: i64 = 3;
-
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(i64)]
+pub enum Finality {
+    Pending = 0,
+    Verified = 1,
+    Mismatch = 2,
+    Unverifiable = 3,
+}
+sql_enum!(
+    Finality,
+    Finality::Pending = 0,
+    Finality::Verified = 1,
+    Finality::Mismatch = 2,
+    Finality::Unverifiable = 3
+);
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -99,7 +128,10 @@ pub fn open_read(path: &Path) -> Result<Connection> {
     )?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    ensure!(v >= 1 && v <= SCHEMA_VERSION, "schéma {v} non supporté");
+    ensure!(
+        v == SCHEMA_VERSION,
+        "schéma {v} non supporté : migration requise"
+    );
     Ok(db)
 }
 
@@ -170,10 +202,26 @@ impl Writer {
             {
                 tx.execute(
                     "INSERT INTO token_coverage(mint,created_ms,created_slot,complete,reason)
-                     VALUES(?1,?2,?3,1,NULL) ON CONFLICT(mint) DO UPDATE SET
+                     VALUES(?1,?2,?3,NOT EXISTS(SELECT 1 FROM gaps WHERE to_ms>?2),CASE WHEN EXISTS(SELECT 1 FROM gaps WHERE to_ms>?2) THEN 'collection gap' END) ON CONFLICT(mint) DO UPDATE SET
                        created_ms=excluded.created_ms, created_slot=excluded.created_slot",
                     params![m, ts, row.get("block").and_then(Value::as_i64)],
                 )?;
+            }
+            if o.skipped_ops > 0 {
+                let (from, to) = row
+                    .get("timestamp")
+                    .and_then(Value::as_i64)
+                    .and_then(|ts| ts.checked_add(1).map(|to| (ts, to)))
+                    .unwrap_or((0, i64::MAX));
+                tx.execute(
+                    "INSERT OR IGNORE INTO gaps VALUES(?1,?2,'provider operations skipped','provider normalization')",
+                    params![from, to],
+                )?;
+                if let Some(mint) = row.get("mint").and_then(Value::as_str) {
+                    tx.execute("INSERT INTO token_coverage(mint,complete,reason) VALUES(?1,0,'provider operations skipped') ON CONFLICT(mint) DO UPDATE SET complete=0, reason='provider operations skipped'", [mint])?;
+                } else {
+                    tx.execute("UPDATE token_coverage SET complete=0, reason='unattributed provider operations skipped' WHERE created_ms < ?1", [to])?;
+                }
             }
             for op in &ops {
                 if insert_op(&tx, op, now)? {
@@ -243,7 +291,7 @@ impl Writer {
             [horizon / 60_000],
         )?;
         tx.execute(
-            "DELETE FROM canonical_trades WHERE slot < (SELECT IFNULL(MIN(slot),0) FROM operations)",
+            "DELETE FROM canonical_trades WHERE op_id IS NOT NULL AND slot < (SELECT IFNULL(MIN(slot),0) FROM operations)",
             [],
         )?;
         tx.execute(
@@ -262,6 +310,15 @@ impl Writer {
         )?;
         Ok(())
     }
+
+    pub fn verifier_ok(&self) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO meta(key,value) VALUES('verifier_last_ok_ms',?1),('verifier_error','')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [now_ms().to_string()],
+        )?;
+        Ok(())
+    }
 }
 
 fn insert_op(tx: &Transaction, op: &Op, now: i64) -> Result<bool> {
@@ -277,7 +334,7 @@ fn insert_op(tx: &Transaction, op: &Op, now: i64) -> Result<bool> {
             op.protocol,
             op.quote_mint,
             op.trader,
-            (op.side == Side::Sell) as i64,
+            op.side,
             op.token_raw,
             op.quote_raw,
             op.decimals,
@@ -294,7 +351,7 @@ fn insert_op(tx: &Transaction, op: &Op, now: i64) -> Result<bool> {
             op.price_usd,
             op.quote_price_usd,
             op.usd_micro,
-            op.origin as i64,
+            op.origin,
             now
         ],
     )?;
