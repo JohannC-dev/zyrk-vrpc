@@ -271,3 +271,8 @@ exactes, index des achats/ventes par wallet, signatures conservées 2 h, puis
 ingestion continue du WS PumpAPI dans le même magasin `data/thp2/`. Les 48 h
 importées occupent 1,57 Go contre 5,27 Go. Mesures, choix et limites :
 [audits/thp2](audits/thp2/README.md).
+# Fonctions hébergées
+
+Le runtime TypeScript, son SDK et son CLI se trouvent dans `functions-runtime/`.
+Voir [le contrat et le guide de déploiement](docs/FUNCTIONS.md). L'accès est
+désactivé par défaut et activable par compte dans l'administration.

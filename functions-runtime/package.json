@@ -1,0 +1,34 @@
+{
+  "name": "@johannc-dev/zyrk",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./dist/sdk.js",
+    "./client": "./dist/client.js",
+    "./stream": "./dist/stream.js"
+  },
+  "bin": {
+    "zyrk": "./dist/cli.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "format": "prettier --write src examples package.json tsconfig.json",
+    "format:check": "prettier --check src examples package.json tsconfig.json",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "start": "node dist/main.js"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "phoenix": "1.7.24",
+    "quickjs-emscripten": "0.32.0",
+    "typescript": "5.9.2",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.0",
+    "@types/phoenix": "1.6.8",
+    "prettier": "3.6.2"
+  }
+}

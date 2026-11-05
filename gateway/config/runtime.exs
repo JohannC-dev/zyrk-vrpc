@@ -22,6 +22,12 @@ if config_env() == :prod do
     convex_site_url: fetch.("CONVEX_SITE_URL"),
     gateway_sync_secret: fetch.("GATEWAY_SYNC_SECRET")
 
+  if functions_url = System.get_env("FUNCTIONS_URL") do
+    config :gateway,
+      functions_url: functions_url,
+      functions_token: fetch.("FUNCTIONS_TOKEN")
+  end
+
   # Abonnement réactif aux clés dès qu'une clé de signature est fournie ;
   # sinon lecture HTTP périodique (mode secours).
   if jwt_key = System.get_env("GATEWAY_JWT_PRIVATE_KEY") do

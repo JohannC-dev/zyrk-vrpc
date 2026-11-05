@@ -38,6 +38,8 @@ async function buildSnapshot(ctx: QueryCtx, sessionId: string, day: string) {
     const own = await ctx.db.query("usageSessions").withIndex("session_key_day_kind", (q) => q.eq("sessionId", sessionId).eq("keyId", k.keyId).eq("day", day).eq("kind", "requests")).unique();
     out.push({
       keyId: k.keyId,
+      accountId: u._id,
+      functionsEnabled: u.functionsEnabled ?? false,
       hash: k.hash,
       status: k.status,
       accountStatus: u.status,
