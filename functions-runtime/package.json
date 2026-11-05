@@ -1,8 +1,25 @@
 {
   "name": "@johannc-dev/zyrk",
   "version": "0.1.0",
-  "private": true,
+  "description": "TypeScript SDK and CLI for Zyrk hosted functions",
   "type": "module",
+  "types": "./dist/sdk.d.ts",
+  "files": [
+    "dist/*.js",
+    "dist/*.d.ts"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JohannC-dev/zyrk-vrpc.git",
+    "directory": "functions-runtime"
+  },
   "exports": {
     ".": "./dist/sdk.js",
     "./client": "./dist/client.js",
@@ -13,6 +30,7 @@
   },
   "scripts": {
     "build": "tsc",
+    "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
     "format": "prettier --write src examples package.json tsconfig.json",
     "format:check": "prettier --check src examples package.json tsconfig.json",
