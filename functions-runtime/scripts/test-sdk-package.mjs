@@ -9,7 +9,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { sandbox } from "../dist/sandbox.js";
@@ -128,7 +128,15 @@ for (const path of ["@johannc-dev/zyrk/engine", "@johannc-dev/zyrk/sandbox", "qu
   assert.ok(manifest.parse(checked.value).functions.includes("analyzeWallet"));
 
   const requests = [];
+  let pendingRequest;
+  const pendingReceived = new Promise((resolve) => {
+    pendingRequest = resolve;
+  });
   const server = createServer(async (request, response) => {
+    if (request.url === "/v1/functions/executions/pending") {
+      pendingRequest();
+      return;
+    }
     let body = "";
     for await (const chunk of request) body += chunk;
     requests.push({
@@ -167,7 +175,20 @@ for (const path of ["@johannc-dev/zyrk/engine", "@johannc-dev/zyrk/sandbox", "qu
         body: { code, force: false },
       },
     ]);
+    const { FunctionsClient } = await import(
+      pathToFileURL(join(installed, "dist/client.js"))
+    );
+    const client = new FunctionsClient({
+      url: `http://127.0.0.1:${server.address().port}`,
+      apiKey: "test-api-key",
+    });
+    const controller = new AbortController();
+    const pending = client.wait("pending", { signal: controller.signal });
+    await pendingReceived;
+    controller.abort();
+    await assert.rejects(pending, { name: "AbortError" });
   } finally {
+    server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
   console.log(

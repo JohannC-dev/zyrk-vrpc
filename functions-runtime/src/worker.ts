@@ -1,27 +1,17 @@
 import { getQuickJS } from "quickjs-emscripten";
 import { performance } from "node:perf_hooks";
-import { z } from "zod";
-import { limits } from "./protocol.js";
+import {
+  limits,
+  workerInput,
+  workerReply,
+  type WorkerMessage,
+} from "./protocol.js";
 import { guestBootstrap } from "./guest.js";
 
-const input = z.object({
-  code: z.string().max(limits.bundleBytes),
-  mode: z.enum(["validate", "run"]),
-  function: z.string(),
-  args: z.json(),
-  execution: z.object({
-    id: z.string(),
-    version: z.string(),
-    attempt: z.number(),
-  }),
-  wallMs: z.number(),
-  cpuMs: z.number(),
-  memoryBytes: z.number(),
-});
 const bootstrap = `(${guestBootstrap.toString()})(${limits.outputBytes})`;
 
 process.once("message", async (raw) => {
-  const request = input.parse(raw);
+  const request = workerInput.parse(raw);
   const QuickJS = await getQuickJS();
   const runtime = QuickJS.newRuntime();
   runtime.setMemoryLimit(request.memoryBytes);
@@ -57,16 +47,14 @@ process.once("message", async (raw) => {
     const deferred = vm.newPromise();
     const id = next++;
     pending.set(id, deferred);
-    process.send?.({ kind: "rpc", id, text });
+    process.send?.({ kind: "rpc", id, text } satisfies WorkerMessage);
     return deferred.handle;
   });
   vm.setProp(vm.global, "__host", host);
   host.dispose();
   process.on("message", (message) => {
     if (!active) return;
-    const reply = z
-      .object({ kind: z.literal("reply"), id: z.number(), text: z.string() })
-      .safeParse(message);
+    const reply = workerReply.safeParse(message);
     if (!reply.success) return;
     const deferred = pending.get(reply.data.id);
     if (!deferred) return;
@@ -140,7 +128,7 @@ process.once("message", async (raw) => {
       value: JSON.parse(text),
       cpuMs,
       peakMemoryBytes: process.resourceUsage().maxRSS * 1024,
-    });
+    } satisfies WorkerMessage);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const limited =
@@ -161,7 +149,7 @@ process.once("message", async (raw) => {
       },
       cpuMs,
       peakMemoryBytes: process.resourceUsage().maxRSS * 1024,
-    });
+    } satisfies WorkerMessage);
   } finally {
     active = false;
     for (const deferred of pending.values()) deferred.dispose();

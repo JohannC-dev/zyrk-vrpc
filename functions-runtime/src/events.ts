@@ -33,14 +33,11 @@ export class Events {
           if (sub.paused) continue;
           // Backpressure keeps one pending delivery per subscription; the source cursor records the backlog.
           if (
-            this.engine.store
-              .activeJobs()
-              .some(
-                (j) =>
-                  j.account === program.account &&
-                  j.program === program.name &&
-                  j.subscription === sub.name,
-              )
+            this.engine.store.hasActiveSubscriptionJob(
+              program.account,
+              program.name,
+              sub.name,
+            )
           )
             continue;
           if (sub.trigger.kind === "interval") this.interval(program, sub, now);

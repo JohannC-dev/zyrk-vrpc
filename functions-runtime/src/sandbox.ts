@@ -1,34 +1,19 @@
 import { fork } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { z } from "zod";
-import { failure, json, type Json } from "@johannc-dev/zyrk/contracts";
-import { ExecutionError, fault, limits, type Rpc, rpc } from "./protocol.js";
+import { type Json } from "@johannc-dev/zyrk/contracts";
+import {
+  ExecutionError,
+  fault,
+  limits,
+  type Rpc,
+  rpc,
+  workerMessage,
+  type WorkerInput,
+  type WorkerReply,
+} from "./protocol.js";
 
-const message = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("rpc"),
-    id: z.number().int(),
-    text: z.string().max(131072),
-  }),
-  z.object({
-    kind: z.literal("done"),
-    value: json,
-    cpuMs: z.number(),
-    peakMemoryBytes: z.number(),
-  }),
-  z.object({
-    kind: z.literal("failed"),
-    error: failure,
-    cpuMs: z.number(),
-    peakMemoryBytes: z.number(),
-  }),
-]);
-export interface SandboxInput {
-  code: string;
-  mode: "validate" | "run";
-  function: string;
-  args: Json;
-  execution: { id: string; version: string; attempt: number };
+export interface SandboxInput
+  extends Omit<WorkerInput, "wallMs" | "cpuMs" | "memoryBytes"> {
   signal?: AbortSignal;
   wallMs?: number;
   cpuMs?: number;
@@ -113,7 +98,7 @@ export async function sandbox(
     child.on("exit", () => finish(fault("infrastructure", "worker_exited")));
     child.on("message", async (raw) => {
       if (finished) return;
-      const parsed = message.safeParse(raw);
+      const parsed = workerMessage.safeParse(raw);
       if (!parsed.success)
         return finish(fault("infrastructure", "invalid_worker_message"));
       const msg = parsed.data;
@@ -142,7 +127,7 @@ export async function sandbox(
             kind: "reply",
             id: msg.id,
             text: JSON.stringify({ ok: true, value }),
-          });
+          } satisfies WorkerReply);
       } catch (error) {
         if (error instanceof ExecutionError && error.detail.kind !== "program")
           return finish(error);
@@ -155,15 +140,15 @@ export async function sandbox(
             kind: "reply",
             id: msg.id,
             text: JSON.stringify({ ok: false, error: detail }),
-          });
+          } satisfies WorkerReply);
       }
     });
+    const { signal: _signal, ...workerRequest } = input;
     child.send({
-      ...input,
-      signal: undefined,
+      ...workerRequest,
       wallMs,
       cpuMs: input.cpuMs ?? limits.cpuMs,
       memoryBytes: input.memoryBytes ?? limits.memoryBytes,
-    });
+    } satisfies WorkerInput);
   });
 }

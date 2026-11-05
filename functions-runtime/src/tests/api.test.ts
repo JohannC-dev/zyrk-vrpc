@@ -43,6 +43,11 @@ test("HTTP deploy, run, collect and acknowledge enforce authorization and owners
     });
   try {
     assert.equal((await fetch(url + "/v1/programs")).status, 401);
+    const oversized = await request("/v1/programs/demo", "PUT", {
+      code: "x".repeat(2 * 1024 * 1024),
+    });
+    assert.equal(oversized.status, 429);
+    assert.equal((await oversized.json()).error.code, "request_too_large");
     assert.equal(
       (await request("/v1/programs", "GET", undefined, "disabled")).status,
       403,
