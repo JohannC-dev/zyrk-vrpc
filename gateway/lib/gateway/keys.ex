@@ -115,6 +115,22 @@ defmodule Gateway.Keys do
 
   def hash(raw), do: :crypto.hash(:sha256, raw) |> Base.encode16(case: :lower)
 
+  def functions_enabled(account_id, now_ms \\ System.system_time(:millisecond)) do
+    max = Application.get_env(:gateway, :key_max_staleness_ms, 300_000)
+
+    if fresh?(now_ms, max) do
+      enabled =
+        Enum.any?(:ets.match_object(@table, {{:key, :_}, :_}), fn {_, key} ->
+          key.account_id == account_id and key.functions_enabled == true and
+            key.status == "active" and key.account_status == "active"
+        end)
+
+      {:ok, enabled}
+    else
+      {:error, :auth_unavailable}
+    end
+  end
+
   defp fresh?(now, max) do
     case :ets.lookup(@table, :synced_at) do
       [{_, t}] -> now - t <= max

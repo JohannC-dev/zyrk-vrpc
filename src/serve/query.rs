@@ -295,13 +295,21 @@ fn op_page(
     Ok(json!({"items": items, "nextCursor": next, "coverage": cov, "retentionHorizonMs": horizon}))
 }
 
-fn scoped_operations(db: &Connection, scope: Scope<'_>, p: &Params) -> Result<Value> {
+fn scoped_operations(
+    db: &Connection,
+    scope: Scope<'_>,
+    p: &Params,
+    only_buys: bool,
+) -> Result<Value> {
     let (since, until) = window(db, p)?;
     let cov = coverage(db, since, until, scope)?;
     let partial = require_coverage(&cov, p)?;
     let (filter, value) = match scope {
         Scope::Mint(mint) => ("mint=? AND ts_ms>=? AND ts_ms<?", mint),
-        Scope::Trader(wallet) => ("trader=? AND side=0 AND ts_ms>=? AND ts_ms<?", wallet),
+        Scope::Trader(wallet) if only_buys => {
+            ("trader=? AND side=0 AND ts_ms>=? AND ts_ms<?", wallet)
+        }
+        Scope::Trader(wallet) => ("trader=? AND ts_ms>=? AND ts_ms<?", wallet),
         Scope::All => unreachable!(),
     };
     let mut v = op_page(db, filter, &[&value, &since, &until], p, cov)?;
@@ -310,10 +318,13 @@ fn scoped_operations(db: &Connection, scope: Scope<'_>, p: &Params) -> Result<Va
     Ok(v)
 }
 pub fn token_operations(db: &Connection, mint: &str, p: &Params) -> Result<Value> {
-    scoped_operations(db, Scope::Mint(mint), p)
+    scoped_operations(db, Scope::Mint(mint), p, false)
 }
 pub fn wallet_buys(db: &Connection, wallet: &str, p: &Params) -> Result<Value> {
-    scoped_operations(db, Scope::Trader(wallet), p)
+    scoped_operations(db, Scope::Trader(wallet), p, true)
+}
+pub fn wallet_operations(db: &Connection, wallet: &str, p: &Params) -> Result<Value> {
+    scoped_operations(db, Scope::Trader(wallet), p, false)
 }
 
 fn parse_amount(s: &str, scale: u32) -> Result<i64> {
@@ -538,5 +549,10 @@ pub fn events(db: &Connection, after: i64, lim: i64, max_lag_ms: i64) -> Result<
         [],
         |r| r.get(0),
     )?;
-    Ok(json!({"contract": 1, "items": items, "headSeq": last}))
+    let oldest: i64 = db.query_row(
+        "SELECT COALESCE(MIN(pub_seq), ?1 + 1) FROM operations WHERE pub_seq IS NOT NULL",
+        [last],
+        |r| r.get(0),
+    )?;
+    Ok(json!({"contract": 1, "items": items, "headSeq": last, "oldestSeq": oldest}))
 }

@@ -11,11 +11,16 @@ defmodule GatewayWeb.Router do
     get("/ready", HealthController, :ready)
   end
 
+  scope "/internal/functions", GatewayWeb do
+    get("/accounts/:account", FunctionsController, :account)
+  end
+
   scope "/v1", GatewayWeb do
     pipe_through(:api)
     get("/tokens/:mint/operations", HistoryController, :token_operations)
     get("/tokens/:mint/totals", HistoryController, :token_totals)
     get("/wallets/:wallet/buys", HistoryController, :wallet_buys)
     get("/volume/search", HistoryController, :volume_search)
+    match(:*, "/functions/*path", FunctionsController, :proxy)
   end
 end

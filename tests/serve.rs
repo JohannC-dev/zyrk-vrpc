@@ -5,7 +5,7 @@ use token_history::model::{FinalizedBlock, Instrument, Trade};
 use token_history::serve::{
     db::{Writer, open_read},
     finality::{FinalizedSource, verify_pass},
-    http::{HttpConfig, parse_query, route},
+    http::{HttpConfig, parse_query, route, route_with_budget},
     ops::{Origin, SOL_MINT},
     query::{self, Params},
 };
@@ -205,6 +205,10 @@ fn end_to_end_finality_cursor_volume_signals() -> Result<()> {
     assert_eq!(r["items"].as_array().unwrap().len(), 6);
     let r = query::wallet_buys(&db, SELLER, &p(&format!("{base}&allow_partial=1")))?;
     assert_eq!(r["items"].as_array().unwrap().len(), 0);
+    let r = query::wallet_operations(&db, SELLER, &p(&format!("{base}&allow_partial=1")))?;
+    assert_eq!(r["items"].as_array().unwrap().len(), 1);
+    assert_eq!(r["items"][0]["side"], "sell");
+    assert_eq!(r["items"][0]["trader"], SELLER);
 
     // Recherche par volume : brut achats+ventes, jamais le net top-level.
     let m0 = (ts0 / 60_000) * 60;
@@ -473,5 +477,46 @@ fn publication_head_survives_retention() -> Result<()> {
     )?;
     w.purge(1, 200_000_000)?;
     assert_eq!(query::events(&w.db, 7, 10, 1000)?["headSeq"], 7);
+    assert_eq!(query::events(&w.db, 7, 10, 1000)?["oldestSeq"], 8);
+    Ok(())
+}
+
+#[test]
+fn hosted_query_budget_bounds_scans_even_when_the_result_is_small() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let writer = Writer::open(dir.path())?;
+    writer.db.execute(
+        "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<10000)
+         INSERT INTO minute_volume SELECT ?1,?2,x,1,0,1,0,0,0,0 FROM n",
+        rusqlite::params![MINT, SOL_MINT],
+    )?;
+    let cfg = HttpConfig {
+        db_path: dir.path().join("serve.sqlite"),
+        token: "test".into(),
+        threads: 1,
+        heartbeat_max_ms: 1000,
+        signal_max_lag_ms: 1000,
+    };
+    let params = p("since=60&until=600060&allow_partial=true");
+    let (status, body) = route_with_budget(
+        &writer.db,
+        &cfg,
+        false,
+        "/internal/v1/volume/search",
+        &params,
+        1000,
+    );
+    assert_eq!(status, 429);
+    assert_eq!(body["error"], "query_work_limit");
+    assert!(body["queryCost"]["sqliteSteps"].as_u64().unwrap() >= 1000);
+    let (status, body) = route(
+        &writer.db,
+        &cfg,
+        false,
+        "/internal/v1/volume/search",
+        &params,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(body["items"].as_array().unwrap().len(), 1);
     Ok(())
 }

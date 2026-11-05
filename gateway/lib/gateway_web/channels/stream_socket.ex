@@ -15,6 +15,7 @@ defmodule GatewayWeb.StreamSocket do
 
   channel("trades:*", GatewayWeb.TradesChannel)
   channel("signals", GatewayWeb.SignalsChannel)
+  channel("functions", GatewayWeb.FunctionsChannel)
 
   @impl true
   def connect(%{"api_key" => raw}, socket, _info) do

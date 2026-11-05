@@ -12,6 +12,7 @@ export default function Admin() {
   const users = useQuery(api.admin.users, me?.role === "admin" ? (filter ? { status: filter } : {}) : "skip");
   const setStatus = useMutation(api.admin.setStatus);
   const setLimits = useMutation(api.admin.setLimits);
+  const setFunctionsEnabled = useMutation(api.admin.setFunctionsEnabled);
   if (me === undefined) return <main>Chargement…</main>;
   if (me?.role !== "admin") return <main>Accès réservé aux administrateurs.</main>;
   return (
@@ -39,6 +40,11 @@ export default function Admin() {
                 />
               </td>
               <td style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                <label>
+                  <input type="checkbox" checked={u.functionsEnabled}
+                    onChange={(e) => void setFunctionsEnabled({ userId: u.id, enabled: e.target.checked })} />
+                  Fonctions hébergées
+                </label>
                 {u.status !== "active" && <button onClick={() => void setStatus({ userId: u.id, status: "active" })}>Approuver</button>}
                 {u.status === "pending" && <button onClick={() => void setStatus({ userId: u.id, status: "refused" })}>Refuser</button>}
                 {u.status === "active" && <button onClick={() => void setStatus({ userId: u.id, status: "suspended" })}>Suspendre</button>}

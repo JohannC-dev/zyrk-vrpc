@@ -3,6 +3,8 @@ defmodule Gateway.Key do
   @behaviour Access
   defstruct [
     :key_id,
+    :account_id,
+    :functions_enabled,
     :hash,
     :status,
     :account_status,
@@ -27,10 +29,12 @@ defmodule Gateway.Key do
          Enum.all?(~w(rpm daily ws subs), fn name ->
            is_integer(limits[name]) and limits[name] >= 0
          end) and
-         valid_usage?(row) do
+         valid_usage?(row) and valid_functions?(row) do
       {:ok,
        %__MODULE__{
          key_id: id,
+         account_id: row["accountId"],
+         functions_enabled: row["functionsEnabled"] || false,
          hash: hash,
          status: status,
          account_status: account,
@@ -46,6 +50,16 @@ defmodule Gateway.Key do
 
   def parse(_), do: :error
 
+  defp valid_functions?(row) do
+    enabled = Map.get(row, "functionsEnabled", false)
+    account = row["accountId"]
+
+    is_boolean(enabled) and
+      (is_nil(account) or
+         (is_binary(account) and Regex.match?(~r/^[A-Za-z0-9_-]{1,128}$/, account))) and
+      (not enabled or is_binary(account))
+  end
+
   defp valid_usage?(row) do
     (is_nil(row["usageDay"]) or is_binary(row["usageDay"])) and
       Enum.all?(~w(usageToday usageSessionToday), fn k ->
@@ -58,6 +72,8 @@ defmodule Gateway.Key do
     field =
       %{
         "keyId" => :key_id,
+        "accountId" => :account_id,
+        "functionsEnabled" => :functions_enabled,
         "hash" => :hash,
         "status" => :status,
         "accountStatus" => :account_status,

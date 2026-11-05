@@ -17,6 +17,7 @@ export const users = query({
       role: u.role,
       status: u.status,
       limits: u.limits ?? DEFAULT_LIMITS,
+      functionsEnabled: u.functionsEnabled ?? false,
       createdAt: u._creationTime,
       reviewedAt: u.reviewedAt,
     }));
@@ -42,6 +43,15 @@ export const setLimits = mutation({
       if (!Number.isInteger(n) || n < 0 || n > 10_000_000) throw new Error("invalid_limit");
     }
     await ctx.db.patch(userId, { limits: l });
+    await bumpAuthVersion(ctx);
+  },
+});
+
+export const setFunctionsEnabled = mutation({
+  args: { userId: v.id("users"), enabled: v.boolean() },
+  handler: async (ctx, { userId, enabled }) => {
+    await requireAdmin(ctx);
+    await ctx.db.patch(userId, { functionsEnabled: enabled });
     await bumpAuthVersion(ctx);
   },
 });

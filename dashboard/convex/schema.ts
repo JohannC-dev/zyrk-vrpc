@@ -29,6 +29,7 @@ export default defineSchema({
     status: accountStatus,
     lastSignInAt: v.optional(v.number()),
     limits: v.optional(limits),
+    functionsEnabled: v.optional(v.boolean()),
     reviewedBy: v.optional(v.id("users")),
     reviewedAt: v.optional(v.number()),
   })

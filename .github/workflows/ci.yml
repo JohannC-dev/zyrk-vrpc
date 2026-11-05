@@ -9,11 +9,12 @@ permissions:
 
 jobs:
   changes:
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64]
     outputs:
       rust: ${{ steps.f.outputs.rust }}
       gateway: ${{ steps.f.outputs.gateway }}
       dashboard: ${{ steps.f.outputs.dashboard }}
+      functions: ${{ steps.f.outputs.functions }}
       images: ${{ steps.matrix.outputs.images }}
     steps:
       - uses: actions/checkout@v4
@@ -25,17 +26,19 @@ jobs:
             rust: ['Cargo.*', 'src/**', 'crates/**', 'tests/**', 'examples/**', 'Dockerfile', '.dockerignore', 'docs/CONTRACT.md', '.github/workflows/ci.yml']
             gateway: ['gateway/**', 'docs/CONTRACT.md', 'src/serve/http.rs', '.github/workflows/ci.yml']
             dashboard: ['dashboard/**', '.github/workflows/ci.yml']
+            functions: ['functions-runtime/**', 'deploy/functions.compose.yml', '.github/workflows/ci.yml']
       - run: python3 scripts/test-deployment.py
       - id: matrix
         env:
           RUST_CHANGED: ${{ steps.f.outputs.rust }}
           GATEWAY_CHANGED: ${{ steps.f.outputs.gateway }}
           DASHBOARD_CHANGED: ${{ steps.f.outputs.dashboard }}
+          FUNCTIONS_CHANGED: ${{ steps.f.outputs.functions }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           images = []
-          for name, context, dockerfile in [('rust', '.', 'Dockerfile'), ('gateway', 'gateway', 'gateway/Dockerfile'), ('dashboard', 'dashboard', 'dashboard/Dockerfile')]:
+          for name, context, dockerfile in [('rust', '.', 'Dockerfile'), ('gateway', 'gateway', 'gateway/Dockerfile'), ('dashboard', 'dashboard', 'dashboard/Dockerfile'), ('functions', 'functions-runtime', 'functions-runtime/Dockerfile')]:
               if os.environ[name.upper() + '_CHANGED'] == 'true':
                   images.append({'name': name, 'context': context, 'file': dockerfile})
           print('images=' + json.dumps(images, separators=(',', ':')))
@@ -44,7 +47,7 @@ jobs:
   rust:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.91.0
@@ -55,22 +58,28 @@ jobs:
   gateway:
     needs: changes
     if: needs.changes.outputs.gateway == 'true'
-    runs-on: ubuntu-24.04
-    defaults: { run: { working-directory: gateway } }
-    env: { MIX_ENV: test }
+    runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
-      - uses: erlef/setup-beam@v1
-        with: { otp-version: '27.1', elixir-version: '1.17.3' }
-      - run: mix deps.get
-      - run: mix format --check-formatted
-      - run: mix compile --warnings-as-errors
-      - run: mix test
+      - name: Compile and test Phoenix
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -e MIX_ENV=test -e MIX_HOME=/tmp/mix -e HEX_HOME=/tmp/hex \
+            -v "$GITHUB_WORKSPACE:/workspace" -w /workspace/gateway \
+            hexpm/elixir:1.17.3-erlang-27.1.2-alpine-3.20.3 \
+            sh -ec '
+              mix local.hex --force
+              mix local.rebar --force
+              mix deps.get
+              mix format --check-formatted
+              mix compile --warnings-as-errors
+              mix test
+            '
 
   dashboard:
     needs: changes
     if: needs.changes.outputs.dashboard == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64]
     defaults: { run: { working-directory: dashboard } }
     steps:
       - uses: actions/checkout@v4
@@ -84,12 +93,25 @@ jobs:
       - run: bun run build
         env: { NEXT_PUBLIC_CONVEX_URL: 'https://placeholder.convex.cloud' }
 
+  functions:
+    needs: changes
+    if: needs.changes.outputs.functions == 'true'
+    runs-on: [self-hosted, linux, x64]
+    defaults: { run: { working-directory: functions-runtime } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '24', cache: npm, cache-dependency-path: functions-runtime/package-lock.json }
+      - run: npm ci --ignore-scripts
+      - run: npm run format:check
+      - run: npm test
+
   # Images immuables taguées par SHA, uniquement sur main, uniquement services impactés,
   # uniquement après succès des tests.
   images:
-    needs: [changes, rust, gateway, dashboard]
+    needs: [changes, rust, gateway, dashboard, functions]
     if: always() && github.event_name == 'push' && needs.changes.result == 'success' && needs.changes.outputs.images != '[]' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64]
     permissions:
       contents: read
       packages: write
@@ -124,7 +146,7 @@ jobs:
   deploy:
     needs: [changes, images]
     if: github.event_name == 'push' && vars.DEPLOY_ENABLED == 'true' && needs.images.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: [self-hosted, linux, x64]
     environment: production
     concurrency: { group: production-deploy, cancel-in-progress: false }
     env:
