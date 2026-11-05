@@ -40,10 +40,12 @@ export class Engine {
   ) {
     for (const job of store.activeJobs())
       if (job.status === "running")
-        this.failed(job, {
-          kind: "infrastructure",
-          code: "service_restarted",
-          message: "Execution process was interrupted",
+        this.store.transaction(() => {
+          this.failed(job, {
+            kind: "infrastructure",
+            code: "service_restarted",
+            message: "Execution process was interrupted",
+          });
         });
   }
   key(account: string, program: string): string {

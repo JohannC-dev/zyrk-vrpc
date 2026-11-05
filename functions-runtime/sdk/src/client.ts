@@ -3,7 +3,12 @@ import { jobSchema, type Job, json, type Json } from "./contracts.js";
 
 export class FunctionsClient {
   constructor(private readonly config: { url: string; apiKey: string }) {}
-  async request(method: string, path: string, body?: unknown): Promise<Json> {
+  async request(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<Json> {
     const response = await fetch(
       `${this.config.url.replace(/\/$/, "")}/v1/functions/${path}`,
       {
@@ -14,6 +19,7 @@ export class FunctionsClient {
         },
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         redirect: "error",
+        signal,
       },
     );
     const value = json.parse(await response.json());
@@ -41,17 +47,24 @@ export class FunctionsClient {
       onComplete?: string;
       requestId?: string;
     },
+    signal?: AbortSignal,
   ): Promise<string> {
     const result = await this.request(
       "POST",
       `programs/${encodeURIComponent(program)}/invoke`,
       { ...input, requestId: input.requestId ?? crypto.randomUUID() },
+      signal,
     );
     return z.object({ id: z.string() }).parse(result).id;
   }
-  async execution(id: string): Promise<Job> {
+  async execution(id: string, signal?: AbortSignal): Promise<Job> {
     return jobSchema.parse(
-      await this.request("GET", `executions/${encodeURIComponent(id)}`),
+      await this.request(
+        "GET",
+        `executions/${encodeURIComponent(id)}`,
+        undefined,
+        signal,
+      ),
     );
   }
   async wait(
@@ -60,7 +73,7 @@ export class FunctionsClient {
   ): Promise<Json> {
     for (;;) {
       options.signal?.throwIfAborted();
-      const job = await this.execution(id);
+      const job = await this.execution(id, options.signal);
       switch (job.status) {
         case "continued":
           id = job.nextExecutionId;
@@ -88,6 +101,7 @@ export class FunctionsClient {
           reject(options.signal?.reason);
         };
         options.signal?.addEventListener("abort", abort, { once: true });
+        if (options.signal?.aborted) abort();
       });
     }
   }
@@ -96,7 +110,7 @@ export class FunctionsClient {
     input: { function: string; args: Json; requestId?: string },
     options: { signal?: AbortSignal } = {},
   ): Promise<Json> {
-    return this.wait(await this.start(program, input), options);
+    return this.wait(await this.start(program, input, options.signal), options);
   }
   acknowledge(id: string): Promise<Json> {
     return this.request("POST", `executions/${encodeURIComponent(id)}/ack`, {});

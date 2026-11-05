@@ -6,7 +6,52 @@ import {
   json,
   MAX_BUNDLE_BYTES,
   type Failure,
+  failure,
 } from "@johannc-dev/zyrk/contracts";
+
+export const workerInput = z.object({
+  code: z.string().max(MAX_BUNDLE_BYTES),
+  mode: z.enum(["validate", "run"]),
+  function: z.string(),
+  args: json,
+  execution: z.object({
+    id: z.string(),
+    version: z.string(),
+    attempt: z.number(),
+  }),
+  wallMs: z.number(),
+  cpuMs: z.number(),
+  memoryBytes: z.number(),
+});
+export type WorkerInput = z.infer<typeof workerInput>;
+
+export const workerMessage = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("rpc"),
+    id: z.number().int(),
+    text: z.string().max(131072),
+  }),
+  z.object({
+    kind: z.literal("done"),
+    value: json,
+    cpuMs: z.number(),
+    peakMemoryBytes: z.number(),
+  }),
+  z.object({
+    kind: z.literal("failed"),
+    error: failure,
+    cpuMs: z.number(),
+    peakMemoryBytes: z.number(),
+  }),
+]);
+export type WorkerMessage = z.infer<typeof workerMessage>;
+
+export const workerReply = z.object({
+  kind: z.literal("reply"),
+  id: z.number().int(),
+  text: z.string(),
+});
+export type WorkerReply = z.infer<typeof workerReply>;
 
 export const manifest = z
   .object({

@@ -249,6 +249,19 @@ export class Store {
         ),
       );
   }
+  hasActiveSubscriptionJob(
+    account: string,
+    program: string,
+    name: string,
+  ): boolean {
+    return (
+      this.db
+        .prepare(
+          `SELECT 1 FROM jobs WHERE account=? AND program=? AND status IN ('queued','running') AND json_extract(body,'$.subscription')=? LIMIT 1`,
+        )
+        .get(account, program, name) !== undefined
+    );
+  }
   claimJob(account: string, id: string, now = Date.now()): Job | undefined {
     return this.transaction(() => {
       const job = this.job(account, id);
@@ -264,20 +277,23 @@ export class Store {
     });
   }
   cancelJob(account: string, id: string): Job | undefined {
-    const job = this.job(account, id);
-    if (!job) throw fault("program", "execution_not_found");
-    if (job.status === "continued")
-      return this.cancelJob(account, job.nextExecutionId);
-    if (job.status !== "running" && job.status !== "queued") return;
-    const cancelled: Job = {
-      ...job,
-      status: "cancelled",
-      args: null,
-      logs: [],
-      endedAt: Date.now(),
+    const cancel = (): Job | undefined => {
+      let job = this.job(account, id);
+      while (job?.status === "continued")
+        job = this.job(account, job.nextExecutionId);
+      if (!job) throw fault("program", "execution_not_found");
+      if (job.status !== "running" && job.status !== "queued") return;
+      const cancelled: Job = {
+        ...job,
+        status: "cancelled",
+        args: null,
+        logs: [],
+        endedAt: Date.now(),
+      };
+      this.putJob(cancelled);
+      return cancelled;
     };
-    this.putJob(cancelled);
-    return cancelled;
+    return this.db.isTransaction ? cancel() : this.transaction(cancel);
   }
   putJob(job: Job): void {
     const parsed = jobSchema.parse(job);

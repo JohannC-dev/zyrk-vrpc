@@ -25,11 +25,13 @@ function summary(job: Job) {
 async function body(request: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of request) {
+  for await (const chunk of request.iterator({ destroyOnReturn: false })) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buffer.length;
-    if (size > limits.bundleBytes * 2)
+    if (size > limits.bundleBytes * 2) {
+      request.resume();
       throw fault("limit", "request_too_large");
+    }
     chunks.push(buffer);
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));

@@ -433,6 +433,51 @@ test("a restarted service retries the interrupted attempt with its pinned versio
   }
 });
 
+test("restart recovery rolls back a terminal failure if its completion cannot be queued", async () => {
+  const f = fixture();
+  try {
+    await f.engine.deploy(
+      "alice",
+      "analysis",
+      bundle("main:async()=>42,complete:async()=>null"),
+    );
+    const job = f.engine.launch(
+      "alice",
+      "analysis",
+      { function: "main", args: null, onComplete: "complete" },
+      "restart-failure",
+    );
+    f.store.putJob({
+      ...job,
+      status: "running",
+      startedAt: Date.now(),
+      attempt: 3,
+    });
+    const before = f.store.stream("alice", 0);
+    f.store.db.exec(
+      "CREATE TRIGGER reject_completion BEFORE INSERT ON jobs WHEN NEW.id LIKE '%:completion' BEGIN SELECT RAISE(ABORT, 'completion rejected'); END",
+    );
+
+    assert.throws(
+      () => new Engine(f.store, f.engine.upstream),
+      /completion rejected/,
+    );
+    assert.equal(f.store.job("alice", job.id)?.status, "running");
+    assert.deepEqual(f.store.stream("alice", 0), before);
+
+    f.store.db.exec("DROP TRIGGER reject_completion");
+    const recovered = new Engine(f.store, f.engine.upstream);
+    assert.equal(f.store.job("alice", job.id)?.status, "failed");
+    assert.equal(
+      f.store.job("alice", `${job.id}:completion`)?.status,
+      "queued",
+    );
+    await recovered.stop();
+  } finally {
+    await f.close();
+  }
+});
+
 test("a 24-hour stop-loss search continues page by page while retaining only position state", async () => {
   let reads = 0;
   const f = fixture({

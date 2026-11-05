@@ -295,36 +295,46 @@ fn op_page(
     Ok(json!({"items": items, "nextCursor": next, "coverage": cov, "retentionHorizonMs": horizon}))
 }
 
+enum OperationScope<'a> {
+    Mint(&'a str),
+    WalletBuys(&'a str),
+    WalletOperations(&'a str),
+}
+
 fn scoped_operations(
     db: &Connection,
-    scope: Scope<'_>,
+    scope: OperationScope<'_>,
     p: &Params,
-    only_buys: bool,
 ) -> Result<Value> {
     let (since, until) = window(db, p)?;
-    let cov = coverage(db, since, until, scope)?;
-    let partial = require_coverage(&cov, p)?;
-    let (filter, value) = match scope {
-        Scope::Mint(mint) => ("mint=? AND ts_ms>=? AND ts_ms<?", mint),
-        Scope::Trader(wallet) if only_buys => {
-            ("trader=? AND side=0 AND ts_ms>=? AND ts_ms<?", wallet)
-        }
-        Scope::Trader(wallet) => ("trader=? AND ts_ms>=? AND ts_ms<?", wallet),
-        Scope::All => unreachable!(),
+    let (coverage_scope, filter, value) = match scope {
+        OperationScope::Mint(mint) => (Scope::Mint(mint), "mint=? AND ts_ms>=? AND ts_ms<?", mint),
+        OperationScope::WalletBuys(wallet) => (
+            Scope::Trader(wallet),
+            "trader=? AND side=0 AND ts_ms>=? AND ts_ms<?",
+            wallet,
+        ),
+        OperationScope::WalletOperations(wallet) => (
+            Scope::Trader(wallet),
+            "trader=? AND ts_ms>=? AND ts_ms<?",
+            wallet,
+        ),
     };
+    let cov = coverage(db, since, until, coverage_scope)?;
+    let partial = require_coverage(&cov, p)?;
     let mut v = op_page(db, filter, &[&value, &since, &until], p, cov)?;
     v["partial"] = partial.into();
     v["window"] = json!({"sinceMs": since, "untilMs": until});
     Ok(v)
 }
 pub fn token_operations(db: &Connection, mint: &str, p: &Params) -> Result<Value> {
-    scoped_operations(db, Scope::Mint(mint), p, false)
+    scoped_operations(db, OperationScope::Mint(mint), p)
 }
 pub fn wallet_buys(db: &Connection, wallet: &str, p: &Params) -> Result<Value> {
-    scoped_operations(db, Scope::Trader(wallet), p, true)
+    scoped_operations(db, OperationScope::WalletBuys(wallet), p)
 }
 pub fn wallet_operations(db: &Connection, wallet: &str, p: &Params) -> Result<Value> {
-    scoped_operations(db, Scope::Trader(wallet), p, false)
+    scoped_operations(db, OperationScope::WalletOperations(wallet), p)
 }
 
 fn parse_amount(s: &str, scale: u32) -> Result<i64> {

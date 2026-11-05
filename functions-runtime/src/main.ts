@@ -52,7 +52,7 @@ server.listen(env.PORT, env.HOST, () => {
   process.stdout.write(
     JSON.stringify({ event: "listening", port: env.PORT }) + "\n",
   );
-  poll();
+  if (!stopping) poll();
 });
 async function shutdown(): Promise<void> {
   if (stopping) return;
@@ -60,8 +60,8 @@ async function shutdown(): Promise<void> {
   if (timer) clearTimeout(timer);
   const closed = new Promise<void>((resolve) => server.close(() => resolve()));
   await cycle;
-  await engine.stop();
   await closed;
+  await engine.stop();
   store.close();
 }
 process.on("SIGTERM", () => void shutdown());
