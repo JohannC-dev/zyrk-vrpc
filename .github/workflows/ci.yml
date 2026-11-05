@@ -123,7 +123,7 @@ jobs:
   # uniquement après succès des tests.
   images:
     needs: [changes, rust, gateway, dashboard, functions]
-    if: always() && github.event_name == 'push' && needs.changes.result == 'success' && needs.changes.outputs.images != '[]' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    if: always() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && needs.changes.result == 'success' && needs.changes.outputs.images != '[]' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: [self-hosted, linux, x64]
     permissions:
       contents: read
