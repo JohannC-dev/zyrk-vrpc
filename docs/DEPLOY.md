@@ -41,6 +41,11 @@ npx convex env set GATEWAY_JWKS '<data URI>'           # côté Convex, avant la
 # puis GATEWAY_JWT_PRIVATE_KEY=<contenu PEM> dans les variables de la gateway
 ```
 
+Pour un déploiement de développement sans abonnement JWT, définir
+`GATEWAY_JWKS` à la chaîne vide avec `npx convex env set GATEWAY_JWKS ''`.
+Convex exige que cette variable existe lors du codegen, même si le fournisseur
+JWT est optionnel. La valeur vide conserve le mode HTTP.
+
 Le protocole de synchronisation est interne à Convex (version annoncée :
 `convex_client_version`, alignée sur `dashboard/package.json`). S'il casse, les
 clés sont refusées : retirer `GATEWAY_JWT_PRIVATE_KEY` rebascule en HTTP.
@@ -61,7 +66,7 @@ clés sont refusées : retirer `GATEWAY_JWT_PRIVATE_KEY` rebascule en HTTP.
 | `AUTH_PRIVATE_KEY`, `AUTH_JWKS` | Convex | Convex Auth v2 (`npx @convex-dev/auth@beta` les génère et les pose) |
 | `AUTH_GOOGLE_CLIENT_ID`, `AUTH_GOOGLE_CLIENT_SECRET` | Convex | client OAuth Google ; redirection `<CONVEX_SITE_URL>/oauth/google/callback` |
 | `DASHBOARD_ORIGINS` | Convex | origines du dashboard autorisées en retour OAuth |
-| `CONVEX_DEV_DEPLOY_KEY` | secret CI | codegen Convex (composants) en CI |
+| `CONVEX_DEV_DEPLOY_KEY` | secret GitHub du dépôt | codegen Convex (composants) en CI |
 | `NEXT_PUBLIC_CONVEX_URL` | build Next (non secret) | client Convex |
 
 ## Configuration Coolify v4.6.0 (images de la CI)
@@ -100,8 +105,9 @@ publiées par la CI, uniquement pour les services modifiés.
    - variables : `DEPLOY_ENABLED=true`, `COOLIFY_URL`, `COOLIFY_RUST_UUID`,
      `COOLIFY_GATEWAY_UUID`, `COOLIFY_DASHBOARD_UUID`, `NEXT_PUBLIC_CONVEX_URL`,
      `NEXT_PUBLIC_API_BASE_URL` ;
-   - secrets : `COOLIFY_TOKEN` (jeton API Coolify, permissions write + deploy),
-     `CONVEX_DEV_DEPLOY_KEY`.
+   - secret : `COOLIFY_TOKEN` (jeton API Coolify, permissions write + deploy).
+   - Au niveau du dépôt, définir le secret `CONVEX_DEV_DEPLOY_KEY` : le job
+     dashboard ne dépend pas de l'environnement `production`.
 
 À chaque push sur `main` : tests des services modifiés → images `:<sha>` →
 `scripts/coolify-deploy.sh` met le tag (`docker_registry_image_tag` pour une

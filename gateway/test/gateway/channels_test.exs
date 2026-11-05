@@ -121,9 +121,9 @@ defmodule Gateway.ChannelsTest do
     assert %{subscriptions: %{^transport => subs}} = :sys.get_state(Gateway.Connections)
     refute Map.has_key?(subs, trade.channel_pid)
     assert Map.has_key?(subs, signals.channel_pid)
+    Process.unlink(signals.channel_pid)
     Process.exit(transport, :kill)
     assert eventually_transport_removed(transport)
-    Process.unlink(signals.channel_pid)
     close(signals)
   end
 

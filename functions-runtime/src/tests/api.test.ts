@@ -1,0 +1,130 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createApi } from "../server.js";
+import { Store } from "../store.js";
+import { Engine } from "../engine.js";
+import { buildProgram } from "@johannc-dev/zyrk/build";
+import { z } from "zod";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fixture } from "./helpers.js";
+import { ExecutionError } from "../protocol.js";
+
+test("HTTP deploy, run, collect and acknowledge enforce authorization and ownership", async () => {
+  const store = new Store(":memory:");
+  const engine = new Engine(store, {
+    allowed: async (account) => account !== "disabled",
+    query: async () => null,
+    events: async () => ({ headSeq: 0, oldestSeq: 1, items: [] }),
+  });
+  const token = "test-token-".repeat(4),
+    server = createApi(engine, token);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const url = `http://127.0.0.1:${address.port}`;
+  const request = (
+    path: string,
+    method = "GET",
+    body?: unknown,
+    account = "alice",
+  ) =>
+    fetch(url + path, {
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        "x-functions-account": account,
+        "content-type": "application/json",
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+  try {
+    assert.equal((await fetch(url + "/v1/programs")).status, 401);
+    assert.equal(
+      (await request("/v1/programs", "GET", undefined, "disabled")).status,
+      403,
+    );
+    const code =
+      "var __app={default:{functions:{main:async(ctx,args)=>({answer:args})}}}";
+    assert.equal(
+      (await request("/v1/programs/demo", "PUT", { code })).status,
+      200,
+    );
+    const launched = await request("/v1/programs/demo/invoke", "POST", {
+      function: "main",
+      args: 42,
+      requestId: "one",
+    });
+    assert.equal(launched.status, 202);
+    const { id } = z.object({ id: z.string() }).parse(await launched.json());
+    await engine.tick();
+    await Promise.all([...engine.active.values()].map((e) => e.done));
+    const collected = z
+      .object({
+        status: z.literal("succeeded"),
+        result: z.object({ answer: z.number() }),
+      })
+      .parse(await (await request(`/v1/executions/${id}`)).json());
+    assert.equal(collected.result.answer, 42);
+    assert.equal(
+      (await request(`/v1/executions/${id}`, "GET", undefined, "bob")).status,
+      404,
+    );
+    const list = await (await request("/v1/programs/demo/executions")).text();
+    assert.ok(!list.includes("answer"));
+    assert.equal(
+      (await request(`/v1/executions/${id}/ack`, "POST", {})).status,
+      200,
+    );
+    assert.ok(
+      !(await (await request(`/v1/executions/${id}`)).text()).includes(
+        "answer",
+      ),
+    );
+  } finally {
+    await engine.stop();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    store.close();
+  }
+});
+test("the example bundles npm code and validates in the actual guest runtime", async () => {
+  const code = await buildProgram("examples/wallet-analysis.ts");
+  assert.ok(code.includes("analyzeWallet"));
+  assert.ok(Buffer.byteLength(code) < 1024 * 1024);
+  const f = fixture();
+  try {
+    await f.engine.deploy("alice", "wallet-analysis", code);
+    assert.ok(f.store.program("alice", "wallet-analysis"));
+  } finally {
+    await f.close();
+  }
+});
+
+test("the client only compiles; the server rejects invalid initialization before activation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "zyrk-invalid-program-"));
+  const f = fixture();
+  try {
+    const entry = join(directory, "program.mts");
+    await writeFile(
+      entry,
+      `
+import { defineProgram } from "@johannc-dev/zyrk";
+throw new Error("invalid initialization");
+export default defineProgram({ functions: { main: () => null } });
+`,
+    );
+    const code = await buildProgram(entry);
+    await assert.rejects(
+      f.engine.deploy("alice", "invalid", code),
+      (error: unknown) =>
+        error instanceof ExecutionError && error.detail.kind === "program",
+    );
+    assert.equal(f.store.program("alice", "invalid"), undefined);
+  } finally {
+    await f.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});

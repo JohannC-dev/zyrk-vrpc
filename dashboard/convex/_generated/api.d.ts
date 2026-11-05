@@ -12,6 +12,7 @@ import type * as admin from "../admin.js";
 import type * as auth from "../auth.js";
 import type * as crons from "../crons.js";
 import type * as gateway from "../gateway.js";
+import type * as gatewayAuth from "../gatewayAuth.js";
 import type * as http from "../http.js";
 import type * as keyformat from "../keyformat.js";
 import type * as keys from "../keys.js";
@@ -32,6 +33,7 @@ declare const fullApi: ApiFromModules<{
   auth: typeof auth;
   crons: typeof crons;
   gateway: typeof gateway;
+  gatewayAuth: typeof gatewayAuth;
   http: typeof http;
   keyformat: typeof keyformat;
   keys: typeof keys;

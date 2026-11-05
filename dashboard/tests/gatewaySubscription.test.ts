@@ -32,7 +32,24 @@ test("subscription returns the snapshot to the gateway identity", async () => {
   const gw = t.withIdentity({ issuer: GATEWAY_JWT_ISSUER, subject: GATEWAY_JWT_SUBJECT });
   const result = await gw.query(app.api.gateway.subscription, { sessionId, day });
   assert.deepEqual(result.keys.map((k) => k.keyId), ["key"]);
+  assert.equal(result.keys[0].functionsEnabled, false);
   await assert.rejects(gw.query(app.api.gateway.subscription, { sessionId: "short", day }), /invalid session/);
+});
+
+test("function access follows the account flag and suspension", async () => {
+  const t = await setup();
+  const gw = t.withIdentity({ issuer: GATEWAY_JWT_ISSUER, subject: GATEWAY_JWT_SUBJECT });
+  const userId = await t.run(async ({ db }) => {
+    const user = await db.query("users").unique();
+    assert.ok(user);
+    await db.patch(user._id, { functionsEnabled: true });
+    return user._id;
+  });
+  const result = await gw.query(app.api.gateway.subscription, { sessionId, day });
+  assert.equal(result.keys[0].accountId, userId);
+  assert.equal(result.keys[0].functionsEnabled, true);
+  await t.run(({ db }) => db.patch(userId, { status: "suspended" }));
+  assert.equal((await gw.query(app.api.gateway.subscription, { sessionId, day })).keys.length, 0);
 });
 
 test("subscription reads usage for its explicit UTC day", async () => {

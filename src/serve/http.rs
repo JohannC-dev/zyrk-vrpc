@@ -1,4 +1,4 @@
-//! API HTTP privée (Phoenix uniquement), contrat versionné `/internal/v1`.
+//! API HTTP privée (Phoenix et superviseur des fonctions), contrat versionné `/internal/v1`.
 //!
 //! Authentification par jeton partagé `Authorization: Bearer <INTERNAL_TOKEN>`
 //! (comparaison en temps constant). Écoute locale par défaut. Aucune donnée
@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -22,6 +22,51 @@ use tiny_http::{Header, Method, Request, Response, Server};
 pub const CONTRACT_VERSION: u32 = 1;
 /// Versions de contrat servies simultanément (courante et précédente).
 pub const CONTRACT_COMPATIBLE: &[u32] = &[1];
+pub const FUNCTIONS_QUERY_STEPS: u64 = 5_000_000;
+
+/// Bound work performed on behalf of hosted code, including scans returning few rows.
+pub fn route_with_budget(
+    db: &rusqlite::Connection,
+    cfg: &HttpConfig,
+    draining: bool,
+    path: &str,
+    p: &Params,
+    step_budget: u64,
+) -> (u16, Value) {
+    let steps = Arc::new(AtomicU64::new(0));
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let counter = steps.clone();
+    let stopped = interrupted.clone();
+    let start = Instant::now();
+    db.progress_handler(
+        1000,
+        Some(move || {
+            let count = counter.fetch_add(1000, Ordering::Relaxed) + 1000;
+            let exceeded = count >= step_budget || start.elapsed() >= Duration::from_secs(5);
+            if exceeded {
+                stopped.store(true, Ordering::Relaxed);
+            }
+            exceeded
+        }),
+    );
+    let result = route(db, cfg, draining, path, p);
+    db.progress_handler(0, None::<fn() -> bool>);
+    let (status, mut body) = if interrupted.load(Ordering::Relaxed) {
+        (
+            429,
+            json!({"error": "query_work_limit", "detail": "Narrow the time window or use indexed token/wallet queries"}),
+        )
+    } else {
+        result
+    };
+    if let Some(object) = body.as_object_mut() {
+        object.insert(
+            "queryCost".into(),
+            json!({"sqliteSteps": steps.load(Ordering::Relaxed)}),
+        );
+    }
+    (status, body)
+}
 
 pub struct HttpConfig {
     pub db_path: PathBuf,
@@ -103,6 +148,7 @@ pub fn route(
         ["internal", "v1", "tokens", mint, "operations"] => query::token_operations(db, mint, p),
         ["internal", "v1", "tokens", mint, "totals"] => query::token_totals(db, mint, p),
         ["internal", "v1", "wallets", w, "buys"] => query::wallet_buys(db, w, p),
+        ["internal", "v1", "wallets", w, "operations"] => query::wallet_operations(db, w, p),
         ["internal", "v1", "volume", "search"] => query::volume_search(db, p),
         ["internal", "v1", "events"] => {
             let parse = |key: &str, default: i64| -> Result<i64> {
@@ -238,7 +284,19 @@ pub fn serve(
                 if db.is_none() {
                     db = open_read(&cfg.db_path).ok();
                 }
+                let functions_query = req
+                    .headers()
+                    .iter()
+                    .any(|h| h.field.equiv("X-Functions-Query") && h.value.as_str() == "1");
                 let (status, mut body) = match &db {
+                    Some(c) if functions_query => route_with_budget(
+                        c,
+                        &cfg,
+                        draining.load(Ordering::Relaxed),
+                        path,
+                        &parse_query(q),
+                        FUNCTIONS_QUERY_STEPS,
+                    ),
                     Some(c) => route(
                         c,
                         &cfg,
