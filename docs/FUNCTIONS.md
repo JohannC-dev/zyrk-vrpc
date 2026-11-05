@@ -6,7 +6,7 @@ Le service ne fournit pas de simulateur et ne passe aucun ordre.
 
 Le package s'appelle `@johannc-dev/zyrk` et fournit la commande `zyrk`.
 Le nom npm `zyrk` est déjà utilisé par un autre projet. Le scope retenu reprend
-le pseudo GitHub du dépôt et appartient au compte npm de publication.
+le pseudo GitHub du dépôt ; il devra appartenir au compte npm de publication.
 
 ## Parcours développeur
 
@@ -30,8 +30,8 @@ initialisation et ses fonctions. Le service refait cette dernière vérification
 Il reçoit uniquement le bundle JavaScript ; il n'installe aucun paquet npm et
 n'exécute aucun script de construction fourni par un client. Les dépendances
 sont préparées sur la machine du développeur. Pour un projet séparé, installer
-`@johannc-dev/zyrk` avec npm et déclarer `"type": "module"` dans `package.json`.
-Le CLI est alors disponible avec `npx zyrk`.
+ce package par chemin local et déclarer `"type": "module"` dans `package.json`.
+Le package n'est pas publié sur npm par ce changement.
 
 Les API Node, modules natifs, DOM, timers JavaScript et services externes ne sont
 pas disponibles dans les fonctions. Les bibliothèques JS pures compatibles avec
