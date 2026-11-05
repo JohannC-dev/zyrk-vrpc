@@ -1,0 +1,63 @@
+// Convex : comptes, clés (hash uniquement), limites et consommation agrégée.
+// AUCUNE donnée de marché (transaction, token, trade, événement) ici.
+import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+
+export const accountStatus = v.union(
+  v.literal("pending"),
+  v.literal("active"),
+  v.literal("refused"),
+  v.literal("suspended"),
+);
+
+export const limits = v.object({
+  rpm: v.number(),
+  daily: v.number(),
+  ws: v.number(),
+  subs: v.number(),
+});
+
+export default defineSchema({
+  // Comptes et sessions d'auth vivent dans les composants Convex Auth v2 ;
+  // cette table est le profil applicatif (rôle, statut, limites).
+  users: defineTable({
+    googleId: v.string(),
+    email: v.string(),
+    name: v.optional(v.string()),
+    image: v.optional(v.string()),
+    role: v.union(v.literal("user"), v.literal("admin")),
+    status: accountStatus,
+    lastSignInAt: v.optional(v.number()),
+    limits: v.optional(limits),
+    reviewedBy: v.optional(v.id("users")),
+    reviewedAt: v.optional(v.number()),
+  })
+    .index("email", ["email"])
+    .index("status", ["status"]),
+  apiKeys: defineTable({
+    userId: v.id("users"),
+    keyId: v.string(),
+    // sha256 hex de la clé complète ; la clé brute n'est jamais stockée.
+    hash: v.string(),
+    label: v.string(),
+    status: v.union(v.literal("active"), v.literal("revoked")),
+    createdAt: v.number(),
+    revokedAt: v.optional(v.number()),
+  })
+    .index("userId", ["userId"])
+    .index("keyId", ["keyId"])
+    .index("status", ["status"]),
+  usageDaily: defineTable({
+    keyId: v.string(),
+    userId: v.id("users"),
+    day: v.string(),
+    requests: v.number(),
+    wsMessages: v.number(),
+    rejected: v.number(),
+  })
+    .index("key_day", ["keyId", "day"])
+    .index("user_day", ["userId", "day"])
+    .index("day", ["day"]),
+  // Version du jeu de clés : incrémentée à chaque changement d'autorisation.
+  authVersion: defineTable({ version: v.number() }),
+});

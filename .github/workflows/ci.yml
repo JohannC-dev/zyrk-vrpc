@@ -1,0 +1,122 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    outputs:
+      rust: ${{ steps.f.outputs.rust }}
+      gateway: ${{ steps.f.outputs.gateway }}
+      dashboard: ${{ steps.f.outputs.dashboard }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: f
+        uses: dorny/paths-filter@v3
+        with:
+          # Le contrat interne (docs/CONTRACT.md, src/serve/http.rs) concerne Rust ET Phoenix.
+          filters: |
+            rust: ['Cargo.*', 'src/**', 'crates/**', 'tests/**', 'examples/**', 'Dockerfile', '.dockerignore', 'docs/CONTRACT.md']
+            gateway: ['gateway/**', 'docs/CONTRACT.md', 'src/serve/http.rs']
+            dashboard: ['dashboard/**']
+
+  rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked --bin token-api --bin history2
+
+  gateway:
+    needs: changes
+    if: needs.changes.outputs.gateway == 'true'
+    runs-on: ubuntu-24.04
+    defaults: { run: { working-directory: gateway } }
+    env: { MIX_ENV: test }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with: { otp-version: '27.1', elixir-version: '1.17.3' }
+      - run: mix deps.get
+      - run: mix format --check-formatted
+      - run: mix compile --warnings-as-errors
+      - run: mix test
+
+  dashboard:
+    needs: changes
+    if: needs.changes.outputs.dashboard == 'true'
+    runs-on: ubuntu-24.04
+    defaults: { run: { working-directory: dashboard } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.4.4 }
+      - run: bun install --frozen-lockfile
+      - run: bunx convex codegen --typecheck enable && git diff --exit-code convex/_generated
+        env: { CONVEX_DEPLOY_KEY: '${{ secrets.CONVEX_DEV_DEPLOY_KEY }}' }
+      - run: bun run typecheck
+      - run: bun run test
+      - run: bun run build
+        env: { NEXT_PUBLIC_CONVEX_URL: 'https://placeholder.convex.cloud' }
+
+  # Images immuables taguées par SHA, uniquement sur main, uniquement services impactés,
+  # uniquement après succès des tests.
+  images:
+    needs: [changes, rust, gateway, dashboard]
+    if: always() && github.event_name == 'push' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - { name: rust, context: ., file: Dockerfile }
+          - { name: gateway, context: gateway, file: gateway/Dockerfile }
+          - { name: dashboard, context: dashboard, file: dashboard/Dockerfile }
+    steps:
+      - uses: actions/checkout@v4
+        if: needs.changes.outputs[matrix.name] == 'true'
+      - uses: docker/login-action@v3
+        if: needs.changes.outputs[matrix.name] == 'true'
+        with: { registry: ghcr.io, username: '${{ github.actor }}', password: '${{ secrets.GITHUB_TOKEN }}' }
+      - uses: docker/build-push-action@v6
+        if: needs.changes.outputs[matrix.name] == 'true'
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          push: true
+          tags: ghcr.io/${{ github.repository_owner }}/token-history-${{ matrix.name }}:${{ github.sha }}
+          build-args: |
+            NEXT_PUBLIC_CONVEX_URL=${{ vars.NEXT_PUBLIC_CONVEX_URL }}
+            NEXT_PUBLIC_API_BASE_URL=${{ vars.NEXT_PUBLIC_API_BASE_URL }}
+
+  # Déploiement désactivé par défaut (vars.DEPLOY_ENABLED). Seuls les services dont
+  # l'image vient d'être construite sont redéployés, dans l'ordre Rust -> gateway ->
+  # dashboard (le contrat interne reste compatible courant/précédent). Chaque étape
+  # attend la fin du déploiement Coolify et arrête la suite en cas d'échec.
+  deploy:
+    needs: [changes, images]
+    if: github.event_name == 'push' && vars.DEPLOY_ENABLED == 'true' && needs.images.result == 'success'
+    runs-on: ubuntu-24.04
+    environment: production
+    concurrency: { group: production-deploy, cancel-in-progress: false }
+    env:
+      COOLIFY_URL: ${{ vars.COOLIFY_URL }}
+      COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
+      SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: needs.changes.outputs.rust == 'true'
+        run: scripts/coolify-deploy.sh service "${{ vars.COOLIFY_RUST_UUID }}" "$SHA" RUST_SHA
+      - if: needs.changes.outputs.gateway == 'true'
+        run: scripts/coolify-deploy.sh application "${{ vars.COOLIFY_GATEWAY_UUID }}" "$SHA"
+      - if: needs.changes.outputs.dashboard == 'true'
+        run: scripts/coolify-deploy.sh application "${{ vars.COOLIFY_DASHBOARD_UUID }}" "$SHA"

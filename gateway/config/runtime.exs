@@ -1,0 +1,23 @@
+import Config
+
+if config_env() == :prod do
+  fetch = fn k -> System.get_env(k) || raise "environment variable #{k} is missing" end
+
+  config :gateway, GatewayWeb.Endpoint,
+    server: true,
+    url: [host: fetch.("PHX_HOST"), port: 443, scheme: "https"],
+    http: [
+      ip: {0, 0, 0, 0},
+      port: String.to_integer(System.get_env("PORT", "4000")),
+      # Drainage HTTP borné à l'arrêt.
+      thousand_island_options: [shutdown_timeout: 15_000]
+    ],
+    secret_key_base: fetch.("SECRET_KEY_BASE"),
+    check_origin: false
+
+  config :gateway,
+    rust_url: System.get_env("RUST_API_URL", "http://token-api:8787"),
+    internal_token: fetch.("INTERNAL_TOKEN"),
+    convex_site_url: fetch.("CONVEX_SITE_URL"),
+    gateway_sync_secret: fetch.("GATEWAY_SYNC_SECRET")
+end

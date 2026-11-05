@@ -1410,6 +1410,8 @@ const GRACE_MS: i64 = 3 * 60_000;
 /// The first live hour also takes the events of this window before the handoff
 /// that the archive of the previous hour does not contain (file boundary jitter).
 const HANDOFF_WINDOW_MS: i64 = 60_000;
+/// Sealed live journals kept for the serving consumer before deletion.
+const SEALED_KEEP_MS: i64 = 48 * HOUR_MS;
 const ARCHIVE_ORIGIN: &str = "https://replay.pumpapi.io/";
 
 /// Archive projection, identical to the THP1 import: every input line counts
@@ -1420,7 +1422,7 @@ fn project_archive(line_no: u64, mut row: Value) -> Result<Option<Value>> {
     }
     let o = row.as_object_mut().context("event object")?;
     ensure!(!o.contains_key("_archiveLine"), "reserved provenance key");
-    for k in token_history::pumpapi::OMIT {
+    for k in token_history::pumpapi::OMIT_V2 {
         o.remove(*k);
     }
     o.insert("_archiveLine".into(), line_no.into());
@@ -1807,7 +1809,20 @@ fn writer_pass(
                 "handoff_already_in_archive": dropped, "seconds": t0.elapsed().as_secs_f64()})
             );
         }
-        fs::remove_file(&path)?;
+        // Kept for the serving consumer (token-api) for SEALED_KEEP_MS, then pruned.
+        let sealed = jdir.join("sealed");
+        fs::create_dir_all(&sealed)?;
+        fs::rename(&path, sealed.join(format!("{name}.jsonl.zst")))?;
+    }
+    if let Ok(rd) = fs::read_dir(jdir.join("sealed")) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if let Some(h) = n.strip_suffix(".jsonl.zst").and_then(|n| hour_id(n).ok())
+                && (h + 1) * HOUR_MS + SEALED_KEEP_MS < now_ms()
+            {
+                fs::remove_file(e.path())?;
+            }
+        }
     }
     // Gap repair: hours touched by a live gap are replaced by their archive
     // once sealed and published (requests appended by the ingester).
@@ -2278,7 +2293,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
                         && !o2.contains_key("_archiveLine"),
                     "reserved provenance key"
                 );
-                for k in token_history::pumpapi::OMIT {
+                for k in token_history::pumpapi::OMIT_V2 {
                     o2.remove(*k);
                 }
                 // Exact duplicates of the projected event within 2 minutes are dropped.

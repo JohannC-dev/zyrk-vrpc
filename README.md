@@ -1,5 +1,11 @@
 # Historique local Pump.fun / PumpSwap
 
+> **API V1 (service)** : conception, avancement et limitations dans
+> [docs/DESIGN.md](docs/DESIGN.md) ; API publique [docs/API.md](docs/API.md) ;
+> contrat interne [docs/CONTRACT.md](docs/CONTRACT.md) ; déploiement, mise à jour,
+> rollback et reprise [docs/DEPLOY.md](docs/DEPLOY.md). Composants : `src/serve/` +
+> `src/bin/token-api.rs` (Rust), `gateway/` (Phoenix), `dashboard/` (Next + Convex).
+
 Collecteur et commandes Rust autonomes. Le RPC fournit les blocs finalisés ; SQLite
 conserve uniquement les trades Pump.fun/PumpSwap et leurs bougies. Les autres DEX
 ne sont pas indexés. Un routeur est pris en compte lorsqu'il appelle un de ces

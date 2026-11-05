@@ -1,0 +1,47 @@
+import { v } from "convex/values";
+import { mutation, query } from "./_generated/server";
+import { accountStatus, limits } from "./schema";
+import { DEFAULT_LIMITS, bumpAuthVersion, requireAdmin } from "./lib";
+
+export const users = query({
+  args: { status: v.optional(accountStatus) },
+  handler: async (ctx, { status }) => {
+    await requireAdmin(ctx);
+    const rows = status
+      ? await ctx.db.query("users").withIndex("status", (q) => q.eq("status", status)).collect()
+      : await ctx.db.query("users").collect();
+    return rows.map((u) => ({
+      id: u._id,
+      email: u.email,
+      name: u.name,
+      role: u.role ?? "user",
+      status: u.status ?? "pending",
+      limits: u.limits ?? DEFAULT_LIMITS,
+      createdAt: u._creationTime,
+      reviewedAt: u.reviewedAt,
+    }));
+  },
+});
+
+/** Approuver (active), refuser, suspendre ou réactiver un compte. */
+export const setStatus = mutation({
+  args: { userId: v.id("users"), status: accountStatus },
+  handler: async (ctx, { userId, status }) => {
+    const admin = await requireAdmin(ctx);
+    if (admin._id === userId && status !== "active") throw new Error("cannot_change_own_status");
+    await ctx.db.patch(userId, { status, reviewedBy: admin._id, reviewedAt: Date.now() });
+    await bumpAuthVersion(ctx);
+  },
+});
+
+export const setLimits = mutation({
+  args: { userId: v.id("users"), limits },
+  handler: async (ctx, { userId, limits: l }) => {
+    await requireAdmin(ctx);
+    for (const n of [l.rpm, l.daily, l.ws, l.subs]) {
+      if (!Number.isInteger(n) || n < 0 || n > 10_000_000) throw new Error("invalid_limit");
+    }
+    await ctx.db.patch(userId, { limits: l });
+    await bumpAuthVersion(ctx);
+  },
+});
