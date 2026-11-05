@@ -9,7 +9,7 @@ healthchecks, webhooks, proxy WebSocket) **doivent être vérifiées avant confi
 
 | VPS | Services | Exposition |
 | --- | --- | --- |
-| Contabo | collecteur **history2 systemd existant**, compose **rust** avec `token-api` seul, et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
+| Contabo | compose **rust** (`thp2-live` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
 | Hetzner | `dashboard` (Next) | HTTPS |
 | Convex cloud | fonctions `dashboard/convex` | `*.convex.cloud` / `*.convex.site` |
 
@@ -81,8 +81,7 @@ publiées par la CI, uniquement pour les services modifiés.
    paquets publics).
 2. **Contabo, service « rust »** : ressource *Docker Compose (raw)* avec le contenu
    de `deploy/rust.compose.yml`, variables `GHCR_OWNER` (propriétaire GitHub en
-   minuscules, par exemple `johannc-dev`), `INTERNAL_TOKEN`, `THP2_HOST_PATH`,
-   et `RUST_SHA` initial. Activer
+   minuscules, par exemple `johannc-dev`), `INTERNAL_TOKEN` et `RUST_SHA` initial. Activer
    *Connect to predefined network*. Pas de domaine. Auto-deploy Git désactivé.
    Le compose lui-même n'est pas mis à jour par la CI : le recopier à la main
    s'il change.
@@ -119,28 +118,21 @@ reproduisant l'API ; pas encore contre ton instance.
 **Rollback d'image** : relancer le script avec l'ancien SHA
 (`COOLIFY_URL=… COOLIFY_TOKEN=… scripts/coolify-deploy.sh application <uuid> <ancien-sha>`).
 
-## Magasin THP2 existant
+## Magasin THP2
 
-Le collecteur de production reste l’unité systemd utilisateur
-`history-live.service`, avec `/home/zyrk/bin/history2` et
-`/home/zyrk/token-history-data/thp2`, décrits dans
-[`audits/thp2/README.md`](../audits/thp2/README.md). Le compose ne lance plus de
-`thp2-live`. Ne pas démarrer un deuxième collecteur sur ce magasin.
+Tout tourne en conteneurs, aucun processus hors Docker. Le compose `rust`
+lance `thp2-live` (`history2 live /data/thp2`, seul écrivain, verrou
+`live/run.lock`) et `token-api`, qui monte le même volume nommé `thp2-data`
+en **lecture seule**. Au premier démarrage sur un volume vide, `thp2-live`
+rattrape la fenêtre de rétention depuis les archives PumpAPI, puis bascule sur
+le flux WS ; tant que le magasin est vide, `token-api` n'a rien à servir.
+L'image crée `/data` pour l'UID 10001 : le volume nommé hérite de ce
+propriétaire à sa création.
 
-`THP2_HOST_PATH` vaut par défaut `/home/zyrk/token-history-data/thp2`. Le compose
-le monte sur `/thp2` en **lecture seule** ; le conteneur est lui-même en lecture
-seule et n’a aucun volume de données secondaire. `create_host_path: false`
-empêche Docker de créer silencieusement un répertoire vide si le chemin est
-erroné. Le répertoire doit exister et l’UID 10001 du conteneur doit pouvoir
-traverser ses parents et lire ses fichiers. Adapter les permissions locales
-lors de la bascule, sans donner le droit d’écriture au service.
-
-`token-api run --thp2 /thp2` ne prend plus `--data` ni `--retention-days`.
-`TOKEN_HISTORY_RPC` et `TOKEN_HISTORY_RPC_INTERVAL_MS` sont retirés de ce
-service. Les outils autonomes de décodage RPC du dépôt restent indépendants.
-La rétention et les signatures sont gérées uniquement par le collecteur,
-notamment `live/retention_days`. `token-api status --thp2 /thp2` décrit les
-heures disponibles. Aucun accès réseau RPC n’est requis.
+`token-api run --thp2 /data/thp2` ne prend ni `--data` ni `--retention-days`,
+et aucun RPC. La rétention (30 jours par défaut, fichier `live/retention_days`
+du volume) et la suppression des signatures après 2 h sont gérées uniquement
+par `thp2-live`. Ne jamais lancer deux `thp2-live` sur le même volume.
 
 ### Procédure de bascule vers le contrat 2
 
@@ -150,12 +142,9 @@ opérations sur les serveurs.
 1. Conserver les tags d’images Rust et Phoenix précédents. Si l’ancienne API
    a été utilisée, sauvegarder son `serve.sqlite` avec **l’ancien binaire**
    avant de l’arrêter. Le nouveau binaire n’a plus de commande `backup`.
-2. Vérifier le chemin THP2 existant, sa lisibilité et l’activité de son
-   collecteur systemd. Ne pas déplacer le magasin dans un volume Docker.
+2. Vérifier que le volume `thp2-data` est rempli par `thp2-live`.
 3. Arrêter l’ancienne API et la gateway. Remplacer le compose par la version
-   avec `token-api` seul, définir `THP2_HOST_PATH`, retirer les variables RPC
-   et `RETENTION_DAYS` du service. Si un ancien `thp2-live` Docker existait,
-   le retirer ; conserver le collecteur systemd.
+   actuelle, retirer les variables RPC et `RETENTION_DAYS` du service.
 4. Démarrer l’API puis la gateway du **contrat 2**. Vérifier `/health/live`,
    `/health/ready` et `/internal/v1/contract`. La gateway attend
    `X-Contract-Version: 2` ; elle refuse le contrat 1.
@@ -190,7 +179,7 @@ scellés restent accessibles, même sans signatures. Voir les limites exactes
 
 ## Mises à jour et disponibilité
 
-Les mises à jour du compose Rust ne redémarrent plus le collecteur systemd.
+Une mise à jour du compose Rust redémarre `thp2-live` : la coupure est enregistrée comme trou et réparée par l'archive de l'heure.
 SIGTERM draine HTTP puis termine l’API, sans checkpoint ni mutation du magasin.
 Les clients Phoenix reconnectent et recréent leurs abonnements. Un changement
 de contrat nécessite la mise à jour coordonnée des deux services.

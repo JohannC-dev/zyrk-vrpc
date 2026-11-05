@@ -1,17 +1,29 @@
-# token-api only. The existing systemd history2 collector owns this store.
+# Ressource Coolify « Docker Compose » (Contabo) : collecteur THP2 + token-api.
+# Tout tourne en conteneurs. Même image, même volume nommé : thp2-live est le
+# seul écrivain (verrou live/run.lock), token-api le lit en lecture seule.
+# Gateway et dashboard sont des ressources séparées (redéployer Phoenix ne
+# redémarre jamais la collecte). Le tag est la variable RUST_SHA, mise à jour
+# par la CI (scripts/coolify-deploy.sh) via l'API Coolify.
 services:
+  thp2-live:
+    image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
+    # Premier démarrage : rattrapage de la fenêtre de rétention depuis les
+    # archives, puis flux WS. Rétention : live/retention_days (30 par défaut).
+    command: ["history2", "live", "/data/thp2"]
+    volumes: ["thp2-data:/data"]
+    stop_grace_period: 30s
+    restart: unless-stopped
+
   token-api:
     image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
-    command: ["token-api", "run", "--thp2", "/thp2", "--listen", "0.0.0.0:8787"]
+    command: ["token-api", "run", "--thp2", "/data/thp2", "--listen", "0.0.0.0:8787"]
     environment:
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?}
     volumes:
-      - type: bind
-        source: ${THP2_HOST_PATH:-/home/zyrk/token-history-data/thp2}
-        target: /thp2
+      - type: volume
+        source: thp2-data
+        target: /data
         read_only: true
-        bind:
-          create_host_path: false
     read_only: true
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8787/health/live || exit 1"]
@@ -21,3 +33,6 @@ services:
       retries: 3
     stop_grace_period: 30s
     restart: unless-stopped
+
+volumes:
+  thp2-data: {}

@@ -21,19 +21,21 @@ for flags in itertools.product(('false', 'true'), repeat=len(names)):
         assert (root / image['context']).is_dir() and (root / image['file']).is_file()
 
 compose = ['docker', 'compose', '-f', str(root / 'deploy/rust.compose.yml'), 'config']
-env = os.environ | {
-    'GHCR_OWNER': 'johannc-dev', 'RUST_SHA': 'abc1234',
-    'INTERNAL_TOKEN': 'test', 'THP2_HOST_PATH': '/tmp/existing-thp2',
-}
+env = os.environ | {'GHCR_OWNER': 'johannc-dev', 'RUST_SHA': 'abc1234', 'INTERNAL_TOKEN': 'test'}
 config = json.loads(subprocess.check_output(compose + ['--format', 'json'], env=env, text=True))
 services = config['services']
-assert list(services) == ['token-api']
-assert services['token-api']['image'] == 'ghcr.io/johannc-dev/token-history-rust:abc1234'
+assert sorted(services) == ['thp2-live', 'token-api']
+for name in services:
+    assert services[name]['image'] == 'ghcr.io/johannc-dev/token-history-rust:abc1234'
+# Un seul écrivain : le collecteur monte le volume en écriture, l'API en lecture seule.
+live = services['thp2-live']
+assert live['command'] == ['history2', 'live', '/data/thp2']
+live_mount = live['volumes'][0]
+assert live_mount['type'] == 'volume' and live_mount['source'] == 'thp2-data' and not live_mount.get('read_only')
 assert services['token-api']['read_only']
 mount = services['token-api']['volumes'][0]
-assert mount['type'] == 'bind' and mount['read_only']
-assert mount['source'] == '/tmp/existing-thp2' and mount['target'] == '/thp2'
-assert not mount['bind']['create_host_path']
+assert mount['type'] == 'volume' and mount['source'] == 'thp2-data' and mount['read_only']
+assert mount['target'] == '/data' and '/data/thp2' in services['token-api']['command']
 assert 'TOKEN_HISTORY_RPC' not in services['token-api']['environment']
 assert '--data' not in services['token-api']['command']
 assert '127.0.0.1:8787/health/live' in services['token-api']['healthcheck']['test'][1]

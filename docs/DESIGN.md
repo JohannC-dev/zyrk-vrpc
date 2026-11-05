@@ -7,10 +7,10 @@ retirées. Aucun déploiement n’a été effectué pour cette modification.
 ## Architecture
 
 ```text
-PumpAPI WS → history2 live, unité systemd existante sur Contabo
+PumpAPI WS → thp2-live (history2 live), conteneur du compose rust sur Contabo
                  │
                  └→ THP2 : index, blocs, bougies, signatures temporaires, journaux, gaps
-                          │ bind mount lecture seule
+                          │ volume nommé thp2-data, lecture seule
                           ▼
                     token-api, contrat 2 sur /internal/v1
                     ├→ historiques et volumes depuis les heures scellées
@@ -25,8 +25,8 @@ PumpAPI WS → history2 live, unité systemd existante sur Contabo
                     Next.js : connexion, clés, administration
 ```
 
-Le collecteur continue hors Docker avec `/home/zyrk/bin/history2` et
-`/home/zyrk/token-history-data/thp2`. Le compose contient uniquement `token-api`.
+Tout tourne en conteneurs : le compose `rust` lance `thp2-live` (seul écrivain)
+et `token-api` (lecture seule) sur le même volume nommé `thp2-data`.
 Le lecteur du format est partagé dans `src/thp2.rs` avec `history2`, qui garde
 ses commandes de construction, vérification et `compare-archive`.
 
