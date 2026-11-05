@@ -1,6 +1,5 @@
 import { z } from "zod";
-import { jobSchema, type Job } from "./jobs.js";
-import { json, type Json } from "./protocol.js";
+import { jobSchema, type Job, json, type Json } from "./contracts.js";
 
 export class FunctionsClient {
   constructor(private readonly config: { url: string; apiKey: string }) {}

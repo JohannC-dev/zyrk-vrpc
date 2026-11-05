@@ -1,5 +1,5 @@
-import type { DataQuery, Json, Subscription } from "./protocol.js";
-export type { DataQuery, Json, Subscription } from "./protocol.js";
+import type { DataQuery, Json, Subscription } from "./contracts.js";
+export type { DataQuery, Json, Subscription } from "./contracts.js";
 
 export interface DataPage {
   items: Json[];

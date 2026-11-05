@@ -9,17 +9,19 @@ import {
   type StoredSubscription,
 } from "./store.js";
 import {
+  json,
+  name,
+  type Json,
+  type Failure,
+} from "@johannc-dev/zyrk/contracts";
+import {
   ExecutionError,
   bytes,
   fault,
-  json,
   launch,
   limits,
   manifest,
-  name,
-  type Json,
   type Rpc,
-  type Failure,
 } from "./protocol.js";
 import type { Upstream } from "./upstream.js";
 

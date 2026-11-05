@@ -4,8 +4,13 @@ import { once } from "node:events";
 import { createApi } from "../server.js";
 import { Store } from "../store.js";
 import { Engine } from "../engine.js";
-import { buildProgram } from "../build.js";
+import { buildProgram } from "@johannc-dev/zyrk/build";
 import { z } from "zod";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fixture } from "./helpers.js";
+import { ExecutionError } from "../protocol.js";
 
 test("HTTP deploy, run, collect and acknowledge enforce authorization and ownership", async () => {
   const store = new Store(":memory:");
@@ -89,4 +94,37 @@ test("the example bundles npm code and validates in the actual guest runtime", a
   const code = await buildProgram("examples/wallet-analysis.ts");
   assert.ok(code.includes("analyzeWallet"));
   assert.ok(Buffer.byteLength(code) < 1024 * 1024);
+  const f = fixture();
+  try {
+    await f.engine.deploy("alice", "wallet-analysis", code);
+    assert.ok(f.store.program("alice", "wallet-analysis"));
+  } finally {
+    await f.close();
+  }
+});
+
+test("the client only compiles; the server rejects invalid initialization before activation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "zyrk-invalid-program-"));
+  const f = fixture();
+  try {
+    const entry = join(directory, "program.mts");
+    await writeFile(
+      entry,
+      `
+import { defineProgram } from "@johannc-dev/zyrk";
+throw new Error("invalid initialization");
+export default defineProgram({ functions: { main: () => null } });
+`,
+    );
+    const code = await buildProgram(entry);
+    await assert.rejects(
+      f.engine.deploy("alice", "invalid", code),
+      (error: unknown) =>
+        error instanceof ExecutionError && error.detail.kind === "program",
+    );
+    assert.equal(f.store.program("alice", "invalid"), undefined);
+  } finally {
+    await f.close();
+    await rm(directory, { recursive: true, force: true });
+  }
 });

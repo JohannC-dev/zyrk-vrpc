@@ -1,5 +1,6 @@
-import type { Context, DataPage, Program } from "./sdk.js";
-import type { DataQuery, Json, Rpc } from "./protocol.js";
+import type { Context, DataPage, Program } from "@johannc-dev/zyrk";
+import type { DataQuery, Json } from "@johannc-dev/zyrk/contracts";
+import type { Rpc } from "./protocol.js";
 
 declare const __host: (text: string) => Promise<string>;
 declare const __app: { default: Program };

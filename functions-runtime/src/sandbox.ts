@@ -1,16 +1,8 @@
 import { fork } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
-import {
-  ExecutionError,
-  failure,
-  fault,
-  json,
-  limits,
-  type Json,
-  type Rpc,
-  rpc,
-} from "./protocol.js";
+import { failure, json, type Json } from "@johannc-dev/zyrk/contracts";
+import { ExecutionError, fault, limits, type Rpc, rpc } from "./protocol.js";
 
 const message = z.discriminatedUnion("kind", [
   z.object({

@@ -3,8 +3,7 @@ import ts from "typescript";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { writeFile, mkdir } from "node:fs/promises";
-import { sandbox } from "./sandbox.js";
-import { fault, limits, manifest } from "./protocol.js";
+import { MAX_BUNDLE_BYTES } from "./contracts.js";
 
 export async function buildProgram(entry: string): Promise<string> {
   const source = resolve(entry);
@@ -52,19 +51,8 @@ export async function buildProgram(entry: string): Promise<string> {
   });
   const code = built.outputFiles[0]?.text;
   if (!code) throw new Error("Empty bundle");
-  if (Buffer.byteLength(code) > limits.bundleBytes)
-    throw fault("limit", "bundle_too_large");
-  const checked = await sandbox(
-    {
-      code,
-      mode: "validate",
-      function: "",
-      args: null,
-      execution: { id: "local-validation", version: "local", attempt: 1 },
-    },
-    async () => null,
-  );
-  manifest.parse(checked.value);
+  if (Buffer.byteLength(code) > MAX_BUNDLE_BYTES)
+    throw new Error("bundle_too_large");
   return code;
 }
 export async function writeBundle(entry: string): Promise<string> {

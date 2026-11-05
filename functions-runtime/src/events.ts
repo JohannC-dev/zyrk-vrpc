@@ -1,5 +1,5 @@
 import type { Engine } from "./engine.js";
-import { json, type Json } from "./protocol.js";
+import { json, type Json } from "@johannc-dev/zyrk/contracts";
 import type { StoredProgram, StoredSubscription } from "./store.js";
 import type { MarketEvent } from "./upstream.js";
 

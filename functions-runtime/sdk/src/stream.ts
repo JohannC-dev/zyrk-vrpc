@@ -1,6 +1,6 @@
 import { Socket } from "phoenix";
 import { z } from "zod";
-import { json } from "./protocol.js";
+import { json } from "./contracts.js";
 
 export const executionEvent = z.object({
   seq: z.number().int().nonnegative(),

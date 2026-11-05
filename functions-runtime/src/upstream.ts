@@ -1,13 +1,11 @@
 import { z } from "zod";
 import {
   dataQuery,
-  ExecutionError,
-  fault,
   json,
-  limits,
   type DataQuery,
   type Json,
-} from "./protocol.js";
+} from "@johannc-dev/zyrk/contracts";
+import { ExecutionError, fault, limits } from "./protocol.js";
 
 export const eventSchema = z
   .object({

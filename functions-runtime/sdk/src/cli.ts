@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { FunctionsClient } from "./client.js";
 import { writeBundle } from "./build.js";
-import { json } from "./protocol.js";
+import { json } from "./contracts.js";
 
 async function main(): Promise<void> {
   const [command, arg1, arg2, ...rest] = process.argv.slice(2);

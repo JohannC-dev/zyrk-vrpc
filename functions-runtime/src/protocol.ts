@@ -1,41 +1,13 @@
 import { z } from "zod";
+import {
+  name,
+  subscription,
+  dataQuery,
+  json,
+  MAX_BUNDLE_BYTES,
+  type Failure,
+} from "@johannc-dev/zyrk/contracts";
 
-export const json = z.json();
-export type Json = z.infer<typeof json>;
-export const name = z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/);
-export const address = z.string().regex(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/);
-export const trigger = z.discriminatedUnion("kind", [
-  z
-    .object({
-      kind: z.literal("trade"),
-      mint: address.optional(),
-      wallet: address.optional(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("volume"),
-      thresholdRaw: z.string().regex(/^[1-9][0-9]{0,19}$/),
-      mint: address.optional(),
-      quote: address.optional(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("interval"),
-      everyMs: z.number().int().min(1000).max(86400000),
-    })
-    .strict(),
-]);
-export const subscription = z
-  .object({
-    function: name,
-    trigger,
-    recovery: z.enum(["latest", "replay"]),
-    maxReplayEvents: z.number().int().min(1).max(10000).default(1000),
-  })
-  .strict();
-export type Subscription = z.infer<typeof subscription>;
 export const manifest = z
   .object({
     functions: z.array(name).min(1).max(128),
@@ -58,66 +30,6 @@ export const manifest = z
       ctx.addIssue({ code: "custom", message: "Too many subscriptions" });
   });
 export type Manifest = z.infer<typeof manifest>;
-const textParam = z.string().max(512);
-const numericParam = z.union([textParam, z.number().finite()]);
-const pageParams = {
-  limit: numericParam.optional(),
-  cursor: textParam.optional(),
-  allow_partial: z
-    .union([textParam, z.boolean(), z.literal(0), z.literal(1)])
-    .optional(),
-};
-const operationParams = z
-  .object({
-    ...pageParams,
-    since_ms: numericParam.optional(),
-    until_ms: numericParam.optional(),
-  })
-  .strict();
-const totalsParams = z.object({ quote: textParam.optional() }).strict();
-const volumeParams = z
-  .object({
-    ...pageParams,
-    since: numericParam.optional(),
-    until: numericParam.optional(),
-    min: numericParam.optional(),
-    max: numericParam.optional(),
-    currency: textParam.optional(),
-    quote: textParam.optional(),
-  })
-  .strict();
-export const dataQuery = z.discriminatedUnion("kind", [
-  z
-    .object({
-      kind: z.literal("tokenOperations"),
-      mint: address,
-      params: operationParams,
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("walletOperations"),
-      wallet: address,
-      params: operationParams,
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("walletBuys"),
-      wallet: address,
-      params: operationParams,
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("tokenTotals"),
-      mint: address,
-      params: totalsParams,
-    })
-    .strict(),
-  z.object({ kind: z.literal("volumeSearch"), params: volumeParams }).strict(),
-]);
-export type DataQuery = z.infer<typeof dataQuery>;
 export const launch = z
   .object({ function: name, args: json, onComplete: name.optional() })
   .strict();
@@ -135,12 +47,6 @@ export const rpc = z.discriminatedUnion("op", [
   z.object({ op: z.literal("continue"), args: json }).strict(),
 ]);
 export type Rpc = z.infer<typeof rpc>;
-export const failure = z.object({
-  kind: z.enum(["program", "limit", "infrastructure", "permission"]),
-  code: z.string().max(128),
-  message: z.string().max(2048),
-});
-export type Failure = z.infer<typeof failure>;
 export class ExecutionError extends Error {
   constructor(
     readonly detail: Failure,
@@ -161,7 +67,7 @@ export function bytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value));
 }
 export const limits = {
-  bundleBytes: 1024 * 1024,
+  bundleBytes: MAX_BUNDLE_BYTES,
   inputBytes: 32768,
   outputBytes: 65536,
   stateBytes: 65536,

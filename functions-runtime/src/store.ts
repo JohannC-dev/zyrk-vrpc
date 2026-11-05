@@ -2,15 +2,14 @@ import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import {
-  fault,
   json,
-  manifest,
   subscription,
+  jobSchema,
   type Json,
-  type Manifest,
-} from "./protocol.js";
-import { jobSchema, type Job } from "./jobs.js";
-export type { Job } from "./jobs.js";
+  type Job,
+} from "@johannc-dev/zyrk/contracts";
+import { fault, manifest, type Manifest } from "./protocol.js";
+export type { Job } from "@johannc-dev/zyrk/contracts";
 const programSchema = z.object({
   account: z.string(),
   name: z.string(),

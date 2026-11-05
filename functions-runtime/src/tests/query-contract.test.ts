@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { dataQuery } from "../protocol.js";
+import { dataQuery } from "@johannc-dev/zyrk/contracts";
 import { sandbox } from "../sandbox.js";
 
 const address = "11111111111111111111111111111111";

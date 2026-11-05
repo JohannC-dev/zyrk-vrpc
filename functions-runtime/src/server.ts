@@ -6,14 +6,8 @@ import {
 import { timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import { Engine } from "./engine.js";
-import {
-  ExecutionError,
-  fault,
-  json,
-  launch,
-  limits,
-  name,
-} from "./protocol.js";
+import { json, name } from "@johannc-dev/zyrk/contracts";
+import { ExecutionError, fault, launch, limits } from "./protocol.js";
 import type { Job } from "./store.js";
 
 function summary(job: Job) {

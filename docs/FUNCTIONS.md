@@ -4,7 +4,11 @@ Le client déploie du TypeScript et ses dépendances JavaScript compatibles. Ses
 fonctions définissent les analyses, simulations, optimisations et enchaînements.
 Le service ne fournit pas de simulateur et ne passe aucun ordre.
 
-Le package s'appelle `@johannc-dev/zyrk` et fournit la commande `zyrk`.
+Le SDK client s'appelle `@johannc-dev/zyrk` et fournit la commande `zyrk`.
+Il se trouve dans `functions-runtime/sdk/`. Le package parent
+`@johannc-dev/zyrk-runtime` est privé et refuse `npm pack` : il contient le
+moteur, SQLite, les workers et le sandbox QuickJS, qui restent sur le serveur.
+Les deux packages restent marqués `private` ; aucune publication npm n'est activée.
 Le nom npm `zyrk` est déjà utilisé par un autre projet. Le scope retenu reprend
 le pseudo GitHub du dépôt ; il devra appartenir au compte npm de publication.
 
@@ -15,23 +19,25 @@ Node 24 est requis pour le CLI et le service. Depuis `functions-runtime/` :
 ```sh
 npm ci --ignore-scripts
 npm run build
-node dist/cli.js build examples/wallet-analysis.ts
+node sdk/dist/cli.js build examples/wallet-analysis.ts
 export TH_API_URL=https://api.example.com
 export TH_API_KEY=thk_...
-node dist/cli.js deploy wallet-analysis examples/wallet-analysis.ts
-node dist/cli.js start wallet-analysis analyzeWallet '{"wallet":"<adresse>","sinceMs":0,"untilMs":60000}'
-node dist/cli.js result <execution-id>
-node dist/cli.js ack <execution-id>
+node sdk/dist/cli.js deploy wallet-analysis examples/wallet-analysis.ts
+node sdk/dist/cli.js start wallet-analysis analyzeWallet '{"wallet":"<adresse>","sinceMs":0,"untilMs":60000}'
+node sdk/dist/cli.js result <execution-id>
+node sdk/dist/cli.js ack <execution-id>
 ```
 
-Le CLI vérifie les types avec les bibliothèques ES2022, regroupe les dépendances
-avec esbuild et charge le résultat dans le vrai runtime isolé pour vérifier son
-initialisation et ses fonctions. Le service refait cette dernière vérification.
+Le CLI vérifie les types avec les bibliothèques ES2022 et regroupe les dépendances
+avec esbuild. Il n'exécute pas le programme. Au déploiement, le service vérifie
+son initialisation et ses fonctions dans le vrai runtime isolé avant de l'activer.
 Il reçoit uniquement le bundle JavaScript ; il n'installe aucun paquet npm et
 n'exécute aucun script de construction fourni par un client. Les dépendances
 sont préparées sur la machine du développeur. Pour un projet séparé, installer
-ce package par chemin local et déclarer `"type": "module"` dans `package.json`.
-Le package n'est pas publié sur npm par ce changement.
+l'archive produite par `npm pack --workspace sdk` et déclarer `"type": "module"`
+dans `package.json`. Cette archive contient uniquement les modules clients et
+les contrats d'API. Leur JavaScript reste lisible pour leurs utilisateurs ; le
+code serveur n'est pas livré. Aucun source map ni source TypeScript n'est inclus.
 
 Les API Node, modules natifs, DOM, timers JavaScript et services externes ne sont
 pas disponibles dans les fonctions. Les bibliothèques JS pures compatibles avec
@@ -330,6 +336,7 @@ des services existants. Aucun secret ni feature flag de production n'est modifi�
 cd functions-runtime
 npm ci --ignore-scripts
 npm test
+npm run test:package
 ```
 
 Les tests exécutent le vrai guest QuickJS et SQLite : absence d'API hôte, boucles
@@ -342,3 +349,9 @@ Les accès aux données utilisent des fixtures ; les requêtes wallet et la born
 de rétention sont aussi testées sur la base Rust réelle par `tests/serve.rs`, ainsi
 qu'une interruption de scan SQL malgré un petit résultat. Ce sont des tests de
 comportement, pas des mesures de capacité sur 24 heures de données réelles.
+
+Le test de packaging inspecte la liste exacte des fichiers de l'archive, l'installe
+dans un projet isolé, vérifie les imports et les types, puis compile un programme
+et vérifie son déploiement HTTP authentifié. Il valide aussi le bundle produit
+dans le sandbox serveur. Ce contrôle s'exécute en CI pour empêcher l'inclusion
+accidentelle du moteur dans un paquet client.

@@ -273,6 +273,7 @@ importées occupent 1,57 Go contre 5,27 Go. Mesures, choix et limites :
 [audits/thp2](audits/thp2/README.md).
 # Fonctions hébergées
 
-Le runtime TypeScript, son SDK et son CLI se trouvent dans `functions-runtime/`.
+Le runtime TypeScript privé se trouve dans `functions-runtime/src/`.
+Le SDK et le CLI clients sont un package séparé dans `functions-runtime/sdk/`.
 Voir [le contrat et le guide de déploiement](docs/FUNCTIONS.md). L'accès est
 désactivé par défaut et activable par compte dans l'administration.

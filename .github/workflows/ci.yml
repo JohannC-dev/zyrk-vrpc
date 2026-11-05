@@ -107,6 +107,7 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run format:check
       - run: npm test
+      - run: npm run test:package
 
   # Images immuables taguées par SHA, uniquement sur main, uniquement services impactés,
   # uniquement après succès des tests.
