@@ -10,7 +10,11 @@ defmodule Gateway.Application do
 
     workers =
       if Application.get_env(:gateway, :start_workers, true) do
-        [Gateway.Keys, Gateway.EventPoller]
+        [Gateway.Keys] ++
+          if(Application.get_env(:gateway, :key_source) == :subscription,
+            do: [Gateway.ConvexSync],
+            else: []
+          ) ++ [Gateway.EventPoller]
       else
         []
       end

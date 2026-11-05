@@ -3,13 +3,22 @@ defmodule Gateway.Keys do
   Cache local des autorisations, synchronisé depuis Convex (autorité unique des
   comptes et des clés). Aucune requête client ne déclenche d'appel Convex.
 
+  Deux sources (`key_source`) :
+
+  * `:subscription` (défaut si `GATEWAY_JWT_PRIVATE_KEY` est défini) :
+    `Gateway.ConvexSync` pousse chaque nouvel instantané et appelle `touch/1`
+    tant que la connexion est vivante.
+  * `:poll` (secours) : lecture HTTP de `/gateway/keys` toutes les
+    `key_sync_interval_ms`.
+
   * Format de clé : `thk_<keyId>_<secret>` ; Convex ne stocke que
     `sha256(clé complète)` en hexadécimal. La clé brute n'est montrée qu'à la
     création, côté dashboard.
-  * Révocation bornée : effective au plus tard à la synchronisation suivante
-    (`key_sync_interval_ms`, 15 s par défaut).
-  * Fail closed : sans synchronisation réussie depuis `key_max_staleness_ms`,
-    toutes les clés sont refusées (`auth_unavailable`).
+  * Révocation : immédiate en mode abonnement, au plus tard à la
+    synchronisation suivante en mode `:poll`.
+  * Fail closed : sans synchronisation réussie (ou preuve de vie de
+    l'abonnement) depuis `key_max_staleness_ms`, toutes les clés sont refusées
+    (`auth_unavailable`).
   """
   use GenServer
   require Logger
@@ -69,6 +78,19 @@ defmodule Gateway.Keys do
     :ok
   end
 
+  @doc """
+  Prolonge la fraîcheur de l'instantané courant sans le modifier (preuve de
+  vie de l'abonnement Convex). Sans instantané, ne fait rien.
+  """
+  def touch(now_ms \\ System.system_time(:millisecond)) do
+    if :ets.member(@table, :synced_at) do
+      :ets.insert(@table, {:synced_at, now_ms})
+      if pid = Process.whereis(__MODULE__), do: send(pid, {:snapshot, now_ms})
+    end
+
+    :ok
+  end
+
   @doc "Vérifie une clé brute ; retourne `{:ok, key}` ou `{:error, code}`."
   def verify(raw, now_ms \\ System.system_time(:millisecond))
 
@@ -102,7 +124,7 @@ defmodule Gateway.Keys do
 
   @impl true
   def init(_) do
-    send(self(), :sync)
+    if Application.get_env(:gateway, :key_source, :poll) == :poll, do: send(self(), :sync)
 
     case :ets.lookup(@table, :synced_at) do
       [{:synced_at, timestamp}] -> send(self(), {:snapshot, timestamp})

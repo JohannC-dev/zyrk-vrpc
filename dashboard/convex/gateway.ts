@@ -1,36 +1,55 @@
-// Interface Phoenix <-> Convex : instantané des autorisations (lu toutes les
-// ~15 s) et remontée des compteurs cumulatifs (~1/min). Jamais par requête.
+// Interface Phoenix <-> Convex : instantané des autorisations (abonnement
+// réactif via WebSocket, ou lecture HTTP en mode secours) et remontée des
+// compteurs cumulatifs (~1/h). Jamais par requête client.
 import { v } from "convex/values";
-import { internalMutation, internalQuery } from "./_generated/server";
+import { internalMutation, internalQuery, query, QueryCtx } from "./_generated/server";
 import { isValidUsageDay, oldestAcceptedDay } from "./usageProtocol";
 import { DEFAULT_LIMITS } from "./lib";
+import { GATEWAY_JWT_ISSUER, GATEWAY_JWT_SUBJECT } from "./gatewayAuth";
+
+const SESSION_ID = /^[A-Za-z0-9_-]{22}$/;
 
 export const snapshot = internalQuery({
   args: { sessionId: v.string() },
-  handler: async (ctx, { sessionId }) => {
-    const day = new Date().toISOString().slice(0, 10);
-    const keys = await ctx.db.query("apiKeys").withIndex("status", (q) => q.eq("status", "active")).collect();
-    const out = [];
-    for (const k of keys) {
-      const u = await ctx.db.get(k.userId);
-      if (!u || u.status !== "active") continue;
-      const usage = await ctx.db.query("usageDaily").withIndex("key_day", (q) => q.eq("keyId", k.keyId).eq("day", day)).unique();
-      const own = await ctx.db.query("usageSessions").withIndex("session_key_day_kind", (q) => q.eq("sessionId", sessionId).eq("keyId", k.keyId).eq("day", day).eq("kind", "requests")).unique();
-      out.push({
-        keyId: k.keyId,
-        hash: k.hash,
-        status: k.status,
-        accountStatus: u.status,
-        limits: u.limits ?? DEFAULT_LIMITS,
-        usageDay: day,
-        usageToday: usage?.requests ?? 0,
-        usageSessionToday: own?.count ?? 0,
-      });
-    }
-    const version = (await ctx.db.query("authVersion").first())?.version ?? 0;
-    return { version, keys: out };
+  handler: (ctx, { sessionId }) => buildSnapshot(ctx, sessionId, new Date().toISOString().slice(0, 10)),
+});
+
+// Abonnement de la gateway. Public au sens Convex (le protocole de synchro
+// n'accepte que des fonctions publiques, même en admin), mais réservé à
+// l'identité JWT signée par la gateway : toute autre identité est refusée.
+export const subscription = query({
+  args: { sessionId: v.string(), day: v.string() },
+  handler: async (ctx, { sessionId, day }) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (identity?.tokenIdentifier !== `${GATEWAY_JWT_ISSUER}|${GATEWAY_JWT_SUBJECT}`) throw new Error("unauthorized");
+    if (!SESSION_ID.test(sessionId)) throw new Error("invalid session");
+    if (!isValidUsageDay(day)) throw new Error("invalid day");
+    return buildSnapshot(ctx, sessionId, day);
   },
 });
+
+async function buildSnapshot(ctx: QueryCtx, sessionId: string, day: string) {
+  const keys = await ctx.db.query("apiKeys").withIndex("status", (q) => q.eq("status", "active")).collect();
+  const out = [];
+  for (const k of keys) {
+    const u = await ctx.db.get(k.userId);
+    if (!u || u.status !== "active") continue;
+    const usage = await ctx.db.query("usageDaily").withIndex("key_day", (q) => q.eq("keyId", k.keyId).eq("day", day)).unique();
+    const own = await ctx.db.query("usageSessions").withIndex("session_key_day_kind", (q) => q.eq("sessionId", sessionId).eq("keyId", k.keyId).eq("day", day).eq("kind", "requests")).unique();
+    out.push({
+      keyId: k.keyId,
+      hash: k.hash,
+      status: k.status,
+      accountStatus: u.status,
+      limits: u.limits ?? DEFAULT_LIMITS,
+      usageDay: day,
+      usageToday: usage?.requests ?? 0,
+      usageSessionToday: own?.count ?? 0,
+    });
+  }
+  const version = (await ctx.db.query("authVersion").first())?.version ?? 0;
+  return { version, keys: out };
+}
 
 export const usageKind = v.union(v.literal("requests"), v.literal("ws_messages"), v.literal("rejected"));
 const report = v.object({ keyId: v.string(), day: v.string(), kind: usageKind, count: v.number() });
@@ -39,7 +58,7 @@ const fields = { requests: "requests", ws_messages: "wsMessages", rejected: "rej
 export const applyUsage = internalMutation({
   args: { sessionId: v.string(), reports: v.array(report) },
   handler: async (ctx, { sessionId, reports }) => {
-    if (reports.length > 100 || !/^[A-Za-z0-9_-]{22}$/.test(sessionId)) throw new Error("invalid batch");
+    if (reports.length > 100 || !SESSION_ID.test(sessionId)) throw new Error("invalid batch");
     const today = new Date().toISOString().slice(0, 10);
     const oldest = oldestAcceptedDay(Date.now());
     for (const r of reports) {

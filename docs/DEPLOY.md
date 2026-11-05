@@ -13,7 +13,37 @@ healthchecks, webhooks, proxy WebSocket) **doivent être vérifiées avant confi
 | Convex cloud | fonctions `dashboard/convex` | `*.convex.cloud` / `*.convex.site` |
 
 Ne pas supposer qu'un réseau Docker Coolify relie les deux VPS : le dashboard ne
-parle qu'à Convex ; Phoenix parle à Convex par HTTPS public (`CONVEX_SITE_URL`).
+parle qu'à Convex ; Phoenix parle à Convex par HTTPS public (`CONVEX_SITE_URL`)
+et, pour les clés, par le WebSocket de synchronisation Convex (`CONVEX_URL`).
+
+### Synchronisation des clés et de l'usage
+
+* **Clés** : si `GATEWAY_JWT_PRIVATE_KEY` est défini, Phoenix s'abonne à la
+  requête `gateway:subscription` via le WebSocket Convex. Convex ne la relance
+  que lorsqu'une clé, un compte ou l'usage change. À minuit UTC, Phoenix
+  rouvre l'abonnement avec le nouveau jour ; aucun autre appel au repos,
+  révocation immédiate. Phoenix s'authentifie avec un JWT RS256 qu'il signe
+  lui-même ; Convex le vérifie avec `GATEWAY_JWKS`. Sans clé privée, Phoenix
+  revient à la lecture HTTP toutes les 15 s (`/gateway/keys`).
+* **Fail closed** : sans instantané valide ni ping serveur depuis 5 min, toutes
+  les clés sont refusées.
+* **Usage** : un envoi par heure (`usage_flush_interval_ms`), par lots de 100
+  enchaînés. Les compteurs sont durables sur disque ; les quotas sont appliqués
+  localement en temps réel. Le dashboard affiche l'usage avec jusqu'à 1 h de
+  retard.
+
+Mise en place de la clé de signature (une fois) :
+
+```sh
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out gateway_jwt.pem
+cd gateway && mix gateway.jwks ../gateway_jwt.pem      # affiche le data URI JWKS
+npx convex env set GATEWAY_JWKS '<data URI>'           # côté Convex, avant la gateway
+# puis GATEWAY_JWT_PRIVATE_KEY=<contenu PEM> dans les variables de la gateway
+```
+
+Le protocole de synchronisation est interne à Convex (version annoncée :
+`convex_client_version`, alignée sur `dashboard/package.json`). S'il casse, les
+clés sont refusées : retirer `GATEWAY_JWT_PRIVATE_KEY` rebascule en HTTP.
 
 ## Secrets (jamais dans le dépôt)
 
@@ -24,6 +54,9 @@ parle qu'à Convex ; Phoenix parle à Convex par HTTPS public (`CONVEX_SITE_URL`
 | `SECRET_KEY_BASE`, `PHX_HOST` | gateway | Phoenix |
 | `GATEWAY_SYNC_SECRET` | gateway **et** Convex (`npx convex env set`) | synchro clés/usage |
 | `CONVEX_SITE_URL` | gateway | `https://<deployment>.convex.site` |
+| `GATEWAY_JWT_PRIVATE_KEY` | gateway | clé RSA PEM signant les JWT de la gateway (active l'abonnement aux clés) |
+| `GATEWAY_JWKS` | Convex | clé publique correspondante (data URI, `mix gateway.jwks`) |
+| `CONVEX_URL` | gateway (optionnel) | `https://<deployment>.convex.cloud` ; déduit de `CONVEX_SITE_URL` par défaut |
 | `ADMIN_EMAILS` | Convex | amorçage des administrateurs (e-mails Google vérifiés) |
 | `AUTH_PRIVATE_KEY`, `AUTH_JWKS` | Convex | Convex Auth v2 (`npx @convex-dev/auth@beta` les génère et les pose) |
 | `AUTH_GOOGLE_CLIENT_ID`, `AUTH_GOOGLE_CLIENT_SECRET` | Convex | client OAuth Google ; redirection `<CONVEX_SITE_URL>/oauth/google/callback` |

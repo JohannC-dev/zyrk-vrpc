@@ -21,4 +21,16 @@ if config_env() == :prod do
     internal_token: fetch.("INTERNAL_TOKEN"),
     convex_site_url: fetch.("CONVEX_SITE_URL"),
     gateway_sync_secret: fetch.("GATEWAY_SYNC_SECRET")
+
+  # Abonnement réactif aux clés dès qu'une clé de signature est fournie ;
+  # sinon lecture HTTP périodique (mode secours).
+  if jwt_key = System.get_env("GATEWAY_JWT_PRIVATE_KEY") do
+    site = fetch.("CONVEX_SITE_URL")
+
+    config :gateway,
+      key_source: :subscription,
+      gateway_jwt_private_key: jwt_key,
+      convex_url:
+        System.get_env("CONVEX_URL") || String.replace(site, ".convex.site", ".convex.cloud")
+  end
 end

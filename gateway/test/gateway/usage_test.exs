@@ -2,6 +2,21 @@ defmodule Gateway.UsageTest do
   use ExUnit.Case, async: false
   alias Gateway.Usage
 
+  setup do
+    original_path = Application.fetch_env!(:gateway, :usage_store_path)
+    path = Path.join(System.tmp_dir!(), "usage-test-#{System.unique_integer([:positive])}.dets")
+    :ok = Supervisor.terminate_child(Gateway.Supervisor, Usage)
+    Application.put_env(:gateway, :usage_store_path, path)
+    {:ok, _} = Supervisor.restart_child(Gateway.Supervisor, Usage)
+
+    on_exit(fn ->
+      :ok = Supervisor.terminate_child(Gateway.Supervisor, Usage)
+      Application.put_env(:gateway, :usage_store_path, original_path)
+      {:ok, _} = Supervisor.restart_child(Gateway.Supervisor, Usage)
+      File.rm!(path)
+    end)
+  end
+
   test "a lost HTTP response retries the same cumulative report after restart" do
     parent = self()
     old_options = Application.get_env(:gateway, :usage_req_options)
@@ -104,6 +119,104 @@ defmodule Gateway.UsageTest do
         fn -> Map.get(:sys.get_state(Usage).acknowledged, {id, day, :requests}) == count end,
         100
       )
+
+  test "one periodic flush drains every pending batch, then stops" do
+    assert_eventually(fn -> :sys.get_state(Usage).flushing == nil end, 100)
+    parent = self()
+
+    saved =
+      for k <- [:usage_req_options, :convex_site_url, :gateway_sync_secret],
+          do: {k, Application.get_env(:gateway, k)}
+
+    Application.put_env(:gateway, :convex_site_url, "http://localhost")
+    Application.put_env(:gateway, :gateway_sync_secret, String.duplicate("x", 32))
+
+    Application.put_env(:gateway, :usage_req_options,
+      plug: fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        send(parent, {:batch, Jason.decode!(body)["reports"]})
+        Req.Test.json(conn, %{ok: true})
+      end
+    )
+
+    on_exit(fn ->
+      for {k, v} <- saved,
+          do:
+            if(v == nil,
+              do: Application.delete_env(:gateway, k),
+              else: Application.put_env(:gateway, k, v)
+            )
+    end)
+
+    ids = for _ <- 1..250, do: Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    for id <- ids, do: Usage.incr(id, :requests, 1)
+    send(Usage, :flush)
+
+    reported = collect_batches(MapSet.new())
+    assert MapSet.subset?(MapSet.new(ids), reported)
+    assert_eventually(fn -> :sys.get_state(Usage).flushing == nil end, 100)
+    assert %{batches: []} = :sys.get_state(Usage)
+    refute_receive {:batch, _}, 100
+  end
+
+  test "a drain keeps its original rows while new counters arrive" do
+    parent = self()
+
+    saved =
+      for key <- [:usage_req_options, :convex_site_url, :gateway_sync_secret],
+          do: {key, Application.get_env(:gateway, key)}
+
+    Application.put_env(:gateway, :convex_site_url, "http://localhost")
+    Application.put_env(:gateway, :gateway_sync_secret, String.duplicate("x", 32))
+
+    Application.put_env(:gateway, :usage_req_options,
+      plug: fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        send(parent, {:held_batch, self(), Jason.decode!(body)["reports"]})
+
+        receive do
+          :release -> Req.Test.json(conn, %{ok: true})
+        after
+          5_000 -> raise "batch was not released"
+        end
+      end
+    )
+
+    on_exit(fn ->
+      for {key, value} <- saved do
+        if value == nil,
+          do: Application.delete_env(:gateway, key),
+          else: Application.put_env(:gateway, key, value)
+      end
+    end)
+
+    for i <- 1..100, do: Usage.incr("a#{String.pad_leading(to_string(i), 3, "0")}", :requests)
+    Usage.incr("z", :requests)
+    send(Usage, :flush)
+    assert_receive {:held_batch, first_worker, first}, 2_000
+    assert length(first) == 100
+
+    for i <- 1..100, do: Usage.incr("m#{i}", :requests)
+    Usage.incr("a001", :requests)
+    send(first_worker, :release)
+    assert_receive {:held_batch, second_worker, second}, 2_000
+    send(second_worker, :release)
+    assert [%{"keyId" => "z", "count" => 1}] = second
+    assert_eventually(fn -> :sys.get_state(Usage).flushing == nil end, 100)
+    refute_receive {:held_batch, _, _}, 100
+    assert Usage.today("a001", :requests) == 2
+    assert Map.fetch!(:sys.get_state(Usage).acknowledged, {"a001", Usage.day(), :requests}) == 1
+  end
+
+  defp collect_batches(acc) do
+    receive do
+      {:batch, reports} ->
+        assert length(reports) <= 100
+        collect_batches(Enum.reduce(reports, acc, &MapSet.put(&2, &1["keyId"])))
+    after
+      500 -> acc
+    end
+  end
 
   defp assert_eventually(fun, attempts) do
     if fun.() do

@@ -75,6 +75,7 @@ defmodule Gateway.Usage do
        acknowledged: %{},
        flushing: nil,
        cursor: nil,
+       batches: [],
        expired_days: MapSet.new()
      }}
   end
@@ -97,44 +98,36 @@ defmodule Gateway.Usage do
   end
 
   @impl true
-  def handle_info(:flush, %{flushing: flushing} = s) when not is_nil(flushing) do
-    schedule()
-    {:noreply, s}
-  end
-
+  # Capture a finite pass once. Traffic arriving during the pass waits for the next one.
   def handle_info(:flush, s) do
     schedule()
 
-    rows =
-      :ets.tab2list(@table)
-      |> Enum.filter(fn {{_, d, _} = k, n} ->
-        n > Map.get(s.acknowledged, k, 0) and not MapSet.member?(s.expired_days, d)
-      end)
-      |> Enum.sort_by(&elem(&1, 0))
-      |> then(fn rows ->
-        {before, after_cursor} =
-          Enum.split_while(rows, fn {key, _} -> s.cursor != nil and key <= s.cursor end)
-
-        Enum.take(after_cursor ++ before, @batch_size)
-      end)
-
-    if rows == [] do
+    if s.flushing do
       {:noreply, s}
     else
-      parent = self()
-      session = s.session
+      batches =
+        :ets.tab2list(@table)
+        |> Enum.filter(fn {{_, d, _} = k, n} ->
+          n > Map.get(s.acknowledged, k, 0) and not MapSet.member?(s.expired_days, d)
+        end)
+        |> Enum.sort_by(&elem(&1, 0))
+        |> then(fn rows ->
+          {before, after_cursor} =
+            Enum.split_while(rows, fn {key, _} -> s.cursor != nil and key <= s.cursor end)
 
-      {_pid, ref} =
-        spawn_monitor(fn -> send(parent, {:flush_result, rows, post(session, rows)}) end)
+          after_cursor ++ before
+        end)
+        |> Enum.chunk_every(@batch_size)
 
-      {:noreply, %{s | flushing: ref, cursor: rows |> List.last() |> elem(0)}}
+      {:noreply, next_batch(%{s | batches: batches})}
     end
   end
 
   def handle_info({:flush_result, rows, {:ok, %{status: 200}}}, s) do
     Process.demonitor(s.flushing, [:flush])
     ack = Enum.reduce(rows, s.acknowledged, fn {k, n}, acc -> Map.put(acc, k, n) end)
-    {:noreply, prune(%{s | acknowledged: ack, flushing: nil})}
+    s = prune(%{s | acknowledged: ack, flushing: nil})
+    {:noreply, next_batch(s)}
   end
 
   def handle_info({:flush_result, _, {:ok, %{status: 410, body: %{"expiredDays" => days}}}}, s)
@@ -143,18 +136,35 @@ defmodule Gateway.Usage do
     Logger.error("usage reports expired and remain on disk for recovery: #{inspect(days)}")
 
     {:noreply,
-     %{s | flushing: nil, expired_days: Enum.reduce(days, s.expired_days, &MapSet.put(&2, &1))}}
+     %{
+       s
+       | flushing: nil,
+         batches: [],
+         expired_days: Enum.reduce(days, s.expired_days, &MapSet.put(&2, &1))
+     }}
   end
 
   def handle_info({:flush_result, _, error}, s) do
     Process.demonitor(s.flushing, [:flush])
     Logger.warning("usage flush failed: #{inspect(error)}")
-    {:noreply, %{s | flushing: nil}}
+    {:noreply, %{s | flushing: nil, batches: []}}
   end
 
   def handle_info({:DOWN, ref, :process, _pid, reason}, %{flushing: ref} = s) do
     Logger.error("usage flush worker exited: #{inspect(reason)}")
-    {:noreply, %{s | flushing: nil}}
+    {:noreply, %{s | flushing: nil, batches: []}}
+  end
+
+  defp next_batch(%{batches: []} = s), do: s
+
+  defp next_batch(%{batches: [rows | rest]} = s) do
+    parent = self()
+    session = s.session
+
+    {_pid, ref} =
+      spawn_monitor(fn -> send(parent, {:flush_result, rows, post(session, rows)}) end)
+
+    %{s | flushing: ref, batches: rest, cursor: rows |> List.last() |> elem(0)}
   end
 
   defp schedule,
@@ -162,7 +172,7 @@ defmodule Gateway.Usage do
       Process.send_after(
         self(),
         :flush,
-        Application.get_env(:gateway, :usage_flush_interval_ms, 60_000)
+        Application.get_env(:gateway, :usage_flush_interval_ms, 3_600_000)
       )
 
   defp post(session, rows) do

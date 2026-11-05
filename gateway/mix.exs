@@ -22,7 +22,8 @@ defmodule Gateway.MixProject do
       {:phoenix_pubsub, "~> 2.1"},
       {:bandit, "~> 1.5"},
       {:jason, "~> 1.4"},
-      {:req, "~> 0.5"}
+      {:req, "~> 0.5"},
+      {:mint_web_socket, "~> 1.0"}
     ]
   end
 end
