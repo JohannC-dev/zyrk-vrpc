@@ -1,0 +1,11 @@
+:root { --bg: #fafafa; --fg: #111; --muted: #666; --line: #ddd; --accent: #2457d6; --bad: #b42318; }
+@media (prefers-color-scheme: dark) { :root { --bg: #111; --fg: #eee; --muted: #999; --line: #333; --accent: #7aa2ff; --bad: #f97066; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
+main { max-width: 960px; margin: 0 auto; padding: 24px 16px; }
+table { width: 100%; border-collapse: collapse; } th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+input, select, button { font: inherit; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: transparent; color: inherit; }
+button { cursor: pointer; } button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+.muted { color: var(--muted); } .bad { color: var(--bad); }
+code, pre { font-family: ui-monospace, monospace; overflow-wrap: anywhere; }
+nav { display: flex; gap: 16px; margin-bottom: 24px; }

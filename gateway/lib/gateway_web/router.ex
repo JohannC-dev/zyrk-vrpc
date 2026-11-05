@@ -1,0 +1,21 @@
+defmodule GatewayWeb.Router do
+  use Phoenix.Router
+
+  pipeline :api do
+    plug(:accepts, ["json"])
+    plug(GatewayWeb.Plugs.ApiKey)
+  end
+
+  scope "/health", GatewayWeb do
+    get("/live", HealthController, :live)
+    get("/ready", HealthController, :ready)
+  end
+
+  scope "/v1", GatewayWeb do
+    pipe_through(:api)
+    get("/tokens/:mint/operations", HistoryController, :token_operations)
+    get("/tokens/:mint/totals", HistoryController, :token_totals)
+    get("/wallets/:wallet/buys", HistoryController, :wallet_buys)
+    get("/volume/search", HistoryController, :volume_search)
+  end
+end

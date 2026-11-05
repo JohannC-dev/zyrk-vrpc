@@ -20,6 +20,7 @@ pub struct Rpc {
     endpoint: String,
     interval: Duration,
     last_request: Option<Instant>,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Rpc {
@@ -43,7 +44,17 @@ impl Rpc {
             endpoint,
             interval,
             last_request: None,
+            cancel: None,
         })
+    }
+
+    pub fn cancellable(mut self, cancel: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .into();
+        self.cancel = Some(cancel);
+        self
     }
 
     pub fn genesis(&mut self) -> Result<String> {
@@ -56,8 +67,29 @@ impl Rpc {
     fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         let mut failure = String::new();
         for attempt in 0..5 {
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                bail!("RPC cancelled");
+            }
             if let Some(last) = self.last_request {
-                thread::sleep(self.interval.saturating_sub(last.elapsed()));
+                let deadline = last + self.interval;
+                while Instant::now() < deadline {
+                    if self
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        bail!("RPC cancelled");
+                    }
+                    thread::sleep(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .min(Duration::from_millis(50)),
+                    );
+                }
             }
             self.last_request = Some(Instant::now());
             let request = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
@@ -101,6 +133,9 @@ impl Rpc {
             if attempt < 4 {
                 let delay = 1 << attempt;
                 eprintln!("{method}: {failure}; retry in {delay}s");
+                if self.cancel.is_some() {
+                    bail!("{method}: {failure}");
+                }
                 thread::sleep(Duration::from_secs(delay));
             }
         }
