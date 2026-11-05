@@ -23,12 +23,19 @@ for flags in itertools.product(('false', 'true'), repeat=len(names)):
 compose = ['docker', 'compose', '-f', str(root / 'deploy/rust.compose.yml'), 'config']
 env = os.environ | {
     'GHCR_OWNER': 'johannc-dev', 'RUST_SHA': 'abc1234',
-    'INTERNAL_TOKEN': 'test', 'TOKEN_HISTORY_RPC': 'https://example.com',
+    'INTERNAL_TOKEN': 'test', 'THP2_HOST_PATH': '/tmp/existing-thp2',
 }
 config = json.loads(subprocess.check_output(compose + ['--format', 'json'], env=env, text=True))
 services = config['services']
-assert services['thp2-live']['image'] == services['token-api']['image'] == 'ghcr.io/johannc-dev/token-history-rust:abc1234'
-assert 'healthcheck' not in services['thp2-live']
+assert list(services) == ['token-api']
+assert services['token-api']['image'] == 'ghcr.io/johannc-dev/token-history-rust:abc1234'
+assert services['token-api']['read_only']
+mount = services['token-api']['volumes'][0]
+assert mount['type'] == 'bind' and mount['read_only']
+assert mount['source'] == '/tmp/existing-thp2' and mount['target'] == '/thp2'
+assert not mount['bind']['create_host_path']
+assert 'TOKEN_HISTORY_RPC' not in services['token-api']['environment']
+assert '--data' not in services['token-api']['command']
 assert '127.0.0.1:8787/health/live' in services['token-api']['healthcheck']['test'][1]
 env.pop('GHCR_OWNER')
 result = subprocess.run(compose, env=env, capture_output=True, text=True)

@@ -5,6 +5,8 @@
 > contrat interne [docs/CONTRACT.md](docs/CONTRACT.md) ; déploiement, mise à jour,
 > rollback et reprise [docs/DEPLOY.md](docs/DEPLOY.md). Composants : `src/serve/` +
 > `src/bin/token-api.rs` (Rust), `gateway/` (Phoenix), `dashboard/` (Next + Convex).
+> `token-api` lit désormais THP2 en lecture seule, sans copie `serve.sqlite` ni
+> vérification RPC. Contrat 2 et limites des signaux : [docs/CONTRACT.md](docs/CONTRACT.md).
 
 Collecteur et commandes Rust autonomes. Le RPC fournit les blocs finalisés ; SQLite
 conserve uniquement les trades Pump.fun/PumpSwap et leurs bougies. Les autres DEX

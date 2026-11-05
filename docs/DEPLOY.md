@@ -1,6 +1,7 @@
 # Déploiement, mise à jour et reprise
 
-Rien n'a été déployé. Ce document décrit la cible ; les capacités exactes de
+Cette modification n’a pas été déployée. Le collecteur THP2 tourne déjà sur
+Contabo hors Docker. Ce document décrit la bascule de token-api ; les capacités de
 l'instance Coolify (compose multi-services, volumes nommés, `stop_grace_period`,
 healthchecks, webhooks, proxy WebSocket) **doivent être vérifiées avant configuration**.
 
@@ -8,7 +9,7 @@ healthchecks, webhooks, proxy WebSocket) **doivent être vérifiées avant confi
 
 | VPS | Services | Exposition |
 | --- | --- | --- |
-| Contabo | service compose **rust** (`thp2-live` + `token-api`, `deploy/rust.compose.yml`) et application **gateway** (image Phoenix), deux ressources séparées | seul `gateway` via le proxy HTTPS/WSS de Coolify |
+| Contabo | collecteur **history2 systemd existant**, compose **rust** avec `token-api` seul, et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
 | Hetzner | `dashboard` (Next) | HTTPS |
 | Convex cloud | fonctions `dashboard/convex` | `*.convex.cloud` / `*.convex.site` |
 
@@ -55,7 +56,6 @@ clés sont refusées : retirer `GATEWAY_JWT_PRIVATE_KEY` rebascule en HTTP.
 | Variable | Où | Rôle |
 | --- | --- | --- |
 | `INTERNAL_TOKEN` | token-api, gateway | API privée Rust |
-| `TOKEN_HISTORY_RPC` | token-api | RPC avec `getBlock` finalisé (sans lui : aucune publication) |
 | `SECRET_KEY_BASE`, `PHX_HOST` | gateway | Phoenix |
 | `GATEWAY_SYNC_SECRET` | gateway **et** Convex (`npx convex env set`) | synchro clés/usage |
 | `CONVEX_SITE_URL` | gateway | `https://<deployment>.convex.site` |
@@ -81,8 +81,8 @@ publiées par la CI, uniquement pour les services modifiés.
    paquets publics).
 2. **Contabo, service « rust »** : ressource *Docker Compose (raw)* avec le contenu
    de `deploy/rust.compose.yml`, variables `GHCR_OWNER` (propriétaire GitHub en
-   minuscules, par exemple `johannc-dev`), `INTERNAL_TOKEN`, `TOKEN_HISTORY_RPC`,
-   `RETENTION_DAYS`, et `RUST_SHA` initial. Activer
+   minuscules, par exemple `johannc-dev`), `INTERNAL_TOKEN`, `THP2_HOST_PATH`,
+   et `RUST_SHA` initial. Activer
    *Connect to predefined network*. Pas de domaine. Auto-deploy Git désactivé.
    Le compose lui-même n'est pas mis à jour par la CI : le recopier à la main
    s'il change.
@@ -119,86 +119,98 @@ reproduisant l'API ; pas encore contre ton instance.
 **Rollback d'image** : relancer le script avec l'ancien SHA
 (`COOLIFY_URL=… COOLIFY_TOKEN=… scripts/coolify-deploy.sh application <uuid> <ancien-sha>`).
 
-## Données Rust
+## Magasin THP2 existant
 
-Volume persistant `rust-data` monté sur `/data` : `thp2/` (collecteur) et
-`serve/serve.sqlite` (+ `-wal`, `writer.lock`). Hors conteneur, sauvegardé.
+Le collecteur de production reste l’unité systemd utilisateur
+`history-live.service`, avec `/home/zyrk/bin/history2` et
+`/home/zyrk/token-history-data/thp2`, décrits dans
+[`audits/thp2/README.md`](../audits/thp2/README.md). Le compose ne lance plus de
+`thp2-live`. Ne pas démarrer un deuxième collecteur sur ce magasin.
 
-* **Sauvegarde à chaud** : `token-api backup --data /data/serve --to /backup/serve-<date>.sqlite`
-  (connexion lecture seule, `VACUUM INTO` : instantané cohérent pendant que
-  l'écrivain tourne), par exemple via `docker exec` quotidien vers un volume de
-  sauvegarde puis copie hors VPS. THP2 : copie de `thp2/index.sqlite` et des
-  répertoires `hours/` scellés (immuables), `thp2-live` arrêté pour un instantané
-  cohérent de l'index.
-* **Restauration testée** : `tests/serve.rs::backup_and_schema_guard` vérifie que la
-  sauvegarde est lisible et au bon schéma. Une restauration remplace
-  `serve.sqlite` et supprime `-wal`/`-shm` pendant que `token-api` est arrêté.
-  Phoenix détecte le recul de `headSeq` et se recale sans replay.
+`THP2_HOST_PATH` vaut par défaut `/home/zyrk/token-history-data/thp2`. Le compose
+le monte sur `/thp2` en **lecture seule** ; le conteneur est lui-même en lecture
+seule et n’a aucun volume de données secondaire. `create_host_path: false`
+empêche Docker de créer silencieusement un répertoire vide si le chemin est
+erroné. Le répertoire doit exister et l’UID 10001 du conteneur doit pouvoir
+traverser ses parents et lire ses fichiers. Adapter les permissions locales
+lors de la bascule, sans donner le droit d’écriture au service.
 
-### Migration des anciennes preuves de finalité
+`token-api run --thp2 /thp2` ne prend plus `--data` ni `--retention-days`.
+`TOKEN_HISTORY_RPC` et `TOKEN_HISTORY_RPC_INTERVAL_MS` sont retirés de ce
+service. Les outils autonomes de décodage RPC du dépôt restent indépendants.
+La rétention et les signatures sont gérées uniquement par le collecteur,
+notamment `live/retention_days`. `token-api status --thp2 /thp2` décrit les
+heures disponibles. Aucun accès réseau RPC n’est requis.
 
-Le schéma 3 retire les preuves des schémas précédents qui ne conservaient pas
-la devise et les décimales canoniques. Avant cette mise à jour, sauvegarder
-`serve.sqlite` avec la commande ci-dessus. Au démarrage, les opérations retenues
-repassent en attente, les agrégats dérivés sont effacés puis reconstruits après
-vérification RPC. Le compteur de publication conserve sa valeur maximale.
-Les journaux fournisseur restent intacts.
+### Procédure de bascule vers le contrat 2
 
-Les opérations déjà purgées ne permettent pas de reconstruire les anciens
-cumuls. Une base contenant d'anciennes preuves reçoit donc un trou de couverture
-conservateur ; les anciennes garanties de cumul complet sont retirées. Pour
-revenir au binaire précédent, restaurer la sauvegarde prise avant migration.
+Cette procédure est à effectuer séparément ; la PR n’exécute aucune de ces
+opérations sur les serveurs.
 
-## Ordre de déploiement
+1. Conserver les tags d’images Rust et Phoenix précédents. Si l’ancienne API
+   a été utilisée, sauvegarder son `serve.sqlite` avec **l’ancien binaire**
+   avant de l’arrêter. Le nouveau binaire n’a plus de commande `backup`.
+2. Vérifier le chemin THP2 existant, sa lisibilité et l’activité de son
+   collecteur systemd. Ne pas déplacer le magasin dans un volume Docker.
+3. Arrêter l’ancienne API et la gateway. Remplacer le compose par la version
+   avec `token-api` seul, définir `THP2_HOST_PATH`, retirer les variables RPC
+   et `RETENTION_DAYS` du service. Si un ancien `thp2-live` Docker existait,
+   le retirer ; conserver le collecteur systemd.
+4. Démarrer l’API puis la gateway du **contrat 2**. Vérifier `/health/live`,
+   `/health/ready` et `/internal/v1/contract`. La gateway attend
+   `X-Contract-Version: 2` ; elle refuse le contrat 1.
+5. Vérifier une page historique, sa couverture et une réception WebSocket.
+   Les anciens curseurs et les séquences de publication ne sont pas repris.
+   Le lecteur live commence après les trames déjà présentes, sans replay.
+6. Après validation et expiration du besoin de rollback, l’ancienne copie
+   `serve.sqlite`, ses fichiers WAL/SHM et son ancien volume peuvent être
+   supprimés par l’opérateur. **Aucune suppression automatique** : le service
+   ne les ouvre plus. Tant qu’ils restent sur disque, leur espace n’est pas libéré.
 
-1. CI verte sur `main` ; images `…:<sha>` publiées pour les services modifiés.
-2. Rust (`token-api`, `thp2-live`) : **arrêt puis démarrage**, jamais deux
-   instances sur le volume. SIGTERM → fin de la transaction en cours, checkpoint
-   WAL, drainage HTTP 2 s, sortie. Au démarrage : migrations de schéma, reprise
-   des journaux à la position durable (idempotent), rattrapage de la
-   vérification. Pendant la coupure, Phoenix répond `503 history_unavailable`
-   (`Retry-After: 5`) et pousse `status: unavailable` sur les WS.
-3. Convex : déployer les fonctions et le schéma (`npx convex deploy`) avant le
-   nouveau gateway, notamment les routes de compteurs cumulatifs et leur tâche
-   de nettoyage. Ce protocole interne exige les versions correspondantes des
-   deux services ; prévoir la coupure du gateway lors du changement de protocole.
-4. Phoenix : SIGTERM → drainage HTTP 15 s, fermeture WS 10 s ; clients reconnectent
-   et se réabonnent (voir `docs/API.md`). Signaux manqués pendant la coupure : perdus (accepté).
-5. Next : déployer l'image du dashboard.
+Il n’y a pas de migration SQLite de service : cette base a été retirée.
+Aucun fichier THP2 ni schéma du collecteur n’est modifié. Le lecteur refuse un
+format autre que THP2 ou une version d’index inconnue. Une restauration de
+l’ancienne image seule ne restaure pas les garanties du contrat 1 : restaurer
+ensemble l’ancienne gateway, sa configuration RPC et la sauvegarde de service.
 
-Coupures courtes maîtrisées ; aucune haute disponibilité annoncée.
+### Sauvegarde et restauration
 
-## Rollback
+Il n’y a plus de sauvegarde propre à `token-api`. Sauvegarder le magasin THP2
+complet, **collecteur arrêté**, pour obtenir un ensemble cohérent :
+`index.sqlite`, `addrs.bin`, `report.json`, `hours/`, `live/` et ses marqueurs.
+Ne pas copier uniquement l’index pendant une réparation ou une purge.
+Restaurer cet ensemble collecteur et API arrêtés, puis reprendre le collecteur
+avant l’API. `history2 verify MAGASIN` contrôle le magasin restauré.
 
-* **Image** : redéployer le tag SHA précédent. Possible tant que le schéma de la
-  base n'a pas avancé : un binaire refuse une base d'un `user_version` plus récent
-  (pas de corruption silencieuse).
-* **Données** : rollback image ≠ rollback données. Si une migration a été
-  appliquée, restaurer la sauvegarde prise **avant** le déploiement (les
-  opérations publiées depuis seront re-publiées par re-vérification si les
-  journaux et le RPC sont encore disponibles ; sinon trou de couverture).
-* Les migrations préservent les données source. Toute invalidation d'agrégats
-  ou de preuves dérivés doit avoir une procédure de reprise documentée, comme
-  la migration du schéma 3 ci-dessus.
+La publication et les cumuls live résident en mémoire. Un redémarrage ou une
+restauration les perd ; Phoenix se recale à la nouvelle tête sans replay et
+les anciennes garanties de cumul live deviennent incomplètes. Les historiques
+scellés restent accessibles, même sans signatures. Voir les limites exactes
+[dans le contrat](CONTRACT.md#publication-et-signaux).
 
-## Readiness et liveness
+## Mises à jour et disponibilité
 
-| Service | Liveness | Readiness |
-| --- | --- | --- |
-| token-api | `/health/live` | `/health/ready` : heartbeat écrivain ≤ 15 s, non drainé |
-| gateway | `/health/live` | `/health/ready` : cache de clés frais (sinon 503) |
+Les mises à jour du compose Rust ne redémarrent plus le collecteur systemd.
+SIGTERM draine HTTP puis termine l’API, sans checkpoint ni mutation du magasin.
+Les clients Phoenix reconnectent et recréent leurs abonnements. Un changement
+de contrat nécessite la mise à jour coordonnée des deux services.
 
-## Reprise après incident
+`/health/live` vérifie le processus HTTP. `/health/ready` exige un magasin
+lisible, `live/last_rx` récent de 30 secondes, une publication fraîche sans
+exception, et l’absence de drainage. Le healthcheck Docker utilise la liveness.
+Une panne du lecteur n’arrête pas le collecteur ; un collecteur arrêté rend
+la readiness fausse mais les heures scellées restent consultables.
 
-* **Crash token-api** : transactions atomiques ; au redémarrage, reprise depuis la
-  position durable par journal (clé = heure + inode). Doublons impossibles
-  (identité de contenu, `INSERT OR IGNORE`).
-* **Journal réécrit après crash du collecteur** : nouvel inode → relu depuis le
-  début, sans doublon.
-* **Collecteur arrêté** : `history2` enregistre un trou ; les tokens créés avant
-  la fin du trou perdent la garantie de cumul (signaux en attente).
-* **Coupure > 48 h de token-api** : journaux scellés supprimés → non publiables,
-  trou de couverture. Un checkpoint ne récupère pas un flux manqué.
+Les requêtes utilisent de courts instantanés SQLite en lecture seule. Avec le
+journal DELETE actuel de THP2, une lecture peut retarder le commit du collecteur ;
+les limites de travail empêchent les parcours historiques illimités. Un bloc
+individuel peut néanmoins dépasser le budget temporel avant le contrôle suivant.
+Le comportement sous charge sur Contabo n’a pas été mesuré dans cette PR.
+
+Une coupure de collecte reste dans `gaps`. La réparation par archive peut
+modifier l’ordre fournisseur et invalider un curseur historique. La gateway
+signale une perte du tampon live par `status: unavailable` puis se recale ;
+les événements et signaux manqués ne sont pas rejoués.
 
 ## Compteurs du gateway
 

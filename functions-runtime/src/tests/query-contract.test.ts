@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { dataQuery } from "@johannc-dev/zyrk/contracts";
+import { dataQuery, type DataQuery } from "@johannc-dev/zyrk/contracts";
 import { sandbox } from "../sandbox.js";
 import { upstream } from "../upstream.js";
 import { createServer } from "node:http";
@@ -149,6 +149,61 @@ test("guest pagination carries the returned window and cursor", async () => {
     params: { since: 60, until: 120, cursor: "next" },
   });
 });
+
+const operationQueries: DataQuery[] = [
+  { kind: "tokenOperations", mint: address, params: {} },
+  { kind: "walletOperations", wallet: address, params: {} },
+  { kind: "walletBuys", wallet: address, params: {} },
+];
+for (const query of operationQueries) {
+  test(`${query.kind} pagination preserves THP2 order, nullable signatures and millisecond window`, async () => {
+    const queries: DataQuery[] = [];
+    const items = [
+      {
+        signature: null,
+        order: { ord: "500000:1:0", basis: "provider_hour_line_operation" },
+      },
+      {
+        signature: null,
+        order: { ord: "500000:2:0", basis: "provider_hour_line_operation" },
+      },
+    ];
+    const result = await sandbox(
+      {
+        code: "var __app={default:{functions:{main:async(ctx,q)=>{const items=[];for await(const page of ctx.data.pages(q)) items.push(...page.items);return items}}}}",
+        mode: "run",
+        function: "main",
+        args: query,
+        execution: { id: "x", version: "x", attempt: 1 },
+      },
+      async (request) => {
+        if (request.op !== "data") throw new Error("unexpected request");
+        queries.push(request.query);
+        assert.ok(queries.length <= 2);
+        const item = items[queries.length - 1];
+        assert.ok(item);
+        return {
+          items: [item],
+          coverage: { complete: true, independentlyVerified: false },
+          nextCursor: queries.length === 1 ? "thp2-cursor" : null,
+          window: { sinceMs: 1800000000000, untilMs: 1800003600000 },
+        };
+      },
+    );
+    assert.deepEqual(result.value, items);
+    assert.deepEqual(queries, [
+      query,
+      {
+        ...query,
+        params: {
+          since_ms: 1800000000000,
+          until_ms: 1800003600000,
+          cursor: "thp2-cursor",
+        },
+      },
+    ]);
+  });
+}
 
 test("guest captures JSON before user code and exposes no network or Node APIs", async () => {
   const result = await sandbox(

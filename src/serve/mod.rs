@@ -1,6 +1,4 @@
-//! Couche de service : opérations publiables, finalité, curseurs, API privée.
-pub mod db;
-pub mod finality;
+//! Read-only THP2 service and bounded, volatile live publication.
 pub mod http;
 pub mod journal;
 pub mod ops;

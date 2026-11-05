@@ -1,0 +1,10 @@
+{
+  "schema": 3,
+  "operations": 200000,
+  "published": 200000,
+  "db_bytes": 202768384,
+  "wal_bytes": 0,
+  "integrity": "ok",
+  "synthetic": true,
+  "seed": 1
+}

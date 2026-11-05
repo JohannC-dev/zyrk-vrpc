@@ -69,7 +69,7 @@ defmodule Gateway.ChannelsTest do
       plug: fn conn ->
         conn
         |> Plug.Conn.put_resp_header("content-type", "application/json")
-        |> Plug.Conn.put_resp_header("x-contract-version", "1")
+        |> Plug.Conn.put_resp_header("x-contract-version", "2")
         |> Plug.Conn.resp(
           200,
           Jason.encode!(%{"cumulativeRaw" => "0", "sinceCreation" => %{"complete" => true}})
