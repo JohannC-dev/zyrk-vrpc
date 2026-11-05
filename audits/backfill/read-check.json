@@ -1,0 +1,30 @@
+{
+  "distinct_retained_mints": 129643,
+  "hours_indexed": 48,
+  "query_samples": [
+    {
+      "hour": "2026/11/02/00.jsonl.zst",
+      "mint": "11mwXYNHsK5orsvHokxsYgRbpo145k6SbXTYYkYpump",
+      "records_returned": 1,
+      "success": true
+    },
+    {
+      "hour": "2026/11/02/23.jsonl.zst",
+      "mint": "12ZtA61ghq2ZzAVbyYdFedSFRCne9CGUywE2M4mYenR",
+      "records_returned": 2,
+      "success": true
+    },
+    {
+      "hour": "2026/11/03/00.jsonl.zst",
+      "mint": "13EbDnx1LWMWktmjqPUDMWG2XJPH9wVk8N6d6ANUpump",
+      "records_returned": 1,
+      "success": true
+    },
+    {
+      "hour": "2026/11/03/23.jsonl.zst",
+      "mint": "12zF2We26Wrk1LrkQ3T7j4WbUoMYghKfnNsM4Typump",
+      "records_returned": 1,
+      "success": true
+    }
+  ]
+}

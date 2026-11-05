@@ -1,0 +1,61 @@
+{
+  "cache": "uncontrolled; repeated local reads, no cold-cache claim",
+  "compressed_bytes_read_per_run": 10209271,
+  "decoded_records_per_run": 81920,
+  "mint": "Hhw2vhDnhy6KVPUNFgYM4rCHXzZRkAj2nupVkLqnpump",
+  "runs": [
+    {
+      "aggregate_parse_serialize_ms": 2.5430650000000004,
+      "candles": 5,
+      "curve_bytes": 1597,
+      "json_bytes": 336745,
+      "read_decode_serialize_ms": 1785.952962,
+      "records": 296,
+      "total_ms": 1788.496257,
+      "trades_in_breakdown": 296
+    },
+    {
+      "aggregate_parse_serialize_ms": 2.9755350000000003,
+      "candles": 5,
+      "curve_bytes": 1597,
+      "json_bytes": 336745,
+      "read_decode_serialize_ms": 1835.4993259999999,
+      "records": 296,
+      "total_ms": 1838.475172,
+      "trades_in_breakdown": 296
+    },
+    {
+      "aggregate_parse_serialize_ms": 2.507939,
+      "candles": 5,
+      "curve_bytes": 1597,
+      "json_bytes": 336745,
+      "read_decode_serialize_ms": 1808.9367570000002,
+      "records": 296,
+      "total_ms": 1811.4449260000001,
+      "trades_in_breakdown": 296
+    },
+    {
+      "aggregate_parse_serialize_ms": 2.542484,
+      "candles": 5,
+      "curve_bytes": 1597,
+      "json_bytes": 336745,
+      "read_decode_serialize_ms": 1684.468413,
+      "records": 296,
+      "total_ms": 1687.011177,
+      "trades_in_breakdown": 296
+    },
+    {
+      "aggregate_parse_serialize_ms": 3.023956,
+      "candles": 5,
+      "curve_bytes": 1597,
+      "json_bytes": 336745,
+      "read_decode_serialize_ms": 1648.800623,
+      "records": 296,
+      "total_ms": 1651.824889,
+      "trades_in_breakdown": 296
+    }
+  ],
+  "scope": "one historical hour; provider ordering and timestamp; indicative average execution prices; no chain certification, simulation or UI rendering",
+  "selected_frames": 5,
+  "source": "token-history/data/source-audit/packed-v1-2026-10-14-00"
+}

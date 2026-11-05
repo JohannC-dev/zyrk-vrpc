@@ -1,0 +1,371 @@
+{
+  "actions": {
+    "pump-amm/add": 534,
+    "pump-amm/buy": 20060664,
+    "pump-amm/createPool": 4040,
+    "pump-amm/distributeFees": 19890,
+    "pump-amm/migrate": 2173,
+    "pump-amm/remove": 4688,
+    "pump-amm/sell": 10641394,
+    "pump/buy": 4283596,
+    "pump/create": 86580,
+    "pump/distributeFees": 793275,
+    "pump/sell": 3819119
+  },
+  "all_archives_complete": true,
+  "completed_hours": 48,
+  "coverage": "provider archives, not certified chain completeness",
+  "data_and_index_bytes": 5265391777,
+  "data_bytes": 5181042849,
+  "elapsed_seconds_this_run": 2128.287842543,
+  "errors": [],
+  "expected_hours": 48,
+  "format": "THP1",
+  "full_checksum_verification": true,
+  "hours": [
+    {
+      "bytes": 104229566,
+      "events": 771008,
+      "key": "2026/11/02/00.jsonl.zst",
+      "timestamp_max": 1793581199995,
+      "timestamp_min": 1793577600004
+    },
+    {
+      "bytes": 97444602,
+      "events": 731284,
+      "key": "2026/11/02/01.jsonl.zst",
+      "timestamp_max": 1793584799979,
+      "timestamp_min": 1793581200003
+    },
+    {
+      "bytes": 98472293,
+      "events": 739025,
+      "key": "2026/11/02/02.jsonl.zst",
+      "timestamp_max": 1793588399982,
+      "timestamp_min": 1793584799998
+    },
+    {
+      "bytes": 94391427,
+      "events": 703861,
+      "key": "2026/11/02/03.jsonl.zst",
+      "timestamp_max": 1793591999961,
+      "timestamp_min": 1793588400021
+    },
+    {
+      "bytes": 91522502,
+      "events": 703474,
+      "key": "2026/11/02/04.jsonl.zst",
+      "timestamp_max": 1793595599993,
+      "timestamp_min": 1793592000002
+    },
+    {
+      "bytes": 88376581,
+      "events": 683232,
+      "key": "2026/11/02/05.jsonl.zst",
+      "timestamp_max": 1793599199995,
+      "timestamp_min": 1793595600024
+    },
+    {
+      "bytes": 86319739,
+      "events": 658955,
+      "key": "2026/11/02/06.jsonl.zst",
+      "timestamp_max": 1793602799980,
+      "timestamp_min": 1793599200005
+    },
+    {
+      "bytes": 78359282,
+      "events": 593304,
+      "key": "2026/11/02/07.jsonl.zst",
+      "timestamp_max": 1793606399940,
+      "timestamp_min": 1793602800019
+    },
+    {
+      "bytes": 75954182,
+      "events": 578448,
+      "key": "2026/11/02/08.jsonl.zst",
+      "timestamp_max": 1793609999992,
+      "timestamp_min": 1793606400154
+    },
+    {
+      "bytes": 85017399,
+      "events": 645014,
+      "key": "2026/11/02/09.jsonl.zst",
+      "timestamp_max": 1793613599995,
+      "timestamp_min": 1793609999993
+    },
+    {
+      "bytes": 90617425,
+      "events": 696991,
+      "key": "2026/11/02/10.jsonl.zst",
+      "timestamp_max": 1793617199982,
+      "timestamp_min": 1793613599995
+    },
+    {
+      "bytes": 90337444,
+      "events": 689740,
+      "key": "2026/11/02/11.jsonl.zst",
+      "timestamp_max": 1793620799997,
+      "timestamp_min": 1793617200039
+    },
+    {
+      "bytes": 92183433,
+      "events": 693768,
+      "key": "2026/11/02/12.jsonl.zst",
+      "timestamp_max": 1793624399990,
+      "timestamp_min": 1793620799997
+    },
+    {
+      "bytes": 107154326,
+      "events": 805377,
+      "key": "2026/11/02/13.jsonl.zst",
+      "timestamp_max": 1793627999984,
+      "timestamp_min": 1793624400010
+    },
+    {
+      "bytes": 111631734,
+      "events": 842767,
+      "key": "2026/11/02/14.jsonl.zst",
+      "timestamp_max": 1793631599990,
+      "timestamp_min": 1793627999998
+    },
+    {
+      "bytes": 131112327,
+      "events": 993222,
+      "key": "2026/11/02/15.jsonl.zst",
+      "timestamp_max": 1793635199878,
+      "timestamp_min": 1793631599991
+    },
+    {
+      "bytes": 128601737,
+      "events": 947364,
+      "key": "2026/11/02/16.jsonl.zst",
+      "timestamp_max": 1793638799980,
+      "timestamp_min": 1793635200039
+    },
+    {
+      "bytes": 132062628,
+      "events": 960896,
+      "key": "2026/11/02/17.jsonl.zst",
+      "timestamp_max": 1793642399990,
+      "timestamp_min": 1793638800005
+    },
+    {
+      "bytes": 123869035,
+      "events": 898637,
+      "key": "2026/11/02/18.jsonl.zst",
+      "timestamp_max": 1793645999963,
+      "timestamp_min": 1793642400007
+    },
+    {
+      "bytes": 126133153,
+      "events": 908493,
+      "key": "2026/11/02/19.jsonl.zst",
+      "timestamp_max": 1793649599978,
+      "timestamp_min": 1793645999996
+    },
+    {
+      "bytes": 112983868,
+      "events": 829509,
+      "key": "2026/11/02/20.jsonl.zst",
+      "timestamp_max": 1793653199995,
+      "timestamp_min": 1793649600003
+    },
+    {
+      "bytes": 107949942,
+      "events": 781391,
+      "key": "2026/11/02/21.jsonl.zst",
+      "timestamp_max": 1793656799983,
+      "timestamp_min": 1793653200015
+    },
+    {
+      "bytes": 93760718,
+      "events": 695473,
+      "key": "2026/11/02/22.jsonl.zst",
+      "timestamp_max": 1793660399989,
+      "timestamp_min": 1793656800009
+    },
+    {
+      "bytes": 85913913,
+      "events": 616383,
+      "key": "2026/11/02/23.jsonl.zst",
+      "timestamp_max": 1793663999990,
+      "timestamp_min": 1793660400012
+    },
+    {
+      "bytes": 96580103,
+      "events": 719601,
+      "key": "2026/11/03/00.jsonl.zst",
+      "timestamp_max": 1793667599997,
+      "timestamp_min": 1793664000006
+    },
+    {
+      "bytes": 112273373,
+      "events": 849482,
+      "key": "2026/11/03/01.jsonl.zst",
+      "timestamp_max": 1793671199981,
+      "timestamp_min": 1793667600000
+    },
+    {
+      "bytes": 119736815,
+      "events": 905455,
+      "key": "2026/11/03/02.jsonl.zst",
+      "timestamp_max": 1793674799988,
+      "timestamp_min": 1793671200028
+    },
+    {
+      "bytes": 118828626,
+      "events": 907934,
+      "key": "2026/11/03/03.jsonl.zst",
+      "timestamp_max": 1793678399974,
+      "timestamp_min": 1793674800007
+    },
+    {
+      "bytes": 109940627,
+      "events": 842530,
+      "key": "2026/11/03/04.jsonl.zst",
+      "timestamp_max": 1793681999985,
+      "timestamp_min": 1793678400028
+    },
+    {
+      "bytes": 98011221,
+      "events": 752010,
+      "key": "2026/11/03/05.jsonl.zst",
+      "timestamp_max": 1793685599979,
+      "timestamp_min": 1793681999986
+    },
+    {
+      "bytes": 96573963,
+      "events": 748262,
+      "key": "2026/11/03/06.jsonl.zst",
+      "timestamp_max": 1793689199983,
+      "timestamp_min": 1793685600012
+    },
+    {
+      "bytes": 93817630,
+      "events": 736711,
+      "key": "2026/11/03/07.jsonl.zst",
+      "timestamp_max": 1793692799982,
+      "timestamp_min": 1793689200009
+    },
+    {
+      "bytes": 87148400,
+      "events": 669516,
+      "key": "2026/11/03/08.jsonl.zst",
+      "timestamp_max": 1793696399978,
+      "timestamp_min": 1793692800033
+    },
+    {
+      "bytes": 96231987,
+      "events": 753677,
+      "key": "2026/11/03/09.jsonl.zst",
+      "timestamp_max": 1793699999988,
+      "timestamp_min": 1793696400018
+    },
+    {
+      "bytes": 104510794,
+      "events": 814710,
+      "key": "2026/11/03/10.jsonl.zst",
+      "timestamp_max": 1793703599971,
+      "timestamp_min": 1793699999994
+    },
+    {
+      "bytes": 91952281,
+      "events": 707631,
+      "key": "2026/11/03/11.jsonl.zst",
+      "timestamp_max": 1793707199944,
+      "timestamp_min": 1793703600009
+    },
+    {
+      "bytes": 81168526,
+      "events": 605534,
+      "key": "2026/11/03/12.jsonl.zst",
+      "timestamp_max": 1793710799994,
+      "timestamp_min": 1793707200041
+    },
+    {
+      "bytes": 104898515,
+      "events": 800778,
+      "key": "2026/11/03/13.jsonl.zst",
+      "timestamp_max": 1793714399994,
+      "timestamp_min": 1793710800013
+    },
+    {
+      "bytes": 121434513,
+      "events": 915941,
+      "key": "2026/11/03/14.jsonl.zst",
+      "timestamp_max": 1793717999984,
+      "timestamp_min": 1793714400012
+    },
+    {
+      "bytes": 126974777,
+      "events": 962355,
+      "key": "2026/11/03/15.jsonl.zst",
+      "timestamp_max": 1793721599946,
+      "timestamp_min": 1793718000001
+    },
+    {
+      "bytes": 136047510,
+      "events": 1017862,
+      "key": "2026/11/03/16.jsonl.zst",
+      "timestamp_max": 1793725199990,
+      "timestamp_min": 1793721600133
+    },
+    {
+      "bytes": 145141042,
+      "events": 1094172,
+      "key": "2026/11/03/17.jsonl.zst",
+      "timestamp_max": 1793728799970,
+      "timestamp_min": 1793725200017
+    },
+    {
+      "bytes": 146865861,
+      "events": 1117544,
+      "key": "2026/11/03/18.jsonl.zst",
+      "timestamp_max": 1793732399988,
+      "timestamp_min": 1793728800058
+    },
+    {
+      "bytes": 161220623,
+      "events": 1224966,
+      "key": "2026/11/03/19.jsonl.zst",
+      "timestamp_max": 1793735999993,
+      "timestamp_min": 1793732399999
+    },
+    {
+      "bytes": 142385893,
+      "events": 1094031,
+      "key": "2026/11/03/20.jsonl.zst",
+      "timestamp_max": 1793739599978,
+      "timestamp_min": 1793736000009
+    },
+    {
+      "bytes": 147502965,
+      "events": 1114292,
+      "key": "2026/11/03/21.jsonl.zst",
+      "timestamp_max": 1793743199979,
+      "timestamp_min": 1793739600038
+    },
+    {
+      "bytes": 147905334,
+      "events": 1111468,
+      "key": "2026/11/03/22.jsonl.zst",
+      "timestamp_max": 1793746799978,
+      "timestamp_min": 1793743199997
+    },
+    {
+      "bytes": 143841142,
+      "events": 1081875,
+      "key": "2026/11/03/23.jsonl.zst",
+      "timestamp_max": 1793750399984,
+      "timestamp_min": 1793746799999
+    }
+  ],
+  "index_bytes": 84348928,
+  "managed_directory_bytes": 5265528160,
+  "missing": [],
+  "projection": "pumpapi-economic-v1",
+  "pump_events": 39715953,
+  "source_archive_bytes": 29263811750,
+  "source_records": 116691708,
+  "temporary_bytes": 0
+}

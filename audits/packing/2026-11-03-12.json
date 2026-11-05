@@ -1,0 +1,42 @@
+{
+  "all_input_fields_preserved": true,
+  "compressed_bytes": 78646383,
+  "elapsed_seconds_including_verification": 49.331043105,
+  "format": "THP1",
+  "frames": 37,
+  "index_bytes": 1134592,
+  "limitations": [
+    "same unverified provider data as source audit",
+    "no new chain order, finality or reserve certification",
+    "local repack, not a resumable history importer"
+  ],
+  "max_json_bytes_per_frame": 25165824,
+  "max_rows_per_frame": 16384,
+  "packed_before_zstd_bytes": 168006373,
+  "peak_rss_linux": "VmHWM:\t  288488 kB",
+  "rows": 605534,
+  "source": "token-history/data/source-audit/audit-2026-11-03-12",
+  "source_indexed_bytes": 126941095,
+  "source_omitted_fields": [
+    "name",
+    "symbol",
+    "uri",
+    "price",
+    "priceSol",
+    "priceUsd",
+    "marketCapSol",
+    "marketCapUsd",
+    "marketCapQuote",
+    "preBalances",
+    "postBalances",
+    "addressLookupTables",
+    "tradersInvolved",
+    "programsUsed"
+  ],
+  "source_timestamp_max": 1793710799994,
+  "source_timestamp_min": 1793707200041,
+  "token_frame_index_rows": 25699,
+  "total_bytes": 79780975,
+  "verified_roundtrip_rows": 605534,
+  "zstd_level": 9
+}
