@@ -8,6 +8,92 @@ use token_history::{
 };
 
 #[test]
+fn operation_scopes_filter_traders_sides_and_bind_pagination() -> Result<()> {
+    let other_wallet = bs58::encode([8u8; 32]).into_string();
+    let mut mixed = row(2, false);
+    let mut other_buy = row(4, true);
+    other_buy["breakdown"][0]["trader"] = other_wallet.clone().into();
+    mixed["breakdown"]
+        .as_array_mut()
+        .unwrap()
+        .push(other_buy["breakdown"][0].clone());
+    let mut other_mint = row(3, true);
+    other_mint["mint"] = bs58::encode([9u8; 32]).into_string().into();
+    let dir = fixture(&[other_buy, other_mint, mixed, row(1, true)])?;
+    let mut s = Store::snapshot(dir.path())?;
+    let mut p = params();
+    p.insert("limit".into(), "1".into());
+
+    let first = query::wallet_buys(&mut s, WALLET, &p)?;
+    p.insert(
+        "cursor".into(),
+        first["nextCursor"].as_str().unwrap().into(),
+    );
+    for error in [
+        query::wallet_operations(&mut s, WALLET, &p).unwrap_err(),
+        query::wallet_buys(&mut s, &other_wallet, &p).unwrap_err(),
+        query::token_operations(&mut s, MINT, &p).unwrap_err(),
+    ] {
+        assert_eq!(
+            error.downcast::<query::ApiError>().unwrap().code,
+            "invalid_cursor"
+        );
+    }
+    p.remove("cursor");
+
+    let mut wallet_items = Vec::new();
+    loop {
+        let page = query::wallet_operations(&mut s, WALLET, &p)?;
+        assert_eq!(
+            page["window"],
+            json!({"sinceMs":START,"untilMs":START+query::HOUR})
+        );
+        wallet_items.extend(page["items"].as_array().unwrap().iter().cloned());
+        assert!(wallet_items.len() <= 3);
+        let Some(cursor) = page["nextCursor"].as_str() else {
+            break;
+        };
+        p.insert("cursor".into(), cursor.into());
+    }
+    assert_eq!(
+        wallet_items
+            .iter()
+            .map(|x| (
+                x["provenance"]["providerLine"].as_u64().unwrap(),
+                x["side"].as_str().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(1, "buy"), (2, "sell"), (3, "buy")]
+    );
+    assert!(wallet_items.iter().all(|x| x["trader"] == WALLET));
+
+    p.remove("cursor");
+    p.insert("limit".into(), "10".into());
+    let buys = query::wallet_buys(&mut s, WALLET, &p)?;
+    assert_eq!(buys["items"], json!([wallet_items[0], wallet_items[2]]));
+    let token = query::token_operations(&mut s, MINT, &p)?;
+    assert_eq!(token["items"].as_array().unwrap().len(), 4);
+    assert!(
+        token["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["mint"] == MINT)
+    );
+    assert_eq!(token["items"][1]["side"], "sell");
+    assert_eq!(token["items"][2]["trader"], other_wallet);
+
+    p.insert("since_ms".into(), (START + 2000).to_string());
+    p.insert("until_ms".into(), (START + 3000).to_string());
+    assert_eq!(
+        query::wallet_operations(&mut s, WALLET, &p)?["items"],
+        json!([wallet_items[1]])
+    );
+    assert_eq!(query::wallet_buys(&mut s, WALLET, &p)?["items"], json!([]));
+    Ok(())
+}
+
+#[test]
 fn provider_order_pagination_wallets_and_nullable_signatures() -> Result<()> {
     let dir = fixture(&[row(3, true), row(1, true), row(2, false)])?;
     let mut s = Store::snapshot(dir.path())?;
