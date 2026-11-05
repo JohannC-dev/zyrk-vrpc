@@ -69,6 +69,19 @@ clients officiels `phoenix` JS ou équivalents).
   Global : futurs franchissements uniquement, jamais sur collecte de rattrapage.
 * `status` : `{upstream: available|unavailable}`.
 
+### Heartbeat (obligatoire côté client)
+
+Le serveur ferme une connexion dont il ne reçoit rien pendant **90 s**. Envoyer
+au moins toutes les 30 s :
+
+```json
+[null, "<n>", "phoenix", "heartbeat", {}]
+```
+
+(`vsn=2.0.0` : `[join_ref, ref, topic, event, payload]`). Le client `phoenix` JS
+le fait automatiquement (30 s par défaut). Le serveur répond `phx_reply` ; sans
+réponse après deux heartbeats, considérer la connexion morte et reconnecter.
+
 ### Reconnexion (obligatoire côté client)
 
 Les abonnements vivent avec la connexion. À la déconnexion (déploiement, réseau,

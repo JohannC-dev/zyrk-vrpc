@@ -2,8 +2,15 @@ name: ci
 on:
   workflow_dispatch:
   pull_request:
+    paths-ignore: ['**.md', 'docs/**', 'audits/**']
   push:
     branches: [main]
+    paths-ignore: ['**.md', 'docs/**', 'audits/**']
+
+# Un seul run à la fois : le suivant attend (jamais annulé en plein déploiement).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
