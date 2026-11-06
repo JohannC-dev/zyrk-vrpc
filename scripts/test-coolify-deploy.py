@@ -96,6 +96,14 @@ class DeploymentTests(unittest.TestCase):
     def test_missing_containers_can_be_recovered(self):
         self.assertEqual(self.run_service([[], [], snapshot()]), 3)
 
+    def test_live_without_healthcheck_does_not_wait_for_aggregate_healthy(self):
+        self.states = iter(['running:unknown'] * 3)
+        self.assertEqual(self.run_service([snapshot(generation='old')] + [snapshot()] * 3), 2)
+
+    def test_api_without_healthcheck_does_not_count_as_ready(self):
+        with self.assertRaises(TimeoutError):
+            self.run_service([snapshot(generation='old')] + [snapshot(health='none')] * 3)
+
     def test_old_healthy_containers_never_count_as_deployed(self):
         old = snapshot('b' * 40, 'old')
         with self.assertRaises(TimeoutError):
