@@ -124,10 +124,13 @@ dans l'ordre Rust → gateway → dashboard. Pour les applications, le script at
 `finished` via `/deployments/{uuid}`. Pour un service Compose, Coolify ne renvoie
 pas de `deployment_uuid` : le script vérifie directement sur le serveur que les
 deux conteneurs ont été recréés avec le SHA attendu, que l'API est saine et que
-Coolify rapporte `running:healthy`. Les anciens conteneurs, même sains, ne valident
+le collecteur tourne. Le collecteur n'a pas de healthcheck Docker : Coolify peut
+donc indiquer `running:unknown` même après un déploiement réussi. La confirmation
+repose sur les conteneurs inspectés directement. Les anciens conteneurs, même sains, ne valident
 pas le déploiement. Après 120 vérifications espacées de 5 secondes, le script
 échoue et les étapes suivantes restent bloquées. Consulter alors les logs de
-démarrage du service dans Coolify.
+démarrage du service dans Coolify. Le job affiche régulièrement les versions et
+états observés pendant l'attente.
 
 Une modification du seul site ne touche ni Rust ni Phoenix. Une modification des
 scripts de déploiement reconstruit les images pour disposer du SHA à déployer.

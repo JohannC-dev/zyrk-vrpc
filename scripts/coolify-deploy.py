@@ -86,7 +86,7 @@ def deploy(kind, uuid, sha, key='RUST_SHA', *, attempts=120, interval=5):
         raise ValueError('Coolify did not acknowledge the service start')
     print(f'Deployment requested: {kind} {uuid} -> {sha}', flush=True)
     status = 'pending'
-    for _ in range(attempts):
+    for attempt in range(attempts):
         if kind == 'application':
             status = api('GET', f'/deployments/{deployment}').get('status', '')
             if status == 'finished':
@@ -95,7 +95,6 @@ def deploy(kind, uuid, sha, key='RUST_SHA', *, attempts=120, interval=5):
             if status == 'failed' or status.startswith('cancelled'):
                 raise RuntimeError(f'Application deployment {status}')
         else:
-            status = api('GET', f'/services/{uuid}').get('status', '')
             try:
                 current = containers()
             except subprocess.CalledProcessError as error:
@@ -104,11 +103,17 @@ def deploy(kind, uuid, sha, key='RUST_SHA', *, attempts=120, interval=5):
                 # Docker inspect can race container recreation; the initial check passed.
                 current = None
             if current is not None and service_ready(current, previous, uuid, sha):
-                if status == 'running:healthy':
-                    print(f'Service deployed: both containers recreated with {sha}', flush=True)
-                    return
+                print(f'Service deployed: both containers recreated with {sha}', flush=True)
+                return
+            status = 'container inspection pending' if current is None else json.dumps([
+                {field: item[field] for field in ('name', 'image', 'status', 'health')}
+                | {'recreated': item['id'] not in {old['id'] for old in previous}}
+                for item in current
+            ])
+        if attempt % 6 == 0:
+            print(f'Waiting for {kind}: {status}', flush=True)
         time.sleep(interval)
-    raise TimeoutError(f'Deployment not confirmed after {attempts} checks (Coolify status: {status}). '
+    raise TimeoutError(f'Deployment not confirmed after {attempts} checks (last observation: {status}). '
                        'For Compose, inspect its Coolify startup logs; old healthy containers do not count as success.')
 
 
