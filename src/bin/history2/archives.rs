@@ -62,30 +62,89 @@ impl Drop for Prepared {
     }
 }
 
-/// Bounds both running work and completed results to the supplied batch. The
-/// caller does retention/repairs only after all workers have joined, so pruning
-/// cannot remove dictionary entries still being used by a prepared hour.
-pub(super) fn ordered_batch<T: Send>(
+/// Workers claim the next hour as soon as preparation finishes. Credits bound
+/// active and completed work to twice the worker count while publication stays
+/// ordered. Retention must not prune dictionary entries until this stream ends.
+pub(super) fn ordered_stream<T: Send>(
     hours: &[i64],
+    workers: usize,
     prepare: impl Fn(i64) -> Result<T> + Sync,
-    mut publish: impl FnMut(i64, Result<T>) -> Result<()>,
-    mut waiting: impl FnMut(i64) -> Result<()>,
+    mut publish: impl FnMut(i64, Result<T>, &[i64]) -> Result<()>,
+    mut waiting: impl FnMut(i64, &[i64]) -> Result<()>,
 ) -> Result<()> {
+    struct Queue {
+        next: usize,
+        consumed: usize,
+        stopped: bool,
+    }
+    struct StopWorkers<'a>(&'a Mutex<Queue>, &'a std::sync::Condvar);
+    impl Drop for StopWorkers<'_> {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().stopped = true;
+            self.1.notify_all();
+        }
+    }
+    let queue = Mutex::new(Queue {
+        next: 0,
+        consumed: 0,
+        stopped: false,
+    });
+    let available = std::sync::Condvar::new();
     std::thread::scope(|scope| {
-        let prepare = &prepare;
-        let jobs: Vec<_> = hours
-            .iter()
-            .map(|&hour| (hour, scope.spawn(move || prepare(hour))))
-            .collect();
-        for (hour, job) in jobs {
-            while !job.is_finished() {
-                waiting(hour)?;
-                std::thread::sleep(Duration::from_secs(1));
+        let _stop = StopWorkers(&queue, &available);
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..workers {
+            let (queue, available, prepare, tx) = (&queue, &available, &prepare, tx.clone());
+            scope.spawn(move || {
+                loop {
+                    let index = {
+                        let mut state = queue.lock().unwrap();
+                        while !state.stopped
+                            && state.next < hours.len()
+                            && state.next >= state.consumed + workers * 2
+                        {
+                            state = available.wait(state).unwrap();
+                        }
+                        if state.stopped || state.next == hours.len() {
+                            return;
+                        }
+                        let index = state.next;
+                        state.next += 1;
+                        index
+                    };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        prepare(hours[index])
+                    }))
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("archive worker panicked")));
+                    if tx.send((index, result)).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        let mut ready = BTreeMap::new();
+        let mut consumed = 0;
+        while consumed < hours.len() {
+            if let Some(result) = ready.remove(&consumed) {
+                let next = queue.lock().unwrap().next;
+                publish(hours[consumed], result, &hours[consumed..next])?;
+                consumed += 1;
+                queue.lock().unwrap().consumed = consumed;
+                available.notify_all();
+                continue;
             }
-            let result = job
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("archive worker panicked")));
-            publish(hour, result)?;
+            let next = queue.lock().unwrap().next;
+            waiting(hours[consumed], &hours[consumed..next])?;
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok((index, result)) => {
+                    ready.insert(index, result);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("archive workers stopped before completing the queue")
+                }
+            }
         }
         Ok(())
     })
@@ -143,8 +202,9 @@ mod tests {
         let started = AtomicUsize::new(0);
         let finished = AtomicUsize::new(0);
         let mut published = Vec::new();
-        ordered_batch(
+        ordered_stream(
             &hours,
+            3,
             |hour| {
                 started.fetch_add(1, Ordering::SeqCst);
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -172,13 +232,13 @@ mod tests {
                 finished.fetch_add(1, Ordering::SeqCst);
                 Ok(result)
             },
-            |hour, result| {
+            |hour, result, _| {
                 let mut result = result?;
                 result.publish(dir.path(), &db, &dict, &mut persisted)?;
                 published.push(hour);
                 Ok(())
             },
-            |_| Ok(()),
+            |_, _| Ok(()),
         )?;
         assert_eq!(published, hours);
         let mut store = Store::open(dir.path())?;
@@ -206,6 +266,104 @@ mod tests {
             fs::read_dir(dir.path().join("tmp/archive-preparation"))?.count(),
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn workers_refill_before_slowest_hour_finishes_and_backlog_stays_bounded() -> Result<()> {
+        let (release_tx, release_rx) = mpsc::channel();
+        let release_rx = Mutex::new(release_rx);
+        let started = Mutex::new(Vec::new());
+        let released = std::cell::Cell::new(false);
+        let mut published = Vec::new();
+        ordered_stream(
+            &[6, 5, 4, 3, 2, 1],
+            2,
+            |hour| {
+                started.lock().unwrap().push(hour);
+                if hour == 6 {
+                    release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))?;
+                }
+                Ok(hour)
+            },
+            |hour, result, active| {
+                assert!(released.get());
+                assert!(active.len() <= 4);
+                assert_eq!(result?, hour);
+                published.push(hour);
+                Ok(())
+            },
+            |hour, active| {
+                assert!(active.len() <= 4);
+                let claimed = started.lock().unwrap().clone();
+                if !released.get() && claimed.len() == 4 {
+                    // With two workers, three later hours have started while the
+                    // newest is blocked. A batch barrier would never reach here.
+                    assert_eq!(hour, 6);
+                    assert!(!claimed.contains(&2));
+                    release_tx.send(())?;
+                    released.set(true);
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(published, [6, 5, 4, 3, 2, 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn publication_failure_stops_workers_waiting_for_queue_capacity() -> Result<()> {
+        let hours: Vec<_> = (0..100).rev().collect();
+        let started = AtomicUsize::new(0);
+        let error = ordered_stream(
+            &hours,
+            2,
+            |hour| {
+                started.fetch_add(1, Ordering::SeqCst);
+                Ok(hour)
+            },
+            |_, _, _| bail!("publication failed"),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "publication failed");
+        assert!(started.load(Ordering::SeqCst) <= 4);
+        Ok(())
+    }
+
+    #[test]
+    fn archived_hour_repairs_only_its_gap_and_marks_it_done() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::create_dir(dir.path().join("live"))?;
+        let (db, _, _) = open_rw(dir.path())?;
+        let hour = 499_992;
+        fs::write(dir.path().join("live/repair_requests"), format!("{hour}\n"))?;
+        let start = hour * HOUR_MS;
+        let end = start + HOUR_MS;
+        db.execute(
+            "INSERT INTO gaps VALUES(?1,?2,'disconnect')",
+            params![start - 1000, end + 1000],
+        )?;
+        db.execute(
+            "INSERT INTO gaps VALUES(?1,?2,'inside')",
+            params![start + 1000, end - 1000],
+        )?;
+        record_archive_coverage(dir.path(), &db, hour)?;
+        record_archive_coverage(dir.path(), &db, hour)?;
+        let gaps = db
+            .prepare("SELECT from_ms,to_ms FROM gaps ORDER BY from_ms")?
+            .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(gaps, [(start - 1000, start), (end, end + 1000)]);
+        let done: std::collections::BTreeSet<i64> =
+            fs::read_to_string(dir.path().join("live/repaired"))?
+                .lines()
+                .map(|line| line.parse().unwrap())
+                .collect();
+        assert_eq!(done, [hour].into());
         Ok(())
     }
 
@@ -248,17 +406,18 @@ mod tests {
     #[test]
     fn preparation_failure_does_not_publish_or_discard_other_results() -> Result<()> {
         let mut consumed = Vec::new();
-        ordered_batch(
+        ordered_stream(
             &[3, 2, 1],
+            2,
             |hour| {
                 ensure!(hour != 2, "download failed");
                 Ok(hour)
             },
-            |hour, result| {
+            |hour, result, _| {
                 consumed.push((hour, result.is_ok()));
                 Ok(())
             },
-            |_| Ok(()),
+            |_, _| Ok(()),
         )?;
         assert_eq!(consumed, [(3, true), (2, false), (1, true)]);
         Ok(())

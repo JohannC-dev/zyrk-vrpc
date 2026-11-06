@@ -1593,6 +1593,46 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
     Ok(())
 }
 
+// A complete archive replaces any recorded live gap in this hour. Recording it
+// also prevents the later live catch-up from downloading the same archive again.
+fn record_archive_coverage(dir: &Path, db: &Connection, h: i64) -> Result<()> {
+    let (hs, he) = (h * HOUR_MS, (h + 1) * HOUR_MS);
+    let t = db.unchecked_transaction()?;
+    t.execute(
+        "INSERT INTO gaps SELECT ?2, to_ms, reason FROM gaps WHERE from_ms < ?1 AND to_ms > ?2",
+        params![hs, he],
+    )?;
+    t.execute(
+        "UPDATE gaps SET to_ms = ?1 WHERE from_ms < ?1 AND to_ms > ?1",
+        params![hs],
+    )?;
+    t.execute(
+        "UPDATE gaps SET from_ms = ?2 WHERE from_ms >= ?1 AND from_ms < ?2 AND to_ms > ?2",
+        params![hs, he],
+    )?;
+    t.execute(
+        "DELETE FROM gaps WHERE from_ms >= ?1 AND to_ms <= ?2",
+        params![hs, he],
+    )?;
+    t.commit()?;
+    // Only acknowledge requests already recorded by the collector. A future
+    // reconnect can still report a gap starting before this publication.
+    let requested = fs::read_to_string(dir.join("live/repair_requests"))
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line.trim().parse::<i64>().ok() == Some(h));
+    if !requested {
+        return Ok(());
+    }
+    let mut fd = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("live/repaired"))?;
+    writeln!(fd, "{h}")?;
+    fd.sync_all()?;
+    Ok(())
+}
+
 /// Materializes one recent journal and one repair, then performs retention.
 fn writer_pass(
     dir: &Path,
@@ -1723,31 +1763,7 @@ fn writer_pass(
             remove_hours(dir, std::slice::from_ref(&name))?;
         }
         import_archive(dir, db, dict, persisted, h, &key, size, o)?;
-        let (hs, he) = (h * HOUR_MS, (h + 1) * HOUR_MS);
-        let t = db.unchecked_transaction()?;
-        t.execute(
-            "INSERT INTO gaps SELECT ?2, to_ms, reason FROM gaps WHERE from_ms < ?1 AND to_ms > ?2",
-            params![hs, he],
-        )?;
-        t.execute(
-            "UPDATE gaps SET to_ms = ?1 WHERE from_ms < ?1 AND to_ms > ?1",
-            params![hs],
-        )?;
-        t.execute(
-            "UPDATE gaps SET from_ms = ?2 WHERE from_ms >= ?1 AND from_ms < ?2 AND to_ms > ?2",
-            params![hs, he],
-        )?;
-        t.execute(
-            "DELETE FROM gaps WHERE from_ms >= ?1 AND to_ms <= ?2",
-            params![hs, he],
-        )?;
-        t.commit()?;
-        let mut fd = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(lv.join("repaired"))?;
-        writeln!(fd, "{h}")?;
-        fd.sync_all()?;
+        record_archive_coverage(dir, db, h)?;
         eprintln!("{}", json!({"repaired_from_archive": name}));
         break;
     }
