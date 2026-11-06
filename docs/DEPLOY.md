@@ -152,13 +152,32 @@ lance `thp2-live` (`history2 live /data/thp2`, verrou `live/run.lock`) et
 Le collecteur ouvre une seule connexion WSS dès le démarrage et écrit les
 journaux. Il supervise un processus enfant `history2 materialize`, seul
 responsable des blocs et du dictionnaire, protégé par `live/writer.lock`.
-La conversion travaille une heure à la fois, du récent vers l'ancien, et
-alterne journaux fermés, réparations et archives manquantes. Chaque reprise
-recherche aussi les trous internes, pas seulement les heures avant le premier
-bloc. L'image utilise glibc pour éviter la contention mémoire observée avec musl.
+Le rattrapage prépare trois archives en parallèle par défaut. Chaque worker
+écrit dans son propre répertoire `tmp/archive-preparation/<heure>`. Le
+materializer publie ensuite les résultats dans l'index un par un, du récent vers
+l'ancien, même si une archive plus ancienne termine sa préparation en premier.
+Le nombre de préparations et de résultats en attente est borné par la taille du
+lot. `history2 live ... --archive-workers N` permet de choisir entre 1 et 8 workers.
+
+Les journaux récents, une réparation et la rétention sont traités entre les lots.
+La connexion WSS reste dans le processus collecteur séparé. Les workers partagent
+le dictionnaire d'adresses en mémoire ; la publication SQLite reste unique, et la
+rétention attend la fin du lot pour ne pas retirer une adresse encore utilisée.
+Chaque reprise recherche les trous internes et reconstruit les préparations non
+publiées. L'image utilise glibc pour éviter la contention mémoire observée avec musl.
+
+La fusion des courbes lit les anciens blocs avant d'ouvrir la transaction
+d'écriture SQLite. Une publication échouée remet `addrs.bin` à sa longueur
+validée ; une archive préparée est conservée pendant une attente de verrou
+SQLite, sans nouveau téléchargement. Au redémarrage, les données d'adresses non
+validées d'une ancienne version sont également tronquées à l'état de l'index.
 
 `live/history_status.json` indique la phase et le nombre d'heures encore
-absentes de l'index. Ce nombre exclut les réparations de trous dans une heure
+absentes de l'index. Pendant une préparation, `activeHours` liste les heures du lot
+encore absentes, `currentHour` désigne celle attendue pour la prochaine publication,
+et `updatedMs` est rafraîchi chaque seconde. `publishing` indique la publication
+dans l'index. Les logs `archive_prepared` signalent une préparation terminée ;
+seul `backfilled` confirme sa publication. Ce nombre exclut les réparations de trous dans une heure
 déjà indexée ; la couverture de chaque réponse API reste la référence.
 Une requête sur une période en préparation reçoit `503 history_preparing`
 avec un message et `Retry-After: 30`. Les périodes disponibles restent lisibles.

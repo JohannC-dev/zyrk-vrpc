@@ -12,6 +12,8 @@ impl Process {
         let mut child = Command::new(std::env::current_exe()?)
             .arg("materialize")
             .arg(dir)
+            .arg("--archive-workers")
+            .arg(archive_workers(args)?.to_string())
             .arg("--level")
             .arg(args.num::<i32>("--level", 9)?.to_string())
             .stdin(Stdio::piped())
@@ -56,14 +58,30 @@ fn missing_hours(db: &Connection, start: i64, end: i64) -> Result<Vec<i64>> {
         .collect())
 }
 
-fn progress(dir: &Path, db: &Connection, phase: &str, current: Option<i64>) -> Result<()> {
+fn archive_workers(args: &Args) -> Result<usize> {
+    let workers = args.num("--archive-workers", 3)?;
+    ensure!(
+        (1..=8).contains(&workers),
+        "--archive-workers must be between 1 and 8"
+    );
+    Ok(workers)
+}
+
+fn progress(
+    dir: &Path,
+    db: &Connection,
+    phase: &str,
+    current: Option<i64>,
+    active: &[i64],
+) -> Result<()> {
     let start = token_history::ingestion::retention_start(dir, now_ms());
     let end = (now_ms() - GRACE_MS - 30_000).div_euclid(HOUR_MS);
     let pending = missing_hours(db, start / HOUR_MS, end)?;
     let value = json!({
         "phase": phase, "updatedMs": now_ms(), "targetSinceMs": start,
         "targetUntilMs": end * HOUR_MS, "pendingHours": pending.len(),
-        "currentHour": current.map(|h| hour_name(h * HOUR_MS))
+        "currentHour": current.map(|h| hour_name(h * HOUR_MS)),
+        "activeHours": active.iter().filter(|h| pending.contains(h)).map(|h| hour_name(h * HOUR_MS)).collect::<Vec<_>>()
     });
     let path = dir.join("live/history_status.json");
     fs::write(path.with_extension("tmp"), serde_json::to_vec(&value)?)?;
@@ -78,6 +96,11 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
         .open(dir.join("live/writer.lock"))?;
     lock.try_lock()
         .context("another materializer holds writer.lock")?;
+    let workers = archive_workers(args)?;
+    let staging = dir.join("tmp/archive-preparation");
+    if staging.exists() {
+        fs::remove_dir_all(staging)?;
+    }
     let (db, dict, mut persisted) = open_rw(dir)?;
     let handoff = fs::read_to_string(dir.join("live/handoff_ms"))?
         .trim()
@@ -113,7 +136,7 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
         }
-        progress(dir, &db, "processing_recent", None)?;
+        progress(dir, &db, "processing_recent", None, &[])?;
         if let Err(e) = writer_pass(dir, &db, &dict, &mut persisted, &open, handoff, &opts) {
             eprintln!("{}", json!({"writer_error":format!("{e:#}")}));
         }
@@ -121,36 +144,78 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
         let start = token_history::ingestion::retention_start(dir, now) / HOUR_MS;
         let end = (now - GRACE_MS - 30_000).div_euclid(HOUR_MS);
         let pending = missing_hours(&db, start, end)?;
-        let next = pending.iter().copied().find(|h| {
-            !open.contains(h)
-                && !dir
-                    .join("live")
-                    .join(format!("{}.jsonl.zst", hour_name(h * HOUR_MS)))
-                    .exists()
-                && failed_until.get(h).is_none_or(|retry| now >= *retry)
-        });
-        if let Some(h) = next {
-            progress(dir, &db, "backfilling", Some(h))?;
-            let result = archive_entry(h).and_then(|entry| {
-                let (key, size) = entry.context("archive not published yet")?;
-                import_archive(dir, &db, &dict, &mut persisted, h, &key, size, &opts)
-            });
-            match result {
-                Ok(()) => {
-                    failed_until.remove(&h);
-                    eprintln!(
-                        "{}",
-                        json!({"backfilled":hour_name(h * HOUR_MS), "remaining":pending.len()-1})
-                    );
-                }
-                Err(e) => {
-                    failed_until.insert(h, now_ms() + 60_000);
-                    eprintln!(
-                        "{}",
-                        json!({"backfill_error":hour_name(h * HOUR_MS),"error":format!("{e:#}")})
-                    );
-                }
-            }
+        let batch: Vec<_> = pending
+            .iter()
+            .copied()
+            .filter(|h| {
+                !open.contains(h)
+                    && !dir
+                        .join("live")
+                        .join(format!("{}.jsonl.zst", hour_name(h * HOUR_MS)))
+                        .exists()
+                    && failed_until.get(h).is_none_or(|retry| now >= *retry)
+            })
+            .take(workers)
+            .collect();
+        if !batch.is_empty() {
+            eprintln!(
+                "{}",
+                json!({"archive_batch": batch.iter().map(|h| hour_name(h * HOUR_MS)).collect::<Vec<_>>(), "workers": workers})
+            );
+            live_archives::ordered_batch(
+                &batch,
+                |h| live_archives::Prepared::fetch(dir, h, &opts, &dict),
+                |h, result| {
+                    match result {
+                        Ok(mut prepared) => {
+                            progress(dir, &db, "publishing", Some(h), &batch)?;
+                            loop {
+                                match prepared.publish(dir, &db, &dict, &mut persisted) {
+                                    Ok(()) => break,
+                                    Err(error) if live_archives::is_busy(&error) => {
+                                        eprintln!(
+                                            "{}",
+                                            json!({"publication_retry":hour_name(h * HOUR_MS), "error":format!("{error:#}")})
+                                        );
+                                        progress(dir, &db, "publishing", Some(h), &batch)?;
+                                        std::thread::sleep(Duration::from_secs(1));
+                                    }
+                                    Err(error) => {
+                                        return Err(error.context("publishing prepared archive"));
+                                    }
+                                }
+                            }
+                            failed_until.remove(&h);
+                            let remaining = missing_hours(&db, start, end)?.len();
+                            eprintln!(
+                                "{}",
+                                json!({"backfilled":hour_name(h * HOUR_MS), "remaining":remaining})
+                            );
+                        }
+                        Err(error) => {
+                            failed_until.insert(h, now_ms() + 60_000);
+                            eprintln!(
+                                "{}",
+                                json!({"backfill_error":hour_name(h * HOUR_MS),"error":format!("{error:#}")})
+                            );
+                        }
+                    }
+                    Ok(())
+                },
+                |h| {
+                    // Keep collection metadata current while workers prepare files.
+                    loop {
+                        match rx.try_recv() {
+                            Ok(value) => open = value?,
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                bail!("collector closed during archive preparation")
+                            }
+                        }
+                    }
+                    progress(dir, &db, "backfilling", Some(h), &batch)
+                },
+            )?;
             continue;
         }
         progress(
@@ -162,6 +227,7 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
                 "waiting"
             },
             None,
+            &[],
         )?;
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(value) => open = value?,
@@ -192,6 +258,8 @@ mod tests {
         for order in [[2, 1, 0], [0, 2, 1]] {
             let dir = tempfile::tempdir()?;
             let (db, dict, mut persisted) = open_rw(dir.path())?;
+            // Exercise SQLite spilling pages while filling an internal history hole.
+            db.execute_batch("PRAGMA cache_size=1; PRAGMA cache_spill=ON;")?;
             let opts = Opts {
                 block_rows: 512,
                 max_block_rows: 8192,
@@ -216,7 +284,7 @@ mod tests {
                     &dict,
                     &mut |emit| emit(row.clone()),
                 )?;
-                append_hour(dir.path(), &db, &dict, &mut persisted, r)?;
+                append_hour(dir.path(), &db, &dict, &mut persisted, &r)?;
             }
             let raw: Vec<u8> = db.query_row("SELECT curves FROM token_days", [], |r| r.get(0))?;
             let curves = Curves::decode(&raw)?;

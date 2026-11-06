@@ -24,6 +24,9 @@ use token_history::{
     thp2::{SCHEMA, Store, hour_id, hour_name, parse_entries, parse_postings},
 };
 
+#[path = "history2/archives.rs"]
+mod live_archives;
+
 #[path = "history2/writer.rs"]
 mod live_writer;
 
@@ -1069,7 +1072,7 @@ fn append_hour(
     db: &Connection,
     dict: &Dict,
     persisted: &mut usize,
-    r: HourResult,
+    r: &HourResult,
 ) -> Result<()> {
     let hour = hour_id(&r.name)?;
     let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24) as u64);
@@ -1095,6 +1098,27 @@ fn append_hour(
     }
     tokens.sort_unstable_by_key(|x| x.0);
     wallets.sort_unstable_by_key(|x| x.0);
+    // Read existing blocks before taking SQLite's write lock. Cache spilling can
+    // make that lock exclusive, including against a second connection here.
+    let mut merged_tokens = Vec::with_capacity(tokens.len());
+    for (id, mut entries, incoming) in tokens {
+        let old: Option<(Vec<u8>, Vec<u8>)> = db
+            .query_row(
+                "SELECT blocks,curves FROM token_days WHERE mint=?1 AND day=?2",
+                params![id, day],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let mut curves = incoming.cloned().unwrap_or_default();
+        if let Some((blocks, encoded_curves)) = old {
+            curves =
+                merge_hour_curves(dir, hour, &blocks, Curves::decode(&encoded_curves)?, curves)?;
+            let mut blocks = blocks;
+            blocks.extend(entries);
+            entries = blocks;
+        }
+        merged_tokens.push((id, entries, curves.encode()?));
+    }
     let fresh: Vec<Vec<u8>> = dict.lock().unwrap().1[*persisted..].to_vec();
     let mut flat = Vec::with_capacity(fresh.len() * 32);
     for k in &fresh {
@@ -1109,57 +1133,57 @@ fn append_hour(
         "addrs.bin out of sync"
     );
     f.seek(std::io::SeekFrom::End(0))?;
-    f.write_all(&flat)?;
-    f.sync_all()?;
-    let t = db.unchecked_transaction()?;
-    {
-        let mut st = t.prepare("INSERT INTO keys VALUES(?1,?2)")?;
-        for (i, k) in fresh.iter().enumerate() {
-            st.execute(params![k, (*persisted + i) as u32])?;
-        }
-        t.execute(
-            "INSERT INTO hours VALUES(?1,?2,?3,?4,?5,?6,?7)",
-            params![
-                hour,
-                r.name,
-                r.rows,
-                r.blocks.len(),
-                r.data_bytes,
-                r.sig_bytes,
-                r.receipt
-            ],
-        )?;
-        let mut st = t.prepare("INSERT INTO blocks VALUES(?1,?2,?3,?4,?5,?6)")?;
-        for (id, b) in r.blocks.iter().enumerate() {
-            st.execute(params![hour, id, b.offset, b.length, b.rows, b.row_start])?;
-        }
-        let mut get = t.prepare("SELECT blocks,curves FROM token_days WHERE mint=?1 AND day=?2")?;
-        let mut put = t.prepare("INSERT OR REPLACE INTO token_days VALUES(?1,?2,?3,?4)")?;
-        for (id, mut e, c) in tokens {
-            let old: Option<(Vec<u8>, Vec<u8>)> = get
-                .query_row(params![id, day], |x| Ok((x.get(0)?, x.get(1)?)))
-                .optional()?;
-            let mut curves = c.cloned().unwrap_or_default();
-            if let Some((b, cv)) = old {
-                curves = merge_hour_curves(dir, hour, &b, Curves::decode(&cv)?, curves)?;
-                let mut b = b;
-                b.extend(e);
-                e = b;
+    let publish = (|| -> Result<()> {
+        f.write_all(&flat)?;
+        f.sync_all()?;
+        let t = db.unchecked_transaction()?;
+        {
+            let mut st = t.prepare("INSERT INTO keys VALUES(?1,?2)")?;
+            for (i, k) in fresh.iter().enumerate() {
+                st.execute(params![k, (*persisted + i) as u32])?;
             }
-            put.execute(params![id, day, e, curves.encode()?])?;
+            t.execute(
+                "INSERT INTO hours VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params![
+                    hour,
+                    r.name,
+                    r.rows,
+                    r.blocks.len(),
+                    r.data_bytes,
+                    r.sig_bytes,
+                    r.receipt
+                ],
+            )?;
+            let mut st = t.prepare("INSERT INTO blocks VALUES(?1,?2,?3,?4,?5,?6)")?;
+            for (id, b) in r.blocks.iter().enumerate() {
+                st.execute(params![hour, id, b.offset, b.length, b.rows, b.row_start])?;
+            }
+            let mut put = t.prepare("INSERT OR REPLACE INTO token_days VALUES(?1,?2,?3,?4)")?;
+            for (id, entries, curves) in merged_tokens {
+                put.execute(params![id, day, entries, curves])?;
+            }
+            let mut get =
+                t.prepare("SELECT postings FROM wallet_days WHERE wallet=?1 AND day=?2")?;
+            let mut put = t.prepare("INSERT OR REPLACE INTO wallet_days VALUES(?1,?2,?3)")?;
+            for (id, p) in wallets {
+                let mut old: Vec<u8> = get
+                    .query_row(params![id, day], |x| x.get(0))
+                    .optional()?
+                    .unwrap_or_default();
+                old.extend(p);
+                put.execute(params![id, day, old])?;
+            }
         }
-        let mut get = t.prepare("SELECT postings FROM wallet_days WHERE wallet=?1 AND day=?2")?;
-        let mut put = t.prepare("INSERT OR REPLACE INTO wallet_days VALUES(?1,?2,?3)")?;
-        for (id, p) in wallets {
-            let mut old: Vec<u8> = get
-                .query_row(params![id, day], |x| x.get(0))
-                .optional()?
-                .unwrap_or_default();
-            old.extend(p);
-            put.execute(params![id, day, old])?;
-        }
+        t.commit()?;
+        Ok(())
+    })();
+    if let Err(error) = publish {
+        // No committed hour references these appended addresses. Keep the in-memory
+        // dictionary so the same prepared hour can be retried without downloading.
+        f.set_len(*persisted as u64 * 32)?;
+        f.sync_all()?;
+        return Err(error);
     }
-    t.commit()?;
     *persisted += fresh.len();
     Ok(())
 }
@@ -1412,7 +1436,7 @@ fn import_archive(
     let t0 = Instant::now();
     let r = fetch_archive_hour(dir, hour, key, size, o, dict)?;
     let (name, rows) = (r.name.clone(), r.rows);
-    append_hour(dir, db, dict, persisted, r)?;
+    append_hour(dir, db, dict, persisted, &r)?;
     eprintln!(
         "{}",
         json!({"archive_imported": name, "rows": rows, "seconds": t0.elapsed().as_secs_f64()})
@@ -1633,7 +1657,7 @@ fn writer_pass(
                 serde_json::to_vec(&json!({"rows": rows, "source": "live journal",
                     "handoff_window_rows": window, "handoff_already_in_archive": dropped}))?,
             )?;
-            append_hour(dir, db, dict, persisted, r)?;
+            append_hour(dir, db, dict, persisted, &r)?;
             eprintln!(
                 "{}",
                 json!({"sealed": name, "rows": rows, "handoff_window_rows": window,
@@ -2220,7 +2244,7 @@ fn main() -> Result<()> {
              | wallet OUT WALLET [--role buy|sell|signer] [--after CURSOR] [--limit N] [--since-ms T] [--until-ms T]\n\
              | top OUT [--limit N]\n\
              | drop-sigs OUT [--keep-hours 2] [--now-ms T]\n\
-             | live OUT [--url WSS] [--max-seconds N]\n\
+             | live OUT [--url WSS] [--max-seconds N] [--archive-workers N]\n\
              | verify OUT [THP1_DATASET]"
         ),
     }
