@@ -7,8 +7,8 @@
 services:
   thp2-live:
     image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
-    # Premier démarrage : rattrapage de la fenêtre de rétention depuis les
-    # archives, puis flux WS. Rétention : live/retention_days (30 par défaut).
+    # Un seul flux WSS ; conversion et rattrapage dans un processus enfant.
+    # Rétention : live/retention_days (30 jours par défaut).
     command: ["history2", "live", "/data/thp2"]
     volumes: ["thp2-data:/data"]
     stop_grace_period: 30s

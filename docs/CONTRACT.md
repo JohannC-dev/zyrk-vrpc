@@ -55,6 +55,22 @@ fenêtre qui les dépasse est incomplète ; le client doit demander
 `gaps` du collecteur et les erreurs de normalisation rencontrées.
 Les anciens compteurs de finalité sont retirés.
 
+Pendant la collecte automatique, les heures manquantes dans la rétention ou
+les trous en attente de réparation répondent `503 history_preparing`, avec
+`detail.message`, `detail.retryAfterSeconds: 30`, `detail.coverage`,
+`Retry-After: 30` et `Cache-Control: no-store`. La gateway conserve ce corps.
+`allow_partial=true` permet de lire les données disponibles avec `partial: true`,
+y compris sur les cumuls. Les réponses de couverture incluent `preparing`,
+`availableFromMs` et, s'il existe, le dernier état `ingestion` du traitement.
+`retentionHorizonMs` décrit la fenêtre de rétention configurée, et non la
+première archive déjà importée. Les périodes hors rétention et les autres
+incomplétudes continuent de répondre `409 partial_coverage`.
+
+Sur un magasin collecté automatiquement, la fenêtre par défaut des opérations
+s'arrête au début de l'heure courante. Elle ne recule pas silencieusement si la
+conversion prend du retard. Une période entièrement disponible reste servie
+pendant le rattrapage du reste de l'historique.
+
 ## Publication et signaux
 
 Le service lit les nouvelles trames complètes des journaux existants. Au

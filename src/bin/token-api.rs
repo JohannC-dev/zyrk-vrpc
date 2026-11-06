@@ -59,7 +59,6 @@ fn main() -> Result<()> {
                 (1..=64).contains(&threads) && max_lag >= 0,
                 "invalid threads or signal lag"
             );
-            drop(Store::snapshot(&thp2)?);
             let mut publisher = Stream::default();
             publisher.initialize(&thp2)?;
             let stream = Arc::new(Mutex::new(publisher));
@@ -78,14 +77,22 @@ fn main() -> Result<()> {
             let listen = option("--listen").unwrap_or("127.0.0.1:8787").to_owned();
             let (s, d) = (stop.clone(), draining.clone());
             let http = thread::spawn(move || serve(&listen, cfg, s, d));
+            let mut last_error = None;
             while !term.load(Ordering::Relaxed) {
                 if http.is_finished() {
                     return http
                         .join()
                         .map_err(|_| anyhow::anyhow!("HTTP thread panicked"))?;
                 }
-                if let Err(e) = stream.lock().unwrap().tick(&thp2, max_lag) {
-                    eprintln!("{}", json!({"publisher_error":format!("{e:#}")}));
+                let error = stream
+                    .lock()
+                    .unwrap()
+                    .tick(&thp2, max_lag)
+                    .err()
+                    .map(|e| format!("{e:#}"));
+                if error != last_error {
+                    eprintln!("{}", json!({"publisher_error":error}));
+                    last_error = error;
                 }
                 thread::sleep(Duration::from_millis(100));
             }

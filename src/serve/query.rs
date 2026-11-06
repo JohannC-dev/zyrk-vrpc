@@ -74,7 +74,12 @@ pub fn bounds(s: &Store) -> (i64, i64) {
     )
 }
 fn window(s: &Store, p: &Params) -> Result<(i64, i64)> {
-    let end = integer(p, "until_ms", bounds(s).1)?;
+    let default_end = if s.directory().join("live/handoff_ms").exists() {
+        now_ms().div_euclid(HOUR) * HOUR
+    } else {
+        bounds(s).1
+    };
+    let end = integer(p, "until_ms", default_end)?;
     let start = integer(p, "since_ms", end.saturating_sub(7 * 24 * HOUR))?;
     if start < 0 || end <= start || end.saturating_sub(start) > MAX_WINDOW_MS {
         bail!(api_err(
@@ -86,7 +91,13 @@ fn window(s: &Store, p: &Params) -> Result<(i64, i64)> {
     Ok((start, end))
 }
 pub fn coverage(s: &Store, since: i64, until: i64) -> Result<Value> {
-    let (horizon, end) = bounds(s);
+    let (available_from, end) = bounds(s);
+    let managed = s.directory().join("live/handoff_ms").exists();
+    let horizon = if managed {
+        crate::ingestion::retention_start(s.directory(), now_ms())
+    } else {
+        available_from
+    };
     let mut gaps = Vec::new();
     let has: bool = s.db.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='gaps')",
@@ -99,16 +110,22 @@ pub fn coverage(s: &Store, since: i64, until: i64) -> Result<Value> {
     }
     // Absence of an hour is not evidence of zero trades.
     let mut h = since.max(horizon).div_euclid(HOUR);
-    while h * HOUR < until.min(end) {
+    let expected_end = if managed { now_ms() } else { end };
+    while h * HOUR < until.min(expected_end) {
         if !s.hours.contains_key(&h) {
             gaps.push(json!({"fromMs":h*HOUR,"toMs":(h+1)*HOUR,"reason":"hour not available"}));
         }
         h += 1;
     }
+    let preparing = managed
+        && since >= horizon
+        && since < expected_end
+        && (!gaps.is_empty() || until > end || s.hours.is_empty());
     Ok(
         json!({"complete":!s.hours.is_empty() && since>=horizon && until<=end && gaps.is_empty(),
         "gaps":gaps,"retentionHorizonMs":horizon,"beforeRetention":since<horizon,
-        "sealedUntilMs":end,"unsealed":until>end,"normalizationSkipped":0,
+        "availableFromMs":available_from,"sealedUntilMs":end,"unsealed":until>end,"normalizationSkipped":0,
+        "preparing":preparing,"ingestion":crate::ingestion::status(s.directory()),
         "basis":"provider_archive_and_collection_gaps","independentlyVerified":false}),
     )
 }
@@ -120,6 +137,14 @@ fn require_coverage(cov: &Value, p: &Params) -> Result<bool> {
             Some("1" | "true")
         )
     {
+        if cov["preparing"] == true {
+            bail!(api_err(
+                503,
+                "history_preparing",
+                json!({"message":"History for the requested period is still being prepared. Please retry later, or use allow_partial=true to read the available data.",
+                    "retryAfterSeconds":30,"coverage":cov})
+            ));
+        }
         bail!(api_err(
             409,
             "partial_coverage",
@@ -229,6 +254,7 @@ fn page(s: &mut Store, scope: OperationScope<'_>, p: &Params) -> Result<Value> {
     let start = Instant::now();
     let (since, until) = window(s, p)?;
     let mut cov = coverage(s, since, until)?;
+    require_coverage(&cov, p)?;
     let lim = limit(p)?;
     let scope = format!("{wallet}:{buys}:{key}:{since}:{until}");
     let after = parse_cursor(p)?;
@@ -425,6 +451,7 @@ pub fn volume_search(s: &Store, p: &Params) -> Result<Value> {
         .transpose()?
         .unwrap_or(i128::MAX);
     let lim = limit(p)?;
+    require_coverage(&coverage(s, since * 1000, until * 1000)?, p)?;
     let mut by_mint: HashMap<u32, Volume> = HashMap::new();
     let mut st =
         s.db.prepare("SELECT mint,curves FROM token_days WHERE day>=?1 AND day<=?2")?;
@@ -501,6 +528,16 @@ pub fn token_totals(s: &mut Store, mint: &str, p: &Params) -> Result<Value> {
     let quote = p.get("quote").map(String::as_str).unwrap_or(SOL_MINT);
     let scale = ops::known_quote_decimals(quote).unwrap_or(18) as u32;
     let (since, until) = bounds(s);
+    let requested_since = if s.directory().join("live/handoff_ms").exists() {
+        crate::ingestion::retention_start(s.directory(), now_ms())
+    } else {
+        since
+    };
+    let requested_until = if s.directory().join("live/handoff_ms").exists() {
+        now_ms().div_euclid(HOUR) * HOUR
+    } else {
+        until
+    };
     let mut v = Volume::default();
     let mut created = None;
     let mut creation_complete = false;
@@ -530,6 +567,10 @@ pub fn token_totals(s: &mut Store, mint: &str, p: &Params) -> Result<Value> {
             }
         }
     }
+    let cov = coverage(s, created.unwrap_or(requested_since), requested_until)?;
+    if cov["preparing"] == true {
+        require_coverage(&cov, p)?;
+    }
     let complete = if let Some(c) = created {
         coverage(s, c, until)?["complete"] == true
             && v.skipped == 0
@@ -543,7 +584,7 @@ pub fn token_totals(s: &mut Store, mint: &str, p: &Params) -> Result<Value> {
     let raw = |x: i128| (x / 10i128.pow(18 - scale)).to_string();
     Ok(
         json!({"mint":mint,"quoteMint":quote,"cumulativeRaw":raw(v.total()?),"buyRaw":raw(v.buy),"sellRaw":raw(v.sell),"buys":v.buys,"sells":v.sells,
-        "known":id.is_some(),"asOfMs":until,"scope":"retained_sealed_hours",
+        "known":id.is_some(),"asOfMs":until,"scope":"retained_sealed_hours","coverage":cov,"partial":cov["complete"]!=true,
         "sinceCreation":{"complete":complete,"createdMs":created,"reason":if complete {None}else{Some("creation, retained hours or collection coverage incomplete")}}}),
     )
 }

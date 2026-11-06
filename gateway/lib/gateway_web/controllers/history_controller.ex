@@ -12,7 +12,7 @@ defmodule GatewayWeb.HistoryController do
     do: proxy(conn, m, "/internal/v1/tokens/#{m}/operations", p, @window)
 
   def token_totals(conn, %{"mint" => m} = p),
-    do: proxy(conn, m, "/internal/v1/tokens/#{m}/totals", p, ~w(quote))
+    do: proxy(conn, m, "/internal/v1/tokens/#{m}/totals", p, ~w(quote allow_partial))
 
   def wallet_buys(conn, %{"wallet" => w} = p),
     do: proxy(conn, w, "/internal/v1/wallets/#{w}/buys", p, @window)
@@ -35,8 +35,15 @@ defmodule GatewayWeb.HistoryController do
         {:ok, status, body} when status in [200, 400, 404, 409, 410] ->
           conn |> put_status(status) |> json(body)
 
-        {:ok, 503, _} ->
-          unavailable(conn)
+        {:ok, 503, body} ->
+          retry = get_in(body, ["detail", "retryAfterSeconds"])
+          retry = if is_integer(retry) and retry > 0, do: retry, else: 5
+
+          conn
+          |> put_resp_header("retry-after", Integer.to_string(retry))
+          |> put_resp_header("cache-control", "no-store")
+          |> put_status(503)
+          |> json(body)
 
         {:ok, _, _} ->
           conn |> put_status(502) |> json(%{error: "upstream_error"})

@@ -1,5 +1,6 @@
 pub mod decode;
 pub mod history;
+pub mod ingestion;
 pub mod model;
 pub mod packed;
 pub mod packed2;

@@ -121,12 +121,16 @@ pub fn parse_query(q: &str) -> Params {
 fn respond(req: Request, status: u16, body: &Value) {
     let h = Header::from_bytes("Content-Type", "application/json").unwrap();
     let v = Header::from_bytes("X-Contract-Version", CONTRACT_VERSION.to_string()).unwrap();
-    let _ = req.respond(
-        Response::from_string(body.to_string())
-            .with_status_code(status)
-            .with_header(h)
-            .with_header(v),
-    );
+    let mut response = Response::from_string(body.to_string())
+        .with_status_code(status)
+        .with_header(h)
+        .with_header(v);
+    if status == 503 {
+        let retry = body["detail"]["retryAfterSeconds"].as_u64().unwrap_or(5);
+        response.add_header(Header::from_bytes("Retry-After", retry.to_string()).unwrap());
+        response.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    }
+    let _ = req.respond(response);
 }
 
 /// Route une requête ; renvoie (statut, corps).
@@ -188,7 +192,10 @@ pub fn route(
                 // SQLITE_BUSY ou base en cours de remplacement : indisponibilité transitoire.
                 let busy = e.chain().any(|cause| matches!(cause.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(code, _)) if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)));
                 if busy {
-                    (503, json!({"error": "storage_busy"}))
+                    (
+                        503,
+                        json!({"error": "storage_busy", "detail":{"message":"History is being updated. Please retry shortly.","retryAfterSeconds":5}}),
+                    )
                 } else {
                     eprintln!("internal error on {path}: {msg}");
                     (500, json!({"error": "internal"}))
@@ -291,7 +298,7 @@ pub fn serve(
                         path,
                         &parse_query(q),
                     ),
-                    Err(_) => (503, json!({"error": "storage_unavailable"})),
+                    Err(_) => (503, json!({"error": "storage_unavailable", "detail":{"message":"History is temporarily unavailable while the service initializes or recovers. Please retry shortly.","retryAfterSeconds":5}})),
                 };
                 if let Some(o) = body.as_object_mut() {
                     o.insert(
