@@ -6,6 +6,11 @@ defmodule GatewayWeb.Router do
     plug(GatewayWeb.Plugs.ApiKey)
   end
 
+  scope "/", GatewayWeb do
+    get("/", DocsController, :index)
+    get("/llms.txt", DocsController, :index)
+  end
+
   scope "/health", GatewayWeb do
     get("/live", HealthController, :live)
     get("/ready", HealthController, :ready)
