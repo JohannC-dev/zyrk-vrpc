@@ -254,6 +254,46 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_minutes_fill_internal_holes_without_reading_old_blocks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base = 499_992;
+        let mut postings = Vec::new();
+        for hour in [0, 2] {
+            for value in [hour, 0, 0, 1] {
+                put_uint(&mut postings, value);
+            }
+        }
+        // No historical block files: merging disjoint minute aggregates must
+        // not need to decode their source events again.
+        for separate_series in [false, true] {
+            let mut existing = Curves::default();
+            let mut incoming = Curves::default();
+            let mut expected = Curves::default();
+            for offset in 0..3 {
+                let row = json!({
+                    "pool": if separate_series && offset == 1 { "other-pool" } else { "pump" },
+                    "quoteMint": "SOL",
+                    "timestamp": (base + if separate_series { 0 } else { offset }) * HOUR_MS,
+                    "breakdown": [
+                        {"action":"buy", "quoteAmount":format!("{}.25", offset + 1), "tokenAmount":"2.5"},
+                        {"action":"sell", "quoteAmount":"invalid", "tokenAmount":1}
+                    ]
+                });
+                expected.add_row(&row);
+                if offset == 1 {
+                    incoming.add_row(&row);
+                } else {
+                    existing.add_row(&row);
+                }
+            }
+            let merged = merge_hour_curves(dir.path(), base + 1, &postings, existing, incoming)?;
+            assert_eq!(merged, expected);
+            assert_eq!(merged.skipped_ops, 3);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn out_of_order_hours_preserve_provider_order_in_overlapping_minutes() -> Result<()> {
         for order in [[2, 1, 0], [0, 2, 1]] {
             let dir = tempfile::tempdir()?;

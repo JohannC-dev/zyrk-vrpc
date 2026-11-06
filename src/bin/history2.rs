@@ -1206,6 +1206,20 @@ fn merge_hour_curves(
         existing.merge(incoming);
         return Ok(existing);
     }
+    // Provider order only affects candles sharing a minute in the same series.
+    // Filling a hole with disjoint minutes can use the stored aggregates directly.
+    let overlaps = incoming.series.iter().any(|(key, series)| {
+        existing.series.get(key).is_some_and(|old| {
+            series
+                .minutes
+                .keys()
+                .any(|minute| old.minutes.contains_key(minute))
+        })
+    });
+    if !overlaps {
+        existing.merge(incoming);
+        return Ok(existing);
+    }
     // A resumed import can fill a hole between stored hours. Rebuild this mint's
     // curves in provider order so overlapping boundary minutes keep their OHLC.
     let mut store = Store::open(dir)?;
