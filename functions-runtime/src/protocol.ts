@@ -134,5 +134,7 @@ export const limits = {
   maxWorkflowQuerySteps: 500_000_000,
   maxPageBytes: 2 * 1024 * 1024,
   maxParallelReads: 4,
+  // Rust shares 4,096 leases and 128 distinct rules with WebSocket clients.
+  maxPriceSubscriptionsPerAccount: 8,
   workerRssBytes: 256 * 1024 * 1024,
 };

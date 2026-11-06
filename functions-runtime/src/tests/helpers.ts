@@ -14,6 +14,16 @@ export function fixture(overrides: Partial<Upstream> = {}) {
     allowed: async () => true,
     query: async () => ({ items: [{ value: 7 }] }),
     events: async () => ({ headSeq: 0, oldestSeq: 1, items: [] }),
+    renewPriceLeases: async () => [],
+    releasePriceLeases: async () => {},
+    priceEvents: async () => ({
+      instance: "test",
+      headSeq: 0,
+      oldestSeq: 1,
+      gap: false,
+      items: [],
+      rules: [],
+    }),
     ...overrides,
   };
   const engine = new Engine(store, upstream, {

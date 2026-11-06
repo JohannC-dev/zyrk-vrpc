@@ -22,6 +22,15 @@ export const trigger = z.discriminatedUnion("kind", [
     .strict(),
   z
     .object({
+      kind: z.literal("priceVariation"),
+      mint: address.optional(),
+      mode: z.enum(["rise", "fall", "both"]),
+      factor: z.number().int().min(2).max(11),
+      durationMs: z.number().int().min(15000).max(3600000),
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal("interval"),
       everyMs: z.number().int().min(1000).max(86400000),
     })

@@ -29,20 +29,87 @@ export const eventPage = z.object({
   oldestSeq: z.number().int().nonnegative(),
   items: z.array(eventSchema),
 });
+/** Rust rule shape for `/internal/v1/price-signals/leases`; Rust omits `mint` on global rules. */
+export const priceRuleSchema = z.object({
+  scope: z.enum(["global", "token"]),
+  mint: z.string().optional(),
+  mode: z.enum(["rise", "fall", "both"]),
+  factor: z.number().int(),
+  durationMs: z.number().int(),
+});
+export type PriceRule = z.infer<typeof priceRuleSchema>;
+const priceStatus = z
+  .object({ ruleId: z.string(), state: z.string() })
+  .passthrough();
+export const priceBinding = z
+  .object({
+    ruleId: z.string(),
+    instance: z.string(),
+    afterSeq: z.number().int().nonnegative(),
+    status: priceStatus,
+  })
+  .passthrough();
+export type PriceBinding = z.infer<typeof priceBinding>;
+const leaseResult = z.union([
+  z
+    .object({ id: z.string(), status: z.literal(200), body: priceBinding })
+    .transform(({ id, body }) => ({ id, binding: body })),
+  z
+    .object({
+      id: z.string(),
+      status: z.number().int(),
+      body: z
+        .object({ error: z.string() })
+        .catch({ error: "price_lease_failed" }),
+    })
+    .transform(({ id, body }) => ({ id, error: body.error })),
+]);
+export type LeaseResult = z.infer<typeof leaseResult>;
+const priceItem = z.discriminatedUnion("type", [
+  z
+    .object({
+      type: z.literal("signal"),
+      publishSeq: z.number().int().positive(),
+      rule: priceRuleSchema,
+      invalidated: z.boolean().optional(),
+    })
+    .passthrough(),
+  z.object({
+    type: z.literal("coverage_gap"),
+    publishSeq: z.number().int().positive(),
+    mint: z.string(),
+    coverageSinceMs: z.number(),
+    reason: z.string(),
+  }),
+]);
+export const pricePage = z.object({
+  instance: z.string(),
+  headSeq: z.number().int().nonnegative(),
+  oldestSeq: z.number().int().nonnegative(),
+  items: z.array(priceItem),
+  rules: z.array(priceStatus),
+});
+export type PricePage = z.infer<typeof pricePage>;
 export interface Upstream {
   allowed(account: string): Promise<boolean>;
   query(query: DataQuery, signal?: AbortSignal): Promise<Json>;
   events(after: number, limit: number): Promise<z.infer<typeof eventPage>>;
+  /** Renews up to 256 leases; each result carries its own status. */
+  renewPriceLeases(
+    leases: { id: string; rule: PriceRule }[],
+  ): Promise<LeaseResult[]>;
+  releasePriceLeases(ids: string[]): Promise<void>;
+  priceEvents(after: number, limit: number): Promise<PricePage>;
 }
-async function get(
+async function send(
   url: URL,
-  token: string,
+  init: { method: string; headers: Record<string, string>; body?: string },
   signal?: AbortSignal,
 ): Promise<{ status: number; body: Json }> {
   try {
     const timeout = AbortSignal.timeout(15000);
     const response = await fetch(url, {
-      headers: { authorization: `Bearer ${token}`, "x-functions-query": "1" },
+      ...init,
       redirect: "error",
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
@@ -69,6 +136,25 @@ async function get(
     throw fault("infrastructure", "upstream_unavailable");
   }
 }
+const get = (url: URL, token: string, signal?: AbortSignal) =>
+  send(
+    url,
+    {
+      method: "GET",
+      headers: { authorization: `Bearer ${token}`, "x-functions-query": "1" },
+    },
+    signal,
+  );
+const post = (url: URL, token: string, body: Json) =>
+  send(url, {
+    method: "POST",
+    // Lease mutations are supervisor-owned: Rust refuses them under the read-only `x-functions-query` contract.
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
 export function upstream(config: {
   rustUrl: string;
   rustToken: string;
@@ -98,6 +184,16 @@ export function upstream(config: {
         "history_request_failed",
         JSON.stringify(response.body),
       );
+    return response.body;
+  };
+  const mutate = async (path: string, body: Json) => {
+    const response = await post(
+      new URL(path, config.rustUrl),
+      config.rustToken,
+      body,
+    );
+    if (response.status !== 200)
+      throw fault("infrastructure", "price_signals_unavailable");
     return response.body;
   };
   return {
@@ -141,6 +237,24 @@ export function upstream(config: {
     async events(after, limit) {
       return eventPage.parse(
         await read("/internal/v1/events", { after_seq: after, limit }),
+      );
+    },
+    async renewPriceLeases(leases) {
+      const response = await mutate("/internal/v1/price-signals/leases/batch", {
+        leases: json.parse(leases),
+      });
+      return z.object({ results: z.array(leaseResult) }).parse(response)
+        .results;
+    },
+    async releasePriceLeases(ids) {
+      await mutate("/internal/v1/price-signals/leases/release", { ids });
+    },
+    async priceEvents(after, limit) {
+      return pricePage.parse(
+        await read("/internal/v1/price-signals/events", {
+          after_seq: after,
+          limit,
+        }),
       );
     },
   };

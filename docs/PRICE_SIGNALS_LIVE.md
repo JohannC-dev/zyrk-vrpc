@@ -1,6 +1,7 @@
 # Signaux de variations en direct
 
 Le canal WebSocket `signals` accepte désormais `metric: "price_variation"`.
+Les fonctions hébergées y accèdent par le trigger `priceVariation`.
 Le journal Rust transmet les nouvelles opérations à un traitement de prix séparé,
 par une file bornée et sans attendre son résultat. Phoenix gère les abonnements
 et transmet les notifications.
@@ -177,7 +178,10 @@ Une notification marquée `invalidated: true` fait avancer le curseur mais ne do
 pas être envoyée au client. Les pertes du tampon ou changements d'instance imposent
 une reprise signalée par une indisponibilité puis un statut `gap`. Le poller de prix est
 séparé du flux des opérations de volume. Les mutations ne sont pas accessibles
-par le contrat des fonctions hébergées en lecture seule.
+par le contrat des fonctions hébergées en lecture seule : le code client ne
+peut pas les appeler. Le superviseur du runtime des fonctions détient seul les
+baux de leurs abonnements `priceVariation`, avec des identifiants `fn_…`
+distincts de ceux de Phoenix (voir [FUNCTIONS.md](FUNCTIONS.md#signaux-de-prix)).
 
 Le moteur est organisé dans `src/serve/price_signals/` : `model` pour les
 calculs et épisodes, `registry` pour les règles et baux, `coverage` pour les

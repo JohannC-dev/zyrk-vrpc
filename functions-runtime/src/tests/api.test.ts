@@ -18,6 +18,16 @@ test("HTTP deploy, run, collect and acknowledge enforce authorization and owners
     allowed: async (account) => account !== "disabled",
     query: async () => null,
     events: async () => ({ headSeq: 0, oldestSeq: 1, items: [] }),
+    renewPriceLeases: async () => [],
+    releasePriceLeases: async () => {},
+    priceEvents: async () => ({
+      instance: "test",
+      headSeq: 0,
+      oldestSeq: 1,
+      gap: false,
+      items: [],
+      rules: [],
+    }),
   });
   const token = "test-token-".repeat(4),
     server = createApi(engine, token);

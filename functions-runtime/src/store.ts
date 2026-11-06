@@ -24,6 +24,8 @@ const subscriptionSchema = subscription.extend({
   cursor: z.number(),
   nextAt: z.number(),
   paused: z.boolean(),
+  // Price cursors belong to one volatile Rust instance; null means not yet bound.
+  instance: z.string().nullable().default(null),
   revision: z.string().default("legacy"),
 });
 export type StoredSubscription = z.infer<typeof subscriptionSchema>;
@@ -422,17 +424,18 @@ export class Store {
     account: string,
     program: string,
     sub: StoredSubscription,
-    progress: Pick<StoredSubscription, "cursor" | "nextAt">,
+    progress: Pick<StoredSubscription, "cursor" | "nextAt" | "instance">,
   ): boolean {
     return (
       this.db
         .prepare(
-          `UPDATE subscriptions SET body=json_set(body,'$.cursor',?,'$.nextAt',?,'$.revision',?)
+          `UPDATE subscriptions SET body=json_set(body,'$.cursor',?,'$.nextAt',?,'$.instance',?,'$.revision',?)
        WHERE account=? AND program=? AND name=? AND COALESCE(json_extract(body,'$.revision'),'legacy')=?`,
         )
         .run(
           progress.cursor,
           progress.nextAt,
+          progress.instance,
           randomUUID(),
           account,
           program,

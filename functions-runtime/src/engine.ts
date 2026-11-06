@@ -173,8 +173,11 @@ export class Engine {
           const old = existing.find((s) => s.name === subName);
           this.store.putSubscription(account, programName, {
             ...sub,
+            ...(startCursor(old, sub.trigger) ?? {
+              cursor: head,
+              instance: null,
+            }),
             name: subName,
-            cursor: old?.cursor ?? head,
             nextAt: old?.nextAt ?? Date.now(),
             paused: false,
           });
@@ -544,12 +547,15 @@ export class Engine {
             const old = this.store
               .subscriptions(job.account, job.program)
               .find((s) => s.name === request.name);
-            const head =
-              old?.cursor ?? (await this.upstream.events(0, 1)).headSeq;
+            const trigger = request.subscription.trigger;
+            const start = startCursor(old, trigger) ?? {
+              cursor: (await this.upstream.events(0, 1)).headSeq,
+              instance: null,
+            };
             subs.set(request.name, {
               ...request.subscription,
+              ...start,
               name: request.name,
-              cursor: head,
               nextAt: Date.now(),
               paused: false,
             });
@@ -739,7 +745,7 @@ export class Engine {
   commitEvents(
     program: StoredProgram,
     sub: StoredSubscription,
-    progress: Pick<StoredSubscription, "cursor" | "nextAt">,
+    progress: Pick<StoredSubscription, "cursor" | "nextAt" | "instance">,
     events: Json[],
   ): void {
     if (this.deploying.has(this.key(program.account, program.name))) return;
@@ -777,4 +783,17 @@ export class Engine {
       entry.abort.abort(fault("infrastructure", "service_stopping"));
     await Promise.all([...this.active.values()].map((e) => e.done));
   }
+}
+/**
+ * Cursors are only reusable within the same source: market publications or price signals.
+ * Undefined means "start at the current market head", which the caller fetches.
+ */
+function startCursor(
+  old: StoredSubscription | undefined,
+  trigger: StoredSubscription["trigger"],
+): Pick<StoredSubscription, "cursor" | "instance"> | undefined {
+  const price = trigger.kind === "priceVariation";
+  if (old && (old.trigger.kind === "priceVariation") === price)
+    return { cursor: old.cursor, instance: old.instance };
+  return price ? { cursor: 0, instance: null } : undefined;
 }
