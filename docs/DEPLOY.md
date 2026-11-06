@@ -166,8 +166,11 @@ rétention attend la fin du lot pour ne pas retirer une adresse encore utilisée
 Chaque reprise recherche les trous internes et reconstruit les préparations non
 publiées. L'image utilise glibc pour éviter la contention mémoire observée avec musl.
 
-La fusion des courbes lit les anciens blocs avant d'ouvrir la transaction
-d'écriture SQLite. Une publication échouée remet `addrs.bin` à sa longueur
+La fusion des courbes réutilise directement les agrégats lorsque les minutes
+importées ne chevauchent aucune minute de la même série pool/devise. Elle ne relit
+les anciens blocs que si l'insertion au milieu de la journée crée un chevauchement
+qui impose de reconstruire l'ordre fournisseur, avant la transaction d'écriture
+SQLite. Une publication échouée remet `addrs.bin` à sa longueur
 validée ; une archive préparée est conservée pendant une attente de verrou
 SQLite, sans nouveau téléchargement. Au redémarrage, les données d'adresses non
 validées d'une ancienne version sont également tronquées à l'état de l'index.
