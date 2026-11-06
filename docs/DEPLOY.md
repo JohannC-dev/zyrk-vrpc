@@ -152,17 +152,28 @@ lance `thp2-live` (`history2 live /data/thp2`, verrou `live/run.lock`) et
 Le collecteur ouvre une seule connexion WSS dès le démarrage et écrit les
 journaux. Il supervise un processus enfant `history2 materialize`, seul
 responsable des blocs et du dictionnaire, protégé par `live/writer.lock`.
-Le rattrapage prépare trois archives en parallèle par défaut. Chaque worker
-écrit dans son propre répertoire `tmp/archive-preparation/<heure>`. Le
-materializer publie ensuite les résultats dans l'index un par un, du récent vers
-l'ancien, même si une archive plus ancienne termine sa préparation en premier.
-Le nombre de préparations et de résultats en attente est borné par la taille du
-lot. `history2 live ... --archive-workers N` permet de choisir entre 1 et 8 workers.
+Le rattrapage utilise cinq workers continus par défaut. Dès qu'une préparation
+termine, son worker prend l'heure suivante, sans attendre la fin d'un lot.
+Chaque worker écrit dans `tmp/archive-preparation/<heure>`. Un seul écrivain
+publie les résultats du récent vers l'ancien, même si les préparations terminent
+dans un autre ordre. La fenêtre contient au plus deux fois le nombre de workers,
+soit dix heures en préparation ou prêtes par défaut. Si une heure lente remplit
+cette fenêtre, les workers attendent une publication avant de reprendre.
+`history2 live ... --archive-workers N` permet de choisir entre 1 et 8 workers.
 
-Les journaux récents, une réparation et la rétention sont traités entre les lots.
-La connexion WSS reste dans le processus collecteur séparé. Les workers partagent
-le dictionnaire d'adresses en mémoire ; la publication SQLite reste unique, et la
-rétention attend la fin du lot pour ne pas retirer une adresse encore utilisée.
+Les archives historiques ont priorité. Les heures qui disposent d'un journal
+local sont réservées au raccord : une fois la file historique vidée, le
+materializer traite les journaux accumulés, les réparations et la rétention.
+Il recalcule les heures manquantes pour rejoindre ensuite le présent. La collecte
+WSS continue pendant tout le rattrapage dans son processus séparé ; les journaux
+récents occupent donc temporairement plus d'espace et restent en préparation
+pour les requêtes historiques jusqu'à leur publication.
+
+Les workers partagent le dictionnaire d'adresses en mémoire ; sa purge attend
+la fin de la file pour ne pas retirer une adresse encore utilisée. Les signatures
+expirées sont supprimées après chaque publication, sans attendre la fin du
+rattrapage. Une archive complète efface les trous live de son heure et acquitte
+les demandes de réparation déjà enregistrées pour éviter un second import.
 Chaque reprise recherche les trous internes et reconstruit les préparations non
 publiées. L'image utilise glibc pour éviter la contention mémoire observée avec musl.
 
@@ -176,10 +187,11 @@ SQLite, sans nouveau téléchargement. Au redémarrage, les données d'adresses 
 validées d'une ancienne version sont également tronquées à l'état de l'index.
 
 `live/history_status.json` indique la phase et le nombre d'heures encore
-absentes de l'index. Pendant une préparation, `activeHours` liste les heures du lot
-encore absentes, `currentHour` désigne celle attendue pour la prochaine publication,
+absentes de l'index. Pendant une préparation, `activeHours` liste les heures en
+préparation ou prêtes mais non publiées, `currentHour` désigne celle attendue pour la prochaine publication,
 et `updatedMs` est rafraîchi chaque seconde. `publishing` indique la publication
-dans l'index. Les logs `archive_prepared` signalent une préparation terminée ;
+dans l'index. `archive_queue` annonce la longueur de la file, le nombre de workers
+et la limite `max_in_flight`. Les logs `archive_prepared` signalent une préparation terminée ;
 seul `backfilled` confirme sa publication. Ce nombre exclut les réparations de trous dans une heure
 déjà indexée ; la couverture de chaque réponse API reste la référence.
 Une requête sur une période en préparation reçoit `503 history_preparing`

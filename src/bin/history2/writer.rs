@@ -59,7 +59,7 @@ fn missing_hours(db: &Connection, start: i64, end: i64) -> Result<Vec<i64>> {
 }
 
 fn archive_workers(args: &Args) -> Result<usize> {
-    let workers = args.num("--archive-workers", 3)?;
+    let workers = args.num("--archive-workers", 5)?;
     ensure!(
         (1..=8).contains(&workers),
         "--archive-workers must be between 1 and 8"
@@ -136,15 +136,11 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             }
         }
-        progress(dir, &db, "processing_recent", None, &[])?;
-        if let Err(e) = writer_pass(dir, &db, &dict, &mut persisted, &open, handoff, &opts) {
-            eprintln!("{}", json!({"writer_error":format!("{e:#}")}));
-        }
         let now = now_ms();
         let start = token_history::ingestion::retention_start(dir, now) / HOUR_MS;
         let end = (now - GRACE_MS - 30_000).div_euclid(HOUR_MS);
         let pending = missing_hours(&db, start, end)?;
-        let batch: Vec<_> = pending
+        let backlog: Vec<_> = pending
             .iter()
             .copied()
             .filter(|h| {
@@ -155,20 +151,20 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
                         .exists()
                     && failed_until.get(h).is_none_or(|retry| now >= *retry)
             })
-            .take(workers)
             .collect();
-        if !batch.is_empty() {
+        if !backlog.is_empty() {
             eprintln!(
                 "{}",
-                json!({"archive_batch": batch.iter().map(|h| hour_name(h * HOUR_MS)).collect::<Vec<_>>(), "workers": workers})
+                json!({"archive_queue":backlog.len(), "workers":workers, "max_in_flight":workers*2})
             );
-            live_archives::ordered_batch(
-                &batch,
+            live_archives::ordered_stream(
+                &backlog,
+                workers,
                 |h| live_archives::Prepared::fetch(dir, h, &opts, &dict),
-                |h, result| {
+                |h, result, active| {
                     match result {
                         Ok(mut prepared) => {
-                            progress(dir, &db, "publishing", Some(h), &batch)?;
+                            progress(dir, &db, "publishing", Some(h), active)?;
                             loop {
                                 match prepared.publish(dir, &db, &dict, &mut persisted) {
                                     Ok(()) => break,
@@ -177,7 +173,7 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
                                             "{}",
                                             json!({"publication_retry":hour_name(h * HOUR_MS), "error":format!("{error:#}")})
                                         );
-                                        progress(dir, &db, "publishing", Some(h), &batch)?;
+                                        progress(dir, &db, "publishing", Some(h), active)?;
                                         std::thread::sleep(Duration::from_secs(1));
                                     }
                                     Err(error) => {
@@ -185,8 +181,16 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
                                     }
                                 }
                             }
+                            record_archive_coverage(dir, &db, h)?;
+                            // Keep old signatures bounded without pruning the shared dictionary.
+                            drop_old_sigs(dir, &db, 2, now_ms())?;
                             failed_until.remove(&h);
-                            let remaining = missing_hours(&db, start, end)?.len();
+                            let remaining = missing_hours(
+                                &db,
+                                token_history::ingestion::retention_start(dir, now_ms()) / HOUR_MS,
+                                (now_ms() - GRACE_MS - 30_000).div_euclid(HOUR_MS),
+                            )?
+                            .len();
                             eprintln!(
                                 "{}",
                                 json!({"backfilled":hour_name(h * HOUR_MS), "remaining":remaining})
@@ -202,7 +206,7 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
                     }
                     Ok(())
                 },
-                |h| {
+                |h, active| {
                     // Keep collection metadata current while workers prepare files.
                     loop {
                         match rx.try_recv() {
@@ -213,11 +217,18 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
                             }
                         }
                     }
-                    progress(dir, &db, "backfilling", Some(h), &batch)
+                    progress(dir, &db, "backfilling", Some(h), active)
                 },
             )?;
             continue;
         }
+        // Historical archives get the workers first. Only after that queue drains
+        // do we materialize the journals collected meanwhile and repair live gaps.
+        progress(dir, &db, "processing_recent", None, &[])?;
+        if let Err(error) = writer_pass(dir, &db, &dict, &mut persisted, &open, handoff, &opts) {
+            eprintln!("{}", json!({"writer_error":format!("{error:#}")}));
+        }
+        let pending = missing_hours(&db, start, end)?;
         progress(
             dir,
             &db,
