@@ -104,16 +104,39 @@ publiées par la CI, uniquement pour les services modifiés.
    - variables : `DEPLOY_ENABLED=true`, `COOLIFY_URL`, `COOLIFY_RUST_UUID`,
      `COOLIFY_GATEWAY_UUID`, `COOLIFY_DASHBOARD_UUID`, `NEXT_PUBLIC_CONVEX_URL`,
      `NEXT_PUBLIC_API_BASE_URL` ;
-   - secret : `COOLIFY_TOKEN` (jeton API Coolify, permissions write + deploy).
+   - secret : `COOLIFY_TOKEN` (jeton API Coolify, permissions read + write + deploy).
+   - vérification du compose Rust : secret d'environnement `COOLIFY_SERVICE_VERIFY_KEY`,
+     variables `COOLIFY_SERVICE_SSH_TARGET` (`zyrk@5.189.173.137`) et
+     `COOLIFY_SERVICE_SSH_KNOWN_HOSTS` (clé d'hôte vérifiée). Installer
+     `scripts/coolify-service-status.sh` sur Contabo sous
+     `/usr/local/bin/zyrk-deploy-status`, propriétaire root, mode 755. Autoriser
+     la clé publique dédiée dans `~zyrk/.ssh/authorized_keys` avec le préfixe
+     `restrict,command="/usr/local/bin/zyrk-deploy-status"`. Cette clé ne peut
+     exécuter que la lecture des versions et états des deux conteneurs Rust.
+     Elle ne permet ni shell, ni tunnel, ni lecture des variables d'environnement.
    - Au niveau du dépôt, définir le secret `CONVEX_DEV_DEPLOY_KEY` : le job
      dashboard ne dépend pas de l'environnement `production`.
 
 À chaque push sur `main` : tests des services modifiés → images `:<sha>` →
 `scripts/coolify-deploy.sh` met le tag (`docker_registry_image_tag` pour une
 application, variable `RUST_SHA` pour le service) puis appelle `/api/v1/deploy`
-et attend `finished`, dans l'ordre Rust → gateway → dashboard. Une modification
-du seul site ne touche ni Rust ni Phoenix. Script testé contre un faux serveur
-reproduisant l'API ; pas encore contre ton instance.
+dans l'ordre Rust → gateway → dashboard. Pour les applications, le script attend
+`finished` via `/deployments/{uuid}`. Pour un service Compose, Coolify ne renvoie
+pas de `deployment_uuid` : le script vérifie directement sur le serveur que les
+deux conteneurs ont été recréés avec le SHA attendu, que l'API est saine et que
+Coolify rapporte `running:healthy`. Les anciens conteneurs, même sains, ne valident
+pas le déploiement. Après 120 vérifications espacées de 5 secondes, le script
+échoue et les étapes suivantes restent bloquées. Consulter alors les logs de
+démarrage du service dans Coolify.
+
+Une modification du seul site ne touche ni Rust ni Phoenix. Une modification des
+scripts de déploiement reconstruit les images pour disposer du SHA à déployer.
+`python3 scripts/test-coolify-deploy.py` vérifie les réponses HTTP applicatives et
+Compose, les refus, les délais dépassés et le maintien des anciens conteneurs.
+La clé de vérification doit être configurée avant un déploiement Rust ; le script
+le contrôle avant toute modification Coolify. Pour un appel local, fournir
+`COOLIFY_SERVICE_SSH_TARGET`, `COOLIFY_SERVICE_SSH_KEY_FILE` et
+`COOLIFY_SERVICE_SSH_KNOWN_HOSTS_FILE`.
 
 **Rollback d'image** : relancer le script avec l'ancien SHA
 (`COOLIFY_URL=… COOLIFY_TOKEN=… scripts/coolify-deploy.sh application <uuid> <ancien-sha>`).

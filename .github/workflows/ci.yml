@@ -35,11 +35,12 @@ jobs:
         with:
           # Le contrat interne (docs/CONTRACT.md, src/serve/http.rs) concerne Rust ET Phoenix.
           filters: |
-            rust: ['Cargo.*', 'src/**', 'crates/**', 'tests/**', 'examples/**', 'Dockerfile', '.dockerignore', 'docs/CONTRACT.md', '.github/workflows/ci.yml']
-            gateway: ['gateway/**', 'docs/CONTRACT.md', 'src/serve/http.rs', '.github/workflows/ci.yml']
-            dashboard: ['dashboard/**', '.github/workflows/ci.yml']
+            rust: ['Cargo.*', 'src/**', 'crates/**', 'tests/**', 'examples/**', 'Dockerfile', '.dockerignore', 'docs/CONTRACT.md', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
+            gateway: ['gateway/**', 'docs/CONTRACT.md', 'src/serve/http.rs', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
+            dashboard: ['dashboard/**', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
             functions: ['functions-runtime/**', 'deploy/functions.compose.yml', '.github/workflows/ci.yml']
       - run: python3 scripts/test-deployment.py
+      - run: python3 scripts/test-coolify-deploy.py
       - id: matrix
         env:
           RUST_CHANGED: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.rust }}
@@ -174,9 +175,26 @@ jobs:
       SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
+      - name: Configure read-only Rust deployment verification
+        if: needs.changes.outputs.rust == 'true'
+        env:
+          VERIFY_KEY: ${{ secrets.COOLIFY_SERVICE_VERIFY_KEY }}
+          VERIFY_HOSTS: ${{ vars.COOLIFY_SERVICE_SSH_KNOWN_HOSTS }}
+        run: |
+          test -n "$VERIFY_KEY" && test -n "$VERIFY_HOSTS"
+          umask 077
+          printf '%s\n' "$VERIFY_KEY" > "$RUNNER_TEMP/coolify-verify-key"
+          printf '%s\n' "$VERIFY_HOSTS" > "$RUNNER_TEMP/coolify-verify-hosts"
       - if: needs.changes.outputs.rust == 'true'
+        env:
+          COOLIFY_SERVICE_SSH_TARGET: ${{ vars.COOLIFY_SERVICE_SSH_TARGET }}
+          COOLIFY_SERVICE_SSH_KEY_FILE: ${{ runner.temp }}/coolify-verify-key
+          COOLIFY_SERVICE_SSH_KNOWN_HOSTS_FILE: ${{ runner.temp }}/coolify-verify-hosts
         run: scripts/coolify-deploy.sh service "${{ vars.COOLIFY_RUST_UUID }}" "$SHA" RUST_SHA
       - if: needs.changes.outputs.gateway == 'true'
         run: scripts/coolify-deploy.sh application "${{ vars.COOLIFY_GATEWAY_UUID }}" "$SHA"
       - if: needs.changes.outputs.dashboard == 'true'
         run: scripts/coolify-deploy.sh application "${{ vars.COOLIFY_DASHBOARD_UUID }}" "$SHA"
+      - name: Remove deployment verification key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/coolify-verify-key" "$RUNNER_TEMP/coolify-verify-hosts"
