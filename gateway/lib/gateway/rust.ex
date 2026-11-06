@@ -5,23 +5,31 @@ defmodule Gateway.Rust do
   """
   @contracts [2]
 
-  def get(path, params \\ %{}) do
+  def get(path, params \\ %{}, timeout \\ 15_000) do
+    request(:get, path, params: params, receive_timeout: timeout)
+  end
+
+  def post(path, body), do: request(:post, path, json: body)
+  def put(path, body), do: request(:put, path, json: body)
+  def delete(path), do: request(:delete, path, [])
+
+  defp request(method, path, options) do
     base = Application.fetch_env!(:gateway, :rust_url)
     token = Application.fetch_env!(:gateway, :internal_token)
 
     opts = Application.get_env(:gateway, :rust_req_options, [])
 
-    case Req.get(
+    case Req.request(
            base <> path,
            Keyword.merge(
              [
-               params: params,
+               method: method,
                auth: {:bearer, token},
-               receive_timeout: 15_000,
+               receive_timeout: if(method == :get, do: 15_000, else: 2_000),
                retry: false,
                decode_body: true
              ],
-             opts
+             Keyword.merge(options, opts)
            )
          ) do
       {:ok, %{status: status, body: body} = r} ->

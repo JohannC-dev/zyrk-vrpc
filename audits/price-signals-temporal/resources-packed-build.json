@@ -1,0 +1,131 @@
+{
+  "measurement_version": 2,
+  "command": [
+    "target/release/examples/price_signal_audit",
+    "temporal-pack",
+    "data/price-signals-temporal/work",
+    "temporal",
+    "packed"
+  ],
+  "host": "nathan-linux",
+  "wall_seconds": 6.670415409003908,
+  "user_seconds": 4.054863,
+  "system_seconds": 0.29303999999999997,
+  "peak_rss_bytes": 42422272,
+  "major_faults": 0,
+  "block_inputs": 119384,
+  "block_outputs": 161024,
+  "address_space_cap_bytes": 805306368,
+  "exit_code": 0,
+  "cores": 12,
+  "load_before": [
+    0.3623046875,
+    0.49462890625,
+    0.6767578125
+  ],
+  "load_after": [
+    0.41357421875,
+    0.50341796875,
+    0.6787109375
+  ],
+  "samples": [
+    {
+      "seconds": 0.002599920000648126,
+      "io": {
+        "rchar": 4764,
+        "wchar": 0,
+        "syscr": 8,
+        "syscw": 0,
+        "read_bytes": 0,
+        "write_bytes": 0,
+        "cancelled_write_bytes": 0
+      },
+      "cpu_ticks": 0,
+      "rss_bytes": 2715648
+    },
+    {
+      "seconds": 1.0029963600027259,
+      "io": {
+        "rchar": 58643839,
+        "wchar": 10513548,
+        "syscr": 14404,
+        "syscw": 2597,
+        "read_bytes": 29782016,
+        "write_bytes": 10555392,
+        "cancelled_write_bytes": 0
+      },
+      "cpu_ticks": 77,
+      "rss_bytes": 41951232
+    },
+    {
+      "seconds": 2.0033121700034826,
+      "io": {
+        "rchar": 125597055,
+        "wchar": 24403084,
+        "syscr": 30750,
+        "syscw": 5988,
+        "read_bytes": 48689152,
+        "write_bytes": 24444928,
+        "cancelled_write_bytes": 0
+      },
+      "cpu_ticks": 166,
+      "rss_bytes": 42082304
+    },
+    {
+      "seconds": 3.0035981539986096,
+      "io": {
+        "rchar": 192923007,
+        "wchar": 39816332,
+        "syscr": 47187,
+        "syscw": 9751,
+        "read_bytes": 55705600,
+        "write_bytes": 39858176,
+        "cancelled_write_bytes": 0
+      },
+      "cpu_ticks": 262,
+      "rss_bytes": 42082304
+    },
+    {
+      "seconds": 4.0038546540017705,
+      "io": {
+        "rchar": 255235455,
+        "wchar": 55872652,
+        "syscr": 62400,
+        "syscw": 13671,
+        "read_bytes": 60739584,
+        "write_bytes": 55914496,
+        "cancelled_write_bytes": 0
+      },
+      "cpu_ticks": 355,
+      "rss_bytes": 42082304
+    },
+    {
+      "seconds": 5.004142732999753,
+      "io": {
+        "rchar": 289637759,
+        "wchar": 65338508,
+        "syscr": 70799,
+        "syscw": 15982,
+        "read_bytes": 61116416,
+        "write_bytes": 65380352,
+        "cancelled_write_bytes": 0
+      },
+      "cpu_ticks": 409,
+      "rss_bytes": 42082304
+    },
+    {
+      "seconds": 6.004417868003657,
+      "io": {
+        "rchar": 298378623,
+        "wchar": 82390168,
+        "syscr": 72934,
+        "syscw": 20146,
+        "read_bytes": 61124608,
+        "write_bytes": 82436096,
+        "cancelled_write_bytes": 0
+      },
+      "cpu_ticks": 424,
+      "rss_bytes": 42082304
+    }
+  ]
+}

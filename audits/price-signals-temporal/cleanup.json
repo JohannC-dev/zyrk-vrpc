@@ -1,0 +1,11 @@
+{
+  "removed": "data/price-signals-temporal/work/parts",
+  "files": 256,
+  "bytes": 1915954880,
+  "sources_preserved": true,
+  "indexes_preserved": [
+    "daily",
+    "temporal",
+    "packed"
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "identical_contents": true,
+  "tables": {
+    "series": 93599,
+    "source_blocks": 245709,
+    "coverage": 102098,
+    "minima": 275694
+  }
+}

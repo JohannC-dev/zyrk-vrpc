@@ -1,0 +1,17 @@
+{
+  "across_midnight_qualifications": 373966,
+  "admitted_including_context": 26627323,
+  "filtered_small": 7586157,
+  "index_bytes": 45129728,
+  "integrity": "ok",
+  "max_candidates_one_series": 8734,
+  "max_partition_allocation_bytes": 30531312,
+  "min_quote_raw": 1000000,
+  "minima": 275694,
+  "oracle_pairs": 6313351,
+  "oracle_series_or_prefixes": 737,
+  "seconds": 25.480150496,
+  "series_days": 102098,
+  "stage": "index",
+  "time_resets": 0
+}

@@ -98,6 +98,14 @@ clients officiels `phoenix` JS ou équivalents).
   jamais zéro prétendu complet.
 * `status` : `{upstream: available|unavailable}`.
 
+### Variations de prix en direct
+
+Le même canal `signals` accepte aussi
+`subscribe {"metric":"price_variation","scope":"global","mode":"both","factor":11,"durationMs":15000}`.
+Les règles de hausse, chute ou combinaison, la préparation après interruption et
+les preuves retournées sont décrites dans [PRICE_SIGNALS_LIVE.md](PRICE_SIGNALS_LIVE.md).
+Cette version est limitée aux opérations SOL d’au moins 0,001 SOL.
+
 ### Heartbeat (obligatoire côté client)
 
 Le serveur ferme une connexion dont il ne reçoit rien pendant **90 s**. Envoyer

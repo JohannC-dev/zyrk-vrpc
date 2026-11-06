@@ -1,0 +1,75 @@
+{
+  "status": "implemented and verified locally; not deployed",
+  "replay": {
+    "activeRules": 18,
+    "deliveredSampleSignals": 28492,
+    "finalStatistics": {
+      "admittedOperations": 1096166,
+      "episodeStates": 70524,
+      "estimatedStateBytes": 27437358,
+      "eventBytes": 8387730,
+      "factorSearches": 6576996,
+      "leases": 18,
+      "mintCoverageExceptions": 75,
+      "resets": 180,
+      "rules": 18,
+      "series": 3918
+    },
+    "hours": 2,
+    "normalizedOperations": 1585177,
+    "rows": 1578312,
+    "sampledDeliveryGaps": 0,
+    "sampledPeakEstimatedStateBytes": 28593199,
+    "sampledPeakSeries": 4128,
+    "sampledResetReasons": {
+      "source_gap": 180
+    },
+    "scope": "provider-ordered local historical replay with simulated reception; not end-to-end live latency",
+    "signalsByDurationMs": {
+      "15000": 19175,
+      "3600000": 9317
+    },
+    "skippedNormalization": 208,
+    "sourceBlocksRead": 1492,
+    "sourceBytesRead": 79064762
+  },
+  "resources": {
+    "measurement_version": 2,
+    "host": "nathan-linux",
+    "wall_seconds": 80.55127264100156,
+    "user_seconds": 71.026705,
+    "system_seconds": 0.6182949999999999,
+    "peak_rss_bytes": 298524672,
+    "major_faults": 0,
+    "block_inputs": 320976,
+    "block_outputs": 8,
+    "address_space_cap_bytes": 805306368,
+    "exit_code": 0,
+    "cores": 12,
+    "load_before": [
+      0.58935546875,
+      0.78125,
+      0.95361328125
+    ],
+    "load_after": [
+      2.57958984375,
+      1.60693359375,
+      1.24609375
+    ]
+  },
+  "validation": {
+    "rust_library_tests": 23,
+    "rust_price_http_tests": 2,
+    "rust_query_tests": 10,
+    "rust_runtime_tests": 6,
+    "phoenix_tests": 59,
+    "failures": 0
+  },
+  "limitations": [
+    "Synthetic receipt times; no measurement of actual collector-to-client latency",
+    "One replay run, concurrent local test activity, RSS includes normalization and one-hour sort buffers",
+    "Replay results are not an independent exhaustive oracle; exact arithmetic and episode logic checked on synthetic cases",
+    "SOL only, common integer factor and common time window, minimum 0.001 SOL",
+    "Global capacity pause and no durable signal replay; price quality not certified"
+  ]
+}

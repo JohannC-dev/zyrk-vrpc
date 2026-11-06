@@ -1,6 +1,7 @@
 defmodule GatewayWeb.SignalsChannel do
   @moduledoc """
-  Abonnements de signaux de seuil de volume cumulé depuis création.
+  Abonnements de volume cumulé et de variations de prix.
+  Prix : `subscribe {metric: "price_variation", scope: "global", mode: "both", factor: 11, durationMs: 15000}`.
 
       push "subscribe", {"scope": "token", "mint": "...", "threshold": "100"}
       push "subscribe", {"scope": "global", "threshold": "500"}
@@ -17,10 +18,35 @@ defmodule GatewayWeb.SignalsChannel do
   def join("signals", _p, socket) do
     Phoenix.PubSub.subscribe(Gateway.PubSub, "system")
     Phoenix.PubSub.subscribe(Gateway.PubSub, "ops")
-    {:ok, %{replay: false}, assign(socket, subs: %{})}
+    {:ok, %{replay: false}, assign(socket, subs: %{}, price_subs: %{}, price_manager: nil)}
   end
 
   @impl true
+  def handle_in("subscribe", %{"metric" => "price_variation"} = p, socket) do
+    id = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
+
+    with {:ok, sub} <- Gateway.PriceSignals.new(id, p),
+         :ok <-
+           Gateway.Connections.subscribe(
+             socket.transport_pid,
+             self(),
+             Gateway.RateLimit.limit(socket.assigns.key, "subs")
+           ) do
+      case Gateway.PricePoller.subscribe(self(), sub) do
+        {:ok, manager} ->
+          socket = monitor_prices(socket, manager)
+          entry = %{sub: sub, reply: socket_ref(socket)}
+          {:noreply, assign(socket, :price_subs, Map.put(socket.assigns.price_subs, id, entry))}
+
+        {:error, reason} ->
+          Gateway.Connections.release(socket.transport_pid, self())
+          {:reply, {:error, %{reason: reason}}, socket}
+      end
+    else
+      {:error, reason} -> {:reply, {:error, %{reason: reason}}, socket}
+    end
+  end
+
   def handle_in("subscribe", p, socket) do
     key = socket.assigns.key
     id = Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)
@@ -39,6 +65,21 @@ defmodule GatewayWeb.SignalsChannel do
   end
 
   def handle_in("unsubscribe", %{"id" => id}, socket) do
+    case Map.pop(socket.assigns.price_subs, id) do
+      {nil, _} ->
+        unsubscribe_volume(id, socket)
+
+      {sub, rest} ->
+        Gateway.PricePoller.unsubscribe(self(), sub.sub.id)
+        Gateway.Connections.release(socket.transport_pid, self())
+        {:reply, :ok, assign(socket, :price_subs, rest)}
+    end
+  end
+
+  def handle_in("unsubscribe", _, socket),
+    do: {:reply, {:error, %{reason: :unknown_subscription}}, socket}
+
+  defp unsubscribe_volume(id, socket) do
     case Map.pop(socket.assigns.subs, id) do
       {nil, _} ->
         {:reply, {:error, %{reason: :unknown_subscription}}, socket}
@@ -50,9 +91,6 @@ defmodule GatewayWeb.SignalsChannel do
         {:reply, :ok, socket}
     end
   end
-
-  def handle_in("unsubscribe", _, socket),
-    do: {:reply, {:error, %{reason: :unknown_subscription}}, socket}
 
   defp subscribe(%{scope: :global} = sub, socket) do
     socket = assign(socket, subs: Map.put(socket.assigns.subs, sub.id, sub))
@@ -129,6 +167,93 @@ defmodule GatewayWeb.SignalsChannel do
     })
 
     {:noreply, socket}
+  end
+
+  def handle_info({:price_reply, id, result}, socket) do
+    case socket.assigns.price_subs[id] do
+      nil ->
+        {:noreply, socket}
+
+      entry ->
+        case result do
+          {:ok, payload} ->
+            if entry.reply, do: reply(entry.reply, {:ok, payload})
+            entry = %{entry | reply: nil}
+            {:noreply, assign(socket, :price_subs, Map.put(socket.assigns.price_subs, id, entry))}
+
+          {:error, reason} ->
+            if entry.reply do
+              reply(entry.reply, {:error, %{reason: reason}})
+              Gateway.Connections.release(socket.transport_pid, self())
+              {:noreply, assign(socket, :price_subs, Map.delete(socket.assigns.price_subs, id))}
+            else
+              push(socket, "status", %{
+                metric: "price_variation",
+                subscription: id,
+                upstream: "unavailable"
+              })
+
+              Process.send_after(self(), :reconnect_prices, 1000)
+              {:noreply, socket}
+            end
+        end
+    end
+  end
+
+  def handle_info({:price_delivery, id, event, payload}, socket) do
+    if Map.has_key?(socket.assigns.price_subs, id) do
+      if event == "signal", do: Gateway.Usage.incr(socket.assigns.key["keyId"], :ws_messages)
+      push(socket, event, payload)
+    end
+
+    {:noreply, socket}
+  end
+
+  def handle_info({:DOWN, ref, :process, _, _}, %{assigns: %{price_manager: ref}} = socket) do
+    for {id, _} <- socket.assigns.price_subs do
+      push(socket, "status", %{
+        metric: "price_variation",
+        subscription: id,
+        upstream: "unavailable",
+        reason: "price_manager_restart"
+      })
+    end
+
+    Process.send_after(self(), :reconnect_prices, 100)
+    {:noreply, assign(socket, :price_manager, nil)}
+  end
+
+  def handle_info(:reconnect_prices, socket) do
+    case Process.whereis(Gateway.PricePoller) do
+      nil ->
+        if map_size(socket.assigns.price_subs) > 0,
+          do: Process.send_after(self(), :reconnect_prices, 250)
+
+        {:noreply, socket}
+
+      manager ->
+        for {id, entry} <- socket.assigns.price_subs do
+          push(socket, "status", %{
+            metric: "price_variation",
+            subscription: id,
+            state: "gap",
+            reason: "price_manager_restart",
+            replay: false
+          })
+
+          Gateway.PricePoller.subscribe(self(), entry.sub)
+        end
+
+        {:noreply, monitor_prices(socket, manager)}
+    end
+  end
+
+  defp monitor_prices(socket, manager) do
+    if socket.assigns.price_manager do
+      socket
+    else
+      assign(socket, :price_manager, Process.monitor(manager))
+    end
   end
 
   defp push_signal(socket, sub, mint, cum, basis) do

@@ -14,13 +14,18 @@ defmodule Gateway.Application do
           if(Application.get_env(:gateway, :key_source) == :subscription,
             do: [Gateway.ConvexSync],
             else: []
-          ) ++ [Gateway.EventPoller]
+          ) ++ [Gateway.EventPoller, Gateway.PricePoller]
       else
         []
       end
 
     children =
-      [{Phoenix.PubSub, name: Gateway.PubSub}, Gateway.Connections, Gateway.Usage] ++
+      [
+        {Phoenix.PubSub, name: Gateway.PubSub},
+        {Task.Supervisor, name: Gateway.PriceTasks},
+        Gateway.Connections,
+        Gateway.Usage
+      ] ++
         workers ++ [GatewayWeb.Endpoint]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Gateway.Supervisor)
