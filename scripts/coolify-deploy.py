@@ -16,11 +16,17 @@ def api(method, path, payload=None):
         os.environ['COOLIFY_URL'].rstrip('/') + '/api/v1' + path,
         data=json.dumps(payload).encode() if payload is not None else None,
         headers={'Authorization': 'Bearer ' + os.environ['COOLIFY_TOKEN'],
+                 'User-Agent': 'zyrk-deploy/1.0',
                  'Content-Type': 'application/json'},
         method=method,
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        return json.load(response)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        # Identify the failed operation without exposing headers or response bodies.
+        error.close()
+        raise RuntimeError(f'Coolify request {method} {path} failed: HTTP {error.code}') from None
 
 
 def containers():

@@ -30,6 +30,7 @@ def snapshot(tag=SHA, generation='new', health='healthy'):
 class DeploymentTests(unittest.TestCase):
     def setUp(self):
         self.requests = []
+        self.http_error = None
         self.reply = {'deployments': [{'resource_uuid': UUID,
                                       'message': 'Service rust started. It could take a while, be patient.'}]}
         self.states = iter(['running:healthy'] * 10)
@@ -42,6 +43,11 @@ class DeploymentTests(unittest.TestCase):
             def respond(self):
                 body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
                 case.requests.append((self.command, self.path, json.loads(body) if body else None))
+                if self.headers.get('User-Agent', '').startswith('Python-urllib/') or case.http_error:
+                    self.send_response(case.http_error or 403)
+                    self.end_headers()
+                    self.wfile.write(b'private response body must not appear in diagnostics')
+                    return
                 if self.command == 'POST':
                     response = case.reply
                 elif self.command == 'GET':
@@ -68,6 +74,16 @@ class DeploymentTests(unittest.TestCase):
         with patch.object(deploy, 'containers', side_effect=observations) as probe:
             deploy.deploy('service', UUID, SHA, attempts=3, interval=0)
             return probe.call_count
+
+    def test_client_passes_filter_rejecting_default_python_user_agent(self):
+        self.assertEqual(deploy.api('PATCH', f'/services/{UUID}/envs', {'key': 'RUST_SHA', 'value': SHA}), {})
+
+    def test_http_failure_identifies_operation_without_exposing_response(self):
+        self.http_error = 403
+        with self.assertRaises(RuntimeError) as error:
+            self.run_service([snapshot(generation='old')])
+        self.assertEqual(str(error.exception), f'Coolify request PATCH /services/{UUID}/envs failed: HTTP 403')
+        self.assertEqual(len(self.requests), 1)
 
     def test_compose_without_deployment_uuid_waits_for_new_healthy_containers(self):
         old = snapshot('b' * 40, 'old')
