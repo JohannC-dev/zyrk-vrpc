@@ -1,0 +1,239 @@
+use super::*;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::time::Duration;
+
+pub struct Process {
+    child: Child,
+    input: Option<ChildStdin>,
+}
+
+impl Process {
+    pub fn spawn(dir: &Path, args: &Args) -> Result<Self> {
+        let mut child = Command::new(std::env::current_exe()?)
+            .arg("materialize")
+            .arg(dir)
+            .arg("--level")
+            .arg(args.num::<i32>("--level", 9)?.to_string())
+            .stdin(Stdio::piped())
+            .spawn()?;
+        let input = child.stdin.take();
+        Ok(Self { child, input })
+    }
+
+    pub fn send(&mut self, open: &[i64]) -> Result<()> {
+        self.check()?;
+        let input = self.input.as_mut().context("materializer input closed")?;
+        serde_json::to_writer(&mut *input, open)?;
+        writeln!(input)?;
+        Ok(())
+    }
+
+    pub fn check(&mut self) -> Result<()> {
+        if let Some(status) = self.child.try_wait()? {
+            bail!("materializer exited: {status}");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.input.take();
+        // Only committed hours are visible. Interrupted work is rebuilt on restart.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn missing_hours(db: &Connection, start: i64, end: i64) -> Result<Vec<i64>> {
+    let existing = db
+        .prepare("SELECT hour FROM hours WHERE hour>=?1 AND hour<?2")?
+        .query_map([start, end], |r| r.get::<_, i64>(0))?
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+    Ok((start..end)
+        .rev()
+        .filter(|h| !existing.contains(h))
+        .collect())
+}
+
+fn progress(dir: &Path, db: &Connection, phase: &str, current: Option<i64>) -> Result<()> {
+    let start = token_history::ingestion::retention_start(dir, now_ms());
+    let end = (now_ms() - GRACE_MS - 30_000).div_euclid(HOUR_MS);
+    let pending = missing_hours(db, start / HOUR_MS, end)?;
+    let value = json!({
+        "phase": phase, "updatedMs": now_ms(), "targetSinceMs": start,
+        "targetUntilMs": end * HOUR_MS, "pendingHours": pending.len(),
+        "currentHour": current.map(|h| hour_name(h * HOUR_MS))
+    });
+    let path = dir.join("live/history_status.json");
+    fs::write(path.with_extension("tmp"), serde_json::to_vec(&value)?)?;
+    fs::rename(path.with_extension("tmp"), path)?;
+    Ok(())
+}
+
+pub fn run(dir: &Path, args: &Args) -> Result<()> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(dir.join("live/writer.lock"))?;
+    lock.try_lock()
+        .context("another materializer holds writer.lock")?;
+    let (db, dict, mut persisted) = open_rw(dir)?;
+    let handoff = fs::read_to_string(dir.join("live/handoff_ms"))?
+        .trim()
+        .parse()?;
+    let opts = Opts {
+        block_rows: 512,
+        max_block_rows: 8192,
+        level: args.num("--level", 9)?,
+        sig_bytes: SIG,
+        workers: 1,
+        hours: usize::MAX,
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines() {
+            let value = line
+                .map_err(anyhow::Error::from)
+                .and_then(|line| Ok(serde_json::from_str::<Vec<i64>>(&line)?));
+            if tx.send(value).is_err() {
+                break;
+            }
+        }
+    });
+    let mut open = rx
+        .recv()
+        .context("collector closed before initialization")??;
+    let mut failed_until = BTreeMap::new();
+    loop {
+        loop {
+            match rx.try_recv() {
+                Ok(value) => open = value?,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            }
+        }
+        progress(dir, &db, "processing_recent", None)?;
+        if let Err(e) = writer_pass(dir, &db, &dict, &mut persisted, &open, handoff, &opts) {
+            eprintln!("{}", json!({"writer_error":format!("{e:#}")}));
+        }
+        let now = now_ms();
+        let start = token_history::ingestion::retention_start(dir, now) / HOUR_MS;
+        let end = (now - GRACE_MS - 30_000).div_euclid(HOUR_MS);
+        let pending = missing_hours(&db, start, end)?;
+        let next = pending.iter().copied().find(|h| {
+            !open.contains(h)
+                && !dir
+                    .join("live")
+                    .join(format!("{}.jsonl.zst", hour_name(h * HOUR_MS)))
+                    .exists()
+                && failed_until.get(h).is_none_or(|retry| now >= *retry)
+        });
+        if let Some(h) = next {
+            progress(dir, &db, "backfilling", Some(h))?;
+            let result = archive_entry(h).and_then(|entry| {
+                let (key, size) = entry.context("archive not published yet")?;
+                import_archive(dir, &db, &dict, &mut persisted, h, &key, size, &opts)
+            });
+            match result {
+                Ok(()) => {
+                    failed_until.remove(&h);
+                    eprintln!(
+                        "{}",
+                        json!({"backfilled":hour_name(h * HOUR_MS), "remaining":pending.len()-1})
+                    );
+                }
+                Err(e) => {
+                    failed_until.insert(h, now_ms() + 60_000);
+                    eprintln!(
+                        "{}",
+                        json!({"backfill_error":hour_name(h * HOUR_MS),"error":format!("{e:#}")})
+                    );
+                }
+            }
+            continue;
+        }
+        progress(
+            dir,
+            &db,
+            if pending.is_empty() {
+                "caught_up"
+            } else {
+                "waiting"
+            },
+            None,
+        )?;
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(value) => open = value?,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catch_up_fills_internal_holes_newest_first_after_restart() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE hours(hour INTEGER PRIMARY KEY); INSERT INTO hours VALUES(10),(13);",
+        )?;
+        assert_eq!(missing_hours(&db, 10, 16)?, vec![15, 14, 12, 11]);
+        db.execute("INSERT INTO hours VALUES(15)", [])?;
+        assert_eq!(missing_hours(&db, 10, 16)?, vec![14, 12, 11]);
+        Ok(())
+    }
+
+    #[test]
+    fn out_of_order_hours_preserve_provider_order_in_overlapping_minutes() -> Result<()> {
+        for order in [[2, 1, 0], [0, 2, 1]] {
+            let dir = tempfile::tempdir()?;
+            let (db, dict, mut persisted) = open_rw(dir.path())?;
+            let opts = Opts {
+                block_rows: 512,
+                max_block_rows: 8192,
+                level: 1,
+                sig_bytes: SIG,
+                workers: 1,
+                hours: usize::MAX,
+            };
+            let mint = bs58::encode([7u8; 32]).into_string();
+            let base = 499_992;
+            for offset in order {
+                let name = hour_name((base + offset) * HOUR_MS);
+                let row = json!({"mint":mint,"pool":"pump-amm","quoteMint":"SOL",
+                    "timestamp":base*HOUR_MS,"_archiveLine":1,
+                    "breakdown":[{"action":"buy","quoteAmount":offset+1,"tokenAmount":1}]});
+                let r = seal_hour(
+                    dir.path(),
+                    &name,
+                    "{}".into(),
+                    Some(1),
+                    &opts,
+                    &dict,
+                    &mut |emit| emit(row.clone()),
+                )?;
+                append_hour(dir.path(), &db, &dict, &mut persisted, r)?;
+            }
+            let raw: Vec<u8> = db.query_row("SELECT curves FROM token_days", [], |r| r.get(0))?;
+            let curves = Curves::decode(&raw)?;
+            let c = curves
+                .series
+                .values()
+                .next()
+                .unwrap()
+                .minutes
+                .values()
+                .next()
+                .unwrap();
+            assert_eq!(
+                (c.open, c.close, c.high, c.low, c.buys),
+                (1.0, 3.0, 3.0, 1.0, 3)
+            );
+        }
+        Ok(())
+    }
+}

@@ -31,6 +31,10 @@ pub struct Store {
     pub compressed_read: u64,
 }
 impl Store {
+    pub fn directory(&self) -> &Path {
+        &self.dir
+    }
+
     pub fn hour_revision(&self, hour: i64) -> Result<String> {
         let raw:String=self.db.query_row("SELECT name||':'||rows||':'||blocks||':'||data_bytes||':'||receipt FROM hours WHERE hour=?1",[hour],|r|r.get(0))?;
         let file = std::fs::metadata(

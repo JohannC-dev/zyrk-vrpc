@@ -8,6 +8,82 @@ use token_history::{
 };
 
 #[test]
+fn preparing_history_is_retryable_and_available_periods_stay_readable() -> Result<()> {
+    let dir = fixture(&[])?;
+    let ready_hour = query::now_ms().div_euclid(query::HOUR) - 3;
+    let db = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
+    db.execute("UPDATE hours SET hour=?1", [ready_hour])?;
+    std::fs::write(
+        dir.path().join("live/handoff_ms"),
+        (ready_hour * query::HOUR).to_string(),
+    )?;
+    let mut s = Store::snapshot(dir.path())?;
+    let mut p = parse_query(&format!(
+        "since_ms={}&until_ms={}",
+        (ready_hour - 1) * query::HOUR,
+        (ready_hour + 1) * query::HOUR
+    ));
+    let e = query::token_operations(&mut s, MINT, &p)
+        .unwrap_err()
+        .downcast::<query::ApiError>()?;
+    assert_eq!((e.status, e.code), (503, "history_preparing"));
+    assert_eq!(e.detail["retryAfterSeconds"], 30);
+    assert!(
+        e.detail["message"]
+            .as_str()
+            .unwrap()
+            .contains("still being prepared")
+    );
+    assert_eq!(e.detail["coverage"]["beforeRetention"], false);
+    p.insert("allow_partial".into(), "true".into());
+    assert_eq!(query::token_operations(&mut s, MINT, &p)?["partial"], true);
+    p.remove("allow_partial");
+    p.insert("since_ms".into(), (ready_hour * query::HOUR).to_string());
+    assert_eq!(query::token_operations(&mut s, MINT, &p)?["partial"], false);
+    assert_eq!(
+        query::token_totals(&mut s, MINT, &Default::default())
+            .unwrap_err()
+            .downcast::<query::ApiError>()?
+            .code,
+        "history_preparing"
+    );
+    p.insert("allow_partial".into(), "true".into());
+    assert_eq!(query::token_totals(&mut s, MINT, &p)?["partial"], true);
+    Ok(())
+}
+
+#[test]
+fn empty_collection_explains_default_queries_and_expired_history_is_not_preparing() -> Result<()> {
+    let dir = fixture(&[])?;
+    let db = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
+    db.execute("DELETE FROM hours", [])?;
+    std::fs::write(
+        dir.path().join("live/handoff_ms"),
+        query::now_ms().to_string(),
+    )?;
+    let mut s = Store::snapshot(dir.path())?;
+    for e in [
+        query::token_operations(&mut s, MINT, &Default::default()).unwrap_err(),
+        query::token_totals(&mut s, MINT, &Default::default()).unwrap_err(),
+    ] {
+        let e = e.downcast::<query::ApiError>()?;
+        assert_eq!((e.status, e.code), (503, "history_preparing"));
+    }
+    let horizon = token_history::ingestion::retention_start(dir.path(), query::now_ms());
+    let p = parse_query(&format!(
+        "since_ms={}&until_ms={}",
+        horizon - query::HOUR,
+        horizon
+    ));
+    let e = query::token_operations(&mut s, MINT, &p)
+        .unwrap_err()
+        .downcast::<query::ApiError>()?;
+    assert_eq!((e.status, e.code), (409, "partial_coverage"));
+    assert_eq!(e.detail["coverage"]["beforeRetention"], true);
+    Ok(())
+}
+
+#[test]
 fn operation_scopes_filter_traders_sides_and_bind_pagination() -> Result<()> {
     let other_wallet = bs58::encode([8u8; 32]).into_string();
     let mut mixed = row(2, false);

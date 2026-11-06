@@ -33,6 +33,40 @@ defmodule Gateway.Thp2ContractTest do
     assert {:error, {:contract_mismatch, 1}} = Gateway.Rust.get("/internal/v1/contract")
   end
 
+  test "history preparation keeps its explanation and retry delay through the public API" do
+    body = %{
+      "error" => "history_preparing",
+      "detail" => %{
+        "message" => "History for the requested period is still being prepared.",
+        "retryAfterSeconds" => 30,
+        "coverage" => %{"preparing" => true}
+      }
+    }
+
+    Application.put_env(:gateway, :rust_req_options,
+      plug: fn conn ->
+        assert conn.query_params["allow_partial"] == "true"
+
+        conn
+        |> Plug.Conn.put_resp_header("content-type", "application/json")
+        |> Plug.Conn.put_resp_header("x-contract-version", "2")
+        |> Plug.Conn.resp(503, Jason.encode!(body))
+      end
+    )
+
+    mint = "78oUjGKTgHiFGqsKE4BiVdK6CPqB6nm7kZvWdpd2ka7E"
+
+    conn =
+      Plug.Test.conn(:get, "/")
+      |> Plug.Conn.put_private(:phoenix_format, "json")
+      |> GatewayWeb.HistoryController.token_totals(%{"mint" => mint, "allow_partial" => "true"})
+
+    assert conn.status == 503
+    assert Jason.decode!(conn.resp_body) == body
+    assert Plug.Conn.get_resp_header(conn, "retry-after") == ["30"]
+    assert Plug.Conn.get_resp_header(conn, "cache-control") == ["no-store"]
+  end
+
   test "an exhausted publication buffer resynchronizes without replay" do
     upstream("2", %{gap: true, headSeq: 50, items: []})
 

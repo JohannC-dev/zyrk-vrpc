@@ -121,18 +121,30 @@ reproduisant l'API ; pas encore contre ton instance.
 ## Magasin THP2
 
 Tout tourne en conteneurs, aucun processus hors Docker. Le compose `rust`
-lance `thp2-live` (`history2 live /data/thp2`, seul écrivain, verrou
-`live/run.lock`) et `token-api`, qui monte le même volume nommé `thp2-data`
-en **lecture seule**. Au premier démarrage sur un volume vide, `thp2-live`
-rattrape la fenêtre de rétention depuis les archives PumpAPI, puis bascule sur
-le flux WS ; tant que le magasin est vide, `token-api` n'a rien à servir.
+lance `thp2-live` (`history2 live /data/thp2`, verrou `live/run.lock`) et
+`token-api`, qui monte le même volume nommé `thp2-data` en **lecture seule**.
+Le collecteur ouvre une seule connexion WSS dès le démarrage et écrit les
+journaux. Il supervise un processus enfant `history2 materialize`, seul
+responsable des blocs et du dictionnaire, protégé par `live/writer.lock`.
+La conversion travaille une heure à la fois, du récent vers l'ancien, et
+alterne journaux fermés, réparations et archives manquantes. Chaque reprise
+recherche aussi les trous internes, pas seulement les heures avant le premier
+bloc. L'image utilise glibc pour éviter la contention mémoire observée avec musl.
+
+`live/history_status.json` indique la phase et le nombre d'heures encore
+absentes de l'index. Ce nombre exclut les réparations de trous dans une heure
+déjà indexée ; la couverture de chaque réponse API reste la référence.
+Une requête sur une période en préparation reçoit `503 history_preparing`
+avec un message et `Retry-After: 30`. Les périodes disponibles restent lisibles.
 L'image crée `/data` pour l'UID 10001 : le volume nommé hérite de ce
 propriétaire à sa création.
 
 `token-api run --thp2 /data/thp2` ne prend ni `--data` ni `--retention-days`,
 et aucun RPC. La rétention (30 jours par défaut, fichier `live/retention_days`
 du volume) et la suppression des signatures après 2 h sont gérées uniquement
-par `thp2-live`. Ne jamais lancer deux `thp2-live` sur le même volume.
+par le processus de conversion. Ne jamais lancer deux `thp2-live` sur le même
+volume ou deux connexions WSS PumpAPI depuis la même IP. `materialize` est une
+commande interne supervisée ; ne pas la lancer indépendamment du collecteur.
 
 ### Procédure de bascule vers le contrat 2
 

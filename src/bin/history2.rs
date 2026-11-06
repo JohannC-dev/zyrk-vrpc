@@ -24,6 +24,9 @@ use token_history::{
     thp2::{SCHEMA, Store, hour_id, hour_name, parse_entries, parse_postings},
 };
 
+#[path = "history2/writer.rs"]
+mod live_writer;
+
 const FRAME_LIMIT: u64 = 256 << 20;
 const BUCKETS: usize = 32;
 
@@ -1136,15 +1139,12 @@ fn append_hour(
             let old: Option<(Vec<u8>, Vec<u8>)> = get
                 .query_row(params![id, day], |x| Ok((x.get(0)?, x.get(1)?)))
                 .optional()?;
-            let mut curves = Curves::default();
+            let mut curves = c.cloned().unwrap_or_default();
             if let Some((b, cv)) = old {
-                curves = Curves::decode(&cv)?;
+                curves = merge_hour_curves(dir, hour, &b, Curves::decode(&cv)?, curves)?;
                 let mut b = b;
                 b.extend(e);
                 e = b;
-            }
-            if let Some(c) = c {
-                curves.merge(c.clone());
             }
             put.execute(params![id, day, e, curves.encode()?])?;
         }
@@ -1162,6 +1162,44 @@ fn append_hour(
     t.commit()?;
     *persisted += fresh.len();
     Ok(())
+}
+
+fn merge_hour_curves(
+    dir: &Path,
+    hour: i64,
+    postings: &[u8],
+    mut existing: Curves,
+    mut incoming: Curves,
+) -> Result<Curves> {
+    let mut entries = parse_entries(postings, 4)?;
+    entries.sort_unstable();
+    let hod = hour.rem_euclid(24) as u64;
+    if entries.first().is_none_or(|e| e[0] > hod) {
+        incoming.merge(existing);
+        return Ok(incoming);
+    }
+    if entries.last().is_some_and(|e| e[0] < hod) {
+        existing.merge(incoming);
+        return Ok(existing);
+    }
+    // A resumed import can fill a hole between stored hours. Rebuild this mint's
+    // curves in provider order so overlapping boundary minutes keep their OHLC.
+    let mut store = Store::open(dir)?;
+    let mut ordered = BTreeMap::<u64, Curves>::new();
+    ordered.insert(hod, incoming);
+    for e in entries {
+        let rows = &store
+            .block(hour.div_euclid(24) * 24 + e[0] as i64, e[1] as u32)?
+            .1;
+        for row in &rows[e[2] as usize..(e[2] + e[3]) as usize] {
+            ordered.entry(e[0]).or_default().add_row(row);
+        }
+    }
+    let mut merged = Curves::default();
+    for curves in ordered.into_values() {
+        merged.merge(curves);
+    }
+    Ok(merged)
 }
 
 fn drop_old_sigs(
@@ -1457,7 +1495,6 @@ fn hour_present(db: &Connection, hour: i64) -> Result<bool> {
     )
 }
 
-/// One pass of the single writer: archive hours before the handoff first (in
 /// Removes every UTC day strictly before `first_day`: index rows, hours,
 /// blocks and data files. The address dictionary is not compacted.
 fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Result<()> {
@@ -1518,7 +1555,7 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
     Ok(())
 }
 
-/// order, once published), then closed live hours. Idempotent after a crash.
+/// Materializes one recent journal and one repair, then performs retention.
 fn writer_pass(
     dir: &Path,
     db: &Connection,
@@ -1529,23 +1566,6 @@ fn writer_pass(
     o: &Opts,
 ) -> Result<()> {
     let b = handoff / HOUR_MS;
-    let first_archive: Option<i64> = fs::read_to_string(dir.join("live").join("archive_from"))
-        .ok()
-        .and_then(|s| s.trim().parse().ok());
-    if let Some(from) = first_archive {
-        for h in from..b {
-            if hour_present(db, h)? {
-                continue;
-            }
-            if now_ms() < (h + 1) * HOUR_MS + 60_000 {
-                return Ok(());
-            }
-            match archive_entry(h)? {
-                Some((key, size)) => import_archive(dir, db, dict, persisted, h, &key, size, o)?,
-                None => return Ok(()), // not published yet; later passes retry
-            }
-        }
-    }
     let jdir = dir.join("live");
     let mut hours: Vec<i64> = fs::read_dir(&jdir)?
         .filter_map(|e| {
@@ -1557,12 +1577,15 @@ fn writer_pass(
         })
         .map(|n| hour_id(&n))
         .collect::<Result<_>>()?;
-    hours.sort_unstable();
+    hours.sort_unstable_by(|a, b| b.cmp(a));
     for h in hours {
         // Time rule, independent of messages: the ingester closes an hour at
-        // end + GRACE; it is sealed only 30 s later. In order only.
+        // end + GRACE; it is sealed only 30 s later.
         if open.contains(&h) || now_ms() < (h + 1) * HOUR_MS + GRACE_MS + 30_000 {
-            break;
+            continue;
+        }
+        if h == b && !hour_present(db, b - 1)? {
+            continue;
         }
         let name = hour_name(h * HOUR_MS);
         let path = jdir.join(format!("{name}.jsonl.zst"));
@@ -1621,6 +1644,8 @@ fn writer_pass(
         let sealed = jdir.join("sealed");
         fs::create_dir_all(&sealed)?;
         fs::rename(&path, sealed.join(format!("{name}.jsonl.zst")))?;
+        // Yield to archive catch-up between completed live hours.
+        break;
     }
     if let Ok(rd) = fs::read_dir(jdir.join("sealed")) {
         for e in rd.flatten() {
@@ -1645,7 +1670,7 @@ fn writer_pass(
         .lines()
         .filter_map(|l| l.trim().parse().ok())
         .collect();
-    for &h in req.difference(&done) {
+    for &h in req.iter().rev().filter(|h| !done.contains(h)) {
         let name = hour_name(h * HOUR_MS);
         if open.contains(&h)
             || lv.join(format!("{name}.jsonl.zst")).exists()
@@ -1686,6 +1711,7 @@ fn writer_pass(
         writeln!(fd, "{h}")?;
         fd.sync_all()?;
         eprintln!("{}", json!({"repaired_from_archive": name}));
+        break;
     }
     // Rolling retention by whole UTC days.
     let keep_days: i64 = fs::read_to_string(lv.join("retention_days"))
@@ -1823,16 +1849,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
         .unwrap_or("wss://stream.pumpapi.io/")
         .to_owned();
     let max_seconds: u64 = a.num("--max-seconds", u64::MAX)?;
-    let o = Opts {
-        block_rows: 512,
-        max_block_rows: 8192,
-        level: a.num("--level", 9)?,
-        sig_bytes: SIG,
-        workers: 1,
-        hours: usize::MAX,
-    };
     let started = Instant::now();
-    let (db, dict, persisted) = open_rw(dir)?;
     fs::create_dir_all(dir.join("live"))?;
     let lock = dir.join("live").join("run.lock");
     // OS lock: released by the kernel when the process dies, so a crash never
@@ -1844,17 +1861,13 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     _lock
         .try_lock()
         .map_err(|_| anyhow::anyhow!("another live ingester holds {}", lock.display()))?;
+    let (db, dict, persisted) = open_rw(dir)?;
     // Handoff fixed once: next full hour with at least 2 minutes of margin.
     let hp = dir.join("live").join("handoff_ms");
     let handoff: i64 = match fs::read_to_string(&hp) {
         Ok(s) => s.trim().parse()?,
         Err(_) => {
             let b = (now_ms() + 2 * 60_000).div_euclid(HOUR_MS) * HOUR_MS + HOUR_MS;
-            let last: Option<i64> =
-                db.query_row("SELECT max(hour) FROM hours", [], |r| r.get(0))?;
-            if let Some(l) = last {
-                fs::write(dir.join("live").join("archive_from"), (l + 1).to_string())?;
-            }
             fs::write(&hp, b.to_string())?;
             b
         }
@@ -1884,97 +1897,11 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     // Live data covers from the handoff; before it, the archives do. A gap is
     // only recorded once live data exists.
     let mut last_rx = journal_rx.max(saved_rx);
-    let (seal_tx, seal_rx) = mpsc::channel::<Vec<i64>>();
-    let wdir = dir.to_owned();
-    let workers: usize = a.num("--backfill-workers", 6)?;
-    let writer = std::thread::spawn(move || -> Result<()> {
-        let mut persisted = persisted;
-        let mut open: Vec<i64> = Vec::new();
-        let dict = std::sync::Arc::new(dict);
-        // One-time backfill of the retention window from archives, in parallel;
-        // hours are added to the index in order by this single writer.
-        let keep_days: i64 = fs::read_to_string(wdir.join("live").join("retention_days"))
-            .ok()
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(30);
-        let first: Option<i64> = db.query_row("SELECT min(hour) FROM hours", [], |r| r.get(0))?;
-        let start = (now_ms().div_euclid(HOUR_MS * 24) - keep_days) * 24;
-        let todo: std::sync::Arc<Vec<i64>> = std::sync::Arc::new(match first {
-            Some(f) => (start..f).collect(),
-            None => Vec::new(),
-        });
-        eprintln!(
-            "{}",
-            json!({"backfill_hours": todo.len(), "from": todo.first().map(|h| hour_name(h * HOUR_MS)), "workers": workers})
-        );
-        let (btx, brx) = mpsc::channel::<(usize, Result<HourResult>)>();
-        let next = std::sync::Arc::new(AtomicUsize::new(0));
-        for _ in 0..workers.min(todo.len()) {
-            let (todo, next, btx, d, dir2, o2) = (
-                todo.clone(),
-                next.clone(),
-                btx.clone(),
-                dict.clone(),
-                wdir.clone(),
-                o.clone(),
-            );
-            std::thread::spawn(move || {
-                loop {
-                    let i = next.fetch_add(1, Ordering::SeqCst);
-                    let Some(&h) = todo.get(i) else { break };
-                    let r = archive_entry(h).and_then(|e| {
-                        let (key, size) = e.context("archive not published")?;
-                        fetch_archive_hour(&dir2, h, &key, size, &o2, &d)
-                    });
-                    if btx.send((i, r)).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        drop(btx);
-        let mut waiting = BTreeMap::new();
-        let mut cur = 0usize;
-        loop {
-            waiting.extend(brx.try_iter());
-            while let Some(r) = waiting.remove(&cur) {
-                let h = todo[cur];
-                cur += 1;
-                let res = r.and_then(|r| {
-                    let (n, rows) = (r.name.clone(), r.rows);
-                    append_hour(&wdir, &db, &dict, &mut persisted, r)?;
-                    eprintln!(
-                        "{}",
-                        json!({"backfilled": n, "rows": rows, "remaining": todo.len() - cur})
-                    );
-                    Ok(())
-                });
-                if let Err(e) = res {
-                    // Left to the repair path, which imports absent hours too.
-                    eprintln!(
-                        "{}",
-                        json!({"backfill_error": hour_name(h * HOUR_MS), "error": format!("{e:#}")})
-                    );
-                    record_gap(
-                        &wdir,
-                        &db,
-                        h * HOUR_MS,
-                        (h + 1) * HOUR_MS,
-                        "backfill failed",
-                    )?;
-                }
-            }
-            match seal_rx.recv_timeout(std::time::Duration::from_secs(10)) {
-                Ok(o2) => open = o2,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-            if let Err(e) = writer_pass(&wdir, &db, &dict, &mut persisted, &open, handoff, &o) {
-                eprintln!("{}", json!({"writer_error": format!("{e:#}")}));
-            }
-        }
-        Ok(())
-    });
+    drop((db, dict, persisted));
+    let mut writer = live_writer::Process::spawn(dir, a)?;
+    let term = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    signal_hook::flag::register(signal_hook::consts::SIGTERM, term.clone())?;
+    signal_hook::flag::register(signal_hook::consts::SIGINT, term.clone())?;
     let open_list = |js: &Journals| -> Vec<i64> {
         let mut v: Vec<i64> = js.open.keys().copied().collect();
         // The current hour is always open even before its first event.
@@ -1983,7 +1910,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
         v.dedup();
         v
     };
-    seal_tx.send(open_list(&js))?;
+    writer.send(&open_list(&js))?;
     let gdb = Connection::open(dir.join("index.sqlite"))?;
     gdb.busy_timeout(std::time::Duration::from_secs(60))?;
     let (mut received, mut kept, mut duplicates, mut before_handoff, mut late) =
@@ -1993,7 +1920,8 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     let mut last_log = Instant::now();
     let mut last_flush = Instant::now();
     let mut reason = String::from("ingester not running");
-    'session: while started.elapsed().as_secs() < max_seconds {
+    'session: while started.elapsed().as_secs() < max_seconds && !term.load(Ordering::Relaxed) {
+        writer.check()?;
         let (mut ws, _) = match tungstenite::connect(url.as_str()) {
             Ok(x) => x,
             Err(e) => {
@@ -2019,16 +1947,17 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
         let mut first = true;
         let mut silent = Instant::now();
         loop {
-            if started.elapsed().as_secs() >= max_seconds {
+            if started.elapsed().as_secs() >= max_seconds || term.load(Ordering::Relaxed) {
                 break 'session;
             }
             // Periodic work: flush (one frame per second), close expired hours.
             if last_flush.elapsed().as_secs() >= 1 {
+                writer.check()?;
                 js.flush_all()?;
                 save_rx(dir, last_rx)?;
                 last_flush = Instant::now();
                 if js.close_expired(now_ms())? {
-                    seal_tx.send(open_list(&js))?;
+                    writer.send(&open_list(&js))?;
                 }
                 if last_log.elapsed().as_secs() >= 60 {
                     last_log = Instant::now();
@@ -2149,10 +2078,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     // The time until the next run is recorded as a gap by that run.
     js.flush_all()?;
     save_rx(dir, last_rx)?;
-    drop(seal_tx);
-    writer
-        .join()
-        .map_err(|_| anyhow::anyhow!("writer panicked"))??;
+    drop(writer);
     println!(
         "{}",
         json!({"received": received, "kept": kept, "duplicates": duplicates,
@@ -2282,6 +2208,7 @@ fn main() -> Result<()> {
         Some("top") if v.len() >= 3 => top(Path::new(&v[2]), &a),
         Some("drop-sigs") if v.len() >= 3 => drop_sigs(Path::new(&v[2]), &a),
         Some("live") if v.len() >= 3 => live(Path::new(&v[2]), &a),
+        Some("materialize") if v.len() >= 3 => live_writer::run(Path::new(&v[2]), &a),
         Some("compare-archive") if v.len() >= 5 => {
             compare_archive(Path::new(&v[2]), &v[3], Path::new(&v[4]))
         }
