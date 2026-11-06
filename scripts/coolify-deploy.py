@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Deploy Coolify applications or Compose services, verifying completion."""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+
+def api(method, path, payload=None):
+    request = urllib.request.Request(
+        os.environ['COOLIFY_URL'].rstrip('/') + '/api/v1' + path,
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={'Authorization': 'Bearer ' + os.environ['COOLIFY_TOKEN'],
+                 'Content-Type': 'application/json'},
+        method=method,
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.load(response)
+
+
+def containers():
+    # The SSH key has a forced command on the host; it can only inspect this service.
+    result = subprocess.run([
+        'ssh', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+        '-o', 'StrictHostKeyChecking=yes', '-o', 'IdentitiesOnly=yes',
+        '-o', 'UserKnownHostsFile=' + os.environ['COOLIFY_SERVICE_SSH_KNOWN_HOSTS_FILE'],
+        '-i', os.environ['COOLIFY_SERVICE_SSH_KEY_FILE'],
+        os.environ['COOLIFY_SERVICE_SSH_TARGET'],
+    ], check=True, capture_output=True, text=True, timeout=30)
+    return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
+
+
+def service_ready(current, previous, uuid, sha):
+    expected = {'/' + name + '-' + uuid for name in ('thp2-live', 'token-api')}
+    names = {item['name'] for item in current}
+    if not names <= expected or len(names) != len(current):
+        raise ValueError('SSH verification returned unexpected containers')
+    if names != expected:
+        return False
+    old_ids = {item['id'] for item in previous}
+    return all(
+        item['id'] not in old_ids
+        and item['image'].endswith('/token-history-rust:' + sha)
+        and item['status'] == 'running'
+        and (item['health'] == 'healthy' or
+             (item['name'].startswith('/thp2-live-') and item['health'] == 'none'))
+        for item in current
+    )
+
+
+def deploy(kind, uuid, sha, key='RUST_SHA', *, attempts=120, interval=5):
+    if not re.fullmatch(r'[a-zA-Z0-9_-]+', uuid):
+        raise ValueError('invalid resource uuid')
+    if not re.fullmatch(r'[0-9a-f]{7,40}', sha):
+        raise ValueError('invalid image sha')
+    previous = []
+    if kind == 'service':
+        # Fail before any mutation if the read-only verifier is not configured.
+        previous = containers()
+        service_ready(previous, previous, uuid, sha)
+        api('PATCH', f'/services/{uuid}/envs', {'key': key, 'value': sha})
+    else:
+        api('PATCH', f'/applications/{uuid}', {'docker_registry_image_tag': sha})
+
+    response = api('POST', f'/deploy?uuid={uuid}&force=false')
+    entries = [entry for entry in response.get('deployments', [])
+               if entry.get('resource_uuid') == uuid]
+    if len(entries) != 1:
+        raise ValueError('Coolify did not acknowledge the requested resource')
+    entry = entries[0]
+    deployment = entry.get('deployment_uuid')
+    if kind == 'application' and not deployment:
+        raise ValueError('Coolify did not return an application deployment UUID')
+    if kind == 'service' and not entry.get('message', '').startswith('Service '):
+        raise ValueError('Coolify did not acknowledge the service start')
+    print(f'Deployment requested: {kind} {uuid} -> {sha}', flush=True)
+    status = 'pending'
+    for _ in range(attempts):
+        if kind == 'application':
+            status = api('GET', f'/deployments/{deployment}').get('status', '')
+            if status == 'finished':
+                print('Application deployment finished', flush=True)
+                return
+            if status == 'failed' or status.startswith('cancelled'):
+                raise RuntimeError(f'Application deployment {status}')
+        else:
+            status = api('GET', f'/services/{uuid}').get('status', '')
+            try:
+                current = containers()
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1:
+                    raise
+                # Docker inspect can race container recreation; the initial check passed.
+                current = None
+            if current is not None and service_ready(current, previous, uuid, sha):
+                if status == 'running:healthy':
+                    print(f'Service deployed: both containers recreated with {sha}', flush=True)
+                    return
+        time.sleep(interval)
+    raise TimeoutError(f'Deployment not confirmed after {attempts} checks (Coolify status: {status}). '
+                       'For Compose, inspect its Coolify startup logs; old healthy containers do not count as success.')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('kind', choices=['application', 'service'])
+    parser.add_argument('uuid')
+    parser.add_argument('sha')
+    parser.add_argument('key', nargs='?', default='RUST_SHA')
+    args = parser.parse_args()
+    try:
+        deploy(args.kind, args.uuid, args.sha, args.key)
+    except (ValueError, KeyError, RuntimeError, OSError, urllib.error.URLError,
+            subprocess.SubprocessError) as error:
+        # Never print response bodies, subprocess output or environment variables.
+        parser.exit(1, f'Deployment failed: {error}\n')
+
+
+if __name__ == '__main__':
+    main()
