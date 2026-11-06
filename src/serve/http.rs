@@ -9,6 +9,7 @@ use crate::thp2::Store;
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::{
+    io::Read,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -154,6 +155,21 @@ pub fn route(
         ["internal", "v1", "wallets", w, "buys"] => query::wallet_buys(store, w, p),
         ["internal", "v1", "wallets", w, "operations"] => query::wallet_operations(store, w, p),
         ["internal", "v1", "volume", "search"] => query::volume_search(store, p),
+        ["internal", "v1", "price-signals", "events"] => {
+            let (status, body) = readiness(cfg, draining);
+            if status != 200 {
+                return (503, json!({"error":"publisher_unavailable","detail":body}));
+            }
+            let after = p.get("after_seq").map_or(Ok(0), |v| v.parse::<i64>());
+            let limit = p.get("limit").map_or(Ok(1000), |v| v.parse::<usize>());
+            match (after, limit) {
+                (Ok(after), Ok(limit)) if after >= 0 && (1..=5000).contains(&limit) => {
+                    let prices = cfg.stream.lock().unwrap().prices.clone();
+                    prices.events(after, limit, now_ms())
+                }
+                _ => Err(query::api_err(400, "invalid_parameter", json!({}))),
+            }
+        }
         ["internal", "v1", "events"] => {
             let (status, body) = readiness(cfg, draining);
             if status != 200 {
@@ -205,6 +221,78 @@ pub fn route(
     }
 }
 
+/// Authenticated HTTP mutations are kept separate from hosted read-only query routing.
+pub fn price_control(
+    cfg: &HttpConfig,
+    method: &Method,
+    path: &str,
+    body: &[u8],
+    now: i64,
+) -> (u16, Value) {
+    let seg: Vec<_> = path.trim_matches('/').split('/').collect();
+    let ["internal", "v1", "price-signals", "leases", lease] = seg.as_slice() else {
+        return (404, json!({"error":"not_found"}));
+    };
+    if body.len() > 131072 {
+        return (413, json!({"error":"body_too_large"}));
+    }
+    let prices = cfg.stream.lock().unwrap().prices.clone();
+    let invalid = || query::api_err(400, "invalid_price_batch", json!({}));
+    let result = match (method, *lease) {
+        (Method::Post, "batch") => (|| {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Entry {
+                id: String,
+                rule: super::price_signals::RuleSpec,
+            }
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Batch {
+                leases: Vec<Entry>,
+            }
+            let batch: Batch = serde_json::from_slice(body).map_err(|_| invalid())?;
+            if batch.leases.is_empty() || batch.leases.len() > 256 {
+                return Err(invalid());
+            }
+            prices.upsert_many(
+                batch.leases.into_iter().map(|e| (e.id, e.rule)).collect(),
+                now,
+            )
+        })(),
+        (Method::Post, "release") => (|| {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Batch {
+                ids: Vec<String>,
+            }
+            let batch: Batch = serde_json::from_slice(body).map_err(|_| invalid())?;
+            if batch.ids.is_empty()
+                || batch.ids.len() > 256
+                || batch.ids.iter().any(|id| id.len() > 96)
+            {
+                return Err(invalid());
+            }
+            prices.release_many(batch.ids, now)
+        })(),
+        (Method::Put, _) => serde_json::from_slice::<super::price_signals::RuleSpec>(body)
+            .map_err(|_| query::api_err(400, "invalid_price_rule", json!({})))
+            .and_then(|spec| prices.upsert(lease, spec, now)),
+        (Method::Delete, _) => prices.release(lease, now),
+        _ => return (405, json!({"error":"method_not_allowed"})),
+    };
+    api_response(result)
+}
+fn api_response(result: Result<Value>) -> (u16, Value) {
+    match result {
+        Ok(v) => (200, v),
+        Err(e) => match e.downcast_ref::<ApiError>() {
+            Some(a) => (a.status, json!({"error":a.code,"detail":a.detail})),
+            None => (500, json!({"error":"internal"})),
+        },
+    }
+}
+
 fn readiness(cfg: &HttpConfig, draining: bool) -> (u16, Value) {
     let stream = cfg.stream.lock().unwrap();
     let rx = std::fs::read_to_string(cfg.thp2_path.join("live/last_rx"))
@@ -241,7 +329,7 @@ pub fn serve(
             (server.clone(), cfg.clone(), stop.clone(), draining.clone());
         hs.push(thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                let req = match server.recv_timeout(Duration::from_millis(500)) {
+                let mut req = match server.recv_timeout(Duration::from_millis(500)) {
                     Ok(Some(r)) => r,
                     Ok(None) => continue,
                     Err(_) => break,
@@ -265,6 +353,17 @@ pub fn serve(
                         continue;
                     }
                 }
+                if path.starts_with("/internal/v1/price-signals/leases/") {
+                    if req.headers().iter().any(|h| h.field.equiv("X-Functions-Query")) {
+                        respond(req,403,&json!({"error":"read_only_contract"})); continue;
+                    }
+                    let mut body=Vec::new();
+                    if req.as_reader().take(131073).read_to_end(&mut body).is_err() {
+                        respond(req,400,&json!({"error":"invalid_body"})); continue;
+                    }
+                    let (status,body)=price_control(&cfg,req.method(),path,&body,now_ms());
+                    respond(req,status,&body); continue;
+                }
                 if *req.method() != Method::Get {
                     respond(req, 405, &json!({"error": "method_not_allowed"}));
                     continue;
@@ -273,7 +372,7 @@ pub fn serve(
                     respond(req, 200, &json!({"status":"alive"}));
                     continue;
                 }
-                let mut store = if path == "/internal/v1/events" || path.starts_with("/health/") {
+                let mut store = if path == "/internal/v1/events" || path == "/internal/v1/price-signals/events" || path.starts_with("/health/") {
                     Store::open(&cfg.thp2_path)
                 } else {
                     Store::snapshot(&cfg.thp2_path)

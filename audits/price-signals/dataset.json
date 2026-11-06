@@ -1,0 +1,266 @@
+{
+  "since_ms": 1793491200000,
+  "until_ms": 1793664000000,
+  "rows": 36774145,
+  "operations": 37130326,
+  "records": 34213480,
+  "unsupported_quote": 2914467,
+  "unknown_pool": 0,
+  "invalid_amount": 2379,
+  "skipped_normalization": 5203,
+  "outside_window": 0,
+  "compressed_read": 1849443384,
+  "blocks_read": 35165,
+  "spool_bytes": 1915954880,
+  "elapsed_seconds": 777.586355423,
+  "series_count": 93599,
+  "hours": [
+    {
+      "name": "2026-10-31-23",
+      "rows": 893870,
+      "compressed_bytes": 44215248
+    },
+    {
+      "name": "2026-11-01-00",
+      "rows": 806504,
+      "compressed_bytes": 40133837
+    },
+    {
+      "name": "2026-11-01-01",
+      "rows": 771808,
+      "compressed_bytes": 38930925
+    },
+    {
+      "name": "2026-11-01-02",
+      "rows": 689107,
+      "compressed_bytes": 34780374
+    },
+    {
+      "name": "2026-11-01-03",
+      "rows": 693145,
+      "compressed_bytes": 33563590
+    },
+    {
+      "name": "2026-11-01-04",
+      "rows": 598668,
+      "compressed_bytes": 29848269
+    },
+    {
+      "name": "2026-11-01-05",
+      "rows": 647152,
+      "compressed_bytes": 31261732
+    },
+    {
+      "name": "2026-11-01-06",
+      "rows": 596158,
+      "compressed_bytes": 29398616
+    },
+    {
+      "name": "2026-11-01-07",
+      "rows": 554192,
+      "compressed_bytes": 27270560
+    },
+    {
+      "name": "2026-11-01-08",
+      "rows": 579142,
+      "compressed_bytes": 28171686
+    },
+    {
+      "name": "2026-11-01-09",
+      "rows": 602822,
+      "compressed_bytes": 29083126
+    },
+    {
+      "name": "2026-11-01-10",
+      "rows": 610631,
+      "compressed_bytes": 29495514
+    },
+    {
+      "name": "2026-11-01-11",
+      "rows": 681297,
+      "compressed_bytes": 33394103
+    },
+    {
+      "name": "2026-11-01-12",
+      "rows": 739916,
+      "compressed_bytes": 36287615
+    },
+    {
+      "name": "2026-11-01-13",
+      "rows": 724419,
+      "compressed_bytes": 36700490
+    },
+    {
+      "name": "2026-11-01-14",
+      "rows": 826884,
+      "compressed_bytes": 40932850
+    },
+    {
+      "name": "2026-11-01-15",
+      "rows": 804737,
+      "compressed_bytes": 40772094
+    },
+    {
+      "name": "2026-11-01-16",
+      "rows": 827791,
+      "compressed_bytes": 41962851
+    },
+    {
+      "name": "2026-11-01-17",
+      "rows": 882140,
+      "compressed_bytes": 45096954
+    },
+    {
+      "name": "2026-11-01-18",
+      "rows": 839319,
+      "compressed_bytes": 44161599
+    },
+    {
+      "name": "2026-11-01-19",
+      "rows": 838956,
+      "compressed_bytes": 43847015
+    },
+    {
+      "name": "2026-11-01-20",
+      "rows": 925863,
+      "compressed_bytes": 47028455
+    },
+    {
+      "name": "2026-11-01-21",
+      "rows": 931895,
+      "compressed_bytes": 47413379
+    },
+    {
+      "name": "2026-11-01-22",
+      "rows": 798701,
+      "compressed_bytes": 40637331
+    },
+    {
+      "name": "2026-11-01-23",
+      "rows": 741412,
+      "compressed_bytes": 37921941
+    },
+    {
+      "name": "2026-11-02-00",
+      "rows": 771008,
+      "compressed_bytes": 38880271
+    },
+    {
+      "name": "2026-11-02-01",
+      "rows": 731284,
+      "compressed_bytes": 36641306
+    },
+    {
+      "name": "2026-11-02-02",
+      "rows": 739025,
+      "compressed_bytes": 36352807
+    },
+    {
+      "name": "2026-11-02-03",
+      "rows": 703861,
+      "compressed_bytes": 35325795
+    },
+    {
+      "name": "2026-11-02-04",
+      "rows": 703474,
+      "compressed_bytes": 34484954
+    },
+    {
+      "name": "2026-11-02-05",
+      "rows": 683232,
+      "compressed_bytes": 33669900
+    },
+    {
+      "name": "2026-11-02-06",
+      "rows": 658955,
+      "compressed_bytes": 32231472
+    },
+    {
+      "name": "2026-11-02-07",
+      "rows": 593304,
+      "compressed_bytes": 30024642
+    },
+    {
+      "name": "2026-11-02-08",
+      "rows": 578448,
+      "compressed_bytes": 28753617
+    },
+    {
+      "name": "2026-11-02-09",
+      "rows": 645014,
+      "compressed_bytes": 31768354
+    },
+    {
+      "name": "2026-11-02-10",
+      "rows": 696991,
+      "compressed_bytes": 33869709
+    },
+    {
+      "name": "2026-11-02-11",
+      "rows": 689740,
+      "compressed_bytes": 33898116
+    },
+    {
+      "name": "2026-11-02-12",
+      "rows": 693768,
+      "compressed_bytes": 34174264
+    },
+    {
+      "name": "2026-11-02-13",
+      "rows": 805377,
+      "compressed_bytes": 39465082
+    },
+    {
+      "name": "2026-11-02-14",
+      "rows": 842767,
+      "compressed_bytes": 41850469
+    },
+    {
+      "name": "2026-11-02-15",
+      "rows": 993222,
+      "compressed_bytes": 49928187
+    },
+    {
+      "name": "2026-11-02-16",
+      "rows": 947364,
+      "compressed_bytes": 48027110
+    },
+    {
+      "name": "2026-11-02-17",
+      "rows": 960896,
+      "compressed_bytes": 49186903
+    },
+    {
+      "name": "2026-11-02-18",
+      "rows": 898637,
+      "compressed_bytes": 45936154
+    },
+    {
+      "name": "2026-11-02-19",
+      "rows": 908493,
+      "compressed_bytes": 47402166
+    },
+    {
+      "name": "2026-11-02-20",
+      "rows": 829509,
+      "compressed_bytes": 43573114
+    },
+    {
+      "name": "2026-11-02-21",
+      "rows": 781391,
+      "compressed_bytes": 41158192
+    },
+    {
+      "name": "2026-11-02-22",
+      "rows": 695473,
+      "compressed_bytes": 36882791
+    },
+    {
+      "name": "2026-11-02-23",
+      "rows": 616383,
+      "compressed_bytes": 33647855
+    }
+  ],
+  "target_rows_excluding_context": 35880275,
+  "scope": "Pump.fun/PumpSwap, SOL, positive normalized amounts, minimum 0.001 SOL"
+}

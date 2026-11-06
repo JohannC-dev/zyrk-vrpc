@@ -1,0 +1,11 @@
+{
+  "chunks": 194905,
+  "compressed_payload_bytes": 41689591,
+  "every_chunk_roundtrip_checked": true,
+  "index_bytes": 82300928,
+  "integrity": "ok",
+  "intervals": 3688307,
+  "raw_bytes": 210233499,
+  "seconds": 6.663660616,
+  "stage": "pack_intervals"
+}

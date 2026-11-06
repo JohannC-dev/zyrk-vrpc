@@ -1,0 +1,17 @@
+{
+  "index_bytes": 298315776,
+  "integrity": "ok",
+  "max_partition_allocation_bytes": 30531312,
+  "minimum": 1000000,
+  "seconds": 42.270948443,
+  "source_guard_after_hours": 1,
+  "stage": "temporal_index",
+  "statistics": {
+    "dominated": 56412062,
+    "equal_end_replacements": 156807,
+    "intervals": 3688307,
+    "operations": 25998188,
+    "resets": 0
+  },
+  "target_ops_in_next_hour": 0
+}

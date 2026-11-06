@@ -1,0 +1,11 @@
+[package]
+name = "psv"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+token-history = { path = "/home/johann/.t3/worktrees/token-history/t3-b8304419" }
+anyhow = "1"
+rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+[profile.release]
+debug = false

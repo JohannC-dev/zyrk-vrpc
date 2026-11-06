@@ -1,0 +1,49 @@
+{
+  "measurement_version": 2,
+  "command": [
+    "target/release/examples/price_signal_audit",
+    "temporal-query",
+    "data/price-signals-temporal/work",
+    "temporal",
+    "11",
+    "15000",
+    "both"
+  ],
+  "host": "nathan-linux",
+  "wall_seconds": 0.05674720899696695,
+  "user_seconds": 0.044702,
+  "system_seconds": 0.008761999999999999,
+  "peak_rss_bytes": 22310912,
+  "major_faults": 0,
+  "block_inputs": 704,
+  "block_outputs": 112,
+  "address_space_cap_bytes": 805306368,
+  "exit_code": 0,
+  "cores": 12,
+  "load_before": [
+    0.88330078125,
+    0.5380859375,
+    0.609375
+  ],
+  "load_after": [
+    0.88330078125,
+    0.5380859375,
+    0.609375
+  ],
+  "samples": [
+    {
+      "seconds": 0.0016026019948185422,
+      "io": {
+        "rchar": 5788,
+        "wchar": 0,
+        "syscr": 9,
+        "syscw": 0,
+        "read_bytes": 0,
+        "write_bytes": 0,
+        "cancelled_write_bytes": 0
+      },
+      "cpu_ticks": 0,
+      "rss_bytes": 2920448
+    }
+  ]
+}

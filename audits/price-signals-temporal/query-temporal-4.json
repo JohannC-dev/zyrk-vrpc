@@ -1,0 +1,20 @@
+{
+  "duration_ms": 15000,
+  "factor": 11,
+  "failures": 0,
+  "guard_after_hours": "1",
+  "index_read": {
+    "representation": "rows"
+  },
+  "intervals_read": 61351,
+  "matches": 150,
+  "mode": "both",
+  "seconds": 0.05231628,
+  "since_ms": 1793491200000,
+  "source_blocks_read": 0,
+  "source_bytes_read": 0,
+  "source_coverage_certified": false,
+  "stage": "temporal_query",
+  "until_ms": 1793664000000,
+  "matched_series_sha256": "8f6aa325db03d080eba126b36388c6d19014d94dd15cb9df91ae19b2b36e20a9"
+}

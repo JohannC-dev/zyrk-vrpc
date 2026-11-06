@@ -86,6 +86,8 @@ pub struct Stream {
     pub heartbeat: i64,
     pub error: Option<String>,
     pub losses: u64,
+    pub prices: super::price_signals::service::PriceService,
+    last_source_gap: i64,
 }
 impl Default for Stream {
     fn default() -> Self {
@@ -104,6 +106,8 @@ impl Stream {
             heartbeat: 0,
             error: None,
             losses: 0,
+            prices: super::price_signals::service::PriceService::new(now),
+            last_source_gap: now,
         }
     }
     pub fn initialize(&mut self, dir: &Path) -> Result<()> {
@@ -119,11 +123,15 @@ impl Stream {
         self.heartbeat = query::now_ms();
         Ok(())
     }
-    fn invalidate(&mut self) {
+    fn invalidate_totals(&mut self) {
         for total in self.totals.values_mut() {
             total.complete = false;
         }
         self.losses += 1;
+    }
+    fn invalidate(&mut self) {
+        self.invalidate_totals();
+        self.prices.invalidate(query::now_ms(), "source_gap");
     }
     pub fn publish_row(&mut self, row: &Value, hour: i64, now: i64, max_lag: i64) -> Result<()> {
         let Some(line) = row["_liveLine"].as_u64() else {
@@ -133,7 +141,8 @@ impl Stream {
             return Ok(());
         };
         let Some(ts) = row["timestamp"].as_i64() else {
-            self.invalidate();
+            self.invalidate_totals();
+            self.prices.invalidate_row(row, now);
             return Ok(());
         };
         // Rows already on disk at startup, including catch-up/repair, never fire live signals.
@@ -157,7 +166,8 @@ impl Stream {
         let mut ops = Vec::new();
         let outcome = ops::row_ops(row, &mut ops);
         if outcome.skipped_ops > 0 {
-            self.invalidate();
+            self.invalidate_totals();
+            self.prices.invalidate_row(row, now);
         }
         for op in ops {
             let mut item = query::operation(&op, hour, line, "live");
@@ -177,6 +187,7 @@ impl Stream {
                 .head
                 .checked_add(1)
                 .context("publication sequence overflow")?;
+            self.prices.observe(&op, self.head, now, max_lag);
             item["publishSeq"] = self.head.into();
             item["cumulativeQuoteRawAfter"] = cumulative
                 .map(|v| Value::String(v.0.to_string()))
@@ -271,6 +282,10 @@ impl Stream {
                     |r| r.get(0),
                 )?;
                 if let Some(to) = to {
+                    if to > self.last_source_gap {
+                        self.last_source_gap = to;
+                        self.prices.invalidate(query::now_ms(), "source_gap");
+                    }
                     for total in self.totals.values_mut() {
                         if total.created < to {
                             total.complete = false;

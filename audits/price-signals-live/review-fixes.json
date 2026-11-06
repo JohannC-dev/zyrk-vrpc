@@ -1,0 +1,41 @@
+{
+  "status": "review fixes verified locally; not deployed",
+  "validation": {
+    "rust_library_tests": 26,
+    "rust_price_http_tests": 3,
+    "rust_query_tests": 10,
+    "rust_runtime_tests": 6,
+    "phoenix_tests": 65,
+    "failures": 0
+  },
+  "functional_replay": {
+    "result": "replay-after-review.json",
+    "comparison": "summary.json replay from before review fixes",
+    "equal_counters": [
+      "rows",
+      "normalizedOperations",
+      "skippedNormalization",
+      "deliveredSampleSignals",
+      "sampledDeliveryGaps",
+      "signalsByDurationMs",
+      "sampledResetReasons"
+    ],
+    "all_equal": true
+  },
+  "checks": [
+    "volume publication while Rust price worker is blocked",
+    "explicit coverage reset on price input queue overflow",
+    "indexed coverage counts match exhaustive scans at 20000 mints",
+    "HTTP batches are bounded, authenticated and forbidden for hosted read-only queries",
+    "blocked renewal does not stall Phoenix volume notifications or unsubscribe",
+    "recovery gap precedes availability; post-binding event delivered",
+    "bounded concurrent batches and whole-round cancellation",
+    "owner cleanup failure does not stop remaining subscriptions",
+    "Rust and Phoenix manager restart recovery"
+  ],
+  "limits": [
+    "no deployment or VPS access",
+    "no new live latency or throughput benchmark",
+    "replay compares aggregate counters; it does not verify every emitted proof independently"
+  ]
+}

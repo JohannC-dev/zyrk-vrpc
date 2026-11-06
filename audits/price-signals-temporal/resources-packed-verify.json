@@ -1,0 +1,61 @@
+{
+  "measurement_version": 2,
+  "command": [
+    "target/release/examples/price_signal_audit",
+    "temporal-verify",
+    "data/price-signals-temporal/work",
+    "packed",
+    "data/price-signals-temporal/packed-first-query.stdout.log"
+  ],
+  "host": "nathan-linux",
+  "wall_seconds": 1.657271165997372,
+  "user_seconds": 1.582623,
+  "system_seconds": 0.030022,
+  "peak_rss_bytes": 43503616,
+  "major_faults": 0,
+  "block_inputs": 14680,
+  "block_outputs": 8,
+  "address_space_cap_bytes": 805306368,
+  "exit_code": 0,
+  "cores": 12,
+  "load_before": [
+    0.50732421875,
+    0.44482421875,
+    0.58740234375
+  ],
+  "load_after": [
+    0.50732421875,
+    0.44482421875,
+    0.58740234375
+  ],
+  "samples": [
+    {
+      "seconds": 0.0018007839971687645,
+      "io": {
+        "rchar": 4764,
+        "wchar": 0,
+        "syscr": 8,
+        "syscw": 0,
+        "read_bytes": 0,
+        "write_bytes": 0,
+        "cancelled_write_bytes": 0
+      },
+      "cpu_ticks": 0,
+      "rss_bytes": 1757184
+    },
+    {
+      "seconds": 1.002103838000039,
+      "io": {
+        "rchar": 5267357,
+        "wchar": 0,
+        "syscr": 12148,
+        "syscw": 0,
+        "read_bytes": 4481024,
+        "write_bytes": 0,
+        "cancelled_write_bytes": 0
+      },
+      "cpu_ticks": 97,
+      "rss_bytes": 42303488
+    }
+  ]
+}

@@ -1,0 +1,29 @@
+{
+  "query": {
+    "rise_factor": 11,
+    "fall_divisor": 11,
+    "joint_window_ms": 15000
+  },
+  "reviewer": "Claude Opus 5.5 low",
+  "independent_matches": 150,
+  "prototype_matches": 150,
+  "intersection": 150,
+  "extra": 0,
+  "missing": 0,
+  "exact_fraction_witness_checks": 5,
+  "witness_spans_ms": [
+    12604,
+    9432,
+    11762,
+    13723,
+    12007
+  ],
+  "scope": "Normalized admitted SOL operations in the local source files examined; same normalizer as prototype. No claim of complete timestamp-window or chain coverage.",
+  "sha256": {
+    "opus-verification/main.rs": "1619d44247b0978b7bde92c9d1586b3fb4e25a4e7622b02ca474c5ce3ea619fc",
+    "opus-verification/Cargo.toml": "85c0483abbd4d0e99296efd4468663d121ca467848c13e6084e3e4da3ee19c86",
+    "opus-verification/Cargo.lock": "1628250f016e25fbea2c74ee855108dbd8a165bdb39e1eb9f70a0113efaab8bc",
+    "opus-verification/out.tsv": "bd2ce520bf02416f955eeb81964601c63b7f61013ae7191d206783aa6da9cd72",
+    "opus-verification/err.log": "325a2b61778e89f2c6dac546aa47089ccfffe25a7491af9cf9945246ef36dda4"
+  }
+}

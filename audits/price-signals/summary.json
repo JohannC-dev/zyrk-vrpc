@@ -1,0 +1,142 @@
+{
+  "dataset": {
+    "since_ms": 1793491200000,
+    "until_ms": 1793664000000,
+    "rows": 36774145,
+    "operations": 37130326,
+    "records": 34213480,
+    "unsupported_quote": 2914467,
+    "unknown_pool": 0,
+    "invalid_amount": 2379,
+    "skipped_normalization": 5203,
+    "outside_window": 0,
+    "compressed_read": 1849443384,
+    "blocks_read": 35165,
+    "spool_bytes": 1915954880,
+    "elapsed_seconds": 777.586355423,
+    "series_count": 93599,
+    "target_rows_excluding_context": 35880275,
+    "scope": "Pump.fun/PumpSwap, SOL, positive normalized amounts, minimum 0.001 SOL"
+  },
+  "index": {
+    "across_midnight_qualifications": 373966,
+    "admitted_including_context": 26627323,
+    "filtered_small": 7586157,
+    "index_bytes": 45129728,
+    "integrity": "ok",
+    "max_candidates_one_series": 8734,
+    "max_partition_allocation_bytes": 30531312,
+    "min_quote_raw": 1000000,
+    "minima": 275694,
+    "oracle_pairs": 6313351,
+    "oracle_series_or_prefixes": 737,
+    "seconds": 25.480150496,
+    "series_days": 102098,
+    "stage": "index",
+    "time_resets": 0
+  },
+  "extract": {
+    "command": [
+      "target/release/examples/price_signal_audit",
+      "extract",
+      "data/price-signals/source",
+      "data/price-signals/work",
+      "2026-11-01-00",
+      "2026-11-03-00"
+    ],
+    "host": "nathan-linux",
+    "wall_seconds": 784.2423792629997,
+    "user_seconds": 761.88003,
+    "system_seconds": 15.562063,
+    "peak_rss_bytes": 251936768,
+    "major_faults": 1,
+    "block_inputs": 3886488,
+    "block_outputs": 3840584,
+    "address_space_cap_bytes": 805306368,
+    "exit_code": 0,
+    "cores": 12,
+    "load_before": [
+      1.1318359375,
+      1.07080078125,
+      0.64501953125
+    ],
+    "load_after": [
+      1.18408203125,
+      1.30078125,
+      1.06494140625
+    ]
+  },
+  "index_resources": {
+    "command": [
+      "target/release/examples/price_signal_audit",
+      "index",
+      "data/price-signals/work",
+      "1000000",
+      "filtered-tuned"
+    ],
+    "host": "nathan-linux",
+    "wall_seconds": 26.00928847999603,
+    "user_seconds": 22.597602,
+    "system_seconds": 0.733528,
+    "peak_rss_bytes": 101978112,
+    "major_faults": 1,
+    "block_inputs": 3733792,
+    "block_outputs": 88600,
+    "address_space_cap_bytes": 805306368,
+    "exit_code": 0,
+    "cores": 12,
+    "load_before": [
+      0.5751953125,
+      0.84033203125,
+      0.93505859375
+    ],
+    "load_after": [
+      0.794921875,
+      0.87109375,
+      0.94287109375
+    ]
+  },
+  "query": {
+    "runs": 5,
+    "factor": 11,
+    "duration_seconds": 15,
+    "mode": "both",
+    "candidates": 826,
+    "matches": 150,
+    "median_seconds": 39.730578612,
+    "range_seconds": [
+      38.733083289,
+      39.914245637
+    ],
+    "median_source_load_seconds": 39.59614080699999,
+    "median_matching_seconds": 0.057757886000000015,
+    "median_prefilter_seconds": 0.002784196,
+    "median_catalog_seconds": 0.076051287,
+    "source_bytes_read": 119822593,
+    "source_blocks_read": 2715,
+    "decoded_rows": 2525564,
+    "selected_operations": 1944921,
+    "peak_rss_bytes": 167567360,
+    "median_cpu_seconds": 39.581835,
+    "identical_results": true,
+    "failures": 0
+  },
+  "source_verification": {
+    "checked": 1003,
+    "failures": 0,
+    "sample_crossing_midnight": 11,
+    "source_blocks_read": 1028,
+    "source_bytes_read": 47037879
+  },
+  "sha256": {
+    "examples/price_signal_audit.rs": "3cc149b9354a4bfb76e7e2459d50292a13d3bb1dee61d26bddf52926f8d06eac",
+    "scripts/measure-price-signals.py": "f96991450a0e57318fbb7489e83fb9b22e413761ce844cca70a618169273c5b4",
+    "target/release/examples/price_signal_audit": "c5fdbc4d47e302708ce756d849b7b506bee95f60f2f6ba0ae4e56161c42b058d"
+  },
+  "limitations": [
+    "Construction and extraction: one measured run each; warm/cold filesystem cache uncontrolled.",
+    "Source normalization skips mean no chain-wide exhaustiveness guarantee.",
+    "Only SOL and integer factors 2..11; minimum 0.001 SOL is experimental.",
+    "No three-month run or production load test; batch exceeds budget by failing explicitly."
+  ]
+}

@@ -1,0 +1,217 @@
+{
+  "reference": "audits/price-signals/query-1.json",
+  "matches": 150,
+  "failures": 0,
+  "cache_policy": "OS cache not purged; repeated local reads",
+  "versions": {
+    "daily": {
+      "runs": 5,
+      "wall_seconds": [
+        41.32724863299518,
+        39.813918606996594,
+        40.855890469996666,
+        40.74275210400083,
+        39.495539727002324
+      ],
+      "median_seconds": 40.74275210400083,
+      "range_seconds": [
+        39.495539727002324,
+        41.32724863299518
+      ],
+      "peak_rss_bytes": 168173568,
+      "index_bytes": 45129728,
+      "median_cpu_seconds": 40.5757
+    },
+    "temporal": {
+      "runs": 5,
+      "wall_seconds": [
+        0.05674720899696695,
+        0.05974936400161823,
+        0.05516898300265893,
+        0.05763573599688243,
+        0.06118570600665407
+      ],
+      "median_seconds": 0.05763573599688243,
+      "range_seconds": [
+        0.05516898300265893,
+        0.06118570600665407
+      ],
+      "peak_rss_bytes": 22593536,
+      "index_bytes": 298315776,
+      "median_cpu_seconds": 0.056931999999999996
+    },
+    "packed": {
+      "runs": 5,
+      "wall_seconds": [
+        0.035258001000329386,
+        0.030052679998334497,
+        0.03028733000246575,
+        0.03023119499994209,
+        0.02907189400139032
+      ],
+      "median_seconds": 0.03023119499994209,
+      "range_seconds": [
+        0.02907189400139032,
+        0.035258001000329386
+      ],
+      "peak_rss_bytes": 10612736,
+      "index_bytes": 82300928,
+      "median_cpu_seconds": 0.029588999999999997
+    }
+  },
+  "stages": {
+    "extract": {
+      "measurement_version": 2,
+      "host": "nathan-linux",
+      "wall_seconds": 807.9022763450048,
+      "user_seconds": 782.414262,
+      "system_seconds": 15.436856,
+      "peak_rss_bytes": 252051456,
+      "major_faults": 1,
+      "block_inputs": 3991872,
+      "block_outputs": 3836632,
+      "address_space_cap_bytes": 805306368,
+      "exit_code": 0,
+      "cores": 12,
+      "load_before": [
+        0.154296875,
+        0.234375,
+        0.35888671875
+      ],
+      "load_after": [
+        1.23388671875,
+        1.18505859375,
+        0.91552734375
+      ]
+    },
+    "daily-build": {
+      "measurement_version": 2,
+      "host": "nathan-linux",
+      "wall_seconds": 30.378050618004636,
+      "user_seconds": 23.965791,
+      "system_seconds": 0.5749179999999999,
+      "peak_rss_bytes": 101834752,
+      "major_faults": 0,
+      "block_inputs": 3734352,
+      "block_outputs": 88584,
+      "address_space_cap_bytes": 805306368,
+      "exit_code": 0,
+      "cores": 12,
+      "load_before": [
+        0.33349609375,
+        0.875,
+        0.82861328125
+      ],
+      "load_after": [
+        0.6650390625,
+        0.9052734375,
+        0.83984375
+      ]
+    },
+    "temporal-build": {
+      "measurement_version": 2,
+      "host": "nathan-linux",
+      "wall_seconds": 42.280645646002085,
+      "user_seconds": 29.476131,
+      "system_seconds": 2.192916,
+      "peak_rss_bytes": 97353728,
+      "major_faults": 0,
+      "block_inputs": 3499256,
+      "block_outputs": 1467496,
+      "address_space_cap_bytes": 805306368,
+      "exit_code": 0,
+      "cores": 12,
+      "load_before": [
+        0.6650390625,
+        0.9052734375,
+        0.83984375
+      ],
+      "load_after": [
+        1.017578125,
+        0.96728515625,
+        0.86474609375
+      ]
+    },
+    "packed-build": {
+      "measurement_version": 2,
+      "host": "nathan-linux",
+      "wall_seconds": 6.670415409003908,
+      "user_seconds": 4.054863,
+      "system_seconds": 0.29303999999999997,
+      "peak_rss_bytes": 42422272,
+      "major_faults": 0,
+      "block_inputs": 119384,
+      "block_outputs": 161024,
+      "address_space_cap_bytes": 805306368,
+      "exit_code": 0,
+      "cores": 12,
+      "load_before": [
+        0.3623046875,
+        0.49462890625,
+        0.6767578125
+      ],
+      "load_after": [
+        0.41357421875,
+        0.50341796875,
+        0.6787109375
+      ]
+    },
+    "packed-verify": {
+      "measurement_version": 2,
+      "host": "nathan-linux",
+      "wall_seconds": 1.657271165997372,
+      "user_seconds": 1.582623,
+      "system_seconds": 0.030022,
+      "peak_rss_bytes": 43503616,
+      "major_faults": 0,
+      "block_inputs": 14680,
+      "block_outputs": 8,
+      "address_space_cap_bytes": 805306368,
+      "exit_code": 0,
+      "cores": 12,
+      "load_before": [
+        0.50732421875,
+        0.44482421875,
+        0.58740234375
+      ],
+      "load_after": [
+        0.50732421875,
+        0.44482421875,
+        0.58740234375
+      ]
+    }
+  },
+  "source": {
+    "source": "/home/johann/.t3/worktrees/token-history/t3-b8304419/data/price-signals-temporal/source",
+    "since_ms": 1793491200000,
+    "until_ms": 1793664000000,
+    "rows": 37493746,
+    "operations": 37857882,
+    "records": 34213480,
+    "unsupported_quote": 2977735,
+    "unknown_pool": 0,
+    "invalid_amount": 2390,
+    "skipped_normalization": 5313,
+    "outside_window": 664277,
+    "compressed_read": 1886846816,
+    "blocks_read": 35934,
+    "spool_bytes": 1915954880,
+    "elapsed_seconds": 802.098355662,
+    "guard_after_hours": 1,
+    "target_ops_in_previous_hour": 0,
+    "target_ops_in_next_hour": 0,
+    "admitted_storage_hour_mismatches": 38,
+    "series_count": 93599,
+    "series_definitions_identical_to_opus_dataset": true,
+    "original_source_revisions_identical": true,
+    "original_spooled_record_count_identical": true
+  },
+  "tests": {
+    "rust_release_passed": 6,
+    "parameter_cases": 45,
+    "negative_controls_passed": 3,
+    "source_legs_verified": 300,
+    "source_series_verified": 150
+  },
+  "scope": "Local two-day prototype; no production integration or three-month run; packed compactor not reviewed by Opus"
+}

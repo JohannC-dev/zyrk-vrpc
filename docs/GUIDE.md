@@ -52,6 +52,7 @@ Protocole Phoenix Channels v2 : chaque message est un tableau JSON
 | --- | --- | --- |
 | `trades:<mint>` | — | `trade` (une opération, format [API.md](API.md#opération)) |
 | `signals` | `subscribe {"scope":"token","mint":"…","threshold":"100"}` ou `{"scope":"global","threshold":"500"}` ; `unsubscribe {"id":"…"}` | réponse `{id, state}` (`fired`, `waiting`, `pending_incomplete`), puis `signal {subscription, mint, thresholdRaw, cumulativeRaw, basis}` |
+| `signals` prix | `subscribe {"metric":"price_variation","scope":"global","mode":"both","factor":11,"durationMs":15000}` | `status` de préparation puis `signal` avec les points témoins ; [contrat détaillé](PRICE_SIGNALS_LIVE.md) |
 | `functions` | — (option de join `{"after_seq": N}`) | `execution`, `gap {resumeAfter, headSeq}` (voir §2) |
 | tous | — | `status` (`{upstream: available\|unavailable}`) |
 
