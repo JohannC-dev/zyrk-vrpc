@@ -163,7 +163,8 @@ jobs:
   # attend la fin du déploiement Coolify et arrête la suite en cas d'échec.
   deploy:
     needs: [changes, images]
-    if: github.event_name == 'push' && vars.DEPLOY_ENABLED == 'true' && needs.images.result == 'success'
+    # Unchanged services skip their tests; do not inherit the implicit success() gate.
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true' && needs.changes.result == 'success' && needs.images.result == 'success' }}
     runs-on: [self-hosted, linux, x64]
     environment: production
     concurrency: { group: production-deploy, cancel-in-progress: false }
