@@ -5,18 +5,13 @@ Ce package contient les contrats publics, le client HTTP, le client WebSocket
 et le compilateur de programmes. Le moteur, le stockage, les workers et le
 sandbox restent sur le serveur.
 
-Le package reste marqué `private` pendant sa préparation. Il n'est pas publié.
-Depuis le dépôt :
+Installation (projet `"type": "module"`) :
 
 ```sh
-cd functions-runtime
-npm ci --ignore-scripts
-npm run build
-npm pack --workspace sdk
+npm i @johannc-dev/zyrk
 ```
 
-Installer l'archive dans un projet qui déclare `"type": "module"`, puis créer
-`hello.ts` :
+Créer `hello.ts` :
 
 ```ts
 import { defineProgram } from "@johannc-dev/zyrk";
@@ -55,3 +50,15 @@ aux API Node.js, au système de fichiers ou au réseau directement.
 
 Les imports `@johannc-dev/zyrk/client` et `@johannc-dev/zyrk/stream` exposent
 respectivement `FunctionsClient` et `subscribeFunctions`.
+
+## Publication (mainteneur)
+
+```sh
+cd functions-runtime
+npm ci --ignore-scripts
+npm version patch --workspace sdk    # ou minor / major
+npm publish --workspace sdk          # prepack reconstruit dist/
+```
+
+`publishConfig.access` vaut `public`. Le runtime serveur (`functions-runtime/package.json`)
+reste `private` et refuse `npm pack`.

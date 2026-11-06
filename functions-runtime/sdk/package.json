@@ -1,8 +1,17 @@
 {
   "name": "@johannc-dev/zyrk",
   "version": "0.1.1",
-  "private": true,
   "description": "Client SDK and CLI for Zyrk hosted functions",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JohannC-dev/zyrk-vrpc.git",
+    "directory": "functions-runtime/sdk"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": false
+  },
   "type": "module",
   "types": "./dist/sdk.d.ts",
   "files": [
