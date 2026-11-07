@@ -362,6 +362,53 @@ fn volume_search_skips_tokens_that_only_traded_in_other_hours_of_the_day() -> Re
 }
 
 #[test]
+fn volume_search_never_decodes_curves_of_tokens_inactive_around_the_window() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    // A token whose only rows are in the fixture hour but whose curves blob is corrupt: any
+    // decode fails, so the query only succeeds if the hour pre-filter skips it.
+    let mut blocks = Vec::new();
+    for x in [(HOUR % 24) as u128, 0, 0, 1] {
+        token_history::packed2::uint(&mut blocks, x);
+    }
+    rusqlite::Connection::open(dir.path().join("index.sqlite"))?.execute(
+        "INSERT INTO token_days VALUES(?1,?2,?3,?4)",
+        rusqlite::params![999u32, HOUR / 24, blocks, vec![0xffu8; 16]],
+    )?;
+    let s = Store::snapshot(dir.path())?;
+    let window = |from: i64| {
+        parse_query(&format!(
+            "since={}&until={}&allow_partial=true",
+            from / 1000,
+            (from + 3_600_000) / 1000
+        ))
+    };
+    let later = query::volume_search(&s, &window(START + 2 * 3_600_000))?;
+    assert_eq!(later["items"], json!([]));
+    assert!(query::volume_search(&s, &window(START)).is_err());
+    Ok(())
+}
+
+#[test]
+fn volume_search_finds_a_handoff_trade_stored_in_the_next_hour() -> Result<()> {
+    // Traded at 07:59:30 but stored in the 08:00 hour file, as the live handoff does.
+    let mut early = row(1, true);
+    early["timestamp"] = json!(START - 30_000);
+    let dir = fixture(&[early])?;
+    let s = Store::snapshot(dir.path())?;
+    let r = query::volume_search(
+        &s,
+        &parse_query(&format!(
+            "since={}&until={}&allow_partial=true",
+            (START - 3_600_000) / 1000,
+            START / 1000
+        )),
+    )?;
+    assert_eq!(r["items"][0]["mint"], MINT);
+    assert_eq!(r["items"][0]["buys"], 1);
+    Ok(())
+}
+
+#[test]
 fn volume_cursor_preserves_mint_ties_and_usd_is_explicitly_unavailable() -> Result<()> {
     let mut other = row(2, true);
     other["mint"] = bs58::encode([9u8; 32]).into_string().into();

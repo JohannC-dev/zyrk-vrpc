@@ -144,21 +144,22 @@ Les lectures des fonctions suivent les mêmes règles que l'API HTTP : Rust arr�
 une requête après 5 secondes ou 4 096 blocs décodés, et répond `429`. Le runtime
 la remonte comme `history_work_limit`. Cette erreur concerne une seule lecture
 et n'arrête pas l'exécution : dans le code invité, l'appel SDK (`ctx.data.query`,
-l'itérateur `ctx.data.pages`, etc.) rejette avec une `Error` dont `message` vaut
-`"history_work_limit"`. La fonction peut l'attraper pour réduire sa fenêtre ou
+l'itérateur `ctx.data.pages`, etc.) rejette avec une `Error` dont `code` vaut
+`"history_work_limit"` et dont `message` explique quoi faire. Toutes les erreurs
+SDK portent ce `code` ; c'est lui qu'il faut tester, pas `message`. La fonction peut l'attraper pour réduire sa fenêtre ou
 sauter ce wallet/token :
 
 ```js
 try {
   for await (const page of ctx.data.pages(query)) { /* ... */ }
 } catch (e) {
-  if (e.message !== "history_work_limit") throw e;
+  if (e.code !== "history_work_limit") throw e;
   // réessayer avec une fenêtre plus courte, ou passer au suivant
 }
 ```
 
-Non attrapée, elle fait échouer l'exécution comme toute autre erreur du
-programme. Les budgets cumulés (lectures, appels RPC, CPU, mémoire, budget du
+Non attrapée, elle fait échouer l'exécution avec `kind: "limit"` et
+`code: "history_work_limit"`. Les budgets cumulés (lectures, appels RPC, CPU, mémoire, budget du
 workflow…) restent terminaux et ne sont pas rattrapables.
 
 L'exemple wallet traite une page par reprise et ne conserve que le curseur et

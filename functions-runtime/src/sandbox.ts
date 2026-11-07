@@ -119,13 +119,12 @@ export const sandbox = <E>(
               );
               if (error instanceof ExecutionFailure && error.kind !== "program")
                 return fail(error);
-              reply(id, {
-                ok: false,
-                error:
-                  error instanceof ExecutionFailure
-                    ? error.code
-                    : "invalid_sdk_request",
-              });
+              reply(
+                id,
+                error instanceof ExecutionFailure
+                  ? { ok: false, error: error.code, message: error.message }
+                  : { ok: false, error: "invalid_sdk_request" },
+              );
             }),
           ),
         );

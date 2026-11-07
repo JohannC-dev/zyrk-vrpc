@@ -1,3 +1,4 @@
+import { historyWorkLimit } from "../upstream.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Engine } from "../engine.js";
@@ -155,6 +156,49 @@ test("infrastructure retries twice while program errors do not retry", async () 
     assert.equal(job.attempt, 3);
     assert.equal(job.status, "failed");
     if (job.status === "failed") assert.equal(job.error.kind, "infrastructure");
+  } finally {
+    await f.close();
+  }
+});
+test("history_work_limit can be caught by the guest and otherwise fails with its code", async () => {
+  let reads = 0;
+  const f = fixture({
+    query: async () => {
+      reads++;
+      throw historyWorkLimit();
+    },
+  });
+  try {
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle(
+          "caught:async(ctx)=>{try{await ctx.data.query({kind:'volumeSearch',params:{}});return 'read'}catch(e){return e.code}},uncaught:async(ctx)=>ctx.data.query({kind:'volumeSearch',params:{}})",
+        ),
+      ),
+    );
+    const run = async (fn: string) =>
+      settle(
+        f.engine,
+        (
+          await perform(
+            f.engine.launch("alice", "analysis", { function: fn, args: null }, fn),
+          )
+        ).id,
+      );
+    const caught = await run("caught");
+    assert.equal(caught.status, "succeeded");
+    if (caught.status === "succeeded")
+      assert.equal(caught.result, "history_work_limit");
+    assert.equal(caught.usage.rpcCalls, 1);
+    const uncaught = await run("uncaught");
+    assert.equal(uncaught.status, "failed");
+    if (uncaught.status === "failed") {
+      assert.equal(uncaught.error.code, "history_work_limit");
+      assert.match(uncaught.error.message, /smaller time window/);
+    }
+    assert.equal(reads, 2);
   } finally {
     await f.close();
   }

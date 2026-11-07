@@ -37,6 +37,13 @@ listes sont liés au périmètre, à la fenêtre et à la révision du fichier d
 l'heure ; `409 cursor_expired` impose de recommencer la pagination. Les
 curseurs du contrat 1 reçoivent `400 invalid_cursor`.
 
+`volume/search` décode les bougies journalières des tokens concernés. Pour une
+fenêtre de moins de 24 h, seuls les tokens ayant des lignes dans une heure de la
+fenêtre, ou l'heure qui la précède ou la suit, sont décodés ; à partir de 24 h,
+tous les tokens des jours couverts le sont. `coverage.normalizationSkipped` et
+le `complete: false` qu'il entraîne ne comptent donc que les bougies de ces
+tokens, pas celles de tous les tokens du jour.
+
 `signature` est une chaîne tant que le sidecar THP2 la conserve, puis `null`.
 Le collecteur le supprime deux heures après la fin de l'heure. Ni les prix ni
 les montants ne sont recalculés à partir d'une signature.

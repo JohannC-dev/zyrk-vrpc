@@ -454,29 +454,46 @@ pub fn volume_search(s: &Store, p: &Params) -> Result<Value> {
     let lim = limit(p)?;
     require_coverage(&coverage(s, since * 1000, until * 1000)?, p)?;
     let mut by_mint: HashMap<u32, Volume> = HashMap::new();
-    // Curves hold a whole day; decode only those of tokens that traded in an hour of the window.
-    let (first_hour, end_hour) = (since * 1000 / HOUR, (until * 1000 + HOUR - 1) / HOUR);
-    let mut st =
-        s.db.prepare("SELECT mint,day,blocks FROM token_days WHERE day>=?1 AND day<=?2")?;
-    let mut curves =
-        s.db.prepare("SELECT curves FROM token_days WHERE mint=?1 AND day=?2")?;
-    let mut rows = st.query([since / 86400, (until - 1) / 86400])?;
-    while let Some(row) = rows.next()? {
-        check_work(start, 0)?;
-        let (mint, day): (u32, i64) = (row.get(0)?, row.get(1)?);
-        let active = parse_entries(&row.get::<_, Vec<u8>>(2)?, 4)?
-            .iter()
-            .any(|e| (first_hour..end_hour).contains(&(day * 24 + e[0] as i64)));
-        if !active {
-            continue;
-        }
-        let data: Vec<u8> = curves.query_row(params![mint, day], |r| r.get(0))?;
+    let days = [since / 86400, (until - 1) / 86400];
+    let mut add = |mint: u32, data: &[u8]| -> Result<()> {
         by_mint.entry(mint).or_default().add(
-            Curves::decode(&data)?,
+            Curves::decode(data)?,
             quote,
             since * 1000,
             until * 1000,
-        )?;
+        )
+    };
+    if until - since >= 86400 {
+        // Nearly every token of the day is active: one scan beats a second lookup per token.
+        let mut st =
+            s.db.prepare("SELECT mint,curves FROM token_days WHERE day>=?1 AND day<=?2")?;
+        let mut rows = st.query(days)?;
+        while let Some(row) = rows.next()? {
+            check_work(start, 0)?;
+            add(row.get(0)?, &row.get::<_, Vec<u8>>(1)?)?;
+        }
+    } else {
+        // Curves hold a whole day; decode only those of tokens with rows in an hour around the
+        // window. One hour of margin each side: the live handoff and hour merges can store an
+        // event in a neighbouring hour's file.
+        let first_hour = since / 3600 - 1;
+        let end_hour = (until / 3600).saturating_add(i64::from(until % 3600 != 0)) + 1;
+        let mut st =
+            s.db.prepare("SELECT mint,day,blocks FROM token_days WHERE day>=?1 AND day<=?2")?;
+        let mut curves =
+            s.db.prepare("SELECT curves FROM token_days WHERE mint=?1 AND day=?2")?;
+        let mut rows = st.query(days)?;
+        while let Some(row) = rows.next()? {
+            check_work(start, 0)?;
+            let (mint, day): (u32, i64) = (row.get(0)?, row.get(1)?);
+            let active = parse_entries(&row.get::<_, Vec<u8>>(2)?, 4)?
+                .iter()
+                .any(|e| (first_hour..end_hour).contains(&(day * 24 + e[0] as i64)));
+            if active {
+                let data: Vec<u8> = curves.query_row(params![mint, day], |r| r.get(0))?;
+                add(mint, &data)?;
+            }
+        }
     }
     let mut cov = coverage(s, since * 1000, until * 1000)?;
     let skipped: u64 = by_mint.values().map(|v| v.skipped).sum();

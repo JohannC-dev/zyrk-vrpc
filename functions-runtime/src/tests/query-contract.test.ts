@@ -249,7 +249,7 @@ test("guest code can catch history_work_limit and still succeed", async () => {
   try {
     const result = await sandbox(
       {
-        code: "var __app={default:{functions:{main:async(ctx)=>{try{for await(const page of ctx.data.pages({kind:'volumeSearch',params:{}})){}return 'read'}catch(e){return e.message}}}}}",
+        code: "var __app={default:{functions:{main:async(ctx)=>{try{for await(const page of ctx.data.pages({kind:'volumeSearch',params:{}})){}return 'read'}catch(e){return e.code}}}}}",
         mode: "run",
         function: "main",
         args: null,

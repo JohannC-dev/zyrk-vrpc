@@ -587,6 +587,7 @@ export function queuedJob(input: NewJob): Job {
       outputBytes: 0,
       rpcCalls: 0,
       peakMemoryBytes: 0,
+      querySteps: 0, // deprecated, removed after SDK 0.2 (0.1.x clients require it)
     },
   };
 }
