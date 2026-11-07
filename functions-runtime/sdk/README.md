@@ -48,8 +48,55 @@ La clé est envoyée à la gateway, qui retrouve le compte et vérifie ses droit
 Elle n'est pas incluse dans le bundle. Les fonctions hébergées n'ont pas accès
 aux API Node.js, au système de fichiers ou au réseau directement.
 
-Les imports `@johannc-dev/zyrk/client` et `@johannc-dev/zyrk/stream` exposent
-respectivement `FunctionsClient` et `subscribeFunctions`.
+## Client
+
+`@johannc-dev/zyrk/client` expose deux API équivalentes :
+
+- `FunctionsClient` (Promise) : `deploy`, `start`, `execution`, `wait`, `run`,
+  `acknowledge`, `cancel`, `pause`, `inspect`. Les promesses sont rejetées avec
+  des erreurs typées (classes `Error` avec un `_tag`).
+- `ZyrkClient` (service [Effect](https://effect.website) 4) : mêmes méthodes,
+  qui renvoient des `Effect` avec l'union d'erreurs exacte dans le type.
+  `ZyrkClient.layer({ url, apiKey })` ou `ZyrkClient.layerConfig` (lit
+  `TH_API_URL` / `TH_API_KEY`).
+
+```ts
+import { Effect } from "effect";
+import { ZyrkClient } from "@johannc-dev/zyrk/client";
+
+const program = Effect.gen(function* () {
+  const client = yield* ZyrkClient;
+  return yield* client.run("hello", { function: "hello", args: null });
+}).pipe(
+  Effect.catchTag("ApiError", (e) => Effect.succeed(`HTTP ${e.status} ${e.code}`)),
+  Effect.provide(ZyrkClient.layerConfig),
+);
+```
+
+Erreurs (`@johannc-dev/zyrk/errors`) :
+
+| `_tag`            | Quand                                                       |
+| ----------------- | ----------------------------------------------------------- |
+| `ConfigError`     | `TH_API_URL` / `TH_API_KEY` manquants                       |
+| `NetworkError`    | gateway injoignable                                         |
+| `ApiError`        | statut non 2xx : `status`, `code` (ex. `program_not_found`), `failure` éventuel |
+| `DecodeError`     | réponse ou événement hors contrat                           |
+| `ExecutionFailed` | l'exécution a échoué (`failure.kind` / `failure.code`)      |
+| `ExecutionEnded`  | annulée, expirée ou acquittée sans résultat                 |
+| `BuildError`      | `typecheck`, `bundle`, `size` ou `write`                    |
+
+Le CLI affiche une ligne par erreur, par ex.
+`error[ApiError 404 program_not_found]: program_not_found`, et sort avec le code 1.
+
+## Flux d'événements
+
+`@johannc-dev/zyrk/stream` expose `executionEvents({ url, apiKey, afterSeq })`,
+un `Stream` Effect de messages `{ _tag: "Execution", event }` ou
+`{ _tag: "Gap", gap }`, et `subscribeFunctions` (callbacks `onEvent`, `onGap`,
+`onError`).
+
+Le programme hébergé (`@johannc-dev/zyrk`) reste en Promise et n'embarque pas
+Effect dans le bundle.
 
 ## Publication (mainteneur)
 

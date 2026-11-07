@@ -38,7 +38,15 @@ try {
     ),
   );
   const expected = ["package.json", "README.md"];
-  for (const name of ["sdk", "contracts", "client", "stream", "build", "cli"])
+  for (const name of [
+    "sdk",
+    "contracts",
+    "errors",
+    "client",
+    "stream",
+    "build",
+    "cli",
+  ])
     for (const extension of ["js", "d.ts"])
       expected.push(`dist/${name}.${extension}`);
   assert.deepEqual(
@@ -70,10 +78,10 @@ try {
     readFileSync(join(installed, "package.json"), "utf8"),
   );
   assert.deepEqual(Object.keys(metadata.dependencies).sort(), [
+    "effect",
     "esbuild",
     "phoenix",
     "typescript",
-    "zod",
   ]);
   copyFileSync(
     join(root, "examples/wallet-analysis.ts"),
@@ -83,9 +91,10 @@ try {
     join(project, "imports.ts"),
     `
 import { defineProgram } from "@johannc-dev/zyrk";
-import { FunctionsClient } from "@johannc-dev/zyrk/client";
-import { subscribeFunctions } from "@johannc-dev/zyrk/stream";
-void [defineProgram, FunctionsClient, subscribeFunctions];
+import { FunctionsClient, ZyrkClient } from "@johannc-dev/zyrk/client";
+import { executionEvents, subscribeFunctions } from "@johannc-dev/zyrk/stream";
+import { ApiError } from "@johannc-dev/zyrk/errors";
+void [defineProgram, FunctionsClient, ZyrkClient, executionEvents, subscribeFunctions, ApiError];
 `,
   );
   const run = (command, args) =>
@@ -106,7 +115,7 @@ void [defineProgram, FunctionsClient, subscribeFunctions];
     "-e",
     `
 import assert from "node:assert/strict";
-for (const path of ["@johannc-dev/zyrk", "@johannc-dev/zyrk/client", "@johannc-dev/zyrk/stream"])
+for (const path of ["@johannc-dev/zyrk", "@johannc-dev/zyrk/client", "@johannc-dev/zyrk/stream", "@johannc-dev/zyrk/errors"])
   await import(path);
 for (const path of ["@johannc-dev/zyrk/engine", "@johannc-dev/zyrk/sandbox", "quickjs-emscripten"])
   await assert.rejects(import(path));
@@ -115,6 +124,11 @@ for (const path of ["@johannc-dev/zyrk/engine", "@johannc-dev/zyrk/sandbox", "qu
   run(join(project, "node_modules/.bin/zyrk"), ["--help"]);
   run(join(project, "node_modules/.bin/zyrk"), ["build", "example.ts"]);
   const code = readFileSync(join(project, ".functions/program.js"), "utf8");
+  assert.doesNotMatch(
+    code,
+    /~effect\//,
+    "The guest bundle must not include the Effect runtime",
+  );
   const checked = await sandbox(
     {
       code,
