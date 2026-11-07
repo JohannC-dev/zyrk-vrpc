@@ -1,45 +1,56 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import { z } from "zod";
-import {
-  json,
-  subscription,
-  jobSchema,
-  type Json,
-  type Job,
+import { Context, Effect, Layer } from "effect";
+import type {
+  ExecutionEventKind,
+  Job,
+  Json as JsonValue,
 } from "@johannc-dev/zyrk/contracts";
-import { fault, manifest, type Manifest } from "./protocol.js";
+import {
+  ExecutionFailure,
+  InvalidRequest,
+  fault,
+  Manifest,
+} from "./protocol.js";
+import {
+  StoreError,
+  decodeEvent,
+  decodeHead,
+  decodeJob,
+  decodeJson,
+  decodeManifest,
+  decodeProgram,
+  decodeSeqBody,
+  decodeSubscription,
+  decodeUsage,
+  decodeVersion,
+  encodeJob,
+  jobId,
+  parseJson,
+  seq,
+  size,
+  userVersion,
+  type StoredProgram,
+  type StoredSubscription,
+  type WorkflowUsage,
+} from "./rows.js";
 export type { Job } from "@johannc-dev/zyrk/contracts";
-const programSchema = z.object({
-  account: z.string(),
-  name: z.string(),
-  version: z.string(),
-  stateVersion: z.number(),
-  state: z.record(z.string(), json),
-  paused: z.boolean(),
-});
-export type StoredProgram = z.infer<typeof programSchema>;
-const subscriptionSchema = subscription.extend({
-  name: z.string(),
-  cursor: z.number(),
-  nextAt: z.number(),
-  paused: z.boolean(),
-  revision: z.string().default("legacy"),
-});
-export type StoredSubscription = z.infer<typeof subscriptionSchema>;
-function decode<T>(row: unknown, schema: z.ZodType<T>): T | undefined {
-  if (row === undefined) return undefined;
-  const parsed = z.object({ body: z.string() }).parse(row);
-  return schema.parse(JSON.parse(parsed.body));
-}
+export { StoreError };
+export type { StoredProgram, StoredSubscription, WorkflowUsage };
 
+/**
+ * SQLite persistence. node:sqlite is synchronous, and every method stays
+ * synchronous on purpose: a transaction must never yield to another fiber
+ * between BEGIN IMMEDIATE and COMMIT. Methods throw {@link StoreError} for
+ * corrupt rows and {@link ExecutionFailure} for domain refusals, but only
+ * inside a transaction body. Effect code reaches them through
+ * {@link Store.atomically}, the one sync/Effect seam.
+ */
 export class Store {
   readonly db: DatabaseSync;
   constructor(path: string) {
     this.db = new DatabaseSync(path);
-    const version = z
-      .object({ user_version: z.number() })
-      .parse(this.db.prepare("PRAGMA user_version").get()).user_version;
+    const version = userVersion(this.db.prepare("PRAGMA user_version").get());
     if (version > 1) {
       this.db.close();
       throw new Error("Functions database schema is newer than this runtime");
@@ -62,7 +73,9 @@ export class Store {
       PRAGMA user_version=1;
     `);
   }
-  transaction<T>(run: () => T): T {
+  /** Runs `run` in one transaction; joins the enclosing one if already inside it. */
+  private transaction<T>(run: () => T): T {
+    if (this.db.isTransaction) return run();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const result = run();
@@ -74,12 +87,10 @@ export class Store {
     }
   }
   program(account: string, name: string): StoredProgram | undefined {
-    return decode(
-      this.db
-        .prepare("SELECT body FROM programs WHERE account=? AND name=?")
-        .get(account, name),
-      programSchema,
-    );
+    const row = this.db
+      .prepare("SELECT body FROM programs WHERE account=? AND name=?")
+      .get(account, name);
+    return row === undefined ? undefined : decodeProgram(row);
   }
   programs(account?: string): StoredProgram[] {
     const rows =
@@ -88,11 +99,7 @@ export class Store {
         : this.db
             .prepare("SELECT body FROM programs WHERE account=?")
             .all(account);
-    return rows.map((row) =>
-      programSchema.parse(
-        JSON.parse(z.object({ body: z.string() }).parse(row).body),
-      ),
-    );
+    return rows.map(decodeProgram);
   }
   putProgram(program: StoredProgram): void {
     this.db
@@ -113,44 +120,28 @@ export class Store {
       .run(account, program, version, code, JSON.stringify(description));
   }
   codeBytes(account: string): number {
-    return z
-      .object({ size: z.number() })
-      .parse(
-        this.db
-          .prepare(
-            "SELECT COALESCE(SUM(length(CAST(code AS BLOB))),0) AS size FROM versions WHERE account=?",
-          )
-          .get(account),
-      ).size;
+    return size(
+      this.db
+        .prepare(
+          "SELECT COALESCE(SUM(length(CAST(code AS BLOB))),0) AS size FROM versions WHERE account=?",
+        )
+        .get(account),
+    );
   }
-  workflowUsage(id: string): {
-    attempts: number;
-    cpu: number;
-    reads: number;
-    outputs: number;
-    querySteps: number;
-  } {
-    return z
-      .object({
-        attempts: z.number(),
-        cpu: z.number(),
-        reads: z.number(),
-        outputs: z.number(),
-        querySteps: z.number(),
-      })
-      .parse(
-        this.db
-          .prepare(
-            "SELECT attempts,cpu,reads,outputs,query_steps AS querySteps FROM workflow_usage WHERE id=?",
-          )
-          .get(id) ?? {
-          attempts: 0,
-          cpu: 0,
-          reads: 0,
-          outputs: 0,
-          querySteps: 0,
-        },
-      );
+  workflowUsage(id: string): WorkflowUsage {
+    return decodeUsage(
+      this.db
+        .prepare(
+          "SELECT attempts,cpu,reads,outputs,query_steps AS querySteps FROM workflow_usage WHERE id=?",
+        )
+        .get(id) ?? {
+        attempts: 0,
+        cpu: 0,
+        reads: 0,
+        outputs: 0,
+        querySteps: 0,
+      },
+    );
   }
   chargeWorkflow(
     job: Job,
@@ -200,24 +191,23 @@ export class Store {
     program: string,
     version: string,
   ): { code: string; manifest: Manifest } {
-    const row = z
-      .object({ code: z.string(), body: z.string() })
-      .parse(
-        this.db
-          .prepare(
-            "SELECT code,body FROM versions WHERE account=? AND program=? AND version=?",
-          )
-          .get(account, program, version),
-      );
-    return { code: row.code, manifest: manifest.parse(JSON.parse(row.body)) };
+    const row = decodeVersion(
+      this.db
+        .prepare(
+          "SELECT code,body FROM versions WHERE account=? AND program=? AND version=?",
+        )
+        .get(account, program, version),
+    );
+    return {
+      code: row.code,
+      manifest: decodeManifest(parseJson(row.body, "manifest")),
+    };
   }
   job(account: string, id: string): Job | undefined {
-    return decode(
-      this.db
-        .prepare("SELECT body FROM jobs WHERE account=? AND id=?")
-        .get(account, id),
-      jobSchema,
-    );
+    const row = this.db
+      .prepare("SELECT body FROM jobs WHERE account=? AND id=?")
+      .get(account, id);
+    return row === undefined ? undefined : decodeJob(row);
   }
   jobs(account?: string, program?: string, count = 100): Job[] {
     return this.db
@@ -231,11 +221,7 @@ export class Store {
         program ?? null,
         count,
       )
-      .map((row) =>
-        jobSchema.parse(
-          JSON.parse(z.object({ body: z.string() }).parse(row).body),
-        ),
-      );
+      .map(decodeJob);
   }
   activeJobs(): Job[] {
     return this.db
@@ -243,11 +229,25 @@ export class Store {
         "SELECT body FROM jobs WHERE status IN ('queued','running') ORDER BY created",
       )
       .all()
-      .map((row) =>
-        jobSchema.parse(
-          JSON.parse(z.object({ body: z.string() }).parse(row).body),
-        ),
-      );
+      .map(decodeJob);
+  }
+  /** Unfinished jobs of one program, oldest first. */
+  programActiveJobs(account: string, program: string): Job[] {
+    return this.db
+      .prepare(
+        "SELECT body FROM jobs WHERE account=? AND program=? AND status IN ('queued','running') ORDER BY created",
+      )
+      .all(account, program)
+      .map(decodeJob);
+  }
+  /** Queued jobs whose start time has come, oldest first. */
+  dueJobs(now = Date.now()): Job[] {
+    return this.db
+      .prepare(
+        "SELECT body FROM jobs WHERE status='queued' AND json_extract(body,'$.availableAt') <= ? ORDER BY created",
+      )
+      .all(now)
+      .map(decodeJob);
   }
   hasActiveSubscriptionJob(
     account: string,
@@ -263,78 +263,69 @@ export class Store {
     );
   }
   claimJob(account: string, id: string, now = Date.now()): Job | undefined {
-    return this.transaction(() => {
-      const job = this.job(account, id);
-      if (job?.status !== "queued" || job.availableAt > now) return;
-      const running: Job = {
-        ...job,
-        status: "running",
-        startedAt: now,
-        attempt: job.attempt + 1,
-      };
-      this.putJob(running);
-      return running;
-    });
+    const job = this.job(account, id);
+    if (job?.status !== "queued" || job.availableAt > now) return;
+    const running: Job = {
+      ...job,
+      status: "running",
+      startedAt: now,
+      attempt: job.attempt + 1,
+    };
+    this.putJob(running);
+    return running;
   }
   cancelJob(account: string, id: string): Job | undefined {
-    const cancel = (): Job | undefined => {
-      let job = this.job(account, id);
-      while (job?.status === "continued")
-        job = this.job(account, job.nextExecutionId);
-      if (!job) throw fault("program", "execution_not_found");
-      if (job.status !== "running" && job.status !== "queued") return;
-      const cancelled: Job = {
-        ...job,
-        status: "cancelled",
-        args: null,
-        logs: [],
-        endedAt: Date.now(),
-      };
-      this.putJob(cancelled);
-      return cancelled;
+    let job = this.job(account, id);
+    while (job?.status === "continued")
+      job = this.job(account, job.nextExecutionId);
+    if (!job) throw fault("program", "execution_not_found");
+    if (job.status !== "running" && job.status !== "queued") return;
+    const cancelled: Job = {
+      ...job,
+      status: "cancelled",
+      args: null,
+      logs: [],
+      endedAt: Date.now(),
     };
-    return this.db.isTransaction ? cancel() : this.transaction(cancel);
+    this.putJob(cancelled);
+    return cancelled;
   }
   putJob(job: Job): void {
-    const parsed = jobSchema.parse(job);
-    const write = () => {
-      const previous = this.job(parsed.account, parsed.id);
-      this.db
-        .prepare(
-          "INSERT INTO jobs VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,body=excluded.body",
-        )
-        .run(
-          parsed.id,
-          parsed.account,
-          parsed.program,
-          parsed.status,
-          parsed.createdAt,
-          JSON.stringify(parsed),
-        );
-      if (
-        previous?.status !== parsed.status ||
-        previous?.attempt !== parsed.attempt
-      ) {
-        if (["acknowledged", "expired", "cancelled"].includes(parsed.status)) {
-          this.db
-            .prepare(
-              "UPDATE stream_events SET body=json_set(body,'$.data',json('{\"redacted\":true}')) WHERE account=? AND execution=?",
-            )
-            .run(parsed.account, parsed.id);
-        }
-        const data =
-          parsed.status === "succeeded"
-            ? { result: parsed.result, logs: parsed.logs }
-            : parsed.status === "failed"
-              ? { error: parsed.error }
-              : null;
-        this.emit(parsed, parsed.status, json.parse(data));
+    const parsed = encodeJob(job);
+    const previous = this.job(parsed.account, parsed.id);
+    this.db
+      .prepare(
+        "INSERT INTO jobs VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,body=excluded.body",
+      )
+      .run(
+        parsed.id,
+        parsed.account,
+        parsed.program,
+        parsed.status,
+        parsed.createdAt,
+        JSON.stringify(parsed),
+      );
+    if (
+      previous?.status !== parsed.status ||
+      previous?.attempt !== parsed.attempt
+    ) {
+      if (["acknowledged", "expired", "cancelled"].includes(parsed.status)) {
+        this.db
+          .prepare(
+            "UPDATE stream_events SET body=json_set(body,'$.data',json('{\"redacted\":true}')) WHERE account=? AND execution=?",
+          )
+          .run(parsed.account, parsed.id);
       }
-    };
-    if (this.db.isTransaction) write();
-    else this.transaction(write);
+      const data =
+        parsed.status === "succeeded"
+          ? { result: parsed.result, logs: parsed.logs }
+          : parsed.status === "failed"
+            ? { error: parsed.error }
+            : null;
+      this.emit(parsed, parsed.status, decodeJson(data));
+    }
   }
-  emit(job: Job, kind: string, data: Json): void {
+  emit(job: Job, kind: ExecutionEventKind, data: JsonValue): void {
     const event = {
       kind,
       executionId: job.id,
@@ -357,24 +348,19 @@ export class Store {
       )
       .run(job.account, result.lastInsertRowid);
   }
-  stream(account: string, after?: number, count = 50): Json {
-    const head = z
-      .object({ head: z.number(), pruned: z.number() })
-      .parse(
-        this.db
-          .prepare("SELECT head,pruned FROM stream_heads WHERE account=?")
-          .get(account) ?? { head: 0, pruned: 0 },
-      );
+  stream(account: string, after?: number, count = 50): JsonValue {
+    const head = decodeHead(
+      this.db
+        .prepare("SELECT head,pruned FROM stream_heads WHERE account=?")
+        .get(account) ?? { head: 0, pruned: 0 },
+    );
     const cursor = after ?? head.head;
     const tail = this.db
       .prepare(
         "SELECT seq FROM stream_events WHERE account=? ORDER BY seq DESC LIMIT 1 OFFSET 1000",
       )
       .get(account);
-    const floor = Math.max(
-      head.pruned,
-      tail ? z.object({ seq: z.number() }).parse(tail).seq : 0,
-    );
+    const floor = Math.max(head.pruned, tail ? seq(tail) : 0);
     const gap = cursor < floor || cursor > head.head;
     const resumeAfter =
       cursor > head.head ? head.head : Math.max(cursor, floor);
@@ -384,8 +370,8 @@ export class Store {
       )
       .all(account, resumeAfter, count)
       .map((raw) => {
-        const row = z.object({ seq: z.number(), body: z.string() }).parse(raw);
-        const event = z.record(z.string(), json).parse(JSON.parse(row.body));
+        const row = decodeSeqBody(raw);
+        const event = decodeEvent(parseJson(row.body, "stream_event"));
         return { ...event, seq: row.seq };
       });
     return { headSeq: head.head, resumeAfter, gap, items };
@@ -396,11 +382,7 @@ export class Store {
         "SELECT body FROM subscriptions WHERE account=? AND program=? ORDER BY name",
       )
       .all(account, program)
-      .map((row) =>
-        subscriptionSchema.parse(
-          JSON.parse(z.object({ body: z.string() }).parse(row).body),
-        ),
-      );
+      .map(decodeSubscription);
   }
   putSubscription(
     account: string,
@@ -422,17 +404,18 @@ export class Store {
     account: string,
     program: string,
     sub: StoredSubscription,
-    progress: Pick<StoredSubscription, "cursor" | "nextAt">,
+    progress: Pick<StoredSubscription, "cursor" | "nextAt" | "instance">,
   ): boolean {
     return (
       this.db
         .prepare(
-          `UPDATE subscriptions SET body=json_set(body,'$.cursor',?,'$.nextAt',?,'$.revision',?)
+          `UPDATE subscriptions SET body=json_set(body,'$.cursor',?,'$.nextAt',?,'$.instance',?,'$.revision',?)
        WHERE account=? AND program=? AND name=? AND COALESCE(json_extract(body,'$.revision'),'legacy')=?`,
         )
         .run(
           progress.cursor,
           progress.nextAt,
+          progress.instance,
           randomUUID(),
           account,
           program,
@@ -454,7 +437,7 @@ export class Store {
         "SELECT job FROM idempotency WHERE account=? AND program=? AND token=?",
       )
       .get(account, program, token);
-    return row ? z.object({ job: z.string() }).parse(row).job : undefined;
+    return row ? jobId(row) : undefined;
   }
   remember(account: string, program: string, token: string, id: string): void {
     this.db
@@ -476,8 +459,8 @@ export class Store {
         u.outputBytes,
       );
   }
-  measurements(account: string): Json {
-    return json.parse(
+  measurements(account: string): JsonValue {
+    return decodeJson(
       this.db
         .prepare(
           "SELECT day,attempts,cpu AS cpuMs,wall AS wallMs,reads AS readBytes,outputs AS outputBytes FROM measurements WHERE account=? ORDER BY day DESC LIMIT 31",
@@ -492,7 +475,7 @@ export class Store {
       )
       .all(now);
     for (const row of rows) {
-      const job = decode(row, jobSchema);
+      const job = decodeJob(row);
       if (job)
         this.putJob({
           ...job,
@@ -525,38 +508,66 @@ export class Store {
         "DELETE FROM workflow_usage WHERE id NOT IN (SELECT json_extract(body,'$.workflow') FROM jobs)",
       )
       .run();
-    this.transaction(() => {
-      this.db
-        .prepare(
-          `UPDATE stream_heads SET pruned=MAX(pruned,COALESCE((SELECT MAX(seq) FROM stream_events WHERE stream_events.account=stream_heads.account AND created<?),0))`,
-        )
-        .run(now - 15 * 60000);
-      this.db
-        .prepare("DELETE FROM stream_events WHERE created<?")
-        .run(now - 15 * 60000);
-    });
+    this.db
+      .prepare(
+        `UPDATE stream_heads SET pruned=MAX(pruned,COALESCE((SELECT MAX(seq) FROM stream_events WHERE stream_events.account=stream_heads.account AND created<?),0))`,
+      )
+      .run(now - 15 * 60000);
+    this.db
+      .prepare("DELETE FROM stream_events WHERE created<?")
+      .run(now - 15 * 60000);
   }
   close(): void {
     this.db.close();
   }
+  /**
+   * The sync/Effect seam: runs `run` as one transaction that never yields to
+   * another fiber. Typed refusals thrown inside it land in the error channel
+   * and roll the transaction back; anything else (SQLite errors, bugs) is a defect.
+   */
+  atomically<A>(run: () => A): Effect.Effect<A, Refusal> {
+    return Effect.suspend(() => {
+      try {
+        return Effect.succeed(this.transaction(run));
+      } catch (error) {
+        return error instanceof ExecutionFailure ||
+          error instanceof StoreError ||
+          error instanceof InvalidRequest
+          ? Effect.fail(error)
+          : Effect.die(error);
+      }
+    });
+  }
 }
 
-export function queuedJob(input: {
+export interface NewJob {
   account: string;
   program: string;
   version: string;
   workflow?: string;
   function: string;
-  args: Json;
+  args: JsonValue;
   depth?: number;
   id?: string;
   parent?: string;
   onComplete?: string;
   subscription?: string;
-}): Job {
+}
+
+export function queuedJob(input: NewJob): Job {
   const id = input.id ?? randomUUID();
   return {
-    ...input,
+    account: input.account,
+    program: input.program,
+    version: input.version,
+    function: input.function,
+    args: input.args,
+    // Optional job fields are absent, never `undefined`, so rows decode strictly.
+    ...(input.parent === undefined ? {} : { parent: input.parent }),
+    ...(input.onComplete === undefined ? {} : { onComplete: input.onComplete }),
+    ...(input.subscription === undefined
+      ? {}
+      : { subscription: input.subscription }),
     id,
     workflow: input.workflow ?? id,
     depth: input.depth ?? 0,
@@ -576,3 +587,24 @@ export function queuedJob(input: {
     },
   };
 }
+
+/** The process-wide store, opened for the lifetime of the layer. */
+export class StoreService extends Context.Service<StoreService, Store>()(
+  "functions-runtime/Store",
+) {
+  static readonly layer = (path: string) =>
+    Layer.effect(
+      StoreService,
+      Effect.acquireRelease(
+        Effect.try({
+          try: () => new Store(path),
+          catch: (error) =>
+            new StoreError({ what: "database", message: String(error) }),
+        }),
+        (store) => Effect.sync(() => store.close()),
+      ),
+    );
+}
+
+/** The refusals synchronous store/engine code is allowed to throw. */
+export type Refusal = ExecutionFailure | StoreError | InvalidRequest;

@@ -1,154 +1,205 @@
 import { fork } from "node:child_process";
 import { readFile } from "node:fs/promises";
+import {
+  Cause,
+  Deferred,
+  Effect,
+  Exit,
+  FiberSet,
+  Option,
+  Schedule,
+  Schema,
+} from "effect";
 import { type Json } from "@johannc-dev/zyrk/contracts";
 import {
-  ExecutionError,
+  ExecutionFailure,
+  decodeInput,
   fault,
   limits,
-  type Rpc,
-  rpc,
-  workerMessage,
+  Rpc,
+  WorkerMessage,
   type WorkerInput,
   type WorkerReply,
 } from "./protocol.js";
 
 export interface SandboxInput
   extends Omit<WorkerInput, "wallMs" | "cpuMs" | "memoryBytes"> {
-  signal?: AbortSignal;
   wallMs?: number;
   cpuMs?: number;
   memoryBytes?: number;
 }
-export async function sandbox(
+export interface SandboxResult {
+  value: Json;
+  cpuMs: number;
+  peakMemoryBytes: number;
+}
+/**
+ * Answers one guest SDK call. A `program` {@link ExecutionFailure} is returned
+ * to the guest as an error code; any other ExecutionFailure aborts the
+ * execution; any other error or defect is reported as `invalid_sdk_request`.
+ */
+export type RpcHandler<E = never> = (
+  request: Rpc,
+) => Effect.Effect<Json, E | ExecutionFailure>;
+
+const decodeMessage = Schema.decodeUnknownOption(WorkerMessage);
+const decodeRpc = decodeInput(Rpc, "rpc");
+
+/**
+ * Runs one attempt in a fresh worker process. The process is a scoped
+ * resource: success, failure, timeout and interruption all SIGKILL it, and
+ * in-flight SDK calls are interrupted with it.
+ */
+export const sandbox = <E>(
   input: SandboxInput,
-  handle: (request: Rpc, signal: AbortSignal) => Promise<Json>,
-): Promise<{ value: Json; cpuMs: number; peakMemoryBytes: number }> {
-  if (input.signal?.aborted) throw fault("permission", "cancelled");
-  return new Promise((resolve, reject) => {
-    const child = fork(new URL("./worker.js", import.meta.url), [], {
-      env: {},
-      execArgv: ["--max-old-space-size=192"],
-      stdio: ["ignore", "ignore", "ignore", "ipc"],
-    });
-    let finished = false;
-    const bridgeAbort = new AbortController();
-    let calls = 0;
-    let peakMemoryBytes = 0;
-    let sampling = false;
-    const wallMs =
-      input.wallMs ??
-      (input.mode === "validate" ? limits.validationMs : limits.wallMs);
-    const finish = (
-      error?: unknown,
-      result?: { value: Json; cpuMs: number; peakMemoryBytes: number },
-    ) => {
-      if (finished) return;
-      finished = true;
-      bridgeAbort.abort();
-      clearTimeout(timer);
-      clearInterval(memoryTimer);
-      input.signal?.removeEventListener("abort", abort);
-      child.kill("SIGKILL");
-      if (error)
-        reject(
-          error instanceof ExecutionError
-            ? new ExecutionError(
-                error.detail,
-                error.cpuMs,
-                Math.max(error.peakMemoryBytes, peakMemoryBytes),
-              )
-            : error,
-        );
-      else if (result) resolve(result);
-    };
-    const abort = () =>
-      finish(
-        input.signal?.reason instanceof ExecutionError
-          ? input.signal.reason
-          : fault("permission", "cancelled"),
+  handle: RpcHandler<E>,
+): Effect.Effect<SandboxResult, ExecutionFailure> =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const wallMs =
+        input.wallMs ??
+        (input.mode === "validate" ? limits.validationMs : limits.wallMs);
+      const outcome = yield* Deferred.make<SandboxResult, ExecutionFailure>();
+      const finished = () => Deferred.isDoneUnsafe(outcome);
+      const fail = (error: ExecutionFailure) =>
+        Deferred.doneUnsafe(outcome, Effect.fail(error));
+      let peakMemoryBytes = 0;
+      let calls = 0;
+
+      const child = yield* Effect.acquireRelease(
+        Effect.sync(() =>
+          fork(new URL("./worker.js", import.meta.url), [], {
+            env: {},
+            execArgv: ["--max-old-space-size=192"],
+            stdio: ["ignore", "ignore", "ignore", "ipc"],
+          }),
+        ),
+        (child) => Effect.sync(() => child.kill("SIGKILL")),
       );
-    const timer = setTimeout(
-      () => finish(fault("limit", "execution_timeout")),
-      wallMs + 2000,
-    );
-    const memoryTimer = setInterval(async () => {
-      if (finished || sampling || !child.pid) return;
-      sampling = true;
-      try {
-        const status = await readFile(`/proc/${child.pid}/status`, "utf8");
+      // Released before the child is killed: SDK calls never outlive the attempt.
+      const runRpc = yield* FiberSet.makeRuntime<never, void, never>();
+
+      const reply = (id: number, payload: Json) => {
+        if (finished()) return;
+        try {
+          child.send({
+            kind: "reply",
+            id,
+            text: JSON.stringify(payload),
+          } satisfies WorkerReply);
+        } catch {
+          fail(fault("infrastructure", "worker_exited"));
+        }
+      };
+      const answer = (id: number, text: string) =>
+        Effect.suspend(() => {
+          if (++calls > limits.maxRpcCalls)
+            return Effect.fail(fault("limit", "rpc_limit"));
+          if (input.mode === "validate")
+            return Effect.fail(
+              fault(
+                "program",
+                "top_level_side_effect",
+                "Use the context inside a function, not at module initialization",
+              ),
+            );
+          return Effect.try({
+            try: () => decodeRpc(JSON.parse(text)),
+            catch: (error) => error,
+          }).pipe(Effect.flatMap((request) => handle(request)));
+        }).pipe(
+          Effect.exit,
+          Effect.flatMap((exit) =>
+            Effect.sync(() => {
+              if (Exit.isSuccess(exit))
+                return reply(id, { ok: true, value: exit.value });
+              if (Cause.hasInterruptsOnly(exit.cause)) return;
+              const error = Option.getOrUndefined(
+                Cause.findErrorOption(exit.cause),
+              );
+              if (error instanceof ExecutionFailure && error.kind !== "program")
+                return fail(error);
+              reply(id, {
+                ok: false,
+                error:
+                  error instanceof ExecutionFailure
+                    ? error.code
+                    : "invalid_sdk_request",
+              });
+            }),
+          ),
+        );
+
+      child.on("error", () =>
+        fail(fault("infrastructure", "worker_start_failed")),
+      );
+      child.on("exit", () => fail(fault("infrastructure", "worker_exited")));
+      child.on("message", (raw) => {
+        if (finished()) return;
+        const parsed = decodeMessage(raw);
+        if (Option.isNone(parsed))
+          return fail(fault("infrastructure", "invalid_worker_message"));
+        const msg = parsed.value;
+        if (msg.kind === "done")
+          return Deferred.doneUnsafe(
+            outcome,
+            Effect.succeed({
+              value: msg.value,
+              cpuMs: msg.cpuMs,
+              peakMemoryBytes: Math.max(msg.peakMemoryBytes, peakMemoryBytes),
+            }),
+          );
+        if (msg.kind === "failed")
+          return fail(
+            new ExecutionFailure({
+              ...msg.error,
+              cpuMs: msg.cpuMs,
+              peakMemoryBytes: msg.peakMemoryBytes,
+            }),
+          );
+        runRpc(answer(msg.id, msg.text));
+      });
+
+      const sample = Effect.gen(function* () {
+        if (finished() || !child.pid) return;
+        const status = yield* Effect.tryPromise(() =>
+          readFile(`/proc/${child.pid}/status`, "utf8"),
+        ).pipe(Effect.orElseSucceed(() => ""));
         const rss = Number(/^VmRSS:\s+(\d+)/m.exec(status)?.[1] ?? 0) * 1024;
         peakMemoryBytes = Math.max(peakMemoryBytes, rss);
         if (rss > limits.workerRssBytes)
-          finish(
+          fail(
             fault(
               "limit",
               "process_memory_limit",
               "Worker memory exceeded its resident-memory limit; read smaller pages or continue in bounded chunks",
             ),
           );
-      } catch {
-      } finally {
-        sampling = false;
-      }
-    }, 50);
-    input.signal?.addEventListener("abort", abort, { once: true });
-    child.on("error", () =>
-      finish(fault("infrastructure", "worker_start_failed")),
-    );
-    child.on("exit", () => finish(fault("infrastructure", "worker_exited")));
-    child.on("message", async (raw) => {
-      if (finished) return;
-      const parsed = workerMessage.safeParse(raw);
-      if (!parsed.success)
-        return finish(fault("infrastructure", "invalid_worker_message"));
-      const msg = parsed.data;
-      if (msg.kind === "done")
-        return finish(undefined, {
-          value: msg.value,
-          cpuMs: msg.cpuMs,
-          peakMemoryBytes: Math.max(msg.peakMemoryBytes, peakMemoryBytes),
-        });
-      if (msg.kind === "failed")
-        return finish(
-          new ExecutionError(msg.error, msg.cpuMs, msg.peakMemoryBytes),
-        );
-      try {
-        if (++calls > limits.maxRpcCalls) throw fault("limit", "rpc_limit");
-        if (input.mode === "validate")
-          throw fault(
-            "program",
-            "top_level_side_effect",
-            "Use the context inside a function, not at module initialization",
-          );
-        const request = rpc.parse(JSON.parse(msg.text));
-        const value = await handle(request, bridgeAbort.signal);
-        if (!finished)
-          child.send({
-            kind: "reply",
-            id: msg.id,
-            text: JSON.stringify({ ok: true, value }),
-          } satisfies WorkerReply);
-      } catch (error) {
-        if (error instanceof ExecutionError && error.detail.kind !== "program")
-          return finish(error);
-        const detail =
-          error instanceof ExecutionError
-            ? error.detail.code
-            : "invalid_sdk_request";
-        if (!finished)
-          child.send({
-            kind: "reply",
-            id: msg.id,
-            text: JSON.stringify({ ok: false, error: detail }),
-          } satisfies WorkerReply);
-      }
-    });
-    const { signal: _signal, ...workerRequest } = input;
-    child.send({
-      ...workerRequest,
-      wallMs,
-      cpuMs: input.cpuMs ?? limits.cpuMs,
-      memoryBytes: input.memoryBytes ?? limits.memoryBytes,
-    } satisfies WorkerInput);
-  });
-}
+      });
+      yield* Effect.forkScoped(
+        sample.pipe(Effect.repeat(Schedule.spaced("50 millis"))),
+      );
+
+      child.send({
+        ...input,
+        wallMs,
+        cpuMs: input.cpuMs ?? limits.cpuMs,
+        memoryBytes: input.memoryBytes ?? limits.memoryBytes,
+      } satisfies WorkerInput);
+
+      return yield* Deferred.await(outcome).pipe(
+        Effect.timeoutOrElse({
+          duration: wallMs + 2000,
+          orElse: () => Effect.fail(fault("limit", "execution_timeout")),
+        }),
+        Effect.mapError(
+          (error) =>
+            new ExecutionFailure({
+              ...error.detail,
+              cpuMs: error.cpuMs,
+              peakMemoryBytes: Math.max(error.peakMemoryBytes, peakMemoryBytes),
+            }),
+        ),
+      );
+    }),
+  );

@@ -1,5 +1,7 @@
-import type { DataQuery, Json, Subscription } from "./contracts.js";
-export type { DataQuery, Json, Subscription } from "./contracts.js";
+import type { DataQuery, Json, SubscriptionInput } from "./contracts.js";
+export type { DataQuery, Json, SubscriptionInput } from "./contracts.js";
+/** Subscription as written by program authors (`maxReplayEvents` optional). */
+export type Subscription = SubscriptionInput;
 
 export interface DataPage {
   items: Json[];
@@ -33,7 +35,7 @@ export interface Context {
     continue(args: Json): Promise<string>;
   };
   readonly subscriptions: {
-    set(name: string, subscription: Subscription): Promise<void>;
+    set(name: string, subscription: SubscriptionInput): Promise<void>;
     remove(name: string): Promise<void>;
   };
   invoke(functionName: string, args: Json): Promise<Json>;
@@ -45,7 +47,7 @@ export interface Program {
   functions: Record<string, Handler>;
   stateVersion?: number;
   migration?: string;
-  subscriptions?: Record<string, Subscription>;
+  subscriptions?: Record<string, SubscriptionInput>;
 }
 export function defineProgram<T extends Program>(program: T): T {
   return program;

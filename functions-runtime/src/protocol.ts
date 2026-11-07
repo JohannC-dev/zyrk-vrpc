@@ -1,113 +1,153 @@
-import { z } from "zod";
+import { Effect, Result, Schema } from "effect";
 import {
-  name,
-  subscription,
-  dataQuery,
-  json,
+  type Decodable,
+  NonNegativeInt,
+  decodeWith,
+  Name,
+  Subscription,
+  DataQuery,
+  Json,
   MAX_BUNDLE_BYTES,
-  type Failure,
-  failure,
+  Failure,
 } from "@johannc-dev/zyrk/contracts";
+import { ExecutionFailure, fault } from "@johannc-dev/zyrk/errors";
 
-export const workerInput = z.object({
-  code: z.string().max(MAX_BUNDLE_BYTES),
-  mode: z.enum(["validate", "run"]),
-  function: z.string(),
-  args: json,
-  execution: z.object({
-    id: z.string(),
-    version: z.string(),
-    attempt: z.number(),
+export { ExecutionFailure, fault };
+
+/** Untrusted input (HTTP body, guest RPC, manifest) did not match its contract. */
+export class InvalidRequest extends Schema.TaggedError<InvalidRequest>()(
+  "InvalidRequest",
+  { what: Schema.String, message: Schema.String },
+) {}
+
+const strictDecoder = <S extends Decodable>(schema: S, what: string) =>
+  decodeWith(
+    schema,
+    { onExcessProperty: "error", errors: "all" },
+    (message) => new InvalidRequest({ what, message }),
+  );
+
+/**
+ * Synchronous strict decoder: unknown keys are rejected at every level, as the
+ * zod `.strict()` contracts did. Throws {@link InvalidRequest}.
+ */
+export const decodeInput = <S extends Decodable>(schema: S, what: string) => {
+  const parse = strictDecoder(schema, what);
+  return (input: unknown): S["Type"] => Result.getOrThrow(parse(input));
+};
+/** Effect variant of {@link decodeInput}. */
+export const decodeInputEffect = <S extends Decodable>(
+  schema: S,
+  what: string,
+) => {
+  const parse = strictDecoder(schema, what);
+  return (input: unknown): Effect.Effect<S["Type"], InvalidRequest> =>
+    Effect.suspend(() => Effect.fromResult(parse(input)));
+};
+
+const Int = Schema.Number.check(Schema.isInt());
+
+export const WorkerInput = Schema.Struct({
+  code: Schema.String.check(Schema.isMaxLength(MAX_BUNDLE_BYTES)),
+  mode: Schema.Literals(["validate", "run"]),
+  function: Schema.String,
+  args: Json,
+  execution: Schema.Struct({
+    id: Schema.String,
+    version: Schema.String,
+    attempt: Schema.Number,
   }),
-  wallMs: z.number(),
-  cpuMs: z.number(),
-  memoryBytes: z.number(),
+  wallMs: Schema.Number,
+  cpuMs: Schema.Number,
+  memoryBytes: Schema.Number,
 });
-export type WorkerInput = z.infer<typeof workerInput>;
+export type WorkerInput = typeof WorkerInput.Type;
 
-export const workerMessage = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("rpc"),
-    id: z.number().int(),
-    text: z.string().max(131072),
+export const WorkerMessage = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("rpc"),
+    id: Int,
+    text: Schema.String.check(Schema.isMaxLength(131072)),
   }),
-  z.object({
-    kind: z.literal("done"),
-    value: json,
-    cpuMs: z.number(),
-    peakMemoryBytes: z.number(),
+  Schema.Struct({
+    kind: Schema.Literal("done"),
+    value: Json,
+    cpuMs: Schema.Number,
+    peakMemoryBytes: Schema.Number,
   }),
-  z.object({
-    kind: z.literal("failed"),
-    error: failure,
-    cpuMs: z.number(),
-    peakMemoryBytes: z.number(),
+  Schema.Struct({
+    kind: Schema.Literal("failed"),
+    error: Failure,
+    cpuMs: Schema.Number,
+    peakMemoryBytes: Schema.Number,
   }),
 ]);
-export type WorkerMessage = z.infer<typeof workerMessage>;
+export type WorkerMessage = typeof WorkerMessage.Type;
 
-export const workerReply = z.object({
-  kind: z.literal("reply"),
-  id: z.number().int(),
-  text: z.string(),
+export const WorkerReply = Schema.Struct({
+  kind: Schema.Literal("reply"),
+  id: Int,
+  text: Schema.String,
 });
-export type WorkerReply = z.infer<typeof workerReply>;
+export type WorkerReply = typeof WorkerReply.Type;
 
-export const manifest = z
-  .object({
-    functions: z.array(name).min(1).max(128),
-    stateVersion: z.number().int().nonnegative(),
-    migration: name.optional(),
-    subscriptions: z.record(name, subscription).default({}),
-  })
-  .strict()
-  .superRefine((m, ctx) => {
-    for (const s of Object.values(m.subscriptions)) {
+export const Manifest = Schema.Struct({
+  functions: Schema.Array(Name).check(
+    Schema.isMinLength(1),
+    Schema.isMaxLength(128),
+  ),
+  stateVersion: NonNegativeInt,
+  migration: Schema.optionalKey(Name),
+  subscriptions: Schema.Record(Name, Subscription).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed({})),
+  ),
+}).check(
+  Schema.makeFilter((m) => {
+    const issues: string[] = [];
+    for (const s of Object.values(m.subscriptions))
       if (!m.functions.includes(s.function))
-        ctx.addIssue({
-          code: "custom",
-          message: "Unknown subscription function",
-        });
-    }
+        issues.push("Unknown subscription function");
     if (m.migration && !m.functions.includes(m.migration))
-      ctx.addIssue({ code: "custom", message: "Unknown migration function" });
+      issues.push("Unknown migration function");
     if (Object.keys(m.subscriptions).length > 64)
-      ctx.addIssue({ code: "custom", message: "Too many subscriptions" });
-  });
-export type Manifest = z.infer<typeof manifest>;
-export const launch = z
-  .object({ function: name, args: json, onComplete: name.optional() })
-  .strict();
-export const rpc = z.discriminatedUnion("op", [
-  z.object({ op: z.literal("data"), query: dataQuery }).strict(),
-  z.object({ op: z.literal("stateGet"), key: name }).strict(),
-  z.object({ op: z.literal("stateSet"), key: name, value: json }).strict(),
-  z.object({ op: z.literal("stateDelete"), key: name }).strict(),
-  z.object({ op: z.literal("start"), ...launch.shape }).strict(),
-  z.object({ op: z.literal("result"), id: z.string().max(100) }).strict(),
-  z.object({ op: z.literal("subscribe"), name, subscription }).strict(),
-  z.object({ op: z.literal("unsubscribe"), name }).strict(),
-  z.object({ op: z.literal("log"), value: json }).strict(),
-  z.object({ op: z.literal("emit"), value: json }).strict(),
-  z.object({ op: z.literal("continue"), args: json }).strict(),
+      issues.push("Too many subscriptions");
+    return issues.length ? issues : undefined;
+  }),
+);
+export type Manifest = typeof Manifest.Type;
+
+const launchFields = {
+  function: Name,
+  args: Json,
+  onComplete: Schema.optionalKey(Name),
+};
+export const Launch = Schema.Struct(launchFields);
+export type Launch = typeof Launch.Type;
+
+export const Rpc = Schema.Union([
+  Schema.Struct({ op: Schema.Literal("data"), query: DataQuery }),
+  Schema.Struct({ op: Schema.Literal("stateGet"), key: Name }),
+  Schema.Struct({ op: Schema.Literal("stateSet"), key: Name, value: Json }),
+  Schema.Struct({ op: Schema.Literal("stateDelete"), key: Name }),
+  Schema.Struct({ op: Schema.Literal("start"), ...launchFields }),
+  Schema.Struct({
+    op: Schema.Literal("result"),
+    id: Schema.String.check(Schema.isMaxLength(100)),
+  }),
+  Schema.Struct({
+    op: Schema.Literal("subscribe"),
+    name: Name,
+    subscription: Subscription,
+  }),
+  Schema.Struct({ op: Schema.Literal("unsubscribe"), name: Name }),
+  Schema.Struct({ op: Schema.Literal("log"), value: Json }),
+  Schema.Struct({ op: Schema.Literal("emit"), value: Json }),
+  Schema.Struct({ op: Schema.Literal("continue"), args: Json }),
 ]);
-export type Rpc = z.infer<typeof rpc>;
-export class ExecutionError extends Error {
-  constructor(
-    readonly detail: Failure,
-    readonly cpuMs = 0,
-    readonly peakMemoryBytes = 0,
-  ) {
-    super(detail.message);
-  }
-}
-export function fault(
-  kind: Failure["kind"],
-  code: string,
-  message = code,
-): ExecutionError {
-  return new ExecutionError({ kind, code, message: message.slice(0, 2048) });
-}
+export type Rpc = typeof Rpc.Type;
+/** What the guest sends: defaults (e.g. `maxReplayEvents`) may be omitted. */
+export type RpcInput = typeof Rpc.Encoded;
+
 export function bytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(value));
 }
@@ -134,5 +174,16 @@ export const limits = {
   maxWorkflowQuerySteps: 500_000_000,
   maxPageBytes: 2 * 1024 * 1024,
   maxParallelReads: 4,
+  // Rust shares 4,096 leases and 128 distinct rules with WebSocket clients.
+  maxPriceSubscriptionsPerAccount: 8,
   workerRssBytes: 256 * 1024 * 1024,
+  maxPrograms: 32,
+  maxStoredCodeBytes: 32 * 1024 * 1024,
+  maxSubscriptions: 64,
+  emitOverheadBytes: 768,
+  reservedQuerySteps: 5_000_000,
+  recoveryStaleMs: 5000,
+  maxRetryAttempts: 3,
+  retryBackoffMs: 250,
 };
+export type Limits = typeof limits;
