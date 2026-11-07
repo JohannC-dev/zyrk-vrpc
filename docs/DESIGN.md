@@ -102,7 +102,8 @@ directement l'ordre et les filtres de la page :
 
 ```sql
 wallet_trades(wallet, hour, line, op, ts, side, blk, pos, PRIMARY KEY(wallet,hour,line,op)) WITHOUT ROWID
-wallet_trades_hours(hour PRIMARY KEY)  -- heures indexées
+wallet_trades_hours(hour PRIMARY KEY, revision)          -- révision de `hours` à l'indexation
+wallet_trades_wallets(hour, wallet, PRIMARY KEY(hour,wallet)) WITHOUT ROWID  -- wallets présents par heure
 ```
 
 `wallet` vient de `keys`, `line` est la ligne fournisseur, `op` l'index dans le
@@ -115,42 +116,78 @@ inchangés.
 
 Écriture : `build` et `append_hour` (scellement live, import d'archive,
 réparation) remplissent la table dans la transaction de `hours`, `token_days`
-et `wallet_days`. `remove_hours` et la rétention (`prune_days`) suppriment les
-lignes par wallet de `wallet_days`, dans leur transaction. La lecture n'utilise
-la table que si toutes les heures stockées sont dans `wallet_trades_hours`.
-Sinon elle garde l'ancien parcours des blocs.
+et `wallet_days`. Ils suppriment d'abord toute ligne restante de l'heure. Une
+clé `(wallet, hour, line, op)` en double est une erreur, jamais un écrasement.
+`remove_hours` et la rétention (`prune_days`) suppriment par heure à l'aide de
+`wallet_trades_wallets`, sans dépendre de `wallet_days`, dans leur transaction.
 
-Une seule différence de sens : `normalizationSkipped` d'une page wallet ne
-compte plus que les opérations rejetées **de ce wallet**, entre le curseur et la
-fin de la page. L'ancien parcours comptait aussi les lignes rejetées d'autres
-traders présentes dans les mêmes blocs, et toute l'heure d'arrêt. Sur les
-fixtures, toutes les pages sont identiques champ par champ (`tests/wallet_trades.rs`).
+Lecture : la table ne sert que si chaque heure stockée de la plage de la requête
+porte, dans `wallet_trades_hours`, la révision actuelle de sa ligne `hours`
+(`name:rows:blocks:data_bytes:receipt`). Sinon, migration en attente ou heure
+réécrite par un binaire qui ne maintient pas la table, la requête garde le
+parcours des blocs. Le contrôle porte sur les heures de la fenêtre, par clé
+primaire, et non sur tout le magasin. Chaque pointeur est vérifié (ligne
+fournisseur, index d'opération, trader) ; un écart répond 500 « out of sync »
+au lieu de renvoyer un autre trade. **Tous les writers (`thp2-live`,
+`history2` manuels, autre hôte) doivent tourner un binaire qui maintient la
+table.** Un ancien binaire qui réécrit une heure en gardant exactement la même
+révision ne serait pas détecté. Un rollback doit donc être suivi d'un
+`index-wallet-trades`, qui réindexe les heures dont la révision a changé.
+
+Différence de sens assumée : `normalizationSkipped`, donc `complete` et
+`partial`, d'une page wallet ne compte plus que les opérations rejetées **de
+ce wallet**, entre le curseur et la fin de la page. L'ancien parcours comptait
+aussi les rejets d'autres traders présents dans les mêmes blocs, et toute
+l'heure d'arrêt. Une op malformée d'un autre trader dans la même ligne rendait
+donc la page `409 partial_coverage`. Elle est désormais complète. C'est testé
+dans `tests/wallet_trades.rs` et décrit dans CONTRACT.md. Hors de ce cas, les
+pages des fixtures sont identiques champ par champ.
 
 Migration d'une base existante : `history2 index-wallet-trades OUT
 [--max-hours N]`. Les heures sont traitées de la plus récente à la plus ancienne,
-une transaction `IMMEDIATE` par heure. Les heures déjà indexées sont sautées, si
-bien que la commande est idempotente et reprenable. Une heure réparée ou purgée
-pendant sa lecture est laissée au writer, qui l'indexe lui-même.
+une transaction `IMMEDIATE` par heure. Les heures déjà indexées à leur révision
+actuelle sont sautées, si bien que la commande est idempotente et reprenable.
+Les heures de révision différente sont réindexées. Une heure réparée ou purgée
+pendant sa lecture est relue une fois sur un instantané neuf. Sinon elle est
+comptée dans `hours_changed_during_read` et laissée au writer, à condition
+qu'il maintienne la table, ou à la prochaine exécution.
 
 Mesures (`thp2_service_storage NEW_DIR 200000 1 2`, un bot de 100 000 trades
 sur les 666 mints de l'heure, synthétique, machine de développement, meilleur de 5) :
 
 | Mesure | blocs 512 lignes (banc) | blocs 2048 (défaut prod) |
 | --- | ---: | ---: |
-| Table seule | 25,50 o/trade | 24,94 o/trade |
-| THP2 total sans signatures | 32,82 → 55,13 o/op | 53,62 o/op |
-| Migration, 200 000 trades | 3,9 à 4,0 s | 4,0 à 4,1 s |
-| Page 200, table / ancien parcours | 285 ms (131 blocs) / 1 704 ms (362) | 567 ms (75) / 1 698 ms (103) |
-| Page 1000, table / ancien parcours | 676 ms (316 blocs) / 1 740 ms (362) | 743 ms (96) / 1 731 ms (103) |
+| `wallet_trades` + `wallet_trades_hours` | 25,97 o/trade | 25,42 o/trade |
+| dont `wallet_trades_wallets` | 0,47 o/trade | 0,47 o/trade |
+| THP2 total sans signatures | 32,82 → 55,60 o/op | 54,09 o/op |
+| Migration, 200 000 trades | 4,4 à 6,2 s | 4,2 s |
+| Page 200, table / ancien parcours | 293 ms (131 blocs) / 1 726 ms (362) | 589 ms (75) / 1 705 ms (103) |
+| Page 1000, table / ancien parcours | 682 ms (316 blocs) / 1 754 ms (362) | 737 ms (96) / 1 731 ms (103) |
 
-Sans bot (`… 200000 1`), le total passe de 32,82 à 59,38 o/op. Le coût d'une
-page est désormais borné par le nombre de blocs **distincts** de la page, au plus
-`limit`, et non plus par l'activité totale du wallet. Il reste dominé par le
-décodage, environ 2 ms par bloc de 512 lignes et 7,5 ms par bloc de 2048. Une page
-de 1000 trades répartis sur 1000 blocs distincts approcherait donc la limite de
-5 s avec des blocs de 2048. Projection, pas mesure : environ 18 Go de table pour les
-~730 M d'opérations de 30 jours estimées depuis l'audit réel, et quelques heures
-de migration à ~50 000 trades/s.
+`wallet_trades_wallets` coûte 0,47 o/trade, avec 8 001 wallets pour 200 000 trades
+dans l'heure. Il augmente avec le nombre de wallets distincts par heure, pas avec
+leur activité. Le contrôle de révision d'une requête coûte environ 0,08 ms pour une
+fenêtre de 7 jours (216 heures) et 0,27 ms pour 744 heures (SQLite en mémoire,
+mesure indicative).
+
+Le coût d'une page est désormais borné par le nombre de blocs **distincts** de
+la page, au plus `limit`, et non plus par l'activité totale du wallet. Une page de
+1000 trades répartis sur 1000 blocs distincts de 2048 lignes approcherait encore
+la limite de 5 s. Projection, pas mesure : environ 18 Go de table pour les
+~730 M d'opérations de 30 jours estimées depuis l'audit réel, et environ 4 h de
+migration à ~50 000 trades/s.
+
+Profil d'un bloc de 2048 lignes (1 616 lignes en moyenne, 108 Kio décompressés) :
+zstd 0,09 ms, `packed2::decode_with` 5,6 ms (dont ~777 résolutions de dictionnaire
+externe, soit `pread` + bs58 à ~1,1 µs chacune), `expand_stored` 1,6 ms. Le format
+est en colonnes : retrouver une ligne `pos` impose de parcourir chaque colonne
+(kinds, deltas numériques séquentiels), mais sans allouer de `Value` ni résoudre
+le dictionnaire hors des lignes voulues. Un parcours varint brut des 108 Kio prend
+0,1 ms. Un décodeur `decode_rows(data, &[pos])` avec dictionnaire paresseux et
+`expand_stored` limité aux lignes voulues coûterait donc environ 0,3 à 0,5 ms par
+bloc, soit un gain estimé de 15 à 20× : page de 200 vers 40 à 60 ms, page de 1000
+sur 1000 blocs vers environ 0,5 s. Non implémenté ici. Il faudra un test
+d'égalité avec `decode_with` sur chaque ligne.
 
 ## Vérifications et limites
 

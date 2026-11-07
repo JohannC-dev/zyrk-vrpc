@@ -201,6 +201,8 @@ fn measure_wallet_trades(thp2: &Path, binary: &Path, window: &query::Params) -> 
     let copy = thp2.with_extension("no-table.sqlite");
     fs::copy(&index, &copy)?;
     let db = rusqlite::Connection::open(&copy)?;
+    db.execute_batch("DROP TABLE wallet_trades_wallets; VACUUM;")?;
+    let without_wallets = fs::metadata(&copy)?.len();
     db.execute_batch("DROP TABLE wallet_trades; DROP TABLE wallet_trades_hours; VACUUM;")?;
     drop(db);
     let without = fs::metadata(&copy)?.len();
@@ -270,6 +272,6 @@ fn measure_wallet_trades(thp2: &Path, binary: &Path, window: &query::Params) -> 
     )?;
     Ok(
         json!({"rows":rows,"bot_trades":bot_trades,"index_bytes_with_table":with_table,"index_bytes_without_table":without,
-        "table_bytes":with_table-without,"table_bytes_per_trade":(with_table-without) as f64/rows as f64,"pages":pages}),
+        "table_bytes":with_table-without,"table_bytes_per_trade":(with_table-without) as f64/rows as f64,"hour_wallets_bytes":with_table-without_wallets,"hour_wallets_bytes_per_trade":(with_table-without_wallets) as f64/rows as f64,"pages":pages}),
     )
 }

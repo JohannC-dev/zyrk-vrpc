@@ -9,19 +9,28 @@
 //! A buy/sell operation that normalization rejects is kept with `side = 2` so a
 //! wallet page can still report `normalizationSkipped`.
 //!
-//! `wallet_trades_hours` lists the indexed hours. Readers use the table only when
-//! every stored hour is listed; before the migration they keep the block scan.
+//! `wallet_trades_hours` stores, per indexed hour, the revision of its `hours`
+//! row (name, rows, blocks, data_bytes, receipt) at indexing time, and
+//! `wallet_trades_wallets` the wallets present in each hour, so an hour can be
+//! deleted without a secondary index on `hour`. Readers use the table only when
+//! every stored hour of the requested range carries its current revision;
+//! otherwise (migration pending, or an hour rewritten by a binary that does not
+//! maintain the table) they keep the block scan. Every writer must run a binary
+//! that maintains the table for the revision check to stay meaningful.
 use crate::{
     serve::{ops, query::provider_line},
     thp2::Store,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{path::Path, time::Instant};
 
 pub const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS wallet_trades(wallet INTEGER NOT NULL, hour INTEGER NOT NULL, line INTEGER NOT NULL, op INTEGER NOT NULL, ts INTEGER, side INTEGER NOT NULL, blk INTEGER NOT NULL, pos INTEGER NOT NULL, PRIMARY KEY(wallet,hour,line,op)) WITHOUT ROWID;
-CREATE TABLE IF NOT EXISTS wallet_trades_hours(hour INTEGER PRIMARY KEY);";
+CREATE TABLE IF NOT EXISTS wallet_trades_hours(hour INTEGER PRIMARY KEY, revision TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS wallet_trades_wallets(hour INTEGER NOT NULL, wallet INTEGER NOT NULL, PRIMARY KEY(hour,wallet)) WITHOUT ROWID;";
+/// Revision of an `hours` row, as stored in `wallet_trades_hours.revision`.
+const REVISION: &str = "h.name||':'||h.rows||':'||h.blocks||':'||h.data_bytes||':'||h.receipt";
 pub const BUY: i64 = 0;
 pub const SELL: i64 = 1;
 pub const SKIPPED: i64 = 2;
@@ -78,14 +87,18 @@ pub fn row_trades(row: &Value, hour: i64, blk: u32, pos: u32, out: &mut Vec<(Str
     }
 }
 
-/// Writes the trades of one hour and marks it indexed (inside the caller's transaction).
+/// Replaces the trades of one hour and records its current revision. Runs inside
+/// the caller's transaction, after the `hours` row of the hour is written.
+/// A duplicate (hour, line, op) for a wallet is an error, never an overwrite.
 pub fn insert_hour<'a>(
     db: &Connection,
     hour: i64,
     trades: impl IntoIterator<Item = (u32, &'a Trade)>,
 ) -> Result<u64> {
-    let mut st =
-        db.prepare_cached("INSERT OR REPLACE INTO wallet_trades VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
+    delete_hours(db, hour, hour + 1)?;
+    let mut st = db.prepare_cached("INSERT INTO wallet_trades VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
+    let mut present =
+        db.prepare_cached("INSERT OR IGNORE INTO wallet_trades_wallets VALUES(?1,?2)")?;
     let mut n = 0;
     for (w, t) in trades {
         st.execute(params![
@@ -97,43 +110,58 @@ pub fn insert_hour<'a>(
             t.side,
             t.blk,
             t.pos
-        ])?;
+        ])
+        .with_context(|| format!("wallet_trades hour {hour} line {} op {}", t.line, t.op))?;
+        present.execute(params![hour, w])?;
         n += 1;
     }
-    db.execute(
-        "INSERT OR REPLACE INTO wallet_trades_hours VALUES(?1)",
+    let marked = db.execute(
+        &format!(
+            "INSERT INTO wallet_trades_hours SELECT h.hour,{REVISION} FROM hours h WHERE h.hour=?1"
+        ),
         [hour],
     )?;
+    ensure!(marked == 1, "wallet_trades: hour {hour} is not stored");
     Ok(n)
 }
 
-/// Removes hours `[from, to)` for the wallets posted in `wallet_days` on those
-/// days. Must run before the `wallet_days` rows are deleted.
+/// Removes every indexed row of hours `[from, to)`, whatever wrote them.
 pub fn delete_hours(db: &Connection, from: i64, to: i64) -> Result<()> {
     db.execute(
-        "DELETE FROM wallet_trades WHERE wallet IN (SELECT DISTINCT wallet FROM wallet_days WHERE day>=?1 AND day<=?2) AND hour>=?3 AND hour<?4",
-        params![from.div_euclid(24), (to - 1).div_euclid(24), from, to],
-    )?;
-    db.execute(
-        "DELETE FROM wallet_trades_hours WHERE hour>=?1 AND hour<?2",
+        "DELETE FROM wallet_trades WHERE (wallet,hour) IN (SELECT wallet,hour FROM wallet_trades_wallets WHERE hour>=?1 AND hour<?2)",
         [from, to],
     )?;
+    for t in ["wallet_trades_wallets", "wallet_trades_hours"] {
+        db.execute(
+            &format!("DELETE FROM {t} WHERE hour>=?1 AND hour<?2"),
+            [from, to],
+        )?;
+    }
     Ok(())
 }
 
-/// True once every stored hour is indexed.
-pub fn ready(db: &Connection) -> Result<bool> {
+/// True when every stored hour in `[from, to)` is indexed at its current revision.
+/// Bounded by the hours of the range (primary-key lookups), not by the store.
+pub fn ready_range(db: &Connection, from: i64, to: i64) -> Result<bool> {
     let has: bool = db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='wallet_trades_hours')",
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='wallet_trades_wallets')",
         [],
         |r| r.get(0),
     )?;
     Ok(has
         && db.query_row(
-            "SELECT NOT EXISTS(SELECT 1 FROM hours WHERE hour NOT IN (SELECT hour FROM wallet_trades_hours))",
-            [],
+            &format!(
+                "SELECT NOT EXISTS(SELECT 1 FROM hours h LEFT JOIN wallet_trades_hours w ON w.hour=h.hour
+                 WHERE h.hour>=?1 AND h.hour<?2 AND (w.revision IS NULL OR w.revision!={REVISION}))"
+            ),
+            [from, to],
             |r| r.get(0),
         )?)
+}
+
+/// True once every stored hour is indexed at its current revision.
+pub fn ready(db: &Connection) -> Result<bool> {
+    ready_range(db, i64::MIN, i64::MAX)
 }
 
 /// Trades of a stored hour, read from its blocks, with dictionary wallet ids.
@@ -171,52 +199,69 @@ fn revision(db: &Connection, hour: i64) -> Result<Option<Revision>> {
 }
 
 /// Builds the table on an existing store, one transaction per hour, most recent
-/// hour first. Indexed hours are skipped, so the command is idempotent and can be
-/// interrupted and rerun. Safe beside the live writer: an hour replaced or
-/// removed while it was being read is left to the writer, which indexes it.
+/// hour first. Hours already indexed at their current revision are skipped, so the
+/// command is idempotent and can be interrupted and rerun; an hour whose revision
+/// changed (rewritten by a binary that does not maintain the table) is reindexed.
+/// Beside the live writer, an hour replaced or removed while it was being read is
+/// retried once on a fresh snapshot, then left to the next run or to the writer.
 pub fn migrate(dir: &Path, max_hours: Option<usize>) -> Result<Value> {
     let started = Instant::now();
     let db = Connection::open(dir.join("index.sqlite"))?;
     db.busy_timeout(std::time::Duration::from_secs(60))?;
     db.execute_batch(SCHEMA)?;
     let todo: Vec<i64> = db
-        .prepare("SELECT hour FROM hours WHERE hour NOT IN (SELECT hour FROM wallet_trades_hours) ORDER BY hour DESC")?
+        .prepare(&format!(
+            "SELECT h.hour FROM hours h LEFT JOIN wallet_trades_hours w ON w.hour=h.hour
+             WHERE w.revision IS NULL OR w.revision!={REVISION} ORDER BY h.hour DESC"
+        ))?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let (mut hours, mut trades, mut raced) = (0u64, 0u64, 0u64);
+    let mut store = Store::open(dir)?;
     for &hour in todo.iter().take(max_hours.unwrap_or(usize::MAX)) {
-        let Some(before) = revision(&db, hour)? else {
-            continue;
-        };
         let t0 = Instant::now();
-        let rows = {
-            let mut s = Store::open(dir)?;
-            if !s.hours.contains_key(&hour) {
+        let mut indexed = None;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                store = Store::open(dir)?;
+            }
+            let Some(before) = revision(&db, hour)? else {
+                break;
+            };
+            if !store.hours.contains_key(&hour)
+                || revision(&store.db, hour)? != Some(before.clone())
+            {
                 continue;
             }
-            hour_trades(&mut s, hour)?
-        };
-        let tx =
-            rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
-        let done: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM wallet_trades_hours WHERE hour=?1)",
-            [hour],
-            |r| r.get(0),
-        )?;
-        if done || revision(&tx, hour)? != Some(before.clone()) {
+            let rows = hour_trades(&mut store, hour)?;
+            let tx = rusqlite::Transaction::new_unchecked(
+                &db,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            if revision(&tx, hour)? != Some(before.clone()) {
+                continue;
+            }
+            let n = insert_hour(&tx, hour, rows.iter().map(|(w, t)| (*w, t)))?;
+            tx.commit()?;
+            indexed = Some((before.0, n));
+            break;
+        }
+        let Some((name, n)) = indexed else {
             raced += 1;
             continue;
-        }
-        trades += insert_hour(&tx, hour, rows.iter().map(|(w, t)| (*w, t)))?;
-        tx.commit()?;
+        };
         hours += 1;
+        trades += n;
         eprintln!(
             "{}",
-            json!({"wallet_trades_indexed": before.0, "trades": rows.len(), "seconds": t0.elapsed().as_secs_f64()})
+            json!({"wallet_trades_indexed": name, "trades": n, "seconds": t0.elapsed().as_secs_f64()})
         );
     }
     let remaining: i64 = db.query_row(
-        "SELECT count(*) FROM hours WHERE hour NOT IN (SELECT hour FROM wallet_trades_hours)",
+        &format!(
+            "SELECT count(*) FROM hours h LEFT JOIN wallet_trades_hours w ON w.hour=h.hour
+             WHERE w.revision IS NULL OR w.revision!={REVISION}"
+        ),
         [],
         |r| r.get(0),
     )?;

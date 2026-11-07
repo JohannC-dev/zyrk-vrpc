@@ -1598,12 +1598,7 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
             g.0.remove(k);
         }
     }
-    let first_hour: Option<i64> = t.query_row("SELECT min(hour) FROM hours", [], |r| r.get(0))?;
-    wallet_trades::delete_hours(
-        &t,
-        first_hour.unwrap_or(0).min(first_day * 24),
-        first_day * 24,
-    )?;
+    wallet_trades::delete_hours(&t, i64::MIN, first_day * 24)?;
     t.execute("DELETE FROM token_days WHERE day < ?1", [first_day])?;
     t.execute("DELETE FROM wallet_days WHERE day < ?1", [first_day])?;
     t.execute("DELETE FROM blocks WHERE hour < ?1", [first_day * 24])?;
@@ -2479,6 +2474,40 @@ mod wallet_trades_tests {
                 }
             }
         }
+        // Provider order across hours and pages: (hour, line, op) strictly increasing.
+        for pages in &with_table {
+            let keys: Vec<(String, u64)> = pages
+                .iter()
+                .flat_map(|v| v["items"].as_array().unwrap().clone())
+                .map(|x| {
+                    let ord = x["order"]["ord"].as_str().unwrap().to_owned();
+                    let mut k = ord.split(':').map(|n| n.parse::<u64>().unwrap());
+                    let h = k.next().unwrap();
+                    (
+                        format!("{h:012}"),
+                        k.next().unwrap() * 1000 + k.next().unwrap(),
+                    )
+                })
+                .collect();
+            assert!(keys.windows(2).all(|w| w[0] < w[1]), "{keys:?}");
+        }
+        assert!(with_table.iter().any(|pages| {
+            pages
+                .iter()
+                .flat_map(|v| v["items"].as_array().unwrap().clone())
+                .map(|x| {
+                    x["order"]["ord"]
+                        .as_str()
+                        .unwrap()
+                        .split(':')
+                        .next()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                >= 3
+        }));
         assert!(
             with_table
                 .iter()

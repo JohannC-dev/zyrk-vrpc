@@ -25,9 +25,11 @@ Transport HTTP privé, `Authorization: Bearer <INTERNAL_TOKEN>` d'au moins
 
 Chaque requête ouvre une connexion THP2 en lecture seule et un instantané de
 l'index. Les lectures utilisent `token_days`, `wallet_days`, `blocks`,
-`addrs.bin` et les bougies existantes. Aucun index secondaire ni table
-`operations`, `canonical_trades`, `slot_proofs`, `minute_volume` ou
-`token_totals` n'est créé.
+`addrs.bin` et les bougies existantes. Les listes wallet utilisent en plus
+`wallet_trades`, un index d'ordre et de position par wallet maintenu par le
+collecteur (voir DESIGN.md). Sans cet index à jour pour la fenêtre, elles
+gardent le parcours des blocs. Aucune table `operations`, `canonical_trades`,
+`slot_proofs`, `minute_volume` ou `token_totals` n'est créée.
 
 `order.ord` est une chaîne `heure:ligneFournisseur:indexBreakdown`, triée par
 ses composantes numériques. `txIndex` et `eventIndex` sont retirés. L'identité
@@ -53,6 +55,12 @@ fenêtre qui les dépasse est incomplète ; le client doit demander
 `allow_partial=true` ou attendre le scellement. La couverture expose
 `sealedUntilMs`, `unsealed`, `retentionHorizonMs`, les heures absentes, les
 `gaps` du collecteur et les erreurs de normalisation rencontrées.
+Pour `wallets/{w}/buys` et `wallets/{w}/operations`, `normalizationSkipped`
+(et donc `complete`/`partial`) ne compte que les opérations achat/vente **de
+ce wallet** rejetées par la normalisation, entre le curseur et la fin de la
+page. Une opération malformée d'un autre trader, même dans la même ligne ou le
+même bloc, ne rend plus la page du wallet incomplète. Les listes par token
+gardent le décompte de toutes les lignes parcourues.
 Les anciens compteurs de finalité sont retirés.
 
 Pendant la collecte automatique, les heures manquantes dans la rétention ou

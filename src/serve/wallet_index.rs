@@ -2,13 +2,15 @@
 //! table, then only the blocks holding the page rows are decoded, each once.
 use super::{
     ops,
-    query::{HOUR, Params, check_work, cursor, generation, operation, require_coverage},
+    query::{
+        HOUR, Params, check_work, cursor, generation, operation, provider_line, require_coverage,
+    },
 };
 use crate::{
     thp2::Store,
     wallet_trades::{self, BUY, SKIPPED},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use rusqlite::params;
 use serde_json::{Value, json};
 use std::time::Instant;
@@ -31,12 +33,12 @@ pub(super) fn page(
     mut cov: Value,
     p: &Params,
 ) -> Result<Option<Value>> {
-    if !wallet_trades::ready(&s.db)? {
-        return Ok(None);
-    }
     // Same hour range as the day postings of the block scan.
     let lo = (r.since / HOUR / 24 - 1) * 24;
     let hi = (r.until / HOUR / 24 + 2) * 24;
+    if !wallet_trades::ready_range(&s.db, lo, hi)? {
+        return Ok(None);
+    }
     let mut found: Vec<(i64, u64, u64, u32, usize)> = Vec::new();
     let mut skipped = 0u64;
     let mut more = false;
@@ -88,6 +90,9 @@ pub(super) fn page(
             .1
             .get(pos)
             .context("wallet_trades row out of block")?;
+        if provider_line(row) != Some(line) {
+            bail!("wallet_trades out of sync with blocks");
+        }
         ops.clear();
         ops::row_ops(row, &mut ops);
         let o = ops
