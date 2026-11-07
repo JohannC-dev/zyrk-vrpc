@@ -233,7 +233,11 @@ test("expiry also removes results from the persistent record", async () => {
         )
       ).id,
     );
-    f.store.expire(Date.now() + limits.resultTtlMs + 1);
+    await perform(
+      f.store.atomically(() =>
+        f.store.expire(Date.now() + limits.resultTtlMs + 1),
+      ),
+    );
     assert.equal(f.store.job("alice", result.id)?.status, "expired");
     assert.ok(
       !JSON.stringify(f.store.job("alice", result.id)).includes('"secret"'),
@@ -607,12 +611,16 @@ test("a restarted service retries the interrupted attempt with its pinned versio
         "restart",
       ),
     );
-    f.store.putJob({
-      ...job,
-      status: "running",
-      startedAt: Date.now(),
-      attempt: 1,
-    });
+    await perform(
+      f.store.atomically(() =>
+        f.store.putJob({
+          ...job,
+          status: "running",
+          startedAt: Date.now(),
+          attempt: 1,
+        }),
+      ),
+    );
     const recovered = await perform(Engine.make(f.store, f.engine.upstream));
     const result = await settle(recovered, job.id);
     assert.equal(result.status, "succeeded");
@@ -641,12 +649,16 @@ test("restart recovery rolls back a terminal failure if its completion cannot be
         "restart-failure",
       ),
     );
-    f.store.putJob({
-      ...job,
-      status: "running",
-      startedAt: Date.now(),
-      attempt: 3,
-    });
+    await perform(
+      f.store.atomically(() =>
+        f.store.putJob({
+          ...job,
+          status: "running",
+          startedAt: Date.now(),
+          attempt: 3,
+        }),
+      ),
+    );
     const before = f.store.stream("alice", 0);
     f.store.db.exec(
       "CREATE TRIGGER reject_completion BEFORE INSERT ON jobs WHEN NEW.id LIKE '%:completion' BEGIN SELECT RAISE(ABORT, 'completion rejected'); END",
@@ -864,7 +876,11 @@ test("private stream carries live user events, replay cursors and redaction afte
     assert.ok(
       !JSON.stringify(f.store.stream("alice", 0)).includes("sensitive"),
     );
-    f.store.expire(Date.now() + limits.resultTtlMs + 1);
+    await perform(
+      f.store.atomically(() =>
+        f.store.expire(Date.now() + limits.resultTtlMs + 1),
+      ),
+    );
     assert.ok(
       JSON.stringify(f.store.stream("alice", 0)).includes('"gap":true'),
     );

@@ -70,7 +70,7 @@ export class Store {
     `);
   }
   /** Runs `run` in one transaction; joins the enclosing one if already inside it. */
-  transaction<T>(run: () => T): T {
+  private transaction<T>(run: () => T): T {
     if (this.db.isTransaction) return run();
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -259,76 +259,67 @@ export class Store {
     );
   }
   claimJob(account: string, id: string, now = Date.now()): Job | undefined {
-    return this.transaction(() => {
-      const job = this.job(account, id);
-      if (job?.status !== "queued" || job.availableAt > now) return;
-      const running: Job = {
-        ...job,
-        status: "running",
-        startedAt: now,
-        attempt: job.attempt + 1,
-      };
-      this.putJob(running);
-      return running;
-    });
+    const job = this.job(account, id);
+    if (job?.status !== "queued" || job.availableAt > now) return;
+    const running: Job = {
+      ...job,
+      status: "running",
+      startedAt: now,
+      attempt: job.attempt + 1,
+    };
+    this.putJob(running);
+    return running;
   }
   cancelJob(account: string, id: string): Job | undefined {
-    const cancel = (): Job | undefined => {
-      let job = this.job(account, id);
-      while (job?.status === "continued")
-        job = this.job(account, job.nextExecutionId);
-      if (!job) throw fault("program", "execution_not_found");
-      if (job.status !== "running" && job.status !== "queued") return;
-      const cancelled: Job = {
-        ...job,
-        status: "cancelled",
-        args: null,
-        logs: [],
-        endedAt: Date.now(),
-      };
-      this.putJob(cancelled);
-      return cancelled;
+    let job = this.job(account, id);
+    while (job?.status === "continued")
+      job = this.job(account, job.nextExecutionId);
+    if (!job) throw fault("program", "execution_not_found");
+    if (job.status !== "running" && job.status !== "queued") return;
+    const cancelled: Job = {
+      ...job,
+      status: "cancelled",
+      args: null,
+      logs: [],
+      endedAt: Date.now(),
     };
-    return this.db.isTransaction ? cancel() : this.transaction(cancel);
+    this.putJob(cancelled);
+    return cancelled;
   }
   putJob(job: Job): void {
     const parsed = encodeJob(job);
-    const write = () => {
-      const previous = this.job(parsed.account, parsed.id);
-      this.db
-        .prepare(
-          "INSERT INTO jobs VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,body=excluded.body",
-        )
-        .run(
-          parsed.id,
-          parsed.account,
-          parsed.program,
-          parsed.status,
-          parsed.createdAt,
-          JSON.stringify(parsed),
-        );
-      if (
-        previous?.status !== parsed.status ||
-        previous?.attempt !== parsed.attempt
-      ) {
-        if (["acknowledged", "expired", "cancelled"].includes(parsed.status)) {
-          this.db
-            .prepare(
-              "UPDATE stream_events SET body=json_set(body,'$.data',json('{\"redacted\":true}')) WHERE account=? AND execution=?",
-            )
-            .run(parsed.account, parsed.id);
-        }
-        const data =
-          parsed.status === "succeeded"
-            ? { result: parsed.result, logs: parsed.logs }
-            : parsed.status === "failed"
-              ? { error: parsed.error }
-              : null;
-        this.emit(parsed, parsed.status, decodeJson(data));
+    const previous = this.job(parsed.account, parsed.id);
+    this.db
+      .prepare(
+        "INSERT INTO jobs VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET status=excluded.status,body=excluded.body",
+      )
+      .run(
+        parsed.id,
+        parsed.account,
+        parsed.program,
+        parsed.status,
+        parsed.createdAt,
+        JSON.stringify(parsed),
+      );
+    if (
+      previous?.status !== parsed.status ||
+      previous?.attempt !== parsed.attempt
+    ) {
+      if (["acknowledged", "expired", "cancelled"].includes(parsed.status)) {
+        this.db
+          .prepare(
+            "UPDATE stream_events SET body=json_set(body,'$.data',json('{\"redacted\":true}')) WHERE account=? AND execution=?",
+          )
+          .run(parsed.account, parsed.id);
       }
-    };
-    if (this.db.isTransaction) write();
-    else this.transaction(write);
+      const data =
+        parsed.status === "succeeded"
+          ? { result: parsed.result, logs: parsed.logs }
+          : parsed.status === "failed"
+            ? { error: parsed.error }
+            : null;
+      this.emit(parsed, parsed.status, decodeJson(data));
+    }
   }
   emit(job: Job, kind: string, data: JsonValue): void {
     const event = {
@@ -513,16 +504,14 @@ export class Store {
         "DELETE FROM workflow_usage WHERE id NOT IN (SELECT json_extract(body,'$.workflow') FROM jobs)",
       )
       .run();
-    this.transaction(() => {
-      this.db
-        .prepare(
-          `UPDATE stream_heads SET pruned=MAX(pruned,COALESCE((SELECT MAX(seq) FROM stream_events WHERE stream_events.account=stream_heads.account AND created<?),0))`,
-        )
-        .run(now - 15 * 60000);
-      this.db
-        .prepare("DELETE FROM stream_events WHERE created<?")
-        .run(now - 15 * 60000);
-    });
+    this.db
+      .prepare(
+        `UPDATE stream_heads SET pruned=MAX(pruned,COALESCE((SELECT MAX(seq) FROM stream_events WHERE stream_events.account=stream_heads.account AND created<?),0))`,
+      )
+      .run(now - 15 * 60000);
+    this.db
+      .prepare("DELETE FROM stream_events WHERE created<?")
+      .run(now - 15 * 60000);
   }
   close(): void {
     this.db.close();

@@ -77,12 +77,10 @@ export class Engine {
   private recover(): void {
     for (const job of this.store.activeJobs())
       if (job.status === "running")
-        this.store.transaction(() => {
-          failJob(this, job, {
-            kind: "infrastructure",
-            code: "service_restarted",
-            message: "Execution process was interrupted",
-          });
+        failJob(this, job, {
+          kind: "infrastructure",
+          code: "service_restarted",
+          message: "Execution process was interrupted",
         });
   }
   private key(account: string, program: string): string {
@@ -330,10 +328,8 @@ export class Engine {
       version: program.version,
       ...request,
     });
-    this.store.transaction(() => {
-      this.store.putJob(job);
-      this.store.remember(account, programName, token, job.id);
-    });
+    this.store.putJob(job);
+    this.store.remember(account, programName, token, job.id);
     return job;
   }
   cancel(account: string, id: string) {
