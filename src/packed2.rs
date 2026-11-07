@@ -238,7 +238,7 @@ pub fn encode_with(
 // Dictionary entry, resolved on first use by a wanted value.
 enum Word<'a> {
     Text(String),
-    Local(&'a [u8]),
+    Local(&'a str),
     Base58(&'a [u8]),
     External(u32),
 }
@@ -284,16 +284,25 @@ impl<'a> Reader<'a> {
         let n = self.count()?;
         self.take(n)
     }
-    fn resolve(&mut self, id: usize) -> Result<String> {
+    /// Resolves the word in place; returns its length.
+    fn settle(&mut self, id: usize) -> Result<usize> {
         let entry = self.dictionary.get_mut(id).context("dictionary index")?;
         let text = match entry {
-            Word::Text(s) => return Ok(s.clone()),
-            Word::Local(b) => std::str::from_utf8(b)?.to_owned(),
+            Word::Text(s) => return Ok(s.len()),
+            Word::Local(s) => (*s).to_owned(),
             Word::Base58(b) => bs58::encode(b).into_string(),
             Word::External(e) => (self.external)(*e)?,
         };
-        *entry = Word::Text(text.clone());
-        Ok(text)
+        let len = text.len();
+        *entry = Word::Text(text);
+        Ok(len)
+    }
+    fn resolve(&mut self, id: usize) -> Result<String> {
+        self.settle(id)?;
+        match &self.dictionary[id] {
+            Word::Text(s) => Ok(s.clone()),
+            _ => unreachable!(),
+        }
     }
     /// Dictionary word, resolved only when `want`.
     fn word(&mut self, want: bool) -> Result<Option<String>> {
@@ -521,15 +530,22 @@ fn reader<'a>(
     let mut string_bytes = 0usize;
     for _ in 0..size {
         let word = match reader.byte()? {
-            0 => Word::Local(reader.raw_string()?),
+            // Local words are checked up front on both paths: UTF-8 and budget.
+            0 => {
+                let s = std::str::from_utf8(reader.raw_string()?)?;
+                if !eager {
+                    string_bytes += s.len();
+                    ensure!(string_bytes <= MAX_BYTES, "dictionary budget exceeded");
+                }
+                Word::Local(s)
+            }
             1 => Word::External(u32::try_from(reader.uint()?)?),
             t @ (32 | 64) => Word::Base58(reader.take(t as usize)?),
             _ => bail!("dictionary tag"),
         };
         reader.dictionary.push(word);
         if eager {
-            let s = reader.resolve(reader.dictionary.len() - 1)?;
-            string_bytes += s.len();
+            string_bytes += reader.settle(reader.dictionary.len() - 1)?;
             ensure!(string_bytes <= MAX_BYTES, "dictionary budget exceeded");
         }
     }
@@ -559,9 +575,11 @@ pub fn row_count(data: &[u8]) -> Result<usize> {
     reader.count()
 }
 
-/// The rows at `rows` (any order, duplicates allowed), equal to
-/// `decode_with(data, external)?[r]` for each `r`. The frame is still parsed
+/// The rows at `rows` (any order, duplicates allowed). The frame is still parsed
 /// in full, but values and dictionary words are only built for these rows.
+/// For a valid frame, equal to `decode_with(data, external)?[r]` for each `r`.
+/// On a corrupt frame it may succeed where `decode_with` fails: the values of
+/// skipped rows (numbers, external and base58 words) are not validated.
 pub fn decode_rows(
     data: &[u8],
     rows: &[u32],

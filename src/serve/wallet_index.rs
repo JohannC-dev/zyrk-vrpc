@@ -7,7 +7,7 @@ use super::{
     query::{HOUR, SkipKey, check_work, operation, provider_line, wallet_skip},
 };
 use crate::{
-    thp2::Store,
+    thp2::{RowOutOfBlock, Store},
     wallet_trades::{self, BUY, SKIPPED},
 };
 use anyhow::{Context, Result, bail};
@@ -115,9 +115,13 @@ impl<'a> Index<'a> {
         for group in found.chunk_by(|a, b| a.2 == b.2) {
             check_work(start, s.blocks_read + frames_read)?;
             let positions: Vec<u32> = group.iter().map(|f| f.3).collect();
-            let rows = s
-                .block_rows(hour, group[0].2, &positions)
-                .context("wallet_trades row out of block")?;
+            let rows = s.block_rows(hour, group[0].2, &positions).map_err(|e| {
+                if e.is::<RowOutOfBlock>() {
+                    e.context("wallet_trades row out of block")
+                } else {
+                    e
+                }
+            })?;
             for (&(line, op, ..), row) in group.iter().zip(&rows) {
                 if provider_line(row) != Some(line) {
                     bail!("wallet_trades out of sync with blocks");

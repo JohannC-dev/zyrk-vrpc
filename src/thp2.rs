@@ -23,6 +23,18 @@ CREATE TABLE blocks(hour INTEGER NOT NULL, id INTEGER NOT NULL, offset INTEGER N
 CREATE TABLE keys(addr BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE token_days(mint INTEGER NOT NULL, day INTEGER NOT NULL, blocks BLOB NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day)) WITHOUT ROWID;
 CREATE TABLE wallet_days(wallet INTEGER NOT NULL, day INTEGER NOT NULL, postings BLOB NOT NULL, PRIMARY KEY(wallet,day)) WITHOUT ROWID;";
+/// A requested position past the rows of the block (`Store::block_rows`).
+#[derive(Debug)]
+pub struct RowOutOfBlock {
+    pub position: u32,
+    pub rows: u32,
+}
+impl std::fmt::Display for RowOutOfBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "row {} out of block ({} rows)", self.position, self.rows)
+    }
+}
+impl std::error::Error for RowOutOfBlock {}
 pub struct Store {
     dir: PathBuf,
     pub db: Connection,
@@ -196,10 +208,21 @@ impl Store {
         if let Some(c) = self.cache.as_ref().filter(|c| c.0 == (hour, id)) {
             return positions
                 .iter()
-                .map(|&p| c.2.get(p as usize).cloned().context("row out of block"))
+                .map(|&p| {
+                    c.2.get(p as usize).cloned().ok_or_else(|| {
+                        RowOutOfBlock {
+                            position: p,
+                            rows: c.2.len() as u32,
+                        }
+                        .into()
+                    })
+                })
                 .collect();
         }
         let (rows, row_start, raw, length) = self.frame(hour, id)?;
+        if let Some(&p) = positions.iter().find(|p| **p >= rows) {
+            return Err(RowOutOfBlock { position: p, rows }.into());
+        }
         ensure!(packed2::row_count(&raw)? == rows as usize, "block rows");
         let decoded = packed2::decode_rows(&raw, positions, &Self::external(&self.addrs))?;
         let w = self.widths[&hour];

@@ -273,3 +273,58 @@ fn block_rows_on_serve_fixtures() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn skipped_literal_number_between_wanted_decimals() -> Result<()> {
+    // 1e-9 and 1E-9 are stored as literals (mode 1): skipping them must keep
+    // the delta chain of the decimal numbers around them.
+    let rows: Vec<Value> = serde_json::from_str(
+        r#"[{"n":1.5},{"n":1e-9},{"n":2.25},{"n":1E-9,"m":[3e7,4.75]},{"n":-7.125,"m":[8.5]}]"#,
+    )?;
+    let raw = packed2::encode(&rows)?;
+    let none = |_| unreachable!();
+    assert_eq!(packed2::decode_with(&raw, &none)?, rows);
+    assert_eq!(
+        packed2::decode_rows(&raw, &[0, 2], &none)?,
+        [rows[0].clone(), rows[2].clone()]
+    );
+    assert_eq!(
+        packed2::decode_rows(&raw, &[4, 2], &none)?,
+        [rows[4].clone(), rows[2].clone()]
+    );
+    assert_eq!(
+        packed2::decode_rows(&raw, &[3, 1], &none)?,
+        [rows[3].clone(), rows[1].clone()]
+    );
+    Ok(())
+}
+
+#[test]
+fn decode_rows_checks_local_words_up_front() -> Result<()> {
+    // Invalid UTF-8 in an unused local word fails on both paths.
+    let mut raw = packed2::encode(&[json!("ab"), json!(1)])?;
+    let at = raw.windows(2).position(|w| w == b"ab").unwrap();
+    raw[at] = 0xff;
+    let none = |_| unreachable!();
+    assert!(packed2::decode_with(&raw, &none).is_err());
+    assert!(packed2::decode_rows(&raw, &[1], &none).is_err());
+    Ok(())
+}
+
+#[test]
+fn block_rows_out_of_bounds_is_typed() -> Result<()> {
+    let dir = store(&synthetic(10, 1, 2), 4, 64)?;
+    let mut s = Store::open(dir.path())?;
+    assert!(
+        s.block_rows(HOUR, 2, &[2])
+            .unwrap_err()
+            .is::<token_history::thp2::RowOutOfBlock>()
+    );
+    s.block(HOUR, 2)?;
+    assert!(
+        s.block_rows(HOUR, 2, &[2])
+            .unwrap_err()
+            .is::<token_history::thp2::RowOutOfBlock>()
+    );
+    Ok(())
+}
