@@ -15,7 +15,7 @@ import {
   fault,
   limits,
 } from "./protocol.js";
-import { attempt, type Job } from "./store.js";
+import type { Job } from "./store.js";
 
 function summary(job: Job) {
   return {
@@ -111,7 +111,7 @@ const route = Effect.fnUntraced(function* (
     "x-functions-account",
   )(request.headers["x-functions-account"]);
   yield* engine.authorize(account);
-  const store = engine.store;
+  const { fx } = engine;
   const path = url.pathname.split("/").filter(Boolean);
   if (path[0] !== "v1") return ok(404, { error: "not_found" });
   const method = request.method;
@@ -125,15 +125,15 @@ const route = Effect.fnUntraced(function* (
           message: "after_seq must be a non-negative safe integer",
         });
     }
-    return ok(200, yield* attempt(() => store.stream(account, cursor)));
+    return ok(200, yield* fx.stream(account, cursor));
   }
   if (path[1] === "measurements" && method === "GET" && path.length === 2)
-    return ok(200, yield* attempt(() => store.measurements(account)));
+    return ok(200, yield* fx.measurements(account));
   if (path[1] === "programs") {
     if (path.length === 2 && method === "GET")
       return ok(
         200,
-        (yield* attempt(() => store.programs(account))).map((p) => ({
+        (yield* fx.programs(account)).map((p) => ({
           name: p.name,
           version: p.version,
           stateVersion: p.stateVersion,
@@ -148,20 +148,19 @@ const route = Effect.fnUntraced(function* (
         yield* engine.deploy(account, program, payload.code, payload.force),
       );
     }
-    const stored = yield* attempt(() => store.program(account, program));
+    const stored = yield* fx.program(account, program);
     if (!stored) return ok(404, { error: "program_not_found" });
-    if (path.length === 3 && method === "GET")
-      return ok(
-        200,
-        yield* attempt(() => ({
-          name: stored.name,
-          version: stored.version,
-          stateVersion: stored.stateVersion,
-          paused: stored.paused,
-          manifest: store.version(account, program, stored.version).manifest,
-          subscriptions: store.subscriptions(account, program),
-        })),
-      );
+    if (path.length === 3 && method === "GET") {
+      const { manifest, subscriptions } = yield* fx.describe(stored);
+      return ok(200, {
+        name: stored.name,
+        version: stored.version,
+        stateVersion: stored.stateVersion,
+        paused: stored.paused,
+        manifest,
+        subscriptions,
+      });
+    }
     if (path[3] === "invoke" && path.length === 4 && method === "POST") {
       const { requestId, ...invocation } = yield* decodeBody(
         request,
@@ -169,42 +168,30 @@ const route = Effect.fnUntraced(function* (
       );
       return ok(
         202,
-        summary(
-          yield* attempt(() =>
-            engine.launch(account, program, invocation, requestId),
-          ),
-        ),
+        summary(yield* fx.launch(account, program, invocation, requestId)),
       );
     }
     if (path[3] === "executions" && path.length === 4 && method === "GET")
-      return ok(
-        200,
-        (yield* attempt(() => store.jobs(account, program))).map(summary),
-      );
+      return ok(200, (yield* fx.jobs(account, program)).map(summary));
     if (path[3] === "pause" && path.length === 4 && method === "POST") {
       const payload = yield* decodeBody(request, PauseBody);
       if (engine.deploying.has(engine.key(account, program)))
         return yield* fault("program", "deployment_in_progress");
-      yield* attempt(() =>
-        store.putProgram({ ...stored, paused: payload.paused }),
-      );
+      yield* fx.setPaused(stored, payload.paused);
       return ok(200, { paused: payload.paused });
     }
   }
   if (path[1] === "executions" && path[2]) {
     const id = yield* decodeInputEffect(ExecutionId, "execution id")(path[2]);
-    const job = yield* attempt(() => {
-      store.expire();
-      return store.job(account, id);
-    });
+    const job = yield* fx.execution(account, id);
     if (!job) return ok(404, { error: "execution_not_found" });
     if (path.length === 3 && method === "GET") return ok(200, toJson(job));
     if (path.length === 4 && path[3] === "cancel" && method === "POST") {
-      yield* attempt(() => engine.cancel(account, id));
+      yield* fx.cancel(account, id);
       return ok(200, { ok: true });
     }
     if (path.length === 4 && path[3] === "ack" && method === "POST") {
-      yield* attempt(() => engine.acknowledge(account, id));
+      yield* fx.acknowledge(account, id);
       return ok(200, { ok: true });
     }
   }
