@@ -27,7 +27,8 @@ après `liveUntilMs`) peut encore s'y ajouter, et une réparation peut remplacer
 l'heure (voir [CONTRACT.md](CONTRACT.md#heures-ouvertes)). Sans
 `allow_partial=true`, une couverture incomplète répond `409 partial_coverage`,
 ou `503 history_preparing` avec `retryAfterSeconds: 1` quand seule la toute
-dernière seconde manque.
+dernière seconde manque (`until` au plus 2 s après `liveUntilMs`), sinon 30
+(par exemple pour un `until_ms` dans le futur).
 
 ## Historique d'un token
 
@@ -63,7 +64,8 @@ le wallet est `trader`, sans déduplication par token.
 
 `GET /v1/tokens/{mint}/totals?quote` renvoie `cumulativeRaw`,
 `sinceCreation.complete`, `asOfMs` et `scope` : `retained_sealed_and_open_hours`
-quand les heures ouvertes sont lues (`asOfMs = liveUntilMs`), sinon
+quand les heures ouvertes sont lues (`asOfMs` = `liveUntilMs` relu après le
+comptage, jamais antérieur à une ligne comptée), sinon
 `retained_sealed_hours`. La somme couvre seulement les bougies retenues et les
 heures ouvertes indexées. Elle vaut un cumul depuis
 création uniquement si la création est encore observable et la couverture

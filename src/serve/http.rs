@@ -20,9 +20,9 @@ use std::{
 };
 use tiny_http::{Header, Method, Request, Response, Server};
 
-pub const CONTRACT_VERSION: u32 = 2;
+pub const CONTRACT_VERSION: u32 = 3;
 /// Contract 1 required canonical RPC proofs and is intentionally not advertised.
-pub const CONTRACT_COMPATIBLE: &[u32] = &[2];
+pub const CONTRACT_COMPATIBLE: &[u32] = &[2, 3];
 pub const FUNCTIONS_QUERY_STEPS: u64 = 5_000_000;
 
 /// Bound work performed on behalf of hosted code, including scans returning few rows.

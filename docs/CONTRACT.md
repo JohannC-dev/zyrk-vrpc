@@ -1,9 +1,11 @@
 # Contrat interne Rust → Phoenix (`/internal/v1`)
 
-Le contrat courant est **2**, annoncé par `X-Contract-Version: 2`. Les chemins
+Le contrat courant est **3**, annoncé par `X-Contract-Version: 3`. Les chemins
 restent `/internal/v1`. `GET /internal/v1/contract` renvoie
-`{contract: 2, compatible: [2], storage: "THP2", order: "provider_hour_line_operation"}`.
-La gateway accepte seulement 2. Le contrat 1, qui promettait des preuves RPC et
+`{contract: 3, compatible: [2, 3], storage: "THP2", order: "provider_hour_line_operation"}`.
+La gateway accepte 2 et 3. Le contrat 3 ajoute les heures ouvertes aux cumuls
+(`scope: retained_sealed_and_open_hours`, `known` vrai dès une ligne ouverte) et
+`coverage.untilMs` ; il reste compatible avec les lecteurs du contrat 2. Le contrat 1, qui promettait des preuves RPC et
 un ordre canonique, n'est plus servi. Mettre Rust et Phoenix à jour pendant la
 même coupure ; une version incompatible reçoit `502 upstream_contract_mismatch`.
 
@@ -59,7 +61,8 @@ Les anciens compteurs de finalité sont retirés.
 
 Pendant la collecte automatique, les heures manquantes dans la rétention ou
 les trous en attente de réparation répondent `503 history_preparing`, avec
-`detail.message`, `detail.retryAfterSeconds: 30`, `detail.coverage`,
+`detail.message`, `detail.retryAfterSeconds: 30` (1 si seule la bordure live
+de ≤ 2 s manque), `detail.coverage`,
 `Retry-After: 30` et `Cache-Control: no-store`. La gateway conserve ce corps.
 `allow_partial=true` permet de lire les données disponibles avec `partial: true`,
 y compris sur les cumuls. Les réponses de couverture incluent `preparing`,
@@ -104,9 +107,12 @@ un cache borné à 128 Mio partage les trames récentes entre requêtes.
 * **Curseurs.** Sur une heure ouverte, la génération est `live`. Elle reste
   acceptée après le scellement si le reçu de l'heure indique la source journal
   (`(hour, _liveLine)`) : mêmes lignes, même ordre. Les lignes de la fenêtre de
-  passage écartées au scellement (déjà dans l'archive précédente) disparaissent
-  simplement de la suite. Un journal réécrit après crash garde ses lignes et
-  est réindexé.
+  passage (horodatées avant `handoff_ms`) ne sont jamais servies depuis l'heure
+  ouverte : l'archive précédente les contient normalement, et le scellement
+  écarte celles qu'il y trouve. Si le scellement en garde (`handoff_window_kept
+  > 0` dans le reçu, absent sur un ancien reçu), un curseur `live` sur l'heure
+  de passage reçoit `409 cursor_expired`. Un journal réécrit après crash garde
+  ses lignes et est réindexé.
 * **Réparation.** Une heure touchée par un trou de collecte est remplacée, une
   fois scellée, par l'archive PumpAPI, dont la numérotation (`_archiveLine`) et
   donc `ord`/`id` diffèrent. Tout curseur sur cette heure, `live` ou scellé,

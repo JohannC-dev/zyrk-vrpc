@@ -1693,8 +1693,23 @@ fn writer_pass(
             }
             let (mut window, mut dropped) = (0u64, 0u64);
             let t0 = Instant::now();
-            let receipt = json!({"source": "wss://stream.pumpapi.io/", "provider_order_only": true,
-                "identity": "(hour, _liveLine)", "hour_by": "event timestamp", "handoff_ms": handoff}).to_string();
+            let mut receipt = json!({"source": "wss://stream.pumpapi.io/", "provider_order_only": true,
+                "identity": "(hour, _liveLine)", "hour_by": "event timestamp", "handoff_ms": handoff});
+            if h == b {
+                // The open index withholds every window row; a live cursor on
+                // this hour stays valid only if the seal keeps none of them.
+                let mut kept = 0u64;
+                read_journal(&path, &mut |row| {
+                    if row["timestamp"].as_i64().is_some_and(|t| t < handoff)
+                        && !known.contains(&content_key(&row)?)
+                    {
+                        kept += 1;
+                    }
+                    Ok(())
+                })?;
+                receipt["handoff_window_kept"] = kept.into();
+            }
+            let receipt = receipt.to_string();
             let r = seal_hour(dir, &name, receipt, None, o, dict, &mut |emit| {
                 read_journal(&path, &mut |row| {
                     if row["timestamp"].as_i64().is_some_and(|t| t < handoff) {

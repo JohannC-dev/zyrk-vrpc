@@ -106,6 +106,7 @@ pub fn fixture(rows: &[Value]) -> Result<tempfile::TempDir> {
     fs::write(hdir.join("sigs.bin"), sigs)?;
     Ok(dir)
 }
+#[allow(dead_code)]
 pub fn params() -> token_history::serve::query::Params {
     token_history::serve::http::parse_query(&format!(
         "since_ms={START}&until_ms={}&limit=2",

@@ -150,7 +150,7 @@ pub fn coverage_live(s: &Store, live: &LiveCoverage, since: i64, until: i64) -> 
         json!({"complete":complete,
         "gaps":gaps,"retentionHorizonMs":horizon,"beforeRetention":since<horizon,
         "availableFromMs":available_from,"sealedUntilMs":end,"unsealed":until>end,
-        "liveUntilMs":live_until,"provisional":complete && until>end,"normalizationSkipped":0,
+        "liveUntilMs":live_until,"untilMs":until,"provisional":complete && until>end,"normalizationSkipped":0,
         "preparing":preparing,"ingestion":crate::ingestion::status(s.directory()),
         "basis":"provider_archive_and_collection_gaps","independentlyVerified":false}),
     )
@@ -179,11 +179,15 @@ fn require_coverage(cov: &Value, p: &Params) -> Result<bool> {
     }
     Ok(partial)
 }
-/// Only the live edge is missing: the next indexed second will likely cover it.
+/// Only the live edge (≤ 2 s) is missing: the next indexed second will likely cover it.
+/// A far-future `until` is not an edge: it waits on wall-clock time, not indexing.
 fn retry_after(cov: &Value) -> u64 {
     let edge = cov["gaps"].as_array().is_some_and(Vec::is_empty)
-        && cov["liveUntilMs"].is_i64()
-        && cov["beforeRetention"] == false;
+        && cov["beforeRetention"] == false
+        && cov["liveUntilMs"]
+            .as_i64()
+            .zip(cov["untilMs"].as_i64())
+            .is_some_and(|(served, until)| until - served <= 2000);
     if edge { 1 } else { 30 }
 }
 fn cursor(v: &Value) -> String {
@@ -278,11 +282,18 @@ enum OperationScope<'a> {
     WalletOperations(&'a str),
 }
 
-/// A sealed hour built from its live journal keeps the journal's lines.
+/// A sealed hour built from its live journal keeps the journal's lines. The
+/// handoff hour also gains the window rows the open index withheld, unless
+/// the seal kept none (`handoff_window_kept: 0`).
 fn sealed_from_live(s: &Store, hour: i64) -> Result<bool> {
     let receipt: String =
         s.db.query_row("SELECT receipt FROM hours WHERE hour=?1", [hour], |r| r.get(0))?;
-    Ok(receipt.contains("_liveLine"))
+    let r: Value = serde_json::from_str(&receipt).unwrap_or_default();
+    if r["identity"] != "(hour, _liveLine)" {
+        return Ok(false);
+    }
+    let handoff_hour = r["handoff_ms"].as_i64().map(|t| t.div_euclid(HOUR));
+    Ok(handoff_hour != Some(hour) || r["handoff_window_kept"] == 0)
 }
 
 struct Scan<'a> {
@@ -620,6 +631,7 @@ fn search(s: &Store, open: Option<&OpenHours>, p: &Params) -> Result<Value> {
         by_mint.into_iter().map(|(id, v)| (Err(id), v)).collect()
     } else {
         for (id, v) in by_mint {
+            check_work(start, 0)?;
             let e = by_address.entry(s.address(id)?).or_default();
             e.buy = e.buy.checked_add(v.buy).context("volume overflow")?;
             e.sell = e.sell.checked_add(v.sell).context("volume overflow")?;
@@ -758,6 +770,12 @@ fn totals(s: &mut Store, open: Option<&OpenHours>, mint: &str, p: &Params) -> Re
             creation_complete = complete;
         }
     }
+    // Open-hour rows may have arrived after `live` was read: take the edge again
+    // so `asOfMs` is never older than a counted row.
+    let live_until = match open.filter(|_| live_until.is_some()) {
+        Some(o) => o.coverage(&s.hours).until.max(live_until),
+        None => live_until,
+    };
     let as_of = live_until.map_or(until, |u| u.max(until));
     let cov = coverage_live(s, &live, created.unwrap_or(requested_since), requested_until)?;
     if cov["preparing"] == true {

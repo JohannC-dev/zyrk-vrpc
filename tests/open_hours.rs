@@ -242,6 +242,42 @@ fn seal_from_journal_keeps_live_cursors_but_archive_repair_expires_them() -> Res
         code(query::token_operations_live(&mut s, &open, MINT, &q).unwrap_err()),
         "cursor_expired"
     );
+    // Handoff hour: valid only if the seal kept no withheld window row.
+    for (receipt, ok) in [
+        (json!({"identity":"(hour, _liveLine)","handoff_ms":HOUR * H}), false),
+        (json!({"identity":"(hour, _liveLine)","handoff_ms":HOUR * H,"handoff_window_kept":1}), false),
+        (json!({"identity":"(hour, _liveLine)","handoff_ms":HOUR * H,"handoff_window_kept":0}), true),
+        (json!({"identity":"(hour, _liveLine)","handoff_ms":(HOUR - 1) * H}), true),
+    ] {
+        drop(s);
+        db.execute("UPDATE hours SET receipt=?1", [receipt.to_string()])?;
+        s = Store::snapshot(dir.path())?;
+        let r = query::token_operations_live(&mut s, &open, MINT, &q);
+        assert_eq!(r.is_ok(), ok, "{receipt}");
+        if !ok {
+            assert_eq!(code(r.unwrap_err()), "cursor_expired");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn open_hour_withholds_handoff_window_rows() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    // Lines 0 and 1 are stamped before the handoff (window rows).
+    fs::write(dir.path().join("live/handoff_ms"), (OPEN * H + 2000).to_string())?;
+    let rows: Vec<Value> = (0..4).map(|l| live_row(OPEN, l, true)).collect();
+    append(dir.path(), OPEN, &rows)?;
+    set_rx(dir.path(), OPEN * H + 30_000)?;
+    let open = OpenHours::new();
+    open.tick(dir.path(), query::now_ms())?;
+    let mut s = Store::snapshot(dir.path())?;
+    let p = window(START, OPEN * H + 30_000, "&allow_partial=true");
+    let page = query::token_operations_live(&mut s, &open, MINT, &p)?;
+    assert_eq!(
+        ords(&page),
+        [format!("{HOUR}:1:0"), format!("{OPEN}:2:0"), format!("{OPEN}:3:0")]
+    );
     Ok(())
 }
 
@@ -276,7 +312,15 @@ fn sealed_snapshot_wins_and_rewritten_or_torn_journals_stay_consistent() -> Resu
     fs::rename(&rewritten, &path)?;
     open.tick(dir.path(), query::now_ms())?;
     let page = query::token_operations_live(&mut s, &open, MINT, &p)?;
-    assert_eq!(ords(&page).len(), 4);
+    assert_eq!(
+        ords(&page),
+        [
+            format!("{HOUR}:1:0"),
+            format!("{OPEN}:0:0"),
+            format!("{OPEN}:1:0"),
+            format!("{OPEN}:2:0")
+        ]
+    );
     assert_eq!(page["coverage"]["complete"], true);
     // The cache does not decode a frame twice.
     let again = query::token_operations_live(&mut s, &open, MINT, &p)?;
@@ -291,5 +335,108 @@ fn sealed_snapshot_wins_and_rewritten_or_torn_journals_stay_consistent() -> Resu
     let page = query::token_operations_live(&mut s2, &o2, MINT, &window(START, START + H, ""))?;
     assert_eq!(ords(&page), [format!("{HOUR}:0:0")]);
     assert_eq!(page["coverage"]["provisional"], false);
+    Ok(())
+}
+
+/// Fixed clock for the tick-driven tests below.
+const NOW: i64 = OPEN * H + 120_000;
+
+fn sealed_path(dir: &Path, hour: i64) -> PathBuf {
+    dir.join(format!("live/sealed/{}.jsonl.zst", hour_name(hour * H)))
+}
+fn no_sealed() -> std::collections::HashMap<i64, String> {
+    Default::default()
+}
+
+/// Sealed hour HOUR (line 0) with its journal still indexed (lines 0 and 1).
+fn sealed_with_journal() -> Result<(tempfile::TempDir, OpenHours)> {
+    let dir = fixture(&[live_row(HOUR, 0, true)])?;
+    append(dir.path(), HOUR, &[live_row(HOUR, 0, true), live_row(HOUR, 1, true)])?;
+    set_rx(dir.path(), OPEN * H)?;
+    let open = OpenHours::new();
+    open.tick(dir.path(), NOW)?;
+    Ok((dir, open))
+}
+
+#[test]
+fn moved_journal_lingers_then_expires_and_frames_fall_back_to_sealed_dir() -> Result<()> {
+    let (dir, open) = sealed_with_journal()?;
+    let before = open.postings(HOUR, MINT, false).unwrap();
+    fs::rename(journal(dir.path(), HOUR), sealed_path(dir.path(), HOUR))?;
+    // Postings taken before the move still read through the sealed/ fallback.
+    let (raw, decoded) = open.frame(&before, before.refs[0].frame)?;
+    assert!(decoded && !raw.is_empty());
+    open.tick(dir.path(), NOW)?;
+    let p = open.postings(HOUR, MINT, false).unwrap();
+    assert_eq!(p.refs.len(), 2);
+    open.tick(dir.path(), NOW + 59_999)?;
+    assert!(open.postings(HOUR, MINT, false).is_some());
+    open.tick(dir.path(), NOW + 60_000)?;
+    assert!(open.postings(HOUR, MINT, false).is_none());
+    Ok(())
+}
+
+#[test]
+fn sealed_hour_wins_over_a_lingering_journal() -> Result<()> {
+    let (dir, open) = sealed_with_journal()?;
+    fs::rename(journal(dir.path(), HOUR), sealed_path(dir.path(), HOUR))?;
+    open.tick(dir.path(), NOW)?;
+    assert!(open.postings(HOUR, MINT, false).is_some());
+    let mut s = Store::snapshot(dir.path())?;
+    let page = query::token_operations_live(&mut s, &open, MINT, &window(START, START + H, ""))?;
+    assert_eq!(ords(&page), [format!("{HOUR}:0:0")]);
+    assert_eq!(page["coverage"]["provisional"], false);
+    Ok(())
+}
+
+#[test]
+fn frame_of_a_replaced_journal_is_storage_busy() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    append(dir.path(), OPEN, &[live_row(OPEN, 0, true)])?;
+    let open = OpenHours::new();
+    open.tick(dir.path(), NOW)?;
+    let p = open.postings(OPEN, MINT, false).unwrap();
+    let path = journal(dir.path(), OPEN);
+    let tmp = path.with_extension("new");
+    fs::write(&tmp, frame(&[live_row(OPEN, 0, true)]))?;
+    fs::rename(&tmp, &path)?;
+    let e = open.frame(&p, 0).unwrap_err().downcast::<ApiError>().unwrap();
+    assert_eq!((e.status, e.code), (503, "storage_busy"));
+    Ok(())
+}
+
+#[test]
+fn corrupt_complete_frame_breaks_the_hour() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    append(dir.path(), OPEN, &[live_row(OPEN, 0, true)])?;
+    let open = OpenHours::new();
+    open.tick(dir.path(), NOW)?;
+    assert!(open.coverage(&no_sealed()).hours.contains(&OPEN));
+    let bad = zstd::stream::encode_all(&b"{not json\n"[..], 0)?;
+    OpenOptions::new()
+        .append(true)
+        .open(journal(dir.path(), OPEN))?
+        .write_all(&bad)?;
+    open.tick(dir.path(), NOW)?;
+    assert!(!open.coverage(&no_sealed()).hours.contains(&OPEN));
+    // Later valid frames do not unbreak it.
+    append(dir.path(), OPEN, &[live_row(OPEN, 1, true)])?;
+    open.tick(dir.path(), NOW)?;
+    assert!(!open.coverage(&no_sealed()).hours.contains(&OPEN));
+    Ok(())
+}
+
+#[test]
+fn only_the_newest_open_hours_are_indexed() -> Result<()> {
+    use token_history::serve::open::MAX_OPEN_HOURS;
+    let dir = fixture(&[row(1, true)])?;
+    let n = MAX_OPEN_HOURS as i64 + 2;
+    for h in OPEN..OPEN + n {
+        append(dir.path(), h, &[live_row(h, 0, true)])?;
+    }
+    let open = OpenHours::new();
+    open.tick(dir.path(), NOW)?;
+    let hours: Vec<i64> = open.coverage(&no_sealed()).hours.into_iter().collect();
+    assert_eq!(hours, (OPEN + 2..OPEN + n).collect::<Vec<_>>());
     Ok(())
 }

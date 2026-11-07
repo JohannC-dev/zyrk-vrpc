@@ -27,6 +27,8 @@ pub const MAX_OPEN_HOURS: usize = 6;
 /// Compressed journal bytes indexed per tick (startup catches up over ticks).
 const TICK_READ: usize = 64 << 20;
 const MAX_RAW: u64 = 64 << 20;
+/// Largest compressed frame that can decode within `MAX_RAW` (zstd bound).
+const MAX_FRAME: usize = MAX_RAW as usize + (MAX_RAW as usize >> 7) + (1 << 16);
 const CACHE_BYTES: usize = 128 << 20;
 /// A sealed hour stays served from its journal this long, so a request whose
 /// snapshot predates the seal does not see a hole.
@@ -52,6 +54,11 @@ struct Hour {
     creates: HashMap<String, (i64, bool)>,
     rows: u64,
     broken: Option<String>,
+    /// Journal length when `broken` was set: a grown journal is retried, since
+    /// the failing frame may only have been partly flushed.
+    broken_len: u64,
+    /// Compressed size of the failing frame, so a retry reads only that frame.
+    broken_need: usize,
     sealed_seen: Option<i64>,
 }
 impl Hour {
@@ -67,6 +74,8 @@ impl Hour {
             creates: HashMap::new(),
             rows: 0,
             broken: None,
+            broken_len: 0,
+            broken_need: 0,
             sealed_seen: None,
         }
     }
@@ -76,7 +85,10 @@ impl Hour {
 struct State {
     hours: BTreeMap<i64, Hour>,
     until: Option<i64>,
+    /// Last tick's problems; informational, the last good index stays served.
     error: Option<String>,
+    /// Last successfully read sealed hours (kept when the index is busy).
+    sealed: BTreeSet<i64>,
 }
 
 /// What the open hours add to a request, captured once per request.
@@ -141,21 +153,41 @@ impl OpenHours {
     /// Indexes newly flushed frames. Reads `last_rx` before scanning: the
     /// collector writes it after flushing, so every row received up to it is
     /// on disk once the scan reaches the end of every journal.
+    ///
+    /// Problems are per hour: a failing journal keeps its last good index and
+    /// only holds `until` back. They are reported as the error after the tick.
     pub fn tick(&self, dir: &Path, now: i64) -> Result<()> {
-        let r = self.tick_inner(dir, now);
-        self.state.write().unwrap().error = r.as_ref().err().map(|e| format!("{e:#}"));
-        r
+        let mut warn = Vec::new();
+        let r = self.tick_inner(dir, now, &mut warn);
+        if let Err(e) = &r {
+            warn.push(format!("{e:#}"));
+        }
+        let error = (!warn.is_empty()).then(|| warn.join("; "));
+        self.state.write().unwrap().error = error.clone();
+        match error {
+            Some(e) => Err(anyhow::anyhow!(e)),
+            None => Ok(()),
+        }
     }
 
-    fn tick_inner(&self, dir: &Path, now: i64) -> Result<()> {
+    fn tick_inner(&self, dir: &Path, now: i64, warn: &mut Vec<String>) -> Result<()> {
         let rx = fs::read_to_string(dir.join("live/last_rx"))
             .ok()
             .and_then(|v| v.trim().parse::<i64>().ok());
+        let mut caught_up = true;
         let mut files: Vec<(i64, PathBuf)> = Vec::new();
         match fs::read_dir(dir.join("live")) {
             Ok(rd) => {
                 for e in rd {
-                    let path = e?.path();
+                    let path = match e {
+                        Ok(e) => e.path(),
+                        Err(e) => {
+                            // A journal may be missing from this listing.
+                            warn.push(format!("live dir entry: {e}"));
+                            caught_up = false;
+                            continue;
+                        }
+                    };
                     if let Some(h) = path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -172,39 +204,72 @@ impl OpenHours {
         files.sort();
         let skip = files.len().saturating_sub(MAX_OPEN_HOURS);
         let files = &files[skip..];
-        let sealed = sealed_hours(dir)?;
+        // A busy index keeps the last good answer (and drops no hour on it).
+        let (sealed, sealed_ok) = match sealed_hours(dir, now) {
+            Ok(s) => {
+                self.state.write().unwrap().sealed = s.clone();
+                (s, true)
+            }
+            Err(e) => {
+                warn.push(format!("sealed hours: {e:#}"));
+                (self.state.read().unwrap().sealed.clone(), false)
+            }
+        };
         // Hours whose journal left `live/`: keep them while the seal is recent.
+        // File checks run before taking the write lock.
+        let live: BTreeSet<i64> = files.iter().map(|f| f.0).collect();
+        let gone: Vec<(i64, u64, PathBuf)> = {
+            let st = self.state.read().unwrap();
+            st.hours
+                .iter()
+                .filter(|(h, _)| !live.contains(h))
+                .map(|(h, hour)| (*h, hour.ino, hour.path.clone()))
+                .collect()
+        };
+        let mut probe: HashMap<i64, (Option<PathBuf>, bool)> = HashMap::new();
+        for (h, ino, path) in gone {
+            let moved = dir
+                .join("live/sealed")
+                .join(format!("{}.jsonl.zst", hour_name(h * HOUR)));
+            if fs::metadata(&moved).is_ok_and(|m| m.ino() == ino) {
+                probe.insert(h, (Some(moved), true));
+            } else {
+                probe.insert(h, (None, path.exists()));
+            }
+        }
         {
             let mut st = self.state.write().unwrap();
-            let live: BTreeSet<i64> = files.iter().map(|f| f.0).collect();
             st.hours.retain(|h, hour| {
                 if live.contains(h) {
+                    hour.sealed_seen = None;
                     return true;
                 }
-                let moved = dir
-                    .join("live/sealed")
-                    .join(format!("{}.jsonl.zst", hour_name(h * HOUR)));
-                if fs::metadata(&moved).is_ok_and(|m| m.ino() == hour.ino) {
+                let Some((moved, exists)) = probe.remove(h) else {
+                    return true;
+                };
+                if let Some(moved) = moved {
                     hour.path = moved;
                 }
                 let seen = *hour.sealed_seen.get_or_insert(now);
-                sealed.contains(h) && now - seen < SEALED_LINGER_MS && hour.path.exists()
+                (sealed.contains(h) || !sealed_ok) && now - seen < SEALED_LINGER_MS && exists
             });
-            for (h, hour) in st.hours.iter_mut() {
-                if live.contains(h) {
-                    hour.sealed_seen = None;
-                }
-            }
         }
         let mut budget = TICK_READ;
-        let mut caught_up = true;
         for (h, path) in files {
             let m = match fs::metadata(path) {
                 Ok(m) => m,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e.into()),
+                // Sealed (renamed) since the listing; its rows may not be served.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    caught_up = false;
+                    continue;
+                }
+                Err(e) => {
+                    warn.push(format!("{}: {e}", path.display()));
+                    caught_up = false;
+                    continue;
+                }
             };
-            let pos = {
+            let (pos, retry) = {
                 let mut st = self.state.write().unwrap();
                 let hour = st
                     .hours
@@ -214,10 +279,19 @@ impl OpenHours {
                 if hour.ino != m.ino() || hour.pos > m.len() {
                     *hour = Hour::new(path.clone(), m.ino());
                 }
-                if hour.broken.is_some() {
-                    continue;
+                // Rows past a broken frame are not indexed: hold `until` back
+                // unless the sealed index already covers the hour.
+                if hour.broken.is_some() && !sealed.contains(h) {
+                    caught_up = false;
                 }
-                hour.pos
+                // Retry a broken frame once the journal grew (it may only have
+                // been partly flushed); a frame too large to decode never is.
+                let retry = match hour.broken {
+                    None => None,
+                    Some(_) if hour.broken_len == u64::MAX || hour.broken_len == m.len() => continue,
+                    Some(_) => Some(hour.broken_need),
+                };
+                (hour.pos, retry)
             };
             if pos == m.len() {
                 continue;
@@ -226,42 +300,78 @@ impl OpenHours {
                 caught_up = false;
                 continue;
             }
-            let mut file = File::open(path)?;
-            ensure!(file.metadata()?.ino() == m.ino(), "journal replaced");
-            file.seek(SeekFrom::Start(pos))?;
-            let mut buf = Vec::new();
-            (&mut file).take(budget as u64).read_to_end(&mut buf)?;
-            // Stopped by the budget, not by the end of the file: more rows wait.
-            if buf.len() == budget && pos + (buf.len() as u64) < m.len() {
+            let full = budget == TICK_READ;
+            let limit = retry.map_or(budget, |n| n.clamp(1, budget));
+            let read = |limit| match read_journal(path, m.ino(), pos, limit) {
+                Ok(Some(buf)) => Ok(Some(buf)),
+                // Replaced (reindexed next tick) or sealed meanwhile.
+                Ok(None) => Ok(None),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!("{}: {e}", path.display())),
+            };
+            let mut buf = match read(limit) {
+                Ok(Some(buf)) => buf,
+                Ok(None) => {
+                    caught_up = false;
+                    continue;
+                }
+                Err(e) => {
+                    warn.push(e);
+                    caught_up = false;
+                    continue;
+                }
+            };
+            // Stopped by the limit, not by the end of the file: more rows wait.
+            let mut truncated = buf.len() == limit && pos + (buf.len() as u64) < m.len();
+            let (mut off, mut deltas, mut broken) = scan_frames(&buf, pos);
+            if off == 0 && broken.is_none() && truncated {
+                // The first frame alone exceeds the limit.
+                if !full && retry.is_none() {
+                    // Retry with a full budget next tick.
+                    budget = 0;
+                    caught_up = false;
+                    continue;
+                }
+                buf = match read(MAX_FRAME) {
+                    Ok(Some(buf)) => buf,
+                    Ok(None) => {
+                        caught_up = false;
+                        continue;
+                    }
+                    Err(e) => {
+                        warn.push(e);
+                        caught_up = false;
+                        continue;
+                    }
+                };
+                truncated = buf.len() == MAX_FRAME && pos + (buf.len() as u64) < m.len();
+                (off, deltas, broken) = scan_frames(&buf, pos);
+                if off == 0 && broken.is_none() && truncated {
+                    broken = Some((format!("journal frame exceeds {MAX_FRAME} bytes"), usize::MAX));
+                }
+            }
+            if truncated {
                 caught_up = false;
             }
-            budget -= buf.len();
-            let mut off = 0;
-            let mut deltas = Vec::new();
-            let mut broken = None;
-            while off < buf.len() {
-                let Ok(n) = zstd::zstd_safe::find_frame_compressed_size(&buf[off..]) else {
-                    break;
-                };
-                if n == 0 || off + n > buf.len() {
-                    break;
-                }
-                match index_frame(&buf[off..off + n], pos + off as u64) {
-                    Ok(d) => deltas.push(d),
-                    Err(e) => {
-                        broken = Some(format!("{e:#}"));
-                        break;
-                    }
-                }
-                off += n;
-            }
+            budget = budget.saturating_sub(buf.len());
             let mut st = self.state.write().unwrap();
             let hour = st.hours.get_mut(h).context("open hour")?;
             for d in deltas {
                 apply(hour, d);
             }
             hour.pos = pos + off as u64;
-            hour.broken = broken;
+            match broken {
+                Some((e, need)) => {
+                    if !sealed.contains(h) {
+                        caught_up = false;
+                    }
+                    // Per-hour state (left out of coverage), not a tick error.
+                    hour.broken = Some(e);
+                    hour.broken_len = if need == usize::MAX { u64::MAX } else { m.len() };
+                    hour.broken_need = need;
+                }
+                None => hour.broken = None,
+            }
         }
         let mut st = self.state.write().unwrap();
         if caught_up && let Some(rx) = rx {
@@ -272,10 +382,9 @@ impl OpenHours {
 
     /// Captures the open hours visible next to a sealed snapshot.
     pub fn coverage(&self, sealed: &HashMap<i64, String>) -> LiveCoverage {
+        // A tick error does not hide the last good index: `until` only
+        // advances on a clean pass and broken hours are left out.
         let st = self.state.read().unwrap();
-        if st.error.is_some() {
-            return LiveCoverage::default();
-        }
         LiveCoverage {
             hours: st
                 .hours
@@ -393,16 +502,34 @@ fn index_frame(bytes: &[u8], offset: u64) -> Result<Delta> {
     })
 }
 
+/// `live/handoff_ms` next to a journal (in `live/` or `live/sealed/`).
+fn handoff_ms(journal: &Path) -> Option<i64> {
+    journal.ancestors().skip(1).take(2).find_map(|d| {
+        fs::read_to_string(d.join("handoff_ms"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
+    })
+}
+
 fn apply(hour: &mut Hour, d: Delta) {
     let frame = hour.frames.len() as u32;
     hour.frames.push(d.frame);
     let mut roles = Vec::new();
+    let handoff = handoff_ms(&hour.path);
     for (row, start, len) in d.rows {
         hour.rows += 1;
         // A row without provider line cannot be ordered; the sealer refuses it too.
         let Some(line) = row.get("_liveLine").and_then(Value::as_u64) else {
             continue;
         };
+        // Handoff window (before `handoff_ms`): the archive of the previous
+        // hour normally holds these events; the sealer drops those it finds
+        // there. Withheld here so the open hour never double-counts them.
+        if handoff.is_some_and(|h| row["timestamp"].as_i64().is_some_and(|t| t < h)) {
+            continue;
+        }
         let r = RowRef {
             frame,
             start,
@@ -433,7 +560,40 @@ fn apply(hour: &mut Hour, d: Delta) {
     }
 }
 
-fn sealed_hours(dir: &Path) -> Result<BTreeSet<i64>> {
+/// Reads `limit` bytes at `pos`; `None` when the path now holds another inode.
+fn read_journal(path: &Path, ino: u64, pos: u64, limit: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let mut file = File::open(path)?;
+    if file.metadata()?.ino() != ino {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(pos))?;
+    let mut buf = Vec::new();
+    file.take(limit as u64).read_to_end(&mut buf)?;
+    Ok(Some(buf))
+}
+
+/// Indexes the complete frames at the start of `buf`. Returns the bytes
+/// consumed, the frames, and the first failing frame (error, compressed size).
+fn scan_frames(buf: &[u8], pos: u64) -> (usize, Vec<Delta>, Option<(String, usize)>) {
+    let mut off = 0;
+    let mut deltas = Vec::new();
+    while off < buf.len() {
+        let Ok(n) = zstd::zstd_safe::find_frame_compressed_size(&buf[off..]) else {
+            break;
+        };
+        if n == 0 || off + n > buf.len() {
+            break;
+        }
+        match index_frame(&buf[off..off + n], pos + off as u64) {
+            Ok(d) => deltas.push(d),
+            Err(e) => return (off, deltas, Some((format!("{e:#}"), n))),
+        }
+        off += n;
+    }
+    (off, deltas, None)
+}
+
+fn sealed_hours(dir: &Path, now: i64) -> Result<BTreeSet<i64>> {
     let path = dir.join("index.sqlite");
     if !path.exists() {
         return Ok(BTreeSet::new());
@@ -443,7 +603,7 @@ fn sealed_hours(dir: &Path) -> Result<BTreeSet<i64>> {
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
-    let since = crate::serve::query::now_ms().div_euclid(HOUR) - 48;
+    let since = now.div_euclid(HOUR) - 48;
     let hours = db
         .prepare("SELECT hour FROM hours WHERE hour>=?1")?
         .query_map([since], |r| r.get(0))?
