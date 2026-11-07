@@ -45,7 +45,7 @@ test("the engine facade runs the synchronous core and returns its value", async 
   const f = fixture();
   try {
     await perform(f.engine.deploy("alice", "app", bundle(`main: async()=>1`)));
-    const program = await perform(f.engine.fx.program("alice", "app"));
+    const program = await perform(f.store.fx.program("alice", "app"));
     assert.ok(program);
     const job = await perform(
       f.engine.fx.launch(
@@ -57,10 +57,10 @@ test("the engine facade runs the synchronous core and returns its value", async 
     );
     assert.equal(job.status, "queued");
     assert.equal(
-      (await perform(f.engine.fx.execution("alice", job.id)))?.id,
+      (await perform(f.store.fx.execution("alice", job.id)))?.id,
       job.id,
     );
-    await perform(f.engine.fx.setPaused(program, true));
+    await perform(f.store.fx.setPaused(program, true));
     assert.equal(f.store.program("alice", "app")?.paused, true);
   } finally {
     await f.close();
