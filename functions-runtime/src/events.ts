@@ -1,6 +1,7 @@
 import { Cause, Effect, Schema } from "effect";
 import type { Engine } from "./engine.js";
 import { Json } from "@johannc-dev/zyrk/contracts";
+import { toJson } from "./json.js";
 import {
   attempt,
   type Store,
@@ -33,7 +34,6 @@ export class SourceError extends Schema.TaggedError<SourceError>()(
   "SourceError",
   { message: Schema.String },
 ) {}
-const toJson = Schema.decodeUnknownSync(Json);
 
 type Trigger = StoredSubscription["trigger"];
 type Kind = Trigger["kind"];
@@ -281,10 +281,10 @@ export class Events {
     const prices = this.prices;
     const id = leaseId(program.account, program.name, sub.name, trigger);
     const lease = prices.prepare(id, sub, now);
-    if (!("binding" in lease)) {
-      const reason = lease.unavailable;
-      if (!reason) return null;
-      const status = { state: "unavailable", reason };
+    if (lease._tag !== "Bound") {
+      // An unknown lease, or a refusal without a reason, has nothing to report.
+      if (lease._tag === "Unknown" || !lease.reason) return null;
+      const status = { state: "unavailable", reason: lease.reason };
       if (prices.announce(id, status))
         return {
           progress: {

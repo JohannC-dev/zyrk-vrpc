@@ -19,6 +19,7 @@ import {
   type StoredSubscription,
 } from "./store.js";
 import { Json, Name, type Failure } from "@johannc-dev/zyrk/contracts";
+import { toJson } from "./json.js";
 import {
   ExecutionFailure,
   Launch,
@@ -48,7 +49,6 @@ const decodeMigrated = decodeInputEffect(
   "migrated state",
 );
 const decodeLaunch = decodeInput(Launch, "launch");
-const toJson = Schema.decodeUnknownSync(Json);
 
 /** A running attempt; `abort` fails it with `reason` (default: cancelled). */
 export interface ActiveExecution {

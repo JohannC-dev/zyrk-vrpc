@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { Effect } from "effect";
-import type { Json } from "@johannc-dev/zyrk/contracts";
-import type { PriceBinding, PriceRule, Upstream } from "./upstream.js";
+import { Effect, Schema } from "effect";
+import { Json } from "@johannc-dev/zyrk/contracts";
+import { PriceRule, type PriceBinding, type Upstream } from "./upstream.js";
 import type { StoredSubscription } from "./store.js";
 
 // Rust leases last 60 s; renewing every 20 s tolerates two failed rounds.
@@ -32,15 +32,9 @@ export function leaseId(
     .digest("hex");
   return `fn_${digest}`;
 }
-export function sameRule(a: PriceRule, b: PriceRule): boolean {
-  return (
-    a.scope === b.scope &&
-    a.mint === b.mint &&
-    a.mode === b.mode &&
-    a.factor === b.factor &&
-    a.durationMs === b.durationMs
-  );
-}
+/** Derived from the schema, so a field added to PriceRule is compared automatically. */
+export const sameRule = Schema.toEquivalence(PriceRule);
+const sameStatus = Schema.toEquivalence(Json);
 
 export interface LeaseCandidate {
   account: string;
@@ -84,17 +78,28 @@ type LeaseState =
       /** Set when this process (re)acquired the lease; consumed by the next delivery. */
       recovered: boolean;
     }
-  | { kind: "rejected"; reason: string; local: boolean };
+  /** Refused by Rust. */
+  | { kind: "rejected"; reason: string }
+  /** Refused locally by {@link planLeases}; Rust never saw it, so there is nothing to release. */
+  | { kind: "refused"; reason: string };
 /** A live binding with the subscription cursor reconciled against it. */
 export interface PreparedLease {
+  _tag: "Bound";
   binding: PriceBinding;
   cursor: number;
   preamble: Json[];
 }
 interface Entry {
   state: LeaseState;
-  announced?: string;
+  announced?: Json;
 }
+
+/** What {@link PriceLeases.lookup} knows about a lease. */
+export type LeaseLookup =
+  | { _tag: "Bound"; binding: PriceBinding }
+  | { _tag: "Unavailable"; reason: string }
+  /** Not answered yet: nothing to deliver and nothing to report. */
+  | { _tag: "Unknown" };
 
 /** Owns the Rust price leases of every active hosted subscription. */
 export class PriceLeases {
@@ -112,11 +117,10 @@ export class PriceLeases {
     for (const [id, entry] of this.entries)
       if (!desired.has(id) && !refused.has(id)) {
         this.entries.delete(id);
-        if (entry.state.kind !== "rejected" || !entry.state.local)
-          released.push(id);
+        if (entry.state.kind !== "refused") released.push(id);
       }
     for (const [id, reason] of refused)
-      this.set(id, { kind: "rejected", reason, local: true });
+      this.set(id, { kind: "refused", reason });
     for (let i = 0; i < released.length; i += BATCH)
       // Lease expiry covers a failed release.
       yield* this.upstream
@@ -146,11 +150,7 @@ export class PriceLeases {
       for (const result of results) {
         if (!desired.has(result.id)) continue;
         if ("error" in result) {
-          this.set(result.id, {
-            kind: "rejected",
-            reason: result.error,
-            local: false,
-          });
+          this.set(result.id, { kind: "rejected", reason: result.error });
           continue;
         }
         const known = this.entries.get(result.id)?.state;
@@ -172,21 +172,19 @@ export class PriceLeases {
     if (entry) entry.state = state;
     else this.entries.set(id, { state });
   }
-  /** The live binding, or why there is none (no reason while still unknown). */
-  lookup(
-    id: string,
-    now: number,
-  ): { binding: PriceBinding } | { unavailable?: string } {
+  /** The live binding, or why there is none. */
+  lookup(id: string, now: number): LeaseLookup {
     const state = this.entries.get(id)?.state;
     switch (state?.kind) {
       case "bound":
         return state.expires > now
-          ? { binding: state.binding }
-          : { unavailable: "lease_expired" };
+          ? { _tag: "Bound", binding: state.binding }
+          : { _tag: "Unavailable", reason: "lease_expired" };
       case "rejected":
-        return { unavailable: state.reason };
+      case "refused":
+        return { _tag: "Unavailable", reason: state.reason };
       default:
-        return {};
+        return { _tag: "Unknown" };
     }
   }
   /**
@@ -199,9 +197,9 @@ export class PriceLeases {
     id: string,
     sub: Pick<StoredSubscription, "cursor" | "instance">,
     now: number,
-  ): PreparedLease | { unavailable?: string } {
+  ): PreparedLease | Exclude<LeaseLookup, { _tag: "Bound" }> {
     const lease = this.lookup(id, now);
-    if (!("binding" in lease)) return lease;
+    if (lease._tag !== "Bound") return lease;
     const { binding } = lease;
     const recovered = this.takeRecovered(id);
     const preamble: Json[] = [];
@@ -220,7 +218,7 @@ export class PriceLeases {
     } else if (recovered)
       // A new lease may have recreated the rule and lost its episodes or coverage.
       preamble.push({ kind: "gap", reason: "lease_recovery", after: cursor });
-    return { binding, cursor, preamble };
+    return { _tag: "Bound", binding, cursor, preamble };
   }
   private takeRecovered(id: string): boolean {
     const state = this.entries.get(id)?.state;
@@ -233,12 +231,13 @@ export class PriceLeases {
     this.set(id, { kind: "pending" });
     this.renewAt = 0;
   }
-  /** Returns true once per distinct status value. */
-  announce(id: string, status: unknown): boolean {
+  /** Returns true once per distinct status value, whatever its key order. */
+  announce(id: string, status: Json): boolean {
     const entry = this.entries.get(id);
-    const text = JSON.stringify(status);
-    if (!entry || entry.announced === text) return false;
-    entry.announced = text;
+    if (!entry) return false;
+    if (entry.announced !== undefined && sameStatus(entry.announced, status))
+      return false;
+    entry.announced = status;
     return true;
   }
 }
