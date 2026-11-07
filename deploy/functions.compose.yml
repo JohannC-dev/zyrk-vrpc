@@ -1,7 +1,7 @@
 # Attach gateway and token-api to this same private network. No public runtime port.
 services:
   functions:
-    build: ../functions-runtime
+    image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-functions:${FUNCTIONS_SHA:?}
     environment:
       FUNCTIONS_TOKEN: ${FUNCTIONS_TOKEN:?}
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?}

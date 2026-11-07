@@ -1007,7 +1007,9 @@ fn verify(dir: &Path, src: Option<&Path>) -> Result<()> {
 
 // ---------- incremental store (live) ----------
 
-const LIVE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS gaps(from_ms INTEGER NOT NULL, to_ms INTEGER NOT NULL, reason TEXT NOT NULL);";
+// The day index serves market-wide reads (volume search); the primary key is per mint.
+const LIVE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS gaps(from_ms INTEGER NOT NULL, to_ms INTEGER NOT NULL, reason TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS token_days_day ON token_days(day);";
 
 /// Opens (or creates) a store for appending. Loads the address dictionary and
 /// truncates `addrs.bin` to the committed keys (an interrupted append may have
