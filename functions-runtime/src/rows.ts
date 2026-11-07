@@ -45,7 +45,6 @@ const Usage = Schema.Struct({
   cpu: Schema.Number,
   reads: Schema.Number,
   outputs: Schema.Number,
-  querySteps: Schema.Number,
 });
 export type WorkflowUsage = typeof Usage.Type;
 

@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -23,51 +23,6 @@ use tiny_http::{Header, Method, Request, Response, Server};
 pub const CONTRACT_VERSION: u32 = 3;
 /// Contract 1 required canonical RPC proofs and is intentionally not advertised.
 pub const CONTRACT_COMPATIBLE: &[u32] = &[2, 3];
-pub const FUNCTIONS_QUERY_STEPS: u64 = 5_000_000;
-
-/// Bound work performed on behalf of hosted code, including scans returning few rows.
-pub fn route_with_budget(
-    store: &mut Store,
-    cfg: &HttpConfig,
-    draining: bool,
-    path: &str,
-    p: &Params,
-    step_budget: u64,
-) -> (u16, Value) {
-    let steps = Arc::new(AtomicU64::new(0));
-    let interrupted = Arc::new(AtomicBool::new(false));
-    let counter = steps.clone();
-    let stopped = interrupted.clone();
-    let start = Instant::now();
-    store.db.progress_handler(
-        1000,
-        Some(move || {
-            let count = counter.fetch_add(1000, Ordering::Relaxed) + 1000;
-            let exceeded = count >= step_budget || start.elapsed() >= Duration::from_secs(5);
-            if exceeded {
-                stopped.store(true, Ordering::Relaxed);
-            }
-            exceeded
-        }),
-    );
-    let result = route(store, cfg, draining, path, p);
-    store.db.progress_handler(0, None::<fn() -> bool>);
-    let (status, mut body) = if interrupted.load(Ordering::Relaxed) {
-        (
-            429,
-            json!({"error": "query_work_limit", "detail": "Narrow the time window or use indexed token/wallet queries"}),
-        )
-    } else {
-        result
-    };
-    if let Some(object) = body.as_object_mut() {
-        object.insert(
-            "queryCost".into(),
-            json!({"sqliteSteps": steps.load(Ordering::Relaxed)}),
-        );
-    }
-    (status, body)
-}
 
 pub struct HttpConfig {
     pub thp2_path: PathBuf,
@@ -385,19 +340,7 @@ pub fn serve(
                 } else {
                     Store::snapshot(&cfg.thp2_path)
                 };
-                let functions_query = req
-                    .headers()
-                    .iter()
-                    .any(|h| h.field.equiv("X-Functions-Query") && h.value.as_str() == "1");
                 let (status, mut body) = match &mut store {
-                    Ok(c) if functions_query => route_with_budget(
-                        c,
-                        &cfg,
-                        draining.load(Ordering::Relaxed),
-                        path,
-                        &parse_query(q),
-                        FUNCTIONS_QUERY_STEPS,
-                    ),
                     Ok(c) => route(
                         c,
                         &cfg,

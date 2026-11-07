@@ -238,6 +238,16 @@ export interface UpstreamConfig {
   gatewayUrl: string;
   serviceToken: string;
 }
+/**
+ * One oversized read, not a cumulative budget: replied to the SDK call so the
+ * guest may catch it (the worker keeps the code if it does not).
+ */
+export const historyWorkLimit = () =>
+  fault(
+    "program",
+    "history_work_limit",
+    "The query exceeded its time or block limit; use a smaller time window",
+  );
 export function upstream(config: UpstreamConfig): Upstream {
   const read = Effect.fnUntraced(function* (
     path: string,
@@ -249,12 +259,7 @@ export function upstream(config: UpstreamConfig): Upstream {
     const reply = yield* get(url, config.rustToken);
     if (reply.status >= 500)
       return yield* fault("infrastructure", "history_unavailable");
-    if (reply.status === 429)
-      return yield* fault(
-        "limit",
-        "history_work_limit",
-        "The data scan exceeded its work budget; use smaller time windows or indexed token/wallet queries",
-      );
+    if (reply.status === 429) return yield* historyWorkLimit();
     if (reply.status !== 200)
       return yield* fault(
         "program",

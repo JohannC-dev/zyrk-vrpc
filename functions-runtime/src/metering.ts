@@ -1,22 +1,10 @@
-import { Effect, Option, Schema } from "effect";
+import { Effect } from "effect";
 import { bytes, fault, type Limits, type Rpc } from "./protocol.js";
 import type { Job, Store } from "./store.js";
 import type { Upstream } from "./upstream.js";
 
-const decodeQueryCost = Schema.decodeUnknownOption(
-  Schema.Struct({
-    queryCost: Schema.Struct({
-      sqliteSteps: Schema.Number.check(
-        Schema.isInt(),
-        Schema.isGreaterThanOrEqualTo(0),
-      ),
-    }),
-  }),
-);
-
 /** The counters of an attempt's usage that a read advances. */
 export interface ReadUsage {
-  querySteps: number;
   readBytes: number;
 }
 
@@ -37,7 +25,6 @@ export class WorkflowBudget {
     if (
       prior.attempts >= options.maxWorkflowAttempts ||
       prior.reads >= options.maxWorkflowReadBytes ||
-      prior.querySteps >= options.maxWorkflowQuerySteps ||
       prior.cpu >= options.maxWorkflowCpuMs
     )
       throw fault("limit", "workflow_budget_exhausted");
@@ -46,26 +33,17 @@ export class WorkflowBudget {
     return cpu;
   }
 
-  /**
-   * Throws unless the workflow may start another read and its query-step
-   * reservation fits (in that order); charges the reservation and returns it.
-   */
-  admitRead(): number {
+  /** Throws unless the workflow may start another read. */
+  admitRead(): void {
     const { store, options, job } = this;
-    const prior = store.workflowUsage(job.workflow);
-    if (prior.reads >= options.maxWorkflowReadBytes)
+    if (store.workflowUsage(job.workflow).reads >= options.maxWorkflowReadBytes)
       throw fault("limit", "workflow_read_limit");
-    const reserved = options.reservedQuerySteps;
-    if (prior.querySteps + reserved > options.maxWorkflowQuerySteps)
-      throw fault("limit", "workflow_query_work_limit");
-    store.chargeWorkflow(job, { querySteps: reserved });
-    return reserved;
   }
 
-  /** Charges a finished read (and the query steps beyond the reservation); true if the workflow is over its read limit. */
-  chargeRead(size: number, extraSteps: number): boolean {
+  /** Charges a finished read; true if the workflow is over its read limit. */
+  chargeRead(size: number): boolean {
     const { store, options, job } = this;
-    store.chargeWorkflow(job, { querySteps: extraSteps, reads: size });
+    store.chargeWorkflow(job, { reads: size });
     return (
       store.workflowUsage(job.workflow).reads > options.maxWorkflowReadBytes
     );
@@ -84,7 +62,7 @@ export class WorkflowBudget {
   }
 }
 
-/** Runs one upstream query, charging its steps and bytes against the attempt and workflow. */
+/** Runs one upstream query, charging its bytes against the attempt and workflow. */
 export const meteredRead = Effect.fnUntraced(function* (
   budget: WorkflowBudget,
   upstream: Upstream,
@@ -92,19 +70,11 @@ export const meteredRead = Effect.fnUntraced(function* (
   query: Extract<Rpc, { op: "data" }>["query"],
 ) {
   const { store, options } = budget;
-  const reservedSteps = yield* store.atomically(() => budget.admitRead());
-  usage.querySteps += reservedSteps;
+  yield* store.atomically(() => budget.admitRead());
   const result = yield* upstream.query(query);
-  const cost = decodeQueryCost(result);
   const size = bytes(result);
-  const steps = Option.isSome(cost)
-    ? cost.value.queryCost.sqliteSteps - reservedSteps
-    : 0;
-  usage.querySteps += steps;
   usage.readBytes += size;
-  const workflowOver = yield* store.atomically(() =>
-    budget.chargeRead(size, steps),
-  );
+  const workflowOver = yield* store.atomically(() => budget.chargeRead(size));
   if (size > options.maxPageBytes)
     return yield* fault(
       "limit",

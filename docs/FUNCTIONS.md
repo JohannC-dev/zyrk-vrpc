@@ -144,21 +144,33 @@ Annuler ou acquitter depuis l'identifiant d'origine suit également ces reprises
 `onComplete` n'est appelé qu'à la fin de la chaîne.
 
 Les reprises, enfants et nouvelles tentatives partagent un identifiant `workflow`
-et des compteurs persistants : temps interpréteur, données reçues, travail SQLite,
+et des compteurs persistants : temps interpréteur, données reçues,
 tentatives et sorties. Découper le calcul ne remet pas ces compteurs à zéro.
 Un dépassement arrête le calcul avec une erreur `limit`, sans nouvelle tentative
 automatique ni résultat présenté comme complet. Les fonctions démarrées par de
 nouveaux événements ont leur propre budget.
 
-Une limite de taille des réponses ne suffit pas : un agrégat minuscule peut
-demander un parcours coûteux. Les lectures du runtime portent un en-tête privé
-`X-Functions-Query: 1`. Rust interrompt leur travail SQLite après 5 millions
-d'instructions, ou 5 secondes vérifiées tous les 1 000 pas. Ce compteur est un
-indicateur de travail SQL, pas une mesure des octets disque ni une limite de RAM
-de Rust. Le budget cumulé réserve le maximum avant chaque lecture et le réconcilie
-avec le coût retourné. Sans réponse exploitable, la réservation reste consommée.
-Une requête interrompue demande au client de réduire la fenêtre ou d'utiliser
-les accès indexés par token ou wallet.
+Les lectures des fonctions suivent les mêmes règles que l'API HTTP : Rust arrête
+une requête après 5 secondes ou 4 096 blocs décodés, et répond `429`. Le runtime
+la remonte comme `history_work_limit`. Cette erreur concerne une seule lecture
+et n'arrête pas l'exécution : dans le code invité, l'appel SDK (`ctx.data.query`,
+l'itérateur `ctx.data.pages`, etc.) rejette avec une `Error` dont `code` vaut
+`"history_work_limit"` et dont `message` explique quoi faire. Toutes les erreurs
+SDK portent ce `code` ; c'est lui qu'il faut tester, pas `message`. La fonction peut l'attraper pour réduire sa fenêtre ou
+sauter ce wallet/token :
+
+```js
+try {
+  for await (const page of ctx.data.pages(query)) { /* ... */ }
+} catch (e) {
+  if (e.code !== "history_work_limit") throw e;
+  // réessayer avec une fenêtre plus courte, ou passer au suivant
+}
+```
+
+Non attrapée, elle fait échouer l'exécution avec `kind: "limit"` et
+`code: "history_work_limit"`. Les budgets cumulés (lectures, appels RPC, CPU, mémoire, budget du
+workflow…) restent terminaux et ne sont pas rattrapables.
 
 L'exemple wallet traite une page par reprise et ne conserve que le curseur et
 deux compteurs. Le runtime ne transforme pas automatiquement un simulateur qui
@@ -331,7 +343,7 @@ Valeurs techniques initiales, centralisées dans `src/protocol.ts` :
 | Rétention des résultats | 15 minutes, ou jusqu'à acquittement |
 | Lectures SDK | 256 MiB reçus de Rust par tentative |
 | Réponse SDK | 2 MiB par page ; 4 appels SDK simultanés au maximum |
-| Budget cumulé du workflow | 1 GiB reçu, 60 s dans l'interpréteur, 256 tentatives, 500 millions de pas SQLite |
+| Budget cumulé du workflow | 1 GiB reçu, 60 s dans l'interpréteur, 256 tentatives |
 | Appels SDK | 10 000 par tentative |
 | Concurrence | 4 exécutions ou validations globales, une exécution par programme |
 | File | 1 000 travaux actifs |
@@ -348,8 +360,7 @@ Le temps de l'interpréteur est une mesure de durée écoulée pendant son exéc
 pas un compteur CPU fourni par le noyau. Un processus tué avant son rapport peut
 ne pas fournir cette mesure ; sa durée reste connue.
 La réservation du budget interpréteur est conservée en l'absence de rapport.
-`usage.peakMemoryBytes` mesure le pic RSS de l'ensemble du processus worker ;
-`usage.querySteps` indique le travail SQL comptabilisé pour la tentative.
+`usage.peakMemoryBytes` mesure le pic RSS de l'ensemble du processus worker.
 Le contrôle RSS est périodique et peut laisser passer un pic bref. Le plafond
 du guest et celui du conteneur complètent ce contrôle ; il ne s'agit pas d'une
 garantie qu'aucun processus du service ne peut jamais subir un OOM.

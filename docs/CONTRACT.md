@@ -39,6 +39,13 @@ listes sont liés au périmètre, à la fenêtre et à la révision du fichier d
 l'heure ; `409 cursor_expired` impose de recommencer la pagination. Les
 curseurs du contrat 1 reçoivent `400 invalid_cursor`.
 
+`volume/search` décode les bougies journalières des tokens concernés. Pour une
+fenêtre de moins de 24 h, seuls les tokens ayant des lignes dans une heure de la
+fenêtre, ou l'heure qui la précède ou la suit, sont décodés ; à partir de 24 h,
+tous les tokens des jours couverts le sont. `coverage.normalizationSkipped` et
+le `complete: false` qu'il entraîne ne comptent donc que les bougies de ces
+tokens, pas celles de tous les tokens du jour.
+
 `signature` est une chaîne tant que le sidecar THP2 la conserve, puis `null`.
 Le collecteur le supprime deux heures après la fin de l'heure. Ni les prix ni
 les montants ne sont recalculés à partir d'une signature.
@@ -121,8 +128,8 @@ un cache borné à 128 Mio partage les trames récentes entre requêtes.
   enregistré dans `gaps`, ces lectures avaient `complete=false`, sauf pour la
   partie antérieure au trou, lue quand elle était complète. Le client doit donc
   traiter `provisional` comme révisable et relire après `cursor_expired`.
-* **Coût.** Les heures ouvertes n'ajoutent pas de travail SQLite :
-  `queryCost.sqliteSteps` est inchangé pour une même fenêtre scellée. Chaque
+* **Coût.** Les heures ouvertes n'ajoutent pas de requête SQLite : la lecture
+  SQLite est la même que pour la seule fenêtre scellée. Chaque
   trame décodée hors cache compte comme un bloc dans la limite de 4096 et dans
   le budget de 5 secondes (`workCost.journalFramesDecoded`). Une page de
   l'heure ouverte s'arrête dès qu'elle est pleine, donc un token récent coûte
@@ -165,6 +172,6 @@ scellées couvrent sa création et dépassent déjà son seuil.
 
 Codes : `400` paramètre ou USD indisponible, `409 partial_coverage` ou
 `cursor_expired`, `429 query_work_limit`, `503 storage_busy` / stockage absent.
-Les fonctions hébergées gardent `queryCost.sqliteSteps` ; le décodage des blocs
-est également borné à 4096 lectures et à un budget de travail de 5 secondes
+Les fonctions hébergées suivent les mêmes règles. Le décodage des blocs
+est borné à 4096 lectures et à un budget de travail de 5 secondes
 contrôlé entre blocs. Cela n'est pas une garantie de latence.

@@ -21,7 +21,9 @@ use std::{
 use token_history::{
     history::*,
     packed, packed2,
-    thp2::{SCHEMA, Store, TOKEN_DAYS_DAY_INDEX, hour_id, hour_name, parse_entries, parse_postings},
+    thp2::{
+        SCHEMA, Store, TOKEN_DAYS_DAY_INDEX, hour_id, hour_name, parse_entries, parse_postings,
+    },
 };
 
 #[path = "history2/archives.rs"]
