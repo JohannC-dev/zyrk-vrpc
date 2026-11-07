@@ -120,8 +120,8 @@ const decodeHead = check(
  * SQLite persistence. node:sqlite is synchronous, and every method stays
  * synchronous on purpose: a transaction must never yield to another fiber
  * between BEGIN IMMEDIATE and COMMIT. Methods throw {@link StoreError} for
- * corrupt rows and {@link ExecutionFailure} for domain refusals; callers in
- * Effect code lift them with `attempt` (see engine.ts).
+ * corrupt rows and {@link ExecutionFailure} for domain refusals; Effect code
+ * reaches them through the typed facade `Engine.fx`.
  */
 export class Store {
   readonly db: DatabaseSync;
@@ -648,13 +648,16 @@ export class StoreService extends Context.Service<StoreService, Store>()(
     );
 }
 
+/** The refusals synchronous store/engine code is allowed to throw. */
+export type Refusal = ExecutionFailure | StoreError | InvalidRequest;
+
 /**
- * Lifts synchronous store/engine code into Effect: typed refusals land in the
- * error channel; anything else (SQLite errors, bugs) is a defect.
+ * The sync/Effect boundary: runs synchronous store/engine code as one
+ * uninterrupted step. Typed refusals land in the error channel; anything else
+ * (SQLite errors, bugs) is a defect. Effect code should not call this inline:
+ * define an Effect method once with {@link step} (see `Engine.fx`).
  */
-export const attempt = <A>(
-  run: () => A,
-): Effect.Effect<A, ExecutionFailure | StoreError | InvalidRequest> =>
+export const attempt = <A>(run: () => A): Effect.Effect<A, Refusal> =>
   Effect.suspend(() => {
     try {
       return Effect.succeed(run());
@@ -666,3 +669,13 @@ export const attempt = <A>(
         : Effect.die(error);
     }
   });
+
+/**
+ * Defines an Effect-returning method over a synchronous one. The body stays
+ * synchronous, so a transaction inside it can never span an await; the error
+ * channel is fixed to {@link Refusal} at the definition, not at each call.
+ */
+export const step =
+  <Args extends unknown[], A>(run: (...args: Args) => A) =>
+  (...args: Args): Effect.Effect<A, Refusal> =>
+    attempt(() => run(...args));
