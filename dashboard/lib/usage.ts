@@ -1,11 +1,13 @@
 export type UsageRow = { keyId: string; day: string; requests: number; wsMessages: number; rejected: number };
+export type Limits = { rpm: number; daily: number; ws: number; subs: number };
 export type Counts = { requests: number; ws: number; rejected: number };
 export type UsageSummary = {
   days: { day: string; counts: Counts }[];
   today: Counts;
   total: Counts;
   peak: number;
-  perKey: [string, Counts][];
+  /** Trié par requêtes décroissantes (ordre d'insertion). */
+  perKey: Map<string, Counts>;
 };
 
 const zero = (): Counts => ({ requests: 0, ws: 0, rejected: 0 });
@@ -32,6 +34,6 @@ export function summarizeUsage(rows: UsageRow[], nowMs: number, windowDays = 30)
     today: byDay.get(isoDay(nowMs))!,
     total,
     peak: Math.max(1, ...days.map(({ counts }) => counts.requests + counts.rejected)),
-    perKey: [...byKey].sort((a, b) => b[1].requests - a[1].requests),
+    perKey: new Map([...byKey].sort((a, b) => b[1].requests - a[1].requests)),
   };
 }

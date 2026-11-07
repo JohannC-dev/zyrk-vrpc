@@ -9,9 +9,8 @@ import {
   type StoredProgram,
   type StoredSubscription,
 } from "./store.js";
-import type { Limits } from "./protocol.js";
-import type { MarketEvent, Upstream } from "./upstream.js";
-import { checkQueue, perAccount } from "./jobs.js";
+import { perAccount, type MarketEvent, type Upstream } from "./upstream.js";
+import type { JobPolicy } from "./jobs.js";
 import {
   PriceLeases,
   planLeases,
@@ -38,14 +37,18 @@ type MarketTrigger = Extract<Trigger, { kind: "trade" | "volume" }>;
 export class Events {
   private readonly round = Semaphore.makeUnsafe(1);
   readonly prices: PriceLeases;
+  private readonly store: Store;
   constructor(
-    private readonly store: Store,
+    private readonly policy: JobPolicy,
     private readonly upstream: Upstream,
-    private readonly options: Limits,
     /** Deploying programs accept no event deliveries. */
     private readonly isDeploying: (account: string, program: string) => boolean,
   ) {
+    this.store = policy.store;
     this.prices = new PriceLeases(upstream);
+  }
+  private get options() {
+    return this.policy.options;
   }
   /** One polling round over every active subscription; an overlapping round is skipped, not queued. */
   readonly tick = Effect.fnUntraced(function* (this: Events, now = Date.now()) {
@@ -120,47 +123,47 @@ export class Events {
     lease: PlannedLease | undefined,
     now: number,
   ) {
+    return this.source(sub, lease, now).pipe(
+      Effect.flatMap((result) =>
+        result ? this.commit(program, sub, result) : Effect.void,
+      ),
+    );
+  }
+  /** What the subscription's trigger has produced since its cursor. */
+  private source(
+    sub: StoredSubscription,
+    lease: PlannedLease | undefined,
+    now: number,
+  ): Effect.Effect<Polled | null, unknown> {
     const trigger = sub.trigger;
-    let polled: Effect.Effect<Polled | null, unknown>;
     switch (trigger.kind) {
       case "interval":
-        polled = Effect.sync(() => this.interval(sub, trigger, now));
-        break;
+        return Effect.sync(() => this.interval(sub, trigger, now));
       case "trade":
       case "volume":
-        polled = this.market(sub, trigger, now);
-        break;
+        return this.market(sub, trigger, now);
       case "priceVariation":
-        polled = lease ? this.price(lease, sub, now) : Effect.succeed(null);
-        break;
+        return lease
+          ? this.price(lease, sub, now)
+          : Effect.die(
+              new Error(`price subscription ${sub.name} has no planned lease`),
+            );
       default:
         return trigger satisfies never;
     }
-    return polled.pipe(
-      Effect.flatMap((result) =>
-        result
-          ? this.commit(program, sub, result.progress, result.events).pipe(
-              // Poll-side state is consumed only by a commit that took effect.
-              Effect.tap((advanced) =>
-                advanced
-                  ? Effect.sync(() => result.committed?.())
-                  : Effect.void,
-              ),
-            )
-          : Effect.void,
-      ),
-      Effect.asVoid,
-    );
   }
-  /** Persist the cursor and the resulting work in one transaction. Yields whether the cursor advanced. */
+  /**
+   * Persist the cursor and the resulting work in one transaction, then apply
+   * the poll's acknowledgement if the cursor advanced: poll-side state is
+   * consumed only by a commit that took effect.
+   */
   private commit(
     program: StoredProgram,
     sub: StoredSubscription,
-    progress: Polled["progress"],
-    events: Json[],
+    { progress, events, ack }: Polled,
   ) {
     const { store } = this;
-    return store.atomically(() => {
+    const advanced = store.atomically(() => {
       // A deployment may have started while the caller was polling.
       if (this.isDeploying(program.account, program.name)) return false;
       const current = store.program(program.account, program.name);
@@ -171,7 +174,7 @@ export class Events {
       )
         return false;
       if (!events.length) return true;
-      checkQueue({ store, options: this.options }, 1);
+      this.policy.checkQueue(1);
       store.putJob(
         queuedJob({
           id: randomUUID(),
@@ -185,6 +188,11 @@ export class Events {
       );
       return true;
     });
+    return advanced.pipe(
+      Effect.map((done) => {
+        if (done) ack?.apply();
+      }),
+    );
   }
   /** Bounded catch-up shared by every sequenced source. */
   private drain = Effect.fnUntraced(function* <
@@ -204,49 +212,24 @@ export class Events {
   > {
     let cursor = start;
     const events: Json[] = [];
+    /** Reports a gap after the cursor and moves the cursor to `to`. */
+    const gapTo = (reason: string, to: number, field = "resumeAfter") => {
+      events.push({ kind: "gap", reason, after: cursor, [field]: to });
+      cursor = to;
+    };
     const head = yield* page(cursor, 1);
-    if (head.headSeq < cursor) {
-      events.push({
-        kind: "gap",
-        reason: "source_reset",
-        after: cursor,
-        head: head.headSeq,
-      });
-      cursor = head.headSeq;
-    }
+    if (head.headSeq < cursor) gapTo("source_reset", head.headSeq, "head");
     const maximum = Math.min(sub.maxReplayEvents, this.options.maxReplayEvents);
-    if (head.headSeq - cursor > maximum) {
-      events.push({
-        kind: "gap",
-        reason: "replay_limit",
-        after: cursor,
-        resumeAfter: head.headSeq - maximum,
-      });
-      cursor = head.headSeq - maximum;
-    }
-    if (head.oldestSeq > cursor + 1) {
-      events.push({
-        kind: "gap",
-        reason: "retention",
-        after: cursor,
-        resumeAfter: head.oldestSeq - 1,
-      });
-      cursor = head.oldestSeq - 1;
-    }
+    if (head.headSeq - cursor > maximum)
+      gapTo("replay_limit", head.headSeq - maximum);
+    if (head.oldestSeq > cursor + 1) gapTo("retention", head.oldestSeq - 1);
     // nextAt records the last successful poll, including across restarts.
     if (
       sub.recovery === "latest" &&
       sub.nextAt < now - this.options.recoveryStaleMs &&
       cursor < head.headSeq
-    ) {
-      events.push({
-        kind: "gap",
-        reason: "recovery_disabled",
-        after: cursor,
-        resumeAfter: head.headSeq,
-      });
-      cursor = head.headSeq;
-    }
+    )
+      gapTo("recovery_disabled", head.headSeq);
     const last = yield* page(
       cursor,
       Math.min(maximum, this.options.maxChildren),
@@ -257,12 +240,7 @@ export class Events {
           message: "Non-monotonic upstream event sequence",
         });
       if (item.publishSeq > cursor + 1)
-        events.push({
-          kind: "gap",
-          reason: "missing_events",
-          after: cursor,
-          resumeAfter: item.publishSeq - 1,
-        });
+        gapTo("missing_events", item.publishSeq - 1);
       cursor = item.publishSeq;
       events.push(...classify(item));
     }

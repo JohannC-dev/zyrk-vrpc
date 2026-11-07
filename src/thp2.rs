@@ -11,13 +11,16 @@ use std::{
     path::{Path, PathBuf},
 };
 const FRAME_LIMIT: u64 = 256 << 20;
+/// Day index for market-wide reads (volume search); the primary key is per mint.
+/// Kept out of `SCHEMA` and idempotent so every open path can apply it, which
+/// also backfills the index on stores created before it existed.
+pub const TOKEN_DAYS_DAY_INDEX: &str = "CREATE INDEX IF NOT EXISTS token_days_day ON token_days(day);";
 pub const SCHEMA: &str = "PRAGMA journal_mode=DELETE; PRAGMA page_size=4096;
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE hours(hour INTEGER PRIMARY KEY, name TEXT NOT NULL, rows INTEGER NOT NULL, blocks INTEGER NOT NULL, data_bytes INTEGER NOT NULL, sig_bytes INTEGER NOT NULL, receipt TEXT NOT NULL);
 CREATE TABLE blocks(hour INTEGER NOT NULL, id INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, rows INTEGER NOT NULL, row_start INTEGER NOT NULL, PRIMARY KEY(hour,id)) WITHOUT ROWID;
 CREATE TABLE keys(addr BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE token_days(mint INTEGER NOT NULL, day INTEGER NOT NULL, blocks BLOB NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day)) WITHOUT ROWID;
-CREATE INDEX token_days_day ON token_days(day);
 CREATE TABLE wallet_days(wallet INTEGER NOT NULL, day INTEGER NOT NULL, postings BLOB NOT NULL, PRIMARY KEY(wallet,day)) WITHOUT ROWID;";
 pub struct Store {
     dir: PathBuf,

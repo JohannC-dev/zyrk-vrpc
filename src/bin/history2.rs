@@ -21,7 +21,7 @@ use std::{
 use token_history::{
     history::*,
     packed, packed2,
-    thp2::{SCHEMA, Store, hour_id, hour_name, parse_entries, parse_postings},
+    thp2::{SCHEMA, Store, TOKEN_DAYS_DAY_INDEX, hour_id, hour_name, parse_entries, parse_postings},
 };
 
 #[path = "history2/archives.rs"]
@@ -356,6 +356,7 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
     fs::create_dir_all(out)?;
     let db = Connection::open(out.join("index.sqlite"))?;
     db.execute_batch(SCHEMA)?;
+    db.execute_batch(TOKEN_DAYS_DAY_INDEX)?;
     let next = AtomicUsize::new(0);
     let (tx, rx) = mpsc::channel::<(usize, Result<HourResult>)>();
     let names_ref = &names;
@@ -1007,9 +1008,8 @@ fn verify(dir: &Path, src: Option<&Path>) -> Result<()> {
 
 // ---------- incremental store (live) ----------
 
-// The day index serves market-wide reads (volume search); the primary key is per mint.
-const LIVE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS gaps(from_ms INTEGER NOT NULL, to_ms INTEGER NOT NULL, reason TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS token_days_day ON token_days(day);";
+// Idempotent; applied on every open so pre-existing stores gain these too.
+const LIVE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS gaps(from_ms INTEGER NOT NULL, to_ms INTEGER NOT NULL, reason TEXT NOT NULL);";
 
 /// Opens (or creates) a store for appending. Loads the address dictionary and
 /// truncates `addrs.bin` to the committed keys (an interrupted append may have
@@ -1023,6 +1023,7 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
         db.execute_batch(SCHEMA)?;
     }
     db.execute_batch(LIVE_SCHEMA)?;
+    db.execute_batch(TOKEN_DAYS_DAY_INDEX)?;
     if !dir.join("report.json").exists() {
         let r = json!({"format": "THP2", "sig_bytes_per_row": SIG, "provider_order_only": true,
             "note": "incremental store; sizes are those of the files on disk"});

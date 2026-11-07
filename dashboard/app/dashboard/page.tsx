@@ -5,7 +5,7 @@ import { Nav } from "@/components/nav";
 import { Loading } from "@/components/ui";
 import { ACCOUNT_STATUS } from "@/lib/status";
 import { summarizeUsage } from "@/lib/usage";
-import { Limits, UsageChart, KeyUsageTable } from "@/components/dashboard/usage";
+import { LimitsPanel, UsageChart, KeyUsageTable } from "@/components/dashboard/usage";
 import { KeysSection } from "@/components/dashboard/keys";
 
 export default function Dashboard() {
@@ -31,9 +31,9 @@ function Active() {
   const labels = new Map(keys.map((k) => [k.keyId, k.label]));
   return (
     <>
-      <Limits limits={usage.limits} today={summary.today} activeKeys={keys.filter((k) => k.status === "active").length} totalKeys={keys.length} />
+      <LimitsPanel limits={usage.limits} today={summary.today} activeKeys={keys.filter((k) => k.status === "active").length} totalKeys={keys.length} />
       <UsageChart summary={summary} />
-      <KeysSection keys={keys} perKey={new Map(summary.perKey)} />
+      <KeysSection keys={keys} perKey={summary.perKey} />
       <KeyUsageTable perKey={summary.perKey} labels={labels} />
     </>
   );

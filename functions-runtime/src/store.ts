@@ -538,6 +538,13 @@ export class Store {
       }
     });
   }
+  /** {@link program} as its own transaction. */
+  readProgram(
+    account: string,
+    name: string,
+  ): Effect.Effect<StoredProgram | undefined, Refusal> {
+    return this.atomically(() => this.program(account, name));
+  }
 }
 
 export interface NewJob {

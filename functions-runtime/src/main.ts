@@ -33,9 +33,8 @@ const Scheduler = Layer.effectDiscard(
     yield* ApiServer;
     const engine = yield* EngineService;
     const events = new Events(
-      engine.store,
+      engine.policy,
       engine.upstream,
-      engine.options,
       (account, program) => engine.isDeploying(account, program),
     );
     // A cycle is never cut short: shutdown waits for it, then stops the engine.

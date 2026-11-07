@@ -6,8 +6,8 @@ import { Nav } from "@/components/nav";
 import { Loading, StatusText } from "@/components/ui";
 import { ACCOUNT_STATUS, type AccountStatus } from "@/lib/status";
 import { fmtDate } from "@/lib/format";
+import type { Limits } from "@/lib/usage";
 
-type Limits = { rpm: number; daily: number; ws: number; subs: number };
 const FILTERS: AccountStatus[] = ["pending", "active", "suspended", "refused"];
 
 export default function Admin() {
@@ -19,6 +19,7 @@ export default function Admin() {
   const setFunctionsEnabled = useMutation(api.admin.setFunctionsEnabled);
   if (me === undefined) return <Loading />;
   if (me?.role !== "admin") return <main>Accès réservé aux administrateurs.</main>;
+  // Filtrage côté client volontaire : on charge tous les comptes une fois pour afficher les compteurs par état.
   const count = (s: AccountStatus) => all?.filter((u) => u.status === s).length ?? 0;
   const users = all?.filter((u) => !filter || u.status === filter).sort((a, b) => b.createdAt - a.createdAt);
   return (
@@ -44,9 +45,9 @@ export default function Admin() {
                       onChange={(e) => void setFunctionsEnabled({ userId: u.id, enabled: e.target.checked })} />
                     {" "}Fonctions hébergées
                   </label>
-                  {u.status !== "active" && <button onClick={() => void setStatus({ userId: u.id, status: "active" })}>{u.status === "pending" ? "Approuver" : "Réactiver"}</button>}
-                  {u.status === "pending" && <button onClick={() => void setStatus({ userId: u.id, status: "refused" })}>Refuser</button>}
-                  {u.status === "active" && u.role !== "admin" && <button onClick={() => void setStatus({ userId: u.id, status: "suspended" })}>Suspendre</button>}
+                  {ACCOUNT_STATUS[u.status].actions.filter((a) => !(a.notForAdmin && u.role === "admin")).map((a) => (
+                    <button key={a.to} onClick={() => void setStatus({ userId: u.id, status: a.to })}>{a.label}</button>
+                  ))}
                 </span></td>
               </tr>
             ))}

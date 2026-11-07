@@ -1,5 +1,6 @@
 import type { Subscription } from "@johannc-dev/zyrk/contracts";
-import type { StoredSubscription } from "./store.js";
+import type { Manifest } from "./protocol.js";
+import type { Store, StoredProgram, StoredSubscription } from "./store.js";
 
 /** A subscription before the store assigns its revision. */
 export type NewSubscription = Omit<StoredSubscription, "revision">;
@@ -35,4 +36,44 @@ export function planSubscription(
       paused: false,
     }),
   };
+}
+
+/** What a deployment changes about a program's subscriptions. */
+export interface SubscriptionDeployment {
+  readonly account: string;
+  readonly program: string;
+  readonly description: Manifest;
+  /** The program before the deployment, whose manifest declared the old static subscriptions. */
+  readonly previous: StoredProgram | undefined;
+  /** The market head a new market subscription starts at. */
+  readonly head: number;
+}
+
+/**
+ * Transaction body: drops static subscriptions the new manifest no longer
+ * declares, pauses those whose function disappeared, and (re)declares every
+ * static subscription of the manifest.
+ */
+export function reconcileSubscriptions(
+  store: Store,
+  { account, program, description, previous, head }: SubscriptionDeployment,
+): void {
+  const existing = store.subscriptions(account, program);
+  const priorStatic = previous
+    ? store.version(account, program, previous.version).manifest.subscriptions
+    : {};
+  for (const oldName of Object.keys(priorStatic))
+    if (!Object.hasOwn(description.subscriptions, oldName))
+      store.removeSubscription(account, program, oldName);
+  for (const old of existing)
+    if (!description.functions.includes(old.function))
+      store.putSubscription(account, program, { ...old, paused: true });
+  for (const [name, sub] of Object.entries(description.subscriptions)) {
+    const old = existing.find((s) => s.name === name);
+    store.putSubscription(
+      account,
+      program,
+      planSubscription(old, name, sub, old?.nextAt ?? Date.now()).build(head),
+    );
+  }
 }

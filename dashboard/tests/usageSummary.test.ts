@@ -12,7 +12,7 @@ test("agrège par jour et par clé sur une fenêtre complète", () => {
   assert.deepEqual(s.today, { requests: 15, ws: 2, rejected: 2 });
   assert.deepEqual(s.total, { requests: 18, ws: 3, rejected: 2 });
   assert.equal(s.peak, 17);
-  assert.deepEqual(s.perKey.map(([k, c]) => [k, c.requests]), [["a", 13], ["b", 5]]);
+  assert.deepEqual([...s.perKey].map(([k, c]) => [k, c.requests]), [["a", 13], ["b", 5]]);
 });
 
 test("sans données : jours vides et peak non nul", () => {

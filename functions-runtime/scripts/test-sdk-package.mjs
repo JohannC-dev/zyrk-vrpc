@@ -55,6 +55,25 @@ try {
     expected.sort(),
     "The SDK archive must contain only the reviewed client modules",
   );
+  // Offline installs cannot resolve registry ranges, so pack the workspace's
+  // installed copies: effect (SDK dependency) and zod (used by the example).
+  const packLocal = (name) =>
+    join(
+      project,
+      JSON.parse(
+        execFileSync(
+          "npm",
+          [
+            "pack",
+            join(root, "node_modules", name),
+            "--json",
+            "--pack-destination",
+            project,
+          ],
+          { cwd: project, encoding: "utf8" },
+        ),
+      )[0].filename,
+    );
   writeFileSync(
     join(project, "package.json"),
     JSON.stringify({ private: true, type: "module" }),
@@ -67,7 +86,8 @@ try {
       "--no-audit",
       "--no-fund",
       join(project, packed.filename),
-      "zod@4.6.7",
+      packLocal("effect"),
+      packLocal("zod"),
     ],
     {
       cwd: project,

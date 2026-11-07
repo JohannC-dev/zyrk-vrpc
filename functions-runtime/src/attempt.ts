@@ -1,23 +1,10 @@
 import { Cause, Deferred, Effect, Option, type Scope } from "effect";
 import { Json, type Failure } from "@johannc-dev/zyrk/contracts";
-import {
-  checkFunction,
-  checkQueue,
-  derivedId,
-  derivedJob,
-  failJob,
-  queueCompletion,
-} from "./jobs.js";
+import { derivedId, derivedJob, type JobPolicy } from "./jobs.js";
 import { toJson } from "./json.js";
 import { writeError } from "./log.js";
 import { WorkflowBudget, meteredRead } from "./metering.js";
-import {
-  ExecutionFailure,
-  bytes,
-  fault,
-  type Limits,
-  type Rpc,
-} from "./protocol.js";
+import { ExecutionFailure, bytes, fault, type Rpc } from "./protocol.js";
 import { sandbox, type SandboxResult } from "./sandbox.js";
 import {
   type Job,
@@ -30,11 +17,20 @@ import { planSubscription, type NewSubscription } from "./subscriptions.js";
 import type { Upstream } from "./upstream.js";
 
 /** What an attempt needs from the engine. */
-export interface AttemptHost {
-  readonly store: Store;
+export interface AttemptServices {
+  readonly policy: JobPolicy;
   readonly upstream: Upstream;
-  readonly options: Limits;
   authorize(account: string): Effect.Effect<void, ExecutionFailure>;
+}
+
+/** Everything one attempt is built from, once its program is loaded. */
+interface AttemptInit extends AttemptServices {
+  readonly job: Job;
+  readonly isAborted: () => boolean;
+  readonly program: StoredProgram;
+  readonly code: string;
+  /** CPU reserved against the workflow budget for the sandbox run. */
+  readonly cpuReserved: number;
 }
 
 /** An attempt's running usage tally. */
@@ -73,18 +69,30 @@ export class Attempt {
   private readonly subs = new Map<string, PendingSubscription>();
   private readonly logs: Json[] = [];
 
-  private constructor(
-    private readonly host: AttemptHost,
-    readonly job: Job,
-    private readonly isAborted: () => boolean,
-    private readonly program: StoredProgram,
-    private readonly code: string,
-    private readonly state: Record<string, Json>,
-    /** CPU reserved against the workflow budget for the sandbox run. */
-    private readonly cpuReserved: number,
-  ) {
-    this.usage = freshUsage(job);
-    this.budget = new WorkflowBudget(host.store, host.options, job);
+  readonly job: Job;
+  private readonly host: AttemptServices;
+  private readonly store: Store;
+  private readonly isAborted: () => boolean;
+  private readonly program: StoredProgram;
+  private readonly code: string;
+  private readonly state: Record<string, Json>;
+  private readonly cpuReserved: number;
+
+  private constructor(init: AttemptInit) {
+    this.host = init;
+    this.store = init.policy.store;
+    this.job = init.job;
+    this.isAborted = init.isAborted;
+    this.program = init.program;
+    this.code = init.code;
+    this.state = structuredClone(init.program.state);
+    this.cpuReserved = init.cpuReserved;
+    this.usage = freshUsage(init.job);
+    this.budget = new WorkflowBudget(this.store, init.policy.options, init.job);
+  }
+
+  private get options() {
+    return this.host.policy.options;
   }
 
   /**
@@ -93,66 +101,48 @@ export class Attempt {
    * refunds the CPU the attempt did not use (or charges the overrun). A
    * missing program keeps the attempt charge, with nothing to refund.
    */
-  static readonly start = (
-    host: AttemptHost,
+  private static readonly start = (
+    services: AttemptServices,
     job: Job,
     isAborted: () => boolean,
   ): Effect.Effect<Attempt, Refusal, Scope.Scope> =>
     Effect.acquireRelease(
       Effect.gen(function* () {
-        const { store } = host;
+        const { store, options } = services.policy;
         const loaded = yield* store.atomically(() => {
-          const cpuReserved = WorkflowBudget.admit(store, host.options, job);
+          const cpuReserved = WorkflowBudget.admit(store, options, job);
           const program = store.program(job.account, job.program);
           if (!program) return undefined;
           const { code } = store.version(job.account, job.program, job.version);
           return { cpuReserved, program, code };
         });
         if (!loaded) return yield* fault("program", "program_not_found");
-        return new Attempt(
-          host,
-          job,
-          isAborted,
-          loaded.program,
-          loaded.code,
-          structuredClone(loaded.program.state),
-          loaded.cpuReserved,
-        );
+        return new Attempt({ ...services, job, isAborted, ...loaded });
       }),
       (attempt) =>
-        attempt.host.store
-          .atomically(() => attempt.settleCpu())
-          .pipe(Effect.ignore),
+        attempt.store.atomically(() => attempt.settleCpu()).pipe(Effect.ignore),
     );
 
   /** Runs one attempt to its recorded outcome: sandbox, commit, or failure. */
-  static readonly run = (
-    host: AttemptHost,
-    job: Job,
-    aborted: Deferred.Deferred<never, ExecutionFailure>,
-  ): Effect.Effect<void, Refusal> => {
+  static readonly run = ({
+    job,
+    aborted,
+    ...services
+  }: AttemptServices & {
+    job: Job;
+    aborted: Deferred.Deferred<never, ExecutionFailure>;
+  }): Effect.Effect<void, Refusal> => {
     const isAborted = () => Deferred.isDoneUnsafe(aborted);
     const started = Date.now();
     return Effect.scoped(
-      Attempt.start(host, job, isAborted).pipe(
+      Attempt.start(services, job, isAborted).pipe(
         Effect.matchCauseEffect({
           onFailure: (cause) =>
-            recordFailure(host, job, freshUsage(job), started, cause, () => {}),
+            recordStartFailure(services.policy, job, started, cause),
           onSuccess: (attempt) =>
             attempt
               .execute(aborted)
-              .pipe(
-                Effect.catchCause((cause) =>
-                  recordFailure(
-                    host,
-                    job,
-                    attempt.usage,
-                    attempt.started,
-                    cause,
-                    (reported) => attempt.settleCpu(reported),
-                  ),
-                ),
-              ),
+              .pipe(Effect.catchCause((cause) => attempt.fail(cause))),
         }),
       ),
     );
@@ -163,7 +153,7 @@ export class Attempt {
     aborted: Deferred.Deferred<never, ExecutionFailure>,
   ) {
     const { job } = this;
-    const { options } = this.host;
+    const { options } = this;
     // Cancellation before the worker starts is always a plain cancellation.
     if (this.isAborted()) return yield* fault("permission", "cancelled");
     const result = yield* Effect.raceFirst(
@@ -228,8 +218,8 @@ export class Attempt {
     this: Attempt,
     query: Extract<Rpc, { op: "data" }>["query"],
   ) {
-    const { upstream, options } = this.host;
-    if (this.readsInFlight >= options.maxParallelReads)
+    const { upstream } = this.host;
+    if (this.readsInFlight >= this.options.maxParallelReads)
       return yield* fault("limit", "concurrent_read_limit");
     this.readsInFlight++;
     return yield* meteredRead(this.budget, upstream, this.usage, query).pipe(
@@ -251,7 +241,7 @@ export class Attempt {
     value: Json,
   ) {
     this.state[key] = value;
-    if (bytes(this.state) > this.host.options.stateBytes)
+    if (bytes(this.state) > this.options.stateBytes)
       return yield* fault("limit", "state_too_large");
     return null;
   });
@@ -260,7 +250,7 @@ export class Attempt {
     this: Attempt,
     size: number,
   ) {
-    const { store, options } = this.host;
+    const { store, options } = this;
     // The charge stays recorded when it goes over the limit.
     const exceeded = yield* store.atomically(() => {
       this.usage.outputBytes += size;
@@ -283,10 +273,8 @@ export class Attempt {
     this: Attempt,
     value: Json,
   ) {
-    yield* this.chargeOutput(
-      bytes(value) + this.host.options.emitOverheadBytes,
-    );
-    const { store } = this.host;
+    yield* this.chargeOutput(bytes(value) + this.options.emitOverheadBytes);
+    const { store } = this;
     yield* store.atomically(() => {
       store.putJob({ ...this.job, usage: { ...this.usage } });
       store.emit(this.job, "emitted", value);
@@ -301,7 +289,7 @@ export class Attempt {
     const { job } = this;
     if (this.continuation)
       return yield* fault("program", "continuation_already_requested");
-    if (bytes(args) > this.host.options.inputBytes)
+    if (bytes(args) > this.options.inputBytes)
       return yield* fault("limit", "continuation_state_too_large");
     const id = derivedId(job.id, "continue");
     this.continuation = derivedJob(job, {
@@ -320,14 +308,14 @@ export class Attempt {
     request: Extract<Rpc, { op: "start" }>,
   ) {
     const { job } = this;
-    const { options } = this.host;
+    const { options } = this;
     if (
       this.children.length >= options.maxChildren ||
       job.depth >= options.maxDepth
     )
       return yield* fault("limit", "child_execution_limit");
-    yield* this.host.store.atomically(() =>
-      checkFunction(this.host, job, request.function, request.onComplete),
+    yield* this.store.atomically(() =>
+      this.host.policy.checkFunction(job, request.function, request.onComplete),
     );
     if (bytes(request.args) > options.inputBytes)
       return yield* fault("limit", "input_too_large");
@@ -348,8 +336,8 @@ export class Attempt {
     this: Attempt,
     id: string,
   ) {
-    const child = yield* this.host.store.atomically(() =>
-      this.host.store.job(this.job.account, id),
+    const child = yield* this.store.atomically(() =>
+      this.store.job(this.job.account, id),
     );
     if (!child) return yield* fault("program", "execution_not_found");
     return toJson(child);
@@ -360,9 +348,9 @@ export class Attempt {
     request: Extract<Rpc, { op: "subscribe" }>,
   ) {
     const { job } = this;
-    const { store } = this.host;
+    const { store } = this;
     const old = yield* store.atomically(() => {
-      checkFunction(this.host, job, request.subscription.function);
+      this.host.policy.checkFunction(job, request.subscription.function);
       return store
         .subscriptions(job.account, job.program)
         .find((s) => s.name === request.name);
@@ -393,7 +381,7 @@ export class Attempt {
     yield* this.host.authorize(job.account);
     // Every check and every write, CPU settlement included, is one transaction:
     // nothing can slip between, and a refusal rolls all of it back.
-    yield* this.host.store.atomically(() => {
+    yield* this.store.atomically(() => {
       this.record(result);
       this.settleCpu();
     });
@@ -401,7 +389,8 @@ export class Attempt {
 
   /** The commit's checks and writes; runs inside the commit transaction. */
   private record(result: SandboxResult): void {
-    const { store, options } = this.host;
+    const { store, options } = this;
+    const { policy } = this.host;
     const { job, program, state, children, subs, logs, usage } = this;
     const continuation = this.continuation;
     if (
@@ -423,7 +412,7 @@ export class Attempt {
     }
     if (resultingSubs.size > options.maxSubscriptions)
       throw fault("limit", "subscription_limit");
-    checkQueue(this.host, children.length + (continuation ? 1 : 0));
+    policy.checkQueue(children.length + (continuation ? 1 : 0));
     const endedAt = Date.now();
     usage.wallMs = endedAt - this.started;
     const finished = {
@@ -446,22 +435,36 @@ export class Attempt {
     if (continuation) store.putJob(continuation);
     store.putJob(completed);
     measureAttempt(store, completed, job, usage);
-    if (!continuation) queueCompletion(this.host, completed);
+    if (!continuation) policy.queueCompletion(completed);
   }
 
   /**
-   * Refunds the reserved CPU the attempt did not use (or charges the overrun),
-   * for `reported` or else what the sandbox reported. Runs inside the
-   * transaction that records the outcome, so the two are atomic; scope release
-   * calls it only when no outcome transaction settled (e.g. interruption).
+   * Records the failed execution: its usage, the CPU the failure reported
+   * (settled against the reservation) and its outcome, in one transaction.
    */
-  private settleCpu(reported = this.unsettledCpu): void {
-    if (!this.cpuReserved || reported === undefined) return;
-    this.budget.settleCpu(this.cpuReserved, reported);
+  readonly fail = (cause: Cause.Cause<unknown>): Effect.Effect<void, Refusal> =>
+    Effect.suspend(() => {
+      const failure = failureDetail(cause);
+      if (absorbUsage(this.usage, this.started, failure.error))
+        this.unsettledCpu = this.usage.cpuMs;
+      return this.store.atomically(() => {
+        this.settleCpu();
+        failRunning(this.host.policy, this.job, this.usage, cause, failure);
+      });
+    });
+
+  /**
+   * Refunds the reserved CPU the attempt did not use (or charges the overrun)
+   * for what the sandbox or its failure reported. Runs inside the transaction
+   * that records the outcome, so the two are atomic; scope release calls it
+   * only when no outcome transaction settled (e.g. interruption).
+   */
+  private settleCpu(): void {
+    if (!this.cpuReserved || this.unsettledCpu === undefined) return;
+    this.budget.settleCpu(this.cpuReserved, this.unsettledCpu);
     this.unsettledCpu = undefined;
   }
 }
-
 /** Records the usage an attempt added on top of what the job already carried. */
 function measureAttempt(
   store: Store,
@@ -475,46 +478,72 @@ function measureAttempt(
   });
 }
 
-/**
- * Records a failed attempt's usage and outcome in one transaction. `settleCpu`
- * runs inside it with the CPU the failure reported, if any.
- */
-const recordFailure = Effect.fnUntraced(function* (
-  host: AttemptHost,
-  job: Job,
-  usage: Usage,
-  started: number,
-  cause: Cause.Cause<unknown>,
-  settleCpu: (reported?: number) => void,
-) {
-  const { store } = host;
-  usage.wallMs = Date.now() - started;
+interface FailureDetail {
+  /** The typed failure, if the cause carried one. */
+  readonly error: ExecutionFailure | undefined;
+  readonly detail: Failure;
+}
+
+/** The recorded failure for `cause`; anything untyped is an opaque runtime failure. */
+function failureDetail(cause: Cause.Cause<unknown>): FailureDetail {
   const error = Option.getOrUndefined(Cause.findErrorOption(cause));
-  let reported: number | undefined;
-  if (error instanceof ExecutionFailure) {
-    usage.peakMemoryBytes = Math.max(
-      usage.peakMemoryBytes,
-      error.peakMemoryBytes,
-    );
-    if (error.cpuMs > 0) {
-      usage.cpuMs = Math.max(usage.cpuMs, error.cpuMs);
-      reported = usage.cpuMs;
-    }
-  }
-  const detail: Failure =
-    error instanceof ExecutionFailure
-      ? error.detail
-      : {
+  return error instanceof ExecutionFailure
+    ? { error, detail: error.detail }
+    : {
+        error: undefined,
+        detail: {
           kind: "infrastructure",
           code: "runtime_failure",
           message: "Runtime failure; see operator logs",
-        };
-  yield* store.atomically(() => {
-    settleCpu(reported);
-    if (store.job(job.account, job.id)?.status !== "running") return;
-    if (!(error instanceof ExecutionFailure))
-      writeError("runtime_failure", cause, { execution: job.id });
-    measureAttempt(store, job, job, usage);
-    failJob(host, { ...job, usage }, detail);
+        },
+      };
+}
+
+/** Folds what a failure reported into `usage`; yields whether it reported CPU. */
+function absorbUsage(
+  usage: Usage,
+  started: number,
+  error: ExecutionFailure | undefined,
+): boolean {
+  usage.wallMs = Date.now() - started;
+  if (!error) return false;
+  usage.peakMemoryBytes = Math.max(
+    usage.peakMemoryBytes,
+    error.peakMemoryBytes,
+  );
+  if (error.cpuMs <= 0) return false;
+  usage.cpuMs = Math.max(usage.cpuMs, error.cpuMs);
+  return true;
+}
+
+/** Transaction body: records the failure unless the job is no longer running. */
+function failRunning(
+  policy: JobPolicy,
+  job: Job,
+  usage: Usage,
+  cause: Cause.Cause<unknown>,
+  { error, detail }: FailureDetail,
+): void {
+  const { store } = policy;
+  if (store.job(job.account, job.id)?.status !== "running") return;
+  if (!error) writeError("runtime_failure", cause, { execution: job.id });
+  measureAttempt(store, job, job, usage);
+  policy.failJob({ ...job, usage }, detail);
+}
+
+/** Records an attempt that failed before it started (admission or program load). */
+function recordStartFailure(
+  policy: JobPolicy,
+  job: Job,
+  started: number,
+  cause: Cause.Cause<unknown>,
+): Effect.Effect<void, Refusal> {
+  return Effect.suspend(() => {
+    const failure = failureDetail(cause);
+    const usage = freshUsage(job);
+    absorbUsage(usage, started, failure.error);
+    return policy.store.atomically(() =>
+      failRunning(policy, job, usage, cause, failure),
+    );
   });
-});
+}

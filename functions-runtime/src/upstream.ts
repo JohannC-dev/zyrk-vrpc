@@ -1,4 +1,4 @@
-import { Context, Effect, Layer, Option, Schema } from "effect";
+import { Context, Effect, Exit, Layer, Option, Schema } from "effect";
 import {
   DataQuery,
   type Decodable,
@@ -125,6 +125,31 @@ export interface Upstream {
     after: number,
     limit: number,
   ): Effect.Effect<PricePage, ExecutionFailure>;
+}
+
+/**
+ * A per-round snapshot of account verdicts (e.g. of {@link Upstream.allowed}):
+ * each account is checked once and its outcome, failure included, is kept.
+ * The lookup itself never fails, so each call site states what a failed check
+ * means. Create one per round.
+ */
+export function perAccount<A, E>(
+  check: (account: string) => Effect.Effect<A, E>,
+): (account: string) => Effect.Effect<Exit.Exit<A, E>> {
+  const seen = new Map<string, Exit.Exit<A, E>>();
+  return (account) =>
+    Effect.suspend(() => {
+      const cached = seen.get(account);
+      if (cached) return Effect.succeed(cached);
+      return check(account).pipe(
+        Effect.exit,
+        Effect.tap((exit) =>
+          Effect.sync(() => {
+            seen.set(account, exit);
+          }),
+        ),
+      );
+    });
 }
 export class UpstreamService extends Context.Service<
   UpstreamService,

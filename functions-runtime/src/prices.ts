@@ -18,14 +18,10 @@ const RETRY_MS = 1_000;
 const BATCH = 256;
 
 /** The Rust price buffer restarted mid-read: its cursors no longer apply. Never leaves a delivery. */
-class InstanceChanged extends Schema.TaggedError<InstanceChanged>()(
+export class InstanceChanged extends Schema.TaggedError<InstanceChanged>()(
   "InstanceChanged",
   {},
 ) {}
-/** Opaque name for the read abort that {@link PriceLeases.deliver} absorbs. */
-export interface PriceReset {
-  readonly _tag: "InstanceChanged";
-}
 export type Progress = Pick<
   StoredSubscription,
   "cursor" | "nextAt" | "instance"
@@ -37,8 +33,8 @@ export type Progress = Pick<
 export type Polled = {
   progress: Progress;
   events: Json[];
-  /** Run once `progress` and `events` are durably committed; skipped when the commit fails or is superseded. */
-  committed?: () => void;
+  /** Applied once `progress` and `events` are durably committed; skipped when the commit fails or is superseded. */
+  ack?: PriceAck;
 };
 
 export type PriceTrigger = Extract<
@@ -100,7 +96,7 @@ export function planLeases(
     refused: new Map(),
     leases: new Map(),
   };
-  const perAccount = new Map<string, number>();
+  const counts = new Map<string, number>();
   const key = (c: LeaseCandidate) =>
     subscriptionKey(c.account, c.program, c.name);
   const sorted = [...candidates].sort((a, b) =>
@@ -112,8 +108,8 @@ export function planLeases(
       rule: priceRule(c.trigger),
     };
     plan.leases.set(key(c), lease);
-    const count = perAccount.get(c.account) ?? 0;
-    perAccount.set(c.account, count + 1);
+    const count = counts.get(c.account) ?? 0;
+    counts.set(c.account, count + 1);
     if (count < maxPerAccount) plan.desired.set(lease.id, lease.rule);
     else plan.refused.set(lease.id, "price_subscription_limit");
   }
@@ -161,8 +157,29 @@ export interface PriceSource {
   page(
     after: number,
     limit: number,
-  ): Effect.Effect<PricePage, ExecutionFailure | PriceReset>;
+  ): Effect.Effect<PricePage, ExecutionFailure | InstanceChanged>;
   classify(item: PricePage["items"][number]): Json[];
+}
+/**
+ * The lease state a delivery consumes once it commits: the recovery flag of
+ * the binding it read, and the status it reported.
+ */
+export class PriceAck {
+  constructor(
+    private readonly entries: Map<string, Entry>,
+    private readonly id: string,
+    /** The status reported, if it was new. */
+    private readonly status: Json | undefined,
+    /** The binding read, whose recovery gap was delivered. */
+    private readonly bound?: BoundState,
+  ) {}
+  apply(): void {
+    const entry = this.entries.get(this.id);
+    if (!entry) return;
+    // A renewal since the read replaced the state and re-flags it.
+    if (this.bound && entry.state === this.bound) this.bound.recovered = false;
+    if (this.status !== undefined) entry.announced = this.status;
+  }
 }
 interface Entry {
   state: LeaseState;
@@ -271,74 +288,89 @@ export class PriceLeases {
    * mid-read, which drops the binding so the next round rebinds).
    *
    * Delivering is read-only: the recovery gap and the reported status are
-   * consumed by the result's `committed` callback, so a delivery that never
+   * consumed by the result's {@link PriceAck}, so a delivery that never
    * commits (failed read, restart, refused commit) is reported again next round.
    */
   deliver<E>(
-    { id, rule }: PlannedLease,
+    lease: PlannedLease,
     sub: Progress,
     now: number,
     read: (
       cursor: number,
       source: PriceSource,
-    ) => Effect.Effect<PriceDrain, E | PriceReset>,
-  ): Effect.Effect<Polled | null, Exclude<E, PriceReset>> {
-    const lease = this.prepare(id, sub, now);
-    switch (lease._tag) {
+    ) => Effect.Effect<PriceDrain, E | InstanceChanged>,
+  ): Effect.Effect<Polled | null, E> {
+    const prepared = this.prepare(lease.id, sub, now);
+    switch (prepared._tag) {
       case "Unknown":
         return Effect.succeed(null);
-      case "Unavailable": {
-        const status = { state: "unavailable", reason: lease.reason };
-        return Effect.succeed(
-          this.isNewStatus(id, status)
-            ? {
-                progress: sub,
-                events: [{ kind: "priceStatus", status }],
-                committed: () => this.announce(id, status),
-              }
-            : null,
-        );
-      }
-      case "Bound": {
-        const { state, cursor, preamble } = lease;
-        const { binding } = state;
-        return read(cursor, this.source(rule, binding)).pipe(
-          Effect.map((drained): Polled | null => {
-            const {
-              ruleId: _ruleId,
-              rule: _rule,
-              ...status
-            } = drained.page.rules.find((r) => r.ruleId === binding.ruleId) ??
-            binding.status;
-            const events = [...preamble, ...drained.events];
-            const fresh = this.isNewStatus(id, status);
-            if (fresh)
-              events.push({ kind: "priceStatus", status: toJson(status) });
-            return {
-              progress: {
-                cursor: drained.cursor,
-                nextAt: now,
-                instance: binding.instance,
-              },
-              events,
-              committed: () => {
-                // A renewal since the read replaced the state and re-flags it.
-                if (this.entries.get(id)?.state === state)
-                  state.recovered = false;
-                if (fresh) this.announce(id, status);
-              },
-            };
-          }),
-          Effect.catchTag("InstanceChanged", () =>
-            Effect.sync(() => {
+      case "Unavailable":
+        return Effect.succeed(this.deliverUnavailable(lease.id, sub, prepared));
+      case "Bound":
+        return this.deliverBound(lease, now, prepared, read);
+    }
+  }
+  /** An unavailable lease reports its reason once, without moving the cursor. */
+  private deliverUnavailable(
+    id: string,
+    sub: Progress,
+    { reason }: Extract<PreparedLease, { _tag: "Unavailable" }>,
+  ): Polled | null {
+    const status = { state: "unavailable", reason };
+    if (!this.isNewStatus(id, status)) return null;
+    return {
+      progress: sub,
+      events: [{ kind: "priceStatus", status }],
+      ack: new PriceAck(this.entries, id, status),
+    };
+  }
+  /** A bound lease drains its events, and reports its rule status when it changed. */
+  private deliverBound<E>(
+    { id, rule }: PlannedLease,
+    now: number,
+    { state, cursor, preamble }: Extract<PreparedLease, { _tag: "Bound" }>,
+    read: (
+      cursor: number,
+      source: PriceSource,
+    ) => Effect.Effect<PriceDrain, E | InstanceChanged>,
+  ): Effect.Effect<Polled | null, E> {
+    const { binding } = state;
+    return read(cursor, this.source(rule, binding)).pipe(
+      Effect.map((drained): Polled | null => {
+        const {
+          ruleId: _ruleId,
+          rule: _rule,
+          ...status
+        } = drained.page.rules.find((r) => r.ruleId === binding.ruleId) ??
+        binding.status;
+        const events = [...preamble, ...drained.events];
+        const fresh = this.isNewStatus(id, status);
+        if (fresh) events.push({ kind: "priceStatus", status: toJson(status) });
+        return {
+          progress: {
+            cursor: drained.cursor,
+            nextAt: now,
+            instance: binding.instance,
+          },
+          events,
+          ack: new PriceAck(
+            this.entries,
+            id,
+            fresh ? toJson(status) : undefined,
+            state,
+          ),
+        };
+      }),
+      Effect.catch((error) =>
+        error instanceof InstanceChanged
+          ? Effect.sync(() => {
               this.set(id, { kind: "pending" });
               this.renewAt = 0;
               return null;
-            }),
-          ),
-        ) as Effect.Effect<Polled | null, Exclude<E, PriceReset>>;
-      }
-    }
+            })
+          : Effect.fail(error),
+      ),
+    );
   }
   /** Reads pages from the bound Rust instance and keeps the events meant for `rule`. */
   private source(rule: PriceRule, binding: PriceBinding): PriceSource {
@@ -419,11 +451,6 @@ export class PriceLeases {
     return !(
       entry.announced !== undefined && sameStatus(entry.announced, status)
     );
-  }
-  /** Records `status` as reported; called once the event carrying it is committed. */
-  private announce(id: string, status: Json): void {
-    const entry = this.entries.get(id);
-    if (entry) entry.announced = status;
   }
 }
 function chunks<T>(items: T[]): T[][] {

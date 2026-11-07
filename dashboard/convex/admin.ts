@@ -4,12 +4,10 @@ import { accountStatus, limits } from "./schema";
 import { DEFAULT_LIMITS, bumpAuthVersion, requireAdmin } from "./lib";
 
 export const users = query({
-  args: { status: v.optional(accountStatus) },
-  handler: async (ctx, { status }) => {
+  args: {},
+  handler: async (ctx) => {
     await requireAdmin(ctx);
-    const rows = status
-      ? await ctx.db.query("users").withIndex("status", (q) => q.eq("status", status)).collect()
-      : await ctx.db.query("users").collect();
+    const rows = await ctx.db.query("users").collect();
     return rows.map((u) => ({
       id: u._id,
       email: u.email,

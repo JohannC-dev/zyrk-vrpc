@@ -22,10 +22,11 @@ import {
   limits,
   type Limits,
 } from "./protocol.js";
-import { UpstreamService, type Upstream } from "./upstream.js";
-import { checkFunction, checkQueue, failJob, perAccount } from "./jobs.js";
-import { planSubscription } from "./subscriptions.js";
+import { UpstreamService, perAccount, type Upstream } from "./upstream.js";
+import { JobPolicy } from "./jobs.js";
+import { reconcileSubscriptions } from "./subscriptions.js";
 import { Attempt } from "./attempt.js";
+import { RoundRobin } from "./roundRobin.js";
 
 const decodeName = decodeInputEffect(Name, "program name");
 const decodeManifest = decodeInputEffect(Manifest, "manifest");
@@ -47,7 +48,7 @@ export interface ActiveExecution {
 /** Everything the deployment transaction writes, decided before it begins. */
 interface Deployment {
   account: string;
-  name: string;
+  program: string;
   code: string;
   force: boolean;
   version: string;
@@ -67,17 +68,20 @@ export class Engine {
   readonly active = new Map<string, ActiveExecution>();
   private readonly deploying = new Set<string>();
   private stopping = false;
-  private lastAccount = "";
+  private readonly turns = new RoundRobin();
+  readonly policy: JobPolicy;
   constructor(
     readonly store: Store,
     readonly upstream: Upstream,
     readonly options: Limits = { ...limits },
-  ) {}
+  ) {
+    this.policy = new JobPolicy(store, options);
+  }
   /** Fails or retries attempts a previous process left running. */
   private recover(): void {
     for (const job of this.store.activeJobs())
       if (job.status === "running")
-        failJob(this, job, {
+        this.policy.failJob(job, {
           kind: "infrastructure",
           code: "service_restarted",
           message: "Execution process was interrupted",
@@ -169,9 +173,7 @@ export class Engine {
       () => Effect.succeed(null),
     );
     const description = yield* decodeManifest(checked.value);
-    const previous = yield* this.store.atomically(() =>
-      this.store.program(account, programName),
-    );
+    const previous = yield* this.store.readProgram(account, programName);
     const incompatible =
       previous && previous.stateVersion !== description.stateVersion;
     if (incompatible && !description.migration)
@@ -210,9 +212,7 @@ export class Engine {
     yield* this.authorize(account);
     const head = (yield* this.upstream.events(0, 1)).headSeq;
     // A migration is rejected if the snapshot changed while it was being checked.
-    const current = yield* this.store.atomically(() =>
-      this.store.program(account, programName),
-    );
+    const current = yield* this.store.readProgram(account, programName);
     if (
       migrated &&
       !(current && previous
@@ -222,7 +222,7 @@ export class Engine {
       return yield* fault("program", "state_changed_during_migration");
     yield* this.install({
       account,
-      name: programName,
+      program: programName,
       code,
       force,
       version,
@@ -243,57 +243,33 @@ export class Engine {
   });
   /** The deployment transaction: all of it commits, or none of it does. */
   private install(deployment: Deployment) {
-    const { account, code, force, version, description } = deployment;
-    const { previous, current, migrated, head } = deployment;
-    const programName = deployment.name;
-    return this.store.atomically(() => {
+    const { account, program, code, force, version, description } = deployment;
+    const { store, options } = this;
+    return store.atomically(() => {
       if (
-        !current &&
-        this.store.programs(account).length >= this.options.maxPrograms
+        !deployment.current &&
+        store.programs(account).length >= options.maxPrograms
       )
         throw fault("limit", "program_count_limit");
-      this.store.pruneVersions(account, programName);
+      store.pruneVersions(account, program);
       if (
-        this.store.codeBytes(account) + Buffer.byteLength(code) >
-        this.options.maxStoredCodeBytes
+        store.codeBytes(account) + Buffer.byteLength(code) >
+        options.maxStoredCodeBytes
       )
         throw fault("limit", "stored_code_limit");
       if (force)
-        for (const job of this.store.programActiveJobs(account, programName))
-          this.store.cancelJob(account, job.id);
-      this.store.putVersion(account, programName, version, code, description);
-      this.store.putProgram({
+        for (const job of store.programActiveJobs(account, program))
+          store.cancelJob(account, job.id);
+      store.putVersion(account, program, version, code, description);
+      store.putProgram({
         account,
-        name: programName,
+        name: program,
         version,
         stateVersion: description.stateVersion,
-        state: migrated ?? current?.state ?? {},
+        state: deployment.migrated ?? deployment.current?.state ?? {},
         paused: false,
       });
-      const existing = this.store.subscriptions(account, programName);
-      const priorStatic = previous
-        ? this.store.version(account, programName, previous.version).manifest
-            .subscriptions
-        : {};
-      for (const oldName of Object.keys(priorStatic))
-        if (!Object.hasOwn(description.subscriptions, oldName))
-          this.store.removeSubscription(account, programName, oldName);
-      for (const old of existing)
-        if (!description.functions.includes(old.function))
-          this.store.putSubscription(account, programName, {
-            ...old,
-            paused: true,
-          });
-      for (const [subName, sub] of Object.entries(description.subscriptions)) {
-        const old = existing.find((s) => s.name === subName);
-        this.store.putSubscription(
-          account,
-          programName,
-          planSubscription(old, subName, sub, old?.nextAt ?? Date.now()).build(
-            head,
-          ),
-        );
-      }
+      reconcileSubscriptions(store, deployment);
     });
   }
   launch(account: string, programName: string, input: unknown, token: string) {
@@ -320,13 +296,12 @@ export class Engine {
     }
     const program = this.store.program(account, programName);
     if (!program) throw fault("program", "program_not_found");
-    checkFunction(
-      this,
+    this.policy.checkFunction(
       { account, program: programName, version: program.version },
       request.function,
       request.onComplete,
     );
-    checkQueue(this, 1);
+    this.policy.checkQueue(1);
     const job = queuedJob({
       account,
       program: programName,
@@ -384,8 +359,9 @@ export class Engine {
       });
       if (revoked) entry.abort(revoked);
       if (this.stopping) return;
-      const program = yield* this.store.atomically(() =>
-        this.store.program(entry.job.account, entry.job.program),
+      const program = yield* this.store.readProgram(
+        entry.job.account,
+        entry.job.program,
       );
       if (!program) this.active.get(key)?.abort();
     }
@@ -397,30 +373,19 @@ export class Engine {
       if (queue) queue.push(job);
       else queues.set(job.account, [job]);
     }
-    const owners = [...queues.keys()].sort();
-    while (owners.length && this.hasCapacity() && !this.stopping) {
-      // Next account after the last served, wrapping around.
-      const next = owners.findIndex((account) => account > this.lastAccount);
-      const at = next === -1 ? 0 : next;
-      const owner = owners[at]!;
-      const queue = queues.get(owner)!;
+    while (this.hasCapacity() && !this.stopping) {
       // Starting a job only ever makes its program's other jobs ineligible.
-      const index = queue.findIndex((job) =>
+      const picked = this.turns.next(queues, (job) =>
         this.isIdle(job.account, job.program),
       );
-      if (index === -1) {
-        owners.splice(at, 1);
-        continue;
-      }
-      this.lastAccount = owner;
-      const [job] = queue.splice(index, 1);
-      if (!queue.length) owners.splice(at, 1);
+      if (!picked) break;
       // A failed lookup counts as "not allowed".
-      const verdict = yield* allowed(owner);
+      const verdict = yield* allowed(picked.owner);
       if (!(verdict._tag === "Success" && verdict.value)) continue;
-      yield* this.startJob(owner, job!.id, job!.program);
+      yield* this.startJob(picked.owner, picked.item.id, picked.item.program);
     }
   });
+  /** Claims and forks one attempt, which records its own outcome and never fails. */
   private startJob = Effect.fnUntraced(function* (
     this: Engine,
     account: string,
@@ -438,33 +403,27 @@ export class Engine {
     const done = Deferred.makeUnsafe<void>();
     this.active.set(key, {
       job: running,
-      abort: (reason) =>
-        Deferred.doneUnsafe(
-          aborted,
-          Effect.fail(reason ?? fault("permission", "cancelled")),
-        ),
+      abort: (reason = fault("permission", "cancelled")) =>
+        Deferred.doneUnsafe(aborted, Effect.fail(reason)),
       done,
     });
     yield* Effect.forkDetach(
-      this.execute(running, aborted).pipe(
+      Attempt.run({
+        policy: this.policy,
+        upstream: this.upstream,
+        authorize: (account) => this.authorize(account),
+        job: running,
+        aborted,
+      }).pipe(
+        Effect.catchCause((cause) =>
+          logError("execution_record_error", cause, { execution: running.id }),
+        ),
         Effect.ensuring(
           Effect.sync(() => {
             this.active.delete(key);
             Deferred.doneUnsafe(done, Effect.void);
           }),
         ),
-      ),
-    );
-  });
-  /** Runs one attempt and records its outcome; never fails. */
-  private execute = Effect.fnUntraced(function* (
-    this: Engine,
-    job: Job,
-    aborted: Deferred.Deferred<never, ExecutionFailure>,
-  ) {
-    yield* Attempt.run(this, job, aborted).pipe(
-      Effect.catchCause((cause) =>
-        logError("execution_record_error", cause, { execution: job.id }),
       ),
     );
   });

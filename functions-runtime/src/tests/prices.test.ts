@@ -292,8 +292,10 @@ test("lease delivery is tagged and status ignores key order", async () => {
     const sub = { cursor: 0, nextAt: 0, instance: null };
     const never = () => Effect.die("unexpected drain");
     // Delivery consumes announced statuses only once its result commits.
-    const commit = <T extends { committed?: () => void } | null>(polled: T) => {
-      polled?.committed?.();
+    const commit = <T extends { ack?: { apply(): void } } | null>(
+      polled: T,
+    ) => {
+      polled?.ack?.apply();
       return polled;
     };
     assert.equal(
@@ -430,7 +432,7 @@ test("a recovered lease reports its gap until a delivery commits", async () => {
     // Delivered but never committed (refused or failed commit): still owed.
     const retry = await perform(leases.deliver(lease, sub, 3, ok(8)));
     assert.deepEqual(retry?.events[0], gap);
-    retry?.committed?.();
+    retry?.ack?.apply();
     const after = await perform(
       leases.deliver(lease, { ...sub, cursor: 8 }, 4, ok(9)),
     );

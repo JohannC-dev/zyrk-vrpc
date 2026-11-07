@@ -1,15 +1,14 @@
 import { fmt } from "@/lib/format";
-import type { Counts, UsageSummary } from "@/lib/usage";
+import type { Counts, Limits, UsageSummary } from "@/lib/usage";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_BASE_URL;
-type LimitsT = { rpm: number; daily: number; ws: number; subs: number };
 
 function Meter({ value, max }: { value: number; max: number }) {
   const pct = max > 0 ? Math.min(100, (value / max) * 100) : 0;
   return <div className={`meter ${pct > 90 ? "bad" : pct > 70 ? "warn" : ""}`}><span style={{ width: `${pct}%` }} /></div>;
 }
 
-export function Limits({ limits, today, activeKeys, totalKeys }: { limits: LimitsT; today: Counts; activeKeys: number; totalKeys: number }) {
+export function LimitsPanel({ limits, today, activeKeys, totalKeys }: { limits: Limits; today: Counts; activeKeys: number; totalKeys: number }) {
   return (
     <>
       <h2>Limites</h2>
@@ -42,13 +41,13 @@ export function UsageChart({ summary }: { summary: UsageSummary }) {
   );
 }
 
-export function KeyUsageTable({ perKey, labels }: { perKey: [string, Counts][]; labels: Map<string, string> }) {
-  if (perKey.length === 0) return null;
+export function KeyUsageTable({ perKey, labels }: { perKey: Map<string, Counts>; labels: Map<string, string> }) {
+  if (perKey.size === 0) return null;
   return (
     <table>
       <thead><tr><th>Clé</th><th className="num">Requêtes</th><th className="num">Messages WS</th><th className="num">Refus quota</th></tr></thead>
       <tbody>
-        {perKey.map(([id, c]) => (
+        {[...perKey].map(([id, c]) => (
           <tr key={id}><td>{labels.get(id) ?? <code>{id}</code>}</td><td className="num">{fmt(c.requests)}</td><td className="num">{fmt(c.ws)}</td><td className={`num ${c.rejected ? "bad" : "muted"}`}>{fmt(c.rejected)}</td></tr>
         ))}
       </tbody>
