@@ -31,21 +31,19 @@ import {
   type Rpc,
 } from "./protocol.js";
 import { UpstreamService, type Upstream } from "./upstream.js";
+import {
+  checkFunction,
+  checkQueue,
+  failJob,
+  queueCompletion,
+  startCursor,
+} from "./jobs.js";
+import { meteredRead } from "./metering.js";
 
 const decodeName = decodeInput(Name, "program name");
 const decodeManifest = decodeInput(Manifest, "manifest");
 const decodeLaunch = decodeInput(Launch, "launch");
 const toJson = Schema.decodeUnknownSync(Json);
-const decodeQueryCost = Schema.decodeUnknownOption(
-  Schema.Struct({
-    queryCost: Schema.Struct({
-      sqliteSteps: Schema.Number.check(
-        Schema.isInt(),
-        Schema.isGreaterThanOrEqualTo(0),
-      ),
-    }),
-  }),
-);
 
 /** A running attempt; `abort` fails it with `reason` (default: cancelled). */
 export interface ActiveExecution {
@@ -286,20 +284,10 @@ export class Engine {
     return job;
   }
   checkQueue(extra = 1): void {
-    if (this.store.activeJobs().length + extra > this.options.maxQueue)
-      throw fault("limit", "service_capacity");
+    checkQueue(this, extra);
   }
   checkFunction(program: StoredProgram, fn: string, completion?: string): void {
-    const description = this.store.version(
-      program.account,
-      program.name,
-      program.version,
-    ).manifest;
-    if (
-      !description.functions.includes(fn) ||
-      (completion && !description.functions.includes(completion))
-    )
-      throw fault("program", "unknown_function");
+    checkFunction(this, program, fn, completion);
   }
   cancel(account: string, id: string): void {
     const job = this.store.cancelJob(account, id);
@@ -483,42 +471,6 @@ export class Engine {
             ? Effect.fail(fault("limit", "output_limit"))
             : Effect.void;
         });
-      const read = Effect.fnUntraced(function* (
-        this: Engine,
-        query: Extract<Rpc, { op: "data" }>["query"],
-      ) {
-        const reservedSteps = 5_000_000;
-        if (
-          this.store.workflowUsage(job.workflow).querySteps + reservedSteps >
-          this.options.maxWorkflowQuerySteps
-        )
-          return yield* fault("limit", "workflow_query_work_limit");
-        this.store.chargeWorkflow(job, { querySteps: reservedSteps });
-        usage.querySteps += reservedSteps;
-        const result = yield* this.upstream.query(query);
-        const cost = decodeQueryCost(result);
-        if (Option.isSome(cost)) {
-          const steps = cost.value.queryCost.sqliteSteps - reservedSteps;
-          this.store.chargeWorkflow(job, { querySteps: steps });
-          usage.querySteps += steps;
-        }
-        const size = bytes(result);
-        usage.readBytes += size;
-        this.store.chargeWorkflow(job, { reads: size });
-        if (size > this.options.maxPageBytes)
-          return yield* fault(
-            "limit",
-            "page_memory_limit",
-            "Reduce the page limit and stream the history instead of collecting it",
-          );
-        if (
-          usage.readBytes > this.options.maxReadBytes ||
-          this.store.workflowUsage(job.workflow).reads >
-            this.options.maxWorkflowReadBytes
-        )
-          return yield* fault("limit", "read_limit");
-        return result;
-      });
       const handle = Effect.fnUntraced(function* (
         this: Engine,
         request: Rpc,
@@ -535,7 +487,7 @@ export class Engine {
             )
               return yield* fault("limit", "workflow_read_limit");
             readsInFlight++;
-            return yield* read.call(this, request.query).pipe(
+            return yield* meteredRead(this, job, usage, request.query).pipe(
               Effect.ensuring(
                 Effect.sync(() => {
                   readsInFlight--;
@@ -815,54 +767,10 @@ export class Engine {
     );
   });
   private failed(job: Job, error: Failure): void {
-    if (error.kind === "infrastructure" && job.attempt < 3) {
-      this.store.putJob({
-        ...job,
-        status: "queued",
-        availableAt: Date.now() + 250 * 2 ** job.attempt,
-      });
-      return;
-    }
-    const failed: Job = {
-      ...job,
-      status: "failed",
-      args: null,
-      logs: [],
-      error,
-      endedAt: Date.now(),
-      expiresAt: Date.now() + this.options.resultTtlMs,
-    };
-    this.store.putJob(failed);
-    if (job.subscription && error.kind !== "infrastructure") {
-      const sub = this.store
-        .subscriptions(job.account, job.program)
-        .find((s) => s.name === job.subscription);
-      if (sub)
-        this.store.putSubscription(job.account, job.program, {
-          ...sub,
-          paused: true,
-        });
-    }
-    this.completion(failed);
+    failJob(this, job, error);
   }
   private completion(job: Job): void {
-    if (!job.onComplete || job.depth >= this.options.maxDepth) return;
-    const id = `${job.id}:completion`;
-    if (this.store.job(job.account, id)) return;
-    // Completion work replaces its terminal parent, so it does not expand the active queue.
-    this.store.putJob(
-      queuedJob({
-        id,
-        account: job.account,
-        program: job.program,
-        version: job.version,
-        workflow: job.workflow,
-        function: job.onComplete,
-        args: { kind: "completion", executionId: job.id, status: job.status },
-        parent: job.id,
-        depth: job.depth + 1,
-      }),
-    );
+    queueCompletion(this, job);
   }
   commitEvents(
     program: StoredProgram,
@@ -907,19 +815,6 @@ export class Engine {
       entry.abort(fault("infrastructure", "service_stopping"));
     yield* Effect.promise(() => Promise.all(running.map((e) => e.done)));
   });
-}
-/**
- * Cursors are only reusable within the same source: market publications or price signals.
- * Undefined means "start at the current market head", which the caller fetches.
- */
-function startCursor(
-  old: StoredSubscription | undefined,
-  trigger: StoredSubscription["trigger"],
-): Pick<StoredSubscription, "cursor" | "instance"> | undefined {
-  const price = trigger.kind === "priceVariation";
-  if (old && (old.trigger.kind === "priceVariation") === price)
-    return { cursor: old.cursor, instance: old.instance };
-  return price ? { cursor: 0, instance: null } : undefined;
 }
 
 export class EngineService extends Context.Service<EngineService, Engine>()(
