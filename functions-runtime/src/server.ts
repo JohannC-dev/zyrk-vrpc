@@ -157,19 +157,23 @@ const route = Effect.fnUntraced(function* (
     );
     if (!stored) return ok(404, { error: "program_not_found" });
     if (path.length === 3 && method === "GET") {
-      const { manifest, subscriptions } = yield* store.atomically(() => ({
-        manifest: store.version(stored.account, stored.name, stored.version)
-          .manifest,
-        subscriptions: store.subscriptions(stored.account, stored.name),
-      }));
-      return ok(200, {
-        name: stored.name,
-        version: stored.version,
-        stateVersion: stored.stateVersion,
-        paused: stored.paused,
-        manifest,
-        subscriptions,
+      const detail = yield* store.atomically(() => {
+        const current = store.program(account, program);
+        if (!current) return undefined;
+        return {
+          name: current.name,
+          version: current.version,
+          stateVersion: current.stateVersion,
+          paused: current.paused,
+          manifest: store.version(
+            current.account,
+            current.name,
+            current.version,
+          ).manifest,
+          subscriptions: store.subscriptions(current.account, current.name),
+        };
       });
+      return detail ? ok(200, detail) : ok(404, { error: "program_not_found" });
     }
     if (path[3] === "invoke" && path.length === 4 && method === "POST") {
       const { requestId, ...invocation } = yield* decodeBody(
@@ -192,9 +196,15 @@ const route = Effect.fnUntraced(function* (
       const payload = yield* decodeBody(request, PauseBody);
       if (engine.isDeploying(account, program))
         return yield* fault("program", "deployment_in_progress");
-      yield* store.atomically(() => {
-        store.putProgram({ ...stored, paused: payload.paused });
+      // Re-read inside the transaction: `stored` predates the body decode, and
+      // a concurrent deploy or state write must not be overwritten by it.
+      const found = yield* store.atomically(() => {
+        const current = store.program(account, program);
+        if (!current) return false;
+        store.putProgram({ ...current, paused: payload.paused });
+        return true;
       });
+      if (!found) return ok(404, { error: "program_not_found" });
       return ok(200, { paused: payload.paused });
     }
   }
