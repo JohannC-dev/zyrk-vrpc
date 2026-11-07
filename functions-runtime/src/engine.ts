@@ -36,8 +36,11 @@ import {
 import { UpstreamService, type Upstream } from "./upstream.js";
 import {
   checkFunction,
+  checkManifest,
   checkQueue,
+  derivedId,
   failJob,
+  perAccount,
   queueCompletion,
   startCursor,
 } from "./jobs.js";
@@ -50,6 +53,32 @@ const decodeMigrated = decodeInputEffect(
   "migrated state",
 );
 const decodeLaunch = decodeInput(Launch, "launch");
+
+/** Runs a synchronous check that throws a typed refusal, as an Effect failure. */
+const refuse = (check: () => void): Effect.Effect<void, ExecutionFailure> =>
+  Effect.try({
+    try: check,
+    catch: (error) => {
+      if (error instanceof ExecutionFailure) return error;
+      throw error;
+    },
+  });
+
+/** Usage an attempt added on top of what the job already carried. */
+const measureUsage = (
+  store: Store,
+  job: Job,
+  usage: Usage,
+  settled: Job = job,
+): void => {
+  store.measure({
+    ...settled,
+    usage: {
+      ...usage,
+      outputBytes: usage.outputBytes - job.usage.outputBytes,
+    },
+  });
+};
 
 /** A running attempt; `abort` fails it with `reason` (default: cancelled). */
 export interface ActiveExecution {
@@ -172,18 +201,10 @@ export class Engine {
     }),
     /** Every unfinished execution of one program. */
     programJobs: step((account: string, program: string) =>
-      this.store
-        .activeJobs()
-        .filter((j) => j.account === account && j.program === program),
+      this.store.programActiveJobs(account, program),
     ),
     /** Queued executions whose start time has come. */
-    dueJobs: step(() =>
-      this.store
-        .activeJobs()
-        .filter(
-          (job) => job.status === "queued" && job.availableAt <= Date.now(),
-        ),
-    ),
+    dueJobs: step(() => this.store.dueJobs()),
     claimJob: step((account: string, id: string) =>
       this.store.claimJob(account, id),
     ),
@@ -220,6 +241,23 @@ export class Engine {
   isDeploying(account: string, program: string): boolean {
     return this.deploying.has(this.key(account, program));
   }
+  /** Whether another execution or deployment fits under the concurrency limit. */
+  private hasCapacity(): boolean {
+    return this.active.size + this.deploying.size < this.options.concurrency;
+  }
+  /** Whether the program has no running attempt and no deployment in flight. */
+  private isIdle(account: string, program: string): boolean {
+    return (
+      !this.active.has(this.key(account, program)) &&
+      !this.isDeploying(account, program)
+    );
+  }
+  /** Whether a job of this program may start right now. */
+  private canStart(account: string, program: string): boolean {
+    return (
+      !this.stopping && this.isIdle(account, program) && this.hasCapacity()
+    );
+  }
   readonly authorize = Effect.fnUntraced(function* (
     this: Engine,
     account: string,
@@ -241,8 +279,7 @@ export class Engine {
     const key = this.key(account, programName);
     if (this.deploying.has(key))
       return yield* fault("program", "deployment_in_progress");
-    if (this.deploying.size + this.active.size >= this.options.concurrency)
-      return yield* fault("limit", "service_capacity");
+    if (!this.hasCapacity()) return yield* fault("limit", "service_capacity");
     this.deploying.add(key);
     return yield* this.activate(account, programName, code, force).pipe(
       Effect.ensuring(
@@ -351,9 +388,8 @@ export class Engine {
       )
         throw fault("limit", "stored_code_limit");
       if (force)
-        for (const job of this.store.activeJobs())
-          if (job.account === account && job.program === programName)
-            this.store.cancelJob(account, job.id);
+        for (const job of this.store.programActiveJobs(account, programName))
+          this.store.cancelJob(account, job.id);
       this.store.putVersion(account, programName, version, code, description);
       this.store.putProgram({
         account,
@@ -434,19 +470,10 @@ export class Engine {
   acknowledge(account: string, id: string): void {
     const job = this.store.job(account, id);
     if (!job) throw fault("program", "execution_not_found");
-    if (job.status === "continued") {
+    if (job.status === "continued")
       this.acknowledge(account, job.nextExecutionId);
-      this.store.putJob({
-        ...job,
-        status: "acknowledged",
-        args: null,
-        logs: [],
-        endedAt: job.endedAt,
-      });
-      return;
-    }
-    if (job.status === "acknowledged" || job.status === "expired") return;
-    if (job.status !== "succeeded" && job.status !== "failed")
+    else if (job.status === "acknowledged" || job.status === "expired") return;
+    else if (job.status !== "succeeded" && job.status !== "failed")
       throw fault("program", "execution_not_finished");
     this.store.putJob({
       ...job,
@@ -460,8 +487,9 @@ export class Engine {
   readonly tick = Effect.fnUntraced(function* (this: Engine) {
     if (this.stopping) return;
     yield* this.fx.expire();
+    const authorizedOnce = perAccount((account) => this.authorize(account));
     for (const [key, entry] of this.active) {
-      const authorized = yield* Effect.exit(this.authorize(entry.job.account));
+      const authorized = yield* Effect.exit(authorizedOnce(entry.job.account));
       if (authorized._tag === "Failure") {
         const error = Option.getOrUndefined(
           Cause.findErrorOption(authorized.cause),
@@ -475,17 +503,16 @@ export class Engine {
       );
       if (!program) this.active.get(key)?.abort();
     }
-    const accounts = new Map<string, boolean>();
+    // Lookup failures count as "not allowed" here, unlike revocation above.
+    const allowed = perAccount((account) =>
+      this.upstream
+        .allowed(account)
+        .pipe(Effect.catchCause(() => Effect.succeed(false))),
+    );
     let waiting = yield* this.fx.dueJobs();
-    while (
-      waiting.length &&
-      this.active.size + this.deploying.size < this.options.concurrency &&
-      !this.stopping
-    ) {
-      const eligible = waiting.filter(
-        (job) =>
-          !this.active.has(this.key(job.account, job.program)) &&
-          !this.isDeploying(job.account, job.program),
+    while (waiting.length && this.hasCapacity() && !this.stopping) {
+      const eligible = waiting.filter((job) =>
+        this.isIdle(job.account, job.program),
       );
       const owners = [...new Set(eligible.map((j) => j.account))].sort();
       const owner =
@@ -495,14 +522,7 @@ export class Engine {
       const job = eligible.find((j) => j.account === owner);
       if (!job) break;
       waiting = waiting.filter((j) => j.id !== job.id);
-      if (!accounts.has(job.account))
-        accounts.set(
-          job.account,
-          yield* this.upstream
-            .allowed(job.account)
-            .pipe(Effect.catchCause(() => Effect.succeed(false))),
-        );
-      if (!accounts.get(job.account)) continue;
+      if (!(yield* allowed(job.account))) continue;
       yield* this.startJob(job.account, job.id, job.program);
     }
   });
@@ -513,13 +533,8 @@ export class Engine {
     program: string,
   ) {
     const key = this.key(account, program);
-    if (
-      this.stopping ||
-      this.active.has(key) ||
-      this.isDeploying(account, program) ||
-      this.active.size + this.deploying.size >= this.options.concurrency
-    )
-      return;
+    // Re-checked: the permission lookup above may have yielded.
+    if (!this.canStart(account, program)) return;
     const running = yield* this.fx.claimJob(account, id);
     if (!running) return;
     const aborted = Deferred.makeUnsafe<never, ExecutionFailure>();
@@ -653,9 +668,7 @@ export class Engine {
               return yield* fault("program", "continuation_already_requested");
             if (bytes(request.args) > this.options.inputBytes)
               return yield* fault("limit", "continuation_state_too_large");
-            const id = createHash("sha256")
-              .update(`${job.id}:continue`)
-              .digest("hex");
+            const id = derivedId(job.id, "continue");
             continuation = queuedJob({
               id,
               account: job.account,
@@ -677,17 +690,16 @@ export class Engine {
               job.depth >= this.options.maxDepth
             )
               return yield* fault("limit", "child_execution_limit");
-            if (
-              !version.manifest.functions.includes(request.function) ||
-              (request.onComplete &&
-                !version.manifest.functions.includes(request.onComplete))
-            )
-              return yield* fault("program", "unknown_function");
+            yield* refuse(() =>
+              checkManifest(
+                version.manifest,
+                request.function,
+                request.onComplete,
+              ),
+            );
             if (bytes(request.args) > this.options.inputBytes)
               return yield* fault("limit", "input_too_large");
-            const id = createHash("sha256")
-              .update(`${job.id}:child:${children.length}`)
-              .digest("hex");
+            const id = derivedId(job.id, `child:${children.length}`);
             children.push(
               queuedJob({
                 id,
@@ -710,12 +722,9 @@ export class Engine {
             return toJson(child);
           }
           case "subscribe": {
-            if (
-              !version.manifest.functions.includes(
-                request.subscription.function,
-              )
-            )
-              return yield* fault("program", "unknown_function");
+            yield* refuse(() =>
+              checkManifest(version.manifest, request.subscription.function),
+            );
             const old = this.store
               .subscriptions(job.account, job.program)
               .find((s) => s.name === request.name);
@@ -821,13 +830,7 @@ export class Engine {
         for (const child of children) this.store.putJob(child);
         if (continuation) this.store.putJob(continuation);
         this.store.putJob(completed);
-        this.store.measure({
-          ...completed,
-          usage: {
-            ...usage,
-            outputBytes: usage.outputBytes - job.usage.outputBytes,
-          },
-        });
+        measureUsage(this.store, job, usage, completed);
         if (!continuation) queueCompletion(this, completed);
       });
     });
@@ -873,13 +876,7 @@ export class Engine {
     if (!(error instanceof ExecutionFailure))
       writeError("runtime_failure", cause, { execution: job.id });
     this.store.transaction(() => {
-      this.store.measure({
-        ...job,
-        usage: {
-          ...usage,
-          outputBytes: usage.outputBytes - job.usage.outputBytes,
-        },
-      });
+      measureUsage(this.store, job, usage);
       failJob(this, { ...job, usage }, detail);
     });
   }
