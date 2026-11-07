@@ -14,7 +14,7 @@ Transport HTTP privé, `Authorization: Bearer <INTERNAL_TOKEN>` d'au moins
 | --- | --- |
 | `GET /health/live` | processus HTTP vivant, sans authentification ni dépendance au magasin |
 | `GET /health/ready` | THP2 lisible, réception du collecteur et publication fraîches, hors drainage |
-| `GET /internal/v1/tokens/{mint}/operations` | opérations des heures scellées, pagination fournisseur |
+| `GET /internal/v1/tokens/{mint}/operations` | opérations des heures scellées puis ouvertes, pagination fournisseur |
 | `GET /internal/v1/tokens/{mint}/totals?quote` | somme des bougies retenues ; `asOfMs` et garantie de création explicites |
 | `GET /internal/v1/wallets/{w}/buys` | achats dont `trader` est le wallet |
 | `GET /internal/v1/wallets/{w}/operations` | achats et ventes, également utilisé par les fonctions hébergées |
@@ -48,11 +48,13 @@ la publication de l'archive. Le contrôle a posteriori reste
 `history2 compare-archive` ; le contrôle d'une heure n'est pas une preuve pour
 toutes les heures futures.
 
-Les listes et les cumuls historiques s'arrêtent aux heures scellées. Une
-fenêtre qui les dépasse est incomplète ; le client doit demander
-`allow_partial=true` ou attendre le scellement. La couverture expose
-`sealedUntilMs`, `unsealed`, `retentionHorizonMs`, les heures absentes, les
-`gaps` du collecteur et les erreurs de normalisation rencontrées.
+Les listes, cumuls et volumes lisent les heures scellées puis les heures
+ouvertes indexées (voir [Heures ouvertes](#heures-ouvertes)). Une fenêtre qui
+dépasse `max(sealedUntilMs, liveUntilMs)` est incomplète ; le client doit
+demander `allow_partial=true` ou réessayer. La couverture expose
+`sealedUntilMs`, `liveUntilMs`, `unsealed`, `provisional`, `retentionHorizonMs`,
+les heures absentes, les `gaps` du collecteur et les erreurs de normalisation
+rencontrées.
 Les anciens compteurs de finalité sont retirés.
 
 Pendant la collecte automatique, les heures manquantes dans la rétention ou
@@ -67,9 +69,63 @@ première archive déjà importée. Les périodes hors rétention et les autres
 incomplétudes continuent de répondre `409 partial_coverage`.
 
 Sur un magasin collecté automatiquement, la fenêtre par défaut des opérations
-s'arrête au début de l'heure courante. Elle ne recule pas silencieusement si la
+s'arrête à `liveUntilMs` quand l'index des heures ouvertes est disponible, sinon
+au début de l'heure courante. Le curseur porte sa fenêtre, si bien qu'une
+fenêtre par défaut qui avance ne casse pas la pagination. Elle ne recule pas silencieusement si la
 conversion prend du retard. Une période entièrement disponible reste servie
 pendant le rattrapage du reste de l'historique.
+
+## Heures ouvertes
+
+Le collecteur écrit chaque heure dans `live/<heure>.jsonl.zst` (une trame zstd
+par seconde), puis `history2` la scelle à fin + 3 min 30 s à partir de ce même
+fichier, avec les mêmes `_liveLine`. `token-api` indexe en mémoire, sur un
+thread dédié, les trames complètes des journaux non scellés (au plus les 6 plus
+récents) : postings par mint et par wallet trader (même règle que
+`wallet_days`), et bougies par minute calculées par le même code que l'index
+scellé. Rien n'est écrit sur disque. Les lignes sont décodées à la demande, et
+un cache borné à 128 Mio partage les trames récentes entre requêtes.
+
+* **Fusion.** Une heure présente dans l'instantané scellé est toujours lue
+  scellée. Sinon, l'heure ouverte est lue depuis son journal. L'ordre reste
+  `(heure, ligne, op)` ; dans une heure ouverte, les lignes du journal sont
+  déjà dans cet ordre, et la lecture s'arrête à la fin de la page. Un journal
+  déplacé dans `live/sealed/` reste servi 60 s après le scellement, pour une
+  requête dont l'instantané le précède.
+* **Couverture.** `liveUntilMs` est la valeur de `live/last_rx` lue avant un
+  parcours qui a atteint la fin de chaque journal. Le collecteur l'écrit après
+  chaque flush, donc toutes les lignes reçues jusque-là sont indexées. Si le
+  collecteur s'arrête, `liveUntilMs` cesse d'avancer et la fin de fenêtre
+  devient incomplète. Une heure ouverte illisible (trame corrompue), trop
+  ancienne pour l'index ou absente apparaît comme `hour not available`. Une
+  erreur de l'indexeur retire toutes les heures ouvertes de la couverture.
+  `provisional: true` : les événements tardifs restent possibles, comme dans
+  l'heure scellée qui les recevra.
+* **Curseurs.** Sur une heure ouverte, la génération est `live`. Elle reste
+  acceptée après le scellement si le reçu de l'heure indique la source journal
+  (`(hour, _liveLine)`) : mêmes lignes, même ordre. Les lignes de la fenêtre de
+  passage écartées au scellement (déjà dans l'archive précédente) disparaissent
+  simplement de la suite. Un journal réécrit après crash garde ses lignes et
+  est réindexé.
+* **Réparation.** Une heure touchée par un trou de collecte est remplacée, une
+  fois scellée, par l'archive PumpAPI, dont la numérotation (`_archiveLine`) et
+  donc `ord`/`id` diffèrent. Tout curseur sur cette heure, `live` ou scellé,
+  reçoit `409 cursor_expired`. Les opérations déjà lues depuis le journal
+  peuvent différer de l'archive (`history2 compare-archive`). Comme le trou est
+  enregistré dans `gaps`, ces lectures avaient `complete=false`, sauf pour la
+  partie antérieure au trou, lue quand elle était complète. Le client doit donc
+  traiter `provisional` comme révisable et relire après `cursor_expired`.
+* **Coût.** Les heures ouvertes n'ajoutent pas de travail SQLite :
+  `queryCost.sqliteSteps` est inchangé pour une même fenêtre scellée. Chaque
+  trame décodée hors cache compte comme un bloc dans la limite de 4096 et dans
+  le budget de 5 secondes (`workCost.journalFramesDecoded`). Une page de
+  l'heure ouverte s'arrête dès qu'elle est pleine, donc un token récent coûte
+  quelques trames. Un wallet très actif lu sur une heure ouverte complète peut
+  décoder jusqu'à une trame par seconde de l'heure. `volume/search` additionne
+  les bougies en mémoire des heures ouvertes et ne résout les adresses des mints
+  scellés que si une heure ouverte entre dans la fenêtre : la lecture SQLite
+  reste la même. La mémoire est d'environ 60 Mo par heure indexée, au débit de
+  ~1 M lignes/heure.
 
 ## Publication et signaux
 

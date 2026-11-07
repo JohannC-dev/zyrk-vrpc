@@ -1808,8 +1808,22 @@ impl Journal {
             })?;
             if !clean {
                 // Drop a frame cut by a crash: keep only the readable rows.
+                // Several bounded frames, like live flushes: the serving index
+                // decodes one frame per posting and caps a frame's raw size.
                 let tmp = path.with_extension("tmp");
-                fs::write(&tmp, zstd::stream::encode_all(good.as_slice(), 3)?)?;
+                let mut out = Vec::new();
+                let mut rest = good.as_slice();
+                while !rest.is_empty() {
+                    let cut = rest
+                        .iter()
+                        .enumerate()
+                        .skip((1 << 20).min(rest.len() - 1))
+                        .find(|(_, b)| **b == b'\n')
+                        .map_or(rest.len(), |(i, _)| i + 1);
+                    out.extend(zstd::stream::encode_all(&rest[..cut], 3)?);
+                    rest = &rest[cut..];
+                }
+                fs::write(&tmp, out)?;
                 File::open(&tmp)?.sync_all()?;
                 fs::rename(&tmp, &path)?;
             }
