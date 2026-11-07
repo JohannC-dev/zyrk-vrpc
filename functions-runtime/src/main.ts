@@ -5,6 +5,7 @@ import { StoreService } from "./store.js";
 import { EngineService } from "./engine.js";
 import { Events } from "./events.js";
 import { ApiServer } from "./server.js";
+import { logError } from "./log.js";
 import { UpstreamService } from "./upstream.js";
 
 const secret = (name: string, minimum: number) =>
@@ -26,13 +27,6 @@ const Env = Config.all({
   host: Config.String("HOST").pipe(Config.withDefault("127.0.0.1")),
 });
 
-const log = (event: string, cause: Cause.Cause<unknown>) =>
-  Effect.sync(() => {
-    process.stderr.write(
-      JSON.stringify({ event, message: String(Cause.squash(cause)) }) + "\n",
-    );
-  });
-
 /** Polls jobs and subscriptions every 250 ms once the API is listening. */
 const Scheduler = Layer.effectDiscard(
   Effect.gen(function* () {
@@ -43,7 +37,7 @@ const Scheduler = Layer.effectDiscard(
     const cycle = Effect.uninterruptible(
       engine.tick().pipe(
         Effect.andThen(events.tick()),
-        Effect.catchCause((cause) => log("scheduler_error", cause)),
+        Effect.catchCause((cause) => logError("scheduler_error", cause)),
       ),
     );
     yield* Effect.forkScoped(
@@ -83,7 +77,7 @@ const fiber = Effect.runFork(
     Effect.catchCause((cause) =>
       Cause.hasInterruptsOnly(cause)
         ? Effect.void
-        : log("fatal", cause).pipe(
+        : logError("fatal", cause).pipe(
             Effect.andThen(
               Effect.sync(() => {
                 process.exitCode = 1;
