@@ -277,12 +277,13 @@ test("sameRule compares every rule field and ignores key order", () => {
   assert.ok(!sameRule(global, { ...global, mode: "fall" }));
 });
 
-test("lease lookup is tagged and announce ignores key order", async () => {
+test("lease preparation is tagged and announce ignores key order", async () => {
   const r = rust();
   const f = fixture(r.upstream);
   const leases = new PriceLeases(f.engine.upstream);
   try {
-    assert.deepEqual(leases.lookup("x", 0), { _tag: "Unknown" });
+    const sub = { cursor: 0, instance: null };
+    assert.deepEqual(leases.prepare("x", sub, 0), { _tag: "Unknown" });
     const trigger = {
       kind: "priceVariation",
       mode: "rise",
@@ -296,7 +297,7 @@ test("lease lookup is tagged and announce ignores key order", async () => {
     await perform(leases.sync(plan, 0));
     const [id] = [...plan.refused.keys()];
     assert.ok(id);
-    assert.deepEqual(leases.lookup(id, 0), {
+    assert.deepEqual(leases.prepare(id, sub, 0), {
       _tag: "Unavailable",
       reason: "price_subscription_limit",
     });

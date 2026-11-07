@@ -82,24 +82,27 @@ type LeaseState =
   | { kind: "rejected"; reason: string }
   /** Refused locally by {@link planLeases}; Rust never saw it, so there is nothing to release. */
   | { kind: "refused"; reason: string };
-/** A live binding with the subscription cursor reconciled against it. */
-export interface PreparedLease {
-  _tag: "Bound";
-  binding: PriceBinding;
-  cursor: number;
-  preamble: Json[];
-}
-interface Entry {
-  state: LeaseState;
-  announced?: Json;
-}
-
-/** What {@link PriceLeases.lookup} knows about a lease. */
-export type LeaseLookup =
-  | { _tag: "Bound"; binding: PriceBinding }
+/** What {@link PriceLeases.prepare} knows about a lease. */
+export type PreparedLease =
+  /** A live binding with the subscription cursor reconciled against it. */
+  | {
+      _tag: "Bound";
+      binding: PriceBinding;
+      cursor: number;
+      preamble: Json[];
+    }
+  /** Refused, rejected or expired; `reason` is never empty. */
   | { _tag: "Unavailable"; reason: string }
   /** Not answered yet: nothing to deliver and nothing to report. */
   | { _tag: "Unknown" };
+interface Entry {
+  state: LeaseState;
+  /**
+   * Last status reported for this lease. It deliberately survives state
+   * transitions: statuses report changes, so a rebind to the same status is silent.
+   */
+  announced?: Json;
+}
 
 /** Owns the Rust price leases of every active hosted subscription. */
 export class PriceLeases {
@@ -150,7 +153,11 @@ export class PriceLeases {
       for (const result of results) {
         if (!desired.has(result.id)) continue;
         if ("error" in result) {
-          this.set(result.id, { kind: "rejected", reason: result.error });
+          this.set(result.id, {
+            kind: "rejected",
+            // Rust codes are non-empty literals; guard the wire boundary anyway.
+            reason: result.error || "price_lease_failed",
+          });
           continue;
         }
         const known = this.entries.get(result.id)?.state;
@@ -172,21 +179,6 @@ export class PriceLeases {
     if (entry) entry.state = state;
     else this.entries.set(id, { state });
   }
-  /** The live binding, or why there is none. */
-  lookup(id: string, now: number): LeaseLookup {
-    const state = this.entries.get(id)?.state;
-    switch (state?.kind) {
-      case "bound":
-        return state.expires > now
-          ? { _tag: "Bound", binding: state.binding }
-          : { _tag: "Unavailable", reason: "lease_expired" };
-      case "rejected":
-      case "refused":
-        return { _tag: "Unavailable", reason: state.reason };
-      default:
-        return { _tag: "Unknown" };
-    }
-  }
   /**
    * Reconciles a subscription's cursor with the live binding. A cursor only
    * means something within one Rust instance, so a new instance restarts at
@@ -197,10 +189,20 @@ export class PriceLeases {
     id: string,
     sub: Pick<StoredSubscription, "cursor" | "instance">,
     now: number,
-  ): PreparedLease | Exclude<LeaseLookup, { _tag: "Bound" }> {
-    const lease = this.lookup(id, now);
-    if (lease._tag !== "Bound") return lease;
-    const { binding } = lease;
+  ): PreparedLease {
+    const state = this.entries.get(id)?.state;
+    switch (state?.kind) {
+      case "rejected":
+      case "refused":
+        return { _tag: "Unavailable", reason: state.reason };
+      case "bound":
+        if (state.expires <= now)
+          return { _tag: "Unavailable", reason: "lease_expired" };
+        break;
+      default:
+        return { _tag: "Unknown" };
+    }
+    const { binding } = state;
     const recovered = this.takeRecovered(id);
     const preamble: Json[] = [];
     let cursor = sub.cursor;

@@ -270,8 +270,8 @@ export class Events {
     const id = leaseId(program.account, program.name, sub.name, trigger);
     const lease = prices.prepare(id, sub, now);
     if (lease._tag !== "Bound") {
-      // An unknown lease, or a refusal without a reason, has nothing to report.
-      if (lease._tag === "Unknown" || !lease.reason) return null;
+      // An unknown lease has nothing to report.
+      if (lease._tag === "Unknown") return null;
       const status = { state: "unavailable", reason: lease.reason };
       if (prices.announce(id, status))
         return {
