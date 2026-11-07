@@ -36,32 +36,15 @@ export class SourceError extends Schema.TaggedError<SourceError>()(
 ) {}
 
 type Trigger = StoredSubscription["trigger"];
-type Kind = Trigger["kind"];
 type Progress = Pick<StoredSubscription, "cursor" | "nextAt" | "instance">;
-/** What one poll produced: the new cursor state and the work it implies. */
+/** What one poll produced: the new cursor state and the work it implies. A poll yields `null` when there is nothing to commit. */
 type Polled = { progress: Progress; events: Json[] };
-/** A poll yields `null` when there is nothing to commit this round. */
-type Source<K extends Kind> = (
-  program: StoredProgram,
-  sub: StoredSubscription,
-  trigger: Extract<Trigger, { kind: K }>,
-  now: number,
-) => Effect.Effect<Polled | null, unknown>;
 type MarketTrigger = Extract<Trigger, { kind: "trade" | "volume" }>;
 
 /** Persist the cursor and the resulting work in one transaction. */
 export class Events {
   private readonly round = Semaphore.makeUnsafe(1);
   readonly prices: PriceLeases;
-  /** One source per trigger kind; `tick` polls and commits uniformly. */
-  private readonly sources: { readonly [K in Kind]: Source<K> } = {
-    interval: (_program, sub, trigger, now) =>
-      Effect.sync(() => this.interval(sub, trigger, now)),
-    trade: (_program, sub, trigger, now) => this.market(sub, trigger, now),
-    volume: (_program, sub, trigger, now) => this.market(sub, trigger, now),
-    priceVariation: (program, sub, trigger, now) =>
-      this.price(program, sub, trigger, now),
-  };
   constructor(
     private readonly store: Store,
     private readonly upstream: Upstream,
@@ -140,16 +123,30 @@ export class Events {
   });
   /** Poll the subscription's source, then commit its progress and events once. */
   private poll(program: StoredProgram, sub: StoredSubscription, now: number) {
-    // The table is indexed by `sub.trigger.kind`, which TypeScript cannot correlate with the trigger.
-    const source = this.sources[sub.trigger.kind] as Source<Kind>;
-    return source(program, sub, sub.trigger, now).pipe(
-      Effect.flatMap((polled) =>
-        polled
+    const trigger = sub.trigger;
+    let polled: Effect.Effect<Polled | null, unknown>;
+    switch (trigger.kind) {
+      case "interval":
+        polled = Effect.sync(() => this.interval(sub, trigger, now));
+        break;
+      case "trade":
+      case "volume":
+        polled = this.market(sub, trigger, now);
+        break;
+      case "priceVariation":
+        polled = this.price(program, sub, trigger, now);
+        break;
+      default:
+        return trigger satisfies never;
+    }
+    return polled.pipe(
+      Effect.flatMap((result) =>
+        result
           ? this.engine.fx.commitEvents(
               program,
               sub,
-              polled.progress,
-              polled.events,
+              result.progress,
+              result.events,
             )
           : Effect.void,
       ),
