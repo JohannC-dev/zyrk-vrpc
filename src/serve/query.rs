@@ -5,8 +5,8 @@ use crate::{
     thp2::{Store, parse_entries, parse_postings},
 };
 use anyhow::{Context, Result, bail};
-use rusqlite::params;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -458,7 +458,8 @@ pub fn volume_search(s: &Store, p: &Params) -> Result<Value> {
     let (first_hour, end_hour) = (since * 1000 / HOUR, (until * 1000 + HOUR - 1) / HOUR);
     let mut st =
         s.db.prepare("SELECT mint,day,blocks FROM token_days WHERE day>=?1 AND day<=?2")?;
-    let mut curves = s.db.prepare("SELECT curves FROM token_days WHERE mint=?1 AND day=?2")?;
+    let mut curves =
+        s.db.prepare("SELECT curves FROM token_days WHERE mint=?1 AND day=?2")?;
     let mut rows = st.query([since / 86400, (until - 1) / 86400])?;
     while let Some(row) = rows.next()? {
         check_work(start, 0)?;

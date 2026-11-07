@@ -250,8 +250,9 @@ export function upstream(config: UpstreamConfig): Upstream {
     if (reply.status >= 500)
       return yield* fault("infrastructure", "history_unavailable");
     if (reply.status === 429)
+      // One oversized read, not a cumulative budget: the guest may catch it.
       return yield* fault(
-        "limit",
+        "program",
         "history_work_limit",
         "The query exceeded its time or block limit; use a smaller time window",
       );
