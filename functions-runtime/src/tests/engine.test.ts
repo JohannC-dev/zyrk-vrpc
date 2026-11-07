@@ -553,47 +553,6 @@ test("continuations share the total read budget rather than resetting it", async
   }
 });
 
-test("small query responses cannot reset cumulative native scan work across continuations", async () => {
-  let reads = 0;
-  const f = fixture({
-    query: async () => {
-      reads++;
-      return { items: [], queryCost: { sqliteSteps: 4_000_000 } };
-    },
-  });
-  try {
-    f.engine.options.maxWorkflowQuerySteps = 9_000_000;
-    await perform(
-      f.engine.deploy(
-        "alice",
-        "analysis",
-        bundle(
-          "main:async(ctx,args)=>{await ctx.data.query({kind:'volumeSearch',params:{}});return ctx.jobs.continue(args)}",
-        ),
-      ),
-    );
-    const root = await perform(
-      f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "main", args: null },
-        "query-budget",
-      ),
-    );
-    let result = await settle(f.engine, root.id);
-    while (result.status === "continued")
-      result = await settle(f.engine, result.nextExecutionId);
-    assert.equal(result.status, "failed");
-    if (result.status === "failed")
-      assert.equal(result.error.code, "workflow_query_work_limit");
-    assert.equal(reads, 2);
-    assert.equal(result.attempt, 1);
-    assert.equal(f.store.workflowUsage(root.id).querySteps, 8_000_000);
-  } finally {
-    await f.close();
-  }
-});
-
 test("cancelling the original execution also stops its queued continuation", async () => {
   const f = fixture();
   try {

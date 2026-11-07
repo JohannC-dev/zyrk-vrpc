@@ -342,6 +342,26 @@ fn read_only_queries_create_no_storage_and_future_formats_are_refused() -> Resul
 }
 
 #[test]
+fn volume_search_skips_tokens_that_only_traded_in_other_hours_of_the_day() -> Result<()> {
+    let dir = fixture(&[row(1, true), row(2, false)])?;
+    let s = Store::snapshot(dir.path())?;
+    let window = |from: i64| {
+        parse_query(&format!(
+            "since={}&until={}&allow_partial=true",
+            from / 1000,
+            (from + 3_600_000) / 1000
+        ))
+    };
+    let later = query::volume_search(&s, &window(START + 2 * 3_600_000))?;
+    assert_eq!(later["items"], json!([]));
+    let same = query::volume_search(&s, &window(START))?;
+    assert_eq!(same["items"][0]["mint"], MINT);
+    assert_eq!(same["items"][0]["buys"], 1);
+    assert_eq!(same["items"][0]["sells"], 1);
+    Ok(())
+}
+
+#[test]
 fn volume_cursor_preserves_mint_ties_and_usd_is_explicitly_unavailable() -> Result<()> {
     let mut other = row(2, true);
     other["mint"] = bs58::encode([9u8; 32]).into_string().into();

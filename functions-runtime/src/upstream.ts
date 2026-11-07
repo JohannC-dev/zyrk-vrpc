@@ -253,7 +253,7 @@ export function upstream(config: UpstreamConfig): Upstream {
       return yield* fault(
         "limit",
         "history_work_limit",
-        "The data scan exceeded its work budget; use smaller time windows or indexed token/wallet queries",
+        "The query exceeded its time or block limit; use a smaller time window",
       );
     if (reply.status !== 200)
       return yield* fault(

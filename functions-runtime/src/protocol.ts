@@ -171,7 +171,6 @@ export const limits = {
   maxWorkflowReadBytes: 1024 * 1024 * 1024,
   maxWorkflowCpuMs: 60000,
   maxWorkflowAttempts: 256,
-  maxWorkflowQuerySteps: 500_000_000,
   maxPageBytes: 2 * 1024 * 1024,
   maxParallelReads: 4,
   // Rust shares 4,096 leases and 128 distinct rules with WebSocket clients.
@@ -181,7 +180,6 @@ export const limits = {
   maxStoredCodeBytes: 32 * 1024 * 1024,
   maxSubscriptions: 64,
   emitOverheadBytes: 768,
-  reservedQuerySteps: 5_000_000,
   recoveryStaleMs: 5000,
   maxRetryAttempts: 3,
   retryBackoffMs: 250,

@@ -45,7 +45,6 @@ const freshUsage = (job: Job): Usage => ({
   outputBytes: job.usage.outputBytes,
   rpcCalls: 0,
   peakMemoryBytes: 0,
-  querySteps: 0,
 });
 
 /**

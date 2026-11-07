@@ -103,6 +103,6 @@ scellées couvrent sa création et dépassent déjà son seuil.
 
 Codes : `400` paramètre ou USD indisponible, `409 partial_coverage` ou
 `cursor_expired`, `429 query_work_limit`, `503 storage_busy` / stockage absent.
-Les fonctions hébergées gardent `queryCost.sqliteSteps` ; le décodage des blocs
-est également borné à 4096 lectures et à un budget de travail de 5 secondes
+Les fonctions hébergées suivent les mêmes règles. Le décodage des blocs
+est borné à 4096 lectures et à un budget de travail de 5 secondes
 contrôlé entre blocs. Cela n'est pas une garantie de latence.
