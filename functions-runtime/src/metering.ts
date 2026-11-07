@@ -14,13 +14,6 @@ const decodeQueryCost = Schema.decodeUnknownOption(
   }),
 );
 
-/** What a metered read needs from the engine. */
-export interface ReadContext {
-  readonly store: Store;
-  readonly upstream: Upstream;
-  readonly options: Limits;
-}
-
 /** The counters of an attempt's usage that a read advances. */
 export interface ReadUsage {
   querySteps: number;
@@ -33,14 +26,13 @@ export interface ReadUsage {
  */
 export class WorkflowBudget {
   constructor(
-    private readonly store: Store,
-    private readonly options: Limits,
+    readonly store: Store,
+    readonly options: Limits,
     private readonly job: Job,
   ) {}
 
   /** Throws unless the workflow may start another attempt; charges it and reserves CPU, returning the reserve. */
-  admit(): number {
-    const { store, options, job } = this;
+  static admit(store: Store, options: Limits, job: Job): number {
     const prior = store.workflowUsage(job.workflow);
     if (
       prior.attempts >= options.maxWorkflowAttempts ||
@@ -54,32 +46,26 @@ export class WorkflowBudget {
     return cpu;
   }
 
-  /** Throws unless the workflow may start another read. */
-  checkRead(): void {
-    if (
-      this.store.workflowUsage(this.job.workflow).reads >=
-      this.options.maxWorkflowReadBytes
-    )
-      throw fault("limit", "workflow_read_limit");
-  }
-
-  /** Throws unless `steps` more query steps fit; charges them. */
-  reserveQuerySteps(steps: number): void {
+  /**
+   * Throws unless the workflow may start another read and its query-step
+   * reservation fits (in that order); charges the reservation and returns it.
+   */
+  admitRead(): number {
     const { store, options, job } = this;
-    if (
-      store.workflowUsage(job.workflow).querySteps + steps >
-      options.maxWorkflowQuerySteps
-    )
+    const prior = store.workflowUsage(job.workflow);
+    if (prior.reads >= options.maxWorkflowReadBytes)
+      throw fault("limit", "workflow_read_limit");
+    const reserved = options.reservedQuerySteps;
+    if (prior.querySteps + reserved > options.maxWorkflowQuerySteps)
       throw fault("limit", "workflow_query_work_limit");
-    store.chargeWorkflow(job, { querySteps: steps });
+    store.chargeWorkflow(job, { querySteps: reserved });
+    return reserved;
   }
 
   /** Charges a finished read (and the query steps beyond the reservation); true if the workflow is over its read limit. */
-  chargeRead(size: number, extraSteps?: number): boolean {
+  chargeRead(size: number, extraSteps: number): boolean {
     const { store, options, job } = this;
-    if (extraSteps !== undefined)
-      store.chargeWorkflow(job, { querySteps: extraSteps });
-    store.chargeWorkflow(job, { reads: size });
+    store.chargeWorkflow(job, { querySteps: extraSteps, reads: size });
     return (
       store.workflowUsage(job.workflow).reads > options.maxWorkflowReadBytes
     );
@@ -100,17 +86,15 @@ export class WorkflowBudget {
 
 /** Runs one upstream query, charging its steps and bytes against the attempt and workflow. */
 export const meteredRead = Effect.fnUntraced(function* (
-  context: ReadContext,
-  job: Job,
+  budget: WorkflowBudget,
+  upstream: Upstream,
   usage: ReadUsage,
   query: Extract<Rpc, { op: "data" }>["query"],
 ) {
-  const { store, options } = context;
-  const budget = new WorkflowBudget(store, options, job);
-  const reservedSteps = options.reservedQuerySteps;
-  yield* store.atomically(() => budget.reserveQuerySteps(reservedSteps));
+  const { store, options } = budget;
+  const reservedSteps = yield* store.atomically(() => budget.admitRead());
   usage.querySteps += reservedSteps;
-  const result = yield* context.upstream.query(query);
+  const result = yield* upstream.query(query);
   const cost = decodeQueryCost(result);
   const size = bytes(result);
   const steps = Option.isSome(cost)
@@ -119,7 +103,7 @@ export const meteredRead = Effect.fnUntraced(function* (
   usage.querySteps += steps;
   usage.readBytes += size;
   const workflowOver = yield* store.atomically(() =>
-    budget.chargeRead(size, Option.isSome(cost) ? steps : undefined),
+    budget.chargeRead(size, steps),
   );
   if (size > options.maxPageBytes)
     return yield* fault(

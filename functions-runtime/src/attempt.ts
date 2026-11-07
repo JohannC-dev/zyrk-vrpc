@@ -10,8 +10,14 @@ import {
 } from "./jobs.js";
 import { toJson } from "./json.js";
 import { writeError } from "./log.js";
-import { WorkflowBudget, meteredRead, type ReadContext } from "./metering.js";
-import { ExecutionFailure, bytes, fault, type Rpc } from "./protocol.js";
+import { WorkflowBudget, meteredRead } from "./metering.js";
+import {
+  ExecutionFailure,
+  bytes,
+  fault,
+  type Limits,
+  type Rpc,
+} from "./protocol.js";
 import { sandbox, type SandboxResult } from "./sandbox.js";
 import {
   type Job,
@@ -21,9 +27,13 @@ import {
   type StoredSubscription,
 } from "./store.js";
 import { planSubscription, type NewSubscription } from "./subscriptions.js";
+import type { Upstream } from "./upstream.js";
 
 /** What an attempt needs from the engine. */
-export interface AttemptHost extends ReadContext {
+export interface AttemptHost {
+  readonly store: Store;
+  readonly upstream: Upstream;
+  readonly options: Limits;
   authorize(account: string): Effect.Effect<void, ExecutionFailure>;
 }
 
@@ -88,11 +98,7 @@ export class Attempt {
       Effect.gen(function* () {
         const { store } = host;
         const loaded = yield* store.atomically(() => {
-          const cpuReserved = new WorkflowBudget(
-            store,
-            host.options,
-            job,
-          ).admit();
+          const cpuReserved = WorkflowBudget.admit(store, host.options, job);
           const program = store.program(job.account, job.program);
           if (!program) return undefined;
           const { code } = store.version(job.account, job.program, job.version);
@@ -204,12 +210,11 @@ export class Attempt {
     this: Attempt,
     query: Extract<Rpc, { op: "data" }>["query"],
   ) {
-    const { store, options } = this.host;
+    const { upstream, options } = this.host;
     if (this.readsInFlight >= options.maxParallelReads)
       return yield* fault("limit", "concurrent_read_limit");
-    yield* store.atomically(() => this.budget.checkRead());
     this.readsInFlight++;
-    return yield* meteredRead(this.host, this.job, this.usage, query).pipe(
+    return yield* meteredRead(this.budget, upstream, this.usage, query).pipe(
       Effect.ensuring(
         Effect.sync(() => {
           this.readsInFlight--;
