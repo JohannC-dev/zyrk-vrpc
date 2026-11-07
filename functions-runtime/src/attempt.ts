@@ -4,6 +4,7 @@ import {
   checkFunction,
   checkQueue,
   derivedId,
+  derivedJob,
   failJob,
   queueCompletion,
 } from "./jobs.js";
@@ -13,7 +14,6 @@ import { WorkflowBudget, meteredRead, type ReadContext } from "./metering.js";
 import { ExecutionFailure, bytes, fault, type Rpc } from "./protocol.js";
 import { sandbox, type SandboxResult } from "./sandbox.js";
 import {
-  queuedJob,
   type Job,
   type Refusal,
   type Store,
@@ -281,17 +281,12 @@ export class Attempt {
     if (bytes(args) > this.host.options.inputBytes)
       return yield* fault("limit", "continuation_state_too_large");
     const id = derivedId(job.id, "continue");
-    this.continuation = queuedJob({
+    this.continuation = derivedJob(job, {
       id,
-      account: job.account,
-      program: job.program,
-      version: job.version,
-      workflow: job.workflow,
       function: job.function,
       args,
       depth: job.depth,
       onComplete: job.onComplete,
-      parent: job.id,
       subscription: job.subscription,
     });
     return id;
@@ -325,16 +320,11 @@ export class Attempt {
       return yield* fault("limit", "input_too_large");
     const id = derivedId(job.id, `child:${this.children.length}`);
     this.children.push(
-      queuedJob({
+      derivedJob(job, {
         id,
-        account: job.account,
-        program: job.program,
-        version: job.version,
-        workflow: job.workflow,
         function: request.function,
         args: request.args,
         onComplete: request.onComplete,
-        parent: job.id,
         depth: job.depth + 1,
       }),
     );
