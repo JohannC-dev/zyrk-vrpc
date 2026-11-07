@@ -10,3 +10,4 @@ pub mod serve;
 pub mod store;
 
 pub mod thp2;
+pub mod wallet_trades;

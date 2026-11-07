@@ -57,7 +57,7 @@ fn limit(p: &Params) -> Result<usize> {
     }
     Ok(n as usize)
 }
-fn check_work(start: Instant, blocks: u64) -> Result<()> {
+pub(super) fn check_work(start: Instant, blocks: u64) -> Result<()> {
     if start.elapsed() > Duration::from_secs(5) || blocks > 4096 {
         bail!(api_err(
             429,
@@ -129,7 +129,7 @@ pub fn coverage(s: &Store, since: i64, until: i64) -> Result<Value> {
         "basis":"provider_archive_and_collection_gaps","independentlyVerified":false}),
     )
 }
-fn require_coverage(cov: &Value, p: &Params) -> Result<bool> {
+pub(super) fn require_coverage(cov: &Value, p: &Params) -> Result<bool> {
     let partial = cov["complete"] != true;
     if partial
         && !matches!(
@@ -153,7 +153,7 @@ fn require_coverage(cov: &Value, p: &Params) -> Result<bool> {
     }
     Ok(partial)
 }
-fn cursor(v: &Value) -> String {
+pub(super) fn cursor(v: &Value) -> String {
     B64.encode(v.to_string())
 }
 fn parse_cursor(p: &Params) -> Result<Option<Value>> {
@@ -169,7 +169,7 @@ fn parse_cursor(p: &Params) -> Result<Option<Value>> {
         })
         .transpose()
 }
-fn generation(s: &Store, hour: i64) -> Result<String> {
+pub(super) fn generation(s: &Store, hour: i64) -> Result<String> {
     let raw = s.hour_revision(hour)?;
     Ok(format!("{:x}", Sha256::digest(raw))[..16].into())
 }
@@ -284,6 +284,21 @@ fn page(s: &mut Store, scope: OperationScope<'_>, p: &Params) -> Result<Value> {
     } else {
         None
     };
+    if wallet {
+        let r = super::wallet_index::Request {
+            key,
+            buys,
+            since,
+            until,
+            lim,
+            scope: &scope,
+            after: after_key,
+            start,
+        };
+        if let Some(v) = super::wallet_index::page(s, r, cov.clone(), p)? {
+            return Ok(v);
+        }
+    }
     let mut items = Vec::new();
     let mut last = None;
     let mut skipped = 0;
