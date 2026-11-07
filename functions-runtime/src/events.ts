@@ -33,10 +33,33 @@ export class SourceError extends Schema.TaggedError<SourceError>()(
 ) {}
 const toJson = Schema.decodeUnknownSync(Json);
 
+type Trigger = StoredSubscription["trigger"];
+type Kind = Trigger["kind"];
+type Progress = Pick<StoredSubscription, "cursor" | "nextAt" | "instance">;
+/** What one poll produced: the new cursor state and the work it implies. */
+type Polled = { progress: Progress; events: Json[] };
+/** A poll yields `null` when there is nothing to commit this round. */
+type Source<K extends Kind> = (
+  program: StoredProgram,
+  sub: StoredSubscription,
+  trigger: Extract<Trigger, { kind: K }>,
+  now: number,
+) => Effect.Effect<Polled | null, unknown>;
+type MarketTrigger = Extract<Trigger, { kind: "trade" | "volume" }>;
+
 /** Persist the cursor and the resulting work in one transaction. */
 export class Events {
   private busy = false;
   readonly prices: PriceLeases;
+  /** One source per trigger kind; `tick` polls and commits uniformly. */
+  private readonly sources: { readonly [K in Kind]: Source<K> } = {
+    interval: (_program, sub, trigger, now) =>
+      Effect.sync(() => this.interval(sub, trigger, now)),
+    trade: (_program, sub, trigger, now) => this.market(sub, trigger, now),
+    volume: (_program, sub, trigger, now) => this.market(sub, trigger, now),
+    priceVariation: (program, sub, trigger, now) =>
+      this.price(program, sub, trigger, now),
+  };
   constructor(private readonly engine: Engine) {
     this.prices = new PriceLeases(engine.upstream);
   }
@@ -102,20 +125,12 @@ export class Events {
           )
         )
           continue;
-        const t = sub.trigger;
-        if (t.kind === "interval")
-          yield* attempt(() => this.interval(program, sub, now));
-        else
-          // One failing source must not stall the others.
-          yield* (
-            t.kind === "priceVariation"
-              ? this.price(program, sub, t, now)
-              : this.market(program, sub, now)
-          ).pipe(
-            Effect.catchCause((cause) =>
-              report("subscription_poll_error", Cause.squash(cause)),
-            ),
-          );
+        // One failing source must not stall the others.
+        yield* this.poll(program, sub, now).pipe(
+          Effect.catchCause((cause) =>
+            report("subscription_poll_error", Cause.squash(cause)),
+          ),
+        );
       }
     }).pipe(
       Effect.ensuring(
@@ -125,6 +140,25 @@ export class Events {
       ),
     );
   });
+  /** Poll the subscription's source, then commit its progress and events once. */
+  private poll(program: StoredProgram, sub: StoredSubscription, now: number) {
+    // The table is indexed by `sub.trigger.kind`, which TypeScript cannot correlate with the trigger.
+    const source = this.sources[sub.trigger.kind] as Source<Kind>;
+    return source(program, sub, sub.trigger, now).pipe(
+      Effect.flatMap((polled) =>
+        polled
+          ? attempt(() =>
+              this.engine.commitEvents(
+                program,
+                sub,
+                polled.progress,
+                polled.events,
+              ),
+            )
+          : Effect.void,
+      ),
+    );
+  }
   /** Bounded catch-up shared by every sequenced source. */
   private drain = Effect.fnUntraced(function* <
     T extends { publishSeq: number },
@@ -208,8 +242,8 @@ export class Events {
   });
   private market = Effect.fnUntraced(function* (
     this: Events,
-    program: StoredProgram,
     sub: StoredSubscription,
+    trigger: MarketTrigger,
     now: number,
   ) {
     const upstream = this.engine.upstream;
@@ -219,18 +253,14 @@ export class Events {
       now,
       (after, limit) => upstream.events(after, limit),
       (event) =>
-        this.matches(sub, event)
-          ? [{ kind: sub.trigger.kind, operation: toJson(event) }]
+        this.matches(trigger, event)
+          ? [{ kind: trigger.kind, operation: toJson(event) }]
           : [],
     );
-    yield* attempt(() =>
-      this.engine.commitEvents(
-        program,
-        sub,
-        { cursor, nextAt: now, instance: sub.instance },
-        events,
-      ),
-    );
+    return {
+      progress: { cursor, nextAt: now, instance: sub.instance },
+      events,
+    };
   });
   private price = Effect.fnUntraced(function* (
     this: Events,
@@ -246,15 +276,17 @@ export class Events {
       const reason = lease.unavailable;
       const status = { state: "unavailable", reason };
       if (reason && prices.announce(id, status))
-        yield* attempt(() =>
-          this.engine.commitEvents(
-            program,
-            sub,
-            { cursor: sub.cursor, nextAt: sub.nextAt, instance: sub.instance },
-            [{ kind: "priceStatus", status: { state: "unavailable", reason } }],
-          ),
-        );
-      return;
+        return {
+          progress: {
+            cursor: sub.cursor,
+            nextAt: sub.nextAt,
+            instance: sub.instance,
+          },
+          events: [
+            { kind: "priceStatus", status: { state: "unavailable", reason } },
+          ],
+        };
+      return null;
     }
     const { binding } = lease;
     // A cursor only means something within one Rust instance: reconcile it once, here.
@@ -316,7 +348,7 @@ export class Events {
         }),
       ),
     );
-    if (!drained) return;
+    if (!drained) return null;
     events.push(...drained.events);
     const {
       ruleId: _ruleId,
@@ -325,22 +357,22 @@ export class Events {
     } = rules.find((r) => r.ruleId === binding.ruleId) ?? binding.status;
     if (prices.announce(id, status))
       events.push({ kind: "priceStatus", status: toJson(status) });
-    yield* attempt(() =>
-      this.engine.commitEvents(
-        program,
-        sub,
-        { cursor: drained.cursor, nextAt: now, instance: binding.instance },
-        events,
-      ),
-    );
+    return {
+      progress: {
+        cursor: drained.cursor,
+        nextAt: now,
+        instance: binding.instance,
+      },
+      events,
+    };
   });
   private interval(
-    program: StoredProgram,
     sub: StoredSubscription,
+    trigger: Extract<Trigger, { kind: "interval" }>,
     now: number,
-  ): void {
-    if (sub.trigger.kind !== "interval" || sub.nextAt > now) return;
-    const every = sub.trigger.everyMs;
+  ): Polled | null {
+    if (sub.nextAt > now) return null;
+    const every = trigger.everyMs;
     const due = Math.floor((now - sub.nextAt) / every) + 1;
     const max = Math.min(
       sub.maxReplayEvents,
@@ -358,23 +390,17 @@ export class Events {
     const first = sub.nextAt + (due - count) * every;
     for (let i = 0; i < count; i++)
       events.push({ kind: "interval", scheduledAt: first + i * every });
-    this.engine.commitEvents(
-      program,
-      sub,
-      {
+    return {
+      progress: {
         cursor: sub.cursor,
         nextAt: sub.nextAt + due * every,
         instance: sub.instance,
       },
       events,
-    );
+    };
   }
-  private matches(sub: StoredSubscription, event: MarketEvent): boolean {
-    const t = sub.trigger;
+  private matches(t: MarketTrigger, event: MarketEvent): boolean {
     switch (t.kind) {
-      case "interval":
-      case "priceVariation":
-        return false;
       case "trade":
         return (
           (!t.mint || t.mint === event.mint) &&
