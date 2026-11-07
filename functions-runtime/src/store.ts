@@ -38,8 +38,9 @@ export type { StoredProgram, StoredSubscription, WorkflowUsage };
  * SQLite persistence. node:sqlite is synchronous, and every method stays
  * synchronous on purpose: a transaction must never yield to another fiber
  * between BEGIN IMMEDIATE and COMMIT. Methods throw {@link StoreError} for
- * corrupt rows and {@link ExecutionFailure} for domain refusals; Effect code
- * reaches them through the typed facades `Store.fx` and `Engine.fx`.
+ * corrupt rows and {@link ExecutionFailure} for domain refusals, but only
+ * inside a transaction body. Effect code reaches them through
+ * {@link Store.atomically}, the one sync/Effect seam.
  */
 export class Store {
   readonly db: DatabaseSync;
@@ -68,7 +69,9 @@ export class Store {
       PRAGMA user_version=1;
     `);
   }
+  /** Runs `run` in one transaction; joins the enclosing one if already inside it. */
   transaction<T>(run: () => T): T {
+    if (this.db.isTransaction) return run();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const result = run();
@@ -525,50 +528,26 @@ export class Store {
     this.db.close();
   }
   /**
-   * The Effect facade over plain store reads and writes. Each entry is a single
-   * synchronous step, so a SQLite transaction inside it never spans an await.
-   * Typed refusals land in the error channel; anything else is a defect.
+   * The sync/Effect seam: runs `run` as one transaction that never yields to
+   * another fiber. Typed refusals thrown inside it land in the error channel
+   * and roll the transaction back; anything else (SQLite errors, bugs) is a defect.
    */
-  readonly fx = {
-    program: step((account: string, name: string) =>
-      this.program(account, name),
-    ),
-    programs: step((account: string) => this.programs(account)),
-    /** The manifest and subscriptions of `program`'s current version, read together. */
-    describe: step((program: StoredProgram) => ({
-      manifest: this.version(program.account, program.name, program.version)
-        .manifest,
-      subscriptions: this.subscriptions(program.account, program.name),
-    })),
-    setPaused: step((program: StoredProgram, paused: boolean) => {
-      this.putProgram({ ...program, paused });
-    }),
-    jobs: step((account: string, program: string) =>
-      this.jobs(account, program),
-    ),
-    /** An execution, after expiring whatever is past its TTL. */
-    execution: step((account: string, id: string) => {
-      this.expire();
-      return this.job(account, id);
-    }),
-    stream: step((account: string, after?: number) =>
-      this.stream(account, after),
-    ),
-    measurements: step((account: string) => this.measurements(account)),
-    expire: step(() => {
-      this.expire();
-    }),
-    /** Every unfinished execution of one program. */
-    programJobs: step((account: string, program: string) =>
-      this.programActiveJobs(account, program),
-    ),
-    /** Queued executions whose start time has come. */
-    dueJobs: step(() => this.dueJobs()),
-    claimJob: step((account: string, id: string) => this.claimJob(account, id)),
-  };
+  atomically<A>(run: () => A): Effect.Effect<A, Refusal> {
+    return Effect.suspend(() => {
+      try {
+        return Effect.succeed(this.transaction(run));
+      } catch (error) {
+        return error instanceof ExecutionFailure ||
+          error instanceof StoreError ||
+          error instanceof InvalidRequest
+          ? Effect.fail(error)
+          : Effect.die(error);
+      }
+    });
+  }
 }
 
-export function queuedJob(input: {
+export interface NewJob {
   account: string;
   program: string;
   version: string;
@@ -580,7 +559,9 @@ export function queuedJob(input: {
   parent?: string;
   onComplete?: string;
   subscription?: string;
-}): Job {
+}
+
+export function queuedJob(input: NewJob): Job {
   const id = input.id ?? randomUUID();
   // Optional job fields are absent, never `undefined`, so rows decode strictly.
   const defined = Object.fromEntries(
@@ -628,32 +609,3 @@ export class StoreService extends Context.Service<StoreService, Store>()(
 
 /** The refusals synchronous store/engine code is allowed to throw. */
 export type Refusal = ExecutionFailure | StoreError | InvalidRequest;
-
-/**
- * The sync/Effect boundary: runs synchronous store/engine code as one
- * uninterrupted step. Typed refusals land in the error channel; anything else
- * (SQLite errors, bugs) is a defect. Effect code should not call this inline:
- * define an Effect method once with {@link step} (see `Store.fx`).
- */
-const attempt = <A>(run: () => A): Effect.Effect<A, Refusal> =>
-  Effect.suspend(() => {
-    try {
-      return Effect.succeed(run());
-    } catch (error) {
-      return error instanceof ExecutionFailure ||
-        error instanceof StoreError ||
-        error instanceof InvalidRequest
-        ? Effect.fail(error)
-        : Effect.die(error);
-    }
-  });
-
-/**
- * Defines an Effect-returning method over a synchronous one. The body stays
- * synchronous, so a transaction inside it can never span an await; the error
- * channel is fixed to {@link Refusal} at the definition, not at each call.
- */
-export const step =
-  <Args extends unknown[], A>(run: (...args: Args) => A) =>
-  (...args: Args): Effect.Effect<A, Refusal> =>
-    attempt(() => run(...args));

@@ -35,34 +35,39 @@ export const meteredRead = Effect.fnUntraced(function* (
   usage: ReadUsage,
   query: Extract<Rpc, { op: "data" }>["query"],
 ) {
-  const reservedSteps = engine.options.reservedQuerySteps;
-  if (
-    engine.store.workflowUsage(job.workflow).querySteps + reservedSteps >
-    engine.options.maxWorkflowQuerySteps
-  )
-    return yield* fault("limit", "workflow_query_work_limit");
-  engine.store.chargeWorkflow(job, { querySteps: reservedSteps });
+  const { store, options } = engine;
+  const reservedSteps = options.reservedQuerySteps;
+  yield* store.atomically(() => {
+    if (
+      store.workflowUsage(job.workflow).querySteps + reservedSteps >
+      options.maxWorkflowQuerySteps
+    )
+      throw fault("limit", "workflow_query_work_limit");
+    store.chargeWorkflow(job, { querySteps: reservedSteps });
+  });
   usage.querySteps += reservedSteps;
   const result = yield* engine.upstream.query(query);
   const cost = decodeQueryCost(result);
-  if (Option.isSome(cost)) {
-    const steps = cost.value.queryCost.sqliteSteps - reservedSteps;
-    engine.store.chargeWorkflow(job, { querySteps: steps });
-    usage.querySteps += steps;
-  }
   const size = bytes(result);
+  const steps = Option.isSome(cost)
+    ? cost.value.queryCost.sqliteSteps - reservedSteps
+    : 0;
+  usage.querySteps += steps;
   usage.readBytes += size;
-  engine.store.chargeWorkflow(job, { reads: size });
-  if (size > engine.options.maxPageBytes)
+  const workflowReads = yield* store.atomically(() => {
+    if (Option.isSome(cost)) store.chargeWorkflow(job, { querySteps: steps });
+    store.chargeWorkflow(job, { reads: size });
+    return store.workflowUsage(job.workflow).reads;
+  });
+  if (size > options.maxPageBytes)
     return yield* fault(
       "limit",
       "page_memory_limit",
       "Reduce the page limit and stream the history instead of collecting it",
     );
   if (
-    usage.readBytes > engine.options.maxReadBytes ||
-    engine.store.workflowUsage(job.workflow).reads >
-      engine.options.maxWorkflowReadBytes
+    usage.readBytes > options.maxReadBytes ||
+    workflowReads > options.maxWorkflowReadBytes
   )
     return yield* fault("limit", "read_limit");
   return result;

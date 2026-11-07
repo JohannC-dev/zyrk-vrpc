@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { Effect } from "effect";
-import type { Failure } from "@johannc-dev/zyrk/contracts";
+import type { Failure, Subscription } from "@johannc-dev/zyrk/contracts";
 import { fault, type Limits } from "./protocol.js";
 import {
   queuedJob,
   type Job,
+  type NewJob,
   type Store,
   type StoredProgram,
   type StoredSubscription,
@@ -16,7 +17,7 @@ export interface JobContext {
   readonly options: Limits;
 }
 
-/** Throws `service_capacity` when `extra` more jobs would overflow the queue. */
+/** Transaction-body policy: throws `service_capacity` when `extra` more jobs would overflow the queue. */
 export function checkQueue(ctx: JobContext, extra = 1): void {
   if (ctx.store.activeJobs().length + extra > ctx.options.maxQueue)
     throw fault("limit", "service_capacity");
@@ -47,7 +48,7 @@ export function perAccount<A, E>(
     });
 }
 
-/** Throws `unknown_function` unless the program's manifest declares both names. */
+/** Transaction-body policy: throws `unknown_function` unless the program's manifest declares both names. */
 export function checkFunction(
   ctx: JobContext,
   program: StoredProgram,
@@ -119,36 +120,59 @@ export function derivedId(parent: string, suffix: string): string {
   return createHash("sha256").update(`${parent}:${suffix}`).digest("hex");
 }
 
+/** Work derived from `parent`: same account, program, version and workflow, linked back to it. */
+export function derivedJob(
+  parent: Job,
+  overrides: Omit<
+    NewJob,
+    "account" | "program" | "version" | "workflow" | "parent"
+  >,
+): Job {
+  return queuedJob({
+    ...overrides,
+    account: parent.account,
+    program: parent.program,
+    version: parent.version,
+    workflow: parent.workflow,
+    parent: parent.id,
+  });
+}
+
 export function queueCompletion(ctx: JobContext, job: Job): void {
   if (!job.onComplete || job.depth >= ctx.options.maxDepth) return;
   const id = `${job.id}:completion`;
   if (ctx.store.job(job.account, id)) return;
   // Completion work replaces its terminal parent, so it does not expand the active queue.
   ctx.store.putJob(
-    queuedJob({
+    derivedJob(job, {
       id,
-      account: job.account,
-      program: job.program,
-      version: job.version,
-      workflow: job.workflow,
       function: job.onComplete,
       args: { kind: "completion", executionId: job.id, status: job.status },
-      parent: job.id,
       depth: job.depth + 1,
     }),
   );
 }
 
 /**
- * Cursors are only reusable within the same source: market publications or price signals.
- * Undefined means "start at the current market head", which the caller fetches.
+ * The subscription a (re)declaration produces. Cursors are only reusable
+ * within the same source (market publications or price signals); otherwise
+ * it starts at `head`, the current market head.
  */
-export function startCursor(
+export function initialSubscription(
   old: StoredSubscription | undefined,
-  trigger: StoredSubscription["trigger"],
-): Pick<StoredSubscription, "cursor" | "instance"> | undefined {
-  const price = trigger.kind === "priceVariation";
-  if (old && (old.trigger.kind === "priceVariation") === price)
-    return { cursor: old.cursor, instance: old.instance };
-  return price ? { cursor: 0, instance: null } : undefined;
+  name: string,
+  spec: Subscription,
+  head: number,
+  now: number,
+): Omit<StoredSubscription, "revision"> {
+  const price = spec.trigger.kind === "priceVariation";
+  const reuse = old && (old.trigger.kind === "priceVariation") === price;
+  return {
+    ...spec,
+    name,
+    cursor: reuse ? old.cursor : price ? 0 : head,
+    instance: reuse ? old.instance : null,
+    nextAt: now,
+    paused: false,
+  };
 }
