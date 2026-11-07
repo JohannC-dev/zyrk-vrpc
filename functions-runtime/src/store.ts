@@ -563,12 +563,18 @@ export interface NewJob {
 
 export function queuedJob(input: NewJob): Job {
   const id = input.id ?? randomUUID();
-  // Optional job fields are absent, never `undefined`, so rows decode strictly.
-  const defined = Object.fromEntries(
-    Object.entries(input).filter(([, value]) => value !== undefined),
-  ) as typeof input;
   return {
-    ...defined,
+    account: input.account,
+    program: input.program,
+    version: input.version,
+    function: input.function,
+    args: input.args,
+    // Optional job fields are absent, never `undefined`, so rows decode strictly.
+    ...(input.parent === undefined ? {} : { parent: input.parent }),
+    ...(input.onComplete === undefined ? {} : { onComplete: input.onComplete }),
+    ...(input.subscription === undefined
+      ? {}
+      : { subscription: input.subscription }),
     id,
     workflow: input.workflow ?? id,
     depth: input.depth ?? 0,

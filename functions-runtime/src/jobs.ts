@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import { Effect } from "effect";
-import type { Failure, Subscription } from "@johannc-dev/zyrk/contracts";
+import { Effect, Exit } from "effect";
+import type { Failure } from "@johannc-dev/zyrk/contracts";
 import { fault, type Limits } from "./protocol.js";
 import {
   queuedJob,
@@ -8,7 +8,6 @@ import {
   type NewJob,
   type Store,
   type StoredProgram,
-  type StoredSubscription,
 } from "./store.js";
 
 /** What the job policies need from the ctx. */
@@ -24,18 +23,18 @@ export function checkQueue(ctx: JobContext, extra = 1): void {
 }
 
 /**
- * Memoises an effect per account for one scheduling round, caching its outcome
- * (success or failure) so a repeated account neither re-asks nor changes verdict.
- * Create one per round; callers pick the error semantics by wrapping `check`.
+ * A per-round snapshot of account verdicts: each account is checked once and
+ * its outcome, failure included, is kept. The lookup itself never fails, so
+ * each call site states what a failed check means. Create one per round.
  */
 export function perAccount<A, E>(
   check: (account: string) => Effect.Effect<A, E>,
-): (account: string) => Effect.Effect<A, E> {
-  const seen = new Map<string, Effect.Effect<A, E>>();
+): (account: string) => Effect.Effect<Exit.Exit<A, E>> {
+  const seen = new Map<string, Exit.Exit<A, E>>();
   return (account) =>
     Effect.suspend(() => {
       const cached = seen.get(account);
-      if (cached) return cached;
+      if (cached) return Effect.succeed(cached);
       return check(account).pipe(
         Effect.exit,
         Effect.tap((exit) =>
@@ -43,7 +42,6 @@ export function perAccount<A, E>(
             seen.set(account, exit);
           }),
         ),
-        Effect.flatten,
       );
     });
 }
@@ -55,22 +53,14 @@ export function checkFunction(
   fn: string,
   completion?: string,
 ): void {
-  checkManifest(
-    ctx.store.version(program.account, program.name, program.version).manifest,
-    fn,
-    completion,
-  );
-}
-
-/** `checkFunction` for a manifest already in hand. */
-function checkManifest(
-  description: { readonly functions: readonly string[] },
-  fn: string,
-  completion?: string,
-): void {
+  const { functions } = ctx.store.version(
+    program.account,
+    program.name,
+    program.version,
+  ).manifest;
   if (
-    !description.functions.includes(fn) ||
-    (completion && !description.functions.includes(completion))
+    !functions.includes(fn) ||
+    (completion && !functions.includes(completion))
   )
     throw fault("program", "unknown_function");
 }
@@ -151,28 +141,4 @@ export function queueCompletion(ctx: JobContext, job: Job): void {
       depth: job.depth + 1,
     }),
   );
-}
-
-/**
- * The subscription a (re)declaration produces. Cursors are only reusable
- * within the same source (market publications or price signals); otherwise
- * it starts at `head`, the current market head.
- */
-export function initialSubscription(
-  old: StoredSubscription | undefined,
-  name: string,
-  spec: Subscription,
-  head: number,
-  now: number,
-): Omit<StoredSubscription, "revision"> {
-  const price = spec.trigger.kind === "priceVariation";
-  const reuse = old && (old.trigger.kind === "priceVariation") === price;
-  return {
-    ...spec,
-    name,
-    cursor: reuse ? old.cursor : price ? 0 : head,
-    instance: reuse ? old.instance : null,
-    nextAt: now,
-    paused: false,
-  };
 }

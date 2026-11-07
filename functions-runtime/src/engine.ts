@@ -32,13 +32,8 @@ import {
   type Limits,
 } from "./protocol.js";
 import { UpstreamService, type Upstream } from "./upstream.js";
-import {
-  checkFunction,
-  checkQueue,
-  failJob,
-  initialSubscription,
-  perAccount,
-} from "./jobs.js";
+import { checkFunction, checkQueue, failJob, perAccount } from "./jobs.js";
+import { planSubscription } from "./subscriptions.js";
 import { Attempt } from "./attempt.js";
 
 const decodeName = decodeInputEffect(Name, "program name");
@@ -305,12 +300,8 @@ export class Engine {
         this.store.putSubscription(
           account,
           programName,
-          initialSubscription(
-            old,
-            subName,
-            sub,
+          planSubscription(old, subName, sub, old?.nextAt ?? Date.now()).build(
             head,
-            old?.nextAt ?? Date.now(),
           ),
         );
       }
@@ -482,78 +473,12 @@ export class Engine {
     job: Job,
     aborted: Deferred.Deferred<never, ExecutionFailure>,
   ) {
-    const isAborted = () => Deferred.isDoneUnsafe(aborted);
-    const attempt = new Attempt(this, job, isAborted);
-    const run = Effect.gen({ self: this }, function* () {
-      yield* attempt.begin();
-      // Cancellation before the worker starts is always a plain cancellation.
-      if (isAborted()) return yield* fault("permission", "cancelled");
-      const result = yield* Effect.raceFirst(
-        sandbox(
-          {
-            code: attempt.source,
-            mode: "run",
-            function: job.function,
-            args: job.args,
-            execution: {
-              id: job.id,
-              version: job.version,
-              attempt: job.attempt,
-            },
-            wallMs: this.options.wallMs,
-            cpuMs: attempt.cpuMs,
-            memoryBytes: this.options.memoryBytes,
-          },
-          (request) => attempt.handle(request),
-        ),
-        Deferred.await(aborted),
-      );
-      yield* attempt.commit(result);
-    });
-    yield* run.pipe(
-      Effect.catchCause((cause) => attempt.fail(cause)),
-      Effect.ensuring(attempt.settleCpu().pipe(Effect.ignore)),
+    yield* Attempt.run(this, job, aborted).pipe(
       Effect.catchCause((cause) =>
         logError("execution_record_error", cause, { execution: job.id }),
       ),
     );
   });
-  commitEvents(
-    program: StoredProgram,
-    sub: StoredSubscription,
-    progress: Pick<StoredSubscription, "cursor" | "nextAt" | "instance">,
-    events: Json[],
-  ) {
-    return this.store.atomically(() => {
-      // A deployment may have started while the caller was polling.
-      if (this.isDeploying(program.account, program.name)) return;
-      const current = this.store.program(program.account, program.name);
-      if (!current || current.paused || current.version !== program.version)
-        return;
-      if (
-        !this.store.advanceSubscription(
-          program.account,
-          program.name,
-          sub,
-          progress,
-        )
-      )
-        return;
-      if (!events.length) return;
-      checkQueue(this, 1);
-      this.store.putJob(
-        queuedJob({
-          id: randomUUID(),
-          account: program.account,
-          program: program.name,
-          version: program.version,
-          function: sub.function,
-          args: { kind: "events", subscription: sub.name, events },
-          subscription: sub.name,
-        }),
-      );
-    });
-  }
   /** Stops scheduling and waits for every running attempt to be recorded. */
   readonly stop = Effect.fnUntraced(function* (this: Engine) {
     this.stopping = true;
