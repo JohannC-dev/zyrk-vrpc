@@ -202,6 +202,8 @@ utilisateur ne tourne en permanence. Sources initiales :
 - `trade` : tous les trades publiés, ou filtrés par mint et/ou wallet ;
 - `volume` : franchissement d'un seuil brut par mint, avec quote optionnelle,
   seulement lorsque la couverture depuis création et l'éligibilité live sont garanties ;
+- `priceVariation` : signal de variation de prix en direct, avec les mêmes
+  règles que le canal WebSocket `signals` (voir ci-dessous) ;
 - `interval` : appel périodique, au minimum une seconde.
 
 Un programme peut calculer ses propres conditions à partir de ces événements et
@@ -219,6 +221,47 @@ faire grossir indéfiniment la file. Les publications filtrées font avancer le
 curseur. Une rétention dépassée, un saut de publication, un recul de la source ou
 un rattrapage tronqué produisent un événement `gap` explicite dans ce même lot.
 Le curseur et le travail correspondant sont enregistrés dans une transaction.
+
+### Signaux de prix
+
+```ts
+subscriptions: {
+  pumps: {
+    function: "onPrice",
+    trigger: { kind: "priceVariation", mode: "rise", factor: 2, durationMs: 30000 },
+    recovery: "replay",
+  },
+},
+```
+
+Ajouter `mint` pour une règle limitée à un token ; sans `mint`, la règle est
+globale. `mode`, `factor` (2 à 11) et `durationMs` (15 000 à 3 600 000) ont la
+sémantique décrite dans [les signaux en direct](PRICE_SIGNALS_LIVE.md) : prix
+moyen d'exécution observé, opérations cotées en SOL d'au moins 0,001 SOL.
+
+Le runtime détient lui-même le bail Rust de chaque abonnement actif et le
+renouvelle toutes les 20 s ; un programme en pause, un compte désactivé ou un
+abonnement retiré libère son bail. Le handler reçoit dans `events` :
+
+- `{kind: "priceVariation", signal}` : la notification Rust (`series`, `rule`,
+  `legs`, `observedAtMs`, `publishSeq`…). Les signaux révoqués ne sont pas livrés ;
+- `{kind: "priceStatus", status}` : changement d'état de la règle
+  (`warming_up`, `ready`, `capacity_limited`), ou `unavailable` avec sa `reason`
+  si le bail est refusé ou perdu ;
+- `{kind: "gap", reason: "price_coverage", mint, coverageSinceMs, cause}` :
+  la couverture d'un token concerné par la règle a été réinitialisée ;
+- `{kind: "gap", reason: "source_reset" | "lease_recovery" | …}` : un redémarrage
+  du moteur Rust ou un bail réacquis (par exemple après un redémarrage du
+  runtime) a pu faire perdre des signaux. Aucun replay n'est promis.
+  `lease_recovery` est conservateur : après un redémarrage du runtime, chaque
+  abonnement existant le reçoit, même si son bail Rust (60 s) n'avait pas expiré,
+  car Rust n'indique pas si le bail existait déjà.
+
+Le tampon Rust est volatil : son curseur est lié à une instance. Le rattrapage
+reste borné par `maxReplayEvents` et la rétention du tampon. Un compte dispose
+au plus de 8 abonnements de prix actifs, car les règles et baux Rust sont
+partagés avec les clients WebSocket ; les suivants reçoivent un statut
+`unavailable` avec `reason: "price_subscription_limit"`.
 
 Une erreur déterministe met l'abonnement concerné en pause. Son état est visible
 dans `inspect`; redéployer ou remplacer cet abonnement le réactive. `pause` sur
@@ -283,7 +326,7 @@ Valeurs techniques initiales, centralisées dans `src/protocol.ts` :
 | Concurrence | 4 exécutions ou validations globales, une exécution par programme |
 | File | 1 000 travaux actifs |
 | Fonctions enfants | 32 par appel, profondeur 16 |
-| Abonnements | 64 par programme |
+| Abonnements | 64 par programme, dont 8 abonnements de prix par compte |
 | Code stocké | 32 programmes et 32 MiB de code par compte |
 
 Les plafonds sont des garde-fous initiaux, pas des objectifs de performance ni

@@ -2,7 +2,7 @@ import type { ReactNode } from "react";
 import { ConvexAuthNextjsServerProvider } from "@/lib/auth";
 import "./globals.css";
 
-export const metadata = { title: "Token History API" };
+export const metadata = { title: "Zyrk" };
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (

@@ -1,9 +1,10 @@
 import { getQuickJS } from "quickjs-emscripten";
 import { performance } from "node:perf_hooks";
+import { Schema } from "effect";
 import {
   limits,
-  workerInput,
-  workerReply,
+  WorkerInput,
+  WorkerReply,
   type WorkerMessage,
 } from "./protocol.js";
 import { guestBootstrap } from "./guest.js";
@@ -11,7 +12,7 @@ import { guestBootstrap } from "./guest.js";
 const bootstrap = `(${guestBootstrap.toString()})(${limits.outputBytes})`;
 
 process.once("message", async (raw) => {
-  const request = workerInput.parse(raw);
+  const request = Schema.decodeUnknownSync(WorkerInput)(raw);
   const QuickJS = await getQuickJS();
   const runtime = QuickJS.newRuntime();
   runtime.setMemoryLimit(request.memoryBytes);
@@ -54,20 +55,19 @@ process.once("message", async (raw) => {
   host.dispose();
   process.on("message", (message) => {
     if (!active) return;
-    const reply = workerReply.safeParse(message);
-    if (!reply.success) return;
-    const deferred = pending.get(reply.data.id);
+    if (!Schema.is(WorkerReply)(message)) return;
+    const deferred = pending.get(message.id);
     if (!deferred) return;
     try {
       measured(() => {
-        const value = vm.newString(reply.data.text);
+        const value = vm.newString(message.text);
         try {
           deferred.resolve(value);
         } finally {
           value.dispose();
         }
       });
-      pending.delete(reply.data.id);
+      pending.delete(message.id);
       deferred.dispose();
     } catch {
       bridgeError = new Error(

@@ -44,10 +44,11 @@ result = subprocess.run(compose, env=env, capture_output=True, text=True)
 assert result.returncode != 0 and 'GHCR_OWNER' in result.stderr
 functions_config = json.loads(subprocess.check_output(
     ['docker', 'compose', '-f', str(root / 'deploy/functions.compose.yml'), 'config', '--format', 'json'],
-    env=os.environ | {'FUNCTIONS_TOKEN': 's' * 32, 'INTERNAL_TOKEN': 'i' * 32, 'BACKEND_NETWORK': 'private-test'},
+    env=os.environ | {'GHCR_OWNER': 'johannc-dev', 'FUNCTIONS_SHA': 'abc1234', 'FUNCTIONS_TOKEN': 's' * 32, 'INTERNAL_TOKEN': 'i' * 32, 'BACKEND_NETWORK': 'private-test'},
     text=True,
 ))
 runtime = functions_config['services']['functions']
+assert runtime['image'] == 'ghcr.io/johannc-dev/token-history-functions:abc1234'
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']
 assert runtime['mem_limit'] == '2147483648' or runtime['mem_limit'] == 2147483648

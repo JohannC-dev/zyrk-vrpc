@@ -3,72 +3,74 @@ import { useState } from "react";
 import { useMutation, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { Nav } from "@/components/nav";
+import { Loading, StatusText } from "@/components/ui";
+import { ACCOUNT_STATUS, type AccountStatus } from "@/lib/status";
+import { fmtDate } from "@/lib/format";
+import type { Limits } from "@/lib/usage";
 
-type Status = "pending" | "active" | "refused" | "suspended";
+const FILTERS: AccountStatus[] = ["pending", "active", "suspended", "refused"];
 
 export default function Admin() {
   const me = useQuery(api.me.get);
-  const [filter, setFilter] = useState<Status | "">("pending");
-  const users = useQuery(api.admin.users, me?.role === "admin" ? (filter ? { status: filter } : {}) : "skip");
+  const [filter, setFilter] = useState<AccountStatus | "">("pending");
+  const all = useQuery(api.admin.users, me?.role === "admin" ? {} : "skip");
   const setStatus = useMutation(api.admin.setStatus);
   const setLimits = useMutation(api.admin.setLimits);
   const setFunctionsEnabled = useMutation(api.admin.setFunctionsEnabled);
-  if (me === undefined) return <main>Chargement…</main>;
+  if (me === undefined) return <Loading />;
   if (me?.role !== "admin") return <main>Accès réservé aux administrateurs.</main>;
+  // Filtrage côté client volontaire : on charge tous les comptes une fois pour afficher les compteurs par état.
+  const count = (s: AccountStatus) => all?.filter((u) => u.status === s).length ?? 0;
+  const users = all?.filter((u) => !filter || u.status === filter).sort((a, b) => b.createdAt - a.createdAt);
   return (
     <main>
       <Nav />
       <h1>Comptes</h1>
-      <select value={filter} onChange={(e) => setFilter(e.target.value as Status | "")}>
-        <option value="pending">En attente</option>
-        <option value="active">Actifs</option>
-        <option value="suspended">Suspendus</option>
-        <option value="refused">Refusés</option>
-        <option value="">Tous</option>
+      <select value={filter} onChange={(e) => setFilter(e.target.value as AccountStatus | "")} aria-label="Filtrer par état">
+        {FILTERS.map((s) => <option key={s} value={s}>{ACCOUNT_STATUS[s].label} ({count(s)})</option>)}
+        <option value="">tous ({all?.length ?? 0})</option>
       </select>
-      <table>
-        <thead><tr><th>E-mail</th><th>État</th><th>Limites (rpm / jour / ws / abonnements)</th><th>Actions</th></tr></thead>
-        <tbody>
-          {users?.map((u) => (
-            <tr key={u.id}>
-              <td>{u.email}{u.role === "admin" && " (admin)"}</td>
-              <td>{u.status}</td>
-              <td>
-                <LimitsEditor
-                  value={u.limits}
-                  onSave={(l) => void setLimits({ userId: u.id, limits: l })}
-                />
-              </td>
-              <td style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
-                <label>
-                  <input type="checkbox" checked={u.functionsEnabled}
-                    onChange={(e) => void setFunctionsEnabled({ userId: u.id, enabled: e.target.checked })} />
-                  Fonctions hébergées
-                </label>
-                {u.status !== "active" && <button onClick={() => void setStatus({ userId: u.id, status: "active" })}>Approuver</button>}
-                {u.status === "pending" && <button onClick={() => void setStatus({ userId: u.id, status: "refused" })}>Refuser</button>}
-                {u.status === "active" && <button onClick={() => void setStatus({ userId: u.id, status: "suspended" })}>Suspendre</button>}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
+      {users?.length === 0 ? <p className="muted">Aucun compte dans cette catégorie.</p> : (
+        <table>
+          <thead><tr><th>Compte</th><th>État</th><th>Limites (rpm / jour / ws / abonnements)</th><th>Actions</th></tr></thead>
+          <tbody>
+            {users?.map((u) => (
+              <tr key={u.id}>
+                <td>{u.email}{u.role === "admin" && " (admin)"}<br /><span className="muted">inscrit le {fmtDate(u.createdAt)}</span></td>
+                <td className="nowrap"><StatusText status={u.status} /></td>
+                <td><LimitsEditor value={u.limits} onSave={(l) => setLimits({ userId: u.id, limits: l })} /></td>
+                <td><span className="row">
+                  <label>
+                    <input type="checkbox" checked={u.functionsEnabled}
+                      onChange={(e) => void setFunctionsEnabled({ userId: u.id, enabled: e.target.checked })} />
+                    {" "}Fonctions hébergées
+                  </label>
+                  {ACCOUNT_STATUS[u.status].actions.filter((a) => !(a.notForAdmin && u.role === "admin")).map((a) => (
+                    <button key={a.to} onClick={() => void setStatus({ userId: u.id, status: a.to })}>{a.label}</button>
+                  ))}
+                </span></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
     </main>
   );
 }
 
-type Limits = { rpm: number; daily: number; ws: number; subs: number };
-
-function LimitsEditor({ value, onSave }: { value: Limits; onSave: (l: Limits) => void }) {
+function LimitsEditor({ value, onSave }: { value: Limits; onSave: (l: Limits) => Promise<unknown> }) {
   const [l, setL] = useState(value);
+  const [saved, setSaved] = useState(false);
+  const dirty = (Object.keys(l) as (keyof Limits)[]).some((k) => l[k] !== value[k]);
   const field = (k: keyof Limits) => (
-    <input type="number" min={0} value={l[k]} style={{ width: 90 }}
-      onChange={(e) => setL({ ...l, [k]: Number(e.target.value) })} aria-label={k} />
+    <input type="number" min={0} value={l[k]} style={{ width: 84 }} aria-label={k}
+      onChange={(e) => { setSaved(false); setL({ ...l, [k]: Number(e.target.value) }); }} />
   );
   return (
-    <span style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+    <span className="row nowrap">
       {field("rpm")}{field("daily")}{field("ws")}{field("subs")}
-      <button onClick={() => onSave(l)}>Enregistrer</button>
+      <button disabled={!dirty} onClick={() => void onSave(l).then(() => setSaved(true))}>Enregistrer</button>
+      {saved && !dirty && <span className="good">✓</span>}
     </span>
   );
 }

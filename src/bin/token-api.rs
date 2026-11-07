@@ -59,14 +59,16 @@ fn main() -> Result<()> {
                 (1..=64).contains(&threads) && max_lag >= 0,
                 "invalid threads or signal lag"
             );
-            let mut publisher = Stream::default();
-            publisher.initialize(&thp2)?;
-            let stream = Arc::new(Mutex::new(publisher));
+            // Register before the publisher's initial scan so a SIGTERM during
+            // startup triggers a clean shutdown instead of the default kill.
             let term = Arc::new(AtomicBool::new(false));
             let stop = Arc::new(AtomicBool::new(false));
             let draining = Arc::new(AtomicBool::new(false));
             signal_hook::flag::register(signal_hook::consts::SIGTERM, term.clone())?;
             signal_hook::flag::register(signal_hook::consts::SIGINT, term.clone())?;
+            let mut publisher = Stream::default();
+            publisher.initialize(&thp2)?;
+            let stream = Arc::new(Mutex::new(publisher));
             let cfg = HttpConfig {
                 thp2_path: thp2.clone(),
                 stream: stream.clone(),

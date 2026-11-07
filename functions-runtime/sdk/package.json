@@ -19,6 +19,8 @@
     "dist/sdk.d.ts",
     "dist/contracts.js",
     "dist/contracts.d.ts",
+    "dist/errors.js",
+    "dist/errors.d.ts",
     "dist/client.js",
     "dist/client.d.ts",
     "dist/stream.js",
@@ -33,6 +35,7 @@
     "./client": "./dist/client.js",
     "./stream": "./dist/stream.js",
     "./contracts": "./dist/contracts.js",
+    "./errors": "./dist/errors.js",
     "./build": "./dist/build.js"
   },
   "bin": {
@@ -46,10 +49,10 @@
     "prepack": "npm run build"
   },
   "dependencies": {
+    "effect": "^4.1.2",
     "esbuild": "0.28.2",
     "phoenix": "1.7.24",
-    "typescript": "5.9.2",
-    "zod": "4.6.7"
+    "typescript": "5.9.2"
   },
   "devDependencies": {
     "@types/node": "24.10.0",

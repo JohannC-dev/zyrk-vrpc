@@ -67,6 +67,28 @@ defmodule Gateway.Thp2ContractTest do
     assert Plug.Conn.get_resp_header(conn, "cache-control") == ["no-store"]
   end
 
+  test "a query work limit reaches the client as 429, not 502" do
+    body = %{"error" => "query_work_limit", "detail" => %{"hint" => "narrow the window"}}
+
+    Application.put_env(:gateway, :rust_req_options,
+      plug: fn conn ->
+        conn
+        |> Plug.Conn.put_resp_header("content-type", "application/json")
+        |> Plug.Conn.put_resp_header("x-contract-version", "2")
+        |> Plug.Conn.resp(429, Jason.encode!(body))
+      end
+    )
+
+    conn =
+      Plug.Test.conn(:get, "/")
+      |> Plug.Conn.put_private(:phoenix_format, "json")
+      |> GatewayWeb.HistoryController.volume_search(%{"since" => "0", "until" => "3600"})
+
+    assert conn.status == 429
+    assert Jason.decode!(conn.resp_body) == body
+    assert Plug.Conn.get_resp_header(conn, "retry-after") == ["5"]
+  end
+
   test "an exhausted publication buffer resynchronizes without replay" do
     upstream("2", %{gap: true, headSeq: 50, items: []})
 

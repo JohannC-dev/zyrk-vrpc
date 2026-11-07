@@ -35,14 +35,15 @@ defmodule GatewayWeb.HistoryController do
         {:ok, status, body} when status in [200, 400, 404, 409, 410] ->
           conn |> put_status(status) |> json(body)
 
-        {:ok, 503, body} ->
+        # 429 is Rust's query_work_limit: the client must narrow the window, not see a 502.
+        {:ok, status, body} when status in [429, 503] ->
           retry = get_in(body, ["detail", "retryAfterSeconds"])
           retry = if is_integer(retry) and retry > 0, do: retry, else: 5
 
           conn
           |> put_resp_header("retry-after", Integer.to_string(retry))
           |> put_resp_header("cache-control", "no-store")
-          |> put_status(503)
+          |> put_status(status)
           |> json(body)
 
         {:ok, _, _} ->

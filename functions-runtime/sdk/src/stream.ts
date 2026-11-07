@@ -1,38 +1,47 @@
 import { Socket } from "phoenix";
-import { z } from "zod";
-import { json } from "./contracts.js";
+import { Cause, Effect, Queue, Result, Stream } from "effect";
+import {
+  type Decodable,
+  ExecutionEvent,
+  Gap,
+  decodeWith,
+} from "./contracts.js";
+import { DecodeError, NetworkError } from "./errors.js";
 
-export const executionEvent = z.object({
-  seq: z.number().int().nonnegative(),
-  executionId: z.string(),
-  workflow: z.string(),
-  program: z.string(),
-  function: z.string(),
-  version: z.string(),
-  attempt: z.number(),
-  createdAt: z.number(),
-  kind: z.enum([
-    "queued",
-    "running",
-    "succeeded",
-    "failed",
-    "cancelled",
-    "expired",
-    "acknowledged",
-    "emitted",
-    "continued",
-  ]),
-  data: json,
-});
-export type ExecutionEvent = z.infer<typeof executionEvent>;
-export function subscribeFunctions(options: {
-  url: string;
-  apiKey: string;
-  afterSeq?: number;
-  onEvent: (event: ExecutionEvent) => void;
-  onGap?: (gap: { resumeAfter: number; headSeq: number }) => void;
-  onError?: (error: unknown) => void;
-}) {
+// Defined in contracts; re-exported so `@johannc-dev/zyrk/stream` is unchanged.
+export { ExecutionEvent, Gap } from "./contracts.js";
+
+export type FunctionsMessage =
+  | { readonly _tag: "Execution"; readonly event: ExecutionEvent }
+  | { readonly _tag: "Gap"; readonly gap: Gap };
+
+export type StreamError = DecodeError | NetworkError;
+
+export interface StreamOptions {
+  readonly url: string;
+  readonly apiKey: string;
+  /** Resume after this sequence number. */
+  readonly afterSeq?: number;
+}
+
+interface Handlers {
+  message(message: FunctionsMessage): void;
+  /** Fatal: the subscription cannot continue. */
+  fail(error: StreamError): void;
+  /** Transient socket error; phoenix reconnects and rejoins from the cursor. */
+  transient(error: unknown): void;
+}
+
+const decoder = <S extends Decodable>(schema: S, what: string) =>
+  decodeWith(
+    schema,
+    undefined,
+    (message) => new DecodeError({ what, message }),
+  );
+const decodeEvent = decoder(ExecutionEvent, "execution event");
+const decodeGap = decoder(Gap, "stream gap");
+
+function connect(options: StreamOptions, handlers: Handlers) {
   let cursor = options.afterSeq;
   const endpoint = new URL("/v1/stream", options.url);
   endpoint.protocol =
@@ -47,22 +56,31 @@ export function subscribeFunctions(options: {
     cursor === undefined ? {} : { after_seq: cursor },
   );
   channel.on("execution", (raw: unknown) => {
-    const event = executionEvent.parse(raw);
+    const result = decodeEvent(raw);
+    if (Result.isFailure(result)) return handlers.fail(result.failure);
+    const event = result.success;
     if (cursor !== undefined && event.seq <= cursor) return;
-    options.onEvent(event);
     cursor = event.seq;
+    handlers.message({ _tag: "Execution", event });
   });
   channel.on("gap", (raw: unknown) => {
-    const gap = z
-      .object({ resumeAfter: z.number(), headSeq: z.number() })
-      .parse(raw);
-    options.onGap?.(gap);
-    cursor = gap.resumeAfter;
+    const result = decodeGap(raw);
+    if (Result.isFailure(result)) return handlers.fail(result.failure);
+    cursor = result.success.resumeAfter;
+    handlers.message({ _tag: "Gap", gap: result.success });
   });
-  socket.onError((error) => options.onError?.(error));
-  channel.onError((error) => options.onError?.(error));
+  socket.onError((error) => handlers.transient(error));
+  channel.onError((error) => handlers.transient(error));
   socket.connect();
-  channel.join().receive("error", (error) => options.onError?.(error));
+  channel.join().receive("error", (reason: unknown) =>
+    handlers.fail(
+      new NetworkError({
+        url: endpoint.toString(),
+        message: `Stream join refused: ${JSON.stringify(reason)}`,
+        cause: reason,
+      }),
+    ),
+  );
   return {
     close() {
       channel.leave();
@@ -72,4 +90,44 @@ export function subscribeFunctions(options: {
       return cursor;
     },
   };
+}
+
+/**
+ * Live execution events of the account. Gaps are emitted as values; the
+ * stream fails on undecodable payloads or when the server refuses the join.
+ * The socket is closed when the stream is interrupted or ends.
+ */
+export const executionEvents = (
+  options: StreamOptions,
+): Stream.Stream<FunctionsMessage, StreamError> =>
+  Stream.callback<FunctionsMessage, StreamError>((queue) =>
+    Effect.acquireRelease(
+      Effect.sync(() =>
+        connect(options, {
+          message: (message) => void Queue.offerUnsafe(queue, message),
+          fail: (error) => void Queue.failCauseUnsafe(queue, Cause.fail(error)),
+          transient: () => {},
+        }),
+      ),
+      (connection) => Effect.sync(() => connection.close()),
+    ),
+  );
+
+/** Callback API kept for existing users; errors are tagged `StreamError`s or raw socket errors. */
+export function subscribeFunctions(options: {
+  url: string;
+  apiKey: string;
+  afterSeq?: number;
+  onEvent: (event: ExecutionEvent) => void;
+  onGap?: (gap: Gap) => void;
+  onError?: (error: unknown) => void;
+}) {
+  return connect(options, {
+    message: (message) =>
+      message._tag === "Execution"
+        ? options.onEvent(message.event)
+        : options.onGap?.(message.gap),
+    fail: (error) => options.onError?.(error),
+    transient: (error) => options.onError?.(error),
+  });
 }
