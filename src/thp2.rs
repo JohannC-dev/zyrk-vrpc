@@ -23,6 +23,18 @@ CREATE TABLE blocks(hour INTEGER NOT NULL, id INTEGER NOT NULL, offset INTEGER N
 CREATE TABLE keys(addr BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE token_days(mint INTEGER NOT NULL, day INTEGER NOT NULL, blocks BLOB NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day)) WITHOUT ROWID;
 CREATE TABLE wallet_days(wallet INTEGER NOT NULL, day INTEGER NOT NULL, postings BLOB NOT NULL, PRIMARY KEY(wallet,day)) WITHOUT ROWID;";
+/// A requested position past the rows of the block (`Store::block_rows`).
+#[derive(Debug)]
+pub struct RowOutOfBlock {
+    pub position: u32,
+    pub rows: u32,
+}
+impl std::fmt::Display for RowOutOfBlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "row {} out of block ({} rows)", self.position, self.rows)
+    }
+}
+impl std::error::Error for RowOutOfBlock {}
 pub struct Store {
     dir: PathBuf,
     pub db: Connection,
@@ -124,51 +136,57 @@ impl Store {
             )
             .optional()?)
     }
+    /// Compressed frame of a block, decompressed: (rows, row_start, raw, compressed length).
+    fn frame(&mut self, hour: i64, id: u32) -> Result<(u32, u32, Vec<u8>, u64)> {
+        let (offset, length, rows, row_start): (u64, u64, u32, u32) = self.db.query_row(
+            "SELECT offset,length,rows,row_start FROM blocks WHERE hour=?1 AND id=?2",
+            params![hour, id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        ensure!(length <= FRAME_LIMIT, "block length");
+        if !self.files.contains_key(&hour) {
+            self.files.clear();
+            let h = self
+                .dir
+                .join("hours")
+                .join(self.hours.get(&hour).context("hour")?);
+            self.files.insert(
+                hour,
+                (
+                    File::open(h.join("blocks.t2"))?,
+                    match self.widths[&hour] {
+                        0 => None,
+                        _ => Some(File::open(h.join("sigs.bin"))?),
+                    },
+                ),
+            );
+        }
+        let mut c = vec![0; length as usize];
+        self.files[&hour].0.read_exact_at(&mut c, offset)?;
+        let mut d = zstd::stream::read::Decoder::new(c.as_slice())?;
+        d.window_log_max(27)?;
+        let mut raw = Vec::new();
+        (&mut d).take(FRAME_LIMIT + 1).read_to_end(&mut raw)?;
+        ensure!(raw.len() as u64 <= FRAME_LIMIT, "block decode limit");
+        Ok((rows, row_start, raw, length))
+    }
+    fn external(addrs: &File) -> impl Fn(u32) -> Result<String> + '_ {
+        move |id| {
+            let mut k = [0u8; 32];
+            addrs.read_exact_at(&mut k, id as u64 * 32)?;
+            Ok(bs58::encode(k).into_string())
+        }
+    }
     /// Expanded rows of one block (row_start of the block returned too).
     pub fn block(&mut self, hour: i64, id: u32) -> Result<(u32, &[Value])> {
         if self.cache.as_ref().map(|c| c.0) != Some((hour, id)) {
-            let (offset, length, rows, row_start): (u64, u64, u32, u32) = self.db.query_row(
-                "SELECT offset,length,rows,row_start FROM blocks WHERE hour=?1 AND id=?2",
-                params![hour, id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
-            ensure!(length <= FRAME_LIMIT, "block length");
-            if !self.files.contains_key(&hour) {
-                self.files.clear();
-                let h = self
-                    .dir
-                    .join("hours")
-                    .join(self.hours.get(&hour).context("hour")?);
-                self.files.insert(
-                    hour,
-                    (
-                        File::open(h.join("blocks.t2"))?,
-                        match self.widths[&hour] {
-                            0 => None,
-                            _ => Some(File::open(h.join("sigs.bin"))?),
-                        },
-                    ),
-                );
-            }
-            let (data, sigs) = &self.files[&hour];
-            let mut c = vec![0; length as usize];
-            data.read_exact_at(&mut c, offset)?;
+            let (rows, row_start, raw, length) = self.frame(hour, id)?;
             let w = self.widths[&hour];
             let mut s = vec![0; rows as usize * w];
-            if let Some(sigs) = sigs {
+            if let Some(sigs) = &self.files[&hour].1 {
                 sigs.read_exact_at(&mut s, row_start as u64 * w as u64)?;
             }
-            let mut d = zstd::stream::read::Decoder::new(c.as_slice())?;
-            d.window_log_max(27)?;
-            let mut raw = Vec::new();
-            (&mut d).take(FRAME_LIMIT + 1).read_to_end(&mut raw)?;
-            ensure!(raw.len() as u64 <= FRAME_LIMIT, "block decode limit");
-            let addrs = &self.addrs;
-            let decoded = packed2::decode_with(&raw, &|id| {
-                let mut k = [0u8; 32];
-                addrs.read_exact_at(&mut k, id as u64 * 32)?;
-                Ok(bs58::encode(k).into_string())
-            })?;
+            let decoded = packed2::decode_with(&raw, &Self::external(&self.addrs))?;
             ensure!(decoded.len() == rows as usize, "block rows");
             let v = decoded
                 .into_iter()
@@ -181,6 +199,47 @@ impl Store {
         }
         let c = self.cache.as_ref().unwrap();
         Ok((c.1, &c.2))
+    }
+    /// Expanded rows `positions` of one block, in that order (duplicates allowed),
+    /// equal to `block(hour, id)?.1[p]`: one decompression, and values,
+    /// dictionary words, signatures and expansion only for these rows. Served
+    /// from the `block` cache when it holds this block; never fills it.
+    pub fn block_rows(&mut self, hour: i64, id: u32, positions: &[u32]) -> Result<Vec<Value>> {
+        if let Some(c) = self.cache.as_ref().filter(|c| c.0 == (hour, id)) {
+            return positions
+                .iter()
+                .map(|&p| {
+                    c.2.get(p as usize).cloned().ok_or_else(|| {
+                        RowOutOfBlock {
+                            position: p,
+                            rows: c.2.len() as u32,
+                        }
+                        .into()
+                    })
+                })
+                .collect();
+        }
+        let (rows, row_start, raw, length) = self.frame(hour, id)?;
+        if let Some(&p) = positions.iter().find(|p| **p >= rows) {
+            return Err(RowOutOfBlock { position: p, rows }.into());
+        }
+        ensure!(packed2::row_count(&raw)? == rows as usize, "block rows");
+        let decoded = packed2::decode_rows(&raw, positions, &Self::external(&self.addrs))?;
+        let w = self.widths[&hour];
+        let mut s = vec![0; w];
+        let v = decoded
+            .into_iter()
+            .zip(positions)
+            .map(|(r, &p)| {
+                if let Some(sigs) = &self.files[&hour].1 {
+                    sigs.read_exact_at(&mut s, (row_start as u64 + p as u64) * w as u64)?;
+                }
+                expand_stored(r, &s)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.blocks_read += 1;
+        self.compressed_read += length + (positions.len() * w) as u64;
+        Ok(v)
     }
     pub fn days(
         &self,

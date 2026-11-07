@@ -209,6 +209,7 @@ fn measure_wallet_trades(thp2: &Path, binary: &Path, window: &query::Params) -> 
     fs::remove_file(&copy)?;
     let bot = address("bot", 0);
     let mut pages = serde_json::Map::new();
+    pages.insert("per_block".into(), measure_blocks(thp2, &bot)?);
     for limit in [200, 1000] {
         let mut p = window.clone();
         p.insert("limit".into(), limit.to_string());
@@ -274,4 +275,63 @@ fn measure_wallet_trades(thp2: &Path, binary: &Path, window: &query::Params) -> 
         json!({"rows":rows,"bot_trades":bot_trades,"index_bytes_with_table":with_table,"index_bytes_without_table":without,
         "table_bytes":with_table-without,"table_bytes_per_trade":(with_table-without) as f64/rows as f64,"hour_wallets_bytes":with_table-without_wallets,"hour_wallets_bytes_per_trade":(with_table-without_wallets) as f64/rows as f64,"pages":pages}),
     )
+}
+
+/// ms per block of the bot: full `block()` versus `block_rows()` on the bot rows
+/// of that block, best of 5; also checks both give the same rows.
+fn measure_blocks(thp2: &Path, bot: &str) -> Result<Value> {
+    use std::{collections::BTreeMap, time::Instant};
+    let store = Store::snapshot(thp2)?;
+    let mut groups: BTreeMap<(i64, u32), Vec<u32>> = BTreeMap::new();
+    {
+        let mut st = store.db.prepare(
+            "SELECT hour,blk,pos FROM wallet_trades WHERE wallet=(SELECT id FROM keys WHERE addr=?1)",
+        )?;
+        let mut q = st.query([token_history::history::address_key(bot)])?;
+        while let Some(r) = q.next()? {
+            groups
+                .entry((r.get(0)?, r.get(1)?))
+                .or_default()
+                .push(r.get(2)?);
+        }
+    }
+    drop(store);
+    let (mut full_ms, mut rows_ms, mut one_ms) = (f64::MAX, f64::MAX, f64::MAX);
+    for _ in 0..5 {
+        let mut s = Store::snapshot(thp2)?;
+        let t = Instant::now();
+        for (hour, blk) in groups.keys() {
+            std::hint::black_box(s.block(*hour, *blk)?);
+        }
+        full_ms = full_ms.min(t.elapsed().as_secs_f64() * 1000.0);
+        let mut s = Store::snapshot(thp2)?;
+        let t = Instant::now();
+        for ((hour, blk), positions) in &groups {
+            std::hint::black_box(s.block_rows(*hour, *blk, positions)?);
+        }
+        rows_ms = rows_ms.min(t.elapsed().as_secs_f64() * 1000.0);
+        let mut s = Store::snapshot(thp2)?;
+        let t = Instant::now();
+        for ((hour, blk), positions) in &groups {
+            std::hint::black_box(s.block_rows(*hour, *blk, &positions[..1])?);
+        }
+        one_ms = one_ms.min(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let mut s = Store::snapshot(thp2)?;
+    let mut checked = 0;
+    for ((hour, blk), positions) in &groups {
+        let part = s.block_rows(*hour, *blk, positions)?;
+        let full = s.block(*hour, *blk)?.1;
+        ensure!(
+            part.iter()
+                .zip(positions)
+                .all(|(r, p)| *r == full[*p as usize]),
+            "block_rows differs from block"
+        );
+        checked += part.len();
+    }
+    let n = groups.len() as f64;
+    Ok(json!({"blocks":groups.len(),"rows_checked":checked,
+        "ms_per_block_full":full_ms/n,"ms_per_block_bot_rows":rows_ms/n,"ms_per_block_one_row":one_ms/n,
+        "bot_rows_per_block":checked as f64/n}))
 }

@@ -7,7 +7,7 @@ use super::{
     query::{HOUR, SkipKey, check_work, operation, provider_line, wallet_skip},
 };
 use crate::{
-    thp2::Store,
+    thp2::{RowOutOfBlock, Store},
     wallet_trades::{self, BUY, SKIPPED},
 };
 use anyhow::{Context, Result, bail};
@@ -70,7 +70,7 @@ impl<'a> Index<'a> {
             Some(a) if a.0 == hour => (a.1 as i64, a.2 as i64),
             _ => (i64::MIN, -1),
         };
-        let mut found: Vec<(u64, u64, u32, usize)> = Vec::new();
+        let mut found: Vec<(u64, u64, u32, u32)> = Vec::new();
         {
             let mut st = s.db.prepare_cached(
                 "SELECT line,op,ts,side,blk,pos FROM wallet_trades
@@ -99,7 +99,7 @@ impl<'a> Index<'a> {
                     row.get::<_, i64>(0)? as u64,
                     row.get::<_, i64>(1)? as u64,
                     row.get(4)?,
-                    row.get::<_, u32>(5)? as usize,
+                    row.get::<_, u32>(5)?,
                 ));
             }
         }
@@ -109,31 +109,36 @@ impl<'a> Index<'a> {
             let (line, op, ..) = found.pop().context("empty page request")?;
             out.insert((hour, line, op), Value::Null);
         }
-        // Decode each block once, in block order.
-        found.sort_by_key(|f| f.2);
+        // Decode each block once, in block order, and only the page rows of it.
+        found.sort_by_key(|f| (f.2, f.3));
         let mut ops = Vec::new();
-        for (line, op, blk, pos) in found {
+        for group in found.chunk_by(|a, b| a.2 == b.2) {
             check_work(start, s.blocks_read + frames_read)?;
-            let row = s
-                .block(hour, blk)?
-                .1
-                .get(pos)
-                .context("wallet_trades row out of block")?;
-            if provider_line(row) != Some(line) {
-                bail!("wallet_trades out of sync with blocks");
+            let positions: Vec<u32> = group.iter().map(|f| f.3).collect();
+            let rows = s.block_rows(hour, group[0].2, &positions).map_err(|e| {
+                if e.is::<RowOutOfBlock>() {
+                    e.context("wallet_trades row out of block")
+                } else {
+                    e
+                }
+            })?;
+            for (&(line, op, ..), row) in group.iter().zip(&rows) {
+                if provider_line(row) != Some(line) {
+                    bail!("wallet_trades out of sync with blocks");
+                }
+                ops.clear();
+                ops::row_ops(row, &mut ops);
+                let o = ops
+                    .iter()
+                    .find(|o| o.op_index as u64 == op && o.trader.as_deref() == Some(self.key))
+                    .context("wallet_trades out of sync with blocks")?;
+                let source = if row.get("_liveLine").is_some() {
+                    "live"
+                } else {
+                    "catchup"
+                };
+                out.insert((hour, line, op), operation(o, hour, line, source));
             }
-            ops.clear();
-            ops::row_ops(row, &mut ops);
-            let o = ops
-                .iter()
-                .find(|o| o.op_index as u64 == op && o.trader.as_deref() == Some(self.key))
-                .context("wallet_trades out of sync with blocks")?;
-            let source = if row.get("_liveLine").is_some() {
-                "live"
-            } else {
-                "catchup"
-            };
-            out.insert((hour, line, op), operation(o, hour, line, source));
         }
         Ok(())
     }
