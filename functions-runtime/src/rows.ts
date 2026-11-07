@@ -1,5 +1,11 @@
-import { Effect, Schema } from "effect";
-import { Json, Subscription, Job } from "@johannc-dev/zyrk/contracts";
+import { Effect, Result, Schema } from "effect";
+import {
+  type Decodable,
+  Json,
+  Subscription,
+  Job,
+  decodeWith,
+} from "@johannc-dev/zyrk/contracts";
 import { Manifest } from "./protocol.js";
 
 /** A persisted row does not match the shape this runtime writes. */
@@ -43,20 +49,14 @@ const Usage = Schema.Struct({
 });
 export type WorkflowUsage = typeof Usage.Type;
 
-type Decodable = Schema.Top & { readonly DecodingServices: never };
 /** Decodes a value read from SQLite; mismatches throw {@link StoreError}. */
 function check<S extends Decodable>(schema: S, what: string) {
-  const decode = Schema.decodeUnknownSync(schema);
-  return (value: unknown): S["Type"] => {
-    try {
-      return decode(value);
-    } catch (error) {
-      throw new StoreError({
-        what,
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
+  const parse = decodeWith(
+    schema,
+    undefined,
+    (message) => new StoreError({ what, message }),
+  );
+  return (value: unknown): S["Type"] => Result.getOrThrow(parse(value));
 }
 export function parseJson(text: string, what: string): unknown {
   try {

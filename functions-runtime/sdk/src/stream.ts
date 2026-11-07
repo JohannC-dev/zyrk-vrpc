@@ -1,6 +1,11 @@
 import { Socket } from "phoenix";
-import { Cause, Effect, Queue, Result, Schema, Stream } from "effect";
-import { ExecutionEvent, Gap } from "./contracts.js";
+import { Cause, Effect, Queue, Result, Stream } from "effect";
+import {
+  type Decodable,
+  ExecutionEvent,
+  Gap,
+  decodeWith,
+} from "./contracts.js";
 import { DecodeError, NetworkError } from "./errors.js";
 
 // Defined in contracts; re-exported so `@johannc-dev/zyrk/stream` is unchanged.
@@ -27,14 +32,12 @@ interface Handlers {
   transient(error: unknown): void;
 }
 
-const decoder =
-  <S extends Schema.Codec<any, unknown>>(schema: S, what: string) =>
-  (raw: unknown): Result.Result<S["Type"], DecodeError> =>
-    Schema.decodeUnknownResult(schema)(raw).pipe(
-      Result.mapError(
-        (error) => new DecodeError({ what, message: error.message }),
-      ),
-    );
+const decoder = <S extends Decodable>(schema: S, what: string) =>
+  decodeWith(
+    schema,
+    undefined,
+    (message) => new DecodeError({ what, message }),
+  );
 const decodeEvent = decoder(ExecutionEvent, "execution event");
 const decodeGap = decoder(Gap, "stream gap");
 

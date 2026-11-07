@@ -1,5 +1,8 @@
-import { Effect, Schema } from "effect";
+import { Effect, Result, Schema } from "effect";
 import {
+  type Decodable,
+  NonNegativeInt,
+  decodeWith,
   Name,
   Subscription,
   DataQuery,
@@ -17,41 +20,32 @@ export class InvalidRequest extends Schema.TaggedError<InvalidRequest>()(
   { what: Schema.String, message: Schema.String },
 ) {}
 
-type Decodable = Schema.Top & { readonly DecodingServices: never };
+const strictDecoder = <S extends Decodable>(schema: S, what: string) =>
+  decodeWith(
+    schema,
+    { onExcessProperty: "error", errors: "all" },
+    (message) => new InvalidRequest({ what, message }),
+  );
 
 /**
  * Synchronous strict decoder: unknown keys are rejected at every level, as the
  * zod `.strict()` contracts did. Throws {@link InvalidRequest}.
  */
-export const decodeInput =
-  <S extends Decodable>(schema: S, what: string) =>
-  (input: unknown): S["Type"] => {
-    try {
-      return Schema.decodeUnknownSync(schema)(input, {
-        onExcessProperty: "error",
-        errors: "all",
-      });
-    } catch (error) {
-      throw new InvalidRequest({
-        what,
-        message: error instanceof Error ? error.message : String(error),
-      });
-    }
-  };
+export const decodeInput = <S extends Decodable>(schema: S, what: string) => {
+  const parse = strictDecoder(schema, what);
+  return (input: unknown): S["Type"] => Result.getOrThrow(parse(input));
+};
 /** Effect variant of {@link decodeInput}. */
-export const decodeInputEffect =
-  <S extends Decodable>(schema: S, what: string) =>
-  (input: unknown): Effect.Effect<S["Type"], InvalidRequest> =>
-    Effect.try({
-      try: () => decodeInput(schema, what)(input),
-      catch: (error) => error as InvalidRequest,
-    });
+export const decodeInputEffect = <S extends Decodable>(
+  schema: S,
+  what: string,
+) => {
+  const parse = strictDecoder(schema, what);
+  return (input: unknown): Effect.Effect<S["Type"], InvalidRequest> =>
+    Effect.suspend(() => Effect.fromResult(parse(input)));
+};
 
 const Int = Schema.Number.check(Schema.isInt());
-const NonNegativeInt = Schema.Number.check(
-  Schema.isInt(),
-  Schema.isGreaterThanOrEqualTo(0),
-);
 
 export const WorkerInput = Schema.Struct({
   code: Schema.String.check(Schema.isMaxLength(MAX_BUNDLE_BYTES)),

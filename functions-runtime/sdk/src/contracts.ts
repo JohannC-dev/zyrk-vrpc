@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect";
+import { Effect, Result, Schema, type SchemaAST } from "effect";
 import { DecodeError, Failure } from "./errors.js";
 
 export { Failure } from "./errors.js";
@@ -191,6 +191,29 @@ export const Job = Schema.Union([
 ]);
 export type Job = typeof Job.Type;
 
+/** A schema that decodes without Effect services, so decoding is synchronous. */
+export type Decodable = Schema.Top & { readonly DecodingServices: never };
+
+export const NonNegativeInt = Schema.Number.check(
+  Schema.isInt(),
+  Schema.isGreaterThanOrEqualTo(0),
+);
+
+/**
+ * The one decode path: decodes `unknown` input with `options` and maps the
+ * schema error's message through `onError`. Every other decoder (Effect,
+ * throwing, stream) is derived from this.
+ */
+export const decodeWith = <S extends Decodable, E>(
+  schema: S,
+  options: SchemaAST.ParseOptions | undefined,
+  onError: (message: string) => E,
+) => {
+  const parse = Schema.decodeUnknownResult(schema);
+  return (input: unknown): Result.Result<S["Type"], E> =>
+    Result.mapError(parse(input, options), (error) => onError(error.message));
+};
+
 /** A stream event kind: every job status transition, plus guest `ctx.emit`. */
 export const ExecutionEventKind = Schema.Literals([
   ...JobStatus.literals,
@@ -199,7 +222,7 @@ export const ExecutionEventKind = Schema.Literals([
 export type ExecutionEventKind = typeof ExecutionEventKind.Type;
 
 export const ExecutionEvent = Schema.Struct({
-  seq: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
+  seq: NonNegativeInt,
   executionId: Schema.String,
   workflow: Schema.String,
   program: Schema.String,
@@ -219,31 +242,13 @@ export const Gap = Schema.Struct({
 });
 export type Gap = typeof Gap.Type;
 
-/** Decode untrusted input; unknown keys are rejected (equivalent of zod `.strict()`). */
-export const decodeStrict =
-  <S extends Schema.Top & { readonly DecodingServices: never }>(
-    schema: S,
-    what: string,
-  ) =>
-  (input: unknown): Effect.Effect<S["Type"], DecodeError> =>
-    Schema.decodeUnknownEffect(schema)(input, {
-      onExcessProperty: "error",
-      errors: "all",
-    }).pipe(
-      Effect.mapError(
-        (error) => new DecodeError({ what, message: error.message }),
-      ),
-    );
-
 /** Decode trusted-ish data (server responses, storage); unknown keys are stripped. */
-export const decode =
-  <S extends Schema.Top & { readonly DecodingServices: never }>(
-    schema: S,
-    what: string,
-  ) =>
-  (input: unknown): Effect.Effect<S["Type"], DecodeError> =>
-    Schema.decodeUnknownEffect(schema)(input, { errors: "all" }).pipe(
-      Effect.mapError(
-        (error) => new DecodeError({ what, message: error.message }),
-      ),
-    );
+export const decode = <S extends Decodable>(schema: S, what: string) => {
+  const parse = decodeWith(
+    schema,
+    { errors: "all" },
+    (message) => new DecodeError({ what, message }),
+  );
+  return (input: unknown): Effect.Effect<S["Type"], DecodeError> =>
+    Effect.suspend(() => Effect.fromResult(parse(input)));
+};

@@ -1,11 +1,13 @@
 import { Context, Effect, Layer, Option, Schema } from "effect";
-import { DataQuery, Json } from "@johannc-dev/zyrk/contracts";
+import {
+  DataQuery,
+  type Decodable,
+  Json,
+  NonNegativeInt,
+  decodeWith,
+} from "@johannc-dev/zyrk/contracts";
 import { ExecutionFailure, fault, limits } from "./protocol.js";
 
-const NonNegativeInt = Schema.Number.check(
-  Schema.isInt(),
-  Schema.isGreaterThanOrEqualTo(0),
-);
 const PositiveInt = Schema.Number.check(
   Schema.isInt(),
   Schema.isGreaterThan(0),
@@ -132,20 +134,14 @@ export class UpstreamService extends Context.Service<
     Layer.succeed(UpstreamService, upstream(config));
 }
 
-type Decodable = Schema.Top & { readonly DecodingServices: never };
 /** An upstream answered with a body this runtime does not understand. */
-const response =
-  <S extends Decodable>(schema: S, what: string) =>
-  (value: unknown): Effect.Effect<S["Type"], ExecutionFailure> =>
-    Schema.decodeUnknownEffect(schema)(value).pipe(
-      Effect.mapError((error) =>
-        fault(
-          "infrastructure",
-          "invalid_upstream_response",
-          `${what}: ${error.message}`,
-        ),
-      ),
-    );
+const response = <S extends Decodable>(schema: S, what: string) => {
+  const parse = decodeWith(schema, undefined, (message) =>
+    fault("infrastructure", "invalid_upstream_response", `${what}: ${message}`),
+  );
+  return (value: unknown): Effect.Effect<S["Type"], ExecutionFailure> =>
+    Effect.suspend(() => Effect.fromResult(parse(value)));
+};
 
 const send = (
   url: URL,
