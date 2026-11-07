@@ -9,7 +9,7 @@ import { Schema } from "effect";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fixture, fromPromises, perform } from "./helpers.js";
+import { drain, fixture, fromPromises, perform } from "./helpers.js";
 import { ExecutionFailure } from "../protocol.js";
 
 test("HTTP deploy, run, collect and acknowledge enforce authorization and ownership", async () => {
@@ -81,7 +81,7 @@ test("HTTP deploy, run, collect and acknowledge enforce authorization and owners
       Schema.Struct({ id: Schema.String }),
     )(await launched.json());
     await perform(engine.tick());
-    await Promise.all([...engine.active.values()].map((e) => e.done));
+    await drain(engine);
     const collected = Schema.decodeUnknownSync(
       Schema.Struct({
         status: Schema.Literal("succeeded"),

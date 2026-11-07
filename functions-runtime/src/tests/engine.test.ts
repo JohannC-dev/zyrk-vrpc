@@ -1,10 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Engine } from "../engine.js";
+import { Effect } from "effect";
 import { ExecutionFailure, fault, limits } from "../protocol.js";
 import type { MarketEvent } from "../upstream.js";
 
-import { fixture, bundle, perform, settle } from "./helpers.js";
+import { drain, fixture, bundle, perform, settle } from "./helpers.js";
 
 test("deployment, data reads, composition and persistent state work across separate calls", async () => {
   const f = fixture();
@@ -287,6 +288,102 @@ test("invalid deployments preserve the active version and migrations are atomic"
     await f.close();
   }
 });
+test("migration compares state structurally, not by key order", async () => {
+  let rewrite: ((state: Record<string, number>) => void) | undefined;
+  const f = fixture({
+    events: async () => {
+      rewrite?.({ b: 2, a: 1 });
+      return { headSeq: 0, oldestSeq: 1, items: [] };
+    },
+  });
+  try {
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle(
+          "main:async(ctx)=>{await ctx.state.set('a',1);await ctx.state.set('b',2);return null}",
+        ),
+      ),
+    );
+    await settle(
+      f.engine,
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: null },
+        "state",
+      ).id,
+    );
+    const migrating = bundle(
+      "main:async()=>null,migrate:async(ctx,args)=>args.state",
+      ",stateVersion:1,migration:'migrate'",
+    );
+    const program = f.store.program("alice", "analysis");
+    assert.ok(program);
+    const set = (state: Record<string, number>) => {
+      f.store.putProgram({ ...program, state });
+    };
+    rewrite = (state) => {
+      set(state);
+    };
+    await perform(f.engine.deploy("alice", "analysis", migrating));
+    assert.deepEqual(f.store.program("alice", "analysis")?.state, {
+      a: 1,
+      b: 2,
+    });
+  } finally {
+    await f.close();
+  }
+});
+test("migration is rejected when state changed while it was checked", async () => {
+  let rewrite = false;
+  const f = fixture({
+    events: async () => ({ headSeq: 0, oldestSeq: 1, items: [] }),
+  });
+  try {
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle("main:async(ctx)=>{await ctx.state.set('a',1);return null}"),
+      ),
+    );
+    await settle(
+      f.engine,
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: null },
+        "state",
+      ).id,
+    );
+    const program = f.store.program("alice", "analysis");
+    assert.ok(program);
+    f.engine.upstream.events = () => {
+      if (rewrite) f.store.putProgram({ ...program, state: { a: 2 } });
+      return Effect.succeed({ headSeq: 0, oldestSeq: 1, items: [] });
+    };
+    rewrite = true;
+    await assert.rejects(
+      perform(
+        f.engine.deploy(
+          "alice",
+          "analysis",
+          bundle(
+            "main:async()=>null,migrate:async(ctx,args)=>args.state",
+            ",stateVersion:1,migration:'migrate'",
+          ),
+        ),
+      ),
+      (error) =>
+        error instanceof ExecutionFailure &&
+        error.detail.code === "state_changed_during_migration",
+    );
+  } finally {
+    await f.close();
+  }
+});
 test("revocation prevents execution and forbids new deployments", async () => {
   let enabled = true;
   const f = fixture({ allowed: async () => enabled });
@@ -392,7 +489,7 @@ test("cancellation rolls back state and staged child jobs", async () => {
     );
     await perform(f.engine.tick());
     f.engine.cancel("alice", job.id);
-    await Promise.all([...f.engine.active.values()].map((e) => e.done));
+    await drain(f.engine);
     assert.equal(f.store.job("alice", job.id)?.status, "cancelled");
     assert.deepEqual(f.store.program("alice", "analysis")?.state, {});
   } finally {
@@ -452,7 +549,7 @@ test("a restarted service retries the interrupted attempt with its pinned versio
       startedAt: Date.now(),
       attempt: 1,
     });
-    const recovered = new Engine(f.store, f.engine.upstream);
+    const recovered = await perform(Engine.make(f.store, f.engine.upstream));
     const result = await settle(recovered, job.id);
     assert.equal(result.status, "succeeded");
     assert.equal(result.attempt, 2);
@@ -489,15 +586,15 @@ test("restart recovery rolls back a terminal failure if its completion cannot be
       "CREATE TRIGGER reject_completion BEFORE INSERT ON jobs WHEN NEW.id LIKE '%:completion' BEGIN SELECT RAISE(ABORT, 'completion rejected'); END",
     );
 
-    assert.throws(
-      () => new Engine(f.store, f.engine.upstream),
+    await assert.rejects(
+      () => perform(Engine.make(f.store, f.engine.upstream)),
       /completion rejected/,
     );
     assert.equal(f.store.job("alice", job.id)?.status, "running");
     assert.deepEqual(f.store.stream("alice", 0), before);
 
     f.store.db.exec("DROP TRIGGER reject_completion");
-    const recovered = new Engine(f.store, f.engine.upstream);
+    const recovered = await perform(Engine.make(f.store, f.engine.upstream));
     assert.equal(f.store.job("alice", job.id)?.status, "failed");
     assert.equal(
       f.store.job("alice", `${job.id}:completion`)?.status,
