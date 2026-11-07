@@ -79,7 +79,10 @@ export function fixture(overrides: Partial<PromiseUpstream> = {}) {
   return {
     engine,
     store,
-    events: () => new Events(store, upstream, engine.options, engine),
+    events: () =>
+      new Events(store, upstream, engine.options, (account, program) =>
+        engine.isDeploying(account, program),
+      ),
     async close() {
       await perform(engine.stop());
       store.close();

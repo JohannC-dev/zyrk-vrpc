@@ -1,7 +1,13 @@
 import { createHash } from "node:crypto";
 import { Effect, Schema } from "effect";
+import { toJson } from "./json.js";
 import { Json } from "@johannc-dev/zyrk/contracts";
-import { PriceRule, type PriceBinding, type Upstream } from "./upstream.js";
+import {
+  PriceRule,
+  type PriceBinding,
+  type PricePage,
+  type Upstream,
+} from "./upstream.js";
 import type { StoredSubscription } from "./store.js";
 
 // Rust leases last 60 s; renewing every 20 s tolerates two failed rounds.
@@ -9,6 +15,18 @@ const LEASE_MS = 60_000;
 const RENEW_MS = 20_000;
 const RETRY_MS = 1_000;
 const BATCH = 256;
+
+/** The Rust price buffer restarted mid-read: its cursors no longer apply. */
+export class InstanceChanged extends Schema.TaggedError<InstanceChanged>()(
+  "InstanceChanged",
+  {},
+) {}
+export type Progress = Pick<
+  StoredSubscription,
+  "cursor" | "nextAt" | "instance"
+>;
+/** What one poll produced: the new cursor state and the work it implies. A poll yields `null` when there is nothing to commit. */
+export type Polled = { progress: Progress; events: Json[] };
 
 export type PriceTrigger = Extract<
   StoredSubscription["trigger"],
@@ -78,12 +96,10 @@ type LeaseState =
       /** Set when this process (re)acquired the lease; consumed by the next delivery. */
       recovered: boolean;
     }
-  /** Refused by Rust. */
-  | { kind: "rejected"; reason: string }
-  /** Refused locally by {@link planLeases}; Rust never saw it, so there is nothing to release. */
-  | { kind: "refused"; reason: string };
-/** What {@link PriceLeases.prepare} knows about a lease. */
-export type PreparedLease =
+  /** Never delivers. `local` leases were refused by {@link planLeases}: Rust never saw them, so there is nothing to release. */
+  | { kind: "unavailable"; reason: string; local: boolean };
+/** What a lease holds for a subscription, before any event is drained. */
+type PreparedLease =
   /** A live binding with the subscription cursor reconciled against it. */
   | {
       _tag: "Bound";
@@ -95,6 +111,12 @@ export type PreparedLease =
   | { _tag: "Unavailable"; reason: string }
   /** Not answered yet: nothing to deliver and nothing to report. */
   | { _tag: "Unknown" };
+/** The events drained from the bound Rust instance, and the rule statuses of the last page. */
+export interface PriceDrain {
+  cursor: number;
+  events: Json[];
+  page: Pick<PricePage, "rules">;
+}
 interface Entry {
   state: LeaseState;
   /**
@@ -113,33 +135,46 @@ export class PriceLeases {
   /** Releases dropped leases, then renews every desired lease when due. Never fails. */
   readonly sync = Effect.fnUntraced(function* (
     this: PriceLeases,
-    { desired, refused }: LeasePlan,
+    plan: LeasePlan,
     now: number,
   ) {
+    yield* this.release(plan);
+    yield* this.renew(plan.desired, now);
+  });
+  /** Drops leases no longer planned and tells Rust about those it may hold. */
+  private release({ desired, refused }: LeasePlan) {
     const released: string[] = [];
     for (const [id, entry] of this.entries)
       if (!desired.has(id) && !refused.has(id)) {
         this.entries.delete(id);
-        if (entry.state.kind !== "refused") released.push(id);
+        if (!(entry.state.kind === "unavailable" && entry.state.local))
+          released.push(id);
       }
     for (const [id, reason] of refused)
-      this.set(id, { kind: "refused", reason });
-    for (let i = 0; i < released.length; i += BATCH)
+      this.set(id, { kind: "unavailable", reason, local: true });
+    return Effect.forEach(
+      chunks(released),
       // Lease expiry covers a failed release.
-      yield* this.upstream
-        .releasePriceLeases(released.slice(i, i + BATCH))
-        .pipe(Effect.ignore);
-
+      (ids) => this.upstream.releasePriceLeases(ids).pipe(Effect.ignore),
+      { discard: true },
+    );
+  }
+  /** Renews every desired lease when due, or soon if one is still unbound. */
+  private renew = Effect.fnUntraced(function* (
+    this: PriceLeases,
+    desired: Map<string, PriceRule>,
+    now: number,
+  ) {
     const unbound = [...desired.keys()].some((id) => {
       const kind = this.entries.get(id)?.state.kind;
       return kind === undefined || kind === "pending";
     });
     if (!desired.size || (now < this.renewAt && !unbound)) return;
     this.renewAt = now + RETRY_MS;
-    const leases = [...desired].map(([id, rule]) => ({ id, rule }));
     let complete = true;
-    for (let i = 0; i < leases.length; i += BATCH) {
-      const chunk = leases.slice(i, i + BATCH);
+    for (const chunk of chunks(
+      [...desired].map(([id, rule]) => ({ id, rule })),
+    )) {
       for (const { id } of chunk)
         if (!this.entries.has(id)) this.set(id, { kind: "pending" });
       const renewed = yield* this.upstream
@@ -149,35 +184,97 @@ export class PriceLeases {
         complete = false;
         continue;
       }
-      const results = renewed.value;
-      for (const result of results) {
+      for (const result of renewed.value) {
         if (!desired.has(result.id)) continue;
-        if ("error" in result) {
+        if ("error" in result)
           this.set(result.id, {
-            kind: "rejected",
+            kind: "unavailable",
             // Rust codes are non-empty literals; guard the wire boundary anyway.
             reason: result.error || "price_lease_failed",
+            local: false,
           });
-          continue;
-        }
-        const known = this.entries.get(result.id)?.state;
-        this.set(result.id, {
-          kind: "bound",
-          binding: result.binding,
-          expires: now + LEASE_MS,
-          recovered:
-            known?.kind === "bound"
-              ? known.recovered || known.expires <= now
-              : true,
-        });
+        else this.recover(result.id, result.binding, now);
       }
     }
     if (complete) this.renewAt = now + RENEW_MS;
   });
+  /** Binds a renewed lease; one that was not held, or had expired, is flagged as recovered. */
+  private recover(id: string, binding: PriceBinding, now: number): void {
+    const known = this.entries.get(id)?.state;
+    this.set(id, {
+      kind: "bound",
+      binding,
+      expires: now + LEASE_MS,
+      recovered:
+        known?.kind === "bound"
+          ? known.recovered || known.expires <= now
+          : true,
+    });
+  }
   private set(id: string, state: LeaseState): void {
     const entry = this.entries.get(id);
     if (entry) entry.state = state;
     else this.entries.set(id, { state });
+  }
+  /**
+   * Delivers one subscription's pending price work: `drain` reads events from
+   * the bound Rust instance starting at the reconciled cursor. Yields `null`
+   * when there is nothing to commit (unknown lease, unchanged status, or a Rust
+   * restart mid-read, which drops the binding so the next round rebinds).
+   */
+  deliver<E>(
+    id: string,
+    sub: Progress,
+    now: number,
+    drain: (
+      binding: PriceBinding,
+      cursor: number,
+    ) => Effect.Effect<PriceDrain, E | InstanceChanged>,
+  ): Effect.Effect<Polled | null, E> {
+    const lease = this.prepare(id, sub, now);
+    switch (lease._tag) {
+      case "Unknown":
+        return Effect.succeed(null);
+      case "Unavailable": {
+        const status = { state: "unavailable", reason: lease.reason };
+        return Effect.succeed(
+          this.announce(id, status)
+            ? { progress: sub, events: [{ kind: "priceStatus", status }] }
+            : null,
+        );
+      }
+      case "Bound": {
+        const { binding, cursor, preamble } = lease;
+        return drain(binding, cursor).pipe(
+          Effect.map((drained): Polled | null => {
+            const {
+              ruleId: _ruleId,
+              rule: _rule,
+              ...status
+            } = drained.page.rules.find((r) => r.ruleId === binding.ruleId) ??
+            binding.status;
+            const events = [...preamble, ...drained.events];
+            if (this.announce(id, status))
+              events.push({ kind: "priceStatus", status: toJson(status) });
+            return {
+              progress: {
+                cursor: drained.cursor,
+                nextAt: now,
+                instance: binding.instance,
+              },
+              events,
+            };
+          }),
+          Effect.catchTag("InstanceChanged", () =>
+            Effect.sync(() => {
+              this.set(id, { kind: "pending" });
+              this.renewAt = 0;
+              return null;
+            }),
+          ),
+        );
+      }
+    }
   }
   /**
    * Reconciles a subscription's cursor with the live binding. A cursor only
@@ -185,15 +282,10 @@ export class PriceLeases {
    * the binding and a recovered lease reports a gap; both are returned as the
    * `preamble` to deliver ahead of the drained events. Consumes the recovery flag.
    */
-  prepare(
-    id: string,
-    sub: Pick<StoredSubscription, "cursor" | "instance">,
-    now: number,
-  ): PreparedLease {
+  private prepare(id: string, sub: Progress, now: number): PreparedLease {
     const state = this.entries.get(id)?.state;
     switch (state?.kind) {
-      case "rejected":
-      case "refused":
+      case "unavailable":
         return { _tag: "Unavailable", reason: state.reason };
       case "bound":
         if (state.expires <= now)
@@ -203,7 +295,8 @@ export class PriceLeases {
         return { _tag: "Unknown" };
     }
     const { binding } = state;
-    const recovered = this.takeRecovered(id);
+    const recovered = state.recovered;
+    state.recovered = false;
     const preamble: Json[] = [];
     let cursor = sub.cursor;
     if (sub.instance !== binding.instance) {
@@ -222,19 +315,8 @@ export class PriceLeases {
       preamble.push({ kind: "gap", reason: "lease_recovery", after: cursor });
     return { _tag: "Bound", binding, cursor, preamble };
   }
-  private takeRecovered(id: string): boolean {
-    const state = this.entries.get(id)?.state;
-    if (state?.kind !== "bound" || !state.recovered) return false;
-    state.recovered = false;
-    return true;
-  }
-  /** Drops a binding whose Rust instance disappeared; the next round rebinds it. */
-  forget(id: string): void {
-    this.set(id, { kind: "pending" });
-    this.renewAt = 0;
-  }
   /** Returns true once per distinct status value, whatever its key order. */
-  announce(id: string, status: Json): boolean {
+  private announce(id: string, status: Json): boolean {
     const entry = this.entries.get(id);
     if (!entry) return false;
     if (entry.announced !== undefined && sameStatus(entry.announced, status))
@@ -242,4 +324,10 @@ export class PriceLeases {
     entry.announced = status;
     return true;
   }
+}
+function chunks<T>(items: T[]): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += BATCH)
+    out.push(items.slice(i, i + BATCH));
+  return out;
 }

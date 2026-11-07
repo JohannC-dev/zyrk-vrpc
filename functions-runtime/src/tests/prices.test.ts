@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Events } from "../events.js";
-import { PriceLeases, planLeases, sameRule } from "../prices.js";
+import { Effect } from "effect";
+import { PriceLeases, planLeases, priceRule, sameRule } from "../prices.js";
 import type { PricePage, PriceRule } from "../upstream.js";
 import { fixture, bundle, perform, settle } from "./helpers.js";
 
@@ -277,13 +278,20 @@ test("sameRule compares every rule field and ignores key order", () => {
   assert.ok(!sameRule(global, { ...global, mode: "fall" }));
 });
 
-test("lease preparation is tagged and announce ignores key order", async () => {
+test("lease delivery is tagged and status ignores key order", async () => {
   const r = rust();
   const f = fixture(r.upstream);
   const leases = new PriceLeases(f.engine.upstream);
+  const drained = (status: Record<string, unknown>) => () =>
+    Effect.succeed({
+      cursor: 0,
+      events: [],
+      page: { rules: [{ ruleId: "1", ...status }] as never },
+    });
   try {
-    const sub = { cursor: 0, instance: null };
-    assert.deepEqual(leases.prepare("x", sub, 0), { _tag: "Unknown" });
+    const sub = { cursor: 0, nextAt: 0, instance: null };
+    const never = () => Effect.die("unexpected drain");
+    assert.equal(await perform(leases.deliver("x", sub, 0, never)), null);
     const trigger = {
       kind: "priceVariation",
       mode: "rise",
@@ -297,25 +305,51 @@ test("lease preparation is tagged and announce ignores key order", async () => {
     await perform(leases.sync(plan, 0));
     const [id] = [...plan.refused.keys()];
     assert.ok(id);
-    assert.deepEqual(leases.prepare(id, sub, 0), {
-      _tag: "Unavailable",
-      reason: "price_subscription_limit",
-    });
+    const unavailable = {
+      progress: sub,
+      events: [
+        {
+          kind: "priceStatus",
+          status: { state: "unavailable", reason: "price_subscription_limit" },
+        },
+      ],
+    };
+    assert.deepEqual(
+      await perform(leases.deliver(id, sub, 0, never)),
+      unavailable,
+    );
+    assert.equal(await perform(leases.deliver(id, sub, 0, never)), null);
     assert.equal(r.state.released.length, 0);
-    assert.ok(
-      leases.announce(id, { state: "ready", a: 1, b: [1, { c: 2, d: 3 }] }),
-    );
-    assert.ok(
-      !leases.announce(id, { b: [1, { d: 3, c: 2 }], a: 1, state: "ready" }),
-    );
-    assert.ok(
-      leases.announce(id, { state: "ready", a: 2, b: [1, { c: 2, d: 3 }] }),
-    );
     await perform(leases.sync({ desired: new Map(), refused: new Map() }, 1));
     assert.equal(
       r.state.released.length,
       0,
       "locally refused entries are never released",
+    );
+    const rule = priceRule(trigger);
+    const bound = [
+      ...planLeases(
+        [{ account: "a", program: "p", name: "m", trigger }],
+        1,
+      ).desired.keys(),
+    ][0]!;
+    const desired = new Map([[bound, rule]]);
+    await perform(leases.sync({ desired, refused: new Map() }, 2));
+    const events = async (status: Record<string, unknown>) =>
+      (await perform(leases.deliver(bound, sub, 2, drained(status))))?.events
+        .length;
+    // Only changed statuses are reported, whatever their key order.
+    assert.equal(
+      await events({ state: "ready", a: 1, b: [1, { c: 2, d: 3 }] }),
+      1,
+    );
+    assert.equal(
+      await events({ b: [1, { d: 3, c: 2 }], a: 1, state: "ready" }),
+      0,
+    );
+    assert.equal(
+      await events({ state: "ready", a: 2, b: [1, { c: 2, d: 3 }] }),
+      1,
     );
   } finally {
     await f.close();

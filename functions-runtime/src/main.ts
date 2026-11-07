@@ -36,7 +36,7 @@ const Scheduler = Layer.effectDiscard(
       engine.store,
       engine.upstream,
       engine.options,
-      engine,
+      (account, program) => engine.isDeploying(account, program),
     );
     // A cycle is never cut short: shutdown waits for it, then stops the engine.
     const cycle = Effect.uninterruptible(

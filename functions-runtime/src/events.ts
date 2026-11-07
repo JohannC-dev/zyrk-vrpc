@@ -1,22 +1,25 @@
 import { Effect, Schema, Semaphore } from "effect";
-import type { Engine } from "./engine.js";
+import { randomUUID } from "node:crypto";
 import { logError } from "./log.js";
 import { Json } from "@johannc-dev/zyrk/contracts";
 import { toJson } from "./json.js";
 import {
+  queuedJob,
   type Store,
   type StoredProgram,
   type StoredSubscription,
 } from "./store.js";
 import type { Limits } from "./protocol.js";
 import type { MarketEvent, Upstream } from "./upstream.js";
-import { perAccount } from "./jobs.js";
+import { checkQueue, perAccount } from "./jobs.js";
 import {
+  InstanceChanged,
   PriceLeases,
   leaseId,
   planLeases,
   priceRule,
   sameRule,
+  type Polled,
   type PriceTrigger,
 } from "./prices.js";
 
@@ -25,11 +28,6 @@ type Page<T> = {
   oldestSeq: number;
   items: readonly T[];
 };
-/** The Rust price buffer restarted mid-read: its cursors no longer apply. */
-class InstanceChanged extends Schema.TaggedError<InstanceChanged>()(
-  "InstanceChanged",
-  {},
-) {}
 /** An upstream sequence went backwards; the poll is abandoned and retried. */
 export class SourceError extends Schema.TaggedError<SourceError>()(
   "SourceError",
@@ -37,9 +35,6 @@ export class SourceError extends Schema.TaggedError<SourceError>()(
 ) {}
 
 type Trigger = StoredSubscription["trigger"];
-type Progress = Pick<StoredSubscription, "cursor" | "nextAt" | "instance">;
-/** What one poll produced: the new cursor state and the work it implies. A poll yields `null` when there is nothing to commit. */
-type Polled = { progress: Progress; events: Json[] };
 type MarketTrigger = Extract<Trigger, { kind: "trade" | "volume" }>;
 
 /** Persist the cursor and the resulting work in one transaction. */
@@ -50,7 +45,8 @@ export class Events {
     private readonly store: Store,
     private readonly upstream: Upstream,
     private readonly options: Limits,
-    private readonly engine: Pick<Engine, "commitEvents" | "isDeploying">,
+    /** Deploying programs accept no event deliveries. */
+    private readonly isDeploying: (account: string, program: string) => boolean,
   ) {
     this.prices = new PriceLeases(upstream);
   }
@@ -67,11 +63,8 @@ export class Events {
       const { store } = this;
       for (const program of yield* store.atomically(() => store.programs())) {
         if (program.paused) continue;
-        if (!(yield* permitted(program.account))) continue;
-        const deploying = this.engine.isDeploying(
-          program.account,
-          program.name,
-        );
+        if (!(yield* Effect.flatten(permitted(program.account)))) continue;
+        const deploying = this.isDeploying(program.account, program.name);
         const subs = yield* store.atomically(() =>
           store.subscriptions(program.account, program.name),
         );
@@ -140,15 +133,43 @@ export class Events {
     return polled.pipe(
       Effect.flatMap((result) =>
         result
-          ? this.engine.commitEvents(
-              program,
-              sub,
-              result.progress,
-              result.events,
-            )
+          ? this.commit(program, sub, result.progress, result.events)
           : Effect.void,
       ),
     );
+  }
+  /** Persist the cursor and the resulting work in one transaction. */
+  private commit(
+    program: StoredProgram,
+    sub: StoredSubscription,
+    progress: Polled["progress"],
+    events: Json[],
+  ) {
+    const { store } = this;
+    return store.atomically(() => {
+      // A deployment may have started while the caller was polling.
+      if (this.isDeploying(program.account, program.name)) return;
+      const current = store.program(program.account, program.name);
+      if (!current || current.paused || current.version !== program.version)
+        return;
+      if (
+        !store.advanceSubscription(program.account, program.name, sub, progress)
+      )
+        return;
+      if (!events.length) return;
+      checkQueue({ store, options: this.options }, 1);
+      store.putJob(
+        queuedJob({
+          id: randomUUID(),
+          account: program.account,
+          program: program.name,
+          version: program.version,
+          function: sub.function,
+          args: { kind: "events", subscription: sub.name, events },
+          subscription: sub.name,
+        }),
+      );
+    });
   }
   /** Bounded catch-up shared by every sequenced source. */
   private drain = Effect.fnUntraced(function* <
@@ -254,95 +275,51 @@ export class Events {
       events,
     };
   });
-  private price = Effect.fnUntraced(function* (
-    this: Events,
+  private price(
     program: StoredProgram,
     sub: StoredSubscription,
     trigger: PriceTrigger,
     now: number,
   ) {
-    const prices = this.prices;
-    const id = leaseId(program.account, program.name, sub.name, trigger);
-    const lease = prices.prepare(id, sub, now);
-    if (lease._tag !== "Bound") {
-      // An unknown lease has nothing to report.
-      if (lease._tag === "Unknown") return null;
-      const status = { state: "unavailable", reason: lease.reason };
-      if (prices.announce(id, status))
-        return {
-          progress: {
-            cursor: sub.cursor,
-            nextAt: sub.nextAt,
-            instance: sub.instance,
-          },
-          events: [{ kind: "priceStatus", status }],
-        };
-      return null;
-    }
-    const { binding, cursor, preamble } = lease;
     const rule = priceRule(trigger);
-    const outcome = yield* this.drain(
-      sub,
-      cursor,
-      now,
-      (after, limit) =>
-        this.upstream
-          .priceEvents(after, limit)
-          .pipe(
-            Effect.flatMap((page) =>
-              page.instance !== binding.instance
-                ? Effect.fail(new InstanceChanged())
-                : Effect.succeed(page),
+    const id = leaseId(program.account, program.name, sub.name, trigger);
+    return this.prices.deliver(id, sub, now, (binding, cursor) =>
+      this.drain(
+        sub,
+        cursor,
+        now,
+        (after, limit) =>
+          this.upstream
+            .priceEvents(after, limit)
+            .pipe(
+              Effect.flatMap((page) =>
+                page.instance !== binding.instance
+                  ? Effect.fail(new InstanceChanged())
+                  : Effect.succeed(page),
+              ),
             ),
-          ),
-      (item): Json[] => {
-        if (item.type === "signal") {
-          // Invalidated signals advance the cursor but are never delivered.
-          if (item.invalidated || !sameRule(item.rule, rule)) return [];
-          const { type: _type, invalidated: _invalidated, ...signal } = item;
-          return [{ kind: "priceVariation", signal: toJson(signal) }];
-        }
-        if (trigger.mint && trigger.mint !== item.mint) return [];
-        return [
-          {
-            kind: "gap",
-            reason: "price_coverage",
-            after: item.publishSeq - 1,
-            mint: item.mint,
-            coverageSinceMs: item.coverageSinceMs,
-            cause: item.reason,
-          },
-        ];
-      },
-    ).pipe(
-      Effect.map((drained) => ({ kind: "drained" as const, ...drained })),
-      Effect.catchTag("InstanceChanged", () =>
-        Effect.succeed({ kind: "instanceChanged" as const }),
+        (item): Json[] => {
+          if (item.type === "signal") {
+            // Invalidated signals advance the cursor but are never delivered.
+            if (item.invalidated || !sameRule(item.rule, rule)) return [];
+            const { type: _type, invalidated: _invalidated, ...signal } = item;
+            return [{ kind: "priceVariation", signal: toJson(signal) }];
+          }
+          if (trigger.mint && trigger.mint !== item.mint) return [];
+          return [
+            {
+              kind: "gap",
+              reason: "price_coverage",
+              after: item.publishSeq - 1,
+              mint: item.mint,
+              coverageSinceMs: item.coverageSinceMs,
+              cause: item.reason,
+            },
+          ];
+        },
       ),
     );
-    if (outcome.kind === "instanceChanged") {
-      // Rust restarted mid-read: drop the binding and rebind next round.
-      prices.forget(id);
-      return null;
-    }
-    const events = [...preamble, ...outcome.events];
-    const {
-      ruleId: _ruleId,
-      rule: _rule,
-      ...status
-    } = outcome.page.rules.find((r) => r.ruleId === binding.ruleId) ??
-    binding.status;
-    if (prices.announce(id, status))
-      events.push({ kind: "priceStatus", status: toJson(status) });
-    return {
-      progress: {
-        cursor: outcome.cursor,
-        nextAt: now,
-        instance: binding.instance,
-      },
-      events,
-    };
-  });
+  }
   private interval(
     sub: StoredSubscription,
     trigger: Extract<Trigger, { kind: "interval" }>,

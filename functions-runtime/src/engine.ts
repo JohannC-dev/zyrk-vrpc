@@ -1,13 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
-import {
-  Cause,
-  Context,
-  Deferred,
-  Effect,
-  Layer,
-  Option,
-  Schema,
-} from "effect";
+import { createHash } from "node:crypto";
+import { Context, Deferred, Effect, Layer, Schema } from "effect";
 import { sandbox } from "./sandbox.js";
 import {
   Store,
@@ -15,7 +7,6 @@ import {
   queuedJob,
   type Job,
   type StoredProgram,
-  type StoredSubscription,
 } from "./store.js";
 import { Json, Name } from "@johannc-dev/zyrk/contracts";
 import { toJson } from "./json.js";
@@ -381,27 +372,22 @@ export class Engine {
     yield* this.store.atomically(() => {
       this.store.expire();
     });
-    const authorizedOnce = perAccount((account) => this.authorize(account));
+    // One snapshot per round: each account is asked once, whichever pass asks first.
+    const allowed = perAccount((account) => this.upstream.allowed(account));
     for (const [key, entry] of this.active) {
-      const authorized = yield* Effect.exit(authorizedOnce(entry.job.account));
-      if (authorized._tag === "Failure") {
-        const error = Option.getOrUndefined(
-          Cause.findErrorOption(authorized.cause),
-        );
-        entry.abort(error instanceof ExecutionFailure ? error : undefined);
-      }
+      // Revoked or failed lookups abort the attempt with the lookup's own failure.
+      const revoked = yield* Effect.match(allowed(entry.job.account), {
+        onFailure: (error) => error,
+        onSuccess: (ok) =>
+          ok ? undefined : fault("permission", "functions_disabled"),
+      });
+      if (revoked) entry.abort(revoked);
       if (this.stopping) return;
       const program = yield* this.store.atomically(() =>
         this.store.program(entry.job.account, entry.job.program),
       );
       if (!program) this.active.get(key)?.abort();
     }
-    // Lookup failures count as "not allowed" here, unlike revocation above.
-    const allowed = perAccount((account) =>
-      this.upstream
-        .allowed(account)
-        .pipe(Effect.catchCause(() => Effect.succeed(false))),
-    );
     const queues = new Map<string, Job[]>();
     for (const job of yield* this.store.atomically(() =>
       this.store.dueJobs(),
@@ -428,7 +414,9 @@ export class Engine {
       this.lastAccount = owner;
       const [job] = queue.splice(index, 1);
       if (!queue.length) owners.splice(at, 1);
-      if (!(yield* allowed(owner))) continue;
+      // A failed lookup counts as "not allowed".
+      const verdict = yield* allowed(owner);
+      if (!(verdict._tag === "Success" && verdict.value)) continue;
       yield* this.startJob(owner, job!.id, job!.program);
     }
   });
