@@ -288,7 +288,9 @@ impl OpenHours {
                 // been partly flushed); a frame too large to decode never is.
                 let retry = match hour.broken {
                     None => None,
-                    Some(_) if hour.broken_len == u64::MAX || hour.broken_len == m.len() => continue,
+                    Some(_) if hour.broken_len == u64::MAX || hour.broken_len == m.len() => {
+                        continue;
+                    }
                     Some(_) => Some(hour.broken_need),
                 };
                 (hour.pos, retry)
@@ -347,7 +349,10 @@ impl OpenHours {
                 truncated = buf.len() == MAX_FRAME && pos + (buf.len() as u64) < m.len();
                 (off, deltas, broken) = scan_frames(&buf, pos);
                 if off == 0 && broken.is_none() && truncated {
-                    broken = Some((format!("journal frame exceeds {MAX_FRAME} bytes"), usize::MAX));
+                    broken = Some((
+                        format!("journal frame exceeds {MAX_FRAME} bytes"),
+                        usize::MAX,
+                    ));
                 }
             }
             if truncated {
@@ -367,7 +372,11 @@ impl OpenHours {
                     }
                     // Per-hour state (left out of coverage), not a tick error.
                     hour.broken = Some(e);
-                    hour.broken_len = if need == usize::MAX { u64::MAX } else { m.len() };
+                    hour.broken_len = if need == usize::MAX {
+                        u64::MAX
+                    } else {
+                        m.len()
+                    };
                     hour.broken_need = need;
                 }
                 None => hour.broken = None,
@@ -439,7 +448,9 @@ impl OpenHours {
             c.bytes += raw.len();
         }
         while c.bytes > CACHE_BYTES {
-            let Some(old) = c.order.pop_front() else { break };
+            let Some(old) = c.order.pop_front() else {
+                break;
+            };
             if let Some(v) = c.map.remove(&old) {
                 c.bytes -= v.len();
             }
@@ -448,7 +459,11 @@ impl OpenHours {
     }
 
     /// Calls `f` with each mint's curves of the given open hours.
-    pub fn each_curves(&self, hours: &BTreeSet<i64>, f: &mut dyn FnMut(&str, &Curves) -> Result<()>) -> Result<()> {
+    pub fn each_curves(
+        &self,
+        hours: &BTreeSet<i64>,
+        f: &mut dyn FnMut(&str, &Curves) -> Result<()>,
+    ) -> Result<()> {
         let st = self.state.read().unwrap();
         for h in hours {
             if let Some(hour) = st.hours.get(h) {
@@ -480,7 +495,13 @@ impl OpenHours {
     }
 
     pub fn rows(&self) -> u64 {
-        self.state.read().unwrap().hours.values().map(|h| h.rows).sum()
+        self.state
+            .read()
+            .unwrap()
+            .hours
+            .values()
+            .map(|h| h.rows)
+            .sum()
     }
 }
 
@@ -539,10 +560,12 @@ fn apply(hour: &mut Hour, d: Delta) {
         let mint = mint_key(&row);
         if !mint.is_empty() {
             hour.mints.entry(mint.to_owned()).or_default().push(r);
-            hour.curves.entry(mint.to_owned()).or_default().add_row(&row);
+            hour.curves
+                .entry(mint.to_owned())
+                .or_default()
+                .add_row(&row);
             if row["action"] == "create" && !hour.creates.contains_key(mint) {
-                let complete =
-                    super::ops::row_ops(&row, &mut Vec::new()).skipped_ops == 0;
+                let complete = super::ops::row_ops(&row, &mut Vec::new()).skipped_ops == 0;
                 if let Some(ts) = row["timestamp"].as_i64() {
                     hour.creates.insert(mint.to_owned(), (ts, complete));
                 }
@@ -598,10 +621,8 @@ fn sealed_hours(dir: &Path, now: i64) -> Result<BTreeSet<i64>> {
     if !path.exists() {
         return Ok(BTreeSet::new());
     }
-    let db = rusqlite::Connection::open_with_flags(
-        path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     db.busy_timeout(std::time::Duration::from_secs(5))?;
     let since = now.div_euclid(HOUR) - 48;
     let hours = db

@@ -1,8 +1,8 @@
 //! Queries over sealed THP2 hours and the indexed open (unsealed) live hours.
 //! No operation or aggregate is copied to disk.
 use super::{
-    ops::{self, Op, SOL_MINT, Side},
     open::{LiveCoverage, OpenHours},
+    ops::{self, Op, SOL_MINT, Side},
 };
 use crate::{
     history::{AGG_SCALE, Curves, dec, dec_text},
@@ -62,7 +62,7 @@ fn limit(p: &Params) -> Result<usize> {
     }
     Ok(n as usize)
 }
-fn check_work(start: Instant, blocks: u64) -> Result<()> {
+pub(super) fn check_work(start: Instant, blocks: u64) -> Result<()> {
     if start.elapsed() > Duration::from_secs(5) || blocks > 4096 {
         bail!(api_err(
             429,
@@ -111,7 +111,9 @@ pub fn coverage(s: &Store, since: i64, until: i64) -> Result<Value> {
 /// `liveUntilMs` is the reception time up to which open hours are indexed.
 pub fn coverage_live(s: &Store, live: &LiveCoverage, since: i64, until: i64) -> Result<Value> {
     let (mut available_from, end) = bounds(s);
-    if s.hours.is_empty() && let Some(h) = live.hours.first() {
+    if s.hours.is_empty()
+        && let Some(h) = live.hours.first()
+    {
         available_from = h * HOUR;
     }
     let live_until = live.until.filter(|_| !live.hours.is_empty());
@@ -147,16 +149,14 @@ pub fn coverage_live(s: &Store, live: &LiveCoverage, since: i64, until: i64) -> 
         && since < expected_end
         && (!gaps.is_empty() || until > served || empty);
     let complete = !empty && since >= horizon && until <= served && gaps.is_empty();
-    Ok(
-        json!({"complete":complete,
+    Ok(json!({"complete":complete,
         "gaps":gaps,"retentionHorizonMs":horizon,"beforeRetention":since<horizon,
         "availableFromMs":available_from,"sealedUntilMs":end,"unsealed":until>end,
         "liveUntilMs":live_until,"untilMs":until,"provisional":complete && until>end,"normalizationSkipped":0,
         "preparing":preparing,"ingestion":crate::ingestion::status(s.directory()),
-        "basis":"provider_archive_and_collection_gaps","independentlyVerified":false}),
-    )
+        "basis":"provider_archive_and_collection_gaps","independentlyVerified":false}))
 }
-fn require_coverage(cov: &Value, p: &Params) -> Result<bool> {
+pub(super) fn require_coverage(cov: &Value, p: &Params) -> Result<bool> {
     let partial = cov["complete"] != true;
     if partial
         && !matches!(
@@ -191,7 +191,7 @@ fn retry_after(cov: &Value) -> u64 {
             .is_some_and(|(served, until)| until - served <= 2000);
     if edge { 1 } else { 30 }
 }
-fn cursor(v: &Value) -> String {
+pub(super) fn cursor(v: &Value) -> String {
     B64.encode(v.to_string())
 }
 fn parse_cursor(p: &Params) -> Result<Option<Value>> {
@@ -207,7 +207,7 @@ fn parse_cursor(p: &Params) -> Result<Option<Value>> {
         })
         .transpose()
 }
-fn generation(s: &Store, hour: i64) -> Result<String> {
+pub(super) fn generation(s: &Store, hour: i64) -> Result<String> {
     let raw = s.hour_revision(hour)?;
     Ok(format!("{:x}", Sha256::digest(raw))[..16].into())
 }
@@ -288,7 +288,9 @@ enum OperationScope<'a> {
 /// the seal kept none (`handoff_window_kept: 0`).
 fn sealed_from_live(s: &Store, hour: i64) -> Result<bool> {
     let receipt: String =
-        s.db.query_row("SELECT receipt FROM hours WHERE hour=?1", [hour], |r| r.get(0))?;
+        s.db.query_row("SELECT receipt FROM hours WHERE hour=?1", [hour], |r| {
+            r.get(0)
+        })?;
     let r: Value = serde_json::from_str(&receipt).unwrap_or_default();
     if r["identity"] != "(hour, _liveLine)" {
         return Ok(false);
@@ -411,6 +413,14 @@ fn page(
     for h in &live.hours {
         sources.entry(*h).or_insert(None);
     }
+    // Sealed wallet hours read their page rows from `wallet_trades` when every
+    // stored hour around the window is indexed at its current revision.
+    let indexed = if wallet {
+        super::wallet_index::Index::new(s, key, buys, since, until)?
+    } else {
+        None
+    };
+    let mut table_skipped = 0u64;
     let mut items = Vec::new();
     let mut last = None;
     let mut more = false;
@@ -423,6 +433,17 @@ fn page(
         match blocks {
             // Provider order differs from the physical mint-clustered block order.
             // Keep only the next page from each hour while scanning its postings.
+            Some(_) if indexed.is_some() => {
+                let need = lim + 1 - items.len();
+                table_skipped += indexed.as_ref().unwrap().hour(
+                    s,
+                    hour,
+                    after_key,
+                    need,
+                    start,
+                    &mut selected,
+                )?;
+            }
             Some(blocks) => {
                 for block in blocks {
                     check_work(start, s.blocks_read + frames_read)?;
@@ -453,9 +474,8 @@ fn page(
                         frames_read += 1;
                     }
                     check_work(start, s.blocks_read + frames_read)?;
-                    let row: Value = serde_json::from_slice(
-                        &raw[r.start as usize..(r.start + r.len) as usize],
-                    )?;
+                    let row: Value =
+                        serde_json::from_slice(&raw[r.start as usize..(r.start + r.len) as usize])?;
                     scan.row(&row, hour, &mut selected);
                 }
             }
@@ -472,10 +492,11 @@ fn page(
             break;
         }
     }
-    if scan.skipped > 0 {
+    let skipped = scan.skipped + table_skipped;
+    if skipped > 0 {
         cov["complete"] = false.into();
         cov["provisional"] = false.into();
-        cov["normalizationSkipped"] = scan.skipped.into();
+        cov["normalizationSkipped"] = skipped.into();
     }
     let partial = require_coverage(&cov, p)?;
     let next = if more {
@@ -505,13 +526,23 @@ pub fn wallet_buys(s: &mut Store, wallet: &str, p: &Params) -> Result<Value> {
 pub fn wallet_operations(s: &mut Store, wallet: &str, p: &Params) -> Result<Value> {
     page(s, None, OperationScope::WalletOperations(wallet), p)
 }
-pub fn token_operations_live(s: &mut Store, o: &OpenHours, mint: &str, p: &Params) -> Result<Value> {
+pub fn token_operations_live(
+    s: &mut Store,
+    o: &OpenHours,
+    mint: &str,
+    p: &Params,
+) -> Result<Value> {
     page(s, Some(o), OperationScope::Mint(mint), p)
 }
 pub fn wallet_buys_live(s: &mut Store, o: &OpenHours, wallet: &str, p: &Params) -> Result<Value> {
     page(s, Some(o), OperationScope::WalletBuys(wallet), p)
 }
-pub fn wallet_operations_live(s: &mut Store, o: &OpenHours, wallet: &str, p: &Params) -> Result<Value> {
+pub fn wallet_operations_live(
+    s: &mut Store,
+    o: &OpenHours,
+    wallet: &str,
+    p: &Params,
+) -> Result<Value> {
     page(s, Some(o), OperationScope::WalletOperations(wallet), p)
 }
 
@@ -651,7 +682,10 @@ fn search(s: &Store, open: Option<&OpenHours>, p: &Params) -> Result<Value> {
     if let Some(o) = open.filter(|_| !live.hours.is_empty()) {
         o.each_curves(&live.hours, &mut |mint, c| {
             check_work(start, 0)?;
-            by_address.entry(mint.to_owned()).or_default().add(c, quote, since * 1000, until * 1000)
+            by_address
+                .entry(mint.to_owned())
+                .or_default()
+                .add(c, quote, since * 1000, until * 1000)
         })?;
         by_address.retain(|_, v| v.buys + v.sells + v.skipped > 0);
     }
@@ -805,7 +839,12 @@ fn totals(s: &mut Store, open: Option<&OpenHours>, mint: &str, p: &Params) -> Re
         None => live_until,
     };
     let as_of = live_until.map_or(until, |u| u.max(until));
-    let cov = coverage_live(s, &live, created.unwrap_or(requested_since), requested_until)?;
+    let cov = coverage_live(
+        s,
+        &live,
+        created.unwrap_or(requested_since),
+        requested_until,
+    )?;
     if cov["preparing"] == true {
         require_coverage(&cov, p)?;
     }

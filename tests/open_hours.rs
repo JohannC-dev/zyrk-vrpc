@@ -16,6 +16,7 @@ use token_history::{
         query::{self, ApiError},
     },
     thp2::{Store, hour_name},
+    wallet_trades,
 };
 
 const H: i64 = 3_600_000;
@@ -139,7 +140,11 @@ fn wallet_scopes_volume_and_totals_include_the_open_hour() -> Result<()> {
     let buys = query::wallet_buys_live(&mut s, &open, WALLET, &p)?;
     assert_eq!(
         ords(&buys),
-        [format!("{HOUR}:1:0"), format!("{OPEN}:0:0"), format!("{OPEN}:2:0")]
+        [
+            format!("{HOUR}:1:0"),
+            format!("{OPEN}:0:0"),
+            format!("{OPEN}:2:0")
+        ]
     );
     let all = query::wallet_operations_live(&mut s, &open, WALLET, &p)?;
     assert_eq!(all["items"].as_array().unwrap().len(), 4);
@@ -194,7 +199,11 @@ fn live_cursors_follow_new_rows_and_expire_when_the_journal_goes() -> Result<()>
     let second = query::token_operations_live(&mut s, &open, MINT, &q)?;
     assert_eq!(
         ords(&second),
-        [format!("{OPEN}:1:0"), format!("{OPEN}:2:0"), format!("{OPEN}:3:0")]
+        [
+            format!("{OPEN}:1:0"),
+            format!("{OPEN}:2:0"),
+            format!("{OPEN}:3:0")
+        ]
     );
     assert_eq!(second["coverage"]["complete"], true);
     assert_eq!(second["nextCursor"], Value::Null);
@@ -244,10 +253,22 @@ fn seal_from_journal_keeps_live_cursors_but_archive_repair_expires_them() -> Res
     );
     // Handoff hour: valid only if the seal kept no withheld window row.
     for (receipt, ok) in [
-        (json!({"identity":"(hour, _liveLine)","handoff_ms":HOUR * H}), false),
-        (json!({"identity":"(hour, _liveLine)","handoff_ms":HOUR * H,"handoff_window_kept":1}), false),
-        (json!({"identity":"(hour, _liveLine)","handoff_ms":HOUR * H,"handoff_window_kept":0}), true),
-        (json!({"identity":"(hour, _liveLine)","handoff_ms":(HOUR - 1) * H}), true),
+        (
+            json!({"identity":"(hour, _liveLine)","handoff_ms":HOUR * H}),
+            false,
+        ),
+        (
+            json!({"identity":"(hour, _liveLine)","handoff_ms":HOUR * H,"handoff_window_kept":1}),
+            false,
+        ),
+        (
+            json!({"identity":"(hour, _liveLine)","handoff_ms":HOUR * H,"handoff_window_kept":0}),
+            true,
+        ),
+        (
+            json!({"identity":"(hour, _liveLine)","handoff_ms":(HOUR - 1) * H}),
+            true,
+        ),
     ] {
         drop(s);
         db.execute("UPDATE hours SET receipt=?1", [receipt.to_string()])?;
@@ -265,7 +286,10 @@ fn seal_from_journal_keeps_live_cursors_but_archive_repair_expires_them() -> Res
 fn open_hour_withholds_handoff_window_rows() -> Result<()> {
     let dir = fixture(&[row(1, true)])?;
     // Lines 0 and 1 are stamped before the handoff (window rows).
-    fs::write(dir.path().join("live/handoff_ms"), (OPEN * H + 2000).to_string())?;
+    fs::write(
+        dir.path().join("live/handoff_ms"),
+        (OPEN * H + 2000).to_string(),
+    )?;
     let rows: Vec<Value> = (0..4).map(|l| live_row(OPEN, l, true)).collect();
     append(dir.path(), OPEN, &rows)?;
     set_rx(dir.path(), OPEN * H + 30_000)?;
@@ -276,7 +300,11 @@ fn open_hour_withholds_handoff_window_rows() -> Result<()> {
     let page = query::token_operations_live(&mut s, &open, MINT, &p)?;
     assert_eq!(
         ords(&page),
-        [format!("{HOUR}:1:0"), format!("{OPEN}:2:0"), format!("{OPEN}:3:0")]
+        [
+            format!("{HOUR}:1:0"),
+            format!("{OPEN}:2:0"),
+            format!("{OPEN}:3:0")
+        ]
     );
     Ok(())
 }
@@ -288,7 +316,10 @@ fn sealed_snapshot_wins_and_rewritten_or_torn_journals_stay_consistent() -> Resu
     // A torn trailing frame is ignored until complete.
     let mut torn = frame(&[live_row(OPEN, 3, true)]);
     torn.truncate(torn.len() - 3);
-    OpenOptions::new().append(true).open(&path)?.write_all(&torn)?;
+    OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(&torn)?;
     open.tick(dir.path(), query::now_ms())?;
     let mut s = Store::snapshot(dir.path())?;
     let p = window(START, OPEN * H + 30_000, "");
@@ -327,7 +358,11 @@ fn sealed_snapshot_wins_and_rewritten_or_torn_journals_stay_consistent() -> Resu
     assert_eq!(again["workCost"]["journalFramesDecoded"], 0);
     // A sealed snapshot of the same hour is read instead of the journal.
     let sealed = fixture(&[live_row(HOUR, 0, true)])?;
-    append(sealed.path(), HOUR, &[live_row(HOUR, 0, true), live_row(HOUR, 1, true)])?;
+    append(
+        sealed.path(),
+        HOUR,
+        &[live_row(HOUR, 0, true), live_row(HOUR, 1, true)],
+    )?;
     set_rx(sealed.path(), OPEN * H)?;
     let o2 = OpenHours::new();
     o2.tick(sealed.path(), query::now_ms())?;
@@ -351,7 +386,11 @@ fn no_sealed() -> std::collections::HashMap<i64, String> {
 /// Sealed hour HOUR (line 0) with its journal still indexed (lines 0 and 1).
 fn sealed_with_journal() -> Result<(tempfile::TempDir, OpenHours)> {
     let dir = fixture(&[live_row(HOUR, 0, true)])?;
-    append(dir.path(), HOUR, &[live_row(HOUR, 0, true), live_row(HOUR, 1, true)])?;
+    append(
+        dir.path(),
+        HOUR,
+        &[live_row(HOUR, 0, true), live_row(HOUR, 1, true)],
+    )?;
     set_rx(dir.path(), OPEN * H)?;
     let open = OpenHours::new();
     open.tick(dir.path(), NOW)?;
@@ -400,7 +439,11 @@ fn frame_of_a_replaced_journal_is_storage_busy() -> Result<()> {
     let tmp = path.with_extension("new");
     fs::write(&tmp, frame(&[live_row(OPEN, 0, true)]))?;
     fs::rename(&tmp, &path)?;
-    let e = open.frame(&p, 0).unwrap_err().downcast::<ApiError>().unwrap();
+    let e = open
+        .frame(&p, 0)
+        .unwrap_err()
+        .downcast::<ApiError>()
+        .unwrap();
     assert_eq!((e.status, e.code), (503, "storage_busy"));
     Ok(())
 }
@@ -438,5 +481,151 @@ fn only_the_newest_open_hours_are_indexed() -> Result<()> {
     open.tick(dir.path(), NOW)?;
     let hours: Vec<i64> = open.coverage(&no_sealed()).hours.into_iter().collect();
     assert_eq!(hours, (OPEN + 2..OPEN + n).collect::<Vec<_>>());
+    Ok(())
+}
+
+/// Every page of a wallet scope through the live routes, without `workCost`
+/// (the table decodes fewer blocks by design).
+fn wallet_pages(
+    dir: &Path,
+    open: &OpenHours,
+    buys: bool,
+    mut p: query::Params,
+) -> Result<Vec<Value>> {
+    let mut pages = Vec::new();
+    loop {
+        let mut s = Store::snapshot(dir)?;
+        let mut v = if buys {
+            query::wallet_buys_live(&mut s, open, WALLET, &p)?
+        } else {
+            query::wallet_operations_live(&mut s, open, WALLET, &p)?
+        };
+        v.as_object_mut().unwrap().remove("workCost");
+        let next = v["nextCursor"].as_str().map(str::to_owned);
+        pages.push(v);
+        match next {
+            Some(c) => p.insert("cursor".into(), c),
+            None => return Ok(pages),
+        };
+    }
+}
+
+#[test]
+fn wallet_table_and_block_scan_agree_across_sealed_and_open_hours() -> Result<()> {
+    let dir = fixture(&[row(1, true), row(2, false), row(3, true)])?;
+    let live: Vec<Value> = (0..5).map(|l| live_row(OPEN, l, l % 2 == 0)).collect();
+    append(dir.path(), OPEN, &live[..3])?;
+    append(dir.path(), OPEN, &live[3..])?;
+    set_rx(dir.path(), OPEN * H + 30_000)?;
+    let open = OpenHours::new();
+    open.tick(dir.path(), query::now_ms())?;
+    let variants: Vec<(bool, query::Params)> = [false, true]
+        .into_iter()
+        .flat_map(|buys| {
+            [1, 2, 3, 10].map(|limit| {
+                (
+                    buys,
+                    window(START, OPEN * H + 30_000, &format!("&limit={limit}")),
+                )
+            })
+        })
+        .collect();
+    let mut scan = Vec::new();
+    for (buys, p) in &variants {
+        scan.push(wallet_pages(dir.path(), &open, *buys, p.clone())?);
+    }
+    // A cursor emitted by the block scan, to continue on the table.
+    let mut s = Store::snapshot(dir.path())?;
+    let first = query::wallet_operations_live(&mut s, &open, WALLET, &variants[0].1)?;
+    drop(s);
+    assert!(!wallet_trades::ready(&Store::snapshot(dir.path())?.db)?);
+    assert_eq!(wallet_trades::migrate(dir.path(), None)?["ready"], true);
+    for ((buys, p), before) in variants.iter().zip(&scan) {
+        assert_eq!(&wallet_pages(dir.path(), &open, *buys, p.clone())?, before);
+    }
+    // Sealed rows from the table, then the open hour from its journal.
+    let all: Vec<String> = scan[3].iter().flat_map(ords).collect();
+    assert_eq!(all.len(), 8);
+    assert!(all[..3].iter().all(|o| o.starts_with(&format!("{HOUR}:"))));
+    assert!(all[3..].iter().all(|o| o.starts_with(&format!("{OPEN}:"))));
+    let mut q = variants[0].1.clone();
+    q.insert(
+        "cursor".into(),
+        first["nextCursor"].as_str().unwrap().into(),
+    );
+    assert_eq!(wallet_pages(dir.path(), &open, false, q)?, scan[0][1..]);
+    // The table path decodes only the blocks of the page rows.
+    let mut s = Store::snapshot(dir.path())?;
+    query::wallet_operations_live(&mut s, &open, WALLET, &window(START, START + H, "&limit=1"))?;
+    assert_eq!(s.blocks_read, 1);
+    Ok(())
+}
+
+#[test]
+fn live_wallet_cursor_crosses_the_seal_onto_the_table() -> Result<()> {
+    let (since, until) = (START, START + 30_000);
+    let rows: Vec<Value> = (0..4).map(|l| live_row(HOUR, l, l % 2 == 0)).collect();
+    // While HOUR is open: page one comes from its journal.
+    let before = fixture(&[row(1, true)])?;
+    let db = rusqlite::Connection::open(before.path().join("index.sqlite"))?;
+    db.execute_batch(
+        "DELETE FROM hours; DELETE FROM blocks; DELETE FROM wallet_days; DELETE FROM token_days;",
+    )?;
+    fs::remove_dir_all(before.path().join("hours"))?;
+    append(before.path(), HOUR, &rows)?;
+    set_rx(before.path(), until)?;
+    let open = OpenHours::new();
+    open.tick(before.path(), query::now_ms())?;
+    let p = window(since, until, "&limit=2");
+    let first =
+        query::wallet_operations_live(&mut Store::snapshot(before.path())?, &open, WALLET, &p)?;
+    assert_eq!(ords(&first), [format!("{HOUR}:0:0"), format!("{HOUR}:1:0")]);
+    let cursor = first["nextCursor"].as_str().unwrap().to_owned();
+    let raw: Value = serde_json::from_slice(&B64.decode(&cursor)?)?;
+    assert_eq!(
+        (
+            raw["generation"].as_str(),
+            raw["since"].as_i64(),
+            raw["until"].as_i64()
+        ),
+        (Some("live"), Some(since), Some(until))
+    );
+    // HOUR is now sealed from the same journal, then indexed.
+    let after = fixture(&rows)?;
+    let db = rusqlite::Connection::open(after.path().join("index.sqlite"))?;
+    let none = OpenHours::new();
+    let mut q = parse_query("");
+    q.insert("cursor".into(), cursor);
+    let page = |q: &query::Params| -> Result<Value> {
+        let mut s = Store::snapshot(after.path())?;
+        let mut v = query::wallet_operations_live(&mut s, &none, WALLET, q)?;
+        v.as_object_mut().unwrap().remove("workCost");
+        Ok(v)
+    };
+    for (kept, ok) in [(None, true), (Some(0), true), (Some(1), false)] {
+        let mut receipt = json!({"identity":"(hour, _liveLine)","handoff_ms":HOUR * H});
+        match kept {
+            Some(k) => receipt["handoff_window_kept"] = k.into(),
+            None => receipt["handoff_ms"] = ((HOUR - 1) * H).into(),
+        }
+        db.execute("UPDATE hours SET receipt=?1", [receipt.to_string()])?;
+        // The receipt, `handoff_window_kept` included, is part of the hour revision.
+        assert!(!wallet_trades::ready(&db)?, "{receipt}");
+        let scan = page(&q);
+        assert_eq!(wallet_trades::migrate(after.path(), None)?["ready"], true);
+        let table = page(&q);
+        if ok {
+            let table = table?;
+            assert_eq!(ords(&table), [format!("{HOUR}:2:0"), format!("{HOUR}:3:0")]);
+            assert_eq!(table["nextCursor"], Value::Null);
+            assert_eq!(table, scan?);
+            let mut s = Store::snapshot(after.path())?;
+            query::wallet_operations_live(&mut s, &none, WALLET, &q)?;
+            assert_eq!(s.blocks_read, 2, "table path: one block per page row");
+        } else {
+            assert_eq!(code(scan.unwrap_err()), "cursor_expired");
+            assert_eq!(code(table.unwrap_err()), "cursor_expired");
+        }
+    }
     Ok(())
 }

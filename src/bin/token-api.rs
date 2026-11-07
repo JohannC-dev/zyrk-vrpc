@@ -78,7 +78,10 @@ fn main() -> Result<()> {
                 thread::spawn(move || {
                     let mut last = None;
                     while !stop.load(Ordering::Relaxed) {
-                        let error = open.tick(&dir, query::now_ms()).err().map(|e| format!("{e:#}"));
+                        let error = open
+                            .tick(&dir, query::now_ms())
+                            .err()
+                            .map(|e| format!("{e:#}"));
                         if error != last {
                             eprintln!("{}", json!({"open_hours_error":error}));
                             last = error;
