@@ -1,6 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Events } from "../events.js";
 import { ExecutionFailure } from "../protocol.js";
 import { bundle, fixture, perform, settle } from "./helpers.js";
 
@@ -94,7 +93,7 @@ for (const change of ["remove", "replace"] as const) {
         ),
       );
       polling = true;
-      const tick = perform(new Events(f.engine).tick());
+      const tick = perform(f.events().tick());
       await entered.promise;
       const job = f.engine.launch(
         "alice",

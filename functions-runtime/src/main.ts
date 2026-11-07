@@ -38,7 +38,12 @@ const Scheduler = Layer.effectDiscard(
   Effect.gen(function* () {
     yield* ApiServer;
     const engine = yield* EngineService;
-    const events = new Events(engine);
+    const events = new Events(
+      engine.store,
+      engine.upstream,
+      engine.options,
+      engine,
+    );
     // A cycle is never cut short: shutdown waits for it, then stops the engine.
     const cycle = Effect.uninterruptible(
       engine.tick().pipe(

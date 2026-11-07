@@ -88,7 +88,7 @@ interface Deployment {
  */
 export class Engine {
   readonly active = new Map<string, ActiveExecution>();
-  readonly deploying = new Set<string>();
+  private readonly deploying = new Set<string>();
   private stopping = false;
   private lastAccount = "";
   constructor(
@@ -106,7 +106,7 @@ export class Engine {
           });
         });
   }
-  key(account: string, program: string): string {
+  private key(account: string, program: string): string {
     return JSON.stringify([account, program]);
   }
   /**
@@ -212,6 +212,13 @@ export class Engine {
   static readonly make = step(
     (store: Store, upstream: Upstream) => new Engine(store, upstream),
   );
+  /**
+   * Whether a deployment of the program is running. Deploying programs accept
+   * no launches, pauses or event deliveries: this is the one place that rule is read.
+   */
+  isDeploying(account: string, program: string): boolean {
+    return this.deploying.has(this.key(account, program));
+  }
   readonly authorize = Effect.fnUntraced(function* (
     this: Engine,
     account: string,
@@ -393,7 +400,7 @@ export class Engine {
     const request = decodeLaunch(input);
     if (bytes(request) > this.options.inputBytes)
       throw fault("limit", "input_too_large");
-    if (this.deploying.has(this.key(account, programName)))
+    if (this.isDeploying(account, programName))
       throw fault("program", "deployment_in_progress");
     const previous = this.store.request(account, programName, token);
     if (previous) {
@@ -483,7 +490,7 @@ export class Engine {
       const eligible = waiting.filter(
         (job) =>
           !this.active.has(this.key(job.account, job.program)) &&
-          !this.deploying.has(this.key(job.account, job.program)),
+          !this.isDeploying(job.account, job.program),
       );
       const owners = [...new Set(eligible.map((j) => j.account))].sort();
       const owner =
@@ -514,7 +521,7 @@ export class Engine {
     if (
       this.stopping ||
       this.active.has(key) ||
-      this.deploying.has(key) ||
+      this.isDeploying(account, program) ||
       this.active.size + this.deploying.size >= this.options.concurrency
     )
       return;
@@ -907,7 +914,8 @@ export class Engine {
     progress: Pick<StoredSubscription, "cursor" | "nextAt" | "instance">,
     events: Json[],
   ): void {
-    if (this.deploying.has(this.key(program.account, program.name))) return;
+    // A deployment may have started while the caller was polling.
+    if (this.isDeploying(program.account, program.name)) return;
     this.store.transaction(() => {
       const current = this.store.program(program.account, program.name);
       if (!current || current.paused || current.version !== program.version)

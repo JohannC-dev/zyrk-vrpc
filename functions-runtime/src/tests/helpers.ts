@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Cause, Effect, Exit } from "effect";
 import { Store, type Job } from "../store.js";
 import { Engine } from "../engine.js";
+import { Events } from "../events.js";
 import type { Json } from "@johannc-dev/zyrk/contracts";
 import { ExecutionFailure, limits, type Rpc } from "../protocol.js";
 import { sandbox as runSandbox, type SandboxInput } from "../sandbox.js";
@@ -78,6 +79,7 @@ export function fixture(overrides: Partial<PromiseUpstream> = {}) {
   return {
     engine,
     store,
+    events: () => new Events(store, upstream, engine.options, engine),
     async close() {
       await perform(engine.stop());
       store.close();

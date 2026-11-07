@@ -175,7 +175,7 @@ const route = Effect.fnUntraced(function* (
       return ok(200, (yield* fx.jobs(account, program)).map(summary));
     if (path[3] === "pause" && path.length === 4 && method === "POST") {
       const payload = yield* decodeBody(request, PauseBody);
-      if (engine.deploying.has(engine.key(account, program)))
+      if (engine.isDeploying(account, program))
         return yield* fault("program", "deployment_in_progress");
       yield* fx.setPaused(stored, payload.paused);
       return ok(200, { paused: payload.paused });
