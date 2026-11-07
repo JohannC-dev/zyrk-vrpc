@@ -6,7 +6,7 @@ import {
   type StoredProgram,
   type StoredSubscription,
 } from "./store.js";
-import type { MarketEvent, PriceBinding } from "./upstream.js";
+import type { MarketEvent } from "./upstream.js";
 import {
   PriceLeases,
   leaseId,
@@ -127,16 +127,20 @@ export class Events {
   });
   /** Bounded catch-up shared by every sequenced source. */
   private drain = Effect.fnUntraced(function* <
-    T extends { publishSeq: number },
+    P extends Page<{ publishSeq: number }>,
     E,
   >(
     this: Events,
     sub: StoredSubscription,
     start: number,
     now: number,
-    page: (after: number, limit: number) => Effect.Effect<Page<T>, E>,
-    classify: (item: T) => Json[],
-  ): Effect.fn.Return<{ cursor: number; events: Json[] }, E | SourceError> {
+    page: (after: number, limit: number) => Effect.Effect<P, E>,
+    classify: (item: P["items"][number]) => Json[],
+  ): Effect.fn.Return<
+    /** `page` is the last one fetched: the freshest view of the source. */
+    { cursor: number; events: Json[]; page: P },
+    E | SourceError
+  > {
     let cursor = start;
     const events: Json[] = [];
     const head = yield* page(cursor, 1);
@@ -185,11 +189,11 @@ export class Events {
       });
       cursor = head.headSeq;
     }
-    const { items } = yield* page(
+    const last = yield* page(
       cursor,
       Math.min(maximum, this.engine.options.maxChildren),
     );
-    for (const item of items) {
+    for (const item of last.items) {
       if (item.publishSeq <= cursor)
         return yield* new SourceError({
           message: "Non-monotonic upstream event sequence",
@@ -204,7 +208,7 @@ export class Events {
       cursor = item.publishSeq;
       events.push(...classify(item));
     }
-    return { cursor, events };
+    return { cursor, events, page: last };
   });
   private market = Effect.fnUntraced(function* (
     this: Events,
@@ -241,55 +245,38 @@ export class Events {
   ) {
     const prices = this.prices;
     const id = leaseId(program.account, program.name, sub.name, trigger);
-    const lease = prices.lookup(id, now);
+    const lease = prices.prepare(id, sub, now);
     if (!("binding" in lease)) {
       const reason = lease.unavailable;
+      if (!reason) return;
       const status = { state: "unavailable", reason };
-      if (reason && prices.announce(id, status))
+      if (prices.announce(id, status))
         yield* attempt(() =>
           this.engine.commitEvents(
             program,
             sub,
             { cursor: sub.cursor, nextAt: sub.nextAt, instance: sub.instance },
-            [{ kind: "priceStatus", status: { state: "unavailable", reason } }],
+            [{ kind: "priceStatus", status }],
           ),
         );
       return;
     }
-    const { binding } = lease;
-    // A cursor only means something within one Rust instance: reconcile it once, here.
-    const events: Json[] = [];
-    let cursor = sub.cursor;
-    const recovered = prices.takeRecovered(id);
-    if (sub.instance !== binding.instance) {
-      if (sub.instance !== null)
-        events.push({
-          kind: "gap",
-          reason: "source_reset",
-          after: cursor,
-          fromInstance: sub.instance,
-          toInstance: binding.instance,
-          resumeAfter: binding.afterSeq,
-        });
-      cursor = binding.afterSeq;
-    } else if (recovered)
-      // A new lease may have recreated the rule and lost its episodes or coverage.
-      events.push({ kind: "gap", reason: "lease_recovery", after: cursor });
+    const { binding, cursor, preamble } = lease;
     const rule = priceRule(trigger);
-    let rules: readonly PriceBinding["status"][] = [binding.status];
-    const drained = yield* this.drain(
+    const outcome = yield* this.drain(
       sub,
       cursor,
       now,
       (after, limit) =>
-        this.engine.upstream.priceEvents(after, limit).pipe(
-          Effect.flatMap((page) => {
-            if (page.instance !== binding.instance)
-              return Effect.fail(new InstanceChanged());
-            rules = page.rules;
-            return Effect.succeed(page);
-          }),
-        ),
+        this.engine.upstream
+          .priceEvents(after, limit)
+          .pipe(
+            Effect.flatMap((page) =>
+              page.instance !== binding.instance
+                ? Effect.fail(new InstanceChanged())
+                : Effect.succeed(page),
+            ),
+          ),
       (item): Json[] => {
         if (item.type === "signal") {
           // Invalidated signals advance the cursor but are never delivered.
@@ -310,26 +297,30 @@ export class Events {
         ];
       },
     ).pipe(
+      Effect.map((drained) => ({ kind: "drained" as const, ...drained })),
       Effect.catchTag("InstanceChanged", () =>
-        Effect.sync(() => {
-          prices.forget(id);
-        }),
+        Effect.succeed({ kind: "instanceChanged" as const }),
       ),
     );
-    if (!drained) return;
-    events.push(...drained.events);
+    if (outcome.kind === "instanceChanged") {
+      // Rust restarted mid-read: drop the binding and rebind next round.
+      prices.forget(id);
+      return;
+    }
+    const events = [...preamble, ...outcome.events];
     const {
       ruleId: _ruleId,
       rule: _rule,
       ...status
-    } = rules.find((r) => r.ruleId === binding.ruleId) ?? binding.status;
+    } = outcome.page.rules.find((r) => r.ruleId === binding.ruleId) ??
+    binding.status;
     if (prices.announce(id, status))
       events.push({ kind: "priceStatus", status: toJson(status) });
     yield* attempt(() =>
       this.engine.commitEvents(
         program,
         sub,
-        { cursor: drained.cursor, nextAt: now, instance: binding.instance },
+        { cursor: outcome.cursor, nextAt: now, instance: binding.instance },
         events,
       ),
     );
