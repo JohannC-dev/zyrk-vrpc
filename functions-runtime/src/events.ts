@@ -3,10 +3,12 @@ import type { Engine } from "./engine.js";
 import { Json } from "@johannc-dev/zyrk/contracts";
 import {
   attempt,
+  type Store,
   type StoredProgram,
   type StoredSubscription,
 } from "./store.js";
-import type { MarketEvent, PriceBinding } from "./upstream.js";
+import type { Limits } from "./protocol.js";
+import type { MarketEvent, PriceBinding, Upstream } from "./upstream.js";
 import {
   PriceLeases,
   leaseId,
@@ -37,8 +39,13 @@ const toJson = Schema.decodeUnknownSync(Json);
 export class Events {
   private busy = false;
   readonly prices: PriceLeases;
-  constructor(private readonly engine: Engine) {
-    this.prices = new PriceLeases(engine.upstream);
+  constructor(
+    private readonly store: Store,
+    private readonly upstream: Upstream,
+    private readonly options: Limits,
+    private readonly engine: Pick<Engine, "commitEvents" | "isDeploying">,
+  ) {
+    this.prices = new PriceLeases(upstream);
   }
   /** One polling round over every active subscription; rounds never overlap. */
   readonly tick = Effect.fnUntraced(function* (this: Events, now = Date.now()) {
@@ -51,18 +58,19 @@ export class Events {
         deploying: boolean;
       }[] = [];
       const permitted = new Map<string, boolean>();
-      for (const program of this.engine.store.programs()) {
+      for (const program of this.store.programs()) {
         if (program.paused) continue;
         if (!permitted.has(program.account))
           permitted.set(
             program.account,
-            yield* this.engine.upstream.allowed(program.account),
+            yield* this.upstream.allowed(program.account),
           );
         if (!permitted.get(program.account)) continue;
-        const deploying = this.engine.deploying.has(
-          this.engine.key(program.account, program.name),
+        const deploying = this.engine.isDeploying(
+          program.account,
+          program.name,
         );
-        for (const sub of this.engine.store.subscriptions(
+        for (const sub of this.store.subscriptions(
           program.account,
           program.name,
         ))
@@ -82,7 +90,7 @@ export class Events {
               ]
             : [],
         ),
-        this.engine.options.maxPriceSubscriptionsPerAccount,
+        this.options.maxPriceSubscriptionsPerAccount,
       );
       yield* this.prices
         .sync(plan, now)
@@ -95,7 +103,7 @@ export class Events {
         // Backpressure keeps one pending delivery per subscription; the source cursor records the backlog.
         if (
           deploying ||
-          this.engine.store.hasActiveSubscriptionJob(
+          this.store.hasActiveSubscriptionJob(
             program.account,
             program.name,
             sub.name,
@@ -149,10 +157,7 @@ export class Events {
       });
       cursor = head.headSeq;
     }
-    const maximum = Math.min(
-      sub.maxReplayEvents,
-      this.engine.options.maxReplayEvents,
-    );
+    const maximum = Math.min(sub.maxReplayEvents, this.options.maxReplayEvents);
     if (head.headSeq - cursor > maximum) {
       events.push({
         kind: "gap",
@@ -187,7 +192,7 @@ export class Events {
     }
     const { items } = yield* page(
       cursor,
-      Math.min(maximum, this.engine.options.maxChildren),
+      Math.min(maximum, this.options.maxChildren),
     );
     for (const item of items) {
       if (item.publishSeq <= cursor)
@@ -212,7 +217,7 @@ export class Events {
     sub: StoredSubscription,
     now: number,
   ) {
-    const upstream = this.engine.upstream;
+    const upstream = this.upstream;
     const { cursor, events } = yield* this.drain(
       sub,
       sub.cursor,
@@ -282,7 +287,7 @@ export class Events {
       cursor,
       now,
       (after, limit) =>
-        this.engine.upstream.priceEvents(after, limit).pipe(
+        this.upstream.priceEvents(after, limit).pipe(
           Effect.flatMap((page) => {
             if (page.instance !== binding.instance)
               return Effect.fail(new InstanceChanged());
@@ -342,10 +347,7 @@ export class Events {
     if (sub.trigger.kind !== "interval" || sub.nextAt > now) return;
     const every = sub.trigger.everyMs;
     const due = Math.floor((now - sub.nextAt) / every) + 1;
-    const max = Math.min(
-      sub.maxReplayEvents,
-      this.engine.options.maxReplayEvents,
-    );
+    const max = Math.min(sub.maxReplayEvents, this.options.maxReplayEvents);
     const count = sub.recovery === "latest" ? 1 : Math.min(due, max);
     const events: Json[] = [];
     if (due > count)

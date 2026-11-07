@@ -113,7 +113,7 @@ test("price subscriptions lease their rule and deliver only matching live signal
         ),
       ),
     );
-    const events = new Events(f.engine);
+    const events = f.events();
     assert.deepEqual(await deliver(f, events), [
       {
         kind: "priceStatus",
@@ -195,7 +195,7 @@ test("token rules ignore other mints and rejected leases are reported once", asy
         ),
       ),
     );
-    const events = new Events(f.engine);
+    const events = f.events();
     await perform(events.tick());
     const jobs = f.store.activeJobs();
     assert.equal(jobs.length, 2);

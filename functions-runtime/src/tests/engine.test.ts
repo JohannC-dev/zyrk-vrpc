@@ -1,7 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Engine } from "../engine.js";
-import { Events } from "../events.js";
 import { ExecutionFailure, fault, limits } from "../protocol.js";
 import type { MarketEvent } from "../upstream.js";
 
@@ -347,7 +346,7 @@ test("subscriptions catch up with a bounded gap and persist cursor with work", a
       ),
     );
     head = 5;
-    const events = new Events(f.engine);
+    const events = f.events();
     await perform(events.tick());
     const job = f.store.activeJobs()[0];
     assert.ok(job);

@@ -183,7 +183,7 @@ const route = Effect.fnUntraced(function* (
       );
     if (path[3] === "pause" && path.length === 4 && method === "POST") {
       const payload = yield* decodeBody(request, PauseBody);
-      if (engine.deploying.has(engine.key(account, program)))
+      if (engine.isDeploying(account, program))
         return yield* fault("program", "deployment_in_progress");
       yield* attempt(() =>
         store.putProgram({ ...stored, paused: payload.paused }),
