@@ -255,7 +255,7 @@ fn stale_pointer_to_another_line_is_an_error_not_another_trade() -> Result<()> {
 }
 
 #[test]
-fn skipped_operations_of_other_traders_no_longer_mark_a_wallet_partial() -> Result<()> {
+fn skipped_operations_of_other_traders_never_mark_a_wallet_partial() -> Result<()> {
     let other = bs58::encode([8u8; 32]).into_string();
     let mut mixed = row(1, true);
     let mut bad = mixed["breakdown"][0].clone();
@@ -263,14 +263,22 @@ fn skipped_operations_of_other_traders_no_longer_mark_a_wallet_partial() -> Resu
     bad["tokenAmount"] = "invalid".into();
     mixed["breakdown"].as_array_mut().unwrap().push(bad);
     let dir = fixture(&[mixed, row(2, false)])?;
-    // Block scan: the other trader's rejected operation marks this wallet partial.
+    let mut p = params();
+    p.insert("allow_partial".into(), "true".into());
+    let read = |w: &str, p: &query::Params| -> Result<Value> {
+        let mut v = query::wallet_operations(&mut store(dir.path())?, w, p)?;
+        v.as_object_mut().unwrap().remove("workCost");
+        Ok(v)
+    };
+    // Same counting before (block scan) and after (table) the migration.
+    let before = (read(WALLET, &params())?, read(&other, &p)?);
     assert_eq!(
-        code(query::wallet_operations(&mut store(dir.path())?, WALLET, &params()).unwrap_err()),
+        code(query::wallet_operations(&mut store(dir.path())?, &other, &params()).unwrap_err()),
         "partial_coverage"
     );
     wallet_trades::migrate(dir.path(), None)?;
-    let mut s = store(dir.path())?;
-    let mine = query::wallet_operations(&mut s, WALLET, &params())?;
+    let (mine, theirs) = (read(WALLET, &params())?, read(&other, &p)?);
+    assert_eq!((&mine, &theirs), (&before.0, &before.1));
     assert_eq!(
         (
             mine["partial"].as_bool(),
@@ -281,12 +289,9 @@ fn skipped_operations_of_other_traders_no_longer_mark_a_wallet_partial() -> Resu
     assert_eq!(mine["coverage"]["normalizationSkipped"], 0);
     assert_eq!(mine["items"].as_array().unwrap().len(), 2);
     assert_eq!(
-        code(query::wallet_operations(&mut s, &other, &params()).unwrap_err()),
+        code(query::wallet_operations(&mut store(dir.path())?, &other, &params()).unwrap_err()),
         "partial_coverage"
     );
-    let mut p = params();
-    p.insert("allow_partial".into(), "true".into());
-    let theirs = query::wallet_operations(&mut s, &other, &p)?;
     assert_eq!(theirs["coverage"]["normalizationSkipped"], 1);
     assert_eq!(theirs["items"], serde_json::json!([]));
     Ok(())

@@ -122,7 +122,9 @@ ouvertes restent lues dans leur journal par `OpenHours`. Les curseurs
 (`since`/`until`, `generation: "live"`, validité après scellement via
 `sealed_from_live`) sont donc les mêmes sur les deux chemins, et un curseur
 passe de l'un à l'autre. La ligne qui ne sert qu'à poser `more` n'est pas
-décodée. `workCost.blocksRead` est le seul champ qui diffère.
+décodée. Seul `workCost` diffère : `blocksRead`, et `tableHours`, le nombre
+d'heures scellées servies par la table pour la page (0 sur le parcours des
+blocs).
 
 Écriture : `build` et `append_hour` (scellement live, import d'archive,
 réparation) remplissent la table dans la transaction de `hours`, `token_days`
@@ -144,16 +146,21 @@ table.** Un ancien binaire qui réécrit une heure en gardant exactement la mêm
 révision ne serait pas détecté. Un rollback doit donc être suivi d'un
 `index-wallet-trades`, qui réindexe les heures dont la révision a changé.
 
-Différence de sens assumée : `normalizationSkipped`, donc `complete` et
-`partial`, d'une page wallet ne compte plus que les opérations rejetées **de
-ce wallet**, entre le curseur et la fin de la page, pour les heures scellées
-lues par la table ; les heures ouvertes comptent encore toutes les lignes
-parcourues dans le journal. L'ancien parcours comptait
-aussi les rejets d'autres traders présents dans les mêmes blocs, et toute
-l'heure d'arrêt. Une op malformée d'un autre trader dans la même ligne rendait
-donc la page `409 partial_coverage`. Elle est désormais complète. C'est testé
-dans `tests/wallet_trades.rs` et décrit dans CONTRACT.md. Hors de ce cas, les
-pages des fixtures sont identiques champ par champ.
+Rejets de normalisation : `normalizationSkipped`, donc `complete`,
+`provisional` et `partial`, d'une page wallet ne compte que les opérations
+rejetées **de ce wallet**, selon la règle de `wallet_trades::row_trades`
+(trader et action `buy`/`sell` du `breakdown` brut, y compris pour une ligne
+sans horodatage ou sans ligne fournisseur). Sont comptées celles de la
+fenêtre, après le curseur, jusqu'à la dernière opération renvoyée. Le
+parcours des blocs et les heures ouvertes appliquent la même règle via
+`Scan::row` : chaque chemin collecte les clés `(hour, line, op)` des rejets, et
+`query::page` coupe à la fin de la page. Les trois chemins donnent le même
+décompte. Avant ce changement, le parcours comptait aussi les rejets d'autres
+traders présents dans les mêmes blocs, et toute l'heure d'arrêt : une op
+malformée d'un autre trader dans la même ligne rendait la page
+`409 partial_coverage`. Elle est désormais complète. C'est testé dans
+`tests/wallet_trades.rs` et `tests/open_hours.rs`. Les pages de token ne
+changent pas.
 
 Migration d'une base existante : `history2 index-wallet-trades OUT
 [--max-hours N]`. Les heures sont traitées de la plus récente à la plus ancienne,

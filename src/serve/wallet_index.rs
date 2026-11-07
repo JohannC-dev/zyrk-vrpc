@@ -4,7 +4,7 @@
 //! those of the block scan.
 use super::{
     ops,
-    query::{HOUR, check_work, operation, provider_line},
+    query::{HOUR, SkipKey, check_work, operation, provider_line, wallet_skip},
 };
 use crate::{
     thp2::Store,
@@ -21,6 +21,7 @@ pub(super) struct Index<'a> {
     buys: bool,
     since: i64,
     until: i64,
+    after: Option<(i64, u64, u64)>,
 }
 
 impl<'a> Index<'a> {
@@ -32,6 +33,7 @@ impl<'a> Index<'a> {
         buys: bool,
         since: i64,
         until: i64,
+        after: Option<(i64, u64, u64)>,
     ) -> Result<Option<Self>> {
         // Same hour range as the day postings of the block scan.
         let lo = (since / HOUR / 24 - 1) * 24;
@@ -45,48 +47,53 @@ impl<'a> Index<'a> {
             buys,
             since,
             until,
+            after,
         }))
     }
 
     /// Adds to `out` the first `need` operations of one sealed hour after
-    /// `after`, in (line, op) order; `need` counts the row past the page end,
-    /// which `query::page` never returns. Returns the wallet's rejected operations
-    /// met before the page end.
+    /// the page cursor, in (line, op) order; `need` counts the row past the page end,
+    /// which `query::page` never returns. Adds to `skipped` the wallet's rejected
+    /// operations met before that row; `query::page` keeps those up to the page end.
+    /// `work` is the start time and the journal frames already decoded.
     pub(super) fn hour(
         &self,
         s: &mut Store,
         hour: i64,
-        after: Option<(i64, u64, u64)>,
         need: usize,
-        start: Instant,
+        (start, frames_read): (Instant, u64),
         out: &mut BTreeMap<(i64, u64, u64), Value>,
-    ) -> Result<u64> {
-        let Some(id) = self.id else { return Ok(0) };
-        let (line, op) = match after {
+        skipped: &mut Vec<SkipKey>,
+    ) -> Result<()> {
+        let Some(id) = self.id else { return Ok(()) };
+        let (line, op) = match self.after {
             Some(a) if a.0 == hour => (a.1 as i64, a.2 as i64),
             _ => (i64::MIN, -1),
         };
         let mut found: Vec<(u64, u64, u32, usize)> = Vec::new();
-        let mut skipped = 0u64;
         {
             let mut st = s.db.prepare_cached(
                 "SELECT line,op,ts,side,blk,pos FROM wallet_trades
                  WHERE wallet=?1 AND hour=?2 AND (line,op)>(?3,?4) ORDER BY line,op",
             )?;
             let mut q = st.query(params![id, hour, line, op])?;
-            let in_window = |t: i64| t >= self.since && t < self.until;
-            while let Some(row) = q.next()? {
-                let ts = row.get::<_, Option<i64>>(2)?.map(|o| hour * HOUR + o);
+            while found.len() < need
+                && let Some(row) = q.next()?
+            {
+                let offset = row.get::<_, Option<i64>>(2)?;
                 let side: i64 = row.get(3)?;
                 if side == SKIPPED {
-                    skipped += u64::from(ts.is_none_or(in_window));
+                    let (line, op) = (row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as u64);
+                    skipped.extend(wallet_skip(
+                        self.since, self.until, self.after, hour, line, op, offset,
+                    ));
                     continue;
                 }
-                if !ts.is_some_and(in_window) || (self.buys && side != BUY) {
+                let in_window = offset
+                    .map(|o| hour * HOUR + o)
+                    .is_some_and(|t| t >= self.since && t < self.until);
+                if !in_window || (self.buys && side != BUY) {
                     continue;
-                }
-                if found.len() == need {
-                    break;
                 }
                 found.push((
                     row.get::<_, i64>(0)? as u64,
@@ -106,7 +113,7 @@ impl<'a> Index<'a> {
         found.sort_by_key(|f| f.2);
         let mut ops = Vec::new();
         for (line, op, blk, pos) in found {
-            check_work(start, s.blocks_read)?;
+            check_work(start, s.blocks_read + frames_read)?;
             let row = s
                 .block(hour, blk)?
                 .1
@@ -128,6 +135,6 @@ impl<'a> Index<'a> {
             };
             out.insert((hour, line, op), operation(o, hour, line, source));
         }
-        Ok(skipped)
+        Ok(())
     }
 }

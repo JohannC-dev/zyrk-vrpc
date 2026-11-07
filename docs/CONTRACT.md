@@ -66,14 +66,17 @@ demander `allow_partial=true` ou réessayer. La couverture expose
 `sealedUntilMs`, `liveUntilMs`, `unsealed`, `provisional`, `retentionHorizonMs`,
 les heures absentes, les `gaps` du collecteur et les erreurs de normalisation
 rencontrées.
-Pour `wallets/{w}/buys` et `wallets/{w}/operations`, sur les heures scellées
-lues par `wallet_trades`, `normalizationSkipped` (et donc `complete`/`partial`)
-ne compte que les opérations achat/vente **de ce wallet** rejetées par la
-normalisation, entre le curseur et la fin de la page. Une opération malformée
-d'un autre trader, même dans la même ligne ou le même bloc, ne rend plus la
-page du wallet incomplète. Les heures ouvertes, l'ancien chemin (table pas
-encore migrée) et les listes par token gardent le décompte de toutes les
-lignes parcourues.
+Pour `wallets/{w}/buys` et `wallets/{w}/operations`, `normalizationSkipped`
+(et donc `complete`/`partial`/`provisional`) ne compte que les opérations
+achat/vente **de ce wallet** rejetées par la normalisation : trader et action
+`buy`/`sell` lus dans le `breakdown` brut, horodatage dans la fenêtre (ou
+absent), après le curseur et jusqu'à la dernière opération renvoyée par la page
+(toute la fenêtre restante sur la dernière page). Une opération malformée d'un
+autre trader, même dans la même ligne ou le même bloc, ne rend pas la page du
+wallet incomplète. La règle est la même pour les heures scellées, lues par
+`wallet_trades` ou par les blocs, et pour les heures ouvertes. La migration ne
+change donc ni ce décompte ni les pages. Les listes par token comptent toutes
+les opérations rejetées des lignes du token parcourues.
 Les anciens compteurs de finalité sont retirés.
 
 Pendant la collecte automatique, les heures manquantes dans la rétention ou

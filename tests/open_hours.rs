@@ -484,30 +484,50 @@ fn only_the_newest_open_hours_are_indexed() -> Result<()> {
     Ok(())
 }
 
-/// Every page of a wallet scope through the live routes, without `workCost`
-/// (the table decodes fewer blocks by design).
-fn wallet_pages(
+/// Every page of a wallet scope through the live routes, errors included,
+/// without `workCost` (the table decodes fewer blocks by design), and the
+/// number of sealed hours the table served over all pages.
+fn wallet_pages_of(
     dir: &Path,
     open: &OpenHours,
+    wallet: &str,
     buys: bool,
     mut p: query::Params,
-) -> Result<Vec<Value>> {
+) -> Result<(Vec<Value>, u64)> {
     let mut pages = Vec::new();
+    let mut table_hours = 0;
     loop {
         let mut s = Store::snapshot(dir)?;
-        let mut v = if buys {
-            query::wallet_buys_live(&mut s, open, WALLET, &p)?
+        let v = if buys {
+            query::wallet_buys_live(&mut s, open, wallet, &p)
         } else {
-            query::wallet_operations_live(&mut s, open, WALLET, &p)?
+            query::wallet_operations_live(&mut s, open, wallet, &p)
         };
+        let mut v = match v {
+            Ok(v) => v,
+            Err(e) => {
+                let e = e.downcast::<ApiError>()?;
+                pages.push(json!({"error":e.code,"status":e.status,"detail":e.detail}));
+                return Ok((pages, table_hours));
+            }
+        };
+        table_hours += v["workCost"]["tableHours"].as_u64().unwrap();
         v.as_object_mut().unwrap().remove("workCost");
         let next = v["nextCursor"].as_str().map(str::to_owned);
         pages.push(v);
         match next {
             Some(c) => p.insert("cursor".into(), c),
-            None => return Ok(pages),
+            None => return Ok((pages, table_hours)),
         };
     }
+}
+fn wallet_pages(
+    dir: &Path,
+    open: &OpenHours,
+    buys: bool,
+    p: query::Params,
+) -> Result<(Vec<Value>, u64)> {
+    wallet_pages_of(dir, open, WALLET, buys, p)
 }
 
 #[test]
@@ -532,7 +552,9 @@ fn wallet_table_and_block_scan_agree_across_sealed_and_open_hours() -> Result<()
         .collect();
     let mut scan = Vec::new();
     for (buys, p) in &variants {
-        scan.push(wallet_pages(dir.path(), &open, *buys, p.clone())?);
+        let (pages, table_hours) = wallet_pages(dir.path(), &open, *buys, p.clone())?;
+        assert_eq!(table_hours, 0, "not migrated: block scan only");
+        scan.push(pages);
     }
     // A cursor emitted by the block scan, to continue on the table.
     let mut s = Store::snapshot(dir.path())?;
@@ -541,7 +563,10 @@ fn wallet_table_and_block_scan_agree_across_sealed_and_open_hours() -> Result<()
     assert!(!wallet_trades::ready(&Store::snapshot(dir.path())?.db)?);
     assert_eq!(wallet_trades::migrate(dir.path(), None)?["ready"], true);
     for ((buys, p), before) in variants.iter().zip(&scan) {
-        assert_eq!(&wallet_pages(dir.path(), &open, *buys, p.clone())?, before);
+        let (pages, table_hours) = wallet_pages(dir.path(), &open, *buys, p.clone())?;
+        assert_eq!(&pages, before);
+        // HOUR is sealed and read from the table on its page(s); OPEN never is.
+        assert!(table_hours >= 1, "the table served the sealed hour");
     }
     // Sealed rows from the table, then the open hour from its journal.
     let all: Vec<String> = scan[3].iter().flat_map(ords).collect();
@@ -553,7 +578,10 @@ fn wallet_table_and_block_scan_agree_across_sealed_and_open_hours() -> Result<()
         "cursor".into(),
         first["nextCursor"].as_str().unwrap().into(),
     );
-    assert_eq!(wallet_pages(dir.path(), &open, false, q)?, scan[0][1..]);
+    let (rest, table_hours) = wallet_pages(dir.path(), &open, false, q)?;
+    assert_eq!(rest, scan[0][1..]);
+    // Pages 2-3 read HOUR:2 and HOUR:3; page 4 revisits HOUR after its cursor.
+    assert_eq!(table_hours, 3, "every page touching HOUR used the table");
     // The table path decodes only the blocks of the page rows.
     let mut s = Store::snapshot(dir.path())?;
     query::wallet_operations_live(&mut s, &open, WALLET, &window(START, START + H, "&limit=1"))?;
@@ -596,11 +624,12 @@ fn live_wallet_cursor_crosses_the_seal_onto_the_table() -> Result<()> {
     let none = OpenHours::new();
     let mut q = parse_query("");
     q.insert("cursor".into(), cursor);
-    let page = |q: &query::Params| -> Result<Value> {
+    let page = |q: &query::Params| -> Result<(Value, u64)> {
         let mut s = Store::snapshot(after.path())?;
         let mut v = query::wallet_operations_live(&mut s, &none, WALLET, q)?;
+        let table_hours = v["workCost"]["tableHours"].as_u64().unwrap();
         v.as_object_mut().unwrap().remove("workCost");
-        Ok(v)
+        Ok((v, table_hours))
     };
     for (kept, ok) in [(None, true), (Some(0), true), (Some(1), false)] {
         let mut receipt = json!({"identity":"(hour, _liveLine)","handoff_ms":HOUR * H});
@@ -615,10 +644,15 @@ fn live_wallet_cursor_crosses_the_seal_onto_the_table() -> Result<()> {
         assert_eq!(wallet_trades::migrate(after.path(), None)?["ready"], true);
         let table = page(&q);
         if ok {
-            let table = table?;
+            let ((table, by_table), (scan, by_scan)) = (table?, scan?);
             assert_eq!(ords(&table), [format!("{HOUR}:2:0"), format!("{HOUR}:3:0")]);
             assert_eq!(table["nextCursor"], Value::Null);
-            assert_eq!(table, scan?);
+            assert_eq!(table, scan);
+            assert_eq!(
+                (by_scan, by_table),
+                (0, 1),
+                "stale revision scans, ready reads the table"
+            );
             let mut s = Store::snapshot(after.path())?;
             query::wallet_operations_live(&mut s, &none, WALLET, &q)?;
             assert_eq!(s.blocks_read, 2, "table path: one block per page row");
@@ -627,5 +661,107 @@ fn live_wallet_cursor_crosses_the_seal_onto_the_table() -> Result<()> {
             assert_eq!(code(table.unwrap_err()), "cursor_expired");
         }
     }
+    Ok(())
+}
+
+/// A rejected operation of the wallet and one of another trader, in the same
+/// row (same block or frame), in a sealed hour and in the open hour.
+#[test]
+fn rejected_operations_count_the_same_on_table_block_scan_and_open_hours() -> Result<()> {
+    let other = bs58::encode([8u8; 32]).into_string();
+    let rejected = |mut r: Value, other_too: bool| {
+        let mut mine = r["breakdown"][0].clone();
+        mine["tokenAmount"] = "invalid".into();
+        let mut theirs = mine.clone();
+        theirs["trader"] = other.clone().into();
+        let ops = r["breakdown"].as_array_mut().unwrap();
+        ops.push(mine);
+        if other_too {
+            ops.push(theirs);
+        }
+        r
+    };
+    let dir = fixture(&[rejected(row(1, true), true), row(2, false), row(3, true)])?;
+    append(
+        dir.path(),
+        OPEN,
+        &[
+            live_row(OPEN, 0, true),
+            rejected(live_row(OPEN, 1, false), false),
+            live_row(OPEN, 2, true),
+        ],
+    )?;
+    set_rx(dir.path(), OPEN * H + 30_000)?;
+    let open = OpenHours::new();
+    open.tick(dir.path(), query::now_ms())?;
+    let mut variants = Vec::new();
+    for wallet in [WALLET, other.as_str()] {
+        for buys in [false, true] {
+            for limit in [1, 2, 3, 10] {
+                for partial in ["", "&allow_partial=true"] {
+                    let extra = format!("&limit={limit}{partial}");
+                    variants.push((wallet, buys, window(START, OPEN * H + 30_000, &extra)));
+                }
+            }
+        }
+    }
+    let run = |by_table: bool| -> Result<Vec<Vec<Value>>> {
+        let mut out = Vec::new();
+        for (wallet, buys, p) in &variants {
+            let (pages, table_hours) =
+                wallet_pages_of(dir.path(), &open, wallet, *buys, p.clone())?;
+            if !by_table {
+                assert_eq!(table_hours, 0);
+            } else if pages.iter().any(|v| v["error"].is_null()) {
+                assert!(table_hours >= 1, "table served HOUR for {wallet}");
+            }
+            out.push(pages);
+        }
+        Ok(out)
+    };
+    let scan = run(false)?;
+    assert_eq!(wallet_trades::migrate(dir.path(), None)?["ready"], true);
+    assert_eq!(run(true)?, scan);
+    let skipped = |pages: &[Value]| -> Vec<(u64, bool)> {
+        pages
+            .iter()
+            .map(|v| {
+                let c = &v["coverage"];
+                (
+                    c["normalizationSkipped"].as_u64().unwrap_or(0),
+                    c["complete"] == true,
+                )
+            })
+            .collect()
+    };
+    // Whole window, one page: the wallet's two rejected ops, the other's one.
+    let all = window(START, OPEN * H + 30_000, "&limit=10&allow_partial=true");
+    let (mine, _) = wallet_pages(dir.path(), &open, false, all.clone())?;
+    assert_eq!(skipped(&mine), [(2, false)]);
+    let (theirs, _) = wallet_pages_of(dir.path(), &open, &other, false, all)?;
+    assert_eq!(skipped(&theirs), [(1, false)]);
+    assert_eq!(theirs[0]["items"], json!([]));
+    // Without allow_partial the wallet's own rejected op is still refused.
+    let (strict, _) = wallet_pages(
+        dir.path(),
+        &open,
+        false,
+        window(START, OPEN * H + 30_000, ""),
+    )?;
+    assert_eq!(strict[0]["error"], "partial_coverage");
+    // Page by page: a rejected op counts only once the page reaches it.
+    let (pages, _) = wallet_pages(
+        dir.path(),
+        &open,
+        false,
+        window(START, OPEN * H + 30_000, "&limit=1&allow_partial=true"),
+    )?;
+    let per_page = skipped(&pages);
+    assert_eq!(
+        per_page[0],
+        (0, true),
+        "HOUR:1:0 only, before its rejected op"
+    );
+    assert_eq!(per_page.iter().map(|p| p.0).sum::<u64>(), 2);
     Ok(())
 }

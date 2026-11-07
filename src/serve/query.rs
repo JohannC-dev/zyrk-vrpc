@@ -7,6 +7,7 @@ use super::{
 use crate::{
     history::{AGG_SCALE, Curves, dec, dec_text},
     thp2::{Store, parse_entries, parse_postings},
+    wallet_trades,
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -306,25 +307,77 @@ struct Scan<'a> {
     since: i64,
     until: i64,
     after: Option<(i64, u64, u64)>,
+    /// Token scope: every rejected operation of the rows read.
     skipped: u64,
+    /// Wallet scope: rejected operations of this wallet after the cursor.
+    wallet_skipped: Vec<SkipKey>,
+    trades: Vec<(String, wallet_trades::Trade)>,
+}
+/// `(hour, line, op)` of a rejected operation; `line` is negative for a row
+/// without provider line, as in `wallet_trades`.
+pub(super) type SkipKey = (i64, i64, u64);
+/// Rejected operations of a wallet counted by a page: in the window, after the
+/// cursor. Same rule as `wallet_trades` (trader and buy/sell action from the raw
+/// breakdown), so the block scan, the open hours and the table agree.
+pub(super) fn wallet_skip(
+    since: i64,
+    until: i64,
+    after: Option<(i64, u64, u64)>,
+    hour: i64,
+    line: i64,
+    op: u64,
+    ts_offset: Option<i64>,
+) -> Option<SkipKey> {
+    let k = (hour, line, op);
+    let in_window = ts_offset.is_none_or(|o| (since..until).contains(&(hour * HOUR + o)));
+    let after_cursor = after.is_none_or(|a| k > (a.0, a.1 as i64, a.2));
+    (in_window && after_cursor).then_some(k)
 }
 impl Scan<'_> {
     /// Operations of one row selected by the scope, keyed by provider order.
-    fn row(&mut self, row: &Value, hour: i64, out: &mut BTreeMap<(i64, u64, u64), Value>) {
+    /// `(blk, pos)` locate the row, as in `wallet_trades`.
+    fn row(
+        &mut self,
+        row: &Value,
+        hour: i64,
+        (blk, pos): (u32, u32),
+        out: &mut BTreeMap<(i64, u64, u64), Value>,
+    ) {
+        if self.wallet {
+            self.trades.clear();
+            wallet_trades::row_trades(row, hour, blk, pos, &mut self.trades);
+            for (w, t) in &self.trades {
+                if w == self.key && t.side == wallet_trades::SKIPPED {
+                    self.wallet_skipped.extend(wallet_skip(
+                        self.since,
+                        self.until,
+                        self.after,
+                        hour,
+                        t.line,
+                        u64::from(t.op),
+                        t.ts_offset,
+                    ));
+                }
+            }
+        }
+        let token = !self.wallet;
         let Some(ts) = row["timestamp"].as_i64() else {
-            self.skipped += 1;
+            self.skipped += u64::from(token);
             return;
         };
         if ts < self.since || ts >= self.until || (!self.wallet && row["mint"] != self.key) {
             return;
         }
         let Some(line) = provider_line(row) else {
-            self.skipped += 1;
+            self.skipped += u64::from(token);
             return;
         };
         let live = row.get("_liveLine").is_some();
         let mut ops = Vec::new();
-        self.skipped += ops::row_ops(row, &mut ops).skipped_ops;
+        let rejected = ops::row_ops(row, &mut ops).skipped_ops;
+        if token {
+            self.skipped += rejected;
+        }
         for op in ops {
             if self.wallet
                 && (op.trader.as_deref() != Some(self.key) || (self.buys && op.side != Side::Buy))
@@ -404,6 +457,8 @@ fn page(
         until,
         after: after_key,
         skipped: 0,
+        wallet_skipped: Vec::new(),
+        trades: Vec::new(),
     };
     // Sealed hours win over a journal still lingering after its seal.
     let mut sources: BTreeMap<i64, Option<BTreeSet<u32>>> = postings(s, key, wallet, since, until)?
@@ -416,11 +471,11 @@ fn page(
     // Sealed wallet hours read their page rows from `wallet_trades` when every
     // stored hour around the window is indexed at its current revision.
     let indexed = if wallet {
-        super::wallet_index::Index::new(s, key, buys, since, until)?
+        super::wallet_index::Index::new(s, key, buys, since, until, after_key)?
     } else {
         None
     };
-    let mut table_skipped = 0u64;
+    let mut table_hours = 0u64;
     let mut items = Vec::new();
     let mut last = None;
     let mut more = false;
@@ -435,20 +490,21 @@ fn page(
             // Keep only the next page from each hour while scanning its postings.
             Some(_) if indexed.is_some() => {
                 let need = lim + 1 - items.len();
-                table_skipped += indexed.as_ref().unwrap().hour(
+                table_hours += 1;
+                indexed.as_ref().unwrap().hour(
                     s,
                     hour,
-                    after_key,
                     need,
-                    start,
+                    (start, frames_read),
                     &mut selected,
+                    &mut scan.wallet_skipped,
                 )?;
             }
             Some(blocks) => {
                 for block in blocks {
                     check_work(start, s.blocks_read + frames_read)?;
-                    for row in s.block(hour, block)?.1 {
-                        scan.row(row, hour, &mut selected);
+                    for (pos, row) in s.block(hour, block)?.1.iter().enumerate() {
+                        scan.row(row, hour, (block, pos as u32), &mut selected);
                         while selected.len() > lim + 1 {
                             selected.pop_last();
                         }
@@ -476,7 +532,8 @@ fn page(
                     check_work(start, s.blocks_read + frames_read)?;
                     let row: Value =
                         serde_json::from_slice(&raw[r.start as usize..(r.start + r.len) as usize])?;
-                    scan.row(&row, hour, &mut selected);
+                    // Journal rows always carry a line: (blk, pos) is never used.
+                    scan.row(&row, hour, (r.frame, 0), &mut selected);
                 }
             }
         }
@@ -492,7 +549,18 @@ fn page(
             break;
         }
     }
-    let skipped = scan.skipped + table_skipped;
+    // Wallet scope: up to the last returned operation, whatever the path.
+    let skipped = if wallet {
+        let end = last
+            .filter(|_| more)
+            .map(|(h, line, op): (i64, u64, u64)| (h, line as i64, op));
+        scan.wallet_skipped
+            .iter()
+            .filter(|k| end.is_none_or(|e| **k <= e))
+            .count() as u64
+    } else {
+        scan.skipped
+    };
     if skipped > 0 {
         cov["complete"] = false.into();
         cov["provisional"] = false.into();
@@ -514,7 +582,7 @@ fn page(
     };
     Ok(
         json!({"items":items,"nextCursor":next,"coverage":cov,"partial":partial,"retentionHorizonMs":bounds(s).0,"window":{"sinceMs":since,"untilMs":until},
-        "workCost":{"blocksRead":s.blocks_read,"journalFramesDecoded":frames_read}}),
+        "workCost":{"blocksRead":s.blocks_read,"journalFramesDecoded":frames_read,"tableHours":table_hours}}),
     )
 }
 pub fn token_operations(s: &mut Store, mint: &str, p: &Params) -> Result<Value> {
