@@ -224,6 +224,24 @@ export class Store {
       .all()
       .map(decodeJob);
   }
+  /** Unfinished jobs of one program, oldest first. */
+  programActiveJobs(account: string, program: string): Job[] {
+    return this.db
+      .prepare(
+        "SELECT body FROM jobs WHERE account=? AND program=? AND status IN ('queued','running') ORDER BY created",
+      )
+      .all(account, program)
+      .map(decodeJob);
+  }
+  /** Queued jobs whose start time has come, oldest first. */
+  dueJobs(now = Date.now()): Job[] {
+    return this.db
+      .prepare(
+        "SELECT body FROM jobs WHERE status='queued' AND json_extract(body,'$.availableAt') <= ? ORDER BY created",
+      )
+      .all(now)
+      .map(decodeJob);
+  }
   hasActiveSubscriptionJob(
     account: string,
     program: string,

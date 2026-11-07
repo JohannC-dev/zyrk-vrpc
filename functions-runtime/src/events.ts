@@ -10,6 +10,7 @@ import {
 } from "./store.js";
 import type { Limits } from "./protocol.js";
 import type { MarketEvent, Upstream } from "./upstream.js";
+import { perAccount } from "./jobs.js";
 import {
   PriceLeases,
   leaseId,
@@ -61,15 +62,11 @@ export class Events {
         sub: StoredSubscription;
         deploying: boolean;
       }[] = [];
-      const permitted = new Map<string, boolean>();
+      // Errors propagate: a failed permission lookup aborts the round.
+      const permitted = perAccount((account) => this.upstream.allowed(account));
       for (const program of this.store.programs()) {
         if (program.paused) continue;
-        if (!permitted.has(program.account))
-          permitted.set(
-            program.account,
-            yield* this.upstream.allowed(program.account),
-          );
-        if (!permitted.get(program.account)) continue;
+        if (!(yield* permitted(program.account))) continue;
         const deploying = this.engine.isDeploying(
           program.account,
           program.name,

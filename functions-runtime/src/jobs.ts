@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { Effect } from "effect";
 import type { Failure } from "@johannc-dev/zyrk/contracts";
 import { fault, type Limits } from "./protocol.js";
 import {
@@ -20,6 +22,31 @@ export function checkQueue(engine: JobContext, extra = 1): void {
     throw fault("limit", "service_capacity");
 }
 
+/**
+ * Memoises an effect per account for one scheduling round, caching its outcome
+ * (success or failure) so a repeated account neither re-asks nor changes verdict.
+ * Create one per round; callers pick the error semantics by wrapping `check`.
+ */
+export function perAccount<A, E>(
+  check: (account: string) => Effect.Effect<A, E>,
+): (account: string) => Effect.Effect<A, E> {
+  const seen = new Map<string, Effect.Effect<A, E>>();
+  return (account) =>
+    Effect.suspend(() => {
+      const cached = seen.get(account);
+      if (cached) return cached;
+      return check(account).pipe(
+        Effect.exit,
+        Effect.tap((exit) =>
+          Effect.sync(() => {
+            seen.set(account, exit);
+          }),
+        ),
+        Effect.flatten,
+      );
+    });
+}
+
 /** Throws `unknown_function` unless the program's manifest declares both names. */
 export function checkFunction(
   engine: JobContext,
@@ -27,11 +54,20 @@ export function checkFunction(
   fn: string,
   completion?: string,
 ): void {
-  const description = engine.store.version(
-    program.account,
-    program.name,
-    program.version,
-  ).manifest;
+  checkManifest(
+    engine.store.version(program.account, program.name, program.version)
+      .manifest,
+    fn,
+    completion,
+  );
+}
+
+/** `checkFunction` for a manifest already in hand. */
+export function checkManifest(
+  description: { readonly functions: readonly string[] },
+  fn: string,
+  completion?: string,
+): void {
   if (
     !description.functions.includes(fn) ||
     (completion && !description.functions.includes(completion))
@@ -74,6 +110,15 @@ export function failJob(engine: JobContext, job: Job, error: Failure): void {
       });
   }
   queueCompletion(engine, failed);
+}
+
+/**
+ * Deterministic id for work derived from `parent` (`continue`, `child:<n>`).
+ * Ids are persisted: keep the scheme stable. Completion ids deliberately use
+ * the plain `${id}:completion` form in `queueCompletion`, not this hash.
+ */
+export function derivedId(parent: string, suffix: string): string {
+  return createHash("sha256").update(`${parent}:${suffix}`).digest("hex");
 }
 
 export function queueCompletion(engine: JobContext, job: Job): void {
