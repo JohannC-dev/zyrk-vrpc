@@ -320,7 +320,12 @@ export class Engine {
     }
     const program = this.store.program(account, programName);
     if (!program) throw fault("program", "program_not_found");
-    checkFunction(this, program, request.function, request.onComplete);
+    checkFunction(
+      this,
+      { account, program: programName, version: program.version },
+      request.function,
+      request.onComplete,
+    );
     checkQueue(this, 1);
     const job = queuedJob({
       account,

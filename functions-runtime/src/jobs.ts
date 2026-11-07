@@ -2,13 +2,7 @@ import { createHash } from "node:crypto";
 import { Effect, Exit } from "effect";
 import type { Failure } from "@johannc-dev/zyrk/contracts";
 import { fault, type Limits } from "./protocol.js";
-import {
-  queuedJob,
-  type Job,
-  type NewJob,
-  type Store,
-  type StoredProgram,
-} from "./store.js";
+import { queuedJob, type Job, type NewJob, type Store } from "./store.js";
 
 /** What the job policies need from the ctx. */
 export interface JobContext {
@@ -46,17 +40,24 @@ export function perAccount<A, E>(
     });
 }
 
-/** Transaction-body policy: throws `unknown_function` unless the program's manifest declares both names. */
+/** A program version to check against; a `Job` satisfies it. */
+export interface VersionRef {
+  readonly account: string;
+  readonly program: string;
+  readonly version: string;
+}
+
+/** Transaction-body policy: throws `unknown_function` unless the version's manifest declares both names. */
 export function checkFunction(
   ctx: JobContext,
-  program: StoredProgram,
+  ref: VersionRef,
   fn: string,
   completion?: string,
 ): void {
   const { functions } = ctx.store.version(
-    program.account,
-    program.name,
-    program.version,
+    ref.account,
+    ref.program,
+    ref.version,
   ).manifest;
   if (
     !functions.includes(fn) ||

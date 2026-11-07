@@ -292,11 +292,6 @@ export class Attempt {
     return id;
   });
 
-  /** The program as pinned to this attempt's version, for manifest checks. */
-  private get pinned(): StoredProgram {
-    return { ...this.program, version: this.job.version };
-  }
-
   private readonly startChild = Effect.fnUntraced(function* (
     this: Attempt,
     request: Extract<Rpc, { op: "start" }>,
@@ -309,12 +304,7 @@ export class Attempt {
     )
       return yield* fault("limit", "child_execution_limit");
     yield* this.host.store.atomically(() =>
-      checkFunction(
-        this.host,
-        this.pinned,
-        request.function,
-        request.onComplete,
-      ),
+      checkFunction(this.host, job, request.function, request.onComplete),
     );
     if (bytes(request.args) > options.inputBytes)
       return yield* fault("limit", "input_too_large");
@@ -349,7 +339,7 @@ export class Attempt {
     const { job } = this;
     const { store } = this.host;
     const old = yield* store.atomically(() => {
-      checkFunction(this.host, this.pinned, request.subscription.function);
+      checkFunction(this.host, job, request.subscription.function);
       return store
         .subscriptions(job.account, job.program)
         .find((s) => s.name === request.name);
