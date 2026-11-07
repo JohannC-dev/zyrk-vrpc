@@ -112,7 +112,7 @@ const route = Effect.fnUntraced(function* (
     "x-functions-account",
   )(request.headers["x-functions-account"]);
   yield* engine.authorize(account);
-  const { fx } = engine;
+  const { fx } = engine.store;
   const path = url.pathname.split("/").filter(Boolean);
   if (path[0] !== "v1") return ok(404, { error: "not_found" });
   const method = request.method;
@@ -169,7 +169,9 @@ const route = Effect.fnUntraced(function* (
       );
       return ok(
         202,
-        summary(yield* fx.launch(account, program, invocation, requestId)),
+        summary(
+          yield* engine.fx.launch(account, program, invocation, requestId),
+        ),
       );
     }
     if (path[3] === "executions" && path.length === 4 && method === "GET")
@@ -188,11 +190,11 @@ const route = Effect.fnUntraced(function* (
     if (!job) return ok(404, { error: "execution_not_found" });
     if (path.length === 3 && method === "GET") return ok(200, toJson(job));
     if (path.length === 4 && path[3] === "cancel" && method === "POST") {
-      yield* fx.cancel(account, id);
+      yield* engine.fx.cancel(account, id);
       return ok(200, { ok: true });
     }
     if (path.length === 4 && path[3] === "ack" && method === "POST") {
-      yield* fx.acknowledge(account, id);
+      yield* engine.fx.acknowledge(account, id);
       return ok(200, { ok: true });
     }
   }

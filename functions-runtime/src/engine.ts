@@ -143,42 +143,14 @@ export class Engine {
     return JSON.stringify([account, program]);
   }
   /**
-   * The Effect facade over the synchronous core, and the one place the
-   * sync/Effect boundary is drawn. Each entry is a single synchronous step, so
+   * The Effect facade over engine-owned operations; plain store reads and
+   * writes live on `Store.fx`. Each entry is a single synchronous step, so
    * a SQLite transaction inside it never spans an await. Typed refusals
    * (ExecutionFailure, StoreError, InvalidRequest) land in the error channel;
    * anything else is a defect. Effect code calls these instead of the sync
    * methods, so a refusal cannot silently become a defect.
    */
   readonly fx = {
-    program: step((account: string, name: string) =>
-      this.store.program(account, name),
-    ),
-    programs: step((account: string) => this.store.programs(account)),
-    /** The manifest and subscriptions of `program`'s current version, read together. */
-    describe: step((program: StoredProgram) => ({
-      manifest: this.store.version(
-        program.account,
-        program.name,
-        program.version,
-      ).manifest,
-      subscriptions: this.store.subscriptions(program.account, program.name),
-    })),
-    setPaused: step((program: StoredProgram, paused: boolean) => {
-      this.store.putProgram({ ...program, paused });
-    }),
-    jobs: step((account: string, program: string) =>
-      this.store.jobs(account, program),
-    ),
-    /** An execution, after expiring whatever is past its TTL. */
-    execution: step((account: string, id: string) => {
-      this.store.expire();
-      return this.store.job(account, id);
-    }),
-    stream: step((account: string, after?: number) =>
-      this.store.stream(account, after),
-    ),
-    measurements: step((account: string) => this.store.measurements(account)),
     launch: step(
       (account: string, program: string, input: unknown, token: string) =>
         this.launch(account, program, input, token),
@@ -198,18 +170,6 @@ export class Engine {
       ) => {
         this.commitEvents(program, sub, progress, events);
       },
-    ),
-    expire: step(() => {
-      this.store.expire();
-    }),
-    /** Every unfinished execution of one program. */
-    programJobs: step((account: string, program: string) =>
-      this.store.programActiveJobs(account, program),
-    ),
-    /** Queued executions whose start time has come. */
-    dueJobs: step(() => this.store.dueJobs()),
-    claimJob: step((account: string, id: string) =>
-      this.store.claimJob(account, id),
     ),
     checkQueue: step((extra: number) => {
       checkQueue(this, extra);
@@ -314,12 +274,12 @@ export class Engine {
       () => Effect.succeed(null),
     );
     const description = yield* decodeManifest(checked.value);
-    const previous = yield* this.fx.program(account, programName);
+    const previous = yield* this.store.fx.program(account, programName);
     const incompatible =
       previous && previous.stateVersion !== description.stateVersion;
     if (incompatible && !description.migration)
       return yield* fault("program", "migration_required");
-    const oldJobs = yield* this.fx.programJobs(account, programName);
+    const oldJobs = yield* this.store.fx.programJobs(account, programName);
     if (incompatible && oldJobs.length && !force)
       return yield* fault(
         "program",
@@ -351,7 +311,7 @@ export class Engine {
     yield* this.authorize(account);
     const head = (yield* this.upstream.events(0, 1)).headSeq;
     // A migration is rejected if the snapshot changed while it was being checked.
-    const current = yield* this.fx.program(account, programName);
+    const current = yield* this.store.fx.program(account, programName);
     if (
       migrated &&
       !(current && previous
@@ -496,7 +456,7 @@ export class Engine {
   /** One scheduling round: expiry, revocation, then fair round-robin starts. */
   readonly tick = Effect.fnUntraced(function* (this: Engine) {
     if (this.stopping) return;
-    yield* this.fx.expire();
+    yield* this.store.fx.expire();
     const authorizedOnce = perAccount((account) => this.authorize(account));
     for (const [key, entry] of this.active) {
       const authorized = yield* Effect.exit(authorizedOnce(entry.job.account));
@@ -507,7 +467,7 @@ export class Engine {
         entry.abort(error instanceof ExecutionFailure ? error : undefined);
       }
       if (this.stopping) return;
-      const program = yield* this.fx.program(
+      const program = yield* this.store.fx.program(
         entry.job.account,
         entry.job.program,
       );
@@ -520,7 +480,7 @@ export class Engine {
         .pipe(Effect.catchCause(() => Effect.succeed(false))),
     );
     const queues = new Map<string, Job[]>();
-    for (const job of yield* this.fx.dueJobs()) {
+    for (const job of yield* this.store.fx.dueJobs()) {
       const queue = queues.get(job.account);
       if (queue) queue.push(job);
       else queues.set(job.account, [job]);
@@ -556,7 +516,7 @@ export class Engine {
     const key = this.key(account, program);
     // Re-checked: the permission lookup above may have yielded.
     if (!this.canStart(account, program)) return;
-    const running = yield* this.fx.claimJob(account, id);
+    const running = yield* this.store.fx.claimJob(account, id);
     if (!running) return;
     const aborted = Deferred.makeUnsafe<never, ExecutionFailure>();
     const done = Deferred.makeUnsafe<void>();
