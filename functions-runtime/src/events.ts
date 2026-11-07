@@ -50,7 +50,7 @@ export class Events {
     private readonly store: Store,
     private readonly upstream: Upstream,
     private readonly options: Limits,
-    private readonly engine: Pick<Engine, "fx" | "isDeploying">,
+    private readonly engine: Pick<Engine, "commitEvents" | "isDeploying">,
   ) {
     this.prices = new PriceLeases(upstream);
   }
@@ -64,17 +64,18 @@ export class Events {
       }[] = [];
       // Errors propagate: a failed permission lookup aborts the round.
       const permitted = perAccount((account) => this.upstream.allowed(account));
-      for (const program of this.store.programs()) {
+      const { store } = this;
+      for (const program of yield* store.atomically(() => store.programs())) {
         if (program.paused) continue;
         if (!(yield* permitted(program.account))) continue;
         const deploying = this.engine.isDeploying(
           program.account,
           program.name,
         );
-        for (const sub of this.store.subscriptions(
-          program.account,
-          program.name,
-        ))
+        const subs = yield* store.atomically(() =>
+          store.subscriptions(program.account, program.name),
+        );
+        for (const sub of subs)
           if (!sub.paused) active.push({ program, sub, deploying });
       }
       // Price leases stay renewed while a delivery is pending or a deployment runs.
@@ -100,15 +101,15 @@ export class Events {
         );
       for (const { program, sub, deploying } of active) {
         // Backpressure keeps one pending delivery per subscription; the source cursor records the backlog.
-        if (
-          deploying ||
-          this.store.hasActiveSubscriptionJob(
+        if (deploying) continue;
+        const backlogged = yield* store.atomically(() =>
+          store.hasActiveSubscriptionJob(
             program.account,
             program.name,
             sub.name,
-          )
-        )
-          continue;
+          ),
+        );
+        if (backlogged) continue;
         // One failing source must not stall the others.
         yield* this.poll(program, sub, now).pipe(
           Effect.catchCause((cause) =>
@@ -139,7 +140,7 @@ export class Events {
     return polled.pipe(
       Effect.flatMap((result) =>
         result
-          ? this.engine.fx.commitEvents(
+          ? this.engine.commitEvents(
               program,
               sub,
               result.progress,

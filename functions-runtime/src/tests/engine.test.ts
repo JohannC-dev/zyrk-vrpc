@@ -21,18 +21,24 @@ test("deployment, data reads, composition and persistent state work across separ
     }, read:async(ctx)=>ctx.state.get('last')`),
       ),
     );
-    const first = f.engine.launch(
-      "alice",
-      "analysis",
-      { function: "main", args: null },
-      "first",
-    );
-    assert.equal(
+    const first = await perform(
       f.engine.launch(
         "alice",
         "analysis",
         { function: "main", args: null },
         "first",
+      ),
+    );
+    assert.equal(
+      (
+        await perform(
+          f.engine.launch(
+            "alice",
+            "analysis",
+            { function: "main", args: null },
+            "first",
+          ),
+        )
       ).id,
       first.id,
     );
@@ -41,11 +47,15 @@ test("deployment, data reads, composition and persistent state work across separ
     if (result.status === "succeeded") assert.equal(result.result, 14);
     const second = await settle(
       f.engine,
-      f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "read", args: null },
-        "second",
+      (
+        await perform(
+          f.engine.launch(
+            "alice",
+            "analysis",
+            { function: "read", args: null },
+            "second",
+          ),
+        )
       ).id,
     );
     assert.equal(second.status, "succeeded");
@@ -72,11 +82,15 @@ test("children and state commit only when the parent succeeds; completion invoke
     );
     const broken = await settle(
       f.engine,
-      f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "broken", args: null },
-        "broken",
+      (
+        await perform(
+          f.engine.launch(
+            "alice",
+            "analysis",
+            { function: "broken", args: null },
+            "broken",
+          ),
+        )
       ).id,
     );
     assert.equal(broken.status, "failed");
@@ -85,11 +99,15 @@ test("children and state commit only when the parent succeeds; completion invoke
     assert.equal(f.store.jobs("alice").length, 1);
     const parent = await settle(
       f.engine,
-      f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "main", args: null },
-        "parent",
+      (
+        await perform(
+          f.engine.launch(
+            "alice",
+            "analysis",
+            { function: "main", args: null },
+            "parent",
+          ),
+        )
       ).id,
     );
     assert.equal(parent.status, "succeeded");
@@ -123,11 +141,15 @@ test("infrastructure retries twice while program errors do not retry", async () 
     );
     const job = await settle(
       f.engine,
-      f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "main", args: null },
-        "retry",
+      (
+        await perform(
+          f.engine.launch(
+            "alice",
+            "analysis",
+            { function: "main", args: null },
+            "retry",
+          ),
+        )
       ).id,
     );
     assert.equal(attempts, 3);
@@ -152,30 +174,38 @@ test("output cap includes logs and acknowledgement removes stored result and inp
     );
     const large = await settle(
       f.engine,
-      f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "large", args: null },
-        "large",
+      (
+        await perform(
+          f.engine.launch(
+            "alice",
+            "analysis",
+            { function: "large", args: null },
+            "large",
+          ),
+        )
       ).id,
     );
     assert.equal(large.status, "failed");
     if (large.status === "failed") assert.equal(large.error.kind, "limit");
     const small = await settle(
       f.engine,
-      f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "small", args: { secret: "input" } },
-        "small",
+      (
+        await perform(
+          f.engine.launch(
+            "alice",
+            "analysis",
+            { function: "small", args: { secret: "input" } },
+            "small",
+          ),
+        )
       ).id,
     );
-    f.engine.acknowledge("alice", small.id);
+    await perform(f.engine.acknowledge("alice", small.id));
     const stored = f.store.job("alice", small.id);
     assert.equal(stored?.status, "acknowledged");
     assert.ok(!JSON.stringify(stored).includes('"secret"'));
     assert.equal(f.store.job("bob", small.id), undefined);
-    assert.throws(() => f.engine.acknowledge("bob", small.id));
+    await assert.rejects(perform(f.engine.acknowledge("bob", small.id)));
   } finally {
     await f.close();
   }
@@ -192,11 +222,15 @@ test("expiry also removes results from the persistent record", async () => {
     );
     const result = await settle(
       f.engine,
-      f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "main", args: null },
-        "expiry",
+      (
+        await perform(
+          f.engine.launch(
+            "alice",
+            "analysis",
+            { function: "main", args: null },
+            "expiry",
+          ),
+        )
       ).id,
     );
     f.store.expire(Date.now() + limits.resultTtlMs + 1);
@@ -214,11 +248,13 @@ test("new deployment preserves queued version; force cancels old executions", as
     await perform(
       f.engine.deploy("alice", "analysis", bundle("main:async()=>1")),
     );
-    const old = f.engine.launch(
-      "alice",
-      "analysis",
-      { function: "main", args: null },
-      "old",
+    const old = await perform(
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: null },
+        "old",
+      ),
     );
     await perform(
       f.engine.deploy("alice", "analysis", bundle("main:async()=>2")),
@@ -226,11 +262,13 @@ test("new deployment preserves queued version; force cancels old executions", as
     const done = await settle(f.engine, old.id);
     if (done.status !== "succeeded") throw new Error("failed");
     assert.equal(done.result, 1);
-    const cancelled = f.engine.launch(
-      "alice",
-      "analysis",
-      { function: "main", args: null },
-      "cancelled",
+    const cancelled = await perform(
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: null },
+        "cancelled",
+      ),
     );
     await perform(
       f.engine.deploy("alice", "analysis", bundle("main:async()=>3"), true),
@@ -252,11 +290,15 @@ test("invalid deployments preserve the active version and migrations are atomic"
     );
     await settle(
       f.engine,
-      f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "main", args: null },
-        "state",
+      (
+        await perform(
+          f.engine.launch(
+            "alice",
+            "analysis",
+            { function: "main", args: null },
+            "state",
+          ),
+        )
       ).id,
     );
     const old = f.store.program("alice", "analysis")?.version;
@@ -308,11 +350,15 @@ test("migration compares state structurally, not by key order", async () => {
     );
     await settle(
       f.engine,
-      f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "main", args: null },
-        "state",
+      (
+        await perform(
+          f.engine.launch(
+            "alice",
+            "analysis",
+            { function: "main", args: null },
+            "state",
+          ),
+        )
       ).id,
     );
     const migrating = bundle(
@@ -351,11 +397,15 @@ test("migration is rejected when state changed while it was checked", async () =
     );
     await settle(
       f.engine,
-      f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "main", args: null },
-        "state",
+      (
+        await perform(
+          f.engine.launch(
+            "alice",
+            "analysis",
+            { function: "main", args: null },
+            "state",
+          ),
+        )
       ).id,
     );
     const program = f.store.program("alice", "analysis");
@@ -391,11 +441,13 @@ test("revocation prevents execution and forbids new deployments", async () => {
     await perform(
       f.engine.deploy("alice", "analysis", bundle("main:async()=>42")),
     );
-    const job = f.engine.launch(
-      "alice",
-      "analysis",
-      { function: "main", args: null },
-      "blocked",
+    const job = await perform(
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: null },
+        "blocked",
+      ),
     );
     enabled = false;
     await perform(f.engine.tick());
@@ -481,14 +533,16 @@ test("cancellation rolls back state and staged child jobs", async () => {
         ),
       ),
     );
-    const job = f.engine.launch(
-      "alice",
-      "analysis",
-      { function: "main", args: null },
-      "cancel",
+    const job = await perform(
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: null },
+        "cancel",
+      ),
     );
     await perform(f.engine.tick());
-    f.engine.cancel("alice", job.id);
+    await perform(f.engine.cancel("alice", job.id));
     await drain(f.engine);
     assert.equal(f.store.job("alice", job.id)?.status, "cancelled");
     assert.deepEqual(f.store.program("alice", "analysis")?.state, {});
@@ -507,20 +561,28 @@ test("tenant state and results are isolated even when the guest supplies another
     await perform(f.engine.deploy("bob", "analysis", code));
     const secret = await settle(
       f.engine,
-      f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "main", args: "private" },
-        "secret",
+      (
+        await perform(
+          f.engine.launch(
+            "alice",
+            "analysis",
+            { function: "main", args: "private" },
+            "secret",
+          ),
+        )
       ).id,
     );
     const result = await settle(
       f.engine,
-      f.engine.launch(
-        "bob",
-        "analysis",
-        { function: "get", args: secret.id },
-        "steal",
+      (
+        await perform(
+          f.engine.launch(
+            "bob",
+            "analysis",
+            { function: "get", args: secret.id },
+            "steal",
+          ),
+        )
       ).id,
       "bob",
     );
@@ -537,11 +599,13 @@ test("a restarted service retries the interrupted attempt with its pinned versio
     await perform(
       f.engine.deploy("alice", "analysis", bundle("main:async()=>42")),
     );
-    const job = f.engine.launch(
-      "alice",
-      "analysis",
-      { function: "main", args: null },
-      "restart",
+    const job = await perform(
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: null },
+        "restart",
+      ),
     );
     f.store.putJob({
       ...job,
@@ -569,11 +633,13 @@ test("restart recovery rolls back a terminal failure if its completion cannot be
         bundle("main:async()=>42,complete:async()=>null"),
       ),
     );
-    const job = f.engine.launch(
-      "alice",
-      "analysis",
-      { function: "main", args: null, onComplete: "complete" },
-      "restart-failure",
+    const job = await perform(
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: null, onComplete: "complete" },
+        "restart-failure",
+      ),
     );
     f.store.putJob({
       ...job,
@@ -638,11 +704,13 @@ test("a 24-hour stop-loss search continues page by page while retaining only pos
     }`),
       ),
     );
-    const root = f.engine.launch(
-      "alice",
-      "analysis",
-      { function: "main", args: { entry: 100, sl: 0.1 } },
-      "long-history",
+    const root = await perform(
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: { entry: 100, sl: 0.1 } },
+        "long-history",
+      ),
     );
     let result = await settle(f.engine, root.id);
     while (result.status === "continued")
@@ -653,7 +721,7 @@ test("a 24-hour stop-loss search continues page by page while retaining only pos
     assert.equal(reads, 5);
     assert.equal(result.workflow, root.id);
     assert.equal(f.store.workflowUsage(root.id).attempts, 5);
-    f.engine.acknowledge("alice", root.id);
+    await perform(f.engine.acknowledge("alice", root.id));
     assert.equal(f.store.job("alice", result.id)?.status, "acknowledged");
   } finally {
     await f.close();
@@ -673,11 +741,13 @@ test("continuations share the total read budget rather than resetting it", async
         ),
       ),
     );
-    const root = f.engine.launch(
-      "alice",
-      "analysis",
-      { function: "main", args: null },
-      "budget",
+    const root = await perform(
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: null },
+        "budget",
+      ),
     );
     let result = await settle(f.engine, root.id);
     while (result.status === "continued")
@@ -710,11 +780,13 @@ test("small query responses cannot reset cumulative native scan work across cont
         ),
       ),
     );
-    const root = f.engine.launch(
-      "alice",
-      "analysis",
-      { function: "main", args: null },
-      "query-budget",
+    const root = await perform(
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: null },
+        "query-budget",
+      ),
     );
     let result = await settle(f.engine, root.id);
     while (result.status === "continued")
@@ -740,16 +812,18 @@ test("cancelling the original execution also stops its queued continuation", asy
         bundle("main:async(ctx,args)=>ctx.jobs.continue(args)"),
       ),
     );
-    const root = f.engine.launch(
-      "alice",
-      "analysis",
-      { function: "main", args: null },
-      "cancel-continuation",
+    const root = await perform(
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: null },
+        "cancel-continuation",
+      ),
     );
     const continued = await settle(f.engine, root.id);
     assert.equal(continued.status, "continued");
     if (continued.status !== "continued") return;
-    f.engine.cancel("alice", root.id);
+    await perform(f.engine.cancel("alice", root.id));
     await perform(f.engine.tick());
     assert.equal(
       f.store.job("alice", continued.nextExecutionId)?.status,
@@ -773,18 +847,20 @@ test("private stream carries live user events, replay cursors and redaction afte
         ),
       ),
     );
-    const root = f.engine.launch(
-      "alice",
-      "analysis",
-      { function: "main", args: null },
-      "stream",
+    const root = await perform(
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: null },
+        "stream",
+      ),
     );
     await settle(f.engine, root.id);
     const stream = JSON.stringify(f.store.stream("alice", 0));
     assert.ok(stream.includes("sensitive-progress"));
     assert.ok(stream.includes("sensitive-result"));
     assert.ok(!JSON.stringify(f.store.stream("bob", 0)).includes("sensitive"));
-    f.engine.acknowledge("alice", root.id);
+    await perform(f.engine.acknowledge("alice", root.id));
     assert.ok(
       !JSON.stringify(f.store.stream("alice", 0)).includes("sensitive"),
     );
@@ -811,11 +887,15 @@ test("small repeated stream messages cannot bypass the output cap through envelo
     );
     const result = await settle(
       f.engine,
-      f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "main", args: null },
-        "stream-limit",
+      (
+        await perform(
+          f.engine.launch(
+            "alice",
+            "analysis",
+            { function: "main", args: null },
+            "stream-limit",
+          ),
+        )
       ).id,
     );
     assert.equal(result.status, "failed");

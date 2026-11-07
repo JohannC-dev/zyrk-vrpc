@@ -13,7 +13,6 @@ import {
   Store,
   StoreService,
   queuedJob,
-  step,
   type Job,
   type StoredProgram,
   type StoredSubscription,
@@ -37,8 +36,8 @@ import {
   checkFunction,
   checkQueue,
   failJob,
+  initialSubscription,
   perAccount,
-  startCursor,
 } from "./jobs.js";
 import { Attempt } from "./attempt.js";
 
@@ -103,48 +102,14 @@ export class Engine {
   private key(account: string, program: string): string {
     return JSON.stringify([account, program]);
   }
-  /**
-   * The Effect facade over engine-owned operations; plain store reads and
-   * writes live on `Store.fx`. Each entry is a single synchronous step, so
-   * a SQLite transaction inside it never spans an await. Typed refusals
-   * (ExecutionFailure, StoreError, InvalidRequest) land in the error channel;
-   * anything else is a defect. Effect code calls these instead of the sync
-   * methods, so a refusal cannot silently become a defect.
-   */
-  readonly fx = {
-    launch: step(
-      (account: string, program: string, input: unknown, token: string) =>
-        this.launch(account, program, input, token),
-    ),
-    cancel: step((account: string, id: string) => {
-      this.cancel(account, id);
-    }),
-    acknowledge: step((account: string, id: string) => {
-      this.acknowledge(account, id);
-    }),
-    commitEvents: step(
-      (
-        program: StoredProgram,
-        sub: StoredSubscription,
-        progress: Pick<StoredSubscription, "cursor" | "nextAt" | "instance">,
-        events: Json[],
-      ) => {
-        this.commitEvents(program, sub, progress, events);
-      },
-    ),
-    checkQueue: step((extra: number) => {
-      checkQueue(this, extra);
-    }),
-    install: step((deployment: Deployment) => {
-      this.install(deployment);
-    }),
-  };
-  /** Builds an engine, recovering interrupted executions; refusals are typed. */
-  static readonly make = step((store: Store, upstream: Upstream) => {
-    const engine = new Engine(store, upstream);
-    engine.recover();
-    return engine;
-  });
+  /** Builds an engine, recovering interrupted executions. */
+  static make(store: Store, upstream: Upstream) {
+    return store.atomically(() => {
+      const engine = new Engine(store, upstream);
+      engine.recover();
+      return engine;
+    });
+  }
   /**
    * Whether a deployment of the program is running. Deploying programs accept
    * no launches, pauses or event deliveries: this is the one place that rule is read.
@@ -220,12 +185,16 @@ export class Engine {
       () => Effect.succeed(null),
     );
     const description = yield* decodeManifest(checked.value);
-    const previous = yield* this.store.fx.program(account, programName);
+    const previous = yield* this.store.atomically(() =>
+      this.store.program(account, programName),
+    );
     const incompatible =
       previous && previous.stateVersion !== description.stateVersion;
     if (incompatible && !description.migration)
       return yield* fault("program", "migration_required");
-    const oldJobs = yield* this.store.fx.programJobs(account, programName);
+    const oldJobs = yield* this.store.atomically(() =>
+      this.store.programActiveJobs(account, programName),
+    );
     if (incompatible && oldJobs.length && !force)
       return yield* fault(
         "program",
@@ -257,7 +226,9 @@ export class Engine {
     yield* this.authorize(account);
     const head = (yield* this.upstream.events(0, 1)).headSeq;
     // A migration is rejected if the snapshot changed while it was being checked.
-    const current = yield* this.store.fx.program(account, programName);
+    const current = yield* this.store.atomically(() =>
+      this.store.program(account, programName),
+    );
     if (
       migrated &&
       !(current && previous
@@ -265,7 +236,7 @@ export class Engine {
         : current === previous)
     )
       return yield* fault("program", "state_changed_during_migration");
-    yield* this.fx.install({
+    yield* this.install({
       account,
       name: programName,
       code,
@@ -287,11 +258,11 @@ export class Engine {
     return { version, manifest: toJson(description) };
   });
   /** The deployment transaction: all of it commits, or none of it does. */
-  private install(deployment: Deployment): void {
+  private install(deployment: Deployment) {
     const { account, code, force, version, description } = deployment;
     const { previous, current, migrated, head } = deployment;
     const programName = deployment.name;
-    this.store.transaction(() => {
+    return this.store.atomically(() => {
       if (
         !current &&
         this.store.programs(account).length >= this.options.maxPrograms
@@ -331,20 +302,26 @@ export class Engine {
           });
       for (const [subName, sub] of Object.entries(description.subscriptions)) {
         const old = existing.find((s) => s.name === subName);
-        this.store.putSubscription(account, programName, {
-          ...sub,
-          ...(startCursor(old, sub.trigger) ?? {
-            cursor: head,
-            instance: null,
-          }),
-          name: subName,
-          nextAt: old?.nextAt ?? Date.now(),
-          paused: false,
-        });
+        this.store.putSubscription(
+          account,
+          programName,
+          initialSubscription(
+            old,
+            subName,
+            sub,
+            head,
+            old?.nextAt ?? Date.now(),
+          ),
+        );
       }
     });
   }
-  launch(
+  launch(account: string, programName: string, input: unknown, token: string) {
+    return this.store.atomically(() =>
+      this.launchNow(account, programName, input, token),
+    );
+  }
+  private launchNow(
     account: string,
     programName: string,
     input: unknown,
@@ -377,17 +354,25 @@ export class Engine {
     });
     return job;
   }
-  cancel(account: string, id: string): void {
-    const job = this.store.cancelJob(account, id);
-    if (!job) return;
-    const active = this.active.get(this.key(account, job.program));
-    if (active?.job.id === job.id) active.abort();
+  cancel(account: string, id: string) {
+    return this.store
+      .atomically(() => this.store.cancelJob(account, id))
+      .pipe(
+        Effect.map((job) => {
+          if (!job) return;
+          const active = this.active.get(this.key(account, job.program));
+          if (active?.job.id === job.id) active.abort();
+        }),
+      );
   }
-  acknowledge(account: string, id: string): void {
+  acknowledge(account: string, id: string) {
+    return this.store.atomically(() => this.acknowledgeNow(account, id));
+  }
+  private acknowledgeNow(account: string, id: string): void {
     const job = this.store.job(account, id);
     if (!job) throw fault("program", "execution_not_found");
     if (job.status === "continued")
-      this.acknowledge(account, job.nextExecutionId);
+      this.acknowledgeNow(account, job.nextExecutionId);
     else if (job.status === "acknowledged" || job.status === "expired") return;
     else if (job.status !== "succeeded" && job.status !== "failed")
       throw fault("program", "execution_not_finished");
@@ -402,7 +387,9 @@ export class Engine {
   /** One scheduling round: expiry, revocation, then fair round-robin starts. */
   readonly tick = Effect.fnUntraced(function* (this: Engine) {
     if (this.stopping) return;
-    yield* this.store.fx.expire();
+    yield* this.store.atomically(() => {
+      this.store.expire();
+    });
     const authorizedOnce = perAccount((account) => this.authorize(account));
     for (const [key, entry] of this.active) {
       const authorized = yield* Effect.exit(authorizedOnce(entry.job.account));
@@ -413,9 +400,8 @@ export class Engine {
         entry.abort(error instanceof ExecutionFailure ? error : undefined);
       }
       if (this.stopping) return;
-      const program = yield* this.store.fx.program(
-        entry.job.account,
-        entry.job.program,
+      const program = yield* this.store.atomically(() =>
+        this.store.program(entry.job.account, entry.job.program),
       );
       if (!program) this.active.get(key)?.abort();
     }
@@ -426,7 +412,9 @@ export class Engine {
         .pipe(Effect.catchCause(() => Effect.succeed(false))),
     );
     const queues = new Map<string, Job[]>();
-    for (const job of yield* this.store.fx.dueJobs()) {
+    for (const job of yield* this.store.atomically(() =>
+      this.store.dueJobs(),
+    )) {
       const queue = queues.get(job.account);
       if (queue) queue.push(job);
       else queues.set(job.account, [job]);
@@ -462,7 +450,9 @@ export class Engine {
     const key = this.key(account, program);
     // Re-checked: the permission lookup above may have yielded.
     if (!this.canStart(account, program)) return;
-    const running = yield* this.store.fx.claimJob(account, id);
+    const running = yield* this.store.atomically(() =>
+      this.store.claimJob(account, id),
+    );
     if (!running) return;
     const aborted = Deferred.makeUnsafe<never, ExecutionFailure>();
     const done = Deferred.makeUnsafe<void>();
@@ -521,7 +511,7 @@ export class Engine {
       yield* attempt.commit(result);
     });
     yield* run.pipe(
-      Effect.catchCause(attempt.fail),
+      Effect.catchCause((cause) => attempt.fail(cause)),
       Effect.ensuring(attempt.settleCpu().pipe(Effect.ignore)),
       Effect.catchCause((cause) =>
         logError("execution_record_error", cause, { execution: job.id }),
@@ -533,10 +523,10 @@ export class Engine {
     sub: StoredSubscription,
     progress: Pick<StoredSubscription, "cursor" | "nextAt" | "instance">,
     events: Json[],
-  ): void {
-    // A deployment may have started while the caller was polling.
-    if (this.isDeploying(program.account, program.name)) return;
-    this.store.transaction(() => {
+  ) {
+    return this.store.atomically(() => {
+      // A deployment may have started while the caller was polling.
+      if (this.isDeploying(program.account, program.name)) return;
       const current = this.store.program(program.account, program.name);
       if (!current || current.paused || current.version !== program.version)
         return;

@@ -28,16 +28,18 @@ test("cancellation during authorization cannot restart a queued job", async () =
     await perform(
       f.engine.deploy("alice", "analysis", bundle("main:async()=>42")),
     );
-    const job = f.engine.launch(
-      "alice",
-      "analysis",
-      { function: "main", args: null },
-      "one",
+    const job = await perform(
+      f.engine.launch(
+        "alice",
+        "analysis",
+        { function: "main", args: null },
+        "one",
+      ),
     );
     waiting = true;
     const tick = perform(f.engine.tick());
     await entered.promise;
-    f.engine.cancel("alice", job.id);
+    await perform(f.engine.cancel("alice", job.id));
     release.resolve();
     await tick;
     await drain(f.engine);
@@ -95,11 +97,13 @@ for (const change of ["remove", "replace"] as const) {
       polling = true;
       const tick = perform(f.events().tick());
       await entered.promise;
-      const job = f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "change", args: null },
-        "change",
+      const job = await perform(
+        f.engine.launch(
+          "alice",
+          "analysis",
+          { function: "change", args: null },
+          "change",
+        ),
       );
       assert.equal((await settle(f.engine, job.id)).status, "succeeded");
       const before = f.store.subscriptions("alice", "analysis");
@@ -123,11 +127,13 @@ for (const failure of ["quota", "database"] as const) {
       );
       const previous = f.store.program("alice", "analysis");
       assert.ok(previous);
-      const job = f.engine.launch(
-        "alice",
-        "analysis",
-        { function: "main", args: null },
-        "one",
+      const job = await perform(
+        f.engine.launch(
+          "alice",
+          "analysis",
+          { function: "main", args: null },
+          "one",
+        ),
       );
       const stream = f.store.stream("alice", 0);
       if (failure === "quota") {
