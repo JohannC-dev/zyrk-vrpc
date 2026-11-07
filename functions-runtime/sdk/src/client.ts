@@ -7,7 +7,6 @@ import {
   Layer,
   Option,
   Redacted,
-  Schedule,
   Schema,
 } from "effect";
 import { decode, Job, Json } from "./contracts.js";
@@ -38,6 +37,16 @@ export interface WaitOptions {
   /** Delay between two status checks, in milliseconds (default 1000). */
   readonly pollMs?: number;
 }
+export interface DeployOptions {
+  /** Deploy even if it is incompatible with executions still in flight (they are cancelled). */
+  readonly force?: boolean;
+}
+/** Input of {@link ZyrkClientService.run}: a start without `onComplete`. */
+export type RunInput = Omit<StartInput, "onComplete">;
+/** Lets a Promise call be cancelled; the promise rejects with the abort reason. */
+export interface AbortOptions {
+  readonly signal?: AbortSignal;
+}
 
 /** Errors of a single HTTP call to the service. */
 export type RequestError = NetworkError | ApiError | DecodeError;
@@ -53,7 +62,7 @@ export interface ZyrkClientService {
   deploy(
     program: string,
     code: string,
-    options?: { readonly force?: boolean },
+    options?: DeployOptions,
   ): Effect.Effect<Json, RequestError>;
   /** Starts an execution and returns its id. */
   start(
@@ -65,7 +74,7 @@ export interface ZyrkClientService {
   wait(id: string, options?: WaitOptions): Effect.Effect<Json, WaitError>;
   run(
     program: string,
-    input: Omit<StartInput, "onComplete">,
+    input: RunInput,
     options?: WaitOptions,
   ): Effect.Effect<Json, WaitError>;
   acknowledge(id: string): Effect.Effect<Json, RequestError>;
@@ -98,6 +107,16 @@ const apiError = (status: number, body: unknown): ApiError => {
         failure: error,
         body,
       });
+};
+
+/** Parses a response body; an empty body is `null`, invalid JSON is `None`. */
+const parseJson = (text: string): Option.Option<unknown> => {
+  if (text === "") return Option.some(null);
+  try {
+    return Option.some(JSON.parse(text));
+  } catch {
+    return Option.none();
+  }
 };
 
 const segment = encodeURIComponent;
@@ -137,18 +156,18 @@ export const make = (config: ClientConfig): ZyrkClientService => {
           cause,
         }),
     });
-    let parsed: unknown;
-    try {
-      parsed = response.text === "" ? null : JSON.parse(response.text);
-    } catch {
-      if (!response.ok) return yield* apiError(response.status, response.text);
+    const parsed = parseJson(response.text);
+    if (!response.ok)
+      return yield* apiError(
+        response.status,
+        Option.getOrElse(parsed, () => response.text),
+      );
+    if (Option.isNone(parsed))
       return yield* new DecodeError({
         what: `${method} ${path}`,
         message: "Response body is not JSON",
       });
-    }
-    if (!response.ok) return yield* apiError(response.status, parsed);
-    return yield* decode(Json, `${method} ${path}`)(parsed);
+    return yield* decode(Json, `${method} ${path}`)(parsed.value);
   });
 
   const execution = (id: string) =>
@@ -194,15 +213,18 @@ export const make = (config: ClientConfig): ZyrkClientService => {
         }
       }),
     );
-    return check.pipe(
-      Effect.repeat({
-        schedule: Schedule.spaced(options.pollMs ?? 1000),
-        until: Option.isSome,
-      }),
-      Effect.flatMap((result) =>
-        Option.isSome(result) ? Effect.succeed(result.value) : Effect.never,
+    const poll: Effect.Effect<Json, WaitError> = check.pipe(
+      Effect.flatMap(
+        Option.match({
+          onNone: () =>
+            Effect.sleep(options.pollMs ?? 1000).pipe(
+              Effect.flatMap(() => poll),
+            ),
+          onSome: Effect.succeed,
+        }),
       ),
     );
+    return poll;
   };
 
   return {
@@ -267,6 +289,11 @@ const runPromise = async <A, E>(
 /**
  * Promise façade over {@link ZyrkClient}. Methods reject with the tagged
  * error classes from `./errors` (`ApiError`, `NetworkError`, ...).
+ *
+ * Every method can be aborted with an `AbortSignal` (the promise then rejects
+ * with the signal's reason). Methods that take an options object (`deploy`,
+ * `wait`, `run`) read it from `options.signal`; the others take it as their
+ * last argument.
  */
 export class FunctionsClient {
   private readonly client: ZyrkClientService;
@@ -284,9 +311,12 @@ export class FunctionsClient {
   deploy(
     program: string,
     code: string,
-    options: { force?: boolean } = {},
+    options: DeployOptions & AbortOptions = {},
   ): Promise<Json> {
-    return runPromise(this.client.deploy(program, code, options));
+    return runPromise(
+      this.client.deploy(program, code, options),
+      options.signal,
+    );
   }
   start(
     program: string,
@@ -298,29 +328,26 @@ export class FunctionsClient {
   execution(id: string, signal?: AbortSignal): Promise<Job> {
     return runPromise(this.client.execution(id), signal);
   }
-  wait(
-    id: string,
-    options: { signal?: AbortSignal; pollMs?: number } = {},
-  ): Promise<Json> {
+  wait(id: string, options: WaitOptions & AbortOptions = {}): Promise<Json> {
     return runPromise(this.client.wait(id, options), options.signal);
   }
   run(
     program: string,
-    input: { function: string; args: Json; requestId?: string },
-    options: { signal?: AbortSignal; pollMs?: number } = {},
+    input: RunInput,
+    options: WaitOptions & AbortOptions = {},
   ): Promise<Json> {
     return runPromise(this.client.run(program, input, options), options.signal);
   }
-  acknowledge(id: string): Promise<Json> {
-    return runPromise(this.client.acknowledge(id));
+  acknowledge(id: string, signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.acknowledge(id), signal);
   }
-  cancel(id: string): Promise<Json> {
-    return runPromise(this.client.cancel(id));
+  cancel(id: string, signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.cancel(id), signal);
   }
-  pause(program: string, paused = true): Promise<Json> {
-    return runPromise(this.client.pause(program, paused));
+  pause(program: string, paused = true, signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.pause(program, paused), signal);
   }
-  inspect(program: string): Promise<Json> {
-    return runPromise(this.client.inspect(program));
+  inspect(program: string, signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.inspect(program), signal);
   }
 }

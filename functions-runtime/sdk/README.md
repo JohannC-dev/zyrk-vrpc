@@ -54,7 +54,10 @@ aux API Node.js, au système de fichiers ou au réseau directement.
 
 - `FunctionsClient` (Promise) : `deploy`, `start`, `execution`, `wait`, `run`,
   `acknowledge`, `cancel`, `pause`, `inspect`. Les promesses sont rejetées avec
-  des erreurs typées (classes `Error` avec un `_tag`).
+  des erreurs typées (classes `Error` avec un `_tag`). Chaque méthode accepte
+  un `AbortSignal` : dans l'objet d'options pour `deploy`, `wait` et `run`
+  (`{ signal }`), en dernier argument pour les autres. La promesse est alors
+  rejetée avec la raison de l'abandon.
 - `ZyrkClient` (service [Effect](https://effect.website) 4) : mêmes méthodes,
   qui renvoient des `Effect` avec l'union d'erreurs exacte dans le type.
   `ZyrkClient.layer({ url, apiKey })` ou `ZyrkClient.layerConfig` (lit
