@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Events } from "../events.js";
-import { ExecutionError } from "../protocol.js";
-import { bundle, fixture, settle } from "./helpers.js";
+import { ExecutionFailure } from "../protocol.js";
+import { bundle, fixture, perform, settle } from "./helpers.js";
 
 function gate() {
   let release: () => void;
@@ -26,7 +26,9 @@ test("cancellation during authorization cannot restart a queued job", async () =
     },
   });
   try {
-    await f.engine.deploy("alice", "analysis", bundle("main:async()=>42"));
+    await perform(
+      f.engine.deploy("alice", "analysis", bundle("main:async()=>42")),
+    );
     const job = f.engine.launch(
       "alice",
       "analysis",
@@ -34,7 +36,7 @@ test("cancellation during authorization cannot restart a queued job", async () =
       "one",
     );
     waiting = true;
-    const tick = f.engine.tick();
+    const tick = perform(f.engine.tick());
     await entered.promise;
     f.engine.cancel("alice", job.id);
     release.resolve();
@@ -78,19 +80,21 @@ for (const change of ["remove", "replace"] as const) {
       },
     });
     try {
-      await f.engine.deploy(
-        "alice",
-        "analysis",
-        bundle(
-          `main:async()=>null,change:async(ctx)=>{
+      await perform(
+        f.engine.deploy(
+          "alice",
+          "analysis",
+          bundle(
+            `main:async()=>null,change:async(ctx)=>{
           ${change === "remove" ? "await ctx.subscriptions.remove('feed')" : "await ctx.subscriptions.set('feed',{function:'main',trigger:{kind:'interval',everyMs:1000},recovery:'latest',maxReplayEvents:1})"};
           return null;
         }`,
-          ",subscriptions:{feed:{function:'main',trigger:{kind:'trade'},recovery:'replay',maxReplayEvents:1000}}",
+            ",subscriptions:{feed:{function:'main',trigger:{kind:'trade'},recovery:'replay',maxReplayEvents:1000}}",
+          ),
         ),
       );
       polling = true;
-      const tick = new Events(f.engine).tick();
+      const tick = perform(new Events(f.engine).tick());
       await entered.promise;
       const job = f.engine.launch(
         "alice",
@@ -115,7 +119,9 @@ for (const failure of ["quota", "database"] as const) {
   test(`a forced deployment rejected by ${failure} preserves existing work`, async () => {
     const f = fixture();
     try {
-      await f.engine.deploy("alice", "analysis", bundle("main:async()=>42"));
+      await perform(
+        f.engine.deploy("alice", "analysis", bundle("main:async()=>42")),
+      );
       const previous = f.store.program("alice", "analysis");
       assert.ok(previous);
       const job = f.engine.launch(
@@ -145,10 +151,17 @@ for (const failure of ["quota", "database"] as const) {
         );
       }
       await assert.rejects(
-        f.engine.deploy("alice", "analysis", bundle("main:async()=>43"), true),
+        perform(
+          f.engine.deploy(
+            "alice",
+            "analysis",
+            bundle("main:async()=>43"),
+            true,
+          ),
+        ),
         (error) =>
           failure === "quota"
-            ? error instanceof ExecutionError &&
+            ? error instanceof ExecutionFailure &&
               error.detail.code === "stored_code_limit"
             : error instanceof Error &&
               error.message.includes("activation rejected"),

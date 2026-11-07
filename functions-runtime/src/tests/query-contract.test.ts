@@ -1,11 +1,16 @@
 import { test } from "node:test";
 import { strict as assert } from "node:assert";
-import { dataQuery, type DataQuery } from "@johannc-dev/zyrk/contracts";
-import { sandbox } from "../sandbox.js";
+import { Exit, Schema } from "effect";
+import { DataQuery } from "@johannc-dev/zyrk/contracts";
+import { perform, sandbox } from "./helpers.js";
 import { upstream } from "../upstream.js";
 import { createServer } from "node:http";
 import { once } from "node:events";
 
+const accepts = (value: unknown) =>
+  Exit.isSuccess(
+    Schema.decodeUnknownExit(DataQuery)(value, { onExcessProperty: "error" }),
+  );
 const address = "11111111111111111111111111111111";
 test("upstream sends each query to its canonical endpoint", async () => {
   const urls: string[] = [];
@@ -25,26 +30,36 @@ test("upstream sends each query to its canonical endpoint", async () => {
     serviceToken: "token",
   });
   try {
-    await client.query({
-      kind: "tokenOperations",
-      mint: address,
-      params: { since_ms: 1, allow_partial: true },
-    });
-    await client.query({
-      kind: "walletOperations",
-      wallet: address,
-      params: {},
-    });
-    await client.query({ kind: "walletBuys", wallet: address, params: {} });
-    await client.query({
-      kind: "tokenTotals",
-      mint: address,
-      params: { quote: address },
-    });
-    await client.query({
-      kind: "volumeSearch",
-      params: { since: 60, cursor: "a+b" },
-    });
+    await perform(
+      client.query({
+        kind: "tokenOperations",
+        mint: address,
+        params: { since_ms: 1, allow_partial: true },
+      }),
+    );
+    await perform(
+      client.query({
+        kind: "walletOperations",
+        wallet: address,
+        params: {},
+      }),
+    );
+    await perform(
+      client.query({ kind: "walletBuys", wallet: address, params: {} }),
+    );
+    await perform(
+      client.query({
+        kind: "tokenTotals",
+        mint: address,
+        params: { quote: address },
+      }),
+    );
+    await perform(
+      client.query({
+        kind: "volumeSearch",
+        params: { since: 60, cursor: "a+b" },
+      }),
+    );
     assert.deepEqual(urls, [
       `/internal/v1/tokens/${address}/operations?allow_partial=true&since_ms=1`,
       `/internal/v1/wallets/${address}/operations`,
@@ -57,12 +72,9 @@ test("upstream sends each query to its canonical endpoint", async () => {
   }
 });
 test("query parameters follow the request kind", () => {
+  assert.equal(accepts({ kind: "volumeSearch", params: {} }), true);
   assert.equal(
-    dataQuery.safeParse({ kind: "volumeSearch", params: {} }).success,
-    true,
-  );
-  assert.equal(
-    dataQuery.safeParse({
+    accepts({
       kind: "volumeSearch",
       params: {
         since: 60,
@@ -75,11 +87,11 @@ test("query parameters follow the request kind", () => {
         cursor: "abc",
         allow_partial: true,
       },
-    }).success,
+    }),
     true,
   );
   assert.equal(
-    dataQuery.safeParse({
+    accepts({
       kind: "tokenOperations",
       mint: address,
       params: {
@@ -89,36 +101,35 @@ test("query parameters follow the request kind", () => {
         cursor: "x",
         allow_partial: true,
       },
-    }).success,
+    }),
     true,
   );
   assert.equal(
-    dataQuery.safeParse({
+    accepts({
       kind: "tokenTotals",
       mint: address,
       params: { quote: address },
-    }).success,
+    }),
     true,
   );
   assert.equal(
-    dataQuery.safeParse({
+    accepts({
       kind: "tokenTotals",
       mint: address,
       params: { cursor: "x" },
-    }).success,
+    }),
     false,
   );
   assert.equal(
-    dataQuery.safeParse({ kind: "volumeSearch", params: { since_ms: 1 } })
-      .success,
+    accepts({ kind: "volumeSearch", params: { since_ms: 1 } }),
     false,
   );
   assert.equal(
-    dataQuery.safeParse({
+    accepts({
       kind: "walletBuys",
       wallet: address,
       params: { min: 1 },
-    }).success,
+    }),
     false,
   );
 });

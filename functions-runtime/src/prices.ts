@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { Effect } from "effect";
 import type { PriceBinding, PriceRule, Upstream } from "./upstream.js";
 import type { StoredSubscription } from "./store.js";
 
@@ -94,7 +95,12 @@ export class PriceLeases {
   private renewAt = 0;
   constructor(private readonly upstream: Upstream) {}
 
-  async sync({ desired, refused }: LeasePlan, now: number): Promise<void> {
+  /** Releases dropped leases, then renews every desired lease when due. Never fails. */
+  readonly sync = Effect.fnUntraced(function* (
+    this: PriceLeases,
+    { desired, refused }: LeasePlan,
+    now: number,
+  ) {
     const released: string[] = [];
     for (const [id, entry] of this.entries)
       if (!desired.has(id) && !refused.has(id)) {
@@ -106,9 +112,9 @@ export class PriceLeases {
       this.set(id, { kind: "rejected", reason, local: true });
     for (let i = 0; i < released.length; i += BATCH)
       // Lease expiry covers a failed release.
-      await this.upstream
+      yield* this.upstream
         .releasePriceLeases(released.slice(i, i + BATCH))
-        .catch(() => undefined);
+        .pipe(Effect.ignore);
 
     const unbound = [...desired.keys()].some((id) => {
       const kind = this.entries.get(id)?.state.kind;
@@ -122,13 +128,14 @@ export class PriceLeases {
       const chunk = leases.slice(i, i + BATCH);
       for (const { id } of chunk)
         if (!this.entries.has(id)) this.set(id, { kind: "pending" });
-      let results;
-      try {
-        results = await this.upstream.renewPriceLeases(chunk);
-      } catch {
+      const renewed = yield* this.upstream
+        .renewPriceLeases(chunk)
+        .pipe(Effect.option);
+      if (renewed._tag === "None") {
         complete = false;
         continue;
       }
+      const results = renewed.value;
       for (const result of results) {
         if (!desired.has(result.id)) continue;
         if ("error" in result) {
@@ -152,7 +159,7 @@ export class PriceLeases {
       }
     }
     if (complete) this.renewAt = now + RENEW_MS;
-  }
+  });
   private set(id: string, state: LeaseState): void {
     const entry = this.entries.get(id);
     if (entry) entry.state = state;

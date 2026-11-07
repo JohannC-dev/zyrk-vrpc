@@ -1,47 +1,133 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
-import { z } from "zod";
+import { Context, Effect, Layer, Schema } from "effect";
 import {
-  json,
-  subscription,
-  jobSchema,
-  type Json,
-  type Job,
+  Json,
+  Subscription,
+  Job,
+  type Json as JsonValue,
 } from "@johannc-dev/zyrk/contracts";
-import { fault, manifest, type Manifest } from "./protocol.js";
+import {
+  ExecutionFailure,
+  InvalidRequest,
+  fault,
+  Manifest,
+} from "./protocol.js";
 export type { Job } from "@johannc-dev/zyrk/contracts";
-const programSchema = z.object({
-  account: z.string(),
-  name: z.string(),
-  version: z.string(),
-  stateVersion: z.number(),
-  state: z.record(z.string(), json),
-  paused: z.boolean(),
-});
-export type StoredProgram = z.infer<typeof programSchema>;
-const subscriptionSchema = subscription.extend({
-  name: z.string(),
-  cursor: z.number(),
-  nextAt: z.number(),
-  paused: z.boolean(),
-  // Price cursors belong to one volatile Rust instance; null means not yet bound.
-  instance: z.string().nullable().default(null),
-  revision: z.string().default("legacy"),
-});
-export type StoredSubscription = z.infer<typeof subscriptionSchema>;
-function decode<T>(row: unknown, schema: z.ZodType<T>): T | undefined {
-  if (row === undefined) return undefined;
-  const parsed = z.object({ body: z.string() }).parse(row);
-  return schema.parse(JSON.parse(parsed.body));
-}
 
+/** A persisted row does not match the shape this runtime writes. */
+export class StoreError extends Schema.TaggedError<StoreError>()("StoreError", {
+  what: Schema.String,
+  message: Schema.String,
+}) {}
+
+const ProgramRow = Schema.Struct({
+  account: Schema.String,
+  name: Schema.String,
+  version: Schema.String,
+  stateVersion: Schema.Number,
+  state: Schema.Record(Schema.String, Json),
+  paused: Schema.Boolean,
+});
+export type StoredProgram = typeof ProgramRow.Type;
+const SubscriptionRow = Schema.Struct({
+  ...Subscription.fields,
+  name: Schema.String,
+  cursor: Schema.Number,
+  nextAt: Schema.Number,
+  paused: Schema.Boolean,
+  // Price cursors belong to one volatile Rust instance; null means not yet bound.
+  instance: Schema.NullOr(Schema.String).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(null)),
+  ),
+  // Rows written before revision tracking compare as "legacy" in advanceSubscription.
+  revision: Schema.String.pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed("legacy")),
+  ),
+});
+export type StoredSubscription = typeof SubscriptionRow.Type;
+const Body = Schema.Struct({ body: Schema.String });
+const Usage = Schema.Struct({
+  attempts: Schema.Number,
+  cpu: Schema.Number,
+  reads: Schema.Number,
+  outputs: Schema.Number,
+  querySteps: Schema.Number,
+});
+export type WorkflowUsage = typeof Usage.Type;
+
+type Decodable = Schema.Top & { readonly DecodingServices: never };
+/** Decodes a value read from SQLite; mismatches throw {@link StoreError}. */
+function check<S extends Decodable>(schema: S, what: string) {
+  const decode = Schema.decodeUnknownSync(schema);
+  return (value: unknown): S["Type"] => {
+    try {
+      return decode(value);
+    } catch (error) {
+      throw new StoreError({
+        what,
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+}
+function parseJson(text: string, what: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new StoreError({ what, message: String(error) });
+  }
+}
+/** Decodes a `{ body }` row holding a JSON document. */
+function document<S extends Decodable>(schema: S, what: string) {
+  const row = check(Body, what);
+  const value = check(schema, what);
+  return (raw: unknown): S["Type"] => value(parseJson(row(raw).body, what));
+}
+const decodeProgram = document(ProgramRow, "program");
+const decodeJob = document(Job, "job");
+const decodeSubscription = document(SubscriptionRow, "subscription");
+const encodeJob = check(Job, "job");
+const decodeUsage = check(Usage, "workflow_usage");
+const decodeVersion = check(
+  Schema.Struct({ code: Schema.String, body: Schema.String }),
+  "version",
+);
+const decodeManifest = check(Manifest, "manifest");
+const decodeJson = check(Json, "json");
+const decodeEvent = check(Schema.Record(Schema.String, Json), "stream_event");
+const decodeSeqBody = check(
+  Schema.Struct({ seq: Schema.Number, body: Schema.String }),
+  "stream_event",
+);
+const field = <K extends string, S extends Decodable>(key: K, schema: S) => {
+  const decode = check(
+    Schema.Struct({ [key]: schema } as { [P in K]: S }),
+    key,
+  );
+  return (row: unknown) => (decode(row) as Record<K, S["Type"]>)[key];
+};
+const userVersion = field("user_version", Schema.Number);
+const size = field("size", Schema.Number);
+const seq = field("seq", Schema.Number);
+const jobId = field("job", Schema.String);
+const decodeHead = check(
+  Schema.Struct({ head: Schema.Number, pruned: Schema.Number }),
+  "stream_head",
+);
+
+/**
+ * SQLite persistence. node:sqlite is synchronous, and every method stays
+ * synchronous on purpose: a transaction must never yield to another fiber
+ * between BEGIN IMMEDIATE and COMMIT. Methods throw {@link StoreError} for
+ * corrupt rows and {@link ExecutionFailure} for domain refusals; callers in
+ * Effect code lift them with `attempt` (see engine.ts).
+ */
 export class Store {
   readonly db: DatabaseSync;
   constructor(path: string) {
     this.db = new DatabaseSync(path);
-    const version = z
-      .object({ user_version: z.number() })
-      .parse(this.db.prepare("PRAGMA user_version").get()).user_version;
+    const version = userVersion(this.db.prepare("PRAGMA user_version").get());
     if (version > 1) {
       this.db.close();
       throw new Error("Functions database schema is newer than this runtime");
@@ -76,12 +162,10 @@ export class Store {
     }
   }
   program(account: string, name: string): StoredProgram | undefined {
-    return decode(
-      this.db
-        .prepare("SELECT body FROM programs WHERE account=? AND name=?")
-        .get(account, name),
-      programSchema,
-    );
+    const row = this.db
+      .prepare("SELECT body FROM programs WHERE account=? AND name=?")
+      .get(account, name);
+    return row === undefined ? undefined : decodeProgram(row);
   }
   programs(account?: string): StoredProgram[] {
     const rows =
@@ -90,11 +174,7 @@ export class Store {
         : this.db
             .prepare("SELECT body FROM programs WHERE account=?")
             .all(account);
-    return rows.map((row) =>
-      programSchema.parse(
-        JSON.parse(z.object({ body: z.string() }).parse(row).body),
-      ),
-    );
+    return rows.map(decodeProgram);
   }
   putProgram(program: StoredProgram): void {
     this.db
@@ -115,44 +195,28 @@ export class Store {
       .run(account, program, version, code, JSON.stringify(description));
   }
   codeBytes(account: string): number {
-    return z
-      .object({ size: z.number() })
-      .parse(
-        this.db
-          .prepare(
-            "SELECT COALESCE(SUM(length(CAST(code AS BLOB))),0) AS size FROM versions WHERE account=?",
-          )
-          .get(account),
-      ).size;
+    return size(
+      this.db
+        .prepare(
+          "SELECT COALESCE(SUM(length(CAST(code AS BLOB))),0) AS size FROM versions WHERE account=?",
+        )
+        .get(account),
+    );
   }
-  workflowUsage(id: string): {
-    attempts: number;
-    cpu: number;
-    reads: number;
-    outputs: number;
-    querySteps: number;
-  } {
-    return z
-      .object({
-        attempts: z.number(),
-        cpu: z.number(),
-        reads: z.number(),
-        outputs: z.number(),
-        querySteps: z.number(),
-      })
-      .parse(
-        this.db
-          .prepare(
-            "SELECT attempts,cpu,reads,outputs,query_steps AS querySteps FROM workflow_usage WHERE id=?",
-          )
-          .get(id) ?? {
-          attempts: 0,
-          cpu: 0,
-          reads: 0,
-          outputs: 0,
-          querySteps: 0,
-        },
-      );
+  workflowUsage(id: string): WorkflowUsage {
+    return decodeUsage(
+      this.db
+        .prepare(
+          "SELECT attempts,cpu,reads,outputs,query_steps AS querySteps FROM workflow_usage WHERE id=?",
+        )
+        .get(id) ?? {
+        attempts: 0,
+        cpu: 0,
+        reads: 0,
+        outputs: 0,
+        querySteps: 0,
+      },
+    );
   }
   chargeWorkflow(
     job: Job,
@@ -202,24 +266,23 @@ export class Store {
     program: string,
     version: string,
   ): { code: string; manifest: Manifest } {
-    const row = z
-      .object({ code: z.string(), body: z.string() })
-      .parse(
-        this.db
-          .prepare(
-            "SELECT code,body FROM versions WHERE account=? AND program=? AND version=?",
-          )
-          .get(account, program, version),
-      );
-    return { code: row.code, manifest: manifest.parse(JSON.parse(row.body)) };
+    const row = decodeVersion(
+      this.db
+        .prepare(
+          "SELECT code,body FROM versions WHERE account=? AND program=? AND version=?",
+        )
+        .get(account, program, version),
+    );
+    return {
+      code: row.code,
+      manifest: decodeManifest(parseJson(row.body, "manifest")),
+    };
   }
   job(account: string, id: string): Job | undefined {
-    return decode(
-      this.db
-        .prepare("SELECT body FROM jobs WHERE account=? AND id=?")
-        .get(account, id),
-      jobSchema,
-    );
+    const row = this.db
+      .prepare("SELECT body FROM jobs WHERE account=? AND id=?")
+      .get(account, id);
+    return row === undefined ? undefined : decodeJob(row);
   }
   jobs(account?: string, program?: string, count = 100): Job[] {
     return this.db
@@ -233,11 +296,7 @@ export class Store {
         program ?? null,
         count,
       )
-      .map((row) =>
-        jobSchema.parse(
-          JSON.parse(z.object({ body: z.string() }).parse(row).body),
-        ),
-      );
+      .map(decodeJob);
   }
   activeJobs(): Job[] {
     return this.db
@@ -245,11 +304,7 @@ export class Store {
         "SELECT body FROM jobs WHERE status IN ('queued','running') ORDER BY created",
       )
       .all()
-      .map((row) =>
-        jobSchema.parse(
-          JSON.parse(z.object({ body: z.string() }).parse(row).body),
-        ),
-      );
+      .map(decodeJob);
   }
   hasActiveSubscriptionJob(
     account: string,
@@ -298,7 +353,7 @@ export class Store {
     return this.db.isTransaction ? cancel() : this.transaction(cancel);
   }
   putJob(job: Job): void {
-    const parsed = jobSchema.parse(job);
+    const parsed = encodeJob(job);
     const write = () => {
       const previous = this.job(parsed.account, parsed.id);
       this.db
@@ -330,13 +385,13 @@ export class Store {
             : parsed.status === "failed"
               ? { error: parsed.error }
               : null;
-        this.emit(parsed, parsed.status, json.parse(data));
+        this.emit(parsed, parsed.status, decodeJson(data));
       }
     };
     if (this.db.isTransaction) write();
     else this.transaction(write);
   }
-  emit(job: Job, kind: string, data: Json): void {
+  emit(job: Job, kind: string, data: JsonValue): void {
     const event = {
       kind,
       executionId: job.id,
@@ -359,24 +414,19 @@ export class Store {
       )
       .run(job.account, result.lastInsertRowid);
   }
-  stream(account: string, after?: number, count = 50): Json {
-    const head = z
-      .object({ head: z.number(), pruned: z.number() })
-      .parse(
-        this.db
-          .prepare("SELECT head,pruned FROM stream_heads WHERE account=?")
-          .get(account) ?? { head: 0, pruned: 0 },
-      );
+  stream(account: string, after?: number, count = 50): JsonValue {
+    const head = decodeHead(
+      this.db
+        .prepare("SELECT head,pruned FROM stream_heads WHERE account=?")
+        .get(account) ?? { head: 0, pruned: 0 },
+    );
     const cursor = after ?? head.head;
     const tail = this.db
       .prepare(
         "SELECT seq FROM stream_events WHERE account=? ORDER BY seq DESC LIMIT 1 OFFSET 1000",
       )
       .get(account);
-    const floor = Math.max(
-      head.pruned,
-      tail ? z.object({ seq: z.number() }).parse(tail).seq : 0,
-    );
+    const floor = Math.max(head.pruned, tail ? seq(tail) : 0);
     const gap = cursor < floor || cursor > head.head;
     const resumeAfter =
       cursor > head.head ? head.head : Math.max(cursor, floor);
@@ -386,8 +436,8 @@ export class Store {
       )
       .all(account, resumeAfter, count)
       .map((raw) => {
-        const row = z.object({ seq: z.number(), body: z.string() }).parse(raw);
-        const event = z.record(z.string(), json).parse(JSON.parse(row.body));
+        const row = decodeSeqBody(raw);
+        const event = decodeEvent(parseJson(row.body, "stream_event"));
         return { ...event, seq: row.seq };
       });
     return { headSeq: head.head, resumeAfter, gap, items };
@@ -398,11 +448,7 @@ export class Store {
         "SELECT body FROM subscriptions WHERE account=? AND program=? ORDER BY name",
       )
       .all(account, program)
-      .map((row) =>
-        subscriptionSchema.parse(
-          JSON.parse(z.object({ body: z.string() }).parse(row).body),
-        ),
-      );
+      .map(decodeSubscription);
   }
   putSubscription(
     account: string,
@@ -457,7 +503,7 @@ export class Store {
         "SELECT job FROM idempotency WHERE account=? AND program=? AND token=?",
       )
       .get(account, program, token);
-    return row ? z.object({ job: z.string() }).parse(row).job : undefined;
+    return row ? jobId(row) : undefined;
   }
   remember(account: string, program: string, token: string, id: string): void {
     this.db
@@ -479,8 +525,8 @@ export class Store {
         u.outputBytes,
       );
   }
-  measurements(account: string): Json {
-    return json.parse(
+  measurements(account: string): JsonValue {
+    return decodeJson(
       this.db
         .prepare(
           "SELECT day,attempts,cpu AS cpuMs,wall AS wallMs,reads AS readBytes,outputs AS outputBytes FROM measurements WHERE account=? ORDER BY day DESC LIMIT 31",
@@ -495,7 +541,7 @@ export class Store {
       )
       .all(now);
     for (const row of rows) {
-      const job = decode(row, jobSchema);
+      const job = decodeJob(row);
       if (job)
         this.putJob({
           ...job,
@@ -550,7 +596,7 @@ export function queuedJob(input: {
   version: string;
   workflow?: string;
   function: string;
-  args: Json;
+  args: JsonValue;
   depth?: number;
   id?: string;
   parent?: string;
@@ -558,8 +604,12 @@ export function queuedJob(input: {
   subscription?: string;
 }): Job {
   const id = input.id ?? randomUUID();
+  // Optional job fields are absent, never `undefined`, so rows decode strictly.
+  const defined = Object.fromEntries(
+    Object.entries(input).filter(([, value]) => value !== undefined),
+  ) as typeof input;
   return {
-    ...input,
+    ...defined,
     id,
     workflow: input.workflow ?? id,
     depth: input.depth ?? 0,
@@ -579,3 +629,40 @@ export function queuedJob(input: {
     },
   };
 }
+
+/** The process-wide store, opened for the lifetime of the layer. */
+export class StoreService extends Context.Service<StoreService, Store>()(
+  "functions-runtime/Store",
+) {
+  static readonly layer = (path: string) =>
+    Layer.effect(
+      StoreService,
+      Effect.acquireRelease(
+        Effect.try({
+          try: () => new Store(path),
+          catch: (error) =>
+            new StoreError({ what: "database", message: String(error) }),
+        }),
+        (store) => Effect.sync(() => store.close()),
+      ),
+    );
+}
+
+/**
+ * Lifts synchronous store/engine code into Effect: typed refusals land in the
+ * error channel; anything else (SQLite errors, bugs) is a defect.
+ */
+export const attempt = <A>(
+  run: () => A,
+): Effect.Effect<A, ExecutionFailure | StoreError | InvalidRequest> =>
+  Effect.suspend(() => {
+    try {
+      return Effect.succeed(run());
+    } catch (error) {
+      return error instanceof ExecutionFailure ||
+        error instanceof StoreError ||
+        error instanceof InvalidRequest
+        ? Effect.fail(error)
+        : Effect.die(error);
+    }
+  });

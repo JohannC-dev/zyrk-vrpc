@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { sandbox } from "../sandbox.js";
-import { ExecutionError } from "../protocol.js";
+import { ExecutionFailure } from "../protocol.js";
+import { sandbox } from "./helpers.js";
 
 const execution = { id: "test", version: "v1", attempt: 1 };
 function run(body: string, cpuMs = 1000) {
@@ -29,11 +29,13 @@ test("has no Node, network, file, timer or module capabilities", async () => {
 test("interrupts a busy loop, including a promise microtask loop", async () => {
   await assert.rejects(
     run("while(true){}", 30),
-    (error) => error instanceof ExecutionError && error.detail.kind === "limit",
+    (error) =>
+      error instanceof ExecutionFailure && error.detail.kind === "limit",
   );
   await assert.rejects(
     run("while(true){await Promise.resolve()}", 30),
-    (error) => error instanceof ExecutionError && error.detail.kind === "limit",
+    (error) =>
+      error instanceof ExecutionFailure && error.detail.kind === "limit",
   );
 });
 test("rejects module initialization loops before activation", async () => {
@@ -49,13 +51,15 @@ test("rejects module initialization loops before activation", async () => {
       },
       async () => null,
     ),
-    (error) => error instanceof ExecutionError && error.detail.kind === "limit",
+    (error) =>
+      error instanceof ExecutionFailure && error.detail.kind === "limit",
   );
 });
 test("rejects oversized results", async () => {
   await assert.rejects(
     run('return "a".repeat(70000)'),
-    (error) => error instanceof ExecutionError && error.detail.kind === "limit",
+    (error) =>
+      error instanceof ExecutionFailure && error.detail.kind === "limit",
   );
 });
 
@@ -72,7 +76,8 @@ test("allocation pressure is a memory limit failure, not a retryable infrastruct
       },
       async () => null,
     ),
-    (error) => error instanceof ExecutionError && error.detail.kind === "limit",
+    (error) =>
+      error instanceof ExecutionFailure && error.detail.kind === "limit",
   );
 });
 
@@ -120,7 +125,8 @@ test("an SDK response that exhausts guest memory is not retried as an infrastruc
       },
       async () => ({ items: ["x".repeat(2 * 1024 * 1024)] }),
     ),
-    (error) => error instanceof ExecutionError && error.detail.kind === "limit",
+    (error) =>
+      error instanceof ExecutionFailure && error.detail.kind === "limit",
   );
 });
 

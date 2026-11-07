@@ -5,30 +5,33 @@ import { createApi } from "../server.js";
 import { Store } from "../store.js";
 import { Engine } from "../engine.js";
 import { buildProgram } from "@johannc-dev/zyrk/build";
-import { z } from "zod";
+import { Schema } from "effect";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fixture } from "./helpers.js";
-import { ExecutionError } from "../protocol.js";
+import { fixture, fromPromises, perform } from "./helpers.js";
+import { ExecutionFailure } from "../protocol.js";
 
 test("HTTP deploy, run, collect and acknowledge enforce authorization and ownership", async () => {
   const store = new Store(":memory:");
-  const engine = new Engine(store, {
-    allowed: async (account) => account !== "disabled",
-    query: async () => null,
-    events: async () => ({ headSeq: 0, oldestSeq: 1, items: [] }),
-    renewPriceLeases: async () => [],
-    releasePriceLeases: async () => {},
-    priceEvents: async () => ({
-      instance: "test",
-      headSeq: 0,
-      oldestSeq: 1,
-      gap: false,
-      items: [],
-      rules: [],
+  const engine = new Engine(
+    store,
+    fromPromises({
+      allowed: async (account) => account !== "disabled",
+      query: async () => null,
+      events: async () => ({ headSeq: 0, oldestSeq: 1, items: [] }),
+      renewPriceLeases: async () => [],
+      releasePriceLeases: async () => {},
+      priceEvents: async () => ({
+        instance: "test",
+        headSeq: 0,
+        oldestSeq: 1,
+        gap: false,
+        items: [],
+        rules: [],
+      }),
     }),
-  });
+  );
   const token = "test-token-".repeat(4),
     server = createApi(engine, token);
   server.listen(0, "127.0.0.1");
@@ -74,15 +77,17 @@ test("HTTP deploy, run, collect and acknowledge enforce authorization and owners
       requestId: "one",
     });
     assert.equal(launched.status, 202);
-    const { id } = z.object({ id: z.string() }).parse(await launched.json());
-    await engine.tick();
+    const { id } = Schema.decodeUnknownSync(
+      Schema.Struct({ id: Schema.String }),
+    )(await launched.json());
+    await perform(engine.tick());
     await Promise.all([...engine.active.values()].map((e) => e.done));
-    const collected = z
-      .object({
-        status: z.literal("succeeded"),
-        result: z.object({ answer: z.number() }),
-      })
-      .parse(await (await request(`/v1/executions/${id}`)).json());
+    const collected = Schema.decodeUnknownSync(
+      Schema.Struct({
+        status: Schema.Literal("succeeded"),
+        result: Schema.Struct({ answer: Schema.Number }),
+      }),
+    )(await (await request(`/v1/executions/${id}`)).json());
     assert.equal(collected.result.answer, 42);
     assert.equal(
       (await request(`/v1/executions/${id}`, "GET", undefined, "bob")).status,
@@ -100,7 +105,7 @@ test("HTTP deploy, run, collect and acknowledge enforce authorization and owners
       ),
     );
   } finally {
-    await engine.stop();
+    await perform(engine.stop());
     await new Promise<void>((resolve) => server.close(() => resolve()));
     store.close();
   }
@@ -111,7 +116,7 @@ test("the example bundles npm code and validates in the actual guest runtime", a
   assert.ok(Buffer.byteLength(code) < 1024 * 1024);
   const f = fixture();
   try {
-    await f.engine.deploy("alice", "wallet-analysis", code);
+    await perform(f.engine.deploy("alice", "wallet-analysis", code));
     assert.ok(f.store.program("alice", "wallet-analysis"));
   } finally {
     await f.close();
@@ -133,9 +138,9 @@ export default defineProgram({ functions: { main: () => null } });
     );
     const code = await buildProgram(entry);
     await assert.rejects(
-      f.engine.deploy("alice", "invalid", code),
+      perform(f.engine.deploy("alice", "invalid", code)),
       (error: unknown) =>
-        error instanceof ExecutionError && error.detail.kind === "program",
+        error instanceof ExecutionFailure && error.detail.kind === "program",
     );
     assert.equal(f.store.program("alice", "invalid"), undefined);
   } finally {

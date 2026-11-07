@@ -1,6 +1,6 @@
 import type { Context, DataPage, Program } from "@johannc-dev/zyrk";
 import type { DataQuery, Json } from "@johannc-dev/zyrk/contracts";
-import type { Rpc } from "./protocol.js";
+import type { RpcInput } from "./protocol.js";
 
 declare const __host: (text: string) => Promise<string>;
 declare const __app: { default: Program };
@@ -9,7 +9,7 @@ export function guestBootstrap(outputBytes: number) {
   const stringify = JSON.stringify.bind(JSON),
     parse = JSON.parse.bind(JSON);
   const own = Object.prototype.hasOwnProperty;
-  const call = async <T>(value: Rpc): Promise<T> => {
+  const call = async <T>(value: RpcInput): Promise<T> => {
     const response: { ok: boolean; error: string; value: T } = parse(
       await __host(stringify(value)),
     );

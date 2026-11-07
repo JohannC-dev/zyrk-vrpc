@@ -12,8 +12,9 @@ import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createServer } from "node:http";
 import { once } from "node:events";
+import { Effect } from "effect";
 import { sandbox } from "../dist/sandbox.js";
-import { manifest } from "../dist/protocol.js";
+import { Manifest, decodeInput } from "../dist/protocol.js";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const project = mkdtempSync(join(tmpdir(), "zyrk-sdk-package-"));
@@ -129,17 +130,24 @@ for (const path of ["@johannc-dev/zyrk/engine", "@johannc-dev/zyrk/sandbox", "qu
     /~effect\//,
     "The guest bundle must not include the Effect runtime",
   );
-  const checked = await sandbox(
-    {
-      code,
-      mode: "validate",
-      function: "",
-      args: null,
-      execution: { id: "package-test", version: "test", attempt: 1 },
-    },
-    async () => null,
+  const checked = await Effect.runPromise(
+    sandbox(
+      {
+        code,
+        mode: "validate",
+        function: "",
+        args: null,
+        execution: { id: "package-test", version: "test", attempt: 1 },
+      },
+      () => Effect.succeed(null),
+    ),
   );
-  assert.ok(manifest.parse(checked.value).functions.includes("analyzeWallet"));
+  assert.ok(
+    decodeInput(
+      Manifest,
+      "manifest",
+    )(checked.value).functions.includes("analyzeWallet"),
+  );
 
   const requests = [];
   let pendingRequest;

@@ -50,7 +50,6 @@ export const Subscription = Schema.Struct({
   trigger: Trigger,
   recovery: Schema.Literals(["latest", "replay"]),
   maxReplayEvents: IntBetween(1, 10000).pipe(
-    Schema.optionalKey,
     Schema.withDecodingDefaultKey(Effect.succeed(1000)),
   ),
 });

@@ -1,68 +1,99 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { z } from "zod";
-import { Store } from "./store.js";
-import { Engine } from "./engine.js";
+import { Cause, Config, Effect, Fiber, Layer, Schedule, Schema } from "effect";
+import { StoreService } from "./store.js";
+import { EngineService } from "./engine.js";
 import { Events } from "./events.js";
-import { createApi } from "./server.js";
-import { upstream } from "./upstream.js";
+import { ApiServer } from "./server.js";
+import { UpstreamService } from "./upstream.js";
 
-const env = z
-  .object({
-    FUNCTIONS_TOKEN: z.string().min(32),
-    INTERNAL_TOKEN: z.string().min(16),
-    RUST_API_URL: z.url().default("http://127.0.0.1:8787"),
-    GATEWAY_URL: z.url().default("http://127.0.0.1:4000"),
-    FUNCTIONS_DB: z.string().default("./functions.sqlite"),
-    PORT: z.coerce.number().int().min(1).max(65535).default(8790),
-    HOST: z.string().default("127.0.0.1"),
-  })
-  .parse(process.env);
-mkdirSync(dirname(env.FUNCTIONS_DB), { recursive: true });
-const store = new Store(env.FUNCTIONS_DB);
-const engine = new Engine(
-  store,
-  upstream({
-    rustUrl: env.RUST_API_URL,
-    rustToken: env.INTERNAL_TOKEN,
-    gatewayUrl: env.GATEWAY_URL,
-    serviceToken: env.FUNCTIONS_TOKEN,
+const secret = (name: string, minimum: number) =>
+  Config.schema(Schema.String.check(Schema.isMinLength(minimum)), name);
+const url = (name: string, fallback: string) =>
+  Config.URL(name).pipe(
+    Config.withDefault(new URL(fallback)),
+    Config.map((value) => value.href),
+  );
+const Env = Config.all({
+  functionsToken: secret("FUNCTIONS_TOKEN", 32),
+  internalToken: secret("INTERNAL_TOKEN", 16),
+  rustUrl: url("RUST_API_URL", "http://127.0.0.1:8787"),
+  gatewayUrl: url("GATEWAY_URL", "http://127.0.0.1:4000"),
+  database: Config.String("FUNCTIONS_DB").pipe(
+    Config.withDefault("./functions.sqlite"),
+  ),
+  port: Config.Port("PORT").pipe(Config.withDefault(8790)),
+  host: Config.String("HOST").pipe(Config.withDefault("127.0.0.1")),
+});
+
+const log = (event: string, cause: Cause.Cause<unknown>) =>
+  Effect.sync(() => {
+    process.stderr.write(
+      JSON.stringify({ event, message: String(Cause.squash(cause)) }) + "\n",
+    );
+  });
+
+/** Polls jobs and subscriptions every 250 ms once the API is listening. */
+const Scheduler = Layer.effectDiscard(
+  Effect.gen(function* () {
+    yield* ApiServer;
+    const engine = yield* EngineService;
+    const events = new Events(engine);
+    // A cycle is never cut short: shutdown waits for it, then stops the engine.
+    const cycle = Effect.uninterruptible(
+      engine.tick().pipe(
+        Effect.andThen(events.tick()),
+        Effect.catchCause((cause) => log("scheduler_error", cause)),
+      ),
+    );
+    yield* Effect.forkScoped(
+      cycle.pipe(Effect.repeat(Schedule.spaced("250 millis"))),
+    );
   }),
 );
-const events = new Events(engine);
-const server = createApi(engine, env.FUNCTIONS_TOKEN);
-let stopping = false;
-let timer: NodeJS.Timeout | undefined;
-let cycle: Promise<void> = Promise.resolve();
-function poll(): void {
-  cycle = (async () => {
-    try {
-      await engine.tick();
-      if (!stopping) await events.tick();
-    } catch (error) {
-      process.stderr.write(
-        JSON.stringify({ event: "scheduler_error", message: String(error) }) +
-          "\n",
-      );
-    }
-    if (!stopping) timer = setTimeout(poll, 250);
-  })();
-}
-server.listen(env.PORT, env.HOST, () => {
-  process.stdout.write(
-    JSON.stringify({ event: "listening", port: env.PORT }) + "\n",
-  );
-  if (!stopping) poll();
-});
-async function shutdown(): Promise<void> {
-  if (stopping) return;
-  stopping = true;
-  if (timer) clearTimeout(timer);
-  const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-  await cycle;
-  await closed;
-  await engine.stop();
-  store.close();
-}
-process.on("SIGTERM", () => void shutdown());
-process.on("SIGINT", () => void shutdown());
+
+const Main = Layer.unwrap(
+  Effect.gen(function* () {
+    const env = yield* Env;
+    mkdirSync(dirname(env.database), { recursive: true });
+    return Scheduler.pipe(
+      Layer.provideMerge(
+        ApiServer.layer({
+          token: env.functionsToken,
+          port: env.port,
+          host: env.host,
+        }),
+      ),
+      Layer.provideMerge(EngineService.layer),
+      Layer.provide(StoreService.layer(env.database)),
+      Layer.provide(
+        UpstreamService.layer({
+          rustUrl: env.rustUrl,
+          rustToken: env.internalToken,
+          gatewayUrl: env.gatewayUrl,
+          serviceToken: env.functionsToken,
+        }),
+      ),
+    );
+  }),
+);
+
+const fiber = Effect.runFork(
+  Layer.launch(Main).pipe(
+    Effect.catchCause((cause) =>
+      Cause.hasInterruptsOnly(cause)
+        ? Effect.void
+        : log("fatal", cause).pipe(
+            Effect.andThen(
+              Effect.sync(() => {
+                process.exitCode = 1;
+              }),
+            ),
+          ),
+    ),
+  ),
+);
+for (const signal of ["SIGTERM", "SIGINT"] as const)
+  process.once(signal, () => {
+    Effect.runFork(Fiber.interrupt(fiber));
+  });

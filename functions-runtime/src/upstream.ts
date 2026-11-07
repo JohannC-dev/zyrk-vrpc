@@ -1,150 +1,196 @@
-import { z } from "zod";
-import {
-  dataQuery,
-  json,
-  type DataQuery,
-  type Json,
-} from "@johannc-dev/zyrk/contracts";
-import { ExecutionError, fault, limits } from "./protocol.js";
+import { Context, Effect, Layer, Option, Schema } from "effect";
+import { DataQuery, Json } from "@johannc-dev/zyrk/contracts";
+import { ExecutionFailure, fault, limits } from "./protocol.js";
 
-export const eventSchema = z
-  .object({
-    publishSeq: z.number().int().nonnegative(),
-    mint: z.string(),
-    trader: z.string().nullable(),
-    quote: z
-      .object({ mint: z.string(), raw: z.string().regex(/^[0-9]+$/) })
-      .passthrough(),
-    cumulativeQuoteRawAfter: z
-      .string()
-      .regex(/^[0-9]+$/)
-      .nullable(),
-    signalEligible: z.boolean(),
-    sinceCreationComplete: z.boolean(),
-  })
-  .passthrough();
-export type MarketEvent = z.infer<typeof eventSchema>;
-export const eventPage = z.object({
-  headSeq: z.number().int().nonnegative(),
-  oldestSeq: z.number().int().nonnegative(),
-  items: z.array(eventSchema),
+const NonNegativeInt = Schema.Number.check(
+  Schema.isInt(),
+  Schema.isGreaterThanOrEqualTo(0),
+);
+const PositiveInt = Schema.Number.check(
+  Schema.isInt(),
+  Schema.isGreaterThan(0),
+);
+const Digits = Schema.String.check(Schema.isPattern(/^[0-9]+$/));
+/** Keeps unknown keys, like zod `.passthrough()`. */
+const Rest = [Schema.Record(Schema.String, Json)] as const;
+
+export const MarketEvent = Schema.StructWithRest(
+  Schema.Struct({
+    publishSeq: NonNegativeInt,
+    mint: Schema.String,
+    trader: Schema.NullOr(Schema.String),
+    quote: Schema.StructWithRest(
+      Schema.Struct({ mint: Schema.String, raw: Digits }),
+      Rest,
+    ),
+    cumulativeQuoteRawAfter: Schema.NullOr(Digits),
+    signalEligible: Schema.Boolean,
+    sinceCreationComplete: Schema.Boolean,
+  }),
+  Rest,
+);
+export type MarketEvent = typeof MarketEvent.Type;
+export const EventPage = Schema.Struct({
+  headSeq: NonNegativeInt,
+  oldestSeq: NonNegativeInt,
+  items: Schema.Array(MarketEvent),
 });
+export type EventPage = typeof EventPage.Type;
 /** Rust rule shape for `/internal/v1/price-signals/leases`; Rust omits `mint` on global rules. */
-export const priceRuleSchema = z.object({
-  scope: z.enum(["global", "token"]),
-  mint: z.string().optional(),
-  mode: z.enum(["rise", "fall", "both"]),
-  factor: z.number().int(),
-  durationMs: z.number().int(),
+export const PriceRule = Schema.Struct({
+  scope: Schema.Literals(["global", "token"]),
+  mint: Schema.optionalKey(Schema.String),
+  mode: Schema.Literals(["rise", "fall", "both"]),
+  factor: Schema.Number.check(Schema.isInt()),
+  durationMs: Schema.Number.check(Schema.isInt()),
 });
-export type PriceRule = z.infer<typeof priceRuleSchema>;
-const priceStatus = z
-  .object({ ruleId: z.string(), state: z.string() })
-  .passthrough();
-export const priceBinding = z
-  .object({
-    ruleId: z.string(),
-    instance: z.string(),
-    afterSeq: z.number().int().nonnegative(),
-    status: priceStatus,
-  })
-  .passthrough();
-export type PriceBinding = z.infer<typeof priceBinding>;
-const leaseResult = z.union([
-  z
-    .object({ id: z.string(), status: z.literal(200), body: priceBinding })
-    .transform(({ id, body }) => ({ id, binding: body })),
-  z
-    .object({
-      id: z.string(),
-      status: z.number().int(),
-      body: z
-        .object({ error: z.string() })
-        .catch({ error: "price_lease_failed" }),
-    })
-    .transform(({ id, body }) => ({ id, error: body.error })),
-]);
-export type LeaseResult = z.infer<typeof leaseResult>;
-const priceItem = z.discriminatedUnion("type", [
-  z
-    .object({
-      type: z.literal("signal"),
-      publishSeq: z.number().int().positive(),
-      rule: priceRuleSchema,
-      invalidated: z.boolean().optional(),
-    })
-    .passthrough(),
-  z.object({
-    type: z.literal("coverage_gap"),
-    publishSeq: z.number().int().positive(),
-    mint: z.string(),
-    coverageSinceMs: z.number(),
-    reason: z.string(),
+export type PriceRule = typeof PriceRule.Type;
+const PriceStatus = Schema.StructWithRest(
+  Schema.Struct({ ruleId: Schema.String, state: Schema.String }),
+  Rest,
+);
+export const PriceBinding = Schema.StructWithRest(
+  Schema.Struct({
+    ruleId: Schema.String,
+    instance: Schema.String,
+    afterSeq: NonNegativeInt,
+    status: PriceStatus,
+  }),
+  Rest,
+);
+export type PriceBinding = typeof PriceBinding.Type;
+export type LeaseResult =
+  | { id: string; binding: PriceBinding }
+  | { id: string; error: string };
+const LeaseResults = Schema.Struct({
+  results: Schema.Array(
+    Schema.Struct({
+      id: Schema.String,
+      status: Schema.Number.check(Schema.isInt()),
+      body: Schema.Unknown,
+    }),
+  ),
+});
+const decodeBinding = Schema.decodeUnknownOption(PriceBinding);
+const decodeLeaseError = Schema.decodeUnknownOption(
+  Schema.Struct({ error: Schema.String }),
+);
+const PriceItem = Schema.Union([
+  Schema.StructWithRest(
+    Schema.Struct({
+      type: Schema.Literal("signal"),
+      publishSeq: PositiveInt,
+      rule: PriceRule,
+      invalidated: Schema.optionalKey(Schema.Boolean),
+    }),
+    Rest,
+  ),
+  Schema.Struct({
+    type: Schema.Literal("coverage_gap"),
+    publishSeq: PositiveInt,
+    mint: Schema.String,
+    coverageSinceMs: Schema.Number,
+    reason: Schema.String,
   }),
 ]);
-export const pricePage = z.object({
-  instance: z.string(),
-  headSeq: z.number().int().nonnegative(),
-  oldestSeq: z.number().int().nonnegative(),
-  items: z.array(priceItem),
-  rules: z.array(priceStatus),
+export const PricePage = Schema.Struct({
+  instance: Schema.String,
+  headSeq: NonNegativeInt,
+  oldestSeq: NonNegativeInt,
+  items: Schema.Array(PriceItem),
+  rules: Schema.Array(PriceStatus),
 });
-export type PricePage = z.infer<typeof pricePage>;
+export type PricePage = typeof PricePage.Type;
+
+/**
+ * The Rust history API and the gateway account registry. Every failure is an
+ * {@link ExecutionFailure} with a stable code; interrupting a call aborts its
+ * HTTP request.
+ */
 export interface Upstream {
-  allowed(account: string): Promise<boolean>;
-  query(query: DataQuery, signal?: AbortSignal): Promise<Json>;
-  events(after: number, limit: number): Promise<z.infer<typeof eventPage>>;
+  allowed(account: string): Effect.Effect<boolean, ExecutionFailure>;
+  query(query: DataQuery): Effect.Effect<Json, ExecutionFailure>;
+  events(
+    after: number,
+    limit: number,
+  ): Effect.Effect<EventPage, ExecutionFailure>;
   /** Renews up to 256 leases; each result carries its own status. */
   renewPriceLeases(
     leases: { id: string; rule: PriceRule }[],
-  ): Promise<LeaseResult[]>;
-  releasePriceLeases(ids: string[]): Promise<void>;
-  priceEvents(after: number, limit: number): Promise<PricePage>;
+  ): Effect.Effect<LeaseResult[], ExecutionFailure>;
+  releasePriceLeases(ids: string[]): Effect.Effect<void, ExecutionFailure>;
+  priceEvents(
+    after: number,
+    limit: number,
+  ): Effect.Effect<PricePage, ExecutionFailure>;
 }
-async function send(
+export class UpstreamService extends Context.Service<
+  UpstreamService,
+  Upstream
+>()("functions-runtime/Upstream") {
+  static readonly layer = (config: UpstreamConfig) =>
+    Layer.succeed(UpstreamService, upstream(config));
+}
+
+type Decodable = Schema.Top & { readonly DecodingServices: never };
+/** An upstream answered with a body this runtime does not understand. */
+const response =
+  <S extends Decodable>(schema: S, what: string) =>
+  (value: unknown): Effect.Effect<S["Type"], ExecutionFailure> =>
+    Schema.decodeUnknownEffect(schema)(value).pipe(
+      Effect.mapError((error) =>
+        fault(
+          "infrastructure",
+          "invalid_upstream_response",
+          `${what}: ${error.message}`,
+        ),
+      ),
+    );
+
+const send = (
   url: URL,
   init: { method: string; headers: Record<string, string>; body?: string },
-  signal?: AbortSignal,
-): Promise<{ status: number; body: Json }> {
-  try {
-    const timeout = AbortSignal.timeout(15000);
-    const response = await fetch(url, {
-      ...init,
-      redirect: "error",
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    });
-    const reader = response.body?.getReader();
-    if (!reader) throw fault("infrastructure", "empty_upstream_response");
-    const parts: Uint8Array[] = [];
-    let size = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > limits.maxPageBytes) {
-        await reader.cancel();
-        throw fault("limit", "upstream_page_too_large");
+): Effect.Effect<{ status: number; body: Json }, ExecutionFailure> =>
+  Effect.tryPromise({
+    try: async (signal) => {
+      const reply = await fetch(url, { ...init, redirect: "error", signal });
+      const reader = reply.body?.getReader();
+      if (!reader) throw fault("infrastructure", "empty_upstream_response");
+      const parts: Uint8Array[] = [];
+      let size = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.byteLength;
+        if (size > limits.maxPageBytes) {
+          await reader.cancel();
+          throw fault("limit", "upstream_page_too_large");
+        }
+        parts.push(value);
       }
-      parts.push(value);
-    }
-    return {
-      status: response.status,
-      body: json.parse(JSON.parse(Buffer.concat(parts).toString("utf8"))),
-    };
-  } catch (error) {
-    if (error instanceof ExecutionError) throw error;
-    throw fault("infrastructure", "upstream_unavailable");
-  }
-}
-const get = (url: URL, token: string, signal?: AbortSignal) =>
-  send(
-    url,
-    {
-      method: "GET",
-      headers: { authorization: `Bearer ${token}`, "x-functions-query": "1" },
+      return {
+        status: reply.status,
+        body: Schema.decodeUnknownSync(Json)(
+          JSON.parse(Buffer.concat(parts).toString("utf8")),
+        ),
+      };
     },
-    signal,
+    catch: (error) =>
+      error instanceof ExecutionFailure
+        ? error
+        : fault("infrastructure", "upstream_unavailable"),
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: "15 seconds",
+      orElse: () =>
+        Effect.fail(fault("infrastructure", "upstream_unavailable")),
+    }),
   );
+const get = (url: URL, token: string) =>
+  send(url, {
+    method: "GET",
+    headers: { authorization: `Bearer ${token}`, "x-functions-query": "1" },
+  });
 const post = (url: URL, token: string, body: Json) =>
   send(url, {
     method: "POST",
@@ -155,107 +201,123 @@ const post = (url: URL, token: string, body: Json) =>
     },
     body: JSON.stringify(body),
   });
-export function upstream(config: {
+
+const decodeQuery = Schema.decodeUnknownSync(DataQuery);
+const decodeEventPage = response(EventPage, "events");
+const decodePricePage = response(PricePage, "price events");
+const decodeLeaseResults = response(LeaseResults, "price leases");
+const decodeAccount = response(
+  Schema.Struct({ enabled: Schema.Boolean }),
+  "account",
+);
+
+export interface UpstreamConfig {
   rustUrl: string;
   rustToken: string;
   gatewayUrl: string;
   serviceToken: string;
-}): Upstream {
-  const read = async (
+}
+export function upstream(config: UpstreamConfig): Upstream {
+  const read = Effect.fnUntraced(function* (
     path: string,
     params: Record<string, string | number | boolean | undefined>,
-    signal?: AbortSignal,
-  ) => {
+  ) {
     const url = new URL(path, config.rustUrl);
     for (const [key, value] of Object.entries(params))
       if (value !== undefined) url.searchParams.set(key, String(value));
-    const response = await get(url, config.rustToken, signal);
-    if (response.status >= 500)
-      throw fault("infrastructure", "history_unavailable");
-    if (response.status === 429)
-      throw fault(
+    const reply = yield* get(url, config.rustToken);
+    if (reply.status >= 500)
+      return yield* fault("infrastructure", "history_unavailable");
+    if (reply.status === 429)
+      return yield* fault(
         "limit",
         "history_work_limit",
         "The data scan exceeded its work budget; use smaller time windows or indexed token/wallet queries",
       );
-    if (response.status !== 200)
-      throw fault(
+    if (reply.status !== 200)
+      return yield* fault(
         "program",
         "history_request_failed",
-        JSON.stringify(response.body),
+        JSON.stringify(reply.body),
       );
-    return response.body;
-  };
-  const mutate = async (path: string, body: Json) => {
-    const response = await post(
+    return reply.body;
+  });
+  const mutate = Effect.fnUntraced(function* (path: string, body: Json) {
+    const reply = yield* post(
       new URL(path, config.rustUrl),
       config.rustToken,
       body,
     );
-    if (response.status !== 200)
-      throw fault("infrastructure", "price_signals_unavailable");
-    return response.body;
-  };
+    if (reply.status !== 200)
+      return yield* fault("infrastructure", "price_signals_unavailable");
+    return reply.body;
+  });
   return {
-    async allowed(account) {
-      const response = await get(
+    allowed: Effect.fnUntraced(function* (account) {
+      const reply = yield* get(
         new URL(
           `/internal/functions/accounts/${encodeURIComponent(account)}`,
           config.gatewayUrl,
         ),
         config.serviceToken,
       );
-      if (response.status === 503)
-        throw fault("infrastructure", "authorization_unavailable");
-      return (
-        response.status === 200 &&
-        z.object({ enabled: z.boolean() }).parse(response.body).enabled
-      );
-    },
-    async query(raw, signal) {
-      const q = dataQuery.parse(raw);
-      let path: string;
+      if (reply.status === 503)
+        return yield* fault("infrastructure", "authorization_unavailable");
+      return reply.status === 200 && (yield* decodeAccount(reply.body)).enabled;
+    }),
+    query: (raw) => {
+      // Re-decoding puts parameters in canonical (schema) order for the Rust URL.
+      const q = decodeQuery(raw);
       switch (q.kind) {
         case "tokenOperations":
-          path = `/internal/v1/tokens/${q.mint}/operations`;
-          break;
+          return read(`/internal/v1/tokens/${q.mint}/operations`, q.params);
         case "walletOperations":
-          path = `/internal/v1/wallets/${q.wallet}/operations`;
-          break;
+          return read(`/internal/v1/wallets/${q.wallet}/operations`, q.params);
         case "walletBuys":
-          path = `/internal/v1/wallets/${q.wallet}/buys`;
-          break;
+          return read(`/internal/v1/wallets/${q.wallet}/buys`, q.params);
         case "tokenTotals":
-          path = `/internal/v1/tokens/${q.mint}/totals`;
-          break;
+          return read(`/internal/v1/tokens/${q.mint}/totals`, q.params);
         case "volumeSearch":
-          path = "/internal/v1/volume/search";
-          break;
+          return read("/internal/v1/volume/search", q.params);
       }
-      return read(path, q.params, signal);
     },
-    async events(after, limit) {
-      return eventPage.parse(
-        await read("/internal/v1/events", { after_seq: after, limit }),
-      );
-    },
-    async renewPriceLeases(leases) {
-      const response = await mutate("/internal/v1/price-signals/leases/batch", {
-        leases: json.parse(leases),
-      });
-      return z.object({ results: z.array(leaseResult) }).parse(response)
-        .results;
-    },
-    async releasePriceLeases(ids) {
-      await mutate("/internal/v1/price-signals/leases/release", { ids });
-    },
-    async priceEvents(after, limit) {
-      return pricePage.parse(
-        await read("/internal/v1/price-signals/events", {
-          after_seq: after,
-          limit,
-        }),
-      );
-    },
+    events: (after, limit) =>
+      read("/internal/v1/events", { after_seq: after, limit }).pipe(
+        Effect.flatMap(decodeEventPage),
+      ),
+    renewPriceLeases: (leases) =>
+      mutate("/internal/v1/price-signals/leases/batch", {
+        leases: leases.map(({ id, rule }) => ({ id, rule: { ...rule } })),
+      }).pipe(
+        Effect.flatMap(decodeLeaseResults),
+        Effect.map(({ results }) => results.map(leaseResult)),
+      ),
+    releasePriceLeases: (ids) =>
+      mutate("/internal/v1/price-signals/leases/release", { ids }).pipe(
+        Effect.asVoid,
+      ),
+    priceEvents: (after, limit) =>
+      read("/internal/v1/price-signals/events", {
+        after_seq: after,
+        limit,
+      }).pipe(Effect.flatMap(decodePricePage)),
+  };
+}
+function leaseResult(result: {
+  id: string;
+  status: number;
+  body: unknown;
+}): LeaseResult {
+  if (result.status === 200) {
+    const binding = decodeBinding(result.body);
+    if (Option.isSome(binding))
+      return { id: result.id, binding: binding.value };
+  }
+  return {
+    id: result.id,
+    error: Option.match(decodeLeaseError(result.body), {
+      onNone: () => "price_lease_failed",
+      onSome: (body) => body.error,
+    }),
   };
 }

@@ -1,6 +1,11 @@
+import { Cause, Effect, Schema } from "effect";
 import type { Engine } from "./engine.js";
-import { json, type Json } from "@johannc-dev/zyrk/contracts";
-import type { StoredProgram, StoredSubscription } from "./store.js";
+import { Json } from "@johannc-dev/zyrk/contracts";
+import {
+  attempt,
+  type StoredProgram,
+  type StoredSubscription,
+} from "./store.js";
 import type { MarketEvent, PriceBinding } from "./upstream.js";
 import {
   PriceLeases,
@@ -11,9 +16,22 @@ import {
   type PriceTrigger,
 } from "./prices.js";
 
-type Page<T> = { headSeq: number; oldestSeq: number; items: T[] };
+type Page<T> = {
+  headSeq: number;
+  oldestSeq: number;
+  items: readonly T[];
+};
 /** The Rust price buffer restarted mid-read: its cursors no longer apply. */
-class InstanceChanged extends Error {}
+class InstanceChanged extends Schema.TaggedError<InstanceChanged>()(
+  "InstanceChanged",
+  {},
+) {}
+/** An upstream sequence went backwards; the poll is abandoned and retried. */
+export class SourceError extends Schema.TaggedError<SourceError>()(
+  "SourceError",
+  { message: Schema.String },
+) {}
+const toJson = Schema.decodeUnknownSync(Json);
 
 /** Persist the cursor and the resulting work in one transaction. */
 export class Events {
@@ -22,10 +40,11 @@ export class Events {
   constructor(private readonly engine: Engine) {
     this.prices = new PriceLeases(engine.upstream);
   }
-  async tick(now = Date.now()): Promise<void> {
+  /** One polling round over every active subscription; rounds never overlap. */
+  readonly tick = Effect.fnUntraced(function* (this: Events, now = Date.now()) {
     if (this.busy) return;
     this.busy = true;
-    try {
+    yield* Effect.gen({ self: this }, function* () {
       const active: {
         program: StoredProgram;
         sub: StoredSubscription;
@@ -37,7 +56,7 @@ export class Events {
         if (!permitted.has(program.account))
           permitted.set(
             program.account,
-            await this.engine.upstream.allowed(program.account),
+            yield* this.engine.upstream.allowed(program.account),
           );
         if (!permitted.get(program.account)) continue;
         const deploying = this.engine.deploying.has(
@@ -65,9 +84,13 @@ export class Events {
         ),
         this.engine.options.maxPriceSubscriptionsPerAccount,
       );
-      await this.prices
+      yield* this.prices
         .sync(plan, now)
-        .catch((error) => report("price_lease_error", error));
+        .pipe(
+          Effect.catchCause((cause) =>
+            report("price_lease_error", Cause.squash(cause)),
+          ),
+        );
       for (const { program, sub, deploying } of active) {
         // Backpressure keeps one pending delivery per subscription; the source cursor records the backlog.
         if (
@@ -80,30 +103,43 @@ export class Events {
         )
           continue;
         const t = sub.trigger;
-        if (t.kind === "interval") this.interval(program, sub, now);
+        if (t.kind === "interval")
+          yield* attempt(() => this.interval(program, sub, now));
         else
           // One failing source must not stall the others.
-          await (
+          yield* (
             t.kind === "priceVariation"
               ? this.price(program, sub, t, now)
               : this.market(program, sub, now)
-          ).catch((error) => report("subscription_poll_error", error));
+          ).pipe(
+            Effect.catchCause((cause) =>
+              report("subscription_poll_error", Cause.squash(cause)),
+            ),
+          );
       }
-    } finally {
-      this.busy = false;
-    }
-  }
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          this.busy = false;
+        }),
+      ),
+    );
+  });
   /** Bounded catch-up shared by every sequenced source. */
-  private async drain<T extends { publishSeq: number }>(
+  private drain = Effect.fnUntraced(function* <
+    T extends { publishSeq: number },
+    E,
+  >(
+    this: Events,
     sub: StoredSubscription,
     start: number,
     now: number,
-    page: (after: number, limit: number) => Promise<Page<T>>,
+    page: (after: number, limit: number) => Effect.Effect<Page<T>, E>,
     classify: (item: T) => Json[],
-  ): Promise<{ cursor: number; events: Json[] }> {
+  ): Effect.fn.Return<{ cursor: number; events: Json[] }, E | SourceError> {
     let cursor = start;
     const events: Json[] = [];
-    const head = await page(cursor, 1);
+    const head = yield* page(cursor, 1);
     if (head.headSeq < cursor) {
       events.push({
         kind: "gap",
@@ -149,13 +185,15 @@ export class Events {
       });
       cursor = head.headSeq;
     }
-    const { items } = await page(
+    const { items } = yield* page(
       cursor,
       Math.min(maximum, this.engine.options.maxChildren),
     );
     for (const item of items) {
       if (item.publishSeq <= cursor)
-        throw new Error("Non-monotonic upstream event sequence");
+        return yield* new SourceError({
+          message: "Non-monotonic upstream event sequence",
+        });
       if (item.publishSeq > cursor + 1)
         events.push({
           kind: "gap",
@@ -167,36 +205,40 @@ export class Events {
       events.push(...classify(item));
     }
     return { cursor, events };
-  }
-  private async market(
+  });
+  private market = Effect.fnUntraced(function* (
+    this: Events,
     program: StoredProgram,
     sub: StoredSubscription,
     now: number,
-  ): Promise<void> {
+  ) {
     const upstream = this.engine.upstream;
-    const { cursor, events } = await this.drain(
+    const { cursor, events } = yield* this.drain(
       sub,
       sub.cursor,
       now,
       (after, limit) => upstream.events(after, limit),
       (event) =>
         this.matches(sub, event)
-          ? [{ kind: sub.trigger.kind, operation: json.parse(event) }]
+          ? [{ kind: sub.trigger.kind, operation: toJson(event) }]
           : [],
     );
-    this.engine.commitEvents(
-      program,
-      sub,
-      { cursor, nextAt: now, instance: sub.instance },
-      events,
+    yield* attempt(() =>
+      this.engine.commitEvents(
+        program,
+        sub,
+        { cursor, nextAt: now, instance: sub.instance },
+        events,
+      ),
     );
-  }
-  private async price(
+  });
+  private price = Effect.fnUntraced(function* (
+    this: Events,
     program: StoredProgram,
     sub: StoredSubscription,
     trigger: PriceTrigger,
     now: number,
-  ): Promise<void> {
+  ) {
     const prices = this.prices;
     const id = leaseId(program.account, program.name, sub.name, trigger);
     const lease = prices.lookup(id, now);
@@ -204,11 +246,13 @@ export class Events {
       const reason = lease.unavailable;
       const status = { state: "unavailable", reason };
       if (reason && prices.announce(id, status))
-        this.engine.commitEvents(
-          program,
-          sub,
-          { cursor: sub.cursor, nextAt: sub.nextAt, instance: sub.instance },
-          [{ kind: "priceStatus", status: { state: "unavailable", reason } }],
+        yield* attempt(() =>
+          this.engine.commitEvents(
+            program,
+            sub,
+            { cursor: sub.cursor, nextAt: sub.nextAt, instance: sub.instance },
+            [{ kind: "priceStatus", status: { state: "unavailable", reason } }],
+          ),
         );
       return;
     }
@@ -232,44 +276,47 @@ export class Events {
       // A new lease may have recreated the rule and lost its episodes or coverage.
       events.push({ kind: "gap", reason: "lease_recovery", after: cursor });
     const rule = priceRule(trigger);
-    let rules: PriceBinding["status"][] = [binding.status];
-    let drained;
-    try {
-      drained = await this.drain(
-        sub,
-        cursor,
-        now,
-        async (after, limit) => {
-          const page = await this.engine.upstream.priceEvents(after, limit);
-          if (page.instance !== binding.instance) throw new InstanceChanged();
-          rules = page.rules;
-          return page;
-        },
-        (item): Json[] => {
-          if (item.type === "signal") {
-            // Invalidated signals advance the cursor but are never delivered.
-            if (item.invalidated || !sameRule(item.rule, rule)) return [];
-            const { type: _type, invalidated: _invalidated, ...signal } = item;
-            return [{ kind: "priceVariation", signal: json.parse(signal) }];
-          }
-          if (trigger.mint && trigger.mint !== item.mint) return [];
-          return [
-            {
-              kind: "gap",
-              reason: "price_coverage",
-              after: item.publishSeq - 1,
-              mint: item.mint,
-              coverageSinceMs: item.coverageSinceMs,
-              cause: item.reason,
-            },
-          ];
-        },
-      );
-    } catch (error) {
-      if (!(error instanceof InstanceChanged)) throw error;
-      prices.forget(id);
-      return;
-    }
+    let rules: readonly PriceBinding["status"][] = [binding.status];
+    const drained = yield* this.drain(
+      sub,
+      cursor,
+      now,
+      (after, limit) =>
+        this.engine.upstream.priceEvents(after, limit).pipe(
+          Effect.flatMap((page) => {
+            if (page.instance !== binding.instance)
+              return Effect.fail(new InstanceChanged());
+            rules = page.rules;
+            return Effect.succeed(page);
+          }),
+        ),
+      (item): Json[] => {
+        if (item.type === "signal") {
+          // Invalidated signals advance the cursor but are never delivered.
+          if (item.invalidated || !sameRule(item.rule, rule)) return [];
+          const { type: _type, invalidated: _invalidated, ...signal } = item;
+          return [{ kind: "priceVariation", signal: toJson(signal) }];
+        }
+        if (trigger.mint && trigger.mint !== item.mint) return [];
+        return [
+          {
+            kind: "gap",
+            reason: "price_coverage",
+            after: item.publishSeq - 1,
+            mint: item.mint,
+            coverageSinceMs: item.coverageSinceMs,
+            cause: item.reason,
+          },
+        ];
+      },
+    ).pipe(
+      Effect.catchTag("InstanceChanged", () =>
+        Effect.sync(() => {
+          prices.forget(id);
+        }),
+      ),
+    );
+    if (!drained) return;
     events.push(...drained.events);
     const {
       ruleId: _ruleId,
@@ -277,14 +324,16 @@ export class Events {
       ...status
     } = rules.find((r) => r.ruleId === binding.ruleId) ?? binding.status;
     if (prices.announce(id, status))
-      events.push({ kind: "priceStatus", status: json.parse(status) });
-    this.engine.commitEvents(
-      program,
-      sub,
-      { cursor: drained.cursor, nextAt: now, instance: binding.instance },
-      events,
+      events.push({ kind: "priceStatus", status: toJson(status) });
+    yield* attempt(() =>
+      this.engine.commitEvents(
+        program,
+        sub,
+        { cursor: drained.cursor, nextAt: now, instance: binding.instance },
+        events,
+      ),
     );
-  }
+  });
   private interval(
     program: StoredProgram,
     sub: StoredSubscription,
@@ -348,8 +397,9 @@ export class Events {
     }
   }
 }
-function report(event: string, error: unknown): void {
-  process.stderr.write(
-    JSON.stringify({ event, message: String(error) }) + "\n",
-  );
-}
+const report = (event: string, error: unknown) =>
+  Effect.sync(() => {
+    process.stderr.write(
+      JSON.stringify({ event, message: String(error) }) + "\n",
+    );
+  });

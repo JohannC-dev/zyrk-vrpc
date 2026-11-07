@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { Events } from "../events.js";
 import { planLeases } from "../prices.js";
 import type { PricePage, PriceRule } from "../upstream.js";
-import { fixture, bundle, settle } from "./helpers.js";
+import { fixture, bundle, perform, settle } from "./helpers.js";
 
 const MINT = "So11111111111111111111111111111111111111112";
 const OTHER = "11111111111111111111111111111111";
@@ -12,7 +12,7 @@ const OTHER = "11111111111111111111111111111111";
 function rust() {
   const state = {
     instance: "a",
-    items: [] as PricePage["items"],
+    items: [] as PricePage["items"][number][],
     leases: new Map<string, PriceRule>(),
     renewals: [] as { id: string; rule: PriceRule }[][],
     released: [] as string[],
@@ -88,7 +88,7 @@ async function deliver(
   f: ReturnType<typeof fixture>,
   events: Events,
 ): Promise<unknown[]> {
-  await events.tick();
+  await perform(events.tick());
   const job = f.store.activeJobs()[0];
   assert.ok(job, "expected a delivery");
   const result = await settle(f.engine, job.id);
@@ -103,12 +103,14 @@ test("price subscriptions lease their rule and deliver only matching live signal
   r.signal(global); // Anterior signals are never replayed.
   const f = fixture(r.upstream);
   try {
-    await f.engine.deploy(
-      "alice",
-      "prices",
-      bundle(
-        "main:async(ctx,args)=>args",
-        `,subscriptions:{${subscription("rise", "mode:'rise',factor:2,durationMs:15000")}}`,
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "prices",
+        bundle(
+          "main:async(ctx,args)=>args",
+          `,subscriptions:{${subscription("rise", "mode:'rise',factor:2,durationMs:15000")}}`,
+        ),
       ),
     );
     const events = new Events(f.engine);
@@ -153,7 +155,7 @@ test("price subscriptions lease their rule and deliver only matching live signal
     // A Rust restart changes the instance: the cursor restarts with an explicit gap.
     r.state.instance = "b";
     r.state.items = [];
-    await events.tick();
+    await perform(events.tick());
     assert.equal(f.store.activeJobs().length, 0);
     const reset = await deliver(f, events);
     assert.deepEqual(reset[0], {
@@ -167,12 +169,10 @@ test("price subscriptions lease their rule and deliver only matching live signal
     assert.equal(f.store.subscriptions("alice", "prices")[0]?.instance, "b");
 
     // Removing the subscription releases its lease.
-    await f.engine.deploy(
-      "alice",
-      "prices",
-      bundle("main:async(ctx,args)=>args"),
+    await perform(
+      f.engine.deploy("alice", "prices", bundle("main:async(ctx,args)=>args")),
     );
-    await events.tick();
+    await perform(events.tick());
     assert.equal(r.state.leases.size, 0);
     assert.equal(r.state.released.length, 1);
   } finally {
@@ -185,16 +185,18 @@ test("token rules ignore other mints and rejected leases are reported once", asy
   const f = fixture(r.upstream);
   try {
     f.engine.options.maxPriceSubscriptionsPerAccount = 1;
-    await f.engine.deploy(
-      "alice",
-      "prices",
-      bundle(
-        "main:async(ctx,args)=>args",
-        `,subscriptions:{${subscription("a", `mint:'${MINT}',mode:'both',factor:11,durationMs:60000`)},${subscription("b", "mode:'fall',factor:2,durationMs:15000")}}`,
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "prices",
+        bundle(
+          "main:async(ctx,args)=>args",
+          `,subscriptions:{${subscription("a", `mint:'${MINT}',mode:'both',factor:11,durationMs:60000`)},${subscription("b", "mode:'fall',factor:2,durationMs:15000")}}`,
+        ),
       ),
     );
     const events = new Events(f.engine);
-    await events.tick();
+    await perform(events.tick());
     const jobs = f.store.activeJobs();
     assert.equal(jobs.length, 2);
     const results = await Promise.all(jobs.map((j) => settle(f.engine, j.id)));
@@ -222,7 +224,7 @@ test("token rules ignore other mints and rejected leases are reported once", asy
     });
     const token = r.state.renewals[0]![0]!.rule;
     r.coverageGap(OTHER, 1, "x");
-    await events.tick();
+    await perform(events.tick());
     assert.equal(
       f.store.activeJobs().length,
       0,

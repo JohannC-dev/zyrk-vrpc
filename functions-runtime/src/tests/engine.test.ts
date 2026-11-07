@@ -2,22 +2,24 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Engine } from "../engine.js";
 import { Events } from "../events.js";
-import { ExecutionError, fault, limits } from "../protocol.js";
+import { ExecutionFailure, fault, limits } from "../protocol.js";
 import type { MarketEvent } from "../upstream.js";
 
-import { fixture, bundle, settle } from "./helpers.js";
+import { fixture, bundle, perform, settle } from "./helpers.js";
 
 test("deployment, data reads, composition and persistent state work across separate calls", async () => {
   const f = fixture();
   try {
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle(`helper: async(ctx,args)=>args*2, main: async(ctx,args)=>{
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle(`helper: async(ctx,args)=>args*2, main: async(ctx,args)=>{
       const data=await ctx.data.query({kind:'volumeSearch',params:{}});
       const value=await ctx.invoke('helper',data.items[0].value);
       await ctx.state.set('last',value); return value;
     }, read:async(ctx)=>ctx.state.get('last')`),
+      ),
     );
     const first = f.engine.launch(
       "alice",
@@ -56,15 +58,17 @@ test("deployment, data reads, composition and persistent state work across separ
 test("children and state commit only when the parent succeeds; completion invokes user code", async () => {
   const f = fixture();
   try {
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle(`
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle(`
       broken:async(ctx)=>{await ctx.state.set('bad',true);await ctx.jobs.start({function:'child',args:null});throw new Error('bad input');},
       main:async(ctx)=>ctx.jobs.start({function:'child',args:21,onComplete:'complete'}),
       child:async(ctx,args)=>args*2,
       complete:async(ctx,args)=>{const result=await ctx.jobs.result(args.executionId);await ctx.state.set('answer',result.result);return result.result;}
     `),
+      ),
     );
     const broken = await settle(
       f.engine,
@@ -108,11 +112,13 @@ test("infrastructure retries twice while program errors do not retry", async () 
     },
   });
   try {
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle(
-        "main:async(ctx)=>ctx.data.query({kind:'volumeSearch',params:{}})",
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle(
+          "main:async(ctx)=>ctx.data.query({kind:'volumeSearch',params:{}})",
+        ),
       ),
     );
     const job = await settle(
@@ -135,11 +141,13 @@ test("infrastructure retries twice while program errors do not retry", async () 
 test("output cap includes logs and acknowledgement removes stored result and inputs", async () => {
   const f = fixture();
   try {
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle(
-        "large:async(ctx)=>{await ctx.log('x'.repeat(40000));return 'y'.repeat(40000)},small:async()=>({secret:'result'})",
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle(
+          "large:async(ctx)=>{await ctx.log('x'.repeat(40000));return 'y'.repeat(40000)},small:async()=>({secret:'result'})",
+        ),
       ),
     );
     const large = await settle(
@@ -175,10 +183,12 @@ test("output cap includes logs and acknowledgement removes stored result and inp
 test("expiry also removes results from the persistent record", async () => {
   const f = fixture();
   try {
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle("main:async()=>({secret:'old'})"),
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle("main:async()=>({secret:'old'})"),
+      ),
     );
     const result = await settle(
       f.engine,
@@ -201,14 +211,18 @@ test("expiry also removes results from the persistent record", async () => {
 test("new deployment preserves queued version; force cancels old executions", async () => {
   const f = fixture();
   try {
-    await f.engine.deploy("alice", "analysis", bundle("main:async()=>1"));
+    await perform(
+      f.engine.deploy("alice", "analysis", bundle("main:async()=>1")),
+    );
     const old = f.engine.launch(
       "alice",
       "analysis",
       { function: "main", args: null },
       "old",
     );
-    await f.engine.deploy("alice", "analysis", bundle("main:async()=>2"));
+    await perform(
+      f.engine.deploy("alice", "analysis", bundle("main:async()=>2")),
+    );
     const done = await settle(f.engine, old.id);
     if (done.status !== "succeeded") throw new Error("failed");
     assert.equal(done.result, 1);
@@ -218,7 +232,9 @@ test("new deployment preserves queued version; force cancels old executions", as
       { function: "main", args: null },
       "cancelled",
     );
-    await f.engine.deploy("alice", "analysis", bundle("main:async()=>3"), true);
+    await perform(
+      f.engine.deploy("alice", "analysis", bundle("main:async()=>3"), true),
+    );
     assert.equal(f.store.job("alice", cancelled.id)?.status, "cancelled");
   } finally {
     await f.close();
@@ -227,10 +243,12 @@ test("new deployment preserves queued version; force cancels old executions", as
 test("invalid deployments preserve the active version and migrations are atomic", async () => {
   const f = fixture();
   try {
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle("main:async(ctx)=>{await ctx.state.set('value',1);return null}"),
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle("main:async(ctx)=>{await ctx.state.set('value',1);return null}"),
+      ),
     );
     await settle(
       f.engine,
@@ -243,22 +261,26 @@ test("invalid deployments preserve the active version and migrations are atomic"
     );
     const old = f.store.program("alice", "analysis")?.version;
     await assert.rejects(
-      f.engine.deploy("alice", "analysis", "invalid javascript ?"),
+      perform(f.engine.deploy("alice", "analysis", "invalid javascript ?")),
     );
     assert.equal(f.store.program("alice", "analysis")?.version, old);
     await assert.rejects(
+      perform(
+        f.engine.deploy(
+          "alice",
+          "analysis",
+          bundle("main:async()=>null", ",stateVersion:1"),
+        ),
+      ),
+    );
+    await perform(
       f.engine.deploy(
         "alice",
         "analysis",
-        bundle("main:async()=>null", ",stateVersion:1"),
-      ),
-    );
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle(
-        "main:async()=>null,migrate:async(ctx,args)=>({value:args.state.value+1})",
-        ",stateVersion:1,migration:'migrate'",
+        bundle(
+          "main:async()=>null,migrate:async(ctx,args)=>({value:args.state.value+1})",
+          ",stateVersion:1,migration:'migrate'",
+        ),
       ),
     );
     assert.deepEqual(f.store.program("alice", "analysis")?.state, { value: 2 });
@@ -270,7 +292,9 @@ test("revocation prevents execution and forbids new deployments", async () => {
   let enabled = true;
   const f = fixture({ allowed: async () => enabled });
   try {
-    await f.engine.deploy("alice", "analysis", bundle("main:async()=>42"));
+    await perform(
+      f.engine.deploy("alice", "analysis", bundle("main:async()=>42")),
+    );
     const job = f.engine.launch(
       "alice",
       "analysis",
@@ -278,12 +302,12 @@ test("revocation prevents execution and forbids new deployments", async () => {
       "blocked",
     );
     enabled = false;
-    await f.engine.tick();
+    await perform(f.engine.tick());
     assert.equal(f.store.job("alice", job.id)?.status, "queued");
     await assert.rejects(
-      f.engine.deploy("alice", "other", bundle("main:async()=>42")),
+      perform(f.engine.deploy("alice", "other", bundle("main:async()=>42"))),
       (error) =>
-        error instanceof ExecutionError && error.detail.kind === "permission",
+        error instanceof ExecutionFailure && error.detail.kind === "permission",
     );
   } finally {
     await f.close();
@@ -312,17 +336,19 @@ test("subscriptions catch up with a bounded gap and persist cursor with work", a
     }),
   });
   try {
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle(
-        "main:async(ctx,args)=>args",
-        ",subscriptions:{trades:{function:'main',trigger:{kind:'trade'},recovery:'replay',maxReplayEvents:2}}",
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle(
+          "main:async(ctx,args)=>args",
+          ",subscriptions:{trades:{function:'main',trigger:{kind:'trade'},recovery:'replay',maxReplayEvents:2}}",
+        ),
       ),
     );
     head = 5;
     const events = new Events(f.engine);
-    await events.tick();
+    await perform(events.tick());
     const job = f.store.activeJobs()[0];
     assert.ok(job);
     const result = await settle(f.engine, job.id);
@@ -330,7 +356,7 @@ test("subscriptions catch up with a bounded gap and persist cursor with work", a
     if (result.status === "succeeded") {
       const data = result.result;
       assert.ok(data && typeof data === "object" && !Array.isArray(data));
-      const items = data.events;
+      const items = (data as Record<string, unknown>).events;
       assert.ok(Array.isArray(items));
       assert.equal(items.length, 3);
       assert.deepEqual(items[0], {
@@ -341,7 +367,7 @@ test("subscriptions catch up with a bounded gap and persist cursor with work", a
       });
     }
     assert.equal(f.store.subscriptions("alice", "analysis")[0]?.cursor, 5);
-    await events.tick();
+    await perform(events.tick());
     assert.equal(f.store.jobs("alice").length, 1);
   } finally {
     await f.close();
@@ -350,11 +376,13 @@ test("subscriptions catch up with a bounded gap and persist cursor with work", a
 test("cancellation rolls back state and staged child jobs", async () => {
   const f = fixture();
   try {
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle(
-        "main:async(ctx)=>{await ctx.state.set('bad',true);while(true){} }",
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle(
+          "main:async(ctx)=>{await ctx.state.set('bad',true);while(true){} }",
+        ),
       ),
     );
     const job = f.engine.launch(
@@ -363,7 +391,7 @@ test("cancellation rolls back state and staged child jobs", async () => {
       { function: "main", args: null },
       "cancel",
     );
-    await f.engine.tick();
+    await perform(f.engine.tick());
     f.engine.cancel("alice", job.id);
     await Promise.all([...f.engine.active.values()].map((e) => e.done));
     assert.equal(f.store.job("alice", job.id)?.status, "cancelled");
@@ -379,8 +407,8 @@ test("tenant state and results are isolated even when the guest supplies another
     const code = bundle(
       "main:async(ctx,args)=>args,get:async(ctx,args)=>ctx.jobs.result(args)",
     );
-    await f.engine.deploy("alice", "analysis", code);
-    await f.engine.deploy("bob", "analysis", code);
+    await perform(f.engine.deploy("alice", "analysis", code));
+    await perform(f.engine.deploy("bob", "analysis", code));
     const secret = await settle(
       f.engine,
       f.engine.launch(
@@ -410,7 +438,9 @@ test("tenant state and results are isolated even when the guest supplies another
 test("a restarted service retries the interrupted attempt with its pinned version", async () => {
   const f = fixture();
   try {
-    await f.engine.deploy("alice", "analysis", bundle("main:async()=>42"));
+    await perform(
+      f.engine.deploy("alice", "analysis", bundle("main:async()=>42")),
+    );
     const job = f.engine.launch(
       "alice",
       "analysis",
@@ -427,7 +457,7 @@ test("a restarted service retries the interrupted attempt with its pinned versio
     const result = await settle(recovered, job.id);
     assert.equal(result.status, "succeeded");
     assert.equal(result.attempt, 2);
-    await recovered.stop();
+    await perform(recovered.stop());
   } finally {
     await f.close();
   }
@@ -436,10 +466,12 @@ test("a restarted service retries the interrupted attempt with its pinned versio
 test("restart recovery rolls back a terminal failure if its completion cannot be queued", async () => {
   const f = fixture();
   try {
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle("main:async()=>42,complete:async()=>null"),
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle("main:async()=>42,complete:async()=>null"),
+      ),
     );
     const job = f.engine.launch(
       "alice",
@@ -472,7 +504,7 @@ test("restart recovery rolls back a terminal failure if its completion cannot be
       f.store.job("alice", `${job.id}:completion`)?.status,
       "queued",
     );
-    await recovered.stop();
+    await perform(recovered.stop());
   } finally {
     await f.close();
   }
@@ -498,15 +530,17 @@ test("a 24-hour stop-loss search continues page by page while retaining only pos
     },
   });
   try {
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle(`main:async(ctx,args)=>{
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle(`main:async(ctx,args)=>{
       const page=await ctx.data.query({kind:'tokenOperations',mint:'So11111111111111111111111111111111111111112',params:{since_ms:0,until_ms:86400001,...(args.cursor?{cursor:args.cursor}:{})}});
       for(const trade of page.items){if(trade.price<=args.entry*(1-args.sl))return {exitMs:trade.ms,price:trade.price};}
       if(page.nextCursor)return ctx.jobs.continue({...args,cursor:page.nextCursor});
       return {exitMs:null};
     }`),
+      ),
     );
     const root = f.engine.launch(
       "alice",
@@ -534,11 +568,13 @@ test("continuations share the total read budget rather than resetting it", async
   const f = fixture({ query: async () => ({ data: "x".repeat(80) }) });
   try {
     f.engine.options.maxWorkflowReadBytes = 150;
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle(
-        "main:async(ctx,args)=>{await ctx.data.query({kind:'volumeSearch',params:{}});return ctx.jobs.continue(args)}",
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle(
+          "main:async(ctx,args)=>{await ctx.data.query({kind:'volumeSearch',params:{}});return ctx.jobs.continue(args)}",
+        ),
       ),
     );
     const root = f.engine.launch(
@@ -569,11 +605,13 @@ test("small query responses cannot reset cumulative native scan work across cont
   });
   try {
     f.engine.options.maxWorkflowQuerySteps = 9_000_000;
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle(
-        "main:async(ctx,args)=>{await ctx.data.query({kind:'volumeSearch',params:{}});return ctx.jobs.continue(args)}",
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle(
+          "main:async(ctx,args)=>{await ctx.data.query({kind:'volumeSearch',params:{}});return ctx.jobs.continue(args)}",
+        ),
       ),
     );
     const root = f.engine.launch(
@@ -599,10 +637,12 @@ test("small query responses cannot reset cumulative native scan work across cont
 test("cancelling the original execution also stops its queued continuation", async () => {
   const f = fixture();
   try {
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle("main:async(ctx,args)=>ctx.jobs.continue(args)"),
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle("main:async(ctx,args)=>ctx.jobs.continue(args)"),
+      ),
     );
     const root = f.engine.launch(
       "alice",
@@ -614,7 +654,7 @@ test("cancelling the original execution also stops its queued continuation", asy
     assert.equal(continued.status, "continued");
     if (continued.status !== "continued") return;
     f.engine.cancel("alice", root.id);
-    await f.engine.tick();
+    await perform(f.engine.tick());
     assert.equal(
       f.store.job("alice", continued.nextExecutionId)?.status,
       "cancelled",
@@ -628,11 +668,13 @@ test("cancelling the original execution also stops its queued continuation", asy
 test("private stream carries live user events, replay cursors and redaction after acknowledgement", async () => {
   const f = fixture();
   try {
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle(
-        "main:async(ctx)=>{await ctx.emit({stage:'sensitive-progress'});return {answer:'sensitive-result'}}",
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle(
+          "main:async(ctx)=>{await ctx.emit({stage:'sensitive-progress'});return {answer:'sensitive-result'}}",
+        ),
       ),
     );
     const root = f.engine.launch(
@@ -662,11 +704,13 @@ test("private stream carries live user events, replay cursors and redaction afte
 test("small repeated stream messages cannot bypass the output cap through envelope overhead", async () => {
   const f = fixture();
   try {
-    await f.engine.deploy(
-      "alice",
-      "analysis",
-      bundle(
-        "main:async(ctx)=>{for(let i=0;i<1000;i++)await ctx.emit(null);return null}",
+    await perform(
+      f.engine.deploy(
+        "alice",
+        "analysis",
+        bundle(
+          "main:async(ctx)=>{for(let i=0;i<1000;i++)await ctx.emit(null);return null}",
+        ),
       ),
     );
     const result = await settle(
