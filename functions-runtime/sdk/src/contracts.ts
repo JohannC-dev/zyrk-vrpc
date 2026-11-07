@@ -1,174 +1,210 @@
-import { z } from "zod";
+import { Effect, Schema } from "effect";
+import { DecodeError, Failure } from "./errors.js";
 
-export const json = z.json();
-export type Json = z.infer<typeof json>;
-export const name = z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/);
-export const address = z.string().regex(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/);
-export const trigger = z.discriminatedUnion("kind", [
-  z
-    .object({
-      kind: z.literal("trade"),
-      mint: address.optional(),
-      wallet: address.optional(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("volume"),
-      thresholdRaw: z.string().regex(/^[1-9][0-9]{0,19}$/),
-      mint: address.optional(),
-      quote: address.optional(),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("priceVariation"),
-      mint: address.optional(),
-      mode: z.enum(["rise", "fall", "both"]),
-      factor: z.number().int().min(2).max(11),
-      durationMs: z.number().int().min(15000).max(3600000),
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("interval"),
-      everyMs: z.number().int().min(1000).max(86400000),
-    })
-    .strict(),
+export { Failure } from "./errors.js";
+
+export const Json = Schema.Json;
+export type Json = typeof Json.Type;
+
+export const Name = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/),
+).annotate({ identifier: "Name" });
+export const Address = Schema.String.check(
+  Schema.isPattern(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/),
+).annotate({ identifier: "Address" });
+
+const IntBetween = (min: number, max: number) =>
+  Schema.Number.check(
+    Schema.isInt(),
+    Schema.isBetween({ minimum: min, maximum: max }),
+  );
+
+export const Trigger = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("trade"),
+    mint: Schema.optionalKey(Address),
+    wallet: Schema.optionalKey(Address),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("volume"),
+    thresholdRaw: Schema.String.check(Schema.isPattern(/^[1-9][0-9]{0,19}$/)),
+    mint: Schema.optionalKey(Address),
+    quote: Schema.optionalKey(Address),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("priceVariation"),
+    mint: Schema.optionalKey(Address),
+    mode: Schema.Literals(["rise", "fall", "both"]),
+    factor: IntBetween(2, 11),
+    durationMs: IntBetween(15000, 3600000),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("interval"),
+    everyMs: IntBetween(1000, 86400000),
+  }),
 ]);
-export const subscription = z
-  .object({
-    function: name,
-    trigger,
-    recovery: z.enum(["latest", "replay"]),
-    maxReplayEvents: z.number().int().min(1).max(10000).default(1000),
-  })
-  .strict();
-export type Subscription = z.infer<typeof subscription>;
-const textParam = z.string().max(512);
-const numericParam = z.union([textParam, z.number().finite()]);
-const pageParams = {
-  limit: numericParam.optional(),
-  cursor: textParam.optional(),
-  allow_partial: z
-    .union([textParam, z.boolean(), z.literal(0), z.literal(1)])
-    .optional(),
-};
-const operationParams = z
-  .object({
-    ...pageParams,
-    since_ms: numericParam.optional(),
-    until_ms: numericParam.optional(),
-  })
-  .strict();
-const totalsParams = z.object({ quote: textParam.optional() }).strict();
-const volumeParams = z
-  .object({
-    ...pageParams,
-    since: numericParam.optional(),
-    until: numericParam.optional(),
-    min: numericParam.optional(),
-    max: numericParam.optional(),
-    currency: textParam.optional(),
-    quote: textParam.optional(),
-  })
-  .strict();
-export const dataQuery = z.discriminatedUnion("kind", [
-  z
-    .object({
-      kind: z.literal("tokenOperations"),
-      mint: address,
-      params: operationParams,
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("walletOperations"),
-      wallet: address,
-      params: operationParams,
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("walletBuys"),
-      wallet: address,
-      params: operationParams,
-    })
-    .strict(),
-  z
-    .object({
-      kind: z.literal("tokenTotals"),
-      mint: address,
-      params: totalsParams,
-    })
-    .strict(),
-  z.object({ kind: z.literal("volumeSearch"), params: volumeParams }).strict(),
-]);
-export type DataQuery = z.infer<typeof dataQuery>;
-export const failure = z.object({
-  kind: z.enum(["program", "limit", "infrastructure", "permission"]),
-  code: z.string().max(128),
-  message: z.string().max(2048),
+export type Trigger = typeof Trigger.Type;
+
+export const Subscription = Schema.Struct({
+  function: Name,
+  trigger: Trigger,
+  recovery: Schema.Literals(["latest", "replay"]),
+  maxReplayEvents: IntBetween(1, 10000).pipe(
+    Schema.optionalKey,
+    Schema.withDecodingDefaultKey(Effect.succeed(1000)),
+  ),
 });
-export type Failure = z.infer<typeof failure>;
+export type Subscription = typeof Subscription.Type;
+/** What program authors write: `maxReplayEvents` may be omitted. */
+export type SubscriptionInput = typeof Subscription.Encoded;
+
+const TextParam = Schema.String.check(Schema.isMaxLength(512));
+const NumericParam = Schema.Union([TextParam, Schema.Finite]);
+const pageParams = {
+  limit: Schema.optionalKey(NumericParam),
+  cursor: Schema.optionalKey(TextParam),
+  allow_partial: Schema.optionalKey(
+    Schema.Union([TextParam, Schema.Boolean, Schema.Literals([0, 1])]),
+  ),
+};
+const OperationParams = Schema.Struct({
+  ...pageParams,
+  since_ms: Schema.optionalKey(NumericParam),
+  until_ms: Schema.optionalKey(NumericParam),
+});
+const TotalsParams = Schema.Struct({ quote: Schema.optionalKey(TextParam) });
+const VolumeParams = Schema.Struct({
+  ...pageParams,
+  since: Schema.optionalKey(NumericParam),
+  until: Schema.optionalKey(NumericParam),
+  min: Schema.optionalKey(NumericParam),
+  max: Schema.optionalKey(NumericParam),
+  currency: Schema.optionalKey(TextParam),
+  quote: Schema.optionalKey(TextParam),
+});
+export const DataQuery = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("tokenOperations"),
+    mint: Address,
+    params: OperationParams,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("walletOperations"),
+    wallet: Address,
+    params: OperationParams,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("walletBuys"),
+    wallet: Address,
+    params: OperationParams,
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("tokenTotals"),
+    mint: Address,
+    params: TotalsParams,
+  }),
+  Schema.Struct({ kind: Schema.Literal("volumeSearch"), params: VolumeParams }),
+]);
+export type DataQuery = typeof DataQuery.Type;
 
 export const MAX_BUNDLE_BYTES = 1024 * 1024;
 
-const usage = z.object({
-  cpuMs: z.number(),
-  wallMs: z.number(),
-  readBytes: z.number(),
-  outputBytes: z.number(),
-  rpcCalls: z.number(),
-  peakMemoryBytes: z.number(),
-  querySteps: z.number(),
+const Usage = Schema.Struct({
+  cpuMs: Schema.Number,
+  wallMs: Schema.Number,
+  readBytes: Schema.Number,
+  outputBytes: Schema.Number,
+  rpcCalls: Schema.Number,
+  peakMemoryBytes: Schema.Number,
+  querySteps: Schema.Number,
 });
 const common = {
-  id: z.string(),
-  account: z.string(),
-  program: z.string(),
-  version: z.string(),
-  workflow: z.string(),
-  function: z.string(),
-  args: json,
-  createdAt: z.number(),
-  attempt: z.number(),
-  depth: z.number(),
-  onComplete: z.string().optional(),
-  parent: z.string().optional(),
-  subscription: z.string().optional(),
-  usage,
-  logs: z.array(json),
+  id: Schema.String,
+  account: Schema.String,
+  program: Schema.String,
+  version: Schema.String,
+  workflow: Schema.String,
+  function: Schema.String,
+  args: Json,
+  createdAt: Schema.Number,
+  attempt: Schema.Number,
+  depth: Schema.Number,
+  onComplete: Schema.optionalKey(Schema.String),
+  parent: Schema.optionalKey(Schema.String),
+  subscription: Schema.optionalKey(Schema.String),
+  usage: Usage,
+  logs: Schema.Array(Json),
 };
-export const jobSchema = z.discriminatedUnion("status", [
-  z.object({
+export const Job = Schema.Union([
+  Schema.Struct({
     ...common,
-    status: z.literal("continued"),
-    nextExecutionId: z.string(),
-    endedAt: z.number(),
-    expiresAt: z.number(),
+    status: Schema.Literal("continued"),
+    nextExecutionId: Schema.String,
+    endedAt: Schema.Number,
+    expiresAt: Schema.Number,
   }),
-  z.object({ ...common, status: z.literal("queued"), availableAt: z.number() }),
-  z.object({ ...common, status: z.literal("running"), startedAt: z.number() }),
-  z.object({
+  Schema.Struct({
     ...common,
-    status: z.literal("succeeded"),
-    result: json,
-    endedAt: z.number(),
-    expiresAt: z.number(),
+    status: Schema.Literal("queued"),
+    availableAt: Schema.Number,
   }),
-  z.object({
+  Schema.Struct({
     ...common,
-    status: z.literal("failed"),
-    error: failure,
-    endedAt: z.number(),
-    expiresAt: z.number(),
+    status: Schema.Literal("running"),
+    startedAt: Schema.Number,
   }),
-  z.object({ ...common, status: z.literal("cancelled"), endedAt: z.number() }),
-  z.object({
+  Schema.Struct({
     ...common,
-    status: z.enum(["acknowledged", "expired"]),
-    endedAt: z.number(),
+    status: Schema.Literal("succeeded"),
+    result: Json,
+    endedAt: Schema.Number,
+    expiresAt: Schema.Number,
+  }),
+  Schema.Struct({
+    ...common,
+    status: Schema.Literal("failed"),
+    error: Failure,
+    endedAt: Schema.Number,
+    expiresAt: Schema.Number,
+  }),
+  Schema.Struct({
+    ...common,
+    status: Schema.Literal("cancelled"),
+    endedAt: Schema.Number,
+  }),
+  Schema.Struct({
+    ...common,
+    status: Schema.Literals(["acknowledged", "expired"]),
+    endedAt: Schema.Number,
   }),
 ]);
-export type Job = z.infer<typeof jobSchema>;
+export type Job = typeof Job.Type;
+
+/** Decode untrusted input; unknown keys are rejected (equivalent of zod `.strict()`). */
+export const decodeStrict =
+  <S extends Schema.Top & { readonly DecodingServices: never }>(
+    schema: S,
+    what: string,
+  ) =>
+  (input: unknown): Effect.Effect<S["Type"], DecodeError> =>
+    Schema.decodeUnknownEffect(schema)(input, {
+      onExcessProperty: "error",
+      errors: "all",
+    }).pipe(
+      Effect.mapError(
+        (error) => new DecodeError({ what, message: error.message }),
+      ),
+    );
+
+/** Decode trusted-ish data (server responses, storage); unknown keys are stripped. */
+export const decode =
+  <S extends Schema.Top & { readonly DecodingServices: never }>(
+    schema: S,
+    what: string,
+  ) =>
+  (input: unknown): Effect.Effect<S["Type"], DecodeError> =>
+    Schema.decodeUnknownEffect(schema)(input, { errors: "all" }).pipe(
+      Effect.mapError(
+        (error) => new DecodeError({ what, message: error.message }),
+      ),
+    );
