@@ -8,6 +8,7 @@ import { Cause, Context, Effect, Layer, Option, Schema } from "effect";
 import { Engine, EngineService } from "./engine.js";
 import { Name } from "@johannc-dev/zyrk/contracts";
 import { toJson } from "./json.js";
+import { writeError } from "./log.js";
 import {
   ExecutionFailure,
   InvalidRequest,
@@ -217,12 +218,7 @@ function failure(cause: Cause.Cause<unknown>): Reply {
       error: "invalid_request",
       message: `${error.what}: ${error.message}`.slice(0, 2048),
     });
-  process.stderr.write(
-    JSON.stringify({
-      event: "api_error",
-      message: String(Cause.squash(cause)),
-    }) + "\n",
-  );
+  writeError("api_error", cause);
   return ok(500, { error: "internal_error" });
 }
 

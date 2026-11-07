@@ -1,9 +1,9 @@
-import { Cause, Effect, Schema } from "effect";
+import { Effect, Schema, Semaphore } from "effect";
 import type { Engine } from "./engine.js";
+import { logError } from "./log.js";
 import { Json } from "@johannc-dev/zyrk/contracts";
 import { toJson } from "./json.js";
 import {
-  attempt,
   type Store,
   type StoredProgram,
   type StoredSubscription,
@@ -51,7 +51,7 @@ type MarketTrigger = Extract<Trigger, { kind: "trade" | "volume" }>;
 
 /** Persist the cursor and the resulting work in one transaction. */
 export class Events {
-  private busy = false;
+  private readonly round = Semaphore.makeUnsafe(1);
   readonly prices: PriceLeases;
   /** One source per trigger kind; `tick` polls and commits uniformly. */
   private readonly sources: { readonly [K in Kind]: Source<K> } = {
@@ -66,14 +66,12 @@ export class Events {
     private readonly store: Store,
     private readonly upstream: Upstream,
     private readonly options: Limits,
-    private readonly engine: Pick<Engine, "commitEvents" | "isDeploying">,
+    private readonly engine: Pick<Engine, "fx" | "isDeploying">,
   ) {
     this.prices = new PriceLeases(upstream);
   }
-  /** One polling round over every active subscription; rounds never overlap. */
+  /** One polling round over every active subscription; an overlapping round is skipped, not queued. */
   readonly tick = Effect.fnUntraced(function* (this: Events, now = Date.now()) {
-    if (this.busy) return;
-    this.busy = true;
     yield* Effect.gen({ self: this }, function* () {
       const active: {
         program: StoredProgram;
@@ -118,9 +116,7 @@ export class Events {
       yield* this.prices
         .sync(plan, now)
         .pipe(
-          Effect.catchCause((cause) =>
-            report("price_lease_error", Cause.squash(cause)),
-          ),
+          Effect.catchCause((cause) => logError("price_lease_error", cause)),
         );
       for (const { program, sub, deploying } of active) {
         // Backpressure keeps one pending delivery per subscription; the source cursor records the backlog.
@@ -136,17 +132,11 @@ export class Events {
         // One failing source must not stall the others.
         yield* this.poll(program, sub, now).pipe(
           Effect.catchCause((cause) =>
-            report("subscription_poll_error", Cause.squash(cause)),
+            logError("subscription_poll_error", cause),
           ),
         );
       }
-    }).pipe(
-      Effect.ensuring(
-        Effect.sync(() => {
-          this.busy = false;
-        }),
-      ),
-    );
+    }).pipe(this.round.withPermitsIfAvailable(1), Effect.asVoid);
   });
   /** Poll the subscription's source, then commit its progress and events once. */
   private poll(program: StoredProgram, sub: StoredSubscription, now: number) {
@@ -155,13 +145,11 @@ export class Events {
     return source(program, sub, sub.trigger, now).pipe(
       Effect.flatMap((polled) =>
         polled
-          ? attempt(() =>
-              this.engine.commitEvents(
-                program,
-                sub,
-                polled.progress,
-                polled.events,
-              ),
+          ? this.engine.fx.commitEvents(
+              program,
+              sub,
+              polled.progress,
+              polled.events,
             )
           : Effect.void,
       ),
@@ -414,9 +402,3 @@ export class Events {
     }
   }
 }
-const report = (event: string, error: unknown) =>
-  Effect.sync(() => {
-    process.stderr.write(
-      JSON.stringify({ event, message: String(error) }) + "\n",
-    );
-  });

@@ -575,7 +575,7 @@ export type Refusal = ExecutionFailure | StoreError | InvalidRequest;
  * (SQLite errors, bugs) is a defect. Effect code should not call this inline:
  * define an Effect method once with {@link step} (see `Engine.fx`).
  */
-export const attempt = <A>(run: () => A): Effect.Effect<A, Refusal> =>
+const attempt = <A>(run: () => A): Effect.Effect<A, Refusal> =>
   Effect.suspend(() => {
     try {
       return Effect.succeed(run());

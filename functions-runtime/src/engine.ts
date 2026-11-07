@@ -20,6 +20,7 @@ import {
 } from "./store.js";
 import { Json, Name, type Failure } from "@johannc-dev/zyrk/contracts";
 import { toJson } from "./json.js";
+import { logError, writeError } from "./log.js";
 import {
   ExecutionFailure,
   Launch,
@@ -99,7 +100,7 @@ export class Engine {
     for (const job of store.activeJobs())
       if (job.status === "running")
         this.store.transaction(() => {
-          this.failed(job, {
+          failJob(this, job, {
             kind: "infrastructure",
             code: "service_restarted",
             message: "Execution process was interrupted",
@@ -187,7 +188,7 @@ export class Engine {
       this.store.claimJob(account, id),
     ),
     checkQueue: step((extra: number) => {
-      this.checkQueue(extra);
+      checkQueue(this, extra);
     }),
     install: step((deployment: Deployment) => {
       this.install(deployment);
@@ -410,8 +411,8 @@ export class Engine {
     }
     const program = this.store.program(account, programName);
     if (!program) throw fault("program", "program_not_found");
-    this.checkFunction(program, request.function, request.onComplete);
-    this.checkQueue();
+    checkFunction(this, program, request.function, request.onComplete);
+    checkQueue(this, 1);
     const job = queuedJob({
       account,
       program: programName,
@@ -423,12 +424,6 @@ export class Engine {
       this.store.remember(account, programName, token, job.id);
     });
     return job;
-  }
-  checkQueue(extra = 1): void {
-    checkQueue(this, extra);
-  }
-  checkFunction(program: StoredProgram, fn: string, completion?: string): void {
-    checkFunction(this, program, fn, completion);
   }
   cancel(account: string, id: string): void {
     const job = this.store.cancelJob(account, id);
@@ -833,7 +828,7 @@ export class Engine {
             outputBytes: usage.outputBytes - job.usage.outputBytes,
           },
         });
-        if (!continuation) this.completion(completed);
+        if (!continuation) queueCompletion(this, completed);
       });
     });
     const record = (cause: Cause.Cause<unknown>) =>
@@ -842,15 +837,7 @@ export class Engine {
       Effect.catchCause(record),
       Effect.ensuring(this.fx.settleCpu(job, cpu).pipe(Effect.ignore)),
       Effect.catchCause((cause) =>
-        Effect.sync(() => {
-          process.stderr.write(
-            JSON.stringify({
-              event: "execution_record_error",
-              execution: job.id,
-              message: String(Cause.squash(cause)),
-            }) + "\n",
-          );
-        }),
+        logError("execution_record_error", cause, { execution: job.id }),
       ),
     );
   });
@@ -884,13 +871,7 @@ export class Engine {
             message: "Runtime failure; see operator logs",
           };
     if (!(error instanceof ExecutionFailure))
-      process.stderr.write(
-        JSON.stringify({
-          event: "runtime_failure",
-          execution: job.id,
-          message: String(Cause.squash(cause)),
-        }) + "\n",
-      );
+      writeError("runtime_failure", cause, { execution: job.id });
     this.store.transaction(() => {
       this.store.measure({
         ...job,
@@ -899,14 +880,8 @@ export class Engine {
           outputBytes: usage.outputBytes - job.usage.outputBytes,
         },
       });
-      this.failed({ ...job, usage }, detail);
+      failJob(this, { ...job, usage }, detail);
     });
-  }
-  private failed(job: Job, error: Failure): void {
-    failJob(this, job, error);
-  }
-  private completion(job: Job): void {
-    queueCompletion(this, job);
   }
   commitEvents(
     program: StoredProgram,
@@ -930,7 +905,7 @@ export class Engine {
       )
         return;
       if (!events.length) return;
-      this.checkQueue();
+      checkQueue(this, 1);
       this.store.putJob(
         queuedJob({
           id: randomUUID(),
