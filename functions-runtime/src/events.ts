@@ -13,14 +13,11 @@ import type { Limits } from "./protocol.js";
 import type { MarketEvent, Upstream } from "./upstream.js";
 import { checkQueue, perAccount } from "./jobs.js";
 import {
-  InstanceChanged,
   PriceLeases,
-  leaseId,
   planLeases,
-  priceRule,
-  sameRule,
+  subscriptionKey,
+  type PlannedLease,
   type Polled,
-  type PriceTrigger,
 } from "./prices.js";
 
 type Page<T> = {
@@ -104,7 +101,10 @@ export class Events {
         );
         if (backlogged) continue;
         // One failing source must not stall the others.
-        yield* this.poll(program, sub, now).pipe(
+        const lease = plan.leases.get(
+          subscriptionKey(program.account, program.name, sub.name),
+        );
+        yield* this.poll(program, sub, lease, now).pipe(
           Effect.catchCause((cause) =>
             logError("subscription_poll_error", cause),
           ),
@@ -113,7 +113,13 @@ export class Events {
     }).pipe(this.round.withPermitsIfAvailable(1), Effect.asVoid);
   });
   /** Poll the subscription's source, then commit its progress and events once. */
-  private poll(program: StoredProgram, sub: StoredSubscription, now: number) {
+  private poll(
+    program: StoredProgram,
+    sub: StoredSubscription,
+    /** Planned for every price subscription of the round. */
+    lease: PlannedLease | undefined,
+    now: number,
+  ) {
     const trigger = sub.trigger;
     let polled: Effect.Effect<Polled | null, unknown>;
     switch (trigger.kind) {
@@ -125,7 +131,7 @@ export class Events {
         polled = this.market(sub, trigger, now);
         break;
       case "priceVariation":
-        polled = this.price(program, sub, trigger, now);
+        polled = lease ? this.price(lease, sub, now) : Effect.succeed(null);
         break;
       default:
         return trigger satisfies never;
@@ -133,12 +139,20 @@ export class Events {
     return polled.pipe(
       Effect.flatMap((result) =>
         result
-          ? this.commit(program, sub, result.progress, result.events)
+          ? this.commit(program, sub, result.progress, result.events).pipe(
+              // Poll-side state is consumed only by a commit that took effect.
+              Effect.tap((advanced) =>
+                advanced
+                  ? Effect.sync(() => result.committed?.())
+                  : Effect.void,
+              ),
+            )
           : Effect.void,
       ),
+      Effect.asVoid,
     );
   }
-  /** Persist the cursor and the resulting work in one transaction. */
+  /** Persist the cursor and the resulting work in one transaction. Yields whether the cursor advanced. */
   private commit(
     program: StoredProgram,
     sub: StoredSubscription,
@@ -148,15 +162,15 @@ export class Events {
     const { store } = this;
     return store.atomically(() => {
       // A deployment may have started while the caller was polling.
-      if (this.isDeploying(program.account, program.name)) return;
+      if (this.isDeploying(program.account, program.name)) return false;
       const current = store.program(program.account, program.name);
       if (!current || current.paused || current.version !== program.version)
-        return;
+        return false;
       if (
         !store.advanceSubscription(program.account, program.name, sub, progress)
       )
-        return;
-      if (!events.length) return;
+        return false;
+      if (!events.length) return true;
       checkQueue({ store, options: this.options }, 1);
       store.putJob(
         queuedJob({
@@ -169,6 +183,7 @@ export class Events {
           subscription: sub.name,
         }),
       );
+      return true;
     });
   }
   /** Bounded catch-up shared by every sequenced source. */
@@ -275,49 +290,10 @@ export class Events {
       events,
     };
   });
-  private price(
-    program: StoredProgram,
-    sub: StoredSubscription,
-    trigger: PriceTrigger,
-    now: number,
-  ) {
-    const rule = priceRule(trigger);
-    const id = leaseId(program.account, program.name, sub.name, trigger);
-    return this.prices.deliver(id, sub, now, (binding, cursor) =>
-      this.drain(
-        sub,
-        cursor,
-        now,
-        (after, limit) =>
-          this.upstream
-            .priceEvents(after, limit)
-            .pipe(
-              Effect.flatMap((page) =>
-                page.instance !== binding.instance
-                  ? Effect.fail(new InstanceChanged())
-                  : Effect.succeed(page),
-              ),
-            ),
-        (item): Json[] => {
-          if (item.type === "signal") {
-            // Invalidated signals advance the cursor but are never delivered.
-            if (item.invalidated || !sameRule(item.rule, rule)) return [];
-            const { type: _type, invalidated: _invalidated, ...signal } = item;
-            return [{ kind: "priceVariation", signal: toJson(signal) }];
-          }
-          if (trigger.mint && trigger.mint !== item.mint) return [];
-          return [
-            {
-              kind: "gap",
-              reason: "price_coverage",
-              after: item.publishSeq - 1,
-              mint: item.mint,
-              coverageSinceMs: item.coverageSinceMs,
-              cause: item.reason,
-            },
-          ];
-        },
-      ),
+  /** The lease supplies the price source; this adds the bounded catch-up. */
+  private price(lease: PlannedLease, sub: StoredSubscription, now: number) {
+    return this.prices.deliver(lease, sub, now, (cursor, source) =>
+      this.drain(sub, cursor, now, source.page, source.classify),
     );
   }
   private interval(

@@ -291,7 +291,15 @@ test("lease delivery is tagged and status ignores key order", async () => {
   try {
     const sub = { cursor: 0, nextAt: 0, instance: null };
     const never = () => Effect.die("unexpected drain");
-    assert.equal(await perform(leases.deliver("x", sub, 0, never)), null);
+    // Delivery consumes announced statuses only once its result commits.
+    const commit = <T extends { committed?: () => void } | null>(polled: T) => {
+      polled?.committed?.();
+      return polled;
+    };
+    assert.equal(
+      await perform(leases.deliver({ id: "x", rule: global }, sub, 0, never)),
+      null,
+    );
     const trigger = {
       kind: "priceVariation",
       mode: "rise",
@@ -303,24 +311,31 @@ test("lease delivery is tagged and status ignores key order", async () => {
       0,
     );
     await perform(leases.sync(plan, 0));
-    const [id] = [...plan.refused.keys()];
-    assert.ok(id);
-    const unavailable = {
-      progress: sub,
-      events: [
-        {
-          kind: "priceStatus",
-          status: { state: "unavailable", reason: "price_subscription_limit" },
-        },
-      ],
-    };
+    const refused = [...plan.leases.values()][0];
+    assert.ok(refused);
+    assert.deepEqual([...plan.refused.keys()], [refused.id]);
+    const unavailable = [
+      {
+        kind: "priceStatus",
+        status: { state: "unavailable", reason: "price_subscription_limit" },
+      },
+    ];
+    const attempt = await perform(leases.deliver(refused, sub, 0, never));
+    assert.deepEqual(attempt?.events, unavailable);
+    // An uncommitted status is reported again.
     assert.deepEqual(
-      await perform(leases.deliver(id, sub, 0, never)),
+      (await perform(leases.deliver(refused, sub, 0, never)))?.events,
       unavailable,
     );
-    assert.equal(await perform(leases.deliver(id, sub, 0, never)), null);
+    commit(attempt);
+    assert.equal(await perform(leases.deliver(refused, sub, 0, never)), null);
     assert.equal(r.state.released.length, 0);
-    await perform(leases.sync({ desired: new Map(), refused: new Map() }, 1));
+    await perform(
+      leases.sync(
+        { desired: new Map(), refused: new Map(), leases: new Map() },
+        1,
+      ),
+    );
     assert.equal(
       r.state.released.length,
       0,
@@ -331,13 +346,16 @@ test("lease delivery is tagged and status ignores key order", async () => {
       ...planLeases(
         [{ account: "a", program: "p", name: "m", trigger }],
         1,
-      ).desired.keys(),
+      ).leases.values(),
     ][0]!;
-    const desired = new Map([[bound, rule]]);
-    await perform(leases.sync({ desired, refused: new Map() }, 2));
+    assert.deepEqual(bound.rule, rule);
+    const desired = new Map([[bound.id, bound.rule]]);
+    await perform(
+      leases.sync({ desired, refused: new Map(), leases: new Map() }, 2),
+    );
     const events = async (status: Record<string, unknown>) =>
-      (await perform(leases.deliver(bound, sub, 2, drained(status))))?.events
-        .length;
+      commit(await perform(leases.deliver(bound, sub, 2, drained(status))))
+        ?.events.length;
     // Only changed statuses are reported, whatever their key order.
     assert.equal(
       await events({ state: "ready", a: 1, b: [1, { c: 2, d: 3 }] }),
@@ -350,6 +368,76 @@ test("lease delivery is tagged and status ignores key order", async () => {
     assert.equal(
       await events({ state: "ready", a: 2, b: [1, { c: 2, d: 3 }] }),
       1,
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("a recovered lease reports its gap until a delivery commits", async () => {
+  const r = rust();
+  const f = fixture(r.upstream);
+  const leases = new PriceLeases(f.engine.upstream);
+  try {
+    const trigger = {
+      kind: "priceVariation",
+      mode: "rise",
+      factor: 2,
+      durationMs: 15000,
+    } as const;
+    const plan = planLeases(
+      [{ account: "a", program: "p", name: "n", trigger }],
+      1,
+    );
+    const lease = [...plan.leases.values()][0]!;
+    await perform(leases.sync(plan, 0));
+    // Same Rust instance as the binding, so only the recovery gap applies.
+    const sub = { cursor: 7, nextAt: 0, instance: "a" };
+    const gap = { kind: "gap", reason: "lease_recovery", after: 7 };
+    const ok = (cursor: number) => () =>
+      Effect.succeed({
+        cursor,
+        events: [],
+        page: { rules: [{ ruleId: "1", state: "ready" }] as never },
+      });
+
+    // A failed drain commits nothing: the gap must survive it.
+    const failed = await Effect.runPromise(
+      Effect.flip(
+        leases.deliver(lease, sub, 1, () => Effect.fail("upstream down")),
+      ),
+    );
+    assert.equal(failed, "upstream down");
+
+    // So must a Rust restart between the binding and the page read.
+    r.state.instance = "b";
+    assert.equal(
+      await perform(
+        leases.deliver(lease, sub, 1, (_cursor, source) =>
+          source
+            .page(7, 1)
+            .pipe(Effect.as({ cursor: 7, events: [], page: { rules: [] } })),
+        ),
+      ),
+      null,
+      "restart mid-read yields nothing",
+    );
+    r.state.instance = "a";
+    await perform(leases.sync(plan, 2));
+
+    const first = await perform(leases.deliver(lease, sub, 3, ok(8)));
+    assert.deepEqual(first?.events[0], gap);
+    // Delivered but never committed (refused or failed commit): still owed.
+    const retry = await perform(leases.deliver(lease, sub, 3, ok(8)));
+    assert.deepEqual(retry?.events[0], gap);
+    retry?.committed?.();
+    const after = await perform(
+      leases.deliver(lease, { ...sub, cursor: 8 }, 4, ok(9)),
+    );
+    assert.equal(
+      after?.events.some((e) => (e as { kind: string }).kind === "gap"),
+      false,
+      "a committed delivery consumes the gap",
     );
   } finally {
     await f.close();
