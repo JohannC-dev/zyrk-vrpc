@@ -24,6 +24,7 @@ fn normalized_journal_operations_reach_the_separate_signal_api() -> Result<()> {
     let cfg = HttpConfig {
         thp2_path: dir.path().into(),
         stream: shared.clone(),
+        open: Default::default(),
         token: "test".into(),
         threads: 1,
         heartbeat_max_ms: 30_000,
@@ -130,6 +131,7 @@ fn http_leases_require_auth_and_keep_hosted_queries_read_only() -> Result<()> {
     let cfg = HttpConfig {
         thp2_path: dir.path().into(),
         stream: Arc::new(Mutex::new(Stream::default())),
+        open: Default::default(),
         token: "test-price-wire".into(),
         threads: 1,
         heartbeat_max_ms: 30_000,
@@ -220,6 +222,7 @@ fn batch_leases_are_bounded_and_return_individual_errors() -> Result<()> {
     let cfg = HttpConfig {
         thp2_path: dir.path().into(),
         stream: Arc::new(Mutex::new(Stream::new(now))),
+        open: Default::default(),
         token: "test".into(),
         threads: 1,
         heartbeat_max_ms: 30_000,

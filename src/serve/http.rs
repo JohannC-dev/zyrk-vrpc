@@ -4,7 +4,7 @@
 //! (comparaison en temps constant). Écoute locale par défaut. Aucune donnée
 //! de compte ni de clé client n'est connue ici.
 use super::query::{self, ApiError, Params};
-use super::{journal::Stream, query::now_ms};
+use super::{journal::Stream, open::OpenHours, query::now_ms};
 use crate::thp2::Store;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -20,9 +20,9 @@ use std::{
 };
 use tiny_http::{Header, Method, Request, Response, Server};
 
-pub const CONTRACT_VERSION: u32 = 2;
+pub const CONTRACT_VERSION: u32 = 3;
 /// Contract 1 required canonical RPC proofs and is intentionally not advertised.
-pub const CONTRACT_COMPATIBLE: &[u32] = &[2];
+pub const CONTRACT_COMPATIBLE: &[u32] = &[2, 3];
 pub const FUNCTIONS_QUERY_STEPS: u64 = 5_000_000;
 
 /// Bound work performed on behalf of hosted code, including scans returning few rows.
@@ -72,6 +72,8 @@ pub fn route_with_budget(
 pub struct HttpConfig {
     pub thp2_path: PathBuf,
     pub stream: Arc<Mutex<Stream>>,
+    /// Unsealed live hours served by the history routes.
+    pub open: Arc<OpenHours>,
     pub token: String,
     pub threads: usize,
     pub heartbeat_max_ms: i64,
@@ -150,11 +152,17 @@ pub fn route(
             json!({"contract": CONTRACT_VERSION, "compatible": CONTRACT_COMPATIBLE,
             "storage": "THP2", "order": "provider_hour_line_operation"}),
         ),
-        ["internal", "v1", "tokens", mint, "operations"] => query::token_operations(store, mint, p),
-        ["internal", "v1", "tokens", mint, "totals"] => query::token_totals(store, mint, p),
-        ["internal", "v1", "wallets", w, "buys"] => query::wallet_buys(store, w, p),
-        ["internal", "v1", "wallets", w, "operations"] => query::wallet_operations(store, w, p),
-        ["internal", "v1", "volume", "search"] => query::volume_search(store, p),
+        ["internal", "v1", "tokens", mint, "operations"] => {
+            query::token_operations_live(store, &cfg.open, mint, p)
+        }
+        ["internal", "v1", "tokens", mint, "totals"] => {
+            query::token_totals_live(store, &cfg.open, mint, p)
+        }
+        ["internal", "v1", "wallets", w, "buys"] => query::wallet_buys_live(store, &cfg.open, w, p),
+        ["internal", "v1", "wallets", w, "operations"] => {
+            query::wallet_operations_live(store, &cfg.open, w, p)
+        }
+        ["internal", "v1", "volume", "search"] => query::volume_search_live(store, &cfg.open, p),
         ["internal", "v1", "price-signals", "events"] => {
             let (status, body) = readiness(cfg, draining);
             if status != 200 {

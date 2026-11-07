@@ -1693,8 +1693,23 @@ fn writer_pass(
             }
             let (mut window, mut dropped) = (0u64, 0u64);
             let t0 = Instant::now();
-            let receipt = json!({"source": "wss://stream.pumpapi.io/", "provider_order_only": true,
-                "identity": "(hour, _liveLine)", "hour_by": "event timestamp", "handoff_ms": handoff}).to_string();
+            let mut receipt = json!({"source": "wss://stream.pumpapi.io/", "provider_order_only": true,
+                "identity": "(hour, _liveLine)", "hour_by": "event timestamp", "handoff_ms": handoff});
+            if h == b {
+                // The open index withholds every window row; a live cursor on
+                // this hour stays valid only if the seal keeps none of them.
+                let mut kept = 0u64;
+                read_journal(&path, &mut |row| {
+                    if row["timestamp"].as_i64().is_some_and(|t| t < handoff)
+                        && !known.contains(&content_key(&row)?)
+                    {
+                        kept += 1;
+                    }
+                    Ok(())
+                })?;
+                receipt["handoff_window_kept"] = kept.into();
+            }
+            let receipt = receipt.to_string();
             let r = seal_hour(dir, &name, receipt, None, o, dict, &mut |emit| {
                 read_journal(&path, &mut |row| {
                     if row["timestamp"].as_i64().is_some_and(|t| t < handoff) {
@@ -1808,8 +1823,22 @@ impl Journal {
             })?;
             if !clean {
                 // Drop a frame cut by a crash: keep only the readable rows.
+                // Several bounded frames, like live flushes: the serving index
+                // decodes one frame per posting and caps a frame's raw size.
                 let tmp = path.with_extension("tmp");
-                fs::write(&tmp, zstd::stream::encode_all(good.as_slice(), 3)?)?;
+                let mut out = Vec::new();
+                let mut rest = good.as_slice();
+                while !rest.is_empty() {
+                    let cut = rest
+                        .iter()
+                        .enumerate()
+                        .skip((1 << 20).min(rest.len() - 1))
+                        .find(|(_, b)| **b == b'\n')
+                        .map_or(rest.len(), |(i, _)| i + 1);
+                    out.extend(zstd::stream::encode_all(&rest[..cut], 3)?);
+                    rest = &rest[cut..];
+                }
+                fs::write(&tmp, out)?;
                 File::open(&tmp)?.sync_all()?;
                 fs::rename(&tmp, &path)?;
             }

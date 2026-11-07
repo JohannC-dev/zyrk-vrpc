@@ -116,6 +116,16 @@ de l'API existante. Les fenêtres, curseurs, plafonds de page et refus de couver
 incomplète sont appliqués par Rust. Les prix fournisseur restent non validés et
 ne deviennent pas des prix d'exécution du fait de ce runtime.
 
+Comme l'API publique, ces lectures incluent l'heure ouverte : une fonction
+déclenchée par un signal peut lire tout de suite les trades récents du token et
+l'historique de ses wallets, sans attendre le scellement. `coverage.liveUntilMs`
+borne ce qui est lisible, et `coverage.provisional` signale des heures non
+scellées encore révisables. Une reprise qui garde `sinceMs`/`untilMs` et le
+curseur reste cohérente après le scellement. Après une réparation, elle reçoit
+`cursor_expired` et doit recommencer le parcours. Les trames du journal
+décodées comptent dans la même limite de travail (`history_work_limit`) que
+les blocs scellés, sans instruction SQLite supplémentaire.
+
 ## Historiques longs et mémoire
 
 Une position ouverte pendant 24 heures de marché n'exige pas 24 heures de
