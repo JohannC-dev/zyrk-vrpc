@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { Effect } from "effect";
+import type { Json } from "@johannc-dev/zyrk/contracts";
 import type { PriceBinding, PriceRule, Upstream } from "./upstream.js";
 import type { StoredSubscription } from "./store.js";
 
@@ -84,6 +85,12 @@ type LeaseState =
       recovered: boolean;
     }
   | { kind: "rejected"; reason: string; local: boolean };
+/** A live binding with the subscription cursor reconciled against it. */
+export interface PreparedLease {
+  binding: PriceBinding;
+  cursor: number;
+  preamble: Json[];
+}
 interface Entry {
   state: LeaseState;
   announced?: string;
@@ -182,7 +189,40 @@ export class PriceLeases {
         return {};
     }
   }
-  takeRecovered(id: string): boolean {
+  /**
+   * Reconciles a subscription's cursor with the live binding. A cursor only
+   * means something within one Rust instance, so a new instance restarts at
+   * the binding and a recovered lease reports a gap; both are returned as the
+   * `preamble` to deliver ahead of the drained events. Consumes the recovery flag.
+   */
+  prepare(
+    id: string,
+    sub: Pick<StoredSubscription, "cursor" | "instance">,
+    now: number,
+  ): PreparedLease | { unavailable?: string } {
+    const lease = this.lookup(id, now);
+    if (!("binding" in lease)) return lease;
+    const { binding } = lease;
+    const recovered = this.takeRecovered(id);
+    const preamble: Json[] = [];
+    let cursor = sub.cursor;
+    if (sub.instance !== binding.instance) {
+      if (sub.instance !== null)
+        preamble.push({
+          kind: "gap",
+          reason: "source_reset",
+          after: cursor,
+          fromInstance: sub.instance,
+          toInstance: binding.instance,
+          resumeAfter: binding.afterSeq,
+        });
+      cursor = binding.afterSeq;
+    } else if (recovered)
+      // A new lease may have recreated the rule and lost its episodes or coverage.
+      preamble.push({ kind: "gap", reason: "lease_recovery", after: cursor });
+    return { binding, cursor, preamble };
+  }
+  private takeRecovered(id: string): boolean {
     const state = this.entries.get(id)?.state;
     if (state?.kind !== "bound" || !state.recovered) return false;
     state.recovered = false;
