@@ -183,7 +183,12 @@ test("history_work_limit can be caught by the guest and otherwise fails with its
         f.engine,
         (
           await perform(
-            f.engine.launch("alice", "analysis", { function: fn, args: null }, fn),
+            f.engine.launch(
+              "alice",
+              "analysis",
+              { function: fn, args: null },
+              fn,
+            ),
           )
         ).id,
       );

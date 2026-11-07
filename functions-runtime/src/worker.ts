@@ -139,7 +139,11 @@ process.once("message", async (raw) => {
     if (typeof sdkCode === "string" && CATCHABLE_SDK_CODES.has(sdkCode)) {
       process.send?.({
         kind: "failed",
-        error: { kind: "limit", code: sdkCode, message: message.slice(0, 2048) },
+        error: {
+          kind: "limit",
+          code: sdkCode,
+          message: message.slice(0, 2048),
+        },
         cpuMs,
         peakMemoryBytes: process.resourceUsage().maxRSS * 1024,
       } satisfies WorkerMessage);
