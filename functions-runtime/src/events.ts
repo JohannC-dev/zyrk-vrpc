@@ -205,7 +205,7 @@ export class Events {
     // nextAt records the last successful poll, including across restarts.
     if (
       sub.recovery === "latest" &&
-      sub.nextAt < now - 5000 &&
+      sub.nextAt < now - this.options.recoveryStaleMs &&
       cursor < head.headSeq
     ) {
       events.push({

@@ -342,12 +342,15 @@ export class Engine {
     const { previous, current, migrated, head } = deployment;
     const programName = deployment.name;
     this.store.transaction(() => {
-      if (!current && this.store.programs(account).length >= 32)
+      if (
+        !current &&
+        this.store.programs(account).length >= this.options.maxPrograms
+      )
         throw fault("limit", "program_count_limit");
       this.store.pruneVersions(account, programName);
       if (
         this.store.codeBytes(account) + Buffer.byteLength(code) >
-        32 * 1024 * 1024
+        this.options.maxStoredCodeBytes
       )
         throw fault("limit", "stored_code_limit");
       if (force)
@@ -642,7 +645,9 @@ export class Engine {
             logs.push(request.value);
             return null;
           case "emit":
-            yield* chargeOutput(bytes(request.value) + 768);
+            yield* chargeOutput(
+              bytes(request.value) + this.options.emitOverheadBytes,
+            );
             this.store.transaction(() => {
               this.store.putJob({ ...job, usage: { ...usage } });
               this.store.emit(job, "emitted", request.value);
@@ -787,7 +792,7 @@ export class Engine {
         if (sub) resultingSubs.set(key, sub);
         else resultingSubs.delete(key);
       }
-      if (resultingSubs.size > 64)
+      if (resultingSubs.size > this.options.maxSubscriptions)
         return yield* fault("limit", "subscription_limit");
       yield* this.fx.checkQueue(children.length + (continuation ? 1 : 0));
       usage.wallMs = Date.now() - started;

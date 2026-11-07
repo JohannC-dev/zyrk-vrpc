@@ -41,11 +41,15 @@ export function checkFunction(
 
 /** Retries infrastructure failures with backoff; otherwise records the failure. */
 export function failJob(engine: JobContext, job: Job, error: Failure): void {
-  if (error.kind === "infrastructure" && job.attempt < 3) {
+  if (
+    error.kind === "infrastructure" &&
+    job.attempt < engine.options.maxRetryAttempts
+  ) {
     engine.store.putJob({
       ...job,
       status: "queued",
-      availableAt: Date.now() + 250 * 2 ** job.attempt,
+      availableAt:
+        Date.now() + engine.options.retryBackoffMs * 2 ** job.attempt,
     });
     return;
   }

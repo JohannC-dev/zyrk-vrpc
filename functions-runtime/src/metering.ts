@@ -35,7 +35,7 @@ export const meteredRead = Effect.fnUntraced(function* (
   usage: ReadUsage,
   query: Extract<Rpc, { op: "data" }>["query"],
 ) {
-  const reservedSteps = 5_000_000;
+  const reservedSteps = engine.options.reservedQuerySteps;
   if (
     engine.store.workflowUsage(job.workflow).querySteps + reservedSteps >
     engine.options.maxWorkflowQuerySteps

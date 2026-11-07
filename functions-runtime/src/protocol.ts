@@ -183,5 +183,13 @@ export const limits = {
   // Rust shares 4,096 leases and 128 distinct rules with WebSocket clients.
   maxPriceSubscriptionsPerAccount: 8,
   workerRssBytes: 256 * 1024 * 1024,
+  maxPrograms: 32,
+  maxStoredCodeBytes: 32 * 1024 * 1024,
+  maxSubscriptions: 64,
+  emitOverheadBytes: 768,
+  reservedQuerySteps: 5_000_000,
+  recoveryStaleMs: 5000,
+  maxRetryAttempts: 3,
+  retryBackoffMs: 250,
 };
 export type Limits = typeof limits;
