@@ -14,9 +14,14 @@ import {
 import { Argument, CliError, Command, Flag } from "effect/cli";
 import { ChildProcessSpawner } from "effect/process";
 import { BUNDLE_PATH, writeBundleEffect } from "./build.js";
-import { ZyrkClient } from "./client.js";
+import { ZyrkClient, type RequestError } from "./client.js";
 import { decode, Json } from "./contracts.js";
-import { DecodeError } from "./errors.js";
+import {
+  BuildError,
+  DecodeError,
+  messageOf,
+  type ClientError,
+} from "./errors.js";
 
 const print = (value: unknown) => Console.log(JSON.stringify(value, null, 2));
 
@@ -43,7 +48,7 @@ const parseArgs = (raw: Option.Option<string>) =>
     catch: (cause) =>
       new DecodeError({
         what: "arguments",
-        message: cause instanceof Error ? cause.message : String(cause),
+        message: messageOf(cause),
       }),
   }).pipe(Effect.flatMap(decode(Json, "arguments")));
 
@@ -69,25 +74,18 @@ const withClient = <A, E>(
     Effect.provide(ZyrkClient.layerConfig),
   );
 
-const onExecution = (
+/** A subcommand taking one positional argument and calling the client with it. */
+const onArgument = (
   name: string,
   description: string,
-  f: (client: ZyrkClient["Service"], id: string) => Effect.Effect<Json, any>,
-) =>
-  Command.make(name, { execution }, (input) =>
-    withClient((client) => f(client, input.execution)),
-  ).pipe(Command.withDescription(description));
-
-const onProgram = (
-  name: string,
-  description: string,
+  argument: Argument.Argument<string>,
   f: (
     client: ZyrkClient["Service"],
-    program: string,
-  ) => Effect.Effect<Json, any>,
+    value: string,
+  ) => Effect.Effect<Json, RequestError>,
 ) =>
-  Command.make(name, { program }, (input) =>
-    withClient((client) => f(client, input.program)),
+  Command.make(name, { value: argument }, (input) =>
+    withClient((client) => f(client, input.value)),
   ).pipe(Command.withDescription(description));
 
 const zyrk = Command.make("zyrk").pipe(
@@ -134,35 +132,44 @@ const zyrk = Command.make("zyrk").pipe(
         Effect.provide(ZyrkClient.layerConfig),
       ),
     ).pipe(Command.withDescription("Start a function without waiting")),
-    onExecution("result", "Show an execution", (c, id) => c.execution(id)),
-    onExecution("ack", "Acknowledge an execution", (c, id) =>
+    onArgument("result", "Show an execution", execution, (c, id) =>
+      c.execution(id),
+    ),
+    onArgument("ack", "Acknowledge an execution", execution, (c, id) =>
       c.acknowledge(id),
     ),
-    onExecution("cancel", "Cancel an execution", (c, id) => c.cancel(id)),
-    onProgram("inspect", "Show a program", (c, p) => c.inspect(p)),
-    onProgram("pause", "Pause a program", (c, p) => c.pause(p, true)),
-    onProgram("resume", "Resume a program", (c, p) => c.pause(p, false)),
+    onArgument("cancel", "Cancel an execution", execution, (c, id) =>
+      c.cancel(id),
+    ),
+    onArgument("inspect", "Show a program", program, (c, p) => c.inspect(p)),
+    onArgument("pause", "Pause a program", program, (c, p) => c.pause(p, true)),
+    onArgument("resume", "Resume a program", program, (c, p) =>
+      c.pause(p, false),
+    ),
   ]),
 );
 
+/** Everything the CLI itself can fail with, apart from `effect/cli` usage errors. */
+type CommandError = ClientError | BuildError;
+
 /** One readable line per tagged error, e.g. `error[ApiError 404 program_not_found]: ...`. */
-const describe = (error: unknown): string => {
-  if (typeof error !== "object" || error === null || !("_tag" in error))
-    return `error: ${error instanceof Error ? error.message : String(error)}`;
-  const e = error as { _tag: string; message?: string } & Record<string, any>;
-  switch (e._tag) {
+const describe = (error: CommandError): string => {
+  switch (error._tag) {
     case "ApiError":
-      return `error[ApiError ${e.status} ${e.code}]: ${e.message}`;
+      return `error[ApiError ${error.status} ${error.code}]: ${error.message}`;
     case "BuildError":
-      return `error[BuildError ${e.stage}]:\n${e.message}`;
+      return `error[BuildError ${error.stage}]:\n${error.message}`;
     case "DecodeError":
-      return `error[DecodeError ${e.what}]: ${e.message}`;
+      return `error[DecodeError ${error.what}]: ${error.message}`;
     case "ExecutionFailed":
-      return `error[ExecutionFailed ${e.failure.kind}/${e.failure.code}]: ${e.message}`;
+      return `error[ExecutionFailed ${error.failure.kind}/${error.failure.code}]: ${error.message}`;
     case "ExecutionEnded":
-      return `error[ExecutionEnded ${e.status}]: ${e.message}`;
+      return `error[ExecutionEnded ${error.status}]: ${error.message}`;
+    case "ConfigError":
+    case "NetworkError":
+      return `error[${error._tag}]: ${error.message}`;
     default:
-      return `error[${e._tag}]: ${e.message ?? String(error)}`;
+      return error satisfies never;
   }
 };
 

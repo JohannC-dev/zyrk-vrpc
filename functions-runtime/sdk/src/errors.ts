@@ -47,6 +47,10 @@ export const fault = (
     peakMemoryBytes: 0,
   });
 
+/** The message of a thrown value: `Error#message`, else its string form. */
+export const messageOf = (cause: unknown): string =>
+  cause instanceof Error ? cause.message : String(cause);
+
 // ---- Client-side errors -------------------------------------------------
 
 /** The CLI or client is missing configuration (URL, API key, arguments). */

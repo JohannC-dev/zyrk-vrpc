@@ -18,6 +18,7 @@ import {
   ExecutionEnded,
   ExecutionFailed,
   Failure,
+  messageOf,
   NetworkError,
 } from "./errors.js";
 
@@ -132,7 +133,7 @@ export const make = (config: ClientConfig): ZyrkClientService => {
       catch: (cause) =>
         new NetworkError({
           url,
-          message: `${method} ${url}: ${cause instanceof Error ? cause.message : String(cause)}`,
+          message: `${method} ${url}: ${messageOf(cause)}`,
           cause,
         }),
     });

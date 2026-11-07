@@ -5,14 +5,11 @@ import { resolve } from "node:path";
 import { writeFile, mkdir } from "node:fs/promises";
 import { Effect } from "effect";
 import { MAX_BUNDLE_BYTES } from "./contracts.js";
-import { BuildError } from "./errors.js";
+import { BuildError, messageOf } from "./errors.js";
 
 export { BuildError } from "./errors.js";
 
 export const BUNDLE_PATH = ".functions/program.js";
-
-const message = (cause: unknown) =>
-  cause instanceof Error ? cause.message : String(cause);
 
 /** Type-checks the entry against the SDK types; fails with formatted diagnostics. */
 export const typecheck = (entry: string): Effect.Effect<void, BuildError> =>
@@ -71,7 +68,7 @@ export const bundle = Effect.fnUntraced(function* (
         ],
       }),
     catch: (cause) =>
-      new BuildError({ stage: "bundle", message: message(cause) }),
+      new BuildError({ stage: "bundle", message: messageOf(cause) }),
   });
   const code = built.outputFiles[0]?.text;
   if (!code)
@@ -99,7 +96,7 @@ export const writeBundleEffect = (entry: string) =>
           await writeFile(BUNDLE_PATH, code);
         },
         catch: (cause) =>
-          new BuildError({ stage: "write", message: message(cause) }),
+          new BuildError({ stage: "write", message: messageOf(cause) }),
       }),
     ),
   );
