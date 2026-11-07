@@ -10,15 +10,15 @@ import {
   type StoredSubscription,
 } from "./store.js";
 
-/** What the job policies need from the engine. */
+/** What the job policies need from the ctx. */
 export interface JobContext {
   readonly store: Store;
   readonly options: Limits;
 }
 
 /** Throws `service_capacity` when `extra` more jobs would overflow the queue. */
-export function checkQueue(engine: JobContext, extra = 1): void {
-  if (engine.store.activeJobs().length + extra > engine.options.maxQueue)
+export function checkQueue(ctx: JobContext, extra = 1): void {
+  if (ctx.store.activeJobs().length + extra > ctx.options.maxQueue)
     throw fault("limit", "service_capacity");
 }
 
@@ -49,14 +49,13 @@ export function perAccount<A, E>(
 
 /** Throws `unknown_function` unless the program's manifest declares both names. */
 export function checkFunction(
-  engine: JobContext,
+  ctx: JobContext,
   program: StoredProgram,
   fn: string,
   completion?: string,
 ): void {
   checkManifest(
-    engine.store.version(program.account, program.name, program.version)
-      .manifest,
+    ctx.store.version(program.account, program.name, program.version).manifest,
     fn,
     completion,
   );
@@ -76,16 +75,15 @@ export function checkManifest(
 }
 
 /** Retries infrastructure failures with backoff; otherwise records the failure. */
-export function failJob(engine: JobContext, job: Job, error: Failure): void {
+export function failJob(ctx: JobContext, job: Job, error: Failure): void {
   if (
     error.kind === "infrastructure" &&
-    job.attempt < engine.options.maxRetryAttempts
+    job.attempt < ctx.options.maxRetryAttempts
   ) {
-    engine.store.putJob({
+    ctx.store.putJob({
       ...job,
       status: "queued",
-      availableAt:
-        Date.now() + engine.options.retryBackoffMs * 2 ** job.attempt,
+      availableAt: Date.now() + ctx.options.retryBackoffMs * 2 ** job.attempt,
     });
     return;
   }
@@ -96,20 +94,20 @@ export function failJob(engine: JobContext, job: Job, error: Failure): void {
     logs: [],
     error,
     endedAt: Date.now(),
-    expiresAt: Date.now() + engine.options.resultTtlMs,
+    expiresAt: Date.now() + ctx.options.resultTtlMs,
   };
-  engine.store.putJob(failed);
+  ctx.store.putJob(failed);
   if (job.subscription && error.kind !== "infrastructure") {
-    const sub = engine.store
+    const sub = ctx.store
       .subscriptions(job.account, job.program)
       .find((s) => s.name === job.subscription);
     if (sub)
-      engine.store.putSubscription(job.account, job.program, {
+      ctx.store.putSubscription(job.account, job.program, {
         ...sub,
         paused: true,
       });
   }
-  queueCompletion(engine, failed);
+  queueCompletion(ctx, failed);
 }
 
 /**
@@ -121,12 +119,12 @@ export function derivedId(parent: string, suffix: string): string {
   return createHash("sha256").update(`${parent}:${suffix}`).digest("hex");
 }
 
-export function queueCompletion(engine: JobContext, job: Job): void {
-  if (!job.onComplete || job.depth >= engine.options.maxDepth) return;
+export function queueCompletion(ctx: JobContext, job: Job): void {
+  if (!job.onComplete || job.depth >= ctx.options.maxDepth) return;
   const id = `${job.id}:completion`;
-  if (engine.store.job(job.account, id)) return;
+  if (ctx.store.job(job.account, id)) return;
   // Completion work replaces its terminal parent, so it does not expand the active queue.
-  engine.store.putJob(
+  ctx.store.putJob(
     queuedJob({
       id,
       account: job.account,

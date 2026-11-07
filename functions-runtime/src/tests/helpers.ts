@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Cause, Effect, Exit } from "effect";
+import { Cause, Deferred, Effect, Exit } from "effect";
 import { Store, type Job } from "../store.js";
 import { Engine } from "../engine.js";
 import { Events } from "../events.js";
@@ -89,6 +89,16 @@ export function fixture(overrides: Partial<PromiseUpstream> = {}) {
 }
 export const bundle = (functions: string, extra = "") =>
   `var __app={default:{functions:{${functions}}${extra}}};`;
+/** Waits for every running attempt to be recorded. */
+export const drain = (engine: Engine) =>
+  perform(
+    Effect.all(
+      [...engine.active.values()].map((e) => Deferred.await(e.done)),
+      {
+        discard: true,
+      },
+    ),
+  );
 export async function settle(
   engine: Engine,
   id: string,
@@ -97,7 +107,7 @@ export async function settle(
   const deadline = Date.now() + 10000;
   while (Date.now() < deadline) {
     await perform(engine.tick());
-    await Promise.all([...engine.active.values()].map((e) => e.done));
+    await drain(engine);
     const job = engine.store.job(account, id);
     assert.ok(job);
     if (job.status !== "running" && job.status !== "queued") return job;

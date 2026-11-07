@@ -52,6 +52,7 @@ const decodeMigrated = decodeInputEffect(
   Schema.Record(Name, Json),
   "migrated state",
 );
+const sameState = Schema.toEquivalence(Schema.Record(Name, Json));
 const decodeLaunch = decodeInput(Launch, "launch");
 
 /** Runs a synchronous check that throws a typed refusal, as an Effect failure. */
@@ -84,8 +85,8 @@ const measureUsage = (
 export interface ActiveExecution {
   job: Job;
   abort(reason?: ExecutionFailure): void;
-  /** Settles once the attempt has been recorded. */
-  done: Promise<void>;
+  /** Completes once the attempt has been recorded. */
+  done: Deferred.Deferred<void>;
 }
 
 /** An attempt's running usage tally. */
@@ -125,8 +126,10 @@ export class Engine {
     readonly store: Store,
     readonly upstream: Upstream,
     readonly options: Limits = { ...limits },
-  ) {
-    for (const job of store.activeJobs())
+  ) {}
+  /** Fails or retries attempts a previous process left running. */
+  private recover(): void {
+    for (const job of this.store.activeJobs())
       if (job.status === "running")
         this.store.transaction(() => {
           failJob(this, job, {
@@ -231,9 +234,11 @@ export class Engine {
     }),
   };
   /** Builds an engine, recovering interrupted executions; refusals are typed. */
-  static readonly make = step(
-    (store: Store, upstream: Upstream) => new Engine(store, upstream),
-  );
+  static readonly make = step((store: Store, upstream: Upstream) => {
+    const engine = new Engine(store, upstream);
+    engine.recover();
+    return engine;
+  });
   /**
    * Whether a deployment of the program is running. Deploying programs accept
    * no launches, pauses or event deliveries: this is the one place that rule is read.
@@ -349,7 +354,9 @@ export class Engine {
     const current = yield* this.fx.program(account, programName);
     if (
       migrated &&
-      JSON.stringify(current?.state) !== JSON.stringify(previous?.state)
+      !(current && previous
+        ? sameState(current.state, previous.state)
+        : current === previous)
     )
       return yield* fault("program", "state_changed_during_migration");
     yield* this.fx.install({
@@ -368,7 +375,7 @@ export class Engine {
       const running = this.active.get(key);
       if (running) {
         running.abort();
-        yield* Effect.promise(() => running.done);
+        yield* Deferred.await(running.done);
       }
     }
     return { version, manifest: toJson(description) };
@@ -512,21 +519,32 @@ export class Engine {
         .allowed(account)
         .pipe(Effect.catchCause(() => Effect.succeed(false))),
     );
-    let waiting = yield* this.fx.dueJobs();
-    while (waiting.length && this.hasCapacity() && !this.stopping) {
-      const eligible = waiting.filter((job) =>
+    const queues = new Map<string, Job[]>();
+    for (const job of yield* this.fx.dueJobs()) {
+      const queue = queues.get(job.account);
+      if (queue) queue.push(job);
+      else queues.set(job.account, [job]);
+    }
+    const owners = [...queues.keys()].sort();
+    while (owners.length && this.hasCapacity() && !this.stopping) {
+      // Next account after the last served, wrapping around.
+      const next = owners.findIndex((account) => account > this.lastAccount);
+      const at = next === -1 ? 0 : next;
+      const owner = owners[at]!;
+      const queue = queues.get(owner)!;
+      // Starting a job only ever makes its program's other jobs ineligible.
+      const index = queue.findIndex((job) =>
         this.isIdle(job.account, job.program),
       );
-      const owners = [...new Set(eligible.map((j) => j.account))].sort();
-      const owner =
-        owners.find((account) => account > this.lastAccount) ?? owners[0];
-      if (owner === undefined) break;
+      if (index === -1) {
+        owners.splice(at, 1);
+        continue;
+      }
       this.lastAccount = owner;
-      const job = eligible.find((j) => j.account === owner);
-      if (!job) break;
-      waiting = waiting.filter((j) => j.id !== job.id);
-      if (!(yield* allowed(job.account))) continue;
-      yield* this.startJob(job.account, job.id, job.program);
+      const [job] = queue.splice(index, 1);
+      if (!queue.length) owners.splice(at, 1);
+      if (!(yield* allowed(owner))) continue;
+      yield* this.startJob(owner, job!.id, job!.program);
     }
   });
   private startJob = Effect.fnUntraced(function* (
@@ -541,10 +559,7 @@ export class Engine {
     const running = yield* this.fx.claimJob(account, id);
     if (!running) return;
     const aborted = Deferred.makeUnsafe<never, ExecutionFailure>();
-    let settle = () => {};
-    const done = new Promise<void>((resolve) => {
-      settle = resolve;
-    });
+    const done = Deferred.makeUnsafe<void>();
     this.active.set(key, {
       job: running,
       abort: (reason) =>
@@ -559,7 +574,7 @@ export class Engine {
         Effect.ensuring(
           Effect.sync(() => {
             this.active.delete(key);
-            settle();
+            Deferred.doneUnsafe(done, Effect.void);
           }),
         ),
       ),
@@ -927,7 +942,10 @@ export class Engine {
     const running = [...this.active.values()];
     for (const entry of running)
       entry.abort(fault("infrastructure", "service_stopping"));
-    yield* Effect.promise(() => Promise.all(running.map((e) => e.done)));
+    yield* Effect.all(
+      running.map((e) => Deferred.await(e.done)),
+      { discard: true },
+    );
   });
 }
 

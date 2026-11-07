@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ExecutionFailure } from "../protocol.js";
-import { bundle, fixture, perform, settle } from "./helpers.js";
+import { bundle, drain, fixture, perform, settle } from "./helpers.js";
 
 function gate() {
   let release: () => void;
@@ -40,7 +40,7 @@ test("cancellation during authorization cannot restart a queued job", async () =
     f.engine.cancel("alice", job.id);
     release.resolve();
     await tick;
-    await Promise.all([...f.engine.active.values()].map((e) => e.done));
+    await drain(f.engine);
     assert.equal(f.store.job("alice", job.id)?.status, "cancelled");
   } finally {
     release.resolve();
