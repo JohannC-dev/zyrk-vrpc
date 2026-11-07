@@ -195,6 +195,9 @@ jobs:
         run: scripts/coolify-deploy.sh application "${{ vars.COOLIFY_GATEWAY_UUID }}" "$SHA"
       - if: needs.changes.outputs.dashboard == 'true'
         run: scripts/coolify-deploy.sh application "${{ vars.COOLIFY_DASHBOARD_UUID }}" "$SHA"
+      # Coolify « Docker Image » application on the backend network; the gateway reaches it at http://functions:8790.
+      - if: needs.changes.outputs.functions == 'true'
+        run: scripts/coolify-deploy.sh application "${{ vars.COOLIFY_FUNCTIONS_UUID }}" "$SHA"
       - name: Remove deployment verification key
         if: always()
         run: rm -f "$RUNNER_TEMP/coolify-verify-key" "$RUNNER_TEMP/coolify-verify-hosts"
