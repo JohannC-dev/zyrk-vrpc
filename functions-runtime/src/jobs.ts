@@ -62,7 +62,7 @@ export function checkFunction(
 }
 
 /** `checkFunction` for a manifest already in hand. */
-export function checkManifest(
+function checkManifest(
   description: { readonly functions: readonly string[] },
   fn: string,
   completion?: string,

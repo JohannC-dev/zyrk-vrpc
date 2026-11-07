@@ -18,9 +18,9 @@ import {
   type StoredProgram,
   type StoredSubscription,
 } from "./store.js";
-import { Json, Name, type Failure } from "@johannc-dev/zyrk/contracts";
+import { Json, Name } from "@johannc-dev/zyrk/contracts";
 import { toJson } from "./json.js";
-import { logError, writeError } from "./log.js";
+import { logError } from "./log.js";
 import {
   ExecutionFailure,
   Launch,
@@ -31,20 +31,16 @@ import {
   fault,
   limits,
   type Limits,
-  type Rpc,
 } from "./protocol.js";
 import { UpstreamService, type Upstream } from "./upstream.js";
 import {
   checkFunction,
-  checkManifest,
   checkQueue,
-  derivedId,
   failJob,
   perAccount,
-  queueCompletion,
   startCursor,
 } from "./jobs.js";
-import { meteredRead } from "./metering.js";
+import { Attempt } from "./attempt.js";
 
 const decodeName = decodeInputEffect(Name, "program name");
 const decodeManifest = decodeInputEffect(Manifest, "manifest");
@@ -55,47 +51,12 @@ const decodeMigrated = decodeInputEffect(
 const sameState = Schema.toEquivalence(Schema.Record(Name, Json));
 const decodeLaunch = decodeInput(Launch, "launch");
 
-/** Runs a synchronous check that throws a typed refusal, as an Effect failure. */
-const refuse = (check: () => void): Effect.Effect<void, ExecutionFailure> =>
-  Effect.try({
-    try: check,
-    catch: (error) => {
-      if (error instanceof ExecutionFailure) return error;
-      throw error;
-    },
-  });
-
-/** Usage an attempt added on top of what the job already carried. */
-const measureUsage = (
-  store: Store,
-  job: Job,
-  usage: Usage,
-  settled: Job = job,
-): void => {
-  store.measure({
-    ...settled,
-    usage: {
-      ...usage,
-      outputBytes: usage.outputBytes - job.usage.outputBytes,
-    },
-  });
-};
-
 /** A running attempt; `abort` fails it with `reason` (default: cancelled). */
 export interface ActiveExecution {
   job: Job;
   abort(reason?: ExecutionFailure): void;
   /** Completes once the attempt has been recorded. */
   done: Deferred.Deferred<void>;
-}
-
-/** An attempt's running usage tally. */
-type Usage = { -readonly [K in keyof Job["usage"]]: Job["usage"][K] };
-
-/** CPU reserved against a workflow budget, and what the attempt reported using. */
-interface CpuBudget {
-  reserved: number;
-  reported: number | undefined;
 }
 
 /** Everything the deployment transaction writes, decided before it begins. */
@@ -176,21 +137,6 @@ export class Engine {
     }),
     install: step((deployment: Deployment) => {
       this.install(deployment);
-    }),
-    recordFailure: step(
-      (
-        job: Job,
-        cause: Cause.Cause<unknown>,
-        started: number,
-        usage: Usage,
-        cpu: CpuBudget,
-      ) => {
-        this.recordFailure(job, cause, started, usage, cpu);
-      },
-    ),
-    settleCpu: step((job: Job, cpu: CpuBudget) => {
-      if (cpu.reserved && cpu.reported !== undefined)
-        this.store.chargeWorkflow(job, { cpu: cpu.reported - cpu.reserved });
     }),
   };
   /** Builds an engine, recovering interrupted executions; refusals are typed. */
@@ -546,193 +492,16 @@ export class Engine {
     job: Job,
     aborted: Deferred.Deferred<never, ExecutionFailure>,
   ) {
-    const started = Date.now();
-    const cpu: CpuBudget = { reserved: 0, reported: undefined };
-    const usage = {
-      cpuMs: 0,
-      wallMs: 0,
-      readBytes: 0,
-      outputBytes: job.usage.outputBytes,
-      rpcCalls: 0,
-      peakMemoryBytes: 0,
-      querySteps: 0,
-    };
     const isAborted = () => Deferred.isDoneUnsafe(aborted);
+    const attempt = new Attempt(this, job, isAborted);
     const run = Effect.gen({ self: this }, function* () {
-      const prior = this.store.workflowUsage(job.workflow);
-      if (
-        prior.attempts >= this.options.maxWorkflowAttempts ||
-        prior.reads >= this.options.maxWorkflowReadBytes ||
-        prior.querySteps >= this.options.maxWorkflowQuerySteps ||
-        prior.cpu >= this.options.maxWorkflowCpuMs
-      )
-        return yield* fault("limit", "workflow_budget_exhausted");
-      cpu.reserved = Math.min(
-        this.options.cpuMs,
-        this.options.maxWorkflowCpuMs - prior.cpu,
-      );
-      this.store.chargeWorkflow(job, { attempts: 1, cpu: cpu.reserved });
-      const program = this.store.program(job.account, job.program);
-      if (!program) return yield* fault("program", "program_not_found");
-      const state: Record<string, Json> = structuredClone(program.state);
-      const children: Job[] = [];
-      let continuation: Job | undefined;
-      let readsInFlight = 0;
-      const subs = new Map<
-        string,
-        Omit<StoredSubscription, "revision"> | null
-      >();
-      const logs: Json[] = [];
-      const version = this.store.version(job.account, job.program, job.version);
-      const chargeOutput = (size: number) =>
-        Effect.suspend(() => {
-          usage.outputBytes += size;
-          this.store.chargeWorkflow(job, { outputs: size });
-          return usage.outputBytes > this.options.outputBytes ||
-            this.store.workflowUsage(job.workflow).outputs >
-              this.options.outputBytes
-            ? Effect.fail(fault("limit", "output_limit"))
-            : Effect.void;
-        });
-      const handle = Effect.fnUntraced(function* (
-        this: Engine,
-        request: Rpc,
-      ): Effect.fn.Return<Json, ExecutionFailure> {
-        if (isAborted()) return yield* fault("permission", "cancelled");
-        usage.rpcCalls++;
-        switch (request.op) {
-          case "data": {
-            if (readsInFlight >= this.options.maxParallelReads)
-              return yield* fault("limit", "concurrent_read_limit");
-            if (
-              this.store.workflowUsage(job.workflow).reads >=
-              this.options.maxWorkflowReadBytes
-            )
-              return yield* fault("limit", "workflow_read_limit");
-            readsInFlight++;
-            return yield* meteredRead(this, job, usage, request.query).pipe(
-              Effect.ensuring(
-                Effect.sync(() => {
-                  readsInFlight--;
-                }),
-              ),
-            );
-          }
-          case "stateGet":
-            return Object.hasOwn(state, request.key)
-              ? (state[request.key] ?? null)
-              : null;
-          case "stateSet":
-            state[request.key] = request.value;
-            if (bytes(state) > this.options.stateBytes)
-              return yield* fault("limit", "state_too_large");
-            return null;
-          case "stateDelete":
-            delete state[request.key];
-            return null;
-          case "log":
-            yield* chargeOutput(bytes(request.value) + 1);
-            logs.push(request.value);
-            return null;
-          case "emit":
-            yield* chargeOutput(
-              bytes(request.value) + this.options.emitOverheadBytes,
-            );
-            this.store.transaction(() => {
-              this.store.putJob({ ...job, usage: { ...usage } });
-              this.store.emit(job, "emitted", request.value);
-            });
-            return null;
-          case "continue": {
-            if (continuation)
-              return yield* fault("program", "continuation_already_requested");
-            if (bytes(request.args) > this.options.inputBytes)
-              return yield* fault("limit", "continuation_state_too_large");
-            const id = derivedId(job.id, "continue");
-            continuation = queuedJob({
-              id,
-              account: job.account,
-              program: job.program,
-              version: job.version,
-              workflow: job.workflow,
-              function: job.function,
-              args: request.args,
-              depth: job.depth,
-              onComplete: job.onComplete,
-              parent: job.id,
-              subscription: job.subscription,
-            });
-            return id;
-          }
-          case "start": {
-            if (
-              children.length >= this.options.maxChildren ||
-              job.depth >= this.options.maxDepth
-            )
-              return yield* fault("limit", "child_execution_limit");
-            yield* refuse(() =>
-              checkManifest(
-                version.manifest,
-                request.function,
-                request.onComplete,
-              ),
-            );
-            if (bytes(request.args) > this.options.inputBytes)
-              return yield* fault("limit", "input_too_large");
-            const id = derivedId(job.id, `child:${children.length}`);
-            children.push(
-              queuedJob({
-                id,
-                account: job.account,
-                program: job.program,
-                version: job.version,
-                workflow: job.workflow,
-                function: request.function,
-                args: request.args,
-                onComplete: request.onComplete,
-                parent: job.id,
-                depth: job.depth + 1,
-              }),
-            );
-            return id;
-          }
-          case "result": {
-            const child = this.store.job(job.account, request.id);
-            if (!child) return yield* fault("program", "execution_not_found");
-            return toJson(child);
-          }
-          case "subscribe": {
-            yield* refuse(() =>
-              checkManifest(version.manifest, request.subscription.function),
-            );
-            const old = this.store
-              .subscriptions(job.account, job.program)
-              .find((s) => s.name === request.name);
-            const trigger = request.subscription.trigger;
-            const start = startCursor(old, trigger) ?? {
-              cursor: (yield* this.upstream.events(0, 1)).headSeq,
-              instance: null,
-            };
-            subs.set(request.name, {
-              ...request.subscription,
-              ...start,
-              name: request.name,
-              nextAt: Date.now(),
-              paused: false,
-            });
-            return null;
-          }
-          case "unsubscribe":
-            subs.set(request.name, null);
-            return null;
-        }
-      });
+      yield* attempt.begin();
       // Cancellation before the worker starts is always a plain cancellation.
       if (isAborted()) return yield* fault("permission", "cancelled");
       const result = yield* Effect.raceFirst(
         sandbox(
           {
-            code: version.code,
+            code: attempt.source,
             mode: "run",
             function: job.function,
             args: job.args,
@@ -742,124 +511,23 @@ export class Engine {
               attempt: job.attempt,
             },
             wallMs: this.options.wallMs,
-            cpuMs: cpu.reserved,
+            cpuMs: attempt.cpuMs,
             memoryBytes: this.options.memoryBytes,
           },
-          (request) => handle.call(this, request),
+          (request) => attempt.handle(request),
         ),
         Deferred.await(aborted),
       );
-      usage.cpuMs = result.cpuMs;
-      usage.peakMemoryBytes = result.peakMemoryBytes;
-      cpu.reported = result.cpuMs;
-      yield* chargeOutput(bytes(result.value));
-      yield* this.authorize(job.account);
-      if (
-        isAborted() ||
-        this.store.job(job.account, job.id)?.status !== "running"
-      )
-        return;
-      const current = this.store.program(job.account, job.program);
-      if (!current || current.stateVersion !== program.stateVersion)
-        return yield* fault("program", "state_version_changed");
-      if (subs.size && current.version !== job.version)
-        return yield* fault("program", "subscription_version_changed");
-      const resultingSubs = new Map<
-        string,
-        Omit<StoredSubscription, "revision">
-      >(
-        this.store
-          .subscriptions(job.account, job.program)
-          .map((s) => [s.name, s]),
-      );
-      for (const [key, sub] of subs) {
-        if (sub) resultingSubs.set(key, sub);
-        else resultingSubs.delete(key);
-      }
-      if (resultingSubs.size > this.options.maxSubscriptions)
-        return yield* fault("limit", "subscription_limit");
-      yield* this.fx.checkQueue(children.length + (continuation ? 1 : 0));
-      usage.wallMs = Date.now() - started;
-      const completed: Job = continuation
-        ? {
-            ...job,
-            status: "continued",
-            args: null,
-            logs,
-            usage,
-            endedAt: Date.now(),
-            expiresAt: Date.now() + this.options.resultTtlMs,
-            nextExecutionId: continuation.id,
-          }
-        : {
-            ...job,
-            status: "succeeded",
-            args: null,
-            result: result.value,
-            logs,
-            usage,
-            endedAt: Date.now(),
-            expiresAt: Date.now() + this.options.resultTtlMs,
-          };
-      this.store.transaction(() => {
-        this.store.putProgram({ ...current, state });
-        for (const [key, sub] of subs) {
-          if (sub) this.store.putSubscription(job.account, job.program, sub);
-          else this.store.removeSubscription(job.account, job.program, key);
-        }
-        for (const child of children) this.store.putJob(child);
-        if (continuation) this.store.putJob(continuation);
-        this.store.putJob(completed);
-        measureUsage(this.store, job, usage, completed);
-        if (!continuation) queueCompletion(this, completed);
-      });
+      yield* attempt.commit(result);
     });
-    const record = (cause: Cause.Cause<unknown>) =>
-      this.fx.recordFailure(job, cause, started, usage, cpu);
     yield* run.pipe(
-      Effect.catchCause(record),
-      Effect.ensuring(this.fx.settleCpu(job, cpu).pipe(Effect.ignore)),
+      Effect.catchCause(attempt.fail),
+      Effect.ensuring(attempt.settleCpu().pipe(Effect.ignore)),
       Effect.catchCause((cause) =>
         logError("execution_record_error", cause, { execution: job.id }),
       ),
     );
   });
-  /** Records a failed attempt's usage and outcome in one transaction. */
-  private recordFailure(
-    job: Job,
-    cause: Cause.Cause<unknown>,
-    started: number,
-    usage: Usage,
-    cpu: CpuBudget,
-  ): void {
-    usage.wallMs = Date.now() - started;
-    const error = Option.getOrUndefined(Cause.findErrorOption(cause));
-    if (error instanceof ExecutionFailure) {
-      usage.peakMemoryBytes = Math.max(
-        usage.peakMemoryBytes,
-        error.peakMemoryBytes,
-      );
-      if (error.cpuMs > 0) {
-        usage.cpuMs = Math.max(usage.cpuMs, error.cpuMs);
-        cpu.reported = usage.cpuMs;
-      }
-    }
-    if (this.store.job(job.account, job.id)?.status !== "running") return;
-    const detail: Failure =
-      error instanceof ExecutionFailure
-        ? error.detail
-        : {
-            kind: "infrastructure",
-            code: "runtime_failure",
-            message: "Runtime failure; see operator logs",
-          };
-    if (!(error instanceof ExecutionFailure))
-      writeError("runtime_failure", cause, { execution: job.id });
-    this.store.transaction(() => {
-      measureUsage(this.store, job, usage);
-      failJob(this, { ...job, usage }, detail);
-    });
-  }
   commitEvents(
     program: StoredProgram,
     sub: StoredSubscription,
