@@ -202,11 +202,34 @@ externe, soit `pread` + bs58 à ~1,1 µs chacune), `expand_stored` 1,6 ms. Le fo
 est en colonnes : retrouver une ligne `pos` impose de parcourir chaque colonne
 (kinds, deltas numériques séquentiels), mais sans allouer de `Value` ni résoudre
 le dictionnaire hors des lignes voulues. Un parcours varint brut des 108 Kio prend
-0,1 ms. Un décodeur `decode_rows(data, &[pos])` avec dictionnaire paresseux et
-`expand_stored` limité aux lignes voulues coûterait donc environ 0,3 à 0,5 ms par
-bloc, soit un gain estimé de 15 à 20× : page de 200 vers 40 à 60 ms, page de 1000
-sur 1000 blocs vers environ 0,5 s. Non implémenté ici. Il faudra un test
-d'égalité avec `decode_with` sur chaque ligne.
+0,1 ms.
+
+Décodage partiel : le chemin table lit chaque bloc par `Store::block_rows(hour,
+blk, &[pos])`, une décompression par bloc. `packed2::decode_rows` parcourt toutes
+les colonnes (tags, deltas, longueurs) mais ne construit les `Value` et ne résout
+le dictionnaire (local, base58 ou `addrs.bin`) que pour les rangs demandés. Les
+signatures sont lues dans `sigs.bin` et `expand_stored` est appliqué seulement sur
+ces lignes. `block()`, son cache et le parcours complet (`page()` des heures non
+indexées, volume, totals) ne changent pas. `block_rows` sert depuis le cache de
+`block()` s'il contient le bloc, sans le remplir. Égalité exacte avec
+`decode_with`/`block()` testée dans `tests/partial_decode.rs` (fixtures, lignes
+synthétiques, signatures pleines, tronquées ou absentes, rangs vides, uniques, en
+double, dans le désordre, dernier, hors bornes).
+
+Mesures (`THP2_BLOCK_ROWS=2048 thp2_service_storage NEW_DIR 200000 1 2`, 103 blocs,
+bot présent dans les 103 avec ~971 lignes par bloc, meilleur de 5, même machine) :
+
+| Mesure | avant (`block()`) | après (`block_rows`) |
+| --- | ---: | ---: |
+| ms par bloc, 1 ligne | 9,28 | 0,94 |
+| ms par bloc, les ~971 lignes du bot | 9,28 | 4,38 |
+| Page 200 (75 blocs), première / suivante | 631 / 633 ms | 66 / 69 ms |
+| Page 1000 (96 blocs), première / suivante | 841 / 853 ms | 102 / 99 ms |
+| Page 200, parcours des blocs (inchangé) | 2 204 ms | 2 189 ms |
+
+Le coût par bloc reste dominé par le parcours des colonnes et la décompression,
+soit environ 1 ms par bloc distinct : une page de 1000 trades sur 1000 blocs
+distincts prendrait environ 1 s au lieu d'environ 9 s.
 
 ## Vérifications et limites
 
