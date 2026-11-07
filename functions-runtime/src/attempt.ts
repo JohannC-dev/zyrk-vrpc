@@ -61,8 +61,12 @@ export class Attempt {
   private readonly started = Date.now();
   private readonly usage: Usage;
   private readonly budget: WorkflowBudget;
-  /** What the attempt reported using, once known; settles the CPU reservation. */
-  private cpuReported: number | undefined;
+  /**
+   * CPU the sandbox reported that no transaction has settled against the
+   * reservation yet. The commit and failure transactions settle it atomically
+   * with the outcome; this only survives to scope release when neither ran.
+   */
+  private unsettledCpu: number | undefined;
   private readonly children: Job[] = [];
   private continuation: Job | undefined;
   private readsInFlight = 0;
@@ -115,7 +119,10 @@ export class Attempt {
           loaded.cpuReserved,
         );
       }),
-      (attempt) => attempt.settleCpu().pipe(Effect.ignore),
+      (attempt) =>
+        attempt.host.store
+          .atomically(() => attempt.settleCpu())
+          .pipe(Effect.ignore),
     );
 
   /** Runs one attempt to its recorded outcome: sandbox, commit, or failure. */
@@ -130,11 +137,22 @@ export class Attempt {
       Attempt.start(host, job, isAborted).pipe(
         Effect.matchCauseEffect({
           onFailure: (cause) =>
-            recordFailure(host, job, freshUsage(job), started, cause),
+            recordFailure(host, job, freshUsage(job), started, cause, () => {}),
           onSuccess: (attempt) =>
             attempt
               .execute(aborted)
-              .pipe(Effect.catchCause((cause) => attempt.fail(cause))),
+              .pipe(
+                Effect.catchCause((cause) =>
+                  recordFailure(
+                    host,
+                    job,
+                    attempt.usage,
+                    attempt.started,
+                    cause,
+                    (reported) => attempt.settleCpu(reported),
+                  ),
+                ),
+              ),
         }),
       ),
     );
@@ -367,91 +385,81 @@ export class Attempt {
     this: Attempt,
     result: SandboxResult,
   ) {
-    const { store, options } = this.host;
-    const { job, program, state, children, subs, logs, usage } = this;
+    const { job, usage } = this;
     usage.cpuMs = result.cpuMs;
     usage.peakMemoryBytes = result.peakMemoryBytes;
-    this.cpuReported = result.cpuMs;
+    this.unsettledCpu = result.cpuMs;
     yield* this.chargeOutput(bytes(result.value));
     yield* this.host.authorize(job.account);
-    const continuation = this.continuation;
-    // Every check and every write is one transaction: nothing can slip between.
-    yield* store.atomically(() => {
-      if (
-        this.isAborted() ||
-        store.job(job.account, job.id)?.status !== "running"
-      )
-        return;
-      const current = store.program(job.account, job.program);
-      if (!current || current.stateVersion !== program.stateVersion)
-        throw fault("program", "state_version_changed");
-      if (subs.size && current.version !== job.version)
-        throw fault("program", "subscription_version_changed");
-      const resultingSubs = new Map<
-        string,
-        Omit<StoredSubscription, "revision">
-      >(store.subscriptions(job.account, job.program).map((s) => [s.name, s]));
-      for (const [key, sub] of subs) {
-        if (sub) resultingSubs.set(key, sub);
-        else resultingSubs.delete(key);
-      }
-      if (resultingSubs.size > options.maxSubscriptions)
-        throw fault("limit", "subscription_limit");
-      checkQueue(this.host, children.length + (continuation ? 1 : 0));
-      const endedAt = Date.now();
-      usage.wallMs = endedAt - this.started;
-      const finished = {
-        ...job,
-        args: null,
-        logs,
-        usage,
-        endedAt,
-        expiresAt: endedAt + options.resultTtlMs,
-      };
-      const completed: Job = continuation
-        ? { ...finished, status: "continued", nextExecutionId: continuation.id }
-        : { ...finished, status: "succeeded", result: result.value };
-      store.putProgram({ ...current, state });
-      for (const [key, sub] of subs) {
-        if (sub) store.putSubscription(job.account, job.program, sub);
-        else store.removeSubscription(job.account, job.program, key);
-      }
-      for (const child of children) store.putJob(child);
-      if (continuation) store.putJob(continuation);
-      store.putJob(completed);
-      this.measure(completed);
-      if (!continuation) queueCompletion(this.host, completed);
+    // Every check and every write, CPU settlement included, is one transaction:
+    // nothing can slip between, and a refusal rolls all of it back.
+    yield* this.host.store.atomically(() => {
+      this.record(result);
+      this.settleCpu();
     });
   });
 
-  private measure(settled: Job): void {
-    measureAttempt(this.host.store, settled, this.job, this.usage);
+  /** The commit's checks and writes; runs inside the commit transaction. */
+  private record(result: SandboxResult): void {
+    const { store, options } = this.host;
+    const { job, program, state, children, subs, logs, usage } = this;
+    const continuation = this.continuation;
+    if (
+      this.isAborted() ||
+      store.job(job.account, job.id)?.status !== "running"
+    )
+      return;
+    const current = store.program(job.account, job.program);
+    if (!current || current.stateVersion !== program.stateVersion)
+      throw fault("program", "state_version_changed");
+    if (subs.size && current.version !== job.version)
+      throw fault("program", "subscription_version_changed");
+    const resultingSubs = new Map<string, Omit<StoredSubscription, "revision">>(
+      store.subscriptions(job.account, job.program).map((s) => [s.name, s]),
+    );
+    for (const [key, sub] of subs) {
+      if (sub) resultingSubs.set(key, sub);
+      else resultingSubs.delete(key);
+    }
+    if (resultingSubs.size > options.maxSubscriptions)
+      throw fault("limit", "subscription_limit");
+    checkQueue(this.host, children.length + (continuation ? 1 : 0));
+    const endedAt = Date.now();
+    usage.wallMs = endedAt - this.started;
+    const finished = {
+      ...job,
+      args: null,
+      logs,
+      usage,
+      endedAt,
+      expiresAt: endedAt + options.resultTtlMs,
+    };
+    const completed: Job = continuation
+      ? { ...finished, status: "continued", nextExecutionId: continuation.id }
+      : { ...finished, status: "succeeded", result: result.value };
+    store.putProgram({ ...current, state });
+    for (const [key, sub] of subs) {
+      if (sub) store.putSubscription(job.account, job.program, sub);
+      else store.removeSubscription(job.account, job.program, key);
+    }
+    for (const child of children) store.putJob(child);
+    if (continuation) store.putJob(continuation);
+    store.putJob(completed);
+    measureAttempt(store, completed, job, usage);
+    if (!continuation) queueCompletion(this.host, completed);
   }
 
-  /** Records a failed attempt's usage and outcome in one transaction. */
-  readonly fail = Effect.fnUntraced(function* (
-    this: Attempt,
-    cause: Cause.Cause<unknown>,
-  ) {
-    const reported = yield* recordFailure(
-      this.host,
-      this.job,
-      this.usage,
-      this.started,
-      cause,
-    );
-    this.cpuReported = reported ?? this.cpuReported;
-  });
-
-  /** Refunds the reserved CPU the attempt did not use (or charges the overrun). */
-  private readonly settleCpu = Effect.fnUntraced(function* (this: Attempt) {
-    if (this.cpuReserved && this.cpuReported !== undefined) {
-      const reported = this.cpuReported;
-      yield* this.host.store.atomically(() =>
-        this.budget.settleCpu(this.cpuReserved, reported),
-      );
-    }
-  });
+  /**
+   * Refunds the reserved CPU the attempt did not use (or charges the overrun),
+   * for `reported` or else what the sandbox reported. Runs inside the
+   * transaction that records the outcome, so the two are atomic; scope release
+   * calls it only when no outcome transaction settled (e.g. interruption).
+   */
+  private settleCpu(reported = this.unsettledCpu): void {
+    if (!this.cpuReserved || reported === undefined) return;
+    this.budget.settleCpu(this.cpuReserved, reported);
+    this.unsettledCpu = undefined;
+  }
 }
 
 /** Records the usage an attempt added on top of what the job already carried. */
@@ -468,8 +476,8 @@ function measureAttempt(
 }
 
 /**
- * Records a failed attempt's usage and outcome in one transaction. Returns the
- * CPU the failure reported, if any.
+ * Records a failed attempt's usage and outcome in one transaction. `settleCpu`
+ * runs inside it with the CPU the failure reported, if any.
  */
 const recordFailure = Effect.fnUntraced(function* (
   host: AttemptHost,
@@ -477,6 +485,7 @@ const recordFailure = Effect.fnUntraced(function* (
   usage: Usage,
   started: number,
   cause: Cause.Cause<unknown>,
+  settleCpu: (reported?: number) => void,
 ) {
   const { store } = host;
   usage.wallMs = Date.now() - started;
@@ -501,11 +510,11 @@ const recordFailure = Effect.fnUntraced(function* (
           message: "Runtime failure; see operator logs",
         };
   yield* store.atomically(() => {
+    settleCpu(reported);
     if (store.job(job.account, job.id)?.status !== "running") return;
     if (!(error instanceof ExecutionFailure))
       writeError("runtime_failure", cause, { execution: job.id });
     measureAttempt(store, job, job, usage);
     failJob(host, { ...job, usage }, detail);
   });
-  return reported;
 });
