@@ -74,11 +74,46 @@ Join a topic with `phx_join`, then push events on it.
 | Topic | Push | Receive |
 | --- | --- | --- |
 | `trades:<mint>` | — | `trade` (one operation, shape above) |
-| `signals` | `subscribe {"scope":"token","mint":"…","threshold":"100"}` or `{"scope":"global","threshold":"500"}` | reply `{id, state}` with `state` = `fired`, `waiting` or `pending_incomplete`; then `signal {subscription, mint, thresholdRaw, cumulativeRaw, basis}` |
-| `signals` (price) | `subscribe {"metric":"price_variation","scope":"global"\|"token","mint"?,"mode":"rise"\|"fall"\|"both","factor":2..11,"durationMs":15000..3600000}` | reply `{id, state, metric, quoteMint, minimumQuoteRaw}`, `status` while preparing, then `signal` with `metric:"price_variation"`, `rule`, `legs` (witness points), `observedAtMs` |
-| `signals` | `unsubscribe {"id":"…"}` | — |
+| `signals` | `subscribe {…}`, `unsubscribe {"id":"…"}` (see "Signals" below) | `signal`, `status` |
 | `functions` | join option `{"after_seq": N}` | `execution`, `gap {resumeAfter, headSeq}` (hosted functions only) |
 | any | — | `status {upstream: "available"\|"unavailable"}` |
+
+### Signals: be notified when **any** token matches a condition
+
+You do not need to know the token in advance. One topic, `signals`, carries
+two kinds of rule, selected by `metric`. Each rule has a `scope`:
+
+- `"scope":"global"` (**the usual case**): watch **every** token; each `signal`
+  tells you which token matched. Do not send `mint`.
+- `"scope":"token"` with `"mint":"…"`: watch only that one token.
+
+**Price variation**: a token's price rises and/or falls by a factor within a time window.
+
+```text
+→ subscribe {"metric":"price_variation","scope":"global","mode":"rise","factor":2,"durationMs":30000}
+← reply     {"id":"…","state":"…","metric":"price_variation","quoteMint":"So111…","minimumQuoteRaw":"1000000"}
+← signal    {"metric":"price_variation","subscription":"…","series":{"mint":"<THE TOKEN>",…},"rule":{…},"legs":[…],"observedAtMs":…}
+```
+
+The matching token is in **`series.mint`**. `mode` is `rise`, `fall` or `both`;
+`factor` is an integer 2..11; `durationMs` is 15000..3600000. `status` events
+report warm-up/coverage while the rule prepares.
+
+**Cumulative volume threshold**: a token's volume since creation crosses `threshold` (in SOL by default).
+
+```text
+→ subscribe {"scope":"global","threshold":"500"}
+← reply     {"id":"…","state":"waiting"}
+← signal    {"metric":"cumulative_volume_since_creation","subscription":"…","mint":"<THE TOKEN>","thresholdRaw":"…","cumulativeRaw":"…","basis":"…"}
+```
+
+The matching token is in **`mint`**. With `scope:"token"`, `state` may be
+`fired` (already crossed, signal sent immediately), `waiting` or
+`pending_incomplete` (cumulative not guaranteed, no signal).
+
+Unsubscribe with `unsubscribe {"id":"…"}`. Price and volume rules share the
+per-connection subscription quota. To get the token's details after a signal,
+call `GET /v1/tokens/{mint}/operations` or join `trades:<mint>`.
 
 Price-variation details: `factor` 11 on a rise means +1000 %, on a fall the
 price divided by 11. In `both` mode the rise and the fall must fit in the same
@@ -143,7 +178,7 @@ export default defineProgram({
 ```
 
 - Triggers: `{kind:"trade", mint?, wallet?}`, `{kind:"volume", thresholdRaw, mint?, quote?}`,
-  `{kind:"interval", everyMs}` (1 s to 24 h). There is no price-variation trigger
+  `{kind:"interval", everyMs}` (1 s to 24 h). Omit `mint` to react to **any** token. There is no price-variation trigger
   for functions yet; use the `signals` channel.
 - `ctx.data.query({kind, params})` / `ctx.data.pages(...)` with `kind` in
   `tokenOperations`, `walletOperations`, `walletBuys`, `tokenTotals`, `volumeSearch`.
