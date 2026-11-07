@@ -3,7 +3,7 @@ defmodule Gateway.Rust do
   Client de l'API privée Rust (contrat interne versionné `/internal/v1`).
   Phoenix n'accède jamais aux fichiers THP2 ni à SQLite.
   """
-  @contracts [2]
+  @contracts [2, 3]
 
   def get(path, params \\ %{}, timeout \\ 15_000) do
     request(:get, path, params: params, receive_timeout: timeout)

@@ -4,7 +4,7 @@
 //! (comparaison en temps constant). Écoute locale par défaut. Aucune donnée
 //! de compte ni de clé client n'est connue ici.
 use super::query::{self, ApiError, Params};
-use super::{journal::Stream, query::now_ms};
+use super::{journal::Stream, open::OpenHours, query::now_ms};
 use crate::thp2::Store;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -13,65 +13,22 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 use tiny_http::{Header, Method, Request, Response, Server};
 
-pub const CONTRACT_VERSION: u32 = 2;
+pub const CONTRACT_VERSION: u32 = 3;
 /// Contract 1 required canonical RPC proofs and is intentionally not advertised.
-pub const CONTRACT_COMPATIBLE: &[u32] = &[2];
-pub const FUNCTIONS_QUERY_STEPS: u64 = 5_000_000;
-
-/// Bound work performed on behalf of hosted code, including scans returning few rows.
-pub fn route_with_budget(
-    store: &mut Store,
-    cfg: &HttpConfig,
-    draining: bool,
-    path: &str,
-    p: &Params,
-    step_budget: u64,
-) -> (u16, Value) {
-    let steps = Arc::new(AtomicU64::new(0));
-    let interrupted = Arc::new(AtomicBool::new(false));
-    let counter = steps.clone();
-    let stopped = interrupted.clone();
-    let start = Instant::now();
-    store.db.progress_handler(
-        1000,
-        Some(move || {
-            let count = counter.fetch_add(1000, Ordering::Relaxed) + 1000;
-            let exceeded = count >= step_budget || start.elapsed() >= Duration::from_secs(5);
-            if exceeded {
-                stopped.store(true, Ordering::Relaxed);
-            }
-            exceeded
-        }),
-    );
-    let result = route(store, cfg, draining, path, p);
-    store.db.progress_handler(0, None::<fn() -> bool>);
-    let (status, mut body) = if interrupted.load(Ordering::Relaxed) {
-        (
-            429,
-            json!({"error": "query_work_limit", "detail": "Narrow the time window or use indexed token/wallet queries"}),
-        )
-    } else {
-        result
-    };
-    if let Some(object) = body.as_object_mut() {
-        object.insert(
-            "queryCost".into(),
-            json!({"sqliteSteps": steps.load(Ordering::Relaxed)}),
-        );
-    }
-    (status, body)
-}
+pub const CONTRACT_COMPATIBLE: &[u32] = &[2, 3];
 
 pub struct HttpConfig {
     pub thp2_path: PathBuf,
     pub stream: Arc<Mutex<Stream>>,
+    /// Unsealed live hours served by the history routes.
+    pub open: Arc<OpenHours>,
     pub token: String,
     pub threads: usize,
     pub heartbeat_max_ms: i64,
@@ -150,11 +107,17 @@ pub fn route(
             json!({"contract": CONTRACT_VERSION, "compatible": CONTRACT_COMPATIBLE,
             "storage": "THP2", "order": "provider_hour_line_operation"}),
         ),
-        ["internal", "v1", "tokens", mint, "operations"] => query::token_operations(store, mint, p),
-        ["internal", "v1", "tokens", mint, "totals"] => query::token_totals(store, mint, p),
-        ["internal", "v1", "wallets", w, "buys"] => query::wallet_buys(store, w, p),
-        ["internal", "v1", "wallets", w, "operations"] => query::wallet_operations(store, w, p),
-        ["internal", "v1", "volume", "search"] => query::volume_search(store, p),
+        ["internal", "v1", "tokens", mint, "operations"] => {
+            query::token_operations_live(store, &cfg.open, mint, p)
+        }
+        ["internal", "v1", "tokens", mint, "totals"] => {
+            query::token_totals_live(store, &cfg.open, mint, p)
+        }
+        ["internal", "v1", "wallets", w, "buys"] => query::wallet_buys_live(store, &cfg.open, w, p),
+        ["internal", "v1", "wallets", w, "operations"] => {
+            query::wallet_operations_live(store, &cfg.open, w, p)
+        }
+        ["internal", "v1", "volume", "search"] => query::volume_search_live(store, &cfg.open, p),
         ["internal", "v1", "price-signals", "events"] => {
             let (status, body) = readiness(cfg, draining);
             if status != 200 {
@@ -377,19 +340,7 @@ pub fn serve(
                 } else {
                     Store::snapshot(&cfg.thp2_path)
                 };
-                let functions_query = req
-                    .headers()
-                    .iter()
-                    .any(|h| h.field.equiv("X-Functions-Query") && h.value.as_str() == "1");
                 let (status, mut body) = match &mut store {
-                    Ok(c) if functions_query => route_with_budget(
-                        c,
-                        &cfg,
-                        draining.load(Ordering::Relaxed),
-                        path,
-                        &parse_query(q),
-                        FUNCTIONS_QUERY_STEPS,
-                    ),
                     Ok(c) => route(
                         c,
                         &cfg,

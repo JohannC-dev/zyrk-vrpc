@@ -10,10 +10,18 @@ export function guestBootstrap(outputBytes: number) {
     parse = JSON.parse.bind(JSON);
   const own = Object.prototype.hasOwnProperty;
   const call = async <T>(value: RpcInput): Promise<T> => {
-    const response: { ok: boolean; error: string; value: T } = parse(
-      await __host(stringify(value)),
-    );
-    if (!response.ok) throw new Error(response.error);
+    const response: {
+      ok: boolean;
+      error: string;
+      message?: string;
+      value: T;
+    } = parse(await __host(stringify(value)));
+    if (!response.ok) {
+      // `code` is the stable identifier; `message` may carry guidance.
+      const error = new Error(response.message ?? response.error);
+      (error as Error & { code: string }).code = response.error;
+      throw error;
+    }
     return response.value;
   };
   return async (

@@ -235,10 +235,19 @@ pub fn encode_with(
     Ok(out)
 }
 
+// Dictionary entry, resolved on first use by a wanted value.
+enum Word<'a> {
+    Text(String),
+    Local(&'a str),
+    Base58(&'a [u8]),
+    External(u32),
+}
+
 struct Reader<'a> {
     data: &'a [u8],
     items: usize,
-    dictionary: Vec<String>,
+    dictionary: Vec<Word<'a>>,
+    external: &'a dyn Fn(u32) -> Result<String>,
 }
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -271,28 +280,57 @@ impl<'a> Reader<'a> {
         let n = self.uint()?;
         Ok((n >> 1) as i128 ^ -((n & 1) as i128))
     }
-    fn string(&mut self) -> Result<String> {
+    fn raw_string(&mut self) -> Result<&'a [u8]> {
         let n = self.count()?;
-        Ok(std::str::from_utf8(self.take(n)?)?.to_owned())
+        self.take(n)
     }
-    fn word(&mut self) -> Result<String> {
+    /// Resolves the word in place; returns its length.
+    fn settle(&mut self, id: usize) -> Result<usize> {
+        let entry = self.dictionary.get_mut(id).context("dictionary index")?;
+        let text = match entry {
+            Word::Text(s) => return Ok(s.len()),
+            Word::Local(s) => (*s).to_owned(),
+            Word::Base58(b) => bs58::encode(b).into_string(),
+            Word::External(e) => (self.external)(*e)?,
+        };
+        let len = text.len();
+        *entry = Word::Text(text);
+        Ok(len)
+    }
+    fn resolve(&mut self, id: usize) -> Result<String> {
+        self.settle(id)?;
+        match &self.dictionary[id] {
+            Word::Text(s) => Ok(s.clone()),
+            _ => unreachable!(),
+        }
+    }
+    /// Dictionary word, resolved only when `want`.
+    fn word(&mut self, want: bool) -> Result<Option<String>> {
         let id = self.count()?;
-        Ok(self.dictionary.get(id).context("dictionary index")?.clone())
+        if want {
+            return self.resolve(id).map(Some);
+        }
+        ensure!(id < self.dictionary.len(), "dictionary index");
+        Ok(None)
     }
-    fn column(&mut self, n: usize, depth: usize) -> Result<Vec<Option<Value>>> {
+    /// Values of the column; only positions where `want` is true are built,
+    /// the others are parsed and left `None`.
+    fn column(&mut self, n: usize, depth: usize, want: &[bool]) -> Result<Vec<Option<Value>>> {
+        debug_assert_eq!(want.len(), n);
         self.items = self.items.checked_add(n).context("item overflow")?;
         ensure!(
             depth <= MAX_DEPTH && self.items <= MAX_ITEMS,
             "decode item/depth limit"
         );
-        let tags = self.take(n)?.to_vec();
+        let tags = self.take(n)?;
         ensure!(tags.iter().all(|t| *t <= 6), "unknown value tag");
         let mut result: Vec<Option<Value>> = tags
             .iter()
-            .map(|t| (*t == 1).then_some(Value::Null))
+            .zip(want)
+            .map(|(t, w)| (*w && *t == 1).then_some(Value::Null))
             .collect();
         for tag in 2..=6u8 {
-            let positions: Vec<_> = tags
+            let positions: Vec<usize> = tags
                 .iter()
                 .enumerate()
                 .filter_map(|(i, t)| (*t == tag).then_some(i))
@@ -301,50 +339,63 @@ impl<'a> Reader<'a> {
             if count == 0 {
                 continue;
             }
-            let values: Vec<Value> = match tag {
+            let wanted: Vec<bool> = positions.iter().map(|p| want[*p]).collect();
+            let values: Vec<Option<Value>> = match tag {
                 2 => {
                     let mut v = Vec::with_capacity(count);
-                    for _ in 0..count {
+                    for w in &wanted {
                         let b = self.byte()?;
                         ensure!(b <= 1, "invalid bool");
-                        v.push(Value::Bool(b == 1));
+                        v.push(w.then_some(Value::Bool(b == 1)));
                     }
                     v
                 }
                 3 => {
-                    let modes = self.take(count)?.to_vec();
+                    let modes = self.take(count)?;
                     ensure!(modes.iter().all(|m| *m <= 1), "number mode");
                     let mut scales = Vec::new();
-                    for m in &modes {
+                    for m in modes {
                         if *m == 0 {
                             let scale = self.count()?;
                             ensure!(scale <= 38, "decimal scale");
                             scales.push(scale);
                         }
                     }
+                    // Deltas chain through every number, wanted or not.
+                    let decimal_wanted = modes.iter().zip(&wanted).filter(|(m, _)| **m == 0);
                     let mut numbers = Vec::with_capacity(scales.len());
                     let mut previous = 0i128;
-                    for scale in scales {
+                    for (scale, (_, w)) in scales.into_iter().zip(decimal_wanted) {
                         previous = previous
                             .checked_add(self.signed()?)
                             .context("delta overflow")?;
-                        numbers.push(Number::from_str(&decimal_text(previous, scale))?);
+                        numbers.push(if *w {
+                            Some(Number::from_str(&decimal_text(previous, scale))?)
+                        } else {
+                            None
+                        });
                     }
                     let mut numbers = numbers.into_iter();
                     let mut v = Vec::with_capacity(count);
-                    for mode in modes {
-                        v.push(Value::Number(if mode == 0 {
+                    for (mode, w) in modes.iter().zip(&wanted) {
+                        let number = if *mode == 0 {
                             numbers.next().unwrap()
                         } else {
-                            Number::from_str(&self.string()?)?
-                        }));
+                            let literal = self.raw_string()?;
+                            if *w {
+                                Some(Number::from_str(std::str::from_utf8(literal)?)?)
+                            } else {
+                                None
+                            }
+                        };
+                        v.push(number.map(Value::Number));
                     }
                     v
                 }
                 4 => {
                     let mut v = Vec::with_capacity(count);
-                    for _ in 0..count {
-                        v.push(Value::String(self.word()?));
+                    for w in &wanted {
+                        v.push(self.word(*w)?.map(Value::String));
                     }
                     v
                 }
@@ -357,14 +408,23 @@ impl<'a> Reader<'a> {
                         lengths.push(length);
                     }
                     ensure!(total <= MAX_ITEMS, "array items limit");
-                    let mut flat = self.column(total, depth + 1)?.into_iter();
+                    let mut inner = Vec::with_capacity(total);
+                    for (length, w) in lengths.iter().zip(&wanted) {
+                        inner.extend(std::iter::repeat_n(*w, *length));
+                    }
+                    let mut flat = self.column(total, depth + 1, &inner)?.into_iter();
                     let mut v = Vec::with_capacity(count);
-                    for length in lengths {
+                    for (length, w) in lengths.into_iter().zip(&wanted) {
+                        if !*w {
+                            flat.by_ref().take(length).for_each(drop);
+                            v.push(None);
+                            continue;
+                        }
                         let mut array = Vec::with_capacity(length);
                         for _ in 0..length {
                             array.push(flat.next().flatten().context("missing array value")?);
                         }
-                        v.push(Value::Array(array));
+                        v.push(Some(Value::Array(array)));
                     }
                     v
                 }
@@ -380,46 +440,67 @@ impl<'a> Reader<'a> {
                             lengths.push(n);
                         }
                         ensure!(total <= MAX_ITEMS, "object entries limit");
-                        let mut keys = Vec::with_capacity(total);
-                        for _ in 0..total {
-                            keys.push(self.word()?);
+                        let mut inner = Vec::with_capacity(total);
+                        for (length, w) in lengths.iter().zip(&wanted) {
+                            inner.extend(std::iter::repeat_n(*w, *length));
                         }
-                        let values = self.column(total, depth + 1)?;
+                        let mut keys = Vec::with_capacity(total);
+                        for w in &inner {
+                            keys.push(self.word(*w)?);
+                        }
+                        let values = self.column(total, depth + 1, &inner)?;
                         let mut pairs = keys.into_iter().zip(values);
                         let mut objects = Vec::with_capacity(count);
-                        for length in lengths {
+                        for (length, w) in lengths.into_iter().zip(&wanted) {
+                            if !*w {
+                                pairs.by_ref().take(length).for_each(drop);
+                                objects.push(None);
+                                continue;
+                            }
                             let mut object = Map::new();
                             for _ in 0..length {
                                 let (key, value) = pairs.next().context("missing entry")?;
+                                let key = key.context("missing key")?;
                                 let value = value.context("missing object value")?;
                                 ensure!(
                                     object.insert(key, value).is_none(),
                                     "duplicate object key"
                                 );
                             }
-                            objects.push(Value::Object(object));
+                            objects.push(Some(Value::Object(object)));
                         }
                         objects
                     } else {
                         let keys = self.count()?;
-                        let mut objects = vec![Map::new(); count];
+                        let any = wanted.iter().any(|w| *w);
+                        let mut objects = vec![Map::new(); if any { count } else { 0 }];
                         for _ in 0..keys {
-                            let key = self.string()?;
-                            let field = self.column(count, depth + 1)?;
+                            let key = self.raw_string()?;
+                            let key = if any { std::str::from_utf8(key)? } else { "" };
+                            let field = self.column(count, depth + 1, &wanted)?;
                             for (object, value) in objects.iter_mut().zip(field) {
                                 if let Some(value) = value {
-                                    ensure!(!object.contains_key(&key), "duplicate key");
-                                    object.insert(key.clone(), value);
+                                    ensure!(!object.contains_key(key), "duplicate key");
+                                    object.insert(key.to_owned(), value);
                                 }
                             }
                         }
-                        objects.into_iter().map(Value::Object).collect()
+                        let mut objects = objects.into_iter();
+                        wanted
+                            .iter()
+                            .map(|w| {
+                                let object = if any { objects.next() } else { None };
+                                object.filter(|_| *w).map(Value::Object)
+                            })
+                            .collect()
                     }
                 }
                 _ => unreachable!(),
             };
             for (position, value) in positions.into_iter().zip(values) {
-                result[position] = Some(value);
+                if value.is_some() {
+                    result[position] = value;
+                }
             }
         }
         Ok(result)
@@ -430,35 +511,105 @@ pub fn decode(data: &[u8]) -> Result<Vec<Value>> {
     decode_with(data, &|_| bail!("frame uses an external dictionary"))
 }
 
-pub fn decode_with(data: &[u8], external: &dyn Fn(u32) -> Result<String>) -> Result<Vec<Value>> {
+/// Header and dictionary; with `eager`, every word is resolved now (full decode).
+fn reader<'a>(
+    data: &'a [u8],
+    external: &'a dyn Fn(u32) -> Result<String>,
+    eager: bool,
+) -> Result<(Reader<'a>, usize)> {
     ensure!(data.len() <= MAX_BYTES, "packed frame limit");
     let mut reader = Reader {
         data,
         items: 0,
         dictionary: Vec::new(),
+        external,
     };
     ensure!(reader.take(4)? == MAGIC, "unknown packed format");
     let n = reader.count()?;
     let size = reader.count()?;
     let mut string_bytes = 0usize;
     for _ in 0..size {
-        let s = match reader.byte()? {
-            0 => reader.string()?,
-            1 => external(u32::try_from(reader.uint()?)?)?,
-            t @ (32 | 64) => bs58::encode(reader.take(t as usize)?).into_string(),
+        let word = match reader.byte()? {
+            // Local words are checked up front on both paths: UTF-8 and budget.
+            0 => {
+                let s = std::str::from_utf8(reader.raw_string()?)?;
+                if !eager {
+                    string_bytes += s.len();
+                    ensure!(string_bytes <= MAX_BYTES, "dictionary budget exceeded");
+                }
+                Word::Local(s)
+            }
+            1 => Word::External(u32::try_from(reader.uint()?)?),
+            t @ (32 | 64) => Word::Base58(reader.take(t as usize)?),
             _ => bail!("dictionary tag"),
         };
-        string_bytes += s.len();
-        ensure!(string_bytes <= MAX_BYTES, "dictionary budget exceeded");
-        reader.dictionary.push(s);
+        reader.dictionary.push(word);
+        if eager {
+            string_bytes += reader.settle(reader.dictionary.len() - 1)?;
+            ensure!(string_bytes <= MAX_BYTES, "dictionary budget exceeded");
+        }
     }
+    Ok((reader, n))
+}
+
+pub fn decode_with(data: &[u8], external: &dyn Fn(u32) -> Result<String>) -> Result<Vec<Value>> {
+    let (mut reader, n) = reader(data, external, true)?;
     let rows = reader
-        .column(n, 0)?
+        .column(n, 0, &vec![true; n])?
         .into_iter()
         .map(|v| v.context("missing root value"))
         .collect::<Result<Vec<_>>>()?;
     ensure!(reader.data.is_empty(), "trailing packed bytes");
     Ok(rows)
+}
+
+/// Number of rows of a frame, from its header.
+pub fn row_count(data: &[u8]) -> Result<usize> {
+    let mut reader = Reader {
+        data,
+        items: 0,
+        dictionary: Vec::new(),
+        external: &|_| bail!("unused"),
+    };
+    ensure!(reader.take(4)? == MAGIC, "unknown packed format");
+    reader.count()
+}
+
+/// The rows at `rows` (any order, duplicates allowed). The frame is still parsed
+/// in full, but values and dictionary words are only built for these rows.
+/// For a valid frame, equal to `decode_with(data, external)?[r]` for each `r`.
+/// On a corrupt frame it may succeed where `decode_with` fails: the values of
+/// skipped rows (numbers, external and base58 words) are not validated.
+pub fn decode_rows(
+    data: &[u8],
+    rows: &[u32],
+    external: &dyn Fn(u32) -> Result<String>,
+) -> Result<Vec<Value>> {
+    let (mut reader, n) = reader(data, external, false)?;
+    let mut want = vec![false; n];
+    for &r in rows {
+        *want
+            .get_mut(r as usize)
+            .with_context(|| format!("row {r} out of frame ({n} rows)"))? = true;
+    }
+    let mut values = reader.column(n, 0, &want)?;
+    ensure!(reader.data.is_empty(), "trailing packed bytes");
+    let mut left = vec![0u32; n];
+    for &r in rows {
+        left[r as usize] += 1;
+    }
+    rows.iter()
+        .map(|&r| {
+            let r = r as usize;
+            left[r] -= 1;
+            let v = if left[r] == 0 {
+                values[r].take()
+            } else {
+                values[r].clone()
+            };
+            v.context("missing root value")
+        })
+        .collect()
 }
 
 #[cfg(test)]

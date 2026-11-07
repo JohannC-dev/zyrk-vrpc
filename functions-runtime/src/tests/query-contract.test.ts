@@ -229,3 +229,39 @@ test("guest captures JSON before user code and exposes no network or Node APIs",
   );
   assert.deepEqual(result.value, ["undefined", "undefined", "undefined"]);
 });
+
+test("guest code can catch history_work_limit and still succeed", async () => {
+  const server = createServer((_request, response) => {
+    response.statusCode = 429;
+    response.end('{"error":"work_limit"}');
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const serverAddress = server.address();
+  assert.ok(serverAddress && typeof serverAddress !== "string");
+  const url = `http://127.0.0.1:${serverAddress.port}`;
+  const client = upstream({
+    rustUrl: url,
+    rustToken: "token",
+    gatewayUrl: url,
+    serviceToken: "token",
+  });
+  try {
+    const result = await sandbox(
+      {
+        code: "var __app={default:{functions:{main:async(ctx)=>{try{for await(const page of ctx.data.pages({kind:'volumeSearch',params:{}})){}return 'read'}catch(e){return e.code}}}}}",
+        mode: "run",
+        function: "main",
+        args: null,
+        execution: { id: "x", version: "x", attempt: 1 },
+      },
+      async (request) => {
+        if (request.op !== "data") throw new Error("unexpected request");
+        return perform(client.query(request.query));
+      },
+    );
+    assert.equal(result.value, "history_work_limit");
+  } finally {
+    server.close();
+  }
+});

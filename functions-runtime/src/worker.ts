@@ -10,6 +10,8 @@ import {
 import { guestBootstrap } from "./guest.js";
 
 const bootstrap = `(${guestBootstrap.toString()})(${limits.outputBytes})`;
+/** SDK error codes a guest may catch; uncaught, they fail the execution as limits. */
+const CATCHABLE_SDK_CODES = new Set(["history_work_limit"]);
 
 process.once("message", async (raw) => {
   const request = Schema.decodeUnknownSync(WorkerInput)(raw);
@@ -131,6 +133,22 @@ process.once("message", async (raw) => {
     } satisfies WorkerMessage);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    // SDK errors the guest may catch keep their code when left uncaught.
+    const sdkCode = (error as { cause?: { code?: unknown } } | null)?.cause
+      ?.code;
+    if (typeof sdkCode === "string" && CATCHABLE_SDK_CODES.has(sdkCode)) {
+      process.send?.({
+        kind: "failed",
+        error: {
+          kind: "limit",
+          code: sdkCode,
+          message: message.slice(0, 2048),
+        },
+        cpuMs,
+        peakMemoryBytes: process.resourceUsage().maxRSS * 1024,
+      } satisfies WorkerMessage);
+      return;
+    }
     const limited =
       interrupted ||
       /out of memory|stack overflow|limit exceeded|size exceeded/i.test(

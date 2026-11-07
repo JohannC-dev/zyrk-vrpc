@@ -114,7 +114,8 @@ const Usage = Schema.Struct({
   outputBytes: Schema.Number,
   rpcCalls: Schema.Number,
   peakMemoryBytes: Schema.Number,
-  querySteps: Schema.Number,
+  /** Deprecated, always 0; removed after SDK 0.2. */
+  querySteps: Schema.optional(Schema.Number),
 });
 const common = {
   id: Schema.String,

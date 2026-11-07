@@ -21,7 +21,10 @@ use std::{
 use token_history::{
     history::*,
     packed, packed2,
-    thp2::{SCHEMA, Store, TOKEN_DAYS_DAY_INDEX, hour_id, hour_name, parse_entries, parse_postings},
+    thp2::{
+        SCHEMA, Store, TOKEN_DAYS_DAY_INDEX, hour_id, hour_name, parse_entries, parse_postings,
+    },
+    wallet_trades,
 };
 
 #[path = "history2/archives.rs"]
@@ -58,6 +61,8 @@ struct HourResult {
     blocks: Vec<BlockMeta>,
     mints: Vec<(String, Vec<(u32, u32, u32)>)>,
     wallets: HashMap<String, BTreeMap<u32, u8>>,
+    /// `wallet_trades` rows of the hour, by trader address.
+    trades: Vec<(String, wallet_trades::Trade)>,
     curves: HashMap<String, Curves>,
     unattributed: Unattributed,
     data_bytes: u64,
@@ -145,6 +150,7 @@ fn seal_hour(
     dict: &Dict,
     feed: &mut Feed,
 ) -> Result<HourResult> {
+    let hour = hour_id(name)?;
     let hdir = out.join("hours").join(name);
     let tmp = out.join("tmp").join(name);
     // A partial hour from an interrupted seal is rewritten from its source.
@@ -246,7 +252,8 @@ fn seal_hour(
             }
             let mut reduced = Vec::with_capacity(original.len());
             let mut block_sigs = Vec::with_capacity(original.len() * SIG);
-            for row in &original {
+            for (pos, row) in original.iter().enumerate() {
+                wallet_trades::row_trades(row, hour, block, pos as u32, &mut r.trades);
                 let (v, s) = reduce(row.clone())?;
                 reduced.push(v);
                 block_sigs.extend_from_slice(&s[..o.sig_bytes]);
@@ -357,6 +364,7 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
     let db = Connection::open(out.join("index.sqlite"))?;
     db.execute_batch(SCHEMA)?;
     db.execute_batch(TOKEN_DAYS_DAY_INDEX)?;
+    db.execute_batch(wallet_trades::SCHEMA)?;
     let next = AtomicUsize::new(0);
     let (tx, rx) = mpsc::channel::<(usize, Result<HourResult>)>();
     let names_ref = &names;
@@ -430,6 +438,12 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
                         st.execute(params![hour, id, b.offset, b.length, b.rows, b.row_start])?;
                     }
                 }
+                let trades: Vec<_> = r
+                    .trades
+                    .iter()
+                    .map(|(w, x)| (dict_id(&dict, address_key(w)), x))
+                    .collect();
+                wallet_trades::insert_hour(&t, hour, trades)?;
                 t.commit()?;
                 for (mint, parts) in r.mints {
                     let id = dict_id(&dict, address_key(&mint));
@@ -1024,6 +1038,7 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
     }
     db.execute_batch(LIVE_SCHEMA)?;
     db.execute_batch(TOKEN_DAYS_DAY_INDEX)?;
+    db.execute_batch(wallet_trades::SCHEMA)?;
     if !dir.join("report.json").exists() {
         let r = json!({"format": "THP2", "sig_bytes_per_row": SIG, "provider_order_only": true,
             "note": "incremental store; sizes are those of the files on disk"});
@@ -1122,6 +1137,11 @@ fn append_hour(
         }
         merged_tokens.push((id, entries, curves.encode()?));
     }
+    let trades: Vec<_> = r
+        .trades
+        .iter()
+        .map(|(w, x)| (dict_id(dict, address_key(w)), x))
+        .collect();
     let fresh: Vec<Vec<u8>> = dict.lock().unwrap().1[*persisted..].to_vec();
     let mut flat = Vec::with_capacity(fresh.len() * 32);
     for k in &fresh {
@@ -1176,6 +1196,7 @@ fn append_hour(
                 old.extend(p);
                 put.execute(params![id, day, old])?;
             }
+            wallet_trades::insert_hour(&t, hour, trades)?;
         }
         t.commit()?;
         Ok(())
@@ -1577,6 +1598,7 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
             g.0.remove(k);
         }
     }
+    wallet_trades::delete_hours(&t, i64::MIN, first_day * 24)?;
     t.execute("DELETE FROM token_days WHERE day < ?1", [first_day])?;
     t.execute("DELETE FROM wallet_days WHERE day < ?1", [first_day])?;
     t.execute("DELETE FROM blocks WHERE hour < ?1", [first_day * 24])?;
@@ -1693,8 +1715,23 @@ fn writer_pass(
             }
             let (mut window, mut dropped) = (0u64, 0u64);
             let t0 = Instant::now();
-            let receipt = json!({"source": "wss://stream.pumpapi.io/", "provider_order_only": true,
-                "identity": "(hour, _liveLine)", "hour_by": "event timestamp", "handoff_ms": handoff}).to_string();
+            let mut receipt = json!({"source": "wss://stream.pumpapi.io/", "provider_order_only": true,
+                "identity": "(hour, _liveLine)", "hour_by": "event timestamp", "handoff_ms": handoff});
+            if h == b {
+                // The open index withholds every window row; a live cursor on
+                // this hour stays valid only if the seal keeps none of them.
+                let mut kept = 0u64;
+                read_journal(&path, &mut |row| {
+                    if row["timestamp"].as_i64().is_some_and(|t| t < handoff)
+                        && !known.contains(&content_key(&row)?)
+                    {
+                        kept += 1;
+                    }
+                    Ok(())
+                })?;
+                receipt["handoff_window_kept"] = kept.into();
+            }
+            let receipt = receipt.to_string();
             let r = seal_hour(dir, &name, receipt, None, o, dict, &mut |emit| {
                 read_journal(&path, &mut |row| {
                     if row["timestamp"].as_i64().is_some_and(|t| t < handoff) {
@@ -1808,8 +1845,22 @@ impl Journal {
             })?;
             if !clean {
                 // Drop a frame cut by a crash: keep only the readable rows.
+                // Several bounded frames, like live flushes: the serving index
+                // decodes one frame per posting and caps a frame's raw size.
                 let tmp = path.with_extension("tmp");
-                fs::write(&tmp, zstd::stream::encode_all(good.as_slice(), 3)?)?;
+                let mut out = Vec::new();
+                let mut rest = good.as_slice();
+                while !rest.is_empty() {
+                    let cut = rest
+                        .iter()
+                        .enumerate()
+                        .skip((1 << 20).min(rest.len() - 1))
+                        .find(|(_, b)| **b == b'\n')
+                        .map_or(rest.len(), |(i, _)| i + 1);
+                    out.extend(zstd::stream::encode_all(&rest[..cut], 3)?);
+                    rest = &rest[cut..];
+                }
+                fs::write(&tmp, out)?;
                 File::open(&tmp)?.sync_all()?;
                 fs::rename(&tmp, &path)?;
             }
@@ -2167,9 +2218,11 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
     }
     drop(s);
     let db = Connection::open(dir.join("index.sqlite"))?;
+    db.execute_batch(wallet_trades::SCHEMA)?;
     let t = db.unchecked_transaction()?;
     for name in names {
         let hour = hour_id(name)?;
+        wallet_trades::delete_hours(&t, hour, hour + 1)?;
         let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24) as u64);
         let (m0, m1) = ((hour * 60) as u32, (hour * 60 + 60) as u32);
         let toks: Vec<(u32, Vec<u8>, Vec<u8>)> = t
@@ -2270,6 +2323,12 @@ fn main() -> Result<()> {
             compare_archive(Path::new(&v[2]), &v[3], Path::new(&v[4]))
         }
         Some("remove-hours") if v.len() >= 4 => remove_hours(Path::new(&v[2]), &v[3..]),
+        Some("index-wallet-trades") if v.len() >= 3 => {
+            let max = a.opt("--max-hours").map(str::parse).transpose()?;
+            let report = wallet_trades::migrate(Path::new(&v[2]), max)?;
+            println!("{report}");
+            Ok(())
+        }
         _ => bail!(
             "usage: history2 build THP1_DATASET NEW_OUT [--block-rows N] [--max-block-rows N] [--level L] [--workers W] [--hours N]\n\
              | token OUT MINT [--since-ms T] [--until-ms T] [--limit N]\n\
@@ -2278,7 +2337,251 @@ fn main() -> Result<()> {
              | top OUT [--limit N]\n\
              | drop-sigs OUT [--keep-hours 2] [--now-ms T]\n\
              | live OUT [--url WSS] [--max-seconds N] [--archive-workers N]\n\
-             | verify OUT [THP1_DATASET]"
+             | verify OUT [THP1_DATASET]\n\
+             | index-wallet-trades OUT [--max-hours N]"
         ),
+    }
+}
+
+#[cfg(test)]
+mod wallet_trades_tests {
+    use super::*;
+    use token_history::serve::{http::parse_query, query};
+
+    type Row = (u32, i64, i64, i64, Option<i64>, i64, u32, u32);
+    fn table(db: &Connection) -> Result<Vec<Row>> {
+        Ok(db
+            .prepare("SELECT * FROM wallet_trades ORDER BY wallet,hour,line,op")?
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?)
+    }
+    /// The table must equal a recomputation from the stored blocks.
+    fn recomputed(dir: &Path) -> Result<Vec<Row>> {
+        let mut s = Store::open(dir)?;
+        let mut hours: Vec<i64> = s.hours.keys().copied().collect();
+        hours.sort();
+        let mut v = Vec::new();
+        for h in hours {
+            for (w, t) in wallet_trades::hour_trades(&mut s, h)? {
+                v.push((w, h, t.line, t.op as i64, t.ts_offset, t.side, t.blk, t.pos));
+            }
+        }
+        v.sort();
+        v.dedup_by_key(|x| (x.0, x.1, x.2, x.3));
+        Ok(v)
+    }
+    fn wallet(i: u8) -> String {
+        bs58::encode([i; 32]).into_string()
+    }
+    fn rows(hour: i64, n: u64, variant: u64) -> Vec<Value> {
+        (0..n)
+            .map(|i| {
+                let buy = !(i + variant).is_multiple_of(3);
+                let side = if buy { "buy" } else { "sell" };
+                json!({"mint":bs58::encode([(10 + i % 7) as u8; 32]).into_string(),"pool":"pump-amm",
+                    "quoteMint":token_history::serve::ops::SOL_MINT,"decimals":6,"block":1,
+                    "signature":bs58::encode([(i % 200) as u8 + 1; 64]).into_string(),
+                    "timestamp":hour*HOUR_MS+(i as i64)*1000,"_archiveLine":i,"action":side,"price":"0.5",
+                    "breakdown":[{"action":side,"trader":wallet(1 + (i % 2) as u8),"tokenAmount":(i+variant+1).to_string(),"quoteAmount":"0.001"},
+                                 {"action":"buy","trader":wallet(3),"tokenAmount":"1","quoteAmount":if i.is_multiple_of(5) {"x"} else {"0.5"}}]})
+            })
+            .collect()
+    }
+    fn opts() -> Opts {
+        Opts {
+            block_rows: 4,
+            max_block_rows: 8,
+            level: 1,
+            sig_bytes: SIG,
+            workers: 1,
+            hours: usize::MAX,
+        }
+    }
+    fn add(
+        dir: &Path,
+        db: &Connection,
+        dict: &Dict,
+        persisted: &mut usize,
+        hour: i64,
+        rows: &[Value],
+    ) -> Result<()> {
+        let r = seal_hour(
+            dir,
+            &hour_name(hour * HOUR_MS),
+            "{}".into(),
+            Some(rows.len() as u64),
+            &opts(),
+            dict,
+            &mut |emit| {
+                for r in rows {
+                    emit(r.clone())?;
+                }
+                Ok(())
+            },
+        )?;
+        append_hour(dir, db, dict, persisted, &r)
+    }
+    fn all_pages(dir: &Path, w: &str, buys: bool, since: i64, limit: usize) -> Result<Vec<Value>> {
+        let mut p = parse_query(&format!(
+            "since_ms={since}&until_ms={}&limit={limit}&allow_partial=true",
+            since + 3 * 24 * 3_600_000
+        ));
+        let mut out = Vec::new();
+        loop {
+            let mut s = Store::snapshot(dir)?;
+            let v = if buys {
+                query::wallet_buys(&mut s, w, &p)?
+            } else {
+                query::wallet_operations(&mut s, w, &p)?
+            };
+            let next = v["nextCursor"].as_str().map(str::to_owned);
+            out.push(v);
+            match next {
+                Some(c) => p.insert("cursor".into(), c),
+                None => break,
+            };
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn sealing_repair_retention_and_migration_keep_the_table_exact() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24; // day start
+        for (h, n) in [(base, 23), (base + 1, 17), (base + 24, 9)] {
+            add(d, &db, &dict, &mut persisted, h, &rows(h, n, 0))?;
+        }
+        assert!(wallet_trades::ready(&db)?);
+        assert_eq!(table(&db)?, recomputed(d)?);
+        // Skipped operations (invalid amount) are kept as markers.
+        let skipped: i64 =
+            db.query_row("SELECT count(*) FROM wallet_trades WHERE side=2", [], |r| {
+                r.get(0)
+            })?;
+        assert_eq!(skipped, 5 + 4 + 2);
+
+        // Same responses through the table and through the block scan.
+        let since = base * HOUR_MS;
+        let mut with_table = Vec::new();
+        for w in [wallet(1), wallet(2), wallet(3)] {
+            for buys in [false, true] {
+                for limit in [1, 4, 1000] {
+                    with_table.push(all_pages(d, &w, buys, since, limit)?);
+                }
+            }
+        }
+        db.execute("DELETE FROM wallet_trades_hours WHERE hour=?1", [base + 1])?;
+        assert!(!wallet_trades::ready(&db)?);
+        let mut scan = Vec::new();
+        for w in [wallet(1), wallet(2), wallet(3)] {
+            for buys in [false, true] {
+                for limit in [1, 4, 1000] {
+                    scan.push(all_pages(d, &w, buys, since, limit)?);
+                }
+            }
+        }
+        // Items, cursors and partial match; wallet 3's skip count is per wallet
+        // with the table, per scanned block in the scan (documented difference).
+        for (a, b) in with_table.iter().zip(&scan) {
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(b) {
+                for k in ["items", "nextCursor", "partial", "window"] {
+                    assert_eq!(x[k], y[k], "{k}");
+                }
+            }
+        }
+        // Provider order across hours and pages: (hour, line, op) strictly increasing.
+        for pages in &with_table {
+            let keys: Vec<(String, u64)> = pages
+                .iter()
+                .flat_map(|v| v["items"].as_array().unwrap().clone())
+                .map(|x| {
+                    let ord = x["order"]["ord"].as_str().unwrap().to_owned();
+                    let mut k = ord.split(':').map(|n| n.parse::<u64>().unwrap());
+                    let h = k.next().unwrap();
+                    (
+                        format!("{h:012}"),
+                        k.next().unwrap() * 1000 + k.next().unwrap(),
+                    )
+                })
+                .collect();
+            assert!(keys.windows(2).all(|w| w[0] < w[1]), "{keys:?}");
+        }
+        assert!(with_table.iter().any(|pages| {
+            pages
+                .iter()
+                .flat_map(|v| v["items"].as_array().unwrap().clone())
+                .map(|x| {
+                    x["order"]["ord"]
+                        .as_str()
+                        .unwrap()
+                        .split(':')
+                        .next()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                >= 3
+        }));
+        assert!(
+            with_table
+                .iter()
+                .flatten()
+                .any(|v| v["coverage"]["normalizationSkipped"] == 0)
+        );
+
+        // Migration: idempotent, resumable.
+        db.execute("DELETE FROM wallet_trades", [])?;
+        db.execute("DELETE FROM wallet_trades_hours", [])?;
+        let r = wallet_trades::migrate(d, Some(1))?;
+        assert_eq!(
+            (r["hours_indexed"].as_u64(), r["ready"].as_bool()),
+            (Some(1), Some(false))
+        );
+        let r = wallet_trades::migrate(d, None)?;
+        assert_eq!(
+            (r["hours_indexed"].as_u64(), r["ready"].as_bool()),
+            (Some(2), Some(true))
+        );
+        assert_eq!(wallet_trades::migrate(d, None)?["hours_indexed"], 0);
+        assert_eq!(table(&db)?, recomputed(d)?);
+
+        // Hour repair: removal then a different content for the same hour.
+        remove_hours(d, &[hour_name((base + 1) * HOUR_MS)])?;
+        assert!(table(&db)?.iter().all(|r| r.1 != base + 1));
+        assert!(wallet_trades::ready(&db)?);
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base + 1,
+            &rows(base + 1, 11, 1),
+        )?;
+        assert_eq!(table(&db)?, recomputed(d)?);
+
+        // Retention drops the first day only.
+        prune_days(d, &db, &dict, base / 24 + 1)?;
+        let t = table(&db)?;
+        assert!(!t.is_empty() && t.iter().all(|r| r.1 >= base + 24));
+        let marks: i64 =
+            db.query_row("SELECT count(*) FROM wallet_trades_hours", [], |r| r.get(0))?;
+        assert_eq!(marks, 1);
+        assert_eq!(t, recomputed(d)?);
+        Ok(())
     }
 }

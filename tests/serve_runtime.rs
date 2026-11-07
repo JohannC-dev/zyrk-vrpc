@@ -144,6 +144,7 @@ fn sealed_journal_wins_and_readiness_requires_collector() -> Result<()> {
     let cfg = HttpConfig {
         thp2_path: dir.path().into(),
         stream,
+        open: Default::default(),
         token: String::new(),
         threads: 1,
         heartbeat_max_ms: 30_000,

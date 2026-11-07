@@ -69,7 +69,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS stream_account ON stream_events(account,seq);
       CREATE INDEX IF NOT EXISTS stream_execution ON stream_events(execution);
       CREATE TABLE IF NOT EXISTS stream_heads(account TEXT PRIMARY KEY,head INTEGER NOT NULL,pruned INTEGER NOT NULL DEFAULT 0);
-      CREATE TABLE IF NOT EXISTS workflow_usage(id TEXT PRIMARY KEY,account TEXT,attempts INTEGER DEFAULT 0,cpu REAL DEFAULT 0,reads INTEGER DEFAULT 0,outputs INTEGER DEFAULT 0,query_steps INTEGER DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS workflow_usage(id TEXT PRIMARY KEY,account TEXT,attempts INTEGER DEFAULT 0,cpu REAL DEFAULT 0,reads INTEGER DEFAULT 0,outputs INTEGER DEFAULT 0);
       PRAGMA user_version=1;
     `);
   }
@@ -132,14 +132,13 @@ export class Store {
     return decodeUsage(
       this.db
         .prepare(
-          "SELECT attempts,cpu,reads,outputs,query_steps AS querySteps FROM workflow_usage WHERE id=?",
+          "SELECT attempts,cpu,reads,outputs FROM workflow_usage WHERE id=?",
         )
         .get(id) ?? {
         attempts: 0,
         cpu: 0,
         reads: 0,
         outputs: 0,
-        querySteps: 0,
       },
     );
   }
@@ -150,12 +149,11 @@ export class Store {
       cpu?: number;
       reads?: number;
       outputs?: number;
-      querySteps?: number;
     },
   ): void {
     this.db
       .prepare(
-        `INSERT INTO workflow_usage VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET attempts=attempts+excluded.attempts,cpu=cpu+excluded.cpu,reads=reads+excluded.reads,outputs=outputs+excluded.outputs,query_steps=query_steps+excluded.query_steps`,
+        `INSERT INTO workflow_usage(id,account,attempts,cpu,reads,outputs) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET attempts=attempts+excluded.attempts,cpu=cpu+excluded.cpu,reads=reads+excluded.reads,outputs=outputs+excluded.outputs`,
       )
       .run(
         job.workflow,
@@ -164,7 +162,6 @@ export class Store {
         delta.cpu ?? 0,
         delta.reads ?? 0,
         delta.outputs ?? 0,
-        delta.querySteps ?? 0,
       );
   }
   pruneVersions(account: string, program: string): void {
@@ -590,7 +587,7 @@ export function queuedJob(input: NewJob): Job {
       outputBytes: 0,
       rpcCalls: 0,
       peakMemoryBytes: 0,
-      querySteps: 0,
+      querySteps: 0, // deprecated, removed after SDK 0.2 (0.1.x clients require it)
     },
   };
 }

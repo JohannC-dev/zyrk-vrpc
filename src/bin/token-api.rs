@@ -14,6 +14,7 @@ use token_history::{
     serve::{
         http::{HttpConfig, serve},
         journal::Stream,
+        open::OpenHours,
         query,
     },
     thp2::Store,
@@ -69,9 +70,30 @@ fn main() -> Result<()> {
             let mut publisher = Stream::default();
             publisher.initialize(&thp2)?;
             let stream = Arc::new(Mutex::new(publisher));
+            // Indexes unsealed journals on its own thread: a startup catch-up of
+            // a full hour must not delay the live publication tick.
+            let open = Arc::new(OpenHours::new());
+            let indexer = {
+                let (open, stop, dir) = (open.clone(), stop.clone(), thp2.clone());
+                thread::spawn(move || {
+                    let mut last = None;
+                    while !stop.load(Ordering::Relaxed) {
+                        let error = open
+                            .tick(&dir, query::now_ms())
+                            .err()
+                            .map(|e| format!("{e:#}"));
+                        if error != last {
+                            eprintln!("{}", json!({"open_hours_error":error}));
+                            last = error;
+                        }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                })
+            };
             let cfg = HttpConfig {
                 thp2_path: thp2.clone(),
                 stream: stream.clone(),
+                open,
                 token,
                 threads: threads as usize,
                 heartbeat_max_ms: 30_000,
@@ -105,6 +127,7 @@ fn main() -> Result<()> {
             stop.store(true, Ordering::Relaxed);
             http.join()
                 .map_err(|_| anyhow::anyhow!("HTTP thread panicked"))??;
+            let _ = indexer.join();
             Ok(())
         }
         _ => bail!(
