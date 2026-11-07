@@ -133,50 +133,91 @@ const common = {
   usage: Usage,
   logs: Schema.Array(Json),
 };
+/** Every status a job can have; each Job variant below picks from this list. */
+export const JobStatus = Schema.Literals([
+  "queued",
+  "running",
+  "succeeded",
+  "failed",
+  "cancelled",
+  "expired",
+  "acknowledged",
+  "continued",
+]);
+export type JobStatus = typeof JobStatus.Type;
+
 export const Job = Schema.Union([
   Schema.Struct({
     ...common,
-    status: Schema.Literal("continued"),
+    status: JobStatus.pick(["continued"]),
     nextExecutionId: Schema.String,
     endedAt: Schema.Number,
     expiresAt: Schema.Number,
   }),
   Schema.Struct({
     ...common,
-    status: Schema.Literal("queued"),
+    status: JobStatus.pick(["queued"]),
     availableAt: Schema.Number,
   }),
   Schema.Struct({
     ...common,
-    status: Schema.Literal("running"),
+    status: JobStatus.pick(["running"]),
     startedAt: Schema.Number,
   }),
   Schema.Struct({
     ...common,
-    status: Schema.Literal("succeeded"),
+    status: JobStatus.pick(["succeeded"]),
     result: Json,
     endedAt: Schema.Number,
     expiresAt: Schema.Number,
   }),
   Schema.Struct({
     ...common,
-    status: Schema.Literal("failed"),
+    status: JobStatus.pick(["failed"]),
     error: Failure,
     endedAt: Schema.Number,
     expiresAt: Schema.Number,
   }),
   Schema.Struct({
     ...common,
-    status: Schema.Literal("cancelled"),
+    status: JobStatus.pick(["cancelled"]),
     endedAt: Schema.Number,
   }),
   Schema.Struct({
     ...common,
-    status: Schema.Literals(["acknowledged", "expired"]),
+    status: JobStatus.pick(["acknowledged", "expired"]),
     endedAt: Schema.Number,
   }),
 ]);
 export type Job = typeof Job.Type;
+
+/** A stream event kind: every job status transition, plus guest `ctx.emit`. */
+export const ExecutionEventKind = Schema.Literals([
+  ...JobStatus.literals,
+  "emitted",
+]);
+export type ExecutionEventKind = typeof ExecutionEventKind.Type;
+
+export const ExecutionEvent = Schema.Struct({
+  seq: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
+  executionId: Schema.String,
+  workflow: Schema.String,
+  program: Schema.String,
+  function: Schema.String,
+  version: Schema.String,
+  attempt: Schema.Number,
+  createdAt: Schema.Number,
+  kind: ExecutionEventKind,
+  data: Json,
+});
+export type ExecutionEvent = typeof ExecutionEvent.Type;
+
+/** Events between `resumeAfter` and `headSeq` were dropped by the server. */
+export const Gap = Schema.Struct({
+  resumeAfter: Schema.Number,
+  headSeq: Schema.Number,
+});
+export type Gap = typeof Gap.Type;
 
 /** Decode untrusted input; unknown keys are rejected (equivalent of zod `.strict()`). */
 export const decodeStrict =

@@ -1,7 +1,11 @@
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "node:crypto";
 import { Context, Effect, Layer } from "effect";
-import type { Job, Json as JsonValue } from "@johannc-dev/zyrk/contracts";
+import type {
+  ExecutionEventKind,
+  Job,
+  Json as JsonValue,
+} from "@johannc-dev/zyrk/contracts";
 import {
   ExecutionFailure,
   InvalidRequest,
@@ -321,7 +325,7 @@ export class Store {
       this.emit(parsed, parsed.status, decodeJson(data));
     }
   }
-  emit(job: Job, kind: string, data: JsonValue): void {
+  emit(job: Job, kind: ExecutionEventKind, data: JsonValue): void {
     const event = {
       kind,
       executionId: job.id,

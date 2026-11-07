@@ -1,38 +1,10 @@
 import { Socket } from "phoenix";
 import { Cause, Effect, Queue, Result, Schema, Stream } from "effect";
-import { Json } from "./contracts.js";
+import { ExecutionEvent, Gap } from "./contracts.js";
 import { DecodeError, NetworkError } from "./errors.js";
 
-export const ExecutionEvent = Schema.Struct({
-  seq: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
-  executionId: Schema.String,
-  workflow: Schema.String,
-  program: Schema.String,
-  function: Schema.String,
-  version: Schema.String,
-  attempt: Schema.Number,
-  createdAt: Schema.Number,
-  kind: Schema.Literals([
-    "queued",
-    "running",
-    "succeeded",
-    "failed",
-    "cancelled",
-    "expired",
-    "acknowledged",
-    "emitted",
-    "continued",
-  ]),
-  data: Json,
-});
-export type ExecutionEvent = typeof ExecutionEvent.Type;
-
-/** Events between `resumeAfter` and `headSeq` were dropped by the server. */
-export const Gap = Schema.Struct({
-  resumeAfter: Schema.Number,
-  headSeq: Schema.Number,
-});
-export type Gap = typeof Gap.Type;
+// Defined in contracts; re-exported so `@johannc-dev/zyrk/stream` is unchanged.
+export { ExecutionEvent, Gap } from "./contracts.js";
 
 export type FunctionsMessage =
   | { readonly _tag: "Execution"; readonly event: ExecutionEvent }
