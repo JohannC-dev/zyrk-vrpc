@@ -1,6 +1,6 @@
 import { Cause, Effect, Schema } from "effect";
 import type { Engine } from "./engine.js";
-import { Json } from "@johannc-dev/zyrk/contracts";
+import { Json, toJson } from "@johannc-dev/zyrk/contracts";
 import {
   attempt,
   type StoredProgram,
@@ -31,7 +31,6 @@ export class SourceError extends Schema.TaggedError<SourceError>()(
   "SourceError",
   { message: Schema.String },
 ) {}
-const toJson = Schema.decodeUnknownSync(Json);
 
 /** Persist the cursor and the resulting work in one transaction. */
 export class Events {
@@ -242,18 +241,23 @@ export class Events {
     const prices = this.prices;
     const id = leaseId(program.account, program.name, sub.name, trigger);
     const lease = prices.lookup(id, now);
-    if (!("binding" in lease)) {
-      const reason = lease.unavailable;
-      const status = { state: "unavailable", reason };
-      if (reason && prices.announce(id, status))
-        yield* attempt(() =>
-          this.engine.commitEvents(
-            program,
-            sub,
-            { cursor: sub.cursor, nextAt: sub.nextAt, instance: sub.instance },
-            [{ kind: "priceStatus", status: { state: "unavailable", reason } }],
-          ),
-        );
+    if (lease._tag !== "Bound") {
+      if (lease._tag === "Unavailable") {
+        const status = { state: "unavailable", reason: lease.reason };
+        if (prices.announce(id, status))
+          yield* attempt(() =>
+            this.engine.commitEvents(
+              program,
+              sub,
+              {
+                cursor: sub.cursor,
+                nextAt: sub.nextAt,
+                instance: sub.instance,
+              },
+              [{ kind: "priceStatus", status }],
+            ),
+          );
+      }
       return;
     }
     const { binding } = lease;

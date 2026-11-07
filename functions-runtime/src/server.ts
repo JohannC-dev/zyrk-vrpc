@@ -6,7 +6,7 @@ import {
 import { timingSafeEqual } from "node:crypto";
 import { Cause, Context, Effect, Layer, Option, Schema } from "effect";
 import { Engine, EngineService } from "./engine.js";
-import { Json, Name } from "@johannc-dev/zyrk/contracts";
+import { Name, toJson } from "@johannc-dev/zyrk/contracts";
 import {
   ExecutionFailure,
   InvalidRequest,
@@ -48,7 +48,6 @@ const InvokeBody = Schema.Struct({
   ),
 });
 const PauseBody = Schema.Struct({ paused: Schema.Boolean });
-const toJson = Schema.decodeUnknownSync(Json);
 
 const body = (request: IncomingMessage) =>
   Effect.tryPromise({

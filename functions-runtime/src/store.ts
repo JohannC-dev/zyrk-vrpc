@@ -101,11 +101,8 @@ const decodeSeqBody = check(
   "stream_event",
 );
 const field = <K extends string, S extends Decodable>(key: K, schema: S) => {
-  const decode = check(
-    Schema.Struct({ [key]: schema } as { [P in K]: S }),
-    key,
-  );
-  return (row: unknown) => (decode(row) as Record<K, S["Type"]>)[key];
+  const decode = check(Schema.Record(Schema.Literal(key), schema), key);
+  return (row: unknown): S["Type"] => decode(row)[key];
 };
 const userVersion = field("user_version", Schema.Number);
 const size = field("size", Schema.Number);

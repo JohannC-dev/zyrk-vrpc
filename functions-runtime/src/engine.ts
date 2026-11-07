@@ -18,7 +18,7 @@ import {
   type StoredProgram,
   type StoredSubscription,
 } from "./store.js";
-import { Json, Name, type Failure } from "@johannc-dev/zyrk/contracts";
+import { Json, Name, toJson, type Failure } from "@johannc-dev/zyrk/contracts";
 import {
   ExecutionFailure,
   Launch,
@@ -35,7 +35,6 @@ import { UpstreamService, type Upstream } from "./upstream.js";
 const decodeName = decodeInput(Name, "program name");
 const decodeManifest = decodeInput(Manifest, "manifest");
 const decodeLaunch = decodeInput(Launch, "launch");
-const toJson = Schema.decodeUnknownSync(Json);
 const decodeQueryCost = Schema.decodeUnknownOption(
   Schema.Struct({
     queryCost: Schema.Struct({

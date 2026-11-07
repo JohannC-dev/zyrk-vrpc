@@ -5,6 +5,8 @@ export { Failure } from "./errors.js";
 
 export const Json = Schema.Json;
 export type Json = typeof Json.Type;
+/** Narrows a value that is JSON by construction; throws on anything else. */
+export const toJson = Schema.decodeUnknownSync(Json);
 
 export const Name = Schema.String.check(
   Schema.isPattern(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/),

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Events } from "../events.js";
-import { planLeases } from "../prices.js";
+import { PriceLeases, planLeases, sameRule } from "../prices.js";
 import type { PricePage, PriceRule } from "../upstream.js";
 import { fixture, bundle, perform, settle } from "./helpers.js";
 
@@ -259,4 +259,64 @@ test("lease planning caps each account deterministically", () => {
   assert.equal(plan.refused.size, 1);
   const refused = planLeases([c("a", "p", "z")], 0);
   assert.deepEqual([...refused.refused.keys()], [...plan.refused.keys()]);
+});
+
+test("sameRule compares every rule field and ignores key order", () => {
+  const token: PriceRule = { ...global, scope: "token", mint: MINT };
+  assert.ok(
+    sameRule(token, {
+      durationMs: 15000,
+      factor: 2,
+      mint: MINT,
+      mode: "rise",
+      scope: "token",
+    }),
+  );
+  assert.ok(!sameRule(token, { ...token, mint: OTHER }));
+  assert.ok(!sameRule(global, token));
+  assert.ok(!sameRule(global, { ...global, mode: "fall" }));
+});
+
+test("lease lookup is tagged and announce ignores key order", async () => {
+  const r = rust();
+  const f = fixture(r.upstream);
+  const leases = new PriceLeases(f.engine.upstream);
+  try {
+    assert.deepEqual(leases.lookup("x", 0), { _tag: "Unknown" });
+    const trigger = {
+      kind: "priceVariation",
+      mode: "rise",
+      factor: 2,
+      durationMs: 15000,
+    } as const;
+    const plan = planLeases(
+      [{ account: "a", program: "p", name: "n", trigger }],
+      0,
+    );
+    await perform(leases.sync(plan, 0));
+    const [id] = [...plan.refused.keys()];
+    assert.ok(id);
+    assert.deepEqual(leases.lookup(id, 0), {
+      _tag: "Unavailable",
+      reason: "price_subscription_limit",
+    });
+    assert.equal(r.state.released.length, 0);
+    assert.ok(
+      leases.announce(id, { state: "ready", a: 1, b: [1, { c: 2, d: 3 }] }),
+    );
+    assert.ok(
+      !leases.announce(id, { b: [1, { d: 3, c: 2 }], a: 1, state: "ready" }),
+    );
+    assert.ok(
+      leases.announce(id, { state: "ready", a: 2, b: [1, { c: 2, d: 3 }] }),
+    );
+    await perform(leases.sync({ desired: new Map(), refused: new Map() }, 1));
+    assert.equal(
+      r.state.released.length,
+      0,
+      "locally refused entries are never released",
+    );
+  } finally {
+    await f.close();
+  }
 });
