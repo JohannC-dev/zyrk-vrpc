@@ -7,8 +7,8 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use common::*;
-use funrun::model::JobStatus;
-use serde_json::json;
+use funrun::model::{Job, JobStatus, NewJob, derived_id, now_ms};
+use serde_json::{Value, json};
 
 #[tokio::test]
 async fn an_account_runs_eight_executions_at_once_and_accounts_share_fairly() {
@@ -149,7 +149,7 @@ async fn a_wait_follows_continuations_and_times_out_with_a_snapshot() {
 }
 
 #[tokio::test]
-async fn a_failed_parent_cancels_the_children_it_released() {
+async fn a_failed_parent_cancels_its_active_children() {
     let h = Harness::new();
     let code = program(json!({
         "main": [
@@ -406,4 +406,252 @@ async fn idle_sandboxes_are_stopped_and_restarted_on_demand() {
     let again = pool.get("alice").await.unwrap();
     assert_ne!(again.pid, sandbox.pid);
     pool.shutdown_all().await;
+}
+
+fn children_of(h: &Harness, parent: &str) -> Vec<Job> {
+    h.db.tx(|s| s.jobs(Some("alice"), None, 100))
+        .unwrap()
+        .into_iter()
+        .filter(|j| j.parent.as_deref() == Some(parent))
+        .collect()
+}
+
+#[tokio::test]
+async fn child_ids_are_stable_across_a_crash_retry_of_the_parent() {
+    let h = Harness::with(|o| o.account.retry_backoff_ms = 10);
+    let code = program(json!({
+        "main": [
+            op_as("JobStart", json!({"function": "cell", "args": 1}), "a"),
+            op_as("JobStart", json!({"function": "cell", "args": 2}), "b"),
+            {"crashIfAttempt": 1},
+            ret(json!([var("a"), var("b")])),
+        ],
+        "cell": [ret(json!({"$mul": [arg(""), 10]}))],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    let root = h.launch("alice", "p", "main", json!(null), "root");
+    let expected = [
+        derived_id(&root.id, "child:0"),
+        derived_id(&root.id, "child:1"),
+    ];
+    // First attempt: both children are queued at once, then the sandbox crashes.
+    h.engine.tick().await;
+    h.engine.drain().await;
+    let retried = h.job("alice", &root.id).unwrap();
+    assert_eq!(retried.status, JobStatus::Queued, "a retry is pending");
+    assert_eq!(retried.attempt, 1);
+    let mut children = children_of(&h, &root.id);
+    children.sort_by_key(|c| expected.iter().position(|id| *id == c.id));
+    assert_eq!(
+        children.iter().map(|c| c.id.clone()).collect::<Vec<_>>(),
+        expected,
+        "ids are parent id + rank, without the attempt"
+    );
+    assert!(
+        children.iter().all(|c| c.status == JobStatus::Queued),
+        "a pending retry does not cancel the children"
+    );
+    // Second attempt: the same calls get the same children back.
+    let done = h.settle("alice", &root.id).await;
+    assert_eq!(done.status, JobStatus::Succeeded, "{:?}", done.error);
+    assert_eq!(done.attempt, 2);
+    assert_eq!(done.result, Some(json!(expected)));
+    assert_eq!(
+        h.db.tx(|s| s.jobs(Some("alice"), None, 100)).unwrap().len(),
+        3,
+        "no duplicate child"
+    );
+    for (id, value) in expected.iter().zip([10, 20]) {
+        let child = h.settle("alice", id).await;
+        assert_eq!(child.result, Some(json!(value)));
+        assert_eq!(child.attempt, 1);
+    }
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_finished_child_is_not_rerun_after_the_parent_retries() {
+    let h = Harness::with(|o| o.account.retry_backoff_ms = 10);
+    let code = program(json!({
+        "main": [
+            op_as("JobStart", json!({"function": "cell", "args": 7}), "a"),
+            op_as("JobWait", json!({"ids": [var("a")]}), "r"),
+            {"crashIfAttempt": 1},
+            ret(json!({"id": var("a"), "status": var("r.0.status"), "result": var("r.0.result")})),
+        ],
+        "cell": [ret(json!({"$mul": [arg(""), 10]}))],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    let root = h.launch("alice", "p", "main", json!(null), "root");
+    let done = h.settle_live("alice", &root.id).await;
+    assert_eq!(done.status, JobStatus::Succeeded, "{:?}", done.error);
+    assert_eq!(done.attempt, 2);
+    let child_id = derived_id(&root.id, "child:0");
+    assert_eq!(
+        done.result,
+        Some(json!({"id": child_id, "status": "succeeded", "result": 70}))
+    );
+    let children = children_of(&h, &root.id);
+    assert_eq!(children.len(), 1);
+    assert_eq!(children[0].status, JobStatus::Succeeded);
+    assert_eq!(
+        children[0].attempt, 1,
+        "the finished child did not run again"
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn children_are_cancelled_when_the_parent_fails_for_good() {
+    let h = Harness::with(|o| o.account.retry_backoff_ms = 10);
+    let code = program(json!({
+        "main": [
+            op_as("JobStart", json!({"function": "slow", "args": null}), "a"),
+            op("JobWait", json!({"ids": [var("a")], "timeout_ms": 100})),
+            {"if": {"$lt": [{"$exec": "attempt"}, 2]}, "then": [{"crash": true}]},
+            {"throw": "nope"},
+        ],
+        "slow": [{"spin": true}],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    let root = h.launch("alice", "p", "main", json!(null), "root");
+    let failed = h.settle_live("alice", &root.id).await;
+    assert_eq!(failed.status, JobStatus::Failed);
+    assert_eq!(
+        failed.attempt, 2,
+        "the crash was retried, the throw was not"
+    );
+    let children = children_of(&h, &root.id);
+    assert_eq!(children.len(), 1, "the retry found the same child");
+    assert_eq!(children[0].status, JobStatus::Cancelled);
+    // A child still running is stopped at the next round.
+    h.engine.tick().await;
+    h.engine.drain().await;
+    assert!(h.engine.running().is_empty());
+    assert_eq!(
+        h.job("alice", &children[0].id).unwrap().status,
+        JobStatus::Cancelled
+    );
+    h.close().await;
+}
+
+/// Queues a subscription delivery job directly (what `Events` does).
+fn batch(h: &Harness, version: &str, subscription: &str, n: i64) -> Job {
+    let job = Job::queued(
+        NewJob {
+            account: "alice".into(),
+            program: "p".into(),
+            version: version.into(),
+            function: "batch".into(),
+            args: json!({"n": n}),
+            subscription: Some(subscription.into()),
+            ..Default::default()
+        },
+        now_ms(),
+    );
+    h.db.tx(|s| s.put_job(&job)).unwrap();
+    job
+}
+
+/// `(executionId, kind)` of the stream events of `ids`, without `queued`.
+fn timeline(h: &Harness, ids: &[&str]) -> Vec<(String, String)> {
+    let stream = h.db.tx(|s| s.stream("alice", Some(0), 1000)).unwrap();
+    stream["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| ids.contains(&e["executionId"].as_str().unwrap()))
+        .filter(|e| e["kind"] != "queued")
+        .map(|e| {
+            (
+                e["executionId"].as_str().unwrap().to_string(),
+                e["kind"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn subscription_batches_wait_for_each_other_while_other_jobs_stay_parallel() {
+    let h = Harness::new();
+    let code = program(json!({
+        "batch": [{"sleep": 300}, ret(arg("n"))],
+        "manual": [{"sleep": 300}, ret(json!(null))],
+    }));
+    let deployed = h.deploy_ok("alice", "p", &code).await;
+    let version = deployed["version"].as_str().unwrap();
+    let s0 = batch(&h, version, "s", 0);
+    let s1 = batch(&h, version, "s", 1);
+    let t0 = batch(&h, version, "t", 0);
+    let m0 = h.launch("alice", "p", "manual", json!(0), "m0");
+    let m1 = h.launch("alice", "p", "manual", json!(1), "m1");
+    h.engine.tick().await;
+    let running: BTreeSet<String> = h.engine.running().into_iter().collect();
+    assert_eq!(
+        running,
+        BTreeSet::from([s0.id.clone(), t0.id.clone(), m0.id.clone(), m1.id.clone()]),
+        "one batch per subscription; other subscriptions and launches run in parallel"
+    );
+    let done = h.settle_live("alice", &s1.id).await;
+    assert_eq!(done.status, JobStatus::Succeeded);
+    assert_eq!(
+        timeline(&h, &[&s0.id, &s1.id]),
+        [
+            (s0.id.clone(), "running".to_string()),
+            (s0.id.clone(), "succeeded".to_string()),
+            (s1.id.clone(), "running".to_string()),
+            (s1.id.clone(), "succeeded".to_string()),
+        ]
+    );
+    for id in [&t0.id, &m0.id, &m1.id] {
+        h.settle_live("alice", id).await;
+    }
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_subscription_batch_keeps_its_place_through_retries_and_continuations() {
+    let h = Harness::with(|o| o.account.retry_backoff_ms = 100);
+    let code = program(json!({
+        "batch": [
+            {"if": {"$eq": [arg("n"), 0]}, "then": [{"crashIfAttempt": 1}]},
+            {"if": {"$eq": [arg("n"), 1]}, "then": [
+                op_as("Continue", json!({"args": {"n": 10}}), "c"),
+                ret(var("c")),
+            ]},
+            {"sleep": 50},
+            ret(arg("n")),
+        ],
+    }));
+    let deployed = h.deploy_ok("alice", "p", &code).await;
+    let version = deployed["version"].as_str().unwrap();
+    let j0 = batch(&h, version, "s", 0);
+    let j1 = batch(&h, version, "s", 1);
+    let j2 = batch(&h, version, "s", 2);
+    let c1 = derived_id(&j1.id, "continue");
+    let done = h.settle_live("alice", &j2.id).await;
+    assert_eq!(done.status, JobStatus::Succeeded);
+    let ended: Vec<Value> = [&j0.id, &c1]
+        .iter()
+        .map(|id| h.job("alice", id).unwrap().result.unwrap())
+        .collect();
+    assert_eq!(ended, [json!(0), json!(10)]);
+    let at = |id: &String, kind: &str| (id.clone(), kind.to_string());
+    assert_eq!(
+        timeline(&h, &[&j0.id, &j1.id, &c1, &j2.id]),
+        [
+            at(&j0.id, "running"),
+            // Crashed: the retry waits its backoff, and the next batch waits for it.
+            at(&j0.id, "running"),
+            at(&j0.id, "succeeded"),
+            at(&j1.id, "running"),
+            at(&j1.id, "continued"),
+            // The continuation is created after j2 but runs before it.
+            at(&c1, "running"),
+            at(&c1, "succeeded"),
+            at(&j2.id, "running"),
+            at(&j2.id, "succeeded"),
+        ]
+    );
+    h.close().await;
 }

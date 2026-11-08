@@ -80,6 +80,8 @@ impl FakeUpstream {
             "cumulativeQuoteRawAfter": (seq * 10).to_string(),
             "signalEligible": true,
             "sinceCreationComplete": true,
+            "id": format!("hash{seq}"),
+            "order": {"slot": seq, "ord": format!("490000:{seq}:0"), "basis": "provider_hour_line_operation"},
         })
     }
 

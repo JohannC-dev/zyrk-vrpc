@@ -34,7 +34,7 @@ async fn deployment_reads_composition_and_persistent_state_work_across_calls() {
 }
 
 #[tokio::test]
-async fn children_and_state_commit_only_when_the_parent_succeeds() {
+async fn state_commits_only_when_the_parent_succeeds_and_a_failed_parent_cancels_its_children() {
     let h = Harness::new();
     let code = program(json!({
         "broken": [
@@ -61,10 +61,12 @@ async fn children_and_state_commit_only_when_the_parent_succeeds() {
     assert_eq!(broken.error.as_ref().unwrap().code, "user_error");
     let state = h.db.tx(|s| s.state_all("alice", "analysis")).unwrap();
     assert!(state.is_empty());
-    assert_eq!(
-        h.db.tx(|s| s.jobs(Some("alice"), None, 100)).unwrap().len(),
-        1
-    );
+    // Children are queued at once; a parent that fails for good cancels them.
+    let jobs = h.db.tx(|s| s.jobs(Some("alice"), None, 100)).unwrap();
+    assert_eq!(jobs.len(), 2);
+    let child = jobs.iter().find(|j| j.id != broken.id).unwrap();
+    assert_eq!(child.parent.as_deref(), Some(broken.id.as_str()));
+    assert_eq!(child.status, JobStatus::Cancelled);
 
     let parent = h.launch("alice", "analysis", "main", json!(null), "parent");
     let parent = h.settle("alice", &parent.id).await;
@@ -217,7 +219,7 @@ async fn subscriptions_catch_up_with_a_bounded_gap_and_deliver_through_user_code
 }
 
 #[tokio::test]
-async fn cancellation_rolls_back_state_and_staged_children() {
+async fn cancellation_rolls_back_state_and_cancels_children() {
     let h = Harness::new();
     let code = program(json!({
         "main": [
@@ -241,10 +243,9 @@ async fn cancellation_rolls_back_state_and_staged_children() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(
-        h.db.tx(|s| s.jobs(Some("alice"), None, 100)).unwrap().len(),
-        1
-    );
+    let jobs = h.db.tx(|s| s.jobs(Some("alice"), None, 100)).unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs.iter().all(|j| j.status == JobStatus::Cancelled));
     h.close().await;
 }
 

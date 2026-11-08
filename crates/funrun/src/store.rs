@@ -19,6 +19,19 @@ const DAY_MS: i64 = 86_400_000;
 const STREAM_RETENTION_MS: i64 = 15 * 60_000;
 const STREAM_TAIL: i64 = 1000;
 
+/// SQL condition on a queued job `j`: it is a subscription batch that must
+/// wait its turn. Batches of one (account, program, subscription) run one at
+/// a time, in the order their workflows were created (the rowid of a
+/// workflow's first job): a retry or a continuation stays in its batch's
+/// place, and the next batch waits for the whole chain.
+const SUBSCRIPTION_WAITS: &str = "j.subscription IS NOT NULL AND EXISTS (
+    SELECT 1 FROM jobs k WHERE k.account=j.account AND k.program=j.program
+      AND k.subscription=j.subscription AND k.status IN ('queued','running')
+      AND k.workflow<>j.workflow
+      AND (k.status='running'
+        OR (SELECT MIN(rowid) FROM jobs w WHERE w.workflow=k.workflow)
+         < (SELECT MIN(rowid) FROM jobs w WHERE w.workflow=j.workflow)))";
+
 /// Cumulative usage of one workflow (a root execution, its children and continuations).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct WorkflowUsage {
@@ -103,6 +116,7 @@ impl Store {
             CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(account, program, created);
             CREATE INDEX IF NOT EXISTS jobs_workflow ON jobs(workflow);
             CREATE INDEX IF NOT EXISTS jobs_parent ON jobs(parent);
+            CREATE INDEX IF NOT EXISTS jobs_subscription ON jobs(account, program, subscription, status);
             CREATE TABLE IF NOT EXISTS workflows(id TEXT PRIMARY KEY, account TEXT NOT NULL,
               attempts INTEGER NOT NULL DEFAULT 0, cpu REAL NOT NULL DEFAULT 0, reads INTEGER NOT NULL DEFAULT 0,
               outputs INTEGER NOT NULL DEFAULT 0);
@@ -467,10 +481,14 @@ impl Store {
         )
     }
 
-    /// Queued jobs whose start time has come, oldest first.
+    /// Queued jobs whose start time has come, oldest first, without the
+    /// subscription batches that must wait for an earlier one.
     pub fn due_jobs(&self, now: i64) -> Result<Vec<Job>> {
         self.jobs_where(
-            "WHERE status='queued' AND available_at<=? ORDER BY created, rowid",
+            &format!(
+                "j WHERE j.status='queued' AND j.available_at<=? AND NOT ({SUBSCRIPTION_WAITS})
+                 ORDER BY j.created, j.rowid"
+            ),
             params![now],
         )
     }
@@ -508,6 +526,18 @@ impl Store {
         if job.status != JobStatus::Queued || job.available_at.unwrap_or(0) > now {
             return Ok(None);
         }
+        let waits = self
+            .conn
+            .query_row(
+                &format!("SELECT 1 FROM jobs j WHERE j.id=? AND {SUBSCRIPTION_WAITS}"),
+                params![id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if waits {
+            return Ok(None);
+        }
         let mut running = job;
         running.status = JobStatus::Running;
         running.started_at = Some(now);
@@ -517,7 +547,8 @@ impl Store {
     }
 
     /// Cancels a queued or running job, following continuations to the live
-    /// one. `None` when it already ended.
+    /// one, and its unfinished children (recursively). `None` when it already
+    /// ended.
     pub fn cancel_job(&self, account: &str, id: &str, now: i64) -> Result<Option<Job>> {
         let mut job = self.job(account, id)?;
         while let Some(j) = &job {
@@ -539,7 +570,17 @@ impl Store {
         cancelled.logs = Vec::new();
         cancelled.ended_at = Some(now);
         self.put_job(&cancelled)?;
+        self.cancel_children(account, &cancelled.id, now)?;
         Ok(Some(cancelled))
+    }
+
+    /// Cancels the unfinished children of a job that ended for good, and
+    /// theirs. Depth is bounded by `AccountLimits::max_depth`.
+    pub fn cancel_children(&self, account: &str, parent: &str, now: i64) -> Result<()> {
+        for child in self.active_children(account, parent)? {
+            self.cancel_job(account, &child.id, now)?;
+        }
+        Ok(())
     }
 
     /// Writes a job; a status or attempt change emits a stream event, and an

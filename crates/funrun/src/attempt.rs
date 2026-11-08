@@ -3,10 +3,14 @@
 //! records the outcome.
 //!
 //! Effects are staged and commit atomically when the attempt succeeds: state
-//! writes (as a per-key delta), subscriptions, the continuation and the
-//! children that were not waited for. A failed or cancelled attempt leaves
-//! nothing behind, except children already released to the queue by
-//! `ctx.jobs.wait` (SDK 0.2), which are cancelled with it.
+//! writes (as a per-key delta), subscriptions and the continuation. A failed
+//! or cancelled attempt leaves none of them behind.
+//!
+//! Children are the exception: `ctx.jobs.start` queues the child at once,
+//! under a deterministic id (parent id + rank of the call in the attempt), so
+//! a retry of the parent finds the children of its previous attempts instead
+//! of starting them again. They are cancelled only when the parent ends for
+//! good (`policy::fail_job`, `Store::cancel_job`).
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,9 +53,7 @@ struct Attempt {
     /// Committed size of the program state and of each staged key, read once.
     committed_total: Option<u64>,
     committed_keys: BTreeMap<String, u64>,
-    children: Vec<Job>,
-    /// Children already in the queue (released by `ctx.jobs.wait`).
-    released: Vec<String>,
+    /// `ctx.jobs.start` calls of this attempt (the rank of the next child).
     started_children: u32,
     continuation: Option<Job>,
     subs: BTreeMap<String, Option<StoredSubscription>>,
@@ -109,8 +111,6 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         state: BTreeMap::new(),
         committed_total: None,
         committed_keys: BTreeMap::new(),
-        children: Vec::new(),
-        released: Vec::new(),
         started_children: 0,
         continuation: None,
         subs: BTreeMap::new(),
@@ -172,7 +172,6 @@ fn record_start_failure(engine: &Engine, job: &Job, started_ms: i64, reason: Fau
             usage.clone(),
             job.usage.output_bytes,
             reason.0.clone(),
-            &[],
         )
     });
     if let Err(error) = result {
@@ -184,8 +183,7 @@ fn record_start_failure(engine: &Engine, job: &Job, started_ms: i64, reason: Fau
     engine.job_changed();
 }
 
-/// Transaction body: records the failure unless the job is no longer running,
-/// and cancels the children this attempt released.
+/// Transaction body: records the failure unless the job is no longer running.
 fn fail_running(
     s: &crate::store::Store,
     engine: &Engine,
@@ -193,16 +191,8 @@ fn fail_running(
     usage: Usage,
     output_before: u64,
     failure: Failure,
-    released: &[String],
 ) -> Result<()> {
     let now = now_ms();
-    for id in released {
-        if s.job(&job.account, id)?
-            .is_some_and(|c| c.status.is_active())
-        {
-            s.cancel_job(&job.account, id, now)?;
-        }
-    }
     if s.job(&job.account, &job.id)?.map(|j| j.status) != Some(JobStatus::Running) {
         return Ok(());
     }
@@ -528,6 +518,10 @@ impl Attempt {
         Ok(Value::String(id))
     }
 
+    /// `ctx.jobs.start`: queues the child now, under the id
+    /// `derived_id(parent, "child:{n}")` where `n` is the rank of the call in
+    /// this attempt. A retry of the parent reaching the same rank gets the
+    /// existing child back (whatever its state) and inserts nothing.
     fn start_child(
         &mut self,
         function: String,
@@ -541,37 +535,46 @@ impl Attempt {
         if !is_name(&function) || on_complete.as_deref().is_some_and(|c| !is_name(c)) {
             return Err(fault(Kind::Program, "unknown_function").into());
         }
-        self.engine.db.tx(|s| {
-            policy::check_function(
-                s,
-                &self.job.account,
-                &self.job.program,
-                &self.job.version,
-                &function,
-                on_complete.as_deref(),
-            )
-        })?;
         if json_bytes(&args) > self.engine.options.exec.input_bytes {
             return Err(fault(Kind::Limit, "input_too_large").into());
         }
-        // Ids include the attempt: a retry never collides with a child the
-        // previous attempt released to the queue.
-        let id = derived_id(
-            &self.job.id,
-            &format!("child:{}:{}", self.job.attempt, self.started_children),
-        );
+        let id = derived_id(&self.job.id, &format!("child:{}", self.started_children));
         self.started_children += 1;
-        self.children.push(self.job.derived(
-            NewJob {
-                id: Some(id.clone()),
-                function,
-                args,
-                on_complete,
-                depth: self.job.depth + 1,
-                ..Default::default()
-            },
-            now_ms(),
-        ));
+        let options = self.engine.options.clone();
+        let job = &self.job;
+        let inserted = self.engine.db.tx(|s| {
+            // Never queue work for a parent that was cancelled meanwhile.
+            if s.job(&job.account, &job.id)?.map(|j| j.status) != Some(JobStatus::Running) {
+                return Err(fault(Kind::Permission, "cancelled").into());
+            }
+            if s.job(&job.account, &id)?.is_some() {
+                return Ok(false);
+            }
+            policy::check_function(
+                s,
+                &job.account,
+                &job.program,
+                &job.version,
+                &function,
+                on_complete.as_deref(),
+            )?;
+            policy::check_queue(s, &options, &job.account, 1)?;
+            s.put_job(&job.derived(
+                NewJob {
+                    id: Some(id.clone()),
+                    function,
+                    args,
+                    on_complete,
+                    depth: job.depth + 1,
+                    ..Default::default()
+                },
+                now_ms(),
+            ))?;
+            Ok(true)
+        })?;
+        if inserted {
+            self.engine.job_changed();
+        }
         Ok(Value::String(id))
     }
 
@@ -603,8 +606,7 @@ impl Attempt {
         Ok(Value::Null)
     }
 
-    /// `ctx.jobs.wait`: releases staged children to the queue, then answers
-    /// once every listed job is final (following continuations) or at the
+    /// `ctx.jobs.wait`: answers once every listed job is final (following continuations) or at the
     /// timeout, from a separate task so other ops keep flowing.
     #[allow(clippy::too_many_arguments)]
     fn start_wait(
@@ -622,25 +624,6 @@ impl Attempt {
         }
         if let Some(bad) = ids.iter().find(|id| !is_execution_id(id)) {
             return Err(invalid("ids", format!("invalid execution id {bad}")));
-        }
-        if !self.children.is_empty() {
-            let options = self.engine.options.clone();
-            let children = std::mem::take(&mut self.children);
-            let released = self.engine.db.tx(|s| {
-                policy::check_queue(s, &options, &self.job.account, children.len() as u64)?;
-                for child in &children {
-                    s.put_job(child)?;
-                }
-                Ok(children.iter().map(|c| c.id.clone()).collect::<Vec<_>>())
-            });
-            match released {
-                Ok(ids) => self.released.extend(ids),
-                Err(error) => {
-                    self.children = children;
-                    return Err(error);
-                }
-            }
-            self.engine.job_changed();
         }
         let Some(slot) = Engine::enter_wait(&self.engine, &self.job.account) else {
             return Err(fault_msg(
@@ -756,15 +739,7 @@ impl Attempt {
         let job = self.job.clone();
         self.settle(s)?;
         if s.job(&job.account, &job.id)?.map(|j| j.status) != Some(JobStatus::Running) {
-            // Cancelled meanwhile: the children it released go with it.
-            let now = now_ms();
-            for id in &self.released {
-                if s.job(&job.account, id)?
-                    .is_some_and(|c| c.status.is_active())
-                {
-                    s.cancel_job(&job.account, id, now)?;
-                }
-            }
+            // Cancelled meanwhile (its children went with it).
             return Ok(());
         }
         let Some(current) = s.program(&job.account, &job.program)? else {
@@ -791,7 +766,7 @@ impl Attempt {
         if resulting.len() > options.account.max_subscriptions as usize {
             return Err(fault(Kind::Limit, "subscription_limit").into());
         }
-        let extra = self.children.len() as u64 + u64::from(self.continuation.is_some());
+        let extra = u64::from(self.continuation.is_some());
         policy::check_queue(s, &options, &job.account, extra)?;
         s.state_apply(&job.account, &job.program, &self.state)?;
         if s.state_bytes(&job.account, &job.program)? > options.account.state_bytes_per_program {
@@ -820,9 +795,6 @@ impl Attempt {
                 Some(sub) => s.put_subscription(&job.account, &job.program, sub)?,
                 None => s.remove_subscription(&job.account, &job.program, name)?,
             }
-        }
-        for child in &self.children {
-            s.put_job(child)?;
         }
         if let Some(next) = &self.continuation {
             s.put_job(next)?;
@@ -853,7 +825,6 @@ impl Attempt {
         let engine = self.engine.clone();
         let job = self.job.clone();
         let usage = self.usage.clone();
-        let released = std::mem::take(&mut self.released);
         let result = engine.db.tx(|s| {
             self.settle(s)?;
             fail_running(
@@ -863,7 +834,6 @@ impl Attempt {
                 usage.clone(),
                 job.usage.output_bytes,
                 reason.0.clone(),
-                &released,
             )
         });
         if let Err(error) = result {

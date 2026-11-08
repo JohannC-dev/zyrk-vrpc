@@ -31,9 +31,10 @@ pub fn check_function(
     Ok(())
 }
 
-/// Retries infrastructure failures with exponential backoff; otherwise
-/// records the failure, pauses its subscription on a deterministic error and
-/// queues its completion.
+/// Retries infrastructure failures with exponential backoff (the job keeps
+/// its id, its children and its place in its subscription's queue);
+/// otherwise records the failure, cancels its unfinished children, pauses
+/// its subscription on a deterministic error and queues its completion.
 pub fn fail_job(
     store: &Store,
     options: &Options,
@@ -57,6 +58,7 @@ pub fn fail_job(
     failed.ended_at = Some(now);
     failed.expires_at = Some(now + options.account.result_ttl_ms as i64);
     store.put_job(&failed)?;
+    store.cancel_children(&job.account, &job.id, now)?;
     if let Some(name) = &job.subscription
         && error.kind != Kind::Infrastructure
         && let Some(mut sub) = store

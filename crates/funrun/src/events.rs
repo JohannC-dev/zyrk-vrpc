@@ -61,7 +61,7 @@ impl Source<'_> {
                         .map(|event| {
                             let events = match trigger_kind(trigger) {
                                 Some(kind) if matches(trigger, &event) => {
-                                    vec![json!({"kind": kind, "operation": event.raw})]
+                                    vec![json!({"kind": kind, "operation": event.operation()})]
                                 }
                                 _ => vec![],
                             };
@@ -649,6 +649,9 @@ mod tests {
             json!({"kind": "gap", "reason": "replay_limit", "after": 0, "resumeAfter": 3})
         );
         assert_eq!(events[1]["operation"]["publishSeq"], 4);
+        // The trade id of history columns, not token-api's hash.
+        assert_eq!(events[1]["operation"]["id"], "490000:4:0");
+        assert_eq!(events[1]["operation"]["order"]["ord"], "490000:4:0");
         assert_eq!(f.subs("analysis")[0].cursor, 5);
         f.events.tick(now_ms()).await;
         assert_eq!(

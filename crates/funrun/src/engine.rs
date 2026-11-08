@@ -118,15 +118,13 @@ impl Engine {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Fails (and so retries) attempts interrupted by a restart, in one transaction.
+    /// Fails (and so retries) attempts interrupted by a restart, in one
+    /// transaction. Their children stay: a retry finds them again.
     fn recover(&self) -> Result<()> {
         let now = now_ms();
         self.db.tx(|s| {
             for job in s.active_jobs()? {
                 if job.status == JobStatus::Running {
-                    for child in s.active_children(&job.account, &job.id)? {
-                        s.cancel_job(&child.account, &child.id, now)?;
-                    }
                     policy::fail_job(
                         s,
                         &self.options,
@@ -661,6 +659,13 @@ impl Engine {
                 Ok(true) => {}
             }
             if matches!(self.db.tx(|s| s.program(&account, &program)), Ok(None)) {
+                self.abort(&id, fault(Kind::Permission, "cancelled"));
+            }
+            // Cancelled in the database (e.g. the child of a parent that
+            // ended for good): stop the attempt instead of letting it run on.
+            if let Ok(Some(job)) = self.db.tx(|s| s.job(&account, &id))
+                && job.status != JobStatus::Running
+            {
                 self.abort(&id, fault(Kind::Permission, "cancelled"));
             }
         }

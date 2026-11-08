@@ -27,6 +27,15 @@ fn digits(value: Option<&Value>) -> Option<&str> {
         .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// `"{hour}:{line}:{op}"`: three runs of digits.
+fn is_trade_id(text: &str) -> bool {
+    let parts: Vec<&str> = text.split(':').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 20 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl MarketEvent {
     /// Checks the fields funrun relies on (`MarketEvent` schema of v1).
     pub fn decode(raw: Value) -> Result<MarketEvent, String> {
@@ -64,7 +73,28 @@ impl MarketEvent {
             .get("sinceCreationComplete")
             .and_then(Value::as_bool)
             .ok_or("sinceCreationComplete")?;
+        object
+            .get("order")
+            .and_then(|o| o.get("ord"))
+            .and_then(Value::as_str)
+            .filter(|ord| is_trade_id(ord))
+            .ok_or("order.ord")?;
         Ok(MarketEvent { publish_seq, raw })
+    }
+
+    /// Provider order `"{hour}:{line}:{op}"` (`order.ord` of token-api's
+    /// `query::operation`, `hour` being the journal file hour): the trade id
+    /// of history columns.
+    pub fn trade_id(&self) -> &str {
+        self.raw["order"]["ord"].as_str().unwrap_or_default()
+    }
+
+    /// The operation as guest code receives it: token-api's fields, with
+    /// `id` replaced by the trade id (token-api's own `id` is a hash of it).
+    pub fn operation(&self) -> Value {
+        let mut operation = self.raw.clone();
+        operation["id"] = Value::String(self.trade_id().to_string());
+        operation
     }
     pub fn mint(&self) -> &str {
         self.raw["mint"].as_str().unwrap_or_default()
@@ -511,13 +541,28 @@ mod tests {
             "publishSeq": 3, "mint": "m", "trader": null,
             "quote": {"mint": "q", "raw": "10", "decimals": 9},
             "cumulativeQuoteRawAfter": "30", "signalEligible": true,
-            "sinceCreationComplete": true, "extra": [1]
+            "sinceCreationComplete": true, "extra": [1],
+            "id": "5d41402abc4b2a76b9719d911017c592",
+            "order": {"slot": 9, "ord": "493000:12:1", "basis": "provider_hour_line_operation"}
         }))
         .unwrap();
         assert_eq!(event.publish_seq, 3);
         assert_eq!(event.raw["extra"], json!([1]));
         assert_eq!(event.cumulative_quote_raw_after(), Some(30));
+        assert_eq!(event.operation()["id"], "493000:12:1");
+        assert_eq!(event.operation()["order"]["slot"], 9);
         assert!(MarketEvent::decode(json!({"publishSeq": 1})).is_err());
+        for ord in [
+            json!(null),
+            json!("1:2"),
+            json!("1:2:x"),
+            json!("1::3"),
+            json!(7),
+        ] {
+            let mut raw = event.raw.clone();
+            raw["order"]["ord"] = ord.clone();
+            assert!(MarketEvent::decode(raw).is_err(), "{ord}");
+        }
     }
 
     #[test]
