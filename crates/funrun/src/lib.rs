@@ -2,10 +2,17 @@
 //! database, schedules executions fairly between accounts, answers the host
 //! operations of account sandboxes, polls subscriptions and serves the HTTP
 //! API the gateway proxies.
+pub mod attempt;
+pub mod engine;
 pub mod error;
+pub mod events;
 pub mod model;
 pub mod policy;
+pub mod prices;
 pub mod round_robin;
+pub mod sandbox;
+pub mod server;
 pub mod store;
 pub mod subscriptions;
+pub mod testing;
 pub mod upstream;

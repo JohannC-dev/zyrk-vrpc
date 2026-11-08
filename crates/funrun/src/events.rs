@@ -1,0 +1,988 @@
+//! Subscription polling (`events.ts`): market publications (`trade`,
+//! `volume`), price signals (`priceVariation`) and `interval` triggers become
+//! queued delivery jobs. The cursor and the work it implies commit in one
+//! transaction; one delivery per subscription is pending at a time.
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::error::{Error, log_event};
+use crate::model::{
+    Job, NewJob, Options, Program, Recovery, StoredSubscription, Trigger, random_id,
+};
+use crate::policy::check_queue;
+use crate::prices::{
+    DrainError, LeaseCandidate, PlannedLease, Polled, PriceDrain, PriceLeases, PriceSource,
+    Progress, plan_leases, price_rule, subscription_key,
+};
+use crate::store::Db;
+use crate::upstream::{MarketEvent, Upstream};
+
+pub type Deploying = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+
+pub struct Events {
+    db: Arc<Db>,
+    options: Arc<Options>,
+    upstream: Arc<dyn Upstream>,
+    deploying: Deploying,
+    wake: Arc<tokio::sync::Notify>,
+    /// Held for a whole round: an overlapping round is skipped, not queued.
+    round: tokio::sync::Mutex<PriceLeases>,
+}
+
+/// One page of a sequenced source, already classified for the subscription.
+struct Page {
+    head_seq: i64,
+    oldest_seq: i64,
+    items: Vec<(i64, Vec<Value>)>,
+    rules: Vec<Value>,
+}
+
+enum Source<'a> {
+    Market {
+        upstream: &'a dyn Upstream,
+        trigger: &'a Trigger,
+    },
+    Price(&'a PriceSource),
+}
+
+impl Source<'_> {
+    async fn page(&self, after: i64, limit: u32) -> Result<Page, DrainError> {
+        match self {
+            Source::Market { upstream, trigger } => {
+                let page = upstream.events(after, limit).await?;
+                Ok(Page {
+                    head_seq: page.head_seq,
+                    oldest_seq: page.oldest_seq,
+                    items: page
+                        .items
+                        .into_iter()
+                        .map(|event| {
+                            let events = match trigger_kind(trigger) {
+                                Some(kind) if matches(trigger, &event) => {
+                                    vec![json!({"kind": kind, "operation": event.raw})]
+                                }
+                                _ => vec![],
+                            };
+                            (event.publish_seq, events)
+                        })
+                        .collect(),
+                    rules: vec![],
+                })
+            }
+            Source::Price(source) => {
+                let page = source.page(after, limit).await?;
+                Ok(Page {
+                    head_seq: page.head_seq,
+                    oldest_seq: page.oldest_seq,
+                    items: page
+                        .items
+                        .iter()
+                        .map(|item| (item.publish_seq(), source.classify(item)))
+                        .collect(),
+                    rules: page.rules,
+                })
+            }
+        }
+    }
+}
+
+/// Reports a gap after the cursor and moves the cursor to `to`.
+fn gap_to(events: &mut Vec<Value>, cursor: &mut i64, reason: &str, to: i64, field: &str) {
+    let mut gap = json!({"kind": "gap", "reason": reason, "after": *cursor});
+    gap[field] = json!(to);
+    events.push(gap);
+    *cursor = to;
+}
+
+fn trigger_kind(trigger: &Trigger) -> Option<&'static str> {
+    match trigger {
+        Trigger::Trade { .. } => Some("trade"),
+        Trigger::Volume { .. } => Some("volume"),
+        _ => None,
+    }
+}
+
+fn matches(trigger: &Trigger, event: &MarketEvent) -> bool {
+    match trigger {
+        Trigger::Trade { mint, wallet } => {
+            mint.as_deref().is_none_or(|m| m == event.mint())
+                && wallet.as_deref().is_none_or(|w| Some(w) == event.trader())
+        }
+        Trigger::Volume {
+            threshold_raw,
+            mint,
+            quote,
+        } => {
+            if mint.as_deref().is_some_and(|m| m != event.mint())
+                || quote.as_deref().is_some_and(|q| q != event.quote_mint())
+                || !event.signal_eligible()
+                || !event.since_creation_complete()
+            {
+                return false;
+            }
+            let Some(total) = event.cumulative_quote_raw_after() else {
+                return false;
+            };
+            let Ok(threshold) = threshold_raw.parse::<u128>() else {
+                return false;
+            };
+            let amount = event.quote_raw();
+            // total - amount < threshold, without going negative.
+            total < threshold.saturating_add(amount) && threshold <= total
+        }
+        _ => false,
+    }
+}
+
+struct Active {
+    program: Program,
+    sub: StoredSubscription,
+    deploying: bool,
+}
+
+impl Events {
+    pub fn new(
+        db: Arc<Db>,
+        options: Arc<Options>,
+        upstream: Arc<dyn Upstream>,
+        deploying: Deploying,
+        wake: Arc<tokio::sync::Notify>,
+    ) -> Events {
+        let rows = db.tx(|s| s.price_leases()).unwrap_or_else(|error| {
+            log_event("price_lease_error", &[("message", &error.to_string())]);
+            Vec::new()
+        });
+        Events {
+            round: tokio::sync::Mutex::new(PriceLeases::load(upstream.clone(), rows)),
+            db,
+            options,
+            upstream,
+            deploying,
+            wake,
+        }
+    }
+
+    /// One polling round over every active subscription; an overlapping round is skipped.
+    pub async fn tick(&self, now: i64) {
+        let Ok(mut leases) = self.round.try_lock() else {
+            return;
+        };
+        if let Err(error) = self.round_body(&mut leases, now).await {
+            log_event("scheduler_error", &[("message", &error.to_string())]);
+        }
+    }
+
+    fn save_leases(&self, leases: &PriceLeases) {
+        let rows = leases.snapshot();
+        if let Err(error) = self.db.tx(|s| s.save_price_leases(&rows)) {
+            log_event("price_lease_error", &[("message", &error.to_string())]);
+        }
+    }
+
+    async fn round_body(&self, leases: &mut PriceLeases, now: i64) -> Result<(), Error> {
+        let mut active = Vec::new();
+        // Errors propagate: a failed permission lookup aborts the round.
+        let mut permitted: HashMap<String, bool> = HashMap::new();
+        for program in self.db.tx(|s| s.programs(None))? {
+            if program.paused {
+                continue;
+            }
+            let allowed = match permitted.get(&program.account) {
+                Some(allowed) => *allowed,
+                None => {
+                    let allowed = self
+                        .upstream
+                        .allowed(&program.account)
+                        .await
+                        .map_err(Error::Fault)?;
+                    permitted.insert(program.account.clone(), allowed);
+                    allowed
+                }
+            };
+            if !allowed {
+                continue;
+            }
+            let deploying = (self.deploying)(&program.account, &program.name);
+            let subs = self
+                .db
+                .tx(|s| s.subscriptions(&program.account, &program.name))?;
+            for sub in subs {
+                if !sub.paused {
+                    active.push(Active {
+                        program: program.clone(),
+                        sub,
+                        deploying,
+                    });
+                }
+            }
+        }
+        // Price leases stay renewed while a delivery is pending or a deployment runs.
+        let candidates: Vec<LeaseCandidate> = active
+            .iter()
+            .filter_map(|a| {
+                price_rule(&a.sub.spec.trigger).map(|rule| LeaseCandidate {
+                    account: a.program.account.clone(),
+                    program: a.program.name.clone(),
+                    name: a.sub.name.clone(),
+                    rule,
+                })
+            })
+            .collect();
+        let plan = plan_leases(&candidates, self.options.account.max_price_subscriptions);
+        leases.sync(&plan, now).await;
+        self.save_leases(leases);
+        for Active {
+            program,
+            sub,
+            deploying,
+        } in &active
+        {
+            // Backpressure keeps one pending delivery per subscription.
+            if *deploying {
+                continue;
+            }
+            let backlogged = self.db.tx(|s| {
+                s.has_active_subscription_job(&program.account, &program.name, &sub.name)
+            })?;
+            if backlogged {
+                continue;
+            }
+            // One failing source must not stall the others.
+            let lease = plan.leases.get(&subscription_key(
+                &program.account,
+                &program.name,
+                &sub.name,
+            ));
+            if let Err(message) = self.poll(leases, program, sub, lease, now).await {
+                log_event(
+                    "subscription_poll_error",
+                    &[
+                        ("account", &program.account),
+                        ("program", &program.name),
+                        ("subscription", &sub.name),
+                        ("message", &message),
+                    ],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn poll(
+        &self,
+        leases: &mut PriceLeases,
+        program: &Program,
+        sub: &StoredSubscription,
+        lease: Option<&PlannedLease>,
+        now: i64,
+    ) -> Result<(), String> {
+        let polled = match &sub.spec.trigger {
+            Trigger::Interval { every_ms } => self.interval(sub, *every_ms as i64, now),
+            trigger @ (Trigger::Trade { .. } | Trigger::Volume { .. }) => {
+                let source = Source::Market {
+                    upstream: self.upstream.as_ref(),
+                    trigger,
+                };
+                let drained = self
+                    .drain(&source, sub, sub.cursor, now)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Some(Polled {
+                    progress: Progress {
+                        cursor: drained.cursor,
+                        next_at: now,
+                        instance: sub.instance.clone(),
+                    },
+                    events: drained.events,
+                    ack: None,
+                })
+            }
+            Trigger::PriceVariation { .. } => {
+                let lease = lease.ok_or_else(|| {
+                    format!("price subscription {} has no planned lease", sub.name)
+                })?;
+                let progress = Progress {
+                    cursor: sub.cursor,
+                    next_at: sub.next_at,
+                    instance: sub.instance.clone(),
+                };
+                leases
+                    .deliver(lease, &progress, now, |cursor, source| async move {
+                        self.drain(&Source::Price(&source), sub, cursor, now).await
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?
+            }
+        };
+        let Some(polled) = polled else {
+            return Ok(());
+        };
+        let queued = !polled.events.is_empty();
+        let advanced = self
+            .commit(program, sub, &polled)
+            .map_err(|e| e.to_string())?;
+        if advanced {
+            if let Some(ack) = &polled.ack {
+                ack.apply(leases);
+                self.save_leases(leases);
+            }
+            if queued {
+                self.wake.notify_one();
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists the cursor and the resulting work in one transaction.
+    fn commit(
+        &self,
+        program: &Program,
+        sub: &StoredSubscription,
+        polled: &Polled,
+    ) -> Result<bool, Error> {
+        self.db.tx(|s| {
+            // A deployment may have started while the caller was polling.
+            if (self.deploying)(&program.account, &program.name) {
+                return Ok(false);
+            }
+            let Some(current) = s.program(&program.account, &program.name)? else {
+                return Ok(false);
+            };
+            if current.paused || current.version != program.version {
+                return Ok(false);
+            }
+            let p = &polled.progress;
+            if !s.advance_subscription(
+                &program.account,
+                &program.name,
+                sub,
+                p.cursor,
+                p.next_at,
+                p.instance.as_deref(),
+            )? {
+                return Ok(false);
+            }
+            if polled.events.is_empty() {
+                return Ok(true);
+            }
+            check_queue(s, &self.options, &program.account, 1)?;
+            s.put_job(&Job::queued(
+                NewJob {
+                    id: Some(random_id()),
+                    account: program.account.clone(),
+                    program: program.name.clone(),
+                    version: program.version.clone(),
+                    function: sub.spec.function.clone(),
+                    args: json!({"kind": "events", "subscription": sub.name, "events": polled.events}),
+                    subscription: Some(sub.name.clone()),
+                    ..Default::default()
+                },
+                crate::model::now_ms(),
+            ))?;
+            Ok(true)
+        })
+    }
+
+    /// Bounded catch-up shared by every sequenced source.
+    async fn drain(
+        &self,
+        source: &Source<'_>,
+        sub: &StoredSubscription,
+        start: i64,
+        now: i64,
+    ) -> Result<PriceDrain, DrainError> {
+        let mut cursor = start;
+        let mut events = Vec::new();
+        let head = source.page(cursor, 1).await?;
+        if head.head_seq < cursor {
+            gap_to(
+                &mut events,
+                &mut cursor,
+                "source_reset",
+                head.head_seq,
+                "head",
+            );
+        }
+        let maximum = i64::from(
+            sub.spec
+                .max_replay_events
+                .min(self.options.max_replay_events),
+        );
+        if head.head_seq - cursor > maximum {
+            gap_to(
+                &mut events,
+                &mut cursor,
+                "replay_limit",
+                head.head_seq - maximum,
+                "resumeAfter",
+            );
+        }
+        if head.oldest_seq > cursor + 1 {
+            gap_to(
+                &mut events,
+                &mut cursor,
+                "retention",
+                head.oldest_seq - 1,
+                "resumeAfter",
+            );
+        }
+        // nextAt records the last successful poll, including across restarts.
+        if sub.spec.recovery == Recovery::Latest
+            && sub.next_at < now - self.options.recovery_stale_ms
+            && cursor < head.head_seq
+        {
+            gap_to(
+                &mut events,
+                &mut cursor,
+                "recovery_disabled",
+                head.head_seq,
+                "resumeAfter",
+            );
+        }
+        let limit = (maximum as u32).min(self.options.delivery_batch);
+        let last = source.page(cursor, limit).await?;
+        for (seq, classified) in last.items {
+            if seq <= cursor {
+                return Err(DrainError::NonMonotonic);
+            }
+            if seq > cursor + 1 {
+                gap_to(
+                    &mut events,
+                    &mut cursor,
+                    "missing_events",
+                    seq - 1,
+                    "resumeAfter",
+                );
+            }
+            cursor = seq;
+            events.extend(classified);
+        }
+        Ok(PriceDrain {
+            cursor,
+            events,
+            rules: last.rules,
+        })
+    }
+
+    fn interval(&self, sub: &StoredSubscription, every: i64, now: i64) -> Option<Polled> {
+        if sub.next_at > now {
+            return None;
+        }
+        let due = (now - sub.next_at) / every + 1;
+        let max = i64::from(
+            sub.spec
+                .max_replay_events
+                .min(self.options.max_replay_events),
+        );
+        let latest = sub.spec.recovery == Recovery::Latest;
+        let count = if latest { 1 } else { due.min(max) };
+        let mut events = Vec::new();
+        if due > count {
+            events.push(json!({
+                "kind": "gap",
+                "reason": if latest { "recovery_disabled" } else { "replay_limit" },
+                "missed": due - count,
+            }));
+        }
+        let first = sub.next_at + (due - count) * every;
+        for i in 0..count {
+            events.push(json!({"kind": "interval", "scheduledAt": first + i * every}));
+        }
+        Some(Polled {
+            progress: Progress {
+                cursor: sub.cursor,
+                next_at: sub.next_at + due * every,
+                instance: sub.instance.clone(),
+            },
+            events,
+            ack: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{JobStatus, Manifest, PriceMode, now_ms};
+    use crate::subscriptions::reconcile;
+    use crate::testing::FakeUpstream;
+    use crate::upstream::{PriceRule, RuleScope};
+
+    const MINT: &str = "So11111111111111111111111111111111111111112";
+    const OTHER: &str = "11111111111111111111111111111111";
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        db: Arc<Db>,
+        fake: Arc<FakeUpstream>,
+        events: Arc<Events>,
+    }
+
+    fn fixture_with(options: Options) -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&dir.path().join("f.sqlite")).unwrap());
+        let fake = FakeUpstream::new();
+        let events = Arc::new(Events::new(
+            db.clone(),
+            Arc::new(options),
+            fake.clone(),
+            Arc::new(|_: &str, _: &str| false),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        Fixture {
+            _dir: dir,
+            db,
+            fake,
+            events,
+        }
+    }
+
+    fn fixture() -> Fixture {
+        fixture_with(Options::default())
+    }
+
+    impl Fixture {
+        /// Deploys a program version declaring `subscriptions`, like the engine does.
+        fn deploy(&self, program: &str, version: &str, subscriptions: Value, now: i64) {
+            let manifest = Manifest::decode(
+                &json!({"functions": ["main"], "subscriptions": subscriptions}),
+                64,
+            )
+            .unwrap();
+            let head = self
+                .fake
+                .state()
+                .market
+                .last()
+                .and_then(|e| e["publishSeq"].as_i64())
+                .unwrap_or(0);
+            self.db
+                .tx(|s| {
+                    let previous = s.program("alice", program)?;
+                    s.put_version("alice", program, version, "code", &manifest)?;
+                    reconcile(s, "alice", program, &manifest, previous.as_ref(), head, now)?;
+                    s.put_program(&Program {
+                        account: "alice".into(),
+                        name: program.into(),
+                        version: version.into(),
+                        state_version: 0,
+                        paused: false,
+                        state_rev: 0,
+                    })
+                })
+                .unwrap();
+        }
+
+        fn active(&self) -> Vec<Job> {
+            self.db.tx(|s| s.active_jobs()).unwrap()
+        }
+
+        fn subs(&self, program: &str) -> Vec<StoredSubscription> {
+            self.db.tx(|s| s.subscriptions("alice", program)).unwrap()
+        }
+
+        /// Marks a delivery succeeded (what running it would do) and returns its events.
+        fn settle(&self, job: &Job) -> Vec<Value> {
+            let mut done = job.clone();
+            done.status = JobStatus::Succeeded;
+            done.result = Some(Value::Null);
+            done.ended_at = Some(now_ms());
+            done.expires_at = Some(now_ms() + 1000);
+            self.db.tx(|s| s.put_job(&done)).unwrap();
+            job.args["events"].as_array().cloned().unwrap_or_default()
+        }
+
+        async fn deliver(&self) -> Vec<Value> {
+            self.events.tick(now_ms()).await;
+            let jobs = self.active();
+            let job = jobs.first().expect("expected a delivery");
+            self.settle(job)
+        }
+    }
+
+    fn global() -> PriceRule {
+        PriceRule {
+            scope: RuleScope::Global,
+            mint: None,
+            mode: PriceMode::Rise,
+            factor: 2,
+            duration_ms: 15000,
+        }
+    }
+
+    fn price_sub(trigger: Value) -> Value {
+        let mut t = json!({"kind": "priceVariation"});
+        for (k, v) in trigger.as_object().unwrap() {
+            t[k] = v.clone();
+        }
+        json!({"function": "main", "trigger": t, "recovery": "replay"})
+    }
+
+    #[test]
+    fn tick_is_send() {
+        fn assert_send<T: Send>(_: T) {}
+        let f = fixture();
+        assert_send(f.events.tick(0));
+    }
+
+    #[tokio::test]
+    async fn subscriptions_catch_up_with_a_bounded_gap_and_persist_cursor_with_work() {
+        let f = fixture();
+        f.deploy(
+            "analysis",
+            "v1",
+            json!({"trades": {"function": "main", "trigger": {"kind": "trade"}, "recovery": "replay", "maxReplayEvents": 2}}),
+            now_ms(),
+        );
+        f.fake.state().market = (1..=5).map(FakeUpstream::market_event).collect();
+        f.events.tick(now_ms()).await;
+        let jobs = f.active();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].subscription.as_deref(), Some("trades"));
+        assert_eq!(jobs[0].args["kind"], "events");
+        let events = f.settle(&jobs[0]);
+        assert_eq!(events.len(), 3);
+        assert_eq!(
+            events[0],
+            json!({"kind": "gap", "reason": "replay_limit", "after": 0, "resumeAfter": 3})
+        );
+        assert_eq!(events[1]["operation"]["publishSeq"], 4);
+        assert_eq!(f.subs("analysis")[0].cursor, 5);
+        f.events.tick(now_ms()).await;
+        assert_eq!(
+            f.db.tx(|s| s.jobs(Some("alice"), None, 100)).unwrap().len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn one_pending_delivery_per_subscription() {
+        let f = fixture();
+        f.deploy(
+            "analysis",
+            "v1",
+            json!({"trades": {"function": "main", "trigger": {"kind": "trade"}, "recovery": "replay"}}),
+            now_ms(),
+        );
+        f.fake.state().market = vec![FakeUpstream::market_event(1)];
+        f.events.tick(now_ms()).await;
+        f.fake.state().market.push(FakeUpstream::market_event(2));
+        f.events.tick(now_ms()).await;
+        assert_eq!(f.active().len(), 1, "backlogged subscription is skipped");
+        f.settle(&f.active()[0]);
+        assert_eq!(f.deliver().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn volume_triggers_fire_once_when_the_threshold_is_crossed() {
+        let f = fixture();
+        f.deploy(
+            "analysis",
+            "v1",
+            json!({"big": {"function": "main", "trigger": {"kind": "volume", "thresholdRaw": "25"}, "recovery": "replay"}}),
+            now_ms(),
+        );
+        let mut market: Vec<Value> = (1..=5).map(FakeUpstream::market_event).collect();
+        market[3]["signalEligible"] = json!(false);
+        f.fake.state().market = market;
+        let events = f.deliver().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["kind"], "volume");
+        assert_eq!(events[0]["operation"]["publishSeq"], 3);
+        assert_eq!(
+            f.subs("analysis")[0].cursor,
+            5,
+            "filtered publications advance the cursor"
+        );
+    }
+
+    #[tokio::test]
+    async fn market_gaps_report_retention_and_missing_events() {
+        let f = fixture();
+        f.deploy(
+            "analysis",
+            "v1",
+            json!({"trades": {"function": "main", "trigger": {"kind": "trade"}, "recovery": "replay"}}),
+            now_ms(),
+        );
+        f.fake.state().market = vec![FakeUpstream::market_event(3), FakeUpstream::market_event(5)];
+        let events = f.deliver().await;
+        assert_eq!(
+            events[0],
+            json!({"kind": "gap", "reason": "retention", "after": 0, "resumeAfter": 2})
+        );
+        assert_eq!(events[1]["operation"]["publishSeq"], 3);
+        assert_eq!(
+            events[2],
+            json!({"kind": "gap", "reason": "missing_events", "after": 3, "resumeAfter": 4})
+        );
+        assert_eq!(events[3]["operation"]["publishSeq"], 5);
+    }
+
+    #[tokio::test]
+    async fn interval_triggers_catch_up_or_skip_to_latest() {
+        let f = fixture();
+        let t0 = now_ms() - 4_500;
+        f.deploy(
+            "replay",
+            "v1",
+            json!({"tick": {"function": "main", "trigger": {"kind": "interval", "everyMs": 1000}, "recovery": "replay", "maxReplayEvents": 3}}),
+            t0,
+        );
+        f.deploy(
+            "latest",
+            "v1",
+            json!({"tick": {"function": "main", "trigger": {"kind": "interval", "everyMs": 1000}, "recovery": "latest"}}),
+            t0,
+        );
+        let now = t0 + 4_500;
+        f.events.tick(now).await;
+        let jobs = f.active();
+        assert_eq!(jobs.len(), 2);
+        let by = |p: &str| {
+            let job = jobs.iter().find(|j| j.program == p).unwrap();
+            f.settle(job)
+        };
+        assert_eq!(
+            by("replay"),
+            vec![
+                json!({"kind": "gap", "reason": "replay_limit", "missed": 2}),
+                json!({"kind": "interval", "scheduledAt": t0 + 2000}),
+                json!({"kind": "interval", "scheduledAt": t0 + 3000}),
+                json!({"kind": "interval", "scheduledAt": t0 + 4000}),
+            ]
+        );
+        assert_eq!(
+            by("latest"),
+            vec![
+                json!({"kind": "gap", "reason": "recovery_disabled", "missed": 4}),
+                json!({"kind": "interval", "scheduledAt": t0 + 4000}),
+            ]
+        );
+        assert_eq!(f.subs("replay")[0].next_at, t0 + 5000);
+        f.events.tick(now + 100).await;
+        assert!(f.active().is_empty(), "not due yet");
+    }
+
+    #[tokio::test]
+    async fn paused_programs_and_disabled_accounts_get_no_deliveries() {
+        let f = fixture();
+        f.deploy(
+            "analysis",
+            "v1",
+            json!({"trades": {"function": "main", "trigger": {"kind": "trade"}, "recovery": "replay"}}),
+            now_ms(),
+        );
+        f.fake.state().market = vec![FakeUpstream::market_event(1)];
+        f.db.tx(|s| s.set_paused("alice", "analysis", true))
+            .unwrap();
+        f.events.tick(now_ms()).await;
+        assert!(f.active().is_empty());
+        f.db.tx(|s| s.set_paused("alice", "analysis", false))
+            .unwrap();
+        f.fake.state().disabled.insert("alice".into());
+        f.events.tick(now_ms()).await;
+        assert!(f.active().is_empty());
+        f.fake.state().disabled.clear();
+        assert_eq!(f.deliver().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_poll_cannot_undo_subscription_remove() {
+        in_flight_poll_cannot_undo("remove").await;
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_poll_cannot_undo_subscription_replace() {
+        in_flight_poll_cannot_undo("replace").await;
+    }
+
+    async fn in_flight_poll_cannot_undo(change: &str) {
+        let f = fixture();
+        f.deploy(
+            "analysis",
+            "v1",
+            json!({"feed": {"function": "main", "trigger": {"kind": "trade"}, "recovery": "replay", "maxReplayEvents": 1000}}),
+            now_ms(),
+        );
+        f.fake.state().market = vec![FakeUpstream::market_event(1)];
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release, released) = tokio::sync::watch::channel(false);
+        let hook_entered = entered.clone();
+        f.fake.set_events_hook(Some(Arc::new(move || {
+            let entered = hook_entered.clone();
+            let mut released = released.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                let _ = released.wait_for(|r| *r).await;
+            })
+        })));
+        let events = f.events.clone();
+        let tick = tokio::spawn(async move { events.tick(now_ms()).await });
+        entered.notified().await;
+        // A committed execution changes the subscription meanwhile.
+        f.db.tx(|s| {
+            if change == "remove" {
+                s.remove_subscription("alice", "analysis", "feed")
+            } else {
+                let mut sub = s.subscriptions("alice", "analysis")?.remove(0);
+                sub.spec.trigger = Trigger::Interval { every_ms: 1000 };
+                sub.spec.recovery = Recovery::Latest;
+                sub.spec.max_replay_events = 1;
+                s.put_subscription("alice", "analysis", &sub)
+            }
+        })
+        .unwrap();
+        let before = f.subs("analysis");
+        release.send(true).unwrap();
+        tick.await.unwrap();
+        assert_eq!(f.subs("analysis"), before);
+        assert!(f.active().is_empty());
+    }
+
+    #[tokio::test]
+    async fn price_subscriptions_lease_their_rule_and_deliver_only_matching_live_signals() {
+        let f = fixture();
+        f.fake.signal(&global(), json!({})); // Anterior signals are never replayed.
+        f.deploy(
+            "prices",
+            "v1",
+            json!({"rise": price_sub(json!({"mode": "rise", "factor": 2, "durationMs": 15000}))}),
+            now_ms(),
+        );
+        assert_eq!(
+            f.deliver().await,
+            vec![
+                json!({"kind": "priceStatus", "status": {"state": "ready", "coverageSinceMs": 0}})
+            ]
+        );
+        assert_eq!(f.fake.state().renewals[0][0].1, global());
+        let sub = f.subs("prices").remove(0);
+        assert_eq!(sub.instance.as_deref(), Some("a"));
+        assert_eq!(sub.cursor, 1);
+
+        f.fake.signal(&global(), json!({"observedAtMs": 1}));
+        f.fake.signal(&global(), json!({"invalidated": true}));
+        f.fake.signal(
+            &PriceRule {
+                factor: 3,
+                ..global()
+            },
+            json!({}),
+        );
+        f.fake.coverage_gap(OTHER, 9, "source_gap");
+        assert_eq!(
+            f.deliver().await,
+            vec![
+                json!({"kind": "priceVariation", "signal": {
+                    "publishSeq": 2, "ruleId": "1", "rule": global(),
+                    "series": {"mint": MINT}, "observedAtMs": 1,
+                }}),
+                json!({"kind": "gap", "reason": "price_coverage", "after": 4, "mint": OTHER,
+                       "coverageSinceMs": 9, "cause": "source_gap"}),
+            ]
+        );
+        assert_eq!(f.subs("prices")[0].cursor, 5);
+
+        // A Rust restart changes the instance: the cursor restarts with an explicit gap.
+        {
+            let mut state = f.fake.state();
+            state.price_instance = "b".into();
+            state.price_items.clear();
+        }
+        f.events.tick(now_ms()).await;
+        assert!(f.active().is_empty());
+        let reset = f.deliver().await;
+        assert_eq!(
+            reset[0],
+            json!({"kind": "gap", "reason": "source_reset", "after": 5,
+                   "fromInstance": "a", "toInstance": "b", "resumeAfter": 0})
+        );
+        assert_eq!(f.subs("prices")[0].instance.as_deref(), Some("b"));
+
+        // Removing the subscription releases its lease.
+        f.deploy("prices", "v2", json!({}), now_ms());
+        f.events.tick(now_ms()).await;
+        assert!(f.fake.state().leases.is_empty());
+        assert_eq!(f.fake.state().released.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn token_rules_ignore_other_mints_and_rejected_leases_are_reported_once() {
+        let mut options = Options::default();
+        options.account.max_price_subscriptions = 1;
+        let f = fixture_with(options);
+        f.deploy(
+            "prices",
+            "v1",
+            json!({
+                "a": price_sub(json!({"mint": MINT, "mode": "both", "factor": 11, "durationMs": 60000})),
+                "b": price_sub(json!({"mode": "fall", "factor": 2, "durationMs": 15000})),
+            }),
+            now_ms(),
+        );
+        f.events.tick(now_ms()).await;
+        let jobs = f.active();
+        assert_eq!(jobs.len(), 2);
+        let b = jobs
+            .iter()
+            .find(|j| j.subscription.as_deref() == Some("b"))
+            .unwrap();
+        assert_eq!(
+            b.args["events"],
+            json!([{"kind": "priceStatus", "status": {"state": "unavailable", "reason": "price_subscription_limit"}}])
+        );
+        for job in &jobs {
+            f.settle(job);
+        }
+        let token = {
+            let state = f.fake.state();
+            assert_eq!(state.renewals[0].len(), 1);
+            state.renewals[0][0].1.clone()
+        };
+        assert_eq!(
+            serde_json::to_value(&token).unwrap(),
+            json!({"scope": "token", "mint": MINT, "mode": "both", "factor": 11, "durationMs": 60000})
+        );
+        f.fake.coverage_gap(OTHER, 1, "x");
+        f.events.tick(now_ms()).await;
+        assert!(
+            f.active().is_empty(),
+            "other mint and repeated status are silent"
+        );
+        f.fake.signal(&token, json!({}));
+        assert_eq!(f.deliver().await[0]["kind"], "priceVariation");
+    }
+
+    #[tokio::test]
+    async fn events_reload_persisted_leases() {
+        let f = fixture();
+        f.deploy(
+            "prices",
+            "v1",
+            json!({"rise": price_sub(json!({"mode": "rise", "factor": 2, "durationMs": 15000}))}),
+            now_ms(),
+        );
+        f.deliver().await;
+        let saved = f.db.tx(|s| s.price_leases()).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].1["state"]["kind"], "bound");
+        // A new orchestrator on the same database: no lease_recovery gap, no repeated status.
+        let restarted = Events::new(
+            f.db.clone(),
+            Arc::new(Options::default()),
+            f.fake.clone(),
+            Arc::new(|_: &str, _: &str| false),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        f.fake.signal(&global(), json!({}));
+        restarted.tick(now_ms()).await;
+        let jobs = f.active();
+        assert_eq!(jobs.len(), 1);
+        let events = f.settle(&jobs[0]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["kind"], "priceVariation");
+    }
+}

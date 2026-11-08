@@ -1,0 +1,744 @@
+//! Scheduling and lifecycle (`engine.ts`): deployments, launches,
+//! cancellation, acknowledgement and the fair scheduling round. Database
+//! mutations are synchronous transactions; everything that waits (sandbox
+//! processes, upstream calls) is async.
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use funrun_proto::ipc::{ExecutionMeta, Outcome, RunRequest};
+use funrun_proto::limits::ExecLimits;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::{Notify, watch};
+
+use crate::attempt;
+use crate::error::{Error, Fault, Kind, Result, fault, fault_msg, invalid, log_event};
+use crate::model::{
+    Job, JobStatus, Manifest, NewJob, Options, Program, is_name, json_bytes, now_ms, random_id,
+    sha256_hex,
+};
+use crate::policy;
+use crate::round_robin::RoundRobin;
+use crate::sandbox::{ExecEvent, Pool, failure_fault};
+use crate::store::Db;
+use crate::subscriptions;
+use crate::upstream::Upstream;
+
+/// Reserved function name: the sandbox answers it with the bundle's manifest.
+pub const MANIFEST_FUNCTION: &str = "__manifest__";
+
+/// An explicit launch (`POST /v1/programs/{name}/invoke` without `requestId`).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Launch {
+    pub function: String,
+    pub args: Value,
+    #[serde(default)]
+    pub on_complete: Option<String>,
+}
+
+/// A running attempt, as the engine sees it.
+pub(crate) struct Active {
+    pub job: Job,
+    pub abort: watch::Sender<Option<Fault>>,
+    pub done: watch::Receiver<bool>,
+}
+
+#[derive(Default)]
+struct EngineState {
+    active: HashMap<String, Active>,
+    deploying: HashSet<(String, String)>,
+    /// Executions blocked in `ctx.jobs.wait`, per account.
+    waiting: HashMap<String, u32>,
+    stopping: bool,
+    turns: RoundRobin,
+}
+
+pub struct Engine {
+    pub db: Arc<Db>,
+    pub options: Arc<Options>,
+    pub upstream: Arc<dyn Upstream>,
+    pub pool: Arc<Pool>,
+    /// Wakes the scheduler loop (new work, finished attempt).
+    pub wake: Arc<Notify>,
+    /// Bumped whenever a job changes status (`ctx.jobs.wait` listens to it).
+    changed: watch::Sender<u64>,
+    state: Mutex<EngineState>,
+}
+
+struct DeployGuard<'a> {
+    engine: &'a Engine,
+    key: (String, String),
+}
+
+impl Drop for DeployGuard<'_> {
+    fn drop(&mut self) {
+        self.engine.lock().deploying.remove(&self.key);
+    }
+}
+
+impl Engine {
+    /// Builds an engine and recovers attempts a previous process left running.
+    pub fn new(
+        db: Arc<Db>,
+        options: Options,
+        upstream: Arc<dyn Upstream>,
+        pool: Arc<Pool>,
+    ) -> Result<Arc<Engine>> {
+        let engine = Arc::new(Engine {
+            db,
+            options: Arc::new(options),
+            upstream,
+            pool,
+            wake: Arc::new(Notify::new()),
+            changed: watch::channel(0).0,
+            state: Mutex::new(EngineState::default()),
+        });
+        engine.recover()?;
+        Ok(engine)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, EngineState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Fails (and so retries) attempts interrupted by a restart, in one transaction.
+    fn recover(&self) -> Result<()> {
+        let now = now_ms();
+        self.db.tx(|s| {
+            for job in s.active_jobs()? {
+                if job.status == JobStatus::Running {
+                    for child in s.active_children(&job.account, &job.id)? {
+                        s.cancel_job(&child.account, &child.id, now)?;
+                    }
+                    policy::fail_job(
+                        s,
+                        &self.options,
+                        &job,
+                        crate::error::Failure::new(
+                            Kind::Infrastructure,
+                            "service_restarted",
+                            "Execution process was interrupted",
+                        ),
+                        now,
+                    )?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn job_changed(&self) {
+        self.changed.send_modify(|n| *n = n.wrapping_add(1));
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn subscribe_changes(&self) -> watch::Receiver<u64> {
+        self.changed.subscribe()
+    }
+
+    /// Whether a deployment of the program is running: it then accepts no
+    /// launches, pauses or event deliveries.
+    pub fn is_deploying(&self, account: &str, program: &str) -> bool {
+        self.lock()
+            .deploying
+            .contains(&(account.to_string(), program.to_string()))
+    }
+
+    /// Ids of the attempts running now.
+    pub fn running(&self) -> Vec<String> {
+        self.lock().active.keys().cloned().collect()
+    }
+
+    pub async fn authorize(&self, account: &str) -> Result<()> {
+        if !self.upstream.allowed(account).await? {
+            return Err(fault(Kind::Permission, "functions_disabled").into());
+        }
+        Ok(())
+    }
+
+    // ---- waits (ctx.jobs.wait) -----------------------------------------
+
+    /// Reserves a wait slot: at most `parallel - 1` executions of an account
+    /// may block in `ctx.jobs.wait`, so the jobs they wait for can always run.
+    pub(crate) fn enter_wait(&self, account: &str) -> bool {
+        let limit = self.options.account.parallel_executions.saturating_sub(1);
+        let mut state = self.lock();
+        let count = state.waiting.entry(account.to_string()).or_default();
+        if *count >= limit {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    pub(crate) fn leave_wait(&self, account: &str) {
+        let mut state = self.lock();
+        if let Some(count) = state.waiting.get_mut(account) {
+            *count = count.saturating_sub(1);
+        }
+    }
+
+    // ---- deployments ----------------------------------------------------
+
+    pub async fn deploy(
+        &self,
+        account: &str,
+        program: &str,
+        code: &str,
+        force: bool,
+    ) -> Result<Value> {
+        if !is_name(program) {
+            return Err(invalid(
+                "program name",
+                "expected ^[A-Za-z][A-Za-z0-9_-]{0,63}$",
+            ));
+        }
+        if code.len() as u64 > self.options.account.bundle_bytes {
+            return Err(fault(Kind::Limit, "bundle_too_large").into());
+        }
+        self.authorize(account).await?;
+        let key = (account.to_string(), program.to_string());
+        {
+            let mut state = self.lock();
+            if state.stopping {
+                return Err(fault(Kind::Infrastructure, "service_stopping").into());
+            }
+            if !state.deploying.insert(key.clone()) {
+                return Err(fault(Kind::Program, "deployment_in_progress").into());
+            }
+        }
+        let _guard = DeployGuard { engine: self, key };
+        self.activate(account, program, code, force).await
+    }
+
+    async fn activate(
+        &self,
+        account: &str,
+        program: &str,
+        code: &str,
+        force: bool,
+    ) -> Result<Value> {
+        let version = sha256_hex(code.as_bytes());
+        let checked = self
+            .pure_run(
+                account,
+                program,
+                &version,
+                code,
+                MANIFEST_FUNCTION,
+                Value::Null,
+                "top_level_side_effect",
+                "Use the context inside a function, not at module initialization",
+            )
+            .await?;
+        let manifest = Manifest::decode(&checked, self.options.account.max_subscriptions)?;
+        let previous = self.db.tx(|s| s.program(account, program))?;
+        let incompatible = previous
+            .as_ref()
+            .is_some_and(|p| p.state_version != manifest.state_version);
+        if incompatible && manifest.migration.is_none() {
+            return Err(fault(Kind::Program, "migration_required").into());
+        }
+        let old_jobs = self.db.tx(|s| s.program_active_jobs(account, program))?;
+        if incompatible && !old_jobs.is_empty() && !force {
+            return Err(fault_msg(
+                Kind::Program,
+                "migration_requires_idle_program",
+                "Wait for existing executions or force this deployment",
+            )
+            .into());
+        }
+        // Validate the migration against a snapshot before cancelling old jobs.
+        let mut migrated = None;
+        let mut snapshot = None;
+        if let (true, Some(previous), Some(migration)) =
+            (incompatible, &previous, &manifest.migration)
+        {
+            let state = self.db.tx(|s| s.state_all(account, program))?;
+            let result = self
+                .pure_run(
+                    account,
+                    program,
+                    &version,
+                    code,
+                    migration,
+                    json!({"from": previous.state_version, "to": manifest.state_version, "state": state}),
+                    "migration_must_be_pure",
+                    "A migration has no SDK access",
+                )
+                .await?;
+            migrated = Some(self.check_migrated(result)?);
+            snapshot = Some((previous.state_rev, state));
+        }
+        self.authorize(account).await?;
+        let head = self.upstream.events(0, 1).await?.head_seq;
+        let now = now_ms();
+        let options = self.options.clone();
+        self.db.tx(|s| {
+            let current = s.program(account, program)?;
+            // A migration is rejected if the state changed while it was checked.
+            if let Some((rev, state)) = &snapshot {
+                let unchanged = match &current {
+                    Some(c) => c.state_rev == *rev || &s.state_all(account, program)? == state,
+                    None => false,
+                };
+                if !unchanged {
+                    return Err(fault(Kind::Program, "state_changed_during_migration").into());
+                }
+            }
+            if current.is_none()
+                && s.programs(Some(account))?.len() >= options.account.max_programs as usize
+            {
+                return Err(fault(Kind::Limit, "program_count_limit").into());
+            }
+            s.prune_versions(account, program)?;
+            if s.code_bytes(account)? + code.len() as u64 > options.account.stored_code_bytes {
+                return Err(fault(Kind::Limit, "stored_code_limit").into());
+            }
+            if force {
+                for job in s.program_active_jobs(account, program)? {
+                    s.cancel_job(account, &job.id, now)?;
+                }
+            }
+            s.put_version(account, program, &version, code, &manifest)?;
+            if current.is_none() {
+                s.state_clear(account, program)?;
+            }
+            s.put_program(&Program {
+                account: account.to_string(),
+                name: program.to_string(),
+                version: version.clone(),
+                state_version: manifest.state_version,
+                paused: false,
+                state_rev: 0,
+            })?;
+            if let Some(state) = &migrated {
+                s.state_replace(account, program, state)?;
+            }
+            subscriptions::reconcile(
+                s,
+                account,
+                program,
+                &manifest,
+                current.as_ref().or(previous.as_ref()),
+                head,
+                now,
+            )
+        })?;
+        self.job_changed();
+        if force {
+            let running: Vec<watch::Receiver<bool>> = {
+                let state = self.lock();
+                state
+                    .active
+                    .values()
+                    .filter(|a| a.job.account == account && a.job.program == program)
+                    .map(|a| {
+                        a.abort.send_if_modified(|r| {
+                            r.is_none() && {
+                                *r = Some(fault(Kind::Permission, "cancelled"));
+                                true
+                            }
+                        });
+                        a.done.clone()
+                    })
+                    .collect()
+            };
+            for mut done in running {
+                let _ = done.wait_for(|d| *d).await;
+            }
+        }
+        Ok(json!({"version": version, "manifest": manifest}))
+    }
+
+    fn check_migrated(&self, value: Value) -> Result<serde_json::Map<String, Value>> {
+        let Value::Object(state) = value else {
+            return Err(invalid("migrated state", "expected an object"));
+        };
+        let limits = &self.options.account;
+        let mut total = 0u64;
+        for (key, value) in &state {
+            if !is_name(key) {
+                return Err(invalid("migrated state", format!("invalid key {key}")));
+            }
+            let size = json_bytes(value);
+            if size > limits.state_value_bytes {
+                return Err(fault(Kind::Limit, "state_value_too_large").into());
+            }
+            total += size + key.len() as u64;
+        }
+        if total > limits.state_bytes_per_program {
+            return Err(fault(Kind::Limit, "state_too_large").into());
+        }
+        Ok(state)
+    }
+
+    /// Runs a deployment check (manifest, migration) in the account sandbox.
+    /// It has no SDK access: any host op fails it with `op_code`.
+    #[allow(clippy::too_many_arguments)]
+    async fn pure_run(
+        &self,
+        account: &str,
+        program: &str,
+        version: &str,
+        code: &str,
+        function: &str,
+        args: Value,
+        op_code: &str,
+        op_message: &str,
+    ) -> Result<Value> {
+        let sandbox = self.pool.get(account).await?;
+        sandbox.load(version, code).await?;
+        let state_room = self.options.account.state_bytes_per_program + 1024 * 1024;
+        let limits = ExecLimits {
+            wall_ms: self.options.validation_ms,
+            input_bytes: state_room,
+            output_bytes: state_room,
+            ..self.options.exec.clone()
+        };
+        let id = format!("deploy:{}", random_id());
+        let mut events = sandbox
+            .start(RunRequest {
+                execution: ExecutionMeta {
+                    id: id.clone(),
+                    workflow: id.clone(),
+                    program: program.to_string(),
+                    version: version.to_string(),
+                    attempt: 1,
+                },
+                code_hash: version.to_string(),
+                function: function.to_string(),
+                args,
+                limits: limits.clone(),
+            })
+            .await?;
+        let grace = Duration::from_millis(self.options.kill_grace_ms);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(limits.wall_ms) + grace;
+        let outcome = loop {
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Some(ExecEvent::Op { .. })) => {
+                    sandbox.cancel(&id).await;
+                    sandbox.finish(&id);
+                    return Err(fault_msg(Kind::Program, op_code, op_message).into());
+                }
+                Ok(Some(ExecEvent::Done { outcome, .. })) => break outcome,
+                Ok(Some(ExecEvent::Lost(reason))) => return Err(reason.into()),
+                Ok(None) => return Err(fault(Kind::Infrastructure, "sandbox_crashed").into()),
+                Err(_) => {
+                    sandbox.cancel(&id).await;
+                    if tokio::time::timeout(grace, events.recv()).await.is_err() {
+                        sandbox.kill(fault(Kind::Infrastructure, "sandbox_killed"));
+                    }
+                    sandbox.finish(&id);
+                    return Err(fault(Kind::Limit, "execution_timeout").into());
+                }
+            }
+        };
+        sandbox.finish(&id);
+        match outcome {
+            Outcome::Ok(value) => Ok(value),
+            Outcome::Continued { .. } => Err(fault(Kind::Program, "invalid_program").into()),
+            Outcome::Failed(failure) => Err(failure_fault(&failure).into()),
+        }
+    }
+
+    // ---- launches and lifecycle ----------------------------------------
+
+    pub fn launch(
+        &self,
+        account: &str,
+        program: &str,
+        request: Launch,
+        token: &str,
+    ) -> Result<Job> {
+        let launch_value = json!({"function": request.function, "args": request.args, "onComplete": request.on_complete});
+        if json_bytes(&launch_value) > self.options.exec.input_bytes {
+            return Err(fault(Kind::Limit, "input_too_large").into());
+        }
+        if !is_name(&request.function)
+            || request.on_complete.as_deref().is_some_and(|c| !is_name(c))
+        {
+            return Err(invalid("launch", "invalid function name"));
+        }
+        if self.is_deploying(account, program) {
+            return Err(fault(Kind::Program, "deployment_in_progress").into());
+        }
+        let now = now_ms();
+        let job = self.db.tx(|s| {
+            if let Some(previous) = s.request(account, program, token)? {
+                return match s.job(account, &previous)? {
+                    Some(job) => Ok(job),
+                    None => Err(fault(Kind::Program, "request_expired").into()),
+                };
+            }
+            let current = s
+                .program(account, program)?
+                .ok_or_else(|| fault(Kind::Program, "program_not_found"))?;
+            policy::check_function(
+                s,
+                account,
+                program,
+                &current.version,
+                &request.function,
+                request.on_complete.as_deref(),
+            )?;
+            policy::check_queue(s, &self.options, account, 1)?;
+            let job = Job::queued(
+                NewJob {
+                    account: account.to_string(),
+                    program: program.to_string(),
+                    version: current.version,
+                    function: request.function.clone(),
+                    args: request.args.clone(),
+                    on_complete: request.on_complete.clone(),
+                    ..Default::default()
+                },
+                now,
+            );
+            s.put_job(&job)?;
+            s.remember(account, program, token, &job.id, now)?;
+            Ok(job)
+        })?;
+        self.job_changed();
+        Ok(job)
+    }
+
+    pub fn cancel(&self, account: &str, id: &str) -> Result<()> {
+        let cancelled = self.db.tx(|s| s.cancel_job(account, id, now_ms()))?;
+        if let Some(job) = cancelled {
+            self.abort(&job.id, fault(Kind::Permission, "cancelled"));
+            self.job_changed();
+        }
+        Ok(())
+    }
+
+    /// Asks a running attempt to stop with `reason` (first reason wins).
+    pub(crate) fn abort(&self, id: &str, reason: Fault) {
+        let state = self.lock();
+        if let Some(active) = state.active.get(id) {
+            active.abort.send_if_modified(|r| {
+                r.is_none() && {
+                    *r = Some(reason);
+                    true
+                }
+            });
+        }
+    }
+
+    pub fn acknowledge(&self, account: &str, id: &str) -> Result<()> {
+        self.db.tx(|s| {
+            let mut id = id.to_string();
+            loop {
+                let job = s
+                    .job(account, &id)?
+                    .ok_or_else(|| fault(Kind::Program, "execution_not_found"))?;
+                match job.status {
+                    JobStatus::Continued => {
+                        id = job.next_execution_id.clone().unwrap_or_default();
+                    }
+                    JobStatus::Acknowledged | JobStatus::Expired => return Ok(()),
+                    JobStatus::Succeeded | JobStatus::Failed => {
+                        let mut acked = job;
+                        acked.status = JobStatus::Acknowledged;
+                        acked.args = Value::Null;
+                        acked.logs = Vec::new();
+                        return s.put_job(&acked);
+                    }
+                    _ => return Err(fault(Kind::Program, "execution_not_finished").into()),
+                }
+            }
+        })?;
+        self.job_changed();
+        Ok(())
+    }
+
+    pub fn set_paused(&self, account: &str, program: &str, paused: bool) -> Result<bool> {
+        if self.is_deploying(account, program) {
+            return Err(fault(Kind::Program, "deployment_in_progress").into());
+        }
+        self.db.tx(|s| s.set_paused(account, program, paused))
+    }
+
+    // ---- scheduling -----------------------------------------------------
+
+    /// One scheduling round: expiry, revocation, then fair round-robin starts.
+    pub async fn tick(self: &Arc<Self>) {
+        if self.lock().stopping {
+            return;
+        }
+        if let Err(error) = self.db.tx(|s| s.expire(now_ms())) {
+            log_event("expire_error", &[("message", &error.to_string())]);
+        }
+        let mut verdicts: HashMap<String, std::result::Result<bool, Fault>> = HashMap::new();
+        let active: Vec<(String, String, String)> = self
+            .lock()
+            .active
+            .values()
+            .map(|a| {
+                (
+                    a.job.id.clone(),
+                    a.job.account.clone(),
+                    a.job.program.clone(),
+                )
+            })
+            .collect();
+        for (id, account, program) in active {
+            let verdict = self.verdict(&mut verdicts, &account).await;
+            match verdict {
+                Err(reason) => self.abort(&id, reason),
+                Ok(false) => self.abort(&id, fault(Kind::Permission, "functions_disabled")),
+                Ok(true) => {}
+            }
+            if matches!(self.db.tx(|s| s.program(&account, &program)), Ok(None)) {
+                self.abort(&id, fault(Kind::Permission, "cancelled"));
+            }
+        }
+        let due = match self.db.tx(|s| s.due_jobs(now_ms())) {
+            Ok(due) => due,
+            Err(error) => {
+                log_event("scheduler_error", &[("message", &error.to_string())]);
+                return;
+            }
+        };
+        let mut queues: BTreeMap<String, Vec<Job>> = BTreeMap::new();
+        for job in due {
+            queues.entry(job.account.clone()).or_default().push(job);
+        }
+        let parallel = self.options.account.parallel_executions as usize;
+        loop {
+            let picked = {
+                let mut state = self.lock();
+                if state.stopping || state.active.len() >= self.options.max_running {
+                    break;
+                }
+                let mut running: HashMap<String, usize> = HashMap::new();
+                for a in state.active.values() {
+                    *running.entry(a.job.account.clone()).or_default() += 1;
+                }
+                let deploying = state.deploying.clone();
+                let pool = self.pool.clone();
+                state.turns.next(&mut queues, |job: &Job| {
+                    running.get(&job.account).copied().unwrap_or(0) < parallel
+                        && !deploying.contains(&(job.account.clone(), job.program.clone()))
+                        && pool.can_host(&job.account)
+                })
+            };
+            let Some((account, job)) = picked else { break };
+            // A failed lookup counts as "not allowed".
+            if !matches!(self.verdict(&mut verdicts, &account).await, Ok(true)) {
+                continue;
+            }
+            self.start_job(&job);
+        }
+        self.pool.reap_idle().await;
+    }
+
+    async fn verdict(
+        &self,
+        verdicts: &mut HashMap<String, std::result::Result<bool, Fault>>,
+        account: &str,
+    ) -> std::result::Result<bool, Fault> {
+        if let Some(verdict) = verdicts.get(account) {
+            return verdict.clone();
+        }
+        let verdict = self.upstream.allowed(account).await;
+        verdicts.insert(account.to_string(), verdict.clone());
+        verdict
+    }
+
+    /// Claims one queued job and spawns its attempt, which records its own outcome.
+    fn start_job(self: &Arc<Self>, job: &Job) {
+        let parallel = self.options.account.parallel_executions as usize;
+        let (abort_tx, abort_rx) = watch::channel(None);
+        let (done_tx, done_rx) = watch::channel(false);
+        let running = {
+            let mut state = self.lock();
+            // Re-checked: the permission lookup may have yielded.
+            let busy = state
+                .active
+                .values()
+                .filter(|a| a.job.account == job.account)
+                .count();
+            if state.stopping
+                || busy >= parallel
+                || state.active.len() >= self.options.max_running
+                || state
+                    .deploying
+                    .contains(&(job.account.clone(), job.program.clone()))
+            {
+                return;
+            }
+            let claimed = match self.db.tx(|s| s.claim_job(&job.account, &job.id, now_ms())) {
+                Ok(Some(claimed)) => claimed,
+                Ok(None) => return,
+                Err(error) => {
+                    log_event("claim_error", &[("message", &error.to_string())]);
+                    return;
+                }
+            };
+            state.active.insert(
+                claimed.id.clone(),
+                Active {
+                    job: claimed.clone(),
+                    abort: abort_tx,
+                    done: done_rx,
+                },
+            );
+            claimed
+        };
+        self.job_changed();
+        let engine = self.clone();
+        tokio::spawn(async move {
+            let id = running.id.clone();
+            attempt::run(engine.clone(), running, abort_rx).await;
+            engine.lock().active.remove(&id);
+            let _ = done_tx.send(true);
+            engine.job_changed();
+        });
+    }
+
+    /// Waits until every attempt running now has recorded its outcome.
+    pub async fn drain(&self) {
+        let running: Vec<watch::Receiver<bool>> = self
+            .lock()
+            .active
+            .values()
+            .map(|a| a.done.clone())
+            .collect();
+        for mut done in running {
+            let _ = done.wait_for(|d| *d).await;
+        }
+    }
+
+    /// Stops scheduling, aborts running attempts and waits for their records.
+    pub async fn stop(&self) {
+        let ids: Vec<String> = {
+            let mut state = self.lock();
+            state.stopping = true;
+            state.active.keys().cloned().collect()
+        };
+        for id in ids {
+            self.abort(&id, fault(Kind::Infrastructure, "service_stopping"));
+        }
+        self.drain().await;
+        self.pool.shutdown_all().await;
+    }
+
+    /// The scheduler loop: a round on every wake-up, and at least every 250 ms.
+    pub async fn run_loop(self: Arc<Self>, events: Arc<crate::events::Events>) {
+        loop {
+            if self.lock().stopping {
+                return;
+            }
+            self.tick().await;
+            events.tick(now_ms()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), self.wake.notified()).await;
+        }
+    }
+
+    pub(crate) fn error_fault(error: &Error) -> Fault {
+        Fault(error.failure())
+    }
+}
