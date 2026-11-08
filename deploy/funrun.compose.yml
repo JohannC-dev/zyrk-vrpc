@@ -1,0 +1,57 @@
+# funrun v2 (replaces deploy/functions.compose.yml at cutover). Coolify
+# « Docker Compose » resource on the backend network shared with gateway and
+# token-api. No public port: the gateway reaches it at http://funrun:8790.
+# Not deployed automatically: see docs/FUNRUN_V2.md, section Deployment.
+services:
+  funrun:
+    image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-funrun:${FUNRUN_SHA:?}
+    environment:
+      FUNCTIONS_TOKEN: ${FUNCTIONS_TOKEN:?}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?}
+      RUST_API_URL: ${RUST_API_URL:-http://token-api:8787}
+      GATEWAY_URL: ${GATEWAY_URL:-http://gateway:4000}
+      FUNRUN_DB: /data/funrun/funrun.sqlite
+      # The THP2 volume of the token-api resource, read by the sandboxes only.
+      FUNRUN_THP2_DIR: /thp2/thp2
+      # One sandbox process per account (up to 8 executions each, 2 GiB RSS each).
+      FUNRUN_MAX_SANDBOXES: ${FUNRUN_MAX_SANDBOXES:-4}
+      FUNRUN_MAX_RUNNING: ${FUNRUN_MAX_RUNNING:-16}
+      FUNRUN_SANDBOX_IDLE_MS: ${FUNRUN_SANDBOX_IDLE_MS:-300000}
+    volumes:
+      - type: volume
+        source: funrun-data
+        target: /data/funrun
+      - type: volume
+        source: thp2-data
+        target: /thp2
+        read_only: true
+    networks: ["backend"]
+    read_only: true
+    # Sandbox sockets live here (FUNRUN_RUN_DIR=/tmp/funrun).
+    tmpfs: ["/tmp:size=16m,mode=1777"]
+    cap_drop: ["ALL"]
+    # Landlock and seccomp (applied by funrun-sandbox) need no_new_privs, not capabilities.
+    security_opt: ["no-new-privileges:true"]
+    # Each sandbox: up to 8 isolate threads plus V8 helper threads.
+    pids_limit: 512
+    mem_limit: ${FUNRUN_MEM_LIMIT:-6g}
+    cpus: ${FUNRUN_CPUS:-4}
+    restart: unless-stopped
+    stop_grace_period: 40s
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8790/health/live || exit 1"]
+      interval: 15s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+networks:
+  backend:
+    external: true
+    name: ${BACKEND_NETWORK:?private network shared with gateway and token-api}
+volumes:
+  funrun-data: {}
+  thp2-data:
+    external: true
+    # Coolify prefixes volume names with the resource id: copy the real name of
+    # the token-api resource volume (docker volume ls | grep thp2-data).
+    name: ${THP2_VOLUME:?name of the THP2 volume of the token-api resource}

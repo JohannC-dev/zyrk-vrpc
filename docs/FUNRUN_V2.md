@@ -179,6 +179,113 @@ Port the behaviour covered by `functions-runtime/src/tests/` — `api`,
 `round-robin`, `sandbox` — as Rust tests, adapted to SDK 0.2. A v1 behaviour we
 drop must be listed here with the reason.
 
+### Orchestrator status (`crates/funrun`, thread orchestrator)
+
+Tests: `cargo test -p funrun` (unit tests in `src/`, integration tests in
+`crates/funrun/tests/` against real SQLite and real sandbox processes of
+`funrun-fake-sandbox`, a test double that speaks `funrun_proto::ipc` and runs a
+JSON step language instead of JavaScript).
+
+| v1 test file | Status in funrun |
+| --- | --- |
+| `round-robin` | Ported (`round_robin.rs`). |
+| `engine` | Ported (`tests/engine.rs`): composition, state, children + completion, retries, catchable program faults, output cap incl. logs, ack/expiry redaction, subscription catch-up, cancellation rollback, tenant isolation, restart recovery (incl. rolled-back completion), continuations, shared workflow budgets, stream and redaction, emit envelope cap. |
+| `deploy` | Ported (`tests/deploy.rs`): pinned versions, `force`, invalid bundles, `migration_required`, atomic migrations, structural state comparison, `state_changed_during_migration`, revocation. |
+| `lifecycle` | Ported: cancellation during authorization, in-flight polls vs subscription remove/replace (`events.rs`), forced deployment rejected by quota or by the database. |
+| `prices` | Ported (`prices.rs`, `events.rs`): every test, plus lease persistence. |
+| `api` | Ported (`tests/api.rs`): auth, 401/403/404/429, ownership, listings without payloads, ack, pause patching only `paused`, cancel route, events and measurements. The two tests that build the npm example and the invalid-initialization program with the SDK belong to the sdk thread; the server side (refusal before activation) is covered with `initOps`/`loadError` bundles. |
+| `boundary` | Dropped: it tests the Effect sync/async seam of v1. The Rust equivalent (typed refusals vs internal errors, rollback) is covered by `store` unit tests and the forced-deployment database test. |
+| `query-contract`, `sandbox` | Not orchestrator behaviour: history reads, guest globals, CPU/heap limits and pagination move into the sandbox (executor + columns threads). The orchestrator side (wall kill, crash restart, limit failures not retried) is in `tests/sdk02.rs`. |
+
+New in SDK 0.2 and tested (`tests/sdk02.rs`): 8 executions per account (also
+of one program), fair share under a global cap, `ctx.jobs.wait` grids,
+waits following continuations and timing out with a snapshot, a failed parent
+cancelling the children it released, the wait guard (`job_wait_limit`), state
+limits (1 MiB per value, 32 MiB per program, per-key merge of parallel
+commits), crash → new process → retry, unresponsive sandbox killed past its
+wall time, sibling of a killed execution retried, idle processes stopped.
+
+v1 behaviours dropped or changed on purpose:
+
+- **One execution per program at a time** → up to 8 per account, any
+  program. State is no longer a snapshot written back whole: an attempt stages
+  its writes and commits them as a per-key delta when it succeeds (last commit
+  wins per key; a failed or cancelled attempt writes nothing).
+- **Children appear only when the parent succeeds** → still true, except that
+  `ctx.jobs.wait` releases the staged children to the queue at once (a grid
+  cannot wait for jobs that do not exist). A parent that then fails cancels the
+  released children that are still active.
+- **Child ids** are `sha256(parent:child:{attempt}:{n})` instead of
+  `sha256(parent:child:{n})`: a retry never collides with a child a previous
+  attempt released.
+- **Global queue of 1,000 active jobs** → `AccountLimits::queued_executions`
+  per account. **Global concurrency 4** → `FUNRUN_MAX_RUNNING` (default 32)
+  plus 8 per account.
+- **Read metering in the orchestrator** (bytes of Rust JSON pages,
+  `page_memory_limit`, `concurrent_read_limit`, `history_work_limit`) → reads
+  happen in the sandbox: the orchestrator passes the remaining per-attempt and
+  per-workflow read budget in `ExecLimits::read_bytes` and charges the
+  reported `Usage::read_bytes` to the workflow at the end of the attempt.
+- **Lease recovery gap after every restart** → leases are persisted
+  (`price_leases`): an unexpired lease restored at startup does not report
+  `lease_recovery` again.
+- **Per-attempt RSS sampling** → per account process: going over
+  `sandbox_rss_bytes` kills the process and fails every execution in it with
+  `limit/process_memory_limit` (they cannot be told apart).
+
+### Orchestrator ↔ sandbox conventions not in `funrun-proto`
+
+- **Spawn**: the orchestrator binds a Unix socket in `FUNRUN_RUN_DIR`, starts
+  `FUNRUN_SANDBOX_BIN` with an empty environment plus `FUNRUN_SOCKET`,
+  `FUNRUN_ACCOUNT`, `FUNRUN_PARALLEL`, `FUNRUN_RSS_BYTES`, `FUNRUN_THP2_DIR`,
+  accepts one connection and expects `Ready { pid }` within 10 s.
+- **Manifest**: at deployment the orchestrator `Load`s the bundle, then sends
+  `Run` with the reserved function `__manifest__` (not a valid `Name`). The
+  sandbox answers `Done { Ok(manifest) }` with
+  `{functions, stateVersion, migration?, subscriptions}` as v1's validate mode;
+  any `Op` during it fails the deployment with `top_level_side_effect`.
+- **Migration**: `Run` of the migration function with args
+  `{from, to, state}` and `input_bytes`/`output_bytes` raised to the state
+  limit; any `Op` fails it with `migration_must_be_pure`.
+- **Cancel / kill**: the orchestrator sends `Cancel` on user cancellation,
+  revocation, forced deployment, a non-program fault from a host op, or at
+  `wall_ms + 2 s`; if no `Done` arrives 2 s later it kills the whole account
+  process (siblings fail with `infrastructure/sandbox_killed` and are retried).
+- **Outcome**: when a `Continue` op was answered, the orchestrator records a
+  continuation whatever the outcome value (`Ok` or `Continued`).
+- **`JobWait` answer**: an array of job records (same shape as
+  `ctx.jobs.result`), in the order of `ids`, each followed through its
+  continuations; at the timeout (default and maximum: the remaining wall
+  time) the current records are returned, possibly still `queued`/`running`.
+  At most `parallel_executions - 1` executions of an account may wait at once;
+  beyond that the op fails with the catchable code `job_wait_limit`.
+
+### Deployment (prepared, not deployed)
+
+- Image: `crates/funrun/Dockerfile` (context: repository root) builds `funrun`
+  and, once merged, `funrun-sandbox`. Compose: `deploy/funrun.compose.yml`
+  (volume `funrun-data` at `/data/funrun`, the token-api THP2 volume read-only
+  at `/thp2`, sockets on the `/tmp` tmpfs).
+- Coolify: new « Docker Compose » resource on the backend network with
+  `GHCR_OWNER`, `FUNRUN_SHA`, `FUNCTIONS_TOKEN` (same value as the gateway),
+  `INTERNAL_TOKEN`, `BACKEND_NETWORK`, `THP2_VOLUME` (real name of the
+  token-api resource's `thp2-data` volume, Coolify prefixes it). At cutover:
+  set the gateway's `FUNCTIONS_URL` to `http://funrun:8790` (no code change),
+  then stop the `functions` resource. Size `FUNRUN_MEM_LIMIT` /
+  `FUNRUN_MAX_SANDBOXES` together (each sandbox may use 2 GiB).
+- CI (`.github/workflows/ci.yml`): add a `funrun` path filter
+  (`crates/funrun/**`, `crates/funrun-proto/**`, `crates/funrun-sandbox/**`,
+  `crates/history-columns/**`, `deploy/funrun.compose.yml`), run
+  `cargo clippy -p funrun --all-targets -- -D warnings` and
+  `cargo test -p funrun` in the existing Rust job, and add
+  `('funrun', '.', 'crates/funrun/Dockerfile', 'linux/amd64')` to the image
+  matrix. Keep the deploy step for it manual until cutover.
+- Isolation inside Docker: `cap_drop: ALL` forbids a per-sandbox Unix user
+  and the default Docker seccomp profile forbids unprivileged network
+  namespaces; Landlock and seccomp only need `no-new-privileges`. Without a
+  network namespace, the sandbox seccomp filter must refuse `socket`/`connect`
+  (the IPC socket is already connected). To decide with the executor thread.
+
 ## Workflow
 
 - Integration branch `feat/funrun-v2` (from `main`). Thread branches:
