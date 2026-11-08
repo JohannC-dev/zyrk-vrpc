@@ -36,10 +36,12 @@ jobs:
         with:
           # Le contrat interne (docs/CONTRACT.md, src/serve/http.rs) concerne Rust ET Phoenix.
           filters: |
-            rust: ['Cargo.*', 'src/**', 'crates/**', 'tests/**', 'examples/**', 'Dockerfile', '.dockerignore', 'docs/CONTRACT.md', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
+            rust: ['Cargo.*', 'src/**', 'crates/pump-decode/**', 'crates/*/Cargo.toml', 'tests/**', 'examples/**', 'Dockerfile', '.dockerignore', 'docs/CONTRACT.md', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
             gateway: ['gateway/**', 'docs/CONTRACT.md', 'src/serve/http.rs', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
             dashboard: ['dashboard/**', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
-            # history-columns depends on the root package (src/**).
+            # history-columns depends on the root package (src/**): keep src/** here even if
+            # a token-api-only change then redeploys funrun. token-api only needs pump-decode
+            # (the other crates/*/Cargo.toml are listed for the workspace lockfile).
             funrun: ['crates/funrun/**', 'crates/funrun-proto/**', 'crates/funrun-sandbox/**', 'crates/history-columns/**', 'deploy/funrun.compose.yml', 'Cargo.*', 'src/**', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
             sdk: ['funrun/sdk/**', 'funrun/bench/**', '.github/workflows/ci.yml']
       - run: python3 scripts/test-deployment.py

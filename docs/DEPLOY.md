@@ -168,7 +168,10 @@ ne la déploie pas.
      de la ressource « rust » (Coolify le préfixe, par exemple
      `<uuid>_thp2-data`) ;
    - `docker ps --format '{{.Names}}' | grep -E 'token-api|gateway'` : noter le
-     nom des conteneurs `token-api-<uuid>` et de la gateway.
+     nom des conteneurs `token-api-<uuid>` et de la gateway ;
+   - dans Coolify, **noter la valeur actuelle de `FUNCTIONS_URL`** de la
+     gateway (adresse de l'ancien runtime) : c'est elle que le retour arrière
+     remet en place (étape 9).
 2. **Créer la ressource** : *+ New → Docker Compose (raw)* sur le serveur
    Contabo, nom `funrun`, contenu de `deploy/funrun.compose.yml` (recopié à la
    main à chaque changement, comme pour « rust »). *Connect to predefined
@@ -199,6 +202,10 @@ ne la déploie pas.
    de la clé dans `~zyrk/.ssh/authorized_keys` en
    `restrict,command="/usr/local/bin/zyrk-deploy-status <uuid funrun>" ssh-ed25519 …`.
    La vérification de « rust » marche toujours avec cette ligne.
+   **Faire cette étape avant l'étape 5, jamais l'inverse** : si
+   `COOLIFY_FUNRUN_UUID` existe alors que la clé n'autorise pas encore l'UUID
+   funrun, la vérification refuse (code 2) et le premier déploiement qui touche
+   funrun échoue, sans rien casser.
 5. **GitHub** (environnement `production`) : ajouter la variable
    `COOLIFY_FUNRUN_UUID` = UUID de l'étape 2. À partir de là, chaque push sur
    `main` qui touche funrun construit l'image, met `FUNRUN_SHA` et attend un
@@ -209,19 +216,29 @@ ne la déploie pas.
    s'arrête** (journal `fatal`, conteneur jamais sain, déploiement CI en
    échec). Dans les journaux d'un démarrage réussi : `sandbox_users`,
    `memory_cap mode=cgroup`, `sandbox_probe` puis `listening 0.0.0.0:8790`.
+   Les étapes de déploiement s'enchaînent : **si rust, la gateway ou le
+   dashboard échoue, funrun n'est pas déployé**. Dans ce cas, corriger puis
+   relancer le job `deploy` (*Re-run failed jobs*), ou déployer funrun seul avec
+   `scripts/coolify-deploy.sh service <uuid funrun> <sha> FUNRUN_SHA`, et ne
+   passer à l'étape 7 qu'avec un conteneur funrun sain.
 
 ### Bascule, après un déploiement funrun sain
 
 7. Dans la gateway, mettre `FUNCTIONS_URL=http://funrun-<uuid funrun>:8790` et
    redéployer la gateway (aucun changement de code ; même `FUNCTIONS_TOKEN`).
    Contrôle : `docker exec <gateway> wget -qO- http://funrun-<uuid>:8790/health/live`.
-8. Si une ancienne ressource « functions » tourne encore, l'arrêter puis la
-   supprimer avec son volume : rien n'est migré (nouvelle base, programmes à
-   redéployer avec le SDK 0.2 ; un programme 0.1 est refusé avec
-   `sdk_version_unsupported`).
-9. Retour arrière : remettre l'ancienne `FUNCTIONS_URL` dans la gateway tant que
-   l'ancienne ressource existe ; sinon vider `FUNCTIONS_URL` (les routes
-   `/v1/functions` répondent alors 503).
+8. Si une ancienne ressource « functions » tourne encore, l'**arrêter sans la
+   supprimer** et la garder quelques jours (au moins une semaine) : rien n'est
+   migré (nouvelle base, programmes à redéployer avec le SDK 0.2 ; un programme
+   0.1 est refusé avec `sdk_version_unsupported`), donc elle est le seul moyen
+   de refaire tourner un programme 0.1. La supprimer avec son volume seulement
+   quand funrun a tourné sans souci.
+9. Retour arrière : redémarrer l'ancienne ressource « functions » et remettre
+   dans la gateway la `FUNCTIONS_URL` notée à l'étape 1, puis redéployer la
+   gateway. Le premier déploiement de funrun n'a pas d'image précédente : un
+   problème de funrun lui-même se règle par ce retour à l'ancien runtime, ou
+   par un correctif. Si l'ancienne ressource n'existe plus, vider
+   `FUNCTIONS_URL` (les routes `/v1/functions` répondent alors 503).
 
 ## Magasin THP2
 
