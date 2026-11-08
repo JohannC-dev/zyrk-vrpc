@@ -419,3 +419,48 @@ dans un projet isolé, vérifie les imports et les types, puis compile un progra
 et vérifie son déploiement HTTP authentifié. Il valide aussi le bundle produit
 dans le sandbox serveur. Ce contrôle s'exécute en CI pour empêcher l'inclusion
 accidentelle du moteur dans un paquet client.
+
+## Changements de l'API avec funrun v2 (SDK 0.2)
+
+Le service `funrun` (`crates/funrun`) remplace `functions-runtime` au
+basculement. Les routes, le jeton superviseur `FUNCTIONS_TOKEN`, l'en-tête
+`x-functions-account`, les statuts HTTP et la forme des erreurs
+(`{error: {kind, code, message}}`, `{error: "invalid_request", message}`)
+restent identiques : le contrôleur et le canal `functions` de Phoenix ne
+changent pas. Seuls ces points évoluent :
+
+- **`usage` d'une exécution** : `querySteps` disparaît ; `readCalls` (nombre
+  d'heures lues) apparaît ; `readBytes` compte les octets des colonnes lues
+  dans THP2, et non plus les octets JSON reçus de Rust ; `rpcCalls` compte les appels
+  SDK qui passent par le superviseur (les lectures d'historique n'en font plus
+  partie) ; `peakMemoryBytes` est le pic du tas V8 de l'exécution, et non plus
+  le pic RSS du processus.
+- **`GET /v1/programs/{nom}`** ajoute `stateBytes` (taille de l'état).
+- **`GET /health/ready`** est ajouté (sans jeton, comme `/health/live`).
+- **`ctx.jobs.wait(ids, {timeoutMs})`** est nouveau. Il libère tout de suite
+  les enfants démarrés par l'appel, puis renvoie leurs enregistrements dans
+  l'ordre demandé, en suivant les `continue`. Au délai (par défaut : le temps
+  total restant), il renvoie l'état du moment. Au plus 7 exécutions d'un compte
+  attendent à la fois ; au-delà : code `job_wait_limit`, rattrapable.
+- **Parallélisme** : jusqu'à 8 exécutions par compte en même temps, y compris
+  d'un même programme. Les exécutions d'un programme ne sont plus sérialisées :
+  une exécution réussie écrit seulement les clés d'état qu'elle a modifiées (la
+  dernière validation gagne pour une clé) ; une exécution qui échoue n'écrit
+  rien.
+- **Limites** : état de 32 MiB par programme et 1 MiB par valeur (codes
+  `state_too_large`, `state_value_too_large`) ; file de 1 000 travaux actifs
+  **par compte** au lieu de 1 000 au total.
+- **Identifiants des enfants** : ils incluent le numéro de tentative
+  (`sha256(parent:child:{tentative}:{n})`). Les identifiants restent opaques.
+- **Nouveaux codes d'échec** : `sandbox_crashed`, `sandbox_killed`,
+  `sandbox_start_failed`, `sandbox_capacity` (infrastructure, réessayés),
+  `invalid_program`, `invalid_manifest` (programme). `page_memory_limit`,
+  `concurrent_read_limit` et `worker_exited` disparaissent ; les erreurs de
+  lecture viennent du sandbox (`invalid_window`, `partial_coverage`,
+  `history_preparing`, `storage_busy`, `history_unavailable`).
+- **Mémoire** : le plafond RSS s'applique au processus du compte (2 GiB). Le
+  dépasser arrête ce processus : toutes les exécutions du compte en cours
+  échouent avec `process_memory_limit` (infrastructure) et sont réessayées.
+- **Signaux de prix** : les baux sont enregistrés en base. Après un
+  redémarrage du service, un bail encore valide ne produit plus de `gap`
+  `lease_recovery`.
