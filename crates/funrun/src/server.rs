@@ -1,7 +1,12 @@
 //! The HTTP API the gateway proxies (`server.ts`): same routes, same bearer
 //! token, same `x-functions-account` header, same status codes and error
 //! bodies. Only `/health/*` answers without the token.
+//!
+//! [`serve`] runs it with the limits of v1's `node:http` server
+//! ([`HttpLimits`]).
+use std::future::Future;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, to_bytes};
@@ -10,6 +15,8 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 use crate::engine::{Engine, Launch};
 use crate::error::{Error, Kind, Result, fault, invalid, log_event};
@@ -18,10 +25,49 @@ use crate::model::{is_account, is_execution_id, is_name, now_ms};
 pub struct Api {
     pub engine: Arc<Engine>,
     expected: Vec<u8>,
+    /// See [`HttpLimits::request_timeout`].
+    request_timeout: Duration,
 }
 
-/// Builds the router. The token must hold at least 32 bytes.
+/// The limits of v1 (`functions-runtime/src/server.ts`: `requestTimeout`,
+/// `headersTimeout`, `maxConnections`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HttpLimits {
+    /// Connections open at once. Beyond, a new connection is closed as soon
+    /// as it is accepted, like `server.maxConnections` (64).
+    pub max_connections: usize,
+    /// The request head must arrive within this, or the connection is closed
+    /// (`server.headersTimeout`, 10 s). It also closes a keep-alive
+    /// connection idle for that long.
+    pub header_timeout: Duration,
+    /// The whole body must arrive within this once the head is read, or the
+    /// request is answered 408 and the connection closed
+    /// (`server.requestTimeout`, 15 s). Like v1 it bounds receiving the
+    /// request, not the work of the handler: no route streams (`/v1/events`
+    /// answers one page of at most 50 events, as in v1).
+    pub request_timeout: Duration,
+    /// After the shutdown signal, requests in flight get this long.
+    pub shutdown_grace: Duration,
+}
+
+impl Default for HttpLimits {
+    fn default() -> Self {
+        HttpLimits {
+            max_connections: 64,
+            header_timeout: Duration::from_secs(10),
+            request_timeout: Duration::from_secs(15),
+            shutdown_grace: Duration::from_secs(20),
+        }
+    }
+}
+
+/// Builds the router with the default [`HttpLimits::request_timeout`]. The
+/// token must hold at least 32 bytes.
 pub fn router(engine: Arc<Engine>, token: &str) -> Router {
+    router_with(engine, token, HttpLimits::default().request_timeout)
+}
+
+pub fn router_with(engine: Arc<Engine>, token: &str, request_timeout: Duration) -> Router {
     assert!(
         token.len() >= 32,
         "FUNCTIONS_TOKEN must contain at least 32 bytes"
@@ -29,6 +75,7 @@ pub fn router(engine: Arc<Engine>, token: &str) -> Router {
     let api = Arc::new(Api {
         engine,
         expected: format!("Bearer {token}").into_bytes(),
+        request_timeout,
     });
     Router::new().fallback(handle).with_state(api)
 }
@@ -58,6 +105,13 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 
 fn failure(error: Error) -> Response {
     match error {
+        Error::Fault(f) if f.0.code == REQUEST_TIMEOUT => {
+            let mut response = reply(408, json!({"error": f.0}));
+            response
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            response
+        }
         Error::Fault(f) => reply(
             crate::error::kinds::http_status(f.kind()),
             json!({"error": f.0}),
@@ -75,7 +129,8 @@ fn failure(error: Error) -> Response {
 }
 
 async fn handle(State(api): State<Arc<Api>>, request: Request) -> Response {
-    match route(&api, request).await {
+    let deadline = Instant::now() + api.request_timeout;
+    match route(&api, request, deadline).await {
         Ok(response) => response,
         Err(error) => failure(error),
     }
@@ -105,18 +160,22 @@ struct PauseBody {
     paused: bool,
 }
 
-/// Reads and strictly decodes a JSON body (at most two bundles in size).
-async fn body<T: for<'de> Deserialize<'de>>(api: &Api, body: Body) -> Result<T> {
+const REQUEST_TIMEOUT: &str = "request_timeout";
+
+/// Reads and strictly decodes a JSON body (at most two bundles in size),
+/// received before `deadline`.
+async fn body<T: for<'de> Deserialize<'de>>(api: &Api, body: Body, deadline: Instant) -> Result<T> {
     let limit = (api.engine.options.account.bundle_bytes * 2) as usize;
-    let bytes = to_bytes(body, limit)
+    let bytes = tokio::time::timeout_at(deadline.into(), to_bytes(body, limit))
         .await
+        .map_err(|_| Error::Fault(fault(Kind::Limit, REQUEST_TIMEOUT)))?
         .map_err(|_| Error::Fault(fault(Kind::Limit, "request_too_large")))?;
     let value: Value =
         serde_json::from_slice(&bytes).map_err(|e| invalid("body", e.to_string()))?;
     serde_json::from_value(value).map_err(|e| invalid("body", e.to_string()))
 }
 
-async fn route(api: &Api, request: Request) -> Result<Response> {
+async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Response> {
     let (parts, request_body) = request.into_parts();
     let path: Vec<&str> = parts
         .uri
@@ -183,7 +242,7 @@ async fn route(api: &Api, request: Request) -> Result<Response> {
             return Ok(reply(200, engine.db.tx(|s| s.measurements(&account))?));
         }
         (Some("programs"), _) => {
-            return programs(api, &account, &method, &path, request_body).await;
+            return programs(api, &account, &method, &path, request_body, deadline).await;
         }
         (Some("executions"), 3 | 4) => {
             let id = path[2];
@@ -221,6 +280,7 @@ async fn programs(
     method: &Method,
     path: &[&str],
     request_body: Body,
+    deadline: Instant,
 ) -> Result<Response> {
     let engine = &api.engine;
     if path.len() == 2 && method == Method::GET {
@@ -247,7 +307,7 @@ async fn programs(
         ));
     }
     if path.len() == 3 && method == Method::PUT {
-        let payload: DeployBody = body(api, request_body).await?;
+        let payload: DeployBody = body(api, request_body, deadline).await?;
         let deployed = engine
             .deploy(account, program, &payload.code, payload.force)
             .await?;
@@ -278,7 +338,7 @@ async fn programs(
             })
         }
         (Some("invoke"), 4, &Method::POST) => {
-            let payload: InvokeBody = body(api, request_body).await?;
+            let payload: InvokeBody = body(api, request_body, deadline).await?;
             if payload.request_id.is_empty() || payload.request_id.len() > 128 {
                 return Err(invalid("body", "requestId must hold 1 to 128 characters"));
             }
@@ -304,7 +364,7 @@ async fn programs(
             Ok(reply(200, Value::Array(jobs)))
         }
         (Some("pause"), 4, &Method::POST) => {
-            let payload: PauseBody = body(api, request_body).await?;
+            let payload: PauseBody = body(api, request_body, deadline).await?;
             // Patches only `paused`: a concurrent deploy or state write is kept.
             if !engine.set_paused(account, program, payload.paused)? {
                 return Ok(reply(404, json!({"error": "program_not_found"})));
@@ -312,5 +372,77 @@ async fn programs(
             Ok(reply(200, json!({"paused": payload.paused})))
         }
         _ => Ok(reply(404, json!({"error": "not_found"}))),
+    }
+}
+
+/// Serves `app` on `listener` with `limits` until `shutdown` resolves, then
+/// lets requests in flight finish for at most `limits.shutdown_grace`.
+pub async fn serve(
+    listener: TcpListener,
+    app: Router,
+    limits: HttpLimits,
+    shutdown: impl Future<Output = ()>,
+) {
+    use hyper_util::rt::{TokioIo, TokioTimer};
+    use hyper_util::server::graceful::GracefulShutdown;
+    use hyper_util::service::TowerToHyperService;
+
+    let permits = Arc::new(Semaphore::new(limits.max_connections));
+    let graceful = GracefulShutdown::new();
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(limits.header_timeout);
+    let mut refused = 0u64;
+    let mut refused_logged: Option<Instant> = None;
+    tokio::pin!(shutdown);
+    loop {
+        let stream = tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _)) => stream,
+                Err(error) => {
+                    // Out of descriptors and the like: retry shortly.
+                    log_event("accept_failed", &[("message", &error.to_string())]);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            },
+        };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            // As `server.maxConnections`: closed at once, never queued.
+            drop(stream);
+            refused += 1;
+            if refused_logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
+                log_event(
+                    "connection_refused",
+                    &[
+                        ("message", "too many connections"),
+                        ("max", &limits.max_connections.to_string()),
+                        ("refused", &refused.to_string()),
+                    ],
+                );
+                refused_logged = Some(Instant::now());
+            }
+            continue;
+        };
+        let _ = stream.set_nodelay(true);
+        let connection =
+            builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(app.clone()));
+        let connection = graceful.watch(connection);
+        tokio::spawn(async move {
+            let _ = connection.await;
+            drop(permit);
+        });
+    }
+    drop(listener);
+    tokio::select! {
+        _ = graceful.shutdown() => {}
+        _ = tokio::time::sleep(limits.shutdown_grace) => {
+            log_event(
+                "shutdown_grace_elapsed",
+                &[("message", "requests still in flight were dropped")],
+            );
+        }
     }
 }

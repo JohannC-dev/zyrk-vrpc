@@ -18,6 +18,11 @@ path = "src/bin/fake_sandbox.rs"
 funrun-proto = { path = "../funrun-proto" }
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
+# The HTTP server loop (connection cap, header timeout, graceful shutdown).
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service", "server-graceful"] }
+# setgroups/setresuid of account sandboxes, cgroups.
+libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
