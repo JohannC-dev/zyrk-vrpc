@@ -182,8 +182,9 @@ SQLite in WAL mode at `/data/funrun/funrun.sqlite`. Fresh start, no v1 data.
 ## Wiring
 
 - The sandbox reads THP2 through `history_columns::ColumnsReader` opened after
-  Landlock (read-only on the THP2 directory) and before seccomp, with
-  `Live::Ticker` for the open hours (see [Live hours](#live-hours-per-account)).
+  Landlock (read-only on the THP2 directory) and before seccomp; open hours
+  come from the shared index (`Live::Snapshot`, see
+  [Live hours](#live-hours-per-account)).
 - The orchestrator starts the real `funrun-sandbox` (`--netns required`),
   each live process as its own uid (`FUNRUN_SANDBOX_UID_BASE/COUNT`, one slot
   leased per live process, preferred slot = hash of the account), in its own
@@ -195,7 +196,7 @@ SQLite in WAL mode at `/data/funrun/funrun.sqlite`. Fresh start, no v1 data.
 
 ## Tests
 
-`cargo test --workspace` (288 tests) and `npm test` in `funrun/sdk` (42).
+`cargo test --workspace` (294 tests) and `npm test` in `funrun/sdk` (42).
 
 End to end (`crates/funrun/tests/e2e.rs`): the real orchestrator (engine,
 scheduler loop, HTTP API on a socket) with the real sandbox binary and OS
@@ -270,11 +271,45 @@ v1 behaviours dropped or changed on purpose:
 
 ## Live hours per account
 
-Each sandbox keeps its own index of the open (unsealed) hours
-(`Live::Ticker`, 100 ms, like token-api), rebuilt from the journal files.
-Measured cost with 1, 8 and 50 account processes: see the table below.
+Measured with `crates/history-columns/examples/live_cost.rs`: a synthetic
+busy open hour (≈ 1 M rows/hour, 278 rows/s, one zstd frame per second like
+`history2`; 3,598 frames, 235 MB compressed; 15 k mints, 70 k wallets), the
+journal growing during the run, real reader processes, `/proc` sampling.
+50 processes of a full hour do not fit in this machine's RAM: measured on a
+quarter hour and extrapolated.
 
-<!-- LIVE-HOURS -->
+**Each sandbox indexing the live journals itself** (`Live::Ticker`, 100 ms):
+
+| Accounts | Steady CPU (all) | Index RSS per process | Catch-up of a full hour |
+| --- | --- | --- | --- |
+| 1 | 0.009 core | 212 MB (peak 251) | 16 s |
+| 8 | 0.09 core | 214 MB | 34–35 s each |
+| 50 | ~0.5–0.8 core | ~214 MB, **~10.7 GB in all** | ~2–3 min |
+
+CPU is fine; memory (4× the 50 MB budget, 1.7 GB for 8 accounts in a 6 GB
+container) and catch-up (no live data for seconds after each sandbox start)
+are not. **Chosen: one shared, read-only index.** `funrun-live-index`
+(`crates/history-columns/src/bin/`, supervised by `funrun`,
+`crates/funrun/src/live_index.rs`) runs `OpenHours::tick` once and publishes
+each open hour as immutable segment files plus an atomically renamed
+`state.json` in `FUNRUN_LIVE_INDEX_DIR` (a tmpfs, ~90 MB per open hour, up to
+~175 MB during a compaction). Sandboxes read it with `Live::Snapshot`
+(memory-mapped, binary search in place, no thread), through a second
+read-only Landlock path; the startup probe checks it is readable and not
+writable. Equivalence with `Live::Shared(OpenHours)` is tested on the same
+journals (every scope, side, window, partial mode, totals, volume search,
+growth through compaction, broken/rewritten/removed journals).
+
+| Accounts | CPU (readers, all) | Private RSS per process | First live read |
+| --- | --- | --- | --- |
+| 1 | 0.0002 core | 0.36 MB | 1.5 ms |
+| 8 | 0.0016 core | 0.36 MB | 1.8 ms |
+| 50 (full hour, real processes) | 0.009 core | 0.36 MB | 2.3 ms |
+
+The publisher costs 1.6–1.8 % of one core and catches up a full hour in
+12–19 s once, at service start (until then reads of the open hour answer
+`history_preparing`, as after a token-api restart). Without
+`FUNRUN_LIVE_INDEX_DIR`, sandboxes fall back to their own ticker.
 
 ## Deployment
 
@@ -293,7 +328,7 @@ Container rights, and why:
 | `seccomp=unconfined` | Docker's profile refuses `unshare(CLONE_NEWUSER\|CLONE_NEWNET)`; each sandbox installs its own stricter filter |
 | `no-new-privileges:true` | no privilege gain through exec; Landlock and seccomp need it |
 | `writable-cgroups=true`, `cgroup: private` | a `memory.max` per sandbox (Docker ≥ 28; otherwise the RSS watchdog) |
-| THP2 volume read-only, `read_only: true`, `/tmp` tmpfs | the service writes only its database volume |
+| THP2 volume read-only, `read_only: true`, `/tmp` and `/run/funrun-live` tmpfs | the service writes only its database volume and the shared live index (memory) |
 
 ## Risks left
 

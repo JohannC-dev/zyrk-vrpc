@@ -20,7 +20,10 @@ funrun-sandbox (--fd N | --connect PATH) [--workers N] [--history-dir DIR]
 
 History comes from `history_columns::ColumnsReader` on `--history-dir`
 (or `$FUNRUN_THP2_DIR`), opened after Landlock and before seccomp, with
-`Live::Ticker` for the open hours (`--live-tick-ms`, `--no-live`). Without
+the shared open-hours index of `funrun-live-index` (`--live-index DIR` /
+`$FUNRUN_LIVE_INDEX_DIR`, a second read-only Landlock path), or its own
+`Live::Ticker` without it (`--live-tick-ms`, `--no-live`; ~200 MB per process
+for a busy hour, see `docs/FUNRUN_V2.md`). Without
 `--fd`/`--connect` the binary follows the launch convention of
 `funrun_proto::ipc` (`$FUNRUN_SOCKET`, `$FUNRUN_PARALLEL`).
 
