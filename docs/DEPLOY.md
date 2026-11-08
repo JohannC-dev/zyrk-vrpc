@@ -144,6 +144,85 @@ le contrôle avant toute modification Coolify. Pour un appel local, fournir
 **Rollback d'image** : relancer le script avec l'ancien SHA
 (`COOLIFY_URL=… COOLIFY_TOKEN=… scripts/coolify-deploy.sh application <uuid> <ancien-sha>`).
 
+## Fonctions hébergées : funrun v2 (bascule)
+
+funrun (`crates/funrun` + `crates/funrun-sandbox`) remplace l'ancien runtime
+des fonctions. C'est une ressource Coolify **séparée**, sur Contabo, à côté de
+la ressource « rust » dont elle lit le volume THP2 en lecture seule. Elle n'a
+pas de port public : seule la gateway l'appelle. L'image
+`ghcr.io/<owner>/token-history-funrun:<sha>` est construite par la CI au push
+sur `main` ; tant que la variable GitHub `COOLIFY_FUNRUN_UUID` est vide, la CI
+ne la déploie pas.
+
+### À faire dans Coolify et GitHub **avant le merge**, dans cet ordre
+
+1. **Vérifier l'hôte Contabo** (lecture seule) :
+   - `docker version --format '{{.Server.Version}}'` : **28 ou plus**, sinon
+     retirer la ligne `writable-cgroups=true` du compose (funrun retombe sur la
+     surveillance de la mémoire résidente, journal `memory_cap mode=rss_watchdog`) ;
+   - `sysctl kernel.apparmor_restrict_unprivileged_userns` : si la valeur est
+     `1` (Ubuntu récent), ajouter `apparmor=unconfined` sous `security_opt`
+     dans le compose ;
+   - `sysctl user.max_user_namespaces` : doit être supérieur à 0 ;
+   - `docker volume ls | grep thp2-data` : noter le **nom exact** du volume THP2
+     de la ressource « rust » (Coolify le préfixe, par exemple
+     `<uuid>_thp2-data`) ;
+   - `docker ps --format '{{.Names}}' | grep -E 'token-api|gateway'` : noter le
+     nom des conteneurs `token-api-<uuid>` et de la gateway.
+2. **Créer la ressource** : *+ New → Docker Compose (raw)* sur le serveur
+   Contabo, nom `funrun`, contenu de `deploy/funrun.compose.yml` (recopié à la
+   main à chaque changement, comme pour « rust »). *Connect to predefined
+   network* activé. Pas de domaine. Auto-deploy Git désactivé. **Ne pas la
+   démarrer** : l'image n'existe pas encore. Noter son **UUID** (dans l'URL de
+   la ressource) : le conteneur s'appellera `funrun-<uuid>`.
+3. **Variables de la ressource** :
+
+   | Variable | Valeur |
+   | --- | --- |
+   | `GHCR_OWNER` | propriétaire GitHub en minuscules (`johannc-dev`) |
+   | `FUNRUN_SHA` | n'importe quel SHA pour l'instant ; la CI le remplace au premier déploiement |
+   | `FUNCTIONS_TOKEN` | **la même valeur** que `FUNCTIONS_TOKEN` de la gateway (32 octets au moins) |
+   | `INTERNAL_TOKEN` | **la même valeur** que `INTERNAL_TOKEN` de la ressource « rust » |
+   | `RUST_API_URL` | `http://token-api-<uuid rust>:8787` (nom relevé à l'étape 1) |
+   | `GATEWAY_URL` | `http://<conteneur gateway>:4000` |
+   | `BACKEND_NETWORK` | le réseau prédéfini partagé avec la gateway et token-api (le même que leurs ressources, `coolify` par défaut) |
+   | `THP2_VOLUME` | nom exact du volume THP2 relevé à l'étape 1 |
+   | `FUNRUN_MEM_LIMIT` | `6g` par défaut ; garder ≥ `FUNRUN_MAX_SANDBOXES` × 2 GiB si on monte `FUNRUN_MAX_SANDBOXES` |
+   | `FUNRUN_MAX_SANDBOXES`, `FUNRUN_CPUS` | défauts `4` et `4` (facultatifs) |
+
+   Le volume de données `funrun-data` (base SQLite `/data/funrun/funrun.sqlite`)
+   est créé par le compose ; rien à préparer. **Jamais**
+   `FUNRUN_ALLOW_WEAK_ISOLATION=1` en production.
+4. **Clé de vérification de la CI** (la même que pour « rust ») :
+   réinstaller la nouvelle version de `scripts/coolify-service-status.sh` sous
+   `/usr/local/bin/zyrk-deploy-status` (root, mode 755), puis changer la ligne
+   de la clé dans `~zyrk/.ssh/authorized_keys` en
+   `restrict,command="/usr/local/bin/zyrk-deploy-status <uuid funrun>" ssh-ed25519 …`.
+   La vérification de « rust » marche toujours avec cette ligne.
+5. **GitHub** (environnement `production`) : ajouter la variable
+   `COOLIFY_FUNRUN_UUID` = UUID de l'étape 2. À partir de là, chaque push sur
+   `main` qui touche funrun construit l'image, met `FUNRUN_SHA` et attend un
+   conteneur `funrun-<uuid>` sain avec le bon SHA.
+6. **Merger la PR.** La CI construit et déploie funrun (après rust, gateway et
+   dashboard). Au démarrage, funrun lance `funrun-sandbox --probe` avec un vrai
+   utilisateur de sandbox ; **si l'isolation est incomplète, le service
+   s'arrête** (journal `fatal`, conteneur jamais sain, déploiement CI en
+   échec). Dans les journaux d'un démarrage réussi : `sandbox_users`,
+   `memory_cap mode=cgroup`, `sandbox_probe` puis `listening 0.0.0.0:8790`.
+
+### Bascule, après un déploiement funrun sain
+
+7. Dans la gateway, mettre `FUNCTIONS_URL=http://funrun-<uuid funrun>:8790` et
+   redéployer la gateway (aucun changement de code ; même `FUNCTIONS_TOKEN`).
+   Contrôle : `docker exec <gateway> wget -qO- http://funrun-<uuid>:8790/health/live`.
+8. Si une ancienne ressource « functions » tourne encore, l'arrêter puis la
+   supprimer avec son volume : rien n'est migré (nouvelle base, programmes à
+   redéployer avec le SDK 0.2 ; un programme 0.1 est refusé avec
+   `sdk_version_unsupported`).
+9. Retour arrière : remettre l'ancienne `FUNCTIONS_URL` dans la gateway tant que
+   l'ancienne ressource existe ; sinon vider `FUNCTIONS_URL` (les routes
+   `/v1/functions` répondent alors 503).
+
 ## Magasin THP2
 
 Tout tourne en conteneurs, aucun processus hors Docker. Le compose `rust`
