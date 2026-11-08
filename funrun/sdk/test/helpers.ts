@@ -1,0 +1,219 @@
+/**
+ * Test doubles: in-memory hour batches and a fake sandbox that runs a built
+ * bundle in a fresh `node:vm` context with a scripted `ctx`. They stand in
+ * for the executor and orchestrator threads.
+ */
+import vm from "node:vm";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import type {
+  Context,
+  HourBatch,
+  Json,
+  JobResult,
+  Program,
+} from "../dist/sdk.js";
+
+export interface Row {
+  line: number;
+  op?: number;
+  timeMs: number;
+  side: "buy" | "sell";
+  mint: string;
+  trader: string | null;
+  quoteMint?: string;
+  tokenAmount: number;
+  quoteAmount: number;
+}
+
+export const SOL = "So11111111111111111111111111111111111111112";
+
+/** One hour of rows as columns, with a dictionary like the sandbox builds. */
+export function makeBatch(hour: number, rows: readonly Row[]): HourBatch {
+  const n = rows.length;
+  const addresses: string[] = [];
+  const index = new Map<string, number>();
+  const id = (a: string) => {
+    let i = index.get(a);
+    if (i === undefined) {
+      i = addresses.length;
+      addresses.push(a);
+      index.set(a, i);
+    }
+    return i;
+  };
+  const f64 = () => new Float64Array(n).fill(Number.NaN);
+  const batch = {
+    hour,
+    source: "sealed" as const,
+    complete: true,
+    skipped: 0,
+    length: n,
+    addresses,
+    line: new Uint32Array(n),
+    op: new Uint16Array(n),
+    slot: new Float64Array(n),
+    timeMs: new Float64Array(n),
+    receivedMs: f64(),
+    side: new Uint8Array(n),
+    protocol: new Uint8Array(n),
+    mint: new Uint32Array(n),
+    pool: new Int32Array(n).fill(-1),
+    trader: new Int32Array(n),
+    quoteMint: new Uint32Array(n),
+    tokenRaw: new BigUint64Array(n),
+    tokenDecimals: new Uint8Array(n).fill(6),
+    quoteRaw: new BigUint64Array(n),
+    quoteDecimals: new Uint8Array(n).fill(9),
+    tokenAmount: new Float64Array(n),
+    quoteAmount: new Float64Array(n),
+    priceSol: f64(),
+    priceUsd: f64(),
+    quotePriceUsd: f64(),
+    usdValue: f64(),
+  };
+  rows.forEach((r, i) => {
+    batch.line[i] = r.line;
+    batch.op[i] = r.op ?? 0;
+    batch.slot[i] = 1000 + r.line;
+    batch.timeMs[i] = r.timeMs;
+    batch.side[i] = r.side === "sell" ? 1 : 0;
+    batch.mint[i] = id(r.mint);
+    batch.trader[i] = r.trader === null ? -1 : id(r.trader);
+    batch.quoteMint[i] = id(r.quoteMint ?? SOL);
+    batch.tokenAmount[i] = r.tokenAmount;
+    batch.quoteAmount[i] = r.quoteAmount;
+    batch.tokenRaw[i] = BigInt(Math.round(r.tokenAmount * 1e6));
+    batch.quoteRaw[i] = BigInt(Math.round(r.quoteAmount * 1e9));
+    batch.priceSol[i] = r.quoteAmount / r.tokenAmount;
+  });
+  return batch;
+}
+
+/** Groups rows by hour into batches, in provider order. */
+export function batchesOf(rows: readonly Row[]): HourBatch[] {
+  const byHour = new Map<number, Row[]>();
+  for (const r of rows) {
+    const hour = Math.floor(r.timeMs / 3_600_000);
+    byHour.set(hour, [...(byHour.get(hour) ?? []), r]);
+  }
+  return [...byHour]
+    .sort((a, b) => a[0] - b[0])
+    .map(([hour, rs]) =>
+      makeBatch(
+        hour,
+        rs.sort((a, b) => a.line - b.line || (a.op ?? 0) - (b.op ?? 0)),
+      ),
+    );
+}
+
+/** Loads a bundle in a fresh V8 context, as the sandbox does at deploy. */
+export function loadBundle(code: string): Program & Record<string, unknown> {
+  const context = vm.createContext({});
+  vm.runInContext(code, context);
+  return (context as { __app: { default: Program & Record<string, unknown> } })
+    .__app.default;
+}
+
+export interface FakeWorld {
+  trades: Row[];
+  state?: Map<string, Json>;
+  emitted?: Json[];
+}
+
+/**
+ * Runs `fn` of a loaded program with a scripted `ctx`: history from
+ * `world.trades`, jobs run in-process (as if each had its own worker).
+ */
+export async function runFunction(
+  program: Program,
+  fn: string,
+  args: Json,
+  world: FakeWorld,
+): Promise<unknown> {
+  const state = (world.state ??= new Map());
+  const emitted = (world.emitted ??= []);
+  const jobs = new Map<string, Promise<JobResult>>();
+  let next = 0;
+  const select = (
+    filter: (r: Row) => boolean,
+    q: { sinceMs: number; untilMs: number; side?: "buy" | "sell" },
+  ) =>
+    (async function* () {
+      for (const b of batchesOf(
+        world.trades.filter(
+          (r) =>
+            filter(r) &&
+            r.timeMs >= q.sinceMs &&
+            r.timeMs < q.untilMs &&
+            (!q.side || r.side === q.side),
+        ),
+      ))
+        yield b;
+    })();
+  const json = (v: unknown) => JSON.parse(JSON.stringify(v ?? null)) as Json;
+  const ctx: Context = {
+    execution: {
+      id: "exec-1",
+      workflow: "wf-1",
+      program: "test",
+      version: "v",
+      attempt: 1,
+    },
+    data: {
+      walletTrades: (wallet, q) => select((r) => r.trader === wallet, q),
+      tokenTrades: (mint, q) => select((r) => r.mint === mint, q),
+      tokenTotals: async () => ({}),
+      volumeSearch: async function* () {},
+    },
+    state: {
+      get: async (key) => state.get(key) ?? null,
+      set: async (key, value) => void state.set(key, json(value)),
+      delete: async (key) => void state.delete(key),
+    },
+    jobs: {
+      start: async ({ function: name, args: a }) => {
+        const id = `job-${++next}`;
+        jobs.set(
+          id,
+          runFunction(program, name, json(a), world).then(
+            (result): JobResult => ({
+              id,
+              status: "succeeded",
+              result: json(result),
+            }),
+            (e: Error): JobResult => ({
+              id,
+              status: "failed",
+              error: { kind: "program", code: "uncaught", message: e.message },
+            }),
+          ),
+        );
+        return id;
+      },
+      wait: async (ids) =>
+        Promise.all(
+          (typeof ids === "string" ? [ids] : ids).map((id) => jobs.get(id)!),
+        ),
+      result: async (id) => jobs.get(id) ?? { id, status: "expired" },
+      continue: async () => "next",
+    },
+    subscriptions: { set: async () => {}, remove: async () => {} },
+    invoke: async (name, a) =>
+      json(await program.functions[name]!(ctx, json(a))),
+    log: async () => {},
+    emit: async (value) => void emitted.push(json(value)),
+  };
+  return json(await program.functions[fn]!(ctx, args));
+}
+
+/** A throwaway project directory with the given files. */
+export function project(files: Record<string, string>): string {
+  const root = mkdtempSync(join(tmpdir(), "zyrk-sdk-"));
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, path), text);
+  }
+  return root;
+}

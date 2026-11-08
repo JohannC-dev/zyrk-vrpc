@@ -1,0 +1,59 @@
+{
+  "name": "@johannc-dev/zyrk",
+  "version": "0.2.0",
+  "description": "SDK and CLI for Zyrk hosted functions (funrun v2)",
+  "license": "UNLICENSED",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JohannC-dev/zyrk-vrpc.git",
+    "directory": "funrun/sdk"
+  },
+  "publishConfig": {
+    "access": "public",
+    "provenance": false
+  },
+  "type": "module",
+  "types": "./dist/sdk.d.ts",
+  "files": [
+    "dist/*.js",
+    "dist/*.d.ts",
+    "README.md"
+  ],
+  "exports": {
+    ".": "./dist/sdk.js",
+    "./client": "./dist/client.js",
+    "./stream": "./dist/stream.js",
+    "./contracts": "./dist/contracts.js",
+    "./errors": "./dist/errors.js",
+    "./build": "./dist/build.js",
+    "./limits": "./dist/limits.js",
+    "./globals": {
+      "types": "./dist/globals.d.ts"
+    }
+  },
+  "bin": {
+    "zyrk": "./dist/cli.js"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
+    "test": "npm run build && npm run typecheck && node --test test/*.test.ts",
+    "format": "prettier --write src types scripts test examples package.json tsconfig.json tsconfig.test.json README.md",
+    "format:check": "prettier --check src types scripts test examples package.json tsconfig.json tsconfig.test.json README.md",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "effect": "4.1.2",
+    "esbuild": "0.28.2",
+    "phoenix": "1.7.24",
+    "typescript": "5.9.2"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.0",
+    "@types/phoenix": "1.6.8",
+    "prettier": "3.6.2"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "@johannc-dev/funrun-bench",
+  "version": "0.0.0",
+  "private": true,
+  "description": "walletBacktest benchmark: QuickJS + JSON (v1) vs V8 + columns (SDK 0.2)",
+  "type": "module",
+  "scripts": {
+    "capture": "node capture.mjs",
+    "bench": "node run.mjs 3",
+    "format": "prettier --write capture.mjs run.mjs entry.ts engine.ts package.json README.md",
+    "format:check": "prettier --check capture.mjs run.mjs entry.ts engine.ts package.json README.md"
+  },
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "zod": "4.6.7"
+  },
+  "optionalDependencies": {
+    "quickjs-emscripten": "0.32.0"
+  },
+  "devDependencies": {
+    "prettier": "3.6.2"
+  }
+}
