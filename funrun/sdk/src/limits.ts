@@ -1,0 +1,63 @@
+/**
+ * Limits of funrun v2, mirrored from `crates/funrun-proto/src/limits.rs`
+ * (`ExecLimits::default()` and `AccountLimits::default()`). The server is the
+ * authority; these constants let tools and programs plan around them.
+ *
+ * No dependency: safe to import from guest code.
+ */
+
+const KIB = 1024;
+const MIB = 1024 * KIB;
+
+/** Per execution, enforced by the sandbox. */
+export const execLimits = {
+  /** CPU time of the isolate thread (not instructions, not wall time). */
+  cpuMs: 10_000,
+  /** Wall time, waits (`ctx.jobs.wait`, host operations) included. */
+  wallMs: 60_000,
+  heapBytes: 256 * MIB,
+  /** JSON arguments of one execution. */
+  inputBytes: 32 * KIB,
+  /** Result + logs + emits of one execution. */
+  outputBytes: 64 * KIB,
+  /** History bytes served to one execution (columns, totals, volume pages). */
+  readBytes: 256 * MIB,
+  /** Calls to `ctx.state`, `ctx.jobs`, `ctx.subscriptions`, `ctx.log`, `ctx.emit`. */
+  hostOps: 10_000,
+} as const;
+
+/** Per account and per workflow, enforced by the orchestrator. */
+export const accountLimits = {
+  /** Executions of one account running at once (job grids). */
+  parallelExecutions: 8,
+  queuedExecutions: 1000,
+  /** Jobs started by one execution. */
+  maxChildren: 32,
+  maxDepth: 16,
+  stateBytesPerProgram: 32 * MIB,
+  stateValueBytes: MIB,
+  maxPrograms: 32,
+  storedCodeBytes: 32 * MIB,
+  bundleBytes: MIB,
+  maxSubscriptions: 64,
+  maxPriceSubscriptions: 8,
+  workflowCpuMs: 60_000,
+  workflowReadBytes: 1024 * MIB,
+  workflowAttempts: 256,
+  /** Results are kept this long, or until acknowledged. */
+  resultTtlMs: 15 * 60_000,
+  retryAttempts: 3,
+  retryBackoffMs: 250,
+} as const;
+
+/** Bundle size accepted by `zyrk build` and by the server. */
+export const MAX_BUNDLE_BYTES = accountLimits.bundleBytes;
+
+/** Longest history window of one read (`[sinceMs, untilMs)`), as the HTTP API. */
+export const MAX_WINDOW_MS = 31 * 24 * 3_600_000;
+
+/** Subscription delivery: events per batch and replay cap. */
+export const subscriptionLimits = {
+  eventsPerDelivery: 32,
+  maxReplayEvents: 1000,
+} as const;
