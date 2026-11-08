@@ -8,6 +8,7 @@ description = "funrun v2: THP2 history read hour by hour, straight into columns.
 anyhow = "1"
 bs58 = "0.5"
 funrun-proto = { path = "../funrun-proto" }
+libc = "0.2"
 rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "raw_value"] }

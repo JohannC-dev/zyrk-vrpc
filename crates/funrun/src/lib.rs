@@ -6,6 +6,7 @@ pub mod attempt;
 pub mod engine;
 pub mod error;
 pub mod events;
+pub mod live_index;
 pub mod model;
 pub mod policy;
 pub mod prices;

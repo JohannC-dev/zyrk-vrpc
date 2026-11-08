@@ -646,11 +646,14 @@ dependencies = [
  "history-columns",
  "landlock",
  "libc",
+ "rusqlite",
  "seccompiler",
  "serde",
  "serde_json",
  "tempfile",
+ "token-history",
  "v8",
+ "zstd",
 ]
 
 [[package]]
@@ -781,6 +784,7 @@ dependencies = [
  "anyhow",
  "bs58",
  "funrun-proto",
+ "libc",
  "rusqlite",
  "serde",
  "serde_json",

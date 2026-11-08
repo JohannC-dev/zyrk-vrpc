@@ -1,7 +1,7 @@
 //! Queries over sealed THP2 hours and the indexed open (unsealed) live hours.
 //! No operation or aggregate is copied to disk.
 use super::{
-    open::{LiveCoverage, OpenHours},
+    open::{LiveCoverage, LiveCurves, OpenHours},
     ops::{self, Op, SOL_MINT, Side},
 };
 use crate::{
@@ -666,10 +666,10 @@ fn scaled(s: &str) -> Result<i128> {
 pub fn volume_search(s: &Store, p: &Params) -> Result<Value> {
     search(s, None, p)
 }
-pub fn volume_search_live(s: &Store, o: &OpenHours, p: &Params) -> Result<Value> {
+pub fn volume_search_live(s: &Store, o: &dyn LiveCurves, p: &Params) -> Result<Value> {
     search(s, Some(o), p)
 }
-fn search(s: &Store, open: Option<&OpenHours>, p: &Params) -> Result<Value> {
+fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value> {
     let start = Instant::now();
     let live = open.map(|o| o.coverage(&s.hours)).unwrap_or_default();
     let since = integer(p, "since", -1)?;
@@ -836,10 +836,15 @@ fn search(s: &Store, open: Option<&OpenHours>, p: &Params) -> Result<Value> {
 pub fn token_totals(s: &mut Store, mint: &str, p: &Params) -> Result<Value> {
     totals(s, None, mint, p)
 }
-pub fn token_totals_live(s: &mut Store, o: &OpenHours, mint: &str, p: &Params) -> Result<Value> {
+pub fn token_totals_live(
+    s: &mut Store,
+    o: &dyn LiveCurves,
+    mint: &str,
+    p: &Params,
+) -> Result<Value> {
     totals(s, Some(o), mint, p)
 }
-fn totals(s: &mut Store, open: Option<&OpenHours>, mint: &str, p: &Params) -> Result<Value> {
+fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) -> Result<Value> {
     let start = Instant::now();
     let live = open.map(|o| o.coverage(&s.hours)).unwrap_or_default();
     let live_until = live.until.filter(|_| !live.hours.is_empty());

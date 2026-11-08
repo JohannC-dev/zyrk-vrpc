@@ -174,6 +174,102 @@ fn isolated_binary_reads_history_in_process() {
     fake.shutdown();
 }
 
+/// An empty THP2 store whose open hour `hour` holds `n` trades of wallet W.
+fn store_with_open_hour(dir: &std::path::Path, hour: i64, n: u64) {
+    use token_history::{serve::ops::SOL_MINT, thp2};
+    std::fs::create_dir_all(dir.join("live/sealed")).unwrap();
+    std::fs::write(dir.join("report.json"), r#"{"format":"THP2"}"#).unwrap();
+    let db = rusqlite::Connection::open(dir.join("index.sqlite")).unwrap();
+    db.execute_batch(thp2::SCHEMA).unwrap();
+    db.execute_batch("CREATE TABLE gaps(from_ms INTEGER,to_ms INTEGER,reason TEXT)")
+        .unwrap();
+    db.execute_batch(token_history::wallet_trades::SCHEMA)
+        .unwrap();
+    std::fs::write(dir.join("addrs.bin"), []).unwrap();
+    let h = 3_600_000;
+    let mut text = String::new();
+    for i in 0..n {
+        let ts = hour * h + i as i64 * 1000;
+        text += &json!({"mint":"M","pool":"pump","quoteMint":SOL_MINT,"decimals":6,"block":1,
+            "timestamp":ts,"txSigner":"W","action":"buy","_liveLine":i,"_receivedMs":ts,
+            "breakdown":[{"action":"buy","trader":"W","tokenAmount":2,"quoteAmount":0.5}]})
+        .to_string();
+        text.push('\n');
+    }
+    let journal = dir.join(format!("live/{}.jsonl.zst", thp2::hour_name(hour * h)));
+    std::fs::write(
+        journal,
+        zstd::stream::encode_all(text.as_bytes(), 3).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(dir.join("live/last_rx"), (hour * h + 1_800_000).to_string()).unwrap();
+}
+
+/// The open hour comes from the index published by `funrun-live-index`,
+/// mapped read-only under Landlock and seccomp; the sandbox cannot write it.
+#[test]
+fn isolated_binary_reads_open_hours_from_the_shared_index() {
+    let thp2 = tempfile::tempdir().unwrap();
+    let index = tempfile::tempdir().unwrap();
+    let hour = 500_000;
+    store_with_open_hour(thp2.path(), hour, 12);
+    history_columns::snapshot::Publisher::new(thp2.path(), index.path())
+        .unwrap()
+        .tick(token_history::serve::query::now_ms())
+        .unwrap();
+    let Some(_) = probe(thp2.path(), "required") else {
+        return;
+    };
+    let output = Command::new(env!("CARGO_BIN_EXE_funrun-sandbox"))
+        .args(["--probe", "--history-dir", thp2.path().to_str().unwrap()])
+        .args(["--live-index", index.path().to_str().unwrap()])
+        .output()
+        .unwrap();
+    let result: Value = serde_json::from_str(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["probe"]["read_live_index"], "ok");
+    assert!(
+        result["probe"]["write_live_index"]
+            .as_str()
+            .unwrap()
+            .starts_with("permission denied")
+    );
+    let mut fake = Fake::process(&[
+        "--workers",
+        "2",
+        "--history-dir",
+        thp2.path().to_str().unwrap(),
+        "--live-index",
+        index.path().to_str().unwrap(),
+    ]);
+    let window = format!(
+        "{{ sinceMs: {}, untilMs: {}, allowPartial: true }}",
+        hour * 3_600_000,
+        hour * 3_600_000 + 1_800_000
+    );
+    fake.load(
+        "p",
+        &program(&format!(
+            r#"sum: async (ctx) => {{
+                let n = 0, live = 0;
+                for await (const b of ctx.data.walletTrades("W", {window})) {{
+                    for (let i = 0; i < b.length; i++) n += b.tokenAmount[i];
+                    if (b.source === "live") live++;
+                }}
+                return [n, live];
+            }}"#
+        )),
+    )
+    .unwrap();
+    assert_eq!(fake.run("p", "sum", json!({})).ok(), &json!([24, 1]));
+    fake.shutdown();
+}
+
 #[test]
 fn the_orchestrator_can_always_kill_a_stuck_sandbox() {
     // The orchestrator's own wall limit is the last resort: SIGKILL works on

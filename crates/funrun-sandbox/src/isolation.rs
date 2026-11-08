@@ -4,8 +4,8 @@
 //! 1. [`before_threads`], while the process has a single thread: no core
 //!    dumps, not dumpable, rlimits, closed inherited descriptors, a new user +
 //!    network namespace (no interface but a down loopback), and Landlock (read
-//!    only on the THP2 directory, nothing else; no TCP; no signals or abstract
-//!    sockets outside the sandbox). Landlock only covers the calling thread
+//!    only on the THP2 directory and the shared open-hours index, nothing
+//!    else; no TCP; no signals or abstract sockets outside the sandbox). Landlock only covers the calling thread
 //!    and the threads it creates later, hence "before threads".
 //! 2. [`after_threads`], once V8 and every worker thread exist: a seccomp
 //!    allow-list on all threads. `socket`, `connect`, `execve`, `fork`,
@@ -33,8 +33,11 @@ pub enum NetNs {
 
 #[derive(Clone, Debug)]
 pub struct Isolation {
-    /// THP2 directory, the only path readable after Landlock.
+    /// THP2 directory, readable after Landlock.
     pub history_dir: Option<PathBuf>,
+    /// Open-hours index published by `funrun-live-index` (`Live::Snapshot`),
+    /// the only other path readable after Landlock.
+    pub live_index_dir: Option<PathBuf>,
     pub netns: NetNs,
     /// `RLIMIT_AS`. V8 reserves large virtual ranges (pointer cages, code
     /// ranges): keep it well above `sandbox_rss_bytes`, or leave it unset and
@@ -110,7 +113,12 @@ pub fn before_threads(config: &Isolation) -> io::Result<Report> {
         unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) },
         "PR_SET_NO_NEW_PRIVS",
     )?;
-    report.landlock = landlock(config.history_dir.as_ref())?;
+    let readable: Vec<&PathBuf> = config
+        .history_dir
+        .iter()
+        .chain(&config.live_index_dir)
+        .collect();
+    report.landlock = landlock(&readable)?;
     Ok(report)
 }
 
@@ -177,7 +185,7 @@ fn new_network_namespace() -> io::Result<()> {
     Ok(())
 }
 
-fn landlock(history_dir: Option<&PathBuf>) -> io::Result<String> {
+fn landlock(readable: &[&PathBuf]) -> io::Result<String> {
     use landlock::{
         ABI, Access, AccessFs, AccessNet, Ruleset, RulesetAttr, RulesetCreatedAttr, Scope,
         path_beneath_rules,
@@ -193,9 +201,9 @@ fn landlock(history_dir: Option<&PathBuf>) -> io::Result<String> {
         .map_err(err)?
         .create()
         .map_err(err)?;
-    if let Some(dir) = history_dir {
+    if !readable.is_empty() {
         ruleset = ruleset
-            .add_rules(path_beneath_rules([dir], AccessFs::from_read(abi)))
+            .add_rules(path_beneath_rules(readable, AccessFs::from_read(abi)))
             .map_err(err)?;
     }
     let status = ruleset.restrict_self().map_err(err)?;
@@ -339,23 +347,33 @@ fn allow_list(arch: TargetArch) -> io::Result<SeccompFilter> {
 
 /// Checks run by `funrun-sandbox --probe` after isolation; each value is
 /// `"ok"` or the error. Used by the tests and to check a deployment.
-pub fn probe(history_dir: Option<&PathBuf>) -> BTreeMap<&'static str, String> {
+pub fn probe(
+    history_dir: Option<&PathBuf>,
+    live_index_dir: Option<&PathBuf>,
+) -> BTreeMap<&'static str, String> {
     let mut out = BTreeMap::new();
     let result = |r: io::Result<()>| match r {
         Ok(()) => "ok".to_string(),
         Err(e) => e.kind().to_string() + ": " + &e.to_string(),
     };
-    if let Some(dir) = history_dir {
-        let readable = std::fs::read_dir(dir).and_then(|mut entries| {
+    let readable = |dir: &PathBuf| {
+        std::fs::read_dir(dir).and_then(|mut entries| {
             let first = entries.next().transpose()?;
             if let Some(entry) = first {
                 std::fs::read(entry.path())?;
             }
             Ok(())
-        });
-        out.insert("read_history", result(readable));
+        })
+    };
+    if let Some(dir) = history_dir {
+        out.insert("read_history", result(readable(dir)));
         let write = std::fs::write(dir.join("probe-write"), b"x");
         out.insert("write_history", result(write));
+    }
+    if let Some(dir) = live_index_dir {
+        out.insert("read_live_index", result(readable(dir)));
+        let write = std::fs::write(dir.join("probe-write"), b"x");
+        out.insert("write_live_index", result(write));
     }
     out.insert(
         "read_etc_passwd",

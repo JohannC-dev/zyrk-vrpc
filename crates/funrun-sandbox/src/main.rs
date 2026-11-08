@@ -2,13 +2,21 @@
 //!
 //! ```text
 //! funrun-sandbox [--fd N | --connect PATH] [--workers N] [--history-dir DIR]
-//!                [--live-tick-ms MS | --no-live] [--history-fixture FILE]
+//!                [--live-index DIR | --live-tick-ms MS | --no-live]
+//!                [--history-fixture FILE]
 //!                [--netns required|best-effort|off] [--address-space BYTES]
 //!                [--open-files N] [--no-isolation] [--probe]
 //! ```
 //! Without `--fd`/`--connect`, the launch convention of `funrun_proto::ipc`
 //! applies: connect to `$FUNRUN_SOCKET`, `$FUNRUN_PARALLEL` workers,
-//! history in `$FUNRUN_THP2_DIR` (flags win over the environment).
+//! history in `$FUNRUN_THP2_DIR`, the shared open-hours index in
+//! `$FUNRUN_LIVE_INDEX_DIR` (flags win over the environment).
+//!
+//! Open live hours: with a live index (published once for every sandbox by
+//! `funrun-live-index`), the sandbox maps it read-only; otherwise it indexes
+//! the journals itself every `--live-tick-ms` (default 100), which costs each
+//! process the whole index (~200 MB and ~16 s of CPU at startup for a full
+//! hour of the pump.fun firehose, see `history-columns/examples/live_cost.rs`).
 //! See `README.md` for the deployment requirements.
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
@@ -24,6 +32,10 @@ use funrun_sandbox::memory::{MemoryHistory, Unavailable};
 use funrun_sandbox::{SandboxConfig, Workers};
 use history_columns::{ColumnsReader, Live};
 
+/// Directory of the shared open-hours index (not in `funrun_proto::ipc::env`:
+/// optional, and only between the orchestrator and this binary).
+const LIVE_INDEX_DIR: &str = "FUNRUN_LIVE_INDEX_DIR";
+
 struct Args {
     fd: Option<i32>,
     connect: Option<PathBuf>,
@@ -32,6 +44,8 @@ struct Args {
     history_fixture: Option<PathBuf>,
     /// Interval of the open-hours index of this process; `None` = sealed only.
     live_tick: Option<Duration>,
+    /// Shared open-hours index (`Live::Snapshot`), preferred over `live_tick`.
+    live_index: Option<PathBuf>,
     netns: NetNs,
     address_space: Option<u64>,
     open_files: u64,
@@ -50,6 +64,7 @@ fn parse() -> Result<Args, String> {
         history_dir: var(env::THP2_DIR).map(PathBuf::from),
         history_fixture: None,
         live_tick: Some(Duration::from_millis(100)),
+        live_index: var(LIVE_INDEX_DIR).map(PathBuf::from),
         netns: NetNs::Required,
         address_space: None,
         open_files: 256,
@@ -69,6 +84,7 @@ fn parse() -> Result<Args, String> {
             "--live-tick-ms" => {
                 args.live_tick = Some(Duration::from_millis(number(value()?)?.max(10)))
             }
+            "--live-index" => args.live_index = Some(value()?.into()),
             "--no-live" => args.live_tick = None,
             "--netns" => {
                 args.netns = match value()?.as_str() {
@@ -133,6 +149,7 @@ fn run(args: Args) -> std::io::Result<()> {
     let mut report = if args.isolation {
         Some(isolation::before_threads(&Isolation {
             history_dir: args.history_dir.clone(),
+            live_index_dir: args.live_index.clone(),
             netns: args.netns,
             address_space_bytes: args.address_space,
             open_files: args.open_files,
@@ -141,12 +158,17 @@ fn run(args: Args) -> std::io::Result<()> {
     } else {
         None
     };
-    // Opened after Landlock (read-only on the THP2 directory, which is all
-    // it needs) and before seccomp (its live ticker is a thread).
+    // Opened after Landlock (read-only on the THP2 directory and the live
+    // index, which is all it needs) and before seccomp (a live ticker is a
+    // thread).
     let reader: Arc<dyn HistoryReader> = match (fixture, &args.history_dir) {
         (Some(fixture), _) => fixture,
         (None, Some(dir)) if !args.probe => {
-            let live = args.live_tick.map_or(Live::Off, Live::Ticker);
+            let live = match (&args.live_index, args.live_tick) {
+                (_, None) => Live::Off,
+                (Some(index), _) => Live::Snapshot(index.clone()),
+                (None, Some(every)) => Live::Ticker(every),
+            };
             match ColumnsReader::open(dir, live) {
                 Ok(reader) => Arc::new(reader),
                 Err(e) => {
@@ -177,7 +199,7 @@ fn run(args: Args) -> std::io::Result<()> {
         );
     }
     if args.probe {
-        let result = isolation::probe(args.history_dir.as_ref());
+        let result = isolation::probe(args.history_dir.as_ref(), args.live_index.as_ref());
         println!(
             "{}",
             serde_json::json!({ "report": report, "probe": result })
