@@ -10,6 +10,13 @@ import time
 import urllib.error
 import urllib.request
 
+# Compose services deployed by setting KEY to the image tag: image name and
+# containers, each mapped to whether it must report a healthy healthcheck.
+SERVICES = {
+    'RUST_SHA': ('rust', {'thp2-live': False, 'token-api': True}),
+    'FUNRUN_SHA': ('funrun', {'funrun': True}),
+}
+
 
 def api(method, path, payload=None):
     request = urllib.request.Request(
@@ -29,20 +36,22 @@ def api(method, path, payload=None):
         raise RuntimeError(f'Coolify request {method} {path} failed: HTTP {error.code}') from None
 
 
-def containers():
-    # The SSH key has a forced command on the host; it can only inspect this service.
+def containers(service):
+    # The SSH key has a forced command on the host (scripts/coolify-service-status.sh):
+    # it can only inspect the fixed containers of the service named here.
     result = subprocess.run([
         'ssh', '-F', '/dev/null', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
         '-o', 'StrictHostKeyChecking=yes', '-o', 'IdentitiesOnly=yes',
         '-o', 'UserKnownHostsFile=' + os.environ['COOLIFY_SERVICE_SSH_KNOWN_HOSTS_FILE'],
         '-i', os.environ['COOLIFY_SERVICE_SSH_KEY_FILE'],
-        os.environ['COOLIFY_SERVICE_SSH_TARGET'],
+        os.environ['COOLIFY_SERVICE_SSH_TARGET'], service,
     ], check=True, capture_output=True, text=True, timeout=30)
     return [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
 
 
-def service_ready(current, previous, uuid, sha):
-    expected = {'/' + name + '-' + uuid for name in ('thp2-live', 'token-api')}
+def service_ready(current, previous, uuid, sha, key='RUST_SHA'):
+    image, health_required = SERVICES[key]
+    expected = {'/' + name + '-' + uuid for name in health_required}
     names = {item['name'] for item in current}
     if not names <= expected or len(names) != len(current):
         raise ValueError('SSH verification returned unexpected containers')
@@ -51,10 +60,11 @@ def service_ready(current, previous, uuid, sha):
     old_ids = {item['id'] for item in previous}
     return all(
         item['id'] not in old_ids
-        and item['image'].endswith('/token-history-rust:' + sha)
+        and item['image'].endswith(f'/token-history-{image}:{sha}')
         and item['status'] == 'running'
         and (item['health'] == 'healthy' or
-             (item['name'].startswith('/thp2-live-') and item['health'] == 'none'))
+             (not health_required[item['name'][1:].removesuffix('-' + uuid)]
+              and item['health'] == 'none'))
         for item in current
     )
 
@@ -66,9 +76,12 @@ def deploy(kind, uuid, sha, key='RUST_SHA', *, attempts=120, interval=5):
         raise ValueError('invalid image sha')
     previous = []
     if kind == 'service':
+        if key not in SERVICES:
+            raise ValueError('unknown Compose service key')
+        service = SERVICES[key][0]
         # Fail before any mutation if the read-only verifier is not configured.
-        previous = containers()
-        service_ready(previous, previous, uuid, sha)
+        previous = containers(service)
+        service_ready(previous, previous, uuid, sha, key)
         api('PATCH', f'/services/{uuid}/envs', {'key': key, 'value': sha})
     else:
         api('PATCH', f'/applications/{uuid}', {'docker_registry_image_tag': sha})
@@ -96,14 +109,14 @@ def deploy(kind, uuid, sha, key='RUST_SHA', *, attempts=120, interval=5):
                 raise RuntimeError(f'Application deployment {status}')
         else:
             try:
-                current = containers()
+                current = containers(service)
             except subprocess.CalledProcessError as error:
                 if error.returncode != 1:
                     raise
                 # Docker inspect can race container recreation; the initial check passed.
                 current = None
-            if current is not None and service_ready(current, previous, uuid, sha):
-                print(f'Service deployed: both containers recreated with {sha}', flush=True)
+            if current is not None and service_ready(current, previous, uuid, sha, key):
+                print(f'Service deployed: every container recreated with {sha}', flush=True)
                 return
             status = 'container inspection pending' if current is None else json.dumps([
                 {field: item[field] for field in ('name', 'image', 'status', 'health')}

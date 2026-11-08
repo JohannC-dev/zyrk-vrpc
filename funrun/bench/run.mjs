@@ -1,7 +1,7 @@
 // Runs the walletBacktest workload of ./entry.ts on captured data:
 //   - V8 + columns: the SDK 0.2 program, fed hour batches (funrun v2);
 //   - V8 + JSON: the 0.1 path (JSON pages + zod) on V8;
-//   - QuickJS + JSON: the 0.1 path on QuickJS, like functions-runtime today
+//   - QuickJS + JSON: the 0.1 path on QuickJS, like the removed v1 runtime
 //     (only if the optional dependency quickjs-emscripten is installed).
 //
 //   node run.mjs [runs=3] [data/pages.json]

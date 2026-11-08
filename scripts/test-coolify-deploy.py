@@ -27,6 +27,12 @@ def snapshot(tag=SHA, generation='new', health='healthy'):
             for name in ('thp2-live', 'token-api')]
 
 
+def funrun_snapshot(tag=SHA, generation='new', health='healthy'):
+    return [dict(name=f'/funrun-{UUID}', id=f'funrun-{generation}',
+                 image=f'ghcr.io/johannc-dev/token-history-funrun:{tag}',
+                 status='running', health=health)]
+
+
 class DeploymentTests(unittest.TestCase):
     def setUp(self):
         self.requests = []
@@ -70,9 +76,11 @@ class DeploymentTests(unittest.TestCase):
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
 
-    def run_service(self, observations):
+    def run_service(self, observations, key='RUST_SHA'):
         with patch.object(deploy, 'containers', side_effect=observations) as probe:
-            deploy.deploy('service', UUID, SHA, attempts=3, interval=0)
+            deploy.deploy('service', UUID, SHA, key, attempts=3, interval=0)
+            self.assertEqual({call.args for call in probe.call_args_list},
+                             {(deploy.SERVICES[key][0],)})
             return probe.call_count
 
     def test_client_passes_filter_rejecting_default_python_user_agent(self):
@@ -152,6 +160,43 @@ class DeploymentTests(unittest.TestCase):
         self.reply['deployments'][0]['resource_uuid'] = 'unrelated'
         with self.assertRaises(ValueError):
             self.run_service([snapshot(generation='old')])
+
+    def test_funrun_waits_for_its_new_healthy_container(self):
+        old = funrun_snapshot('b' * 40, 'old')
+        self.assertEqual(self.run_service([old, old, funrun_snapshot(health='starting'),
+                                           funrun_snapshot()], 'FUNRUN_SHA'), 4)
+        self.assertEqual(self.requests[0], ('PATCH', f'/api/v1/services/{UUID}/envs',
+                                           {'key': 'FUNRUN_SHA', 'value': SHA}))
+
+    def test_funrun_without_healthcheck_does_not_count_as_ready(self):
+        with self.assertRaises(TimeoutError):
+            self.run_service([funrun_snapshot(generation='old')] + [funrun_snapshot(health='none')] * 3,
+                             'FUNRUN_SHA')
+
+    def test_funrun_rust_image_does_not_count(self):
+        wrong = funrun_snapshot()
+        wrong[0]['image'] = f'ghcr.io/johannc-dev/token-history-rust:{SHA}'
+        with self.assertRaises(TimeoutError):
+            self.run_service([funrun_snapshot(generation='old')] + [wrong] * 3, 'FUNRUN_SHA')
+
+    def test_funrun_verifier_rejects_rust_containers(self):
+        with self.assertRaises(ValueError):
+            self.run_service([snapshot()], 'FUNRUN_SHA')
+        self.assertEqual(self.requests, [])
+
+    def test_unknown_service_key_fails_before_mutation(self):
+        with patch.object(deploy, 'containers', side_effect=AssertionError('no SSH')):
+            with self.assertRaisesRegex(ValueError, 'unknown Compose service'):
+                deploy.deploy('service', UUID, SHA, 'FUNCTIONS_SHA', attempts=3, interval=0)
+        self.assertEqual(self.requests, [])
+
+    def test_verifier_names_the_service_to_inspect(self):
+        result = subprocess.CompletedProcess([], 0, stdout=json.dumps(funrun_snapshot()[0]) + '\n')
+        with patch.dict(os.environ, COOLIFY_SERVICE_SSH_TARGET='ci@host',
+                        COOLIFY_SERVICE_SSH_KEY_FILE='/key', COOLIFY_SERVICE_SSH_KNOWN_HOSTS_FILE='/hosts'), \
+                patch.object(deploy.subprocess, 'run', return_value=result) as run:
+            self.assertEqual(deploy.containers('funrun'), funrun_snapshot())
+        self.assertEqual(run.call_args.args[0][-2:], ['ci@host', 'funrun'])
 
     def application(self, states):
         self.reply['deployments'][0]['deployment_uuid'] = 'deployment123'

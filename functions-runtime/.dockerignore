@@ -1,8 +1,0 @@
-node_modules
-dist
-.functions
-*.sqlite*
-sdk/node_modules
-sdk/dist
-*.tgz
-sdk/*.tgz
