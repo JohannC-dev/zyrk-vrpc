@@ -48,7 +48,6 @@ pub(crate) struct Active {
 #[derive(Default)]
 struct EngineState {
     active: HashMap<String, Active>,
-    deploying: HashSet<(String, String)>,
     /// Executions blocked in `ctx.jobs.wait`, per account.
     waiting: HashMap<String, u32>,
     stopping: bool,
@@ -65,6 +64,9 @@ pub struct Engine {
     /// Bumped whenever a job changes status (`ctx.jobs.wait` listens to it).
     changed: watch::Sender<u64>,
     state: Mutex<EngineState>,
+    /// Programs being deployed. Its own lock, never held while taking
+    /// another: event delivery reads it inside database transactions.
+    deploying: Mutex<HashSet<(String, String)>>,
 }
 
 struct DeployGuard<'a> {
@@ -74,7 +76,7 @@ struct DeployGuard<'a> {
 
 impl Drop for DeployGuard<'_> {
     fn drop(&mut self) {
-        self.engine.lock().deploying.remove(&self.key);
+        self.engine.deploying_set().remove(&self.key);
     }
 }
 
@@ -94,6 +96,7 @@ impl Engine {
             wake: Arc::new(Notify::new()),
             changed: watch::channel(0).0,
             state: Mutex::new(EngineState::default()),
+            deploying: Mutex::new(HashSet::new()),
         });
         engine.recover()?;
         Ok(engine)
@@ -141,9 +144,12 @@ impl Engine {
     /// Whether a deployment of the program is running: it then accepts no
     /// launches, pauses or event deliveries.
     pub fn is_deploying(&self, account: &str, program: &str) -> bool {
-        self.lock()
-            .deploying
+        self.deploying_set()
             .contains(&(account.to_string(), program.to_string()))
+    }
+
+    fn deploying_set(&self) -> MutexGuard<'_, HashSet<(String, String)>> {
+        self.deploying.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Ids of the attempts running now.
@@ -201,11 +207,10 @@ impl Engine {
         self.authorize(account).await?;
         let key = (account.to_string(), program.to_string());
         {
-            let mut state = self.lock();
-            if state.stopping {
+            if self.lock().stopping {
                 return Err(fault(Kind::Infrastructure, "service_stopping").into());
             }
-            if !state.deploying.insert(key.clone()) {
+            if !self.deploying_set().insert(key.clone()) {
                 return Err(fault(Kind::Program, "deployment_in_progress").into());
             }
         }
@@ -617,7 +622,7 @@ impl Engine {
                 for a in state.active.values() {
                     *running.entry(a.job.account.clone()).or_default() += 1;
                 }
-                let deploying = state.deploying.clone();
+                let deploying = self.deploying_set().clone();
                 let pool = self.pool.clone();
                 state.turns.next(&mut queues, |job: &Job| {
                     running.get(&job.account).copied().unwrap_or(0) < parallel
@@ -664,9 +669,7 @@ impl Engine {
             if state.stopping
                 || busy >= parallel
                 || state.active.len() >= self.options.max_running
-                || state
-                    .deploying
-                    .contains(&(job.account.clone(), job.program.clone()))
+                || self.is_deploying(&job.account, &job.program)
             {
                 return;
             }
