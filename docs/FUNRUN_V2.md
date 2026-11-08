@@ -14,6 +14,7 @@ same result in every variant:
 | QuickJS + JSON (v1 today) | ~0.95 s | ~1.7 s | ~2.9 s |
 | V8 + JSON | ~0.15 s | ~0.18 s | ~0.35 s |
 | V8 + columns | ~0.02 s | ~0.17 s | ~0.19 s |
+| **funrun-sandbox** (isolated, `ctx.data` columns) | ~0.02 s | ~0.13 s | **~0.15 s** |
 
 Data for the same backtest: 28.8 MB of JSON, 2.1 MB in columns. v1 also pays
 ~0.5 s per execution (a new Node process, QuickJS load, bundle evaluation) and
@@ -117,6 +118,23 @@ package `token-history` stays the THP2 library and binaries;
 - Guest globals: ECMAScript built-ins, `TextEncoder/TextDecoder`,
   `structuredClone`, `console` → `ctx.log`, `crypto.getRandomValues`.
   Nothing else.
+
+#### Executor results (2026-11-08, `crates/funrun-sandbox/README.md`)
+
+- Same walletBacktest in the release sandbox with full OS isolation, read
+  through `ctx.data.walletTrades/tokenTrades` (213 hourly batches, 3.4 MB of
+  columns moved into V8 without copy): **~150–165 ms end to end** per run,
+  identical result. A fresh context (bootstrap + bundle evaluation, code
+  cache from `Load`): **~0.5 ms**. Process start: ~20 ms. Peak live heap
+  34 MB; RSS 106 MB after one run, 423 MB with 8 runs at once (404 ms).
+- V8: prebuilt rusty_v8 `=152.2.0`, archive pinned by sha256 in the
+  Dockerfile (`RUSTY_V8_ARCHIVE` + `RUSTY_V8_ARCHIVE_SHA256`).
+- Docker: the funrun container needs `seccomp=unconfined` (Docker's default
+  profile refuses `unshare`, so no network namespace; every sandbox installs
+  its own stricter filter). Landlock and the sandbox seccomp work in the
+  default container. `funrun-sandbox --probe` checks a deployment.
+- Also removed from guest globals: `WebAssembly`, `SharedArrayBuffer`,
+  `FinalizationRegistry` (callbacks outside any execution).
 
 ### Guest API, SDK 0.2 (sdk thread writes the `.d.ts`; this is the shape)
 

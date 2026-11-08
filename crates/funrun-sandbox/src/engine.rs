@@ -1,0 +1,127 @@
+//! Process-wide V8 setup and the array buffer allocator with a budget.
+use std::ffi::c_void;
+use std::sync::Once;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// V8 flags of every sandbox (V8 ignores every flag after an unknown one and
+/// says so on stderr: check it after an upgrade):
+/// - no `%` natives syntax, no `gc()` (V8 defaults, made explicit);
+/// - JIT on: `--jitless` would cost most of the speed we came for.
+///
+/// WebAssembly is refused per isolate ([`deny_wasm`]) and its global removed.
+pub const V8_FLAGS: &str = "--no-allow-natives-syntax --no-expose-gc";
+
+/// Refuses every WebAssembly compilation (not decided yet, see `docs/FUNRUN_V2.md`).
+///
+/// # Safety
+/// Called by V8 only (`Isolate::set_allow_wasm_code_generation_callback`).
+pub unsafe extern "C" fn deny_wasm(
+    _context: v8::Local<v8::Context>,
+    _source: v8::Local<v8::String>,
+) -> bool {
+    false
+}
+
+static INIT: Once = Once::new();
+
+/// Initializes V8 once per process. `threads` is the size of V8's own
+/// background pool (GC, concurrent compilation). Call it before the seccomp
+/// filter: the platform creates its threads here.
+pub fn init_v8(threads: usize) {
+    INIT.call_once(|| {
+        v8::V8::set_flags_from_string(V8_FLAGS);
+        let platform = v8::new_default_platform(threads as u32, false).make_shared();
+        v8::V8::initialize_platform(platform);
+        v8::V8::initialize();
+    });
+}
+
+/// Budget of `ArrayBuffer` memory of one isolate. V8 does not count array
+/// buffer contents in its heap limit, so without this a guest could allocate
+/// `new ArrayBuffer(2 ** 31)` many times. Over budget, allocation returns
+/// null and the guest gets a catchable `RangeError`.
+pub struct BufferBudget {
+    used: AtomicUsize,
+    limit: usize,
+}
+
+impl BufferBudget {
+    pub fn used(&self) -> usize {
+        self.used.load(Ordering::Relaxed)
+    }
+
+    fn reserve(&self, len: usize) -> bool {
+        let mut used = self.used.load(Ordering::Relaxed);
+        loop {
+            let Some(next) = used.checked_add(len).filter(|n| *n <= self.limit) else {
+                return false;
+            };
+            match self
+                .used
+                .compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(actual) => used = actual,
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn budget_allocate(budget: &BufferBudget, len: usize) -> *mut c_void {
+    if !budget.reserve(len) {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: calloc with any size is sound; null is handled by V8.
+    let ptr = unsafe { libc::calloc(len.max(1), 1) };
+    if ptr.is_null() {
+        budget.used.fetch_sub(len, Ordering::Relaxed);
+    }
+    ptr
+}
+
+unsafe extern "C" fn budget_allocate_uninitialized(
+    budget: &BufferBudget,
+    len: usize,
+) -> *mut c_void {
+    if !budget.reserve(len) {
+        return std::ptr::null_mut();
+    }
+    // SAFETY: as above.
+    let ptr = unsafe { libc::malloc(len.max(1)) };
+    if ptr.is_null() {
+        budget.used.fetch_sub(len, Ordering::Relaxed);
+    }
+    ptr
+}
+
+unsafe extern "C" fn budget_free(budget: &BufferBudget, data: *mut c_void, len: usize) {
+    // SAFETY: `data` came from budget_allocate*.
+    unsafe { libc::free(data) };
+    budget.used.fetch_sub(len, Ordering::Relaxed);
+}
+
+unsafe extern "C" fn budget_drop(budget: *const BufferBudget) {
+    // SAFETY: the handle is the `Arc::into_raw` of `buffer_allocator`.
+    drop(unsafe { std::sync::Arc::from_raw(budget) });
+}
+
+static BUDGET_VTABLE: v8::RustAllocatorVtable<BufferBudget> = v8::RustAllocatorVtable {
+    allocate: budget_allocate,
+    allocate_uninitialized: budget_allocate_uninitialized,
+    free: budget_free,
+    drop: budget_drop,
+};
+
+/// An allocator for one isolate and a handle to read its usage.
+pub fn buffer_allocator(
+    limit: usize,
+) -> (v8::UniqueRef<v8::Allocator>, std::sync::Arc<BufferBudget>) {
+    let budget = std::sync::Arc::new(BufferBudget {
+        used: AtomicUsize::new(0),
+        limit,
+    });
+    let handle = std::sync::Arc::into_raw(budget.clone());
+    // SAFETY: the vtable is 'static and the handle stays alive until `drop`.
+    let allocator = unsafe { v8::new_rust_allocator(handle, &BUDGET_VTABLE) };
+    (allocator, budget)
+}
