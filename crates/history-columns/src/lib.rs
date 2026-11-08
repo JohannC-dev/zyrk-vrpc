@@ -1,0 +1,506 @@
+//! `funrun_proto::columns::HistoryReader` straight over the THP2 files.
+//!
+//! One `read_hour` returns the operations of one stored hour, in provider
+//! order `(hour, line, op)`, as columns. It follows the rules of
+//! `serve::query::page` (same sources, filters, rejected-operation counting
+//! and coverage), so a guest iterating the hours of a window sees exactly the
+//! operations the paginated HTTP route returns; `tests/equivalence.rs` checks
+//! it on the same stores.
+//!
+//! What it does not do: build a `serde_json::Value` per row, hash ids, or
+//! hold a SQLite read transaction while it decompresses. Each call reads the
+//! index in short transactions (a few primary-key lookups each) and the block
+//! files outside them; a sealed hour whose index row changes meanwhile is read
+//! again (see [`sealed`]).
+//!
+//! Open (unsealed) live hours come from `serve::open::OpenHours`, which is
+//! rebuilt from the journal files by whichever process reads them: the
+//! sandbox keeps its own (see [`Live`]).
+use anyhow::Result;
+use funrun_proto::columns::{
+    BatchSource, HistoryReader, ReadError, ReadRequest, ReadResult, Scope, SideFilter,
+};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::JoinHandle,
+    time::Duration,
+};
+use token_history::{
+    serve::{
+        open::{LiveCoverage, OpenHours},
+        query::{self, ApiError, MAX_WINDOW_MS},
+    },
+    thp2::{Store, parse_entries, parse_postings},
+    wallet_trades,
+};
+
+mod batch;
+mod row;
+mod sealed;
+
+pub use batch::batch_bytes;
+
+pub const HOUR: i64 = 3_600_000;
+
+/// Where the open live hours come from.
+pub enum Live {
+    /// Sealed hours only.
+    Off,
+    /// An index ticked by the caller (`token-api`, tests).
+    Shared(Arc<OpenHours>),
+    /// The reader keeps its own index, ticked by a thread at this interval.
+    /// `OpenHours::tick` only reads files (`live/*.jsonl.zst`, `live/last_rx`,
+    /// `live/sealed/`, the index read-only), so a read-only sandbox can run it.
+    Ticker(Duration),
+}
+
+struct Ticker {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// A read connection with the hour list it last saw.
+struct Conn {
+    store: Store,
+    version: Option<i64>,
+}
+
+pub struct ColumnsReader {
+    dir: PathBuf,
+    open: Option<Arc<OpenHours>>,
+    pool: Mutex<Vec<Conn>>,
+    _ticker: Option<Ticker>,
+}
+
+const POOL: usize = 16;
+
+impl ColumnsReader {
+    pub fn open(dir: &Path, live: Live) -> Result<Self> {
+        let (open, ticker) = match live {
+            Live::Off => (None, None),
+            Live::Shared(o) => (Some(o), None),
+            Live::Ticker(every) => {
+                let o = Arc::new(OpenHours::new());
+                let stop = Arc::new(AtomicBool::new(false));
+                let handle = {
+                    let (o, stop, dir) = (o.clone(), stop.clone(), dir.to_owned());
+                    std::thread::Builder::new()
+                        .name("history-columns-live".into())
+                        .spawn(move || {
+                            while !stop.load(Ordering::Relaxed) {
+                                // Errors stay inside the index (last good state served).
+                                let _ = o.tick(&dir, query::now_ms());
+                                std::thread::sleep(every);
+                            }
+                        })?
+                };
+                (
+                    Some(o),
+                    Some(Ticker {
+                        stop,
+                        handle: Some(handle),
+                    }),
+                )
+            }
+        };
+        let reader = Self {
+            dir: dir.to_owned(),
+            open,
+            pool: Mutex::new(Vec::new()),
+            _ticker: ticker,
+        };
+        // Fail early on a directory that is not a THP2 store.
+        let c = reader.conn()?;
+        reader.give(c);
+        Ok(reader)
+    }
+
+    fn conn(&self) -> Result<Conn> {
+        if let Some(c) = self.pool.lock().unwrap().pop() {
+            return Ok(c);
+        }
+        Ok(Conn {
+            store: Store::open(&self.dir)?,
+            version: None,
+        })
+    }
+    fn give(&self, c: Conn) {
+        let mut pool = self.pool.lock().unwrap();
+        if pool.len() < POOL {
+            pool.push(c);
+        }
+    }
+
+    fn read(&self, r: &ReadRequest) -> ReadResult {
+        let (key, wallet) = match &r.scope {
+            Scope::Wallet(w) => (w.as_str(), true),
+            Scope::Token(m) => (m.as_str(), false),
+        };
+        let (since, until) = (r.since_ms, r.until_ms);
+        if since < 0 || until <= since || until.saturating_sub(since) > MAX_WINDOW_MS {
+            return Err(error(
+                "invalid_window",
+                format!(
+                    "window must be non-empty, start at 0 or later and span at most {MAX_WINDOW_MS} ms"
+                ),
+                None,
+            ));
+        }
+        let t = Target {
+            key,
+            wallet,
+            side: r.side,
+            since,
+            until,
+            with_signatures: r.with_signatures,
+        };
+        let mut c = self.conn().map_err(read_error)?;
+        let out = self.read_with(&mut c, &t, r);
+        // A connection whose read failed for a storage reason is not reused.
+        if out.as_ref().is_ok()
+            || out
+                .as_ref()
+                .is_err_and(|e| !STORAGE.contains(&e.code.as_str()))
+        {
+            self.give(c);
+        }
+        out
+    }
+
+    fn read_with(&self, c: &mut Conn, t: &Target, r: &ReadRequest) -> ReadResult {
+        let plan = self.plan(c, t).map_err(read_error)?;
+        require(&plan.coverage, r.allow_partial)?;
+        let (first, last) = (
+            t.since.div_euclid(HOUR) - 1,
+            (t.until - 1).div_euclid(HOUR) + 1,
+        );
+        // Sealed hours win over a journal still lingering after its seal.
+        let mut sources: BTreeMap<i64, BatchSource> = BTreeMap::new();
+        for h in &plan.sealed {
+            sources.insert(*h, BatchSource::Sealed);
+        }
+        for h in &plan.live.hours {
+            sources.entry(*h).or_insert(BatchSource::Live);
+        }
+        let first = first.max(r.after_hour.map_or(i64::MIN, |a| a.saturating_add(1)));
+        if first > last {
+            return Ok(None);
+        }
+        let mut ext = HashMap::new();
+        for (&hour, &source) in sources.range(first..=last) {
+            let scan = match source {
+                BatchSource::Sealed => {
+                    match sealed::hour(c, &self.dir, t, hour, plan.id, plan.table, &mut ext)
+                        .map_err(read_error)?
+                    {
+                        Some(scan) => scan,
+                        // Removed since the plan: nothing stored there any more.
+                        None => continue,
+                    }
+                }
+                BatchSource::Live => self.live_hour(t, hour).map_err(read_error)?,
+            };
+            if scan.is_empty() {
+                continue;
+            }
+            let skipped = scan.skipped();
+            if skipped > 0 && !r.allow_partial {
+                return Err(error(
+                    "partial_coverage",
+                    format!(
+                        "hour {hour} holds {skipped} operation(s) of this scope that normalization rejects; retry with allowPartial"
+                    ),
+                    None,
+                ));
+            }
+            let complete = skipped == 0 && hour_complete(&plan.coverage, hour, t.since, t.until);
+            return Ok(Some(scan.finish(hour, source, complete)));
+        }
+        Ok(None)
+    }
+
+    /// One short read transaction: hour list, coverage, postings, table readiness.
+    fn plan(&self, c: &mut Conn, t: &Target) -> Result<Plan> {
+        c.store.db.execute_batch("BEGIN")?;
+        let plan = self.plan_in(c, t);
+        let end = c
+            .store
+            .db
+            .execute_batch(if plan.is_ok() { "COMMIT" } else { "ROLLBACK" });
+        let plan = plan?;
+        end?;
+        Ok(plan)
+    }
+
+    fn plan_in(&self, c: &mut Conn, t: &Target) -> Result<Plan> {
+        let version: i64 = c
+            .store
+            .db
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        if c.version != Some(version) {
+            reload_hours(&mut c.store)?;
+            c.version = Some(version);
+        }
+        let s = &c.store;
+        let live = self
+            .open
+            .as_ref()
+            .map(|o| o.coverage(&s.hours))
+            .unwrap_or_default();
+        let coverage = query::coverage_live(s, &live, t.since, t.until)?;
+        let id = s.id(t.key)?;
+        let mut sealed = BTreeSet::new();
+        if let Some(id) = id {
+            let sql = if t.wallet {
+                "SELECT day,postings FROM wallet_days WHERE wallet=?1 AND day>=?2 AND day<=?3"
+            } else {
+                "SELECT day,blocks FROM token_days WHERE mint=?1 AND day>=?2 AND day<=?3"
+            };
+            let mut st = s.db.prepare_cached(sql)?;
+            let mut q = st.query(rusqlite::params![
+                id,
+                t.since / HOUR / 24 - 1,
+                t.until / HOUR / 24 + 1
+            ])?;
+            while let Some(row) = q.next()? {
+                let (day, data): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
+                if t.wallet {
+                    for (h, _, roles) in parse_postings(&data)? {
+                        if roles & 3 != 0 {
+                            sealed.insert(day * 24 + h as i64);
+                        }
+                    }
+                } else {
+                    for e in parse_entries(&data, 4)? {
+                        sealed.insert(day * 24 + e[0] as i64);
+                    }
+                }
+            }
+        }
+        // Same hour range and rule as `wallet_index::Index::new`.
+        let table = t.wallet
+            && wallet_trades::ready_range(
+                &s.db,
+                (t.since / HOUR / 24 - 1) * 24,
+                (t.until / HOUR / 24 + 2) * 24,
+            )?;
+        Ok(Plan {
+            live,
+            coverage,
+            id,
+            sealed,
+            table,
+        })
+    }
+
+    fn live_hour(&self, t: &Target, hour: i64) -> Result<batch::Scan> {
+        let mut scan = batch::Scan::new(t);
+        let Some(open) = &self.open else {
+            return Ok(scan);
+        };
+        let Some(postings) = open.postings(hour, t.key, t.wallet) else {
+            return Ok(scan);
+        };
+        let mut frame: Option<(u32, Arc<Vec<u8>>)> = None;
+        for r in &postings.refs {
+            if frame.as_ref().is_none_or(|f| f.0 != r.frame) {
+                frame = Some((r.frame, open.frame(&postings, r.frame)?.0));
+            }
+            let raw = &frame.as_ref().unwrap().1;
+            let line = raw
+                .get(r.start as usize..(r.start + r.len) as usize)
+                .ok_or_else(|| anyhow::anyhow!("journal row out of frame"))?;
+            let row = row::from_json(line)?;
+            // Journal rows always carry a line: (blk, pos) is never used.
+            scan.row(t, hour, &row, (r.frame, 0), None)?;
+        }
+        Ok(scan)
+    }
+}
+
+struct Plan {
+    live: LiveCoverage,
+    coverage: Value,
+    id: Option<u32>,
+    /// Stored hours with postings of the scope around the window.
+    sealed: BTreeSet<i64>,
+    /// Sealed wallet hours read through `wallet_trades`.
+    table: bool,
+}
+
+/// What one read selects.
+pub(crate) struct Target<'a> {
+    pub key: &'a str,
+    pub wallet: bool,
+    pub side: SideFilter,
+    pub since: i64,
+    pub until: i64,
+    pub with_signatures: bool,
+}
+impl Target<'_> {
+    /// Side code: 0 buy, 1 sell.
+    pub fn accepts(&self, side: u8) -> bool {
+        match self.side {
+            SideFilter::Any => true,
+            SideFilter::Buy => side == 0,
+            SideFilter::Sell => side == 1,
+        }
+    }
+    pub fn in_window(&self, ts: i64) -> bool {
+        (self.since..self.until).contains(&ts)
+    }
+}
+
+/// `Store::open_inner`'s hour list, read again after another connection committed.
+fn reload_hours(s: &mut Store) -> Result<()> {
+    let mut hours = HashMap::new();
+    let mut widths = HashMap::new();
+    let mut st =
+        s.db.prepare_cached("SELECT hour,name,rows,sig_bytes FROM hours")?;
+    let mut q = st.query([])?;
+    while let Some(r) = q.next()? {
+        let (hour, name, rows, sig): (i64, String, u64, u64) =
+            (r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?);
+        let w =
+            sealed::width(rows, sig).ok_or_else(|| anyhow::anyhow!("signature width of {name}"))?;
+        hours.insert(hour, name);
+        widths.insert(hour, w);
+    }
+    drop(q);
+    drop(st);
+    s.hours = hours;
+    s.widths = widths;
+    Ok(())
+}
+
+/// `query::require_coverage` as a read error.
+fn require(cov: &Value, allow_partial: bool) -> Result<(), ReadError> {
+    if cov["complete"] == true || allow_partial {
+        return Ok(());
+    }
+    if cov["preparing"] == true {
+        // `query::retry_after`: only the live edge (≤ 2 s) is missing.
+        let edge = cov["gaps"].as_array().is_some_and(Vec::is_empty)
+            && cov["beforeRetention"] == false
+            && cov["liveUntilMs"]
+                .as_i64()
+                .zip(cov["untilMs"].as_i64())
+                .is_some_and(|(served, until)| until - served <= 2000);
+        return Err(error(
+            "history_preparing",
+            "History for the requested period is still being prepared. Please retry later, or read with allowPartial.".into(),
+            Some(if edge { 1000 } else { 30_000 }),
+        ));
+    }
+    Err(error(
+        "partial_coverage",
+        format!("the window is not fully covered; retry with allowPartial (coverage: {cov})"),
+        None,
+    ))
+}
+
+/// `coverage_live(...)["complete"]` of the part of the window in `hour`,
+/// derived from the window's coverage (same gaps, horizon and live edge).
+fn hour_complete(cov: &Value, hour: i64, since: i64, until: i64) -> bool {
+    let (a, b) = (since.max(hour * HOUR), until.min((hour + 1) * HOUR));
+    if a >= b {
+        // Rows stored in a neighbouring hour's file: the window decides.
+        return cov["complete"] == true;
+    }
+    let horizon = cov["retentionHorizonMs"].as_i64().unwrap_or(i64::MAX);
+    let sealed = cov["sealedUntilMs"].as_i64().unwrap_or(0);
+    let served = cov["liveUntilMs"]
+        .as_i64()
+        .map_or(sealed, |u| u.max(sealed));
+    let gap = cov["gaps"].as_array().is_none_or(|gaps| {
+        gaps.iter().any(|g| {
+            g["fromMs"].as_i64().is_none_or(|f| f < b) && g["toMs"].as_i64().is_none_or(|t| t > a)
+        })
+    });
+    a >= horizon && b <= served && !gap
+}
+
+const STORAGE: [&str; 2] = ["storage_busy", "history_unavailable"];
+
+fn error(code: &str, message: String, retry_after_ms: Option<u64>) -> ReadError {
+    ReadError {
+        code: code.into(),
+        message,
+        retry_after_ms,
+    }
+}
+
+/// Stable codes for guest code; anything unexpected is `history_unavailable`.
+fn read_error(e: anyhow::Error) -> ReadError {
+    if let Some(a) = e.downcast_ref::<ApiError>() {
+        let message = a.detail["message"]
+            .as_str()
+            .map_or_else(|| format!("{} {}", a.code, a.detail), str::to_owned);
+        let retry = a.detail["retryAfterSeconds"].as_u64().map(|s| s * 1000);
+        return error(a.code, message, retry);
+    }
+    if e.is::<sealed::Changed>() {
+        return error(
+            "storage_busy",
+            "History is being updated. Please retry shortly.".into(),
+            Some(1000),
+        );
+    }
+    let busy = e.chain().any(|cause| {
+        matches!(cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(code, _))
+                if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+    });
+    if busy {
+        return error(
+            "storage_busy",
+            "History is being updated. Please retry shortly.".into(),
+            Some(5000),
+        );
+    }
+    error("history_unavailable", format!("{e:#}"), Some(5000))
+}
+
+impl HistoryReader for ColumnsReader {
+    fn read_hour(&self, request: &ReadRequest) -> ReadResult {
+        self.read(request)
+    }
+
+    fn token_totals(&self, mint: &str, quote: Option<&str>) -> Result<Value, ReadError> {
+        // Statement-level reads (no snapshot transaction held for the request).
+        let mut s = Store::open(&self.dir).map_err(read_error)?;
+        let mut p = query::Params::new();
+        if let Some(q) = quote {
+            p.insert("quote".into(), q.into());
+        }
+        match &self.open {
+            Some(o) => query::token_totals_live(&mut s, o, mint, &p),
+            None => query::token_totals(&mut s, mint, &p),
+        }
+        .map_err(read_error)
+    }
+
+    fn volume_search(&self, params: &[(String, String)]) -> Result<Value, ReadError> {
+        let s = Store::open(&self.dir).map_err(read_error)?;
+        let p: query::Params = params.iter().cloned().collect();
+        match &self.open {
+            Some(o) => query::volume_search_live(&s, o, &p),
+            None => query::volume_search(&s, &p),
+        }
+        .map_err(read_error)
+    }
+}

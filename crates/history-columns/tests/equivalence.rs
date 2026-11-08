@@ -1,0 +1,580 @@
+//! `read_hour`, hour after hour, returns exactly the operations of
+//! `query::page`, page after page: same order, fields, rejected-operation
+//! counts and errors, on sealed hours (through `wallet_trades` and through the
+//! block scan) and on open live hours.
+mod support;
+use anyhow::Result;
+use funrun_proto::columns::{BatchSource, HistoryReader, Scope, SideFilter};
+use history_columns::{ColumnsReader, Live};
+use serde_json::{Value, json};
+use std::{collections::BTreeMap, sync::Arc};
+use support::*;
+use token_history::{
+    serve::{
+        open::OpenHours,
+        ops::USDC_MINT,
+        query::{self, now_ms},
+    },
+    thp2::Store,
+};
+
+/// Far from now, so coverage does not depend on the clock (unmanaged store).
+const H0: i64 = 500_000;
+const MIN: i64 = 60_000;
+
+fn bot() -> String {
+    address("bot", 0)
+}
+fn alice() -> String {
+    address("wallet", 1)
+}
+fn bob() -> String {
+    address("wallet", 2)
+}
+fn mint(i: u64) -> String {
+    address("mint", i)
+}
+
+/// Rows of one hour: mints A (busy), B and C (clean), a bot trading
+/// everywhere, rejected operations of several kinds.
+fn hour_rows(hour: i64, lines: u64) -> Vec<Value> {
+    let (bot, alice, bob) = (bot(), alice(), bob());
+    let mut rows = Vec::new();
+    for i in 0..lines {
+        let ts = hour * H + i as i64 * MIN + 500;
+        let m = match i % 6 {
+            0 => mint(1),
+            5 => mint(2),
+            _ => mint(0),
+        };
+        let ops: Vec<(&str, &str, &str, &str)> = if m == mint(2) {
+            vec![
+                ("buy", &bob, "5", "0.000000001"),
+                ("sell", &bot, "7.5", "0.2"),
+            ]
+        } else {
+            match i % 5 {
+                0 => vec![
+                    ("buy", &bot, "1000.5", "1.25"),
+                    ("sell", &alice, "20", "0.5"),
+                ],
+                1 => vec![("sell", &bot, "300", "0.125")],
+                // Not exact at 6 decimals: rejected.
+                2 => vec![("buy", &alice, "1.0000001", "0.1")],
+                // Not a trade: rejected for the token, ignored for the wallet.
+                3 => vec![("add", &bot, "1", "1")],
+                _ => vec![("buy", &bob, "5", "0.000000001")],
+            }
+        };
+        let mut r = trade(&m, ts, i, &ops);
+        if i % 2 == 1 {
+            // A router signs: the trader is not elided.
+            r["txSigner"] = address("router", 0).into();
+        }
+        if i % 7 == 3 {
+            r["priceSol"] = serde_json::from_str("1e-7").unwrap();
+            r.as_object_mut().unwrap().remove("quotePriceUsd");
+        }
+        rows.push(r);
+    }
+    rows
+}
+
+/// Unusual rows stored in hour `hour`.
+fn odd_rows(hour: i64) -> Vec<Value> {
+    let (bot, alice) = (bot(), alice());
+    let a = mint(0);
+    let mut rows = Vec::new();
+    // Unknown pool: every operation rejected.
+    let mut r = trade(&a, hour * H + 2 * MIN, 900, &[("buy", &bot, "1", "0.1")]);
+    r["pool"] = "raydium".into();
+    rows.push(r);
+    // No provider line.
+    let mut r = trade(&a, hour * H + 4 * MIN, 902, &[("sell", &bot, "1", "0.1")]);
+    r.as_object_mut().unwrap().remove("_archiveLine");
+    rows.push(r);
+    // A create whose initial buy is not broken down.
+    rows.push(
+        json!({"mint":a,"pool":"pump","action":"create","initialBuy":5,"timestamp":hour*H+5*MIN,
+        "_archiveLine":903,"block":1,"quoteMint":token_history::serve::ops::SOL_MINT,"decimals":6}),
+    );
+    // Stored here, timestamped in the previous hour (handoff).
+    rows.push(trade(
+        &a,
+        hour * H - 30_000,
+        904,
+        &[("buy", &bot, "2", "0.2")],
+    ));
+    // USDC quote without quoteDecimals, bonding curve, no poolId.
+    let mut r = trade(
+        &mint(1),
+        hour * H + 6 * MIN,
+        905,
+        &[("buy", &alice, "3", "1.5")],
+    );
+    r["quoteMint"] = USDC_MINT.into();
+    r["pool"] = "pump".into();
+    r.as_object_mut().unwrap().remove("poolId");
+    rows.push(r);
+    // Unknown quote with its decimals; a signature kept verbatim in the row.
+    let mut r = trade(
+        &mint(1),
+        hour * H + 7 * MIN,
+        906,
+        &[("sell", &alice, "3", "1.5")],
+    );
+    r["quoteMint"] = address("quote", 0).into();
+    r["quoteDecimals"] = 9.into();
+    r["signature"] = "not-base58-0OIl".into();
+    rows.push(r);
+    // Unknown quote without decimals: rejected.
+    let mut r = trade(
+        &mint(1),
+        hour * H + 8 * MIN,
+        907,
+        &[("buy", &alice, "3", "1.5")],
+    );
+    r["quoteMint"] = address("quote", 1).into();
+    rows.push(r);
+    rows
+}
+
+fn sealed_hours() -> BTreeMap<i64, Vec<Value>> {
+    let mut hours = BTreeMap::new();
+    for h in H0..H0 + 3 {
+        let mut rows = hour_rows(h, 45);
+        if h == H0 + 1 {
+            rows.extend(odd_rows(h));
+        }
+        hours.insert(h, rows);
+    }
+    hours
+}
+
+const OPEN: i64 = H0 + 3;
+const RX: i64 = OPEN * H + 30 * MIN;
+
+/// Open hour OPEN from its journal, in two frames, with unusual rows.
+fn with_open_hour(dir: &std::path::Path) -> Result<Arc<OpenHours>> {
+    let rows: Vec<Value> = hour_rows(OPEN, 30)
+        .into_iter()
+        .chain(
+            odd_rows(OPEN)
+                .into_iter()
+                .filter(|r| r["timestamp"].as_i64().is_none_or(|t| t < RX)),
+        )
+        .enumerate()
+        .map(|(i, r)| live(r, i as u64))
+        .collect();
+    let (a, b) = rows.split_at(20);
+    append(dir, OPEN, a)?;
+    append(dir, OPEN, b)?;
+    set_rx(dir, RX)?;
+    let open = Arc::new(OpenHours::new());
+    open.tick(dir, now_ms())?;
+    Ok(open)
+}
+
+fn scopes() -> Vec<Scope> {
+    vec![
+        Scope::Wallet(bot()),
+        Scope::Wallet(alice()),
+        Scope::Wallet(bob()),
+        Scope::Wallet(address("wallet", 99)),
+        Scope::Token(mint(0)),
+        Scope::Token(mint(1)),
+        Scope::Token(mint(2)),
+        Scope::Token(address("mint", 99)),
+    ]
+}
+
+fn windows() -> Vec<(i64, i64)> {
+    vec![
+        (H0 * H, RX),
+        (H0 * H + 10 * MIN, (H0 + 2) * H + 5 * MIN),
+        ((H0 + 1) * H, (H0 + 2) * H),
+        // Around the handoff row of H0 + 1, stored in H0 + 1 and timestamped in H0.
+        (H0 * H + 59 * MIN, (H0 + 1) * H + MIN),
+        // Past what the journal holds.
+        ((H0 + 2) * H, RX + 10 * MIN),
+        // Open hour only.
+        (OPEN * H, RX),
+    ]
+}
+
+/// Compares every scope, side, window and partial mode; returns how many
+/// comparisons had operations.
+fn compare_all(
+    dir: &std::path::Path,
+    open: Option<&Arc<OpenHours>>,
+    signatures: bool,
+) -> Result<usize> {
+    let live = match open {
+        Some(o) => Live::Shared(o.clone()),
+        None => Live::Off,
+    };
+    let reader = ColumnsReader::open(dir, live)?;
+    let mut with_trades = 0;
+    for scope in scopes() {
+        for side in [SideFilter::Any, SideFilter::Buy, SideFilter::Sell] {
+            for (since, until) in windows() {
+                for partial in [false, true] {
+                    let limit = if matches!(scope, Scope::Wallet(_)) {
+                        7
+                    } else {
+                        1000
+                    };
+                    let expected = paged(
+                        dir,
+                        open.map(|o| &**o),
+                        &scope,
+                        side,
+                        since,
+                        until,
+                        partial,
+                        limit,
+                        signatures,
+                    );
+                    let got = columns(
+                        &reader,
+                        request(&scope, side, since, until, partial, signatures),
+                    );
+                    assert_eq!(
+                        got, expected,
+                        "{scope:?} {side:?} [{since}, {until}) partial={partial}"
+                    );
+                    if matches!(&got, Outcome::Trades { trades, .. } if !trades.is_empty()) {
+                        with_trades += 1;
+                    }
+                }
+            }
+        }
+    }
+    Ok(with_trades)
+}
+
+#[test]
+fn sealed_hours_through_the_table_and_the_block_scan() -> Result<()> {
+    for (block_rows, width) in [(7, 64), (1, 64), (64, 0)] {
+        let built = build(&sealed_hours(), block_rows, width)?;
+        let dir = built.dir.path();
+        assert!(token_history::wallet_trades::ready(
+            &Store::snapshot(dir)?.db
+        )?);
+        assert!(compare_all(dir, None, width == 64)? > 50);
+        // Hours no longer indexed at their revision: wallets fall back to the block scan.
+        rusqlite::Connection::open(dir.join("index.sqlite"))?
+            .execute("DELETE FROM wallet_trades_hours WHERE hour=?1", [H0 + 1])?;
+        assert!(compare_all(dir, None, width == 64)? > 50);
+    }
+    Ok(())
+}
+
+#[test]
+fn open_live_hour_after_sealed_hours() -> Result<()> {
+    let built = build(&sealed_hours(), 7, 64)?;
+    let dir = built.dir.path();
+    let open = with_open_hour(dir)?;
+    assert!(compare_all(dir, Some(&open), true)? > 50);
+    let reader = ColumnsReader::open(dir, Live::Shared(open))?;
+    let bs = batches(
+        &reader,
+        request(
+            &Scope::Wallet(bob()),
+            SideFilter::Any,
+            H0 * H,
+            RX,
+            false,
+            false,
+        ),
+    )
+    .unwrap();
+    let sources: Vec<_> = bs.iter().map(|b| (b.hour, b.source)).collect();
+    assert_eq!(
+        sources,
+        [
+            (H0, Some(BatchSource::Sealed)),
+            (H0 + 1, Some(BatchSource::Sealed)),
+            (H0 + 2, Some(BatchSource::Sealed)),
+            (OPEN, Some(BatchSource::Live)),
+        ]
+    );
+    assert!(bs.iter().all(|b| b.complete && b.skipped == 0));
+    Ok(())
+}
+
+#[test]
+fn gaps_and_rejected_operations_mark_their_hour_incomplete() -> Result<()> {
+    let built = build(&sealed_hours(), 7, 64)?;
+    let dir = built.dir.path();
+    let open = with_open_hour(dir)?;
+    gap(dir, (H0 + 2) * H + 10 * MIN, (H0 + 2) * H + 20 * MIN)?;
+    assert!(compare_all(dir, Some(&open), false)? > 30);
+    let reader = ColumnsReader::open(dir, Live::Shared(open.clone()))?;
+    for scope in scopes() {
+        let r = request(&scope, SideFilter::Any, H0 * H, RX, true, false);
+        let s = Store::snapshot(dir)?;
+        let live = open.coverage(&s.hours);
+        for b in batches(&reader, r).unwrap() {
+            let (a, z) = ((b.hour * H).max(H0 * H), ((b.hour + 1) * H).min(RX));
+            let covered = query::coverage_live(&s, &live, a, z)?["complete"] == true;
+            assert_eq!(
+                b.complete,
+                covered && b.skipped == 0,
+                "{scope:?} hour {}",
+                b.hour
+            );
+        }
+    }
+    // The clean mint is complete except in the hour of the gap.
+    let bs = batches(
+        &reader,
+        request(
+            &Scope::Token(mint(2)),
+            SideFilter::Any,
+            H0 * H,
+            RX,
+            true,
+            false,
+        ),
+    )
+    .unwrap();
+    let incomplete: Vec<i64> = bs.iter().filter(|b| !b.complete).map(|b| b.hour).collect();
+    assert_eq!(incomplete, [H0 + 2]);
+    // Without allowPartial the whole window is refused, as by the HTTP route.
+    let e = batches(
+        &reader,
+        request(
+            &Scope::Token(mint(2)),
+            SideFilter::Any,
+            H0 * H,
+            RX,
+            false,
+            false,
+        ),
+    )
+    .unwrap_err();
+    assert_eq!(e.code, "partial_coverage");
+    Ok(())
+}
+
+#[test]
+fn retention_horizon_and_preparing_history() -> Result<()> {
+    // Managed store (handoff marker): coverage follows the clock and retention.
+    let now = now_ms();
+    let base = now.div_euclid(H) - 30;
+    let mut hours = BTreeMap::new();
+    for h in base..base + 30 {
+        hours.insert(h, hour_rows(h, 6));
+    }
+    let built = build(&hours, 7, 64)?;
+    let dir = built.dir.path();
+    std::fs::write(dir.join("live/handoff_ms"), (base * H).to_string())?;
+    // Retention of one day: the first hours are before the horizon.
+    std::fs::write(dir.join("live/retention_days"), "1")?;
+    let reader = ColumnsReader::open(dir, Live::Off)?;
+    for scope in [Scope::Wallet(bot()), Scope::Token(mint(0))] {
+        for (since, until) in [
+            (base * H, (base + 3) * H),
+            ((base + 26) * H, (base + 29) * H),
+            ((base + 28) * H, now + H),
+        ] {
+            for partial in [false, true] {
+                let limit = if matches!(scope, Scope::Wallet(_)) {
+                    5
+                } else {
+                    1000
+                };
+                let expected = paged(
+                    dir,
+                    None,
+                    &scope,
+                    SideFilter::Any,
+                    since,
+                    until,
+                    partial,
+                    limit,
+                    false,
+                );
+                let got = columns(
+                    &reader,
+                    request(&scope, SideFilter::Any, since, until, partial, false),
+                );
+                assert_eq!(
+                    got, expected,
+                    "{scope:?} [{since}, {until}) partial={partial}"
+                );
+            }
+        }
+    }
+    // The open hour is not there yet: history is still being prepared.
+    let e = reader
+        .read_hour(&request(
+            &Scope::Token(mint(0)),
+            SideFilter::Any,
+            (base + 28) * H,
+            now,
+            false,
+            false,
+        ))
+        .unwrap_err();
+    assert_eq!(e.code, "history_preparing");
+    assert!(e.retry_after_ms.is_some());
+    Ok(())
+}
+
+#[test]
+fn reading_resumes_after_any_hour_and_rejects_bad_windows() -> Result<()> {
+    let built = build(&sealed_hours(), 7, 64)?;
+    let dir = built.dir.path();
+    let reader = ColumnsReader::open(dir, Live::Off)?;
+    let scope = Scope::Wallet(bot());
+    let mut r = request(&scope, SideFilter::Any, H0 * H, (H0 + 3) * H, true, false);
+    let all = batches(&reader, r.clone()).unwrap();
+    r.after_hour = Some(H0);
+    let rest = batches(&reader, r.clone()).unwrap();
+    assert_eq!(
+        rest.iter().map(from_batch).collect::<Vec<_>>(),
+        all[1..].iter().map(from_batch).collect::<Vec<_>>()
+    );
+    r.after_hour = Some(H0 + 5);
+    assert_eq!(reader.read_hour(&r).unwrap(), None);
+    for (since, until) in [(5, 5), (-1, 10), (0, query::MAX_WINDOW_MS + 1)] {
+        let e = reader
+            .read_hour(&request(&scope, SideFilter::Any, since, until, true, false))
+            .unwrap_err();
+        assert_eq!(e.code, "invalid_window");
+    }
+    Ok(())
+}
+
+#[test]
+fn totals_and_volume_keep_their_json() -> Result<()> {
+    let built = build(&sealed_hours(), 7, 64)?;
+    let dir = built.dir.path();
+    let open = with_open_hour(dir)?;
+    let reader = ColumnsReader::open(dir, Live::Shared(open.clone()))?;
+    let strip = |mut v: Value| {
+        v["coverage"]["ingestion"] = Value::Null;
+        v
+    };
+    let mut s = Store::snapshot(dir)?;
+    let expected = query::token_totals_live(&mut s, &open, &mint(0), &Default::default())?;
+    assert_eq!(
+        strip(reader.token_totals(&mint(0), None).unwrap()),
+        strip(expected)
+    );
+    let params = vec![
+        ("since".to_owned(), (H0 * 3600).to_string()),
+        ("until".to_owned(), ((H0 + 3) * 3600).to_string()),
+        ("limit".to_owned(), "2".to_owned()),
+    ];
+    let expected = query::volume_search_live(&s, &open, &params.iter().cloned().collect())?;
+    assert_eq!(reader.volume_search(&params).unwrap(), expected);
+    let e = reader
+        .volume_search(&[("since".into(), "7".into()), ("until".into(), "60".into())])
+        .unwrap_err();
+    assert_eq!(e.code, "invalid_window");
+    Ok(())
+}
+
+/// A row without timestamp: `query::page` counts its rejected operations in
+/// every hour it scans (the whole days around the window); `read_hour` reads
+/// only the hours that can hold the window (one hour of margin each side), so
+/// it counts them only near the window. The sealer stores such rows only when
+/// the provider sends them without timestamp.
+#[test]
+fn rows_without_timestamp_count_only_near_the_window() -> Result<()> {
+    let mut hours = sealed_hours();
+    let mut r = trade(&mint(0), (H0 + 1) * H, 901, &[("buy", &bot(), "1", "0.1")]);
+    r.as_object_mut().unwrap().remove("timestamp");
+    hours.get_mut(&(H0 + 1)).unwrap().push(r);
+    let built = build(&hours, 7, 64)?;
+    let dir = built.dir.path();
+    let reader = ColumnsReader::open(dir, Live::Off)?;
+    let skipped = |o: Outcome| match o {
+        Outcome::Trades { skipped, .. } => skipped,
+        Outcome::Error(e) => panic!("{e}"),
+    };
+    for scope in [Scope::Wallet(bot()), Scope::Token(mint(0))] {
+        let limit = if matches!(scope, Scope::Wallet(_)) {
+            7
+        } else {
+            1000
+        };
+        // Near the row: same count.
+        let (since, until) = ((H0 + 2) * H, (H0 + 2) * H + 30 * MIN);
+        let page = paged(
+            dir,
+            None,
+            &scope,
+            SideFilter::Any,
+            since,
+            until,
+            true,
+            limit,
+            false,
+        );
+        let cols = columns(
+            &reader,
+            request(&scope, SideFilter::Any, since, until, true, false),
+        );
+        assert_eq!(cols, page, "{scope:?}");
+        // Two hours away: only the page counts it.
+        let (since, until) = ((H0 + 3) * H, (H0 + 3) * H + 30 * MIN);
+        let page = skipped(paged(
+            dir,
+            None,
+            &scope,
+            SideFilter::Any,
+            since,
+            until,
+            true,
+            limit,
+            false,
+        ));
+        let cols = skipped(columns(
+            &reader,
+            request(&scope, SideFilter::Any, since, until, true, false),
+        ));
+        assert_eq!(page, cols + 1, "{scope:?}");
+    }
+    Ok(())
+}
+
+/// Rows with many keys of their own make the encoder store them as sparse
+/// objects, which the projection does not read: those blocks are decoded in
+/// full, with the same result.
+#[test]
+fn sparse_row_layouts_fall_back_to_the_full_decode() -> Result<()> {
+    let mut hours = sealed_hours();
+    for rows in hours.values_mut() {
+        for (i, r) in rows.iter_mut().enumerate() {
+            for k in 0..6 {
+                r[format!("extra{i}_{k}")] = k.into();
+            }
+        }
+    }
+    let built = build(&hours, 40, 64)?;
+    let dir = built.dir.path();
+    // The layout is indeed sparse at the root.
+    let s = Store::snapshot(dir)?;
+    let (offset, length): (u64, u64) = s.db.query_row(
+        "SELECT offset,length FROM blocks WHERE hour=?1 AND id=0",
+        [H0],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let file = std::fs::read(
+        dir.join("hours")
+            .join(token_history::thp2::hour_name(H0 * H))
+            .join("blocks.t2"),
+    )?;
+    let raw = zstd::stream::decode_all(&file[offset as usize..(offset + length) as usize])?;
+    static ONE: token_history::packed2::Spec = token_history::packed2::Spec::Fields(&[(
+        "breakdown",
+        token_history::packed2::Spec::Items(&token_history::packed2::Spec::Value),
+    )]);
+    assert!(token_history::packed2::project(&raw, None, &ONE).is_err());
+    assert!(compare_all(dir, None, true)? > 50);
+    Ok(())
+}
