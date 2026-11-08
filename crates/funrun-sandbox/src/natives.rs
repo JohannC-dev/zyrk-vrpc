@@ -3,14 +3,21 @@
 use funrun_proto::columns::{BatchSource, HourBatch, ReadRequest, Scope, SideFilter};
 use funrun_proto::ipc::{FailureKind, FromSandbox, HostOp};
 
+use std::sync::Arc;
+
 use crate::codes;
+use crate::engine::BufferBudget;
 use crate::worker::{ExecSlot, Mode, PendingOp};
 
 /// Largest JSON payload of one host operation (state values are 1 MiB).
 pub const MAX_OP_BYTES: usize = 2 * 1024 * 1024 + 4096;
 /// `crypto.getRandomValues` quota, as in browsers.
 const RANDOM_QUOTA: usize = 65_536;
+/// Private (guest-invisible) fields of an SDK error: its kind, code and
+/// message. The public `code`/`message` are copies the guest may change.
 const SDK_TAG: &str = "funrun.sdk_error";
+const SDK_CODE: &str = "funrun.sdk_code";
+const SDK_MESSAGE: &str = "funrun.sdk_message";
 
 type Rv<'a> = v8::ReturnValue<'a, v8::Value>;
 
@@ -48,9 +55,10 @@ pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Loca
 use v8::MapFnTo;
 
 /// An `Error` with `code` (and `retryAfterMs`), tagged so that the sandbox
-/// can tell it from errors made by guest code. The private tag holds its
+/// can tell it from errors made by guest code. Private fields hold its
 /// [`FailureKind`] (by default the kind of `code`, see
-/// [`codes::kind_of_sdk_code`]): uncaught, the execution fails with it.
+/// [`codes::kind_of_sdk_code`]), code and message: uncaught, the execution
+/// fails with them, whatever the guest wrote to `e.code` or `e.message`.
 pub fn sdk_error<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     code: &str,
@@ -84,15 +92,19 @@ pub fn sdk_error_of_kind<'s>(
             let value = v8::Number::new(scope, ms as f64);
             object.set(scope, key.into(), value.into());
         }
-        let tag = sdk_tag(scope);
+        let tag = private(scope, SDK_TAG);
         let kind = v8::Integer::new(scope, kind_index(kind));
         object.set_private(scope, tag, kind.into());
+        let tag = private(scope, SDK_CODE);
+        object.set_private(scope, tag, value.into());
+        let tag = private(scope, SDK_MESSAGE);
+        object.set_private(scope, tag, text.into());
     }
     error
 }
 
-fn sdk_tag<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
-    let name = v8::String::new(scope, SDK_TAG).unwrap();
+fn private<'s>(scope: &mut v8::PinScope<'s, '_>, name: &str) -> v8::Local<'s, v8::Private> {
+    let name = v8::String::new(scope, name).unwrap();
     v8::Private::for_api(scope, Some(name))
 }
 
@@ -107,33 +119,52 @@ fn kind_index(kind: FailureKind) -> i32 {
     KINDS.iter().position(|k| *k == kind).unwrap_or(0) as i32
 }
 
-/// `(kind, code, message)` of an error made by [`sdk_error`].
+/// `(kind, code, message)` of an error made by [`sdk_error`], read from its
+/// private fields only (runs no guest code).
 pub fn sdk_error_parts(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
 ) -> Option<(FailureKind, String, String)> {
-    if !value.is_object() {
-        return None;
-    }
-    let object = value.to_object(scope)?;
-    let tag = sdk_tag(scope);
+    let object = v8::Local::<v8::Object>::try_from(value).ok()?;
+    let tag = private(scope, SDK_TAG);
     if !object.has_private(scope, tag).unwrap_or(false) {
         return None;
     }
     let kind = object
         .get_private(scope, tag)
-        .and_then(|v| v.int32_value(scope))
-        .and_then(|i| KINDS.get(i as usize).copied())
+        .and_then(|v| v8::Local::<v8::Int32>::try_from(v).ok())
+        .and_then(|i| KINDS.get(i.value() as usize).copied())
         .unwrap_or(FailureKind::User);
-    v8::tc_scope!(let tc, scope);
-    let read = |tc: &mut v8::PinScope<'_, '_>, name: &str| -> Option<String> {
-        let key = v8::String::new(tc, name)?;
-        let v = object.get(tc, key.into())?;
-        v.is_string().then(|| v.to_rust_string_lossy(tc))
+    let mut read = |name: &str| -> Option<String> {
+        let tag = private(scope, name);
+        let v = object.get_private(scope, tag)?;
+        let s = v8::Local::<v8::String>::try_from(v).ok()?;
+        Some(s.to_rust_string_lossy(scope))
     };
-    let code = read(tc, "code")?;
-    let message = read(tc, "message").unwrap_or_default();
+    let code = read(SDK_CODE)?;
+    let message = read(SDK_MESSAGE).unwrap_or_default();
     Some((kind, code, message))
+}
+
+/// A string argument, without coercion: `toString`/`valueOf` of guest
+/// objects never run inside a native (they could re-enter one while it
+/// holds the execution state).
+fn string_arg(scope: &mut v8::PinScope<'_, '_>, value: v8::Local<'_, v8::Value>) -> Option<String> {
+    let s = v8::Local::<v8::String>::try_from(value).ok()?;
+    Some(s.to_rust_string_lossy(scope))
+}
+
+/// A number argument, without coercion (see [`string_arg`]).
+fn number_arg(value: v8::Local<'_, v8::Value>) -> Option<f64> {
+    v8::Local::<v8::Number>::try_from(value)
+        .ok()
+        .map(|n| n.value())
+}
+
+/// Milliseconds since the epoch: a finite number within ±9e15.
+fn ms_arg(value: v8::Local<'_, v8::Value>) -> Option<i64> {
+    let n = number_arg(value)?;
+    (n.is_finite() && n.abs() < 9.0e15).then_some(n.trunc() as i64)
 }
 
 fn throw(scope: &mut v8::PinScope<'_, '_>, code: &str, message: &str, retry: Option<u64>) {
@@ -154,16 +185,24 @@ fn rejected<'s>(
 
 /// `N.fail(code, message)`: a tagged error for the bootstrap to throw.
 fn fail(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
-    let code = args.get(0).to_rust_string_lossy(scope);
-    let message = args.get(1).to_rust_string_lossy(scope);
+    let code = string_arg(scope, args.get(0)).unwrap_or_else(|| codes::SANDBOX_ERROR.into());
+    let message = string_arg(scope, args.get(1)).unwrap_or_default();
     let error = sdk_error(scope, &code, &message, None);
     rv.set(error);
 }
 
 /// `N.op(json, awaited)`: sends a host operation. Awaited operations return a
 /// promise settled by `OpResult`; `console` calls are fire and forget.
+///
+/// Every argument is read before the execution state is borrowed, and no
+/// guest code runs while it is.
 fn op(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
     let awaited = args.get(1).is_true();
+    // `None`: not a string, or too large to copy.
+    let text = v8::Local::<v8::String>::try_from(args.get(0))
+        .ok()
+        .filter(|s| s.length() <= MAX_OP_BYTES)
+        .map(|s| s.to_rust_string_lossy(scope));
     let slot = state(scope);
     let mut s = slot.borrow_mut();
     if s.mode == Mode::Load {
@@ -189,8 +228,7 @@ fn op(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv)
         }
         return;
     }
-    let text = args.get(0).to_rust_string_lossy(scope);
-    if text.len() > MAX_OP_BYTES {
+    let Some(text) = text.filter(|t| t.len() <= MAX_OP_BYTES) else {
         drop(s);
         if awaited {
             let p = rejected(
@@ -201,7 +239,7 @@ fn op(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv)
             rv.set(p);
         }
         return;
-    }
+    };
     let host_op: HostOp = match serde_json::from_str(&text) {
         Ok(op) => op,
         Err(e) => {
@@ -237,9 +275,57 @@ fn op(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv)
     });
 }
 
+/// The request of `N.read`, from primitives only (see [`string_arg`]).
+fn read_request(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: &v8::FunctionCallbackArguments,
+) -> Result<ReadRequest, (&'static str, &'static str)> {
+    let invalid = |message| (codes::INVALID_ARGUMENT, message);
+    let key = string_arg(scope, args.get(1)).ok_or(invalid("Expected an address string"))?;
+    let scope_kind = match string_arg(scope, args.get(0)).as_deref() {
+        Some("wallet") => Scope::Wallet(key),
+        Some("token") => Scope::Token(key),
+        _ => return Err(invalid("Unknown history scope")),
+    };
+    let (Some(since_ms), Some(until_ms)) = (ms_arg(args.get(2)), ms_arg(args.get(3))) else {
+        return Err((
+            codes::INVALID_WINDOW,
+            "sinceMs and untilMs must be finite numbers",
+        ));
+    };
+    let side = match string_arg(scope, args.get(4)).as_deref() {
+        Some("any") => SideFilter::Any,
+        Some("buy") => SideFilter::Buy,
+        Some("sell") => SideFilter::Sell,
+        _ => return Err(invalid(r#"side must be "buy" or "sell""#)),
+    };
+    let after = args.get(7);
+    let after_hour = if after.is_null_or_undefined() {
+        None
+    } else {
+        Some(ms_arg(after).ok_or(invalid("Invalid read cursor"))?)
+    };
+    Ok(ReadRequest {
+        scope: scope_kind,
+        since_ms,
+        until_ms,
+        side,
+        with_signatures: args.get(6).is_true(),
+        allow_partial: args.get(5).is_true(),
+        after_hour,
+    })
+}
+
 /// `N.read(kind, key, since, until, side, allowPartial, withSignatures, after)`:
 /// one hour of history, or `null` after the last one.
 fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    let request = match read_request(scope, &args) {
+        Ok(request) => request,
+        Err((code, message)) => {
+            throw(scope, code, message, None);
+            return;
+        }
+    };
     let slot = state(scope);
     let mut s = slot.borrow_mut();
     if s.mode == Mode::Load {
@@ -259,45 +345,6 @@ fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: R
         throw(scope, codes::READ_LIMIT, &message, None);
         return;
     }
-    let key = args.get(1).to_rust_string_lossy(scope);
-    let scope_kind = match args.get(0).to_rust_string_lossy(scope).as_str() {
-        "wallet" => Scope::Wallet(key),
-        _ => Scope::Token(key),
-    };
-    let ms = |v: v8::Local<v8::Value>| -> Option<i64> {
-        let n = v.number_value(scope)?;
-        (n.is_finite() && n.abs() < 9.0e15).then_some(n.trunc() as i64)
-    };
-    let (Some(since_ms), Some(until_ms)) = (ms(args.get(2)), ms(args.get(3))) else {
-        drop(s);
-        throw(
-            scope,
-            codes::INVALID_WINDOW,
-            "sinceMs and untilMs must be finite numbers",
-            None,
-        );
-        return;
-    };
-    let side = match args.get(4).to_rust_string_lossy(scope).as_str() {
-        "buy" => SideFilter::Buy,
-        "sell" => SideFilter::Sell,
-        _ => SideFilter::Any,
-    };
-    let after = args.get(7);
-    let after_hour = if after.is_null_or_undefined() {
-        None
-    } else {
-        ms(after)
-    };
-    let request = ReadRequest {
-        scope: scope_kind,
-        since_ms,
-        until_ms,
-        side,
-        with_signatures: args.get(6).is_true(),
-        allow_partial: args.get(5).is_true(),
-        after_hour,
-    };
     let reader = s.reader.clone();
     s.read_calls += 1;
     let result = reader.read_hour(&request);
@@ -331,9 +378,17 @@ fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: R
         throw(scope, codes::READ_LIMIT, &message, None);
         return;
     }
+    let budget = s.budget.clone();
     drop(s);
-    let object = batch_object(scope, batch);
-    rv.set(object.into());
+    match batch_object(scope, &budget, batch) {
+        Some(object) => rv.set(object.into()),
+        None => throw(
+            scope,
+            codes::MEMORY_LIMIT,
+            "History columns went over the array buffer budget (heap_bytes)",
+            None,
+        ),
+    }
 }
 
 /// Bytes a batch costs against `ExecLimits::read_bytes`.
@@ -349,22 +404,27 @@ pub fn batch_bytes(b: &HourBatch) -> u64 {
     (b.len * per_row + strings) as u64
 }
 
-/// Moves a Rust `Vec` into an `ArrayBuffer` without copying its contents.
+/// Moves a Rust `Vec` into an `ArrayBuffer` without copying its contents,
+/// charged to the array buffer budget. `None` when over budget.
 macro_rules! column {
-    ($scope:expr, $vec:expr, $array:ident) => {{
+    ($scope:expr, $budget:expr, $vec:expr, $array:ident) => {{
         let data = $vec;
         let len = data.len();
         let buffer = if len == 0 {
-            v8::ArrayBuffer::new($scope, 0)
+            Some(v8::ArrayBuffer::new($scope, 0))
         } else {
-            let store = v8::ArrayBuffer::new_backing_store_from_bytes(data).make_shared();
-            v8::ArrayBuffer::with_backing_store($scope, &store)
+            crate::engine::charged_backing_store($budget, data)
+                .map(|store| v8::ArrayBuffer::with_backing_store($scope, &store))
         };
-        v8::$array::new($scope, buffer, 0, len).unwrap()
+        buffer.and_then(|buffer| v8::$array::new($scope, buffer, 0, len))
     }};
 }
 
-fn batch_object<'s>(scope: &mut v8::PinScope<'s, '_>, b: HourBatch) -> v8::Local<'s, v8::Object> {
+fn batch_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    budget: &Arc<BufferBudget>,
+    b: HourBatch,
+) -> Option<v8::Local<'s, v8::Object>> {
     let object = v8::Object::new(scope);
     let put = |scope: &mut v8::PinScope<'s, '_>, name: &str, value: v8::Local<'s, v8::Value>| {
         let key =
@@ -387,55 +447,55 @@ fn batch_object<'s>(scope: &mut v8::PinScope<'s, '_>, b: HourBatch) -> v8::Local
     put(scope, "length", length.into());
     let addresses = strings(scope, b.addresses.iter().map(|a| Some(a.as_str())));
     put(scope, "addresses", addresses.into());
-    let v = column!(scope, b.line, Uint32Array);
+    let v = column!(scope, budget, b.line, Uint32Array)?;
     put(scope, "line", v.into());
-    let v = column!(scope, b.op, Uint16Array);
+    let v = column!(scope, budget, b.op, Uint16Array)?;
     put(scope, "op", v.into());
-    let v = column!(scope, b.slot, Float64Array);
+    let v = column!(scope, budget, b.slot, Float64Array)?;
     put(scope, "slot", v.into());
-    let v = column!(scope, b.time_ms, Float64Array);
+    let v = column!(scope, budget, b.time_ms, Float64Array)?;
     put(scope, "timeMs", v.into());
-    let v = column!(scope, b.received_ms, Float64Array);
+    let v = column!(scope, budget, b.received_ms, Float64Array)?;
     put(scope, "receivedMs", v.into());
-    let v = column!(scope, b.side, Uint8Array);
+    let v = column!(scope, budget, b.side, Uint8Array)?;
     put(scope, "side", v.into());
-    let v = column!(scope, b.protocol, Uint8Array);
+    let v = column!(scope, budget, b.protocol, Uint8Array)?;
     put(scope, "protocol", v.into());
-    let v = column!(scope, b.mint, Uint32Array);
+    let v = column!(scope, budget, b.mint, Uint32Array)?;
     put(scope, "mint", v.into());
-    let v = column!(scope, b.pool, Int32Array);
+    let v = column!(scope, budget, b.pool, Int32Array)?;
     put(scope, "pool", v.into());
-    let v = column!(scope, b.trader, Int32Array);
+    let v = column!(scope, budget, b.trader, Int32Array)?;
     put(scope, "trader", v.into());
-    let v = column!(scope, b.quote_mint, Uint32Array);
+    let v = column!(scope, budget, b.quote_mint, Uint32Array)?;
     put(scope, "quoteMint", v.into());
-    let v = column!(scope, b.token_raw, BigUint64Array);
+    let v = column!(scope, budget, b.token_raw, BigUint64Array)?;
     put(scope, "tokenRaw", v.into());
-    let v = column!(scope, b.token_decimals, Uint8Array);
+    let v = column!(scope, budget, b.token_decimals, Uint8Array)?;
     put(scope, "tokenDecimals", v.into());
-    let v = column!(scope, b.quote_raw, BigUint64Array);
+    let v = column!(scope, budget, b.quote_raw, BigUint64Array)?;
     put(scope, "quoteRaw", v.into());
-    let v = column!(scope, b.quote_decimals, Uint8Array);
+    let v = column!(scope, budget, b.quote_decimals, Uint8Array)?;
     put(scope, "quoteDecimals", v.into());
-    let v = column!(scope, b.token_amount, Float64Array);
+    let v = column!(scope, budget, b.token_amount, Float64Array)?;
     put(scope, "tokenAmount", v.into());
-    let v = column!(scope, b.quote_amount, Float64Array);
+    let v = column!(scope, budget, b.quote_amount, Float64Array)?;
     put(scope, "quoteAmount", v.into());
-    let v = column!(scope, b.price, Float64Array);
+    let v = column!(scope, budget, b.price, Float64Array)?;
     put(scope, "price", v.into());
-    let v = column!(scope, b.price_sol, Float64Array);
+    let v = column!(scope, budget, b.price_sol, Float64Array)?;
     put(scope, "priceSol", v.into());
-    let v = column!(scope, b.price_usd, Float64Array);
+    let v = column!(scope, budget, b.price_usd, Float64Array)?;
     put(scope, "priceUsd", v.into());
-    let v = column!(scope, b.quote_price_usd, Float64Array);
+    let v = column!(scope, budget, b.quote_price_usd, Float64Array)?;
     put(scope, "quotePriceUsd", v.into());
-    let v = column!(scope, b.usd_value, Float64Array);
+    let v = column!(scope, budget, b.usd_value, Float64Array)?;
     put(scope, "usdValue", v.into());
     if let Some(signatures) = &b.signatures {
         let v = strings(scope, signatures.iter().map(Option::as_deref));
         put(scope, "signatures", v.into());
     }
-    object
+    Some(object)
 }
 
 /// An array of strings; `None` becomes `null`.
@@ -511,9 +571,23 @@ fn totals(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
     if !read_allowed(scope) {
         return;
     }
-    let mint = args.get(0).to_rust_string_lossy(scope);
     let quote = args.get(1);
-    let quote = (!quote.is_null_or_undefined()).then(|| quote.to_rust_string_lossy(scope));
+    let (Some(mint), Some(quote)) = (
+        string_arg(scope, args.get(0)),
+        if quote.is_null_or_undefined() {
+            Some(None)
+        } else {
+            string_arg(scope, quote).map(Some)
+        },
+    ) else {
+        throw(
+            scope,
+            codes::INVALID_ARGUMENT,
+            "Expected a mint address",
+            None,
+        );
+        return;
+    };
     let reader = state(scope).borrow().reader.clone();
     let result = reader.token_totals(&mint, quote.as_deref());
     if let Some(v) = json_result(scope, result) {
@@ -526,7 +600,7 @@ fn volume(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
     if !read_allowed(scope) {
         return;
     }
-    let text = args.get(0).to_rust_string_lossy(scope);
+    let text = string_arg(scope, args.get(0)).unwrap_or_default();
     let Ok(params) = serde_json::from_str::<Vec<(String, String)>>(&text) else {
         throw(
             scope,
@@ -544,11 +618,23 @@ fn volume(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
 }
 
 /// `N.encode(string)`: UTF-8 bytes (lone surrogates become U+FFFD).
+/// The bytes are charged to the array buffer budget, like `new Uint8Array`.
 fn encode(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
-    let text = args.get(0).to_rust_string_lossy(scope);
-    let bytes = text.into_bytes();
-    let array = column!(scope, bytes, Uint8Array);
-    rv.set(array.into());
+    let Some(text) = string_arg(scope, args.get(0)) else {
+        let message = v8::String::new(scope, "encode expects a string").unwrap();
+        let e = v8::Exception::type_error(scope, message);
+        scope.throw_exception(e);
+        return;
+    };
+    let budget = state(scope).borrow().budget.clone();
+    match column!(scope, &budget, text.into_bytes(), Uint8Array) {
+        Some(array) => rv.set(array.into()),
+        None => {
+            let message = v8::String::new(scope, "Array buffer allocation failed").unwrap();
+            let e = v8::Exception::range_error(scope, message);
+            scope.throw_exception(e);
+        }
+    }
 }
 
 /// `N.decode(uint8array, fatal, ignoreBOM)`.
@@ -650,24 +736,41 @@ fn fill_random(mut out: &mut [u8]) -> bool {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn columns_are_moved_into_v8_without_copy() {
-        crate::engine::init_v8(1);
+    fn columns_are_moved_into_v8_without_copy_and_charged() {
+        crate::engine::init_v8();
+        let (_allocator, budget) = crate::engine::buffer_allocator(64 * 1024);
         let isolate = &mut v8::Isolate::new(Default::default());
         v8::scope!(let scope, isolate);
         let context = v8::Context::new(scope, Default::default());
         let scope = &mut v8::ContextScope::new(scope, context);
         let data: Vec<f64> = (0..4096).map(|i| i as f64).collect();
         let ptr = data.as_ptr() as usize;
-        let array = column!(scope, data, Float64Array);
+        let array = column!(scope, &budget, data, Float64Array).unwrap();
         let buffer = array.buffer(scope).unwrap();
         assert_eq!(buffer.data().unwrap().as_ptr() as usize, ptr);
         assert_eq!(array.length(), 4096);
+        assert_eq!(budget.used(), 4096 * 8);
         let raw: Vec<u64> = vec![u64::MAX; 8];
         let ptr = raw.as_ptr() as usize;
-        let array = column!(scope, raw, BigUint64Array);
+        let array = column!(scope, &budget, raw, BigUint64Array).unwrap();
         assert_eq!(
             array.buffer(scope).unwrap().data().unwrap().as_ptr() as usize,
             ptr
         );
+        assert_eq!(budget.used(), 4096 * 8 + 64);
+        // Over budget: nothing is created and nothing is charged.
+        let big = vec![0u8; 64 * 1024];
+        assert!(column!(scope, &budget, big, Uint8Array).is_none());
+        assert_eq!(budget.used(), 4096 * 8 + 64);
+    }
+
+    #[test]
+    fn charged_buffers_are_released_when_freed() {
+        crate::engine::init_v8();
+        let (_allocator, budget) = crate::engine::buffer_allocator(1 << 20);
+        let store = crate::engine::charged_backing_store(&budget, vec![1u32; 1000]).unwrap();
+        assert_eq!(budget.used(), 4000);
+        drop(store);
+        assert_eq!(budget.used(), 0);
     }
 }

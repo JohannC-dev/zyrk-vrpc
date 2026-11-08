@@ -63,7 +63,7 @@ impl Workers {
         reader: Arc<dyn HistoryReader>,
         config: &SandboxConfig,
     ) -> io::Result<Self> {
-        crate::engine::init_v8(2);
+        crate::engine::init_v8();
         let (events_tx, events) = mpsc::channel();
         let shared = Arc::new(Shared {
             reader,

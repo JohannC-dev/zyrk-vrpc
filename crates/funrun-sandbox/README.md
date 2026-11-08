@@ -109,7 +109,7 @@ All in `ExecLimits`; codes are stable (`src/codes.rs`).
 | --- | --- | --- | --- |
 | `cpu_ms` | thread CPU clock, watchdog every 2 ms → `TerminateExecution` | `cpu_limit` | Limit |
 | `wall_ms` | watchdog, and a deadline while waiting for ops | `wall_limit` | Limit |
-| `heap_bytes` | isolate heap limit + near-heap-limit callback; array buffers capped by a counting allocator | `memory_limit` | Limit |
+| `heap_bytes` | isolate heap limit + near-heap-limit callback; array buffers capped by a counting allocator, history columns and `TextEncoder` output charged to the same budget | `memory_limit` | Limit |
 | stack | V8 stack limit (8 MiB threads) | `stack_limit` (uncaught) | Limit |
 | `input_bytes` | JSON of `args` | `input_limit` | Limit |
 | `output_bytes` | JSON of the result | `output_limit` | Limit |
@@ -124,13 +124,31 @@ contract notes in the report); `unknown_bundle`, `sandbox_shutdown`,
 the reader's code: `invalid_window`, `partial_coverage` (User);
 `history_preparing`, `storage_busy`, `history_unavailable` (Infrastructure).
 
-Errors made by the sandbox carry `e.code` (and `e.retryAfterMs`) and a
-private V8 tag: an uncaught one fails the execution with its code and kind.
-A guest that sets `e.code = "storage_busy"` on its own error still gets
-`program_error`, so it cannot make itself retried.
+Errors made by the sandbox carry `e.code` (and `e.retryAfterMs`) and
+private V8 fields (kind, code, message): an uncaught one fails the
+execution with those, whatever the guest later wrote to `e.code` or
+`e.message`. A guest that sets `e.code = "storage_busy"` on its own error
+still gets `program_error`, so it cannot make itself retried, and it cannot
+relabel a caught sandbox error either.
+
+Natives never coerce their arguments (no guest `valueOf`/`toString` runs
+inside them) and the bootstrap reads each field of a guest object once. A
+program declaration over 1 MiB fails the load (`invalid_program`); a frame
+over `MAX_FRAME_BYTES` is replaced by a small failure (`Loaded` with
+`invalid_program`, `Done` with `output_limit`), never dropped.
 
 `Usage.cpu_ms` is the CPU time of the worker thread for the execution,
-history reads included (they run on that thread). `peak_heap_bytes` is the
+history reads included (they run on that thread). V8 runs with
+`--single-threaded` on a platform without a worker pool
+(`new_single_threaded_default_platform`): garbage collection (marking,
+sweeping, parallel phases) and JIT compilation happen on that same thread
+instead of V8 background threads, which the per-thread clock would not see
+(a GC-heavy guest moved about 40% of its CPU there; checked by
+`tests/limits.rs`). The trade-off: no concurrent GC or compilation, so GC
+pauses and TurboFan compiles are synchronous and an execution's wall time
+can grow by the work that used to run beside it (the total CPU is the
+same, it is now counted). Measuring the
+process CPU instead would mix the executions of parallel workers. `peak_heap_bytes` is the
 larger of the live heap after each GC and the growth during the execution.
 
 ## Guest globals

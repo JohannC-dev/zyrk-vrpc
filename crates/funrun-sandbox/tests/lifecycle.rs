@@ -250,6 +250,38 @@ fn bundles_are_validated_at_load() {
 }
 
 #[test]
+fn oversized_program_declarations_fail_the_load() {
+    // A declaration larger than a frame used to be dropped: `Loaded` was
+    // never sent and runs waiting for it hung.
+    let mut fake = Fake::in_process(MemoryHistory::default(), 1);
+    for (hash, size) in [("big", 2usize << 20), ("huge", 50 << 20)] {
+        let code = format!(
+            "var __app = {{ default: {{ __zyrkSdk: \"0.2\", subscriptions: {{ s: \"x\".repeat({size}) }},
+            functions: {{ f: async () => 1 }} }} }};"
+        );
+        let request = fake.request(hash, "f", json!({}), ExecLimits::default());
+        fake.send(&ToSandbox::Load {
+            code_hash: hash.into(),
+            code,
+        });
+        let exec = fake.start(request);
+        match fake.recv() {
+            Some(FromSandbox::Loaded { code_hash, result }) => {
+                assert_eq!(code_hash, hash);
+                let f = result.expect_err(hash);
+                assert_eq!(
+                    (f.kind, f.code.as_str()),
+                    (FailureKind::User, "invalid_program")
+                );
+                assert!(f.message.contains("larger than"), "{f:?}");
+            }
+            other => panic!("expected Loaded, got {other:?}"),
+        }
+        assert_eq!(fake.finish(&exec).failure().code, "invalid_program");
+    }
+}
+
+#[test]
 fn load_answers_the_manifest() {
     let mut fake = Fake::in_process(MemoryHistory::default(), 1);
     let code = "var __app = { default: { __zyrkSdk: \"0.2\", stateVersion: 3, migration: \"up\",

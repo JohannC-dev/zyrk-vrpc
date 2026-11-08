@@ -211,3 +211,56 @@ fn loading_runs_top_level_code_under_a_cpu_limit() {
     fake.load("ok", &program("f: async () => 1")).unwrap();
     assert_eq!(fake.run("ok", "f", json!({})).ok(), &json!(1));
 }
+
+/// CPU time (ms) of V8's own background threads in this process.
+fn v8_background_cpu_ms() -> f64 {
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    let mut total = 0.0;
+    for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+        let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+        if !comm.starts_with("V8 ") {
+            continue;
+        }
+        let stat = std::fs::read_to_string(task.path().join("stat")).unwrap_or_default();
+        // Fields after the `(comm)`: utime and stime are the 12th and 13th.
+        let rest = stat.rsplit_once(')').map_or("", |(_, r)| r);
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let time: f64 = fields[11..13]
+            .iter()
+            .map(|f| f.parse::<f64>().unwrap())
+            .sum();
+        total += time / ticks * 1e3;
+    }
+    total
+}
+
+#[test]
+fn garbage_collection_and_compilation_run_on_the_measured_thread() {
+    // Background GC and JIT threads would escape `cpu_ms` (about 40% of the
+    // CPU of this function): V8 runs with `--single-threaded` and a platform
+    // without a worker pool, so all of it lands on the worker thread.
+    let mut fake = sandbox(
+        r#"churn: async () => {
+            let keep = [];
+            let sum = 0;
+            const hot = (o) => o.a * 2 + o.b.length;
+            for (let i = 0; i < 3e6; i++) {
+              const o = { a: i, b: "x" + (i % 100), c: [i, i + 1] };
+              sum += hot(o);
+              keep.push(o);
+              if (keep.length > 2e5) keep = [];
+            }
+            return sum > 0;
+        }"#,
+    );
+    let before = v8_background_cpu_ms();
+    let ran = fake.run("p", "churn", json!({}));
+    let background = v8_background_cpu_ms() - before;
+    assert_eq!(ran.ok(), &json!(true));
+    assert!(ran.usage.cpu_ms > 50.0, "{:?}", ran.usage);
+    assert!(
+        background == 0.0,
+        "V8 background threads used {background} ms for {} ms on the worker",
+        ran.usage.cpu_ms
+    );
+}

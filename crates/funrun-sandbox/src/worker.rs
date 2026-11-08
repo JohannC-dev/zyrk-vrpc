@@ -30,6 +30,10 @@ pub const MAX_INVOKE_DEPTH: u32 = 32;
 const MAX_SCRIPTS: usize = 64;
 /// Validation of a bundle at `Load` (top-level code only), as v1.
 pub const LOAD_CPU_MS: u64 = 1_500;
+/// Largest JSON program declaration (`describe()`) accepted at `Load`, as
+/// large as a whole bundle: far below `MAX_FRAME_BYTES`, so `Loaded` is
+/// always sent.
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
 
 /// A bundle sent with `Load`, shared by every worker.
@@ -230,6 +234,9 @@ pub struct ExecState {
     pub read_bytes: u64,
     pub read_calls: u64,
     pub read_over: bool,
+    /// Array buffer budget of the isolate: natives charge the buffers they
+    /// hand to the guest (history columns, `TextEncoder`) to it.
+    pub budget: Arc<BufferBudget>,
 }
 
 pub type ExecSlot = Rc<RefCell<ExecState>>;
@@ -293,6 +300,7 @@ fn run_execution(
         read_bytes: 0,
         read_calls: 0,
         read_over: false,
+        budget: engine_ref.budget.clone(),
     }));
     let running = Arc::new(Running::new(
         request.execution.id.clone(),
@@ -408,6 +416,7 @@ fn load_bundle(
         read_bytes: 0,
         read_calls: 0,
         read_over: false,
+        budget: engine_ref.budget.clone(),
     }));
     let running = Arc::new(Running::new(
         format!("load:{}", bundle.hash),
@@ -447,6 +456,14 @@ fn load_bundle(
         _ if f.code == codes::INVALID_PROGRAM => f,
         _ => codes::user(codes::INVALID_PROGRAM, format!("{}: {}", f.code, f.message)),
     })?;
+    if text.len() > MAX_MANIFEST_BYTES {
+        return Err(codes::user(
+            codes::INVALID_PROGRAM,
+            format!(
+                "The program declaration is larger than {MAX_MANIFEST_BYTES} bytes (functions, subscriptions, migration)"
+            ),
+        ));
+    }
     let manifest: Manifest = serde_json::from_str(&text).map_err(|e| {
         codes::user(
             codes::INVALID_PROGRAM,

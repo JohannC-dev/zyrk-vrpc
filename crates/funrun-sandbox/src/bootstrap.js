@@ -182,20 +182,25 @@
     return N.op(text, true);
   };
 
+  // Each field of a guest object is read once, then only the copy is checked
+  // and used: a getter may answer differently the second time.
   const checkWindow = (w) => {
     if (typeOf(w) !== "object") throw fail("invalid_argument", "Expected a window { sinceMs, untilMs }");
-    if (typeof w.sinceMs !== "number" || typeof w.untilMs !== "number")
+    const since = w.sinceMs;
+    const until = w.untilMs;
+    const rawSide = w.side;
+    const allowPartial = !!w.allowPartial;
+    const withSignatures = !!w.withSignatures;
+    if (typeof since !== "number" || typeof until !== "number")
       throw fail("invalid_argument", "sinceMs and untilMs must be numbers (ms since epoch)");
-    const side = w.side === undefined ? "any" : w.side;
+    const side = rawSide === undefined ? "any" : rawSide;
     if (side !== "any" && side !== "buy" && side !== "sell")
       throw fail("invalid_argument", 'side must be "buy" or "sell"');
-    return side;
+    return { since, until, side, allowPartial, withSignatures };
   };
   const trades = (kind) => (key, w) => {
     if (typeof key !== "string") throw fail("invalid_argument", "Expected an address string");
-    const side = checkWindow(w);
-    const since = w.sinceMs, until = w.untilMs;
-    const allowPartial = !!w.allowPartial, withSignatures = !!w.withSignatures;
+    const { since, until, side, allowPartial, withSignatures } = checkWindow(w);
     return freeze({
       [asyncIterator]() {
         let after = null;
@@ -293,7 +298,8 @@
         tokenTrades: trades("token"),
         tokenTotals: async (mint, o) => {
           if (typeof mint !== "string") throw fail("invalid_argument", "Expected a mint address");
-          const quote = o && o.quote !== undefined ? StringCtor(o.quote) : null;
+          const rawQuote = o ? o.quote : undefined;
+          const quote = rawQuote !== undefined ? StringCtor(rawQuote) : null;
           return N.totals(mint, quote);
         },
         volumeSearch,

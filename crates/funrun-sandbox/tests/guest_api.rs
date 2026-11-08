@@ -497,6 +497,77 @@ fn storage_errors_are_retryable_failures() {
 }
 
 #[test]
+fn sdk_errors_cannot_be_relabelled_by_the_guest() {
+    let mut h = history();
+    h.fail_with = Some(ReadError {
+        code: "storage_busy".into(),
+        message: "index locked".into(),
+        retry_after_ms: None,
+    });
+    let mut fake = Fake::in_process(h, 1);
+    let code = program(&format!(
+        r#"relabel: async (ctx) => {{
+            try {{ for await (const b of ctx.data.walletTrades("{WALLET}", {w})) {{}} }}
+            catch (e) {{ e.code = "chosen_code"; e.message = "chosen message"; throw e; }}
+        }},
+           userError: async (ctx) => {{
+            try {{ await ctx.state.get("missing"); }}
+            catch (e) {{ e.code = "storage_busy"; throw e; }}
+        }}"#,
+        w = window(2)
+    ));
+    fake.load("p", &code).unwrap();
+    let ran = fake.run("p", "relabel", json!({}));
+    let f = ran.failure();
+    assert_eq!(
+        (f.kind, f.code.as_str(), f.message.as_str()),
+        (FailureKind::Infrastructure, "storage_busy", "index locked")
+    );
+    let ran = fake.run("p", "userError", json!({}));
+    let f = ran.failure();
+    assert_eq!(
+        (f.kind, f.code.as_str()),
+        (FailureKind::User, "state_missing")
+    );
+}
+
+#[test]
+fn guest_getters_and_value_of_cannot_reenter_natives() {
+    // A getter that answers a number when checked, then an object whose
+    // `valueOf` calls `console.log` (a native) when used: it used to run
+    // inside `N.read` while the execution state was borrowed (panic, the
+    // whole account process aborted).
+    let mut fake = sandbox(&format!(
+        r#"reenter: async (ctx) => {{
+            const out = [];
+            const evil = {{ valueOf() {{ console.log("valueOf"); return 0; }}, toString() {{ console.log("toString"); return "x"; }} }};
+            let n = 0;
+            const since = {H0} * 3600000;
+            const w = {{ get sinceMs() {{ return n++ === 0 ? since : evil; }}, untilMs: since + 2 * 3600000,
+                         get side() {{ return n++ === 1 ? "any" : evil; }} }};
+            let rows = 0;
+            for await (const b of ctx.data.walletTrades("{WALLET}", w)) rows += b.length;
+            out.push(rows);
+            for (const bad of [{{ sinceMs: evil, untilMs: 1 }}, {{ sinceMs: 0, untilMs: 1, side: evil }}]) {{
+              try {{ for await (const b of ctx.data.walletTrades("{WALLET}", bad)) {{}} out.push("read"); }}
+              catch (e) {{ out.push(e.code); }}
+            }}
+            const totals = await ctx.data.tokenTotals("{MINT}", {{ quote: evil }});
+            out.push(totals.trades);
+            out.push(new TextEncoder().encode(evil).length);
+            return out;
+        }},
+        after: async () => "alive""#
+    ));
+    let ran = fake.run("p", "reenter", json!({}));
+    assert_eq!(
+        ran.ok(),
+        &json!([3, "invalid_argument", "invalid_argument", 42, 1])
+    );
+    assert_eq!(fake.run("p", "after", json!({})).ok(), &json!("alive"));
+}
+
+#[test]
 fn web_helpers_work() {
     let mut fake = sandbox(
         r#"helpers: async () => {

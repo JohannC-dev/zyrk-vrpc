@@ -187,7 +187,7 @@ fn run(args: Args) -> std::io::Result<()> {
     let workers = match &stream {
         Some(stream) => Some(Workers::start(stream, reader, &config)?),
         None => {
-            funrun_sandbox::engine::init_v8(2);
+            funrun_sandbox::engine::init_v8();
             None
         }
     };
