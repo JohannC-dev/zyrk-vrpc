@@ -28,3 +28,6 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+# End-to-end tests (`tests/e2e.rs`): the synthetic store and its addresses.
+bs58 = "0.5"
+token-history = { path = "../.." }

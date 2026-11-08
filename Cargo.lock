@@ -619,6 +619,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "bs58",
  "funrun-proto",
  "reqwest",
  "rusqlite",
@@ -626,6 +627,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "token-history",
  "tokio",
  "uuid",
 ]
