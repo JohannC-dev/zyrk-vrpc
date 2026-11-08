@@ -643,6 +643,7 @@ name = "funrun-sandbox"
 version = "0.1.0"
 dependencies = [
  "funrun-proto",
+ "history-columns",
  "landlock",
  "libc",
  "seccompiler",
