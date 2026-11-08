@@ -29,7 +29,7 @@ pub struct Api {
     request_timeout: Duration,
 }
 
-/// The limits of v1 (`functions-runtime/src/server.ts`: `requestTimeout`,
+/// The limits of v1 (deleted `functions-runtime/src/server.ts`: `requestTimeout`,
 /// `headersTimeout`, `maxConnections`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HttpLimits {

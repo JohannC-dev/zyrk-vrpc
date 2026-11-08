@@ -1,4 +1,4 @@
-//! The HTTP limits of v1 (`functions-runtime/src/server.ts`): connection cap,
+//! The HTTP limits of v1 (deleted `functions-runtime/src/server.ts`): connection cap,
 //! header timeout, request (body) timeout.
 mod common;
 

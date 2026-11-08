@@ -1,5 +1,5 @@
 //! Limits of funrun v2. Same numbers as the v1 runtime
-//! (`functions-runtime/src/protocol.ts`) except where `docs/FUNRUN_V2.md`
+//! (`functions-runtime/src/protocol.ts`, deleted at cutover) except where `docs/FUNRUN_V2.md`
 //! records a decision: state (32 MiB) and parallel executions (8 per account).
 use serde::{Deserialize, Serialize};
 

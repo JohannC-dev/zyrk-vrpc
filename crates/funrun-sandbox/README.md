@@ -18,8 +18,11 @@ funrun-sandbox (--fd N | --connect PATH) [--workers N] [--history-dir DIR]
   and exit. Run it in a new environment (container, host) before going live.
 - `--history-fixture`: in-memory history (tests, benchmark, local dev).
 
-Until `history-columns` lands, the binary answers reads with
-`history_unavailable` (see the `TODO(integration)` in `src/main.rs`).
+History comes from `history_columns::ColumnsReader` on `--history-dir`
+(or `$FUNRUN_THP2_DIR`), opened after Landlock and before seccomp, with
+`Live::Ticker` for the open hours (`--live-tick-ms`, `--no-live`). Without
+`--fd`/`--connect` the binary follows the launch convention of
+`funrun_proto::ipc` (`$FUNRUN_SOCKET`, `$FUNRUN_PARALLEL`).
 
 ## Inside
 
@@ -182,9 +185,10 @@ in `rust:1.91-bookworm` and run as uid 1000 in `node:24-bookworm-slim`:
 - Start sandboxes with `--netns required` in production. `best-effort` keeps
   running without the namespace (seccomp still refuses every socket) and
   reports `netns_error`.
-- No privilege is needed for Landlock, seccomp or rlimits. A distinct uid
-  per account needs `CAP_SETUID/CAP_SETGID` in the orchestrator: not done
-  (see risks); signals, `ptrace` and `/proc` are already refused.
+- No privilege is needed for Landlock, seccomp or rlimits. The orchestrator
+  starts each account process as its own uid (`CAP_SETUID/CAP_SETGID`, plus
+  `CAP_KILL` to stop it) and in its own memory cgroup: see
+  `crates/funrun/src/isolation.rs` and `deploy/funrun.compose.yml`.
 - Memory: leave `--address-space` unset (V8 reserves large virtual ranges)
   and enforce `AccountLimits::sandbox_rss_bytes` in the orchestrator, from
   `/proc/<pid>/status` (`VmRSS`, readable although the sandbox is not
@@ -226,10 +230,9 @@ target/release/examples/zyrk_bench /tmp/zyrk-perf/data/pages.json /tmp/zyrk-perf
   `Usage` for hard budgets (measure the process CPU itself). Mitigations:
   keep rusty_v8 on the latest V8 patch; later, build V8 with its heap
   sandbox (`v8_enable_sandbox`, source build) if the cost is accepted.
-- **Same uid for every account**: a compromised sandbox cannot signal,
-  trace or read another one (seccomp, Landlock scopes, `/proc` denied,
-  non-dumpable), but a distinct uid per account would add a wall enforced by
-  the kernel. Needs `CAP_SETUID` in the orchestrator.
+- **Uids are per live process**, not fixed per account forever: the
+  orchestrator leases one uid of its range per running sandbox (two live
+  sandboxes never share one).
 - **No network namespace under Docker's default seccomp**: sockets are still
   refused by our seccomp, but the deployment should grant `unshare`.
 - **Memory**: a single native allocation that V8 cannot interrupt (a huge
