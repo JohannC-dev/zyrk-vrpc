@@ -1,0 +1,477 @@
+//! Port of `functions-runtime/src/tests/engine.test.ts`, adapted to SDK 0.2.
+mod common;
+
+use common::*;
+use funrun::model::{JobStatus, completion_id};
+use serde_json::json;
+
+#[tokio::test]
+async fn deployment_reads_composition_and_persistent_state_work_across_calls() {
+    let h = Harness::new();
+    let code = program(json!({
+        "helper": [ret(json!({"$mul": [arg(""), 2]}))],
+        "main": [
+            {"read": 4096},
+            {"invoke": "helper", "args": 7, "as": "value"},
+            op("StateSet", json!({"key": "last", "value": var("value")})),
+            ret(var("value")),
+        ],
+        "read": [op_as("StateGet", json!({"key": "last"}), "v"), ret(var("v"))],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let first = h.launch("alice", "analysis", "main", json!(null), "first");
+    let again = h.launch("alice", "analysis", "main", json!(null), "first");
+    assert_eq!(again.id, first.id, "requestId is idempotent");
+    let result = h.settle("alice", &first.id).await;
+    assert_eq!(result.status, JobStatus::Succeeded);
+    assert_eq!(result.result, Some(json!(14)));
+    assert!(result.usage.read_bytes > 0);
+    assert_eq!(result.usage.rpc_calls, 1);
+    let second = h.launch("alice", "analysis", "read", json!(null), "second");
+    let second = h.settle("alice", &second.id).await;
+    assert_eq!(second.result, Some(json!(14)));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn children_and_state_commit_only_when_the_parent_succeeds() {
+    let h = Harness::new();
+    let code = program(json!({
+        "broken": [
+            op("StateSet", json!({"key": "bad", "value": true})),
+            op("JobStart", json!({"function": "child", "args": null})),
+            {"throw": "bad input"},
+        ],
+        "main": [
+            op_as("JobStart", json!({"function": "child", "args": 21, "on_complete": "complete"}), "id"),
+            ret(var("id")),
+        ],
+        "child": [ret(json!({"$mul": [arg(""), 2]}))],
+        "complete": [
+            op_as("JobResult", json!({"id": arg("executionId")}), "r"),
+            op("StateSet", json!({"key": "answer", "value": var("r.result")})),
+            ret(var("r.result")),
+        ],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let broken = h.launch("alice", "analysis", "broken", json!(null), "broken");
+    let broken = h.settle("alice", &broken.id).await;
+    assert_eq!(broken.status, JobStatus::Failed);
+    assert_eq!(broken.attempt, 1);
+    assert_eq!(broken.error.as_ref().unwrap().code, "user_error");
+    let state = h.db.tx(|s| s.state_all("alice", "analysis")).unwrap();
+    assert!(state.is_empty());
+    assert_eq!(
+        h.db.tx(|s| s.jobs(Some("alice"), None, 100)).unwrap().len(),
+        1
+    );
+
+    let parent = h.launch("alice", "analysis", "main", json!(null), "parent");
+    let parent = h.settle("alice", &parent.id).await;
+    assert_eq!(parent.status, JobStatus::Succeeded);
+    let child = parent.result.unwrap().as_str().unwrap().to_string();
+    let child_job = h.settle("alice", &child).await;
+    assert_eq!(child_job.result, Some(json!(42)));
+    assert_eq!(child_job.parent.as_deref(), Some(parent.id.as_str()));
+    assert_eq!(child_job.workflow, parent.id);
+    let completed = h.settle("alice", &completion_id(&child)).await;
+    assert_eq!(completed.status, JobStatus::Succeeded);
+    assert_eq!(
+        h.db.tx(|s| s.state_get("alice", "analysis", "answer"))
+            .unwrap(),
+        Some(json!(42))
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn infrastructure_failures_retry_twice_while_program_errors_do_not() {
+    let h = Harness::with(|o| o.account.retry_backoff_ms = 10);
+    let code = program(json!({
+        "crashes": [{"crash": true}],
+        "throws": [{"throw": "no"}],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let crashing = h.launch("alice", "analysis", "crashes", json!(null), "c");
+    let crashed = h.settle("alice", &crashing.id).await;
+    assert_eq!(crashed.status, JobStatus::Failed);
+    assert_eq!(crashed.attempt, 3);
+    let error = crashed.error.unwrap();
+    assert_eq!(error.kind, funrun::error::Kind::Infrastructure);
+    assert_eq!(error.code, "sandbox_crashed");
+    let throwing = h.launch("alice", "analysis", "throws", json!(null), "t");
+    let thrown = h.settle("alice", &throwing.id).await;
+    assert_eq!(thrown.attempt, 1);
+    assert_eq!(thrown.error.unwrap().kind, funrun::error::Kind::Program);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn program_faults_can_be_caught_by_guest_code_and_otherwise_fail_with_their_code() {
+    let h = Harness::new();
+    let code = program(json!({
+        "caught": [
+            {"try": [op("JobResult", json!({"id": "missing"}))], "catch": "e"},
+            ret(var("e")),
+        ],
+        "uncaught": [op("JobResult", json!({"id": "missing"}))],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let caught = h.launch("alice", "analysis", "caught", json!(null), "a");
+    let caught = h.settle("alice", &caught.id).await;
+    assert_eq!(caught.result, Some(json!("execution_not_found")));
+    assert_eq!(caught.usage.rpc_calls, 1);
+    let uncaught = h.launch("alice", "analysis", "uncaught", json!(null), "b");
+    let uncaught = h.settle("alice", &uncaught.id).await;
+    assert_eq!(uncaught.status, JobStatus::Failed);
+    assert_eq!(uncaught.error.unwrap().code, "execution_not_found");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn output_cap_includes_logs_and_acknowledgement_removes_results_and_inputs() {
+    let h = Harness::new();
+    let code = program(json!({
+        "large": [
+            op("Log", json!({"value": {"$repeat": ["x", 40000]}})),
+            ret(json!({"$repeat": ["y", 40000]})),
+        ],
+        "small": [ret(json!({"secret": "result"}))],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let large = h.launch("alice", "analysis", "large", json!(null), "large");
+    let large = h.settle("alice", &large.id).await;
+    assert_eq!(large.status, JobStatus::Failed);
+    assert_eq!(large.error.unwrap().kind, funrun::error::Kind::Limit);
+    let small = h.launch(
+        "alice",
+        "analysis",
+        "small",
+        json!({"secret": "input"}),
+        "small",
+    );
+    let small = h.settle("alice", &small.id).await;
+    h.engine.acknowledge("alice", &small.id).unwrap();
+    let stored = h.job("alice", &small.id).unwrap();
+    assert_eq!(stored.status, JobStatus::Acknowledged);
+    assert!(!stored.to_value().to_string().contains("\"secret\""));
+    assert!(h.job("bob", &small.id).is_none());
+    assert!(h.engine.acknowledge("bob", &small.id).is_err());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn expiry_removes_results_from_the_persistent_record() {
+    let h = Harness::new();
+    h.deploy_ok(
+        "alice",
+        "analysis",
+        &program(json!({"main": [ret(json!({"secret": "old"}))]})),
+    )
+    .await;
+    let job = h.launch("alice", "analysis", "main", json!(null), "expiry");
+    let job = h.settle("alice", &job.id).await;
+    let ttl = h.engine.options.account.result_ttl_ms as i64;
+    h.db.tx(|s| s.expire(funrun::model::now_ms() + ttl + 1))
+        .unwrap();
+    let stored = h.job("alice", &job.id).unwrap();
+    assert_eq!(stored.status, JobStatus::Expired);
+    assert!(!stored.to_value().to_string().contains("\"secret\""));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn subscriptions_catch_up_with_a_bounded_gap_and_deliver_through_user_code() {
+    let h = Harness::new();
+    let code = program_with(
+        json!({"main": [ret(arg(""))]}),
+        json!({"subscriptions": {"trades": {"function": "main", "trigger": {"kind": "trade"}, "recovery": "replay", "maxReplayEvents": 2}}}),
+    );
+    h.deploy_ok("alice", "analysis", &code).await;
+    {
+        let mut state = h.upstream.state();
+        state.market = (1..=5)
+            .map(funrun::testing::FakeUpstream::market_event)
+            .collect();
+    }
+    h.events.tick(funrun::model::now_ms()).await;
+    let active = h.db.tx(|s| s.active_jobs()).unwrap();
+    assert_eq!(active.len(), 1);
+    let result = h.settle("alice", &active[0].id).await;
+    assert_eq!(result.status, JobStatus::Succeeded);
+    let events = result.result.unwrap()["events"].as_array().unwrap().clone();
+    assert_eq!(events.len(), 3);
+    assert_eq!(
+        events[0],
+        json!({"kind": "gap", "reason": "replay_limit", "after": 0, "resumeAfter": 3})
+    );
+    assert_eq!(result.subscription.as_deref(), Some("trades"));
+    let subs = h.db.tx(|s| s.subscriptions("alice", "analysis")).unwrap();
+    assert_eq!(subs[0].cursor, 5);
+    h.events.tick(funrun::model::now_ms()).await;
+    assert_eq!(
+        h.db.tx(|s| s.jobs(Some("alice"), None, 100)).unwrap().len(),
+        1
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn cancellation_rolls_back_state_and_staged_children() {
+    let h = Harness::new();
+    let code = program(json!({
+        "main": [
+            op("StateSet", json!({"key": "bad", "value": true})),
+            op("JobStart", json!({"function": "main", "args": null})),
+            {"spin": true},
+        ],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let job = h.launch("alice", "analysis", "main", json!(null), "cancel");
+    h.until_running("alice", &job.id).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    h.engine.cancel("alice", &job.id).unwrap();
+    h.engine.drain().await;
+    assert_eq!(
+        h.job("alice", &job.id).unwrap().status,
+        JobStatus::Cancelled
+    );
+    assert!(
+        h.db.tx(|s| s.state_all("alice", "analysis"))
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        h.db.tx(|s| s.jobs(Some("alice"), None, 100)).unwrap().len(),
+        1
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn tenant_state_and_results_are_isolated() {
+    let h = Harness::new();
+    let code = program(json!({
+        "main": [ret(arg(""))],
+        "get": [op_as("JobResult", json!({"id": arg("")}), "r"), ret(var("r"))],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    h.deploy_ok("bob", "analysis", &code).await;
+    let secret = h.launch("alice", "analysis", "main", json!("private"), "secret");
+    let secret = h.settle("alice", &secret.id).await;
+    let steal = h.launch("bob", "analysis", "get", json!(secret.id), "steal");
+    let stolen = h.settle("bob", &steal.id).await;
+    assert_eq!(stolen.status, JobStatus::Failed);
+    assert!(!stolen.to_value().to_string().contains("private"));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_restarted_service_retries_the_interrupted_attempt_with_its_pinned_version() {
+    let h = Harness::new();
+    h.deploy_ok(
+        "alice",
+        "analysis",
+        &program(json!({"main": [ret(json!(42))]})),
+    )
+    .await;
+    let job = h.launch("alice", "analysis", "main", json!(null), "restart");
+    let mut running = job.clone();
+    running.status = JobStatus::Running;
+    running.started_at = Some(funrun::model::now_ms());
+    running.attempt = 1;
+    h.db.tx(|s| s.put_job(&running)).unwrap();
+    let recovered = h.restart().unwrap();
+    let result = settle_on(&recovered, &h.db, "alice", &job.id).await;
+    assert_eq!(result.status, JobStatus::Succeeded);
+    assert_eq!(result.attempt, 2);
+    recovered.stop().await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn restart_recovery_rolls_back_a_terminal_failure_if_its_completion_cannot_be_queued() {
+    let h = Harness::new();
+    h.deploy_ok(
+        "alice",
+        "analysis",
+        &program(json!({"main": [ret(json!(42))], "complete": [ret(json!(null))]})),
+    )
+    .await;
+    let job = h
+        .engine
+        .launch(
+            "alice",
+            "analysis",
+            funrun::engine::Launch {
+                function: "main".into(),
+                args: json!(null),
+                on_complete: Some("complete".into()),
+            },
+            "restart-failure",
+        )
+        .unwrap();
+    let mut running = job.clone();
+    running.status = JobStatus::Running;
+    running.started_at = Some(funrun::model::now_ms());
+    running.attempt = 3;
+    h.db.tx(|s| s.put_job(&running)).unwrap();
+    let before = h.db.tx(|s| s.stream("alice", Some(0), 50)).unwrap();
+    h.db.exec_batch(
+        "CREATE TRIGGER reject_completion BEFORE INSERT ON jobs WHEN NEW.id LIKE '%:completion' BEGIN SELECT RAISE(ABORT, 'completion rejected'); END",
+    )
+    .unwrap();
+    let error = h.restart().err().expect("recovery must fail");
+    assert!(error.to_string().contains("completion rejected"));
+    assert_eq!(h.job("alice", &job.id).unwrap().status, JobStatus::Running);
+    assert_eq!(h.db.tx(|s| s.stream("alice", Some(0), 50)).unwrap(), before);
+    h.db.exec_batch("DROP TRIGGER reject_completion").unwrap();
+    let recovered = h.restart().unwrap();
+    assert_eq!(h.job("alice", &job.id).unwrap().status, JobStatus::Failed);
+    assert_eq!(
+        h.job("alice", &completion_id(&job.id)).unwrap().status,
+        JobStatus::Queued
+    );
+    recovered.stop().await;
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_long_search_continues_chunk_by_chunk_while_keeping_only_its_position() {
+    let h = Harness::new();
+    let code = program(json!({
+        "main": [
+            {"read": 1000},
+            {"if": {"$eq": [arg("cursor"), 4]}, "then": [ret(json!({"exitMs": 86_400_000, "price": 80}))]},
+            op_as("Continue", json!({"args": {"cursor": {"$add": [arg("cursor"), 1]}}}), "next"),
+            ret(var("next")),
+        ],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let root = h.launch(
+        "alice",
+        "analysis",
+        "main",
+        json!({"cursor": 0}),
+        "long-history",
+    );
+    let mut result = h.settle("alice", &root.id).await;
+    while result.status == JobStatus::Continued {
+        let next = result.next_execution_id.clone().unwrap();
+        result = h.settle("alice", &next).await;
+    }
+    assert_eq!(result.status, JobStatus::Succeeded);
+    assert_eq!(
+        result.result,
+        Some(json!({"exitMs": 86_400_000, "price": 80}))
+    );
+    assert_eq!(result.workflow, root.id);
+    let usage = h.db.tx(|s| s.workflow_usage(&root.id)).unwrap();
+    assert_eq!(usage.attempts, 5);
+    assert_eq!(usage.reads, 5000);
+    h.engine.acknowledge("alice", &root.id).unwrap();
+    assert_eq!(
+        h.job("alice", &result.id).unwrap().status,
+        JobStatus::Acknowledged
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn continuations_share_the_total_read_budget() {
+    let h = Harness::with(|o| o.account.workflow_read_bytes = 150);
+    let code = program(json!({
+        "main": [{"read": 80}, op_as("Continue", json!({"args": arg("")}), "n"), ret(var("n"))],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let root = h.launch("alice", "analysis", "main", json!(null), "budget");
+    let mut result = h.settle("alice", &root.id).await;
+    while result.status == JobStatus::Continued {
+        let next = result.next_execution_id.clone().unwrap();
+        result = h.settle("alice", &next).await;
+    }
+    assert_eq!(result.status, JobStatus::Failed);
+    let error = result.error.unwrap();
+    assert_eq!(error.kind, funrun::error::Kind::Limit);
+    assert_eq!(error.code, "read_limit");
+    assert_eq!(result.attempt, 1);
+    assert_eq!(h.db.tx(|s| s.workflow_usage(&root.id)).unwrap().attempts, 2);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn cancelling_the_original_execution_also_stops_its_queued_continuation() {
+    let h = Harness::new();
+    let code = program(json!({
+        "main": [op_as("Continue", json!({"args": arg("")}), "n"), ret(var("n"))],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let root = h.launch(
+        "alice",
+        "analysis",
+        "main",
+        json!(null),
+        "cancel-continuation",
+    );
+    let continued = h.settle("alice", &root.id).await;
+    assert_eq!(continued.status, JobStatus::Continued);
+    h.engine.cancel("alice", &root.id).unwrap();
+    h.engine.tick().await;
+    let next = continued.next_execution_id.unwrap();
+    assert_eq!(h.job("alice", &next).unwrap().status, JobStatus::Cancelled);
+    assert_eq!(h.db.tx(|s| s.workflow_usage(&root.id)).unwrap().attempts, 1);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_private_stream_carries_events_replay_cursors_and_redaction() {
+    let h = Harness::new();
+    let code = program(json!({
+        "main": [
+            op("Emit", json!({"value": {"stage": "sensitive-progress"}})),
+            ret(json!({"answer": "sensitive-result"})),
+        ],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let root = h.launch("alice", "analysis", "main", json!(null), "stream");
+    h.settle("alice", &root.id).await;
+    let stream =
+        h.db.tx(|s| s.stream("alice", Some(0), 50))
+            .unwrap()
+            .to_string();
+    assert!(stream.contains("sensitive-progress"));
+    assert!(stream.contains("sensitive-result"));
+    assert!(stream.contains("\"emitted\""));
+    let other =
+        h.db.tx(|s| s.stream("bob", Some(0), 50))
+            .unwrap()
+            .to_string();
+    assert!(!other.contains("sensitive"));
+    h.engine.acknowledge("alice", &root.id).unwrap();
+    let stream =
+        h.db.tx(|s| s.stream("alice", Some(0), 50))
+            .unwrap()
+            .to_string();
+    assert!(!stream.contains("sensitive"));
+    let ttl = h.engine.options.account.result_ttl_ms as i64;
+    h.db.tx(|s| s.expire(funrun::model::now_ms() + ttl + 1))
+        .unwrap();
+    let stream = h.db.tx(|s| s.stream("alice", Some(0), 50)).unwrap();
+    assert_eq!(stream["gap"], json!(true));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn small_repeated_stream_messages_cannot_bypass_the_output_cap() {
+    let h = Harness::new();
+    let code = program(json!({
+        "main": [{"repeat": 1000, "steps": [op("Emit", json!({"value": null}))]}, ret(json!(null))],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let job = h.launch("alice", "analysis", "main", json!(null), "stream-limit");
+    let job = h.settle("alice", &job.id).await;
+    assert_eq!(job.status, JobStatus::Failed);
+    assert_eq!(job.error.unwrap().code, "output_limit");
+    assert_eq!(job.attempt, 1);
+    h.close().await;
+}
