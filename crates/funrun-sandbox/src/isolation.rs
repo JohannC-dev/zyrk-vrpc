@@ -116,6 +116,8 @@ pub fn before_threads(config: &Isolation) -> io::Result<Report> {
 
 /// Step 2, once every thread exists. See the module documentation.
 pub fn after_threads(report: &mut Report) -> io::Result<()> {
+    // Before the filter: it refuses `getuid` & co. (they would answer -1).
+    fill_ids(report);
     let arch = target_arch()?;
     let allow = allow_list(arch)?;
     // `clone3` gets ENOSYS so that libc falls back to `clone`, which the
@@ -134,7 +136,6 @@ pub fn after_threads(report: &mut Report) -> io::Result<()> {
         seccompiler::apply_filter_all_threads(&program).map_err(io::Error::other)?;
     }
     report.seccomp = true;
-    fill_ids(report);
     Ok(())
 }
 
@@ -337,6 +338,29 @@ fn allow_list(arch: TargetArch) -> io::Result<SeccompFilter> {
     .map_err(io::Error::other)
 }
 
+/// Lists `dir` and reads the first regular file found within `depth` levels
+/// (the THP2 directory holds subdirectories first, e.g. `hours/`).
+fn read_first_file(dir: &std::path::Path, depth: u32) -> io::Result<()> {
+    let mut subdirs = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_file() {
+            // A few bytes: history files can be large.
+            let mut head = [0u8; 4096];
+            return std::io::Read::read(&mut std::fs::File::open(entry.path())?, &mut head)
+                .map(|_| ());
+        }
+        if kind.is_dir() {
+            subdirs.push(entry.path());
+        }
+    }
+    match subdirs.first() {
+        Some(sub) if depth > 1 => read_first_file(sub, depth - 1),
+        _ => Ok(()),
+    }
+}
+
 /// Checks run by `funrun-sandbox --probe` after isolation; each value is
 /// `"ok"` or the error. Used by the tests and to check a deployment.
 pub fn probe(history_dir: Option<&PathBuf>) -> BTreeMap<&'static str, String> {
@@ -346,13 +370,7 @@ pub fn probe(history_dir: Option<&PathBuf>) -> BTreeMap<&'static str, String> {
         Err(e) => e.kind().to_string() + ": " + &e.to_string(),
     };
     if let Some(dir) = history_dir {
-        let readable = std::fs::read_dir(dir).and_then(|mut entries| {
-            let first = entries.next().transpose()?;
-            if let Some(entry) = first {
-                std::fs::read(entry.path())?;
-            }
-            Ok(())
-        });
+        let readable = read_first_file(dir, 3);
         out.insert("read_history", result(readable));
         let write = std::fs::write(dir.join("probe-write"), b"x");
         out.insert("write_history", result(write));

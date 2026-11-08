@@ -6,8 +6,10 @@ use std::sync::Arc;
 use funrun::engine::Engine;
 use funrun::error::log_event;
 use funrun::events::Events;
+use funrun::isolation::{self, AccountUsers, MemoryCgroups};
 use funrun::model::Options;
-use funrun::sandbox::{Pool, PoolConfig};
+use funrun::sandbox::{AccountIsolation, Pool, PoolConfig};
+use funrun::server::HttpLimits;
 use funrun::store::Db;
 use funrun::upstream::{HttpUpstream, Upstream, UpstreamConfig};
 
@@ -40,6 +42,133 @@ fn number<T: std::str::FromStr>(name: &str, default: T) -> T {
     }
 }
 
+fn fatal(message: &str) -> ! {
+    log_event("fatal", &[("message", message)]);
+    std::process::exit(1);
+}
+
+/// Names of the `(bit, name)` capabilities absent from the effective set.
+fn missing_capabilities(wanted: &[(u32, &'static str)]) -> Vec<&'static str> {
+    let effective = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("CapEff:"))
+                .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+        })
+        .unwrap_or(0);
+    wanted
+        .iter()
+        .filter(|(bit, _)| effective & (1 << bit) == 0)
+        .map(|(_, name)| *name)
+        .collect()
+}
+
+/// Each account's process gets its own user (and, when the container allows
+/// it, its own memory cgroup). See `funrun::isolation`.
+fn account_users(
+    max_processes: usize,
+    rss_bytes: u64,
+    allow_weak: bool,
+) -> Option<Arc<AccountUsers>> {
+    let base = number("FUNRUN_SANDBOX_UID_BASE", isolation::DEFAULT_UID_BASE);
+    let count = number("FUNRUN_SANDBOX_UID_COUNT", isolation::DEFAULT_UID_COUNT);
+    if count == 0 {
+        if !allow_weak {
+            fatal(
+                "FUNRUN_SANDBOX_UID_COUNT=0 (no user per account) needs FUNRUN_ALLOW_WEAK_ISOLATION=1",
+            );
+        }
+        log_event(
+            "warning",
+            &[(
+                "message",
+                "sandboxes run as the orchestrator's user (FUNRUN_SANDBOX_UID_COUNT=0)",
+            )],
+        );
+        log_event(
+            "memory_cap",
+            &[("mode", "rss_watchdog"), ("reason", "no user per account")],
+        );
+        return None;
+    }
+    // Evicted processes may still be stopping while their successor starts.
+    if (count as usize) <= max_processes * 2 {
+        fatal(&format!(
+            "FUNRUN_SANDBOX_UID_COUNT ({count}) must exceed twice FUNRUN_MAX_SANDBOXES ({max_processes})"
+        ));
+    }
+    // SAFETY: plain getter.
+    let own = unsafe { libc::getuid() };
+    if own >= base && own - base < count {
+        fatal(&format!(
+            "the orchestrator's uid {own} is inside the sandbox range {base}+{count}"
+        ));
+    }
+    // SETUID/SETGID start each sandbox as its uid; KILL stops one (another
+    // uid). Without KILL a stuck or oversized sandbox could not be killed.
+    let missing = missing_capabilities(&[(5, "KILL"), (6, "SETGID"), (7, "SETUID")]);
+    if !missing.is_empty() {
+        let message = format!(
+            "missing capabilities {} (cap_add in deploy/funrun.compose.yml)",
+            missing.join(", ")
+        );
+        if !allow_weak {
+            fatal(&message);
+        }
+        log_event("warning", &[("message", &message)]);
+    }
+    let cgroup_root = var("FUNRUN_CGROUP_ROOT", "/sys/fs/cgroup");
+    let memory = if cgroup_root == "off" {
+        Err("FUNRUN_CGROUP_ROOT=off".to_string())
+    } else {
+        MemoryCgroups::setup(std::path::Path::new(&cgroup_root))
+    };
+    let memory = match memory {
+        Ok(memory) => {
+            log_event(
+                "memory_cap",
+                &[
+                    ("mode", "cgroup"),
+                    (
+                        "message",
+                        &format!("memory.max = {rss_bytes} per sandbox, plus the RSS watchdog"),
+                    ),
+                ],
+            );
+            Some(memory)
+        }
+        Err(reason) => {
+            log_event(
+                "memory_cap",
+                &[
+                    ("mode", "rss_watchdog"),
+                    (
+                        "message",
+                        "no cgroup per sandbox: only the RSS watchdog caps memory (sampled, can overshoot)",
+                    ),
+                    ("reason", &reason),
+                ],
+            );
+            None
+        }
+    };
+    match AccountUsers::new(base, count, memory, rss_bytes) {
+        Ok(users) => {
+            log_event(
+                "sandbox_users",
+                &[
+                    ("first_uid", &base.to_string()),
+                    ("count", &count.to_string()),
+                ],
+            );
+            Some(Arc::new(users))
+        }
+        Err(error) => fatal(&error),
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let token = secret("FUNCTIONS_TOKEN", 32);
@@ -60,33 +189,78 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    let options = Options {
+    let mut options = Options {
         max_running: number("FUNRUN_MAX_RUNNING", 32),
         ..Options::default()
     };
+    options.account.sandbox_rss_bytes = number(
+        "FUNRUN_SANDBOX_RSS_BYTES",
+        options.account.sandbox_rss_bytes,
+    );
+    let allow_weak = var("FUNRUN_ALLOW_WEAK_ISOLATION", "") == "1";
+    if allow_weak {
+        log_event(
+            "warning",
+            &[(
+                "message",
+                "FUNRUN_ALLOW_WEAK_ISOLATION=1: sandboxes without full OS isolation or without \
+                 their own user are accepted and a failed probe does not stop the service. \
+                 DEVELOPMENT ONLY, never in production",
+            )],
+        );
+    }
+    let thp2_dir = PathBuf::from(var("FUNRUN_THP2_DIR", "/data/thp2"));
     let mut sandbox_env = vec![(
         "FUNRUN_THP2_DIR".to_string(),
-        var("FUNRUN_THP2_DIR", "/data/thp2"),
+        thp2_dir.to_string_lossy().into_owned(),
     )];
     for key in ["RUST_BACKTRACE", "FUNRUN_SANDBOX_LOG"] {
         if let Ok(value) = std::env::var(key) {
             sandbox_env.push((key.to_string(), value));
         }
     }
-    let pool = Pool::new(PoolConfig {
+    let max_processes = number("FUNRUN_MAX_SANDBOXES", 16usize);
+    let rss_bytes = options.account.sandbox_rss_bytes;
+    let accounts = account_users(max_processes, rss_bytes, allow_weak);
+    // Production: no sandbox without its network namespace.
+    let netns = if allow_weak {
+        "best-effort"
+    } else {
+        "required"
+    };
+    let config = PoolConfig {
         command: PathBuf::from(var("FUNRUN_SANDBOX_BIN", "/usr/local/bin/funrun-sandbox")),
-        args: Vec::new(),
+        args: vec!["--netns".into(), netns.into()],
         run_dir: PathBuf::from(var("FUNRUN_RUN_DIR", "/tmp/funrun")),
         env: sandbox_env,
-        max_processes: number("FUNRUN_MAX_SANDBOXES", 16),
+        max_processes,
         parallel: options.account.parallel_executions,
-        rss_bytes: options.account.sandbox_rss_bytes,
+        rss_bytes,
         idle_ms: number("FUNRUN_SANDBOX_IDLE_MS", 300_000),
         start_timeout_ms: funrun_proto::ipc::READY_TIMEOUT_MS,
         rss_sample_ms: 50,
-        allow_weak_isolation: var("FUNRUN_ALLOW_WEAK_ISOLATION", "") == "1",
-        accounts: None,
-    });
+        allow_weak_isolation: allow_weak,
+        accounts: accounts.map(|a| a as Arc<dyn AccountIsolation>),
+    };
+    // The deployment is checked once, as a real sandbox, before serving.
+    match isolation::probe(&config, &thp2_dir).await {
+        Ok(result) => log_event("sandbox_probe", &[("result", &result.to_string())]),
+        Err(error) if allow_weak => log_event(
+            "warning",
+            &[(
+                "message",
+                &format!("sandbox probe failed (ignored, FUNRUN_ALLOW_WEAK_ISOLATION=1): {error}"),
+            )],
+        ),
+        Err(error) => {
+            log_event(
+                "fatal",
+                &[("message", &format!("sandbox probe failed: {error}"))],
+            );
+            std::process::exit(1);
+        }
+    }
+    let pool = Pool::new(config);
     let engine = match Engine::new(db.clone(), options, upstream.clone(), pool) {
         Ok(engine) => engine,
         Err(error) => {
@@ -125,12 +299,7 @@ async fn main() {
             _ = tokio::signal::ctrl_c() => {}
         }
     };
-    if let Err(error) = axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
-    {
-        log_event("fatal", &[("message", &error.to_string())]);
-    }
+    funrun::server::serve(listener, app, HttpLimits::default(), shutdown).await;
     // Running attempts are aborted and recorded (and retried after restart).
     engine.stop().await;
     scheduler.abort();

@@ -52,21 +52,58 @@ pub struct PoolConfig {
     /// [`IsolationReport::strict`]. Development and tests only.
     pub allow_weak_isolation: bool,
     /// Prepares the command of each account's process (its own uid, a
-    /// memory cgroup…). `None`: same user as the orchestrator.
+    /// memory cgroup…, see `crate::isolation::AccountUsers`). `None`: same
+    /// user as the orchestrator (tests, development).
     pub accounts: Option<Arc<dyn AccountIsolation>>,
 }
 
 /// What the orchestrator applies to the process of one account before it
 /// starts, and checks in its `Ready` report.
 pub trait AccountIsolation: Send + Sync + std::fmt::Debug {
-    /// Called with the command before spawning (set uid/gid, cgroup…).
-    fn prepare(&self, account: &str, command: &mut tokio::process::Command) -> Result<(), String>;
-    /// Called once the process started (move it into its cgroup…).
-    fn started(&self, _account: &str, _pid: u32) -> Result<(), String> {
-        Ok(())
+    /// Called with the command before spawning (uid/gid, cgroup…). The
+    /// placement is kept until the process has exited **and been reaped**,
+    /// then dropped (which releases what it holds, e.g. the uid).
+    fn prepare(
+        &self,
+        account: &str,
+        command: &mut tokio::process::Command,
+    ) -> Result<Box<dyn Placement>, String>;
+}
+
+/// Where one sandbox process runs, from [`AccountIsolation::prepare`].
+pub trait Placement: Send + Sync {
+    /// Checks the `Ready` report (ids) against what was prepared.
+    fn check(&self, report: &IsolationReport) -> Result<(), String>;
+    /// After the process exited: whether the kernel killed it for memory
+    /// (cgroup `memory.max`).
+    fn memory_exceeded(&self) -> bool {
+        false
     }
-    /// Checks the ids reported by the sandbox.
-    fn check(&self, account: &str, report: &IsolationReport) -> Result<(), String>;
+}
+
+/// Kills a started process, and drops its placement only once it is reaped
+/// (so that its uid is never handed out while it still runs).
+fn discard(mut child: tokio::process::Child, placement: Option<Box<dyn Placement>>) {
+    tokio::spawn(async move {
+        let _ = child.kill().await;
+        drop(placement);
+    });
+}
+
+/// Accepts connections until one comes from `pid` (`SO_PEERCRED`); any
+/// other is closed.
+async fn accept_from(listener: &UnixListener, pid: u32) -> Result<tokio::net::UnixStream, String> {
+    loop {
+        let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        let peer = stream.peer_cred().ok().and_then(|c| c.pid());
+        if peer == Some(pid as i32) {
+            return Ok(stream);
+        }
+        log_event(
+            "sandbox_foreign_connection",
+            &[("message", &format!("peer pid {peer:?}, expected {pid}"))],
+        );
+    }
 }
 
 /// What an execution receives from its sandbox.
@@ -411,6 +448,16 @@ async fn read_frame(reader: &mut OwnedReadHalf) -> std::io::Result<FromSandbox> 
     serde_json::from_slice(&bytes).map_err(std::io::Error::other)
 }
 
+/// Every execution of a process killed for memory fails with this and is
+/// retried: the one that used the memory cannot be told apart.
+fn memory_limit() -> Fault {
+    fault_msg(
+        Kind::Infrastructure,
+        "process_memory_limit",
+        "The account sandbox exceeded its resident-memory limit",
+    )
+}
+
 /// Resident memory of a process, from `/proc` (Linux only; 0 elsewhere).
 pub fn rss_bytes(pid: u32) -> u64 {
     std::fs::read_to_string(format!("/proc/{pid}/status"))
@@ -466,6 +513,12 @@ pub struct Pool {
 impl Pool {
     pub fn new(config: PoolConfig) -> Arc<Pool> {
         let _ = std::fs::create_dir_all(&config.run_dir);
+        // Sandboxes of other users must reach their socket, not list them.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&config.run_dir, std::fs::Permissions::from_mode(0o711));
+        }
         Arc::new(Pool {
             config,
             procs: Mutex::new(HashMap::new()),
@@ -554,6 +607,12 @@ impl Pool {
             .join(format!("sbx-{}-{serial}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).map_err(|e| start_failed(&e.to_string()))?;
+        // The sandbox may run as another user (its account's): it needs to
+        // connect. Only the process we start is accepted (peer pid below).
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666));
+        }
         let mut command = tokio::process::Command::new(&self.config.command);
         command
             .args(&self.config.args)
@@ -567,50 +626,78 @@ impl Pool {
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
-        if let Some(accounts) = &self.config.accounts {
-            accounts.prepare(account, &mut command).map_err(|e| {
-                let _ = std::fs::remove_file(&path);
-                start_failed(&e)
-            })?;
-        }
-        let mut child = command.spawn().map_err(|e| {
-            let _ = std::fs::remove_file(&path);
-            start_failed(&e.to_string())
-        })?;
-        let timeout = Duration::from_millis(self.config.start_timeout_ms);
-        let accepted = tokio::time::timeout(timeout, async {
-            tokio::select! {
-                accepted = listener.accept() => accepted.map(|(s, _)| s).map_err(|e| e.to_string()),
-                status = child.wait() => Err(format!("exited before connecting: {status:?}")),
-            }
-        })
-        .await;
-        let _ = std::fs::remove_file(&path);
-        let stream = match accepted {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(e)) => return Err(start_failed(&e)),
-            Err(_) => return Err(start_failed("no connection before the start timeout")),
+        let placement = match &self.config.accounts {
+            Some(accounts) => match accounts.prepare(account, &mut command) {
+                Ok(placement) => Some(placement),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(start_failed(&e));
+                }
+            },
+            None => None,
         };
-        let (mut reader, writer) = stream.into_split();
-        let (pid, isolation) = match tokio::time::timeout(timeout, read_frame(&mut reader)).await {
-            Ok(Ok(FromSandbox::Ready { pid, isolation })) => (pid, isolation),
-            _ => return Err(start_failed("expected Ready")),
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(start_failed(&e.to_string()));
+            }
         };
         // The pid is the one we started, whatever the frame says.
-        let pid = child.id().unwrap_or(pid);
+        let Some(pid) = child.id() else {
+            discard(child, placement);
+            return Err(start_failed("exited at once"));
+        };
+        let timeout = Duration::from_millis(self.config.start_timeout_ms);
+        let handshake = tokio::time::timeout(timeout, async {
+            let stream = tokio::select! {
+                accepted = accept_from(&listener, pid) => accepted?,
+                status = child.wait() => return Err(format!("exited before connecting: {status:?}")),
+            };
+            let (mut reader, writer) = stream.into_split();
+            match read_frame(&mut reader).await {
+                Ok(FromSandbox::Ready { isolation, .. }) => Ok((reader, writer, isolation)),
+                Ok(_) => Err("expected Ready".to_string()),
+                Err(e) => Err(format!("expected Ready: {e}")),
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Err("no Ready before the start timeout".to_string()));
+        let _ = std::fs::remove_file(&path);
+        drop(listener);
+        let (mut reader, writer, isolation) = match handshake {
+            Ok(handshake) => handshake,
+            Err(e) => {
+                discard(child, placement);
+                return Err(start_failed(&e));
+            }
+        };
         let checked = match isolation.strict() {
             Err(missing) if !self.config.allow_weak_isolation => {
                 Err(format!("weak isolation: {missing}"))
             }
-            _ => match &self.config.accounts {
-                Some(accounts) => accounts
-                    .check(account, &isolation)
-                    .and_then(|()| accounts.started(account, pid)),
-                None => Ok(()),
-            },
-        };
+            Err(missing) => {
+                log_event(
+                    "sandbox_weak_isolation",
+                    &[
+                        ("account", account),
+                        (
+                            "message",
+                            &format!(
+                                "FUNRUN_ALLOW_WEAK_ISOLATION=1: accepted a sandbox without {missing} (development only)"
+                            ),
+                        ),
+                    ],
+                );
+                Ok(())
+            }
+            Ok(()) => Ok(()),
+        }
+        .and_then(|()| match &placement {
+            Some(placement) => placement.check(&isolation),
+            None => Ok(()),
+        });
         if let Err(e) = checked {
-            let _ = child.start_kill();
             log_event(
                 "sandbox_isolation_refused",
                 &[
@@ -622,6 +709,7 @@ impl Pool {
                     ),
                 ],
             );
+            discard(child, placement);
             return Err(fault(Kind::Infrastructure, "sandbox_isolation"));
         }
         self.spawned.fetch_add(1, Ordering::Relaxed);
@@ -660,12 +748,26 @@ impl Pool {
             let status = tokio::select! {
                 status = child.wait() => status.ok(),
                 _ = kill_rx.recv() => {
-                    let _ = child.start_kill();
+                    // Fails with EPERM when the sandbox runs as another uid
+                    // and the orchestrator lacks CAP_KILL (main checks it).
+                    if let Err(error) = child.start_kill() {
+                        log_event(
+                            "sandbox_kill_failed",
+                            &[("account", &supervised.account), ("message", &error.to_string())],
+                        );
+                    }
                     child.wait().await.ok()
                 }
             };
             let detail = format!("{status:?}");
+            // The kernel's verdict wins over the end of stream the reader
+            // may have reported first (`sandbox_crashed`).
+            if placement.as_ref().is_some_and(|p| p.memory_exceeded()) {
+                supervised.lock().kill_reason = Some(memory_limit());
+            }
             supervised.died(fault(Kind::Infrastructure, "sandbox_crashed"));
+            // Reaped: its uid and cgroup may serve another account now.
+            drop(placement);
             if let Some(pool) = pool.upgrade() {
                 let mut procs = pool.procs();
                 if procs
@@ -680,7 +782,9 @@ impl Pool {
                 &[("account", &supervised.account), ("status", &detail)],
             );
         });
-        // Resident memory watchdog.
+        // Resident memory watchdog, kept with a cgroup `memory.max` too (the
+        // only cap without one; with one the kernel usually acts first, and
+        // the supervisor names that kill from `memory.events`).
         let watched = Arc::downgrade(&sandbox);
         let limit = self.config.rss_bytes;
         let every = Duration::from_millis(self.config.rss_sample_ms.max(10));
@@ -696,11 +800,7 @@ impl Pool {
                 if limit > 0 && rss_bytes(sandbox.pid) > limit {
                     // Every execution of the process fails and is retried:
                     // the one that used the memory cannot be told apart.
-                    sandbox.kill(fault_msg(
-                        Kind::Infrastructure,
-                        "process_memory_limit",
-                        "The account sandbox exceeded its resident-memory limit",
-                    ));
+                    sandbox.kill(memory_limit());
                     break;
                 }
             }
