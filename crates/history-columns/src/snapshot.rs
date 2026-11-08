@@ -9,17 +9,28 @@
 //! Layout of the directory:
 //!
 //! - `state.json`, replaced atomically (write + rename) on every change:
-//!   `{"v":1,"gen":N,"until":ms|null,"error":..,"hours":[{"hour","name","ino",
-//!   "rows","broken","segments":[file, ...]}]}`. `until` and the hour list are
-//!   `OpenHours::coverage` inputs as of the same tick as the segments listed.
-//! - `h{hour}-{generation}.seg`: the frames `[first, first + n)` of one hour's journal
+//!   `{"v":1,"run":R,"gen":N,"until":ms|null,"error":..,"hours":[{"hour","name",
+//!   "ino","rows","broken","segments":[file, ...]}]}`. `until` and the hour list
+//!   are `OpenHours::coverage` inputs as of the same tick as the segments
+//!   listed. `run` changes on every publisher start (strictly greater than the
+//!   run it replaces) and `gen` grows within a run: a reader resets its view
+//!   when `run` changes and otherwise ignores states not newer than its own.
+//! - `h{hour}-{run}-{generation}.seg`: the frames `[first, first + n)` of one hour's journal
 //!   (frame table, the postings of those frames, and the *cumulative* curves
 //!   and first create of every mint they touch). An hour is its segments in
 //!   order: postings concatenate, the newest segment naming a mint holds its
 //!   curves. A new frame appends one small segment; after [`MAX_SEGMENTS`] the
-//!   hour is rewritten as one segment. Files are never modified once renamed
-//!   into place, and are deleted one publication after they leave the state,
-//!   so a reader that mapped them keeps a consistent view.
+//!   hour is rewritten as one segment. A name is never reused (not even across
+//!   publisher restarts). Files are deleted [`KEEP`] publications after they
+//!   leave the state, so a reader between reading a state and opening its
+//!   files still finds them (and retries once if not).
+//!
+//! Invariant (readers map segments `MAP_SHARED`): the publisher only creates
+//! new `*.tmp` files, writes them whole and renames them into place. It never
+//! truncates, rewrites or appends to a file a reader may have mapped (a
+//! segment truncated under a mapping would raise `SIGBUS` in every sandbox,
+//! a rewritten one would change rows under a consistent view); removing one is
+//! safe, mappings keep the inode alive.
 //!
 //! [`Live::Ticker`]: crate::Live::Ticker
 use anyhow::{Context, Result, bail, ensure};
@@ -54,6 +65,8 @@ const MAX_RAW: u64 = 64 << 20;
 /// Decoded frames kept per reader process (`serve::open` keeps 128 MiB).
 const CACHE_BYTES: usize = 32 << 20;
 pub const STATE: &str = "state.json";
+/// Publications a segment stays in the directory after it left the state.
+pub const KEEP: usize = 2;
 
 // ---- Curves, lossless ----------------------------------------------------------
 
@@ -306,7 +319,7 @@ struct Map {
     len: usize,
 }
 // SAFETY: the mapping is read-only and never mutated; segment files are
-// never written after they are renamed into place.
+// never written after they are renamed into place (module invariant).
 unsafe impl Send for Map {}
 unsafe impl Sync for Map {}
 impl Map {
@@ -316,7 +329,8 @@ impl Map {
         let len = f.metadata()?.len() as usize;
         ensure!(len >= HEADER, "{}: short segment", path.display());
         // SAFETY: fresh read-only shared mapping of an open file; the file
-        // descriptor may be closed afterwards.
+        // descriptor may be closed afterwards. `MAP_SHARED` relies on the
+        // module invariant: the file is never truncated or written again.
         let ptr = unsafe {
             libc::mmap(
                 std::ptr::null_mut(),
@@ -491,42 +505,66 @@ pub struct Publisher {
     thp2: PathBuf,
     out: PathBuf,
     open: OpenHours,
+    /// This run, unique per publisher start (in `state.json` and file names).
+    run: u64,
+    /// Last generation used for file names: every publication attempt takes
+    /// a new one, so a name is never written twice within a run.
     generation: u64,
     hours: BTreeMap<i64, Published>,
     /// Encoded curves per hour and mint, with the posting count they match.
     encoded: HashMap<i64, Encoded>,
     /// Last published state (without `generation`).
     state: Value,
-    /// Files listed by the previous state: kept one more publication.
-    previous: HashSet<String>,
+    /// Files listed by the last [`KEEP`] states: kept that long after they
+    /// left the state.
+    previous: VecDeque<HashSet<String>>,
+}
+
+/// Run of the state published in `out`, if any.
+fn published_run(out: &Path) -> Option<u64> {
+    let v: Value = serde_json::from_slice(&fs::read(out.join(STATE)).ok()?).ok()?;
+    v["run"].as_u64()
 }
 
 impl Publisher {
-    /// Starts from an empty directory: files of an earlier run are removed.
+    /// Starts a new run: publishes an empty state for it (readers drop the
+    /// earlier run's view), then removes the earlier run's files.
     pub fn new(thp2: &Path, out: &Path) -> Result<Self> {
         fs::create_dir_all(out)?;
-        for e in fs::read_dir(out)? {
-            let p = e?.path();
-            if p.extension().is_some_and(|x| x == "seg" || x == "tmp") || p.ends_with(STATE) {
-                fs::remove_file(&p)?;
-            }
-        }
-        Ok(Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+        let run = nanos.max(published_run(out).map_or(0, |r| r.saturating_add(1)));
+        let p = Self {
             thp2: thp2.to_owned(),
             out: out.to_owned(),
             open: OpenHours::new(),
+            run,
             generation: 0,
             hours: BTreeMap::new(),
             encoded: HashMap::new(),
             state: Value::Null,
-            previous: HashSet::new(),
-        })
+            previous: VecDeque::new(),
+        };
+        let empty = json!({"v": 1, "run": run, "gen": 0, "until": null, "error": null,
+            "hours": []});
+        p.write(STATE, &serde_json::to_vec(&empty)?)?;
+        // Readers mid-refresh on the old state miss these files and retry.
+        for e in fs::read_dir(out)? {
+            let p = e?.path();
+            if p.extension().is_some_and(|x| x == "seg" || x == "tmp") {
+                fs::remove_file(&p)?;
+            }
+        }
+        Ok(p)
     }
 
     pub fn index(&self) -> &OpenHours {
         &self.open
     }
 
+    /// The only way a file reaches the directory (module invariant): a new
+    /// `.tmp` written whole, then renamed over `name`.
     fn write(&self, name: &str, bytes: &[u8]) -> Result<()> {
         let tmp = self.out.join(format!("{name}.tmp"));
         let mut f = File::create(&tmp)?;
@@ -551,7 +589,9 @@ impl Publisher {
     }
 
     fn publish(&mut self) -> Result<()> {
-        let generation = self.generation + 1;
+        // Taken even if this attempt fails: names are never written twice.
+        self.generation += 1;
+        let (run, generation) = (self.run, self.generation);
         let mut hours = Vec::new();
         let mut segments: Vec<(String, Vec<u8>)> = Vec::new();
         let Self {
@@ -588,7 +628,7 @@ impl Publisher {
                     p.segments.clear();
                     p.frames = 0;
                 }
-                let name = format!("h{}-{generation}.seg", v.hour);
+                let name = format!("h{}-{run}-{generation}.seg", v.hour);
                 segments.push((name.clone(), build_segment(&v, p.frames, enc)));
                 p.segments.push(name);
                 p.frames = v.frames.len();
@@ -611,9 +651,9 @@ impl Publisher {
         }
         let mut state = body.clone();
         state["v"] = 1.into();
+        state["run"] = run.into();
         state["gen"] = generation.into();
         self.write(STATE, &serde_json::to_vec(&state)?)?;
-        self.generation = generation;
         self.state = body;
         let listed: HashSet<String> = self
             .hours
@@ -621,14 +661,15 @@ impl Publisher {
             .flat_map(|p| p.segments.iter().cloned())
             .collect();
         // Readers open the files of the state they just read: a file leaves
-        // the directory one publication after it left the state.
+        // the directory `KEEP` publications after it left the state.
+        self.previous.push_front(listed);
+        self.previous.truncate(KEEP + 1);
         for e in fs::read_dir(&self.out)? {
             let name = e?.file_name().into_string().unwrap_or_default();
-            if name.ends_with(".seg") && !listed.contains(&name) && !self.previous.contains(&name) {
+            if name.ends_with(".seg") && !self.previous.iter().any(|l| l.contains(&name)) {
                 let _ = fs::remove_file(self.out.join(&name));
             }
         }
-        self.previous = listed;
         Ok(())
     }
 }
@@ -655,6 +696,8 @@ impl HourIndex {
 
 #[derive(Default)]
 struct View {
+    /// Publisher run and generation of the state (0, 0: nothing read yet).
+    run: u64,
     generation: u64,
     /// The state file this view was built from.
     raw: Vec<u8>,
@@ -711,8 +754,22 @@ impl Reader {
     }
 
     /// Maps the published state if it changed. On failure (publisher
-    /// mid-rotation, directory missing) the last good view stays.
+    /// mid-rotation, directory missing) the last good view stays. A segment
+    /// gone between reading the state and opening it (a newer state replaced
+    /// it) is retried once against the newer state.
     pub fn refresh(&self) -> Result<()> {
+        match self.refresh_once() {
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                self.refresh_once()
+            }
+            r => r,
+        }
+    }
+
+    fn refresh_once(&self) -> Result<()> {
         // A few KiB, replaced by rename: read whole, parsed only when it changed.
         let raw = match fs::read(self.dir.join(STATE)) {
             Ok(raw) => raw,
@@ -725,11 +782,21 @@ impl Reader {
         }
         let state: Value = serde_json::from_slice(&raw)?;
         ensure!(state["v"] == 1, "unsupported live index state");
+        let run = state["run"].as_u64().context("run")?;
         let generation = state["gen"].as_u64().context("gen")?;
-        if generation <= old.generation {
+        // A new run (publisher restarted) replaces the view whatever its
+        // generation, and shares no file with the old one.
+        let same_run = run == old.run;
+        if same_run && generation <= old.generation {
             return Ok(());
         }
+        let reuse = if same_run {
+            &old.files
+        } else {
+            &HashMap::new()
+        };
         let mut view = View {
+            run,
             generation,
             raw,
             until: state["until"].as_i64(),
@@ -740,7 +807,7 @@ impl Reader {
             for f in h["segments"].as_array().context("segments")? {
                 let f = f.as_str().context("segment")?;
                 ensure!(!f.contains('/'), "segment name");
-                let s = match old.files.get(f).or_else(|| view.files.get(f)) {
+                let s = match reuse.get(f).or_else(|| view.files.get(f)) {
                     Some(s) => s.clone(),
                     None => Arc::new(Segment::open(&self.dir.join(f))?),
                 };
@@ -760,7 +827,8 @@ impl Reader {
             );
         }
         let mut cur = self.view.write().unwrap();
-        if cur.generation < view.generation {
+        // Unless a concurrent refresh installed a newer state of the same run.
+        if Arc::ptr_eq(&cur, &old) || (cur.run == view.run && cur.generation < view.generation) {
             *cur = Arc::new(view);
         }
         Ok(())

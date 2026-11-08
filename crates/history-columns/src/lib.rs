@@ -373,8 +373,11 @@ impl ColumnsReader {
                 frame = Some((r.frame, get(r.frame)?));
             }
             let raw = &frame.as_ref().unwrap().1;
-            let line = raw
-                .get(r.start as usize..(r.start + r.len) as usize)
+            // Refs come from mapped segments: a corrupt one errors, never panics.
+            let line = r
+                .start
+                .checked_add(r.len)
+                .and_then(|end| raw.get(r.start as usize..end as usize))
                 .ok_or_else(|| anyhow::anyhow!("journal row out of frame"))?;
             let row = row::from_json(line)?;
             // Journal rows always carry a line: (blk, pos) is never used.
