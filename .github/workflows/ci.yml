@@ -151,9 +151,22 @@ jobs:
           echo "RUSTY_V8_ARCHIVE_SHA256=$RUSTY_V8_SHA256" >> "$GITHUB_ENV"
       - run: cargo fmt --check $CRATES
       - run: cargo clippy --locked --no-deps $CRATES --all-targets -- -D warnings
+      # End to end (crates/funrun/tests/e2e.rs): the real sandbox binary, the
+      # synthetic THP2 store builder and bundles built with the SDK 0.2 build.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: funrun/sdk/package-lock.json
+      - run: npm ci --ignore-scripts && npm run build
+        working-directory: funrun/sdk
+      - run: cargo build --locked -p funrun-sandbox --bins && cargo build --locked --bin history2 --example thp2_service_storage
       # FUNRUN_REQUIRE_ISOLATION stays unset: the OS isolation tests print SKIP where
       # the runner lacks user namespaces or Landlock (it is required on the production host).
+      # FUNRUN_E2E=1: the end-to-end tests fail instead of skipping without their prerequisites.
       - run: cargo test --locked $CRATES
+        env:
+          FUNRUN_E2E: '1'
 
   sdk:
     needs: changes
