@@ -1,0 +1,687 @@
+//! Persisted and wire shapes: jobs (executions), manifests, subscriptions and
+//! the orchestrator options. JSON field names match the v1 runtime so the
+//! gateway and the SDK keep reading the same documents.
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use funrun_proto::limits::{AccountLimits, ExecLimits};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::error::{Failure, Fault, Kind, fault, fault_msg};
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Byte length of the JSON text of `value` (`Buffer.byteLength(JSON.stringify(v))`).
+pub fn json_bytes(value: &Value) -> u64 {
+    serde_json::to_string(value)
+        .map(|s| s.len() as u64)
+        .unwrap_or(u64::MAX)
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Deterministic id for work derived from `parent` (`continue`, `child:…`).
+pub fn derived_id(parent: &str, suffix: &str) -> String {
+    sha256_hex(format!("{parent}:{suffix}").as_bytes())
+}
+
+/// Id of the completion work queued for `parent`.
+pub fn completion_id(parent: &str) -> String {
+    format!("{parent}:completion")
+}
+
+pub fn random_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// `^[A-Za-z][A-Za-z0-9_-]{0,63}$`: program, function, state key and subscription names.
+pub fn is_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && bytes[0].is_ascii_alphabetic()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+}
+
+/// `^[A-Za-z0-9_-]{1,128}$`: the account header set by the gateway.
+pub fn is_account(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 128
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// `^[A-Za-z0-9:-]{1,100}$`: execution ids in URLs and guest calls.
+pub fn is_execution_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= 100
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-')
+}
+
+/// Base58 Solana address, 32 to 44 characters.
+pub fn is_address(text: &str) -> bool {
+    (32..=44).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() && !matches!(b, b'0' | b'O' | b'I' | b'l'))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JobStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Expired,
+    Acknowledged,
+    Continued,
+}
+
+impl JobStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JobStatus::Queued => "queued",
+            JobStatus::Running => "running",
+            JobStatus::Succeeded => "succeeded",
+            JobStatus::Failed => "failed",
+            JobStatus::Cancelled => "cancelled",
+            JobStatus::Expired => "expired",
+            JobStatus::Acknowledged => "acknowledged",
+            JobStatus::Continued => "continued",
+        }
+    }
+    pub fn is_active(self) -> bool {
+        matches!(self, JobStatus::Queued | JobStatus::Running)
+    }
+    /// No further transition can bring a result (what `ctx.jobs.wait` waits for).
+    pub fn is_final(self) -> bool {
+        matches!(
+            self,
+            JobStatus::Succeeded
+                | JobStatus::Failed
+                | JobStatus::Cancelled
+                | JobStatus::Expired
+                | JobStatus::Acknowledged
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Usage {
+    pub cpu_ms: f64,
+    pub wall_ms: f64,
+    pub read_bytes: u64,
+    pub output_bytes: u64,
+    /// Host operations (SDK calls that cross the sandbox socket).
+    pub rpc_calls: u64,
+    /// Peak V8 heap of the execution's isolate.
+    pub peak_memory_bytes: u64,
+    /// New in SDK 0.2: hour batches read from history.
+    #[serde(default)]
+    pub read_calls: u64,
+}
+
+fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
+}
+
+/// One execution. Status-specific fields are `None` outside their status
+/// (see [`Job::normalize`]), exactly like the v1 `Job` union.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub id: String,
+    pub account: String,
+    pub program: String,
+    pub version: String,
+    pub workflow: String,
+    pub function: String,
+    pub args: Value,
+    pub created_at: i64,
+    pub attempt: u32,
+    pub depth: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_complete: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subscription: Option<String>,
+    pub usage: Usage,
+    pub logs: Vec<Value>,
+    pub status: JobStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_execution_id: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<Failure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+}
+
+/// What a new job is built from (`queuedJob` in v1).
+#[derive(Clone, Debug, Default)]
+pub struct NewJob {
+    pub account: String,
+    pub program: String,
+    pub version: String,
+    pub workflow: Option<String>,
+    pub function: String,
+    pub args: Value,
+    pub depth: u32,
+    pub id: Option<String>,
+    pub parent: Option<String>,
+    pub on_complete: Option<String>,
+    pub subscription: Option<String>,
+}
+
+impl Job {
+    pub fn queued(input: NewJob, now: i64) -> Job {
+        let id = input.id.unwrap_or_else(random_id);
+        Job {
+            workflow: input.workflow.unwrap_or_else(|| id.clone()),
+            id,
+            account: input.account,
+            program: input.program,
+            version: input.version,
+            function: input.function,
+            args: input.args,
+            created_at: now,
+            attempt: 0,
+            depth: input.depth,
+            on_complete: input.on_complete,
+            parent: input.parent,
+            subscription: input.subscription,
+            usage: Usage::default(),
+            logs: Vec::new(),
+            status: JobStatus::Queued,
+            available_at: Some(now),
+            started_at: None,
+            next_execution_id: None,
+            result: None,
+            error: None,
+            ended_at: None,
+            expires_at: None,
+        }
+    }
+
+    /// Work derived from this job: same account, program, version and
+    /// workflow, linked back to it.
+    pub fn derived(&self, input: NewJob, now: i64) -> Job {
+        Job::queued(
+            NewJob {
+                account: self.account.clone(),
+                program: self.program.clone(),
+                version: self.version.clone(),
+                workflow: Some(self.workflow.clone()),
+                parent: Some(self.id.clone()),
+                ..input
+            },
+            now,
+        )
+    }
+
+    /// Drops the fields that do not belong to the current status.
+    pub fn normalize(&mut self) {
+        use JobStatus::*;
+        let s = self.status;
+        if s != Queued {
+            self.available_at = None;
+        }
+        if s != Running {
+            self.started_at = None;
+        }
+        if s != Continued {
+            self.next_execution_id = None;
+        }
+        if s != Succeeded {
+            self.result = None;
+        }
+        if s != Failed {
+            self.error = None;
+        }
+        if matches!(s, Queued | Running) {
+            self.ended_at = None;
+        }
+        if !matches!(s, Continued | Succeeded | Failed) {
+            self.expires_at = None;
+        }
+    }
+
+    /// The job as stored and returned by the API.
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    /// The `summary` of v1 listings (no args, result or logs).
+    pub fn summary(&self) -> Value {
+        serde_json::json!({
+            "id": self.id,
+            "program": self.program,
+            "version": self.version,
+            "function": self.function,
+            "status": self.status,
+            "attempt": self.attempt,
+            "createdAt": self.created_at,
+            "usage": self.usage,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PriceMode {
+    Rise,
+    Fall,
+    Both,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum Trigger {
+    #[serde(rename_all = "camelCase")]
+    Trade {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wallet: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    Volume {
+        threshold_raw: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quote: Option<String>,
+    },
+    #[serde(rename_all = "camelCase")]
+    PriceVariation {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mint: Option<String>,
+        mode: PriceMode,
+        factor: u32,
+        duration_ms: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    Interval { every_ms: u64 },
+}
+
+impl Trigger {
+    pub fn is_price(&self) -> bool {
+        matches!(self, Trigger::PriceVariation { .. })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Recovery {
+    Latest,
+    Replay,
+}
+
+fn default_replay() -> u32 {
+    1000
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Subscription {
+    pub function: String,
+    pub trigger: Trigger,
+    pub recovery: Recovery,
+    #[serde(default = "default_replay")]
+    pub max_replay_events: u32,
+}
+
+/// Strict decoding of a subscription written by guest code or a manifest:
+/// unknown keys are refused at every level, like the v1 schemas.
+pub fn decode_subscription(value: &Value) -> Result<Subscription, String> {
+    let object = value.as_object().ok_or("expected an object")?;
+    for key in object.keys() {
+        if !["function", "trigger", "recovery", "maxReplayEvents"].contains(&key.as_str()) {
+            return Err(format!("unknown key {key}"));
+        }
+    }
+    let trigger = object
+        .get("trigger")
+        .and_then(Value::as_object)
+        .ok_or("trigger: expected an object")?;
+    let allowed: &[&str] = match trigger.get("kind").and_then(Value::as_str) {
+        Some("trade") => &["kind", "mint", "wallet"],
+        Some("volume") => &["kind", "thresholdRaw", "mint", "quote"],
+        Some("priceVariation") => &["kind", "mint", "mode", "factor", "durationMs"],
+        Some("interval") => &["kind", "everyMs"],
+        _ => return Err("trigger.kind: unknown trigger".into()),
+    };
+    for key in trigger.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(format!("trigger: unknown key {key}"));
+        }
+    }
+    let sub: Subscription = serde_json::from_value(value.clone()).map_err(|e| e.to_string())?;
+    if !is_name(&sub.function) {
+        return Err("function: invalid name".into());
+    }
+    if !(1..=10_000).contains(&sub.max_replay_events) {
+        return Err("maxReplayEvents: expected 1..10000".into());
+    }
+    let address = |field: &str, value: &Option<String>| match value {
+        Some(v) if !is_address(v) => Err(format!("trigger.{field}: invalid address")),
+        _ => Ok(()),
+    };
+    match &sub.trigger {
+        Trigger::Trade { mint, wallet } => {
+            address("mint", mint)?;
+            address("wallet", wallet)?;
+        }
+        Trigger::Volume {
+            threshold_raw,
+            mint,
+            quote,
+        } => {
+            let digits = threshold_raw.as_bytes();
+            if digits.is_empty()
+                || digits.len() > 20
+                || digits[0] == b'0'
+                || !digits.iter().all(u8::is_ascii_digit)
+            {
+                return Err("trigger.thresholdRaw: expected 1 to 20 digits".into());
+            }
+            address("mint", mint)?;
+            address("quote", quote)?;
+        }
+        Trigger::PriceVariation {
+            mint,
+            factor,
+            duration_ms,
+            ..
+        } => {
+            address("mint", mint)?;
+            if !(2..=11).contains(factor) {
+                return Err("trigger.factor: expected 2..11".into());
+            }
+            if !(15_000..=3_600_000).contains(duration_ms) {
+                return Err("trigger.durationMs: expected 15000..3600000".into());
+            }
+        }
+        Trigger::Interval { every_ms } => {
+            if !(1_000..=86_400_000).contains(every_ms) {
+                return Err("trigger.everyMs: expected 1000..86400000".into());
+            }
+        }
+    }
+    Ok(sub)
+}
+
+/// A subscription as stored: its declaration plus delivery progress.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredSubscription {
+    #[serde(flatten)]
+    pub spec: Subscription,
+    pub name: String,
+    /// Market `publishSeq`, or price buffer seq within `instance`.
+    pub cursor: i64,
+    pub next_at: i64,
+    pub paused: bool,
+    /// Price cursors belong to one volatile Rust instance; `None` = not yet bound.
+    #[serde(default)]
+    pub instance: Option<String>,
+    #[serde(default)]
+    pub revision: String,
+}
+
+/// What a program declares about itself, extracted from its bundle by the
+/// sandbox at deployment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Manifest {
+    pub functions: Vec<String>,
+    pub state_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration: Option<String>,
+    #[serde(default)]
+    pub subscriptions: BTreeMap<String, Subscription>,
+}
+
+impl Manifest {
+    pub fn has(&self, function: &str) -> bool {
+        self.functions.iter().any(|f| f == function)
+    }
+
+    /// Validates the manifest reported by the sandbox (`Manifest` in v1).
+    pub fn decode(value: &Value, max_subscriptions: u32) -> Result<Manifest, Fault> {
+        let bad = |message: String| fault_msg(Kind::Program, "invalid_manifest", &message);
+        let object = value
+            .as_object()
+            .ok_or_else(|| bad("expected an object".into()))?;
+        let functions: Vec<String> =
+            serde_json::from_value(object.get("functions").cloned().unwrap_or(Value::Null))
+                .map_err(|e| bad(format!("functions: {e}")))?;
+        if functions.is_empty() || functions.len() > 128 {
+            return Err(bad("functions: expected 1 to 128 names".into()));
+        }
+        if let Some(name) = functions.iter().find(|f| !is_name(f)) {
+            return Err(bad(format!("functions: invalid name {name}")));
+        }
+        let state_version = match object.get("stateVersion") {
+            None | Some(Value::Null) => 0,
+            Some(v) => v
+                .as_u64()
+                .ok_or_else(|| bad("stateVersion: expected a non-negative integer".into()))?,
+        };
+        let migration = match object.get("migration") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(name)) if is_name(name) => Some(name.clone()),
+            Some(_) => return Err(bad("migration: invalid name".into())),
+        };
+        let mut subscriptions = BTreeMap::new();
+        match object.get("subscriptions") {
+            None | Some(Value::Null) => {}
+            Some(Value::Object(entries)) => {
+                for (name, spec) in entries {
+                    if !is_name(name) {
+                        return Err(bad(format!("subscriptions: invalid name {name}")));
+                    }
+                    let sub = decode_subscription(spec)
+                        .map_err(|e| bad(format!("subscriptions.{name}: {e}")))?;
+                    subscriptions.insert(name.clone(), sub);
+                }
+            }
+            Some(_) => return Err(bad("subscriptions: expected an object".into())),
+        }
+        let manifest = Manifest {
+            functions,
+            state_version,
+            migration,
+            subscriptions,
+        };
+        if manifest
+            .subscriptions
+            .values()
+            .any(|s| !manifest.has(&s.function))
+        {
+            return Err(bad("Unknown subscription function".into()));
+        }
+        if let Some(m) = &manifest.migration
+            && !manifest.has(m)
+        {
+            return Err(bad("Unknown migration function".into()));
+        }
+        if manifest.subscriptions.len() > max_subscriptions as usize {
+            return Err(fault(Kind::Program, "subscription_limit"));
+        }
+        Ok(manifest)
+    }
+}
+
+/// A program row (its state lives in its own table).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Program {
+    pub account: String,
+    pub name: String,
+    pub version: String,
+    pub state_version: u64,
+    pub paused: bool,
+    /// Bumped by every state write; lets a migration detect concurrent writes.
+    #[serde(skip)]
+    pub state_rev: i64,
+}
+
+/// Every limit the orchestrator applies. Defaults: `funrun_proto::limits`
+/// plus the v1 values that are not part of the shared contract.
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub exec: ExecLimits,
+    pub account: AccountLimits,
+    /// Deployment checks (manifest extraction, migration), like v1.
+    pub validation_ms: u64,
+    /// Catch-up cap of a subscription delivery, whatever `maxReplayEvents` says.
+    pub max_replay_events: u32,
+    /// Publications per delivery (v1: `maxChildren`, 32).
+    pub delivery_batch: u32,
+    /// Charged per `ctx.emit` on top of its payload.
+    pub emit_overhead_bytes: u64,
+    /// `recovery: "latest"` skips ahead after this long without a poll.
+    pub recovery_stale_ms: i64,
+    /// Executions running at once across all accounts.
+    pub max_running: usize,
+    /// Ids accepted by one `ctx.jobs.wait`.
+    pub max_wait_ids: usize,
+    /// Extra time after `wall_ms`, then after a `Cancel`, before the
+    /// orchestrator kills an unresponsive sandbox.
+    pub kill_grace_ms: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            exec: ExecLimits::default(),
+            account: AccountLimits::default(),
+            validation_ms: 1_500,
+            max_replay_events: 1_000,
+            delivery_batch: 32,
+            emit_overhead_bytes: 768,
+            recovery_stale_ms: 5_000,
+            max_running: 32,
+            max_wait_ids: 256,
+            kill_grace_ms: 2_000,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn job_round_trips_with_null_result() {
+        let mut job = Job::queued(
+            NewJob {
+                account: "a".into(),
+                program: "p".into(),
+                version: "v".into(),
+                function: "main".into(),
+                ..Default::default()
+            },
+            1,
+        );
+        job.status = JobStatus::Succeeded;
+        job.result = Some(Value::Null);
+        job.ended_at = Some(2);
+        job.expires_at = Some(3);
+        job.normalize();
+        let text = serde_json::to_string(&job).unwrap();
+        assert!(text.contains("\"result\":null"));
+        assert!(!text.contains("availableAt"));
+        let back: Job = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, job);
+    }
+
+    #[test]
+    fn subscriptions_decode_strictly() {
+        let ok = decode_subscription(&json!({
+            "function": "main",
+            "trigger": {"kind": "interval", "everyMs": 1000},
+            "recovery": "latest"
+        }))
+        .unwrap();
+        assert_eq!(ok.max_replay_events, 1000);
+        for bad in [
+            json!({"function": "main", "trigger": {"kind": "interval", "everyMs": 999}, "recovery": "latest"}),
+            json!({"function": "main", "trigger": {"kind": "interval", "everyMs": 1000, "x": 1}, "recovery": "latest"}),
+            json!({"function": "main", "trigger": {"kind": "trade"}, "recovery": "latest", "extra": 1}),
+            json!({"function": "main", "trigger": {"kind": "volume", "thresholdRaw": "01"}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "priceVariation", "mode": "rise", "factor": 12, "durationMs": 15000}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "trade", "mint": "0OIl"}, "recovery": "replay"}),
+        ] {
+            assert!(decode_subscription(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn manifests_check_their_references() {
+        let m = Manifest::decode(
+            &json!({"functions": ["main", "migrate"], "stateVersion": 2, "migration": "migrate"}),
+            64,
+        )
+        .unwrap();
+        assert_eq!(m.state_version, 2);
+        assert!(
+            Manifest::decode(&json!({"functions": ["main"], "migration": "nope"}), 64).is_err()
+        );
+        assert!(Manifest::decode(&json!({"functions": []}), 64).is_err());
+        assert!(
+            Manifest::decode(
+                &json!({"functions": ["main"], "subscriptions": {"s": {"function": "other", "trigger": {"kind": "trade"}, "recovery": "latest"}}}),
+                64
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn name_and_address_patterns() {
+        assert!(is_name("main"));
+        assert!(!is_name("_main"));
+        assert!(!is_name("__manifest__"));
+        assert!(is_address("So11111111111111111111111111111111111111112"));
+        assert!(!is_address("short"));
+        assert!(is_execution_id("abc:completion"));
+        assert!(!is_execution_id("a/b"));
+    }
+}
