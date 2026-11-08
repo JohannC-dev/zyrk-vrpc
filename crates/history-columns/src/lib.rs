@@ -13,9 +13,10 @@
 //! files outside them; a sealed hour whose index row changes meanwhile is read
 //! again (see [`sealed`]).
 //!
-//! Open (unsealed) live hours come from `serve::open::OpenHours`, which is
-//! rebuilt from the journal files by whichever process reads them: the
-//! sandbox keeps its own (see [`Live`]).
+//! Open (unsealed) live hours come from `serve::open::OpenHours`, rebuilt from
+//! the journal files: either by this process ([`Live::Ticker`]) or once for
+//! every sandbox by a publisher whose index is mapped read-only
+//! ([`Live::Snapshot`], see [`snapshot`]).
 use anyhow::Result;
 use funrun_proto::columns::{
     BatchSource, HistoryReader, HourBatch, ReadError, ReadRequest, ReadResult, Scope, SideFilter,
@@ -33,7 +34,7 @@ use std::{
 };
 use token_history::{
     serve::{
-        open::{LiveCoverage, OpenHours},
+        open::{LiveCoverage, LiveCurves, OpenHours, RowRef},
         query::{self, ApiError, MAX_WINDOW_MS},
     },
     thp2::{Store, parse_entries, parse_postings},
@@ -43,6 +44,7 @@ use token_history::{
 mod batch;
 mod row;
 mod sealed;
+pub mod snapshot;
 
 pub use batch::batch_bytes;
 
@@ -57,7 +59,25 @@ pub enum Live {
     /// The reader keeps its own index, ticked by a thread at this interval.
     /// `OpenHours::tick` only reads files (`live/*.jsonl.zst`, `live/last_rx`,
     /// `live/sealed/`, the index read-only), so a read-only sandbox can run it.
+    /// Every process pays the whole index: see `examples/live_cost.rs`.
     Ticker(Duration),
+    /// The index published in this directory by [`snapshot::Publisher`]
+    /// (`funrun-live-index`), read in place; no thread, no journal parsing.
+    Snapshot(PathBuf),
+}
+
+/// The open-hours index a reader uses.
+enum Index {
+    Open(Arc<OpenHours>),
+    Snapshot(snapshot::Reader),
+}
+impl Index {
+    fn curves(&self) -> &dyn LiveCurves {
+        match self {
+            Index::Open(o) => &**o,
+            Index::Snapshot(s) => s,
+        }
+    }
 }
 
 struct Ticker {
@@ -81,7 +101,7 @@ struct Conn {
 
 pub struct ColumnsReader {
     dir: PathBuf,
-    open: Option<Arc<OpenHours>>,
+    open: Option<Index>,
     pool: Mutex<Vec<Conn>>,
     _ticker: Option<Ticker>,
 }
@@ -92,7 +112,8 @@ impl ColumnsReader {
     pub fn open(dir: &Path, live: Live) -> Result<Self> {
         let (open, ticker) = match live {
             Live::Off => (None, None),
-            Live::Shared(o) => (Some(o), None),
+            Live::Shared(o) => (Some(Index::Open(o)), None),
+            Live::Snapshot(d) => (Some(Index::Snapshot(snapshot::Reader::new(&d, dir))), None),
             Live::Ticker(every) => {
                 let o = Arc::new(OpenHours::new());
                 let stop = Arc::new(AtomicBool::new(false));
@@ -109,7 +130,7 @@ impl ColumnsReader {
                         })?
                 };
                 (
-                    Some(o),
+                    Some(Index::Open(o)),
                     Some(Ticker {
                         stop,
                         handle: Some(handle),
@@ -270,7 +291,7 @@ impl ColumnsReader {
         let live = self
             .open
             .as_ref()
-            .map(|o| o.coverage(&s.hours))
+            .map(|o| o.curves().coverage(&s.hours))
             .unwrap_or_default();
         let coverage = query::coverage_live(s, &live, t.since, t.until)?;
         let id = s.id(t.key)?;
@@ -320,16 +341,36 @@ impl ColumnsReader {
 
     fn live_hour(&self, t: &Target, hour: i64) -> Result<batch::Scan> {
         let mut scan = batch::Scan::new(t);
-        let Some(open) = &self.open else {
-            return Ok(scan);
+        let mut each = |refs: &[RowRef], get: &dyn Fn(u32) -> Result<Arc<Vec<u8>>>| {
+            Self::live_rows(t, hour, &mut scan, refs, get)
         };
-        let Some(postings) = open.postings(hour, t.key, t.wallet) else {
-            return Ok(scan);
-        };
+        match &self.open {
+            None => {}
+            Some(Index::Open(o)) => {
+                if let Some(p) = o.postings(hour, t.key, t.wallet) {
+                    each(&p.refs, &|f| Ok(o.frame(&p, f)?.0))?;
+                }
+            }
+            Some(Index::Snapshot(s)) => {
+                if let Some(p) = s.postings(hour, t.key, t.wallet) {
+                    each(&p.refs, &|f| s.frame(&p, f))?;
+                }
+            }
+        }
+        Ok(scan)
+    }
+
+    fn live_rows(
+        t: &Target,
+        hour: i64,
+        scan: &mut batch::Scan,
+        refs: &[RowRef],
+        get: &dyn Fn(u32) -> Result<Arc<Vec<u8>>>,
+    ) -> Result<()> {
         let mut frame: Option<(u32, Arc<Vec<u8>>)> = None;
-        for r in &postings.refs {
+        for r in refs {
             if frame.as_ref().is_none_or(|f| f.0 != r.frame) {
-                frame = Some((r.frame, open.frame(&postings, r.frame)?.0));
+                frame = Some((r.frame, get(r.frame)?));
             }
             let raw = &frame.as_ref().unwrap().1;
             let line = raw
@@ -339,7 +380,7 @@ impl ColumnsReader {
             // Journal rows always carry a line: (blk, pos) is never used.
             scan.row(t, hour, &row, (r.frame, 0), None)?;
         }
-        Ok(scan)
+        Ok(())
     }
 }
 
@@ -499,7 +540,7 @@ impl HistoryReader for ColumnsReader {
             p.insert("quote".into(), q.into());
         }
         match &self.open {
-            Some(o) => query::token_totals_live(&mut s, o, mint, &p),
+            Some(o) => query::token_totals_live(&mut s, o.curves(), mint, &p),
             None => query::token_totals(&mut s, mint, &p),
         }
         .map_err(read_error)
@@ -509,7 +550,7 @@ impl HistoryReader for ColumnsReader {
         let s = Store::open(&self.dir).map_err(read_error)?;
         let p: query::Params = params.iter().cloned().collect();
         match &self.open {
-            Some(o) => query::volume_search_live(&s, o, &p),
+            Some(o) => query::volume_search_live(&s, o.curves(), &p),
             None => query::volume_search(&s, &p),
         }
         .map_err(read_error)

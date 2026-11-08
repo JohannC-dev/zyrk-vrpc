@@ -21,6 +21,10 @@ services:
       FUNRUN_THP2_DIR: /thp2/thp2
       FUNRUN_RUN_DIR: /tmp/funrun
       FUNRUN_SANDBOX_BIN: /usr/local/bin/funrun-sandbox
+      # One funrun-live-index process publishes the open live hours for every
+      # sandbox (read-only for them). It must be a tmpfs: ~1 MB/s of deltas and
+      # an ~80 MB rewrite per open hour every minute (counts in FUNRUN_MEM_LIMIT).
+      FUNRUN_LIVE_INDEX_DIR: /run/funrun-live
       # One sandbox process per account, up to 8 executions each. Size
       # FUNRUN_MEM_LIMIT with FUNRUN_MAX_SANDBOXES × FUNRUN_SANDBOX_RSS_BYTES in mind
       # (each sandbox is hard-capped at FUNRUN_SANDBOX_RSS_BYTES; the container at FUNRUN_MEM_LIMIT).
@@ -46,7 +50,7 @@ services:
     networks: ["backend"]
     read_only: true
     # Sandbox sockets live here (FUNRUN_RUN_DIR=/tmp/funrun).
-    tmpfs: ["/tmp:size=16m,mode=1777"]
+    tmpfs: ["/tmp:size=16m,mode=1777", "/run/funrun-live:size=512m,mode=0755"]
     # uid 0 in the image, but only these capabilities (see crates/funrun/Dockerfile):
     # SETUID/SETGID: start each sandbox as its account's uid (setgroups, setresgid, setresuid).
     # KILL: kill a sandbox that does not answer (it runs as another uid).

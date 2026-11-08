@@ -219,6 +219,20 @@ async fn main() {
             sandbox_env.push((key.to_string(), value));
         }
     }
+    // One publisher of the open live hours for every sandbox (instead of
+    // ~200 MB and ~16 s of catch-up per account process); kept alive with
+    // the service.
+    let live_index = funrun::live_index::start_from_env(&thp2_dir);
+    match &live_index {
+        Some(index) => sandbox_env.push(index.sandbox_env()),
+        None => log_event(
+            "warning",
+            &[(
+                "message",
+                "FUNRUN_LIVE_INDEX_DIR unset: every sandbox indexes the live hours itself",
+            )],
+        ),
+    }
     let max_processes = number("FUNRUN_MAX_SANDBOXES", 16usize);
     let rss_bytes = options.account.sandbox_rss_bytes;
     let accounts = account_users(max_processes, rss_bytes, allow_weak);
@@ -302,6 +316,7 @@ async fn main() {
     funrun::server::serve(listener, app, HttpLimits::default(), shutdown).await;
     // Running attempts are aborted and recorded (and retried after restart).
     engine.stop().await;
+    drop(live_index);
     scheduler.abort();
     log_event("stopped", &[]);
 }

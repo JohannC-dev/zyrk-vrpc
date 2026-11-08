@@ -507,6 +507,84 @@ impl OpenHours {
             .map(|h| h.rows)
             .sum()
     }
+
+    /// Calls `f` with each indexed hour, under the read lock (for a process
+    /// that republishes the index, e.g. `history-columns`' shared snapshot).
+    pub fn each_hour(&self, f: &mut dyn FnMut(HourView<'_>) -> Result<()>) -> Result<()> {
+        let st = self.state.read().unwrap();
+        for (h, hour) in &st.hours {
+            f(HourView {
+                hour: *h,
+                path: &hour.path,
+                ino: hour.ino,
+                rows: hour.rows,
+                broken: hour.broken.is_some(),
+                frames: &hour.frames,
+                mints: &hour.mints,
+                wallets: &hour.wallets,
+                curves: &hour.curves,
+                creates: &hour.creates,
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Read-only view of one indexed hour (see [`OpenHours::each_hour`]).
+pub struct HourView<'a> {
+    pub hour: i64,
+    pub path: &'a Path,
+    pub ino: u64,
+    pub rows: u64,
+    pub broken: bool,
+    /// (offset, compressed length) of each indexed frame, in journal order.
+    pub frames: &'a [(u64, u32)],
+    pub mints: &'a HashMap<String, Vec<RowRef>>,
+    pub wallets: &'a HashMap<String, Vec<RowRef>>,
+    pub curves: &'a HashMap<String, Curves>,
+    pub creates: &'a HashMap<String, (i64, bool)>,
+}
+
+/// What `token_totals` and `volume_search` read from the open hours:
+/// `OpenHours`, or an index published by another process.
+pub trait LiveCurves {
+    fn coverage(&self, sealed: &HashMap<i64, String>) -> LiveCoverage;
+    fn each_curves(
+        &self,
+        hours: &BTreeSet<i64>,
+        f: &mut dyn FnMut(&str, &Curves) -> Result<()>,
+    ) -> Result<()>;
+    fn summary(&self, hours: &BTreeSet<i64>, mint: &str) -> Summary;
+}
+impl LiveCurves for OpenHours {
+    fn coverage(&self, sealed: &HashMap<i64, String>) -> LiveCoverage {
+        OpenHours::coverage(self, sealed)
+    }
+    fn each_curves(
+        &self,
+        hours: &BTreeSet<i64>,
+        f: &mut dyn FnMut(&str, &Curves) -> Result<()>,
+    ) -> Result<()> {
+        OpenHours::each_curves(self, hours, f)
+    }
+    fn summary(&self, hours: &BTreeSet<i64>, mint: &str) -> Summary {
+        OpenHours::summary(self, hours, mint)
+    }
+}
+impl<T: LiveCurves + ?Sized> LiveCurves for Arc<T> {
+    fn coverage(&self, sealed: &HashMap<i64, String>) -> LiveCoverage {
+        (**self).coverage(sealed)
+    }
+    fn each_curves(
+        &self,
+        hours: &BTreeSet<i64>,
+        f: &mut dyn FnMut(&str, &Curves) -> Result<()>,
+    ) -> Result<()> {
+        (**self).each_curves(hours, f)
+    }
+    fn summary(&self, hours: &BTreeSet<i64>, mint: &str) -> Summary {
+        (**self).summary(hours, mint)
+    }
 }
 
 fn index_frame(bytes: &[u8], offset: u64) -> Result<Delta> {

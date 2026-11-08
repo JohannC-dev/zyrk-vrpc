@@ -450,6 +450,17 @@ pub fn check_probe(value: &Value, placement: Option<&dyn Placement>) -> Result<(
             problems.push(format!("{key}: {result} (must be refused)"));
         }
     }
+    // The shared live index (`FUNRUN_LIVE_INDEX_DIR`): readable, not writable.
+    if probe.get("read_live_index").is_some() && text("read_live_index") != "ok" {
+        problems.push(format!("read_live_index: {}", text("read_live_index")));
+    }
+    if let Some(result) = probe
+        .get("write_live_index")
+        .map(|_| text("write_live_index"))
+        && result == "ok"
+    {
+        problems.push("write_live_index: ok (must be refused)".into());
+    }
     for key in ["core_limit", "dumpable"] {
         if text(key) != "0" {
             problems.push(format!("{key}: {} (must be 0)", text(key)));

@@ -20,8 +20,9 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p funrun --bin funrun \
     && cargo build --release --locked -p funrun-sandbox --bin funrun-sandbox \
+    && cargo build --release --locked -p history-columns --bin funrun-live-index \
     && mkdir -p /out \
-    && cp target/release/funrun target/release/funrun-sandbox /out/ \
+    && cp target/release/funrun target/release/funrun-sandbox target/release/funrun-live-index /out/ \
     && strip /out/*
 
 FROM debian:bookworm-slim
@@ -34,6 +35,7 @@ ENV HOST=0.0.0.0 PORT=8790 \
     FUNRUN_DB=/data/funrun/funrun.sqlite \
     FUNRUN_RUN_DIR=/tmp/funrun \
     FUNRUN_SANDBOX_BIN=/usr/local/bin/funrun-sandbox \
+    FUNRUN_LIVE_INDEX_BIN=/usr/local/bin/funrun-live-index \
     FUNRUN_THP2_DIR=/thp2/thp2
 # The orchestrator runs as uid 0 *without* root's powers: the compose file
 # drops every capability but SETUID/SETGID, which it needs to start each

@@ -53,6 +53,10 @@ pub mod env {
     pub const PARALLEL: &str = "FUNRUN_PARALLEL";
     /// THP2 directory, read-only.
     pub const THP2_DIR: &str = "FUNRUN_THP2_DIR";
+    /// Shared index of the open live hours, published by one
+    /// `funrun-live-index` process (read-only for sandboxes). Unset: each
+    /// sandbox indexes the live journals itself.
+    pub const LIVE_INDEX_DIR: &str = "FUNRUN_LIVE_INDEX_DIR";
     /// Resident-memory cap of the process, in bytes (informative: the
     /// orchestrator enforces it).
     pub const RSS_BYTES: &str = "FUNRUN_RSS_BYTES";
