@@ -275,7 +275,8 @@ importées occupent 1,57 Go contre 5,27 Go. Mesures, choix et limites :
 [audits/thp2](audits/thp2/README.md).
 # Fonctions hébergées
 
-Le runtime TypeScript privé se trouve dans `functions-runtime/src/`.
-Le SDK et le CLI clients sont un package séparé dans `functions-runtime/sdk/`.
+Le runtime est funrun v2, en Rust : l'orchestrateur `crates/funrun` et le bac à
+sable V8 par compte `crates/funrun-sandbox` (conception : [docs/FUNRUN_V2.md](docs/FUNRUN_V2.md)).
+Le SDK et le CLI clients sont un package séparé dans `funrun/sdk/`.
 Voir [le contrat et le guide de déploiement](docs/FUNCTIONS.md). L'accès est
 désactivé par défaut et activable par compte dans l'administration.

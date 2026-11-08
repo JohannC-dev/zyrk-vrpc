@@ -2,11 +2,11 @@
 
 Measures the same guest workload three ways:
 
-| Variant                   | What it stands for                                               |
-| ------------------------- | ---------------------------------------------------------------- |
-| QuickJS + JSON (v1 today) | `functions-runtime/`: JSON pages + zod, in QuickJS               |
-| V8 + JSON (0.1 API)       | the 0.1 data path on V8                                          |
-| V8 + columns (0.2)        | an SDK 0.2 program reading `HourBatch` columns hour by hour (v2) |
+| Variant             | What it stands for                                               |
+| ------------------- | ---------------------------------------------------------------- |
+| QuickJS + JSON (v1) | the removed v1 runtime: JSON pages + zod, in QuickJS             |
+| V8 + JSON (0.1 API) | the 0.1 data path on V8                                          |
+| V8 + columns (0.2)  | an SDK 0.2 program reading `HourBatch` columns hour by hour (v2) |
 
 The workload is `walletBacktest`: one wallet over 7 days, its buys (3 000 at
 most) and the first 1 000 trades of each of its first 60 tokens. The program

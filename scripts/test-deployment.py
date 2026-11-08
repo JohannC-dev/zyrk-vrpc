@@ -11,7 +11,7 @@ root = Path(__file__).resolve().parent.parent
 workflow = (root / '.github/workflows/ci.yml').read_text()
 script = workflow.split("          python3 - <<'PY' >> \"$GITHUB_OUTPUT\"\n", 1)[1].split('\n          PY', 1)[0]
 script = '\n'.join(line[10:] for line in script.splitlines())
-names = ('rust', 'gateway', 'dashboard', 'functions')
+names = ('rust', 'gateway', 'dashboard', 'funrun')
 for flags in itertools.product(('false', 'true'), repeat=len(names)):
     env = os.environ | {name.upper() + '_CHANGED': flag for name, flag in zip(names, flags)}
     output = subprocess.check_output(['python3', '-c', script], env=env, text=True)
@@ -42,16 +42,24 @@ assert '127.0.0.1:8787/health/live' in services['token-api']['healthcheck']['tes
 env.pop('GHCR_OWNER')
 result = subprocess.run(compose, env=env, capture_output=True, text=True)
 assert result.returncode != 0 and 'GHCR_OWNER' in result.stderr
-functions_config = json.loads(subprocess.check_output(
-    ['docker', 'compose', '-f', str(root / 'deploy/functions.compose.yml'), 'config', '--format', 'json'],
-    env=os.environ | {'GHCR_OWNER': 'johannc-dev', 'FUNCTIONS_SHA': 'abc1234', 'FUNCTIONS_TOKEN': 's' * 32, 'INTERNAL_TOKEN': 'i' * 32, 'BACKEND_NETWORK': 'private-test'},
-    text=True,
-))
-runtime = functions_config['services']['functions']
-assert runtime['image'] == 'ghcr.io/johannc-dev/token-history-functions:abc1234'
+funrun_env = os.environ | {'GHCR_OWNER': 'johannc-dev', 'FUNRUN_SHA': 'abc1234', 'FUNCTIONS_TOKEN': 's' * 32,
+                           'INTERNAL_TOKEN': 'i' * 32, 'BACKEND_NETWORK': 'private-test', 'THP2_VOLUME': 'rust_thp2-data'}
+funrun_compose = ['docker', 'compose', '-f', str(root / 'deploy/funrun.compose.yml'), 'config']
+funrun_config = json.loads(subprocess.check_output(funrun_compose + ['--format', 'json'], env=funrun_env, text=True))
+# The gateway reaches it at http://funrun:8790; the CI verifier expects the container funrun-<uuid>.
+assert sorted(funrun_config['services']) == ['funrun']
+runtime = funrun_config['services']['funrun']
+assert runtime['image'] == 'ghcr.io/johannc-dev/token-history-funrun:abc1234'
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']
-assert runtime['mem_limit'] == '2147483648' or runtime['mem_limit'] == 2147483648
-assert runtime['pids_limit'] == 128
-assert functions_config['networks']['backend']['external']
+assert 'no-new-privileges:true' in runtime['security_opt']
+assert runtime['networks'].keys() == {'backend'} and funrun_config['networks']['backend']['external']
+assert '127.0.0.1:8790/health/live' in ' '.join(runtime['healthcheck']['test'])
+# THP2 is the token-api volume, read-only here (thp2-live stays the only writer).
+thp2 = [mount for mount in runtime['volumes'] if mount['source'] == 'thp2-data']
+assert len(thp2) == 1 and thp2[0]['read_only']
+assert funrun_config['volumes']['thp2-data'] == {'name': 'rust_thp2-data', 'external': True}
+funrun_env.pop('THP2_VOLUME')
+result = subprocess.run(funrun_compose, env=funrun_env, capture_output=True, text=True)
+assert result.returncode != 0 and 'THP2_VOLUME' in result.stderr
 print('Deployment configuration checks passed')
