@@ -612,6 +612,418 @@ pub fn decode_rows(
         .collect()
 }
 
+/// Which parts of a value [`project`] builds; everything else is parsed and skipped.
+#[derive(Debug)]
+pub enum Spec {
+    /// A scalar. An array or object there becomes [`Item::Nested`].
+    Value,
+    /// An object, reduced to these keys (in this order).
+    Fields(&'static [(&'static str, Spec)]),
+    /// An array whose elements follow the inner spec.
+    Items(&'static Spec),
+}
+
+/// A projected value. Strings stay dictionary indices until asked for.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item<'a> {
+    Null,
+    Bool(bool),
+    /// Plain decimal spelling: `12.50` is `(1250, 2)`.
+    Decimal(i128, u8),
+    /// Any other number spelling, verbatim.
+    Literal(&'a str),
+    /// A string, by its index in the frame dictionary ([`Projection::word`]).
+    Word(u32),
+    Items(Vec<Item<'a>>),
+    /// The values of the spec keys, in spec order; `None` when absent.
+    Fields(Vec<Option<Item<'a>>>),
+    /// An array or object the spec does not open.
+    Nested,
+}
+
+/// A dictionary word as stored: its text, raw base58 bytes, or a global id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordRef<'a> {
+    Text(&'a str),
+    Base58(&'a [u8]),
+    External(u32),
+}
+
+/// A sparse (wallet-keyed) object holds a key whose spec is not a scalar:
+/// [`project`] cannot read it, the caller decodes the frame in full instead.
+#[derive(Debug)]
+pub struct SparseProjection;
+impl std::fmt::Display for SparseProjection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("projection of a nested value inside a sparse object")
+    }
+}
+impl std::error::Error for SparseProjection {}
+
+pub struct Projection<'a> {
+    words: Vec<Word<'a>>,
+    /// One entry per frame row; `None` for rows not asked for.
+    pub rows: Vec<Option<Item<'a>>>,
+}
+impl<'a> Projection<'a> {
+    pub fn word(&self, id: u32) -> Result<WordRef<'_>> {
+        Ok(
+            match self.words.get(id as usize).context("dictionary index")? {
+                Word::Text(s) => WordRef::Text(s),
+                Word::Local(s) => WordRef::Text(s),
+                Word::Base58(b) => WordRef::Base58(b),
+                Word::External(e) => WordRef::External(*e),
+            },
+        )
+    }
+}
+
+fn no_external(_: u32) -> Result<String> {
+    bail!("projection resolves no word")
+}
+
+/// The rows at `rows` (all rows when `None`), reduced to `spec`. Same format
+/// and limits as [`decode_rows`], but nothing is built outside the spec and
+/// strings are left as dictionary indices: for a valid frame, each projected
+/// value equals the corresponding part of `decode_with(data, external)?[r]`.
+pub fn project<'a>(data: &'a [u8], rows: Option<&[u32]>, spec: &Spec) -> Result<Projection<'a>> {
+    let (mut reader, n) = reader(data, &no_external, false)?;
+    let want = match rows {
+        None => vec![true; n],
+        Some(rows) => {
+            let mut want = vec![false; n];
+            for &r in rows {
+                *want
+                    .get_mut(r as usize)
+                    .with_context(|| format!("row {r} out of frame ({n} rows)"))? = true;
+            }
+            want
+        }
+    };
+    let rows = reader.project(n, 0, &want, spec)?;
+    ensure!(reader.data.is_empty(), "trailing packed bytes");
+    for (r, w) in rows.iter().zip(&want) {
+        ensure!(!*w || r.is_some(), "missing root value");
+    }
+    Ok(Projection {
+        words: reader.dictionary,
+        rows,
+    })
+}
+
+impl<'a> Reader<'a> {
+    fn enter(&mut self, n: usize, depth: usize) -> Result<&'a [u8]> {
+        self.items = self.items.checked_add(n).context("item overflow")?;
+        ensure!(
+            depth <= MAX_DEPTH && self.items <= MAX_ITEMS,
+            "decode item/depth limit"
+        );
+        let tags = self.take(n)?;
+        ensure!(tags.iter().all(|t| *t <= 6), "unknown value tag");
+        Ok(tags)
+    }
+    fn word_id(&mut self) -> Result<u32> {
+        let id = self.count()?;
+        ensure!(id < self.dictionary.len(), "dictionary index");
+        Ok(id as u32)
+    }
+    fn local_key(&self, id: u32) -> Option<&'a str> {
+        match self.dictionary[id as usize] {
+            Word::Local(s) => Some(s),
+            _ => None,
+        }
+    }
+    fn lengths(&mut self, count: usize) -> Result<(Vec<usize>, usize)> {
+        let mut lengths = Vec::with_capacity(count);
+        let mut total = 0usize;
+        for _ in 0..count {
+            let n = self.count()?;
+            total = total.checked_add(n).context("length overflow")?;
+            lengths.push(n);
+        }
+        ensure!(total <= MAX_ITEMS, "nested items limit");
+        Ok((lengths, total))
+    }
+    fn numbers(&mut self, wanted: &[bool]) -> Result<Vec<Option<Item<'a>>>> {
+        let modes = self.take(wanted.len())?;
+        ensure!(modes.iter().all(|m| *m <= 1), "number mode");
+        let mut scales = Vec::new();
+        for m in modes {
+            if *m == 0 {
+                let scale = self.count()?;
+                ensure!(scale <= 38, "decimal scale");
+                scales.push(scale as u8);
+            }
+        }
+        // Deltas chain through every number, wanted or not.
+        let mut v: Vec<Option<Item<'a>>> = vec![None; wanted.len()];
+        let mut scales = scales.into_iter();
+        let mut previous = 0i128;
+        for (i, (mode, w)) in modes.iter().zip(wanted).enumerate() {
+            if *mode == 0 {
+                previous = previous
+                    .checked_add(self.signed()?)
+                    .context("delta overflow")?;
+                let scale = scales.next().context("missing decimal")?;
+                if *w {
+                    v[i] = Some(Item::Decimal(previous, scale));
+                }
+            }
+        }
+        for (i, (mode, w)) in modes.iter().zip(wanted).enumerate() {
+            if *mode == 1 {
+                let literal = self.raw_string()?;
+                if *w {
+                    v[i] = Some(Item::Literal(std::str::from_utf8(literal)?));
+                }
+            }
+        }
+        Ok(v)
+    }
+    /// Parses `n` values without building any.
+    fn skip(&mut self, n: usize, depth: usize) -> Result<()> {
+        let tags = self.enter(n, depth)?;
+        let mut count = [0usize; 7];
+        for t in tags {
+            count[*t as usize] += 1;
+        }
+        if count[2] > 0 {
+            self.take(count[2])?;
+        }
+        if count[3] > 0 {
+            let modes = self.take(count[3])?;
+            ensure!(modes.iter().all(|m| *m <= 1), "number mode");
+            let decimals = modes.iter().filter(|m| **m == 0).count();
+            for _ in 0..decimals {
+                ensure!(self.count()? <= 38, "decimal scale");
+            }
+            for _ in 0..decimals {
+                self.uint()?;
+            }
+            for _ in 0..modes.len() - decimals {
+                self.raw_string()?;
+            }
+        }
+        for _ in 0..count[4] {
+            self.word_id()?;
+        }
+        if count[5] > 0 {
+            let (_, total) = self.lengths(count[5])?;
+            self.skip(total, depth + 1)?;
+        }
+        if count[6] > 0 {
+            match self.byte()? {
+                1 => {
+                    let (_, total) = self.lengths(count[6])?;
+                    for _ in 0..total {
+                        self.word_id()?;
+                    }
+                    self.skip(total, depth + 1)?;
+                }
+                0 => {
+                    for _ in 0..self.count()? {
+                        self.raw_string()?;
+                        self.skip(count[6], depth + 1)?;
+                    }
+                }
+                _ => bail!("object mode"),
+            }
+        }
+        Ok(())
+    }
+    fn project(
+        &mut self,
+        n: usize,
+        depth: usize,
+        want: &[bool],
+        spec: &Spec,
+    ) -> Result<Vec<Option<Item<'a>>>> {
+        debug_assert_eq!(want.len(), n);
+        if !want.iter().any(|w| *w) {
+            self.skip(n, depth)?;
+            return Ok(vec![None; n]);
+        }
+        let tags = self.enter(n, depth)?;
+        let mut result: Vec<Option<Item<'a>>> = vec![None; n];
+        // Positions of each tag, in one pass.
+        let mut by_tag: [Vec<usize>; 7] = Default::default();
+        for (i, t) in tags.iter().enumerate() {
+            if *t == 1 {
+                if want[i] {
+                    result[i] = Some(Item::Null);
+                }
+            } else if *t > 1 {
+                by_tag[*t as usize].push(i);
+            }
+        }
+        for tag in 2..=6u8 {
+            let positions = std::mem::take(&mut by_tag[tag as usize]);
+            if positions.is_empty() {
+                continue;
+            }
+            let wanted: Vec<bool> = positions.iter().map(|p| want[*p]).collect();
+            let any = wanted.iter().any(|w| *w);
+            let nested = || wanted.iter().map(|w| w.then_some(Item::Nested)).collect();
+            let values: Vec<Option<Item<'a>>> = match tag {
+                2 => {
+                    let bytes = self.take(wanted.len())?;
+                    ensure!(bytes.iter().all(|b| *b <= 1), "invalid bool");
+                    bytes
+                        .iter()
+                        .zip(&wanted)
+                        .map(|(b, w)| w.then_some(Item::Bool(*b == 1)))
+                        .collect()
+                }
+                3 => self.numbers(&wanted)?,
+                4 => {
+                    let mut v = Vec::with_capacity(wanted.len());
+                    for w in &wanted {
+                        let id = self.word_id()?;
+                        v.push(w.then_some(Item::Word(id)));
+                    }
+                    v
+                }
+                5 => {
+                    let (lengths, total) = self.lengths(wanted.len())?;
+                    match spec {
+                        Spec::Items(inner) if any => {
+                            let mut inner_want = Vec::with_capacity(total);
+                            for (length, w) in lengths.iter().zip(&wanted) {
+                                inner_want.extend(std::iter::repeat_n(*w, *length));
+                            }
+                            let mut flat = self.project(total, depth + 1, &inner_want, inner)?;
+                            let mut flat = flat.drain(..);
+                            let mut v = Vec::with_capacity(wanted.len());
+                            for (length, w) in lengths.into_iter().zip(&wanted) {
+                                let items: Vec<Option<Item<'a>>> =
+                                    flat.by_ref().take(length).collect();
+                                if !*w {
+                                    v.push(None);
+                                    continue;
+                                }
+                                let items = items
+                                    .into_iter()
+                                    .map(|i| i.context("missing array value"))
+                                    .collect::<Result<Vec<_>>>()?;
+                                v.push(Some(Item::Items(items)));
+                            }
+                            v
+                        }
+                        _ => {
+                            self.skip(total, depth + 1)?;
+                            nested()
+                        }
+                    }
+                }
+                6 => {
+                    let mode = self.byte()?;
+                    ensure!(mode <= 1, "object mode");
+                    let fields = match spec {
+                        Spec::Fields(f) if any => Some(*f),
+                        _ => None,
+                    };
+                    if mode == 1 {
+                        let (lengths, total) = self.lengths(wanted.len())?;
+                        let Some(fields) = fields else {
+                            for _ in 0..total {
+                                self.word_id()?;
+                            }
+                            self.skip(total, depth + 1)?;
+                            result_assign(&mut result, &positions, nested());
+                            continue;
+                        };
+                        let mut slots = Vec::with_capacity(total);
+                        for (length, w) in lengths.iter().zip(&wanted) {
+                            for _ in 0..*length {
+                                let id = self.word_id()?;
+                                let slot = if *w {
+                                    self.local_key(id)
+                                        .and_then(|k| fields.iter().position(|f| f.0 == k))
+                                } else {
+                                    None
+                                };
+                                slots.push(slot);
+                            }
+                        }
+                        if slots
+                            .iter()
+                            .flatten()
+                            .any(|f| !matches!(fields[*f].1, Spec::Value))
+                        {
+                            return Err(SparseProjection.into());
+                        }
+                        let inner: Vec<bool> = slots.iter().map(Option::is_some).collect();
+                        let mut values = self.project(total, depth + 1, &inner, &Spec::Value)?;
+                        let mut entries = slots.into_iter().zip(values.drain(..));
+                        let mut v = Vec::with_capacity(wanted.len());
+                        for (length, w) in lengths.into_iter().zip(&wanted) {
+                            let mut object = vec![None; fields.len()];
+                            for (slot, value) in entries.by_ref().take(length) {
+                                if let Some(slot) = slot {
+                                    ensure!(object[slot].is_none(), "duplicate object key");
+                                    object[slot] = Some(value.context("missing object value")?);
+                                }
+                            }
+                            v.push(w.then_some(Item::Fields(object)));
+                        }
+                        v
+                    } else {
+                        let keys = self.count()?;
+                        let Some(fields) = fields else {
+                            for _ in 0..keys {
+                                self.raw_string()?;
+                                self.skip(wanted.len(), depth + 1)?;
+                            }
+                            result_assign(&mut result, &positions, nested());
+                            continue;
+                        };
+                        let mut objects: Vec<Option<Vec<Option<Item<'a>>>>> = wanted
+                            .iter()
+                            .map(|w| w.then(|| vec![None; fields.len()]))
+                            .collect();
+                        for _ in 0..keys {
+                            let key = self.raw_string()?;
+                            match fields.iter().position(|f| f.0.as_bytes() == key) {
+                                Some(slot) => {
+                                    let field = self.project(
+                                        wanted.len(),
+                                        depth + 1,
+                                        &wanted,
+                                        &fields[slot].1,
+                                    )?;
+                                    for (object, value) in objects.iter_mut().zip(field) {
+                                        if let (Some(object), Some(value)) = (object, value) {
+                                            ensure!(object[slot].is_none(), "duplicate key");
+                                            object[slot] = Some(value);
+                                        }
+                                    }
+                                }
+                                None => self.skip(wanted.len(), depth + 1)?,
+                            }
+                        }
+                        objects.into_iter().map(|o| o.map(Item::Fields)).collect()
+                    }
+                }
+                _ => unreachable!(),
+            };
+            result_assign(&mut result, &positions, values);
+        }
+        Ok(result)
+    }
+}
+
+fn result_assign<'a>(
+    result: &mut [Option<Item<'a>>],
+    positions: &[usize],
+    values: Vec<Option<Item<'a>>>,
+) {
+    for (position, value) in positions.iter().zip(values) {
+        if value.is_some() {
+            result[*position] = value;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -638,6 +1050,112 @@ mod tests {
         assert_eq!(decode(&packed)?, rows);
         Ok(())
     }
+    static OP: Spec = Spec::Fields(&[("trader", Spec::Value), ("amount", Spec::Value)]);
+    static ROW: Spec = Spec::Fields(&[
+        ("n", Spec::Value),
+        ("s", Spec::Value),
+        ("ops", Spec::Items(&OP)),
+        ("m", Spec::Value),
+        ("missing", Spec::Value),
+    ]);
+
+    /// What `project` must return for a decoded value.
+    fn expected(v: &Value, spec: &Spec) -> Value {
+        match (spec, v) {
+            (Spec::Fields(fields), Value::Object(o)) => Value::Array(
+                fields
+                    .iter()
+                    .map(|(k, s)| {
+                        o.get(*k)
+                            .map_or(Value::String("<absent>".into()), |v| expected(v, s))
+                    })
+                    .collect(),
+            ),
+            (Spec::Items(inner), Value::Array(a)) => {
+                serde_json::json!({ "items": a.iter().map(|v| expected(v, inner)).collect::<Vec<_>>() })
+            }
+            (_, Value::Array(_) | Value::Object(_)) => "<nested>".into(),
+            (_, Value::Number(n)) => serde_json::json!({ "number": n.to_string() }),
+            (_, v) => v.clone(),
+        }
+    }
+    fn projected(p: &Projection, item: &Item) -> Value {
+        match item {
+            Item::Null => Value::Null,
+            Item::Bool(b) => Value::Bool(*b),
+            Item::Decimal(n, s) => serde_json::json!({ "number": decimal_text(*n, *s as usize) }),
+            Item::Literal(t) => serde_json::json!({ "number": t }),
+            Item::Word(id) => match p.word(*id).unwrap() {
+                WordRef::Text(t) => t.into(),
+                WordRef::Base58(b) => bs58::encode(b).into_string().into(),
+                WordRef::External(_) => unreachable!(),
+            },
+            Item::Items(v) => {
+                serde_json::json!({ "items": v.iter().map(|i| projected(p, i)).collect::<Vec<_>>() })
+            }
+            Item::Fields(v) => Value::Array(
+                v.iter()
+                    .map(|i| {
+                        i.as_ref()
+                            .map_or(Value::String("<absent>".into()), |i| projected(p, i))
+                    })
+                    .collect(),
+            ),
+            Item::Nested => "<nested>".into(),
+        }
+    }
+
+    #[test]
+    fn projection_equals_the_decoded_values() -> Result<()> {
+        let w = bs58::encode([3u8; 32]).into_string();
+        let mut rows: Vec<Value> = serde_json::from_str(&format!(
+            r#"[{{"n":1.50,"s":"{w}","ops":[{{"trader":"{w}","amount":2e3,"x":[1]}},7,{{"amount":null}}],"m":{{"k":1}},"z":true}},
+                {{"n":-0.0,"ops":{{"not":"array"}},"s":false}}, 3, null, {{"n":"text","m":[1,2]}},
+                {{"ops":[],"s":"same","n":18446744073709.551615}}]"#
+        ))?;
+        // Wallet-keyed maps make the encoder use sparse objects.
+        for i in 0..40 {
+            let mut m = Map::new();
+            m.insert(format!("w{i}"), serde_json::json!(i));
+            rows.push(serde_json::json!({"s": "same", "m": m, "n": i}));
+        }
+        let packed = encode(&rows)?;
+        let decoded = decode(&packed)?;
+        let all = project(&packed, None, &ROW)?;
+        for (r, v) in all.rows.iter().zip(&decoded) {
+            assert_eq!(projected(&all, r.as_ref().unwrap()), expected(v, &ROW));
+        }
+        let some = project(&packed, Some(&[4, 0, 0]), &ROW)?;
+        for (i, r) in some.rows.iter().enumerate() {
+            assert_eq!(r.is_some(), i == 0 || i == 4);
+        }
+        assert_eq!(
+            projected(&some, some.rows[4].as_ref().unwrap()),
+            expected(&decoded[4], &ROW)
+        );
+        // Sparse objects themselves: scalar keys only.
+        static SPARSE: Spec = Spec::Fields(&[("m", Spec::Fields(&[("w3", Spec::Value)]))]);
+        let p = project(&packed, None, &SPARSE)?;
+        let m = |r: usize| match p.rows[r].as_ref().unwrap() {
+            Item::Fields(f) => f[0].clone(),
+            _ => None,
+        };
+        assert_eq!(m(9), Some(Item::Fields(vec![Some(Item::Decimal(3, 0))])));
+        assert_eq!(m(10), Some(Item::Fields(vec![None])));
+        static DEEP: Spec =
+            Spec::Fields(&[("m", Spec::Fields(&[("w3", Spec::Items(&Spec::Value))]))]);
+        assert!(
+            project(&packed, None, &DEEP)
+                .err()
+                .unwrap()
+                .is::<SparseProjection>()
+        );
+        for n in 0..packed.len() {
+            assert!(project(&packed[..n], None, &ROW).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn rejects_corrupt_frames() -> Result<()> {
         let good = encode(&[serde_json::json!({"a":[1,2,"x"],"m":{"k":1}})])?;

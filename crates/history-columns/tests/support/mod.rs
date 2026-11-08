@@ -1,0 +1,443 @@
+//! Synthetic THP2 stores with several hours, multi-row blocks clustered by
+//! mint (as `history2` seals them), signatures, `wallet_trades`, gaps and live
+//! journals; and the comparison of `query::page` with `read_hour`.
+#![allow(dead_code)]
+use anyhow::Result;
+use funrun_proto::columns::{HistoryReader, HourBatch, ReadError, ReadRequest, Scope, SideFilter};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, OpenOptions},
+    io::Write,
+    path::Path,
+};
+use token_history::{
+    history::{self, Curves},
+    packed2,
+    serve::{
+        http::parse_query,
+        open::OpenHours,
+        ops::SOL_MINT,
+        query::{self, ApiError, Params},
+    },
+    thp2::{SCHEMA, Store, hour_name},
+    wallet_trades,
+};
+
+pub const H: i64 = 3_600_000;
+
+pub fn address(kind: &str, i: u64) -> String {
+    bs58::encode(Sha256::digest(format!("{kind}/{i}"))).into_string()
+}
+pub fn signature(i: u64) -> String {
+    let a = Sha256::digest(format!("sig-a/{i}"));
+    let b = Sha256::digest(format!("sig-b/{i}"));
+    bs58::encode([a.as_slice(), b.as_slice()].concat()).into_string()
+}
+
+/// A trade row as the provider sends it (`_archiveLine`, one or more operations).
+pub fn trade(mint: &str, ts: i64, line: u64, ops: &[(&str, &str, &str, &str)]) -> Value {
+    let first = ops.first().map_or("buy", |o| o.0);
+    json!({"mint":mint,"pool":"pump-amm","poolId":address("pool", line % 3),"quoteMint":SOL_MINT,"decimals":6,
+        "signature":signature(line + ts as u64),"block":400_000_000 + line,"timestamp":ts,"_archiveLine":line,
+        "txSigner":ops.first().map_or("", |o| o.1),"action":first,"price":"0.000123000",
+        "priceSol":serde_json::from_str::<Value>("0.0000001234").unwrap(),"priceUsd":"0.0000183",
+        "quotePriceUsd":serde_json::from_str::<Value>("150.5").unwrap(),
+        "breakdown":ops.iter().map(|(action, trader, token, quote)| json!({"action":action,"trader":trader,
+            "tokenAmount":serde_json::from_str::<Value>(token).unwrap(),"quoteAmount":serde_json::from_str::<Value>(quote).unwrap()})).collect::<Vec<_>>()})
+}
+
+pub struct Built {
+    pub dir: tempfile::TempDir,
+}
+
+/// Seals `hours` (storage hour → rows) into a new store. `block_rows` rows per
+/// block after clustering by mint; `width` signature bytes kept per row.
+pub fn build(hours: &BTreeMap<i64, Vec<Value>>, block_rows: usize, width: usize) -> Result<Built> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir_all(root.join("live/sealed"))?;
+    fs::write(root.join("report.json"), r#"{"format":"THP2"}"#)?;
+    let db = Connection::open(root.join("index.sqlite"))?;
+    db.execute_batch(SCHEMA)?;
+    db.execute_batch("CREATE TABLE gaps(from_ms INTEGER,to_ms INTEGER,reason TEXT)")?;
+    db.execute_batch(wallet_trades::SCHEMA)?;
+    // Mints and traders go through the global dictionary; other addresses stay in frames.
+    let mut addresses: BTreeSet<String> = BTreeSet::new();
+    for row in hours.values().flatten() {
+        if let Some(m) = row["mint"].as_str() {
+            addresses.insert(m.into());
+        }
+        for op in row["breakdown"].as_array().into_iter().flatten() {
+            if let Some(w) = op["trader"].as_str() {
+                addresses.insert(w.into());
+            }
+        }
+        if let Some(s) = row["txSigner"].as_str() {
+            addresses.insert(s.into());
+        }
+    }
+    let mut flat = Vec::new();
+    let mut ids: BTreeMap<String, u32> = BTreeMap::new();
+    let mut by_key: BTreeMap<[u8; 32], u32> = BTreeMap::new();
+    for a in &addresses {
+        let bytes = history::address_key(a);
+        if bytes.len() != 32 {
+            continue;
+        }
+        let id = ids.len() as u32;
+        flat.extend_from_slice(&bytes);
+        ids.insert(a.clone(), id);
+        by_key.insert(bytes.try_into().unwrap(), id);
+        db.execute(
+            "INSERT INTO keys VALUES(?1,?2)",
+            params![history::address_key(a), id],
+        )?;
+    }
+    fs::write(root.join("addrs.bin"), flat)?;
+    let mut tokens: BTreeMap<(String, i64), (Vec<u8>, Curves)> = BTreeMap::new();
+    let mut wallets: BTreeMap<(String, i64), Vec<u8>> = BTreeMap::new();
+    for (&hour, rows) in hours {
+        let name = hour_name(hour * H);
+        let hdir = root.join("hours").join(&name);
+        fs::create_dir_all(&hdir)?;
+        let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24) as u128);
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by_key(|&i| rows[i]["mint"].as_str().unwrap_or("").to_owned());
+        let mut blocks = Vec::new();
+        let mut sigs = Vec::new();
+        let mut trades = Vec::new();
+        let mut row_start = 0u32;
+        for (blk, chunk) in order.chunks(block_rows).enumerate() {
+            let mut reduced = Vec::new();
+            for &i in chunk {
+                let (r, sig) = history::reduce(rows[i].clone())?;
+                reduced.push(r);
+                sigs.extend_from_slice(&sig[..width]);
+            }
+            let raw = packed2::encode_with(&reduced, &mut |k| by_key.get(k).copied())?;
+            let compressed = zstd::stream::encode_all(raw.as_slice(), 3)?;
+            db.execute(
+                "INSERT INTO blocks VALUES(?1,?2,?3,?4,?5,?6)",
+                params![
+                    hour,
+                    blk as u32,
+                    blocks.len(),
+                    compressed.len(),
+                    chunk.len(),
+                    row_start
+                ],
+            )?;
+            blocks.extend(compressed);
+            for (pos, &i) in chunk.iter().enumerate() {
+                let row = &rows[i];
+                let stored = history::as_stored(row, width)?;
+                let mint = history::mint_key(row).to_owned();
+                if !mint.is_empty() {
+                    let e = tokens.entry((mint, day)).or_default();
+                    for x in [hod, blk as u128, 0, 1] {
+                        packed2::uint(&mut e.0, x);
+                    }
+                    e.1.add_row(row);
+                }
+                let mut roles = Vec::new();
+                history::wallet_roles(row, &mut roles, &mut Default::default());
+                for (w, r) in roles {
+                    if ids.contains_key(&w) {
+                        let p = wallets.entry((w, day)).or_default();
+                        packed2::uint(p, hod);
+                        packed2::uint(p, blk as u128);
+                        p.push(r);
+                    }
+                }
+                let mut found = Vec::new();
+                wallet_trades::row_trades(&stored, hour, blk as u32, pos as u32, &mut found);
+                for (w, t) in found {
+                    trades.push((ids[&w], t));
+                }
+            }
+            row_start += chunk.len() as u32;
+        }
+        let nblocks = order.chunks(block_rows).count();
+        db.execute(
+            "INSERT INTO hours VALUES(?1,?2,?3,?4,?5,?6,'fixture')",
+            params![hour, name, rows.len(), nblocks, blocks.len(), sigs.len()],
+        )?;
+        fs::write(hdir.join("blocks.t2"), blocks)?;
+        if width > 0 {
+            fs::write(hdir.join("sigs.bin"), sigs)?;
+        }
+        wallet_trades::insert_hour(&db, hour, trades.iter().map(|(w, t)| (*w, t)))?;
+    }
+    for ((mint, day), (b, c)) in tokens {
+        db.execute(
+            "INSERT INTO token_days VALUES(?1,?2,?3,?4)",
+            params![ids[&mint], day, b, c.encode()?],
+        )?;
+    }
+    for ((wallet, day), p) in wallets {
+        db.execute(
+            "INSERT INTO wallet_days VALUES(?1,?2,?3)",
+            params![ids[&wallet], day, p],
+        )?;
+    }
+    Ok(Built { dir })
+}
+
+pub fn gap(dir: &Path, from: i64, to: i64) -> Result<()> {
+    Connection::open(dir.join("index.sqlite"))?.execute(
+        "INSERT INTO gaps VALUES(?1,?2,'collector down')",
+        params![from, to],
+    )?;
+    Ok(())
+}
+
+/// Journal row of an open hour: `_liveLine` instead of `_archiveLine`.
+pub fn live(mut row: Value, line: u64) -> Value {
+    let o = row.as_object_mut().unwrap();
+    o.remove("_archiveLine");
+    o.insert("_liveLine".into(), line.into());
+    let ts = o.get("timestamp").and_then(Value::as_i64).unwrap_or(0);
+    o.insert("_receivedMs".into(), (ts + 250).into());
+    row
+}
+pub fn append(dir: &Path, hour: i64, rows: &[Value]) -> Result<()> {
+    let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(format!("live/{}.jsonl.zst", hour_name(hour * H))))?
+        .write_all(&zstd::stream::encode_all(text.as_bytes(), 0)?)?;
+    Ok(())
+}
+pub fn set_rx(dir: &Path, rx: i64) -> Result<()> {
+    fs::write(dir.join("live/last_rx"), rx.to_string())?;
+    Ok(())
+}
+
+// ---- Comparison -------------------------------------------------------------
+
+/// One operation, as both paths can express it.
+#[derive(Debug, PartialEq)]
+pub struct Trade {
+    pub ord: String,
+    pub mint: String,
+    pub pool: String,
+    pub protocol: String,
+    pub trader: Option<String>,
+    pub side: String,
+    pub token_raw: String,
+    pub token_decimals: u64,
+    pub quote_mint: String,
+    pub quote_raw: String,
+    pub quote_decimals: u64,
+    pub ts: i64,
+    pub received: Option<i64>,
+    pub slot: i64,
+    /// f64 bits of amounts and prices (`None` = absent).
+    pub token_amount: u64,
+    pub quote_amount: u64,
+    pub price_sol: Option<u64>,
+    pub price_usd: Option<u64>,
+    pub quote_price_usd: Option<u64>,
+    pub usd_value: Option<u64>,
+    pub signature: Option<String>,
+}
+
+fn bits(text: Option<&str>) -> Option<u64> {
+    text.map(|t| t.parse::<f64>().unwrap().to_bits())
+}
+fn nan_bits(v: f64) -> Option<u64> {
+    (!v.is_nan()).then_some(v.to_bits())
+}
+
+pub fn from_item(i: &Value, signatures: bool) -> Trade {
+    let price = |k: &str| bits(i["prices"][k]["value"].as_str());
+    Trade {
+        ord: i["order"]["ord"].as_str().unwrap().into(),
+        mint: i["mint"].as_str().unwrap().into(),
+        pool: i["pool"].as_str().unwrap().into(),
+        protocol: i["protocol"].as_str().unwrap().into(),
+        trader: i["trader"].as_str().map(Into::into),
+        side: i["side"].as_str().unwrap().into(),
+        token_raw: i["token"]["raw"].as_str().unwrap().into(),
+        token_decimals: i["token"]["decimals"].as_u64().unwrap(),
+        quote_mint: i["quote"]["mint"].as_str().unwrap().into(),
+        quote_raw: i["quote"]["raw"].as_str().unwrap().into(),
+        quote_decimals: i["quote"]["decimals"].as_u64().unwrap(),
+        ts: i["time"]["ms"].as_i64().unwrap(),
+        received: i["time"]["receivedMs"].as_i64(),
+        slot: i["order"]["slot"].as_i64().unwrap(),
+        token_amount: bits(i["token"]["amount"].as_str()).unwrap(),
+        quote_amount: bits(i["quote"]["amount"].as_str()).unwrap(),
+        price_sol: price("priceSol"),
+        price_usd: price("priceUsd"),
+        quote_price_usd: price("quotePriceUsd"),
+        usd_value: bits(i["usdValue"]["amount"].as_str()),
+        signature: if signatures {
+            i["signature"].as_str().map(Into::into)
+        } else {
+            None
+        },
+    }
+}
+
+pub fn from_batch(b: &HourBatch) -> Vec<Trade> {
+    let a = |i: u32| b.addresses[i as usize].clone();
+    (0..b.len)
+        .map(|k| Trade {
+            ord: format!("{}:{}:{}", b.hour, b.line[k], b.op[k]),
+            mint: a(b.mint[k]),
+            pool: a(b.pool[k] as u32),
+            protocol: if b.protocol[k] == 0 {
+                "pumpfun"
+            } else {
+                "pumpswap"
+            }
+            .into(),
+            trader: (b.trader[k] >= 0).then(|| a(b.trader[k] as u32)),
+            side: if b.side[k] == 0 { "buy" } else { "sell" }.into(),
+            token_raw: b.token_raw[k].to_string(),
+            token_decimals: b.token_decimals[k].into(),
+            quote_mint: a(b.quote_mint[k]),
+            quote_raw: b.quote_raw[k].to_string(),
+            quote_decimals: b.quote_decimals[k].into(),
+            ts: b.time_ms[k] as i64,
+            received: (!b.received_ms[k].is_nan()).then_some(b.received_ms[k] as i64),
+            slot: b.slot[k] as i64,
+            token_amount: b.token_amount[k].to_bits(),
+            quote_amount: b.quote_amount[k].to_bits(),
+            price_sol: nan_bits(b.price_sol[k]),
+            price_usd: nan_bits(b.price_usd[k]),
+            quote_price_usd: nan_bits(b.quote_price_usd[k]),
+            usd_value: nan_bits(b.usd_value[k]),
+            signature: b
+                .signatures
+                .as_ref()
+                .map(|s| s[k].clone())
+                .filter(|s| !s.is_empty()),
+        })
+        .collect()
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Outcome {
+    Trades { trades: Vec<Trade>, skipped: u64 },
+    Error(String),
+}
+
+/// Every page of `query::page` for the scope, through its cursors.
+#[allow(clippy::too_many_arguments)]
+pub fn paged(
+    dir: &Path,
+    open: Option<&OpenHours>,
+    scope: &Scope,
+    side: SideFilter,
+    since: i64,
+    until: i64,
+    allow_partial: bool,
+    limit: usize,
+    signatures: bool,
+) -> Outcome {
+    let mut p: Params = parse_query(&format!(
+        "since_ms={since}&until_ms={until}&limit={limit}{}",
+        if allow_partial {
+            "&allow_partial=true"
+        } else {
+            ""
+        }
+    ));
+    let mut trades = Vec::new();
+    let mut skipped = 0;
+    loop {
+        let mut s = Store::snapshot(dir).unwrap();
+        let r = match (scope, side, open) {
+            (Scope::Wallet(w), SideFilter::Buy, None) => query::wallet_buys(&mut s, w, &p),
+            (Scope::Wallet(w), SideFilter::Buy, Some(o)) => {
+                query::wallet_buys_live(&mut s, o, w, &p)
+            }
+            (Scope::Wallet(w), _, None) => query::wallet_operations(&mut s, w, &p),
+            (Scope::Wallet(w), _, Some(o)) => query::wallet_operations_live(&mut s, o, w, &p),
+            (Scope::Token(m), _, None) => query::token_operations(&mut s, m, &p),
+            (Scope::Token(m), _, Some(o)) => query::token_operations_live(&mut s, o, m, &p),
+        };
+        let v = match r {
+            Ok(v) => v,
+            Err(e) => return Outcome::Error(e.downcast::<ApiError>().unwrap().code.into()),
+        };
+        let n = v["coverage"]["normalizationSkipped"].as_u64().unwrap();
+        match scope {
+            // Wallet pages count the rejected operations up to their last item.
+            Scope::Wallet(_) => skipped += n,
+            // Token pages count those of every row read: one page must hold it all.
+            Scope::Token(_) => skipped = skipped.max(n),
+        }
+        for i in v["items"].as_array().unwrap() {
+            let t = from_item(i, signatures);
+            let keep = match side {
+                SideFilter::Any => true,
+                SideFilter::Buy => t.side == "buy",
+                SideFilter::Sell => t.side == "sell",
+            };
+            if keep {
+                trades.push(t);
+            }
+        }
+        match v["nextCursor"].as_str() {
+            Some(c) => {
+                assert!(
+                    matches!(scope, Scope::Wallet(_)),
+                    "token comparison needs one page"
+                );
+                p.insert("cursor".into(), c.into());
+            }
+            None => break,
+        }
+    }
+    Outcome::Trades { trades, skipped }
+}
+
+pub fn request(
+    scope: &Scope,
+    side: SideFilter,
+    since: i64,
+    until: i64,
+    allow_partial: bool,
+    signatures: bool,
+) -> ReadRequest {
+    ReadRequest {
+        scope: scope.clone(),
+        since_ms: since,
+        until_ms: until,
+        side,
+        with_signatures: signatures,
+        allow_partial,
+        after_hour: None,
+    }
+}
+
+/// Every batch of the window, hour after hour, as a guest iterates them.
+pub fn batches(
+    reader: &dyn HistoryReader,
+    mut r: ReadRequest,
+) -> Result<Vec<HourBatch>, ReadError> {
+    let mut out = Vec::new();
+    while let Some(b) = reader.read_hour(&r)? {
+        assert!(r.after_hour.is_none_or(|a| b.hour > a), "hours go forward");
+        r.after_hour = Some(b.hour);
+        out.push(b);
+    }
+    Ok(out)
+}
+
+pub fn columns(reader: &dyn HistoryReader, r: ReadRequest) -> Outcome {
+    match batches(reader, r) {
+        Ok(bs) => Outcome::Trades {
+            trades: bs.iter().flat_map(from_batch).collect(),
+            skipped: bs.iter().map(|b| u64::from(b.skipped)).sum(),
+        },
+        Err(e) => Outcome::Error(e.code),
+    }
+}

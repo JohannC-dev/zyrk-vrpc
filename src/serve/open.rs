@@ -325,7 +325,14 @@ impl OpenHours {
             };
             // Stopped by the limit, not by the end of the file: more rows wait.
             let mut truncated = buf.len() == limit && pos + (buf.len() as u64) < m.len();
-            let (mut off, mut deltas, mut broken) = scan_frames(&buf, pos);
+            // Each frame is indexed as soon as it is parsed: the rows of a whole
+            // read never sit in memory as values at once.
+            let mut index = |d: Delta| {
+                if let Some(hour) = self.state.write().unwrap().hours.get_mut(h) {
+                    apply(hour, d);
+                }
+            };
+            let (mut off, mut broken) = scan_frames(&buf, pos, &mut index);
             if off == 0 && broken.is_none() && truncated {
                 // The first frame alone exceeds the limit.
                 if !full && retry.is_none() {
@@ -347,7 +354,7 @@ impl OpenHours {
                     }
                 };
                 truncated = buf.len() == MAX_FRAME && pos + (buf.len() as u64) < m.len();
-                (off, deltas, broken) = scan_frames(&buf, pos);
+                (off, broken) = scan_frames(&buf, pos, &mut index);
                 if off == 0 && broken.is_none() && truncated {
                     broken = Some((
                         format!("journal frame exceeds {MAX_FRAME} bytes"),
@@ -361,9 +368,6 @@ impl OpenHours {
             budget = budget.saturating_sub(buf.len());
             let mut st = self.state.write().unwrap();
             let hour = st.hours.get_mut(h).context("open hour")?;
-            for d in deltas {
-                apply(hour, d);
-            }
             hour.pos = pos + off as u64;
             match broken {
                 Some((e, need)) => {
@@ -595,11 +599,15 @@ fn read_journal(path: &Path, ino: u64, pos: u64, limit: usize) -> std::io::Resul
     Ok(Some(buf))
 }
 
-/// Indexes the complete frames at the start of `buf`. Returns the bytes
-/// consumed, the frames, and the first failing frame (error, compressed size).
-fn scan_frames(buf: &[u8], pos: u64) -> (usize, Vec<Delta>, Option<(String, usize)>) {
+/// Indexes the complete frames at the start of `buf`, one at a time through
+/// `index`. Returns the bytes consumed and the first failing frame (error,
+/// compressed size).
+fn scan_frames(
+    buf: &[u8],
+    pos: u64,
+    index: &mut dyn FnMut(Delta),
+) -> (usize, Option<(String, usize)>) {
     let mut off = 0;
-    let mut deltas = Vec::new();
     while off < buf.len() {
         let Ok(n) = zstd::zstd_safe::find_frame_compressed_size(&buf[off..]) else {
             break;
@@ -608,12 +616,12 @@ fn scan_frames(buf: &[u8], pos: u64) -> (usize, Vec<Delta>, Option<(String, usiz
             break;
         }
         match index_frame(&buf[off..off + n], pos + off as u64) {
-            Ok(d) => deltas.push(d),
-            Err(e) => return (off, deltas, Some((format!("{e:#}"), n))),
+            Ok(d) => index(d),
+            Err(e) => return (off, Some((format!("{e:#}"), n))),
         }
         off += n;
     }
-    (off, deltas, None)
+    (off, None)
 }
 
 fn sealed_hours(dir: &Path, now: i64) -> Result<BTreeSet<i64>> {
