@@ -265,8 +265,7 @@ impl Engine {
     /// manifest (`Loaded` answers it; top-level code has no SDK access).
     async fn load_manifest(&self, account: &str, version: &str, code: &str) -> Result<Manifest> {
         let sandbox = self.pool.get(account).await?;
-        let load_timeout =
-            Duration::from_millis(self.options.exec.wall_ms + self.options.kill_grace_ms);
+        let load_timeout = Duration::from_millis(self.options.load_ms + self.options.kill_grace_ms);
         let reported = match tokio::time::timeout(load_timeout, sandbox.load(version, code)).await {
             Ok(loaded) => loaded?,
             Err(_) => {
@@ -448,8 +447,7 @@ impl Engine {
         op_message: &str,
     ) -> Result<Value> {
         let sandbox = self.pool.get(account).await?;
-        let load_timeout =
-            Duration::from_millis(self.options.exec.wall_ms + self.options.kill_grace_ms);
+        let load_timeout = Duration::from_millis(self.options.load_ms + self.options.kill_grace_ms);
         match tokio::time::timeout(load_timeout, sandbox.load(version, code)).await {
             Ok(loaded) => {
                 loaded?;

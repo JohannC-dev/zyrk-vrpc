@@ -602,6 +602,10 @@ pub struct Options {
     pub account: AccountLimits,
     /// Deployment checks (manifest extraction, migration), like v1.
     pub validation_ms: u64,
+    /// Wait for a `Loaded` answer. The sandbox bounds a load itself (1.5 s
+    /// of CPU, 6 s of wall time); with a sandbox start (up to 10 s) a
+    /// deployment stays under the gateway's 30 s proxy timeout.
+    pub load_ms: u64,
     /// Catch-up cap of a subscription delivery, whatever `maxReplayEvents` says.
     pub max_replay_events: u32,
     /// Publications per delivery (v1: `maxChildren`, 32).
@@ -625,6 +629,7 @@ impl Default for Options {
             exec: ExecLimits::default(),
             account: AccountLimits::default(),
             validation_ms: 1_500,
+            load_ms: 8_000,
             max_replay_events: 1_000,
             delivery_batch: 32,
             emit_overhead_bytes: 768,

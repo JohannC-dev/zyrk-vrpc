@@ -126,7 +126,7 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
     };
     let sandbox = lease.sandbox.clone();
     // A bundle that never finishes loading must not pin the attempt forever.
-    let load_timeout = Duration::from_millis(options.exec.wall_ms + options.kill_grace_ms);
+    let load_timeout = Duration::from_millis(options.load_ms + options.kill_grace_ms);
     let loaded = tokio::select! {
         loaded = tokio::time::timeout(load_timeout, sandbox.load(&attempt.job.version, &code)) => loaded,
         _ = abort.changed() => {
