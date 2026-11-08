@@ -69,6 +69,21 @@ pub struct Engine {
     deploying: Mutex<HashSet<(String, String)>>,
 }
 
+/// A reserved `ctx.jobs.wait` slot (see [`Engine::enter_wait`]).
+pub(crate) struct WaitSlot {
+    engine: Arc<Engine>,
+    account: String,
+}
+
+impl Drop for WaitSlot {
+    fn drop(&mut self) {
+        let mut state = self.engine.lock();
+        if let Some(count) = state.waiting.get_mut(&self.account) {
+            *count = count.saturating_sub(1);
+        }
+    }
+}
+
 struct DeployGuard<'a> {
     engine: &'a Engine,
     key: (String, String),
@@ -166,24 +181,24 @@ impl Engine {
 
     // ---- waits (ctx.jobs.wait) -----------------------------------------
 
-    /// Reserves a wait slot: at most `parallel - 1` executions of an account
-    /// may block in `ctx.jobs.wait`, so the jobs they wait for can always run.
-    pub(crate) fn enter_wait(&self, account: &str) -> bool {
-        let limit = self.options.account.parallel_executions.saturating_sub(1);
-        let mut state = self.lock();
+    /// Reserves a wait slot: at most `parallel - 1` executions of an account,
+    /// and fewer than half of `max_running` overall, may block in
+    /// `ctx.jobs.wait`, so the jobs they wait for can always run. The slot is
+    /// released when the returned guard drops (also when the wait is aborted).
+    pub(crate) fn enter_wait(engine: &Arc<Engine>, account: &str) -> Option<WaitSlot> {
+        let limit = engine.options.account.parallel_executions.saturating_sub(1);
+        let global = (engine.options.max_running / 2).max(1) as u32;
+        let mut state = engine.lock();
+        let total: u32 = state.waiting.values().sum();
         let count = state.waiting.entry(account.to_string()).or_default();
-        if *count >= limit {
-            return false;
+        if *count >= limit || total >= global {
+            return None;
         }
         *count += 1;
-        true
-    }
-
-    pub(crate) fn leave_wait(&self, account: &str) {
-        let mut state = self.lock();
-        if let Some(count) = state.waiting.get_mut(account) {
-            *count = count.saturating_sub(1);
-        }
+        Some(WaitSlot {
+            engine: engine.clone(),
+            account: account.to_string(),
+        })
     }
 
     // ---- deployments ----------------------------------------------------
@@ -395,7 +410,15 @@ impl Engine {
         op_message: &str,
     ) -> Result<Value> {
         let sandbox = self.pool.get(account).await?;
-        sandbox.load(version, code).await?;
+        let load_timeout =
+            Duration::from_millis(self.options.exec.wall_ms + self.options.kill_grace_ms);
+        match tokio::time::timeout(load_timeout, sandbox.load(version, code)).await {
+            Ok(loaded) => loaded?,
+            Err(_) => {
+                sandbox.kill(fault(Kind::Infrastructure, "sandbox_killed"));
+                return Err(fault(Kind::Infrastructure, "sandbox_load_timeout").into());
+            }
+        }
         let state_room = self.options.account.state_bytes_per_program + 1024 * 1024;
         let limits = ExecLimits {
             wall_ms: self.options.validation_ms,

@@ -591,6 +591,19 @@ impl Store {
         Ok(())
     }
 
+    /// Updates the usage of a job only while it is running; false otherwise.
+    pub fn update_running_usage(
+        &self,
+        account: &str,
+        id: &str,
+        usage: &crate::model::Usage,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE jobs SET body=json_set(body,'$.usage',json(?)) WHERE account=? AND id=? AND status='running'",
+            params![serde_json::to_string(usage)?, account, id],
+        )? == 1)
+    }
+
     /// Appends an event to the account's private stream.
     pub fn emit(&self, job: &Job, kind: &str, data: Value) -> Result<()> {
         let created = now_ms();
@@ -683,20 +696,20 @@ impl Store {
             .unwrap_or_default())
     }
 
-    /// Adds to a workflow's usage (a negative `cpu` refunds a reservation).
+    /// Adds to a workflow's usage (negative `cpu`/`reads` refund a reservation).
     pub fn charge_workflow(
         &self,
         job: &Job,
         attempts: u64,
         cpu: f64,
-        reads: u64,
+        reads: i64,
         outputs: u64,
     ) -> Result<()> {
         self.conn.execute(
             "INSERT INTO workflows(id,account,attempts,cpu,reads,outputs) VALUES(?,?,?,?,?,?)
              ON CONFLICT(id) DO UPDATE SET attempts=attempts+excluded.attempts, cpu=cpu+excluded.cpu,
                reads=reads+excluded.reads, outputs=outputs+excluded.outputs",
-            params![job.workflow, job.account, attempts as i64, cpu, reads as i64, outputs as i64],
+            params![job.workflow, job.account, attempts as i64, cpu, reads, outputs as i64],
         )?;
         Ok(())
     }

@@ -37,8 +37,12 @@ struct Attempt {
     started_ms: i64,
     usage: Usage,
     cpu_reserved: u64,
+    /// Read bytes reserved against the workflow at admission.
+    reads_reserved: u64,
     /// CPU the sandbox reported that no transaction settled yet.
     unsettled_cpu: Option<f64>,
+    /// Reads the sandbox reported that no transaction settled yet.
+    unsettled_reads: Option<u64>,
     state: BTreeMap<String, Option<Value>>,
     /// Committed size of the program state and of each staged key, read once.
     committed_total: Option<u64>,
@@ -97,7 +101,9 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         started_ms,
         usage,
         cpu_reserved,
+        reads_reserved: reads_left,
         unsettled_cpu: None,
+        unsettled_reads: None,
         state: BTreeMap::new(),
         committed_total: None,
         committed_keys: BTreeMap::new(),
@@ -112,12 +118,27 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
     if abort.borrow().is_some() {
         return attempt.fail(fault(Kind::Permission, "cancelled"), None);
     }
-    let sandbox = match engine.pool.get(&attempt.job.account).await {
-        Ok(sandbox) => sandbox,
+    let lease = match engine.pool.get(&attempt.job.account).await {
+        Ok(lease) => lease,
         Err(reason) => return attempt.fail(reason, None),
     };
-    if let Err(reason) = sandbox.load(&attempt.job.version, &code).await {
-        return attempt.fail(reason, None);
+    let sandbox = lease.sandbox.clone();
+    // A bundle that never finishes loading must not pin the attempt forever.
+    let load_timeout = Duration::from_millis(options.exec.wall_ms + options.kill_grace_ms);
+    let loaded = tokio::select! {
+        loaded = tokio::time::timeout(load_timeout, sandbox.load(&attempt.job.version, &code)) => loaded,
+        _ = abort.changed() => {
+            let reason = abort.borrow().clone().unwrap_or_else(|| fault(Kind::Permission, "cancelled"));
+            return attempt.fail(reason, None);
+        }
+    };
+    match loaded {
+        Ok(Ok(())) => {}
+        Ok(Err(reason)) => return attempt.fail(reason, None),
+        Err(_) => {
+            sandbox.kill(fault(Kind::Infrastructure, "sandbox_killed"));
+            return attempt.fail(fault(Kind::Infrastructure, "sandbox_load_timeout"), None);
+        }
     }
     let limits = ExecLimits {
         cpu_ms: cpu_reserved,
@@ -125,9 +146,13 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         ..options.exec.clone()
     };
     let end = attempt.execute(&sandbox, limits, &mut abort).await;
-    match end {
-        End::Done(outcome, reported) => attempt.finish(outcome, reported).await,
-        End::Failed(reason, reported) => attempt.fail(reason, reported.as_ref()),
+    drop(lease);
+    // An abort that raced with `Done` (cancel, forced deploy) wins: nothing commits.
+    let aborted = abort.borrow().clone();
+    match (end, aborted) {
+        (End::Done(_, reported), Some(reason)) => attempt.fail(reason, Some(&reported)),
+        (End::Done(outcome, reported), None) => attempt.finish(outcome, reported).await,
+        (End::Failed(reason, reported), _) => attempt.fail(reason, reported.as_ref()),
     }
 }
 
@@ -455,12 +480,19 @@ impl Attempt {
 
     fn emit(&mut self, value: Value) -> Result<Value> {
         self.charge_output(json_bytes(&value) + self.engine.options.emit_overhead_bytes)?;
-        let mut current = self.job.clone();
-        current.usage = self.usage.clone();
-        self.engine.db.tx(|s| {
-            s.put_job(&current)?;
-            s.emit(&current, "emitted", value.clone())
+        let usage = self.usage.clone();
+        let job = self.job.clone();
+        let running = self.engine.db.tx(|s| {
+            // Only the usage of a job still running: never revive a cancelled one.
+            if !s.update_running_usage(&job.account, &job.id, &usage)? {
+                return Ok(false);
+            }
+            s.emit(&job, "emitted", value.clone())?;
+            Ok(true)
         })?;
+        if !running {
+            return Err(fault(Kind::Permission, "cancelled").into());
+        }
         Ok(Value::Null)
     }
 
@@ -601,14 +633,14 @@ impl Attempt {
             }
             self.engine.job_changed();
         }
-        if !self.engine.enter_wait(&self.job.account) {
+        let Some(slot) = Engine::enter_wait(&self.engine, &self.job.account) else {
             return Err(fault_msg(
                 Kind::Program,
                 "job_wait_limit",
                 "Too many executions of this account are waiting for jobs at once",
             )
             .into());
-        }
+        };
         let deadline = match timeout_ms {
             Some(ms) => (Instant::now() + Duration::from_millis(ms)).min(wait_deadline),
             None => wait_deadline,
@@ -619,7 +651,7 @@ impl Attempt {
         let account = self.job.account.clone();
         waits.spawn(async move {
             let answer = wait_for_jobs(&engine, &account, &ids, deadline).await;
-            engine.leave_wait(&account);
+            drop(slot);
             let reply = answer.map_err(|error| match op_reply(error) {
                 Ok(reply) => reply,
                 Err(f) => OpError {
@@ -650,10 +682,15 @@ impl Attempt {
             return self.fail(Engine::error_fault(&error), None);
         }
         let engine = self.engine.clone();
+        let unsettled = (self.unsettled_cpu, self.unsettled_reads);
         let committed = engine.db.tx(|s| self.record(s, &value));
         match committed {
             Ok(()) => self.engine.job_changed(),
-            Err(error) => self.fail(Engine::error_fault(&error), None),
+            Err(error) => {
+                // The rolled-back transaction settled nothing: settle in the failure.
+                (self.unsettled_cpu, self.unsettled_reads) = unsettled;
+                self.fail(Engine::error_fault(&error), None)
+            }
         }
     }
 
@@ -663,38 +700,47 @@ impl Attempt {
         self.usage.read_calls = reported.read_calls;
         self.usage.peak_memory_bytes = self.usage.peak_memory_bytes.max(reported.peak_heap_bytes);
         self.unsettled_cpu = Some(reported.cpu_ms);
+        self.unsettled_reads = Some(reported.read_bytes);
     }
 
-    /// Settles the CPU reservation against what the sandbox reported (a
-    /// missing report keeps the reservation) and charges the reads.
+    /// Settles the CPU and read reservations against what the sandbox
+    /// reported (a missing report keeps the reservations).
     fn settle(&mut self, s: &crate::store::Store) -> Result<()> {
         let cpu = match self.unsettled_cpu.take() {
             Some(reported) => reported - self.cpu_reserved as f64,
             None => 0.0,
         };
-        s.charge_workflow(&self.job, 0, cpu, self.usage.read_bytes, 0)
+        let reads = match self.unsettled_reads.take() {
+            Some(reported) => reported as i64 - self.reads_reserved as i64,
+            None => 0,
+        };
+        s.charge_workflow(&self.job, 0, cpu, reads, 0)
     }
 
     /// The commit's checks and writes; runs inside the commit transaction.
     fn record(&mut self, s: &crate::store::Store, value: &Value) -> Result<()> {
         let options = self.engine.options.clone();
         let job = self.job.clone();
-        let unsettled = self.unsettled_cpu;
         self.settle(s)?;
-        let restore = |this: &mut Self| this.unsettled_cpu = unsettled;
         if s.job(&job.account, &job.id)?.map(|j| j.status) != Some(JobStatus::Running) {
+            // Cancelled meanwhile: the children it released go with it.
+            let now = now_ms();
+            for id in &self.released {
+                if s.job(&job.account, id)?
+                    .is_some_and(|c| c.status.is_active())
+                {
+                    s.cancel_job(&job.account, id, now)?;
+                }
+            }
             return Ok(());
         }
         let Some(current) = s.program(&job.account, &job.program)? else {
-            restore(self);
             return Err(fault(Kind::Program, "state_version_changed").into());
         };
         if current.state_version != self.program.state_version {
-            restore(self);
             return Err(fault(Kind::Program, "state_version_changed").into());
         }
         if !self.subs.is_empty() && current.version != job.version {
-            restore(self);
             return Err(fault(Kind::Program, "subscription_version_changed").into());
         }
         let mut resulting: BTreeMap<String, ()> = s
@@ -710,17 +756,12 @@ impl Attempt {
             }
         }
         if resulting.len() > options.account.max_subscriptions as usize {
-            restore(self);
             return Err(fault(Kind::Limit, "subscription_limit").into());
         }
         let extra = self.children.len() as u64 + u64::from(self.continuation.is_some());
-        if let Err(error) = policy::check_queue(s, &options, &job.account, extra) {
-            restore(self);
-            return Err(error);
-        }
+        policy::check_queue(s, &options, &job.account, extra)?;
         s.state_apply(&job.account, &job.program, &self.state)?;
         if s.state_bytes(&job.account, &job.program)? > options.account.state_bytes_per_program {
-            restore(self);
             return Err(fault(Kind::Limit, "state_too_large").into());
         }
         let ended = now_ms();

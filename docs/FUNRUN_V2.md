@@ -223,15 +223,18 @@ v1 behaviours dropped or changed on purpose:
   plus 8 per account.
 - **Read metering in the orchestrator** (bytes of Rust JSON pages,
   `page_memory_limit`, `concurrent_read_limit`, `history_work_limit`) → reads
-  happen in the sandbox: the orchestrator passes the remaining per-attempt and
-  per-workflow read budget in `ExecLimits::read_bytes` and charges the
-  reported `Usage::read_bytes` to the workflow at the end of the attempt.
+  happen in the sandbox: at admission the orchestrator reserves
+  `min(ExecLimits::read_bytes, workflow remainder)` against the workflow (like
+  CPU), passes it as the attempt's `read_bytes` limit, and settles it against
+  the reported `Usage::read_bytes`; without a report (crash, kill) the
+  reservation stays charged.
 - **Lease recovery gap after every restart** → leases are persisted
   (`price_leases`): an unexpired lease restored at startup does not report
   `lease_recovery` again.
 - **Per-attempt RSS sampling** → per account process: going over
   `sandbox_rss_bytes` kills the process and fails every execution in it with
-  `limit/process_memory_limit` (they cannot be told apart).
+  `infrastructure/process_memory_limit` (they cannot be told apart, so all
+  are retried rather than failing innocent siblings for good).
 
 ### Orchestrator ↔ sandbox conventions not in `funrun-proto`
 

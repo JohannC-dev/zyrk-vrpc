@@ -321,12 +321,73 @@ async fn a_sibling_killed_with_a_stuck_execution_is_retried() {
 }
 
 #[tokio::test]
+async fn a_leased_sandbox_is_never_reaped_and_wait_slots_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = pool_config(dir.path());
+    config.idle_ms = 0;
+    let pool = funrun::sandbox::Pool::new(config);
+    let lease = pool.get("alice").await.unwrap();
+    pool.reap_idle().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(lease.is_alive(), "a process handed out is not reaped");
+    drop(lease);
+    pool.shutdown_all().await;
+
+    // An execution cancelled while it waits gives its wait slot back.
+    let h = Harness::with(|o| o.account.parallel_executions = 2);
+    let code = program(json!({
+        "waits": [
+            op_as("JobStart", json!({"function": "slow", "args": arg("")}), "c"),
+            op("JobWait", json!({"ids": [var("c")]})),
+            ret(json!("waited")),
+        ],
+        "slow": [{"if": {"$eq": [arg(""), "fast"]}, "then": [ret(json!(null))]}, {"sleep": 3000}, ret(json!(null))],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    for n in 0..3 {
+        let job = h.launch("alice", "p", "waits", json!(n), &format!("w{n}"));
+        h.until_running("alice", &job.id).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        h.engine.cancel("alice", &job.id).unwrap();
+        h.engine.drain().await;
+    }
+    let last = h.launch("alice", "p", "waits", json!("fast"), "last");
+    let last = h.settle_live("alice", &last.id).await;
+    assert_eq!(last.result, Some(json!("waited")), "{:?}", last.error);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn emit_never_revives_a_cancelled_execution() {
+    let h = Harness::new();
+    let code = program(json!({
+        "main": [
+            {"sleep": 300},
+            op("Emit", json!({"value": "late"})),
+            op("StateSet", json!({"key": "k", "value": 1})),
+            ret(json!("done")),
+        ],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    let job = h.launch("alice", "p", "main", json!(null), "late");
+    h.until_running("alice", &job.id).await;
+    h.engine.cancel("alice", &job.id).unwrap();
+    h.engine.drain().await;
+    assert_eq!(
+        h.job("alice", &job.id).unwrap().status,
+        JobStatus::Cancelled
+    );
+    assert!(h.db.tx(|s| s.state_all("alice", "p")).unwrap().is_empty());
+    h.close().await;
+}
+
+#[tokio::test]
 async fn idle_sandboxes_are_stopped_and_restarted_on_demand() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = pool_config(dir.path());
     config.idle_ms = 0;
     let pool = funrun::sandbox::Pool::new(config);
-    let sandbox = pool.get("alice").await.unwrap();
+    let sandbox = pool.get("alice").await.unwrap().sandbox.clone();
     assert!(sandbox.is_alive());
     pool.reap_idle().await;
     for _ in 0..100 {

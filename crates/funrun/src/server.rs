@@ -162,6 +162,8 @@ async fn route(api: &Api, request: Request) -> Result<Response> {
             let mut cursor = None;
             for pair in query.split('&') {
                 if let Some(value) = pair.strip_prefix("after_seq=") {
+                    // v1 read it with `Number(...)`: an empty value is 0.
+                    let value = if value.is_empty() { "0" } else { value };
                     let parsed = value
                         .parse::<i64>()
                         .ok()
@@ -228,7 +230,11 @@ async fn programs(
         return Ok(reply(200, Value::Array(list)));
     }
     if path.len() < 3 {
-        return Ok(reply(404, json!({"error": "not_found"})));
+        // v1 decoded the missing name and answered 400.
+        return Err(invalid(
+            "program name",
+            "expected ^[A-Za-z][A-Za-z0-9_-]{0,63}$",
+        ));
     }
     let program = path[2];
     if !is_name(program) {

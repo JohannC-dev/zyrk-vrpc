@@ -84,6 +84,8 @@ enum LoadState {
 
 struct Shared {
     routes: HashMap<ExecId, mpsc::UnboundedSender<ExecEvent>>,
+    /// Holders of a [`Lease`]: a process handed out is never evicted.
+    leases: usize,
     loads: HashMap<String, LoadState>,
     last_used: Instant,
     /// Set once: why the process is gone (or going).
@@ -97,7 +99,9 @@ pub struct Sandbox {
     pub account: String,
     pub pid: u32,
     serial: u64,
-    writer: tokio::sync::Mutex<OwnedWriteHalf>,
+    /// Frames go through one writer task, so a cancelled caller can never
+    /// leave half a frame on the socket.
+    writer: mpsc::UnboundedSender<Vec<u8>>,
     shared: Mutex<Shared>,
     kill: mpsc::UnboundedSender<()>,
 }
@@ -113,7 +117,8 @@ impl Sandbox {
 
     /// Executions currently routed to this process.
     pub fn active(&self) -> usize {
-        self.lock().routes.len()
+        let shared = self.lock();
+        shared.routes.len() + shared.leases
     }
 
     fn touch(&self) {
@@ -126,19 +131,12 @@ impl Sandbox {
         if bytes.len() > MAX_FRAME_BYTES {
             return Err(fault(Kind::Limit, "sandbox_frame_too_large"));
         }
-        let mut writer = self.writer.lock().await;
-        let written = async {
-            writer
-                .write_all(&(bytes.len() as u32).to_le_bytes())
-                .await?;
-            writer.write_all(&bytes).await?;
-            writer.flush().await
-        }
-        .await;
-        written.map_err(|_| {
-            self.kill(fault(Kind::Infrastructure, "sandbox_crashed"));
-            fault(Kind::Infrastructure, "sandbox_crashed")
-        })
+        let mut frame = Vec::with_capacity(bytes.len() + 4);
+        frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&bytes);
+        self.writer
+            .send(frame)
+            .map_err(|_| fault(Kind::Infrastructure, "sandbox_crashed"))
     }
 
     /// Compiles a bundle once per process; later calls return at once.
@@ -322,6 +320,26 @@ impl Sandbox {
     }
 }
 
+async fn write_frames(
+    mut writer: OwnedWriteHalf,
+    mut frames: mpsc::UnboundedReceiver<Vec<u8>>,
+    sandbox: std::sync::Weak<Sandbox>,
+) {
+    while let Some(frame) = frames.recv().await {
+        let written = async {
+            writer.write_all(&frame).await?;
+            writer.flush().await
+        }
+        .await;
+        if written.is_err() {
+            if let Some(sandbox) = sandbox.upgrade() {
+                sandbox.kill(fault(Kind::Infrastructure, "sandbox_crashed"));
+            }
+            return;
+        }
+    }
+}
+
 async fn read_frame(reader: &mut OwnedReadHalf) -> std::io::Result<FromSandbox> {
     let mut length = [0u8; 4];
     reader.read_exact(&mut length).await?;
@@ -347,6 +365,34 @@ pub fn rss_bytes(pid: u32) -> u64 {
         })
         .map(|kb| kb * 1024)
         .unwrap_or(0)
+}
+
+/// A process handed out by [`Pool::get`]; it is not evicted or reaped while
+/// the lease lives.
+pub struct Lease {
+    pub sandbox: Arc<Sandbox>,
+}
+
+impl Lease {
+    fn new(sandbox: Arc<Sandbox>) -> Lease {
+        sandbox.lock().leases += 1;
+        Lease { sandbox }
+    }
+}
+
+impl std::ops::Deref for Lease {
+    type Target = Arc<Sandbox>;
+    fn deref(&self) -> &Arc<Sandbox> {
+        &self.sandbox
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let mut shared = self.sandbox.lock();
+        shared.leases = shared.leases.saturating_sub(1);
+        shared.last_used = Instant::now();
+    }
 }
 
 pub struct Pool {
@@ -388,15 +434,13 @@ impl Pool {
     }
 
     /// The account's process, started (or restarted) if needed.
-    pub async fn get(self: &Arc<Self>, account: &str) -> Result<Arc<Sandbox>, Fault> {
-        if let Some(sandbox) = self.current(account) {
-            sandbox.touch();
-            return Ok(sandbox);
+    pub async fn get(self: &Arc<Self>, account: &str) -> Result<Lease, Fault> {
+        if let Some(lease) = self.lease_current(account) {
+            return Ok(lease);
         }
         let _guard = self.spawning.lock().await;
-        if let Some(sandbox) = self.current(account) {
-            sandbox.touch();
-            return Ok(sandbox);
+        if let Some(lease) = self.lease_current(account) {
+            return Ok(lease);
         }
         let evict = {
             let mut procs = self.procs();
@@ -422,8 +466,18 @@ impl Pool {
             idle.shutdown().await;
         }
         let sandbox = self.spawn(account).await?;
-        self.procs().insert(account.to_string(), sandbox.clone());
-        Ok(sandbox)
+        let mut procs = self.procs();
+        procs.insert(account.to_string(), sandbox.clone());
+        Ok(Lease::new(sandbox))
+    }
+
+    /// The live process of an account, leased under the pool lock so that no
+    /// concurrent `get` can evict it before its holder is done.
+    fn lease_current(&self, account: &str) -> Option<Lease> {
+        let procs = self.procs();
+        let sandbox = procs.get(account).filter(|s| s.is_alive())?.clone();
+        sandbox.touch();
+        Some(Lease::new(sandbox))
     }
 
     async fn spawn(self: &Arc<Self>, account: &str) -> Result<Arc<Sandbox>, Fault> {
@@ -479,13 +533,15 @@ impl Pool {
         };
         self.spawned.fetch_add(1, Ordering::Relaxed);
         let (kill_tx, mut kill_rx) = mpsc::unbounded_channel();
+        let (frames_tx, frames_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let sandbox = Arc::new(Sandbox {
             account: account.to_string(),
             pid,
             serial,
-            writer: tokio::sync::Mutex::new(writer),
+            writer: frames_tx,
             shared: Mutex::new(Shared {
                 routes: HashMap::new(),
+                leases: 0,
                 loads: HashMap::new(),
                 last_used: Instant::now(),
                 dead: None,
@@ -493,6 +549,9 @@ impl Pool {
             }),
             kill: kill_tx,
         });
+        // Writer: whole frames, in order; a failed write kills the process.
+        let writing = Arc::downgrade(&sandbox);
+        tokio::spawn(write_frames(writer, frames_rx, writing));
         // Reader: dispatches frames until the socket closes.
         let reading = sandbox.clone();
         tokio::spawn(async move {
@@ -542,8 +601,10 @@ impl Pool {
                     break;
                 }
                 if limit > 0 && rss_bytes(sandbox.pid) > limit {
+                    // Every execution of the process fails and is retried:
+                    // the one that used the memory cannot be told apart.
                     sandbox.kill(fault_msg(
-                        Kind::Limit,
+                        Kind::Infrastructure,
                         "process_memory_limit",
                         "The account sandbox exceeded its resident-memory limit",
                     ));
@@ -563,7 +624,9 @@ impl Pool {
                 .iter()
                 .filter(|(_, s)| {
                     let shared = s.lock();
-                    shared.routes.is_empty() && shared.last_used.elapsed() >= idle_for
+                    shared.routes.is_empty()
+                        && shared.leases == 0
+                        && shared.last_used.elapsed() >= idle_for
                 })
                 .map(|(account, _)| account.clone())
                 .collect();

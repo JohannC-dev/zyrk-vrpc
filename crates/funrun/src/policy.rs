@@ -96,7 +96,8 @@ pub fn queue_completion(store: &Store, options: &Options, job: &Job, now: i64) -
 }
 
 /// Admits an attempt against its workflow budget: charges the attempt and
-/// reserves CPU, returning the reservation and the read budget left.
+/// reserves CPU and read bytes (settled against the sandbox report), so
+/// parallel attempts of one workflow cannot each spend the whole remainder.
 pub fn admit(store: &Store, options: &Options, job: &Job) -> Result<(u64, u64)> {
     let prior = store.workflow_usage(&job.workflow)?;
     let limits = &options.account;
@@ -107,11 +108,11 @@ pub fn admit(store: &Store, options: &Options, job: &Job) -> Result<(u64, u64)> 
         return Err(fault(Kind::Limit, "workflow_budget_exhausted").into());
     }
     let cpu = (options.exec.cpu_ms as f64).min(limits.workflow_cpu_ms as f64 - prior.cpu);
-    store.charge_workflow(job, 1, cpu, 0, 0)?;
     let reads = options
         .exec
         .read_bytes
         .min(limits.workflow_read_bytes - prior.reads);
+    store.charge_workflow(job, 1, cpu, reads as i64, 0)?;
     Ok((cpu.max(0.0) as u64, reads))
 }
 

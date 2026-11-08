@@ -459,8 +459,8 @@ changent pas. Seuls ces points évoluent :
   lecture viennent du sandbox (`invalid_window`, `partial_coverage`,
   `history_preparing`, `storage_busy`, `history_unavailable`).
 - **Mémoire** : le plafond RSS s'applique au processus du compte (2 GiB). Le
-  dépasser fait échouer toutes les exécutions de ce compte en cours avec
-  `process_memory_limit`.
+  dépasser arrête ce processus : toutes les exécutions du compte en cours
+  échouent avec `process_memory_limit` (infrastructure) et sont réessayées.
 - **Signaux de prix** : les baux sont enregistrés en base. Après un
   redémarrage du service, un bail encore valide ne produit plus de `gap`
   `lease_recovery`.
