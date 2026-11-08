@@ -442,8 +442,13 @@ export function compareTradeIds(a: string, b: string): number {
   return x.hour - y.hour || x.line - y.line || x.op - y.op;
 }
 
-/** Id of a live-feed operation, in the {@link tradeId} format; `null` without order. */
+/**
+ * Id of a live-feed operation, in the {@link tradeId} format (`operation.id`
+ * as delivered by funrun, else `order.ord`); `null` without order.
+ */
 export function operationTradeId(operation: MarketOperation): string | null {
+  const id = (operation as { readonly id?: unknown }).id;
+  if (typeof id === "string" && /^\d+:\d+:\d+$/.test(id)) return id;
   return operation.order?.ord ?? null;
 }
 
