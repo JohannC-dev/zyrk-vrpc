@@ -476,3 +476,48 @@ async fn small_repeated_stream_messages_cannot_bypass_the_output_cap() {
     assert_eq!(job.attempt, 1);
     h.close().await;
 }
+
+#[tokio::test]
+async fn a_slow_permission_lookup_for_one_account_does_not_stall_the_others() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let h = Harness::with(|o| o.verdict_schedule_ms = 200);
+    let code = program(json!({"main": [ret(json!(1))]}));
+    h.deploy_ok("alice", "p", &code).await;
+    h.deploy_ok("bob", "p", &code).await;
+    let a = h.launch("alice", "p", "main", json!(null), "a");
+    let b = h.launch("bob", "p", "main", json!(null), "b");
+    // The first lookup of the round hangs until released.
+    let release = Arc::new(tokio::sync::Notify::new());
+    let first = Arc::new(AtomicBool::new(true));
+    let (r, f) = (release.clone(), first.clone());
+    h.upstream.set_allowed_hook(Some(Arc::new(move || {
+        let (r, block) = (r.clone(), f.swap(false, Ordering::SeqCst));
+        Box::pin(async move {
+            if block {
+                r.notified().await;
+            }
+        })
+    })));
+    let started = std::time::Instant::now();
+    h.engine.tick().await;
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "the round did not wait for the slow lookup"
+    );
+    h.engine.drain().await;
+    let statuses = [
+        h.job("alice", &a.id).unwrap().status,
+        h.job("bob", &b.id).unwrap().status,
+    ];
+    assert!(
+        statuses.contains(&JobStatus::Succeeded) && statuses.contains(&JobStatus::Queued),
+        "{statuses:?}"
+    );
+    release.notify_one();
+    h.upstream.set_allowed_hook(None);
+    for (account, id) in [("alice", &a.id), ("bob", &b.id)] {
+        assert_eq!(h.settle(account, id).await.status, JobStatus::Succeeded);
+    }
+    h.close().await;
+}

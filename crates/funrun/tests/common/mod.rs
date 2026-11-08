@@ -27,6 +27,9 @@ pub fn test_options() -> Options {
     options.exec.cpu_ms = 1000;
     options.exec.wall_ms = 5000;
     options.kill_grace_ms = 300;
+    // Revocations in the tests take effect at once (the cache has its own tests).
+    options.verdict_ttl_ms = 0;
+    options.verdict_error_ttl_ms = 0;
     options
 }
 

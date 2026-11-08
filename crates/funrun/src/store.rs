@@ -13,7 +13,9 @@ use crate::model::{
     Job, JobStatus, Manifest, Program, StoredSubscription, json_bytes, now_ms, random_id,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+/// 1: initial. 2: `jobs.wseq` (stable order of a workflow) and `jobs.spawn`
+/// (hash of what started a child).
+const SCHEMA_VERSION: i64 = 2;
 const DAY_MS: i64 = 86_400_000;
 /// Events stay replayable this long, and at most this many per account.
 const STREAM_RETENTION_MS: i64 = 15 * 60_000;
@@ -21,16 +23,15 @@ const STREAM_TAIL: i64 = 1000;
 
 /// SQL condition on a queued job `j`: it is a subscription batch that must
 /// wait its turn. Batches of one (account, program, subscription) run one at
-/// a time, in the order their workflows were created (the rowid of a
-/// workflow's first job): a retry or a continuation stays in its batch's
-/// place, and the next batch waits for the whole chain.
+/// a time, in the order their workflows were created (`wseq`, the rowid of a
+/// workflow's first job, copied into each of its jobs on insert, so pruning
+/// old rows never changes it): a retry or a continuation stays in its
+/// batch's place, and the next batch waits for the whole chain.
 const SUBSCRIPTION_WAITS: &str = "j.subscription IS NOT NULL AND EXISTS (
     SELECT 1 FROM jobs k WHERE k.account=j.account AND k.program=j.program
       AND k.subscription=j.subscription AND k.status IN ('queued','running')
       AND k.workflow<>j.workflow
-      AND (k.status='running'
-        OR (SELECT MIN(rowid) FROM jobs w WHERE w.workflow=k.workflow)
-         < (SELECT MIN(rowid) FROM jobs w WHERE w.workflow=j.workflow)))";
+      AND (k.status='running' OR k.wseq < j.wseq))";
 
 /// Cumulative usage of one workflow (a root execution, its children and continuations).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -65,6 +66,15 @@ impl Db {
     pub fn tx<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         let store = self.lock();
         store.transaction(run)
+    }
+
+    /// Runs `run` in a deferred (`BEGIN`) transaction: one consistent
+    /// snapshot that takes no write lock. For read-only callers only (polls
+    /// such as `ctx.jobs.wait`); a write inside fails nothing but would
+    /// take the lock late.
+    pub fn read<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        let store = self.lock();
+        store.begin_with("BEGIN DEFERRED", run)
     }
 
     /// Raw SQL for tests (triggers that simulate storage failures).
@@ -111,7 +121,8 @@ impl Store {
               value TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(account,program,key));
             CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, account TEXT NOT NULL, program TEXT NOT NULL,
               version TEXT NOT NULL, workflow TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL,
-              available_at INTEGER, expires_at INTEGER, subscription TEXT, parent TEXT, body TEXT NOT NULL);
+              available_at INTEGER, expires_at INTEGER, subscription TEXT, parent TEXT, body TEXT NOT NULL,
+              wseq INTEGER, spawn TEXT);
             CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, available_at);
             CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(account, program, created);
             CREATE INDEX IF NOT EXISTS jobs_workflow ON jobs(workflow);
@@ -134,17 +145,32 @@ impl Store {
             CREATE INDEX IF NOT EXISTS events_created ON events(created);
             CREATE TABLE IF NOT EXISTS event_heads(account TEXT PRIMARY KEY, head INTEGER NOT NULL,
               pruned INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);
-            PRAGMA user_version=1;",
+            CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);",
         )?;
+        if version == 1 {
+            // A workflow's order was MIN(rowid) of its jobs: keep it, stored.
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                ALTER TABLE jobs ADD COLUMN wseq INTEGER;
+                ALTER TABLE jobs ADD COLUMN spawn TEXT;
+                UPDATE jobs SET wseq=(SELECT MIN(rowid) FROM jobs w WHERE w.workflow=jobs.workflow);
+                PRAGMA user_version=2;
+                COMMIT;",
+            )?;
+        }
+        conn.execute_batch("PRAGMA user_version=2;")?;
         Ok(Store { conn })
     }
 
     fn transaction<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        self.begin_with("BEGIN IMMEDIATE", run)
+    }
+
+    fn begin_with<T>(&self, begin: &str, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         if !self.conn.is_autocommit() {
             return run(self);
         }
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        self.conn.execute_batch(begin)?;
         match run(self) {
             Ok(value) => match self.conn.execute_batch("COMMIT") {
                 Ok(()) => Ok(value),
@@ -438,6 +464,27 @@ impl Store {
             .pop())
     }
 
+    /// What started a child (`spawn`, see `attempt::spawn_hash`): `None`
+    /// when there is no such job, `Some(None)` for a job stored without one.
+    pub fn job_spawn(&self, account: &str, id: &str) -> Result<Option<Option<String>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT spawn FROM jobs WHERE account=? AND id=?",
+                params![account, id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_job_spawn(&self, account: &str, id: &str, spawn: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET spawn=? WHERE account=? AND id=?",
+            params![spawn, account, id],
+        )?;
+        Ok(())
+    }
+
     pub fn jobs(
         &self,
         account: Option<&str>,
@@ -596,8 +643,15 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        // A new job takes its workflow's `wseq`, or starts a workflow with
+        // the rowid it is about to get (above every stored one).
         self.conn.execute(
-            "INSERT INTO jobs VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+            "INSERT INTO jobs(id,account,program,version,workflow,status,created,available_at,
+               expires_at,subscription,parent,body,wseq)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,
+               COALESCE((SELECT wseq FROM jobs WHERE workflow=?5 LIMIT 1),
+                        (SELECT COALESCE(MAX(rowid),0)+1 FROM jobs)))
+             ON CONFLICT(id) DO UPDATE SET
                status=excluded.status, available_at=excluded.available_at,
                expires_at=excluded.expires_at, body=excluded.body",
             params![
@@ -1050,6 +1104,69 @@ mod tests {
         });
         assert!(result.is_err());
         assert!(db.tx(|s| s.job("alice", "x")).unwrap().is_none());
+    }
+
+    fn batch(id: &str, workflow: &str) -> Job {
+        let mut j = job(id);
+        j.workflow = workflow.into();
+        j.subscription = Some("s".into());
+        j
+    }
+
+    fn due_ids(db: &Db) -> Vec<String> {
+        db.read(|s| s.due_jobs(now_ms() + 1))
+            .unwrap()
+            .into_iter()
+            .map(|j| j.id)
+            .collect()
+    }
+
+    #[test]
+    fn pruning_old_rows_keeps_the_order_of_subscription_batches() {
+        let (_dir, db) = db();
+        db.tx(|s| {
+            // Workflow w1 starts first; its first row is an old cancelled job.
+            let mut old = batch("w1-old", "w1");
+            old.status = JobStatus::Cancelled;
+            old.created_at = now_ms() - 2 * DAY_MS;
+            s.put_job(&old)?;
+            s.put_job(&batch("w2", "w2"))?;
+            s.put_job(&batch("w1-next", "w1"))
+        })
+        .unwrap();
+        assert_eq!(due_ids(&db), ["w1-next"]);
+        db.tx(|s| s.expire(now_ms())).unwrap();
+        assert!(db.tx(|s| s.job("alice", "w1-old")).unwrap().is_none());
+        assert_eq!(due_ids(&db), ["w1-next"], "w1 keeps its turn");
+    }
+
+    #[test]
+    fn a_version_1_store_gets_workflow_order_from_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.sqlite");
+        {
+            let db = Db::open(&path).unwrap();
+            db.tx(|s| {
+                s.put_job(&batch("a1", "wa"))?;
+                s.put_job(&batch("b1", "wb"))?;
+                s.put_job(&batch("a2", "wa"))
+            })
+            .unwrap();
+            db.exec_batch(
+                "ALTER TABLE jobs DROP COLUMN wseq; ALTER TABLE jobs DROP COLUMN spawn;
+                 PRAGMA user_version=1;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .lock()
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(due_ids(&db), ["a1", "a2"]);
+        assert_eq!(db.read(|s| s.job_spawn("alice", "a1")).unwrap(), Some(None));
     }
 
     #[test]

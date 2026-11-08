@@ -44,7 +44,9 @@ pub struct HttpLimits {
     /// request is answered 408 and the connection closed
     /// (`server.requestTimeout`, 15 s). Like v1 it bounds receiving the
     /// request, not the work of the handler: no route streams (`/v1/events`
-    /// answers one page of at most 50 events, as in v1).
+    /// answers one page of at most 50 events, as in v1). The handler work
+    /// that waits is bounded separately: authorization by
+    /// `Options::authorize_ms`, a deployment by `Options::deploy_ms`.
     pub request_timeout: Duration,
     /// After the shutdown signal, requests in flight get this long.
     pub shutdown_grace: Duration,
@@ -213,7 +215,10 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
         ));
     }
     let engine = &api.engine;
-    engine.authorize(&account).await?;
+    let authorize_limit = Duration::from_millis(engine.options.authorize_ms);
+    tokio::time::timeout(authorize_limit, engine.authorize(&account))
+        .await
+        .map_err(|_| Error::Fault(fault(Kind::Infrastructure, "authorization_unavailable")))??;
     if path.first() != Some(&"v1") {
         return Ok(reply(404, json!({"error": "not_found"})));
     }
@@ -308,9 +313,16 @@ async fn programs(
     }
     if path.len() == 3 && method == Method::PUT {
         let payload: DeployBody = body(api, request_body, deadline).await?;
-        let deployed = engine
-            .deploy(account, program, &payload.code, payload.force)
-            .await?;
+        // Bounded so that a stuck deployment frees its connection. Its commit
+        // is one synchronous transaction at the end: an abandoned deployment
+        // is either fully applied or not at all.
+        let deploy_limit = Duration::from_millis(engine.options.deploy_ms);
+        let deployed = tokio::time::timeout(
+            deploy_limit,
+            engine.deploy(account, program, &payload.code, payload.force),
+        )
+        .await
+        .map_err(|_| Error::Fault(fault(Kind::Infrastructure, "deployment_timeout")))??;
         return Ok(reply(200, deployed));
     }
     if engine.db.tx(|s| s.program(account, program))?.is_none() {

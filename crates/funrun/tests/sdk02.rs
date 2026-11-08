@@ -470,6 +470,37 @@ async fn child_ids_are_stable_across_a_crash_retry_of_the_parent() {
 }
 
 #[tokio::test]
+async fn a_retry_starting_a_different_child_at_the_same_rank_gets_child_mismatch() {
+    let h = Harness::with(|o| o.account.retry_backoff_ms = 10);
+    let code = program(json!({
+        "main": [
+            {"let": "a", "value": null},
+            {"let": "e", "value": null},
+            // The args change from one attempt to the next.
+            {"try": [op_as("JobStart", json!({"function": "cell", "args": {"$exec": "attempt"}}), "a")], "catch": "e"},
+            {"crashIfAttempt": 1},
+            ret(json!({"a": var("a"), "e": var("e")})),
+        ],
+        "cell": [ret(arg(""))],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    let root = h.launch("alice", "p", "main", json!(null), "root");
+    let done = h.settle_live("alice", &root.id).await;
+    assert_eq!(done.status, JobStatus::Succeeded, "{:?}", done.error);
+    assert_eq!(done.attempt, 2);
+    assert_eq!(done.result, Some(json!({"a": null, "e": "child_mismatch"})));
+    let children = children_of(&h, &root.id);
+    assert_eq!(children.len(), 1, "no second child");
+    let child = h.settle("alice", &children[0].id).await;
+    assert_eq!(
+        child.result,
+        Some(json!(1)),
+        "the first attempt's child is kept"
+    );
+    h.close().await;
+}
+
+#[tokio::test]
 async fn a_finished_child_is_not_rerun_after_the_parent_retries() {
     let h = Harness::with(|o| o.account.retry_backoff_ms = 10);
     let code = program(json!({

@@ -621,6 +621,21 @@ pub struct Options {
     /// Extra time after `wall_ms`, then after a `Cancel`, before the
     /// orchestrator kills an unresponsive sandbox.
     pub kill_grace_ms: u64,
+    /// How long the gateway's "functions enabled" answer for an account is
+    /// reused (a revocation takes effect within this). 0: never cached.
+    pub verdict_ttl_ms: u64,
+    /// How long a failed lookup of that answer is reused.
+    pub verdict_error_ttl_ms: u64,
+    /// The scheduling round waits this long for those answers; an account
+    /// not answered yet is skipped for this round (its lookup goes on).
+    pub verdict_schedule_ms: u64,
+    /// An HTTP request gets this long to authorize its account.
+    pub authorize_ms: u64,
+    /// A deployment request (after its body is received) gets this long,
+    /// sandbox start, load, migration and commit included. With
+    /// `authorize_ms` it stays under the gateway's 30 s proxy timeout
+    /// (`functions_controller.ex`, `receive_timeout: 30_000`).
+    pub deploy_ms: u64,
 }
 
 impl Default for Options {
@@ -637,6 +652,11 @@ impl Default for Options {
             max_running: 32,
             max_wait_ids: 256,
             kill_grace_ms: 2_000,
+            verdict_ttl_ms: 3_000,
+            verdict_error_ttl_ms: 500,
+            verdict_schedule_ms: 500,
+            authorize_ms: 4_000,
+            deploy_ms: 25_000,
         }
     }
 }

@@ -24,6 +24,7 @@ use crate::sandbox::{ExecEvent, Pool, failure_fault};
 use crate::store::Db;
 use crate::subscriptions;
 use crate::upstream::Upstream;
+use crate::verdicts::Verdicts;
 
 /// An explicit launch (`POST /v1/programs/{name}/invoke` without `requestId`).
 #[derive(Clone, Debug, Deserialize)]
@@ -55,6 +56,8 @@ pub struct Engine {
     pub db: Arc<Db>,
     pub options: Arc<Options>,
     pub upstream: Arc<dyn Upstream>,
+    /// Cached `upstream.allowed` answers (see [`Verdicts`]).
+    pub verdicts: Arc<Verdicts>,
     pub pool: Arc<Pool>,
     /// Wakes the scheduler loop (new work, finished attempt).
     pub wake: Arc<Notify>,
@@ -100,10 +103,16 @@ impl Engine {
         upstream: Arc<dyn Upstream>,
         pool: Arc<Pool>,
     ) -> Result<Arc<Engine>> {
+        let verdicts = Verdicts::new(
+            upstream.clone(),
+            Duration::from_millis(options.verdict_ttl_ms),
+            Duration::from_millis(options.verdict_error_ttl_ms),
+        );
         let engine = Arc::new(Engine {
             db,
             options: Arc::new(options),
             upstream,
+            verdicts,
             pool,
             wake: Arc::new(Notify::new()),
             changed: watch::channel(0).0,
@@ -167,8 +176,10 @@ impl Engine {
         self.lock().active.keys().cloned().collect()
     }
 
+    /// Fails unless the gateway lets the account use functions (cached
+    /// answer, see [`Verdicts`]).
     pub async fn authorize(&self, account: &str) -> Result<()> {
-        if !self.upstream.allowed(account).await? {
+        if !self.verdicts.get(account).await? {
             return Err(fault(Kind::Permission, "functions_disabled").into());
         }
         Ok(())
@@ -636,7 +647,6 @@ impl Engine {
         if let Err(error) = self.db.tx(|s| s.expire(now_ms())) {
             log_event("expire_error", &[("message", &error.to_string())]);
         }
-        let mut verdicts: HashMap<String, std::result::Result<bool, Fault>> = HashMap::new();
         let active: Vec<(String, String, String)> = self
             .lock()
             .active
@@ -649,31 +659,47 @@ impl Engine {
                 )
             })
             .collect();
-        for (id, account, program) in active {
-            let verdict = self.verdict(&mut verdicts, &account).await;
-            match verdict {
-                Err(reason) => self.abort(&id, reason),
-                Ok(false) => self.abort(&id, fault(Kind::Permission, "functions_disabled")),
-                Ok(true) => {}
+        let due = match self.db.read(|s| s.due_jobs(now_ms())) {
+            Ok(due) => due,
+            Err(error) => {
+                log_event("scheduler_error", &[("message", &error.to_string())]);
+                Vec::new()
             }
-            if matches!(self.db.tx(|s| s.program(&account, &program)), Ok(None)) {
+        };
+        // Every account's verdict at once, within a short bound: a slow
+        // gateway answer for one account holds back neither the others nor
+        // this round (that account is skipped; its lookup fills the cache).
+        let accounts: HashSet<String> = active
+            .iter()
+            .map(|(_, account, _)| account.clone())
+            .chain(due.iter().map(|job| job.account.clone()))
+            .collect();
+        let verdicts = self
+            .verdicts
+            .resolve(
+                accounts,
+                Duration::from_millis(self.options.verdict_schedule_ms),
+            )
+            .await;
+        let verdict = |account: &str| verdicts.get(account).cloned().flatten();
+        for (id, account, program) in active {
+            match verdict(&account) {
+                Some(Err(reason)) => self.abort(&id, reason),
+                Some(Ok(false)) => self.abort(&id, fault(Kind::Permission, "functions_disabled")),
+                // Not answered yet: decided in a later round.
+                Some(Ok(true)) | None => {}
+            }
+            if matches!(self.db.read(|s| s.program(&account, &program)), Ok(None)) {
                 self.abort(&id, fault(Kind::Permission, "cancelled"));
             }
             // Cancelled in the database (e.g. the child of a parent that
             // ended for good): stop the attempt instead of letting it run on.
-            if let Ok(Some(job)) = self.db.tx(|s| s.job(&account, &id))
+            if let Ok(Some(job)) = self.db.read(|s| s.job(&account, &id))
                 && job.status != JobStatus::Running
             {
                 self.abort(&id, fault(Kind::Permission, "cancelled"));
             }
         }
-        let due = match self.db.tx(|s| s.due_jobs(now_ms())) {
-            Ok(due) => due,
-            Err(error) => {
-                log_event("scheduler_error", &[("message", &error.to_string())]);
-                return;
-            }
-        };
         let mut queues: BTreeMap<String, Vec<Job>> = BTreeMap::new();
         for job in due {
             queues.entry(job.account.clone()).or_default().push(job);
@@ -698,26 +724,13 @@ impl Engine {
                 })
             };
             let Some((account, job)) = picked else { break };
-            // A failed lookup counts as "not allowed".
-            if !matches!(self.verdict(&mut verdicts, &account).await, Ok(true)) {
+            // A failed or pending lookup counts as "not allowed" (this round).
+            if !matches!(verdict(&account), Some(Ok(true))) {
                 continue;
             }
             self.start_job(&job);
         }
         self.pool.reap_idle().await;
-    }
-
-    async fn verdict(
-        &self,
-        verdicts: &mut HashMap<String, std::result::Result<bool, Fault>>,
-        account: &str,
-    ) -> std::result::Result<bool, Fault> {
-        if let Some(verdict) = verdicts.get(account) {
-            return verdict.clone();
-        }
-        let verdict = self.upstream.allowed(account).await;
-        verdicts.insert(account.to_string(), verdict.clone());
-        verdict
     }
 
     /// Claims one queued job and spawns its attempt, which records its own outcome.

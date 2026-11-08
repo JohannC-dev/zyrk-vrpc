@@ -30,7 +30,7 @@ use crate::error::{
 };
 use crate::model::{
     Job, JobStatus, NewJob, Program, StoredSubscription, Usage, decode_subscription, derived_id,
-    is_execution_id, is_name, json_bytes, now_ms,
+    is_execution_id, is_name, json_bytes, now_ms, sha256_hex,
 };
 use crate::policy;
 use crate::sandbox::{ExecEvent, Sandbox, failure_fault};
@@ -521,7 +521,10 @@ impl Attempt {
     /// `ctx.jobs.start`: queues the child now, under the id
     /// `derived_id(parent, "child:{n}")` where `n` is the rank of the call in
     /// this attempt. A retry of the parent reaching the same rank gets the
-    /// existing child back (whatever its state) and inserts nothing.
+    /// existing child back (whatever its state) and inserts nothing, if it
+    /// asks for the same function, args and `onComplete`; otherwise the call
+    /// fails with `child_mismatch` (rather than silently answering a child
+    /// that computes something else).
     fn start_child(
         &mut self,
         function: String,
@@ -539,6 +542,7 @@ impl Attempt {
             return Err(fault(Kind::Limit, "input_too_large").into());
         }
         let id = derived_id(&self.job.id, &format!("child:{}", self.started_children));
+        let spawn = spawn_hash(&function, &args, on_complete.as_deref());
         self.started_children += 1;
         let options = self.engine.options.clone();
         let job = &self.job;
@@ -547,7 +551,17 @@ impl Attempt {
             if s.job(&job.account, &job.id)?.map(|j| j.status) != Some(JobStatus::Running) {
                 return Err(fault(Kind::Permission, "cancelled").into());
             }
-            if s.job(&job.account, &id)?.is_some() {
+            if let Some(stored) = s.job_spawn(&job.account, &id)? {
+                // Children stored before schema 2 have no hash: accepted.
+                if stored.is_some_and(|stored| stored != spawn) {
+                    return Err(fault_msg(
+                        Kind::Program,
+                        "child_mismatch",
+                        "A retry of this execution started a different job at the same rank: \
+                         keep the same ctx.jobs.start calls, in the same order, on every attempt",
+                    )
+                    .into());
+                }
                 return Ok(false);
             }
             policy::check_function(
@@ -570,6 +584,7 @@ impl Attempt {
                 },
                 now_ms(),
             ))?;
+            s.set_job_spawn(&job.account, &id, &spawn)?;
             Ok(true)
         })?;
         if inserted {
@@ -849,7 +864,9 @@ impl Attempt {
 /// Records of the listed jobs (`JobRecord`), each followed through its
 /// continuations, and whether they are all final.
 fn snapshot(engine: &Engine, account: &str, ids: &[String]) -> Result<(bool, Vec<JobRecord>)> {
-    engine.db.tx(|s| {
+    #[cfg(test)]
+    tests::SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    engine.db.read(|s| {
         let mut all_final = true;
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
@@ -874,6 +891,31 @@ fn snapshot(engine: &Engine, account: &str, ids: &[String]) -> Result<(bool, Vec
     })
 }
 
+/// Identifies what a `ctx.jobs.start` asked for: function, args (keys
+/// sorted) and `onComplete`.
+fn spawn_hash(function: &str, args: &Value, on_complete: Option<&str>) -> String {
+    fn canonical(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                Value::Object(
+                    keys.into_iter()
+                        .map(|k| (k.clone(), canonical(&map[k])))
+                        .collect(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+            other => other.clone(),
+        }
+    }
+    let text = serde_json::json!([function, canonical(args), on_complete]).to_string();
+    sha256_hex(text.as_bytes())
+}
+
+/// `ctx.jobs.wait` re-reads without a change notification only this often.
+const WAIT_RECHECK: Duration = Duration::from_secs(5);
+
 async fn wait_for_jobs(
     engine: &Engine,
     account: &str,
@@ -887,10 +929,82 @@ async fn wait_for_jobs(
         if all_final || Instant::now() >= deadline {
             return Ok(serde_json::to_value(&jobs)?);
         }
-        let tick = (Instant::now() + Duration::from_millis(250)).min(deadline);
+        // Every status change bumps the counter: without one, nothing to
+        // re-read before the deadline (or a slow safety-net re-check).
+        let recheck = (Instant::now() + WAIT_RECHECK).min(deadline);
         tokio::select! {
             _ = changes.changed() => {}
-            _ = tokio::time::sleep_until(tick) => {}
+            _ = tokio::time::sleep_until(recheck) => {}
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::model::{NewJob, Options};
+    use crate::sandbox::{Pool, PoolConfig};
+    use crate::store::Db;
+    use crate::testing::FakeUpstream;
+
+    pub(crate) static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+
+    #[tokio::test]
+    async fn a_wait_without_job_changes_does_not_poll_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&dir.path().join("f.sqlite")).unwrap());
+        let pool = Pool::new(PoolConfig {
+            command: "/nonexistent".into(),
+            args: Vec::new(),
+            run_dir: dir.path().join("run"),
+            env: Vec::new(),
+            max_processes: 1,
+            parallel: 1,
+            rss_bytes: 0,
+            idle_ms: 60_000,
+            start_timeout_ms: 1_000,
+            rss_sample_ms: 50,
+            allow_weak_isolation: true,
+            accounts: None,
+        });
+        let engine =
+            Engine::new(db.clone(), Options::default(), FakeUpstream::new(), pool).unwrap();
+        let job = Job::queued(
+            NewJob {
+                account: "alice".into(),
+                program: "p".into(),
+                version: "v".into(),
+                function: "main".into(),
+                ..Default::default()
+            },
+            now_ms(),
+        );
+        db.tx(|s| s.put_job(&job)).unwrap();
+        let before = SNAPSHOTS.load(Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_millis(1_200);
+        let reply = wait_for_jobs(&engine, "alice", std::slice::from_ref(&job.id), deadline)
+            .await
+            .unwrap();
+        assert_eq!(reply[0]["status"], "queued");
+        // The first read and the one at the deadline, nothing in between
+        // (it used to re-read every 250 ms).
+        assert_eq!(SNAPSHOTS.load(Ordering::SeqCst) - before, 2);
+        // A change is seen at once.
+        let engine2 = engine.clone();
+        let id = job.id.clone();
+        let waiting = tokio::spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            wait_for_jobs(&engine2, "alice", &[id], deadline).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        engine.cancel("alice", &job.id).unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply[0]["status"], "cancelled");
     }
 }

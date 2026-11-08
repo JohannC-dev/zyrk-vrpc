@@ -174,6 +174,14 @@ the gateway code; `mix test`: 69 tests green). Body changes are listed in
 `FUNCTIONS.md` (« Changements du contrat HTTP »). Like v1: 64 connections at
 once, 10 s for the request head, 15 s for the body (408). A bundle load waits
 at most 8 s so that a deployment stays under the gateway's 30 s proxy timeout.
+The handler work is bounded too, so no request holds one of the 64
+connections indefinitely: authorizing the account 4 s at most
+(`authorize_ms`; the gateway's answer is cached 3 s per account, failures
+0.5 s), a whole deployment 25 s (`deploy_ms`, answered 503
+`deployment_timeout`; its commit is one transaction at the end, so it is
+applied fully or not at all). 4 s + 25 s stays under the gateway's
+`receive_timeout: 30_000` (`functions_controller.ex`); the gateway sends the
+body at once, so the 15 s body allowance does not add up in practice.
 
 ### Storage
 

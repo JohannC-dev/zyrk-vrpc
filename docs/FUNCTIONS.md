@@ -312,7 +312,10 @@ Un `JobResult` vaut :
   parent est relancé (nouvelle tentative après une panne), son `n`-ième
   `jobs.start` retrouve le même travail : pas de doublon, et un travail déjà
   fini n'est pas recalculé (`wait` rend son résultat tout de suite). Gardez
-  donc le même ordre de lancement d'une tentative à l'autre.
+  donc le même ordre de lancement d'une tentative à l'autre. Si une nouvelle
+  tentative lance au même rang une autre fonction, d'autres `args` ou un autre
+  `onComplete`, `jobs.start` lève `child_mismatch` (au lieu de rendre en
+  silence l'ancien travail, qui calcule autre chose).
 - Un parent qui échoue pour de bon (sans nouvelle tentative) ou qui est annulé
   annule les travaux qu'il a lancés et qui tournent encore. Une nouvelle
   tentative du parent, elle, les garde.
@@ -434,6 +437,7 @@ code, jamais le message (qui peut changer). Codes actuels :
 | `state_value_too_large`                                                                            | valeur d'état > 1 MiB                               | découper                                      |
 | `state_too_large`                                                                                  | état total > 32 MiB                                 | supprimer des clés                            |
 | `child_execution_limit`                                                                            | plus de 32 travaux lancés, ou profondeur 16         | regrouper                                     |
+| `child_mismatch`                                                                                   | rang de `jobs.start` réutilisé autrement            | même ordre et mêmes appels                    |
 | `job_wait_limit`                                                                                   | plus de 7 exécutions du compte dans `wait`          | attendre autrement, ou moins de niveaux       |
 | `continuation_already_requested`                                                                   | deuxième `ctx.jobs.continue` dans une exécution     | un seul par exécution                         |
 | `subscription_limit`                                                                               | plus de 64 abonnements                              |                                               |

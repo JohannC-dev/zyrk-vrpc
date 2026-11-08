@@ -285,3 +285,43 @@ async fn cancel_route_stops_a_running_execution() {
     assert_eq!(refused["error"]["code"], "execution_not_finished");
     h.close().await;
 }
+
+#[tokio::test]
+async fn a_slow_gateway_cannot_hold_a_request_beyond_its_deadlines() {
+    let h = Harness::with(|o| {
+        o.authorize_ms = 300;
+        o.deploy_ms = 300;
+    });
+    let server = Server::start(&h).await;
+    let delay = std::sync::Arc::new(std::sync::Mutex::new(std::time::Duration::from_secs(5)));
+    let d = delay.clone();
+    h.upstream
+        .set_allowed_hook(Some(std::sync::Arc::new(move || {
+            let delay = *d.lock().unwrap();
+            Box::pin(tokio::time::sleep(delay))
+        })));
+    let started = std::time::Instant::now();
+    let (status, body) = server.call("GET", "/v1/programs", None, "alice").await;
+    assert_eq!(status, 503);
+    assert_eq!(body["error"]["code"], "authorization_unavailable");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+
+    // Authorization fits its deadline, but the deployment does not.
+    *delay.lock().unwrap() = std::time::Duration::from_millis(200);
+    let started = std::time::Instant::now();
+    let code = program(json!({"main": [ret(json!(1))]}));
+    let (status, body) = server
+        .call(
+            "PUT",
+            "/v1/programs/demo",
+            Some(json!({"code": code})),
+            "alice",
+        )
+        .await;
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(body["error"]["code"], "deployment_timeout");
+    assert!(started.elapsed() < std::time::Duration::from_secs(3));
+    h.upstream.set_allowed_hook(None);
+    assert!(h.db.tx(|s| s.program("alice", "demo")).unwrap().is_none());
+    h.close().await;
+}

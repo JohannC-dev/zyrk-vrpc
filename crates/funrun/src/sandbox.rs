@@ -10,6 +10,13 @@
 //! Everything a sandbox sends is untrusted (it runs public code): frames are
 //! bounded, ids must be routed to this process, manifests and failures are
 //! validated and truncated, usage numbers are clamped by the caller.
+//!
+//! Memory is bounded both ways. Frames from a sandbox go to their execution
+//! through a small channel: when it is full, the reader stops reading (the
+//! socket fills and the sandbox blocks), so a flood waits for the
+//! orchestrator instead of piling up in it. Frames to a sandbox queue up to
+//! [`WRITE_QUEUE`]; a process that stops reading its socket beyond that is
+//! killed.
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -28,6 +35,12 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{Fault, Kind, fault, fault_msg, kinds, log_event};
+
+/// Events (ops, outcome) of one execution not yet taken by its attempt. The
+/// attempt answers ops one at a time: more buffering would only hold memory.
+const EXEC_EVENTS: usize = 16;
+/// Frames waiting to be written to one sandbox.
+pub const WRITE_QUEUE: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub struct PoolConfig {
@@ -146,7 +159,7 @@ enum LoadState {
 }
 
 struct Shared {
-    routes: HashMap<ExecId, mpsc::UnboundedSender<ExecEvent>>,
+    routes: HashMap<ExecId, mpsc::Sender<ExecEvent>>,
     /// Holders of a [`Lease`]: a process handed out is never evicted.
     leases: usize,
     loads: HashMap<String, LoadState>,
@@ -164,9 +177,9 @@ pub struct Sandbox {
     serial: u64,
     /// Frames go through one writer task, so a cancelled caller can never
     /// leave half a frame on the socket.
-    writer: mpsc::UnboundedSender<Vec<u8>>,
+    writer: mpsc::Sender<Vec<u8>>,
     shared: Mutex<Shared>,
-    kill: mpsc::UnboundedSender<()>,
+    kill: mpsc::Sender<()>,
 }
 
 impl Sandbox {
@@ -197,9 +210,19 @@ impl Sandbox {
         let mut frame = Vec::with_capacity(bytes.len() + 4);
         frame.extend_from_slice(&header);
         frame.extend_from_slice(&bytes);
-        self.writer
-            .send(frame)
-            .map_err(|_| fault(Kind::Infrastructure, "sandbox_crashed"))
+        match self.writer.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                // It stopped reading its socket: queueing more would grow
+                // the orchestrator's memory for a process we do not trust.
+                let reason = fault(Kind::Infrastructure, "sandbox_unresponsive");
+                self.kill(reason.clone());
+                Err(reason)
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                Err(fault(Kind::Infrastructure, "sandbox_crashed"))
+            }
+        }
     }
 
     /// Compiles a bundle once per process and returns its manifest; later
@@ -241,11 +264,8 @@ impl Sandbox {
     }
 
     /// Starts an execution; its ops and outcome arrive on the receiver.
-    pub async fn start(
-        &self,
-        run: RunRequest,
-    ) -> Result<mpsc::UnboundedReceiver<ExecEvent>, Fault> {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub async fn start(&self, run: RunRequest) -> Result<mpsc::Receiver<ExecEvent>, Fault> {
+        let (tx, rx) = mpsc::channel(EXEC_EVENTS);
         {
             let mut shared = self.lock();
             if let Some(reason) = &shared.dead {
@@ -324,7 +344,8 @@ impl Sandbox {
                 shared.kill_reason = Some(reason);
             }
         }
-        let _ = self.kill.send(());
+        // One pending signal is enough.
+        let _ = self.kill.try_send(());
     }
 
     /// Asks the process to exit, and kills it if it has not after a second.
@@ -360,7 +381,13 @@ impl Sandbox {
             )
         };
         for (tx, reason) in routes {
-            let _ = tx.send(ExecEvent::Lost(reason));
+            if let Err(mpsc::error::TrySendError::Full(lost)) = tx.try_send(ExecEvent::Lost(reason))
+            {
+                // Delivered once the attempt has taken what is queued.
+                tokio::spawn(async move {
+                    let _ = tx.send(lost).await;
+                });
+            }
         }
         for (state, reason) in loads {
             if let LoadState::Pending(waiters) = state {
@@ -371,7 +398,10 @@ impl Sandbox {
         }
     }
 
-    fn dispatch(&self, message: FromSandbox) {
+    /// Routes one frame. Waits while the execution's channel is full (see
+    /// the module docs); a finished execution drops its receiver, which
+    /// ends the wait.
+    async fn dispatch(&self, message: FromSandbox) {
         match message {
             // A second `Ready` is a protocol violation.
             FromSandbox::Ready { .. } => self.kill(fault(Kind::Infrastructure, "sandbox_protocol")),
@@ -400,7 +430,7 @@ impl Sandbox {
             FromSandbox::Op { exec, call, op } => {
                 let route = self.lock().routes.get(&exec).cloned();
                 if let Some(route) = route {
-                    let _ = route.send(ExecEvent::Op { call, op });
+                    let _ = route.send(ExecEvent::Op { call, op }).await;
                 }
             }
             FromSandbox::Done {
@@ -410,7 +440,7 @@ impl Sandbox {
             } => {
                 let route = self.lock().routes.remove(&exec);
                 if let Some(route) = route {
-                    let _ = route.send(ExecEvent::Done { outcome, usage });
+                    let _ = route.send(ExecEvent::Done { outcome, usage }).await;
                 }
             }
         }
@@ -419,7 +449,7 @@ impl Sandbox {
 
 async fn write_frames(
     mut writer: OwnedWriteHalf,
-    mut frames: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut frames: mpsc::Receiver<Vec<u8>>,
     sandbox: std::sync::Weak<Sandbox>,
 ) {
     while let Some(frame) = frames.recv().await {
@@ -713,8 +743,8 @@ impl Pool {
             return Err(fault(Kind::Infrastructure, "sandbox_isolation"));
         }
         self.spawned.fetch_add(1, Ordering::Relaxed);
-        let (kill_tx, mut kill_rx) = mpsc::unbounded_channel();
-        let (frames_tx, frames_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (kill_tx, mut kill_rx) = mpsc::channel(1);
+        let (frames_tx, frames_rx) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
         let sandbox = Arc::new(Sandbox {
             account: account.to_string(),
             pid,
@@ -737,7 +767,7 @@ impl Pool {
         let reading = sandbox.clone();
         tokio::spawn(async move {
             while let Ok(message) = read_frame(&mut reader).await {
-                reading.dispatch(message);
+                reading.dispatch(message).await;
             }
             reading.kill(fault(Kind::Infrastructure, "sandbox_crashed"));
         });
@@ -840,5 +870,77 @@ impl Pool {
 
     pub fn process_count(&self) -> usize {
         self.procs().values().filter(|s| s.is_alive()).count()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sandbox() -> (Arc<Sandbox>, mpsc::Receiver<Vec<u8>>, mpsc::Receiver<()>) {
+        let (writer, frames) = mpsc::channel(WRITE_QUEUE);
+        let (kill, killed) = mpsc::channel(1);
+        let sandbox = Arc::new(Sandbox {
+            account: "alice".into(),
+            pid: 0,
+            serial: 0,
+            writer,
+            shared: Mutex::new(Shared {
+                routes: HashMap::new(),
+                leases: 0,
+                loads: HashMap::new(),
+                last_used: Instant::now(),
+                dead: None,
+                kill_reason: None,
+            }),
+            kill,
+        });
+        (sandbox, frames, killed)
+    }
+
+    fn op(exec: &str, call: CallId) -> FromSandbox {
+        FromSandbox::Op {
+            exec: exec.into(),
+            call,
+            op: HostOp::StateGet { key: "k".into() },
+        }
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_that_stops_reading_is_killed_instead_of_queueing_forever() {
+        let (sandbox, _frames, mut killed) = sandbox();
+        for _ in 0..WRITE_QUEUE {
+            sandbox.cancel("x").await;
+        }
+        assert!(killed.try_recv().is_err(), "within the queue");
+        let refused = sandbox.send(&ToSandbox::Shutdown).await.unwrap_err();
+        assert_eq!(refused.0.code, "sandbox_unresponsive");
+        assert!(killed.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_ops_waits_for_the_execution_instead_of_piling_up() {
+        let (sandbox, _frames, _killed) = sandbox();
+        let (tx, mut rx) = mpsc::channel(EXEC_EVENTS);
+        sandbox.lock().routes.insert("x".into(), tx);
+        for call in 0..EXEC_EVENTS as u64 {
+            sandbox.dispatch(op("x", call)).await;
+        }
+        // The reader is held back (and the socket with it) until one is taken.
+        let reader = sandbox.clone();
+        let mut held = tokio::spawn(async move { reader.dispatch(op("x", 99)).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut held)
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            rx.recv().await,
+            Some(ExecEvent::Op { call: 0, .. })
+        ));
+        held.await.unwrap();
+        // An execution that is gone releases the reader at once.
+        drop(rx);
+        sandbox.dispatch(op("x", 100)).await;
     }
 }
