@@ -416,14 +416,14 @@ impl Engine {
             .await?;
         let grace = Duration::from_millis(self.options.kill_grace_ms);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(limits.wall_ms) + grace;
-        let outcome = loop {
+        let outcome = {
             match tokio::time::timeout_at(deadline, events.recv()).await {
                 Ok(Some(ExecEvent::Op { .. })) => {
                     sandbox.cancel(&id).await;
                     sandbox.finish(&id);
                     return Err(fault_msg(Kind::Program, op_code, op_message).into());
                 }
-                Ok(Some(ExecEvent::Done { outcome, .. })) => break outcome,
+                Ok(Some(ExecEvent::Done { outcome, .. })) => outcome,
                 Ok(Some(ExecEvent::Lost(reason))) => return Err(reason.into()),
                 Ok(None) => return Err(fault(Kind::Infrastructure, "sandbox_crashed").into()),
                 Err(_) => {
