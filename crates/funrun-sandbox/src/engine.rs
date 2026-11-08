@@ -12,10 +12,15 @@ use std::sync::{Arc, Once};
 ///   compilation), and no worker pool in the platform ([`init_v8`]). That
 ///   work then runs on the worker thread, whose CPU clock is what `cpu_ms`
 ///   measures, so a guest cannot push its cost onto threads the watchdog
-///   does not see (see the README, "Limits and codes").
+///   does not see (see the README, "Limits and codes");
+/// - `--initial-heap-size=128 --min-semi-space-size=8`: a larger starting
+///   heap, so a typical backtest triggers fewer synchronous collections
+///   (walletBacktest via the service: ~79 ms -> ~67 ms, for ~70 MiB more
+///   sandbox RSS). The execution's heap limit is unchanged.
 ///
 /// WebAssembly is refused per isolate ([`deny_wasm`]) and its global removed.
-pub const V8_FLAGS: &str = "--no-allow-natives-syntax --no-expose-gc --single-threaded";
+pub const V8_FLAGS: &str = "--no-allow-natives-syntax --no-expose-gc --single-threaded \
+     --initial-heap-size=128 --min-semi-space-size=8";
 
 /// Refuses every WebAssembly compilation (not decided yet, see `docs/FUNRUN_V2.md`).
 ///
