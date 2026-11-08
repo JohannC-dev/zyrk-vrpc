@@ -287,7 +287,16 @@ async fn top_level_side_effects_and_broken_bundles_are_refused_before_activation
         .deploy("alice", "invalid", &side_effect)
         .await
         .unwrap_err();
-    assert_eq!(code_of(&error), "top_level_side_effect");
+    // The sandbox refuses ops of top-level code itself (no context at load).
+    assert_eq!(code_of(&error), "invalid_program");
+    // A v1 bundle has no `__zyrkSdk: "0.2"` mark.
+    let v1 = program_with(json!({"main": [ret(json!(null))]}), json!({"sdk": "0.1"}));
+    let error = h.deploy("alice", "invalid", &v1).await.unwrap_err();
+    assert_eq!(code_of(&error), "sdk_version_unsupported");
+    match &error {
+        Error::Fault(f) => assert_eq!(f.kind(), Kind::Program),
+        other => panic!("{other}"),
+    }
     let broken = program_with(
         json!({"main": []}),
         json!({"loadError": "SyntaxError: nope"}),

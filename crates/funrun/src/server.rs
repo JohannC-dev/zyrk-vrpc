@@ -58,7 +58,10 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 
 fn failure(error: Error) -> Response {
     match error {
-        Error::Fault(f) => reply(f.kind().status(), json!({"error": f.0})),
+        Error::Fault(f) => reply(
+            crate::error::kinds::http_status(f.kind()),
+            json!({"error": f.0}),
+        ),
         Error::Invalid { what, message } => {
             let mut message = format!("{what}: {message}");
             message.truncate(2048);

@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use funrun_proto::ipc::{
-    CallId, ExecId, Failure, FailureKind, FromSandbox, HostOp, OpError, Outcome, RunRequest,
-    ToSandbox, Usage,
+    CallId, ExecId, Failure, FailureKind, FromSandbox, HostOp, IsolationReport, Manifest, OpError,
+    Outcome, RunRequest, SDK_VERSION, ToSandbox, Usage,
 };
 use funrun_proto::limits::ExecLimits;
 use serde_json::{Map, Value, json};
@@ -27,8 +27,9 @@ trait Host {
 /// Why a block stopped early.
 #[derive(Debug, PartialEq)]
 enum Stop {
-    /// A catchable guest error.
+    /// A catchable guest error; uncaught, it fails the run with `kind`.
     Thrown {
+        kind: FailureKind,
         code: String,
         message: String,
     },
@@ -39,8 +40,18 @@ enum Stop {
 
 fn thrown(code: &str, message: impl Into<String>) -> Stop {
     Stop::Thrown {
+        kind: FailureKind::User,
         code: code.into(),
         message: message.into(),
+    }
+}
+
+/// A failed op as the guest sees it: catchable, keeping its kind.
+fn op_error(e: OpError) -> Stop {
+    Stop::Thrown {
+        kind: e.kind,
+        code: e.code,
+        message: e.message,
     }
 }
 
@@ -111,7 +122,6 @@ struct Interp<'a, H: Host> {
     vars: HashMap<String, Value>,
     usage: Usage,
     started: Instant,
-    continued: Option<String>,
 }
 
 impl<'a, H: Host> Interp<'a, H> {
@@ -273,11 +283,7 @@ impl<'a, H: Host> Interp<'a, H> {
             if self.usage.host_ops > self.limits.host_ops {
                 return Err(fail(FailureKind::Limit, "rpc_limit"));
             }
-            let is_continue = matches!(op, HostOp::Continue { .. });
             let value = self.host.op(op)?;
-            if is_continue {
-                self.continued = Some(text(&value));
-            }
             self.assign(s, value);
         } else if let Some(v) = s.get("return") {
             return Err(Stop::Return(self.eval(v)?));
@@ -374,23 +380,43 @@ impl<'a, H: Host> Interp<'a, H> {
     }
 }
 
-fn derived_manifest(program: &Value) -> Value {
-    if let Some(m) = program.get("manifest") {
-        return m.clone();
+/// What `Load` answers: `manifest` verbatim when the program gives one
+/// (tests of invalid manifests), otherwise derived from it.
+fn derived_manifest(program: &Value) -> Result<Manifest, Failure> {
+    let mut manifest = match program.get("manifest") {
+        Some(m) => m.clone(),
+        None => {
+            let functions: Vec<&String> = program["functions"]
+                .as_object()
+                .map(|m| m.keys().collect())
+                .unwrap_or_default();
+            let mut manifest = json!({
+                "functions": functions,
+                "stateVersion": program.get("stateVersion").cloned().unwrap_or(json!(0)),
+                "subscriptions": program.get("subscriptions").cloned().unwrap_or(json!({})),
+            });
+            if let Some(m) = program.get("migration") {
+                manifest["migration"] = m.clone();
+            }
+            manifest
+        }
+    };
+    if manifest.get("sdk").is_none() {
+        manifest["sdk"] = program.get("sdk").cloned().unwrap_or(json!(SDK_VERSION));
     }
-    let functions: Vec<&String> = program["functions"]
-        .as_object()
-        .map(|m| m.keys().collect())
-        .unwrap_or_default();
-    let mut manifest = json!({
-        "functions": functions,
-        "stateVersion": program.get("stateVersion").cloned().unwrap_or(json!(0)),
-        "subscriptions": program.get("subscriptions").cloned().unwrap_or(json!({})),
-    });
-    if let Some(m) = program.get("migration") {
-        manifest["migration"] = m.clone();
+    let manifest: Manifest = serde_json::from_value(manifest).map_err(|e| Failure {
+        kind: FailureKind::User,
+        code: "invalid_program".into(),
+        message: e.to_string(),
+    })?;
+    if manifest.sdk != SDK_VERSION {
+        return Err(Failure {
+            kind: FailureKind::User,
+            code: "sdk_version_unsupported".into(),
+            message: "not an SDK 0.2 bundle".into(),
+        });
     }
-    manifest
+    Ok(manifest)
 }
 
 /// Executes one run to its outcome.
@@ -407,7 +433,6 @@ fn execute<H: Host>(host: &mut H, program: &Value, run: &RunRequest) -> (Outcome
         vars: HashMap::new(),
         usage: Usage::default(),
         started,
-        continued: None,
     };
     let failed = |kind, code: &str, message: &str| {
         Outcome::Failed(Failure {
@@ -416,44 +441,25 @@ fn execute<H: Host>(host: &mut H, program: &Value, run: &RunRequest) -> (Outcome
             message: message.into(),
         })
     };
-    let outcome = if run.function == "__manifest__" {
-        let ops = program["initOps"].as_array().cloned().unwrap_or_default();
-        let mut outcome = None;
-        for op in ops {
-            interp.usage.host_ops += 1;
-            let result = serde_json::from_value::<HostOp>(op)
-                .map_err(|e| thrown("type_error", e.to_string()))
-                .and_then(|op| interp.host.op(op));
-            match result {
-                Ok(_) => {}
-                Err(Stop::Thrown { code, message }) => {
-                    outcome = Some(failed(FailureKind::User, &code, &message));
-                    break;
-                }
-                Err(Stop::Fail(f)) => {
-                    outcome = Some(Outcome::Failed(f));
-                    break;
-                }
-                Err(Stop::Return(_)) => {}
-            }
-        }
-        outcome.unwrap_or_else(|| Outcome::Ok(derived_manifest(program)))
-    } else if json_bytes(&run.args) > run.limits.input_bytes {
+    let outcome = if json_bytes(&run.args) > run.limits.input_bytes {
         failed(FailureKind::Limit, "input_too_large", "input_too_large")
     } else if !functions.contains_key(&run.function) {
         failed(FailureKind::User, "unknown_function", "unknown_function")
     } else {
         match interp.call(&run.function, run.args.clone()) {
             Ok(value) => {
+                interp.usage.output_bytes = json_bytes(&value);
                 if json_bytes(&value) > run.limits.output_bytes {
                     failed(FailureKind::Limit, "output_limit", "output_limit")
-                } else if let Some(job) = interp.continued.take() {
-                    Outcome::Continued { job }
                 } else {
                     Outcome::Ok(value)
                 }
             }
-            Err(Stop::Thrown { code, message }) => failed(FailureKind::User, &code, &message),
+            Err(Stop::Thrown {
+                kind,
+                code,
+                message,
+            }) => failed(kind, &code, &message),
             Err(Stop::Fail(f)) => Outcome::Failed(f),
             Err(Stop::Return(v)) => Outcome::Ok(v),
         }
@@ -480,7 +486,7 @@ fn send(writer: &Writer, message: &FromSandbox) {
 fn read_frame(stream: &mut UnixStream) -> Option<ToSandbox> {
     let mut len = [0u8; 4];
     stream.read_exact(&mut len).ok()?;
-    let mut body = vec![0u8; u32::from_le_bytes(len) as usize];
+    let mut body = vec![0u8; funrun_proto::ipc::frame_length(len)?];
     stream.read_exact(&mut body).ok()?;
     serde_json::from_slice(&body).ok()
 }
@@ -514,14 +520,14 @@ impl Host for SocketHost {
         );
         loop {
             if self.cancelled() {
-                return Err(fail(FailureKind::User, "cancelled"));
+                return Err(fail(FailureKind::Cancelled, "cancelled"));
             }
             if self.started.elapsed().as_millis() as u64 > self.wall_ms {
                 return Err(fail(FailureKind::Limit, "wall_limit"));
             }
             match self.results.recv_timeout(Duration::from_millis(5)) {
                 Ok((id, result)) if id == call => {
-                    return result.map_err(|e| thrown(&e.code, e.message));
+                    return result.map_err(op_error);
                 }
                 Ok(_) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
@@ -535,7 +541,7 @@ impl Host for SocketHost {
     }
 }
 
-fn load(code: &str) -> Result<Value, Failure> {
+fn load(code: &str) -> Result<(Value, Manifest), Failure> {
     let invalid = |message: String| Failure {
         kind: FailureKind::User,
         code: "invalid_program".into(),
@@ -551,17 +557,35 @@ fn load(code: &str) -> Result<Value, Failure> {
     if program.get("loadCrash").is_some_and(truthy) {
         std::process::exit(3);
     }
-    Ok(program)
+    // Top-level code has no context: the real sandbox refuses its ops.
+    if program.get("initOps").is_some() {
+        return Err(invalid(
+            "Context operations are not available at load".into(),
+        ));
+    }
+    let manifest = derived_manifest(&program)?;
+    Ok((program, manifest))
 }
 
 fn main() {
-    let path = std::env::var("FUNRUN_SOCKET").expect("FUNRUN_SOCKET");
+    let path = std::env::var(funrun_proto::ipc::env::SOCKET).expect("FUNRUN_SOCKET");
     let mut reader = UnixStream::connect(&path).expect("connect to orchestrator");
     let writer: Writer = Arc::new(Mutex::new(reader.try_clone().expect("clone socket")));
     send(
         &writer,
         &FromSandbox::Ready {
             pid: std::process::id(),
+            isolation: std::env::var("FAKE_ISOLATION")
+                .ok()
+                .and_then(|v| serde_json::from_str(&v).ok())
+                .unwrap_or_else(|| IsolationReport {
+                    netns: true,
+                    netns_error: None,
+                    landlock: "FullyEnforced".into(),
+                    seccomp: true,
+                    uid: 65_000,
+                    gid: 65_000,
+                }),
         },
     );
     let programs: Arc<Mutex<HashMap<String, Arc<Value>>>> = Arc::default();
@@ -569,11 +593,12 @@ fn main() {
     while let Some(message) = read_frame(&mut reader) {
         match message {
             ToSandbox::Load { code_hash, code } => {
-                let result = load(&code).map(|program| {
+                let result = load(&code).map(|(program, manifest)| {
                     programs
                         .lock()
                         .unwrap()
                         .insert(code_hash.clone(), Arc::new(program));
+                    manifest
                 });
                 send(&writer, &FromSandbox::Loaded { code_hash, result });
             }
@@ -628,6 +653,9 @@ fn main() {
                     );
                 });
             }
+            ToSandbox::Unload { code_hash } => {
+                programs.lock().unwrap().remove(&code_hash);
+            }
             ToSandbox::OpResult { exec, call, result } => {
                 if let Some(slot) = runs.lock().unwrap().get(&exec) {
                     let _ = slot.results.send((call, result));
@@ -661,7 +689,7 @@ mod tests {
             self.seen.push(op);
             match self.answers.pop_front().unwrap_or(Ok(Value::Null)) {
                 Ok(v) => Ok(v),
-                Err(e) => Err(thrown(&e.code, e.message)),
+                Err(e) => Err(op_error(e)),
             }
         }
         fn cancelled(&self) -> bool {
@@ -724,13 +752,14 @@ mod tests {
         let answers = vec![
             Ok(Value::Null),
             Err(OpError {
+                kind: FailureKind::User,
                 code: "execution_not_found".into(),
                 message: "m".into(),
             }),
             Ok(json!("next")),
         ];
         let (outcome, usage, seen) = run(program, "main", Value::Null, answers);
-        assert_eq!(outcome, Outcome::Continued { job: "next".into() });
+        assert_eq!(outcome, Outcome::Ok(json!("execution_not_found")));
         assert_eq!(usage.host_ops, 3);
         assert_eq!(
             seen[0],
@@ -759,12 +788,20 @@ mod tests {
         let (o, u, _) = run(program.clone(), "loop", Value::Null, vec![]);
         assert_eq!(o, Outcome::Ok(Value::Null));
         assert_eq!(u.cpu_ms, 2.0);
-        let (o, _, _) = run(program, "__manifest__", Value::Null, vec![]);
+        let m = derived_manifest(&program).unwrap();
         assert_eq!(
-            o,
-            Outcome::Ok(
-                json!({"functions": ["big", "boom", "loop"], "stateVersion": 1, "subscriptions": {}})
+            (m.functions, m.state_version, m.sdk.as_str()),
+            (
+                vec!["big".to_string(), "boom".into(), "loop".into()],
+                1,
+                "0.2"
             )
+        );
+        assert_eq!(
+            derived_manifest(&json!({"functions": {}, "sdk": "0.1"}))
+                .unwrap_err()
+                .code,
+            "sdk_version_unsupported"
         );
     }
 

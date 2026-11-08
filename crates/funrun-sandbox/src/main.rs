@@ -1,20 +1,28 @@
 //! `funrun-sandbox`: one account sandbox process, spawned by the orchestrator.
 //!
 //! ```text
-//! funrun-sandbox (--fd N | --connect PATH) [--workers N] [--history-dir DIR]
-//!                [--history-fixture FILE] [--netns required|best-effort|off]
-//!                [--address-space BYTES] [--open-files N] [--no-isolation] [--probe]
+//! funrun-sandbox [--fd N | --connect PATH] [--workers N] [--history-dir DIR]
+//!                [--live-tick-ms MS | --no-live] [--history-fixture FILE]
+//!                [--netns required|best-effort|off] [--address-space BYTES]
+//!                [--open-files N] [--no-isolation] [--probe]
 //! ```
+//! Without `--fd`/`--connect`, the launch convention of `funrun_proto::ipc`
+//! applies: connect to `$FUNRUN_SOCKET`, `$FUNRUN_PARALLEL` workers,
+//! history in `$FUNRUN_THP2_DIR` (flags win over the environment).
 //! See `README.md` for the deployment requirements.
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use std::time::Duration;
+
 use funrun_proto::columns::HistoryReader;
+use funrun_proto::ipc::env;
 use funrun_sandbox::isolation::{self, Isolation, NetNs};
 use funrun_sandbox::memory::{MemoryHistory, Unavailable};
 use funrun_sandbox::{SandboxConfig, Workers};
+use history_columns::{ColumnsReader, Live};
 
 struct Args {
     fd: Option<i32>,
@@ -22,6 +30,8 @@ struct Args {
     workers: usize,
     history_dir: Option<PathBuf>,
     history_fixture: Option<PathBuf>,
+    /// Interval of the open-hours index of this process; `None` = sealed only.
+    live_tick: Option<Duration>,
     netns: NetNs,
     address_space: Option<u64>,
     open_files: u64,
@@ -30,12 +40,16 @@ struct Args {
 }
 
 fn parse() -> Result<Args, String> {
+    let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let mut args = Args {
         fd: None,
-        connect: None,
-        workers: 8,
-        history_dir: None,
+        connect: var(env::SOCKET).map(PathBuf::from),
+        workers: var(env::PARALLEL)
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(8, |n| n.clamp(1, 64)),
+        history_dir: var(env::THP2_DIR).map(PathBuf::from),
         history_fixture: None,
+        live_tick: Some(Duration::from_millis(100)),
         netns: NetNs::Required,
         address_space: None,
         open_files: 256,
@@ -52,6 +66,10 @@ fn parse() -> Result<Args, String> {
             "--workers" => args.workers = number(value()?)?.clamp(1, 64) as usize,
             "--history-dir" => args.history_dir = Some(value()?.into()),
             "--history-fixture" => args.history_fixture = Some(value()?.into()),
+            "--live-tick-ms" => {
+                args.live_tick = Some(Duration::from_millis(number(value()?)?.max(10)))
+            }
+            "--no-live" => args.live_tick = None,
             "--netns" => {
                 args.netns = match value()?.as_str() {
                     "required" => NetNs::Required,
@@ -68,7 +86,7 @@ fn parse() -> Result<Args, String> {
         }
     }
     if args.fd.is_none() && args.connect.is_none() && !args.probe {
-        return Err("--fd or --connect is required".into());
+        return Err(format!("--fd, --connect or ${} is required", env::SOCKET));
     }
     Ok(args)
 }
@@ -105,14 +123,12 @@ fn run(args: Args) -> std::io::Result<()> {
         (None, None) => None,
     };
     // Opened before Landlock: the fixture may live anywhere.
-    let reader: Arc<dyn HistoryReader> = match &args.history_fixture {
-        Some(path) => Arc::new(
+    let fixture: Option<Arc<dyn HistoryReader>> = match &args.history_fixture {
+        Some(path) => Some(Arc::new(
             MemoryHistory::from_fixture_json(&std::fs::read_to_string(path)?)
                 .map_err(std::io::Error::other)?,
-        ),
-        // TODO(integration): `history_columns::Reader::open(dir)` once the
-        // columns thread lands; the sandbox already allows reading `dir`.
-        None => Arc::new(Unavailable),
+        )),
+        None => None,
     };
     let mut report = if args.isolation {
         Some(isolation::before_threads(&Isolation {
@@ -124,6 +140,23 @@ fn run(args: Args) -> std::io::Result<()> {
         })?)
     } else {
         None
+    };
+    // Opened after Landlock (read-only on the THP2 directory, which is all
+    // it needs) and before seccomp (its live ticker is a thread).
+    let reader: Arc<dyn HistoryReader> = match (fixture, &args.history_dir) {
+        (Some(fixture), _) => fixture,
+        (None, Some(dir)) if !args.probe => {
+            let live = args.live_tick.map_or(Live::Off, Live::Ticker);
+            match ColumnsReader::open(dir, live) {
+                Ok(reader) => Arc::new(reader),
+                Err(e) => {
+                    // Reads fail with `history_unavailable` (retried).
+                    eprintln!("funrun-sandbox: history unavailable: {e:#}");
+                    Arc::new(Unavailable)
+                }
+            }
+        }
+        (None, _) => Arc::new(Unavailable),
     };
     let config = SandboxConfig {
         workers: args.workers,
@@ -152,7 +185,10 @@ fn run(args: Args) -> std::io::Result<()> {
         return Ok(());
     }
     match workers {
-        Some(workers) => workers.serve(&config),
+        Some(workers) => workers.serve(
+            &config,
+            report.unwrap_or_else(funrun_sandbox::isolation::unisolated),
+        ),
         None => Ok(()),
     }
 }

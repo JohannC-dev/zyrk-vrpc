@@ -25,9 +25,6 @@ use crate::store::Db;
 use crate::subscriptions;
 use crate::upstream::Upstream;
 
-/// Reserved function name: the sandbox answers it with the bundle's manifest.
-pub const MANIFEST_FUNCTION: &str = "__manifest__";
-
 /// An explicit launch (`POST /v1/programs/{name}/invoke` without `requestId`).
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -186,7 +183,7 @@ impl Engine {
     /// `ctx.jobs.wait`, so the jobs they wait for can always run. The slot is
     /// released when the returned guard drops (also when the wait is aborted).
     pub(crate) fn enter_wait(engine: &Arc<Engine>, account: &str) -> Option<WaitSlot> {
-        let limit = engine.options.account.parallel_executions.saturating_sub(1);
+        let limit = engine.options.account.max_job_waits();
         let global = (engine.options.max_running / 2).max(1) as u32;
         let mut state = engine.lock();
         let total: u32 = state.waiting.values().sum();
@@ -241,19 +238,62 @@ impl Engine {
         force: bool,
     ) -> Result<Value> {
         let version = sha256_hex(code.as_bytes());
-        let checked = self
-            .pure_run(
-                account,
-                program,
-                &version,
-                code,
-                MANIFEST_FUNCTION,
-                Value::Null,
-                "top_level_side_effect",
-                "Use the context inside a function, not at module initialization",
-            )
-            .await?;
-        let manifest = Manifest::decode(&checked, self.options.account.max_subscriptions)?;
+        let result = self
+            .checked_activation(account, program, &version, code, force)
+            .await;
+        // A refused bundle does not stay loaded; nor does a version pruned by
+        // this deployment.
+        self.unload_stale(account).await;
+        result
+    }
+
+    /// Unloads, in the account's live process, every bundle that is no
+    /// longer a stored version.
+    pub async fn unload_stale(&self, account: &str) {
+        let Some(sandbox) = self.pool.current(account) else {
+            return;
+        };
+        let Ok(kept) = self.db.tx(|s| s.version_hashes(account)) else {
+            return;
+        };
+        for hash in sandbox.loaded() {
+            if !kept.contains(&hash) {
+                sandbox.unload(&hash).await;
+            }
+        }
+    }
+
+    /// Loads the bundle in the account's sandbox and returns its validated
+    /// manifest (`Loaded` answers it; top-level code has no SDK access).
+    async fn load_manifest(&self, account: &str, version: &str, code: &str) -> Result<Manifest> {
+        let sandbox = self.pool.get(account).await?;
+        let load_timeout =
+            Duration::from_millis(self.options.exec.wall_ms + self.options.kill_grace_ms);
+        let reported = match tokio::time::timeout(load_timeout, sandbox.load(version, code)).await {
+            Ok(loaded) => loaded?,
+            Err(_) => {
+                sandbox.kill(fault(Kind::Infrastructure, "sandbox_killed"));
+                return Err(fault(Kind::Infrastructure, "sandbox_load_timeout").into());
+            }
+        };
+        // Untrusted: validated as if it came from the network.
+        let value = serde_json::to_value(&reported)?;
+        Ok(Manifest::decode(
+            &value,
+            self.options.account.max_subscriptions,
+        )?)
+    }
+
+    async fn checked_activation(
+        &self,
+        account: &str,
+        program: &str,
+        version: &str,
+        code: &str,
+        force: bool,
+    ) -> Result<Value> {
+        let version = version.to_string();
+        let manifest = self.load_manifest(account, &version, code).await?;
         let previous = self.db.tx(|s| s.program(account, program))?;
         let incompatible = previous
             .as_ref()
@@ -413,7 +453,9 @@ impl Engine {
         let load_timeout =
             Duration::from_millis(self.options.exec.wall_ms + self.options.kill_grace_ms);
         match tokio::time::timeout(load_timeout, sandbox.load(version, code)).await {
-            Ok(loaded) => loaded?,
+            Ok(loaded) => {
+                loaded?;
+            }
             Err(_) => {
                 sandbox.kill(fault(Kind::Infrastructure, "sandbox_killed"));
                 return Err(fault(Kind::Infrastructure, "sandbox_load_timeout").into());
@@ -467,7 +509,6 @@ impl Engine {
         sandbox.finish(&id);
         match outcome {
             Outcome::Ok(value) => Ok(value),
-            Outcome::Continued { .. } => Err(fault(Kind::Program, "invalid_program").into()),
             Outcome::Failed(failure) => Err(failure_fault(&failure).into()),
         }
     }

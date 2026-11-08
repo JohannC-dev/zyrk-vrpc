@@ -82,8 +82,10 @@ async fn main() {
         parallel: options.account.parallel_executions,
         rss_bytes: options.account.sandbox_rss_bytes,
         idle_ms: number("FUNRUN_SANDBOX_IDLE_MS", 300_000),
-        start_timeout_ms: 10_000,
+        start_timeout_ms: funrun_proto::ipc::READY_TIMEOUT_MS,
         rss_sample_ms: 50,
+        allow_weak_isolation: var("FUNRUN_ALLOW_WEAK_ISOLATION", "") == "1",
+        accounts: None,
     });
     let engine = match Engine::new(db.clone(), options, upstream.clone(), pool) {
         Ok(engine) => engine,

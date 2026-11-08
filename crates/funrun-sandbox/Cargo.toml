@@ -6,6 +6,7 @@ description = "Account sandbox of funrun v2: runs guest JavaScript in V8 with li
 
 [dependencies]
 funrun-proto = { path = "../funrun-proto" }
+history-columns = { path = "../history-columns" }
 # Pinned: prebuilt static library from the rusty_v8 release (see README.md).
 v8 = "=152.2.0"
 serde = { version = "1", features = ["derive"] }

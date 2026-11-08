@@ -2,13 +2,14 @@
 //! alive between executions, spoken to over a Unix socket with
 //! `funrun_proto::ipc` frames (`u32` LE length + JSON).
 //!
-//! Spawn convention (not in `funrun-proto`, see the report): the orchestrator
-//! binds a socket, starts the binary with `FUNRUN_SOCKET=<path>` (plus
-//! `FUNRUN_ACCOUNT`, `FUNRUN_PARALLEL`, `FUNRUN_RSS_BYTES` and the configured
-//! environment, e.g. `FUNRUN_THP2_DIR`), accepts one connection and expects
-//! `Ready { pid }` first. A process that crashes is replaced on the next
-//! execution; one that does not answer is killed; one that goes over its
-//! resident-memory limit is killed.
+//! Spawn convention: `funrun_proto::ipc` (socket in `FUNRUN_SOCKET`, `Ready`
+//! first, with an isolation report checked here). A process that crashes is
+//! replaced on the next execution; one that does not answer is killed; one
+//! that goes over its resident-memory limit is killed.
+//!
+//! Everything a sandbox sends is untrusted (it runs public code): frames are
+//! bounded, ids must be routed to this process, manifests and failures are
+//! validated and truncated, usage numbers are clamped by the caller.
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -17,8 +18,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use funrun_proto::ipc::{
-    CallId, ExecId, FailureKind, FromSandbox, HostOp, OpError, Outcome, RunRequest, ToSandbox,
-    Usage,
+    CallId, ExecId, FromSandbox, HostOp, IsolationReport, Manifest, OpError, Outcome, RunRequest,
+    ToSandbox, Usage, env, frame_header, frame_length,
 };
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -26,10 +27,7 @@ use tokio::net::UnixListener;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::error::{Fault, Kind, fault, fault_msg, log_event};
-
-/// Largest frame accepted either way (migrations carry up to 32 MiB of state).
-pub const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
+use crate::error::{Fault, Kind, fault, fault_msg, kinds, log_event};
 
 #[derive(Clone, Debug)]
 pub struct PoolConfig {
@@ -50,6 +48,25 @@ pub struct PoolConfig {
     pub idle_ms: u64,
     pub start_timeout_ms: u64,
     pub rss_sample_ms: u64,
+    /// Accept sandboxes whose `Ready` report is not
+    /// [`IsolationReport::strict`]. Development and tests only.
+    pub allow_weak_isolation: bool,
+    /// Prepares the command of each account's process (its own uid, a
+    /// memory cgroup…). `None`: same user as the orchestrator.
+    pub accounts: Option<Arc<dyn AccountIsolation>>,
+}
+
+/// What the orchestrator applies to the process of one account before it
+/// starts, and checks in its `Ready` report.
+pub trait AccountIsolation: Send + Sync + std::fmt::Debug {
+    /// Called with the command before spawning (set uid/gid, cgroup…).
+    fn prepare(&self, account: &str, command: &mut tokio::process::Command) -> Result<(), String>;
+    /// Called once the process started (move it into its cgroup…).
+    fn started(&self, _account: &str, _pid: u32) -> Result<(), String> {
+        Ok(())
+    }
+    /// Checks the ids reported by the sandbox.
+    fn check(&self, account: &str, report: &IsolationReport) -> Result<(), String>;
 }
 
 /// What an execution receives from its sandbox.
@@ -67,19 +84,28 @@ pub enum ExecEvent {
     Lost(Fault),
 }
 
-/// A failure reported by the sandbox, in the orchestrator's kinds.
+/// A failure reported by the sandbox, in the orchestrator's kinds. The code
+/// is untrusted: anything but a short `[a-z0-9_]` word becomes
+/// `sandbox_error` (the message is truncated by [`fault_msg`]).
 pub fn failure_fault(failure: &funrun_proto::ipc::Failure) -> Fault {
-    let kind = match failure.kind {
-        FailureKind::User => Kind::Program,
-        FailureKind::Limit => Kind::Limit,
-        FailureKind::Infrastructure => Kind::Infrastructure,
+    let code = if is_code(&failure.code) {
+        failure.code.as_str()
+    } else {
+        "sandbox_error"
     };
-    fault_msg(kind, &failure.code, &failure.message)
+    fault_msg(kinds::from_sandbox(failure.kind), code, &failure.message)
+}
+
+fn is_code(code: &str) -> bool {
+    (1..=64).contains(&code.len())
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 enum LoadState {
-    Loaded,
-    Pending(Vec<oneshot::Sender<Result<(), Fault>>>),
+    Loaded(Manifest),
+    Pending(Vec<oneshot::Sender<Result<Manifest, Fault>>>),
 }
 
 struct Shared {
@@ -128,19 +154,20 @@ impl Sandbox {
     async fn send(&self, message: &ToSandbox) -> Result<(), Fault> {
         let bytes = serde_json::to_vec(message)
             .map_err(|_| fault(Kind::Infrastructure, "invalid_sandbox_message"))?;
-        if bytes.len() > MAX_FRAME_BYTES {
+        let Some(header) = frame_header(bytes.len()) else {
             return Err(fault(Kind::Limit, "sandbox_frame_too_large"));
-        }
+        };
         let mut frame = Vec::with_capacity(bytes.len() + 4);
-        frame.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&header);
         frame.extend_from_slice(&bytes);
         self.writer
             .send(frame)
             .map_err(|_| fault(Kind::Infrastructure, "sandbox_crashed"))
     }
 
-    /// Compiles a bundle once per process; later calls return at once.
-    pub async fn load(&self, code_hash: &str, code: &str) -> Result<(), Fault> {
+    /// Compiles a bundle once per process and returns its manifest; later
+    /// calls return at once.
+    pub async fn load(&self, code_hash: &str, code: &str) -> Result<Manifest, Fault> {
         let (receiver, first) = {
             let mut shared = self.lock();
             if let Some(reason) = &shared.dead {
@@ -148,7 +175,7 @@ impl Sandbox {
             }
             let (tx, rx) = oneshot::channel();
             match shared.loads.get_mut(code_hash) {
-                Some(LoadState::Loaded) => return Ok(()),
+                Some(LoadState::Loaded(manifest)) => return Ok(manifest.clone()),
                 Some(LoadState::Pending(waiters)) => {
                     waiters.push(tx);
                     (rx, false)
@@ -196,6 +223,35 @@ impl Sandbox {
             return Err(error);
         }
         Ok(rx)
+    }
+
+    /// Forgets a bundle in this process (old or refused version).
+    pub async fn unload(&self, code_hash: &str) {
+        let removed = self.lock().loads.remove(code_hash);
+        if let Some(LoadState::Pending(waiters)) = removed {
+            // Not loaded yet: keep waiting for it.
+            self.lock()
+                .loads
+                .insert(code_hash.to_string(), LoadState::Pending(waiters));
+            return;
+        }
+        if removed.is_some() {
+            let _ = self
+                .send(&ToSandbox::Unload {
+                    code_hash: code_hash.to_string(),
+                })
+                .await;
+        }
+    }
+
+    /// Hashes of the bundles loaded in this process.
+    pub fn loaded(&self) -> Vec<String> {
+        self.lock()
+            .loads
+            .iter()
+            .filter(|(_, s)| matches!(s, LoadState::Loaded(_)))
+            .map(|(h, _)| h.clone())
+            .collect()
     }
 
     pub async fn op_result(&self, exec: &str, call: CallId, result: Result<Value, OpError>) {
@@ -280,20 +336,24 @@ impl Sandbox {
 
     fn dispatch(&self, message: FromSandbox) {
         match message {
-            FromSandbox::Ready { .. } => {}
+            // A second `Ready` is a protocol violation.
+            FromSandbox::Ready { .. } => self.kill(fault(Kind::Infrastructure, "sandbox_protocol")),
             FromSandbox::Loaded { code_hash, result } => {
                 let mut shared = self.lock();
                 let waiters = match shared.loads.remove(&code_hash) {
                     Some(LoadState::Pending(waiters)) => waiters,
-                    Some(LoadState::Loaded) => {
-                        shared.loads.insert(code_hash, LoadState::Loaded);
+                    Some(loaded @ LoadState::Loaded(_)) => {
+                        shared.loads.insert(code_hash, loaded);
                         return;
                     }
+                    // Never asked for: ignored.
                     None => return,
                 };
                 let result = result.map_err(|f| failure_fault(&f));
-                if result.is_ok() {
-                    shared.loads.insert(code_hash, LoadState::Loaded);
+                if let Ok(manifest) = &result {
+                    shared
+                        .loads
+                        .insert(code_hash, LoadState::Loaded(manifest.clone()));
                 }
                 drop(shared);
                 for waiter in waiters {
@@ -343,10 +403,9 @@ async fn write_frames(
 async fn read_frame(reader: &mut OwnedReadHalf) -> std::io::Result<FromSandbox> {
     let mut length = [0u8; 4];
     reader.read_exact(&mut length).await?;
-    let length = u32::from_le_bytes(length) as usize;
-    if length > MAX_FRAME_BYTES {
+    let Some(length) = frame_length(length) else {
         return Err(std::io::Error::other("frame too large"));
-    }
+    };
     let mut bytes = vec![0u8; length];
     reader.read_exact(&mut bytes).await?;
     serde_json::from_slice(&bytes).map_err(std::io::Error::other)
@@ -500,14 +559,20 @@ impl Pool {
             .args(&self.config.args)
             .env_clear()
             .envs(self.config.env.iter().cloned())
-            .env("FUNRUN_SOCKET", &path)
-            .env("FUNRUN_ACCOUNT", account)
-            .env("FUNRUN_PARALLEL", self.config.parallel.to_string())
-            .env("FUNRUN_RSS_BYTES", self.config.rss_bytes.to_string())
+            .env(env::SOCKET, &path)
+            .env(env::ACCOUNT, account)
+            .env(env::PARALLEL, self.config.parallel.to_string())
+            .env(env::RSS_BYTES, self.config.rss_bytes.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+        if let Some(accounts) = &self.config.accounts {
+            accounts.prepare(account, &mut command).map_err(|e| {
+                let _ = std::fs::remove_file(&path);
+                start_failed(&e)
+            })?;
+        }
         let mut child = command.spawn().map_err(|e| {
             let _ = std::fs::remove_file(&path);
             start_failed(&e.to_string())
@@ -527,10 +592,38 @@ impl Pool {
             Err(_) => return Err(start_failed("no connection before the start timeout")),
         };
         let (mut reader, writer) = stream.into_split();
-        let pid = match tokio::time::timeout(timeout, read_frame(&mut reader)).await {
-            Ok(Ok(FromSandbox::Ready { pid })) => pid,
+        let (pid, isolation) = match tokio::time::timeout(timeout, read_frame(&mut reader)).await {
+            Ok(Ok(FromSandbox::Ready { pid, isolation })) => (pid, isolation),
             _ => return Err(start_failed("expected Ready")),
         };
+        // The pid is the one we started, whatever the frame says.
+        let pid = child.id().unwrap_or(pid);
+        let checked = match isolation.strict() {
+            Err(missing) if !self.config.allow_weak_isolation => {
+                Err(format!("weak isolation: {missing}"))
+            }
+            _ => match &self.config.accounts {
+                Some(accounts) => accounts
+                    .check(account, &isolation)
+                    .and_then(|()| accounts.started(account, pid)),
+                None => Ok(()),
+            },
+        };
+        if let Err(e) = checked {
+            let _ = child.start_kill();
+            log_event(
+                "sandbox_isolation_refused",
+                &[
+                    ("account", account),
+                    ("message", &e),
+                    (
+                        "report",
+                        &serde_json::to_string(&isolation).unwrap_or_default(),
+                    ),
+                ],
+            );
+            return Err(fault(Kind::Infrastructure, "sandbox_isolation"));
+        }
         self.spawned.fetch_add(1, Ordering::Relaxed);
         let (kill_tx, mut kill_rx) = mpsc::unbounded_channel();
         let (frames_tx, frames_rx) = mpsc::unbounded_channel::<Vec<u8>>();

@@ -260,6 +260,15 @@ impl Store {
     }
 
     /// Keeps the three newest versions, the active one and any a job still references.
+    /// Every stored version (bundle hash) of an account.
+    pub fn version_hashes(&self, account: &str) -> Result<std::collections::HashSet<String>> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT version FROM versions WHERE account=?")?;
+        let rows = st.query_map(params![account], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
     pub fn prune_versions(&self, account: &str, program: &str) -> Result<()> {
         self.conn.execute(
             "DELETE FROM versions WHERE account=?1 AND program=?2

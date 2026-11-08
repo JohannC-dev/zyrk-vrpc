@@ -130,7 +130,7 @@ fn fixture(pages: &Value) -> (MemoryHistory, usize) {
     }
     let mut history = MemoryHistory::default();
     for ((is_wallet, key, _), mut builder) in scopes {
-        builder.batch.source = Some(BatchSource::Sealed);
+        builder.batch.source = BatchSource::Sealed;
         builder.batch.complete = true;
         if is_wallet {
             history.add_wallet(&key, builder.batch);
@@ -258,7 +258,7 @@ fn main() {
     let mut child = command.spawn().unwrap();
     drop(theirs);
     let mut stream = ours;
-    let Some(FromSandbox::Ready { pid }) = read_frame(&mut stream).unwrap() else {
+    let Some(FromSandbox::Ready { pid, .. }) = read_frame(&mut stream).unwrap() else {
         panic!("no Ready")
     };
     let ready_ms = spawned.elapsed().as_secs_f64() * 1e3;
@@ -274,7 +274,7 @@ fn main() {
         },
     )
     .unwrap();
-    let Some(FromSandbox::Loaded { result: Ok(()), .. }) = read_frame(&mut stream).unwrap() else {
+    let Some(FromSandbox::Loaded { result: Ok(_), .. }) = read_frame(&mut stream).unwrap() else {
         panic!("load failed")
     };
     let load_ms = started.elapsed().as_secs_f64() * 1e3;

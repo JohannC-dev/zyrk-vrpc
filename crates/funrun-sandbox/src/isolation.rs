@@ -45,13 +45,22 @@ pub struct Isolation {
     pub keep_fds: Vec<i32>,
 }
 
-/// What was actually applied, logged at start.
-#[derive(Clone, Debug, Default, serde::Serialize)]
-pub struct Report {
-    pub netns: bool,
-    pub netns_error: Option<String>,
-    pub landlock: String,
-    pub seccomp: bool,
+/// What was actually applied, sent in `Ready` and logged at start.
+pub use funrun_proto::ipc::IsolationReport as Report;
+
+/// A report for a sandbox without OS isolation (tests, `--no-isolation`).
+pub fn unisolated() -> Report {
+    let mut report = Report::default();
+    fill_ids(&mut report);
+    report
+}
+
+fn fill_ids(report: &mut Report) {
+    // SAFETY: plain getters.
+    unsafe {
+        report.uid = libc::getuid().max(libc::geteuid());
+        report.gid = libc::getgid().max(libc::getegid());
+    }
 }
 
 fn check(rc: libc::c_int, what: &str) -> io::Result<()> {
@@ -125,6 +134,7 @@ pub fn after_threads(report: &mut Report) -> io::Result<()> {
         seccompiler::apply_filter_all_threads(&program).map_err(io::Error::other)?;
     }
     report.seccomp = true;
+    fill_ids(report);
     Ok(())
 }
 

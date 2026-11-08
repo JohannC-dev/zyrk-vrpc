@@ -22,6 +22,10 @@ pub const READ_LIMIT: &str = "read_limit";
 pub const OP_LIMIT: &str = "op_limit";
 /// The orchestrator cancelled the execution.
 pub const CANCELLED: &str = "cancelled";
+/// A bundle without `__zyrkSdk === "0.2"` (a v1 bundle): rebuild with SDK 0.2.
+pub const SDK_VERSION_UNSUPPORTED: &str = "sdk_version_unsupported";
+/// A `volumeSearch`/`tokenTotals` request needed too much work. Catchable.
+pub const QUERY_WORK_LIMIT: &str = "query_work_limit";
 
 /// Uncaught exception thrown by guest code.
 pub const PROGRAM_ERROR: &str = "program_error";
@@ -60,12 +64,14 @@ pub const HISTORY_UNAVAILABLE: &str = "history_unavailable";
 pub fn kind_of_sdk_code(code: &str) -> FailureKind {
     match code {
         READ_LIMIT | OP_LIMIT | MEMORY_LIMIT | CPU_LIMIT | WALL_LIMIT | OUTPUT_LIMIT
-        | INPUT_LIMIT | STACK_LIMIT => FailureKind::Limit,
+        | INPUT_LIMIT | STACK_LIMIT | QUERY_WORK_LIMIT => FailureKind::Limit,
+        CANCELLED => FailureKind::Cancelled,
         HISTORY_PREPARING | STORAGE_BUSY | HISTORY_UNAVAILABLE | SANDBOX_ERROR => {
             FailureKind::Infrastructure
         }
         // invalid_window, partial_coverage, invalid_argument, unknown_function,
-        // and codes of `OpError` chosen by the orchestrator.
+        // the parameter errors of volumeSearch. Errors of ops carry their own
+        // kind (`OpError::kind`).
         _ => FailureKind::User,
     }
 }
@@ -95,6 +101,10 @@ pub fn limit(code: &str, message: impl Into<String>) -> Failure {
 
 pub fn user(code: &str, message: impl Into<String>) -> Failure {
     failure(FailureKind::User, code, message)
+}
+
+pub fn cancelled(message: impl Into<String>) -> Failure {
+    failure(FailureKind::Cancelled, CANCELLED, message)
 }
 
 pub fn infrastructure(code: &str, message: impl Into<String>) -> Failure {

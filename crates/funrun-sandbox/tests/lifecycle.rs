@@ -140,7 +140,7 @@ fn cancel_stops_waiting_busy_and_queued_executions() {
     let ran = fake.finish_with(&exec, |_| None);
     assert_eq!(
         (ran.failure().kind, ran.failure().code.as_str()),
-        (FailureKind::Limit, "cancelled")
+        (FailureKind::Cancelled, "cancelled")
     );
 
     // Busy in JavaScript, with another run queued behind it.
@@ -250,6 +250,58 @@ fn bundles_are_validated_at_load() {
 }
 
 #[test]
+fn load_answers_the_manifest() {
+    let mut fake = Fake::in_process(MemoryHistory::default(), 1);
+    let code = "var __app = { default: { __zyrkSdk: \"0.2\", stateVersion: 3, migration: \"up\",
+        subscriptions: { s: { function: \"f\", trigger: { kind: \"interval\", everyMs: 1000 } } },
+        functions: { f: async () => 1, up: async (ctx, a) => a.state } } };";
+    let manifest = fake.load("m", code).unwrap();
+    assert_eq!(manifest.sdk, "0.2");
+    assert_eq!(manifest.functions, ["f", "up"]);
+    assert_eq!(manifest.state_version, 3);
+    assert_eq!(manifest.migration.as_deref(), Some("up"));
+    assert_eq!(
+        manifest.subscriptions["s"],
+        json!({ "function": "f", "trigger": { "kind": "interval", "everyMs": 1000 } })
+    );
+    // From the cache, the same manifest.
+    assert_eq!(fake.load("m", code).unwrap(), manifest);
+}
+
+#[test]
+fn bundles_without_the_sdk_02_mark_are_refused() {
+    let mut fake = Fake::in_process(MemoryHistory::default(), 1);
+    for (i, code) in [
+        // A v1 bundle: defineProgram of 0.1 did not mark anything.
+        "var __app = { default: { functions: { f: async () => 1 } } };",
+        "var __app = { default: { __zyrkSdk: \"0.1\", functions: { f: async () => 1 } } };",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let failure = fake.load(&format!("v1-{i}"), code).unwrap_err();
+        assert_eq!(
+            (failure.kind, failure.code.as_str()),
+            (FailureKind::User, "sdk_version_unsupported"),
+            "{code}"
+        );
+    }
+}
+
+#[test]
+fn an_unloaded_bundle_is_forgotten() {
+    let mut fake = Fake::in_process(MemoryHistory::default(), 1);
+    fake.load("p", &program("f: async () => 7")).unwrap();
+    assert_eq!(fake.run("p", "f", json!({})).ok(), &json!(7));
+    fake.send(&ToSandbox::Unload {
+        code_hash: "p".into(),
+    });
+    let r = fake.request("p", "f", json!({}), ExecLimits::default());
+    let exec = fake.start(r);
+    assert_eq!(fake.finish(&exec).failure().code, "unknown_bundle");
+}
+
+#[test]
 fn a_run_sent_right_after_load_waits_for_it() {
     let mut fake = Fake::in_process(MemoryHistory::default(), 1);
     fake.send(&ToSandbox::Load {
@@ -260,7 +312,7 @@ fn a_run_sent_right_after_load_waits_for_it() {
     let exec = fake.start(r);
     assert!(matches!(
         fake.recv(),
-        Some(FromSandbox::Loaded { result: Ok(()), .. })
+        Some(FromSandbox::Loaded { result: Ok(_), .. })
     ));
     assert_eq!(fake.finish(&exec).ok(), &json!(7));
     // Loading the same hash again is answered from the cache.

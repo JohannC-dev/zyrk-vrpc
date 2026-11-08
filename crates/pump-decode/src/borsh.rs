@@ -51,7 +51,11 @@ impl<'a> Reader<'a> {
             Type::U64 => uint(u64::from_le_bytes(self.arr()?)),
             Type::I64 => {
                 let v = i64::from_le_bytes(self.arr()?);
-                if v.unsigned_abs() > MAX_SAFE_JSON_INT { json!(v.to_string()) } else { json!(v) }
+                if v.unsigned_abs() > MAX_SAFE_JSON_INT {
+                    json!(v.to_string())
+                } else {
+                    json!(v)
+                }
             }
             Type::U128 => json!(u128::from_le_bytes(self.arr()?).to_string()),
             Type::I128 => json!(i128::from_le_bytes(self.arr()?).to_string()),
@@ -70,7 +74,11 @@ impl<'a> Reader<'a> {
                 if n > self.buf.len() {
                     return None;
                 }
-                Value::Array((0..n).map(|_| self.read(inner, types)).collect::<Option<_>>()?)
+                Value::Array(
+                    (0..n)
+                        .map(|_| self.read(inner, types))
+                        .collect::<Option<_>>()?,
+                )
             }
             Type::Option(inner) => match self.arr::<1>()?[0] {
                 0 => Value::Null,
@@ -81,12 +89,18 @@ impl<'a> Reader<'a> {
                 if matches!(**inner, Type::U8) {
                     json!(hex(self.take(*n)?))
                 } else {
-                    Value::Array((0..*n).map(|_| self.read(inner, types)).collect::<Option<_>>()?)
+                    Value::Array(
+                        (0..*n)
+                            .map(|_| self.read(inner, types))
+                            .collect::<Option<_>>()?,
+                    )
                 }
             }
             Type::Defined(name) => match types.get(name)? {
                 // Struct à un seul champ positionnel (ex. OptionBool(bool)) : on rend la valeur directement.
-                TypeDef::Struct(fields) if fields.len() == 1 && fields[0].0 == "0" => self.read(&fields[0].1, types)?,
+                TypeDef::Struct(fields) if fields.len() == 1 && fields[0].0 == "0" => {
+                    self.read(&fields[0].1, types)?
+                }
                 TypeDef::Struct(fields) => self.fields(fields, types)?,
                 TypeDef::Enum(variants) => {
                     let idx = self.arr::<1>()?[0] as usize;
@@ -101,7 +115,11 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn fields(&mut self, fields: &[(String, Type)], types: &HashMap<String, TypeDef>) -> Option<Value> {
+    fn fields(
+        &mut self,
+        fields: &[(String, Type)],
+        types: &HashMap<String, TypeDef>,
+    ) -> Option<Value> {
         let mut m = Map::new();
         for (name, ty) in fields {
             m.insert(name.clone(), self.read(ty, types)?);
@@ -111,7 +129,11 @@ impl<'a> Reader<'a> {
 }
 
 fn uint(v: u64) -> Value {
-    if v > MAX_SAFE_JSON_INT { json!(v.to_string()) } else { json!(v) }
+    if v > MAX_SAFE_JSON_INT {
+        json!(v.to_string())
+    } else {
+        json!(v)
+    }
 }
 
 fn hex(b: &[u8]) -> String {

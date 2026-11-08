@@ -90,7 +90,7 @@ fn a_store_changed_between_hours_is_read_as_it_is_now() -> Result<()> {
     assert!(
         before
             .iter()
-            .all(|b| b.signatures.as_ref().unwrap().iter().all(|s| !s.is_empty()))
+            .all(|b| b.signatures.as_ref().unwrap().iter().all(Option::is_some))
     );
     // `history2 drop-sigs`: the hour row first, then the sidecar.
     let w = writer(dir)?;
@@ -126,10 +126,11 @@ fn a_store_changed_between_hours_is_read_as_it_is_now() -> Result<()> {
             .as_ref()
             .unwrap()
             .iter()
-            .all(String::is_empty)
+            .all(Option::is_none)
     );
     assert_eq!(after[1].len, before[1].len);
-    // The postings still name the removed hour: it is skipped, not an error.
+    // The postings still name the removed hour: not an error, but a gap of
+    // the window, shown as an empty incomplete batch.
     let r = request(
         &Scope::Token(address("mint", 0)),
         SideFilter::Any,
@@ -138,7 +139,12 @@ fn a_store_changed_between_hours_is_read_as_it_is_now() -> Result<()> {
         true,
         false,
     );
-    assert_eq!(batches(&reader, r).unwrap().len(), 0);
+    let gap = batches(&reader, r).unwrap();
+    assert_eq!(gap.len(), 1);
+    assert_eq!(
+        (gap[0].hour, gap[0].len, gap[0].complete),
+        (H0 + 2, 0, false)
+    );
     Ok(())
 }
 
@@ -214,12 +220,12 @@ fn the_reader_indexes_open_hours_by_itself() -> Result<()> {
         }
     };
     assert_eq!(b.hour, open);
-    assert_eq!(b.source, Some(funrun_proto::columns::BatchSource::Live));
+    assert_eq!(b.source, funrun_proto::columns::BatchSource::Live);
     assert_eq!(b.len, 10);
     assert!(b.complete);
     assert_eq!(
-        b.signatures.as_ref().unwrap()[0],
-        rows[0]["signature"].as_str().unwrap()
+        b.signatures.as_ref().unwrap()[0].as_deref(),
+        rows[0]["signature"].as_str()
     );
     Ok(())
 }

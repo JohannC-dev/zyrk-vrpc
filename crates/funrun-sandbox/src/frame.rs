@@ -5,25 +5,22 @@ use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 
-use funrun_proto::ipc::FromSandbox;
+use funrun_proto::ipc::{FromSandbox, frame_header, frame_length};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// Largest frame accepted in either direction. A bundle is at most 1 MiB
-/// (`AccountLimits::bundle_bytes`) and a state value 1 MiB; JSON escaping can
-/// double that.
-pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub use funrun_proto::ipc::MAX_FRAME_BYTES;
 
 pub fn write_frame<T: Serialize>(out: &mut impl Write, message: &T) -> io::Result<()> {
     let body = serde_json::to_vec(message).map_err(io::Error::other)?;
-    if body.len() > MAX_FRAME_BYTES {
+    let Some(header) = frame_header(body.len()) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "frame too large",
         ));
-    }
+    };
     let mut frame = Vec::with_capacity(4 + body.len());
-    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&header);
     frame.extend_from_slice(&body);
     out.write_all(&frame)?;
     out.flush()
@@ -37,13 +34,12 @@ pub fn read_frame<T: DeserializeOwned>(input: &mut impl Read) -> io::Result<Opti
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
         Err(error) => return Err(error),
     }
-    let length = u32::from_le_bytes(length) as usize;
-    if length > MAX_FRAME_BYTES {
+    let Some(length) = frame_length(length) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "frame too large",
         ));
-    }
+    };
     let mut body = vec![0u8; length];
     input.read_exact(&mut body)?;
     serde_json::from_slice(&body)

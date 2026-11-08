@@ -18,7 +18,7 @@
 //! sandbox keeps its own (see [`Live`]).
 use anyhow::Result;
 use funrun_proto::columns::{
-    BatchSource, HistoryReader, ReadError, ReadRequest, ReadResult, Scope, SideFilter,
+    BatchSource, HistoryReader, HourBatch, ReadError, ReadRequest, ReadResult, Scope, SideFilter,
 };
 use serde_json::Value;
 use std::{
@@ -201,22 +201,33 @@ impl ColumnsReader {
             return Ok(None);
         }
         let mut ext = HashMap::new();
-        for (&hour, &source) in sources.range(first..=last) {
+        // Hours that intersect the window: one without operations but with a
+        // coverage gap is still returned, empty and incomplete.
+        let window = t.since.div_euclid(HOUR)..=(t.until - 1).div_euclid(HOUR);
+        for hour in first..=last {
+            let source = sources.get(&hour).copied();
             let scan = match source {
-                BatchSource::Sealed => {
-                    match sealed::hour(c, &self.dir, t, hour, plan.id, plan.table, &mut ext)
+                Some(BatchSource::Sealed) => {
+                    sealed::hour(c, &self.dir, t, hour, plan.id, plan.table, &mut ext)
                         .map_err(read_error)?
-                    {
-                        Some(scan) => scan,
-                        // Removed since the plan: nothing stored there any more.
-                        None => continue,
-                    }
                 }
-                BatchSource::Live => self.live_hour(t, hour).map_err(read_error)?,
+                Some(BatchSource::Live) => Some(self.live_hour(t, hour).map_err(read_error)?),
+                // Removed since the plan, or nothing stored for the scope.
+                None => None,
             };
-            if scan.is_empty() {
+            let Some(scan) = scan.filter(|s| !s.is_empty()) else {
+                if window.contains(&hour) && !hour_complete(&plan.coverage, hour, t.since, t.until)
+                {
+                    let source = source.unwrap_or(if c.store.hours.contains_key(&hour) {
+                        BatchSource::Sealed
+                    } else {
+                        BatchSource::Live
+                    });
+                    return Ok(Some(HourBatch::empty(hour, source, t.with_signatures)));
+                }
                 continue;
-            }
+            };
+            let source = source.unwrap_or_default();
             let skipped = scan.skipped();
             if skipped > 0 && !r.allow_partial {
                 return Err(error(

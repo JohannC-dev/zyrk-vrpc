@@ -82,3 +82,27 @@ impl Default for AccountLimits {
         }
     }
 }
+
+impl AccountLimits {
+    /// Executions of one account blocked in `ctx.jobs.wait` at once: one
+    /// worker always stays free to run the jobs they wait for (a grid of
+    /// waiters could otherwise hold every slot and never finish).
+    pub fn max_job_waits(&self) -> u32 {
+        self.parallel_executions.saturating_sub(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_slot_stays_free_for_waited_jobs() {
+        assert_eq!(AccountLimits::default().max_job_waits(), 7);
+        let one = AccountLimits {
+            parallel_executions: 1,
+            ..AccountLimits::default()
+        };
+        assert_eq!(one.max_job_waits(), 0);
+    }
+}

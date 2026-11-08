@@ -99,7 +99,13 @@ async fn a_grid_starts_jobs_and_waits_for_their_results() {
     let result = done.result.unwrap();
     assert_eq!(result["sum"], json!(60));
     assert_eq!(result["statuses"][0]["status"], "succeeded");
-    assert_eq!(result["statuses"][1]["workflow"], root.id);
+    // `JobRecord`: id, status, result | error, nothing else.
+    let record = result["statuses"][1].as_object().unwrap();
+    assert_eq!(
+        record.keys().collect::<Vec<_>>(),
+        ["id", "result", "status"]
+    );
+    assert_eq!(record["result"], json!(30));
     h.close().await;
 }
 

@@ -27,6 +27,7 @@ struct Entry {
     price_sol: f64,
     price_usd: f64,
     quote_price_usd: f64,
+    price: f64,
     usd_micro: Option<i64>,
     signature: Option<String>,
 }
@@ -173,6 +174,7 @@ impl Scan {
             price_sol: ctx.price_sol,
             price_usd: ctx.price_usd,
             quote_price_usd: ctx.quote_price_usd,
+            price: ctx.price,
             usd_micro: op.usd_micro,
             signature,
         };
@@ -199,7 +201,7 @@ impl Scan {
         let n = entries.len();
         let mut b = HourBatch {
             hour,
-            source: Some(source),
+            source,
             complete,
             skipped: u32::try_from(skipped).unwrap_or(u32::MAX),
             len: n,
@@ -227,6 +229,7 @@ impl Scan {
             quote_decimals,
             token_amount,
             quote_amount,
+            price,
             price_sol,
             price_usd,
             quote_price_usd,
@@ -256,6 +259,7 @@ impl Scan {
                 e.quote_raw.into(),
                 e.quote_decimals.into(),
             ));
+            b.price.push(e.price);
             b.price_sol.push(e.price_sol);
             b.price_usd.push(e.price_usd);
             b.quote_price_usd.push(e.quote_price_usd);
@@ -264,10 +268,13 @@ impl Scan {
                     .map_or(f64::NAN, |u| row::decimal_f64(u.into(), 6)),
             );
             if let Some(s) = &mut signatures {
-                s.push(e.signature.unwrap_or_default());
+                s.push(e.signature);
             }
         }
         b.signatures = signatures;
+        // The dictionary grew one address at a time.
+        b.addresses.shrink_to_fit();
+        debug_assert!(b.consistent());
         b
     }
 }
@@ -276,11 +283,11 @@ impl Scan {
 pub fn batch_bytes(b: &HourBatch) -> usize {
     let n = b.len;
     // line u32, op u16, slot/time/received f64, side/protocol u8, mint/pool/trader/quote u32,
-    // token/quote raw u64, two decimals u8, six f64 amounts and prices.
-    let fixed = n * (4 + 2 + 3 * 8 + 2 + 4 * 4 + 2 * 8 + 2 + 6 * 8);
+    // token/quote raw u64, two decimals u8, seven f64 amounts and prices.
+    let fixed = n * (4 + 2 + 3 * 8 + 2 + 4 * 4 + 2 * 8 + 2 + 7 * 8);
     let text: usize = b.addresses.iter().map(String::len).sum::<usize>()
         + b.signatures
             .as_ref()
-            .map_or(0, |s| s.iter().map(String::len).sum());
+            .map_or(0, |s| s.iter().flatten().map(String::len).sum());
     fixed + text
 }

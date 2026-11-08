@@ -7,7 +7,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use funrun_proto::ipc::{
-    ExecutionMeta, Failure, FromSandbox, HostOp, OpError, Outcome, RunRequest, ToSandbox, Usage,
+    ExecutionMeta, Failure, FailureKind, FromSandbox, HostOp, IsolationReport, Manifest, OpError,
+    Outcome, RunRequest, ToSandbox, Usage,
 };
 use funrun_proto::limits::ExecLimits;
 use funrun_sandbox::frame::{read_frame, write_frame};
@@ -17,13 +18,14 @@ use serde_json::Value;
 /// A bundle shaped like the SDK build output (IIFE, `globalName: "__app"`).
 pub fn program(functions: &str) -> String {
     format!(
-        "var __app = (() => {{ const functions = {{ {functions} }}; return {{ default: {{ functions }} }}; }})();"
+        "var __app = (() => {{ const functions = {{ {functions} }}; return {{ default: {{ __zyrkSdk: \"0.2\", functions }} }}; }})();"
     )
 }
 
 pub struct Fake {
     pub stream: UnixStream,
     pub pid: u32,
+    pub isolation: IsolationReport,
     thread: Option<JoinHandle<std::io::Result<()>>>,
     child: Option<Child>,
     next: u64,
@@ -55,7 +57,13 @@ pub fn default_answer(op: &HostOp) -> Result<Value, OpError> {
     match op {
         HostOp::JobStart { .. } => Ok(Value::String("job-1".into())),
         HostOp::Continue { .. } => Ok(Value::String("job-next".into())),
+        HostOp::StateGet { key } if key == "quota" => Err(OpError {
+            kind: FailureKind::Limit,
+            code: "state_too_large".into(),
+            message: "over quota".into(),
+        }),
         HostOp::StateGet { key } if key == "missing" => Err(OpError {
+            kind: FailureKind::User,
             code: "state_missing".into(),
             message: "no such key".into(),
         }),
@@ -107,12 +115,16 @@ impl Fake {
         let mut fake = Self {
             stream,
             pid: 0,
+            isolation: IsolationReport::default(),
             thread,
             child,
             next: 0,
         };
         match fake.recv() {
-            Some(FromSandbox::Ready { pid }) => fake.pid = pid,
+            Some(FromSandbox::Ready { pid, isolation }) => {
+                fake.pid = pid;
+                fake.isolation = isolation;
+            }
             other => panic!("expected Ready, got {other:?}"),
         }
         fake
@@ -126,7 +138,7 @@ impl Fake {
         read_frame(&mut self.stream).unwrap()
     }
 
-    pub fn load(&mut self, hash: &str, code: &str) -> Result<(), Failure> {
+    pub fn load(&mut self, hash: &str, code: &str) -> Result<Manifest, Failure> {
         self.send(&ToSandbox::Load {
             code_hash: hash.into(),
             code: code.into(),

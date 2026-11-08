@@ -57,12 +57,18 @@ impl Idl {
         let mut instructions = HashMap::new();
         for ix in v["instructions"].as_array().ok_or("instructions")? {
             let name = ix["name"].as_str().ok_or("ix name")?.to_owned();
-            let disc = discriminator(&ix["discriminator"]).ok_or_else(|| format!("{name}: discriminator"))?;
+            let disc = discriminator(&ix["discriminator"])
+                .ok_or_else(|| format!("{name}: discriminator"))?;
             let args = ix["args"]
                 .as_array()
                 .unwrap_or(&vec![])
                 .iter()
-                .map(|a| Ok((a["name"].as_str().ok_or("arg name")?.to_owned(), parse_type(&a["type"])?)))
+                .map(|a| {
+                    Ok((
+                        a["name"].as_str().ok_or("arg name")?.to_owned(),
+                        parse_type(&a["type"])?,
+                    ))
+                })
                 .collect::<Result<_, String>>()?;
             let accounts = ix["accounts"]
                 .as_array()
@@ -70,13 +76,21 @@ impl Idl {
                 .iter()
                 .filter_map(|a| a["name"].as_str().map(str::to_owned))
                 .collect();
-            instructions.insert(disc, InstructionDef { name, args, accounts });
+            instructions.insert(
+                disc,
+                InstructionDef {
+                    name,
+                    args,
+                    accounts,
+                },
+            );
         }
 
         let mut events = HashMap::new();
         for ev in v["events"].as_array().unwrap_or(&vec![]) {
             let name = ev["name"].as_str().ok_or("event name")?.to_owned();
-            let disc = discriminator(&ev["discriminator"]).ok_or_else(|| format!("{name}: discriminator"))?;
+            let disc = discriminator(&ev["discriminator"])
+                .ok_or_else(|| format!("{name}: discriminator"))?;
             events.insert(disc, name);
         }
 
@@ -91,7 +105,12 @@ impl Idl {
                         .as_array()
                         .ok_or("variants")?
                         .iter()
-                        .map(|var| Ok((var["name"].as_str().ok_or("variant")?.to_owned(), parse_fields(&var["fields"])?)))
+                        .map(|var| {
+                            Ok((
+                                var["name"].as_str().ok_or("variant")?.to_owned(),
+                                parse_fields(&var["fields"])?,
+                            ))
+                        })
                         .collect::<Result<_, String>>()?,
                 ),
                 k => return Err(format!("{name}: kind {k:?} non géré")),
@@ -99,18 +118,29 @@ impl Idl {
             types.insert(name, td);
         }
 
-        Ok(Self { address, instructions, events, types })
+        Ok(Self {
+            address,
+            instructions,
+            events,
+            types,
+        })
     }
 }
 
 fn discriminator(v: &Value) -> Option<[u8; 8]> {
-    let bytes: Vec<u8> = v.as_array()?.iter().map(|b| b.as_u64().map(|b| b as u8)).collect::<Option<_>>()?;
+    let bytes: Vec<u8> = v
+        .as_array()?
+        .iter()
+        .map(|b| b.as_u64().map(|b| b as u8))
+        .collect::<Option<_>>()?;
     bytes.try_into().ok()
 }
 
 /// Champs nommés `[{name, type}]` ou positionnels `[type, …]` ; absents = aucun champ.
 fn parse_fields(v: &Value) -> Result<Vec<(String, Type)>, String> {
-    let Some(arr) = v.as_array() else { return Ok(vec![]) };
+    let Some(arr) = v.as_array() else {
+        return Ok(vec![]);
+    };
     arr.iter()
         .enumerate()
         .map(|(i, f)| match f.get("name").and_then(Value::as_str) {
@@ -151,7 +181,11 @@ fn parse_type(v: &Value) -> Result<Type, String> {
         return Ok(Type::Array(Box::new(parse_type(&arr[0])?), n));
     }
     if let Some(d) = v.get("defined") {
-        let name = d.get("name").and_then(Value::as_str).or_else(|| d.as_str()).ok_or("defined")?;
+        let name = d
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| d.as_str())
+            .ok_or("defined")?;
         return Ok(Type::Defined(name.to_owned()));
     }
     Err(format!("type {v} non géré"))

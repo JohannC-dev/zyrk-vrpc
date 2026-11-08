@@ -42,6 +42,8 @@ pub fn pool_config(dir: &std::path::Path) -> PoolConfig {
         idle_ms: 60_000,
         start_timeout_ms: 5_000,
         rss_sample_ms: 50,
+        allow_weak_isolation: false,
+        accounts: None,
     }
 }
 

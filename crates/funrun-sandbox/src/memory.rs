@@ -67,6 +67,7 @@ fn map_floats(history: &mut MemoryHistory, f: impl Fn(f64) -> f64) {
             &mut batch.received_ms,
             &mut batch.token_amount,
             &mut batch.quote_amount,
+            &mut batch.price,
             &mut batch.price_sol,
             &mut batch.price_usd,
             &mut batch.quote_price_usd,
@@ -203,6 +204,8 @@ fn filter(batch: &HourBatch, request: &ReadRequest) -> HourBatch {
         out.quote_decimals.push(batch.quote_decimals[i]);
         out.token_amount.push(batch.token_amount[i]);
         out.quote_amount.push(batch.quote_amount[i]);
+        out.price
+            .push(batch.price.get(i).copied().unwrap_or(f64::NAN));
         out.price_sol.push(batch.price_sol[i]);
         out.price_usd.push(batch.price_usd[i]);
         out.quote_price_usd.push(batch.quote_price_usd[i]);
@@ -215,6 +218,7 @@ fn filter(batch: &HourBatch, request: &ReadRequest) -> HourBatch {
             .as_ref()
             .map(|all| keep.iter().map(|&i| all[i].clone()).collect());
     }
+    out.shrink();
     out
 }
 
@@ -225,7 +229,7 @@ pub fn sample_batch(hour: i64, rows: usize, trader: &str, mint: &str) -> HourBat
     let sol = "So11111111111111111111111111111111111111112";
     HourBatch {
         hour,
-        source: Some(funrun_proto::columns::BatchSource::Sealed),
+        source: funrun_proto::columns::BatchSource::Sealed,
         complete: true,
         skipped: 0,
         len: rows,
@@ -247,11 +251,16 @@ pub fn sample_batch(hour: i64, rows: usize, trader: &str, mint: &str) -> HourBat
         quote_decimals: vec![9; rows],
         token_amount: (1..=rows).map(|i| i as f64).collect(),
         quote_amount: (1..=rows).map(|i| i as f64).collect(),
+        price: vec![1.0; rows],
         price_sol: vec![1.0; rows],
         price_usd: vec![f64::NAN; rows],
         quote_price_usd: vec![f64::NAN; rows],
         usd_value: vec![f64::NAN; rows],
-        signatures: Some((0..rows).map(|i| format!("sig{hour}-{i}")).collect()),
+        signatures: Some(
+            (0..rows)
+                .map(|i| (i % 7 != 6).then(|| format!("sig{hour}-{i}")))
+                .collect(),
+        ),
     }
 }
 

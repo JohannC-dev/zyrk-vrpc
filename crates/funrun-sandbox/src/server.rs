@@ -8,7 +8,9 @@ use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
 use funrun_proto::columns::HistoryReader;
-use funrun_proto::ipc::{ExecId, Failure, FromSandbox, Outcome, RunRequest, ToSandbox, Usage};
+use funrun_proto::ipc::{
+    ExecId, Failure, FromSandbox, IsolationReport, Manifest, Outcome, RunRequest, ToSandbox, Usage,
+};
 use funrun_proto::limits::ExecLimits;
 
 use crate::codes;
@@ -113,10 +115,12 @@ impl Workers {
         })
     }
 
-    /// Serves the socket until `Shutdown` or end of stream.
-    pub fn serve(self, config: &SandboxConfig) -> io::Result<()> {
+    /// Serves the socket until `Shutdown` or end of stream. `Ready` (first
+    /// frame) reports `isolation`.
+    pub fn serve(self, config: &SandboxConfig, isolation: IsolationReport) -> io::Result<()> {
         self.shared.out.send(&FromSandbox::Ready {
             pid: std::process::id(),
+            isolation,
         });
         let mut dispatcher = Dispatcher {
             idle: (0..self.loader).rev().collect(),
@@ -146,7 +150,7 @@ impl Workers {
 
 enum BundleState {
     Loading(Arc<Bundle>),
-    Ready(Arc<Bundle>),
+    Ready(Arc<Bundle>, Manifest),
     Failed(Failure),
 }
 
@@ -182,16 +186,16 @@ impl Dispatcher<'_> {
     fn handle(&mut self, event: Event) -> bool {
         match event {
             Event::Frame(ToSandbox::Load { code_hash, code }) => {
-                if let Some(BundleState::Ready(_) | BundleState::Loading(_)) =
-                    self.bundles.get(&code_hash)
-                {
-                    if let Some(BundleState::Ready(_)) = self.bundles.get(&code_hash) {
+                match self.bundles.get(&code_hash) {
+                    Some(BundleState::Ready(_, manifest)) => {
                         self.workers.shared.out.send(&FromSandbox::Loaded {
-                            code_hash,
-                            result: Ok(()),
+                            code_hash: code_hash.clone(),
+                            result: Ok(manifest.clone()),
                         });
+                        return false;
                     }
-                    return false;
+                    Some(BundleState::Loading(_)) => return false,
+                    Some(BundleState::Failed(_)) | None => {}
                 }
                 let bundle = Arc::new(Bundle {
                     hash: code_hash.clone(),
@@ -202,6 +206,13 @@ impl Dispatcher<'_> {
                     .insert(code_hash, BundleState::Loading(bundle.clone()));
                 let _ = self.workers.senders[self.workers.loader]
                     .send(WorkerMsg::Load(bundle, self.config.load_limits.clone()));
+            }
+            Event::Frame(ToSandbox::Unload { code_hash }) => {
+                // Running executions keep their `Arc<Bundle>`; workers drop
+                // their compiled copy when it falls out of their cache.
+                if !matches!(self.bundles.get(&code_hash), Some(BundleState::Loading(_))) {
+                    self.bundles.remove(&code_hash);
+                }
             }
             Event::Frame(ToSandbox::Run(request)) => {
                 if self.stopping {
@@ -241,10 +252,7 @@ impl Dispatcher<'_> {
                     self.queue.retain(|r| r.execution.id != exec);
                     self.waiting_load.retain(|r| r.execution.id != exec);
                     if self.queue.len() + self.waiting_load.len() < before {
-                        self.send_done(
-                            exec,
-                            codes::limit(codes::CANCELLED, "The execution was cancelled"),
-                        );
+                        self.send_done(exec, codes::cancelled("The execution was cancelled"));
                     }
                 }
             }
@@ -271,10 +279,12 @@ impl Dispatcher<'_> {
             }
             Event::Worker(WorkerEvent::Loaded { hash, result }) => {
                 let state = match (&result, self.bundles.remove(&hash)) {
-                    (Ok(()), Some(BundleState::Loading(bundle))) => BundleState::Ready(bundle),
+                    (Ok(manifest), Some(BundleState::Loading(bundle))) => {
+                        BundleState::Ready(bundle, manifest.clone())
+                    }
                     (Err(f), _) => BundleState::Failed(f.clone()),
-                    (Ok(()), Some(other)) => other,
-                    (Ok(()), None) => return false,
+                    (Ok(_), Some(other)) => other,
+                    (Ok(_), None) => return false,
                 };
                 self.bundles.insert(hash.clone(), state);
                 self.workers.shared.out.send(&FromSandbox::Loaded {
@@ -295,7 +305,7 @@ impl Dispatcher<'_> {
 
     fn admit(&mut self, request: RunRequest) {
         match self.bundles.get(&request.code_hash) {
-            Some(BundleState::Ready(_)) => {
+            Some(BundleState::Ready(..)) => {
                 self.queue.push_back(request);
                 self.pump();
             }
@@ -323,7 +333,7 @@ impl Dispatcher<'_> {
                 return;
             };
             let request = self.queue.pop_front().unwrap();
-            let Some(BundleState::Ready(bundle)) = self.bundles.get(&request.code_hash) else {
+            let Some(BundleState::Ready(bundle, _)) = self.bundles.get(&request.code_hash) else {
                 self.idle.push(worker);
                 self.send_done(
                     request.execution.id,
@@ -347,5 +357,5 @@ pub fn serve(
     config: SandboxConfig,
 ) -> io::Result<()> {
     let workers = Workers::start(&stream, reader, &config)?;
-    workers.serve(&config)
+    workers.serve(&config, crate::isolation::unisolated())
 }

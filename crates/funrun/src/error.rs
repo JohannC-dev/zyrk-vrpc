@@ -3,24 +3,74 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// Why an execution or a request failed, as callers see it. The kind decides
-/// the HTTP status and whether an attempt is retried.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    Program,
-    Limit,
-    Infrastructure,
-    Permission,
-}
+/// Why an execution or a request failed, as callers see it
+/// (`program`, `limit`, `infrastructure`, `permission`). The kind decides the
+/// HTTP status and whether an attempt is retried.
+pub use funrun_proto::ipc::ErrorKind as Kind;
+use funrun_proto::ipc::FailureKind;
 
-impl Kind {
-    pub fn status(self) -> u16 {
-        match self {
+/// **The** correspondence between the kinds of the sandbox, of the HTTP API
+/// and of the SDK (`JobFailure.kind`, `ZyrkError.kind`). Nothing else maps
+/// one to another.
+///
+/// | sandbox `FailureKind` | public `Kind` | HTTP | retried |
+/// | --- | --- | --- | --- |
+/// | `User` | `program` | 400 | no |
+/// | `Limit` | `limit` | 429 | no |
+/// | `Infrastructure` | `infrastructure` | 503 | yes |
+/// | `Cancelled` | `permission` | 403 | no |
+pub mod kinds {
+    use super::{FailureKind, Kind};
+
+    pub fn from_sandbox(kind: FailureKind) -> Kind {
+        match kind {
+            FailureKind::User => Kind::Program,
+            FailureKind::Limit => Kind::Limit,
+            FailureKind::Infrastructure => Kind::Infrastructure,
+            FailureKind::Cancelled => Kind::Permission,
+        }
+    }
+
+    /// The kind an op error carries to guest code (`OpError::kind`).
+    pub fn to_sandbox(kind: Kind) -> FailureKind {
+        match kind {
+            Kind::Program => FailureKind::User,
+            Kind::Limit => FailureKind::Limit,
+            Kind::Infrastructure => FailureKind::Infrastructure,
+            Kind::Permission => FailureKind::Cancelled,
+        }
+    }
+
+    pub fn http_status(kind: Kind) -> u16 {
+        match kind {
             Kind::Permission => 403,
             Kind::Limit => 429,
             Kind::Infrastructure => 503,
             Kind::Program => 400,
+        }
+    }
+
+    pub fn retried(kind: Kind) -> bool {
+        kind == Kind::Infrastructure
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn round_trip_and_statuses() {
+            for k in [
+                FailureKind::User,
+                FailureKind::Limit,
+                FailureKind::Infrastructure,
+                FailureKind::Cancelled,
+            ] {
+                assert_eq!(to_sandbox(from_sandbox(k)), k);
+            }
+            assert_eq!(http_status(from_sandbox(FailureKind::Cancelled)), 403);
+            assert!(retried(from_sandbox(FailureKind::Infrastructure)));
+            assert!(!retried(from_sandbox(FailureKind::Limit)));
         }
     }
 }

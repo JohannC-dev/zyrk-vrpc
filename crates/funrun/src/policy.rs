@@ -41,7 +41,7 @@ pub fn fail_job(
     error: Failure,
     now: i64,
 ) -> Result<()> {
-    if error.kind == Kind::Infrastructure && job.attempt < options.account.retry_attempts {
+    if crate::error::kinds::retried(error.kind) && job.attempt < options.account.retry_attempts {
         let mut retry = job.clone();
         retry.status = JobStatus::Queued;
         retry.available_at =

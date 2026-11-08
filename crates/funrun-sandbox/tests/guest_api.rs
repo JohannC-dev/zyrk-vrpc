@@ -22,7 +22,7 @@ fn history() -> MemoryHistory {
     let mut partial = sample_batch(H0 + 10, 2, WALLET, MINT);
     partial.complete = false;
     partial.skipped = 1;
-    partial.source = Some(BatchSource::Live);
+    partial.source = BatchSource::Live;
     h.add_wallet(WALLET, partial);
     h.totals
         .insert(MINT.into(), json!({ "mint": MINT, "trades": 42 }));
@@ -241,17 +241,13 @@ fn context_methods_become_host_operations() {
 }
 
 #[test]
-fn continue_ends_as_continued() {
+fn continue_is_an_op_and_the_run_ends_normally() {
     let mut fake = sandbox(
-        r#"step: async (ctx, args) => { await ctx.jobs.continue({ next: args.n + 1 }); return null; }"#,
+        r#"step: async (ctx, args) => { const id = await ctx.jobs.continue({ next: args.n + 1 }); return id; }"#,
     );
     let ran = fake.run("p", "step", json!({ "n": 1 }));
-    assert_eq!(
-        ran.outcome,
-        Outcome::Continued {
-            job: "job-next".into()
-        }
-    );
+    // The orchestrator knows from the answered op that it continued.
+    assert_eq!(ran.outcome, Outcome::Ok(json!("job-next")));
     assert_eq!(
         ran.ops,
         vec![HostOp::Continue {
@@ -311,6 +307,8 @@ fn operation_errors_are_catchable_with_a_code() {
     let mut fake = sandbox(
         r#"catchIt: async (ctx) => { try { await ctx.state.get("missing"); return "no"; } catch (e) { return { code: e.code, message: e.message, error: e instanceof Error }; } },
            leave: async (ctx) => ctx.state.get("missing"),
+           quota: async (ctx) => ctx.state.get("quota"),
+           rethrown: async (ctx) => { try { await ctx.state.get("quota"); } catch (e) { throw e; } },
            forged: async () => { const e = new Error("fake"); e.code = "storage_busy"; throw e; }"#,
     );
     let ran = fake.run("p", "catchIt", json!({}));
@@ -321,6 +319,15 @@ fn operation_errors_are_catchable_with_a_code() {
     let left = fake.run("p", "leave", json!({}));
     assert_eq!(left.failure().code, "state_missing");
     assert_eq!(left.failure().kind, FailureKind::User);
+    // An uncaught op error keeps the kind the orchestrator gave it.
+    for f in ["quota", "rethrown"] {
+        let ran = fake.run("p", f, json!({}));
+        assert_eq!(
+            (ran.failure().kind, ran.failure().code.as_str()),
+            (FailureKind::Limit, "state_too_large"),
+            "{f}"
+        );
+    }
     // A guest cannot pass its own errors off as infrastructure (retried) ones.
     let forged = fake.run("p", "forged", json!({}));
     assert_eq!(forged.failure().code, "program_error");

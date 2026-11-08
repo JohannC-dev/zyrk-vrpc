@@ -12,16 +12,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use funrun_proto::ipc::{
-    CallId, ExecutionMeta, HostOp, OpError, Outcome, RunRequest, Usage as SandboxUsage,
+    CallId, ExecutionMeta, HostOp, JobRecord, OpError, Outcome, RunRequest, Usage as SandboxUsage,
 };
 use funrun_proto::limits::ExecLimits;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::engine::Engine;
-use crate::error::{Error, Failure, Fault, Kind, Result, fault, fault_msg, invalid, log_event};
+use crate::error::{
+    Error, Failure, Fault, Kind, Result, fault, fault_msg, invalid, kinds, log_event,
+};
 use crate::model::{
     Job, JobStatus, NewJob, Program, StoredSubscription, Usage, decode_subscription, derived_id,
     is_execution_id, is_name, json_bytes, now_ms,
@@ -133,7 +135,7 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         }
     };
     match loaded {
-        Ok(Ok(())) => {}
+        Ok(Ok(_)) => {}
         Ok(Err(reason)) => return attempt.fail(reason, None),
         Err(_) => {
             sandbox.kill(fault(Kind::Infrastructure, "sandbox_killed"));
@@ -219,19 +221,27 @@ fn fail_running(
     policy::fail_job(s, &engine.options, &failed, failure, now)
 }
 
-/// Program faults are answered to guest code (it may catch them); anything
-/// else aborts the execution.
+/// Program, limit and infrastructure faults are answered to guest code with
+/// their kind (it may catch them; uncaught, the execution fails with that
+/// kind: a limit stays a limit, an outage is retried). Cancellation and
+/// internal errors abort the execution.
 fn op_reply(error: Error) -> std::result::Result<OpError, Fault> {
     match error {
-        Error::Fault(f) if f.kind() == Kind::Program => Ok(OpError {
-            code: f.0.code,
-            message: f.0.message,
-        }),
+        Error::Fault(f) if f.kind() != Kind::Permission => Ok(op_error(f)),
         Error::Invalid { what, message } => Ok(OpError {
+            kind: kinds::to_sandbox(Kind::Program),
             code: "invalid_sdk_request".into(),
             message: format!("{what}: {message}"),
         }),
         other => Err(Engine::error_fault(&other)),
+    }
+}
+
+fn op_error(f: Fault) -> OpError {
+    OpError {
+        kind: kinds::to_sandbox(f.kind()),
+        code: f.0.code,
+        message: f.0.message,
     }
 }
 
@@ -382,9 +392,8 @@ impl Attempt {
                 if !is_execution_id(&id) {
                     return Err(invalid("id", "invalid execution id"));
                 }
-                let job = self.engine.db.tx(|s| s.job(&self.job.account, &id))?;
-                job.map(|j| j.to_value())
-                    .ok_or_else(|| fault(Kind::Program, "execution_not_found").into())
+                let (_, records) = snapshot(&self.engine, &self.job.account, &[id])?;
+                Ok(serde_json::to_value(&records[0])?)
             }
             HostOp::Subscribe { name, subscription } => self.subscribe(name, subscription).await,
             HostOp::Unsubscribe { name } => {
@@ -654,10 +663,8 @@ impl Attempt {
             drop(slot);
             let reply = answer.map_err(|error| match op_reply(error) {
                 Ok(reply) => reply,
-                Err(f) => OpError {
-                    code: f.0.code,
-                    message: f.0.message,
-                },
+                // Keeps its kind: an outage stays retried when uncaught.
+                Err(f) => op_error(f),
             });
             sandbox.op_result(&exec, call, reply).await;
         });
@@ -668,9 +675,10 @@ impl Attempt {
     async fn finish(mut self, outcome: Outcome, reported: SandboxUsage) {
         self.absorb(&reported);
         let value = match outcome {
-            Outcome::Ok(value) => value,
-            // The continuation itself was staged by the `Continue` op.
-            Outcome::Continued { .. } => Value::Null,
+            // With a continuation (staged by the `Continue` op) the value is
+            // not recorded.
+            Outcome::Ok(value) if self.continuation.is_none() => value,
+            Outcome::Ok(_) => Value::Null,
             Outcome::Failed(failure) => return self.fail(failure_fault(&failure), None),
         };
         if self.continuation.is_none()
@@ -694,13 +702,38 @@ impl Attempt {
         }
     }
 
+    /// Takes in what the sandbox reported, clamped to what is possible: the
+    /// sandbox runs public code and may lie (`funrun_proto::ipc::Usage`).
     fn absorb(&mut self, reported: &SandboxUsage) {
+        let reported = &self.clamp(reported);
         self.usage.cpu_ms = self.usage.cpu_ms.max(reported.cpu_ms);
         self.usage.read_bytes = reported.read_bytes;
         self.usage.read_calls = reported.read_calls;
         self.usage.peak_memory_bytes = self.usage.peak_memory_bytes.max(reported.peak_heap_bytes);
         self.unsettled_cpu = Some(reported.cpu_ms);
         self.unsettled_reads = Some(reported.read_bytes);
+    }
+
+    fn clamp(&self, r: &SandboxUsage) -> SandboxUsage {
+        let limits = &self.engine.options.exec;
+        // One isolate thread: its CPU time cannot exceed our wall clock.
+        let wall = (now_ms() - self.started_ms).max(0) as f64;
+        let finite = |v: f64, max: f64| {
+            if v.is_finite() {
+                v.clamp(0.0, max)
+            } else {
+                max
+            }
+        };
+        SandboxUsage {
+            cpu_ms: finite(r.cpu_ms, wall.min(self.cpu_reserved as f64 + 1_000.0)),
+            wall_ms: finite(r.wall_ms, wall),
+            read_bytes: r.read_bytes.min(self.reads_reserved),
+            read_calls: r.read_calls.min(1 << 32),
+            host_ops: r.host_ops.min(limits.host_ops),
+            peak_heap_bytes: r.peak_heap_bytes.min(limits.heap_bytes.saturating_mul(2)),
+            output_bytes: r.output_bytes.min(limits.output_bytes),
+        }
     }
 
     /// Settles the CPU and read reservations against what the sandbox
@@ -843,24 +876,29 @@ impl Attempt {
     }
 }
 
-/// Snapshot of the listed jobs, each followed through its continuations.
-fn snapshot(engine: &Engine, account: &str, ids: &[String]) -> Result<(bool, Vec<Value>)> {
+/// Records of the listed jobs (`JobRecord`), each followed through its
+/// continuations, and whether they are all final.
+fn snapshot(engine: &Engine, account: &str, ids: &[String]) -> Result<(bool, Vec<JobRecord>)> {
     engine.db.tx(|s| {
         let mut all_final = true;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             let mut job = s
                 .job(account, id)?
                 .ok_or_else(|| fault(Kind::Program, "execution_not_found"))?;
-            while job.status == JobStatus::Continued {
+            // Bounded: a chain longer than the attempts of a workflow is broken.
+            let mut hops = 0;
+            while job.status == JobStatus::Continued && hops < 10_000 {
+                hops += 1;
                 let next = job.next_execution_id.clone().unwrap_or_default();
                 match s.job(account, &next)? {
                     Some(n) => job = n,
                     None => break,
                 }
             }
-            all_final &= job.status.is_final();
-            out.push(job.to_value());
+            let record = job.record(id);
+            all_final &= record.status.is_final();
+            out.push(record);
         }
         Ok((all_final, out))
     })
@@ -877,7 +915,7 @@ async fn wait_for_jobs(
         changes.borrow_and_update();
         let (all_final, jobs) = snapshot(engine, account, ids)?;
         if all_final || Instant::now() >= deadline {
-            return Ok(json!(jobs));
+            return Ok(serde_json::to_value(&jobs)?);
         }
         let tick = (Instant::now() + Duration::from_millis(250)).min(deadline);
         tokio::select! {

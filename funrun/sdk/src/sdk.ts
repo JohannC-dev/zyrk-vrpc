@@ -73,11 +73,19 @@ export const SOL_MINT: Address = "So11111111111111111111111111111111111111112";
  * modify it. Floats use `NaN` for an absent value.
  */
 export interface HourBatch {
-  /** Hour number: `hour * 3_600_000` is its first millisecond. */
+  /**
+   * Hour of the file the trades are stored in: `hour * 3_600_000` is its
+   * first millisecond. The provider files a trade by its reception, so a few
+   * trades may carry a `timeMs` just outside this hour (still in the window).
+   */
   readonly hour: number;
   /** `sealed`: final. `live`: the open hour, may still change once sealed. */
   readonly source: "sealed" | "live";
-  /** No gap and no rejected operation in this hour for this read. */
+  /**
+   * No gap and no rejected operation in this hour for this read. With
+   * `allowPartial`, an hour of the window with a coverage gap and no trade
+   * still comes, empty (`length: 0`) and `complete: false`.
+   */
   readonly complete: boolean;
   /** Operations of this hour that could not be normalized (not in the batch). */
   readonly skipped: number;
@@ -115,13 +123,15 @@ export interface HourBatch {
   readonly quoteAmount: Float64Array;
 
   // Prices reported by the provider, not validated, not execution prices.
+  /** Raw provider price (quote per token). Often the only price present. */
+  readonly price: Float64Array;
   readonly priceSol: Float64Array;
   readonly priceUsd: Float64Array;
   readonly quotePriceUsd: Float64Array;
   readonly usdValue: Float64Array;
 
-  /** Only with `withSignatures: true`. */
-  readonly signatures?: readonly string[];
+  /** Only with `withSignatures: true`; `null` when not stored for a trade. */
+  readonly signatures?: readonly (string | null)[];
 }
 
 /**
@@ -498,6 +508,7 @@ export interface Trade {
   readonly quoteDecimals: number;
   readonly tokenAmount: number;
   readonly quoteAmount: number;
+  readonly price: number | null;
   readonly priceSol: number | null;
   readonly priceUsd: number | null;
   readonly quotePriceUsd: number | null;
@@ -532,6 +543,7 @@ export function tradeAt(batch: HourBatch, i: number): Trade {
     quoteDecimals: batch.quoteDecimals[i]!,
     tokenAmount: batch.tokenAmount[i]!,
     quoteAmount: batch.quoteAmount[i]!,
+    price: orNull(batch.price[i]),
     priceSol: orNull(batch.priceSol[i]),
     priceUsd: orNull(batch.priceUsd[i]),
     quotePriceUsd: orNull(batch.quotePriceUsd[i]),

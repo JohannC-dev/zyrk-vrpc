@@ -293,10 +293,10 @@ fn open_live_hour_after_sealed_hours() -> Result<()> {
     assert_eq!(
         sources,
         [
-            (H0, Some(BatchSource::Sealed)),
-            (H0 + 1, Some(BatchSource::Sealed)),
-            (H0 + 2, Some(BatchSource::Sealed)),
-            (OPEN, Some(BatchSource::Live)),
+            (H0, BatchSource::Sealed),
+            (H0 + 1, BatchSource::Sealed),
+            (H0 + 2, BatchSource::Sealed),
+            (OPEN, BatchSource::Live),
         ]
     );
     assert!(bs.iter().all(|b| b.complete && b.skipped == 0));

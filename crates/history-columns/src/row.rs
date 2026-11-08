@@ -45,7 +45,9 @@ pub(crate) const PRICE_SOL: usize = 16;
 pub(crate) const PRICE_USD: usize = 17;
 pub(crate) const QUOTE_PRICE_USD: usize = 18;
 pub(crate) const SIGNATURE: usize = 19;
-const FIELDS: usize = 20;
+/// Raw provider price (quote per token).
+pub(crate) const PRICE: usize = 20;
+const FIELDS: usize = 21;
 
 const OP_ACTION: usize = 0;
 const OP_TRADER: usize = 1;
@@ -82,6 +84,7 @@ pub(crate) static ROW_SPEC: Spec = Spec::Fields(&[
     ("priceUsd", Spec::Value),
     ("quotePriceUsd", Spec::Value),
     ("signature", Spec::Value),
+    ("price", Spec::Value),
     ("breakdown", Spec::Items(&OP_SPEC)),
 ]);
 
@@ -260,6 +263,7 @@ pub(crate) struct RowCtx<'r> {
     pub price_sol: f64,
     pub price_usd: f64,
     pub quote_price_usd: f64,
+    pub price: f64,
     pub signature: Option<&'r str>,
 }
 
@@ -368,6 +372,7 @@ impl<'a> Row<'a> {
             price_sol: price(self.get(PRICE_SOL)),
             price_usd: price(self.get(PRICE_USD)),
             quote_price_usd: price(self.get(QUOTE_PRICE_USD)),
+            price: price(self.get(PRICE)),
             signature: as_str(self.get(SIGNATURE)),
         };
         (Some(ctx), skipped)
@@ -565,6 +570,8 @@ struct JsonRow<'a> {
     #[serde(default, borrow, deserialize_with = "raw")]
     signature: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "raw")]
+    price: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw")]
     breakdown: Option<&'a RawValue>,
 }
 
@@ -619,6 +626,7 @@ pub(crate) fn from_json(line: &[u8]) -> Result<Row<'_>> {
     row.f[PRICE_USD] = s(j.price_usd)?;
     row.f[QUOTE_PRICE_USD] = s(j.quote_price_usd)?;
     row.f[SIGNATURE] = s(j.signature)?;
+    row.f[PRICE] = s(j.price)?;
     if let Some(b) = j.breakdown.filter(|b| b.get().starts_with('[')) {
         let items: Vec<&RawValue> = serde_json::from_str(b.get())?;
         let mut ops = Vec::with_capacity(items.len());

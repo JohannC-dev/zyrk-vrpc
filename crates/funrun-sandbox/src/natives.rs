@@ -1,7 +1,7 @@
 //! Native functions handed to the bootstrap (`N` in `bootstrap.js`). They are
 //! never reachable from the global object.
 use funrun_proto::columns::{BatchSource, HourBatch, ReadRequest, Scope, SideFilter};
-use funrun_proto::ipc::{FromSandbox, HostOp};
+use funrun_proto::ipc::{FailureKind, FromSandbox, HostOp};
 
 use crate::codes;
 use crate::worker::{ExecSlot, Mode, PendingOp};
@@ -48,9 +48,27 @@ pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Loca
 use v8::MapFnTo;
 
 /// An `Error` with `code` (and `retryAfterMs`), tagged so that the sandbox
-/// can tell it from errors made by guest code.
+/// can tell it from errors made by guest code. The private tag holds its
+/// [`FailureKind`] (by default the kind of `code`, see
+/// [`codes::kind_of_sdk_code`]): uncaught, the execution fails with it.
 pub fn sdk_error<'s>(
     scope: &mut v8::PinScope<'s, '_>,
+    code: &str,
+    message: &str,
+    retry_after_ms: Option<u64>,
+) -> v8::Local<'s, v8::Value> {
+    sdk_error_of_kind(
+        scope,
+        codes::kind_of_sdk_code(code),
+        code,
+        message,
+        retry_after_ms,
+    )
+}
+
+pub fn sdk_error_of_kind<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    kind: FailureKind,
     code: &str,
     message: &str,
     retry_after_ms: Option<u64>,
@@ -67,8 +85,8 @@ pub fn sdk_error<'s>(
             object.set(scope, key.into(), value.into());
         }
         let tag = sdk_tag(scope);
-        let yes = v8::Boolean::new(scope, true);
-        object.set_private(scope, tag, yes.into());
+        let kind = v8::Integer::new(scope, kind_index(kind));
+        object.set_private(scope, tag, kind.into());
     }
     error
 }
@@ -78,11 +96,22 @@ fn sdk_tag<'s>(scope: &mut v8::PinScope<'s, '_>) -> v8::Local<'s, v8::Private> {
     v8::Private::for_api(scope, Some(name))
 }
 
-/// `(code, message)` of an error made by [`sdk_error`].
+const KINDS: [FailureKind; 4] = [
+    FailureKind::User,
+    FailureKind::Limit,
+    FailureKind::Infrastructure,
+    FailureKind::Cancelled,
+];
+
+fn kind_index(kind: FailureKind) -> i32 {
+    KINDS.iter().position(|k| *k == kind).unwrap_or(0) as i32
+}
+
+/// `(kind, code, message)` of an error made by [`sdk_error`].
 pub fn sdk_error_parts(
     scope: &mut v8::PinScope<'_, '_>,
     value: v8::Local<'_, v8::Value>,
-) -> Option<(String, String)> {
+) -> Option<(FailureKind, String, String)> {
     if !value.is_object() {
         return None;
     }
@@ -91,6 +120,11 @@ pub fn sdk_error_parts(
     if !object.has_private(scope, tag).unwrap_or(false) {
         return None;
     }
+    let kind = object
+        .get_private(scope, tag)
+        .and_then(|v| v.int32_value(scope))
+        .and_then(|i| KINDS.get(i as usize).copied())
+        .unwrap_or(FailureKind::User);
     v8::tc_scope!(let tc, scope);
     let read = |tc: &mut v8::PinScope<'_, '_>, name: &str| -> Option<String> {
         let key = v8::String::new(tc, name)?;
@@ -99,7 +133,7 @@ pub fn sdk_error_parts(
     };
     let code = read(tc, "code")?;
     let message = read(tc, "message").unwrap_or_default();
-    Some((code, message))
+    Some((kind, code, message))
 }
 
 fn throw(scope: &mut v8::PinScope<'_, '_>, code: &str, message: &str, retry: Option<u64>) {
@@ -192,7 +226,6 @@ fn op(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv)
             call,
             PendingOp {
                 resolver: v8::Global::new(scope, resolver),
-                is_continue: matches!(host_op, HostOp::Continue { .. }),
             },
         );
         rv.set(resolver.get_promise(scope).into());
@@ -280,7 +313,7 @@ fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: R
             return;
         }
     };
-    if !consistent(&batch) {
+    if !batch.consistent() {
         drop(s);
         throw(
             scope,
@@ -303,45 +336,16 @@ fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: R
     rv.set(object.into());
 }
 
-/// Every column has `len` entries; a reader bug must not reach guest code.
-fn consistent(b: &HourBatch) -> bool {
-    let n = b.len;
-    [
-        b.line.len(),
-        b.op.len(),
-        b.slot.len(),
-        b.time_ms.len(),
-        b.received_ms.len(),
-        b.side.len(),
-        b.protocol.len(),
-        b.mint.len(),
-        b.pool.len(),
-        b.trader.len(),
-        b.quote_mint.len(),
-        b.token_raw.len(),
-        b.token_decimals.len(),
-        b.quote_raw.len(),
-        b.quote_decimals.len(),
-        b.token_amount.len(),
-        b.quote_amount.len(),
-        b.price_sol.len(),
-        b.price_usd.len(),
-        b.quote_price_usd.len(),
-        b.usd_value.len(),
-    ]
-    .iter()
-    .all(|&l| l == n)
-        && b.signatures.as_ref().is_none_or(|s| s.len() == n)
-}
-
 /// Bytes a batch costs against `ExecLimits::read_bytes`.
 pub fn batch_bytes(b: &HourBatch) -> u64 {
-    // u32 line, u16 op, 13 × 8-byte columns, 4 × u8, 4 × 4-byte addresses.
-    let per_row = 4 + 2 + 13 * 8 + 4 + 4 * 4;
+    // u32 line, u16 op, 14 × 8-byte columns, 4 × u8, 4 × 4-byte addresses.
+    let per_row = 4 + 2 + 14 * 8 + 4 + 4 * 4;
     let strings: usize = b.addresses.iter().map(|a| a.len() + 16).sum::<usize>()
-        + b.signatures
-            .as_ref()
-            .map_or(0, |s| s.iter().map(|x| x.len() + 16).sum());
+        + b.signatures.as_ref().map_or(0, |s| {
+            s.iter()
+                .map(|x| x.as_ref().map_or(0, String::len) + 16)
+                .sum()
+        });
     (b.len * per_row + strings) as u64
 }
 
@@ -371,9 +375,8 @@ fn batch_object<'s>(scope: &mut v8::PinScope<'s, '_>, b: HourBatch) -> v8::Local
     let hour = v8::Number::new(scope, b.hour as f64);
     put(scope, "hour", hour.into());
     let source: v8::Local<v8::Value> = match b.source {
-        Some(BatchSource::Sealed) => v8::String::new(scope, "sealed").unwrap().into(),
-        Some(BatchSource::Live) => v8::String::new(scope, "live").unwrap().into(),
-        None => v8::null(scope).into(),
+        BatchSource::Sealed => v8::String::new(scope, "sealed").unwrap().into(),
+        BatchSource::Live => v8::String::new(scope, "live").unwrap().into(),
     };
     put(scope, "source", source);
     let complete = v8::Boolean::new(scope, b.complete);
@@ -382,7 +385,7 @@ fn batch_object<'s>(scope: &mut v8::PinScope<'s, '_>, b: HourBatch) -> v8::Local
     put(scope, "skipped", skipped.into());
     let length = v8::Number::new(scope, b.len as f64);
     put(scope, "length", length.into());
-    let addresses = strings(scope, &b.addresses);
+    let addresses = strings(scope, b.addresses.iter().map(|a| Some(a.as_str())));
     put(scope, "addresses", addresses.into());
     let v = column!(scope, b.line, Uint32Array);
     put(scope, "line", v.into());
@@ -418,6 +421,8 @@ fn batch_object<'s>(scope: &mut v8::PinScope<'s, '_>, b: HourBatch) -> v8::Local
     put(scope, "tokenAmount", v.into());
     let v = column!(scope, b.quote_amount, Float64Array);
     put(scope, "quoteAmount", v.into());
+    let v = column!(scope, b.price, Float64Array);
+    put(scope, "price", v.into());
     let v = column!(scope, b.price_sol, Float64Array);
     put(scope, "priceSol", v.into());
     let v = column!(scope, b.price_usd, Float64Array);
@@ -427,19 +432,23 @@ fn batch_object<'s>(scope: &mut v8::PinScope<'s, '_>, b: HourBatch) -> v8::Local
     let v = column!(scope, b.usd_value, Float64Array);
     put(scope, "usdValue", v.into());
     if let Some(signatures) = &b.signatures {
-        let v = strings(scope, signatures);
+        let v = strings(scope, signatures.iter().map(Option::as_deref));
         put(scope, "signatures", v.into());
     }
     object
 }
 
-fn strings<'s>(scope: &mut v8::PinScope<'s, '_>, list: &[String]) -> v8::Local<'s, v8::Array> {
+/// An array of strings; `None` becomes `null`.
+fn strings<'s, 'a>(
+    scope: &mut v8::PinScope<'s, '_>,
+    list: impl Iterator<Item = Option<&'a str>>,
+) -> v8::Local<'s, v8::Array> {
     let elements: Vec<v8::Local<v8::Value>> = list
-        .iter()
-        .map(|s| {
-            v8::String::new(scope, s)
+        .map(|s| match s {
+            Some(s) => v8::String::new(scope, s)
                 .unwrap_or_else(|| v8::String::empty(scope))
-                .into()
+                .into(),
+            None => v8::null(scope).into(),
         })
         .collect();
     v8::Array::new_with_elements(scope, &elements)

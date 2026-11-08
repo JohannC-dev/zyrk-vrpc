@@ -256,7 +256,9 @@
 
   const describe = () => {
     const p = program();
+    const sdk = p.__zyrkSdk;
     return stringify({
+      sdk: typeof sdk === "string" ? sdk : "",
       functions: keys(p.functions),
       stateVersion: p.stateVersion ?? 0,
       ...(p.migration ? { migration: p.migration } : {}),

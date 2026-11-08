@@ -68,6 +68,7 @@ export function makeBatch(hour: number, rows: readonly Row[]): HourBatch {
     quoteDecimals: new Uint8Array(n).fill(9),
     tokenAmount: new Float64Array(n),
     quoteAmount: new Float64Array(n),
+    price: f64(),
     priceSol: f64(),
     priceUsd: f64(),
     quotePriceUsd: f64(),
@@ -86,6 +87,7 @@ export function makeBatch(hour: number, rows: readonly Row[]): HourBatch {
     batch.quoteAmount[i] = r.quoteAmount;
     batch.tokenRaw[i] = BigInt(Math.round(r.tokenAmount * 1e6));
     batch.quoteRaw[i] = BigInt(Math.round(r.quoteAmount * 1e9));
+    batch.price[i] = r.quoteAmount / r.tokenAmount;
     batch.priceSol[i] = r.quoteAmount / r.tokenAmount;
   });
   return batch;

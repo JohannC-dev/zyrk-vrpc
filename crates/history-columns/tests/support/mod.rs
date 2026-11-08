@@ -239,6 +239,7 @@ pub struct Trade {
     /// f64 bits of amounts and prices (`None` = absent).
     pub token_amount: u64,
     pub quote_amount: u64,
+    pub price: Option<u64>,
     pub price_sol: Option<u64>,
     pub price_usd: Option<u64>,
     pub quote_price_usd: Option<u64>,
@@ -272,6 +273,7 @@ pub fn from_item(i: &Value, signatures: bool) -> Trade {
         slot: i["order"]["slot"].as_i64().unwrap(),
         token_amount: bits(i["token"]["amount"].as_str()).unwrap(),
         quote_amount: bits(i["quote"]["amount"].as_str()).unwrap(),
+        price: price("price"),
         price_sol: price("priceSol"),
         price_usd: price("priceUsd"),
         quote_price_usd: price("quotePriceUsd"),
@@ -309,15 +311,12 @@ pub fn from_batch(b: &HourBatch) -> Vec<Trade> {
             slot: b.slot[k] as i64,
             token_amount: b.token_amount[k].to_bits(),
             quote_amount: b.quote_amount[k].to_bits(),
+            price: nan_bits(b.price[k]),
             price_sol: nan_bits(b.price_sol[k]),
             price_usd: nan_bits(b.price_usd[k]),
             quote_price_usd: nan_bits(b.quote_price_usd[k]),
             usd_value: nan_bits(b.usd_value[k]),
-            signature: b
-                .signatures
-                .as_ref()
-                .map(|s| s[k].clone())
-                .filter(|s| !s.is_empty()),
+            signature: b.signatures.as_ref().and_then(|s| s[k].clone()),
         })
         .collect()
 }

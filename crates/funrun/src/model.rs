@@ -281,6 +281,39 @@ impl Job {
     }
 
     /// The job as stored and returned by the API.
+    /// The job as guest code sees it (`ctx.jobs.result/wait`), under the id
+    /// that was asked for (`asked`, the head of a continuation chain).
+    pub fn record(&self, asked: &str) -> funrun_proto::ipc::JobRecord {
+        use funrun_proto::ipc::{JobError, JobRecord, JobState};
+        let status = match self.status {
+            JobStatus::Queued => JobState::Queued,
+            JobStatus::Running => JobState::Running,
+            JobStatus::Succeeded => JobState::Succeeded,
+            JobStatus::Failed => JobState::Failed,
+            JobStatus::Cancelled => JobState::Cancelled,
+            JobStatus::Expired => JobState::Expired,
+            JobStatus::Acknowledged => JobState::Acknowledged,
+            // A continuation not visible yet: its chain is still going.
+            JobStatus::Continued => JobState::Queued,
+        };
+        JobRecord {
+            id: asked.to_string(),
+            status,
+            result: (status == JobState::Succeeded)
+                .then(|| self.result.clone().unwrap_or(Value::Null)),
+            error: (status == JobState::Failed).then(|| {
+                let e = self.error.clone().unwrap_or_else(|| {
+                    Failure::new(Kind::Infrastructure, "runtime_failure", "unknown failure")
+                });
+                JobError {
+                    kind: e.kind,
+                    code: e.code,
+                    message: e.message,
+                }
+            }),
+        }
+    }
+
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
     }

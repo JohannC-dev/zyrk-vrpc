@@ -12,7 +12,8 @@ use std::time::Instant;
 
 use funrun_proto::columns::HistoryReader;
 use funrun_proto::ipc::{
-    CallId, ExecId, Failure, FailureKind, FromSandbox, OpError, Outcome, RunRequest, Usage,
+    CallId, ExecId, Failure, FailureKind, FromSandbox, Manifest, OpError, Outcome, RunRequest,
+    SDK_VERSION, Usage,
 };
 use funrun_proto::limits::ExecLimits;
 use serde_json::Value;
@@ -59,7 +60,7 @@ pub enum WorkerEvent {
     },
     Loaded {
         hash: String,
-        result: Result<(), Failure>,
+        result: Result<Manifest, Failure>,
     },
 }
 
@@ -214,7 +215,6 @@ pub enum Mode {
 
 pub struct PendingOp {
     pub resolver: v8::Global<v8::PromiseResolver>,
-    pub is_continue: bool,
 }
 
 /// Per-execution state reachable from native callbacks (isolate slot).
@@ -230,7 +230,6 @@ pub struct ExecState {
     pub read_bytes: u64,
     pub read_calls: u64,
     pub read_over: bool,
-    pub continued: Option<String>,
 }
 
 pub type ExecSlot = Rc<RefCell<ExecState>>;
@@ -247,20 +246,21 @@ fn run_execution(
     let clock = current_thread_clock();
     let cpu0 = clock_ns(clock);
     let limits = &request.limits;
-    let usage = |state: Option<&ExecState>, peak: u64| Usage {
+    let usage = |state: Option<&ExecState>, peak: u64, output_bytes: u64| Usage {
         cpu_ms: clock_ns(clock).saturating_sub(cpu0) as f64 / 1e6,
         wall_ms: started.elapsed().as_secs_f64() * 1e3,
         read_bytes: state.map_or(0, |s| s.read_bytes),
         read_calls: state.map_or(0, |s| s.read_calls),
         host_ops: state.map_or(0, |s| s.host_ops),
         peak_heap_bytes: peak,
+        output_bytes,
     };
     let args_text = match serde_json::to_string(&request.args) {
         Ok(text) => text,
         Err(e) => {
             return (
                 Outcome::Failed(codes::user(codes::INVALID_ARGUMENT, e.to_string())),
-                usage(None, 0),
+                usage(None, 0, 0),
             );
         }
     };
@@ -269,7 +269,7 @@ fn run_execution(
             codes::INPUT_LIMIT,
             format!("Arguments are larger than {} bytes", limits.input_bytes),
         );
-        return (Outcome::Failed(failure), usage(None, 0));
+        return (Outcome::Failed(failure), usage(None, 0, 0));
     }
     let execution_text = serde_json::json!({
         "id": request.execution.id,
@@ -292,7 +292,6 @@ fn run_execution(
         read_bytes: 0,
         read_calls: 0,
         read_over: false,
-        continued: None,
     }));
     let running = Arc::new(Running::new(
         request.execution.id.clone(),
@@ -343,11 +342,11 @@ fn run_execution(
         *engine = None;
     }
 
+    let output_bytes = result.as_ref().map_or(0, |text| text.len() as u64);
     let outcome = match result {
         Err(failure) => Outcome::Failed(failure),
         Ok(_) if memory_hit => Outcome::Failed(memory_failure(limits)),
         Ok(text) => {
-            let s = state.borrow();
             if unawaited > 0 {
                 Outcome::Failed(codes::user(
                     codes::UNAWAITED_OPERATION,
@@ -360,10 +359,7 @@ fn run_execution(
                 ))
             } else {
                 match serde_json::from_str::<Value>(&text) {
-                    Ok(value) => match &s.continued {
-                        Some(job) => Outcome::Continued { job: job.clone() },
-                        None => Outcome::Ok(value),
-                    },
+                    Ok(value) => Outcome::Ok(value),
                     Err(e) => Outcome::Failed(codes::user(codes::INVALID_RESULT, e.to_string())),
                 }
             }
@@ -375,7 +371,7 @@ fn run_execution(
         }
         other => other,
     };
-    let usage = usage(Some(&state.borrow()), peak);
+    let usage = usage(Some(&state.borrow()), peak, output_bytes);
     (outcome, usage)
 }
 
@@ -397,7 +393,7 @@ fn load_bundle(
     tx: &Sender<WorkerMsg>,
     bundle: &Bundle,
     limits: &ExecLimits,
-) -> Result<(), Failure> {
+) -> Result<Manifest, Failure> {
     let engine_ref = Engine::ready(engine, limits.heap_bytes);
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Load,
@@ -411,7 +407,6 @@ fn load_bundle(
         read_bytes: 0,
         read_calls: 0,
         read_over: false,
-        continued: None,
     }));
     let running = Arc::new(Running::new(
         format!("load:{}", bundle.hash),
@@ -446,11 +441,28 @@ fn load_bundle(
             "The bundle reached the heap limit while loading",
         ));
     }
-    result.map(|_| ()).map_err(|f| match f.kind {
+    let text = result.map_err(|f| match f.kind {
         FailureKind::Infrastructure => f,
         _ if f.code == codes::INVALID_PROGRAM => f,
         _ => codes::user(codes::INVALID_PROGRAM, format!("{}: {}", f.code, f.message)),
-    })
+    })?;
+    let manifest: Manifest = serde_json::from_str(&text).map_err(|e| {
+        codes::user(
+            codes::INVALID_PROGRAM,
+            format!("Invalid program declaration: {e}"),
+        )
+    })?;
+    // v1 bundles (and hand-made ones) carry no SDK mark.
+    if manifest.sdk != SDK_VERSION {
+        return Err(codes::user(
+            codes::SDK_VERSION_UNSUPPORTED,
+            format!(
+                "This bundle was not built with @johannc-dev/zyrk {SDK_VERSION} (found {:?}); rebuild it with the 0.2 SDK",
+                manifest.sdk
+            ),
+        ));
+    }
+    Ok(manifest)
 }
 
 enum Call<'a> {
@@ -679,11 +691,6 @@ fn drive(
                 let resolver = v8::Local::new(tc, &pending.resolver);
                 match result {
                     Ok(value) => {
-                        if pending.is_continue
-                            && let Value::String(job) = &value
-                        {
-                            state.borrow_mut().continued = Some(job.clone());
-                        }
                         let text = value.to_string();
                         let parsed =
                             v8::String::new(tc, &text).and_then(|s| v8::json::parse(tc, s));
@@ -702,7 +709,13 @@ fn drive(
                         }
                     }
                     Err(error) => {
-                        let e = natives::sdk_error(tc, &error.code, &error.message, None);
+                        let e = natives::sdk_error_of_kind(
+                            tc,
+                            error.kind,
+                            &error.code,
+                            &error.message,
+                            None,
+                        );
                         resolver.reject(tc, e);
                     }
                 }
@@ -728,7 +741,7 @@ pub fn stop_failure(reason: StopReason, limits: &ExecLimits) -> Failure {
             format!("Wall time limit of {} ms exceeded", limits.wall_ms),
         ),
         StopReason::Memory => memory_failure(limits),
-        StopReason::Cancelled => codes::limit(codes::CANCELLED, "The execution was cancelled"),
+        StopReason::Cancelled => codes::cancelled("The execution was cancelled"),
         StopReason::Shutdown => codes::infrastructure(
             codes::SANDBOX_SHUTDOWN,
             "The sandbox stopped during the execution",
@@ -808,8 +821,8 @@ fn classify_exception(
 /// Failure for an uncaught value. Runs guest getters (`stack`, `toString`):
 /// call it while the watchdog still covers the execution.
 fn classify_value(scope: &mut v8::PinScope<'_, '_>, value: v8::Local<'_, v8::Value>) -> Failure {
-    if let Some((code, message)) = natives::sdk_error_parts(scope, value) {
-        return codes::failure(codes::kind_of_sdk_code(&code), &code, message);
+    if let Some((kind, code, message)) = natives::sdk_error_parts(scope, value) {
+        return codes::failure(kind, &code, message);
     }
     let text = describe_value(scope, value);
     if value.is_native_error() && text.contains("Maximum call stack size exceeded") {
