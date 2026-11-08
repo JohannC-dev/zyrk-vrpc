@@ -202,6 +202,49 @@ fn revision(db: &Connection, hour: i64) -> Result<Option<Revision>> {
 /// hour first. Hours already indexed at their current revision are skipped, so the
 /// command is idempotent and can be interrupted and rerun; an hour whose revision
 /// changed (rewritten by a binary that does not maintain the table) is reindexed.
+/// About an hour of 10 s waits behind seals holding the write lock.
+const MAX_BUSY_RETRIES: u32 = 360;
+
+fn is_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(cause.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(code, _))
+                if matches!(code.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+    })
+}
+
+/// Indexes one hour if its revision holds; `None` when it changed twice while being read.
+fn index_one(
+    dir: &Path,
+    db: &Connection,
+    store: &mut Store,
+    hour: i64,
+) -> Result<Option<(String, u64)>> {
+    let mut indexed = None;
+    for attempt in 0..2 {
+        if attempt > 0 {
+            *store = Store::open(dir)?;
+        }
+        let Some(before) = revision(db, hour)? else {
+            break;
+        };
+        if !store.hours.contains_key(&hour) || revision(&store.db, hour)? != Some(before.clone()) {
+            continue;
+        }
+        let rows = hour_trades(store, hour)?;
+        let tx =
+            rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+        if revision(&tx, hour)? != Some(before.clone()) {
+            continue;
+        }
+        let n = insert_hour(&tx, hour, rows.iter().map(|(w, t)| (*w, t)))?;
+        tx.commit()?;
+        indexed = Some((before.0, n));
+        break;
+    }
+    Ok(indexed)
+}
+
 /// Beside the live writer, an hour replaced or removed while it was being read is
 /// retried once on a fresh snapshot, then left to the next run or to the writer.
 pub fn migrate(dir: &Path, max_hours: Option<usize>) -> Result<Value> {
@@ -220,32 +263,21 @@ pub fn migrate(dir: &Path, max_hours: Option<usize>) -> Result<Value> {
     let mut store = Store::open(dir)?;
     for &hour in todo.iter().take(max_hours.unwrap_or(usize::MAX)) {
         let t0 = Instant::now();
-        let mut indexed = None;
-        for attempt in 0..2 {
-            if attempt > 0 {
-                store = Store::open(dir)?;
+        // A seal can hold the write lock longer than busy_timeout: wait for it, the hour stays to do.
+        let mut waited = 0u32;
+        let indexed = loop {
+            match index_one(dir, &db, &mut store, hour) {
+                Err(e) if is_busy(&e) && waited < MAX_BUSY_RETRIES => {
+                    waited += 1;
+                    eprintln!(
+                        "{}",
+                        json!({"wallet_trades_busy_retry": waited, "hour": hour})
+                    );
+                    std::thread::sleep(std::time::Duration::from_secs(10));
+                }
+                other => break other?,
             }
-            let Some(before) = revision(&db, hour)? else {
-                break;
-            };
-            if !store.hours.contains_key(&hour)
-                || revision(&store.db, hour)? != Some(before.clone())
-            {
-                continue;
-            }
-            let rows = hour_trades(&mut store, hour)?;
-            let tx = rusqlite::Transaction::new_unchecked(
-                &db,
-                rusqlite::TransactionBehavior::Immediate,
-            )?;
-            if revision(&tx, hour)? != Some(before.clone()) {
-                continue;
-            }
-            let n = insert_hour(&tx, hour, rows.iter().map(|(w, t)| (*w, t)))?;
-            tx.commit()?;
-            indexed = Some((before.0, n));
-            break;
-        }
+        };
         let Some((name, n)) = indexed else {
             raced += 1;
             continue;
@@ -269,4 +301,24 @@ pub fn migrate(dir: &Path, max_hours: Option<usize>) -> Result<Value> {
         json!({"hours_indexed": hours, "trades": trades, "hours_changed_during_read": raced,
         "hours_remaining": remaining, "ready": ready(&db)?, "seconds": started.elapsed().as_secs_f64()}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_held_write_lock_is_reported_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("i.sqlite");
+        let a = rusqlite::Connection::open(&path).unwrap();
+        a.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE t(x); BEGIN IMMEDIATE; INSERT INTO t VALUES(1);",
+        )
+        .unwrap();
+        let b = rusqlite::Connection::open(&path).unwrap();
+        b.busy_timeout(std::time::Duration::from_millis(1)).unwrap();
+        let e = anyhow::Error::from(b.execute_batch("BEGIN IMMEDIATE").unwrap_err())
+            .context("indexing");
+        assert!(super::is_busy(&e));
+        assert!(!super::is_busy(&anyhow::anyhow!("other")));
+    }
 }
