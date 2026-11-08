@@ -166,7 +166,7 @@ fn context_has_the_sdk_shape() {
     assert_eq!(
         ran.ok()["shape"],
         json!({
-            "execution": { "id": "string", "workflow": "string", "version": "string", "attempt": "number" },
+            "execution": { "id": "string", "workflow": "string", "program": "string", "version": "string", "attempt": "number" },
             "data": { "walletTrades": "function", "tokenTrades": "function", "tokenTotals": "function", "volumeSearch": "function" },
             "state": { "get": "function", "set": "function", "delete": "function" },
             "jobs": { "start": "function", "wait": "function", "result": "function", "continue": "function" },
@@ -176,7 +176,7 @@ fn context_has_the_sdk_shape() {
     );
     assert_eq!(
         ran.ok()["execution"],
-        json!({ "id": "exec-1", "workflow": "wf-1", "version": "v1", "attempt": 1 })
+        json!({ "id": "exec-1", "workflow": "wf-1", "program": "prog", "version": "v1", "attempt": 1 })
     );
     assert_eq!(ran.ok()["frozen"], true);
 }

@@ -274,6 +274,7 @@ fn run_execution(
     let execution_text = serde_json::json!({
         "id": request.execution.id,
         "workflow": request.execution.workflow,
+        "program": request.execution.program,
         "version": request.execution.version,
         "attempt": request.execution.attempt,
     })

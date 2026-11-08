@@ -284,6 +284,7 @@
       execution: freeze({
         id: execution.id,
         workflow: execution.workflow,
+        program: execution.program,
         version: execution.version,
         attempt: execution.attempt,
       }),

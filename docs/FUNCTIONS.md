@@ -172,7 +172,15 @@ l'itérateur s'en charge.
 
 Chaque `next()` de l'itérateur lit **une heure** et renvoie un `HourBatch` :
 pas de page de 1 000, pas de curseur. Sortez de la boucle (`break`) pour
-arrêter de lire. Les heures sans donnée pour votre lecture sont sautées.
+arrêter de lire. Les heures sans donnée pour votre lecture sont sautées, sauf
+une heure de la fenêtre qui a un **trou de couverture** : avec `allowPartial`,
+elle arrive quand même, vide (`length: 0`) et `complete: false`, pour que vous
+voyiez ce que la fenêtre ne couvre pas.
+
+`hour` est l'heure du **fichier** où les trades sont rangés. Le fournisseur
+range un trade à sa réception : quelques trades d'un lot peuvent porter un
+`timeMs` juste en dehors de cette heure (toujours dans votre fenêtre). Les lots
+arrivent par `hour` croissante.
 
 Dans un lot, l'entrée `i` de chaque tableau décrit le trade `i`. Les lignes
 sont dans l'ordre du fournisseur `(heure, ligne, opération)`. Les tableaux sont
@@ -181,7 +189,7 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 
 | Champ                                               | Type                         | Sens                                                                       |
 | --------------------------------------------------- | ---------------------------- | -------------------------------------------------------------------------- |
-| `hour`                                              | `number`                     | numéro d'heure : `hour * 3 600 000` est sa première milliseconde           |
+| `hour`                                              | `number`                     | heure du fichier : `hour * 3 600 000` est sa première milliseconde         |
 | `source`                                            | `"sealed" \| "live"`         | heure scellée (définitive) ou ouverte                                      |
 | `complete`                                          | `boolean`                    | ni trou ni opération rejetée dans cette heure pour cette lecture           |
 | `skipped`                                           | `number`                     | opérations rejetées (non normalisables), absentes du lot                   |
@@ -197,8 +205,9 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 | `tokenRaw`, `quoteRaw`                              | `BigUint64Array`             | montants entiers exacts                                                    |
 | `tokenDecimals`, `quoteDecimals`                    | `Uint8Array`                 | décimales                                                                  |
 | `tokenAmount`, `quoteAmount`                        | `Float64Array`               | montants avec décimales appliquées (pratiques, arrondis)                   |
+| `price`                                             | `Float64Array`               | prix brut du fournisseur (quote par token), souvent le seul présent        |
 | `priceSol`, `priceUsd`, `quotePriceUsd`, `usdValue` | `Float64Array`               | prix **fournis par le fournisseur, non validés**, pas des prix d'exécution |
-| `signatures?`                                       | `string[]`                   | seulement avec `withSignatures: true`                                      |
+| `signatures?`                                       | `(string \| null)[]`         | seulement avec `withSignatures: true` ; `null` si non conservée            |
 
 Les index de `addresses` sont propres à **chaque lot** : gardez l'adresse
 (`addresses[i]`), pas l'index, d'un lot à l'autre. Pour tester beaucoup de
@@ -236,8 +245,8 @@ export default defineProgram({
 
 Une seule lecture de 7 jours sur un wallet actif et ses 60 tokens prend
 environ **6 ms de décodage** côté programme, contre environ 1 s en 0.1
-(QuickJS et JSON). Voir `funrun/bench/` pour la mesure et la façon de la
-refaire.
+(JSON et QuickJS). Voir `funrun/bench/` pour la mesure et la façon de la
+refaire, y compris à travers le vrai service (`service.mjs`).
 
 ## Aides de lecture
 
@@ -297,6 +306,19 @@ Un `JobResult` vaut :
 - 32 travaux au plus par exécution, profondeur 16. Les travaux partagent le
   **budget du workflow** de leur parent (60 s de CPU, 1 GiB lu, 256 tentatives
   au total).
+- Un travail **démarre tout de suite**, sans attendre la fin de son parent.
+  Son id est **déterministe** : l'id du parent et le rang de l'appel
+  (`0`, `1`, `2`… dans l'ordre des `ctx.jobs.start` de l'exécution). Si le
+  parent est relancé (nouvelle tentative après une panne), son `n`-ième
+  `jobs.start` retrouve le même travail : pas de doublon, et un travail déjà
+  fini n'est pas recalculé (`wait` rend son résultat tout de suite). Gardez
+  donc le même ordre de lancement d'une tentative à l'autre.
+- Un parent qui échoue pour de bon (sans nouvelle tentative) ou qui est annulé
+  annule les travaux qu'il a lancés et qui tournent encore. Une nouvelle
+  tentative du parent, elle, les garde.
+- Au plus 7 exécutions d'un compte attendent dans `wait` en même temps (une
+  place reste toujours libre pour les travaux attendus) ; au-delà, `wait`
+  lève `job_wait_limit`, rattrapable.
 - `onComplete: "nom"` appelle en plus cette fonction à la fin du travail, avec
   `{ kind: "completion", executionId, status }`.
 - `ctx.invoke` reste l'outil pour un appel immédiat, dans la même exécution,
@@ -345,8 +367,15 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
 ] }
 ```
 
-- `trade` et `volume` portent l'opération au format JSON de l'API publique.
-  `operationTradeId(op)` donne son id au format des colonnes (`"hour:line:op"`).
+- `trade` et `volume` portent l'opération au format JSON de l'API publique,
+  avec `id` = `"hour:line:op"`, **le même identifiant que dans les colonnes**
+  (`tradeId(batch, i)`) : un trade reçu en direct et relu plus tard dans
+  l'historique se reconnaît. `operationTradeId(op)` le lit.
+- Les livraisons d'**un même abonnement** sont traitées **une à la fois, dans
+  l'ordre** : la suivante attend que la précédente soit finie, nouvelles
+  tentatives et `continue` compris. Des abonnements différents, les travaux
+  lancés à la main et les grilles tournent, eux, en parallèle (8 exécutions
+  par compte).
 - `interval` : `{ kind: "interval", scheduledAt }`. Prix : `priceVariation`
   (`signal`), `priceStatus` (`status`) et des `gap` dédiés (`price_coverage`,
   `lease_recovery`…), comme dans les [signaux en direct](PRICE_SIGNALS_LIVE.md).
@@ -355,6 +384,8 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
 - 64 abonnements par programme, dont 8 abonnements de prix par compte au plus.
 - Une erreur non rattrapée met l'abonnement en pause ; `inspect` l'affiche,
   redéployer ou remplacer l'abonnement le réactive.
+- Les baux des abonnements de prix sont enregistrés : après un redémarrage du
+  service, un bail encore valide ne produit pas de `gap` `lease_recovery`.
 
 ## État, versions et migrations
 
@@ -362,13 +393,19 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
   par programme, 1 MiB par valeur**. `get` renvoie `null` pour une clé absente.
 - Les effets d'une exécution (état, abonnements) sont validés **avec** son
   résultat : si elle échoue, rien n'est appliqué. Les travaux lancés par
-  `ctx.jobs.start` démarrent tout de suite et ne sont pas annulés par l'échec
-  du parent. `ctx.emit` est provisoire : il peut être reçu avant un échec ou
-  une nouvelle tentative.
-- Plusieurs exécutions d'un même programme tournent en parallèle (grilles de
-  travaux). Chaque `set` remplace la valeur entière de la clé : si deux travaux
-  parallèles écrivent la même clé, le dernier validé gagne. Donnez une clé par
-  travail, ou faites agréger les résultats par le parent (`ctx.jobs.wait`).
+  `ctx.jobs.start` démarrent tout de suite ; ils sont gardés si le parent est
+  réessayé, et annulés s'il échoue pour de bon. `ctx.emit` est provisoire : il
+  peut être reçu avant un échec ou une nouvelle tentative.
+- Plusieurs exécutions d'un même programme tournent en parallèle (jusqu'à 8
+  par compte : travaux lancés à la main, grilles). Une exécution réussie écrit
+  seulement les clés qu'elle a modifiées ; chaque `set` remplace la valeur
+  entière de la clé, et si deux exécutions parallèles écrivent la même clé,
+  **la dernière validée gagne**. Exemple : deux travaux lisent la clé
+  `watchlist` (`["A"]`), l'un ajoute `B`, l'autre `C`, et chacun écrit sa
+  liste ; il reste `["A","B"]` ou `["A","C"]`, jamais les deux. Donnez une clé
+  par élément (`watch:B`, `watch:C`), ou faites agréger par le parent
+  (`ctx.jobs.wait`), ou passez par un abonnement : ses livraisons sont
+  traitées une à une, dans l'ordre.
 - La version d'un programme est le SHA-256 de son bundle. Une exécution et ses
   travaux gardent la version de leur lancement.
 - Changer `stateVersion` exige une fonction `migration` qui reçoit
@@ -383,22 +420,29 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
 Un appel `ctx` qui échoue lève une `Error` avec un **`code` stable**. Testez le
 code, jamais le message (qui peut changer). Codes actuels :
 
-| Code                       | Quand                                               | Que faire                                     |
-| -------------------------- | --------------------------------------------------- | --------------------------------------------- |
-| `invalid_window`           | fenêtre invalide (vide, > 31 jours, négative)       | corriger `sinceMs`/`untilMs`                  |
-| `partial_coverage`         | heure incomplète sans `allowPartial`                | `allowPartial: true` et lire `batch.complete` |
-| `history_preparing`        | historique encore en préparation (`retryAfterMs`)   | réessayer plus tard                           |
-| `storage_busy`             | stockage momentanément occupé (`retryAfterMs`)      | réessayer                                     |
-| `history_unavailable`      | historique indisponible                             | échouer ou réessayer plus tard                |
-| `invalid_argument`         | argument hors contrat (clé, nom, abonnement…)       | corriger l'appel                              |
-| `unknown_function`         | `jobs.start`/`invoke` vers une fonction inexistante | corriger le nom                               |
-| `execution_not_found`      | `jobs.result`/`wait` sur un id inconnu ou expiré    |                                               |
-| `state_value_too_large`    | valeur d'état > 1 MiB                               | découper                                      |
-| `state_limit`              | état total > 32 MiB                                 | supprimer des clés                            |
-| `children_limit`           | plus de 32 travaux lancés                           | regrouper                                     |
-| `subscription_limit`       | plus de 64 abonnements                              |                                               |
-| `price_subscription_limit` | plus de 8 abonnements de prix                       |                                               |
-| `output_limit`             | résultat + logs + emits > 64 KiB                    | réduire la sortie                             |
+| Code                                                                                               | Quand                                               | Que faire                                     |
+| -------------------------------------------------------------------------------------------------- | --------------------------------------------------- | --------------------------------------------- |
+| `invalid_window`                                                                                   | fenêtre invalide (vide, > 31 jours, négative)       | corriger `sinceMs`/`untilMs`                  |
+| `partial_coverage`                                                                                 | heure incomplète sans `allowPartial`                | `allowPartial: true` et lire `batch.complete` |
+| `history_preparing`                                                                                | historique encore en préparation (`retryAfterMs`)   | réessayer plus tard                           |
+| `storage_busy`                                                                                     | stockage momentanément occupé (`retryAfterMs`)      | réessayer                                     |
+| `history_unavailable`                                                                              | historique indisponible                             | échouer ou réessayer plus tard                |
+| `invalid_argument`                                                                                 | argument hors contrat (type, taille d'un appel)     | corriger l'appel                              |
+| `invalid_sdk_request`                                                                              | clé, nom ou abonnement refusé par le service        | corriger l'appel                              |
+| `unknown_function`                                                                                 | `jobs.start`/`invoke` vers une fonction inexistante | corriger le nom                               |
+| `execution_not_found`                                                                              | `jobs.result`/`wait` sur un id inconnu ou expiré    |                                               |
+| `state_value_too_large`                                                                            | valeur d'état > 1 MiB                               | découper                                      |
+| `state_too_large`                                                                                  | état total > 32 MiB                                 | supprimer des clés                            |
+| `child_execution_limit`                                                                            | plus de 32 travaux lancés, ou profondeur 16         | regrouper                                     |
+| `job_wait_limit`                                                                                   | plus de 7 exécutions du compte dans `wait`          | attendre autrement, ou moins de niveaux       |
+| `continuation_already_requested`                                                                   | deuxième `ctx.jobs.continue` dans une exécution     | un seul par exécution                         |
+| `subscription_limit`                                                                               | plus de 64 abonnements                              |                                               |
+| `price_subscription_limit`                                                                         | plus de 8 abonnements de prix                       |                                               |
+| `output_limit`                                                                                     | résultat + logs + emits > 64 KiB                    | réduire la sortie                             |
+| `read_limit`                                                                                       | plus de 256 MiB d'historique lu                     | lire moins, ou `continue`                     |
+| `op_limit` / `rpc_limit`                                                                           | plus de 10 000 appels `ctx`                         | regrouper                                     |
+| `query_work_limit`                                                                                 | `volumeSearch`/`tokenTotals` trop coûteux           | fenêtre plus courte                           |
+| `invalid_parameter`, `invalid_limit`, `invalid_amount`, `invalid_cursor`, `usd_volume_unavailable` | paramètre refusé par `volumeSearch`                 | corriger les paramètres                       |
 
 ```ts
 import { isSdkError } from "@johannc-dev/zyrk";
@@ -413,8 +457,12 @@ try {
 }
 ```
 
-Non rattrapée, l'erreur fait échouer l'exécution. Les limites globales (CPU,
-mémoire, durée, octets lus, budget du workflow) arrêtent l'exécution et ne se
+Non rattrapée, l'erreur fait échouer l'exécution **avec la nature de l'erreur**
+(colonne `kind` ci-dessous) : une limite reste une limite (`limit`, pas de
+nouvelle tentative), une panne reste une panne (`infrastructure`, réessayée),
+même si votre code l'a rattrapée puis relancée. Une erreur que vous créez
+vous-même avec un `code` reste une erreur de programme. Les limites globales
+(CPU, mémoire, durée, budget du workflow) arrêtent l'exécution et ne se
 rattrapent pas.
 
 ### Échec d'une exécution
@@ -426,9 +474,22 @@ Une exécution échouée porte `error: { kind, code, message }` :
 | `program`        | erreur levée par votre code, programme invalide    | non                        |
 | `limit`          | une limite atteinte (`cpu_limit`, `memory_limit`…) | non                        |
 | `infrastructure` | notre faute (crash, stockage)                      | oui, 3 tentatives au total |
-| `permission`     | compte désactivé, clé révoquée                     | non                        |
+| `permission`     | annulation, compte désactivé, clé révoquée         | non                        |
 
-Une nouvelle tentative recommence la fonction depuis le début.
+Une nouvelle tentative recommence la fonction depuis le début (ses travaux déjà
+lancés sont retrouvés, voir [Travaux parallèles](#travaux-parallèles)).
+
+Codes posés par le service : `cpu_limit`, `wall_limit`, `execution_timeout`,
+`memory_limit`, `stack_limit`, `input_limit`, `output_limit` (limit) ;
+`program_error`, `invalid_program`, `invalid_manifest`,
+`sdk_version_unsupported`, `unknown_function`, `unawaited_operation`,
+`program_stalled`, `invalid_result` (program) ; `cancelled` (permission) ;
+`sandbox_crashed`, `sandbox_killed`, `sandbox_start_failed`,
+`sandbox_capacity`, `sandbox_isolation`, `process_memory_limit`,
+`history_unavailable`, `storage_busy`, `history_preparing`, `runtime_failure`
+(infrastructure). `process_memory_limit` : le processus du compte a dépassé
+2 GiB de mémoire résidente ; il est arrêté et toutes ses exécutions en cours
+sont réessayées.
 
 ### Côté client et CLI
 
@@ -455,8 +516,9 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | Historique lu              | 256 MiB par exécution, 1 GiB par workflow             |
 | Appels `ctx` hors lectures | 10 000 par exécution                                  |
 | Fenêtre de lecture         | 31 jours                                              |
-| Exécutions en parallèle    | **8 par compte**                                      |
-| File                       | 1 000 travaux                                         |
+| Exécutions en parallèle    | **8 par compte**, dont 7 au plus dans `jobs.wait`     |
+| Mémoire du processus       | 2 GiB résidents pour le processus du compte           |
+| File                       | 1 000 travaux actifs par compte                       |
 | Travaux lancés             | 32 par exécution, profondeur 16                       |
 | Budget d'un workflow       | 60 s de CPU, 1 GiB lu, 256 tentatives                 |
 | État                       | **32 MiB par programme, 1 MiB par valeur**            |
@@ -584,7 +646,10 @@ for await (const batch of ctx.data.walletTrades(wallet, {
 
 - **`ctx.jobs.wait`** est nouveau : un travail lancé démarre tout de suite et
   peut être attendu par son parent. En 0.1, il ne démarrait qu'après la
-  réussite du parent.
+  réussite du parent. Son id est déterministe (parent + rang).
+- **Parallélisme** : jusqu'à 8 exécutions par compte, y compris d'un même
+  programme (en 0.1 : une à la fois par programme). L'état est écrit clé par
+  clé à la réussite (voir [État](#état-versions-et-migrations)).
 - **`ctx.jobs.result`** renvoie un `JobResult` (`{ id, status, result | error }`),
   plus la fiche complète de l'exécution.
 - **`ctx.execution`** gagne `workflow` et `program`.
@@ -616,9 +681,22 @@ Mêmes routes, même authentification qu'en 0.1 (`/v1/functions/…` côté gate
 | `GET /executions/{id}`         | les champs `account`, `args`, `depth`, `endedAt`, `expiresAt`, `availableAt`, `startedAt` restent permis mais ne sont plus lus par le client                                                        |
 | `POST /programs/{name}/invoke` | inchangé : `{ function, args, onComplete?, requestId }` → `202 { id, … }`                                                                                                                           |
 | erreurs                        | `{ error: "code" }` ou `{ error: { kind, code, message } }` ; `message` optionnel à côté d'un code texte                                                                                            |
+| `GET /programs/{name}`         | ajoute `stateBytes` (taille de l'état)                                                                                                                                                              |
+| `GET /health/ready`            | ajouté, sans jeton, comme `/health/live`                                                                                                                                                            |
 
-Aucune route n'est ajoutée : `ctx.jobs.wait` est une opération du sandbox
-(`HostOp::JobWait`), et `waitAll` côté client interroge `GET /executions/{id}`.
+Mesures (`usage`) : `readCalls` compte les heures lues ; `readBytes` les octets
+de colonnes lus dans THP2 (et non plus les octets JSON reçus) ; `hostOps` les
+appels `ctx` qui passent par l'orchestrateur (les lectures n'en font plus
+partie) ; `peakHeapBytes` le pic du tas V8 de l'exécution (et non plus le pic
+de mémoire du processus).
+
+Côté gateway rien ne change : mêmes routes, même jeton superviseur
+`FUNCTIONS_TOKEN`, même en-tête `x-functions-account`, mêmes statuts HTTP ;
+seule `FUNCTIONS_URL` pointe vers le service `funrun`. Le service coupe une
+requête au bout de 15 s et accepte 64 connexions à la fois, comme la 0.1.
+Aucune route n'est ajoutée pour les travaux : `ctx.jobs.wait` est une
+opération du sandbox, et `waitAll` côté client interroge
+`GET /executions/{id}`.
 
 ## Isolation
 
@@ -653,48 +731,3 @@ abandon), le CLI de bout en bout et l'exécution des exemples
 
 Le benchmark (`funrun/bench/`) refait la mesure de `docs/FUNRUN_V2.md` à partir
 de l'API publique.
-
-## Changements côté service (orchestrateur funrun)
-
-Le service `funrun` (`crates/funrun`) remplace `functions-runtime` au
-basculement. Les routes, le jeton superviseur `FUNCTIONS_TOKEN`, l'en-tête
-`x-functions-account`, les statuts HTTP et la forme des erreurs
-(`{error: {kind, code, message}}`, `{error: "invalid_request", message}`)
-restent identiques : le contrôleur et le canal `functions` de Phoenix ne
-changent pas. Seuls ces points évoluent :
-
-- **`usage` d'une exécution** : `querySteps` disparaît ; `readCalls` (nombre
-  d'heures lues) apparaît ; `readBytes` compte les octets des colonnes lues
-  dans THP2, et non plus les octets JSON reçus de Rust ; `rpcCalls` compte les appels
-  SDK qui passent par le superviseur (les lectures d'historique n'en font plus
-  partie) ; `peakMemoryBytes` est le pic du tas V8 de l'exécution, et non plus
-  le pic RSS du processus.
-- **`GET /v1/programs/{nom}`** ajoute `stateBytes` (taille de l'état).
-- **`GET /health/ready`** est ajouté (sans jeton, comme `/health/live`).
-- **`ctx.jobs.wait(ids, {timeoutMs})`** est nouveau. Il libère tout de suite
-  les enfants démarrés par l'appel, puis renvoie leurs enregistrements dans
-  l'ordre demandé, en suivant les `continue`. Au délai (par défaut : le temps
-  total restant), il renvoie l'état du moment. Au plus 7 exécutions d'un compte
-  attendent à la fois ; au-delà : code `job_wait_limit`, rattrapable.
-- **Parallélisme** : jusqu'à 8 exécutions par compte en même temps, y compris
-  d'un même programme. Les exécutions d'un programme ne sont plus sérialisées :
-  une exécution réussie écrit seulement les clés d'état qu'elle a modifiées (la
-  dernière validation gagne pour une clé) ; une exécution qui échoue n'écrit
-  rien.
-- **Limites** : état de 32 MiB par programme et 1 MiB par valeur (codes
-  `state_too_large`, `state_value_too_large`) ; file de 1 000 travaux actifs
-  **par compte** au lieu de 1 000 au total.
-- **Identifiants des enfants** : ils incluent le numéro de tentative
-  (`sha256(parent:child:{tentative}:{n})`). Les identifiants restent opaques.
-- **Nouveaux codes d'échec** : `sandbox_crashed`, `sandbox_killed`,
-  `sandbox_start_failed`, `sandbox_capacity` (infrastructure, réessayés),
-  `invalid_program`, `invalid_manifest` (programme). `page_memory_limit`,
-  `concurrent_read_limit` et `worker_exited` disparaissent ; les erreurs de
-  lecture viennent du sandbox (`invalid_window`, `partial_coverage`,
-  `history_preparing`, `storage_busy`, `history_unavailable`).
-- **Mémoire** : le plafond RSS s'applique au processus du compte (2 GiB). Le
-  dépasser arrête ce processus : toutes les exécutions du compte en cours
-  échouent avec `process_memory_limit` (infrastructure) et sont réessayées.
-- **Signaux de prix** : les baux sont enregistrés en base. Après un
-  redémarrage du service, un bail encore valide ne produit plus de `gap`
-  `lease_recovery`.

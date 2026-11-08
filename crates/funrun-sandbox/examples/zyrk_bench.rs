@@ -8,7 +8,8 @@
 //! ```
 //! Spawns the release binary with full isolation and a history fixture built
 //! from the pages, then measures a context start (`noop`), the backtest and
-//! the sandbox memory.
+//! the sandbox memory. `zyrk_bench pages.json --write-fixture out.json` only
+//! writes the history fixture (used by `funrun/bench/service.mjs`).
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -214,6 +215,17 @@ fn main() {
 
     let pages: Value = serde_json::from_str(&std::fs::read_to_string(pages_path).unwrap()).unwrap();
     let (history, rows) = fixture(&pages);
+    // `zyrk_bench pages.json --write-fixture out.json`: only the columns, for
+    // `funrun/bench/service.mjs` (the same backtest through the service).
+    if bundle_path == "--write-fixture" {
+        let out = args.get(3).expect("--write-fixture <file>");
+        std::fs::write(out, history.to_fixture_json().unwrap()).unwrap();
+        println!(
+            "{}",
+            json!({"rows": rows, "wallet": pages["wallet"], "sinceMs": pages["sinceMs"], "untilMs": pages["untilMs"]})
+        );
+        return;
+    }
     let column_bytes: u64 = history
         .wallets
         .values()
