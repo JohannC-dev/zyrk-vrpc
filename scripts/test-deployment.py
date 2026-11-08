@@ -53,6 +53,9 @@ assert runtime['image'] == 'ghcr.io/johannc-dev/token-history-funrun:abc1234'
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']
 assert 'no-new-privileges:true' in runtime['security_opt']
+# Custom AppArmor profile (docker-default + userns), never unconfined.
+assert 'apparmor=funrun' in runtime['security_opt'] and 'apparmor=unconfined' not in runtime['security_opt']
+assert (root / 'deploy/apparmor/funrun').read_text().count('profile funrun ') == 1
 assert runtime['networks'].keys() == {'backend'} and funrun_config['networks']['backend']['external']
 assert '127.0.0.1:8790/health/live' in ' '.join(runtime['healthcheck']['test'])
 # THP2 is the token-api volume, read-only here (thp2-live stays the only writer).

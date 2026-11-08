@@ -160,9 +160,9 @@ ne la déploie pas.
    - `docker version --format '{{.Server.Version}}'` : **28 ou plus**, sinon
      retirer la ligne `writable-cgroups=true` du compose (funrun retombe sur la
      surveillance de la mémoire résidente, journal `memory_cap mode=rss_watchdog`) ;
-   - `sysctl kernel.apparmor_restrict_unprivileged_userns` : si la valeur est
-     `1` (Ubuntu récent), ajouter `apparmor=unconfined` sous `security_opt`
-     dans le compose ;
+   - `sysctl kernel.apparmor_restrict_unprivileged_userns` : `1` sur Ubuntu
+     récent (Contabo, Ubuntu 26.04). Le compose utilise donc le profil
+     AppArmor `funrun` (étape 1 bis) ;
    - `sysctl user.max_user_namespaces` : doit être supérieur à 0 ;
    - `docker volume ls | grep thp2-data` : noter le **nom exact** du volume THP2
      de la ressource « rust » (Coolify le préfixe, par exemple
@@ -172,6 +172,24 @@ ne la déploie pas.
    - dans Coolify, **noter la valeur actuelle de `FUNCTIONS_URL`** de la
      gateway (adresse de l'ancien runtime) : c'est elle que le retour arrière
      remet en place (étape 9).
+1 bis. **Charger le profil AppArmor `funrun`** sur Contabo. C'est le profil
+   `docker-default` de Docker plus la seule permission `userns`, dont chaque
+   sandbox a besoin pour son namespace réseau vide (le seccomp du sandbox
+   interdit ensuite `unshare` au code invité). Sans ce profil chargé, Docker
+   refuse de démarrer le conteneur. Depuis le dépôt :
+
+   ```bash
+   scp -i ~/.ssh/contabo-vps deploy/apparmor/funrun zyrk@5.189.173.137:/tmp/funrun.apparmor
+   ssh -i ~/.ssh/contabo-vps zyrk@5.189.173.137
+   sudo install -o root -g root -m 644 /tmp/funrun.apparmor /etc/apparmor.d/funrun
+   sudo apparmor_parser -r -W /etc/apparmor.d/funrun
+   sudo aa-status | grep -w funrun   # doit afficher « funrun »
+   ```
+
+   Le fichier dans `/etc/apparmor.d` est rechargé à chaque redémarrage du
+   serveur. À refaire (même commandes) si `deploy/apparmor/funrun` change.
+   Retrait : `sudo apparmor_parser -R /etc/apparmor.d/funrun` puis supprimer
+   le fichier.
 2. **Créer la ressource** : *+ New → Docker Compose (raw)* sur le serveur
    Contabo, nom `funrun`, contenu de `deploy/funrun.compose.yml` (recopié à la
    main à chaque changement, comme pour « rust »). *Connect to predefined

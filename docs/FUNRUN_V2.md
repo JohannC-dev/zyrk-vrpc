@@ -348,10 +348,13 @@ Container rights, and why:
   build (not done).
 - **funrun runs as uid 0** in its container (3 capabilities only); it can
   write root-owned files on its writable mounts.
-- **Production host not verified**: Docker ≥ 28 for `writable-cgroups`,
-  AppArmor `apparmor_restrict_unprivileged_userns` (Ubuntu), user namespaces
-  enabled. The probe at start refuses to run otherwise; `DEPLOY.md` lists the
-  checks.
+- **Production host checked, not run**: Contabo has Docker 29.9.3 (≥ 28 for
+  `writable-cgroups`), cgroup v2, user namespaces enabled, and Ubuntu 26.04
+  with `apparmor_restrict_unprivileged_userns=1`. funrun therefore runs under
+  its own AppArmor profile `deploy/apparmor/funrun` (docker-default plus
+  `userns`), which parses on that host but has not run there yet. The probe
+  at start refuses to run if the isolation is incomplete; `DEPLOY.md` lists
+  the steps.
 - **Not tested on real production THP2 data** through funrun (synthetic store
   and captured pages only).
 - **Memory**: a cgroup OOM kills the whole account process; every execution in

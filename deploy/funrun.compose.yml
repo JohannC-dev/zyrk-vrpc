@@ -68,8 +68,11 @@ services:
       # sandbox gets its own memory.max. Docker Engine ≥ 28. Without it funrun
       # falls back to the RSS watchdog and logs `memory_cap` mode=rss_watchdog.
       - writable-cgroups=true
-      # Ubuntu hosts with kernel.apparmor_restrict_unprivileged_userns=1 also
-      # need: apparmor=unconfined (the probe fails otherwise, funrun exits).
+      # Docker's default AppArmor profile plus `userns` (deploy/apparmor/funrun):
+      # Ubuntu (Contabo runs 26.04) sets kernel.apparmor_restrict_unprivileged_userns=1
+      # and would refuse the sandboxes' user namespaces otherwise. Load the profile
+      # on the host before the first start (docs/DEPLOY.md), or the container won't start.
+      - apparmor=funrun
     cgroup: private
     # Each sandbox: up to 8 isolate threads plus V8 helper threads.
     pids_limit: 512

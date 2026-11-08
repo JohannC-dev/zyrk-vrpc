@@ -198,8 +198,10 @@ in `rust:1.91-bookworm` and run as uid 1000 in `node:24-bookworm-slim`:
   (A custom Docker profile = default + `unshare`/`clone` with
   `CLONE_NEWUSER|CLONE_NEWNET` also works, at the cost of maintaining it.)
 - On an Ubuntu host with `kernel.apparmor_restrict_unprivileged_userns=1`,
-  also `apparmor=unconfined` (or an AppArmor profile allowing `userns`);
-  `user.max_user_namespaces` must be > 0. Not tested here (no AppArmor).
+  the AppArmor profile `deploy/apparmor/funrun` (docker-default plus
+  `userns`), loaded on the host and named with `apparmor=funrun`;
+  `user.max_user_namespaces` must be > 0. The profile parses with AppArmor
+  5.0.2 (Ubuntu 26.04); not run here (no AppArmor on this host).
 - Mount the THP2 volume read-only in the funrun container.
 - Run `funrun-sandbox --probe --history-dir /thp2` once in the container:
   every check must say "permission denied" except `read_history`.
