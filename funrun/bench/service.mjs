@@ -31,14 +31,31 @@ writeFileSync(bundle, code);
 
 const fixture = join(tmp, "fixture.json");
 const data = JSON.parse(
-  execFileSync(join(release, "zyrk_bench"), [pages, "--write-fixture", fixture], {
-    encoding: "utf8",
-  }),
+  execFileSync(
+    join(release, "zyrk_bench"),
+    [pages, "--write-fixture", fixture],
+    {
+      encoding: "utf8",
+    },
+  ),
 );
 const out = execFileSync(
   join(release, "bench_service"),
-  [fixture, bundle, data.wallet, String(data.sinceMs), String(data.untilMs), runs],
+  [
+    fixture,
+    bundle,
+    data.wallet,
+    String(data.sinceMs),
+    String(data.untilMs),
+    runs,
+  ],
   { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
 );
 const report = JSON.parse(out.trim().split("\n").at(-1));
-console.log(JSON.stringify({ bundleKb: Math.round(bytes / 1024), rows: data.rows, ...report }));
+console.log(
+  JSON.stringify({
+    bundleKb: Math.round(bytes / 1024),
+    rows: data.rows,
+    ...report,
+  }),
+);

@@ -57,3 +57,35 @@ Same result in every variant: {"events":18331,"signals":60,"trades":58,"realized
 `columnsMb` counts every column of every batch (all 24 fields); the 2.1 MB of
 the design doc counted only the fields the old bench used. Neither includes
 the per-execution cost of v1 (new Node process, QuickJS load: ≈ 0.5 s).
+
+## Through the real service
+
+`service.mjs` runs the same workload end to end on funrun v2: the
+orchestrator (`crates/funrun`, HTTP API, scheduler) starts the real
+`funrun-sandbox` process with its OS isolation, the program is built with the
+SDK 0.2 build and deployed over HTTP, and each run is timed from
+`POST …/invoke` to the result read back with `GET /v1/executions/{id}`
+(polled every 2 ms). History comes from the captured pages turned into columns
+(`zyrk_bench --write-fixture`): the captured data is not a THP2 store.
+
+```sh
+cargo build --release -p funrun-sandbox --bins --examples
+cargo build --release -p funrun --examples
+(cd ../sdk && npm ci && npm run build)
+npm ci --ignore-scripts --omit=optional
+node service.mjs 5
+```
+
+Reference run (2026-11-08, this machine, release build, full isolation):
+
+```
+{"bundleKb":449,"rows":21327,"deployMs":54,"httpMedianMs":50,"httpMinMs":42,
+ "programMedianMs":43,"cpuMedianMs":44,"eightAtOnceMs":155,"sandboxRssMb":385,
+ "result":{"eligible":true,"events":18331,"realizedPnl":-0.548939614,"signals":60,"trades":58}}
+```
+
+- **50 ms** per backtest, request to result, of which 43 ms inside the
+  program (decode + compute); v1 took ≈ 1.3 s of guest work plus ≈ 0.5 s of
+  process start per execution.
+- 8 backtests at once (one per worker of the account process): 155 ms in all.
+- Same result as every variant above.
