@@ -2,6 +2,7 @@
 """Check image selection and the rendered Rust Compose configuration."""
 
 import itertools
+import re
 import json
 import os
 from pathlib import Path
@@ -42,30 +43,27 @@ assert '127.0.0.1:8787/health/live' in services['token-api']['healthcheck']['tes
 env.pop('GHCR_OWNER')
 result = subprocess.run(compose, env=env, capture_output=True, text=True)
 assert result.returncode != 0 and 'GHCR_OWNER' in result.stderr
-funrun_env = os.environ | {'GHCR_OWNER': 'johannc-dev', 'FUNRUN_SHA': 'abc1234', 'FUNCTIONS_TOKEN': 's' * 32,
-                           'INTERNAL_TOKEN': 'i' * 32, 'BACKEND_NETWORK': 'private-test', 'THP2_VOLUME': 'rust_thp2-data'}
+funrun_env = os.environ | {'FUNRUN_SHA': 'abc1234', 'FUNCTIONS_TOKEN': 's' * 32, 'INTERNAL_TOKEN': 'i' * 32}
 funrun_compose = ['docker', 'compose', '-f', str(root / 'deploy/funrun.compose.yml'), 'config']
 funrun_config = json.loads(subprocess.check_output(funrun_compose + ['--format', 'json'], env=funrun_env, text=True))
-# The gateway reaches it at http://funrun:8790; the CI verifier expects the container funrun-<uuid>.
+# The gateway reaches it at http://funrun-<uuid>:8790; the CI verifier expects that container.
 assert sorted(funrun_config['services']) == ['funrun']
 runtime = funrun_config['services']['funrun']
 assert runtime['image'] == 'ghcr.io/johannc-dev/token-history-funrun:abc1234'
+# Only three variables: the CI-set tag and two secrets (Coolify lists every ${VAR}).
+funrun_vars = set(re.findall(r'\$\{([A-Z_]+)', (root / 'deploy/funrun.compose.yml').read_text()))
+assert funrun_vars == {'FUNRUN_SHA', 'FUNCTIONS_TOKEN', 'INTERNAL_TOKEN'}, funrun_vars
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']
 assert 'no-new-privileges:true' in runtime['security_opt']
 # Custom AppArmor profile (docker-default + userns), never unconfined.
 assert 'apparmor=funrun' in runtime['security_opt'] and 'apparmor=unconfined' not in runtime['security_opt']
 assert (root / 'deploy/apparmor/funrun').read_text().count('profile funrun ') == 1
+assert runtime['environment'].get('FUNRUN_ALLOW_WEAK_ISOLATION') in (None, '0')
 assert runtime['networks'].keys() == {'backend'} and funrun_config['networks']['backend']['external']
 assert '127.0.0.1:8790/health/live' in ' '.join(runtime['healthcheck']['test'])
 # THP2 is the token-api volume, read-only here (thp2-live stays the only writer).
 thp2 = [mount for mount in runtime['volumes'] if mount['source'] == 'thp2-data']
 assert len(thp2) == 1 and thp2[0]['read_only']
-assert funrun_config['volumes']['thp2-data'] == {'name': 'rust_thp2-data', 'external': True}
-funrun_env.pop('THP2_VOLUME')
-result = subprocess.run(funrun_compose, env=funrun_env, capture_output=True, text=True)
-# Coolify refuses ${VAR:?} in external names: an unset THP2_VOLUME is only a warning here,
-# and `up` then fails on a missing external volume.
-assert 'THP2_VOLUME' in result.stderr
-assert funrun_config['networks']['backend']['name'] == 'private-test'
+assert funrun_config['volumes']['thp2-data']['external']
 print('Deployment configuration checks passed')

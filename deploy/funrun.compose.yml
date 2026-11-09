@@ -1,84 +1,62 @@
-# funrun v2 (replaces deploy/functions.compose.yml at cutover). Coolify
-# « Docker Compose » resource on the backend network shared with gateway and
-# token-api. No public port: the gateway reaches it at http://funrun:8790.
-# Not deployed automatically: see docs/FUNRUN_V2.md, section Deployment.
+# funrun v2 on Contabo: Coolify « Docker Compose (raw) » resource, pasted as is
+# (docs/DEPLOY.md). Three variables only:
+#   FUNRUN_SHA       image tag, set by the CI at each deploy
+#   FUNCTIONS_TOKEN  same value as the gateway's
+#   INTERNAL_TOKEN   same value as the « rust » resource's
+# Everything else is fixed here for this host (container, volume and network
+# names of the « rust » resource 6u5xevgcihosduqswjogl2jl and of the gateway).
+# The image sets HOST, PORT, FUNRUN_DB, FUNRUN_THP2_DIR, FUNRUN_RUN_DIR and the
+# binary paths (crates/funrun/Dockerfile); other settings use funrun's defaults.
 #
-# At start funrun runs `funrun-sandbox --probe` as a real sandbox would (own
-# uid, cgroup, --netns required) and exits non-zero if the isolation is not
-# complete: check the logs (`sandbox_probe`, `memory_cap`, `fatal`).
+# At start funrun runs `funrun-sandbox --probe` as a real sandbox would and exits
+# if the isolation is incomplete (logs: `sandbox_probe`, `memory_cap`, `fatal`).
 services:
   funrun:
-    image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-funrun:${FUNRUN_SHA:?}
+    image: ghcr.io/johannc-dev/token-history-funrun:${FUNRUN_SHA}
     environment:
-      FUNCTIONS_TOKEN: ${FUNCTIONS_TOKEN:?}
-      INTERNAL_TOKEN: ${INTERNAL_TOKEN:?}
-      RUST_API_URL: ${RUST_API_URL:-http://token-api:8787}
-      GATEWAY_URL: ${GATEWAY_URL:-http://gateway:4000}
-      HOST: 0.0.0.0
-      PORT: 8790
-      FUNRUN_DB: /data/funrun/funrun.sqlite
-      # The THP2 volume of the token-api resource, read by the sandboxes only.
-      FUNRUN_THP2_DIR: /thp2/thp2
-      FUNRUN_RUN_DIR: /tmp/funrun
-      FUNRUN_SANDBOX_BIN: /usr/local/bin/funrun-sandbox
-      # One funrun-live-index process publishes the open live hours for every
-      # sandbox (read-only for them). It must be a tmpfs: ~1 MB/s of deltas and
-      # an ~80 MB rewrite per open hour every minute (counts in FUNRUN_MEM_LIMIT).
+      FUNCTIONS_TOKEN: ${FUNCTIONS_TOKEN}
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN}
+      RUST_API_URL: http://token-api-6u5xevgcihosduqswjogl2jl:8787
+      GATEWAY_URL: http://rb9wdjhqnuvlvgdjjatsky44:4000
+      # One funrun-live-index process publishes the open hours for every sandbox
+      # (read-only for them), on the tmpfs below.
       FUNRUN_LIVE_INDEX_DIR: /run/funrun-live
-      # One sandbox process per account, up to 8 executions each. Size
-      # FUNRUN_MEM_LIMIT with FUNRUN_MAX_SANDBOXES × FUNRUN_SANDBOX_RSS_BYTES in mind
-      # (each sandbox is hard-capped at FUNRUN_SANDBOX_RSS_BYTES; the container at FUNRUN_MEM_LIMIT).
-      FUNRUN_MAX_SANDBOXES: ${FUNRUN_MAX_SANDBOXES:-4}
-      FUNRUN_SANDBOX_RSS_BYTES: ${FUNRUN_SANDBOX_RSS_BYTES:-2147483648}
-      FUNRUN_MAX_RUNNING: ${FUNRUN_MAX_RUNNING:-16}
-      FUNRUN_SANDBOX_IDLE_MS: ${FUNRUN_SANDBOX_IDLE_MS:-300000}
-      # Each live sandbox runs as its own uid in [BASE, BASE + COUNT).
-      FUNRUN_SANDBOX_UID_BASE: ${FUNRUN_SANDBOX_UID_BASE:-1000000000}
-      FUNRUN_SANDBOX_UID_COUNT: ${FUNRUN_SANDBOX_UID_COUNT:-1024}
-      # Per-sandbox memory.max needs writable-cgroups below; "off" = RSS watchdog only.
-      FUNRUN_CGROUP_ROOT: ${FUNRUN_CGROUP_ROOT:-/sys/fs/cgroup}
-      # Never "1" here: it accepts weak sandboxes and ignores a failed probe.
-      FUNRUN_ALLOW_WEAK_ISOLATION: "0"
+      # Up to 4 account sandboxes (2 GiB cap each) and 16 executions at once:
+      # fits mem_limit. Raise mem_limit with them.
+      FUNRUN_MAX_SANDBOXES: "4"
+      FUNRUN_MAX_RUNNING: "16"
     volumes:
       - type: volume
         source: funrun-data
         target: /data/funrun
+      # THP2 store of token-api, read-only (thp2-live stays the only writer).
       - type: volume
         source: thp2-data
         target: /thp2
         read_only: true
     networks: ["backend"]
     read_only: true
-    # Sandbox sockets live here (FUNRUN_RUN_DIR=/tmp/funrun).
+    # /tmp: sandbox sockets. /run/funrun-live: live index (~80 MB per open hour).
     tmpfs: ["/tmp:size=16m,mode=1777", "/run/funrun-live:size=512m,mode=0755"]
-    # uid 0 in the image, but only these capabilities (see crates/funrun/Dockerfile):
-    # SETUID/SETGID: start each sandbox as its account's uid (setgroups, setresgid, setresuid).
-    # KILL: kill a sandbox that does not answer (it runs as another uid).
+    # uid 0 in the image, but only these capabilities:
+    # SETUID/SETGID start each sandbox as its account's uid; KILL stops a stuck one.
     cap_drop: ["ALL"]
     cap_add: ["SETUID", "SETGID", "KILL"]
     security_opt:
-      # Docker's default seccomp profile refuses unshare(CLONE_NEWUSER|CLONE_NEWNET):
-      # sandboxes would have no network namespace. Each sandbox installs its own,
-      # much stricter seccomp filter before running guest code.
+      # Docker's seccomp profile refuses the sandboxes' unshare(CLONE_NEWUSER|NEWNET);
+      # each sandbox installs its own, much stricter filter before guest code runs.
       - seccomp=unconfined
-      # Nothing in the container can gain privileges through exec (setuid
-      # binaries, file capabilities); Landlock and seccomp need it anyway.
       - no-new-privileges:true
-      # A writable cgroup v2 tree (container-only, cgroup namespace) so that each
-      # sandbox gets its own memory.max. Docker Engine ≥ 28. Without it funrun
-      # falls back to the RSS watchdog and logs `memory_cap` mode=rss_watchdog.
+      # Per-sandbox memory.max in a container-only cgroup tree (Docker ≥ 28).
       - writable-cgroups=true
-      # Docker's default AppArmor profile plus `userns` (deploy/apparmor/funrun):
-      # Ubuntu (Contabo runs 26.04) sets kernel.apparmor_restrict_unprivileged_userns=1
-      # and would refuse the sandboxes' user namespaces otherwise. Load the profile
-      # on the host before the first start (docs/DEPLOY.md), or the container won't start.
+      # docker-default + `userns` (deploy/apparmor/funrun), loaded on the host first:
+      # Ubuntu 26.04 refuses user namespaces to profiles without it.
       - apparmor=funrun
     cgroup: private
-    # Each sandbox: up to 8 isolate threads plus V8 helper threads.
     pids_limit: 512
-    mem_limit: ${FUNRUN_MEM_LIMIT:-6g}
-    memswap_limit: ${FUNRUN_MEM_LIMIT:-6g}
-    cpus: ${FUNRUN_CPUS:-4}
+    mem_limit: 6g
+    memswap_limit: 6g
+    cpus: 4
     restart: unless-stopped
     stop_grace_period: 40s
     healthcheck:
@@ -90,12 +68,9 @@ services:
 networks:
   backend:
     external: true
-    # Coolify only accepts ${NAME} or ${NAME:-default} in external names.
-    name: ${BACKEND_NETWORK:-coolify}
+    name: coolify
 volumes:
   funrun-data: {}
   thp2-data:
     external: true
-    # Coolify prefixes volume names with the resource id: copy the real name of
-    # the token-api resource volume (docker volume ls | grep thp2-data).
-    name: ${THP2_VOLUME}
+    name: 6u5xevgcihosduqswjogl2jl_thp2-data

@@ -200,16 +200,14 @@ ne la déploie pas.
 
    | Variable | Valeur |
    | --- | --- |
-   | `GHCR_OWNER` | propriétaire GitHub en minuscules (`johannc-dev`) |
-   | `FUNRUN_SHA` | n'importe quel SHA pour l'instant ; la CI le remplace au premier déploiement |
+   | `FUNRUN_SHA` | `0` pour l'instant ; la CI le remplace à chaque déploiement |
    | `FUNCTIONS_TOKEN` | **la même valeur** que `FUNCTIONS_TOKEN` de la gateway (32 octets au moins) |
    | `INTERNAL_TOKEN` | **la même valeur** que `INTERNAL_TOKEN` de la ressource « rust » |
-   | `RUST_API_URL` | `http://token-api-<uuid rust>:8787` (nom relevé à l'étape 1) |
-   | `GATEWAY_URL` | `http://<conteneur gateway>:4000` |
-   | `BACKEND_NETWORK` | le réseau prédéfini partagé avec la gateway et token-api (le même que leurs ressources, `coolify` par défaut) |
-   | `THP2_VOLUME` | nom exact du volume THP2 relevé à l'étape 1 |
-   | `FUNRUN_MEM_LIMIT` | `6g` par défaut ; garder ≥ `FUNRUN_MAX_SANDBOXES` × 2 GiB si on monte `FUNRUN_MAX_SANDBOXES` |
-   | `FUNRUN_MAX_SANDBOXES`, `FUNRUN_CPUS` | défauts `4` et `4` (facultatifs) |
+
+   C'est tout. Les noms du conteneur token-api, de la gateway, du volume THP2
+   et du réseau sont écrits en dur dans `deploy/funrun.compose.yml` pour
+   Contabo ; s'ils changent (ressource recréée), corriger le fichier. Les
+   réglages (4 sandbox, 16 exécutions, 6 Go, 4 cœurs) s'y changent aussi.
 
    Le volume de données `funrun-data` (base SQLite `/data/funrun/funrun.sqlite`)
    est créé par le compose ; rien à préparer. **Jamais**
