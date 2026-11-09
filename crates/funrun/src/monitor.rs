@@ -1,8 +1,13 @@
-//! What the operator sees of the service (`GET /admin/snapshot`, polled by
-//! the gateway and shown on the dashboard's admin page): health, capacity,
-//! recent problems and a short trend. Everything kept here is in memory and
-//! bounded; per-account daily outcomes are persisted by
-//! [`crate::store::Store::measure`].
+//! What the operator sees of the service (`GET /admin/snapshot`, fetched
+//! through the gateway only while the dashboard's admin page is open):
+//! health, capacity, recent problems and a short trend.
+//!
+//! funrun keeps this history itself, bounded: the trend and the recent
+//! failures and incidents live here in memory and are written to SQLite
+//! about once a minute ([`Monitor::pending`], `Store::ops_save`), then
+//! reloaded at start ([`Monitor::restore`]), so a restart (the incident one
+//! most wants to see) loses at most a minute. Per-account daily outcomes are
+//! persisted by [`crate::store::Store::measure`].
 //!
 //! Every incident recorded here is also written with [`log_event`], so the
 //! container logs carry the same story. Nothing kept or returned holds guest
@@ -12,7 +17,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::{Failure, Kind, log_event};
@@ -151,8 +156,8 @@ impl EndingCounts {
 }
 
 /// One 5-minute bucket of the trend.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Bucket {
     /// Start of the bucket (ms).
     pub t: i64,
@@ -174,7 +179,7 @@ pub struct Bucket {
 
 /// A recent execution failure or service incident. Repeats within
 /// [`COLLAPSE_MS`] bump `count` and `updatedAt`.
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
     /// Unique across restarts: `<process start>-<serial>`.
@@ -184,18 +189,28 @@ pub struct Entry {
     /// Failure: its [`Ending::name`]. Incident: the log event.
     pub kind: String,
     pub code: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<String>,
-    #[serde(skip_serializing_if = "String::is_empty")]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
     pub count: u64,
     /// Last time a repeat was written to the log.
-    #[serde(skip)]
+    #[serde(skip, default)]
     pub logged_at: i64,
+    /// Change number ([`next_rev`]): what [`Monitor::pending`] saves next.
+    #[serde(skip, default)]
+    pub rev: u64,
+}
+
+/// Increasing change numbers of entries (changes happen under the
+/// monitor's lock, so a save sees each one exactly once).
+fn next_rev() -> u64 {
+    static REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -229,6 +244,17 @@ struct Inner {
     incident_counts: std::collections::BTreeMap<String, u64>,
     probe: Option<Probe>,
     live: LiveIndexState,
+    /// When [`Monitor::pending`] last ran.
+    saved_at: i64,
+    /// Entries with a higher [`Entry::rev`] are not saved yet.
+    saved_rev: u64,
+}
+
+/// What changed since the last save: buckets that may have moved, and
+/// failures (`"failure"`) and incidents (`"incident"`) updated since.
+pub struct Pending {
+    pub buckets: Vec<Bucket>,
+    pub entries: Vec<(&'static str, Entry)>,
 }
 
 pub struct Monitor {
@@ -301,6 +327,7 @@ fn collapse(
     let mut entry = ring.remove(position).expect("position in range");
     entry.count += 1;
     entry.updated_at = now;
+    entry.rev = next_rev();
     update(&mut entry);
     ring.push_back(entry);
     true
@@ -438,6 +465,7 @@ impl Monitor {
                 message: String::new(),
                 count: 1,
                 logged_at: now,
+                rev: next_rev(),
             },
         );
         drop(inner);
@@ -508,6 +536,7 @@ impl Monitor {
                         message: message.clone(),
                         count: 1,
                         logged_at: now,
+                        rev: next_rev(),
                     },
                 );
             }
@@ -559,6 +588,81 @@ impl Monitor {
 
     pub fn incidents(&self) -> Vec<Entry> {
         self.lock().incidents.iter().rev().cloned().collect()
+    }
+
+    /// What to write since the previous call (the first call: everything).
+    pub fn pending(&self) -> Pending {
+        let now = now_ms();
+        let mut inner = self.lock();
+        let since = inner.saved_at;
+        inner.saved_at = now;
+        let saved_rev = inner.saved_rev;
+        let mut highest = saved_rev;
+        let buckets = inner
+            .trend
+            .iter()
+            .filter(|b| b.t + BUCKET_MS >= since)
+            .cloned()
+            .collect();
+        let mut entries = Vec::new();
+        for (kind, ring) in [("failure", &inner.failures), ("incident", &inner.incidents)] {
+            for e in ring.iter().filter(|e| e.rev > saved_rev) {
+                highest = highest.max(e.rev);
+                entries.push((kind, e.clone()));
+            }
+        }
+        inner.saved_rev = highest;
+        Pending { buckets, entries }
+    }
+
+    /// Reloads saved history (oldest first) under what this process has
+    /// recorded so far: a bucket of both is summed.
+    pub fn restore(&self, buckets: Vec<Bucket>, failures: Vec<Entry>, incidents: Vec<Entry>) {
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let cutoff = now_ms() - BUCKETS as i64 * BUCKET_MS;
+        let mut trend: VecDeque<Bucket> = buckets.into_iter().filter(|b| b.t > cutoff).collect();
+        for own in std::mem::take(&mut inner.trend) {
+            match trend.iter_mut().find(|b| b.t == own.t) {
+                Some(b) => {
+                    b.attempts += own.attempts;
+                    b.ok += own.ok;
+                    b.failed += own.failed;
+                    b.service_failed += own.service_failed;
+                    b.cancelled += own.cancelled;
+                    b.refused += own.refused;
+                    b.cpu_ms += own.cpu_ms;
+                    b.read_ms += own.read_ms;
+                    b.max_running = b.max_running.max(own.max_running);
+                    b.max_ready = b.max_ready.max(own.max_ready);
+                    b.max_sandboxes = b.max_sandboxes.max(own.max_sandboxes);
+                }
+                None => trend.push_back(own),
+            }
+        }
+        trend.make_contiguous().sort_by_key(|b| b.t);
+        while trend.len() > BUCKETS {
+            trend.pop_front();
+        }
+        inner.trend = trend;
+        for (ring, saved) in [
+            (&mut inner.failures, failures),
+            (&mut inner.incidents, incidents),
+        ] {
+            let own = std::mem::take(ring);
+            for e in saved.into_iter().chain(own) {
+                push(ring, e);
+            }
+        }
+        // Everything restored is saved already.
+        inner.saved_at = now_ms();
+        let highest = inner
+            .failures
+            .iter()
+            .chain(&inner.incidents)
+            .map(|e| e.rev)
+            .max();
+        inner.saved_rev = inner.saved_rev.max(highest.unwrap_or(0));
     }
 
     /// Health, trend and recent problems (the in-memory part of the snapshot).
@@ -721,6 +825,40 @@ mod tests {
         assert_eq!(last["serviceFailed"], 1);
         assert_eq!(last["refused"], 1);
         assert_eq!(last["cpuMs"], 6.0);
+    }
+
+    #[test]
+    fn saved_history_is_restored_under_what_was_recorded_since() {
+        let before = Monitor::default();
+        before.attempt("a", "p", "e1", Ending::Ok, None, 1.0, 0.0);
+        before.attempt("a", "p", "e2", Ending::Wall, Some("wall_limit"), 1.0, 0.0);
+        before.incident("sandbox_crashed", Some("a"), &[("status", "signal 9")]);
+        let saved = before.pending();
+        assert_eq!(saved.buckets.len(), 1);
+        assert_eq!(saved.entries.len(), 2);
+        // Nothing new: nothing but the open bucket to save.
+        let again = before.pending();
+        assert!(again.entries.is_empty());
+        assert!(again.buckets.len() <= 1);
+
+        let after = Monitor::default();
+        after.attempt("a", "p", "e3", Ending::Ok, None, 1.0, 0.0);
+        let pick = |kind: &str| {
+            saved
+                .entries
+                .iter()
+                .filter(|(k, _)| *k == kind)
+                .map(|(_, e)| e.clone())
+                .collect::<Vec<_>>()
+        };
+        after.restore(saved.buckets.clone(), pick("failure"), pick("incident"));
+        let report = after.report();
+        let trend = report["trend"].as_array().unwrap();
+        assert_eq!(trend.len(), 1);
+        assert_eq!(trend[0]["attempts"], 3);
+        assert_eq!(after.failures()[0].code, "wall_limit");
+        assert_eq!(after.incidents()[0].kind, "sandbox_crashed");
+        assert!(after.pending().entries.is_empty());
     }
 
     #[test]

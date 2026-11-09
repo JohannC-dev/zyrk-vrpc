@@ -147,7 +147,29 @@ impl Engine {
             deploying: Mutex::new(HashSet::new()),
         });
         engine.recover()?;
+        let since = now_ms() - (crate::monitor::BUCKETS as i64) * crate::monitor::BUCKET_MS;
+        let (buckets, failures, incidents) = engine.db.read(|s| s.ops_load(since))?;
+        engine.monitor.restore(buckets, failures, incidents);
+        engine.save_monitor();
         Ok(engine)
+    }
+
+    /// Writes the monitor's new history and this process' heartbeat (about
+    /// once a minute, and at stop).
+    pub fn save_monitor(&self) {
+        let pending = self.monitor.pending();
+        let saved = self.db.tx(|s| {
+            s.ops_save(
+                &pending,
+                self.monitor.started_ms,
+                &self.monitor.version,
+                now_ms(),
+            )
+        });
+        if let Err(error) = saved {
+            self.monitor
+                .incident("store_error", None, &[("message", &error.to_string())]);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, EngineState> {
@@ -898,16 +920,27 @@ impl Engine {
         }
         self.drain().await;
         self.pool.shutdown_all().await;
+        self.save_monitor();
+        let started = self.monitor.started_ms;
+        if let Err(error) = self.db.tx(|s| s.ops_stopped(started, now_ms())) {
+            self.monitor
+                .incident("store_error", None, &[("message", &error.to_string())]);
+        }
     }
 
     /// The scheduler loop: a round on every wake-up, and at least every 250 ms.
     pub async fn run_loop(self: Arc<Self>, events: Arc<crate::events::Events>) {
+        let mut saved = tokio::time::Instant::now();
         loop {
             if self.lock().stopping {
                 return;
             }
             self.tick().await;
             events.tick(now_ms()).await;
+            if saved.elapsed() >= Duration::from_secs(60) {
+                saved = tokio::time::Instant::now();
+                self.save_monitor();
+            }
             let _ = tokio::time::timeout(Duration::from_millis(250), self.wake.notified()).await;
         }
     }

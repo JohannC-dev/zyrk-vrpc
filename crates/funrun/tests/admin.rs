@@ -162,3 +162,32 @@ async fn busy_accounts_are_listed_and_the_others_summed() {
     assert_eq!(others["today"]["attempts"], 15);
     h.close().await;
 }
+
+#[tokio::test]
+async fn history_and_restarts_survive_a_restart_of_the_service() {
+    let h = Harness::with(|o| o.account.retry_backoff_ms = 10);
+    let code = program(json!({"crashes": [{"crash": true}]}));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let job = h.launch("alice", "analysis", "crashes", json!(null), "c");
+    h.settle("alice", &job.id).await;
+    h.engine.stop().await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let restarted = h.restart().unwrap();
+    let snapshot = funrun::admin::snapshot(&restarted).unwrap();
+    let failures = snapshot["failures"].as_array().unwrap();
+    assert!(
+        failures.iter().any(|f| f["code"] == "sandbox_crashed"),
+        "{failures:?}"
+    );
+    let incidents = snapshot["incidents"].as_array().unwrap();
+    assert!(incidents.iter().any(|i| i["kind"] == "sandbox_crashed"));
+    let trend = snapshot["trend"].as_array().unwrap();
+    assert!(trend.last().unwrap()["attempts"].as_u64().unwrap() >= 3);
+    // Newest first: this process, then the previous one, stopped cleanly.
+    let starts = snapshot["starts"].as_array().unwrap();
+    assert_eq!(starts.len(), 2, "{starts:?}");
+    assert_eq!(starts[0]["startedAt"], snapshot["startedAt"]);
+    assert!(starts[0]["stoppedAt"].is_null());
+    assert!(starts[1]["stoppedAt"].as_i64().is_some());
+    restarted.stop().await;
+}

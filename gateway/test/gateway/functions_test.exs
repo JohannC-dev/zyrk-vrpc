@@ -84,4 +84,29 @@ defmodule Gateway.FunctionsTest do
 
     assert denied.status == 403
   end
+
+  test "the user proxy cannot reach funrun's admin snapshot" do
+    parent = self()
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn req ->
+        send(parent, {:forwarded, req.request_path, get_req_header(req, "x-functions-account")})
+        req |> put_resp_content_type("application/json") |> resp(404, ~s({"error":"not_found"}))
+      end
+    )
+
+    call = fn path ->
+      conn(:get, path)
+      |> put_req_header("authorization", "Bearer " <> @raw)
+      |> GatewayWeb.Router.call(GatewayWeb.Router.init([]))
+    end
+
+    # Always under /v1/ and with the caller's account: funrun answers 404.
+    assert call.("/v1/functions/admin/snapshot").status == 404
+    assert_receive {:forwarded, "/v1/admin/snapshot", ["account1"]}
+    # No way out of /v1/.
+    assert call.("/v1/functions/..%2Fadmin/snapshot").status == 400
+    assert call.("/v1/functions/%2E%2E/admin/snapshot").status == 400
+    refute_received {:forwarded, _, _}
+  end
 end

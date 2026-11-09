@@ -1,9 +1,11 @@
-//! `GET /admin/snapshot`: the operator's view of the service, polled by the
-//! gateway (~every 30 s) and pushed to the dashboard's admin page. Never
-//! proxied to users (see `server.rs`).
+//! `GET /admin/snapshot`: the operator's view of the service. Fetched on
+//! demand only, while an admin has the dashboard page open (Convex action ->
+//! gateway `/internal/funrun/snapshot` -> here, every ~15 s); nothing is
+//! pushed or stored elsewhere. Never proxied to users (see `server.rs`).
 //!
-//! Cheap to build: in-memory state, two indexed queries (active jobs; the
-//! last 31 days of measurements) and a few `/proc` and cgroup files. Bounded
+//! Cheap to build: in-memory state, three indexed queries (active jobs; the
+//! last 31 days of measurements; the last process starts) and a few `/proc`
+//! and cgroup files. Bounded
 //! whatever the number of accounts: the [`TOP_ACCOUNTS`] busiest are listed,
 //! the others summed into `otherAccounts`.
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,6 +24,8 @@ pub const TOP_ACCOUNTS: usize = 25;
 /// Sandboxes listed (largest resident memory first).
 pub const TOP_SANDBOXES: usize = 64;
 const DAY_MS: i64 = 86_400_000;
+/// Process starts listed (restarts and downtime).
+pub const STARTS: u32 = 20;
 /// Version of the snapshot's shape (the gateway passes it through).
 pub const SCHEMA: u32 = 1;
 
@@ -99,10 +103,11 @@ pub fn snapshot(engine: &Engine) -> Result<Value> {
 pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
     let today = utc_day(now);
     let month_start = utc_day(now - 29 * DAY_MS);
-    let (queues, days) = engine.db.read(|s| {
+    let (queues, days, starts) = engine.db.read(|s| {
         Ok((
             s.admin_queues()?,
             s.admin_usage(&utc_day(now - 30 * DAY_MS))?,
+            s.ops_starts(STARTS)?,
         ))
     })?;
     let live = engine.live_counts();
@@ -209,6 +214,7 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
         "version": monitor.version,
         "startedAt": monitor.started_ms,
         "uptimeMs": now - monitor.started_ms,
+        "starts": starts,
         "health": {
             "stopping": live.stopping,
             "probe": take("probe", &mut report),

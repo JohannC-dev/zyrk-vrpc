@@ -12,7 +12,7 @@ use crate::error::{Error, Kind, Result, fault};
 use crate::model::{
     Job, JobStatus, Manifest, Program, StoredSubscription, json_bytes, now_ms, random_id,
 };
-use crate::monitor::{Ending, EndingCounts};
+use crate::monitor::{BUCKET_MS, Bucket, Ending, EndingCounts, Entry, Pending, RECENT};
 
 /// 1: initial. 2: `jobs.wseq` (stable order of a workflow) and `jobs.spawn`
 /// (hash of what started a child). 3: `read_ms` (history read time) of
@@ -224,7 +224,14 @@ impl Store {
             CREATE INDEX IF NOT EXISTS events_created ON events(created);
             CREATE TABLE IF NOT EXISTS event_heads(account TEXT PRIMARY KEY, head INTEGER NOT NULL,
               pruned INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);",
+            CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+            -- Operator history (crate::monitor), bounded by Store::ops_save.
+            CREATE TABLE IF NOT EXISTS ops_buckets(t INTEGER PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS ops_entries(id TEXT PRIMARY KEY, kind TEXT NOT NULL,
+              updated INTEGER NOT NULL, body TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS ops_entries_kind ON ops_entries(kind, updated);
+            CREATE TABLE IF NOT EXISTS ops_starts(started INTEGER PRIMARY KEY, version TEXT NOT NULL,
+              last_seen INTEGER NOT NULL, stopped INTEGER);",
         )?;
         if version == 1 {
             // A workflow's order was MIN(rowid) of its jobs: keep it, stored.
@@ -1128,6 +1135,107 @@ impl Store {
             }))
         })?;
         Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+    }
+
+    // ---- operator history (crate::monitor) -----------------------------
+
+    /// Writes what changed in the monitor, the process' heartbeat, and
+    /// prunes: two days of buckets, four times [`RECENT`] entries of each
+    /// kind, the last 100 starts.
+    pub fn ops_save(&self, pending: &Pending, started: i64, version: &str, now: i64) -> Result<()> {
+        for b in &pending.buckets {
+            self.conn.execute(
+                "INSERT INTO ops_buckets VALUES(?,?) ON CONFLICT(t) DO UPDATE SET body=excluded.body",
+                params![b.t, serde_json::to_string(b)?],
+            )?;
+        }
+        for (kind, e) in &pending.entries {
+            self.conn.execute(
+                "INSERT INTO ops_entries VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                   updated=excluded.updated, body=excluded.body",
+                params![e.id, kind, e.updated_at, serde_json::to_string(e)?],
+            )?;
+        }
+        self.conn.execute(
+            "INSERT INTO ops_starts(started,version,last_seen) VALUES(?,?,?)
+             ON CONFLICT(started) DO UPDATE SET last_seen=excluded.last_seen",
+            params![started, version, now],
+        )?;
+        self.conn.execute(
+            "DELETE FROM ops_buckets WHERE t<?",
+            params![now - 2 * DAY_MS - BUCKET_MS],
+        )?;
+        for kind in ["failure", "incident"] {
+            self.conn.execute(
+                "DELETE FROM ops_entries WHERE kind=?1 AND id NOT IN
+                   (SELECT id FROM ops_entries WHERE kind=?1 ORDER BY updated DESC LIMIT ?2)",
+                params![kind, (RECENT * 4) as i64],
+            )?;
+        }
+        self.conn.execute(
+            "DELETE FROM ops_starts WHERE started NOT IN
+               (SELECT started FROM ops_starts ORDER BY started DESC LIMIT 100)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Marks a clean stop of the process started at `started`.
+    pub fn ops_stopped(&self, started: i64, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE ops_starts SET stopped=?, last_seen=? WHERE started=?",
+            params![now, now, started],
+        )?;
+        Ok(())
+    }
+
+    /// Saved buckets from `since` on, and the newest [`RECENT`] failures
+    /// and incidents, oldest first.
+    pub fn ops_load(&self, since: i64) -> Result<(Vec<Bucket>, Vec<Entry>, Vec<Entry>)> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT body FROM ops_buckets WHERE t>=? ORDER BY t")?;
+        let mut buckets = Vec::new();
+        for body in stmt.query_map(params![since], |r| r.get::<_, String>(0))? {
+            // A row this version cannot read is skipped, not fatal.
+            if let Ok(b) = serde_json::from_str(&body?) {
+                buckets.push(b);
+            }
+        }
+        let entries = |kind: &str| -> Result<Vec<Entry>> {
+            let mut stmt = self.conn.prepare(
+                "SELECT body FROM (SELECT body, updated FROM ops_entries WHERE kind=?
+                   ORDER BY updated DESC LIMIT ?) ORDER BY updated",
+            )?;
+            let mut out = Vec::new();
+            for body in stmt.query_map(params![kind, RECENT as i64], |r| r.get::<_, String>(0))? {
+                if let Ok(e) = serde_json::from_str(&body?) {
+                    out.push(e);
+                }
+            }
+            Ok(out)
+        };
+        let failures = entries("failure")?;
+        let incidents = entries("incident")?;
+        Ok((buckets, failures, incidents))
+    }
+
+    /// The last `count` process starts, newest first: version, last
+    /// heartbeat and clean stop (none: it died, was killed or the host went
+    /// down).
+    pub fn ops_starts(&self, count: u32) -> Result<Vec<Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT started,version,last_seen,stopped FROM ops_starts ORDER BY started DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![count], |r| {
+            Ok(json!({
+                "startedAt": r.get::<_, i64>(0)?,
+                "version": r.get::<_, String>(1)?,
+                "lastSeenAt": r.get::<_, i64>(2)?,
+                "stoppedAt": r.get::<_, Option<i64>>(3)?,
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     // ---- price leases ---------------------------------------------------
