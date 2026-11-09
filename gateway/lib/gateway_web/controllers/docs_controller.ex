@@ -2,7 +2,7 @@ defmodule GatewayWeb.DocsController do
   @moduledoc "Documentation publique destinée aux agents IA, servie à la racine."
   use Phoenix.Controller, formats: []
 
-  @path Path.expand("../../../priv/llms.md", __DIR__)
+  @path Path.expand("../../../priv/llms.txt", __DIR__)
   @external_resource @path
   @doc_md File.read!(@path)
 
