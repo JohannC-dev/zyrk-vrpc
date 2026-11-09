@@ -90,11 +90,12 @@ services:
 networks:
   backend:
     external: true
-    name: ${BACKEND_NETWORK:?private network shared with gateway and token-api}
+    # Coolify only accepts ${NAME} or ${NAME:-default} in external names.
+    name: ${BACKEND_NETWORK:-coolify}
 volumes:
   funrun-data: {}
   thp2-data:
     external: true
     # Coolify prefixes volume names with the resource id: copy the real name of
     # the token-api resource volume (docker volume ls | grep thp2-data).
-    name: ${THP2_VOLUME:?name of the THP2 volume of the token-api resource}
+    name: ${THP2_VOLUME}

@@ -64,5 +64,8 @@ assert len(thp2) == 1 and thp2[0]['read_only']
 assert funrun_config['volumes']['thp2-data'] == {'name': 'rust_thp2-data', 'external': True}
 funrun_env.pop('THP2_VOLUME')
 result = subprocess.run(funrun_compose, env=funrun_env, capture_output=True, text=True)
-assert result.returncode != 0 and 'THP2_VOLUME' in result.stderr
+# Coolify refuses ${VAR:?} in external names: an unset THP2_VOLUME is only a warning here,
+# and `up` then fails on a missing external volume.
+assert 'THP2_VOLUME' in result.stderr
+assert funrun_config['networks']['backend']['name'] == 'private-test'
 print('Deployment configuration checks passed')
