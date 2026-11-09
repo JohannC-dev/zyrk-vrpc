@@ -144,6 +144,139 @@ le contrôle avant toute modification Coolify. Pour un appel local, fournir
 **Rollback d'image** : relancer le script avec l'ancien SHA
 (`COOLIFY_URL=… COOLIFY_TOKEN=… scripts/coolify-deploy.sh application <uuid> <ancien-sha>`).
 
+## Fonctions hébergées : funrun v2 (bascule)
+
+funrun (`crates/funrun` + `crates/funrun-sandbox`) remplace l'ancien runtime
+des fonctions. C'est une ressource Coolify **séparée**, sur Contabo, à côté de
+la ressource « rust » dont elle lit le volume THP2 en lecture seule. Elle n'a
+pas de port public : seule la gateway l'appelle. L'image
+`ghcr.io/<owner>/token-history-funrun:<sha>` est construite par la CI au push
+sur `main` ; tant que la variable GitHub `COOLIFY_FUNRUN_UUID` est vide, la CI
+ne la déploie pas.
+
+### À faire dans Coolify et GitHub **avant le merge**, dans cet ordre
+
+1. **Vérifier l'hôte Contabo** (lecture seule) :
+   - `docker version --format '{{.Server.Version}}'` : **28 ou plus**, sinon
+     retirer la ligne `writable-cgroups=true` du compose (funrun retombe sur la
+     surveillance de la mémoire résidente, journal `memory_cap mode=rss_watchdog`) ;
+   - `sysctl kernel.apparmor_restrict_unprivileged_userns` : `1` sur Ubuntu
+     récent (Contabo, Ubuntu 26.04). Le compose utilise donc le profil
+     AppArmor `funrun` (étape 1 bis) ;
+   - `sysctl user.max_user_namespaces` : doit être supérieur à 0 ;
+   - `docker volume ls | grep thp2-data` : noter le **nom exact** du volume THP2
+     de la ressource « rust » (Coolify le préfixe, par exemple
+     `<uuid>_thp2-data`) ;
+   - `docker ps --format '{{.Names}}' | grep -E 'token-api|gateway'` : noter le
+     nom des conteneurs `token-api-<uuid>` et de la gateway ;
+   - dans Coolify, **noter la valeur actuelle de `FUNCTIONS_URL`** de la
+     gateway (adresse de l'ancien runtime) : c'est elle que le retour arrière
+     remet en place (étape 9).
+1 bis. **Charger le profil AppArmor `funrun`** sur Contabo. C'est le profil
+   `docker-default` de Docker plus la seule permission `userns`, dont chaque
+   sandbox a besoin pour son namespace réseau vide (le seccomp du sandbox
+   interdit ensuite `unshare` au code invité). Sans ce profil chargé, Docker
+   refuse de démarrer le conteneur. Depuis le dépôt :
+
+   ```bash
+   scp -i ~/.ssh/contabo-vps deploy/apparmor/funrun zyrk@5.189.173.137:/tmp/funrun.apparmor
+   ssh -i ~/.ssh/contabo-vps zyrk@5.189.173.137
+   sudo install -o root -g root -m 644 /tmp/funrun.apparmor /etc/apparmor.d/funrun
+   sudo apparmor_parser -r -W /etc/apparmor.d/funrun
+   sudo aa-status | grep -w funrun   # doit afficher « funrun »
+   ```
+
+   Le fichier dans `/etc/apparmor.d` est rechargé à chaque redémarrage du
+   serveur. À refaire (même commandes) si `deploy/apparmor/funrun` change.
+   Retrait : `sudo apparmor_parser -R /etc/apparmor.d/funrun` puis supprimer
+   le fichier.
+2. **Créer la ressource** : *+ New → Docker Compose (raw)* sur le serveur
+   Contabo, nom `funrun`, contenu de `deploy/funrun.compose.yml` (recopié à la
+   main à chaque changement, comme pour « rust »). *Connect to predefined
+   network* activé. Pas de domaine. Auto-deploy Git désactivé. **Ne pas la
+   démarrer** : l'image n'existe pas encore. Noter son **UUID** (dans l'URL de
+   la ressource) : le conteneur s'appellera `funrun-<uuid>`.
+3. **Variables de la ressource** :
+
+   | Variable | Valeur |
+   | --- | --- |
+   | `FUNRUN_SHA` | `0` pour l'instant ; la CI le remplace à chaque déploiement |
+   | `FUNCTIONS_TOKEN` | **la même valeur** que `FUNCTIONS_TOKEN` de la gateway (32 octets au moins) |
+   | `INTERNAL_TOKEN` | **la même valeur** que `INTERNAL_TOKEN` de la ressource « rust » |
+
+   Les noms du conteneur token-api, de la gateway, du volume THP2 et du
+   réseau sont écrits en dur dans `deploy/funrun.compose.yml` pour Contabo ;
+   s'ils changent (ressource recréée), corriger le fichier.
+
+   **Réglages modifiables à chaud** (facultatifs, valeur par défaut entre
+   parenthèses) : les ajouter dans les variables de la ressource puis
+   *Redeploy*. funrun redémarre ; les jobs en file sont gardés, ceux en cours
+   sont relancés.
+
+   | Variable | Rôle |
+   | --- | --- |
+   | `FUNRUN_MAX_SANDBOXES` (4) | comptes actifs en même temps (un processus chacun) |
+   | `FUNRUN_MAX_RUNNING` (16) | exécutions en même temps, tous comptes confondus |
+   | `FUNRUN_SANDBOX_RSS_BYTES` (2147483648) | mémoire max d'un processus de compte |
+   | `FUNRUN_SANDBOX_IDLE_MS` (300000) | arrêt d'un processus de compte inactif |
+   | `FUNRUN_ACCOUNT_PARALLEL` (8) | exécutions en même temps pour un compte (2 à 64) |
+   | `FUNRUN_ACCOUNT_QUEUED` (1000) | exécutions en file pour un compte |
+   | `FUNRUN_WORKFLOW_CPU_MS` (60000) | CPU total d'un workflow, enfants compris |
+   | `FUNRUN_EXEC_CPU_MS` (10000) | CPU d'une exécution |
+   | `FUNRUN_EXEC_WALL_MS` (60000) | durée d'une exécution (≥ CPU) |
+   | `FUNRUN_EXEC_HEAP_MB` (256) | mémoire JavaScript d'une exécution |
+   | `FUNRUN_MEM_LIMIT` (6g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |
+
+   Garder `FUNRUN_MEM_LIMIT` ≥ `FUNRUN_MAX_SANDBOXES` × `FUNRUN_SANDBOX_RSS_BYTES`
+   + 0,5 Go. Une valeur incohérente arrête funrun au démarrage (journal `fatal`).
+
+   Le volume de données `funrun-data` (base SQLite `/data/funrun/funrun.sqlite`)
+   est créé par le compose ; rien à préparer. **Jamais**
+   `FUNRUN_ALLOW_WEAK_ISOLATION=1` en production.
+4. **Clé de vérification de la CI** (la même que pour « rust ») :
+   réinstaller la nouvelle version de `scripts/coolify-service-status.sh` sous
+   `/usr/local/bin/zyrk-deploy-status` (root, mode 755), puis changer la ligne
+   de la clé dans `~zyrk/.ssh/authorized_keys` en
+   `restrict,command="/usr/local/bin/zyrk-deploy-status <uuid funrun>" ssh-ed25519 …`.
+   La vérification de « rust » marche toujours avec cette ligne.
+   **Faire cette étape avant l'étape 5, jamais l'inverse** : si
+   `COOLIFY_FUNRUN_UUID` existe alors que la clé n'autorise pas encore l'UUID
+   funrun, la vérification refuse (code 2) et le premier déploiement qui touche
+   funrun échoue, sans rien casser.
+5. **GitHub** (environnement `production`) : ajouter la variable
+   `COOLIFY_FUNRUN_UUID` = UUID de l'étape 2. À partir de là, chaque push sur
+   `main` qui touche funrun construit l'image, met `FUNRUN_SHA` et attend un
+   conteneur `funrun-<uuid>` sain avec le bon SHA.
+6. **Merger la PR.** La CI construit et déploie funrun (après rust, gateway et
+   dashboard). Au démarrage, funrun lance `funrun-sandbox --probe` avec un vrai
+   utilisateur de sandbox ; **si l'isolation est incomplète, le service
+   s'arrête** (journal `fatal`, conteneur jamais sain, déploiement CI en
+   échec). Dans les journaux d'un démarrage réussi : `sandbox_users`,
+   `memory_cap mode=cgroup`, `sandbox_probe` puis `listening 0.0.0.0:8790`.
+   Les étapes de déploiement s'enchaînent : **si rust, la gateway ou le
+   dashboard échoue, funrun n'est pas déployé**. Dans ce cas, corriger puis
+   relancer le job `deploy` (*Re-run failed jobs*), ou déployer funrun seul avec
+   `scripts/coolify-deploy.sh service <uuid funrun> <sha> FUNRUN_SHA`, et ne
+   passer à l'étape 7 qu'avec un conteneur funrun sain.
+
+### Bascule, après un déploiement funrun sain
+
+7. Dans la gateway, mettre `FUNCTIONS_URL=http://funrun-<uuid funrun>:8790` et
+   redéployer la gateway (aucun changement de code ; même `FUNCTIONS_TOKEN`).
+   Contrôle : `docker exec <gateway> wget -qO- http://funrun-<uuid>:8790/health/live`.
+8. Si une ancienne ressource « functions » tourne encore, l'**arrêter sans la
+   supprimer** et la garder quelques jours (au moins une semaine) : rien n'est
+   migré (nouvelle base, programmes à redéployer avec le SDK 0.2 ; un programme
+   0.1 est refusé avec `sdk_version_unsupported`), donc elle est le seul moyen
+   de refaire tourner un programme 0.1. La supprimer avec son volume seulement
+   quand funrun a tourné sans souci.
+9. Retour arrière : redémarrer l'ancienne ressource « functions » et remettre
+   dans la gateway la `FUNCTIONS_URL` notée à l'étape 1, puis redéployer la
+   gateway. Le premier déploiement de funrun n'a pas d'image précédente : un
+   problème de funrun lui-même se règle par ce retour à l'ancien runtime, ou
+   par un correctif. Si l'ancienne ressource n'existe plus, vider
+   `FUNCTIONS_URL` (les routes `/v1/functions` répondent alors 503).
+
 ## Magasin THP2
 
 Tout tourne en conteneurs, aucun processus hors Docker. Le compose `rust`

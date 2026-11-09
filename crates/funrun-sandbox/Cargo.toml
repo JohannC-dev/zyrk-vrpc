@@ -1,0 +1,23 @@
+[package]
+name = "funrun-sandbox"
+version = "0.1.0"
+edition = "2024"
+description = "Account sandbox of funrun v2: runs guest JavaScript in V8 with limits and OS isolation."
+
+[dependencies]
+funrun-proto = { path = "../funrun-proto" }
+history-columns = { path = "../history-columns" }
+# Pinned: prebuilt static library from the rusty_v8 release (see README.md).
+v8 = "=152.2.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+libc = "0.2"
+landlock = "0.4"
+seccompiler = "0.5"
+
+[dev-dependencies]
+tempfile = "3"
+# A THP2 store with an open live hour (tests/os_isolation.rs).
+rusqlite = { version = "0.32", features = ["bundled"] }
+token-history = { path = "../.." }
+zstd = "0.13"

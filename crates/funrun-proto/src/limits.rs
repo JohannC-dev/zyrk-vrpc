@@ -1,0 +1,108 @@
+//! Limits of funrun v2. Same numbers as the v1 runtime
+//! (`functions-runtime/src/protocol.ts`, deleted at cutover) except where `docs/FUNRUN_V2.md`
+//! records a decision: state (32 MiB) and parallel executions (8 per account).
+use serde::{Deserialize, Serialize};
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+
+/// Per execution, enforced by the sandbox.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExecLimits {
+    /// CPU time of the isolate thread (not instructions).
+    pub cpu_ms: u64,
+    pub wall_ms: u64,
+    pub heap_bytes: u64,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    pub read_bytes: u64,
+    pub host_ops: u64,
+}
+
+impl Default for ExecLimits {
+    fn default() -> Self {
+        Self {
+            cpu_ms: 10_000,
+            wall_ms: 60_000,
+            heap_bytes: 256 * MIB,
+            input_bytes: 32 * KIB,
+            output_bytes: 64 * KIB,
+            read_bytes: 256 * MIB,
+            host_ops: 10_000,
+        }
+    }
+}
+
+/// Per account and per workflow, enforced by the orchestrator.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AccountLimits {
+    /// Executions running at once for one account (grids of jobs).
+    pub parallel_executions: u32,
+    pub queued_executions: u32,
+    pub max_children: u32,
+    pub max_depth: u32,
+    pub state_bytes_per_program: u64,
+    pub state_value_bytes: u64,
+    pub max_programs: u32,
+    pub stored_code_bytes: u64,
+    pub bundle_bytes: u64,
+    pub max_subscriptions: u32,
+    pub max_price_subscriptions: u32,
+    pub workflow_cpu_ms: u64,
+    pub workflow_read_bytes: u64,
+    pub workflow_attempts: u32,
+    pub result_ttl_ms: u64,
+    pub retry_attempts: u32,
+    pub retry_backoff_ms: u64,
+    /// Resident memory of one account sandbox process.
+    pub sandbox_rss_bytes: u64,
+}
+
+impl Default for AccountLimits {
+    fn default() -> Self {
+        Self {
+            parallel_executions: 8,
+            queued_executions: 1000,
+            max_children: 32,
+            max_depth: 16,
+            state_bytes_per_program: 32 * MIB,
+            state_value_bytes: MIB,
+            max_programs: 32,
+            stored_code_bytes: 32 * MIB,
+            bundle_bytes: MIB,
+            max_subscriptions: 64,
+            max_price_subscriptions: 8,
+            workflow_cpu_ms: 60_000,
+            workflow_read_bytes: 1024 * MIB,
+            workflow_attempts: 256,
+            result_ttl_ms: 15 * 60_000,
+            retry_attempts: 3,
+            retry_backoff_ms: 250,
+            sandbox_rss_bytes: 2048 * MIB,
+        }
+    }
+}
+
+impl AccountLimits {
+    /// Executions of one account blocked in `ctx.jobs.wait` at once: one
+    /// worker always stays free to run the jobs they wait for (a grid of
+    /// waiters could otherwise hold every slot and never finish).
+    pub fn max_job_waits(&self) -> u32 {
+        self.parallel_executions.saturating_sub(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_slot_stays_free_for_waited_jobs() {
+        assert_eq!(AccountLimits::default().max_job_waits(), 7);
+        let one = AccountLimits {
+            parallel_executions: 1,
+            ..AccountLimits::default()
+        };
+        assert_eq!(one.max_job_waits(), 0);
+    }
+}

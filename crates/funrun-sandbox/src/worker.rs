@@ -1,0 +1,864 @@
+//! One worker thread = one V8 isolate. Each execution gets a fresh context
+//! (and its own microtask queue) that is dropped when it ends; only compiled
+//! code is kept between executions.
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use funrun_proto::columns::HistoryReader;
+use funrun_proto::ipc::{
+    CallId, ExecId, Failure, FailureKind, FromSandbox, Manifest, OpError, Outcome, RunRequest,
+    SDK_VERSION, Usage,
+};
+use funrun_proto::limits::ExecLimits;
+use serde_json::Value;
+
+use crate::codes;
+use crate::engine::{BufferBudget, buffer_allocator};
+use crate::frame::Outbox;
+use crate::natives;
+use crate::watchdog::{Running, StopReason, Watchdog, clock_ns, current_thread_clock};
+
+/// `ctx.invoke` nesting, as in v1.
+pub const MAX_INVOKE_DEPTH: u32 = 32;
+/// Compiled bundles kept per isolate.
+const MAX_SCRIPTS: usize = 64;
+/// Validation of a bundle at `Load` (top-level code only), as v1.
+pub const LOAD_CPU_MS: u64 = 1_500;
+/// Largest JSON program declaration (`describe()`) accepted at `Load`, as
+/// large as a whole bundle: far below `MAX_FRAME_BYTES`, so `Loaded` is
+/// always sent.
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const BOOTSTRAP: &str = include_str!("bootstrap.js");
+
+/// A bundle sent with `Load`, shared by every worker.
+pub struct Bundle {
+    pub hash: String,
+    pub code: String,
+    /// V8 code cache produced at `Load`, so workers skip most parsing.
+    pub cache: OnceLock<Vec<u8>>,
+}
+
+pub enum WorkerMsg {
+    Run(Box<RunRequest>, Arc<Bundle>),
+    Load(Arc<Bundle>, ExecLimits),
+    OpResult {
+        exec: ExecId,
+        call: CallId,
+        result: Result<Value, OpError>,
+    },
+    /// Re-check the stop reason (watchdog, cancel, shutdown).
+    Wake,
+    Stop,
+}
+
+/// What a worker tells the dispatcher.
+pub enum WorkerEvent {
+    Finished {
+        worker: usize,
+    },
+    Loaded {
+        hash: String,
+        result: Result<Manifest, Failure>,
+    },
+}
+
+pub struct Shared {
+    pub reader: Arc<dyn HistoryReader>,
+    pub out: Arc<Outbox>,
+    pub watchdog: Arc<Watchdog>,
+    pub events: Sender<crate::server::Event>,
+}
+
+/// Runs a worker until `Stop` or until its channel closes.
+pub fn worker_loop(
+    index: usize,
+    shared: Arc<Shared>,
+    rx: Receiver<WorkerMsg>,
+    tx: Sender<WorkerMsg>,
+) {
+    let mut engine: Option<Engine> = None;
+    while let Ok(message) = rx.recv() {
+        match message {
+            WorkerMsg::Run(request, bundle) => {
+                let exec = request.execution.id.clone();
+                let (outcome, usage) =
+                    run_execution(&mut engine, &shared, &rx, &tx, &request, &bundle);
+                shared.out.send(&FromSandbox::Done {
+                    exec,
+                    outcome,
+                    usage,
+                });
+                let _ = shared
+                    .events
+                    .send(crate::server::Event::Worker(WorkerEvent::Finished {
+                        worker: index,
+                    }));
+            }
+            WorkerMsg::Load(bundle, limits) => {
+                let result = load_bundle(&mut engine, &shared, &tx, &bundle, &limits);
+                let _ = shared
+                    .events
+                    .send(crate::server::Event::Worker(WorkerEvent::Loaded {
+                        hash: bundle.hash.clone(),
+                        result,
+                    }));
+            }
+            WorkerMsg::Stop => break,
+            WorkerMsg::OpResult { .. } | WorkerMsg::Wake => {}
+        }
+    }
+}
+
+/// Shared with the heap callbacks of one isolate.
+struct HeapGuard {
+    /// Set by the near-heap-limit callback.
+    hit: AtomicBool,
+    isolate: v8::IsolateHandle,
+    /// Largest heap still in use after a GC since the last reset: the live
+    /// size of the running execution (garbage of earlier contexts is gone).
+    live_peak: AtomicU64,
+}
+
+unsafe extern "C" fn after_gc(
+    mut isolate: v8::UnsafeRawIsolatePtr,
+    _type: v8::GCType,
+    _flags: v8::GCCallbackFlags,
+    data: *mut c_void,
+) {
+    // SAFETY: called by V8 on the isolate thread with this isolate; `data`
+    // is the `HeapGuard` that outlives the isolate.
+    let (isolate, guard) = unsafe {
+        (
+            v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate),
+            &*(data as *const HeapGuard),
+        )
+    };
+    let used = isolate.get_heap_statistics().used_heap_size() as u64;
+    guard.live_peak.fetch_max(used, Ordering::Relaxed);
+}
+
+unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial: usize) -> usize {
+    // SAFETY: `data` is the `HeapGuard` boxed in `Engine`, which outlives the isolate.
+    let guard = unsafe { &*(data as *const HeapGuard) };
+    guard.hit.store(true, Ordering::SeqCst);
+    guard.isolate.terminate_execution();
+    // Room to unwind to the next interrupt check (the isolate is dropped
+    // afterwards), at most twice the limit: past that V8 aborts the process
+    // and the orchestrator sees it end.
+    (current + current / 2)
+        .min(initial.saturating_mul(2))
+        .max(current)
+}
+
+/// Field order matters: handles are dropped before the isolate, the isolate
+/// before the guard its callback points to.
+struct Engine {
+    scripts: HashMap<String, v8::Global<v8::UnboundScript>>,
+    bootstrap: Option<v8::Global<v8::UnboundScript>>,
+    isolate: v8::OwnedIsolate,
+    guard: Box<HeapGuard>,
+    budget: Arc<BufferBudget>,
+    heap_bytes: u64,
+}
+
+impl Engine {
+    fn new(heap_bytes: u64) -> Self {
+        let (allocator, budget) = buffer_allocator(heap_bytes as usize);
+        let params = v8::CreateParams::default()
+            .heap_limits(0, heap_bytes as usize)
+            .array_buffer_allocator(allocator);
+        let mut isolate = v8::Isolate::new(params);
+        isolate.set_microtasks_policy(v8::MicrotasksPolicy::Explicit);
+        isolate.set_allow_atomics_wait(false);
+        isolate.set_allow_wasm_code_generation_callback(crate::engine::deny_wasm);
+        let guard = Box::new(HeapGuard {
+            hit: AtomicBool::new(false),
+            isolate: isolate.thread_safe_handle(),
+            live_peak: AtomicU64::new(0),
+        });
+        let data = &*guard as *const HeapGuard as *mut c_void;
+        isolate.add_near_heap_limit_callback(near_heap_limit, data);
+        isolate.add_gc_epilogue_callback(after_gc, data, v8::GCType::kGCTypeAll);
+        Self {
+            scripts: HashMap::new(),
+            bootstrap: None,
+            isolate,
+            guard,
+            budget,
+            heap_bytes,
+        }
+    }
+
+    /// The isolate to use for this heap limit (the limit is fixed at creation).
+    fn ready(engine: &mut Option<Engine>, heap_bytes: u64) -> &mut Engine {
+        if engine.as_ref().is_none_or(|e| e.heap_bytes != heap_bytes) {
+            *engine = None;
+            *engine = Some(Engine::new(heap_bytes));
+        }
+        engine.as_mut().unwrap()
+    }
+
+    /// Heap in use plus array buffers, garbage included.
+    fn used_bytes(&mut self) -> u64 {
+        let stats = self.isolate.get_heap_statistics();
+        (stats.used_heap_size() + self.budget.used()) as u64
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Load,
+    Run,
+}
+
+pub struct PendingOp {
+    pub resolver: v8::Global<v8::PromiseResolver>,
+}
+
+/// Per-execution state reachable from native callbacks (isolate slot).
+pub struct ExecState {
+    pub mode: Mode,
+    pub exec: ExecId,
+    pub limits: ExecLimits,
+    pub reader: Arc<dyn HistoryReader>,
+    pub out: Arc<Outbox>,
+    pub next_call: CallId,
+    pub pending: HashMap<CallId, PendingOp>,
+    pub host_ops: u64,
+    pub read_bytes: u64,
+    pub read_calls: u64,
+    pub read_over: bool,
+    /// Array buffer budget of the isolate: natives charge the buffers they
+    /// hand to the guest (history columns, `TextEncoder`) to it.
+    pub budget: Arc<BufferBudget>,
+}
+
+pub type ExecSlot = Rc<RefCell<ExecState>>;
+
+fn run_execution(
+    engine: &mut Option<Engine>,
+    shared: &Shared,
+    rx: &Receiver<WorkerMsg>,
+    tx: &Sender<WorkerMsg>,
+    request: &RunRequest,
+    bundle: &Bundle,
+) -> (Outcome, Usage) {
+    let started = Instant::now();
+    let clock = current_thread_clock();
+    let cpu0 = clock_ns(clock);
+    let limits = &request.limits;
+    let usage = |state: Option<&ExecState>, peak: u64, output_bytes: u64| Usage {
+        cpu_ms: clock_ns(clock).saturating_sub(cpu0) as f64 / 1e6,
+        wall_ms: started.elapsed().as_secs_f64() * 1e3,
+        read_bytes: state.map_or(0, |s| s.read_bytes),
+        read_calls: state.map_or(0, |s| s.read_calls),
+        host_ops: state.map_or(0, |s| s.host_ops),
+        peak_heap_bytes: peak,
+        output_bytes,
+    };
+    let args_text = match serde_json::to_string(&request.args) {
+        Ok(text) => text,
+        Err(e) => {
+            return (
+                Outcome::Failed(codes::user(codes::INVALID_ARGUMENT, e.to_string())),
+                usage(None, 0, 0),
+            );
+        }
+    };
+    if args_text.len() as u64 > limits.input_bytes {
+        let failure = codes::limit(
+            codes::INPUT_LIMIT,
+            format!("Arguments are larger than {} bytes", limits.input_bytes),
+        );
+        return (Outcome::Failed(failure), usage(None, 0, 0));
+    }
+    let execution_text = serde_json::json!({
+        "id": request.execution.id,
+        "workflow": request.execution.workflow,
+        "program": request.execution.program,
+        "version": request.execution.version,
+        "attempt": request.execution.attempt,
+    })
+    .to_string();
+
+    let engine_ref = Engine::ready(engine, limits.heap_bytes);
+    let state: ExecSlot = Rc::new(RefCell::new(ExecState {
+        mode: Mode::Run,
+        exec: request.execution.id.clone(),
+        limits: limits.clone(),
+        reader: shared.reader.clone(),
+        out: shared.out.clone(),
+        next_call: 0,
+        pending: HashMap::new(),
+        host_ops: 0,
+        read_bytes: 0,
+        read_calls: 0,
+        read_over: false,
+        budget: engine_ref.budget.clone(),
+    }));
+    let running = Arc::new(Running::new(
+        request.execution.id.clone(),
+        limits.cpu_ms,
+        limits.wall_ms,
+        engine_ref.isolate.thread_safe_handle(),
+        tx.clone(),
+    ));
+    shared.watchdog.register(running.clone());
+    engine_ref.isolate.set_slot(state.clone());
+
+    // Peak = the larger of the live heap after each GC and the growth since
+    // the start (when no GC ran): garbage of earlier contexts is not counted.
+    let baseline = engine_ref.used_bytes();
+    engine_ref.guard.live_peak.store(0, Ordering::Relaxed);
+    let mut peak = baseline;
+    let result = run_in_context(
+        engine_ref,
+        bundle,
+        Call::Start {
+            function: &request.function,
+            args: &args_text,
+            execution: &execution_text,
+        },
+        &state,
+        &running,
+        rx,
+        &mut peak,
+    );
+
+    shared.watchdog.unregister(&running);
+    engine_ref.isolate.cancel_terminate_execution();
+    engine_ref.isolate.remove_slot::<ExecSlot>();
+    peak = peak
+        .max(engine_ref.used_bytes())
+        .saturating_sub(baseline)
+        .max(engine_ref.guard.live_peak.load(Ordering::Relaxed) + engine_ref.budget.used() as u64);
+    let memory_hit = engine_ref.guard.hit.load(Ordering::SeqCst);
+    // Every handle of the execution is released before a possible isolate drop.
+    let unawaited = {
+        let mut s = state.borrow_mut();
+        let n = s.pending.len();
+        s.pending.clear();
+        n
+    };
+    if memory_hit {
+        // An isolate that reached its heap limit is not reused.
+        *engine = None;
+    }
+
+    let output_bytes = result.as_ref().map_or(0, |text| text.len() as u64);
+    let outcome = match result {
+        Err(failure) => Outcome::Failed(failure),
+        Ok(_) if memory_hit => Outcome::Failed(memory_failure(limits)),
+        Ok(text) => {
+            if unawaited > 0 {
+                Outcome::Failed(codes::user(
+                    codes::UNAWAITED_OPERATION,
+                    "Unawaited context operations: await every ctx call before returning",
+                ))
+            } else if text.len() as u64 > limits.output_bytes {
+                Outcome::Failed(codes::limit(
+                    codes::OUTPUT_LIMIT,
+                    format!("The result is larger than {} bytes", limits.output_bytes),
+                ))
+            } else {
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(value) => Outcome::Ok(value),
+                    Err(e) => Outcome::Failed(codes::user(codes::INVALID_RESULT, e.to_string())),
+                }
+            }
+        }
+    };
+    let outcome = match outcome {
+        Outcome::Failed(f) if memory_hit && f.kind != FailureKind::Limit => {
+            Outcome::Failed(memory_failure(limits))
+        }
+        other => other,
+    };
+    let usage = usage(Some(&state.borrow()), peak, output_bytes);
+    (outcome, usage)
+}
+
+fn memory_failure(limits: &ExecLimits) -> Failure {
+    codes::limit(
+        codes::MEMORY_LIMIT,
+        format!(
+            "The JavaScript heap reached its limit of {} MiB",
+            limits.heap_bytes >> 20
+        ),
+    )
+}
+
+/// Compiles and evaluates the bundle in a scratch context, checks that it
+/// defines a program, and records the code cache for the workers.
+fn load_bundle(
+    engine: &mut Option<Engine>,
+    shared: &Shared,
+    tx: &Sender<WorkerMsg>,
+    bundle: &Bundle,
+    limits: &ExecLimits,
+) -> Result<Manifest, Failure> {
+    let engine_ref = Engine::ready(engine, limits.heap_bytes);
+    let state: ExecSlot = Rc::new(RefCell::new(ExecState {
+        mode: Mode::Load,
+        exec: String::new(),
+        limits: limits.clone(),
+        reader: shared.reader.clone(),
+        out: shared.out.clone(),
+        next_call: 0,
+        pending: HashMap::new(),
+        host_ops: 0,
+        read_bytes: 0,
+        read_calls: 0,
+        read_over: false,
+        budget: engine_ref.budget.clone(),
+    }));
+    let running = Arc::new(Running::new(
+        format!("load:{}", bundle.hash),
+        LOAD_CPU_MS,
+        limits.wall_ms.min(LOAD_CPU_MS * 4),
+        engine_ref.isolate.thread_safe_handle(),
+        tx.clone(),
+    ));
+    shared.watchdog.register(running.clone());
+    engine_ref.isolate.set_slot(state.clone());
+    // `describe` never waits for an operation: an empty channel.
+    let (_sender, rx) = std::sync::mpsc::channel();
+    let mut peak = 0;
+    let result = run_in_context(
+        engine_ref,
+        bundle,
+        Call::Describe,
+        &state,
+        &running,
+        &rx,
+        &mut peak,
+    );
+    shared.watchdog.unregister(&running);
+    engine_ref.isolate.cancel_terminate_execution();
+    engine_ref.isolate.remove_slot::<ExecSlot>();
+    state.borrow_mut().pending.clear();
+    let memory_hit = engine_ref.guard.hit.load(Ordering::SeqCst);
+    if memory_hit {
+        *engine = None;
+        return Err(codes::user(
+            codes::INVALID_PROGRAM,
+            "The bundle reached the heap limit while loading",
+        ));
+    }
+    let text = result.map_err(|f| match f.kind {
+        FailureKind::Infrastructure => f,
+        _ if f.code == codes::INVALID_PROGRAM => f,
+        _ => codes::user(codes::INVALID_PROGRAM, format!("{}: {}", f.code, f.message)),
+    })?;
+    if text.len() > MAX_MANIFEST_BYTES {
+        return Err(codes::user(
+            codes::INVALID_PROGRAM,
+            format!(
+                "The program declaration is larger than {MAX_MANIFEST_BYTES} bytes (functions, subscriptions, migration)"
+            ),
+        ));
+    }
+    let manifest: Manifest = serde_json::from_str(&text).map_err(|e| {
+        codes::user(
+            codes::INVALID_PROGRAM,
+            format!("Invalid program declaration: {e}"),
+        )
+    })?;
+    // v1 bundles (and hand-made ones) carry no SDK mark.
+    if manifest.sdk != SDK_VERSION {
+        return Err(codes::user(
+            codes::SDK_VERSION_UNSUPPORTED,
+            format!(
+                "This bundle was not built with @johannc-dev/zyrk {SDK_VERSION} (found {:?}); rebuild it with the 0.2 SDK",
+                manifest.sdk
+            ),
+        ));
+    }
+    Ok(manifest)
+}
+
+enum Call<'a> {
+    Start {
+        function: &'a str,
+        args: &'a str,
+        execution: &'a str,
+    },
+    Describe,
+}
+
+/// Creates the context, runs bootstrap + bundle, calls the program and
+/// drives its promise to the end. Returns the JSON text of the result.
+#[allow(clippy::too_many_arguments)]
+fn run_in_context(
+    engine: &mut Engine,
+    bundle: &Bundle,
+    call: Call<'_>,
+    state: &ExecSlot,
+    running: &Arc<Running>,
+    rx: &Receiver<WorkerMsg>,
+    peak: &mut u64,
+) -> Result<String, Failure> {
+    let Engine {
+        scripts,
+        bootstrap,
+        isolate,
+        guard,
+        budget,
+        ..
+    } = engine;
+    let guard: &HeapGuard = guard;
+    let stopped = |running: &Running| -> Option<Failure> {
+        if guard.hit.load(Ordering::SeqCst) {
+            return Some(codes::limit(
+                codes::MEMORY_LIMIT,
+                "The JavaScript heap reached its limit",
+            ));
+        }
+        running
+            .reason()
+            .map(|r| stop_failure(r, &state.borrow().limits))
+    };
+
+    v8::scope!(let scope, isolate);
+    let queue = v8::MicrotaskQueue::new(scope, v8::MicrotasksPolicy::Explicit);
+    let context = v8::Context::new(
+        scope,
+        v8::ContextOptions {
+            microtask_queue: Some(&*queue as *const v8::MicrotaskQueue as *mut v8::MicrotaskQueue),
+            ..Default::default()
+        },
+    );
+    let scope = &mut v8::ContextScope::new(scope, context);
+    v8::tc_scope!(let tc, scope);
+
+    // Bootstrap: compiled once per isolate, run in every context.
+    let boot = match bootstrap {
+        Some(script) => v8::Local::new(tc, &*script),
+        None => {
+            let script = compile(tc, BOOTSTRAP, "funrun:bootstrap", None).ok_or_else(|| {
+                codes::infrastructure(codes::SANDBOX_ERROR, "bootstrap does not compile")
+            })?;
+            *bootstrap = Some(v8::Global::new(tc, script));
+            script
+        }
+    };
+    let setup = boot
+        .bind_to_current_context(tc)
+        .run(tc)
+        .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok());
+    let Some(setup) = setup else {
+        return Err(stopped(running)
+            .unwrap_or_else(|| codes::infrastructure(codes::SANDBOX_ERROR, "bootstrap failed")));
+    };
+    let natives = natives::install(tc, MAX_INVOKE_DEPTH);
+    let undefined = v8::undefined(tc).into();
+    let Some(api) = setup
+        .call(tc, undefined, &[natives.into()])
+        .and_then(|v| v.to_object(tc))
+    else {
+        return Err(stopped(running).unwrap_or_else(|| {
+            codes::infrastructure(codes::SANDBOX_ERROR, "bootstrap setup failed")
+        }));
+    };
+
+    // Program bundle: compiled once per isolate (with the code cache of Load).
+    let program = match scripts.get(&bundle.hash) {
+        Some(script) => Some(v8::Local::new(tc, script)),
+        None => {
+            let compiled = compile(
+                tc,
+                &bundle.code,
+                "program.js",
+                bundle.cache.get().map(|c| &c[..]),
+            );
+            if let Some(script) = compiled {
+                if scripts.len() >= MAX_SCRIPTS {
+                    scripts.clear();
+                }
+                scripts.insert(bundle.hash.clone(), v8::Global::new(tc, script));
+            }
+            compiled
+        }
+    };
+    let evaluated = program.and_then(|p| p.bind_to_current_context(tc).run(tc));
+    if evaluated.is_none() {
+        if let Some(f) = stopped(running) {
+            return Err(f);
+        }
+        let message = exception_text(tc);
+        return Err(codes::user(codes::INVALID_PROGRAM, message));
+    }
+
+    match call {
+        Call::Describe => {
+            let name = js_str(tc, "describe");
+            let text = api
+                .get(tc, name)
+                .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
+                .and_then(|f| f.call(tc, undefined, &[]));
+            match text {
+                Some(text) => {
+                    if bundle.cache.get().is_none()
+                        && let Some(script) = scripts.get(&bundle.hash)
+                    {
+                        let script = v8::Local::new(tc, script);
+                        if let Some(cache) = script.create_code_cache() {
+                            let _ = bundle.cache.set(cache.to_vec());
+                        }
+                    }
+                    Ok(text.to_rust_string_lossy(tc))
+                }
+                None => Err(stopped(running).unwrap_or_else(|| classify_exception(tc))),
+            }
+        }
+        Call::Start {
+            function,
+            args,
+            execution,
+        } => {
+            let name = js_str(tc, "start");
+            let start = api
+                .get(tc, name)
+                .and_then(|f| v8::Local::<v8::Function>::try_from(f).ok())
+                .ok_or_else(|| {
+                    codes::infrastructure(codes::SANDBOX_ERROR, "bootstrap has no start")
+                })?;
+            let argv = [
+                js_str(tc, function),
+                js_str(tc, args),
+                js_str(tc, execution),
+            ];
+            let Some(promise) = start
+                .call(tc, undefined, &argv)
+                .and_then(|p| v8::Local::<v8::Promise>::try_from(p).ok())
+            else {
+                return Err(stopped(running).unwrap_or_else(|| classify_exception(tc)));
+            };
+            drive(
+                tc, &queue, promise, state, running, rx, peak, budget, &stopped,
+            )
+        }
+    }
+}
+
+/// Event loop of one execution: microtasks, then wait for operation results.
+#[allow(clippy::too_many_arguments)]
+fn drive(
+    tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
+    queue: &v8::MicrotaskQueue,
+    promise: v8::Local<'_, v8::Promise>,
+    state: &ExecSlot,
+    running: &Arc<Running>,
+    rx: &Receiver<WorkerMsg>,
+    peak: &mut u64,
+    budget: &BufferBudget,
+    stopped: &dyn Fn(&Running) -> Option<Failure>,
+) -> Result<String, Failure> {
+    let exec = state.borrow().exec.clone();
+    loop {
+        queue.perform_checkpoint(tc);
+        if let Some(f) = stopped(running) {
+            return Err(f);
+        }
+        match promise.state() {
+            v8::PromiseState::Fulfilled => {
+                let value = promise.result(tc);
+                return Ok(value.to_rust_string_lossy(tc));
+            }
+            v8::PromiseState::Rejected => {
+                let value = promise.result(tc);
+                let failure = classify_value(tc, value);
+                return Err(stopped(running).unwrap_or(failure));
+            }
+            v8::PromiseState::Pending => {}
+        }
+        if state.borrow().pending.is_empty() {
+            return Err(codes::user(
+                codes::PROGRAM_STALLED,
+                "The function awaits a promise that nothing can settle (no context operation is pending)",
+            ));
+        }
+        let stats = tc.get_heap_statistics();
+        *peak = (*peak).max((stats.used_heap_size() + budget.used()) as u64);
+        let message =
+            match rx.recv_timeout(running.deadline().saturating_duration_since(Instant::now())) {
+                Ok(message) => message,
+                Err(RecvTimeoutError::Timeout) => {
+                    running.stop(StopReason::Wall);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    running.stop(StopReason::Shutdown);
+                    continue;
+                }
+            };
+        match message {
+            WorkerMsg::OpResult {
+                exec: target,
+                call,
+                result,
+            } if target == exec => {
+                let pending = state.borrow_mut().pending.remove(&call);
+                let Some(pending) = pending else { continue };
+                let resolver = v8::Local::new(tc, &pending.resolver);
+                match result {
+                    Ok(value) => {
+                        let text = value.to_string();
+                        let parsed =
+                            v8::String::new(tc, &text).and_then(|s| v8::json::parse(tc, s));
+                        match parsed {
+                            Some(v) => {
+                                resolver.resolve(tc, v);
+                            }
+                            None => {
+                                return Err(stopped(running).unwrap_or_else(|| {
+                                    codes::infrastructure(
+                                        codes::SANDBOX_ERROR,
+                                        "invalid operation result",
+                                    )
+                                }));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let e = natives::sdk_error_of_kind(
+                            tc,
+                            error.kind,
+                            &error.code,
+                            &error.message,
+                            None,
+                        );
+                        resolver.reject(tc, e);
+                    }
+                }
+            }
+            WorkerMsg::Stop => running.stop(StopReason::Shutdown),
+            // Results of earlier executions or of `console` calls, wake-ups.
+            WorkerMsg::OpResult { .. } | WorkerMsg::Wake => {}
+            WorkerMsg::Run(..) | WorkerMsg::Load(..) => {
+                unreachable!("the dispatcher only sends work to idle workers")
+            }
+        }
+    }
+}
+
+pub fn stop_failure(reason: StopReason, limits: &ExecLimits) -> Failure {
+    match reason {
+        StopReason::Cpu => codes::limit(
+            codes::CPU_LIMIT,
+            format!("CPU time limit of {} ms exceeded", limits.cpu_ms),
+        ),
+        StopReason::Wall => codes::limit(
+            codes::WALL_LIMIT,
+            format!("Wall time limit of {} ms exceeded", limits.wall_ms),
+        ),
+        StopReason::Memory => memory_failure(limits),
+        StopReason::Cancelled => codes::cancelled("The execution was cancelled"),
+        StopReason::Shutdown => codes::infrastructure(
+            codes::SANDBOX_SHUTDOWN,
+            "The sandbox stopped during the execution",
+        ),
+    }
+}
+
+fn js_str<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> v8::Local<'s, v8::Value> {
+    v8::String::new(scope, text)
+        .unwrap_or_else(|| v8::String::empty(scope))
+        .into()
+}
+
+fn compile<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    code: &str,
+    name: &str,
+    cache: Option<&[u8]>,
+) -> Option<v8::Local<'s, v8::UnboundScript>> {
+    let source = v8::String::new(scope, code)?;
+    let name = v8::String::new(scope, name)?;
+    let origin = v8::ScriptOrigin::new(
+        scope,
+        name.into(),
+        0,
+        0,
+        false,
+        0,
+        None,
+        false,
+        false,
+        false,
+        None,
+    );
+    match cache {
+        Some(bytes) => {
+            let mut source = v8::script_compiler::Source::new_with_cached_data(
+                source,
+                Some(&origin),
+                v8::CachedData::new(bytes),
+            );
+            v8::script_compiler::compile_unbound_script(
+                scope,
+                &mut source,
+                v8::script_compiler::CompileOptions::ConsumeCodeCache,
+                v8::script_compiler::NoCacheReason::NoReason,
+            )
+        }
+        None => {
+            let mut source = v8::script_compiler::Source::new(source, Some(&origin));
+            v8::script_compiler::compile_unbound_script(
+                scope,
+                &mut source,
+                v8::script_compiler::CompileOptions::NoCompileOptions,
+                v8::script_compiler::NoCacheReason::NoReason,
+            )
+        }
+    }
+}
+
+fn exception_text(tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>) -> String {
+    match tc.exception() {
+        Some(e) => describe_value(tc, e),
+        None => "unknown error".to_string(),
+    }
+}
+
+fn classify_exception(
+    tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
+) -> Failure {
+    match tc.exception() {
+        Some(e) => classify_value(tc, e),
+        None => codes::infrastructure(codes::SANDBOX_ERROR, "call failed without an exception"),
+    }
+}
+
+/// Failure for an uncaught value. Runs guest getters (`stack`, `toString`):
+/// call it while the watchdog still covers the execution.
+fn classify_value(scope: &mut v8::PinScope<'_, '_>, value: v8::Local<'_, v8::Value>) -> Failure {
+    if let Some((kind, code, message)) = natives::sdk_error_parts(scope, value) {
+        return codes::failure(kind, &code, message);
+    }
+    let text = describe_value(scope, value);
+    if value.is_native_error() && text.contains("Maximum call stack size exceeded") {
+        return codes::limit(codes::STACK_LIMIT, text);
+    }
+    codes::user(codes::PROGRAM_ERROR, text)
+}
+
+fn describe_value(scope: &mut v8::PinScope<'_, '_>, value: v8::Local<'_, v8::Value>) -> String {
+    v8::tc_scope!(let tc, scope);
+    if let Some(object) = value.to_object(tc).filter(|_| value.is_object()) {
+        let key = v8::String::new(tc, "stack").unwrap();
+        if let Some(stack) = object.get(tc, key.into()).filter(|s| s.is_string()) {
+            return stack.to_rust_string_lossy(tc);
+        }
+    }
+    value
+        .to_string(tc)
+        .map(|s| s.to_rust_string_lossy(tc))
+        .unwrap_or_else(|| "uncaught exception".to_string())
+}

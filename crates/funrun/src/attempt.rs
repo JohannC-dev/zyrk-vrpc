@@ -1,0 +1,1010 @@
+//! One execution attempt (`attempt.ts`): admission against the workflow
+//! budget, the sandbox run, one handler per host op, and the transaction that
+//! records the outcome.
+//!
+//! Effects are staged and commit atomically when the attempt succeeds: state
+//! writes (as a per-key delta), subscriptions and the continuation. A failed
+//! or cancelled attempt leaves none of them behind.
+//!
+//! Children are the exception: `ctx.jobs.start` queues the child at once,
+//! under a deterministic id (parent id + rank of the call in the attempt), so
+//! a retry of the parent finds the children of its previous attempts instead
+//! of starting them again. They are cancelled only when the parent ends for
+//! good (`policy::fail_job`, `Store::cancel_job`).
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use funrun_proto::ipc::{
+    CallId, ExecutionMeta, HostOp, JobRecord, OpError, Outcome, RunRequest, Usage as SandboxUsage,
+};
+use funrun_proto::limits::ExecLimits;
+use serde_json::Value;
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use crate::engine::Engine;
+use crate::error::{
+    Error, Failure, Fault, Kind, Result, fault, fault_msg, invalid, kinds, log_event,
+};
+use crate::model::{
+    Job, JobStatus, NewJob, Program, StoredSubscription, Usage, decode_subscription, derived_id,
+    is_execution_id, is_name, json_bytes, now_ms, sha256_hex,
+};
+use crate::policy;
+use crate::sandbox::{ExecEvent, Sandbox, failure_fault};
+use crate::subscriptions::SubscriptionPlan;
+
+struct Attempt {
+    engine: Arc<Engine>,
+    job: Job,
+    program: Program,
+    started_ms: i64,
+    usage: Usage,
+    cpu_reserved: u64,
+    /// Read bytes reserved against the workflow at admission.
+    reads_reserved: u64,
+    /// CPU the sandbox reported that no transaction settled yet.
+    unsettled_cpu: Option<f64>,
+    /// Reads the sandbox reported that no transaction settled yet.
+    unsettled_reads: Option<u64>,
+    state: BTreeMap<String, Option<Value>>,
+    /// Committed size of the program state and of each staged key, read once.
+    committed_total: Option<u64>,
+    committed_keys: BTreeMap<String, u64>,
+    /// `ctx.jobs.start` calls of this attempt (the rank of the next child).
+    started_children: u32,
+    continuation: Option<Job>,
+    subs: BTreeMap<String, Option<StoredSubscription>>,
+    logs: Vec<Value>,
+}
+
+/// What ends the event loop.
+enum End {
+    Done(Outcome, SandboxUsage),
+    Failed(Fault, Option<SandboxUsage>),
+}
+
+/// Runs one attempt to its recorded outcome. Never fails: errors are recorded
+/// on the job or logged.
+pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Option<Fault>>) {
+    let started_ms = now_ms();
+    let options = engine.options.clone();
+    let admitted = engine.db.tx(|s| {
+        let (cpu, reads) = policy::admit(s, &options, &job)?;
+        let Some(program) = s.program(&job.account, &job.program)? else {
+            return Ok(None);
+        };
+        let code = s.code(&job.account, &job.program, &job.version)?;
+        Ok(Some((cpu, reads, program, code)))
+    });
+    let (cpu_reserved, reads_left, program, code) = match admitted {
+        Ok(Some(admitted)) => admitted,
+        Ok(None) => {
+            return record_start_failure(
+                &engine,
+                &job,
+                started_ms,
+                fault(Kind::Program, "program_not_found"),
+            );
+        }
+        Err(error) => {
+            return record_start_failure(&engine, &job, started_ms, Engine::error_fault(&error));
+        }
+    };
+    let mut usage = Usage {
+        output_bytes: job.usage.output_bytes,
+        ..Usage::default()
+    };
+    usage.read_calls = 0;
+    let mut attempt = Attempt {
+        engine: engine.clone(),
+        job,
+        program,
+        started_ms,
+        usage,
+        cpu_reserved,
+        reads_reserved: reads_left,
+        unsettled_cpu: None,
+        unsettled_reads: None,
+        state: BTreeMap::new(),
+        committed_total: None,
+        committed_keys: BTreeMap::new(),
+        started_children: 0,
+        continuation: None,
+        subs: BTreeMap::new(),
+        logs: Vec::new(),
+    };
+    // Cancellation before the sandbox starts is always a plain cancellation.
+    if abort.borrow().is_some() {
+        return attempt.fail(fault(Kind::Permission, "cancelled"), None);
+    }
+    let lease = match engine.pool.get(&attempt.job.account).await {
+        Ok(lease) => lease,
+        Err(reason) => return attempt.fail(reason, None),
+    };
+    let sandbox = lease.sandbox.clone();
+    // A bundle that never finishes loading must not pin the attempt forever.
+    let load_timeout = Duration::from_millis(options.load_ms + options.kill_grace_ms);
+    let loaded = tokio::select! {
+        loaded = tokio::time::timeout(load_timeout, sandbox.load(&attempt.job.version, &code)) => loaded,
+        _ = abort.changed() => {
+            let reason = abort.borrow().clone().unwrap_or_else(|| fault(Kind::Permission, "cancelled"));
+            return attempt.fail(reason, None);
+        }
+    };
+    match loaded {
+        Ok(Ok(_)) => {}
+        Ok(Err(reason)) => return attempt.fail(reason, None),
+        Err(_) => {
+            sandbox.kill(fault(Kind::Infrastructure, "sandbox_killed"));
+            return attempt.fail(fault(Kind::Infrastructure, "sandbox_load_timeout"), None);
+        }
+    }
+    let limits = ExecLimits {
+        cpu_ms: cpu_reserved,
+        read_bytes: reads_left,
+        ..options.exec.clone()
+    };
+    let end = attempt.execute(&sandbox, limits, &mut abort).await;
+    drop(lease);
+    // An abort that raced with `Done` (cancel, forced deploy) wins: nothing commits.
+    let aborted = abort.borrow().clone();
+    match (end, aborted) {
+        (End::Done(_, reported), Some(reason)) => attempt.fail(reason, Some(&reported)),
+        (End::Done(outcome, reported), None) => attempt.finish(outcome, reported).await,
+        (End::Failed(reason, reported), _) => attempt.fail(reason, reported.as_ref()),
+    }
+}
+
+fn record_start_failure(engine: &Engine, job: &Job, started_ms: i64, reason: Fault) {
+    let usage = Usage {
+        wall_ms: (now_ms() - started_ms) as f64,
+        output_bytes: job.usage.output_bytes,
+        ..Usage::default()
+    };
+    let result = engine.db.tx(|s| {
+        fail_running(
+            s,
+            engine,
+            job,
+            usage.clone(),
+            job.usage.output_bytes,
+            reason.0.clone(),
+        )
+    });
+    if let Err(error) = result {
+        log_event(
+            "execution_record_error",
+            &[("execution", &job.id), ("message", &error.to_string())],
+        );
+    }
+    engine.job_changed();
+}
+
+/// Transaction body: records the failure unless the job is no longer running.
+fn fail_running(
+    s: &crate::store::Store,
+    engine: &Engine,
+    job: &Job,
+    usage: Usage,
+    output_before: u64,
+    failure: Failure,
+) -> Result<()> {
+    let now = now_ms();
+    if s.job(&job.account, &job.id)?.map(|j| j.status) != Some(JobStatus::Running) {
+        return Ok(());
+    }
+    if failure.kind == Kind::Infrastructure && failure.code == "runtime_failure" {
+        log_event("runtime_failure", &[("execution", &job.id)]);
+    }
+    s.measure(
+        &job.account,
+        usage.cpu_ms,
+        usage.wall_ms,
+        usage.read_bytes,
+        usage.output_bytes.saturating_sub(output_before),
+    )?;
+    let mut failed = job.clone();
+    failed.usage = usage;
+    policy::fail_job(s, &engine.options, &failed, failure, now)
+}
+
+/// Program, limit and infrastructure faults are answered to guest code with
+/// their kind (it may catch them; uncaught, the execution fails with that
+/// kind: a limit stays a limit, an outage is retried). Cancellation and
+/// internal errors abort the execution.
+fn op_reply(error: Error) -> std::result::Result<OpError, Fault> {
+    match error {
+        Error::Fault(f) if f.kind() != Kind::Permission => Ok(op_error(f)),
+        Error::Invalid { what, message } => Ok(OpError {
+            kind: kinds::to_sandbox(Kind::Program),
+            code: "invalid_sdk_request".into(),
+            message: format!("{what}: {message}"),
+        }),
+        other => Err(Engine::error_fault(&other)),
+    }
+}
+
+fn op_error(f: Fault) -> OpError {
+    OpError {
+        kind: kinds::to_sandbox(f.kind()),
+        code: f.0.code,
+        message: f.0.message,
+    }
+}
+
+impl Attempt {
+    fn meta(&self) -> ExecutionMeta {
+        ExecutionMeta {
+            id: self.job.id.clone(),
+            workflow: self.job.workflow.clone(),
+            program: self.job.program.clone(),
+            version: self.job.version.clone(),
+            attempt: self.job.attempt,
+        }
+    }
+
+    async fn execute(
+        &mut self,
+        sandbox: &Arc<Sandbox>,
+        limits: ExecLimits,
+        abort: &mut watch::Receiver<Option<Fault>>,
+    ) -> End {
+        let exec = self.job.id.clone();
+        let mut events = match sandbox
+            .start(RunRequest {
+                execution: self.meta(),
+                code_hash: self.job.version.clone(),
+                function: self.job.function.clone(),
+                args: self.job.args.clone(),
+                limits: limits.clone(),
+            })
+            .await
+        {
+            Ok(events) => events,
+            Err(reason) => return End::Failed(reason, None),
+        };
+        let grace = Duration::from_millis(self.engine.options.kill_grace_ms);
+        let mut deadline = Instant::now() + Duration::from_millis(limits.wall_ms) + grace;
+        let wait_deadline = Instant::now() + Duration::from_millis(limits.wall_ms);
+        let mut aborting: Option<Fault> = None;
+        let mut killed = false;
+        let mut waits: JoinSet<()> = JoinSet::new();
+        let end = loop {
+            tokio::select! {
+                event = events.recv() => match event {
+                    Some(ExecEvent::Op { call, op }) => {
+                        if aborting.is_some() {
+                            continue;
+                        }
+                        if let Err(reason) = self.handle(sandbox, &exec, call, op, wait_deadline, &mut waits).await {
+                            aborting = Some(reason);
+                            sandbox.cancel(&exec).await;
+                            deadline = Instant::now() + grace;
+                        }
+                    }
+                    Some(ExecEvent::Done { outcome, usage }) => break match aborting.take() {
+                        Some(reason) => End::Failed(reason, Some(usage)),
+                        None => End::Done(outcome, usage),
+                    },
+                    Some(ExecEvent::Lost(lost)) => break End::Failed(aborting.take().unwrap_or(lost), None),
+                    None => break End::Failed(aborting.take().unwrap_or_else(|| fault(Kind::Infrastructure, "sandbox_crashed")), None),
+                },
+                changed = abort.changed(), if aborting.is_none() => {
+                    let reason = match changed {
+                        Ok(()) => abort.borrow().clone(),
+                        Err(_) => Some(fault(Kind::Infrastructure, "service_stopping")),
+                    };
+                    if let Some(reason) = reason {
+                        aborting = Some(reason);
+                        sandbox.cancel(&exec).await;
+                        deadline = Instant::now() + grace;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    if aborting.is_none() {
+                        aborting = Some(fault_msg(Kind::Limit, "execution_timeout", "The execution exceeded its wall-clock limit"));
+                        sandbox.cancel(&exec).await;
+                        deadline = Instant::now() + grace;
+                    } else if !killed {
+                        // The isolate does not answer: the whole account process goes.
+                        killed = true;
+                        sandbox.kill(fault(Kind::Infrastructure, "sandbox_killed"));
+                        deadline = Instant::now() + grace;
+                    } else {
+                        break End::Failed(aborting.take().unwrap_or_else(|| fault(Kind::Infrastructure, "sandbox_killed")), None);
+                    }
+                }
+            }
+        };
+        waits.abort_all();
+        sandbox.finish(&exec);
+        end
+    }
+
+    /// Answers one host op. `Err` aborts the execution with that failure.
+    async fn handle(
+        &mut self,
+        sandbox: &Arc<Sandbox>,
+        exec: &str,
+        call: CallId,
+        op: HostOp,
+        wait_deadline: Instant,
+        waits: &mut JoinSet<()>,
+    ) -> std::result::Result<(), Fault> {
+        self.usage.rpc_calls += 1;
+        if self.usage.rpc_calls > self.engine.options.exec.host_ops {
+            return Err(fault(Kind::Limit, "rpc_limit"));
+        }
+        if let HostOp::JobWait { ids, timeout_ms } = op {
+            return match self.start_wait(sandbox, exec, call, ids, timeout_ms, wait_deadline, waits)
+            {
+                Ok(()) => Ok(()),
+                Err(error) => {
+                    let reply = op_reply(error)?;
+                    sandbox.op_result(exec, call, Err(reply)).await;
+                    Ok(())
+                }
+            };
+        }
+        let result = match self.op(op).await {
+            Ok(value) => Ok(value),
+            Err(error) => Err(op_reply(error)?),
+        };
+        sandbox.op_result(exec, call, result).await;
+        Ok(())
+    }
+
+    async fn op(&mut self, op: HostOp) -> Result<Value> {
+        match op {
+            HostOp::StateGet { key } => self.state_get(&key),
+            HostOp::StateSet { key, value } => self.state_set(key, value),
+            HostOp::StateDelete { key } => {
+                self.state_key(&key)?;
+                self.state.insert(key, None);
+                Ok(Value::Null)
+            }
+            HostOp::Log { value } => {
+                self.charge_output(json_bytes(&value) + 1)?;
+                self.logs.push(value);
+                Ok(Value::Null)
+            }
+            HostOp::Emit { value } => self.emit(value),
+            HostOp::Continue { args } => self.continue_with(args),
+            HostOp::JobStart {
+                function,
+                args,
+                on_complete,
+            } => self.start_child(function, args, on_complete),
+            HostOp::JobResult { id } => {
+                if !is_execution_id(&id) {
+                    return Err(invalid("id", "invalid execution id"));
+                }
+                let (_, records) = snapshot(&self.engine, &self.job.account, &[id])?;
+                Ok(serde_json::to_value(&records[0])?)
+            }
+            HostOp::Subscribe { name, subscription } => self.subscribe(name, subscription).await,
+            HostOp::Unsubscribe { name } => {
+                if !is_name(&name) {
+                    return Err(invalid("name", "invalid subscription name"));
+                }
+                self.subs.insert(name, None);
+                Ok(Value::Null)
+            }
+            HostOp::JobWait { .. } => unreachable!("handled by start_wait"),
+        }
+    }
+
+    fn state_key(&self, key: &str) -> Result<()> {
+        if !is_name(key) {
+            return Err(invalid("key", "expected ^[A-Za-z][A-Za-z0-9_-]{0,63}$"));
+        }
+        Ok(())
+    }
+
+    fn state_get(&self, key: &str) -> Result<Value> {
+        self.state_key(key)?;
+        if let Some(staged) = self.state.get(key) {
+            return Ok(staged.clone().unwrap_or(Value::Null));
+        }
+        Ok(self
+            .engine
+            .db
+            .tx(|s| s.state_get(&self.job.account, &self.job.program, key))?
+            .unwrap_or(Value::Null))
+    }
+
+    fn state_set(&mut self, key: String, value: Value) -> Result<Value> {
+        self.state_key(&key)?;
+        let limits = &self.engine.options.account;
+        let size = json_bytes(&value);
+        if size > limits.state_value_bytes {
+            return Err(fault_msg(
+                Kind::Limit,
+                "state_value_too_large",
+                "A state value is limited to 1 MiB",
+            )
+            .into());
+        }
+        let (account, program) = (self.job.account.clone(), self.job.program.clone());
+        if self.committed_total.is_none() {
+            self.committed_total = Some(self.engine.db.tx(|s| s.state_bytes(&account, &program))?);
+        }
+        if !self.committed_keys.contains_key(&key) {
+            let bytes = self
+                .engine
+                .db
+                .tx(|s| s.state_value_bytes(&account, &program, &key))?;
+            let bytes = if bytes > 0 {
+                bytes + key.len() as u64
+            } else {
+                0
+            };
+            self.committed_keys.insert(key.clone(), bytes);
+        }
+        self.state.insert(key, Some(value));
+        if self.projected_state_bytes() > limits.state_bytes_per_program {
+            return Err(fault(Kind::Limit, "state_too_large").into());
+        }
+        Ok(Value::Null)
+    }
+
+    /// Committed size, minus the staged keys' committed size, plus their staged size.
+    fn projected_state_bytes(&self) -> u64 {
+        let mut total = self.committed_total.unwrap_or(0);
+        for (key, value) in &self.state {
+            total = total.saturating_sub(self.committed_keys.get(key).copied().unwrap_or(0));
+            if let Some(value) = value {
+                total += json_bytes(value) + key.len() as u64;
+            }
+        }
+        total
+    }
+
+    /// Charges output bytes (kept when over the limit) against the attempt and workflow.
+    fn charge_output(&mut self, size: u64) -> Result<()> {
+        self.usage.output_bytes += size;
+        let options = self.engine.options.clone();
+        let over_workflow = self
+            .engine
+            .db
+            .tx(|s| policy::charge_output(s, &options, &self.job, size))?;
+        if self.usage.output_bytes > options.exec.output_bytes || over_workflow {
+            return Err(fault(Kind::Limit, "output_limit").into());
+        }
+        Ok(())
+    }
+
+    fn emit(&mut self, value: Value) -> Result<Value> {
+        self.charge_output(json_bytes(&value) + self.engine.options.emit_overhead_bytes)?;
+        let usage = self.usage.clone();
+        let job = self.job.clone();
+        let running = self.engine.db.tx(|s| {
+            // Only the usage of a job still running: never revive a cancelled one.
+            if !s.update_running_usage(&job.account, &job.id, &usage)? {
+                return Ok(false);
+            }
+            s.emit(&job, "emitted", value.clone())?;
+            Ok(true)
+        })?;
+        if !running {
+            return Err(fault(Kind::Permission, "cancelled").into());
+        }
+        Ok(Value::Null)
+    }
+
+    fn continue_with(&mut self, args: Value) -> Result<Value> {
+        if self.continuation.is_some() {
+            return Err(fault(Kind::Program, "continuation_already_requested").into());
+        }
+        if json_bytes(&args) > self.engine.options.exec.input_bytes {
+            return Err(fault(Kind::Limit, "continuation_state_too_large").into());
+        }
+        let id = derived_id(&self.job.id, "continue");
+        self.continuation = Some(self.job.derived(
+            NewJob {
+                id: Some(id.clone()),
+                function: self.job.function.clone(),
+                args,
+                depth: self.job.depth,
+                on_complete: self.job.on_complete.clone(),
+                subscription: self.job.subscription.clone(),
+                ..Default::default()
+            },
+            now_ms(),
+        ));
+        Ok(Value::String(id))
+    }
+
+    /// `ctx.jobs.start`: queues the child now, under the id
+    /// `derived_id(parent, "child:{n}")` where `n` is the rank of the call in
+    /// this attempt. A retry of the parent reaching the same rank gets the
+    /// existing child back (whatever its state) and inserts nothing, if it
+    /// asks for the same function, args and `onComplete`; otherwise the call
+    /// fails with `child_mismatch` (rather than silently answering a child
+    /// that computes something else).
+    fn start_child(
+        &mut self,
+        function: String,
+        args: Value,
+        on_complete: Option<String>,
+    ) -> Result<Value> {
+        let limits = &self.engine.options.account;
+        if self.started_children >= limits.max_children || self.job.depth >= limits.max_depth {
+            return Err(fault(Kind::Limit, "child_execution_limit").into());
+        }
+        if !is_name(&function) || on_complete.as_deref().is_some_and(|c| !is_name(c)) {
+            return Err(fault(Kind::Program, "unknown_function").into());
+        }
+        if json_bytes(&args) > self.engine.options.exec.input_bytes {
+            return Err(fault(Kind::Limit, "input_too_large").into());
+        }
+        let id = derived_id(&self.job.id, &format!("child:{}", self.started_children));
+        let spawn = spawn_hash(&function, &args, on_complete.as_deref());
+        self.started_children += 1;
+        let options = self.engine.options.clone();
+        let job = &self.job;
+        let inserted = self.engine.db.tx(|s| {
+            // Never queue work for a parent that was cancelled meanwhile.
+            if s.job(&job.account, &job.id)?.map(|j| j.status) != Some(JobStatus::Running) {
+                return Err(fault(Kind::Permission, "cancelled").into());
+            }
+            if let Some(stored) = s.job_spawn(&job.account, &id)? {
+                // Children stored before schema 2 have no hash: accepted.
+                if stored.is_some_and(|stored| stored != spawn) {
+                    return Err(fault_msg(
+                        Kind::Program,
+                        "child_mismatch",
+                        "A retry of this execution started a different job at the same rank: \
+                         keep the same ctx.jobs.start calls, in the same order, on every attempt",
+                    )
+                    .into());
+                }
+                return Ok(false);
+            }
+            policy::check_function(
+                s,
+                &job.account,
+                &job.program,
+                &job.version,
+                &function,
+                on_complete.as_deref(),
+            )?;
+            policy::check_queue(s, &options, &job.account, 1)?;
+            s.put_job(&job.derived(
+                NewJob {
+                    id: Some(id.clone()),
+                    function,
+                    args,
+                    on_complete,
+                    depth: job.depth + 1,
+                    ..Default::default()
+                },
+                now_ms(),
+            ))?;
+            s.set_job_spawn(&job.account, &id, &spawn)?;
+            Ok(true)
+        })?;
+        if inserted {
+            self.engine.job_changed();
+        }
+        Ok(Value::String(id))
+    }
+
+    async fn subscribe(&mut self, name: String, subscription: Value) -> Result<Value> {
+        if !is_name(&name) {
+            return Err(invalid("name", "invalid subscription name"));
+        }
+        let spec = decode_subscription(&subscription).map_err(|e| invalid("subscription", e))?;
+        let old = self.engine.db.tx(|s| {
+            policy::check_function(
+                s,
+                &self.job.account,
+                &self.job.program,
+                &self.job.version,
+                &spec.function,
+                None,
+            )?;
+            Ok(s.subscriptions(&self.job.account, &self.job.program)?
+                .into_iter()
+                .find(|sub| sub.name == name))
+        })?;
+        let plan = SubscriptionPlan::new(old.as_ref(), &name, spec, now_ms());
+        let head = if plan.needs_head() {
+            self.engine.upstream.events(0, 1).await?.head_seq
+        } else {
+            0
+        };
+        self.subs.insert(name, Some(plan.build(head)));
+        Ok(Value::Null)
+    }
+
+    /// `ctx.jobs.wait`: answers once every listed job is final (following continuations) or at the
+    /// timeout, from a separate task so other ops keep flowing.
+    #[allow(clippy::too_many_arguments)]
+    fn start_wait(
+        &mut self,
+        sandbox: &Arc<Sandbox>,
+        exec: &str,
+        call: CallId,
+        ids: Vec<String>,
+        timeout_ms: Option<u64>,
+        wait_deadline: Instant,
+        waits: &mut JoinSet<()>,
+    ) -> Result<()> {
+        if ids.is_empty() || ids.len() > self.engine.options.max_wait_ids {
+            return Err(invalid("ids", "expected 1 to 256 execution ids"));
+        }
+        if let Some(bad) = ids.iter().find(|id| !is_execution_id(id)) {
+            return Err(invalid("ids", format!("invalid execution id {bad}")));
+        }
+        let Some(slot) = Engine::enter_wait(&self.engine, &self.job.account) else {
+            return Err(fault_msg(
+                Kind::Program,
+                "job_wait_limit",
+                "Too many executions of this account are waiting for jobs at once",
+            )
+            .into());
+        };
+        let deadline = match timeout_ms {
+            Some(ms) => (Instant::now() + Duration::from_millis(ms)).min(wait_deadline),
+            None => wait_deadline,
+        };
+        let engine = self.engine.clone();
+        let sandbox = sandbox.clone();
+        let exec = exec.to_string();
+        let account = self.job.account.clone();
+        waits.spawn(async move {
+            let answer = wait_for_jobs(&engine, &account, &ids, deadline).await;
+            drop(slot);
+            let reply = answer.map_err(|error| match op_reply(error) {
+                Ok(reply) => reply,
+                // Keeps its kind: an outage stays retried when uncaught.
+                Err(f) => op_error(f),
+            });
+            sandbox.op_result(&exec, call, reply).await;
+        });
+        Ok(())
+    }
+
+    /// Records a finished sandbox run; does nothing if the job is no longer running.
+    async fn finish(mut self, outcome: Outcome, reported: SandboxUsage) {
+        self.absorb(&reported);
+        let value = match outcome {
+            // With a continuation (staged by the `Continue` op) the value is
+            // not recorded.
+            Outcome::Ok(value) if self.continuation.is_none() => value,
+            Outcome::Ok(_) => Value::Null,
+            Outcome::Failed(failure) => return self.fail(failure_fault(&failure), None),
+        };
+        if self.continuation.is_none()
+            && let Err(error) = self.charge_output(json_bytes(&value))
+        {
+            return self.fail(Engine::error_fault(&error), None);
+        }
+        if let Err(error) = self.engine.authorize(&self.job.account).await {
+            return self.fail(Engine::error_fault(&error), None);
+        }
+        let engine = self.engine.clone();
+        let unsettled = (self.unsettled_cpu, self.unsettled_reads);
+        let committed = engine.db.tx(|s| self.record(s, &value));
+        match committed {
+            Ok(()) => self.engine.job_changed(),
+            Err(error) => {
+                // The rolled-back transaction settled nothing: settle in the failure.
+                (self.unsettled_cpu, self.unsettled_reads) = unsettled;
+                self.fail(Engine::error_fault(&error), None)
+            }
+        }
+    }
+
+    /// Takes in what the sandbox reported, clamped to what is possible: the
+    /// sandbox runs public code and may lie (`funrun_proto::ipc::Usage`).
+    fn absorb(&mut self, reported: &SandboxUsage) {
+        let reported = &self.clamp(reported);
+        self.usage.cpu_ms = self.usage.cpu_ms.max(reported.cpu_ms);
+        self.usage.read_bytes = reported.read_bytes;
+        self.usage.read_calls = reported.read_calls;
+        self.usage.peak_memory_bytes = self.usage.peak_memory_bytes.max(reported.peak_heap_bytes);
+        self.unsettled_cpu = Some(reported.cpu_ms);
+        self.unsettled_reads = Some(reported.read_bytes);
+    }
+
+    fn clamp(&self, r: &SandboxUsage) -> SandboxUsage {
+        let limits = &self.engine.options.exec;
+        // One isolate thread: its CPU time cannot exceed our wall clock.
+        let wall = (now_ms() - self.started_ms).max(0) as f64;
+        let finite = |v: f64, max: f64| {
+            if v.is_finite() {
+                v.clamp(0.0, max)
+            } else {
+                max
+            }
+        };
+        SandboxUsage {
+            cpu_ms: finite(r.cpu_ms, wall.min(self.cpu_reserved as f64 + 1_000.0)),
+            wall_ms: finite(r.wall_ms, wall),
+            read_bytes: r.read_bytes.min(self.reads_reserved),
+            read_calls: r.read_calls.min(1 << 32),
+            host_ops: r.host_ops.min(limits.host_ops),
+            peak_heap_bytes: r.peak_heap_bytes.min(limits.heap_bytes.saturating_mul(2)),
+            output_bytes: r.output_bytes.min(limits.output_bytes),
+        }
+    }
+
+    /// Settles the CPU and read reservations against what the sandbox
+    /// reported (a missing report keeps the reservations).
+    fn settle(&mut self, s: &crate::store::Store) -> Result<()> {
+        let cpu = match self.unsettled_cpu.take() {
+            Some(reported) => reported - self.cpu_reserved as f64,
+            None => 0.0,
+        };
+        let reads = match self.unsettled_reads.take() {
+            Some(reported) => reported as i64 - self.reads_reserved as i64,
+            None => 0,
+        };
+        s.charge_workflow(&self.job, 0, cpu, reads, 0)
+    }
+
+    /// The commit's checks and writes; runs inside the commit transaction.
+    fn record(&mut self, s: &crate::store::Store, value: &Value) -> Result<()> {
+        let options = self.engine.options.clone();
+        let job = self.job.clone();
+        self.settle(s)?;
+        if s.job(&job.account, &job.id)?.map(|j| j.status) != Some(JobStatus::Running) {
+            // Cancelled meanwhile (its children went with it).
+            return Ok(());
+        }
+        let Some(current) = s.program(&job.account, &job.program)? else {
+            return Err(fault(Kind::Program, "state_version_changed").into());
+        };
+        if current.state_version != self.program.state_version {
+            return Err(fault(Kind::Program, "state_version_changed").into());
+        }
+        if !self.subs.is_empty() && current.version != job.version {
+            return Err(fault(Kind::Program, "subscription_version_changed").into());
+        }
+        let mut resulting: BTreeMap<String, ()> = s
+            .subscriptions(&job.account, &job.program)?
+            .into_iter()
+            .map(|sub| (sub.name, ()))
+            .collect();
+        for (name, sub) in &self.subs {
+            if sub.is_some() {
+                resulting.insert(name.clone(), ());
+            } else {
+                resulting.remove(name);
+            }
+        }
+        if resulting.len() > options.account.max_subscriptions as usize {
+            return Err(fault(Kind::Limit, "subscription_limit").into());
+        }
+        let extra = u64::from(self.continuation.is_some());
+        policy::check_queue(s, &options, &job.account, extra)?;
+        s.state_apply(&job.account, &job.program, &self.state)?;
+        if s.state_bytes(&job.account, &job.program)? > options.account.state_bytes_per_program {
+            return Err(fault(Kind::Limit, "state_too_large").into());
+        }
+        let ended = now_ms();
+        self.usage.wall_ms = (ended - self.started_ms) as f64;
+        let mut completed = job.clone();
+        completed.args = Value::Null;
+        completed.logs = std::mem::take(&mut self.logs);
+        completed.usage = self.usage.clone();
+        completed.ended_at = Some(ended);
+        completed.expires_at = Some(ended + options.account.result_ttl_ms as i64);
+        match &self.continuation {
+            Some(next) => {
+                completed.status = JobStatus::Continued;
+                completed.next_execution_id = Some(next.id.clone());
+            }
+            None => {
+                completed.status = JobStatus::Succeeded;
+                completed.result = Some(value.clone());
+            }
+        }
+        for (name, sub) in &self.subs {
+            match sub {
+                Some(sub) => s.put_subscription(&job.account, &job.program, sub)?,
+                None => s.remove_subscription(&job.account, &job.program, name)?,
+            }
+        }
+        if let Some(next) = &self.continuation {
+            s.put_job(next)?;
+        }
+        s.put_job(&completed)?;
+        s.measure(
+            &job.account,
+            self.usage.cpu_ms,
+            self.usage.wall_ms,
+            self.usage.read_bytes,
+            self.usage
+                .output_bytes
+                .saturating_sub(job.usage.output_bytes),
+        )?;
+        if self.continuation.is_none() {
+            policy::queue_completion(s, &options, &completed, ended)?;
+        }
+        Ok(())
+    }
+
+    /// Records the failed execution (usage, CPU settlement, retry or failure)
+    /// in one transaction.
+    fn fail(mut self, reason: Fault, reported: Option<&SandboxUsage>) {
+        if let Some(reported) = reported {
+            self.absorb(reported);
+        }
+        self.usage.wall_ms = (now_ms() - self.started_ms) as f64;
+        let engine = self.engine.clone();
+        let job = self.job.clone();
+        let usage = self.usage.clone();
+        let result = engine.db.tx(|s| {
+            self.settle(s)?;
+            fail_running(
+                s,
+                &engine,
+                &job,
+                usage.clone(),
+                job.usage.output_bytes,
+                reason.0.clone(),
+            )
+        });
+        if let Err(error) = result {
+            log_event(
+                "execution_record_error",
+                &[("execution", &job.id), ("message", &error.to_string())],
+            );
+        }
+        engine.job_changed();
+    }
+}
+
+/// Records of the listed jobs (`JobRecord`), each followed through its
+/// continuations, and whether they are all final.
+fn snapshot(engine: &Engine, account: &str, ids: &[String]) -> Result<(bool, Vec<JobRecord>)> {
+    #[cfg(test)]
+    tests::SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    engine.db.read(|s| {
+        let mut all_final = true;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let mut job = s
+                .job(account, id)?
+                .ok_or_else(|| fault(Kind::Program, "execution_not_found"))?;
+            // Bounded: a chain longer than the attempts of a workflow is broken.
+            let mut hops = 0;
+            while job.status == JobStatus::Continued && hops < 10_000 {
+                hops += 1;
+                let next = job.next_execution_id.clone().unwrap_or_default();
+                match s.job(account, &next)? {
+                    Some(n) => job = n,
+                    None => break,
+                }
+            }
+            let record = job.record(id);
+            all_final &= record.status.is_final();
+            out.push(record);
+        }
+        Ok((all_final, out))
+    })
+}
+
+/// Identifies what a `ctx.jobs.start` asked for: function, args (keys
+/// sorted) and `onComplete`.
+fn spawn_hash(function: &str, args: &Value, on_complete: Option<&str>) -> String {
+    fn canonical(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                Value::Object(
+                    keys.into_iter()
+                        .map(|k| (k.clone(), canonical(&map[k])))
+                        .collect(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+            other => other.clone(),
+        }
+    }
+    let text = serde_json::json!([function, canonical(args), on_complete]).to_string();
+    sha256_hex(text.as_bytes())
+}
+
+/// `ctx.jobs.wait` re-reads without a change notification only this often.
+const WAIT_RECHECK: Duration = Duration::from_secs(5);
+
+async fn wait_for_jobs(
+    engine: &Engine,
+    account: &str,
+    ids: &[String],
+    deadline: Instant,
+) -> Result<Value> {
+    let mut changes = engine.subscribe_changes();
+    loop {
+        changes.borrow_and_update();
+        let (all_final, jobs) = snapshot(engine, account, ids)?;
+        if all_final || Instant::now() >= deadline {
+            return Ok(serde_json::to_value(&jobs)?);
+        }
+        // Every status change bumps the counter: without one, nothing to
+        // re-read before the deadline (or a slow safety-net re-check).
+        let recheck = (Instant::now() + WAIT_RECHECK).min(deadline);
+        tokio::select! {
+            _ = changes.changed() => {}
+            _ = tokio::time::sleep_until(recheck) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+    use crate::model::{NewJob, Options};
+    use crate::sandbox::{Pool, PoolConfig};
+    use crate::store::Db;
+    use crate::testing::FakeUpstream;
+
+    pub(crate) static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+
+    #[tokio::test]
+    async fn a_wait_without_job_changes_does_not_poll_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(&dir.path().join("f.sqlite")).unwrap());
+        let pool = Pool::new(PoolConfig {
+            command: "/nonexistent".into(),
+            args: Vec::new(),
+            run_dir: dir.path().join("run"),
+            env: Vec::new(),
+            max_processes: 1,
+            parallel: 1,
+            rss_bytes: 0,
+            idle_ms: 60_000,
+            start_timeout_ms: 1_000,
+            rss_sample_ms: 50,
+            allow_weak_isolation: true,
+            accounts: None,
+        });
+        let engine =
+            Engine::new(db.clone(), Options::default(), FakeUpstream::new(), pool).unwrap();
+        let job = Job::queued(
+            NewJob {
+                account: "alice".into(),
+                program: "p".into(),
+                version: "v".into(),
+                function: "main".into(),
+                ..Default::default()
+            },
+            now_ms(),
+        );
+        db.tx(|s| s.put_job(&job)).unwrap();
+        let before = SNAPSHOTS.load(Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_millis(1_200);
+        let reply = wait_for_jobs(&engine, "alice", std::slice::from_ref(&job.id), deadline)
+            .await
+            .unwrap();
+        assert_eq!(reply[0]["status"], "queued");
+        // The first read and the one at the deadline, nothing in between
+        // (it used to re-read every 250 ms).
+        assert_eq!(SNAPSHOTS.load(Ordering::SeqCst) - before, 2);
+        // A change is seen at once.
+        let engine2 = engine.clone();
+        let id = job.id.clone();
+        let waiting = tokio::spawn(async move {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            wait_for_jobs(&engine2, "alice", &[id], deadline).await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        engine.cancel("alice", &job.id).unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(reply[0]["status"], "cancelled");
+    }
+}

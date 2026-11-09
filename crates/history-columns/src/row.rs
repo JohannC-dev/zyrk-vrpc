@@ -1,0 +1,764 @@
+//! A provider row reduced to the fields a trade needs, and the same
+//! normalization as `serve::ops::row_ops`, without `serde_json::Value`.
+//!
+//! Rows come from two places: sealed blocks (projected THP2 frames, see
+//! `packed2::project`) and open-hour journals (JSON lines). Both give the same
+//! [`Row`], so the rules below are written once. Each helper mirrors the
+//! `Value` accessor it replaces (`as_str`, `as_i64`, `history::dec`, …); the
+//! equivalence tests compare the results with `query::page`.
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
+use std::borrow::Cow;
+use token_history::packed2::{Item, Spec};
+
+/// A scalar of a row. Numbers keep their spelling: `Dec` for a plain decimal
+/// of a sealed block, `Num` for any other spelling (and every journal number).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum V<'a> {
+    Null,
+    Bool(bool),
+    Dec(i128, u8),
+    Num(Cow<'a, str>),
+    Str(Cow<'a, str>),
+    /// Array or object.
+    Other,
+}
+
+pub(crate) const MINT: usize = 0;
+pub(crate) const POOL: usize = 1;
+pub(crate) const POOL_ID: usize = 2;
+pub(crate) const QUOTE_MINT: usize = 3;
+pub(crate) const TIMESTAMP: usize = 4;
+pub(crate) const BLOCK: usize = 5;
+pub(crate) const ARCHIVE_LINE: usize = 6;
+pub(crate) const LIVE_LINE: usize = 7;
+pub(crate) const RECEIVED: usize = 8;
+pub(crate) const DECIMALS: usize = 9;
+pub(crate) const QUOTE_DECIMALS: usize = 10;
+pub(crate) const ACTION: usize = 11;
+pub(crate) const INITIAL_BUY: usize = 12;
+pub(crate) const TX_SIGNER: usize = 13;
+pub(crate) const QUOTE_AMOUNT: usize = 14;
+pub(crate) const TOKEN_AMOUNT: usize = 15;
+pub(crate) const PRICE_SOL: usize = 16;
+pub(crate) const PRICE_USD: usize = 17;
+pub(crate) const QUOTE_PRICE_USD: usize = 18;
+pub(crate) const SIGNATURE: usize = 19;
+/// Raw provider price (quote per token).
+pub(crate) const PRICE: usize = 20;
+const FIELDS: usize = 21;
+
+const OP_ACTION: usize = 0;
+const OP_TRADER: usize = 1;
+const OP_TOKEN: usize = 2;
+const OP_QUOTE: usize = 3;
+const OP_ELIDED: usize = 4;
+
+static OP_SPEC: Spec = Spec::Fields(&[
+    ("action", Spec::Value),
+    ("trader", Spec::Value),
+    ("tokenAmount", Spec::Value),
+    ("quoteAmount", Spec::Value),
+    (token_history::history::ELIDED, Spec::Value),
+]);
+/// Projection of a stored row: the [`Row`] fields, then `breakdown`.
+pub(crate) static ROW_SPEC: Spec = Spec::Fields(&[
+    ("mint", Spec::Value),
+    ("pool", Spec::Value),
+    ("poolId", Spec::Value),
+    ("quoteMint", Spec::Value),
+    ("timestamp", Spec::Value),
+    ("block", Spec::Value),
+    ("_archiveLine", Spec::Value),
+    ("_liveLine", Spec::Value),
+    ("_receivedMs", Spec::Value),
+    ("decimals", Spec::Value),
+    ("quoteDecimals", Spec::Value),
+    ("action", Spec::Value),
+    ("initialBuy", Spec::Value),
+    ("txSigner", Spec::Value),
+    ("quoteAmount", Spec::Value),
+    ("tokenAmount", Spec::Value),
+    ("priceSol", Spec::Value),
+    ("priceUsd", Spec::Value),
+    ("quotePriceUsd", Spec::Value),
+    ("signature", Spec::Value),
+    ("price", Spec::Value),
+    ("breakdown", Spec::Items(&OP_SPEC)),
+]);
+
+/// One operation of `breakdown`: action, trader, tokenAmount, quoteAmount.
+/// `None` when the element is not an object.
+pub(crate) type OpFields<'a> = Option<[Option<V<'a>>; 4]>;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Row<'a> {
+    pub f: [Option<V<'a>>; FIELDS],
+    /// `None` when `breakdown` is absent or not an array.
+    pub ops: Option<Vec<OpFields<'a>>>,
+}
+
+// ---- Value accessors -------------------------------------------------------
+
+pub(crate) fn as_str<'v>(v: Option<&'v V<'_>>) -> Option<&'v str> {
+    match v? {
+        V::Str(s) => Some(s),
+        _ => None,
+    }
+}
+/// `Value::as_i64` with `arbitrary_precision`: the spelling parses as i64.
+pub(crate) fn as_i64(v: Option<&V<'_>>) -> Option<i64> {
+    match v? {
+        V::Dec(n, 0) => i64::try_from(*n).ok(),
+        V::Num(t) => t.parse().ok(),
+        _ => None,
+    }
+}
+pub(crate) fn as_u64(v: Option<&V<'_>>) -> Option<u64> {
+    match v? {
+        V::Dec(n, 0) => u64::try_from(*n).ok(),
+        V::Num(t) => t.parse().ok(),
+        _ => None,
+    }
+}
+
+/// `history::dec` on a spelling: digits of `int` then `frac`, parsed like
+/// `"{int}{frac}".parse::<i128>()`.
+fn digits(int: &str, frac: &str) -> Option<i128> {
+    let mut bytes = int.bytes().chain(frac.bytes()).peekable();
+    let negative = match bytes.peek()? {
+        b'-' => {
+            bytes.next();
+            true
+        }
+        b'+' => {
+            bytes.next();
+            false
+        }
+        _ => false,
+    };
+    let mut n: i128 = 0;
+    let mut any = false;
+    for b in bytes {
+        ensure_digit(b)?;
+        any = true;
+        let d = i128::from(b - b'0');
+        n = n.checked_mul(10).and_then(|n| {
+            if negative {
+                n.checked_sub(d)
+            } else {
+                n.checked_add(d)
+            }
+        })?;
+    }
+    any.then_some(n)
+}
+fn ensure_digit(b: u8) -> Option<()> {
+    b.is_ascii_digit().then_some(())
+}
+/// `history::dec` of a number spelling or numeric string.
+pub(crate) fn dec_str(s: &str) -> Option<(i128, u32)> {
+    let (body, exp) = match s.find(['e', 'E']) {
+        Some(i) => (&s[..i], s[i + 1..].parse::<i32>().ok()?),
+        None => (s, 0),
+    };
+    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+    let mut n = digits(int, frac)?;
+    let mut scale = (frac.len() as i32).checked_sub(exp)?;
+    while scale < 0 {
+        n = n.checked_mul(10)?;
+        scale += 1;
+    }
+    (scale <= 30).then_some((n, scale as u32))
+}
+pub(crate) fn dec(v: Option<&V<'_>>) -> Option<(i128, u32)> {
+    match v? {
+        V::Dec(n, s) => (*s <= 30).then_some((*n, u32::from(*s))),
+        V::Num(t) | V::Str(t) => dec_str(t),
+        _ => None,
+    }
+}
+
+/// `ops::raw_units`.
+fn raw_units(v: Option<&V<'_>>, decimals: u8) -> Option<i64> {
+    let (n, scale) = dec(v)?;
+    let d = decimals as u32;
+    let r = if scale <= d {
+        n.checked_mul(10i128.checked_pow(d - scale)?)?
+    } else {
+        let p = 10i128.checked_pow(scale - d)?;
+        if n % p != 0 {
+            return None;
+        }
+        n / p
+    };
+    if r < 0 {
+        return None;
+    }
+    i64::try_from(r).ok()
+}
+
+/// `ops::mul_micro`.
+fn mul_micro(a: Option<&V<'_>>, b: Option<&V<'_>>) -> Option<i64> {
+    let (x, sx) = dec(a)?;
+    let (y, sy) = dec(b)?;
+    let p = x.checked_mul(y)?;
+    let s = sx + sy;
+    let r = if s <= 6 {
+        p.checked_mul(10i128.checked_pow(6 - s)?)?
+    } else {
+        let d = 10i128.checked_pow(s - 6)?;
+        (p + d / 2) / d
+    };
+    i64::try_from(r).ok()
+}
+
+/// Exact powers of ten representable as f64.
+const POW10: [f64; 23] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
+    1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+];
+const EXACT: i128 = 1 << 53;
+/// `n / 10^scale` rounded once, as parsing its decimal text would.
+pub(crate) fn decimal_f64(n: i128, scale: u32) -> f64 {
+    if n.abs() < EXACT && (scale as usize) < POW10.len() {
+        // Both operands are exact: IEEE division rounds correctly.
+        return n as f64 / POW10[scale as usize];
+    }
+    token_history::history::dec_text(n, scale)
+        .parse()
+        .unwrap_or(f64::NAN)
+}
+
+/// `ops::num_text` read as a number; `NaN` when absent.
+fn price(v: Option<&V<'_>>) -> f64 {
+    match v {
+        Some(V::Dec(n, s)) => decimal_f64(*n, u32::from(*s)),
+        Some(V::Num(t)) => t.parse().unwrap_or(f64::NAN),
+        Some(V::Str(t)) if dec_str(t).is_some() => t.parse().unwrap_or(f64::NAN),
+        _ => f64::NAN,
+    }
+}
+
+fn known_quote_decimals(quote: &str) -> Option<u8> {
+    token_history::serve::ops::known_quote_decimals(quote)
+}
+
+// ---- Normalization ---------------------------------------------------------
+
+/// Row-level fields shared by the operations of a normalized row.
+#[derive(Debug)]
+pub(crate) struct RowCtx<'r> {
+    pub mint: &'r str,
+    pub pool_id: &'r str,
+    /// 0 pumpfun ("pump"), 1 pumpswap ("pump-amm").
+    pub protocol: u8,
+    pub quote: &'r str,
+    pub decimals: u8,
+    pub quote_decimals: u8,
+    pub ts: i64,
+    pub slot: i64,
+    pub received: Option<i64>,
+    pub price_sol: f64,
+    pub price_usd: f64,
+    pub quote_price_usd: f64,
+    pub price: f64,
+    pub signature: Option<&'r str>,
+}
+
+#[derive(Debug)]
+pub(crate) struct NormOp<'r> {
+    pub op_index: u32,
+    /// 0 buy, 1 sell.
+    pub side: u8,
+    pub trader: Option<&'r str>,
+    pub token_raw: i64,
+    pub quote_raw: i64,
+    pub usd_micro: Option<i64>,
+}
+
+impl<'a> Row<'a> {
+    pub fn get(&self, field: usize) -> Option<&V<'a>> {
+        self.f[field].as_ref()
+    }
+
+    /// `query::provider_line`: `_archiveLine` when present (even null),
+    /// otherwise `_liveLine`.
+    pub fn provider_line(&self) -> Option<u64> {
+        as_u64(self.get(ARCHIVE_LINE).or_else(|| self.get(LIVE_LINE)))
+    }
+
+    /// `ops::row_ops`: the context when operations were normalized, and the
+    /// count of rejected operations.
+    pub fn ops<'r>(&'r self, out: &mut Vec<NormOp<'r>>) -> (Option<RowCtx<'r>>, u64) {
+        let mut skipped = 0u64;
+        let ops = self.ops.as_ref();
+        let n = ops.map_or(0, |v| v.len()) as u64;
+        if as_str(self.get(ACTION)) == Some("create")
+            && n == 0
+            && self
+                .get(INITIAL_BUY)
+                .is_some_and(|v| dec(Some(v)).is_none_or(|(n, _)| n != 0))
+        {
+            skipped = 1;
+        }
+        let protocol = match as_str(self.get(POOL)) {
+            Some("pump") => 0u8,
+            Some("pump-amm") => 1,
+            _ => return (None, skipped + n),
+        };
+        let (Some(ops), Some(mint), Some(ts), Some(slot), Some(quote)) = (
+            ops,
+            as_str(self.get(MINT)),
+            as_i64(self.get(TIMESTAMP)),
+            as_i64(self.get(BLOCK)),
+            as_str(self.get(QUOTE_MINT)),
+        ) else {
+            return (None, skipped + n);
+        };
+        let quote_decimals = match as_u64(self.get(QUOTE_DECIMALS)) {
+            Some(d) => u8::try_from(d).ok(),
+            None => known_quote_decimals(quote),
+        };
+        let (Some(decimals), Some(quote_decimals)) = (
+            as_u64(self.get(DECIMALS)).and_then(|d| u8::try_from(d).ok()),
+            quote_decimals,
+        ) else {
+            return (None, skipped + n);
+        };
+        let pool_id =
+            as_str(self.get(POOL_ID)).unwrap_or(if protocol == 0 { "pump" } else { "pump-amm" });
+        let qpu = self
+            .get(QUOTE_PRICE_USD)
+            .filter(|v| dec(Some(v)).is_some_and(|x| x.0 > 0));
+        for (i, op) in ops.iter().enumerate() {
+            let op = op.as_ref();
+            let field = |k: usize| op.and_then(|o| o[k].as_ref());
+            let side = match as_str(field(OP_ACTION)) {
+                Some("buy") => 0,
+                Some("sell") => 1,
+                _ => {
+                    skipped += 1;
+                    continue;
+                }
+            };
+            let (Some(token_raw), Some(quote_raw)) = (
+                raw_units(field(OP_TOKEN), decimals),
+                raw_units(field(OP_QUOTE), quote_decimals),
+            ) else {
+                skipped += 1;
+                continue;
+            };
+            out.push(NormOp {
+                op_index: i as u32,
+                side,
+                trader: as_str(field(OP_TRADER)),
+                token_raw,
+                quote_raw,
+                usd_micro: qpu.and_then(|p| mul_micro(Some(field(OP_QUOTE)?), Some(p))),
+            });
+        }
+        let ctx = RowCtx {
+            mint,
+            pool_id,
+            protocol,
+            quote,
+            decimals,
+            quote_decimals,
+            ts,
+            slot,
+            received: as_i64(self.get(RECEIVED)),
+            price_sol: price(self.get(PRICE_SOL)),
+            price_usd: price(self.get(PRICE_USD)),
+            quote_price_usd: price(self.get(QUOTE_PRICE_USD)),
+            price: price(self.get(PRICE)),
+            signature: as_str(self.get(SIGNATURE)),
+        };
+        (Some(ctx), skipped)
+    }
+
+    /// `wallet_trades::row_trades` for one wallet: `(line, op, ts offset)` of
+    /// each of its buy/sell operations that normalization rejects.
+    pub fn rejected_of(
+        &self,
+        wallet: &str,
+        hour: i64,
+        (blk, pos): (u32, u32),
+    ) -> Vec<(i64, u64, Option<i64>)> {
+        let Some(ops) = self.ops.as_ref() else {
+            return Vec::new();
+        };
+        let ts = as_i64(self.get(TIMESTAMP));
+        let line = self.provider_line();
+        let mut parsed = Vec::new();
+        if ts.is_some() && line.is_some() {
+            self.ops(&mut parsed);
+        }
+        let mut out = Vec::new();
+        for (i, op) in ops.iter().enumerate() {
+            let Some(op) = op else { continue };
+            if as_str(op[OP_TRADER].as_ref()) != Some(wallet)
+                || !matches!(as_str(op[OP_ACTION].as_ref()), Some("buy" | "sell"))
+            {
+                continue;
+            }
+            if parsed.iter().any(|o| o.op_index as usize == i) {
+                continue;
+            }
+            out.push((
+                line.map_or(-1 - ((blk as i64) << 24 | pos as i64), |l| l as i64),
+                i as u64,
+                ts.map(|t| t - hour * crate::HOUR),
+            ));
+        }
+        out
+    }
+}
+
+// ---- Rows of sealed blocks -------------------------------------------------
+
+/// A projected stored row, its strings resolved by `word`, its elided
+/// breakdown fields restored (`history::expand`). The signature sidecar is
+/// applied by the caller, only when signatures are asked for.
+pub(crate) fn from_item<'a>(
+    item: &Item<'_>,
+    word: &impl Fn(u32) -> Result<&'a str>,
+) -> Result<Row<'a>> {
+    let Item::Fields(fields) = item else {
+        bail!("row is not an object");
+    };
+    let mut row = Row::default();
+    for (k, slot) in row.f.iter_mut().enumerate() {
+        *slot = fields[k].as_ref().map(|i| scalar(i, word)).transpose()?;
+    }
+    if let Some(Item::Items(items)) = &fields[FIELDS] {
+        let mut ops = Vec::with_capacity(items.len());
+        for op in items {
+            let Item::Fields(of) = op else {
+                ops.push(None);
+                continue;
+            };
+            let mut o: [Option<V<'a>>; 4] = Default::default();
+            for (k, slot) in o.iter_mut().enumerate() {
+                *slot = of[k].as_ref().map(|i| scalar(i, word)).transpose()?;
+            }
+            if let Some(mask) = &of[OP_ELIDED] {
+                let mask = as_u64(Some(&scalar(mask, word)?)).context("elision mask")?;
+                ensure!(mask != 0 && mask < 16, "elision mask");
+                // (operation field, row field, mask bit) as in `history::ELISIONS`.
+                for (k, parent, bit) in [
+                    (OP_TRADER, TX_SIGNER, 1),
+                    (OP_ACTION, ACTION, 2),
+                    (OP_QUOTE, QUOTE_AMOUNT, 4),
+                    (OP_TOKEN, TOKEN_AMOUNT, 8),
+                ] {
+                    if mask & bit != 0 {
+                        ensure!(o[k].is_none(), "elided field present");
+                        o[k] = Some(
+                            row.f[parent]
+                                .clone()
+                                .context("elided field without row value")?,
+                        );
+                    }
+                }
+            }
+            ops.push(Some(o));
+        }
+        row.ops = Some(ops);
+    }
+    Ok(row)
+}
+
+fn scalar<'a>(item: &Item<'_>, word: &impl Fn(u32) -> Result<&'a str>) -> Result<V<'a>> {
+    Ok(match item {
+        Item::Null => V::Null,
+        Item::Bool(b) => V::Bool(*b),
+        Item::Decimal(n, s) => V::Dec(*n, *s),
+        Item::Literal(t) => V::Num(Cow::Owned((*t).to_owned())),
+        Item::Word(id) => V::Str(Cow::Borrowed(word(*id)?)),
+        Item::Items(_) | Item::Fields(_) | Item::Nested => V::Other,
+    })
+}
+
+/// Dictionary words a projected row refers to.
+pub(crate) fn words(item: &Item<'_>, out: &mut Vec<u32>) {
+    match item {
+        Item::Word(id) => out.push(*id),
+        Item::Items(v) => v.iter().for_each(|i| words(i, out)),
+        Item::Fields(v) => v.iter().flatten().for_each(|i| words(i, out)),
+        _ => {}
+    }
+}
+
+/// A fully decoded and expanded row (`Store::block`), for the blocks the
+/// projection cannot read.
+pub(crate) fn from_value(v: &serde_json::Value) -> Result<Row<'_>> {
+    use serde_json::Value;
+    let o = v.as_object().context("row is not an object")?;
+    fn scalar(v: &Value) -> V<'_> {
+        match v {
+            Value::Null => V::Null,
+            Value::Bool(b) => V::Bool(*b),
+            Value::Number(n) => V::Num(Cow::Borrowed(n.as_str())),
+            Value::String(s) => V::Str(Cow::Borrowed(s)),
+            _ => V::Other,
+        }
+    }
+    let Spec::Fields(fields) = &ROW_SPEC else {
+        unreachable!()
+    };
+    let mut row = Row::default();
+    for (k, (name, _)) in fields.iter().take(FIELDS).enumerate() {
+        row.f[k] = o.get(*name).map(scalar);
+    }
+    if let Some(ops) = o.get("breakdown").and_then(Value::as_array) {
+        row.ops = Some(
+            ops.iter()
+                .map(|op| {
+                    op.as_object().map(|op| {
+                        ["action", "trader", "tokenAmount", "quoteAmount"]
+                            .map(|k| op.get(k).map(scalar))
+                    })
+                })
+                .collect(),
+        );
+    }
+    Ok(row)
+}
+
+// ---- Rows of journals ------------------------------------------------------
+
+fn raw<'de, D: Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+struct JsonRow<'a> {
+    #[serde(default, borrow, deserialize_with = "raw")]
+    mint: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw")]
+    pool: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "poolId")]
+    pool_id: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "quoteMint")]
+    quote_mint: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw")]
+    timestamp: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw")]
+    block: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "_archiveLine")]
+    archive_line: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "_liveLine")]
+    live_line: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "_receivedMs")]
+    received: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw")]
+    decimals: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "quoteDecimals")]
+    quote_decimals: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw")]
+    action: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "initialBuy")]
+    initial_buy: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "priceSol")]
+    price_sol: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "priceUsd")]
+    price_usd: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "quotePriceUsd")]
+    quote_price_usd: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw")]
+    signature: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw")]
+    price: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw")]
+    breakdown: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct JsonOp<'a> {
+    #[serde(default, borrow, deserialize_with = "raw")]
+    action: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw")]
+    trader: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "tokenAmount")]
+    token_amount: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "quoteAmount")]
+    quote_amount: Option<&'a RawValue>,
+}
+
+fn json_scalar(raw: &RawValue) -> Result<V<'_>> {
+    let t = raw.get();
+    Ok(match t.as_bytes().first() {
+        Some(b'n') => V::Null,
+        Some(b't') => V::Bool(true),
+        Some(b'f') => V::Bool(false),
+        Some(b'"') if !t.contains('\\') => V::Str(Cow::Borrowed(&t[1..t.len() - 1])),
+        Some(b'"') => V::Str(Cow::Owned(serde_json::from_str(t)?)),
+        Some(b'[' | b'{') => V::Other,
+        Some(_) => V::Num(Cow::Borrowed(t)),
+        None => bail!("empty JSON value"),
+    })
+}
+
+/// A journal line (provider JSON as received; journals hold no elision).
+pub(crate) fn from_json(line: &[u8]) -> Result<Row<'_>> {
+    let text = std::str::from_utf8(line)?;
+    let j: JsonRow = serde_json::from_str(text)?;
+    fn s(v: Option<&RawValue>) -> Result<Option<V<'_>>> {
+        v.map(json_scalar).transpose()
+    }
+    let mut row = Row::default();
+    row.f[MINT] = s(j.mint)?;
+    row.f[POOL] = s(j.pool)?;
+    row.f[POOL_ID] = s(j.pool_id)?;
+    row.f[QUOTE_MINT] = s(j.quote_mint)?;
+    row.f[TIMESTAMP] = s(j.timestamp)?;
+    row.f[BLOCK] = s(j.block)?;
+    row.f[ARCHIVE_LINE] = s(j.archive_line)?;
+    row.f[LIVE_LINE] = s(j.live_line)?;
+    row.f[RECEIVED] = s(j.received)?;
+    row.f[DECIMALS] = s(j.decimals)?;
+    row.f[QUOTE_DECIMALS] = s(j.quote_decimals)?;
+    row.f[ACTION] = s(j.action)?;
+    row.f[INITIAL_BUY] = s(j.initial_buy)?;
+    row.f[PRICE_SOL] = s(j.price_sol)?;
+    row.f[PRICE_USD] = s(j.price_usd)?;
+    row.f[QUOTE_PRICE_USD] = s(j.quote_price_usd)?;
+    row.f[SIGNATURE] = s(j.signature)?;
+    row.f[PRICE] = s(j.price)?;
+    if let Some(b) = j.breakdown.filter(|b| b.get().starts_with('[')) {
+        let items: Vec<&RawValue> = serde_json::from_str(b.get())?;
+        let mut ops = Vec::with_capacity(items.len());
+        for item in items {
+            if !item.get().starts_with('{') {
+                ops.push(None);
+                continue;
+            }
+            let o: JsonOp = serde_json::from_str(item.get())?;
+            ops.push(Some([
+                s(o.action)?,
+                s(o.trader)?,
+                s(o.token_amount)?,
+                s(o.quote_amount)?,
+            ]));
+        }
+        row.ops = Some(ops);
+    }
+    Ok(row)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use token_history::{history, serve::ops};
+
+    const SPELLINGS: &[&str] = &[
+        "0",
+        "-0",
+        "1",
+        "-1",
+        "1.0",
+        "1.50",
+        "0.000123000",
+        "-0.5",
+        "12345678901234567890",
+        "1e3",
+        "1E-9",
+        "2.5e-3",
+        "1e40",
+        "1e-40",
+        "9223372036854775807",
+        "9223372036854775808",
+        "-9223372036854775808",
+        "18446744073709551615",
+        "18446744073709551616",
+        "0.1",
+        ".5",
+        "5.",
+        "+5",
+        "-",
+        "",
+        "abc",
+        "1e",
+        "1.2.3",
+        "170141183460469231731687303715884105727",
+        "1e2147483647",
+    ];
+
+    #[test]
+    fn decimal_rules_match_history_dec() {
+        for s in SPELLINGS {
+            let v = Value::String((*s).into());
+            assert_eq!(dec_str(s), history::dec(&v), "{s}");
+            for d in [0u8, 6, 9, 18] {
+                assert_eq!(
+                    raw_units(Some(&V::Str(Cow::Borrowed(s))), d),
+                    ops::raw_units(&v, d),
+                    "{s} {d}"
+                );
+            }
+            for b in ["150.5", "0.000001", "3"] {
+                assert_eq!(
+                    mul_micro(
+                        Some(&V::Str(Cow::Borrowed(s))),
+                        Some(&V::Str(Cow::Borrowed(b)))
+                    ),
+                    ops::mul_micro(&v, &Value::String(b.into())),
+                    "{s} * {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn number_accessors_match_arbitrary_precision_values() {
+        for s in SPELLINGS {
+            let Ok(Value::Number(n)) = serde_json::from_str::<Value>(s) else {
+                continue;
+            };
+            let v = V::Num(Cow::Borrowed(s));
+            assert_eq!(as_i64(Some(&v)), n.as_i64(), "{s}");
+            assert_eq!(as_u64(Some(&v)), n.as_u64(), "{s}");
+        }
+        for (n, s) in [(5i128, 0u8), (-5, 0), (150, 2), (-5, 1), (1 << 70, 0)] {
+            let text = history::dec_text(n, s.into());
+            let spelled = token_history::packed2::decode(
+                &token_history::packed2::encode(&[serde_json::from_str::<Value>(&if s > 0
+                    && !text.contains('.')
+                {
+                    format!("{text}.{}", "0".repeat(s.into()))
+                } else {
+                    text.clone()
+                })
+                .unwrap()])
+                .unwrap(),
+            )
+            .unwrap()
+            .remove(0);
+            let Value::Number(num) = spelled else {
+                panic!()
+            };
+            let lit = num.to_string();
+            let v = dec_str(&lit).map(|(m, sc)| V::Dec(m, sc as u8)).unwrap();
+            assert_eq!(as_i64(Some(&v)), num.as_i64(), "{lit}");
+            assert_eq!(as_u64(Some(&v)), num.as_u64(), "{lit}");
+        }
+    }
+
+    #[test]
+    fn decimal_f64_rounds_like_parsing_the_text() {
+        for (n, s) in [
+            (1i128, 9u32),
+            (123, 6),
+            (-7, 3),
+            (1 << 60, 9),
+            (3, 25),
+            (999_999_999_999, 12),
+        ] {
+            let text = history::dec_text(n, s);
+            assert_eq!(decimal_f64(n, s), text.parse::<f64>().unwrap(), "{text}");
+        }
+    }
+}

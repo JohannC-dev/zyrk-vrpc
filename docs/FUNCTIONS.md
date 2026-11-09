@@ -1,421 +1,737 @@
-# Fonctions client hébergées
+# Fonctions hébergées (SDK 0.2)
 
-Le client déploie du TypeScript et ses dépendances JavaScript compatibles. Ses
-fonctions définissent les analyses, simulations, optimisations et enchaînements.
-Le service ne fournit pas de simulateur et ne passe aucun ordre.
+Vous déployez du TypeScript ou du JavaScript, avec ses dépendances npm. Vos
+fonctions lisent l'historique des trades, lancent des calculs en parallèle,
+réagissent à des événements en direct et publient leurs résultats.
 
-Le SDK client s'appelle `@johannc-dev/zyrk` et fournit la commande `zyrk`.
-Il se trouve dans `functions-runtime/sdk/`. Le package parent
-`@johannc-dev/zyrk-runtime` est privé et refuse `npm pack` : il contient le
-moteur, SQLite, les workers et le sandbox QuickJS, qui restent sur le serveur.
-Les deux packages restent marqués `private` ; aucune publication npm n'est activée.
-Le nom npm `zyrk` est déjà utilisé par un autre projet. Le scope retenu reprend
-le pseudo GitHub du dépôt ; il devra appartenir au compte npm de publication.
+**On fournit de l'outillage, pas de stratégie.** Le service donne un moteur
+rapide, des données légères (des colonnes, heure par heure), des travaux
+parallèles et des abonnements. Il ne contient ni tri de wallets, ni backtest,
+ni seuil, ni recommandation, et il ne passe aucun ordre. Les aides du SDK
+lisent une ligne, construisent un identifiant ou vérifient un code d'erreur ;
+aucune ne filtre, ne note ni ne décide. Notre propre code de stratégie est un
+client comme un autre.
 
-## Parcours développeur
+Ce document décrit le SDK `@johannc-dev/zyrk` **0.2** et le runtime funrun v2
+(V8, en Rust). La 0.2 est une coupure nette avec la 0.1 : voir
+[Migration depuis 0.1](#migration-depuis-01).
 
-Node 24 est requis pour le CLI et le service. Depuis `functions-runtime/` :
+Sommaire : [Démarrer](#démarrer) · [Programme](#programme) ·
+[Contexte](#le-contexte-ctx) · [Colonnes](#lhistorique-en-colonnes) ·
+[Aides](#aides-de-lecture) · [Travaux parallèles](#travaux-parallèles) ·
+[Abonnements](#abonnements) · [État](#état-versions-et-migrations) ·
+[Erreurs](#erreurs) · [Limites](#limites) · [Client, CLI, flux](#client-cli-et-flux) ·
+[Migration](#migration-depuis-01) · [Contrat HTTP](#changements-du-contrat-http) ·
+[Isolation](#isolation) · [Vérifications](#vérifications)
+
+## Démarrer
+
+Node 24 minimum sur votre machine. Le package déclare `"type": "module"`.
 
 ```sh
-npm ci --ignore-scripts
-npm run build
-node sdk/dist/cli.js build examples/wallet-analysis.ts
+npm i @johannc-dev/zyrk
+npx zyrk build program.ts
 export TH_API_URL=https://api.example.com
 export TH_API_KEY=thk_...
-node sdk/dist/cli.js deploy wallet-analysis examples/wallet-analysis.ts
-node sdk/dist/cli.js start wallet-analysis analyzeWallet '{"wallet":"<adresse>","sinceMs":0,"untilMs":60000}'
-node sdk/dist/cli.js result <execution-id>
-node sdk/dist/cli.js ack <execution-id>
+npx zyrk deploy my-program program.ts
+npx zyrk run my-program summarize '{"wallet":"<adresse>","days":7}'
 ```
 
-Le CLI vérifie les types avec les bibliothèques ES2022 et regroupe les dépendances
-avec esbuild. Il n'exécute pas le programme. Au déploiement, le service vérifie
-son initialisation et ses fonctions dans le vrai runtime isolé avant de l'activer.
-Il reçoit uniquement le bundle JavaScript ; il n'installe aucun paquet npm et
-n'exécute aucun script de construction fourni par un client. Les dépendances
-sont préparées sur la machine du développeur. Pour un projet séparé, installer
-l'archive produite par `npm pack --workspace sdk` et déclarer `"type": "module"`
-dans `package.json`. Cette archive contient uniquement les modules clients et
-les contrats d'API. Leur JavaScript reste lisible pour leurs utilisateurs ; le
-code serveur n'est pas livré. Aucun source map ni source TypeScript n'est inclus.
+- `zyrk build` vérifie les types, regroupe le code et ses dépendances en un seul
+  fichier (esbuild, format IIFE) et l'écrit dans `.functions/program.js`. Il
+  n'exécute pas le programme.
+- `zyrk deploy` fait le même build puis envoie **uniquement ce fichier**. Le
+  serveur n'installe aucun paquet npm et n'exécute aucun script de build.
+- Au déploiement, le serveur charge le bundle dans le vrai sandbox et vérifie
+  sa forme (fonctions, abonnements, migration) avant de l'activer.
 
-Les API Node, modules natifs, DOM, timers JavaScript et services externes ne sont
-pas disponibles dans les fonctions. Les bibliothèques JS pures compatibles avec
-QuickJS sont acceptées. Des branches de code ou dépendances peuvent néanmoins
-échouer sur les données réelles : le précontrôle ne prouve pas tous les chemins
-d'exécution. Le chargement d'un module ne doit effectuer aucun appel SDK.
+La clé API reste sur votre machine et dans la gateway ; elle n'entre jamais
+dans le bundle. Le compte doit avoir l'option « Fonctions hébergées ».
 
-`FunctionsClient` s'importe depuis `@johannc-dev/zyrk/client` et expose
-`deploy`, `start`, `execution`, `wait`, `run`, `cancel`, `acknowledge` et `pause`.
-`run` combine lancement et attente. `start` retourne l'identifiant permettant de
-reprendre la récupération après coupure ; fournir un `requestId` stable pour
-réessayer un lancement HTTP sans créer un deuxième calcul. Ces identifiants sont
-retenus 24 heures. L'abandon de `wait` n'annule pas le calcul. `acknowledge` est
-explicite : le client le fait après avoir sauvegardé son résultat.
+### Ce que le build refuse
 
-## Programme et SDK
+| Refus (`BuildError.stage`) | Exemple                                     | Pourquoi                                                     |
+| -------------------------- | ------------------------------------------- | ------------------------------------------------------------ |
+| `v1_api`                   | `ctx.data.query(…)`, `ctx.data.pages(…)`    | API supprimée en 0.2 ; le message montre la migration        |
+| `forbidden_import`         | `import fs from "fs"`, `"node:net"`         | pas de modules Node dans le sandbox, même via une dépendance |
+| `forbidden_global`         | `fetch(…)`, `globalThis.fetch`, `WebSocket` | pas de réseau dans le sandbox                                |
+| `typecheck`                | erreur TypeScript                           | vérifié avec les types du SDK et des globaux du sandbox      |
+| `size`                     | bundle > 1 MiB                              | limite du service ; essayer `--minify`                       |
+
+Détails :
+
+- Un paquet npm qui porte le nom d'un module Node (le polyfill `buffer`, par
+  exemple) est accepté s'il est installé.
+- `fetch` est refusé **dans votre code**. Une dépendance qui le mentionne
+  donne seulement un avertissement : beaucoup de bibliothèques testent sa
+  présence sans l'utiliser. Si ce chemin s'exécute, il lève une erreur, car
+  `fetch` n'existe pas dans le sandbox.
+- Les modules du SDK qui tournent sur votre machine (`/client`, `/stream`,
+  `/build`, `/contracts`, `/errors`) sont refusés dans un programme. Seuls
+  `@johannc-dev/zyrk` et `@johannc-dev/zyrk/limits` y sont utilisables.
+- Ces contrôles sont statiques et donnent un message clair au plus tôt. La
+  vraie barrière reste le sandbox, quel que soit le contenu du bundle.
+
+Pour l'éditeur, un `tsconfig.json` proche de ce que vérifie le build :
+
+```json
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "types": [],
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "strict": true
+  }
+}
+```
+
+et, dans un fichier du programme, `/// <reference types="@johannc-dev/zyrk/globals" />`.
+
+## Programme
 
 ```ts
 import { defineProgram } from "@johannc-dev/zyrk";
 
 export default defineProgram({
   stateVersion: 0,
+  subscriptions: {
+    /* voir Abonnements */
+  },
   functions: {
-    async analyze(ctx, args) {
-      return ctx.jobs.start({
-        function: "analyzeWallet", args, onComplete: "completed",
-      });
-    },
-    async analyzeWallet(ctx, args) {
-      // Valider args, lire les pages et exécuter ici sa propre logique.
-      return { args };
-    },
-    async completed(ctx, args) {
-      return args;
+    async summarize(ctx, args) {
+      // Valider args : n'importe qui avec la clé peut appeler la fonction.
+      return { ok: true };
     },
   },
 });
 ```
 
-`functions-runtime/examples/wallet-analysis.ts` est un exemple exécutable avec
-une dépendance npm, pagination des achats **et ventes**, déclenchement par
-volume, fonction enfant et traitement de fin. Il compte les opérations ; ce
-n'est ni un moteur de backtest ni une recommandation de stratégie.
+- `functions` : vos fonctions `(ctx, args) => résultat`. `args` est du JSON ;
+  vous pouvez annoter son type, mais validez-le quand même. Le résultat doit
+  être du JSON (les propriétés `undefined` sont retirées, comme avec
+  `JSON.stringify`).
+- `defineProgram` ajoute une marque invisible que le sandbox vérifie : un
+  bundle construit avec le SDK 0.1 est refusé au déploiement
+  (`sdk_version_unsupported`).
+- Le chargement du module ne doit faire aucun appel `ctx` ni travail lourd.
 
-Le contexte fournit :
+Globaux disponibles dans le sandbox, en plus des objets standard ECMAScript :
+`console` (chaque appel devient un `ctx.log`), `TextEncoder`, `TextDecoder`,
+`structuredClone` et `crypto.getRandomValues`. Il n'y a **pas** de `fetch` ni
+aucune API réseau, pas de timers (`setTimeout`), pas d'API Node, pas de DOM.
 
-| API | Comportement |
-| --- | --- |
-| `ctx.data.query(query)` | Lecture Rust par token, wallet, cumul ou recherche de volume ; réponse JSON avec couverture et curseur. |
-| `ctx.data.pages(query)` | Parcourt les pages sans les accumuler ; le programme doit aussi éviter de les conserver. |
-| `ctx.invoke(name, args)` | Appel d'une autre fonction dans la même tentative, le même état et le même budget. |
-| `ctx.jobs.start({function, args, onComplete?})` | Prépare un calcul enfant ; retourne son identifiant. Il devient exécutable après la réussite du parent. |
-| `ctx.jobs.result(id)` | Lit l'état et le résultat d'une exécution du même compte, jusqu'à expiration ou acquittement. |
-| `ctx.jobs.continue(args)` | Prépare une reprise de la même fonction avec un petit état, la même version et le même budget cumulé. |
-| `ctx.state.get/set/delete` | Petit état JSON privé au programme, conservé entre événements et redémarrages. |
-| `ctx.subscriptions.set/remove` | Ajoute, remplace ou supprime un abonnement persistant. |
-| `ctx.log(value)` | Ajoute un diagnostic JSON au résultat de l'exécution, compris dans le plafond de sortie. |
-| `ctx.emit(value)` | Publie immédiatement un événement privé, compris dans le plafond de sortie. |
+## Le contexte `ctx`
 
-Une fonction doit attendre ses appels SDK. Les effets sur l'état, les abonnements
-et les calculs enfants sont validés ensemble avec le résultat. En cas d'échec,
-rien de ce groupe n'est appliqué. Les lectures déjà effectuées restent mesurées.
-Un appel enfant asynchrone ne peut pas être attendu dans le parent : utiliser
-`ctx.invoke` pour un résultat immédiat, ou `onComplete` pour traiter son résultat
-après publication. La notification de fin contient `executionId` et `status` ;
-le code peut décider de lire le résultat, modifier son état ou lancer un calcul.
+| API                                               | Rôle                                                                                       |
+| ------------------------------------------------- | ------------------------------------------------------------------------------------------ |
+| `ctx.execution`                                   | `{ id, workflow, program, version, attempt }` de l'exécution en cours                      |
+| `ctx.data.walletTrades(wallet, q)`                | trades d'un wallet, **une heure par lot** ([`HourBatch`](#lhistorique-en-colonnes))        |
+| `ctx.data.tokenTrades(mint, q)`                   | trades d'un token, une heure par lot                                                       |
+| `ctx.data.tokenTotals(mint, { quote? })`          | même JSON que `/v1/tokens/{mint}/totals`                                                   |
+| `ctx.data.volumeSearch(params)`                   | pages JSON de `/v1/volume/search`, parcourues pour vous                                    |
+| `ctx.state.get/set/delete(key)`                   | petit état JSON privé du programme, conservé entre exécutions                              |
+| `ctx.jobs.start({ function, args, onComplete? })` | lance une fonction du programme en parallèle ; renvoie son id                              |
+| `ctx.jobs.wait(ids, { timeoutMs? })`              | attend que les travaux soient finis ; renvoie leurs [`JobResult`](#travaux-parallèles)     |
+| `ctx.jobs.result(id)`                             | où en est un travail, sans attendre                                                        |
+| `ctx.jobs.continue(args)`                         | termine cette exécution et relance la même fonction avec `args`                            |
+| `ctx.subscriptions.set(name, s)` / `remove(name)` | ajoute, remplace ou retire un abonnement                                                   |
+| `ctx.invoke(name, args)`                          | appelle une autre fonction **dans la même exécution** (même budget, pas de travail séparé) |
+| `ctx.log(value)`                                  | ajoute un diagnostic à l'exécution                                                         |
+| `ctx.emit(value)`                                 | publie un événement **provisoire** sur le flux du compte                                   |
 
-`ctx.emit` publie un événement **provisoire** : il peut être reçu avant un échec
-ultérieur ou une nouvelle tentative. Il ne fait pas partie de la transaction des
-effets. Le consommateur distingue les tentatives et attend le statut final avant
-de considérer un résultat comme validé.
+Attendez toujours vos appels `ctx` (`await`). Les lectures d'historique se font
+dans le sandbox, sans aller-retour réseau ni JSON. Les autres appels (état,
+travaux, abonnements, logs, emits) passent par l'orchestrateur, seul à écrire
+dans sa base.
 
-Les formes de lecture SDK sont `tokenOperations`, `walletOperations`,
-`walletBuys`, `tokenTotals` et `volumeSearch`. Elles reprennent les paramètres
-de l'API existante. Les fenêtres, curseurs, plafonds de page et refus de couverture
-incomplète sont appliqués par Rust. Les prix fournisseur restent non validés et
-ne deviennent pas des prix d'exécution du fait de ce runtime.
+Les fenêtres de lecture `q` :
 
-Comme l'API publique, ces lectures incluent l'heure ouverte : une fonction
-déclenchée par un signal peut lire tout de suite les trades récents du token et
-l'historique de ses wallets, sans attendre le scellement. `coverage.liveUntilMs`
-borne ce qui est lisible, et `coverage.provisional` signale des heures non
-scellées encore révisables. Une reprise qui garde `sinceMs`/`untilMs` et le
-curseur reste cohérente après le scellement. Après une réparation, elle reçoit
-`cursor_expired` et doit recommencer le parcours. Les trames du journal
-décodées comptent dans la même limite de travail (`history_work_limit`) que
-les blocs scellés, sans instruction SQLite supplémentaire.
-
-## Historiques longs et mémoire
-
-Une position ouverte pendant 24 heures de marché n'exige pas 24 heures de
-calcul. Son coût dépend des opérations parcourues et du simulateur. Le client
-lit une page, met à jour sa position, puis libère la page. Si aucun TP ou SL
-n'est atteint, il poursuit avec le curseur suivant. Il conserve la position et
-les compteurs utiles, pas toutes les opérations déjà traitées.
-
-Pour partager la capacité entre programmes, il peut terminer un morceau avec
-`return ctx.jobs.continue({ ...position, cursor, sinceMs, untilMs })`.
-La reprise devient exécutable après validation du morceau précédent. Les bornes
-historiques doivent rester fixes. Le processus suivant repart avec ces arguments
-et la même version de code ; le tas JavaScript du précédent est libéré.
-Le SDK `wait` suit les identifiants `nextExecutionId` jusqu'au résultat final.
-Annuler ou acquitter depuis l'identifiant d'origine suit également ces reprises.
-`onComplete` n'est appelé qu'à la fin de la chaîne.
-
-Les reprises, enfants et nouvelles tentatives partagent un identifiant `workflow`
-et des compteurs persistants : temps interpréteur, données reçues,
-tentatives et sorties. Découper le calcul ne remet pas ces compteurs à zéro.
-Un dépassement arrête le calcul avec une erreur `limit`, sans nouvelle tentative
-automatique ni résultat présenté comme complet. Les fonctions démarrées par de
-nouveaux événements ont leur propre budget.
-
-Les lectures des fonctions suivent les mêmes règles que l'API HTTP : Rust arrête
-une requête après 5 secondes ou 4 096 blocs décodés, et répond `429`. Le runtime
-la remonte comme `history_work_limit`. Cette erreur concerne une seule lecture
-et n'arrête pas l'exécution : dans le code invité, l'appel SDK (`ctx.data.query`,
-l'itérateur `ctx.data.pages`, etc.) rejette avec une `Error` dont `code` vaut
-`"history_work_limit"` et dont `message` explique quoi faire. Toutes les erreurs
-SDK portent ce `code` ; c'est lui qu'il faut tester, pas `message`. La fonction peut l'attraper pour réduire sa fenêtre ou
-sauter ce wallet/token :
-
-```js
-try {
-  for await (const page of ctx.data.pages(query)) { /* ... */ }
-} catch (e) {
-  if (e.code !== "history_work_limit") throw e;
-  // réessayer avec une fenêtre plus courte, ou passer au suivant
+```ts
+{
+  sinceMs: number;          // inclus
+  untilMs: number;          // exclu ; au plus 31 jours après sinceMs
+  side?: "buy" | "sell";    // défaut : les deux
+  allowPartial?: boolean;   // accepter les heures avec trous (complete: false)
+  withSignatures?: boolean; // remplir batch.signatures (88 caractères par trade)
 }
 ```
 
-Non attrapée, elle fait échouer l'exécution avec `kind: "limit"` et
-`code: "history_work_limit"`. Les budgets cumulés (lectures, appels RPC, CPU, mémoire, budget du
-workflow…) restent terminaux et ne sont pas rattrapables.
+Sans `allowPartial`, une heure incomplète fait échouer la lecture avec
+`partial_coverage`. Les lectures incluent l'heure ouverte (`source: "live"`) :
+une fonction déclenchée par un événement voit tout de suite les trades récents.
+Un lot `live` peut encore changer une fois l'heure scellée.
 
-L'exemple wallet traite une page par reprise et ne conserve que le curseur et
-deux compteurs. Le runtime ne transforme pas automatiquement un simulateur qui
-accumule les données ou répète des scans. Pour tester de nombreux couples TP/SL,
-le client peut mettre à jour plusieurs positions lors d'un même parcours, en
-bornant leur nombre, plutôt que relire l'historique pour chaque couple.
+`volumeSearch` garde les noms et unités de l'API HTTP : `since` et `until` en
+**secondes** (multiples de 60), `min`/`max` en montants décimaux de la quote
+(chaînes), `quote`, `currency`, `limit`, `allow_partial`. Pas de `cursor` :
+l'itérateur s'en charge.
 
-## Flux privé des exécutions
+## L'historique en colonnes
 
-Le client peut suivre ses analyses, calculs et événements `ctx.emit` via le
-canal Phoenix `functions` sur `/v1/stream`. Le compte vient de la clé API ; aucun
-paramètre client ne permet de choisir un autre compte. Avec le SDK :
+Chaque `next()` de l'itérateur lit **une heure** et renvoie un `HourBatch` :
+pas de page de 1 000, pas de curseur. Sortez de la boucle (`break`) pour
+arrêter de lire. Les heures sans donnée pour votre lecture sont sautées, sauf
+une heure de la fenêtre qui a un **trou de couverture** : avec `allowPartial`,
+elle arrive quand même, vide (`length: 0`) et `complete: false`, pour que vous
+voyiez ce que la fenêtre ne couvre pas.
+
+`hour` est l'heure du **fichier** où les trades sont rangés. Le fournisseur
+range un trade à sa réception : quelques trades d'un lot peuvent porter un
+`timeMs` juste en dehors de cette heure (toujours dans votre fenêtre). Les lots
+arrivent par `hour` croissante.
+
+Dans un lot, l'entrée `i` de chaque tableau décrit le trade `i`. Les lignes
+sont dans l'ordre du fournisseur `(heure, ligne, opération)`. Les tableaux sont
+des vues en lecture seule sur la mémoire du serveur (pas de copie) ; ils restent
+valides pendant toute l'exécution. Les nombres absents valent `NaN`.
+
+| Champ                                               | Type                         | Sens                                                                       |
+| --------------------------------------------------- | ---------------------------- | -------------------------------------------------------------------------- |
+| `hour`                                              | `number`                     | heure du fichier : `hour * 3 600 000` est sa première milliseconde         |
+| `source`                                            | `"sealed" \| "live"`         | heure scellée (définitive) ou ouverte                                      |
+| `complete`                                          | `boolean`                    | ni trou ni opération rejetée dans cette heure pour cette lecture           |
+| `skipped`                                           | `number`                     | opérations rejetées (non normalisables), absentes du lot                   |
+| `length`                                            | `number`                     | nombre de trades, longueur de chaque colonne                               |
+| `addresses`                                         | `string[]`                   | dictionnaire du lot (mints, pools, traders, quotes)                        |
+| `line`, `op`                                        | `Uint32Array`, `Uint16Array` | position chez le fournisseur ; id = `"hour:line:op"`                       |
+| `slot`                                              | `Float64Array`               | slot Solana                                                                |
+| `timeMs`, `receivedMs`                              | `Float64Array`               | horodatage ; réception en direct (`NaN` si inconnue)                       |
+| `side`                                              | `Uint8Array`                 | `0` achat, `1` vente (`Side.buy`, `Side.sell`)                             |
+| `protocol`                                          | `Uint8Array`                 | `0` pumpfun (courbe), `1` pumpswap (AMM)                                   |
+| `mint`, `quoteMint`                                 | `Uint32Array`                | index dans `addresses`                                                     |
+| `pool`, `trader`                                    | `Int32Array`                 | index dans `addresses`, `-1` si absent                                     |
+| `tokenRaw`, `quoteRaw`                              | `BigUint64Array`             | montants entiers exacts                                                    |
+| `tokenDecimals`, `quoteDecimals`                    | `Uint8Array`                 | décimales                                                                  |
+| `tokenAmount`, `quoteAmount`                        | `Float64Array`               | montants avec décimales appliquées (pratiques, arrondis)                   |
+| `price`                                             | `Float64Array`               | prix brut du fournisseur (quote par token), souvent le seul présent        |
+| `priceSol`, `priceUsd`, `quotePriceUsd`, `usdValue` | `Float64Array`               | prix **fournis par le fournisseur, non validés**, pas des prix d'exécution |
+| `signatures?`                                       | `(string \| null)[]`         | seulement avec `withSignatures: true` ; `null` si non conservée            |
+
+Les index de `addresses` sont propres à **chaque lot** : gardez l'adresse
+(`addresses[i]`), pas l'index, d'un lot à l'autre. Pour tester beaucoup de
+lignes sans construire de chaînes, cherchez l'index une fois par lot
+(`addressIndex(batch, mint)`) et comparez des entiers.
 
 ```ts
-import { subscribeFunctions } from "@johannc-dev/zyrk/stream";
+import { defineProgram, SOL_MINT, addressIndex, Side } from "@johannc-dev/zyrk";
 
-const stream = subscribeFunctions({
-  url: "https://api.example.com",
-  apiKey,
-  afterSeq: savedCursor,
-  onEvent(event) {
-    consume(event); // seq, workflow, executionId, attempt, kind, data
-    saveCursor(event.seq);
+export default defineProgram({
+  functions: {
+    async solBought(ctx, args) {
+      const { wallet, sinceMs, untilMs } = args as {
+        wallet: string;
+        sinceMs: number;
+        untilMs: number;
+      };
+      let total = 0;
+      for await (const batch of ctx.data.walletTrades(wallet, {
+        sinceMs,
+        untilMs,
+        side: "buy",
+      })) {
+        const sol = addressIndex(batch, SOL_MINT);
+        if (sol < 0) continue;
+        for (let i = 0; i < batch.length; i++)
+          if (batch.quoteMint[i] === sol && batch.side[i] === Side.buy)
+            total += batch.quoteAmount[i]!;
+      }
+      return { total };
+    },
   },
-  onGap(gap) { refreshExecutions(gap); },
-  onError(error) { reportConnectionError(error); },
 });
-// stream.close() ferme seulement l'abonnement, pas les calculs.
 ```
 
-Les fonctions de traitement de cet exemple appartiennent à l'application cliente.
-Sans curseur, l'abonnement commence à la tête actuelle. Les reconnexions
-reprennent au dernier curseur traité ; la rétention est de 15 minutes et le
-rattrapage de 1 000 événements au maximum. Au-delà, un `gap` impose de relire les
-statuts accessibles par HTTP. Les événements comportent une séquence pour la
-déduplication et le numéro de tentative pour distinguer les émissions provisoires.
-Le traitement `onEvent` est synchrone ; une application qui sauvegarde de façon
-asynchrone doit gérer son propre curseur durable après cette sauvegarde.
+Une seule lecture de 7 jours sur un wallet actif et ses 60 tokens prend
+environ **6 ms de décodage** côté programme, contre environ 1 s en 0.1
+(JSON et QuickJS). Voir `funrun/bench/` pour la mesure et la façon de la
+refaire, y compris à travers le vrai service (`service.mjs`).
 
-Le flux reçoit les changements de statut et les résultats disponibles. Recevoir
-un événement ne vaut pas acquittement. L'acquittement ou l'expiration retire aussi
-les payloads rejouables associés. Une connexion lente est fermée lorsque sa file
-de transport dépasse la borne ; le client reprend par curseur. Le flag du compte
-est revérifié pendant l'abonnement.
+## Aides de lecture
 
-## Événements et reprise
+Toutes dans `@johannc-dev/zyrk`, sans dépendance, regroupées dans votre bundle.
 
-Une analyse active est un ensemble d'abonnements persistants. Aucune boucle
-utilisateur ne tourne en permanence. Sources initiales :
+| Aide                                                       | Rôle                                                                  |
+| ---------------------------------------------------------- | --------------------------------------------------------------------- |
+| `tradeId(batch, i)`                                        | `"hour:line:op"`, identifiant unique et stable du trade               |
+| `parseTradeId(id)` / `compareTradeIds(a, b)`               | lire un id ; trier des ids dans l'ordre du fournisseur                |
+| `operationTradeId(operation)`                              | id d'un trade reçu par abonnement, au même format                     |
+| `addressAt(batch, index)`                                  | adresse d'un index du dictionnaire (`null` pour `-1`)                 |
+| `addressIndex(batch, address)`                             | index d'une adresse dans le lot, ou `-1`                              |
+| `mintOf`, `traderOf`, `poolOf`, `quoteMintOf` `(batch, i)` | adresse de la ligne `i`                                               |
+| `sideOf`, `protocolOf` `(batch, i)`                        | `"buy"`/`"sell"`, `"pumpfun"`/`"pumpswap"`                            |
+| `tradeAt(batch, i)`                                        | la ligne en objet `Trade` (`NaN` → `null`) ; pratique, mais plus lent |
+| `hourStartMs(hour)`                                        | première milliseconde d'une heure                                     |
+| `Side`, `Protocol`, `NO_ADDRESS`, `HOUR_MS`, `SOL_MINT`    | constantes                                                            |
+| `isFinal(result)`                                          | un `JobResult` ne changera plus                                       |
+| `isDelivery(args)`, `isCompletion(args)`                   | reconnaître les arguments d'un abonnement ou d'un `onComplete`        |
+| `isSdkError(error, code?)`                                 | l'erreur vient d'un appel `ctx` (avec ce code)                        |
 
-- `trade` : tous les trades publiés, ou filtrés par mint et/ou wallet ;
-- `volume` : franchissement d'un seuil brut par mint, avec quote optionnelle,
-  seulement lorsque la couverture depuis création et l'éligibilité live sont garanties ;
-- `priceVariation` : signal de variation de prix en direct, avec les mêmes
-  règles que le canal WebSocket `signals` (voir ci-dessous) ;
-- `interval` : appel périodique, au minimum une seconde.
+## Travaux parallèles
 
-Un programme peut calculer ses propres conditions à partir de ces événements et
-des lectures historiques. Il peut déclarer ses abonnements au déploiement ou
-les modifier depuis ses fonctions. Un abonnement contient `function`, `trigger`,
-`recovery: "latest" | "replay"` et `maxReplayEvents`. Le runtime plafonne le
-rattrapage à 1 000 publications. `latest` reprend au présent après une interruption
-de polling supérieure à cinq secondes. Les nouveaux abonnements commencent à
-la tête actuelle. Un déploiement conserve les curseurs des noms déjà présents.
+`ctx.jobs.start` lance une fonction du programme dans **sa propre exécution**,
+qui démarre tout de suite si le compte a de la place : jusqu'à **8 exécutions
+en même temps par compte** (celle qui attend comprise), les autres attendent
+dans la file. `ctx.jobs.wait` attend leur fin.
 
-Le handler reçoit `{kind: "events", subscription, events: [...]}`. Les livraisons
-sont groupées, actuellement par 32 publications au maximum, et un abonnement
-n'a qu'une livraison en attente à la fois. Cela applique une contre-pression sans
-faire grossir indéfiniment la file. Les publications filtrées font avancer le
-curseur. Une rétention dépassée, un saut de publication, un recul de la source ou
-un rattrapage tronqué produisent un événement `gap` explicite dans ce même lot.
-Le curseur et le travail correspondant sont enregistrés dans une transaction.
+```ts
+const ids = [];
+for (const cell of cells)
+  ids.push(await ctx.jobs.start({ function: "cell", args: cell }));
+const results = await ctx.jobs.wait(ids, { timeoutMs: 50_000 });
+for (const r of results) {
+  if (r.status === "succeeded") use(r.result);
+  else if (r.status === "failed") report(r.error.code);
+  else if (!isFinal(r)) stillRunning(r.id); // timeoutMs atteint
+}
+```
 
-### Signaux de prix
+Un `JobResult` vaut :
+
+```ts
+| { id, status: "queued" | "running" }
+| { id, status: "succeeded", result: Json }
+| { id, status: "failed", error: { kind, code, message } }
+| { id, status: "cancelled" | "expired" | "acknowledged" }
+```
+
+- `wait` renvoie les résultats **dans l'ordre des ids**. Il ne lève pas
+  d'erreur si un travail échoue : regardez `status`.
+- À `timeoutMs`, `wait` rend la main avec les statuts du moment. Attendre ne
+  consomme pas de CPU mais compte dans les **60 s de durée** de l'exécution qui
+  attend.
+- Les reprises (`ctx.jobs.continue`) sont suivies : `id` reste celui que vous
+  avez reçu, le statut est celui de la dernière exécution de la chaîne.
+- 32 travaux au plus par exécution, profondeur 16. Les travaux partagent le
+  **budget du workflow** de leur parent (60 s de CPU, 1 GiB lu, 256 tentatives
+  au total).
+- Un travail **démarre tout de suite**, sans attendre la fin de son parent.
+  Son id est **déterministe** : l'id du parent et le rang de l'appel
+  (`0`, `1`, `2`… dans l'ordre des `ctx.jobs.start` de l'exécution). Si le
+  parent est relancé (nouvelle tentative après une panne), son `n`-ième
+  `jobs.start` retrouve le même travail : pas de doublon, et un travail déjà
+  fini n'est pas recalculé (`wait` rend son résultat tout de suite). Gardez
+  donc le même ordre de lancement d'une tentative à l'autre. Si une nouvelle
+  tentative lance au même rang une autre fonction, d'autres `args` ou un autre
+  `onComplete`, `jobs.start` lève `child_mismatch` (au lieu de rendre en
+  silence l'ancien travail, qui calcule autre chose).
+- Un parent qui échoue pour de bon (sans nouvelle tentative) ou qui est annulé
+  annule les travaux qu'il a lancés et qui tournent encore. Une nouvelle
+  tentative du parent, elle, les garde.
+- Au plus 7 exécutions d'un compte attendent dans `wait` en même temps (une
+  place reste toujours libre pour les travaux attendus) ; au-delà, `wait`
+  lève `job_wait_limit`, rattrapable.
+- `onComplete: "nom"` appelle en plus cette fonction à la fin du travail, avec
+  `{ kind: "completion", executionId, status }`.
+- `ctx.invoke` reste l'outil pour un appel immédiat, dans la même exécution,
+  sans parallélisme.
+
+Une grille de paramètres peut aussi s'évaluer **en un seul parcours** : lire
+l'historique une fois et faire avancer plusieurs positions à la fois coûte
+souvent moins qu'un travail par cellule qui relit les mêmes heures. Les deux
+sont possibles ; le choix vous appartient.
+
+Pour un très long calcul, `return ctx.jobs.continue({ ...progress })` termine
+l'exécution et en relance une avec un tas mémoire neuf, la même version de code
+et le même budget de workflow. Le parcours par heure rend la reprise simple :
+gardez la dernière heure traitée et reprenez avec `sinceMs` à l'heure suivante.
+
+## Abonnements
+
+Une analyse active est un ensemble d'abonnements persistants : aucune boucle ne
+tourne en permanence. Déclarez-les dans `subscriptions` ou changez-les avec
+`ctx.subscriptions.set/remove`.
 
 ```ts
 subscriptions: {
-  pumps: {
-    function: "onPrice",
-    trigger: { kind: "priceVariation", mode: "rise", factor: 2, durationMs: 30000 },
-    recovery: "replay",
+  crossings: {
+    function: "onVolume",
+    trigger: { kind: "volume", thresholdRaw: "100000000000", quote: SOL_MINT },
+    recovery: "replay",       // "latest" : repartir du présent après une coupure
+    maxReplayEvents: 1000,    // 1 à 10 000, plafonné à 1 000 par le runtime
   },
 },
 ```
 
-Ajouter `mint` pour une règle limitée à un token ; sans `mint`, la règle est
-globale. `mode`, `factor` (2 à 11) et `durationMs` (15 000 à 3 600 000) ont la
-sémantique décrite dans [les signaux en direct](PRICE_SIGNALS_LIVE.md) : prix
-moyen d'exécution observé, opérations cotées en SOL d'au moins 0,001 SOL.
+| `trigger.kind`   | Champs                                                                                       | Quand                                                                    |
+| ---------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| `trade`          | `mint?`, `wallet?`                                                                           | chaque trade publié (filtré)                                             |
+| `volume`         | `thresholdRaw` (entier en unités brutes), `mint?`, `quote?`                                  | volume cumulé depuis la création qui franchit le seuil                   |
+| `priceVariation` | `mode` (`rise`/`fall`/`both`), `factor` (2 à 11), `durationMs` (15 000 à 3 600 000), `mint?` | signal de variation de prix en direct ([signaux](PRICE_SIGNALS_LIVE.md)) |
+| `interval`       | `everyMs` (1 000 à 86 400 000)                                                               | appel périodique                                                         |
 
-Le runtime détient lui-même le bail Rust de chaque abonnement actif et le
-renouvelle toutes les 20 s ; un programme en pause, un compte désactivé ou un
-abonnement retiré libère son bail. Le handler reçoit dans `events` :
+La fonction reçoit une **livraison** (`isDelivery(args)`) :
 
-- `{kind: "priceVariation", signal}` : la notification Rust (`series`, `rule`,
-  `legs`, `observedAtMs`, `publishSeq`…). Les signaux révoqués ne sont pas livrés ;
-- `{kind: "priceStatus", status}` : changement d'état de la règle
-  (`warming_up`, `ready`, `capacity_limited`), ou `unavailable` avec sa `reason`
-  si le bail est refusé ou perdu ;
-- `{kind: "gap", reason: "price_coverage", mint, coverageSinceMs, cause}` :
-  la couverture d'un token concerné par la règle a été réinitialisée ;
-- `{kind: "gap", reason: "source_reset" | "lease_recovery" | …}` : un redémarrage
-  du moteur Rust ou un bail réacquis (par exemple après un redémarrage du
-  runtime) a pu faire perdre des signaux. Aucun replay n'est promis.
-  `lease_recovery` est conservateur : après un redémarrage du runtime, chaque
-  abonnement existant le reçoit, même si son bail Rust (60 s) n'avait pas expiré,
-  car Rust n'indique pas si le bail existait déjà.
+```ts
+{ kind: "events", subscription: "crossings", events: [
+  { kind: "volume", operation: { id, mint, trader, side, quote, token, time, order, … } },
+  { kind: "gap", reason: "retention" | "replay_limit" | "missing_events" | "source_reset" | … },
+] }
+```
 
-Le tampon Rust est volatil : son curseur est lié à une instance. Le rattrapage
-reste borné par `maxReplayEvents` et la rétention du tampon. Un compte dispose
-au plus de 8 abonnements de prix actifs, car les règles et baux Rust sont
-partagés avec les clients WebSocket ; les suivants reçoivent un statut
-`unavailable` avec `reason: "price_subscription_limit"`.
+- `trade` et `volume` portent l'opération au format JSON de l'API publique,
+  avec `id` = `"hour:line:op"`, **le même identifiant que dans les colonnes**
+  (`tradeId(batch, i)`) : un trade reçu en direct et relu plus tard dans
+  l'historique se reconnaît. `operationTradeId(op)` le lit.
+- Les livraisons d'**un même abonnement** sont traitées **une à la fois, dans
+  l'ordre** : la suivante attend que la précédente soit finie, nouvelles
+  tentatives et `continue` compris. Des abonnements différents, les travaux
+  lancés à la main et les grilles tournent, eux, en parallèle (8 exécutions
+  par compte).
+- `interval` : `{ kind: "interval", scheduledAt }`. Prix : `priceVariation`
+  (`signal`), `priceStatus` (`status`) et des `gap` dédiés (`price_coverage`,
+  `lease_recovery`…), comme dans les [signaux en direct](PRICE_SIGNALS_LIVE.md).
+- Livraisons groupées par 32 événements au plus, une seule en attente par
+  abonnement (contre-pression). Un `gap` dit explicitement ce qui a été perdu.
+- 64 abonnements par programme, dont 8 abonnements de prix par compte au plus.
+- Une erreur non rattrapée met l'abonnement en pause ; `inspect` l'affiche,
+  redéployer ou remplacer l'abonnement le réactive.
+- Les baux des abonnements de prix sont enregistrés : après un redémarrage du
+  service, un bail encore valide ne produit pas de `gap` `lease_recovery`.
 
-Une erreur déterministe met l'abonnement concerné en pause. Son état est visible
-dans `inspect`; redéployer ou remplacer cet abonnement le réactive. `pause` sur
-un programme arrête les nouvelles livraisons ; ses calculs déjà lancés continuent.
+## État, versions et migrations
 
-## Versions, état et erreurs
+- `ctx.state` : JSON privé au programme, partagé entre ses versions. **32 MiB
+  par programme, 1 MiB par valeur**. `get` renvoie `null` pour une clé absente.
+- Les effets d'une exécution (état, abonnements) sont validés **avec** son
+  résultat : si elle échoue, rien n'est appliqué. Les travaux lancés par
+  `ctx.jobs.start` démarrent tout de suite ; ils sont gardés si le parent est
+  réessayé, et annulés s'il échoue pour de bon. `ctx.emit` est provisoire : il
+  peut être reçu avant un échec ou une nouvelle tentative.
+- Plusieurs exécutions d'un même programme tournent en parallèle (jusqu'à 8
+  par compte : travaux lancés à la main, grilles). Une exécution réussie écrit
+  seulement les clés qu'elle a modifiées ; chaque `set` remplace la valeur
+  entière de la clé, et si deux exécutions parallèles écrivent la même clé,
+  **la dernière validée gagne**. Exemple : deux travaux lisent la clé
+  `watchlist` (`["A"]`), l'un ajoute `B`, l'autre `C`, et chacun écrit sa
+  liste ; il reste `["A","B"]` ou `["A","C"]`, jamais les deux. Donnez une clé
+  par élément (`watch:B`, `watch:C`), ou faites agréger par le parent
+  (`ctx.jobs.wait`), ou passez par un abonnement : ses livraisons sont
+  traitées une à une, dans l'ordre.
+- La version d'un programme est le SHA-256 de son bundle. Une exécution et ses
+  travaux gardent la version de leur lancement.
+- Changer `stateVersion` exige une fonction `migration` qui reçoit
+  `{ from, to, state }` et renvoie le nouvel état, sans accès `ctx`. Une
+  migration incompatible attend un programme sans travaux en cours, ou
+  `--force` (qui annule les travaux en cours).
 
-Le SHA-256 du bundle identifie sa version immuable. Chaque exécution et ses
-enfants utilisent la version du lancement. Les nouveaux appels et événements
-utilisent la version active après un déploiement réussi.
+## Erreurs
 
-L'état est partagé entre les versions d'un programme. Les exécutions d'un même
-programme sont sérialisées pour éviter les mises à jour perdues. Une modification
-de `stateVersion` exige une fonction `migration` qui reçoit `{from, to, state}`
-et retourne le nouvel objet d'état. Elle n'a aucun accès SDK. Une migration
-incompatible attend un programme sans travaux actifs, ou exige `--force`.
-Un déploiement forcé annule les anciennes exécutions avant activation. Les
-validations restent obligatoires. Les anciens handlers peuvent terminer sous
-un déploiement compatible, mais ne peuvent plus modifier les abonnements d'une
-nouvelle version.
+### Dans un programme
 
-Le diagnostic distingue `program`, `limit`, `infrastructure` et `permission`.
-Les pannes transitoires sont réessayées deux fois, soit trois tentatives au total.
-Les erreurs client, dépassements techniques et révocations ne sont pas réessayés.
-Un redémarrage retrouve les tentatives interrompues dans SQLite. Une simple
-déconnexion HTTP ne les interrompt pas. Il n'y a pas de sauvegarde au milieu du
-JavaScript : une nouvelle tentative recommence depuis le début, sans conserver
-les modifications non validées de la précédente.
+Un appel `ctx` qui échoue lève une `Error` avec un **`code` stable**. Testez le
+code, jamais le message (qui peut changer). Codes actuels :
 
-## Isolation et limites techniques
+| Code                                                                                               | Quand                                               | Que faire                                     |
+| -------------------------------------------------------------------------------------------------- | --------------------------------------------------- | --------------------------------------------- |
+| `invalid_window`                                                                                   | fenêtre invalide (vide, > 31 jours, négative)       | corriger `sinceMs`/`untilMs`                  |
+| `partial_coverage`                                                                                 | heure incomplète sans `allowPartial`                | `allowPartial: true` et lire `batch.complete` |
+| `history_preparing`                                                                                | historique encore en préparation (`retryAfterMs`)   | réessayer plus tard                           |
+| `storage_busy`                                                                                     | stockage momentanément occupé (`retryAfterMs`)      | réessayer                                     |
+| `history_unavailable`                                                                              | historique indisponible                             | échouer ou réessayer plus tard                |
+| `invalid_argument`                                                                                 | argument hors contrat (type, taille d'un appel)     | corriger l'appel                              |
+| `invalid_sdk_request`                                                                              | clé, nom ou abonnement refusé par le service        | corriger l'appel                              |
+| `unknown_function`                                                                                 | `jobs.start`/`invoke` vers une fonction inexistante | corriger le nom                               |
+| `execution_not_found`                                                                              | `jobs.result`/`wait` sur un id inconnu ou expiré    |                                               |
+| `state_value_too_large`                                                                            | valeur d'état > 1 MiB                               | découper                                      |
+| `state_too_large`                                                                                  | état total > 32 MiB                                 | supprimer des clés                            |
+| `child_execution_limit`                                                                            | plus de 32 travaux lancés, ou profondeur 16         | regrouper                                     |
+| `child_mismatch`                                                                                   | rang de `jobs.start` réutilisé autrement            | même ordre et mêmes appels                    |
+| `job_wait_limit`                                                                                   | plus de 7 exécutions du compte dans `wait`          | attendre autrement, ou moins de niveaux       |
+| `continuation_already_requested`                                                                   | deuxième `ctx.jobs.continue` dans une exécution     | un seul par exécution                         |
+| `subscription_limit`                                                                               | plus de 64 abonnements                              |                                               |
+| `price_subscription_limit`                                                                         | plus de 8 abonnements de prix                       |                                               |
+| `output_limit`                                                                                     | résultat + logs + emits > 64 KiB                    | réduire la sortie                             |
+| `read_limit`                                                                                       | plus de 256 MiB d'historique lu                     | lire moins, ou `continue`                     |
+| `op_limit` / `rpc_limit`                                                                           | plus de 10 000 appels `ctx`                         | regrouper                                     |
+| `query_work_limit`                                                                                 | `volumeSearch`/`tokenTotals` trop coûteux           | fenêtre plus courte                           |
+| `invalid_parameter`, `invalid_limit`, `invalid_amount`, `invalid_cursor`, `usd_volume_unavailable` | paramètre refusé par `volumeSearch`                 | corriger les paramètres                       |
 
-Le code client s'exécute dans QuickJS compilé en WebAssembly, dans un processus
-Node distinct par tentative. Le guest ne reçoit aucun objet Node, secret,
-chemin de fichier ni adresse de service interne. Les échanges SDK sont des
-messages JSON validés par le processus superviseur. Un contexte n'est jamais
-réutilisé entre clients. Le Docker Compose réduit en plus les capacités Linux,
-limite mémoire/CPU/processus et rend le système de fichiers de l'image immuable.
-Le réseau du service superviseur reste privé et permet seulement ses intégrations
-opérationnelles ; l'absence de réseau utilisateur est imposée par le guest WASM.
+```ts
+import { isSdkError } from "@johannc-dev/zyrk";
+try {
+  for await (const batch of ctx.data.tokenTrades(mint, { sinceMs, untilMs })) {
+    /* … */
+  }
+} catch (error) {
+  if (isSdkError(error, "storage_busy"))
+    return ctx.jobs.continue({ mint, sinceMs, untilMs });
+  throw error;
+}
+```
 
-Ces protections ne remplacent pas un audit indépendant du runtime et de sa
-configuration de déploiement. Le débit réel et l'équité sous saturation n'ont
-pas été validés en production. Un seul processus superviseur doit posséder une
-base SQLite : ne pas démarrer plusieurs réplicas sur le même volume.
+Non rattrapée, l'erreur fait échouer l'exécution **avec la nature de l'erreur**
+(colonne `kind` ci-dessous) : une limite reste une limite (`limit`, pas de
+nouvelle tentative), une panne reste une panne (`infrastructure`, réessayée),
+même si votre code l'a rattrapée puis relancée. Une erreur que vous créez
+vous-même avec un `code` reste une erreur de programme. Les limites globales
+(CPU, mémoire, durée, budget du workflow) arrêtent l'exécution et ne se
+rattrapent pas.
 
-Valeurs techniques initiales, centralisées dans `src/protocol.ts` :
+### Échec d'une exécution
 
-| Ressource | Limite initiale |
-| --- | --- |
-| Bundle | 1 MiB |
-| Entrées d'un appel explicite | 32 KiB |
-| Résultats + logs + événements client | 64 KiB cumulés par workflow, avec provision pour les enveloppes `emit` |
-| État persistant | 64 KiB par programme |
-| Mémoire QuickJS | 64 MiB |
-| Mémoire résidente du processus | 256 MiB, contrôlés toutes les 50 ms sous Linux |
-| Exécution | 10 s de temps dans l'interpréteur, 60 s de durée totale |
-| Rétention des résultats | 15 minutes, ou jusqu'à acquittement |
-| Lectures SDK | 256 MiB reçus de Rust par tentative |
-| Réponse SDK | 2 MiB par page ; 4 appels SDK simultanés au maximum |
-| Budget cumulé du workflow | 1 GiB reçu, 60 s dans l'interpréteur, 256 tentatives |
-| Appels SDK | 10 000 par tentative |
-| Concurrence | 4 exécutions ou validations globales, une exécution par programme |
-| File | 1 000 travaux actifs |
-| Fonctions enfants | 32 par appel, profondeur 16 |
-| Abonnements | 64 par programme, dont 8 abonnements de prix par compte |
-| Code stocké | 32 programmes et 32 MiB de code par compte |
+Une exécution échouée porte `error: { kind, code, message }` :
 
-Les plafonds sont des garde-fous initiaux, pas des objectifs de performance ni
-des offres commerciales. Aucun crédit, tarif ni enveloppe de consommation n'est
-appliqué. `GET /v1/functions/measurements` donne les tentatives, le temps mesuré
-dans l'interpréteur, la durée, les octets reçus de Rust et les sorties par jour.
-Les octets lus sont ceux des réponses Rust, **pas** les octets disque parcourus.
-Le temps de l'interpréteur est une mesure de durée écoulée pendant son exécution,
-pas un compteur CPU fourni par le noyau. Un processus tué avant son rapport peut
-ne pas fournir cette mesure ; sa durée reste connue.
-La réservation du budget interpréteur est conservée en l'absence de rapport.
-`usage.peakMemoryBytes` mesure le pic RSS de l'ensemble du processus worker.
-Le contrôle RSS est périodique et peut laisser passer un pic bref. Le plafond
-du guest et celui du conteneur complètent ce contrôle ; il ne s'agit pas d'une
-garantie qu'aucun processus du service ne peut jamais subir un OOM.
+| `kind`           | Sens                                               | Réessayée ?                |
+| ---------------- | -------------------------------------------------- | -------------------------- |
+| `program`        | erreur levée par votre code, programme invalide    | non                        |
+| `limit`          | une limite atteinte (`cpu_limit`, `memory_limit`…) | non                        |
+| `infrastructure` | notre faute (crash, stockage)                      | oui, 3 tentatives au total |
+| `permission`     | annulation, compte désactivé, clé révoquée         | non                        |
 
-L'expiration et l'acquittement retirent le résultat, les logs et les entrées des
-enregistrements accessibles. Les métadonnées d'exécution restent 24 heures ; les
-compteurs journaliers n'incluent pas de payload utilisateur. SQLite utilise
-`secure_delete`, mais cette suppression logique ne garantit pas l'effacement
-immédiat des anciennes pages WAL ou sauvegardes. Les versions encore référencées
-par un calcul sont conservées ; les autres sont nettoyées lors des déploiements,
-en gardant au moins les trois dernières.
+Une nouvelle tentative recommence la fonction depuis le début (ses travaux déjà
+lancés sont retrouvés, voir [Travaux parallèles](#travaux-parallèles)).
 
-## Exploitation
+Codes posés par le service : `cpu_limit`, `wall_limit`, `execution_timeout`,
+`memory_limit`, `stack_limit`, `input_limit`, `output_limit` (limit) ;
+`program_error`, `invalid_program`, `invalid_manifest`,
+`sdk_version_unsupported`, `unknown_function`, `unawaited_operation`,
+`program_stalled`, `invalid_result` (program) ; `cancelled` (permission) ;
+`sandbox_crashed`, `sandbox_killed`, `sandbox_start_failed`,
+`sandbox_capacity`, `sandbox_isolation`, `process_memory_limit`,
+`history_unavailable`, `storage_busy`, `history_preparing`, `runtime_failure`
+(infrastructure). `process_memory_limit` : le processus du compte a dépassé
+2 GiB de mémoire résidente ; il est arrêté et toutes ses exécutions en cours
+sont réessayées.
 
-1. Déployer les champs/mutations Convex, puis Phoenix et le runtime.
-2. Configurer un secret distinct `FUNCTIONS_TOKEN` d'au moins 32 octets dans
-   Phoenix et le runtime. Configurer `FUNCTIONS_URL` dans Phoenix, `GATEWAY_URL`
-   et `RUST_API_URL` dans le runtime, ainsi que son `INTERNAL_TOKEN` Rust.
-3. Garder le port 8790 privé. Utiliser un volume persistant pour `FUNCTIONS_DB`.
-   `deploy/functions.compose.yml` fournit les restrictions et le volume.
-4. Activer « Fonctions hébergées » pour le compte dans l'administration.
+### Côté client et CLI
 
-Le flag est désactivé par défaut. Phoenix dérive l'identité du compte de la clé
-API et remplace les en-têtes fournis par le client. Les jobs et abonnements
-revérifient ensuite l'autorisation auprès du cache Phoenix ; un cache périmé
-refuse l'accès. Un compte sans aucune clé active ne continue pas ses analyses.
-Les plafonds HTTP existants de la gateway continuent de s'appliquer aux appels
-de gestion, séparément de la mesure du calcul.
+`@johannc-dev/zyrk/errors` : `ConfigError` (`TH_API_URL`/`TH_API_KEY`
+manquants), `NetworkError`, `ApiError` (`status`, `code` stable, `failure`
+éventuel), `DecodeError` (réponse hors contrat), `ExecutionFailed`,
+`ExecutionEnded` (annulée, expirée, acquittée), `WaitTimeout` et `BuildError`
+(`stage`, voir plus haut). Le CLI affiche une ligne par erreur, par exemple
+`error[ApiError 404 program_not_found]: program_not_found`, et sort avec le
+code 1.
 
-La CI teste le runtime et produit son image sur main. L'activation et le
-déploiement du nouveau service ne sont pas ajoutés au déploiement automatique
-des services existants. Aucun secret ni feature flag de production n'est modifié.
+## Limites
+
+Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
+`@johannc-dev/zyrk/limits` (`execLimits`, `accountLimits`).
+
+| Ressource                  | Limite                                                |
+| -------------------------- | ----------------------------------------------------- |
+| CPU d'une exécution        | 10 s de temps CPU réel (pas un compte d'instructions) |
+| Durée d'une exécution      | 60 s, attentes comprises (`jobs.wait`, appels `ctx`)  |
+| Mémoire JavaScript         | 256 MiB                                               |
+| Arguments                  | 32 KiB                                                |
+| Résultat + logs + emits    | 64 KiB par exécution                                  |
+| Historique lu              | 256 MiB par exécution, 1 GiB par workflow             |
+| Appels `ctx` hors lectures | 10 000 par exécution                                  |
+| Fenêtre de lecture         | 31 jours                                              |
+| Exécutions en parallèle    | **8 par compte**, dont 7 au plus dans `jobs.wait`     |
+| Mémoire du processus       | 2 GiB résidents pour le processus du compte           |
+| File                       | 1 000 travaux actifs par compte                       |
+| Travaux lancés             | 32 par exécution, profondeur 16                       |
+| Budget d'un workflow       | 60 s de CPU, 1 GiB lu, 256 tentatives                 |
+| État                       | **32 MiB par programme, 1 MiB par valeur**            |
+| Bundle                     | 1 MiB                                                 |
+| Programmes                 | 32 par compte, 32 MiB de code stocké                  |
+| Abonnements                | 64 par programme, 8 abonnements de prix par compte    |
+| Rattrapage d'un abonnement | 1 000 événements, livrés par 32                       |
+| Résultats                  | gardés 15 minutes, ou jusqu'à l'acquittement          |
+| Nouvelles tentatives       | 3 au total, seulement pour `infrastructure`           |
+
+Ce sont des garde-fous, pas des offres commerciales. `GET /v1/functions/measurements`
+(`zyrk measurements`) donne la consommation par jour.
+
+## Client, CLI et flux
+
+### CLI
+
+| Commande                                                       | Rôle                                               |
+| -------------------------------------------------------------- | -------------------------------------------------- |
+| `zyrk build <entry> [--minify] [--no-typecheck]`               | vérifier et écrire `.functions/program.js`         |
+| `zyrk deploy <program> <entry> [--force]`                      | build puis déploiement                             |
+| `zyrk run <program> <function> [json] [--timeout ms]`          | lancer et attendre le résultat                     |
+| `zyrk start <program> <function> [json]`                       | lancer sans attendre (affiche l'id)                |
+| `zyrk wait <execution> [--timeout ms]`                         | attendre un résultat                               |
+| `zyrk result <execution>`                                      | statut et résultat (`JobResult`, reprises suivies) |
+| `zyrk execution <execution>`                                   | fiche complète (logs, mesures)                     |
+| `zyrk ack` / `cancel <execution>`                              | acquitter / annuler                                |
+| `zyrk programs` / `inspect <program>` / `executions <program>` | lister, détailler                                  |
+| `zyrk pause` / `resume <program>`                              | suspendre / reprendre les livraisons               |
+| `zyrk measurements`                                            | consommation du compte                             |
+
+### Client
+
+`@johannc-dev/zyrk/client` expose `FunctionsClient` (Promise) et `ZyrkClient`
+(service [Effect](https://effect.website) 4, mêmes méthodes, erreurs typées) :
+`deploy`, `programs`, `inspect`, `pause`, `executions`, `start`, `execution`,
+`result`, `wait`, `waitAll`, `run`, `acknowledge`, `cancel`, `events`,
+`measurements`.
+
+```ts
+import { FunctionsClient } from "@johannc-dev/zyrk/client";
+
+const client = new FunctionsClient({
+  url: process.env.TH_API_URL!,
+  apiKey: process.env.TH_API_KEY!,
+});
+const id = await client.start("grid", {
+  function: "grid",
+  args: { mint, sinceMs, untilMs },
+  requestId: "grid-2026-11-08",
+});
+const result = await client.wait(id, { timeoutMs: 120_000 });
+await client.acknowledge(id); // après avoir sauvegardé le résultat
+```
+
+- `start` accepte un `requestId` : le même id pendant 24 h renvoie la même
+  exécution (réessayer un lancement sans créer un deuxième calcul).
+- `wait` suit les reprises et lève `ExecutionFailed`, `ExecutionEnded` ou
+  `WaitTimeout`. Abandonner l'attente n'annule pas le calcul.
+- `waitAll(ids, { timeoutMs })` a le même contrat que `ctx.jobs.wait`.
+- Chaque méthode accepte un `AbortSignal`.
+
+### Flux des exécutions
+
+`@johannc-dev/zyrk/stream` : `executionEvents({ url, apiKey, afterSeq })`
+(Stream Effect) ou `subscribeFunctions({ url, apiKey, afterSeq, onEvent, onGap, onError })`.
+Canal Phoenix `functions` sur `/v1/stream`. Chaque événement a un `seq` (pour
+dédupliquer et reprendre), l'`attempt` (pour distinguer les émissions
+provisoires) et un `kind` (`queued`, `running`, `succeeded`, `failed`…,
+`emitted`). Rétention 15 minutes, rattrapage de 1 000 événements ; au-delà, un
+`gap` demande de relire les statuts par HTTP. Recevoir un événement ne vaut pas
+acquittement.
+
+## Migration depuis 0.1
+
+La 0.2 retire l'API de lecture en pages JSON. Un programme 0.1 est refusé au
+redéploiement ; ceux qui tournent sont mis en pause au basculement. Rien n'est
+migré : nouvelle base, état vide.
+
+1. Mettre à jour : `npm i @johannc-dev/zyrk@0.2`.
+2. `zyrk build` liste chaque ligne à changer (`BuildError v1_api`).
+3. Remplacer les lectures :
+
+| 0.1                                                                | 0.2                                                         |
+| ------------------------------------------------------------------ | ----------------------------------------------------------- |
+| `ctx.data.pages({ kind: "walletOperations", wallet, params })`     | `ctx.data.walletTrades(wallet, { sinceMs, untilMs })`       |
+| `kind: "walletBuys"`                                               | `ctx.data.walletTrades(wallet, { …, side: "buy" })`         |
+| `kind: "tokenOperations"`                                          | `ctx.data.tokenTrades(mint, { sinceMs, untilMs })`          |
+| `ctx.data.query({ kind: "tokenTotals", mint, params: { quote } })` | `ctx.data.tokenTotals(mint, { quote })`                     |
+| `ctx.data.pages({ kind: "volumeSearch", params })`                 | `ctx.data.volumeSearch(params)` (sans `cursor`)             |
+| `params.since_ms`, `until_ms`, `allow_partial`                     | `sinceMs`, `untilMs`, `allowPartial`                        |
+| `params.limit`, `cursor`, `page.nextCursor`                        | supprimés : un lot par heure                                |
+| `page.items[i]` (objet JSON)                                       | colonne `batch.xxx[i]`, ou `tradeAt(batch, i)`              |
+| `item.id` (sha256)                                                 | `tradeId(batch, i)` = `"hour:line:op"` (= `item.order.ord`) |
+| `item.side === "buy"`                                              | `batch.side[i] === Side.buy`                                |
+| `item.mint`, `item.trader`                                         | `mintOf(batch, i)`, `traderOf(batch, i)`                    |
+| `Number(item.token.amount)`, `BigInt(item.quote.raw)`              | `batch.tokenAmount[i]`, `batch.quoteRaw[i]`                 |
+| `item.prices.priceSol.value`                                       | `batch.priceSol[i]` (`NaN` si absent)                       |
+| `page.coverage.complete`                                           | `batch.complete` (par heure)                                |
+| erreur `history_work_limit`                                        | supprimée : plus de plafond de 4 096 blocs par lecture      |
+
+Exemple :
+
+```ts
+// 0.1
+for await (const page of ctx.data.pages({
+  kind: "walletBuys",
+  wallet,
+  params: { since_ms: sinceMs, until_ms: untilMs },
+}))
+  for (const item of page.items)
+    count.set(item.mint, (count.get(item.mint) ?? 0) + 1);
+
+// 0.2
+for await (const batch of ctx.data.walletTrades(wallet, {
+  sinceMs,
+  untilMs,
+  side: "buy",
+}))
+  for (let i = 0; i < batch.length; i++)
+    count.set(mintOf(batch, i), (count.get(mintOf(batch, i)) ?? 0) + 1);
+```
+
+4. Les autres changements :
+
+- **`ctx.jobs.wait`** est nouveau : un travail lancé démarre tout de suite et
+  peut être attendu par son parent. En 0.1, il ne démarrait qu'après la
+  réussite du parent. Son id est déterministe (parent + rang).
+- **Parallélisme** : jusqu'à 8 exécutions par compte, y compris d'un même
+  programme (en 0.1 : une à la fois par programme). L'état est écrit clé par
+  clé à la réussite (voir [État](#état-versions-et-migrations)).
+- **`ctx.jobs.result`** renvoie un `JobResult` (`{ id, status, result | error }`),
+  plus la fiche complète de l'exécution.
+- **`ctx.execution`** gagne `workflow` et `program`.
+- **Limites** : état 64 KiB → 32 MiB par programme (1 MiB par valeur) ; 8
+  exécutions parallèles par compte au lieu d'une par programme ; mémoire
+  64 MiB → 256 MiB ; le temps est du **CPU réel**, plus un temps
+  d'interpréteur. Les autres limites ne changent pas.
+- **Globaux** : `console`, `TextEncoder/TextDecoder`, `structuredClone`,
+  `crypto.getRandomValues` sont disponibles ; toujours pas de réseau ni de
+  timers.
+- **Types** : `DataQuery` et `DataPage` sont supprimés ; `Json` est ce que vous
+  recevez, `JsonInput` ce que vous envoyez (tableaux en lecture seule et
+  propriétés `undefined` acceptés).
+- **Build** : `BuildError.stage` gagne `v1_api`, `forbidden_import` et
+  `forbidden_global` ; `buildProgram` renvoie `{ code, bytes, warnings }`
+  au lieu d'une chaîne.
+- **Client** : `result`, `waitAll`, `programs`, `executions`, `events`,
+  `measurements` et l'option `timeoutMs` (`WaitTimeout`) sont nouveaux.
+
+## Changements du contrat HTTP
+
+Mêmes routes, même authentification qu'en 0.1 (`/v1/functions/…` côté gateway,
+`/v1/…` côté service). Les corps changent ainsi :
+
+| Route                          | Changement                                                                                                                                                                                          |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `PUT /programs/{name}`         | refuse un bundle sans la marque 0.2 : `400 { error: { kind: "program", code: "sdk_version_unsupported", message } }`                                                                                |
+| `GET /executions/{id}`         | `usage` devient `{ cpuMs, wallMs, readBytes, readCalls, hostOps, outputBytes, peakHeapBytes }` (le client accepte des champs absents ; `rpcCalls`, `peakMemoryBytes` et `querySteps` disparaissent) |
+| `GET /executions/{id}`         | les champs `account`, `args`, `depth`, `endedAt`, `expiresAt`, `availableAt`, `startedAt` restent permis mais ne sont plus lus par le client                                                        |
+| `POST /programs/{name}/invoke` | inchangé : `{ function, args, onComplete?, requestId }` → `202 { id, … }`                                                                                                                           |
+| erreurs                        | `{ error: "code" }` ou `{ error: { kind, code, message } }` ; `message` optionnel à côté d'un code texte                                                                                            |
+| `GET /programs/{name}`         | ajoute `stateBytes` (taille de l'état)                                                                                                                                                              |
+| `GET /health/ready`            | ajouté, sans jeton, comme `/health/live`                                                                                                                                                            |
+
+Mesures (`usage`) : `readCalls` compte les heures lues ; `readBytes` les octets
+de colonnes lus dans THP2 (et non plus les octets JSON reçus) ; `hostOps` les
+appels `ctx` qui passent par l'orchestrateur (les lectures n'en font plus
+partie) ; `peakHeapBytes` le pic du tas V8 de l'exécution (et non plus le pic
+de mémoire du processus).
+
+Côté gateway rien ne change : mêmes routes, même jeton superviseur
+`FUNCTIONS_TOKEN`, même en-tête `x-functions-account`, mêmes statuts HTTP ;
+seule `FUNCTIONS_URL` pointe vers le service `funrun`. Le service coupe une
+requête au bout de 15 s et accepte 64 connexions à la fois, comme la 0.1.
+Aucune route n'est ajoutée pour les travaux : `ctx.jobs.wait` est une
+opération du sandbox, et `waitAll` côté client interroge
+`GET /executions/{id}`.
+
+## Isolation
+
+Votre code tourne dans V8, intégré au service Rust funrun :
+
+- un processus sandbox par compte, avec son propre utilisateur système, sans
+  réseau, en lecture seule sur les fichiers d'historique et rien d'autre
+  (Landlock, seccomp, limites de ressources) ;
+- un **contexte V8 neuf à chaque exécution**, jamais partagé entre comptes ;
+- limites en temps CPU (le moteur est interrompu au-delà) et en mémoire ;
+- pas de WebAssembly, pas d'API Node, pas de réseau.
+
+Ces protections ne remplacent pas un audit indépendant. Le service est conçu
+pour du code non fiable : n'importe quel détenteur de clé peut déployer.
 
 ## Vérifications
 
 ```sh
-cd functions-runtime
+cd funrun/sdk
 npm ci --ignore-scripts
-npm test
-npm run test:package
+npm test               # build, typecheck, tests node:test
+npm run format:check
 ```
 
-Les tests exécutent le vrai guest QuickJS et SQLite : absence d'API hôte, boucles
-infinies, sortie excessive, précontrôle, déploiement HTTP, état atomique, fonctions
-enfants, notifications de fin, isolation des comptes, révocation, migration,
-versions, reprise, curseurs, plafond de rattrapage et suppression des résultats.
-Ils couvrent aussi un SL atteint sur la dernière page après 24 heures de marché,
-les budgets communs aux reprises, les dépassements mémoire et le flux privé.
-Les accès aux données utilisent des fixtures ; les requêtes wallet et la borne
-de rétention sont aussi testées sur la base Rust réelle par `tests/serve.rs`, ainsi
-qu'une interruption de scan SQL malgré un petit résultat. Ce sont des tests de
-comportement, pas des mesures de capacité sur 24 heures de données réelles.
+Les tests couvrent les types du `Context` (programme complet accepté, API 0.1,
+`fetch`, timers et `process` refusés), les aides de lecture, le build (modules
+Node dans le code et dans une dépendance, polyfill accepté, `fetch` refusé ou
+signalé, API 0.1 refusée avec guide, taille), le client contre un faux serveur
+(déploiement, `requestId`, reprises suivies, échecs, `waitAll` partiel,
+abandon), le CLI de bout en bout et l'exécution des exemples
+(`funrun/sdk/examples/`) dans un faux sandbox V8 avec des colonnes en mémoire.
 
-Le test de packaging inspecte la liste exacte des fichiers de l'archive, l'installe
-dans un projet isolé, vérifie les imports et les types, puis compile un programme
-et vérifie son déploiement HTTP authentifié. Il valide aussi le bundle produit
-dans le sandbox serveur. Ce contrôle s'exécute en CI pour empêcher l'inclusion
-accidentelle du moteur dans un paquet client.
+Le benchmark (`funrun/bench/`) refait la mesure de `docs/FUNRUN_V2.md` à partir
+de l'API publique.

@@ -2,6 +2,7 @@
 """Check image selection and the rendered Rust Compose configuration."""
 
 import itertools
+import re
 import json
 import os
 from pathlib import Path
@@ -11,7 +12,7 @@ root = Path(__file__).resolve().parent.parent
 workflow = (root / '.github/workflows/ci.yml').read_text()
 script = workflow.split("          python3 - <<'PY' >> \"$GITHUB_OUTPUT\"\n", 1)[1].split('\n          PY', 1)[0]
 script = '\n'.join(line[10:] for line in script.splitlines())
-names = ('rust', 'gateway', 'dashboard', 'functions')
+names = ('rust', 'gateway', 'dashboard', 'funrun')
 for flags in itertools.product(('false', 'true'), repeat=len(names)):
     env = os.environ | {name.upper() + '_CHANGED': flag for name, flag in zip(names, flags)}
     output = subprocess.check_output(['python3', '-c', script], env=env, text=True)
@@ -42,16 +43,32 @@ assert '127.0.0.1:8787/health/live' in services['token-api']['healthcheck']['tes
 env.pop('GHCR_OWNER')
 result = subprocess.run(compose, env=env, capture_output=True, text=True)
 assert result.returncode != 0 and 'GHCR_OWNER' in result.stderr
-functions_config = json.loads(subprocess.check_output(
-    ['docker', 'compose', '-f', str(root / 'deploy/functions.compose.yml'), 'config', '--format', 'json'],
-    env=os.environ | {'GHCR_OWNER': 'johannc-dev', 'FUNCTIONS_SHA': 'abc1234', 'FUNCTIONS_TOKEN': 's' * 32, 'INTERNAL_TOKEN': 'i' * 32, 'BACKEND_NETWORK': 'private-test'},
-    text=True,
-))
-runtime = functions_config['services']['functions']
-assert runtime['image'] == 'ghcr.io/johannc-dev/token-history-functions:abc1234'
+funrun_env = os.environ | {'FUNRUN_SHA': 'abc1234', 'FUNCTIONS_TOKEN': 's' * 32, 'INTERNAL_TOKEN': 'i' * 32}
+funrun_compose = ['docker', 'compose', '-f', str(root / 'deploy/funrun.compose.yml'), 'config']
+funrun_config = json.loads(subprocess.check_output(funrun_compose + ['--format', 'json'], env=funrun_env, text=True))
+# The gateway reaches it at http://funrun-<uuid>:8790; the CI verifier expects that container.
+assert sorted(funrun_config['services']) == ['funrun']
+runtime = funrun_config['services']['funrun']
+assert runtime['image'] == 'ghcr.io/johannc-dev/token-history-funrun:abc1234'
+# Required: the CI-set tag and two secrets. Tunables must have a ${VAR:-default}.
+compose_text = (root / 'deploy/funrun.compose.yml').read_text()
+required = set(re.findall(r'\$\{([A-Z_]+)\}', compose_text))
+assert required == {'FUNRUN_SHA', 'FUNCTIONS_TOKEN', 'INTERNAL_TOKEN'}, required
+tunables = set(re.findall(r'\$\{([A-Z_]+):-', compose_text))
+assert tunables == {'FUNRUN_MAX_SANDBOXES', 'FUNRUN_MAX_RUNNING', 'FUNRUN_SANDBOX_RSS_BYTES', 'FUNRUN_SANDBOX_IDLE_MS',
+                    'FUNRUN_ACCOUNT_PARALLEL', 'FUNRUN_ACCOUNT_QUEUED', 'FUNRUN_WORKFLOW_CPU_MS', 'FUNRUN_EXEC_CPU_MS',
+                    'FUNRUN_EXEC_WALL_MS', 'FUNRUN_EXEC_HEAP_MB', 'FUNRUN_MEM_LIMIT', 'FUNRUN_CPUS'}, tunables
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']
-assert runtime['mem_limit'] == '2147483648' or runtime['mem_limit'] == 2147483648
-assert runtime['pids_limit'] == 128
-assert functions_config['networks']['backend']['external']
+assert 'no-new-privileges:true' in runtime['security_opt']
+# Custom AppArmor profile (docker-default + userns), never unconfined.
+assert 'apparmor=funrun' in runtime['security_opt'] and 'apparmor=unconfined' not in runtime['security_opt']
+assert (root / 'deploy/apparmor/funrun').read_text().count('profile funrun ') == 1
+assert runtime['environment'].get('FUNRUN_ALLOW_WEAK_ISOLATION') in (None, '0')
+assert runtime['networks'].keys() == {'backend'} and funrun_config['networks']['backend']['external']
+assert '127.0.0.1:8790/health/live' in ' '.join(runtime['healthcheck']['test'])
+# THP2 is the token-api volume, read-only here (thp2-live stays the only writer).
+thp2 = [mount for mount in runtime['volumes'] if mount['source'] == 'thp2-data']
+assert len(thp2) == 1 and thp2[0]['read_only']
+assert funrun_config['volumes']['thp2-data']['external']
 print('Deployment configuration checks passed')

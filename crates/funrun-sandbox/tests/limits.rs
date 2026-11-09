@@ -1,0 +1,266 @@
+//! Every limit of `ExecLimits`, with its stable code and `FailureKind`.
+mod common;
+use std::time::Instant;
+
+use common::*;
+use funrun_proto::ipc::FailureKind;
+use funrun_proto::limits::ExecLimits;
+use funrun_sandbox::MemoryHistory;
+use funrun_sandbox::memory::sample_batch;
+use serde_json::json;
+
+const WALLET: &str = "Wallet111111111111111111111111111111111111";
+const H0: i64 = 498_192;
+
+fn sandbox(functions: &str) -> Fake {
+    let mut history = MemoryHistory::default();
+    for h in 0..20 {
+        history.add_wallet(WALLET, sample_batch(H0 + h, 1000, WALLET, "Mint"));
+    }
+    let mut fake = Fake::in_process(history, 1);
+    fake.load("p", &program(functions)).unwrap();
+    fake
+}
+
+fn assert_limit(ran: &Ran, code: &str) {
+    let f = ran.failure();
+    assert_eq!(
+        (f.kind, f.code.as_str()),
+        (FailureKind::Limit, code),
+        "{f:?}"
+    );
+}
+
+#[test]
+fn cpu_limit_stops_busy_loops() {
+    let mut fake = sandbox(
+        r#"spin: async () => { for (;;) {} },
+           spinCatch: async () => { for (;;) { try { for (;;) {} } catch {} } },
+           microtasks: async () => { for (;;) await null; },
+           afterOp: async (ctx) => { await ctx.log(1); for (;;) {} }"#,
+    );
+    for function in ["spin", "spinCatch", "microtasks", "afterOp"] {
+        let started = Instant::now();
+        let ran = fake.run_limited("p", function, json!({}), small_limits());
+        assert_limit(&ran, "cpu_limit");
+        assert!(
+            ran.usage.cpu_ms >= 300.0 && ran.usage.cpu_ms < 600.0,
+            "{function}: {:?}",
+            ran.usage
+        );
+        assert!(started.elapsed().as_millis() < 2_000, "{function}");
+    }
+    // The isolate is still usable.
+    let mut ok = sandbox("fine: async () => 1");
+    assert_eq!(ok.run("p", "fine", json!({})).ok(), &json!(1));
+}
+
+#[test]
+fn waiting_does_not_spend_cpu_but_wall_time_is_bounded() {
+    let mut fake = sandbox(r#"wait: async (ctx) => ctx.state.get("never")"#);
+    let limits = ExecLimits {
+        cpu_ms: 50,
+        wall_ms: 400,
+        ..ExecLimits::default()
+    };
+    let request = fake.request("p", "wait", json!({}), limits);
+    let exec = fake.start(request);
+    let started = Instant::now();
+    let ran = fake.finish_with(&exec, |_| None);
+    assert_limit(&ran, "wall_limit");
+    assert!(started.elapsed().as_millis() >= 400);
+    assert!(ran.usage.cpu_ms < 50.0);
+}
+
+#[test]
+fn heap_limit_fails_the_execution_not_the_sandbox() {
+    let mut fake = sandbox(
+        r#"grow: async () => { const keep = []; for (;;) keep.push({ a: Math.random(), b: [1, 2, 3] }); },
+           strings: async () => { let s = "x"; const keep = []; for (;;) { keep.push(s + Math.random()); } },
+           after: async () => "alive""#,
+    );
+    let limits = ExecLimits {
+        heap_bytes: 64 << 20,
+        ..ExecLimits::default()
+    };
+    for function in ["grow", "strings"] {
+        let ran = fake.run_limited("p", function, json!({}), limits.clone());
+        assert_limit(&ran, "memory_limit");
+        assert!(ran.usage.peak_heap_bytes > 32 << 20, "{:?}", ran.usage);
+    }
+    assert_eq!(
+        fake.run_limited("p", "after", json!({}), limits).ok(),
+        &json!("alive")
+    );
+}
+
+#[test]
+fn array_buffers_are_budgeted() {
+    // Array buffer contents live outside the V8 heap; the sandbox allocator
+    // caps them at `heap_bytes` and V8 then stops the execution.
+    let mut fake = sandbox(
+        r#"buffers: async () => {
+            const keep = [];
+            try { for (;;) keep.push(new ArrayBuffer(16 << 20)); } catch (e) { return [e instanceof RangeError, keep.length]; }
+        },
+        after: async () => new ArrayBuffer(1 << 20).byteLength"#,
+    );
+    let limits = ExecLimits {
+        heap_bytes: 64 << 20,
+        ..ExecLimits::default()
+    };
+    let ran = fake.run_limited("p", "buffers", json!({}), limits.clone());
+    assert_limit(&ran, "memory_limit");
+    assert!(ran.usage.peak_heap_bytes >= 48 << 20, "{:?}", ran.usage);
+    assert_eq!(
+        fake.run_limited("p", "after", json!({}), limits).ok(),
+        &json!(1 << 20)
+    );
+}
+
+#[test]
+fn input_and_output_are_bounded() {
+    let mut fake =
+        sandbox(r#"echo: async (_ctx, args) => args, big: async () => "x".repeat(70000)"#);
+    let input = fake.run("p", "echo", json!("x".repeat(40_000)));
+    assert_limit(&input, "input_limit");
+    let output = fake.run("p", "big", json!({}));
+    assert_limit(&output, "output_limit");
+    assert_eq!(
+        fake.run("p", "echo", json!({ "ok": 1 })).ok(),
+        &json!({ "ok": 1 })
+    );
+}
+
+#[test]
+fn read_bytes_limit_is_catchable_then_sticky() {
+    let since = H0 * 3_600_000;
+    let w = format!(
+        "{{ sinceMs: {since}, untilMs: {} }}",
+        since + 20 * 3_600_000
+    );
+    let mut fake = sandbox(&format!(
+        r#"catchIt: async (ctx) => {{
+            let hours = 0, code;
+            try {{ for await (const b of ctx.data.walletTrades("{WALLET}", {w})) hours++; }} catch (e) {{ code = e.code; }}
+            let again;
+            try {{ for await (const b of ctx.data.walletTrades("{WALLET}", {w})) {{}} }} catch (e) {{ again = e.code; }}
+            return {{ hours, code, again }};
+        }},
+        leave: async (ctx) => {{ for await (const b of ctx.data.walletTrades("{WALLET}", {w})) {{}} }}"#
+    ));
+    let limits = ExecLimits {
+        read_bytes: 500_000,
+        ..ExecLimits::default()
+    };
+    let ran = fake.run_limited("p", "catchIt", json!({}), limits.clone());
+    assert_eq!(
+        ran.ok(),
+        &json!({ "hours": 3, "code": "read_limit", "again": "read_limit" })
+    );
+    let left = fake.run_limited("p", "leave", json!({}), limits);
+    assert_limit(&left, "read_limit");
+    assert!(left.usage.read_bytes > 500_000);
+}
+
+#[test]
+fn host_operation_count_is_bounded() {
+    let mut fake = sandbox(
+        r#"many: async (ctx) => { let n = 0; try { for (;;) { await ctx.log(n); n++; } } catch (e) { return [n, e.code]; } },
+           leave: async (ctx) => { for (;;) await ctx.log(0); },
+           chatty: async () => { for (let i = 0; i < 100; i++) console.log(i); return 1; }"#,
+    );
+    let limits = ExecLimits {
+        host_ops: 20,
+        ..ExecLimits::default()
+    };
+    let ran = fake.run_limited("p", "many", json!({}), limits.clone());
+    assert_eq!(ran.ok(), &json!([20, "op_limit"]));
+    assert_eq!(ran.ops.len(), 20);
+    assert_limit(
+        &fake.run_limited("p", "leave", json!({}), limits.clone()),
+        "op_limit",
+    );
+    // console calls beyond the limit are dropped, not fatal.
+    let chatty = fake.run_limited("p", "chatty", json!({}), limits);
+    assert_eq!(chatty.ok(), &json!(1));
+    assert_eq!(chatty.ops.len(), 20);
+}
+
+#[test]
+fn stack_overflow_is_a_limit_when_uncaught() {
+    let mut fake = sandbox(
+        r#"deep: async () => { const f = (n) => f(n + 1) + 1; return f(0); },
+           caught: async () => { const f = (n) => f(n + 1) + 1; try { return f(0); } catch (e) { return e instanceof RangeError; } }"#,
+    );
+    assert_limit(&fake.run("p", "deep", json!({})), "stack_limit");
+    assert_eq!(fake.run("p", "caught", json!({})).ok(), &json!(true));
+}
+
+#[test]
+fn loading_runs_top_level_code_under_a_cpu_limit() {
+    let mut fake = Fake::in_process(MemoryHistory::default(), 1);
+    let started = Instant::now();
+    let failure = fake
+        .load("loop", "for (;;) {}")
+        .expect_err("an endless top level must not load");
+    assert_eq!(failure.code, "invalid_program");
+    assert!(failure.message.contains("cpu_limit"), "{failure:?}");
+    assert!(started.elapsed().as_millis() < 3_000);
+    // The sandbox keeps loading other bundles.
+    fake.load("ok", &program("f: async () => 1")).unwrap();
+    assert_eq!(fake.run("ok", "f", json!({})).ok(), &json!(1));
+}
+
+/// CPU time (ms) of V8's own background threads in this process.
+fn v8_background_cpu_ms() -> f64 {
+    let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
+    let mut total = 0.0;
+    for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+        let comm = std::fs::read_to_string(task.path().join("comm")).unwrap_or_default();
+        if !comm.starts_with("V8 ") {
+            continue;
+        }
+        let stat = std::fs::read_to_string(task.path().join("stat")).unwrap_or_default();
+        // Fields after the `(comm)`: utime and stime are the 12th and 13th.
+        let rest = stat.rsplit_once(')').map_or("", |(_, r)| r);
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        let time: f64 = fields[11..13]
+            .iter()
+            .map(|f| f.parse::<f64>().unwrap())
+            .sum();
+        total += time / ticks * 1e3;
+    }
+    total
+}
+
+#[test]
+fn garbage_collection_and_compilation_run_on_the_measured_thread() {
+    // Background GC and JIT threads would escape `cpu_ms` (about 40% of the
+    // CPU of this function): V8 runs with `--single-threaded` and a platform
+    // without a worker pool, so all of it lands on the worker thread.
+    let mut fake = sandbox(
+        r#"churn: async () => {
+            let keep = [];
+            let sum = 0;
+            const hot = (o) => o.a * 2 + o.b.length;
+            for (let i = 0; i < 3e6; i++) {
+              const o = { a: i, b: "x" + (i % 100), c: [i, i + 1] };
+              sum += hot(o);
+              keep.push(o);
+              if (keep.length > 2e5) keep = [];
+            }
+            return sum > 0;
+        }"#,
+    );
+    let before = v8_background_cpu_ms();
+    let ran = fake.run("p", "churn", json!({}));
+    let background = v8_background_cpu_ms() - before;
+    assert_eq!(ran.ok(), &json!(true));
+    assert!(ran.usage.cpu_ms > 50.0, "{:?}", ran.usage);
+    assert!(
+        background == 0.0,
+        "V8 background threads used {background} ms for {} ms on the worker",
+        ran.usage.cpu_ms
+    );
+}

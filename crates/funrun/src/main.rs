@@ -1,0 +1,343 @@
+//! `funrun`: the orchestrator service. Configuration comes from the
+//! environment (see `docs/FUNRUN_V2.md`, section Deployment).
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use funrun::engine::Engine;
+use funrun::error::log_event;
+use funrun::events::Events;
+use funrun::isolation::{self, AccountUsers, MemoryCgroups};
+use funrun::model::Options;
+use funrun::sandbox::{AccountIsolation, Pool, PoolConfig};
+use funrun::server::HttpLimits;
+use funrun::store::Db;
+use funrun::upstream::{HttpUpstream, Upstream, UpstreamConfig};
+
+fn var(name: &str, default: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| default.to_string())
+}
+
+fn secret(name: &str, minimum: usize) -> String {
+    let value = std::env::var(name).unwrap_or_default();
+    if value.len() < minimum {
+        log_event(
+            "fatal",
+            &[(
+                "message",
+                &format!("{name} must contain at least {minimum} bytes"),
+            )],
+        );
+        std::process::exit(1);
+    }
+    value
+}
+
+fn number<T: std::str::FromStr>(name: &str, default: T) -> T {
+    match std::env::var(name) {
+        Ok(text) => text.parse().unwrap_or_else(|_| {
+            log_event("fatal", &[("message", &format!("{name} must be a number"))]);
+            std::process::exit(1);
+        }),
+        Err(_) => default,
+    }
+}
+
+fn fatal(message: &str) -> ! {
+    log_event("fatal", &[("message", message)]);
+    std::process::exit(1);
+}
+
+/// Names of the `(bit, name)` capabilities absent from the effective set.
+fn missing_capabilities(wanted: &[(u32, &'static str)]) -> Vec<&'static str> {
+    let effective = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix("CapEff:"))
+                .and_then(|hex| u64::from_str_radix(hex.trim(), 16).ok())
+        })
+        .unwrap_or(0);
+    wanted
+        .iter()
+        .filter(|(bit, _)| effective & (1 << bit) == 0)
+        .map(|(_, name)| *name)
+        .collect()
+}
+
+/// Each account's process gets its own user (and, when the container allows
+/// it, its own memory cgroup). See `funrun::isolation`.
+fn account_users(
+    max_processes: usize,
+    rss_bytes: u64,
+    allow_weak: bool,
+) -> Option<Arc<AccountUsers>> {
+    let base = number("FUNRUN_SANDBOX_UID_BASE", isolation::DEFAULT_UID_BASE);
+    let count = number("FUNRUN_SANDBOX_UID_COUNT", isolation::DEFAULT_UID_COUNT);
+    if count == 0 {
+        if !allow_weak {
+            fatal(
+                "FUNRUN_SANDBOX_UID_COUNT=0 (no user per account) needs FUNRUN_ALLOW_WEAK_ISOLATION=1",
+            );
+        }
+        log_event(
+            "warning",
+            &[(
+                "message",
+                "sandboxes run as the orchestrator's user (FUNRUN_SANDBOX_UID_COUNT=0)",
+            )],
+        );
+        log_event(
+            "memory_cap",
+            &[("mode", "rss_watchdog"), ("reason", "no user per account")],
+        );
+        return None;
+    }
+    // Evicted processes may still be stopping while their successor starts.
+    if (count as usize) <= max_processes * 2 {
+        fatal(&format!(
+            "FUNRUN_SANDBOX_UID_COUNT ({count}) must exceed twice FUNRUN_MAX_SANDBOXES ({max_processes})"
+        ));
+    }
+    // SAFETY: plain getter.
+    let own = unsafe { libc::getuid() };
+    if own >= base && own - base < count {
+        fatal(&format!(
+            "the orchestrator's uid {own} is inside the sandbox range {base}+{count}"
+        ));
+    }
+    // SETUID/SETGID start each sandbox as its uid; KILL stops one (another
+    // uid). Without KILL a stuck or oversized sandbox could not be killed.
+    let missing = missing_capabilities(&[(5, "KILL"), (6, "SETGID"), (7, "SETUID")]);
+    if !missing.is_empty() {
+        let message = format!(
+            "missing capabilities {} (cap_add in deploy/funrun.compose.yml)",
+            missing.join(", ")
+        );
+        if !allow_weak {
+            fatal(&message);
+        }
+        log_event("warning", &[("message", &message)]);
+    }
+    let cgroup_root = var("FUNRUN_CGROUP_ROOT", "/sys/fs/cgroup");
+    let memory = if cgroup_root == "off" {
+        Err("FUNRUN_CGROUP_ROOT=off".to_string())
+    } else {
+        MemoryCgroups::setup(std::path::Path::new(&cgroup_root))
+    };
+    let memory = match memory {
+        Ok(memory) => {
+            log_event(
+                "memory_cap",
+                &[
+                    ("mode", "cgroup"),
+                    (
+                        "message",
+                        &format!("memory.max = {rss_bytes} per sandbox, plus the RSS watchdog"),
+                    ),
+                ],
+            );
+            Some(memory)
+        }
+        Err(reason) => {
+            log_event(
+                "memory_cap",
+                &[
+                    ("mode", "rss_watchdog"),
+                    (
+                        "message",
+                        "no cgroup per sandbox: only the RSS watchdog caps memory (sampled, can overshoot)",
+                    ),
+                    ("reason", &reason),
+                ],
+            );
+            None
+        }
+    };
+    match AccountUsers::new(base, count, memory, rss_bytes) {
+        Ok(users) => {
+            log_event(
+                "sandbox_users",
+                &[
+                    ("first_uid", &base.to_string()),
+                    ("count", &count.to_string()),
+                ],
+            );
+            Some(Arc::new(users))
+        }
+        Err(error) => fatal(&error),
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let token = secret("FUNCTIONS_TOKEN", 32);
+    let upstream: Arc<dyn Upstream> = Arc::new(HttpUpstream::new(UpstreamConfig {
+        rust_url: var("RUST_API_URL", "http://127.0.0.1:8787"),
+        rust_token: secret("INTERNAL_TOKEN", 16),
+        gateway_url: var("GATEWAY_URL", "http://127.0.0.1:4000"),
+        service_token: token.clone(),
+    }));
+    let database = PathBuf::from(var("FUNRUN_DB", "./funrun.sqlite"));
+    if let Some(parent) = database.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let db = match Db::open(&database) {
+        Ok(db) => Arc::new(db),
+        Err(error) => {
+            log_event("fatal", &[("message", &error.to_string())]);
+            std::process::exit(1);
+        }
+    };
+    let mut options = Options {
+        max_running: number("FUNRUN_MAX_RUNNING", 32),
+        ..Options::default()
+    };
+    options.account.sandbox_rss_bytes = number(
+        "FUNRUN_SANDBOX_RSS_BYTES",
+        options.account.sandbox_rss_bytes,
+    );
+    // Per-account and per-execution limits, tunable without a rebuild.
+    let account = &mut options.account;
+    account.parallel_executions = number("FUNRUN_ACCOUNT_PARALLEL", account.parallel_executions);
+    account.queued_executions = number("FUNRUN_ACCOUNT_QUEUED", account.queued_executions);
+    account.workflow_cpu_ms = number("FUNRUN_WORKFLOW_CPU_MS", account.workflow_cpu_ms);
+    let exec = &mut options.exec;
+    exec.cpu_ms = number("FUNRUN_EXEC_CPU_MS", exec.cpu_ms);
+    exec.wall_ms = number("FUNRUN_EXEC_WALL_MS", exec.wall_ms);
+    exec.heap_bytes = number("FUNRUN_EXEC_HEAP_MB", exec.heap_bytes >> 20) << 20;
+    // jobs.wait keeps at most parallel - 1 executions waiting: 2 is the floor.
+    if !(2..=64).contains(&options.account.parallel_executions) {
+        fatal("FUNRUN_ACCOUNT_PARALLEL must be between 2 and 64");
+    }
+    if options.exec.cpu_ms == 0 || options.exec.wall_ms < options.exec.cpu_ms {
+        fatal("FUNRUN_EXEC_CPU_MS must be > 0 and FUNRUN_EXEC_WALL_MS >= FUNRUN_EXEC_CPU_MS");
+    }
+    if options.exec.heap_bytes < 16 << 20
+        || options.exec.heap_bytes >= options.account.sandbox_rss_bytes
+    {
+        fatal("FUNRUN_EXEC_HEAP_MB must be >= 16 and below FUNRUN_SANDBOX_RSS_BYTES");
+    }
+    let allow_weak = var("FUNRUN_ALLOW_WEAK_ISOLATION", "") == "1";
+    if allow_weak {
+        log_event(
+            "warning",
+            &[(
+                "message",
+                "FUNRUN_ALLOW_WEAK_ISOLATION=1: sandboxes without full OS isolation or without \
+                 their own user are accepted and a failed probe does not stop the service. \
+                 DEVELOPMENT ONLY, never in production",
+            )],
+        );
+    }
+    let thp2_dir = PathBuf::from(var("FUNRUN_THP2_DIR", "/data/thp2"));
+    let mut sandbox_env = vec![(
+        "FUNRUN_THP2_DIR".to_string(),
+        thp2_dir.to_string_lossy().into_owned(),
+    )];
+    for key in ["RUST_BACKTRACE", "FUNRUN_SANDBOX_LOG"] {
+        if let Ok(value) = std::env::var(key) {
+            sandbox_env.push((key.to_string(), value));
+        }
+    }
+    // One publisher of the open live hours for every sandbox (instead of
+    // ~200 MB and ~16 s of catch-up per account process); kept alive with
+    // the service.
+    let live_index = funrun::live_index::start_from_env(&thp2_dir);
+    match &live_index {
+        Some(index) => sandbox_env.push(index.sandbox_env()),
+        None => log_event(
+            "warning",
+            &[(
+                "message",
+                "FUNRUN_LIVE_INDEX_DIR unset: every sandbox indexes the live hours itself",
+            )],
+        ),
+    }
+    let max_processes = number("FUNRUN_MAX_SANDBOXES", 16usize);
+    let rss_bytes = options.account.sandbox_rss_bytes;
+    let accounts = account_users(max_processes, rss_bytes, allow_weak);
+    // Production: no sandbox without its network namespace.
+    let netns = if allow_weak {
+        "best-effort"
+    } else {
+        "required"
+    };
+    let config = PoolConfig {
+        command: PathBuf::from(var("FUNRUN_SANDBOX_BIN", "/usr/local/bin/funrun-sandbox")),
+        args: vec!["--netns".into(), netns.into()],
+        run_dir: PathBuf::from(var("FUNRUN_RUN_DIR", "/tmp/funrun")),
+        env: sandbox_env,
+        max_processes,
+        parallel: options.account.parallel_executions,
+        rss_bytes,
+        idle_ms: number("FUNRUN_SANDBOX_IDLE_MS", 300_000),
+        start_timeout_ms: funrun_proto::ipc::READY_TIMEOUT_MS,
+        rss_sample_ms: 50,
+        allow_weak_isolation: allow_weak,
+        accounts: accounts.map(|a| a as Arc<dyn AccountIsolation>),
+    };
+    // The deployment is checked once, as a real sandbox, before serving.
+    match isolation::probe(&config, &thp2_dir).await {
+        Ok(result) => log_event("sandbox_probe", &[("result", &result.to_string())]),
+        Err(error) if allow_weak => log_event(
+            "warning",
+            &[(
+                "message",
+                &format!("sandbox probe failed (ignored, FUNRUN_ALLOW_WEAK_ISOLATION=1): {error}"),
+            )],
+        ),
+        Err(error) => {
+            log_event(
+                "fatal",
+                &[("message", &format!("sandbox probe failed: {error}"))],
+            );
+            std::process::exit(1);
+        }
+    }
+    let pool = Pool::new(config);
+    let engine = match Engine::new(db.clone(), options, upstream.clone(), pool) {
+        Ok(engine) => engine,
+        Err(error) => {
+            log_event("fatal", &[("message", &error.to_string())]);
+            std::process::exit(1);
+        }
+    };
+    let deploying = engine.clone();
+    let events = Arc::new(Events::new(
+        db,
+        engine.options.clone(),
+        upstream,
+        Arc::new(move |account: &str, program: &str| deploying.is_deploying(account, program)),
+        engine.wake.clone(),
+    ));
+    let address = format!(
+        "{}:{}",
+        var("HOST", "127.0.0.1"),
+        number::<u16>("PORT", 8790)
+    );
+    let listener = match tokio::net::TcpListener::bind(&address).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            log_event("fatal", &[("message", &format!("{address}: {error}"))]);
+            std::process::exit(1);
+        }
+    };
+    log_event("listening", &[("address", &address)]);
+    let scheduler = tokio::spawn(engine.clone().run_loop(events));
+    let app = funrun::server::router(engine.clone(), &token);
+    let shutdown = async {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    };
+    funrun::server::serve(listener, app, HttpLimits::default(), shutdown).await;
+    // Running attempts are aborted and recorded (and retried after restart).
+    engine.stop().await;
+    drop(live_index);
+    scheduler.abort();
+    log_event("stopped", &[]);
+}

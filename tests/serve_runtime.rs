@@ -203,7 +203,25 @@ fn process_runs_read_only_and_shuts_down_without_network_dependencies() -> Resul
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()?;
-    std::thread::sleep(Duration::from_millis(200));
+    // The SIGTERM handler is installed before the "listening" line: wait for
+    // that line instead of a fixed delay, then keep draining stderr.
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        for line in std::io::BufRead::lines(std::io::BufReader::new(stderr)) {
+            let Ok(line) = line else { break };
+            if line.contains("\"listening\"") {
+                let _ = ready_tx.send(());
+            }
+            lines.push(line);
+        }
+        lines.join("\n")
+    });
+    let listening = ready_rx.recv_timeout(Duration::from_secs(10)).is_ok();
+    if !listening {
+        child.kill()?;
+    }
     let start = Instant::now();
     Command::new("kill")
         .args(["-TERM", &child.id().to_string()])
@@ -214,12 +232,10 @@ fn process_runs_read_only_and_shuts_down_without_network_dependencies() -> Resul
     if child.try_wait()?.is_none() {
         child.kill()?;
     }
-    let out = child.wait_with_output()?;
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let status = child.wait()?;
+    let stderr = reader.join().expect("stderr reader");
+    assert!(listening, "no listening line within 10 s: {stderr}");
+    assert!(status.success(), "{stderr}");
     assert!(!dir.path().join("serve.sqlite").exists());
     Ok(())
 }

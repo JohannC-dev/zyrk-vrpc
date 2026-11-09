@@ -1,0 +1,38 @@
+[package]
+name = "funrun"
+version = "0.1.0"
+edition = "2024"
+description = "funrun v2 orchestrator: HTTP API, SQLite store, scheduling, subscriptions, price leases and the account sandbox pool."
+
+[[bin]]
+name = "funrun"
+path = "src/main.rs"
+
+# Test double of `funrun-sandbox`: speaks `funrun_proto::ipc` and interprets a
+# tiny JSON step language instead of JavaScript. Used by the integration tests.
+[[bin]]
+name = "funrun-fake-sandbox"
+path = "src/bin/fake_sandbox.rs"
+
+[dependencies]
+funrun-proto = { path = "../funrun-proto" }
+async-trait = "0.1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
+# The HTTP server loop (connection cap, header timeout, graceful shutdown).
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1", "service", "server-graceful"] }
+# setgroups/setresuid of account sandboxes, cgroups.
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+# End-to-end tests (`tests/e2e.rs`): the synthetic store and its addresses.
+bs58 = "0.5"
+token-history = { path = "../.." }

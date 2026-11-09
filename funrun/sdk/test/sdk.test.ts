@@ -1,0 +1,252 @@
+/** Guest helpers and the type contract of the 0.2 `Context`. */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { Effect, Exit } from "effect";
+import {
+  addressAt,
+  addressIndex,
+  compareTradeIds,
+  defineProgram,
+  isCompletion,
+  isDelivery,
+  isFinal,
+  isSdkError,
+  mintOf,
+  operationTradeId,
+  parseTradeId,
+  poolOf,
+  protocolOf,
+  SDK_MARKER,
+  sideOf,
+  tradeAt,
+  tradeId,
+  traderOf,
+  type MarketOperation,
+} from "../dist/sdk.js";
+import { typecheck } from "../dist/build.js";
+import { accountLimits, execLimits, MAX_BUNDLE_BYTES } from "../dist/limits.js";
+import { makeBatch, project, SOL } from "./helpers.ts";
+
+const MINT = "3pc8Smp5Cg6xbAPe4NfBhQgE6dJe77DTFBJEJPiRpump";
+const WALLET = "HpKUzxQetUfbEMRRt96HfGZ5w1MjqYaQkhZaLyxDooDW";
+
+const batch = makeBatch(498192, [
+  {
+    line: 7,
+    op: 0,
+    timeMs: 1,
+    side: "buy",
+    mint: MINT,
+    trader: WALLET,
+    tokenAmount: 100,
+    quoteAmount: 2,
+  },
+  {
+    line: 7,
+    op: 1,
+    timeMs: 2,
+    side: "sell",
+    mint: MINT,
+    trader: null,
+    tokenAmount: 50,
+    quoteAmount: 1.5,
+  },
+]);
+
+test("trade ids are hour:line:op and sort in provider order", () => {
+  assert.equal(tradeId(batch, 0), "498192:7:0");
+  assert.equal(tradeId(batch, 1), "498192:7:1");
+  assert.deepEqual(parseTradeId("498192:7:1"), {
+    hour: 498192,
+    line: 7,
+    op: 1,
+  });
+  assert.throws(() => parseTradeId("36d9c729ccfb02f5"), RangeError);
+  const ids = ["2:0:0", "1:10:0", "1:9:3", "1:9:2"];
+  assert.deepEqual(ids.sort(compareTradeIds), [
+    "1:9:2",
+    "1:9:3",
+    "1:10:0",
+    "2:0:0",
+  ]);
+});
+
+test("address helpers read the batch dictionary", () => {
+  assert.equal(mintOf(batch, 0), MINT);
+  assert.equal(traderOf(batch, 0), WALLET);
+  assert.equal(traderOf(batch, 1), null);
+  assert.equal(poolOf(batch, 0), null);
+  assert.equal(addressAt(batch, -1), null);
+  assert.equal(addressIndex(batch, WALLET), batch.trader[0]);
+  assert.equal(addressIndex(batch, "nope"), -1);
+  assert.equal(sideOf(batch, 1), "sell");
+  assert.equal(protocolOf(batch, 0), "pumpfun");
+});
+
+test("tradeAt materializes one row, NaN becomes null", () => {
+  const t = tradeAt(batch, 0);
+  assert.equal(t.id, "498192:7:0");
+  assert.equal(t.quoteMint, SOL);
+  assert.equal(t.tokenRaw, 100_000_000n);
+  assert.equal(t.receivedMs, null);
+  assert.equal(t.priceSol, 0.02);
+  assert.equal(t.signature, null);
+  assert.throws(() => tradeAt(batch, 2), RangeError);
+});
+
+test("operationTradeId gives live events the same id as columns", () => {
+  const op = {
+    order: { ord: "498192:7:0", slot: 1 },
+  } as unknown as MarketOperation;
+  assert.equal(operationTradeId(op), tradeId(batch, 0));
+  assert.equal(
+    operationTradeId({ order: null } as unknown as MarketOperation),
+    null,
+  );
+});
+
+test("guards and job helpers", () => {
+  const err = Object.assign(new Error("busy"), {
+    code: "storage_busy",
+    retryAfterMs: 50,
+  });
+  assert.ok(isSdkError(err));
+  assert.ok(isSdkError(err, "storage_busy"));
+  assert.ok(!isSdkError(err, "partial_coverage"));
+  assert.ok(!isSdkError(new Error("plain")));
+  assert.ok(!isSdkError({ code: "storage_busy" }));
+  assert.ok(
+    isFinal({
+      id: "a",
+      status: "failed",
+      error: { kind: "limit", code: "cpu", message: "" },
+    }),
+  );
+  assert.ok(!isFinal({ id: "a", status: "running" }));
+  assert.ok(isDelivery({ kind: "events", subscription: "s", events: [] }));
+  assert.ok(!isDelivery({ kind: "completion" }));
+  assert.ok(
+    isCompletion({ kind: "completion", executionId: "x", status: "succeeded" }),
+  );
+});
+
+test("defineProgram marks the program for the sandbox, invisibly", () => {
+  const program = defineProgram({ functions: { a: () => 1 } });
+  assert.equal(
+    (program as unknown as Record<string, unknown>)[SDK_MARKER],
+    "0.2",
+  );
+  assert.deepEqual(Object.keys(program), ["functions"]);
+});
+
+test("limits mirror funrun-proto", () => {
+  assert.equal(execLimits.cpuMs, 10_000);
+  assert.equal(execLimits.heapBytes, 256 * 1024 * 1024);
+  assert.equal(accountLimits.parallelExecutions, 8);
+  assert.equal(accountLimits.stateBytesPerProgram, 32 * 1024 * 1024);
+  assert.equal(accountLimits.stateValueBytes, 1024 * 1024);
+  assert.equal(MAX_BUNDLE_BYTES, 1024 * 1024);
+});
+
+// ------------------------------------------------------------------ types --
+
+const check = async (source: string) => {
+  const dir = project({ "entry.ts": source });
+  return Effect.runPromiseExit(typecheck(join(dir, "entry.ts")));
+};
+const accepts = async (source: string) => {
+  const exit = await check(source);
+  assert.ok(
+    Exit.isSuccess(exit),
+    Exit.isFailure(exit) ? String(exit.cause) : "",
+  );
+};
+const rejects = async (source: string, pattern: RegExp) => {
+  const exit = await check(source);
+  assert.ok(Exit.isFailure(exit), "expected a type error");
+  assert.match(String(exit.cause), pattern);
+};
+
+test("types: a full 0.2 program type-checks", async () => {
+  await accepts(`
+    import { defineProgram, tradeId, type HourBatch, type JobResult } from "@johannc-dev/zyrk";
+    export default defineProgram({
+      stateVersion: 1,
+      migration: "migrate",
+      subscriptions: {
+        v: { function: "on", trigger: { kind: "volume", thresholdRaw: "1000" }, recovery: "replay" },
+        p: { function: "on", trigger: { kind: "priceVariation", mode: "rise", factor: 2, durationMs: 30000 }, recovery: "latest" },
+      },
+      functions: {
+        async migrate(_ctx, args) { return args; },
+        async on(ctx, args) {
+          const seen: string[] = [];
+          for await (const b of ctx.data.walletTrades("w", { sinceMs: 0, untilMs: 1, side: "buy", withSignatures: true })) {
+            const batch: HourBatch = b;
+            for (let i = 0; i < batch.length; i++) seen.push(tradeId(batch, i));
+            const raw: bigint = batch.tokenRaw[0] ?? 0n;
+            void raw; void batch.signatures?.[0];
+          }
+          for await (const page of ctx.data.volumeSearch({ since: 0, until: 3600, min: "10" })) void page;
+          const totals = await ctx.data.tokenTotals("m", { quote: "q" });
+          const id = await ctx.jobs.start({ function: "on", args: { seen }, onComplete: "on" });
+          const results: JobResult[] = await ctx.jobs.wait([id], { timeoutMs: 1000 });
+          const one = await ctx.jobs.result(id);
+          if (one.status === "succeeded") void one.result;
+          if (one.status === "failed") void one.error.code;
+          await ctx.state.set("k", { n: results.length, maybe: undefined });
+          await ctx.subscriptions.set("t", { function: "on", trigger: { kind: "trade", wallet: "w" }, recovery: "latest" });
+          await ctx.emit({ totals });
+          console.log(new TextEncoder().encode("x"), structuredClone({ a: 1 }));
+          crypto.getRandomValues(new Uint8Array(4));
+          return ctx.jobs.continue({ cursor: ctx.execution.workflow });
+        },
+      },
+    });
+  `);
+});
+
+test("types: the 0.1 data API no longer exists", async () => {
+  await rejects(
+    `import { defineProgram } from "@johannc-dev/zyrk";
+     export default defineProgram({ functions: { async f(ctx) {
+       return ctx.data.query({ kind: "tokenTotals", mint: "m", params: {} });
+     } } });`,
+    /Property 'query' does not exist/,
+  );
+});
+
+test("types: no fetch, no timers, no Node globals", async () => {
+  await rejects(
+    `export const a = fetch("https://example.com");`,
+    /Cannot find name 'fetch'/,
+  );
+  await rejects(
+    `export const a = setTimeout(() => {}, 1);`,
+    /Cannot find name 'setTimeout'/,
+  );
+  await rejects(`export const a = process.env;`, /Cannot find name 'process'/);
+});
+
+test("types: columns are read-only and triggers are checked", async () => {
+  await rejects(
+    `import type { HourBatch } from "@johannc-dev/zyrk";
+     export function f(b: HourBatch) { b.addresses.push("x"); }`,
+    /Property 'push' does not exist/,
+  );
+  await rejects(
+    `import { defineProgram } from "@johannc-dev/zyrk";
+     export default defineProgram({ functions: { f: () => null },
+       subscriptions: { s: { function: "f", trigger: { kind: "volume" }, recovery: "latest" } } });`,
+    /thresholdRaw/,
+  );
+});
+
+test("types: results must be JSON", async () => {
+  await rejects(
+    `import { defineProgram } from "@johannc-dev/zyrk";
+     export default defineProgram({ functions: { f: () => new Map() } });`,
+    /not assignable/,
+  );
+});

@@ -184,7 +184,7 @@ Déclencheurs :
 | `ctx.emit(value)` | publie un événement `emitted` sur le canal WebSocket `functions` |
 | `ctx.log(value)` | journal de l'exécution |
 
-Bundle ≤ 1 Mo. Exemple complet : [`functions-runtime/examples/wallet-analysis.ts`](../functions-runtime/examples/wallet-analysis.ts).
+Bundle ≤ 1 Mo. Exemples complets : [`funrun/sdk/examples/`](../funrun/sdk/examples/).
 
 ### CLI
 

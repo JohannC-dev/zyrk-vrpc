@@ -1,0 +1,1195 @@
+//! SQLite persistence (WAL). The orchestrator is the only writer. Every method
+//! is synchronous and runs inside [`Db::tx`]: a transaction never spans an
+//! `.await`, so nothing can slip between its checks and its writes.
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+use crate::error::{Error, Kind, Result, fault};
+use crate::model::{
+    Job, JobStatus, Manifest, Program, StoredSubscription, json_bytes, now_ms, random_id,
+};
+
+/// 1: initial. 2: `jobs.wseq` (stable order of a workflow) and `jobs.spawn`
+/// (hash of what started a child).
+const SCHEMA_VERSION: i64 = 2;
+const DAY_MS: i64 = 86_400_000;
+/// Events stay replayable this long, and at most this many per account.
+const STREAM_RETENTION_MS: i64 = 15 * 60_000;
+const STREAM_TAIL: i64 = 1000;
+
+/// SQL condition on a queued job `j`: it is a subscription batch that must
+/// wait its turn. Batches of one (account, program, subscription) run one at
+/// a time, in the order their workflows were created (`wseq`, the rowid of a
+/// workflow's first job, copied into each of its jobs on insert, so pruning
+/// old rows never changes it): a retry or a continuation stays in its
+/// batch's place, and the next batch waits for the whole chain.
+const SUBSCRIPTION_WAITS: &str = "j.subscription IS NOT NULL AND EXISTS (
+    SELECT 1 FROM jobs k WHERE k.account=j.account AND k.program=j.program
+      AND k.subscription=j.subscription AND k.status IN ('queued','running')
+      AND k.workflow<>j.workflow
+      AND (k.status='running' OR k.wseq < j.wseq))";
+
+/// Cumulative usage of one workflow (a root execution, its children and continuations).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WorkflowUsage {
+    pub attempts: u64,
+    pub cpu: f64,
+    pub reads: u64,
+    pub outputs: u64,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+/// The process-wide store behind a mutex: one connection, one writer.
+pub struct Db {
+    store: Mutex<Store>,
+}
+
+impl Db {
+    pub fn open(path: &Path) -> Result<Db> {
+        Ok(Db {
+            store: Mutex::new(Store::open(path)?),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Runs `run` as one `BEGIN IMMEDIATE` transaction; any error rolls it back.
+    pub fn tx<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        let store = self.lock();
+        store.transaction(run)
+    }
+
+    /// Runs `run` in a deferred (`BEGIN`) transaction: one consistent
+    /// snapshot that takes no write lock. For read-only callers only (polls
+    /// such as `ctx.jobs.wait`); a write inside fails nothing but would
+    /// take the lock late.
+    pub fn read<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        let store = self.lock();
+        store.begin_with("BEGIN DEFERRED", run)
+    }
+
+    /// Raw SQL for tests (triggers that simulate storage failures).
+    pub fn exec_batch(&self, sql: &str) -> Result<()> {
+        self.lock().conn.execute_batch(sql)?;
+        Ok(())
+    }
+}
+
+/// `YYYY-MM-DD` (UTC) of a millisecond timestamp.
+pub fn utc_day(ms: i64) -> String {
+    let days = ms.div_euclid(DAY_MS);
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Store> {
+        let conn = Connection::open(path)?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(Error::Internal(
+                "funrun database schema is newer than this orchestrator".into(),
+            ));
+        }
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;
+            CREATE TABLE IF NOT EXISTS programs(account TEXT NOT NULL, name TEXT NOT NULL, version TEXT NOT NULL,
+              state_version INTEGER NOT NULL, paused INTEGER NOT NULL, state_rev INTEGER NOT NULL DEFAULT 0,
+              PRIMARY KEY(account,name));
+            CREATE TABLE IF NOT EXISTS versions(account TEXT NOT NULL, program TEXT NOT NULL, version TEXT NOT NULL,
+              code TEXT NOT NULL, manifest TEXT NOT NULL, PRIMARY KEY(account,program,version));
+            CREATE TABLE IF NOT EXISTS state(account TEXT NOT NULL, program TEXT NOT NULL, key TEXT NOT NULL,
+              value TEXT NOT NULL, bytes INTEGER NOT NULL, PRIMARY KEY(account,program,key));
+            CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, account TEXT NOT NULL, program TEXT NOT NULL,
+              version TEXT NOT NULL, workflow TEXT NOT NULL, status TEXT NOT NULL, created INTEGER NOT NULL,
+              available_at INTEGER, expires_at INTEGER, subscription TEXT, parent TEXT, body TEXT NOT NULL,
+              wseq INTEGER, spawn TEXT);
+            CREATE INDEX IF NOT EXISTS jobs_queue ON jobs(status, available_at);
+            CREATE INDEX IF NOT EXISTS jobs_owner ON jobs(account, program, created);
+            CREATE INDEX IF NOT EXISTS jobs_workflow ON jobs(workflow);
+            CREATE INDEX IF NOT EXISTS jobs_parent ON jobs(parent);
+            CREATE INDEX IF NOT EXISTS jobs_subscription ON jobs(account, program, subscription, status);
+            CREATE TABLE IF NOT EXISTS workflows(id TEXT PRIMARY KEY, account TEXT NOT NULL,
+              attempts INTEGER NOT NULL DEFAULT 0, cpu REAL NOT NULL DEFAULT 0, reads INTEGER NOT NULL DEFAULT 0,
+              outputs INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS subscriptions(account TEXT NOT NULL, program TEXT NOT NULL, name TEXT NOT NULL,
+              body TEXT NOT NULL, PRIMARY KEY(account,program,name));
+            CREATE TABLE IF NOT EXISTS idempotency(account TEXT NOT NULL, program TEXT NOT NULL, token TEXT NOT NULL,
+              job TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(account,program,token));
+            CREATE TABLE IF NOT EXISTS measurements(account TEXT NOT NULL, day TEXT NOT NULL,
+              attempts INTEGER NOT NULL DEFAULT 0, cpu REAL NOT NULL DEFAULT 0, wall REAL NOT NULL DEFAULT 0,
+              reads INTEGER NOT NULL DEFAULT 0, outputs INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,day));
+            CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
+              execution TEXT NOT NULL, created INTEGER NOT NULL, body TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS events_account ON events(account, seq);
+            CREATE INDEX IF NOT EXISTS events_execution ON events(execution);
+            CREATE INDEX IF NOT EXISTS events_created ON events(created);
+            CREATE TABLE IF NOT EXISTS event_heads(account TEXT PRIMARY KEY, head INTEGER NOT NULL,
+              pruned INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);",
+        )?;
+        if version == 1 {
+            // A workflow's order was MIN(rowid) of its jobs: keep it, stored.
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                ALTER TABLE jobs ADD COLUMN wseq INTEGER;
+                ALTER TABLE jobs ADD COLUMN spawn TEXT;
+                UPDATE jobs SET wseq=(SELECT MIN(rowid) FROM jobs w WHERE w.workflow=jobs.workflow);
+                PRAGMA user_version=2;
+                COMMIT;",
+            )?;
+        }
+        conn.execute_batch("PRAGMA user_version=2;")?;
+        Ok(Store { conn })
+    }
+
+    fn transaction<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        self.begin_with("BEGIN IMMEDIATE", run)
+    }
+
+    fn begin_with<T>(&self, begin: &str, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        if !self.conn.is_autocommit() {
+            return run(self);
+        }
+        self.conn.execute_batch(begin)?;
+        match run(self) {
+            Ok(value) => match self.conn.execute_batch("COMMIT") {
+                Ok(()) => Ok(value),
+                Err(error) => {
+                    let _ = self.conn.execute_batch("ROLLBACK");
+                    Err(error.into())
+                }
+            },
+            Err(error) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(error)
+            }
+        }
+    }
+
+    // ---- programs and versions ------------------------------------------
+
+    fn program_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Program> {
+        Ok(Program {
+            account: row.get(0)?,
+            name: row.get(1)?,
+            version: row.get(2)?,
+            state_version: row.get::<_, i64>(3)? as u64,
+            paused: row.get::<_, i64>(4)? != 0,
+            state_rev: row.get(5)?,
+        })
+    }
+
+    pub fn program(&self, account: &str, name: &str) -> Result<Option<Program>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT account,name,version,state_version,paused,state_rev FROM programs WHERE account=? AND name=?",
+                params![account, name],
+                Self::program_row,
+            )
+            .optional()?)
+    }
+
+    pub fn programs(&self, account: Option<&str>) -> Result<Vec<Program>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT account,name,version,state_version,paused,state_rev FROM programs
+             WHERE (?1 IS NULL OR account=?1) ORDER BY account,name",
+        )?;
+        let rows = stmt.query_map(params![account], Self::program_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Inserts or updates the program row; `state_rev` is left alone.
+    pub fn put_program(&self, program: &Program) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO programs(account,name,version,state_version,paused) VALUES(?,?,?,?,?)
+             ON CONFLICT(account,name) DO UPDATE SET version=excluded.version,
+               state_version=excluded.state_version, paused=excluded.paused",
+            params![
+                program.account,
+                program.name,
+                program.version,
+                program.state_version as i64,
+                program.paused as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Patches only `paused`; false when the program does not exist.
+    pub fn set_paused(&self, account: &str, name: &str, paused: bool) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE programs SET paused=? WHERE account=? AND name=?",
+            params![paused as i64, account, name],
+        )? == 1)
+    }
+
+    pub fn put_version(
+        &self,
+        account: &str,
+        program: &str,
+        version: &str,
+        code: &str,
+        manifest: &Manifest,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO versions VALUES(?,?,?,?,?)",
+            params![
+                account,
+                program,
+                version,
+                code,
+                serde_json::to_string(manifest)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn manifest(&self, account: &str, program: &str, version: &str) -> Result<Manifest> {
+        let text: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT manifest FROM versions WHERE account=? AND program=? AND version=?",
+                params![account, program, version],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let text = text.ok_or_else(|| fault(Kind::Program, "program_not_found"))?;
+        Ok(serde_json::from_str(&text)?)
+    }
+
+    pub fn code(&self, account: &str, program: &str, version: &str) -> Result<String> {
+        let code: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT code FROM versions WHERE account=? AND program=? AND version=?",
+                params![account, program, version],
+                |r| r.get(0),
+            )
+            .optional()?;
+        code.ok_or_else(|| fault(Kind::Program, "program_not_found").into())
+    }
+
+    pub fn code_bytes(&self, account: &str) -> Result<u64> {
+        let size: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(length(CAST(code AS BLOB))),0) FROM versions WHERE account=?",
+            params![account],
+            |r| r.get(0),
+        )?;
+        Ok(size as u64)
+    }
+
+    /// Keeps the three newest versions, the active one and any a job still references.
+    /// Every stored version (bundle hash) of an account.
+    pub fn version_hashes(&self, account: &str) -> Result<std::collections::HashSet<String>> {
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT version FROM versions WHERE account=?")?;
+        let rows = st.query_map(params![account], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+
+    pub fn prune_versions(&self, account: &str, program: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM versions WHERE account=?1 AND program=?2
+             AND rowid NOT IN (SELECT rowid FROM versions WHERE account=?1 AND program=?2 ORDER BY rowid DESC LIMIT 3)
+             AND version NOT IN (SELECT version FROM programs WHERE account=?1 AND name=?2)
+             AND version NOT IN (SELECT version FROM jobs WHERE account=?1 AND program=?2)",
+            params![account, program],
+        )?;
+        Ok(())
+    }
+
+    // ---- state ----------------------------------------------------------
+
+    pub fn state_get(&self, account: &str, program: &str, key: &str) -> Result<Option<Value>> {
+        let text: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM state WHERE account=? AND program=? AND key=?",
+                params![account, program, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match text {
+            Some(text) => Some(serde_json::from_str(&text)?),
+            None => None,
+        })
+    }
+
+    /// Bytes of one stored value (0 when absent).
+    pub fn state_value_bytes(&self, account: &str, program: &str, key: &str) -> Result<u64> {
+        let size: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT bytes FROM state WHERE account=? AND program=? AND key=?",
+                params![account, program, key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(size.unwrap_or(0) as u64)
+    }
+
+    /// Total size of a program's state: keys plus JSON values.
+    pub fn state_bytes(&self, account: &str, program: &str) -> Result<u64> {
+        let size: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(bytes + length(CAST(key AS BLOB))),0) FROM state WHERE account=? AND program=?",
+            params![account, program],
+            |r| r.get(0),
+        )?;
+        Ok(size as u64)
+    }
+
+    pub fn state_all(
+        &self,
+        account: &str,
+        program: &str,
+    ) -> Result<serde_json::Map<String, Value>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key,value FROM state WHERE account=? AND program=? ORDER BY key")?;
+        let rows = stmt.query_map(params![account, program], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = serde_json::Map::new();
+        for row in rows {
+            let (key, text) = row?;
+            out.insert(key, serde_json::from_str(&text)?);
+        }
+        Ok(out)
+    }
+
+    /// Applies writes (`Some`) and deletes (`None`) and bumps the state revision.
+    pub fn state_apply(
+        &self,
+        account: &str,
+        program: &str,
+        delta: &BTreeMap<String, Option<Value>>,
+    ) -> Result<()> {
+        if delta.is_empty() {
+            return Ok(());
+        }
+        for (key, value) in delta {
+            match value {
+                Some(value) => {
+                    let text = serde_json::to_string(value)?;
+                    self.conn.execute(
+                        "INSERT INTO state VALUES(?,?,?,?,?) ON CONFLICT(account,program,key)
+                         DO UPDATE SET value=excluded.value, bytes=excluded.bytes",
+                        params![account, program, key, text, text.len() as i64],
+                    )?;
+                }
+                None => {
+                    self.conn.execute(
+                        "DELETE FROM state WHERE account=? AND program=? AND key=?",
+                        params![account, program, key],
+                    )?;
+                }
+            }
+        }
+        self.bump_state(account, program)
+    }
+
+    /// Replaces the whole state (migrations).
+    pub fn state_replace(
+        &self,
+        account: &str,
+        program: &str,
+        state: &serde_json::Map<String, Value>,
+    ) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM state WHERE account=? AND program=?",
+            params![account, program],
+        )?;
+        let delta = state
+            .iter()
+            .map(|(k, v)| (k.clone(), Some(v.clone())))
+            .collect();
+        self.state_apply(account, program, &delta)?;
+        self.bump_state(account, program)
+    }
+
+    fn bump_state(&self, account: &str, program: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE programs SET state_rev=state_rev+1 WHERE account=? AND name=?",
+            params![account, program],
+        )?;
+        Ok(())
+    }
+
+    /// Drops the state of a program that no longer exists (never called on live ones).
+    pub fn state_clear(&self, account: &str, program: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM state WHERE account=? AND program=?",
+            params![account, program],
+        )?;
+        Ok(())
+    }
+
+    // ---- jobs -----------------------------------------------------------
+
+    fn jobs_where(&self, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Job>> {
+        let mut stmt = self.conn.prepare(&format!("SELECT body FROM jobs {sql}"))?;
+        let rows = stmt.query_map(args, |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn job(&self, account: &str, id: &str) -> Result<Option<Job>> {
+        Ok(self
+            .jobs_where("WHERE account=? AND id=?", params![account, id])?
+            .pop())
+    }
+
+    /// What started a child (`spawn`, see `attempt::spawn_hash`): `None`
+    /// when there is no such job, `Some(None)` for a job stored without one.
+    pub fn job_spawn(&self, account: &str, id: &str) -> Result<Option<Option<String>>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT spawn FROM jobs WHERE account=? AND id=?",
+                params![account, id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn set_job_spawn(&self, account: &str, id: &str, spawn: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE jobs SET spawn=? WHERE account=? AND id=?",
+            params![spawn, account, id],
+        )?;
+        Ok(())
+    }
+
+    pub fn jobs(
+        &self,
+        account: Option<&str>,
+        program: Option<&str>,
+        count: u32,
+    ) -> Result<Vec<Job>> {
+        self.jobs_where(
+            "WHERE (?1 IS NULL OR account=?1) AND (?2 IS NULL OR program=?2) ORDER BY created DESC, rowid DESC LIMIT ?3",
+            params![account, program, count],
+        )
+    }
+
+    pub fn active_jobs(&self) -> Result<Vec<Job>> {
+        self.jobs_where(
+            "WHERE status IN ('queued','running') ORDER BY created, rowid",
+            [],
+        )
+    }
+
+    pub fn active_count(&self, account: &str) -> Result<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE account=? AND status IN ('queued','running')",
+            params![account],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
+    }
+
+    pub fn program_active_jobs(&self, account: &str, program: &str) -> Result<Vec<Job>> {
+        self.jobs_where(
+            "WHERE account=? AND program=? AND status IN ('queued','running') ORDER BY created, rowid",
+            params![account, program],
+        )
+    }
+
+    /// Unfinished jobs started by `parent`, oldest first.
+    pub fn active_children(&self, account: &str, parent: &str) -> Result<Vec<Job>> {
+        self.jobs_where(
+            "WHERE account=? AND parent=? AND status IN ('queued','running') ORDER BY created, rowid",
+            params![account, parent],
+        )
+    }
+
+    /// Queued jobs whose start time has come, oldest first, without the
+    /// subscription batches that must wait for an earlier one.
+    pub fn due_jobs(&self, now: i64) -> Result<Vec<Job>> {
+        self.jobs_where(
+            &format!(
+                "j WHERE j.status='queued' AND j.available_at<=? AND NOT ({SUBSCRIPTION_WAITS})
+                 ORDER BY j.created, j.rowid"
+            ),
+            params![now],
+        )
+    }
+
+    /// Earliest `availableAt` of a queued job (to sleep until it).
+    pub fn next_due(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row(
+            "SELECT MIN(available_at) FROM jobs WHERE status='queued'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn has_active_subscription_job(
+        &self,
+        account: &str,
+        program: &str,
+        name: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM jobs WHERE account=? AND program=? AND status IN ('queued','running') AND subscription=? LIMIT 1",
+                params![account, program, name],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    pub fn claim_job(&self, account: &str, id: &str, now: i64) -> Result<Option<Job>> {
+        let Some(job) = self.job(account, id)? else {
+            return Ok(None);
+        };
+        if job.status != JobStatus::Queued || job.available_at.unwrap_or(0) > now {
+            return Ok(None);
+        }
+        let waits = self
+            .conn
+            .query_row(
+                &format!("SELECT 1 FROM jobs j WHERE j.id=? AND {SUBSCRIPTION_WAITS}"),
+                params![id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if waits {
+            return Ok(None);
+        }
+        let mut running = job;
+        running.status = JobStatus::Running;
+        running.started_at = Some(now);
+        running.attempt += 1;
+        self.put_job(&running)?;
+        Ok(Some(running))
+    }
+
+    /// Cancels a queued or running job, following continuations to the live
+    /// one, and its unfinished children (recursively). `None` when it already
+    /// ended.
+    pub fn cancel_job(&self, account: &str, id: &str, now: i64) -> Result<Option<Job>> {
+        let mut job = self.job(account, id)?;
+        while let Some(j) = &job {
+            if j.status != JobStatus::Continued {
+                break;
+            }
+            let next = j.next_execution_id.clone().unwrap_or_default();
+            job = self.job(account, &next)?;
+        }
+        let Some(job) = job else {
+            return Err(fault(Kind::Program, "execution_not_found").into());
+        };
+        if !job.status.is_active() {
+            return Ok(None);
+        }
+        let mut cancelled = job;
+        cancelled.status = JobStatus::Cancelled;
+        cancelled.args = Value::Null;
+        cancelled.logs = Vec::new();
+        cancelled.ended_at = Some(now);
+        self.put_job(&cancelled)?;
+        self.cancel_children(account, &cancelled.id, now)?;
+        Ok(Some(cancelled))
+    }
+
+    /// Cancels the unfinished children of a job that ended for good, and
+    /// theirs. Depth is bounded by `AccountLimits::max_depth`.
+    pub fn cancel_children(&self, account: &str, parent: &str, now: i64) -> Result<()> {
+        for child in self.active_children(account, parent)? {
+            self.cancel_job(account, &child.id, now)?;
+        }
+        Ok(())
+    }
+
+    /// Writes a job; a status or attempt change emits a stream event, and an
+    /// acknowledged, expired or cancelled job redacts its replayable payloads.
+    pub fn put_job(&self, job: &Job) -> Result<()> {
+        let mut job = job.clone();
+        job.normalize();
+        let previous: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT status, json_extract(body,'$.attempt') FROM jobs WHERE id=?",
+                params![job.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        // A new job takes its workflow's `wseq`, or starts a workflow with
+        // the rowid it is about to get (above every stored one).
+        self.conn.execute(
+            "INSERT INTO jobs(id,account,program,version,workflow,status,created,available_at,
+               expires_at,subscription,parent,body,wseq)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,
+               COALESCE((SELECT wseq FROM jobs WHERE workflow=?5 LIMIT 1),
+                        (SELECT COALESCE(MAX(rowid),0)+1 FROM jobs)))
+             ON CONFLICT(id) DO UPDATE SET
+               status=excluded.status, available_at=excluded.available_at,
+               expires_at=excluded.expires_at, body=excluded.body",
+            params![
+                job.id,
+                job.account,
+                job.program,
+                job.version,
+                job.workflow,
+                job.status.as_str(),
+                job.created_at,
+                job.available_at,
+                job.expires_at,
+                job.subscription,
+                job.parent,
+                serde_json::to_string(&job)?
+            ],
+        )?;
+        let changed = match &previous {
+            Some((status, attempt)) => {
+                status != job.status.as_str() || *attempt != i64::from(job.attempt)
+            }
+            None => true,
+        };
+        if changed {
+            if matches!(
+                job.status,
+                JobStatus::Acknowledged | JobStatus::Expired | JobStatus::Cancelled
+            ) {
+                self.conn.execute(
+                    "UPDATE events SET body=json_set(body,'$.data',json('{\"redacted\":true}')) WHERE account=? AND execution=?",
+                    params![job.account, job.id],
+                )?;
+            }
+            let data = match job.status {
+                JobStatus::Succeeded => json!({"result": job.result, "logs": job.logs}),
+                JobStatus::Failed => json!({"error": job.error}),
+                _ => Value::Null,
+            };
+            self.emit(&job, job.status.as_str(), data)?;
+        }
+        Ok(())
+    }
+
+    /// Updates the usage of a job only while it is running; false otherwise.
+    pub fn update_running_usage(
+        &self,
+        account: &str,
+        id: &str,
+        usage: &crate::model::Usage,
+    ) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE jobs SET body=json_set(body,'$.usage',json(?)) WHERE account=? AND id=? AND status='running'",
+            params![serde_json::to_string(usage)?, account, id],
+        )? == 1)
+    }
+
+    /// Appends an event to the account's private stream.
+    pub fn emit(&self, job: &Job, kind: &str, data: Value) -> Result<()> {
+        let created = now_ms();
+        let event = json!({
+            "kind": kind,
+            "executionId": job.id,
+            "program": job.program,
+            "function": job.function,
+            "version": job.version,
+            "workflow": job.workflow,
+            "attempt": job.attempt,
+            "createdAt": created,
+            "data": data,
+        });
+        self.conn.execute(
+            "INSERT INTO events(account,execution,created,body) VALUES(?,?,?,?)",
+            params![job.account, job.id, created, event.to_string()],
+        )?;
+        let seq = self.conn.last_insert_rowid();
+        self.conn.execute(
+            "INSERT INTO event_heads(account,head) VALUES(?,?) ON CONFLICT(account) DO UPDATE SET head=excluded.head",
+            params![job.account, seq],
+        )?;
+        Ok(())
+    }
+
+    /// One page of the private stream after `after` (default: the head).
+    pub fn stream(&self, account: &str, after: Option<i64>, count: u32) -> Result<Value> {
+        let (head, pruned): (i64, i64) = self
+            .conn
+            .query_row(
+                "SELECT head,pruned FROM event_heads WHERE account=?",
+                params![account],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0));
+        let cursor = after.unwrap_or(head);
+        let tail: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT seq FROM events WHERE account=? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+                params![account, STREAM_TAIL],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let floor = pruned.max(tail.unwrap_or(0));
+        let gap = cursor < floor || cursor > head;
+        let resume_after = if cursor > head {
+            head
+        } else {
+            cursor.max(floor)
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT seq,body FROM events WHERE account=? AND seq>? ORDER BY seq LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![account, resume_after, count], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut items = Vec::new();
+        for row in rows {
+            let (seq, body) = row?;
+            let mut event: Value = serde_json::from_str(&body)?;
+            if let Some(object) = event.as_object_mut() {
+                object.insert("seq".into(), seq.into());
+            }
+            items.push(event);
+        }
+        Ok(json!({"headSeq": head, "resumeAfter": resume_after, "gap": gap, "items": items}))
+    }
+
+    // ---- workflows ------------------------------------------------------
+
+    pub fn workflow_usage(&self, id: &str) -> Result<WorkflowUsage> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT attempts,cpu,reads,outputs FROM workflows WHERE id=?",
+                params![id],
+                |r| {
+                    Ok(WorkflowUsage {
+                        attempts: r.get::<_, i64>(0)? as u64,
+                        cpu: r.get(1)?,
+                        reads: r.get::<_, i64>(2)? as u64,
+                        outputs: r.get::<_, i64>(3)? as u64,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Adds to a workflow's usage (negative `cpu`/`reads` refund a reservation).
+    pub fn charge_workflow(
+        &self,
+        job: &Job,
+        attempts: u64,
+        cpu: f64,
+        reads: i64,
+        outputs: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO workflows(id,account,attempts,cpu,reads,outputs) VALUES(?,?,?,?,?,?)
+             ON CONFLICT(id) DO UPDATE SET attempts=attempts+excluded.attempts, cpu=cpu+excluded.cpu,
+               reads=reads+excluded.reads, outputs=outputs+excluded.outputs",
+            params![job.workflow, job.account, attempts as i64, cpu, reads, outputs as i64],
+        )?;
+        Ok(())
+    }
+
+    // ---- subscriptions --------------------------------------------------
+
+    pub fn subscriptions(&self, account: &str, program: &str) -> Result<Vec<StoredSubscription>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT body FROM subscriptions WHERE account=? AND program=? ORDER BY name",
+        )?;
+        let rows = stmt.query_map(params![account, program], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Stores a subscription under a fresh revision.
+    pub fn put_subscription(
+        &self,
+        account: &str,
+        program: &str,
+        sub: &StoredSubscription,
+    ) -> Result<()> {
+        let mut sub = sub.clone();
+        sub.revision = random_id();
+        self.conn.execute(
+            "INSERT INTO subscriptions VALUES(?,?,?,?) ON CONFLICT(account,program,name) DO UPDATE SET body=excluded.body",
+            params![account, program, sub.name, serde_json::to_string(&sub)?],
+        )?;
+        Ok(())
+    }
+
+    /// Moves a subscription's cursor, only if nobody rewrote it since it was read.
+    pub fn advance_subscription(
+        &self,
+        account: &str,
+        program: &str,
+        sub: &StoredSubscription,
+        cursor: i64,
+        next_at: i64,
+        instance: Option<&str>,
+    ) -> Result<bool> {
+        let Some(current) = self
+            .subscriptions(account, program)?
+            .into_iter()
+            .find(|s| s.name == sub.name)
+        else {
+            return Ok(false);
+        };
+        if current.revision != sub.revision {
+            return Ok(false);
+        }
+        let mut next = current;
+        next.cursor = cursor;
+        next.next_at = next_at;
+        next.instance = instance.map(str::to_string);
+        self.put_subscription(account, program, &next)?;
+        Ok(true)
+    }
+
+    pub fn remove_subscription(&self, account: &str, program: &str, name: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM subscriptions WHERE account=? AND program=? AND name=?",
+            params![account, program, name],
+        )?;
+        Ok(())
+    }
+
+    // ---- idempotency ----------------------------------------------------
+
+    pub fn request(&self, account: &str, program: &str, token: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT job FROM idempotency WHERE account=? AND program=? AND token=?",
+                params![account, program, token],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn remember(
+        &self,
+        account: &str,
+        program: &str,
+        token: &str,
+        id: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO idempotency VALUES(?,?,?,?,?)",
+            params![account, program, token, id, now],
+        )?;
+        Ok(())
+    }
+
+    // ---- measurements ---------------------------------------------------
+
+    /// Adds one attempt's usage to the account's daily counters.
+    pub fn measure(
+        &self,
+        account: &str,
+        cpu_ms: f64,
+        wall_ms: f64,
+        read_bytes: u64,
+        output_bytes: u64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO measurements VALUES(?,?,1,?,?,?,?) ON CONFLICT(account,day) DO UPDATE SET
+               attempts=attempts+1, cpu=cpu+excluded.cpu, wall=wall+excluded.wall,
+               reads=reads+excluded.reads, outputs=outputs+excluded.outputs",
+            params![
+                account,
+                utc_day(now_ms()),
+                cpu_ms,
+                wall_ms,
+                read_bytes as i64,
+                output_bytes as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn measurements(&self, account: &str) -> Result<Value> {
+        let mut stmt = self.conn.prepare(
+            "SELECT day,attempts,cpu,wall,reads,outputs FROM measurements WHERE account=? ORDER BY day DESC LIMIT 31",
+        )?;
+        let rows = stmt.query_map(params![account], |r| {
+            Ok(json!({
+                "day": r.get::<_, String>(0)?,
+                "attempts": r.get::<_, i64>(1)?,
+                "cpuMs": r.get::<_, f64>(2)?,
+                "wallMs": r.get::<_, f64>(3)?,
+                "readBytes": r.get::<_, i64>(4)?,
+                "outputBytes": r.get::<_, i64>(5)?,
+            }))
+        })?;
+        Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+    }
+
+    // ---- price leases ---------------------------------------------------
+
+    pub fn price_leases(&self) -> Result<Vec<(String, Value)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id,body FROM price_leases ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, body) = row?;
+            out.push((id, serde_json::from_str(&body)?));
+        }
+        Ok(out)
+    }
+
+    /// Replaces the persisted lease table.
+    pub fn save_price_leases(&self, leases: &[(String, Value)]) -> Result<()> {
+        self.conn.execute("DELETE FROM price_leases", [])?;
+        for (id, body) in leases {
+            self.conn.execute(
+                "INSERT INTO price_leases VALUES(?,?)",
+                params![id, body.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
+    // ---- retention ------------------------------------------------------
+
+    /// Expires results past their TTL and prunes old metadata and events.
+    pub fn expire(&self, now: i64) -> Result<()> {
+        let expired = self.jobs_where(
+            "WHERE status IN ('succeeded','failed') AND expires_at<=?",
+            params![now],
+        )?;
+        for mut job in expired {
+            job.status = JobStatus::Expired;
+            job.args = Value::Null;
+            job.logs = Vec::new();
+            job.ended_at = Some(now);
+            self.put_job(&job)?;
+        }
+        self.conn.execute(
+            "DELETE FROM jobs WHERE status IN ('expired','acknowledged','cancelled') AND created<?",
+            params![now - DAY_MS],
+        )?;
+        self.conn.execute(
+            "DELETE FROM idempotency WHERE created<?",
+            params![now - DAY_MS],
+        )?;
+        self.conn.execute(
+            "UPDATE jobs SET body=json_set(body,'$.logs',json('[]')) WHERE status='continued' AND expires_at<=?",
+            params![now],
+        )?;
+        self.conn.execute(
+            "DELETE FROM jobs WHERE status='continued' AND created<? AND workflow NOT IN
+               (SELECT workflow FROM jobs WHERE status IN ('queued','running'))",
+            params![now - DAY_MS],
+        )?;
+        self.conn.execute(
+            "DELETE FROM workflows WHERE id NOT IN (SELECT workflow FROM jobs)",
+            [],
+        )?;
+        self.conn.execute(
+            "UPDATE event_heads SET pruned=MAX(pruned,COALESCE((SELECT MAX(seq) FROM events
+               WHERE events.account=event_heads.account AND created<?),0))",
+            params![now - STREAM_RETENTION_MS],
+        )?;
+        self.conn.execute(
+            "DELETE FROM events WHERE created<?",
+            params![now - STREAM_RETENTION_MS],
+        )?;
+        Ok(())
+    }
+
+    /// Payload bytes of a JSON value, as charged against limits.
+    pub fn bytes(value: &Value) -> u64 {
+        json_bytes(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::NewJob;
+
+    fn db() -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("f.sqlite")).unwrap();
+        (dir, db)
+    }
+
+    fn job(id: &str) -> Job {
+        Job::queued(
+            NewJob {
+                id: Some(id.into()),
+                account: "alice".into(),
+                program: "p".into(),
+                version: "v".into(),
+                function: "main".into(),
+                ..Default::default()
+            },
+            now_ms(),
+        )
+    }
+
+    #[test]
+    fn utc_days() {
+        assert_eq!(utc_day(0), "1970-01-01");
+        assert_eq!(utc_day(1_762_560_000_000), "2025-11-08");
+    }
+
+    #[test]
+    fn status_changes_emit_and_ack_redacts() {
+        let (_dir, db) = db();
+        db.tx(|s| {
+            let mut j = job("one");
+            s.put_job(&j)?;
+            j.status = JobStatus::Succeeded;
+            j.result = Some(json!({"secret": 1}));
+            j.ended_at = Some(1);
+            j.expires_at = Some(2);
+            s.put_job(&j)?;
+            let stream = s.stream("alice", Some(0), 50)?;
+            assert_eq!(stream["items"].as_array().unwrap().len(), 2);
+            assert!(stream.to_string().contains("secret"));
+            j.status = JobStatus::Acknowledged;
+            s.put_job(&j)?;
+            assert!(
+                !s.stream("alice", Some(0), 50)?
+                    .to_string()
+                    .contains("secret")
+            );
+            assert_eq!(s.stream("bob", Some(0), 50)?["items"], json!([]));
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn transactions_roll_back_on_error() {
+        let (_dir, db) = db();
+        let result: Result<()> = db.tx(|s| {
+            s.put_job(&job("x"))?;
+            Err(fault(Kind::Limit, "nope").into())
+        });
+        assert!(result.is_err());
+        assert!(db.tx(|s| s.job("alice", "x")).unwrap().is_none());
+    }
+
+    fn batch(id: &str, workflow: &str) -> Job {
+        let mut j = job(id);
+        j.workflow = workflow.into();
+        j.subscription = Some("s".into());
+        j
+    }
+
+    fn due_ids(db: &Db) -> Vec<String> {
+        db.read(|s| s.due_jobs(now_ms() + 1))
+            .unwrap()
+            .into_iter()
+            .map(|j| j.id)
+            .collect()
+    }
+
+    #[test]
+    fn pruning_old_rows_keeps_the_order_of_subscription_batches() {
+        let (_dir, db) = db();
+        db.tx(|s| {
+            // Workflow w1 starts first; its first row is an old cancelled job.
+            let mut old = batch("w1-old", "w1");
+            old.status = JobStatus::Cancelled;
+            old.created_at = now_ms() - 2 * DAY_MS;
+            s.put_job(&old)?;
+            s.put_job(&batch("w2", "w2"))?;
+            s.put_job(&batch("w1-next", "w1"))
+        })
+        .unwrap();
+        assert_eq!(due_ids(&db), ["w1-next"]);
+        db.tx(|s| s.expire(now_ms())).unwrap();
+        assert!(db.tx(|s| s.job("alice", "w1-old")).unwrap().is_none());
+        assert_eq!(due_ids(&db), ["w1-next"], "w1 keeps its turn");
+    }
+
+    #[test]
+    fn a_version_1_store_gets_workflow_order_from_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.sqlite");
+        {
+            let db = Db::open(&path).unwrap();
+            db.tx(|s| {
+                s.put_job(&batch("a1", "wa"))?;
+                s.put_job(&batch("b1", "wb"))?;
+                s.put_job(&batch("a2", "wa"))
+            })
+            .unwrap();
+            db.exec_batch(
+                "ALTER TABLE jobs DROP COLUMN wseq; ALTER TABLE jobs DROP COLUMN spawn;
+                 PRAGMA user_version=1;",
+            )
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .lock()
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(due_ids(&db), ["a1", "a2"]);
+        assert_eq!(db.read(|s| s.job_spawn("alice", "a1")).unwrap(), Some(None));
+    }
+
+    #[test]
+    fn state_delta_and_sizes() {
+        let (_dir, db) = db();
+        db.tx(|s| {
+            s.put_program(&Program {
+                account: "a".into(),
+                name: "p".into(),
+                version: "v".into(),
+                state_version: 0,
+                paused: false,
+                state_rev: 0,
+            })?;
+            let mut delta = BTreeMap::new();
+            delta.insert("k".to_string(), Some(json!("abc")));
+            delta.insert("gone".to_string(), None);
+            s.state_apply("a", "p", &delta)?;
+            assert_eq!(s.state_get("a", "p", "k")?, Some(json!("abc")));
+            assert_eq!(s.state_bytes("a", "p")?, 6);
+            assert_eq!(s.program("a", "p")?.unwrap().state_rev, 1);
+            Ok(())
+        })
+        .unwrap();
+    }
+}

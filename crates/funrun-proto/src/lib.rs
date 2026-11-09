@@ -1,0 +1,11 @@
+//! Shared contract of the funrun v2 runtime (see `docs/FUNRUN_V2.md`).
+//!
+//! - [`columns`]: what a history read returns, one sealed or live hour at a time.
+//! - [`ipc`]: messages between the orchestrator (`funrun`) and an account sandbox.
+//! - [`limits`]: the limits every component enforces.
+//!
+//! Changing a type here changes the contract of every thread: do it in the
+//! integration branch, not in a feature branch.
+pub mod columns;
+pub mod ipc;
+pub mod limits;

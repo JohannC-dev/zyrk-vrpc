@@ -25,7 +25,8 @@ jobs:
       rust: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.rust }}
       gateway: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.gateway }}
       dashboard: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.dashboard }}
-      functions: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.functions }}
+      funrun: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.funrun }}
+      sdk: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.sdk }}
       images: ${{ steps.matrix.outputs.images }}
     steps:
       - uses: actions/checkout@v4
@@ -35,10 +36,14 @@ jobs:
         with:
           # Le contrat interne (docs/CONTRACT.md, src/serve/http.rs) concerne Rust ET Phoenix.
           filters: |
-            rust: ['Cargo.*', 'src/**', 'crates/**', 'tests/**', 'examples/**', 'Dockerfile', '.dockerignore', 'docs/CONTRACT.md', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
+            rust: ['Cargo.*', 'src/**', 'crates/pump-decode/**', 'crates/*/Cargo.toml', 'tests/**', 'examples/**', 'Dockerfile', '.dockerignore', 'docs/CONTRACT.md', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
             gateway: ['gateway/**', 'docs/CONTRACT.md', 'src/serve/http.rs', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
             dashboard: ['dashboard/**', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
-            functions: ['functions-runtime/**', 'deploy/functions.compose.yml', '.github/workflows/ci.yml']
+            # history-columns depends on the root package (src/**): keep src/** here even if
+            # a token-api-only change then redeploys funrun. token-api only needs pump-decode
+            # (the other crates/*/Cargo.toml are listed for the workspace lockfile).
+            funrun: ['crates/funrun/**', 'crates/funrun-proto/**', 'crates/funrun-sandbox/**', 'crates/history-columns/**', 'deploy/funrun.compose.yml', 'Cargo.*', 'src/**', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
+            sdk: ['funrun/sdk/**', 'funrun/bench/**', '.github/workflows/ci.yml']
       - run: python3 scripts/test-deployment.py
       - run: python3 scripts/test-coolify-deploy.py
       - id: matrix
@@ -46,13 +51,13 @@ jobs:
           RUST_CHANGED: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.rust }}
           GATEWAY_CHANGED: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.gateway }}
           DASHBOARD_CHANGED: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.dashboard }}
-          FUNCTIONS_CHANGED: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.functions }}
+          FUNRUN_CHANGED: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.funrun }}
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os
           images = []
           # Le dashboard tourne sur Hetzner ARM64 ; les autres sur Contabo amd64.
-          for name, context, dockerfile, platforms in [('rust', '.', 'Dockerfile', 'linux/amd64'), ('gateway', 'gateway', 'gateway/Dockerfile', 'linux/amd64'), ('dashboard', 'dashboard', 'dashboard/Dockerfile', 'linux/amd64,linux/arm64'), ('functions', 'functions-runtime', 'functions-runtime/Dockerfile', 'linux/amd64')]:
+          for name, context, dockerfile, platforms in [('rust', '.', 'Dockerfile', 'linux/amd64'), ('gateway', 'gateway', 'gateway/Dockerfile', 'linux/amd64'), ('dashboard', 'dashboard', 'dashboard/Dockerfile', 'linux/amd64,linux/arm64'), ('funrun', '.', 'crates/funrun/Dockerfile', 'linux/amd64')]:
               if os.environ[name.upper() + '_CHANGED'] == 'true':
                   images.append({'name': name, 'context': context, 'file': dockerfile, 'platforms': platforms})
           print('images=' + json.dumps(images, separators=(',', ':')))
@@ -107,24 +112,89 @@ jobs:
       - run: bun run build
         env: { NEXT_PUBLIC_CONVEX_URL: 'https://placeholder.convex.cloud' }
 
-  functions:
+  # funrun v2 crates. rusty_v8 links a prebuilt static library: the build script
+  # picks the *release* archive for every Cargo profile (the debug one is only
+  # used with V8_FORCE_DEBUG=true), so `cargo test` (debug) needs the same
+  # archive as the image. It is downloaded once, checked against its pinned
+  # sha256 (here and again by the v8 build script) and kept in actions/cache.
+  # Bump RUSTY_V8_VERSION and RUSTY_V8_SHA256 with `v8 = "=..."` in
+  # crates/funrun-sandbox/Cargo.toml and crates/funrun/Dockerfile.
+  funrun:
     needs: changes
-    if: needs.changes.outputs.functions == 'true'
+    if: needs.changes.outputs.funrun == 'true'
     runs-on: [self-hosted, linux, x64]
-    defaults: { run: { working-directory: functions-runtime } }
+    env:
+      RUSTY_V8_VERSION: 152.2.0
+      RUSTY_V8_FILE: librusty_v8_release_x86_64-unknown-linux-gnu.a.gz
+      RUSTY_V8_SHA256: b6683e9afcb77fbd8cb2c3acf45d34d52029ab216b332522c95179c12f0fed3c
+      CRATES: -p funrun-proto -p history-columns -p funrun-sandbox -p funrun
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.91.0
+        with: { components: 'clippy, rustfmt' }
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/rusty_v8/v${{ env.RUSTY_V8_VERSION }}
+          key: rusty-v8-v${{ env.RUSTY_V8_VERSION }}-${{ env.RUSTY_V8_FILE }}-${{ env.RUSTY_V8_SHA256 }}
+      - name: Fetch the pinned prebuilt V8
+        run: |
+          set -euo pipefail
+          dir="$HOME/.cache/rusty_v8/v$RUSTY_V8_VERSION"
+          archive="$dir/$RUSTY_V8_FILE"
+          if ! printf '%s  %s\n' "$RUSTY_V8_SHA256" "$archive" | sha256sum --check --status 2>/dev/null; then
+            mkdir -p "$dir"
+            curl --fail --location --retry 3 --silent --show-error -o "$archive.part" \
+              "https://github.com/denoland/rusty_v8/releases/download/v$RUSTY_V8_VERSION/$RUSTY_V8_FILE"
+            printf '%s  %s\n' "$RUSTY_V8_SHA256" "$archive.part" | sha256sum --check
+            mv "$archive.part" "$archive"
+          fi
+          echo "RUSTY_V8_ARCHIVE=$archive" >> "$GITHUB_ENV"
+          echo "RUSTY_V8_ARCHIVE_SHA256=$RUSTY_V8_SHA256" >> "$GITHUB_ENV"
+      - run: cargo fmt --check $CRATES
+      - run: cargo clippy --locked --no-deps $CRATES --all-targets -- -D warnings
+      # End to end (crates/funrun/tests/e2e.rs): the real sandbox binary, the
+      # synthetic THP2 store builder and bundles built with the SDK 0.2 build.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: funrun/sdk/package-lock.json
+      - run: npm ci --ignore-scripts && npm run build
+        working-directory: funrun/sdk
+      - run: cargo build --locked -p funrun-sandbox --bins && cargo build --locked --bin history2 --example thp2_service_storage
+      # FUNRUN_REQUIRE_ISOLATION stays unset: the OS isolation tests print SKIP where
+      # the runner lacks user namespaces or Landlock (it is required on the production host).
+      # FUNRUN_E2E=1: the end-to-end tests fail instead of skipping without their prerequisites.
+      - run: cargo test --locked $CRATES
+        env:
+          FUNRUN_E2E: '1'
+
+  sdk:
+    needs: changes
+    if: needs.changes.outputs.sdk == 'true'
+    runs-on: [self-hosted, linux, x64]
+    defaults: { run: { working-directory: funrun/sdk } }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: '24', cache: npm, cache-dependency-path: functions-runtime/package-lock.json }
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: |
+            funrun/sdk/package-lock.json
+            funrun/bench/package-lock.json
       - run: npm ci --ignore-scripts
       - run: npm run format:check
       - run: npm test
-      - run: npm run test:package
+      - name: Check bench formatting
+        working-directory: funrun/bench
+        run: npm ci --ignore-scripts --omit=optional && npm run format:check
 
   # Images immuables taguées par SHA, uniquement sur main, uniquement services impactés,
   # uniquement après succès des tests.
   images:
-    needs: [changes, rust, gateway, dashboard, functions]
+    needs: [changes, rust, gateway, dashboard, funrun, sdk]
     if: always() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && needs.changes.result == 'success' && needs.changes.outputs.images != '[]' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: [self-hosted, linux, x64]
     permissions:
@@ -160,8 +230,8 @@ jobs:
 
   # Déploiement désactivé par défaut (vars.DEPLOY_ENABLED). Seuls les services dont
   # l'image vient d'être construite sont redéployés, dans l'ordre Rust -> gateway ->
-  # dashboard (le contrat interne reste compatible courant/précédent). Chaque étape
-  # attend la fin du déploiement Coolify et arrête la suite en cas d'échec.
+  # dashboard -> funrun (le contrat interne reste compatible courant/précédent). Chaque
+  # étape attend la fin du déploiement Coolify et arrête la suite en cas d'échec.
   deploy:
     needs: [changes, images]
     # Unchanged services skip their tests; do not inherit the implicit success() gate.
@@ -175,8 +245,8 @@ jobs:
       SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
-      - name: Configure read-only Rust deployment verification
-        if: needs.changes.outputs.rust == 'true'
+      - name: Configure read-only Compose deployment verification
+        if: needs.changes.outputs.rust == 'true' || (needs.changes.outputs.funrun == 'true' && vars.COOLIFY_FUNRUN_UUID != '')
         env:
           VERIFY_KEY: ${{ secrets.COOLIFY_SERVICE_VERIFY_KEY }}
           VERIFY_HOSTS: ${{ vars.COOLIFY_SERVICE_SSH_KNOWN_HOSTS }}
@@ -195,9 +265,15 @@ jobs:
         run: scripts/coolify-deploy.sh application "${{ vars.COOLIFY_GATEWAY_UUID }}" "$SHA"
       - if: needs.changes.outputs.dashboard == 'true'
         run: scripts/coolify-deploy.sh application "${{ vars.COOLIFY_DASHBOARD_UUID }}" "$SHA"
-      # Coolify « Docker Image » application on the backend network; the gateway reaches it at http://functions:8790.
-      - if: needs.changes.outputs.functions == 'true'
-        run: scripts/coolify-deploy.sh application "${{ vars.COOLIFY_FUNCTIONS_UUID }}" "$SHA"
+      # Coolify « Docker Compose » resource (deploy/funrun.compose.yml) on the backend
+      # network; the gateway reaches it at http://funrun:8790. Manual until cutover:
+      # skipped while vars.COOLIFY_FUNRUN_UUID is unset.
+      - if: needs.changes.outputs.funrun == 'true' && vars.COOLIFY_FUNRUN_UUID != ''
+        env:
+          COOLIFY_SERVICE_SSH_TARGET: ${{ vars.COOLIFY_SERVICE_SSH_TARGET }}
+          COOLIFY_SERVICE_SSH_KEY_FILE: ${{ runner.temp }}/coolify-verify-key
+          COOLIFY_SERVICE_SSH_KNOWN_HOSTS_FILE: ${{ runner.temp }}/coolify-verify-hosts
+        run: scripts/coolify-deploy.sh service "${{ vars.COOLIFY_FUNRUN_UUID }}" "$SHA" FUNRUN_SHA
       - name: Remove deployment verification key
         if: always()
         run: rm -f "$RUNNER_TEMP/coolify-verify-key" "$RUNNER_TEMP/coolify-verify-hosts"

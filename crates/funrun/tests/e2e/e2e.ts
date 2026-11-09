@@ -1,0 +1,90 @@
+/**
+ * Program of the end-to-end tests (`crates/funrun/tests/e2e.rs`), built with
+ * the real SDK 0.2 build and run in the real sandbox.
+ */
+import { defineProgram, tradeId, type Json } from "@johannc-dev/zyrk";
+
+type Args = Record<string, any>;
+
+export default defineProgram({
+  functions: {
+    /** Reads a token in columns, hour by hour. */
+    async count(ctx, args) {
+      const { mint, sinceMs, untilMs, allowPartial } = args as Args;
+      let hours = 0,
+        trades = 0,
+        tokenRaw = 0n,
+        complete = true;
+      let first: string | null = null,
+        last: string | null = null;
+      const sources: string[] = [];
+      for await (const b of ctx.data.tokenTrades(mint, { sinceMs, untilMs, allowPartial })) {
+        hours++;
+        trades += b.length;
+        complete &&= b.complete;
+        sources.push(b.source);
+        for (let i = 0; i < b.length; i++) tokenRaw += b.tokenRaw[i]!;
+        if (b.length > 0) {
+          first ??= tradeId(b, 0);
+          last = tradeId(b, b.length - 1);
+        }
+      }
+      return { hours, trades, tokenRaw: tokenRaw.toString(), complete, first, last, sources };
+    },
+
+    /** A chain of continuations: n, n+1, … until `until`. */
+    async cont(ctx, args) {
+      const { n, until } = args as Args;
+      if (n < until) return ctx.jobs.continue({ n: n + 1, until });
+      return { n, workflow: ctx.execution.workflow };
+    },
+
+    /**
+     * Starts `k` children and waits for them; the first attempt then spins
+     * so that the test can kill the sandbox and the parent is retried.
+     */
+    async parent(ctx, args) {
+      const { k } = args as Args;
+      const ids: string[] = [];
+      for (let i = 0; i < k; i++) ids.push(await ctx.jobs.start({ function: "child", args: { i } }));
+      const results = await ctx.jobs.wait(ids);
+      if (ctx.execution.attempt === 1) {
+        await ctx.state.set("parentWaiting", true);
+        for (;;) {}
+      }
+      return { ids, attempt: ctx.execution.attempt, statuses: results.map((r) => r.status) };
+    },
+    async child(ctx, args) {
+      const { i } = args as Args;
+      const key = `runs${i}`;
+      const runs = ((await ctx.state.get(key)) as number | null) ?? 0;
+      await ctx.state.set(key, runs + 1);
+      return i * 10;
+    },
+    async parentWaiting(ctx) {
+      return ctx.state.get("parentWaiting");
+    },
+
+    /** Limits. */
+    async spin() {
+      for (;;) {}
+    },
+    async hog() {
+      const keep: number[][] = [];
+      for (;;) keep.push(new Array(1_000_000).fill(1));
+    },
+    async big() {
+      return "x".repeat(200_000);
+    },
+    /** Busy for `ms`, to be cancelled. */
+    async busy(ctx, args) {
+      const until = Date.now() + ((args as Args).ms as number);
+      let n = 0;
+      while (Date.now() < until) n++;
+      return n;
+    },
+    async echo(_ctx, args) {
+      return args as Json;
+    },
+  },
+});
