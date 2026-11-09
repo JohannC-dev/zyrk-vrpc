@@ -158,7 +158,7 @@ function Trend({ s, now }: { s: Snapshot; now: number }) {
       <h2>Dernières 24 heures</h2>
       <p className="muted">Par tranche de 5 min : exécutions terminées (bleu), échecs (rouge), refus pour file pleine (orange). Une colonne vide grisée = funrun ne tournait pas.
         {last && <> Tranche en cours : {last.attempts} exécutions, {last.failed} échecs, file max {last.maxReady}, {last.maxRunning} en cours au plus.</>}</p>
-      <div className="chart" role="img" aria-label="Exécutions par tranche de 5 minutes">
+      <div className="chart" style={{ gap: 0 }} role="img" aria-label="Exécutions par tranche de 5 minutes">
         {slots.map((b, i) => (
           <div key={i} title={b ? `${fmtTime(b.t)} : ${b.attempts} exécutions, ${b.failed} échecs (dont ${b.serviceFailed} du service), ${b.refused} refus, file max ${b.maxReady}` : "aucun enregistrement"}
             style={b ? undefined : { background: "var(--line)", opacity: 0.4 }}>
@@ -168,7 +168,7 @@ function Trend({ s, now }: { s: Snapshot; now: number }) {
         ))}
       </div>
       <p className="muted">File d'attente prête (maximum par tranche)</p>
-      <div className="chart" style={{ height: 50 }} role="img" aria-label="File d'attente">
+      <div className="chart" style={{ height: 50, gap: 0 }} role="img" aria-label="File d'attente">
         {slots.map((b, i) => <div key={i}>{b && <span style={{ height: pct(b.maxReady, queuePeak), background: "var(--warn)" }} />}</div>)}
       </div>
       {holes.length > 0 && <p className="bad">Trous dans l'enregistrement : {holes.map((g) => `${fmtTime(g.from)} → ${g.to > now ? "maintenant" : fmtTime(g.to)} (${fmtDuration(g.to - g.from)})`).join(" · ")}</p>}
