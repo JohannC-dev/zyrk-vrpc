@@ -1629,11 +1629,12 @@ fn writer_pass(
         let sealed = jdir.join("sealed");
         fs::create_dir_all(&sealed)?;
         let moved = sealed.join(format!("{name}.jsonl.zst"));
-        fs::rename(&path, &moved)?;
+        // mtime first: a crash between the two never leaves an old one.
         File::options()
             .write(true)
-            .open(&moved)?
+            .open(&path)?
             .set_modified(std::time::SystemTime::now())?;
+        fs::rename(&path, &moved)?;
         // Yield to archive catch-up between completed live hours.
         break;
     }
@@ -2502,11 +2503,13 @@ mod storage_v2_tests {
         // A crash after the commit left the old file: removed at startup,
         // since the file the index names is there.
         fs::write(h0.join("blocks.t2"), b"old")?;
-        assert_eq!(
-            maintenance::sweep_hours(d, &db)?.files,
-            2,
-            "old file and stale tmp"
-        );
+        // A fresh one may be a rewrite in flight: kept.
+        assert_eq!(maintenance::sweep_hours(d, &db)?.files, 1, "stale tmp only");
+        File::options()
+            .write(true)
+            .open(h0.join("blocks.t2"))?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))?;
+        assert_eq!(maintenance::sweep_hours(d, &db)?.files, 1, "old file");
         assert!(!h0.join("blocks.t2").exists() && !stale.exists());
 
         // Power loss before the new name reached the disk: the index names
@@ -2946,8 +2949,11 @@ mod storage_v2_tests {
             db.execute("UPDATE hours SET receipt='repaired' WHERE hour=?1", [base])?;
             Ok(())
         };
-        let r =
-            maintenance::upgrade_hour_with(&store, &db, base, 3, wallet_file::LEVEL, &repaired)?;
+        let hooks = maintenance::Hooks {
+            before_commit: Some(&repaired),
+            ..Default::default()
+        };
+        let r = maintenance::upgrade_hour_with(&store, &db, base, 3, wallet_file::LEVEL, &hooks)?;
         assert!(r.is_none());
         assert_eq!(
             (files(&hdir)?, fs::read(hdir.join(wallet_file::NAME))?),
@@ -2955,6 +2961,250 @@ mod storage_v2_tests {
         );
         assert!(maintenance::needs_cut(&db, base, 3)?);
         assert_eq!(blocks_file(&db, base)?, "blocks.t2");
+        Ok(())
+    }
+
+    /// Every hour batch funrun reads (`history_columns`, sealed hours) for
+    /// the given wallets and every mint of the store, sides any/buy, with
+    /// addresses in place of dictionary indices.
+    fn funrun_reads(d: &Path, wallets: &[String], since: i64) -> Result<Vec<Value>> {
+        use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
+        let s = Store::open(d)?;
+        let mints: Vec<String> =
+            s.db.prepare("SELECT DISTINCT mint FROM token_days")?
+                .query_map([], |r| r.get::<_, u32>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|m| s.address(m))
+                .collect::<Result<_>>()?;
+        drop(s);
+        let reader = history_columns::ColumnsReader::open(d, history_columns::Live::Off)?;
+        let scopes = wallets
+            .iter()
+            .map(|w| Scope::Wallet(w.clone()))
+            .chain(mints.into_iter().map(Scope::Token));
+        let mut out = Vec::new();
+        for scope in scopes {
+            for side in [SideFilter::Any, SideFilter::Buy] {
+                let mut r = ReadRequest {
+                    scope: scope.clone(),
+                    since_ms: since,
+                    until_ms: since + 3 * 24 * HOUR_MS,
+                    side,
+                    with_signatures: true,
+                    allow_partial: true,
+                    after_hour: None,
+                };
+                while let Some(b) = reader.read_hour(&r).map_err(|e| anyhow::anyhow!("{e:?}"))? {
+                    r.after_hour = Some(b.hour);
+                    let mut v = serde_json::to_value(&b)?;
+                    let name = |i: i64| -> Value {
+                        if i < 0 {
+                            Value::Null
+                        } else {
+                            b.addresses[i as usize].clone().into()
+                        }
+                    };
+                    let o = v.as_object_mut().unwrap();
+                    o.remove("addresses");
+                    o.insert(
+                        "mint".into(),
+                        b.mint.iter().map(|&i| name(i as i64)).collect(),
+                    );
+                    o.insert(
+                        "quote_mint".into(),
+                        b.quote_mint.iter().map(|&i| name(i as i64)).collect(),
+                    );
+                    o.insert(
+                        "pool".into(),
+                        b.pool.iter().map(|&i| name(i as i64)).collect(),
+                    );
+                    o.insert(
+                        "trader".into(),
+                        b.trader.iter().map(|&i| name(i as i64)).collect(),
+                    );
+                    out.push(v);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn funrun_reads_a_re_cut_hour_exactly_as_before() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        for (h, n) in [(base, 60), (base + 1, 41)] {
+            add(d, &db, &dict, &mut persisted, h, &big_mint_rows(h, n))?;
+        }
+        let wallets = [wallet(1), wallet(2), wallet(3), wallet(9)];
+        let since = base * HOUR_MS;
+        let before = funrun_reads(d, &wallets, since)?;
+        assert!(before.len() > 10);
+        let a = args(&["history2", "upgrade-hours", "x", "--max-block-rows", "3"]);
+        maintenance::build_wallet_files(d, &a)?;
+        assert!(!maintenance::needs_cut(&db, base, 3)?);
+        // Wallet copies, wallet postings, token blocks: all through the cut layout.
+        assert_eq!(funrun_reads(d, &wallets, since)?, before);
+        // And without wallet files (the block scan of the hour).
+        for f in wallet_files(d)?.keys() {
+            fs::remove_file(f)?;
+        }
+        assert_eq!(funrun_reads(d, &wallets, since)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn the_startup_sweep_never_removes_the_files_of_an_upgrade_in_flight() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        for (h, n) in [(base, 50), (base + 1, 40)] {
+            add(d, &db, &dict, &mut persisted, h, &big_mint_rows(h, n))?;
+        }
+        let rows_before = all_rows(d)?;
+        let store = Store::open(d)?;
+        let swept = std::cell::Cell::new(None);
+        let sweep = || -> Result<()> {
+            swept.set(Some(maintenance::sweep_hours(d, &db)?));
+            Ok(())
+        };
+        let hooks = maintenance::Hooks {
+            before_commit: Some(&sweep),
+            ..Default::default()
+        };
+        // As upgrade-hours runs it: its lock held. The sweep touches nothing.
+        let lock = maintenance::try_upgrade_lock(d)?.unwrap();
+        maintenance::upgrade_hour_with(&store, &db, base, 3, wallet_file::LEVEL, &hooks)?.unwrap();
+        assert!(swept.take().unwrap().deferred);
+        drop(lock);
+        // Without the lock (a rewrite of another kind): its fresh file is
+        // not stale, so kept too.
+        maintenance::upgrade_hour_with(&store, &db, base + 1, 3, wallet_file::LEVEL, &hooks)?
+            .unwrap();
+        let s = swept.take().unwrap();
+        assert!(!s.deferred && s.files == 0 && s.incidents == 0, "{s:?}");
+        for h in [base, base + 1] {
+            let f = blocks_file(&db, h)?;
+            assert!(
+                d.join("hours")
+                    .join(hour_name(h * HOUR_MS))
+                    .join(&f)
+                    .exists(),
+                "{f}"
+            );
+        }
+        assert_eq!(all_rows(d)?, rows_before);
+        exact(d)?;
+        token_index_exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_crash_after_an_upgrade_commit_leaves_a_readable_hour_finished_by_a_rerun() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base,
+            &big_mint_rows(base, 50),
+        )?;
+        let since = base * HOUR_MS;
+        let (rows_before, pages) = (all_rows(d)?, pages_without_cursors(d, since)?);
+        let store = Store::open(d)?;
+        let crash = || -> Result<()> { bail!("crash before wallets.t2 is installed") };
+        let hooks = maintenance::Hooks {
+            after_commit: Some(&crash),
+            ..Default::default()
+        };
+        assert!(
+            maintenance::upgrade_hour_with(&store, &db, base, 3, wallet_file::LEVEL, &hooks)
+                .is_err()
+        );
+        // Cut in the index; the wallet file in place has the old revision:
+        // not read (the hour is scanned), same answers.
+        assert!(!maintenance::needs_cut(&db, base, 3)?);
+        let files = store.hour_files(base)?.unwrap();
+        assert!(wallet_file::current(&files, d)?.is_none());
+        assert_eq!(all_rows(d)?, rows_before);
+        assert_eq!(pages_without_cursors(d, since)?, pages);
+        token_index_exact(d)?;
+        // A rerun installs the file.
+        maintenance::build_wallet_files(
+            d,
+            &args(&["history2", "upgrade-hours", "x", "--max-block-rows", "3"]),
+        )?;
+        exact(d)?;
+        assert_eq!(pages_without_cursors(d, since)?, pages);
+        Ok(())
+    }
+
+    #[test]
+    fn an_upgrade_racing_the_collector_recompression_commits_one_of_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        // Cold: older than two days.
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base,
+            &big_mint_rows(base, 50),
+        )?;
+        let since = base * HOUR_MS;
+        let (rows_before, pages) = (all_rows(d)?, pages_without_cursors(d, since)?);
+        let store = Store::open(d)?;
+        let failures = std::cell::RefCell::new(maintenance::Failures::default());
+        let recompress = || -> Result<()> {
+            assert!(maintenance::recompress_step(
+                d,
+                &db,
+                &mut failures.borrow_mut()
+            )?);
+            Ok(())
+        };
+        let hooks = maintenance::Hooks {
+            before_commit: Some(&recompress),
+            ..Default::default()
+        };
+        // The recompression commits first: the upgrade sees the hour changed
+        // and leaves nothing behind.
+        let r =
+            maintenance::upgrade_hour_with(&store, &db, base, 3, maintenance::COLD_LEVEL, &hooks)?;
+        assert!(r.is_none());
+        let f = blocks_file(&db, base)?;
+        assert!(f.starts_with(maintenance::COLD_PREFIX), "{f}");
+        let hdir = d.join("hours").join(hour_name(base * HOUR_MS));
+        let blocks: Vec<String> = fs::read_dir(&hdir)?
+            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|n| n.starts_with("blocks"))
+            .collect();
+        assert_eq!(blocks, [f], "only the recompressed file");
+        exact(d)?;
+        assert_eq!(all_rows(d)?, rows_before);
+        // The next run cuts it.
+        maintenance::build_wallet_files(
+            d,
+            &args(&["history2", "upgrade-hours", "x", "--max-block-rows", "3"]),
+        )?;
+        assert!(!maintenance::needs_cut(&db, base, 3)?);
+        exact(d)?;
+        token_index_exact(d)?;
+        assert_eq!(all_rows(d)?, rows_before);
+        assert_eq!(pages_without_cursors(d, since)?, pages);
         Ok(())
     }
 
@@ -2972,6 +3222,9 @@ mod storage_v2_tests {
 
     /// Token rows as readers see them equal a recomputation from the blocks:
     /// per (mint, hour) row counts, and per (mint, day) curves.
+    /// (mint, day, hod, blocks, curves)
+    type TokenRow = (u32, i64, i64, Vec<u8>, Vec<u8>);
+
     fn token_index_exact(d: &Path) -> Result<()> {
         let mut s = Store::open(d)?;
         let mut hours: Vec<i64> = s.hours.keys().copied().collect();
@@ -2997,19 +3250,36 @@ mod storage_v2_tests {
         }
         let mut got_rows: BTreeMap<(u32, i64), u64> = BTreeMap::new();
         let mut got_curves: BTreeMap<(u32, i64), Curves> = BTreeMap::new();
-        let rows: Vec<(u32, i64, i64, Vec<u8>, Vec<u8>)> = s
+        let rows: Vec<TokenRow> = s
             .db
             .prepare("SELECT mint,day,hod,blocks,curves FROM token_days ORDER BY mint,day,hod")?
             .query_map([], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
             })?
             .collect::<Result<_, _>>()?;
+        // Rows of a mint seen through its entries, exactly once each.
+        let mut seen: std::collections::HashSet<(i64, u32, u64)> = Default::default();
         for (mint, day, hod, blocks, curves) in rows {
             if !s.published(day, hod) {
                 continue;
             }
+            let address = s.address(mint)?;
             for e in parse_entries(&blocks, 4)? {
-                *got_rows.entry((mint, day * 24 + e[0] as i64)).or_default() += e[3];
+                let hour = day * 24 + e[0] as i64;
+                *got_rows.entry((mint, hour)).or_default() += e[3];
+                // The offsets: every row of the slice is in the block and
+                // is the mint's.
+                let block = s.block(hour, e[1] as u32)?.1.to_vec();
+                let slice = block
+                    .get(e[2] as usize..(e[2] + e[3]) as usize)
+                    .with_context(|| format!("entry {e:?} out of block"))?;
+                assert!(slice.iter().all(|r| mint_key(r) == address), "entry {e:?}");
+                for k in e[2]..e[2] + e[3] {
+                    assert!(
+                        seen.insert((hour, e[1] as u32, k)),
+                        "row listed twice {e:?}"
+                    );
+                }
             }
             got_curves
                 .entry((mint, day))

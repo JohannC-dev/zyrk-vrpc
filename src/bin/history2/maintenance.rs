@@ -54,14 +54,8 @@ pub fn lower_priority() {
 /// files.
 pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
     let started = Instant::now();
-    fs::create_dir_all(dir.join("live"))?;
-    let lock = fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join("live/build-wallet-files.lock"))?;
-    lock.try_lock()
-        .map_err(|_| anyhow::anyhow!("another upgrade-hours is running"))?;
+    let lock = try_upgrade_lock(dir)?
+        .context("another upgrade-hours is running, or the collector is sweeping at its start")?;
     let workers: usize = a.num("--workers", 2)?;
     ensure!((1..=16).contains(&workers), "--workers must be in 1..=16");
     let max: usize = a.num("--max-hours", usize::MAX)?;
@@ -76,6 +70,13 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
         })
     };
     let store = Store::open(dir)?;
+    // A run killed before a commit left its new blocks file under its final
+    // name: removed once stale (a recompression of the collector renames its
+    // file just before committing, so a fresh one may be in flight).
+    let stale = remove_stale_blocks_files(&store)?;
+    if stale > 0 {
+        eprintln!("{}", json!({"stale_blocks_files_removed": stale}));
+    }
     let mut hours: Vec<i64> = store.hours.keys().copied().collect();
     hours.sort_unstable_by(|x, y| y.cmp(x));
     let mut todo = Vec::new();
@@ -120,12 +121,18 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
                         } else {
                             wallet_file::LEVEL
                         };
-                        if force && !needs_cut(&store.db, h, max_rows)? {
-                            // Rebuild the wallet file even if current.
-                            let p = dir.join("hours").join(hour_name(h * HOUR_MS)).join(wallet_file::NAME);
-                            let _ = fs::remove_file(p);
-                        }
-                        let done = upgrade_hour(&store, &db, h, max_rows, level);
+                        // --force on a cut hour: its wallet file rebuilt next to
+                        // the current one, then renamed over it (never deleted first).
+                        let done = if force && !needs_cut(&store.db, h, max_rows)? {
+                            wallet_file::build_from_blocks(&store, h, level).map(|w| {
+                                w.map(|w| Upgraded {
+                                    wallet_file: Some(w),
+                                    ..Default::default()
+                                })
+                            })
+                        } else {
+                            upgrade_hour(&store, &db, h, max_rows, level)
+                        };
                         let mut t = totals.lock().unwrap();
                         match done {
                             Err(e) => {
@@ -409,13 +416,17 @@ pub fn recompress_hour(
     };
     let hdir = dir.join("hours").join(&files.name);
     let wallets = hdir.join(wallet_file::NAME);
+    // Recompressed next to it; installed only after the commit.
+    let wallets_new = hdir.join("wallets.recompress.t2");
     let name = new_blocks_name(level >= COLD_LEVEL);
     let work = std::thread::scope(|s| {
         s.spawn(|| -> Result<_> {
             lower_priority();
             let blocks = recompress_blocks(dir, &files, &name, level)?;
             let wf = match wallet_file::current(&files, dir)? {
-                Some(f) if f.level < level => Some(wallet_file::recompress(&wallets, level)?),
+                Some(f) if f.level < level => {
+                    Some(wallet_file::recompress(&wallets, &wallets_new, level)?)
+                }
                 _ => None,
             };
             Ok((blocks, wf))
@@ -428,6 +439,7 @@ pub fn recompress_hour(
         Err(e) => {
             fs::remove_file(hdir.join(format!("{name}.tmp"))).ok();
             fs::remove_file(hdir.join(&name)).ok();
+            fs::remove_file(&wallets_new).ok();
             return Err(e);
         }
     };
@@ -439,9 +451,20 @@ pub fn recompress_hour(
     };
     if !commit_blocks(db, hour, &files.row, &new)? {
         fs::remove_file(hdir.join(&name)).ok();
+        fs::remove_file(&wallets_new).ok();
         return Ok(None);
     }
     fs::remove_file(hdir.join(&files.row.blocks_file)).ok();
+    // The recompressed wallet file replaces the one it was made from only if
+    // that one is still in place (an upgrade may have installed a newer one).
+    if wf.is_some() {
+        match wallet_file::current(&files, dir)? {
+            Some(_) => token_history::thp2::rename_durable(&wallets_new, &wallets)?,
+            None => {
+                fs::remove_file(&wallets_new).ok();
+            }
+        }
+    }
     let (wallets_before, wallets_after) = wf.unwrap_or_default();
     Ok(Some(Recompressed {
         blocks_before: files.row.data_bytes,
@@ -494,18 +517,26 @@ pub fn upgrade_hour(
     max_rows: usize,
     level: i32,
 ) -> Result<Option<Upgraded>> {
-    upgrade_hour_with(store, db, hour, max_rows, level, &|| Ok(()))
+    upgrade_hour_with(store, db, hour, max_rows, level, &Hooks::default())
 }
 
-/// [`upgrade_hour`], calling `before_commit` once the files are written
-/// (tests: a repair at the worst moment).
+/// Called by [`upgrade_hour_with`] at its worst moments (tests): once the
+/// files are written, and right after the commit (an error there stands for
+/// a crash before `wallets.t2` is installed).
+#[derive(Default)]
+pub struct Hooks<'a> {
+    pub before_commit: Option<&'a dyn Fn() -> Result<()>>,
+    pub after_commit: Option<&'a dyn Fn() -> Result<()>>,
+}
+
+/// [`upgrade_hour`] with [`Hooks`].
 pub fn upgrade_hour_with(
     store: &Store,
     db: &Connection,
     hour: i64,
     max_rows: usize,
     level: i32,
-    before_commit: &dyn Fn() -> Result<()>,
+    hooks: &Hooks,
 ) -> Result<Option<Upgraded>> {
     let dir = store.directory();
     let Some(plan) = store.hour_files(hour)? else {
@@ -632,11 +663,16 @@ pub fn upgrade_hour_with(
             data_bytes: offset,
             splits: &splits,
         };
-        before_commit()?;
+        if let Some(h) = hooks.before_commit {
+            h()?;
+        }
         if !commit_blocks(db, hour, &plan.row, &new)? {
             return Ok(None);
         }
         committed = true;
+        if let Some(h) = hooks.after_commit {
+            h()?;
+        }
         token_history::thp2::rename_durable(&wtmp, &hdir.join(wallet_file::NAME))?;
         fs::remove_file(hdir.join(&plan.row.blocks_file)).ok();
         Ok(Some(Upgraded {
@@ -766,7 +802,9 @@ pub fn recompress(dir: &Path, a: &Args) -> Result<()> {
 
 /// Temporary names in an hour directory, left by an interrupted recompression,
 /// seal or `build-wallet-files`; never the name of a live file.
-const STALE_TEMPS: [&str; 8] = [
+const STALE_TEMPS: [&str; 10] = [
+    "wallets.prev.t2",
+    "wallets.recompress.t2",
     "wallets.upgrade.t2",
     "wallets.upgrade.spill.tmp",
     "wallets.t2.tmp",
@@ -797,6 +835,54 @@ pub struct Swept {
     /// the other one when it holds the hour's blocks, else left alone.
     pub relocated: u64,
     pub incidents: u64,
+    /// An `upgrade-hours` was running (its lock held): nothing was touched.
+    pub deferred: bool,
+}
+
+/// Removes, in every stored hour, the blocks files the index does not name
+/// and older than [`STALE_AFTER_MS`] (left by a rewrite killed before its
+/// commit), when the named one exists. Caller holds the `upgrade-hours` lock.
+fn remove_stale_blocks_files(store: &Store) -> Result<u64> {
+    let mut removed = 0;
+    let hours: Vec<(String, String)> = store
+        .db
+        .prepare("SELECT name,blocks_file FROM hours")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (name, file) in hours {
+        let hdir = store.directory().join("hours").join(&name);
+        if !hdir.join(&file).exists() {
+            continue; // left to the collector's sweep (relocation)
+        }
+        let Ok(rd) = fs::read_dir(&hdir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if is_blocks_file(&n)
+                && n != file
+                && age_ms(&e.path()) >= STALE_AFTER_MS
+                && fs::remove_file(e.path()).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// The lock `upgrade-hours` holds for its whole run.
+pub const UPGRADE_LOCK: &str = "live/build-wallet-files.lock";
+
+/// Takes the `upgrade-hours` lock without waiting: `None` while one runs.
+pub fn try_upgrade_lock(dir: &Path) -> Result<Option<File>> {
+    fs::create_dir_all(dir.join("live"))?;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(UPGRADE_LOCK))?;
+    Ok(f.try_lock().is_ok().then_some(f))
 }
 
 /// Removes what an interruption can leave behind (writer, at startup): the
@@ -806,8 +892,22 @@ pub struct Swept {
 /// names is missing, nothing is deleted: the hour is pointed at the other
 /// file when it holds exactly the hour's blocks ([`relocate_blocks`]), else
 /// the incident is logged and both stay for an operator.
+///
+/// While `upgrade-hours` runs (its lock held), nothing is touched: the files
+/// it renames into place just before committing are not leftovers. The lock
+/// is held for the sweep, so an `upgrade-hours` cannot start meanwhile. Other
+/// blocks files are removed only once older than [`STALE_AFTER_MS`] too (the
+/// collector's own recompression renames its file just before its commit).
 pub fn sweep_hours(dir: &Path, db: &Connection) -> Result<Swept> {
     let mut out = Swept::default();
+    let Some(_lock) = try_upgrade_lock(dir)? else {
+        out.deferred = true;
+        eprintln!(
+            "{}",
+            json!({"sweep_hours": "deferred: upgrade-hours is running"})
+        );
+        return Ok(out);
+    };
     let hours: Vec<(i64, String, String)> = db
         .prepare("SELECT hour,name,blocks_file FROM hours")?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -832,7 +932,8 @@ pub fn sweep_hours(dir: &Path, db: &Connection) -> Result<Swept> {
         }
         if hdir.join(file).exists() {
             for o in &others {
-                if fs::remove_file(hdir.join(o)).is_ok() {
+                let p = hdir.join(o);
+                if age_ms(&p) >= STALE_AFTER_MS && fs::remove_file(&p).is_ok() {
                     out.files += 1;
                 }
             }
@@ -895,7 +996,18 @@ pub fn relocate_blocks(dir: &Path, db: &Connection, hour: i64, file: &str) -> Re
     let Some(row) = hour_row(db, hour)? else {
         return Ok(false);
     };
-    let data = fs::read(dir.join("hours").join(&row.name).join(file))?;
+    // Unreadable: not a file to relocate to (the caller logs the incident);
+    // never a reason to stop the collector from starting.
+    let data = match fs::read(dir.join("hours").join(&row.name).join(file)) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                json!({"relocation_read_error": row.name, "file": file, "error": e.to_string()})
+            );
+            return Ok(false);
+        }
+    };
     let blocks: Vec<(u32, u32)> = db
         .prepare("SELECT id,rows FROM blocks WHERE hour=?1 ORDER BY row_start")?
         .query_map([hour], |r| Ok((r.get(0)?, r.get(1)?)))?

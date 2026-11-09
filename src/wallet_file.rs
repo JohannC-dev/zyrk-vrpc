@@ -50,6 +50,8 @@ use std::{
 };
 
 pub const NAME: &str = "wallets.t2";
+/// The file in place while `build_from_blocks` installs another (a hard link).
+pub const PREVIOUS: &str = "wallets.prev.t2";
 const MAGIC: &[u8; 4] = b"THW2";
 const VERSION: u32 = 2;
 pub const FRAME_ROWS: usize = 1024;
@@ -657,12 +659,13 @@ pub fn not_found(e: &anyhow::Error) -> bool {
 }
 
 /// Rewrites a wallet file with every frame and chunk recompressed at `level`
-/// (same content, same revision), through a temporary file and a rename.
-/// Returns (old size, new size).
-pub fn recompress(path: &Path, level: i32) -> Result<(u64, u64)> {
+/// (same content, same revision) into `out`, through a temporary file and a
+/// durable rename; `path` is not touched (the caller installs `out` when the
+/// hour still has that revision). Returns (old size, new size).
+pub fn recompress(path: &Path, out_path: &Path, level: i32) -> Result<(u64, u64)> {
     let wf = WalletFile::open(path)?;
     let old = wf.file.metadata()?.len();
-    let tmp = path.with_extension("t2.tmp");
+    let tmp = out_path.with_extension("t2.tmp");
     let mut out = BufWriter::new(File::create(&tmp)?);
     let mut zc = zstd::bulk::Compressor::new(level)?;
     let mut offset = 0u64;
@@ -713,7 +716,7 @@ pub fn recompress(path: &Path, level: i32) -> Result<(u64, u64)> {
             "recompressed wallet frame differs"
         );
     }
-    crate::thp2::rename_durable(&tmp, path)?;
+    crate::thp2::rename_durable(&tmp, out_path)?;
     Ok((old, new))
 }
 
@@ -784,8 +787,29 @@ pub fn build_from_blocks(store: &Store, hour: i64, level: i32) -> Result<Option<
         let w = build_file(store, &plan, &tmp, level)?;
         // Installed only if the hour still has the revision it was read at.
         ensure!(current(store)?, Changed);
-        crate::thp2::rename_durable(&tmp, &hdir.join(NAME))?;
-        ensure!(current(store)?, Changed);
+        let target = hdir.join(NAME);
+        // What was in place, kept until the check after the rename.
+        let backup = hdir.join(PREVIOUS);
+        let _ = fs::remove_file(&backup);
+        let kept = fs::hard_link(&target, &backup).is_ok();
+        let ours = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&tmp)?);
+        crate::thp2::rename_durable(&tmp, &target)?;
+        if !current(store)? {
+            // Replaced in between (a repair sealed it anew): put back what
+            // was there, or at least never leave this stale file in place.
+            if kept {
+                crate::thp2::rename_durable(&backup, &target)?;
+            } else if fs::metadata(&target)
+                .is_ok_and(|m| std::os::unix::fs::MetadataExt::ino(&m) == ours)
+            {
+                fs::remove_file(&target)?;
+                crate::thp2::sync_dir(&hdir)?;
+            }
+            bail!(Changed);
+        }
+        if kept {
+            fs::remove_file(&backup).ok();
+        }
         Ok(w)
     })();
     match built {
