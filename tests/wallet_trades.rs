@@ -92,6 +92,26 @@ fn assert_equivalent(rows: &[Value], wallets: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// A migration cut between its batches leaves rows of an unmarked hour: readers
+/// ignore them and the next run rewrites the hour without duplicate keys.
+fn assert_interrupted_migration_recovers(rows: &[Value], wallet: &str) -> Result<()> {
+    let dir = fixture(rows)?;
+    let p = parse_query("limit=1000");
+    let before = run(dir.path(), wallet, false, &p)?.0;
+    wallet_trades::migrate(dir.path(), None)?;
+    let db = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
+    let indexed: i64 = db.query_row("SELECT count(*) FROM wallet_trades", [], |r| r.get(0))?;
+    assert!(indexed > 0);
+    db.execute("DELETE FROM wallet_trades_hours", [])?;
+    assert!(!wallet_trades::ready(&Store::snapshot(dir.path())?.db)?);
+    assert_eq!(run(dir.path(), wallet, false, &p)?.0, before);
+    assert_eq!(wallet_trades::migrate(dir.path(), None)?["ready"], true);
+    let again: i64 = db.query_row("SELECT count(*) FROM wallet_trades", [], |r| r.get(0))?;
+    assert_eq!(again, indexed);
+    assert_eq!(run(dir.path(), wallet, false, &p)?.0, before);
+    Ok(())
+}
+
 #[test]
 fn table_and_block_scan_give_identical_pages_on_fixtures() -> Result<()> {
     let other = bs58::encode([8u8; 32]).into_string();
@@ -295,4 +315,10 @@ fn skipped_operations_of_other_traders_never_mark_a_wallet_partial() -> Result<(
     assert_eq!(theirs["coverage"]["normalizationSkipped"], 1);
     assert_eq!(theirs["items"], serde_json::json!([]));
     Ok(())
+}
+
+#[test]
+fn an_interrupted_migration_is_ignored_then_rewritten() -> Result<()> {
+    let rows: Vec<Value> = (0..40).map(|i| row(i, i % 3 != 0)).collect();
+    assert_interrupted_migration_recovers(&rows, WALLET)
 }

@@ -96,6 +96,17 @@ pub fn insert_hour<'a>(
     trades: impl IntoIterator<Item = (u32, &'a Trade)>,
 ) -> Result<u64> {
     delete_hours(db, hour, hour + 1)?;
+    let n = insert_rows(db, hour, trades)?;
+    mark_hour(db, hour)?;
+    Ok(n)
+}
+
+/// Adds rows of one hour without marking it: until `mark_hour`, readers ignore them.
+fn insert_rows<'a>(
+    db: &Connection,
+    hour: i64,
+    trades: impl IntoIterator<Item = (u32, &'a Trade)>,
+) -> Result<u64> {
     let mut st = db.prepare_cached("INSERT INTO wallet_trades VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")?;
     let mut present =
         db.prepare_cached("INSERT OR IGNORE INTO wallet_trades_wallets VALUES(?1,?2)")?;
@@ -115,6 +126,10 @@ pub fn insert_hour<'a>(
         present.execute(params![hour, w])?;
         n += 1;
     }
+    Ok(n)
+}
+
+fn mark_hour(db: &Connection, hour: i64) -> Result<()> {
     let marked = db.execute(
         &format!(
             "INSERT INTO wallet_trades_hours SELECT h.hour,{REVISION} FROM hours h WHERE h.hour=?1"
@@ -122,7 +137,7 @@ pub fn insert_hour<'a>(
         [hour],
     )?;
     ensure!(marked == 1, "wallet_trades: hour {hour} is not stored");
-    Ok(n)
+    Ok(())
 }
 
 /// Removes every indexed row of hours `[from, to)`, whatever wrote them.
@@ -204,6 +219,8 @@ fn revision(db: &Connection, hour: i64) -> Result<Option<Revision>> {
 /// changed (rewritten by a binary that does not maintain the table) is reindexed.
 /// About an hour of 10 s waits behind seals holding the write lock.
 const MAX_BUSY_RETRIES: u32 = 360;
+/// Rows per migration write transaction (well under a second of lock).
+const BATCH_ROWS: usize = 50_000;
 
 fn is_busy(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -232,14 +249,33 @@ fn index_one(
             continue;
         }
         let rows = hour_trades(store, hour)?;
-        let tx =
-            rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
-        if revision(&tx, hour)? != Some(before.clone()) {
+        // Short write transactions so the live writer is never blocked for long:
+        // clear the hour, add rows in batches, then mark it. An interruption leaves
+        // an unmarked hour, which readers ignore and the next run rewrites.
+        let step = |f: &dyn Fn(&Connection) -> Result<()>| -> Result<bool> {
+            let tx =
+                rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+            if revision(&tx, hour)? != Some(before.clone()) {
+                return Ok(false);
+            }
+            f(&tx)?;
+            tx.commit()?;
+            Ok(true)
+        };
+        if !step(&|t| delete_hours(t, hour, hour + 1))? {
             continue;
         }
-        let n = insert_hour(&tx, hour, rows.iter().map(|(w, t)| (*w, t)))?;
-        tx.commit()?;
-        indexed = Some((before.0, n));
+        let mut complete = true;
+        for chunk in rows.chunks(BATCH_ROWS) {
+            if !step(&|t| insert_rows(t, hour, chunk.iter().map(|(w, tr)| (*w, tr))).map(|_| ()))? {
+                complete = false;
+                break;
+            }
+        }
+        if !complete || !step(&|t| mark_hour(t, hour))? {
+            continue;
+        }
+        indexed = Some((before.0, rows.len() as u64));
         break;
     }
     Ok(indexed)
