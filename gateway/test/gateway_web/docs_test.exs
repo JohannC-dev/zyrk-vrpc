@@ -2,7 +2,7 @@ defmodule GatewayWeb.DocsTest do
   use ExUnit.Case, async: true
   import Plug.Test
 
-  @doc_md File.read!(Path.expand("../../priv/llms.md", __DIR__))
+  @doc_md File.read!(Path.expand("../../priv/llms.txt", __DIR__))
 
   test "la racine sert la doc IA sans clé" do
     for path <- ["/", "/llms.txt"] do
@@ -19,7 +19,7 @@ defmodule GatewayWeb.DocsTest do
         |> String.replace(~r/:(\w+)/, "{\\1}")
         |> String.replace("/*path", "/")
 
-      assert @doc_md =~ documented, "route #{path} absente de priv/llms.md"
+      assert @doc_md =~ documented, "route #{path} absente de priv/llms.txt"
     end
   end
 

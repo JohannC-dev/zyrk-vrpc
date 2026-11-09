@@ -152,38 +152,73 @@ channel; use the HTTP and WebSocket API above instead. Do not assume access:
 check with a cheap call (e.g. `GET /v1/functions/executions/<any-id>`, where
 `403 functions_disabled` means no access) and fall back if refused.
 
-With access, a TypeScript program runs in a sandbox on the server (no Node,
-filesystem or network), reads data through `ctx` and reacts to triggers.
+With access, a TypeScript program (SDK **0.2**) runs on the server in a V8
+sandbox: no Node APIs, no filesystem, no network (`fetch` does not exist), no
+timers. It reads history through `ctx` and reacts to triggers. Programs built
+with SDK 0.1 are refused at deploy (`sdk_version_unsupported`): rebuild them.
 
 ```sh
-npm i @johannc-dev/zyrk        # "type": "module", Node 24+
+npm i @johannc-dev/zyrk@0.2    # "type": "module", Node 24+
 export TH_API_URL=https://zss.nathanc.dev TH_API_KEY=thk_…
 npx zyrk build prog.ts && npx zyrk deploy myprog prog.ts
-npx zyrk run myprog hello '{"name":"x"}'
+npx zyrk run myprog solBought '{"wallet":"<address>","sinceMs":0,"untilMs":3600000}'
 ```
 
 ```ts
-import { defineProgram } from "@johannc-dev/zyrk";
+import { defineProgram, SOL_MINT, addressIndex, Side } from "@johannc-dev/zyrk";
 export default defineProgram({
   stateVersion: 0,
   subscriptions: {
     big: { function: "onEvents", recovery: "replay", maxReplayEvents: 1000,
-           trigger: { kind: "volume", thresholdRaw: "100000000000" } },
+           trigger: { kind: "volume", thresholdRaw: "100000000000", quote: SOL_MINT } },
   },
   functions: {
     async onEvents(ctx, args) { await ctx.emit(args); },
-    async hello(ctx, args) { return { ok: true, args }; },
+    async solBought(ctx, args) {
+      const { wallet, sinceMs, untilMs } = args as { wallet: string; sinceMs: number; untilMs: number };
+      let total = 0;
+      for await (const b of ctx.data.walletTrades(wallet, { sinceMs, untilMs, side: "buy" })) {
+        const sol = addressIndex(b, SOL_MINT);            // per-batch dictionary index
+        if (sol < 0) continue;
+        for (let i = 0; i < b.length; i++)
+          if (b.quoteMint[i] === sol && b.side[i] === Side.buy) total += b.quoteAmount[i]!;
+      }
+      return { total };
+    },
   },
 });
 ```
 
+- **History in columns, one hour per batch**: `ctx.data.walletTrades(wallet, q)`
+  and `ctx.data.tokenTrades(mint, q)` are async iterators of `HourBatch`, with
+  `q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?}` (window ≤ 31
+  days, includes the open live hour, `source: "live"`). A batch has `hour`,
+  `source` (`"sealed"|"live"`), `complete`, `skipped`, `length`, `addresses`
+  (dictionary of this batch) and one typed array per field: `line`, `op`,
+  `slot`, `timeMs`, `receivedMs`, `side` (0 buy, 1 sell), `protocol` (0
+  pumpfun, 1 pumpswap), `mint`/`quoteMint`/`pool`/`trader` (indexes into
+  `addresses`, `-1` = absent), `tokenRaw`/`quoteRaw` (BigUint64, exact),
+  `tokenDecimals`/`quoteDecimals`, `tokenAmount`/`quoteAmount`, `price`,
+  `priceSol`, `priceUsd`, `quotePriceUsd`, `usdValue` (provider prices,
+  unvalidated; absent = `NaN`), `signatures?`. Without `allowPartial`, an
+  incomplete hour fails with `partial_coverage`. Trade id = `"hour:line:op"`
+  (`tradeId(batch, i)`), the same id as trades delivered by subscriptions.
+- `ctx.data.tokenTotals(mint, {quote?})` and `ctx.data.volumeSearch(params)`
+  keep the JSON of `/v1/tokens/{mint}/totals` and `/v1/volume/search`.
+- Helpers: `tradeId`, `tradeAt`, `addressAt`, `addressIndex`, `mintOf`,
+  `traderOf`, `sideOf`, `operationTradeId`, `isDelivery`, `isFinal`, `Side`,
+  `SOL_MINT`, `HOUR_MS`.
+- Parallel work: `ctx.jobs.start({function, args, onComplete?})` → id, then
+  `ctx.jobs.wait(ids, {timeoutMs?})` → `[{id, status, result | error}]` in id
+  order (up to 8 executions at once per account). `ctx.jobs.result(id)`,
+  `ctx.jobs.continue(args)`. A retried parent gets the same children back.
 - Triggers: `{kind:"trade", mint?, wallet?}`, `{kind:"volume", thresholdRaw, mint?, quote?}`,
-  `{kind:"interval", everyMs}` (1 s to 24 h). Omit `mint` to react to **any** token. There is no price-variation trigger
-  for functions yet; use the `signals` channel.
-- `ctx.data.query({kind, params})` / `ctx.data.pages(...)` with `kind` in
-  `tokenOperations`, `walletOperations`, `walletBuys`, `tokenTotals`, `volumeSearch`.
-- `ctx.state.get/set/delete`, `ctx.jobs.start/result/continue`,
-  `ctx.subscriptions.set/remove`, `ctx.invoke`, `ctx.emit`, `ctx.log`. Bundle ≤ 1 MB.
+  `{kind:"priceVariation", mode, factor, durationMs, mint?}`,
+  `{kind:"interval", everyMs}` (1 s to 24 h). Omit `mint` to react to **any**
+  token. Deliveries of one subscription run one at a time, in order.
+- `ctx.state.get/set/delete` (32 MiB per program), `ctx.subscriptions.set/remove`,
+  `ctx.invoke`, `ctx.emit`, `ctx.log`. Limits per execution: 10 s CPU, 60 s
+  wall, 256 MiB heap, 64 KiB output, bundle ≤ 1 MiB.
 - HTTP without SDK, under `/v1/functions/`: `PUT programs/{prog}` `{code, force}`,
   `POST programs/{prog}/invoke` `{function, args, requestId}` → `{id}`,
   `GET executions/{id}`, `POST executions/{id}/ack`, `POST executions/{id}/cancel`.
