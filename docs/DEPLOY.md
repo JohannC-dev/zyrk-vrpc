@@ -204,10 +204,31 @@ ne la déploie pas.
    | `FUNCTIONS_TOKEN` | **la même valeur** que `FUNCTIONS_TOKEN` de la gateway (32 octets au moins) |
    | `INTERNAL_TOKEN` | **la même valeur** que `INTERNAL_TOKEN` de la ressource « rust » |
 
-   C'est tout. Les noms du conteneur token-api, de la gateway, du volume THP2
-   et du réseau sont écrits en dur dans `deploy/funrun.compose.yml` pour
-   Contabo ; s'ils changent (ressource recréée), corriger le fichier. Les
-   réglages (4 sandbox, 16 exécutions, 6 Go, 4 cœurs) s'y changent aussi.
+   Les noms du conteneur token-api, de la gateway, du volume THP2 et du
+   réseau sont écrits en dur dans `deploy/funrun.compose.yml` pour Contabo ;
+   s'ils changent (ressource recréée), corriger le fichier.
+
+   **Réglages modifiables à chaud** (facultatifs, valeur par défaut entre
+   parenthèses) : les ajouter dans les variables de la ressource puis
+   *Redeploy*. funrun redémarre ; les jobs en file sont gardés, ceux en cours
+   sont relancés.
+
+   | Variable | Rôle |
+   | --- | --- |
+   | `FUNRUN_MAX_SANDBOXES` (4) | comptes actifs en même temps (un processus chacun) |
+   | `FUNRUN_MAX_RUNNING` (16) | exécutions en même temps, tous comptes confondus |
+   | `FUNRUN_SANDBOX_RSS_BYTES` (2147483648) | mémoire max d'un processus de compte |
+   | `FUNRUN_SANDBOX_IDLE_MS` (300000) | arrêt d'un processus de compte inactif |
+   | `FUNRUN_ACCOUNT_PARALLEL` (8) | exécutions en même temps pour un compte (2 à 64) |
+   | `FUNRUN_ACCOUNT_QUEUED` (1000) | exécutions en file pour un compte |
+   | `FUNRUN_WORKFLOW_CPU_MS` (60000) | CPU total d'un workflow, enfants compris |
+   | `FUNRUN_EXEC_CPU_MS` (10000) | CPU d'une exécution |
+   | `FUNRUN_EXEC_WALL_MS` (60000) | durée d'une exécution (≥ CPU) |
+   | `FUNRUN_EXEC_HEAP_MB` (256) | mémoire JavaScript d'une exécution |
+   | `FUNRUN_MEM_LIMIT` (6g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |
+
+   Garder `FUNRUN_MEM_LIMIT` ≥ `FUNRUN_MAX_SANDBOXES` × `FUNRUN_SANDBOX_RSS_BYTES`
+   + 0,5 Go. Une valeur incohérente arrête funrun au démarrage (journal `fatal`).
 
    Le volume de données `funrun-data` (base SQLite `/data/funrun/funrun.sqlite`)
    est créé par le compose ; rien à préparer. **Jamais**

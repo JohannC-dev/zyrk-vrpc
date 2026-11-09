@@ -50,9 +50,14 @@ funrun_config = json.loads(subprocess.check_output(funrun_compose + ['--format',
 assert sorted(funrun_config['services']) == ['funrun']
 runtime = funrun_config['services']['funrun']
 assert runtime['image'] == 'ghcr.io/johannc-dev/token-history-funrun:abc1234'
-# Only three variables: the CI-set tag and two secrets (Coolify lists every ${VAR}).
-funrun_vars = set(re.findall(r'\$\{([A-Z_]+)', (root / 'deploy/funrun.compose.yml').read_text()))
-assert funrun_vars == {'FUNRUN_SHA', 'FUNCTIONS_TOKEN', 'INTERNAL_TOKEN'}, funrun_vars
+# Required: the CI-set tag and two secrets. Tunables must have a ${VAR:-default}.
+compose_text = (root / 'deploy/funrun.compose.yml').read_text()
+required = set(re.findall(r'\$\{([A-Z_]+)\}', compose_text))
+assert required == {'FUNRUN_SHA', 'FUNCTIONS_TOKEN', 'INTERNAL_TOKEN'}, required
+tunables = set(re.findall(r'\$\{([A-Z_]+):-', compose_text))
+assert tunables == {'FUNRUN_MAX_SANDBOXES', 'FUNRUN_MAX_RUNNING', 'FUNRUN_SANDBOX_RSS_BYTES', 'FUNRUN_SANDBOX_IDLE_MS',
+                    'FUNRUN_ACCOUNT_PARALLEL', 'FUNRUN_ACCOUNT_QUEUED', 'FUNRUN_WORKFLOW_CPU_MS', 'FUNRUN_EXEC_CPU_MS',
+                    'FUNRUN_EXEC_WALL_MS', 'FUNRUN_EXEC_HEAP_MB', 'FUNRUN_MEM_LIMIT', 'FUNRUN_CPUS'}, tunables
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']
 assert 'no-new-privileges:true' in runtime['security_opt']

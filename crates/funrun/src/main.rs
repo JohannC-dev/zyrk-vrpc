@@ -197,6 +197,27 @@ async fn main() {
         "FUNRUN_SANDBOX_RSS_BYTES",
         options.account.sandbox_rss_bytes,
     );
+    // Per-account and per-execution limits, tunable without a rebuild.
+    let account = &mut options.account;
+    account.parallel_executions = number("FUNRUN_ACCOUNT_PARALLEL", account.parallel_executions);
+    account.queued_executions = number("FUNRUN_ACCOUNT_QUEUED", account.queued_executions);
+    account.workflow_cpu_ms = number("FUNRUN_WORKFLOW_CPU_MS", account.workflow_cpu_ms);
+    let exec = &mut options.exec;
+    exec.cpu_ms = number("FUNRUN_EXEC_CPU_MS", exec.cpu_ms);
+    exec.wall_ms = number("FUNRUN_EXEC_WALL_MS", exec.wall_ms);
+    exec.heap_bytes = number("FUNRUN_EXEC_HEAP_MB", exec.heap_bytes >> 20) << 20;
+    // jobs.wait keeps at most parallel - 1 executions waiting: 2 is the floor.
+    if !(2..=64).contains(&options.account.parallel_executions) {
+        fatal("FUNRUN_ACCOUNT_PARALLEL must be between 2 and 64");
+    }
+    if options.exec.cpu_ms == 0 || options.exec.wall_ms < options.exec.cpu_ms {
+        fatal("FUNRUN_EXEC_CPU_MS must be > 0 and FUNRUN_EXEC_WALL_MS >= FUNRUN_EXEC_CPU_MS");
+    }
+    if options.exec.heap_bytes < 16 << 20
+        || options.exec.heap_bytes >= options.account.sandbox_rss_bytes
+    {
+        fatal("FUNRUN_EXEC_HEAP_MB must be >= 16 and below FUNRUN_SANDBOX_RSS_BYTES");
+    }
     let allow_weak = var("FUNRUN_ALLOW_WEAK_ISOLATION", "") == "1";
     if allow_weak {
         log_event(

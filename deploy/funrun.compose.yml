@@ -1,12 +1,13 @@
 # funrun v2 on Contabo: Coolify « Docker Compose (raw) » resource, pasted as is
-# (docs/DEPLOY.md). Three variables only:
+# (docs/DEPLOY.md). Required variables:
 #   FUNRUN_SHA       image tag, set by the CI at each deploy
 #   FUNCTIONS_TOKEN  same value as the gateway's
 #   INTERNAL_TOKEN   same value as the « rust » resource's
-# Everything else is fixed here for this host (container, volume and network
-# names of the « rust » resource 6u5xevgcihosduqswjogl2jl and of the gateway).
-# The image sets HOST, PORT, FUNRUN_DB, FUNRUN_THP2_DIR, FUNRUN_RUN_DIR and the
-# binary paths (crates/funrun/Dockerfile); other settings use funrun's defaults.
+# Capacity and limits have a default and can be changed in Coolify (then
+# Redeploy, which restarts funrun; queued jobs survive, running ones retry).
+# Host names (« rust » resource 6u5xevgcihosduqswjogl2jl, gateway, volume,
+# network) are fixed here. The image sets HOST, PORT, FUNRUN_DB,
+# FUNRUN_THP2_DIR, FUNRUN_RUN_DIR and the binary paths (crates/funrun/Dockerfile).
 #
 # At start funrun runs `funrun-sandbox --probe` as a real sandbox would and exits
 # if the isolation is incomplete (logs: `sandbox_probe`, `memory_cap`, `fatal`).
@@ -21,10 +22,27 @@ services:
       # One funrun-live-index process publishes the open hours for every sandbox
       # (read-only for them), on the tmpfs below.
       FUNRUN_LIVE_INDEX_DIR: /run/funrun-live
-      # Up to 4 account sandboxes (2 GiB cap each) and 16 executions at once:
-      # fits mem_limit. Raise mem_limit with them.
-      FUNRUN_MAX_SANDBOXES: "4"
-      FUNRUN_MAX_RUNNING: "16"
+      # --- Capacity of the service. Keep FUNRUN_MEM_LIMIT >=
+      # FUNRUN_MAX_SANDBOXES x FUNRUN_SANDBOX_RSS_BYTES (+ ~0.5 GB live index).
+      # Account sandbox processes alive at once (one per active account).
+      FUNRUN_MAX_SANDBOXES: ${FUNRUN_MAX_SANDBOXES:-4}
+      # Executions running at once, all accounts together.
+      FUNRUN_MAX_RUNNING: ${FUNRUN_MAX_RUNNING:-16}
+      # Memory cap of one account sandbox process (bytes, 2 GiB).
+      FUNRUN_SANDBOX_RSS_BYTES: ${FUNRUN_SANDBOX_RSS_BYTES:-2147483648}
+      # An idle account sandbox is stopped after this long (ms).
+      FUNRUN_SANDBOX_IDLE_MS: ${FUNRUN_SANDBOX_IDLE_MS:-300000}
+      # --- Per account.
+      # Executions of one account at once (grids), 2..64.
+      FUNRUN_ACCOUNT_PARALLEL: ${FUNRUN_ACCOUNT_PARALLEL:-8}
+      # Queued executions of one account before new ones are refused.
+      FUNRUN_ACCOUNT_QUEUED: ${FUNRUN_ACCOUNT_QUEUED:-1000}
+      # CPU of one workflow, every attempt and child included (ms).
+      FUNRUN_WORKFLOW_CPU_MS: ${FUNRUN_WORKFLOW_CPU_MS:-60000}
+      # --- Per execution.
+      FUNRUN_EXEC_CPU_MS: ${FUNRUN_EXEC_CPU_MS:-10000}
+      FUNRUN_EXEC_WALL_MS: ${FUNRUN_EXEC_WALL_MS:-60000}
+      FUNRUN_EXEC_HEAP_MB: ${FUNRUN_EXEC_HEAP_MB:-256}
     volumes:
       - type: volume
         source: funrun-data
@@ -53,10 +71,11 @@ services:
       # Ubuntu 26.04 refuses user namespaces to profiles without it.
       - apparmor=funrun
     cgroup: private
+    # ~ FUNRUN_MAX_SANDBOXES x (FUNRUN_ACCOUNT_PARALLEL + 4) threads: raise it with them.
     pids_limit: 512
-    mem_limit: 6g
-    memswap_limit: 6g
-    cpus: 4
+    mem_limit: ${FUNRUN_MEM_LIMIT:-6g}
+    memswap_limit: ${FUNRUN_MEM_LIMIT:-6g}
+    cpus: ${FUNRUN_CPUS:-4}
     restart: unless-stopped
     stop_grace_period: 40s
     healthcheck:
