@@ -2,6 +2,11 @@
 //! token, same `x-functions-account` header, same status codes and error
 //! bodies. Only `/health/*` answers without the token.
 //!
+//! `GET /admin/snapshot` ([`crate::admin`]) is the operator's: same token,
+//! and only **without** `x-functions-account`. The gateway's user proxy
+//! always sends that header and only reaches `/v1/...`, so no user request
+//! can get there.
+//!
 //! [`serve`] runs it with the limits of v1's `node:http` server
 //! ([`HttpLimits`]).
 use std::future::Future;
@@ -105,7 +110,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn failure(error: Error) -> Response {
+fn failure(api: &Api, error: Error) -> Response {
     match error {
         Error::Fault(f) if f.0.code == REQUEST_TIMEOUT => {
             let mut response = reply(408, json!({"error": f.0}));
@@ -124,7 +129,9 @@ fn failure(error: Error) -> Response {
             reply(400, json!({"error": "invalid_request", "message": message}))
         }
         Error::Internal(message) => {
-            log_event("api_error", &[("message", &message)]);
+            api.engine
+                .monitor
+                .incident("api_error", None, &[("message", &message)]);
             reply(500, json!({"error": "internal_error"}))
         }
     }
@@ -134,7 +141,7 @@ async fn handle(State(api): State<Arc<Api>>, request: Request) -> Response {
     let deadline = Instant::now() + api.request_timeout;
     match route(&api, request, deadline).await {
         Ok(response) => response,
-        Err(error) => failure(error),
+        Err(error) => failure(&api, error),
     }
 }
 
@@ -201,6 +208,12 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
         .unwrap_or_default();
     if !same(supplied, &api.expected) {
         return Ok(reply(401, json!({"error": "unauthorized"})));
+    }
+    if path == ["admin", "snapshot"] {
+        if parts.headers.contains_key("x-functions-account") || parts.method != Method::GET {
+            return Ok(reply(404, json!({"error": "not_found"})));
+        }
+        return Ok(reply(200, crate::admin::snapshot(&api.engine)?));
     }
     let account = parts
         .headers
@@ -395,6 +408,21 @@ pub async fn serve(
     limits: HttpLimits,
     shutdown: impl Future<Output = ()>,
 ) {
+    serve_monitored(listener, app, limits, shutdown, None).await
+}
+
+/// [`serve`], recording refused connections and accept errors as incidents.
+pub async fn serve_monitored(
+    listener: TcpListener,
+    app: Router,
+    limits: HttpLimits,
+    shutdown: impl Future<Output = ()>,
+    monitor: Option<Arc<crate::monitor::Monitor>>,
+) {
+    let incident = |event: &str, fields: &[(&str, &str)]| match &monitor {
+        Some(monitor) => monitor.incident(event, None, fields),
+        None => log_event(event, fields),
+    };
     use hyper_util::rt::{TokioIo, TokioTimer};
     use hyper_util::server::graceful::GracefulShutdown;
     use hyper_util::service::TowerToHyperService;
@@ -415,7 +443,7 @@ pub async fn serve(
                 Ok((stream, _)) => stream,
                 Err(error) => {
                     // Out of descriptors and the like: retry shortly.
-                    log_event("accept_failed", &[("message", &error.to_string())]);
+                    incident("accept_failed", &[("message", &error.to_string())]);
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
@@ -426,7 +454,7 @@ pub async fn serve(
             drop(stream);
             refused += 1;
             if refused_logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
-                log_event(
+                incident(
                     "connection_refused",
                     &[
                         ("message", "too many connections"),

@@ -12,11 +12,63 @@ use crate::error::{Error, Kind, Result, fault};
 use crate::model::{
     Job, JobStatus, Manifest, Program, StoredSubscription, json_bytes, now_ms, random_id,
 };
+use crate::monitor::{Ending, EndingCounts};
 
 /// 1: initial. 2: `jobs.wseq` (stable order of a workflow) and `jobs.spawn`
 /// (hash of what started a child). 3: `read_ms` (history read time) of
-/// workflows and measurements.
-const SCHEMA_VERSION: i64 = 3;
+/// workflows and measurements. 4: outcome counters of measurements (see
+/// [`Ending`]) and their `day` index.
+const SCHEMA_VERSION: i64 = 4;
+/// Daily measurements are kept this long (the API shows the last 31).
+const MEASUREMENT_RETENTION_DAYS: i64 = 400;
+/// The `measurements` columns added by schema 4, one per [`Ending`].
+const OUTCOME_COLUMNS: &str = "ok INTEGER NOT NULL DEFAULT 0, program INTEGER NOT NULL DEFAULT 0,
+  cpu_limit INTEGER NOT NULL DEFAULT 0, read_limit INTEGER NOT NULL DEFAULT 0,
+  wall_limit INTEGER NOT NULL DEFAULT 0, memory INTEGER NOT NULL DEFAULT 0,
+  sandbox INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0,
+  budget INTEGER NOT NULL DEFAULT 0, other_limit INTEGER NOT NULL DEFAULT 0,
+  infra INTEGER NOT NULL DEFAULT 0, refused INTEGER NOT NULL DEFAULT 0";
+
+/// The column counting an outcome (fixed names: never built from input).
+fn outcome_column(outcome: Ending) -> &'static str {
+    match outcome {
+        Ending::Ok => "ok",
+        Ending::Program => "program",
+        Ending::Cpu => "cpu_limit",
+        Ending::Read => "read_limit",
+        Ending::Wall => "wall_limit",
+        Ending::Memory => "memory",
+        Ending::Sandbox => "sandbox",
+        Ending::Cancelled => "cancelled",
+        Ending::Budget => "budget",
+        Ending::Limit => "other_limit",
+        Ending::Infra => "infra",
+        Ending::Refused => "refused",
+    }
+}
+
+/// One account's day of [`Store::admin_usage`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DayUsage {
+    pub account: String,
+    pub day: String,
+    pub cpu_ms: f64,
+    pub wall_ms: f64,
+    pub read_bytes: u64,
+    pub output_bytes: u64,
+    pub read_ms: f64,
+    pub outcomes: EndingCounts,
+}
+
+/// Active jobs of one account ([`Store::admin_queues`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountQueue {
+    pub account: String,
+    pub queued: u64,
+    pub running: u64,
+    /// Distinct workflows with a queued or running job.
+    pub workflows: u64,
+}
 const DAY_MS: i64 = 86_400_000;
 /// Events stay replayable this long, and at most this many per account.
 const STREAM_RETENTION_MS: i64 = 15 * 60_000;
@@ -63,13 +115,25 @@ pub struct Store {
 /// The process-wide store behind a mutex: one connection, one writer.
 pub struct Db {
     store: Mutex<Store>,
+    path: std::path::PathBuf,
 }
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
         Ok(Db {
             store: Mutex::new(Store::open(path)?),
+            path: path.to_owned(),
         })
+    }
+
+    /// Size on disk of the database and its WAL (no lock, no query).
+    pub fn file_bytes(&self) -> u64 {
+        let size = |suffix: &str| {
+            let mut name = self.path.clone().into_os_string();
+            name.push(suffix);
+            std::fs::metadata(name).map(|m| m.len()).unwrap_or(0)
+        };
+        size("") + size("-wal")
     }
 
     fn lock(&self) -> MutexGuard<'_, Store> {
@@ -182,7 +246,30 @@ impl Store {
                 COMMIT;",
             )?;
         }
-        conn.execute_batch("PRAGMA user_version=3;")?;
+        if version < 4 {
+            // Also on a new database (created above in the schema 3 shape).
+            // Columns already there are kept: the step can be replayed.
+            let present: std::collections::HashSet<String> = conn
+                .prepare("SELECT name FROM pragma_table_info('measurements')")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut step = String::from("BEGIN IMMEDIATE;");
+            for column in OUTCOME_COLUMNS.split(',') {
+                let name = column.split_whitespace().next().unwrap_or_default();
+                if !present.contains(name) {
+                    step.push_str(&format!(
+                        "ALTER TABLE measurements ADD COLUMN {};",
+                        column.trim()
+                    ));
+                }
+            }
+            step.push_str(
+                "CREATE INDEX IF NOT EXISTS measurements_day ON measurements(day);
+                 PRAGMA user_version=4; COMMIT;",
+            );
+            conn.execute_batch(&step)?;
+        }
+        conn.execute_batch("PRAGMA user_version=4;")?;
         Ok(Store { conn })
     }
 
@@ -941,19 +1028,23 @@ impl Store {
 
     // ---- measurements ---------------------------------------------------
 
-    /// Adds one attempt's usage to the account's daily counters.
+    /// Adds one attempt's usage and outcome to the account's daily counters.
     pub fn measure(
         &self,
         account: &str,
         usage: &crate::model::Usage,
         output_bytes: u64,
+        outcome: Ending,
     ) -> Result<()> {
+        let column = outcome_column(outcome);
         self.conn.execute(
-            "INSERT INTO measurements(account,day,attempts,cpu,wall,reads,outputs,read_ms)
-               VALUES(?,?,1,?,?,?,?,?) ON CONFLICT(account,day) DO UPDATE SET
-               attempts=attempts+1, cpu=cpu+excluded.cpu, wall=wall+excluded.wall,
-               reads=reads+excluded.reads, outputs=outputs+excluded.outputs,
-               read_ms=read_ms+excluded.read_ms",
+            &format!(
+                "INSERT INTO measurements(account,day,attempts,cpu,wall,reads,outputs,read_ms,{column})
+                   VALUES(?,?,1,?,?,?,?,?,1) ON CONFLICT(account,day) DO UPDATE SET
+                   attempts=attempts+1, cpu=cpu+excluded.cpu, wall=wall+excluded.wall,
+                   reads=reads+excluded.reads, outputs=outputs+excluded.outputs,
+                   read_ms=read_ms+excluded.read_ms, {column}={column}+1"
+            ),
             params![
                 account,
                 utc_day(now_ms()),
@@ -967,9 +1058,63 @@ impl Store {
         Ok(())
     }
 
+    /// Counts a launch refused because the account's queue is full (not an attempt).
+    pub fn measure_refused(&self, account: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO measurements(account,day,refused) VALUES(?,?,1)
+             ON CONFLICT(account,day) DO UPDATE SET refused=refused+1",
+            params![account, utc_day(now_ms())],
+        )?;
+        Ok(())
+    }
+
+    /// Every account's days from `from_day` on (`measurements_day` index).
+    pub fn admin_usage(&self, from_day: &str) -> Result<Vec<DayUsage>> {
+        let columns: Vec<&str> = Ending::ALL.iter().map(|o| outcome_column(*o)).collect();
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT account,day,cpu,wall,reads,outputs,read_ms,{} FROM measurements WHERE day>=?",
+            columns.join(",")
+        ))?;
+        let rows = stmt.query_map(params![from_day], |r| {
+            let mut outcomes = EndingCounts::default();
+            for (i, outcome) in Ending::ALL.iter().enumerate() {
+                outcomes.add(*outcome, r.get::<_, i64>(7 + i)?.max(0) as u64);
+            }
+            Ok(DayUsage {
+                account: r.get(0)?,
+                day: r.get(1)?,
+                cpu_ms: r.get(2)?,
+                wall_ms: r.get(3)?,
+                read_bytes: r.get::<_, i64>(4)?.max(0) as u64,
+                output_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+                read_ms: r.get(6)?,
+                outcomes,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Queued and running jobs per account (`jobs_queue` index: only
+    /// active rows are read).
+    pub fn admin_queues(&self) -> Result<Vec<AccountQueue>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT account, SUM(status='queued'), SUM(status='running'), COUNT(DISTINCT workflow)
+             FROM jobs WHERE status IN ('queued','running') GROUP BY account",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AccountQueue {
+                account: r.get(0)?,
+                queued: r.get::<_, i64>(1)? as u64,
+                running: r.get::<_, i64>(2)? as u64,
+                workflows: r.get::<_, i64>(3)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn measurements(&self, account: &str) -> Result<Value> {
         let mut stmt = self.conn.prepare(
-            "SELECT day,attempts,cpu,wall,reads,outputs,read_ms FROM measurements WHERE account=? ORDER BY day DESC LIMIT 31",
+            "SELECT day,attempts,cpu,wall,reads,outputs,read_ms FROM measurements WHERE account=? AND attempts>0 ORDER BY day DESC LIMIT 31",
         )?;
         let rows = stmt.query_map(params![account], |r| {
             Ok(json!({
@@ -1056,6 +1201,10 @@ impl Store {
         self.conn.execute(
             "DELETE FROM events WHERE created<?",
             params![now - STREAM_RETENTION_MS],
+        )?;
+        self.conn.execute(
+            "DELETE FROM measurements WHERE day<?",
+            params![utc_day(now - MEASUREMENT_RETENTION_DAYS * DAY_MS)],
         )?;
         Ok(())
     }
@@ -1243,7 +1392,7 @@ mod tests {
                 read_ms: 40.0,
                 ..Default::default()
             };
-            s.measure(&j.account, &usage, 0)
+            s.measure(&j.account, &usage, 0, Ending::Ok)
         })
         .unwrap();
         assert_eq!(
@@ -1253,6 +1402,78 @@ mod tests {
         let days = db.read(|s| s.measurements(&j.account)).unwrap();
         assert_eq!(days[0]["readMs"], 40.0);
         assert_eq!(days[0]["cpuMs"], 10.0);
+    }
+
+    #[test]
+    fn a_version_3_store_gets_outcome_counters_and_keeps_its_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.sqlite");
+        {
+            let db = Db::open(&path).unwrap();
+            let mut drop = String::new();
+            for column in OUTCOME_COLUMNS.split(',') {
+                let name = column.split_whitespace().next().unwrap();
+                drop.push_str(&format!("ALTER TABLE measurements DROP COLUMN {name};"));
+            }
+            db.exec_batch(&format!(
+                "DROP INDEX measurements_day; {drop}
+                 INSERT INTO measurements(account,day,attempts,cpu) VALUES('a','{}',3,9.0);
+                 PRAGMA user_version=3;",
+                utc_day(now_ms())
+            ))
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .lock()
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let usage = crate::model::Usage {
+            cpu_ms: 1.0,
+            ..Default::default()
+        };
+        db.tx(|s| {
+            s.measure("a", &usage, 0, Ending::Cpu)?;
+            s.measure("a", &usage, 0, Ending::Ok)?;
+            s.measure("b", &usage, 0, Ending::Sandbox)?;
+            s.measure_refused("b")
+        })
+        .unwrap();
+        let mut days = db.read(|s| s.admin_usage(&utc_day(now_ms()))).unwrap();
+        days.sort_by(|x, y| x.account.cmp(&y.account));
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0].cpu_ms, 11.0);
+        assert_eq!(days[0].outcomes.get(Ending::Cpu), 1);
+        assert_eq!(days[0].outcomes.get(Ending::Ok), 1);
+        assert_eq!(days[1].outcomes.get(Ending::Sandbox), 1);
+        assert_eq!(days[1].outcomes.get(Ending::Refused), 1);
+        // The public API keeps its shape: a refusal is not an attempt.
+        let public = db.read(|s| s.measurements("b")).unwrap();
+        assert_eq!(public[0]["attempts"], 1);
+        assert!(public[0].get("refused").is_none());
+    }
+
+    #[test]
+    fn old_measurements_are_pruned_and_queues_are_counted_per_account() {
+        let (_dir, db) = db();
+        let old = utc_day(now_ms() - (MEASUREMENT_RETENTION_DAYS + 1) * DAY_MS);
+        db.exec_batch(&format!(
+            "INSERT INTO measurements(account,day,attempts) VALUES('a','{old}',1)"
+        ))
+        .unwrap();
+        db.tx(|s| {
+            s.put_job(&job("q1"))?;
+            s.put_job(&job("q2"))?;
+            s.expire(now_ms())
+        })
+        .unwrap();
+        assert!(db.read(|s| s.admin_usage("0000-00-00")).unwrap().is_empty());
+        let queues = db.read(|s| s.admin_queues()).unwrap();
+        assert_eq!(queues.len(), 1);
+        assert_eq!((queues[0].queued, queues[0].running), (2, 0));
+        assert!(db.file_bytes() > 0);
     }
 
     #[test]

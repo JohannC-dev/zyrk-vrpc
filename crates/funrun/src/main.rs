@@ -8,6 +8,7 @@ use funrun::error::log_event;
 use funrun::events::Events;
 use funrun::isolation::{self, AccountUsers, MemoryCgroups};
 use funrun::model::Options;
+use funrun::monitor::Monitor;
 use funrun::sandbox::{AccountIsolation, Pool, PoolConfig};
 use funrun::server::HttpLimits;
 use funrun::store::Db;
@@ -172,6 +173,14 @@ fn account_users(
 #[tokio::main]
 async fn main() {
     let token = secret("FUNCTIONS_TOKEN", 32);
+    // The image tag (deploy/funrun.compose.yml sets it from FUNRUN_SHA).
+    let version = var("FUNRUN_VERSION", env!("CARGO_PKG_VERSION"));
+    let cgroup_root = var("FUNRUN_CGROUP_ROOT", "/sys/fs/cgroup");
+    let monitor = Arc::new(Monitor::new(
+        &version,
+        (cgroup_root != "off").then(|| PathBuf::from(&cgroup_root)),
+    ));
+    log_event("starting", &[("version", &monitor.version)]);
     let upstream: Arc<dyn Upstream> = Arc::new(HttpUpstream::new(UpstreamConfig {
         rust_url: var("RUST_API_URL", "http://127.0.0.1:8787"),
         rust_token: secret("INTERNAL_TOKEN", 16),
@@ -255,7 +264,7 @@ async fn main() {
     // One publisher of the open live hours for every sandbox (instead of
     // ~200 MB and ~16 s of catch-up per account process); kept alive with
     // the service.
-    let live_index = funrun::live_index::start_from_env(&thp2_dir);
+    let live_index = funrun::live_index::start_from_env(&thp2_dir, monitor.clone());
     match &live_index {
         Some(index) => sandbox_env.push(index.sandbox_env()),
         None => log_event(
@@ -291,14 +300,22 @@ async fn main() {
     };
     // The deployment is checked once, as a real sandbox, before serving.
     match isolation::probe(&config, &thp2_dir).await {
-        Ok(result) => log_event("sandbox_probe", &[("result", &result.to_string())]),
-        Err(error) if allow_weak => log_event(
-            "warning",
-            &[(
-                "message",
-                &format!("sandbox probe failed (ignored, FUNRUN_ALLOW_WEAK_ISOLATION=1): {error}"),
-            )],
-        ),
+        Ok(result) => {
+            log_event("sandbox_probe", &[("result", &result.to_string())]);
+            monitor.set_probe(true, "isolation complete");
+        }
+        Err(error) if allow_weak => {
+            log_event(
+                "warning",
+                &[(
+                    "message",
+                    &format!(
+                        "sandbox probe failed (ignored, FUNRUN_ALLOW_WEAK_ISOLATION=1): {error}"
+                    ),
+                )],
+            );
+            monitor.set_probe(false, &error);
+        }
         Err(error) => {
             log_event(
                 "fatal",
@@ -308,13 +325,14 @@ async fn main() {
         }
     }
     let pool = Pool::new(config);
-    let engine = match Engine::new(db.clone(), options, upstream.clone(), pool) {
-        Ok(engine) => engine,
-        Err(error) => {
-            log_event("fatal", &[("message", &error.to_string())]);
-            std::process::exit(1);
-        }
-    };
+    let engine =
+        match Engine::with_monitor(db.clone(), options, upstream.clone(), pool, monitor.clone()) {
+            Ok(engine) => engine,
+            Err(error) => {
+                log_event("fatal", &[("message", &error.to_string())]);
+                std::process::exit(1);
+            }
+        };
     let deploying = engine.clone();
     let events = Arc::new(Events::new(
         db,
@@ -346,7 +364,14 @@ async fn main() {
             _ = tokio::signal::ctrl_c() => {}
         }
     };
-    funrun::server::serve(listener, app, HttpLimits::default(), shutdown).await;
+    funrun::server::serve_monitored(
+        listener,
+        app,
+        HttpLimits::default(),
+        shutdown,
+        Some(monitor),
+    )
+    .await;
     // Running attempts are aborted and recorded (and retried after restart).
     engine.stop().await;
     drop(live_index);
