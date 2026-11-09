@@ -88,7 +88,13 @@ impl Store {
             dir.join("index.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        // API snapshots fail fast (503 storage_busy); the live writer and CLI
+        // tools wait out another process's write instead of exiting.
+        db.busy_timeout(std::time::Duration::from_secs(if snapshot {
+            5
+        } else {
+            60
+        }))?;
         let report: Value = serde_json::from_slice(&std::fs::read(dir.join("report.json"))?)?;
         ensure!(report["format"] == "THP2", "unsupported THP2 format");
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;

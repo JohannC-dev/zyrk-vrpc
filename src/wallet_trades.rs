@@ -220,7 +220,9 @@ fn revision(db: &Connection, hour: i64) -> Result<Option<Revision>> {
 /// About an hour of 10 s waits behind seals holding the write lock.
 const MAX_BUSY_RETRIES: u32 = 360;
 /// Rows per migration write transaction (well under a second of lock).
-const BATCH_ROWS: usize = 50_000;
+const BATCH_ROWS: usize = 5_000;
+/// Pause between batches so the live writer and readers get the lock in between.
+const BATCH_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
 
 fn is_busy(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -260,6 +262,7 @@ fn index_one(
             }
             f(&tx)?;
             tx.commit()?;
+            std::thread::sleep(BATCH_PAUSE);
             Ok(true)
         };
         if !step(&|t| delete_hours(t, hour, hour + 1))? {
@@ -287,6 +290,9 @@ pub fn migrate(dir: &Path, max_hours: Option<usize>) -> Result<Value> {
     let started = Instant::now();
     let db = Connection::open(dir.join("index.sqlite"))?;
     db.busy_timeout(std::time::Duration::from_secs(60))?;
+    // Rollback-journal store: a write that spills its cache takes the exclusive lock
+    // early and blocks readers. Keep a batch in memory until its commit.
+    db.execute_batch("PRAGMA cache_size=-262144")?;
     db.execute_batch(SCHEMA)?;
     let todo: Vec<i64> = db
         .prepare(&format!(
