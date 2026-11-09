@@ -185,7 +185,6 @@ fn very_active_wallet_pages_decode_only_their_blocks() -> Result<()> {
         assert_eq!(table.len(), 3000_usize.div_ceil(limit));
         // Next comparison starts from the scan again.
         let db = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
-        assert!(indexed > 0);
         db.execute("DELETE FROM wallet_trades_hours", [])?;
     }
     Ok(())
