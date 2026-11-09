@@ -1,0 +1,101 @@
+//! Opt-in timers for `examples/wallet_cost.rs` (feature `profile`). Without the
+//! feature every call compiles to nothing.
+#[cfg(feature = "profile")]
+mod on {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub const NAMES: [&str; 11] = [
+        "read_plan(coverage,postings,ready)",
+        "reload_hours",
+        "sealed_plan(sqlite)",
+        "open_files+recheck",
+        "pread",
+        "zstd",
+        "project(packed2)",
+        "words(dictionary)",
+        "select(rows,ops,push)",
+        "finish(batch)",
+        "blocks(count)",
+    ];
+    pub static NS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+    pub static ROWS: AtomicU64 = AtomicU64::new(0);
+    pub fn add(i: usize, t: std::time::Instant) {
+        NS[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    pub fn count(blocks: u64, rows: u64) {
+        NS[10].fetch_add(blocks, Ordering::Relaxed);
+        ROWS.fetch_add(rows, Ordering::Relaxed);
+    }
+    pub fn take() -> Vec<(&'static str, u64)> {
+        let mut v: Vec<_> = NAMES
+            .iter()
+            .zip(&NS)
+            .map(|(n, a)| (*n, a.swap(0, Ordering::Relaxed)))
+            .collect();
+        v.push(("rows decoded(count)", ROWS.swap(0, Ordering::Relaxed)));
+        v
+    }
+}
+#[cfg(feature = "profile")]
+pub use on::{add, count, take};
+
+#[cfg(not(feature = "profile"))]
+#[inline(always)]
+pub fn add(_: usize, _: std::time::Instant) {}
+#[cfg(not(feature = "profile"))]
+#[inline(always)]
+pub fn count(_: u64, _: u64) {}
+#[cfg(not(feature = "profile"))]
+pub fn take() -> Vec<(&'static str, u64)> {
+    Vec::new()
+}
+
+/// What `sealed::read` does to one decompressed frame, without the batch:
+/// projection on `ROW_SPEC`, dictionary words, `Row` and its operations.
+/// Returns the number of normalized operations seen. For layout prototypes.
+pub fn decode_cost(
+    raw: &[u8],
+    positions: Option<&[u32]>,
+    store: &token_history::thp2::Store,
+    external: &mut std::collections::HashMap<u32, String>,
+) -> anyhow::Result<usize> {
+    use anyhow::Context;
+    use std::borrow::Cow;
+    use token_history::packed2::{self, WordRef};
+    let p = packed2::project(raw, positions, &crate::row::ROW_SPEC)?;
+    let mut ids = Vec::new();
+    for item in p.rows.iter().flatten() {
+        crate::row::words(item, &mut ids);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    for &id in &ids {
+        if let WordRef::External(e) = p.word(id)? {
+            if !external.contains_key(&e) {
+                external.insert(e, store.address(e)?);
+            }
+        }
+    }
+    let mut table: std::collections::HashMap<u32, Cow<str>> = Default::default();
+    for id in ids {
+        let text = match p.word(id)? {
+            WordRef::Text(s) => Cow::Borrowed(s),
+            WordRef::Base58(b) => Cow::Owned(bs58::encode(b).into_string()),
+            WordRef::External(e) => Cow::Borrowed(external[&e].as_str()),
+        };
+        table.insert(id, text);
+    }
+    let word = |id: u32| -> anyhow::Result<&str> {
+        table
+            .get(&id)
+            .map(|s| s.as_ref())
+            .context("dictionary word")
+    };
+    let mut n = 0;
+    for item in p.rows.iter().flatten() {
+        let row = crate::row::from_item(item, &word)?;
+        let mut ops = Vec::new();
+        let _ = row.ops(&mut ops);
+        n += ops.len();
+    }
+    Ok(n)
+}

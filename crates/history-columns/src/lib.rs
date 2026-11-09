@@ -42,6 +42,8 @@ use token_history::{
 };
 
 mod batch;
+#[doc(hidden)]
+pub mod profile;
 mod row;
 mod sealed;
 pub mod snapshot;
@@ -203,7 +205,9 @@ impl ColumnsReader {
     }
 
     fn read_with(&self, c: &mut Conn, t: &Target, r: &ReadRequest) -> ReadResult {
+        let t0 = std::time::Instant::now();
         let plan = self.plan(c, t).map_err(read_error)?;
+        profile::add(0, t0);
         require(&plan.coverage, r.allow_partial)?;
         let (first, last) = (
             t.since.div_euclid(HOUR) - 1,
@@ -260,7 +264,10 @@ impl ColumnsReader {
                 ));
             }
             let complete = skipped == 0 && hour_complete(&plan.coverage, hour, t.since, t.until);
-            return Ok(Some(scan.finish(hour, source, complete)));
+            let t0 = std::time::Instant::now();
+            let batch = scan.finish(hour, source, complete);
+            profile::add(9, t0);
+            return Ok(Some(batch));
         }
         Ok(None)
     }
@@ -284,7 +291,9 @@ impl ColumnsReader {
             .db
             .query_row("PRAGMA data_version", [], |r| r.get(0))?;
         if c.version != Some(version) {
+            let t0 = std::time::Instant::now();
             reload_hours(&mut c.store)?;
+            profile::add(1, t0);
             c.version = Some(version);
         }
         let s = &c.store;

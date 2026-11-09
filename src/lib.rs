@@ -11,3 +11,4 @@ pub mod store;
 
 pub mod thp2;
 pub mod wallet_trades;
+pub mod wallet_file;

@@ -216,8 +216,18 @@ pub(crate) fn hour(
     let Some(id) = id else {
         return Ok(Some(Scan::new(t)));
     };
+    // PROTOTYPE: the wallet-sorted copy of the hour, when present.
+    if t.wallet && std::env::var("THP2_WALLET_FILE").as_deref() != Ok("0") {
+        if let Some(scan) = wallet_file_hour(c, dir, t, hour, id, external)? {
+            return Ok(scan);
+        }
+    }
     for _ in 0..ATTEMPTS {
-        let Some(plan) = plan(&c.store.db, t, hour, id, table)? else {
+        let t0 = std::time::Instant::now();
+        let plan = plan(&c.store.db, t, hour, id, table)?;
+        crate::profile::add(2, t0);
+        let t0 = std::time::Instant::now();
+        let Some(plan) = plan else {
             return Ok(None);
         };
         let hdir = dir.join("hours").join(&plan.revision.0);
@@ -240,6 +250,7 @@ pub(crate) fn hour(
         if revision(&c.store.db, hour)?.as_ref() != Some(&plan.revision) {
             continue;
         }
+        crate::profile::add(3, t0);
         let mut scan = Scan::new(t);
         read(
             &c.store,
@@ -273,13 +284,18 @@ fn read(
     let w = plan.width;
     for b in &plan.blocks {
         ensure!(b.length <= FRAME_LIMIT, "block length");
+        let t0 = std::time::Instant::now();
         let mut compressed = vec![0; b.length as usize];
         blocks.read_exact_at(&mut compressed, b.offset)?;
+        crate::profile::add(4, t0);
+        let t0 = std::time::Instant::now();
         let mut d = zstd::stream::read::Decoder::new(compressed.as_slice())?;
         d.window_log_max(27)?;
         let mut raw = Vec::new();
         (&mut d).take(FRAME_LIMIT + 1).read_to_end(&mut raw)?;
         ensure!(raw.len() as u64 <= FRAME_LIMIT, "block decode limit");
+        crate::profile::add(5, t0);
+        crate::profile::count(1, b.rows as u64);
         ensure!(packed2::row_count(&raw)? == b.rows as usize, "block rows");
         if let Some(p) = b
             .positions
@@ -305,7 +321,11 @@ fn read(
                 .as_ref()
                 .map(|s| &s[pos as usize * w..(pos as usize + 1) * w])
         };
-        match packed2::project(&raw, b.positions.as_deref(), &ROW_SPEC) {
+        let t0 = std::time::Instant::now();
+        let projected = packed2::project(&raw, b.positions.as_deref(), &ROW_SPEC);
+        crate::profile::add(6, t0);
+        let t0 = std::time::Instant::now();
+        match projected {
             Ok(projection) => {
                 // Each dictionary word the rows use, resolved once.
                 let mut ids = Vec::new();
@@ -344,7 +364,10 @@ fn read(
                         .context("missing root value")?;
                     row::from_item(item, &word)
                 };
+                crate::profile::add(7, t0);
+                let t0 = std::time::Instant::now();
                 select(t, hour, plan, b, &rows, &sig, scan)?;
+                crate::profile::add(8, t0);
             }
             // A layout the projection does not read: decode the block in full,
             // as `Store::block` does (signature included by `expand_stored`).
@@ -405,4 +428,144 @@ fn select<'r>(
         }
     }
     Ok(())
+}
+
+/// PROTOTYPE: one sealed hour of a wallet from `hours/<h>/wallets.t2`.
+/// `Ok(None)`: no wallet file for this revision, the caller reads the blocks.
+fn wallet_file_hour(
+    c: &mut crate::Conn,
+    dir: &Path,
+    t: &Target,
+    hour: i64,
+    id: u32,
+    external: &mut HashMap<u32, String>,
+) -> Result<Option<Option<Scan>>> {
+    use token_history::wallet_file::{At, NAME, WalletFile};
+    for _ in 0..ATTEMPTS {
+        let t0 = std::time::Instant::now();
+        let Some(rev) = revision(&c.store.db, hour)? else {
+            return Ok(Some(None));
+        };
+        let w = width(rev.1, rev.4).context("signature width")?;
+        crate::profile::add(2, t0);
+        let t0 = std::time::Instant::now();
+        let hdir = dir.join("hours").join(&rev.0);
+        let wf = match WalletFile::open(&hdir.join(NAME)) {
+            Ok(f) => f,
+            Err(e)
+                if e.downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let sigs = if t.with_signatures && w > 0 {
+            match File::open(hdir.join("sigs.bin")) {
+                Ok(f) => Some(f),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            None
+        };
+        if revision(&c.store.db, hour)?.as_ref() != Some(&rev) {
+            continue;
+        }
+        let entries = wf.lookup(id)?;
+        crate::profile::add(3, t0);
+        let mut scan = Scan::new(t);
+        let mut by_frame: std::collections::BTreeMap<u32, Vec<At>> = Default::default();
+        for e in entries {
+            by_frame.entry(e.frame).or_default().push(e);
+        }
+        let mut row_start: HashMap<u32, u64> = HashMap::new();
+        if sigs.is_some() {
+            let mut st = c
+                .store
+                .db
+                .prepare_cached("SELECT row_start FROM blocks WHERE hour=?1 AND id=?2")?;
+            for e in by_frame.values().flatten() {
+                if let Entry::Vacant(v) = row_start.entry(e.blk) {
+                    v.insert(st.query_row(params![hour, e.blk], |r| r.get(0))?);
+                }
+            }
+        }
+        for (frame, ats) in &by_frame {
+            let t0 = std::time::Instant::now();
+            let raw = wf.frame(*frame)?;
+            crate::profile::add(5, t0);
+            crate::profile::count(1, packed2::row_count(&raw)? as u64);
+            let sig_of = |a: &At| -> Result<Option<Vec<u8>>> {
+                match &sigs {
+                    Some(f) => {
+                        let mut s = vec![0; w];
+                        f.read_exact_at(&mut s, (row_start[&a.blk] + a.blk_pos as u64) * w as u64)?;
+                        Ok(Some(s))
+                    }
+                    None => Ok(None),
+                }
+            };
+            let mut positions: Vec<u32> = ats.iter().map(|a| a.pos).collect();
+            positions.sort_unstable();
+            positions.dedup();
+            let t0 = std::time::Instant::now();
+            let projected = packed2::project(&raw, Some(&positions), &ROW_SPEC);
+            crate::profile::add(6, t0);
+            match projected {
+                Ok(projection) => {
+                    let t0 = std::time::Instant::now();
+                    let mut ids = Vec::new();
+                    for item in projection.rows.iter().flatten() {
+                        row::words(item, &mut ids);
+                    }
+                    ids.sort_unstable();
+                    ids.dedup();
+                    for &i in &ids {
+                        if let WordRef::External(e) = projection.word(i)?
+                            && let Entry::Vacant(v) = external.entry(e)
+                        {
+                            v.insert(c.store.address(e)?);
+                        }
+                    }
+                    let ext = &*external;
+                    let mut table: HashMap<u32, Cow<str>> = HashMap::with_capacity(ids.len());
+                    for i in ids {
+                        let text = match projection.word(i)? {
+                            WordRef::Text(s) => Cow::Borrowed(s),
+                            WordRef::Base58(b) => Cow::Owned(bs58::encode(b).into_string()),
+                            WordRef::External(e) => Cow::Borrowed(ext[&e].as_str()),
+                        };
+                        table.insert(i, text);
+                    }
+                    let word = |i: u32| -> Result<&str> {
+                        table.get(&i).map(|s| s.as_ref()).context("dictionary word")
+                    };
+                    crate::profile::add(7, t0);
+                    let t0 = std::time::Instant::now();
+                    for a in ats {
+                        let item = projection.rows[a.pos as usize]
+                            .as_ref()
+                            .context("missing root value")?;
+                        let r = row::from_item(item, &word)?;
+                        let s = sig_of(a)?;
+                        scan.row(t, hour, &r, (a.blk, a.blk_pos), s.as_deref())?;
+                    }
+                    crate::profile::add(8, t0);
+                }
+                Err(e) if e.is::<packed2::SparseProjection>() => {
+                    let decoded = packed2::decode_with(&raw, &|e| c.store.address(e))?;
+                    for a in ats {
+                        let v = expand_stored(decoded[a.pos as usize].clone(), &[])?;
+                        let r = row::from_value(&v)?;
+                        let s = sig_of(a)?;
+                        scan.row(t, hour, &r, (a.blk, a.blk_pos), s.as_deref())?;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        return Ok(Some(Some(scan)));
+    }
+    Err(Changed.into())
 }
