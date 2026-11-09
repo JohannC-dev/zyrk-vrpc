@@ -62,15 +62,13 @@ fn main() -> Result<()> {
     for r in groups.iter().flatten() {
         for (k, v) in r.as_object().unwrap() {
             *top.entry(k.clone()).or_default() += 1;
-            if k == "breakdown" {
-                if let Some(a) = v.as_array() {
-                    *ops_hist.entry(a.len()).or_default() += 1;
-                    for op in a {
-                        if let Some(o) = op.as_object() {
-                            for k in o.keys() {
-                                *sub.entry(k.clone()).or_default() += 1;
-                            }
-                        }
+            if k == "breakdown"
+                && let Some(a) = v.as_array()
+            {
+                *ops_hist.entry(a.len()).or_default() += 1;
+                for o in a.iter().filter_map(|op| op.as_object()) {
+                    for k in o.keys() {
+                        *sub.entry(k.clone()).or_default() += 1;
                     }
                 }
             }

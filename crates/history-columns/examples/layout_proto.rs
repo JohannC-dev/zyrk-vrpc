@@ -10,6 +10,12 @@
 //!   about F rows, full row or only the fields the column reader needs.
 //!
 //!   cargo run --release -p history-columns --example layout_proto -- STORE HOUR... -- WALLET... -- MINT...
+// Research benchmark kept as measured: style lints only.
+#![allow(
+    clippy::collapsible_if,
+    clippy::type_complexity,
+    clippy::needless_range_loop
+)]
 use anyhow::{Context, Result};
 use history_columns::profile::decode_cost;
 use rusqlite::Connection;

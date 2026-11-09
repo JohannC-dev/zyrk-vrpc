@@ -358,7 +358,7 @@ impl Builder {
         f.sync_all()?;
         written.bytes = f.metadata()?.len();
         drop(f);
-        fs::rename(&tmp, path)?;
+        crate::thp2::rename_durable(&tmp, path)?;
         fs::remove_file(&self.spill_path).ok();
         Ok(written)
     }
@@ -437,6 +437,10 @@ impl Postings {
     }
 }
 
+/// Called by `WalletFile::walk` for each wallet of a chunk, with a closure
+/// that parses its postings; returns whether to stop.
+type Visit<'a> = dyn FnMut(u32, &mut dyn FnMut() -> Result<Postings>) -> Result<bool> + 'a;
+
 pub struct WalletFile {
     file: File,
     frames: Vec<(u64, u32)>,
@@ -493,14 +497,29 @@ impl WalletFile {
             frames.iter().all(|f| inside(f.0, f.1)) && chunks.iter().all(|c| inside(c.2, c.3)),
             "wallet file offsets"
         );
+        // Counters bounded by what the file can hold: a chunk decompresses to
+        // PART_LIMIT bytes at most, an entry takes 4 bytes at least.
+        let (wallets, entries, copied) = (u64_at(16), u64_at(24), u64_at(32));
+        let max_entries = nc as u64 * (PART_LIMIT as u64 / 4);
+        ensure!(
+            entries <= max_entries
+                && wallets <= entries
+                && copied <= entries
+                && copied <= nf as u64 * FRAME_ROWS as u64
+                && chunks
+                    .windows(2)
+                    .all(|w| w[0].0 < w[1].0 && w[0].1 <= w[1].1)
+                && chunks.iter().all(|c| c.1 <= copied),
+            "wallet file counters"
+        );
         Ok(WalletFile {
             file,
             frames,
             chunks,
             revision: t[size - 32..].try_into().unwrap(),
-            wallets: u64_at(16),
-            entries: u64_at(24),
-            copied: u64_at(32),
+            wallets,
+            entries,
+            copied,
             level: u32_at(52) as i32,
         })
     }
@@ -521,11 +540,7 @@ impl WalletFile {
     }
 
     /// Parses chunk `k`, calling `each(wallet, postings)` until it returns true.
-    fn walk(
-        &self,
-        k: usize,
-        each: &mut dyn FnMut(u32, &mut dyn FnMut() -> Result<Postings>) -> Result<bool>,
-    ) -> Result<()> {
+    fn walk(&self, k: usize, each: &mut Visit) -> Result<()> {
         let (first, first_copy, ..) = self.chunks[k];
         let d = self.chunk(k)?;
         let mut r = Cursor(&d);
@@ -536,7 +551,16 @@ impl WalletFile {
                 .context("wallet id")?;
             let head = r.uint()?;
             let (n, copied) = (head >> 1, head & 1 == 1);
-            ensure!(n > 0 && n <= self.entries, "wallet file entry count");
+            // Each entry takes four varints, a byte each at least: a count
+            // larger than the chunk's bytes is corruption, not an allocation.
+            ensure!(
+                n > 0 && n <= self.entries && n <= (r.0.len() / 4) as u64,
+                "wallet file entry count"
+            );
+            ensure!(
+                !copied || copy.checked_add(n).is_some_and(|e| e <= self.copied),
+                "wallet file copy count"
+            );
             let start = r.0;
             let mut parsed = None;
             let mut read = || -> Result<Postings> {
@@ -555,7 +579,7 @@ impl WalletFile {
                     ensure!(t >= 0, "timestamp");
                     ts.push(match t {
                         0 => None,
-                        t => Some(i64::try_from(unzigzag(t as u64 - 1))?),
+                        t => Some(i64::try_from(unzigzag(u64::try_from(t - 1)?))?),
                     });
                     entries.push((u32::try_from(blk).context("block id")?, pos));
                     lines.push((line as u64).checked_sub(1));
@@ -689,7 +713,7 @@ pub fn recompress(path: &Path, level: i32) -> Result<(u64, u64)> {
             "recompressed wallet frame differs"
         );
     }
-    fs::rename(&tmp, path)?;
+    crate::thp2::rename_durable(&tmp, path)?;
     Ok((old, new))
 }
 
@@ -740,22 +764,29 @@ pub fn build_file(store: &Store, plan: &HourFiles, out: &Path, level: i32) -> Re
 /// (rename), unless the hour changed meanwhile. Only reads the index, in
 /// short transactions. `Ok(None)`: the hour is gone or was replaced while
 /// being read (a seal writes its own file).
+///
+/// A repair replaces the hour's directory, so the temporary file, written in
+/// it, disappears and the rename fails. The revision is checked again just
+/// before and just after the rename: an hour replaced in between counts as
+/// changed. Even then the file installed carries the revision it was built
+/// from, which readers compare with the hour's: a stale file is never read,
+/// the hour is scanned instead until the next run rebuilds it.
 pub fn build_from_blocks(store: &Store, hour: i64, level: i32) -> Result<Option<Written>> {
     let Some(plan) = store.hour_files(hour)? else {
         return Ok(None);
     };
     let hdir = store.directory().join("hours").join(&plan.name);
     let tmp = hdir.join("wallets.build.t2");
+    let current = |store: &Store| -> Result<bool> {
+        Ok(crate::thp2::hour_row(&store.db, hour)?.is_some_and(|r| r.revision() == plan.revision))
+    };
     let built = (|| -> Result<Written> {
         let w = build_file(store, &plan, &tmp, level)?;
         // Installed only if the hour still has the revision it was read at.
-        match store.hour_files(hour)? {
-            Some(now) if now.revision == plan.revision => {
-                fs::rename(&tmp, hdir.join(NAME))?;
-                Ok(w)
-            }
-            _ => bail!(Changed),
-        }
+        ensure!(current(store)?, Changed);
+        crate::thp2::rename_durable(&tmp, &hdir.join(NAME))?;
+        ensure!(current(store)?, Changed);
+        Ok(w)
     })();
     match built {
         Ok(w) => Ok(Some(w)),
@@ -829,5 +860,53 @@ impl Cursor<'_> {
             }
         }
         bail!("varint")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file whose single directory chunk holds `dir` (raw varints), with
+    /// the footer counters given.
+    fn forged(dir: &[u8], entries: u64, copied: u64) -> Result<tempfile::NamedTempFile> {
+        let mut f = tempfile::NamedTempFile::new()?;
+        let c = zstd::bulk::compress(dir, 1)?;
+        f.write_all(&c)?;
+        let w = Written {
+            wallets: 1,
+            entries,
+            copied,
+            ..Default::default()
+        };
+        write_tail(
+            &mut f,
+            c.len() as u64,
+            &[],
+            &[(0, 0, 0, c.len() as u32)],
+            &[0; 32],
+            &w,
+            1,
+        )?;
+        Ok(f)
+    }
+
+    #[test]
+    fn a_forged_entry_count_is_refused_without_allocating() -> Result<()> {
+        // Wallet 0 with 16 M entries (within the footer) in a 4-byte chunk.
+        let mut dir = Vec::new();
+        packed2::uint(&mut dir, 0);
+        packed2::uint(&mut dir, (16u128 << 20) << 1);
+        packed2::uint(&mut dir, 0);
+        let f = forged(&dir, 16 << 20, 0)?;
+        let wf = WalletFile::open(f.path())?;
+        assert!(wf.lookup(0).is_err());
+        assert!(wf.all().is_err());
+        // Footer counters beyond what the file can hold: refused at open.
+        let f = forged(&dir, u64::MAX / 2, 0)?;
+        assert!(WalletFile::open(f.path()).is_err());
+        let f = forged(&dir, 10, 11)?;
+        assert!(WalletFile::open(f.path()).is_err());
+        Ok(())
     }
 }

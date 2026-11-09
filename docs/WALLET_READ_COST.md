@@ -27,7 +27,7 @@ redémarrage, aucun déploiement. Les prototypes tournent en local, sur
   - résultats identiques, octet pour octet, sur 18 combinaisons de wallet, de
     fenêtre et de sens achat/vente.
 - **90 jours de rétention tiennent sous 200 Go.** Mesure finale après la
-  refonte : **≈ 146 Go** (§ 9.6). Le design d'avant donnerait
+  refonte : **≈ 146 Go** (§ 9.6), redécoupe des anciennes heures comprise. Le design d'avant donnerait
   environ 183 Go à 90 jours, sans marge. L'architecture cible tient en
   **environ 139 Go**, tout en rendant les lectures de wallet 10 à 20 fois moins
   chères. Une variante « stockage minimum » descend à environ 92 Go.
@@ -474,9 +474,9 @@ droits, je ne l'ai pas contourné.
 | P3 | 2 048 lignes au plus par token et par bloc (`MAX_BLOCK_ROWS`), collecteur et `build` | `history2.rs`, `writer.rs`, `archives.rs` |
 | P1 + P2a | `hours/<h>/wallets.t2` : postings de tous les wallets (bloc, rang, ligne fournisseur, horodatage) + copie des wallets actifs (≥ 20 lignes dans l'heure), écrit au scellement avant la ligne `hours` ; `wallet_trades*` et `wallet_days` supprimés du code | `src/wallet_file.rs`, `seal_hour` |
 | lecteurs | funrun (`history_columns::sealed`) et HTTP (`Store::wallet_rows`, `query::page`) lisent `wallets.t2` ; sans fichier courant, tous les blocs de l'heure | |
-| reconstruction | `history2 build-wallet-files` : reprenable, lecture seule de l'index, écriture + renommage, basse priorité, zstd 19 pour les heures de plus de 48 h ; couvre toute heure sans fichier (10–24 octobre compris) | `maintenance.rs` |
+| passage au format v2 | `history2 upgrade-hours` (alias `build-wallet-files`) : une lecture par heure pour **redécouper les blocs existants à 2 048 lignes**, construire `wallets.t2` et passer en zstd 19 les heures de plus de 48 h ; un commit court par heure, reprenable, basse priorité ; couvre toutes les heures (10–24 octobre compris) | `maintenance.rs` (`upgrade_hour`) |
 | nettoyage | `history2 drop-wallet-tables` : copie compacte de l'index sans les anciennes tables, puis renommage (remplace `DROP` + `VACUUM`) | `maintenance.rs` |
-| P4 | recompression zstd 19 des heures de plus de 48 h, en tâche de fond basse priorité dans le materializer (après l'étape précédente), nouveau fichier `blocks-z19.t2` puis commit court ; `history2 recompress` à la main | `maintenance.rs` |
+| P4 | recompression zstd 19 des heures de plus de 48 h qui ne le sont pas encore, en tâche de fond basse priorité dans le materializer (après le retrait des tables), nouveau fichier au nom unique puis commit court ; heure en échec sautée avec délai croissant ; `history2 recompress` à la main | `maintenance.rs` |
 | rétention | 90 jours par défaut ; par heure et par petites transactions | `ingestion.rs`, `prune_days` |
 | écriture | `token_days` : une ligne par (token, jour, heure), écrite par lots de 500 avant la publication de l'heure ; trames zstd qui portent leur taille (décodage sans fenêtre) | `thp2.rs`, `append_hour` |
 
@@ -528,10 +528,9 @@ heure).
 | token au 10 % | 1,0 ms | 1,0 ms |
 | token médian | 1,5 ms | 1,4 ms |
 
-Le petit wallet ne gagne rien sur ces heures, découpées en blocs de 8 192
-lignes avant P3 : il lit toujours ses 46 blocs. Les heures scellées avec P3
-(2 048 lignes) le rendront environ deux fois plus rapide (§ 5.2, non remesuré
-de bout en bout).
+Le petit wallet ne gagne rien tant que ces heures gardent leurs blocs de
+8 192 lignes : il lit toujours ses 46 blocs. `upgrade-hours` les redécoupe à
+2 048 lignes : 135 → 69 ms (§ 9.7).
 
 HTTP, toutes les pages des 3 fenêtres en `operations` puis `buys` (une passe) :
 
@@ -576,10 +575,11 @@ entrées).
 | Étape | Mesure locale | Estimation prod |
 | --- | ---: | ---: |
 | mise à niveau v0 → v1 au premier démarrage du collecteur (une transaction, lecteurs en attente) | 14,6 s pour 2,3 M lignes `token_days` | 20 à 40 s, une fois |
-| `build-wallet-files`, par heure (zstd 19) | 39 s CPU sur un cœur, 208 Mo de RAM | — |
-| `build-wallet-files`, 24 h | 1 135 s (1 worker), 269 s (4 workers, 666 Mo) | 729 h × 39 s × 1,3 ≈ **10 h CPU** : ≈ 5 h avec 2 workers, ≈ 2 h 40 avec 4 si les cœurs sont libres |
-| `drop-wallet-tables` | 5,8 s (index local 1,8 Go → 0,89 Go) ; 38,7 s à l'échelle de la prod (4,35 → 2,09 Go), lecteurs jamais bloqués (0,4 ms au pire) | ≈ 1 à 2 min, collecteur arrêté ; ≈ 3 Go libres nécessaires |
-| recompression P4 | 15,6 s CPU par heure ; blocs **−5,06 %** (1 072 → 1 018 Mo) | 729 h × 15,6 s × 1,3 ≈ 4 h de CPU, étalées en tâche de fond (une heure par passe) |
+| `upgrade-hours` (découpe + `wallets.t2` + zstd 19), par heure | **72 s CPU** | ≈ 94 s |
+| `upgrade-hours`, 24 h | 906 s avec 2 workers (1 724 s CPU, 440 Mo de RAM au plus) | 729 h × 72 s × 1,3 ≈ **19 h CPU** : **≈ 9 h 30 avec 2 workers**, ≈ 4 h 45 avec 4 si les cœurs sont libres |
+| `wallets.t2` seul (heures déjà découpées), par heure | 39 s CPU sur un cœur, 208 Mo de RAM | — |
+| `drop-wallet-tables` | 5,8 s (index local 1,8 Go → 0,89 Go) ; 38,7 s à l'échelle de la prod (4,35 → 2,09 Go), lecteurs jamais bloqués (0,4 ms au pire) | ≈ 1 à 2 min, collecteur arrêté ; ≥ 5 Go libres (la commande vérifie) |
+| recompression P4 seule | 15,6 s CPU par heure ; blocs **−5,06 %** (1 072 → 1 018 Mo) | ne reste que pour les heures de moins de 48 h à l'étape 2 : quelques minutes |
 
 ### 9.6 Stockage à 90 jours
 
@@ -588,13 +588,13 @@ ratios mesurés ici :
 
 | Partie | Calcul | Go |
 | --- | --- | ---: |
-| blocs | 83,4 × 1,022 (P3) × 0,949 (P4 mesuré) | 80,9 |
-| `wallets.t2` | 0,649 × 38,6 Mo/h × 2 160 h (mesuré : 696 Mo pour 1 072 Mo de blocs) | 54,1 |
+| blocs | 83,4 × 0,965 (P3 + P4 mesurés ensemble : 1 072 → 1 034 Mo) | 80,4 |
+| `wallets.t2` | 0,646 × 38,6 Mo/h × 2 160 h (mesuré : 692 Mo pour 1 072 Mo de blocs) | 53,9 |
 | `token_days` par heure | 5,2 × 1,35 (mesuré : 40,6 Mo pour 24 h contre 30 Mo en lignes par jour) | 7,0 |
 | `keys` + `addrs.bin` | inchangé | 2,8 |
 | live (heure ouverte + 2 h de journaux scellés) | | 0,6 |
 | `tmp` transitoire, signatures, `blocks`/`hours`, funrun | | 0,8 |
-| **Total** | | **≈ 146 Go** |
+| **Total** | | **≈ 145,5 Go** |
 
 C'est 7 Go de plus que l'estimation du § 6 (139 Go) : `wallets.t2` pèse 54 Go
 au lieu de 48, parce que son répertoire porte maintenant la ligne fournisseur
@@ -602,7 +602,45 @@ et l'horodatage de chaque entrée (≈ +4 Mo/h, nécessaires pour que les pages
 HTTP restent bon marché sur les gros bots), et `token_days` par heure coûte
 1,8 Go de plus. La marge sous 200 Go est de 54 Go.
 
-### 9.7 Pistes « futures » du rapport
+### 9.7 Redécoupe des heures existantes à 2 048 lignes
+
+`upgrade-hours` redécoupe aussi les heures scellées avant P3, dans la même
+passe que `wallets.t2` : les blocs de plus de 2 048 lignes (une tranche d'un
+token) sont coupés en morceaux consécutifs, les lignes gardent leur ordre
+(`sigs.bin` reste valable), `token_days` et `wallets.t2` suivent dans le même
+commit court. Mesures sur les 24 heures réelles (meilleur de 5, fenêtre de
+24 h, funrun `read_hour`) :
+
+| Lecture | Ancienne prod, sans `wallet_trades` (cas du 10–24 octobre) | `wallets.t2`, blocs de 8 192 | `wallets.t2`, blocs de 2 048 |
+| --- | ---: | ---: | ---: |
+| `5nG…` (77 lignes) | 556 ms | 118 ms | **69 ms** |
+| `GufT…` (15) | 229 ms | 45 ms | **18 ms** |
+| `FV8T…` (66) | 418 ms | 87 ms | **55 ms** |
+| `6Jr6…` (146) | 346 ms | 55 ms | **48 ms** |
+| `7YdC…` (477) | 239 ms | 13 ms | **11 ms** |
+| `Cn79…` (1 664) | 1 052 ms | 15 ms | **14 ms** |
+| `haqq…` (13 427) | 5 079 ms | 61 ms | **56 ms** |
+| plus gros token (288 124) | 775 ms | 764 ms | **753 ms** |
+| token au 1 % (4 978) | 15,0 ms | 14,2 ms | 16,0 ms |
+
+- Les petits wallets lisent leurs blocs (pas de copie sous 20 lignes par
+  heure) : la découpe divise leur coût par 1,6 à 2,5. Par rapport à la prod
+  actuelle sur les heures sans `wallet_trades`, le gain est de **×8 à ×13**
+  pour les petits wallets et ×90 pour le bot.
+- Le plus gros token n'est pas plus lent ; le token au 1 % prend 1,8 ms de
+  plus (+13 %, plus de trames à décompresser pour ses 2 heures).
+- **Égalité** : les 435 cas du § 9.2 donnent les mêmes empreintes avant et
+  après découpe, et la version avant découpe est identique octet pour octet
+  à la référence de l'ancien binaire.
+- **Taille** : 1 072 Mo (zstd 9, 8 192) → 1 034 Mo (zstd 19, 2 048), soit
+  +1,6 % par rapport à zstd 19 sans découpe (1 018 Mo) ; à 90 jours, la
+  découpe coûte ≈ +1,3 Go. La table `blocks` passe de 19 067 à 24 215 lignes
+  (+27 %), soit quelques Mo sur 90 jours.
+- **Coût** : 72 s de CPU par heure pour la passe complète (découpe, vérification
+  de chaque morceau, `wallets.t2`, zstd 19), 440 Mo de RAM pour 2 workers.
+  Prod : ≈ 9 h 30 avec 2 workers pour 729 heures.
+
+### 9.8 Pistes « futures » du rapport
 
 Aucune n'est implémentée : aucune n'est à la fois simple et mesurée sûre.
 - P5 (blocs de 128 lignes + dictionnaire), P6 (packed3), P7 (codage prédictif) :
@@ -616,7 +654,7 @@ Aucune n'est implémentée : aucune n'est à la fois simple et mesurée sûre.
 - WAL pour SQLite : il éviterait toute attente des lecteurs, mais `token-api`
   monte le volume en lecture seule ; à étudier séparément.
 
-### 9.8 Ce qui reste incertain
+### 9.9 Ce qui reste incertain
 
 - Les durées de prod sont extrapolées (×1,3) ; le disque de la prod, plus
   lent et déjà sous ~12 % de pression d'E/S, allongera surtout les commits.

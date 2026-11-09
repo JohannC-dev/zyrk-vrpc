@@ -69,10 +69,10 @@ pub fn decode_cost(
     ids.sort_unstable();
     ids.dedup();
     for &id in &ids {
-        if let WordRef::External(e) = p.word(id)? {
-            if !external.contains_key(&e) {
-                external.insert(e, store.address(e)?);
-            }
+        if let WordRef::External(e) = p.word(id)?
+            && let std::collections::hash_map::Entry::Vacant(v) = external.entry(e)
+        {
+            v.insert(store.address(e)?);
         }
     }
     let mut table: std::collections::HashMap<u32, Cow<str>> = Default::default();

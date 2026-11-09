@@ -2,7 +2,7 @@
 //! indexes and exact minute aggregates, rebuilt from a verified THP1 dataset.
 //! Provider order only; no chain order or finality is inferred.
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -321,6 +321,10 @@ fn seal_hour(
         &mut |k| Some(dict_id(dict, k.to_vec())),
     )?;
     r.wallet_file_seconds += t.elapsed().as_secs_f64();
+    // The hour's directory and files survive a power loss before its index
+    // row is committed.
+    token_history::thp2::sync_dir(&hdir)?;
+    token_history::thp2::sync_dir(&out.join("hours"))?;
     fs::remove_dir(&tmp)?;
     source_hashes.sort_unstable();
     out_hashes.sort_unstable();
@@ -1481,6 +1485,32 @@ fn record_archive_coverage(dir: &Path, db: &Connection, h: i64) -> Result<()> {
     Ok(())
 }
 
+/// Removes the sealed journals moved more than `keep_ms` ago (mtime set at
+/// the move): an hour sealed late keeps its journal as long as any other.
+fn prune_sealed_journals(sealed: &Path, keep_ms: i64) -> Result<u64> {
+    let mut removed = 0;
+    let Ok(rd) = fs::read_dir(sealed) else {
+        return Ok(0);
+    };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let age = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map_or(0, |d| d.as_millis() as i64);
+        if n.strip_suffix(".jsonl.zst")
+            .is_some_and(|n| hour_id(n).is_ok())
+            && age > keep_ms
+        {
+            fs::remove_file(e.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// Materializes one recent journal and one repair, then performs retention.
 fn writer_pass(
     dir: &Path,
@@ -1594,23 +1624,20 @@ fn writer_pass(
                 "index_seconds": t1.elapsed().as_secs_f64()})
             );
         }
-        // Kept for the serving consumer (token-api) for SEALED_KEEP_MS, then pruned.
+        // Kept for the serving consumer (token-api) for SEALED_KEEP_MS after
+        // its move, then pruned: the move time is the file's mtime.
         let sealed = jdir.join("sealed");
         fs::create_dir_all(&sealed)?;
-        fs::rename(&path, sealed.join(format!("{name}.jsonl.zst")))?;
+        let moved = sealed.join(format!("{name}.jsonl.zst"));
+        fs::rename(&path, &moved)?;
+        File::options()
+            .write(true)
+            .open(&moved)?
+            .set_modified(std::time::SystemTime::now())?;
         // Yield to archive catch-up between completed live hours.
         break;
     }
-    if let Ok(rd) = fs::read_dir(jdir.join("sealed")) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if let Some(h) = n.strip_suffix(".jsonl.zst").and_then(|n| hour_id(n).ok())
-                && (h + 1) * HOUR_MS + SEALED_KEEP_MS < now_ms()
-            {
-                fs::remove_file(e.path())?;
-            }
-        }
-    }
+    prune_sealed_journals(&jdir.join("sealed"), SEALED_KEEP_MS)?;
     // Gap repair: hours touched by a live gap are replaced by their archive
     // once sealed and published (requests appended by the ingester).
     let lv = dir.join("live");
@@ -2034,6 +2061,9 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
 /// lies outside it (checked).
 fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
     let mut s = Store::open(dir)?;
+    // Per hour and mint, the rejected operations the hour counted in a
+    // whole-day row (its minutes go; so must its share of the counter).
+    let mut skipped: HashMap<(i64, u32), u64> = HashMap::new();
     for name in names {
         let hour = hour_id(name)?;
         let whole_day: bool = s.db.query_row(
@@ -2049,12 +2079,17 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
                 r.get(0)
             })?;
         for b in 0..nblocks {
-            for row in s.block(hour, b)?.1 {
+            for row in s.block(hour, b)?.1.to_vec() {
                 let t = row["timestamp"].as_i64().context("timestamp")?;
                 ensure!(
                     t.div_euclid(HOUR_MS) == hour,
                     "{name} holds an event outside its hour; minute cut would be wrong"
                 );
+                if let Some(id) = s.id(mint_key(&row))? {
+                    let mut c = Curves::default();
+                    c.add_row(&row);
+                    *skipped.entry((hour, id)).or_default() += c.skipped_ops;
+                }
             }
         }
     }
@@ -2087,6 +2122,9 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
                 s.minutes.retain(|m, _| *m < m0 || *m >= m1);
             }
             c.series.retain(|_, s| !s.minutes.is_empty());
+            c.skipped_ops = c
+                .skipped_ops
+                .saturating_sub(skipped.get(&(hour, mint)).copied().unwrap_or(0));
             if nb.is_empty() {
                 t.execute(
                     "DELETE FROM token_days WHERE mint=?1 AND day=?2 AND hod=-1",
@@ -2139,7 +2177,7 @@ fn main() -> Result<()> {
             compare_archive(Path::new(&v[2]), &v[3], Path::new(&v[4]))
         }
         Some("remove-hours") if v.len() >= 4 => remove_hours(Path::new(&v[2]), &v[3..]),
-        Some("build-wallet-files") if v.len() >= 3 => {
+        Some("upgrade-hours" | "build-wallet-files") if v.len() >= 3 => {
             maintenance::build_wallet_files(Path::new(&v[2]), &a)
         }
         Some("recompress") if v.len() >= 3 => maintenance::recompress(Path::new(&v[2]), &a),
@@ -2154,7 +2192,7 @@ fn main() -> Result<()> {
              | drop-sigs OUT [--keep-hours 2] [--now-ms T]\n\
              | live OUT [--url WSS] [--max-seconds N] [--archive-workers N]\n\
              | verify OUT [THP1_DATASET]\n\
-             | build-wallet-files OUT [--workers N] [--max-hours N] [--force]\n\
+             | upgrade-hours OUT [--workers N] [--max-hours N] [--force]   (alias build-wallet-files)\n\
              | recompress OUT [--max-hours N]\n\
              | drop-wallet-tables OUT [--force]"
         ),
@@ -2164,6 +2202,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod storage_v2_tests {
     use super::*;
+    use rusqlite::OptionalExtension;
     use token_history::serve::{http::parse_query, query};
 
     fn wallet(i: u8) -> String {
@@ -2423,17 +2462,26 @@ mod storage_v2_tests {
         // A reader that planned the hour and opened its blocks file before
         // the recompression keeps reading consistent bytes.
         let held = Store::open(d)?.hour_files(base)?.unwrap();
-        // An interrupted recompression left a temporary file: replaced.
+        // An interrupted recompression left a temporary file: swept once stale.
         let h0 = d.join("hours").join(hour_name(base * HOUR_MS));
-        fs::write(
-            h0.join(format!("{}.tmp", maintenance::COLD_BLOCKS)),
-            b"partial",
-        )?;
-        assert!(maintenance::recompress_step(d, &db)?);
-        assert!(maintenance::recompress_step(d, &db)?);
-        assert!(!maintenance::recompress_step(d, &db)?, "nothing left");
+        let stale = h0.join("blocks-z19-dead.t2.tmp");
+        fs::write(&stale, b"partial")?;
+        File::options()
+            .write(true)
+            .open(&stale)?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))?;
+        let original = fs::read(h0.join("blocks.t2"))?;
+        let mut failures = maintenance::Failures::default();
+        assert!(maintenance::recompress_step(d, &db, &mut failures)?);
+        assert!(maintenance::recompress_step(d, &db, &mut failures)?);
+        assert!(
+            !maintenance::recompress_step(d, &db, &mut failures)?,
+            "nothing left"
+        );
+        let cold = blocks_file(&db, base)?;
+        assert!(cold.starts_with(maintenance::COLD_PREFIX), "{cold}");
         assert!(!h0.join("blocks.t2").exists());
-        assert!(h0.join(maintenance::COLD_BLOCKS).exists());
+        assert!(h0.join(&cold).exists());
         let raw = held.raw_block(&held.blocks[0])?;
         assert_eq!(packed2::row_count(&raw)?, held.blocks[0].rows as usize);
         assert_eq!((rows_of(base)?, rows_of(base + 1)?), before_rows);
@@ -2451,10 +2499,65 @@ mod storage_v2_tests {
         ));
         p.insert("cursor".into(), cursor);
         query::wallet_operations(&mut Store::snapshot(d)?, &wallet(3), &p)?;
-        // A crash after the commit left the old file: removed at startup.
+        // A crash after the commit left the old file: removed at startup,
+        // since the file the index names is there.
         fs::write(h0.join("blocks.t2"), b"old")?;
-        assert_eq!(maintenance::sweep_hours(d, &db)?, 1);
-        assert!(!h0.join("blocks.t2").exists());
+        assert_eq!(
+            maintenance::sweep_hours(d, &db)?.files,
+            2,
+            "old file and stale tmp"
+        );
+        assert!(!h0.join("blocks.t2").exists() && !stale.exists());
+
+        // Power loss before the new name reached the disk: the index names
+        // the recompressed file, which is gone, and blocks.t2 is still there.
+        // Nothing is deleted; the hour is pointed back at blocks.t2 and reads
+        // the same.
+        fs::remove_file(h0.join(&cold))?;
+        fs::write(h0.join("blocks.t2"), &original)?;
+        let swept = maintenance::sweep_hours(d, &db)?;
+        assert_eq!((swept.relocated, swept.incidents, swept.files), (1, 0, 0));
+        assert!(h0.join("blocks.t2").exists());
+        assert_eq!(rows_of(base)?, before_rows.0);
+        assert_eq!(every_page(d, since)?, before_pages);
+        // Neither file usable: an incident, both kept, nothing deleted.
+        fs::remove_file(h0.join("blocks.t2"))?;
+        fs::write(h0.join(&cold), b"not the hour")?;
+        let swept = maintenance::sweep_hours(d, &db)?;
+        assert_eq!((swept.relocated, swept.incidents), (0, 1));
+        assert!(h0.join(&cold).exists());
+        // The hour can still be repaired: removed, then sealed again.
+        fs::write(h0.join("blocks.t2"), &original)?;
+        remove_hours(d, &[hour_name(base * HOUR_MS)])?;
+        add(d, &db, &dict, &mut persisted, base, &rows(base, 40, 0))?;
+        assert_eq!(rows_of(base)?, before_rows.0);
+        exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_failing_recompression_is_skipped_and_later_hours_go_on() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        for (h, n) in [(base, 30), (base + 1, 25)] {
+            add(d, &db, &dict, &mut persisted, h, &rows(h, n, 0))?;
+        }
+        // The oldest hour's blocks file is damaged: its recompression fails.
+        let h0 = d.join("hours").join(hour_name(base * HOUR_MS));
+        fs::write(h0.join("blocks.t2"), b"damaged")?;
+        let mut failures = maintenance::Failures::default();
+        assert!(maintenance::recompress_step(d, &db, &mut failures)?);
+        assert!(maintenance::recompress_step(d, &db, &mut failures)?);
+        let files: Vec<String> = db
+            .prepare("SELECT blocks_file FROM hours ORDER BY hour")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(files[0], "blocks.t2");
+        assert!(files[1].starts_with(maintenance::COLD_PREFIX));
+        // Nothing else to do until the failed hour's retry time.
+        assert!(!maintenance::recompress_step(d, &db, &mut failures)?);
         Ok(())
     }
 
@@ -2627,6 +2730,585 @@ mod storage_v2_tests {
         Ok(())
     }
 
+    /// Rewrites an index as version 0 had it: whole-day `token_days`, no
+    /// `hours.blocks_file`.
+    fn downgrade_to_v0(db: &Connection) -> Result<()> {
+        let mut days: BTreeMap<(u32, i64), (Vec<u8>, Curves)> = BTreeMap::new();
+        let rows: Vec<(u32, i64, Vec<u8>, Vec<u8>)> = db
+            .prepare("SELECT mint,day,blocks,curves FROM token_days ORDER BY mint,day,hod")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        for (mint, day, blocks, curves) in rows {
+            let e = days.entry((mint, day)).or_default();
+            e.0.extend(blocks);
+            e.1.merge(Curves::decode(&curves)?);
+        }
+        db.execute_batch(
+            "DROP TABLE token_days;
+             CREATE TABLE token_days(mint INTEGER NOT NULL, day INTEGER NOT NULL, blocks BLOB NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day)) WITHOUT ROWID;
+             CREATE INDEX token_days_day ON token_days(day);
+             ALTER TABLE hours DROP COLUMN blocks_file;
+             PRAGMA user_version=0;",
+        )?;
+        for ((mint, day), (blocks, curves)) in days {
+            db.execute(
+                "INSERT INTO token_days VALUES(?1,?2,?3,?4)",
+                params![mint, day, blocks, curves.encode()?],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// One big mint (two rows in three) and five small ones.
+    fn big_mint_rows(hour: i64, n: u64) -> Vec<Value> {
+        rows(hour, n, 0)
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut r)| {
+                if i % 3 != 0 {
+                    r["mint"] = bs58::encode([99u8; 32]).into_string().into();
+                }
+                r
+            })
+            .collect()
+    }
+
+    /// Every row of every hour (signatures included), in provider order.
+    fn all_rows(d: &Path) -> Result<Vec<Value>> {
+        let mut s = Store::open(d)?;
+        let mut hours: Vec<i64> = s.hours.keys().copied().collect();
+        hours.sort_unstable();
+        let mut v = Vec::new();
+        for h in hours {
+            let ids: Vec<u32> =
+                s.db.prepare("SELECT id FROM blocks WHERE hour=?1 ORDER BY row_start")?
+                    .query_map([h], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+            for b in ids {
+                v.extend(s.block(h, b)?.1.iter().cloned());
+            }
+        }
+        Ok(v)
+    }
+
+    /// Token pages and totals of every mint of the store.
+    fn token_reads(d: &Path, since: i64) -> Result<Vec<Value>> {
+        let s = Store::open(d)?;
+        let mints: Vec<String> =
+            s.db.prepare("SELECT DISTINCT mint FROM token_days")?
+                .query_map([], |r| r.get::<_, u32>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|m| s.address(m))
+                .collect::<Result<_>>()?;
+        drop(s);
+        let mut out = Vec::new();
+        for m in mints {
+            let mut p = parse_query(&format!(
+                "since_ms={since}&until_ms={}&limit=4&allow_partial=true",
+                since + 3 * 24 * 3_600_000
+            ));
+            loop {
+                let mut v = query::token_operations(&mut Store::snapshot(d)?, &m, &p)?;
+                v.as_object_mut().unwrap().remove("workCost");
+                let next = v["nextCursor"].as_str().map(str::to_owned);
+                v.as_object_mut().unwrap().remove("nextCursor");
+                out.push(v);
+                match next {
+                    Some(c) => p.insert("cursor".into(), c),
+                    None => break,
+                };
+            }
+            out.push(query::token_totals(
+                &mut Store::snapshot(d)?,
+                &m,
+                &Default::default(),
+            )?);
+        }
+        Ok(out)
+    }
+
+    /// Wallet pages without cursors (a cut changes the hour's revision, so
+    /// cursors differ; their pages do not).
+    fn pages_without_cursors(d: &Path, since: i64) -> Result<Vec<Vec<Value>>> {
+        let mut v = every_page(d, since)?;
+        for pages in &mut v {
+            for p in pages {
+                p.as_object_mut().unwrap().remove("nextCursor");
+            }
+        }
+        Ok(v)
+    }
+
+    #[test]
+    fn upgrade_hours_cuts_blocks_and_every_read_stays_the_same() -> Result<()> {
+        for whole_days in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let d = dir.path();
+            let base = 500_000 * 24;
+            {
+                let (db, dict, mut persisted) = open_rw(d)?;
+                for (h, n) in [(base, 60), (base + 1, 41), (base + 2, 7)] {
+                    add(d, &db, &dict, &mut persisted, h, &big_mint_rows(h, n))?;
+                }
+                if whole_days {
+                    downgrade_to_v0(&db)?;
+                }
+            }
+            let (db, _dict, _persisted) = open_rw(d)?;
+            let since = base * HOUR_MS;
+            let (rows_before, pages, tokens) = (
+                all_rows(d)?,
+                pages_without_cursors(d, since)?,
+                token_reads(d, since)?,
+            );
+            let max_rows: u32 = db.query_row("SELECT max(rows) FROM blocks", [], |r| r.get(0))?;
+            assert_eq!(max_rows, 8, "sealed at 8 rows per mint and block");
+            // One hour without its wallet file: built in the same pass.
+            fs::remove_file(
+                d.join("hours")
+                    .join(hour_name((base + 1) * HOUR_MS))
+                    .join(wallet_file::NAME),
+            )?;
+            let a = args(&[
+                "history2",
+                "upgrade-hours",
+                "x",
+                "--max-block-rows",
+                "3",
+                "--max-hours",
+                "1",
+            ]);
+            maintenance::build_wallet_files(d, &a)?;
+            assert!(
+                !maintenance::needs_cut(&db, base + 2, 3)?,
+                "newest hour first"
+            );
+            assert!(
+                maintenance::needs_cut(&db, base, 3)?,
+                "resumable: the rest is left"
+            );
+            let a = args(&["history2", "upgrade-hours", "x", "--max-block-rows", "3"]);
+            maintenance::build_wallet_files(d, &a)?;
+            let max_rows: u32 = db.query_row("SELECT max(rows) FROM blocks", [], |r| r.get(0))?;
+            assert_eq!(max_rows, 3);
+            let names: Vec<String> = db
+                .prepare("SELECT blocks_file FROM hours ORDER BY hour")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for (h, n) in [base, base + 1, base + 2].iter().zip(&names) {
+                let hdir = d.join("hours").join(hour_name(h * HOUR_MS));
+                assert!(n.starts_with("blocks-z9-") && hdir.join(n).exists(), "{n}");
+                assert!(!hdir.join("blocks.t2").exists(), "old file deleted");
+            }
+            assert_eq!(all_rows(d)?, rows_before, "same rows, order and signatures");
+            exact(d)?;
+            token_index_exact(d)?;
+            assert_eq!(pages_without_cursors(d, since)?, pages);
+            assert_eq!(token_reads(d, since)?, tokens);
+            // Done: a new run changes nothing.
+            maintenance::build_wallet_files(d, &a)?;
+            let again: Vec<String> = db
+                .prepare("SELECT blocks_file FROM hours ORDER BY hour")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(again, names);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_cut_racing_a_repair_leaves_nothing_behind() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base,
+            &big_mint_rows(base, 50),
+        )?;
+        let hdir = d.join("hours").join(hour_name(base * HOUR_MS));
+        let files = |p: &Path| -> Result<Vec<String>> {
+            let mut v: Vec<String> = fs::read_dir(p)?
+                .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<_>>()?;
+            v.sort();
+            Ok(v)
+        };
+        let before = (files(&hdir)?, fs::read(hdir.join(wallet_file::NAME))?);
+        let store = Store::open(d)?;
+        // The hour is replaced between the plan and the commit.
+        let repaired = || -> Result<()> {
+            db.execute("UPDATE hours SET receipt='repaired' WHERE hour=?1", [base])?;
+            Ok(())
+        };
+        let r =
+            maintenance::upgrade_hour_with(&store, &db, base, 3, wallet_file::LEVEL, &repaired)?;
+        assert!(r.is_none());
+        assert_eq!(
+            (files(&hdir)?, fs::read(hdir.join(wallet_file::NAME))?),
+            before
+        );
+        assert!(maintenance::needs_cut(&db, base, 3)?);
+        assert_eq!(blocks_file(&db, base)?, "blocks.t2");
+        Ok(())
+    }
+
+    fn blocks_file(db: &Connection, hour: i64) -> Result<String> {
+        Ok(
+            db.query_row("SELECT blocks_file FROM hours WHERE hour=?1", [hour], |r| {
+                r.get(0)
+            })?,
+        )
+    }
+
+    fn args(v: &[&str]) -> Args {
+        Args(v.iter().map(|x| x.to_string()).collect())
+    }
+
+    /// Token rows as readers see them equal a recomputation from the blocks:
+    /// per (mint, hour) row counts, and per (mint, day) curves.
+    fn token_index_exact(d: &Path) -> Result<()> {
+        let mut s = Store::open(d)?;
+        let mut hours: Vec<i64> = s.hours.keys().copied().collect();
+        hours.sort_unstable();
+        let mut want_rows: BTreeMap<(u32, i64), u64> = BTreeMap::new();
+        let mut want_curves: BTreeMap<(u32, i64), Curves> = BTreeMap::new();
+        for &h in &hours {
+            // Provider order: blocks by row_start (after a cut, ids are not).
+            let ids: Vec<u32> =
+                s.db.prepare("SELECT id FROM blocks WHERE hour=?1 ORDER BY row_start")?
+                    .query_map([h], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+            for b in ids {
+                for row in s.block(h, b)?.1.to_vec() {
+                    let id = s.id(mint_key(&row))?.unwrap();
+                    *want_rows.entry((id, h)).or_default() += 1;
+                    want_curves
+                        .entry((id, h.div_euclid(24)))
+                        .or_default()
+                        .add_row(&row);
+                }
+            }
+        }
+        let mut got_rows: BTreeMap<(u32, i64), u64> = BTreeMap::new();
+        let mut got_curves: BTreeMap<(u32, i64), Curves> = BTreeMap::new();
+        let rows: Vec<(u32, i64, i64, Vec<u8>, Vec<u8>)> = s
+            .db
+            .prepare("SELECT mint,day,hod,blocks,curves FROM token_days ORDER BY mint,day,hod")?
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        for (mint, day, hod, blocks, curves) in rows {
+            if !s.published(day, hod) {
+                continue;
+            }
+            for e in parse_entries(&blocks, 4)? {
+                *got_rows.entry((mint, day * 24 + e[0] as i64)).or_default() += e[3];
+            }
+            got_curves
+                .entry((mint, day))
+                .or_default()
+                .merge(Curves::decode(&curves)?);
+        }
+        assert_eq!(got_rows, want_rows);
+        assert_eq!(got_curves.len(), want_curves.len());
+        for (k, c) in want_curves {
+            assert_eq!(got_curves[&k].encode()?, c.encode()?, "curves of {k:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_real_version_0_index_upgrades_then_repairs_an_hour_of_a_whole_day() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let base = 500_000 * 24;
+        {
+            let (db, dict, mut persisted) = open_rw(d)?;
+            for (h, n) in [(base, 23), (base + 1, 17), (base + 2, 12), (base + 24, 9)] {
+                add(d, &db, &dict, &mut persisted, h, &rows(h, n, 0))?;
+            }
+            downgrade_to_v0(&db)?;
+        }
+        assert!(Store::open(d).is_err(), "readers wait for the upgrade");
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let hods: Vec<i64> = db
+            .prepare("SELECT DISTINCT hod FROM token_days")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(hods, [-1]);
+        token_index_exact(d)?;
+        let pages = every_page(d, base * HOUR_MS)?;
+        // Repair an hour inside a whole day: its entries and minutes leave the
+        // day's row, its new content gets its own row.
+        remove_hours(d, &[hour_name((base + 1) * HOUR_MS)])?;
+        token_index_exact(d)?;
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base + 1,
+            &rows(base + 1, 17, 0),
+        )?;
+        token_index_exact(d)?;
+        assert_eq!(every_page(d, base * HOUR_MS)?, pages);
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base + 3,
+            &rows(base + 3, 8, 1),
+        )?;
+        remove_hours(d, &[hour_name((base + 1) * HOUR_MS)])?;
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base + 1,
+            &rows(base + 1, 11, 2),
+        )?;
+        token_index_exact(d)?;
+        exact(d)?;
+        // Retention drops whole days and hour rows alike.
+        prune_days(d, &db, &dict, base / 24 + 1)?;
+        token_index_exact(d)?;
+        let left: i64 = db.query_row(
+            "SELECT count(*) FROM token_days WHERE day < ?1",
+            [base / 24 + 1],
+            |r| r.get(0),
+        )?;
+        assert_eq!(left, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn build_wallet_files_beside_repairs_and_retention_installs_only_current_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        let hours: Vec<i64> = (0..6).map(|k| base + k * 7).collect();
+        for &h in &hours {
+            add(d, &db, &dict, &mut persisted, h, &rows(h, 60, 0))?;
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| -> Result<()> {
+            let builder = scope.spawn(|| -> Result<u32> {
+                let mut runs = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    maintenance::build_wallet_files(
+                        d,
+                        &args(&[
+                            "history2",
+                            "build-wallet-files",
+                            "x",
+                            "--force",
+                            "--workers",
+                            "2",
+                        ]),
+                    )?;
+                    runs += 1;
+                }
+                Ok(runs)
+            });
+            for round in 0..4u64 {
+                for &h in &hours[1..] {
+                    if !hour_present(&db, h)? {
+                        continue;
+                    }
+                    remove_hours(d, &[hour_name(h * HOUR_MS)])?;
+                    add(
+                        d,
+                        &db,
+                        &dict,
+                        &mut persisted,
+                        h,
+                        &rows(h, 40 + round * 5, round),
+                    )?;
+                }
+            }
+            prune_days(d, &db, &dict, base / 24 + 1)?;
+            stop.store(true, Ordering::Relaxed);
+            assert!(builder.join().unwrap()? > 0);
+            Ok(())
+        })?;
+        // Every stored hour's file is current and right; a pass that raced
+        // a repair installed nothing readers would use.
+        exact(d)?;
+        maintenance::build_wallet_files(d, &args(&["history2", "build-wallet-files", "x"]))?;
+        exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn build_wallet_files_skips_a_failing_hour_and_runs_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        for h in [base, base + 1, base + 2] {
+            add(d, &db, &dict, &mut persisted, h, &rows(h, 25, 0))?;
+        }
+        for f in wallet_files(d)?.keys() {
+            fs::remove_file(f)?;
+        }
+        // The middle hour's blocks are damaged: its build fails, not the run.
+        fs::write(
+            d.join("hours")
+                .join(hour_name((base + 1) * HOUR_MS))
+                .join("blocks.t2"),
+            b"damaged",
+        )?;
+        maintenance::build_wallet_files(d, &args(&["history2", "build-wallet-files", "x"]))?;
+        assert_eq!(wallet_files(d)?.len(), 2);
+        // Two runs at once: the second is refused.
+        let held = fs::OpenOptions::new()
+            .write(true)
+            .open(d.join("live/build-wallet-files.lock"))?;
+        held.lock()?;
+        assert!(
+            maintenance::build_wallet_files(d, &args(&["history2", "build-wallet-files", "x"]))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// A store of version 1 that still holds the wallet tables of version 0.
+    fn with_old_tables(d: &Path) -> Result<(Connection, Dict, usize)> {
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        add(d, &db, &dict, &mut persisted, base, &rows(base, 30, 0))?;
+        db.execute_batch(
+            "CREATE TABLE wallet_days(wallet INTEGER, day INTEGER, postings BLOB, PRIMARY KEY(wallet,day)) WITHOUT ROWID;
+             CREATE TABLE wallet_trades(wallet INTEGER, hour INTEGER, line INTEGER, op INTEGER, ts INTEGER, side INTEGER, blk INTEGER, pos INTEGER, PRIMARY KEY(wallet,hour,line,op)) WITHOUT ROWID;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000)
+             INSERT INTO wallet_trades SELECT i, i, i, 0, 0, 0, 0, 0 FROM n;",
+        )?;
+        Ok((db, dict, persisted))
+    }
+
+    #[test]
+    fn drop_wallet_tables_interrupted_or_short_of_space_leaves_the_index_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, _dict, _p) = with_old_tables(d)?;
+        drop(db);
+        let index = d.join("index.sqlite");
+        let original = fs::read(&index)?;
+        let none = |_: &str| -> Result<()> { Ok(()) };
+        // A full disk (simulated): refused before writing anything.
+        let e =
+            maintenance::drop_wallet_tables_with(d, false, &|_| Ok(1 << 20), &none).unwrap_err();
+        assert!(e.to_string().contains("free space"), "{e}");
+        assert_eq!(fs::read(&index)?, original);
+        assert!(!d.join("index.sqlite.compact").exists());
+        // Interrupted after the copy, before the rename: the copy goes, the
+        // index stays.
+        let fail = |stage: &str| -> Result<()> {
+            ensure!(stage != "copied", "interrupted");
+            Ok(())
+        };
+        assert!(
+            maintenance::drop_wallet_tables_with(d, false, &maintenance::free_bytes, &fail)
+                .is_err()
+        );
+        assert_eq!(fs::read(&index)?, original);
+        assert!(!d.join("index.sqlite.compact").exists());
+        // A journal left by a crashed writer: refused, nothing touched.
+        fs::write(d.join("index.sqlite-journal"), b"hot")?;
+        assert!(
+            maintenance::drop_wallet_tables(d, &args(&["history2", "drop-wallet-tables", "x"]))
+                .is_err()
+        );
+        fs::remove_file(d.join("index.sqlite-journal"))?;
+        // Leftovers of a killed run do not matter to the next one.
+        fs::write(d.join("index.sqlite.compact"), b"partial")?;
+        fs::write(d.join("index.sqlite.compact-journal"), b"partial")?;
+        maintenance::drop_wallet_tables(d, &args(&["history2", "drop-wallet-tables", "x"]))?;
+        assert!(!d.join("index.sqlite.compact").exists());
+        assert!(!d.join("index.sqlite.compact-journal").exists());
+        let tables: Vec<String> = Connection::open(&index)?
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert!(
+            tables.iter().all(|t| !t.starts_with("wallet")),
+            "{tables:?}"
+        );
+        exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stale_temporary_files_and_orphan_hour_dirs_are_swept_live_files_kept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        add(d, &db, &dict, &mut persisted, base, &rows(base, 25, 0))?;
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        let set_old = |p: &Path| -> Result<()> {
+            File::options().write(true).open(p)?.set_modified(old)?;
+            Ok(())
+        };
+        let h0 = d.join("hours").join(hour_name(base * HOUR_MS));
+        for t in [
+            "wallets.t2.tmp",
+            "wallets.build.t2",
+            "wallets.build.spill.tmp",
+            "wallets.verify.t2",
+        ] {
+            fs::write(h0.join(t), b"x")?;
+            set_old(&h0.join(t))?;
+        }
+        fs::write(
+            h0.join("wallets.build.t2.tmp"),
+            b"fresh: a build may be running",
+        )?;
+        // An orphan directory (seal of an hour pruned meanwhile), and a fresh one.
+        let orphan = d.join("hours").join(hour_name((base - 30) * HOUR_MS));
+        fs::create_dir_all(&orphan)?;
+        fs::write(orphan.join("blocks.t2"), b"x")?;
+        File::open(&orphan)?.set_modified(old)?;
+        let fresh = d.join("hours").join(hour_name((base - 31) * HOUR_MS));
+        fs::create_dir_all(&fresh)?;
+        let swept = maintenance::sweep_hours(d, &db)?;
+        assert_eq!((swept.files, swept.orphan_dirs), (4, 1));
+        assert!(!orphan.exists() && fresh.exists());
+        assert!(h0.join("wallets.build.t2.tmp").exists());
+        assert!(h0.join("blocks.t2").exists() && h0.join(wallet_file::NAME).exists());
+        exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_journals_are_kept_from_their_move_not_from_their_hour() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sealed = dir.path().join("sealed");
+        fs::create_dir_all(&sealed)?;
+        // An hour long past, sealed now (archive catch-up): kept.
+        let late = sealed.join(format!("{}.jsonl.zst", hour_name(100 * HOUR_MS)));
+        fs::write(&late, b"x")?;
+        assert_eq!(prune_sealed_journals(&sealed, SEALED_KEEP_MS)?, 0);
+        assert!(late.exists());
+        // Moved three hours ago: removed.
+        File::options().write(true).open(&late)?.set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600),
+        )?;
+        assert_eq!(prune_sealed_journals(&sealed, SEALED_KEEP_MS)?, 1);
+        assert!(!late.exists());
+        Ok(())
+    }
+
     #[test]
     fn tmp_leftovers_are_swept() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -2690,6 +3372,7 @@ mod storage_v2_tests {
         fs::create_dir_all(d.join("live"))?;
         let held = fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .write(true)
             .open(d.join("live/writer.lock"))?;
         held.lock()?;

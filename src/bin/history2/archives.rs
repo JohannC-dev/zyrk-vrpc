@@ -51,7 +51,7 @@ impl Prepared {
             if target.exists() {
                 fs::remove_dir_all(&target)?;
             }
-            fs::rename(self.stage.join("hours").join(name), target)?;
+            token_history::thp2::rename_durable(&self.stage.join("hours").join(name), &target)?;
             self.files_published = true;
         }
         let t = Instant::now();

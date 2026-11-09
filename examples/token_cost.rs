@@ -15,11 +15,14 @@ use token_history::{
     thp2::{Store, TOKEN_DAYS_INSERT},
 };
 
+type TokenRow = (u32, i64, i64, Vec<u8>, Vec<u8>);
+
 fn split_hours(dir: &Path) -> Result<()> {
     let mut s = Store::open(dir)?;
     let mut hours: Vec<i64> = s.hours.keys().copied().collect();
     hours.sort_unstable();
-    let mut out: Vec<(u32, i64, i64, Vec<u8>, Vec<u8>)> = Vec::new();
+    // (mint, day, hod, blocks, curves)
+    let mut out: Vec<TokenRow> = Vec::new();
     for hour in hours {
         let n: u32 =
             s.db.query_row("SELECT blocks FROM hours WHERE hour=?1", [hour], |r| {

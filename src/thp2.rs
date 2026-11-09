@@ -189,7 +189,7 @@ pub fn hour_files(db: &Connection, dir: &Path, hour: i64) -> Result<Option<HourF
             db.execute_batch("BEGIN")?;
         }
         let planned = (|| -> Result<Option<(HourRow, Vec<BlockLoc>)>> {
-            let Some(row) = hour_row(&db, hour)? else {
+            let Some(row) = hour_row(db, hour)? else {
                 return Ok(None);
             };
             let mut st = db.prepare_cached(
@@ -226,7 +226,7 @@ pub fn hour_files(db: &Connection, dir: &Path, hour: i64) -> Result<Option<HourF
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e.into()),
         };
-        if hour_row(&db, hour)?.as_ref() != Some(&row) {
+        if hour_row(db, hour)?.as_ref() != Some(&row) {
             continue;
         }
         return Ok(Some(HourFiles {
@@ -239,6 +239,21 @@ pub fn hour_files(db: &Connection, dir: &Path, hour: i64) -> Result<Option<HourF
         }));
     }
     Err(Changed.into())
+}
+
+/// Syncs a directory: its entries (created, renamed, removed files) survive a
+/// power loss.
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir)
+        .and_then(|d| d.sync_all())
+        .with_context(|| format!("sync {}", dir.display()))
+}
+
+/// Renames `from` (already synced) to `to`, then syncs the directory of `to`:
+/// after a power loss, `to` is the new file, never a missing one.
+pub fn rename_durable(from: &Path, to: &Path) -> Result<()> {
+    std::fs::rename(from, to)?;
+    sync_dir(to.parent().context("rename target without directory")?)
 }
 
 /// zstd frame of a block, decompressed within `FRAME_LIMIT`.

@@ -101,11 +101,14 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
     // preparations, downloads and seal spills of an interrupted run.
     let freed = maintenance::sweep_tmp(dir, 0)?;
     let (db, dict, mut persisted) = open_rw(dir)?;
-    let stale = maintenance::sweep_hours(dir, &db)?;
+    let swept = maintenance::sweep_hours(dir, &db)?;
     eprintln!(
         "{}",
-        json!({"tmp_bytes_freed": freed, "stale_hour_files_removed": stale})
+        json!({"tmp_bytes_freed": freed, "stale_hour_files_removed": swept.files,
+        "orphan_hour_dirs_removed": swept.orphan_dirs, "hours_relocated": swept.relocated,
+        "hour_incidents": swept.incidents})
     );
+    let mut recompression_failures = maintenance::Failures::default();
     let handoff = fs::read_to_string(dir.join("live/handoff_ms"))?
         .trim()
         .parse()?;
@@ -250,7 +253,7 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
             eprintln!("{}", json!({"tmp_sweep_error":format!("{error:#}")}));
         }
         if pending.is_empty()
-            && let Err(error) = maintenance::recompress_step(dir, &db)
+            && let Err(error) = maintenance::recompress_step(dir, &db, &mut recompression_failures)
         {
             eprintln!("{}", json!({"recompression_error":format!("{error:#}")}));
         }

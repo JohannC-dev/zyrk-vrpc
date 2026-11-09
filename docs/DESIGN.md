@@ -108,8 +108,10 @@ scellée porte à la place un fichier `hours/<heure>/wallets.t2`, écrit avec
 
 ```text
 hours/<YYYY-MM-DD-HH>/
-  blocks.t2 | blocks-z19.t2   blocs par token, 2 048 lignes au plus par mint (P3) ;
-                              zstd 9, puis zstd 19 deux jours après la fin de l'heure (P4)
+  blocks*.t2                  blocs par token, 2 048 lignes au plus par bloc (P3) ;
+                              zstd 9, puis zstd 19 deux jours après la fin de l'heure (P4) ;
+                              blocks.t2 au scellement, puis blocks-z9-<n>.t2 ou
+                              blocks-z19-<n>.t2 à chaque réécriture (nom unique)
   wallets.t2                  postings de tous les wallets (P1)
                               + copie des wallets actifs (P2a) + révision de l'heure
   sigs.bin                    2 h (inchangé)
@@ -211,39 +213,81 @@ coûtait deux fois plus cher à lire). Les journaux du collecteur indiquent
 `wallet_file_seconds`, `wallet_file_bytes` et `index_seconds` par heure ;
 `THP2_DEBUG_COMMIT=1` journalise la durée de chaque commit.
 
-**Reconstruction** : `history2 build-wallet-files OUT [--workers N]
-[--max-hours N] [--force]` écrit `wallets.t2` pour chaque heure sans fichier
-courant, de la plus récente à la plus ancienne, à partir de ses blocs. Elle ne
-fait que des lectures courtes de l'index, sans verrou d'écriture, écrit puis
-renomme chaque fichier, et n'installe un fichier que si la révision de l'heure
-n'a pas changé pendant la construction. Elle reprend là où elle s'est arrêtée :
-les heures déjà à jour sont sautées. Les heures de plus de 48 h sont écrites
-directement en zstd 19. Ses fils de calcul ont une priorité CPU et E/S basse.
+**Passage des heures existantes au format v2** : `history2 upgrade-hours OUT
+[--workers N] [--max-hours N] [--force]` (alias `build-wallet-files`), de la
+plus récente à la plus ancienne, une lecture de chaque heure :
+- **découpe des blocs** à 2 048 lignes au plus. Les lignes et leur ordre ne
+  changent pas, donc `sigs.bin` reste valable : un bloc trop grand est coupé
+  en morceaux consécutifs selon la règle du scellement (lignes d'un token
+  ensemble, tranches de 2 048 au plus, petits tokens regroupés). Le premier
+  morceau garde l'identifiant du bloc, les suivants prennent des identifiants
+  en fin d'heure ; `row_start` donne l'ordre des lignes ;
+- **`wallets.t2`** construit pour ces nouvelles positions ;
+- **zstd 19** directement pour les heures de plus de 48 h.
+
+Le nouveau fichier de blocs est synchronisé (contenu, renommage, répertoire)
+avant un commit court qui remplace les lignes `blocks` de l'heure, `hours`
+(`blocks`, `data_bytes`, `blocks_file`) et les entrées `token_days` des blocs
+coupés (lignes par heure ou jours entiers). `wallets.t2`, à la révision de
+la nouvelle découpe (le nombre de blocs en fait partie), est installé juste
+après, puis l'ancien fichier est supprimé. Une heure qui change pendant la
+passe (réparation, rétention) n'est pas validée : rien de la passe ne reste.
+Une heure déjà découpée ne reçoit que son `wallets.t2` s'il manque, avec la
+même vérification de révision juste avant et juste après le renommage (un
+fichier périmé, de toute façon, n'est jamais lu : sa révision ne correspond
+pas). Reprise : une heure sans bloc au-dessus de la limite et avec un
+`wallets.t2` courant est sautée. Une heure en erreur est journalisée et
+comptée (`failed`, `hours_remaining`), la passe continue. Une seule commande à
+la fois (verrou `live/build-wallet-files.lock`). Fils de calcul en priorité
+CPU et E/S basse.
 
 **Recompression (P4).** Quand il est à jour, le materializer recompresse, une
 heure par passe et sur un fil de basse priorité, la plus ancienne heure finie
-depuis plus de 48 h : nouveau fichier `blocks-z19.t2` écrit puis renommé,
-vérifié trame par trame, puis une transaction courte qui met à jour `blocks`
-et `hours` (`data_bytes`, `blocks_file`), enfin suppression de l'ancien
-`blocks.t2`. Un lecteur qui avait ouvert l'ancien fichier le garde ; un
-lecteur qui ne l'a pas encore ouvert refait son plan. `wallets.t2` est
-recompressé sur place (renommage, même révision). `history2 recompress OUT`
-fait le même travail à la main, collecteur arrêté.
+depuis plus de 48 h dont le fichier n'est pas `blocks-z19*` : nouveau fichier
+au nom unique, vérifié trame par trame, synchronisé avec son répertoire, puis
+le même commit court, enfin suppression de l'ancien. Un lecteur qui avait
+ouvert l'ancien fichier le garde ; un lecteur qui ne l'a pas encore ouvert
+refait son plan. `wallets.t2` est recompressé sur place (renommage durable,
+même révision). Une heure dont la recompression échoue est journalisée puis
+sautée (nouvel essai après 10 min, puis de plus en plus tard, jusqu'à un
+jour), sans retenir les suivantes. `history2 recompress OUT` fait le même
+travail à la main, collecteur arrêté.
+
+**Durabilité.** Tout fichier installé par renommage (`wallets.t2`, fichiers de
+blocs, dossier d'une heure d'archive) est synchronisé, puis son répertoire
+l'est après le renommage ; un scellement synchronise le dossier de l'heure et
+`hours/` avant le commit de l'index. Un fichier n'est supprimé qu'après le
+commit qui ne le désigne plus.
 
 **Retrait des anciennes tables.** `history2 drop-wallet-tables OUT` copie
 l'index sans les tables de la version 0, sous une transaction de lecture, dans
 `index.sqlite.compact`, vérifie les comptes de lignes et `quick_check`, puis
-renomme la copie sur `index.sqlite`. Les lecteurs ne sont pas bloqués. Ceux
-qui ouvrent l'index ensuite voient la copie ; le pool de connexions de
-`history_columns` abandonne une connexion dont l'inode a changé. La commande
-refuse de tourner si le collecteur tient ses verrous ou si une heure n'a pas
-de `wallets.t2` courant (sauf `--force`).
+renomme la copie sur `index.sqlite` (renommage durable). Les lecteurs ne sont
+pas bloqués. Ceux qui ouvrent l'index ensuite voient la copie ; le pool de
+connexions de `history_columns` abandonne une connexion dont l'inode a changé.
+La commande refuse de tourner si le collecteur tient ses verrous, si une heure
+n'est pas passée par `upgrade-hours` (sauf `--force`), si un
+`index.sqlite-journal` existe, ou si l'espace libre ne couvre pas la copie
+(pages des tables gardées, mesurées par `dbstat`, + 10 % + 256 Mio). Sur
+toute erreur, la copie est supprimée et l'index laissé tel quel.
 
-**Ménage.** Les journaux scellés sont gardés 2 h (le contrat en demande
-60 s). Le materializer vide `tmp/` à son démarrage, puis supprime à chaque
-passe les entrées de plus de 24 h. Au démarrage, il retire aussi un ancien
-`blocks.t2` laissé par une recompression interrompue après son commit. La
-rétention par défaut passe à 90 jours (`live/retention_days`).
+**Ménage.** Les journaux scellés sont gardés 2 h après leur déplacement dans
+`live/sealed/` (heure de modification posée au déplacement : une heure
+scellée tard garde le sien aussi longtemps). Le materializer vide `tmp/` à son
+démarrage, puis supprime à chaque passe les entrées de plus de 24 h. Au
+démarrage, il retire aussi, dans chaque heure, les autres fichiers de blocs
+quand celui que l'index désigne existe ; si celui-ci manque, il ne supprime
+rien et repointe l'heure vers un autre fichier qui contient exactement ses
+blocs (sinon il journalise un incident). Il retire les temporaires de plus
+d'une heure (`*.t2.tmp`, `wallets.build.*`, `wallets.upgrade.*`,
+`wallets.verify.*`) et les dossiers d'heure sans ligne dans l'index de plus
+d'une heure. La rétention par défaut passe à 90 jours (`live/retention_days`).
+
+**Lecture d'un fichier corrompu.** Le pied de `wallets.t2` est borné à ce que
+le fichier peut contenir, et le nombre d'entrées d'un wallet aux octets
+restants de son paquet (4 au moins par entrée) : un fichier tronqué ou
+modifié donne une erreur, jamais d'allocation démesurée ni de panique
+(testé sur des milliers de mutations aléatoires).
 
 Décodage partiel : `Store::block_rows(hour, blk, &[pos])` et
 `packed2::project`/`decode_rows` ne construisent les valeurs et ne résolvent

@@ -1,0 +1,47 @@
+// Temporary measurement helper (not committed): counts the rows of listed
+// wallets from wallets.t2, and writes a full version-0 `wallet_days` into a
+// v0 index from them (blocks where each wallet trades), for the old binary.
+use anyhow::Result;
+use std::{collections::BTreeMap, path::Path};
+use token_history::{thp2::Store, wallet_file};
+
+fn main() -> Result<()> {
+    let a: Vec<String> = std::env::args().collect();
+    let dir = Path::new(&a[1]);
+    let s = Store::open(dir)?;
+    let mut hours: Vec<i64> = s.hours.keys().copied().collect();
+    hours.sort();
+    let mut days: BTreeMap<(u32, i64), Vec<u8>> = BTreeMap::new();
+    let mut counts: BTreeMap<u32, u64> = BTreeMap::new();
+    for h in hours {
+        let files = s.hour_files(h)?.unwrap();
+        let wf = wallet_file::current(&files, dir)?.unwrap();
+        for (w, p) in wf.all()? {
+            *counts.entry(w).or_default() += p.entries.len() as u64;
+            let mut blks: Vec<u32> = p.entries.iter().map(|e| e.0).collect();
+            blks.sort();
+            blks.dedup();
+            let e = days.entry((w, h.div_euclid(24))).or_default();
+            for b in blks {
+                token_history::packed2::uint(e, h.rem_euclid(24) as u128);
+                token_history::packed2::uint(e, b as u128);
+                e.push(1);
+            }
+        }
+    }
+    for w in std::fs::read_to_string(&a[2])?.lines() {
+        if let Some(id) = s.id(w.trim())? {
+            println!("{} {}", w.trim(), counts.get(&id).copied().unwrap_or(0));
+        }
+    }
+    if let Some(v0) = a.get(3) {
+        let db = rusqlite::Connection::open(v0)?;
+        let t = db.unchecked_transaction()?;
+        t.execute_batch("DELETE FROM wallet_days; DROP TABLE IF EXISTS wallet_trades; DROP TABLE IF EXISTS wallet_trades_hours; DROP TABLE IF EXISTS wallet_trades_wallets;")?;
+        for ((w, d), p) in days {
+            t.execute("INSERT INTO wallet_days VALUES(?1,?2,?3)", rusqlite::params![w, d, p])?;
+        }
+        t.commit()?;
+    }
+    Ok(())
+}

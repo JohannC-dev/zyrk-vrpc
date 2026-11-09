@@ -380,93 +380,141 @@ volume en écriture, par exemple :
 V=<uuid>_thp2-data          # docker volume ls | grep thp2-data
 IMG=ghcr.io/johannc-dev/token-history-rust:<sha-neuf>
 run() { docker run --rm -v "$V":/data --user 10001 "$IMG" history2 "$@"; }
+sh_() { docker run --rm -v "$V":/data --user 10001 alpine sh -c "$1"; }
 ```
 
 Durées : mesurées en local sur 24 vraies heures copiées de la prod et sur un
 index à l'échelle de la prod (détails dans
-[WALLET_READ_COST.md § 9.5](WALLET_READ_COST.md#95-migration--durées)), puis
+[WALLET_READ_COST.md § 9](WALLET_READ_COST.md#9-résultats-de-la-refonte)), puis
 extrapolées à 729 heures avec une prod 1,3 fois plus lente.
 
-0. **Avant le déploiement : figer la rétention à 30 jours.** Sans fichier
-   `live/retention_days`, le nouveau binaire garde 90 jours et lancerait tout
-   de suite le rattrapage de 60 jours d'archives, en concurrence avec la
-   reconstruction. `docker run --rm -v "$V":/data alpine sh -c 'cat
-   /data/thp2/live/retention_days 2>/dev/null; echo 30 >
-   /data/thp2/live/retention_days; chown 10001 /data/thp2/live/retention_days'`.
-   *Interruption* : sans effet.
+**Ce que tous les clients voient** : à la bascule, tout curseur de liste déjà
+remis expire (`409 cursor_expired`), car le format de la révision des heures
+change ; un curseur expire encore une fois quand `upgrade-hours` redécoupe son
+heure (étape 2). Les clients recommencent la pagination, comme après une
+réparation.
+
+0. **Avant le déploiement.**
+   - **Figer la rétention à 30 jours** : sans fichier `live/retention_days`,
+     le nouveau binaire garde 90 jours et lancerait tout de suite le rattrapage
+     de 60 jours d'archives, en concurrence avec l'étape 2.
+     `sh_ 'cat /data/thp2/live/retention_days 2>/dev/null; echo 30 > /data/thp2/live/retention_days'`.
+   - **Sauvegarder l'index version 0**, collecteur arrêté (arrêter `thp2-live`
+     dans Coolify ; l'API peut tourner) :
+     `sh_ 'apk add -q sqlite >/dev/null; sqlite3 /data/thp2/index.sqlite ".backup /data/index-v0.sqlite"'`.
+     Il faut l'espace de l'index (≈ 16,5 Go). C'est la seule voie de retour
+     arrière : voir l'étape 1.
+   *Interruption* : sans effet ; une sauvegarde interrompue est à refaire.
 1. **Déployer l'image Rust** (compose `rust` : `thp2-live`, `token-api`), puis
    **funrun** (il lit le même volume ; avant la mise à niveau de l'index, ses
    lectures répondent `history_unavailable`). Au démarrage, `thp2-live`
    passe l'index en version 1 en **une transaction de 20 à 40 s** (colonne
    `hours.blocks_file`, `token_days` recopié avec `hod = -1`) : pendant ce
-   temps l'API répond `503 storage_busy` et les clients réessaient. Il vide
-   ensuite `tmp/`, puis scelle les heures suivantes avec leur `wallets.t2`. Vérifier dans les journaux de `thp2-live` :
-   `tmp_bytes_freed` au démarrage, puis `"sealed"` avec `wallet_file_bytes`
-   et `index_seconds` (attendu : moins d'une seconde, contre 251 à 290 s
-   avant). Tant que la reconstruction n'est pas faite, les lectures wallet des
-   anciennes heures parcourent tous les blocs de l'heure : résultats justes,
-   mais lents (`429 query_work_limit` possible sur plusieurs heures).
+   temps l'API répond `503 storage_busy` et les clients réessaient. **Espace
+   temporaire : ≈ 4 Go libres** (la copie de `token_days`, ≈ 1,75 Go, plus son
+   journal ; l'index ne rétrécit qu'à l'étape 4). Il vide ensuite `tmp/`,
+   puis scelle les heures suivantes avec leur `wallets.t2`. Vérifier dans les
+   journaux de `thp2-live` : `tmp_bytes_freed` au démarrage, puis `"sealed"`
+   avec `wallet_file_bytes` et `index_seconds`. Tant que l'étape 2 n'est pas
+   faite, les lectures wallet des anciennes heures parcourent tous les blocs
+   de l'heure : résultats justes, mais lents (`429 query_work_limit` possible
+   sur plusieurs heures).
    *Interruption* : la mise à niveau est une seule transaction ; interrompue,
-   elle est annulée et refaite au démarrage suivant. Ensuite, un redémarrage
-   reprend normalement. *Retour arrière* : **non prévu** après ce
-   démarrage. L'ancienne image ne lit ni `token_days` par heure, ni les heures
-   scellées sans `wallet_trades`/`wallet_days`. Sans utilisateurs, on corrige
-   en avant. La recompression (P4) ne démarre qu'après l'étape 4.
-2. **Reconstruire les `wallets.t2`** de toutes les heures existantes, y
-   compris celles du 10 au 24 octobre que `wallet_trades` n'a jamais
-   couvertes, collecteur et API en marche :
-   `run build-wallet-files /data/thp2 --workers 2`.
-   Lectures courtes de l'index seulement, priorité CPU et E/S basse, un
-   fichier écrit puis renommé par heure. **Durée estimée : ≈ 10 h de CPU**,
-   soit ≈ 5 h avec `--workers 2`, ≈ 2 h 40 avec 4 si quatre cœurs sont libres
-   (39 s par heure et par cœur mesurées, × 1,3). Mémoire : ≈ 210 Mo par worker.
-   Espace : ≈ 25 Mo par heure, ≈ 18 Go pour 729 heures.
+   elle est annulée et refaite au démarrage suivant.
+   *Retour arrière* (jusqu'à l'étape 4 seulement) : arrêter `thp2-live`,
+   remettre la sauvegarde
+   (`sh_ 'cp /data/index-v0.sqlite /data/thp2/index.sqlite'`), redéployer
+   l'ancienne image. Les fichiers `blocks.t2` des anciennes heures sont
+   intacts jusqu'à l'étape 4, **sauf ceux des heures déjà redécoupées par
+   l'étape 2**, qui pointent vers le nouveau fichier : ne revenir en arrière
+   qu'avant l'étape 2, ou accepter de réimporter ces heures depuis leurs
+   archives (`remove-hours` avec l'ancienne image). Les heures scellées par la
+   nouvelle image ne sont pas dans la sauvegarde : l'ancien collecteur les
+   réimporte depuis les archives (ses dossiers sont écrasés). La recompression
+   (P4) ne démarre qu'après l'étape 4.
+2. **Mettre toutes les heures au format v2** — une lecture de chaque heure :
+   blocs redécoupés à 2 048 lignes au plus (zstd 19 pour les heures de plus de
+   48 h), `wallets.t2` construit, y compris pour les heures du 10 au 24 octobre
+   que `wallet_trades` n'a jamais couvertes. Collecteur et API en marche :
+   `run upgrade-hours /data/thp2 --workers 2` (`build-wallet-files` est le même
+   nom). Lectures courtes de l'index, un commit court par heure redécoupée,
+   fichiers écrits puis renommés, priorité CPU et E/S basse, une seule
+   commande à la fois (verrou `live/build-wallet-files.lock`).
+   **Durée : ≈ 9 h 30 avec `--workers 2`** pour 729 heures (72 s de CPU par
+   heure mesurées, × 1,3 ; ≈ 4 h 45 avec 4 workers si quatre cœurs sont
+   libres), ≈ 220 Mo de RAM par worker. **Espace : ≈ +17 Go** (≈ 25 Mo de
+   `wallets.t2` par heure, blocs −3,5 %) ; prévoir ≥ 20 Go libres. Pendant la réécriture d'une heure, ses
+   deux fichiers de blocs coexistent : ≈ 2 × 40 Mo par worker en plus.
    *Interruption* (Ctrl-C, redémarrage) : relancer la même commande ; les
-   heures faites sont sautées, un fichier temporaire est ignoré puis écrasé.
-3. **Vérifier.** Relancer la commande : `"built": 0`, `"hours_remaining": 0`.
-   Puis `run top /data/thp2` (liste de wallets) et une page
-   `/internal/v1/wallets/<w>/operations` d'un bot sur 24 h : `workCost`
-   montre `walletFileHours` > 0 et peu de `blocksRead`. Facultatif, sur
-   quelques heures : `history2 verify` (contrôle complet, long).
+   heures faites sont sautées (plus aucun bloc au-dessus de 2 048 lignes et un
+   `wallets.t2` courant), une heure interrompue avant son commit est refaite
+   depuis son ancien fichier, qui n'est supprimé qu'après le commit ; les
+   temporaires d'une passe tuée sont nettoyés au démarrage suivant du
+   collecteur. Une heure en erreur est journalisée (`upgrade_error`) et
+   comptée dans `failed` ; la passe continue.
+3. **Vérifier.** Relancer la commande : `"hours_cut": 0`, `"built": 0`,
+   `"hours_remaining": 0`, `"failed": []`. Puis `run top /data/thp2` (liste de
+   wallets) et une page `/internal/v1/wallets/<w>/operations` d'un bot sur 24 h :
+   `workCost` montre `walletFileHours` > 0 et peu de `blocksRead`. Facultatif,
+   sur quelques heures : `history2 verify` (contrôle complet, long).
    *Interruption* : sans effet.
 4. **Retirer les anciennes tables et compacter l'index**, collecteur arrêté
-   (l'API peut tourner) :
-   arrêter `thp2-live` dans Coolify, puis `run drop-wallet-tables /data/thp2`,
-   puis redémarrer `thp2-live`. La commande refuse de tourner si le
-   collecteur tient ses verrous ou si une heure n'a pas de `wallets.t2`
-   courant. Elle écrit une copie compacte `index.sqlite.compact` (environ
-   3,5 Go à écrire) sous une transaction de lecture, vérifie les comptes de
-   lignes et `quick_check`, puis la renomme sur `index.sqlite`. **Durée : 1 à
-   2 min** (38,7 s mesurées à l'échelle de la prod) ; **espace libre : ≈ 3 Go**
-   pour la copie. Les lecteurs ne sont jamais bloqués. Collecteur
-   arrêté, rien n'est collecté : la coupure est enregistrée comme trou au
-   redémarrage et réparée par l'archive de l'heure, comme à toute mise à jour.
-   L'API continue de servir l'ancien index, puis la copie.
-   *Interruption* : avant le renommage, l'ancien index reste en place et
-   intact ; supprimer `index.sqlite.compact` et relancer. Le renommage est
-   atomique.
+   (l'API peut tourner) : arrêter `thp2-live` dans Coolify, puis
+   `run drop-wallet-tables /data/thp2`, puis redémarrer `thp2-live`. La
+   commande refuse de tourner si le collecteur tient ses verrous, si une heure
+   n'est pas passée par l'étape 2, si un `index.sqlite-journal` existe (écriture
+   du collecteur à récupérer : le démarrer une fois puis l'arrêter), ou si
+   l'espace libre ne couvre pas la copie : **prévoir ≥ 5 Go libres** (la
+   copie compacte des tables gardées, ≈ 3,5 Go, plus son journal ; la
+   commande vérifie l'estimation exacte avant d'écrire). Elle écrit
+   `index.sqlite.compact` sous une transaction de lecture, vérifie les comptes
+   de lignes et `quick_check`, puis la renomme sur `index.sqlite`. **Durée : 1
+   à 2 min** (38,7 s mesurées à l'échelle de la prod). Les lecteurs ne sont
+   jamais bloqués : l'API sert l'ancien index, puis la copie. Une connexion
+   encore ouverte sur l'ancien fichier continue de le lire (tous les lecteurs
+   sont en lecture seule et ne créent jamais de journal ; le pool de funrun
+   rouvre les connexions dont l'inode a changé, `token-api` ouvre une
+   connexion par requête) ; le seul écrivain, le collecteur, est arrêté, et
+   aucun journal ne peut exister au moment du renommage. Collecteur arrêté,
+   rien n'est collecté : la coupure est enregistrée comme trou au redémarrage
+   et réparée par l'archive de l'heure, comme à toute mise à jour.
+   *Interruption* : sur toute erreur ou à l'arrêt du processus avant le
+   renommage, l'ancien index reste en place et intact ; la copie est supprimée
+   (ou le sera par la relance). Le renommage est atomique. Après cette étape,
+   la sauvegarde de l'étape 0 ne sert plus et peut être supprimée
+   (`sh_ 'rm /data/index-v0.sqlite'`).
    Ensuite `thp2-live` reprend et la recompression des heures de plus de
-   48 h commence : une heure par passe quand il est à jour, ≈ 20 s de CPU
-   basse priorité par heure, soit ≈ 4 h de CPU étalées sur 5 à 6 h, pour
-   −5 % sur les blocs. *Interruption de la recompression* : un fichier
-   `blocks-z19.t2.tmp` ou un `blocks.t2` resté après le commit sont retirés
-   au démarrage suivant ; l'heure reste lisible à chaque instant.
-5. **Passer à 90 jours** : `echo 90 > live/retention_days` (ou supprimer le
-   fichier). Le materializer rattrape alors les archives des 60 jours
-   manquants, des plus récentes aux plus anciennes, avec leurs `wallets.t2`.
+   48 h qui ne le sont pas encore commence (une heure par passe quand il est à
+   jour ; après l'étape 2 il ne reste que les heures récentes). *Interruption
+   de la recompression* : un fichier temporaire, ou l'ancien fichier de blocs
+   resté après le commit, sont retirés au démarrage suivant ; si le fichier
+   que l'index désigne manquait (perte de courant), rien n'est supprimé et
+   l'heure est repointée vers l'autre fichier quand il contient ses blocs
+   (`"hours_relocated"`), sinon un incident est journalisé (`"incident"`).
+5. **Passer à 90 jours** : `sh_ 'echo 90 > /data/thp2/live/retention_days'`.
+   Le materializer rattrape alors les archives des 60 jours manquants, des
+   plus récentes aux plus anciennes, avec leurs `wallets.t2`. **Pendant ce
+   rattrapage, les heures live ne sont pas scellées** (la file des archives
+   passe d'abord) : leurs journaux restent servis depuis `live/`, mais au-delà
+   des 6 heures ouvertes les plus récentes (`MAX_OPEN_HOURS`), les plus
+   anciennes ne sont plus servies (couverture incomplète) jusqu'à la fin du
+   rattrapage. À ≈ 150 à 175 s de préparation par heure d'archive et par worker
+   (scellement mesuré × 1,3), 5 workers mettent ≈ 14 h pour 1 440 heures : le
+   faire en période creuse, ou par paliers
+   (`echo 45`, puis `60`, `75`, `90` une fois chaque palier rattrapé) pour
+   borner chaque attente à quelques heures.
    *Interruption* : reprise automatique au redémarrage.
 6. **Supprimer les restes du 7 octobre dans `tmp/`** (4,0 Go). Le premier
    démarrage de l'étape 1 les a déjà supprimés (`tmp/` est vidé au
-   démarrage du materializer) : vérifier avec
-   `docker run --rm -v "$V":/data alpine du -sh /data/thp2/tmp`. S'il en
-   reste (ancienne image redéployée entre-temps), les supprimer collecteur
-   arrêté : `rm -rf /data/thp2/tmp/2026-10-07-*`.
+   démarrage du materializer) : vérifier avec `sh_ 'du -sh /data/thp2/tmp'`.
+   S'il en reste (ancienne image redéployée entre-temps), les supprimer
+   collecteur arrêté : `sh_ 'rm -rf /data/thp2/tmp/2026-10-07-*'`.
    *Interruption* : sans effet.
 
 Espace attendu : −10 Go de journaux scellés dans les 2 h qui suivent l'étape 1,
-−4 Go de `tmp/` au démarrage, +18 Go de `wallets.t2` à l'étape 2, −13 Go
-environ à l'étape 4, −1,4 Go de recompression, puis la croissance vers
-≈ 146 Go à 90 jours (WALLET_READ_COST.md § 9.6).
+−4 Go de `tmp/` au démarrage, +16,5 Go de sauvegarde (étape 0, rendus à
+l'étape 4), +17 Go à l'étape 2, −13 Go environ à l'étape 4, puis la
+croissance vers ≈ 146 Go à 90 jours (WALLET_READ_COST.md § 9.6).
 
 ### Sauvegarde et restauration
 

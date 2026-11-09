@@ -318,3 +318,86 @@ fn skipped_operations_of_other_traders_never_mark_a_wallet_partial() -> Result<(
     assert_eq!(theirs["items"], serde_json::json!([]));
     Ok(())
 }
+
+/// Every read of a damaged wallet file is an error or a value, never a
+/// panic, and allocates within the file's bounds (an abort fails the test).
+fn read_everything(path: &std::path::Path) -> Result<()> {
+    let wf = wallet_file::WalletFile::open(path)?;
+    let all = wf.all()?;
+    for (w, p) in all.iter().take(50) {
+        wf.lookup(*w)?;
+        for i in 0..p.entries.len() {
+            p.copied(i);
+        }
+    }
+    wf.lookup(u32::MAX)?;
+    for i in 0..wf.frame_count().min(8) as u32 {
+        let raw = wf.frame(i)?;
+        token_history::packed2::decode_with(&raw, &|_| Ok(String::new()))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn damaged_wallet_files_are_errors_never_panics() -> Result<()> {
+    // Enough rows for several directory chunks and a copy frame.
+    let mut rows = Vec::new();
+    for i in 0..1200u64 {
+        let mut r = row(i, i % 3 != 0);
+        r["mint"] = bs58::encode(sha(i % 40)).into_string().into();
+        if i % 2 == 0 {
+            r["breakdown"][0]["trader"] = bs58::encode(sha(1000 + i % 300)).into_string().into();
+        }
+        rows.push(r);
+    }
+    let dir = fixture(&rows)?;
+    with_wallet_files(dir.path())?;
+    let path = dir
+        .path()
+        .join("hours/2027-01-15-08")
+        .join(wallet_file::NAME);
+    let good = std::fs::read(&path)?;
+    read_everything(&path)?;
+    let bad = dir.path().join("bad.t2");
+    let mut tried = 0;
+    let mut check = |bytes: &[u8]| -> Result<()> {
+        std::fs::write(&bad, bytes)?;
+        let outcome = std::panic::catch_unwind(|| read_everything(&bad));
+        assert!(
+            outcome.is_ok(),
+            "panic on a damaged file ({} bytes)",
+            bytes.len()
+        );
+        tried += 1;
+        Ok(())
+    };
+    // Truncated anywhere, and cut at the tail (footer, tables).
+    for len in (0..good.len())
+        .step_by(97)
+        .chain(good.len().saturating_sub(400)..good.len())
+    {
+        check(&good[..len])?;
+    }
+    // Random byte changes, with weight on the footer and tables.
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..3000 {
+        let mut b = good.clone();
+        for _ in 0..1 + next() % 4 {
+            let at = if next() % 2 == 0 {
+                b.len() - 1 - (next() as usize % 400.min(b.len()))
+            } else {
+                next() as usize % b.len()
+            };
+            b[at] = next() as u8;
+        }
+        check(&b)?;
+    }
+    assert!(tried > 3000);
+    Ok(())
+}
