@@ -1,5 +1,8 @@
 # Build : Bun installe les dépendances et lance `next build` (rapide, image jetée).
-FROM oven/bun:1.4.4-alpine AS build
+# Sur la plateforme de la machine qui construit ($BUILDPLATFORM) : la sortie standalone
+# n'est que du JavaScript, identique pour amd64 et arm64. Le build n'est donc fait
+# qu'une fois, en natif, au lieu d'une seconde fois sous émulation QEMU (~100 s).
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.4-alpine AS build
 WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
@@ -7,7 +10,12 @@ COPY . .
 ARG NEXT_PUBLIC_CONVEX_URL
 ARG NEXT_PUBLIC_API_BASE_URL
 ENV NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_CONVEX_URL=$NEXT_PUBLIC_CONVEX_URL NEXT_PUBLIC_API_BASE_URL=$NEXT_PUBLIC_API_BASE_URL
-RUN bun run build && rm -rf .next/standalone/node_modules/sharp .next/standalone/node_modules/@img
+# Garde : un module natif (.node) serait compilé pour la machine de build, pas pour
+# la cible ; le build échoue alors au lieu de livrer une image arm64 cassée.
+RUN bun run build && rm -rf .next/standalone/node_modules/sharp .next/standalone/node_modules/@img \
+    && if find .next/standalone -name '*.node' | grep .; then \
+         echo 'native addon in the standalone output: cannot build it once for every platform' >&2; exit 1; \
+       fi
 
 # Runtime : sortie `standalone` de Next sur Alpine + Node d'apk (sans npm/yarn/corepack).
 FROM alpine:3.22

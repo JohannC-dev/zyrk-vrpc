@@ -67,7 +67,9 @@ class DeploymentTests(unittest.TestCase):
             do_GET = do_POST = do_PATCH = respond
 
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        # serve_forever polls for shutdown every 0.5 s by default: 0.5 s per test.
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       kwargs={'poll_interval': 0.01}, daemon=True)
         self.thread.start()
         self.env = patch.dict(os.environ, COOLIFY_URL=f'http://127.0.0.1:{self.server.server_port}',
                               COOLIFY_TOKEN='fixture')
