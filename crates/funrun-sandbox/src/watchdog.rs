@@ -1,5 +1,10 @@
 //! Stops executions from outside their thread: CPU time of the worker thread,
 //! wall time, cancellation and shutdown all end in `TerminateExecution`.
+//!
+//! The CPU time the worker thread spends inside `HistoryReader` calls is
+//! accounted apart ([`ReadClock`]): guest CPU is the thread CPU minus read
+//! time, and each has its own limit.
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -10,6 +15,8 @@ use crate::worker::WorkerMsg;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopReason {
     Cpu,
+    /// CPU time spent serving history reads (`ExecLimits::read_ms`).
+    ReadTime,
     Wall,
     Memory,
     Cancelled,
@@ -38,12 +45,66 @@ pub fn clock_ns(clock: libc::clockid_t) -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
+/// CPU time of one worker thread spent inside history reads, shared by the
+/// worker (which measures it) and the watchdog (which reads it).
+pub struct ReadClock {
+    clock: libc::clockid_t,
+    /// Reads already finished.
+    done_ns: AtomicU64,
+    /// Thread clock at the start of the read in progress, 0 when none.
+    started_ns: AtomicU64,
+}
+
+impl ReadClock {
+    /// For reads made on the calling thread.
+    pub fn new() -> Self {
+        Self {
+            clock: current_thread_clock(),
+            done_ns: AtomicU64::new(0),
+            started_ns: AtomicU64::new(0),
+        }
+    }
+
+    /// Runs `read` (on the thread of [`Self::new`]) and accounts its CPU time.
+    pub fn measure<T>(&self, read: impl FnOnce() -> T) -> T {
+        let start = clock_ns(self.clock).max(1);
+        self.started_ns.store(start, Ordering::SeqCst);
+        let result = read();
+        let spent = clock_ns(self.clock).saturating_sub(start);
+        self.done_ns.fetch_add(spent, Ordering::SeqCst);
+        self.started_ns.store(0, Ordering::SeqCst);
+        result
+    }
+
+    /// Read time so far, the read in progress included.
+    pub fn ns(&self) -> u64 {
+        let started = self.started_ns.load(Ordering::SeqCst);
+        let done = self.done_ns.load(Ordering::SeqCst);
+        if started == 0 {
+            return done;
+        }
+        // A read that ended between the two loads is counted in `done`.
+        if self.started_ns.load(Ordering::SeqCst) != started {
+            return self.done_ns.load(Ordering::SeqCst);
+        }
+        done + clock_ns(self.clock).saturating_sub(started)
+    }
+}
+
+impl Default for ReadClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// One running execution, as seen by the watchdog.
 pub struct Running {
     pub exec: String,
     clock: libc::clockid_t,
     cpu_start_ns: u64,
     cpu_limit_ns: u64,
+    reads: Arc<ReadClock>,
+    read_limit_ns: u64,
     deadline: Instant,
     isolate: v8::IsolateHandle,
     wake: Sender<WorkerMsg>,
@@ -51,10 +112,11 @@ pub struct Running {
 }
 
 impl Running {
+    /// `reads` measures the reads of this execution, on the calling thread.
     pub fn new(
         exec: String,
-        cpu_limit_ms: u64,
-        wall_limit_ms: u64,
+        limits: Limits,
+        reads: Arc<ReadClock>,
         isolate: v8::IsolateHandle,
         wake: Sender<WorkerMsg>,
     ) -> Self {
@@ -63,8 +125,10 @@ impl Running {
             exec,
             clock,
             cpu_start_ns: clock_ns(clock),
-            cpu_limit_ns: cpu_limit_ms.saturating_mul(1_000_000),
-            deadline: Instant::now() + Duration::from_millis(wall_limit_ms),
+            cpu_limit_ns: limits.cpu_ms.saturating_mul(1_000_000),
+            reads,
+            read_limit_ns: limits.read_ms.saturating_mul(1_000_000),
+            deadline: Instant::now() + Duration::from_millis(limits.wall_ms),
             isolate,
             wake,
             reason: OnceLock::new(),
@@ -84,8 +148,26 @@ impl Running {
         self.reason.get().copied()
     }
 
+    /// Thread CPU time since the start, reads included.
     pub fn cpu_ns(&self) -> u64 {
         clock_ns(self.clock).saturating_sub(self.cpu_start_ns)
+    }
+
+    /// CPU time spent in history reads since the start.
+    pub fn read_ns(&self) -> u64 {
+        self.reads.ns()
+    }
+
+    /// CPU time of guest code (and the runtime): thread CPU minus reads.
+    pub fn guest_cpu_ns(&self) -> u64 {
+        // Read time first: a read ending in between only lowers guest CPU.
+        let read = self.read_ns();
+        self.cpu_ns().saturating_sub(read)
+    }
+
+    /// Reads are over `read_ms`.
+    pub fn read_over(&self) -> bool {
+        self.read_ns() > self.read_limit_ns
     }
 
     pub fn deadline(&self) -> Instant {
@@ -96,12 +178,22 @@ impl Running {
         if self.reason.get().is_some() {
             return;
         }
-        if self.cpu_ns() > self.cpu_limit_ns {
+        if self.guest_cpu_ns() > self.cpu_limit_ns {
             self.stop(StopReason::Cpu);
+        } else if self.read_over() {
+            self.stop(StopReason::ReadTime);
         } else if now >= self.deadline {
             self.stop(StopReason::Wall);
         }
     }
+}
+
+/// The limits the watchdog enforces.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub cpu_ms: u64,
+    pub read_ms: u64,
+    pub wall_ms: u64,
 }
 
 #[derive(Default)]

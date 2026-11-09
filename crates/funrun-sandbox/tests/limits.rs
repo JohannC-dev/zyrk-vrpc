@@ -1,8 +1,10 @@
 //! Every limit of `ExecLimits`, with its stable code and `FailureKind`.
 mod common;
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use common::*;
+use funrun_proto::columns::{HistoryReader, ReadError, ReadRequest, ReadResult};
 use funrun_proto::ipc::FailureKind;
 use funrun_proto::limits::ExecLimits;
 use funrun_sandbox::MemoryHistory;
@@ -161,6 +163,118 @@ fn read_bytes_limit_is_catchable_then_sticky() {
     let left = fake.run_limited("p", "leave", json!({}), limits);
     assert_limit(&left, "read_limit");
     assert!(left.usage.read_bytes > 500_000);
+}
+
+/// A reader that burns `burn` of CPU on the calling thread per call, like
+/// zstd decompression of the hour blocks of an active wallet.
+struct SlowHistory {
+    inner: MemoryHistory,
+    burn: Duration,
+}
+
+fn burn_cpu(duration: Duration) {
+    let clock = funrun_sandbox::watchdog::current_thread_clock();
+    let start = funrun_sandbox::watchdog::clock_ns(clock);
+    let mut x = 0u64;
+    while funrun_sandbox::watchdog::clock_ns(clock) - start < duration.as_nanos() as u64 {
+        x = std::hint::black_box(x.wrapping_mul(31).wrapping_add(7));
+    }
+}
+
+impl HistoryReader for SlowHistory {
+    fn read_hour(&self, request: &ReadRequest) -> ReadResult {
+        burn_cpu(self.burn);
+        self.inner.read_hour(request)
+    }
+    fn token_totals(
+        &self,
+        mint: &str,
+        quote: Option<&str>,
+    ) -> Result<serde_json::Value, ReadError> {
+        burn_cpu(self.burn);
+        self.inner.token_totals(mint, quote)
+    }
+    fn volume_search(&self, params: &[(String, String)]) -> Result<serde_json::Value, ReadError> {
+        burn_cpu(self.burn);
+        self.inner.volume_search(params)
+    }
+}
+
+fn slow_sandbox(functions: &str, burn_ms: u64) -> Fake {
+    let mut inner = MemoryHistory::default();
+    for h in 0..20 {
+        inner.add_wallet(WALLET, sample_batch(H0 + h, 100, WALLET, "Mint"));
+    }
+    inner.totals.insert("Mint".into(), json!({ "trades": 1 }));
+    let history = SlowHistory {
+        inner,
+        burn: Duration::from_millis(burn_ms),
+    };
+    let mut fake = Fake::with_reader(Arc::new(history), 1);
+    fake.load("p", &program(functions)).unwrap();
+    fake
+}
+
+fn hours_reader(hours: i64) -> String {
+    let since = H0 * 3_600_000;
+    let w = format!(
+        "{{ sinceMs: {since}, untilMs: {} }}",
+        since + hours * 3_600_000
+    );
+    format!(
+        r#"read: async (ctx) => {{
+            let hours = 0;
+            for await (const b of ctx.data.walletTrades("{WALLET}", {w})) hours++;
+            return hours;
+        }},
+        catchIt: async (ctx) => {{
+            let hours = 0;
+            try {{ for await (const b of ctx.data.walletTrades("{WALLET}", {w})) hours++; }}
+            catch (e) {{ return ["caught", e.code]; }}
+            return hours;
+        }},
+        totals: async (ctx) => {{ await ctx.data.tokenTotals("Mint"); return 1; }}"#
+    )
+}
+
+#[test]
+fn guest_cpu_excludes_history_read_time() {
+    // 4 hours × 200 ms of reader CPU: 800 ms of reads under a 300 ms CPU limit.
+    let mut fake = slow_sandbox(&hours_reader(4), 200);
+    let ran = fake.run_limited("p", "read", json!({}), small_limits());
+    assert_eq!(ran.ok(), &json!(4), "{:?}", ran.usage);
+    assert!(ran.usage.read_ms >= 800.0, "{:?}", ran.usage);
+    assert!(ran.usage.cpu_ms < 150.0, "{:?}", ran.usage);
+    assert_eq!(ran.usage.read_calls, 5, "{:?}", ran.usage);
+    let ran = fake.run_limited("p", "totals", json!({}), small_limits());
+    assert_eq!(ran.ok(), &json!(1));
+    assert!(ran.usage.read_ms >= 200.0, "{:?}", ran.usage);
+    assert!(ran.usage.cpu_ms < 100.0, "{:?}", ran.usage);
+}
+
+#[test]
+fn read_time_limit_stops_the_execution() {
+    let mut fake = slow_sandbox(&hours_reader(20), 100);
+    let limits = ExecLimits {
+        read_ms: 350,
+        ..small_limits()
+    };
+    for function in ["read", "catchIt"] {
+        let started = Instant::now();
+        let ran = fake.run_limited("p", function, json!({}), limits.clone());
+        assert_limit(&ran, "read_time_limit");
+        // The read in progress finishes, then the watchdog stops it.
+        assert!(
+            ran.usage.read_ms > 350.0 && ran.usage.read_ms < 600.0,
+            "{function}: {:?}",
+            ran.usage
+        );
+        assert!(ran.usage.cpu_ms < 150.0, "{function}: {:?}", ran.usage);
+        assert!(started.elapsed().as_millis() < 2_000, "{function}");
+    }
+    // The next execution starts with a fresh read clock.
+    let ran = fake.run_limited("p", "totals", json!({}), limits);
+    assert_eq!(ran.ok(), &json!(1));
 }
 
 #[test]

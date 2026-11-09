@@ -14,8 +14,9 @@ use crate::model::{
 };
 
 /// 1: initial. 2: `jobs.wseq` (stable order of a workflow) and `jobs.spawn`
-/// (hash of what started a child).
-const SCHEMA_VERSION: i64 = 2;
+/// (hash of what started a child). 3: `read_ms` (history read time) of
+/// workflows and measurements.
+const SCHEMA_VERSION: i64 = 3;
 const DAY_MS: i64 = 86_400_000;
 /// Events stay replayable this long, and at most this many per account.
 const STREAM_RETENTION_MS: i64 = 15 * 60_000;
@@ -40,6 +41,19 @@ pub struct WorkflowUsage {
     pub cpu: f64,
     pub reads: u64,
     pub outputs: u64,
+    /// History read time (ms).
+    pub read_ms: f64,
+}
+
+/// Added to a workflow's usage; negative `cpu_ms`, `read_bytes` and
+/// `read_ms` refund a reservation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Charge {
+    pub attempts: u64,
+    pub cpu_ms: f64,
+    pub read_bytes: i64,
+    pub read_ms: f64,
+    pub output_bytes: u64,
 }
 
 pub struct Store {
@@ -130,14 +144,15 @@ impl Store {
             CREATE INDEX IF NOT EXISTS jobs_subscription ON jobs(account, program, subscription, status);
             CREATE TABLE IF NOT EXISTS workflows(id TEXT PRIMARY KEY, account TEXT NOT NULL,
               attempts INTEGER NOT NULL DEFAULT 0, cpu REAL NOT NULL DEFAULT 0, reads INTEGER NOT NULL DEFAULT 0,
-              outputs INTEGER NOT NULL DEFAULT 0);
+              outputs INTEGER NOT NULL DEFAULT 0, read_ms REAL NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS subscriptions(account TEXT NOT NULL, program TEXT NOT NULL, name TEXT NOT NULL,
               body TEXT NOT NULL, PRIMARY KEY(account,program,name));
             CREATE TABLE IF NOT EXISTS idempotency(account TEXT NOT NULL, program TEXT NOT NULL, token TEXT NOT NULL,
               job TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(account,program,token));
             CREATE TABLE IF NOT EXISTS measurements(account TEXT NOT NULL, day TEXT NOT NULL,
               attempts INTEGER NOT NULL DEFAULT 0, cpu REAL NOT NULL DEFAULT 0, wall REAL NOT NULL DEFAULT 0,
-              reads INTEGER NOT NULL DEFAULT 0, outputs INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,day));
+              reads INTEGER NOT NULL DEFAULT 0, outputs INTEGER NOT NULL DEFAULT 0,
+              read_ms REAL NOT NULL DEFAULT 0, PRIMARY KEY(account,day));
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
               execution TEXT NOT NULL, created INTEGER NOT NULL, body TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS events_account ON events(account, seq);
@@ -158,7 +173,16 @@ impl Store {
                 COMMIT;",
             )?;
         }
-        conn.execute_batch("PRAGMA user_version=2;")?;
+        if (1..3).contains(&version) {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                ALTER TABLE workflows ADD COLUMN read_ms REAL NOT NULL DEFAULT 0;
+                ALTER TABLE measurements ADD COLUMN read_ms REAL NOT NULL DEFAULT 0;
+                PRAGMA user_version=3;
+                COMMIT;",
+            )?;
+        }
+        conn.execute_batch("PRAGMA user_version=3;")?;
         Ok(Store { conn })
     }
 
@@ -785,7 +809,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT attempts,cpu,reads,outputs FROM workflows WHERE id=?",
+                "SELECT attempts,cpu,reads,outputs,read_ms FROM workflows WHERE id=?",
                 params![id],
                 |r| {
                     Ok(WorkflowUsage {
@@ -793,6 +817,7 @@ impl Store {
                         cpu: r.get(1)?,
                         reads: r.get::<_, i64>(2)? as u64,
                         outputs: r.get::<_, i64>(3)? as u64,
+                        read_ms: r.get(4)?,
                     })
                 },
             )
@@ -800,20 +825,22 @@ impl Store {
             .unwrap_or_default())
     }
 
-    /// Adds to a workflow's usage (negative `cpu`/`reads` refund a reservation).
-    pub fn charge_workflow(
-        &self,
-        job: &Job,
-        attempts: u64,
-        cpu: f64,
-        reads: i64,
-        outputs: u64,
-    ) -> Result<()> {
+    /// Adds to a workflow's usage.
+    pub fn charge_workflow(&self, job: &Job, charge: &Charge) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO workflows(id,account,attempts,cpu,reads,outputs) VALUES(?,?,?,?,?,?)
+            "INSERT INTO workflows(id,account,attempts,cpu,reads,outputs,read_ms) VALUES(?,?,?,?,?,?,?)
              ON CONFLICT(id) DO UPDATE SET attempts=attempts+excluded.attempts, cpu=cpu+excluded.cpu,
-               reads=reads+excluded.reads, outputs=outputs+excluded.outputs",
-            params![job.workflow, job.account, attempts as i64, cpu, reads, outputs as i64],
+               reads=reads+excluded.reads, outputs=outputs+excluded.outputs,
+               read_ms=read_ms+excluded.read_ms",
+            params![
+                job.workflow,
+                job.account,
+                charge.attempts as i64,
+                charge.cpu_ms,
+                charge.read_bytes,
+                charge.output_bytes as i64,
+                charge.read_ms
+            ],
         )?;
         Ok(())
     }
@@ -918,22 +945,23 @@ impl Store {
     pub fn measure(
         &self,
         account: &str,
-        cpu_ms: f64,
-        wall_ms: f64,
-        read_bytes: u64,
+        usage: &crate::model::Usage,
         output_bytes: u64,
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO measurements VALUES(?,?,1,?,?,?,?) ON CONFLICT(account,day) DO UPDATE SET
+            "INSERT INTO measurements(account,day,attempts,cpu,wall,reads,outputs,read_ms)
+               VALUES(?,?,1,?,?,?,?,?) ON CONFLICT(account,day) DO UPDATE SET
                attempts=attempts+1, cpu=cpu+excluded.cpu, wall=wall+excluded.wall,
-               reads=reads+excluded.reads, outputs=outputs+excluded.outputs",
+               reads=reads+excluded.reads, outputs=outputs+excluded.outputs,
+               read_ms=read_ms+excluded.read_ms",
             params![
                 account,
                 utc_day(now_ms()),
-                cpu_ms,
-                wall_ms,
-                read_bytes as i64,
-                output_bytes as i64
+                usage.cpu_ms,
+                usage.wall_ms,
+                usage.read_bytes as i64,
+                output_bytes as i64,
+                usage.read_ms
             ],
         )?;
         Ok(())
@@ -941,7 +969,7 @@ impl Store {
 
     pub fn measurements(&self, account: &str) -> Result<Value> {
         let mut stmt = self.conn.prepare(
-            "SELECT day,attempts,cpu,wall,reads,outputs FROM measurements WHERE account=? ORDER BY day DESC LIMIT 31",
+            "SELECT day,attempts,cpu,wall,reads,outputs,read_ms FROM measurements WHERE account=? ORDER BY day DESC LIMIT 31",
         )?;
         let rows = stmt.query_map(params![account], |r| {
             Ok(json!({
@@ -951,6 +979,7 @@ impl Store {
                 "wallMs": r.get::<_, f64>(3)?,
                 "readBytes": r.get::<_, i64>(4)?,
                 "outputBytes": r.get::<_, i64>(5)?,
+                "readMs": r.get::<_, f64>(6)?,
             }))
         })?;
         Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
@@ -1154,6 +1183,8 @@ mod tests {
             .unwrap();
             db.exec_batch(
                 "ALTER TABLE jobs DROP COLUMN wseq; ALTER TABLE jobs DROP COLUMN spawn;
+                 ALTER TABLE workflows DROP COLUMN read_ms;
+                 ALTER TABLE measurements DROP COLUMN read_ms;
                  PRAGMA user_version=1;",
             )
             .unwrap();
@@ -1167,6 +1198,61 @@ mod tests {
         assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(due_ids(&db), ["a1", "a2"]);
         assert_eq!(db.read(|s| s.job_spawn("alice", "a1")).unwrap(), Some(None));
+    }
+
+    #[test]
+    fn a_version_2_store_gets_read_time_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.sqlite");
+        let j = job("a1");
+        {
+            let db = Db::open(&path).unwrap();
+            db.exec_batch(
+                "ALTER TABLE workflows DROP COLUMN read_ms;
+                 ALTER TABLE measurements DROP COLUMN read_ms;
+                 PRAGMA user_version=2;",
+            )
+            .unwrap();
+            db.lock()
+                .conn
+                .execute(
+                    "INSERT INTO workflows(id,account,attempts,cpu,reads,outputs) VALUES(?,?,1,5.0,7,0)",
+                    params![j.workflow, j.account],
+                )
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .lock()
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let usage = db.read(|s| s.workflow_usage(&j.workflow)).unwrap();
+        assert_eq!((usage.cpu, usage.reads, usage.read_ms), (5.0, 7, 0.0));
+        db.tx(|s| {
+            s.charge_workflow(
+                &j,
+                &Charge {
+                    read_ms: 250.0,
+                    ..Charge::default()
+                },
+            )?;
+            let usage = crate::model::Usage {
+                cpu_ms: 10.0,
+                read_ms: 40.0,
+                ..Default::default()
+            };
+            s.measure(&j.account, &usage, 0)
+        })
+        .unwrap();
+        assert_eq!(
+            db.read(|s| s.workflow_usage(&j.workflow)).unwrap().read_ms,
+            250.0
+        );
+        let days = db.read(|s| s.measurements(&j.account)).unwrap();
+        assert_eq!(days[0]["readMs"], 40.0);
+        assert_eq!(days[0]["cpuMs"], 10.0);
     }
 
     #[test]

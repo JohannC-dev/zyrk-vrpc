@@ -9,7 +9,8 @@ const MIB: u64 = 1024 * KIB;
 /// Per execution, enforced by the sandbox.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExecLimits {
-    /// CPU time of the isolate thread (not instructions).
+    /// CPU time of the isolate thread (not instructions), history reads
+    /// excluded: they count in `read_ms`.
     pub cpu_ms: u64,
     pub wall_ms: u64,
     pub heap_bytes: u64,
@@ -17,6 +18,18 @@ pub struct ExecLimits {
     pub output_bytes: u64,
     pub read_bytes: u64,
     pub host_ops: u64,
+    /// CPU time of the isolate thread spent serving history reads
+    /// (`HistoryReader` calls: block decompression, filtering).
+    #[serde(default = "default_read_ms")]
+    pub read_ms: u64,
+}
+
+fn default_read_ms() -> u64 {
+    ExecLimits::default().read_ms
+}
+
+fn default_workflow_read_ms() -> u64 {
+    AccountLimits::default().workflow_read_ms
 }
 
 impl Default for ExecLimits {
@@ -29,6 +42,7 @@ impl Default for ExecLimits {
             output_bytes: 64 * KIB,
             read_bytes: 256 * MIB,
             host_ops: 10_000,
+            read_ms: 30_000,
         }
     }
 }
@@ -50,6 +64,10 @@ pub struct AccountLimits {
     pub max_price_subscriptions: u32,
     pub workflow_cpu_ms: u64,
     pub workflow_read_bytes: u64,
+    /// History read time (`ExecLimits::read_ms`) of all the attempts of one
+    /// workflow.
+    #[serde(default = "default_workflow_read_ms")]
+    pub workflow_read_ms: u64,
     pub workflow_attempts: u32,
     pub result_ttl_ms: u64,
     pub retry_attempts: u32,
@@ -74,6 +92,7 @@ impl Default for AccountLimits {
             max_price_subscriptions: 8,
             workflow_cpu_ms: 60_000,
             workflow_read_bytes: 1024 * MIB,
+            workflow_read_ms: 180_000,
             workflow_attempts: 256,
             result_ttl_ms: 15 * 60_000,
             retry_attempts: 3,

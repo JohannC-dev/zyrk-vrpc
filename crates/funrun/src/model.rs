@@ -141,6 +141,9 @@ pub struct Usage {
     /// New in SDK 0.2: hour batches read from history.
     #[serde(default)]
     pub read_calls: u64,
+    /// CPU time spent serving history reads (not in `cpu_ms`).
+    #[serde(default)]
+    pub read_ms: f64,
 }
 
 fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {

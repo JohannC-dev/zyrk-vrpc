@@ -32,9 +32,56 @@ use crate::model::{
     Job, JobStatus, NewJob, Program, StoredSubscription, Usage, decode_subscription, derived_id,
     is_execution_id, is_name, json_bytes, now_ms, sha256_hex,
 };
-use crate::policy;
+use crate::policy::{self, Reservation};
 use crate::sandbox::{ExecEvent, Sandbox, failure_fault};
+use crate::store::Charge;
 use crate::subscriptions::SubscriptionPlan;
+
+/// Clamped usage reported by the sandbox, to settle on the workflow.
+#[derive(Clone, Copy, Debug)]
+struct Unsettled {
+    cpu_ms: f64,
+    read_bytes: u64,
+    read_ms: f64,
+}
+
+/// What the sandbox reported, clamped to what is possible in `wall` ms of
+/// our own clock under these limits.
+fn clamp_usage(
+    r: &SandboxUsage,
+    reserved: &Reservation,
+    limits: &ExecLimits,
+    wall: f64,
+) -> SandboxUsage {
+    let finite = |v: f64, max: f64| {
+        if v.is_finite() {
+            v.clamp(0.0, max)
+        } else {
+            max
+        }
+    };
+    // One isolate thread: its CPU time cannot exceed our wall clock. Reads
+    // run on that thread too: guest CPU plus read time fit in it. Both may
+    // overshoot their limit by about one watchdog tick, and a read in
+    // progress finishes: one second of slack.
+    let cpu_ms = finite(r.cpu_ms, wall.min(reserved.cpu_ms as f64 + 1_000.0));
+    let read_ms = finite(
+        r.read_ms,
+        (wall - cpu_ms)
+            .max(0.0)
+            .min(reserved.read_ms as f64 + 1_000.0),
+    );
+    SandboxUsage {
+        cpu_ms,
+        read_ms,
+        wall_ms: finite(r.wall_ms, wall),
+        read_bytes: r.read_bytes.min(reserved.read_bytes),
+        read_calls: r.read_calls.min(1 << 32),
+        host_ops: r.host_ops.min(limits.host_ops),
+        peak_heap_bytes: r.peak_heap_bytes.min(limits.heap_bytes.saturating_mul(2)),
+        output_bytes: r.output_bytes.min(limits.output_bytes),
+    }
+}
 
 struct Attempt {
     engine: Arc<Engine>,
@@ -42,13 +89,11 @@ struct Attempt {
     program: Program,
     started_ms: i64,
     usage: Usage,
-    cpu_reserved: u64,
-    /// Read bytes reserved against the workflow at admission.
-    reads_reserved: u64,
-    /// CPU the sandbox reported that no transaction settled yet.
-    unsettled_cpu: Option<f64>,
-    /// Reads the sandbox reported that no transaction settled yet.
-    unsettled_reads: Option<u64>,
+    /// CPU, read bytes and read time reserved against the workflow at
+    /// admission (the attempt's limits).
+    reserved: Reservation,
+    /// What the sandbox reported that no transaction settled yet.
+    unsettled: Option<Unsettled>,
     state: BTreeMap<String, Option<Value>>,
     /// Committed size of the program state and of each staged key, read once.
     committed_total: Option<u64>,
@@ -72,14 +117,14 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
     let started_ms = now_ms();
     let options = engine.options.clone();
     let admitted = engine.db.tx(|s| {
-        let (cpu, reads) = policy::admit(s, &options, &job)?;
+        let reserved = policy::admit(s, &options, &job)?;
         let Some(program) = s.program(&job.account, &job.program)? else {
             return Ok(None);
         };
         let code = s.code(&job.account, &job.program, &job.version)?;
-        Ok(Some((cpu, reads, program, code)))
+        Ok(Some((reserved, program, code)))
     });
-    let (cpu_reserved, reads_left, program, code) = match admitted {
+    let (reserved, program, code) = match admitted {
         Ok(Some(admitted)) => admitted,
         Ok(None) => {
             return record_start_failure(
@@ -104,10 +149,8 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         program,
         started_ms,
         usage,
-        cpu_reserved,
-        reads_reserved: reads_left,
-        unsettled_cpu: None,
-        unsettled_reads: None,
+        reserved,
+        unsettled: None,
         state: BTreeMap::new(),
         committed_total: None,
         committed_keys: BTreeMap::new(),
@@ -143,8 +186,9 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         }
     }
     let limits = ExecLimits {
-        cpu_ms: cpu_reserved,
-        read_bytes: reads_left,
+        cpu_ms: reserved.cpu_ms,
+        read_bytes: reserved.read_bytes,
+        read_ms: reserved.read_ms,
         ..options.exec.clone()
     };
     let end = attempt.execute(&sandbox, limits, &mut abort).await;
@@ -201,9 +245,7 @@ fn fail_running(
     }
     s.measure(
         &job.account,
-        usage.cpu_ms,
-        usage.wall_ms,
-        usage.read_bytes,
+        &usage,
         usage.output_bytes.saturating_sub(output_before),
     )?;
     let mut failed = job.clone();
@@ -688,13 +730,13 @@ impl Attempt {
             return self.fail(Engine::error_fault(&error), None);
         }
         let engine = self.engine.clone();
-        let unsettled = (self.unsettled_cpu, self.unsettled_reads);
+        let unsettled = self.unsettled;
         let committed = engine.db.tx(|s| self.record(s, &value));
         match committed {
             Ok(()) => self.engine.job_changed(),
             Err(error) => {
                 // The rolled-back transaction settled nothing: settle in the failure.
-                (self.unsettled_cpu, self.unsettled_reads) = unsettled;
+                self.unsettled = unsettled;
                 self.fail(Engine::error_fault(&error), None)
             }
         }
@@ -705,47 +747,38 @@ impl Attempt {
     fn absorb(&mut self, reported: &SandboxUsage) {
         let reported = &self.clamp(reported);
         self.usage.cpu_ms = self.usage.cpu_ms.max(reported.cpu_ms);
+        self.usage.read_ms = self.usage.read_ms.max(reported.read_ms);
         self.usage.read_bytes = reported.read_bytes;
         self.usage.read_calls = reported.read_calls;
         self.usage.peak_memory_bytes = self.usage.peak_memory_bytes.max(reported.peak_heap_bytes);
-        self.unsettled_cpu = Some(reported.cpu_ms);
-        self.unsettled_reads = Some(reported.read_bytes);
+        self.unsettled = Some(Unsettled {
+            cpu_ms: reported.cpu_ms,
+            read_bytes: reported.read_bytes,
+            read_ms: reported.read_ms,
+        });
     }
 
     fn clamp(&self, r: &SandboxUsage) -> SandboxUsage {
-        let limits = &self.engine.options.exec;
-        // One isolate thread: its CPU time cannot exceed our wall clock.
         let wall = (now_ms() - self.started_ms).max(0) as f64;
-        let finite = |v: f64, max: f64| {
-            if v.is_finite() {
-                v.clamp(0.0, max)
-            } else {
-                max
-            }
-        };
-        SandboxUsage {
-            cpu_ms: finite(r.cpu_ms, wall.min(self.cpu_reserved as f64 + 1_000.0)),
-            wall_ms: finite(r.wall_ms, wall),
-            read_bytes: r.read_bytes.min(self.reads_reserved),
-            read_calls: r.read_calls.min(1 << 32),
-            host_ops: r.host_ops.min(limits.host_ops),
-            peak_heap_bytes: r.peak_heap_bytes.min(limits.heap_bytes.saturating_mul(2)),
-            output_bytes: r.output_bytes.min(limits.output_bytes),
-        }
+        clamp_usage(r, &self.reserved, &self.engine.options.exec, wall)
     }
 
     /// Settles the CPU and read reservations against what the sandbox
-    /// reported (a missing report keeps the reservations).
+    /// reported: the unused part is refunded, an overshoot charged (a
+    /// missing report keeps the reservations).
     fn settle(&mut self, s: &crate::store::Store) -> Result<()> {
-        let cpu = match self.unsettled_cpu.take() {
-            Some(reported) => reported - self.cpu_reserved as f64,
-            None => 0.0,
+        let Some(reported) = self.unsettled.take() else {
+            return Ok(());
         };
-        let reads = match self.unsettled_reads.take() {
-            Some(reported) => reported as i64 - self.reads_reserved as i64,
-            None => 0,
-        };
-        s.charge_workflow(&self.job, 0, cpu, reads, 0)
+        s.charge_workflow(
+            &self.job,
+            &Charge {
+                cpu_ms: reported.cpu_ms - self.reserved.cpu_ms as f64,
+                read_bytes: reported.read_bytes as i64 - self.reserved.read_bytes as i64,
+                read_ms: reported.read_ms - self.reserved.read_ms as f64,
+                ..Charge::default()
+            },
+        )
     }
 
     /// The commit's checks and writes; runs inside the commit transaction.
@@ -817,9 +850,7 @@ impl Attempt {
         s.put_job(&completed)?;
         s.measure(
             &job.account,
-            self.usage.cpu_ms,
-            self.usage.wall_ms,
-            self.usage.read_bytes,
+            &self.usage,
             self.usage
                 .output_bytes
                 .saturating_sub(job.usage.output_bytes),
@@ -950,6 +981,35 @@ pub(crate) mod tests {
     use crate::testing::FakeUpstream;
 
     pub(crate) static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn reported_read_time_is_clamped() {
+        let reserved = Reservation {
+            cpu_ms: 2_000,
+            read_bytes: 1_000,
+            read_ms: 5_000,
+        };
+        let limits = ExecLimits::default();
+        let clamp = |cpu_ms: f64, read_ms: f64, wall: f64| {
+            let r = SandboxUsage {
+                cpu_ms,
+                read_ms,
+                ..SandboxUsage::default()
+            };
+            let c = clamp_usage(&r, &reserved, &limits, wall);
+            (c.cpu_ms, c.read_ms)
+        };
+        // Honest reports are kept.
+        assert_eq!(clamp(100.0, 4_000.0, 10_000.0), (100.0, 4_000.0));
+        // At most the reservation plus one second of slack.
+        assert_eq!(clamp(100.0, 1e12, 60_000.0), (100.0, 6_000.0));
+        // CPU and read time share one thread: together within the wall clock.
+        assert_eq!(clamp(1_500.0, 5_000.0, 3_000.0), (1_500.0, 1_500.0));
+        // Garbage costs the most possible, never less than nothing.
+        assert_eq!(clamp(0.0, f64::NAN, 60_000.0), (0.0, 6_000.0));
+        assert_eq!(clamp(0.0, -5.0, 60_000.0), (0.0, 0.0));
+        assert_eq!(clamp(f64::INFINITY, 10.0, 1_000.0), (1_000.0, 0.0));
+    }
 
     #[tokio::test]
     async fn a_wait_without_job_changes_does_not_poll_the_store() {

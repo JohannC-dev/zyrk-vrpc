@@ -202,9 +202,13 @@ async fn main() {
     account.parallel_executions = number("FUNRUN_ACCOUNT_PARALLEL", account.parallel_executions);
     account.queued_executions = number("FUNRUN_ACCOUNT_QUEUED", account.queued_executions);
     account.workflow_cpu_ms = number("FUNRUN_WORKFLOW_CPU_MS", account.workflow_cpu_ms);
+    account.workflow_read_ms = number("FUNRUN_WORKFLOW_READ_MS", account.workflow_read_ms);
+    account.workflow_read_bytes =
+        number("FUNRUN_WORKFLOW_READ_MB", account.workflow_read_bytes >> 20) << 20;
     let exec = &mut options.exec;
     exec.cpu_ms = number("FUNRUN_EXEC_CPU_MS", exec.cpu_ms);
     exec.wall_ms = number("FUNRUN_EXEC_WALL_MS", exec.wall_ms);
+    exec.read_ms = number("FUNRUN_EXEC_READ_MS", exec.read_ms);
     exec.heap_bytes = number("FUNRUN_EXEC_HEAP_MB", exec.heap_bytes >> 20) << 20;
     // jobs.wait keeps at most parallel - 1 executions waiting: 2 is the floor.
     if !(2..=64).contains(&options.account.parallel_executions) {
@@ -212,6 +216,14 @@ async fn main() {
     }
     if options.exec.cpu_ms == 0 || options.exec.wall_ms < options.exec.cpu_ms {
         fatal("FUNRUN_EXEC_CPU_MS must be > 0 and FUNRUN_EXEC_WALL_MS >= FUNRUN_EXEC_CPU_MS");
+    }
+    if options.exec.read_ms == 0
+        || options.account.workflow_read_ms == 0
+        || options.account.workflow_read_bytes == 0
+    {
+        fatal(
+            "FUNRUN_EXEC_READ_MS, FUNRUN_WORKFLOW_READ_MS and FUNRUN_WORKFLOW_READ_MB must be > 0",
+        );
     }
     if options.exec.heap_bytes < 16 << 20
         || options.exec.heap_bytes >= options.account.sandbox_rss_bytes

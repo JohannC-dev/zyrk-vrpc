@@ -11,7 +11,10 @@ const MIB = 1024 * KIB;
 
 /** Per execution, enforced by the sandbox. */
 export const execLimits = {
-  /** CPU time of the isolate thread (not instructions, not wall time). */
+  /**
+   * CPU time of the isolate thread (not instructions, not wall time), history
+   * reads excluded: they count in `readMs`.
+   */
   cpuMs: 10_000,
   /** Wall time, waits (`ctx.jobs.wait`, host operations) included. */
   wallMs: 60_000,
@@ -24,6 +27,11 @@ export const execLimits = {
   readBytes: 256 * MIB,
   /** Calls to `ctx.state`, `ctx.jobs`, `ctx.subscriptions`, `ctx.log`, `ctx.emit`. */
   hostOps: 10_000,
+  /**
+   * CPU time spent by the service serving history reads (`ctx.data.*`:
+   * decompression, filtering) for one execution. Over it: `read_time_limit`.
+   */
+  readMs: 30_000,
 } as const;
 
 /** Per account and per workflow, enforced by the orchestrator. */
@@ -43,6 +51,8 @@ export const accountLimits = {
   maxPriceSubscriptions: 8,
   workflowCpuMs: 60_000,
   workflowReadBytes: 1024 * MIB,
+  /** History read time (`execLimits.readMs`) of a workflow, children included. */
+  workflowReadMs: 180_000,
   workflowAttempts: 256,
   /** Results are kept this long, or until acknowledged. */
   resultTtlMs: 15 * 60_000,

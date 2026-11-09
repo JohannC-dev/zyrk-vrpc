@@ -142,6 +142,10 @@ test("defineProgram marks the program for the sandbox, invisibly", () => {
 
 test("limits mirror funrun-proto", () => {
   assert.equal(execLimits.cpuMs, 10_000);
+  assert.equal(execLimits.readMs, 30_000);
+  assert.equal(accountLimits.workflowCpuMs, 60_000);
+  assert.equal(accountLimits.workflowReadMs, 180_000);
+  assert.equal(accountLimits.workflowReadBytes, 1024 * 1024 * 1024);
   assert.equal(execLimits.heapBytes, 256 * 1024 * 1024);
   assert.equal(accountLimits.parallelExecutions, 8);
   assert.equal(accountLimits.stateBytesPerProgram, 32 * 1024 * 1024);

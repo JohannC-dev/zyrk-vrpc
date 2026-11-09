@@ -180,6 +180,18 @@ test("wait fails with ExecutionFailed, ExecutionEnded or WaitTimeout", async () 
   );
 });
 
+test("execution returns usage, history read time included", async () => {
+  jobs.set("u1", () =>
+    base("u1", {
+      status: "succeeded",
+      result: 1,
+      usage: { cpuMs: 150, readMs: 4200, readBytes: 3 },
+    }),
+  );
+  const job = await client.execution("u1");
+  assert.deepEqual(job.usage, { cpuMs: 150, readMs: 4200, readBytes: 3 });
+});
+
 test("result reports the end of the chain under the asked id", async () => {
   jobs.set("r1", () =>
     base("r1", { status: "continued", nextExecutionId: "r2" }),

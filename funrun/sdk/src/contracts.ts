@@ -69,6 +69,8 @@ export const Usage = Schema.Struct({
   wallMs: Schema.optionalKey(Schema.Number),
   readBytes: Schema.optionalKey(Schema.Number),
   readCalls: Schema.optionalKey(Schema.Number),
+  /** CPU time spent serving history reads (not in `cpuMs`). */
+  readMs: Schema.optionalKey(Schema.Number),
   hostOps: Schema.optionalKey(Schema.Number),
   outputBytes: Schema.optionalKey(Schema.Number),
   peakHeapBytes: Schema.optionalKey(Schema.Number),

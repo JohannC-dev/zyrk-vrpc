@@ -107,7 +107,8 @@ All in `ExecLimits`; codes are stable (`src/codes.rs`).
 
 | Limit | How | Code | Kind |
 | --- | --- | --- | --- |
-| `cpu_ms` | thread CPU clock, watchdog every 2 ms → `TerminateExecution` | `cpu_limit` | Limit |
+| `cpu_ms` | thread CPU clock minus read time, watchdog every 2 ms → `TerminateExecution` | `cpu_limit` | Limit |
+| `read_ms` | thread CPU clock inside `HistoryReader` calls (`ReadClock`), watchdog every 2 ms (read in progress counted, it finishes) and before each read | `read_time_limit` | Limit |
 | `wall_ms` | watchdog, and a deadline while waiting for ops | `wall_limit` | Limit |
 | `heap_bytes` | isolate heap limit + near-heap-limit callback; array buffers capped by a counting allocator, history columns and `TextEncoder` output charged to the same budget | `memory_limit` | Limit |
 | stack | V8 stack limit (8 MiB threads) | `stack_limit` (uncaught) | Limit |

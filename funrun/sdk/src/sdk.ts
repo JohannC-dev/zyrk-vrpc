@@ -570,6 +570,9 @@ export type SdkErrorCode =
   | "history_preparing"
   | "storage_busy"
   | "history_unavailable"
+  // History read limits of the execution (bytes, then read time).
+  | "read_limit"
+  | "read_time_limit"
   // Arguments and program.
   | "invalid_argument"
   | "unknown_function"
