@@ -192,7 +192,7 @@ fn store(rows: &[Value], block_rows: usize, width: usize) -> Result<tempfile::Te
         blocks.extend(compressed);
     }
     db.execute(
-        "INSERT INTO hours VALUES(?1,'2027-01-15-08',?2,?3,?4,?5,'t')",
+        "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,'2027-01-15-08',?2,?3,?4,?5,'t')",
         params![
             HOUR,
             rows.len(),

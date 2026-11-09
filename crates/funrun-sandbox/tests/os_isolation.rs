@@ -183,8 +183,6 @@ fn store_with_open_hour(dir: &std::path::Path, hour: i64, n: u64) {
     db.execute_batch(thp2::SCHEMA).unwrap();
     db.execute_batch("CREATE TABLE gaps(from_ms INTEGER,to_ms INTEGER,reason TEXT)")
         .unwrap();
-    db.execute_batch(token_history::wallet_trades::SCHEMA)
-        .unwrap();
     std::fs::write(dir.join("addrs.bin"), []).unwrap();
     let h = 3_600_000;
     let mut text = String::new();

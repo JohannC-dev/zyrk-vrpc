@@ -332,12 +332,15 @@ fn read_only_queries_create_no_storage_and_future_formats_are_refused() -> Resul
     std::fs::write(dir.path().join("report.json"), r#"{"format":"THP3"}"#)?;
     assert!(Store::snapshot(dir.path()).is_err());
     std::fs::write(dir.path().join("report.json"), r#"{"format":"THP2"}"#)?;
-    rusqlite::Connection::open(dir.path().join("index.sqlite"))?.pragma_update(
-        None,
-        "user_version",
-        1,
-    )?;
-    assert!(Store::snapshot(dir.path()).is_err());
+    // A future index version, and version 0 (not upgraded by the collector yet).
+    for version in [token_history::thp2::INDEX_VERSION + 1, 0] {
+        rusqlite::Connection::open(dir.path().join("index.sqlite"))?.pragma_update(
+            None,
+            "user_version",
+            version,
+        )?;
+        assert!(Store::snapshot(dir.path()).is_err());
+    }
     Ok(())
 }
 
@@ -371,8 +374,8 @@ fn volume_search_never_decodes_curves_of_tokens_inactive_around_the_window() -> 
         token_history::packed2::uint(&mut blocks, x);
     }
     rusqlite::Connection::open(dir.path().join("index.sqlite"))?.execute(
-        "INSERT INTO token_days VALUES(?1,?2,?3,?4)",
-        rusqlite::params![999u32, HOUR / 24, blocks, vec![0xffu8; 16]],
+        token_history::thp2::TOKEN_DAYS_INSERT,
+        rusqlite::params![999u32, HOUR / 24, HOUR % 24, blocks, vec![0xffu8; 16]],
     )?;
     let s = Store::snapshot(dir.path())?;
     let window = |from: i64| {
@@ -488,5 +491,45 @@ fn unattributed_initial_buy_never_establishes_a_complete_lifetime() -> Result<()
         query::token_totals(&mut s, MINT, &Default::default())?["sinceCreation"]["complete"],
         false
     );
+    Ok(())
+}
+
+#[test]
+fn token_rows_written_ahead_of_their_hour_stay_invisible_until_published() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    let db = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
+    let mint = Store::snapshot(dir.path())?.id(MINT)?.unwrap();
+    // The next hour's row, written before its `hours` row; its curves are
+    // corrupt, so any reader that uses it fails.
+    let mut blocks = Vec::new();
+    for x in [((HOUR + 1) % 24) as u128, 0, 0, 1] {
+        token_history::packed2::uint(&mut blocks, x);
+    }
+    db.execute(
+        token_history::thp2::TOKEN_DAYS_INSERT,
+        rusqlite::params![mint, HOUR / 24, (HOUR + 1) % 24, blocks, vec![0xffu8; 16]],
+    )?;
+    let two_hours = parse_query(&format!(
+        "since_ms={START}&until_ms={}&allow_partial=true",
+        START + 2 * 3_600_000
+    ));
+    let volume = parse_query(&format!(
+        "since={}&until={}&allow_partial=true",
+        START / 1000,
+        (START + 2 * 3_600_000) / 1000
+    ));
+    let mut s = Store::snapshot(dir.path())?;
+    let page = query::token_operations(&mut s, MINT, &two_hours)?;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    query::volume_search(&s, &volume)?;
+    query::token_totals(&mut s, MINT, &Default::default())?;
+    drop(s);
+    // Published: now read (and its corrupt curves surface).
+    db.execute(
+        token_history::thp2::HOURS_INSERT,
+        rusqlite::params![HOUR + 1, "2027-01-15-09", 0, 0, 0, 0, "r"],
+    )?;
+    let s = Store::snapshot(dir.path())?;
+    assert!(query::volume_search(&s, &volume).is_err());
     Ok(())
 }

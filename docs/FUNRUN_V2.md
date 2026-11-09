@@ -141,6 +141,15 @@ realized PnL −0.548939614.
 - An hour of the window with a coverage gap and no operation is returned as an
   empty batch with `complete: false` (with `allow_partial`), so the guest sees
   the window's coverage.
+- Sealed wallet hours are read through the hour's `wallets.t2` (THP2
+  storage v2, [DESIGN.md](DESIGN.md#stockage-v2--walletst2-par-heure)): an
+  active wallet (20 rows or more in the hour) from its copy, 1 to 3 frames
+  of 1,024 rows; another wallet from its own rows in its own blocks; every
+  block of the hour while the file is missing or stale (same batch). Each
+  probe reads the `hours` row and the file's directory only, outside any
+  transaction held across reads. Token hours are unchanged. A pooled
+  connection is dropped once `index.sqlite` was replaced
+  (`history2 drop-wallet-tables`).
 - `ReadError::code` lists every code, including those of `volume_search`
   (`invalid_parameter`, `invalid_limit`, `invalid_amount`, `invalid_cursor`,
   `usd_volume_unavailable`, `query_work_limit`) and `token_totals`.

@@ -1,6 +1,10 @@
-# Coût de lecture d'un wallet et stockage THP2 : mesures et refonte proposée
+# Coût de lecture d'un wallet et stockage THP2 : mesures et refonte
 
-Date : 2026-11-09. Recherche en lecture seule sur la prod. Aucune écriture, aucun
+Date : 2026-11-09. **Refonte implémentée** sur `feat/thp2-storage-v2` : voir
+le [§ 9](#9-résultats-de-la-refonte) pour ce qui a été fait et les chiffres
+finaux. Les §§ 1 à 8 sont la recherche d'origine, inchangée.
+
+Recherche en lecture seule sur la prod. Aucune écriture, aucun
 redémarrage, aucun déploiement. Les prototypes tournent en local, sur
 24 vraies heures copiées depuis la prod, du 2026-11-06 16h au 2026-11-07 15h UTC.
 
@@ -22,7 +26,8 @@ redémarrage, aucun déploiement. Les prototypes tournent en local, sur
   - lectures de token : **inchangées**, leur code n'est pas touché ;
   - résultats identiques, octet pour octet, sur 18 combinaisons de wallet, de
     fenêtre et de sens achat/vente.
-- **90 jours de rétention tiennent sous 200 Go.** Le design actuel donnerait
+- **90 jours de rétention tiennent sous 200 Go.** Mesure finale après la
+  refonte : **≈ 146 Go** (§ 9.6). Le design d'avant donnerait
   environ 183 Go à 90 jours, sans marge. L'architecture cible tient en
   **environ 139 Go**, tout en rendant les lectures de wallet 10 à 20 fois moins
   chères. Une variante « stockage minimum » descend à environ 92 Go.
@@ -449,4 +454,176 @@ Les temps sont mesurés en local. La prod est environ 1,3 fois plus lente.
     `wt_write_cost`.
 - Résultats bruts : `research/results/`.
 
-Branche research/wallet-read-cost, commit 2b6909c
+Recherche : branche research/wallet-read-cost, commit 2b6909c.
+
+## 9. Résultats de la refonte
+
+Branche `feat/thp2-storage-v2`. Mesures du 2026-11-09 sur la machine de
+développement (16 cœurs, NVMe), sur les 24 vraies heures copiées de la prod
+(`/home/johann/wrc-data/`), sauf mention. La prod est environ 1,3 fois plus
+lente. La machine était partagée avec une autre session pendant une partie
+des mesures : les écarts dus aux E/S sont signalés. Aucune mesure ni écriture
+sur la prod : l'accès en lecture au volume y est refusé sans élévation de
+droits, je ne l'ai pas contourné.
+
+### 9.1 Ce qui a été fait
+
+| # | Fait | Où |
+| --- | --- | --- |
+| P0 | journaux scellés gardés 2 h ; `tmp/` vidé au démarrage du materializer puis entrées de plus de 24 h supprimées à chaque passe | `history2.rs` (`SEALED_KEEP_MS`), `maintenance.rs` (`sweep_tmp`) |
+| P3 | 2 048 lignes au plus par token et par bloc (`MAX_BLOCK_ROWS`), collecteur et `build` | `history2.rs`, `writer.rs`, `archives.rs` |
+| P1 + P2a | `hours/<h>/wallets.t2` : postings de tous les wallets (bloc, rang, ligne fournisseur, horodatage) + copie des wallets actifs (≥ 20 lignes dans l'heure), écrit au scellement avant la ligne `hours` ; `wallet_trades*` et `wallet_days` supprimés du code | `src/wallet_file.rs`, `seal_hour` |
+| lecteurs | funrun (`history_columns::sealed`) et HTTP (`Store::wallet_rows`, `query::page`) lisent `wallets.t2` ; sans fichier courant, tous les blocs de l'heure | |
+| reconstruction | `history2 build-wallet-files` : reprenable, lecture seule de l'index, écriture + renommage, basse priorité, zstd 19 pour les heures de plus de 48 h ; couvre toute heure sans fichier (10–24 octobre compris) | `maintenance.rs` |
+| nettoyage | `history2 drop-wallet-tables` : copie compacte de l'index sans les anciennes tables, puis renommage (remplace `DROP` + `VACUUM`) | `maintenance.rs` |
+| P4 | recompression zstd 19 des heures de plus de 48 h, en tâche de fond basse priorité dans le materializer (après l'étape précédente), nouveau fichier `blocks-z19.t2` puis commit court ; `history2 recompress` à la main | `maintenance.rs` |
+| rétention | 90 jours par défaut ; par heure et par petites transactions | `ingestion.rs`, `prune_days` |
+| écriture | `token_days` : une ligne par (token, jour, heure), écrite par lots de 500 avant la publication de l'heure ; trames zstd qui portent leur taille (décodage sans fenêtre) | `thp2.rs`, `append_hour` |
+
+Deux points découverts en mesurant, hors du plan initial :
+- **La réécriture quotidienne de `token_days` bloquait aussi les lecteurs.**
+  Une fois `wallet_trades` retiré, écrire une heure dans un index à l'échelle de
+  la prod bloquait encore un lecteur 5,7 à 8 s : chaque heure réécrivait le blob
+  du jour de ~7 000 tokens. D'où la ligne par heure (§ 9.5).
+- **Une trame zstd 19 lue en flux coûte deux fois plus.** Le décodeur en flux
+  alloue une fenêtre de 8 Mio par trame : la décompression du petit wallet
+  passait de 27 à 52 ms après P4. Les trames portent maintenant leur taille et
+  sont décodées d'un appel (de nouveau 135 ms au total, comme avant P4).
+
+### 9.2 Égalité avec l'ancien chemin
+
+Banc `crates/history-columns/examples/wallet_equality.rs` : 29 wallets (les 5
+plus gros, dont un bot de **1,2 M d'opérations en 24 h**, des percentiles, des
+tirages au hasard, `haqq…`, `5nG…`, un wallet inconnu) × 3 fenêtres (24 h,
+bornes non alignées, 3 h) × (`read_hour` funrun en achat, vente, tout ;
+pagination HTTP complète `operations` et `buys` par pages de 500), soit
+**435 cas**. Référence : l'ancien binaire avec `wallet_trades` et `wallet_days`
+complets, reconstruits pour l'occasion sur la copie locale. Résultat : **les
+435 empreintes sont identiques** (lots funrun, items, couverture et `partial`
+des pages), après la reconstruction, puis encore après la recompression P4 et
+le retrait des anciennes tables. Les données réelles ne contiennent ni
+opération rejetée ni ligne sans numéro fournisseur : ces cas sont couverts par
+les tests (fixtures).
+
+Tests ajoutés ou adaptés : `tests/wallet_files.rs` (fichier contre parcours des
+blocs, copie et postings, curseur, heure réécrite, désynchronisation),
+`history-columns/tests/equivalence.rs` (funrun = HTTP, avec et sans fichier),
+`history2` (`sealing_repair_retention_and_rebuild_keep_wallet_files_exact` avec
+reprise de la reconstruction, `recompression_is_atomic_…`,
+`tmp_leftovers_are_swept`, `retention_defaults_to_ninety_days`,
+`index_tables_of_version_0_are_dropped_by_a_compact_copy`), `thp2`
+(mise à niveau v0 → v1), `tests/serve.rs` (lignes token écrites avant leur
+heure).
+
+### 9.3 Lectures, avant → après
+
+`wallet_cost` (vrai `ColumnsReader`, fenêtre de 24 h, meilleur de 5 à 7) :
+
+| Lecture | Avant | Après |
+| --- | ---: | ---: |
+| bot `haqq…`, 13 427 opérations | 1 263 ms | **56 ms** (×22) |
+| petit wallet `5nG…`, 77 opérations | 133 ms | 135 ms (inchangé) |
+| plus gros token, 288 124 opérations | 803 ms | 773 ms |
+| token au 1 % | 13,6 ms | 13,6 ms |
+| token au 10 % | 1,0 ms | 1,0 ms |
+| token médian | 1,5 ms | 1,4 ms |
+
+Le petit wallet ne gagne rien sur ces heures, découpées en blocs de 8 192
+lignes avant P3 : il lit toujours ses 46 blocs. Les heures scellées avec P3
+(2 048 lignes) le rendront environ deux fois plus rapide (§ 5.2, non remesuré
+de bout en bout).
+
+HTTP, toutes les pages des 3 fenêtres en `operations` puis `buys` (une passe) :
+
+| Wallet | Avant | Après |
+| --- | ---: | ---: |
+| `haqq…` | 10,7 s | **1,74 s** |
+| `5nG…` | 0,95 s | 0,99 s |
+| bot de 1,2 M opérations (groupe de 8 wallets du banc d'égalité) | 657 s | 351 s |
+
+Une page de 500 opérations du bot de 1,2 M coûte **15 ms**, dont 6 ms de lecture
+des lignes (`examples/wallet_page_cost.rs`) : la page part de la ligne de son
+curseur et s'arrête dès qu'elle est pleine, en ne décodant que les lignes de sa
+fenêtre (horodatages dans le répertoire).
+
+Lectures de token avec `token_days` par heure (`examples/token_cost.rs`, mêmes
+heures réécrites en lignes par heure, meilleur de 5) : pages et cumuls
+inchangés à ±5 % (gros token 104 s → 99 s pour 288 pages, médian 7,1 → 7,9 ms) ;
+recherche de volume sur 24 h 1 055 → 1 174 ms (+11 %), sur 1 h 337 → 244 ms.
+
+### 9.4 Écriture d'une heure
+
+Banc ignoré par défaut dans `history2.rs`
+(`bench_seal_append_and_prune_on_a_production_sized_index`) : deux vraies
+heures (~1 M lignes chacune) scellées comme par le materializer dans un index
+à l'échelle de la prod (19,2 M clés, 2,3 M lignes `token_days` sur 30 jours),
+avec un lecteur qui interroge l'index toutes les 2 ms.
+
+| Mesure | Avant | Après |
+| --- | ---: | ---: |
+| scellement complet d'une heure | 251 à 290 s en prod (journaux) | 114 à 133 s ici, dont 19 à 29 s pour `wallets.t2` |
+| écriture SQLite de l'heure | ≈ 1 M insertions `wallet_trades` (18,5 s seules), `wallet_days`, réécriture des jours | 1 commit de clés (3 ms), ~14 commits de 500 lignes token (p50 74 ms), 1 commit de publication (5 ms) |
+| attente maximale d'un lecteur pendant cette écriture | 12 à 18 s (§ 5.4) ; 5,7 à 8 s mesurés ici avec la seule réécriture de `token_days` | **0,33 s** (1ʳᵉ heure), 2,1 s une fois (2ᵉ heure, pic d'E/S d'un autre processus : le lecteur voyait aussi 0,7 s pendant le scellement, sans écriture SQLite) |
+| commit de 7 000 lignes token d'un coup / par 500, machine calme | | 183–489 ms / **19–34 ms** |
+| rétention d'un jour | une transaction, 5,8 s d'attente lecteur | par heure puis par 500 lignes ; 1,0 s au pire |
+
+`wallets.t2` à l'écriture (zstd 9) : 32,5 et 34,3 Mo pour ces deux heures,
+dont 7,6 et 8,1 Mo de répertoire ; 8 122 et 8 415 wallets copiés (≈ 63 % des
+entrées).
+
+### 9.5 Migration : durées
+
+| Étape | Mesure locale | Estimation prod |
+| --- | ---: | ---: |
+| mise à niveau v0 → v1 au premier démarrage du collecteur (une transaction, lecteurs en attente) | 14,6 s pour 2,3 M lignes `token_days` | 20 à 40 s, une fois |
+| `build-wallet-files`, par heure (zstd 19) | 39 s CPU sur un cœur, 208 Mo de RAM | — |
+| `build-wallet-files`, 24 h | 1 135 s (1 worker), 269 s (4 workers, 666 Mo) | 729 h × 39 s × 1,3 ≈ **10 h CPU** : ≈ 5 h avec 2 workers, ≈ 2 h 40 avec 4 si les cœurs sont libres |
+| `drop-wallet-tables` | 5,8 s (index local 1,8 Go → 0,89 Go) ; 38,7 s à l'échelle de la prod (4,35 → 2,09 Go), lecteurs jamais bloqués (0,4 ms au pire) | ≈ 1 à 2 min, collecteur arrêté ; ≈ 3 Go libres nécessaires |
+| recompression P4 | 15,6 s CPU par heure ; blocs **−5,06 %** (1 072 → 1 018 Mo) | 729 h × 15,6 s × 1,3 ≈ 4 h de CPU, étalées en tâche de fond (une heure par passe) |
+
+### 9.6 Stockage à 90 jours
+
+Mêmes hypothèses que le § 6 (débit de prod de 38,6 Mo/h de blocs), avec les
+ratios mesurés ici :
+
+| Partie | Calcul | Go |
+| --- | --- | ---: |
+| blocs | 83,4 × 1,022 (P3) × 0,949 (P4 mesuré) | 80,9 |
+| `wallets.t2` | 0,649 × 38,6 Mo/h × 2 160 h (mesuré : 696 Mo pour 1 072 Mo de blocs) | 54,1 |
+| `token_days` par heure | 5,2 × 1,35 (mesuré : 40,6 Mo pour 24 h contre 30 Mo en lignes par jour) | 7,0 |
+| `keys` + `addrs.bin` | inchangé | 2,8 |
+| live (heure ouverte + 2 h de journaux scellés) | | 0,6 |
+| `tmp` transitoire, signatures, `blocks`/`hours`, funrun | | 0,8 |
+| **Total** | | **≈ 146 Go** |
+
+C'est 7 Go de plus que l'estimation du § 6 (139 Go) : `wallets.t2` pèse 54 Go
+au lieu de 48, parce que son répertoire porte maintenant la ligne fournisseur
+et l'horodatage de chaque entrée (≈ +4 Mo/h, nécessaires pour que les pages
+HTTP restent bon marché sur les gros bots), et `token_days` par heure coûte
+1,8 Go de plus. La marge sous 200 Go est de 54 Go.
+
+### 9.7 Pistes « futures » du rapport
+
+Aucune n'est implémentée : aucune n'est à la fois simple et mesurée sûre.
+- P5 (blocs de 128 lignes + dictionnaire), P6 (packed3), P7 (codage prédictif) :
+  nouveaux formats de trame, réécriture de toutes les heures.
+- P8 (bougies hors de SQLite) : `token_days` par heure en règle déjà le coût
+  d'écriture ; le gain restant serait de taille (~2,6 Go).
+- P9 (`keys` en table de hachage) : la RAM du collecteur (6 Gio de clés)
+  reste ; à faire si elle devient un problème.
+- Bitmap wallet → heures : inutile, sonder `wallets.t2` coûte quelques
+  dixièmes de ms par heure.
+- WAL pour SQLite : il éviterait toute attente des lecteurs, mais `token-api`
+  monte le volume en lecture seule ; à étudier séparément.
+
+### 9.8 Ce qui reste incertain
+
+- Les durées de prod sont extrapolées (×1,3) ; le disque de la prod, plus
+  lent et déjà sous ~12 % de pression d'E/S, allongera surtout les commits.
+- L'attente d'un lecteur dépend du fsync du disque : 19 à 34 ms par commit de
+  500 lignes ici à vide, jusqu'à plusieurs secondes quand un autre processus
+  sature les E/S.
+- La mise à niveau v0 → v1 bloque les lecteurs une fois, 20 à 40 s estimées.
+- Le seuil « actif ≥ 20 lignes » et les ratios de taille viennent des 24 heures
+  du 6 et 7 novembre.
+

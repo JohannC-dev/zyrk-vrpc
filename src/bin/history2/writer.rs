@@ -97,17 +97,21 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
     lock.try_lock()
         .context("another materializer holds writer.lock")?;
     let workers = archive_workers(args)?;
-    let staging = dir.join("tmp/archive-preparation");
-    if staging.exists() {
-        fs::remove_dir_all(staging)?;
-    }
+    // Nothing in tmp/ is in use before this process starts: archive
+    // preparations, downloads and seal spills of an interrupted run.
+    let freed = maintenance::sweep_tmp(dir, 0)?;
     let (db, dict, mut persisted) = open_rw(dir)?;
+    let stale = maintenance::sweep_hours(dir, &db)?;
+    eprintln!(
+        "{}",
+        json!({"tmp_bytes_freed": freed, "stale_hour_files_removed": stale})
+    );
     let handoff = fs::read_to_string(dir.join("live/handoff_ms"))?
         .trim()
         .parse()?;
     let opts = Opts {
         block_rows: 512,
-        max_block_rows: 8192,
+        max_block_rows: MAX_BLOCK_ROWS,
         level: args.num("--level", 9)?,
         sig_bytes: SIG,
         workers: 1,
@@ -240,6 +244,16 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
             None,
             &[],
         )?;
+        // Leftovers of a failed preparation, then cold hours one at a time
+        // (lowered priority) once nothing else is to do.
+        if let Err(error) = maintenance::sweep_tmp(dir, 24 * HOUR_MS) {
+            eprintln!("{}", json!({"tmp_sweep_error":format!("{error:#}")}));
+        }
+        if pending.is_empty()
+            && let Err(error) = maintenance::recompress_step(dir, &db)
+        {
+            eprintln!("{}", json!({"recompression_error":format!("{error:#}")}));
+        }
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(value) => open = value?,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -265,46 +279,6 @@ mod tests {
     }
 
     #[test]
-    fn disjoint_minutes_fill_internal_holes_without_reading_old_blocks() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let base = 499_992;
-        let mut postings = Vec::new();
-        for hour in [0, 2] {
-            for value in [hour, 0, 0, 1] {
-                put_uint(&mut postings, value);
-            }
-        }
-        // No historical block files: merging disjoint minute aggregates must
-        // not need to decode their source events again.
-        for separate_series in [false, true] {
-            let mut existing = Curves::default();
-            let mut incoming = Curves::default();
-            let mut expected = Curves::default();
-            for offset in 0..3 {
-                let row = json!({
-                    "pool": if separate_series && offset == 1 { "other-pool" } else { "pump" },
-                    "quoteMint": "SOL",
-                    "timestamp": (base + if separate_series { 0 } else { offset }) * HOUR_MS,
-                    "breakdown": [
-                        {"action":"buy", "quoteAmount":format!("{}.25", offset + 1), "tokenAmount":"2.5"},
-                        {"action":"sell", "quoteAmount":"invalid", "tokenAmount":1}
-                    ]
-                });
-                expected.add_row(&row);
-                if offset == 1 {
-                    incoming.add_row(&row);
-                } else {
-                    existing.add_row(&row);
-                }
-            }
-            let merged = merge_hour_curves(dir.path(), base + 1, &postings, existing, incoming)?;
-            assert_eq!(merged, expected);
-            assert_eq!(merged.skipped_ops, 3);
-        }
-        Ok(())
-    }
-
-    #[test]
     fn out_of_order_hours_preserve_provider_order_in_overlapping_minutes() -> Result<()> {
         for order in [[2, 1, 0], [0, 2, 1]] {
             let dir = tempfile::tempdir()?;
@@ -313,7 +287,7 @@ mod tests {
             db.execute_batch("PRAGMA cache_size=1; PRAGMA cache_spill=ON;")?;
             let opts = Opts {
                 block_rows: 512,
-                max_block_rows: 8192,
+                max_block_rows: MAX_BLOCK_ROWS,
                 level: 1,
                 sig_bytes: SIG,
                 workers: 1,
@@ -337,8 +311,14 @@ mod tests {
                 )?;
                 append_hour(dir.path(), &db, &dict, &mut persisted, &r)?;
             }
-            let raw: Vec<u8> = db.query_row("SELECT curves FROM token_days", [], |r| r.get(0))?;
-            let curves = Curves::decode(&raw)?;
+            // A day's hour rows merged in hour order, as readers do.
+            let mut curves = Curves::default();
+            for raw in db
+                .prepare("SELECT curves FROM token_days ORDER BY day, hod")?
+                .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+            {
+                curves.merge(Curves::decode(&raw?)?);
+            }
             let c = curves
                 .series
                 .values()

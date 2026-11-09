@@ -26,7 +26,9 @@ impl Prepared {
         eprintln!(
             "{}",
             json!({"archive_prepared": prepared.result.name,
-            "rows": prepared.result.rows, "seconds": started.elapsed().as_secs_f64()})
+            "rows": prepared.result.rows, "seconds": started.elapsed().as_secs_f64(),
+            "wallet_file_seconds": prepared.result.wallet_file_seconds,
+            "wallet_file_bytes": prepared.result.wallet_file.bytes})
         );
         Ok(prepared)
     }
@@ -52,7 +54,13 @@ impl Prepared {
             fs::rename(self.stage.join("hours").join(name), target)?;
             self.files_published = true;
         }
-        append_hour(dir, db, dict, persisted, &self.result)
+        let t = Instant::now();
+        append_hour(dir, db, dict, persisted, &self.result)?;
+        eprintln!(
+            "{}",
+            json!({"archive_published": name, "index_seconds": t.elapsed().as_secs_f64()})
+        );
+        Ok(())
     }
 }
 
@@ -167,7 +175,7 @@ mod tests {
             .join(hour_name(hour * HOUR_MS));
         let opts = Opts {
             block_rows: 512,
-            max_block_rows: 8192,
+            max_block_rows: MAX_BLOCK_ROWS,
             level: 1,
             sig_bytes: SIG,
             workers: 1,
@@ -250,8 +258,14 @@ mod tests {
                 bs58::encode([hour as u8; 32]).into_string()
             );
         }
-        let raw: Vec<u8> = db.query_row("SELECT curves FROM token_days", [], |r| r.get(0))?;
-        let curves = Curves::decode(&raw)?;
+        // A day's hour rows merged in hour order, as readers do.
+        let mut curves = Curves::default();
+        for raw in db
+            .prepare("SELECT curves FROM token_days ORDER BY day, hod")?
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+        {
+            curves.merge(Curves::decode(&raw?)?);
+        }
         let candle = curves
             .series
             .values()

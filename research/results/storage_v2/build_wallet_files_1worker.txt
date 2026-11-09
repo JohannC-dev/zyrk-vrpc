@@ -1,0 +1,26 @@
+{"bytes":34203114,"copied_wallets":8415,"done":1,"entries":1031120,"level":9,"seconds":43.216548821,"todo":24,"wallet_file":"2026-11-07-15","wallets":128398}
+{"bytes":30549161,"copied_wallets":8122,"done":2,"entries":959025,"level":19,"seconds":49.010440321,"todo":24,"wallet_file":"2026-11-07-14","wallets":130804}
+{"bytes":26652898,"copied_wallets":6866,"done":3,"entries":855081,"level":19,"seconds":49.623654522,"todo":24,"wallet_file":"2026-11-07-13","wallets":120166}
+{"bytes":25348546,"copied_wallets":5793,"done":4,"entries":792118,"level":19,"seconds":41.43684738,"todo":24,"wallet_file":"2026-11-07-12","wallets":111730}
+{"bytes":25989734,"copied_wallets":6116,"done":5,"entries":818697,"level":19,"seconds":63.845676201,"todo":24,"wallet_file":"2026-11-07-11","wallets":126110}
+{"bytes":23996262,"copied_wallets":5817,"done":6,"entries":740934,"level":19,"seconds":85.474520971,"todo":24,"wallet_file":"2026-11-07-10","wallets":107557}
+{"bytes":25163963,"copied_wallets":5819,"done":7,"entries":773877,"level":19,"seconds":39.635734037,"todo":24,"wallet_file":"2026-11-07-09","wallets":109818}
+{"bytes":23205710,"copied_wallets":5957,"done":8,"entries":700539,"level":19,"seconds":36.880938022,"todo":24,"wallet_file":"2026-11-07-08","wallets":99819}
+{"bytes":25936509,"copied_wallets":6710,"done":9,"entries":780464,"level":19,"seconds":37.773426339,"todo":24,"wallet_file":"2026-11-07-07","wallets":107308}
+{"bytes":26893309,"copied_wallets":7155,"done":10,"entries":840691,"level":19,"seconds":46.446115619,"todo":24,"wallet_file":"2026-11-07-06","wallets":121319}
+{"bytes":27174142,"copied_wallets":7218,"done":11,"entries":850002,"level":19,"seconds":44.193669332,"todo":24,"wallet_file":"2026-11-07-05","wallets":130203}
+{"bytes":26559591,"copied_wallets":7366,"done":12,"entries":819283,"level":19,"seconds":38.135397933,"todo":24,"wallet_file":"2026-11-07-04","wallets":132226}
+{"bytes":26272543,"copied_wallets":7601,"done":13,"entries":804960,"level":19,"seconds":43.042210667,"todo":24,"wallet_file":"2026-11-07-03","wallets":112782}
+{"bytes":29099577,"copied_wallets":8000,"done":14,"entries":908751,"level":19,"seconds":48.687115627,"todo":24,"wallet_file":"2026-11-07-02","wallets":129077}
+{"bytes":28291071,"copied_wallets":7633,"done":15,"entries":915162,"level":19,"seconds":43.447124294,"todo":24,"wallet_file":"2026-11-07-01","wallets":134849}
+{"bytes":29122421,"copied_wallets":8302,"done":16,"entries":938313,"level":19,"seconds":49.947355282,"todo":24,"wallet_file":"2026-11-07-00","wallets":126491}
+{"bytes":31895900,"copied_wallets":8081,"done":17,"entries":1009991,"level":19,"seconds":48.809571955,"todo":24,"wallet_file":"2026-11-06-23","wallets":140289}
+{"bytes":30776296,"copied_wallets":8325,"done":18,"entries":979970,"level":19,"seconds":46.86211759,"todo":24,"wallet_file":"2026-11-06-22","wallets":136731}
+{"bytes":34218565,"copied_wallets":8500,"done":19,"entries":1068294,"level":19,"seconds":48.033828342,"todo":24,"wallet_file":"2026-11-06-21","wallets":131785}
+{"bytes":31913558,"copied_wallets":7932,"done":20,"entries":1000772,"level":19,"seconds":44.780247294,"todo":24,"wallet_file":"2026-11-06-20","wallets":148767}
+{"bytes":30654606,"copied_wallets":7823,"done":21,"entries":940692,"level":19,"seconds":41.567915408,"todo":24,"wallet_file":"2026-11-06-19","wallets":133964}
+{"bytes":32160417,"copied_wallets":8496,"done":22,"entries":999566,"level":19,"seconds":43.943582561,"todo":24,"wallet_file":"2026-11-06-18","wallets":145028}
+{"bytes":33859459,"copied_wallets":8762,"done":23,"entries":1072832,"level":19,"seconds":46.914528763,"todo":24,"wallet_file":"2026-11-06-17","wallets":147679}
+{"bytes":36023068,"copied_wallets":9734,"done":24,"entries":1152101,"level":19,"seconds":52.939592917,"todo":24,"wallet_file":"2026-11-06-16","wallets":159959}
+{"wall_s": 1135.1, "user_s": 941.0, "sys_s": 7.2, "max_rss_mb": 208, "exit": 0}
+{"already_current":0,"built":24,"bytes":695960420,"hours_changed_during_read":0,"hours_remaining":0,"seconds":1135.135435183}

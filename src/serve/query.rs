@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     history::{AGG_SCALE, Curves, dec, dec_text},
-    thp2::{Store, parse_entries, parse_postings},
+    thp2::{Store, parse_entries},
     wallet_trades,
 };
 use anyhow::{Context, Result, bail};
@@ -239,39 +239,48 @@ pub fn operation(op: &Op, hour: i64, line: u64, source: &str) -> Value {
         "publishSeq":null,"cumulativeQuoteRawAfter":null})
 }
 
-fn postings(
+/// Where a page reads one hour from.
+enum Source {
+    /// A sealed hour of a token: the blocks of its postings.
+    Blocks(BTreeSet<u32>),
+    /// A sealed hour of a wallet: `wallets.t2`, or every block without it.
+    Wallet,
+    /// An open hour: its journal.
+    Live,
+}
+
+/// Sealed hours a page reads, around the window (rows can sit in a provider
+/// hour file next to their timestamp's hour): a token's from `token_days`,
+/// a wallet's are every stored hour of those days, probed in `wallets.t2`.
+fn sealed_sources(
     s: &Store,
     key: &str,
     wallet: bool,
     since: i64,
     until: i64,
-) -> Result<BTreeMap<i64, BTreeSet<u32>>> {
-    let mut out: BTreeMap<i64, BTreeSet<u32>> = BTreeMap::new();
+) -> Result<BTreeMap<i64, Source>> {
+    let (first_day, last_day) = (since / HOUR / 24 - 1, until / HOUR / 24 + 1);
+    let mut out: BTreeMap<i64, Source> = BTreeMap::new();
+    if wallet {
+        for &h in s.hours.keys() {
+            if (first_day * 24..(last_day + 1) * 24).contains(&h) {
+                out.insert(h, Source::Wallet);
+            }
+        }
+        return Ok(out);
+    }
     if let Some(id) = s.id(key)? {
-        let (table, col, blob) = if wallet {
-            ("wallet_days", "wallet", "postings")
-        } else {
-            ("token_days", "mint", "blocks")
-        };
-        for (day, data) in s.days(
-            table,
-            col,
-            id,
-            blob,
-            since / HOUR / 24 - 1,
-            until / HOUR / 24 + 1,
-        )? {
-            if wallet {
-                for (h, b, roles) in parse_postings(&data)? {
-                    if roles & 3 != 0 {
-                        out.entry(day * 24 + h as i64).or_default().insert(b);
-                    }
+        for (day, data) in s.token_days(id, "blocks", first_day, last_day)? {
+            for e in parse_entries(&data, 4)? {
+                // Only stored hours (a whole-day row lists every hour of it).
+                if !s.hours.contains_key(&(day * 24 + e[0] as i64)) {
+                    continue;
                 }
-            } else {
-                for e in parse_entries(&data, 4)? {
-                    out.entry(day * 24 + e[0] as i64)
-                        .or_default()
-                        .insert(u32::try_from(e[1])?);
+                let blocks = out
+                    .entry(day * 24 + e[0] as i64)
+                    .or_insert_with(|| Source::Blocks(BTreeSet::new()));
+                if let Source::Blocks(b) = blocks {
+                    b.insert(u32::try_from(e[1])?);
                 }
             }
         }
@@ -461,48 +470,29 @@ fn page(
         trades: Vec::new(),
     };
     // Sealed hours win over a journal still lingering after its seal.
-    let mut sources: BTreeMap<i64, Option<BTreeSet<u32>>> = postings(s, key, wallet, since, until)?
-        .into_iter()
-        .map(|(h, b)| (h, Some(b)))
-        .collect();
+    let mut sources = sealed_sources(s, key, wallet, since, until)?;
     for h in &live.hours {
-        sources.entry(*h).or_insert(None);
+        sources.entry(*h).or_insert(Source::Live);
     }
-    // Sealed wallet hours read their page rows from `wallet_trades` when every
-    // stored hour around the window is indexed at its current revision.
-    let indexed = if wallet {
-        super::wallet_index::Index::new(s, key, buys, since, until, after_key)?
-    } else {
-        None
-    };
-    let mut table_hours = 0u64;
+    let wallet_id = if wallet { s.id(key)? } else { None };
     let mut items = Vec::new();
     let mut last = None;
     let mut more = false;
     let mut frames_read = 0u64;
-    for (hour, blocks) in sources {
+    for (hour, source) in sources {
         if after_key.is_some_and(|k| hour < k.0) {
             continue;
         }
         let mut selected = BTreeMap::new();
-        match blocks {
+        let work = |s: &Store, frames_read: u64| {
+            check_work(start, s.blocks_read + s.wallet_frames_read + frames_read)
+        };
+        match source {
             // Provider order differs from the physical mint-clustered block order.
             // Keep only the next page from each hour while scanning its postings.
-            Some(_) if indexed.is_some() => {
-                let need = lim + 1 - items.len();
-                table_hours += 1;
-                indexed.as_ref().unwrap().hour(
-                    s,
-                    hour,
-                    need,
-                    (start, frames_read),
-                    &mut selected,
-                    &mut scan.wallet_skipped,
-                )?;
-            }
-            Some(blocks) => {
+            Source::Blocks(blocks) => {
                 for block in blocks {
-                    check_work(start, s.blocks_read + frames_read)?;
+                    work(s, frames_read)?;
                     for (pos, row) in s.block(hour, block)?.1.iter().enumerate() {
                         scan.row(row, hour, (block, pos as u32), &mut selected);
                         while selected.len() > lim + 1 {
@@ -511,8 +501,42 @@ fn page(
                     }
                 }
             }
+            Source::Wallet => {
+                let Some(id) = wallet_id else { continue };
+                work(s, frames_read)?;
+                // A page starts at its cursor and stops once full: rows come in
+                // line order, so later ones only hold later operations.
+                let need = lim + 1 - items.len();
+                let from_line = after_key.filter(|a| a.0 == hour).map(|a| a.1);
+                let served =
+                    s.wallet_rows(hour, id, key, (since, until), from_line, &mut |at, row| {
+                        scan.row(row, hour, at, &mut selected);
+                        while selected.len() > lim + 1 {
+                            selected.pop_last();
+                        }
+                        selected.len() >= need
+                    })?;
+                // No wallet file at the hour's revision (rebuild pending):
+                // every block of the hour.
+                if !served {
+                    let n =
+                        s.db.query_row("SELECT blocks FROM hours WHERE hour=?1", [hour], |r| {
+                            r.get::<_, u32>(0)
+                        })?;
+                    for block in 0..n {
+                        work(s, frames_read)?;
+                        for (pos, row) in s.block(hour, block)?.1.iter().enumerate() {
+                            scan.row(row, hour, (block, pos as u32), &mut selected);
+                            while selected.len() > lim + 1 {
+                                selected.pop_last();
+                            }
+                        }
+                    }
+                }
+                work(s, frames_read)?;
+            }
             // Journal rows are already in line order: stop at the page end.
-            None => {
+            Source::Live => {
                 let Some(postings) = open.and_then(|o| o.postings(hour, key, wallet)) else {
                     continue;
                 };
@@ -582,7 +606,7 @@ fn page(
     };
     Ok(
         json!({"items":items,"nextCursor":next,"coverage":cov,"partial":partial,"retentionHorizonMs":bounds(s).0,"window":{"sinceMs":since,"untilMs":until},
-        "workCost":{"blocksRead":s.blocks_read,"journalFramesDecoded":frames_read,"tableHours":table_hours}}),
+        "workCost":{"blocksRead":s.blocks_read,"journalFramesDecoded":frames_read,"walletFileHours":s.wallet_file_hours,"walletFramesRead":s.wallet_frames_read}}),
     )
 }
 pub fn token_operations(s: &mut Store, mint: &str, p: &Params) -> Result<Value> {
@@ -715,11 +739,13 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
     if until - since >= 86400 {
         // Nearly every token of the day is active: one scan beats a second lookup per token.
         let mut st =
-            s.db.prepare("SELECT mint,curves FROM token_days WHERE day>=?1 AND day<=?2")?;
+            s.db.prepare("SELECT mint,day,hod,curves FROM token_days WHERE day>=?1 AND day<=?2")?;
         let mut rows = st.query(days)?;
         while let Some(row) = rows.next()? {
             check_work(start, 0)?;
-            add(row.get(0)?, &row.get::<_, Vec<u8>>(1)?)?;
+            if s.published(row.get(1)?, row.get(2)?) {
+                add(row.get(0)?, &row.get::<_, Vec<u8>>(3)?)?;
+            }
         }
     } else {
         // Curves hold a whole day; decode only those of tokens with rows in an hour around the
@@ -728,18 +754,21 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
         let first_hour = since / 3600 - 1;
         let end_hour = (until / 3600).saturating_add(i64::from(until % 3600 != 0)) + 1;
         let mut st =
-            s.db.prepare("SELECT mint,day,blocks FROM token_days WHERE day>=?1 AND day<=?2")?;
+            s.db.prepare("SELECT mint,day,hod,blocks FROM token_days WHERE day>=?1 AND day<=?2")?;
         let mut curves =
-            s.db.prepare("SELECT curves FROM token_days WHERE mint=?1 AND day=?2")?;
+            s.db.prepare("SELECT curves FROM token_days WHERE mint=?1 AND day=?2 AND hod=?3")?;
         let mut rows = st.query(days)?;
         while let Some(row) = rows.next()? {
             check_work(start, 0)?;
-            let (mint, day): (u32, i64) = (row.get(0)?, row.get(1)?);
-            let active = parse_entries(&row.get::<_, Vec<u8>>(2)?, 4)?
+            let (mint, day, hod): (u32, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            if !s.published(day, hod) {
+                continue;
+            }
+            let active = parse_entries(&row.get::<_, Vec<u8>>(3)?, 4)?
                 .iter()
                 .any(|e| (first_hour..end_hour).contains(&(day * 24 + e[0] as i64)));
             if active {
-                let data: Vec<u8> = curves.query_row(params![mint, day], |r| r.get(0))?;
+                let data: Vec<u8> = curves.query_row(params![mint, day, hod], |r| r.get(0))?;
                 add(mint, &data)?;
             }
         }
@@ -868,18 +897,14 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     let mut creation_complete = false;
     let id = s.id(mint)?;
     if let Some(id) = id {
-        for (_, data) in s.days(
-            "token_days",
-            "mint",
-            id,
-            "curves",
-            since / HOUR / 24,
-            until / HOUR / 24,
-        )? {
+        for (_, data) in s.token_days(id, "curves", since / HOUR / 24, until / HOUR / 24)? {
             check_work(start, s.blocks_read)?;
             v.add(&Curves::decode(&data)?, quote, since, until)?;
         }
-        'find: for (hour, blocks) in postings(s, mint, false, since, until)? {
+        'find: for (hour, source) in sealed_sources(s, mint, false, since, until)? {
+            let Source::Blocks(blocks) = source else {
+                continue;
+            };
             for block in blocks {
                 check_work(start, s.blocks_read)?;
                 for row in s.block(hour, block)?.1 {

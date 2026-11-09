@@ -1,0 +1,6 @@
+{"bytes_after":886419456,"bytes_before":1808932864,"dropped_tables":["wallet_days","wallet_trades","wallet_trades_hours","wallet_trades_wallets"],"kept_tables":["meta","hours","blocks","keys","token_days","gaps"],"seconds":5.8416107969999995}
+-rw-r--r-- 1 johann johann 886419456  9 nov.  17:13 /home/johann/wrc-data/work/thp2/index.sqlite
+{"bytes_after":1050091322,"bytes_before":1106355207,"hours":24,"seconds":375.280117728}
+1072152093	total
+1017873688	total
+693974940	total

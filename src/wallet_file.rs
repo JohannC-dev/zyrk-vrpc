@@ -1,37 +1,73 @@
-//! PROTOTYPE (research/wallet-read-cost): a per-hour copy of the rows sorted by
-//! trader, `hours/<h>/wallets.t2`, so that the trades of one wallet are a few
-//! contiguous rows instead of one row in each of ~100 mint blocks.
+//! `hours/<h>/wallets.t2`: where each wallet traded in one sealed hour, and a
+//! copy, sorted by wallet, of the rows of the wallets active in that hour.
 //!
-//! One entry per (trader, provider row) where the trader has a buy/sell
-//! operation (`wallet_trades::row_trades`, rejected ones included). The row is
-//! stored reduced (as in `blocks.t2`) and trimmed to the fields the readers use
-//! (`ROW_SPEC` of the column reader, which are also the fields of an HTTP item).
+//! Entries: one per (wallet, stored row) where the wallet is the trader of a
+//! buy or sell operation of the row (`wallet_trades::row_trades`, operations
+//! that normalization rejects included). An entry gives the row's position
+//! `(blk, pos)` in `blocks.t2`.
+//! - Every wallet of the hour has its entries in the directory (postings):
+//!   a reader decodes only these rows of their blocks.
+//! - A wallet with at least [`ACTIVE_ROWS`] entries also has a copy of its rows,
+//!   contiguous, reduced as in `blocks.t2` and trimmed to the fields the
+//!   readers use ([`KEEP`]): a few frames instead of one row in each of
+//!   hundreds of token blocks.
 //!
-//! Layout: `frames | directory chunks | frame table | chunk table | footer`.
-//! - frame: zstd(packed2(rows)) of `FRAME_ROWS` consecutive entries;
-//! - directory chunk: zstd of, for `CHUNK_WALLETS` wallets, `wallet - first`,
-//!   `count`, then `(blk, pos)` of each entry (position in `blocks.t2`, for
-//!   signatures and the id of a row without provider line);
+//! Layout: `copy frames | directory chunks | frame table | chunk table |
+//! revision | footer`.
+//! - copy frame: zstd(packed2(rows)) of [`FRAME_ROWS`] consecutive copied entries;
+//! - directory chunk: zstd of, for up to [`CHUNK_WALLETS`] wallets in id order:
+//!   `wallet - first wallet`, `count << 1 | copied`, then the entries in
+//!   provider line order (rows without line first): the line (`line + 1`, 0
+//!   without line) and the block as zigzag differences with the previous
+//!   entry's, then `pos`, then the timestamp code (0 without timestamp, else
+//!   `zigzag(timestamp - hour start) + 1`) as a zigzag difference: a read
+//!   skips the rows outside its window without decoding them. A page reads from its cursor and stops when full,
+//!   and its rows sit in one or two copy frames;
 //! - frame table: `offset u64, length u32` per frame;
-//! - chunk table: `first wallet u32, first entry u64, offset u64, length u32`;
-//! - footer (40 bytes): frame rows u32, frames u32, chunks u32, pad u32,
-//!   entries u64, frame table offset u64, magic `THW1`, pad u32.
+//! - chunk table: `first wallet u32, first copied entry u64, offset u64, length u32`;
+//! - revision: [`crate::thp2::content_revision`] of the hour the file was built
+//!   from (32 bytes). A reader uses the file only when it equals the current one;
+//! - footer ([`FOOTER`] bytes): frame rows u32, frames u32, chunks u32,
+//!   version u32, wallets u64, entries u64, copied u64, frame table offset u64,
+//!   magic `THW2`, zstd level u32 (to recompress only once).
+//!
+//! The file is written to a temporary name then renamed: a reader sees the old
+//! file or the new one, never a partial one.
 use crate::{
-    history::{expand_stored, mint_key},
+    history::{ELIDED, expand_stored},
     packed2,
-    wallet_trades::row_trades,
+    thp2::{Changed, HourFiles, Store},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value};
-use std::{fs::File, io::Write, os::unix::fs::FileExt, path::Path};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    fs::{self, File},
+    io::{BufRead, BufReader, BufWriter, Write},
+    os::unix::fs::FileExt,
+    path::{Path, PathBuf},
+};
 
 pub const NAME: &str = "wallets.t2";
-const MAGIC: &[u8; 4] = b"THW1";
+const MAGIC: &[u8; 4] = b"THW2";
+const VERSION: u32 = 2;
 pub const FRAME_ROWS: usize = 1024;
 pub const CHUNK_WALLETS: usize = 512;
-const FOOTER: usize = 40;
+/// Directory bytes per chunk before compression, about (one wallet at least).
+pub const CHUNK_BYTES: usize = 16 << 10;
+/// Entries in the hour from which a wallet gets a copy of its rows.
+pub const ACTIVE_ROWS: usize = 20;
+/// zstd level of a new file (recompressed later, see [`recompress`]).
+pub const LEVEL: i32 = 9;
+const FOOTER: usize = 56;
+/// Copied rows held in memory at once while writing (JSON bytes).
+const GROUP_ROWS: usize = 131_072;
+const PART_LIMIT: usize = 64 << 20;
 
-const KEEP: [&str; 22] = [
+/// Row fields the readers use: `history_columns::row::ROW_SPEC`, which are
+/// also the fields of an HTTP item (`ops::row_ops`, `row_trades`).
+pub const KEEP: [&str; 22] = [
     "mint",
     "pool",
     "poolId",
@@ -55,15 +91,9 @@ const KEEP: [&str; 22] = [
     "price",
     "breakdown",
 ];
-const KEEP_OP: [&str; 5] = [
-    "action",
-    "trader",
-    "tokenAmount",
-    "quoteAmount",
-    crate::history::ELIDED,
-];
+const KEEP_OP: [&str; 5] = ["action", "trader", "tokenAmount", "quoteAmount", ELIDED];
 
-/// A reduced row restricted to the fields the readers project.
+/// A reduced row restricted to [`KEEP`] (and, in `breakdown`, [`KEEP_OP`]).
 pub fn trim(row: &Value) -> Value {
     let Some(o) = row.as_object() else {
         return row.clone();
@@ -94,241 +124,696 @@ pub fn trim(row: &Value) -> Value {
     Value::Object(out)
 }
 
-#[derive(Debug, Default)]
+/// Traders of the buy/sell operations of a provider row, each once: the
+/// wallets `wallet_trades::row_trades` gives an entry for this row.
+pub fn traders(row: &Value) -> Vec<&str> {
+    let mut v: Vec<&str> = Vec::new();
+    for op in row
+        .get("breakdown")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if !matches!(
+            op.get("action").and_then(Value::as_str),
+            Some("buy" | "sell")
+        ) {
+            continue;
+        }
+        if let Some(t) = op.get("trader").and_then(Value::as_str)
+            && !v.contains(&t)
+        {
+            v.push(t);
+        }
+    }
+    v
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Written {
     pub entries: u64,
     pub wallets: u64,
+    pub copied_wallets: u64,
+    pub copied: u64,
     pub frames: u64,
     pub frame_bytes: u64,
     pub directory_bytes: u64,
     pub bytes: u64,
 }
 
-/// Writes the wallet file of one hour from its stored rows `(blk, pos, reduced row)`.
-/// `wallet_id` maps a trader address to its dictionary id; `external` is the
-/// global dictionary of `packed2::encode_with`.
-pub fn write(
-    path: &Path,
-    hour: i64,
-    rows: &[(u32, u32, Value)],
-    wallet_id: &dyn Fn(&str) -> Option<u32>,
-    external: &mut dyn FnMut(&[u8; 32]) -> Option<u32>,
-    level: i32,
-) -> Result<Written> {
-    // (wallet, mint, line, blk, pos, row index)
-    let mut entries: Vec<(u32, &str, i64, u32, u32, usize)> = Vec::new();
-    let mut trades = Vec::new();
-    for (i, (blk, pos, row)) in rows.iter().enumerate() {
-        let full = expand_stored(row.clone(), &[])?;
-        trades.clear();
-        row_trades(&full, hour, *blk, *pos, &mut trades);
-        let mut seen: Vec<u32> = Vec::new();
-        for (w, t) in &trades {
-            let id = wallet_id(w).with_context(|| format!("trader {w} not in dictionary"))?;
-            if !seen.contains(&id) {
-                seen.push(id);
-                entries.push((id, mint_key(row), t.line, *blk, *pos, i));
+/// Builds a wallet file from the rows of an hour, in any order, with bounded
+/// memory: rows are spilled (zstd 1, JSON lines of the trimmed reduced row)
+/// and read back by groups of copied rows.
+pub struct Builder {
+    spill_path: PathBuf,
+    spill: Option<zstd::stream::write::Encoder<'static, BufWriter<File>>>,
+    rows: u32,
+    /// (wallet, provider line + 1 or 0, blk, pos, spilled row, timestamp
+    /// code): sorted, the rows of a wallet in provider line order.
+    entries: Vec<(u32, u64, u32, u32, u32, u64)>,
+    /// Start of the hour (ms), for the timestamp offsets.
+    hour_ms: i64,
+}
+
+impl Builder {
+    /// A builder for stored hour `hour` (hours since the epoch).
+    pub fn new(spill_path: &Path, hour: i64) -> Result<Builder> {
+        let file = File::create(spill_path)
+            .with_context(|| format!("wallet file spill {}", spill_path.display()))?;
+        Ok(Builder {
+            spill_path: spill_path.to_owned(),
+            spill: Some(zstd::stream::write::Encoder::new(BufWriter::new(file), 1)?),
+            rows: 0,
+            entries: Vec::new(),
+            hour_ms: hour * 3_600_000,
+        })
+    }
+
+    /// One stored row: `row` as the provider sent it (or expanded from its
+    /// block), `reduced` as stored in block `blk` at `pos`.
+    pub fn add(
+        &mut self,
+        blk: u32,
+        pos: u32,
+        row: &Value,
+        reduced: &Value,
+        wallet_id: &mut dyn FnMut(&str) -> Result<u32>,
+    ) -> Result<()> {
+        let traders = traders(row);
+        if traders.is_empty() {
+            return Ok(());
+        }
+        let n = self.rows;
+        let line = crate::serve::query::provider_line(row).map_or(0, |l| l + 1);
+        let ts = row
+            .get("timestamp")
+            .and_then(Value::as_i64)
+            .map_or(0, |t| zigzag((t - self.hour_ms) as i128) as u64 + 1);
+        for t in traders {
+            self.entries.push((wallet_id(t)?, line, blk, pos, n, ts));
+        }
+        let w = self.spill.as_mut().context("builder finished")?;
+        serde_json::to_writer(&mut *w, &trim(reduced))?;
+        w.write_all(b"\n")?;
+        self.rows += 1;
+        Ok(())
+    }
+
+    /// Writes the file at `path` (through `path.tmp`, then a rename), tagged
+    /// with `revision`. `external` maps a 32-byte address to its id in the
+    /// global dictionary, as for `blocks.t2`.
+    pub fn finish(
+        mut self,
+        path: &Path,
+        revision: &[u8; 32],
+        level: i32,
+        external: &mut dyn FnMut(&[u8; 32]) -> Option<u32>,
+    ) -> Result<Written> {
+        self.spill
+            .take()
+            .context("builder finished")?
+            .finish()?
+            .into_inner()?
+            .sync_all()?;
+        let mut entries = std::mem::take(&mut self.entries);
+        entries.sort_unstable();
+        // Entries of each wallet: [start, end) in `entries`.
+        let mut wallets: Vec<(u32, usize, usize)> = Vec::new();
+        for (i, e) in entries.iter().enumerate() {
+            match wallets.last_mut() {
+                Some(w) if w.0 == e.0 => w.2 = i + 1,
+                _ => wallets.push((e.0, i, i + 1)),
             }
         }
-    }
-    // Rows of a wallet grouped by mint: better deltas than provider order.
-    entries.sort_unstable();
-    let mut out = std::io::BufWriter::new(File::create(path)?);
-    let mut offset = 0u64;
-    let mut w = Written {
-        entries: entries.len() as u64,
-        ..Default::default()
-    };
-    let mut frames: Vec<(u64, u32)> = Vec::new();
-    let mut zc = zstd::bulk::Compressor::new(level)?;
-    for chunk in entries.chunks(FRAME_ROWS) {
-        let rows: Vec<Value> = chunk.iter().map(|e| trim(&rows[e.5].2)).collect();
-        let c = zc.compress(&packed2::encode_with(&rows, external)?)?;
-        out.write_all(&c)?;
-        frames.push((offset, c.len() as u32));
-        offset += c.len() as u64;
-    }
-    w.frames = frames.len() as u64;
-    w.frame_bytes = offset;
-    // Directory, in chunks of wallets.
-    let mut chunks: Vec<(u32, u64, u64, u32)> = Vec::new();
-    let mut i = 0;
-    let mut wallets_in_chunk = 0;
-    let mut buf = Vec::new();
-    let mut first: Option<(u32, u64)> = None;
-    while i < entries.len() {
-        let wid = entries[i].0;
-        let mut j = i;
-        while j < entries.len() && entries[j].0 == wid {
-            j += 1;
+        for w in entries.windows(2) {
+            ensure!(
+                (w[0].0, w[0].2, w[0].3) != (w[1].0, w[1].2, w[1].3),
+                "a row listed twice for a wallet"
+            );
         }
-        let (fw, _) = *first.get_or_insert((wid, i as u64));
-        packed2::uint(&mut buf, (wid - fw) as u128);
-        packed2::uint(&mut buf, (j - i) as u128);
-        for e in &entries[i..j] {
-            packed2::uint(&mut buf, e.3 as u128);
-            packed2::uint(&mut buf, e.4 as u128);
+        let active = |w: &(u32, usize, usize)| w.2 - w.1 >= ACTIVE_ROWS;
+        // Copied entries, in file order: the spilled row of each.
+        let copy: Vec<u32> = wallets
+            .iter()
+            .filter(|w| active(w))
+            .flat_map(|w| entries[w.1..w.2].iter().map(|e| e.4))
+            .collect();
+        let tmp = path.with_extension("t2.tmp");
+        let mut out = BufWriter::new(File::create(&tmp)?);
+        let mut written = Written {
+            entries: entries.len() as u64,
+            wallets: wallets.len() as u64,
+            copied_wallets: wallets.iter().filter(|w| active(w)).count() as u64,
+            copied: copy.len() as u64,
+            ..Default::default()
+        };
+        let mut zc = zstd::bulk::Compressor::new(level)?;
+        let mut offset = 0u64;
+        let mut frames: Vec<(u64, u32)> = Vec::new();
+        let mut pending: Vec<Vec<u8>> = Vec::new();
+        let mut emit = |rows: &[Vec<u8>], out: &mut BufWriter<File>| -> Result<()> {
+            let values = rows
+                .iter()
+                .map(|r| Ok(serde_json::from_slice::<Value>(r)?))
+                .collect::<Result<Vec<_>>>()?;
+            let c = zc.compress(&packed2::encode_with(&values, external)?)?;
+            out.write_all(&c)?;
+            frames.push((offset, c.len() as u32));
+            offset += c.len() as u64;
+            Ok(())
+        };
+        for group in copy.chunks(GROUP_ROWS) {
+            // Slots of the group by spilled row; one pass over the spill fills them.
+            let mut want: Vec<(u32, usize)> =
+                group.iter().enumerate().map(|(i, &r)| (r, i)).collect();
+            want.sort_unstable();
+            let mut slots: Vec<Option<Vec<u8>>> = vec![None; group.len()];
+            let mut lines = BufReader::new(zstd::stream::read::Decoder::new(File::open(
+                &self.spill_path,
+            )?)?)
+            .split(b'\n');
+            let mut at = 0u32;
+            let mut line = Vec::new();
+            for &(row, slot) in &want {
+                while at <= row {
+                    line = lines.next().context("wallet file spill too short")??;
+                    at += 1;
+                }
+                slots[slot] = Some(line.clone());
+            }
+            for s in slots {
+                pending.push(s.context("unfilled copy slot")?);
+                if pending.len() == FRAME_ROWS {
+                    emit(&pending, &mut out)?;
+                    pending.clear();
+                }
+            }
         }
-        w.wallets += 1;
-        wallets_in_chunk += 1;
-        i = j;
-        if wallets_in_chunk == CHUNK_WALLETS || i == entries.len() {
+        if !pending.is_empty() {
+            emit(&pending, &mut out)?;
+        }
+        written.frames = frames.len() as u64;
+        written.frame_bytes = offset;
+        // Directory, by chunks of at most CHUNK_WALLETS wallets or about
+        // CHUNK_BYTES: a lookup decompresses one small chunk.
+        let mut chunks: Vec<(u32, u64, u64, u32)> = Vec::new();
+        let mut copied = 0u64;
+        let mut i = 0;
+        while i < wallets.len() {
+            let (first, first_copy) = (wallets[i].0, copied);
+            let mut buf = Vec::new();
+            let mut k = 0;
+            while i < wallets.len() && k < CHUNK_WALLETS && (k == 0 || buf.len() < CHUNK_BYTES) {
+                let w = &wallets[i];
+                let n = (w.2 - w.1) as u64;
+                let is_copied = active(w);
+                packed2::uint(&mut buf, (w.0 - first) as u128);
+                packed2::uint(&mut buf, (n << 1 | u64::from(is_copied)) as u128);
+                let (mut prev, mut prev_line, mut prev_ts) = (0i128, 0i128, 0i128);
+                for e in &entries[w.1..w.2] {
+                    packed2::uint(&mut buf, zigzag(e.1 as i128 - prev_line));
+                    packed2::uint(&mut buf, zigzag(e.2 as i128 - prev));
+                    packed2::uint(&mut buf, e.3 as u128);
+                    packed2::uint(&mut buf, zigzag(e.5 as i128 - prev_ts));
+                    prev = e.2 as i128;
+                    prev_line = e.1 as i128;
+                    prev_ts = e.5 as i128;
+                }
+                if is_copied {
+                    copied += n;
+                }
+                i += 1;
+                k += 1;
+            }
             let c = zc.compress(&buf)?;
             out.write_all(&c)?;
-            let (fw, fe) = first.take().unwrap();
-            chunks.push((fw, fe, offset, c.len() as u32));
+            chunks.push((first, first_copy, offset, c.len() as u32));
             offset += c.len() as u64;
-            w.directory_bytes += c.len() as u64;
-            buf.clear();
-            wallets_in_chunk = 0;
+            written.directory_bytes += c.len() as u64;
         }
+        write_tail(
+            &mut out, offset, &frames, &chunks, revision, &written, level,
+        )?;
+        let f = out.into_inner()?;
+        f.sync_all()?;
+        written.bytes = f.metadata()?.len();
+        drop(f);
+        fs::rename(&tmp, path)?;
+        fs::remove_file(&self.spill_path).ok();
+        Ok(written)
     }
-    let table = offset;
-    for (o, l) in &frames {
+}
+
+impl Drop for Builder {
+    fn drop(&mut self) {
+        self.spill.take();
+        fs::remove_file(&self.spill_path).ok();
+    }
+}
+
+fn write_tail(
+    out: &mut impl Write,
+    table: u64,
+    frames: &[(u64, u32)],
+    chunks: &[(u32, u64, u64, u32)],
+    revision: &[u8; 32],
+    w: &Written,
+    level: i32,
+) -> Result<()> {
+    for (o, l) in frames {
         out.write_all(&o.to_le_bytes())?;
         out.write_all(&l.to_le_bytes())?;
     }
-    for (fw, fe, o, l) in &chunks {
+    for (fw, fc, o, l) in chunks {
         out.write_all(&fw.to_le_bytes())?;
-        out.write_all(&fe.to_le_bytes())?;
+        out.write_all(&fc.to_le_bytes())?;
         out.write_all(&o.to_le_bytes())?;
         out.write_all(&l.to_le_bytes())?;
     }
+    out.write_all(revision)?;
     out.write_all(&(FRAME_ROWS as u32).to_le_bytes())?;
     out.write_all(&(frames.len() as u32).to_le_bytes())?;
     out.write_all(&(chunks.len() as u32).to_le_bytes())?;
-    out.write_all(&0u32.to_le_bytes())?;
-    out.write_all(&(entries.len() as u64).to_le_bytes())?;
+    out.write_all(&VERSION.to_le_bytes())?;
+    out.write_all(&w.wallets.to_le_bytes())?;
+    out.write_all(&w.entries.to_le_bytes())?;
+    out.write_all(&w.copied.to_le_bytes())?;
     out.write_all(&table.to_le_bytes())?;
     out.write_all(MAGIC)?;
-    out.write_all(&0u32.to_le_bytes())?;
-    let f = out.into_inner()?;
-    f.sync_all()?;
-    w.bytes = f.metadata()?.len();
-    w.directory_bytes += w.bytes - table;
-    Ok(w)
+    out.write_all(&(level.max(0) as u32).to_le_bytes())?;
+    Ok(())
+}
+
+/// The entries of one wallet in an hour.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Postings {
+    /// `(blk, pos)` of each row in `blocks.t2`, in provider line order
+    /// (rows without line first).
+    pub entries: Vec<(u32, u32)>,
+    /// Provider line of each entry's row (`None` for a row without one).
+    pub lines: Vec<Option<u64>>,
+    /// `timestamp - hour start` (ms) of each entry's row, `None` without one.
+    pub ts: Vec<Option<i64>>,
+    /// Index of the first copied entry when the wallet has a copy: entry `i`
+    /// is row `(copy + i) % FRAME_ROWS` of frame `(copy + i) / FRAME_ROWS`.
+    pub copy: Option<u64>,
+}
+
+impl Postings {
+    /// Whether entry `i` can matter to a read of `[since, until)` in `hour`:
+    /// a row without timestamp always does (a rejected operation of it is
+    /// counted), another one when its timestamp is in the window.
+    pub fn in_window(&self, i: usize, hour: i64, since: i64, until: i64) -> bool {
+        self.ts[i].is_none_or(|o| (since..until).contains(&(hour * 3_600_000 + o)))
+    }
+
+    /// Frame and position in the frame of entry `i` (copied wallets only).
+    pub fn copied(&self, i: usize) -> Option<(u32, u32)> {
+        let e = self.copy? + i as u64;
+        Some((
+            (e / FRAME_ROWS as u64) as u32,
+            (e % FRAME_ROWS as u64) as u32,
+        ))
+    }
 }
 
 pub struct WalletFile {
     file: File,
-    frame_rows: u64,
     frames: Vec<(u64, u32)>,
     chunks: Vec<(u32, u64, u64, u32)>,
-}
-
-/// One entry of a wallet: its frame, its position in the frame, and its row in `blocks.t2`.
-#[derive(Clone, Copy, Debug)]
-pub struct At {
-    pub frame: u32,
-    pub pos: u32,
-    pub blk: u32,
-    pub blk_pos: u32,
+    revision: [u8; 32],
+    pub wallets: u64,
+    pub entries: u64,
+    pub copied: u64,
+    /// zstd level the file was written with.
+    pub level: i32,
 }
 
 impl WalletFile {
+    /// Opens a wallet file. A missing file is an `std::io::Error` of kind
+    /// `NotFound` in the chain (see [`not_found`]).
     pub fn open(path: &Path) -> Result<WalletFile> {
-        let file = File::open(path)?;
+        Self::from_file(File::open(path)?)
+    }
+
+    pub fn from_file(file: File) -> Result<WalletFile> {
         let len = file.metadata()?.len();
-        ensure!(len >= FOOTER as u64, "wallet file too short");
+        ensure!(len >= (FOOTER + 32) as u64, "wallet file too short");
         let mut f = [0u8; FOOTER];
         file.read_exact_at(&mut f, len - FOOTER as u64)?;
-        ensure!(&f[32..36] == MAGIC, "not a wallet file");
+        ensure!(&f[48..52] == MAGIC, "not a wallet file");
         let u32_at = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().unwrap());
         let u64_at = |i: usize| u64::from_le_bytes(f[i..i + 8].try_into().unwrap());
-        let (frame_rows, nf, nc, table) = (
-            u32_at(0) as u64,
-            u32_at(4) as usize,
-            u32_at(8) as usize,
-            u64_at(24),
-        );
-        let size = nf * 12 + nc * 24;
         ensure!(
-            table + size as u64 + FOOTER as u64 == len,
+            u32_at(12) == VERSION && u32_at(0) as usize == FRAME_ROWS,
+            "unsupported wallet file version"
+        );
+        let (nf, nc, table) = (u32_at(4) as usize, u32_at(8) as usize, u64_at(40));
+        let size = nf * 12 + nc * 24 + 32;
+        ensure!(
+            table.checked_add((size + FOOTER) as u64) == Some(len),
             "wallet file tables"
         );
         let mut t = vec![0u8; size];
         file.read_exact_at(&mut t, table)?;
         let rd32 = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
         let rd64 = |b: &[u8]| u64::from_le_bytes(b[..8].try_into().unwrap());
-        let frames = (0..nf)
+        let frames: Vec<(u64, u32)> = (0..nf)
             .map(|i| (rd64(&t[i * 12..]), rd32(&t[i * 12 + 8..])))
             .collect();
         let c = &t[nf * 12..];
-        let chunks = (0..nc)
+        let chunks: Vec<(u32, u64, u64, u32)> = (0..nc)
             .map(|i| {
                 let b = &c[i * 24..];
                 (rd32(b), rd64(&b[4..]), rd64(&b[12..]), rd32(&b[20..]))
             })
             .collect();
+        let inside = |o: u64, l: u32| o.saturating_add(l as u64) <= table;
+        ensure!(
+            frames.iter().all(|f| inside(f.0, f.1)) && chunks.iter().all(|c| inside(c.2, c.3)),
+            "wallet file offsets"
+        );
         Ok(WalletFile {
             file,
-            frame_rows,
             frames,
             chunks,
+            revision: t[size - 32..].try_into().unwrap(),
+            wallets: u64_at(16),
+            entries: u64_at(24),
+            copied: u64_at(32),
+            level: u32_at(52) as i32,
         })
     }
 
-    /// Entries of `wallet`, in file order (empty when absent).
-    pub fn lookup(&self, wallet: u32) -> Result<Vec<At>> {
-        let k = self.chunks.partition_point(|c| c.0 <= wallet);
-        if k == 0 {
-            return Ok(Vec::new());
-        }
-        let (fw, fe, off, len) = self.chunks[k - 1];
-        let mut c = vec![0u8; len as usize];
-        self.file.read_exact_at(&mut c, off)?;
-        let d = zstd::bulk::decompress(&c, 16 << 20)?;
-        let mut r = Cursor(&d);
-        let mut entry = fe;
-        while !r.0.is_empty() {
-            let w = fw + r.uint()? as u32;
-            let n = r.uint()?;
-            if w == wallet {
-                let mut v = Vec::with_capacity(n as usize);
-                for i in 0..n {
-                    let e = entry + i;
-                    v.push(At {
-                        frame: (e / self.frame_rows) as u32,
-                        pos: (e % self.frame_rows) as u32,
-                        blk: r.uint()? as u32,
-                        blk_pos: r.uint()? as u32,
-                    });
-                }
-                return Ok(v);
-            }
-            for _ in 0..2 * n {
-                r.uint()?;
-            }
-            entry += n;
-        }
-        Ok(Vec::new())
+    pub fn revision(&self) -> &[u8; 32] {
+        &self.revision
     }
 
-    /// Every entry `(wallet, blk, pos)`, in file order (for experiments).
-    pub fn all_entries(&self) -> Result<Vec<(u32, u32, u32)>> {
-        let mut v = Vec::new();
-        for &(fw, _, off, len) in &self.chunks {
-            let mut c = vec![0u8; len as usize];
-            self.file.read_exact_at(&mut c, off)?;
-            let d = zstd::bulk::decompress(&c, 16 << 20)?;
-            let mut r = Cursor(&d);
-            while !r.0.is_empty() {
-                let w = fw + r.uint()? as u32;
-                for _ in 0..r.uint()? {
-                    v.push((w, r.uint()? as u32, r.uint()? as u32));
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    fn chunk(&self, k: usize) -> Result<Vec<u8>> {
+        let (_, _, off, len) = self.chunks[k];
+        let mut c = vec![0u8; len as usize];
+        self.file.read_exact_at(&mut c, off)?;
+        crate::thp2::decompress_within(&c, PART_LIMIT as u64)
+    }
+
+    /// Parses chunk `k`, calling `each(wallet, postings)` until it returns true.
+    fn walk(
+        &self,
+        k: usize,
+        each: &mut dyn FnMut(u32, &mut dyn FnMut() -> Result<Postings>) -> Result<bool>,
+    ) -> Result<()> {
+        let (first, first_copy, ..) = self.chunks[k];
+        let d = self.chunk(k)?;
+        let mut r = Cursor(&d);
+        let mut copy = first_copy;
+        while !r.0.is_empty() {
+            let wallet = first
+                .checked_add(u32::try_from(r.uint()?)?)
+                .context("wallet id")?;
+            let head = r.uint()?;
+            let (n, copied) = (head >> 1, head & 1 == 1);
+            ensure!(n > 0 && n <= self.entries, "wallet file entry count");
+            let start = r.0;
+            let mut parsed = None;
+            let mut read = || -> Result<Postings> {
+                let mut c = Cursor(start);
+                let mut entries = Vec::with_capacity(n as usize);
+                let mut lines = Vec::with_capacity(n as usize);
+                let mut ts = Vec::with_capacity(n as usize);
+                let mut t = 0i128;
+                let (mut blk, mut line) = (0i128, 0i128);
+                for _ in 0..n {
+                    line += unzigzag(c.uint()?);
+                    blk += unzigzag(c.uint()?);
+                    ensure!((0..=u64::MAX as i128).contains(&line), "line");
+                    let pos = u32::try_from(c.uint()?)?;
+                    t += unzigzag(c.uint()?);
+                    ensure!(t >= 0, "timestamp");
+                    ts.push(match t {
+                        0 => None,
+                        t => Some(i64::try_from(unzigzag(t as u64 - 1))?),
+                    });
+                    entries.push((u32::try_from(blk).context("block id")?, pos));
+                    lines.push((line as u64).checked_sub(1));
+                }
+                parsed = Some(c.0.len());
+                Ok(Postings {
+                    entries,
+                    lines,
+                    ts,
+                    copy: copied.then_some(copy),
+                })
+            };
+            if each(wallet, &mut read)? {
+                return Ok(());
+            }
+            match parsed {
+                Some(rest) => r.0 = &start[start.len() - rest..],
+                None => {
+                    for _ in 0..4 * n {
+                        r.uint()?;
+                    }
                 }
             }
+            if copied {
+                copy += n;
+            }
+        }
+        Ok(())
+    }
+
+    /// The entries of `wallet`, `None` when it did not trade in the hour.
+    pub fn lookup(&self, wallet: u32) -> Result<Option<Postings>> {
+        let k = self.chunks.partition_point(|c| c.0 <= wallet);
+        if k == 0 {
+            return Ok(None);
+        }
+        let mut found = None;
+        self.walk(k - 1, &mut |w, read| {
+            if w == wallet {
+                found = Some(read()?);
+                return Ok(true);
+            }
+            Ok(w > wallet)
+        })?;
+        Ok(found)
+    }
+
+    /// Every wallet with its entries, in id order.
+    pub fn all(&self) -> Result<Vec<(u32, Postings)>> {
+        let mut v = Vec::new();
+        for k in 0..self.chunks.len() {
+            self.walk(k, &mut |w, read| {
+                v.push((w, read()?));
+                Ok(false)
+            })?;
         }
         Ok(v)
     }
 
-    /// Decompressed packed2 frame `i`.
+    /// Copy frame `i`, decompressed (packed2).
     pub fn frame(&self, i: u32) -> Result<Vec<u8>> {
         let (off, len) = *self.frames.get(i as usize).context("frame index")?;
         let mut c = vec![0u8; len as usize];
         self.file.read_exact_at(&mut c, off)?;
-        Ok(zstd::bulk::decompress(&c, 64 << 20)?)
+        crate::thp2::decompress_within(&c, PART_LIMIT as u64)
     }
+}
+
+/// True when `e` is a missing file.
+pub fn not_found(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        c.downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    })
+}
+
+/// Rewrites a wallet file with every frame and chunk recompressed at `level`
+/// (same content, same revision), through a temporary file and a rename.
+/// Returns (old size, new size).
+pub fn recompress(path: &Path, level: i32) -> Result<(u64, u64)> {
+    let wf = WalletFile::open(path)?;
+    let old = wf.file.metadata()?.len();
+    let tmp = path.with_extension("t2.tmp");
+    let mut out = BufWriter::new(File::create(&tmp)?);
+    let mut zc = zstd::bulk::Compressor::new(level)?;
+    let mut offset = 0u64;
+    let mut frames = Vec::with_capacity(wf.frames.len());
+    let mut written = Written {
+        wallets: wf.wallets,
+        entries: wf.entries,
+        copied: wf.copied,
+        ..Default::default()
+    };
+    for i in 0..wf.frames.len() {
+        let c = zc.compress(&wf.frame(i as u32)?)?;
+        out.write_all(&c)?;
+        frames.push((offset, c.len() as u32));
+        offset += c.len() as u64;
+    }
+    let mut chunks = Vec::with_capacity(wf.chunks.len());
+    for k in 0..wf.chunks.len() {
+        let c = zc.compress(&wf.chunk(k)?)?;
+        out.write_all(&c)?;
+        let (first, first_copy, ..) = wf.chunks[k];
+        chunks.push((first, first_copy, offset, c.len() as u32));
+        offset += c.len() as u64;
+    }
+    written.frames = frames.len() as u64;
+    write_tail(
+        &mut out,
+        offset,
+        &frames,
+        &chunks,
+        &wf.revision,
+        &written,
+        level,
+    )?;
+    let f = out.into_inner()?;
+    f.sync_all()?;
+    let new = f.metadata()?.len();
+    drop(f);
+    // Same content: check it before replacing the file.
+    let back = WalletFile::open(&tmp)?;
+    ensure!(
+        back.revision == wf.revision && back.all()? == wf.all()?,
+        "recompressed wallet file differs"
+    );
+    for i in 0..wf.frames.len() as u32 {
+        ensure!(
+            back.frame(i)? == wf.frame(i)?,
+            "recompressed wallet frame differs"
+        );
+    }
+    fs::rename(&tmp, path)?;
+    Ok((old, new))
+}
+
+/// Writes at `out` the wallet file of a planned hour, from its blocks: the
+/// file a seal of the same rows writes. The spill goes next to `out`.
+pub fn build_file(store: &Store, plan: &HourFiles, out: &Path, level: i32) -> Result<Written> {
+    let mut b = Builder::new(&out.with_extension("spill.tmp"), plan.hour)?;
+    let names: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
+    let mut ids: HashMap<String, u32> = HashMap::new();
+    let mut keys: HashMap<[u8; 32], u32> = HashMap::new();
+    for blk in &plan.blocks {
+        let raw = plan.raw_block(blk)?;
+        let rows = packed2::decode_with(&raw, &|e| {
+            if let Some(s) = names.borrow().get(&e) {
+                return Ok(s.clone());
+            }
+            let s = store.address(e)?;
+            names.borrow_mut().insert(e, s.clone());
+            Ok(s)
+        })?;
+        ensure!(rows.len() == blk.rows as usize, "block rows");
+        for (id, name) in names.borrow_mut().drain() {
+            if let Ok(k) = <[u8; 32]>::try_from(crate::history::address_key(&name).as_slice()) {
+                keys.insert(k, id);
+            }
+            ids.insert(name, id);
+        }
+        for (pos, reduced) in rows.iter().enumerate() {
+            let row = expand_stored(reduced.clone(), &[])?;
+            b.add(blk.id, pos as u32, &row, reduced, &mut |w| {
+                if let Some(&id) = ids.get(w) {
+                    return Ok(id);
+                }
+                // A trader stored in the frame itself (not a global
+                // dictionary word): its id comes from the key table.
+                let id = store
+                    .id(w)?
+                    .with_context(|| format!("trader {w} missing from keys"))?;
+                ids.insert(w.to_owned(), id);
+                Ok(id)
+            })?;
+        }
+    }
+    b.finish(out, &plan.revision, level, &mut |k| keys.get(k).copied())
+}
+
+/// Builds the wallet file of a stored hour from its blocks and installs it
+/// (rename), unless the hour changed meanwhile. Only reads the index, in
+/// short transactions. `Ok(None)`: the hour is gone or was replaced while
+/// being read (a seal writes its own file).
+pub fn build_from_blocks(store: &Store, hour: i64, level: i32) -> Result<Option<Written>> {
+    let Some(plan) = store.hour_files(hour)? else {
+        return Ok(None);
+    };
+    let hdir = store.directory().join("hours").join(&plan.name);
+    let tmp = hdir.join("wallets.build.t2");
+    let built = (|| -> Result<Written> {
+        let w = build_file(store, &plan, &tmp, level)?;
+        // Installed only if the hour still has the revision it was read at.
+        match store.hour_files(hour)? {
+            Some(now) if now.revision == plan.revision => {
+                fs::rename(&tmp, hdir.join(NAME))?;
+                Ok(w)
+            }
+            _ => bail!(Changed),
+        }
+    })();
+    match built {
+        Ok(w) => Ok(Some(w)),
+        Err(e) if e.is::<Changed>() || not_found(&e) => {
+            fs::remove_file(&tmp).ok();
+            Ok(None)
+        }
+        Err(e) => {
+            fs::remove_file(&tmp).ok();
+            Err(e)
+        }
+    }
+}
+
+/// True when the hour's current wallet file holds what its blocks give
+/// (same entries and frame contents; the compression level may differ).
+pub fn matches_blocks(store: &Store, hour: i64) -> Result<bool> {
+    let plan = store.hour_files(hour)?.context("hour not stored")?;
+    let Some(have) = current(&plan, store.directory())? else {
+        return Ok(false);
+    };
+    let tmp = store
+        .directory()
+        .join("hours")
+        .join(&plan.name)
+        .join("wallets.verify.t2");
+    let built = build_file(store, &plan, &tmp, 1);
+    let want = built.and_then(|_| WalletFile::open(&tmp));
+    fs::remove_file(&tmp).ok();
+    let want = want?;
+    if want.all()? != have.all()? || want.frame_count() != have.frame_count() {
+        return Ok(false);
+    }
+    for i in 0..want.frame_count() as u32 {
+        if want.frame(i)? != have.frame(i)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The current wallet file of an hour: `Ok(None)` when it is missing or was
+/// built for another revision of the hour (the caller scans the blocks).
+pub fn current(files: &HourFiles, dir: &Path) -> Result<Option<WalletFile>> {
+    match WalletFile::open(&dir.join("hours").join(&files.name).join(NAME)) {
+        Ok(f) if f.revision() == &files.revision => Ok(Some(f)),
+        Ok(_) => Ok(None),
+        Err(e) if not_found(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn unzigzag(z: u64) -> i128 {
+    (z >> 1) as i128 ^ -((z & 1) as i128)
+}
+
+fn zigzag(d: i128) -> u128 {
+    ((d << 1) ^ (d >> 127)) as u128
 }
 
 struct Cursor<'a>(&'a [u8]);
@@ -343,6 +828,6 @@ impl Cursor<'_> {
                 return Ok(v);
             }
         }
-        anyhow::bail!("varint")
+        bail!("varint")
     }
 }

@@ -2226,6 +2226,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bs58",
+ "libc",
  "pump-decode",
  "rusqlite",
  "serde",

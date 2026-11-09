@@ -1,8 +1,9 @@
 # Conception de l’API historique Pump.fun / PumpSwap
 
-Mise à jour : 2026-11-05. `token-api` lit maintenant le magasin THP2 existant.
-La copie complète `serve.sqlite` et la vérification RPC par `getBlock` sont
-retirées. Aucun déploiement n’a été effectué pour cette modification.
+Mise à jour : 2026-11-09, stockage THP2 v2 (`wallets.t2`, index version 1).
+`token-api` lit le magasin THP2 existant. La copie complète `serve.sqlite` et la
+vérification RPC par `getBlock` sont retirées. Aucun déploiement n’a été
+effectué pour cette modification.
 
 ## Architecture
 
@@ -39,9 +40,9 @@ Ces composants et leurs politiques de compte ne sont pas modifiés.
 | Sujet | Comportement |
 | --- | --- |
 | Confiance | Politique de publication des archives PumpAPI ; aucune preuve RPC par opération. Le contrôle WS/archive de 1 064 958 événements sur une heure est documenté dans l’audit THP2 ; il ne prouve pas toutes les heures futures. |
-| Historique | Lecture de `token_days`, `wallet_days`, blocs compressés et dictionnaire existants. Seulement les heures scellées ; fenêtre par défaut arrêtée à leur fin. |
+| Historique | Lecture de `token_days`, `wallets.t2`, blocs compressés et dictionnaire existants. Seulement les heures scellées ; fenêtre par défaut arrêtée à leur fin. |
 | Ordre et identité | Heure, ligne fournisseur, index du breakdown. La signature ne participe pas à l’identité. Une réparation peut changer les positions et les identités. |
-| Pagination | Curseur version 2, lié au périmètre et à la fenêtre. La révision de l’heure invalide les curseurs de listes après réparation. Une pagination de volume doit être recommencée après réparation. |
+| Pagination | Curseur version 2, lié au périmètre et à la fenêtre. La révision de contenu de l’heure invalide les curseurs de listes après réparation, pas après recompression. Une pagination de volume doit être recommencée après réparation. |
 | Signatures | Sidecar existant seulement ; `null` après retrait, normalement deux heures après la fin de l’heure. Aucun exemplaire durable dans l’API. |
 | Volumes | Bougies THP2 exactes à l’échelle décimale 18, somme achats + ventes sur tous les pools du mint. Pas de net top-level et pas de reconstruction depuis un prix flottant. |
 | USD | Les prix fournisseur et la valorisation d’une opération restent exposés quand présents. La recherche de volume USD est retirée car les bougies n’enregistrent pas cette valorisation. |
@@ -88,148 +89,166 @@ RPC et plusieurs capacités décrites ci-dessous ont changé.
 
 L’audit **réel** THP2 mesure 1 566 560 839 octets sur 48 h, signatures retirées.
 Projection linéaire, **pas mesure sur 30 jours** : **23,50 Go**, plus zéro copie
-API. Les signatures récentes, les journaux live/scellés de 48 h, les temporaires,
+API. Les signatures récentes, les journaux live/scellés (2 h), les temporaires,
 les logs et les sauvegardes restent à ajouter. Le total réel sur Contabo n’a
 pas été mesuré dans cette PR. Une ancienne base gardée pour rollback conserve
 son coût disque tant qu’un opérateur ne la supprime pas.
 
-## Index `wallet_trades`
+## Stockage v2 : `wallets.t2` par heure
 
-`wallet_days` ne donne que les blocs où un wallet apparaît : une page devait
-décoder tous ces blocs, et un bot actif sur des centaines de tokens dépassait
-`query_work_limit`. La table `wallet_trades` de `index.sqlite` donne
-directement l'ordre et les filtres de la page :
+Les tables `wallet_trades`, `wallet_trades_hours`, `wallet_trades_wallets` et
+`wallet_days` sont retirées de `index.sqlite` (index version 1), et
+`token_days` passe à une ligne par heure. Le collecteur met à niveau un index
+version 0 à son démarrage, en une transaction : colonne `hours.blocks_file`,
+copie de `token_days` avec `hod = -1` (≈ 15 s mesurées à l'échelle de la prod,
+pendant lesquelles les lecteurs attendent, une seule fois). Chaque heure
+scellée porte à la place un fichier `hours/<heure>/wallets.t2`, écrit avec
+`blocks.t2`, avant le commit de la ligne `hours`. Mesures, choix et budget :
+[WALLET_READ_COST.md](WALLET_READ_COST.md).
 
-```sql
-wallet_trades(wallet, hour, line, op, ts, side, blk, pos, PRIMARY KEY(wallet,hour,line,op)) WITHOUT ROWID
-wallet_trades_hours(hour PRIMARY KEY, revision)          -- révision de `hours` à l'indexation
-wallet_trades_wallets(hour, wallet, PRIMARY KEY(hour,wallet)) WITHOUT ROWID  -- wallets présents par heure
+```text
+hours/<YYYY-MM-DD-HH>/
+  blocks.t2 | blocks-z19.t2   blocs par token, 2 048 lignes au plus par mint (P3) ;
+                              zstd 9, puis zstd 19 deux jours après la fin de l'heure (P4)
+  wallets.t2                  postings de tous les wallets (P1)
+                              + copie des wallets actifs (P2a) + révision de l'heure
+  sigs.bin                    2 h (inchangé)
+index.sqlite                  hours (+ blocks_file), blocks, keys, gaps, meta,
+                              token_days : une ligne par (token, jour, heure)
 ```
 
-`wallet` vient de `keys`, `line` est la ligne fournisseur, `op` l'index dans le
-breakdown, `ts` le décalage en ms dans l'heure, `side` 0 achat, 1 vente,
-2 opération achat/vente rejetée par la normalisation, et `(blk, pos)` la position
-de la ligne. Prix, signature et autres champs texte restent dans les blocs. Une
-page ne décode que les blocs de ses lignes, chacun une seule fois, dans l'ordre
-(heure, bloc). Le JSON, les identifiants, les curseurs v2 et la couverture sont
-inchangés.
+**Entrées.** Une entrée par couple (wallet, ligne fournisseur) où le wallet est
+le trader d'une opération `buy` ou `sell` de la ligne, opérations rejetées par
+la normalisation comprises (règle `wallet_trades::row_trades`). Elle donne la
+position `(bloc, rang)` de la ligne dans les blocs.
 
-Heures ouvertes : la table ne couvre que les heures scellées. `query::page`
-garde la boucle des heures de #23 (heures scellées puis heures ouvertes, dans
-l'ordre `(hour, line, op)`, limite+1 pour `more`) ; pour une heure scellée, la
-table remplace seulement le parcours des blocs de cette heure, et les heures
-ouvertes restent lues dans leur journal par `OpenHours`. Les curseurs
-(`since`/`until`, `generation: "live"`, validité après scellement via
-`sealed_from_live`) sont donc les mêmes sur les deux chemins, et un curseur
-passe de l'un à l'autre. La ligne qui ne sert qu'à poser `more` n'est pas
-décodée. Seul `workCost` diffère : `blocksRead`, et `tableHours`, le nombre
-d'heures scellées servies par la table pour la page (0 sur le parcours des
-blocs).
+**Fichier.** `frames de copie | répertoire | table des frames | table des
+paquets | révision | pied` (`src/wallet_file.rs`).
+- Répertoire, par paquets de 512 wallets compressés en zstd : pour chaque
+  wallet, son nombre d'entrées, un drapeau « copié », puis ses entrées dans
+  l'ordre des lignes fournisseur (ligne et bloc en écart avec l'entrée
+  précédente, puis le rang). La table des paquets en mémoire donne le paquet d'un wallet par
+  recherche dichotomique : une recherche coûte une lecture et une
+  décompression d'un paquet de quelques Kio.
+- Copie : un wallet d'au moins 20 entrées dans l'heure (`ACTIVE_ROWS`) a ses
+  lignes recopiées, contiguës, dans l'ordre des lignes fournisseur, réduites comme dans les blocs et limitées aux
+  22 champs lus (`KEEP`, les champs de `ROW_SPEC`, qui sont aussi ceux d'un
+  item HTTP). Trames packed2 de 1 024 lignes, adresses dans le dictionnaire
+  global (`addrs.bin`).
+- Pied : la révision de contenu de l'heure (`thp2::content_revision`, SHA-256
+  de `nom:lignes:blocs:reçu`) et le niveau zstd. Un lecteur n'utilise le
+  fichier que si sa révision est celle de la ligne `hours` courante.
 
-Écriture : `build` et `append_hour` (scellement live, import d'archive,
-réparation) remplissent la table dans la transaction de `hours`, `token_days`
-et `wallet_days`. Ils suppriment d'abord toute ligne restante de l'heure. Une
-clé `(wallet, hour, line, op)` en double est une erreur, jamais un écrasement.
-`remove_hours` et la rétention (`prune_days`) suppriment par heure à l'aide de
-`wallet_trades_wallets`, sans dépendre de `wallet_days`, dans leur transaction.
+**Révision de contenu.** Elle change à toute réparation ou nouveau scellement
+de l'heure, pas à la recompression (P4), qui ne change que `data_bytes`,
+`blocks_file` et les positions des trames dans le fichier. Les curseurs de
+listes portent un préfixe de cette révision : ils survivent à la
+recompression, pas à une réparation. Le contrôle de cohérence des lecteurs
+(plan, ouverture des fichiers, relecture de la ligne `hours`) compare toute la
+ligne, `blocks_file` et `data_bytes` compris.
 
-Lecture : la table ne sert que si chaque heure stockée de la plage de la requête
-porte, dans `wallet_trades_hours`, la révision actuelle de sa ligne `hours`
-(`name:rows:blocks:data_bytes:receipt`). Sinon, migration en attente ou heure
-réécrite par un binaire qui ne maintient pas la table, la requête garde le
-parcours des blocs. Le contrôle porte sur les heures de la fenêtre, par clé
-primaire, et non sur tout le magasin. Chaque pointeur est vérifié (ligne
-fournisseur, index d'opération, trader) ; un écart répond 500 « out of sync »
-au lieu de renvoyer un autre trade. **Tous les writers (`thp2-live`,
-`history2` manuels, autre hôte) doivent tourner un binaire qui maintient la
-table.** Un ancien binaire qui réécrit une heure en gardant exactement la même
-révision ne serait pas détecté. Un rollback doit donc être suivi d'un
-`index-wallet-trades`, qui réindexe les heures dont la révision a changé.
+**Lecture d'un wallet sur une heure scellée** (HTTP `query::page` et funrun
+`history_columns`, même règle) :
+1. ligne `hours` de l'heure, puis `wallets.t2` s'il porte sa révision ;
+2. wallet absent du répertoire : rien dans l'heure ;
+3. wallet copié : ses 1 à 3 trames de copie ; les signatures viennent de
+   `sigs.bin` par `(bloc, rang)` ;
+4. sinon : ses seules lignes, dans ses seuls blocs (décodage partiel) ;
+5. sans fichier courant (reconstruction en attente, course avec une
+   réparation) : tous les blocs de l'heure. Le résultat est le même, plus lent.
 
-Rejets de normalisation : `normalizationSkipped`, donc `complete`,
-`provisional` et `partial`, d'une page wallet ne compte que les opérations
-rejetées **de ce wallet**, selon la règle de `wallet_trades::row_trades`
-(trader et action `buy`/`sell` du `breakdown` brut, y compris pour une ligne
-sans horodatage ou sans ligne fournisseur). Sont comptées celles de la
-fenêtre, après le curseur, jusqu'à la dernière opération renvoyée. Le
-parcours des blocs et les heures ouvertes appliquent la même règle via
-`Scan::row` : chaque chemin collecte les clés `(hour, line, op)` des rejets, et
-`query::page` coupe à la fin de la page. Les trois chemins donnent le même
-décompte. Avant ce changement, le parcours comptait aussi les rejets d'autres
-traders présents dans les mêmes blocs, et toute l'heure d'arrêt : une op
-malformée d'un autre trader dans la même ligne rendait la page
-`409 partial_coverage`. Elle est désormais complète. C'est testé dans
-`tests/wallet_trades.rs` et `tests/open_hours.rs`. Les pages de token ne
-changent pas.
+Chaque ligne lue par les postings ou la copie est vérifiée : le wallet doit
+y être trader d'un achat ou d'une vente, sinon la lecture échoue (« out of
+sync ») au lieu de renvoyer un autre trade. `Scan::row` applique ensuite les
+filtres et le décompte des rejets du parcours des blocs : ordre `(heure,
+ligne, op)`, identifiants `heure:ligne:op`, couverture, `normalizationSkipped`
+et curseurs sont ceux du parcours des blocs. Les heures d'un wallet ne
+viennent plus de `wallet_days` : toutes les heures stockées des jours autour
+de la fenêtre (même plage qu'avant) sont sondées dans leur `wallets.t2`.
+Une page HTTP lit les lignes du wallet dans l'ordre des lignes fournisseur,
+à partir de la ligne de son curseur, par groupes de 256, et s'arrête dès
+qu'elle est pleine : les lignes suivantes ne portent que des opérations
+postérieures. Une page d'un très gros bot (50 000 lignes dans l'heure) ne
+décode donc que ses lignes, comme l'ancien chemin `wallet_trades`. funrun lit
+l'heure entière. `workCost` d'une page wallet : `blocksRead`,
+`journalFramesDecoded`, `walletFileHours` (heures servies par le fichier) et
+`walletFramesRead`.
 
-Migration d'une base existante : `history2 index-wallet-trades OUT
-[--max-hours N]`. Les heures sont traitées de la plus récente à la plus ancienne,
-une transaction `IMMEDIATE` par heure. Les heures déjà indexées à leur révision
-actuelle sont sautées, si bien que la commande est idempotente et reprenable.
-Les heures de révision différente sont réindexées. Une heure réparée ou purgée
-pendant sa lecture est relue une fois sur un instantané neuf. Sinon elle est
-comptée dans `hours_changed_during_read` et laissée au writer, à condition
-qu'il maintienne la table, ou à la prochaine exécution.
+**`token_days` par heure.** La clé devient `(mint, day, hod)` : sceller une
+heure **insère** une ligne par token actif (≈ 7 000) au lieu de réécrire le blob
+du jour entier de chaque token, qui faisait écrire ~200 Mo de pages par heure.
+Les lignes de la version 0 sont gardées telles quelles avec `hod = -1` (jour
+entier). Les lecteurs fusionnent les lignes d'un jour dans l'ordre `hod`,
+c'est-à-dire l'ordre fournisseur : la reconstruction des bougies dans l'ordre
+lors d'un trou comblé (`merge_hour_curves`) n'existe plus. Une réparation
+supprime les lignes de l'heure ; la découpe par minute ne reste que pour une
+ligne `hod = -1`.
 
-Mesures (`thp2_service_storage NEW_DIR 200000 1 2`, un bot de 100 000 trades
-sur les 666 mints de l'heure, synthétique, machine de développement, meilleur de 5) :
+**Écriture sans bloquer les lecteurs.** En journal `DELETE`, un lecteur attend
+pendant un commit, dont la durée est surtout le fsync des pages modifiées
+(une page par ligne de token, les lignes étant rangées par token). Mesures :
+§ 9 de WALLET_READ_COST.md. `append_hour` écrit donc par petites transactions :
+1. les nouvelles clés du dictionnaire (après `addrs.bin`) ;
+2. les lignes `token_days` de l'heure, par 500 (`TOKEN_ROWS_PER_COMMIT`),
+   invisibles tant que l'heure n'est pas publiée : les lecteurs ignorent une
+   ligne `hod ≥ 0` dont l'heure est absente de `hours`
+   (`Store::published`). Des lignes laissées par un scellement interrompu sont
+   d'abord supprimées ;
+3. `hours` et `blocks`, qui publient l'heure d'un coup.
+La rétention fait l'inverse : `hours` et `blocks` d'une heure (qui la cachent),
+puis ses lignes par 500, puis les clés des tokens sortis, par 500.
 
-| Mesure | blocs 512 lignes (banc) | blocs 2048 (défaut prod) |
-| --- | ---: | ---: |
-| `wallet_trades` + `wallet_trades_hours` | 25,97 o/trade | 25,42 o/trade |
-| dont `wallet_trades_wallets` | 0,47 o/trade | 0,47 o/trade |
-| THP2 total sans signatures | 32,82 → 55,60 o/op | 54,09 o/op |
-| Migration, 200 000 trades | 4,4 à 6,2 s | 4,2 s |
-| Page 200, table / ancien parcours | 293 ms (131 blocs) / 1 726 ms (362) | 589 ms (75) / 1 705 ms (103) |
-| Page 1000, table / ancien parcours | 682 ms (316 blocs) / 1 754 ms (362) | 737 ms (96) / 1 731 ms (103) |
+**Écriture.** `seal_hour` (scellement live, import d'archive, réparation,
+`build`) alimente un constructeur en flux pendant l'écriture des blocs : les
+lignes réduites sont déversées en zstd 1 dans `tmp/<heure>/`, puis relues par
+groupes de 131 072 lignes copiées. La mémoire reste bornée. Le fichier est écrit sous
+un nom temporaire puis renommé. `append_hour` n'écrit plus que `keys`,
+`hours`, `blocks` et `token_days`, comme ci-dessus, avec un cache SQLite de
+256 Mio pour que les lecteurs n'attendent que les commits. Les blocs sont
+compressés en une trame zstd qui porte sa taille : les lecteurs la
+décompressent d'un appel, sans tampon de fenêtre (sans quoi une trame zstd 19
+coûtait deux fois plus cher à lire). Les journaux du collecteur indiquent
+`wallet_file_seconds`, `wallet_file_bytes` et `index_seconds` par heure ;
+`THP2_DEBUG_COMMIT=1` journalise la durée de chaque commit.
 
-`wallet_trades_wallets` coûte 0,47 o/trade, avec 8 001 wallets pour 200 000 trades
-dans l'heure. Il augmente avec le nombre de wallets distincts par heure, pas avec
-leur activité. Le contrôle de révision d'une requête coûte environ 0,08 ms pour une
-fenêtre de 7 jours (216 heures) et 0,27 ms pour 744 heures (SQLite en mémoire,
-mesure indicative).
+**Reconstruction** : `history2 build-wallet-files OUT [--workers N]
+[--max-hours N] [--force]` écrit `wallets.t2` pour chaque heure sans fichier
+courant, de la plus récente à la plus ancienne, à partir de ses blocs. Elle ne
+fait que des lectures courtes de l'index, sans verrou d'écriture, écrit puis
+renomme chaque fichier, et n'installe un fichier que si la révision de l'heure
+n'a pas changé pendant la construction. Elle reprend là où elle s'est arrêtée :
+les heures déjà à jour sont sautées. Les heures de plus de 48 h sont écrites
+directement en zstd 19. Ses fils de calcul ont une priorité CPU et E/S basse.
 
-Le coût d'une page est désormais borné par le nombre de blocs **distincts** de
-la page, au plus `limit`, et non plus par l'activité totale du wallet. Une page de
-1000 trades répartis sur 1000 blocs distincts de 2048 lignes approcherait encore
-la limite de 5 s. Projection, pas mesure : environ 18 Go de table pour les
-~730 M d'opérations de 30 jours estimées depuis l'audit réel, et environ 4 h de
-migration à ~50 000 trades/s.
+**Recompression (P4).** Quand il est à jour, le materializer recompresse, une
+heure par passe et sur un fil de basse priorité, la plus ancienne heure finie
+depuis plus de 48 h : nouveau fichier `blocks-z19.t2` écrit puis renommé,
+vérifié trame par trame, puis une transaction courte qui met à jour `blocks`
+et `hours` (`data_bytes`, `blocks_file`), enfin suppression de l'ancien
+`blocks.t2`. Un lecteur qui avait ouvert l'ancien fichier le garde ; un
+lecteur qui ne l'a pas encore ouvert refait son plan. `wallets.t2` est
+recompressé sur place (renommage, même révision). `history2 recompress OUT`
+fait le même travail à la main, collecteur arrêté.
 
-Profil d'un bloc de 2048 lignes (1 616 lignes en moyenne, 108 Kio décompressés) :
-zstd 0,09 ms, `packed2::decode_with` 5,6 ms (dont ~777 résolutions de dictionnaire
-externe, soit `pread` + bs58 à ~1,1 µs chacune), `expand_stored` 1,6 ms. Le format
-est en colonnes : retrouver une ligne `pos` impose de parcourir chaque colonne
-(kinds, deltas numériques séquentiels), mais sans allouer de `Value` ni résoudre
-le dictionnaire hors des lignes voulues. Un parcours varint brut des 108 Kio prend
-0,1 ms.
+**Retrait des anciennes tables.** `history2 drop-wallet-tables OUT` copie
+l'index sans les tables de la version 0, sous une transaction de lecture, dans
+`index.sqlite.compact`, vérifie les comptes de lignes et `quick_check`, puis
+renomme la copie sur `index.sqlite`. Les lecteurs ne sont pas bloqués. Ceux
+qui ouvrent l'index ensuite voient la copie ; le pool de connexions de
+`history_columns` abandonne une connexion dont l'inode a changé. La commande
+refuse de tourner si le collecteur tient ses verrous ou si une heure n'a pas
+de `wallets.t2` courant (sauf `--force`).
 
-Décodage partiel : le chemin table lit chaque bloc par `Store::block_rows(hour,
-blk, &[pos])`, une décompression par bloc. `packed2::decode_rows` parcourt toutes
-les colonnes (tags, deltas, longueurs) mais ne construit les `Value` et ne résout
-le dictionnaire (local, base58 ou `addrs.bin`) que pour les rangs demandés. Les
-signatures sont lues dans `sigs.bin` et `expand_stored` est appliqué seulement sur
-ces lignes. `block()`, son cache et le parcours complet (`page()` des heures non
-indexées, volume, totals) ne changent pas. `block_rows` sert depuis le cache de
-`block()` s'il contient le bloc, sans le remplir. Égalité exacte avec
-`decode_with`/`block()` testée dans `tests/partial_decode.rs` (fixtures, lignes
-synthétiques, signatures pleines, tronquées ou absentes, rangs vides, uniques, en
-double, dans le désordre, dernier, hors bornes).
+**Ménage.** Les journaux scellés sont gardés 2 h (le contrat en demande
+60 s). Le materializer vide `tmp/` à son démarrage, puis supprime à chaque
+passe les entrées de plus de 24 h. Au démarrage, il retire aussi un ancien
+`blocks.t2` laissé par une recompression interrompue après son commit. La
+rétention par défaut passe à 90 jours (`live/retention_days`).
 
-Mesures (`THP2_BLOCK_ROWS=2048 thp2_service_storage NEW_DIR 200000 1 2`, 103 blocs,
-bot présent dans les 103 avec ~971 lignes par bloc, meilleur de 5, même machine) :
-
-| Mesure | avant (`block()`) | après (`block_rows`) |
-| --- | ---: | ---: |
-| ms par bloc, 1 ligne | 9,28 | 0,94 |
-| ms par bloc, les ~971 lignes du bot | 9,28 | 4,38 |
-| Page 200 (75 blocs), première / suivante | 631 / 633 ms | 66 / 69 ms |
-| Page 1000 (96 blocs), première / suivante | 841 / 853 ms | 102 / 99 ms |
-| Page 200, parcours des blocs (inchangé) | 2 204 ms | 2 189 ms |
-
-Le coût par bloc reste dominé par le parcours des colonnes et la décompression,
-soit environ 1 ms par bloc distinct : une page de 1000 trades sur 1000 blocs
-distincts prendrait environ 1 s au lieu d'environ 9 s.
+Décodage partiel : `Store::block_rows(hour, blk, &[pos])` et
+`packed2::project`/`decode_rows` ne construisent les valeurs et ne résolvent
+le dictionnaire que pour les rangs demandés (égalité avec `block()` testée
+dans `tests/partial_decode.rs`).
 
 ## Vérifications et limites
 

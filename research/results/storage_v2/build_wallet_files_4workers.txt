@@ -1,0 +1,2 @@
+{"bytes":36023068,"copied_wallets":9734,"done":24,"entries":1152101,"level":19,"seconds":53.79846452,"todo":24,"wallet_file":"2026-11-06-16","wallets":159959}
+{"wall_s": 269.5, "user_s": 995.7, "sys_s": 7.3, "max_rss_mb": 666, "exit": 0}

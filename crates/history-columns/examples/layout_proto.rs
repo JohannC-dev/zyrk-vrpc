@@ -55,6 +55,7 @@ const KEEP: [&str; 22] = [
 ];
 const KEEP_OP: [&str; 5] = ["action", "trader", "tokenAmount", "quoteAmount", "~"];
 
+#[allow(dead_code)] // kept for experiments: what was measured
 struct Hour {
     hour: i64,
     /// Reduced rows as stored, with their (block, position).

@@ -8,10 +8,10 @@
 //! `auto-tokens` picks, from `token_days` of the window: the busiest mint, the
 //! mints at the 99th, 90th and 50th percentile of rows.
 use anyhow::Result;
-use funrun_proto::columns::{HistoryReader, HourBatch, ReadRequest, Scope, SideFilter};
+use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
 use history_columns::{ColumnsReader, Live, profile};
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{collections::HashMap, os::unix::fs::FileExt, path::Path, time::Instant};
 use token_history::thp2::parse_entries;
 
@@ -63,109 +63,7 @@ fn run(reader: &ColumnsReader, scope: &Scope, since: i64, until: i64) -> (usize,
     (hours, ops, t.elapsed().as_secs_f64() * 1000.0)
 }
 
-/// A batch with address indices replaced by the addresses (dictionary order is
-/// not part of the contract), as JSON.
-fn normalized(b: &HourBatch) -> Value {
-    let mut v = serde_json::to_value(b).unwrap();
-    let a = &b.addresses;
-    let o = v.as_object_mut().unwrap();
-    o.remove("addresses");
-    let name = |i: i64| {
-        if i < 0 {
-            Value::Null
-        } else {
-            Value::String(a[i as usize].clone())
-        }
-    };
-    o.insert(
-        "mint".into(),
-        b.mint.iter().map(|&i| name(i as i64)).collect(),
-    );
-    o.insert(
-        "quote_mint".into(),
-        b.quote_mint.iter().map(|&i| name(i as i64)).collect(),
-    );
-    o.insert(
-        "pool".into(),
-        b.pool.iter().map(|&i| name(i as i64)).collect(),
-    );
-    o.insert(
-        "trader".into(),
-        b.trader.iter().map(|&i| name(i as i64)).collect(),
-    );
-    v
-}
-
-fn batches(
-    reader: &ColumnsReader,
-    scope: &Scope,
-    since: i64,
-    until: i64,
-    sigs: bool,
-) -> Vec<HourBatch> {
-    let mut r = ReadRequest {
-        scope: scope.clone(),
-        since_ms: since,
-        until_ms: until,
-        side: SideFilter::Any,
-        with_signatures: sigs,
-        allow_partial: true,
-        after_hour: None,
-    };
-    let mut out = Vec::new();
-    while let Some(b) = reader.read_hour(&r).unwrap() {
-        r.after_hour = Some(b.hour);
-        out.push(b);
-    }
-    out
-}
-
 fn main() -> Result<()> {
-    if std::env::var("COMPARE").is_ok() {
-        // Same reads with and without the wallet file: every batch must be equal.
-        let a: Vec<String> = std::env::args().collect();
-        let dir = Path::new(&a[1]);
-        let (since, until): (i64, i64) = (a[2].parse()?, a[3].parse()?);
-        let reader = ColumnsReader::open(dir, Live::Off)?;
-        for w in &a[5..] {
-            let w = w.strip_prefix("wallet:").unwrap_or(w);
-            for side in [SideFilter::Any, SideFilter::Buy, SideFilter::Sell] {
-                for (s, u) in [(since, until), (since + 1_234_567, until - 7_654_321)] {
-                    let scope = Scope::Wallet(w.into());
-                    let mut r = ReadRequest {
-                        scope: scope.clone(),
-                        since_ms: s,
-                        until_ms: u,
-                        side,
-                        with_signatures: false,
-                        allow_partial: true,
-                        after_hour: None,
-                    };
-                    let mut run = |file: bool| {
-                        unsafe {
-                            std::env::set_var("THP2_WALLET_FILE", if file { "1" } else { "0" })
-                        };
-                        r.after_hour = None;
-                        let mut out = Vec::new();
-                        while let Some(b) = reader.read_hour(&r).unwrap() {
-                            r.after_hour = Some(b.hour);
-                            out.push(normalized(&b));
-                        }
-                        out
-                    };
-                    let (old, new) = (run(false), run(true));
-                    let ops: u64 = old.iter().map(|b| b["len"].as_u64().unwrap()).sum();
-                    println!(
-                        "{}",
-                        json!({"wallet": w, "side": format!("{side:?}"), "window": [s, u], "hours": old.len(), "ops": ops, "equal": old == new})
-                    );
-                    assert!(old == new, "batches differ");
-                }
-            }
-        }
-        let _ = batches;
-        return Ok(());
-    }
     let a: Vec<String> = std::env::args().collect();
     let dir = Path::new(&a[1]);
     let (since, until): (i64, i64) = (a[2].parse()?, a[3].parse()?);

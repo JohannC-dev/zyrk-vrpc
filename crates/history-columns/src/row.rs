@@ -378,6 +378,15 @@ impl<'a> Row<'a> {
         (Some(ctx), skipped)
     }
 
+    /// True when `wallet` is the trader of a buy or sell operation of the row
+    /// (`wallet_file::traders`): the row has an entry for it in `wallets.t2`.
+    pub fn trades_of(&self, wallet: &str) -> bool {
+        self.ops.iter().flatten().flatten().any(|op| {
+            as_str(op[OP_TRADER].as_ref()) == Some(wallet)
+                && matches!(as_str(op[OP_ACTION].as_ref()), Some("buy" | "sell"))
+        })
+    }
+
     /// `wallet_trades::row_trades` for one wallet: `(line, op, ts offset)` of
     /// each of its buy/sell operations that normalization rejects.
     pub fn rejected_of(

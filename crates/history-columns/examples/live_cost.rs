@@ -32,7 +32,6 @@ use token_history::{
         query::now_ms,
     },
     thp2::{SCHEMA, hour_name},
-    wallet_trades,
 };
 
 const H: i64 = 3_600_000;
@@ -183,7 +182,6 @@ fn generate(dir: &Path, rows: u64, rate: u64) -> Result<()> {
     let db = rusqlite::Connection::open(dir.join("index.sqlite"))?;
     db.execute_batch(SCHEMA)?;
     db.execute_batch("CREATE TABLE gaps(from_ms INTEGER,to_ms INTEGER,reason TEXT)")?;
-    db.execute_batch(wallet_trades::SCHEMA)?;
     drop(db);
     fs::write(dir.join("addrs.bin"), [])?;
     let hour = now_ms() / H;
