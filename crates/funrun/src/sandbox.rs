@@ -862,7 +862,8 @@ impl Pool {
                     child.wait().await.ok()
                 }
             };
-            let detail = format!("{status:?}");
+            // "exit status: 134", "signal: 9 (SIGKILL)" (logs and admin page).
+            let detail = status.map_or_else(|| "unknown".to_string(), |s| s.to_string());
             // The kernel's verdict wins over the end of stream the reader
             // may have reported first (`sandbox_crashed`).
             if placement.as_ref().is_some_and(|p| p.memory_exceeded()) {

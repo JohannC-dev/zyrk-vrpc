@@ -82,7 +82,7 @@ export default function Functions() {
   const name = (account?: string) => (account ? emails.get(account) ?? account : "—");
   const banner = refreshBanner(refresh, now);
   return (
-    <main>
+    <main style={{ maxWidth: 1240 }}>
       <Nav />
       <h1>Fonctions hébergées (funrun)</h1>
       <div className={`notice ${banner.tone === "bad" ? "bad" : ""}`} role="status">
@@ -90,7 +90,14 @@ export default function Functions() {
           <button onClick={() => void run()}>Actualiser</button></span>
         <span className="muted">Mise à jour toutes les {REFRESH_MS / 1000} s tant que cette page est visible. Pas d'alerte automatique : un problème n'apparaît qu'ici et dans les logs.</span>
       </div>
-      {s && <Body s={s} now={now} name={name} period={period} setPeriod={setPeriod} />}
+      {s && banner.tone === "bad" && refresh.lastOk != null && (
+        <p className="bad">Chiffres ci-dessous : dernière réponse reçue ({fmtTime(refresh.lastOk)}), pas l'état actuel.</p>
+      )}
+      {s && (
+        <div style={banner.tone === "bad" ? { opacity: 0.5 } : undefined}>
+          <Body s={s} now={now} name={name} period={period} setPeriod={setPeriod} />
+        </div>
+      )}
     </main>
   );
 }
@@ -200,9 +207,9 @@ function Restarts({ s }: { s: Snapshot }) {
 
 function Causes({ o }: { o: Outcomes }) {
   const parts = OUTCOMES.filter((k) => k !== "ok" && o[k]).map((k) => (
-    <span key={k} className={SERVICE_OUTCOMES.includes(k) ? "bad" : k === "refused" || k === "cancelled" ? "muted" : "warn"}>{OUTCOME_LABELS[k]} {fmt(o[k])}</span>
+    <span key={k} className={`nowrap ${SERVICE_OUTCOMES.includes(k) ? "bad" : k === "refused" || k === "cancelled" ? "muted" : "warn"}`}>{OUTCOME_LABELS[k]} : {fmt(o[k])}</span>
   ));
-  return parts.length ? <span className="row">{parts}</span> : <span className="muted">—</span>;
+  return parts.length ? <span style={{ display: "flex", flexDirection: "column", fontSize: "0.85em", lineHeight: 1.35 }}>{parts}</span> : <span className="muted">—</span>;
 }
 
 function UsageCells({ u }: { u: Usage }) {
@@ -213,10 +220,9 @@ function UsageCells({ u }: { u: Usage }) {
       <td className="num good">{fmt(u.outcomes.ok)}</td>
       <td className={`num ${f ? "bad" : "muted"}`}>{fmt(f)}</td>
       <td><Causes o={u.outcomes} /></td>
-      <td className="num">{fmtDuration(u.cpuMs)}</td>
-      <td className="num">{fmtDuration(u.readMs)}</td>
-      <td className="num">{fmtBytes(u.readBytes)}</td>
-      <td className="num">{fmtBytes(u.outputBytes)}</td>
+      <td className="num nowrap">{fmtDuration(u.cpuMs)}</td>
+      <td className="num nowrap">{fmtDuration(u.readMs)}<br /><span className="muted">{fmtBytes(u.readBytes)}</span></td>
+      <td className="num nowrap">{fmtBytes(u.outputBytes)}</td>
     </>
   );
 }
@@ -238,12 +244,12 @@ function Accounts({ s, name, period, setPeriod }: { s: Snapshot; name: (a?: stri
           <table>
             <thead><tr><th>Compte</th><th className="num">En cours</th><th className="num">File</th><th>Sandbox</th>
               <th className="num">Exécutions</th><th className="num">OK</th><th className="num">Échecs</th><th>Causes</th>
-              <th className="num">CPU</th><th className="num">Lecture</th><th className="num">Lu</th><th className="num">Sorties</th></tr></thead>
+              <th className="num">CPU</th><th className="num">Lecture</th><th className="num">Sorties</th></tr></thead>
             <tbody>
               {s.accounts.map((a: Account) => (
                 <tr key={a.account}>
                   <td>{name(a.account)}</td>
-                  <td className="num">{a.running}{a.waiting ? ` (+${a.waiting} attendent)` : ""}</td>
+                  <td className="num">{a.running}{a.waiting ? <><br /><span className="muted nowrap">+{a.waiting} attendent</span></> : null}</td>
                   <td className="num">{fmt(a.queued)}</td>
                   <td className="nowrap">{a.sandbox ? <>{fmtBytes(a.sandbox.rssBytes)} / {fmtBytes(cap)}<Meter value={a.sandbox.rssBytes} max={cap} />
                     <span className="muted">{a.sandbox.active ? `${a.sandbox.active} actif(s)` : `inactif ${fmtDuration(a.sandbox.idleMs)}`}</span></> : <span className="muted">—</span>}</td>
@@ -303,7 +309,7 @@ function Problems({ title, entries, name, empty }: { title: string; entries: Ent
                   <td className="nowrap">{fmtTime(e.updatedAt)}{e.count > 1 && <><br /><span className="muted">depuis {fmtTime(e.at)}</span></>}</td>
                   <td>{name(e.account)}</td>
                   <td>{e.program ?? "—"}</td>
-                  <td><code className={serviceSide(e) ? "bad" : ""}>{e.code}</code>
+                  <td className="nowrap"><code className={serviceSide(e) ? "bad" : ""}>{e.code}</code>
                     {e.kind !== e.code && <><br /><span className="muted">{OUTCOME_LABELS[e.kind as OutcomeName] ?? e.kind}</span></>}</td>
                   <td className="num">{e.count}</td>
                   <td>{e.execution && <code className="muted">{e.execution}</code>}{e.message && <> {e.message}</>}</td>
