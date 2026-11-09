@@ -1751,7 +1751,17 @@ fn writer_pass(
                 serde_json::to_vec(&json!({"rows": rows, "source": "live journal",
                     "handoff_window_rows": window, "handoff_already_in_archive": dropped}))?,
             )?;
-            append_hour(dir, db, dict, persisted, &r)?;
+            // A long reader or the wallet_trades migration can hold the write lock
+            // past busy_timeout; the prepared hour is retried, never dropped.
+            loop {
+                match append_hour(dir, db, dict, persisted, &r) {
+                    Err(e) if live_archives::is_busy(&e) => {
+                        eprintln!("{}", json!({"seal_retry": name, "error": format!("{e:#}")}));
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                    }
+                    other => break other?,
+                }
+            }
             eprintln!(
                 "{}",
                 json!({"sealed": name, "rows": rows, "handoff_window_rows": window,
