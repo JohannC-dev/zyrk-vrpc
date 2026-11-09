@@ -448,3 +448,5 @@ Les temps sont mesurés en local. La prod est environ 1,3 fois plus lente.
   - `layout_proto`, `block_cut`, `field_cost`, `build_wallet_files`,
     `wt_write_cost`.
 - Résultats bruts : `research/results/`.
+
+Branche research/wallet-read-cost, commit 2b6909c
