@@ -429,3 +429,152 @@ fn collect_creator_fee_events_are_keyed_by_creator() {
     .unwrap();
     assert_eq!((kind, proto, pool), (Kind::CreatorFee, 0, k(4)));
 }
+
+/// A fake SQD portal: answers each request with `reply(path, body)` =
+/// `(status, body, cut)`; `cut` announces more bytes than it sends, then
+/// closes (a body cut by the network).
+fn fake_portal(
+    reply: impl Fn(&str, &Value) -> (u16, String, bool) + Send + 'static,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                continue;
+            }
+            let path = first.split(' ').nth(1).unwrap_or("").to_owned();
+            if path == "/stop" {
+                return;
+            }
+            let mut len = 0usize;
+            loop {
+                let mut h = String::new();
+                reader.read_line(&mut h).unwrap();
+                if h == "\r\n" {
+                    break;
+                }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let q = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let (status, text, cut) = reply(&path, &q);
+            let announced = if cut { text.len() + 1000 } else { text.len() };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} X\r\ncontent-length: {announced}\r\nconnection: close\r\n\r\n{text}"
+            );
+        }
+    });
+    (url, handle)
+}
+
+fn portal_block(slot: u64) -> String {
+    json!({"header": {"number": slot, "hash": format!("h{slot}"),
+        "parentHash": format!("h{}", slot - 1), "timestamp": 1_700_000_000 + slot as i64},
+        "transactions": [], "instructions": []})
+    .to_string()
+        + "\n"
+}
+
+fn stop(url: &str, h: std::thread::JoinHandle<()>) {
+    let _ = ureq::get(format!("{url}/stop")).call();
+    h.join().unwrap();
+}
+
+#[test]
+fn an_empty_portal_batch_before_the_end_is_an_error_unless_finalized_past_it() {
+    for (head, ok) in [(105u64, false), (500, true)] {
+        let (url, h) = fake_portal(move |path, q| match path {
+            "/finalized-head" => (200, json!({"number": head}).to_string(), false),
+            _ if q["fromBlock"] == 100 => (200, portal_block(100) + &portal_block(101), false),
+            // Nothing after 101: skipped slots, or a portal whose data lags.
+            _ => (200, String::new(), false),
+        });
+        let mut p = sqd::Portal::new(&url).unwrap();
+        let mut got = vec![];
+        let r = p.blocks(100, 110, &mut |b| {
+            got.push(b.slot);
+            Ok(())
+        });
+        assert_eq!(r.is_ok(), ok, "head {head}: {r:?}");
+        assert_eq!(got, vec![100, 101]);
+        stop(&url, h);
+    }
+    // Far below the head, a long run without any block is refused too.
+    let (url, h) = fake_portal(|path, q| match path {
+        "/finalized-head" => (200, json!({"number": 10_000}).to_string(), false),
+        _ if q["fromBlock"] == 100 => (200, portal_block(100), false),
+        _ => (200, String::new(), false),
+    });
+    let mut p = sqd::Portal::new(&url).unwrap();
+    assert!(p.blocks(100, 1_000, &mut |_| Ok(())).is_err());
+    stop(&url, h);
+}
+
+#[test]
+fn a_cut_portal_body_resumes_after_its_last_block() {
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+    let seen = calls.clone();
+    let (url, h) = fake_portal(move |_, q| {
+        seen.lock().unwrap().push(q["fromBlock"].clone());
+        if q["fromBlock"] == 100 {
+            // Two whole blocks, then the connection drops mid-body.
+            (
+                200,
+                portal_block(100) + &portal_block(101) + "{\"head",
+                true,
+            )
+        } else {
+            (200, (102..=104).map(portal_block).collect(), false)
+        }
+    });
+    let mut p = sqd::Portal::new(&url).unwrap();
+    p.max_wait = std::time::Duration::from_secs(30);
+    let mut got = vec![];
+    p.blocks(100, 104, &mut |b| {
+        got.push(b.slot);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(got, vec![100, 101, 102, 103, 104]);
+    assert_eq!(*calls.lock().unwrap(), vec![json!(100), json!(102)]);
+    stop(&url, h);
+}
+
+#[test]
+fn corrupt_order_files_never_panic() {
+    // Coverage and times whose deltas overflow: an error, not a wrap or a panic.
+    let mut raw = vec![];
+    put_varint(&mut raw, 1);
+    put_varint(&mut raw, u64::MAX);
+    put_varint(&mut raw, 5);
+    put_varint(&mut raw, 0);
+    assert!(decode_times(&raw).is_err());
+    let mut raw = vec![];
+    put_varint(&mut raw, 0);
+    put_varint(&mut raw, 2);
+    for _ in 0..2 {
+        put_varint(&mut raw, u64::MAX / 2 + 1);
+        put_varint(&mut raw, 0);
+    }
+    assert!(decode_times(&raw).is_err());
+    // A footer declaring huge chunks is refused at open.
+    let dir = tempfile::tempdir().unwrap();
+    let orders = vec![RowOrder::unknown(flags::UNKNOWN_NO_MATCH); 10];
+    let rev = order_revision("2026-11-07-12", 10, "{}");
+    write_order_file(dir.path(), rev, &orders, &[], &[], &json!({})).unwrap();
+    let p = dir.path().join(ORDER_FILE);
+    let mut data = std::fs::read(&p).unwrap();
+    let at = data.len() - 8 - TAIL + 36;
+    data[at..at + 4].copy_from_slice(&(1u32 << 20).to_le_bytes());
+    std::fs::write(&p, &data).unwrap();
+    assert!(OrderFile::open(dir.path()).is_err());
+}

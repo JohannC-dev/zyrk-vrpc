@@ -49,6 +49,9 @@ type Content = (
 pub const ORDER_FILE: &str = "order.t2";
 /// Rows per compressed chunk of `order.t2`.
 pub const CHUNK_ROWS: u32 = 4096;
+/// Largest `chunk_rows` a file may declare: a chunk is decompressed whole and
+/// its row ranks are `u16` ([`IndexedChunk`]).
+const MAX_CHUNK_ROWS: u32 = 1 << 15;
 /// `RowOrder::events` value of an operation without event (not a buy/sell).
 pub const NO_EVENT: u16 = u16::MAX;
 /// `RowOrder::tx` when unknown.
@@ -995,15 +998,20 @@ fn decode_times(raw: &[u8]) -> Result<Times> {
     let mut covered = Vec::with_capacity(nc);
     for _ in 0..nc {
         let a = get_varint(raw, &mut at)?;
-        covered.push((a, a + get_varint(raw, &mut at)?));
+        let len = get_varint(raw, &mut at)?;
+        covered.push((a, a.checked_add(len).context("order coverage overflow")?));
     }
     let n = get_varint(raw, &mut at)? as usize;
     ensure!(n <= raw.len(), "order times");
     let mut times = Vec::with_capacity(n);
     let (mut s, mut t) = (0u64, 0i64);
     for _ in 0..n {
-        s += get_varint(raw, &mut at)?;
-        t += unzigzag(get_varint(raw, &mut at)?);
+        s = s
+            .checked_add(get_varint(raw, &mut at)?)
+            .context("order slot overflow")?;
+        t = t
+            .checked_add(unzigzag(get_varint(raw, &mut at)?))
+            .context("order time overflow")?;
         times.push((s, t));
     }
     ensure!(at == raw.len(), "order times trailing bytes");
@@ -1100,7 +1108,9 @@ impl OrderFile {
         let (s_off, s_len) = (u64_at(56), u32_at(64));
         let (table_len, table_off) = (u32_at(68) as u64, u64_at(72));
         ensure!(
-            chunk_rows > 0 && n == u64::from(rows.div_ceil(chunk_rows)),
+            chunk_rows > 0
+                && chunk_rows <= MAX_CHUNK_ROWS
+                && n == u64::from(rows.div_ceil(chunk_rows)),
             "order chunks"
         );
         ensure!(

@@ -12,12 +12,17 @@
 use super::*;
 use pump_decode::Decoder;
 use serde_json::json;
+use std::io::BufRead;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_URL: &str = "https://portal.sqd.dev/datasets/solana-mainnet";
 const EVENT_TAG: &str = "0xe445a52e51cb9a1d";
-/// A response is a batch of a few tens of MB; refuse anything absurd.
+/// A response is a batch of a few tens of MB, read line by line; refuse
+/// anything absurd.
 const BODY_LIMIT: u64 = 1 << 30;
+/// Longest run of slots without a block accepted at the end of a range
+/// (~1 min of slots; skipped-slot runs are a few slots long).
+const MAX_SKIPPED_RUN: u64 = 150;
 
 /// The query for slots `from..=to`.
 pub fn query(from: u64, to: u64, parent: Option<&str>) -> Value {
@@ -163,14 +168,31 @@ impl Portal {
         })
     }
 
+    /// A small JSON answer; network errors, overloads and cut bodies are
+    /// retried like batches.
     fn get_json(&mut self, path: &str) -> Result<Value> {
-        let mut r = self.agent.get(format!("{}/{path}", self.base)).call()?;
-        ensure!(
-            r.status().as_u16() == 200,
-            "portal {path}: HTTP {}",
-            r.status().as_u16()
-        );
-        Ok(serde_json::from_str(&r.body_mut().read_to_string()?)?)
+        let started = Instant::now();
+        loop {
+            self.stats.requests += 1;
+            let wait = match self.agent.get(format!("{}/{path}", self.base)).call() {
+                Ok(mut r) => match r.status().as_u16() {
+                    200 => match r.body_mut().read_to_string() {
+                        Ok(text) => return Ok(serde_json::from_str(&text)?),
+                        Err(e) => {
+                            eprintln!("portal {path}: {e}; retrying");
+                            5
+                        }
+                    },
+                    429 | 503 | 529 | 500 | 502 | 504 => 5,
+                    code => bail!("portal {path}: HTTP {code}"),
+                },
+                Err(e) => {
+                    eprintln!("portal {path}: {e}; retrying");
+                    5
+                }
+            };
+            self.wait(0, wait, started)?;
+        }
     }
 
     /// Highest finalized slot the portal serves.
@@ -180,33 +202,28 @@ impl Portal {
             .context("finalized head")
     }
 
-    /// One batch from `from`: the response body (JSON lines), `None` when the
-    /// range is past the portal's head (204).
-    fn batch(&mut self, from: u64, to: u64, parent: Option<&str>) -> Result<Option<String>> {
+    /// One batch from `from`: the response body as a stream of JSON lines,
+    /// `None` when the range is past the portal's head (204). Overload and
+    /// network errors are retried here; the body is read by the caller, line
+    /// by line (a batch is tens of MB: never held whole).
+    fn batch(
+        &mut self,
+        from: u64,
+        to: u64,
+        parent: Option<&str>,
+    ) -> Result<Option<ureq::BodyReader<'static>>> {
         let url = format!("{}/finalized-stream", self.base);
         let started = Instant::now();
         loop {
             self.stats.requests += 1;
             let wait = match self.agent.post(&url).send_json(query(from, to, parent)) {
-                Ok(mut r) => {
+                Ok(r) => {
                     let code = r.status().as_u16();
                     match code {
                         200 => {
-                            let t = Instant::now();
-                            let body = r
-                                .body_mut()
-                                .with_config()
-                                .limit(BODY_LIMIT)
-                                .read_to_string()?;
-                            self.stats.bytes += body.len() as u64;
-                            if std::env::var_os("ORDER_DEBUG").is_some() {
-                                eprintln!(
-                                    "portal: {from}..={to}: {} MiB in {:.1}s",
-                                    body.len() >> 20,
-                                    t.elapsed().as_secs_f64()
-                                );
-                            }
-                            return Ok(Some(body));
+                            return Ok(Some(
+                                r.into_body().into_with_config().limit(BODY_LIMIT).reader(),
+                            ));
                         }
                         204 => return Ok(None),
                         409 => bail!(
@@ -219,6 +236,7 @@ impl Portal {
                             .unwrap_or(5)
                             .clamp(1, 60),
                         _ => {
+                            let mut r = r;
                             let text = r.body_mut().read_to_string().unwrap_or_default();
                             bail!(
                                 "portal: HTTP {code}: {}",
@@ -232,19 +250,27 @@ impl Portal {
                     5
                 }
             };
-            eprintln!("portal: busy at slot {from}, retry in {wait}s");
-            ensure!(
-                started.elapsed() < self.max_wait,
-                "portal overloaded for {:?}",
-                self.max_wait
-            );
-            self.stats.retries += 1;
-            std::thread::sleep(Duration::from_secs(wait));
+            self.wait(from, wait, started)?;
         }
     }
 
+    fn wait(&mut self, from: u64, secs: u64, started: Instant) -> Result<()> {
+        eprintln!("portal: busy at slot {from}, retry in {secs}s");
+        ensure!(
+            started.elapsed() < self.max_wait,
+            "portal overloaded for {:?}",
+            self.max_wait
+        );
+        self.stats.retries += 1;
+        std::thread::sleep(Duration::from_secs(secs));
+        Ok(())
+    }
+
     /// Every produced block of slots `from..=to`, in order, each linked to the
-    /// previous one. Fails rather than skip a block.
+    /// previous one. Fails rather than skip a block: a batch cut short by a
+    /// network error resumes after its last block; an empty batch before
+    /// `to` is accepted only when the portal's finalized head is past `to`
+    /// and the rest of the range is short enough to be skipped slots.
     pub fn blocks(
         &mut self,
         from: u64,
@@ -252,6 +278,7 @@ impl Portal {
         f: &mut dyn FnMut(ChainBlock) -> Result<()>,
     ) -> Result<()> {
         let t0 = Instant::now();
+        let started = Instant::now();
         let mut next = from;
         let mut parent: Option<String> = None;
         while next <= to {
@@ -259,8 +286,20 @@ impl Portal {
                 bail!("portal: slot {next} is past its finalized head");
             };
             let mut last = None;
-            for line in body.lines().filter(|l| !l.is_empty()) {
-                let v: Value = serde_json::from_str(line)?;
+            let mut cut = None;
+            for line in std::io::BufReader::new(body).lines() {
+                let line = match line {
+                    Ok(l) => l,
+                    Err(e) => {
+                        cut = Some(e);
+                        break;
+                    }
+                };
+                if line.is_empty() {
+                    continue;
+                }
+                self.stats.bytes += line.len() as u64 + 1;
+                let v: Value = serde_json::from_str(&line)?;
                 let b = decode_block(&v, &self.decoder)?;
                 ensure!(
                     b.slot >= next && b.slot <= to,
@@ -283,10 +322,29 @@ impl Portal {
                 self.stats.blocks += 1;
                 f(b)?;
             }
-            match last {
-                Some(l) => next = l + 1,
-                // A batch without blocks: nothing produced up to `to`.
-                None => break,
+            if let Some(l) = last {
+                next = l + 1;
+            }
+            if let Some(e) = cut {
+                // The blocks read so far are linked and kept: resume after them.
+                eprintln!("portal: body cut at slot {next}: {e}; retrying");
+                self.wait(next, 5, started)?;
+                continue;
+            }
+            if last.is_none() {
+                // A batch without blocks: only skipped slots up to `to`, if
+                // the portal has finalized past `to`. Otherwise its data is
+                // behind: fail now, the hour is retried at the next pass.
+                let head = self.finalized_head()?;
+                ensure!(
+                    head >= to,
+                    "portal: empty batch at slot {next}, finalized head {head} before {to}"
+                );
+                ensure!(
+                    to - next < MAX_SKIPPED_RUN,
+                    "portal: empty batch for slots {next}..={to} below its finalized head"
+                );
+                break;
             }
         }
         self.stats.seconds += t0.elapsed().as_secs_f64();
