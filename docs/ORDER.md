@@ -213,6 +213,28 @@ au plus) : le rattrapage de la bascule couvre ses ~720 heures, **~2,5 à
 de données mesurés le 10 novembre (480 Mo sur une heure plus calme) : ≈ 720 Go
 pour les 30 jours de la bascule.
 
+**Téléchargements allégés (10 novembre, branche `feat/usage-batch-and-sqd-lite`)** :
+le client demande `Accept-Encoding: zstd` (le portail ignore gzip et répondait
+en clair) et ne demande les signatures que si une ligne de l'heure a encore
+la sienne (direct, `sigs.bin`) ; un rattrapage n'en demande donc pas. Après un
+refus (429, 503, 529…), l'attente suit le `Retry-After` du portail (5 s sans
+indication, entre 1 et 60 s). Les lignes de l'heure suivante sont lues sur
+disque pendant le téléchargement de l'heure en cours. Toujours 3 connexions.
+Mesuré sur l'heure 2026-11-07 14 h (953 539 lignes), ancien puis nouveau
+client, l'un après l'autre :
+
+| | Ancien | Nouveau |
+| --- | ---: | ---: |
+| Octets reçus | 966 Mo (en clair) | **479 Mo** (zstd, −50 %) |
+| Décodé | 966 Mo | 840 Mo |
+| Téléchargement | 364 s | 340 s |
+| Refus 529 (10 s d'attente chacun) | 15 | 16 |
+| `order.t2` | 1 125 521 octets | **identique octet pour octet** |
+
+La durée dépend surtout des refus du portail ; la branche de recherche avait
+mesuré 318 → 268 s. Compter ~270 à 340 s et ~0,5 Go par heure de données :
+≈ 360 Go et ~2,2 à 2,8 jours pour 30 jours.
+
 ## Bascule en prod
 
 Indépendante de la PR #37 : `order.t2` n'est lié ni à la découpe des blocs ni

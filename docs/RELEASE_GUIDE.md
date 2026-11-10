@@ -131,11 +131,9 @@ baisser `FUNRUN_STORAGE_DISK_CAP_GB` (étape A5).
 
 **Réseau** (sortant, sur plusieurs jours) :
 
-- rattrapage de l'ordre on-chain (`thp2-order`, P4) : **≈ 700 Go** téléchargés
-  depuis `portal.sqd.dev` pour 30 jours, puis ≈ 24 Go par jour. (≈ 360 Go
-  seulement avec la version « moins d'octets » de la branche de recherche
-  `research/order-backfill-speed`, **pas incluse** dans cette mise en
-  production.) Vérifier que l'offre Contabo n'a pas de quota de trafic qui
+- rattrapage de l'ordre on-chain (`thp2-order`, P4) : **≈ 360 Go** téléchargés
+  depuis `portal.sqd.dev` pour 30 jours (réponses zstd, sans signatures :
+  ≈ 0,5 Go par heure de données au lieu de ≈ 1 Go), puis ≈ 12 Go par jour. Vérifier que l'offre Contabo n'a pas de quota de trafic qui
   coince.
 - `names-from-archives` (P4) : **≈ 430 Go** téléchargés depuis les archives
   PumpAPI pour 30 jours.
@@ -324,7 +322,8 @@ run names-from-archives /data/thp2
 
 **Ordre on-chain** : rien à lancer, `thp2-order` le fait seul depuis P1. Les
 heures récentes d'abord (une heure scellée est ordonnée ≈ 5 min après), puis
-les 30 jours : **≈ 2,8 jours sur le serveur seul**, ≈ 700 Go téléchargés.
+les 30 jours : **≈ 2,2 à 2,8 jours sur le serveur seul** (270 à 340 s par
+heure selon les refus du portail), ≈ 360 Go téléchargés.
 Ne pas lancer `history2 order-hours` à la main pendant qu'il tourne (même
 verrou : la commande s'arrête en erreur).
 
