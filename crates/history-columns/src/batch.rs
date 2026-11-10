@@ -540,8 +540,9 @@ impl Scan {
 /// token read with every side sees every row of its pools.
 fn chain(entries: &mut [Entry], checkable: bool) {
     // Per pool: provider token reserve after its last row, and the token fee
-    // of that row the provider left out (inverted pools, else 0).
-    let mut last: HashMap<u32, (u64, i128)> = HashMap::new();
+    // of that row the provider left out (inverted pools, else 0; `None` when
+    // unknown: an inverted pool without `poolFeeRate`).
+    let mut last: HashMap<u32, (u64, Option<i128>)> = HashMap::new();
     let mut i = 0;
     while i < entries.len() {
         // One provider row: consecutive entries of one line.
@@ -578,7 +579,7 @@ fn chain(entries: &mut [Entry], checkable: bool) {
             })
             .sum();
         let flag = match (checkable, last.get(&pool), after) {
-            (true, Some(&(prev, adj)), Some((t, _))) => {
+            (true, Some(&(prev, Some(adj))), Some((t, _))) => {
                 // Fee amounts are rounded per fee account: ±2 raw units.
                 let tolerance = if adj == 0 { 0 } else { 2 };
                 if (prev as i128 + delta + adj - t as i128).abs() <= tolerance {
@@ -590,7 +591,7 @@ fn chain(entries: &mut [Entry], checkable: bool) {
             _ => mf::CHAIN_UNCHECKED,
         };
         // Every trade of the row pays its own fee.
-        let adj: i128 = entries[i..j]
+        let adj: Option<i128> = entries[i..j]
             .iter()
             .filter_map(|e| {
                 let m = e.market.as_ref()?;
@@ -618,23 +619,24 @@ fn chain(entries: &mut [Entry], checkable: bool) {
 /// Tokens the provider's reserve of an inverted PumpSwap pool misses after
 /// one trade of a row (audits/custom-pools): a buy of `x` leaves the LP fee
 /// (25 bps) in the pool, a sell of `x` sends the protocol fee (pool fee − 25
-/// bps, on the amount before fees) out of it. 0 when the fee is unknown.
-fn inverted_fee_adjustment(side: u8, x: u64, pool_fee_bps: f64) -> i128 {
+/// bps, on the amount before fees) out of it. `None` when the fee is
+/// unknown: the next row of the pool cannot be checked (`CHAIN_UNCHECKED`).
+fn inverted_fee_adjustment(side: u8, x: u64, pool_fee_bps: f64) -> Option<i128> {
     const LP_BPS: i128 = 25;
     if !pool_fee_bps.is_finite() || pool_fee_bps.round() < LP_BPS as f64 {
-        return 0;
+        return None;
     }
     let total = pool_fee_bps.round() as i128;
     let x = i128::from(x);
     let ceil = |n: i128, bps: i128| (n * bps + 9_999) / 10_000;
-    match side {
+    Some(match side {
         0 => ceil(x, LP_BPS),
         1 => {
             let y = x * 10_000 / (10_000 + total);
             -ceil(y, total - LP_BPS)
         }
         _ => 0,
-    }
+    })
 }
 
 /// Bytes a batch hands to the guest: column buffers, address and signature text.
@@ -665,14 +667,14 @@ mod tests {
         // 1 351 002 552 tokens less than the provider's `tokenAmount`.
         assert_eq!(
             inverted_fee_adjustment(0, 540_401_020_456, 30.0),
-            1_351_002_552
+            Some(1_351_002_552)
         );
         // A sell of X: the protocol fee (5 bps of the amount before fees)
         // leaves the pool.
         let x = 1_003_000_000u64;
-        assert_eq!(inverted_fee_adjustment(1, x, 30.0), -500_000);
-        // Unknown or too small a fee: no correction.
-        assert_eq!(inverted_fee_adjustment(0, x, f64::NAN), 0);
-        assert_eq!(inverted_fee_adjustment(0, x, 20.0), 0);
+        assert_eq!(inverted_fee_adjustment(1, x, 30.0), Some(-500_000));
+        // Unknown or too small a fee: unknown correction.
+        assert_eq!(inverted_fee_adjustment(0, x, f64::NAN), None);
+        assert_eq!(inverted_fee_adjustment(0, x, 20.0), None);
     }
 }

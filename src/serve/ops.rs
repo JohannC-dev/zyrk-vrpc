@@ -62,7 +62,7 @@ pub fn row_market(row: &Value, protocol: &str, dec_t: u8, dec_q: u8) -> Value {
     let bps = |k: &str| {
         row.get(k)
             .and_then(dec)
-            .map(|(n, s)| crate::history::dec_text(n * 10_000, s))
+            .and_then(|(n, s)| Some(crate::history::dec_text(n.checked_mul(10_000)?, s)))
     };
     let (vt, vq) = if protocol == "pump" {
         ("vTokensInBondingCurve", "vQuoteInBondingCurve")
@@ -254,6 +254,14 @@ pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_fee_rate_gives_no_bps_instead_of_overflowing() {
+        let row = serde_json::json!({"poolFeeRate": "1e36", "solRouteFeeRate": 0.0125});
+        let m = super::row_market(&row, "pump-amm", 6, 9);
+        assert!(m["poolFeeBps"].is_null());
+        assert_eq!(m["routeFeeBps"], "125");
+    }
 
     fn example() -> Value {
         let d: Value = serde_json::from_str(

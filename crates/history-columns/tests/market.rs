@@ -211,7 +211,11 @@ fn read(reader: &dyn HistoryReader, r: ReadRequest) -> Vec<HourBatch> {
 fn market_rows(bs: &[HourBatch]) -> Vec<Value> {
     let mut out = Vec::new();
     for b in bs {
-        let m = b.market.as_ref().expect("market columns");
+        // An empty batch has no columns to fill.
+        let Some(m) = b.market.as_ref() else {
+            assert_eq!(b.len, 0, "market columns");
+            continue;
+        };
         let name = |i: i32| -> Value {
             if i < 0 {
                 Value::Null
@@ -571,4 +575,116 @@ fn line_of_open(archive_line: u64) -> u64 {
         .position(|r| r["_archiveLine"] == archive_line)
         .unwrap() as u64
         + 1
+}
+
+/// Rows of an inverted PumpSwap pool of `mint 9` (custom, token on the
+/// on-chain quote side: `virtualTokensInPool` and no `virtualQuoteInPool`),
+/// whose provider reserves leave out the token fees, then fee distributions.
+fn inverted_rows(hour: i64) -> Vec<Value> {
+    let b = bot();
+    let pool = address("amm", 9);
+    let inv = |extra: Value| {
+        let mut e = json!({"mint": address("mint", 9), "poolCreatedBy": "custom",
+            "virtualTokensInPool": 0, "poolFeeRate": n("0.003")});
+        for (k, v) in extra.as_object().unwrap() {
+            e[k] = v.clone();
+        }
+        e
+    };
+    // Token reserves in raw units (6 decimals); X = 1 000 tokens = 1e9 raw.
+    // After a buy of X the provider writes R - X, the pool really holds
+    // R - X + ceil(X × 25 / 10 000): the next row starts from there.
+    let r1: i64 = 500_000_000_000_000;
+    let r2 = r1 + 2_500_000 - 1_000_000_000; // buy of X after a buy of X
+    let r3 = r2 + 2_500_000 + 500_000_000; // sell of X/2 after a buy of X
+    let sell_fee = (500_000_000i64 * 10_000 / 10_030 * 5 + 9_999) / 10_000;
+    let r4 = r3 - sell_fee - 1_000_000_000; // buy of X after the sell
+    let tok = |r: i64| format!("{}.{:06}", r / 1_000_000, r % 1_000_000);
+    let buy = |line: u64, r: i64, extra: Value| {
+        row(
+            hour,
+            line,
+            "buy",
+            "pump-amm",
+            &pool,
+            &[("buy", &b, "1000.0", "0.4")],
+            (&tok(r), "85.0"),
+            inv(extra),
+        )
+    };
+    vec![
+        buy(60, r1, json!({})),
+        buy(61, r2, json!({})),
+        row(
+            hour,
+            62,
+            "sell",
+            "pump-amm",
+            &pool,
+            &[("sell", &b, "500.0", "0.2")],
+            (&tok(r3), "84.8"),
+            inv(json!({})),
+        ),
+        // No fee rate: the correction after this row is unknown.
+        buy(63, r4, json!({"poolFeeRate": null})),
+        // Even an off reserve cannot be judged after it.
+        buy(64, 1, json!({})),
+        // Fee distributions: to the holders of mint 9, and creator fees of a
+        // vault that names no token.
+        json!({"action": "distributeFees", "type": "holders", "mint": address("mint", 9),
+            "feeMint": "sol", "pool": "pump-amm", "poolId": pool, "timestamp": hour * H + 65_000,
+            "block": 400_000_065u64, "_archiveLine": 65, "txSigner": dev(),
+            "recipients": {(lp()): {"amount": n("0.25")}}}),
+        json!({"action": "distributeFees", "type": "creator", "mint": null, "feeMint": "sol",
+            "pool": "pump", "timestamp": hour * H + 66_000, "block": 400_000_066u64,
+            "_archiveLine": 66, "txSigner": dev(), "recipients": {(dev()): {"amount": n("0.5")}}}),
+    ]
+}
+
+#[test]
+fn inverted_pools_chain_with_their_token_fees_and_fee_rows_are_events() -> Result<()> {
+    let hours: BTreeMap<i64, Vec<Value>> = [(H0, inverted_rows(H0))].into();
+    let built = build(&hours, 7, 64)?;
+    let reader = ColumnsReader::open(built.dir.path(), Live::Off)?;
+    let bs = read(&reader, req(Scope::Token(address("mint", 9)), true, true));
+    let rows = market_rows(&bs);
+    let flags = |line: u64| -> u16 {
+        rows.iter()
+            .find(|r| r["line"] == line)
+            .unwrap_or_else(|| panic!("line {line}"))["flags"]
+            .as_u64()
+            .unwrap() as u16
+    };
+    let chain = mf::CHAIN_BREAK | mf::CHAIN_UNCHECKED;
+    for line in [60, 61, 62, 63, 64] {
+        assert_ne!(flags(line) & mf::INVERTED_POOL, 0, "line {line}");
+        assert_eq!(flags(line) & mf::FEE_WITHOUT_TOKEN, 0);
+    }
+    assert_eq!(flags(60) & chain, mf::CHAIN_UNCHECKED, "first of the pool");
+    assert_eq!(flags(61) & chain, 0, "buy after a buy, with the LP fee");
+    assert_eq!(flags(62) & chain, 0, "sell after a buy");
+    assert_eq!(flags(63) & chain, 0, "buy after a sell, protocol fee out");
+    assert_eq!(
+        flags(64) & chain,
+        mf::CHAIN_UNCHECKED,
+        "after a row without fee rate: unknown, not a break"
+    );
+    // The holders' fee distribution is an event of the token, after which the
+    // pool's reserves are not judged.
+    let fee = rows.iter().find(|r| r["line"] == 65).unwrap();
+    assert_eq!(fee["event"], mf::EVENT_FEE_HOLDERS);
+    assert_eq!(fee["side"], SIDE_EVENT);
+    assert_eq!(fee["trader"], lp());
+    assert_eq!(fee["quoteRaw"], 250_000_000u64);
+    assert_eq!(
+        fee["flags"].as_u64().unwrap() as u16 & mf::FEE_WITHOUT_TOKEN,
+        0
+    );
+    // Creator fees name no token: in no token read, not even one of the
+    // empty mint (`FEE_WITHOUT_TOKEN` marks them for a later wallet read of
+    // fee recipients; no read returns them today).
+    assert!(rows.iter().all(|r| r["line"] != 66));
+    let none = read(&reader, req(Scope::Token(String::new()), true, true));
+    assert!(market_rows(&none).is_empty());
+    Ok(())
 }

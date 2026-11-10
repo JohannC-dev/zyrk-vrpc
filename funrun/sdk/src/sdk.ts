@@ -280,7 +280,8 @@ export const MarketFlag = {
   /**
    * A fee distribution that names no token (`mint` is the empty address):
    * creator fees collected from the creator's vault, which pools the fees
-   * of all the creator's tokens.
+   * of all the creator's tokens. No read returns such rows today (they are
+   * in no token read): reserved for a read of fee recipients.
    */
   feeWithoutToken: 256,
   /**

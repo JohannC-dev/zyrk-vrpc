@@ -297,10 +297,10 @@ colonne ; à l'intérieur d'une colonne, aucun bit n'est partagé.
 | `market.flags` | `virtualReserves`   |      2 | réserves virtuelles présentes                                                              |
 | `market.flags` | `multiOpRow`        |      4 | ligne à plusieurs opérations (achat + vente…) : réserves après **toute** la ligne          |
 | `market.flags` | `chainBreak`        |      8 | lecture de token : la ligne précédente du pool, plus ce trade, ne donne pas cette réserve  |
-| `market.flags` | `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, lecture de wallet, événement) |
+| `market.flags` | `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, lecture de wallet, événement, ligne après une ligne de pool inversé sans `poolFeeRate`) |
 | `market.flags` | `creatorInitialBuy` |     32 | achat initial du créateur, fait par la ligne `create` du token                             |
 | `market.flags` | `cashback`, `mayhem`| 64, 128 | `cashbackEnabled`, `mayhemMode` de la ligne                                               |
-| `market.flags` | `feeWithoutToken`   |    256 | distribution de frais **sans token** : frais créateur retirés du coffre du créateur (`mint` vide) |
+| `market.flags` | `feeWithoutToken`   |    256 | distribution de frais **sans token** (frais créateur du coffre, `mint` vide) ; aucune lecture ne rend ces lignes aujourd'hui : bit réservé à une lecture des destinataires de frais |
 | `market.flags` | `invertedPool`      |    512 | pool pumpswap inversé on-chain (token en quote) : frais pris en tokens, achat reçu −0,30 % |
 | `order.flags`  | `known`             |      1 | `txIndex` et `eventIndex` connus                                                           |
 | `order.flags`  | `bySignature`       |      2 | joint par la signature (heure récente)                                                     |
