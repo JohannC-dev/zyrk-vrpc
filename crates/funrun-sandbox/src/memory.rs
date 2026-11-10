@@ -75,6 +75,9 @@ fn map_floats(history: &mut MemoryHistory, f: impl Fn(f64) -> f64) {
         ] {
             column.iter_mut().for_each(|v| *v = f(*v));
         }
+        if let Some(o) = &mut batch.order {
+            o.block_time_ms.iter_mut().for_each(|v| *v = f(*v));
+        }
     }
 }
 
