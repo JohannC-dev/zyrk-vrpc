@@ -20,13 +20,18 @@ fin, et n'est pas nécessaire maintenant.
 
 | Moment | Quoi | Durée |
 | --- | --- | --- |
-| Avant (A1 à A9) | sauvegardes, variables, composes | ≈ 1 h |
-| P1 | merge, CI, déploiement | 15 à 30 min |
-| P2 | `upgrade-hours` | quelques heures |
-| P3 | `drop-wallet-tables` | quelques minutes |
-| P4 | contrôle de finalité (`thp2-order`, seul) | **minutes** pour les 3 derniers jours, ≈ 10 à 12 h pour les 30 jours, en fond |
+| Avant (A0 à A9) | réglages, variables, composes, message aux clients | ≈ 1 h |
+| A10 | sauvegardes et test du retour arrière, **juste avant le merge**, en période creuse | 20 à 30 min (direct coupé 5 à 15 min) |
+| P1 | merge, CI, déploiement | 15 à 30 min (jusqu'à 40 min la première fois : les caches de `main` repartent à vide) |
+| Observation | Ap1 fait, rien d'anormal ; retour arrière encore possible | **≈ 24 h** |
+| P2 | `upgrade-hours` — **début = point de non-retour** | **≈ 9 h 30** (2 workers), ≈ 5 h (4 workers) |
+| P3 | `drop-wallet-tables` | ≈ 40 s (1 à 2 min au plus, direct coupé autant) |
+| P4 | contrôle de finalité (`thp2-order`, seul) | **minutes** pour les 3 derniers jours, ≈ 10 à 12 h pour les 30 jours, en fond, dès P1 |
 | P4 | noms des tokens (`names-from-archives`) | 1 à 2 jours, en fond |
-| Après (Ap1 à Ap5) | vérifications, nettoyage | ≈ 1 h |
+| Après (Ap1 à Ap6) | vérifications, nettoyage | ≈ 1 h |
+
+En tout : ≈ 1 h 30 de préparation le jour J, 24 h d'observation, puis
+≈ 9 h 30 de P2 (sans surveillance continue) et quelques minutes pour P3.
 
 L'ordre complet de la chaîne (SQD, 2 à 3 jours et ≈ 360 Go) **n'est
 plus sur le chemin** : il est décrit à part, en annexe, et reste optionnel.
@@ -40,15 +45,39 @@ un compte qui a le droit d'utiliser Docker :
 V=6u5xevgcihosduqswjogl2jl_thp2-data          # volume THP2 (vérifier : docker volume ls | grep thp2-data)
 IMG=ghcr.io/johannc-dev/token-history-rust:<sha du merge>   # nouvelle image Rust
 run() { docker run --rm -v "$V":/data --user 10001 "$IMG" history2 "$@"; }
-sh_() { docker run --rm -v "$V":/data --user 10001 alpine sh -c "$1"; }
+sh_() { docker run --rm -v "$V":/data --user 10001 alpine:3.22 sh -ec "$1"; }
+# En root, seulement pour installer sqlite (apk exige root) ; rendre ensuite
+# les fichiers créés à l'utilisateur 10001 (chown), comme le reste du volume.
+sh_root() { docker run --rm -v "$V":/data alpine:3.22 sh -ec "$1"; }
+F=<uuid funrun>_funrun-data                   # volume funrun (docker volume ls | grep funrun-data)
+shf() { docker run --rm -v "$F":/data/funrun alpine:3.22 sh -ec "$1"; }
 ```
 
 `<sha du merge>` : les 40 caractères du commit de merge sur `main` (visible sur
 GitHub). Tant que l'image neuve n'existe pas (avant le merge), `sh_` suffit.
+`sh -e` et `&&` : la commande s'arrête à la première erreur au lieu de
+continuer.
 
 ---
 
 # Avant
+
+### A0. Réglages GitHub et runner — [toi] (recommandé, pas bloquant)
+
+Le runner `nathan-linux` lance les tests des PR **et** construit et déploie la
+production. La CI refuse déjà le code venant d'un fork et sépare les caches
+(`docs/DEPLOY.md`, « Sécurité de la CI »). À faire dans GitHub
+(*Settings*), sans urgence pour cette mise en production :
+
+- *Actions → General → Fork pull request workflows* : laisser **décoché**
+  « Run workflows from fork pull requests » (dépôt privé : c'est le défaut).
+- *Settings → General* : décocher *Allow forking* si personne n'en a besoin.
+- *Environments → production* : *Deployment branches* = `main` seulement ;
+  y déplacer le secret `COOLIFY_TOKEN` (il est aujourd'hui au niveau du
+  dépôt, donc lisible par un job de PR qui le demanderait).
+- *Branches* : protéger `main` (PR obligatoire, checks verts).
+- *Actions → General → Actions permissions* : « Require actions to be pinned
+  to a full-length commit SHA » (la CI est déjà épinglée).
 
 ### A1. Fusionner seulement quand la CI est verte — [toi]
 
@@ -59,7 +88,7 @@ GitHub). Tant que l'image neuve n'existe pas (avant le merge), `sh_` suffit.
   #34 à #41 une par une : elles sont toutes dans celle-ci, et les fermer après.
 - **Attention** : le merge **déclenche le déploiement** (la CI construit les
   images puis déploie funrun, puis rust, puis la gateway, puis le dashboard).
-  Toutes les étapes A2 à A9 doivent donc être faites **avant** de cliquer
+  Toutes les étapes A2 à A10 doivent donc être faites **avant** de cliquer
   *Merge*.
 - **Durée** : 1 min (plus l'attente de la CI, 5 à 20 min).
 - **Si ça échoue** : ne pas fusionner ; demander à un agent de corriger la CI.
@@ -71,57 +100,50 @@ autre valeur, la nouvelle version l'applique dès son démarrage. Une valeur
 plus petite **supprime pour de bon** les jours plus anciens ; une valeur plus
 grande lance un gros rattrapage qui gêne l'étape P2.
 
+D'abord **lire** la valeur actuelle, et n'écrire 30 que si le fichier est
+absent ou vaut déjà 30 :
+
 ```sh
-sh_ 'cat /data/thp2/live/retention_days 2>/dev/null; echo 30 > /data/thp2/live/retention_days; cat /data/thp2/live/retention_days'
+sh_ 'f=/data/thp2/live/retention_days
+v=$(tr -d " \n" < "$f" 2>/dev/null || true)
+echo "actuel: ${v:-absent}"
+if [ -z "$v" ] || [ "$v" = 30 ]; then echo 30 > "$f" && echo "écrit: $(cat "$f")"
+else echo "STOP: retention_days vaut $v, rien écrit"; exit 1; fi'
 ```
 
-- **Résultat attendu** : la dernière ligne affiche `30`.
+- **Résultat attendu** : `actuel: absent` ou `actuel: 30`, puis `écrit: 30`.
+- **Si la commande affiche `STOP`** : **s'arrêter et décider** avant toute
+  suite. Une autre valeur veut dire que quelqu'un l'a changée exprès : la
+  remplacer par 30 supprimerait pour de bon les jours au-delà de 30 (si elle
+  est plus grande) ou lancerait un rattrapage (si elle est plus petite, au
+  prochain passage à 30). Ne pas fusionner tant que ce n'est pas tranché.
 - **Durée** : quelques secondes.
 - **Si ça échoue** : ne pas fusionner. Un « permission denied » veut dire que
   le compte n'a pas le droit Docker.
 
-### A3. Sauvegardes — [toi] (Coolify) puis [agent, avec ton accord]
+### A3. Préparer le retour arrière — [toi]
 
-Trois choses à sauvegarder.
+Les sauvegardes elles-mêmes se font **le plus tard possible, juste avant le
+merge** (A10) : tout ce qui est écrit entre une sauvegarde et le merge serait
+perdu en cas de retour arrière. Ici, seulement noter ce qu'il faudra
+remettre :
 
-**a) L'index THP2 (version 0), collecteur arrêté.** C'est le seul chemin de
-retour arrière du stockage.
+- Coolify, ressource **rust** : valeur actuelle de `RUST_SHA`, et une copie
+  du compose actuel (sans `thp2-order`) dans un fichier à part.
+- Coolify, ressource **funrun** : valeur actuelle de `FUNRUN_SHA`, et une
+  copie de son compose actuel.
+- Coolify, **gateway** et **dashboard** : le tag d'image actuel.
+- `F` : le nom exact du volume funrun (`docker volume ls | grep funrun-data`).
 
-1. [toi] Coolify → ressource **rust** → service `thp2-live` → *Stop* (l'API
-   peut continuer de tourner).
-2. [agent] Vérifier la place : il faut ≈ 17 Go libres (`df -h /`).
-3. [agent] Copie :
-   ```sh
-   sh_ 'apk add -q sqlite >/dev/null; sqlite3 /data/thp2/index.sqlite ".backup /data/index-v0.sqlite" && ls -l /data/index-v0.sqlite'
-   ```
-4. [toi] Redémarrer `thp2-live` dans Coolify (*Start*).
-
-- **Durée** : 5 à 15 min (≈ 16,5 Go à copier).
-- **Vérifier** : le fichier `/data/index-v0.sqlite` existe et fait ≈ 16 Go.
-- **Si interrompu** : supprimer le fichier incomplet
-  (`sh_ 'rm -f /data/index-v0.sqlite'`) et recommencer. Le collecteur arrêté
-  laisse un trou de collecte, réparé tout seul depuis les archives de l'heure.
-
-**b) La base funrun (SQLite).** La nouvelle version passe la base de la
-version 2 à la version 5 ; l'ancienne image refuse ensuite de l'ouvrir
-(« schema is newer »). Sans cette copie, pas de retour arrière de funrun.
-
-```sh
-F=<uuid funrun>_funrun-data        # docker volume ls | grep funrun-data
-docker run --rm -v "$F":/data/funrun alpine sh -c 'apk add -q sqlite >/dev/null; sqlite3 /data/funrun/funrun.sqlite ".backup /data/funrun/funrun-v2-backup.sqlite" && ls -l /data/funrun/'
-```
-
-- **Durée** : moins d'une minute. Pas besoin d'arrêter funrun (`.backup` fait
-  une copie cohérente).
-- **Si ça échoue** : recommencer ; ne pas fusionner sans cette copie.
-
-**c) Le volume qui portera le stockage `durable`.** Le stockage des comptes
+**Le volume qui portera le stockage `durable`.** Le stockage des comptes
 (`ctx.storage`, dont l'espace `durable` qui n'expire jamais) sera dans le
 **même volume** `funrun-data`, dossier `/data/funrun/storage`. Il est vide
 aujourd'hui : rien à copier maintenant. Mais à partir de la mise en
 production, **ce volume contient des données de clients à garder** : l'ajouter
 aux sauvegardes régulières du serveur (au minimum : `funrun.sqlite` avec
 `.backup`, et le dossier `storage/` copié funrun arrêté).
+
+- **Durée** : 5 min.
 
 ### A4. Place disque et réseau — [agent, avec ton accord] (lecture seule)
 
@@ -133,15 +155,37 @@ Le 10 novembre : 363 Go libres sur 436 Go. Il faut au moins :
 
 | Pour quoi | Place |
 | --- | --- |
-| Sauvegarde de l'index (A3 a) | ≈ 17 Go, rendus après P3 |
+| Sauvegarde de l'index (A10) | ≈ 17 Go, rendus après P3 (Ap3) |
 | Mise à niveau de l'index au démarrage | ≈ 4 Go temporaires |
 | `upgrade-hours` (P2) | **≥ 28 Go libres** (+24 Go qui restent) |
 | `drop-wallet-tables` (P3) | ≥ 5 Go temporaires |
 | Stockage des comptes (plafond par défaut) | jusqu'à 100 Go (`FUNRUN_STORAGE_DISK_CAP_GB`) |
 | THP2 à 30 jours, une fois tout fini | ≈ 55 Go |
 
-Le stockage des comptes refuse d'écrire au-delà de son plafond (100 Go) ou s'il
-reste moins de 10 Go libres sur le disque. Si la place libre est juste,
+**Budget disque : 200 Go au total** pour THP2, les sauvegardes et le
+stockage des comptes (le disque est plus grand, mais il porte aussi le reste
+du serveur). Le calcul, au pire moment de chaque phase :
+
+| | Migration (P2 → P3, 30 j) | Après Ap3 (30 j) | 60 jours (Ap4) |
+| --- | --- | --- | --- |
+| THP2, régime établi | 55 Go | 55 Go | 110 Go |
+| Anciennes tables wallet (jusqu'à P3) | 13 Go | — | — |
+| Copie temporaire de P3 | 5 Go | — | — |
+| Sauvegarde de l'index v0 (jusqu'à Ap3) | 17 Go | — | — |
+| Sauvegarde funrun, archive en cours de `names-from-archives` | ≈ 1 Go | ≈ 1 Go | ≈ 1 Go |
+| **THP2 + sauvegardes** | **≈ 90 Go** | **≈ 56 Go** | **≈ 111 Go** |
+| Stockage des comptes (plafond `FUNRUN_STORAGE_DISK_CAP_GB`) | 100 Go | 100 Go | **≤ 85 Go** |
+| **Total** | **≈ 190 Go** | **≈ 156 Go** | **≤ 200 Go** |
+
+Donc : à 30 jours, le plafond par défaut (100 Go) tient dans le budget, même
+pendant la migration. **À 60 jours, il faut baisser le plafond à 85 Go au
+plus** (Ap4). `python3 scripts/test-deployment.py` refuse un plafond par
+défaut qui dépasserait 200 − 90 = 110 Go. Vérifier aussi la taille réelle :
+`sh_ 'du -sh /data/thp2'` (THP2) et `shf 'du -sh /data/funrun/storage'`
+(stockage des comptes).
+
+Le stockage des comptes refuse aussi d'écrire s'il reste moins de 10 Go libres
+sur le disque (`FUNRUN_STORAGE_MIN_FREE_GB`). Si la place libre est juste,
 baisser `FUNRUN_STORAGE_DISK_CAP_GB` (étape A5).
 
 **Réseau** (sortant, sur plusieurs jours) :
@@ -223,9 +267,20 @@ pas de copie : leur propriétaire doit cliquer « Régénérer ».
 **Secrets** : aucun autre nouveau que `API_KEY_ENCRYPTION_KEY`. `FUNCTIONS_TOKEN` (gateway = funrun),
 `INTERNAL_TOKEN` (rust = funrun) et `GATEWAY_SYNC_SECRET` restent les mêmes.
 
-**GitHub** : vérifier que la variable `COOLIFY_FUNRUN_UUID` (environnement
-`production`) est bien posée, sinon la CI ne déploie pas funrun et il faut le
-faire à la main **avant** l'image Rust (voir P1).
+**GitHub** : vérifier que la variable `COOLIFY_FUNRUN_UUID` est posée
+(*Settings → Secrets and variables → Actions → Variables*, au niveau du dépôt ;
+le 10 novembre elle vaut `tliln8mb6jml3mffy3mtu9cy`) et qu'elle est bien
+l'UUID de la ressource funrun dans Coolify. **Condition bloquante (A9).** Sans
+elle, la CI refuse de déployer (job `deploy` en échec, rien de déployé) :
+funrun doit partir avant rust, dans le même job, trop vite pour le faire à la
+main entre les deux.
+
+**Mémoire de funrun** : le compose démarre maintenant **2 comptes actifs à la
+fois** (`FUNRUN_MAX_SANDBOXES`=2, 2 Gio chacun) dans 6 Go
+(`FUNRUN_MEM_LIMIT`). Règle à garder si tu changes ces valeurs :
+`FUNRUN_MAX_SANDBOXES` × `FUNRUN_SANDBOX_RSS_BYTES` + 0,5 Go ≤
+`FUNRUN_MEM_LIMIT` (pour 4 comptes : `FUNRUN_MEM_LIMIT=9g`). funrun ne la
+vérifie pas lui-même.
 
 - **Durée** : 10 min.
 - **Vérifier** : Coolify affiche les variables ; `npx convex env list` montre
@@ -280,13 +335,85 @@ Coolify ne lit pas les composes du dépôt : il faut les recopier à la main.
 
 ### A9. Point de contrôle avant le merge — [toi]
 
-- [ ] A2 : `retention_days` = 30
-- [ ] A3 : `index-v0.sqlite` et `funrun-v2-backup.sqlite` existent, `thp2-live` redémarré
-- [ ] A4 : ≥ 28 Go libres (en plus des 17 Go de sauvegarde)
-- [ ] A5 : variables posées, `GATEWAY_URL` dans Convex
+**Toutes les cases sont bloquantes** : une case non cochée = ne pas fusionner.
+
+- [ ] A2 : `retention_days` = 30 (et pas de `STOP`)
+- [ ] A3 : anciens `RUST_SHA`, `FUNRUN_SHA`, tags gateway et dashboard, anciens composes notés
+- [ ] A4 : ≥ 45 Go libres (28 Go pour P2 + 17 Go de sauvegarde), budget de 200 Go respecté
+- [ ] A5 : variables posées, `GATEWAY_URL` et `API_KEY_ENCRYPTION_KEY` dans Convex
+- [ ] A5 : **`COOLIFY_FUNRUN_UUID` posé** et égal à l'UUID de la ressource funrun
 - [ ] A6 : script réinstallé
 - [ ] A8 : composes recollés, sans *Deploy*
+- [ ] P5 : message envoyé aux clients (la veille si possible)
 - [ ] A1 : CI verte
+- [ ] A10 : sauvegardes faites et testées, **juste avant** de cliquer *Merge*
+
+**Si `COOLIFY_FUNRUN_UUID` ne peut pas être posé** : ne pas fusionner. Ou bien,
+seulement si c'est voulu : GitHub → variable `DEPLOY_ENABLED=false`, fusionner
+(la CI construit les images sans déployer), déployer funrun à la main
+(`scripts/coolify-deploy.sh service <uuid funrun> <sha> FUNRUN_SHA`), attendre
+qu'il soit sain, puis rust
+(`scripts/coolify-deploy.sh service 6u5xevgcihosduqswjogl2jl <sha> RUST_SHA`),
+puis la gateway et le dashboard, et remettre `DEPLOY_ENABLED=true`.
+
+### A10. Sauvegardes et test du retour arrière, juste avant le merge — [toi] (Coolify) + [agent, avec ton accord] (droit Docker requis)
+
+À faire **en dernier**, en **période creuse** (le direct est coupé pendant la
+copie de l'index), et fusionner dans la foulée (dans l'heure). Ce sont les
+seuls chemins de retour arrière.
+
+**a) L'index THP2 (version 0), collecteur arrêté.**
+
+1. [toi] Coolify → ressource **rust** → service `thp2-live` → *Stop* (l'API
+   continue de répondre sur l'historique ; **le direct est coupé**).
+2. [agent] Vérifier la place : il faut ≈ 17 Go libres (`df -h /`).
+3. [agent] Copie (en root pour installer sqlite, puis le fichier est rendu à
+   l'utilisateur 10001 ; la commande s'arrête à la première erreur) :
+   ```sh
+   sh_root 'apk add -q sqlite >/dev/null && sqlite3 /data/thp2/index.sqlite ".backup /data/index-v0.sqlite" && chown 10001:10001 /data/index-v0.sqlite && ls -l /data/index-v0.sqlite'
+   ```
+4. [toi] **Redémarrer `thp2-live` dans Coolify (*Start*), que la copie ait
+   réussi ou non.** Ne jamais le laisser arrêté pendant qu'on cherche la
+   cause d'un échec.
+
+- **Durée** : 5 à 15 min (≈ 16,5 Go à copier) : **direct coupé 5 à 15 min**.
+  Le trou de collecte est réparé tout seul depuis les archives de l'heure.
+- **Vérifier** : le fichier `/data/index-v0.sqlite` existe, fait ≈ 16 Go et
+  appartient à `10001`.
+- **Si ça échoue ou est interrompu** : redémarrer `thp2-live` d'abord (étape
+  4), puis supprimer le fichier incomplet
+  (`sh_root 'rm -f /data/index-v0.sqlite'`), corriger (place, droit Docker) et
+  recommencer depuis l'étape 1. Ne pas fusionner sans cette copie.
+
+**b) La base funrun (SQLite).** La nouvelle version passe la base de la
+version 2 à la version 5 ; l'ancienne image refuse ensuite de l'ouvrir
+(« schema is newer »). Sans cette copie, pas de retour arrière de funrun.
+
+```sh
+shf 'apk add -q sqlite >/dev/null && sqlite3 /data/funrun/funrun.sqlite ".backup /data/funrun/funrun-v2-backup.sqlite" && ls -l /data/funrun/'
+```
+
+- **Durée** : moins d'une minute. Pas besoin d'arrêter funrun (`.backup` fait
+  une copie cohérente, même en mode WAL).
+- **Si ça échoue** : recommencer ; ne pas fusionner sans cette copie.
+
+**c) Tester le retour arrière sur des copies** — [agent, avec ton accord].
+Rien n'est touché dans le magasin en service : on vérifie que les deux
+sauvegardes s'ouvrent, ont la bonne version, et que la remise en place
+(copie vers un fichier temporaire puis `mv`, `.restore`) marche.
+
+```sh
+# Index : intégrité et version 0 de la sauvegarde (≈ 5 à 10 min de lecture).
+sh_root 'apk add -q sqlite >/dev/null && sqlite3 -readonly /data/index-v0.sqlite "PRAGMA quick_check; PRAGMA user_version"'
+# Funrun : restauration dans une base de test, version 2 attendue, puis nettoyage.
+shf 'apk add -q sqlite >/dev/null && cd /data/funrun && rm -f restore-test.sqlite* && sqlite3 restore-test.sqlite ".restore funrun-v2-backup.sqlite" && sqlite3 restore-test.sqlite "PRAGMA integrity_check; PRAGMA user_version" && rm -f restore-test.sqlite*'
+```
+
+- **Résultat attendu** : `ok` puis `0` pour l'index ; `ok` puis `2` pour
+  funrun.
+- **Si ça échoue** : refaire la sauvegarde correspondante (a ou b) ; ne pas
+  fusionner.
+- **Durée** : 5 à 10 min (le direct tourne pendant ce temps).
 
 ---
 
@@ -303,9 +430,15 @@ Cliquer *Merge* sur la PR. La CI fait, dans cet ordre :
    bacs à sable de funrun) doivent **redémarrer ensemble**, c'est-à-dire
    redéployer le conteneur funrun en entier (jamais un seul des processus) ;
    un lecteur v1 face à des segments v2, ou l'inverse, ne lit plus le direct.
-   Au démarrage le publieur efface les segments de l'ancien format. Au démarrage, la base funrun passe en version 5 (moins
-   d'une seconde). Tant que l'index THP2 n'est pas mis à niveau, ses lectures
-   d'historique répondent `history_unavailable` (quelques minutes).
+   Le déploiement de la CI (et tout *Redeploy* de la ressource funrun dans
+   Coolify) redémarre bien le conteneur entier ; **ne jamais** relancer à la
+   main un seul processus (`docker exec … kill`, redémarrage d'un enfant).
+   Au démarrage le publieur efface les segments de l'ancien format. Au
+   démarrage, la base funrun passe en version 5 (moins d'une seconde). Tant
+   que l'index THP2 n'est pas mis à niveau par rust (étape 2 ci-dessous), les
+   lectures d'historique des fonctions répondent `history_unavailable` :
+   **de la fin du déploiement funrun à la fin de la mise à niveau rust**, en
+   général 5 à 15 min.
 2. **rust** (`thp2-live`, `token-api`, `thp2-order`). Au démarrage,
    `thp2-live` met l'index à niveau en **une seule transaction de 20 à 40 s** :
    pendant ce temps l'API répond **503 `storage_busy`** et les clients
@@ -320,13 +453,37 @@ Cliquer *Merge* sur la PR. La CI fait, dans cet ordre :
 - **Si funrun échoue**, la CI s'arrête et **ne déploie pas rust** : rien n'a
   changé côté stockage. Corriger, puis *Re-run failed jobs*.
 - **Si rust échoue** : regarder les journaux de `thp2-live`. Une mise à niveau
-  interrompue est annulée et refaite au démarrage suivant. Retour arrière
-  possible, voir P6.
-- **Si `COOLIFY_FUNRUN_UUID` n'est pas posé** : déployer funrun à la main
-  **avant** que l'image Rust parte :
-  `scripts/coolify-deploy.sh service <uuid funrun> <sha> FUNRUN_SHA`.
+  interrompue est annulée et refaite au démarrage suivant. **Tant que rust
+  n'est pas réparé, les fonctions restent sans historique**
+  (`history_unavailable` ; le direct et le reste des fonctions marchent) :
+  réparer rust (correctif puis *Re-run failed jobs*), ou faire le retour
+  arrière complet (P6), qui remet aussi l'ancien funrun. Ne pas laisser
+  durer : prévenir les clients si ça dépasse 30 min.
+- **Si `COOLIFY_FUNRUN_UUID` n'est pas posé** : la CI ne déploie rien (job
+  `deploy` en échec avant toute étape). Le poser, puis *Re-run failed jobs*.
+  Pas de déploiement de funrun à la main pendant que la CI tourne : voir A9.
+
+### Observation (≈ 24 h) — [toi]
+
+**Ne pas lancer P2 tout de suite.** Le début de P2 est le **point de
+non-retour** (P6). Avant, laisser tourner la nouvelle version **environ
+24 h** :
+
+- les vérifications Ap1 sont faites et bonnes ;
+- `thp2-live` scelle chaque heure (`"sealed"` dans ses journaux) ;
+- funrun ne montre pas d'`execution_failed` ou de `sandbox_crashed`
+  anormaux ; la page `/admin/functions` est verte ;
+- pas de plainte de client.
+
+Pendant ces 24 h, les lectures wallet des anciennes heures sont lentes (P5) :
+c'est attendu. Si quelque chose ne va pas, c'est le moment du retour arrière
+(P6), tant que P2 n'a pas commencé.
 
 ### P2. Mettre toutes les heures au nouveau format (`upgrade-hours`) — [agent, avec ton accord] (droit Docker requis)
+
+**Point de non-retour : dès que cette commande démarre**, le retour arrière
+simple n'est plus possible (P6). Ne la lancer qu'après l'observation de 24 h,
+avec ton accord explicite.
 
 Collecteur et API restent en marche.
 
@@ -360,8 +517,10 @@ run upgrade-hours /data/thp2 --workers 2
 - **Si la commande refuse** : elle dit pourquoi (collecteur pas arrêté, heure
   pas passée par P2, `index.sqlite-journal` présent : démarrer puis arrêter
   `thp2-live` une fois, place insuffisante). Rien n'est modifié.
-- **Si interrompu** : l'ancien index reste intact ; relancer.
-- C'est **le point de non-retour** (voir P6).
+- **Si interrompu** : l'index reste intact ; relancer.
+- **Direct coupé 1 à 2 min** (le temps que `thp2-live` est arrêté).
+- Après P3, même l'ancienne structure de l'index n'existe plus (le point de
+  non-retour, lui, est déjà passé au début de P2).
 
 ### P4. Rattrapages de fond — [agent, avec ton accord] (droit Docker requis)
 
@@ -396,8 +555,18 @@ qu'il tourne (même verrou : la commande s'arrête en erreur).
 
 ### P5. Ce que voient les clients pendant ce temps
 
-- **Pendant 20 à 40 s au démarrage de rust** : 503 `storage_busy` (ils
-  réessaient).
+**Coupures, dans l'ordre, à annoncer aux clients** (message type plus bas) :
+
+| Quand | Quoi | Durée |
+| --- | --- | --- |
+| A10 a (sauvegarde de l'index, période creuse) | **direct coupé** (flux temps réel, heures récentes) ; l'historique déjà scellé répond | 5 à 15 min |
+| P1, de la fin du déploiement funrun à la fin de la mise à niveau rust | **historique des fonctions indisponible** (`history_unavailable`) ; le reste des fonctions marche | 5 à 15 min en général |
+| P1, démarrage de rust | **503 `storage_busy`** sur l'API (les clients réessaient) | 20 à 40 s |
+| P1, redéploiement de funrun | exécutions en cours relancées, connexions des fonctions coupées | < 1 min |
+| P3 (`thp2-live` arrêté) | **direct coupé** | 1 à 2 min |
+
+Autres effets, sans coupure :
+
 - **Curseurs de liste** : un curseur déjà donné expire une fois à la
   bascule, puis une fois quand P2 redécoupe son heure (`409
   cursor_expired`) : le client recommence sa pagination.
@@ -416,32 +585,100 @@ qu'il tourne (même verrou : la commande s'arrête en erreur).
   possibilités (stockage, webhooks, replays, export) sont disponibles tout de
   suite.
 
+**Message type aux clients** (à envoyer la veille, puis un mot à la fin) :
+
+> Bonjour,
+>
+> Nous mettons à jour l'API d'historique et les fonctions hébergées le
+> **<date>** entre **<heure>** et **<heure + 1 h>** (UTC), en période creuse.
+> Pendant cette fenêtre :
+>
+> - le flux en direct sera coupé une fois **5 à 15 min**, puis une seconde
+>   fois **1 à 2 min** le lendemain ou le surlendemain ;
+> - l'API peut répondre `503 storage_busy` pendant **20 à 40 s** : réessayez
+>   (vos clients le font déjà si vous suivez nos exemples) ;
+> - les fonctions hébergées n'auront pas accès à l'historique pendant
+>   **5 à 15 min** (`history_unavailable`) ; elles continuent de recevoir le
+>   direct ;
+> - un curseur de pagination déjà donné peut expirer (`409 cursor_expired`) :
+>   recommencez la pagination.
+>
+> Pendant les jours qui suivent, les lectures par wallet sur les anciennes
+> heures resteront justes mais plus lentes, et les noms des tokens anciens
+> arriveront peu à peu. Nouveautés : stockage pour les fonctions, webhooks,
+> replays sans limite par jour, export d'historique.
+>
+> Merci de votre patience.
+
 ### P6. Point de non-retour et retour arrière
 
-**Point de non-retour : P3 (`drop-wallet-tables`).** Après, l'ancienne image
-ne peut plus lire le magasin.
+**Point de non-retour : le DÉBUT de P2 (`upgrade-hours`)**, pas P3. Dès sa
+première heure, P2 redécoupe les heures et les fait pointer vers de nouveaux
+fichiers de blocs que l'index sauvegardé (v0) ne connaît pas. P3 ne fait que
+retirer les anciennes tables ensuite.
 
-En pratique, le retour arrière simple n'est possible **qu'avant le début de
-P2** : P2 redécoupe les heures et les fait pointer vers de nouveaux fichiers
-de blocs, que l'ancien index ne connaît pas (il faudrait réimporter ces heures
-depuis leurs archives).
+#### Avant P2 : retour arrière complet — [toi] + [agent, avec ton accord]
 
-**Retour arrière (avant P2)** — [toi] :
+Dans l'**ordre inverse du déploiement** (déploiement : funrun → rust →
+gateway → dashboard). Gateway et dashboard sont compatibles avec l'ancienne
+et la nouvelle version : ne les remettre (*Redeploy* de l'ancien tag noté en
+A3) que s'ils posent eux-mêmes problème, et alors en premier.
 
-1. Coolify : arrêter `thp2-live` et `thp2-order`.
-2. Remettre l'index :
-   `sh_ 'cp /data/index-v0.sqlite /data/thp2/index.sqlite'`.
-3. funrun : arrêter funrun, remettre sa base
-   (`docker run --rm -v "$F":/data/funrun alpine cp /data/funrun/funrun-v2-backup.sqlite /data/funrun/funrun.sqlite`),
-   puis remettre dans Coolify l'ancien `FUNRUN_SHA` et redéployer.
-4. Remettre l'ancien `RUST_SHA` (et l'ancien compose rust, sans
-   `thp2-order`), redéployer ; puis l'ancienne gateway et l'ancien dashboard
-   si besoin (*Redeploy* d'une version précédente dans Coolify).
+1. [toi] GitHub : `DEPLOY_ENABLED=false` (aucun déploiement automatique
+   pendant le retour arrière).
+2. [toi] Coolify : **arrêter toute la ressource rust** (les trois services
+   `thp2-live`, `token-api`, `thp2-order` : *Stop* de la ressource) **et la
+   ressource funrun**. L'API est coupée à partir d'ici.
+3. [agent] Remettre l'index : copie vers un fichier temporaire **dans le
+   même dossier**, puis `mv` (un remplacement d'un seul coup : jamais un index
+   à moitié copié), et supprimer le journal qui appartient au nouvel index :
+   ```sh
+   sh_ 'cp /data/index-v0.sqlite /data/thp2/index.sqlite.restore && mv /data/thp2/index.sqlite.restore /data/thp2/index.sqlite && rm -f /data/thp2/index.sqlite-journal /data/thp2/index.sqlite-wal /data/thp2/index.sqlite-shm && ls -l /data/thp2/'
+   sh_root 'apk add -q sqlite >/dev/null && sqlite3 -readonly /data/thp2/index.sqlite "PRAGMA user_version"'   # attendu : 0
+   ```
+4. [toi] Remettre l'**ancienne image rust** : coller l'ancien compose rust
+   (noté en A3, sans `thp2-order`), mettre l'ancien `RUST_SHA`, *Deploy*.
+   Attendre `token-api` sain et `thp2-live` qui tourne.
+5. [agent] Remettre la base funrun (funrun **toujours arrêté** ; elle est en
+   mode WAL : `.restore` remplace tout proprement, alors qu'un simple `cp`
+   laisserait les fichiers `-wal`/`-shm` de la nouvelle base) :
+   ```sh
+   shf 'apk add -q sqlite >/dev/null && cd /data/funrun && sqlite3 funrun.sqlite ".restore funrun-v2-backup.sqlite" && sqlite3 funrun.sqlite "PRAGMA integrity_check; PRAGMA user_version"'
+   ```
+   Attendu : `ok` puis **`2`**. Toute autre version : ne pas démarrer funrun,
+   recommencer (en dernier recours : supprimer `funrun.sqlite-wal` et
+   `funrun.sqlite-shm`, puis `cp funrun-v2-backup.sqlite funrun.sqlite`).
+6. [toi] **Seulement ensuite**, l'ancien funrun : coller l'ancien compose
+   funrun, mettre l'ancien `FUNRUN_SHA`, *Deploy*. L'ancien publieur efface
+   les segments v2 de l'index du direct au démarrage.
+7. [toi] Ap1 (vérifications) sur l'ancienne version ; prévenir les clients.
+   Laisser `DEPLOY_ENABLED=false` jusqu'au correctif.
 
-Les heures scellées par la nouvelle version ne sont pas dans la sauvegarde :
-l'ancien collecteur les réimporte depuis les archives. Ce qui a été écrit dans
-le stockage des comptes ou les webhooks depuis le merge est perdu avec
-l'ancienne base funrun.
+- **Durée** : ≈ 30 min (dont ≈ 5 à 15 min de copie de l'index). API coupée
+  pendant ce temps.
+- **Ce qui est perdu** : les heures scellées par la nouvelle version ne sont
+  pas dans la sauvegarde : l'ancien collecteur les réimporte depuis les
+  archives. Ce qui a été écrit dans le stockage des comptes, les webhooks et
+  les programmes depuis le merge est perdu avec l'ancienne base funrun.
+
+#### Pendant ou après P2 : pas de retour arrière simple
+
+Il n'y en a **pas** de praticable. Ce qu'on fait alors :
+
+1. **Réparer en avant** (le choix normal) : garder la nouvelle version,
+   arrêter P2 si c'est lui qui pose problème (Ctrl-C : une heure à moitié
+   faite est refaite au prochain lancement), demander un correctif, le
+   déployer par la CI, relancer P2. Le collecteur et l'API restent sur la
+   nouvelle version, qui sait lire les heures déjà passées et celles pas
+   encore passées.
+2. **Seulement si la nouvelle version est inutilisable** (dernier recours,
+   jamais testé) : retour arrière complet ci-dessus, **plus** retrait avec
+   l'ancienne image de toutes les heures déjà redécoupées par P2 (dans le
+   doute, toutes :
+   `docker run --rm -v "$V":/data --user 10001 <ancienne image> history2 remove-hours /data/thp2 <heure> …`),
+   que l'ancien collecteur réimporte depuis les archives PumpAPI : **1 à
+   2 jours** sans ces heures et **≈ 430 Go** téléchargés. À décider
+   ensemble, pas en urgence.
 
 ---
 
@@ -512,9 +749,10 @@ Avec une clé d'API d'un compte de test qui a les fonctions activées
    `2026-10-07-*`, collecteur arrêté :
    `sh_ 'rm -rf /data/thp2/tmp/2026-10-07-*'`.
 2. **Anciennes tables wallet** : retirées par P3. La sauvegarde de l'index ne
-   sert plus après P3 : `sh_ 'rm /data/index-v0.sqlite'` (≈ 16,5 Go rendus).
+   sert plus après P3 (seulement au retour arrière de dernier recours, P6) :
+   `sh_ 'rm /data/index-v0.sqlite'` (≈ 16,5 Go rendus).
 3. **Sauvegarde de la base funrun** : la garder une semaine, puis
-   `rm /data/funrun/funrun-v2-backup.sqlite` dans le volume funrun.
+   `shf 'rm /data/funrun/funrun-v2-backup.sqlite'`.
 4. **Ancienne ressource « functions » `msql5jwwbf9hxv9muzem1jvw`** [toi] :
    au moins **une semaine** après une mise en production sans souci, la
    supprimer dans Coolify **avec son volume**. Avant, vérifier que plus aucun
@@ -524,8 +762,17 @@ Avec une clé d'API d'un compte de test qui a les fonctions activées
 
 À ne faire qu'**après** la fin de P2 et P3.
 
-1. Vérifier la place : ≈ 110 Go pour THP2 à 60 jours, plus le stockage des
-   comptes.
+1. **Condition bloquante : THP2 à 60 jours + stockage des comptes ≤ 200 Go**
+   (budget, A4). THP2 à 60 jours fait ≈ 110 Go ; il reste donc ≈ 85 Go au plus
+   pour le stockage des comptes et les sauvegardes. Avant de changer la
+   rétention :
+   - `sh_ 'du -sh /data/thp2'` et `shf 'du -sh /data/funrun/storage'` :
+     noter les deux tailles réelles ;
+   - mettre `FUNRUN_STORAGE_DISK_CAP_GB` à **85** au plus dans Coolify
+     (ressource funrun, *Redeploy*) — moins si des sauvegardes restent sur le
+     même disque ;
+   - vérifier 110 + plafond + sauvegardes ≤ 200. Sinon, ne pas passer à 60
+     jours.
 2. Par paliers pour limiter l'attente :
    `sh_ 'echo 45 > /data/thp2/live/retention_days'`, attendre la fin du
    rattrapage, puis `echo 60`. 60 est le maximum (une valeur plus grande est
