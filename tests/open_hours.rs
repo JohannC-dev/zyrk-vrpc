@@ -129,6 +129,46 @@ fn open_hour_is_merged_after_sealed_hours_in_provider_order() -> Result<()> {
     Ok(())
 }
 
+/// The open hour has no `order.t2`: chain order is provider order there, its
+/// indices unknown, and chain cursors cross from sealed to open hours.
+#[test]
+fn chain_order_leaves_the_open_hour_unknown_in_provider_order() -> Result<()> {
+    let (dir, open) = setup()?;
+    let mut s = Store::snapshot(dir.path())?;
+    type PageFn = fn(&mut Store, &OpenHours, &str, &query::Params) -> Result<Value>;
+    let scopes: [(PageFn, &str); 2] = [
+        (query::token_operations_live, MINT),
+        (query::wallet_operations_live, WALLET),
+    ];
+    for (page_fn, key) in scopes {
+        let mut p = window(START, OPEN * H + 30_000, "&order=chain&limit=1");
+        let mut seen = Vec::new();
+        loop {
+            let page = page_fn(&mut s, &open, key, &p)?;
+            for i in page["items"].as_array().unwrap() {
+                let o = &i["order"];
+                assert!(o["txIndex"].is_null() && o["blockTimeMs"].is_null());
+                assert_eq!(o["flags"], json!(["unknownNotCovered"]));
+            }
+            seen.extend(ords(&page));
+            match page["nextCursor"].as_str() {
+                Some(c) => p.insert("cursor".into(), c.into()),
+                None => break,
+            };
+        }
+        assert_eq!(
+            seen,
+            [
+                format!("{HOUR}:1:0"),
+                format!("{OPEN}:0:0"),
+                format!("{OPEN}:1:0"),
+                format!("{OPEN}:2:0")
+            ]
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn wallet_scopes_volume_and_totals_include_the_open_hour() -> Result<()> {
     let (dir, open) = setup()?;

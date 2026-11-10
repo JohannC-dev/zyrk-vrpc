@@ -13,7 +13,7 @@ import urllib.request
 # Compose services deployed by setting KEY to the image tag: image name and
 # containers, each mapped to whether it must report a healthy healthcheck.
 SERVICES = {
-    'RUST_SHA': ('rust', {'thp2-live': False, 'token-api': True}),
+    'RUST_SHA': ('rust', {'thp2-live': False, 'thp2-order': False, 'token-api': True}),
     'FUNRUN_SHA': ('funrun', {'funrun': True}),
 }
 

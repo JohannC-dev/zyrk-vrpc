@@ -28,8 +28,8 @@ incomplete the call returns `409 partial_coverage` unless `allow_partial=true`.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /v1/tokens/{mint}/operations?since_ms&until_ms&limit&cursor&allow_partial` | trades of one token |
-| `GET /v1/wallets/{wallet}/buys?since_ms&until_ms&limit&cursor&allow_partial` | buys made by one wallet |
+| `GET /v1/tokens/{mint}/operations?since_ms&until_ms&limit&cursor&allow_partial&order` | trades of one token |
+| `GET /v1/wallets/{wallet}/buys?since_ms&until_ms&limit&cursor&allow_partial&order` | buys made by one wallet |
 | `GET /v1/tokens/{mint}/totals?quote` | cumulative volume since creation (`cumulativeRaw`, `sinceCreation.complete`) |
 | `GET /v1/volume/search?since&until&min&max&quote&limit&cursor&allow_partial` | tokens ranked by volume |
 
@@ -49,9 +49,23 @@ Operation shape (abridged):
  "side":"buy|sell","token":{"raw":"…","amount":"…","decimals":6},
  "quote":{"mint":"So11111111111111111111111111111111111111112","raw":"…","amount":"…","decimals":9},
  "time":{"ms":0,"precision":"provider_timestamp_ms"},
+ "order":{"slot":0,"ord":"hour:line:op","txIndex":12,"eventIndex":0,"blockTimeMs":0,"flags":["known"]},
  "prices":{"priceSol":{"value":"…","kind":"provider_reported_unvalidated"}},
  "usdValue":{"amount":"…","validated":false}}
 ```
+
+- On-chain order: `order.txIndex` (transaction index in the block),
+  `order.eventIndex` (rank of the trade's event in its transaction),
+  `order.blockTimeMs` and `order.flags` (`known`, `bySignature`, `ambiguous`,
+  `amountDiffers`, `unknownNoMatch`, `unknownNotCovered`, `unknownNoKey`,
+  `notFinalized` = phantom trade, drop it) come from the chain, available
+  ~5 min after an hour is sealed; before that (and for the open hour) they
+  are `null` with `flags: ["unknownNotCovered"]`.
+- Default order is the provider's (wrong between pools inside a slot).
+  `order=chain` sorts each hour by `(slot, txIndex, eventIndex)`, unknown last
+  in their slot; hours without on-chain order stay in provider order. Hours
+  stay ascending (neighbouring hours may overlap by a few slots). Cursors are
+  stable; a provider cursor is refused with `order=chain` (`invalid_cursor`).
 
 Provider prices are reported, not validated execution prices. `signature` may
 become `null` a few hours after the trade.

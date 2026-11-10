@@ -36,7 +36,7 @@ Aucune table `operations`, `canonical_trades`, `slot_proofs`, `minute_volume`
 ou `token_totals` n'est créée.
 
 `order.ord` est une chaîne `heure:ligneFournisseur:indexBreakdown`, triée par
-ses composantes numériques. `txIndex` et `eventIndex` sont retirés. L'identité
+ses composantes numériques. L'identité
 vient de cette position et du type de source, sans signature. Une réparation
 live → archive peut modifier ces positions et les identités. Les curseurs de
 listes sont liés au périmètre, à la fenêtre et à la révision de contenu de
@@ -44,6 +44,22 @@ l'heure (nom, lignes, blocs, reçu) : une réparation les expire, la
 recompression des fichiers non. `409 cursor_expired` impose de recommencer la
 pagination. Les
 curseurs du contrat 1 reçoivent `400 invalid_cursor`.
+
+**Ordre on-chain (ajout compatible au contrat 3).** `order` de chaque
+opération porte aussi `txIndex`, `eventIndex`, `blockTimeMs` et `flags`, lus
+dans `hours/<heure>/order.t2` quand ce fichier est courant
+(`order_revision` = lignes actuelles de l'heure) ; sinon `null` et
+`flags: ["unknownNotCovered"]` (heure ouverte, pas encore ordonnée, réparée).
+`tokens/{mint}/operations`, `wallets/{w}/buys` et `wallets/{w}/operations`
+acceptent `order=provider` (défaut) ou `order=chain` : tri par
+`(slot, txIndex, eventIndex)` à l'intérieur de chaque heure ordonnée, inconnus
+en dernier dans leur slot, puis `(ligne, op)` ; une heure sans `order.t2`
+courant reste en ordre fournisseur. La réponse porte `sort`. Le curseur
+`order=chain` contient en plus la position on-chain et l'état trié ou non de
+son heure : une heure ordonnée entre deux pages garde l'ordre fournisseur
+jusqu'à la fin de la pagination ; un `order.t2` de l'heure du curseur qui
+n'est plus courant donne `409 cursor_expired`. Règles détaillées :
+[API.md](API.md#ordre-on-chain). La gateway transmet `order`.
 
 `volume/search` décode les bougies journalières des tokens concernés. Pour une
 fenêtre de moins de 24 h, seuls les tokens ayant des lignes dans une heure de la
@@ -115,7 +131,8 @@ un cache borné à 128 Mio partage les trames récentes entre requêtes.
 
 * **Fusion.** Une heure présente dans l'instantané scellé est toujours lue
   scellée. Sinon, l'heure ouverte est lue depuis son journal. L'ordre reste
-  `(heure, ligne, op)` ; dans une heure ouverte, les lignes du journal sont
+  `(heure, ligne, op)`, y compris avec `order=chain` (pas d'`order.t2` pour une
+  heure ouverte) ; dans une heure ouverte, les lignes du journal sont
   déjà dans cet ordre, et la lecture s'arrête à la fin de la page. Un journal
   déplacé dans `live/sealed/` reste servi 60 s après le scellement, pour une
   requête dont l'instantané le précède ; le collecteur le supprime 2 h après

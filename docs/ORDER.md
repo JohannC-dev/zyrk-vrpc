@@ -157,7 +157,9 @@ eventIndex)`. 15 octets par trade envoyés en plus, seulement sur demande.
 Pump.fun/PumpSwap de la transaction, dans l'ordre d'exécution : il ordonne les
 trades d'une même transaction (routeur, achat puis vente).
 
-L'API HTTP (`src/serve`) n'expose pas encore ces champs.
+L'API HTTP (`src/serve`) donne les mêmes champs dans l'objet `order` de chaque
+opération (`txIndex`, `eventIndex`, `blockTimeMs`, `flags`), et trie dans
+l'ordre on-chain avec `order=chain` ([API.md](API.md#ordre-on-chain)).
 
 ## Direct
 
@@ -193,23 +195,18 @@ récupérées en parallèle, vérifiées bout à bout (hash du bloc précédent)
 90 jours : ~7,5 jours. Mémoire mesurée : ~400 Mo. Téléchargement : ~480 Mo par heure de
 données (~350 Go pour 30 jours).
 
-## Bascule en prod (non faite)
+## Bascule en prod
 
 Indépendante de la PR #37 : `order.t2` n'est lié ni à la découpe des blocs ni
 à `wallets.t2`.
 
 1. Déployer l'image de cette branche après la PR #37 (ou avec elle). Rien ne
    change tant qu'aucune fonction ne demande `withOrder`.
-2. Ajouter au compose `rust` un service à côté de `thp2-live`, même image et
-   même volume :
-
-   ```yaml
-   thp2-order:
-     image: ghcr.io/${GHCR_OWNER}/token-history-rust:${RUST_SHA}
-     command: ["history2", "order-hours", "/data/thp2", "--loop", "60"]
-     volumes: ["thp2-data:/data"]
-     restart: unless-stopped
-   ```
+2. Le compose `rust` (`deploy/rust.compose.yml`) contient le service
+   `thp2-order`, à côté de `thp2-live`, même image et même volume :
+   `nice -n 10 history2 order-hours /data/thp2 --loop 60`, `mem_limit: 1g`,
+   `cpus: 1.0`. **Réinstaller d'abord le script de vérification sur l'hôte**
+   ([DEPLOY.md](DEPLOY.md#ordre-on-chain-ordert2)).
 
    Il ordonne d'abord les heures récentes, puis rattrape les 30 jours
    (~2,5 jours de fond). Sortie réseau vers `portal.sqd.dev` requise.

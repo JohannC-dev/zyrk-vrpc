@@ -9,7 +9,7 @@ healthchecks, webhooks, proxy WebSocket) **doivent être vérifiées avant confi
 
 | VPS | Services | Exposition |
 | --- | --- | --- |
-| Contabo | compose **rust** (`thp2-live` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
+| Contabo | compose **rust** (`thp2-live` + `thp2-order` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
 | Hetzner | `dashboard` (Next) | HTTPS |
 | Convex cloud | fonctions `dashboard/convex` | `*.convex.cloud` / `*.convex.site` |
 
@@ -112,7 +112,8 @@ publiées par la CI, uniquement pour les services modifiés.
      `/usr/local/bin/zyrk-deploy-status`, propriétaire root, mode 755. Autoriser
      la clé publique dédiée dans `~zyrk/.ssh/authorized_keys` avec le préfixe
      `restrict,command="/usr/local/bin/zyrk-deploy-status"`. Cette clé ne peut
-     exécuter que la lecture des versions et états des deux conteneurs Rust.
+     exécuter que la lecture des versions et états des trois conteneurs Rust
+     (`thp2-live`, `thp2-order`, `token-api`).
      Elle ne permet ni shell, ni tunnel, ni lecture des variables d'environnement.
    - Au niveau du dépôt, définir le secret `CONVEX_DEV_DEPLOY_KEY` : le job
      dashboard ne dépend pas de l'environnement `production`.
@@ -523,11 +524,55 @@ croissance vers ≈ 146 Go à 90 jours (WALLET_READ_COST.md § 9.6).
 
 ### Ordre on-chain (`order.t2`)
 
-Service `thp2-order` (`history2 order-hours /data/thp2 --loop 60`), même
-image et même volume que `thp2-live`, sortie réseau vers `portal.sqd.dev`.
-Il n'écrit que `hours/<heure>/order.t2`. Étapes, durées et coûts :
-[ORDER.md](ORDER.md#bascule-en-prod-non-faite). Pas encore dans
-`deploy/rust.compose.yml`.
+Service `thp2-order` du compose `rust` :
+`nice -n 10 history2 order-hours /data/thp2 --loop 60`, même image et même
+volume `thp2-data` (en écriture) que `thp2-live`, `restart: unless-stopped`,
+`stop_grace_period: 30s`, pas de healthcheck (comme `thp2-live`). Il n'écrit
+que `hours/<heure>/order.t2` (nom temporaire, synchronisé, renommé, puis
+revérifié contre la ligne `hours`), sous son propre verrou
+`live/order-hours.lock`. Détail : [ORDER.md](ORDER.md#bascule-en-prod).
+
+**Avant le premier déploiement qui contient ce service**, réinstaller
+`scripts/coolify-service-status.sh` sur Contabo sous
+`/usr/local/bin/zyrk-deploy-status` (root, mode 755) : sa liste de conteneurs
+« rust » inclut maintenant `thp2-order`. Avec l'ancien script, la vérification
+CI ne voit jamais `thp2-order` (`scripts/coolify-deploy.py` l'attend dans
+`SERVICES`) et le déploiement rust échoue par délai dépassé, sans rien casser.
+La nouvelle version du script est compatible avec l'ancien compose (un
+conteneur absent n'est pas listé).
+
+- **Réseau** : sortie HTTPS vers `portal.sqd.dev` (portail SQD public, sans
+  clé). ~480 Mo téléchargés par heure de données, ~350 Go pour un rattrapage
+  de 30 jours.
+- **Mémoire** : ~400 Mo mesurés ; plafond `mem_limit: 1g`.
+- **CPU** : `cpus: 1.0` et `nice -n 10` : le rattrapage ne prend jamais plus
+  d'un cœur et cède la priorité à `thp2-live` et `token-api`. Le travail est
+  surtout réseau (portail limité à 20 requêtes/10 s) ; un plafond plus haut
+  n'accélérerait guère.
+- **Premier rattrapage** : les heures récentes d'abord (une heure scellée est
+  ordonnée ~5 min après son scellement), puis les anciennes : ~2,5 jours pour
+  30 jours de données à 3 connexions, ~7,5 jours pour 90 jours. Pendant ce
+  temps, l'API sert `flags: ["unknownNotCovered"]` pour les heures pas encore
+  ordonnées ([API.md](API.md#ordre-on-chain)).
+- **Journaux** : une ligne JSON par heure ordonnée (`known`, `no_match`,
+  `chain_trades_unmatched`, octets) ; une heure en erreur est journalisée et
+  reprise à la passe suivante (60 s).
+
+Cohabitation, vérifiée dans le code :
+
+- `thp2-live` (scellement, réparation) supprime `order.t2` de l'heure qu'il
+  réécrit ; un `order.t2` calculé pendant ce temps porte l'ancienne
+  `order_revision` : les lecteurs l'ignorent et `order-hours` le refait à sa
+  passe suivante. Un fichier écrit après une suppression d'heure est retiré par
+  `order-hours` lui-même (revérification après le renommage).
+- La rétention de `thp2-live` supprime le répertoire de l'heure, `order.t2`
+  compris (testé). `order.t2.tmp` abandonné (arrêt pendant l'écriture) est
+  balayé avec les autres temporaires de plus d'une heure.
+- `upgrade-hours` (redécoupage, recompression) ne change ni les lignes ni
+  leur numéro : `order.t2` reste valable ; aucun fichier commun, aucun verrou
+  partagé nécessaire.
+- Un redéploiement du compose redémarre `thp2-order` : il reprend où il en
+  était (les heures sans `order.t2` courant).
 
 ### Sauvegarde et restauration
 

@@ -6,7 +6,7 @@
 # Fixed names and fields: no arbitrary command or access to container environment.
 set -euo pipefail
 case ${SSH_ORIGINAL_COMMAND:-rust} in
-  rust) pattern='^/(thp2-live|token-api)-6u5xevgcihosduqswjogl2jl$' ;;
+  rust) pattern='^/(thp2-live|thp2-order|token-api)-6u5xevgcihosduqswjogl2jl$' ;;
   funrun)
     [[ ${1:-} =~ ^[a-z0-9]+$ ]] || { echo 'funrun resource uuid not configured' >&2; exit 2; }
     pattern="^/funrun-$1\$" ;;
