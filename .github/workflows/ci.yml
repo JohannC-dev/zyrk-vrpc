@@ -14,14 +14,27 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: read
+# Nothing by default: each job asks for what it needs (contents: read at most,
+# packages: write for the images job only).
+permissions: {}
 
-# Runner auto-hébergé persistant : les caches restent sur la machine (~/.cache/zyrk-ci,
-# ~/.npm, ~/.bun, builder BuildKit) au lieu d'être téléchargés puis renvoyés vers le
-# cache GitHub à chaque job. Ils sont bornés (voir « persistent cargo target » et
-# « persistent BuildKit builder ») car le disque du runner est partagé.
+# Runner auto-hébergé persistant : les caches restent sur la machine (~/.cache/zyrk-ci)
+# au lieu d'être téléchargés puis renvoyés vers le cache GitHub à chaque job. Ils sont
+# bornés (voir « persistent cargo target » et « release BuildKit builder ») car le
+# disque du runner est partagé.
+#
+# Sécurité (docs/DEPLOY.md, « Sécurité de la CI ») : ce runner construit aussi les
+# images de production et lance le déploiement.
+# - Le code d'une PR venant d'un fork ne tourne jamais (garde du job `changes`, dont
+#   tous les autres dépendent).
+# - Les caches sont séparés par contexte (CI_CONTEXT) : une PR ne remplit jamais un
+#   cache que `main` relit (cargo target, mix, npm, bun).
+# - `images` et `deploy` ne tournent que sur un push vers main, avec leur propre
+#   builder BuildKit (que les PR n'utilisent jamais), et sur le runner désigné par
+#   vars.RELEASE_RUNNER_LABELS (les jobs de test : vars.CI_RUNNER_LABELS). Sans ces
+#   variables, tout reste sur le runner unique actuel.
 env:
+  CI_CONTEXT: ${{ (github.event_name != 'pull_request' && github.ref == 'refs/heads/main') && 'main' || 'pr' }}
   CARGO_TERM_COLOR: always
   # Le dossier target est conservé : l'incrémental n'y recompile que ce qui a changé.
   CARGO_INCREMENTAL: '1'
@@ -34,7 +47,9 @@ env:
 
 jobs:
   changes:
-    runs-on: [self-hosted, linux, x64]
+    # Never the code of a fork on this runner: every other job needs this one.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_LABELS || '["self-hosted","linux","x64"]') }}
     permissions:
       contents: read
       pull-requests: read
@@ -95,18 +110,21 @@ jobs:
   rust:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_LABELS || '["self-hosted","linux","x64"]') }}
+    permissions: { contents: read }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
       - uses: dtolnay/rust-toolchain@f00cc37de62c899691b45db1cc585604520c95a7 # branch 1.91.0
         with: { components: clippy }
       - &cargo-target
         name: Use the persistent cargo target
         # Partagé par les jobs rust et funrun (mêmes dépendances ; le verrou de cargo
-        # sérialise deux builds simultanés). Vidé au-delà de 10 Go ou si le disque
-        # passe sous 6 Go libres : le run suivant repart à froid (~2 min de plus).
+        # sérialise deux builds simultanés), un par contexte (main / pr). Vidé au-delà
+        # de 10 Go ou si le disque passe sous 6 Go libres : le run suivant repart à
+        # froid (~2 min de plus).
         run: |
-          dir="$HOME/.cache/zyrk-ci/cargo-target"
+          dir="$HOME/.cache/zyrk-ci/$CI_CONTEXT/cargo-target"
           mkdir -p "$dir"
           used=$(du -sm "$dir" | cut -f1)
           free=$(df --output=avail -m "$HOME" | tail -1)
@@ -123,16 +141,18 @@ jobs:
   gateway:
     needs: changes
     if: needs.changes.outputs.gateway == 'true'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_LABELS || '["self-hosted","linux","x64"]') }}
+    permissions: { contents: read }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # Hex, deps and _build persist on the runner (~/.cache/zyrk-ci/gateway): only
+        with: { persist-credentials: false }
+      # Hex, deps and _build persist on the runner (~/.cache/zyrk-ci/<context>/gateway): only
       # mix.lock changes fetch or compile dependencies again. `compile --force` always
       # recompiles the gateway itself, so --warnings-as-errors sees every warning even
       # for files a previous run already compiled.
       - name: Compile and test Phoenix
         run: |
-          cache="$HOME/.cache/zyrk-ci/gateway"
+          cache="$HOME/.cache/zyrk-ci/$CI_CONTEXT/gateway"
           mkdir -p "$cache"
           docker run --rm --user "$(id -u):$(id -g)" \
             -e MIX_ENV=test -e MIX_HOME=/cache/mix -e HEX_HOME=/cache/hex \
@@ -152,10 +172,18 @@ jobs:
   dashboard:
     needs: changes
     if: needs.changes.outputs.dashboard == 'true'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_LABELS || '["self-hosted","linux","x64"]') }}
+    permissions: { contents: read }
     defaults: { run: { working-directory: dashboard } }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - &js-caches
+        name: Use the npm and bun caches of this context
+        # One per context (main / pr), never ~/.npm or ~/.bun shared with PRs.
+        run: |
+          echo "npm_config_cache=$HOME/.cache/zyrk-ci/$CI_CONTEXT/npm" >> "$GITHUB_ENV"
+          echo "BUN_INSTALL_CACHE_DIR=$HOME/.cache/zyrk-ci/$CI_CONTEXT/bun" >> "$GITHUB_ENV"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.4 }
       - run: bun install --frozen-lockfile
@@ -177,7 +205,8 @@ jobs:
   funrun:
     needs: changes
     if: needs.changes.outputs.funrun == 'true'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_LABELS || '["self-hosted","linux","x64"]') }}
+    permissions: { contents: read }
     env:
       RUSTY_V8_VERSION: 152.2.0
       RUSTY_V8_FILE: librusty_v8_release_x86_64-unknown-linux-gnu.a.gz
@@ -185,6 +214,7 @@ jobs:
       CRATES: -p funrun-proto -p history-columns -p funrun-sandbox -p funrun
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
       - uses: dtolnay/rust-toolchain@f00cc37de62c899691b45db1cc585604520c95a7 # branch 1.91.0
         with: { components: 'clippy, rustfmt' }
       - *cargo-target
@@ -206,8 +236,9 @@ jobs:
       - run: cargo clippy --locked --no-deps $CRATES --all-targets -- -D warnings
       # End to end (crates/funrun/tests/e2e.rs): the real sandbox binary, the
       # synthetic THP2 store builder and bundles built with the SDK 0.2 build.
-      # No `cache: npm`: ~/.npm already persists on this runner, and restoring the
-      # 870 MB archive from the GitHub cache took ~50 s per job.
+      # No `cache: npm`: the npm cache already persists on this runner, and restoring
+      # the 870 MB archive from the GitHub cache took ~50 s per job.
+      - *js-caches
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
@@ -224,11 +255,14 @@ jobs:
   sdk:
     needs: changes
     if: needs.changes.outputs.sdk == 'true'
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ${{ fromJSON(vars.CI_RUNNER_LABELS || '["self-hosted","linux","x64"]') }}
+    permissions: { contents: read }
     defaults: { run: { working-directory: funrun/sdk } }
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      # No `cache: npm`: ~/.npm persists on this runner (see the funrun job).
+        with: { persist-credentials: false }
+      # No `cache: npm`: the npm cache persists on this runner (see the funrun job).
+      - *js-caches
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
@@ -239,12 +273,12 @@ jobs:
         working-directory: funrun/bench
         run: npm ci --ignore-scripts --omit=optional && npm run format:check
 
-  # Images immuables taguées par SHA, uniquement sur main, uniquement services impactés,
-  # uniquement après succès des tests.
+  # Images immuables taguées par SHA, uniquement sur un push vers main, uniquement
+  # services impactés, uniquement après succès des tests.
   images:
     needs: [changes, rust, gateway, dashboard, funrun, sdk]
-    if: always() && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && needs.changes.result == 'success' && needs.changes.outputs.images != '[]' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
-    runs-on: [self-hosted, linux, x64]
+    if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.changes.result == 'success' && needs.changes.outputs.images != '[]' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ${{ fromJSON(vars.RELEASE_RUNNER_LABELS || '["self-hosted","linux","x64"]') }}
     permissions:
       contents: read
       packages: write
@@ -253,6 +287,7 @@ jobs:
         include: ${{ fromJSON(needs.changes.outputs.images) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
       - id: image
         env:
           OWNER: ${{ github.repository_owner }}
@@ -265,7 +300,10 @@ jobs:
       # only recompiles what changed, and nothing is exported to the GitHub cache
       # (that export alone took up to 140 s for the dashboard). GC keeps it at 8 GB at
       # most and keeps 6 GB free on the disk. Bump the -vN suffix to apply a new config.
-      - name: Ensure the persistent BuildKit builder
+      # Release builder: only this job (push to main) builds with it, so its layers and
+      # cache mounts only ever hold code from main; PR jobs never build images.
+      # vars.RELEASE_NO_CACHE=true rebuilds without any cached layer.
+      - name: Ensure the release BuildKit builder
         run: |
           builder=zyrk-ci-v1
           if ! docker buildx inspect "$builder" >/dev/null 2>&1; then
@@ -288,6 +326,7 @@ jobs:
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           builder: zyrk-ci-v1
+          no-cache: ${{ vars.RELEASE_NO_CACHE == 'true' }}
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
           platforms: ${{ matrix.platforms }}
@@ -298,14 +337,15 @@ jobs:
             NEXT_PUBLIC_API_BASE_URL=${{ vars.NEXT_PUBLIC_API_BASE_URL }}
 
   # Déploiement désactivé par défaut (vars.DEPLOY_ENABLED). Seuls les services dont
-  # l'image vient d'être construite sont redéployés, dans l'ordre Rust -> gateway ->
-  # dashboard -> funrun (le contrat interne reste compatible courant/précédent). Chaque
-  # étape attend la fin du déploiement Coolify et arrête la suite en cas d'échec.
+  # l'image vient d'être construite sont redéployés, dans l'ordre funrun -> Rust ->
+  # gateway -> dashboard. Chaque étape attend la fin du déploiement Coolify et arrête
+  # la suite en cas d'échec. Seul job qui reçoit les secrets de production.
   deploy:
     needs: [changes, images]
     # Unchanged services skip their tests; do not inherit the implicit success() gate.
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true' && needs.changes.result == 'success' && needs.images.result == 'success' }}
-    runs-on: [self-hosted, linux, x64]
+    runs-on: ${{ fromJSON(vars.RELEASE_RUNNER_LABELS || '["self-hosted","linux","x64"]') }}
+    permissions: { contents: read }
     environment: production
     concurrency: { group: production-deploy, cancel-in-progress: false }
     env:
@@ -314,8 +354,17 @@ jobs:
       SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      # A funrun change is never deployed by hand around the CI: rust follows funrun in
+      # this same job, too soon to do it manually. Without the funrun resource, deploy
+      # nothing (docs/RELEASE_GUIDE.md, A9).
+      - name: Refuse to deploy a funrun change without vars.COOLIFY_FUNRUN_UUID
+        if: needs.changes.outputs.funrun == 'true' && vars.COOLIFY_FUNRUN_UUID == ''
+        run: |
+          echo "::error::funrun changed but vars.COOLIFY_FUNRUN_UUID is empty: nothing deployed (set it, then re-run)"
+          exit 1
       - name: Configure read-only Compose deployment verification
-        if: needs.changes.outputs.rust == 'true' || (needs.changes.outputs.funrun == 'true' && vars.COOLIFY_FUNRUN_UUID != '')
+        if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.funrun == 'true'
         env:
           VERIFY_KEY: ${{ secrets.COOLIFY_SERVICE_VERIFY_KEY }}
           VERIFY_HOSTS: ${{ vars.COOLIFY_SERVICE_SSH_KNOWN_HOSTS }}
@@ -329,9 +378,8 @@ jobs:
       # writer produces (index version 1, wallets.t2 version 3). The rust step does not
       # run if this one fails (docs/DEPLOY.md, « Ordre des déploiements »).
       # Coolify « Docker Compose » resource (deploy/funrun.compose.yml) on the backend
-      # network; the gateway reaches it at http://funrun:8790. Manual until cutover:
-      # skipped while vars.COOLIFY_FUNRUN_UUID is unset.
-      - if: needs.changes.outputs.funrun == 'true' && vars.COOLIFY_FUNRUN_UUID != ''
+      # network; the gateway reaches it at http://funrun:8790.
+      - if: needs.changes.outputs.funrun == 'true'
         env:
           COOLIFY_SERVICE_SSH_TARGET: ${{ vars.COOLIFY_SERVICE_SSH_TARGET }}
           COOLIFY_SERVICE_SSH_KEY_FILE: ${{ runner.temp }}/coolify-verify-key
