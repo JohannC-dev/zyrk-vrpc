@@ -14,6 +14,9 @@ defmodule GatewayWeb.HistoryController do
   def token_totals(conn, %{"mint" => m} = p),
     do: proxy(conn, m, "/internal/v1/tokens/#{m}/totals", p, ~w(quote allow_partial))
 
+  def token_info(conn, %{"mint" => m} = p),
+    do: proxy(conn, m, "/internal/v1/tokens/#{m}/info", p, [])
+
   def wallet_buys(conn, %{"wallet" => w} = p),
     do: proxy(conn, w, "/internal/v1/wallets/#{w}/buys", p, @window)
 

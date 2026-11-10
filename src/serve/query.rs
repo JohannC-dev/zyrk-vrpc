@@ -16,7 +16,7 @@ use rusqlite::params;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -298,6 +298,17 @@ pub const EVENT_OP: u16 = funrun_proto::columns::EVENT_OP;
 /// operation (none for a creation), the pool after the row (`market`).
 /// `None` for a trade, or a row history columns would not read either.
 pub fn pool_event(row: &Value, hour: i64, line: u64, source: &str) -> Option<Value> {
+    pool_event_in_order(row, hour, line, source, &OpOrder::NOT_COVERED)
+}
+/// [`pool_event`] with the chain order of the row's first operation (its
+/// transaction; `eventIndex` is that operation's event).
+pub fn pool_event_in_order(
+    row: &Value,
+    hour: i64,
+    line: u64,
+    source: &str,
+    o: &OpOrder,
+) -> Option<Value> {
     let action = row.get("action")?.as_str()?;
     let code = funrun_proto::columns::market_flags::event_kind(action)?;
     let protocol = match row.get("pool")?.as_str()? {
@@ -333,7 +344,8 @@ pub fn pool_event(row: &Value, hour: i64, line: u64, source: &str) -> Option<Val
         "token":{"raw":token_raw.to_string(),"amount":dec_text(token_raw as i128,dec_t as u32),"decimals":dec_t},
         "quote":{"mint":quote,"raw":quote_raw.to_string(),"amount":dec_text(quote_raw as i128,dec_q as u32),"decimals":dec_q},
         "time":{"ms":ts,"precision":"provider_timestamp_ms","receivedMs":row.get("_receivedMs").and_then(Value::as_i64)},
-        "order":{"slot":slot,"ord":ord,"basis":"provider_hour_line_operation"},
+        "order":{"slot":slot,"ord":ord,"basis":"provider_hour_line_operation",
+            "txIndex":o.tx,"eventIndex":o.event,"blockTimeMs":o.block_time_ms,"flags":flag_names(o.flags)},
         "provenance":{"source":"pumpapi","collection":source,"providerLine":line},
         "publishSeq":null,
         "market":ops::row_market(row, protocol, dec_t, dec_q)}),
@@ -415,7 +427,7 @@ fn sealed_from_live(s: &Store, hour: i64) -> Result<bool> {
 pub(super) type ChainPos = (u64, u32, u16);
 pub(super) const PROVIDER: ChainPos = (0, 0, 0);
 /// Position of an operation in a page: hour, chain position, provider line, op.
-type PageKey = (i64, ChainPos, u64, u64);
+pub(super) type PageKey = (i64, ChainPos, u64, u64);
 
 /// The current `order.t2` of a sealed hour (bound to its rows by
 /// `order_revision`), chunks decoded on demand and kept for the page.
@@ -495,6 +507,12 @@ struct Scan<'a> {
     /// Wallet scope: rejected operations of this wallet after the cursor.
     wallet_skipped: Vec<SkipKey>,
     trades: Vec<(String, wallet_trades::Trade)>,
+    /// Replays ([`replay_hour`]): pool events too, after the trades of their
+    /// line as in the live publication, and `replayCreate` on the trades of a
+    /// `create` row (funrun starts its since-creation total there).
+    replay: bool,
+    /// Replays: the tokens kept (`None`: every token), instead of `key`.
+    mints: Option<&'a HashSet<String>>,
 }
 /// `(hour, chain position, line, op)` of a rejected operation; `line` is
 /// negative for a row without provider line, as in `wallet_trades`.
@@ -515,6 +533,14 @@ fn wallet_skip(
     (in_window && after_cursor).then_some(k)
 }
 impl Scan<'_> {
+    /// Token scope: the row is of `key`, or (replays) of a kept token.
+    fn keeps(&self, row: &Value) -> bool {
+        if !self.replay {
+            return row["mint"] == self.key;
+        }
+        self.mints
+            .is_none_or(|m| row["mint"].as_str().is_some_and(|r| m.contains(r)))
+    }
     /// Operations of one row selected by the scope, keyed by provider order.
     /// `(blk, pos)` locate the row, as in `wallet_trades`.
     fn row(
@@ -569,7 +595,7 @@ impl Scan<'_> {
             self.skipped += u64::from(token);
             return Ok(());
         };
-        if ts < self.since || ts >= self.until || (!self.wallet && row["mint"] != self.key) {
+        if ts < self.since || ts >= self.until || (!self.wallet && !self.keeps(row)) {
             return Ok(());
         }
         let Some(line) = provider_line(row) else {
@@ -594,7 +620,21 @@ impl Scan<'_> {
                 continue;
             }
             let source = if live { "live" } else { "catchup" };
-            out.insert(k, operation_in_order(&op, hour, line, source, &o));
+            let mut item = operation_in_order(&op, hour, line, source, &o);
+            if self.replay && row["action"] == "create" {
+                item["replayCreate"] = true.into();
+            }
+            out.insert(k, item);
+        }
+        if self.replay && token {
+            let o = op_order(0);
+            let k = (hour, chain_pos(&o), line, u64::from(EVENT_OP));
+            let source = if live { "live" } else { "catchup" };
+            if self.after.is_none_or(|a| k > a)
+                && let Some(item) = pool_event_in_order(row, hour, line, source, &o)
+            {
+                out.insert(k, item);
+            }
         }
         Ok(())
     }
@@ -694,6 +734,8 @@ fn page(
         skipped: 0,
         wallet_skipped: Vec::new(),
         trades: Vec::new(),
+        replay: false,
+        mints: None,
     };
     // Sealed hours win over a journal still lingering after its seal.
     let mut sources = sealed_sources(s, key, wallet, since, until)?;
@@ -862,6 +904,67 @@ fn page(
         "workCost":{"blocksRead":s.blocks_read,"journalFramesDecoded":frames_read,"walletFileHours":s.wallet_file_hours,"walletFramesRead":s.wallet_frames_read}}),
     )
 }
+/// Every operation and pool event of one sealed hour file for a replay, of
+/// the listed tokens (`None`: every token), timestamp in `[since, until)`,
+/// handed to `sink` with its page key, block by block (unsorted). Returns
+/// whether the hour has a current `order.t2` (keys in chain order; provider
+/// order otherwise) and the operations rejected by normalization.
+pub(super) fn replay_hour(
+    s: &mut Store,
+    hour: i64,
+    mints: Option<&HashSet<String>>,
+    (since, until): (i64, i64),
+    sink: &mut dyn FnMut(PageKey, Value) -> Result<()>,
+) -> Result<(bool, u64)> {
+    let blocks: BTreeSet<u32> = match mints {
+        Some(set) => {
+            let mut b = BTreeSet::new();
+            for m in set {
+                if let Some(Source::Blocks(found)) =
+                    sealed_sources(s, m, false, since, until)?.remove(&hour)
+                {
+                    b.extend(found);
+                }
+            }
+            b
+        }
+        None => {
+            let n: u32 =
+                s.db.query_row("SELECT blocks FROM hours WHERE hour=?1", [hour], |r| {
+                    r.get(0)
+                })?;
+            (0..n).collect()
+        }
+    };
+    let order = HourOrder::open(s, hour)?;
+    let ordered = order.is_some();
+    let mut scan = Scan {
+        key: "",
+        wallet: false,
+        buys: false,
+        since,
+        until,
+        after: None,
+        order,
+        chain_sort: ordered,
+        skipped: 0,
+        wallet_skipped: Vec::new(),
+        trades: Vec::new(),
+        replay: true,
+        mints,
+    };
+    let mut selected = BTreeMap::new();
+    for block in blocks {
+        for (pos, row) in s.block(hour, block)?.1.iter().enumerate() {
+            scan.row(row, hour, (block, pos as u32), &mut selected)?;
+        }
+        for (k, v) in std::mem::take(&mut selected) {
+            sink(k, v)?;
+        }
+    }
+    Ok((ordered, scan.skipped))
+}
+
 pub fn token_operations(s: &mut Store, mint: &str, p: &Params) -> Result<Value> {
     page(s, None, OperationScope::Mint(mint), p)
 }
@@ -1137,6 +1240,145 @@ fn creation_of(row: &Value) -> Value {
         "initialBuyRaw": decimals.and_then(|d| ops::raw_units(row.get("initialBuy")?, d)).map(|n| n.to_string())})
 }
 
+/// Token metadata of a provider row, copied verbatim (`null` when absent).
+const METADATA_FIELDS: [&str; 12] = [
+    "name",
+    "symbol",
+    "uri",
+    "supply",
+    "decimals",
+    "tokenProgram",
+    "mintAuthority",
+    "freezeAuthority",
+    "quoteMint",
+    "quoteName",
+    "quoteSymbol",
+    "quoteUri",
+];
+
+/// `metadata` of `/totals` and `/info` from one row of the mint; `None` for a
+/// row carrying none of name, symbol, uri, supply, decimals.
+fn metadata_of(row: &Value, source: &str) -> Option<Value> {
+    if !METADATA_FIELDS[..5]
+        .iter()
+        .any(|k| row.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        return None;
+    }
+    let mut m: serde_json::Map<String, Value> = METADATA_FIELDS
+        .iter()
+        .map(|k| (k.to_string(), row.get(*k).cloned().unwrap_or(Value::Null)))
+        .collect();
+    m.insert("asOfMs".into(), row["timestamp"].as_i64().into());
+    m.insert("slot".into(), row["block"].as_i64().into());
+    m.insert("signature".into(), row["signature"].as_str().into());
+    m.insert("source".into(), source.into());
+    Some(Value::Object(m))
+}
+
+/// `(hour, block, first row, rows)` of each posting of a token in the stored
+/// hours around `[since, until)`, in storage order (as `sealed_sources`).
+fn token_postings(
+    s: &Store,
+    mint: &str,
+    since: i64,
+    until: i64,
+) -> Result<Vec<(i64, u32, u32, u32)>> {
+    let Some(id) = s.id(mint)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (day, data) in s.token_days(id, "blocks", since / HOUR / 24 - 1, until / HOUR / 24 + 1)? {
+        for e in parse_entries(&data, 4)? {
+            let hour = day * 24 + e[0] as i64;
+            if s.hours.contains_key(&hour) {
+                out.push((
+                    hour,
+                    u32::try_from(e[1])?,
+                    u32::try_from(e[2])?,
+                    u32::try_from(e[3])?,
+                ));
+            }
+        }
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// Latest known metadata of a mint, without a scan: its last row (highest
+/// provider line) in the newest open hour holding postings of it, else the
+/// last row of its last posting in the stored hours (blocks are sorted by
+/// mint then line), decoded alone (`block_rows`).
+fn latest_metadata(
+    s: &mut Store,
+    open: Option<&dyn LiveCurves>,
+    live: &LiveCoverage,
+    mint: &str,
+    postings: &[(i64, u32, u32, u32)],
+) -> Result<Option<Value>> {
+    if let Some(o) = open.filter(|_| !live.hours.is_empty())
+        && let Some(m) = o
+            .latest_row(&live.hours, mint)?
+            .and_then(|r| metadata_of(&r, "open"))
+    {
+        return Ok(Some(m));
+    }
+    let Some(&(hour, block, start, len)) = postings.last() else {
+        return Ok(None);
+    };
+    // A row without metadata (a fee event): the rows just before it.
+    let positions: Vec<u32> =
+        (start + len.saturating_sub(METADATA_LOOKBACK)..start + len).collect();
+    let rows = s.block_rows(hour, block, &positions)?;
+    Ok(rows
+        .iter()
+        .rev()
+        .filter(|r| r["mint"] == mint)
+        .find_map(|r| metadata_of(r, "sealed")))
+}
+/// Rows of the last posting decoded for `metadata` (partial decode: about
+/// one millisecond per row on real blocks).
+const METADATA_LOOKBACK: u32 = 8;
+
+/// `/v1/tokens/{mint}/info`: latest known metadata and the creation, without
+/// volumes or curves. Decodes at most two rows (or one journal frame): the
+/// creation is the first row of the token's first posting in the retained
+/// hours, when that row is its `create`.
+pub fn token_info(s: &mut Store, mint: &str) -> Result<Value> {
+    info(s, None, mint)
+}
+pub fn token_info_live(s: &mut Store, o: &dyn LiveCurves, mint: &str) -> Result<Value> {
+    info(s, Some(o), mint)
+}
+fn info(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str) -> Result<Value> {
+    let live = open.map(|o| o.coverage(&s.hours)).unwrap_or_default();
+    let (since, until) = bounds(s);
+    let postings = token_postings(s, mint, since, until)?;
+    let mut creation = Value::Null;
+    let mut created = None;
+    let mut creation_meta = None;
+    if let Some(&(hour, block, start, _)) = postings.first().filter(|p| p.3 > 0)
+        && let Some(row) = s
+            .block_rows(hour, block, &[start])?
+            .first()
+            .filter(|r| r["mint"] == mint && r["action"] == "create")
+    {
+        created = row["timestamp"].as_i64();
+        creation = creation_of(row);
+        creation_meta = metadata_of(row, "sealed");
+    }
+    if postings.is_empty()
+        && let Some(o) = open.filter(|_| !live.hours.is_empty())
+    {
+        created = o.summary(&live.hours, mint).created.map(|c| c.0);
+    }
+    let metadata = latest_metadata(s, open, &live, mint, &postings)?.or(creation_meta);
+    Ok(
+        json!({"mint":mint,"known":!postings.is_empty() || metadata.is_some() || created.is_some(),
+        "createdMs":created,"creation":creation,"metadata":metadata}),
+    )
+}
+
 fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) -> Result<Value> {
     let start = Instant::now();
     let live = open.map(|o| o.coverage(&s.hours)).unwrap_or_default();
@@ -1160,6 +1402,7 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     let mut created = None;
     let mut creation = Value::Null;
     let mut creation_complete = false;
+    let mut creation_meta = None;
     let id = s.id(mint)?;
     if let Some(id) = id {
         for (_, data) in s.token_days(id, "curves", since / HOUR / 24, until / HOUR / 24)? {
@@ -1176,6 +1419,7 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
                     if row["mint"] == mint && row["action"] == "create" {
                         created = row["timestamp"].as_i64();
                         creation = creation_of(row);
+                        creation_meta = metadata_of(row, "sealed");
                         creation_complete = ops::row_ops(row, &mut Vec::new()).skipped_ops == 0;
                         break 'find;
                     }
@@ -1183,6 +1427,8 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
             }
         }
     }
+    let postings = token_postings(s, mint, since, until)?;
+    let metadata = latest_metadata(s, open, &live, mint, &postings)?.or(creation_meta);
     // Open hours follow the sealed ones; their rows are counted once, by journal hour.
     if let Some(o) = open.filter(|_| !live.hours.is_empty()) {
         let summary = o.summary(&live.hours, mint);
@@ -1228,6 +1474,6 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
         "known":id.is_some() || created.is_some() || v.buys + v.sells > 0,"asOfMs":as_of,
         "scope":if live_until.is_some() {"retained_sealed_and_open_hours"} else {"retained_sealed_hours"},"coverage":cov,"partial":cov["complete"]!=true,
         "sinceCreation":{"complete":complete,"createdMs":created,"reason":if complete {None}else{Some("creation, retained hours or collection coverage incomplete")}},
-        "creation":creation}),
+        "creation":creation,"metadata":metadata}),
     )
 }

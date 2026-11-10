@@ -32,6 +32,8 @@ import {
 
 export * from "./errors.js";
 export type { Job, JobResult, ProgramSummary } from "./contracts.js";
+import type { ReplayRecord, ReplayRequest } from "./sdk.js";
+export type { ReplayRecord, ReplayRequest } from "./sdk.js";
 
 export interface ClientConfig {
   /** Gateway URL, e.g. `https://api.example.com`. */
@@ -471,5 +473,53 @@ export class FunctionsClient {
   }
   measurements(signal?: AbortSignal): Promise<Json> {
     return runPromise(this.client.measurements(), signal);
+  }
+  /** Starts a history replay of a subscription (`POST programs/{p}/replay`). */
+  replay(
+    program: string,
+    request: ReplayRequest,
+    signal?: AbortSignal,
+  ): Promise<ReplayRecord> {
+    return this.request(
+      "POST",
+      `programs/${encodeURIComponent(program)}/replay`,
+      request,
+      signal,
+    ) as unknown as Promise<ReplayRecord>;
+  }
+  /** Status and progress of a replay. */
+  replayStatus(id: string, signal?: AbortSignal): Promise<ReplayRecord> {
+    return this.request(
+      "GET",
+      `replays/${encodeURIComponent(id)}`,
+      undefined,
+      signal,
+    ) as unknown as Promise<ReplayRecord>;
+  }
+  cancelReplay(id: string, signal?: AbortSignal): Promise<ReplayRecord> {
+    return this.request(
+      "POST",
+      `replays/${encodeURIComponent(id)}/cancel`,
+      {},
+      signal,
+    ) as unknown as Promise<ReplayRecord>;
+  }
+  /** Executions of a replay, oldest first (100 per page after `after`). */
+  replayExecutions(id: string, after = 0, signal?: AbortSignal): Promise<Json> {
+    return this.request(
+      "GET",
+      `replays/${encodeURIComponent(id)}/executions?after=${after}`,
+      undefined,
+      signal,
+    );
+  }
+  /** `ctx.emit` values of a replay's executions (never on the account stream). */
+  replayEmits(id: string, afterSeq = 0, signal?: AbortSignal): Promise<Json> {
+    return this.request(
+      "GET",
+      `replays/${encodeURIComponent(id)}/emits?after_seq=${afterSeq}`,
+      undefined,
+      signal,
+    );
   }
 }

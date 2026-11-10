@@ -198,6 +198,19 @@ async fn main() {
         options.account.sandbox_rss_bytes,
     );
     // Per-account and per-execution limits, tunable without a rebuild.
+    let replay = &mut options.replay;
+    replay.concurrent = number("FUNRUN_REPLAY_CONCURRENT", replay.concurrent);
+    replay.per_day = number("FUNRUN_REPLAY_PER_DAY", replay.per_day);
+    replay.global = number("FUNRUN_REPLAY_GLOBAL", replay.global);
+    replay.max_window_ms = number("FUNRUN_REPLAY_MAX_WINDOW_MS", replay.max_window_ms);
+    replay.all_tokens_window_ms = number(
+        "FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS",
+        replay.all_tokens_window_ms,
+    );
+    replay.max_mints = number("FUNRUN_REPLAY_MAX_MINTS", replay.max_mints);
+    replay.cpu_ms = number("FUNRUN_REPLAY_CPU_MS", replay.cpu_ms);
+    replay.read_bytes = number("FUNRUN_REPLAY_READ_MB", replay.read_bytes >> 20) << 20;
+    replay.max_deliveries = number("FUNRUN_REPLAY_MAX_DELIVERIES", replay.max_deliveries);
     let account = &mut options.account;
     account.parallel_executions = number("FUNRUN_ACCOUNT_PARALLEL", account.parallel_executions);
     account.queued_executions = number("FUNRUN_ACCOUNT_QUEUED", account.queued_executions);

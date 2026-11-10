@@ -73,6 +73,27 @@ complète. La garantie est retirée après purge de cette création. Pour une
 devise autre que SOL/USDC, l'échelle est 18 et le cumul n'est pas déclaré
 complet pour les signaux.
 
+`totals` renvoie aussi `creation` et `metadata` (ci-dessous).
+
+## Métadonnées d'un token
+
+`GET /v1/tokens/{mint}/info` (privé : `/internal/v1/tokens/{mint}/info`)
+renvoie `{"mint","known","createdMs","creation","metadata"}`, sans volumes.
+`metadata` (aussi dans `totals`) porte les **dernières valeurs connues** :
+`name`, `symbol`, `uri`, `supply`, `decimals`, `tokenProgram`,
+`mintAuthority`, `freezeAuthority`, `quoteMint`, `quoteName`, `quoteSymbol`,
+`quoteUri` (copiés de la ligne fournisseur, `null` si absents), plus
+`asOfMs`, `slot`, `signature` de cette ligne et `source` (`open` : dernière
+ligne du token dans l'heure ouverte la plus récente ; `sealed` : dernière
+ligne de sa dernière heure scellée, retrouvée par ses postings ; à défaut la
+ligne `create`). `null` sans ligne. `name`, `symbol`, `uri` sont retirés à
+l'ingestion (`OMIT_V2`) : `null` aujourd'hui. `creation` de `/info` n'est
+cherchée que dans la première ligne du token des heures retenues.
+
+Coût mesuré (copie locale, 24 h réelles) : `/info` décode au plus deux lignes
+(1–16 ms) ; `metadata` ajoute une lecture partielle de bloc à `totals`
+(+1–10 ms), dont le coût reste dominé par la recherche de la création.
+
 ## Opération
 
 ```json
@@ -160,6 +181,32 @@ Coût : dans une heure triée par la chaîne, une page lit toutes les lignes du
 token ou du wallet de cette heure (les pages fournisseur s'arrêtent dès que la
 page est pleine pour les wallets) ; les limites de travail (`429
 query_work_limit`) s'appliquent de la même façon.
+
+## Replays des fonctions hébergées (privé)
+
+Réservé à funrun (`docs/FUNCTIONS.md`, *Rejouer l'historique*).
+
+`GET /internal/v1/replay/events?since_ms&until_ms&mints&cursor&limit` : les
+opérations **et** les événements de pool des heures scellées, au JSON de la
+publication en direct (`publishSeq: null`), de 1 à 100 tokens (`mints=a,b`)
+ou de tous les tokens (sans `mints`), fusionnés : heure par heure, ordre
+on-chain dans l'heure si son `order.t2` est courant (sinon ordre
+fournisseur), événement de pool (`op` 65535) après les trades de sa ligne.
+Fenêtre de 7 jours au plus, `limit` ≤ 1000 (500 par défaut). Les trades d'une
+ligne `create` portent `replayCreate: true`. Réponse : `items`, `nextCursor`
+(lié à la portée et à la fenêtre ; `409 cursor_expired` si l'heure a été
+réparée), `hours` (`ordered`, `operations`, `normalizationSkipped`),
+`coverage` (première page), `retentionHorizonMs`, `sealedUntilMs`,
+`workCost`. Une page peut être vide avec un curseur : l'heure suivante est en
+préparation (une heure à la fois, 20 s par page puis reprise).
+
+`GET /internal/v1/replay/price-signals?since_ms&until_ms&mints&mode&factor&duration_ms` :
+le moteur de signaux de prix, neuf, nourri de ce même flux sur une horloge
+simulée (6 h au plus ; une règle par token listé, une règle globale sans
+`mints`). Mêmes signaux que `/internal/v1/price-signals/events`, `instance:
+"replay"` (déterministe), 10 000 au plus (`truncated`).
+
+Coût et mesures : `examples/replay_cost.rs`.
 
 ## WebSocket
 

@@ -248,6 +248,9 @@ fn fail_running(
         &usage,
         usage.output_bytes.saturating_sub(output_before),
     )?;
+    if let Some(replay) = &job.replay {
+        s.charge_replay(replay, &usage)?;
+    }
     let mut failed = job.clone();
     failed.usage = usage;
     policy::fail_job(s, &engine.options, &failed, failure, now)
@@ -427,6 +430,25 @@ impl Attempt {
                 let (_, records) = snapshot(&self.engine, &self.job.account, &[id])?;
                 Ok(serde_json::to_value(&records[0])?)
             }
+            HostOp::Subscribe { .. } | HostOp::Unsubscribe { .. } | HostOp::Replay { .. }
+                if self.job.replay.is_some() =>
+            {
+                Err(fault_msg(
+                    Kind::Program,
+                    "replay_isolated",
+                    "A replay never changes live subscriptions nor starts another replay",
+                )
+                .into())
+            }
+            HostOp::Replay { request } => {
+                let record = crate::replay::start(
+                    &self.engine,
+                    &self.job.account,
+                    &self.job.program,
+                    request,
+                )?;
+                Ok(record)
+            }
             HostOp::Subscribe { name, subscription } => self.subscribe(name, subscription).await,
             HostOp::Unsubscribe { name } => {
                 if !is_name(&name) {
@@ -436,6 +458,15 @@ impl Attempt {
                 Ok(Value::Null)
             }
             HostOp::JobWait { .. } => unreachable!("handled by start_wait"),
+        }
+    }
+
+    /// Where state reads and writes go: the program's state, or the
+    /// sandboxed state of the job's replay (empty when the replay starts).
+    fn state_program(&self) -> String {
+        match &self.job.replay {
+            Some(id) => crate::replay::state_owner(&self.job.program, id),
+            None => self.job.program.clone(),
         }
     }
 
@@ -454,7 +485,7 @@ impl Attempt {
         Ok(self
             .engine
             .db
-            .tx(|s| s.state_get(&self.job.account, &self.job.program, key))?
+            .tx(|s| s.state_get(&self.job.account, &self.state_program(), key))?
             .unwrap_or(Value::Null))
     }
 
@@ -470,7 +501,7 @@ impl Attempt {
             )
             .into());
         }
-        let (account, program) = (self.job.account.clone(), self.job.program.clone());
+        let (account, program) = (self.job.account.clone(), self.state_program());
         if self.committed_total.is_none() {
             self.committed_total = Some(self.engine.db.tx(|s| s.state_bytes(&account, &program))?);
         }
@@ -816,8 +847,9 @@ impl Attempt {
         }
         let extra = u64::from(self.continuation.is_some());
         policy::check_queue(s, &options, &job.account, extra)?;
-        s.state_apply(&job.account, &job.program, &self.state)?;
-        if s.state_bytes(&job.account, &job.program)? > options.account.state_bytes_per_program {
+        let owner = self.state_program();
+        s.state_apply(&job.account, &owner, &self.state)?;
+        if s.state_bytes(&job.account, &owner)? > options.account.state_bytes_per_program {
             return Err(fault(Kind::Limit, "state_too_large").into());
         }
         let ended = now_ms();
@@ -848,6 +880,9 @@ impl Attempt {
             s.put_job(next)?;
         }
         s.put_job(&completed)?;
+        if let Some(replay) = &job.replay {
+            s.charge_replay(replay, &self.usage)?;
+        }
         s.measure(
             &job.account,
             &self.usage,

@@ -1,0 +1,896 @@
+//! History replays (`docs/FUNCTIONS.md`, section *Replay*): a subscription's
+//! function receives past events in the delivery format of live, so that
+//! tests and live run the same code.
+//!
+//! - Source: token-api's `/internal/v1/replay/events` (sealed hours, one
+//!   token, up to [`ReplayLimits::max_mints`] tokens or every token, chain
+//!   order within each hour file), or `/internal/v1/replay/price-signals`
+//!   (the live price engine on a simulated clock), or the simulated clock
+//!   alone (`interval`).
+//! - Triggers: the live classification (`events::classify_market`, the
+//!   sliding-window index [`VolumeWindows`]), fed in replay order with a
+//!   replay-local `publishSeq`.
+//! - Deliveries: at most `delivery_batch` events, one at a time (the next
+//!   one is queued once every job of the replay is final), `gap` events
+//!   where history has holes.
+//! - Isolation: replay jobs (`Job::replay`) read and write a sandboxed
+//!   state that starts empty ([`state_owner`]), their emits and status
+//!   events stay in the replay (never on the account stream), and they may
+//!   not change subscriptions nor start replays.
+//! - Budgets: the CPU and reads of replay jobs count in the account's
+//!   measurements like any execution, the history read by the source too;
+//!   each replay has its own CPU, read and delivery bounds, an account runs
+//!   [`ReplayLimits::concurrent`] at once and starts
+//!   [`ReplayLimits::per_day`] a day.
+//!
+//! Replays are driven in memory: a restart of the orchestrator fails the
+//! running ones (`service_restarted`).
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+use crate::engine::Engine;
+use crate::error::{Error, Kind, Result, fault, fault_msg, invalid, log_event};
+use crate::model::{
+    Job, JobStatus, NewJob, Subscription, Trigger, decode_subscription, is_address, now_ms,
+    random_id,
+};
+use crate::policy;
+use crate::upstream::{EventPage, MarketEvent, ReplayQuery};
+use crate::windows::VolumeWindows;
+
+const DAY_MS: i64 = 86_400_000;
+const HOUR_MS: i64 = 3_600_000;
+/// Window of a `priceVariation` replay (token-api computes it in one request).
+pub const MAX_PRICE_WINDOW_MS: i64 = 6 * HOUR_MS;
+/// Since-creation totals kept per replay (then all are dropped, incomplete).
+const MAX_TOTALS: usize = 200_000;
+
+/// Per-account and per-replay bounds (`FUNRUN_REPLAY_*`, see `main.rs`).
+/// Defaults come from the measured cost (docs/FUNCTIONS.md, *Replay*).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReplayLimits {
+    /// Replays of one account running at once.
+    pub concurrent: u32,
+    /// Replays one account starts per 24 h (rolling).
+    pub per_day: u32,
+    /// Replays running at once over every account (token-api prepares one
+    /// hour at a time; this bounds its queue and disk).
+    pub global: u32,
+    /// Longest window, tokens listed (or one token).
+    pub max_window_ms: i64,
+    /// Longest window without a token list (every token).
+    pub all_tokens_window_ms: i64,
+    /// Tokens of `mints`.
+    pub max_mints: usize,
+    /// CPU of all the executions of one replay.
+    pub cpu_ms: u64,
+    /// Bytes read by one replay: its executions' history reads and the
+    /// replayed history itself.
+    pub read_bytes: u64,
+    /// Deliveries of one replay.
+    pub max_deliveries: u64,
+    /// Items per source page.
+    pub page: u32,
+}
+
+impl Default for ReplayLimits {
+    fn default() -> Self {
+        Self {
+            concurrent: 2,
+            per_day: 24,
+            global: 8,
+            max_window_ms: 24 * HOUR_MS,
+            all_tokens_window_ms: HOUR_MS,
+            max_mints: 100,
+            cpu_ms: 600_000,
+            read_bytes: 8 << 30,
+            max_deliveries: 50_000,
+            page: 500,
+        }
+    }
+}
+
+/// The state rows of a replay: `program#replay:id` (`#` is never in a name).
+pub fn state_owner(program: &str, replay: &str) -> String {
+    format!("{program}#replay:{replay}")
+}
+
+/// A decoded replay request.
+#[derive(Clone, Debug)]
+pub struct ReplayRequest {
+    pub name: String,
+    pub subscription: Subscription,
+    /// Tokens read (`None`: every token; empty for `interval`).
+    pub mints: Option<Vec<String>>,
+    pub since_ms: i64,
+    pub until_ms: i64,
+}
+
+fn trigger_mint(t: &Trigger) -> Option<&Option<String>> {
+    match t {
+        Trigger::Trade { mint, .. }
+        | Trigger::Volume { mint, .. }
+        | Trigger::PoolEvent { mint, .. }
+        | Trigger::PriceVariation { mint, .. } => Some(mint),
+        Trigger::Interval { .. } => None,
+    }
+}
+
+/// Checks a request: `{subscription, sinceMs, untilMs, mints?, name?, speed?}`.
+pub fn decode_request(
+    value: &Value,
+    limits: &ReplayLimits,
+    now: i64,
+) -> std::result::Result<ReplayRequest, String> {
+    let object = value.as_object().ok_or("expected an object")?;
+    for key in object.keys() {
+        if ![
+            "subscription",
+            "sinceMs",
+            "untilMs",
+            "mints",
+            "name",
+            "speed",
+        ]
+        .contains(&key.as_str())
+        {
+            return Err(format!("unknown key {key}"));
+        }
+    }
+    match object.get("speed") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s == "max" => {}
+        _ => return Err("speed: only \"max\" is supported".into()),
+    }
+    let mut spec = object
+        .get("subscription")
+        .cloned()
+        .ok_or("subscription: required")?;
+    // A replay has no interruption to recover from.
+    if spec.get("recovery").is_none()
+        && let Some(o) = spec.as_object_mut()
+    {
+        o.insert("recovery".into(), "replay".into());
+    }
+    let subscription = decode_subscription(&spec).map_err(|e| format!("subscription: {e}"))?;
+    let name = match object.get("name") {
+        None | Some(Value::Null) => "replay".to_string(),
+        Some(Value::String(n)) if crate::model::is_name(n) => n.clone(),
+        _ => return Err("name: invalid subscription name".into()),
+    };
+    let time = |k: &str| {
+        object
+            .get(k)
+            .and_then(Value::as_i64)
+            .filter(|t| *t >= 0)
+            .ok_or(format!("{k}: expected a timestamp in ms"))
+    };
+    let (since_ms, until_ms) = (time("sinceMs")?, time("untilMs")?);
+    if until_ms <= since_ms {
+        return Err("untilMs must be after sinceMs".into());
+    }
+    if until_ms > now {
+        return Err("untilMs: the replayed window must be in the past".into());
+    }
+    let listed = match object.get("mints") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(a)) => {
+            let mut m: Vec<String> = a
+                .iter()
+                .map(|v| v.as_str().filter(|s| is_address(s)).map(str::to_owned))
+                .collect::<Option<_>>()
+                .ok_or("mints: expected addresses")?;
+            m.sort();
+            m.dedup();
+            if m.is_empty() || m.len() > limits.max_mints {
+                return Err(format!("mints: 1 to {} tokens", limits.max_mints));
+            }
+            Some(m)
+        }
+        _ => return Err("mints: expected an array".into()),
+    };
+    let mints = match (trigger_mint(&subscription.trigger), listed) {
+        (None, Some(_)) => return Err("mints: an interval trigger reads no token".into()),
+        (None, None) => Some(vec![]),
+        (Some(Some(_)), Some(_)) => return Err("mints: the trigger already names its mint".into()),
+        (Some(Some(m)), None) => Some(vec![m.clone()]),
+        (Some(None), listed) => listed,
+    };
+    let window = until_ms - since_ms;
+    let max = match &mints {
+        None => limits.all_tokens_window_ms,
+        Some(_) => limits.max_window_ms,
+    };
+    if window > max {
+        return Err(format!("window: at most {max} ms for this scope"));
+    }
+    if subscription.trigger.is_price() && window > MAX_PRICE_WINDOW_MS {
+        return Err(format!(
+            "window: at most {MAX_PRICE_WINDOW_MS} ms for priceVariation"
+        ));
+    }
+    Ok(ReplayRequest {
+        name,
+        subscription,
+        mints,
+        since_ms,
+        until_ms,
+    })
+}
+
+/// Starts a replay of `program` for `account`; answers its record.
+pub fn start(engine: &Arc<Engine>, account: &str, program: &str, body: Value) -> Result<Value> {
+    let limits = engine.options.replay.clone();
+    let now = now_ms();
+    let request = decode_request(&body, &limits, now).map_err(|e| invalid("replay", e))?;
+    if engine.is_deploying(account, program) {
+        return Err(fault(Kind::Program, "deployment_in_progress").into());
+    }
+    let id = random_id();
+    let record = engine.db.tx(|s| {
+        let current = s
+            .program(account, program)?
+            .ok_or_else(|| fault(Kind::Program, "program_not_found"))?;
+        policy::check_function(
+            s,
+            account,
+            program,
+            &current.version,
+            &request.subscription.function,
+            None,
+        )?;
+        let (running, today) = s.replay_counts(account, now - DAY_MS)?;
+        if running >= limits.concurrent {
+            return Err(fault_msg(
+                Kind::Limit,
+                "replay_concurrency_limit",
+                &format!(
+                    "At most {} replays of an account run at once",
+                    limits.concurrent
+                ),
+            )
+            .into());
+        }
+        if today >= limits.per_day {
+            return Err(fault_msg(
+                Kind::Limit,
+                "replay_daily_limit",
+                &format!("At most {} replays per account per 24 h", limits.per_day),
+            )
+            .into());
+        }
+        if s.unfinished_replays()?.len() >= limits.global as usize {
+            return Err(fault_msg(
+                Kind::Limit,
+                "replay_capacity",
+                "Too many replays are running: retry in a few minutes",
+            )
+            .into());
+        }
+        let record = json!({
+            "id": id, "program": program, "version": current.version,
+            "subscription": request.name,
+            "spec": serde_json::to_value(&request.subscription)?,
+            "mints": request.mints, "sinceMs": request.since_ms, "untilMs": request.until_ms,
+            "speed": "max", "status": "running", "createdAt": now, "startedAt": now,
+            "endedAt": null, "error": null, "lastExecution": null,
+            "progress": {"simulatedMs": request.since_ms, "fraction": 0.0, "eventsRead": 0,
+                "eventsDelivered": 0, "deliveries": 0, "gaps": 0, "orderFallbacks": 0,
+                "historyPages": 0, "historyReadBytes": 0},
+            "usage": {"cpuMs": 0.0, "readBytes": 0, "readMs": 0.0, "attempts": 0},
+            "limits": {"cpuMs": limits.cpu_ms, "readBytes": limits.read_bytes,
+                "maxDeliveries": limits.max_deliveries},
+        });
+        s.put_replay(account, &record)?;
+        Ok(record)
+    })?;
+    let (engine, account) = (engine.clone(), account.to_string());
+    tokio::spawn(async move { drive(engine, account, id, request).await });
+    Ok(record)
+}
+
+/// Fails the replays a previous process left running (they are driven in memory).
+pub fn recover(engine: &Engine) -> Result<()> {
+    engine.db.tx(|s| {
+        for (account, mut record) in s.unfinished_replays()? {
+            record["status"] = "failed".into();
+            record["endedAt"] = now_ms().into();
+            record["error"] = json!({"kind": "infrastructure", "code": "service_restarted",
+                "message": "The replay was interrupted by a restart: start it again"});
+            s.put_replay(&account, &record)?;
+        }
+        Ok(())
+    })
+}
+
+/// Cancels a replay and its executions; answers its record.
+pub fn cancel(engine: &Arc<Engine>, account: &str, id: &str) -> Result<Option<Value>> {
+    let record = engine.db.tx(|s| {
+        let Some(mut record) = s.replay(account, id)? else {
+            return Ok(None);
+        };
+        if record["status"] == "running" {
+            record["status"] = "cancelled".into();
+            record["endedAt"] = now_ms().into();
+            s.put_replay(account, &record)?;
+        }
+        Ok(Some(record))
+    })?;
+    if record.is_some() {
+        let active: Vec<Job> = engine
+            .db
+            .read(|s| s.replay_jobs(account, id, 0, u32::MAX))?;
+        for job in active
+            .iter()
+            .filter(|j| matches!(j.status, JobStatus::Queued | JobStatus::Running))
+        {
+            engine.cancel(account, &job.id)?;
+        }
+    }
+    Ok(record)
+}
+
+/// One event waiting for its delivery, with its simulated time.
+struct Pending {
+    event: Value,
+    time: i64,
+    gap: bool,
+}
+
+enum Source {
+    Market { cursor: Option<String>, first: bool },
+    Price,
+    Interval { next: i64, every: i64 },
+    Done,
+}
+
+/// The in-memory state of a running replay.
+struct Run {
+    account: String,
+    id: String,
+    request: ReplayRequest,
+    source: Source,
+    pending: VecDeque<Pending>,
+    /// Gaps `(fromMs, toMs, reason)` not delivered yet, oldest first.
+    gaps: VecDeque<(i64, i64, &'static str)>,
+    seq: i64,
+    windows: Option<VolumeWindows>,
+    /// Since-creation quote volume per (mint, quote): (total, complete).
+    totals: HashMap<(String, String), (u128, bool)>,
+    clock: i64,
+    progress: Value,
+}
+
+fn gap_event(reason: &str, from: i64, to: i64, after: i64) -> Value {
+    json!({"kind": "gap", "reason": reason, "fromMs": from, "toMs": to, "after": after})
+}
+
+impl Run {
+    fn new(account: String, id: String, request: ReplayRequest) -> Run {
+        let source = match &request.subscription.trigger {
+            Trigger::Interval { every_ms } => Source::Interval {
+                next: request.since_ms,
+                every: *every_ms as i64,
+            },
+            Trigger::PriceVariation { .. } => Source::Price,
+            _ => Source::Market {
+                cursor: None,
+                first: true,
+            },
+        };
+        let windows = match &request.subscription.trigger {
+            Trigger::Volume {
+                window_ms: Some(w), ..
+            } => {
+                let mut index = VolumeWindows::default();
+                index.retain_for(Some(*w as i64));
+                Some(index)
+            }
+            _ => None,
+        };
+        Run {
+            account,
+            id,
+            clock: request.since_ms,
+            request,
+            source,
+            pending: VecDeque::new(),
+            gaps: VecDeque::new(),
+            seq: 0,
+            windows,
+            totals: HashMap::new(),
+            progress: json!({}),
+        }
+    }
+
+    fn count(&mut self, key: &str, n: u64) {
+        let v = self.progress[key].as_u64().unwrap_or(0) + n;
+        self.progress[key] = v.into();
+    }
+
+    fn query(&self, cursor: Option<String>, page: u32) -> ReplayQuery {
+        ReplayQuery {
+            since_ms: self.request.since_ms,
+            until_ms: self.request.until_ms,
+            mints: self.request.mints.clone(),
+            cursor,
+            limit: page,
+        }
+    }
+
+    /// Delivers the pending gaps that start at or before `time`.
+    fn gaps_until(&mut self, time: i64) {
+        while self.gaps.front().is_some_and(|g| g.0 <= time) {
+            let (from, to, reason) = self.gaps.pop_front().unwrap();
+            self.pending.push_back(Pending {
+                event: gap_event(reason, from, to, self.seq),
+                time: from,
+                gap: true,
+            });
+            // The next event is not `seq + 1`: the window index restarts, as
+            // after missing events live; since-creation totals are no longer
+            // complete.
+            self.seq += 1;
+            for t in self.totals.values_mut() {
+                t.1 = false;
+            }
+            self.count("gaps", 1);
+        }
+    }
+
+    /// Gaps of the first page: coverage holes, retention, hours not sealed yet.
+    fn plan_gaps(&mut self, page: &Value) {
+        let (since, until) = (self.request.since_ms, self.request.until_ms);
+        let mut gaps = Vec::new();
+        let horizon = page["retentionHorizonMs"].as_i64().unwrap_or(0);
+        if since < horizon {
+            gaps.push((since, horizon.min(until), "retention"));
+        }
+        for g in page["coverage"]["gaps"].as_array().into_iter().flatten() {
+            let from = g["fromMs"].as_i64().unwrap_or(since).max(since);
+            let to = g["toMs"].as_i64().unwrap_or(until).min(until);
+            if from < to {
+                gaps.push((from, to, "history_gap"));
+            }
+        }
+        let sealed = page["sealedUntilMs"].as_i64().unwrap_or(i64::MAX);
+        if sealed < until {
+            gaps.push((sealed.max(since), until, "not_sealed"));
+        }
+        gaps.sort();
+        self.gaps = gaps.into();
+    }
+
+    /// Turns one history item into its deliveries (live classification).
+    fn ingest(&mut self, mut item: Value) -> std::result::Result<(), String> {
+        let time = item["time"]["ms"].as_i64().unwrap_or(self.clock);
+        self.gaps_until(time);
+        let create = item
+            .as_object_mut()
+            .and_then(|o| o.remove("replayCreate"))
+            .is_some();
+        let fallback = item["order"]["txIndex"].is_null();
+        self.seq += 1;
+        item["publishSeq"] = self.seq.into();
+        if item.get("type").is_none() {
+            let key = (
+                item["mint"].as_str().unwrap_or_default().to_string(),
+                item["quote"]["mint"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+            if create {
+                if self.totals.len() >= MAX_TOTALS {
+                    self.totals.clear();
+                }
+                self.totals.entry(key.clone()).or_insert((0, true));
+            }
+            let amount: u128 = item["quote"]["raw"]
+                .as_str()
+                .and_then(|r| r.parse().ok())
+                .unwrap_or(0);
+            let total = self.totals.get_mut(&key).map(|t| {
+                t.0 = t.0.saturating_add(amount);
+                *t
+            });
+            item["cumulativeQuoteRawAfter"] = total
+                .map(|t| Value::String(t.0.to_string()))
+                .unwrap_or(Value::Null);
+            item["sinceCreationComplete"] = total.is_some_and(|t| t.1).into();
+            // History is complete by construction: never a stale publication.
+            item["signalEligible"] = true.into();
+        }
+        let event = MarketEvent::decode(item).map_err(|e| format!("history item: {e}"))?;
+        if let Some(index) = &mut self.windows {
+            index.ingest(&EventPage {
+                head_seq: self.seq,
+                oldest_seq: 0,
+                items: vec![event.clone()],
+                scanned_seq: None,
+                stream_losses: None,
+            });
+        }
+        self.clock = self.clock.max(time);
+        self.count("eventsRead", 1);
+        let classified = crate::events::classify_market(
+            &self.request.subscription.trigger,
+            &event,
+            self.windows.as_ref(),
+        );
+        for mut e in classified {
+            if fallback {
+                e["orderFallback"] = true.into();
+                self.count("orderFallbacks", 1);
+            }
+            self.pending.push_back(Pending {
+                event: e,
+                time,
+                gap: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Reads one more page of the source.
+    async fn fetch(&mut self, engine: &Engine) -> Result<()> {
+        let page_size = engine.options.replay.page;
+        let batch = engine.options.delivery_batch.max(1) as i64;
+        match std::mem::replace(&mut self.source, Source::Done) {
+            Source::Done => {}
+            Source::Interval { mut next, every } => {
+                for _ in 0..batch {
+                    if next >= self.request.until_ms {
+                        break;
+                    }
+                    self.pending.push_back(Pending {
+                        event: json!({"kind": "interval", "scheduledAt": next}),
+                        time: next,
+                        gap: false,
+                    });
+                    self.clock = next;
+                    next += every;
+                }
+                if next < self.request.until_ms {
+                    self.source = Source::Interval { next, every };
+                }
+            }
+            Source::Price => {
+                let Trigger::PriceVariation {
+                    mode,
+                    factor,
+                    duration_ms,
+                    ..
+                } = &self.request.subscription.trigger
+                else {
+                    return Ok(());
+                };
+                let rule = json!({"mode": mode, "factor": factor, "durationMs": duration_ms});
+                let query = self.query(None, 0);
+                let page = with_retries(|| engine.upstream.replay_prices(&query, &rule)).await?;
+                self.charge_history(engine, &page)?;
+                self.plan_gaps(&page);
+                for item in page["items"].as_array().cloned().unwrap_or_default() {
+                    let time = item["observedAtMs"]
+                        .as_i64()
+                        .or_else(|| item["coverageSinceMs"].as_i64())
+                        .unwrap_or(self.clock);
+                    self.gaps_until(time);
+                    self.clock = self.clock.max(time);
+                    self.count("eventsRead", 1);
+                    let after = item["publishSeq"].as_i64().unwrap_or(1) - 1;
+                    let event = match item["type"].as_str() {
+                        Some("signal") if item["invalidated"] != true => {
+                            let mut signal = item.clone();
+                            if let Some(o) = signal.as_object_mut() {
+                                o.remove("type");
+                                o.remove("invalidated");
+                            }
+                            json!({"kind": "priceVariation", "signal": signal})
+                        }
+                        Some("coverage_gap") => json!({"kind": "gap", "reason": "price_coverage",
+                            "after": after, "mint": item["mint"],
+                            "coverageSinceMs": item["coverageSinceMs"], "cause": item["reason"]}),
+                        _ => continue,
+                    };
+                    let gap = event["kind"] == "gap";
+                    self.pending.push_back(Pending { event, time, gap });
+                }
+                if page["truncated"] == true {
+                    self.pending.push_back(Pending {
+                        event: gap_event(
+                            "replay_limit",
+                            self.clock,
+                            self.request.until_ms,
+                            self.seq,
+                        ),
+                        time: self.clock,
+                        gap: true,
+                    });
+                }
+                self.gaps_until(i64::MAX);
+            }
+            Source::Market { cursor, first } => {
+                let query = self.query(cursor, page_size);
+                let page = with_retries(|| engine.upstream.replay_events(&query)).await?;
+                self.charge_history(engine, &page)?;
+                if first {
+                    self.plan_gaps(&page);
+                }
+                for h in page["hours"].as_array().into_iter().flatten() {
+                    if h["normalizationSkipped"].as_u64().unwrap_or(0) > 0 {
+                        for t in self.totals.values_mut() {
+                            t.1 = false;
+                        }
+                    }
+                }
+                for item in page["items"].as_array().cloned().unwrap_or_default() {
+                    self.ingest(item)
+                        .map_err(|e| fault_msg(Kind::Infrastructure, "invalid_history", &e))?;
+                }
+                match page["nextCursor"].as_str() {
+                    Some(c) => {
+                        self.source = Source::Market {
+                            cursor: Some(c.to_string()),
+                            first: false,
+                        }
+                    }
+                    None => self.gaps_until(i64::MAX),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// History read by the source counts in the account's reads and in the replay's.
+    fn charge_history(&mut self, engine: &Engine, page: &Value) -> Result<()> {
+        let bytes = serde_json::to_vec(page).map_or(0, |b| b.len() as u64);
+        self.count("historyPages", 1);
+        self.count("historyReadBytes", bytes);
+        engine.db.tx(|s| s.measure_reads(&self.account, bytes))
+    }
+
+    fn done(&self) -> bool {
+        matches!(self.source, Source::Done) && self.pending.is_empty()
+    }
+
+    /// The next delivery: up to `batch` events, in order.
+    fn take(&mut self, batch: usize) -> (Vec<Value>, i64) {
+        let mut events = Vec::new();
+        let mut clock = self.clock;
+        while events.len() < batch
+            && let Some(p) = self.pending.pop_front()
+        {
+            clock = p.time;
+            if !p.gap {
+                self.count("eventsDelivered", 1);
+            }
+            events.push(p.event);
+        }
+        (events, clock)
+    }
+}
+
+async fn with_retries<F, Fut>(mut call: F) -> Result<Value>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Value, crate::error::Fault>>,
+{
+    let mut attempt = 0;
+    loop {
+        match call().await {
+            Ok(v) => return Ok(v),
+            Err(f) if f.kind() == Kind::Infrastructure && attempt < 4 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+            }
+            Err(f) => return Err(Error::Fault(f)),
+        }
+    }
+}
+
+enum Outcome {
+    Finished,
+    Stopped,
+}
+
+async fn drive(engine: Arc<Engine>, account: String, id: String, request: ReplayRequest) {
+    let mut run = Run::new(account.clone(), id.clone(), request);
+    let outcome = run_replay(&engine, &mut run).await;
+    let ended = now_ms();
+    let result = engine.db.tx(|s| {
+        let Some(mut record) = s.replay(&account, &id)? else {
+            return Ok(());
+        };
+        merge_progress(&mut record, &run);
+        if record["status"] == "running" {
+            match &outcome {
+                Ok(Outcome::Finished) => record["status"] = "succeeded".into(),
+                Ok(Outcome::Stopped) => {}
+                Err(error) => {
+                    let failure = error.failure();
+                    record["status"] = "failed".into();
+                    record["error"] = json!({"kind": failure.kind, "code": failure.code,
+                        "message": failure.message});
+                }
+            }
+            record["endedAt"] = ended.into();
+        }
+        s.put_replay(&account, &record)
+    });
+    if let Err(error) = result {
+        log_event(
+            "replay_record_error",
+            &[("replay", &id), ("message", &error.to_string())],
+        );
+    }
+}
+
+fn merge_progress(record: &mut Value, run: &Run) {
+    if let Some(o) = run.progress.as_object() {
+        for (k, v) in o {
+            record["progress"][k] = v.clone();
+        }
+    }
+    let (since, until) = (run.request.since_ms, run.request.until_ms);
+    record["progress"]["simulatedMs"] = run.clock.into();
+    let fraction = if run.done() {
+        1.0
+    } else {
+        ((run.clock - since) as f64 / (until - since) as f64).clamp(0.0, 1.0)
+    };
+    record["progress"]["fraction"] = fraction.into();
+}
+
+/// The last delivery, followed through its continuations, failed for good.
+fn delivery_failed(engine: &Engine, account: &str, id: &str) -> Result<Option<String>> {
+    engine.db.read(|s| {
+        let mut current = id.to_string();
+        loop {
+            let Some(job) = s.job(account, &current)? else {
+                return Ok(None);
+            };
+            match job.status {
+                JobStatus::Continued => {
+                    current = job.next_execution_id.clone().unwrap_or_default();
+                }
+                JobStatus::Failed => {
+                    return Ok(Some(
+                        job.error
+                            .map(|e| format!("{}: {}", e.code, e.message))
+                            .unwrap_or_default(),
+                    ));
+                }
+                _ => return Ok(None),
+            }
+        }
+    })
+}
+
+async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
+    let limits = engine.options.replay.clone();
+    let batch = engine.options.delivery_batch.max(1) as usize;
+    let mut changes = engine.subscribe_changes();
+    let mut last: Option<String> = None;
+    let (account, id) = (run.account.clone(), run.id.clone());
+    loop {
+        let record = engine
+            .db
+            .read(|s| s.replay(&account, &id))?
+            .ok_or_else(|| fault(Kind::Program, "replay_not_found"))?;
+        if record["status"] != "running" {
+            return Ok(Outcome::Stopped);
+        }
+        // One delivery at a time: every job of the replay final first.
+        if engine.db.read(|s| s.replay_busy(&id))? {
+            let _ = tokio::time::timeout(Duration::from_millis(500), changes.changed()).await;
+            continue;
+        }
+        // A delivery that failed for good stops the replay (live pauses the
+        // subscription the same way).
+        if let Some(job) = &last
+            && let Some(error) = delivery_failed(engine, &account, job)?
+        {
+            return Err(fault_msg(
+                Kind::Program,
+                "delivery_failed",
+                &format!("execution {job} failed: {error}"),
+            )
+            .into());
+        }
+        let usage = &record["usage"];
+        let read = usage["readBytes"].as_u64().unwrap_or(0)
+            + run.progress["historyReadBytes"].as_u64().unwrap_or(0);
+        if usage["cpuMs"].as_f64().unwrap_or(0.0) >= limits.cpu_ms as f64
+            || read >= limits.read_bytes
+        {
+            return Err(fault_msg(
+                Kind::Limit,
+                "replay_budget_exhausted",
+                "The replay used its CPU or read budget",
+            )
+            .into());
+        }
+        while run.pending.len() < batch && !matches!(run.source, Source::Done) {
+            run.fetch(engine).await?;
+        }
+        if run.done() {
+            return Ok(Outcome::Finished);
+        }
+        let deliveries = run.progress["deliveries"].as_u64().unwrap_or(0);
+        if deliveries >= limits.max_deliveries {
+            return Err(fault_msg(
+                Kind::Limit,
+                "replay_delivery_limit",
+                &format!(
+                    "A replay makes at most {} deliveries",
+                    limits.max_deliveries
+                ),
+            )
+            .into());
+        }
+        let (events, clock) = run.take(batch);
+        let args = json!({"kind": "events", "subscription": run.request.name, "events": events,
+            "replay": {"id": id, "delivery": deliveries + 1, "clockMs": clock,
+                "sinceMs": run.request.since_ms, "untilMs": run.request.until_ms,
+                "simulated": true}});
+        let job_id = random_id();
+        let options = engine.options.clone();
+        let queued = engine.db.tx(|s| {
+            let Some(mut record) = s.replay(&account, &id)? else {
+                return Ok(false);
+            };
+            if record["status"] != "running" {
+                return Ok(false);
+            }
+            policy::check_queue(s, &options, &account, 1)?;
+            s.put_job(&Job::queued(
+                NewJob {
+                    id: Some(job_id.clone()),
+                    account: account.clone(),
+                    program: record["program"].as_str().unwrap_or_default().to_string(),
+                    version: record["version"].as_str().unwrap_or_default().to_string(),
+                    function: run.request.subscription.function.clone(),
+                    args: args.clone(),
+                    replay: Some(id.clone()),
+                    ..Default::default()
+                },
+                now_ms(),
+            ))?;
+            run.count("deliveries", 1);
+            merge_progress(&mut record, run);
+            record["lastExecution"] = job_id.clone().into();
+            s.put_replay(&account, &record)?;
+            Ok(true)
+        });
+        match queued {
+            Ok(true) => {}
+            Ok(false) => return Ok(Outcome::Stopped),
+            // The account's queue is full: wait for room, the delivery is retried.
+            Err(Error::Fault(f)) if f.0.code == "service_capacity" => {
+                let events = args["events"].as_array().cloned().unwrap_or_default();
+                let delivered = events.iter().filter(|e| e["kind"] != "gap").count() as u64;
+                let counted = run.progress["eventsDelivered"].as_u64().unwrap_or(0);
+                run.progress["eventsDelivered"] = counted.saturating_sub(delivered).into();
+                for (i, e) in events.into_iter().enumerate() {
+                    run.pending.insert(
+                        i,
+                        Pending {
+                            gap: e["kind"] == "gap",
+                            event: e,
+                            time: clock,
+                        },
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        last = Some(job_id);
+        engine.job_changed();
+    }
+}

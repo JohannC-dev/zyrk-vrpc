@@ -253,6 +253,11 @@ pub enum HostOp {
     Unsubscribe {
         name: String,
     },
+    /// `ctx.subscriptions.replay`: starts a history replay of this program
+    /// (same body as `POST /v1/programs/{p}/replay`), answered with its record.
+    Replay {
+        request: Value,
+    },
     Log {
         value: Value,
     },

@@ -160,7 +160,15 @@ impl Store {
             CREATE INDEX IF NOT EXISTS events_created ON events(created);
             CREATE TABLE IF NOT EXISTS event_heads(account TEXT PRIMARY KEY, head INTEGER NOT NULL,
               pruned INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);",
+            CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS replays(id TEXT PRIMARY KEY, account TEXT NOT NULL, program TEXT NOT NULL,
+              status TEXT NOT NULL, created INTEGER NOT NULL, ended INTEGER, body TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS replays_account ON replays(account, status, created);
+            CREATE TABLE IF NOT EXISTS replay_emits(seq INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
+              replay TEXT NOT NULL, created INTEGER NOT NULL, body TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS replay_emits_replay ON replay_emits(replay, seq);
+            CREATE INDEX IF NOT EXISTS jobs_replay ON jobs(json_extract(body,'$.replay'), status)
+              WHERE json_extract(body,'$.replay') IS NOT NULL;",
         )?;
         if version == 1 {
             // A workflow's order was MIN(rowid) of its jobs: keep it, stored.
@@ -709,12 +717,16 @@ impl Store {
                     params![job.account, job.id],
                 )?;
             }
-            let data = match job.status {
-                JobStatus::Succeeded => json!({"result": job.result, "logs": job.logs}),
-                JobStatus::Failed => json!({"error": job.error}),
-                _ => Value::Null,
-            };
-            self.emit(&job, job.status.as_str(), data)?;
+            // Replay jobs never reach the account stream: their records are
+            // read through the replay (`replay_jobs`).
+            if job.replay.is_none() {
+                let data = match job.status {
+                    JobStatus::Succeeded => json!({"result": job.result, "logs": job.logs}),
+                    JobStatus::Failed => json!({"error": job.error}),
+                    _ => Value::Null,
+                };
+                self.emit(&job, job.status.as_str(), data)?;
+            }
         }
         Ok(())
     }
@@ -732,9 +744,19 @@ impl Store {
         )? == 1)
     }
 
-    /// Appends an event to the account's private stream.
+    /// Appends an event to the account's private stream; a replay job's go
+    /// to its replay (`replay_emits`), never to the stream.
     pub fn emit(&self, job: &Job, kind: &str, data: Value) -> Result<()> {
         let created = now_ms();
+        if let Some(replay) = &job.replay {
+            let event = json!({"kind": kind, "executionId": job.id, "function": job.function,
+                "attempt": job.attempt, "createdAt": created, "data": data});
+            self.conn.execute(
+                "INSERT INTO replay_emits(account,replay,created,body) VALUES(?,?,?,?)",
+                params![job.account, replay, created, event.to_string()],
+            )?;
+            return Ok(());
+        }
         let event = json!({
             "kind": kind,
             "executionId": job.id,
@@ -967,6 +989,16 @@ impl Store {
         Ok(())
     }
 
+    /// History read outside an execution (replay sources): reads only.
+    pub fn measure_reads(&self, account: &str, bytes: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO measurements(account,day,reads) VALUES(?,?,?) ON CONFLICT(account,day)
+               DO UPDATE SET reads=reads+excluded.reads",
+            params![account, utc_day(now_ms()), bytes as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn measurements(&self, account: &str) -> Result<Value> {
         let mut stmt = self.conn.prepare(
             "SELECT day,attempts,cpu,wall,reads,outputs,read_ms FROM measurements WHERE account=? ORDER BY day DESC LIMIT 31",
@@ -1057,6 +1089,155 @@ impl Store {
             "DELETE FROM events WHERE created<?",
             params![now - STREAM_RETENTION_MS],
         )?;
+        self.purge_replays(now - DAY_MS)?;
+        Ok(())
+    }
+
+    // ---- replays ---------------------------------------------------------
+
+    pub fn put_replay(&self, account: &str, record: &Value) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO replays(id,account,program,status,created,ended,body) VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(id) DO UPDATE SET status=excluded.status, ended=excluded.ended, body=excluded.body",
+            params![
+                record["id"].as_str(),
+                account,
+                record["program"].as_str(),
+                record["status"].as_str(),
+                record["createdAt"].as_i64(),
+                record["endedAt"].as_i64(),
+                record.to_string()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn replay(&self, account: &str, id: &str) -> Result<Option<Value>> {
+        let body: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT body FROM replays WHERE account=? AND id=?",
+                params![account, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
+    }
+
+    /// Replays of an account (of one program), newest first.
+    pub fn replays(&self, account: &str, program: Option<&str>, limit: u32) -> Result<Vec<Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT body FROM replays WHERE account=?1 AND (?2 IS NULL OR program=?2)
+             ORDER BY created DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![account, program, limit], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Replays not finished yet, of every account.
+    pub fn unfinished_replays(&self) -> Result<Vec<(String, Value)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT account, body FROM replays WHERE status IN ('queued','running')")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (a, b) = row?;
+            out.push((a, serde_json::from_str(&b)?));
+        }
+        Ok(out)
+    }
+
+    /// `(running, started since `since`)` replays of an account.
+    pub fn replay_counts(&self, account: &str, since: i64) -> Result<(u32, u32)> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(SUM(status IN ('queued','running')),0), COALESCE(SUM(created>=?2),0)
+             FROM replays WHERE account=?1",
+            params![account, since],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    }
+
+    /// Whether a job of the replay is queued or running (children included).
+    pub fn replay_busy(&self, replay: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE json_extract(body,'$.replay')=?
+               AND status IN ('queued','running'))",
+            params![replay],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Executions of a replay, oldest first, after the `after`th.
+    pub fn replay_jobs(
+        &self,
+        account: &str,
+        replay: &str,
+        after: u32,
+        limit: u32,
+    ) -> Result<Vec<Job>> {
+        self.jobs_where(
+            "WHERE account=? AND json_extract(body,'$.replay')=? ORDER BY rowid LIMIT ? OFFSET ?",
+            params![account, replay, limit, after],
+        )
+    }
+
+    pub fn replay_emits(
+        &self,
+        account: &str,
+        replay: &str,
+        after: i64,
+        limit: u32,
+    ) -> Result<Vec<Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, body FROM replay_emits WHERE account=? AND replay=? AND seq>? ORDER BY seq LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![account, replay, after, limit], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (seq, body) = row?;
+            let mut v: Value = serde_json::from_str(&body)?;
+            v["seq"] = seq.into();
+            out.push(v);
+        }
+        Ok(out)
+    }
+
+    /// Adds an attempt's usage to its replay (`usage` of the record).
+    pub fn charge_replay(&self, replay: &str, usage: &crate::model::Usage) -> Result<()> {
+        self.conn.execute(
+            "UPDATE replays SET body=json_set(body,
+               '$.usage.cpuMs', COALESCE(json_extract(body,'$.usage.cpuMs'),0)+?2,
+               '$.usage.readBytes', COALESCE(json_extract(body,'$.usage.readBytes'),0)+?3,
+               '$.usage.readMs', COALESCE(json_extract(body,'$.usage.readMs'),0)+?4,
+               '$.usage.attempts', COALESCE(json_extract(body,'$.usage.attempts'),0)+1)
+             WHERE id=?1",
+            params![replay, usage.cpu_ms, usage.read_bytes as i64, usage.read_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Drops the replays ended before `before`, their sandboxed state and emits.
+    pub fn purge_replays(&self, before: i64) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT account, program, id FROM replays WHERE ended<?")?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map(params![before], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (account, program, id) in rows {
+            self.state_clear(&account, &crate::replay::state_owner(&program, &id))?;
+            self.conn
+                .execute("DELETE FROM replay_emits WHERE replay=?", params![id])?;
+            self.conn
+                .execute("DELETE FROM replays WHERE id=?", params![id])?;
+        }
         Ok(())
     }
 

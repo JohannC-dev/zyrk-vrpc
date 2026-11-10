@@ -171,6 +171,11 @@ pub struct Job {
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<String>,
+    /// The history replay this job belongs to (`crate::replay`): sandboxed
+    /// state, emits kept apart from the account stream. Inherited by
+    /// continuations, children and completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<String>,
     pub usage: Usage,
     pub logs: Vec<Value>,
     pub status: JobStatus,
@@ -208,6 +213,7 @@ pub struct NewJob {
     pub parent: Option<String>,
     pub on_complete: Option<String>,
     pub subscription: Option<String>,
+    pub replay: Option<String>,
 }
 
 impl Job {
@@ -227,6 +233,7 @@ impl Job {
             on_complete: input.on_complete,
             parent: input.parent,
             subscription: input.subscription,
+            replay: input.replay,
             usage: Usage::default(),
             logs: Vec::new(),
             status: JobStatus::Queued,
@@ -250,6 +257,7 @@ impl Job {
                 version: self.version.clone(),
                 workflow: Some(self.workflow.clone()),
                 parent: Some(self.id.clone()),
+                replay: input.replay.or_else(|| self.replay.clone()),
                 ..input
             },
             now,
@@ -332,6 +340,7 @@ impl Job {
             "attempt": self.attempt,
             "createdAt": self.created_at,
             "usage": self.usage,
+            "replay": self.replay,
         })
     }
 }
@@ -734,6 +743,8 @@ pub struct Options {
     /// `authorize_ms` it stays under the gateway's 30 s proxy timeout
     /// (`functions_controller.ex`, `receive_timeout: 30_000`).
     pub deploy_ms: u64,
+    /// History replays (`crate::replay`).
+    pub replay: crate::replay::ReplayLimits,
 }
 
 impl Default for Options {
@@ -755,6 +766,7 @@ impl Default for Options {
             verdict_schedule_ms: 500,
             authorize_ms: 4_000,
             deploy_ms: 25_000,
+            replay: Default::default(),
         }
     }
 }

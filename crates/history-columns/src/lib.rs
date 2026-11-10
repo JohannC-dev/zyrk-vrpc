@@ -559,6 +559,15 @@ impl HistoryReader for ColumnsReader {
         .map_err(read_error)
     }
 
+    fn token_info(&self, mint: &str) -> Result<Value, ReadError> {
+        let mut s = Store::open(&self.dir).map_err(read_error)?;
+        match &self.open {
+            Some(o) => query::token_info_live(&mut s, o.curves(), mint),
+            None => query::token_info(&mut s, mint),
+        }
+        .map_err(read_error)
+    }
+
     fn volume_search(&self, params: &[(String, String)]) -> Result<Value, ReadError> {
         let s = Store::open(&self.dir).map_err(read_error)?;
         let p: query::Params = params.iter().cloned().collect();

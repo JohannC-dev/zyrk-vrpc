@@ -497,7 +497,8 @@ pub struct ReadError {
     /// - `volume_search`: also `invalid_parameter`, `invalid_limit`,
     ///   `invalid_amount`, `invalid_cursor`, `usd_volume_unavailable`
     ///   (program) and `query_work_limit` (limit);
-    /// - `token_totals`: also `query_work_limit` (limit).
+    /// - `token_totals`: also `query_work_limit` (limit);
+    /// - `token_info`: nothing else.
     pub code: String,
     pub message: String,
     pub retry_after_ms: Option<u64>,
@@ -509,6 +510,19 @@ pub trait HistoryReader: Send + Sync {
     /// Small results keep their current JSON shape (`/v1/tokens/{mint}/totals`).
     fn token_totals(&self, mint: &str, quote: Option<&str>)
     -> Result<serde_json::Value, ReadError>;
+    /// Same JSON as `/v1/tokens/{mint}/info`: latest known metadata and the
+    /// creation, no volumes. Readers that can should answer it without a scan;
+    /// the default takes the same fields from `token_totals`.
+    fn token_info(&self, mint: &str) -> Result<serde_json::Value, ReadError> {
+        let t = self.token_totals(mint, None)?;
+        Ok(serde_json::json!({
+            "mint": mint,
+            "known": t["known"].as_bool().unwrap_or(false),
+            "createdMs": t["sinceCreation"]["createdMs"],
+            "creation": t["creation"],
+            "metadata": t["metadata"],
+        }))
+    }
     /// Same params and page shape as `/v1/volume/search`.
     fn volume_search(&self, params: &[(String, String)]) -> Result<serde_json::Value, ReadError>;
 }

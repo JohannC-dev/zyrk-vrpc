@@ -120,6 +120,7 @@ impl Engine {
             deploying: Mutex::new(HashSet::new()),
         });
         engine.recover()?;
+        crate::replay::recover(&engine)?;
         Ok(engine)
     }
 

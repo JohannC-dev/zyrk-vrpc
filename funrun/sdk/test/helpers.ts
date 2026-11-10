@@ -167,6 +167,13 @@ export async function runFunction(
       walletTrades: (wallet, q) => select((r) => r.trader === wallet, q),
       tokenTrades: (mint, q) => select((r) => r.mint === mint, q),
       tokenTotals: async () => ({}),
+      tokenInfo: async (mint) => ({
+        mint,
+        known: false,
+        createdMs: null,
+        creation: null,
+        metadata: null,
+      }),
       volumeSearch: async function* () {},
     },
     state: {
@@ -201,7 +208,13 @@ export async function runFunction(
       result: async (id) => jobs.get(id) ?? { id, status: "expired" },
       continue: async () => "next",
     },
-    subscriptions: { set: async () => {}, remove: async () => {} },
+    subscriptions: {
+      set: async () => {},
+      remove: async () => {},
+      replay: async () => {
+        throw new Error("no replay in the in-memory runner");
+      },
+    },
     invoke: async (name, a) =>
       json(await program.functions[name]!(ctx, json(a))),
     log: async () => {},

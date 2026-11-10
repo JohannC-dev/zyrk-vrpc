@@ -330,6 +330,43 @@ export interface MarketColumns {
 }
 
 /**
+ * Latest known token metadata (`/v1/tokens/{mint}/info`, also `metadata` of
+ * `tokenTotals`): provider values copied verbatim from the newest row of the
+ * mint that is cheap to reach, `null` when the row lacks them.
+ */
+export type TokenMetadata = {
+  readonly name: string | null;
+  readonly symbol: string | null;
+  readonly uri: string | null;
+  /** Provider value in token units (may be fractional). */
+  readonly supply: number | null;
+  readonly decimals: number | null;
+  readonly tokenProgram: string | null;
+  readonly mintAuthority: string | null;
+  readonly freezeAuthority: string | null;
+  readonly quoteMint: string | null;
+  readonly quoteName: string | null;
+  readonly quoteSymbol: string | null;
+  readonly quoteUri: string | null;
+  /** Time, slot and signature of the row the values come from. */
+  readonly asOfMs: number | null;
+  readonly slot: number | null;
+  readonly signature: string | null;
+  /** `"open"`: the hour being written; `"sealed"`: a stored hour. */
+  readonly source: "sealed" | "open";
+};
+
+/** `ctx.data.tokenInfo`: metadata and creation, no volumes. */
+export type TokenInfo = {
+  readonly mint: Address;
+  readonly known: boolean;
+  /** `null` when the creation is not in the first retained block. */
+  readonly createdMs: number | null;
+  readonly creation: Json;
+  readonly metadata: TokenMetadata | null;
+};
+
+/**
  * Parameters of `/v1/volume/search`, with the same names and units
  * (`since`/`until` in **seconds**, multiples of 60). Paging is handled by
  * `ctx.data.volumeSearch`: there is no `cursor`.
@@ -538,14 +575,24 @@ export interface PoolEvent {
 }
 
 export type SubscriptionEvent =
-  | { readonly kind: "trade"; readonly operation: MarketOperation }
-  | { readonly kind: "poolEvent"; readonly event: PoolEvent }
+  | {
+      readonly kind: "trade";
+      readonly operation: MarketOperation;
+      /** Replays only: the chain position is unknown, provider order used. */
+      readonly orderFallback?: true;
+    }
+  | {
+      readonly kind: "poolEvent";
+      readonly event: PoolEvent;
+      readonly orderFallback?: true;
+    }
   | {
       readonly kind: "volume";
       readonly operation: MarketOperation;
       /** With `windowMs` only: the window and its volume after this trade. */
       readonly windowMs?: number;
       readonly windowQuoteRaw?: string;
+      readonly orderFallback?: true;
     }
   | { readonly kind: "interval"; readonly scheduledAt: number }
   | { readonly kind: "priceVariation"; readonly signal: Json }
@@ -555,7 +602,8 @@ export type SubscriptionEvent =
       /**
        * `retention`, `replay_limit`, `missing_events`, `source_reset`,
        * `price_coverage`, `window_not_observed` (windowed `volume`: trades
-       * whose window was not observed)…
+       * whose window was not observed)…; replays: `history_gap`,
+       * `not_sealed` (with `fromMs`, `toMs`).
        */
       readonly reason: string;
       readonly [field: string]: unknown;
@@ -566,6 +614,70 @@ export interface Delivery {
   readonly kind: "events";
   readonly subscription: string;
   readonly events: readonly SubscriptionEvent[];
+  /** Present only in a replay: the simulated clock and the replay. */
+  readonly replay?: ReplayInfo;
+}
+
+/** `Delivery.replay`: what a replayed delivery adds. */
+export interface ReplayInfo {
+  readonly id: string;
+  /** 1 for the first delivery of the replay. */
+  readonly delivery: number;
+  /** Simulated time: the time of the last event of this delivery. */
+  readonly clockMs: number;
+  readonly sinceMs: number;
+  readonly untilMs: number;
+  readonly simulated: true;
+}
+
+/** The time a handler should use: simulated in a replay, real in live. */
+export function deliveryNow(delivery: Delivery): number {
+  return delivery.replay?.clockMs ?? Date.now();
+}
+
+/** Body of `ctx.subscriptions.replay` and `POST programs/{p}/replay`. */
+export interface ReplayRequest {
+  /** The same spec as a live subscription (`recovery` is optional here). */
+  readonly subscription: Omit<Subscription, "recovery"> & {
+    readonly recovery?: Subscription["recovery"];
+  };
+  readonly sinceMs: number;
+  /** In the past; window up to 24 h with tokens, 1 h for every token. */
+  readonly untilMs: number;
+  /**
+   * Up to 100 tokens when the trigger names none; neither: every token.
+   */
+  readonly mints?: readonly Address[];
+  /** `subscription` of the deliveries (default `"replay"`). */
+  readonly name?: string;
+  readonly speed?: "max";
+}
+
+export interface ReplayRecord {
+  readonly id: string;
+  readonly program: string;
+  readonly status: "running" | "succeeded" | "failed" | "cancelled";
+  readonly sinceMs: number;
+  readonly untilMs: number;
+  readonly progress: {
+    readonly simulatedMs: number;
+    /** 0 to 1. */
+    readonly fraction: number;
+    readonly eventsRead: number;
+    readonly eventsDelivered: number;
+    readonly deliveries: number;
+    readonly gaps: number;
+    readonly orderFallbacks: number;
+    readonly historyReadBytes: number;
+  };
+  readonly usage: {
+    readonly cpuMs: number;
+    readonly readBytes: number;
+    readonly attempts: number;
+  };
+  readonly error: { readonly code: string; readonly message: string } | null;
+  readonly lastExecution: string | null;
+  readonly [field: string]: unknown;
 }
 
 /** Arguments of an `onComplete` handler. */
@@ -609,8 +721,13 @@ export interface Context {
     walletTrades(wallet: Address, query: TradeQuery): AsyncIterable<HourBatch>;
     /** Trades of a token, one hour per batch, oldest first. */
     tokenTrades(mint: Address, query: TradeQuery): AsyncIterable<HourBatch>;
-    /** Same JSON as `/v1/tokens/{mint}/totals`. */
+    /** Same JSON as `/v1/tokens/{mint}/totals` (with `metadata`). */
     tokenTotals(mint: Address, options?: { quote?: Address }): Promise<Json>;
+    /**
+     * Same JSON as `/v1/tokens/{mint}/info`: latest known metadata and the
+     * creation, at most two blocks read (no volumes).
+     */
+    tokenInfo(mint: Address): Promise<TokenInfo>;
     /** Pages of `/v1/volume/search`, in its JSON shape. */
     volumeSearch(params: VolumeSearchParams): AsyncIterable<Json>;
   };
@@ -644,6 +761,11 @@ export interface Context {
   readonly subscriptions: {
     set(name: string, subscription: Subscription): Promise<void>;
     remove(name: string): Promise<void>;
+    /**
+     * Replays history to a function of this program, in the live delivery
+     * format (see `docs/FUNCTIONS.md`, Replay). Refused inside a replay.
+     */
+    replay(request: ReplayRequest): Promise<ReplayRecord>;
   };
   /** Calls another function of this program now, in this execution and budget. */
   invoke(name: string, args: JsonInput): Promise<Json>;

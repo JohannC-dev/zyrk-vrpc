@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 use crate::error::Fault;
 use crate::upstream::{
-    EventPage, LeaseResult, MarketEvent, PriceBinding, PriceItem, PricePage, PriceRule, Upstream,
+    EventPage, LeaseResult, MarketEvent, PriceBinding, PriceItem, PricePage, PriceRule,
+    ReplayQuery, Upstream,
 };
 
 pub type Hook = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
@@ -42,6 +43,19 @@ pub struct FakeState {
     pub refuse: HashMap<String, String>,
     /// When set, renewals fail with this fault.
     pub renew_error: Option<Fault>,
+    /// History of `replay_events`, in replay order (live publication JSON
+    /// without `publishSeq`), filtered by window and `mints`.
+    pub history: Vec<Value>,
+    /// `coverage` of the first replay page (default: complete).
+    pub history_coverage: Option<Value>,
+    /// `hours` of every replay page.
+    pub history_hours: Vec<Value>,
+    /// Answer of `replay_prices`.
+    pub replay_prices: Option<Value>,
+    /// Queries received by `replay_events`.
+    pub replay_queries: Vec<ReplayQuery>,
+    /// When set, `replay_events` fails with this fault.
+    pub replay_error: Option<Fault>,
 }
 
 #[derive(Default)]
@@ -237,6 +251,53 @@ impl Upstream for FakeUpstream {
             });
         }
         Ok(out)
+    }
+
+    async fn replay_events(&self, query: &ReplayQuery) -> Result<Value, Fault> {
+        run_hook(&self.events_hook).await;
+        let mut state = self.state();
+        state.replay_queries.push(query.clone());
+        if let Some(error) = &state.replay_error {
+            return Err(error.clone());
+        }
+        let from: usize = query
+            .cursor
+            .as_deref()
+            .map_or(0, |c| c.parse().expect("fake replay cursor"));
+        let keep = |e: &Value| {
+            let t = e["time"]["ms"].as_i64().unwrap_or(0);
+            (query.since_ms..query.until_ms).contains(&t)
+                && query
+                    .mints
+                    .as_ref()
+                    .is_none_or(|m| m.iter().any(|m| e["mint"] == m.as_str()))
+        };
+        let selected: Vec<&Value> = state.history.iter().filter(|e| keep(e)).collect();
+        let to = (from + query.limit as usize).min(selected.len());
+        let items: Vec<Value> = selected[from..to].iter().map(|v| (*v).clone()).collect();
+        let next = (to < selected.len()).then(|| to.to_string());
+        let coverage = if query.cursor.is_none() {
+            state
+                .history_coverage
+                .clone()
+                .unwrap_or_else(|| json!({"complete": true, "gaps": []}))
+        } else {
+            Value::Null
+        };
+        Ok(
+            json!({"items": items, "nextCursor": next, "coverage": coverage,
+            "hours": state.history_hours, "retentionHorizonMs": 0,
+            "sealedUntilMs": i64::MAX / 2}),
+        )
+    }
+
+    async fn replay_prices(&self, query: &ReplayQuery, _rule: &Value) -> Result<Value, Fault> {
+        let mut state = self.state();
+        state.replay_queries.push(query.clone());
+        Ok(state
+            .replay_prices
+            .clone()
+            .unwrap_or_else(|| json!({"items": [], "truncated": false})))
     }
 
     async fn release_price_leases(&self, ids: &[String]) -> Result<(), Fault> {

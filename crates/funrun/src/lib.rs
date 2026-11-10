@@ -12,6 +12,7 @@ pub mod model;
 pub mod policy;
 pub mod pool_events;
 pub mod prices;
+pub mod replay;
 pub mod round_robin;
 pub mod sandbox;
 pub mod server;

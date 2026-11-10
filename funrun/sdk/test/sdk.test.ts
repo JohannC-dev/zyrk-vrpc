@@ -10,6 +10,7 @@ import {
   compareChainOrder,
   compareTradeIds,
   defineProgram,
+  deliveryNow,
   isCompletion,
   isDelivery,
   isFinal,
@@ -197,6 +198,11 @@ test("types: a full 0.2 program type-checks", async () => {
           }
           for await (const page of ctx.data.volumeSearch({ since: 0, until: 3600, min: "10" })) void page;
           const totals = await ctx.data.tokenTotals("m", { quote: "q" });
+          const info = await ctx.data.tokenInfo("m");
+          const symbol: string | null = info.metadata?.symbol ?? null;
+          const source: "sealed" | "open" | undefined = info.metadata?.source;
+          const created: number | null = info.createdMs;
+          await ctx.emit({ info, symbol, source: source ?? null, created });
           const id = await ctx.jobs.start({ function: "on", args: { seen }, onComplete: "on" });
           const results: JobResult[] = await ctx.jobs.wait([id], { timeoutMs: 1000 });
           const one = await ctx.jobs.result(id);
@@ -208,6 +214,47 @@ test("types: a full 0.2 program type-checks", async () => {
           console.log(new TextEncoder().encode("x"), structuredClone({ a: 1 }));
           crypto.getRandomValues(new Uint8Array(4));
           return ctx.jobs.continue({ cursor: ctx.execution.workflow });
+        },
+      },
+    });
+  `);
+});
+
+test("replayed deliveries carry the simulated clock", () => {
+  const live = { kind: "events" as const, subscription: "s", events: [] };
+  const before = Date.now();
+  assert.ok(deliveryNow(live) >= before);
+  const replayed = {
+    ...live,
+    replay: {
+      id: "r",
+      delivery: 1,
+      clockMs: 1_700_000_000_000,
+      sinceMs: 0,
+      untilMs: 1,
+      simulated: true as const,
+    },
+  };
+  assert.equal(deliveryNow(replayed), 1_700_000_000_000);
+  assert.ok(isDelivery(replayed));
+});
+
+test("types: replays take a live subscription spec", async () => {
+  await accepts(`
+    import { defineProgram, deliveryNow, isDelivery, type ReplayRecord } from "@johannc-dev/zyrk";
+    export default defineProgram({
+      functions: {
+        async on(ctx, args) {
+          if (isDelivery(args)) {
+            const now: number = deliveryNow(args);
+            for (const e of args.events) if (e.kind === "trade" && e.orderFallback) void now;
+            if (args.replay) void args.replay.clockMs;
+          }
+          const r: ReplayRecord = await ctx.subscriptions.replay({
+            subscription: { function: "on", trigger: { kind: "volume", thresholdRaw: "100", windowMs: 60000 } },
+            mints: ["a", "b"], sinceMs: 0, untilMs: 3600000, speed: "max",
+          });
+          return r.id;
         },
       },
     });

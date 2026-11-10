@@ -305,6 +305,10 @@
           const quote = rawQuote !== undefined ? StringCtor(rawQuote) : null;
           return N.totals(mint, quote);
         },
+        tokenInfo: async (mint) => {
+          if (typeof mint !== "string") throw fail("invalid_argument", "Expected a mint address");
+          return N.info(mint);
+        },
         volumeSearch,
       }),
       state: freeze({
@@ -334,6 +338,7 @@
       subscriptions: freeze({
         set: (name, subscription) => call({ Subscribe: { name, subscription } }),
         remove: (name) => call({ Unsubscribe: { name } }),
+        replay: (request) => call({ Replay: { request } }),
       }),
       invoke,
       log: (value) => call({ Log: { value: value === undefined ? null : value } }),
