@@ -728,6 +728,17 @@ const httpStorageArea = (
   const objectPath = (key: string) => `${area}/${storageKeyPath(key)}`;
   return {
     get: async (key, options = {}) => {
+      // `bytes=N-(N-1)` is no range: the server would send the whole
+      // object. Zero bytes are read without downloading anything (only the
+      // head, to answer null for a missing object).
+      if (options.length === 0) {
+        const response = await call("HEAD", objectPath(key), {
+          signal: options.signal,
+        });
+        if (response.status === 404) return null;
+        if (!response.ok) return fail(response);
+        return { ...headOf(key, response), body: new Uint8Array(0) };
+      }
       const headers: Record<string, string> = {};
       if (options.offset !== undefined || options.length !== undefined) {
         const start = options.offset ?? 0;

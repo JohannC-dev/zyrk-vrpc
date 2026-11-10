@@ -126,6 +126,15 @@ test("storage over HTTP: put, get, ranges, head, list, usage, delete", async () 
     },
     { type: "text/csv", meta: { source: "me" }, size: 8, etag: "e1" },
   );
+  // Zero bytes: nothing is downloaded (a HEAD, never a whole-object GET).
+  paths.length = 0;
+  const none = await area.get("in/data set.csv", { offset: 4, length: 0 });
+  assert.equal(none!.body.length, 0);
+  assert.equal(none!.size, 8);
+  assert.deepEqual(paths, [
+    "HEAD /v1/functions/storage/short/in/data%20set.csv",
+  ]);
+  assert.equal(await area.get("nope", { length: 0 }), null);
   const part = await area.get("in/data set.csv", { offset: 4, length: 3 });
   assert.equal(new TextDecoder().decode(part!.body), "1,2");
   assert.equal(part!.size, 8);
