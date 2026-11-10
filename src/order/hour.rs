@@ -49,7 +49,16 @@ impl BlockSource for sqd::Parallel {
         sqd::Parallel::blocks(self, from, to, f)
     }
     fn fetch_stats(&self) -> Value {
-        serde_json::to_value(self.stats()).unwrap_or(Value::Null)
+        let mut v = serde_json::to_value(self.stats()).unwrap_or(Value::Null);
+        v["deliver_seconds"] = self.deliver_seconds.into();
+        v["rounds"] = self.rounds.into();
+        v["per_fetcher_seconds"] = self
+            .portals
+            .iter()
+            .map(|p| p.stats.seconds)
+            .collect::<Vec<_>>()
+            .into();
+        v
     }
     fn exact_coverage(&self) -> bool {
         true

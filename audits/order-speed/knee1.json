@@ -1,0 +1,1 @@
+{"fetch":{"blocks":4800,"busy":{"529":1},"bytes":197826929,"decode_seconds":27.74042497699999,"requests":6,"retries":1,"seconds":98.435500738,"ttfb_seconds":2.122175929,"wire_bytes":112542485},"per_fetcher_seconds":[98.435500738],"seconds":98.468974089}

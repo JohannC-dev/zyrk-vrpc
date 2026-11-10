@@ -1,0 +1,2 @@
+{"name":"2026-11-07-14","rows":953539,"file_bytes":1125521,"read_seconds":43.320546215,"seconds":47.751019512,"stats":{"rows":953539,"known":953463,"by_signature":0,"ambiguous":12491,"amount_differs":0,"no_match":4,"not_covered":0,"not_finalized":66,"no_key":6,"trade_ops_known":969097,"trade_ops":969169,"chain_trades_unmatched":296,"chain_trades":948770,"creator_fees":1289,"creator_fees_known":1289,"creator_fees_amount_differs":0},"fetch":null}
+{"failed":0,"files_read":3,"not_covered":0,"ordered_hours":1}

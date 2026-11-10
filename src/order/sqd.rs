@@ -26,6 +26,12 @@ const MAX_SKIPPED_RUN: u64 = 150;
 
 /// The query for slots `from..=to`.
 pub fn query(from: u64, to: u64, parent: Option<&str>) -> Value {
+    query_with(from, to, parent, false)
+}
+
+/// `minimal`: without the signatures (only the live join by signature, while
+/// `sigs.bin` exists, needs them) nor `isCommitted` (already filtered).
+pub fn query_with(from: u64, to: u64, parent: Option<&str>, minimal: bool) -> Value {
     let mut q = json!({
         "type": "solana", "fromBlock": from, "toBlock": to, "includeAllBlocks": true,
         "fields": {
@@ -37,10 +43,29 @@ pub fn query(from: u64, to: u64, parent: Option<&str>) -> Value {
         "instructions": [{"programId": [pump_decode::PUMP_FUN, pump_decode::PUMP_SWAP],
                           "d8": [EVENT_TAG], "isCommitted": true, "transaction": true}]
     });
+    if minimal {
+        q["fields"]["transaction"] = json!({"transactionIndex": true, "feePayer": true});
+        q["fields"]["instruction"] = json!({"transactionIndex": true, "instructionAddress": true,
+                                            "programId": true, "data": true});
+    }
     if let Some(p) = parent {
         q["parentBlockHash"] = p.into();
     }
     q
+}
+
+/// Counts the bytes read through it (bytes on the wire when compressed).
+pub struct Counting<R> {
+    inner: R,
+    pub n: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+impl<R: std::io::Read> std::io::Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let k = self.inner.read(buf)?;
+        self.n
+            .fetch_add(k as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(k)
+    }
 }
 
 /// A block of a portal response.
@@ -135,7 +160,15 @@ pub struct FetchStats {
     pub blocks: u64,
     /// Decompressed JSON bytes received.
     pub bytes: u64,
+    /// Bytes on the wire (compressed when `zstd`).
+    pub wire_bytes: u64,
     pub seconds: f64,
+    /// Waiting for response headers (portal preparing the batch), summed.
+    pub ttfb_seconds: f64,
+    /// JSON parse and event decoding, summed.
+    pub decode_seconds: f64,
+    /// Overload answers by status.
+    pub busy: std::collections::BTreeMap<u16, u64>,
 }
 
 pub struct Portal {
@@ -145,6 +178,11 @@ pub struct Portal {
     /// Longest wait on an overloaded portal before giving up.
     pub max_wait: Duration,
     pub stats: FetchStats,
+    /// Ask for zstd transport (the portal does not compress with gzip).
+    pub zstd: bool,
+    /// Ask for the minimal fields (`query_with`).
+    pub minimal: bool,
+    wire: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Portal {
@@ -165,6 +203,9 @@ impl Portal {
             decoder: Decoder::new(),
             max_wait: Duration::from_secs(1800),
             stats: FetchStats::default(),
+            zstd: std::env::var_os("ORDER_SQD_IDENTITY").is_none(),
+            minimal: std::env::var_os("ORDER_SQD_MINIMAL").is_some(),
+            wire: Default::default(),
         })
     }
 
@@ -211,19 +252,39 @@ impl Portal {
         from: u64,
         to: u64,
         parent: Option<&str>,
-    ) -> Result<Option<ureq::BodyReader<'static>>> {
+    ) -> Result<Option<Box<dyn std::io::Read + Send>>> {
         let url = format!("{}/finalized-stream", self.base);
         let started = Instant::now();
         loop {
             self.stats.requests += 1;
-            let wait = match self.agent.post(&url).send_json(query(from, to, parent)) {
+            let t = Instant::now();
+            let req = self.agent.post(&url).header(
+                "Accept-Encoding",
+                if self.zstd { "zstd" } else { "identity" },
+            );
+            let sent = req.send_json(query_with(from, to, parent, self.minimal));
+            self.stats.ttfb_seconds += t.elapsed().as_secs_f64();
+            let wait = match sent {
                 Ok(r) => {
                     let code = r.status().as_u16();
+                    if code != 200 && code != 204 {
+                        *self.stats.busy.entry(code).or_default() += 1;
+                    }
                     match code {
                         200 => {
-                            return Ok(Some(
-                                r.into_body().into_with_config().limit(BODY_LIMIT).reader(),
-                            ));
+                            let compressed = r
+                                .headers()
+                                .get("content-encoding")
+                                .is_some_and(|v| v.as_bytes() == b"zstd");
+                            let raw = Counting {
+                                inner: r.into_body().into_with_config().limit(BODY_LIMIT).reader(),
+                                n: self.wire.clone(),
+                            };
+                            return Ok(Some(if compressed {
+                                Box::new(zstd::stream::read::Decoder::new(raw)?)
+                            } else {
+                                Box::new(raw)
+                            }));
                         }
                         204 => return Ok(None),
                         409 => bail!(
@@ -299,8 +360,10 @@ impl Portal {
                     continue;
                 }
                 self.stats.bytes += line.len() as u64 + 1;
+                let td = Instant::now();
                 let v: Value = serde_json::from_str(&line)?;
                 let b = decode_block(&v, &self.decoder)?;
+                self.stats.decode_seconds += td.elapsed().as_secs_f64();
                 ensure!(
                     b.slot >= next && b.slot <= to,
                     "portal: block {} outside {next}..={to}",
@@ -348,6 +411,7 @@ impl Portal {
             }
         }
         self.stats.seconds += t0.elapsed().as_secs_f64();
+        self.stats.wire_bytes = self.wire.load(std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }
@@ -358,6 +422,9 @@ impl Portal {
 /// handed over in slot order.
 pub struct Parallel {
     pub portals: Vec<Portal>,
+    /// Time spent handing blocks over (matching), fetchers idle meanwhile.
+    pub deliver_seconds: f64,
+    pub rounds: u64,
 }
 
 impl Parallel {
@@ -365,6 +432,8 @@ impl Parallel {
         ensure!((1..=8).contains(&n), "between 1 and 8 fetchers");
         Ok(Parallel {
             portals: (0..n).map(|_| Portal::new(base)).collect::<Result<_>>()?,
+            deliver_seconds: 0.0,
+            rounds: 0,
         })
     }
 
@@ -422,6 +491,8 @@ impl Parallel {
                 .map(|h| h.join().unwrap_or_else(|_| bail!("fetcher panicked")))
                 .collect()
         });
+        self.rounds += 1;
+        let t = Instant::now();
         for part in parts {
             for b in part? {
                 if let Some(h) = last.as_ref() {
@@ -435,6 +506,7 @@ impl Parallel {
                 f(b)?;
             }
         }
+        self.deliver_seconds += t.elapsed().as_secs_f64();
         Ok(())
     }
 
@@ -445,6 +517,12 @@ impl Parallel {
             s.retries += p.stats.retries;
             s.blocks += p.stats.blocks;
             s.bytes += p.stats.bytes;
+            s.wire_bytes += p.stats.wire_bytes;
+            s.ttfb_seconds += p.stats.ttfb_seconds;
+            s.decode_seconds += p.stats.decode_seconds;
+            for (k, v) in &p.stats.busy {
+                *s.busy.entry(*k).or_default() += v;
+            }
             s.seconds = s.seconds.max(p.stats.seconds);
         }
         s

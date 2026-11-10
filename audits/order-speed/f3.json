@@ -1,0 +1,4 @@
+{"blocks":656,"bytes":1748242,"hour":"2026-11-07-13.466537338","seconds":80.429485083}
+{"blocks":16825,"bytes":39632454,"hour":"2026-11-07-14","seconds":350.704221559}
+{"blocks":470,"bytes":1431716,"hour":"2026-11-07-15.466554832","seconds":351.88309224}
+{"fetch":{"blocks":18199,"busy":{"529":24},"bytes":911152411,"decode_seconds":129.50299070699995,"requests":61,"retries":24,"seconds":268.144405819,"ttfb_seconds":15.671484608,"wire_bytes":521303936},"seconds":351.889477066}

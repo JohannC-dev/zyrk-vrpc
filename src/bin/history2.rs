@@ -2196,6 +2196,8 @@ fn main() -> Result<()> {
             maintenance::build_wallet_files(Path::new(&v[2]), &a)
         }
         Some("order-hours") if v.len() >= 3 => order::order_hours(Path::new(&v[2]), &a),
+        Some("order-fetch") => order::order_fetch(&a),
+        Some("order-ingest") if v.len() >= 3 => order::order_ingest(Path::new(&v[2]), &a),
         Some("recompress") if v.len() >= 3 => maintenance::recompress(Path::new(&v[2]), &a),
         Some("drop-wallet-tables") if v.len() >= 3 => {
             maintenance::drop_wallet_tables(Path::new(&v[2]), &a)

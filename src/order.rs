@@ -1229,6 +1229,7 @@ impl OrderReader {
 
 pub mod hour;
 pub mod sqd;
+pub mod summary;
 
 #[cfg(test)]
 mod tests;
