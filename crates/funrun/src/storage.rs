@@ -311,7 +311,34 @@ fn full() -> Error {
     unavailable_not_retried("User storage is full on this server; try again later")
 }
 
-fn quota_error(area: StorageArea, quota: u64) -> Error {
+/// Separates an account from the replay whose storage space it names
+/// (account ids never hold `#`).
+const SCRATCH: &str = "#replay:";
+
+/// The storage space of a replay (`crate::replay`): `ctx.storage` of its
+/// executions reads and writes there (all three areas, as usual), never
+/// the account's real objects. It counts in the account's `short` quota
+/// while the replay runs and is deleted when it ends
+/// ([`UserStorage::drop_account`]; at start for replays a restart ended).
+pub fn scratch_account(account: &str, replay: &str) -> String {
+    format!("{account}{SCRATCH}{replay}")
+}
+
+/// The account of a replay's storage space.
+fn scratch_owner(account: &str) -> Option<&str> {
+    account.split_once(SCRATCH).map(|(owner, _)| owner)
+}
+
+fn quota_error(account: &str, area: StorageArea, quota: u64) -> Error {
+    if scratch_owner(account).is_some() {
+        return storage_error(
+            StorageCode::QuotaExceeded,
+            &format!(
+                "A replay's storage counts in the short area of the account, limited to {quota} bytes; \
+                 delete objects you no longer need"
+            ),
+        );
+    }
     storage_error(
         StorageCode::QuotaExceeded,
         &format!(
@@ -1173,6 +1200,60 @@ impl UserStorage {
         Ok(Self::committed(conn, account, area)?.bytes + ledger.max(0) as u64)
     }
 
+    /// Committed and in-progress bytes (not `deleting`) of the replay
+    /// spaces of `owner`, every area, except the entry `blob`.
+    fn scratch_used(conn: &Connection, owner: &str, blob: &str) -> Result<u64> {
+        // Every `owner#…` sorts in [`owner#`, `owner$`): '$' follows '#'.
+        let (low, high) = (format!("{owner}#"), format!("{owner}$"));
+        let committed: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(bytes),0) FROM usage WHERE account>=?1 AND account<?2",
+            params![low, high],
+            |r| r.get(0),
+        )?;
+        let ledger: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(size),0) FROM ledger WHERE account>=?1 AND account<?2
+               AND blob<>?3 AND state<>'deleting'",
+            params![low, high, blob],
+            |r| r.get(0),
+        )?;
+        Ok(committed.max(0) as u64 + ledger.max(0) as u64)
+    }
+
+    /// The quota a write to `area` of `account` is checked against, and
+    /// the bytes already used against it (except the entry `blob`). The
+    /// `short` area of an account and its replays' spaces (all areas)
+    /// share the `short` quota.
+    fn quota_used(
+        &self,
+        conn: &Connection,
+        account: &str,
+        area: StorageArea,
+        blob: &str,
+    ) -> Result<(u64, u64)> {
+        let owner = match scratch_owner(account) {
+            Some(owner) => owner,
+            None if area == StorageArea::Short => account,
+            None => {
+                return Ok((
+                    self.options.area(area).quota_bytes,
+                    Self::used_except(conn, account, area, blob)?,
+                ));
+            }
+        };
+        let used = Self::used_except(conn, owner, StorageArea::Short, blob)?
+            + Self::scratch_used(conn, owner, blob)?;
+        Ok((self.options.short.quota_bytes, used))
+    }
+
+    /// [`Self::drop_expired`] of every area a write's quota counts.
+    fn drop_expired_shared(inner: &mut Inner, account: &str, area: StorageArea) -> Result<()> {
+        Self::drop_expired(inner, account, area)?;
+        match scratch_owner(account) {
+            Some(owner) => Self::drop_expired(inner, owner, StorageArea::Short),
+            None => Ok(()),
+        }
+    }
+
     fn live(
         conn: &Connection,
         account: &str,
@@ -1223,15 +1304,16 @@ impl UserStorage {
         {
             return Err(full());
         }
-        let quota = self.options.area(area).quota_bytes;
         let credit = replaced.min(to);
-        let over = |inner: &Inner| -> Result<bool> {
-            Ok(Self::used_except(&inner.conn, account, area, blob)? + to > quota + credit)
+        let over = |inner: &Inner| -> Result<(bool, u64)> {
+            let (quota, used) = self.quota_used(&inner.conn, account, area, blob)?;
+            Ok((used + to > quota + credit, quota))
         };
-        if over(inner)? {
-            Self::drop_expired(inner, account, area)?;
-            if over(inner)? {
-                return Err(quota_error(area, quota));
+        if over(inner)?.0 {
+            Self::drop_expired_shared(inner, account, area)?;
+            let (over, quota) = over(inner)?;
+            if over {
+                return Err(quota_error(account, area, quota));
             }
         }
         if inner.committed_total + inner.ledger_total + n > self.options.disk_cap_bytes {
@@ -1345,9 +1427,9 @@ impl UserStorage {
         );
         let cost = charge(size, upload.overhead, self.options.min_object_bytes);
         let limits = self.options.area(area).clone();
-        let quota = limits.quota_bytes;
         let mut inner = self.lock();
         let now = now_ms();
+        let quota = self.quota_used(&inner.conn, account, area, blob)?.0;
         type Old = Option<(String, i64, i64)>;
         let check = |inner: &Inner| -> Result<(Old, bool)> {
             let old: Old = inner
@@ -1359,17 +1441,17 @@ impl UserStorage {
                 )
                 .optional()?;
             let old_charge = old.as_ref().map_or(0, |o| o.1.max(0) as u64);
-            let used = Self::used_except(&inner.conn, account, area, blob)?;
+            let used = self.quota_used(&inner.conn, account, area, blob)?.1;
             // Exact, under the lock: committed + ledger never exceed the quota.
             Ok((old, used - old_charge.min(used) + cost > quota))
         };
         let (mut old, mut over) = check(&inner)?;
         if over {
-            Self::drop_expired(&mut inner, account, area)?;
+            Self::drop_expired_shared(&mut inner, account, area)?;
             (old, over) = check(&inner)?;
         }
         if over {
-            return Err(quota_error(area, quota));
+            return Err(quota_error(account, area, quota));
         }
         if old.is_none() {
             self.check_count(&mut inner, account, area, key, false)?;
@@ -1719,6 +1801,147 @@ impl UserStorage {
         Ok((objects, next))
     }
 
+    /// Deletes every object of `account` (a replay's space when the replay
+    /// ends), in batches; answers how many.
+    pub fn drop_account(&self, account: &str) -> Result<u64> {
+        let mut total = 0;
+        loop {
+            let deleted = {
+                let mut inner = self.lock();
+                let rows = Self::select_drops(
+                    &inner,
+                    "SELECT rowid,account,area,blob,charge FROM items WHERE account=? LIMIT ?",
+                    params![account, self.options.sweep_batch],
+                )?;
+                Self::drop_rows(&mut inner, &rows, now_ms())?;
+                rows.len() as u64
+            };
+            total += deleted;
+            if deleted < u64::from(self.options.sweep_batch) {
+                break;
+            }
+        }
+        self.finish_deletes()?;
+        Ok(total)
+    }
+
+    /// Deletes every replay space (at start: a restart ended every replay).
+    pub fn drop_scratch(&self) -> Result<()> {
+        let accounts: Vec<String> = {
+            let inner = self.lock();
+            let mut stmt = inner
+                .conn
+                .prepare("SELECT DISTINCT account FROM items WHERE instr(account, ?)>0")?;
+            stmt.query_map(params![SCRATCH], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        for account in accounts {
+            self.drop_account(&account)?;
+        }
+        Ok(())
+    }
+
+    /// Copies the live objects of `from_area` in `from` (a replay's space)
+    /// to `to_area` of `to` (the account), all of them or only `keys`
+    /// (absent ones skipped), counting in the quota of the target area as
+    /// any write: refused as a whole (`quota_exceeded`, nothing copied)
+    /// when they would not fit. Answers the objects and bytes copied.
+    pub fn copy_objects(
+        self: &Arc<Self>,
+        from: &str,
+        from_area: StorageArea,
+        to: &str,
+        to_area: StorageArea,
+        keys: Option<&[String]>,
+    ) -> Result<(u64, u64)> {
+        let selected: Vec<Head> = {
+            let inner = self.lock();
+            match keys {
+                Some(keys) => {
+                    let mut heads = Vec::with_capacity(keys.len());
+                    for key in keys {
+                        if let Some(head) = Self::live(&inner.conn, from, from_area, key)? {
+                            heads.push(head);
+                        }
+                    }
+                    heads
+                }
+                None => {
+                    let mut stmt = inner.conn.prepare(&format!(
+                        "SELECT {HEAD_COLUMNS} FROM items WHERE account=? AND area=? AND expires_at>? ORDER BY key"
+                    ))?;
+                    stmt.query_map(params![from, from_area.as_str(), now_ms()], head_row)?
+                        .collect::<rusqlite::Result<_>>()?
+                }
+            }
+        };
+        {
+            let inner = self.lock();
+            let min = self.options.min_object_bytes;
+            let mut cost = 0u64;
+            let mut credit = 0u64;
+            let mut new_keys = 0u64;
+            for head in &selected {
+                cost += charge(
+                    head.size,
+                    head.key.len() as u64 + metadata_bytes(&head.metadata),
+                    min,
+                );
+                let existing: Option<i64> = inner
+                    .conn
+                    .query_row(
+                        "SELECT charge FROM items WHERE account=? AND area=? AND key=?",
+                        params![to, to_area.as_str(), head.key],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match existing {
+                    Some(c) => credit += c.max(0) as u64,
+                    None => new_keys += 1,
+                }
+            }
+            let (quota, used) = self.quota_used(&inner.conn, to, to_area, "")?;
+            if used.saturating_sub(credit) + cost > quota {
+                return Err(quota_error(to, to_area, quota));
+            }
+            let max = self.options.area(to_area).max_objects;
+            if Self::committed(&inner.conn, to, to_area)?.objects + new_keys > max {
+                return Err(storage_error(
+                    StorageCode::QuotaExceeded,
+                    &format!(
+                        "The {} storage area holds at most {max} objects per account",
+                        to_area.as_str()
+                    ),
+                ));
+            }
+        }
+        let (mut objects, mut bytes) = (0, 0);
+        for head in selected {
+            let Some((head, mut file)) = self.open_object(from, from_area, &head.key)? else {
+                continue;
+            };
+            let options = PutOptions {
+                content_type: Some(head.content_type.clone()),
+                metadata: head.metadata.clone(),
+                ..PutOptions::default()
+            };
+            let mut upload = self.upload(to, to_area, &head.key, options, Some(head.size))?;
+            let mut left = head.size;
+            let mut buf = vec![0u8; STORAGE_CHUNK_BYTES.min(head.size.max(1)) as usize];
+            while left > 0 {
+                let n = left.min(buf.len() as u64) as usize;
+                file.read_exact(&mut buf[..n])
+                    .map_err(|e| io_fault("copy", e))?;
+                upload.write(&buf[..n])?;
+                left -= n as u64;
+            }
+            upload.commit()?;
+            objects += 1;
+            bytes += head.size;
+        }
+        Ok((objects, bytes))
+    }
+
     /// The ledger's `inspect` for one area of one account.
     pub fn usage(&self, account: &str, area: StorageArea) -> Result<LedgerUsage> {
         let inner = self.lock();
@@ -1763,7 +1986,20 @@ impl UserStorage {
     pub fn usage_json(&self, account: &str, area: StorageArea) -> Result<Value> {
         let u = self.usage(account, area)?;
         let limits = self.options.area(area);
+        // A replay's space and the account's short area share its quota.
+        let shared = scratch_owner(account).is_some() || area == StorageArea::Short;
+        let (quota, replay_bytes) = if shared {
+            let owner = scratch_owner(account).unwrap_or(account);
+            let inner = self.lock();
+            (
+                self.options.short.quota_bytes,
+                Self::scratch_used(&inner.conn, owner, "")?,
+            )
+        } else {
+            (limits.quota_bytes, 0)
+        };
         Ok(json!({
+            "replayBytes": replay_bytes,
             "area": area.as_str(),
             "initialized": true,
             "usedBytes": u.used_bytes,
@@ -1773,7 +2009,7 @@ impl UserStorage {
             "deletingBytes": u.deleting_bytes,
             "objects": u.objects,
             "reservations": u.reservations,
-            "quotaBytes": limits.quota_bytes,
+            "quotaBytes": quota,
             "ttlMs": limits.ttl_ms,
             "maxObjectBytes": self.options.max_object_bytes,
         }))
@@ -2651,6 +2887,107 @@ mod tests {
             s.head("acc", StorageArea::Durable, "position")
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn a_replay_space_is_apart_shares_the_short_quota_and_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path(), |o| o.short.quota_bytes = 100);
+        let scratch = scratch_account("acc", "r1");
+        put(&s, "acc", StorageArea::Short, "k", &[1; 39]).unwrap();
+        // Same key, other space: the account's object is untouched.
+        put(&s, &scratch, StorageArea::Long, "k", &[2; 39]).unwrap();
+        assert_eq!(
+            s.get("acc", StorageArea::Short, "k", 0, 1)
+                .unwrap()
+                .unwrap()
+                .1,
+            [1]
+        );
+        assert!(
+            s.get("acc", StorageArea::Long, "k", 0, 1)
+                .unwrap()
+                .is_none()
+        );
+        // 40 + 40 used of the account's 100 short bytes: 21 more do not fit,
+        // whether the replay or the account writes them.
+        let e = put(&s, &scratch, StorageArea::Durable, "d", &[0; 20]).unwrap_err();
+        assert_eq!(code(e), "quota_exceeded");
+        let e = put(&s, "acc", StorageArea::Short, "x", &[0; 20]).unwrap_err();
+        assert_eq!(code(e), "quota_exceeded");
+        assert_eq!(
+            s.usage_json("acc", StorageArea::Short).unwrap()["replayBytes"],
+            40
+        );
+        // The long area of the account keeps its own quota.
+        put(&s, "acc", StorageArea::Long, "l", &[0; 90]).unwrap();
+        // Copied to the account's durable area, then dropped.
+        assert_eq!(
+            s.copy_objects(
+                &scratch,
+                StorageArea::Long,
+                "acc",
+                StorageArea::Durable,
+                None
+            )
+            .unwrap(),
+            (1, 39)
+        );
+        assert_eq!(s.drop_account(&scratch).unwrap(), 1);
+        assert_eq!(
+            s.get("acc", StorageArea::Durable, "k", 0, 1)
+                .unwrap()
+                .unwrap()
+                .1,
+            [2]
+        );
+        put(&s, "acc", StorageArea::Short, "x", &[0; 20]).unwrap();
+        // Another replay's leftovers are dropped at start.
+        put(
+            &s,
+            &scratch_account("acc", "r2"),
+            StorageArea::Short,
+            "t",
+            b"1",
+        )
+        .unwrap();
+        s.drop_scratch().unwrap();
+        assert_eq!(
+            s.usage_json("acc", StorageArea::Short).unwrap()["replayBytes"],
+            0
+        );
+    }
+
+    #[test]
+    fn a_copy_that_does_not_fit_copies_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path(), |o| o.long.quota_bytes = 50);
+        let scratch = scratch_account("acc", "r1");
+        put(&s, &scratch, StorageArea::Short, "a", &[0; 20]).unwrap();
+        put(&s, &scratch, StorageArea::Short, "b", &[0; 40]).unwrap();
+        let e = s
+            .copy_objects(&scratch, StorageArea::Short, "acc", StorageArea::Long, None)
+            .unwrap_err();
+        assert_eq!(code(e), "quota_exceeded");
+        assert!(
+            s.list("acc", StorageArea::Long, "", None, 10)
+                .unwrap()
+                .0
+                .is_empty()
+        );
+        // Only the keys asked for: fits.
+        let keys = ["a".to_string(), "missing".to_string()];
+        assert_eq!(
+            s.copy_objects(
+                &scratch,
+                StorageArea::Short,
+                "acc",
+                StorageArea::Long,
+                Some(&keys)
+            )
+            .unwrap(),
+            (1, 20)
         );
     }
 
