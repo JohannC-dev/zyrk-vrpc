@@ -178,7 +178,21 @@ impl Stream {
         let mut ops = Vec::new();
         let outcome = ops::row_ops(row, &mut ops);
         if outcome.skipped_ops > 0 {
-            self.invalidate_totals();
+            // The liquidity operations of a pool event (`add`, `remove`) are
+            // not trades: they leave the volume totals complete.
+            let liquidity = row["action"]
+                .as_str()
+                .and_then(funrun_proto::columns::market_flags::event_kind)
+                .map_or(0, |_| {
+                    row["breakdown"].as_array().map_or(0, |b| {
+                        b.iter()
+                            .filter(|o| matches!(o["action"].as_str(), Some("add" | "remove")))
+                            .count() as u64
+                    })
+                });
+            if outcome.skipped_ops > liquidity {
+                self.invalidate_totals();
+            }
             self.prices.invalidate_row(row, now);
         }
         for op in ops {

@@ -360,5 +360,23 @@ fn pool_events_share_the_sequence_and_stay_out_of_the_trade_page() -> Result<()>
         seqs(&stream.page(start + 2, 1, now, Some(Filter::Pool))),
         vec![start + 4]
     );
+    // A liquidity change is not a lost trade: volume totals stay complete.
+    assert_eq!(stream.losses, 0);
+    let mut created = Stream::new(now - 1);
+    let mut c = live(1, now);
+    c["action"] = "create".into();
+    c["breakdown"] = json!([]);
+    created.publish_row(&c, hour, now, 30_000)?;
+    let mut remove = live(2, now);
+    remove["action"] = "remove".into();
+    remove["breakdown"] =
+        json!([{"action":"remove","trader":WALLET,"tokenAmount":1.0,"quoteAmount":0.5}]);
+    created.publish_row(&remove, hour, now, 30_000)?;
+    created.publish_row(&live(3, now), hour, now, 30_000)?;
+    assert_eq!(
+        created.events(0, 10, now)["items"][0]["sinceCreationComplete"],
+        true
+    );
+    assert_eq!(created.losses, 0);
     Ok(())
 }
