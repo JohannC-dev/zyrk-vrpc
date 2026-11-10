@@ -154,9 +154,11 @@ assert heap < sandbox_rss
 assert int(defaults['FUNRUN_REPLAY_PARALLEL']) < int(defaults['FUNRUN_ACCOUNT_PARALLEL'])
 assert int(runtime['pids_limit']) >= sandboxes * (int(defaults['FUNRUN_ACCOUNT_PARALLEL']) + 4)
 # Disk budget of the host (docs/RELEASE_GUIDE.md, « Budget disque ») : THP2 at its
-# migration peak (30 days) plus the user storage cap stay within 200 GB.
-DISK_BUDGET_GB, THP2_MIGRATION_PEAK_GB = 200, 90
-assert THP2_MIGRATION_PEAK_GB + int(defaults['FUNRUN_STORAGE_DISK_CAP_GB']) <= DISK_BUDGET_GB, defaults['FUNRUN_STORAGE_DISK_CAP_GB']
+# worst (migration peak at 30 days, or 60 days with backups and a margin) plus the
+# user storage cap stay within 200 GB, so the cap is at most 85 GB.
+DISK_BUDGET_GB, THP2_MIGRATION_PEAK_GB, THP2_60_DAYS_GB = 200, 90, 115
+cap_gb = int(defaults['FUNRUN_STORAGE_DISK_CAP_GB'])
+assert max(THP2_MIGRATION_PEAK_GB, THP2_60_DAYS_GB) + cap_gb <= DISK_BUDGET_GB, cap_gb
 # The gateway's largest upload equals funrun's largest object.
 runtime_exs = (root / 'gateway/config/runtime.exs').read_text()
 gateway_max = re.search(r'"FUNCTIONS_STORAGE_MAX_MB",\s*"(\d+)"', runtime_exs).group(1)

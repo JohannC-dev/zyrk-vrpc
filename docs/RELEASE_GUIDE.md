@@ -160,7 +160,7 @@ Le 10 novembre : 363 Go libres sur 436 Go. Il faut au moins :
 | Mise à niveau de l'index au démarrage | ≈ 4 Go temporaires |
 | `upgrade-hours` (P2) | **≥ 28 Go libres** (+24 Go qui restent) |
 | `drop-wallet-tables` (P3) | ≥ 5 Go temporaires |
-| Stockage des comptes (plafond par défaut) | jusqu'à 100 Go (`FUNRUN_STORAGE_DISK_CAP_GB`) |
+| Stockage des comptes (plafond par défaut) | jusqu'à 50 Go (`FUNRUN_STORAGE_DISK_CAP_GB`, dont 5 Go gardés pour `durable`) |
 | THP2 à 30 jours, une fois tout fini | ≈ 55 Go |
 
 **Budget disque : 200 Go au total** pour THP2, les sauvegardes et le
@@ -175,13 +175,15 @@ du serveur). Le calcul, au pire moment de chaque phase :
 | Sauvegarde de l'index v0 (jusqu'à Ap3) | 17 Go | — | — |
 | Sauvegarde funrun, archive en cours de `names-from-archives` | ≈ 1 Go | ≈ 1 Go | ≈ 1 Go |
 | **THP2 + sauvegardes** | **≈ 90 Go** | **≈ 56 Go** | **≈ 111 Go** |
-| Stockage des comptes (plafond `FUNRUN_STORAGE_DISK_CAP_GB`) | 100 Go | 100 Go | **≤ 85 Go** |
-| **Total** | **≈ 190 Go** | **≈ 156 Go** | **≤ 200 Go** |
+| Stockage des comptes (plafond `FUNRUN_STORAGE_DISK_CAP_GB`, défaut 50) | 50 Go | 50 Go | 50 Go (85 Go au plus) |
+| **Total** | **≈ 140 Go** | **≈ 106 Go** | **≈ 161 Go** (≤ 200 Go) |
 
-Donc : à 30 jours, le plafond par défaut (100 Go) tient dans le budget, même
-pendant la migration. **À 60 jours, il faut baisser le plafond à 85 Go au
-plus** (Ap4). `python3 scripts/test-deployment.py` refuse un plafond par
-défaut qui dépasserait 200 − 90 = 110 Go. Vérifier aussi la taille réelle :
+Donc : avec le plafond par défaut (50 Go), tout tient dans les 200 Go, même
+pendant la migration et même à 60 jours. **Ne jamais monter le plafond
+au-delà de 85 Go** si la rétention passe à 60 jours (Ap4), ni au-delà de
+110 Go à 30 jours. `python3 scripts/test-deployment.py` refuse un plafond par
+défaut au-delà de 85 Go (200 − 115 Go pour THP2 à 60 jours avec sauvegardes
+et marge). Vérifier aussi la taille réelle :
 `sh_ 'du -sh /data/thp2'` (THP2) et `shf 'du -sh /data/funrun/storage'`
 (stockage des comptes).
 
@@ -213,11 +215,16 @@ par défaut entre parenthèses) :
 | `FUNRUN_STORAGE_LONG_QUOTA_MB` (500), `FUNRUN_STORAGE_LONG_TTL_HOURS` (168) | espace `long` |
 | `FUNRUN_STORAGE_DURABLE_MB` (50) | espace `durable` (n'expire jamais) |
 | `FUNRUN_STORAGE_MAX_OBJECTS` (100000), `FUNRUN_STORAGE_MIN_OBJECT_BYTES` (4096), `FUNRUN_STORAGE_MAX_OBJECT_MB` (64) | bornes par objet |
-| `FUNRUN_STORAGE_DISK_CAP_GB` (100), `FUNRUN_STORAGE_MIN_FREE_GB` (10) | plafond total et place libre minimale |
+| `FUNRUN_STORAGE_DISK_CAP_GB` (50), `FUNRUN_STORAGE_MIN_FREE_GB` (10), `FUNRUN_STORAGE_DURABLE_RESERVE_GB` (5) | plafond total (budget disque, A4), place libre minimale, part gardée pour `durable` |
+| `FUNRUN_STORAGE_ACCOUNT_IO_MBPS` (64) | débit du stockage d'un compte |
+| `FUNRUN_STORAGE_HTTP_PER_ACCOUNT` (4), `FUNRUN_STORAGE_HTTP_GLOBAL` (32), `FUNRUN_STORAGE_HTTP_MIN_KBPS` (64) | requêtes HTTP de stockage en même temps, débit minimal |
+| `FUNRUN_SANDBOX_HOLD_MS` (120000), `FUNRUN_ACCOUNT_OPS_PER_SEC` (2000) | partage des sandboxes entre comptes, opérations par seconde d'un compte |
 | `FUNRUN_EXEC_EVENT_INPUT_KB` (128) | taille des arguments d'une livraison d'événements, direct ou replay (voir plus bas) |
 | `FUNRUN_REPLAY_CONCURRENT` (2), `FUNRUN_REPLAY_GLOBAL` (3), `FUNRUN_REPLAY_PARALLEL` (2) | nombre de replays (2 en cours par compte, 3 en tout) |
 | `FUNRUN_REPLAY_MAX_WINDOW_MS` (86400000), `FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS` (3600000), `FUNRUN_REPLAY_MAX_MINTS` (100) | taille d'un replay |
 | `FUNRUN_REPLAY_CPU_MS` (600000), `FUNRUN_REPLAY_READ_MB` (8192), `FUNRUN_REPLAY_MAX_DELIVERIES` (250000), `FUNRUN_REPLAY_MAX_EVENTS` (10000000), `FUNRUN_REPLAY_SOURCE_WAIT_MS` (1800000) | budget d'un replay |
+| `FUNRUN_REPLAY_MAX_DURATION_MS` (1800000) | durée maximale d'un replay (30 min, attentes comprises) |
+| `FUNRUN_REPLAY_FEED_MB` (16), `FUNRUN_REPLAY_FEED_ACCOUNT_MB` (32), `FUNRUN_REPLAY_FEED_WAIT_MS` (120000) | résultats d'un replay en attente de lecture par le client |
 
 **Replays : plus de limite par jour.** L'ancien réglage
 `FUNRUN_REPLAY_PER_DAY` (24 replays par compte et par jour) est **supprimé** :
@@ -290,8 +297,9 @@ main entre les deux.
 fois** (`FUNRUN_MAX_SANDBOXES`=2, 2 Gio chacun) dans 6 Go
 (`FUNRUN_MEM_LIMIT`). Règle à garder si tu changes ces valeurs :
 `FUNRUN_MAX_SANDBOXES` × `FUNRUN_SANDBOX_RSS_BYTES` + 0,5 Go ≤
-`FUNRUN_MEM_LIMIT` (pour 4 comptes : `FUNRUN_MEM_LIMIT=9g`). funrun ne la
-vérifie pas lui-même.
+`FUNRUN_MEM_LIMIT` (plus ≈ 0,3 Go pour `/tmp` et l'orchestrateur ; pour
+4 comptes : `FUNRUN_MEM_LIMIT=9g`). funrun la vérifie au démarrage et
+**refuse de démarrer** si elle n'est pas tenue (journal `fatal`).
 
 - **Durée** : 10 min.
 - **Vérifier** : Coolify affiche les variables ; `npx convex env list` montre
@@ -802,9 +810,9 @@ Avec une clé d'API d'un compte de test qui a les fonctions activées
    rétention :
    - `sh_ 'du -sh /data/thp2'` et `shf 'du -sh /data/funrun/storage'` :
      noter les deux tailles réelles ;
-   - mettre `FUNRUN_STORAGE_DISK_CAP_GB` à **85** au plus dans Coolify
-     (ressource funrun, *Redeploy*) — moins si des sauvegardes restent sur le
-     même disque ;
+   - vérifier que `FUNRUN_STORAGE_DISK_CAP_GB` vaut **85 au plus** (défaut
+     50) dans Coolify (ressource funrun) — moins si des sauvegardes restent
+     sur le même disque ;
    - vérifier 110 + plafond + sauvegardes ≤ 200. Sinon, ne pas passer à 60
      jours.
 2. Par paliers pour limiter l'attente :
