@@ -159,7 +159,31 @@ export class LocalStorage {
         );
       }
       for (const o of objects) index.set(o.key, o);
+      // Contents a crash left behind (written, index not saved yet, or
+      // replaced and not deleted yet): never named by the index, removed.
+      const named = new Set(objects.map((o) => this.#fileName(o)));
+      for (const name of readdirSync(folder))
+        if (
+          name !== "index.json" &&
+          !named.has(name) &&
+          !this.#legacy(name, index)
+        )
+          rmSync(join(folder, name), { force: true });
     }
+  }
+
+  /**
+   * The content file of an object: its key's hash and its etag, so a write
+   * never touches the file the index names until the new index is saved
+   * (`<hash>.<etag>`; folders of older versions have `<hash>` alone).
+   */
+  #fileName = (o: Stored) =>
+    `${createHash("sha256").update(o.key).digest("hex")}.${o.etag}`;
+  #legacy(name: string, index: Map<string, Stored>) {
+    return (
+      /^[0-9a-f]{64}$/.test(name) &&
+      [...index.values()].some((o) => this.#fileName(o).startsWith(`${name}.`))
+    );
   }
 
   #area(area: unknown): Map<string, Stored> {
@@ -176,18 +200,25 @@ export class LocalStorage {
     for (const [key, o] of index)
       if (this.now() >= o.writtenAt + ttl) this.#remove(area, index, key);
   }
-  #bodyKey = (area: string, key: string) =>
-    `${area}/${createHash("sha256").update(key).digest("hex")}`;
-  #body(area: string, key: string): Uint8Array {
-    const k = this.#bodyKey(area, key);
+  #bodyKey = (area: string, o: Stored) => `${area}/${this.#fileName(o)}`;
+  #body(area: string, o: Stored): Uint8Array {
+    const k = this.#bodyKey(area, o);
     let body = this.#bodies.get(k);
     if (!body && this.dir) {
+      const legacy = join(
+        this.dir,
+        area,
+        createHash("sha256").update(o.key).digest("hex"),
+      );
       try {
-        body = new Uint8Array(readFileSync(join(this.dir, k)));
+        const file = join(this.dir, k);
+        body = new Uint8Array(
+          readFileSync(existsSync(file) || !existsSync(legacy) ? file : legacy),
+        );
       } catch (e) {
         throw err(
           "unavailable",
-          `The body of ${key} is missing from the storage folder (${(e as NodeJS.ErrnoException).code ?? "unreadable"})`,
+          `The body of ${o.key} is missing from the storage folder (${(e as NodeJS.ErrnoException).code ?? "unreadable"})`,
           "infrastructure",
         );
       }
@@ -196,12 +227,24 @@ export class LocalStorage {
     if (!body) throw err("unavailable", "Object body lost", "infrastructure");
     return body;
   }
-  #remove(area: string, index: Map<string, Stored>, key: string) {
-    index.delete(key);
-    const k = this.#bodyKey(area, key);
+  /** Drops an object's content, once the index no longer names it. */
+  #drop(area: string, o: Stored) {
+    const k = this.#bodyKey(area, o);
     this.#bodies.delete(k);
-    if (this.dir) rmSync(join(this.dir, k), { force: true });
+    if (!this.dir) return;
+    rmSync(join(this.dir, k), { force: true });
+    rmSync(
+      join(this.dir, area, createHash("sha256").update(o.key).digest("hex")),
+      {
+        force: true,
+      },
+    );
+  }
+  #remove(area: string, index: Map<string, Stored>, key: string) {
+    const o = index.get(key);
+    index.delete(key);
     this.#save(area, index);
+    if (o) this.#drop(area, o);
   }
   #save(area: string, index: Map<string, Stored>) {
     if (!this.dir) return;
@@ -335,7 +378,10 @@ export class LocalStorage {
       writtenAt: this.now(),
       etag: randomBytes(8).toString("hex"),
     };
-    const k = this.#bodyKey(area, key);
+    // The new content under its own name first, then the index that names
+    // it, then the old content: a crash at any point leaves the old object
+    // or the new one, whole.
+    const k = this.#bodyKey(area, stored);
     this.#bodies.set(k, body);
     if (this.dir) {
       mkdirSync(join(this.dir, area), { recursive: true });
@@ -344,6 +390,7 @@ export class LocalStorage {
     }
     index.set(key, stored);
     this.#save(area, index);
+    if (previous) this.#drop(area, previous);
     return this.#head(area, stored);
   }
 
@@ -393,7 +440,7 @@ export class LocalStorage {
         );
         if (!Number.isSafeInteger(offset) || offset < 0 || !(length >= 0))
           throw err("invalid_request", "Invalid range");
-        const body = this.#body(area, o.key);
+        const body = this.#body(area, o);
         const start = Math.min(offset, body.length);
         const chunk = body.subarray(
           start,
@@ -432,9 +479,12 @@ export class LocalStorage {
         return id;
       }
       case "StorageUploadChunk": {
-        const u = this.#uploads.get(a.upload as string);
-        if (!u) throw err("invalid_request", "Unknown upload");
         const body = decode(a.data);
+        const id = a.upload as string;
+        const u = this.#uploads.get(id);
+        if (!u) throw err("invalid_request", "Unknown upload");
+        // As the service: a refused chunk ends the upload (nothing is kept).
+        this.#uploads.delete(id);
         charge(body.length);
         if (u.size + body.length > localStorageLimits.maxObjectBytes)
           throw err("too_large", "An object holds at most 64 MiB", "limit");
@@ -448,6 +498,7 @@ export class LocalStorage {
           throw err("quota_exceeded", `The ${u.area} area is full`, "limit");
         u.chunks.push(body);
         u.size += body.length;
+        this.#uploads.set(id, u);
         return null;
       }
       case "StorageUploadCommit": {

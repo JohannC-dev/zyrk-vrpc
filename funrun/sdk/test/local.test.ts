@@ -4,10 +4,12 @@ import assert from "node:assert/strict";
 import {
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
@@ -334,6 +336,62 @@ test("ctx.storage: put, get, ranges, list, writer, quotas, folder", async () => 
     },
   });
   assert.equal(full.result, "quota_exceeded");
+  rmSync(dir, { recursive: true });
+});
+
+test("ctx.storage: a refused chunk ends the writer, as on the service", async () => {
+  const p = bundle(`
+    run: async (ctx) => {
+      const w = await ctx.storage.long.writer("big.bin");
+      let first; try { await w.write(new Uint8Array(2048)); } catch (e) { first = e.code; }
+      let second; try { await w.write(new Uint8Array(8)); } catch (e) { second = e.code; }
+      return { first, second, kept: await ctx.storage.long.head("big.bin") };
+    }`);
+  const r = await runLocal(p, "run", null, {
+    storageAreas: {
+      short: { quotaBytes: 1024, ttlMs: 1000 },
+      long: { quotaBytes: 1024, ttlMs: 1000 },
+    },
+  });
+  assert.equal(r.status, "succeeded", JSON.stringify(r.error));
+  assert.deepEqual(r.result, {
+    first: "quota_exceeded",
+    second: "invalid_request",
+    kept: null,
+  });
+});
+
+test("local storage folder: contents are named by etag, a crash never mixes two writes", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zyrk-storage-"));
+  const { LocalStorage } = await import("../dist/local-storage.js");
+  const io = { bytes: 0 };
+  const put = (s: InstanceType<typeof LocalStorage>, data: string) =>
+    s.op(
+      "StoragePut",
+      { area: "long", key: "k", data: Buffer.from(data).toString("base64") },
+      "x",
+      io,
+    ) as { etag: string };
+  const read = (s: InstanceType<typeof LocalStorage>) => {
+    const got = s.op("StorageGet", { area: "long", key: "k" }, "x", io) as {
+      data: string;
+    } | null;
+    return got && Buffer.from(got.data, "base64").toString();
+  };
+  const one = new LocalStorage(dir);
+  const v1 = put(one, "v1");
+  const v2 = put(one, "v2");
+  const hash = createHash("sha256").update("k").digest("hex");
+  const files = () =>
+    readdirSync(join(dir, "long")).filter((f) => f !== "index.json");
+  // The replaced content is gone; the live one carries its etag.
+  assert.deepEqual(files(), [`${hash}.${v2.etag}`]);
+  assert.notEqual(v1.etag, v2.etag);
+  // A crash after writing a new content, before the index named it.
+  writeFileSync(join(dir, "long", `${hash}.deadbeef`), "torn");
+  const two = new LocalStorage(dir);
+  assert.equal(read(two), "v2");
+  assert.deepEqual(files(), [`${hash}.${v2.etag}`]);
   rmSync(dir, { recursive: true });
 });
 
