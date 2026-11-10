@@ -1,6 +1,5 @@
 # assert_receive/assert_reply/assert_push default to 100 ms: far too short on a loaded
-# CI runner. Channel pushes go through Gateway.Usage.incr, which syncs DETS to disk,
-# so under load one signal took over a second. A message that arrives earlier still
+# CI runner. A message that arrives earlier still
 # returns at once; only a real failure waits the full window.
 ExUnit.start(assert_receive_timeout: 5_000)
 

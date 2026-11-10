@@ -685,3 +685,78 @@ fn finality_splits_ranges_longer_than_one_request() {
     assert_eq!((src.stats.requests, src.stats.slots_checked), (3, end + 1));
     stop(&url, h);
 }
+
+/// One raw HTTP exchange per connection: the request (head, JSON body) to
+/// `reply`, which answers raw bytes.
+fn raw_portal(
+    reply: impl Fn(&str, &Value) -> Vec<u8> + Send + 'static,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let handle = std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+                head.push_str(&h.to_ascii_lowercase());
+            }
+            if head.starts_with("get /stop") {
+                return;
+            }
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .map_or(0, |v| v.trim().parse().unwrap());
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let q = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            stream.write_all(&reply(&head, &q)).unwrap();
+        }
+    });
+    (url, handle)
+}
+
+#[test]
+fn backfill_asks_zstd_without_signatures_and_waits_the_portal_hint() {
+    let tries = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = tries.clone();
+    let (url, h) = raw_portal(move |head, q| {
+        assert!(head.contains("accept-encoding: zstd"), "{head}");
+        assert!(q["fields"]["transaction"].get("signatures").is_none());
+        if seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            return b"HTTP/1.1 529 Busy\r\nretry-after: 2\r\ncontent-length: 0\r\n\r\n".to_vec();
+        }
+        let body = zstd::encode_all(
+            (100..=102).map(portal_block).collect::<String>().as_bytes(),
+            3,
+        )
+        .unwrap();
+        let mut r = format!(
+            "HTTP/1.1 200 OK\r\ncontent-encoding: zstd\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        r.extend(body);
+        r
+    });
+    let mut p = sqd::Portal::new(&url).unwrap();
+    hour::BlockSource::want_signatures(&mut p, false);
+    let t = std::time::Instant::now();
+    let mut got = vec![];
+    p.blocks(100, 102, &mut |b| {
+        got.push(b.slot);
+        Ok(())
+    })
+    .unwrap();
+    assert!(t.elapsed() >= std::time::Duration::from_secs(2));
+    assert_eq!(got, vec![100, 101, 102]);
+    assert_eq!(p.stats.retries, 1);
+    assert!(p.stats.wire_bytes > 0 && p.stats.wire_bytes < p.stats.bytes);
+    stop(&url, h);
+}

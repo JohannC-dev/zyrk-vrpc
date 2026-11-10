@@ -76,11 +76,21 @@ pub fn order_hours(dir: &Path, a: &Args) -> Result<()> {
         }
         drop(store);
         let mut failed = 0;
-        for h in pending {
-            if done >= max {
-                break;
+        let pending: Vec<i64> = pending.into_iter().take(max.saturating_sub(done)).collect();
+        // The next hour's rows are read from disk while this one downloads.
+        let mut ahead: Option<std::thread::JoinHandle<Result<Option<hour::Loaded>>>> = None;
+        for (i, &h) in pending.iter().enumerate() {
+            let loaded = match ahead.take() {
+                Some(t) => t
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("row reader panicked"))),
+                None => hour::load_hour(dir, h),
+            };
+            if let Some(&next) = pending.get(i + 1) {
+                let d = dir.to_owned();
+                ahead = Some(std::thread::spawn(move || hour::load_hour(&d, next)));
             }
-            match hour::order_hour(dir, h, source.as_mut()) {
+            match loaded.and_then(|l| hour::order_loaded(dir, h, l, source.as_mut())) {
                 Ok(Some(r)) => {
                     done += 1;
                     println!("{}", serde_json::to_string(&r)?);

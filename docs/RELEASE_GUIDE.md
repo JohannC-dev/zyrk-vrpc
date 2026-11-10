@@ -28,7 +28,7 @@ fin, et n'est pas nécessaire maintenant.
 | P4 | noms des tokens (`names-from-archives`) | 1 à 2 jours, en fond |
 | Après (Ap1 à Ap5) | vérifications, nettoyage | ≈ 1 h |
 
-L'ordre complet de la chaîne (SQD, 2 à 3 jours et ≈ 360 à 720 Go) **n'est
+L'ordre complet de la chaîne (SQD, 2 à 3 jours et ≈ 360 Go) **n'est
 plus sur le chemin** : il est décrit à part, en annexe, et reste optionnel.
 
 ## Raccourcis utilisés dans ce guide
@@ -149,7 +149,7 @@ baisser `FUNRUN_STORAGE_DISK_CAP_GB` (étape A5).
 - contrôle de finalité (`thp2-order`, P4) : **≈ 10 Mo** en tout (≈ 10 Ko
   par requête, 1 à 10 requêtes par heure de données, vers des RPC publics
   gratuits).
-  L'ordre complet SQD (≈ 700 Go) n'est plus fait : voir l'annexe.
+  L'ordre complet SQD (≈ 360 Go) n'est plus fait : voir l'annexe.
 - `names-from-archives` (P4) : **≈ 430 Go** téléchargés depuis les archives
   PumpAPI pour 30 jours.
 
@@ -544,12 +544,11 @@ tokens d'un même slot (`txIndex`, `eventIndex`).
   redéployer. `thp2-order` refait alors chaque heure avec l'ordre complet (les
   heures récentes d'abord) ; revenir à vide pour repasser en finalité seule
   (les heures déjà ordonnées gardent leur ordre).
-- **Durée** : ≈ 5 min par heure avec 3 connexions : **≈ 2,5 à 3 jours** pour
-  30 jours, puis en continu.
-- **Réseau** : ≈ 1 Go par heure de données : **≈ 720 Go** pour 30 jours, puis
-  ≈ 24 Go par jour (≈ 360 Go avec la version « moins d'octets » de la branche
-  `research/order-backfill-speed`, pas incluse). Vérifier le quota de trafic
-  Contabo. Sortie HTTPS vers `portal.sqd.dev`.
+- **Durée** : 270 à 340 s par heure selon les refus du portail : **≈ 2,2 à
+  2,8 jours** pour 30 jours, puis en continu.
+- **Réseau** : réponses zstd, sans signatures quand les lignes n'en ont pas
+  besoin : ≈ 0,5 Go par heure de données : **≈ 360 Go** pour 30 jours, puis
+  ≈ 12 Go par jour. Vérifier le quota de trafic Contabo. Sortie HTTPS vers `portal.sqd.dev`.
 - **Conditions d'usage** : la page de tarifs de SQD présente le portail
   public gratuit comme réservé à l'évaluation, **non commercial** (≈ 50 Mo par
   mois). Pour un usage commercial, prendre une offre payante SQD. Il peut être

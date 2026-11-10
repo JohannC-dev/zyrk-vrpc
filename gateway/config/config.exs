@@ -24,6 +24,8 @@ config :gateway,
   # Version du client Convex annoncée dans l'URL de synchro (cf. dashboard/package.json).
   convex_client_version: "1.49.0",
   usage_flush_interval_ms: 3_600_000,
+  # Counters are written to disk in one batch at this interval: a crash loses at most this much counting.
+  usage_persist_interval_ms: 1_000,
   event_poll_interval_ms: 250
 
 import_config "#{config_env()}.exs"
