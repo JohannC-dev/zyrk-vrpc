@@ -127,6 +127,7 @@ pub(crate) fn hour(
         }
         crate::profile::add(3, t0);
         let mut scan = Scan::new(t);
+        scan.attach_order(dir, t, &row)?;
         let w = width(row.rows, row.sig_bytes).context("signature width")?;
         read(
             &c.store,
@@ -238,7 +239,8 @@ fn wallet_hour(
         }
         let ids: Vec<u32> = by_block.keys().copied().collect();
         let copy = p.copy.is_some();
-        let need_blocks = !copy || (t.with_signatures && w > 0);
+        // Row numbers of the copies (`with_order`) come from the blocks too.
+        let need_blocks = !copy || (t.with_signatures && w > 0) || t.order;
         let locs = if need_blocks {
             block_locs(&c.store.db, hour, &ids)?
         } else {
@@ -252,6 +254,7 @@ fn wallet_hour(
         }
         crate::profile::add(3, t0);
         let mut scan = Scan::new(t);
+        scan.attach_order(dir, t, &row)?;
         if copy {
             copied(
                 &c.store,
@@ -321,6 +324,7 @@ fn scan_hour(
             })
             .collect();
         let mut scan = Scan::new(t);
+        scan.attach_order(dir, t, &files.row)?;
         read(
             &c.store,
             t,
@@ -384,6 +388,7 @@ fn read(
 ) -> Result<()> {
     for b in blocks {
         let loc = &b.loc;
+        scan.block_start(loc.id, loc.row_start);
         ensure!(loc.length <= 256 << 20, "block length");
         let t0 = std::time::Instant::now();
         let mut compressed = vec![0; loc.length as usize];
@@ -521,6 +526,9 @@ fn copied(
         f.read_exact_at(&mut s, (loc.row_start as u64 + pos as u64) * w as u64)?;
         Ok(Some(s))
     };
+    for loc in blocks {
+        scan.block_start(loc.id, loc.row_start);
+    }
     let mut i = 0;
     for group in at.chunk_by(|a, b| a.0 == b.0) {
         let t0 = std::time::Instant::now();

@@ -4,8 +4,9 @@ use crate::{
     row::{self, NormOp, Row, RowCtx},
 };
 use anyhow::{Result, ensure};
-use funrun_proto::columns::{BatchSource, HourBatch};
+use funrun_proto::columns::{BatchSource, HourBatch, OrderColumns};
 use std::collections::HashMap;
+use token_history::order::{self as chain, OrderFile, OrderReader, RowOrder};
 
 /// One selected operation, its addresses already in the batch dictionary.
 struct Entry {
@@ -30,6 +31,9 @@ struct Entry {
     price: f64,
     usd_micro: Option<i64>,
     signature: Option<String>,
+    /// With `Target::order`: transaction index, event rank, block time (ms),
+    /// flags.
+    order: (u32, u16, f64, u8),
 }
 
 /// One hour of one scope, as `query::Scan` sees it.
@@ -43,6 +47,11 @@ pub(crate) struct Scan {
     token_skipped: u64,
     /// Wallet scope: rejected buy/sell operations of the wallet in the window.
     wallet_skipped: u64,
+    /// With `Target::order`: the hour's `order.t2` when it is current.
+    order: Option<OrderReader>,
+    /// `row_start` of the blocks read (row number = start + position).
+    starts: HashMap<u32, u32>,
+    with_order: bool,
 }
 
 impl Scan {
@@ -55,7 +64,53 @@ impl Scan {
             addresses: Vec::new(),
             token_skipped: 0,
             wallet_skipped: 0,
+            order: None,
+            starts: HashMap::new(),
+            with_order: t.order,
         }
+    }
+
+    /// Opens the hour's `order.t2` when the read asks for the order and the
+    /// file was computed for these rows (`order_revision`). Without it, the
+    /// order of every trade of the hour is unknown (`UNKNOWN_NOT_COVERED`).
+    pub fn attach_order(
+        &mut self,
+        dir: &std::path::Path,
+        t: &Target,
+        row: &token_history::thp2::HourRow,
+    ) -> Result<()> {
+        if !t.order {
+            return Ok(());
+        }
+        let rev = chain::order_revision(&row.name, row.rows, &row.receipt);
+        self.order = OrderFile::open(&dir.join("hours").join(&row.name))?
+            .filter(|f| f.revision == rev && u64::from(f.rows) == row.rows)
+            .map(OrderReader::new);
+        Ok(())
+    }
+
+    /// Where block `id` starts among the hour's rows.
+    pub fn block_start(&mut self, id: u32, row_start: u32) {
+        self.starts.insert(id, row_start);
+    }
+
+    /// The order of the row at `(blk, pos)` and the block time of `slot`.
+    fn row_order(&mut self, at: (u32, u32), slot: i64) -> Result<(RowOrder, f64)> {
+        let Some(r) = self.order.as_mut() else {
+            return Ok((
+                RowOrder::unknown(chain::flags::UNKNOWN_NOT_COVERED),
+                f64::NAN,
+            ));
+        };
+        let o = match self.starts.get(&at.0) {
+            Some(start) => r.get(start + at.1)?,
+            None => RowOrder::unknown(chain::flags::UNKNOWN_NOT_COVERED),
+        };
+        let time = u64::try_from(slot)
+            .ok()
+            .and_then(|s| r.file.block_time(s))
+            .map_or(f64::NAN, |t| t as f64 * 1000.0);
+        Ok((o, time))
     }
 
     pub fn skipped(&self) -> u64 {
@@ -120,11 +175,25 @@ impl Scan {
             self.token_skipped += rejected;
         }
         let Some(ctx) = ctx else { return Ok(()) };
+        let order = if t.order && ops.iter().any(|op| !t.wallet || op.trader == Some(t.key)) {
+            Some(self.row_order(at, ctx.slot)?)
+        } else {
+            None
+        };
         for op in &ops {
             if t.wallet && op.trader != Some(t.key) {
                 continue;
             }
+            let o = order.as_ref().map(|(o, time)| {
+                let e = o.event_of(op.op_index as usize);
+                (o.tx, e, *time, o.flags)
+            });
             self.push(t, line, &ctx, op, sidecar)?;
+            if let (Some(o), Some(last)) = (o, self.entries.last_mut()) {
+                if last.line == line && last.op == op.op_index {
+                    last.order = o;
+                }
+            }
         }
         Ok(())
     }
@@ -177,6 +246,12 @@ impl Scan {
             price: ctx.price,
             usd_micro: op.usd_micro,
             signature,
+            order: (
+                chain::NO_TX,
+                chain::NO_EVENT,
+                f64::NAN,
+                chain::flags::UNKNOWN_NOT_COVERED,
+            ),
         };
         self.entries.push(entry);
         Ok(())
@@ -197,6 +272,12 @@ impl Scan {
                 entries.pop();
             }
             entries.push(e);
+        }
+        let with_order = self.with_order;
+        if with_order {
+            // On-chain order; unknown transactions last within their slot,
+            // then provider order.
+            entries.sort_by_key(|e| (e.slot, e.order.0, e.order.1, e.line, e.op));
         }
         let n = entries.len();
         let mut b = HourBatch {
@@ -236,7 +317,14 @@ impl Scan {
             usd_value
         );
         let mut signatures = self.with_signatures.then(|| Vec::with_capacity(n));
+        let mut order = with_order.then(|| OrderColumns::with_capacity(n));
         for e in entries {
+            if let Some(o) = &mut order {
+                o.tx_index.push(e.order.0);
+                o.event_index.push(e.order.1);
+                o.block_time_ms.push(e.order.2);
+                o.flags.push(e.order.3);
+            }
             b.line.push(u32::try_from(e.line).unwrap_or(u32::MAX));
             b.op.push(u16::try_from(e.op).unwrap_or(u16::MAX));
             b.slot.push(e.slot as f64);
@@ -272,6 +360,7 @@ impl Scan {
             }
         }
         b.signatures = signatures;
+        b.order = order;
         // The dictionary grew one address at a time.
         b.addresses.shrink_to_fit();
         debug_assert!(b.consistent());

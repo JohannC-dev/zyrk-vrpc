@@ -46,6 +46,12 @@ export interface Window {
   readonly allowPartial?: boolean;
   /** Fill `HourBatch.signatures` (88 characters per trade: ask only if needed). */
   readonly withSignatures?: boolean;
+  /**
+   * Fill `HourBatch.order` (on-chain order: transaction index, event rank,
+   * block time) and deliver each batch in on-chain order instead of provider
+   * order. 15 bytes per trade.
+   */
+  readonly withOrder?: boolean;
 }
 
 /** Options of `ctx.data.walletTrades` and `ctx.data.tokenTrades`. */
@@ -58,6 +64,50 @@ export interface TradeQuery extends Window {
 export const Side = { buy: 0, sell: 1 } as const;
 /** `HourBatch.protocol` values. */
 export const Protocol = { pumpfun: 0, pumpswap: 1 } as const;
+/** Bits of `HourBatch.order.flags`. A trade has `known` or one `unknown*` reason. */
+export const OrderFlag = {
+  /** `txIndex` and `eventIndex` are set. */
+  known: 1,
+  /** Joined by the trade's signature. */
+  bySignature: 2,
+  /**
+   * An identical trade (same slot, pool, trader and amounts) sits in another
+   * transaction of the slot: which of the two is which is not certain.
+   */
+  ambiguous: 4,
+  /** An amount of the trade equals none of its chain event's. */
+  amountDiffers: 8,
+  /** The slot's block was searched; no transaction fits the trade. */
+  unknownNoMatch: 16,
+  /** Order not known yet: open hour, hour not ordered yet, slot not covered. */
+  unknownNotCovered: 32,
+  /** Nothing to join (no slot, or no operation with a chain event). */
+  unknownNoKey: 64,
+} as const;
+/** `order.txIndex` value when unknown. */
+export const NO_TX_INDEX = 0xffff_ffff;
+/** `order.eventIndex` value when unknown. */
+export const NO_EVENT_INDEX = 0xffff;
+
+/**
+ * On-chain order of each trade of a batch (`withOrder: true`). With it, the
+ * batch is sorted by `(slot, txIndex, eventIndex)`, trades of unknown order
+ * last within their slot. `(slot, txIndex)` names the transaction.
+ */
+export interface OrderColumns {
+  /** Index of the transaction in its block (votes included, as `getBlock`); {@link NO_TX_INDEX} when unknown. */
+  readonly txIndex: Uint32Array;
+  /**
+   * Rank of the trade's event among the Pump.fun/PumpSwap events of its
+   * transaction, in execution order; {@link NO_EVENT_INDEX} when unknown.
+   */
+  readonly eventIndex: Uint16Array;
+  /** Block time from the chain in ms (1 s resolution); `NaN` when unknown. */
+  readonly blockTimeMs: Float64Array;
+  /** {@link OrderFlag} bits. */
+  readonly flags: Uint8Array;
+}
+
 /** Value of an address column (`pool`, `trader`) when the address is absent. */
 export const NO_ADDRESS = -1;
 export const HOUR_MS = 3_600_000;
@@ -66,7 +116,8 @@ export const SOL_MINT: Address = "So11111111111111111111111111111111111111112";
 
 /**
  * The trades of one hour of a window, as columns: entry `i` of every array
- * describes trade `i`. Rows are in provider order `(hour, line, op)`.
+ * describes trade `i`. Rows are in provider order `(hour, line, op)`, or in
+ * on-chain order with `withOrder: true` (see {@link OrderColumns}).
  *
  * Arrays are read-only views of server memory, valid for the whole
  * execution. Copy what you keep (`Array.from`, `slice`) only if you need to
@@ -132,6 +183,8 @@ export interface HourBatch {
 
   /** Only with `withSignatures: true`; `null` when not stored for a trade. */
   readonly signatures?: readonly (string | null)[];
+  /** Only with `withOrder: true`; the batch is then in on-chain order. */
+  readonly order?: OrderColumns;
 }
 
 /**
@@ -485,6 +538,35 @@ export function protocolOf(
   i: number,
 ): "pumpfun" | "pumpswap" {
   return batch.protocol[i] === Protocol.pumpswap ? "pumpswap" : "pumpfun";
+}
+
+/**
+ * On-chain order of trades `i` and `j` of batches with `withOrder: true`
+ * (possibly two batches), for `Array#sort`: slot, transaction, event; a
+ * trade of unknown order after the known ones of its slot. Batches of
+ * consecutive hours can overlap by a few slots (the provider files a trade
+ * by its reception): sort across batches with this when that matters.
+ */
+export function compareChainOrder(
+  a: HourBatch,
+  i: number,
+  b: HourBatch,
+  j: number,
+): number {
+  const x = a.order,
+    y = b.order;
+  if (!x || !y)
+    throw new RangeError(
+      "compareChainOrder needs batches read withOrder: true",
+    );
+  return (
+    (a.slot[i] ?? 0) - (b.slot[j] ?? 0) ||
+    (x.txIndex[i] ?? NO_TX_INDEX) - (y.txIndex[j] ?? NO_TX_INDEX) ||
+    (x.eventIndex[i] ?? NO_EVENT_INDEX) - (y.eventIndex[j] ?? NO_EVENT_INDEX) ||
+    a.hour - b.hour ||
+    (a.line[i] ?? 0) - (b.line[j] ?? 0) ||
+    (a.op[i] ?? 0) - (b.op[j] ?? 0)
+  );
 }
 
 /** First millisecond of an hour number. */

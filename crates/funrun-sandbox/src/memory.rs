@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use funrun_proto::columns::{
-    HistoryReader, HourBatch, ReadError, ReadRequest, ReadResult, Scope, SideFilter,
+    HistoryReader, HourBatch, OrderColumns, ReadError, ReadRequest, ReadResult, Scope, SideFilter,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -211,6 +211,16 @@ fn filter(batch: &HourBatch, request: &ReadRequest) -> HourBatch {
         out.quote_price_usd.push(batch.quote_price_usd[i]);
         out.usd_value.push(batch.usd_value[i]);
     }
+    if let (true, Some(o)) = (request.with_order, &batch.order) {
+        let mut c = OrderColumns::with_capacity(keep.len());
+        for &i in &keep {
+            c.tx_index.push(o.tx_index[i]);
+            c.event_index.push(o.event_index[i]);
+            c.block_time_ms.push(o.block_time_ms[i]);
+            c.flags.push(o.flags[i]);
+        }
+        out.order = Some(c);
+    }
     out.addresses = addresses;
     if request.with_signatures {
         out.signatures = batch
@@ -261,6 +271,33 @@ pub fn sample_batch(hour: i64, rows: usize, trader: &str, mint: &str) -> HourBat
                 .map(|i| (i % 7 != 6).then(|| format!("sig{hour}-{i}")))
                 .collect(),
         ),
+        // One trade per slot; the last one's order is not known.
+        order: Some(OrderColumns {
+            tx_index: (0..rows)
+                .map(|i| {
+                    if i + 1 == rows {
+                        u32::MAX
+                    } else {
+                        (i % 9) as u32 * 40
+                    }
+                })
+                .collect(),
+            event_index: (0..rows)
+                .map(|i| if i + 1 == rows { u16::MAX } else { 0 })
+                .collect(),
+            block_time_ms: (0..rows)
+                .map(|i| {
+                    if i + 1 == rows {
+                        f64::NAN
+                    } else {
+                        ((base / 1000.0).floor() + i as f64) * 1000.0
+                    }
+                })
+                .collect(),
+            flags: (0..rows)
+                .map(|i| if i + 1 == rows { 32 } else { 1 })
+                .collect(),
+        }),
     }
 }
 

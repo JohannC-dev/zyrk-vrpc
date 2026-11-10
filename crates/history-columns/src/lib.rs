@@ -194,6 +194,7 @@ impl ColumnsReader {
             since,
             until,
             with_signatures: r.with_signatures,
+            order: r.with_order,
         };
         let mut c = self.conn().map_err(read_error)?;
         let out = self.read_with(&mut c, &t, r);
@@ -406,6 +407,8 @@ pub(crate) struct Target<'a> {
     pub since: i64,
     pub until: i64,
     pub with_signatures: bool,
+    /// `ReadRequest::with_order`.
+    pub order: bool,
 }
 impl Target<'_> {
     /// Side code: 0 buy, 1 sell.

@@ -192,12 +192,20 @@ impl Portal {
                     let code = r.status().as_u16();
                     match code {
                         200 => {
+                            let t = Instant::now();
                             let body = r
                                 .body_mut()
                                 .with_config()
                                 .limit(BODY_LIMIT)
                                 .read_to_string()?;
                             self.stats.bytes += body.len() as u64;
+                            if std::env::var_os("ORDER_DEBUG").is_some() {
+                                eprintln!(
+                                    "portal: {from}..={to}: {} MiB in {:.1}s",
+                                    body.len() >> 20,
+                                    t.elapsed().as_secs_f64()
+                                );
+                            }
                             return Ok(Some(body));
                         }
                         204 => return Ok(None),
@@ -224,6 +232,7 @@ impl Portal {
                     5
                 }
             };
+            eprintln!("portal: busy at slot {from}, retry in {wait}s");
             ensure!(
                 started.elapsed() < self.max_wait,
                 "portal overloaded for {:?}",
