@@ -578,3 +578,110 @@ fn corrupt_order_files_never_panic() {
     std::fs::write(&p, &data).unwrap();
     assert!(OrderFile::open(dir.path()).is_err());
 }
+
+/// A fake JSON-RPC node: `blocks` are the finalized slots it knows, `head`
+/// its finalized slot; `busy` answers 429 to everything.
+fn fake_rpc(head: u64, blocks: Vec<u64>, busy: bool) -> (String, std::thread::JoinHandle<()>) {
+    fake_portal(move |_, q| {
+        if busy {
+            return (429, String::new(), false);
+        }
+        let result = match q["method"].as_str() {
+            Some("getSlot") => json!(head),
+            Some("getBlocks") => {
+                let (a, b) = (
+                    q["params"][0].as_u64().unwrap(),
+                    q["params"][1].as_u64().unwrap(),
+                );
+                json!(
+                    blocks
+                        .iter()
+                        .filter(|s| (a..=b).contains(s))
+                        .collect::<Vec<_>>()
+                )
+            }
+            _ => return (200, json!({"error": {"code": -32601}}).to_string(), false),
+        };
+        (
+            200,
+            json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string(),
+            false,
+        )
+    })
+}
+
+fn rpcs(urls: Vec<String>) -> finality::Rpcs {
+    let mut r = finality::Rpcs::new(urls).unwrap();
+    r.interval = std::time::Duration::ZERO;
+    r.backoff = std::time::Duration::from_millis(10);
+    r.max_wait = std::time::Duration::from_millis(50);
+    r
+}
+
+#[test]
+fn finality_flags_rows_of_slots_without_block_and_leaves_order_unknown() {
+    // 1000..=1199, slot 1050 skipped by the finalized chain.
+    let blocks: Vec<u64> = (1000..1200).filter(|s| *s != 1050).collect();
+    let (url, h) = fake_rpc(10_000, blocks, false);
+    let row = |n: u32, slot: u64| {
+        RowKeys::of(n, &json!({"block": slot, "pool": "pump", "action": "buy"}))
+    };
+    let rows = vec![row(0, 1000), row(1, 1050), row(2, 1199), row(3, 1100)];
+    let mut src = rpcs(vec![url.clone()]);
+    let mut stats = MatchStats::default();
+    let (orders, times, ranges) = hour::order_rows(&rows, &mut src, &mut stats).unwrap();
+    let f: Vec<u8> = orders.iter().map(|o| o.flags).collect();
+    use flags::*;
+    assert_eq!(
+        f,
+        vec![
+            UNKNOWN_NOT_COVERED,
+            NOT_FINALIZED,
+            UNKNOWN_NOT_COVERED,
+            UNKNOWN_NOT_COVERED
+        ]
+    );
+    assert!(orders.iter().all(|o| !o.known()));
+    assert!(times.is_empty(), "no block times from finality");
+    assert_eq!(ranges, vec![(1000, 1199)]);
+    assert_eq!(stats.not_finalized, 1);
+    stop(&url, h);
+}
+
+#[test]
+fn finality_never_calls_a_slot_skipped_before_the_range_is_finalized() {
+    let (url, h) = fake_rpc(1199 + finality::MARGIN - 1, vec![1000], false);
+    let mut src = rpcs(vec![url.clone()]);
+    assert!(src.finalized_blocks(1000, 1199).is_err());
+    stop(&url, h);
+}
+
+#[test]
+fn finality_falls_back_to_the_next_rpc_on_overload_or_missing_history() {
+    let blocks: Vec<u64> = (1000..1200).collect();
+    let (busy, h1) = fake_rpc(0, vec![], true);
+    // A node without that history: finalized head is fine, but no blocks.
+    let (empty, h2) = fake_rpc(10_000, vec![], false);
+    let (good, h3) = fake_rpc(10_000, blocks.clone(), false);
+    let mut src = rpcs(vec![busy.clone(), empty.clone(), good.clone()]);
+    assert_eq!(src.finalized_blocks(1000, 1199).unwrap(), blocks);
+    assert!(src.stats.retries >= 2, "{:?}", src.stats);
+    // Every node failing: an error after `max_wait`, never an empty answer.
+    let mut src = rpcs(vec![busy.clone(), empty.clone()]);
+    assert!(src.finalized_blocks(1000, 1199).is_err());
+    for (u, h) in [(busy, h1), (empty, h2), (good, h3)] {
+        stop(&u, h);
+    }
+}
+
+#[test]
+fn finality_splits_ranges_longer_than_one_request() {
+    let end = finality::MAX_RANGE + 9;
+    let blocks: Vec<u64> = (0..=end).collect();
+    let (url, h) = fake_rpc(end + 1000, blocks, false);
+    let mut src = rpcs(vec![url.clone()]);
+    assert_eq!(src.finalized_blocks(0, end).unwrap().len() as u64, end + 1);
+    // getSlot, then two getBlocks.
+    assert_eq!((src.stats.requests, src.stats.slots_checked), (3, end + 1));
+    stop(&url, h);
+}

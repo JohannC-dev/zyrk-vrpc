@@ -59,9 +59,15 @@ Operation shape (abridged):
   `order.eventIndex` (rank of the trade's event in its transaction),
   `order.blockTimeMs` and `order.flags` (`known`, `bySignature`, `ambiguous`,
   `amountDiffers`, `unknownNoMatch`, `unknownNotCovered`, `unknownNoKey`,
-  `notFinalized` = phantom trade, drop it) come from the chain, available
-  ~5 min after an hour is sealed; before that (and for the open hour) they
-  are `null` with `flags: ["unknownNotCovered"]`.
+  `notFinalized` = phantom trade, drop it) come from the chain. By default
+  the service only checks finality: `txIndex`/`eventIndex` stay `null` with
+  `flags: ["unknownNotCovered"]`, and phantom trades get `notFinalized`
+  ~1 min after the hour is sealed. Full chain order (`txIndex`,
+  `eventIndex`, `known`) is optional and only present where enabled. The open
+  hour has `flags: ["unknownNotCovered"]`.
+- Order guarantees: the order inside one token is exact (provider order, 0
+  errors measured); between different tokens of the same slot it is the
+  provider's: stable and deterministic, but not on-chain.
 - Default order is the provider's (wrong between pools inside a slot).
   `order=chain` sorts each hour by `(slot, txIndex, eventIndex)`, unknown last
   in their slot; hours without on-chain order stay in provider order. Hours
@@ -220,8 +226,10 @@ export default defineProgram({
   of the trade's event in its transaction, 0xffff unknown), blockTimeMs
   (chain block time, NaN unknown), flags (OrderFlag: known 1, bySignature 2,
   ambiguous 4, amountDiffers 8, unknownNoMatch 16, unknownNotCovered 32,
-  unknownNoKey 64, notFinalized 128 = the slot has no finalized block: a phantom trade, drop it)}`; the batch is then sorted in on-chain order
-  `(slot, txIndex, eventIndex)` (unknown last in its slot; the open hour is
+  unknownNoKey 64, notFinalized 128 = the slot has no finalized block: a phantom trade, drop it, set whether or not full order exists)}`; the batch is then sorted by
+  `(slot, txIndex, eventIndex, line, op)`: exact inside one token; between
+  tokens of a slot, on-chain only where full chain order (optional) exists,
+  else provider order, stable and deterministic (unknown last in its slot; the open hour is
   not ordered yet; `compareChainOrder` sorts across batches). Without `allowPartial`, an
   incomplete hour fails with `partial_coverage`. Trade id = `"hour:line:op"`
   (`tradeId(batch, i)`), the same id as trades delivered by subscriptions.

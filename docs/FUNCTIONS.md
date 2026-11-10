@@ -222,9 +222,23 @@ Le fournisseur ne donne ni l'index de la transaction dans le bloc ni l'ordre
 dans la transaction, et son ordre de lignes n'est pas celui de la chaîne :
 dans un même slot, une paire de lignes voisines sur quatre est inversée entre
 pools différents (mesure du 7 novembre, voir `docs/ORDER.md`). Avec
-`withOrder: true`, chaque lot porte `order` et arrive **trié dans l'ordre de
-la chaîne** `(slot, txIndex, eventIndex)` ; `line`/`op` gardent l'identité
+`withOrder: true`, chaque lot porte `order` et arrive trié par
+`(slot, txIndex, eventIndex, line, op)` ; `line`/`op` gardent l'identité
 fournisseur.
+
+Ce qui est garanti :
+
+- **l'ordre à l'intérieur d'un token est exact** (celui du fournisseur, 0
+  erreur mesurée sur 226 054 paires) ;
+- **entre tokens différents d'un même slot, l'ordre est celui du
+  fournisseur** : stable et déterministe (même lecture, même ordre), mais pas
+  celui de la chaîne ;
+- l'ordre complet de la chaîne (`txIndex`, `eventIndex`) est **optionnel** :
+  le service ne le calcule que si on l'active (source SQD). Sans lui,
+  `txIndex`/`eventIndex` sont inconnus, le lot garde l'ordre ci-dessus, et
+  un replay marque ces événements `orderFallback: true`. Les trades
+  fantômes (`notFinalized`) sont marqués **dans les deux cas**, environ une
+  minute après le scellement de l'heure.
 
 | Champ               | Type           | Sens                                                                                       |
 | ------------------- | -------------- | ------------------------------------------------------------------------------------------ |
@@ -310,7 +324,7 @@ colonne ; à l'intérieur d'une colonne, aucun bit n'est partagé.
 | `order.flags`  | `ambiguous`         |      4 | une ligne identique est dans une autre transaction du slot                                 |
 | `order.flags`  | `amountDiffers`     |      8 | un montant de la ligne n'est celui d'aucun événement joint                                 |
 | `order.flags`  | `unknownNoMatch`    |     16 | bloc lu, aucune transaction ne correspond                                                  |
-| `order.flags`  | `unknownNotCovered` |     32 | ordre pas encore calculé (heure ouverte, heure pas ordonnée)                               |
+| `order.flags`  | `unknownNotCovered` |     32 | pas d'ordre de chaîne (heure ouverte, heure pas contrôlée, ou finalité seule)              |
 | `order.flags`  | `unknownNoKey`      |     64 | rien à joindre (pas de slot, ni opération ni action avec un événement de chaîne)           |
 | `order.flags`  | `notFinalized`      |    128 | aucun bloc finalisé à ce slot : trade fantôme, à écarter                                   |
 

@@ -21,6 +21,11 @@ pub trait BlockSource {
     fn exact_coverage(&self) -> bool {
         false
     }
+    /// True when the blocks carry no events (finality only, [`super::finality`]):
+    /// rows of a delivered slot get no order, only the finality answer.
+    fn finality_only(&self) -> bool {
+        false
+    }
 }
 impl BlockSource for sqd::Portal {
     fn blocks(
@@ -118,6 +123,7 @@ pub fn order_rows(
     stats: &mut MatchStats,
 ) -> Result<Ordered> {
     let source_exact = source.exact_coverage();
+    let finality_only = source.finality_only();
     let mut by_slot: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (i, r) in rows.iter().enumerate() {
         if let Some(s) = r.slot {
@@ -140,10 +146,20 @@ pub fn order_rows(
     let mut times = Vec::new();
     for &(from, to) in &ranges {
         source.blocks(from, to, &mut |b| {
-            times.push((b.slot, b.time));
             let Some(idx) = by_slot.get(&b.slot) else {
+                if !finality_only {
+                    times.push((b.slot, b.time));
+                }
                 return Ok(());
             };
+            if finality_only {
+                // Finalized block, no chain order: provider order.
+                for &i in idx {
+                    orders[i] = Some(RowOrder::unknown(flags::UNKNOWN_NOT_COVERED));
+                }
+                return Ok(());
+            }
+            times.push((b.slot, b.time));
             let refs: Vec<&RowKeys> = idx.iter().map(|&i| &rows[i]).collect();
             let (o, unmatched) = match_slot(&b, &refs);
             if (core_lo..=core_hi).contains(&b.slot) {
@@ -238,7 +254,8 @@ pub fn order_hour(
     drop(rows);
     let hdir = dir.join("hours").join(&row.name);
     let revision = order_revision(&row.name, row.rows, &row.receipt);
-    let summary = serde_json::to_value(&stats)?;
+    let mut summary = serde_json::to_value(&stats)?;
+    summary["mode"] = mode_name(source.finality_only()).into();
     let still = |store: &Store| -> Result<bool> {
         Ok(hour_row(&store.db, hour)?
             .is_some_and(|r| order_revision(&r.name, r.rows, &r.receipt) == revision))
@@ -263,10 +280,19 @@ pub fn order_hour(
     }))
 }
 
-/// True when the hour has an `order.t2` for its current rows.
-pub fn has_current_order(dir: &Path, row: &crate::thp2::HourRow) -> bool {
+/// `mode` written in the statistics of `order.t2`: `"finality"` when only
+/// the finality of each row is known, `"chain"` with the full chain order.
+pub fn mode_name(finality_only: bool) -> &'static str {
+    if finality_only { "finality" } else { "chain" }
+}
+
+/// True when the hour has an `order.t2` for its current rows; with
+/// `need_chain`, one with the full chain order (a finality-only file is not
+/// enough; a file written before the mode was recorded holds chain order).
+pub fn has_current_order(dir: &Path, row: &crate::thp2::HourRow, need_chain: bool) -> bool {
     OrderFile::open(&dir.join("hours").join(&row.name))
         .ok()
         .flatten()
-        .is_some_and(|f| f.revision == order_revision(&row.name, row.rows, &row.receipt))
+        .filter(|f| f.revision == order_revision(&row.name, row.rows, &row.receipt))
+        .is_some_and(|f| !need_chain || f.stats().is_ok_and(|s| s["mode"] != mode_name(true)))
 }

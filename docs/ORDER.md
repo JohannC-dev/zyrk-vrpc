@@ -4,6 +4,55 @@ Branche `feat/thp2-block-order`, sur `feat/thp2-storage-v2` (PR #37).
 Mesures du 10 novembre 2026, détail et fichiers bruts dans
 [audits/order](../audits/order/README.md). Aucun déploiement.
 
+## Mode par défaut : finalité seule (décision du 10 novembre)
+
+L'ordre entre tokens différents d'un même slot n'est plus nécessaire : le
+client suit chaque token à part et réagit ~1 s après, et l'ordre du
+fournisseur **à l'intérieur d'un token** est exact (0 inversion sur 226 054
+paires, ci-dessous). Seul reste utile, en direct et en historique, le repérage
+des **trades fantômes** : des lignes publiées par PumpAPI depuis un slot que la
+chaîne finalisée a sauté (140 lignes sur 5 h, `notFinalized`).
+
+`thp2-order` tourne donc par défaut en mode **finalité** ([`finality`](../src/order/finality.rs)) :
+
+- il demande à des RPC publics gratuits, sans clé, `getBlocks(début, fin)` :
+  la liste des slots qui ont un bloc finalisé (jusqu'à 500 000 slots par
+  requête). PublicNode répond une heure entière en une requête (0,15 s pour
+  200 000 slots) ; le RPC public de Solana, seul à avoir les blocs plus
+  vieux, met ≈ 8 s pour 1 000 slots et n'arrive pas au bout de 9 000 : la
+  taille demandée à chaque RPC est divisée par 4 à chaque délai dépassé
+  (jusqu'à 1 000 slots). Mesuré : ≈ 1 min par vieille heure, donc ≈ 10 à 12 h
+  pour 30 jours, quelques secondes par heure récente ;
+- URL dans `ORDER_RPC_URLS` (séparées par des virgules), par défaut
+  PublicNode puis le RPC public de Solana. PublicNode n'a que quelques jours
+  de blocs (« cleaned up » pour les plus vieux) : la bascule au RPC suivant
+  est automatique. Pause de 250 ms entre deux requêtes
+  (`ORDER_RPC_INTERVAL_MS`) ; surcharge ou erreur → RPC suivant ; un tour
+  complet sans réponse → attente croissante (5 s, 10 s … 60 s), abandon de
+  l'heure après 15 min (reprise à la passe suivante) ;
+- un slot n'est déclaré sans bloc que si `getSlot` (finalisé) dépasse la fin
+  de la plage de 75 slots (~30 s de marge après les ~13 s de finalisation).
+  Une réponse trop creuse (moins de la moitié des slots d'une plage d'au
+  moins 64 slots) est refusée : c'est un nœud qui n'a pas cet historique ;
+- résultat dans le même `order.t2` : chaque ligne d'un slot finalisé a
+  `unknownNotCovered` (pas d'index de transaction), les autres
+  `notFinalized` ; pas d'heures de bloc ; `mode: "finality"` dans les
+  statistiques du fichier. Les lecteurs n'ont rien de nouveau à comprendre :
+  `withOrder: true` donne l'ordre du fournisseur avec `orderFallback`, et
+  les trades fantômes sont marqués.
+
+**L'ordre complet de la chaîne (SQD) devient optionnel** : `ORDER_SOURCE=sqd`
+(ou `--source sqd`). Dans ce mode, les heures qui n'ont que la finalité sont
+refaites avec l'ordre complet. Tout le reste de ce document décrit ce mode
+optionnel. La réception de nos propres shreds (`feat/order-own-shreds`) est
+en pause, gardée pour plus tard.
+
+Vérifié le 10 novembre sur 5 heures copiées des données locales
+(2026-11-06 16 h, 2026-11-07 11 h, 13 h, 14 h, 15 h ; 4,8 millions de lignes),
+ligne par ligne contre les `order.t2` de SQD : **exactement les mêmes 140
+lignes `notFinalized`** (74 à 13 h, 66 à 14 h, 0 ailleurs), 48 requêtes en
+tout.
+
 ## Le problème, mesuré
 
 PumpAPI donne le slot de chaque ligne, mais ni l'index de la transaction dans

@@ -572,7 +572,8 @@ réparation.
    175 s de préparation par heure d'archive et par worker (scellement mesuré
    × 1,3), 5 workers mettent ≈ 7 h pour 720 heures : le faire en période
    creuse, ou par paliers (`echo 45`, puis `60`) pour borner chaque attente.
-   `thp2-order` ordonne ensuite ces heures (≈ 2,5 jours de fond). Rien de
+   `thp2-order` contrôle ensuite la finalité de ces heures (quelques
+   minutes). Rien de
    cela n'est nécessaire à la bascule, qui reste à 30 jours.
    *Interruption* : reprise automatique au redémarrage.
 6. **Supprimer les restes du 7 octobre dans `tmp/`** (4,0 Go). Le premier
@@ -591,7 +592,18 @@ croissance vers ≈ 55 Go à 30 jours (≈ 110 Go si la rétention passe un jour
 ### Ordre on-chain (`order.t2`)
 
 Service `thp2-order` du compose `rust` :
-`nice -n 10 history2 order-hours /data/thp2 --loop 60`, même image et même
+`nice -n 10 history2 order-hours /data/thp2 --loop 60`. **Par défaut il ne
+fait que le contrôle de finalité** (`ORDER_SOURCE` vide = `finality`) : pour
+chaque heure, `getBlocks` sur des RPC publics gratuits (`ORDER_RPC_URLS`, par
+défaut PublicNode puis `api.mainnet-beta.solana.com`) donne les slots qui ont
+un bloc finalisé ; les lignes des autres slots sont marquées `notFinalized`
+(trades fantômes), les autres gardent l'ordre du fournisseur. Une ou deux
+à dix requêtes par heure : le rattrapage prend **quelques minutes pour les
+3 derniers jours, ≈ 10 à 12 h pour les 30 jours** (mesuré le 10 novembre : les ~3 derniers jours sont chez PublicNode, une
+requête par heure, quelques secondes ; plus vieux, seul le RPC public de
+Solana répond, par paquets de 1 000 slots, ≈ 1 min par heure), ≈ 10 Mo de réseau. L'ordre complet SQD (décrit ci-dessous) ne tourne
+qu'avec `ORDER_SOURCE=sqd` ; la réception de nos propres shreds
+(`feat/order-own-shreds`) est en pause, gardée pour plus tard. Même image, même image et même
 volume `thp2-data` (en écriture) que `thp2-live`, `restart: unless-stopped`,
 `stop_grace_period: 30s`, pas de healthcheck (comme `thp2-live`). Il n'écrit
 que `hours/<heure>/order.t2` (nom temporaire, synchronisé, renommé, puis
@@ -607,8 +619,14 @@ CI ne voit jamais `thp2-order` (`scripts/coolify-deploy.py` l'attend dans
 La nouvelle version du script est compatible avec l'ancien compose (un
 conteneur absent n'est pas listé).
 
-- **Réseau** : sortie HTTPS vers `portal.sqd.dev` (portail SQD public, sans
-  clé). Mesuré le 10 novembre : 0,86 à 1,04 Go lus par heure de données
+- **Réseau, mode finalité (défaut)** : sortie HTTPS vers
+  `solana-rpc.publicnode.com` et `api.mainnet-beta.solana.com`, ≈ 10 Mo en
+  tout. Pause de 250 ms entre requêtes, RPC suivant en cas d'erreur ou de
+  surcharge, jamais un slot déclaré sauté avant que le RPC le dise finalisé
+  (`getSlot` finalisé ≥ fin de la plage + 75 slots).
+- **Réseau, mode SQD (optionnel)** : sortie HTTPS vers `portal.sqd.dev`
+  (portail SQD public, sans clé ; offre gratuite non commerciale selon sa page
+  de tarifs). Mesuré le 10 novembre : 0,86 à 1,04 Go lus par heure de données
   (heures du 7 novembre, 13 h à 15 h ; l'ancienne mesure de 480 Mo date d'une
   heure plus calme). Compter **≈ 1 Go par heure : ≈ 720 Go pour le
   rattrapage des 30 jours de la bascule**, puis ≈ 24 Go par jour.
@@ -617,7 +635,7 @@ conteneur absent n'est pas listé).
   d'un cœur et cède la priorité à `thp2-live` et `token-api`. Le travail est
   surtout réseau (portail limité à 20 requêtes/10 s) ; un plafond plus haut
   n'accélérerait guère.
-- **Premier rattrapage** : les heures récentes d'abord (une heure scellée est
+- **Premier rattrapage (mode SQD seulement)** : les heures récentes d'abord (une heure scellée est
   ordonnée ~5 min après son scellement), puis les anciennes : ~2,5 jours pour
   30 jours de données à 3 connexions (la rétention de la prod : c'est le
   rattrapage de la bascule), ~5 jours pour 60 jours. Pendant ce
@@ -714,9 +732,9 @@ supprimé après 2 h) : mesuré sur 2026-11-06 22 h, 99,76 % des lignes jointes
 sans mint, que cette branche joint maintenant à leur événement on-chain), 99,9995 % des opérations achat/vente, 5 lignes sans
 correspondance, **5 min 33 par heure** (≈ 1 Go lu en flux depuis
 SQD, rien d'écrit à part `order.t2`, 1,2 Mo). Avec la rétention de 30 jours,
-le rattrapage de la bascule couvre ~720 heures, dont les heures d'archives
-encore dans la fenêtre : ≈ 2,5 à 3 jours d'une seule commande `order-hours`
-(`--fetchers 3`), le service `thp2-order` le fait de lui-même.
+le rattrapage complet couvrirait ~720 heures : ≈ 2,5 à 3 jours d'une seule
+commande `order-hours --source sqd` (`--fetchers 3`). Ce n'est plus fait à la
+bascule (mode finalité par défaut, ≈ 10 à 12 h en fond pour 30 jours).
 
 ### Sauvegarde et restauration
 

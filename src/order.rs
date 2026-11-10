@@ -1227,6 +1227,7 @@ impl OrderReader {
     }
 }
 
+pub mod finality;
 pub mod hour;
 pub mod sqd;
 

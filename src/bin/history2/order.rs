@@ -5,8 +5,14 @@
 //! checked against the hour's current rows). Live use: `--loop SECS` orders
 //! each newly sealed hour, newest first; without it, a backfill of the
 //! hours missing an order.
+//!
+//! Two sources. The default, `finality`, only asks free public RPCs which
+//! slots have a finalized block (`ORDER_RPC_URLS`, `--rpc`): rows of the
+//! others are flagged `notFinalized`, the rest keep the provider order.
+//! `ORDER_SOURCE=sqd` (or `--source sqd`, `--saved`) computes the full chain
+//! order from the SQD portal, and redoes the hours that only have finality.
 use super::*;
-use token_history::order::{hour, sqd};
+use token_history::order::{finality, hour, sqd};
 
 /// The lock `order-hours` holds for its whole run.
 pub const ORDER_LOCK: &str = "live/order-hours.lock";
@@ -27,15 +33,30 @@ pub fn order_hours(dir: &Path, a: &Args) -> Result<()> {
         .opt("--hours")
         .map(|s| s.split(',').map(hour_id).collect::<Result<_>>())
         .transpose()?;
-    let mut source: Box<dyn hour::BlockSource> = match a.opt("--saved") {
-        Some(files) => Box::new(hour::SavedBlocks(
+    let env_source = std::env::var("ORDER_SOURCE").unwrap_or_default();
+    let kind = a
+        .opt("--source")
+        .unwrap_or(if env_source.is_empty() {
+            "finality"
+        } else {
+            &env_source
+        })
+        .to_owned();
+    let mut source: Box<dyn hour::BlockSource> = match (a.opt("--saved"), kind.as_str()) {
+        (Some(files), _) => Box::new(hour::SavedBlocks(
             files.split(',').map(Into::into).collect(),
         )),
-        None => Box::new(sqd::Parallel::new(
+        (None, "sqd") => Box::new(sqd::Parallel::new(
             a.opt("--portal").unwrap_or(sqd::DEFAULT_URL),
             a.num("--fetchers", 3)?,
         )?),
+        (None, "finality") => Box::new(match a.opt("--rpc") {
+            Some(urls) => finality::Rpcs::new(urls.split(',').map(Into::into).collect())?,
+            None => finality::Rpcs::from_env()?,
+        }),
+        (None, other) => bail!("ORDER_SOURCE must be finality or sqd, not {other:?}"),
     };
+    let need_chain = !source.finality_only();
     let mut done = 0usize;
     loop {
         let store = Store::open(dir)?;
@@ -48,7 +69,7 @@ pub fn order_hours(dir: &Path, a: &Args) -> Result<()> {
         let mut pending = Vec::new();
         for h in hours {
             if let Some(row) = token_history::thp2::hour_row(&store.db, h)?
-                && (force || !hour::has_current_order(dir, &row))
+                && (force || !hour::has_current_order(dir, &row, need_chain))
             {
                 pending.push(h);
             }
@@ -188,6 +209,9 @@ mod tests {
             };
             while let Some(b) = reader.read_hour(&r).map_err(|e| anyhow::anyhow!("{e:?}"))? {
                 r.after_hour = Some(b.hour);
+                if b.len == 0 {
+                    continue;
+                }
                 let o = b.order.as_ref().context("order columns")?;
                 for i in 0..b.len {
                     out.push((
@@ -203,6 +227,91 @@ mod tests {
             }
         }
         Ok(out)
+    }
+
+    /// Finality only: every slot but `skipped` has a finalized block.
+    struct Finality(u64);
+    impl hour::BlockSource for Finality {
+        fn blocks(
+            &mut self,
+            from: u64,
+            to: u64,
+            f: &mut dyn FnMut(ChainBlock) -> Result<()>,
+        ) -> Result<()> {
+            for slot in (from..=to).filter(|s| *s != self.0) {
+                f(ChainBlock {
+                    slot,
+                    time: 0,
+                    hash: String::new(),
+                    parent_hash: String::new(),
+                    txs: vec![],
+                    events: vec![],
+                })?;
+            }
+            Ok(())
+        }
+        fn exact_coverage(&self) -> bool {
+            true
+        }
+        fn finality_only(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn finality_only_flags_phantom_rows_and_sqd_order_replaces_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let h = 500_000 * 24;
+        let rows = rows(h, 40);
+        let r = seal_hour(
+            d,
+            &hour_name(h * HOUR_MS),
+            "{}".into(),
+            Some(40),
+            &Opts {
+                block_rows: 4,
+                max_block_rows: 64,
+                level: 1,
+                sig_bytes: SIG,
+                workers: 1,
+                hours: usize::MAX,
+            },
+            &dict,
+            &mut |emit| {
+                for r in &rows {
+                    emit(r.clone())?;
+                }
+                Ok(())
+            },
+        )?;
+        append_hour(d, &db, &dict, &mut persisted, &r)?;
+        let done = hour::order_hour(d, h, &mut Finality(1002))?.unwrap();
+        assert_eq!((done.stats.known, done.stats.not_finalized), (0, 10));
+        let row = token_history::thp2::hour_row(&Store::open(d)?.db, h)?.unwrap();
+        assert!(hour::has_current_order(d, &row, false));
+        assert!(
+            !hour::has_current_order(d, &row, true),
+            "SQD mode redoes it"
+        );
+        let read = reads(d, h * HOUR_MS)?;
+        assert!(!read.is_empty());
+        for (_, _, _, slot, tx, ev, f) in &read {
+            let want = if *slot == 1002.0 {
+                order_flags::NOT_FINALIZED
+            } else {
+                order_flags::UNKNOWN_NOT_COVERED
+            };
+            assert_eq!((*tx, *ev, *f), (u32::MAX, u16::MAX, want));
+        }
+        // Provider order inside each slot (stable), slots ascending.
+        for w in read.windows(2).filter(|w| w[0].0 == w[1].0) {
+            assert!((w[0].3, w[0].1, w[0].2) < (w[1].3, w[1].1, w[1].2));
+        }
+        hour::order_hour(d, h, &mut chain(&rows))?.unwrap();
+        assert!(hour::has_current_order(d, &row, true));
+        Ok(())
     }
 
     #[test]
@@ -267,7 +376,7 @@ mod tests {
         assert_eq!(reads(d, base * HOUR_MS)?, before);
         let store = Store::open(d)?;
         let row = token_history::thp2::hour_row(&store.db, base)?.unwrap();
-        assert!(hour::has_current_order(d, &row));
+        assert!(hour::has_current_order(d, &row, true));
         // A new seal of the hour removes its order until it is computed again.
         let rows0 = rows(base, 60);
         seal_hour(

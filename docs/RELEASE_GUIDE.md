@@ -16,6 +16,21 @@ suivi pas à pas, dans l'ordre.
 Rétention prévue : **30 jours**. Le passage à 60 jours est décrit à part, à la
 fin, et n'est pas nécessaire maintenant.
 
+**Calendrier en bref** :
+
+| Moment | Quoi | Durée |
+| --- | --- | --- |
+| Avant (A1 à A9) | sauvegardes, variables, composes | ≈ 1 h |
+| P1 | merge, CI, déploiement | 15 à 30 min |
+| P2 | `upgrade-hours` | quelques heures |
+| P3 | `drop-wallet-tables` | quelques minutes |
+| P4 | contrôle de finalité (`thp2-order`, seul) | **minutes** pour les 3 derniers jours, ≈ 10 à 12 h pour les 30 jours, en fond |
+| P4 | noms des tokens (`names-from-archives`) | 1 à 2 jours, en fond |
+| Après (Ap1 à Ap5) | vérifications, nettoyage | ≈ 1 h |
+
+L'ordre complet de la chaîne (SQD, 2 à 3 jours et ≈ 360 à 720 Go) **n'est
+plus sur le chemin** : il est décrit à part, en annexe, et reste optionnel.
+
 ## Raccourcis utilisés dans ce guide
 
 Sur le serveur Contabo (`ssh -i ~/.ssh/contabo-vps zyrk@5.189.173.137`), avec
@@ -131,12 +146,10 @@ baisser `FUNRUN_STORAGE_DISK_CAP_GB` (étape A5).
 
 **Réseau** (sortant, sur plusieurs jours) :
 
-- rattrapage de l'ordre on-chain (`thp2-order`, P4) : **≈ 700 Go** téléchargés
-  depuis `portal.sqd.dev` pour 30 jours, puis ≈ 24 Go par jour. (≈ 360 Go
-  seulement avec la version « moins d'octets » de la branche de recherche
-  `research/order-backfill-speed`, **pas incluse** dans cette mise en
-  production.) Vérifier que l'offre Contabo n'a pas de quota de trafic qui
-  coince.
+- contrôle de finalité (`thp2-order`, P4) : **≈ 10 Mo** en tout (≈ 10 Ko
+  par requête, 1 à 10 requêtes par heure de données, vers des RPC publics
+  gratuits).
+  L'ordre complet SQD (≈ 700 Go) n'est plus fait : voir l'annexe.
 - `names-from-archives` (P4) : **≈ 430 Go** téléchargés depuis les archives
   PumpAPI pour 30 jours.
 
@@ -205,10 +218,15 @@ sudo install -o root -g root -m 755 /tmp/zyrk-deploy-status /usr/local/bin/zyrk-
 
 ### A7. Le nouveau service `thp2-order` — rien à créer
 
-Il est dans le compose `rust` (même image, même volume). Il ordonne les heures
-dans l'ordre réel de la chaîne, en tâche de fond, avec une priorité basse et au
-plus un cœur et 1 Go de mémoire. Il a besoin d'une sortie HTTPS vers
-`portal.sqd.dev`. Il démarre tout seul avec le nouveau compose (A8).
+Il est dans le compose `rust` (même image, même volume). Par défaut il fait
+seulement le **contrôle de finalité** : pour chaque heure scellée, il demande à
+des RPC publics gratuits (PublicNode, puis le RPC public de Solana ; sans clé)
+quels slots ont un bloc finalisé, et marque `notFinalized` les trades publiés
+depuis un slot sauté (trades fantômes). Priorité basse, au plus un cœur et
+1 Go de mémoire. Il a besoin d'une sortie HTTPS vers
+`solana-rpc.publicnode.com` et `api.mainnet-beta.solana.com`. Rien à
+régler : `ORDER_SOURCE` reste vide (= `finality`), `ORDER_RPC_URLS` vide (=
+liste par défaut). Il démarre tout seul avec le nouveau compose (A8).
 
 ### A8. Recoller les composes dans Coolify — [toi]
 
@@ -322,14 +340,19 @@ run names-from-archives /data/thp2
 - **Si interrompu** : relancer ; une heure déjà faite n'est pas refaite
   (`--force` pour la refaire). Une heure sans archive est sautée.
 
-**Ordre on-chain** : rien à lancer, `thp2-order` le fait seul depuis P1. Les
-heures récentes d'abord (une heure scellée est ordonnée ≈ 5 min après), puis
-les 30 jours : **≈ 2,8 jours sur le serveur seul**, ≈ 700 Go téléchargés.
-Ne pas lancer `history2 order-hours` à la main pendant qu'il tourne (même
-verrou : la commande s'arrête en erreur).
+**Contrôle de finalité** : rien à lancer, `thp2-order` le fait seul depuis
+P1. Les heures récentes d'abord (une heure scellée est contrôlée ≈ 1 min
+après), puis les 30 jours : **quelques minutes pour les 3 derniers jours,
+≈ 10 à 12 h pour les 30 jours** (mesuré le 10 novembre : les ~3 derniers jours sont chez PublicNode, une
+requête par heure, quelques secondes ; plus vieux, seul le RPC public de
+Solana répond, par paquets de 1 000 slots, ≈ 1 min par heure). Ne pas lancer `history2 order-hours` à la main pendant
+qu'il tourne (même verrou : la commande s'arrête en erreur).
 
-- **Vérifier** : journaux de `thp2-order`, une ligne par heure (`known`,
-  `no_match`).
+- **Vérifier** : journaux de `thp2-order`, une ligne par heure avec
+  `stats.not_finalized` (quelques dizaines par heure au plus, souvent 0) et
+  `fetch.requests`. Des lignes `finality: … next RPC`
+  sont normales pour les vieilles heures (PublicNode n'a que les jours
+  récents, le RPC suivant répond).
 - **Si interrompu** : il reprend tout seul où il en était.
 
 ### P5. Ce que voient les clients pendant ce temps
@@ -342,10 +365,12 @@ verrou : la commande s'arrête en erreur).
 - **Jusqu'à la fin de P2** : les lectures wallet des **anciennes heures** sont
   **justes mais lentes** (elles parcourent tous les blocs de l'heure) ; sur
   plusieurs heures, un `429 query_work_limit` est possible.
-- **Jusqu'à la fin du rattrapage de `thp2-order`** : les heures pas encore
-  ordonnées ont `flags: ["unknownNotCovered"]` (« ordre inconnu ») ; les
-  replays de ces heures livrent dans l'ordre du fournisseur avec
-  `orderFallback: true`.
+- **Toujours (ordre complet non activé)** : `txIndex`/`eventIndex` sont
+  `null` avec `flags: ["unknownNotCovered"]` ; les replays livrent dans
+  l'ordre du fournisseur (exact à l'intérieur d'un token) avec
+  `orderFallback: true`. Les trades fantômes ont `notFinalized` dès que leur
+  heure est contrôlée (les 3 derniers jours en quelques minutes, les 30 jours
+  en ≈ 10 à 12 h).
 - **Jusqu'à la fin de `names-from-archives`** : `name`, `symbol`, `uri`
   manquent sur les anciennes heures.
 - **Fonctions** : les programmes déjà déployés continuent ; les nouvelles
@@ -419,6 +444,11 @@ Avec une clé d'API d'un compte de test qui a les fonctions activées
    `"status": "succeeded"`.
 6. **Infos d'un token** : `GET $API/v1/tokens/<mint>/info` répond en moins de
    20 ms.
+7. **Trades fantômes** : `sh_ 'ls /data/thp2/hours/*/order.t2 | wc -l'` ≈ le
+   nombre d'heures gardées (≈ 720) ≈ 12 h après P1 ; journaux de
+   `thp2-order` sans `failed` qui reste au-dessus de 0. Une lecture
+   `withOrder: true` sur une heure scellée montre `order.flags`
+   `unknownNotCovered` presque partout, `notFinalized` sur quelques lignes.
 
 - **Si une vérification échoue** : noter la réponse exacte et demander à un
   agent. Les autres services ne sont pas touchés.
@@ -430,7 +460,7 @@ Avec une clé d'API d'un compte de test qui a les fonctions activées
   webhooks (messages en attente ou échoués), le stockage total par rapport au
   plafond, les replays en cours.
 - **Journaux Coolify** : `thp2-live` (`"sealed"` chaque heure),
-  `thp2-order` (une ligne par heure), funrun (`execution_failed`,
+  `thp2-order` (une ligne par heure, `failed` à 0), funrun (`execution_failed`,
   `sandbox_crashed`, `storage_full`).
 - **Place disque** : `df -h /` une fois par jour pendant les rattrapages
   (P2 et P4).
@@ -453,7 +483,7 @@ Avec une clé d'API d'un compte de test qui a les fonctions activées
 
 ### Ap4. Passer à 60 jours (plus tard, séparément) — [agent, avec ton accord]
 
-À ne faire qu'**après** la fin de P2, P3 et du rattrapage de `thp2-order`.
+À ne faire qu'**après** la fin de P2 et P3.
 
 1. Vérifier la place : ≈ 110 Go pour THP2 à 60 jours, plus le stockage des
    comptes.
@@ -465,8 +495,9 @@ Avec une clé d'API d'un compte de test qui a les fonctions activées
    les heures du direct ne sont pas scellées : au-delà des 6 heures ouvertes
    les plus récentes, les plus anciennes ne sont plus servies jusqu'à la fin.
    Le faire en période creuse.
-4. Ensuite `thp2-order` ordonne ces heures (≈ 2,8 jours de plus, ≈ 700 Go)
-   et `run names-from-archives /data/thp2` peut ajouter leurs noms (≈ 430 Go).
+4. Ensuite `thp2-order` contrôle la finalité de ces heures (quelques
+   minutes) et `run names-from-archives /data/thp2` peut ajouter leurs noms
+   (≈ 430 Go).
 
 - **Si interrompu** : reprise automatique au redémarrage.
 - **Revenir à 30** : `echo 30` ; les jours au-delà sont supprimés pour de bon.
@@ -488,14 +519,10 @@ Avec une clé d'API d'un compte de test qui a les fonctions activées
 
 ### Ap6. Risques encore ouverts
 
-- **Portail SQD gratuit** : la page de tarifs de SQD présente le portail
-  public comme réservé à l'évaluation (≈ 50 Mo par mois), alors que
-  `thp2-order` télécharge ≈ 1 Go par heure. Rien n'est appliqué aujourd'hui,
-  mais il peut être bridé ou coupé sans préavis. Un **plan B** est en cours
-  d'étude (branche `research/order-backfill-speed` : moins d'octets, une 2ᵉ
-  machine ; offres payantes SQD ou un RPC). Si `thp2-order` n'arrive plus à
-  télécharger, rien d'autre ne casse : les nouvelles heures restent « ordre
-  inconnu ».
+- **RPC publics gratuits** : sans garantie. S'ils refusent tous pendant
+  15 min, l'heure est reprise à la passe suivante ; rien d'autre ne casse
+  (les heures non contrôlées restent `unknownNotCovered`, sans marque de
+  trade fantôme). Un autre RPC se met dans `ORDER_RPC_URLS`.
 - **Compteur d'usage de la gateway** : il écrit sur le disque (fsync) **à
   chaque requête**. Sous forte charge, cela peut ralentir la gateway. À
   surveiller ; correction prévue à part.
@@ -503,3 +530,30 @@ Avec une clé d'API d'un compte de test qui a les fonctions activées
   `PATH` ; les outils sont dans `~/.rustup/toolchains/*/bin`. À réinstaller
   (`rustup self uninstall` puis l'installeur officiel) avant le prochain
   travail Rust sur cette machine. Sans effet sur la production.
+
+---
+
+# Annexe : ordre complet de la chaîne avec SQD (optionnel)
+
+Pas nécessaire pour cette mise en production : l'ordre à l'intérieur d'un
+token est déjà exact, et les trades fantômes sont marqués par le contrôle de
+finalité. À activer seulement si un client a besoin de l'ordre **entre**
+tokens d'un même slot (`txIndex`, `eventIndex`).
+
+- **Activer** : dans Coolify, compose `rust`, variable `ORDER_SOURCE=sqd`,
+  redéployer. `thp2-order` refait alors chaque heure avec l'ordre complet (les
+  heures récentes d'abord) ; revenir à vide pour repasser en finalité seule
+  (les heures déjà ordonnées gardent leur ordre).
+- **Durée** : ≈ 5 min par heure avec 3 connexions : **≈ 2,5 à 3 jours** pour
+  30 jours, puis en continu.
+- **Réseau** : ≈ 1 Go par heure de données : **≈ 720 Go** pour 30 jours, puis
+  ≈ 24 Go par jour (≈ 360 Go avec la version « moins d'octets » de la branche
+  `research/order-backfill-speed`, pas incluse). Vérifier le quota de trafic
+  Contabo. Sortie HTTPS vers `portal.sqd.dev`.
+- **Conditions d'usage** : la page de tarifs de SQD présente le portail
+  public gratuit comme réservé à l'évaluation, **non commercial** (≈ 50 Mo par
+  mois). Pour un usage commercial, prendre une offre payante SQD. Il peut être
+  bridé ou coupé sans préavis ; rien d'autre ne casse alors.
+- **Vérifier** : journaux de `thp2-order`, `known` proche de `rows`.
+- **Plus tard** : la réception de nos propres shreds (branche
+  `feat/order-own-shreds`) est **en pause**, gardée pour plus tard.

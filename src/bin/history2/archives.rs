@@ -988,7 +988,7 @@ mod tests {
         for h in [SAMPLE_HOUR - 1, SAMPLE_HOUR] {
             let row = token_history::thp2::hour_row(&store.db, h)?.unwrap();
             assert_eq!(row.sig_bytes, 0, "no sigs.bin");
-            assert!(!hour::has_current_order(d, &row));
+            assert!(!hour::has_current_order(d, &row, true));
         }
         let mut all = rows.clone();
         all.push(prev.clone());
@@ -1007,7 +1007,7 @@ mod tests {
         assert_eq!((before.stats.known, before.stats.trade_ops_known), (1, 1));
         let store = Store::open(d)?;
         let row = token_history::thp2::hour_row(&store.db, SAMPLE_HOUR)?.unwrap();
-        assert!(hour::has_current_order(d, &row));
+        assert!(hour::has_current_order(d, &row, true));
 
         // Reads in on-chain order: the boundary slot's trade of each hour
         // gets its own transaction.
