@@ -916,10 +916,23 @@ impl UserStorage {
                 return Ok(());
             };
             after = last.0;
-            let missing: Vec<_> = rows
-                .into_iter()
-                .filter(|(_, account, _, blob, _)| !self.blob_path(account, blob).exists())
-                .collect();
+            // Only a file that is really absent drops its row: any other
+            // error (permissions, I/O, a volume not mounted as expected)
+            // stops the start instead of deleting the index.
+            let mut missing = Vec::new();
+            for row in rows {
+                let path = self.blob_path(&row.1, &row.3);
+                match fs::metadata(&path) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing.push(row),
+                    Err(e) => {
+                        return Err(Error::Internal(format!(
+                            "storage: cannot check {}: {e}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
             if missing.is_empty() {
                 continue;
             }
@@ -943,32 +956,50 @@ impl UserStorage {
         }
     }
 
-    /// Unlinks the files of `deleting` entries and removes the entries.
+    /// Unlinks the files of `deleting` entries and removes the entries,
+    /// oldest first. A file that cannot be unlinked keeps its entry, pushed
+    /// to the back (`updated_at` now), and the others go on: one bad file
+    /// never blocks every deletion. Each entry is tried once per call.
     fn finish_deletes(&self) -> Result<()> {
+        let started = now_ms();
         loop {
             let rows: Vec<(String, String, i64)> = {
                 let inner = self.lock();
                 let mut stmt = inner.conn.prepare_cached(
-                    "SELECT blob,account,size FROM ledger WHERE state='deleting' LIMIT 1000",
+                    "SELECT blob,account,size FROM ledger WHERE state='deleting' AND updated_at<=?
+                       ORDER BY updated_at LIMIT 1000",
                 )?;
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                stmt.query_map(params![started], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                     .collect::<rusqlite::Result<_>>()?
             };
             if rows.is_empty() {
                 return Ok(());
             }
+            let mut failed = Vec::new();
             for (blob, account, _) in &rows {
                 match fs::remove_file(self.blob_path(account, blob)) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(Error::Internal(format!("storage unlink: {e}"))),
+                    Err(e) => {
+                        log_event(
+                            "storage_unlink_error",
+                            &[("blob", blob), ("message", &e.to_string())],
+                        );
+                        failed.push(blob.clone());
+                    }
                 }
             }
             let mut inner = self.lock();
             let tx = inner.conn.transaction()?;
             let mut freed = 0u64;
             for (blob, _, size) in &rows {
-                if tx.execute("DELETE FROM ledger WHERE blob=?", params![blob])? > 0 {
+                if failed.contains(blob) {
+                    // Retried at the next sweep, after the others.
+                    tx.execute(
+                        "UPDATE ledger SET updated_at=? WHERE blob=?",
+                        params![started + 1, blob],
+                    )?;
+                } else if tx.execute("DELETE FROM ledger WHERE blob=?", params![blob])? > 0 {
                     freed += (*size).max(0) as u64;
                 }
             }
@@ -1127,11 +1158,15 @@ impl UserStorage {
         })
     }
 
-    /// Committed bytes of an area plus its ledger bytes, all states, except
-    /// the entry `blob`.
+    /// Committed bytes of an area plus its ledger bytes being written
+    /// (`reserved`, `writing`), except the entry `blob`. Objects being
+    /// deleted (`deleting`: expired, replaced or deleted, their file not
+    /// unlinked yet) no longer count against the account's quota; they
+    /// still count in the server's disk cap until the file is gone.
     fn used_except(conn: &Connection, account: &str, area: StorageArea, blob: &str) -> Result<u64> {
         let ledger: i64 = conn.query_row(
-            "SELECT COALESCE(SUM(size),0) FROM ledger WHERE account=? AND area=? AND blob<>?",
+            "SELECT COALESCE(SUM(size),0) FROM ledger WHERE account=? AND area=? AND blob<>?
+               AND state<>'deleting'",
             params![account, area.as_str(), blob],
             |r| r.get(0),
         )?;
@@ -2513,6 +2548,110 @@ mod tests {
         let u = s.usage("acc", StorageArea::Long).unwrap();
         assert_eq!((u.committed_bytes, u.objects, u.used_bytes), (5, 1, 5));
         assert_eq!(files(dir.path()), 1);
+    }
+
+    #[test]
+    fn an_area_full_of_expired_objects_takes_a_write_without_a_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path(), |o| {
+            o.short.quota_bytes = 100;
+            o.short.ttl_ms = Some(50);
+        });
+        let a = StorageArea::Short;
+        for k in ["a", "b", "c", "d"] {
+            put(&s, "acc", a, k, &[0; 24]).unwrap();
+        }
+        assert_eq!(
+            code(put(&s, "acc", a, "e", &[0; 24]).unwrap_err()),
+            "quota_exceeded"
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        // No sweep ran: the write drops the expired objects (to `deleting`,
+        // their files still there) and passes.
+        put(&s, "acc", a, "e", &[0; 24]).unwrap();
+        let u = s.usage("acc", a).unwrap();
+        assert_eq!(u.committed_bytes, 25);
+        assert_eq!(u.deleting_bytes, 100);
+        // The disk cap still counts them until their files are unlinked.
+        assert_eq!(s.lock().ledger_total, 100);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_unlinked_does_not_block_the_other_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path(), |_| {});
+        let a = StorageArea::Long;
+        let stuck = put(&s, "acc", a, "stuck", b"1").unwrap();
+        let other = put(&s, "acc", a, "other", b"2").unwrap();
+        {
+            let mut inner = s.lock();
+            let rows = UserStorage::select_drops(
+                &inner,
+                "SELECT rowid,account,area,blob,charge FROM items WHERE account=? ORDER BY key DESC",
+                params!["acc"],
+            )
+            .unwrap();
+            UserStorage::drop_rows(&mut inner, &rows, 1).unwrap();
+            // The oldest entry is the one that fails.
+            inner
+                .conn
+                .execute(
+                    "UPDATE ledger SET updated_at=0 WHERE blob=?",
+                    params![stuck.etag],
+                )
+                .unwrap();
+        }
+        // A directory in place of the file: unlink fails (not NotFound).
+        let path = s.blob_path("acc", &stuck.etag);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("x"), b"x").unwrap();
+        s.finish_deletes().unwrap();
+        assert!(!s.blob_path("acc", &other.etag).exists());
+        let left: Vec<(String, i64)> = {
+            let inner = s.lock();
+            let mut stmt = inner
+                .conn
+                .prepare("SELECT blob,updated_at FROM ledger")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].0, stuck.etag);
+        assert!(left[0].1 > 0, "pushed back");
+    }
+
+    #[test]
+    fn a_blob_that_cannot_be_checked_stops_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let s = open(dir.path(), |_| {});
+            put(&s, "acc", StorageArea::Durable, "position", b"1").unwrap();
+        }
+        // The account's shard is not a directory any more: checking its
+        // files fails with NotADirectory, not NotFound.
+        let shard = dir.path().join("blobs").join(UserStorage::shard("acc"));
+        fs::rename(&shard, dir.path().join("moved")).unwrap();
+        fs::write(&shard, b"not a directory").unwrap();
+        let mut options = StorageOptions {
+            dir: Some(dir.path().to_path_buf()),
+            min_free_bytes: 0,
+            ..StorageOptions::default()
+        };
+        options.sweep_interval_ms = 3_600_000;
+        assert!(UserStorage::open(options).is_err());
+        // Nothing was dropped: with the directory back, the object is there.
+        fs::remove_file(&shard).unwrap();
+        fs::rename(dir.path().join("moved"), &shard).unwrap();
+        let s = open(dir.path(), |_| {});
+        assert!(
+            s.head("acc", StorageArea::Durable, "position")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
