@@ -46,6 +46,20 @@ export interface Window {
   readonly allowPartial?: boolean;
   /** Fill `HourBatch.signatures` (88 characters per trade: ask only if needed). */
   readonly withSignatures?: boolean;
+  /**
+   * Fill `HourBatch.market`: pool reserves, fee rates, signer, priority fee
+   * and flags of each trade (75 more bytes per trade, counted in the read
+   * limit). Without it these fields are neither read nor sent.
+   */
+  readonly withMarket?: boolean;
+  /**
+   * Also return pool events as rows with `side` {@link Side.event} and their
+   * kind in `market.event` (implies `withMarket`). Token reads: every event of
+   * the mint (creation, migration, pool creation, liquidity added or
+   * removed). Wallet reads: the tokens the wallet created. Event rows have
+   * `op` 65535; skip them (`side[i] === Side.event`) when you sum trades.
+   */
+  readonly withEvents?: boolean;
 }
 
 /** Options of `ctx.data.walletTrades` and `ctx.data.tokenTrades`. */
@@ -55,7 +69,7 @@ export interface TradeQuery extends Window {
 }
 
 /** `HourBatch.side` values. */
-export const Side = { buy: 0, sell: 1 } as const;
+export const Side = { buy: 0, sell: 1, event: 2 } as const;
 /** `HourBatch.protocol` values. */
 export const Protocol = { pumpfun: 0, pumpswap: 1 } as const;
 /** Value of an address column (`pool`, `trader`) when the address is absent. */
@@ -132,6 +146,93 @@ export interface HourBatch {
 
   /** Only with `withSignatures: true`; `null` when not stored for a trade. */
   readonly signatures?: readonly (string | null)[];
+  /** Only with `withMarket: true`. */
+  readonly market?: MarketColumns;
+}
+
+/** `MarketColumns.event` values. */
+export const MarketEvent = {
+  /** A trade. */
+  none: 0,
+  /** The token left its bonding curve: `pool` is the new pumpswap pool, reserves are its own. */
+  migrate: 1,
+  createPool: 2,
+  /** Liquidity added by `trader`: amounts added, reserves after. */
+  add: 3,
+  /** Liquidity removed by `trader`: amounts removed, reserves after. */
+  remove: 4,
+  /**
+   * The token was created: `market.signer` signed it, `market.creatorFeeRecipient`
+   * is the creator named by the bonding curve (they differ for 17 % of
+   * creations). The creator's initial buy, if any, is the trade of the same
+   * `line`, flagged {@link MarketFlag.creatorInitialBuy}.
+   */
+  create: 5,
+} as const;
+
+/** Bits of `MarketColumns.flags`. */
+export const MarketFlag = {
+  /** `tokenReserve` and `quoteReserve` are set. */
+  reserves: 1,
+  /** `virtualTokenReserve` and `virtualQuoteReserve` are set. */
+  virtualReserves: 2,
+  /**
+   * The provider row holds several operations on this pool (e.g. a buy and
+   * a sell in one transaction): its reserves are the state after the whole
+   * row, not after this operation.
+   */
+  multiOpRow: 4,
+  /**
+   * Token reads only: the previous trade of this pool in the batch, with
+   * this trade's token amount, does not give this trade's token reserve. An
+   * event between them is missing (liquidity, migration, a row the provider
+   * did not send) or the provider order differs from the chain order.
+   */
+  chainBreak: 8,
+  /** No earlier trade of this pool in the batch to check against. */
+  chainUnchecked: 16,
+  /** The creator's initial buy, made by the `create` of the token. */
+  creatorInitialBuy: 32,
+  /** `cashbackEnabled` of the provider row. */
+  cashback: 64,
+  /** `mayhemMode` of the provider row. */
+  mayhem: 128,
+} as const;
+
+/**
+ * Pool state and fees of each trade (`withMarket: true`), entry `i` for
+ * trade `i`. Reserves are raw integers (token at `tokenDecimals`, quote at
+ * `quoteDecimals`): the state of the pool **after** the provider row of the
+ * trade. `0` when absent (see `flags`). Rates in basis points, `NaN` when
+ * absent. See docs/FUNCTIONS.md, "Pool state".
+ */
+export interface MarketColumns {
+  /** Real reserves (provider `tokensInPool`, `quoteInPool`). */
+  readonly tokenReserve: BigUint64Array;
+  readonly quoteReserve: BigUint64Array;
+  /**
+   * Pumpfun: the virtual reserves of the bonding curve, the ones its
+   * constant product uses. Pumpswap: the provider's virtual reserves, when
+   * it gives them.
+   */
+  readonly virtualTokenReserve: BigUint64Array;
+  readonly virtualQuoteReserve: BigUint64Array;
+  /** Provider `poolFeeRate` × 10 000. */
+  readonly poolFeeBps: Float64Array;
+  /** Provider `solRouteFeeRate` × 10 000. */
+  readonly routeFeeBps: Float64Array;
+  /** Provider `holderRewardsRate` × 10 000. */
+  readonly holderRewardsBps: Float64Array;
+  /** Index in `addresses` of the creator fee recipient; `-1` when absent. */
+  readonly creatorFeeRecipient: Int32Array;
+  /** Index in `addresses` of the transaction signer; `-1` when absent. */
+  readonly signer: Int32Array;
+  /** Priority fee of the transaction in lamports; `2n ** 64n - 1n` when absent. */
+  readonly priorityFeeRaw: BigUint64Array;
+  /** {@link MarketFlag} bits. */
+  readonly flags: Uint16Array;
+  /** {@link MarketEvent}: `0` for a trade. */
+  readonly event: Uint8Array;
 }
 
 /**
@@ -478,6 +579,8 @@ export function quoteMintOf(batch: HourBatch, i: number): Address {
   return addressAt(batch, batch.quoteMint[i] ?? NO_ADDRESS) ?? "";
 }
 export function sideOf(batch: HourBatch, i: number): "buy" | "sell" {
+  if (batch.side[i] === Side.event)
+    throw new RangeError(`Row ${i} is a pool event (withEvents), not a trade`);
   return batch.side[i] === Side.sell ? "sell" : "buy";
 }
 export function protocolOf(

@@ -393,6 +393,8 @@ pub fn request(
         with_signatures: signatures,
         allow_partial,
         after_hour: None,
+        with_market: false,
+        with_events: false,
     }
 }
 

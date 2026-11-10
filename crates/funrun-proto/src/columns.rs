@@ -32,7 +32,23 @@ pub struct ReadRequest {
     pub allow_partial: bool,
     /// Exclusive: the next batch starts after this hour. `None` = first hour.
     pub after_hour: Option<i64>,
+    /// Also send [`MarketColumns`] (pool state, fees, signer). Off by
+    /// default: those fields are then neither decoded nor sent.
+    #[serde(default)]
+    pub with_market: bool,
+    /// Also send pool events as rows with `side` 2 and their kind in
+    /// `MarketColumns::event`: token reads, every event of the mint (creation,
+    /// migration, pool creation, liquidity added or removed); wallet reads,
+    /// the creations the wallet signed. Implies `with_market`.
+    #[serde(default)]
+    pub with_events: bool,
 }
+
+/// `HourBatch::side` of a pool event (`with_events`).
+pub const SIDE_EVENT: u8 = 2;
+/// `HourBatch::op` of a pool event: after the operations of its line, so
+/// `"{hour}:{line}:65535"` never collides with a trade id.
+pub const EVENT_OP: u16 = u16::MAX;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatchSource {
@@ -105,6 +121,131 @@ pub struct HourBatch {
     /// Only with `with_signatures`; `None` entries (`null` in JS) are trades
     /// whose signature is not stored.
     pub signatures: Option<Vec<Option<String>>>,
+    /// Only with `with_market`.
+    pub market: Option<MarketColumns>,
+}
+
+/// Bits of [`MarketColumns::flags`].
+pub mod market_flags {
+    /// `token_reserve` and `quote_reserve` are set.
+    pub const RESERVES: u16 = 1;
+    /// `virtual_token_reserve` and `virtual_quote_reserve` are set.
+    pub const VIRTUAL_RESERVES: u16 = 2;
+    /// The provider row holds several operations on this pool: the reserves
+    /// are the state after the whole row, not after this operation.
+    pub const MULTI_OP_ROW: u16 = 4;
+    /// The previous trade of this pool in the batch, with this trade's
+    /// amounts, does not give this trade's reserves (token reads only).
+    pub const CHAIN_BREAK: u16 = 8;
+    /// No earlier trade of this pool in the batch to check against (first of
+    /// the pool in the hour, or a wallet read).
+    pub const CHAIN_UNCHECKED: u16 = 16;
+    /// The creator's initial buy, made by the `create` of the token.
+    pub const CREATOR_INITIAL_BUY: u16 = 32;
+    /// `cashbackEnabled` of the provider row.
+    pub const CASHBACK: u16 = 64;
+    /// `mayhemMode` of the provider row.
+    pub const MAYHEM: u16 = 128;
+
+    /// [`super::MarketColumns::event`] values: a trade, or a pool event.
+    pub const EVENT_NONE: u8 = 0;
+    /// The token left its bonding curve: `pool` is its new pumpswap pool,
+    /// the reserves are those of that pool.
+    pub const EVENT_MIGRATE: u8 = 1;
+    pub const EVENT_CREATE_POOL: u8 = 2;
+    /// Liquidity added: `trader` the provider, amounts added, reserves after.
+    pub const EVENT_ADD: u8 = 3;
+    /// Liquidity removed: `trader` the provider, amounts removed, reserves after.
+    pub const EVENT_REMOVE: u8 = 4;
+    /// The token was created: `signer` signed the creation, `creator_fee_recipient`
+    /// is the creator named by the bonding curve; amounts 0 (the creator's
+    /// initial buy, if any, is the trade of the same line, flagged
+    /// `CREATOR_INITIAL_BUY`). Wallet reads with `with_events` get the
+    /// creations the wallet signed.
+    pub const EVENT_CREATE: u8 = 5;
+}
+
+/// Pool state and fees of each trade, as the provider row reports them.
+/// Reserves are raw integers (token at `token_decimals`, quote at
+/// `quote_decimals`), the state of the pool **after** the provider row (see
+/// `docs/FUNCTIONS.md`); `0` with the matching flag bit unset when absent.
+/// Fee rates are in basis points, `NaN` when absent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MarketColumns {
+    /// Real reserves (`tokensInPool`, `quoteInPool`).
+    pub token_reserve: Vec<u64>,
+    pub quote_reserve: Vec<u64>,
+    /// Pumpfun: the virtual reserves of the bonding curve
+    /// (`vTokensInBondingCurve`, `vQuoteInBondingCurve`), the ones its
+    /// constant product uses. Pumpswap: `virtualTokensInPool`,
+    /// `virtualQuoteInPool` when the provider gives them.
+    pub virtual_token_reserve: Vec<u64>,
+    pub virtual_quote_reserve: Vec<u64>,
+    /// `poolFeeRate`, `solRouteFeeRate`, `holderRewardsRate`, × 10 000.
+    pub pool_fee_bps: Vec<f64>,
+    pub route_fee_bps: Vec<f64>,
+    pub holder_rewards_bps: Vec<f64>,
+    /// `creatorFeeAddress`: index in `addresses`, `-1` when absent.
+    pub creator_fee_recipient: Vec<i32>,
+    /// `txSigner`: index in `addresses`, `-1` when absent.
+    pub signer: Vec<i32>,
+    /// `priorityFee` in lamports (raw SOL, 9 decimals); `u64::MAX` when absent.
+    pub priority_fee_raw: Vec<u64>,
+    /// [`market_flags`].
+    pub flags: Vec<u16>,
+    /// `market_flags::EVENT_*`: 0 for a trade.
+    pub event: Vec<u8>,
+}
+
+impl MarketColumns {
+    pub fn with_capacity(n: usize) -> Self {
+        Self {
+            token_reserve: Vec::with_capacity(n),
+            quote_reserve: Vec::with_capacity(n),
+            virtual_token_reserve: Vec::with_capacity(n),
+            virtual_quote_reserve: Vec::with_capacity(n),
+            pool_fee_bps: Vec::with_capacity(n),
+            route_fee_bps: Vec::with_capacity(n),
+            holder_rewards_bps: Vec::with_capacity(n),
+            creator_fee_recipient: Vec::with_capacity(n),
+            signer: Vec::with_capacity(n),
+            priority_fee_raw: Vec::with_capacity(n),
+            flags: Vec::with_capacity(n),
+            event: Vec::with_capacity(n),
+        }
+    }
+    fn lens(&self) -> [usize; 12] {
+        [
+            self.token_reserve.len(),
+            self.quote_reserve.len(),
+            self.virtual_token_reserve.len(),
+            self.virtual_quote_reserve.len(),
+            self.pool_fee_bps.len(),
+            self.route_fee_bps.len(),
+            self.holder_rewards_bps.len(),
+            self.creator_fee_recipient.len(),
+            self.signer.len(),
+            self.priority_fee_raw.len(),
+            self.flags.len(),
+            self.event.len(),
+        ]
+    }
+    pub fn shrink(&mut self) {
+        self.token_reserve.shrink_to_fit();
+        self.quote_reserve.shrink_to_fit();
+        self.virtual_token_reserve.shrink_to_fit();
+        self.virtual_quote_reserve.shrink_to_fit();
+        self.pool_fee_bps.shrink_to_fit();
+        self.route_fee_bps.shrink_to_fit();
+        self.holder_rewards_bps.shrink_to_fit();
+        self.creator_fee_recipient.shrink_to_fit();
+        self.signer.shrink_to_fit();
+        self.priority_fee_raw.shrink_to_fit();
+        self.flags.shrink_to_fit();
+        self.event.shrink_to_fit();
+    }
+    /// Bytes per trade sent to the guest.
+    pub const ROW_BYTES: usize = 4 * 8 + 3 * 8 + 2 * 4 + 8 + 2 + 1;
 }
 
 impl HourBatch {
@@ -149,6 +290,10 @@ impl HourBatch {
         .iter()
         .all(|&l| l == n)
             && self.signatures.as_ref().is_none_or(|s| s.len() == n)
+            && self
+                .market
+                .as_ref()
+                .is_none_or(|m| m.lens().iter().all(|&l| l == n))
     }
 
     /// Drops spare capacity so that no column is copied on its way to V8.
@@ -183,6 +328,9 @@ impl HourBatch {
         );
         if let Some(s) = &mut self.signatures {
             s.shrink_to_fit();
+        }
+        if let Some(m) = &mut self.market {
+            m.shrink();
         }
     }
 }

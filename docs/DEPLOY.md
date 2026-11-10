@@ -442,8 +442,13 @@ réparation.
    commande à la fois (verrou `live/build-wallet-files.lock`).
    **Durée : ≈ 9 h 30 avec `--workers 2`** pour 729 heures (72 s de CPU par
    heure mesurées, × 1,3 ; ≈ 4 h 45 avec 4 workers si quatre cœurs sont
-   libres), ≈ 220 Mo de RAM par worker. **Espace : ≈ +17 Go** (≈ 25 Mo de
-   `wallets.t2` par heure, blocs −3,5 %) ; prévoir ≥ 20 Go libres. Pendant la réécriture d'une heure, ses
+   libres), ≈ 220 Mo de RAM par worker. **Espace : ≈ +24 Go** (≈ 37 Mo de
+   `wallets.t2` par heure depuis que les copies gardent réserves, frais et
+   signataire, blocs −3,5 %) ; prévoir ≥ 28 Go libres. Les `wallets.t2` de
+   version 2 (avant ces champs) sont ignorés à la lecture et refaits par cette
+   même passe : ne pas lancer l'étape 2 avec une image plus ancienne.
+   Les colonnes d'ordre de `feat/thp2-block-order` se rangent dans la même
+   passe (une lecture par heure) : la fusionner avant la bascule. Pendant la réécriture d'une heure, ses
    deux fichiers de blocs coexistent : ≈ 2 × 40 Mo par worker en plus.
    *Interruption* (Ctrl-C, redémarrage) : relancer la même commande ; les
    heures faites sont sautées (plus aucun bloc au-dessus de 2 048 lignes et un

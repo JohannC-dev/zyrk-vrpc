@@ -17,7 +17,7 @@
 use crate::{
     Target,
     batch::Scan,
-    row::{self, ROW_SPEC, Row},
+    row::{self, Row},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, params};
@@ -419,7 +419,7 @@ fn read(
                 .map(|s| &s[pos as usize * w..(pos as usize + 1) * w])
         };
         let t0 = std::time::Instant::now();
-        let projected = packed2::project(&raw, b.positions.as_deref(), &ROW_SPEC);
+        let projected = packed2::project(&raw, b.positions.as_deref(), row::row_spec(t.market));
         crate::profile::add(6, t0);
         let t0 = std::time::Instant::now();
         match projected {
@@ -529,7 +529,7 @@ fn copied(
         crate::profile::count(1, packed2::row_count(&raw)? as u64);
         let positions: Vec<u32> = group.iter().map(|a| a.1).collect();
         let t0 = std::time::Instant::now();
-        let projected = packed2::project(&raw, Some(&positions), &ROW_SPEC);
+        let projected = packed2::project(&raw, Some(&positions), row::row_spec(t.market));
         crate::profile::add(6, t0);
         match projected {
             Ok(projection) => {

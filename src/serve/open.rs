@@ -8,7 +8,7 @@
 //! are identical before and after sealing (unless the hour is repaired).
 use super::query::HOUR;
 use crate::{
-    history::{Curves, ROLE_BUY, ROLE_SELL, mint_key, wallet_roles},
+    history::{Curves, mint_key},
     thp2::{hour_id, hour_name},
 };
 use anyhow::{Context, Result, ensure};
@@ -619,7 +619,6 @@ fn handoff_ms(journal: &Path) -> Option<i64> {
 fn apply(hour: &mut Hour, d: Delta) {
     let frame = hour.frames.len() as u32;
     hour.frames.push(d.frame);
-    let mut roles = Vec::new();
     let handoff = handoff_ms(&hour.path);
     for (row, start, len) in d.rows {
         hour.rows += 1;
@@ -653,14 +652,9 @@ fn apply(hour: &mut Hour, d: Delta) {
                 }
             }
         }
-        // Same rule as the sealed wallet postings (buy or sell trader role).
-        wallet_roles(&row, &mut roles, &mut Default::default());
-        let mut seen: Vec<&str> = Vec::new();
-        for (w, role) in &roles {
-            if role & (ROLE_BUY | ROLE_SELL) != 0 && !seen.contains(&w.as_str()) {
-                seen.push(w);
-                hour.wallets.entry(w.clone()).or_default().push(r);
-            }
+        // Same rule as the sealed wallet postings.
+        for w in crate::wallet_file::traders(&row) {
+            hour.wallets.entry(w.to_owned()).or_default().push(r);
         }
     }
 }

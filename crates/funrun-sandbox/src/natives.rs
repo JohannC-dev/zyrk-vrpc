@@ -313,10 +313,12 @@ fn read_request(
         with_signatures: args.get(6).is_true(),
         allow_partial: args.get(5).is_true(),
         after_hour,
+        with_market: args.get(8).is_true() || args.get(9).is_true(),
+        with_events: args.get(9).is_true(),
     })
 }
 
-/// `N.read(kind, key, since, until, side, allowPartial, withSignatures, after)`:
+/// `N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents)`:
 /// one hour of history, or `null` after the last one.
 fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
     let request = match read_request(scope, &args) {
@@ -388,7 +390,11 @@ pub fn batch_bytes(b: &HourBatch) -> u64 {
                 .map(|x| x.as_ref().map_or(0, String::len) + 16)
                 .sum()
         });
-    (b.len * per_row + strings) as u64
+    let market = b
+        .market
+        .as_ref()
+        .map_or(0, |_| funrun_proto::columns::MarketColumns::ROW_BYTES);
+    (b.len * (per_row + market) + strings) as u64
 }
 
 /// Moves a Rust `Vec` into an `ArrayBuffer` without copying its contents,
@@ -481,6 +487,42 @@ fn batch_object<'s>(
     if let Some(signatures) = &b.signatures {
         let v = strings(scope, signatures.iter().map(Option::as_deref));
         put(scope, "signatures", v.into());
+    }
+    if let Some(m) = b.market {
+        let market = v8::Object::new(scope);
+        let mput = |scope: &mut v8::PinScope<'s, '_>,
+                    name: &str,
+                    value: v8::Local<'s, v8::Value>| {
+            let key =
+                v8::String::new_from_utf8(scope, name.as_bytes(), v8::NewStringType::Internalized)
+                    .unwrap();
+            market.set(scope, key.into(), value);
+        };
+        let v = column!(scope, budget, m.token_reserve, BigUint64Array)?;
+        mput(scope, "tokenReserve", v.into());
+        let v = column!(scope, budget, m.quote_reserve, BigUint64Array)?;
+        mput(scope, "quoteReserve", v.into());
+        let v = column!(scope, budget, m.virtual_token_reserve, BigUint64Array)?;
+        mput(scope, "virtualTokenReserve", v.into());
+        let v = column!(scope, budget, m.virtual_quote_reserve, BigUint64Array)?;
+        mput(scope, "virtualQuoteReserve", v.into());
+        let v = column!(scope, budget, m.pool_fee_bps, Float64Array)?;
+        mput(scope, "poolFeeBps", v.into());
+        let v = column!(scope, budget, m.route_fee_bps, Float64Array)?;
+        mput(scope, "routeFeeBps", v.into());
+        let v = column!(scope, budget, m.holder_rewards_bps, Float64Array)?;
+        mput(scope, "holderRewardsBps", v.into());
+        let v = column!(scope, budget, m.creator_fee_recipient, Int32Array)?;
+        mput(scope, "creatorFeeRecipient", v.into());
+        let v = column!(scope, budget, m.signer, Int32Array)?;
+        mput(scope, "signer", v.into());
+        let v = column!(scope, budget, m.priority_fee_raw, BigUint64Array)?;
+        mput(scope, "priorityFeeRaw", v.into());
+        let v = column!(scope, budget, m.flags, Uint16Array)?;
+        mput(scope, "flags", v.into());
+        let v = column!(scope, budget, m.event, Uint8Array)?;
+        mput(scope, "event", v.into());
+        put(scope, "market", market.into());
     }
     Some(object)
 }

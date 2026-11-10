@@ -2994,6 +2994,8 @@ mod storage_v2_tests {
                     with_signatures: true,
                     allow_partial: true,
                     after_hour: None,
+                    with_market: false,
+                    with_events: false,
                 };
                 while let Some(b) = reader.read_hour(&r).map_err(|e| anyhow::anyhow!("{e:?}"))? {
                     r.after_hour = Some(b.hour);

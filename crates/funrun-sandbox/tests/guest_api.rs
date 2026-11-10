@@ -414,6 +414,43 @@ fn token_trades_filter_side_and_signatures() {
 }
 
 #[test]
+fn market_columns_only_when_asked() {
+    let mut fake = sandbox(&format!(
+        r#"read: async (ctx) => {{
+            const w = {w};
+            const out = [];
+            for await (const b of ctx.data.tokenTrades("{MINT}", w)) out.push({{ market: b.market === undefined }});
+            for await (const b of ctx.data.tokenTrades("{MINT}", {{ ...w, withMarket: true }})) {{
+                const m = b.market;
+                out.push({{
+                    reserve: typeof m.tokenReserve[0], first: String(m.tokenReserve[0]),
+                    fee: m.poolFeeBps[0], signer: b.addresses[m.signer[0]], priority: String(m.priorityFeeRaw[0]),
+                    flags: m.flags[0], event: m.event[0], len: m.flags.length === b.length,
+                    kinds: [m.tokenReserve, m.flags, m.event, m.signer].map((a) => a.constructor.name),
+                }});
+            }}
+            return out;
+        }}"#,
+        w = window(4)
+    ));
+    let ran = fake.run("p", "read", json!({}));
+    let out = ran.ok().as_array().unwrap();
+    assert!(out[..3].iter().all(|b| b["market"] == true), "{out:?}");
+    assert_eq!(out[3]["reserve"], "bigint");
+    assert_eq!(out[3]["first"], "800000000000000");
+    assert_eq!(out[3]["fee"], 125.0);
+    assert_eq!(out[3]["signer"], WALLET);
+    assert_eq!(out[3]["priority"], "21004");
+    assert_eq!(out[3]["flags"], 35);
+    assert_eq!(out[3]["event"], 0);
+    assert_eq!(out[3]["len"], true);
+    assert_eq!(
+        out[3]["kinds"],
+        json!(["BigUint64Array", "Uint16Array", "Uint8Array", "Int32Array"])
+    );
+}
+
+#[test]
 fn partial_hours_need_allow_partial() {
     let since = H0 * 3_600_000;
     let mut fake = sandbox(&format!(

@@ -83,6 +83,8 @@ fn main() -> Result<()> {
                     with_signatures: true,
                     allow_partial: true,
                     after_hour: None,
+                    with_market: false,
+                    with_events: false,
                 };
                 let t = Instant::now();
                 let mut out = Vec::new();

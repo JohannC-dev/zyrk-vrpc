@@ -236,7 +236,8 @@ pub fn operation(op: &Op, hour: i64, line: u64, source: &str) -> Value {
         "prices":{"note":"provider fields kept verbatim; spot/reference semantics not validated, not an execution price",
             "price":price(&op.price),"priceSol":price(&op.price_sol),"priceUsd":price(&op.price_usd),"quotePriceUsd":price(&op.quote_price_usd)},
         "usdValue":op.usd_micro.map(|u|json!({"amount":dec_text(u as i128,6),"method":"quoteAmount*quotePriceUsd","validated":false})),
-        "publishSeq":null,"cumulativeQuoteRawAfter":null})
+        "publishSeq":null,"cumulativeQuoteRawAfter":null,
+        "market":op.market.as_deref()})
 }
 
 /// Where a page reads one hour from.
@@ -873,6 +874,17 @@ pub fn token_totals_live(
 ) -> Result<Value> {
     totals(s, Some(o), mint, p)
 }
+/// `creation` of `/totals`: the `create` row of a sealed hour (`null` while
+/// the token was created in an open hour: see `with_events` reads).
+fn creation_of(row: &Value) -> Value {
+    let decimals = row["decimals"].as_u64().and_then(|d| u8::try_from(d).ok());
+    json!({"timeMs": row["timestamp"].as_i64(), "slot": row["block"].as_i64(),
+        "signature": row["signature"].as_str(),
+        "signer": row["txSigner"].as_str(), "creator": row["creatorFeeAddress"].as_str(),
+        "pool": row["poolId"].as_str(),
+        "initialBuyRaw": decimals.and_then(|d| ops::raw_units(row.get("initialBuy")?, d)).map(|n| n.to_string())})
+}
+
 fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) -> Result<Value> {
     let start = Instant::now();
     let live = open.map(|o| o.coverage(&s.hours)).unwrap_or_default();
@@ -894,6 +906,7 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     };
     let mut v = Volume::default();
     let mut created = None;
+    let mut creation = Value::Null;
     let mut creation_complete = false;
     let id = s.id(mint)?;
     if let Some(id) = id {
@@ -910,6 +923,7 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
                 for row in s.block(hour, block)?.1 {
                     if row["mint"] == mint && row["action"] == "create" {
                         created = row["timestamp"].as_i64();
+                        creation = creation_of(row);
                         creation_complete = ops::row_ops(row, &mut Vec::new()).skipped_ops == 0;
                         break 'find;
                     }
@@ -961,6 +975,7 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
         json!({"mint":mint,"quoteMint":quote,"cumulativeRaw":raw(v.total()?),"buyRaw":raw(v.buy),"sellRaw":raw(v.sell),"buys":v.buys,"sells":v.sells,
         "known":id.is_some() || created.is_some() || v.buys + v.sells > 0,"asOfMs":as_of,
         "scope":if live_until.is_some() {"retained_sealed_and_open_hours"} else {"retained_sealed_hours"},"coverage":cov,"partial":cov["complete"]!=true,
-        "sinceCreation":{"complete":complete,"createdMs":created,"reason":if complete {None}else{Some("creation, retained hours or collection coverage incomplete")}}}),
+        "sinceCreation":{"complete":complete,"createdMs":created,"reason":if complete {None}else{Some("creation, retained hours or collection coverage incomplete")}},
+        "creation":creation}),
     )
 }

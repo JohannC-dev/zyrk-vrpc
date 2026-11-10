@@ -87,6 +87,79 @@ pub(crate) static ROW_SPEC: Spec = Spec::Fields(&[
     ("price", Spec::Value),
     ("breakdown", Spec::Items(&OP_SPEC)),
 ]);
+/// Fields of a stored row read only for `with_market` (after `breakdown` in
+/// [`ROW_SPEC_MARKET`]), in [`Row::x`] at the `X_*` index.
+pub(crate) const MARKET_FIELDS: [&str; MARKET] = [
+    "tokensInPool",
+    "quoteInPool",
+    "vTokensInBondingCurve",
+    "vQuoteInBondingCurve",
+    "virtualTokensInPool",
+    "virtualQuoteInPool",
+    "poolFeeRate",
+    "solRouteFeeRate",
+    "holderRewardsRate",
+    "creatorFeeAddress",
+    "cashbackEnabled",
+    "mayhemMode",
+    "priorityFee",
+];
+pub(crate) const MARKET: usize = 13;
+pub(crate) const X_TOKENS: usize = 0;
+pub(crate) const X_QUOTE: usize = 1;
+pub(crate) const X_V_TOKENS_CURVE: usize = 2;
+pub(crate) const X_V_QUOTE_CURVE: usize = 3;
+pub(crate) const X_V_TOKENS_POOL: usize = 4;
+pub(crate) const X_V_QUOTE_POOL: usize = 5;
+pub(crate) const X_POOL_FEE: usize = 6;
+pub(crate) const X_ROUTE_FEE: usize = 7;
+pub(crate) const X_HOLDER_REWARDS: usize = 8;
+pub(crate) const X_CREATOR_FEE: usize = 9;
+pub(crate) const X_CASHBACK: usize = 10;
+pub(crate) const X_MAYHEM: usize = 11;
+pub(crate) const X_PRIORITY_FEE: usize = 12;
+/// [`ROW_SPEC`], then [`MARKET_FIELDS`].
+pub(crate) static ROW_SPEC_MARKET: Spec = Spec::Fields(&[
+    ("mint", Spec::Value),
+    ("pool", Spec::Value),
+    ("poolId", Spec::Value),
+    ("quoteMint", Spec::Value),
+    ("timestamp", Spec::Value),
+    ("block", Spec::Value),
+    ("_archiveLine", Spec::Value),
+    ("_liveLine", Spec::Value),
+    ("_receivedMs", Spec::Value),
+    ("decimals", Spec::Value),
+    ("quoteDecimals", Spec::Value),
+    ("action", Spec::Value),
+    ("initialBuy", Spec::Value),
+    ("txSigner", Spec::Value),
+    ("quoteAmount", Spec::Value),
+    ("tokenAmount", Spec::Value),
+    ("priceSol", Spec::Value),
+    ("priceUsd", Spec::Value),
+    ("quotePriceUsd", Spec::Value),
+    ("signature", Spec::Value),
+    ("price", Spec::Value),
+    ("breakdown", Spec::Items(&OP_SPEC)),
+    ("tokensInPool", Spec::Value),
+    ("quoteInPool", Spec::Value),
+    ("vTokensInBondingCurve", Spec::Value),
+    ("vQuoteInBondingCurve", Spec::Value),
+    ("virtualTokensInPool", Spec::Value),
+    ("virtualQuoteInPool", Spec::Value),
+    ("poolFeeRate", Spec::Value),
+    ("solRouteFeeRate", Spec::Value),
+    ("holderRewardsRate", Spec::Value),
+    ("creatorFeeAddress", Spec::Value),
+    ("cashbackEnabled", Spec::Value),
+    ("mayhemMode", Spec::Value),
+    ("priorityFee", Spec::Value),
+]);
+
+pub(crate) fn row_spec(market: bool) -> &'static Spec {
+    if market { &ROW_SPEC_MARKET } else { &ROW_SPEC }
+}
 
 /// One operation of `breakdown`: action, trader, tokenAmount, quoteAmount.
 /// `None` when the element is not an object.
@@ -97,6 +170,8 @@ pub(crate) struct Row<'a> {
     pub f: [Option<V<'a>>; FIELDS],
     /// `None` when `breakdown` is absent or not an array.
     pub ops: Option<Vec<OpFields<'a>>>,
+    /// [`MARKET_FIELDS`]: only read with [`ROW_SPEC_MARKET`].
+    pub x: [Option<V<'a>>; MARKET],
 }
 
 // ---- Value accessors -------------------------------------------------------
@@ -181,7 +256,7 @@ pub(crate) fn dec(v: Option<&V<'_>>) -> Option<(i128, u32)> {
 }
 
 /// `ops::raw_units`.
-fn raw_units(v: Option<&V<'_>>, decimals: u8) -> Option<i64> {
+pub(crate) fn raw_units(v: Option<&V<'_>>, decimals: u8) -> Option<i64> {
     let (n, scale) = dec(v)?;
     let d = decimals as u32;
     let r = if scale <= d {
@@ -265,6 +340,15 @@ pub(crate) struct RowCtx<'r> {
     pub quote_price_usd: f64,
     pub price: f64,
     pub signature: Option<&'r str>,
+    /// `txSigner`.
+    pub signer: Option<&'r str>,
+    /// The row's operations (normalized or not): more than one means the
+    /// row's reserves are not those right after each operation.
+    pub ops_in_row: usize,
+    /// `action: "create"`.
+    pub create: bool,
+    /// [`Row::x`].
+    pub x: &'r [Option<V<'r>>; MARKET],
 }
 
 #[derive(Debug)]
@@ -303,35 +387,16 @@ impl<'a> Row<'a> {
         {
             skipped = 1;
         }
-        let protocol = match as_str(self.get(POOL)) {
-            Some("pump") => 0u8,
-            Some("pump-amm") => 1,
-            _ => return (None, skipped + n),
-        };
-        let (Some(ops), Some(mint), Some(ts), Some(slot), Some(quote)) = (
-            ops,
-            as_str(self.get(MINT)),
-            as_i64(self.get(TIMESTAMP)),
-            as_i64(self.get(BLOCK)),
-            as_str(self.get(QUOTE_MINT)),
-        ) else {
+        let Some(ops) = ops else {
             return (None, skipped + n);
         };
-        let quote_decimals = match as_u64(self.get(QUOTE_DECIMALS)) {
-            Some(d) => u8::try_from(d).ok(),
-            None => known_quote_decimals(quote),
-        };
-        let (Some(decimals), Some(quote_decimals)) = (
-            as_u64(self.get(DECIMALS)).and_then(|d| u8::try_from(d).ok()),
-            quote_decimals,
-        ) else {
+        let Some(ctx) = self.ctx(ops.len()) else {
             return (None, skipped + n);
         };
-        let pool_id =
-            as_str(self.get(POOL_ID)).unwrap_or(if protocol == 0 { "pump" } else { "pump-amm" });
         let qpu = self
             .get(QUOTE_PRICE_USD)
             .filter(|v| dec(Some(v)).is_some_and(|x| x.0 > 0));
+        let (decimals, quote_decimals) = (ctx.decimals, ctx.quote_decimals);
         for (i, op) in ops.iter().enumerate() {
             let op = op.as_ref();
             let field = |k: usize| op.and_then(|o| o[k].as_ref());
@@ -359,7 +424,38 @@ impl<'a> Row<'a> {
                 usd_micro: qpu.and_then(|p| mul_micro(Some(field(OP_QUOTE)?), Some(p))),
             });
         }
-        let ctx = RowCtx {
+        (Some(ctx), skipped)
+    }
+
+    /// The row-level fields of a normalizable row (`ops::row_ops`'s checks),
+    /// `ops_in_row` being its count of operations.
+    pub fn ctx(&self, ops_in_row: usize) -> Option<RowCtx<'_>> {
+        let protocol = match as_str(self.get(POOL)) {
+            Some("pump") => 0u8,
+            Some("pump-amm") => 1,
+            _ => return None,
+        };
+        let (Some(mint), Some(ts), Some(slot), Some(quote)) = (
+            as_str(self.get(MINT)),
+            as_i64(self.get(TIMESTAMP)),
+            as_i64(self.get(BLOCK)),
+            as_str(self.get(QUOTE_MINT)),
+        ) else {
+            return None;
+        };
+        let quote_decimals = match as_u64(self.get(QUOTE_DECIMALS)) {
+            Some(d) => u8::try_from(d).ok(),
+            None => known_quote_decimals(quote),
+        };
+        let (Some(decimals), Some(quote_decimals)) = (
+            as_u64(self.get(DECIMALS)).and_then(|d| u8::try_from(d).ok()),
+            quote_decimals,
+        ) else {
+            return None;
+        };
+        let pool_id =
+            as_str(self.get(POOL_ID)).unwrap_or(if protocol == 0 { "pump" } else { "pump-amm" });
+        Some(RowCtx {
             mint,
             pool_id,
             protocol,
@@ -374,17 +470,50 @@ impl<'a> Row<'a> {
             quote_price_usd: price(self.get(QUOTE_PRICE_USD)),
             price: price(self.get(PRICE)),
             signature: as_str(self.get(SIGNATURE)),
+            signer: as_str(self.get(TX_SIGNER)),
+            ops_in_row,
+            create: as_str(self.get(ACTION)) == Some("create"),
+            x: &self.x,
+        })
+    }
+
+    /// A pool event of the row (`with_events`): its kind (see
+    /// `market_flags::EVENT_*`) and, for a liquidity change, the trader and
+    /// amounts of its first operation.
+    pub fn event(&self) -> Option<(u8, Option<&str>, i64, i64)> {
+        use funrun_proto::columns::market_flags as k;
+        let kind = match as_str(self.get(ACTION))? {
+            "migrate" => k::EVENT_MIGRATE,
+            "createPool" => k::EVENT_CREATE_POOL,
+            "add" => k::EVENT_ADD,
+            "remove" => k::EVENT_REMOVE,
+            "create" => k::EVENT_CREATE,
+            _ => return None,
         };
-        (Some(ctx), skipped)
+        let ctx = self.ctx(0)?;
+        let op = self.ops.iter().flatten().flatten().next();
+        let field = |i: usize| op.and_then(|o| o[i].as_ref());
+        Some((
+            kind,
+            as_str(field(OP_TRADER)),
+            raw_units(field(OP_TOKEN), ctx.decimals).unwrap_or(0),
+            raw_units(field(OP_QUOTE), ctx.quote_decimals).unwrap_or(0),
+        ))
+    }
+
+    /// A `create` signed by `wallet`.
+    pub fn created_by(&self, wallet: &str) -> bool {
+        as_str(self.get(ACTION)) == Some("create") && as_str(self.get(TX_SIGNER)) == Some(wallet)
     }
 
     /// True when `wallet` is the trader of a buy or sell operation of the row
     /// (`wallet_file::traders`): the row has an entry for it in `wallets.t2`.
     pub fn trades_of(&self, wallet: &str) -> bool {
-        self.ops.iter().flatten().flatten().any(|op| {
-            as_str(op[OP_TRADER].as_ref()) == Some(wallet)
-                && matches!(as_str(op[OP_ACTION].as_ref()), Some("buy" | "sell"))
-        })
+        self.created_by(wallet)
+            || self.ops.iter().flatten().flatten().any(|op| {
+                as_str(op[OP_TRADER].as_ref()) == Some(wallet)
+                    && matches!(as_str(op[OP_ACTION].as_ref()), Some("buy" | "sell"))
+            })
     }
 
     /// `wallet_trades::row_trades` for one wallet: `(line, op, ts offset)` of
@@ -476,6 +605,14 @@ pub(crate) fn from_item<'a>(
         }
         row.ops = Some(ops);
     }
+    if fields.len() > FIELDS + 1 {
+        for (k, slot) in row.x.iter_mut().enumerate() {
+            *slot = fields[FIELDS + 1 + k]
+                .as_ref()
+                .map(|i| scalar(i, word))
+                .transpose()?;
+        }
+    }
     Ok(row)
 }
 
@@ -520,6 +657,9 @@ pub(crate) fn from_value(v: &serde_json::Value) -> Result<Row<'_>> {
     let mut row = Row::default();
     for (k, (name, _)) in fields.iter().take(FIELDS).enumerate() {
         row.f[k] = o.get(*name).map(scalar);
+    }
+    for (k, name) in MARKET_FIELDS.iter().enumerate() {
+        row.x[k] = o.get(*name).map(scalar);
     }
     if let Some(ops) = o.get("breakdown").and_then(Value::as_array) {
         row.ops = Some(
@@ -582,6 +722,64 @@ struct JsonRow<'a> {
     price: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "raw")]
     breakdown: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "txSigner")]
+    tx_signer: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "tokensInPool")]
+    tokens_in_pool: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "quoteInPool")]
+    quote_in_pool: Option<&'a RawValue>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "raw",
+        rename = "vTokensInBondingCurve"
+    )]
+    v_tokens_in_bonding_curve: Option<&'a RawValue>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "raw",
+        rename = "vQuoteInBondingCurve"
+    )]
+    v_quote_in_bonding_curve: Option<&'a RawValue>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "raw",
+        rename = "virtualTokensInPool"
+    )]
+    virtual_tokens_in_pool: Option<&'a RawValue>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "raw",
+        rename = "virtualQuoteInPool"
+    )]
+    virtual_quote_in_pool: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "poolFeeRate")]
+    pool_fee_rate: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "solRouteFeeRate")]
+    sol_route_fee_rate: Option<&'a RawValue>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "raw",
+        rename = "holderRewardsRate"
+    )]
+    holder_rewards_rate: Option<&'a RawValue>,
+    #[serde(
+        default,
+        borrow,
+        deserialize_with = "raw",
+        rename = "creatorFeeAddress"
+    )]
+    creator_fee_address: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "cashbackEnabled")]
+    cashback_enabled: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "mayhemMode")]
+    mayhem_mode: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "priorityFee")]
+    priority_fee: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -636,6 +834,20 @@ pub(crate) fn from_json(line: &[u8]) -> Result<Row<'_>> {
     row.f[QUOTE_PRICE_USD] = s(j.quote_price_usd)?;
     row.f[SIGNATURE] = s(j.signature)?;
     row.f[PRICE] = s(j.price)?;
+    row.f[TX_SIGNER] = s(j.tx_signer)?;
+    row.x[0] = s(j.tokens_in_pool)?;
+    row.x[1] = s(j.quote_in_pool)?;
+    row.x[2] = s(j.v_tokens_in_bonding_curve)?;
+    row.x[3] = s(j.v_quote_in_bonding_curve)?;
+    row.x[4] = s(j.virtual_tokens_in_pool)?;
+    row.x[5] = s(j.virtual_quote_in_pool)?;
+    row.x[6] = s(j.pool_fee_rate)?;
+    row.x[7] = s(j.sol_route_fee_rate)?;
+    row.x[8] = s(j.holder_rewards_rate)?;
+    row.x[9] = s(j.creator_fee_address)?;
+    row.x[10] = s(j.cashback_enabled)?;
+    row.x[11] = s(j.mayhem_mode)?;
+    row.x[12] = s(j.priority_fee)?;
     if let Some(b) = j.breakdown.filter(|b| b.get().starts_with('[')) {
         let items: Vec<&RawValue> = serde_json::from_str(b.get())?;
         let mut ops = Vec::with_capacity(items.len());
@@ -768,6 +980,29 @@ mod tests {
         ] {
             let text = history::dec_text(n, s);
             assert_eq!(decimal_f64(n, s), text.parse::<f64>().unwrap(), "{text}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod spec_tests {
+    use super::*;
+
+    /// A wallet copy keeps every field a read projects.
+    #[test]
+    fn wallet_copies_keep_every_projected_field() {
+        let Spec::Fields(fields) = &ROW_SPEC_MARKET else {
+            unreachable!()
+        };
+        for (name, _) in *fields {
+            assert!(
+                token_history::wallet_file::KEEP.contains(name),
+                "{name} missing from wallet_file::KEEP"
+            );
+        }
+        assert_eq!(fields.len(), FIELDS + 1 + MARKET);
+        for (k, name) in MARKET_FIELDS.iter().enumerate() {
+            assert_eq!(fields[FIELDS + 1 + k].0, *name);
         }
     }
 }

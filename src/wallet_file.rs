@@ -53,7 +53,19 @@ pub const NAME: &str = "wallets.t2";
 /// The file in place while `build_from_blocks` installs another (a hard link).
 pub const PREVIOUS: &str = "wallets.prev.t2";
 const MAGIC: &[u8; 4] = b"THW2";
-const VERSION: u32 = 2;
+/// 3: copies keep the pool state and fee fields (`with_market` reads). A
+/// file of another version is stale: not read, rebuilt by `upgrade-hours`.
+const VERSION: u32 = 3;
+
+/// A wallet file of another [`VERSION`].
+#[derive(Debug)]
+pub struct OtherVersion(pub u32);
+impl std::fmt::Display for OtherVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "wallet file version {} (current {VERSION})", self.0)
+    }
+}
+impl std::error::Error for OtherVersion {}
 pub const FRAME_ROWS: usize = 1024;
 pub const CHUNK_WALLETS: usize = 512;
 /// Directory bytes per chunk before compression, about (one wallet at least).
@@ -67,9 +79,11 @@ const FOOTER: usize = 56;
 const GROUP_ROWS: usize = 131_072;
 const PART_LIMIT: usize = 64 << 20;
 
-/// Row fields the readers use: `history_columns::row::ROW_SPEC`, which are
-/// also the fields of an HTTP item (`ops::row_ops`, `row_trades`).
-pub const KEEP: [&str; 22] = [
+/// Row fields the readers use: `history_columns::row::ROW_SPEC_MARKET`
+/// (`ROW_SPEC` and the pool state / fee fields of `with_market` reads),
+/// which are also the fields of an HTTP item (`ops::row_ops`, `row_trades`).
+/// Any field added here needs `upgrade-hours --force` on sealed hours.
+pub const KEEP: [&str; 35] = [
     "mint",
     "pool",
     "poolId",
@@ -92,6 +106,19 @@ pub const KEEP: [&str; 22] = [
     "signature",
     "price",
     "breakdown",
+    "tokensInPool",
+    "quoteInPool",
+    "vTokensInBondingCurve",
+    "vQuoteInBondingCurve",
+    "virtualTokensInPool",
+    "virtualQuoteInPool",
+    "poolFeeRate",
+    "solRouteFeeRate",
+    "holderRewardsRate",
+    "creatorFeeAddress",
+    "cashbackEnabled",
+    "mayhemMode",
+    "priorityFee",
 ];
 const KEEP_OP: [&str; 5] = ["action", "trader", "tokenAmount", "quoteAmount", ELIDED];
 
@@ -126,10 +153,16 @@ pub fn trim(row: &Value) -> Value {
     Value::Object(out)
 }
 
-/// Traders of the buy/sell operations of a provider row, each once: the
-/// wallets `wallet_trades::row_trades` gives an entry for this row.
+/// Traders of the buy/sell operations of a provider row, each once, and the
+/// signer of a `create` (the creations of a wallet): the wallets that get an
+/// entry for this row.
 pub fn traders(row: &Value) -> Vec<&str> {
     let mut v: Vec<&str> = Vec::new();
+    if row.get("action").and_then(Value::as_str) == Some("create")
+        && let Some(s) = row.get("txSigner").and_then(Value::as_str)
+    {
+        v.push(s);
+    }
     for op in row
         .get("breakdown")
         .and_then(Value::as_array)
@@ -470,8 +503,11 @@ impl WalletFile {
         ensure!(&f[48..52] == MAGIC, "not a wallet file");
         let u32_at = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().unwrap());
         let u64_at = |i: usize| u64::from_le_bytes(f[i..i + 8].try_into().unwrap());
+        if u32_at(12) != VERSION {
+            return Err(OtherVersion(u32_at(12)).into());
+        }
         ensure!(
-            u32_at(12) == VERSION && u32_at(0) as usize == FRAME_ROWS,
+            u32_at(0) as usize == FRAME_ROWS,
             "unsupported wallet file version"
         );
         let (nf, nc, table) = (u32_at(4) as usize, u32_at(8) as usize, u64_at(40));
@@ -651,10 +687,12 @@ impl WalletFile {
 }
 
 /// True when `e` is a missing file.
+/// The file is missing, or of another [`VERSION`] (stale, never read).
 pub fn not_found(e: &anyhow::Error) -> bool {
     e.chain().any(|c| {
         c.downcast_ref::<std::io::Error>()
             .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            || c.is::<OtherVersion>()
     })
 }
 

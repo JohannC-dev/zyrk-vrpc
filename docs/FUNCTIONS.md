@@ -155,6 +155,8 @@ Les fenêtres de lecture `q` :
   side?: "buy" | "sell";    // défaut : les deux
   allowPartial?: boolean;   // accepter les heures avec trous (complete: false)
   withSignatures?: boolean; // remplir batch.signatures (88 caractères par trade)
+  withMarket?: boolean;     // remplir batch.market : réserves, frais, signataire (75 octets par trade)
+  withEvents?: boolean;     // ajouter les événements de pool (side 2), implique withMarket
 }
 ```
 
@@ -208,6 +210,73 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 | `price`                                             | `Float64Array`               | prix brut du fournisseur (quote par token), souvent le seul présent        |
 | `priceSol`, `priceUsd`, `quotePriceUsd`, `usdValue` | `Float64Array`               | prix **fournis par le fournisseur, non validés**, pas des prix d'exécution |
 | `signatures?`                                       | `(string \| null)[]`         | seulement avec `withSignatures: true` ; `null` si non conservée            |
+
+### État du pool, frais et événements (`withMarket`, `withEvents`)
+
+Avec `withMarket: true`, chaque lot porte `batch.market`, une colonne par champ
+(entrée `i` = trade `i`). Sans l'option, ces champs ne sont ni décodés ni
+envoyés : une lecture normale ne coûte rien de plus.
+
+| Champ                                         | Type             | Sens                                                                     |
+| --------------------------------------------- | ---------------- | ------------------------------------------------------------------------ |
+| `tokenReserve`, `quoteReserve`                | `BigUint64Array` | réserves réelles du pool, entiers bruts, **après la ligne** du trade     |
+| `virtualTokenReserve`, `virtualQuoteReserve`  | `BigUint64Array` | pumpfun : réserves virtuelles de la courbe (celles du produit constant)  |
+| `poolFeeBps`, `routeFeeBps`, `holderRewardsBps` | `Float64Array` | `poolFeeRate`, `solRouteFeeRate`, `holderRewardsRate` × 10 000           |
+| `creatorFeeRecipient`, `signer`               | `Int32Array`     | index dans `addresses` (créateur payé par la courbe, signataire), `-1`   |
+| `priorityFeeRaw`                              | `BigUint64Array` | frais de priorité en lamports (`2n**64n-1n` si absent)                   |
+| `flags`                                       | `Uint16Array`    | bits `MarketFlag` (ci-dessous)                                           |
+| `event`                                       | `Uint8Array`     | `MarketEvent` : `0` pour un trade                                        |
+
+**Convention unique : les réserves sont l'état du pool après la ligne du
+fournisseur.** Mesuré sur une heure réelle (812 567 lignes) en enchaînant les
+lignes d'un même pool : la réserve en tokens d'une ligne est celle de la
+précédente moins les tokens achetés plus les tokens vendus dans 100 % des
+paires sur la courbe pumpfun (126 691 sur 126 692) et sur les pools pumpswap
+créés par pump (366 187 sur 366 187). Sur les pools pumpswap « custom »
+(créés hors pump), elle ne s'enchaîne que dans 0,45 % des cas : l'écart est
+petit (0 à 1,3 % du montant), ne vient ni de l'ordre dans le slot ni d'une
+ligne manquante, et ressemble à des frais pris côté token (frais de transfert
+Token-2022, non prouvé). Ces lignes portent `chainBreak`.
+
+Bits de `flags` (`MarketFlag`) :
+
+| Bit                 | Valeur | Sens                                                                                       |
+| ------------------- | -----: | ------------------------------------------------------------------------------------------ |
+| `reserves`          |      1 | `tokenReserve`/`quoteReserve` présents                                                     |
+| `virtualReserves`   |      2 | réserves virtuelles présentes                                                              |
+| `multiOpRow`        |      4 | ligne à plusieurs opérations (achat + vente…) : réserves après **toute** la ligne          |
+| `chainBreak`        |      8 | lecture de token : la ligne précédente du pool, plus ce trade, ne donne pas cette réserve  |
+| `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, ou lecture de wallet)  |
+| `creatorInitialBuy` |     32 | achat initial du créateur, fait par la ligne `create` du token                             |
+| `cashback`, `mayhem`| 64, 128 | `cashbackEnabled`, `mayhemMode` de la ligne                                               |
+
+**Frais et `quoteAmount`.** Sur la courbe pumpfun, `quoteAmount` est le montant
+qui entre dans la courbe (achat) ou en sort (vente), **frais non compris** :
+la réserve en quote varie exactement de `quoteAmount` et le produit constant
+des réserves virtuelles tombe juste sans frais (98 à 99 % des lignes). Sur les pools
+pumpswap créés par pump, un achat inclut les frais de `poolFeeRate` dans 55 %
+des lignes et pas dans 34 % ; une vente donne le montant brut sorti du pool
+(avant frais) dans 90 % des lignes. Calculez donc votre prix d'exécution
+depuis les réserves avec `poolFeeBps`, pas depuis `quoteAmount`. Le
+fournisseur ne donne qu'un taux total (`poolFeeRate`) : la répartition
+protocole / créateur / LP n'est pas stockée.
+
+**Événements (`withEvents: true`).** Les lignes de type `side === Side.event`
+(2) sont des événements, avec `op = 65535` et leur nature dans `market.event` :
+`migrate` (1, le token quitte sa courbe : `pool` est le nouveau pool pumpswap,
+réserves du nouveau pool), `createPool` (2), `add` (3) et `remove` (4)
+(liquidité : `trader` le fournisseur de liquidité, montants, réserves après),
+`create` (5, `market.signer` a signé la création, `market.creatorFeeRecipient`
+est le créateur nommé par la courbe ; ils diffèrent pour 17 % des créations).
+Une lecture de token donne tous les événements du mint ; une lecture de wallet
+donne **les tokens que ce wallet a créés**, avec ou sans achat initial. Pensez
+à sauter ces lignes (`side[i] === Side.event`) quand vous additionnez des
+trades ; `sideOf` refuse une ligne d'événement.
+
+`tokenTotals` renvoie aussi `creation` : `timeMs`, `slot`, `signature`,
+`signer`, `creator`, `pool`, `initialBuyRaw` (lu dans l'heure scellée de la
+création ; `null` tant que la création est dans l'heure ouverte : lisez alors
+`tokenTrades(mint, { withEvents: true })`).
 
 Les index de `addresses` sont propres à **chaque lot** : gardez l'adresse
 (`addresses[i]`), pas l'index, d'un lot à l'autre. Pour tester beaucoup de

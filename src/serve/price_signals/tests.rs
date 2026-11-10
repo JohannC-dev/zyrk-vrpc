@@ -35,6 +35,7 @@ fn op(t: i64, price: i64) -> Op {
         price_usd: None,
         quote_price_usd: None,
         usd_micro: None,
+        market: None,
     }
 }
 fn feed(e: &mut Engine, seq: i64, t: i64, p: i64) {

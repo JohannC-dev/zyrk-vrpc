@@ -92,6 +92,7 @@ impl PriceService {
             price_usd: None,
             quote_price_usd: None,
             usd_micro: None,
+            market: None,
         };
         self.publish(Work::Observe(point, seq, lag), now);
     }

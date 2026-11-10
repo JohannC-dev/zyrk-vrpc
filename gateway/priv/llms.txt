@@ -191,7 +191,7 @@ export default defineProgram({
 
 - **History in columns, one hour per batch**: `ctx.data.walletTrades(wallet, q)`
   and `ctx.data.tokenTrades(mint, q)` are async iterators of `HourBatch`, with
-  `q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?}` (window ≤ 31
+  `q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?}` (window ≤ 31
   days, includes the open live hour, `source: "live"`). A batch has `hour`,
   `source` (`"sealed"|"live"`), `complete`, `skipped`, `length`, `addresses`
   (dictionary of this batch) and one typed array per field: `line`, `op`,
@@ -203,10 +203,24 @@ export default defineProgram({
   unvalidated; absent = `NaN`), `signatures?`. Without `allowPartial`, an
   incomplete hour fails with `partial_coverage`. Trade id = `"hour:line:op"`
   (`tradeId(batch, i)`), the same id as trades delivered by subscriptions.
+- `withMarket: true` adds `batch.market`: `tokenReserve`/`quoteReserve`
+  (BigUint64, raw, pool state **after** the provider row), `virtualTokenReserve`/
+  `virtualQuoteReserve` (pumpfun curve), `poolFeeBps`/`routeFeeBps`/
+  `holderRewardsBps`, `creatorFeeRecipient`/`signer` (indexes into `addresses`),
+  `priorityFeeRaw` (lamports), `flags` (`MarketFlag`: reserves 1, virtualReserves
+  2, multiOpRow 4, chainBreak 8, chainUnchecked 16, creatorInitialBuy 32,
+  cashback 64, mayhem 128), `event` (`MarketEvent`). `withEvents: true` (implies
+  `withMarket`) adds pool events as rows with `side` 2 (`Side.event`) and
+  `op` 65535: migrate 1 (new pool in `pool`), createPool 2, add 3, remove 4,
+  create 5; wallet reads get the tokens the wallet created. Pumpfun
+  `quoteAmount` excludes fees; compute execution prices from reserves and
+  `poolFeeBps`. `tokenTotals` has `creation` (`timeMs`, `slot`, `signer`,
+  `creator`, `pool`, `initialBuyRaw`).
 - `ctx.data.tokenTotals(mint, {quote?})` and `ctx.data.volumeSearch(params)`
   keep the JSON of `/v1/tokens/{mint}/totals` and `/v1/volume/search`.
 - Helpers: `tradeId`, `tradeAt`, `addressAt`, `addressIndex`, `mintOf`,
   `traderOf`, `sideOf`, `operationTradeId`, `isDelivery`, `isFinal`, `Side`,
+  `MarketFlag`, `MarketEvent`,
   `SOL_MINT`, `HOUR_MS`.
 - Parallel work: `ctx.jobs.start({function, args, onComplete?})` → id, then
   `ctx.jobs.wait(ids, {timeoutMs?})` → `[{id, status, result | error}]` in id
