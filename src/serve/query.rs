@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     history::{AGG_SCALE, Curves, dec, dec_text},
+    order::{self, OrderFile, RowOrder},
     thp2::{Store, parse_entries},
     wallet_trades,
 };
@@ -218,7 +219,54 @@ pub fn provider_line(row: &Value) -> Option<u64> {
         .and_then(Value::as_u64)
 }
 
+/// Chain order of one operation, from the hour's `order.t2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpOrder {
+    pub tx: Option<u32>,
+    pub event: Option<u16>,
+    pub block_time_ms: Option<i64>,
+    pub flags: u8,
+}
+impl OpOrder {
+    /// No current `order.t2` for the hour (open hour, not computed yet, stale).
+    pub const NOT_COVERED: OpOrder = OpOrder {
+        tx: None,
+        event: None,
+        block_time_ms: None,
+        flags: order::flags::UNKNOWN_NOT_COVERED,
+    };
+    /// Position in chain order: unknown transactions and events last in their slot.
+    fn chain_pos(&self, slot: i64) -> ChainPos {
+        (
+            u64::try_from(slot).unwrap_or(0),
+            self.tx.unwrap_or(order::NO_TX),
+            self.event.unwrap_or(order::NO_EVENT),
+        )
+    }
+}
+/// Names of `order.t2` flags, as `OrderFlag` of the functions SDK.
+const FLAG_NAMES: [(u8, &str); 8] = [
+    (order::flags::KNOWN, "known"),
+    (order::flags::BY_SIGNATURE, "bySignature"),
+    (order::flags::AMBIGUOUS, "ambiguous"),
+    (order::flags::AMOUNT_DIFFERS, "amountDiffers"),
+    (order::flags::UNKNOWN_NO_MATCH, "unknownNoMatch"),
+    (order::flags::UNKNOWN_NOT_COVERED, "unknownNotCovered"),
+    (order::flags::UNKNOWN_NO_KEY, "unknownNoKey"),
+    (order::flags::NOT_FINALIZED, "notFinalized"),
+];
+pub fn flag_names(flags: u8) -> Vec<&'static str> {
+    FLAG_NAMES
+        .iter()
+        .filter(|(f, _)| flags & f != 0)
+        .map(|(_, n)| *n)
+        .collect()
+}
+
 pub fn operation(op: &Op, hour: i64, line: u64, source: &str) -> Value {
+    operation_in_order(op, hour, line, source, &OpOrder::NOT_COVERED)
+}
+pub fn operation_in_order(op: &Op, hour: i64, line: u64, source: &str, o: &OpOrder) -> Value {
     let ord = format!("{hour}:{line}:{}", op.op_index);
     let id = format!("{:x}", Sha256::digest(format!("thp2:{source}:{ord}")))[..32].to_owned();
     let price = |v: &Option<String>| {
@@ -230,7 +278,8 @@ pub fn operation(op: &Op, hour: i64, line: u64, source: &str) -> Value {
         "token":{"raw":op.token_raw.to_string(),"amount":dec_text(op.token_raw as i128,op.decimals as u32),"decimals":op.decimals},
         "quote":{"mint":op.quote_mint,"raw":op.quote_raw.to_string(),"amount":dec_text(op.quote_raw as i128,op.quote_decimals as u32),"decimals":op.quote_decimals},
         "time":{"ms":op.ts_ms,"precision":"provider_timestamp_ms","receivedMs":op.received_ms},
-        "order":{"slot":op.slot,"ord":ord,"basis":"provider_hour_line_operation"},
+        "order":{"slot":op.slot,"ord":ord,"basis":"provider_hour_line_operation",
+            "txIndex":o.tx,"eventIndex":o.event,"blockTimeMs":o.block_time_ms,"flags":flag_names(o.flags)},
         "provenance":{"source":"pumpapi","collection":source,"providerOpIndex":op.op_index,"providerOpsInRow":op.ops_in_row,"providerLine":line},
         "finality":{"status":"provider_reported","method":"provider_archive_policy","independentlyVerified":false},
         "prices":{"note":"provider fields kept verbatim; spot/reference semantics not validated, not an execution price",
@@ -310,37 +359,108 @@ fn sealed_from_live(s: &Store, hour: i64) -> Result<bool> {
     Ok(handoff_hour != Some(hour) || r["handoff_window_kept"] == 0)
 }
 
+/// `(slot, txIndex, eventIndex)` of an operation; [`PROVIDER`] in an hour a
+/// page does not sort by chain order.
+pub(super) type ChainPos = (u64, u32, u16);
+pub(super) const PROVIDER: ChainPos = (0, 0, 0);
+/// Position of an operation in a page: hour, chain position, provider line, op.
+type PageKey = (i64, ChainPos, u64, u64);
+
+/// The current `order.t2` of a sealed hour (bound to its rows by
+/// `order_revision`), chunks decoded on demand and kept for the page.
+struct HourOrder {
+    file: OrderFile,
+    /// First row number of each block.
+    starts: HashMap<u32, u32>,
+    chunks: HashMap<u32, Vec<RowOrder>>,
+}
+impl HourOrder {
+    /// `None` without a current file: an hour not ordered yet, or whose rows
+    /// changed since (repair, new seal).
+    fn open(s: &Store, hour: i64) -> Result<Option<HourOrder>> {
+        let Some(row) = crate::thp2::hour_row(&s.db, hour)? else {
+            return Ok(None);
+        };
+        let rev = order::order_revision(&row.name, row.rows, &row.receipt);
+        let Some(file) = OrderFile::open(&s.directory().join("hours").join(&row.name))?
+            .filter(|f| f.revision == rev && u64::from(f.rows) == row.rows)
+        else {
+            return Ok(None);
+        };
+        let starts =
+            s.db.prepare_cached("SELECT id,row_start FROM blocks WHERE hour=?1")?
+                .query_map([hour], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+        Ok(Some(HourOrder {
+            file,
+            starts,
+            chunks: HashMap::new(),
+        }))
+    }
+    /// Order of the row at `(blk, pos)`.
+    fn row(&mut self, (blk, pos): (u32, u32)) -> Result<RowOrder> {
+        let Some(n) = self
+            .starts
+            .get(&blk)
+            .and_then(|s| s.checked_add(pos))
+            .filter(|n| *n < self.file.rows)
+        else {
+            return Ok(RowOrder::unknown(order::flags::UNKNOWN_NOT_COVERED));
+        };
+        let k = n / self.file.chunk_rows();
+        if !self.chunks.contains_key(&k) {
+            self.chunks.insert(k, self.file.chunk(k)?);
+        }
+        Ok(self.chunks[&k][(n - k * self.file.chunk_rows()) as usize].clone())
+    }
+    /// Order of operation `op` (its breakdown index) of a row of slot `slot`.
+    fn op(&self, r: &RowOrder, op: usize, slot: i64) -> OpOrder {
+        let e = r.event_of(op);
+        OpOrder {
+            tx: r.known().then_some(r.tx),
+            event: (r.known() && e != order::NO_EVENT).then_some(e),
+            block_time_ms: u64::try_from(slot)
+                .ok()
+                .and_then(|s| self.file.block_time(s))
+                .map(|t| t * 1000),
+            flags: r.flags,
+        }
+    }
+}
+
 struct Scan<'a> {
     key: &'a str,
     wallet: bool,
     buys: bool,
     since: i64,
     until: i64,
-    after: Option<(i64, u64, u64)>,
+    after: Option<PageKey>,
+    /// `order.t2` of the hour being read, if current.
+    order: Option<HourOrder>,
+    /// This hour is sorted in chain order (`order=chain` and `order`).
+    chain_sort: bool,
     /// Token scope: every rejected operation of the rows read.
     skipped: u64,
     /// Wallet scope: rejected operations of this wallet after the cursor.
     wallet_skipped: Vec<SkipKey>,
     trades: Vec<(String, wallet_trades::Trade)>,
 }
-/// `(hour, line, op)` of a rejected operation; `line` is negative for a row
-/// without provider line, as in `wallet_trades`.
-pub(super) type SkipKey = (i64, i64, u64);
+/// `(hour, chain position, line, op)` of a rejected operation; `line` is
+/// negative for a row without provider line, as in `wallet_trades`.
+pub(super) type SkipKey = (i64, ChainPos, i64, u64);
 /// Rejected operations of a wallet counted by a page: in the window, after the
 /// cursor. Same rule as `wallet_trades` (trader and buy/sell action from the raw
 /// breakdown), so the block scan, the open hours and the table agree.
-pub(super) fn wallet_skip(
+fn wallet_skip(
     since: i64,
     until: i64,
-    after: Option<(i64, u64, u64)>,
-    hour: i64,
-    line: i64,
-    op: u64,
+    after: Option<PageKey>,
+    k: SkipKey,
     ts_offset: Option<i64>,
 ) -> Option<SkipKey> {
-    let k = (hour, line, op);
+    let hour = k.0;
     let in_window = ts_offset.is_none_or(|o| (since..until).contains(&(hour * HOUR + o)));
-    let after_cursor = after.is_none_or(|a| k > (a.0, a.1 as i64, a.2));
+    let after_cursor = after.is_none_or(|a| k > (a.0, a.1, a.2 as i64, a.3));
     (in_window && after_cursor).then_some(k)
 }
 impl Scan<'_> {
@@ -351,20 +471,43 @@ impl Scan<'_> {
         row: &Value,
         hour: i64,
         (blk, pos): (u32, u32),
-        out: &mut BTreeMap<(i64, u64, u64), Value>,
-    ) {
+        out: &mut BTreeMap<PageKey, Value>,
+    ) -> Result<()> {
+        // Journal rows (open hours) have no order: `order` is `None` there.
+        let row_order = match self.order.as_mut() {
+            Some(o) => Some(o.row((blk, pos))?),
+            None => None,
+        };
+        let slot = row["block"].as_i64().unwrap_or(0);
+        let order = self.order.as_ref();
+        let op_order = |op: usize| match (order, &row_order) {
+            (Some(f), Some(r)) => f.op(r, op, slot),
+            _ => OpOrder::NOT_COVERED,
+        };
+        let chain_sort = self.chain_sort;
+        let chain_pos = |o: &OpOrder| {
+            if chain_sort {
+                o.chain_pos(slot)
+            } else {
+                PROVIDER
+            }
+        };
         if self.wallet {
             self.trades.clear();
             wallet_trades::row_trades(row, hour, blk, pos, &mut self.trades);
             for (w, t) in &self.trades {
                 if w == self.key && t.side == wallet_trades::SKIPPED {
+                    let k = (
+                        hour,
+                        chain_pos(&op_order(t.op as usize)),
+                        t.line,
+                        u64::from(t.op),
+                    );
                     self.wallet_skipped.extend(wallet_skip(
                         self.since,
                         self.until,
                         self.after,
-                        hour,
-                        t.line,
-                        u64::from(t.op),
+                        k,
                         t.ts_offset,
                     ));
                 }
@@ -373,14 +516,14 @@ impl Scan<'_> {
         let token = !self.wallet;
         let Some(ts) = row["timestamp"].as_i64() else {
             self.skipped += u64::from(token);
-            return;
+            return Ok(());
         };
         if ts < self.since || ts >= self.until || (!self.wallet && row["mint"] != self.key) {
-            return;
+            return Ok(());
         }
         let Some(line) = provider_line(row) else {
             self.skipped += u64::from(token);
-            return;
+            return Ok(());
         };
         let live = row.get("_liveLine").is_some();
         let mut ops = Vec::new();
@@ -394,15 +537,15 @@ impl Scan<'_> {
             {
                 continue;
             }
-            let k = (hour, line, op.op_index as u64);
+            let o = op_order(op.op_index as usize);
+            let k = (hour, chain_pos(&o), line, op.op_index as u64);
             if self.after.is_some_and(|a| k <= a) {
                 continue;
             }
-            out.insert(
-                k,
-                operation(&op, hour, line, if live { "live" } else { "catchup" }),
-            );
+            let source = if live { "live" } else { "catchup" };
+            out.insert(k, operation_in_order(&op, hour, line, source, &o));
         }
+        Ok(())
     }
 }
 
@@ -424,7 +567,20 @@ fn page(
     let mut cov = coverage_live(s, &live, since, until)?;
     require_coverage(&cov, p)?;
     let lim = limit(p)?;
-    let scope = format!("{wallet}:{buys}:{key}:{since}:{until}");
+    let chain = match p.get("order").map(String::as_str) {
+        None | Some("provider") => false,
+        Some("chain") => true,
+        Some(_) => bail!(api_err(
+            400,
+            "invalid_parameter",
+            json!({"parameter":"order","allowed":["provider","chain"]})
+        )),
+    };
+    // Provider-order cursors keep their scope; chain-order ones are distinct.
+    let scope = format!(
+        "{wallet}:{buys}:{key}:{since}:{until}{}",
+        if chain { ":chain" } else { "" }
+    );
     let after_key = if let Some(c) = &after {
         if c["scope"] != scope {
             bail!(api_err(400, "invalid_cursor", json!({})));
@@ -447,18 +603,34 @@ fn page(
                 json!({"hint":"restart pagination after repair or retention"})
             ));
         }
+        let bad = || api_err(400, "invalid_cursor", json!({}));
+        let pos = if chain {
+            let c = c["chain"]
+                .as_array()
+                .filter(|c| c.len() == 3)
+                .ok_or_else(bad)?;
+            let n = |i: usize| c[i].as_u64().ok_or_else(bad);
+            (
+                n(0)?,
+                u32::try_from(n(1)?).map_err(|_| bad())?,
+                u16::try_from(n(2)?).map_err(|_| bad())?,
+            )
+        } else {
+            PROVIDER
+        };
         Some((
             h,
-            c["line"]
-                .as_u64()
-                .ok_or_else(|| api_err(400, "invalid_cursor", json!({})))?,
-            c["op"]
-                .as_u64()
-                .ok_or_else(|| api_err(400, "invalid_cursor", json!({})))?,
+            pos,
+            c["line"].as_u64().ok_or_else(bad)?,
+            c["op"].as_u64().ok_or_else(bad)?,
         ))
     } else {
         None
     };
+    // Chain order: was the cursor's hour sorted by its `order.t2`? An hour
+    // ordered after the cursor keeps provider order for the rest of the
+    // pagination, so no operation is skipped or repeated.
+    let cursor_ordered = chain && after.as_ref().is_some_and(|c| c["ordered"] == true);
     let mut scan = Scan {
         key,
         wallet,
@@ -466,6 +638,8 @@ fn page(
         since,
         until,
         after: after_key,
+        order: None,
+        chain_sort: false,
         skipped: 0,
         wallet_skipped: Vec::new(),
         trades: Vec::new(),
@@ -478,12 +652,26 @@ fn page(
     let wallet_id = if wallet { s.id(key)? } else { None };
     let mut items = Vec::new();
     let mut last = None;
+    let mut last_ordered = false;
     let mut more = false;
     let mut frames_read = 0u64;
     for (hour, source) in sources {
         if after_key.is_some_and(|k| hour < k.0) {
             continue;
         }
+        let cursor_hour = after_key.is_some_and(|a| a.0 == hour);
+        scan.order = match source {
+            Source::Live => None,
+            _ => HourOrder::open(s, hour)?,
+        };
+        if cursor_hour && cursor_ordered && scan.order.is_none() {
+            bail!(api_err(
+                409,
+                "cursor_expired",
+                json!({"hint":"restart pagination: the chain order of the cursor hour changed"})
+            ));
+        }
+        scan.chain_sort = chain && scan.order.is_some() && (!cursor_hour || cursor_ordered);
         let mut selected = BTreeMap::new();
         let work = |s: &Store, frames_read: u64| {
             check_work(start, s.blocks_read + s.wallet_frames_read + frames_read)
@@ -495,7 +683,7 @@ fn page(
                 for block in blocks {
                     work(s, frames_read)?;
                     for (pos, row) in s.block(hour, block)?.1.iter().enumerate() {
-                        scan.row(row, hour, (block, pos as u32), &mut selected);
+                        scan.row(row, hour, (block, pos as u32), &mut selected)?;
                         while selected.len() > lim + 1 {
                             selected.pop_last();
                         }
@@ -506,17 +694,26 @@ fn page(
                 let Some(id) = wallet_id else { continue };
                 work(s, frames_read)?;
                 // A page starts at its cursor and stops once full: rows come in
-                // line order, so later ones only hold later operations.
+                // line order, so later ones only hold later operations. In
+                // chain order, every row of the hour is a candidate.
                 let need = lim + 1 - items.len();
-                let from_line = after_key.filter(|a| a.0 == hour).map(|a| a.1);
+                let line_order = !scan.chain_sort;
+                let from_line = after_key.filter(|a| a.0 == hour && line_order).map(|a| a.2);
+                let mut failed = None;
                 let served =
                     s.wallet_rows(hour, id, key, (since, until), from_line, &mut |at, row| {
-                        scan.row(row, hour, at, &mut selected);
+                        if let Err(e) = scan.row(row, hour, at, &mut selected) {
+                            failed = Some(e);
+                            return true;
+                        }
                         while selected.len() > lim + 1 {
                             selected.pop_last();
                         }
-                        selected.len() >= need
+                        line_order && selected.len() >= need
                     })?;
+                if let Some(e) = failed {
+                    return Err(e);
+                }
                 // No wallet file at the hour's revision (rebuild pending):
                 // every block of the hour.
                 if !served {
@@ -527,7 +724,7 @@ fn page(
                     for block in 0..n {
                         work(s, frames_read)?;
                         for (pos, row) in s.block(hour, block)?.1.iter().enumerate() {
-                            scan.row(row, hour, (block, pos as u32), &mut selected);
+                            scan.row(row, hour, (block, pos as u32), &mut selected)?;
                             while selected.len() > lim + 1 {
                                 selected.pop_last();
                             }
@@ -544,7 +741,7 @@ fn page(
                 let open = open.unwrap();
                 let need = lim + 1 - items.len();
                 for r in &postings.refs {
-                    if after_key.is_some_and(|a| hour == a.0 && r.line < a.1) {
+                    if after_key.is_some_and(|a| hour == a.0 && r.line < a.2) {
                         continue;
                     }
                     if selected.len() >= need {
@@ -558,7 +755,7 @@ fn page(
                     let row: Value =
                         serde_json::from_slice(&raw[r.start as usize..(r.start + r.len) as usize])?;
                     // Journal rows always carry a line: (blk, pos) is never used.
-                    scan.row(&row, hour, (r.frame, 0), &mut selected);
+                    scan.row(&row, hour, (r.frame, 0), &mut selected)?;
                 }
             }
         }
@@ -568,6 +765,7 @@ fn page(
                 break;
             }
             last = Some(k);
+            last_ordered = scan.chain_sort;
             items.push(item);
         }
         if more {
@@ -578,7 +776,7 @@ fn page(
     let skipped = if wallet {
         let end = last
             .filter(|_| more)
-            .map(|(h, line, op): (i64, u64, u64)| (h, line as i64, op));
+            .map(|(h, pos, line, op): PageKey| (h, pos, line as i64, op));
         scan.wallet_skipped
             .iter()
             .filter(|k| end.is_none_or(|e| **k <= e))
@@ -593,20 +791,23 @@ fn page(
     }
     let partial = require_coverage(&cov, p)?;
     let next = if more {
-        let (h, line, op) = last.unwrap();
+        let (h, pos, line, op) = last.unwrap();
         let generation = if s.hours.contains_key(&h) {
             generation(s, h)?
         } else {
             "live".to_owned()
         };
-        Some(cursor(
-            &json!({"v":2,"scope":scope,"since":since,"until":until,"h":h,"line":line,"op":op,"generation":generation}),
-        ))
+        let mut c = json!({"v":2,"scope":scope,"since":since,"until":until,"h":h,"line":line,"op":op,"generation":generation});
+        if chain {
+            c["chain"] = json!([pos.0, pos.1, pos.2]);
+            c["ordered"] = last_ordered.into();
+        }
+        Some(cursor(&c))
     } else {
         None
     };
     Ok(
-        json!({"items":items,"nextCursor":next,"coverage":cov,"partial":partial,"retentionHorizonMs":bounds(s).0,"window":{"sinceMs":since,"untilMs":until},
+        json!({"items":items,"nextCursor":next,"sort":if chain {"chain_within_hour"} else {"provider_hour_line_operation"},"coverage":cov,"partial":partial,"retentionHorizonMs":bounds(s).0,"window":{"sinceMs":since,"untilMs":until},
         "workCost":{"blocksRead":s.blocks_read,"journalFramesDecoded":frames_read,"walletFileHours":s.wallet_file_hours,"walletFramesRead":s.wallet_frames_read}}),
     )
 }

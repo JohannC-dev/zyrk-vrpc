@@ -2423,10 +2423,18 @@ mod storage_v2_tests {
         assert!(h1.join(wallet_file::NAME).exists());
         drop(s);
 
-        // Retention drops the first day only, files included.
+        // Retention drops the first day only, files included (`order.t2` of
+        // `history2 order-hours` too).
+        let order = token_history::order::ORDER_FILE;
+        let kept = d.join("hours").join(hour_name((base + 24) * HOUR_MS));
+        fs::write(h0.join(order), b"order of h0")?;
+        fs::write(h1.join(order), b"order of h1")?;
+        fs::write(kept.join(order), b"order of the next day")?;
         prune_days(d, &db, &dict, base / 24 + 1)?;
         assert_eq!(wallet_files(d)?.len(), 1);
-        assert!(!h0.exists());
+        assert!(!h0.exists() && !h1.exists());
+        assert!(kept.join(order).exists());
+        fs::remove_file(kept.join(order))?;
         exact(d)?;
         Ok(())
     }
