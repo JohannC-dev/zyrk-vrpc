@@ -10,6 +10,7 @@ pub mod isolation;
 pub mod live_index;
 pub mod model;
 pub mod policy;
+pub mod pool_events;
 pub mod prices;
 pub mod round_robin;
 pub mod sandbox;

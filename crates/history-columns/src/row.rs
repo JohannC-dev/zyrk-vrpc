@@ -481,15 +481,7 @@ impl<'a> Row<'a> {
     /// `market_flags::EVENT_*`) and, for a liquidity change, the trader and
     /// amounts of its first operation.
     pub fn event(&self) -> Option<(u8, Option<&str>, i64, i64)> {
-        use funrun_proto::columns::market_flags as k;
-        let kind = match as_str(self.get(ACTION))? {
-            "migrate" => k::EVENT_MIGRATE,
-            "createPool" => k::EVENT_CREATE_POOL,
-            "add" => k::EVENT_ADD,
-            "remove" => k::EVENT_REMOVE,
-            "create" => k::EVENT_CREATE,
-            _ => return None,
-        };
+        let kind = funrun_proto::columns::market_flags::event_kind(as_str(self.get(ACTION))?)?;
         let ctx = self.ctx(0)?;
         let op = self.ops.iter().flatten().flatten().next();
         let field = |i: usize| op.and_then(|o| o[i].as_ref());

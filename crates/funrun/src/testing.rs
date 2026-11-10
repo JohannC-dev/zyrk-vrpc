@@ -85,6 +85,56 @@ impl FakeUpstream {
         })
     }
 
+    /// A pool event publication of `mint` (shape of token-api's `query::pool_event`).
+    pub fn pool_event(seq: i64, mint: &str, kind: &str) -> Value {
+        json!({
+            "publishSeq": seq, "type": "poolEvent", "kind": kind, "code": 1,
+            "mint": mint, "pool": "pool", "trader": null,
+            "id": format!("hash{seq}"),
+            "token": {"raw": "0"}, "quote": {"mint": "sol", "raw": "0"},
+            "order": {"slot": seq, "ord": format!("490000:{seq}:65535"), "basis": "provider_hour_line_operation"},
+            "market": {"tokenReserveRaw": "1", "quoteReserveRaw": "2"},
+        })
+    }
+
+    /// A page of the publications `keep` selects, as token-api filters them.
+    fn page(&self, after: i64, limit: u32, keep: fn(&Value) -> bool) -> EventPage {
+        let mut state = self.state();
+        state.events_calls += 1;
+        let last = state
+            .market
+            .last()
+            .and_then(|e| e["publishSeq"].as_i64())
+            .unwrap_or(0);
+        let head = state.head.unwrap_or(last);
+        let oldest = state.oldest.unwrap_or_else(|| {
+            state
+                .market
+                .first()
+                .and_then(|e| e["publishSeq"].as_i64())
+                .unwrap_or(head + 1)
+        });
+        let items: Vec<MarketEvent> = state
+            .market
+            .iter()
+            .filter(|e| keep(e) && e["publishSeq"].as_i64().unwrap_or(0) > after)
+            .take(limit as usize)
+            .cloned()
+            .map(|e| MarketEvent::decode(e).expect("fake market event"))
+            .collect();
+        let scanned_seq = if items.len() == limit as usize {
+            items.last().map(|e| e.publish_seq)
+        } else {
+            Some(head)
+        };
+        EventPage {
+            head_seq: head,
+            oldest_seq: oldest.min(head + 1).max(0),
+            items,
+            scanned_seq,
+        }
+    }
+
     fn price_head(state: &FakeState) -> i64 {
         state
             .price_items
@@ -144,34 +194,12 @@ impl Upstream for FakeUpstream {
 
     async fn events(&self, after: i64, limit: u32) -> Result<EventPage, Fault> {
         run_hook(&self.events_hook).await;
-        let mut state = self.state();
-        state.events_calls += 1;
-        let last = state
-            .market
-            .last()
-            .and_then(|e| e["publishSeq"].as_i64())
-            .unwrap_or(0);
-        let head = state.head.unwrap_or(last);
-        let oldest = state.oldest.unwrap_or_else(|| {
-            state
-                .market
-                .first()
-                .and_then(|e| e["publishSeq"].as_i64())
-                .unwrap_or(head + 1)
-        });
-        let items = state
-            .market
-            .iter()
-            .filter(|e| e["publishSeq"].as_i64().unwrap_or(0) > after)
-            .take(limit as usize)
-            .cloned()
-            .map(|e| MarketEvent::decode(e).expect("fake market event"))
-            .collect();
-        Ok(EventPage {
-            head_seq: head,
-            oldest_seq: oldest.min(head + 1).max(0),
-            items,
-        })
+        Ok(self.page(after, limit, |_| true))
+    }
+
+    async fn pool_events(&self, after: i64, limit: u32) -> Result<EventPage, Fault> {
+        run_hook(&self.events_hook).await;
+        Ok(self.page(after, limit, |e| e["type"] == "poolEvent"))
     }
 
     async fn renew_price_leases(

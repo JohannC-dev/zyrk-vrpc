@@ -476,6 +476,7 @@ subscriptions: {
 | `volume`         | `thresholdRaw` (entier en unités brutes), `mint?`, `quote?`                                  | volume cumulé depuis la création qui franchit le seuil                   |
 | `priceVariation` | `mode` (`rise`/`fall`/`both`), `factor` (2 à 11), `durationMs` (15 000 à 3 600 000), `mint?` | signal de variation de prix en direct ([signaux](PRICE_SIGNALS_LIVE.md)) |
 | `interval`       | `everyMs` (1 000 à 86 400 000)                                                               | appel périodique                                                         |
+| `poolEvent`      | `mint?`, `events?` (`migrate`, `createPool`, `add`, `remove`, `create`)                      | événement de pool publié en direct (migration, liquidité, création)      |
 
 La fonction reçoit une **livraison** (`isDelivery(args)`) :
 
@@ -490,6 +491,32 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
   avec `id` = `"hour:line:op"`, **le même identifiant que dans les colonnes**
   (`tradeId(batch, i)`) : un trade reçu en direct et relu plus tard dans
   l'historique se reconnaît. `operationTradeId(op)` le lit.
+- `poolEvent` : `{ kind: "poolEvent", event }`, `event` (type `PoolEvent`)
+  au format d'une opération : `kind` (`"migrate"`…), `code` (valeur de
+  `MarketEvent`, celle de `market.event` dans les colonnes), `mint`, `pool`
+  (pour une migration, **le nouveau pool PumpSwap**), `trader` (le
+  fournisseur de liquidité d'un `add`/`remove`, sinon `null`), `token`/`quote`
+  (montants ajoutés ou retirés, `"0"` sinon), `market` (réserves brutes
+  **après** la ligne, frais, signataire), `time`, `order` et `id` =
+  `"hour:line:65535"`, l'identifiant de la ligne d'événement de
+  `withEvents`. Mêmes valeurs que l'historique relu plus tard. Sans `mint` :
+  les événements de tous les tokens ; sans `events` : tous les types,
+  y compris ceux ajoutés plus tard.
+  ```ts
+  exits: { function: "onExit", recovery: "replay",
+    trigger: { kind: "poolEvent", mint, events: ["migrate", "remove"] } },
+  ```
+  Les événements de pool sont gardés plusieurs heures côté service (20 000
+  au plus), contre une trentaine de secondes pour les trades : une livraison
+  longue ne les perd pas. `maxReplayEvents` compte les événements de
+  l'abonnement (pas les trades).
+  Délai : le fournisseur envoie la ligne 7 ms après son horodatage (médiane,
+  99 % sous 22 ms) ; le collecteur l'écrit au plus 1 s après réception, puis
+  token-api l'indexe (heure ouverte, `withEvents`) et la publie en 100 ms au
+  plus, et funrun la lit à son tour suivant (250 ms au plus). Soit environ
+  0,6 s en moyenne et 1,4 s au plus de la réception à la mise en file de la
+  livraison, hors démarrage de l'exécution (rejeu local :
+  `examples/live_latency.rs`).
 - Les livraisons d'**un même abonnement** sont traitées **une à la fois, dans
   l'ordre** : la suivante attend que la précédente soit finie, nouvelles
   tentatives et `continue` compris. Des abonnements différents, les travaux

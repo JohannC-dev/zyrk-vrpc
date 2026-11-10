@@ -2,7 +2,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { Effect, Exit } from "effect";
+import { Effect, Exit, Schema } from "effect";
+import { Subscription } from "../dist/contracts.js";
 import {
   addressAt,
   addressIndex,
@@ -246,6 +247,51 @@ test("types: columns are read-only and triggers are checked", async () => {
        subscriptions: { s: { function: "f", trigger: { kind: "volume" }, recovery: "latest" } } });`,
     /thresholdRaw/,
   );
+});
+
+test("types: poolEvent triggers and their deliveries", async () => {
+  await accepts(`
+    import { defineProgram, isDelivery, MarketEvent, type PoolEvent } from "@johannc-dev/zyrk";
+    export default defineProgram({
+      subscriptions: {
+        exits: { function: "on", trigger: { kind: "poolEvent", mint: "m", events: ["migrate", "remove"] }, recovery: "replay" },
+        creations: { function: "on", trigger: { kind: "poolEvent", events: ["create"] }, recovery: "latest" },
+      },
+      functions: {
+        async on(_ctx, args) {
+          if (!isDelivery(args)) return null;
+          const out: string[] = [];
+          for (const e of args.events) {
+            if (e.kind !== "poolEvent") continue;
+            const p: PoolEvent = e.event;
+            if (p.kind === "migrate") out.push(p.pool);
+            if (p.code === MarketEvent.remove) out.push(p.market.quoteReserveRaw ?? "", p.trader ?? "");
+          }
+          return out;
+        },
+      },
+    });
+  `);
+  await rejects(
+    `import { defineProgram } from "@johannc-dev/zyrk";
+     export default defineProgram({ functions: { f: () => null },
+       subscriptions: { s: { function: "f", trigger: { kind: "poolEvent", events: ["swap"] }, recovery: "latest" } } });`,
+    /swap/,
+  );
+});
+
+test("contracts decode poolEvent subscriptions", () => {
+  const sub = Schema.decodeUnknownSync(Subscription)({
+    function: "on",
+    trigger: {
+      kind: "poolEvent",
+      mint: "So11111111111111111111111111111111111111112",
+      events: ["migrate", "remove", "aKindAddedLater"],
+    },
+    recovery: "replay",
+  });
+  assert.equal(sub.trigger.kind, "poolEvent");
+  assert.equal(sub.maxReplayEvents, 1000);
 });
 
 test("types: results must be JSON", async () => {

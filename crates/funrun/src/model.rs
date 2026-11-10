@@ -372,6 +372,16 @@ pub enum Trigger {
     },
     #[serde(rename_all = "camelCase")]
     Interval { every_ms: u64 },
+    /// Pool events of the live publication (`market_flags::EVENTS` names):
+    /// of one token, or of every token without `mint`; every kind without
+    /// `events`.
+    #[serde(rename_all = "camelCase")]
+    PoolEvent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        events: Option<Vec<String>>,
+    },
 }
 
 impl Trigger {
@@ -419,6 +429,7 @@ pub fn decode_subscription(value: &Value) -> Result<Subscription, String> {
         Some("volume") => &["kind", "thresholdRaw", "mint", "quote"],
         Some("priceVariation") => &["kind", "mint", "mode", "factor", "durationMs"],
         Some("interval") => &["kind", "everyMs"],
+        Some("poolEvent") => &["kind", "mint", "events"],
         _ => return Err("trigger.kind: unknown trigger".into()),
     };
     for key in trigger.keys() {
@@ -475,6 +486,23 @@ pub fn decode_subscription(value: &Value) -> Result<Subscription, String> {
         Trigger::Interval { every_ms } => {
             if !(1_000..=86_400_000).contains(every_ms) {
                 return Err("trigger.everyMs: expected 1000..86400000".into());
+            }
+        }
+        Trigger::PoolEvent { mint, events } => {
+            address("mint", mint)?;
+            if let Some(events) = events {
+                let known = funrun_proto::columns::market_flags::EVENTS;
+                if events.is_empty() || events.len() > known.len() {
+                    return Err("trigger.events: expected 1 or more pool event kinds".into());
+                }
+                for (i, event) in events.iter().enumerate() {
+                    if !known.iter().any(|k| k.1 == event) {
+                        return Err(format!("trigger.events: unknown pool event {event}"));
+                    }
+                    if events[..i].contains(event) {
+                        return Err(format!("trigger.events: {event} listed twice"));
+                    }
+                }
             }
         }
     }
@@ -702,6 +730,33 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(ok.max_replay_events, 1000);
+        let pool = json!({
+            "function": "main",
+            "trigger": {"kind": "poolEvent", "mint": "So11111111111111111111111111111111111111112", "events": ["migrate", "remove"]},
+            "recovery": "replay"
+        });
+        let decoded = decode_subscription(&pool).unwrap();
+        assert_eq!(
+            decoded.trigger,
+            Trigger::PoolEvent {
+                mint: Some("So11111111111111111111111111111111111111112".into()),
+                events: Some(vec!["migrate".into(), "remove".into()]),
+            }
+        );
+        // Stored as declared, so it reloads unchanged.
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap()["trigger"],
+            pool["trigger"]
+        );
+        let all =
+            json!({"function": "main", "trigger": {"kind": "poolEvent"}, "recovery": "latest"});
+        assert_eq!(
+            decode_subscription(&all).unwrap().trigger,
+            Trigger::PoolEvent {
+                mint: None,
+                events: None
+            }
+        );
         for bad in [
             json!({"function": "main", "trigger": {"kind": "interval", "everyMs": 999}, "recovery": "latest"}),
             json!({"function": "main", "trigger": {"kind": "interval", "everyMs": 1000, "x": 1}, "recovery": "latest"}),
@@ -709,6 +764,10 @@ mod tests {
             json!({"function": "main", "trigger": {"kind": "volume", "thresholdRaw": "01"}, "recovery": "replay"}),
             json!({"function": "main", "trigger": {"kind": "priceVariation", "mode": "rise", "factor": 12, "durationMs": 15000}, "recovery": "replay"}),
             json!({"function": "main", "trigger": {"kind": "trade", "mint": "0OIl"}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "poolEvent", "events": []}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "poolEvent", "events": ["swap"]}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "poolEvent", "events": ["add", "add"]}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "poolEvent", "wallet": "x"}, "recovery": "replay"}),
         ] {
             assert!(decode_subscription(&bad).is_err(), "{bad}");
         }

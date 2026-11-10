@@ -249,8 +249,15 @@ export default defineProgram({
   `ctx.jobs.continue(args)`. A retried parent gets the same children back.
 - Triggers: `{kind:"trade", mint?, wallet?}`, `{kind:"volume", thresholdRaw, mint?, quote?}`,
   `{kind:"priceVariation", mode, factor, durationMs, mint?}`,
-  `{kind:"interval", everyMs}` (1 s to 24 h). Omit `mint` to react to **any**
-  token. Deliveries of one subscription run one at a time, in order.
+  `{kind:"interval", everyMs}` (1 s to 24 h),
+  `{kind:"poolEvent", mint?, events?}` with `events` among `migrate`,
+  `createPool`, `add`, `remove`, `create` (default: all). Omit `mint` to react
+  to **any** token. Deliveries of one subscription run one at a time, in order.
+- A `poolEvent` delivery is `{kind:"poolEvent", event}`: `event.kind`, `mint`,
+  `pool` (a migration's **new** PumpSwap pool), `trader` (liquidity provider of
+  `add`/`remove`), `token.raw`/`quote.raw` (amounts added or removed),
+  `market.tokenReserveRaw`/`quoteReserveRaw` (reserves **after** the event),
+  `id` = `"hour:line:65535"` (its `withEvents` row in history).
 - `ctx.state.get/set/delete` (32 MiB per program), `ctx.subscriptions.set/remove`,
   `ctx.invoke`, `ctx.emit`, `ctx.log`. Limits per execution: 10 s CPU, 60 s
   wall, 256 MiB heap, 64 KiB output, bundle ≤ 1 MiB.

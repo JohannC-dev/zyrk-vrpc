@@ -47,6 +47,12 @@ export const Trigger = Schema.Union([
     kind: Schema.Literal("interval"),
     everyMs: IntBetween(1000, 86400000),
   }),
+  Schema.Struct({
+    kind: Schema.Literal("poolEvent"),
+    mint: Schema.optionalKey(Address),
+    // Any name: kinds added by the service decode in older clients (it checks them).
+    events: Schema.optionalKey(Schema.Array(Schema.String)),
+  }),
 ]);
 export type Trigger = typeof Trigger.Type;
 
