@@ -32,8 +32,8 @@ import {
 
 export * from "./errors.js";
 export type { Job, JobResult, ProgramSummary } from "./contracts.js";
-import type { ReplayRecord, ReplayRequest } from "./sdk.js";
-export type { ReplayRecord, ReplayRequest } from "./sdk.js";
+import type { ReplayFeedItem, ReplayRecord, ReplayRequest } from "./sdk.js";
+export type { ReplayFeedItem, ReplayRecord, ReplayRequest } from "./sdk.js";
 
 export interface ClientConfig {
   /** Gateway URL, e.g. `https://api.example.com`. */
@@ -576,7 +576,7 @@ export class FunctionsClient {
       signal,
     ) as unknown as Promise<ReplayRecord>;
   }
-  /** Executions of a replay, oldest first (100 per page after `after`). */
+  /** Executions of a replay still queued or running (`ctx.jobs` mode); finished ones are in {@link replayEmits}. */
   replayExecutions(id: string, after = 0, signal?: AbortSignal): Promise<Json> {
     return this.request(
       "GET",
@@ -585,14 +585,24 @@ export class FunctionsClient {
       signal,
     );
   }
-  /** `ctx.emit` values of a replay's executions (never on the account stream). */
-  replayEmits(id: string, afterSeq = 0, signal?: AbortSignal): Promise<Json> {
+  /**
+   * The replay's live feed (never on the account stream, never stored):
+   * its `ctx.emit` values and each execution's final record, in order,
+   * after `afterSeq` (200 at most). Reading frees everything up to
+   * `afterSeq`: pass the last `seq` received, while the replay runs (it
+   * pauses when 16 MiB wait, and fails after 2 min without a read).
+   */
+  replayEmits(
+    id: string,
+    afterSeq = 0,
+    signal?: AbortSignal,
+  ): Promise<ReplayFeedItem[]> {
     return this.request(
       "GET",
       `replays/${encodeURIComponent(id)}/emits?after_seq=${afterSeq}`,
       undefined,
       signal,
-    );
+    ) as unknown as Promise<ReplayFeedItem[]>;
   }
 }
 

@@ -759,7 +759,47 @@ export interface ReplayRequest {
    * memory do not grow). Decisions are the same whatever the batch size.
    */
   readonly batchSize?: number;
+  /**
+   * `ctx.storage` of a replay is its own space (empty at start, in the
+   * account's `short` quota, deleted at the end). `keepStorage` copies, at
+   * the end of a successful replay, the objects of its area `from` (default:
+   * `to`), or only `keys` (up to 1000), to the account's area `to`, within
+   * that area's quota (refused as a whole: see `ReplayRecord.keptStorage`).
+   */
+  readonly keepStorage?: {
+    readonly to: "long" | "durable";
+    readonly from?: "short" | "long" | "durable";
+    readonly keys?: readonly string[];
+  };
 }
+
+/**
+ * One item of a replay's live feed (`GET replays/{id}/emits?after_seq=N`,
+ * `client.replayEmits`): a `ctx.emit`, or the final record of an execution
+ * (after its emits). Reading after `seq` N frees 1..N.
+ */
+export type ReplayFeedItem =
+  | {
+      readonly seq: number;
+      readonly kind: "emitted";
+      readonly executionId: string;
+      readonly function: string;
+      readonly attempt: number;
+      readonly createdAt: number;
+      readonly data: Json;
+    }
+  | {
+      readonly seq: number;
+      readonly kind: "execution";
+      readonly execution: {
+        readonly id: string;
+        readonly status: JobStatus;
+        readonly result?: Json;
+        readonly error?: { readonly code: string; readonly message: string };
+        readonly logs: readonly Json[];
+        readonly [field: string]: unknown;
+      };
+    };
 
 export interface ReplayRecord {
   readonly id: string;
@@ -790,6 +830,17 @@ export interface ReplayRecord {
   };
   readonly error: { readonly code: string; readonly message: string } | null;
   readonly lastExecution: string | null;
+  /** What `keepStorage` copied at the end, or why nothing was. */
+  readonly keptStorage?:
+    | {
+        readonly copied: true;
+        readonly objects: number;
+        readonly bytes: number;
+      }
+    | {
+        readonly copied: false;
+        readonly error: { readonly code: string; readonly message: string };
+      };
   readonly [field: string]: unknown;
 }
 

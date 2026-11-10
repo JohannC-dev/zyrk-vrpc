@@ -77,3 +77,15 @@ npm ci --ignore-scripts
 npm test              # build + typecheck + node --test
 npm run format:check
 ```
+
+## Replays
+
+`client.replay(program, request)` sends past events to a function in the
+live delivery format. Results are not stored: read them while the replay
+runs with `client.replayEmits(id, afterSeq)` (its `ctx.emit` values, then
+each delivery's record; reading frees what was read; the replay pauses when
+16 MiB wait and fails after 2 minutes unread). A replay runs 30 minutes at
+most. Its `ctx.storage` is its own space, deleted at the end unless
+`keepStorage: { to: "long" | "durable" }` copies it. Locally,
+`runner.replay({ ..., onFeed })` does the same. Details: `docs/FUNCTIONS.md`,
+« Rejouer l'historique ».
