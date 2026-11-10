@@ -73,6 +73,14 @@ complète. La garantie est retirée après purge de cette création. Pour une
 devise autre que SOL/USDC, l'échelle est 18 et le cumul n'est pas déclaré
 complet pour les signaux.
 
+`metadata` : dernières valeurs connues du token (`name`, `symbol`, `uri`,
+`supply`, `decimals`, `tokenProgram`, `mintAuthority`, `freezeAuthority`,
+`quoteMint`, `quoteName`, `quoteSymbol`, `quoteUri`, `asOfMs`, `slot`,
+`signature`, `source` = `open` ou `sealed`, `namesAsOfMs`, `namesTruncated`),
+ou `null`. `creation` porte aussi `name`, `symbol`, `uri` de la création
+quand son heure les a. Les noms des heures scellées viennent de `tokens.t2`
+(un petit fichier par heure ; coupés à 128, 64 et 512 octets UTF-8).
+
 ## Opération
 
 ```json

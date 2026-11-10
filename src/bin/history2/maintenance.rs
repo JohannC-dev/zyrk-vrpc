@@ -802,9 +802,11 @@ pub fn recompress(dir: &Path, a: &Args) -> Result<()> {
 
 /// Temporary names in an hour directory, left by an interrupted recompression,
 /// seal or `build-wallet-files`; never the name of a live file.
-const STALE_TEMPS: [&str; 11] = [
+const STALE_TEMPS: [&str; 12] = [
     // Left by an `order-hours` stopped while writing (it writes in seconds).
     "order.t2.tmp",
+    // Left by a seal stopped while writing the token names.
+    "tokens.t2.tmp",
     "wallets.prev.t2",
     "wallets.recompress.t2",
     "wallets.upgrade.t2",

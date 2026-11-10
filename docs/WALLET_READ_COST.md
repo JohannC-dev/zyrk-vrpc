@@ -607,10 +607,11 @@ niveau par `upgrade-hours` de cette branche (blocs à 2 048 lignes en zstd 19,
 | blocs | 1 072 → 1 034 Mo (× 0,965) | 0,89 Go | 26,8 | 53,6 |
 | `wallets.t2` v3 | 899 Mo (0,838 × les blocs ; v2 : 692 Mo, 0,646) | 0,78 Go | 23,3 | 46,6 |
 | `order.t2` | 1,26 Mo pour 1 027 916 lignes (1,23 o/ligne) | 0,02 Go | 0,7 | 1,4 |
+| `tokens.t2` (noms des tokens) | 538 Ko pour 5 968 tokens (90 o/token), heure 2026-11-07 04 h | 0,013 Go | 0,4 | 0,8 |
 | `token_days` par heure | | 0,08 Go | 2,3 | 4,7 |
 | `keys` + `addrs.bin` | (proportionnel, majorant) | 0,03 Go | 0,9 | 1,9 |
 | live (heure ouverte + 2 h de journaux scellés), `tmp`, signatures, funrun | fixe | | 1,4 | 1,4 |
-| **Total** | | **≈ 1,8 Go** | **≈ 55 Go** | **≈ 110 Go** |
+| **Total** | | **≈ 1,8 Go** | **≈ 56 Go** | **≈ 111 Go** |
 
 - À 90 jours (l'ancienne cible), le même calcul donne ≈ 164 Go ; il ne sert
   plus que de repère.

@@ -806,3 +806,44 @@ fn rejected_operations_count_the_same_on_wallet_file_block_scan_and_open_hours()
     assert_eq!(per_page.iter().map(|p| p.0).sum::<u64>(), 2);
     Ok(())
 }
+
+#[test]
+fn metadata_prefers_the_last_row_of_the_newest_open_hour() -> Result<()> {
+    let named = |mut r: Value, name: &str| {
+        r["name"] = name.into();
+        r["symbol"] = name.to_uppercase().into();
+        r
+    };
+    let dir = fixture(&[named(row(1, true), "sealed")])?;
+    // Sealed hours only: the names of the sealed rows.
+    let mut s = Store::snapshot(dir.path())?;
+    let sealed = query::token_totals(&mut s, MINT, &Default::default())?;
+    assert_eq!(sealed["metadata"]["name"], "sealed");
+    assert_eq!(sealed["metadata"]["source"], "sealed");
+    assert_eq!(sealed["metadata"]["decimals"], 6);
+    assert_eq!(sealed["metadata"]["uri"], Value::Null);
+    append(
+        dir.path(),
+        OPEN,
+        &[
+            named(live_row(OPEN, 0, true), "first"),
+            named(live_row(OPEN, 2, true), "last"),
+        ],
+    )?;
+    append(
+        dir.path(),
+        OPEN,
+        &[named(live_row(OPEN, 1, false), "middle")],
+    )?;
+    set_rx(dir.path(), OPEN * H + 30_000)?;
+    let open = OpenHours::new();
+    open.tick(dir.path(), query::now_ms())?;
+    let mut s = Store::snapshot(dir.path())?;
+    let t = query::token_totals_live(&mut s, &open, MINT, &Default::default())?;
+    assert_eq!(t["metadata"]["name"], "last");
+    assert_eq!(t["metadata"]["symbol"], "LAST");
+    assert_eq!(t["metadata"]["source"], "open");
+    assert_eq!(t["metadata"]["asOfMs"], OPEN * H + 2000);
+    assert_eq!(t["metadata"]["namesTruncated"], false);
+    Ok(())
+}

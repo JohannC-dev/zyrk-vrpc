@@ -72,6 +72,8 @@ struct HourResult {
     mints: Vec<MintBlocks>,
     /// `wallets.t2` written next to the blocks, and the time it took.
     wallet_file: wallet_file::Written,
+    /// Bytes of `tokens.t2` (token names), 0 when the rows had none.
+    names_bytes: u64,
     wallet_file_seconds: f64,
     curves: HashMap<String, Curves>,
     unattributed: Unattributed,
@@ -186,11 +188,15 @@ fn seal_hour(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut source_hashes = Vec::with_capacity(expected.unwrap_or(0) as usize);
-    feed(&mut |row| {
+    let mut names = token_history::token_meta::Builder::default();
+    feed(&mut |mut row| {
         ensure!(
             row.is_object() && line_of(&row).is_some(),
             "row without provider line"
         );
+        // Token names go to `tokens.t2`, never into the blocks.
+        let line = line_of(&row).unwrap_or_default();
+        names.take(&mut row, line);
         source_hashes.push(row_hash(&as_stored(&row, o.sig_bytes)?)?);
         let w = &mut spills[bucket(mint_key(&row))];
         serde_json::to_writer(&mut *w, &row)?;
@@ -332,6 +338,7 @@ fn seal_hour(
         &mut |k| Some(dict_id(dict, k.to_vec())),
     )?;
     r.wallet_file_seconds += t.elapsed().as_secs_f64();
+    r.names_bytes = names.write(&hdir)?;
     // The hour's directory and files survive a power loss before its index
     // row is committed.
     token_history::thp2::sync_dir(&hdir)?;
@@ -1151,10 +1158,11 @@ fn project_archive(line_no: u64, mut row: Value) -> Result<Option<Value>> {
         return Ok(None);
     }
     let o = row.as_object_mut().context("event object")?;
-    ensure!(!o.contains_key("_archiveLine"), "reserved provenance key");
-    for k in token_history::pumpapi::OMIT_V2 {
-        o.remove(*k);
-    }
+    ensure!(
+        !o.contains_key("_archiveLine") && !o.contains_key("_namesTruncated"),
+        "reserved provenance key"
+    );
+    token_history::pumpapi::project(o);
     o.insert("_archiveLine".into(), line_no.into());
     Ok(Some(row))
 }
@@ -1231,6 +1239,90 @@ fn download_archive(part: &Path, url: &str, size: u64) -> Result<String> {
 /// Compares a live hour of the store with the provider archive of the same
 /// hour, event by event (content without signature and provenance fields).
 /// Read-only for the store; the archive is downloaded to WORK and deleted.
+/// `tokens.t2` of an hour from its provider archive file (zstd JSON lines):
+/// the names of the projected rows, by their archive line. Returns the
+/// tokens named and the file size.
+fn names_from_archive_file(part: &Path, hdir: &Path) -> Result<(usize, u64)> {
+    let mut names = token_history::token_meta::Builder::default();
+    let mut d = zstd::stream::read::Decoder::new(File::open(part)?)?;
+    d.window_log_max(31)?;
+    let mut lines = 0u64;
+    for line in BufReader::new(d).split(b'\n') {
+        let line = line?;
+        lines += 1;
+        if line.is_empty() {
+            continue;
+        }
+        let v: Value =
+            serde_json::from_slice(&line).with_context(|| format!("archive line {lines}"))?;
+        if let Some(mut row) = project_archive(lines, v)? {
+            names.take(&mut row, lines);
+        }
+    }
+    let n = names.len();
+    Ok((n, names.write(hdir)?))
+}
+
+/// `history2 names-from-archives OUT [--hours H,..] [--max-hours N] [--force]
+/// [--work DIR]`: writes `tokens.t2` (token names) for stored hours sealed
+/// before names were kept, from their PumpAPI archives (~600 MB downloaded
+/// per hour, deleted after use). Newest hours first; hours that already have
+/// a `tokens.t2` are skipped unless `--force`. Touches nothing else: blocks,
+/// index and `wallets.t2` are not read or written.
+fn names_from_archives(dir: &Path, a: &Args) -> Result<()> {
+    let s = Store::open(dir)?;
+    let force = a.0.iter().any(|x| x == "--force");
+    let max: usize = a.num("--max-hours", usize::MAX)?;
+    let work = a
+        .opt("--work")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dir.join("tmp").join("names"));
+    let only: Option<Vec<i64>> = a
+        .opt("--hours")
+        .map(|v| v.split(',').map(hour_id).collect::<Result<_>>())
+        .transpose()?;
+    let mut hours: Vec<(i64, String)> = s.hours.iter().map(|(h, n)| (*h, n.clone())).collect();
+    hours.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+    let mut done = 0;
+    for (hour, name) in hours {
+        if done >= max {
+            break;
+        }
+        if only.as_ref().is_some_and(|o| !o.contains(&hour)) {
+            continue;
+        }
+        let hdir = dir.join("hours").join(&name);
+        if !force && hdir.join(token_history::token_meta::FILE).exists() {
+            continue;
+        }
+        let t = Instant::now();
+        let r = (|| -> Result<Option<(usize, u64)>> {
+            let Some((key, size)) = archive_entry(hour)? else {
+                return Ok(None);
+            };
+            fs::create_dir_all(&work)?;
+            let part = work.join(format!("{name}.archive"));
+            download_archive(&part, &format!("{ARCHIVE_ORIGIN}{key}"), size)?;
+            let r = names_from_archive_file(&part, &hdir);
+            fs::remove_file(&part)?;
+            r.map(Some)
+        })();
+        match r {
+            Ok(Some((tokens, bytes))) => {
+                done += 1;
+                eprintln!(
+                    "{}",
+                    json!({"names": name, "tokens": tokens, "bytes": bytes,
+                        "seconds": t.elapsed().as_secs_f64()})
+                );
+            }
+            Ok(None) => eprintln!("{}", json!({"names": name, "skipped": "no archive"})),
+            Err(e) => eprintln!("{}", json!({"names": name, "error": format!("{e:#}")})),
+        }
+    }
+    Ok(())
+}
+
 fn compare_archive(dir: &Path, name: &str, work: &Path) -> Result<()> {
     let hour = hour_id(name)?;
     let (key, size) = archive_entry(hour)?.context("archive not published yet")?;
@@ -1247,8 +1339,12 @@ fn compare_archive(dir: &Path, name: &str, work: &Path) -> Result<()> {
         if line.is_empty() {
             continue;
         }
-        if let Some(row) = project_archive(lines, serde_json::from_slice(&line)?)? {
+        if let Some(mut row) = project_archive(lines, serde_json::from_slice(&line)?)? {
             archive_rows += 1;
+            // The blocks hold no names (`tokens.t2` does).
+            if let Some(o) = row.as_object_mut() {
+                token_history::token_meta::take(o);
+            }
             *count.entry(content_key(&row)?).or_default() += 1;
         }
     }
@@ -1302,7 +1398,7 @@ fn import_archive(
     eprintln!(
         "{}",
         json!({"archive_imported": name, "rows": rows, "seconds": t0.elapsed().as_secs_f64(),
-        "wallet_file_seconds": r.wallet_file_seconds, "wallet_file_bytes": r.wallet_file.bytes,
+        "wallet_file_seconds": r.wallet_file_seconds, "wallet_file_bytes": r.wallet_file.bytes, "names_bytes": r.names_bytes,
         "index_seconds": t1.elapsed().as_secs_f64()})
     );
     Ok(())
@@ -1633,7 +1729,7 @@ fn writer_pass(
                 "{}",
                 json!({"sealed": name, "rows": rows, "handoff_window_rows": window,
                 "handoff_already_in_archive": dropped, "seconds": t0.elapsed().as_secs_f64(),
-                "wallet_file_seconds": r.wallet_file_seconds, "wallet_file_bytes": r.wallet_file.bytes,
+                "wallet_file_seconds": r.wallet_file_seconds, "wallet_file_bytes": r.wallet_file.bytes, "names_bytes": r.names_bytes,
                 "index_seconds": t1.elapsed().as_secs_f64()})
             );
         }
@@ -2010,12 +2106,13 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
                 ensure!(
                     !o2.contains_key("_liveLine")
                         && !o2.contains_key("_receivedMs")
-                        && !o2.contains_key("_archiveLine"),
+                        && !o2.contains_key("_archiveLine")
+                        && !o2.contains_key("_namesTruncated"),
                     "reserved provenance key"
                 );
-                for k in token_history::pumpapi::OMIT_V2 {
-                    o2.remove(*k);
-                }
+                // Names stay in the journal (the open hour reads them); the
+                // seal moves them into `tokens.t2`.
+                token_history::pumpapi::project(o2);
                 // Exact duplicates of the projected event within 2 minutes are dropped.
                 let h: [u8; 32] = Sha256::digest(serde_json::to_vec(&row)?).into();
                 if recent.insert(h, rx).is_some_and(|t| rx - t < 120_000) {
@@ -2188,6 +2285,7 @@ fn main() -> Result<()> {
         Some("drop-sigs") if v.len() >= 3 => drop_sigs(Path::new(&v[2]), &a),
         Some("live") if v.len() >= 3 => live(Path::new(&v[2]), &a),
         Some("materialize") if v.len() >= 3 => live_writer::run(Path::new(&v[2]), &a),
+        Some("names-from-archives") if v.len() >= 3 => names_from_archives(Path::new(&v[2]), &a),
         Some("compare-archive") if v.len() >= 5 => {
             compare_archive(Path::new(&v[2]), &v[3], Path::new(&v[4]))
         }
@@ -2210,6 +2308,7 @@ fn main() -> Result<()> {
              | verify OUT [THP1_DATASET]\n\
              | upgrade-hours OUT [--workers N] [--max-hours N] [--force]   (alias build-wallet-files)\n\
              | recompress OUT [--max-hours N]\n\
+             | names-from-archives OUT [--hours NAMES] [--max-hours N] [--force] [--work DIR]\n\
              | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--fetchers N] [--portal URL | --saved FILES]\n\
              | drop-wallet-tables OUT [--force]"
         ),

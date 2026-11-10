@@ -379,9 +379,26 @@ Pensez
 trades ; `sideOf` refuse une ligne d'événement.
 
 `tokenTotals` renvoie aussi `creation` : `timeMs`, `slot`, `signature`,
-`signer`, `creator`, `pool`, `initialBuyRaw` (lu dans l'heure scellée de la
+`signer`, `creator`, `pool`, `initialBuyRaw`, et les `name`, `symbol`, `uri`
+de la création (lu dans l'heure scellée de la
 création ; `null` tant que la création est dans l'heure ouverte : lisez alors
-`tokenTrades(mint, { withEvents: true })`).
+`tokenTrades(mint, { withEvents: true })`), et `metadata` (type
+`TokenMetadata` du SDK) : dernières valeurs connues de `name`, `symbol`,
+`uri`, `supply`, `decimals`, programme et autorités du token, métadonnées de
+la devise, avec `asOfMs`, `slot`, `source` (`open` : heure en cours,
+`sealed` : heure stockée), `namesAsOfMs` et `namesTruncated` ; `null` si rien
+n'est connu.
+
+**Noms des tokens (`name`, `symbol`, `uri`).** Le fournisseur les répète sur
+chaque ligne ; les blocs ne les gardent pas. Le journal de l'heure ouverte les
+garde, et le scellement d'une heure les range dans `hours/<heure>/tokens.t2` :
+pour chaque token de l'heure, la valeur de sa dernière ligne, et celle de sa
+création si elle diffère (token renommé dans l'heure). Valeurs telles quelles
+(espaces, unicode), coupées à **128 octets** UTF-8 pour `name`, **64** pour
+`symbol`, **512** pour `uri`, sur une limite de caractère (`namesTruncated`).
+Le plus long vu sur une heure réelle : 32, 13 et 172 octets. Les heures
+scellées avant cette version n'en ont pas, sauf après
+`history2 names-from-archives` (voir DEPLOY.md).
 
 Les index de `addresses` sont propres à **chaque lot** : gardez l'adresse
 (`addresses[i]`), pas l'index, d'un lot à l'autre. Pour tester beaucoup de

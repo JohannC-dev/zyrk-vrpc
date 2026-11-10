@@ -518,9 +518,7 @@ mod tests {
             .map(|(_, r)| {
                 let mut r = r.clone();
                 let o = r.as_object_mut().unwrap();
-                for k in token_history::pumpapi::OMIT_V2 {
-                    o.remove(*k);
-                }
+                token_history::pumpapi::project(o);
                 o.remove("localTimestamp");
                 let ts = o["timestamp"].as_i64().unwrap();
                 o.insert("_liveLine".into(), line.into());
@@ -609,6 +607,179 @@ mod tests {
         }
         out.sort();
         Ok(out)
+    }
+
+    /// Names of every token of `hour` in `tokens.t2`: mint → (latest, creation).
+    fn names_of(dir: &Path, hour: i64) -> Result<BTreeMap<String, Value>> {
+        let hdir = dir.join("hours").join(hour_name(hour * HOUR_MS));
+        let f = token_history::token_meta::TokenFile::open(&hdir)?.context("tokens.t2")?;
+        Ok(f.all()?
+            .into_iter()
+            .map(|e| {
+                let n = |s: &token_history::token_meta::Seen| {
+                    json!([s.names.name, s.names.symbol, s.names.uri, s.time_ms, s.slot])
+                };
+                (
+                    e.mint.clone(),
+                    json!([n(&e.latest), e.creation.as_ref().map(n)]),
+                )
+            })
+            .collect())
+    }
+
+    #[test]
+    fn token_names_survive_the_archive_and_live_paths_and_upgrade_hours() -> Result<()> {
+        let rows = sample();
+        let archive: Vec<Value> = rows
+            .iter()
+            .filter_map(|(n, r)| project_archive(*n, r.clone()).unwrap())
+            .collect();
+        let live = as_live(&rows);
+        // The projections keep the names (the live journal serves them).
+        assert!(archive.iter().any(|r| r["name"] == "███"));
+        assert!(live.iter().any(|r| r["name"] == "LEMON "));
+        let (a, l) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        seal_rows(a.path(), SAMPLE_HOUR, &archive)?;
+        seal_rows(l.path(), SAMPLE_HOUR, &live)?;
+        // Blocks never hold them; `tokens.t2` does, the same for both paths.
+        for d in [a.path(), l.path()] {
+            for r in stored_rows(d, SAMPLE_HOUR)? {
+                for k in token_history::token_meta::FIELDS {
+                    assert!(r.get(k).is_none(), "{k} stored in {r}");
+                }
+            }
+        }
+        let names = names_of(a.path(), SAMPLE_HOUR)?;
+        assert_eq!(names, names_of(l.path(), SAMPLE_HOUR)?);
+        let with_names: BTreeSet<&str> = archive
+            .iter()
+            .filter(|r| r["name"].is_string())
+            .filter_map(|r| r["mint"].as_str())
+            .collect();
+        assert_eq!(
+            names.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            with_names
+        );
+        // Unicode and trailing spaces verbatim.
+        assert!(names.values().any(|v| v[0][0] == "███"));
+        assert!(names.values().any(|v| v[0][0] == "LEMON "));
+        // `upgrade-hours` re-cuts the blocks (3 rows each here): the file is untouched.
+        let path = a
+            .path()
+            .join("hours")
+            .join(hour_name(SAMPLE_HOUR * HOUR_MS));
+        let before = fs::read(path.join(token_history::token_meta::FILE))?;
+        maintenance::build_wallet_files(
+            a.path(),
+            &Args(
+                ["history2", "upgrade-hours", "x", "--max-block-rows", "3"]
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect(),
+            ),
+        )?;
+        let cut = Store::open(a.path())?.hour_files(SAMPLE_HOUR)?.unwrap();
+        assert!(
+            cut.blocks.len() > 4 && cut.blocks.iter().all(|b| b.rows <= 3),
+            "re-cut"
+        );
+        assert_eq!(
+            fs::read(path.join(token_history::token_meta::FILE))?,
+            before
+        );
+        // Read back by the HTTP totals: latest names, and the creation's.
+        let created = archive
+            .iter()
+            .find(|r| r["action"] == "create" && r["name"] == "███")
+            .unwrap();
+        let mint = created["mint"].as_str().unwrap();
+        let mut s = Store::open(a.path())?;
+        let t = token_history::serve::query::token_totals(&mut s, mint, &Default::default())?;
+        assert_eq!(t["metadata"]["name"], "███");
+        assert_eq!(t["metadata"]["symbol"], created["symbol"]);
+        assert_eq!(t["metadata"]["uri"], created["uri"]);
+        assert_eq!(t["metadata"]["namesTruncated"], false);
+        assert_eq!(t["metadata"]["source"], "sealed");
+        assert_eq!(t["creation"]["name"], "███");
+        Ok(())
+    }
+
+    #[test]
+    fn names_from_an_archive_file_equal_those_of_its_seal() -> Result<()> {
+        let rows = sample();
+        let d = tempfile::tempdir()?;
+        let archive: Vec<Value> = rows
+            .iter()
+            .filter_map(|(n, r)| project_archive(*n, r.clone()).unwrap())
+            .collect();
+        seal_rows(d.path(), SAMPLE_HOUR, &archive)?;
+        let sealed = names_of(d.path(), SAMPLE_HOUR)?;
+        // The same names rebuilt from the archive file alone (an hour
+        // sealed before names were kept): `names-from-archives`.
+        let part = d.path().join("hour.archive");
+        let mut text = Vec::new();
+        let mut next = 1;
+        for (n, r) in &rows {
+            while next < *n {
+                text.push(b'\n');
+                next += 1;
+            }
+            serde_json::to_writer(&mut text, r)?;
+            text.push(b'\n');
+            next += 1;
+        }
+        fs::write(&part, zstd::bulk::compress(&text, 3)?)?;
+        let hdir = d
+            .path()
+            .join("hours")
+            .join(hour_name(SAMPLE_HOUR * HOUR_MS));
+        fs::remove_file(hdir.join(token_history::token_meta::FILE))?;
+        let (tokens, bytes) = names_from_archive_file(&part, &hdir)?;
+        assert_eq!(tokens, sealed.len());
+        assert!(bytes > 0);
+        assert_eq!(names_of(d.path(), SAMPLE_HOUR)?, sealed);
+        Ok(())
+    }
+
+    #[test]
+    fn a_token_renamed_after_its_creation_reads_its_new_name() -> Result<()> {
+        let archive: Vec<Value> = sample()
+            .iter()
+            .filter_map(|(n, r)| project_archive(*n, r.clone()).unwrap())
+            .collect();
+        let created = archive
+            .iter()
+            .find(|r| r["action"] == "create" && r["name"] == "███")
+            .unwrap()
+            .clone();
+        let mint = created["mint"].as_str().unwrap().to_owned();
+        // An hour later, a row of the token under another name, and a
+        // name far beyond the limit.
+        let mut later = created.clone();
+        let o = later.as_object_mut().unwrap();
+        o.insert("action".into(), "buy".into());
+        o.insert("_archiveLine".into(), 1.into());
+        let ts = created["timestamp"].as_i64().unwrap() + HOUR_MS;
+        o.insert("timestamp".into(), ts.into());
+        o.insert("name".into(), "Renamed ✨".repeat(40).into());
+        o.insert("symbol".into(), "NEW".into());
+        token_history::token_meta::cap_row(o);
+        let d = tempfile::tempdir()?;
+        seal_rows(d.path(), SAMPLE_HOUR, &archive)?;
+        seal_rows(d.path(), SAMPLE_HOUR + 1, &[later])?;
+        let mut s = Store::open(d.path())?;
+        let t = token_history::serve::query::token_totals(&mut s, &mint, &Default::default())?;
+        let m = &t["metadata"];
+        let name = m["name"].as_str().unwrap();
+        assert!(name.starts_with("Renamed ✨"));
+        assert!(name.len() <= token_history::token_meta::NAME_MAX);
+        assert_eq!(m["symbol"], "NEW");
+        assert_eq!(m["namesTruncated"], true);
+        assert_eq!(m["namesAsOfMs"], ts);
+        // The creation keeps the name it was created with.
+        assert_eq!(t["creation"]["name"], "███");
+        assert_eq!(t["creation"]["symbol"], created["symbol"]);
+        Ok(())
     }
 
     #[test]

@@ -603,6 +603,27 @@ déploie donc funrun d'abord, et l'étape rust ne part pas si celle de funrun
 `COOLIFY_FUNRUN_UUID` n'est pas défini (funrun manuel), déployer funrun à la
 main **avant** de pousser l'image Rust, et avant `upgrade-hours`.
 
+### Noms des tokens (`tokens.t2`)
+
+Depuis cette version, `name`, `symbol` et `uri` restent dans le journal de
+l'heure ouverte (≈ +8 % de journal : +18 Mo par heure mesurés, quelques
+heures de journaux gardées) et le scellement les range dans
+`hours/<heure>/tokens.t2` (≈ 540 Ko par heure : ≈ 0,4 Go à 30 jours,
+0,8 Go à 60). Live, import d'archives et réparations passent tous par le
+scellement ; `upgrade-hours` ne touche pas ce fichier (il ne dépend pas de la
+découpe des blocs) ; la rétention le supprime avec son heure.
+
+**Les heures déjà en prod n'ont pas les noms** (ils étaient jetés à
+l'import). Pour les retrouver sans rien réécrire d'autre, après le
+déploiement : `run names-from-archives /data/thp2` (les heures les plus
+récentes d'abord ; `--hours`, `--max-hours`, `--force`). Elle télécharge
+l'archive PumpAPI de chaque heure (≈ 600 Mo, supprimée aussitôt, dans
+`tmp/names/`), en tire les noms et écrit le seul `tokens.t2` : moins de 2 min de calcul
+par heure mesurées ici, plus le téléchargement, ≈ 720 heures et ≈ 430 Go téléchargés pour 30 jours. Une
+heure sans archive publiée est sautée. Sans cette commande, les noms
+n'apparaissent qu'au fil des nouvelles heures (un token qui trade encore les
+retrouve dès sa prochaine heure scellée).
+
 ### Heures construites depuis les archives PumpAPI
 
 En prod, 637 heures viennent des archives `replay.pumpapi.io` (du 11 octobre

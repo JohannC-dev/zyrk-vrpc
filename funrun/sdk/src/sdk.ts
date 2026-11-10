@@ -330,6 +330,39 @@ export interface MarketColumns {
 }
 
 /**
+ * Latest known token metadata (`metadata` of `tokenTotals`): provider values
+ * copied verbatim from the newest row of the mint that is cheap to reach,
+ * `null` when the row lacks them. `name`, `symbol` and `uri` of stored hours
+ * come from the hour's `tokens.t2` (the newest hour that has them), cut at
+ * 128, 64 and 512 UTF-8 bytes.
+ */
+export type TokenMetadata = {
+  readonly name: string | null;
+  readonly symbol: string | null;
+  readonly uri: string | null;
+  /** Provider value in token units (may be fractional). */
+  readonly supply: number | null;
+  readonly decimals: number | null;
+  readonly tokenProgram: string | null;
+  readonly mintAuthority: string | null;
+  readonly freezeAuthority: string | null;
+  readonly quoteMint: string | null;
+  readonly quoteName: string | null;
+  readonly quoteSymbol: string | null;
+  readonly quoteUri: string | null;
+  /** Time, slot and signature of the row the values come from. */
+  readonly asOfMs: number | null;
+  readonly slot: number | null;
+  readonly signature: string | null;
+  /** `"open"`: the hour being written; `"sealed"`: a stored hour. */
+  readonly source: "sealed" | "open";
+  /** Time of the row `name`/`symbol`/`uri` come from (absent: no names known). */
+  readonly namesAsOfMs?: number | null;
+  /** One of `name`/`symbol`/`uri` was longer than its limit and was cut. */
+  readonly namesTruncated?: boolean;
+};
+
+/**
  * Parameters of `/v1/volume/search`, with the same names and units
  * (`since`/`until` in **seconds**, multiples of 60). Paging is handled by
  * `ctx.data.volumeSearch`: there is no `cursor`.

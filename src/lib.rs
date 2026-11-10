@@ -11,5 +11,6 @@ pub mod serve;
 pub mod store;
 
 pub mod thp2;
+pub mod token_meta;
 pub mod wallet_file;
 pub mod wallet_trades;

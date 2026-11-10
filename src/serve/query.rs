@@ -8,7 +8,7 @@ use crate::{
     history::{AGG_SCALE, Curves, dec, dec_text},
     order::{self, OrderFile, RowOrder},
     thp2::{Store, parse_entries},
-    wallet_trades,
+    token_meta, wallet_trades,
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -1137,6 +1137,175 @@ fn creation_of(row: &Value) -> Value {
         "initialBuyRaw": decimals.and_then(|d| ops::raw_units(row.get("initialBuy")?, d)).map(|n| n.to_string())})
 }
 
+/// Token metadata of a provider row, copied verbatim (`null` when absent).
+const METADATA_FIELDS: [&str; 12] = [
+    "name",
+    "symbol",
+    "uri",
+    "supply",
+    "decimals",
+    "tokenProgram",
+    "mintAuthority",
+    "freezeAuthority",
+    "quoteMint",
+    "quoteName",
+    "quoteSymbol",
+    "quoteUri",
+];
+
+/// `metadata` of `/totals` and `/info` from one row of the mint; `None` for a
+/// row carrying none of name, symbol, uri, supply, decimals.
+fn metadata_of(row: &Value, source: &str) -> Option<Value> {
+    if !METADATA_FIELDS[..5]
+        .iter()
+        .any(|k| row.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        return None;
+    }
+    let mut m: serde_json::Map<String, Value> = METADATA_FIELDS
+        .iter()
+        .map(|k| (k.to_string(), row.get(*k).cloned().unwrap_or(Value::Null)))
+        .collect();
+    m.insert("asOfMs".into(), row["timestamp"].as_i64().into());
+    m.insert("slot".into(), row["block"].as_i64().into());
+    m.insert("signature".into(), row["signature"].as_str().into());
+    m.insert("source".into(), source.into());
+    Some(Value::Object(m))
+}
+
+/// `(hour, block, first row, rows)` of each posting of a token in the stored
+/// hours around `[since, until)`, in storage order (as `sealed_sources`).
+fn token_postings(
+    s: &Store,
+    mint: &str,
+    since: i64,
+    until: i64,
+) -> Result<Vec<(i64, u32, u32, u32)>> {
+    let Some(id) = s.id(mint)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (day, data) in s.token_days(id, "blocks", since / HOUR / 24 - 1, until / HOUR / 24 + 1)? {
+        for e in parse_entries(&data, 4)? {
+            let hour = day * 24 + e[0] as i64;
+            if s.hours.contains_key(&hour) {
+                out.push((
+                    hour,
+                    u32::try_from(e[1])?,
+                    u32::try_from(e[2])?,
+                    u32::try_from(e[3])?,
+                ));
+            }
+        }
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
+/// Latest known metadata of a mint, without a scan: its last row (highest
+/// provider line) in the newest open hour holding postings of it, else the
+/// last row of its last posting in the stored hours (blocks are sorted by
+/// mint then line), decoded alone (`block_rows`). The names (`name`,
+/// `symbol`, `uri`) of sealed hours are not in the blocks: they come from
+/// `tokens.t2` ([`sealed_names`]).
+fn latest_metadata(
+    s: &mut Store,
+    open: Option<&dyn LiveCurves>,
+    live: &LiveCoverage,
+    mint: &str,
+    postings: &[(i64, u32, u32, u32)],
+) -> Result<Option<Value>> {
+    let mut found = None;
+    if let Some(o) = open.filter(|_| !live.hours.is_empty())
+        && let Some(r) = o.latest_row(&live.hours, mint)?
+        && let Some(mut m) = metadata_of(&r, "open")
+    {
+        // The journal keeps the names (capped at projection).
+        if token_meta::FIELDS.iter().any(|k| !m[*k].is_null()) {
+            m["namesAsOfMs"] = m["asOfMs"].clone();
+            m["namesTruncated"] = (r["_namesTruncated"] == true).into();
+        }
+        found = Some(m);
+    }
+    if found.is_none()
+        && let Some(&(hour, block, start, len)) = postings.last()
+    {
+        // A row without metadata (a fee event): the rows just before it.
+        let positions: Vec<u32> =
+            (start + len.saturating_sub(METADATA_LOOKBACK)..start + len).collect();
+        let rows = s.block_rows(hour, block, &positions)?;
+        found = rows
+            .iter()
+            .rev()
+            .filter(|r| r["mint"] == mint)
+            .find_map(|r| metadata_of(r, "sealed"));
+    }
+    let named = found
+        .as_ref()
+        .is_some_and(|m| token_meta::FIELDS.iter().any(|k| !m[*k].is_null()));
+    if named {
+        return Ok(found);
+    }
+    let Some((_, e)) = sealed_names(s, mint, postings)? else {
+        return Ok(found);
+    };
+    let mut m = found.unwrap_or_else(|| {
+        let mut m: serde_json::Map<String, Value> = METADATA_FIELDS
+            .iter()
+            .map(|k| (k.to_string(), Value::Null))
+            .collect();
+        m.insert("asOfMs".into(), e.latest.time_ms.into());
+        m.insert("slot".into(), e.latest.slot.into());
+        m.insert("signature".into(), Value::Null);
+        m.insert("source".into(), "sealed".into());
+        Value::Object(m)
+    });
+    put_names(&mut m, &e.latest);
+    Ok(Some(m))
+}
+/// Rows of the last posting decoded for `metadata` (partial decode: about
+/// one millisecond per row on real blocks).
+const METADATA_LOOKBACK: u32 = 8;
+
+/// Writes the names of `seen` into a `metadata` object, with the time of
+/// the row they come from and whether one was cut.
+fn put_names(m: &mut Value, seen: &token_meta::Seen) {
+    m["name"] = seen.names.name.clone().into();
+    m["symbol"] = seen.names.symbol.clone().into();
+    m["uri"] = seen.names.uri.clone().into();
+    m["namesAsOfMs"] = seen.time_ms.into();
+    m["namesTruncated"] = seen.names.truncated.into();
+}
+
+/// The names of `mint` in the newest sealed hour that has them
+/// (`tokens.t2`), among the hours of its postings. Hours sealed before
+/// names were kept have no file and are skipped.
+pub fn sealed_names(
+    s: &Store,
+    mint: &str,
+    postings: &[(i64, u32, u32, u32)],
+) -> Result<Option<(i64, token_meta::Entry)>> {
+    let mut hours: Vec<i64> = postings.iter().map(|p| p.0).collect();
+    hours.dedup();
+    for hour in hours.into_iter().rev() {
+        if let Some(e) = hour_names(s, hour, mint)? {
+            return Ok(Some((hour, e)));
+        }
+    }
+    Ok(None)
+}
+
+/// The `tokens.t2` entry of `mint` in `hour`, if any.
+fn hour_names(s: &Store, hour: i64, mint: &str) -> Result<Option<token_meta::Entry>> {
+    let Some(name) = s.hours.get(&hour) else {
+        return Ok(None);
+    };
+    match token_meta::TokenFile::open(&s.directory().join("hours").join(name))? {
+        Some(f) => f.get(mint),
+        None => Ok(None),
+    }
+}
+
 fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) -> Result<Value> {
     let start = Instant::now();
     let live = open.map(|o| o.coverage(&s.hours)).unwrap_or_default();
@@ -1160,6 +1329,7 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     let mut created = None;
     let mut creation = Value::Null;
     let mut creation_complete = false;
+    let mut create_hour = None;
     let id = s.id(mint)?;
     if let Some(id) = id {
         for (_, data) in s.token_days(id, "curves", since / HOUR / 24, until / HOUR / 24)? {
@@ -1177,12 +1347,25 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
                         created = row["timestamp"].as_i64();
                         creation = creation_of(row);
                         creation_complete = ops::row_ops(row, &mut Vec::new()).skipped_ops == 0;
+                        create_hour = Some(hour);
                         break 'find;
                     }
                 }
             }
         }
     }
+    // Names of the creation: its hour's `tokens.t2`.
+    if let Some(hour) = create_hour
+        && let Some(e) = hour_names(s, hour, mint)?
+        && let Some(c) = creation.as_object_mut()
+    {
+        let seen = e.creation.as_ref().unwrap_or(&e.latest);
+        c.insert("name".into(), seen.names.name.clone().into());
+        c.insert("symbol".into(), seen.names.symbol.clone().into());
+        c.insert("uri".into(), seen.names.uri.clone().into());
+    }
+    let postings = token_postings(s, mint, since, until)?;
+    let metadata = latest_metadata(s, open, &live, mint, &postings)?;
     // Open hours follow the sealed ones; their rows are counted once, by journal hour.
     if let Some(o) = open.filter(|_| !live.hours.is_empty()) {
         let summary = o.summary(&live.hours, mint);
@@ -1228,6 +1411,6 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
         "known":id.is_some() || created.is_some() || v.buys + v.sells > 0,"asOfMs":as_of,
         "scope":if live_until.is_some() {"retained_sealed_and_open_hours"} else {"retained_sealed_hours"},"coverage":cov,"partial":cov["complete"]!=true,
         "sinceCreation":{"complete":complete,"createdMs":created,"reason":if complete {None}else{Some("creation, retained hours or collection coverage incomplete")}},
-        "creation":creation}),
+        "creation":creation,"metadata":metadata}),
     )
 }

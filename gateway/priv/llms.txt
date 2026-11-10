@@ -242,7 +242,10 @@ export default defineProgram({
   are in no token read. Pumpfun
   `quoteAmount` excludes fees; compute execution prices from reserves and
   `poolFeeBps`. `tokenTotals` has `creation` (`timeMs`, `slot`, `signer`,
-  `creator`, `pool`, `initialBuyRaw`).
+  `creator`, `pool`, `initialBuyRaw`, and its `name`/`symbol`/`uri`) and
+  `metadata` (`TokenMetadata`: latest `name`, `symbol`, `uri`, `supply`,
+  `decimals`, authorities, quote metadata, `asOfMs`, `source`,
+  `namesTruncated`; names cut at 128/64/512 UTF-8 bytes), or `null`.
 - `ctx.data.tokenTotals(mint, {quote?})` and `ctx.data.volumeSearch(params)`
   keep the JSON of `/v1/tokens/{mint}/totals` and `/v1/volume/search`.
 - Helpers: `compareChainOrder`, `OrderFlag`, `tradeId`, `tradeAt`, `addressAt`, `addressIndex`, `mintOf`,
