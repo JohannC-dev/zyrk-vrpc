@@ -323,74 +323,128 @@ export interface ExecutionInfo {
   readonly attempt: number;
 }
 
-/** What `put`, `stat` and `list` answer for one stored item. */
-export interface StorageStat {
-  readonly key: string;
-  /** Bytes of the value. */
-  readonly size: number;
-  /** Last write (ms since epoch). Reads do not change it. */
-  readonly writtenAt: number;
-  /** `writtenAt` + the area's lifetime: the item is gone after it. */
-  readonly expiresAt: number;
-  /** Changes at every write of this key. */
-  readonly version: string;
+// ---------------------------------------------------------------- storage --
+// Shaped like Lakebed's storage (`StorageProvider`, `StorageErrorCode`,
+// `StorageLedgerUsage`), with TTL areas and a few helpers on top.
+
+/** Lakebed's `StoragePutOptions` (every field optional here). */
+export interface StoragePutOptions {
+  /** `type/subtype`; parameters are dropped. Default: `text/plain` for a string, else `application/octet-stream`. */
+  readonly contentType?: string;
+  /** Up to 16 entries; names `[a-z0-9-]{1,64}`, values printable ASCII (≤ 1024). Served as `x-meta-<name>` over HTTP. */
+  readonly metadata?: Readonly<Record<string, string>>;
+  /** Fail with `already_exists` instead of replacing an object. */
+  readonly ifAbsent?: boolean;
 }
 
-/** Usage of one storage area by the whole account. */
+/** Lakebed's `StorageObjectHead`, plus where the object stands in time. */
+export interface StorageObjectHead {
+  readonly key: string;
+  readonly size: number;
+  readonly contentType: string;
+  readonly metadata: Readonly<Record<string, string>>;
+  /** ISO 8601 of the last write. */
+  readonly lastModified: string;
+  /** Last write (ms since epoch). Reads do not change it. */
+  readonly writtenAt: number;
+  /** `writtenAt` + the area's lifetime: the object is gone after it. */
+  readonly expiresAt: number;
+  /** Changes at every write (HTTP `ETag`). */
+  readonly etag: string;
+}
+
+/** Lakebed's `StorageReadResult`. With a range, `body` is that range and `size` the whole object's. */
+export interface StorageReadResult extends StorageObjectHead {
+  readonly body: Uint8Array;
+}
+
+/** Lakebed's `StorageObjectSummary` (what `list` answers), plus expiry. */
+export interface StorageObjectSummary {
+  readonly key: string;
+  readonly size: number;
+  readonly contentType: string;
+  readonly lastModified: string;
+  readonly expiresAt: number;
+}
+
+/** Lakebed's `StorageLedgerUsage` for one area of the account, with its limits. */
 export interface StorageUsage {
   readonly area: "short" | "long";
-  readonly bytesUsed: number;
-  readonly items: number;
+  readonly initialized: boolean;
+  /** committed + reserved + uncertain + deleting: what the quota counts. */
+  readonly usedBytes: number;
+  readonly reservedBytes: number;
+  /** Uploads in progress. */
+  readonly uncertainBytes: number;
+  readonly committedBytes: number;
+  readonly deletingBytes: number;
+  readonly objects: number;
+  readonly reservations: readonly {
+    readonly key: string;
+    readonly size: number;
+    readonly state: "reserved" | "writing" | "deleting";
+    readonly updatedAt: string;
+  }[];
   readonly quotaBytes: number;
-  /** Lifetime of an item after its last write. */
+  /** Lifetime of an object after its last write. */
   readonly ttlMs: number;
-  readonly maxValueBytes: number;
+  readonly maxObjectBytes: number;
 }
 
 /** Bytes to store: a string is stored as UTF-8. */
-export type StorageValue = Uint8Array | ArrayBuffer | ArrayBufferView | string;
+export type StorageBody = Uint8Array | ArrayBuffer | ArrayBufferView | string;
 
-/** Writes one value piece by piece; nothing is visible before `close()`. */
+/** Writes one object piece by piece; nothing is visible before `close()`. */
 export interface StorageWriter {
-  write(chunk: StorageValue): Promise<void>;
-  /** Makes the value visible (replacing any previous one). */
-  close(): Promise<StorageStat>;
+  write(chunk: StorageBody): Promise<void>;
+  /** Makes the object visible (replacing any previous one). */
+  close(): Promise<StorageObjectHead>;
   /** Drops what was written (also done when the execution ends). */
   abort(): Promise<void>;
 }
 
 /**
- * One storage area of the account, shared by all its programs. Keys are 1 to
- * 512 bytes of UTF-8 without control characters (`/` is an ordinary
- * character: use it for prefixes). Each item expires a fixed time after its
- * last write; reads do not extend it. Writes are immediate and not undone if
- * the execution fails afterwards.
+ * One storage area of the account, shared by all its programs and readable
+ * over HTTP (`/v1/functions/storage/{area}/{key}`). Keys are 1 to 512 bytes
+ * of UTF-8 without control characters (`/` is an ordinary character: use it
+ * for prefixes). Each object expires a fixed time after its last write;
+ * reads do not extend it. Writes are immediate and not undone if the
+ * execution fails afterwards.
  */
 export interface StorageArea {
-  /**
-   * The value, or `null` when absent or expired. `offset`/`length` read a
-   * range only (for values too large to hold at once).
-   */
+  /** Lakebed's `put`. Answers the new head. */
+  put(
+    key: string,
+    body: StorageBody,
+    options?: StoragePutOptions,
+  ): Promise<StorageObjectHead>;
+  /** Lakebed's `get`; `range` reads part of a large object. `null` when absent or expired. */
   get(
     key: string,
     range?: { offset?: number; length?: number },
-  ): Promise<Uint8Array | null>;
-  /** The value decoded as UTF-8. */
+  ): Promise<StorageReadResult | null>;
+  head(key: string): Promise<StorageObjectHead | null>;
+  /** Idempotent. */
+  delete(key: string): Promise<void>;
+  /**
+   * Lakebed's `list`: keys starting with `prefix`, in byte order, at most
+   * `maxObjects` (1000). For the next page, pass the last key as `after`.
+   */
+  list(
+    prefix?: string,
+    options?: { maxObjects?: number; after?: string },
+  ): Promise<StorageObjectSummary[]>;
+  usage(): Promise<StorageUsage>;
+  /** Helpers. */
   getText(key: string): Promise<string | null>;
   getJSON(key: string): Promise<Json>;
-  put(key: string, value: StorageValue): Promise<StorageStat>;
-  putJSON(key: string, value: JsonInput): Promise<StorageStat>;
-  writer(key: string): Promise<StorageWriter>;
-  /** `true` when the key existed. */
-  delete(key: string): Promise<boolean>;
-  stat(key: string): Promise<StorageStat | null>;
-  /** Keys in byte order; pass `cursor` back for the next page (`null` at the end). */
-  list(options?: {
-    prefix?: string;
-    cursor?: string | null;
-    limit?: number;
-  }): Promise<{ items: StorageStat[]; cursor: string | null }>;
-  usage(): Promise<StorageUsage>;
+  /** Stored as `application/json`. */
+  putJSON(
+    key: string,
+    value: JsonInput,
+    options?: Omit<StoragePutOptions, "contentType">,
+  ): Promise<StorageObjectHead>;
+  writer(key: string, options?: StoragePutOptions): Promise<StorageWriter>;
 }
 
 export interface Context {
@@ -662,17 +716,41 @@ export type SdkErrorCode =
   | "subscription_limit"
   | "price_subscription_limit"
   | "output_limit"
-  // User storage (ctx.storage).
-  | "storage_quota_exceeded"
-  | "storage_value_too_large"
-  | "storage_io_limit"
-  | "storage_upload_limit"
-  | "storage_full"
-  | "storage_value_changed"
-  | "storage_unavailable"
-  | "storage_disabled"
+  // User storage (ctx.storage), Lakebed's codes then ours.
+  | StorageErrorCode
   // Anything newer: always compare to a string.
   | (string & {});
+
+/** Lakebed's `StorageErrorCode`, plus `already_exists`, `value_changed`, `io_limit`, `upload_limit`. */
+export type StorageErrorCode =
+  | "quota_exceeded"
+  | "too_large"
+  | "not_found"
+  | "invalid_request"
+  | "forbidden"
+  | "unavailable"
+  | "blocked_type"
+  | "already_exists"
+  | "value_changed"
+  | "io_limit"
+  | "upload_limit";
+
+/** HTTP status of each storage code (Lakebed's for its seven). */
+export const STORAGE_STATUS_BY_CODE: Readonly<
+  Record<StorageErrorCode, number>
+> = {
+  blocked_type: 415,
+  forbidden: 403,
+  invalid_request: 400,
+  not_found: 404,
+  quota_exceeded: 413,
+  too_large: 413,
+  unavailable: 503,
+  already_exists: 409,
+  value_changed: 409,
+  io_limit: 429,
+  upload_limit: 429,
+};
 
 /** Error thrown by a `ctx` call. `retryAfterMs` comes with `storage_busy`/`history_preparing`. */
 export interface SdkError extends Error {

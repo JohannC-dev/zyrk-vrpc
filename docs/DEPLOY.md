@@ -232,7 +232,7 @@ ne la déploie pas.
    | `FUNRUN_STORAGE_DIR` (`/data/funrun/storage`) | stockage utilisateur (`ctx.storage`) ; vide : désactivé |
    | `FUNRUN_STORAGE_SHORT_QUOTA_MB` (1024), `FUNRUN_STORAGE_SHORT_TTL_HOURS` (24) | espace `short` d'un compte et durée de vie après la dernière écriture |
    | `FUNRUN_STORAGE_LONG_QUOTA_MB` (500), `FUNRUN_STORAGE_LONG_TTL_HOURS` (168) | espace `long` |
-   | `FUNRUN_STORAGE_MAX_VALUE_MB` (64) | plus grosse valeur stockée |
+   | `FUNRUN_STORAGE_MAX_OBJECT_MB` (64) | plus gros objet stocké |
    | `FUNRUN_STORAGE_DISK_CAP_GB` (100), `FUNRUN_STORAGE_MIN_FREE_GB` (10) | plafond de tout le stockage utilisateur, et place libre minimale du volume : au-delà, les écritures échouent (`storage_full`) |
    | `FUNRUN_MEM_LIMIT` (6g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |
 
@@ -246,7 +246,9 @@ ne la déploie pas.
    **Stockage utilisateur** (`ctx.storage`) : même volume, dossier
    `/data/funrun/storage` (créé au démarrage, mode 0700, lisible par
    l'orchestrateur seul ; les sandboxes n'y ont jamais accès). Il contient un
-   index SQLite (`index.sqlite`) et un fichier par valeur. Capacité :
+   index SQLite (`index.sqlite`) et un fichier par objet. Accessible aussi par
+   HTTP via la passerelle (`/v1/functions/storage/*`, envois de 64 MiB au plus,
+   relayés par morceaux de 1 Mo sans tout garder en mémoire). Capacité :
    au pire 1,5 GiB par compte actif (1 GiB `short` + 500 MiB `long`), soit
    **150 GiB pour 100 comptes pleins** ; en pratique `short` se vide 24 h
    après la dernière écriture. Le plafond `FUNRUN_STORAGE_DISK_CAP_GB`

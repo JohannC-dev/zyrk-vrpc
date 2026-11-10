@@ -271,74 +271,109 @@
     });
   };
 
-  // User storage: one object per area. Values are bytes; strings and JSON
-  // are UTF-8 helpers. Large values move in 4 MiB chunks (one host op each),
-  // so a value never has to fit in one frame.
+  // User storage, shaped like Lakebed's StorageProvider: put(key, body,
+  // { contentType, metadata, ifAbsent }), get, head, delete, list(prefix,
+  // { maxObjects }), plus range reads, a chunked writer and text/JSON
+  // helpers. Bodies move in 4 MiB chunks (one host op each), so an object
+  // never has to fit in one frame.
   const CHUNK = 4 * 1024 * 1024;
   const U8 = Uint8Array;
+  const bad = (message) => fail("invalid_request", message);
   const bytesOf = (value) => {
     if (typeof value === "string") return N.encode(value);
     if (value instanceof ArrayBuffer) return new U8(value);
     if (ArrayBuffer.isView(value)) return new U8(value.buffer, value.byteOffset, value.byteLength);
-    throw fail("invalid_argument", "Expected a Uint8Array, an ArrayBuffer, a view or a string");
+    throw bad("Expected a Uint8Array, an ArrayBuffer, a view or a string");
   };
   const keyOf = (key) => {
-    if (typeof key !== "string") throw fail("invalid_argument", "A storage key is a string");
+    if (typeof key !== "string") throw bad("A storage key is a string");
     return key;
   };
-  const stat = (r) =>
-    freeze({ key: r.key, size: r.size, writtenAt: r.writtenAt, expiresAt: r.expiresAt, version: r.version });
+  // Each field is read once (see checkWindow).
+  const putOptions = (o, body) => {
+    if (o !== undefined && o !== null && typeOf(o) !== "object") throw bad("Options must be an object");
+    const rawType = o ? o.contentType : undefined;
+    const rawMeta = o ? o.metadata : undefined;
+    const ifAbsent = !!(o && o.ifAbsent);
+    if (rawType !== undefined && typeof rawType !== "string") throw bad("contentType must be a string");
+    const metadata = {};
+    if (rawMeta !== undefined && rawMeta !== null) {
+      if (typeOf(rawMeta) !== "object") throw bad("metadata must be an object of strings");
+      for (const name of Object.keys(rawMeta)) {
+        const value = rawMeta[name];
+        if (typeof value !== "string") throw bad("metadata values must be strings");
+        metadata[name] = value;
+      }
+    }
+    const contentType =
+      rawType !== undefined ? rawType : typeof body === "string" ? "text/plain; charset=utf-8" : null;
+    return { contentType, metadata, ifAbsent };
+  };
+  const head = (r) =>
+    freeze({
+      key: r.key,
+      size: r.size,
+      contentType: r.contentType,
+      metadata: freeze({ ...r.metadata }),
+      lastModified: r.lastModified,
+      writtenAt: r.writtenAt,
+      expiresAt: r.expiresAt,
+      etag: r.etag,
+    });
+  const summary = (r) =>
+    freeze({ key: r.key, size: r.size, contentType: r.contentType, lastModified: r.lastModified, expiresAt: r.expiresAt });
   const storageArea = (area) => {
-    const readRange = async (key, offset, length) => {
+    // `length` bytes from `offset` into one buffer of the final size: every
+    // chunk is decoded straight into it.
+    const read = async (key, offset, length) => {
       const first = await call({ StorageGet: { area, key, offset, length: length > CHUNK ? CHUNK : length } });
       if (first === null) return null;
       const end = Math.min(first.size, offset + length);
       const total = Math.max(0, end - first.offset);
-      // One buffer of the final size; every chunk is decoded straight into it.
       const out = new U8(total);
       let at = 0;
       let r = first;
       for (;;) {
         const n = N.b64decodeInto(r.data, out, at);
-        if (n < 0) throw fail("storage_unavailable", "Corrupt storage chunk");
+        if (n < 0) throw fail("unavailable", "Corrupt storage chunk");
         at += n;
         if (at >= total || n === 0) break;
         r = await call({
           StorageGet: { area, key, offset: first.offset + at, length: Math.min(CHUNK, total - at) },
         });
-        if (r === null || r.version !== first.version)
-          throw fail("storage_value_changed", "The value changed while it was read: read it again");
+        if (r === null || r.etag !== first.etag)
+          throw fail("value_changed", "The object changed while it was read: read it again");
       }
-      return at === total ? out : out.subarray(0, at);
+      return { first, body: at === total ? out : out.subarray(0, at) };
     };
-    const get = async (key, o) => {
+    const get = async (key, range) => {
       keyOf(key);
-      const offset = o && o.offset !== undefined ? o.offset : 0;
-      const length = o && o.length !== undefined ? o.length : Number.MAX_SAFE_INTEGER;
+      const offset = range && range.offset !== undefined ? range.offset : 0;
+      const length = range && range.length !== undefined ? range.length : Number.MAX_SAFE_INTEGER;
       if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0)
-        throw fail("invalid_argument", "offset and length must be non-negative integers");
-      return readRange(key, offset, length);
+        throw bad("offset and length must be non-negative integers");
+      const r = await read(key, offset, length);
+      if (r === null) return null;
+      return freeze({ ...head(r.first), body: r.body });
     };
-    const writer = async (key) => {
-      keyOf(key);
-      const upload = await call({ StorageUploadStart: { area, key } });
+    const openWriter = async (key, o) => {
+      const upload = await call({ StorageUploadStart: { area, key, options: o } });
       let done = false;
       const check = () => {
-        if (done) throw fail("invalid_argument", "This storage writer is closed");
+        if (done) throw bad("This storage writer is closed");
       };
       return freeze({
         write: async (value) => {
           check();
           const bytes = bytesOf(value);
           for (let at = 0; at < bytes.length; at += CHUNK) {
-            const part = bytes.subarray(at, at + CHUNK);
-            await call({ StorageUploadChunk: { upload, data: N.b64encode(part) } });
+            await call({ StorageUploadChunk: { upload, data: N.b64encode(bytes.subarray(at, at + CHUNK)) } });
           }
         },
         close: async () => {
           check();
           done = true;
-          return stat(await call({ StorageUploadCommit: { upload } }));
+          return head(await call({ StorageUploadCommit: { upload } }));
         },
         abort: async () => {
           if (done) return;
@@ -347,12 +382,13 @@
         },
       });
     };
-    const put = async (key, value) => {
+    const put = async (key, value, options) => {
       keyOf(key);
+      const o = putOptions(options, value);
       const bytes = bytesOf(value);
       if (bytes.length <= CHUNK)
-        return stat(await call({ StoragePut: { area, key, data: N.b64encode(bytes) } }));
-      const w = await writer(key);
+        return head(await call({ StoragePut: { area, key, data: N.b64encode(bytes), options: o } }));
+      const w = await openWriter(key, o);
       try {
         await w.write(bytes);
       } catch (e) {
@@ -361,45 +397,49 @@
       }
       return w.close();
     };
+    const writer = async (key, options) => openWriter(keyOf(key), putOptions(options, undefined));
     const textDecoder = new TextDecoder("utf-8", { fatal: true });
+    const getText = async (key) => {
+      const r = await get(key);
+      return r === null ? null : textDecoder.decode(r.body);
+    };
     return freeze({
-      get,
-      getText: async (key) => {
-        const bytes = await get(key);
-        return bytes === null ? null : textDecoder.decode(bytes);
-      },
-      getJSON: async (key) => {
-        const bytes = await get(key);
-        return bytes === null ? null : parse(textDecoder.decode(bytes));
-      },
       put,
-      putJSON: async (key, value) => {
+      get,
+      head: async (key) => {
+        const r = await call({ StorageHead: { area, key: keyOf(key) } });
+        return r === null ? null : head(r);
+      },
+      delete: async (key) => {
+        await call({ StorageDelete: { area, key: keyOf(key) } });
+      },
+      list: async (prefix, o) => {
+        const p = prefix === undefined || prefix === null ? "" : prefix;
+        if (typeof p !== "string") throw bad("prefix must be a string");
+        const max = o && o.maxObjects !== undefined ? o.maxObjects : null;
+        const after = o && o.after !== undefined && o.after !== null ? keyOf(o.after) : null;
+        if (max !== null && (!Number.isSafeInteger(max) || max < 1))
+          throw bad("maxObjects must be a positive integer");
+        const r = await call({ StorageList: { area, prefix: p, after, max_objects: max } });
+        return freeze(r.objects.map(summary));
+      },
+      usage: async () => freeze(await call({ StorageUsage: { area } })),
+      getText,
+      getJSON: async (key) => {
+        const text = await getText(key);
+        return text === null ? null : parse(text);
+      },
+      putJSON: async (key, value, options) => {
         let text;
         try {
           text = stringify(value);
         } catch (e) {
-          throw fail("invalid_argument", "Not JSON: " + StringCtor(e && e.message));
+          throw bad("Not JSON: " + StringCtor(e && e.message));
         }
-        if (text === undefined) throw fail("invalid_argument", "Not JSON");
-        return put(key, text);
+        if (text === undefined) throw bad("Not JSON");
+        return put(key, text, { ...(options || {}), contentType: "application/json" });
       },
       writer,
-      delete: (key) => call({ StorageDelete: { area, key: keyOf(key) } }),
-      stat: async (key) => {
-        const r = await call({ StorageStat: { area, key: keyOf(key) } });
-        return r === null ? null : stat(r);
-      },
-      list: async (o) => {
-        const prefix = o && o.prefix !== undefined ? o.prefix : "";
-        if (typeof prefix !== "string") throw fail("invalid_argument", "prefix must be a string");
-        const cursor = o && o.cursor !== undefined && o.cursor !== null ? keyOf(o.cursor) : null;
-        const limit = o && o.limit !== undefined ? o.limit : null;
-        if (limit !== null && (!Number.isSafeInteger(limit) || limit < 1))
-          throw fail("invalid_argument", "limit must be a positive integer");
-        const r = await call({ StorageList: { area, prefix, cursor, limit } });
-        return freeze({ items: r.items.map(stat), cursor: r.cursor });
-      },
-      usage: async () => freeze(await call({ StorageUsage: { area } })),
     });
   };
   const storage = freeze({ short: storageArea("short"), long: storageArea("long") });

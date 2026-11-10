@@ -984,6 +984,18 @@ impl Store {
         Ok(())
     }
 
+    /// Adds user storage bytes moved over HTTP (functions count theirs in
+    /// [`Store::measure`]) to the account's daily counters.
+    pub fn measure_storage(&self, account: &str, read: u64, written: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO measurements(account,day,storage_read,storage_written) VALUES(?,?,?,?)
+               ON CONFLICT(account,day) DO UPDATE SET storage_read=storage_read+excluded.storage_read,
+               storage_written=storage_written+excluded.storage_written",
+            params![account, utc_day(now_ms()), read as i64, written as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn measurements(&self, account: &str) -> Result<Value> {
         let mut stmt = self.conn.prepare(
             "SELECT day,attempts,cpu,wall,reads,outputs,read_ms,storage_read,storage_written

@@ -260,14 +260,16 @@ pub enum HostOp {
         value: Value,
     },
     /// User storage (`ctx.storage.short` / `ctx.storage.long`), served by
-    /// the orchestrator for the sandbox's account only. Binary data is
-    /// [`crate::b64`] in `data` fields, at most [`STORAGE_CHUNK_BYTES`]
-    /// decoded bytes per op. See `docs/FUNRUN_V2.md`, section User storage.
+    /// the orchestrator for the sandbox's account only, shaped like Lakebed's
+    /// `StorageProvider`. Binary data is [`crate::b64`] in `data` fields, at
+    /// most [`STORAGE_CHUNK_BYTES`] decoded bytes per op. See
+    /// `docs/FUNRUN_V2.md`, section User storage.
     ///
-    /// Answered with `null` (absent or expired) or
-    /// `{data, offset, size, writtenAt, expiresAt}`: `length` bytes (default
-    /// and maximum [`STORAGE_CHUNK_BYTES`]) from `offset`, `size` being the
-    /// whole value's. Reads never extend the expiry.
+    /// Answered with `null` (absent or expired) or the head
+    /// (`{key, size, contentType, metadata, lastModified, writtenAt,
+    /// expiresAt, etag}`) plus `offset` and `data`: `length` bytes (default
+    /// and maximum [`STORAGE_CHUNK_BYTES`]) from `offset`. Reads never extend
+    /// the expiry.
     StorageGet {
         area: StorageArea,
         key: String,
@@ -276,20 +278,29 @@ pub enum HostOp {
         #[serde(default)]
         length: Option<u64>,
     },
-    /// Writes a whole value of at most [`STORAGE_CHUNK_BYTES`]; answered
-    /// with its stat (`{key, size, writtenAt, expiresAt}`).
+    /// The head, or `null`.
+    StorageHead {
+        area: StorageArea,
+        key: String,
+    },
+    /// Writes a whole object of at most [`STORAGE_CHUNK_BYTES`]; answered
+    /// with its head.
     StoragePut {
         area: StorageArea,
         key: String,
         data: String,
+        #[serde(default)]
+        options: StoragePutOptions,
     },
-    /// Larger values: start an upload (answered with its id), send chunks
-    /// in order, then commit (answered with the stat). Nothing is visible
-    /// before the commit; an upload not committed when the execution ends
-    /// is dropped.
+    /// Larger objects: start an upload (answered with its id), send chunks
+    /// in order, then commit (answered with the head). Nothing is visible
+    /// before the commit; an upload not committed when the execution ends is
+    /// cancelled.
     StorageUploadStart {
         area: StorageArea,
         key: String,
+        #[serde(default)]
+        options: StoragePutOptions,
     },
     StorageUploadChunk {
         upload: String,
@@ -301,33 +312,41 @@ pub enum HostOp {
     StorageUploadAbort {
         upload: String,
     },
-    /// Answered with `true` when the key existed.
+    /// Idempotent; answered with `null`.
     StorageDelete {
         area: StorageArea,
         key: String,
     },
-    /// Answered with `{items: [{key, size, writtenAt, expiresAt}], cursor}`
-    /// in key order, `cursor` (`null` at the end) to pass back for the next
-    /// page.
+    /// Answered with `{objects: [{key, size, contentType, lastModified,
+    /// expiresAt}], cursor}` in key order; pass `cursor` back as `after`
+    /// (`null` at the end).
     StorageList {
         area: StorageArea,
         #[serde(default)]
         prefix: String,
         #[serde(default)]
-        cursor: Option<String>,
+        after: Option<String>,
         #[serde(default)]
-        limit: Option<u32>,
+        max_objects: Option<u32>,
     },
-    /// Answered with the stat, or `null`.
-    StorageStat {
-        area: StorageArea,
-        key: String,
-    },
-    /// Answered with `{area, bytesUsed, quotaBytes, items, ttlMs,
-    /// maxValueBytes}`.
+    /// Answered with the ledger usage of the area (`usedBytes`,
+    /// `reservedBytes`, `uncertainBytes`, `committedBytes`, `deletingBytes`,
+    /// `reservations`) and its limits.
     StorageUsage {
         area: StorageArea,
     },
+}
+
+/// Lakebed's `StoragePutOptions`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoragePutOptions {
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+    #[serde(default)]
+    pub if_absent: bool,
 }
 
 /// The two storage areas of an account (quotas and lifetimes are the

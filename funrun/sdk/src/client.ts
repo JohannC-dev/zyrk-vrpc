@@ -398,8 +398,17 @@ const runPromise = async <A, E>(
  */
 export class FunctionsClient {
   private readonly client: ZyrkClientService;
+  private readonly config: ClientConfig;
   constructor(config: ClientConfig) {
     this.client = make(config);
+    this.config = config;
+  }
+  /**
+   * What functions stored in `ctx.storage.short` / `ctx.storage.long`, over
+   * HTTP (no WebSocket needed). Same shapes as in functions.
+   */
+  storage(area: "short" | "long"): HttpStorageArea {
+    return httpStorageArea(this.config, area);
   }
   request(
     method: string,
@@ -473,3 +482,194 @@ export class FunctionsClient {
     return runPromise(this.client.measurements(), signal);
   }
 }
+
+// ---------------------------------------------------------------- storage --
+
+/** Lakebed's `StorageObjectHead` as the HTTP headers describe it. */
+export interface HttpStorageHead {
+  readonly key: string;
+  readonly size: number;
+  readonly contentType: string;
+  readonly metadata: Readonly<Record<string, string>>;
+  readonly lastModified: string;
+  /** ISO 8601 (`x-expires-at`). */
+  readonly expiresAt: string;
+  readonly etag: string;
+}
+
+export interface HttpStorageObject extends HttpStorageHead {
+  readonly body: Uint8Array;
+}
+
+/** `ctx.storage` of the account, seen from outside over HTTP. */
+export interface HttpStorageArea {
+  /** `null` when absent or expired; `range` sends `Range: bytes=…`. */
+  get(
+    key: string,
+    options?: { offset?: number; length?: number; signal?: AbortSignal },
+  ): Promise<HttpStorageObject | null>;
+  head(key: string, signal?: AbortSignal): Promise<HttpStorageHead | null>;
+  /** Uploads a dataset for functions to read (`ifAbsent`: `If-None-Match: *`). */
+  put(
+    key: string,
+    body: Uint8Array | ArrayBuffer | string | Blob,
+    options?: {
+      contentType?: string;
+      metadata?: Record<string, string>;
+      ifAbsent?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<Json>;
+  delete(key: string, signal?: AbortSignal): Promise<void>;
+  list(
+    prefix?: string,
+    options?: { cursor?: string | null; limit?: number; signal?: AbortSignal },
+  ): Promise<{ objects: Json[]; cursor: string | null }>;
+  usage(signal?: AbortSignal): Promise<Json>;
+}
+
+/**
+ * The path of a key: each `/`-separated part percent-encoded. Empty, `.`
+ * and `..` parts cannot travel in a URL, so such keys are refused here
+ * (they stay usable from functions).
+ */
+export const storageKeyPath = (key: string): string => {
+  const parts = key.split("/");
+  if (key === "" || parts.some((p) => p === "" || p === "." || p === ".."))
+    throw new ApiError({
+      status: 400,
+      code: "invalid_request",
+      message: "Over HTTP, a key cannot have empty, '.' or '..' parts",
+      body: null,
+    });
+  return parts.map(encodeURIComponent).join("/");
+};
+
+const httpStorageArea = (
+  config: ClientConfig,
+  area: "short" | "long",
+): HttpStorageArea => {
+  const base = `${config.url.replace(/\/$/, "")}/v1/functions/storage/`;
+  const call = async (
+    method: string,
+    path: string,
+    init: {
+      headers?: Record<string, string>;
+      body?: BodyInit;
+      signal?: AbortSignal;
+    } = {},
+  ) => {
+    const url = base + path;
+    try {
+      return await fetch(url, {
+        method,
+        headers: { authorization: `Bearer ${config.apiKey}`, ...init.headers },
+        ...(init.body === undefined ? {} : { body: init.body }),
+        redirect: "error",
+        ...(init.signal ? { signal: init.signal } : {}),
+      });
+    } catch (cause) {
+      throw new NetworkError({
+        url,
+        message: `${method} ${url}: ${messageOf(cause)}`,
+        cause,
+      });
+    }
+  };
+  const fail = async (response: Response): Promise<never> => {
+    const text = await response.text();
+    throw apiError(
+      response.status,
+      Option.getOrElse(parseJson(text), () => text),
+    );
+  };
+  const json = async (response: Response): Promise<Json> => {
+    if (!response.ok) return fail(response);
+    return (await response.json()) as Json;
+  };
+  const headOf = (key: string, response: Response): HttpStorageHead => {
+    const h = response.headers;
+    const metadata: Record<string, string> = {};
+    h.forEach((value, name) => {
+      if (name.startsWith("x-meta-")) metadata[name.slice(7)] = value;
+    });
+    const range = h.get("content-range");
+    const total = range
+      ? Number(range.split("/")[1])
+      : Number(h.get("content-length") ?? 0);
+    return {
+      key,
+      size: total,
+      contentType: h.get("content-type") ?? "application/octet-stream",
+      metadata,
+      lastModified: h.get("last-modified") ?? "",
+      expiresAt: h.get("x-expires-at") ?? "",
+      etag: (h.get("etag") ?? "").replace(/^"|"$/g, ""),
+    };
+  };
+  const objectPath = (key: string) => `${area}/${storageKeyPath(key)}`;
+  return {
+    get: async (key, options = {}) => {
+      const headers: Record<string, string> = {};
+      if (options.offset !== undefined || options.length !== undefined) {
+        const start = options.offset ?? 0;
+        headers.range =
+          options.length === undefined
+            ? `bytes=${start}-`
+            : `bytes=${start}-${start + options.length - 1}`;
+      }
+      const response = await call("GET", objectPath(key), {
+        headers,
+        signal: options.signal,
+      });
+      if (response.status === 404) return null;
+      if (!response.ok) return fail(response);
+      return {
+        ...headOf(key, response),
+        body: new Uint8Array(await response.arrayBuffer()),
+      };
+    },
+    head: async (key, signal) => {
+      const response = await call("HEAD", objectPath(key), { signal });
+      if (response.status === 404) return null;
+      if (!response.ok) return fail(response);
+      return headOf(key, response);
+    },
+    put: async (key, body, options = {}) => {
+      const headers: Record<string, string> = {
+        "content-type":
+          options.contentType ??
+          (typeof body === "string"
+            ? "text/plain; charset=utf-8"
+            : "application/octet-stream"),
+      };
+      for (const [name, value] of Object.entries(options.metadata ?? {}))
+        headers[`x-meta-${name}`] = value;
+      if (options.ifAbsent) headers["if-none-match"] = "*";
+      return json(
+        await call("PUT", objectPath(key), {
+          headers,
+          body: body as BodyInit,
+          signal: options.signal,
+        }),
+      );
+    },
+    delete: async (key, signal) => {
+      const response = await call("DELETE", objectPath(key), { signal });
+      if (!response.ok) await fail(response);
+    },
+    list: async (prefix = "", options = {}) => {
+      const query = new URLSearchParams({ prefix });
+      if (options.cursor) query.set("cursor", options.cursor);
+      if (options.limit !== undefined)
+        query.set("limit", String(options.limit));
+      return (await json(
+        await call("GET", `${area}?${query}`, { signal: options.signal }),
+      )) as {
+        objects: Json[];
+        cursor: string | null;
+      };
+    },
+    usage: async (signal) => json(await call("GET", "usage", { signal })),
+  };
+};

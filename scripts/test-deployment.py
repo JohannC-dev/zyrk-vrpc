@@ -61,7 +61,7 @@ assert tunables == {'FUNRUN_MAX_SANDBOXES', 'FUNRUN_MAX_RUNNING', 'FUNRUN_SANDBO
                     'FUNRUN_EXEC_WALL_MS', 'FUNRUN_EXEC_HEAP_MB', 'FUNRUN_MEM_LIMIT', 'FUNRUN_CPUS',
                     'FUNRUN_EXEC_STORAGE_MB', 'FUNRUN_STORAGE_DIR', 'FUNRUN_STORAGE_SHORT_QUOTA_MB',
                     'FUNRUN_STORAGE_SHORT_TTL_HOURS', 'FUNRUN_STORAGE_LONG_QUOTA_MB', 'FUNRUN_STORAGE_LONG_TTL_HOURS',
-                    'FUNRUN_STORAGE_MAX_VALUE_MB', 'FUNRUN_STORAGE_DISK_CAP_GB', 'FUNRUN_STORAGE_MIN_FREE_GB'}, tunables
+                    'FUNRUN_STORAGE_MAX_OBJECT_MB', 'FUNRUN_STORAGE_DISK_CAP_GB', 'FUNRUN_STORAGE_MIN_FREE_GB'}, tunables
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']
 assert 'no-new-privileges:true' in runtime['security_opt']

@@ -219,15 +219,23 @@ export default defineProgram({
 - `ctx.state.get/set/delete` (32 MiB per program), `ctx.subscriptions.set/remove`,
   `ctx.invoke`, `ctx.emit`, `ctx.log`. Limits per execution: 10 s CPU, 60 s
   wall, 256 MiB heap, 64 KiB output, bundle ≤ 1 MiB.
-- Files of the account (functions only, not HTTP): `ctx.storage.short` (1 GiB,
-  each item expires 24 h after its last write) and `ctx.storage.long` (500 MiB,
-  7 days); reads do not extend expiry. `get(key, {offset?, length?})` →
-  `Uint8Array | null`, `put(key, bytes | string)`, `getJSON`/`putJSON`,
-  `getText`, `writer(key)` (`write`, `close`), `delete`, `stat`,
-  `list({prefix, cursor, limit})` → `{items, cursor}`, `usage()`. Keys: 1–512
-  bytes UTF-8; values ≤ 64 MiB; 1 GiB read + written per execution. Over
-  quota: `storage_quota_exceeded`. Writes are immediate and kept even if the
+- Files of the account: `ctx.storage.short` (1 GiB, each object expires 24 h
+  after its last write) and `ctx.storage.long` (500 MiB, 7 days); reads do
+  not extend expiry. Lakebed-style: `put(key, body, {contentType, metadata,
+  ifAbsent})`, `get(key, {offset?, length?})` → `{body, contentType,
+  metadata, size, expiresAt, etag} | null`, `head`, `delete`,
+  `list(prefix, {maxObjects, after})` → `[{key, size, contentType,
+  lastModified}]`, `usage()`; helpers `getJSON`/`putJSON`, `getText`,
+  `writer(key)`. Keys 1–512 bytes UTF-8; objects ≤ 64 MiB; 1 GiB read +
+  written per execution. Errors: `quota_exceeded`, `too_large`,
+  `invalid_request`, `blocked_type` (executables, HTML, scripts),
+  `already_exists`, `unavailable`. Writes are immediate and kept even if the
   execution fails.
+- The same objects over HTTP with the API key (no WebSocket needed):
+  `GET|HEAD|PUT|DELETE /v1/functions/storage/{short|long}/{key}` (`Range`,
+  `If-None-Match`, `x-meta-*` headers, `x-expires-at`; `PUT` needs
+  `content-length` ≤ 64 MiB), `GET /v1/functions/storage/{area}?prefix=&cursor=&limit=`
+  → `{objects, cursor}`, `GET /v1/functions/storage/usage`.
 - HTTP without SDK, under `/v1/functions/`: `PUT programs/{prog}` `{code, force}`,
   `POST programs/{prog}/invoke` `{function, args, requestId}` → `{id}`,
   `GET executions/{id}`, `POST executions/{id}/ack`, `POST executions/{id}/cancel`.

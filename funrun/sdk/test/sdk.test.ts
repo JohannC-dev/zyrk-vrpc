@@ -174,7 +174,7 @@ const rejects = async (source: string, pattern: RegExp) => {
 
 test("types: a full 0.2 program type-checks", async () => {
   await accepts(`
-    import { defineProgram, tradeId, type HourBatch, type JobResult, type StorageStat } from "@johannc-dev/zyrk";
+    import { defineProgram, tradeId, type HourBatch, type JobResult, type StorageObjectHead, type StorageReadResult, type StorageObjectSummary } from "@johannc-dev/zyrk";
     export default defineProgram({
       stateVersion: 1,
       migration: "migrate",
@@ -202,16 +202,23 @@ test("types: a full 0.2 program type-checks", async () => {
           await ctx.state.set("k", { n: results.length, maybe: undefined });
           await ctx.subscriptions.set("t", { function: "on", trigger: { kind: "trade", wallet: "w" }, recovery: "latest" });
           await ctx.emit({ totals });
-          const put: StorageStat = await ctx.storage.short.put("bt/" + id, new Uint8Array([1]));
-          const bytes: Uint8Array | null = await ctx.storage.long.get(put.key, { offset: 0, length: 1 });
+          const put: StorageObjectHead = await ctx.storage.short.put("bt/" + id, new Uint8Array([1]), {
+            contentType: "application/x-backtest",
+            metadata: { run: "1" },
+            ifAbsent: true,
+          });
+          const read: StorageReadResult | null = await ctx.storage.long.get(put.key, { offset: 0, length: 1 });
+          void read?.body.byteLength; void read?.metadata.run;
           await ctx.storage.long.putJSON("cfg", { a: 1 });
           const cfg = await ctx.storage.long.getJSON("cfg");
-          const w = await ctx.storage.short.writer("big");
+          const w = await ctx.storage.short.writer("big", { contentType: "text/csv" });
           await w.write("text"); await w.write(new ArrayBuffer(2));
-          const page = await ctx.storage.short.list({ prefix: "bt/", cursor: null, limit: 10 });
-          const used: number = (await ctx.storage.short.usage()).bytesUsed;
-          void bytes; void cfg; void page.items[0]?.expiresAt; void used; void (await w.close()).size;
-          void (await ctx.storage.short.delete("big")); void (await ctx.storage.short.stat("x"))?.version;
+          const listed: StorageObjectSummary[] = await ctx.storage.short.list("bt/", { maxObjects: 10, after: "bt/0" });
+          const u = await ctx.storage.short.usage();
+          const used: number = u.usedBytes + u.reservedBytes + u.uncertainBytes + u.committedBytes + u.deletingBytes;
+          void cfg; void listed[0]?.lastModified; void used; void (await w.close()).etag;
+          const gone: void = await ctx.storage.short.delete("big"); void gone;
+          void (await ctx.storage.short.head("x"))?.contentType;
           console.log(new TextEncoder().encode("x"), structuredClone({ a: 1 }));
           crypto.getRandomValues(new Uint8Array(4));
           return ctx.jobs.continue({ cursor: ctx.execution.workflow });
@@ -227,7 +234,7 @@ test("types: storage values are bytes or strings, not arbitrary objects", async 
      export default defineProgram({ functions: { async f(ctx) {
        await ctx.storage.short.put("k", { a: 1 });
      } } });`,
-    /'a' does not exist in type 'Uint8Array/,
+    /'a' does not exist in type 'Uint8Array|not assignable to parameter of type 'StorageBody'/,
   );
   await rejects(
     `import { defineProgram } from "@johannc-dev/zyrk";
@@ -235,6 +242,30 @@ test("types: storage values are bytes or strings, not arbitrary objects", async 
        await ctx.storage.medium.put("k", "v");
      } } });`,
     /Property 'medium' does not exist/,
+  );
+});
+
+test("storage error codes carry Lakebed's HTTP statuses", async () => {
+  const { STORAGE_STATUS_BY_CODE } = await import("../dist/sdk.js");
+  assert.deepEqual(
+    {
+      quota_exceeded: STORAGE_STATUS_BY_CODE.quota_exceeded,
+      too_large: STORAGE_STATUS_BY_CODE.too_large,
+      not_found: STORAGE_STATUS_BY_CODE.not_found,
+      invalid_request: STORAGE_STATUS_BY_CODE.invalid_request,
+      forbidden: STORAGE_STATUS_BY_CODE.forbidden,
+      unavailable: STORAGE_STATUS_BY_CODE.unavailable,
+      blocked_type: STORAGE_STATUS_BY_CODE.blocked_type,
+    },
+    {
+      quota_exceeded: 413,
+      too_large: 413,
+      not_found: 404,
+      invalid_request: 400,
+      forbidden: 403,
+      unavailable: 503,
+      blocked_type: 415,
+    },
   );
 });
 

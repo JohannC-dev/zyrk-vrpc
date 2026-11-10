@@ -14,8 +14,9 @@ import type {
   JobResult,
   Program,
   StorageArea,
-  StorageStat,
-  StorageValue,
+  StorageBody,
+  StorageObjectHead,
+  StoragePutOptions,
 } from "../dist/sdk.js";
 import { storageLimits } from "../dist/limits.js";
 
@@ -129,48 +130,110 @@ export interface FakeWorld {
   storage?: Context["storage"];
 }
 
-const toBytes = (v: StorageValue): Uint8Array =>
+const toBytes = (v: StorageBody): Uint8Array =>
   typeof v === "string"
     ? new TextEncoder().encode(v)
     : v instanceof ArrayBuffer
       ? new Uint8Array(v)
       : new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice();
 
-/** An in-memory `ctx.storage` area (no quota, no expiry). */
+/** An in-memory `ctx.storage` area, Lakebed's `MemoryStorageProvider` with our shape (no quota, no expiry). */
 export function memoryStorageArea(
   area: "short" | "long",
-  items = new Map<string, { data: Uint8Array; stat: StorageStat }>(),
+  objects = new Map<string, { body: Uint8Array; head: StorageObjectHead }>(),
 ): StorageArea {
-  let version = 0;
-  const store = (key: string, data: Uint8Array): StorageStat => {
-    const stat = {
+  let etag = 0;
+  const store = (
+    key: string,
+    body: Uint8Array,
+    o: StoragePutOptions = {},
+    fallback = "application/octet-stream",
+  ): StorageObjectHead => {
+    if (o.ifAbsent && objects.has(key))
+      throw Object.assign(new Error("exists"), { code: "already_exists" });
+    const head = {
       key,
-      size: data.length,
+      size: body.length,
+      contentType: o.contentType ?? fallback,
+      metadata: { ...o.metadata },
+      lastModified: new Date(0).toISOString(),
       writtenAt: 0,
       expiresAt: 1,
-      version: String(++version),
+      etag: String(++etag),
     };
-    items.set(key, { data, stat });
-    return stat;
+    objects.set(key, { body, head });
+    return head;
   };
   const self: StorageArea = {
+    put: async (key, body, o) =>
+      store(
+        key,
+        toBytes(body),
+        o,
+        typeof body === "string" ? "text/plain; charset=utf-8" : undefined,
+      ),
     get: async (key, range) => {
-      const item = items.get(key);
-      if (!item) return null;
+      const object = objects.get(key);
+      if (!object) return null;
       const offset = range?.offset ?? 0;
-      return item.data.slice(offset, offset + (range?.length ?? Infinity));
+      return {
+        ...object.head,
+        body: object.body.slice(offset, offset + (range?.length ?? Infinity)),
+      };
+    },
+    head: async (key) => objects.get(key)?.head ?? null,
+    delete: async (key) => void objects.delete(key),
+    list: async (prefix = "", o) =>
+      [...objects.values()]
+        .map((x) => x.head)
+        .filter(
+          (h) =>
+            h.key.startsWith(prefix) &&
+            (o?.after === undefined || h.key > o.after),
+        )
+        .sort((a, b) => (a.key < b.key ? -1 : 1))
+        .slice(0, o?.maxObjects ?? storageLimits.maxList)
+        .map(({ key, size, contentType, lastModified, expiresAt }) => ({
+          key,
+          size,
+          contentType,
+          lastModified,
+          expiresAt,
+        })),
+    usage: async () => {
+      const bytes = [...objects.values()].reduce((n, x) => n + x.head.size, 0);
+      return {
+        area,
+        initialized: true,
+        usedBytes: bytes,
+        reservedBytes: 0,
+        uncertainBytes: 0,
+        committedBytes: bytes,
+        deletingBytes: 0,
+        objects: objects.size,
+        reservations: [],
+        quotaBytes:
+          storageLimits[
+            area === "short" ? "shortQuotaBytes" : "longQuotaBytes"
+          ],
+        ttlMs: storageLimits[area === "short" ? "shortTtlMs" : "longTtlMs"],
+        maxObjectBytes: storageLimits.maxObjectBytes,
+      };
     },
     getText: async (key) => {
-      const b = await self.get(key);
-      return b && new TextDecoder().decode(b);
+      const object = await self.get(key);
+      return object && new TextDecoder().decode(object.body);
     },
     getJSON: async (key) => {
-      const t = await self.getText(key);
-      return t === null ? null : (JSON.parse(t) as Json);
+      const text = await self.getText(key);
+      return text === null ? null : (JSON.parse(text) as Json);
     },
-    put: async (key, value) => store(key, toBytes(value)),
-    putJSON: async (key, value) => store(key, toBytes(JSON.stringify(value))),
-    writer: async (key) => {
+    putJSON: async (key, value, o) =>
+      store(key, toBytes(JSON.stringify(value)), {
+        ...o,
+        contentType: "application/json",
+      }),
+    writer: async (key, o) => {
       const parts: Uint8Array[] = [];
       return {
         write: async (chunk) => void parts.push(toBytes(chunk)),
@@ -178,29 +241,11 @@ export function memoryStorageArea(
           const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
           let at = 0;
           for (const p of parts) (out.set(p, at), (at += p.length));
-          return store(key, out);
+          return store(key, out, o);
         },
         abort: async () => void (parts.length = 0),
       };
     },
-    delete: async (key) => items.delete(key),
-    stat: async (key) => items.get(key)?.stat ?? null,
-    list: async (o) => ({
-      items: [...items.values()]
-        .map((i) => i.stat)
-        .filter((s) => s.key.startsWith(o?.prefix ?? ""))
-        .sort((a, b) => (a.key < b.key ? -1 : 1)),
-      cursor: null,
-    }),
-    usage: async () => ({
-      area,
-      bytesUsed: [...items.values()].reduce((n, i) => n + i.stat.size, 0),
-      items: items.size,
-      quotaBytes:
-        storageLimits[area === "short" ? "shortQuotaBytes" : "longQuotaBytes"],
-      ttlMs: storageLimits[area === "short" ? "shortTtlMs" : "longTtlMs"],
-      maxValueBytes: storageLimits.maxValueBytes,
-    }),
   };
   return self;
 }

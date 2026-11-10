@@ -246,6 +246,20 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
         (Some("measurements"), 2) if method == Method::GET => {
             return Ok(reply(200, engine.db.tx(|s| s.measurements(&account))?));
         }
+        (Some("storage"), _) => {
+            let deadline = Instant::now() + Duration::from_millis(engine.options.storage.upload_ms);
+            return Ok(crate::storage_http::handle(
+                engine,
+                &account,
+                &method,
+                &path[2..],
+                query,
+                &parts.headers,
+                request_body,
+                deadline,
+            )
+            .await);
+        }
         (Some("programs"), _) => {
             return programs(api, &account, &method, &path, request_body, deadline).await;
         }

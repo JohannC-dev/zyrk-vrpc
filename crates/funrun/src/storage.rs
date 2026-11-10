@@ -1,37 +1,48 @@
-//! User storage (`ctx.storage.short` / `ctx.storage.long`): per-account
-//! key/value areas with a quota and a lifetime counted from each item's last
-//! write. Served by the orchestrator over the sandbox socket
-//! ([`funrun_proto::ipc::HostOp`] `Storage*`); sandboxes never see a path.
+//! User storage: per-account object areas (`short`, `long`) with a quota and
+//! a lifetime counted from each object's last write. Its surface follows
+//! Lakebed's storage (`lakebed/dist/storage.d.ts`): `put(key, body, {
+//! contentType, metadata, ifAbsent })`, `get`, `head`, `delete`, `list(prefix,
+//! { maxObjects })`, the same error codes ([`StorageCode`]) and a ledger of
+//! reservations (`reserved` → `writing` → committed, `deleting`, `recover`)
+//! with the same usage split ([`LedgerUsage`]).
+//!
+//! It is served by the orchestrator only: to functions over the sandbox
+//! socket ([`funrun_proto::ipc::HostOp`] `Storage*`) and to users over HTTP
+//! (`/v1/storage/*`, see `server.rs`). The account always comes from the
+//! orchestrator (the attempt's job, or the gateway's `x-functions-account`),
+//! never from a key or a path.
 //!
 //! # Layout (under `FUNRUN_STORAGE_DIR`)
 //!
 //! - `index.sqlite`: its own SQLite database (WAL, `synchronous=FULL`), apart
-//!   from the job database so that storage traffic never holds the
-//!   scheduler's write lock. `items` (one row per live value, indexed by
-//!   expiry), `usage` (bytes and items per account and area) and `trash`
-//!   (files to unlink).
-//! - `blobs/<account shard>/<blob id>`: one file per value, named by a random
-//!   id. Keys are only ever SQL strings: nothing a guest sends becomes a path.
-//! - `tmp/<blob id>`: values being written.
+//!   from the job database so storage traffic never holds the scheduler's
+//!   write lock. `items` (committed objects, indexed by expiry), `usage`
+//!   (committed bytes and objects per account and area) and `ledger` (every
+//!   object that is not simply committed: `reserved`, `writing`, `deleting`).
+//! - `blobs/<account shard>/<blob id>`: one file per object, named by a
+//!   random id. Keys are only ever SQL strings: nothing sent becomes a path.
+//! - `tmp/<blob id>`: objects being written.
 //!
-//! # Crash safety
+//! # Ledger and crash safety
 //!
-//! A value is written to `tmp/`, fsynced, then one transaction (under the
-//! same lock that checks the quota) records it, and only then is it renamed
-//! into `blobs/`. On start, [`UserStorage::open`] finishes the renames whose
-//! row is committed and deletes the other temporary files; files of replaced,
-//! deleted or expired values are listed in `trash` by the transaction that
-//! drops them, so a crash between commit and unlink only delays the unlink.
-//! A reader therefore sees the old value or the new one, never a mix.
+//! A write is first `reserved` in the ledger (quota checked, bytes held),
+//! then `writing` once its temporary file exists; its chunks go to `tmp/`,
+//! are fsynced, then one transaction checks the quota exactly, records the
+//! object, deletes the ledger entry and moves the object it replaces to
+//! `deleting`; only then is the file renamed into `blobs/`. Deletions and
+//! expiries also pass through `deleting` until the file is unlinked.
+//! [`UserStorage::open`] runs `recover`: committed objects still in `tmp/`
+//! are renamed into place (`recovered`), `reserved` and `writing` entries are
+//! cancelled (their files deleted) and `deleting` ones finished. A reader
+//! sees the old object or the new one, never a mix.
 //!
 //! # Quotas
 //!
-//! Every check and every change of `usage` happens under one mutex, in the
-//! transaction that commits the value: the committed bytes of an area never
-//! exceed its quota, whatever the number of parallel executions. Uploads in
-//! progress also reserve their bytes (in memory) so that parallel uploads are
-//! refused early instead of at commit, and the global disk cap counts them.
-use std::collections::HashMap;
+//! Every check happens under one mutex, against committed + reserved +
+//! writing + deleting bytes (Lakebed's `usedBytes`): the committed bytes of
+//! an area never exceed its quota, whatever the number of parallel writers.
+//! The global disk cap counts the same bytes for all accounts.
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -42,7 +53,7 @@ use funrun_proto::ipc::{STORAGE_CHUNK_BYTES, StorageArea};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
-use crate::error::{Error, Fault, Kind, Result, fault_msg, invalid, log_event};
+use crate::error::{Error, Failure, Fault, Kind, Result, log_event};
 use crate::model::{now_ms, random_id, sha256_hex};
 
 const KIB: u64 = 1024;
@@ -53,28 +64,30 @@ const GIB: u64 = 1024 * MIB;
 #[derive(Clone, Debug, PartialEq)]
 pub struct AreaOptions {
     pub quota_bytes: u64,
-    /// Each item expires this long after its last write (reads do not count).
+    /// Each object expires this long after its last write (reads do not count).
     pub ttl_ms: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct StorageOptions {
-    /// `None`: storage is disabled and every op fails with `storage_disabled`.
+    /// `None`: storage is disabled and every op fails with `unavailable`.
     pub dir: Option<PathBuf>,
     pub short: AreaOptions,
     pub long: AreaOptions,
-    /// Largest value (written in [`STORAGE_CHUNK_BYTES`] chunks).
-    pub max_value_bytes: u64,
-    /// Bytes of all the accounts' values (and uploads in progress) together:
-    /// writes are refused beyond, before the volume fills.
+    /// Largest object (Lakebed's `STORAGE_MAX_FILE_BYTES`).
+    pub max_object_bytes: u64,
+    /// Bytes of all the accounts (committed and in the ledger): writes are
+    /// refused beyond, before the volume fills.
     pub disk_cap_bytes: u64,
     /// Writes are also refused when the volume has less free space than this.
     pub min_free_bytes: u64,
     /// Uploads in progress per execution.
     pub max_uploads: usize,
-    /// Expired items deleted per sweep transaction.
+    /// Expired objects deleted per sweep transaction.
     pub sweep_batch: u32,
     pub sweep_interval_ms: u64,
+    /// An HTTP upload (`PUT`) must arrive within this.
+    pub upload_ms: u64,
 }
 
 impl Default for StorageOptions {
@@ -89,12 +102,13 @@ impl Default for StorageOptions {
                 quota_bytes: 500 * MIB,
                 ttl_ms: 7 * 24 * 3_600_000,
             },
-            max_value_bytes: 64 * MIB,
+            max_object_bytes: 64 * MIB,
             disk_cap_bytes: 100 * GIB,
             min_free_bytes: 10 * GIB,
             max_uploads: 4,
             sweep_batch: 1000,
             sweep_interval_ms: 30_000,
+            upload_ms: 300_000,
         }
     }
 }
@@ -110,77 +124,418 @@ impl StorageOptions {
 
 /// Longest key (and prefix), in UTF-8 bytes.
 pub const MAX_KEY_BYTES: usize = 512;
-/// Most items per `list` page.
+/// Most objects per `list` call.
 pub const MAX_LIST: u32 = 1000;
+/// Metadata: entries, name and value bytes, total bytes. Names are
+/// `[a-z0-9-]` and values printable ASCII so that they travel as HTTP
+/// headers (`x-meta-<name>`).
+pub const MAX_METADATA_ENTRIES: usize = 16;
+pub const MAX_METADATA_NAME: usize = 64;
+pub const MAX_METADATA_VALUE: usize = 1024;
+pub const MAX_METADATA_BYTES: usize = 4096;
+pub const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
 
-/// Keys are 1 to 512 bytes of UTF-8 without control characters. They are
-/// never paths (see the module docs); the rule keeps them printable.
-pub fn check_key(what: &str, key: &str, empty: bool) -> Result<()> {
-    if (!empty && key.is_empty()) || key.len() > MAX_KEY_BYTES {
-        return Err(invalid(what, "expected 1 to 512 bytes of UTF-8"));
-    }
-    if key.chars().any(|c| c.is_control()) {
-        return Err(invalid(what, "control characters are not allowed"));
-    }
-    Ok(())
+// ---- errors -------------------------------------------------------------
+
+/// Lakebed's `StorageErrorCode`, plus what a TTL area and a chunked API add.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageCode {
+    QuotaExceeded,
+    TooLarge,
+    NotFound,
+    InvalidRequest,
+    Forbidden,
+    Unavailable,
+    BlockedType,
+    /// `ifAbsent` and the key exists (Lakebed: a provider error).
+    AlreadyExists,
+    /// The object was replaced between two chunks of one read (SDK side).
+    ValueChanged,
+    /// The execution's storage byte budget (`ExecLimits::storage_bytes`).
+    IoLimit,
+    /// Too many `writer()`s open in one execution.
+    UploadLimit,
 }
 
-fn limit(code: &str, message: String) -> Error {
-    fault_msg(Kind::Limit, code, &message).into()
+const ALL_CODES: [StorageCode; 11] = [
+    StorageCode::QuotaExceeded,
+    StorageCode::TooLarge,
+    StorageCode::NotFound,
+    StorageCode::InvalidRequest,
+    StorageCode::Forbidden,
+    StorageCode::Unavailable,
+    StorageCode::BlockedType,
+    StorageCode::AlreadyExists,
+    StorageCode::ValueChanged,
+    StorageCode::IoLimit,
+    StorageCode::UploadLimit,
+];
+
+impl StorageCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StorageCode::QuotaExceeded => "quota_exceeded",
+            StorageCode::TooLarge => "too_large",
+            StorageCode::NotFound => "not_found",
+            StorageCode::InvalidRequest => "invalid_request",
+            StorageCode::Forbidden => "forbidden",
+            StorageCode::Unavailable => "unavailable",
+            StorageCode::BlockedType => "blocked_type",
+            StorageCode::AlreadyExists => "already_exists",
+            StorageCode::ValueChanged => "value_changed",
+            StorageCode::IoLimit => "io_limit",
+            StorageCode::UploadLimit => "upload_limit",
+        }
+    }
+
+    pub fn from_code(code: &str) -> Option<StorageCode> {
+        ALL_CODES.into_iter().find(|c| c.as_str() == code)
+    }
+
+    /// HTTP status (Lakebed's `STATUS_BY_CODE` for its seven codes).
+    pub fn status(self) -> u16 {
+        match self {
+            StorageCode::BlockedType => 415,
+            StorageCode::Forbidden => 403,
+            StorageCode::InvalidRequest => 400,
+            StorageCode::NotFound => 404,
+            StorageCode::QuotaExceeded | StorageCode::TooLarge => 413,
+            StorageCode::Unavailable => 503,
+            StorageCode::AlreadyExists | StorageCode::ValueChanged => 409,
+            StorageCode::IoLimit | StorageCode::UploadLimit => 429,
+        }
+    }
+
+    /// The kind an execution sees (a limit is not retried, an I/O failure is).
+    fn kind(self) -> Kind {
+        match self {
+            StorageCode::QuotaExceeded
+            | StorageCode::TooLarge
+            | StorageCode::IoLimit
+            | StorageCode::UploadLimit => Kind::Limit,
+            StorageCode::Unavailable => Kind::Infrastructure,
+            _ => Kind::Program,
+        }
+    }
 }
 
-/// An I/O failure: our fault, answered to guest code as a catchable
-/// `storage_unavailable` (and logged).
+pub fn storage_error(code: StorageCode, message: &str) -> Error {
+    storage_error_kind(code, code.kind(), message)
+}
+
+fn storage_error_kind(code: StorageCode, kind: Kind, message: &str) -> Error {
+    Error::Fault(Fault(Failure::new(kind, code.as_str(), message)))
+}
+
+fn invalid(message: &str) -> Error {
+    storage_error(StorageCode::InvalidRequest, message)
+}
+
+/// The server is full or storage is off: `unavailable` like Lakebed, but
+/// not retried by the scheduler (a retry would not help).
+fn unavailable_not_retried(message: &str) -> Error {
+    storage_error_kind(StorageCode::Unavailable, Kind::Limit, message)
+}
+
+/// An I/O failure: our fault, `unavailable` (logged).
 fn io_fault(what: &str, error: std::io::Error) -> Error {
     log_event(
         "storage_error",
         &[("what", what), ("message", &error.to_string())],
     );
-    fault_msg(
-        Kind::Infrastructure,
-        "storage_unavailable",
-        "User storage is unavailable",
+    storage_error(
+        StorageCode::Unavailable,
+        "The storage did not answer, so this request has no confirmed result; retry it",
     )
-    .into()
 }
 
-/// What `stat`, `put` and `list` answer for one item.
+pub fn disabled() -> Error {
+    unavailable_not_retried("User storage is not enabled on this server")
+}
+
+fn full() -> Error {
+    unavailable_not_retried("User storage is full on this server; try again later")
+}
+
+fn quota_error(area: StorageArea, quota: u64) -> Error {
+    storage_error(
+        StorageCode::QuotaExceeded,
+        &format!(
+            "The {} storage area is limited to {quota} bytes per account; delete objects you no longer need",
+            area.as_str()
+        ),
+    )
+}
+
+fn too_large(max: u64) -> Error {
+    storage_error(
+        StorageCode::TooLarge,
+        &format!("A stored object is limited to {max} bytes; split it into parts"),
+    )
+}
+
+// ---- validation ---------------------------------------------------------
+
+/// Keys are 1 to 512 bytes of UTF-8 without control characters. They are
+/// never paths (see the module docs); the rule keeps them printable.
+pub fn check_key(what: &str, key: &str, empty: bool) -> Result<()> {
+    if (!empty && key.is_empty()) || key.len() > MAX_KEY_BYTES {
+        return Err(invalid(&format!(
+            "{what}: expected 1 to 512 bytes of UTF-8"
+        )));
+    }
+    if key.chars().any(|c| c.is_control()) {
+        return Err(invalid(&format!(
+            "{what}: control characters are not allowed"
+        )));
+    }
+    Ok(())
+}
+
+/// Lakebed's `sanitizeContentType`: `type/subtype` in lower case, parameters
+/// dropped, anything else `application/octet-stream`.
+pub fn sanitize_content_type(value: Option<&str>) -> String {
+    let Some(value) = value else {
+        return DEFAULT_CONTENT_TYPE.into();
+    };
+    let normalized = value
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let part = |s: &str| {
+        let b = s.as_bytes();
+        !b.is_empty()
+            && b[0].is_ascii_alphanumeric()
+            && b.iter()
+                .all(|c| c.is_ascii_alphanumeric() || b".+-".contains(c))
+    };
+    match normalized.split_once('/') {
+        Some((t, s)) if normalized.len() <= 127 && part(t) && part(s) => normalized,
+        _ => DEFAULT_CONTENT_TYPE.into(),
+    }
+}
+
+/// Lakebed's `STORAGE_BLOCKED_CONTENT_TYPES`.
+pub const BLOCKED_CONTENT_TYPES: &[&str] = &[
+    "text/html",
+    "application/xhtml+xml",
+    "text/javascript",
+    "application/javascript",
+    "application/x-javascript",
+    "text/ecmascript",
+    "application/ecmascript",
+    "application/x-msdownload",
+    "application/x-msdos-program",
+    "application/vnd.microsoft.portable-executable",
+    "application/bat",
+    "application/x-bat",
+    "application/cmd",
+    "application/x-cmd",
+    "application/x-executable",
+    "application/x-elf",
+    "application/x-mach-binary",
+    "application/x-sh",
+    "text/x-sh",
+    "application/x-shellscript",
+    "text/x-shellscript",
+    "application/x-csh",
+    "text/x-csh",
+    "application/x-perl",
+    "text/x-perl",
+    "application/x-python",
+    "text/x-python",
+    "application/x-python-script",
+    "text/x-python-script",
+    "application/x-tcl",
+    "text/x-tcl",
+    "application/java-archive",
+    "application/x-java-archive",
+    "application/x-java-vm",
+    "application/x-iso9660-image",
+    "application/x-apple-diskimage",
+    "application/x-dmg",
+    "application/vnd.apple.installer+xml",
+    "application/vnd.android.package-archive",
+    "application/x-ms-application",
+];
+
+/// Bytes [`detect_blocked_content`] looks at.
+pub const SNIFF_BYTES: usize = 32;
+
+/// Lakebed's `detectBlockedContent`: executables (PE, ELF, Mach-O, Java
+/// class, shebang) and HTML by their first bytes.
+pub fn detect_blocked_content(body: &[u8]) -> Option<&'static str> {
+    const EXECUTABLES: &[&[u8]] = &[
+        &[0x4d, 0x5a],
+        &[0x7f, 0x45, 0x4c, 0x46],
+        &[0xfe, 0xed, 0xfa, 0xce],
+        &[0xfe, 0xed, 0xfa, 0xcf],
+        &[0xce, 0xfa, 0xed, 0xfe],
+        &[0xcf, 0xfa, 0xed, 0xfe],
+        &[0xca, 0xfe, 0xba, 0xbe],
+        &[0xca, 0xfe, 0xba, 0xbf],
+        &[0x23, 0x21],
+    ];
+    if EXECUTABLES.iter().any(|s| body.starts_with(s)) {
+        return Some("executable");
+    }
+    let mut start = if body.starts_with(&[0xef, 0xbb, 0xbf]) {
+        3
+    } else {
+        0
+    };
+    while start < body.len() && matches!(body[start], 0x09 | 0x0a | 0x0d | 0x20) {
+        start += 1;
+    }
+    let end = (start + 16).min(body.len());
+    let prefix = String::from_utf8_lossy(&body[start..end]).to_ascii_lowercase();
+    if ["<!doctype html", "<html", "<script"]
+        .iter()
+        .any(|p| prefix.starts_with(p))
+    {
+        return Some("html");
+    }
+    None
+}
+
+fn blocked() -> Error {
+    storage_error(
+        StorageCode::BlockedType,
+        "Storage refuses executables, HTML and scripts; store data files instead",
+    )
+}
+
+/// What a write declares (Lakebed's `StoragePutOptions`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PutOptions {
+    pub content_type: Option<String>,
+    pub metadata: BTreeMap<String, String>,
+    pub if_absent: bool,
+}
+
+impl PutOptions {
+    /// Sanitized content type, refused when blocked; metadata checked.
+    fn validate(&self) -> Result<String> {
+        let content_type = sanitize_content_type(self.content_type.as_deref());
+        if BLOCKED_CONTENT_TYPES.contains(&content_type.as_str()) {
+            return Err(blocked());
+        }
+        if self.metadata.len() > MAX_METADATA_ENTRIES {
+            return Err(invalid("metadata: at most 16 entries"));
+        }
+        let mut total = 0;
+        for (name, value) in &self.metadata {
+            let name_ok = !name.is_empty()
+                && name.len() <= MAX_METADATA_NAME
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-');
+            if !name_ok {
+                return Err(invalid(
+                    "metadata: names are 1 to 64 characters of a-z, 0-9 and -",
+                ));
+            }
+            if value.len() > MAX_METADATA_VALUE || !value.bytes().all(|c| (0x20..0x7f).contains(&c))
+            {
+                return Err(invalid(
+                    "metadata: values are at most 1024 printable ASCII characters",
+                ));
+            }
+            total += name.len() + value.len();
+        }
+        if total > MAX_METADATA_BYTES {
+            return Err(invalid("metadata: at most 4096 bytes in all"));
+        }
+        Ok(content_type)
+    }
+}
+
+// ---- objects --------------------------------------------------------------
+
+/// Lakebed's `StorageObjectHead`, plus where it stands in time.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Stat {
+pub struct Head {
     pub key: String,
     pub size: u64,
+    pub content_type: String,
+    pub metadata: BTreeMap<String, String>,
+    /// Last write (ms since epoch). Reads do not change it.
     pub written_at: i64,
     pub expires_at: i64,
-    /// Changes at every write: a chunked read checks it did not change.
-    pub version: String,
+    /// Changes at every write (HTTP `ETag`; a chunked read checks it).
+    pub etag: String,
 }
 
-impl Stat {
+impl Head {
     pub fn to_json(&self) -> Value {
         json!({
             "key": self.key,
             "size": self.size,
+            "contentType": self.content_type,
+            "metadata": self.metadata,
+            "lastModified": iso_ms(self.written_at),
             "writtenAt": self.written_at,
             "expiresAt": self.expires_at,
-            "version": self.version,
+            "etag": self.etag,
+        })
+    }
+
+    /// Lakebed's `StorageObjectSummary` (what `list` answers), plus expiry.
+    pub fn summary(&self) -> Value {
+        json!({
+            "key": self.key,
+            "size": self.size,
+            "contentType": self.content_type,
+            "lastModified": iso_ms(self.written_at),
+            "expiresAt": self.expires_at,
         })
     }
 }
 
-/// Bytes and items of one area of one account.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct AreaUsage {
-    pub bytes: u64,
-    pub items: u64,
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ` of a millisecond timestamp.
+pub fn iso_ms(ms: i64) -> String {
+    let day = crate::store::utc_day(ms);
+    let in_day = ms.rem_euclid(86_400_000);
+    format!(
+        "{day}T{:02}:{:02}:{:02}.{:03}Z",
+        in_day / 3_600_000,
+        in_day / 60_000 % 60,
+        in_day / 1000 % 60,
+        in_day % 1000
+    )
 }
+
+/// Lakebed's `StorageLedgerUsage` for one area of one account.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LedgerUsage {
+    pub used_bytes: u64,
+    pub reserved_bytes: u64,
+    /// `writing`: bytes of uploads whose outcome is not known yet.
+    pub uncertain_bytes: u64,
+    pub committed_bytes: u64,
+    pub deleting_bytes: u64,
+    pub objects: u64,
+    /// The entries that are not committed (at most 100).
+    pub reservations: Vec<Value>,
+}
+
+/// Committed bytes and objects of one area (`usage` table).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct AreaCommitted {
+    bytes: u64,
+    objects: u64,
+}
+
+/// A committed object about to be dropped: rowid, account, area, blob, size.
+type DropRow = (i64, String, String, String, i64);
 
 struct Inner {
     conn: Connection,
-    /// Bytes of uploads in progress, per (account, area).
-    reserved: HashMap<(String, StorageArea), u64>,
-    reserved_total: u64,
-    /// Committed bytes of every account (sum of `usage`).
-    used_total: u64,
+    /// Bytes of every account: committed, then in the ledger.
+    committed_total: u64,
+    ledger_total: u64,
 }
 
 pub struct UserStorage {
@@ -189,71 +544,130 @@ pub struct UserStorage {
     inner: Mutex<Inner>,
 }
 
-/// A value being written by one execution. Dropping it (abort, end of the
-/// execution) deletes its file and releases its reservation.
+/// A write in progress (a ledger entry, `reserved` then `writing`). Dropping
+/// it without [`Upload::commit`] cancels it: file deleted, entry removed.
 pub struct Upload {
     storage: Arc<UserStorage>,
     account: String,
     area: StorageArea,
     key: String,
     blob: String,
+    content_type: String,
+    metadata: BTreeMap<String, String>,
+    if_absent: bool,
     file: Option<File>,
     written: u64,
-    /// Size of the value it replaces when it started (credited by the
-    /// early check; the commit checks exactly).
+    /// Bytes held in the ledger (the declared size, or what was written).
+    reserved: u64,
+    /// The declared size (HTTP `content-length`): the upload must match it.
+    declared: Option<u64>,
+    /// Size of the object it replaces when it started (credited once).
     replaced: u64,
+    /// First bytes, for [`detect_blocked_content`].
+    sniff: Vec<u8>,
 }
 
 impl Drop for Upload {
     fn drop(&mut self) {
         if self.file.take().is_some() {
             let _ = fs::remove_file(self.storage.tmp_path(&self.blob));
+            self.storage.cancel(&self.blob);
         }
-        self.storage.release(&self.account, self.area, self.written);
     }
 }
 
 impl Upload {
-    pub fn account(&self) -> &str {
-        &self.account
+    pub fn written(&self) -> u64 {
+        self.written
     }
 
-    /// Appends one chunk (reserving its bytes first).
+    /// Appends one chunk (holding its bytes in the ledger first).
     pub fn write(&mut self, data: &[u8]) -> Result<()> {
         let n = data.len() as u64;
-        if n > STORAGE_CHUNK_BYTES {
-            return Err(invalid("data", "a chunk is at most 4 MiB"));
+        if self.file.is_none() {
+            return Err(invalid("upload: this upload is closed"));
         }
-        let max = self.storage.options.max_value_bytes;
-        if self.written + n > max {
-            return Err(limit(
-                "storage_value_too_large",
-                format!("A stored value is limited to {max} bytes"),
-            ));
+        let max = self.storage.options.max_object_bytes;
+        let end = self.written + n;
+        if end > max {
+            return Err(too_large(max));
         }
-        self.storage
-            .reserve(&self.account, self.area, n, self.written, self.replaced)?;
-        // Counted as soon as reserved: `Drop` releases `written`.
-        self.written += n;
+        if self.declared.is_some_and(|d| end > d) {
+            return Err(invalid("upload: more bytes than announced"));
+        }
+        if end > self.reserved {
+            self.storage.grow(
+                &self.account,
+                self.area,
+                &self.blob,
+                self.reserved,
+                end,
+                self.replaced,
+            )?;
+            self.reserved = end;
+        }
+        if self.sniff.len() < SNIFF_BYTES {
+            let take = (SNIFF_BYTES - self.sniff.len()).min(data.len());
+            self.sniff.extend_from_slice(&data[..take]);
+            if self.sniff.len() >= SNIFF_BYTES && detect_blocked_content(&self.sniff).is_some() {
+                return Err(blocked());
+            }
+        }
+        self.written = end;
         let file = self.file.as_mut().expect("an open upload has its file");
         file.write_all(data).map_err(|e| io_fault("write", e))
     }
 
-    /// Makes the value visible (replacing any previous one) and answers its stat.
-    pub fn commit(mut self) -> Result<Stat> {
+    /// Makes the object visible (replacing any previous one) and answers its head.
+    pub fn commit(mut self) -> Result<Head> {
+        if self.declared.is_some_and(|d| d != self.written) {
+            return Err(invalid("upload: fewer bytes than announced"));
+        }
+        if detect_blocked_content(&self.sniff).is_some() {
+            return Err(blocked());
+        }
         let file = self.file.take().expect("an open upload has its file");
         file.sync_all().map_err(|e| io_fault("fsync", e))?;
         drop(file);
-        // `commit` deletes the file unless its row was committed; `Drop`
-        // releases the reservation.
-        self.storage.commit(
-            &self.account,
-            self.area,
-            &self.key,
-            &self.blob,
-            self.written,
-        )
+        let storage = self.storage.clone();
+        let committed = storage.commit_row(&self);
+        if matches!(committed, Err(Uncommitted(_))) {
+            let _ = fs::remove_file(storage.tmp_path(&self.blob));
+            storage.cancel(&self.blob);
+        }
+        committed.map_err(CommitError::into_inner)
     }
+}
+
+/// Why a commit failed, and whether its object is in the index.
+enum CommitError {
+    Uncommitted(Error),
+    /// Committed but the rename failed: `recover` finishes it at the next start.
+    Committed(Error),
+}
+use CommitError::{Committed, Uncommitted};
+
+impl CommitError {
+    fn into_inner(self) -> Error {
+        match self {
+            Uncommitted(e) | Committed(e) => e,
+        }
+    }
+}
+
+const HEAD_COLUMNS: &str = "key,blob,size,content_type,metadata,written_at,expires_at";
+
+fn head_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Head> {
+    let metadata: String = r.get(4)?;
+    Ok(Head {
+        key: r.get(0)?,
+        etag: r.get(1)?,
+        size: r.get::<_, i64>(2)?.max(0) as u64,
+        content_type: r.get(3)?,
+        metadata: serde_json::from_str(&metadata).unwrap_or_default(),
+        written_at: r.get(5)?,
+        expires_at: r.get(6)?,
+    })
 }
 
 impl UserStorage {
@@ -265,44 +679,44 @@ impl UserStorage {
             .dir
             .clone()
             .ok_or_else(|| Error::Internal("storage directory not set".into()))?;
+        let internal =
+            |e: std::io::Error| Error::Internal(format!("storage {}: {e}", dir.display()));
         for sub in ["blobs", "tmp"] {
-            fs::create_dir_all(dir.join(sub))
-                .map_err(|e| Error::Internal(format!("storage {}: {e}", dir.display())))?;
+            fs::create_dir_all(dir.join(sub)).map_err(internal)?;
         }
         // The orchestrator's alone: sandboxes run as other users (and
         // Landlock gives them no access to the data volume anyway).
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
-                .map_err(|e| Error::Internal(format!("storage {}: {e}", dir.display())))?;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(internal)?;
         }
         let conn = Connection::open(dir.join("index.sqlite"))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS items(account TEXT NOT NULL, area TEXT NOT NULL, key TEXT NOT NULL,
-              blob TEXT NOT NULL, size INTEGER NOT NULL, written_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-              PRIMARY KEY(account,area,key));
+              blob TEXT NOT NULL, size INTEGER NOT NULL, content_type TEXT NOT NULL, metadata TEXT NOT NULL,
+              written_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(account,area,key));
             CREATE INDEX IF NOT EXISTS items_expiry ON items(expires_at);
             CREATE UNIQUE INDEX IF NOT EXISTS items_blob ON items(blob);
             CREATE TABLE IF NOT EXISTS usage(account TEXT NOT NULL, area TEXT NOT NULL,
               bytes INTEGER NOT NULL, items INTEGER NOT NULL, PRIMARY KEY(account,area));
-            CREATE TABLE IF NOT EXISTS trash(blob TEXT PRIMARY KEY, account TEXT NOT NULL);",
+            CREATE TABLE IF NOT EXISTS ledger(blob TEXT PRIMARY KEY, account TEXT NOT NULL, area TEXT NOT NULL,
+              key TEXT NOT NULL, size INTEGER NOT NULL, state TEXT NOT NULL, updated_at INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS ledger_account ON ledger(account, area);",
         )?;
-        let used_total: i64 =
+        let committed_total: i64 =
             conn.query_row("SELECT COALESCE(SUM(bytes),0) FROM usage", [], |r| r.get(0))?;
         let storage = Arc::new(UserStorage {
             options,
             dir,
             inner: Mutex::new(Inner {
                 conn,
-                reserved: HashMap::new(),
-                reserved_total: 0,
-                used_total: used_total.max(0) as u64,
+                committed_total: committed_total.max(0) as u64,
+                ledger_total: 0,
             }),
         });
         storage.recover()?;
-        storage.empty_trash()?;
         Self::start_sweeper(Arc::downgrade(&storage), storage.options.sweep_interval_ms);
         Ok(storage)
     }
@@ -323,56 +737,74 @@ impl UserStorage {
         self.dir.join("tmp").join(blob)
     }
 
-    /// Temporary files: renamed into place when their row was committed
-    /// (crash between commit and rename), deleted otherwise.
+    /// The ledger's `recover`, once at start (one process owns the storage,
+    /// so every entry left is stale): committed objects still in `tmp/` are
+    /// renamed into place (`recovered`); `reserved` and `writing` entries are
+    /// cancelled; `deleting` ones are finished.
     fn recover(&self) -> Result<()> {
         let tmp = self.dir.join("tmp");
         let entries =
             fs::read_dir(&tmp).map_err(|e| Error::Internal(format!("storage tmp: {e}")))?;
-        let inner = self.lock();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let owner: Option<String> = inner
-                .conn
-                .query_row(
-                    "SELECT account FROM items WHERE blob=?",
-                    params![name],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match owner {
-                Some(account) => {
-                    let target = self.blob_path(&account, &name);
-                    if let Some(parent) = target.parent() {
-                        let _ = fs::create_dir_all(parent);
+        {
+            let inner = self.lock();
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let owner: Option<String> = inner
+                    .conn
+                    .query_row(
+                        "SELECT account FROM items WHERE blob=?",
+                        params![name],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match owner {
+                    Some(account) => {
+                        let target = self.blob_path(&account, &name);
+                        if let Some(parent) = target.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        fs::rename(entry.path(), &target)
+                            .map_err(|e| Error::Internal(format!("storage recover: {e}")))?;
+                        log_event("storage_recovered", &[("blob", &name)]);
                     }
-                    fs::rename(entry.path(), &target)
-                        .map_err(|e| Error::Internal(format!("storage recover: {e}")))?;
-                    log_event("storage_recovered", &[("blob", &name)]);
-                }
-                None => {
-                    let _ = fs::remove_file(entry.path());
+                    None => {
+                        let _ = fs::remove_file(entry.path());
+                    }
                 }
             }
+            let cancelled = inner.conn.execute(
+                "DELETE FROM ledger WHERE state IN ('reserved','writing')",
+                [],
+            )?;
+            if cancelled > 0 {
+                log_event("storage_cancelled", &[("entries", &cancelled.to_string())]);
+            }
         }
+        self.finish_deletes()?;
+        let inner = &mut *self.lock();
+        let total: i64 =
+            inner
+                .conn
+                .query_row("SELECT COALESCE(SUM(size),0) FROM ledger", [], |r| r.get(0))?;
+        inner.ledger_total = total.max(0) as u64;
         Ok(())
     }
 
-    /// Unlinks the files of dropped values and forgets them.
-    fn empty_trash(&self) -> Result<()> {
+    /// Unlinks the files of `deleting` entries and removes the entries.
+    fn finish_deletes(&self) -> Result<()> {
         loop {
-            let rows: Vec<(String, String)> = {
+            let rows: Vec<(String, String, i64)> = {
                 let inner = self.lock();
-                let mut stmt = inner
-                    .conn
-                    .prepare_cached("SELECT blob,account FROM trash LIMIT 1000")?;
-                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                let mut stmt = inner.conn.prepare_cached(
+                    "SELECT blob,account,size FROM ledger WHERE state='deleting' LIMIT 1000",
+                )?;
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                     .collect::<rusqlite::Result<_>>()?
             };
             if rows.is_empty() {
                 return Ok(());
             }
-            for (blob, account) in &rows {
+            for (blob, account, _) in &rows {
                 match fs::remove_file(self.blob_path(account, blob)) {
                     Ok(()) => {}
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -381,10 +813,51 @@ impl UserStorage {
             }
             let mut inner = self.lock();
             let tx = inner.conn.transaction()?;
-            for (blob, _) in &rows {
-                tx.execute("DELETE FROM trash WHERE blob=?", params![blob])?;
+            let mut freed = 0u64;
+            for (blob, _, size) in &rows {
+                if tx.execute("DELETE FROM ledger WHERE blob=?", params![blob])? > 0 {
+                    freed += (*size).max(0) as u64;
+                }
             }
             tx.commit()?;
+            inner.ledger_total = inner.ledger_total.saturating_sub(freed);
+        }
+    }
+
+    /// Unlinks one dropped object now (its `deleting` entry stays if that fails).
+    fn finish_delete(&self, account: &str, blob: &str, size: u64) {
+        if fs::remove_file(self.blob_path(account, blob)).is_ok() {
+            let mut inner = self.lock();
+            if let Ok(n) = inner
+                .conn
+                .execute("DELETE FROM ledger WHERE blob=?", params![blob])
+                && n > 0
+            {
+                inner.ledger_total = inner.ledger_total.saturating_sub(size);
+            }
+        }
+    }
+
+    /// Removes the ledger entry of an upload that will not commit.
+    fn cancel(&self, blob: &str) {
+        let mut inner = self.lock();
+        let size: Option<i64> = inner
+            .conn
+            .query_row(
+                "SELECT size FROM ledger WHERE blob=? AND state IN ('reserved','writing')",
+                params![blob],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(size) = size
+            && inner
+                .conn
+                .execute("DELETE FROM ledger WHERE blob=?", params![blob])
+                .is_ok()
+        {
+            inner.ledger_total = inner.ledger_total.saturating_sub(size.max(0) as u64);
         }
     }
 
@@ -407,40 +880,59 @@ impl UserStorage {
         }
     }
 
-    /// Deletes the items expired at `now`, in batches of `sweep_batch` (one
+    /// Moves committed objects to `deleting` in one transaction (the caller
+    /// holds the lock).
+    fn drop_rows(inner: &mut Inner, rows: &[DropRow], now: i64) -> Result<()> {
+        let tx = inner.conn.transaction()?;
+        let mut moved = 0u64;
+        for (rowid, account, area, blob, size) in rows {
+            let key: String =
+                tx.query_row("SELECT key FROM items WHERE rowid=?", params![rowid], |r| {
+                    r.get(0)
+                })?;
+            tx.execute("DELETE FROM items WHERE rowid=?", params![rowid])?;
+            tx.execute(
+                "UPDATE usage SET bytes=bytes-?, items=items-1 WHERE account=? AND area=?",
+                params![size, account, area],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO ledger(blob,account,area,key,size,state,updated_at)
+                   VALUES(?,?,?,?,?,'deleting',?)",
+                params![blob, account, area, key, size, now],
+            )?;
+            moved += (*size).max(0) as u64;
+        }
+        tx.execute("DELETE FROM usage WHERE items<=0", [])?;
+        tx.commit()?;
+        inner.committed_total = inner.committed_total.saturating_sub(moved);
+        inner.ledger_total += moved;
+        Ok(())
+    }
+
+    fn select_drops(inner: &Inner, sql: &str, args: impl rusqlite::Params) -> Result<Vec<DropRow>> {
+        let mut stmt = inner.conn.prepare_cached(sql)?;
+        let rows = stmt
+            .query_map(args, |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Deletes the objects expired at `now`, in batches of `sweep_batch` (one
     /// transaction and one index range each), and answers how many.
     pub fn sweep(&self, now: i64) -> Result<u64> {
         let mut total = 0;
         loop {
             let deleted = {
                 let mut inner = self.lock();
-                let tx = inner.conn.transaction()?;
-                let rows: Vec<(i64, String, String, String, i64)> = {
-                    let mut stmt = tx.prepare_cached(
-                        "SELECT rowid,account,area,blob,size FROM items WHERE expires_at<=?
-                           ORDER BY expires_at LIMIT ?",
-                    )?;
-                    stmt.query_map(params![now, self.options.sweep_batch], |r| {
-                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                    })?
-                    .collect::<rusqlite::Result<_>>()?
-                };
-                let mut freed = 0u64;
-                for (rowid, account, area, blob, size) in &rows {
-                    tx.execute("DELETE FROM items WHERE rowid=?", params![rowid])?;
-                    tx.execute(
-                        "UPDATE usage SET bytes=bytes-?, items=items-1 WHERE account=? AND area=?",
-                        params![size, account, area],
-                    )?;
-                    tx.execute(
-                        "INSERT OR IGNORE INTO trash(blob,account) VALUES(?,?)",
-                        params![blob, account],
-                    )?;
-                    freed += *size as u64;
-                }
-                tx.execute("DELETE FROM usage WHERE items<=0", [])?;
-                tx.commit()?;
-                inner.used_total = inner.used_total.saturating_sub(freed);
+                let rows = Self::select_drops(
+                    &inner,
+                    "SELECT rowid,account,area,blob,size FROM items WHERE expires_at<=?
+                       ORDER BY expires_at LIMIT ?",
+                    params![now, self.options.sweep_batch],
+                )?;
+                Self::drop_rows(&mut inner, &rows, now)?;
                 rows.len() as u64
             };
             total += deleted;
@@ -448,46 +940,26 @@ impl UserStorage {
                 break;
             }
         }
-        self.empty_trash()?;
+        self.finish_deletes()?;
         Ok(total)
     }
 
-    /// Drops the expired items of one area of one account (before refusing
-    /// a write for its quota: they no longer count for the guest).
-    fn drop_expired(&self, inner: &mut Inner, account: &str, area: StorageArea) -> Result<()> {
-        let tx = inner.conn.transaction()?;
-        let rows: Vec<(i64, String, i64)> = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT rowid,blob,size FROM items WHERE account=? AND area=? AND expires_at<=?",
-            )?;
-            stmt.query_map(params![account, area.as_str(), now_ms()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .collect::<rusqlite::Result<_>>()?
-        };
-        if rows.is_empty() {
-            return Ok(());
+    /// Drops the expired objects of one area of one account (before refusing
+    /// a write for its quota: they no longer count).
+    fn drop_expired(inner: &mut Inner, account: &str, area: StorageArea) -> Result<()> {
+        let now = now_ms();
+        let rows = Self::select_drops(
+            inner,
+            "SELECT rowid,account,area,blob,size FROM items WHERE account=? AND area=? AND expires_at<=?",
+            params![account, area.as_str(), now],
+        )?;
+        if !rows.is_empty() {
+            Self::drop_rows(inner, &rows, now)?;
         }
-        let mut freed = 0u64;
-        for (rowid, blob, size) in &rows {
-            tx.execute("DELETE FROM items WHERE rowid=?", params![rowid])?;
-            tx.execute(
-                "UPDATE usage SET bytes=bytes-?, items=items-1 WHERE account=? AND area=?",
-                params![size, account, area.as_str()],
-            )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO trash(blob,account) VALUES(?,?)",
-                params![blob, account],
-            )?;
-            freed += (*size).max(0) as u64;
-        }
-        tx.execute("DELETE FROM usage WHERE items<=0", [])?;
-        tx.commit()?;
-        inner.used_total = inner.used_total.saturating_sub(freed);
         Ok(())
     }
 
-    fn area_usage(conn: &Connection, account: &str, area: StorageArea) -> Result<AreaUsage> {
+    fn committed(conn: &Connection, account: &str, area: StorageArea) -> Result<AreaCommitted> {
         let row: Option<(i64, i64)> = conn
             .query_row(
                 "SELECT bytes,items FROM usage WHERE account=? AND area=?",
@@ -495,11 +967,22 @@ impl UserStorage {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        let (bytes, items) = row.unwrap_or((0, 0));
-        Ok(AreaUsage {
+        let (bytes, objects) = row.unwrap_or((0, 0));
+        Ok(AreaCommitted {
             bytes: bytes.max(0) as u64,
-            items: items.max(0) as u64,
+            objects: objects.max(0) as u64,
         })
+    }
+
+    /// Committed bytes of an area plus its ledger bytes, all states, except
+    /// the entry `blob`.
+    fn used_except(conn: &Connection, account: &str, area: StorageArea, blob: &str) -> Result<u64> {
+        let ledger: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(size),0) FROM ledger WHERE account=? AND area=? AND blob<>?",
+            params![account, area.as_str(), blob],
+            |r| r.get(0),
+        )?;
+        Ok(Self::committed(conn, account, area)?.bytes + ledger.max(0) as u64)
     }
 
     fn live(
@@ -507,21 +990,15 @@ impl UserStorage {
         account: &str,
         area: StorageArea,
         key: &str,
-    ) -> Result<Option<Stat>> {
+    ) -> Result<Option<Head>> {
         Ok(conn
             .query_row(
-                "SELECT blob,size,written_at,expires_at FROM items
-                   WHERE account=? AND area=? AND key=? AND expires_at>?",
+                &format!(
+                    "SELECT {HEAD_COLUMNS} FROM items
+                       WHERE account=? AND area=? AND key=? AND expires_at>?"
+                ),
                 params![account, area.as_str(), key, now_ms()],
-                |r| {
-                    Ok(Stat {
-                        key: key.to_string(),
-                        version: r.get(0)?,
-                        size: r.get::<_, i64>(1)? as u64,
-                        written_at: r.get(2)?,
-                        expires_at: r.get(3)?,
-                    })
-                },
+                head_row,
             )
             .optional()?)
     }
@@ -538,92 +1015,89 @@ impl UserStorage {
         Some(stat.f_bavail.saturating_mul(stat.f_frsize))
     }
 
-    /// Reserves `n` more bytes for an upload that already holds `held` and
-    /// replaces a value of `replaced` bytes.
-    fn reserve(
-        &self,
-        account: &str,
-        area: StorageArea,
-        n: u64,
-        held: u64,
-        replaced: u64,
-    ) -> Result<()> {
+    /// Checks that ledger entry `blob` may hold `to` bytes instead of `from`
+    /// (quota with the object it replaces credited once, disk cap, free
+    /// space) and records it: a new `reserved` entry when `from` is `None`.
+    fn hold(&self, inner: &mut Inner, entry: Hold<'_>) -> Result<()> {
+        let Hold {
+            account,
+            area,
+            key,
+            blob,
+            from,
+            to,
+            replaced,
+        } = entry;
+        let n = to - from.unwrap_or(0);
         if self
             .free_bytes()
             .is_some_and(|free| free < self.options.min_free_bytes + n)
         {
             return Err(full());
         }
-        let mut inner = self.lock();
         let quota = self.options.area(area).quota_bytes;
-        let mut used = Self::area_usage(&inner.conn, account, area)?.bytes;
-        let reserved = inner
-            .reserved
-            .get(&(account.to_string(), area))
-            .copied()
-            .unwrap_or(0);
-        // This upload's own value replaces `replaced`: credit it once, against
-        // its own bytes only.
-        let credit = replaced.min(held + n);
-        if used + reserved + n > quota + credit {
-            self.drop_expired(&mut inner, account, area)?;
-            used = Self::area_usage(&inner.conn, account, area)?.bytes;
-            if used + reserved + n > quota + credit {
+        let credit = replaced.min(to);
+        let over = |inner: &Inner| -> Result<bool> {
+            Ok(Self::used_except(&inner.conn, account, area, blob)? + to > quota + credit)
+        };
+        if over(inner)? {
+            Self::drop_expired(inner, account, area)?;
+            if over(inner)? {
                 return Err(quota_error(area, quota));
             }
         }
-        if inner.used_total + inner.reserved_total + n > self.options.disk_cap_bytes {
+        if inner.committed_total + inner.ledger_total + n > self.options.disk_cap_bytes {
             return Err(full());
         }
-        *inner
-            .reserved
-            .entry((account.to_string(), area))
-            .or_insert(0) += n;
-        inner.reserved_total += n;
+        let now = now_ms();
+        match from {
+            None => inner.conn.execute(
+                "INSERT INTO ledger(blob,account,area,key,size,state,updated_at) VALUES(?,?,?,?,?,'reserved',?)",
+                params![blob, account, area.as_str(), key, to as i64, now],
+            )?,
+            Some(_) => inner.conn.execute(
+                "UPDATE ledger SET size=?, updated_at=? WHERE blob=?",
+                params![to as i64, now, blob],
+            )?,
+        };
+        inner.ledger_total += n;
         Ok(())
     }
 
-    fn release(&self, account: &str, area: StorageArea, n: u64) {
-        if n == 0 {
-            return;
-        }
+    fn grow(
+        &self,
+        account: &str,
+        area: StorageArea,
+        blob: &str,
+        from: u64,
+        to: u64,
+        replaced: u64,
+    ) -> Result<()> {
         let mut inner = self.lock();
-        let key = (account.to_string(), area);
-        if let Some(r) = inner.reserved.get_mut(&key) {
-            *r = r.saturating_sub(n);
-            if *r == 0 {
-                inner.reserved.remove(&key);
-            }
-        }
-        inner.reserved_total = inner.reserved_total.saturating_sub(n);
+        self.hold(
+            &mut inner,
+            Hold {
+                account,
+                area,
+                key: "",
+                blob,
+                from: Some(from),
+                to,
+                replaced,
+            },
+        )
     }
 
-    /// The transaction that makes `tmp/<blob>` the value of `key`, then the rename.
-    fn commit(
-        &self,
-        account: &str,
-        area: StorageArea,
-        key: &str,
-        blob: &str,
-        size: u64,
-    ) -> Result<Stat> {
-        let committed = self.commit_row(account, area, key, blob, size);
-        if matches!(committed, Err(Uncommitted(_))) {
-            let _ = fs::remove_file(self.tmp_path(blob));
-        }
-        committed.map_err(|e| e.into_inner())
-    }
-
-    /// `Err(Uncommitted)`: nothing changed. `Err(Committed)`: the row is
-    /// committed but the rename failed (`recover` finishes it at the next start).
-    fn commit_row(
-        &self,
-        account: &str,
-        area: StorageArea,
-        key: &str,
-        blob: &str,
-        size: u64,
-    ) -> std::result::Result<Stat, CommitError> {
+    /// The transaction that makes `tmp/<blob>` the object of its key, then
+    /// the rename.
+    fn commit_row(&self, upload: &Upload) -> std::result::Result<Head, CommitError> {
+        let (account, area, key, blob, size) = (
+            &upload.account,
+            upload.area,
+            &upload.key,
+            &upload.blob,
+            upload.written,
+        );
         let ttl = self.options.area(area).ttl_ms;
         let quota = self.options.area(area).quota_bytes;
         let target = self.blob_path(account, blob);
@@ -634,114 +1108,224 @@ impl UserStorage {
         fs::create_dir_all(&parent).map_err(|e| Uncommitted(io_fault("mkdir", e)))?;
         let mut inner = self.lock();
         let now = now_ms();
-        let mut usage = Self::area_usage(&inner.conn, account, area).map_err(Uncommitted)?;
-        if usage.bytes + size > quota {
-            self.drop_expired(&mut inner, account, area)
-                .map_err(Uncommitted)?;
-            usage = Self::area_usage(&inner.conn, account, area).map_err(Uncommitted)?;
+        type Old = Option<(String, i64, i64)>;
+        let check = |inner: &Inner| -> Result<(Old, bool)> {
+            let old: Old = inner
+                .conn
+                .query_row(
+                    "SELECT blob,size,expires_at FROM items WHERE account=? AND area=? AND key=?",
+                    params![account, area.as_str(), key],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let old_size = old.as_ref().map_or(0, |o| o.1.max(0) as u64);
+            let used = Self::used_except(&inner.conn, account, area, blob)?;
+            // Exact, under the lock: committed + ledger never exceed the quota.
+            Ok((old, used - old_size.min(used) + size > quota))
+        };
+        let (mut old, mut over) = check(&inner).map_err(Uncommitted)?;
+        if over {
+            Self::drop_expired(&mut inner, account, area).map_err(Uncommitted)?;
+            (old, over) = check(&inner).map_err(Uncommitted)?;
         }
-        let old: Option<(String, i64, i64)> = inner
-            .conn
-            .query_row(
-                "SELECT blob,size,expires_at FROM items WHERE account=? AND area=? AND key=?",
-                params![account, area.as_str(), key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
-            .map_err(|e| Uncommitted(e.into()))?;
-        let old_size = old.as_ref().map_or(0, |o| o.1.max(0) as u64);
-        // Exact, under the lock: committed bytes never exceed the quota.
-        if usage.bytes - old_size.min(usage.bytes) + size > quota {
+        if over {
             return Err(Uncommitted(quota_error(area, quota)));
         }
+        if upload.if_absent && old.as_ref().is_some_and(|o| o.2 > now) {
+            return Err(Uncommitted(storage_error(
+                StorageCode::AlreadyExists,
+                "An object already has this key (ifAbsent)",
+            )));
+        }
+        let old_size = old.as_ref().map_or(0, |o| o.1.max(0) as u64);
+        let metadata =
+            serde_json::to_string(&upload.metadata).map_err(|e| Uncommitted(e.into()))?;
+        let reserved: i64 = inner
+            .conn
+            .query_row("SELECT size FROM ledger WHERE blob=?", params![blob], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(|e| Uncommitted(e.into()))?
+            .unwrap_or(0);
         let recorded = (|| -> Result<()> {
             let tx = inner.conn.transaction()?;
-            let item_delta = if old.is_some() { 0 } else { 1 };
-            if let Some((old_blob, _, _)) = &old {
+            if let Some((old_blob, old_size, _)) = &old {
+                tx.execute("DELETE FROM items WHERE blob=?", params![old_blob])?;
                 tx.execute(
-                    "INSERT OR IGNORE INTO trash(blob,account) VALUES(?,?)",
-                    params![old_blob, account],
+                    "INSERT OR IGNORE INTO ledger(blob,account,area,key,size,state,updated_at)
+                       VALUES(?,?,?,?,?,'deleting',?)",
+                    params![old_blob, account, area.as_str(), key, old_size, now],
                 )?;
             }
+            tx.execute("DELETE FROM ledger WHERE blob=?", params![blob])?;
             tx.execute(
-            "INSERT INTO items(account,area,key,blob,size,written_at,expires_at) VALUES(?,?,?,?,?,?,?)
-               ON CONFLICT(account,area,key) DO UPDATE SET blob=excluded.blob, size=excluded.size,
-               written_at=excluded.written_at, expires_at=excluded.expires_at",
-            params![account, area.as_str(), key, blob, size as i64, now, now + ttl],
-        )?;
+                "INSERT INTO items(account,area,key,blob,size,content_type,metadata,written_at,expires_at)
+                   VALUES(?,?,?,?,?,?,?,?,?)",
+                params![
+                    account,
+                    area.as_str(),
+                    key,
+                    blob,
+                    size as i64,
+                    upload.content_type,
+                    metadata,
+                    now,
+                    now + ttl
+                ],
+            )?;
             tx.execute(
-            "INSERT INTO usage(account,area,bytes,items) VALUES(?,?,?,?)
-               ON CONFLICT(account,area) DO UPDATE SET bytes=bytes+excluded.bytes-?, items=items+excluded.items",
-            params![account, area.as_str(), size as i64, item_delta, old_size as i64],
-        )?;
+                "INSERT INTO usage(account,area,bytes,items) VALUES(?,?,?,?)
+                   ON CONFLICT(account,area) DO UPDATE SET bytes=bytes+excluded.bytes-?, items=items+excluded.items",
+                params![
+                    account,
+                    area.as_str(),
+                    size as i64,
+                    i64::from(old.is_none()),
+                    old_size as i64
+                ],
+            )?;
             tx.commit()?;
             Ok(())
         })();
         recorded.map_err(Uncommitted)?;
-        inner.used_total = inner.used_total.saturating_sub(old_size) + size;
-        // Still under the lock: a reader sees the row only with its file.
+        inner.committed_total = inner.committed_total.saturating_sub(old_size) + size;
+        inner.ledger_total = inner.ledger_total.saturating_sub(reserved.max(0) as u64) + old_size;
+        // Still under the lock: a reader sees the object only with its file.
         let renamed = fs::rename(self.tmp_path(blob), &target);
         if let Ok(dir) = File::open(&parent) {
             let _ = dir.sync_all();
         }
         drop(inner);
         if let Err(error) = renamed {
-            // The row is committed: `recover` finishes the rename at the next start.
             return Err(Committed(io_fault("rename", error)));
         }
         if let Some((old_blob, _, _)) = old {
-            let _ = fs::remove_file(self.blob_path(account, &old_blob));
+            self.finish_delete(account, &old_blob, old_size);
         }
-        Ok(Stat {
-            key: key.to_string(),
+        Ok(Head {
+            key: key.clone(),
             size,
+            content_type: upload.content_type.clone(),
+            metadata: upload.metadata.clone(),
             written_at: now,
             expires_at: now + ttl,
-            version: blob.to_string(),
+            etag: blob.clone(),
         })
     }
 
-    /// Starts writing `key`; nothing is visible before [`Upload::commit`].
-    pub fn upload(self: &Arc<Self>, account: &str, area: StorageArea, key: &str) -> Result<Upload> {
+    /// Starts writing `key` (`reserved`, then `writing`). `declared`: the
+    /// size announced (HTTP), held at once and required at commit.
+    pub fn upload(
+        self: &Arc<Self>,
+        account: &str,
+        area: StorageArea,
+        key: &str,
+        options: PutOptions,
+        declared: Option<u64>,
+    ) -> Result<Upload> {
         check_key("key", key, false)?;
-        let replaced = {
-            let inner = self.lock();
-            Self::live(&inner.conn, account, area, key)?.map_or(0, |s| s.size)
-        };
+        let content_type = options.validate()?;
+        let max = self.options.max_object_bytes;
+        if declared.is_some_and(|d| d > max) {
+            return Err(too_large(max));
+        }
         let blob = random_id();
+        let replaced = {
+            let mut inner = self.lock();
+            let current = Self::live(&inner.conn, account, area, key)?;
+            if options.if_absent && current.is_some() {
+                return Err(storage_error(
+                    StorageCode::AlreadyExists,
+                    "An object already has this key (ifAbsent)",
+                ));
+            }
+            let replaced = current.map_or(0, |h| h.size);
+            self.hold(
+                &mut inner,
+                Hold {
+                    account,
+                    area,
+                    key,
+                    blob: &blob,
+                    from: None,
+                    to: declared.unwrap_or(0),
+                    replaced,
+                },
+            )?;
+            replaced
+        };
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(self.tmp_path(&blob))
-            .map_err(|e| io_fault("create", e))?;
+            .open(self.tmp_path(&blob));
+        let file = match file {
+            Ok(file) => file,
+            Err(e) => {
+                self.cancel(&blob);
+                return Err(io_fault("create", e));
+            }
+        };
+        let _ = self.lock().conn.execute(
+            "UPDATE ledger SET state='writing', updated_at=? WHERE blob=?",
+            params![now_ms(), blob],
+        );
         Ok(Upload {
             storage: self.clone(),
             account: account.to_string(),
             area,
             key: key.to_string(),
             blob,
+            content_type,
+            metadata: options.metadata,
+            if_absent: options.if_absent,
             file: Some(file),
             written: 0,
+            reserved: declared.unwrap_or(0),
+            declared,
             replaced,
+            sniff: Vec::new(),
         })
     }
 
-    /// Writes a whole value at once.
+    /// Lakebed's `put`: writes a whole object at once.
     pub fn put(
         self: &Arc<Self>,
         account: &str,
         area: StorageArea,
         key: &str,
-        data: &[u8],
-    ) -> Result<Stat> {
-        let mut upload = self.upload(account, area, key)?;
-        for chunk in data.chunks(STORAGE_CHUNK_BYTES as usize) {
+        body: &[u8],
+        options: PutOptions,
+    ) -> Result<Head> {
+        let mut upload = self.upload(account, area, key, options, Some(body.len() as u64))?;
+        for chunk in body.chunks(STORAGE_CHUNK_BYTES as usize) {
             upload.write(chunk)?;
         }
         upload.commit()
     }
 
-    /// `length` bytes from `offset` (fewer at the end), with the stat.
+    /// The head and an open file of a live object (opened under the lock: a
+    /// commit or a delete cannot slip between; an open file stays readable
+    /// after its unlink).
+    pub fn open_object(
+        &self,
+        account: &str,
+        area: StorageArea,
+        key: &str,
+    ) -> Result<Option<(Head, File)>> {
+        check_key("key", key, false)?;
+        let inner = self.lock();
+        let Some(head) = Self::live(&inner.conn, account, area, key)? else {
+            return Ok(None);
+        };
+        match File::open(self.blob_path(account, &head.etag)) {
+            Ok(file) => Ok(Some((head, file))),
+            Err(e) => Err(io_fault("open", e)),
+        }
+    }
+
+    /// Lakebed's `get`, for one range: `length` bytes from `offset` (fewer at
+    /// the end, at most one chunk), with the head.
     pub fn get(
         &self,
         account: &str,
@@ -749,145 +1333,168 @@ impl UserStorage {
         key: &str,
         offset: u64,
         length: u64,
-    ) -> Result<Option<(Stat, Vec<u8>)>> {
-        check_key("key", key, false)?;
-        // Look up and open under the lock: a commit or a delete cannot slip
-        // between (an open file stays readable after its unlink).
-        let (stat, file) = {
-            let inner = self.lock();
-            let Some(stat) = Self::live(&inner.conn, account, area, key)? else {
-                return Ok(None);
-            };
-            let file = match File::open(self.blob_path(account, &stat.version)) {
-                Ok(file) => file,
-                Err(e) => return Err(io_fault("open", e)),
-            };
-            (stat, file)
+    ) -> Result<Option<(Head, Vec<u8>)>> {
+        let Some((head, mut file)) = self.open_object(account, area, key)? else {
+            return Ok(None);
         };
-        let start = offset.min(stat.size);
-        let n = length.min(stat.size - start).min(STORAGE_CHUNK_BYTES);
+        let start = offset.min(head.size);
+        let n = length.min(head.size - start).min(STORAGE_CHUNK_BYTES);
         let mut buf = vec![0u8; n as usize];
-        let mut file = file;
         file.seek(SeekFrom::Start(start))
             .and_then(|_| file.read_exact(&mut buf))
             .map_err(|e| io_fault("read", e))?;
-        Ok(Some((stat, buf)))
+        Ok(Some((head, buf)))
     }
 
-    pub fn stat(&self, account: &str, area: StorageArea, key: &str) -> Result<Option<Stat>> {
+    pub fn head(&self, account: &str, area: StorageArea, key: &str) -> Result<Option<Head>> {
         check_key("key", key, false)?;
         let inner = self.lock();
         Self::live(&inner.conn, account, area, key)
     }
 
-    /// `true` when a live value was deleted.
+    /// Lakebed's `delete` (idempotent). Answers whether a live object was deleted.
     pub fn delete(&self, account: &str, area: StorageArea, key: &str) -> Result<bool> {
         check_key("key", key, false)?;
         let mut inner = self.lock();
         let now = now_ms();
-        let old: Option<(String, i64, i64)> = inner
+        let row: Option<(i64, String, i64, i64)> = inner
             .conn
             .query_row(
-                "SELECT blob,size,expires_at FROM items WHERE account=? AND area=? AND key=?",
+                "SELECT rowid,blob,size,expires_at FROM items WHERE account=? AND area=? AND key=?",
                 params![account, area.as_str(), key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((blob, size, expires_at)) = old else {
+        let Some((rowid, blob, size, expires_at)) = row else {
             return Ok(false);
         };
-        let tx = inner.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM items WHERE account=? AND area=? AND key=?",
-            params![account, area.as_str(), key],
+        Self::drop_rows(
+            &mut inner,
+            &[(
+                rowid,
+                account.into(),
+                area.as_str().into(),
+                blob.clone(),
+                size,
+            )],
+            now,
         )?;
-        tx.execute(
-            "UPDATE usage SET bytes=bytes-?, items=items-1 WHERE account=? AND area=?",
-            params![size, account, area.as_str()],
-        )?;
-        tx.execute("DELETE FROM usage WHERE items<=0", [])?;
-        tx.execute(
-            "INSERT OR IGNORE INTO trash(blob,account) VALUES(?,?)",
-            params![blob, account],
-        )?;
-        tx.commit()?;
-        inner.used_total = inner.used_total.saturating_sub(size.max(0) as u64);
         drop(inner);
-        if fs::remove_file(self.blob_path(account, &blob)).is_ok() {
-            let inner = self.lock();
-            let _ = inner
-                .conn
-                .execute("DELETE FROM trash WHERE blob=?", params![blob]);
-        }
+        self.finish_delete(account, &blob, size.max(0) as u64);
         Ok(expires_at > now)
     }
 
-    /// One page of live items whose key starts with `prefix`, after `cursor`.
+    /// Lakebed's `list(prefix, { maxObjects })`: live objects whose key starts
+    /// with `prefix`, in key order, after `after` (the last key of the
+    /// previous page). Answers the next `after` when there are more.
     pub fn list(
         &self,
         account: &str,
         area: StorageArea,
         prefix: &str,
-        cursor: Option<&str>,
-        limit: u32,
-    ) -> Result<(Vec<Stat>, Option<String>)> {
+        after: Option<&str>,
+        max_objects: u32,
+    ) -> Result<(Vec<Head>, Option<String>)> {
         check_key("prefix", prefix, true)?;
-        if let Some(cursor) = cursor {
-            check_key("cursor", cursor, false)?;
+        if let Some(after) = after {
+            check_key("cursor", after, false)?;
         }
-        let limit = limit.clamp(1, MAX_LIST);
+        let limit = max_objects.clamp(1, MAX_LIST);
         let inner = self.lock();
         // Keys compare as bytes (BINARY collation), like Rust strings: the
         // keys with `prefix` are one contiguous range from `prefix` on.
-        let start = match cursor {
-            Some(c) if c > prefix => c,
-            _ => prefix,
+        let (start, inclusive) = match after {
+            Some(a) if a >= prefix => (a, false),
+            _ => (prefix, true),
         };
-        let inclusive = cursor.is_none_or(|c| c < prefix);
-        let mut stmt = inner.conn.prepare_cached(if inclusive {
-            "SELECT key,blob,size,written_at,expires_at FROM items
-               WHERE account=? AND area=? AND key>=? AND expires_at>? ORDER BY key LIMIT ?"
-        } else {
-            "SELECT key,blob,size,written_at,expires_at FROM items
-               WHERE account=? AND area=? AND key>? AND expires_at>? ORDER BY key LIMIT ?"
-        })?;
+        let op = if inclusive { ">=" } else { ">" };
+        let mut stmt = inner.conn.prepare_cached(&format!(
+            "SELECT {HEAD_COLUMNS} FROM items
+               WHERE account=? AND area=? AND key{op}? AND expires_at>? ORDER BY key LIMIT ?"
+        ))?;
         let rows = stmt.query_map(
             params![account, area.as_str(), start, now_ms(), limit + 1],
-            |r| {
-                Ok(Stat {
-                    key: r.get(0)?,
-                    version: r.get(1)?,
-                    size: r.get::<_, i64>(2)? as u64,
-                    written_at: r.get(3)?,
-                    expires_at: r.get(4)?,
-                })
-            },
+            head_row,
         )?;
-        let mut items = Vec::new();
+        let mut objects = Vec::new();
         let mut more = false;
         for row in rows {
-            let stat = row?;
-            if !stat.key.starts_with(prefix) {
+            let head = row?;
+            if !head.key.starts_with(prefix) {
                 break;
             }
-            if items.len() as u32 == limit {
+            if objects.len() as u32 == limit {
                 more = true;
                 break;
             }
-            items.push(stat);
+            objects.push(head);
         }
         let next = if more {
-            items.last().map(|s| s.key.clone())
+            objects.last().map(|h| h.key.clone())
         } else {
             None
         };
-        Ok((items, next))
+        Ok((objects, next))
     }
 
-    /// Committed bytes and items of one area (expired items count until swept).
-    pub fn usage(&self, account: &str, area: StorageArea) -> Result<AreaUsage> {
+    /// The ledger's `inspect` for one area of one account.
+    pub fn usage(&self, account: &str, area: StorageArea) -> Result<LedgerUsage> {
         let inner = self.lock();
-        Self::area_usage(&inner.conn, account, area)
+        let committed = Self::committed(&inner.conn, account, area)?;
+        let mut usage = LedgerUsage {
+            committed_bytes: committed.bytes,
+            objects: committed.objects,
+            ..LedgerUsage::default()
+        };
+        let mut stmt = inner.conn.prepare_cached(
+            "SELECT key,size,state,updated_at FROM ledger WHERE account=? AND area=? ORDER BY updated_at",
+        )?;
+        let rows = stmt.query_map(params![account, area.as_str()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?.max(0) as u64,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (key, size, state, updated_at) = row?;
+            match state.as_str() {
+                "reserved" => usage.reserved_bytes += size,
+                "deleting" => usage.deleting_bytes += size,
+                _ => usage.uncertain_bytes += size,
+            }
+            if usage.reservations.len() < 100 {
+                usage.reservations.push(json!({
+                    "key": key, "size": size, "state": state, "updatedAt": iso_ms(updated_at),
+                }));
+            }
+        }
+        usage.used_bytes = usage.committed_bytes
+            + usage.reserved_bytes
+            + usage.uncertain_bytes
+            + usage.deleting_bytes;
+        Ok(usage)
+    }
+
+    /// `usage` as answered to functions and over HTTP, with the area's limits.
+    pub fn usage_json(&self, account: &str, area: StorageArea) -> Result<Value> {
+        let u = self.usage(account, area)?;
+        let limits = self.options.area(area);
+        Ok(json!({
+            "area": area.as_str(),
+            "initialized": true,
+            "usedBytes": u.used_bytes,
+            "reservedBytes": u.reserved_bytes,
+            "uncertainBytes": u.uncertain_bytes,
+            "committedBytes": u.committed_bytes,
+            "deletingBytes": u.deleting_bytes,
+            "objects": u.objects,
+            "reservations": u.reservations,
+            "quotaBytes": limits.quota_bytes,
+            "ttlMs": limits.ttl_ms,
+            "maxObjectBytes": self.options.max_object_bytes,
+        }))
     }
 
     /// Every account's usage, for operators (admin snapshot hook).
@@ -900,55 +1507,33 @@ impl UserStorage {
             Ok(json!({
                 "account": r.get::<_, String>(0)?,
                 "area": r.get::<_, String>(1)?,
-                "bytes": r.get::<_, i64>(2)?,
-                "items": r.get::<_, i64>(3)?,
+                "committedBytes": r.get::<_, i64>(2)?,
+                "objects": r.get::<_, i64>(3)?,
             }))
         })?;
         Ok(json!({
-            "usedBytes": inner.used_total,
-            "reservedBytes": inner.reserved_total,
+            "committedBytes": inner.committed_total,
+            "ledgerBytes": inner.ledger_total,
             "diskCapBytes": self.options.disk_cap_bytes,
             "accounts": Value::Array(rows.collect::<rusqlite::Result<_>>()?),
         }))
     }
 
-    /// Path of the database (tests).
+    /// The storage directory (tests).
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 }
 
-/// Why a commit failed, and whether its row is in the index.
-enum CommitError {
-    Uncommitted(Error),
-    Committed(Error),
-}
-use CommitError::{Committed, Uncommitted};
-
-impl CommitError {
-    fn into_inner(self) -> Error {
-        match self {
-            Uncommitted(e) | Committed(e) => e,
-        }
-    }
-}
-
-fn quota_error(area: StorageArea, quota: u64) -> Error {
-    limit(
-        "storage_quota_exceeded",
-        format!(
-            "The {} storage area is limited to {quota} bytes per account",
-            area.as_str()
-        ),
-    )
-}
-
-fn full() -> Error {
-    Error::Fault(Fault(crate::error::Failure::new(
-        Kind::Limit,
-        "storage_full",
-        "User storage is full on this server; try again later",
-    )))
+/// One change of a ledger entry (see [`UserStorage::hold`]).
+struct Hold<'a> {
+    account: &'a str,
+    area: StorageArea,
+    key: &'a str,
+    blob: &'a str,
+    from: Option<u64>,
+    to: u64,
+    replaced: u64,
 }
 
 #[cfg(test)]
@@ -974,29 +1559,56 @@ mod tests {
         }
     }
 
+    fn put(
+        s: &Arc<UserStorage>,
+        account: &str,
+        area: StorageArea,
+        key: &str,
+        body: &[u8],
+    ) -> Result<Head> {
+        s.put(account, area, key, body, PutOptions::default())
+    }
+
+    fn files(dir: &Path) -> usize {
+        fs::read_dir(dir.join("blobs"))
+            .unwrap()
+            .flat_map(|d| fs::read_dir(d.unwrap().path()).unwrap())
+            .count()
+    }
+
     #[test]
-    fn put_get_list_delete() {
+    fn put_get_head_list_delete() {
         let dir = tempfile::tempdir().unwrap();
         let s = open(dir.path(), |_| {});
         let a = StorageArea::Short;
         assert!(s.get("acc", a, "k", 0, u64::MAX).unwrap().is_none());
-        let st = s.put("acc", a, "bt/1", b"hello").unwrap();
-        assert_eq!(st.size, 5);
-        s.put("acc", a, "bt/2", b"x").unwrap();
-        s.put("acc", a, "other", b"y").unwrap();
-        let (stat, data) = s.get("acc", a, "bt/1", 1, 3).unwrap().unwrap();
-        assert_eq!((stat.size, data.as_slice()), (5, &b"ell"[..]));
-        let (items, next) = s.list("acc", a, "bt/", None, 1).unwrap();
-        assert_eq!(items[0].key, "bt/1");
-        let (items, next) = s.list("acc", a, "bt/", next.as_deref(), 1).unwrap();
-        assert_eq!((items[0].key.as_str(), next), ("bt/2", None));
-        assert_eq!(s.usage("acc", a).unwrap(), AreaUsage { bytes: 7, items: 3 });
-        // Replacing frees the old value.
-        s.put("acc", a, "bt/1", b"hi").unwrap();
-        assert_eq!(s.usage("acc", a).unwrap().bytes, 4);
+        let options = PutOptions {
+            content_type: Some("Text/CSV; charset=utf-8".into()),
+            metadata: [("source".to_string(), "backtest".to_string())].into(),
+            if_absent: false,
+        };
+        let h = s.put("acc", a, "bt/1", b"hello", options).unwrap();
+        assert_eq!((h.size, h.content_type.as_str()), (5, "text/csv"));
+        put(&s, "acc", a, "bt/2", b"x").unwrap();
+        put(&s, "acc", a, "other", b"y").unwrap();
+        let (head, data) = s.get("acc", a, "bt/1", 1, 3).unwrap().unwrap();
+        assert_eq!((head.size, data.as_slice()), (5, &b"ell"[..]));
+        assert_eq!(head.metadata["source"], "backtest");
+        assert_eq!(s.head("acc", a, "bt/1").unwrap().unwrap().etag, h.etag);
+        let (objects, next) = s.list("acc", a, "bt/", None, 1).unwrap();
+        assert_eq!(objects[0].key, "bt/1");
+        let (objects, next) = s.list("acc", a, "bt/", next.as_deref(), 1).unwrap();
+        assert_eq!((objects[0].key.as_str(), next), ("bt/2", None));
+        let u = s.usage("acc", a).unwrap();
+        assert_eq!((u.committed_bytes, u.used_bytes, u.objects), (7, 7, 3));
+        // Replacing frees the old object.
+        put(&s, "acc", a, "bt/1", b"hi").unwrap();
+        assert_eq!(s.usage("acc", a).unwrap().used_bytes, 4);
         assert!(s.delete("acc", a, "bt/1").unwrap());
         assert!(!s.delete("acc", a, "bt/1").unwrap());
-        assert_eq!(s.usage("acc", a).unwrap(), AreaUsage { bytes: 2, items: 2 });
+        let u = s.usage("acc", a).unwrap();
+        assert_eq!((u.committed_bytes, u.deleting_bytes, u.objects), (2, 0, 2));
+        assert_eq!(files(dir.path()), 2);
         // The other area is apart.
         assert!(
             s.get("acc", StorageArea::Long, "other", 0, 10)
@@ -1006,17 +1618,78 @@ mod tests {
     }
 
     #[test]
+    fn if_absent_content_types_and_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path(), |_| {});
+        let a = StorageArea::Long;
+        let once = PutOptions {
+            if_absent: true,
+            ..PutOptions::default()
+        };
+        s.put("acc", a, "k", b"1", once.clone()).unwrap();
+        assert_eq!(
+            code(s.put("acc", a, "k", b"2", once).unwrap_err()),
+            "already_exists"
+        );
+        assert_eq!(s.get("acc", a, "k", 0, 9).unwrap().unwrap().1, b"1");
+        let typed = |t: &str| PutOptions {
+            content_type: Some(t.into()),
+            ..PutOptions::default()
+        };
+        assert_eq!(
+            sanitize_content_type(Some("not a type")),
+            DEFAULT_CONTENT_TYPE
+        );
+        assert_eq!(sanitize_content_type(None), DEFAULT_CONTENT_TYPE);
+        for (body, t) in [
+            (&b"<!DOCTYPE html><p>"[..], "text/plain"),
+            (b"  <html>", "application/json"),
+            (b"MZ\x90\x00", "image/png"),
+            (b"\x7fELF", "application/octet-stream"),
+            (b"#!/bin/sh", "text/plain"),
+            (b"ok", "text/html"),
+            (b"ok", "application/javascript; charset=utf-8"),
+        ] {
+            assert_eq!(
+                code(s.put("acc", a, "x", body, typed(t)).unwrap_err()),
+                "blocked_type",
+                "{t}"
+            );
+        }
+        // Detection also works when the first bytes come in tiny chunks.
+        let mut u = s
+            .upload("acc", a, "x", PutOptions::default(), None)
+            .unwrap();
+        u.write(b"#").unwrap();
+        u.write(b"!").unwrap();
+        assert_eq!(code(u.commit().unwrap_err()), "blocked_type");
+        let bad = |k: &str, v: &str| PutOptions {
+            metadata: [(k.to_string(), v.to_string())].into(),
+            ..PutOptions::default()
+        };
+        for (k, v) in [("Upper", "v"), ("", "v"), ("k", "é"), ("k", "line\n")] {
+            assert_eq!(
+                code(s.put("acc", a, "m", b"1", bad(k, v)).unwrap_err()),
+                "invalid_request"
+            );
+        }
+        // Nothing was left behind by the refused writes.
+        assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
+        assert_eq!(s.usage("acc", a).unwrap().used_bytes, 1);
+    }
+
+    #[test]
     fn accounts_are_isolated() {
         let dir = tempfile::tempdir().unwrap();
         let s = open(dir.path(), |_| {});
-        s.put("alice", StorageArea::Long, "secret", b"a").unwrap();
+        put(&s, "alice", StorageArea::Long, "secret", b"a").unwrap();
         assert!(
             s.get("bob", StorageArea::Long, "secret", 0, 10)
                 .unwrap()
                 .is_none()
         );
         assert!(
-            s.stat("bob", StorageArea::Long, "secret")
+            s.head("bob", StorageArea::Long, "secret")
                 .unwrap()
                 .is_none()
         );
@@ -1027,7 +1700,7 @@ mod tests {
                 .0
                 .is_empty()
         );
-        assert_eq!(s.usage("bob", StorageArea::Long).unwrap().bytes, 0);
+        assert_eq!(s.usage("bob", StorageArea::Long).unwrap().used_bytes, 0);
         assert!(
             s.get("alice", StorageArea::Long, "secret", 0, 10)
                 .unwrap()
@@ -1041,16 +1714,22 @@ mod tests {
         let s = open(dir.path(), |_| {});
         let a = StorageArea::Short;
         for bad in ["", "a\0b", "line\n", &"x".repeat(513)] {
-            assert!(code(s.put("acc", a, bad, b"1").unwrap_err()).starts_with("invalid"));
+            assert_eq!(
+                code(put(&s, "acc", a, bad, b"1").unwrap_err()),
+                "invalid_request"
+            );
         }
         // Path-like keys are plain strings: they land in blobs/ under a random name.
         for key in ["../../etc/passwd", "/abs", "a/../../b", "..", "é/ü"] {
-            s.put("acc", a, key, b"1").unwrap();
+            put(&s, "acc", a, key, b"1").unwrap();
             assert_eq!(s.get("acc", a, key, 0, 1).unwrap().unwrap().1, b"1");
         }
         assert!(!dir.path().join("etc").exists());
         assert!(!dir.path().parent().unwrap().join("abs").exists());
-        assert!(code(s.list("acc", a, "\u{7f}", None, 1).unwrap_err()).starts_with("invalid"));
+        assert_eq!(
+            code(s.list("acc", a, "\u{7f}", None, 1).unwrap_err()),
+            "invalid_request"
+        );
     }
 
     #[test]
@@ -1058,19 +1737,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = open(dir.path(), |o| o.long.quota_bytes = 100);
         let a = StorageArea::Long;
-        s.put("acc", a, "a", &[0; 60]).unwrap();
+        put(&s, "acc", a, "a", &[0; 60]).unwrap();
         assert_eq!(
-            code(s.put("acc", a, "b", &[0; 41]).unwrap_err()),
-            "storage_quota_exceeded"
+            code(put(&s, "acc", a, "b", &[0; 41]).unwrap_err()),
+            "quota_exceeded"
         );
-        s.put("acc", a, "b", &[0; 40]).unwrap();
-        // Replacing a by a value of the same size fits.
-        s.put("acc", a, "a", &[1; 60]).unwrap();
-        assert_eq!(s.usage("acc", a).unwrap().bytes, 100);
+        put(&s, "acc", a, "b", &[0; 40]).unwrap();
+        // Replacing a by an object of the same size fits.
+        put(&s, "acc", a, "a", &[1; 60]).unwrap();
+        assert_eq!(s.usage("acc", a).unwrap().committed_bytes, 100);
         // Another account has its own quota.
-        s.put("other", a, "a", &[0; 100]).unwrap();
-        // Nothing was left behind by the refused write.
+        put(&s, "other", a, "a", &[0; 100]).unwrap();
         assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
+        assert_eq!(StorageCode::QuotaExceeded.status(), 413);
+        assert_eq!(
+            StorageCode::from_code("blocked_type").unwrap().status(),
+            415
+        );
     }
 
     #[test]
@@ -1083,9 +1766,8 @@ mod tests {
                 std::thread::spawn(move || {
                     let mut ok = 0;
                     for i in 0..20 {
-                        if s.put("acc", StorageArea::Short, &format!("{t}/{i}"), &[7; 100])
-                            .is_ok()
-                        {
+                        let key = format!("{t}/{i}");
+                        if put(&s, "acc", StorageArea::Short, &key, &[7; 100]).is_ok() {
                             ok += 1;
                         }
                     }
@@ -1094,81 +1776,83 @@ mod tests {
             })
             .collect();
         let ok: u64 = threads.into_iter().map(|t| t.join().unwrap()).sum();
-        let usage = s.usage("acc", StorageArea::Short).unwrap();
+        let u = s.usage("acc", StorageArea::Short).unwrap();
         assert_eq!(ok, 100);
         assert_eq!(
-            usage,
-            AreaUsage {
-                bytes: 10_000,
-                items: 100
-            }
+            (u.committed_bytes, u.objects, u.used_bytes),
+            (10_000, 100, 10_000)
         );
-        let files = fs::read_dir(dir.path().join("blobs"))
-            .unwrap()
-            .flat_map(|d| fs::read_dir(d.unwrap().path()).unwrap())
-            .count();
-        assert_eq!(files, 100);
+        assert_eq!(files(dir.path()), 100);
     }
 
     #[test]
-    fn parallel_uploads_reserve_their_bytes() {
+    fn the_ledger_holds_uploads_in_progress() {
         let dir = tempfile::tempdir().unwrap();
         let s = open(dir.path(), |o| o.short.quota_bytes = 100);
-        let mut u1 = s.upload("acc", StorageArea::Short, "a").unwrap();
-        let mut u2 = s.upload("acc", StorageArea::Short, "b").unwrap();
-        u1.write(&[0; 60]).unwrap();
-        assert_eq!(
-            code(u2.write(&[0; 60]).unwrap_err()),
-            "storage_quota_exceeded"
-        );
+        let a = StorageArea::Short;
+        // Declared up front (HTTP): held at once, `reserved` then `writing`.
+        let mut u1 = s
+            .upload("acc", a, "a", PutOptions::default(), Some(60))
+            .unwrap();
+        let u = s.usage("acc", a).unwrap();
+        assert_eq!((u.uncertain_bytes, u.used_bytes), (60, 60));
+        assert_eq!(u.reservations[0]["state"], "writing");
+        // Growing chunk by chunk (writer): refused when over.
+        let mut u2 = s
+            .upload("acc", a, "b", PutOptions::default(), None)
+            .unwrap();
+        assert_eq!(code(u2.write(&[0; 41]).unwrap_err()), "quota_exceeded");
         drop(u2);
+        u1.write(&[0; 30]).unwrap();
+        assert_eq!(code(u1.write(&[0; 31]).unwrap_err()), "invalid_request");
+        u1.write(&[0; 30]).unwrap();
         u1.commit().unwrap();
-        // The dropped upload released its reservation and its file.
-        s.put("acc", StorageArea::Short, "c", &[0; 40]).unwrap();
+        let u = s.usage("acc", a).unwrap();
+        assert_eq!(
+            (u.committed_bytes, u.uncertain_bytes, u.reservations.len()),
+            (60, 0, 0)
+        );
+        // A short upload is refused at commit.
+        let mut short = s
+            .upload("acc", a, "c", PutOptions::default(), Some(10))
+            .unwrap();
+        short.write(&[0; 5]).unwrap();
+        assert_eq!(code(short.commit().unwrap_err()), "invalid_request");
+        put(&s, "acc", a, "c", &[0; 40]).unwrap();
         assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
+        assert_eq!(s.usage("acc", a).unwrap().used_bytes, 100);
     }
 
     #[test]
     fn disk_cap_refuses_writes() {
         let dir = tempfile::tempdir().unwrap();
         let s = open(dir.path(), |o| o.disk_cap_bytes = 150);
-        s.put("a", StorageArea::Short, "k", &[0; 100]).unwrap();
-        assert_eq!(
-            code(s.put("b", StorageArea::Short, "k", &[0; 51]).unwrap_err()),
-            "storage_full"
-        );
+        put(&s, "a", StorageArea::Short, "k", &[0; 100]).unwrap();
+        let e = put(&s, "b", StorageArea::Short, "k", &[0; 51]).unwrap_err();
+        assert_eq!(code(e), "unavailable");
         s.delete("a", StorageArea::Short, "k").unwrap();
-        s.put("b", StorageArea::Short, "k", &[0; 51]).unwrap();
+        put(&s, "b", StorageArea::Short, "k", &[0; 51]).unwrap();
     }
 
     #[test]
-    fn values_expire_after_last_write_and_reads_do_not_extend() {
+    fn objects_expire_after_last_write_and_reads_do_not_extend() {
         let dir = tempfile::tempdir().unwrap();
         let s = open(dir.path(), |o| o.short.ttl_ms = 200);
         let a = StorageArea::Short;
-        let first = s.put("acc", a, "k", b"v").unwrap();
+        let first = put(&s, "acc", a, "k", b"v").unwrap();
         assert_eq!(first.expires_at - first.written_at, 200);
         std::thread::sleep(Duration::from_millis(120));
-        // A read does not move the expiry.
-        let (stat, _) = s.get("acc", a, "k", 0, 1).unwrap().unwrap();
-        assert_eq!(stat.expires_at, first.expires_at);
+        let (head, _) = s.get("acc", a, "k", 0, 1).unwrap().unwrap();
+        assert_eq!(head.expires_at, first.expires_at);
         std::thread::sleep(Duration::from_millis(120));
         assert!(s.get("acc", a, "k", 0, 1).unwrap().is_none());
         assert!(s.list("acc", a, "", None, 10).unwrap().0.is_empty());
-        // Until swept, it still counts; the sweep frees it and its file.
         assert_eq!(s.sweep(now_ms()).unwrap(), 1);
-        assert_eq!(s.usage("acc", a).unwrap(), AreaUsage::default());
-        assert_eq!(
-            fs::read_dir(dir.path().join("blobs"))
-                .unwrap()
-                .flat_map(|d| fs::read_dir(d.unwrap().path()).unwrap())
-                .count(),
-            0
-        );
-        // A write restarts the lifetime.
-        let w1 = s.put("acc", a, "k", b"1").unwrap();
+        assert_eq!(s.usage("acc", a).unwrap(), LedgerUsage::default());
+        assert_eq!(files(dir.path()), 0);
+        let w1 = put(&s, "acc", a, "k", b"1").unwrap();
         std::thread::sleep(Duration::from_millis(120));
-        let w2 = s.put("acc", a, "k", b"2").unwrap();
+        let w2 = put(&s, "acc", a, "k", b"2").unwrap();
         assert!(w2.expires_at >= w1.expires_at + 100);
         std::thread::sleep(Duration::from_millis(120));
         assert_eq!(s.get("acc", a, "k", 0, 1).unwrap().unwrap().1, b"2");
@@ -1182,25 +1866,25 @@ mod tests {
             o.sweep_batch = 7;
         });
         for i in 0..30 {
-            s.put("acc", StorageArea::Short, &format!("{i}"), b"x")
-                .unwrap();
+            put(&s, "acc", StorageArea::Short, &format!("{i}"), b"x").unwrap();
         }
-        s.put("acc", StorageArea::Long, "kept", b"x").unwrap();
+        put(&s, "acc", StorageArea::Long, "kept", b"x").unwrap();
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(s.sweep(now_ms()).unwrap(), 30);
-        assert_eq!(s.usage("acc", StorageArea::Long).unwrap().items, 1);
+        assert_eq!(s.usage("acc", StorageArea::Long).unwrap().objects, 1);
+        assert_eq!(s.usage("acc", StorageArea::Short).unwrap().used_bytes, 0);
     }
 
     #[test]
-    fn large_values_in_chunks() {
+    fn large_objects_in_chunks() {
         let dir = tempfile::tempdir().unwrap();
-        let s = open(dir.path(), |o| o.max_value_bytes = 9 * MIB);
+        let s = open(dir.path(), |o| o.max_object_bytes = 9 * MIB);
         let big: Vec<u8> = (0..9 * MIB).map(|i| (i % 251) as u8).collect();
-        let st = s.put("acc", StorageArea::Short, "big", &big).unwrap();
-        assert_eq!(st.size, 9 * MIB);
+        let h = put(&s, "acc", StorageArea::Short, "big", &big).unwrap();
+        assert_eq!(h.size, 9 * MIB);
         let mut back = Vec::new();
-        while (back.len() as u64) < st.size {
-            let (stat, chunk) = s
+        while (back.len() as u64) < h.size {
+            let (head, chunk) = s
                 .get(
                     "acc",
                     StorageArea::Short,
@@ -1210,33 +1894,29 @@ mod tests {
                 )
                 .unwrap()
                 .unwrap();
-            assert_eq!(stat.version, st.version);
+            assert_eq!(head.etag, h.etag);
             assert!(chunk.len() as u64 <= STORAGE_CHUNK_BYTES);
             back.extend_from_slice(&chunk);
         }
         assert_eq!(back, big);
         let too_big = vec![0u8; (9 * MIB + 1) as usize];
         assert_eq!(
-            code(s.put("acc", StorageArea::Short, "x", &too_big).unwrap_err()),
-            "storage_value_too_large"
+            code(put(&s, "acc", StorageArea::Short, "x", &too_big).unwrap_err()),
+            "too_large"
         );
     }
 
     /// A real `kill -9` while a child process writes in a loop: every
-    /// value read back afterwards is whole, and usage matches the files.
+    /// object read back afterwards is whole, and usage matches the files.
     #[test]
     fn kill_9_mid_write_leaves_no_corruption() {
         if let Ok(dir) = std::env::var("FUNRUN_STORAGE_CRASH_CHILD") {
-            let s = open(Path::new(&dir), |o| o.max_value_bytes = 64 * MIB);
+            let s = open(Path::new(&dir), |_| {});
             for i in 0u64.. {
                 let fill = (i % 200) as u8 + 1;
                 let size = 1 + (i as usize * 7919) % (6 * MIB as usize);
-                let _ = s.put(
-                    "acc",
-                    StorageArea::Short,
-                    &format!("k{}", i % 5),
-                    &vec![fill; size],
-                );
+                let key = format!("k{}", i % 5);
+                let _ = put(&s, "acc", StorageArea::Short, &key, &vec![fill; size]);
             }
             return;
         }
@@ -1260,25 +1940,28 @@ mod tests {
             let _ = child.wait();
             let s = open(dir.path(), |_| {});
             let mut total = 0;
-            let (items, _) = s.list("acc", StorageArea::Short, "", None, 100).unwrap();
-            seen += items.len();
-            for item in &items {
+            let (objects, _) = s.list("acc", StorageArea::Short, "", None, 100).unwrap();
+            seen += objects.len();
+            for object in &objects {
                 let mut offset = 0;
                 let mut first = None;
-                while offset < item.size {
-                    let (stat, chunk) = s
-                        .get("acc", StorageArea::Short, &item.key, offset, u64::MAX)
+                while offset < object.size {
+                    let (head, chunk) = s
+                        .get("acc", StorageArea::Short, &object.key, offset, u64::MAX)
                         .unwrap()
                         .unwrap();
-                    assert_eq!(stat.size, item.size);
+                    assert_eq!(head.size, object.size);
                     let f = *first.get_or_insert(chunk[0]);
-                    assert!(chunk.iter().all(|&b| b == f), "torn value {}", item.key);
+                    assert!(chunk.iter().all(|&b| b == f), "torn object {}", object.key);
                     offset += chunk.len() as u64;
                 }
-                total += item.size;
+                total += object.size;
             }
-            assert_eq!(s.usage("acc", StorageArea::Short).unwrap().bytes, total);
+            // `recover` cancelled the writes in flight and finished the deletes.
+            let u = s.usage("acc", StorageArea::Short).unwrap();
+            assert_eq!((u.committed_bytes, u.used_bytes), (total, total));
             assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
+            assert_eq!(files(dir.path()), objects.len());
         }
         assert!(seen > 0, "the child wrote nothing before it was killed");
     }
@@ -1288,13 +1971,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         {
             let s = open(dir.path(), |_| {});
-            s.put("acc", StorageArea::Short, "k", b"committed").unwrap();
+            put(&s, "acc", StorageArea::Short, "k", b"committed").unwrap();
             // An upload in progress when the process dies.
-            let mut u = s.upload("acc", StorageArea::Short, "k").unwrap();
+            let mut u = s
+                .upload("acc", StorageArea::Short, "k", PutOptions::default(), None)
+                .unwrap();
             u.write(b"partial").unwrap();
             std::mem::forget(u);
+            assert_eq!(
+                s.usage("acc", StorageArea::Short).unwrap().uncertain_bytes,
+                7
+            );
         }
-        // A committed row whose rename did not happen yet.
+        // A committed object whose rename did not happen yet.
         let blob = {
             let conn = Connection::open(dir.path().join("index.sqlite")).unwrap();
             let blob: String = conn
@@ -1309,11 +1998,19 @@ mod tests {
             blob
         };
         let s = open(dir.path(), |_| {});
-        let (stat, data) = s
+        let (head, data) = s
             .get("acc", StorageArea::Short, "k", 0, 100)
             .unwrap()
             .unwrap();
-        assert_eq!((stat.version, data.as_slice()), (blob, &b"committed"[..]));
+        assert_eq!((head.etag, data.as_slice()), (blob, &b"committed"[..]));
         assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
+        let u = s.usage("acc", StorageArea::Short).unwrap();
+        assert_eq!((u.used_bytes, u.uncertain_bytes), (9, 0));
+    }
+
+    #[test]
+    fn iso_dates() {
+        assert_eq!(iso_ms(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso_ms(1_700_000_000_123), "2023-11-14T22:13:20.123Z");
     }
 }

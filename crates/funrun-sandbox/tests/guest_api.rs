@@ -164,9 +164,9 @@ fn context_has_the_sdk_shape() {
     );
     let ran = fake.run("p", "shape", json!({}));
     let storage_area = json!({
-        "get": "function", "getText": "function", "getJSON": "function", "put": "function",
-        "putJSON": "function", "writer": "function", "delete": "function", "stat": "function",
-        "list": "function", "usage": "function"
+        "put": "function", "get": "function", "head": "function", "delete": "function",
+        "list": "function", "usage": "function", "getText": "function", "getJSON": "function",
+        "putJSON": "function", "writer": "function"
     });
     assert_eq!(
         ran.ok()["shape"],

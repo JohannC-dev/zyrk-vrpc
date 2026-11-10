@@ -552,17 +552,33 @@ async fn user_storage_keeps_values_between_executions() {
     let put = s.run("e2e", "storagePut", json!({"mb": 9})).await;
     assert_eq!(put["status"], "succeeded", "{put}");
     let size = 9 * 1024 * 1024;
-    assert_eq!(put["result"], json!({"size": size, "ttl": 24 * 3_600_000}));
+    assert_eq!(
+        put["result"],
+        json!({"size": size, "ttl": 24 * 3_600_000, "type": "application/x-pattern"})
+    );
     assert!(put["usage"]["storageWriteBytes"].as_u64().unwrap() > size);
     let get = s.run("e2e", "storageGet", json!(null)).await;
     assert_eq!(get["status"], "succeeded", "{get}");
     assert_eq!(
         get["result"],
         json!({
-            "size": size, "ok": true, "summary": {"mb": 9, "size": size},
+            "size": size, "ok": true, "metadata": {"mb": "9"}, "summary": {"mb": 9, "size": size},
             "keys": ["cache/big"], "usage": size, "missing": null,
         })
     );
+    // The same object over HTTP, as the gateway asks for it.
+    let r = s
+        .http
+        .get(format!("{}/v1/storage/short/cache/big", s.url))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("x-functions-account", "alice")
+        .header("range", "bytes=0-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 206);
+    assert_eq!(r.headers()["x-meta-mb"], "9");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &[0, 31, 62, 93]);
     // The value and the JSON summary.
     assert!(get["usage"]["storageReadBytes"].as_u64().unwrap() > size);
     s.close().await;
