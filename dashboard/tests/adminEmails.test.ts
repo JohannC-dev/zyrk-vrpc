@@ -43,3 +43,17 @@ test("comptes affichés : triés, sans doublon, bornés", () => {
   assert.deepEqual(displayedAccounts(s, 2), ["a", "b"]);
   assert.deepEqual(displayedAccounts(null), []);
 });
+
+test("comptes affichés : ceux des tableaux stockage, webhooks, replays et exports aussi, bornés à 300", () => {
+  const s = {
+    accounts: [], sandboxes: [], failures: [], incidents: [],
+    storage: { accountCount: 1, otherAccounts: 0, accounts: [{ account: "st" }] },
+    webhooks: { accounts: [{ account: "wh" }] },
+    replays: { accounts: [{ account: "rp" }] },
+    exports: { top: Array.from({ length: 400 }, (_, i) => ({ account: `x${String(i).padStart(3, "0")}` })) },
+  } as unknown as Snapshot;
+  const shown = displayedAccounts(s);
+  assert.equal(shown.length, 300);
+  for (const id of ["rp", "st", "wh"]) assert.ok(shown.includes(id), id);
+  assert.ok(shown.includes("x000"));
+});

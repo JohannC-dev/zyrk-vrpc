@@ -186,5 +186,8 @@ export function displayedAccounts(s: Snapshot | null, max = 300): string[] {
   for (const a of s.accounts) ids.add(a.account);
   for (const b of s.sandboxes) ids.add(b.account);
   for (const e of [...s.failures, ...(s.serviceFailures ?? []), ...s.incidents]) if (e.account) ids.add(e.account);
+  // Comptes des tableaux stockage, webhooks, replays et exports : leur e-mail aussi.
+  const storage = s.storage && "accounts" in s.storage ? s.storage.accounts : [];
+  for (const a of [...storage, ...(s.webhooks?.accounts ?? []), ...(s.replays?.accounts ?? []), ...(s.exports?.top ?? [])]) ids.add(a.account);
   return [...ids].sort().slice(0, max);
 }
