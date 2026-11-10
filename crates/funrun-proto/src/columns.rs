@@ -38,8 +38,10 @@ pub struct ReadRequest {
     pub with_market: bool,
     /// Also send pool events as rows with `side` 2 and their kind in
     /// `MarketColumns::event`: token reads, every event of the mint (creation,
-    /// migration, pool creation, liquidity added or removed); wallet reads,
-    /// the creations the wallet signed. Implies `with_market`.
+    /// migration, pool creation, liquidity added or removed, fee
+    /// distributions); wallet reads, the creations the wallet signed (not the
+    /// fees it received: `wallets.t2` does not index fee recipients).
+    /// Implies `with_market`.
     #[serde(default)]
     pub with_events: bool,
     /// Also send [`OrderColumns`] (on-chain order), and deliver each batch in
@@ -154,6 +156,11 @@ pub mod market_flags {
     pub const CASHBACK: u16 = 64;
     /// `mayhemMode` of the provider row.
     pub const MAYHEM: u16 = 128;
+    /// A fee distribution that names no token (`mint` is the empty address):
+    /// creator fees collected from the creator's vault, which pools the fees
+    /// of all the creator's tokens. The chain event (`collect_creator_fee`)
+    /// names no mint either.
+    pub const FEE_WITHOUT_TOKEN: u16 = 256;
 
     /// [`super::MarketColumns::event`] values: a trade, or a pool event.
     pub const EVENT_NONE: u8 = 0;
@@ -171,6 +178,20 @@ pub mod market_flags {
     /// `CREATOR_INITIAL_BUY`). Wallet reads with `with_events` get the
     /// creations the wallet signed.
     pub const EVENT_CREATE: u8 = 5;
+    /// Fee distributions (`distributeFees` rows). `quote_mint` is the mint
+    /// paid (`feeMint`), `quote_raw` the total paid by the row, `token_raw`
+    /// 0, `trader` the recipient when the row has only one (`-1` otherwise).
+    /// Holders of the token paid (`holderRewardsRate` fees), up to 8 per row.
+    pub const EVENT_FEE_HOLDERS: u8 = 6;
+    /// Shareholders of the token's creator fees (fee sharing).
+    pub const EVENT_FEE_SHAREHOLDERS: u8 = 7;
+    /// Creator fees collected by the creator; usually without token
+    /// ([`FEE_WITHOUT_TOKEN`]).
+    pub const EVENT_FEE_CREATOR: u8 = 8;
+    /// Fees claimed by a social account (`platform`, `userId`).
+    pub const EVENT_FEE_SOCIAL: u8 = 9;
+    /// A fee distribution of another `type`.
+    pub const EVENT_FEE_OTHER: u8 = 10;
 }
 
 /// Pool state and fees of each trade, as the provider row reports them.

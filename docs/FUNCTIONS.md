@@ -273,17 +273,32 @@ petit (0 à 1,3 % du montant), ne vient ni de l'ordre dans le slot ni d'une
 ligne manquante, et ressemble à des frais pris côté token (frais de transfert
 Token-2022, non prouvé). Ces lignes portent `chainBreak`.
 
-Bits de `flags` (`MarketFlag`) :
+**Tous les indicateurs, les deux colonnes.** Deux colonnes `flags` distinctes :
+`market.flags` (`Uint16Array`, `MarketFlag`) et `order.flags` (`Uint8Array`,
+`OrderFlag`, mêmes valeurs que `order.t2`). Une valeur n'a de sens que dans sa
+colonne ; à l'intérieur d'une colonne, aucun bit n'est partagé.
 
-| Bit                 | Valeur | Sens                                                                                       |
-| ------------------- | -----: | ------------------------------------------------------------------------------------------ |
-| `reserves`          |      1 | `tokenReserve`/`quoteReserve` présents                                                     |
-| `virtualReserves`   |      2 | réserves virtuelles présentes                                                              |
-| `multiOpRow`        |      4 | ligne à plusieurs opérations (achat + vente…) : réserves après **toute** la ligne          |
-| `chainBreak`        |      8 | lecture de token : la ligne précédente du pool, plus ce trade, ne donne pas cette réserve  |
-| `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, ou lecture de wallet)  |
-| `creatorInitialBuy` |     32 | achat initial du créateur, fait par la ligne `create` du token                             |
-| `cashback`, `mayhem`| 64, 128 | `cashbackEnabled`, `mayhemMode` de la ligne                                               |
+| Colonne        | Bit                 | Valeur | Sens                                                                                       |
+| -------------- | ------------------- | -----: | ------------------------------------------------------------------------------------------ |
+| `market.flags` | `reserves`          |      1 | `tokenReserve`/`quoteReserve` présents                                                     |
+| `market.flags` | `virtualReserves`   |      2 | réserves virtuelles présentes                                                              |
+| `market.flags` | `multiOpRow`        |      4 | ligne à plusieurs opérations (achat + vente…) : réserves après **toute** la ligne          |
+| `market.flags` | `chainBreak`        |      8 | lecture de token : la ligne précédente du pool, plus ce trade, ne donne pas cette réserve  |
+| `market.flags` | `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, lecture de wallet, événement) |
+| `market.flags` | `creatorInitialBuy` |     32 | achat initial du créateur, fait par la ligne `create` du token                             |
+| `market.flags` | `cashback`, `mayhem`| 64, 128 | `cashbackEnabled`, `mayhemMode` de la ligne                                               |
+| `market.flags` | `feeWithoutToken`   |    256 | distribution de frais **sans token** : frais créateur retirés du coffre du créateur (`mint` vide) |
+| `order.flags`  | `known`             |      1 | `txIndex` et `eventIndex` connus                                                           |
+| `order.flags`  | `bySignature`       |      2 | joint par la signature (heure récente)                                                     |
+| `order.flags`  | `ambiguous`         |      4 | une ligne identique est dans une autre transaction du slot                                 |
+| `order.flags`  | `amountDiffers`     |      8 | un montant de la ligne n'est celui d'aucun événement joint                                 |
+| `order.flags`  | `unknownNoMatch`    |     16 | bloc lu, aucune transaction ne correspond                                                  |
+| `order.flags`  | `unknownNotCovered` |     32 | ordre pas encore calculé (heure ouverte, heure pas ordonnée)                               |
+| `order.flags`  | `unknownNoKey`      |     64 | rien à joindre (pas de slot, ni opération ni action avec un événement de chaîne)           |
+| `order.flags`  | `notFinalized`      |    128 | aucun bloc finalisé à ce slot : trade fantôme, à écarter                                   |
+
+`order.flags` utilise ses 8 bits : un nouvel indicateur d'ordre demandera une
+colonne plus large (nouvelle version d'`order.t2`).
 
 **Frais et `quoteAmount`.** Sur la courbe pumpfun, `quoteAmount` est le montant
 qui entre dans la courbe (achat) ou en sort (vente), **frais non compris** :
@@ -304,7 +319,48 @@ réserves du nouveau pool), `createPool` (2), `add` (3) et `remove` (4)
 `create` (5, `market.signer` a signé la création, `market.creatorFeeRecipient`
 est le créateur nommé par la courbe ; ils diffèrent pour 17 % des créations).
 Une lecture de token donne tous les événements du mint ; une lecture de wallet
-donne **les tokens que ce wallet a créés**, avec ou sans achat initial. Pensez
+donne **les tokens que ce wallet a créés**, avec ou sans achat initial.
+
+**Distributions de frais** (lignes `distributeFees` du fournisseur, 12 500 à
+26 000 par heure sur les 24 heures locales) : `feeHolders` (6, frais versés
+aux détenteurs du token, jusqu'à 8 destinataires par ligne ; 11 000 à 22 600
+par heure), `feeShareholders` (7, frais créateur partagés entre associés ;
+640 à 1 430), `feeCreator` (8, frais retirés par le créateur ; 890 à 2 440),
+`feeSocial` (9, frais réclamés par un compte social ; 1 à 6), `feeOther`
+(10, autre type, aucun vu). Pour ces lignes : `quoteMint` est
+le mint payé (`feeMint` : SOL, le token PUMP, un autre token), `quoteRaw` le
+total payé par la ligne, à `quoteDecimals` (celles du mint quand elles sont
+connues : SOL 9, USDC 6, token pump.fun ou PUMP 6 ; sinon le nombre de
+décimales du montant publié, exact mais pas forcément celui du mint),
+`tokenRaw` 0, `trader` le destinataire s'il est seul (`-1` s'il y en a
+plusieurs : le détail par destinataire n'est pas envoyé), pas de réserves.
+Mesuré sur l'heure du 7 novembre 12 h : 13 665 lignes, 100 067 couples
+(ligne, destinataire).
+
+- **Frais créateur sans token.** Les frais créateur retirés du coffre du
+  créateur (`collect_creator_fee` sur Pump.fun, `collect_coin_creator_fee`
+  sur PumpSwap) ne nomment aucun mint, ni chez le fournisseur ni sur la
+  chaîne : le coffre est par créateur et réunit les frais de **tous** ses
+  tokens. Ces lignes portent `feeWithoutToken` et un `mint` vide ; elles ne
+  sont dans aucune lecture de token. Deviner le token n'est pas fait : sur
+  l'heure 12 h, le créateur n'est nommé (`creatorFeeAddress`) par les trades
+  que d'un seul token dans 64 à 70 % des cas (heures 12 h et 13 h), de 0 ou
+  de plusieurs dans les autres, et
+  ce token n'est pas forcément celui dont viennent les frais.
+- **Lecture de wallet.** Une lecture de wallet avec `withEvents` ne donne
+  **pas** les frais que le wallet a reçus : `wallets.t2` indexe les traders
+  et les créateurs, pas les destinataires de frais. L'ajouter demanderait
+  d'indexer les destinataires (~100 000 entrées par heure en plus, +11 % ;
+  les lignes de frais copiées pèsent au plus ~1,7 Mo par heure en zstd 19,
+  soit ≤ ~3,7 Go sur 90 jours), une version 4 de `wallets.t2` et la
+  reconstruction de tous les fichiers (`upgrade-hours`) ; les blocs, eux,
+  gardent déjà tout (`type`, `feeMint`, `recipients`) : rien à redécouper.
+- Avec `withOrder`, ces lignes sont jointes à leur événement de chaîne :
+  `DistributeFeeToHolders`/`DistributeCreatorFees` par le mint, les frais
+  créateur sans token par le créateur et le montant (voir
+  [ORDER.md](ORDER.md)).
+
+Pensez
 à sauter ces lignes (`side[i] === Side.event`) quand vous additionnez des
 trades ; `sideOf` refuse une ligne d'événement.
 

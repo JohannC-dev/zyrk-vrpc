@@ -68,7 +68,20 @@ jointes aux événements du bloc :
    puis l'ordre d'arrivée départagent. Les pools PumpSwap dont la base est le
    SOL sont lus dans les deux sens ;
 3. lignes sans achat/vente : création, migration, création de pool, ajout et
-   retrait de liquidité, distributions de frais, jointes à leur événement.
+   retrait de liquidité, distributions de frais, jointes à leur événement ;
+4. **frais créateur sans mint** (`distributeFees`, `type: "creator"`,
+   `mint: null`, un seul destinataire) : joints à l'événement
+   `CollectCreatorFeeEvent` (Pump.fun) ou `CollectCoinCreatorFeeEvent`
+   (PumpSwap) du même slot dont le créateur est le destinataire, de préférence
+   celui dont le montant brut est le montant publié (décimales du mint de
+   frais inconnues : le montant écrit, mis à l'échelle de 0 à 18 décimales,
+   doit donner le montant brut). Sans montant égal, le seul candidat est pris
+   avec `AMOUNT_DIFFERS`. Le `pool` de ces lignes ne nomme pas toujours le
+   programme qui a payé (des lignes `pump-amm` viennent de Pump.fun) : les
+   deux événements sont lus ensemble. Le mint reste inconnu : ni la ligne ni
+   l'événement ne le nomment (le coffre est par créateur, pour tous ses
+   tokens) ; les lectures marquent ces lignes `feeWithoutToken`
+   ([FUNCTIONS.md](FUNCTIONS.md)).
 
 Jamais d'ordre deviné : une ligne sans correspondance garde son slot, sans
 index, avec la raison. Indicateurs par ligne (`flags`) : `KNOWN`,
@@ -105,7 +118,7 @@ locale), sources SQD :
 | Opérations achat/vente jointes | 801 094 sur 801 096 (**99,9998 %**) |
 | … dont `AMBIGUOUS` (lignes identiques) | 10 712 lignes, dont 10 646 distributions de frais |
 | Sans correspondance (`NO_MATCH`) | 2 |
-| Rien à joindre (`NO_KEY`) | 1 035 : distributions de frais `creator` sans mint |
+| Rien à joindre (`NO_KEY`) | 1 035 : distributions de frais `creator` sans mint (6 avec la jointure par créateur, voir « Limites ») |
 | Trades on-chain sans ligne PumpAPI (cœur de l'heure) | 167 sur 785 413 (0,02 %) |
 
 Par type : achats et ventes Pump.fun et PumpSwap, créations (1 224),
@@ -238,8 +251,14 @@ d'enchaînement ne change pas (58 %) : la cause de ces ruptures est ailleurs.
 
 - Le portail public est gratuit sans garantie : surcharges fréquentes
   (réessayées), et il peut changer ses conditions. Secours : SQD payant ou RPC.
-- Les distributions de frais `creator` sans mint (1 035 lignes par heure) ne
-  sont pas jointes.
+- Les frais créateur sans mint sont joints à leur transaction (mesure du
+  10 novembre, **100 %** : 1 029 sur 1 029 lignes à 12 h, 1 288 sur 1 288 à
+  13 h, toutes avec un montant égal ; `order.t2` +1,5 Ko par heure) ; il
+  reste 6 lignes `NO_KEY` par heure (5 frais `social`, 1 frais créateur à
+  deux destinataires). Leur token reste inconnu (voir plus haut). Le format
+  d'`order.t2` ne change pas : les fichiers déjà calculés restent lisibles et
+  justes (ces lignes y ont `UNKNOWN_NO_KEY`) ; `order-hours --force`
+  les recalcule.
 - Deux heures consécutives se chevauchent de quelques slots (le fournisseur
   range une ligne à sa réception) : `compareChainOrder` trie à travers les
   lots.
