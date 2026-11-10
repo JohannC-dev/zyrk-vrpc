@@ -34,6 +34,9 @@ pub struct Api {
     request_timeout: Duration,
     /// The last admin snapshot and when it was built ([`crate::admin::CACHE_MS`]).
     snapshot: std::sync::Mutex<Option<(Instant, Value)>>,
+    /// `GET /v1/history/...` (exports for local runs); `None`: the route
+    /// answers `history_unavailable`.
+    history: Option<Arc<crate::export::HistoryExport>>,
 }
 
 impl Api {
@@ -51,9 +54,6 @@ impl Api {
         *cached = Some((Instant::now(), value.clone()));
         Ok(value)
     }
-    /// `GET /v1/history/...` (exports for local runs); `None`: the route
-    /// answers `history_unavailable`.
-    history: Option<Arc<crate::export::HistoryExport>>,
 }
 
 /// The limits of v1 (deleted `functions-runtime/src/server.ts`: `requestTimeout`,

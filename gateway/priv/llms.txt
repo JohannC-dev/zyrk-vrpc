@@ -352,6 +352,27 @@ export default defineProgram({
   "drop"})` drops instead of failing when the queue is full (`{dropped: true}`). Private/internal
   addresses are refused. Errors: `webhook_not_configured`,
   `webhook_queue_full` (1000 pending), `webhook_limit`, `webhook_payload_too_large`.
+- Files of the account: `ctx.storage.short` (1 GiB, each object expires 24 h
+  after its last write), `ctx.storage.long` (500 MiB, 7 days) and
+  `ctx.storage.durable` (50 MiB, never expires: `expiresAt` is `null`); reads
+  do not extend expiry. Lakebed-style: `put(key, body, {contentType, metadata,
+  ifAbsent})`, `get(key, {offset?, length?})` → `{body, contentType,
+  metadata, size, expiresAt, etag} | null`, `head`, `delete`,
+  `list(prefix, {maxObjects, after})` → `[{key, size, contentType,
+  lastModified}]` with `.cursor` / `.truncated`, `usage()`; helpers `getJSON`/`putJSON`, `getText`,
+  `writer(key)`. Keys 1–512 bytes UTF-8; objects ≤ 64 MiB, each counting at least
+  4 KiB + key + metadata, ≤ 100 000 per area; 1 GiB read +
+  written per execution. Errors: `quota_exceeded`, `too_large`,
+  `invalid_request`, `blocked_type` (executables, HTML, scripts),
+  `already_exists`, `precondition_failed`, `unavailable`. `ifMatch: etag` on
+  `put`/`delete` writes only if the object did not change (atomic). Writes are immediate and kept even if the
+  execution fails.
+- The same objects over HTTP with the API key (no WebSocket needed):
+  `GET|HEAD|PUT|DELETE /v1/functions/storage/{short|long|durable}/{key}`
+  (`If-Match` → 412 if changed, `Range`,
+  `If-None-Match`, `x-meta-*` headers, `x-expires-at`; `PUT` needs
+  `content-length` ≤ 64 MiB), `GET /v1/functions/storage/{area}?prefix=&cursor=&limit=`
+  → `{objects, cursor}`, `GET /v1/functions/storage/usage`.
 - HTTP without SDK, under `/v1/functions/`: `PUT programs/{prog}` `{code, force}`,
   `POST programs/{prog}/invoke` `{function, args, requestId}` → `{id}`,
   `GET executions/{id}`, `POST executions/{id}/ack`, `POST executions/{id}/cancel`.
