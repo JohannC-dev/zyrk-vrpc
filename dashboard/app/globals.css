@@ -8,7 +8,7 @@
    components/designs/vN/theme.css les redéfinit avec le reste de sa palette. */
 
 @theme inline {
-    --font-heading: var(--font-heading);
+    --font-heading: var(--font-sans);
     --font-sans: var(--font-sans);
     --color-sidebar-ring: var(--sidebar-ring);
     --color-sidebar-border: var(--sidebar-border);
@@ -53,7 +53,6 @@
 }
 
 :root {
-    --font-heading: var(--font-sans);
     --background: oklch(1 0 0);
     --foreground: oklch(0.145 0 0);
     --card: oklch(1 0 0);

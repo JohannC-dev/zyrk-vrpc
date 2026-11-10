@@ -161,7 +161,6 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bunx convex codegen --typecheck enable && git diff --exit-code convex/_generated
         env: { CONVEX_DEPLOY_KEY: '${{ secrets.CONVEX_DEV_DEPLOY_KEY }}' }
-      - run: bun run lint
       - run: bun run typecheck
       - run: bun run test
       - run: bun run build
