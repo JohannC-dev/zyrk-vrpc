@@ -226,6 +226,25 @@ defmodule Gateway.FunctionsTest do
     assert anonymous.status == 401
   end
 
+  test "an encoded storage path skips the JSON parser too, as the router reads it" do
+    opts =
+      GatewayWeb.Plugs.Parsers.init(
+        parsers: [:json],
+        pass: ["application/json"],
+        json_decoder: Jason
+      )
+
+    for path <- ["/v1/functions/%73torage/short/k", "/v1/%66unctions/storage/short/k"] do
+      conn =
+        conn(:put, path, "<not json>")
+        |> put_req_header("content-type", "application/json")
+
+      # Not parsed (a JSON parse would raise Plug.Parsers.ParseError).
+      assert %Plug.Conn{body_params: %Plug.Conn.Unfetched{}} =
+               GatewayWeb.Plugs.Parsers.call(conn, opts)
+    end
+  end
+
   test "storage bodies skip the JSON parser" do
     conn =
       conn(:put, "/v1/functions/storage/short/k", "<not json>")
