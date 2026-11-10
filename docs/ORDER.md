@@ -92,7 +92,10 @@ près, et seulement eux.
 
 ### Taux mesurés
 
-Heure 2026-11-07 12 h, par contenu (signatures déjà retirées de la copie
+Sur 5 heures (4 754 146 lignes, détail dans l'audit) : **99,85 % des lignes
+jointes, 99,9965 % des opérations achat/vente** (4 836 140 sur 4 836 309),
+140 trades fantômes sur deux heures, 22 lignes sans correspondance. Détail de
+l'heure 2026-11-07 12 h, par contenu (signatures déjà retirées de la copie
 locale), sources SQD :
 
 | | Valeur |
@@ -132,9 +135,10 @@ pied     : révision, lignes, taille des trames, positions, magique THPORD1
   scellement supprime d'ailleurs le fichier de l'heure qu'il réécrit.
 - Trames zstd 19 avec somme de contrôle : un fichier abîmé donne une erreur,
   jamais un faux ordre (testé).
-- **Coût mesuré : 895 214 octets pour 780 415 lignes, 1,15 octet par
-  ligne.** Moyenne locale 902 000 lignes par heure : ~1,0 Mo par heure, **~2,2
-  Go pour 90 jours** (projection linéaire, pas une mesure sur 90 jours).
+- **Coût mesuré : 5 748 903 octets pour 4 754 146 lignes (5 heures), 1,21
+  octet par ligne.** Moyenne locale 902 000 lignes par heure : ~1,1 Mo par
+  heure, **~2,4 Go pour 90 jours** (projection linéaire, pas une mesure sur
+  90 jours).
 - La signature n'est pas gardée (64 octets par ligne, ~110 Go pour 90 jours) :
   `(slot, txIndex)` désigne la transaction de façon unique, la signature se
   retrouve avec un `getBlock` de ce slot.
@@ -163,10 +167,9 @@ L'API HTTP (`src/serve`) n'expose pas encore ces champs.
 - `history2 order-hours /data/thp2 --loop 60` ordonne chaque heure scellée, la
   plus récente d'abord, puis rattrape les anciennes. Pendant les 2 h où
   `sigs.bin` existe, la jointure se fait par signature (exacte).
-- L'ordre d'une heure est disponible **5 à 10 min après son scellement**
-  (mesure : 6 à 7 min de téléchargement par heure de données sur le portail
-  public, plus ~2 min de lecture et de calcul ; plus si le portail est
-  surchargé). L'heure ouverte a `UNKNOWN_NOT_COVERED`.
+- L'ordre d'une heure est disponible **~5 min après son scellement**
+  (mesure : 300 s pour une heure avec 3 connexions, téléchargement, lecture et
+  calcul compris ; 10 min avec une seule ; plus si le portail est surchargé). L'heure ouverte a `UNKNOWN_NOT_COVERED`.
 - Pour avoir l'ordre en quelques secondes, il faudrait suivre le portail en
   continu (SQD finalisé ~2,5 s) et joindre par signature au fil de l'eau, ou
   un flux Yellowstone gRPC (98 à 500 $ par mois). Non fait : rien ne le
@@ -184,8 +187,10 @@ continue.
 
 Durée : 5 à 10 min par heure de données sur le portail public avec une seule
 connexion ; `--fetchers N` (3 par défaut) découpe chaque heure en parts
-récupérées en parallèle, vérifiées bout à bout (hash du bloc précédent). Les 727 heures de la prod (30 jours) : **~3,5 jours** ; 90 jours :
-~10 jours. Mémoire mesurée : ~400 Mo. Téléchargement : ~480 Mo par heure de
+récupérées en parallèle, vérifiées bout à bout (hash du bloc précédent) :
+**300 s par heure mesurées avec 3 connexions** (heure 2026-11-07 11 h), contre
+~600 s avec une seule. Les 727 heures de la prod (30 jours) : **~2,5 jours** à 3 connexions ;
+90 jours : ~7,5 jours. Mémoire mesurée : ~400 Mo. Téléchargement : ~480 Mo par heure de
 données (~350 Go pour 30 jours).
 
 ## Bascule en prod (non faite)
@@ -207,7 +212,7 @@ Indépendante de la PR #37 : `order.t2` n'est lié ni à la découpe des blocs n
    ```
 
    Il ordonne d'abord les heures récentes, puis rattrape les 30 jours
-   (~3,5 jours de fond). Sortie réseau vers `portal.sqd.dev` requise.
+   (~2,5 jours de fond). Sortie réseau vers `portal.sqd.dev` requise.
 3. Suivre ses journaux : une ligne JSON par heure (`known`, `no_match`,
    `chain_trades_unmatched`, octets).
 4. `upgrade-hours` (PR #37) peut tourner avant, pendant ou après : aucun

@@ -23,10 +23,20 @@ d'interroger le portail.
 
 | Heure | Lignes | Jointes | Opérations achat/vente jointes | Fantômes (`NOT_FINALIZED`) | `order.t2` | Durée |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2026-11-07 12 h | 780 415 | 779 378 (99,87 %) | 801 094 / 801 096 | 0 | 895 214 o | 110 s (blocs enregistrés) ; 295 s de téléchargement |
-| 2026-11-07 13 h | 845 223 | 843 854 (99,84 %) | 865 216 / 865 296 | 74 | 994 521 o | 572 s (portail) |
+| 2026-11-06 16 h | 1 147 053 | 1 145 024 (99,82 %) | 1 157 728 / 1 157 740 | 0 | 1 476 820 o | 658 s |
+| 2026-11-07 12 h | 780 415 | 779 378 (99,87 %) | 801 094 / 801 096 | — ¹ | 895 214 o | 110 s ¹ |
+| 2026-11-07 13 h | 845 223 | 843 854 (99,84 %) | 865 216 / 865 296 | 74 | 994 531 o | 602 s |
+| 2026-11-07 14 h | 953 539 | 952 174 (99,86 %) | 969 097 / 969 169 | 66 | 1 123 581 o | 608 s |
+| 2026-11-07 15 h | 1 027 916 | 1 026 395 (99,85 %) | 1 043 005 / 1 043 008 | 0 | 1 258 757 o | 557 s |
+| **Total** | **4 754 146** | **99,85 %** | **4 836 140 / 4 836 309 (99,9965 %)** | 140 | **1,21 o/ligne** | |
 
-Autres heures : voir `hours-more.json` (même format) quand présent.
+Avec `--fetchers 3` (heure 2026-11-07 11 h, 809 837 lignes, 99,87 % jointes) :
+**300 s** au lieu de ~600 s.
+
+¹ Blocs enregistrés (fichier) : couverture non garantie, donc pas de
+classement `NOT_FINALIZED` ; durée sans téléchargement (le téléchargement
+seul avait pris 295 s). Les autres heures : portail public, une connexion,
+8 à 24 attentes « overloaded » par heure. Détail : `hours-more.json`.
 
 Les lignes non jointes restantes sont surtout des distributions de frais
 `creator` sans mint (`NO_KEY`, ~1 000 à 1 300 par heure).
