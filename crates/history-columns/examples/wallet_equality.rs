@@ -85,6 +85,7 @@ fn main() -> Result<()> {
                     after_hour: None,
                     with_market: false,
                     with_events: false,
+                    with_order: false,
                 };
                 let t = Instant::now();
                 let mut out = Vec::new();

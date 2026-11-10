@@ -42,6 +42,10 @@ pub struct ReadRequest {
     /// the creations the wallet signed. Implies `with_market`.
     #[serde(default)]
     pub with_events: bool,
+    /// Also send [`OrderColumns`] (on-chain order), and deliver each batch in
+    /// on-chain order instead of provider order.
+    #[serde(default)]
+    pub with_order: bool,
 }
 
 /// `HourBatch::side` of a pool event (`with_events`).
@@ -122,7 +126,11 @@ pub struct HourBatch {
     /// whose signature is not stored.
     pub signatures: Option<Vec<Option<String>>>,
     /// Only with `with_market`.
+    #[serde(default)]
     pub market: Option<MarketColumns>,
+    /// Only with `with_order`.
+    #[serde(default)]
+    pub order: Option<OrderColumns>,
 }
 
 /// Bits of [`MarketColumns::flags`].
@@ -248,6 +256,76 @@ impl MarketColumns {
     pub const ROW_BYTES: usize = 4 * 8 + 3 * 8 + 2 * 4 + 8 + 2 + 1;
 }
 
+/// Bits of [`OrderColumns::flags`] (same values as `order.t2`). A trade has
+/// `KNOWN` or one `UNKNOWN_*` reason.
+pub mod order_flags {
+    /// `tx_index` and `event_index` are set.
+    pub const KNOWN: u8 = 1;
+    /// Joined by the trade's signature.
+    pub const BY_SIGNATURE: u8 = 2;
+    /// An identical trade (same slot, pool, trader and amounts) exists in
+    /// another transaction of the slot: which of the two is which is not
+    /// certain (their content is the same).
+    pub const AMBIGUOUS: u8 = 4;
+    /// An amount of the trade equals none of its chain event's.
+    pub const AMOUNT_DIFFERS: u8 = 8;
+    /// The slot's block was searched; no transaction fits the trade.
+    pub const UNKNOWN_NO_MATCH: u8 = 16;
+    /// The order of this hour or slot is not known yet (open hour, hour not
+    /// ordered yet, slot outside the source).
+    pub const UNKNOWN_NOT_COVERED: u8 = 32;
+    /// Nothing to join (no slot, or no operation with a chain event).
+    pub const UNKNOWN_NO_KEY: u8 = 64;
+    /// The finalized chain has no block at the trade's slot (skipped slot,
+    /// abandoned fork): the provider published a trade that did not happen.
+    pub const NOT_FINALIZED: u8 = 128;
+}
+
+/// On-chain order of each trade. Sort key: `(slot, tx_index, event_index)`;
+/// unknown values sort last within their slot.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OrderColumns {
+    /// Index of the transaction in its block (votes included, as `getBlock`
+    /// numbers them); `u32::MAX` when unknown. `(slot, tx_index)` names the
+    /// transaction uniquely.
+    pub tx_index: Vec<u32>,
+    /// Rank of the trade's event among the Pump.fun/PumpSwap events of the
+    /// transaction, in execution order; `u16::MAX` when unknown.
+    pub event_index: Vec<u16>,
+    /// Block time from the chain, in ms (the chain has 1 s resolution);
+    /// `NaN` when unknown.
+    pub block_time_ms: Vec<f64>,
+    /// [`order_flags`].
+    pub flags: Vec<u8>,
+}
+
+impl OrderColumns {
+    pub fn with_capacity(n: usize) -> Self {
+        Self {
+            tx_index: Vec::with_capacity(n),
+            event_index: Vec::with_capacity(n),
+            block_time_ms: Vec::with_capacity(n),
+            flags: Vec::with_capacity(n),
+        }
+    }
+    fn lens(&self) -> [usize; 4] {
+        [
+            self.tx_index.len(),
+            self.event_index.len(),
+            self.block_time_ms.len(),
+            self.flags.len(),
+        ]
+    }
+    pub fn shrink(&mut self) {
+        self.tx_index.shrink_to_fit();
+        self.event_index.shrink_to_fit();
+        self.block_time_ms.shrink_to_fit();
+        self.flags.shrink_to_fit();
+    }
+    /// Bytes per trade sent to the guest.
+    pub const ROW_BYTES: usize = 4 + 2 + 8 + 1;
+}
+
 impl HourBatch {
     /// An hour with nothing to deliver but its (incomplete) coverage.
     pub fn empty(hour: i64, source: BatchSource, with_signatures: bool) -> Self {
@@ -294,6 +372,10 @@ impl HourBatch {
                 .market
                 .as_ref()
                 .is_none_or(|m| m.lens().iter().all(|&l| l == n))
+            && self
+                .order
+                .as_ref()
+                .is_none_or(|o| o.lens().iter().all(|&l| l == n))
     }
 
     /// Drops spare capacity so that no column is copied on its way to V8.
@@ -331,6 +413,9 @@ impl HourBatch {
         }
         if let Some(m) = &mut self.market {
             m.shrink();
+        }
+        if let Some(o) = &mut self.order {
+            o.shrink();
         }
     }
 }

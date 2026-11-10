@@ -6,6 +6,7 @@ import { Effect, Exit } from "effect";
 import {
   addressAt,
   addressIndex,
+  compareChainOrder,
   compareTradeIds,
   defineProgram,
   isCompletion,
@@ -253,4 +254,25 @@ test("types: results must be JSON", async () => {
      export default defineProgram({ functions: { f: () => new Map() } });`,
     /not assignable/,
   );
+});
+
+test("compareChainOrder sorts by slot, transaction, event; unknown last in its slot", () => {
+  const slots = [10, 10, 10, 9];
+  const b = {
+    ...batch,
+    hour: 1,
+    length: 4,
+    line: Uint32Array.from([0, 1, 2, 3]),
+    op: new Uint16Array(4),
+    slot: Float64Array.from(slots),
+    order: {
+      txIndex: Uint32Array.from([7, 0xffff_ffff, 3, 900]),
+      eventIndex: Uint16Array.from([0, 0xffff, 1, 0]),
+      blockTimeMs: new Float64Array(4),
+      flags: Uint8Array.from([1, 32, 1, 1]),
+    },
+  };
+  const idx = [0, 1, 2, 3].sort((i, j) => compareChainOrder(b, i, b, j));
+  assert.deepEqual(idx, [3, 2, 0, 1]);
+  assert.throws(() => compareChainOrder(batch, 0, batch, 0), RangeError);
 });

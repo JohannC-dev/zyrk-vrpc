@@ -196,6 +196,7 @@ impl ColumnsReader {
             with_signatures: r.with_signatures,
             market: r.with_market || r.with_events,
             events: r.with_events,
+            order: r.with_order,
         };
         let mut c = self.conn().map_err(read_error)?;
         let out = self.read_with(&mut c, &t, r);
@@ -412,6 +413,8 @@ pub(crate) struct Target<'a> {
     pub market: bool,
     /// `ReadRequest::with_events`.
     pub events: bool,
+    /// `ReadRequest::with_order`.
+    pub order: bool,
 }
 impl Target<'_> {
     /// Side code: 0 buy, 1 sell.

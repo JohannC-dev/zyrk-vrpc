@@ -157,6 +157,7 @@ Les fenêtres de lecture `q` :
   withSignatures?: boolean; // remplir batch.signatures (88 caractères par trade)
   withMarket?: boolean;     // remplir batch.market : réserves, frais, signataire (75 octets par trade)
   withEvents?: boolean;     // ajouter les événements de pool (side 2), implique withMarket
+  withOrder?: boolean;      // ordre réel on-chain : batch.order, lot trié dans cet ordre
 }
 ```
 
@@ -210,6 +211,40 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 | `price`                                             | `Float64Array`               | prix brut du fournisseur (quote par token), souvent le seul présent        |
 | `priceSol`, `priceUsd`, `quotePriceUsd`, `usdValue` | `Float64Array`               | prix **fournis par le fournisseur, non validés**, pas des prix d'exécution |
 | `signatures?`                                       | `(string \| null)[]`         | seulement avec `withSignatures: true` ; `null` si non conservée            |
+| `order?`                                            | `OrderColumns`               | seulement avec `withOrder: true` : ordre réel dans la chaîne (ci-dessous)  |
+
+### Ordre réel on-chain (`withOrder`)
+
+Le fournisseur ne donne ni l'index de la transaction dans le bloc ni l'ordre
+dans la transaction, et son ordre de lignes n'est pas celui de la chaîne :
+dans un même slot, une paire de lignes voisines sur quatre est inversée entre
+pools différents (mesure du 7 novembre, voir `docs/ORDER.md`). Avec
+`withOrder: true`, chaque lot porte `order` et arrive **trié dans l'ordre de
+la chaîne** `(slot, txIndex, eventIndex)` ; `line`/`op` gardent l'identité
+fournisseur.
+
+| Champ               | Type           | Sens                                                                                       |
+| ------------------- | -------------- | ------------------------------------------------------------------------------------------ |
+| `order.txIndex`     | `Uint32Array`  | index de la transaction dans son bloc (votes compris, comme `getBlock`) ; `NO_TX_INDEX` si inconnu |
+| `order.eventIndex`  | `Uint16Array`  | rang de l'événement Pump.fun/PumpSwap du trade dans sa transaction, ordre d'exécution ; `NO_EVENT_INDEX` si inconnu |
+| `order.blockTimeMs` | `Float64Array` | heure du bloc donnée par la chaîne, en ms (précision 1 s) ; `NaN` si inconnue              |
+| `order.flags`       | `Uint8Array`   | `OrderFlag` : `known`, `bySignature`, `ambiguous`, `amountDiffers`, ou la raison d'un ordre inconnu |
+
+- `(slot, txIndex)` désigne une transaction de façon unique : deux trades qui
+  l'ont en commun sont dans la même transaction (bundle, routeur).
+- `ambiguous` : un trade identique (même slot, pool, trader et montants) est
+  dans une autre transaction du slot ; lequel est lequel n'est pas certain.
+  Leur contenu est le même, seul leur rang l'un par rapport à l'autre l'est.
+- `notFinalized` : la chaîne finalisée n'a **aucun bloc** à ce slot (slot
+  sauté, fork abandonné). Le fournisseur a publié un trade qui n'a pas eu
+  lieu : écartez-le d'un backtest (74 lignes sur l'heure du 7 novembre 13 h).
+- Un trade d'ordre inconnu garde son slot et passe **après** les trades connus
+  de son slot. L'heure ouverte (`source: "live"`) et une heure pas encore
+  ordonnée ont `unknownNotCovered` : l'ordre arrive quelques minutes après le
+  scellement de l'heure.
+- Deux lots consécutifs peuvent se chevaucher de quelques slots (le
+  fournisseur range un trade à sa réception) : pour un ordre exact à travers
+  les heures, triez avec `compareChainOrder(a, i, b, j)`.
 
 ### État du pool, frais et événements (`withMarket`, `withEvents`)
 

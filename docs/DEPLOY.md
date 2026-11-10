@@ -521,6 +521,14 @@ Espace attendu : −10 Go de journaux scellés dans les 2 h qui suivent l'étape
 l'étape 4), +17 Go à l'étape 2, −13 Go environ à l'étape 4, puis la
 croissance vers ≈ 146 Go à 90 jours (WALLET_READ_COST.md § 9.6).
 
+### Ordre on-chain (`order.t2`)
+
+Service `thp2-order` (`history2 order-hours /data/thp2 --loop 60`), même
+image et même volume que `thp2-live`, sortie réseau vers `portal.sqd.dev`.
+Il n'écrit que `hours/<heure>/order.t2`. Étapes, durées et coûts :
+[ORDER.md](ORDER.md#bascule-en-prod-non-faite). Pas encore dans
+`deploy/rust.compose.yml`.
+
 ### Sauvegarde et restauration
 
 Il n’y a plus de sauvegarde propre à `token-api`. Sauvegarder le magasin THP2

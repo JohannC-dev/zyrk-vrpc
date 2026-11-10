@@ -1,0 +1,140 @@
+[
+ {
+  "name": "2026-11-07-12",
+  "rows": 780415,
+  "file_bytes": 895214,
+  "read_seconds": 14.535353412,
+  "seconds": 109.422733507,
+  "stats": {
+   "rows": 780415,
+   "known": 779378,
+   "by_signature": 0,
+   "ambiguous": 10712,
+   "amount_differs": 0,
+   "no_match": 2,
+   "not_covered": 0,
+   "no_key": 1035,
+   "trade_ops_known": 801094,
+   "trade_ops": 801096,
+   "chain_trades_unmatched": 167,
+   "chain_trades": 785413,
+   "not_finalized": 0
+  }
+ },
+ {
+  "name": "2026-11-07-15",
+  "rows": 1027916,
+  "file_bytes": 1258757,
+  "read_seconds": 21.104076664,
+  "seconds": 557.123912837,
+  "stats": {
+   "rows": 1027916,
+   "known": 1026395,
+   "by_signature": 0,
+   "ambiguous": 11003,
+   "amount_differs": 0,
+   "no_match": 3,
+   "not_covered": 0,
+   "not_finalized": 0,
+   "no_key": 1518,
+   "trade_ops_known": 1043005,
+   "trade_ops": 1043008,
+   "chain_trades_unmatched": 261,
+   "chain_trades": 1021814
+  },
+  "fetch": {
+   "blocks": 16729,
+   "bytes": 1041750107,
+   "requests": 33,
+   "retries": 8,
+   "seconds": 535.113882029
+  }
+ },
+ {
+  "name": "2026-11-07-14",
+  "rows": 953539,
+  "file_bytes": 1123581,
+  "read_seconds": 20.375336997,
+  "seconds": 607.989241231,
+  "stats": {
+   "rows": 953539,
+   "known": 952174,
+   "by_signature": 0,
+   "ambiguous": 12491,
+   "amount_differs": 0,
+   "no_match": 4,
+   "not_covered": 0,
+   "not_finalized": 66,
+   "no_key": 1295,
+   "trade_ops_known": 969097,
+   "trade_ops": 969169,
+   "chain_trades_unmatched": 296,
+   "chain_trades": 948770
+  },
+  "fetch": {
+   "blocks": 33556,
+   "bytes": 2007758679,
+   "requests": 62,
+   "retries": 16,
+   "seconds": 1121.780526045
+  }
+ },
+ {
+  "name": "2026-11-07-13",
+  "rows": 845223,
+  "file_bytes": 994531,
+  "read_seconds": 16.611852874,
+  "seconds": 601.731233508,
+  "stats": {
+   "rows": 845223,
+   "known": 843854,
+   "by_signature": 0,
+   "ambiguous": 10200,
+   "amount_differs": 0,
+   "no_match": 1,
+   "not_covered": 0,
+   "not_finalized": 74,
+   "no_key": 1294,
+   "trade_ops_known": 865216,
+   "trade_ops": 865296,
+   "chain_trades_unmatched": 278,
+   "chain_trades": 848356
+  },
+  "fetch": {
+   "blocks": 50303,
+   "bytes": 2870005160,
+   "requests": 90,
+   "retries": 24,
+   "seconds": 1706.0274159340001
+  }
+ },
+ {
+  "name": "2026-11-06-16",
+  "rows": 1147053,
+  "file_bytes": 1476820,
+  "read_seconds": 24.391225711,
+  "seconds": 657.862184458,
+  "stats": {
+   "rows": 1147053,
+   "known": 1145024,
+   "by_signature": 0,
+   "ambiguous": 15134,
+   "amount_differs": 0,
+   "no_match": 12,
+   "not_covered": 0,
+   "not_finalized": 0,
+   "no_key": 2017,
+   "trade_ops_known": 1157728,
+   "trade_ops": 1157740,
+   "chain_trades_unmatched": 435,
+   "chain_trades": 1133278
+  },
+  "fetch": {
+   "blocks": 67002,
+   "bytes": 4029166913,
+   "requests": 136,
+   "retries": 39,
+   "seconds": 2338.494333684
+  }
+ }
+]

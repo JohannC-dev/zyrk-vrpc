@@ -191,7 +191,7 @@ export default defineProgram({
 
 - **History in columns, one hour per batch**: `ctx.data.walletTrades(wallet, q)`
   and `ctx.data.tokenTrades(mint, q)` are async iterators of `HourBatch`, with
-  `q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?}` (window ≤ 31
+  `q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?}` (window ≤ 31
   days, includes the open live hour, `source: "live"`). A batch has `hour`,
   `source` (`"sealed"|"live"`), `complete`, `skipped`, `length`, `addresses`
   (dictionary of this batch) and one typed array per field: `line`, `op`,
@@ -200,7 +200,14 @@ export default defineProgram({
   `addresses`, `-1` = absent), `tokenRaw`/`quoteRaw` (BigUint64, exact),
   `tokenDecimals`/`quoteDecimals`, `tokenAmount`/`quoteAmount`, `price`,
   `priceSol`, `priceUsd`, `quotePriceUsd`, `usdValue` (provider prices,
-  unvalidated; absent = `NaN`), `signatures?`. Without `allowPartial`, an
+  unvalidated; absent = `NaN`), `signatures?`, and with `withOrder: true`
+  `order` = `{txIndex (Uint32, 0xffffffff unknown), eventIndex (Uint16, rank
+  of the trade's event in its transaction, 0xffff unknown), blockTimeMs
+  (chain block time, NaN unknown), flags (OrderFlag: known 1, bySignature 2,
+  ambiguous 4, amountDiffers 8, unknownNoMatch 16, unknownNotCovered 32,
+  unknownNoKey 64, notFinalized 128 = the slot has no finalized block: a phantom trade, drop it)}`; the batch is then sorted in on-chain order
+  `(slot, txIndex, eventIndex)` (unknown last in its slot; the open hour is
+  not ordered yet; `compareChainOrder` sorts across batches). Without `allowPartial`, an
   incomplete hour fails with `partial_coverage`. Trade id = `"hour:line:op"`
   (`tradeId(batch, i)`), the same id as trades delivered by subscriptions.
 - `withMarket: true` adds `batch.market`: `tokenReserve`/`quoteReserve`
@@ -218,7 +225,7 @@ export default defineProgram({
   `creator`, `pool`, `initialBuyRaw`).
 - `ctx.data.tokenTotals(mint, {quote?})` and `ctx.data.volumeSearch(params)`
   keep the JSON of `/v1/tokens/{mint}/totals` and `/v1/volume/search`.
-- Helpers: `tradeId`, `tradeAt`, `addressAt`, `addressIndex`, `mintOf`,
+- Helpers: `compareChainOrder`, `OrderFlag`, `tradeId`, `tradeAt`, `addressAt`, `addressIndex`, `mintOf`,
   `traderOf`, `sideOf`, `operationTradeId`, `isDelivery`, `isFinal`, `Side`,
   `MarketFlag`, `MarketEvent`,
   `SOL_MINT`, `HOUR_MS`.

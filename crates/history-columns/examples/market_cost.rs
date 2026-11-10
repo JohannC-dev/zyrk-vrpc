@@ -29,6 +29,7 @@ fn read(
         after_hour: None,
         with_market: market,
         with_events: false,
+        with_order: false,
     };
     let t = Instant::now();
     let mut out = Vec::new();

@@ -315,10 +315,11 @@ fn read_request(
         after_hour,
         with_market: args.get(8).is_true() || args.get(9).is_true(),
         with_events: args.get(9).is_true(),
+        with_order: args.get(10).is_true(),
     })
 }
 
-/// `N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents)`:
+/// `N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder)`:
 /// one hour of history, or `null` after the last one.
 fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
     let request = match read_request(scope, &args) {
@@ -394,7 +395,11 @@ pub fn batch_bytes(b: &HourBatch) -> u64 {
         .market
         .as_ref()
         .map_or(0, |_| funrun_proto::columns::MarketColumns::ROW_BYTES);
-    (b.len * (per_row + market) + strings) as u64
+    let order = b
+        .order
+        .as_ref()
+        .map_or(0, |_| funrun_proto::columns::OrderColumns::ROW_BYTES);
+    (b.len * (per_row + market + order) + strings) as u64
 }
 
 /// Moves a Rust `Vec` into an `ArrayBuffer` without copying its contents,
@@ -523,6 +528,26 @@ fn batch_object<'s>(
         let v = column!(scope, budget, m.event, Uint8Array)?;
         mput(scope, "event", v.into());
         put(scope, "market", market.into());
+    }
+    if let Some(o) = b.order {
+        let order = v8::Object::new(scope);
+        let oput = |scope: &mut v8::PinScope<'s, '_>,
+                    name: &str,
+                    value: v8::Local<'s, v8::Value>| {
+            let key =
+                v8::String::new_from_utf8(scope, name.as_bytes(), v8::NewStringType::Internalized)
+                    .unwrap();
+            order.set(scope, key.into(), value);
+        };
+        let v = column!(scope, budget, o.tx_index, Uint32Array)?;
+        oput(scope, "txIndex", v.into());
+        let v = column!(scope, budget, o.event_index, Uint16Array)?;
+        oput(scope, "eventIndex", v.into());
+        let v = column!(scope, budget, o.block_time_ms, Float64Array)?;
+        oput(scope, "blockTimeMs", v.into());
+        let v = column!(scope, budget, o.flags, Uint8Array)?;
+        oput(scope, "flags", v.into());
+        put(scope, "order", order.into());
     }
     Some(object)
 }
