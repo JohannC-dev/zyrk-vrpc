@@ -210,6 +210,39 @@ async fn main() {
     exec.wall_ms = number("FUNRUN_EXEC_WALL_MS", exec.wall_ms);
     exec.read_ms = number("FUNRUN_EXEC_READ_MS", exec.read_ms);
     exec.heap_bytes = number("FUNRUN_EXEC_HEAP_MB", exec.heap_bytes >> 20) << 20;
+    // User storage (`ctx.storage`): one directory on the data volume, only
+    // the orchestrator's (sandboxes never see it). Empty: disabled.
+    let storage = &mut options.storage;
+    let storage_dir = var("FUNRUN_STORAGE_DIR", "");
+    storage.dir = (!storage_dir.is_empty()).then(|| PathBuf::from(storage_dir));
+    storage.short.quota_bytes = number(
+        "FUNRUN_STORAGE_SHORT_QUOTA_MB",
+        storage.short.quota_bytes >> 20,
+    ) << 20;
+    storage.long.quota_bytes = number(
+        "FUNRUN_STORAGE_LONG_QUOTA_MB",
+        storage.long.quota_bytes >> 20,
+    ) << 20;
+    storage.short.ttl_ms = number::<i64>("FUNRUN_STORAGE_SHORT_TTL_HOURS", 24) * 3_600_000;
+    storage.long.ttl_ms = number::<i64>("FUNRUN_STORAGE_LONG_TTL_HOURS", 168) * 3_600_000;
+    storage.max_value_bytes =
+        number("FUNRUN_STORAGE_MAX_VALUE_MB", storage.max_value_bytes >> 20) << 20;
+    storage.disk_cap_bytes =
+        number("FUNRUN_STORAGE_DISK_CAP_GB", storage.disk_cap_bytes >> 30) << 30;
+    storage.min_free_bytes =
+        number("FUNRUN_STORAGE_MIN_FREE_GB", storage.min_free_bytes >> 30) << 30;
+    options.exec.storage_bytes =
+        number("FUNRUN_EXEC_STORAGE_MB", options.exec.storage_bytes >> 20) << 20;
+    let storage = &options.storage;
+    if storage.short.ttl_ms <= 0
+        || storage.long.ttl_ms <= 0
+        || storage.max_value_bytes == 0
+        || options.exec.storage_bytes == 0
+    {
+        fatal(
+            "FUNRUN_STORAGE_*_TTL_HOURS, FUNRUN_STORAGE_MAX_VALUE_MB and FUNRUN_EXEC_STORAGE_MB must be > 0",
+        );
+    }
     // jobs.wait keeps at most parallel - 1 executions waiting: 2 is the floor.
     if !(2..=64).contains(&options.account.parallel_executions) {
         fatal("FUNRUN_ACCOUNT_PARALLEL must be between 2 and 64");

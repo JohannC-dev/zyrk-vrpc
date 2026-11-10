@@ -323,6 +323,76 @@ export interface ExecutionInfo {
   readonly attempt: number;
 }
 
+/** What `put`, `stat` and `list` answer for one stored item. */
+export interface StorageStat {
+  readonly key: string;
+  /** Bytes of the value. */
+  readonly size: number;
+  /** Last write (ms since epoch). Reads do not change it. */
+  readonly writtenAt: number;
+  /** `writtenAt` + the area's lifetime: the item is gone after it. */
+  readonly expiresAt: number;
+  /** Changes at every write of this key. */
+  readonly version: string;
+}
+
+/** Usage of one storage area by the whole account. */
+export interface StorageUsage {
+  readonly area: "short" | "long";
+  readonly bytesUsed: number;
+  readonly items: number;
+  readonly quotaBytes: number;
+  /** Lifetime of an item after its last write. */
+  readonly ttlMs: number;
+  readonly maxValueBytes: number;
+}
+
+/** Bytes to store: a string is stored as UTF-8. */
+export type StorageValue = Uint8Array | ArrayBuffer | ArrayBufferView | string;
+
+/** Writes one value piece by piece; nothing is visible before `close()`. */
+export interface StorageWriter {
+  write(chunk: StorageValue): Promise<void>;
+  /** Makes the value visible (replacing any previous one). */
+  close(): Promise<StorageStat>;
+  /** Drops what was written (also done when the execution ends). */
+  abort(): Promise<void>;
+}
+
+/**
+ * One storage area of the account, shared by all its programs. Keys are 1 to
+ * 512 bytes of UTF-8 without control characters (`/` is an ordinary
+ * character: use it for prefixes). Each item expires a fixed time after its
+ * last write; reads do not extend it. Writes are immediate and not undone if
+ * the execution fails afterwards.
+ */
+export interface StorageArea {
+  /**
+   * The value, or `null` when absent or expired. `offset`/`length` read a
+   * range only (for values too large to hold at once).
+   */
+  get(
+    key: string,
+    range?: { offset?: number; length?: number },
+  ): Promise<Uint8Array | null>;
+  /** The value decoded as UTF-8. */
+  getText(key: string): Promise<string | null>;
+  getJSON(key: string): Promise<Json>;
+  put(key: string, value: StorageValue): Promise<StorageStat>;
+  putJSON(key: string, value: JsonInput): Promise<StorageStat>;
+  writer(key: string): Promise<StorageWriter>;
+  /** `true` when the key existed. */
+  delete(key: string): Promise<boolean>;
+  stat(key: string): Promise<StorageStat | null>;
+  /** Keys in byte order; pass `cursor` back for the next page (`null` at the end). */
+  list(options?: {
+    prefix?: string;
+    cursor?: string | null;
+    limit?: number;
+  }): Promise<{ items: StorageStat[]; cursor: string | null }>;
+  usage(): Promise<StorageUsage>;
+}
+
 export interface Context {
   readonly execution: ExecutionInfo;
   readonly data: {
@@ -364,6 +434,14 @@ export interface Context {
      * (same version, same workflow budget). Use as `return ctx.jobs.continue(…)`.
      */
     continue(args: JsonInput): Promise<string>;
+  };
+  /**
+   * Files of the account, kept between executions: `short` (1 GiB, 24 h
+   * after the last write) and `long` (500 MiB, 7 days after the last write).
+   */
+  readonly storage: {
+    readonly short: StorageArea;
+    readonly long: StorageArea;
   };
   readonly subscriptions: {
     set(name: string, subscription: Subscription): Promise<void>;
@@ -584,6 +662,15 @@ export type SdkErrorCode =
   | "subscription_limit"
   | "price_subscription_limit"
   | "output_limit"
+  // User storage (ctx.storage).
+  | "storage_quota_exceeded"
+  | "storage_value_too_large"
+  | "storage_io_limit"
+  | "storage_upload_limit"
+  | "storage_full"
+  | "storage_value_changed"
+  | "storage_unavailable"
+  | "storage_disabled"
   // Anything newer: always compare to a string.
   | (string & {});
 

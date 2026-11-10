@@ -22,6 +22,14 @@ pub struct ExecLimits {
     /// (`HistoryReader` calls: block decompression, filtering).
     #[serde(default = "default_read_ms")]
     pub read_ms: u64,
+    /// User storage bytes read plus written by one execution (enforced by
+    /// the orchestrator, which serves storage).
+    #[serde(default = "default_storage_bytes")]
+    pub storage_bytes: u64,
+}
+
+fn default_storage_bytes() -> u64 {
+    ExecLimits::default().storage_bytes
 }
 
 fn default_read_ms() -> u64 {
@@ -43,6 +51,7 @@ impl Default for ExecLimits {
             read_bytes: 256 * MIB,
             host_ops: 10_000,
             read_ms: 30_000,
+            storage_bytes: 1024 * MIB,
         }
     }
 }

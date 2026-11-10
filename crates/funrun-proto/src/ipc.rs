@@ -259,7 +259,100 @@ pub enum HostOp {
     Emit {
         value: Value,
     },
+    /// User storage (`ctx.storage.short` / `ctx.storage.long`), served by
+    /// the orchestrator for the sandbox's account only. Binary data is
+    /// [`crate::b64`] in `data` fields, at most [`STORAGE_CHUNK_BYTES`]
+    /// decoded bytes per op. See `docs/FUNRUN_V2.md`, section User storage.
+    ///
+    /// Answered with `null` (absent or expired) or
+    /// `{data, offset, size, writtenAt, expiresAt}`: `length` bytes (default
+    /// and maximum [`STORAGE_CHUNK_BYTES`]) from `offset`, `size` being the
+    /// whole value's. Reads never extend the expiry.
+    StorageGet {
+        area: StorageArea,
+        key: String,
+        #[serde(default)]
+        offset: u64,
+        #[serde(default)]
+        length: Option<u64>,
+    },
+    /// Writes a whole value of at most [`STORAGE_CHUNK_BYTES`]; answered
+    /// with its stat (`{key, size, writtenAt, expiresAt}`).
+    StoragePut {
+        area: StorageArea,
+        key: String,
+        data: String,
+    },
+    /// Larger values: start an upload (answered with its id), send chunks
+    /// in order, then commit (answered with the stat). Nothing is visible
+    /// before the commit; an upload not committed when the execution ends
+    /// is dropped.
+    StorageUploadStart {
+        area: StorageArea,
+        key: String,
+    },
+    StorageUploadChunk {
+        upload: String,
+        data: String,
+    },
+    StorageUploadCommit {
+        upload: String,
+    },
+    StorageUploadAbort {
+        upload: String,
+    },
+    /// Answered with `true` when the key existed.
+    StorageDelete {
+        area: StorageArea,
+        key: String,
+    },
+    /// Answered with `{items: [{key, size, writtenAt, expiresAt}], cursor}`
+    /// in key order, `cursor` (`null` at the end) to pass back for the next
+    /// page.
+    StorageList {
+        area: StorageArea,
+        #[serde(default)]
+        prefix: String,
+        #[serde(default)]
+        cursor: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Answered with the stat, or `null`.
+    StorageStat {
+        area: StorageArea,
+        key: String,
+    },
+    /// Answered with `{area, bytesUsed, quotaBytes, items, ttlMs,
+    /// maxValueBytes}`.
+    StorageUsage {
+        area: StorageArea,
+    },
 }
+
+/// The two storage areas of an account (quotas and lifetimes are the
+/// orchestrator's options).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageArea {
+    /// 1 GiB by default, each item expires 24 h after its last write.
+    Short,
+    /// 500 MiB by default, each item expires 7 days after its last write.
+    Long,
+}
+
+impl StorageArea {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StorageArea::Short => "short",
+            StorageArea::Long => "long",
+        }
+    }
+}
+
+/// Decoded bytes carried by one storage op (one read or written chunk):
+/// 4 MiB, about 5.4 MiB of base64, far under [`MAX_FRAME_BYTES`].
+pub const STORAGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A failed op. Guest code receives it as an error with `code`; uncaught, it
 /// fails the execution with this `kind` (a limit stays a limit, an outage

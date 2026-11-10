@@ -271,6 +271,139 @@
     });
   };
 
+  // User storage: one object per area. Values are bytes; strings and JSON
+  // are UTF-8 helpers. Large values move in 4 MiB chunks (one host op each),
+  // so a value never has to fit in one frame.
+  const CHUNK = 4 * 1024 * 1024;
+  const U8 = Uint8Array;
+  const bytesOf = (value) => {
+    if (typeof value === "string") return N.encode(value);
+    if (value instanceof ArrayBuffer) return new U8(value);
+    if (ArrayBuffer.isView(value)) return new U8(value.buffer, value.byteOffset, value.byteLength);
+    throw fail("invalid_argument", "Expected a Uint8Array, an ArrayBuffer, a view or a string");
+  };
+  const keyOf = (key) => {
+    if (typeof key !== "string") throw fail("invalid_argument", "A storage key is a string");
+    return key;
+  };
+  const stat = (r) =>
+    freeze({ key: r.key, size: r.size, writtenAt: r.writtenAt, expiresAt: r.expiresAt, version: r.version });
+  const storageArea = (area) => {
+    const readRange = async (key, offset, length) => {
+      const first = await call({ StorageGet: { area, key, offset, length: length > CHUNK ? CHUNK : length } });
+      if (first === null) return null;
+      const end = Math.min(first.size, offset + length);
+      const total = Math.max(0, end - first.offset);
+      // One buffer of the final size; every chunk is decoded straight into it.
+      const out = new U8(total);
+      let at = 0;
+      let r = first;
+      for (;;) {
+        const n = N.b64decodeInto(r.data, out, at);
+        if (n < 0) throw fail("storage_unavailable", "Corrupt storage chunk");
+        at += n;
+        if (at >= total || n === 0) break;
+        r = await call({
+          StorageGet: { area, key, offset: first.offset + at, length: Math.min(CHUNK, total - at) },
+        });
+        if (r === null || r.version !== first.version)
+          throw fail("storage_value_changed", "The value changed while it was read: read it again");
+      }
+      return at === total ? out : out.subarray(0, at);
+    };
+    const get = async (key, o) => {
+      keyOf(key);
+      const offset = o && o.offset !== undefined ? o.offset : 0;
+      const length = o && o.length !== undefined ? o.length : Number.MAX_SAFE_INTEGER;
+      if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0)
+        throw fail("invalid_argument", "offset and length must be non-negative integers");
+      return readRange(key, offset, length);
+    };
+    const writer = async (key) => {
+      keyOf(key);
+      const upload = await call({ StorageUploadStart: { area, key } });
+      let done = false;
+      const check = () => {
+        if (done) throw fail("invalid_argument", "This storage writer is closed");
+      };
+      return freeze({
+        write: async (value) => {
+          check();
+          const bytes = bytesOf(value);
+          for (let at = 0; at < bytes.length; at += CHUNK) {
+            const part = bytes.subarray(at, at + CHUNK);
+            await call({ StorageUploadChunk: { upload, data: N.b64encode(part) } });
+          }
+        },
+        close: async () => {
+          check();
+          done = true;
+          return stat(await call({ StorageUploadCommit: { upload } }));
+        },
+        abort: async () => {
+          if (done) return;
+          done = true;
+          await call({ StorageUploadAbort: { upload } });
+        },
+      });
+    };
+    const put = async (key, value) => {
+      keyOf(key);
+      const bytes = bytesOf(value);
+      if (bytes.length <= CHUNK)
+        return stat(await call({ StoragePut: { area, key, data: N.b64encode(bytes) } }));
+      const w = await writer(key);
+      try {
+        await w.write(bytes);
+      } catch (e) {
+        await w.abort().catch(() => {});
+        throw e;
+      }
+      return w.close();
+    };
+    const textDecoder = new TextDecoder("utf-8", { fatal: true });
+    return freeze({
+      get,
+      getText: async (key) => {
+        const bytes = await get(key);
+        return bytes === null ? null : textDecoder.decode(bytes);
+      },
+      getJSON: async (key) => {
+        const bytes = await get(key);
+        return bytes === null ? null : parse(textDecoder.decode(bytes));
+      },
+      put,
+      putJSON: async (key, value) => {
+        let text;
+        try {
+          text = stringify(value);
+        } catch (e) {
+          throw fail("invalid_argument", "Not JSON: " + StringCtor(e && e.message));
+        }
+        if (text === undefined) throw fail("invalid_argument", "Not JSON");
+        return put(key, text);
+      },
+      writer,
+      delete: (key) => call({ StorageDelete: { area, key: keyOf(key) } }),
+      stat: async (key) => {
+        const r = await call({ StorageStat: { area, key: keyOf(key) } });
+        return r === null ? null : stat(r);
+      },
+      list: async (o) => {
+        const prefix = o && o.prefix !== undefined ? o.prefix : "";
+        if (typeof prefix !== "string") throw fail("invalid_argument", "prefix must be a string");
+        const cursor = o && o.cursor !== undefined && o.cursor !== null ? keyOf(o.cursor) : null;
+        const limit = o && o.limit !== undefined ? o.limit : null;
+        if (limit !== null && (!Number.isSafeInteger(limit) || limit < 1))
+          throw fail("invalid_argument", "limit must be a positive integer");
+        const r = await call({ StorageList: { area, prefix, cursor, limit } });
+        return freeze({ items: r.items.map(stat), cursor: r.cursor });
+      },
+      usage: async () => freeze(await call({ StorageUsage: { area } })),
+    });
+  };
+  const storage = freeze({ short: storageArea("short"), long: storageArea("long") });
+
   const start = (functionName, argsText, executionText) => {
     const p = program();
     let depth = 0;
@@ -328,6 +461,7 @@
         result: (id) => call({ JobResult: { id } }),
         continue: (args) => call({ Continue: { args } }),
       }),
+      storage,
       subscriptions: freeze({
         set: (name, subscription) => call({ Subscribe: { name, subscription } }),
         remove: (name) => call({ Unsubscribe: { name } }),

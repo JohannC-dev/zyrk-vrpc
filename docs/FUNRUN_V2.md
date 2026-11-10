@@ -213,6 +213,63 @@ body at once, so the 15 s body allowance does not add up in practice.
 
 SQLite in WAL mode at `/data/funrun/funrun.sqlite`. Fresh start, no v1 data.
 
+### User storage (`ctx.storage`, `crates/funrun/src/storage.rs`)
+
+Decided 2026-11-10: per account, `short` (1 GiB, each item expires 24 h after
+its last write) and `long` (500 MiB, 7 days); reads never extend an expiry;
+reachable only from functions.
+
+- **Through the orchestrator, not a mounted directory.** Storage ops are
+  `HostOp::Storage*` over the existing socket and the orchestrator serves
+  them for the attempt's own account (never an account named by the
+  sandbox). Sandboxes keep a read-only, network-less, Landlocked view with no
+  writable path at all: no per-account directory, mount or uid ownership to
+  get right, and quotas, expiry and accounting live in one trusted process.
+  The cost is base64 in JSON frames (4/3 bytes, ~0.6 s of CPU for 64 MiB
+  written then read in a release build) — acceptable for a cache.
+- **Layout.** `FUNRUN_STORAGE_DIR` (default `/data/funrun/storage`, mode
+  0700): its own SQLite index `index.sqlite` (`items` keyed by
+  account/area/key with an `expires_at` index, `usage` per account and area,
+  `trash`), and one file per value under `blobs/<sha256(account)[..16]>/`
+  named by a random id. Keys are only SQL strings, never paths: no
+  traversal is possible whatever the key (they are still limited to 1–512
+  bytes of UTF-8 without control characters). A separate database keeps
+  storage traffic off the job database's write lock.
+- **Writes.** A value goes to `tmp/<id>` in ≤ 4 MiB chunks
+  (`STORAGE_CHUNK_BYTES`; `StoragePut` for one chunk, `StorageUpload*` for
+  more), is fsynced, then one transaction under the storage mutex checks the
+  quota *exactly* (`used − replaced + size ≤ quota`), records it and renames
+  it into `blobs/`. Uploads also reserve their bytes in memory so parallel
+  uploads are refused early; an upload not committed when its attempt ends is
+  dropped (file deleted, reservation released). The global
+  `FUNRUN_STORAGE_DISK_CAP_GB` (committed + reserved, all accounts) and
+  `FUNRUN_STORAGE_MIN_FREE_GB` (statvfs) refuse writes with `storage_full`
+  before the volume fills.
+- **Crash safety.** At start, temporary files whose row is committed are
+  renamed into place, the others deleted; `trash` lists the files of dropped
+  values until they are unlinked. A reader sees the old or the new value,
+  never a mix; a chunked read reports `storage_value_changed` if the value
+  is replaced between chunks (`version`). Tested with a real `kill -9` of a
+  writing process.
+- **Expiry.** Reads filter on `expires_at`, so expiry is exact. A sweeper
+  thread deletes expired rows every 30 s, 1000 per transaction along the
+  `expires_at` index, then unlinks their files; a write refused for its quota
+  first drops that area's expired items.
+- **Limits and accounting.** 64 MiB per value (`FUNRUN_STORAGE_MAX_VALUE_MB`:
+  a whole read holds the value in the 256 MiB guest memory), 1000 items per
+  `list` page, 4 uploads per execution, and `ExecLimits::storage_bytes`
+  (1 GiB read + written per execution, `FUNRUN_EXEC_STORAGE_MB`,
+  `storage_io_limit`). Each chunk is one host op. `Usage` gains
+  `storageReadBytes`, `storageWriteBytes`, `storageCalls` and `storageMs`
+  (orchestrator time, measured by the orchestrator, so trusted); the daily
+  `measurements` gain `storage_read`/`storage_written` (columns added in
+  place, no schema version bump). Writes are not part of the attempt's
+  staged effects: a failed or retried attempt keeps what it wrote.
+- **Operators.** `UserStorage::usage_all()` answers every account's bytes
+  and items per area plus the global used, reserved and cap: the hook for
+  the admin snapshot (`feat/funrun-admin-observability`, not merged when
+  this landed).
+
 ## Wiring
 
 - The sandbox reads THP2 through `history_columns::ColumnsReader` opened after

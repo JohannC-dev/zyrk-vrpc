@@ -86,5 +86,31 @@ export default defineProgram({
     async echo(_ctx, args) {
       return args as Json;
     },
+
+    /** Writes a `mb` MiB value (a byte pattern) and a JSON summary to storage. */
+    async storagePut(ctx, args) {
+      const { mb } = args as Args;
+      const bytes = new Uint8Array(mb * 1024 * 1024);
+      for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31) & 255;
+      const stat = await ctx.storage.short.put("cache/big", bytes);
+      await ctx.storage.long.putJSON("cache/summary", { mb, size: stat.size });
+      return { size: stat.size, ttl: stat.expiresAt - stat.writtenAt };
+    },
+    /** Reads them back in another execution. */
+    async storageGet(ctx) {
+      const bytes = await ctx.storage.short.get("cache/big");
+      if (bytes === null) return null;
+      let ok = true;
+      for (let i = 0; i < bytes.length; i++) if (bytes[i] !== ((i * 31) & 255)) ok = false;
+      const page = await ctx.storage.short.list({ prefix: "cache/" });
+      return {
+        size: bytes.length,
+        ok,
+        summary: await ctx.storage.long.getJSON("cache/summary"),
+        keys: page.items.map((i) => i.key),
+        usage: (await ctx.storage.short.usage()).bytesUsed,
+        missing: await ctx.storage.long.get("cache/big"),
+      };
+    },
   },
 });

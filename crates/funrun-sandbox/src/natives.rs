@@ -10,7 +10,8 @@ use crate::engine::BufferBudget;
 use crate::worker::{ExecSlot, Mode, PendingOp};
 
 /// Largest JSON payload of one host operation (state values are 1 MiB).
-pub const MAX_OP_BYTES: usize = 2 * 1024 * 1024 + 4096;
+/// A `ctx.storage` chunk (4 MiB) is about 5.6 MiB of base64.
+pub const MAX_OP_BYTES: usize = 6 * 1024 * 1024 + 4096;
 /// `crypto.getRandomValues` quota, as in browsers.
 const RANDOM_QUOTA: usize = 65_536;
 /// Private (guest-invisible) fields of an SDK error: its kind, code and
@@ -31,7 +32,7 @@ fn state(scope: &mut v8::PinScope<'_, '_>) -> ExecSlot {
 /// The natives object passed to the bootstrap.
 pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Local<'s, v8::Object> {
     let natives = v8::Object::new(scope);
-    let functions: [(&str, v8::FunctionCallback); 8] = [
+    let functions: [(&str, v8::FunctionCallback); 10] = [
         ("fail", fail.map_fn_to()),
         ("op", op.map_fn_to()),
         ("read", read.map_fn_to()),
@@ -40,6 +41,8 @@ pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Loca
         ("encode", encode.map_fn_to()),
         ("decode", decode.map_fn_to()),
         ("random", random.map_fn_to()),
+        ("b64encode", b64encode.map_fn_to()),
+        ("b64decodeInto", b64decode_into.map_fn_to()),
     ];
     for (name, callback) in functions {
         let function = v8::Function::builder_raw(callback).build(scope).unwrap();
@@ -677,6 +680,85 @@ fn decode(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
             scope.throw_exception(e);
         }
     }
+}
+
+/// Largest view `N.b64encode` accepts: one storage chunk.
+const B64_MAX_BYTES: usize = funrun_proto::ipc::STORAGE_CHUNK_BYTES as usize;
+
+/// `N.b64encode(view)`: base64 of the bytes of an `ArrayBufferView` (at most
+/// one storage chunk), for `ctx.storage` writes.
+fn b64encode(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(args.get(0)) else {
+        let message = v8::String::new(scope, "b64encode expects a Uint8Array").unwrap();
+        let e = v8::Exception::type_error(scope, message);
+        scope.throw_exception(e);
+        return;
+    };
+    if view.byte_length() > B64_MAX_BYTES {
+        let message = v8::String::new(scope, "b64encode is limited to 4 MiB").unwrap();
+        let e = v8::Exception::range_error(scope, message);
+        scope.throw_exception(e);
+        return;
+    }
+    let mut bytes = vec![0u8; view.byte_length()];
+    view.copy_contents(&mut bytes);
+    let text = funrun_proto::b64::encode(&bytes);
+    match v8::String::new_from_one_byte(scope, text.as_bytes(), v8::NewStringType::Normal) {
+        Some(s) => rv.set(s.into()),
+        None => throw(
+            scope,
+            codes::SANDBOX_ERROR,
+            "String allocation failed",
+            None,
+        ),
+    }
+}
+
+/// `N.b64decodeInto(string, uint8array, offset)`: decodes a chunk straight
+/// into `uint8array` at `offset` (no intermediate buffer: a large value read
+/// in chunks costs its own size once). Answers the bytes written, or -1 when
+/// the string is not canonical base64 or does not fit.
+fn b64decode_into(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    let text = v8::Local::<v8::String>::try_from(args.get(0))
+        .ok()
+        .filter(|s| s.length() <= funrun_proto::b64::encoded_len(B64_MAX_BYTES))
+        .map(|s| s.to_rust_string_lossy(scope));
+    let view = v8::Local::<v8::Uint8Array>::try_from(args.get(1)).ok();
+    let offset = number_arg(args.get(2)).filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0);
+    let (Some(text), Some(view), Some(offset)) = (text, view, offset) else {
+        let message =
+            v8::String::new(scope, "b64decodeInto expects (string, Uint8Array, offset)").unwrap();
+        let e = v8::Exception::type_error(scope, message);
+        scope.throw_exception(e);
+        return;
+    };
+    let offset = offset as usize;
+    let fail = |rv: &mut Rv| rv.set_int32(-1);
+    let Some(bytes) = funrun_proto::b64::decode(&text) else {
+        return fail(&mut rv);
+    };
+    if offset
+        .checked_add(bytes.len())
+        .is_none_or(|end| end > view.byte_length())
+    {
+        return fail(&mut rv);
+    }
+    let Some(buffer) = view.buffer(scope) else {
+        return fail(&mut rv);
+    };
+    let Some(data) = buffer.data() else {
+        return fail(&mut rv);
+    };
+    // SAFETY: `byte_offset + offset + len` is inside the buffer of this live
+    // view (checked above); no JavaScript runs (and detaches it) during the copy.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (data.as_ptr() as *mut u8).add(view.byte_offset() + offset),
+            bytes.len(),
+        );
+    }
+    rv.set_uint32(bytes.len() as u32);
 }
 
 /// `N.random(integerTypedArray)`: fills it from the kernel CSPRNG.

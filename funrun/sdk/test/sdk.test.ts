@@ -174,7 +174,7 @@ const rejects = async (source: string, pattern: RegExp) => {
 
 test("types: a full 0.2 program type-checks", async () => {
   await accepts(`
-    import { defineProgram, tradeId, type HourBatch, type JobResult } from "@johannc-dev/zyrk";
+    import { defineProgram, tradeId, type HourBatch, type JobResult, type StorageStat } from "@johannc-dev/zyrk";
     export default defineProgram({
       stateVersion: 1,
       migration: "migrate",
@@ -202,6 +202,16 @@ test("types: a full 0.2 program type-checks", async () => {
           await ctx.state.set("k", { n: results.length, maybe: undefined });
           await ctx.subscriptions.set("t", { function: "on", trigger: { kind: "trade", wallet: "w" }, recovery: "latest" });
           await ctx.emit({ totals });
+          const put: StorageStat = await ctx.storage.short.put("bt/" + id, new Uint8Array([1]));
+          const bytes: Uint8Array | null = await ctx.storage.long.get(put.key, { offset: 0, length: 1 });
+          await ctx.storage.long.putJSON("cfg", { a: 1 });
+          const cfg = await ctx.storage.long.getJSON("cfg");
+          const w = await ctx.storage.short.writer("big");
+          await w.write("text"); await w.write(new ArrayBuffer(2));
+          const page = await ctx.storage.short.list({ prefix: "bt/", cursor: null, limit: 10 });
+          const used: number = (await ctx.storage.short.usage()).bytesUsed;
+          void bytes; void cfg; void page.items[0]?.expiresAt; void used; void (await w.close()).size;
+          void (await ctx.storage.short.delete("big")); void (await ctx.storage.short.stat("x"))?.version;
           console.log(new TextEncoder().encode("x"), structuredClone({ a: 1 }));
           crypto.getRandomValues(new Uint8Array(4));
           return ctx.jobs.continue({ cursor: ctx.execution.workflow });
@@ -209,6 +219,23 @@ test("types: a full 0.2 program type-checks", async () => {
       },
     });
   `);
+});
+
+test("types: storage values are bytes or strings, not arbitrary objects", async () => {
+  await rejects(
+    `import { defineProgram } from "@johannc-dev/zyrk";
+     export default defineProgram({ functions: { async f(ctx) {
+       await ctx.storage.short.put("k", { a: 1 });
+     } } });`,
+    /'a' does not exist in type 'Uint8Array/,
+  );
+  await rejects(
+    `import { defineProgram } from "@johannc-dev/zyrk";
+     export default defineProgram({ functions: { async f(ctx) {
+       await ctx.storage.medium.put("k", "v");
+     } } });`,
+    /Property 'medium' does not exist/,
+  );
 });
 
 test("types: the 0.1 data API no longer exists", async () => {

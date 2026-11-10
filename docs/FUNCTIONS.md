@@ -132,6 +132,7 @@ aucune API réseau, pas de timers (`setTimeout`), pas d'API Node, pas de DOM.
 | `ctx.data.tokenTotals(mint, { quote? })`          | même JSON que `/v1/tokens/{mint}/totals`                                                   |
 | `ctx.data.volumeSearch(params)`                   | pages JSON de `/v1/volume/search`, parcourues pour vous                                    |
 | `ctx.state.get/set/delete(key)`                   | petit état JSON privé du programme, conservé entre exécutions                              |
+| `ctx.storage.short` / `ctx.storage.long`          | fichiers du compte (octets, texte ou JSON), voir [Stockage](#stockage)                     |
 | `ctx.jobs.start({ function, args, onComplete? })` | lance une fonction du programme en parallèle ; renvoie son id                              |
 | `ctx.jobs.wait(ids, { timeoutMs? })`              | attend que les travaux soient finis ; renvoie leurs [`JobResult`](#travaux-parallèles)     |
 | `ctx.jobs.result(id)`                             | où en est un travail, sans attendre                                                        |
@@ -398,6 +399,63 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
 - Les baux des abonnements de prix sont enregistrés : après un redémarrage du
   service, un bail encore valide ne produit pas de `gap` `lease_recovery`.
 
+## Stockage
+
+Deux espaces par **compte** (partagés par tous ses programmes), pour ce qui ne
+tient pas dans l'état : cache de résultats de backtests, fichiers
+intermédiaires, gros jeux de données, reprise entre exécutions.
+
+| Espace              | Taille max par compte | Durée de vie d'un élément           |
+| ------------------- | --------------------- | ----------------------------------- |
+| `ctx.storage.short` | 1 GiB                 | 24 h après sa **dernière écriture** |
+| `ctx.storage.long`  | 500 MiB               | 7 jours après sa dernière écriture  |
+
+Lire ne prolonge pas la durée de vie : réécrivez une valeur pour la garder.
+
+```ts
+const cache = ctx.storage.short;
+const key = `bt/${mint}/${sinceMs}`;
+const hit = await cache.getJSON(key);
+if (hit !== null) return hit;
+const result = await backtest(ctx, mint, sinceMs);
+await cache.putJSON(key, result);
+
+// Octets : Uint8Array, ArrayBuffer ou vue ; une chaîne est stockée en UTF-8.
+await ctx.storage.long.put("prices.bin", new Float64Array(prices));
+const bytes = await ctx.storage.long.get("prices.bin"); // Uint8Array | null
+const head = await ctx.storage.long.get("prices.bin", { offset: 0, length: 4096 });
+
+// Gros fichier écrit morceau par morceau, visible seulement au close().
+const w = await ctx.storage.short.writer("dataset.csv");
+for (const part of parts) await w.write(part);
+await w.close();
+
+const { items, cursor } = await ctx.storage.short.list({ prefix: "bt/", limit: 100 });
+const { bytesUsed, quotaBytes } = await ctx.storage.short.usage();
+```
+
+Aussi : `getText`, `stat(key)` (`{ key, size, writtenAt, expiresAt, version }`
+ou `null`), `delete(key)` (`true` si la clé existait).
+
+- **Clés** : 1 à 512 octets UTF-8, sans caractère de contrôle. `/` n'est qu'un
+  caractère (pratique pour les préfixes de `list`) : une clé n'est jamais un
+  chemin de fichier.
+- **Valeurs** : 64 MiB au plus, transférées par morceaux de 4 MiB. Lire une
+  valeur entière la met en mémoire (256 MiB par exécution) : pour de très gros
+  fichiers, lisez par plages (`offset`, `length`). Si la valeur est réécrite
+  pendant une lecture en plusieurs morceaux : `storage_value_changed`, relisez.
+- **Immédiat** : une écriture est visible tout de suite par les autres
+  exécutions du compte, et n'est **pas** annulée si l'exécution échoue ensuite
+  (contrairement à `ctx.state`). Écrire deux fois la même clé : la dernière
+  gagne.
+- **Quotas** : une écriture qui ferait dépasser l'espace échoue avec
+  `storage_quota_exceeded` (`limit`), même quand plusieurs exécutions écrivent
+  en même temps ; rien n'est écrit. Remplacer une valeur ne compte que la
+  différence. Les éléments expirés ne comptent plus.
+- **Par exécution** : 1 GiB lu + écrit au plus (`storage_io_limit`), 4
+  `writer()` ouverts à la fois ; chaque morceau de 4 MiB est un appel `ctx`.
+- Accessible seulement depuis les fonctions, pas par l'API HTTP.
+
 ## État, versions et migrations
 
 - `ctx.state` : JSON privé au programme, partagé entre ses versions. **32 MiB
@@ -444,6 +502,14 @@ code, jamais le message (qui peut changer). Codes actuels :
 | `execution_not_found`                                                                              | `jobs.result`/`wait` sur un id inconnu ou expiré    |                                               |
 | `state_value_too_large`                                                                            | valeur d'état > 1 MiB                               | découper                                      |
 | `state_too_large`                                                                                  | état total > 32 MiB                                 | supprimer des clés                            |
+| `storage_quota_exceeded`                                                                           | espace `short`/`long` du compte plein               | supprimer ou attendre l'expiration            |
+| `storage_value_too_large`                                                                          | valeur stockée > 64 MiB                             | découper en plusieurs clés                    |
+| `storage_io_limit`                                                                                 | plus de 1 GiB lu + écrit dans le stockage par l'exécution | continuer dans une autre exécution            |
+| `storage_upload_limit`                                                                             | plus de 4 `writer()` ouverts                        | fermer les précédents                         |
+| `storage_value_changed`                                                                            | valeur réécrite pendant une lecture en morceaux     | relire                                        |
+| `storage_full`                                                                                     | stockage du serveur plein (tous comptes)            | réessayer plus tard                           |
+| `storage_unavailable`                                                                              | erreur disque du service (`infrastructure`)         | réessayer                                     |
+| `storage_disabled`                                                                                 | stockage non activé sur ce serveur                  |                                               |
 | `child_execution_limit`                                                                            | plus de 32 travaux lancés, ou profondeur 16         | regrouper                                     |
 | `child_mismatch`                                                                                   | rang de `jobs.start` réutilisé autrement            | même ordre et mêmes appels                    |
 | `job_wait_limit`                                                                                   | plus de 7 exécutions du compte dans `wait`          | attendre autrement, ou moins de niveaux       |
@@ -518,7 +584,7 @@ code 1.
 ## Limites
 
 Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
-`@johannc-dev/zyrk/limits` (`execLimits`, `accountLimits`).
+`@johannc-dev/zyrk/limits` (`execLimits`, `accountLimits`, `storageLimits`).
 
 | Ressource                  | Limite                                                |
 | -------------------------- | ----------------------------------------------------- |
@@ -537,6 +603,7 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | Travaux lancés             | 32 par exécution, profondeur 16                       |
 | Budget d'un workflow       | 60 s de CPU, 1 GiB lu, 180 s de lecture, 256 tentatives (chaque exécution en réserve une part, voir [Travaux parallèles](#travaux-parallèles)) |
 | État                       | **32 MiB par programme, 1 MiB par valeur**            |
+| Stockage                   | `short` 1 GiB (24 h), `long` 500 MiB (7 jours) par compte ; 64 MiB par valeur ; 1 GiB lu + écrit par exécution |
 | Bundle                     | 1 MiB                                                 |
 | Programmes                 | 32 par compte, 32 MiB de code stocké                  |
 | Abonnements                | 64 par programme, 8 abonnements de prix par compte    |
@@ -546,7 +613,7 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 
 Ce sont des garde-fous, pas des offres commerciales. `GET /v1/functions/measurements`
 (`zyrk measurements`) donne la consommation par jour (`cpuMs`, `readMs`,
-`wallMs`, `readBytes`, `outputBytes`).
+`wallMs`, `readBytes`, `outputBytes`, `storageReadBytes`, `storageWrittenBytes`).
 
 **CPU et lectures.** Lire l'historique (`walletTrades`, `tokenTrades`,
 `tokenTotals`, `volumeSearch`) coûte surtout au service : décompresser les

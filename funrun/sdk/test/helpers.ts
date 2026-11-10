@@ -13,7 +13,11 @@ import type {
   Json,
   JobResult,
   Program,
+  StorageArea,
+  StorageStat,
+  StorageValue,
 } from "../dist/sdk.js";
+import { storageLimits } from "../dist/limits.js";
 
 export interface Row {
   line: number;
@@ -122,6 +126,83 @@ export interface FakeWorld {
   trades: Row[];
   state?: Map<string, Json>;
   emitted?: Json[];
+  storage?: Context["storage"];
+}
+
+const toBytes = (v: StorageValue): Uint8Array =>
+  typeof v === "string"
+    ? new TextEncoder().encode(v)
+    : v instanceof ArrayBuffer
+      ? new Uint8Array(v)
+      : new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice();
+
+/** An in-memory `ctx.storage` area (no quota, no expiry). */
+export function memoryStorageArea(
+  area: "short" | "long",
+  items = new Map<string, { data: Uint8Array; stat: StorageStat }>(),
+): StorageArea {
+  let version = 0;
+  const store = (key: string, data: Uint8Array): StorageStat => {
+    const stat = {
+      key,
+      size: data.length,
+      writtenAt: 0,
+      expiresAt: 1,
+      version: String(++version),
+    };
+    items.set(key, { data, stat });
+    return stat;
+  };
+  const self: StorageArea = {
+    get: async (key, range) => {
+      const item = items.get(key);
+      if (!item) return null;
+      const offset = range?.offset ?? 0;
+      return item.data.slice(offset, offset + (range?.length ?? Infinity));
+    },
+    getText: async (key) => {
+      const b = await self.get(key);
+      return b && new TextDecoder().decode(b);
+    },
+    getJSON: async (key) => {
+      const t = await self.getText(key);
+      return t === null ? null : (JSON.parse(t) as Json);
+    },
+    put: async (key, value) => store(key, toBytes(value)),
+    putJSON: async (key, value) => store(key, toBytes(JSON.stringify(value))),
+    writer: async (key) => {
+      const parts: Uint8Array[] = [];
+      return {
+        write: async (chunk) => void parts.push(toBytes(chunk)),
+        close: async () => {
+          const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+          let at = 0;
+          for (const p of parts) (out.set(p, at), (at += p.length));
+          return store(key, out);
+        },
+        abort: async () => void (parts.length = 0),
+      };
+    },
+    delete: async (key) => items.delete(key),
+    stat: async (key) => items.get(key)?.stat ?? null,
+    list: async (o) => ({
+      items: [...items.values()]
+        .map((i) => i.stat)
+        .filter((s) => s.key.startsWith(o?.prefix ?? ""))
+        .sort((a, b) => (a.key < b.key ? -1 : 1)),
+      cursor: null,
+    }),
+    usage: async () => ({
+      area,
+      bytesUsed: [...items.values()].reduce((n, i) => n + i.stat.size, 0),
+      items: items.size,
+      quotaBytes:
+        storageLimits[area === "short" ? "shortQuotaBytes" : "longQuotaBytes"],
+      ttlMs: storageLimits[area === "short" ? "shortTtlMs" : "longTtlMs"],
+      maxValueBytes: storageLimits.maxValueBytes,
+    }),
+  };
+  return self;
 }
 
 /**
@@ -201,6 +282,10 @@ export async function runFunction(
       result: async (id) => jobs.get(id) ?? { id, status: "expired" },
       continue: async () => "next",
     },
+    storage: (world.storage ??= {
+      short: memoryStorageArea("short"),
+      long: memoryStorageArea("long"),
+    }),
     subscriptions: { set: async () => {}, remove: async () => {} },
     invoke: async (name, a) =>
       json(await program.functions[name]!(ctx, json(a))),

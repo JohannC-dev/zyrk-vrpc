@@ -50,6 +50,23 @@ services:
       FUNRUN_EXEC_READ_MS: ${FUNRUN_EXEC_READ_MS:-30000}
       FUNRUN_EXEC_WALL_MS: ${FUNRUN_EXEC_WALL_MS:-60000}
       FUNRUN_EXEC_HEAP_MB: ${FUNRUN_EXEC_HEAP_MB:-256}
+      # User storage bytes (read + written) of one execution (MiB).
+      FUNRUN_EXEC_STORAGE_MB: ${FUNRUN_EXEC_STORAGE_MB:-1024}
+      # --- User storage (ctx.storage), on the funrun-data volume, only
+      # reachable by the orchestrator (docs/DEPLOY.md, « Stockage utilisateur »).
+      # Empty: disabled (ops fail with storage_disabled).
+      FUNRUN_STORAGE_DIR: ${FUNRUN_STORAGE_DIR:-/data/funrun/storage}
+      # Per account: quota (MiB) and lifetime after the last write (hours).
+      FUNRUN_STORAGE_SHORT_QUOTA_MB: ${FUNRUN_STORAGE_SHORT_QUOTA_MB:-1024}
+      FUNRUN_STORAGE_SHORT_TTL_HOURS: ${FUNRUN_STORAGE_SHORT_TTL_HOURS:-24}
+      FUNRUN_STORAGE_LONG_QUOTA_MB: ${FUNRUN_STORAGE_LONG_QUOTA_MB:-500}
+      FUNRUN_STORAGE_LONG_TTL_HOURS: ${FUNRUN_STORAGE_LONG_TTL_HOURS:-168}
+      # Largest value (MiB, written and read in 4 MiB chunks).
+      FUNRUN_STORAGE_MAX_VALUE_MB: ${FUNRUN_STORAGE_MAX_VALUE_MB:-64}
+      # All accounts together (GiB): writes are refused (storage_full) beyond,
+      # or when the volume has less than FUNRUN_STORAGE_MIN_FREE_GB free.
+      FUNRUN_STORAGE_DISK_CAP_GB: ${FUNRUN_STORAGE_DISK_CAP_GB:-100}
+      FUNRUN_STORAGE_MIN_FREE_GB: ${FUNRUN_STORAGE_MIN_FREE_GB:-10}
     volumes:
       - type: volume
         source: funrun-data

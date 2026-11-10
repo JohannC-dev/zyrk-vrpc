@@ -14,6 +14,7 @@ pub mod prices;
 pub mod round_robin;
 pub mod sandbox;
 pub mod server;
+pub mod storage;
 pub mod store;
 pub mod subscriptions;
 pub mod testing;
