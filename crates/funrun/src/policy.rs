@@ -58,6 +58,7 @@ pub fn fail_job(
     failed.ended_at = Some(now);
     failed.expires_at = Some(now + options.account.result_ttl_ms as i64);
     store.put_job(&failed)?;
+    store.webhook_on_failure(&failed, &options.webhook)?;
     store.cancel_children(&job.account, &job.id, now)?;
     if let Some(name) = &job.subscription
         && error.kind != Kind::Infrastructure

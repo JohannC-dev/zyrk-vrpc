@@ -14,7 +14,14 @@ defmodule Gateway.Application do
           if(Application.get_env(:gateway, :key_source) == :subscription,
             do: [Gateway.ConvexSync],
             else: []
-          ) ++ [Gateway.EventPoller, Gateway.PricePoller]
+          ) ++
+          [Gateway.EventPoller, Gateway.PricePoller] ++
+          if(
+            is_binary(Application.get_env(:gateway, :functions_url)) and
+              Application.get_env(:gateway, :webhooks_enabled, true),
+            do: [Gateway.Webhooks.Worker],
+            else: []
+          )
       else
         []
       end

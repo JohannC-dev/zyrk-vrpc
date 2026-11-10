@@ -339,6 +339,15 @@ pub enum HostOp {
     StorageUsage {
         area: StorageArea,
     },
+    /// `ctx.webhook.send`: queued for delivery at once (not at commit),
+    /// answered with `{ id, seq, dropped: false }`. With `drop_if_full`, a
+    /// full queue answers `{ id: null, seq: null, dropped: true }` instead of
+    /// failing with `webhook_queue_full`.
+    WebhookSend {
+        payload: Value,
+        #[serde(default)]
+        drop_if_full: bool,
+    },
 }
 
 /// Lakebed's `StoragePutOptions`.

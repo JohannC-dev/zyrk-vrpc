@@ -227,6 +227,8 @@ test("types: a full 0.2 program type-checks", async () => {
           await ctx.storage.durable.put("positions", "{}", { ifMatch: pos.etag });
           await ctx.storage.durable.delete("positions", { ifMatch: pos.etag });
           const ttl: number | null = (await ctx.storage.durable.usage()).ttlMs; void never; void ttl;
+          const sent = await ctx.webhook.send({ totals }, { onFull: "drop" });
+          if (!sent.dropped) { const seq: number = sent.seq; void seq; }
           console.log(new TextEncoder().encode("x"), structuredClone({ a: 1 }));
           crypto.getRandomValues(new Uint8Array(4));
           return ctx.jobs.continue({ cursor: ctx.execution.workflow });

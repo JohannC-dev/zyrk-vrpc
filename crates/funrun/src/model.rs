@@ -755,6 +755,8 @@ pub struct Options {
     pub deploy_ms: u64,
     /// User storage (`ctx.storage`); disabled while `storage.dir` is `None`.
     pub storage: crate::storage::StorageOptions,
+    /// Outbound webhooks (`crate::webhooks`).
+    pub webhook: crate::webhooks::WebhookOptions,
 }
 
 impl Default for Options {
@@ -777,6 +779,7 @@ impl Default for Options {
             authorize_ms: 4_000,
             deploy_ms: 25_000,
             storage: crate::storage::StorageOptions::default(),
+            webhook: crate::webhooks::WebhookOptions::default(),
         }
     }
 }

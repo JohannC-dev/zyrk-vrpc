@@ -193,6 +193,7 @@ impl Engine {
         let now = now_ms();
         let mut interrupted = Vec::new();
         self.db.tx(|s| {
+            s.release_webhook_leases()?;
             for job in s.active_jobs()? {
                 if job.status == JobStatus::Running {
                     // The attempt's usage died with the previous process.

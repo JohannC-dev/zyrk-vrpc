@@ -145,7 +145,9 @@ pub struct Charge {
 }
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
+    /// Last run of the webhook expiry (`crate::webhooks`).
+    pub(crate) webhook_expired_at: std::cell::Cell<i64>,
 }
 
 /// The process-wide store behind a mutex: one connection, one writer.
@@ -285,11 +287,13 @@ impl Store {
               updated INTEGER NOT NULL, body TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS ops_entries_kind ON ops_entries(kind, updated);
             CREATE TABLE IF NOT EXISTS ops_starts(started INTEGER PRIMARY KEY, version TEXT NOT NULL,
-              last_seen INTEGER NOT NULL, stopped INTEGER);",
+              last_seen INTEGER NOT NULL, stopped INTEGER);
             CREATE TABLE IF NOT EXISTS export_usage(account TEXT NOT NULL, day TEXT NOT NULL,
               requests INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
               read_ms REAL NOT NULL DEFAULT 0, PRIMARY KEY(account,day));",
         )?;
+        conn.execute_batch(crate::webhooks::SCHEMA)?;
+        crate::webhooks::migrate(&conn)?;
         if version == 1 {
             // A workflow's order was MIN(rowid) of its jobs: keep it, stored.
             conn.execute_batch(
@@ -366,7 +370,10 @@ impl Store {
             conn.execute_batch(&step)?;
         }
         conn.execute_batch("PRAGMA user_version=5;")?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            webhook_expired_at: std::cell::Cell::new(0),
+        })
     }
 
     fn transaction<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {

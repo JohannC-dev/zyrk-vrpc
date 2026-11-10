@@ -833,6 +833,26 @@ export interface Context {
   log(value: JsonInput): Promise<void>;
   /** Publishes a provisional event on the account stream (counts in the output limit). */
   emit(value: JsonInput): Promise<void>;
+  readonly webhook: {
+    /**
+     * Sends `payload` to the account's webhook URL now (not when the
+     * execution ends). JSON, at most 16 KiB, counted in the output limit; at
+     * most 32 calls per execution. Rejects with `webhook_not_configured`,
+     * `webhook_limit` or `webhook_payload_too_large`, and with
+     * `webhook_queue_full` when 1000 messages wait, unless
+     * `{ onFull: "drop" }`: the message is then dropped (counted in
+     * `dropped` of the delivery log) and the call answers `dropped: true`.
+     * A retried execution sends again: the message carries `executionId`,
+     * `attempt` and `index` to tell.
+     */
+    send(
+      payload: JsonInput,
+      options?: { onFull?: "fail" | "drop" },
+    ): Promise<
+      | { id: string; seq: number; dropped: false }
+      | { id: null; seq: null; dropped: true }
+    >;
+  };
 }
 
 // ---------------------------------------------------------------- program --

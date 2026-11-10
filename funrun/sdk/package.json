@@ -30,6 +30,7 @@
     "./local": "./dist/local.js",
     "./export": "./dist/export.js",
     "./hourfile": "./dist/hourfile.js",
+    "./webhook": "./dist/webhook.js",
     "./globals": {
       "types": "./dist/globals.d.ts"
     }

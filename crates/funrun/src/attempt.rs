@@ -104,6 +104,8 @@ struct Attempt {
     logs: Vec<Value>,
     /// `ctx.storage` uploads in progress (dropped, so deleted, with the attempt).
     uploads: BTreeMap<String, crate::storage::Upload>,
+    /// `ctx.webhook.send` calls of this attempt (the `index` of the next).
+    webhooks_sent: u32,
 }
 
 /// What ends the event loop.
@@ -160,6 +162,7 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         subs: BTreeMap::new(),
         logs: Vec::new(),
         uploads: BTreeMap::new(),
+        webhooks_sent: 0,
     };
     // Cancellation before the sandbox starts is always a plain cancellation.
     if abort.borrow().is_some() {
@@ -454,6 +457,10 @@ impl Attempt {
                 Ok(Value::Null)
             }
             HostOp::Emit { value } => self.emit(value),
+            HostOp::WebhookSend {
+                payload,
+                drop_if_full,
+            } => self.webhook_send(payload, drop_if_full),
             HostOp::Continue { args } => self.continue_with(args),
             HostOp::JobStart {
                 function,
@@ -764,6 +771,73 @@ impl Attempt {
             return Err(fault(Kind::Permission, "cancelled").into());
         }
         Ok(Value::Null)
+    }
+
+    /// `ctx.webhook.send`: queued now (not at commit) so that it leaves as
+    /// soon as possible; a retried attempt sends again, under a new `id` and
+    /// its own `attempt`.
+    fn webhook_send(&mut self, payload: Value, drop_if_full: bool) -> Result<Value> {
+        let options = self.engine.options.webhook.clone();
+        if self.webhooks_sent >= options.max_per_execution {
+            return Err(fault_msg(
+                Kind::Limit,
+                "webhook_limit",
+                &format!(
+                    "At most {} ctx.webhook.send calls per execution",
+                    options.max_per_execution
+                ),
+            )
+            .into());
+        }
+        let size = json_bytes(&payload);
+        if size > options.payload_bytes {
+            return Err(fault_msg(
+                Kind::Limit,
+                "webhook_payload_too_large",
+                &format!(
+                    "A webhook payload is limited to {} bytes",
+                    options.payload_bytes
+                ),
+            )
+            .into());
+        }
+        self.charge_output(size + options.overhead_bytes)?;
+        let index = self.webhooks_sent;
+        self.webhooks_sent += 1;
+        let job = self.job.clone();
+        let usage = self.usage.clone();
+        let queued = self.engine.db.tx(|s| {
+            if !s.update_running_usage(&job.account, &job.id, &usage)? {
+                return Err(fault(Kind::Permission, "cancelled").into());
+            }
+            match s.enqueue_webhook(
+                &job.account,
+                "send",
+                Some(&job),
+                Some(index),
+                payload,
+                &options,
+                now_ms(),
+            ) {
+                Err(Error::Fault(f)) if drop_if_full && f.code() == "webhook_queue_full" => {
+                    s.count_dropped(&job.account)?;
+                    Ok(Some(None))
+                }
+                other => other.map(|q| q.map(Some)),
+            }
+        })?;
+        match queued {
+            Some(Some((id, seq))) => {
+                Ok(serde_json::json!({"id": id, "seq": seq, "dropped": false}))
+            }
+            Some(None) => Ok(serde_json::json!({"id": null, "seq": null, "dropped": true})),
+            None => Err(fault_msg(
+                Kind::Program,
+                "webhook_not_configured",
+                "No enabled webhook for this account: PUT /v1/functions/webhook first",
+            )
+            .into()),
+        }
     }
 
     fn continue_with(&mut self, args: Value) -> Result<Value> {

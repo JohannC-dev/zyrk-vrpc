@@ -25,4 +25,5 @@ pub mod subscriptions;
 pub mod testing;
 pub mod upstream;
 pub mod verdicts;
+pub mod webhooks;
 pub mod windows;
