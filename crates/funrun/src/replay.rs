@@ -1840,6 +1840,7 @@ mod tests {
             parallel: 1,
             rss_bytes: 0,
             idle_ms: 60_000,
+            hold_ms: 0,
             start_timeout_ms: 1_000,
             rss_sample_ms: 50,
             allow_weak_isolation: true,

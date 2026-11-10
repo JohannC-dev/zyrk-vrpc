@@ -43,6 +43,7 @@ pub fn pool_config(dir: &std::path::Path) -> PoolConfig {
         parallel: 8,
         rss_bytes: 1 << 30,
         idle_ms: 60_000,
+        hold_ms: 0,
         start_timeout_ms: 5_000,
         rss_sample_ms: 50,
         allow_weak_isolation: false,
@@ -56,12 +57,20 @@ impl Harness {
     }
 
     pub fn with(change: impl FnOnce(&mut Options)) -> Harness {
+        Harness::with_pool(change, |_| {})
+    }
+
+    /// [`Harness::with`], with the sandbox pool changed too.
+    pub fn with_pool(
+        change: impl FnOnce(&mut Options),
+        pool: impl FnOnce(&mut PoolConfig),
+    ) -> Harness {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Db::open(&dir.path().join("funrun.sqlite")).unwrap());
         let mut options = test_options();
         change(&mut options);
         let upstream = FakeUpstream::new();
-        Harness::assemble(dir, db, options, upstream)
+        Harness::assemble(dir, db, options, upstream, pool)
     }
 
     fn assemble(
@@ -69,9 +78,11 @@ impl Harness {
         db: Arc<Db>,
         options: Options,
         upstream: Arc<FakeUpstream>,
+        change_pool: impl FnOnce(&mut PoolConfig),
     ) -> Harness {
         let mut config = pool_config(dir.path());
         config.parallel = options.account.parallel_executions;
+        change_pool(&mut config);
         let pool = Pool::new(config);
         let engine = Engine::new(db.clone(), options, upstream.clone(), pool).unwrap();
         let deploying = engine.clone();

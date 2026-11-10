@@ -144,6 +144,7 @@ impl Service {
             parallel: options.account.parallel_executions,
             rss_bytes: options.account.sandbox_rss_bytes,
             idle_ms: 60_000,
+            hold_ms: 0,
             start_timeout_ms: funrun_proto::ipc::READY_TIMEOUT_MS,
             rss_sample_ms: 50,
             allow_weak_isolation: !strict,

@@ -60,6 +60,11 @@ pub struct PoolConfig {
     pub rss_bytes: u64,
     /// An idle process is stopped after this long.
     pub idle_ms: u64,
+    /// A process busy without a break for this long is taken from its
+    /// account when another account needs a process and none is free (its
+    /// executions fail with `sandbox_preempted` and are retried): a few
+    /// accounts never keep every process. 0: never.
+    pub hold_ms: u64,
     pub start_timeout_ms: u64,
     pub rss_sample_ms: u64,
     /// Accept sandboxes whose `Ready` report is not
@@ -161,8 +166,11 @@ enum LoadState {
 
 struct Shared {
     routes: HashMap<ExecId, mpsc::Sender<ExecEvent>>,
-    /// Holders of a [`Lease`]: a process handed out is never evicted.
+    /// Holders of a [`Lease`]: a process handed out is never evicted
+    /// (except by preemption, [`PoolConfig::hold_ms`]).
     leases: usize,
+    /// Since when it has had a lease without a break.
+    busy_since: Option<Instant>,
     loads: HashMap<String, LoadState>,
     last_used: Instant,
     /// Set once: why the process is gone (or going).
@@ -556,7 +564,11 @@ pub struct Lease {
 
 impl Lease {
     fn new(sandbox: Arc<Sandbox>) -> Lease {
-        sandbox.lock().leases += 1;
+        {
+            let mut shared = sandbox.lock();
+            shared.leases += 1;
+            shared.busy_since.get_or_insert_with(Instant::now);
+        }
         Lease { sandbox }
     }
 }
@@ -573,6 +585,9 @@ impl Drop for Lease {
         let mut shared = self.sandbox.lock();
         shared.leases = shared.leases.saturating_sub(1);
         shared.last_used = Instant::now();
+        if shared.leases == 0 {
+            shared.busy_since = None;
+        }
     }
 }
 
@@ -646,12 +661,34 @@ impl Pool {
         self.procs().get(account).filter(|s| s.is_alive()).cloned()
     }
 
-    /// Whether an execution of `account` could get a process right now.
+    /// Whether an execution of `account` could get a process right now
+    /// (its own, a free place, an idle process, or one to preempt).
     pub fn can_host(&self, account: &str) -> bool {
         let procs = self.procs();
         procs.contains_key(account)
             || procs.len() < self.config.max_processes
             || procs.values().any(|s| s.active() == 0)
+            || self.hogging(&procs, account).is_some()
+    }
+
+    /// The process busy the longest without a break, if over `hold_ms`,
+    /// of another account than `account`.
+    fn hogging(
+        &self,
+        procs: &HashMap<String, Arc<Sandbox>>,
+        account: &str,
+    ) -> Option<Arc<Sandbox>> {
+        if self.config.hold_ms == 0 {
+            return None;
+        }
+        let hold = Duration::from_millis(self.config.hold_ms);
+        procs
+            .values()
+            .filter(|s| s.account != account)
+            .filter_map(|s| s.lock().busy_since.map(|b| (b, s)))
+            .filter(|(b, _)| b.elapsed() >= hold)
+            .min_by_key(|(b, _)| *b)
+            .map(|(_, s)| s.clone())
     }
 
     /// The account's process, started (or restarted) if needed.
@@ -677,7 +714,20 @@ impl Pool {
                         procs.remove(&idle.account);
                         Some(idle)
                     }
-                    None => return Err(fault(Kind::Infrastructure, "sandbox_capacity")),
+                    None => match self.hogging(&procs, account) {
+                        // Taken from an account that kept it too long.
+                        Some(hog) => {
+                            procs.remove(&hog.account);
+                            self.incident("sandbox_preempted", &hog.account, &[("for", account)]);
+                            hog.kill(fault_msg(
+                                Kind::Infrastructure,
+                                "sandbox_preempted",
+                                "This account kept its sandbox busy too long while others waited: retried",
+                            ));
+                            None
+                        }
+                        None => return Err(fault(Kind::Infrastructure, "sandbox_capacity")),
+                    },
                 }
             } else {
                 None
@@ -828,6 +878,7 @@ impl Pool {
             started_at: crate::model::now_ms(),
             writer: frames_tx,
             shared: Mutex::new(Shared {
+                busy_since: None,
                 routes: HashMap::new(),
                 leases: 0,
                 loads: HashMap::new(),
@@ -1011,6 +1062,7 @@ mod tests {
             started_at: 0,
             writer,
             shared: Mutex::new(Shared {
+                busy_since: None,
                 routes: HashMap::new(),
                 leases: 0,
                 loads: HashMap::new(),
