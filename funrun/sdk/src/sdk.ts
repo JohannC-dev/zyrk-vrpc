@@ -551,7 +551,11 @@ export type SubscriptionEvent =
   | { readonly kind: "priceStatus"; readonly status: Json }
   | {
       readonly kind: "gap";
-      /** `retention`, `replay_limit`, `missing_events`, `source_reset`, `price_coverage`… */
+      /**
+       * `retention`, `replay_limit`, `missing_events`, `source_reset`,
+       * `price_coverage`, `window_not_observed` (windowed `volume`: trades
+       * whose window was not observed)…
+       */
       readonly reason: string;
       readonly [field: string]: unknown;
     };

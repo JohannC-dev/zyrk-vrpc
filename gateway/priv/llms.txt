@@ -269,7 +269,10 @@ export default defineProgram({
   last `windowMs` (provider time) goes from below the threshold to at least it
   on a trade; the event adds `windowMs` and `windowQuoteRaw`. It fires again
   only after the window volume fell back below the threshold. Needs one full
-  window (+30 s) observed after a funrun restart or a stream loss.
+  window (+30 s) observed after a funrun restart or a stream loss; trades it
+  could not judge (that time, or a subscription lagging more than the largest
+  window + 10 min) come as `{kind:"gap", reason:"window_not_observed", after,
+  resumeAfter, missed}`, never silently.
 - `priceVariation.factor`: 1.01 to 11, at most 4 decimals (integers 2..11 as
   before). `rise`: end ≥ start × factor; `fall`: end ≤ start ÷ factor. Percent
   helper: `priceFactor(20)` = 1.2 (+20 %), `priceFactor(-10)` = 1.1111 (−10 %).

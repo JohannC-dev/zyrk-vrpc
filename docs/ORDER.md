@@ -31,7 +31,7 @@ Volume : ~17 000 blocs par heure (slots de ~0,21 s), ~12 millions par mois ;
 
 | Source | Coût par mois à ce volume | Latence | Historique | Risques |
 | --- | --- | --- | --- | --- |
-| **SQD Portal public** (retenu) | **0 €** | bloc finalisé disponible ~2,5 s après l'heure du bloc (p90 4 s) | depuis la genèse | gratuit sans engagement ; limite 20 req/10 s ; réponses « overloaded » (529) fréquentes, réessayées ; ~480 Mo téléchargés par heure de données |
+| **SQD Portal public** (retenu) | **0 €** | bloc finalisé disponible ~2,5 s après l'heure du bloc (p90 4 s) | depuis la genèse | gratuit sans engagement ; limite 20 req/10 s ; réponses « overloaded » (529) fréquentes, réessayées ; 0,5 à 1 Go téléchargé par heure de données |
 | SQD Portal payant (Starter) | ~99 $ | idem | idem | plus de débit pour le rattrapage, clé requise |
 | RPC `getBlock` complet (Helius, QuickNode…) | 1 crédit/bloc chez Helius : ~60 $ (Developer 49 $ + 2 M crédits) | secondes | selon fournisseur | ~2,6 Mo par bloc : ~30 To/mois à télécharger, irréaliste |
 | RPC `getBlock` signatures seules | même nombre d'appels | secondes | selon fournisseur | ne donne que l'index : suffit quand la ligne a sa signature (direct, 2 h de `sigs.bin`), pas pour le rattrapage |
@@ -209,8 +209,9 @@ récupérées en parallèle, vérifiées bout à bout (hash du bloc précédent)
 ~600 s avec une seule (archives : 333 s, 2026-11-06 22 h ; 358 s pour
 2026-11-07 15 h le 10 novembre). La rétention de la prod est de 30 jours (60
 au plus) : le rattrapage de la bascule couvre ses ~720 heures, **~2,5 à
-3 jours** à 3 connexions ; 60 jours : ~5 à 6 jours. Mémoire mesurée : ~400 Mo. Téléchargement : ~480 Mo par heure de
-données (~350 Go pour 30 jours).
+3 jours** à 3 connexions ; 60 jours : ~5 à 6 jours. Mémoire mesurée : ~400 Mo. Téléchargement : 0,86 à 1,04 Go par heure
+de données mesurés le 10 novembre (480 Mo sur une heure plus calme) : ≈ 720 Go
+pour les 30 jours de la bascule.
 
 ## Bascule en prod
 

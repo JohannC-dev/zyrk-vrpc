@@ -36,12 +36,13 @@ jobs:
         with:
           # Le contrat interne (docs/CONTRACT.md, src/serve/http.rs) concerne Rust ET Phoenix.
           filters: |
-            rust: ['Cargo.*', 'src/**', 'crates/pump-decode/**', 'crates/*/Cargo.toml', 'tests/**', 'examples/**', 'Dockerfile', '.dockerignore', 'docs/CONTRACT.md', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
+            rust: ['Cargo.*', 'src/**', 'crates/pump-decode/**', 'crates/funrun-proto/**', 'crates/*/Cargo.toml', 'tests/**', 'examples/**', 'Dockerfile', '.dockerignore', 'docs/CONTRACT.md', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
             gateway: ['gateway/**', 'docs/CONTRACT.md', 'src/serve/http.rs', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
             dashboard: ['dashboard/**', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
             # history-columns depends on the root package (src/**): keep src/** here even if
-            # a token-api-only change then redeploys funrun. token-api only needs pump-decode
-            # (the other crates/*/Cargo.toml are listed for the workspace lockfile).
+            # a token-api-only change then redeploys funrun. The rust binaries depend on
+            # pump-decode and funrun-proto (columns, event kinds); the other
+            # crates/*/Cargo.toml are listed for the workspace lockfile.
             funrun: ['crates/funrun/**', 'crates/funrun-proto/**', 'crates/funrun-sandbox/**', 'crates/history-columns/**', 'deploy/funrun.compose.yml', 'Cargo.*', 'src/**', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
             sdk: ['funrun/sdk/**', 'funrun/bench/**', '.github/workflows/ci.yml']
       - run: python3 scripts/test-deployment.py
@@ -255,6 +256,19 @@ jobs:
           umask 077
           printf '%s\n' "$VERIFY_KEY" > "$RUNNER_TEMP/coolify-verify-key"
           printf '%s\n' "$VERIFY_HOSTS" > "$RUNNER_TEMP/coolify-verify-hosts"
+      # funrun first: a new funrun answers `history_unavailable` on a store the new
+      # rust image has not upgraded yet, while an old funrun cannot read what the new
+      # writer produces (index version 1, wallets.t2 version 3). The rust step does not
+      # run if this one fails (docs/DEPLOY.md, « Ordre des déploiements »).
+      # Coolify « Docker Compose » resource (deploy/funrun.compose.yml) on the backend
+      # network; the gateway reaches it at http://funrun:8790. Manual until cutover:
+      # skipped while vars.COOLIFY_FUNRUN_UUID is unset.
+      - if: needs.changes.outputs.funrun == 'true' && vars.COOLIFY_FUNRUN_UUID != ''
+        env:
+          COOLIFY_SERVICE_SSH_TARGET: ${{ vars.COOLIFY_SERVICE_SSH_TARGET }}
+          COOLIFY_SERVICE_SSH_KEY_FILE: ${{ runner.temp }}/coolify-verify-key
+          COOLIFY_SERVICE_SSH_KNOWN_HOSTS_FILE: ${{ runner.temp }}/coolify-verify-hosts
+        run: scripts/coolify-deploy.sh service "${{ vars.COOLIFY_FUNRUN_UUID }}" "$SHA" FUNRUN_SHA
       - if: needs.changes.outputs.rust == 'true'
         env:
           COOLIFY_SERVICE_SSH_TARGET: ${{ vars.COOLIFY_SERVICE_SSH_TARGET }}
@@ -265,15 +279,6 @@ jobs:
         run: scripts/coolify-deploy.sh application "${{ vars.COOLIFY_GATEWAY_UUID }}" "$SHA"
       - if: needs.changes.outputs.dashboard == 'true'
         run: scripts/coolify-deploy.sh application "${{ vars.COOLIFY_DASHBOARD_UUID }}" "$SHA"
-      # Coolify « Docker Compose » resource (deploy/funrun.compose.yml) on the backend
-      # network; the gateway reaches it at http://funrun:8790. Manual until cutover:
-      # skipped while vars.COOLIFY_FUNRUN_UUID is unset.
-      - if: needs.changes.outputs.funrun == 'true' && vars.COOLIFY_FUNRUN_UUID != ''
-        env:
-          COOLIFY_SERVICE_SSH_TARGET: ${{ vars.COOLIFY_SERVICE_SSH_TARGET }}
-          COOLIFY_SERVICE_SSH_KEY_FILE: ${{ runner.temp }}/coolify-verify-key
-          COOLIFY_SERVICE_SSH_KNOWN_HOSTS_FILE: ${{ runner.temp }}/coolify-verify-hosts
-        run: scripts/coolify-deploy.sh service "${{ vars.COOLIFY_FUNRUN_UUID }}" "$SHA" FUNRUN_SHA
       - name: Remove deployment verification key
         if: always()
         run: rm -f "$RUNNER_TEMP/coolify-verify-key" "$RUNNER_TEMP/coolify-verify-hosts"

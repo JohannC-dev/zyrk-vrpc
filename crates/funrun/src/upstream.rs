@@ -157,6 +157,10 @@ impl MarketEvent {
     pub fn time_ms(&self) -> Option<i64> {
         self.raw["time"]["ms"].as_i64()
     }
+    /// Reception time of the collector (`time.receivedMs`), when known.
+    pub fn received_ms(&self) -> Option<i64> {
+        self.raw["time"]["receivedMs"].as_i64()
+    }
 }
 
 /// `type` of a pool event publication.

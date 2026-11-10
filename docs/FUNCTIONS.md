@@ -549,7 +549,7 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
 ```ts
 { kind: "events", subscription: "crossings", events: [
   { kind: "volume", operation: { id, mint, trader, side, quote, token, time, order, … } },
-  { kind: "gap", reason: "retention" | "replay_limit" | "missing_events" | "source_reset" | … },
+  { kind: "gap", reason: "retention" | "replay_limit" | "missing_events" | "source_reset" | "window_not_observed" | … },
 ] }
 ```
 
@@ -604,8 +604,17 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
   abonnements. Après un redémarrage de funrun, une perte du flux de marché
   (`streamLosses`, trou de séquence) ou une fenêtre agrandie, elle ne
   déclenche qu'une fois une fenêtre entière observée de nouveau, plus 30 s de
-  marge pour les horodatages en retard. Mémoire mesurée : environ 29 Mio pour
-  une heure de marché réelle (925 000 trades) avec `windowMs` = 1 h.
+  marge pour les horodatages en retard. Les trades de l'abonnement que la
+  fenêtre n'a pas pu juger (pendant ce temps, ou parce que l'abonnement a
+  plus de la plus grande fenêtre + 10 min de retard sur le flux) ne sont
+  jamais sautés en silence : ils donnent un événement
+  `{kind: "gap", reason: "window_not_observed", after, resumeAfter, missed}`
+  (un au plus par livraison). Un horodatage du fournisseur plus d'une minute
+  après sa réception est ramené à la réception + 1 min. Mémoire mesurée :
+  environ 29 Mio pour une heure de marché réelle (925 000 trades) avec
+  `windowMs` = 1 h ; plafond 4 millions de trades (~130 Mio, une heure plus
+  10 min au pic mesuré × 1,4), au-delà la fenêtre repart de zéro et le dit
+  par ces mêmes `gap`.
 - `priceVariation.factor` : 1,01 à 11, quatre décimales au plus ; les entiers
   2 à 11 gardent le même sens. `rise` : prix final ≥ départ × facteur ;
   `fall` : prix final ≤ départ ÷ facteur. Une baisse de 10 % est donc le

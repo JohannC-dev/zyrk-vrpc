@@ -17,8 +17,13 @@ pub const SLACK_MS: i64 = 600_000;
 /// Provider timestamps may be this late: the first `LAG_MS` after coverage
 /// starts may miss earlier trades published before it.
 pub const LAG_MS: i64 = 30_000;
-/// About 1.2 hours of the measured peak rate; beyond, the index resets.
-pub const MAX_ENTRIES: usize = 3_000_000;
+/// The largest window (1 h) plus [`SLACK_MS`] at ~1.4 times the measured peak
+/// rate (~2.5 M trades an hour): ~32 bytes each, ≤ ~130 MiB. Beyond, the index
+/// resets and the windows it covered are reported as not observed.
+pub const MAX_ENTRIES: usize = 4_000_000;
+/// A provider timestamp later than its reception by this much is clamped: one
+/// far-future timestamp would otherwise prune every series.
+pub const FUTURE_MS: i64 = 60_000;
 const PAGE: u32 = 500;
 const MAX_PAGES: usize = 200;
 
@@ -134,9 +139,14 @@ impl VolumeWindows {
             .back()
             .map_or((series.base_time, series.base), |e| (e.time, e.cum));
         // Provider order is not time order: times are made monotonic per series.
+        let latest = event
+            .received_ms()
+            .unwrap_or_else(crate::model::now_ms)
+            .saturating_add(FUTURE_MS);
         let time = event
             .time_ms()
             .unwrap_or(self.head_time)
+            .min(latest)
             .max(last_time)
             .max(0);
         series.points.push_back(Entry {
@@ -172,6 +182,9 @@ impl VolumeWindows {
     }
 
     /// The window of `window_ms` ending at `event`, if it was observed entirely.
+    /// `None` for a trade the index does not cover: before coverage started
+    /// (restart, reset, gap, capacity), or pruned (a subscription more than the
+    /// largest window + [`SLACK_MS`] behind the head).
     pub fn lookup(&self, event: &MarketEvent, window_ms: i64) -> Option<Window> {
         let s = self
             .series
@@ -403,6 +416,27 @@ mod tests {
             Some(Window {
                 before: 40,
                 after: 45
+            })
+        );
+    }
+
+    #[test]
+    fn a_far_future_timestamp_is_clamped_to_its_reception() {
+        let mut w = VolumeWindows::default();
+        w.retain_for(Some(10_000));
+        let at = |seq: i64| event(seq, "a", seq * 1000, 5);
+        let mut items: Vec<MarketEvent> = (1..=60).map(at).collect();
+        // A bogus timestamp a year ahead, received at 60.5 s.
+        let mut far = event(61, "b", 365 * 86_400_000, 5).raw;
+        far["time"]["receivedMs"] = json!(60_500);
+        items.push(MarketEvent::decode(far).unwrap());
+        w.ingest(&page(items, 0));
+        // Token `a` is still indexed: its window is intact.
+        assert_eq!(
+            w.lookup(&at(60), 10_000),
+            Some(Window {
+                before: 45,
+                after: 50
             })
         );
     }

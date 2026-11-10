@@ -74,25 +74,49 @@ impl Source<'_> {
                     windows::advance(windows, *upstream, last).await?;
                 }
                 let index = windowed.then(|| windows.lock().unwrap());
+                let mut items: Vec<(i64, Vec<Value>)> = Vec::with_capacity(page.items.len());
+                // A run of trades whose window the index does not cover: one
+                // `window_not_observed` gap on its last trade (per page).
+                let mut unobserved: Option<(i64, u64)> = None;
+                for event in page.items {
+                    let seq = event.publish_seq;
+                    let events = match (trigger_kind(trigger), &index) {
+                        (Some(_), Some(index)) => match windowed_volume(trigger, &event, index) {
+                            Windowed::Fire(v) => vec![v],
+                            Windowed::Nothing => vec![],
+                            Windowed::Quiet => {
+                                if let Some(gap) =
+                                    unobserved.take().and_then(|r| close_run(r, &items))
+                                {
+                                    items.last_mut().expect("run item").1.push(gap);
+                                }
+                                vec![]
+                            }
+                            Windowed::NotObserved => {
+                                let run = unobserved.get_or_insert((seq, 0));
+                                run.1 += 1;
+                                vec![]
+                            }
+                        },
+                        (Some(kind), None) if matches(trigger, &event) => {
+                            vec![json!({"kind": kind, "operation": event.operation()})]
+                        }
+                        _ => vec![],
+                    };
+                    if !events.is_empty()
+                        && let Some(gap) = unobserved.take().and_then(|r| close_run(r, &items))
+                    {
+                        items.last_mut().expect("run item").1.push(gap);
+                    }
+                    items.push((seq, events));
+                }
+                if let Some(gap) = unobserved.take().and_then(|r| close_run(r, &items)) {
+                    items.last_mut().expect("run item").1.push(gap);
+                }
                 Ok(Page {
                     head_seq: page.head_seq,
                     oldest_seq: page.oldest_seq,
-                    items: page
-                        .items
-                        .into_iter()
-                        .map(|event| {
-                            let events = match (trigger_kind(trigger), &index) {
-                                (Some(_), Some(index)) => windowed_volume(trigger, &event, index)
-                                    .into_iter()
-                                    .collect(),
-                                (Some(kind), None) if matches(trigger, &event) => {
-                                    vec![json!({"kind": kind, "operation": event.operation()})]
-                                }
-                                _ => vec![],
-                            };
-                            (event.publish_seq, events)
-                        })
-                        .collect(),
+                    items,
                     rules: vec![],
                 })
             }
@@ -166,11 +190,31 @@ fn matches(trigger: &Trigger, event: &MarketEvent) -> bool {
     }
 }
 
+enum Windowed {
+    Fire(Value),
+    /// Not a trade this trigger looks at.
+    Nothing,
+    /// A matching trade, its window observed, below the threshold.
+    Quiet,
+    /// A matching trade whose window the shared index does not cover.
+    NotObserved,
+}
+
+/// The `window_not_observed` gap of a run of unobserved trades `(first, n)`,
+/// put on the last item read so far.
+fn close_run((first, missed): (i64, u64), items: &[(i64, Vec<Value>)]) -> Option<Value> {
+    let last = items.last()?.0;
+    Some(json!({
+        "kind": "gap", "reason": "window_not_observed",
+        "after": first - 1, "resumeAfter": last, "missed": missed,
+    }))
+}
+
 /// A `volume` trigger with `windowMs` fires on the trade that brings the
 /// volume of `(t - windowMs, t]` from below the threshold to at least it. It
 /// fires again only after the window volume fell back below the threshold
 /// (older trades left the window) and a later trade crosses it again.
-fn windowed_volume(trigger: &Trigger, event: &MarketEvent, index: &VolumeWindows) -> Option<Value> {
+fn windowed_volume(trigger: &Trigger, event: &MarketEvent, index: &VolumeWindows) -> Windowed {
     let Trigger::Volume {
         threshold_raw,
         mint,
@@ -178,24 +222,31 @@ fn windowed_volume(trigger: &Trigger, event: &MarketEvent, index: &VolumeWindows
         window_ms: Some(window),
     } = trigger
     else {
-        return None;
+        return Windowed::Nothing;
     };
-    if mint.as_deref().is_some_and(|m| m != event.mint())
+    if !event.is_trade()
+        || mint.as_deref().is_some_and(|m| m != event.mint())
         || quote.as_deref().is_some_and(|q| q != event.quote_mint())
         || !event.signal_eligible()
     {
-        return None;
+        return Windowed::Nothing;
     }
-    let threshold = threshold_raw.parse::<u128>().ok()?;
-    let w = index.lookup(event, *window as i64)?;
-    (w.before < threshold && threshold <= w.after).then(|| {
-        json!({
+    let Ok(threshold) = threshold_raw.parse::<u128>() else {
+        return Windowed::Nothing;
+    };
+    let Some(w) = index.lookup(event, *window as i64) else {
+        return Windowed::NotObserved;
+    };
+    if w.before < threshold && threshold <= w.after {
+        Windowed::Fire(json!({
             "kind": "volume",
             "operation": event.operation(),
             "windowMs": window,
             "windowQuoteRaw": w.after.to_string(),
-        })
-    })
+        }))
+    } else {
+        Windowed::Quiet
+    }
 }
 
 struct Active {
@@ -883,8 +934,16 @@ mod tests {
                 fired.extend(f.settle(&job));
             }
         }
-        // Coverage starts at t = 0 + 30 s of lag: the steady 50 raw window never
-        // crosses afterwards; after the pause the window refills and crosses once.
+        // Coverage starts at t = 0 + 30 s of lag: the trades before it are one
+        // `window_not_observed` gap. The steady 50 raw window never crosses
+        // afterwards; after the pause the window refills and crosses once.
+        let (gaps, fired): (Vec<_>, Vec<_>) = fired.into_iter().partition(|e| e["kind"] == "gap");
+        // One gap per delivery batch at most (32 publications here).
+        assert!(gaps.iter().all(|g| g["reason"] == "window_not_observed"));
+        assert_eq!(gaps[0]["after"], 0);
+        assert_eq!(gaps.last().unwrap()["resumeAfter"], 35);
+        let missed: u64 = gaps.iter().map(|g| g["missed"].as_u64().unwrap()).sum();
+        assert_eq!(missed, 35);
         let at: Vec<_> = fired
             .iter()
             .map(|e| {
@@ -897,6 +956,60 @@ mod tests {
         assert_eq!(at, vec![(json!(62_000), json!("30"))]);
         assert_eq!(fired[0]["windowMs"], 5000);
         assert_eq!(f.subs("analysis")[0].cursor, 46);
+    }
+
+    #[tokio::test]
+    async fn a_windowed_volume_subscription_behind_the_index_gets_a_gap() {
+        let f = fixture();
+        f.deploy(
+            "analysis",
+            "v1",
+            json!({"w": {"function": "main", "trigger": {"kind": "volume", "thresholdRaw": "30", "windowMs": 5000}, "recovery": "replay"}}),
+            now_ms(),
+        );
+        // One trade a second for 20 minutes: the index keeps the 5 s window
+        // plus 10 min of slack, so the subscription (cursor 0) starts far
+        // behind what it still covers.
+        let market: Vec<Value> = (0..1200)
+            .map(|i| {
+                let mut e = FakeUpstream::market_event(i + 1);
+                e["time"] = json!({"ms": i * 1000});
+                e["sinceCreationComplete"] = json!(false);
+                e
+            })
+            .collect();
+        f.fake.state().market = market;
+        f.events.windows.lock().unwrap().retain_for(Some(5000));
+        crate::windows::advance(&f.events.windows, f.fake.as_ref(), None)
+            .await
+            .unwrap();
+        let mut seen = vec![];
+        for _ in 0..200 {
+            if f.subs("analysis")[0].cursor >= 1200 {
+                break;
+            }
+            f.events.tick(now_ms()).await;
+            for job in f.active() {
+                seen.extend(f.settle(&job));
+            }
+        }
+        assert_eq!(f.subs("analysis")[0].cursor, 1200);
+        // Replay is capped first (`replay_limit`); the trades it replays that
+        // the index no longer covers are reported, never silently skipped.
+        let gaps: Vec<_> = seen
+            .iter()
+            .filter(|e| e["reason"] == "window_not_observed")
+            .collect();
+        assert!(!gaps.is_empty(), "{seen:?}");
+        let missed: u64 = gaps.iter().map(|g| g["missed"].as_u64().unwrap()).sum();
+        let last = gaps.last().unwrap()["resumeAfter"].as_i64().unwrap();
+        let first = gaps[0]["after"].as_i64().unwrap();
+        assert_eq!(missed as i64, last - first, "contiguous runs");
+        // The index covers 5 s + 10 min before the head (trade 1200).
+        assert!(
+            last >= 1200 - 606 && last <= 1200 - 595,
+            "resume after {last}"
+        );
     }
 
     #[tokio::test]

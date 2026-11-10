@@ -409,9 +409,13 @@ réparation.
      Il faut l'espace de l'index (≈ 16,5 Go). C'est la seule voie de retour
      arrière : voir l'étape 1.
    *Interruption* : sans effet ; une sauvegarde interrompue est à refaire.
-1. **Déployer l'image Rust** (compose `rust` : `thp2-live`, `token-api`), puis
-   **funrun** (il lit le même volume ; avant la mise à niveau de l'index, ses
-   lectures répondent `history_unavailable`). Au démarrage, `thp2-live`
+1. **Déployer funrun, puis l'image Rust** (compose `rust` : `thp2-live`,
+   `token-api`, `thp2-order`), dans cet ordre (voir « Ordre des
+   déploiements » plus bas). Le nouveau funrun lit le même volume : avant la
+   mise à niveau de l'index, ses lectures répondent `history_unavailable`
+   (quelques minutes). L'ancien funrun, lui, ne sait lire ni l'index
+   version 1 ni `wallets.t2` version 3 : il ne doit jamais tourner face au
+   nouveau collecteur. Au démarrage, `thp2-live`
    passe l'index en version 1 en **une transaction de 20 à 40 s** (colonne
    `hours.blocks_file`, `token_days` recopié avec `hod = -1`) : pendant ce
    temps l'API répond `503 storage_busy` et les clients réessaient. **Espace
@@ -451,8 +455,8 @@ réparation.
    signataire, blocs −3,5 %) ; prévoir ≥ 28 Go libres. Les `wallets.t2` de
    version 2 (avant ces champs) sont ignorés à la lecture et refaits par cette
    même passe : ne pas lancer l'étape 2 avec une image plus ancienne.
-   Les colonnes d'ordre de `feat/thp2-block-order` se rangent dans la même
-   passe (une lecture par heure) : la fusionner avant la bascule. Pendant la réécriture d'une heure, ses
+   L'ordre on-chain (`order.t2`) n'est pas touché par cette passe : il reste
+   valable (les lignes gardent leur numéro). Pendant la réécriture d'une heure, ses
    deux fichiers de blocs coexistent : ≈ 2 × 40 Mo par worker en plus.
    *Interruption* (Ctrl-C, redémarrage) : relancer la même commande ; les
    heures faites sont sautées (plus aucun bloc au-dessus de 2 048 lignes et un
@@ -547,8 +551,10 @@ La nouvelle version du script est compatible avec l'ancien compose (un
 conteneur absent n'est pas listé).
 
 - **Réseau** : sortie HTTPS vers `portal.sqd.dev` (portail SQD public, sans
-  clé). ~480 Mo téléchargés par heure de données, ~350 Go pour un rattrapage
-  de 30 jours.
+  clé). Mesuré le 10 novembre : 0,86 à 1,04 Go lus par heure de données
+  (heures du 7 novembre, 13 h à 15 h ; l'ancienne mesure de 480 Mo date d'une
+  heure plus calme). Compter **≈ 1 Go par heure : ≈ 720 Go pour le
+  rattrapage des 30 jours de la bascule**, puis ≈ 24 Go par jour.
 - **Mémoire** : ~400 Mo mesurés ; plafond `mem_limit: 1g`.
 - **CPU** : `cpus: 1.0` et `nice -n 10` : le rattrapage ne prend jamais plus
   d'un cœur et cède la priorité à `thp2-live` et `token-api`. Le travail est
@@ -579,6 +585,23 @@ Cohabitation, vérifiée dans le code :
   partagé nécessaire.
 - Un redéploiement du compose redémarre `thp2-order` : il reprend où il en
   était (les heures sans `order.t2` courant).
+- **Ne pas lancer `history2 order-hours` à la main pendant que `thp2-order`
+  tourne** : la commande prend le même verrou (`live/order-hours.lock`) et
+  s'arrête aussitôt en erreur. Pour recalculer une heure (`--force`,
+  `--hours`), arrêter d'abord `thp2-order` dans Coolify, puis le redémarrer.
+
+### Ordre des déploiements
+
+**funrun avant rust**, à chaque déploiement qui change le format du magasin
+(cette bascule : index version 1, `wallets.t2` version 3, événements de pool
+dans la séquence de publication). Un funrun récent face à un magasin ancien
+répond `history_unavailable` et sait lire les pages sans `scannedSeq` ; un
+funrun ancien face au nouveau collecteur échoue sur ses fichiers (ou, pour les
+abonnements, voit les numéros des événements de pool comme des trous). La CI
+déploie donc funrun d'abord, et l'étape rust ne part pas si celle de funrun
+échoue (`.github/workflows/ci.yml`, job `deploy`). Tant que
+`COOLIFY_FUNRUN_UUID` n'est pas défini (funrun manuel), déployer funrun à la
+main **avant** de pousser l'image Rust, et avant `upgrade-hours`.
 
 ### Heures construites depuis les archives PumpAPI
 
