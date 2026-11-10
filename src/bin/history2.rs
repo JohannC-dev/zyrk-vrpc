@@ -1307,6 +1307,34 @@ fn names_from_archive_file(part: &Path, hdir: &Path) -> Result<(usize, u64)> {
 /// `tx.t2` joins the stored rows to the archive's by content (signature of
 /// the archive row with the same content). Blocks, index and `wallets.t2`
 /// are only read.
+/// Removes the directory of an hour whose index rows are already gone. An
+/// `upgrade-hours` working on it may create a temporary file meanwhile
+/// (`remove_dir_all` then fails with "directory not empty"): tried again a
+/// few times; if it still fails, the directory is left to the startup sweep
+/// (an orphan hour directory) rather than failing a removal already
+/// committed in the index.
+fn remove_hour_dir(path: &Path) -> Result<()> {
+    for attempt in 0..5 {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && attempt < 4 => {
+                std::thread::sleep(std::time::Duration::from_millis(20 << attempt));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                eprintln!(
+                    "{}",
+                    json!({"hour_dir_kept": path.display().to_string(), "error": e.to_string(),
+                    "hint": "removed by the collector's startup sweep"})
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 fn names_from_archives(dir: &Path, a: &Args) -> Result<()> {
     // Held for the run: the collector's tmp/ sweeps spare tmp/names meanwhile.
     let _lock = maintenance::names_lock(dir)?.context("another names-from-archives is running")?;
@@ -2361,7 +2389,7 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
     for name in names {
         let hour = hour_id(name)?;
         delete_token_hour(&db, hour.div_euclid(24), hour.rem_euclid(24))?;
-        fs::remove_dir_all(dir.join("hours").join(name))?;
+        remove_hour_dir(&dir.join("hours").join(name))?;
         token_history::order::remove_order(dir, name);
     }
     println!("{}", json!({"removed_hours": names}));
