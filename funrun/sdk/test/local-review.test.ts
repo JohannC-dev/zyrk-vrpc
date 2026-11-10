@@ -620,6 +620,7 @@ test("local ctx.storage is the sandbox's: durable area, ifMatch, webhook and tok
           ttl: usage.ttlMs, quota: usage.quotaBytes, emptyCost: shortUsage.committedBytes,
           emptyExpires: typeof empty.expiresAt, sent: [sent.seq, sent.dropped], info, replay };
       },`),
+    { webhook: { configured: true } },
   );
   const r = await runner.run("run", null);
   assert.equal(r.status, "succeeded", JSON.stringify(r.error));
@@ -639,4 +640,45 @@ test("local ctx.storage is the sandbox's: durable area, ifMatch, webhook and tok
     replay: "local_unsupported",
   });
   assert.deepEqual(r.webhooks, [{ hello: 1 }]);
+});
+
+test("local ctx.webhook.send answers as the service: not configured, disabled, queue full", async () => {
+  const code = bundle(`
+      run: async (ctx, n) => {
+        const out = [];
+        for (let i = 0; i < n; i++) {
+          try {
+            const sent = await ctx.webhook.send({ i }, { onFull: "drop" });
+            out.push(sent.dropped ? "dropped" : sent.seq);
+          } catch (e) { out.push(e.code); }
+        }
+        try { await ctx.webhook.send({ last: true }); } catch (e) { out.push(e.code); }
+        return out;
+      },`);
+  // Default: no webhook, as an account that never set one.
+  const none = await (await LocalRunner.load(code)).run("run", 1);
+  assert.equal(none.status, "succeeded", JSON.stringify(none.error));
+  assert.deepEqual(none.result, [
+    "webhook_not_configured",
+    "webhook_not_configured",
+  ]);
+  assert.deepEqual(none.webhooks, []);
+  const disabled = await (
+    await LocalRunner.load(code, {
+      webhook: { configured: true, enabled: false },
+    })
+  ).run("run", 1);
+  assert.deepEqual(disabled.result, [
+    "webhook_not_configured",
+    "webhook_not_configured",
+  ]);
+  // Never delivered locally: the queue fills; onFull "drop" drops, the
+  // default rejects with webhook_queue_full.
+  const full = await (
+    await LocalRunner.load(code, {
+      webhook: { configured: true, queueLimit: 2 },
+    })
+  ).run("run", 3);
+  assert.deepEqual(full.result, [1, 2, "dropped", "webhook_queue_full"]);
+  assert.deepEqual(full.webhooks, [{ i: 0 }, { i: 1 }]);
 });

@@ -101,6 +101,24 @@ export interface LocalOptions {
   /** `zyrk build` type-checking of an entry point (default true). */
   readonly typecheck?: boolean;
   readonly now?: () => number;
+  /**
+   * The account's webhook, as `PUT /v1/functions/webhook` would set it.
+   * Default: none, so `ctx.webhook.send` rejects with
+   * `webhook_not_configured`, as on the service. Messages are never sent
+   * locally: they stay queued (`queueLimit`, default 1000, then
+   * `webhook_queue_full` or `dropped: true` with `onFull: "drop"`).
+   */
+  readonly webhook?: LocalWebhook;
+}
+
+/** {@link LocalOptions.webhook}. */
+export interface LocalWebhook {
+  /** A webhook is set (default false). */
+  readonly configured?: boolean;
+  /** Not paused (default true). */
+  readonly enabled?: boolean;
+  /** Messages waiting before the queue is full (default 1000, the service's). */
+  readonly queueLimit?: number;
 }
 
 export interface ConsoleLine {
@@ -211,6 +229,8 @@ const EMIT_OVERHEAD_BYTES = 768;
 const WEBHOOK_MAX_PER_EXECUTION = 32;
 const WEBHOOK_PAYLOAD_BYTES = 16 * 1024;
 const WEBHOOK_OVERHEAD_BYTES = 256;
+/** `WebhookOptions::queue_per_account` of the service. */
+const WEBHOOK_QUEUE_LIMIT = 1000;
 const MAX_MESSAGE_BYTES = 2048;
 const jsonBytes = (v: unknown) =>
   Buffer.byteLength(JSON.stringify(v) ?? "null");
@@ -236,8 +256,10 @@ interface Exec {
   error?: JobFailure;
   logs: Json[];
   emits: Json[];
-  /** `ctx.webhook.send` payloads (never sent anywhere locally). */
+  /** `ctx.webhook.send` payloads queued (never sent anywhere locally). */
   webhooks: Json[];
+  /** `ctx.webhook.send` calls, refused ones included (the per-execution limit). */
+  webhookCalls: number;
   usage: LocalUsage;
   children: string[];
   next?: Exec;
@@ -306,6 +328,8 @@ export class LocalRunner {
   #isolated = false;
   /** `seq` of the local webhook messages (per runner, like per account). */
   #webhookSeq = 0;
+  /** Messages queued locally (never delivered: they only fill the queue). */
+  #webhookPending = 0;
   #running = 0;
   #waiting = 0;
   #runs = 0;
@@ -442,6 +466,7 @@ export class LocalRunner {
       logs: [],
       emits: [],
       webhooks: [],
+      webhookCalls: 0,
       usage: {
         cpuMs: 0,
         readMs: 0,
@@ -1166,8 +1191,8 @@ export class LocalRunner {
         return null;
       }
       case "WebhookSend": {
-        // Same checks and output charge as the service; nothing is sent.
-        if (e.webhooks.length >= WEBHOOK_MAX_PER_EXECUTION)
+        // Same checks, order and output charge as the service; nothing is sent.
+        if (e.webhookCalls >= WEBHOOK_MAX_PER_EXECUTION)
           throw limit(
             "webhook_limit",
             `At most ${WEBHOOK_MAX_PER_EXECUTION} ctx.webhook.send calls per execution`,
@@ -1180,14 +1205,35 @@ export class LocalRunner {
             `A webhook payload is limited to ${WEBHOOK_PAYLOAD_BYTES} bytes`,
           );
         output(size + WEBHOOK_OVERHEAD_BYTES);
+        const index = e.webhookCalls++;
+        // A replay never reaches the bot (as the service answers it).
+        if (this.#isolated) {
+          e.webhooks.push(payload);
+          print("webhook", payload);
+          return { id: null, seq: null, dropped: true, replayed: true };
+        }
+        const hook = this.#options.webhook;
+        if (!hook?.configured || hook.enabled === false)
+          throw program(
+            "webhook_not_configured",
+            "No enabled webhook for this account: PUT /v1/functions/webhook first",
+          );
+        const queueLimit = hook.queueLimit ?? WEBHOOK_QUEUE_LIMIT;
+        if (this.#webhookPending >= queueLimit) {
+          if (a.drop_if_full === true)
+            return { id: null, seq: null, dropped: true };
+          throw limit(
+            "webhook_queue_full",
+            `${this.#webhookPending} webhook messages are waiting for delivery (the limit): ` +
+              "check the receiver and GET /v1/functions/webhook/deliveries",
+          );
+        }
+        this.#webhookPending++;
+        this.#webhookSeq++;
         e.webhooks.push(payload);
         print("webhook", payload);
-        // A replay never reaches the bot (as the service answers it).
-        if (this.#isolated)
-          return { id: null, seq: null, dropped: true, replayed: true };
-        this.#webhookSeq++;
         return {
-          id: `${e.id}~webhook-${e.webhooks.length - 1}`,
+          id: `${e.id}~webhook-${index}`,
           seq: this.#webhookSeq,
           dropped: false,
         };
