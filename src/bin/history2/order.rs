@@ -206,6 +206,7 @@ mod tests {
                 with_market: false,
                 with_events: false,
                 with_order: true,
+                with_tx: false,
             };
             while let Some(b) = reader.read_hour(&r).map_err(|e| anyhow::anyhow!("{e:?}"))? {
                 r.after_hour = Some(b.hour);
@@ -405,6 +406,132 @@ mod tests {
                 .join(hour_name(base * HOUR_MS))
                 .join(token_history::order::ORDER_FILE)
                 .exists()
+        );
+        Ok(())
+    }
+
+    /// (scope, line, op, tx id, tx index, tx flags) of every trade read with `with_tx`.
+    type TxRead = (String, u32, u16, u32, u16, u8);
+    fn tx_reads(d: &Path, since: i64) -> Result<Vec<TxRead>> {
+        let reader = history_columns::ColumnsReader::open(d, history_columns::Live::Off)?;
+        let mut out = Vec::new();
+        for scope in [
+            Scope::Wallet(wallet(1)),
+            Scope::Token(bs58::encode([7u8; 32]).into_string()),
+            Scope::Token(bs58::encode([99u8; 32]).into_string()),
+        ] {
+            let mut r = ReadRequest {
+                scope: scope.clone(),
+                since_ms: since,
+                until_ms: since + 2 * HOUR_MS,
+                side: SideFilter::Any,
+                with_signatures: false,
+                allow_partial: true,
+                after_hour: None,
+                with_market: false,
+                with_events: false,
+                with_order: false,
+                with_tx: true,
+            };
+            while let Some(b) = reader.read_hour(&r).map_err(|e| anyhow::anyhow!("{e:?}"))? {
+                r.after_hour = Some(b.hour);
+                let t = b.tx.as_ref().context("tx columns")?;
+                for i in 0..b.len {
+                    out.push((
+                        format!("{scope:?}"),
+                        b.line[i],
+                        b.op[i],
+                        t.id[i],
+                        t.index[i],
+                        t.flags[i],
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn transaction_ids_are_sealed_survive_upgrade_hours_and_are_derived_for_old_hours() -> Result<()>
+    {
+        use funrun_proto::columns::tx_flags;
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_010 * 24;
+        // Rows 3k, 3k + 1, 3k + 2 are one transaction (mints 7 and 99 mixed).
+        let paired = |h: i64, n: u64| -> Vec<Value> {
+            let mut v = rows(h, n);
+            for (i, r) in v.iter_mut().enumerate() {
+                r["signature"] = bs58::encode([(i / 3 % 200) as u8 + 1; 64])
+                    .into_string()
+                    .into();
+            }
+            v
+        };
+        // Hour 1 as an archive import (no `sigs.bin`), hour 2 with signatures kept.
+        for (h, n, sig_bytes) in [(base, 60u64, 0usize), (base + 1, 41, SIG)] {
+            let rows = paired(h, n);
+            let r = seal_hour(
+                d,
+                &hour_name(h * HOUR_MS),
+                "{}".into(),
+                Some(n),
+                &Opts {
+                    block_rows: 4,
+                    max_block_rows: 64,
+                    level: 1,
+                    sig_bytes,
+                    workers: 1,
+                    hours: usize::MAX,
+                },
+                &dict,
+                &mut |emit| {
+                    for r in &rows {
+                        emit(r.clone())?;
+                    }
+                    Ok(())
+                },
+            )?;
+            assert!(r.tx_bytes > 0);
+            append_hour(d, &db, &dict, &mut persisted, &r)?;
+        }
+        let before = tx_reads(d, base * HOUR_MS)?;
+        assert!(before.len() > 60);
+        for (_, line, _, id, index, flags) in &before {
+            assert_eq!(*id, line - line % 3);
+            // Each line takes 2 provider positions (event, one trade).
+            assert_eq!(*index, (line % 3 * 2 + 1) as u16);
+            assert_eq!(*flags, tx_flags::BY_SIGNATURE | tx_flags::PROVIDER_INDEX);
+        }
+        // The re-cut keeps rows and row numbers: `tx.t2` stays current.
+        let a = Args(
+            ["history2", "upgrade-hours", "x", "--max-block-rows", "3"]
+                .map(String::from)
+                .to_vec(),
+        );
+        maintenance::build_wallet_files(d, &a)?;
+        assert!(!maintenance::needs_cut(&db, base, 3)?);
+        assert_eq!(tx_reads(d, base * HOUR_MS)?, before);
+        // An hour stored before transaction ids, signatures still kept:
+        // `upgrade-hours` derives the same ids.
+        let hdir = d.join("hours").join(hour_name((base + 1) * HOUR_MS));
+        fs::remove_file(hdir.join(token_history::tx::TX_FILE))?;
+        assert_ne!(tx_reads(d, base * HOUR_MS)?, before);
+        maintenance::build_wallet_files(d, &a)?;
+        assert!(hdir.join(token_history::tx::TX_FILE).exists());
+        assert_eq!(tx_reads(d, base * HOUR_MS)?, before);
+        // Without signatures nor order: nothing to derive, ids stay unknown.
+        let hdir0 = d.join("hours").join(hour_name(base * HOUR_MS));
+        fs::remove_file(hdir0.join(token_history::tx::TX_FILE))?;
+        assert_eq!(token_history::tx::derive_hour(d, base)?, None);
+        let after = tx_reads(d, base * HOUR_MS)?;
+        assert!(
+            after
+                .iter()
+                .filter(|r| r.1 < 60 && r.3 == funrun_proto::columns::NO_TX_ID)
+                .count()
+                > 0
         );
         Ok(())
     }

@@ -221,6 +221,7 @@ impl ColumnsReader {
             market: r.with_market || r.with_events,
             events: r.with_events,
             order: r.with_order,
+            tx: r.with_tx,
         };
         let mut c = self.conn().map_err(read_error)?;
         let out = self.read_with(&mut c, &t, r, stop);
@@ -434,6 +435,7 @@ impl ColumnsReader {
                 .ok_or_else(|| anyhow::anyhow!("journal row out of frame"))?;
             let row = row::from_json(line)?;
             // Journal rows always carry a line: (blk, pos) is never used.
+            scan.live_tx(r.tx);
             scan.row(t, hour, &row, (r.frame, 0), None)?;
         }
         Ok(())
@@ -476,6 +478,8 @@ pub(crate) struct Target<'a> {
     pub events: bool,
     /// `ReadRequest::with_order`.
     pub order: bool,
+    /// `ReadRequest::with_tx`.
+    pub tx: bool,
 }
 impl Target<'_> {
     /// Side code: 0 buy, 1 sell.

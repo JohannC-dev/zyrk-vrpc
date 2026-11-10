@@ -54,12 +54,14 @@ use token_history::{
 /// Segments per hour before the hour is rewritten as one (bounds the lookups
 /// of a read; about a minute of journal at one frame per second).
 pub const MAX_SEGMENTS: usize = 64;
-const MAGIC: &[u8; 8] = b"THPLIVE1";
+/// Version 2: postings carry their transaction (`RowRef::tx`). A new
+/// publisher run removes the files of the previous one.
+const MAGIC: &[u8; 8] = b"THPLIVE2";
 const HEADER: usize = 104;
 const FRAME: usize = 12;
 const MINT: usize = 48;
 const WALLET: usize = 24;
-const REF: usize = 20;
+const REF: usize = 27;
 /// Same bound as `serve::open` (a frame never decodes past it).
 const MAX_RAW: u64 = 64 << 20;
 /// Decoded frames kept per reader process (`serve::open` keeps 128 MiB).
@@ -260,6 +262,9 @@ fn build_segment(view: &HourView<'_>, first: usize, encoded: &mut Encoded) -> Ve
             out[at + 4..at + 8].copy_from_slice(&r.start.to_le_bytes());
             out[at + 8..at + 12].copy_from_slice(&r.len.to_le_bytes());
             out[at + 12..at + 20].copy_from_slice(&r.line.to_le_bytes());
+            out[at + 20..at + 24].copy_from_slice(&r.tx.back.to_le_bytes());
+            out[at + 24..at + 26].copy_from_slice(&r.tx.before.to_le_bytes());
+            out[at + 26] = r.tx.source;
         }
         next_ref += rs.len();
         start
@@ -476,6 +481,11 @@ impl Segment {
                 start: u32_at(b, r + 4),
                 len: u32_at(b, r + 8),
                 line: u64_at(b, r + 12),
+                tx: token_history::tx::RowTx {
+                    back: u32_at(b, r + 20),
+                    before: u16::from_le_bytes([b[r + 24], b[r + 25]]),
+                    source: b[r + 26],
+                },
             });
         }
     }

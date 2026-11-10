@@ -5,10 +5,12 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use funrun_proto::columns::{
-    BatchSource, EVENT_OP, HourBatch, MarketColumns, OrderColumns, SIDE_EVENT, market_flags as mf,
+    BatchSource, EVENT_OP, HourBatch, MarketColumns, NO_TX_ID, OrderColumns, SIDE_EVENT, TxColumns,
+    market_flags as mf, tx_flags,
 };
 use std::collections::HashMap;
 use token_history::order::{self as chain, OrderFile, OrderReader, RowOrder};
+use token_history::tx::{self as txs, RowTx, TxFile, TxReader};
 
 /// One selected operation, its addresses already in the batch dictionary.
 struct Entry {
@@ -37,6 +39,8 @@ struct Entry {
     /// With `Target::order`: transaction index, event rank, block time (ms),
     /// flags.
     order: (u32, u16, f64, u8),
+    /// With `Target::tx`: transaction id, place in it, `tx_flags`.
+    tx: (u32, u16, u8),
 }
 
 /// [`MarketColumns`] of one entry.
@@ -92,6 +96,11 @@ pub(crate) struct Scan {
     /// `row_start` of the blocks read (row number = start + position).
     starts: HashMap<u32, u32>,
     with_order: bool,
+    /// With `Target::tx`: the hour's `tx.t2` when it is current.
+    tx: Option<TxReader>,
+    with_tx: bool,
+    /// The transaction of the next journal row (`Scan::live_tx`).
+    live_tx: Option<RowTx>,
 }
 
 impl Scan {
@@ -109,6 +118,9 @@ impl Scan {
             order: None,
             starts: HashMap::new(),
             with_order: t.order,
+            tx: None,
+            with_tx: t.tx,
+            live_tx: None,
         }
     }
 
@@ -121,7 +133,12 @@ impl Scan {
         t: &Target,
         row: &token_history::thp2::HourRow,
     ) -> Result<()> {
-        if !t.order {
+        if t.tx {
+            // Without a current `tx.t2` every trade's transaction is unknown.
+            self.tx = TxFile::current(dir, row)?.map(TxReader::new);
+        }
+        // `with_tx` reads the order too: the chain's rank inside a transaction.
+        if !t.order && !t.tx {
             return Ok(());
         }
         let rev = chain::order_revision(&row.name, row.rows, &row.receipt);
@@ -129,6 +146,26 @@ impl Scan {
             .filter(|f| f.revision == rev && u64::from(f.rows) == row.rows)
             .map(OrderReader::new);
         Ok(())
+    }
+
+    /// The transaction of the next journal row given to [`Scan::row`] (the
+    /// live index assigns it).
+    pub fn live_tx(&mut self, tx: RowTx) {
+        self.live_tx = Some(tx);
+    }
+
+    /// The transaction of the row at `(blk, pos)`.
+    fn row_tx(&mut self, at: (u32, u32)) -> Result<RowTx> {
+        if let Some(t) = self.live_tx.take() {
+            return Ok(t);
+        }
+        let Some(r) = self.tx.as_mut() else {
+            return Ok(RowTx::UNKNOWN);
+        };
+        match self.starts.get(&at.0) {
+            Some(start) => r.get(start + at.1),
+            None => Ok(RowTx::UNKNOWN),
+        }
     }
 
     /// Where block `id` starts among the hour's rows.
@@ -205,6 +242,12 @@ impl Scan {
             }
         }
         let token = !t.wallet;
+        let rtx = if t.tx {
+            self.row_tx(at)?
+        } else {
+            self.live_tx = None;
+            RowTx::UNKNOWN
+        };
         let Some(ts) = row::as_i64(row.get(row::TIMESTAMP)) else {
             if token {
                 self.token_skipped += 1;
@@ -241,7 +284,7 @@ impl Scan {
         };
         // `order.t2` covers event rows too: they are joined to their chain event.
         let order = match slot {
-            Some(slot) if t.order && (event.is_some() || wants_ops) => {
+            Some(slot) if (t.order || t.tx) && (event.is_some() || wants_ops) => {
                 Some(self.row_order(at, slot)?)
             }
             _ => None,
@@ -273,6 +316,9 @@ impl Scan {
                     // The row's first chain event (a create precedes its initial buy).
                     last.order = (o.tx, o.event_of(usize::MAX), *time, o.flags);
                 }
+                if t.tx {
+                    last.tx = txs::op_tx(&rtx, line, None, order.as_ref().map(|o| &o.0));
+                }
             }
             // A create's initial buy is still a trade of the same line.
             if !kind_create {
@@ -289,11 +335,21 @@ impl Scan {
                 (o.tx, e, *time, o.flags)
             });
             self.push(t, line, &ctx, op, sidecar)?;
-            if let (Some(o), Some(last)) = (o, self.entries.last_mut())
+            if let Some(last) = self.entries.last_mut()
                 && last.line == line
                 && last.op == op.op_index
             {
-                last.order = o;
+                if let Some(o) = o {
+                    last.order = o;
+                }
+                if t.tx {
+                    last.tx = txs::op_tx(
+                        &rtx,
+                        line,
+                        Some(op.op_index as usize),
+                        order.as_ref().map(|o| &o.0),
+                    );
+                }
             }
         }
         Ok(())
@@ -354,6 +410,7 @@ impl Scan {
                 f64::NAN,
                 chain::flags::UNKNOWN_NOT_COVERED,
             ),
+            tx: (NO_TX_ID, u16::MAX, tx_flags::UNKNOWN),
         };
         self.entries.push(entry);
         Ok(())
@@ -475,6 +532,7 @@ impl Scan {
         );
         let mut signatures = self.with_signatures.then(|| Vec::with_capacity(n));
         let mut order = with_order.then(|| OrderColumns::with_capacity(n));
+        let mut tx = self.with_tx.then(|| TxColumns::with_capacity(n));
         let mut market = entries
             .first()
             .is_some_and(|e| e.market.is_some())
@@ -485,6 +543,11 @@ impl Scan {
             chain(&mut entries, !self.wallet && self.all_sides);
         }
         for e in entries {
+            if let Some(t) = &mut tx {
+                t.id.push(e.tx.0);
+                t.index.push(e.tx.1);
+                t.flags.push(e.tx.2);
+            }
             if let Some(o) = &mut order {
                 o.tx_index.push(e.order.0);
                 o.event_index.push(e.order.1);
@@ -544,6 +607,7 @@ impl Scan {
         b.signatures = signatures;
         b.market = market;
         b.order = order;
+        b.tx = tx;
         // The dictionary grew one address at a time.
         b.addresses.shrink_to_fit();
         debug_assert!(b.consistent());
@@ -666,7 +730,8 @@ pub fn batch_bytes(b: &HourBatch) -> usize {
         + b.market
             .as_ref()
             .map_or(0, |_| n * MarketColumns::ROW_BYTES)
-        + b.order.as_ref().map_or(0, |_| n * OrderColumns::ROW_BYTES);
+        + b.order.as_ref().map_or(0, |_| n * OrderColumns::ROW_BYTES)
+        + b.tx.as_ref().map_or(0, |_| n * TxColumns::ROW_BYTES);
     let text: usize = b.addresses.iter().map(String::len).sum::<usize>()
         + b.signatures
             .as_ref()

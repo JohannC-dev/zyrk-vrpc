@@ -26,6 +26,7 @@ fn main() -> Result<()> {
             with_market: true,
             with_events: true,
             with_order: true,
+            with_tx: false,
         };
         let t = Instant::now();
         let mut kinds: BTreeMap<u8, u64> = BTreeMap::new();

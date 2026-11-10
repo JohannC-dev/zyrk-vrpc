@@ -97,6 +97,9 @@ pub struct Stream {
     pub losses: u64,
     pub prices: super::price_signals::service::PriceService,
     last_source_gap: i64,
+    /// Transaction ids of the newest hours, assigned in line order as the
+    /// sealer and the open-hour index do (`crate::tx`).
+    txs: std::collections::BTreeMap<i64, crate::tx::Assigner>,
 }
 impl Default for Stream {
     fn default() -> Self {
@@ -120,6 +123,7 @@ impl Stream {
             losses: 0,
             prices: super::price_signals::service::PriceService::new(now),
             last_source_gap: now,
+            txs: std::collections::BTreeMap::new(),
         }
     }
     pub fn initialize(&mut self, dir: &Path) -> Result<()> {
@@ -149,6 +153,15 @@ impl Stream {
         let Some(line) = row["_liveLine"].as_u64() else {
             return Ok(());
         };
+        // Every row with a line, published or not, as the open-hour index.
+        let tx = self
+            .txs
+            .entry(hour)
+            .or_default()
+            .add(&crate::tx::TxKey::of(row));
+        while self.txs.len() > 2 {
+            self.txs.pop_first();
+        }
         let Some(rx) = row["_receivedMs"].as_i64() else {
             return Ok(());
         };
@@ -197,6 +210,7 @@ impl Stream {
         }
         for op in ops {
             let mut item = query::operation(&op, hour, line, "live");
+            item["tx"] = crate::tx::op_json(&tx, line, Some(op.op_index as usize), None);
             let cumulative = if let Some(total) = self
                 .totals
                 .get_mut(&(op.mint.clone(), op.quote_mint.clone()))
@@ -229,6 +243,7 @@ impl Stream {
         }
         // After the trades of its line (`op` 65535 sorts last), like history columns.
         if let Some(mut item) = query::pool_event(row, hour, line, "live") {
+            item["tx"] = crate::tx::op_json(&tx, line, None, None);
             self.head = self
                 .head
                 .checked_add(1)

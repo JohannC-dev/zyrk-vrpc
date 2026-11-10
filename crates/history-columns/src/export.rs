@@ -117,6 +117,11 @@ pub fn encode_hour_with(b: &HourBatch, skipped_times: Option<&[Option<i64>]>) ->
     if let Some(o) = &b.order {
         order(&mut w, o);
     }
+    if let Some(t) = &b.tx {
+        w.column("tx.id", &t.id);
+        w.column("tx.index", &t.index);
+        w.column("tx.flags", &t.flags);
+    }
     let mut header = json!({
         "hour": b.hour,
         "source": match b.source { BatchSource::Sealed => "sealed", BatchSource::Live => "live" },
@@ -126,6 +131,7 @@ pub fn encode_hour_with(b: &HourBatch, skipped_times: Option<&[Option<i64>]>) ->
         "addresses": b.addresses,
         "market": b.market.is_some(),
         "order": b.order.is_some(),
+        "tx": b.tx.is_some(),
         "columns": Value::Null,
     });
     if let Some(s) = &b.signatures {
@@ -261,6 +267,7 @@ pub fn request_from_query(
         with_market: flag("with_market", false)? || with_events,
         with_events,
         with_order: flag("with_order", false)?,
+        with_tx: flag("with_tx", false)?,
     })
 }
 

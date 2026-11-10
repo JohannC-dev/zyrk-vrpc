@@ -32,6 +32,8 @@ export interface HourHeader {
   readonly skippedTimes?: readonly (number | null)[];
   readonly market: boolean;
   readonly order: boolean;
+  /** Absent from files written before transaction ids. */
+  readonly tx?: boolean;
   readonly columns: readonly (readonly [string, ColumnType, number])[];
 }
 
@@ -100,6 +102,11 @@ export const ORDER_COLUMNS: readonly (readonly [string, ColumnType])[] = [
   ["txIndex", "u32"],
   ["eventIndex", "u16"],
   ["blockTimeMs", "f64"],
+  ["flags", "u8"],
+];
+export const TX_COLUMNS: readonly (readonly [string, ColumnType])[] = [
+  ["id", "u32"],
+  ["index", "u16"],
   ["flags", "u8"],
 ];
 
@@ -184,6 +191,7 @@ export function parseHour(bytes: Uint8Array): RawHour {
   if (!isInt(h.length)) fail("length");
   if (typeof h.market !== "boolean" || typeof h.order !== "boolean")
     fail("market/order");
+  if (h.tx !== undefined && typeof h.tx !== "boolean") fail("tx");
   if (
     !Array.isArray(h.addresses) ||
     !h.addresses.every((a) => typeof a === "string")
@@ -212,6 +220,7 @@ export function parseHour(bytes: Uint8Array): RawHour {
     ...(header.order
       ? ORDER_COLUMNS.map(([k, t]) => [`order.${k}`, t] as const)
       : []),
+    ...(header.tx ? TX_COLUMNS.map(([k, t]) => [`tx.${k}`, t] as const) : []),
   ];
   const at = new Map<string, readonly [string, ColumnType, number]>();
   for (const c of header.columns) {
@@ -316,6 +325,11 @@ export function batchOf(raw: RawHour, realm: Realm = nodeRealm): HourBatch {
       o[name] = column(`order.${name}`, type);
     batch.order = o;
   }
+  if (header.tx) {
+    const t = new realm.Object() as Record<string, unknown>;
+    for (const [name, type] of TX_COLUMNS) t[name] = column(`tx.${name}`, type);
+    batch.tx = t;
+  }
   return batch as unknown as HourBatch;
 }
 
@@ -342,6 +356,9 @@ export function encodeHour(batch: HourBatch): Uint8Array {
   if (o)
     for (const [name, type] of ORDER_COLUMNS)
       add(`order.${name}`, type, o[name]!);
+  const t = batch.tx as unknown as Record<string, ArrayBufferView>;
+  if (t)
+    for (const [name, type] of TX_COLUMNS) add(`tx.${name}`, type, t[name]!);
   const header = (base: number) => {
     let offset = base;
     const columns = parts.map((p) => {
@@ -359,6 +376,7 @@ export function encodeHour(batch: HourBatch): Uint8Array {
       addresses: batch.addresses,
       market: !!batch.market,
       order: !!batch.order,
+      ...(batch.tx ? { tx: true } : {}),
       columns,
       ...(batch.signatures ? { signatures: batch.signatures } : {}),
       ...((batch as { skippedTimes?: unknown }).skippedTimes

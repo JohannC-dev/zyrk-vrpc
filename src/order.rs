@@ -793,21 +793,21 @@ const TAIL: usize = 32 + 4 + 4 + 4 + 8 + 4 + 8 + 4 + 4 + 8;
 const LEVEL: i32 = 19;
 
 /// A zstd frame with its content size and checksum: damage is an error.
-fn pack(b: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn pack(b: &[u8]) -> Result<Vec<u8>> {
     let mut c = zstd::bulk::Compressor::new(LEVEL)?;
     c.include_checksum(true)?;
     c.include_contentsize(true)?;
     Ok(c.compress(b)?)
 }
 
-fn put_varint(out: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push(v as u8 | 0x80);
         v >>= 7;
     }
     out.push(v as u8);
 }
-fn get_varint(b: &[u8], at: &mut usize) -> Result<u64> {
+pub(crate) fn get_varint(b: &[u8], at: &mut usize) -> Result<u64> {
     let mut v = 0u64;
     for shift in (0..64).step_by(7) {
         let x = *b.get(*at).context("truncated order chunk")?;
@@ -819,10 +819,10 @@ fn get_varint(b: &[u8], at: &mut usize) -> Result<u64> {
     }
     bail!("varint too long")
 }
-fn zigzag(v: i64) -> u64 {
+pub(crate) fn zigzag(v: i64) -> u64 {
     ((v << 1) ^ (v >> 63)) as u64
 }
-fn unzigzag(v: u64) -> i64 {
+pub(crate) fn unzigzag(v: u64) -> i64 {
     (v >> 1) as i64 ^ -((v & 1) as i64)
 }
 

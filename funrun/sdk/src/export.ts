@@ -76,6 +76,7 @@ export interface ExportRead {
   readonly withMarket?: boolean;
   readonly withEvents?: boolean;
   readonly withOrder?: boolean;
+  readonly withTx?: boolean;
   /** Download every hour again, even those of a finished export. */
   readonly refresh?: boolean;
 }
@@ -390,6 +391,7 @@ async function exportPart(
       with_market: String(s.withMarket),
       with_events: String(s.withEvents),
       with_order: String(s.withOrder),
+      with_tx: String(!!s.withTx),
     };
     if (meta.afterHour !== null) query.after_hour = String(meta.afterHour);
     const answer = await http.raw(

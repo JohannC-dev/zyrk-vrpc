@@ -67,7 +67,21 @@ Operation shape (abridged):
   hour has `flags: ["unknownNotCovered"]`.
 - Order guarantees: the order inside one token is exact (provider order, 0
   errors measured); between different tokens of the same slot it is the
-  provider's: stable and deterministic, but not on-chain.
+  provider's: stable and deterministic, but not on-chain. One total order
+  everywhere: `(line, op)`, or `(slot, txIndex, eventIndex, line, op)` in
+  chain order; identical reads and replays give identical bytes. The one
+  legitimate change: an hour that later gets its `order.t2` switches from
+  provider to chain order (visible in `order.flags`, `ordered`,
+  `orderFallback`); a replay cursor taken mid-hour across that change gets
+  `cursor_expired`.
+- Transaction: every operation has `tx = {id, index, flags}`. Operations
+  with the same `(hour, tx.id)` are one transaction (route through several
+  pools, multi-operation transaction); `id` = provider line of its first row
+  in the hour, kept after signatures are dropped; `null` when unknown.
+  `index` = place in the transaction: on-chain rank with flag `chainIndex`,
+  else provider order (`providerIndex`, not exact: 99.9 % of trade pairs
+  match the chain). Flags: `bySignature`, `byChain`, `chainIndex`,
+  `providerIndex`, `unknown`.
 - Default order is the provider's (wrong between pools inside a slot).
   `order=chain` sorts each hour by `(slot, txIndex, eventIndex)`, unknown last
   in their slot; hours without on-chain order stay in provider order. Hours
@@ -212,7 +226,7 @@ export default defineProgram({
 
 - **History in columns, one hour per batch**: `ctx.data.walletTrades(wallet, q)`
   and `ctx.data.tokenTrades(mint, q)` are async iterators of `HourBatch`, with
-  `q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?}` (window ≤ 31
+  `q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?, withTx?}` (window ≤ 31
   days, includes the open live hour, `source: "live"`). A batch has `hour`,
   `source` (`"sealed"|"live"`), `complete`, `skipped`, `length`, `addresses`
   (dictionary of this batch) and one typed array per field: `line`, `op`,
@@ -221,7 +235,10 @@ export default defineProgram({
   `addresses`, `-1` = absent), `tokenRaw`/`quoteRaw` (BigUint64, exact),
   `tokenDecimals`/`quoteDecimals`, `tokenAmount`/`quoteAmount`, `price`,
   `priceSol`, `priceUsd`, `quotePriceUsd`, `usdValue` (provider prices,
-  unvalidated; absent = `NaN`), `signatures?`, and with `withOrder: true`
+  unvalidated; absent = `NaN`), `signatures?`, with `withTx: true` `tx` =
+  `{id (Uint32, 0xffffffff unknown), index (Uint16), flags (TxFlag:
+  bySignature 1, byChain 2, chainIndex 4, providerIndex 8, unknown 16)}`
+  (same `id` = same transaction), and with `withOrder: true`
   `order` = `{txIndex (Uint32, 0xffffffff unknown), eventIndex (Uint16, rank
   of the trade's event in its transaction, 0xffff unknown), blockTimeMs
   (chain block time, NaN unknown), flags (OrderFlag: known 1, bySignature 2,

@@ -213,6 +213,35 @@ pub(super) fn generation(s: &Store, hour: i64) -> Result<String> {
     let raw = s.hour_revision(hour)?;
     Ok(format!("{:x}", Sha256::digest(raw))[..16].into())
 }
+/// What else than its rows a prepared replay hour depends on: its current
+/// `order.t2` (chain or provider order) and `tx.t2`, each as its size and
+/// modification time, `-` when absent or stale. Computing the order of an
+/// hour after a replay prepared it changes this, so the next identical
+/// replay prepares it again instead of serving the provider order.
+pub(super) fn sidecars(s: &Store, hour: i64) -> Result<String> {
+    let Some(row) = crate::thp2::hour_row(&s.db, hour)? else {
+        return Ok("-".into());
+    };
+    let hdir = s.directory().join("hours").join(&row.name);
+    let stamp = |name: &str, current: bool| -> String {
+        if !current {
+            return "-".into();
+        }
+        std::fs::metadata(hdir.join(name)).map_or("-".into(), |m| {
+            use std::os::unix::fs::MetadataExt;
+            format!("{}.{}.{}", m.len(), m.mtime(), m.mtime_nsec())
+        })
+    };
+    let order = stamp(
+        order::ORDER_FILE,
+        order::hour::has_current_order(s.directory(), &row, false),
+    );
+    let tx = stamp(
+        crate::tx::TX_FILE,
+        crate::tx::TxFile::current(s.directory(), &row)?.is_some(),
+    );
+    Ok(format!("o{order}t{tx}"))
+}
 pub fn provider_line(row: &Value) -> Option<u64> {
     row.get("_archiveLine")
         .or_else(|| row.get("_liveLine"))
@@ -491,6 +520,39 @@ impl HourOrder {
     }
 }
 
+/// The current `tx.t2` of a sealed hour, frames decoded on demand.
+struct HourTx {
+    reader: crate::tx::TxReader,
+    /// First row number of each block.
+    starts: HashMap<u32, u32>,
+}
+impl HourTx {
+    /// `None` without a current file (hour sealed before transaction ids,
+    /// not derived yet, or whose rows changed since).
+    fn open(s: &Store, hour: i64) -> Result<Option<HourTx>> {
+        let Some(row) = crate::thp2::hour_row(&s.db, hour)? else {
+            return Ok(None);
+        };
+        let Some(file) = crate::tx::TxFile::current(s.directory(), &row)? else {
+            return Ok(None);
+        };
+        let starts =
+            s.db.prepare_cached("SELECT id,row_start FROM blocks WHERE hour=?1")?
+                .query_map([hour], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+        Ok(Some(HourTx {
+            reader: crate::tx::TxReader::new(file),
+            starts,
+        }))
+    }
+    fn row(&mut self, (blk, pos): (u32, u32)) -> Result<crate::tx::RowTx> {
+        match self.starts.get(&blk).and_then(|s| s.checked_add(pos)) {
+            Some(n) => self.reader.get(n),
+            None => Ok(crate::tx::RowTx::UNKNOWN),
+        }
+    }
+}
+
 struct Scan<'a> {
     key: &'a str,
     wallet: bool,
@@ -500,6 +562,10 @@ struct Scan<'a> {
     after: Option<PageKey>,
     /// `order.t2` of the hour being read, if current.
     order: Option<HourOrder>,
+    /// `tx.t2` of the sealed hour being read, if current.
+    tx: Option<HourTx>,
+    /// The transaction of the next journal row (open hours: the live index).
+    live_tx: Option<crate::tx::RowTx>,
     /// This hour is sorted in chain order (`order=chain` and `order`).
     chain_sort: bool,
     /// Token scope: every rejected operation of the rows read.
@@ -554,6 +620,11 @@ impl Scan<'_> {
         let row_order = match self.order.as_mut() {
             Some(o) => Some(o.row((blk, pos))?),
             None => None,
+        };
+        let row_tx = match (self.live_tx.take(), self.tx.as_mut()) {
+            (Some(t), _) => t,
+            (None, Some(t)) => t.row((blk, pos))?,
+            (None, None) => crate::tx::RowTx::UNKNOWN,
         };
         let slot = row["block"].as_i64().unwrap_or(0);
         let order = self.order.as_ref();
@@ -621,6 +692,12 @@ impl Scan<'_> {
             }
             let source = if live { "live" } else { "catchup" };
             let mut item = operation_in_order(&op, hour, line, source, &o);
+            item["tx"] = crate::tx::op_json(
+                &row_tx,
+                line,
+                Some(op.op_index as usize),
+                row_order.as_ref(),
+            );
             if self.replay && row["action"] == "create" {
                 item["replayCreate"] = true.into();
             }
@@ -631,8 +708,9 @@ impl Scan<'_> {
             let k = (hour, chain_pos(&o), line, u64::from(EVENT_OP));
             let source = if live { "live" } else { "catchup" };
             if self.after.is_none_or(|a| k > a)
-                && let Some(item) = pool_event_in_order(row, hour, line, source, &o)
+                && let Some(mut item) = pool_event_in_order(row, hour, line, source, &o)
             {
+                item["tx"] = crate::tx::op_json(&row_tx, line, None, row_order.as_ref());
                 out.insert(k, item);
             }
         }
@@ -730,6 +808,8 @@ fn page(
         until,
         after: after_key,
         order: None,
+        tx: None,
+        live_tx: None,
         chain_sort: false,
         skipped: 0,
         wallet_skipped: Vec::new(),
@@ -756,6 +836,10 @@ fn page(
         scan.order = match source {
             Source::Live => None,
             _ => HourOrder::open(s, hour)?,
+        };
+        scan.tx = match source {
+            Source::Live => None,
+            _ => HourTx::open(s, hour)?,
         };
         if cursor_hour && cursor_ordered && scan.order.is_none() {
             bail!(api_err(
@@ -848,6 +932,7 @@ fn page(
                     let row: Value =
                         serde_json::from_slice(&raw[r.start as usize..(r.start + r.len) as usize])?;
                     // Journal rows always carry a line: (blk, pos) is never used.
+                    scan.live_tx = Some(r.tx);
                     scan.row(&row, hour, (r.frame, 0), &mut selected)?;
                 }
             }
@@ -948,6 +1033,8 @@ pub(super) fn replay_hour(
         until,
         after: None,
         order,
+        tx: HourTx::open(s, hour)?,
+        live_tx: None,
         chain_sort: ordered,
         skipped: 0,
         wallet_skipped: Vec::new(),

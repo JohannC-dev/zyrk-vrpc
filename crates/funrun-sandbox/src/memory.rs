@@ -253,6 +253,15 @@ fn filter(batch: &HourBatch, request: &ReadRequest) -> HourBatch {
         }
         out.order = Some(c);
     }
+    if let (true, Some(t)) = (request.with_tx, &batch.tx) {
+        let mut c = funrun_proto::columns::TxColumns::with_capacity(keep.len());
+        for &i in &keep {
+            c.id.push(t.id[i]);
+            c.index.push(t.index[i]);
+            c.flags.push(t.flags[i]);
+        }
+        out.tx = Some(c);
+    }
     out.addresses = addresses;
     if request.with_signatures {
         out.signatures = batch
@@ -342,6 +351,31 @@ pub fn sample_batch(hour: i64, rows: usize, trader: &str, mint: &str) -> HourBat
                 .collect(),
             flags: (0..rows)
                 .map(|i| if i + 1 == rows { 32 } else { 1 })
+                .collect(),
+        }),
+        // Trades two by two in one transaction (id: line of the first); the
+        // last one's is not known.
+        tx: Some(funrun_proto::columns::TxColumns {
+            id: (0..rows as u32)
+                .map(|i| {
+                    if i as usize + 1 == rows {
+                        u32::MAX
+                    } else {
+                        i - i % 2
+                    }
+                })
+                .collect(),
+            index: (0..rows)
+                .map(|i| {
+                    if i + 1 == rows {
+                        u16::MAX
+                    } else {
+                        (i % 2) as u16
+                    }
+                })
+                .collect(),
+            flags: (0..rows)
+                .map(|i| if i + 1 == rows { 16 } else { 1 | 8 })
                 .collect(),
         }),
     }

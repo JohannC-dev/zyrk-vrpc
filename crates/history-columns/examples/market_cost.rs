@@ -32,6 +32,7 @@ fn read(
         with_market: market,
         with_events: mode == 2,
         with_order: mode == 2,
+        with_tx: false,
     };
     let t = Instant::now();
     let mut out = Vec::new();

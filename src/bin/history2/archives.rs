@@ -558,6 +558,7 @@ mod tests {
             with_market: true,
             with_events: true,
             with_order: false,
+            with_tx: false,
         };
         let mut out = Vec::new();
         while let Some(b) = reader.read_hour(&q).map_err(|e| anyhow::anyhow!("{e:?}"))? {
@@ -1024,6 +1025,7 @@ mod tests {
             with_market: false,
             with_events: false,
             with_order: true,
+            with_tx: false,
         };
         let mut seen = Vec::new();
         while let Some(b) = reader.read_hour(&q).map_err(|e| anyhow::anyhow!("{e:?}"))? {

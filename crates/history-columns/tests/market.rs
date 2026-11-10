@@ -199,6 +199,7 @@ fn req(scope: Scope, market: bool, events: bool) -> ReadRequest {
         with_market: market,
         with_events: events,
         with_order: false,
+        with_tx: false,
         ..request(&scope, SideFilter::Any, H0 * H, (OPEN + 1) * H, true, false)
     }
 }

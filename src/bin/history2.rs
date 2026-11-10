@@ -74,6 +74,8 @@ struct HourResult {
     wallet_file: wallet_file::Written,
     /// Bytes of `tokens.t2` (token names), 0 when the rows had none.
     names_bytes: u64,
+    /// Bytes of `tx.t2` (transaction ids), 0 when no row had a signature.
+    tx_bytes: u64,
     wallet_file_seconds: f64,
     curves: HashMap<String, Curves>,
     unattributed: Unattributed,
@@ -177,6 +179,7 @@ fn seal_hour(
     // The order of the rows being replaced (`history2 order-hours` computes
     // the new one once the hour is committed).
     fs::remove_file(hdir.join(token_history::order::ORDER_FILE)).ok();
+    fs::remove_file(hdir.join(token_history::tx::TX_FILE)).ok();
     fs::create_dir_all(&tmp)?;
     // Pass 1: spill compact JSON lines into hash buckets (zstd level 1).
     let mut spills = (0..BUCKETS)
@@ -222,6 +225,8 @@ fn seal_hour(
     let mut roles = Vec::new();
     let mut wallets = wallet_file::Builder::new(&tmp.join("wallets.spill"), hour_id(name)?)?;
     let mut wallet_id = |w: &str| Ok(dict_id(dict, address_key(w)));
+    // Transactions by signature, row number = position in the blocks.
+    let mut tx_keys = Vec::with_capacity(expected as usize);
     for i in 0..BUCKETS {
         let path = tmp.join(format!("{i}.zst"));
         let mut rows = Vec::new();
@@ -280,6 +285,7 @@ fn seal_hour(
             let mut reduced = Vec::with_capacity(original.len());
             let mut block_sigs = Vec::with_capacity(original.len() * SIG);
             for (pos, row) in original.iter().enumerate() {
+                tx_keys.push(token_history::tx::TxKey::of(row));
                 let (v, s) = reduce(row.clone())?;
                 let t = Instant::now();
                 wallets.add(block, pos as u32, row, &v, &mut wallet_id)?;
@@ -339,6 +345,17 @@ fn seal_hour(
     )?;
     r.wallet_file_seconds += t.elapsed().as_secs_f64();
     r.names_bytes = names.write(&hdir)?;
+    let txs = token_history::tx::assign(&tx_keys);
+    let tx_stats = token_history::tx::stats(&txs, tx_keys.iter().map(|k| k.line));
+    drop(tx_keys);
+    if tx_stats.unknown < tx_stats.rows {
+        r.tx_bytes = token_history::tx::write_tx_file(
+            &hdir,
+            token_history::tx::tx_revision(name, r.rows, &r.receipt),
+            &txs,
+            &tx_stats,
+        )?;
+    }
     // The hour's directory and files survive a power loss before its index
     // row is committed.
     token_history::thp2::sync_dir(&hdir)?;
@@ -1264,11 +1281,13 @@ fn names_from_archive_file(part: &Path, hdir: &Path) -> Result<(usize, u64)> {
 }
 
 /// `history2 names-from-archives OUT [--hours H,..] [--max-hours N] [--force]
-/// [--work DIR]`: writes `tokens.t2` (token names) for stored hours sealed
-/// before names were kept, from their PumpAPI archives (~600 MB downloaded
-/// per hour, deleted after use). Newest hours first; hours that already have
-/// a `tokens.t2` are skipped unless `--force`. Touches nothing else: blocks,
-/// index and `wallets.t2` are not read or written.
+/// [--work DIR]`: writes `tokens.t2` (token names) and `tx.t2` (transaction
+/// ids) for stored hours sealed before they were kept, from their PumpAPI
+/// archives, in one download (~600 MB per hour, deleted after use). Newest
+/// hours first; an hour that already has both is skipped unless `--force`.
+/// `tx.t2` joins the stored rows to the archive's by content (signature of
+/// the archive row with the same content). Blocks, index and `wallets.t2`
+/// are only read.
 fn names_from_archives(dir: &Path, a: &Args) -> Result<()> {
     let s = Store::open(dir)?;
     let force = a.0.iter().any(|x| x == "--force");
@@ -1292,28 +1311,45 @@ fn names_from_archives(dir: &Path, a: &Args) -> Result<()> {
             continue;
         }
         let hdir = dir.join("hours").join(&name);
-        if !force && hdir.join(token_history::token_meta::FILE).exists() {
+        let want_names = force || !hdir.join(token_history::token_meta::FILE).exists();
+        let want_tx = match token_history::thp2::hour_row(&s.db, hour)? {
+            Some(row) => force || token_history::tx::TxFile::current(dir, &row)?.is_none(),
+            None => false,
+        };
+        if !want_names && !want_tx {
             continue;
         }
         let t = Instant::now();
-        let r = (|| -> Result<Option<(usize, u64)>> {
+        let r = (|| -> Result<_> {
             let Some((key, size)) = archive_entry(hour)? else {
                 return Ok(None);
             };
             fs::create_dir_all(&work)?;
             let part = work.join(format!("{name}.archive"));
             download_archive(&part, &format!("{ARCHIVE_ORIGIN}{key}"), size)?;
-            let r = names_from_archive_file(&part, &hdir);
+            let r = (|| -> Result<_> {
+                let names = if want_names {
+                    Some(names_from_archive_file(&part, &hdir)?)
+                } else {
+                    None
+                };
+                let tx = if want_tx {
+                    Some(tx_from_archive_file(&part, dir, hour)?)
+                } else {
+                    None
+                };
+                Ok((names, tx))
+            })();
             fs::remove_file(&part)?;
             r.map(Some)
         })();
         match r {
-            Ok(Some((tokens, bytes))) => {
+            Ok(Some((names, tx))) => {
                 done += 1;
                 eprintln!(
                     "{}",
-                    json!({"names": name, "tokens": tokens, "bytes": bytes,
-                        "seconds": t.elapsed().as_secs_f64()})
+                    json!({"names": name, "tokens": names.map(|n| n.0), "bytes": names.map(|n| n.1),
+                        "tx": tx, "seconds": t.elapsed().as_secs_f64()})
                 );
             }
             Ok(None) => eprintln!("{}", json!({"names": name, "skipped": "no archive"})),
@@ -1321,6 +1357,50 @@ fn names_from_archives(dir: &Path, a: &Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `tx.t2` of a stored hour from its provider archive: each stored row takes
+/// the signature of the archive row with the same content ([`content_key`]).
+/// A content shared by rows of different signatures stays unknown, as do
+/// rows absent from the archive; `order.t2` still groups them when current.
+fn tx_from_archive_file(
+    part: &Path,
+    dir: &Path,
+    hour: i64,
+) -> Result<Option<token_history::tx::TxStats>> {
+    // Content → its signature, `None` once two archive rows disagree.
+    let mut sigs: HashMap<[u8; 32], Option<token_history::order::Sig>> = HashMap::new();
+    let mut d = zstd::stream::read::Decoder::new(File::open(part)?)?;
+    d.window_log_max(31)?;
+    let mut lines = 0u64;
+    for line in BufReader::new(d).split(b'\n') {
+        let line = line?;
+        lines += 1;
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(mut row) = project_archive(lines, serde_json::from_slice(&line)?)? {
+            let Some(sig) = row["signature"]
+                .as_str()
+                .and_then(token_history::tx::signature)
+            else {
+                continue;
+            };
+            if let Some(o) = row.as_object_mut() {
+                token_history::token_meta::take(o);
+            }
+            sigs.entry(content_key(&row)?)
+                .and_modify(|s| {
+                    if *s != Some(sig) {
+                        *s = None
+                    }
+                })
+                .or_insert(Some(sig));
+        }
+    }
+    token_history::tx::derive_hour_with(dir, hour, &mut |row| {
+        sigs.get(&content_key(row).ok()?).copied().flatten()
+    })
 }
 
 fn compare_archive(dir: &Path, name: &str, work: &Path) -> Result<()> {
@@ -2262,6 +2342,42 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// `history2 tx-hours OUT [--hours H,..] [--force]`: writes `tx.t2`
+/// (transaction ids) of stored hours from their stored signatures or
+/// current `order.t2`, nothing else (`upgrade-hours` does it too, with the
+/// rest of storage v2). Newest first; hours with a current `tx.t2` are
+/// skipped unless `--force`.
+fn tx_hours(dir: &Path, a: &Args) -> Result<()> {
+    let s = Store::open(dir)?;
+    let force = a.0.iter().any(|x| x == "--force");
+    let only: Option<Vec<i64>> = a
+        .opt("--hours")
+        .map(|v| v.split(',').map(hour_id).collect::<Result<_>>())
+        .transpose()?;
+    let mut hours: Vec<i64> = s.hours.keys().copied().collect();
+    hours.sort_unstable_by(|x, y| y.cmp(x));
+    for hour in hours {
+        if only.as_ref().is_some_and(|o| !o.contains(&hour)) {
+            continue;
+        }
+        let Some(row) = token_history::thp2::hour_row(&s.db, hour)? else {
+            continue;
+        };
+        if !force && !token_history::tx::needs_derive(dir, &row) {
+            continue;
+        }
+        let t = Instant::now();
+        let st = token_history::tx::derive_hour(dir, hour)?;
+        let bytes = token_history::tx::TxFile::current(dir, &row)?.map(|f| f.bytes());
+        eprintln!(
+            "{}",
+            json!({"tx": row.name, "rows": row.rows, "stats": st, "bytes": bytes,
+                "seconds": t.elapsed().as_secs_f64()})
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let v: Vec<String> = std::env::args().collect();
     let a = Args(v.clone());
@@ -2294,6 +2410,7 @@ fn main() -> Result<()> {
             maintenance::build_wallet_files(Path::new(&v[2]), &a)
         }
         Some("order-hours") if v.len() >= 3 => order::order_hours(Path::new(&v[2]), &a),
+        Some("tx-hours") if v.len() >= 3 => tx_hours(Path::new(&v[2]), &a),
         Some("recompress") if v.len() >= 3 => maintenance::recompress(Path::new(&v[2]), &a),
         Some("drop-wallet-tables") if v.len() >= 3 => {
             maintenance::drop_wallet_tables(Path::new(&v[2]), &a)
@@ -2309,6 +2426,7 @@ fn main() -> Result<()> {
              | upgrade-hours OUT [--workers N] [--max-hours N] [--force]   (alias build-wallet-files)\n\
              | recompress OUT [--max-hours N]\n\
              | names-from-archives OUT [--hours NAMES] [--max-hours N] [--force] [--work DIR]\n\
+             | tx-hours OUT [--hours NAMES] [--force]\n\
              | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--fetchers N] [--portal URL | --saved FILES]\n\
              | drop-wallet-tables OUT [--force]"
         ),
@@ -3120,6 +3238,7 @@ mod storage_v2_tests {
                     with_market: false,
                     with_events: false,
                     with_order: false,
+                    with_tx: false,
                 };
                 while let Some(b) = reader.read_hour(&r).map_err(|e| anyhow::anyhow!("{e:?}"))? {
                     r.after_hour = Some(b.hour);

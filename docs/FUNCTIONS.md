@@ -161,6 +161,7 @@ Les fenêtres de lecture `q` :
   withMarket?: boolean;     // remplir batch.market : réserves, frais, signataire (75 octets par trade)
   withEvents?: boolean;     // ajouter les événements de pool (side 2), implique withMarket
   withOrder?: boolean;      // ordre réel on-chain : batch.order, lot trié dans cet ordre
+  withTx?: boolean;         // transaction de chaque trade : batch.tx (7 octets par trade), ordre du lot inchangé
 }
 ```
 
@@ -215,6 +216,7 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 | `priceSol`, `priceUsd`, `quotePriceUsd`, `usdValue` | `Float64Array`               | prix **fournis par le fournisseur, non validés**, pas des prix d'exécution |
 | `signatures?`                                       | `(string \| null)[]`         | seulement avec `withSignatures: true` ; `null` si non conservée            |
 | `order?`                                            | `OrderColumns`               | seulement avec `withOrder: true` : ordre réel dans la chaîne (ci-dessous)  |
+| `tx?`                                               | `TxColumns`                  | seulement avec `withTx: true` : transaction du trade et rang dans celle-ci (ci-dessous) |
 
 ### Ordre réel on-chain (`withOrder`)
 
@@ -262,6 +264,68 @@ Ce qui est garanti :
 - Deux lots consécutifs peuvent se chevaucher de quelques slots (le
   fournisseur range un trade à sa réception) : pour un ordre exact à travers
   les heures, triez avec `compareChainOrder(a, i, b, j)`.
+
+### Un seul ordre, toujours le même
+
+Toute lecture (lots, API HTTP, replay du service, replay local, livraisons en
+direct) suit un **ordre total** : dans un lot, `(line, op)` (ordre
+fournisseur) ; avec `withOrder`, `(slot, txIndex, eventIndex, line, op)`,
+`line`/`op` départageant toujours ; entre lots, `hour` croissante (replays :
+heure par heure, événement de pool après les trades de sa ligne). Deux
+lectures ou replays identiques donnent les mêmes octets, quels que soient les
+threads, le processus ou le découpage des blocs (tests
+`reads_are_byte_identical_across_threads_readers_and_layouts`,
+`identical_replays_match_and_a_new_sidecar_is_not_hidden_by_the_cache`).
+
+**Le seul changement légitime** : une heure qui reçoit plus tard son
+`order.t2` (quelques minutes après son scellement) passe de l'ordre
+fournisseur à l'ordre de la chaîne. On le voit à `order.flags`
+(`unknownNotCovered` = pas encore d'`order.t2`), au champ `ordered` des
+heures d'un replay et à `orderFallback: true` sur ses événements. Un replay
+déjà préparé n'est **jamais** resservi après ce changement (la préparation
+est liée aux fichiers `order.t2`/`tx.t2` de l'heure) ; un curseur pris au
+milieu d'une heure dont l'ordre arrive entre deux pages répond
+`cursor_expired` (relancer le replay) plutôt que de mélanger les deux
+ordres.
+
+### Transactions (`withTx`)
+
+Avec `withTx: true`, chaque lot porte `tx` : les trades **de la même
+transaction** (achat routé par deux pools, transaction à plusieurs
+opérations) ont le même `tx.id`. Il est gardé après la suppression des
+signatures (2 h).
+
+| Champ      | Type          | Sens |
+| ---------- | ------------- | ---- |
+| `tx.id`    | `Uint32Array` | identifiant de la transaction dans l'heure (la `line` de sa première ligne) ; `NO_TX_ID` si inconnu |
+| `tx.index` | `Uint16Array` | rang du trade dans sa transaction (voir `flags`) ; 65535 si inconnu |
+| `tx.flags` | `Uint8Array`  | `TxFlag` : `bySignature` 1, `byChain` 2, `chainIndex` 4, `providerIndex` 8, `unknown` 16 |
+
+- `(hour, tx.id)` désigne une transaction : `sameTransaction(a, i, b, j)`.
+  Exemple : un achat routé, lignes 120 et 121 de l'heure → les deux trades
+  ont `tx.id = 120`, `tx.index` 1 puis 3.
+- Regroupement par signature (au scellement, en direct, depuis l'archive),
+  sinon par `(slot, txIndex)` d'un `order.t2` complet ; sans l'un ni
+  l'autre, `unknown`. Une ligne rejoint sa transaction dans les 65 536
+  lignes qui suivent la première (le fournisseur les envoie ensemble).
+- `tx.index` : rang exact on-chain (`chainIndex`, l'`eventIndex`) quand
+  l'ordre complet est connu ; sinon **ordre du fournisseur**
+  (`providerIndex`), qui range les événements d'une transaction par type
+  (transferts, trades, liquidité, frais) : pas exact. Mesuré sur 6 heures
+  réelles ordonnées : il suit la chaîne pour 99,94 % des paires de trades
+  consécutifs d'une même transaction (239 253 / 239 393), 99,70 % entre pools
+  différents (46 681 / 46 821), 99,93 % des transactions entières. L'ordre
+  complet étant optionnel, la plupart des heures ont `providerIndex`.
+  Comparez des `index` de même bit, sinon `(line, op)`.
+- En direct, le même `id` que l'heure scellée (`operation.tx` des
+  livraisons : `{id, index, flags}`, noms des bits).
+- Heures scellées avant : `history2 upgrade-hours` (ou `tx-hours`) calcule
+  `tx.t2` depuis `sigs.bin` s'il existe encore, ou un `order.t2` complet ;
+  `history2 names-from-archives` le calcule depuis l'archive PumpAPI, dans
+  le même téléchargement que les noms. Sinon `unknown`.
+- Coût : `tx.t2` ≈ 0,03 octet par ligne (18 à 36 Ko par heure mesurés), soit
+  ~18 Mo à 30 jours et ~36 Mo à 60 jours. Lecture : +1 % (`withTx`) à +10 %
+  (`withOrder` + `withTx`) sur 50 tokens actifs d'une heure réelle.
 
 ### État du pool, frais et événements (`withMarket`, `withEvents`)
 
