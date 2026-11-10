@@ -63,14 +63,14 @@ clés sont refusées : retirer `GATEWAY_JWT_PRIVATE_KEY` rebascule en HTTP.
 | `INTERNAL_TOKEN` | token-api, gateway | API privée Rust |
 | `SECRET_KEY_BASE`, `PHX_HOST` | gateway | Phoenix |
 | `GATEWAY_SYNC_SECRET` | gateway **et** Convex (`npx convex env set`) | synchro clés/usage |
-| `FUNRUN_ADMIN_SECRET` | gateway **et** Convex (`npx convex env set`), même valeur | page admin « Fonctions » seulement (Convex → gateway `/internal/funrun/snapshot`), 32 octets au moins (`openssl rand -hex 32`), différent de `GATEWAY_SYNC_SECRET`. Absent : la page affiche « Convex n'est pas configuré » (ou 401 côté gateway) |
+| `FUNRUN_ADMIN_SECRET` | gateway **et** Convex (`npx convex env set --prod`), même valeur | page admin « Fonctions » seulement (Convex → gateway `/internal/funrun/snapshot`), 32 octets au moins (`openssl rand -hex 32`), différent de `GATEWAY_SYNC_SECRET`. Absent : la page affiche « Convex n'est pas configuré » (ou 401 côté gateway) |
 | `GATEWAY_URL` | Convex (`npx convex env set`) | URL publique de la gateway (`https://api.…`, sans `/` final) ; seule la page admin « Fonctions » s'en sert. Absente : la page affiche « Convex n'est pas configuré » |
 | `CONVEX_SITE_URL` | gateway | `https://<deployment>.convex.site` |
 | `GATEWAY_JWT_PRIVATE_KEY` | gateway | clé RSA PEM signant les JWT de la gateway (active l'abonnement aux clés) |
 | `GATEWAY_JWKS` | Convex | clé publique correspondante (data URI, `mix gateway.jwks`) |
 | `WEBHOOK_BLOCKED_CIDRS` | gateway (recommandé) | nos propres adresses publiques (IP de Contabo, proxy Coolify), en plus des plages privées : `1.2.3.4, 2a02:…/64`. Une valeur invalide empêche la gateway de démarrer. `WEBHOOK_RATE_PER_SEC` (20) et `WEBHOOK_HOST_RATE_PER_SEC` (50) règlent les débits par compte et par hôte de destination |
 | `CONVEX_URL` | gateway (optionnel) | `https://<deployment>.convex.cloud` ; déduit de `CONVEX_SITE_URL` par défaut |
-| `API_KEY_ENCRYPTION_KEY` | Convex (`npx convex env set`) | secret de 32 octets en base64 (`openssl rand -base64 32`) qui chiffre la copie des clés API (AES-256-GCM) pour le bouton « Copier ». Absente ou invalide : la création marche, sans copie, et le dashboard l'indique. À garder : la changer rend les copies existantes illisibles (il faut alors régénérer les clés) ; jamais dans le dépôt |
+| `API_KEY_ENCRYPTION_KEY` | Convex (`npx convex env set --prod`) | secret de 32 octets en base64 (`openssl rand -base64 32`) qui chiffre la copie des clés API (AES-256-GCM) pour le bouton « Copier ». Absente ou invalide : la création marche, sans copie, et le dashboard l'indique. À garder : la changer rend les copies existantes illisibles (il faut alors régénérer les clés) ; jamais dans le dépôt |
 | `ADMIN_EMAILS` | Convex | amorçage des administrateurs (e-mails Google vérifiés) |
 | `AUTH_PRIVATE_KEY`, `AUTH_JWKS` | Convex | Convex Auth v2 (`npx @convex-dev/auth@beta` les génère et les pose) |
 | `AUTH_GOOGLE_CLIENT_ID`, `AUTH_GOOGLE_CLIENT_SECRET` | Convex | client OAuth Google ; redirection `<CONVEX_SITE_URL>/oauth/google/callback` |
@@ -178,6 +178,8 @@ devenir root sur la machine. Ce que fait `.github/workflows/ci.yml` :
   (`images`, `deploy`) choisissent les runners, en JSON, par exemple
   `["self-hosted","linux","x64","zyrk-release"]`. Vides : tout reste sur le
   runner actuel.
+- **Durée bornée** : le job `rust` a `timeout-minutes: 30` (un test bloqué
+  ne garde pas le runner).
 - **Droits** : `permissions: {}` au niveau du workflow, `contents: read` par
   job, `packages: write` pour `images` seulement. Le seul secret d'un job de
   test est `CONVEX_DEV_DEPLOY_KEY` (déploiement Convex **de dev**, nécessaire

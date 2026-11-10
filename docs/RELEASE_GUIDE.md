@@ -91,7 +91,10 @@ production. La CI refuse déjà le code venant d'un fork et sépare les caches
   images puis déploie funrun, puis rust, puis la gateway, puis le dashboard).
   Toutes les étapes A2 à A10 doivent donc être faites **avant** de cliquer
   *Merge*.
-- **Durée** : 1 min (plus l'attente de la CI, 5 à 20 min).
+- **Durée** : 1 min (plus l'attente de la CI, 5 à 20 min). Le job `rust`
+  s'arrête de lui-même après 30 min (`timeout-minutes: 30`, normalement 2 à
+  4 min, ≈ 15 à froid) : un test bloqué fait échouer le job au lieu d'occuper
+  le runner. *Re-run failed jobs* suffit si c'était un hasard.
 - **Si ça échoue** : ne pas fusionner ; demander à un agent de corriger la CI.
 
 ### A2. Bloquer la rétention à 30 jours — [agent, avec ton accord] (droit Docker requis)
@@ -264,16 +267,18 @@ gateway : elle doit pouvoir sortir en HTTPS vers Internet (c'est déjà le cas).
 **Convex** (pour la page admin « Fonctions ») — [toi] :
 
 ```sh
-cd dashboard && npx convex env set GATEWAY_URL https://<adresse publique de la gateway>
+cd dashboard && npx convex env set --prod GATEWAY_URL https://<adresse publique de la gateway>
 ```
 
-(sans `/` à la fin). La page a aussi **son propre secret**,
+(sans `/` à la fin). **Toujours `--prod`** dans ces commandes : sans lui,
+`npx convex env set` écrit dans le déploiement Convex **de dev** (celui de
+`dashboard/.env.local`) et la production ne voit rien. La page a aussi **son propre secret**,
 `FUNRUN_ADMIN_SECRET`, avec **la même valeur** dans la gateway et dans Convex.
 Le générer une seule fois, le poser des deux côtés, puis l'oublier :
 
 ```sh
 S=$(openssl rand -hex 32)
-cd dashboard && npx convex env set FUNRUN_ADMIN_SECRET "$S"
+cd dashboard && npx convex env set --prod FUNRUN_ADMIN_SECRET "$S"
 printf '%s\n' "$S"     # à coller dans Coolify → gateway → variable FUNRUN_ADMIN_SECRET
 unset S
 ```
@@ -286,7 +291,7 @@ secret de 32 octets, généré sur ta machine et posé directement, sans le
 copier ailleurs :
 
 ```sh
-cd dashboard && npx convex env set API_KEY_ENCRYPTION_KEY "$(openssl rand -base64 32)"
+cd dashboard && npx convex env set --prod API_KEY_ENCRYPTION_KEY "$(openssl rand -base64 32)"
 ```
 
 Ne jamais le changer ensuite sans raison : les clés déjà copiables ne le
@@ -296,9 +301,18 @@ pas de copie : leur propriétaire doit cliquer « Régénérer ».
 
 **Secrets** : deux nouveaux, `API_KEY_ENCRYPTION_KEY` (ci-dessus) et
 `FUNRUN_ADMIN_SECRET` (page admin « Fonctions », ci-dessus : une seule
-valeur, posée dans la gateway **et** dans Convex ; sans lui, seule cette page
-est indisponible). Recommandé :
-`WEBHOOK_BLOCKED_CIDRS` sur la gateway (nos IP publiques, voir DEPLOY.md).
+valeur, posée dans la gateway **et** dans Convex ; absent ou différent d'un
+côté à l'autre, la page admin « Fonctions » casse : « Convex n'est pas
+configuré » ou 401 ; le reste marche).
+
+**Gateway, conseillé** : `WEBHOOK_BLOCKED_CIDRS` = nos propres adresses
+publiques (IP de Contabo, proxy Coolify), pour qu'un webhook de client ne
+puisse pas viser nos serveurs, par exemple `5.189.173.137/32, <IPv6 de
+Contabo>/64`. Les plages privées sont déjà bloquées. **Une valeur mal écrite
+empêche la gateway de démarrer** : la vérifier, et en cas d'échec du
+déploiement de la gateway, l'effacer puis *Redeploy*. Débits facultatifs :
+`WEBHOOK_RATE_PER_SEC` (20, par compte), `WEBHOOK_HOST_RATE_PER_SEC` (50, par
+hôte de destination).
 `FUNCTIONS_TOKEN` (gateway = funrun), `INTERNAL_TOKEN` (rust = funrun) et
 `GATEWAY_SYNC_SECRET` restent les mêmes.
 
@@ -323,7 +337,7 @@ fois** (`FUNRUN_MAX_SANDBOXES`=2, 2 Gio chacun) dans 6 Go
 gateway (paramètres filtrés, plus de ligne de connexion WebSocket avec
 `?api_key=`). Rien à régler.
 
-- **Vérifier** : Coolify affiche les variables ; `npx convex env list` montre
+- **Vérifier** : Coolify affiche les variables ; `npx convex env list --prod` montre
   `GATEWAY_URL`, `API_KEY_ENCRYPTION_KEY` et `FUNRUN_ADMIN_SECRET`.
 
 ### A6. Réinstaller le script de vérification sur le serveur — [toi] (root)
@@ -632,7 +646,9 @@ Autres effets, sans coupure :
 
 - **Quota journalier** : compté **par compte** (toutes ses clés, révoquées
   comprises), plus par clé ; révoquer ou régénérer une clé ne le remet pas à
-  zéro.
+  zéro. **Le jour du déploiement seulement**, l'usage déjà compté par la
+  gateway avant le redémarrage ne s'ajoute pas au total du compte : un compte
+  peut dépasser son quota ce jour-là (une fois), sans rien casser.
 
 - **Curseurs de liste** : un curseur déjà donné expire une fois à la
   bascule, puis une fois quand P2 redécoupe son heure (`409
@@ -706,6 +722,12 @@ A3) que s'ils posent eux-mêmes problème, et alors en premier.
 4. [toi] Remettre l'**ancienne image rust** : coller l'ancien compose rust
    (noté en A3, sans `thp2-order`), mettre l'ancien `RUST_SHA`, *Deploy*.
    Attendre `token-api` sain et `thp2-live` qui tourne.
+   Le dossier `/data/thp2/order/` (où la nouvelle version a écrit les
+   `order/<heure>/order.t2`) est **laissé tel quel** : l'ancienne version ne
+   le lit pas, et une nouvelle version redéployée plus tard revérifie chaque
+   fichier contre la révision de son heure (un fichier périmé est refait).
+   Ne pas le supprimer : le compose de la nouvelle version a besoin qu'il
+   existe (A7).
 5. [agent] Remettre la base funrun (funrun **toujours arrêté** ; elle est en
    mode WAL : `.restore` remplace tout proprement, alors qu'un simple `cp`
    laisserait les fichiers `-wal`/`-shm` de la nouvelle base) :
