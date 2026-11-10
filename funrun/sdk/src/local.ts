@@ -260,6 +260,12 @@ interface Exec {
   webhooks: Json[];
   /** `ctx.webhook.send` calls, refused ones included (the per-execution limit). */
   webhookCalls: number;
+  /**
+   * A replay delivery `batchSize` larger than live's, and its
+   * continuations: event argument, output and op limits are this many
+   * times the limits (children keep 1, as on the service).
+   */
+  readonly scale: number;
   usage: LocalUsage;
   children: string[];
   next?: Exec;
@@ -451,6 +457,7 @@ export class LocalRunner {
     args: Json,
     depth: number,
     onComplete: string | null,
+    scale = 1,
   ): Exec {
     let finish = () => {};
     const done = new Promise<void>((r) => (finish = r));
@@ -467,6 +474,7 @@ export class LocalRunner {
       emits: [],
       webhooks: [],
       webhookCalls: 0,
+      scale,
       usage: {
         cpuMs: 0,
         readMs: 0,
@@ -564,8 +572,13 @@ export class LocalRunner {
    * `await runner.idle()` to wait for them.
    */
   async run(fn: string, args: Json = null): Promise<LocalRun> {
+    return this.#run(fn, args, 1);
+  }
+
+  /** {@link run} of a replay delivery whose limits are `scale` times larger. */
+  async #run(fn: string, args: Json, scale: number): Promise<LocalRun> {
     const id = `local-${++this.#runs}`;
-    const e = this.#create(id, id, id, fn, args, 0, null);
+    const e = this.#create(id, id, id, fn, args, 0, null, scale);
     this.#schedule(e);
     return this.#settled(e);
   }
@@ -612,9 +625,10 @@ export class LocalRunner {
       if (wf.executions > this.limits.account.workflowAttempts)
         throw limit("workflow_budget_exhausted", "Workflow budget exhausted");
       const argsText = JSON.stringify(e.args) ?? "null";
+      // Only a delivery's events grow with its batch (as the service).
       const inputBytes =
         (e.args as { kind?: unknown } | null)?.kind === "events"
-          ? this.limits.exec.eventInputBytes
+          ? this.limits.exec.eventInputBytes * e.scale
           : this.limits.exec.inputBytes;
       if (Buffer.byteLength(argsText) > inputBytes)
         throw limit(
@@ -643,10 +657,10 @@ export class LocalRunner {
         );
       const resultText = String(text);
       const size = Buffer.byteLength(resultText);
-      if (e.usage.outputBytes + size > this.limits.exec.outputBytes)
+      if (e.usage.outputBytes + size > this.limits.exec.outputBytes * e.scale)
         throw limit(
           "output_limit",
-          `Result, logs and emits went over ${this.limits.exec.outputBytes} bytes`,
+          `Result, logs and emits went over ${this.limits.exec.outputBytes * e.scale} bytes`,
         );
       e.usage.outputBytes += size;
       // Checked before anything is committed, as the service ends an
@@ -726,6 +740,7 @@ export class LocalRunner {
         e.continuation.args,
         e.depth,
         e.onComplete,
+        e.scale,
       );
       e.next = next;
       e.finish();
@@ -1059,11 +1074,11 @@ export class LocalRunner {
           "Context operations are not available at load",
         ),
       );
-    if (e.usage.hostOps >= this.limits.exec.hostOps)
+    if (e.usage.hostOps >= this.limits.exec.hostOps * e.scale)
       return reject(
         limit(
           "op_limit",
-          `More than ${this.limits.exec.hostOps} context operations`,
+          `More than ${this.limits.exec.hostOps * e.scale} context operations`,
         ),
       );
     const cap = /^\{"Storage/.test(String(text))
@@ -1122,10 +1137,10 @@ export class LocalRunner {
     const account = this.limits.account;
     const output = (size: number) => {
       e.usage.outputBytes += size;
-      if (e.usage.outputBytes > this.limits.exec.outputBytes)
+      if (e.usage.outputBytes > this.limits.exec.outputBytes * e.scale)
         throw limit(
           "output_limit",
-          `Result, logs and emits went over ${this.limits.exec.outputBytes} bytes`,
+          `Result, logs and emits went over ${this.limits.exec.outputBytes * e.scale} bytes`,
         );
     };
     const key = (k: unknown) => {
@@ -1441,10 +1456,25 @@ export class LocalRunner {
             Math.max(1, options.eventsPerDelivery ?? DELIVERY_BATCH),
             subscriptionLimits.eventsPerDelivery,
           ));
-    // Larger batches than live's: argument, output and op limits in
-    // proportion, as the service (CPU, wall and memory stay).
+    // Larger batches than live's: the delivery's event argument, output
+    // and op limits in proportion, as the service (CPU, wall and memory
+    // stay; its children keep live's).
     const scale = Math.ceil(per / DELIVERY_BATCH);
-    const exec = this.limits.exec;
+    const keep = options.keepStorage && checkKeep(options.keepStorage);
+    // The replay's own storage space: empty, every area in the short quota
+    // left to the account, dropped at the end (or kept, `keepStorage`).
+    const short = this.storage.areas.short;
+    const scratch = new LocalStorage(
+      undefined,
+      this.storage.areas,
+      this.storage.now,
+      short
+        ? {
+            quotaBytes: short.quotaBytes,
+            outside: () => this.storage.usedBytes("short"),
+          }
+        : undefined,
+    );
     const isolated = new LocalRunner(
       this.#code,
       this.#object,
@@ -1453,49 +1483,91 @@ export class LocalRunner {
       {
         ...this.#options,
         state: {},
-        storage: this.storage,
+        storage: scratch,
         data: this.data ?? "",
-        limits: {
-          account: this.limits.account,
-          exec: {
-            ...exec,
-            inputBytes: exec.inputBytes * scale,
-            eventInputBytes: exec.eventInputBytes * scale,
-            outputBytes: exec.outputBytes * scale,
-            hostOps: exec.hostOps * scale,
-          },
-        },
+        limits: this.limits,
       },
     );
     isolated.#isolated = true;
     const id = `replay-${++this.#runs}`;
     const runs: LocalRun[] = [];
+    const emits: Json[] = [];
+    // What would wait to be read on the service: delivered at once to
+    // `onFeed` (then not kept), else kept here up to `feedBytes`.
+    const feedLimit = options.feedBytes ?? REPLAY_FEED_BYTES;
+    let feedBytes = 0;
+    let feedSeq = 0;
+    const send = (item: Record<string, Json>) => {
+      const sent = { ...item, seq: ++feedSeq };
+      if (options.onFeed) return options.onFeed(sent);
+      feedBytes += jsonBytes(sent);
+      if (feedBytes > feedLimit)
+        throw new HostError(
+          "limit",
+          "replay_feed_full",
+          `The emits and results of this replay went over ${feedLimit} bytes without a reader: pass onFeed to receive them as they come`,
+        );
+    };
+    const deadline =
+      performance.now() + (options.maxDurationMs ?? REPLAY_MAX_DURATION_MS);
     let error: JobFailure | undefined;
     for (let i = 0; i < pending.length; i += per) {
       if (
         options.maxDeliveries !== undefined &&
-        runs.length >= options.maxDeliveries
+        progress.deliveries >= options.maxDeliveries
       )
         break;
+      if (performance.now() >= deadline) {
+        error = {
+          kind: "limit",
+          code: "replay_duration_limit",
+          message: `A replay runs at most ${(options.maxDurationMs ?? REPLAY_MAX_DURATION_MS) / 60_000} minutes: split the window`,
+        };
+        break;
+      }
       const chunk = pending.slice(i, i + per);
       const clock = chunk[chunk.length - 1]!.time;
       progress.eventsDelivered += chunk.filter((p) => !p.gap).length;
       progress.deliveries++;
-      const run = await isolated.run(s.function, {
-        kind: "events",
-        subscription: options.subscription,
-        events: chunk.map((p) => p.event) as Json[],
-        replay: {
-          id,
-          delivery: progress.deliveries,
-          clockMs: clock,
-          sinceMs: options.sinceMs,
-          untilMs: options.untilMs,
-          simulated: true,
+      const run = await isolated.#run(
+        s.function,
+        {
+          kind: "events",
+          subscription: options.subscription,
+          events: chunk.map((p) => p.event) as Json[],
+          replay: {
+            id,
+            delivery: progress.deliveries,
+            clockMs: clock,
+            sinceMs: options.sinceMs,
+            untilMs: options.untilMs,
+            simulated: true,
+          },
         },
-      });
+        scale,
+      );
       await isolated.idle();
-      runs.push(run);
+      try {
+        for (const value of run.emits) send({ kind: "emitted", data: value });
+        send({
+          kind: "execution",
+          execution: {
+            id: run.id,
+            status: run.status,
+            ...(run.result !== undefined ? { result: run.result } : {}),
+            ...(run.error ? { error: run.error as unknown as Json } : {}),
+            logs: run.logs as Json[],
+          },
+        });
+      } catch (e) {
+        if (!(e instanceof HostError)) throw e;
+        error = { kind: e.kind, code: e.code, message: e.message };
+        break;
+      }
+      if (!options.onFeed) {
+        runs.push(run);
+        emits.push(...run.emits);
+      }
       if (run.status !== "succeeded") {
         error = {
           kind: run.error?.kind ?? "program",
@@ -1507,15 +1579,38 @@ export class LocalRunner {
     }
     for (const w of isolated.warnings)
       if (!warnings.includes(w)) warnings.push(w);
+    let keptStorage: LocalReplay["keptStorage"];
+    if (keep && !error) {
+      try {
+        const copied = this.storage.copyFrom(
+          scratch,
+          keep.from ?? keep.to,
+          keep.to,
+          keep.keys,
+        );
+        keptStorage = { copied: true, ...copied };
+      } catch (e) {
+        const f = e as { code?: string; message?: string; kind?: string };
+        keptStorage = {
+          copied: false,
+          error: {
+            kind: (f.kind ?? "limit") as JobFailure["kind"],
+            code: f.code ?? "quota_exceeded",
+            message: f.message ?? String(e),
+          },
+        };
+      }
+    }
     return {
       id,
       status: error ? "failed" : "succeeded",
       ...(error ? { error } : {}),
       runs,
       state: new Map(isolated.state),
-      emits: runs.flatMap((r) => r.emits),
+      emits,
       progress,
       warnings,
+      ...(keptStorage ? { keptStorage } : {}),
     };
   }
 
@@ -1620,7 +1715,50 @@ export interface ReplayOptions {
   readonly batchSize?: number;
   /** Stop after this many deliveries. */
   readonly maxDeliveries?: number;
+  /**
+   * Receives the replay's emits and execution records as they come, as the
+   * service sends them (`GET /replays/{id}/emits`): `{kind: "emitted",
+   * data, seq}` then `{kind: "execution", execution, seq}` per delivery.
+   * With it, `runs` and `emits` of the answer stay empty (nothing is kept).
+   */
+  readonly onFeed?: (item: Record<string, Json>) => void;
+  /**
+   * Without `onFeed`: bytes of emits and records kept before the replay
+   * fails with `replay_feed_full` (the service's bound, 16 MiB).
+   */
+  readonly feedBytes?: number;
+  /** Longest wall-clock time (default 30 min, the service's). */
+  readonly maxDurationMs?: number;
+  /**
+   * Copies what the replay wrote in its own storage space to the runner's
+   * storage when it succeeds (otherwise that space is dropped): the
+   * objects of area `from` (default `to`), or only `keys`, into `to`,
+   * within that area's quota (refused as a whole).
+   */
+  readonly keepStorage?: KeepStorage;
 }
+
+/** {@link ReplayOptions.keepStorage}. */
+export interface KeepStorage {
+  readonly to: "long" | "durable";
+  readonly from?: "short" | "long" | "durable";
+  readonly keys?: readonly string[];
+}
+
+/** The service's `ReplayLimits::max_duration_ms` (30 min). */
+export const REPLAY_MAX_DURATION_MS = 30 * 60_000;
+/** The service's `FeedLimits::replay_bytes` (16 MiB). */
+export const REPLAY_FEED_BYTES = 16 * 1024 * 1024;
+
+const checkKeep = (k: KeepStorage): KeepStorage => {
+  if (k.to !== "long" && k.to !== "durable")
+    throw new Error("keepStorage.to: expected long or durable");
+  if (k.from !== undefined && !["short", "long", "durable"].includes(k.from))
+    throw new Error("keepStorage.from: expected short, long or durable");
+  if (k.keys !== undefined && (k.keys.length < 1 || k.keys.length > 1000))
+    throw new Error("keepStorage.keys: 1 to 1000 keys");
+  return k;
+};
 
 /** What {@link LocalRunner.replay} answers (the service's replay record, locally). */
 export interface LocalReplay {
@@ -1635,6 +1773,14 @@ export interface LocalReplay {
   readonly emits: readonly Json[];
   readonly progress: Readonly<ReplayProgress>;
   readonly warnings: readonly string[];
+  /** What `keepStorage` copied (or why nothing was). */
+  readonly keptStorage?:
+    | {
+        readonly copied: true;
+        readonly objects: number;
+        readonly bytes: number;
+      }
+    | { readonly copied: false; readonly error: JobFailure };
 }
 
 const chainDone = async (e: Exec) => {

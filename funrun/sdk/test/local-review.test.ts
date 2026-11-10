@@ -682,3 +682,151 @@ test("local ctx.webhook.send answers as the service: not configured, disabled, q
   assert.deepEqual(full.result, [1, 2, "dropped", "webhook_queue_full"]);
   assert.deepEqual(full.webhooks, [{ i: 0 }, { i: 1 }]);
 });
+
+// ------------------------- replay: storage space, live feed, duration --
+
+const TRADES = `subscriptions: { trades: { function: "on", trigger: { kind: "trade", mint: "${MINT}" } } }`;
+const fortyTrades = () => {
+  const rows = [];
+  for (let i = 0; i < 40; i++)
+    rows.push(row(i + 1, T0 + 40_000 + i * 1000, "buy", 1));
+  return dataset([makeBatch(H0, rows)]);
+};
+
+test("replay: its own storage space, dropped at the end or kept with keepStorage", async () => {
+  const data = fortyTrades();
+  const runner = await LocalRunner.load(
+    bundle(
+      `on: async (ctx, d) => {
+        const before = await ctx.storage.short.getText("k");
+        await ctx.storage.short.put("k", "replay" + d.replay.delivery);
+        return { before, quota: (await ctx.storage.long.usage()).quotaBytes };
+      }`,
+      TRADES,
+    ),
+    { data },
+  );
+  await runner.storage.op(
+    "StoragePut",
+    { area: "short", key: "k", data: Buffer.from("live").toString("base64") },
+    "x",
+    { bytes: 0 },
+  );
+  const r = await runner.replay({
+    subscription: "trades",
+    sinceMs: T0,
+    untilMs: T0 + H,
+  });
+  assert.equal(r.status, "succeeded", JSON.stringify(r.error));
+  // Empty at first (never the account's "live"), then its own writes; the
+  // quota of any area is the account's short one.
+  assert.deepEqual(
+    r.runs.map((run) => (run.result as { before: unknown }).before),
+    [null, "replay1"],
+  );
+  assert.equal((r.runs[0]!.result as { quota: number }).quota, 1024 ** 3);
+  const live = runner.storage.op(
+    "StorageGet",
+    { area: "short", key: "k" },
+    "x",
+    { bytes: 0 },
+  ) as {
+    data: string;
+  };
+  assert.equal(Buffer.from(live.data, "base64").toString(), "live");
+  assert.equal(r.keptStorage, undefined);
+  const kept = await runner.replay({
+    subscription: "trades",
+    sinceMs: T0,
+    untilMs: T0 + H,
+    keepStorage: { to: "long", from: "short" },
+  });
+  assert.deepEqual(kept.keptStorage, { copied: true, objects: 1, bytes: 7 });
+  const copied = runner.storage.op(
+    "StorageGet",
+    { area: "long", key: "k" },
+    "x",
+    { bytes: 0 },
+  ) as {
+    data: string;
+  };
+  assert.equal(Buffer.from(copied.data, "base64").toString(), "replay2");
+  rmSync(data, { recursive: true });
+});
+
+test("replay: emits and records come as they happen (onFeed), else bounded", async () => {
+  const data = fortyTrades();
+  const runner = await LocalRunner.load(
+    bundle(
+      `on: async (ctx, d) => { await ctx.emit("x".repeat(1000)); return d.events.length; }`,
+      TRADES,
+    ),
+    { data },
+  );
+  const feed: Record<string, unknown>[] = [];
+  const r = await runner.replay({
+    subscription: "trades",
+    sinceMs: T0,
+    untilMs: T0 + H,
+    batchSize: 1,
+    onFeed: (item) => feed.push(item),
+  });
+  assert.equal(r.status, "succeeded");
+  assert.equal(feed.length, 80);
+  assert.deepEqual(
+    feed.slice(0, 2).map((i) => [i.kind, i.seq]),
+    [
+      ["emitted", 1],
+      ["execution", 2],
+    ],
+  );
+  assert.deepEqual(r.runs, [], "nothing kept with onFeed");
+  // Nobody reads: over the bound the replay fails, as on the service.
+  const full = await runner.replay({
+    subscription: "trades",
+    sinceMs: T0,
+    untilMs: T0 + H,
+    batchSize: 1,
+    feedBytes: 8_000,
+  });
+  assert.equal(full.status, "failed");
+  assert.equal(full.error?.code, "replay_feed_full");
+  assert.ok(full.progress.deliveries < 40);
+  // A wall-clock bound, as the service's 30 minutes.
+  const late = await runner.replay({
+    subscription: "trades",
+    sinceMs: T0,
+    untilMs: T0 + H,
+    batchSize: 1,
+    maxDurationMs: 0,
+  });
+  assert.equal(late.error?.code, "replay_duration_limit");
+  rmSync(data, { recursive: true });
+});
+
+test("replay: a large batch's limits are the delivery's, not its children's", async () => {
+  const data = fortyTrades();
+  const runner = await LocalRunner.load(
+    bundle(
+      `on: async (ctx, d) => {
+        // 40 KB of arguments: fine for a delivery's scaled output, over a
+        // child's 32 KiB (children keep live's limits, as on the service).
+        let code = null;
+        try { await ctx.jobs.start({ function: "child", args: "x".repeat(40_000) }); } catch (e) { code = e.code; }
+        return code;
+      },
+      child: async () => null`,
+      TRADES,
+    ),
+    { data },
+  );
+  const r = await runner.replay({
+    subscription: "trades",
+    sinceMs: T0,
+    untilMs: T0 + H,
+    batchSize: 64,
+  });
+  assert.equal(r.status, "succeeded", JSON.stringify(r.error));
+  assert.equal(r.runs[0]!.result, "input_too_large");
+  rmSync(data, { recursive: true });
+});

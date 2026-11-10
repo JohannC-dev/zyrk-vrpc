@@ -137,6 +137,11 @@ export class LocalStorage {
     readonly dir?: string,
     readonly areas: Readonly<Record<string, AreaConfig>> = defaultAreas,
     readonly now: () => number = Date.now,
+    /**
+     * A replay's space: every area counts in one quota (the account's
+     * `short`), together with `outside()` bytes the account already uses.
+     */
+    readonly shared?: { quotaBytes: number; outside: () => number },
   ) {
     for (const area of Object.keys(areas)) {
       const index = new Map<string, Stored>();
@@ -340,6 +345,79 @@ export class LocalStorage {
     return { committed, reserved };
   }
 
+  /** Committed and reserved bytes of an area (what its quota counts). */
+  usedBytes(area: string): number {
+    const index = this.#objects.get(area);
+    if (!index) return 0;
+    const { committed, reserved } = this.#used(area, index);
+    return committed + reserved;
+  }
+
+  /**
+   * The quota a write to `area` counts against and what is used of it: the
+   * area's own, or the shared one of a replay's space (every area).
+   */
+  #quota(area: string, index: Map<string, Stored>) {
+    if (!this.shared) {
+      const { committed, reserved } = this.#used(area, index);
+      return {
+        quota: this.areas[area]!.quotaBytes,
+        used: committed + reserved,
+      };
+    }
+    let used = this.shared.outside();
+    for (const name of this.#objects.keys()) used += this.usedBytes(name);
+    return { quota: this.shared.quotaBytes, used };
+  }
+
+  /**
+   * Copies the live objects of `from` in `source` (a replay's space), or
+   * only `keys` (absent ones skipped), to area `to` here, within its quota:
+   * refused as a whole (`quota_exceeded`, nothing copied) when they do not fit.
+   */
+  copyFrom(
+    source: LocalStorage,
+    from: string,
+    to: string,
+    keys?: readonly string[],
+  ): { objects: number; bytes: number } {
+    const src = source.#area(from);
+    const index = this.#area(to);
+    const selected = (keys ?? [...src.keys()].sort())
+      .map((k) => src.get(k))
+      .filter((o): o is Stored => o !== undefined);
+    let needed = 0;
+    let credit = 0;
+    let fresh = 0;
+    for (const o of selected) {
+      needed += cost(o);
+      const old = index.get(o.key);
+      if (old) credit += cost(old);
+      else fresh++;
+    }
+    const { quota, used } = this.#quota(to, index);
+    if (used - credit + needed > quota)
+      throw err("quota_exceeded", `The ${to} area is full`, "limit");
+    if (index.size + fresh > localStorageLimits.maxObjects)
+      throw err(
+        "quota_exceeded",
+        `The ${to} area holds too many objects`,
+        "limit",
+      );
+    let bytes = 0;
+    for (const o of selected) {
+      const body = source.#body(from, o);
+      this.#write(to, o.key, body, {
+        contentType: o.contentType,
+        metadata: o.metadata,
+        ifAbsent: false,
+        ifMatch: null,
+      });
+      bytes += o.size;
+    }
+    return { objects: selected.length, bytes };
+  }
+
   #write(
     area: string,
     key: string,
@@ -364,11 +442,10 @@ export class LocalStorage {
         `The ${area} area holds too many objects`,
         "limit",
       );
-    const { committed, reserved } = this.#used(area, index);
-    const used =
-      committed + reserved - pending - (previous ? cost(previous) : 0);
+    const quota = this.#quota(area, index);
+    const used = quota.used - pending - (previous ? cost(previous) : 0);
     const needed = cost({ key, size: body.length, metadata: o.metadata });
-    if (used + needed > this.areas[area]!.quotaBytes)
+    if (used + needed > quota.quota)
       throw err("quota_exceeded", `The ${area} area is full`, "limit");
     const stored: Stored = {
       key,
@@ -489,12 +566,9 @@ export class LocalStorage {
         if (u.size + body.length > localStorageLimits.maxObjectBytes)
           throw err("too_large", "An object holds at most 64 MiB", "limit");
         const index = this.#area(u.area);
-        const { committed, reserved } = this.#used(u.area, index);
+        const quota = this.#quota(u.area, index);
         const previous = index.get(u.key)?.size ?? 0;
-        if (
-          committed + reserved - previous + body.length >
-          this.areas[u.area]!.quotaBytes
-        )
+        if (quota.used - previous + body.length > quota.quota)
           throw err("quota_exceeded", `The ${u.area} area is full`, "limit");
         u.chunks.push(body);
         u.size += body.length;
@@ -585,7 +659,8 @@ export class LocalStorage {
               state: "writing",
               updatedAt: new Date(this.now()).toISOString(),
             })),
-          quotaBytes: this.areas[area]!.quotaBytes,
+          // A replay's space counts in the account's short quota.
+          quotaBytes: this.shared?.quotaBytes ?? this.areas[area]!.quotaBytes,
           ttlMs: this.areas[area]!.ttlMs,
           maxObjectBytes: localStorageLimits.maxObjectBytes,
         };

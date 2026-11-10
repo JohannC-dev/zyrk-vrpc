@@ -7,7 +7,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{Harness, arg, program, ret};
+use common::{Harness, arg, op, program, ret};
 use funrun::model::JobStatus;
 use serde_json::{Value, json};
 
@@ -73,8 +73,15 @@ fn normalize(delivery: &Value) -> Value {
 async fn the_service_replay_delivers_the_local_runners_deliveries() {
     let f = fixture();
     let h = Harness::new();
-    h.deploy_ok("alice", "p", &program(json!({"on": [ret(arg(""))]})))
-        .await;
+    h.deploy_ok(
+        "alice",
+        "p",
+        &program(json!({"on": [
+            op("Emit", json!({"value": {"$len": arg("events")}})),
+            ret(arg("")),
+        ]})),
+    )
+    .await;
     {
         let mut s = h.upstream.state();
         s.history = f["rows"]
@@ -123,11 +130,20 @@ async fn the_service_replay_delivers_the_local_runners_deliveries() {
             assert!(tokio::time::Instant::now() < deadline, "{name} did not end");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let deliveries: Vec<Value> = h
-            .engine
-            .feeds
-            .read("alice", &id, 0, usize::MAX)
-            .unwrap()
+        // What the user receives (the feed), as the SDK test checks the
+        // local runner's: seq 1, 2, 3…, per delivery its emit (its number
+        // of events) then its record.
+        let feed = h.engine.feeds.read("alice", &id, 0, usize::MAX).unwrap();
+        for (n, item) in feed.iter().enumerate() {
+            assert_eq!(item["seq"], n as i64 + 1, "{name}");
+        }
+        for pair in feed.chunks(2) {
+            assert_eq!(pair[0]["kind"], "emitted", "{name}");
+            assert_eq!(pair[1]["kind"], "execution", "{name}");
+            let events = pair[1]["execution"]["result"]["events"].as_array().unwrap();
+            assert_eq!(pair[0]["data"], events.len(), "{name}");
+        }
+        let deliveries: Vec<Value> = feed
             .into_iter()
             .filter(|e| e["kind"] == "execution")
             .map(|e| serde_json::from_value::<funrun::model::Job>(e["execution"].clone()).unwrap())

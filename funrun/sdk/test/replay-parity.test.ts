@@ -79,6 +79,32 @@ function hourBatch(f: Fixture, hour: number): HourBatch {
   };
 }
 
+/**
+ * The deliveries of a replay feed, checked as `tests/replay_parity.rs`
+ * checks the service's: `seq` 1, 2, 3…; per delivery an `emitted` item
+ * (its number of events) then its `execution` record.
+ */
+export function checkFeed(
+  feed: Record<string, unknown>[],
+  key: string,
+): unknown[][] {
+  assert.deepEqual(
+    feed.map((i) => i.seq),
+    feed.map((_, n) => n + 1),
+    key,
+  );
+  const out: unknown[][] = [];
+  for (let n = 0; n < feed.length; n += 2) {
+    const [emit, record] = [feed[n]!, feed[n + 1]!];
+    assert.equal(emit.kind, "emitted", key);
+    assert.equal(record.kind, "execution", key);
+    const result = (record.execution as { result: unknown[] }).result;
+    assert.equal(emit.data, result.length, key);
+    out.push(result);
+  }
+  return out;
+}
+
 test("replay parity: the local runner delivers the service's deliveries", async () => {
   const f = JSON.parse(readFileSync(FIXTURE, "utf8")) as Fixture;
   const hours = [...new Set(f.rows.map((r) => r.hour))].sort((a, b) => a - b);
@@ -100,7 +126,7 @@ test("replay parity: the local runner delivers the service's deliveries", async 
     .join(", ");
   const runner = await LocalRunner.load(
     bundle(
-      `on: async (ctx, d) => (${NORMALIZE})(d)`,
+      `on: async (ctx, d) => { await ctx.emit(d.events.length); return (${NORMALIZE})(d); }`,
       `subscriptions: { ${subs} }`,
     ),
     { data },
@@ -108,15 +134,19 @@ test("replay parity: the local runner delivers the service's deliveries", async 
   const got: Record<string, unknown[][]> = {};
   for (const name of Object.keys(f.subscriptions)) {
     for (const size of [undefined, ...(f.batchSizes ?? [])]) {
+      // Received as the service sends them (its feed): per delivery, its
+      // emit then its record, numbered in order.
+      const feed: Record<string, unknown>[] = [];
       const r = await runner.replay({
         subscription: name,
         sinceMs: f.sinceMs,
         untilMs: f.untilMs,
         ...(size === undefined ? {} : { batchSize: size }),
+        onFeed: (item) => feed.push(item),
       });
       const key = size === undefined ? name : `${name}@${size}`;
       assert.equal(r.status, "succeeded", key);
-      got[key] = r.runs.map((run) => run.result as unknown[]);
+      got[key] = checkFeed(feed, key);
     }
   }
   rmSync(data, { recursive: true });
