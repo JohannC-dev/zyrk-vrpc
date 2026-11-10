@@ -16,6 +16,7 @@ import type * as funrunFetch from "../funrunFetch.js";
 import type * as gateway from "../gateway.js";
 import type * as gatewayAuth from "../gatewayAuth.js";
 import type * as http from "../http.js";
+import type * as keycrypto from "../keycrypto.js";
 import type * as keyformat from "../keyformat.js";
 import type * as keys from "../keys.js";
 import type * as lib from "../lib.js";
@@ -39,6 +40,7 @@ declare const fullApi: ApiFromModules<{
   gateway: typeof gateway;
   gatewayAuth: typeof gatewayAuth;
   http: typeof http;
+  keycrypto: typeof keycrypto;
   keyformat: typeof keyformat;
   keys: typeof keys;
   lib: typeof lib;

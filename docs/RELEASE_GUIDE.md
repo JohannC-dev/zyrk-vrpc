@@ -207,7 +207,20 @@ cd dashboard && npx convex env set GATEWAY_URL https://<adresse publique de la g
 
 (sans `/` à la fin). `GATEWAY_SYNC_SECRET` est déjà en place des deux côtés.
 
-**Secrets** : aucun nouveau. `FUNCTIONS_TOKEN` (gateway = funrun),
+**Convex** (pour le bouton « Copier » des clés API) — [toi] : un nouveau
+secret de 32 octets, généré sur ta machine et posé directement, sans le
+copier ailleurs :
+
+```sh
+cd dashboard && npx convex env set API_KEY_ENCRYPTION_KEY "$(openssl rand -base64 32)"
+```
+
+Ne jamais le changer ensuite sans raison : les clés déjà copiables ne le
+seraient plus (il faudrait les régénérer). Sans lui, tout marche, mais la copie
+après création n'est pas disponible. Les clés créées avant cette version n'ont
+pas de copie : leur propriétaire doit cliquer « Régénérer ».
+
+**Secrets** : aucun autre nouveau que `API_KEY_ENCRYPTION_KEY`. `FUNCTIONS_TOKEN` (gateway = funrun),
 `INTERNAL_TOKEN` (rust = funrun) et `GATEWAY_SYNC_SECRET` restent les mêmes.
 
 **GitHub** : vérifier que la variable `COOLIFY_FUNRUN_UUID` (environnement
@@ -216,7 +229,7 @@ faire à la main **avant** l'image Rust (voir P1).
 
 - **Durée** : 10 min.
 - **Vérifier** : Coolify affiche les variables ; `npx convex env list` montre
-  `GATEWAY_URL`.
+  `GATEWAY_URL` et `API_KEY_ENCRYPTION_KEY`.
 
 ### A6. Réinstaller le script de vérification sur le serveur — [toi] (root)
 
