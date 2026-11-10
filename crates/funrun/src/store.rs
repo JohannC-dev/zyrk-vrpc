@@ -877,14 +877,16 @@ impl Store {
         let previous: Option<(String, i64)> = self
             .conn
             .query_row(
-                "SELECT status, json_extract(body,'$.attempt') FROM jobs WHERE id=?",
-                params![job.id],
+                "SELECT status, json_extract(body,'$.attempt') FROM jobs WHERE id=? AND account=?",
+                params![job.id, job.account],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         // A new job takes its workflow's `wseq`, or starts a workflow with
         // the rowid it is about to get (above every stored one).
-        self.conn.execute(
+        // An id is only ever updated by its own account: a row of another
+        // account with the same id is never overwritten (the write fails).
+        let written = self.conn.execute(
             "INSERT INTO jobs(id,account,program,version,workflow,status,created,available_at,
                expires_at,subscription,parent,body,wseq)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,
@@ -892,7 +894,8 @@ impl Store {
                         (SELECT COALESCE(MAX(rowid),0)+1 FROM jobs)))
              ON CONFLICT(id) DO UPDATE SET
                status=excluded.status, available_at=excluded.available_at,
-               expires_at=excluded.expires_at, body=excluded.body",
+               expires_at=excluded.expires_at, body=excluded.body
+             WHERE jobs.account=excluded.account",
             params![
                 job.id,
                 job.account,
@@ -908,6 +911,12 @@ impl Store {
                 serde_json::to_string(&job)?
             ],
         )?;
+        if written == 0 {
+            return Err(Error::Internal(format!(
+                "execution id {} belongs to another account",
+                job.id
+            )));
+        }
         let changed = match &previous {
             Some((status, attempt)) => {
                 status != job.status.as_str() || *attempt != i64::from(job.attempt)
@@ -1962,6 +1971,20 @@ mod tests {
             },
             now_ms(),
         )
+    }
+
+    #[test]
+    fn a_job_id_of_another_account_is_never_overwritten() {
+        let (_dir, db) = db();
+        let alice = job("same-id");
+        db.tx(|s| s.put_job(&alice)).unwrap();
+        let mut bob = job("same-id");
+        bob.account = "bob".into();
+        bob.function = "other".into();
+        assert!(db.tx(|s| s.put_job(&bob)).is_err());
+        let kept = db.read(|s| s.job("alice", "same-id")).unwrap().unwrap();
+        assert_eq!(kept.function, "main");
+        assert!(db.read(|s| s.job("bob", "same-id")).unwrap().is_none());
     }
 
     #[test]
