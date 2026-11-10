@@ -197,6 +197,10 @@ fn features(engine: &Engine, now: i64, today: &str) -> Result<Value> {
                 "committedBytes": all["committedBytes"],
                 "ledgerBytes": all["ledgerBytes"],
                 "diskCapBytes": all["diskCapBytes"],
+                "durableReserveBytes": all["durableReserveBytes"],
+                "usedFraction": all["usedFraction"],
+                // Over 90 % of the cap (`storage_near_cap` is logged too).
+                "nearCap": all["nearCap"],
                 "accountCount": accounts,
                 "accounts": top,
                 "otherAccounts": others,

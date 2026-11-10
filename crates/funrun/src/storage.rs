@@ -117,6 +117,21 @@ pub struct StorageOptions {
     /// Bytes of all the accounts (committed and in the ledger): writes are
     /// refused beyond, before the volume fills.
     pub disk_cap_bytes: u64,
+    /// Of `disk_cap_bytes`, kept for `durable` writes (positions, journals):
+    /// `short` and `long` stop this much before the cap, so a full server
+    /// still takes durable writes.
+    pub durable_reserve_bytes: u64,
+    /// Bytes per second one account reads and writes (functions and HTTP
+    /// together); a burst of one second is allowed. 0: no limit.
+    pub account_io_bytes_per_sec: u64,
+    /// HTTP storage requests of one account at once, and of all accounts
+    /// (below the server's connections: other routes always get some).
+    pub http_per_account: usize,
+    pub http_global: usize,
+    /// An HTTP transfer moves at least this many bytes per second after its
+    /// first `http_grace_ms`, or it is cut.
+    pub http_min_bytes_per_sec: u64,
+    pub http_grace_ms: u64,
     /// Writes are also refused when the volume has less free space than this.
     pub min_free_bytes: u64,
     /// Least quota an object costs (see [`charge`]).
@@ -150,7 +165,14 @@ impl Default for StorageOptions {
                 max_objects: 100_000,
             },
             max_object_bytes: 64 * MIB,
-            disk_cap_bytes: 100 * GIB,
+            // The whole server has 200 GB of disk (THP2 included).
+            disk_cap_bytes: 50 * GIB,
+            durable_reserve_bytes: 5 * GIB,
+            account_io_bytes_per_sec: 64 * MIB,
+            http_per_account: 4,
+            http_global: 32,
+            http_min_bytes_per_sec: 64 * KIB,
+            http_grace_ms: 10_000,
             min_free_bytes: 10 * GIB,
             min_object_bytes: 4096,
             max_uploads: 4,
@@ -206,9 +228,13 @@ pub enum StorageCode {
     UploadLimit,
     /// `ifMatch` / `If-Match` and the object changed (or is absent).
     PreconditionFailed,
+    /// The account's storage I/O rate (`account_io_bytes_per_sec`).
+    RateLimited,
+    /// Too many HTTP storage requests of the account (or the server) at once.
+    Busy,
 }
 
-const ALL_CODES: [StorageCode; 12] = [
+const ALL_CODES: [StorageCode; 14] = [
     StorageCode::QuotaExceeded,
     StorageCode::TooLarge,
     StorageCode::NotFound,
@@ -221,6 +247,8 @@ const ALL_CODES: [StorageCode; 12] = [
     StorageCode::IoLimit,
     StorageCode::UploadLimit,
     StorageCode::PreconditionFailed,
+    StorageCode::RateLimited,
+    StorageCode::Busy,
 ];
 
 impl StorageCode {
@@ -238,6 +266,8 @@ impl StorageCode {
             StorageCode::IoLimit => "io_limit",
             StorageCode::UploadLimit => "upload_limit",
             StorageCode::PreconditionFailed => "precondition_failed",
+            StorageCode::RateLimited => "storage_rate_limited",
+            StorageCode::Busy => "storage_busy",
         }
     }
 
@@ -255,7 +285,10 @@ impl StorageCode {
             StorageCode::QuotaExceeded | StorageCode::TooLarge => 413,
             StorageCode::Unavailable => 503,
             StorageCode::AlreadyExists | StorageCode::ValueChanged => 409,
-            StorageCode::IoLimit | StorageCode::UploadLimit => 429,
+            StorageCode::IoLimit
+            | StorageCode::UploadLimit
+            | StorageCode::RateLimited
+            | StorageCode::Busy => 429,
             StorageCode::PreconditionFailed => 412,
         }
     }
@@ -266,7 +299,9 @@ impl StorageCode {
             StorageCode::QuotaExceeded
             | StorageCode::TooLarge
             | StorageCode::IoLimit
-            | StorageCode::UploadLimit => Kind::Limit,
+            | StorageCode::UploadLimit
+            | StorageCode::RateLimited
+            | StorageCode::Busy => Kind::Limit,
             StorageCode::Unavailable => Kind::Infrastructure,
             _ => Kind::Program,
         }
@@ -643,7 +678,41 @@ pub struct UserStorage {
     pub options: StorageOptions,
     dir: PathBuf,
     inner: Mutex<Inner>,
+    /// Per account: I/O allowance left (bytes, may be negative) and when
+    /// it was last refilled ([`UserStorage::io_delay`]).
+    io: Mutex<std::collections::HashMap<String, (f64, std::time::Instant)>>,
+    /// Last `storage_near_cap` log (ms), at most one a minute.
+    cap_logged: std::sync::atomic::AtomicI64,
+    /// HTTP storage requests in progress, per account ([`HttpSlot`]).
+    http: Mutex<std::collections::HashMap<String, usize>>,
 }
+
+/// One HTTP storage request in progress (`storage_http.rs`), released
+/// when dropped (a download keeps it until its body is sent).
+pub struct HttpSlot {
+    storage: Arc<UserStorage>,
+    account: String,
+}
+
+impl Drop for HttpSlot {
+    fn drop(&mut self) {
+        let mut http = self.storage.http.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(n) = http.get_mut(&self.account) {
+            *n -= 1;
+            if *n == 0 {
+                http.remove(&self.account);
+            }
+        }
+    }
+}
+
+/// Over this fraction of the disk cap, the storage logs `storage_near_cap`
+/// and the admin snapshot shows `nearCap`.
+const NEAR_CAP: f64 = 0.9;
+
+/// An I/O that would wait longer than this for the account's allowance is
+/// refused instead (`storage_rate_limited`).
+const MAX_IO_WAIT: Duration = Duration::from_secs(5);
 
 /// A write in progress (a ledger entry, `reserved` then `writing`). Dropping
 /// it without [`Upload::commit`] cancels it: file deleted, entry removed.
@@ -822,6 +891,9 @@ impl UserStorage {
                 committed_total: committed_total.max(0) as u64,
                 ledger_total: 0,
             }),
+            io: Mutex::new(std::collections::HashMap::new()),
+            cap_logged: std::sync::atomic::AtomicI64::new(0),
+            http: Mutex::new(std::collections::HashMap::new()),
         });
         storage.recover()?;
         Self::start_sweeper(Arc::downgrade(&storage), storage.options.sweep_interval_ms);
@@ -1316,8 +1388,23 @@ impl UserStorage {
                 return Err(quota_error(account, area, quota));
             }
         }
-        if inner.committed_total + inner.ledger_total + n > self.options.disk_cap_bytes {
+        let total = inner.committed_total + inner.ledger_total + n;
+        // `durable` (of an account, not a replay's space) may use the
+        // reserve the other areas leave.
+        let durable = area == StorageArea::Durable && scratch_owner(account).is_none();
+        let cap = if durable {
+            self.options.disk_cap_bytes
+        } else {
+            self.options
+                .disk_cap_bytes
+                .saturating_sub(self.options.durable_reserve_bytes)
+        };
+        if total > cap {
+            self.near_cap(total);
             return Err(full());
+        }
+        if total as f64 >= self.options.disk_cap_bytes as f64 * NEAR_CAP {
+            self.near_cap(total);
         }
         if from.is_none() && !key.is_empty() {
             self.check_count(inner, account, area, key, true)?;
@@ -1335,6 +1422,93 @@ impl UserStorage {
         };
         inner.ledger_total += n;
         Ok(())
+    }
+
+    /// Logs `storage_near_cap`, at most once a minute.
+    fn near_cap(&self, total: u64) {
+        use std::sync::atomic::Ordering;
+        let now = now_ms();
+        let last = self.cap_logged.load(Ordering::Relaxed);
+        if now - last >= 60_000
+            && self
+                .cap_logged
+                .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            log_event(
+                "storage_near_cap",
+                &[
+                    ("bytes", &total.to_string()),
+                    ("cap", &self.options.disk_cap_bytes.to_string()),
+                ],
+            );
+        }
+    }
+
+    /// How long an I/O of `bytes` of `account` (or of one of its replays'
+    /// spaces) must wait for the account's allowance
+    /// (`account_io_bytes_per_sec`, one second of burst); the bytes are
+    /// taken now. Over [`MAX_IO_WAIT`]: `storage_rate_limited`, nothing taken.
+    pub fn io_delay(&self, account: &str, bytes: u64) -> Result<Duration> {
+        let rate = self.options.account_io_bytes_per_sec as f64;
+        if rate <= 0.0 || bytes == 0 {
+            return Ok(Duration::ZERO);
+        }
+        let owner = scratch_owner(account).unwrap_or(account).to_string();
+        let mut io = self.io.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if io.len() > 10_000 {
+            // Accounts idle for a second are full again: forget them.
+            io.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(1));
+        }
+        let (left, at) = io.entry(owner).or_insert((rate, now));
+        *left = (*left + now.duration_since(*at).as_secs_f64() * rate).min(rate);
+        *at = now;
+        let after = *left - bytes as f64;
+        let wait = Duration::from_secs_f64((-after).max(0.0) / rate);
+        if wait > MAX_IO_WAIT {
+            return Err(storage_error(
+                StorageCode::RateLimited,
+                &format!(
+                    "This account reads and writes its storage at most {} MiB/s; slow down and retry",
+                    self.options.account_io_bytes_per_sec >> 20
+                ),
+            ));
+        }
+        *left = after;
+        Ok(wait)
+    }
+
+    /// Takes one of the account's HTTP storage slots (`http_per_account`,
+    /// `http_global` over all accounts, which stays below the server's
+    /// connections): `storage_busy` (429) when none is free.
+    pub fn enter_http(self: &Arc<Self>, account: &str) -> Result<HttpSlot> {
+        let mut http = self.http.lock().unwrap_or_else(|e| e.into_inner());
+        let total: usize = http.values().sum();
+        let own = http.get(account).copied().unwrap_or(0);
+        if own >= self.options.http_per_account || total >= self.options.http_global {
+            return Err(storage_error(
+                StorageCode::Busy,
+                &format!(
+                    "At most {} storage requests of an account run at once; wait for one to end and retry",
+                    self.options.http_per_account
+                ),
+            ));
+        }
+        *http.entry(account.to_string()).or_default() += 1;
+        Ok(HttpSlot {
+            storage: self.clone(),
+            account: account.to_string(),
+        })
+    }
+
+    /// The latest end of an HTTP transfer of `bytes` started now: the
+    /// grace period plus the bytes at `http_min_bytes_per_sec`.
+    pub fn http_deadline(&self, bytes: u64) -> std::time::Instant {
+        let rate = self.options.http_min_bytes_per_sec.max(1) as f64;
+        std::time::Instant::now()
+            + Duration::from_millis(self.options.http_grace_ms)
+            + Duration::from_secs_f64(bytes as f64 / rate)
     }
 
     /// Refuses a new key when the area holds `max_objects` already, counting
@@ -2029,10 +2203,15 @@ impl UserStorage {
                 "objects": r.get::<_, i64>(3)?,
             }))
         })?;
+        let used = inner.committed_total + inner.ledger_total;
+        let cap = self.options.disk_cap_bytes.max(1);
         Ok(json!({
             "committedBytes": inner.committed_total,
             "ledgerBytes": inner.ledger_total,
             "diskCapBytes": self.options.disk_cap_bytes,
+            "durableReserveBytes": self.options.durable_reserve_bytes,
+            "usedFraction": used as f64 / cap as f64,
+            "nearCap": used as f64 >= cap as f64 * NEAR_CAP,
             "accounts": Value::Array(rows.collect::<rusqlite::Result<_>>()?),
         }))
     }
@@ -2065,6 +2244,7 @@ mod tests {
             min_free_bytes: 0,
             min_object_bytes: 0,
             sweep_interval_ms: 3_600_000,
+            durable_reserve_bytes: 0,
             ..StorageOptions::default()
         };
         f(&mut options);
@@ -2988,6 +3168,48 @@ mod tests {
             )
             .unwrap(),
             (1, 20)
+        );
+    }
+
+    #[test]
+    fn durable_keeps_a_reserve_of_the_disk_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path(), |o| {
+            o.disk_cap_bytes = 150;
+            o.durable_reserve_bytes = 50;
+        });
+        put(&s, "a", StorageArea::Short, "k", &[0; 99]).unwrap();
+        // short and long stop 50 bytes before the cap, which durable may use.
+        let e = put(&s, "b", StorageArea::Long, "k", &[0; 10]).unwrap_err();
+        assert_eq!(code(e), "unavailable");
+        put(&s, "b", StorageArea::Durable, "k", &[0; 40]).unwrap();
+        let all = s.usage_all().unwrap();
+        assert_eq!(all["durableReserveBytes"], 50);
+        assert_eq!(all["nearCap"], true);
+        // A replay's space never takes the reserve.
+        let scratch = scratch_account("b", "r");
+        let e = put(&s, &scratch, StorageArea::Durable, "d", &[0; 5]).unwrap_err();
+        assert_eq!(code(e), "unavailable");
+    }
+
+    #[test]
+    fn storage_io_is_paced_per_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path(), |o| o.account_io_bytes_per_sec = 1000);
+        // One second of burst, then the next bytes wait their turn.
+        assert_eq!(s.io_delay("a", 1000).unwrap(), Duration::ZERO);
+        let wait = s.io_delay("a", 500).unwrap();
+        assert!(
+            wait >= Duration::from_millis(450) && wait <= Duration::from_millis(500),
+            "{wait:?}"
+        );
+        // A replay's space is its account's allowance; others have theirs.
+        assert!(s.io_delay(&scratch_account("a", "r"), 100).unwrap() > wait);
+        assert_eq!(s.io_delay("b", 1000).unwrap(), Duration::ZERO);
+        // Beyond 5 s of waiting: refused, nothing taken.
+        assert_eq!(
+            code(s.io_delay("a", 10_000).unwrap_err()),
+            "storage_rate_limited"
         );
     }
 
