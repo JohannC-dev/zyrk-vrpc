@@ -230,10 +230,16 @@ export default defineProgram({
   `holderRewardsBps`, `creatorFeeRecipient`/`signer` (indexes into `addresses`),
   `priorityFeeRaw` (lamports), `flags` (`MarketFlag`: reserves 1, virtualReserves
   2, multiOpRow 4, chainBreak 8, chainUnchecked 16, creatorInitialBuy 32,
-  cashback 64, mayhem 128), `event` (`MarketEvent`). `withEvents: true` (implies
-  `withMarket`) adds pool events as rows with `side` 2 (`Side.event`) and
-  `op` 65535: migrate 1 (new pool in `pool`), createPool 2, add 3, remove 4,
-  create 5; wallet reads get the tokens the wallet created. Pumpfun
+  cashback 64, mayhem 128, feeWithoutToken 256), `event` (`MarketEvent`).
+  `withEvents: true` (implies `withMarket`) adds pool events as rows with
+  `side` 2 (`Side.event`) and `op` 65535: migrate 1 (new pool in `pool`),
+  createPool 2, add 3, remove 4, create 5, and fee distributions of the
+  token: feeHolders 6, feeShareholders 7, feeCreator 8, feeSocial 9,
+  feeOther 10 (`quoteMint` = mint paid, `quoteRaw` = total paid by the row,
+  `tokenRaw` 0, `trader` = the recipient if only one, else -1); wallet reads
+  get the tokens the wallet created (not the fees it received). Creator
+  fees collected from a creator vault name no token (`feeWithoutToken`) and
+  are in no token read. Pumpfun
   `quoteAmount` excludes fees; compute execution prices from reserves and
   `poolFeeBps`. `tokenTotals` has `creation` (`timeMs`, `slot`, `signer`,
   `creator`, `pool`, `initialBuyRaw`).

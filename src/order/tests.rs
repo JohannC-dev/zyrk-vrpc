@@ -332,3 +332,88 @@ fn a_row_of_a_slot_without_finalized_block_is_flagged() {
         assert_eq!(stats.not_finalized, u64::from(exact));
     }
 }
+
+/// A creator fee row without mint (`recipients` = the creator).
+fn creator_fee_row(line: u64, creator: u8, amount: &str) -> Value {
+    let mut r = serde_json::Map::new();
+    r.insert(
+        addr(creator),
+        serde_json::from_str(&format!(r#"{{"amount":{amount}}}"#)).unwrap(),
+    );
+    json!({"_liveLine": line, "block": 10, "timestamp": 1, "action": "distributeFees",
+        "type": "creator", "pool": "pump-amm", "mint": null, "feeMint": "sol",
+        "txSigner": addr(creator), "recipients": r})
+}
+fn collect(tx: u32, creator: u8, raw: u64) -> ChainEvent {
+    ChainEvent {
+        tx,
+        ordinal: 0,
+        kind: Kind::CreatorFee,
+        proto: 0,
+        pool: k(creator),
+        mint: None,
+        user: Some(k(creator)),
+        trades: vec![TradeKey {
+            side: 0,
+            tokens: vec![],
+            quotes: vec![raw],
+        }],
+    }
+}
+
+#[test]
+fn creator_fees_without_mint_join_their_collection_by_creator_and_amount() {
+    // Two collections of the same creator in the slot, and another creator.
+    let b = block(vec![
+        collect(3, 7, 2_000_000_000),
+        collect(5, 7, 1_500_000),
+        collect(6, 8, 42),
+    ]);
+    let rows = [
+        RowKeys::of(0, &creator_fee_row(1, 7, "0.0015")),
+        RowKeys::of(1, &creator_fee_row(2, 7, "2")),
+        RowKeys::of(2, &creator_fee_row(3, 8, "0.5")),
+        RowKeys::of(3, &creator_fee_row(4, 9, "1")),
+    ];
+    assert_eq!(rows[0].kind, Some(Kind::CreatorFee));
+    assert_eq!(rows[0].pool, Some(k(7)));
+    let (o, _) = match_slot(&b, &rows.iter().collect::<Vec<_>>());
+    assert_eq!((o[0].flags, o[0].tx), (flags::KNOWN, 5));
+    assert_eq!((o[1].flags, o[1].tx), (flags::KNOWN, 3));
+    // The creator's only collection, with another amount.
+    assert_eq!(
+        (o[2].flags, o[2].tx),
+        (flags::KNOWN | flags::AMOUNT_DIFFERS, 6)
+    );
+    assert_eq!(o[3].flags, flags::UNKNOWN_NO_MATCH);
+    let mut stats = MatchStats::default();
+    for (o, r) in o.iter().zip(&rows) {
+        stats.add(o, r);
+    }
+    assert_eq!(
+        (
+            stats.creator_fees,
+            stats.creator_fees_known,
+            stats.creator_fees_amount_differs
+        ),
+        (4, 3, 1)
+    );
+}
+
+#[test]
+fn collect_creator_fee_events_are_keyed_by_creator() {
+    let creator = addr(4);
+    let f = json!({"creator": creator, "creator_fee": 77, "quote_mint": addr(0), "timestamp": 1});
+    let (kind, proto, pool, mint, _, t) =
+        event_keys(&pump_decode::Program::PumpFun, "CollectCreatorFeeEvent", &f).unwrap();
+    assert_eq!((kind, proto, pool, mint), (Kind::CreatorFee, 0, k(4), None));
+    assert_eq!(t[0].quotes, vec![77]);
+    let f = json!({"coin_creator": creator, "coin_creator_fee": 9});
+    let (kind, proto, pool, ..) = event_keys(
+        &pump_decode::Program::PumpSwap,
+        "CollectCoinCreatorFeeEvent",
+        &f,
+    )
+    .unwrap();
+    assert_eq!((kind, proto, pool), (Kind::CreatorFee, 0, k(4)));
+}

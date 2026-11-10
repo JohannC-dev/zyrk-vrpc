@@ -92,6 +92,13 @@ pub enum Kind {
     Deposit,
     Withdraw,
     Fees,
+    /// Creator fees collected from a creator vault (`collect_creator_fee`
+    /// on Pump.fun, `collect_coin_creator_fee` on PumpSwap): keyed by the
+    /// creator, not by a pool or mint (the vault pools all the creator's
+    /// tokens; neither the event nor the row names one). Both programs are
+    /// read as program 0: the provider's `pool` of these rows does not
+    /// always name the program that paid.
+    CreatorFee,
 }
 
 // ---- Chain side ------------------------------------------------------------
@@ -119,7 +126,8 @@ pub struct ChainEvent {
     pub kind: Kind,
     /// 0 Pump.fun, 1 PumpSwap.
     pub proto: u8,
-    /// Pump.fun: the mint; PumpSwap: the pool.
+    /// Pump.fun: the mint; PumpSwap: the pool; [`Kind::CreatorFee`]: the
+    /// creator.
     pub pool: Key,
     /// Pump.fun events of a pool, and `CreatePoolEvent`: the mint as well.
     pub mint: Option<Key>,
@@ -256,6 +264,38 @@ pub fn event_keys(program: &pump_decode::Program, name: &str, f: &Value) -> Opti
         ),
         (PumpSwap, "DepositEvent") => (Kind::Deposit, 1, key(&f["pool"])?, None, user, vec![]),
         (PumpSwap, "WithdrawEvent") => (Kind::Withdraw, 1, key(&f["pool"])?, None, user, vec![]),
+        (PumpFun, "CollectCreatorFeeEvent") => {
+            let creator = key(&f["creator"])?;
+            let paid = TradeKey {
+                side: 0,
+                tokens: vec![],
+                quotes: nums(f, &["creator_fee"]),
+            };
+            (
+                Kind::CreatorFee,
+                0,
+                creator,
+                None,
+                Some(creator),
+                vec![paid],
+            )
+        }
+        (PumpSwap, "CollectCoinCreatorFeeEvent") => {
+            let creator = key(&f["coin_creator"])?;
+            let paid = TradeKey {
+                side: 0,
+                tokens: vec![],
+                quotes: nums(f, &["coin_creator_fee"]),
+            };
+            (
+                Kind::CreatorFee,
+                0,
+                creator,
+                None,
+                Some(creator),
+                vec![paid],
+            )
+        }
         (PumpFun, "DistributeFeeToHoldersEvent" | "DistributeCreatorFeesEvent") => {
             let mint = key(&f["mint"])?;
             (Kind::Fees, 0, mint, Some(mint), key(&f["admin"]), vec![])
@@ -294,6 +334,8 @@ pub struct RowKeys {
     /// Length of `breakdown` (0 without).
     pub n_ops: u16,
     pub ops: Vec<OpKey>,
+    /// [`Kind::CreatorFee`]: the amount paid, as written (digits, scale).
+    pub fee_amount: Option<(i128, u32)>,
 }
 
 impl RowKeys {
@@ -317,6 +359,20 @@ impl RowKeys {
             _ => None,
         };
         let mint = s("mint").and_then(pump_decode::decode_pubkey);
+        // Creator fees without mint: the creator (only recipient) and amount
+        // stand for the row.
+        let creator_fee = match (kind, s("type"), mint, row.get("recipients")) {
+            (Some(Kind::Fees), Some("creator"), None, Some(Value::Object(r))) if r.len() == 1 => r
+                .iter()
+                .next()
+                .and_then(|(w, a)| Some((pump_decode::decode_pubkey(w)?, a.get("amount")))),
+            _ => None,
+        };
+        let kind = if creator_fee.is_some() {
+            Some(Kind::CreatorFee)
+        } else {
+            kind
+        };
         let mut ops: Vec<Op> = Vec::new();
         row_ops(row, &mut ops);
         let ops = ops
@@ -340,7 +396,13 @@ impl RowKeys {
             Some(Kind::CreatePool | Kind::Deposit | Kind::Withdraw) if proto.is_some() => Some(1),
             _ => proto,
         };
+        let proto = if creator_fee.is_some() {
+            Some(0)
+        } else {
+            proto
+        };
         let pool = match (kind, proto) {
+            (Some(Kind::CreatorFee), _) => creator_fee.map(|c| c.0),
             (Some(Kind::Fees | Kind::Create | Kind::Migrate), _) if ops.is_empty() => mint,
             (_, Some(0)) => mint,
             (_, Some(1)) => s("poolId").and_then(pump_decode::decode_pubkey),
@@ -365,6 +427,7 @@ impl RowKeys {
                 .and_then(Value::as_array)
                 .map_or(0, |a| a.len().min(u16::MAX as usize) as u16),
             ops,
+            fee_amount: creator_fee.and_then(|c| crate::history::dec(c.1?)),
         }
     }
 }
@@ -424,6 +487,11 @@ pub struct MatchStats {
     /// Chain trades of the covered slots that no row of these took.
     pub chain_trades_unmatched: u64,
     pub chain_trades: u64,
+    /// Creator fee rows without mint ([`Kind::CreatorFee`]), those joined,
+    /// and those joined whose amount equals none of the event's.
+    pub creator_fees: u64,
+    pub creator_fees_known: u64,
+    pub creator_fees_amount_differs: u64,
 }
 impl MatchStats {
     pub fn add(&mut self, o: &RowOrder, row: &RowKeys) {
@@ -438,6 +506,11 @@ impl MatchStats {
         self.not_covered += c(flags::UNKNOWN_NOT_COVERED);
         self.not_finalized += c(flags::NOT_FINALIZED);
         self.no_key += c(flags::UNKNOWN_NO_KEY);
+        if row.kind == Some(Kind::CreatorFee) {
+            self.creator_fees += 1;
+            self.creator_fees_known += c(flags::KNOWN);
+            self.creator_fees_amount_differs += c(flags::KNOWN) & c(flags::AMOUNT_DIFFERS);
+        }
         self.trade_ops += row.ops.len() as u64;
         if o.known() {
             self.trade_ops_known += row.ops.len() as u64;
@@ -453,6 +526,17 @@ pub fn same_amount(chain: u64, provider: u64) -> bool {
     const EXACT: u64 = 1 << 53;
     chain == provider
         || (chain > EXACT && provider > EXACT && chain.abs_diff(provider) <= chain >> 51)
+}
+
+/// A raw chain amount equals an amount written with unknown decimals: the
+/// written digits, scaled to some decimals up to 18, give it.
+fn same_written_amount(chain: u64, (n, scale): (i128, u32)) -> bool {
+    (scale..=18).any(|d| {
+        10i128
+            .checked_pow(d - scale)
+            .and_then(|p| n.checked_mul(p))
+            .is_some_and(|v| v == i128::from(chain))
+    })
 }
 
 fn trade_fits(e: &ChainEvent, proto: u8, pool: &Key, op: &OpKey) -> Option<bool> {
@@ -509,10 +593,12 @@ pub fn match_slot(block: &ChainBlock, rows: &[&RowKeys]) -> (Vec<RowOrder>, u64)
     for &i in &order {
         if out[i].known() && out[i].flags & flags::BY_SIGNATURE == 0 {
             let r = rows[i];
+            // A creator fee's amount tells two collections apart.
             let ops = r
                 .ops
                 .iter()
                 .map(|o| (o.side, o.trader, o.token, o.quote))
+                .chain(r.fee_amount.map(|(n, s)| (2, None, n as u64, u64::from(s))))
                 .collect();
             same.entry((r.proto, r.pool, r.kind, ops))
                 .or_default()
@@ -611,10 +697,16 @@ fn match_row(
                 continue;
             }
             seen.push(ev.tx);
+            let amount_equal = row.fee_amount.is_some_and(|a| {
+                ev.trades
+                    .iter()
+                    .flat_map(|t| &t.quotes)
+                    .any(|&q| same_written_amount(q, a))
+            });
             fits.push(Fit {
                 tx: ev.tx,
                 events: vec![(0, e)],
-                quotes_equal: 0,
+                quotes_equal: usize::from(amount_equal),
                 payer: row.signer.is_some()
                     && (payer.get(&ev.tx) == row.signer.as_ref() || ev.user == row.signer),
             });
@@ -661,7 +753,9 @@ fn match_row(
     } else if tied.len() > 1 {
         f |= flags::AMBIGUOUS;
     }
-    if chosen.quotes_equal < row.ops.len() {
+    if chosen.quotes_equal < row.ops.len()
+        || (row.kind == Some(Kind::CreatorFee) && chosen.quotes_equal == 0)
+    {
         f |= flags::AMOUNT_DIFFERS;
     }
     let mut events = if row.ops.is_empty() {

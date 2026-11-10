@@ -680,7 +680,8 @@ mod tests {
             event_reads(l.path(), &scopes)?,
         );
         assert_eq!(ra, rl);
-        assert_eq!(ra.len(), 18, "rows read by token and wallet scopes");
+        // 18 trades and pool events, plus 2 fee distributions that name their mint.
+        assert_eq!(ra.len(), 20, "rows read by token and wallet scopes");
         let store = Store::open(a.path())?;
         let files = store.hour_files(SAMPLE_HOUR)?.unwrap();
         assert!(wallet_file::current(&files, a.path())?.is_some());
@@ -716,7 +717,8 @@ mod tests {
                 }
             }
         }
-        assert_eq!(events, (0..=5).collect());
+        // Trades, the five pool events, holder and shareholder fee distributions.
+        assert_eq!(events, (0..=7).collect());
         assert!(set.iter().all(|n| *n > 0), "{set:?}");
         Ok(())
     }

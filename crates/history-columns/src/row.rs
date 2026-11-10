@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
-use token_history::packed2::{Item, Spec};
+use token_history::packed2::{Item, MapKey, Spec};
 
 /// A scalar of a row. Numbers keep their spelling: `Dec` for a plain decimal
 /// of a sealed block, `Num` for any other spelling (and every journal number).
@@ -103,8 +103,10 @@ pub(crate) const MARKET_FIELDS: [&str; MARKET] = [
     "cashbackEnabled",
     "mayhemMode",
     "priorityFee",
+    "type",
+    "feeMint",
 ];
-pub(crate) const MARKET: usize = 13;
+pub(crate) const MARKET: usize = 15;
 pub(crate) const X_TOKENS: usize = 0;
 pub(crate) const X_QUOTE: usize = 1;
 pub(crate) const X_V_TOKENS_CURVE: usize = 2;
@@ -118,7 +120,18 @@ pub(crate) const X_CREATOR_FEE: usize = 9;
 pub(crate) const X_CASHBACK: usize = 10;
 pub(crate) const X_MAYHEM: usize = 11;
 pub(crate) const X_PRIORITY_FEE: usize = 12;
-/// [`ROW_SPEC`], then [`MARKET_FIELDS`].
+/// `type` of a fee distribution (`distributeFees`): holders, shareholders,
+/// creator, social.
+pub(crate) const X_FEE_TYPE: usize = 13;
+/// `feeMint` of a fee distribution: the mint paid (`sol`, a token).
+pub(crate) const X_FEE_MINT: usize = 14;
+#[cfg(test)]
+/// Fields of fee distribution rows only: [`KEEP`](token_history::wallet_file::KEEP)
+/// does not need them, `wallets.t2` never copies a fee distribution (it
+/// indexes traders and creators, not fee recipients).
+pub(crate) const FEE_ONLY_FIELDS: [&str; 3] = ["type", "feeMint", "recipients"];
+static AMOUNT_SPEC: Spec = Spec::Fields(&[("amount", Spec::Value)]);
+/// [`ROW_SPEC`], then [`MARKET_FIELDS`], then `recipients` (fee distributions).
 pub(crate) static ROW_SPEC_MARKET: Spec = Spec::Fields(&[
     ("mint", Spec::Value),
     ("pool", Spec::Value),
@@ -155,6 +168,9 @@ pub(crate) static ROW_SPEC_MARKET: Spec = Spec::Fields(&[
     ("cashbackEnabled", Spec::Value),
     ("mayhemMode", Spec::Value),
     ("priorityFee", Spec::Value),
+    ("type", Spec::Value),
+    ("feeMint", Spec::Value),
+    ("recipients", Spec::Map(&AMOUNT_SPEC)),
 ]);
 
 pub(crate) fn row_spec(market: bool) -> &'static Spec {
@@ -172,6 +188,20 @@ pub(crate) struct Row<'a> {
     pub ops: Option<Vec<OpFields<'a>>>,
     /// [`MARKET_FIELDS`]: only read with [`ROW_SPEC_MARKET`].
     pub x: [Option<V<'a>>; MARKET],
+    /// `recipients` of a fee distribution (address, `amount`), only read
+    /// with [`ROW_SPEC_MARKET`]; `None` when absent or not an object.
+    pub recipients: Option<Vec<(Cow<'a, str>, Option<V<'a>>)>>,
+}
+
+/// The PUMP token (6 decimals), often paid to holders.
+const PUMP_TOKEN: &str = "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn";
+
+/// The mint `feeMint` names: `sol` and the system program stand for SOL.
+fn fee_mint(m: &str) -> &str {
+    match m {
+        "sol" | "11111111111111111111111111111111" => token_history::serve::ops::SOL_MINT,
+        m => m,
+    }
 }
 
 // ---- Value accessors -------------------------------------------------------
@@ -430,6 +460,9 @@ impl<'a> Row<'a> {
     /// The row-level fields of a normalizable row (`ops::row_ops`'s checks),
     /// `ops_in_row` being its count of operations.
     pub fn ctx(&self, ops_in_row: usize) -> Option<RowCtx<'_>> {
+        if as_str(self.get(ACTION)) == Some("distributeFees") {
+            return self.fee_ctx();
+        }
         let protocol = match as_str(self.get(POOL)) {
             Some("pump") => 0u8,
             Some("pump-amm") => 1,
@@ -477,11 +510,106 @@ impl<'a> Row<'a> {
         })
     }
 
+    /// The context of a fee distribution (read with [`ROW_SPEC_MARKET`]):
+    /// no `quoteMint` nor `decimals` in these rows. `quote` is the mint paid
+    /// (`feeMint`), at its known decimals (SOL, USDC, 6 for a pump.fun
+    /// token), otherwise at the most decimals the amounts are written with
+    /// (exact, the mint's own decimals being unknown). `mint` is empty when
+    /// the row names no token (creator fees collected from a creator vault).
+    fn fee_ctx(&self) -> Option<RowCtx<'_>> {
+        let protocol = match as_str(self.get(POOL)) {
+            Some("pump") => 0u8,
+            Some("pump-amm") => 1,
+            _ => return None,
+        };
+        let (Some(ts), Some(slot), Some(quote)) = (
+            as_i64(self.get(TIMESTAMP)),
+            as_i64(self.get(BLOCK)),
+            as_str(self.x[X_FEE_MINT].as_ref()).map(fee_mint),
+        ) else {
+            return None;
+        };
+        let quote_decimals = known_quote_decimals(quote)
+            .or_else(|| (quote.ends_with("pump") || quote == PUMP_TOKEN).then_some(6))
+            .unwrap_or_else(|| {
+                self.recipients
+                    .iter()
+                    .flatten()
+                    .filter_map(|(_, a)| dec(a.as_ref()))
+                    .map(|(_, scale)| scale.min(18) as u8)
+                    .max()
+                    .unwrap_or(0)
+            });
+        Some(RowCtx {
+            mint: as_str(self.get(MINT)).unwrap_or(""),
+            pool_id: as_str(self.get(POOL_ID)).unwrap_or(if protocol == 0 {
+                "pump"
+            } else {
+                "pump-amm"
+            }),
+            protocol,
+            quote,
+            decimals: as_u64(self.get(DECIMALS))
+                .and_then(|d| u8::try_from(d).ok())
+                .unwrap_or(6),
+            quote_decimals,
+            ts,
+            slot,
+            received: as_i64(self.get(RECEIVED)),
+            price_sol: f64::NAN,
+            price_usd: f64::NAN,
+            quote_price_usd: f64::NAN,
+            price: f64::NAN,
+            signature: as_str(self.get(SIGNATURE)),
+            signer: as_str(self.get(TX_SIGNER)),
+            ops_in_row: 0,
+            create: false,
+            x: &self.x,
+        })
+    }
+
+    /// Recipients of a fee distribution and their raw amounts (at the
+    /// quote decimals of [`Row::ctx`]); an unreadable amount counts 0.
+    pub fn fee_amounts(&self, quote_decimals: u8) -> Vec<(&str, i64)> {
+        self.recipients
+            .iter()
+            .flatten()
+            .map(|(w, a)| {
+                (
+                    w.as_ref(),
+                    raw_units(a.as_ref(), quote_decimals).unwrap_or(0),
+                )
+            })
+            .collect()
+    }
+
     /// A pool event of the row (`with_events`): its kind (see
     /// `market_flags::EVENT_*`) and, for a liquidity change, the trader and
-    /// amounts of its first operation.
+    /// amounts of its first operation. A fee distribution (read with
+    /// [`ROW_SPEC_MARKET`]): its recipient when it has only one, token
+    /// amount 0, quote amount the total paid (in `feeMint`).
     pub fn event(&self) -> Option<(u8, Option<&str>, i64, i64)> {
-        let kind = funrun_proto::columns::market_flags::event_kind(as_str(self.get(ACTION))?)?;
+        use funrun_proto::columns::market_flags as k;
+        let kind = match as_str(self.get(ACTION))? {
+            "distributeFees" => {
+                let kind = match as_str(self.x[X_FEE_TYPE].as_ref()) {
+                    Some("holders") => k::EVENT_FEE_HOLDERS,
+                    Some("shareholders") => k::EVENT_FEE_SHAREHOLDERS,
+                    Some("creator") => k::EVENT_FEE_CREATOR,
+                    Some("social") => k::EVENT_FEE_SOCIAL,
+                    _ => k::EVENT_FEE_OTHER,
+                };
+                let ctx = self.ctx(0)?;
+                let fees = self.fee_amounts(ctx.quote_decimals);
+                let total = fees.iter().map(|f| f.1).fold(0i64, i64::saturating_add);
+                let trader = match fees.as_slice() {
+                    [(w, _)] => Some(*w),
+                    _ => None,
+                };
+                return Some((kind, trader, 0, total));
+            }
+            action => k::event_kind(action)?,
+        };
         let ctx = self.ctx(0)?;
         let op = self.ops.iter().flatten().flatten().next();
         let field = |i: usize| op.and_then(|o| o[i].as_ref());
@@ -604,6 +732,21 @@ pub(crate) fn from_item<'a>(
                 .map(|i| scalar(i, word))
                 .transpose()?;
         }
+        if let Some(Item::Map(entries)) = fields.get(FIELDS + 1 + MARKET).and_then(Option::as_ref) {
+            let mut out = Vec::with_capacity(entries.len());
+            for (key, value) in entries {
+                let key = match key {
+                    MapKey::Word(id) => Cow::Borrowed(word(*id)?),
+                    MapKey::Text(t) => Cow::Owned((*t).to_owned()),
+                };
+                let amount = match value {
+                    Item::Fields(f) => f[0].as_ref().map(|i| scalar(i, word)).transpose()?,
+                    _ => None,
+                };
+                out.push((key, amount));
+            }
+            row.recipients = Some(out);
+        }
     }
     Ok(row)
 }
@@ -615,7 +758,7 @@ fn scalar<'a>(item: &Item<'_>, word: &impl Fn(u32) -> Result<&'a str>) -> Result
         Item::Decimal(n, s) => V::Dec(*n, *s),
         Item::Literal(t) => V::Num(Cow::Owned((*t).to_owned())),
         Item::Word(id) => V::Str(Cow::Borrowed(word(*id)?)),
-        Item::Items(_) | Item::Fields(_) | Item::Nested => V::Other,
+        Item::Items(_) | Item::Fields(_) | Item::Map(_) | Item::Nested => V::Other,
     })
 }
 
@@ -625,6 +768,14 @@ pub(crate) fn words(item: &Item<'_>, out: &mut Vec<u32>) {
         Item::Word(id) => out.push(*id),
         Item::Items(v) => v.iter().for_each(|i| words(i, out)),
         Item::Fields(v) => v.iter().flatten().for_each(|i| words(i, out)),
+        Item::Map(v) => {
+            for (k, i) in v {
+                if let MapKey::Word(id) = k {
+                    out.push(*id);
+                }
+                words(i, out);
+            }
+        }
         _ => {}
     }
 }
@@ -652,6 +803,13 @@ pub(crate) fn from_value(v: &serde_json::Value) -> Result<Row<'_>> {
     }
     for (k, name) in MARKET_FIELDS.iter().enumerate() {
         row.x[k] = o.get(*name).map(scalar);
+    }
+    if let Some(r) = o.get("recipients").and_then(Value::as_object) {
+        row.recipients = Some(
+            r.iter()
+                .map(|(k, v)| (Cow::Borrowed(k.as_str()), v.get("amount").map(scalar)))
+                .collect(),
+        );
     }
     if let Some(ops) = o.get("breakdown").and_then(Value::as_array) {
         row.ops = Some(
@@ -772,6 +930,18 @@ struct JsonRow<'a> {
     mayhem_mode: Option<&'a RawValue>,
     #[serde(default, borrow, deserialize_with = "raw", rename = "priorityFee")]
     priority_fee: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "type")]
+    fee_type: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw", rename = "feeMint")]
+    fee_mint: Option<&'a RawValue>,
+    #[serde(default, borrow, deserialize_with = "raw")]
+    recipients: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct JsonFee<'a> {
+    #[serde(default, borrow, deserialize_with = "raw")]
+    amount: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -840,6 +1010,24 @@ pub(crate) fn from_json(line: &[u8]) -> Result<Row<'_>> {
     row.x[10] = s(j.cashback_enabled)?;
     row.x[11] = s(j.mayhem_mode)?;
     row.x[12] = s(j.priority_fee)?;
+    row.x[X_FEE_TYPE] = s(j.fee_type)?;
+    row.x[X_FEE_MINT] = s(j.fee_mint)?;
+    if let Some(r) = j.recipients.filter(|r| r.get().starts_with('{')) {
+        let map: Vec<(Cow<str>, &RawValue)> =
+            serde_json::from_str::<std::collections::BTreeMap<Cow<str>, &RawValue>>(r.get())?
+                .into_iter()
+                .collect();
+        let mut out = Vec::with_capacity(map.len());
+        for (k, v) in map {
+            let amount = if v.get().starts_with('{') {
+                s(serde_json::from_str::<JsonFee>(v.get())?.amount)?
+            } else {
+                None
+            };
+            out.push((k, amount));
+        }
+        row.recipients = Some(out);
+    }
     if let Some(b) = j.breakdown.filter(|b| b.get().starts_with('[')) {
         let items: Vec<&RawValue> = serde_json::from_str(b.get())?;
         let mut ops = Vec::with_capacity(items.len());
@@ -987,14 +1175,118 @@ mod spec_tests {
             unreachable!()
         };
         for (name, _) in *fields {
+            if FEE_ONLY_FIELDS.contains(name) {
+                continue;
+            }
             assert!(
                 token_history::wallet_file::KEEP.contains(name),
                 "{name} missing from wallet_file::KEEP"
             );
         }
-        assert_eq!(fields.len(), FIELDS + 1 + MARKET);
+        assert_eq!(fields.len(), FIELDS + 1 + MARKET + 1);
+        assert_eq!(fields[FIELDS + 1 + MARKET].0, "recipients");
         for (k, name) in MARKET_FIELDS.iter().enumerate() {
             assert_eq!(fields[FIELDS + 1 + k].0, *name);
+        }
+    }
+
+    /// Kind, trader, token and quote raw, mint, quote, quote decimals.
+    type FeeEvent = (u8, Option<String>, i64, i64, String, String, u8);
+
+    /// The event of a fee distribution read from a journal line, a decoded
+    /// block row and a projected block row.
+    fn fee_events(v: &serde_json::Value) -> Vec<FeeEvent> {
+        let text = v.to_string();
+        let packed = token_history::packed2::encode(std::slice::from_ref(v)).unwrap();
+        let p = token_history::packed2::project(&packed, None, &ROW_SPEC_MARKET).unwrap();
+        let word = |id: u32| -> Result<&str> {
+            Ok(match p.word(id)? {
+                token_history::packed2::WordRef::Text(t) => t,
+                token_history::packed2::WordRef::Base58(b) => {
+                    Box::leak(bs58::encode(b).into_string().into_boxed_str())
+                }
+                token_history::packed2::WordRef::External(_) => unreachable!(),
+            })
+        };
+        let rows = [
+            from_json(text.as_bytes()).unwrap(),
+            from_value(v).unwrap(),
+            from_item(p.rows[0].as_ref().unwrap(), &word).unwrap(),
+        ];
+        rows.iter()
+            .map(|r| {
+                let (kind, trader, t, q) = r.event().unwrap();
+                let c = r.ctx(0).unwrap();
+                (
+                    kind,
+                    trader.map(str::to_owned),
+                    t,
+                    q,
+                    c.mint.to_owned(),
+                    c.quote.to_owned(),
+                    c.quote_decimals,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fee_distributions_are_events() {
+        use funrun_proto::columns::market_flags as k;
+        let w = |i: u8| bs58::encode([i; 32]).into_string();
+        let holders = serde_json::json!({"_liveLine": 1, "block": 10, "timestamp": 5,
+            "action": "distributeFees", "type": "holders", "pool": "pump", "mint": w(9),
+            "feeMint": PUMP_TOKEN, "txSigner": w(3),
+            "recipients": {w(1): {"amount": 1.5}, w(2): {"amount": 0.25}}});
+        for e in fee_events(&holders) {
+            assert_eq!(
+                e,
+                (
+                    k::EVENT_FEE_HOLDERS,
+                    None,
+                    0,
+                    1_750_000,
+                    w(9),
+                    PUMP_TOKEN.into(),
+                    6
+                )
+            );
+        }
+        let creator = serde_json::json!({"_liveLine": 2, "block": 10, "timestamp": 5,
+            "action": "distributeFees", "type": "creator", "pool": "pump-amm", "mint": null,
+            "feeMint": "sol", "txSigner": w(1), "recipients": {w(1): {"amount": 2e-9}}});
+        let sol = token_history::serve::ops::SOL_MINT.to_owned();
+        for e in fee_events(&creator) {
+            assert_eq!(
+                e,
+                (
+                    k::EVENT_FEE_CREATOR,
+                    Some(w(1)),
+                    0,
+                    2,
+                    String::new(),
+                    sol.clone(),
+                    9
+                )
+            );
+        }
+        // An unknown fee mint: the amounts' own decimals.
+        let other = serde_json::json!({"_liveLine": 3, "block": 10, "timestamp": 5,
+            "action": "distributeFees", "type": "shareholders", "pool": "pump", "mint": w(9),
+            "feeMint": w(5), "recipients": {w(1): {"amount": 0.00059863, "share": "100%"}}});
+        for e in fee_events(&other) {
+            assert_eq!(
+                e,
+                (
+                    k::EVENT_FEE_SHAREHOLDERS,
+                    Some(w(1)),
+                    0,
+                    59863,
+                    w(9),
+                    w(5),
+                    8
+                )
+            );
         }
     }
 }

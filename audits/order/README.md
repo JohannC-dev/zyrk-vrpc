@@ -67,3 +67,20 @@ par heure de données). Une heure de données : 17 réponses, 479 Mo transféré
 (gzip), 5 à 10 min.
 
 **Mémoire** : ~400 Mo (lignes de l'heure en mémoire, blocs en flux).
+
+## Frais créateur sans mint (10 novembre, branche `agent/fee-events`)
+
+Jointure par créateur et montant (`CollectCreatorFeeEvent`,
+`CollectCoinCreatorFeeEvent`), même copie locale, `order-hours --force` :
+
+| Heure | Source | Frais créateur sans mint | Joints | Montant différent | `NO_KEY` restants | `order.t2` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 2026-11-07 12 h | blocs enregistrés | 1 029 | 1 029 | 0 | 6 (1 035 avant) | 896 700 o (+1 486) |
+| 2026-11-07 13 h | portail, 3 connexions, 381 s | 1 288 | 1 288 | 0 | 6 (1 294 avant) | 996 459 o |
+
+Sur la chaîne à 12 h : 723 `CollectCreatorFeeEvent` et 308
+`CollectCoinCreatorFeeEvent` pour 722 + 308 lignes. Comptes des lignes de
+frais par type, destinataires et coût d'un index des destinataires :
+`cargo run --release --example fee_audit -- STORE HEURE`. Lecture de bout en
+bout : `cargo run --release -p history-columns --example fee_events -- STORE
+SINCE_MS UNTIL_MS MINT…`.

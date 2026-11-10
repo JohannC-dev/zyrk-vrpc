@@ -227,6 +227,27 @@ export const MarketEvent = {
    * `line`, flagged {@link MarketFlag.creatorInitialBuy}.
    */
   create: 5,
+  /**
+   * Fee distributions (provider `distributeFees` rows, `withEvents` token
+   * reads). `quoteMint` is the mint paid (`feeMint`; SOL for `sol`),
+   * `quoteRaw` the total paid by the row (at `quoteDecimals`: the mint's
+   * decimals when known, else those the amounts are written with),
+   * `tokenRaw` 0, `trader` the recipient when the row has a single one
+   * ({@link NO_ADDRESS} otherwise). Fees to the token's holders, up to 8
+   * recipients per row.
+   */
+  feeHolders: 6,
+  /** Creator fees paid to the shareholders of a fee-sharing token. */
+  feeShareholders: 7,
+  /**
+   * Creator fees collected by the creator. Usually without token
+   * ({@link MarketFlag.feeWithoutToken}): such rows are in no token read.
+   */
+  feeCreator: 8,
+  /** Fees claimed by a social account. */
+  feeSocial: 9,
+  /** A fee distribution of another type. */
+  feeOther: 10,
 } as const;
 
 /** Bits of `MarketColumns.flags`. */
@@ -256,6 +277,12 @@ export const MarketFlag = {
   cashback: 64,
   /** `mayhemMode` of the provider row. */
   mayhem: 128,
+  /**
+   * A fee distribution that names no token (`mint` is the empty address):
+   * creator fees collected from the creator's vault, which pools the fees
+   * of all the creator's tokens.
+   */
+  feeWithoutToken: 256,
 } as const;
 
 /**

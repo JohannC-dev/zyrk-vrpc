@@ -366,6 +366,9 @@ impl Scan {
         if is_true(x(row::X_MAYHEM)) {
             flags |= mf::MAYHEM;
         }
+        if ctx.mint.is_empty() {
+            flags |= mf::FEE_WITHOUT_TOKEN;
+        }
         Market {
             reserves,
             virtual_reserves,
@@ -533,6 +536,21 @@ fn chain(entries: &mut [Entry], checkable: bool) {
             j += 1;
         }
         let pool = entries[i].pool;
+        // A fee distribution leaves the pool's reserves as they were: the
+        // next trade is checked against the trade before it.
+        if entries[i..j].iter().all(|e| {
+            e.market
+                .as_ref()
+                .is_some_and(|m| m.event >= mf::EVENT_FEE_HOLDERS)
+        }) {
+            for e in &mut entries[i..j] {
+                if let Some(m) = &mut e.market {
+                    m.flags |= mf::CHAIN_UNCHECKED;
+                }
+            }
+            i = j;
+            continue;
+        }
         let after = entries[i].market.as_ref().and_then(|m| m.reserves);
         let delta: i128 = entries[i..j]
             .iter()
