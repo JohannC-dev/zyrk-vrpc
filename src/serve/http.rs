@@ -125,10 +125,20 @@ pub fn route(
             }
             let after = p.get("after_seq").map_or(Ok(0), |v| v.parse::<i64>());
             let limit = p.get("limit").map_or(Ok(1000), |v| v.parse::<usize>());
-            match (after, limit) {
-                (Ok(after), Ok(limit)) if after >= 0 && (1..=5000).contains(&limit) => {
+            // `rule_ids=1,2`: report only these rule statuses (hosted subscriptions).
+            let only = p.get("rule_ids").map(|v| {
+                v.split(',')
+                    .map(|id| id.parse::<u64>())
+                    .collect::<Result<Vec<_>, _>>()
+            });
+            match (after, limit, only.transpose()) {
+                (Ok(after), Ok(limit), Ok(only))
+                    if after >= 0
+                        && (1..=5000).contains(&limit)
+                        && only.as_ref().is_none_or(|o| o.len() <= 64) =>
+                {
                     let prices = cfg.stream.lock().unwrap().prices.clone();
-                    prices.events(after, limit, now_ms())
+                    prices.events(after, limit, now_ms(), only)
                 }
                 _ => Err(query::api_err(400, "invalid_parameter", json!({}))),
             }

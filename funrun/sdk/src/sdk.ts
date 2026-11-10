@@ -371,16 +371,28 @@ export type Trigger =
     }
   | {
       readonly kind: "volume";
-      /** Cumulative quote volume since creation, raw units, decimal string. */
+      /**
+       * Quote volume threshold, raw units, decimal string: volume since
+       * creation, or over the last `windowMs` when given.
+       */
       readonly thresholdRaw: string;
       readonly mint?: Address;
       readonly quote?: Address;
+      /**
+       * Sliding window, 1 000 to 3 600 000 ms: fires on the trade that brings
+       * the token's volume of the last `windowMs` from below the threshold to
+       * at least it; again only after it fell back below.
+       */
+      readonly windowMs?: number;
     }
   | {
       readonly kind: "priceVariation";
       readonly mint?: Address;
       readonly mode: "rise" | "fall" | "both";
-      /** 2 to 11. */
+      /**
+       * 1.01 to 11, at most four decimals: `rise` is end ≥ start × factor,
+       * `fall` end ≤ start ÷ factor. See {@link priceFactor} for percents.
+       */
       readonly factor: number;
       /** 15 000 to 3 600 000. */
       readonly durationMs: number;
@@ -434,7 +446,13 @@ export interface MarketOperation {
 
 export type SubscriptionEvent =
   | { readonly kind: "trade"; readonly operation: MarketOperation }
-  | { readonly kind: "volume"; readonly operation: MarketOperation }
+  | {
+      readonly kind: "volume";
+      readonly operation: MarketOperation;
+      /** With `windowMs` only: the window and its volume after this trade. */
+      readonly windowMs?: number;
+      readonly windowQuoteRaw?: string;
+    }
   | { readonly kind: "interval"; readonly scheduledAt: number }
   | { readonly kind: "priceVariation"; readonly signal: Json }
   | { readonly kind: "priceStatus"; readonly status: Json }
@@ -610,6 +628,21 @@ export function operationTradeId(operation: MarketOperation): string | null {
   const id = (operation as { readonly id?: unknown }).id;
   if (typeof id === "string" && /^\d+:\d+:\d+$/.test(id)) return id;
   return operation.order?.ord ?? null;
+}
+
+/**
+ * `priceVariation` factor for a percent change: `priceFactor(20)` is 1.2
+ * (rise of 20 %), `priceFactor(-10)` is 1.1111 (fall of 10 %: 1 / 0.9,
+ * rounded down to four decimals so that an exact 10 % fall fires). Throws a
+ * `RangeError` outside 1.01 to 11 (+1 % to +1 000 %, −1 % to −90.9 %).
+ */
+export function priceFactor(percent: number): number {
+  const ratio = percent >= 0 ? 1 + percent / 100 : 1 / (1 + percent / 100);
+  const factor = Math.floor(ratio * 10_000 + 1e-9) / 10_000;
+  if (!(factor >= 1.01 && factor <= 11)) {
+    throw new RangeError(`priceFactor: ${percent} % is outside 1.01..11`);
+  }
+  return factor;
 }
 
 /** Entry `index` of the batch dictionary; `null` for {@link NO_ADDRESS}. */

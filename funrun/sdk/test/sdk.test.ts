@@ -17,6 +17,7 @@ import {
   operationTradeId,
   parseTradeId,
   poolOf,
+  priceFactor,
   protocolOf,
   SDK_MARKER,
   sideOf,
@@ -275,4 +276,16 @@ test("compareChainOrder sorts by slot, transaction, event; unknown last in its s
   const idx = [0, 1, 2, 3].sort((i, j) => compareChainOrder(b, i, b, j));
   assert.deepEqual(idx, [3, 2, 0, 1]);
   assert.throws(() => compareChainOrder(batch, 0, batch, 0), RangeError);
+});
+
+test("priceFactor turns percents into factors the service accepts", () => {
+  assert.equal(priceFactor(20), 1.2);
+  assert.equal(priceFactor(100), 2);
+  assert.equal(priceFactor(-50), 2);
+  assert.equal(priceFactor(-10), 1.1111);
+  assert.equal(priceFactor(1), 1.01);
+  assert.equal(priceFactor(1000), 11);
+  for (const bad of [0, 0.5, -0.5, 1001, -95, Number.NaN]) {
+    assert.throws(() => priceFactor(bad), RangeError, String(bad));
+  }
 });
