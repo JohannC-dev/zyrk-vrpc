@@ -1,0 +1,230 @@
+//! The order of one stored hour: its rows read once, the blocks of their
+//! slots streamed from a source, `order.t2` written next to its blocks.
+use super::*;
+use crate::thp2::{Store, hour_row};
+use std::collections::BTreeMap;
+
+/// Produced blocks of a slot range, in slot order.
+pub trait BlockSource {
+    fn blocks(
+        &mut self,
+        from: u64,
+        to: u64,
+        f: &mut dyn FnMut(ChainBlock) -> Result<()>,
+    ) -> Result<()>;
+}
+impl BlockSource for sqd::Portal {
+    fn blocks(
+        &mut self,
+        from: u64,
+        to: u64,
+        f: &mut dyn FnMut(ChainBlock) -> Result<()>,
+    ) -> Result<()> {
+        sqd::Portal::blocks(self, from, to, f)
+    }
+}
+
+/// Blocks saved from the portal (JSON lines, zstd or plain), for audits and
+/// tests. Covers the range only if every saved line lies in it in order.
+pub struct SavedBlocks(pub Vec<std::path::PathBuf>);
+impl BlockSource for SavedBlocks {
+    fn blocks(
+        &mut self,
+        from: u64,
+        to: u64,
+        f: &mut dyn FnMut(ChainBlock) -> Result<()>,
+    ) -> Result<()> {
+        use std::io::BufRead;
+        let decoder = pump_decode::Decoder::new();
+        for p in &self.0 {
+            let file = File::open(p)?;
+            let r: Box<dyn std::io::Read> = if p.extension().is_some_and(|e| e == "zst") {
+                Box::new(zstd::stream::read::Decoder::new(file)?)
+            } else {
+                Box::new(file)
+            };
+            for line in std::io::BufReader::new(r).lines() {
+                let line = line?;
+                // Cheap range check before the full parse.
+                let v: Value = serde_json::from_str(&line)?;
+                let s = v["header"]["number"].as_u64().context("block number")?;
+                if s >= from && s <= to {
+                    f(sqd::decode_block(&v, &decoder)?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Slot ranges to fetch: the hour's row slots, split where they leave a gap
+/// of more than `gap` slots (a late or odd row does not pull thousands of
+/// blocks between).
+pub fn slot_ranges(slots: impl Iterator<Item = u64>, gap: u64) -> Vec<(u64, u64)> {
+    let mut s: Vec<u64> = slots.collect();
+    s.sort_unstable();
+    s.dedup();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for x in s {
+        match out.last_mut() {
+            Some(r) if x <= r.1 + gap => r.1 = x,
+            _ => out.push((x, x)),
+        }
+    }
+    out
+}
+
+/// Joins rows (any order, row numbers `0..rows.len()`) with the blocks of
+/// their slots. Returns the orders by row number, the block times seen and
+/// the ranges covered.
+pub fn order_rows(
+    rows: &[RowKeys],
+    source: &mut dyn BlockSource,
+    stats: &mut MatchStats,
+) -> Result<(Vec<RowOrder>, Vec<(u64, i64)>, Vec<(u64, u64)>)> {
+    let mut by_slot: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        if let Some(s) = r.slot {
+            by_slot.entry(s).or_default().push(i);
+        }
+    }
+    let ranges = slot_ranges(by_slot.keys().copied(), 600);
+    // Chain trades left unmatched are counted inside the bulk of the hour
+    // only: its first and last slots hold rows of the neighbouring hours.
+    let keys: Vec<u64> = by_slot.keys().copied().collect();
+    let (core_lo, core_hi) = if keys.is_empty() {
+        (1, 0)
+    } else {
+        (
+            keys[keys.len() / 100],
+            keys[keys.len() - 1 - keys.len() / 100],
+        )
+    };
+    let mut orders: Vec<Option<RowOrder>> = vec![None; rows.len()];
+    let mut times = Vec::new();
+    for &(from, to) in &ranges {
+        source.blocks(from, to, &mut |b| {
+            times.push((b.slot, b.time));
+            let Some(idx) = by_slot.get(&b.slot) else {
+                return Ok(());
+            };
+            let refs: Vec<&RowKeys> = idx.iter().map(|&i| &rows[i]).collect();
+            let (o, unmatched) = match_slot(&b, &refs);
+            if (core_lo..=core_hi).contains(&b.slot) {
+                stats.chain_trades +=
+                    b.events.iter().filter(|e| e.kind == Kind::Trade).count() as u64;
+                stats.chain_trades_unmatched += unmatched;
+            }
+            for (&i, o) in idx.iter().zip(o) {
+                orders[i] = Some(o);
+            }
+            Ok(())
+        })?;
+    }
+    times.sort_unstable();
+    times.dedup_by_key(|t| t.0);
+    let orders: Vec<RowOrder> = orders
+        .into_iter()
+        .zip(rows)
+        .map(|(o, r)| {
+            let o = o.unwrap_or_else(|| {
+                RowOrder::unknown(if r.slot.is_none() {
+                    flags::UNKNOWN_NO_KEY
+                } else {
+                    // A covered slot without block (skipped) or not fetched.
+                    flags::UNKNOWN_NOT_COVERED
+                })
+            });
+            stats.add(&o, r);
+            o
+        })
+        .collect();
+    Ok((orders, times, ranges))
+}
+
+/// What `order_hour` did.
+#[derive(Debug, serde::Serialize)]
+pub struct HourOrder {
+    pub name: String,
+    pub rows: u64,
+    pub file_bytes: u64,
+    pub read_seconds: f64,
+    pub seconds: f64,
+    pub stats: MatchStats,
+}
+
+/// Rows of a stored hour as `RowKeys` (row number = `row_start` + position).
+pub fn hour_keys(
+    store: &mut Store,
+    hour: i64,
+) -> Result<Option<(crate::thp2::HourRow, Vec<RowKeys>)>> {
+    let Some(files) = store.hour_files(hour)? else {
+        return Ok(None);
+    };
+    let mut rows = Vec::with_capacity(files.row.rows as usize);
+    for b in &files.blocks {
+        let (start, block) = store.block(hour, b.id)?;
+        ensure!(start == b.row_start, "block start");
+        for (k, r) in block.iter().enumerate() {
+            rows.push(RowKeys::of(start + k as u32, r));
+        }
+    }
+    rows.sort_by_key(|r| r.row);
+    ensure!(
+        rows.len() as u64 == files.row.rows
+            && rows.iter().enumerate().all(|(i, r)| r.row == i as u32),
+        "rows of hour {hour} are not numbered 0..{}",
+        files.row.rows
+    );
+    Ok(Some((files.row, rows)))
+}
+
+/// Computes and installs `order.t2` of a stored hour. `Ok(None)` when the
+/// hour is gone or changed meanwhile (nothing installed).
+pub fn order_hour(
+    dir: &Path,
+    hour: i64,
+    source: &mut dyn BlockSource,
+) -> Result<Option<HourOrder>> {
+    let t0 = std::time::Instant::now();
+    let mut store = Store::open(dir)?;
+    let Some((row, rows)) = hour_keys(&mut store, hour)? else {
+        return Ok(None);
+    };
+    let read_seconds = t0.elapsed().as_secs_f64();
+    let mut stats = MatchStats::default();
+    let (orders, times, covered) = order_rows(&rows, source, &mut stats)?;
+    drop(rows);
+    let hdir = dir.join("hours").join(&row.name);
+    let revision = order_revision(&row.name, row.rows, &row.receipt);
+    let summary = serde_json::to_value(&stats)?;
+    let still = |store: &Store| -> Result<bool> {
+        Ok(hour_row(&store.db, hour)?
+            .is_some_and(|r| order_revision(&r.name, r.rows, &r.receipt) == revision))
+    };
+    if !still(&store)? || !hdir.is_dir() {
+        return Ok(None);
+    }
+    let file_bytes = write_order_file(&hdir, revision, &orders, &times, &covered, &summary)?;
+    if !still(&store)? {
+        // Repaired or removed while computed: never leave a stale file.
+        std::fs::remove_file(hdir.join(ORDER_FILE)).ok();
+        return Ok(None);
+    }
+    Ok(Some(HourOrder {
+        name: row.name,
+        rows: row.rows,
+        file_bytes,
+        read_seconds,
+        seconds: t0.elapsed().as_secs_f64(),
+        stats,
+    }))
+}
+
+/// True when the hour has an `order.t2` for its current rows.
+pub fn has_current_order(dir: &Path, row: &crate::thp2::HourRow) -> bool {
+    OrderFile::open(&dir.join("hours").join(&row.name))
+        .ok()
+        .flatten()
+        .is_some_and(|f| f.revision == order_revision(&row.name, row.rows, &row.receipt))
+}

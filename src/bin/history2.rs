@@ -37,6 +37,9 @@ mod live_writer;
 #[path = "history2/maintenance.rs"]
 mod maintenance;
 
+#[path = "history2/order.rs"]
+mod order;
+
 const FRAME_LIMIT: u64 = 256 << 20;
 const BUCKETS: usize = 32;
 /// Rows of one mint per block at most: a wallet's row in a big token costs the
@@ -164,6 +167,9 @@ fn seal_hour(
     // A partial hour from an interrupted seal is rewritten from its source.
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&hdir)?;
+    // The order of the rows being replaced (`history2 order-hours` computes
+    // the new one once the hour is committed).
+    fs::remove_file(hdir.join(token_history::order::ORDER_FILE)).ok();
     fs::create_dir_all(&tmp)?;
     // Pass 1: spill compact JSON lines into hash buckets (zstd level 1).
     let mut spills = (0..BUCKETS)
@@ -2181,6 +2187,7 @@ fn main() -> Result<()> {
         Some("upgrade-hours" | "build-wallet-files") if v.len() >= 3 => {
             maintenance::build_wallet_files(Path::new(&v[2]), &a)
         }
+        Some("order-hours") if v.len() >= 3 => order::order_hours(Path::new(&v[2]), &a),
         Some("recompress") if v.len() >= 3 => maintenance::recompress(Path::new(&v[2]), &a),
         Some("drop-wallet-tables") if v.len() >= 3 => {
             maintenance::drop_wallet_tables(Path::new(&v[2]), &a)
@@ -2195,6 +2202,7 @@ fn main() -> Result<()> {
              | verify OUT [THP1_DATASET]\n\
              | upgrade-hours OUT [--workers N] [--max-hours N] [--force]   (alias build-wallet-files)\n\
              | recompress OUT [--max-hours N]\n\
+             | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--portal URL | --saved FILES]\n\
              | drop-wallet-tables OUT [--force]"
         ),
     }
