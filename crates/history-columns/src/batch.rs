@@ -189,10 +189,11 @@ impl Scan {
                 (o.tx, e, *time, o.flags)
             });
             self.push(t, line, &ctx, op, sidecar)?;
-            if let (Some(o), Some(last)) = (o, self.entries.last_mut()) {
-                if last.line == line && last.op == op.op_index {
-                    last.order = o;
-                }
+            if let (Some(o), Some(last)) = (o, self.entries.last_mut())
+                && last.line == line
+                && last.op == op.op_index
+            {
+                last.order = o;
             }
         }
         Ok(())
