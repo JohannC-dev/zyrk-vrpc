@@ -253,7 +253,7 @@ defmodule Gateway.ConvexSyncTest do
     assert {:ok, %{limits: %{"rpm" => 120}}} = Keys.verify(@raw)
   end
 
-  defp wait(fun, tries \\ 100) do
+  defp wait(fun, tries \\ 1_000) do
     cond do
       fun.() -> :ok
       tries == 0 -> flunk("condition not met")

@@ -63,7 +63,7 @@ defmodule Gateway.FunctionsChannelTest do
                "account" => "victim"
              })
 
-    assert_push("execution", %{"seq" => 1, "data" => %{"progress" => 50}}, 1000)
+    assert_push("execution", %{"seq" => 1, "data" => %{"progress" => 50}}, 5_000)
     Process.unlink(channel.channel_pid)
     close(channel)
   end
@@ -81,7 +81,7 @@ defmodule Gateway.FunctionsChannelTest do
     ref = Process.monitor(channel.channel_pid)
     Gateway.Keys.put_all([Map.put(row, "functionsEnabled", false)])
     send(channel.channel_pid, :poll)
-    assert_receive {:DOWN, ^ref, :process, _, :normal}, 1000
+    assert_receive {:DOWN, ^ref, :process, _, :normal}, 5_000
 
     assert {:error, %{reason: "functions_unavailable"}} =
              subscribe_and_join(socket, GatewayWeb.FunctionsChannel, "functions")

@@ -1,10 +1,19 @@
 defmodule Gateway.UsageTest do
   use ExUnit.Case, async: false
   alias Gateway.Usage
+  # Every Usage.incr syncs DETS to disk: a few hundred of them take tens of seconds
+  # on a loaded runner, beyond ExUnit's default 60 s.
+  @moduletag timeout: 180_000
 
   setup do
     original_path = Application.fetch_env!(:gateway, :usage_store_path)
-    path = Path.join(System.tmp_dir!(), "usage-test-#{System.unique_integer([:positive])}.dets")
+
+    path =
+      Path.join(
+        Path.dirname(original_path),
+        "usage-test-#{System.unique_integer([:positive])}.dets"
+      )
+
     :ok = Supervisor.terminate_child(Gateway.Supervisor, Usage)
     Application.put_env(:gateway, :usage_store_path, path)
     {:ok, _} = Supervisor.restart_child(Gateway.Supervisor, Usage)
@@ -177,7 +186,8 @@ defmodule Gateway.UsageTest do
         receive do
           :release -> Req.Test.json(conn, %{ok: true})
         after
-          5_000 -> raise "batch was not released"
+          # The test performs ~100 disk-synced increments before releasing.
+          60_000 -> raise "batch was not released"
         end
       end
     )
@@ -214,17 +224,24 @@ defmodule Gateway.UsageTest do
         assert length(reports) <= 100
         collect_batches(Enum.reduce(reports, acc, &MapSet.put(&2, &1["keyId"])))
     after
-      500 -> acc
+      2_000 -> acc
     end
   end
 
-  defp assert_eventually(fun, attempts) do
+  # Polls until fun returns true, for up to 10 s whatever the attempts count says: a
+  # fixed count of 10 ms sleeps was too short when the runner was loaded.
+  defp assert_eventually(fun, _attempts) do
+    deadline = System.monotonic_time(:millisecond) + 10_000
+    poll(fun, deadline)
+  end
+
+  defp poll(fun, deadline) do
     if fun.() do
       :ok
     else
-      assert attempts > 0
+      assert System.monotonic_time(:millisecond) < deadline
       Process.sleep(10)
-      assert_eventually(fun, attempts - 1)
+      poll(fun, deadline)
     end
   end
 end

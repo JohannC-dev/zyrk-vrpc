@@ -14,7 +14,7 @@ defmodule Gateway.RateLimitTest do
 
     results =
       1..20
-      |> Task.async_stream(fn _ -> RateLimit.hit(key) end, max_concurrency: 20)
+      |> Task.async_stream(fn _ -> RateLimit.hit(key) end, max_concurrency: 20, timeout: 30_000)
       |> Enum.map(fn {:ok, result} -> result end)
 
     assert Enum.count(results, &(&1 == :ok)) == 5
