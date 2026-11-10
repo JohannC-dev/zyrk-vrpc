@@ -78,7 +78,10 @@ assert tunables == {'FUNRUN_MAX_SANDBOXES', 'FUNRUN_MAX_RUNNING', 'FUNRUN_SANDBO
                     'FUNRUN_REPLAY_CONCURRENT', 'FUNRUN_REPLAY_GLOBAL', 'FUNRUN_REPLAY_PARALLEL',
                     'FUNRUN_REPLAY_MAX_WINDOW_MS', 'FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS', 'FUNRUN_REPLAY_MAX_MINTS',
                     'FUNRUN_REPLAY_CPU_MS', 'FUNRUN_REPLAY_READ_MB', 'FUNRUN_REPLAY_MAX_DELIVERIES', 'FUNRUN_REPLAY_MAX_EVENTS',
-                    'FUNRUN_REPLAY_SOURCE_WAIT_MS',
+                    'FUNRUN_REPLAY_SOURCE_WAIT_MS', 'FUNRUN_REPLAY_MAX_DURATION_MS', 'FUNRUN_REPLAY_FEED_MB',
+                    'FUNRUN_REPLAY_FEED_ACCOUNT_MB', 'FUNRUN_REPLAY_FEED_WAIT_MS', 'FUNRUN_SANDBOX_HOLD_MS',
+                    'FUNRUN_ACCOUNT_OPS_PER_SEC', 'FUNRUN_STORAGE_DURABLE_RESERVE_GB', 'FUNRUN_STORAGE_ACCOUNT_IO_MBPS',
+                    'FUNRUN_STORAGE_HTTP_PER_ACCOUNT', 'FUNRUN_STORAGE_HTTP_GLOBAL', 'FUNRUN_STORAGE_HTTP_MIN_KBPS',
                     'FUNRUN_EXPORT_DAILY_MB', 'FUNRUN_EXPORT_DAILY_READ_S', 'FUNRUN_EXPORT_GLOBAL',
                     'FUNRUN_EXPORT_MAX_HOURS', 'FUNRUN_EXPORT_MAX_MB', 'FUNRUN_EXPORT_READ_MS'}, tunables
 # Every tunable funrun reads (main.rs, export.rs) is in the compose, with the
@@ -94,7 +97,13 @@ expected = {'FUNRUN_REPLAY_CONCURRENT': '2', 'FUNRUN_REPLAY_GLOBAL': '3',
             'FUNRUN_REPLAY_MAX_EVENTS': '10000000',
             'FUNRUN_REPLAY_SOURCE_WAIT_MS': '1800000', 'FUNRUN_EXPORT_DAILY_MB': '4096',
             'FUNRUN_EXPORT_DAILY_READ_S': '1800', 'FUNRUN_EXPORT_GLOBAL': '4', 'FUNRUN_EXPORT_MAX_HOURS': '48',
-            'FUNRUN_EXPORT_MAX_MB': '64', 'FUNRUN_EXEC_EVENT_INPUT_KB': '128', 'FUNRUN_EXPORT_READ_MS': '8000'}
+            'FUNRUN_EXPORT_MAX_MB': '64', 'FUNRUN_EXEC_EVENT_INPUT_KB': '128', 'FUNRUN_EXPORT_READ_MS': '8000',
+            'FUNRUN_REPLAY_MAX_DURATION_MS': '1800000', 'FUNRUN_REPLAY_FEED_MB': '16',
+            'FUNRUN_REPLAY_FEED_ACCOUNT_MB': '32', 'FUNRUN_REPLAY_FEED_WAIT_MS': '120000',
+            'FUNRUN_SANDBOX_HOLD_MS': '120000', 'FUNRUN_ACCOUNT_OPS_PER_SEC': '2000',
+            'FUNRUN_STORAGE_DISK_CAP_GB': '50', 'FUNRUN_STORAGE_DURABLE_RESERVE_GB': '5',
+            'FUNRUN_STORAGE_ACCOUNT_IO_MBPS': '64', 'FUNRUN_STORAGE_HTTP_PER_ACCOUNT': '4',
+            'FUNRUN_STORAGE_HTTP_GLOBAL': '32', 'FUNRUN_STORAGE_HTTP_MIN_KBPS': '64'}
 assert {k: defaults[k] for k in expected} == expected, defaults
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']
@@ -125,9 +134,21 @@ mem_limit = size_bytes(defaults['FUNRUN_MEM_LIMIT'])
 assert int(runtime['mem_limit']) == mem_limit == int(runtime['memswap_limit']), runtime['mem_limit']
 # The live index tmpfs is charged to the container's memory cgroup.
 live_tmpfs = next(size_bytes(t.split('size=')[1].split(',')[0]) for t in runtime['tmpfs'] if t.startswith('/run/funrun-live:'))
-assert sandboxes * sandbox_rss + live_tmpfs <= mem_limit, (
-    f'FUNRUN_MAX_SANDBOXES x FUNRUN_SANDBOX_RSS_BYTES + live index ({sandboxes} x {sandbox_rss} + {live_tmpfs}) '
-    f'exceeds FUNRUN_MEM_LIMIT ({mem_limit})')
+# Every tmpfs, plus what funrun keeps for itself (isolation::ORCHESTRATOR_MEMORY_BYTES):
+# the rule funrun checks at start against its cgroup's memory.max.
+tmpfs_total = sum(size_bytes(t.split('size=')[1].split(',')[0]) for t in runtime['tmpfs'])
+orchestrator = int(re.search(r'ORCHESTRATOR_MEMORY_BYTES: u64 = (\d+) << 20',
+                             (root / 'crates/funrun/src/isolation.rs').read_text()).group(1)) << 20
+assert sandboxes * sandbox_rss + tmpfs_total + orchestrator <= mem_limit, (
+    f'FUNRUN_MAX_SANDBOXES x FUNRUN_SANDBOX_RSS_BYTES + tmpfs + orchestrator ({sandboxes} x {sandbox_rss} + '
+    f'{tmpfs_total} + {orchestrator}) exceeds FUNRUN_MEM_LIMIT ({mem_limit})')
+assert live_tmpfs <= tmpfs_total
+# The orchestrator is the last the kernel kills (sandboxes raise theirs to 1000).
+assert int(runtime['oom_score_adj']) <= -500, runtime.get('oom_score_adj')
+# Storage requests never take every connection, durable keeps its reserve.
+assert int(defaults['FUNRUN_STORAGE_HTTP_GLOBAL']) < 64
+assert int(defaults['FUNRUN_STORAGE_DURABLE_RESERVE_GB']) < int(defaults['FUNRUN_STORAGE_DISK_CAP_GB'])
+assert int(defaults['FUNRUN_REPLAY_FEED_MB']) <= int(defaults['FUNRUN_REPLAY_FEED_ACCOUNT_MB'])
 heap = int(defaults['FUNRUN_EXEC_HEAP_MB']) << 20
 assert heap < sandbox_rss
 assert int(defaults['FUNRUN_REPLAY_PARALLEL']) < int(defaults['FUNRUN_ACCOUNT_PARALLEL'])

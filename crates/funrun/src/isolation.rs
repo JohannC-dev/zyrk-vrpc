@@ -196,6 +196,62 @@ impl AccountIsolation for AccountUsers {
     }
 }
 
+/// `oom_score_adj` of every sandbox process: the first the kernel kills.
+const SANDBOX_OOM_SCORE_ADJ: &[u8] = b"1000";
+
+/// Memory kept for the orchestrator itself (its database, HTTP, replays'
+/// feeds) next to the sandboxes and the tmpfs.
+pub const ORCHESTRATOR_MEMORY_BYTES: u64 = 256 << 20;
+
+/// Checks that the container's memory (`limit`, cgroup `memory.max`) holds
+/// every sandbox at its cap, the tmpfs mounts (charged to the container)
+/// and the orchestrator; the message says what to change.
+pub fn check_memory_budget(
+    limit: u64,
+    sandboxes: usize,
+    rss_bytes: u64,
+    tmpfs_bytes: u64,
+) -> Result<(), String> {
+    let needed = (sandboxes as u64)
+        .saturating_mul(rss_bytes)
+        .saturating_add(tmpfs_bytes)
+        .saturating_add(ORCHESTRATOR_MEMORY_BYTES);
+    if needed > limit {
+        return Err(format!(
+            "the container has {} MiB of memory but FUNRUN_MAX_SANDBOXES ({sandboxes}) x \
+             FUNRUN_SANDBOX_RSS_BYTES ({} MiB) + tmpfs ({} MiB) + {} MiB for the orchestrator \
+             need {} MiB: lower FUNRUN_MAX_SANDBOXES or FUNRUN_SANDBOX_RSS_BYTES, or raise FUNRUN_MEM_LIMIT",
+            limit >> 20,
+            rss_bytes >> 20,
+            tmpfs_bytes >> 20,
+            ORCHESTRATOR_MEMORY_BYTES >> 20,
+            needed >> 20
+        ));
+    }
+    Ok(())
+}
+
+/// `memory.max` of the cgroup at `root`, when it is a number (`max`: none).
+pub fn memory_limit(root: &Path) -> Option<u64> {
+    std::fs::read_to_string(root.join("memory.max"))
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Size of the tmpfs mounted at `dir` (0 for another file system).
+pub fn tmpfs_bytes(dir: &Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return 0;
+    };
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` is a valid C string and `stat` a writable statfs.
+    if unsafe { libc::statfs(path.as_ptr(), &mut stat) } != 0 || stat.f_type != libc::TMPFS_MAGIC {
+        return 0;
+    }
+    (stat.f_blocks as u64).saturating_mul(stat.f_bsize as u64)
+}
+
 /// In the child, before `exec`: join the cgroup (while still allowed to),
 /// drop supplementary groups, then become `uid:uid` for real, effective and
 /// saved ids. The orchestrator's capabilities are not passed on: the sandbox
@@ -214,6 +270,19 @@ fn enter(procs: Option<RawFd>, uid: u32) -> io::Result<()> {
             && libc::write(fd, b"0".as_ptr().cast(), 1) != 1
         {
             return Err(io::Error::last_os_error());
+        }
+        // Killed first when the container runs out of memory (the
+        // orchestrator runs with a low `oom_score_adj`, compose): raised
+        // while still allowed to write it (best effort).
+        let path = b"/proc/self/oom_score_adj\0";
+        let fd = libc::open(path.as_ptr().cast(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            let _ = libc::write(
+                fd,
+                SANDBOX_OOM_SCORE_ADJ.as_ptr().cast(),
+                SANDBOX_OOM_SCORE_ADJ.len(),
+            );
+            libc::close(fd);
         }
         let current = libc::getuid() == uid
             && libc::geteuid() == uid
@@ -544,6 +613,17 @@ mod tests {
                        "seccomp": true, "uid": 7, "gid": 7},
             "probe": probe,
         })
+    }
+
+    #[test]
+    fn the_memory_budget_holds_the_sandboxes_the_tmpfs_and_the_orchestrator() {
+        let gib = 1u64 << 30;
+        // The compose defaults: 2 x 2 GiB + 528 MiB of tmpfs in 6 GiB.
+        assert!(check_memory_budget(6 * gib, 2, 2 * gib, 528 << 20).is_ok());
+        // 4 x 2 GiB + tmpfs do not fit 6 GiB: refused, with what to change.
+        let e = check_memory_budget(6 * gib, 4, 2 * gib, 528 << 20).unwrap_err();
+        assert!(e.contains("FUNRUN_MAX_SANDBOXES (4)"), "{e}");
+        assert!(check_memory_budget(9 * gib, 4, 2 * gib, 528 << 20).is_ok());
     }
 
     #[test]

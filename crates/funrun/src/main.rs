@@ -222,6 +222,22 @@ async fn main() {
     replay.max_events = number("FUNRUN_REPLAY_MAX_EVENTS", replay.max_events);
     replay.parallel = number("FUNRUN_REPLAY_PARALLEL", replay.parallel);
     replay.source_wait_ms = number("FUNRUN_REPLAY_SOURCE_WAIT_MS", replay.source_wait_ms);
+    replay.max_duration_ms = number("FUNRUN_REPLAY_MAX_DURATION_MS", replay.max_duration_ms);
+    // Emits and results waiting to be read: per replay, per account (MiB).
+    replay.feed.replay_bytes =
+        number("FUNRUN_REPLAY_FEED_MB", replay.feed.replay_bytes >> 20) << 20;
+    replay.feed.account_bytes = number(
+        "FUNRUN_REPLAY_FEED_ACCOUNT_MB",
+        replay.feed.account_bytes >> 20,
+    ) << 20;
+    replay.feed.wait_ms = number("FUNRUN_REPLAY_FEED_WAIT_MS", replay.feed.wait_ms);
+    if replay.max_duration_ms == 0 || replay.feed.replay_bytes == 0 {
+        fatal("FUNRUN_REPLAY_MAX_DURATION_MS and FUNRUN_REPLAY_FEED_MB must be > 0");
+    }
+    if replay.feed.account_bytes < replay.feed.replay_bytes {
+        fatal("FUNRUN_REPLAY_FEED_ACCOUNT_MB must be >= FUNRUN_REPLAY_FEED_MB");
+    }
+    options.ops_per_sec = number("FUNRUN_ACCOUNT_OPS_PER_SEC", options.ops_per_sec);
     let account = &mut options.account;
     account.parallel_executions = number("FUNRUN_ACCOUNT_PARALLEL", account.parallel_executions);
     account.queued_executions = number("FUNRUN_ACCOUNT_QUEUED", account.queued_executions);
@@ -281,6 +297,32 @@ async fn main() {
         number("FUNRUN_STORAGE_DISK_CAP_GB", storage.disk_cap_bytes >> 30) << 30;
     storage.min_free_bytes =
         number("FUNRUN_STORAGE_MIN_FREE_GB", storage.min_free_bytes >> 30) << 30;
+    storage.durable_reserve_bytes = number(
+        "FUNRUN_STORAGE_DURABLE_RESERVE_GB",
+        storage.durable_reserve_bytes >> 30,
+    ) << 30;
+    storage.account_io_bytes_per_sec = number(
+        "FUNRUN_STORAGE_ACCOUNT_IO_MBPS",
+        storage.account_io_bytes_per_sec >> 20,
+    ) << 20;
+    storage.http_per_account = number("FUNRUN_STORAGE_HTTP_PER_ACCOUNT", storage.http_per_account);
+    storage.http_global = number("FUNRUN_STORAGE_HTTP_GLOBAL", storage.http_global);
+    storage.http_min_bytes_per_sec = number(
+        "FUNRUN_STORAGE_HTTP_MIN_KBPS",
+        storage.http_min_bytes_per_sec >> 10,
+    ) << 10;
+    if storage.durable_reserve_bytes >= storage.disk_cap_bytes {
+        fatal("FUNRUN_STORAGE_DURABLE_RESERVE_GB must be below FUNRUN_STORAGE_DISK_CAP_GB");
+    }
+    // Storage requests never take every connection (64): others get the rest.
+    if storage.http_per_account == 0
+        || storage.http_global == 0
+        || storage.http_global >= HttpLimits::default().max_connections
+    {
+        fatal(
+            "FUNRUN_STORAGE_HTTP_PER_ACCOUNT must be > 0 and FUNRUN_STORAGE_HTTP_GLOBAL between 1 and 63",
+        );
+    }
     options.exec.storage_bytes =
         number("FUNRUN_EXEC_STORAGE_MB", options.exec.storage_bytes >> 20) << 20;
     let storage = &options.storage;
@@ -357,6 +399,31 @@ async fn main() {
     }
     let max_processes = number("FUNRUN_MAX_SANDBOXES", 16usize);
     let rss_bytes = options.account.sandbox_rss_bytes;
+    // Every sandbox at its cap, the tmpfs mounts and the orchestrator fit
+    // the container's memory, or the service does not start.
+    if cgroup_root != "off"
+        && let Some(limit) = isolation::memory_limit(std::path::Path::new(&cgroup_root))
+    {
+        let tmpfs: u64 = [
+            var("FUNRUN_LIVE_INDEX_DIR", ""),
+            var("FUNRUN_RUN_DIR", "/tmp/funrun"),
+        ]
+        .iter()
+        .filter(|d| !d.is_empty())
+        .map(|d| {
+            let dir = PathBuf::from(d);
+            isolation::tmpfs_bytes(dir.parent().filter(|_| !dir.exists()).unwrap_or(&dir))
+        })
+        .sum();
+        if let Err(message) = isolation::check_memory_budget(limit, max_processes, rss_bytes, tmpfs)
+        {
+            if allow_weak {
+                log_event("warning", &[("message", &message)]);
+            } else {
+                fatal(&message);
+            }
+        }
+    }
     let accounts = account_users(max_processes, rss_bytes, allow_weak);
     // Production: no sandbox without its network namespace.
     let netns = if allow_weak {
@@ -373,6 +440,7 @@ async fn main() {
         parallel: options.account.parallel_executions,
         rss_bytes,
         idle_ms: number("FUNRUN_SANDBOX_IDLE_MS", 300_000),
+        hold_ms: number("FUNRUN_SANDBOX_HOLD_MS", 120_000),
         start_timeout_ms: funrun_proto::ipc::READY_TIMEOUT_MS,
         rss_sample_ms: 50,
         allow_weak_isolation: allow_weak,

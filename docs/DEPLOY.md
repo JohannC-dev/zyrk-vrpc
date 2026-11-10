@@ -263,6 +263,8 @@ pour ne jamais déployer rust sans funrun).
    | `FUNRUN_MAX_RUNNING` (16) | exécutions en même temps, tous comptes confondus |
    | `FUNRUN_SANDBOX_RSS_BYTES` (2147483648) | mémoire max d'un processus de compte |
    | `FUNRUN_SANDBOX_IDLE_MS` (300000) | arrêt d'un processus de compte inactif |
+   | `FUNRUN_SANDBOX_HOLD_MS` (120000) | un processus occupé sans pause depuis ce temps est repris pour un autre compte qui attend (ses exécutions sont relancées, `sandbox_preempted`) |
+   | `FUNRUN_ACCOUNT_OPS_PER_SEC` (2000) | opérations `ctx` par seconde d'un compte qui touchent la base ou le disque (état, emit, jobs, stockage) ; au-delà, elles attendent |
    | `FUNRUN_ACCOUNT_PARALLEL` (8) | exécutions en même temps pour un compte (2 à 64) |
    | `FUNRUN_ACCOUNT_QUEUED` (1000) | exécutions en file pour un compte |
    | `FUNRUN_WORKFLOW_CPU_MS` (60000) | CPU total d'un workflow, enfants compris |
@@ -280,19 +282,27 @@ pour ne jamais déployer rust sans funrun).
    | `FUNRUN_STORAGE_MAX_OBJECTS` (100000) | objets par espace et par compte (borne l'index et les inodes) |
    | `FUNRUN_STORAGE_MIN_OBJECT_BYTES` (4096) | quota minimal compté par objet, plus sa clé et ses métadonnées |
    | `FUNRUN_STORAGE_MAX_OBJECT_MB` (64) | plus gros objet stocké |
-   | `FUNRUN_STORAGE_DISK_CAP_GB` (100), `FUNRUN_STORAGE_MIN_FREE_GB` (10) | plafond de tout le stockage utilisateur, et place libre minimale du volume : au-delà, les écritures échouent (`storage_full`) |
+   | `FUNRUN_STORAGE_DISK_CAP_GB` (50), `FUNRUN_STORAGE_MIN_FREE_GB` (10) | plafond de tout le stockage utilisateur, et place libre minimale du volume : au-delà, les écritures échouent (`storage_full`) ; au-delà de 90 % du plafond, journal `storage_near_cap` et `nearCap` dans le snapshot admin |
+   | `FUNRUN_STORAGE_DURABLE_RESERVE_GB` (5) | part du plafond gardée pour `durable` : `short` et `long` s'arrêtent avant, `durable` reste écrivable |
+   | `FUNRUN_STORAGE_ACCOUNT_IO_MBPS` (64) | débit de lecture + écriture du stockage d'un compte (fonctions et HTTP) ; au-delà, les opérations attendent (5 s au plus, puis `storage_rate_limited`) |
+   | `FUNRUN_STORAGE_HTTP_PER_ACCOUNT` (4), `FUNRUN_STORAGE_HTTP_GLOBAL` (32) | requêtes HTTP de stockage en même temps, par compte et en tout (< 64 connexions) ; au-delà, 429 `storage_busy` |
+   | `FUNRUN_STORAGE_HTTP_MIN_KBPS` (64) | débit minimal d'un envoi ou d'un téléchargement HTTP après 10 s : plus lent, il est coupé |
+   | `FUNRUN_REPLAY_MAX_DURATION_MS` (1800000) | durée réelle maximale d'un replay, attentes comprises |
+   | `FUNRUN_REPLAY_FEED_MB` (16), `FUNRUN_REPLAY_FEED_ACCOUNT_MB` (32), `FUNRUN_REPLAY_FEED_WAIT_MS` (120000) | emits et résultats d'un replay en attente de lecture, par replay et par compte ; sans lecture pendant ce délai, le replay échoue (`replay_feed_full`) |
    | `FUNRUN_MEM_LIMIT` (6g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |
 
    **Règle mémoire** : garder `FUNRUN_MEM_LIMIT` ≥ `FUNRUN_MAX_SANDBOXES` ×
-   `FUNRUN_SANDBOX_RSS_BYTES` + 0,5 Go (le tmpfs de l'index du direct compte
-   dans la mémoire du conteneur). Par défaut : 2 × 2 Gio + 0,5 Gio ≤ 6 Go.
-   Pour 4 comptes actifs à la fois : `FUNRUN_MAX_SANDBOXES=4` **et**
-   `FUNRUN_MEM_LIMIT=9g` (si l'hôte a cette mémoire libre). funrun ne vérifie
-   pas cette règle au démarrage : une valeur incohérente laisse le noyau tuer
-   un processus quelconque du conteneur (parfois l'orchestrateur) quand les
-   sandboxes se remplissent. `python3 scripts/test-deployment.py` la vérifie
-   pour les valeurs par défaut ; la vérifier à la main pour celles posées dans
-   Coolify.
+   `FUNRUN_SANDBOX_RSS_BYTES` + les tmpfs (0,5 Gio d'index du direct + 16 Mio
+   de `/tmp`, comptés dans la mémoire du conteneur) + 256 Mio pour
+   l'orchestrateur. Par défaut : 2 × 2 Gio + 0,53 Gio + 0,25 Gio ≤ 6 Go. Pour
+   4 comptes actifs à la fois : `FUNRUN_MAX_SANDBOXES=4` **et**
+   `FUNRUN_MEM_LIMIT=9g` (si l'hôte a cette mémoire libre). funrun vérifie
+   cette règle au démarrage (il lit `memory.max` de son cgroup) et **refuse de
+   démarrer** si elle est fausse (journal `fatal` avec la valeur à changer).
+   Le compose pose `oom_score_adj: -900` sur le conteneur et chaque sandbox
+   remonte le sien à 1000 : si la mémoire manque quand même, le noyau tue une
+   sandbox, jamais l'orchestrateur. `python3 scripts/test-deployment.py`
+   vérifie la même règle pour les valeurs par défaut.
 
    Le volume de données `funrun-data` (base SQLite `/data/funrun/funrun.sqlite`)
    est créé par le compose ; rien à préparer. `FUNRUN_VERSION` (affichée sur
@@ -316,7 +326,8 @@ pour ne jamais déployer rust sans funrun).
    `durable`), soit **155 GiB pour 100 comptes pleins**, dont 5 GiB qui ne
    partent jamais d'eux-mêmes (`durable`, à sauvegarder avec le volume) ; en pratique `short` se vide 24 h
    après la dernière écriture. Le plafond `FUNRUN_STORAGE_DISK_CAP_GB`
-   (100 GiB par défaut) et la place libre minimale
+   (50 GiB par défaut, dont 5 GiB réservés à `durable` ; le disque entier du
+   serveur fait 200 Go, THP2 compris) et la place libre minimale
    (`FUNRUN_STORAGE_MIN_FREE_GB`, 10 GiB) protègent le disque de l'hôte (qui
    porte aussi THP2) : régler le plafond sur la place réellement libre. Pour un
    volume dédié, monter un autre volume sur `/data/funrun/storage` (ou changer

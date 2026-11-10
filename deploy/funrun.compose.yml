@@ -26,8 +26,10 @@ services:
       FUNRUN_LIVE_INDEX_DIR: /run/funrun-live
       # --- Capacity of the service. Keep FUNRUN_MEM_LIMIT >=
       # FUNRUN_MAX_SANDBOXES x FUNRUN_SANDBOX_RSS_BYTES + 512 MiB (live index
-      # tmpfs, charged to the container): 2 x 2 GiB + 0.5 GiB <= 6 GiB. funrun
-      # does not check it; scripts/test-deployment.py checks the defaults.
+      # tmpfs, charged to the container) + /tmp + 256 MiB for the orchestrator:
+      # 2 x 2 GiB + 0.5 GiB + 16 MiB + 256 MiB <= 6 GiB. funrun refuses to
+      # start otherwise (it reads its cgroup memory.max); scripts/test-deployment.py
+      # checks the defaults.
       # 4 sandboxes need FUNRUN_MEM_LIMIT=9g.
       # Account sandbox processes alive at once (one per active account).
       FUNRUN_MAX_SANDBOXES: ${FUNRUN_MAX_SANDBOXES:-2}
@@ -37,11 +39,17 @@ services:
       FUNRUN_SANDBOX_RSS_BYTES: ${FUNRUN_SANDBOX_RSS_BYTES:-2147483648}
       # An idle account sandbox is stopped after this long (ms).
       FUNRUN_SANDBOX_IDLE_MS: ${FUNRUN_SANDBOX_IDLE_MS:-300000}
+      # A sandbox busy without a break for this long (ms) goes to another
+      # account that waits for one (its executions are retried).
+      FUNRUN_SANDBOX_HOLD_MS: ${FUNRUN_SANDBOX_HOLD_MS:-120000}
       # --- Per account.
       # Executions of one account at once (grids), 2..64.
       FUNRUN_ACCOUNT_PARALLEL: ${FUNRUN_ACCOUNT_PARALLEL:-8}
       # Queued executions of one account before new ones are refused.
       FUNRUN_ACCOUNT_QUEUED: ${FUNRUN_ACCOUNT_QUEUED:-1000}
+      # Host operations per second of one account that reach the store or
+      # the disk (state, emits, jobs, storage), all executions together.
+      FUNRUN_ACCOUNT_OPS_PER_SEC: ${FUNRUN_ACCOUNT_OPS_PER_SEC:-2000}
       # CPU of one workflow, every attempt and child included (ms).
       FUNRUN_WORKFLOW_CPU_MS: ${FUNRUN_WORKFLOW_CPU_MS:-60000}
       # History read time (CPU spent serving reads, ms) and read volume (MiB)
@@ -80,8 +88,17 @@ services:
       FUNRUN_STORAGE_MAX_OBJECT_MB: ${FUNRUN_STORAGE_MAX_OBJECT_MB:-64}
       # All accounts together (GiB): writes are refused (storage_full) beyond,
       # or when the volume has less than FUNRUN_STORAGE_MIN_FREE_GB free.
-      FUNRUN_STORAGE_DISK_CAP_GB: ${FUNRUN_STORAGE_DISK_CAP_GB:-100}
+      FUNRUN_STORAGE_DISK_CAP_GB: ${FUNRUN_STORAGE_DISK_CAP_GB:-50}
       FUNRUN_STORAGE_MIN_FREE_GB: ${FUNRUN_STORAGE_MIN_FREE_GB:-10}
+      # Of the cap, kept for the durable area (short and long stop before it).
+      FUNRUN_STORAGE_DURABLE_RESERVE_GB: ${FUNRUN_STORAGE_DURABLE_RESERVE_GB:-5}
+      # Storage bytes one account reads and writes per second (MiB/s).
+      FUNRUN_STORAGE_ACCOUNT_IO_MBPS: ${FUNRUN_STORAGE_ACCOUNT_IO_MBPS:-64}
+      # HTTP storage requests at once: per account, all accounts (< 64
+      # connections), and the slowest transfer kept (KiB/s).
+      FUNRUN_STORAGE_HTTP_PER_ACCOUNT: ${FUNRUN_STORAGE_HTTP_PER_ACCOUNT:-4}
+      FUNRUN_STORAGE_HTTP_GLOBAL: ${FUNRUN_STORAGE_HTTP_GLOBAL:-32}
+      FUNRUN_STORAGE_HTTP_MIN_KBPS: ${FUNRUN_STORAGE_HTTP_MIN_KBPS:-64}
       # --- History replays of subscriptions (docs/FUNCTIONS.md, « Rejouer
       # l'historique »). Per account at once (no daily quota); all accounts.
       FUNRUN_REPLAY_CONCURRENT: ${FUNRUN_REPLAY_CONCURRENT:-2}
@@ -99,6 +116,13 @@ services:
       FUNRUN_REPLAY_MAX_EVENTS: ${FUNRUN_REPLAY_MAX_EVENTS:-10000000}
       # Longest wait for token-api to prepare one page of history (ms).
       FUNRUN_REPLAY_SOURCE_WAIT_MS: ${FUNRUN_REPLAY_SOURCE_WAIT_MS:-1800000}
+      # Longest wall-clock time of one replay, waits included (ms).
+      FUNRUN_REPLAY_MAX_DURATION_MS: ${FUNRUN_REPLAY_MAX_DURATION_MS:-1800000}
+      # Emits and results waiting for their user (MiB): per replay, per
+      # account; a replay not read for FUNRUN_REPLAY_FEED_WAIT_MS fails.
+      FUNRUN_REPLAY_FEED_MB: ${FUNRUN_REPLAY_FEED_MB:-16}
+      FUNRUN_REPLAY_FEED_ACCOUNT_MB: ${FUNRUN_REPLAY_FEED_ACCOUNT_MB:-32}
+      FUNRUN_REPLAY_FEED_WAIT_MS: ${FUNRUN_REPLAY_FEED_WAIT_MS:-120000}
       # --- History export for local runs (zyrk export). Per account and UTC
       # day: bytes (MiB) and read time (s); reads at once, all accounts.
       FUNRUN_EXPORT_DAILY_MB: ${FUNRUN_EXPORT_DAILY_MB:-4096}
@@ -138,6 +162,9 @@ services:
     cgroup: private
     # ~ FUNRUN_MAX_SANDBOXES x (FUNRUN_ACCOUNT_PARALLEL + 4) threads: raise it with them.
     pids_limit: 512
+    # The orchestrator and the live index are the last the kernel kills;
+    # each sandbox raises its own score to 1000 (killed first).
+    oom_score_adj: -900
     mem_limit: ${FUNRUN_MEM_LIMIT:-6g}
     memswap_limit: ${FUNRUN_MEM_LIMIT:-6g}
     cpus: ${FUNRUN_CPUS:-4}
