@@ -25,13 +25,12 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::engine::Engine;
-use crate::error::{
-    Error, Failure, Fault, Kind, Result, fault, fault_msg, invalid, kinds, log_event,
-};
+use crate::error::{Error, Failure, Fault, Kind, Result, fault, fault_msg, invalid, kinds};
 use crate::model::{
     Job, JobStatus, NewJob, Program, StoredSubscription, Usage, decode_subscription, derived_id,
     is_execution_id, is_name, json_bytes, now_ms, sha256_hex,
 };
+use crate::monitor::Ending;
 use crate::policy::{self, Reservation};
 use crate::sandbox::{ExecEvent, Sandbox, failure_fault};
 use crate::store::Charge;
@@ -218,16 +217,50 @@ fn record_start_failure(engine: &Engine, job: &Job, started_ms: i64, reason: Fau
             reason.0.clone(),
         )
     });
-    if let Err(error) = result {
-        log_event(
-            "execution_record_error",
-            &[("execution", &job.id), ("message", &error.to_string())],
-        );
-    }
+    observe_failure(engine, job, &usage, &reason, result);
     engine.job_changed();
 }
 
-/// Transaction body: records the failure unless the job is no longer running.
+/// Counts a failed attempt in the monitor once its record committed (or
+/// could not be written: an incident).
+fn observe_failure(
+    engine: &Engine,
+    job: &Job,
+    usage: &Usage,
+    reason: &Fault,
+    recorded: Result<Ending>,
+) {
+    let outcome = match recorded {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            engine.monitor.incident(
+                "execution_record_error",
+                Some(&job.account),
+                &[("execution", &job.id), ("message", &error.to_string())],
+            );
+            Ending::of(&reason.0)
+        }
+    };
+    // Cancelled in the store while it failed for another reason.
+    let code = if outcome == Ending::Cancelled && reason.kind() != Kind::Permission {
+        "cancelled"
+    } else {
+        reason.code()
+    };
+    engine.monitor.attempt(
+        &job.account,
+        &job.program,
+        &job.id,
+        outcome,
+        Some(code),
+        usage.cpu_ms,
+        usage.read_ms,
+    );
+}
+
+/// Transaction body: records the failure unless the job is no longer
+/// running (cancelled meanwhile: only measured, as cancelled). Returns the
+/// outcome measured.
 fn fail_running(
     s: &crate::store::Store,
     engine: &Engine,
@@ -235,22 +268,26 @@ fn fail_running(
     usage: Usage,
     output_before: u64,
     failure: Failure,
-) -> Result<()> {
+) -> Result<Ending> {
     let now = now_ms();
+    let output = usage.output_bytes.saturating_sub(output_before);
     if s.job(&job.account, &job.id)?.map(|j| j.status) != Some(JobStatus::Running) {
-        return Ok(());
+        s.measure(&job.account, &usage, output, Ending::Cancelled)?;
+        return Ok(Ending::Cancelled);
     }
     if failure.kind == Kind::Infrastructure && failure.code == "runtime_failure" {
-        log_event("runtime_failure", &[("execution", &job.id)]);
+        engine.monitor.incident(
+            "runtime_failure",
+            Some(&job.account),
+            &[("execution", &job.id)],
+        );
     }
-    s.measure(
-        &job.account,
-        &usage,
-        usage.output_bytes.saturating_sub(output_before),
-    )?;
+    let outcome = Ending::of(&failure);
+    s.measure(&job.account, &usage, output, outcome)?;
     let mut failed = job.clone();
     failed.usage = usage;
-    policy::fail_job(s, &engine.options, &failed, failure, now)
+    policy::fail_job(s, &engine.options, &failed, failure, now)?;
+    Ok(outcome)
 }
 
 /// Program, limit and infrastructure faults are answered to guest code with
@@ -628,7 +665,9 @@ impl Attempt {
             ))?;
             s.set_job_spawn(&job.account, &id, &spawn)?;
             Ok(true)
-        })?;
+        });
+        let inserted =
+            inserted.inspect_err(|error| self.engine.refused(&job.account, &job.program, error))?;
         if inserted {
             self.engine.job_changed();
         }
@@ -733,7 +772,18 @@ impl Attempt {
         let unsettled = self.unsettled;
         let committed = engine.db.tx(|s| self.record(s, &value));
         match committed {
-            Ok(()) => self.engine.job_changed(),
+            Ok(outcome) => {
+                engine.monitor.attempt(
+                    &self.job.account,
+                    &self.job.program,
+                    &self.job.id,
+                    outcome,
+                    (outcome == Ending::Cancelled).then_some("cancelled"),
+                    self.usage.cpu_ms,
+                    self.usage.read_ms,
+                );
+                self.engine.job_changed()
+            }
             Err(error) => {
                 // The rolled-back transaction settled nothing: settle in the failure.
                 self.unsettled = unsettled;
@@ -782,13 +832,20 @@ impl Attempt {
     }
 
     /// The commit's checks and writes; runs inside the commit transaction.
-    fn record(&mut self, s: &crate::store::Store, value: &Value) -> Result<()> {
+    /// Returns the outcome measured.
+    fn record(&mut self, s: &crate::store::Store, value: &Value) -> Result<Ending> {
         let options = self.engine.options.clone();
         let job = self.job.clone();
         self.settle(s)?;
         if s.job(&job.account, &job.id)?.map(|j| j.status) != Some(JobStatus::Running) {
             // Cancelled meanwhile (its children went with it).
-            return Ok(());
+            self.usage.wall_ms = (now_ms() - self.started_ms) as f64;
+            let output = self
+                .usage
+                .output_bytes
+                .saturating_sub(job.usage.output_bytes);
+            s.measure(&job.account, &self.usage, output, Ending::Cancelled)?;
+            return Ok(Ending::Cancelled);
         }
         let Some(current) = s.program(&job.account, &job.program)? else {
             return Err(fault(Kind::Program, "state_version_changed").into());
@@ -854,11 +911,12 @@ impl Attempt {
             self.usage
                 .output_bytes
                 .saturating_sub(job.usage.output_bytes),
+            Ending::Ok,
         )?;
         if self.continuation.is_none() {
             policy::queue_completion(s, &options, &completed, ended)?;
         }
-        Ok(())
+        Ok(Ending::Ok)
     }
 
     /// Records the failed execution (usage, CPU settlement, retry or failure)
@@ -882,12 +940,7 @@ impl Attempt {
                 reason.0.clone(),
             )
         });
-        if let Err(error) = result {
-            log_event(
-                "execution_record_error",
-                &[("execution", &job.id), ("message", &error.to_string())],
-            );
-        }
+        observe_failure(&engine, &job, &usage, &reason, result);
         engine.job_changed();
     }
 }

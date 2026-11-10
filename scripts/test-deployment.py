@@ -66,6 +66,7 @@ assert 'no-new-privileges:true' in runtime['security_opt']
 assert 'apparmor=funrun' in runtime['security_opt'] and 'apparmor=unconfined' not in runtime['security_opt']
 assert (root / 'deploy/apparmor/funrun').read_text().count('profile funrun ') == 1
 assert runtime['environment'].get('FUNRUN_ALLOW_WEAK_ISOLATION') in (None, '0')
+assert runtime['environment']['FUNRUN_VERSION'] == 'abc1234'
 assert runtime['networks'].keys() == {'backend'} and funrun_config['networks']['backend']['external']
 assert '127.0.0.1:8790/health/live' in ' '.join(runtime['healthcheck']['test'])
 # THP2 is the token-api volume, read-only here (thp2-live stays the only writer).

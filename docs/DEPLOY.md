@@ -57,7 +57,8 @@ clés sont refusées : retirer `GATEWAY_JWT_PRIVATE_KEY` rebascule en HTTP.
 | --- | --- | --- |
 | `INTERNAL_TOKEN` | token-api, gateway | API privée Rust |
 | `SECRET_KEY_BASE`, `PHX_HOST` | gateway | Phoenix |
-| `GATEWAY_SYNC_SECRET` | gateway **et** Convex (`npx convex env set`) | synchro clés/usage |
+| `GATEWAY_SYNC_SECRET` | gateway **et** Convex (`npx convex env set`) | synchro clés/usage ; sert aussi, dans l'autre sens, à la page admin « Fonctions » (Convex → gateway `/internal/funrun/snapshot`) |
+| `GATEWAY_URL` | Convex (`npx convex env set`) | URL publique de la gateway (`https://api.…`, sans `/` final) ; seule la page admin « Fonctions » s'en sert. Absente : la page affiche « Convex n'est pas configuré » |
 | `CONVEX_SITE_URL` | gateway | `https://<deployment>.convex.site` |
 | `GATEWAY_JWT_PRIVATE_KEY` | gateway | clé RSA PEM signant les JWT de la gateway (active l'abonnement aux clés) |
 | `GATEWAY_JWKS` | Convex | clé publique correspondante (data URI, `mix gateway.jwks`) |
@@ -234,7 +235,9 @@ ne la déploie pas.
    + 0,5 Go. Une valeur incohérente arrête funrun au démarrage (journal `fatal`).
 
    Le volume de données `funrun-data` (base SQLite `/data/funrun/funrun.sqlite`)
-   est créé par le compose ; rien à préparer. **Jamais**
+   est créé par le compose ; rien à préparer. `FUNRUN_VERSION` (affichée sur
+   la page admin) est posée par le compose à partir de `FUNRUN_SHA` : rien à
+   régler. **Jamais**
    `FUNRUN_ALLOW_WEAK_ISOLATION=1` en production.
 4. **Clé de vérification de la CI** (la même que pour « rust ») :
    réinstaller la nouvelle version de `scripts/coolify-service-status.sh` sous
@@ -261,6 +264,34 @@ ne la déploie pas.
    relancer le job `deploy` (*Re-run failed jobs*), ou déployer funrun seul avec
    `scripts/coolify-deploy.sh service <uuid funrun> <sha> FUNRUN_SHA`, et ne
    passer à l'étape 7 qu'avec un conteneur funrun sain.
+
+### Suivi de funrun (page admin « Fonctions »)
+
+`/admin/functions` du dashboard, réservée aux administrateurs. Elle ne lit
+rien dans la base Convex : tant qu'elle est ouverte et visible, elle appelle
+toutes les 15 s l'action Convex `funrun.snapshot`, qui interroge la gateway
+(`GET /internal/funrun/snapshot`, `GATEWAY_SYNC_SECRET`), qui relaie
+`GET /admin/snapshot` de funrun (réseau interne, `FUNCTIONS_TOKEN`, sans
+en-tête de compte ; le proxy utilisateur n'y accède jamais). Coût Convex nul
+quand personne ne regarde, ~240 appels d'action par heure de consultation.
+
+funrun garde lui-même l'historique, borné : compteurs par compte et par jour
+(400 jours, table `measurements`, dont les issues : réussies, erreur du
+programme, CPU, lecture, durée, mémoire, sandbox, annulées, budget, autres
+limites, panne interne, refus pour file pleine), tendance par tranches de
+5 min (48 h), 200 derniers échecs des programmes, échecs dus au service et
+incidents (trois listes séparées), 100 derniers
+démarrages (avec arrêt propre ou non). Écrits environ chaque minute et à
+l'arrêt. Chaque incident est aussi dans les journaux (`execution_failed`,
+`sandbox_crashed`, `sandbox_memory_limit`, `sandbox_killed`,
+`live_index_restart`, `store_error`…, une répétition au plus par minute).
+**Aucune alerte automatique** : un funrun ou une gateway arrêté s'affiche en
+rouge sur la page (« funrun injoignable » / « gateway injoignable », avec
+l'heure de la dernière réponse), les coupures passées dans « Redémarrages » et
+les trous de la courbe 24 h.
+
+Pour l'activer : `npx convex env set GATEWAY_URL https://api.…` (le
+`GATEWAY_SYNC_SECRET` est déjà posé des deux côtés).
 
 ### Bascule, après un déploiement funrun sain
 

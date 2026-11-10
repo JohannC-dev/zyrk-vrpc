@@ -13,11 +13,12 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
 use crate::attempt;
-use crate::error::{Error, Fault, Kind, Result, fault, fault_msg, invalid, log_event};
+use crate::error::{Error, Fault, Kind, Result, fault, fault_msg, invalid};
 use crate::model::{
     Job, JobStatus, Manifest, NewJob, Options, Program, is_name, json_bytes, now_ms, random_id,
     sha256_hex,
 };
+use crate::monitor::{Ending, Monitor};
 use crate::policy;
 use crate::round_robin::RoundRobin;
 use crate::sandbox::{ExecEvent, Pool, failure_fault};
@@ -59,6 +60,8 @@ pub struct Engine {
     /// Cached `upstream.allowed` answers (see [`Verdicts`]).
     pub verdicts: Arc<Verdicts>,
     pub pool: Arc<Pool>,
+    /// Counters, incidents and trend of the admin snapshot.
+    pub monitor: Arc<Monitor>,
     /// Wakes the scheduler loop (new work, finished attempt).
     pub wake: Arc<Notify>,
     /// Bumped whenever a job changes status (`ctx.jobs.wait` listens to it).
@@ -67,6 +70,16 @@ pub struct Engine {
     /// Programs being deployed. Its own lock, never held while taking
     /// another: event delivery reads it inside database transactions.
     deploying: Mutex<HashSet<(String, String)>>,
+}
+
+/// Attempts running and blocked in `ctx.jobs.wait`, per account.
+#[derive(Clone, Debug, Default)]
+pub struct LiveCounts {
+    pub running: HashMap<String, usize>,
+    pub waiting: HashMap<String, u32>,
+    /// Deployments in progress.
+    pub deploying: usize,
+    pub stopping: bool,
 }
 
 /// A reserved `ctx.jobs.wait` slot (see [`Engine::enter_wait`]).
@@ -103,6 +116,19 @@ impl Engine {
         upstream: Arc<dyn Upstream>,
         pool: Arc<Pool>,
     ) -> Result<Arc<Engine>> {
+        Engine::with_monitor(db, options, upstream, pool, Arc::new(Monitor::default()))
+    }
+
+    /// [`Engine::new`] reporting to `monitor` (the service's, shared with
+    /// the live index).
+    pub fn with_monitor(
+        db: Arc<Db>,
+        options: Options,
+        upstream: Arc<dyn Upstream>,
+        pool: Arc<Pool>,
+        monitor: Arc<Monitor>,
+    ) -> Result<Arc<Engine>> {
+        pool.attach(monitor.clone());
         let verdicts = Verdicts::new(
             upstream.clone(),
             Duration::from_millis(options.verdict_ttl_ms),
@@ -114,13 +140,40 @@ impl Engine {
             upstream,
             verdicts,
             pool,
+            monitor,
             wake: Arc::new(Notify::new()),
             changed: watch::channel(0).0,
             state: Mutex::new(EngineState::default()),
             deploying: Mutex::new(HashSet::new()),
         });
         engine.recover()?;
+        let since = now_ms() - (crate::monitor::BUCKETS as i64) * crate::monitor::BUCKET_MS;
+        let (buckets, entries) = engine.db.read(|s| s.ops_load(since))?;
+        engine.monitor.restore(buckets, entries);
+        engine.save_monitor();
         Ok(engine)
+    }
+
+    /// Writes the monitor's new history and this process' heartbeat (about
+    /// once a minute, and at stop).
+    pub fn save_monitor(&self) {
+        let pending = self.monitor.pending();
+        let saved = self.db.tx(|s| {
+            s.ops_save(
+                &pending,
+                self.monitor.started_ms,
+                &self.monitor.version,
+                now_ms(),
+            )
+        });
+        match saved {
+            // Marked saved only now: a failed write is retried next time.
+            Ok(()) => self.monitor.saved(&pending),
+            Err(error) => {
+                self.monitor
+                    .incident("store_error", None, &[("message", &error.to_string())])
+            }
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, EngineState> {
@@ -131,9 +184,18 @@ impl Engine {
     /// transaction. Their children stay: a retry finds them again.
     fn recover(&self) -> Result<()> {
         let now = now_ms();
+        let mut interrupted = Vec::new();
         self.db.tx(|s| {
             for job in s.active_jobs()? {
                 if job.status == JobStatus::Running {
+                    // The attempt's usage died with the previous process.
+                    s.measure(
+                        &job.account,
+                        &crate::model::Usage::default(),
+                        0,
+                        Ending::Infra,
+                    )?;
+                    interrupted.push(job.clone());
                     policy::fail_job(
                         s,
                         &self.options,
@@ -148,7 +210,39 @@ impl Engine {
                 }
             }
             Ok(())
-        })
+        })?;
+        for job in interrupted {
+            self.monitor.attempt(
+                &job.account,
+                &job.program,
+                &job.id,
+                Ending::Infra,
+                Some("service_restarted"),
+                0.0,
+                0.0,
+            );
+        }
+        Ok(())
+    }
+
+    /// Counts a launch or `ctx.jobs.start` refused for a full queue.
+    pub(crate) fn refused(&self, account: &str, program: &str, error: &Error) {
+        if !matches!(error, Error::Fault(f) if f.code() == "service_capacity") {
+            return;
+        }
+        self.monitor.attempt(
+            account,
+            program,
+            "",
+            Ending::Refused,
+            Some("service_capacity"),
+            0.0,
+            0.0,
+        );
+        if let Err(error) = self.db.tx(|s| s.measure_refused(account)) {
+            self.monitor
+                .incident("store_error", None, &[("message", &error.to_string())]);
+        }
     }
 
     pub(crate) fn job_changed(&self) {
@@ -174,6 +268,21 @@ impl Engine {
     /// Ids of the attempts running now.
     pub fn running(&self) -> Vec<String> {
         self.lock().active.keys().cloned().collect()
+    }
+
+    /// What runs now, from memory (the admin snapshot).
+    pub fn live_counts(&self) -> LiveCounts {
+        let state = self.lock();
+        let mut running: HashMap<String, usize> = HashMap::new();
+        for a in state.active.values() {
+            *running.entry(a.job.account.clone()).or_default() += 1;
+        }
+        LiveCounts {
+            running,
+            waiting: state.waiting.clone(),
+            deploying: self.deploying_set().len(),
+            stopping: state.stopping,
+        }
     }
 
     /// Fails unless the gateway lets the account use functions (cached
@@ -576,7 +685,8 @@ impl Engine {
             s.put_job(&job)?;
             s.remember(account, program, token, &job.id, now)?;
             Ok(job)
-        })?;
+        });
+        let job = job.inspect_err(|error| self.refused(account, program, error))?;
         self.job_changed();
         Ok(job)
     }
@@ -645,7 +755,8 @@ impl Engine {
             return;
         }
         if let Err(error) = self.db.tx(|s| s.expire(now_ms())) {
-            log_event("expire_error", &[("message", &error.to_string())]);
+            self.monitor
+                .incident("expire_error", None, &[("message", &error.to_string())]);
         }
         let active: Vec<(String, String, String)> = self
             .lock()
@@ -662,7 +773,8 @@ impl Engine {
         let due = match self.db.read(|s| s.due_jobs(now_ms())) {
             Ok(due) => due,
             Err(error) => {
-                log_event("scheduler_error", &[("message", &error.to_string())]);
+                self.monitor
+                    .incident("scheduler_error", None, &[("message", &error.to_string())]);
                 Vec::new()
             }
         };
@@ -700,6 +812,7 @@ impl Engine {
                 self.abort(&id, fault(Kind::Permission, "cancelled"));
             }
         }
+        let ready = due.len();
         let mut queues: BTreeMap<String, Vec<Job>> = BTreeMap::new();
         for job in due {
             queues.entry(job.account.clone()).or_default().push(job);
@@ -730,6 +843,9 @@ impl Engine {
             }
             self.start_job(&job);
         }
+        let running = self.lock().active.len();
+        self.monitor
+            .sample(running, ready, self.pool.process_count());
         self.pool.reap_idle().await;
     }
 
@@ -757,7 +873,8 @@ impl Engine {
                 Ok(Some(claimed)) => claimed,
                 Ok(None) => return,
                 Err(error) => {
-                    log_event("claim_error", &[("message", &error.to_string())]);
+                    self.monitor
+                        .incident("claim_error", None, &[("message", &error.to_string())]);
                     return;
                 }
             };
@@ -807,16 +924,27 @@ impl Engine {
         }
         self.drain().await;
         self.pool.shutdown_all().await;
+        self.save_monitor();
+        let started = self.monitor.started_ms;
+        if let Err(error) = self.db.tx(|s| s.ops_stopped(started, now_ms())) {
+            self.monitor
+                .incident("store_error", None, &[("message", &error.to_string())]);
+        }
     }
 
     /// The scheduler loop: a round on every wake-up, and at least every 250 ms.
     pub async fn run_loop(self: Arc<Self>, events: Arc<crate::events::Events>) {
+        let mut saved = tokio::time::Instant::now();
         loop {
             if self.lock().stopping {
                 return;
             }
             self.tick().await;
             events.tick(now_ms()).await;
+            if saved.elapsed() >= Duration::from_secs(60) {
+                saved = tokio::time::Instant::now();
+                self.save_monitor();
+            }
             let _ = tokio::time::timeout(Duration::from_millis(250), self.wake.notified()).await;
         }
     }

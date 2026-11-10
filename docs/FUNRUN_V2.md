@@ -345,6 +345,42 @@ The publisher costs 1.6–1.8 % of one core and catches up a full hour in
 `history_preparing`, as after a token-api restart). Without
 `FUNRUN_LIVE_INDEX_DIR`, sandboxes fall back to their own ticker.
 
+## Operator view
+
+`GET /admin/snapshot` (`crates/funrun/src/admin.rs`): service token and **no**
+`x-functions-account` (with one: 404; the gateway's user proxy always sends
+one and only reaches `/v1/...`). Fetched on demand only: dashboard page
+`/admin/functions` → Convex action `funrun.snapshot` → gateway
+`/internal/funrun/snapshot` (`GATEWAY_SYNC_SECRET`) → here, every 15 s while
+the page is visible; funrun reuses a snapshot for 10 s. Nothing is pushed
+to or stored in Convex; the page reads only the e-mails of the accounts it
+shows (`admin.emails`).
+
+Bounded whatever the number of accounts: health (version, start, probe,
+live index), capacity (sandboxes, running, `jobs.wait`, queue, workflows,
+container cgroup memory/OOM kills/pids/CPU throttling, SQLite size), the 25
+busiest accounts (today and 30 days, outcomes per cause, CPU, read time and
+bytes, outputs; the rest summed), live sandboxes, 31 days overall, 24 h of
+5-minute buckets, the last 50 program failures, 50 service failures
+(memory, sandbox, internal: a separate list, never pushed out by guest
+errors) and 50 incidents (collapsed repeats) and
+the last 20 process starts. No guest data: ids, names, codes and the
+orchestrator's own messages (quoted fragments removed).
+
+History is funrun's own (`crate::monitor`, schema 4): outcome columns on
+`measurements` (kept 400 days, `/v1/measurements` unchanged), with
+`measurement_days` (all accounts per day) and `measurement_recent` (each
+account's last 30 days, ranked by an index, shifted once a day by
+`Store::roll_recent`) so a snapshot never reads every account's days
+(5,000 accounts × 31 days: 2.8 ms, against 240 ms before; test
+`snapshot_cost_with_5000_accounts`, ignored by default). And
+`ops_buckets` (48 h), `ops_entries` (200 per kind: `failure`,
+`service_failure`, `incident`) and `ops_starts` (100), written about once a
+minute and at stop (marked saved only once written: a failed write is
+retried), reloaded at start. A missing bucket
+means funrun was not running; a start without `stoppedAt` before it means it
+died (crash, OOM, host). Every incident is also logged with `log_event`.
+
 ## Deployment
 
 Image `crates/funrun/Dockerfile` (both binaries, V8 archive pinned by
