@@ -1,9 +1,6 @@
 defmodule Gateway.UsageTest do
   use ExUnit.Case, async: false
   alias Gateway.Usage
-  # Every Usage.incr syncs DETS to disk: a few hundred of them take tens of seconds
-  # on a loaded runner, beyond ExUnit's default 60 s.
-  @moduletag timeout: 180_000
 
   setup do
     original_path = Application.fetch_env!(:gateway, :usage_store_path)
@@ -186,7 +183,6 @@ defmodule Gateway.UsageTest do
         receive do
           :release -> Req.Test.json(conn, %{ok: true})
         after
-          # The test performs ~100 disk-synced increments before releasing.
           60_000 -> raise "batch was not released"
         end
       end
@@ -216,6 +212,99 @@ defmodule Gateway.UsageTest do
     refute_receive {:held_batch, _, _}, 100
     assert Usage.today("a001", :requests) == 2
     assert Map.fetch!(:sys.get_state(Usage).acknowledged, {"a001", Usage.day(), :requests}) == 1
+  end
+
+  defp on_disk(path, key) do
+    {:ok, t} = :dets.open_file(make_ref(), file: String.to_charlist(path), access: :read)
+
+    try do
+      case :dets.lookup(t, key) do
+        [{_, n}] -> n
+        [] -> 0
+      end
+    after
+      :dets.close(t)
+    end
+  end
+
+  test "a crash loses at most the counts since the last batch write" do
+    id = "crash-#{System.unique_integer([:positive])}"
+    Usage.incr(id, :requests, 7)
+    :ok = Usage.persist()
+    Usage.incr(id, :requests, 2)
+    old = Process.whereis(Usage)
+    Process.exit(old, :kill)
+
+    assert_eventually(
+      fn -> (pid = Process.whereis(Usage)) && pid != old && :sys.get_state(pid) end,
+      100
+    )
+
+    assert Usage.today(id, :requests) == 7
+  end
+
+  test "the batch timer writes counters without any request waiting for disk" do
+    id = "timer-#{System.unique_integer([:positive])}"
+    for _ <- 1..1_000, do: Usage.incr(id, :requests)
+    interval = Application.fetch_env!(:gateway, :usage_persist_interval_ms)
+    Process.sleep(interval + 200)
+    :sys.get_state(Usage)
+    assert [{_, 1_000}] = :dets.lookup(:gateway_usage_store, {id, Usage.day(), :requests})
+  end
+
+  test "shutdown writes the last counts" do
+    id = "stop-#{System.unique_integer([:positive])}"
+    path = Application.fetch_env!(:gateway, :usage_store_path)
+    Usage.incr(id, :ws_messages, 4)
+    :ok = Supervisor.terminate_child(Gateway.Supervisor, Usage)
+    assert on_disk(path, {id, Usage.day(), :ws_messages}) == 4
+    {:ok, _} = Supervisor.restart_child(Gateway.Supervisor, Usage)
+    assert Usage.today(id, :ws_messages) == 4
+  end
+
+  test "concurrent increments reach Convex exactly" do
+    assert_eventually(fn -> :sys.get_state(Usage).flushing == nil end, 100)
+    parent = self()
+
+    saved =
+      for k <- [:usage_req_options, :convex_site_url, :gateway_sync_secret],
+          do: {k, Application.get_env(:gateway, k)}
+
+    Application.put_env(:gateway, :convex_site_url, "http://localhost")
+    Application.put_env(:gateway, :gateway_sync_secret, String.duplicate("x", 32))
+
+    Application.put_env(:gateway, :usage_req_options,
+      plug: fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        send(parent, {:exact, Jason.decode!(body)["reports"]})
+        Req.Test.json(conn, %{ok: true})
+      end
+    )
+
+    on_exit(fn ->
+      for {k, v} <- saved,
+          do:
+            if(v == nil,
+              do: Application.delete_env(:gateway, k),
+              else: Application.put_env(:gateway, k, v)
+            )
+    end)
+
+    id = "exact-#{System.unique_integer([:positive])}"
+
+    1..50
+    |> Task.async_stream(fn _ -> for _ <- 1..200, do: Usage.incr(id, :requests) end,
+      max_concurrency: 50
+    )
+    |> Stream.run()
+
+    send(Usage, :flush)
+    assert_receive {:exact, reports}, 10_000
+    assert %{"count" => 10_000} = Enum.find(reports, &(&1["keyId"] == id))
+    # Disk and Convex agree after a restart: nothing reported was lost.
+    :ok = Supervisor.terminate_child(Gateway.Supervisor, Usage)
+    {:ok, _} = Supervisor.restart_child(Gateway.Supervisor, Usage)
+    assert Usage.today(id, :requests) == 10_000
   end
 
   defp collect_batches(acc) do

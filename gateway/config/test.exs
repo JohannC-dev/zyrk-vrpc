@@ -5,8 +5,7 @@ config :gateway, GatewayWeb.Endpoint,
   server: false,
   secret_key_base: String.duplicate("test-only-not-secret", 4)
 
-# Gateway.Usage syncs its DETS file on every increment. On a busy runner disk, each
-# sync took ~250 ms and usage tests ran past their timeouts: keep it in RAM when we can.
+# Gateway.Usage syncs its DETS file once per batch; RAM keeps the tests off the runner disk.
 usage_dir = if File.dir?("/dev/shm"), do: "/dev/shm", else: System.tmp_dir!()
 
 # Les tests démarrent les processus dont ils ont besoin.

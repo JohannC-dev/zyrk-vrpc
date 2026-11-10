@@ -1,5 +1,13 @@
 defmodule Gateway.Usage do
-  @moduledoc "Durable cumulative usage for one gateway instance."
+  @moduledoc """
+  Durable cumulative usage for one gateway instance.
+
+  Counters live in ETS and are bumped in place by the caller (`:ets.update_counter`),
+  so a request never waits for the disk. This process writes the changed counters to
+  the DETS file in one batch every `:usage_persist_interval_ms` (default 1 s) and at
+  shutdown: a crash loses at most one interval of counting. Reports to Convex only
+  ever send values already on disk.
+  """
   use GenServer
   require Logger
   @table :gateway_usage
@@ -19,8 +27,12 @@ defmodule Gateway.Usage do
     do: now_ms |> div(1000) |> DateTime.from_unix!() |> DateTime.to_date() |> Date.to_iso8601()
 
   def incr(id, kind, n \\ 1, d \\ day()) when kind in @kinds do
-    GenServer.call(__MODULE__, {:incr, {id, d, kind}, n}, :infinity)
+    key = {id, d, kind}
+    :ets.update_counter(@table, key, n, {key, 0})
   end
+
+  @doc "Writes the changed counters to disk now (tests, drain)."
+  def persist, do: GenServer.call(__MODULE__, :persist, :infinity)
 
   def today(id, kind, d \\ day()) do
     case :ets.lookup(@table, {id, d, kind}) do
@@ -34,6 +46,7 @@ defmodule Gateway.Usage do
 
   @impl true
   def init(_) do
+    Process.flag(:trap_exit, true)
     path = Application.get_env(:gateway, :usage_store_path, "gateway_usage.dets")
     File.mkdir_p!(Path.dirname(path))
 
@@ -54,24 +67,27 @@ defmodule Gateway.Usage do
 
     :ets.delete_all_objects(@table)
 
-    :dets.foldl(
-      fn
-        {{_, _, _} = key, n}, _ ->
-          :ets.insert(@table, {key, n})
-          :ok
+    persisted =
+      :dets.foldl(
+        fn
+          {{_, _, _} = key, n}, acc ->
+            :ets.insert(@table, {key, n})
+            Map.put(acc, key, n)
 
-        _, _ ->
-          :ok
-      end,
-      :ok,
-      @store
-    )
+          _, acc ->
+            acc
+        end,
+        %{},
+        @store
+      )
 
     if Application.get_env(:gateway, :start_workers, true), do: schedule()
+    schedule_persist()
 
     {:ok,
      %{
        session: session,
+       persisted: persisted,
        acknowledged: %{},
        flushing: nil,
        cursor: nil,
@@ -83,30 +99,32 @@ defmodule Gateway.Usage do
   @impl true
   def handle_call(:session, _, s), do: {:reply, s.session, s}
 
-  def handle_call({:incr, key, n}, _, s) do
-    current =
-      case :ets.lookup(@table, key) do
-        [{_, value}] -> value
-        [] -> 0
-      end
+  def handle_call(:persist, _, s), do: {:reply, :ok, persist_now(s)}
 
-    value = current + n
-    :ok = :dets.insert(@store, {key, value})
-    :ok = :dets.sync(@store)
-    :ets.insert(@table, {key, value})
-    {:reply, value, s}
+  @impl true
+  def terminate(_reason, s) do
+    persist_now(s)
+    :dets.close(@store)
   end
 
   @impl true
+  def handle_info(:persist, s) do
+    schedule_persist()
+    {:noreply, persist_now(s)}
+  end
+
   # Capture a finite pass once. Traffic arriving during the pass waits for the next one.
+  # Only counts already on disk are reported, so Convex never gets ahead of a restart.
   def handle_info(:flush, s) do
     schedule()
 
     if s.flushing do
       {:noreply, s}
     else
+      s = persist_now(s)
+
       batches =
-        :ets.tab2list(@table)
+        s.persisted
         |> Enum.filter(fn {{_, d, _} = k, n} ->
           n > Map.get(s.acknowledged, k, 0) and not MapSet.member?(s.expired_days, d)
         end)
@@ -167,6 +185,28 @@ defmodule Gateway.Usage do
     %{s | flushing: ref, batches: rest, cursor: rows |> List.last() |> elem(0)}
   end
 
+  defp persist_now(s) do
+    changed =
+      :ets.tab2list(@table)
+      |> Enum.filter(fn {k, n} -> Map.get(s.persisted, k) != n end)
+
+    if changed == [] do
+      s
+    else
+      :ok = :dets.insert(@store, changed)
+      :ok = :dets.sync(@store)
+      %{s | persisted: Enum.into(changed, s.persisted)}
+    end
+  end
+
+  defp schedule_persist,
+    do:
+      Process.send_after(
+        self(),
+        :persist,
+        Application.get_env(:gateway, :usage_persist_interval_ms, 1_000)
+      )
+
   defp schedule,
     do:
       Process.send_after(
@@ -200,18 +240,19 @@ defmodule Gateway.Usage do
   defp prune(s) do
     oldest = Date.utc_today() |> Date.add(-@report_window_days) |> Date.to_iso8601()
 
-    ack =
-      Enum.reduce(s.acknowledged, s.acknowledged, fn {{_, d, _} = k, n}, acc ->
+    {ack, persisted} =
+      Enum.reduce(s.acknowledged, {s.acknowledged, s.persisted}, fn {{_, d, _} = k, n},
+                                                                    {acc, persisted} ->
         if d < oldest and :ets.lookup(@table, k) == [{k, n}] do
           :ok = :dets.delete(@store, k)
           :ok = :dets.sync(@store)
           :ets.delete_object(@table, {k, n})
-          Map.delete(acc, k)
+          {Map.delete(acc, k), Map.delete(persisted, k)}
         else
-          acc
+          {acc, persisted}
         end
       end)
 
-    %{s | acknowledged: ack}
+    %{s | acknowledged: ack, persisted: persisted}
   end
 end
