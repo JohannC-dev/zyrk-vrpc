@@ -770,7 +770,7 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
 
 ## Stockage
 
-Deux espaces par **compte** (partagés par tous ses programmes), pour ce qui ne
+Trois espaces par **compte** (partagés par tous ses programmes), pour ce qui ne
 tient pas dans l'état : cache de résultats de backtests, fichiers
 intermédiaires, gros jeux de données, résultats à récupérer plus tard par HTTP.
 
@@ -865,6 +865,9 @@ const u = await area.usage(); // usedBytes, committedBytes, reservedBytes, uncer
 Les mêmes objets se lisent et s'écrivent avec la clé d'API, sans WebSocket :
 une fonction range ses résultats, vous les récupérez quand vous voulez. Mêmes
 quotas et même compte que `/v1/functions/*` (il faut les fonctions activées).
+Chaque requête compte 1 dans le quota de la clé, **plus 1 par Mio entier**
+transféré (envoyé par `PUT` et reçu par `GET`, arrondi vers le bas) : un
+objet de 10 Kio coûte 1 requête, un de 5,5 Mio en coûte 6.
 
 | Requête                                                     | Effet                                                      |
 | ----------------------------------------------------------- | ---------------------------------------------------------- |
@@ -902,8 +905,8 @@ attachment`), jamais affichés. Sur `PUT`, `If-None-Match` n'accepte que `*`
 `ifAbsent` ; `PUT` ou `DELETE` avec `If-Match: "<etag>"` = `ifMatch` (412
 `precondition_failed` si l'objet a changé ou n'existe pas). Erreurs : `{ "error": { kind,
 code, message } }` avec le statut du code (table ci-dessous). Une clé dont un
-morceau entre `/` est vide, `.` ou `..` ne passe pas dans une URL : elle reste
-utilisable depuis les fonctions. Dans le client du SDK :
+morceau entre `/` est vide, `.` ou `..` ne passe pas dans une URL (refusée en
+`400 invalid_request`) : elle reste utilisable depuis les fonctions. Dans le client du SDK :
 `new FunctionsClient(config).storage("short").get(key)` (et `head`, `put`,
 `delete`, `list`, `usage`).
 
@@ -1668,7 +1671,12 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   (vides comprises) et s'arrête entre deux heures après 8 s : elle rend alors
   un curseur (`resumeAfterHour`) et le CLI continue de là.
 - **Quotas.** Une requête d'export compte dans le quota de la clé pour
-  **1 + une requête par Mio** de réponse. funrun tient en plus, par compte et
+  **1 + une requête par Mio entier** de réponse (arrondi vers le bas : une
+  réponse de moins de 1 Mio coûte 1 requête, une de 3,2 Mio en coûte 4). La
+  réponse est relayée au fil de l'eau ; si funrun la coupe, la connexion est
+  coupée aussi (jamais un fichier tronqué qui aurait l'air complet). Une
+  requête qui n'atteint pas funrun (`503 functions_unavailable`) n'est pas
+  comptée. funrun tient en plus, par compte et
   par jour UTC, un budget d'export en octets et en temps de lecture
   (`export_budget_exhausted`, 429, reprise après minuit UTC), une lecture à
   la fois par compte et quelques-unes pour tout le service (`export_busy`,

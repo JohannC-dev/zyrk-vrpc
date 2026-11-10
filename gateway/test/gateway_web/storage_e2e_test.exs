@@ -21,6 +21,16 @@ defmodule GatewayWeb.StorageE2ETest do
       key = {account, conn.request_path}
 
       case {conn.method, :ets.lookup(:fake_funrun_store, key)} do
+        {"GET", _} when conn.request_path == "/v1/storage/short/cut" ->
+          # Half of the announced object, then the connection drops.
+          conn =
+            conn
+            |> put_resp_header("content-type", "application/octet-stream")
+            |> send_chunked(200)
+
+          {:ok, _} = chunk(conn, :binary.copy("x", 300_000))
+          Process.exit(self(), :kill)
+
         {"PUT", _} ->
           {body, conn} = read_all(conn, [])
           :ets.insert(:fake_funrun_store, {key, body, "e" <> Integer.to_string(byte_size(body))})
@@ -159,5 +169,21 @@ defmodule GatewayWeb.StorageE2ETest do
     missing = request(:get, base <> "/long/nope")
     assert missing.status == 404
     assert %{"error" => %{"code" => "not_found"}} = Jason.decode!(missing.body)
+  end
+
+  test "a download cut by funrun is cut for the client, never a short file that looks whole",
+       %{base: base} do
+    result =
+      Req.request(
+        method: :get,
+        url: base <> "/short/cut",
+        headers: [{"authorization", "Bearer " <> @raw}],
+        retry: false,
+        raw: true,
+        decode_body: false
+      )
+
+    # A complete-looking 200 with 300 000 bytes would be the bug.
+    assert {:error, _} = result
   end
 end

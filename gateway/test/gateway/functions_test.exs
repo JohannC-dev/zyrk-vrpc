@@ -202,8 +202,14 @@ defmodule Gateway.FunctionsTest do
     no_length = storage_call(:put, "/v1/functions/storage/short/k", "x")
     assert no_length.status == 411
 
-    for path <- ["/v1/functions/storage/medium/k", "/v1/functions/storage/short/a%00b"] do
-      assert storage_call(:get, path).status == 400
+    for path <- [
+          "/v1/functions/storage/medium/k",
+          "/v1/functions/storage/short/a%00b",
+          "/v1/functions/storage/short/a/%2E%2E/b",
+          "/v1/functions/storage/short/a/%2E/b",
+          "/v1/functions/storage/short/.."
+        ] do
+      assert storage_call(:get, path).status == 400, path
     end
 
     assert storage_call(:post, "/v1/functions/storage/short/k").status == 405
@@ -351,5 +357,61 @@ defmodule Gateway.FunctionsTest do
     assert Jason.decode!(result.resp_body)["error"]["code"] == "export_busy"
     assert GatewayWeb.FunctionsController.export_cost(1_048_575) == 0
     assert GatewayWeb.FunctionsController.export_cost(2 * 1_048_576) == 2
+  end
+
+  test "funrun unreachable: 503, and the request is not counted" do
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn conn -> Req.Test.transport_error(conn, :econnrefused) end
+    )
+
+    before = Gateway.Usage.today(@id, :requests)
+
+    for path <- [
+          "/v1/functions/programs",
+          "/v1/functions/history/token/3pc8Smp5Cg6xbAPe4NfBhQgE6dJe77DTFBJEJPiRpump",
+          "/v1/functions/storage/short/k"
+        ] do
+      result =
+        conn(:get, path)
+        |> put_req_header("authorization", "Bearer " <> @raw)
+        |> GatewayWeb.Router.call(GatewayWeb.Router.init([]))
+
+      assert result.status == 503, path
+    end
+
+    assert Gateway.Usage.today(@id, :requests) == before
+  end
+
+  test "storage transfers cost one request per whole MiB, as exports" do
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn req ->
+        case req.method do
+          "PUT" ->
+            {:ok, _, req} = read_body(req, length: 10_000_000)
+            req |> put_resp_content_type("application/json") |> resp(201, "{}")
+
+          "GET" ->
+            req
+            |> put_resp_header("content-type", "application/octet-stream")
+            |> resp(200, :binary.copy("y", 2 * 1_048_576 + 5))
+        end
+      end
+    )
+
+    before = Gateway.Usage.today(@id, :requests)
+    body = :binary.copy("x", 3 * 1_048_576 + 1)
+
+    put =
+      storage_call(:put, "/v1/functions/storage/short/k", body, [
+        {"content-length", Integer.to_string(byte_size(body))}
+      ])
+
+    assert put.status == 201
+    assert Gateway.Usage.today(@id, :requests) == before + 1 + 3
+    get = storage_call(:get, "/v1/functions/storage/short/k")
+    assert get.status == 200
+    assert Gateway.Usage.today(@id, :requests) == before + 4 + 1 + 2
+    # Under a MiB: the request only.
+    assert GatewayWeb.FunctionsController.export_cost(1_048_575) == 0
   end
 end

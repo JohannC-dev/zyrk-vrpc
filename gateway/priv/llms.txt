@@ -336,7 +336,8 @@ export default defineProgram({
   `{format:"zyrk-hour/2", coverage, batch: null|{hour, zstdBytes}, resumeAfterHour, done}`,
   then the hour file, zstd with checksum). A request scans at most 48 hours
   and answers a cursor (`resumeAfterHour`) when it stops early. Costs 1 + 1
-  per MiB in the key quota; per-account daily export budget (429
+  per whole MiB (rounded down) in the key quota; a cut transfer closes the
+  connection (never a short body that looks complete); per-account daily export budget (429
   `export_budget_exhausted`), one read at a time per account (429
   `export_busy`), 64 MiB per hour (413 `export_too_large`); usage in
   `measurements` (`exportBytes`, `exportReadMs`, `exportRequests`). Reruns
@@ -416,7 +417,9 @@ export default defineProgram({
   `content-length` ≤ 64 MiB), `GET /v1/functions/storage/{area}?prefix=&cursor=&limit=`
   → `{objects, cursor}`, `GET /v1/functions/storage/usage`. At most 4 storage
   requests of an account at once (429 `storage_busy`), and a transfer slower
-  than 64 KiB/s after its first 10 s is cut.
+  than 64 KiB/s after its first 10 s is cut. Each storage request costs 1 + 1
+  per whole MiB sent or received (rounded down); key segments `.`, `..` or
+  empty are refused (400).
 - HTTP without SDK, under `/v1/functions/`: `PUT programs/{prog}` `{code, force}`,
   `POST programs/{prog}/invoke` `{function, args, requestId}` → `{id}`,
   `GET executions/{id}`, `POST executions/{id}/ack`, `POST executions/{id}/cancel`.

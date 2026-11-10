@@ -36,6 +36,9 @@ defmodule GatewayWeb.FunctionsController do
       Enum.any?(segments, &(not Regex.match?(~r/^[A-Za-z0-9_:-]{1,128}$/, &1))) ->
         conn |> put_status(400) |> json(%{error: "invalid_path"})
 
+      conn.method == "GET" and match?(["history" | _], segments) ->
+        export(conn, key, segments, base, secret)
+
       true ->
         request = [
           method: conn.method,
@@ -75,9 +78,49 @@ defmodule GatewayWeb.FunctionsController do
             conn |> put_status(status) |> json(body)
 
           {:error, _} ->
-            conn |> put_status(503) |> json(%{error: "functions_unavailable"})
+            unavailable(conn, key)
         end
     end
+  end
+
+  # funrun answers an export within its 15 s request limit (a read stops
+  # between hours after FUNRUN_EXPORT_READ_MS, at most 14 s, and answers
+  # `resumeAfterHour`): the gateway waits a little longer, so it never gives
+  # up on an answer funrun has already charged to the account's budget.
+  @export_timeout 20_000
+  @export_response ~w(content-type content-length x-zyrk-export-usage retry-after)
+
+  # `GET /v1/functions/history/*`: streamed to the client as funrun sends it
+  # (an hour may weigh 64 MiB: never held whole in memory), then charged by
+  # size on top of the request.
+  defp export(conn, key, segments, base, secret) do
+    request = [
+      method: :get,
+      url: base <> "/v1/" <> Enum.join(segments, "/"),
+      auth: {:bearer, secret},
+      headers: [{"x-functions-account", key.account_id}],
+      params: conn.query_params,
+      receive_timeout: @export_timeout
+    ]
+
+    case stream(conn, request, @export_response) do
+      {:done, conn, bytes} ->
+        charge_export(key, segments, bytes)
+        conn
+
+      {:not_started, conn, {:ok, response}} ->
+        conn |> copy_headers(response, @export_response) |> send_resp(response.status, "")
+
+      {:not_started, conn, {:error, _}} ->
+        unavailable(conn, key)
+    end
+  end
+
+  # funrun could not be reached: the request admitted for it is given back
+  # (its key and its account's daily count).
+  defp unavailable(conn, key) do
+    if is_binary(key["keyId"]), do: Gateway.Usage.incr_request(key, -1)
+    conn |> put_status(503) |> json(%{error: "functions_unavailable"})
   end
 
   # ---- user storage --------------------------------------------------------
@@ -97,6 +140,9 @@ defmodule GatewayWeb.FunctionsController do
                          content-security-policy content-disposition)
   @conn_key {__MODULE__, :storage_conn}
   @started_key {__MODULE__, :storage_started}
+  @relayed_key {__MODULE__, :storage_relayed}
+  @forwarded_key {__MODULE__, :storage_forwarded}
+  @client_gone_key {__MODULE__, :client_gone}
 
   def storage(conn, %{"path" => segments}) do
     key = conn.assigns.api_key
@@ -125,7 +171,7 @@ defmodule GatewayWeb.FunctionsController do
         storage_error(conn, 413, "too_large", "An object is limited to #{max} bytes")
 
       true ->
-        forward_storage(conn, segments, key.account_id, base, secret)
+        forward_storage(conn, segments, key, base, secret)
     end
   end
 
@@ -138,11 +184,13 @@ defmodule GatewayWeb.FunctionsController do
     end
   end
 
+  # A key segment is never empty, `.` or `..` (an URL cannot carry them:
+  # clients and proxies collapse them), nor a control character.
   defp valid_storage_path?([area | key]) do
     area in ["short", "long", "durable", "usage"] and
       byte_size(Enum.join(key, "/")) <= @max_key_bytes and
       Enum.all?(key, fn segment ->
-        segment != "" and String.valid?(segment) and
+        segment not in ["", ".", ".."] and String.valid?(segment) and
           not String.match?(segment, ~r/[\x00-\x1f\x7f]/u)
       end)
   end
@@ -155,7 +203,8 @@ defmodule GatewayWeb.FunctionsController do
     |> json(%{error: %{kind: "program", code: code, message: message}})
   end
 
-  defp forward_storage(conn, segments, account, base, secret) do
+  defp forward_storage(conn, segments, key, base, secret) do
+    account = key.account_id
     path = Enum.map_join(segments, "/", &URI.encode(&1, fn c -> URI.char_unreserved?(c) end))
     query = if conn.query_string == "", do: "", else: "?" <> conn.query_string
 
@@ -170,42 +219,77 @@ defmodule GatewayWeb.FunctionsController do
       url: base <> "/v1/storage/" <> path <> query,
       auth: {:bearer, secret},
       headers: headers,
-      receive_timeout: 120_000,
-      retry: false,
-      redirect: false,
-      raw: true,
-      decode_body: false,
-      into: &relay/2,
-      # HTTP/1 only: Finch then runs the request in this process, so the
-      # body stream (`upload_stream/0`) and `relay/2` read and write `conn`
-      # through this process's dictionary. An HTTP/2 pool would run them in
-      # the pool's process, where `read_body/2` and `chunk/2` are not allowed.
-      connect_options: [protocols: [:http1]]
+      receive_timeout: 120_000
     ]
 
-    request =
-      if conn.method == "PUT", do: Keyword.put(request, :body, upload_stream()), else: request
+    {request, uploaded} =
+      if conn.method == "PUT",
+        do: {Keyword.put(request, :body, upload_stream()), content_length(conn) || 0},
+        else: {request, 0}
 
-    Process.put(@conn_key, conn)
-    Process.delete(@started_key)
-
-    result =
-      Req.request(
-        Keyword.merge(request, Application.get_env(:gateway, :functions_req_options, []))
-      )
-
-    conn = Process.delete(@conn_key)
-    started = Process.delete(@started_key)
-
-    case {result, started} do
-      {_, true} ->
+    case stream(conn, request, @forwarded_response) do
+      {:done, conn, bytes} ->
+        charge_bytes(key, uploaded + bytes)
         conn
 
-      {{:ok, response}, _} ->
-        conn |> copy_headers(response) |> send_resp(response.status, "")
+      {:not_started, conn, {:ok, response}} ->
+        if response.status in 200..299, do: charge_bytes(key, uploaded)
+        conn |> copy_headers(response, @forwarded_response) |> send_resp(response.status, "")
 
-      {{:error, _}, _} ->
-        conn |> put_status(503) |> json(%{error: "functions_unavailable"})
+      {:not_started, conn, {:error, _}} ->
+        unavailable(conn, key)
+    end
+  end
+
+  # Raised when funrun's body is cut after the client's response started: the
+  # connection is then closed without the final chunk, so the client sees a
+  # broken transfer, never a short file that looks complete.
+  defmodule UpstreamCut do
+    defexception message: "funrun's answer was cut while relayed"
+  end
+
+  # Runs `request` with funrun's body relayed to the client as it arrives.
+  # `{:done, conn, bytes}` once relayed whole; `{:not_started, conn, result}`
+  # when no body came (the caller answers); raises `UpstreamCut` when the
+  # body broke off midway.
+  defp stream(conn, request, forwarded) do
+    request =
+      [
+        retry: false,
+        redirect: false,
+        raw: true,
+        decode_body: false,
+        into: &relay/2,
+        # HTTP/1 only: Finch then runs the request in this process, so the
+        # body stream (`upload_stream/0`) and `relay/2` read and write `conn`
+        # through this process's dictionary. An HTTP/2 pool would run them in
+        # the pool's process, where `read_body/2` and `chunk/2` are not allowed.
+        connect_options: [protocols: [:http1]]
+      ]
+      |> Keyword.merge(request)
+      |> Keyword.merge(Application.get_env(:gateway, :functions_req_options, []))
+
+    Process.put(@conn_key, conn)
+    Process.put(@relayed_key, 0)
+    Process.put(@forwarded_key, forwarded)
+    Process.delete(@started_key)
+    result = Req.request(request)
+    conn = Process.delete(@conn_key)
+    started = Process.delete(@started_key)
+    bytes = Process.delete(@relayed_key)
+    Process.delete(@forwarded_key)
+
+    case {result, started} do
+      {{:ok, _}, true} ->
+        # Relayed whole, or the client left (then nothing is left to tell it).
+        Process.delete(@client_gone_key)
+        {:done, conn, bytes}
+
+      {{:error, _}, true} ->
+        raise UpstreamCut
+
+      _ ->
+        {:not_started, conn, result}
     end
   end
 
@@ -249,41 +333,59 @@ defmodule GatewayWeb.FunctionsController do
         conn
       else
         Process.put(@started_key, true)
-        conn |> copy_headers(response) |> send_chunked(response.status)
+
+        forwarded = Process.get(@forwarded_key)
+
+        conn
+        |> copy_headers(response, forwarded)
+        |> then(
+          &if(forwarded == @export_response,
+            do: put_resp_header(&1, "cache-control", "no-store"),
+            else: &1
+          )
+        )
+        |> send_chunked(response.status)
       end
 
     case chunk(conn, data) do
       {:ok, conn} ->
         Process.put(@conn_key, conn)
+        Process.put(@relayed_key, Process.get(@relayed_key, 0) + byte_size(data))
         {:cont, {req, response}}
 
       {:error, _} ->
+        # The client left: nothing more to relay.
+        Process.put(@client_gone_key, true)
         {:halt, {req, response}}
     end
   end
 
-  defp copy_headers(conn, response) do
+  defp copy_headers(conn, response, forwarded) do
     Enum.reduce(response.headers, conn, fn {name, values}, conn ->
-      if name in @forwarded_response or String.starts_with?(name, "x-meta-"),
+      if name in forwarded or String.starts_with?(name, "x-meta-"),
         do: put_resp_header(conn, name, Enum.join(List.wrap(values), ", ")),
         else: conn
     end)
   end
 
-  # One extra request per started MiB of an export answer: an hour of a busy
-  # token costs what it weighs, not a single request.
+  # One extra request per **whole** MiB (rounded down) of an export answer
+  # or of a storage transfer (bytes uploaded plus bytes downloaded): an hour
+  # of a busy token costs what it weighs, while the many small answers (under
+  # 1 MiB) cost just their request. Rounded down rather than "per MiB
+  # started": a 10 KiB object would otherwise cost twice a plain request.
   @export_unit 1_048_576
 
   @doc false
   def export_cost(bytes), do: div(bytes, @export_unit)
 
-  defp charge_export(key, ["history" | _], bytes) do
+  defp charge_export(key, ["history" | _], bytes), do: charge_bytes(key, bytes)
+  defp charge_export(_, _, _), do: :ok
+
+  defp charge_bytes(key, bytes) do
     extra = export_cost(bytes)
     if extra > 0 and is_binary(key["keyId"]), do: Gateway.Usage.incr_request(key, extra)
     :ok
   end
-
-  defp charge_export(_, _, _), do: :ok
 
   defp content_type(response) do
     case Req.Response.get_header(response, "content-type") do
