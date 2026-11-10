@@ -529,6 +529,41 @@ Il n'écrit que `hours/<heure>/order.t2`. Étapes, durées et coûts :
 [ORDER.md](ORDER.md#bascule-en-prod-non-faite). Pas encore dans
 `deploy/rust.compose.yml`.
 
+### Heures construites depuis les archives PumpAPI
+
+En prod, 637 heures viennent des archives `replay.pumpapi.io` (du 11 octobre
+au 5 novembre, puis les heures réparées ; `source-report.json` de l'heure :
+`"source": "https://replay.pumpapi.io/…"`). **Aucune reconstruction n'est
+nécessaire** : l'import des archives et le direct passent par la même
+projection (filtre `pump`/`pump-amm`, `OMIT_V2`) et le même scellement, donc
+mêmes lignes (événements de pool et distributions de frais compris) et mêmes
+champs dans les blocs. L'étape 2 (`upgrade-hours`) leur construit leur
+`wallets.t2` version 3 comme aux autres heures. Mesuré le 10 novembre sur
+l'heure d'archive 2026-11-06 22 h comparée aux heures directes de 21 h et
+23 h, lues avec `with_events` : réserves, réserves virtuelles, frais,
+signataire, priority fee, `creatorFeeAddress`, cashback, mayhem et les cinq
+sortes d'événements ont la même couverture (à la variation d'une heure à
+l'autre près). Test : `an_archive_hour_keeps_the_market_fields_and_events_of_the_live_path`.
+
+Différences qui viennent des fichiers du fournisseur, qu'une reconstruction
+ne changerait pas :
+
+- avant le **29 octobre entre 18 h et 21 h UTC**, les archives n'ont ni
+  `solRouteFeeRate`, ni `priceSol`, ni `priceUsd`, ni `quotePriceUsd` :
+  `route_fee_bps`, `price_sol`, `price_usd` sont `NaN` sur ces heures (le
+  `price` brut et les autres champs de marché sont là) ;
+- une archive n'a pas d'heure de réception du collecteur (`_receivedMs`) :
+  `received_ms` est `NaN`. Le fournisseur donne `localTimestamp` (sa propre
+  réception), gardé dans les blocs mais lu par personne.
+
+`history2 order-hours` ordonne ces heures sans signature (`sigs.bin` est
+supprimé après 2 h) : mesuré sur 2026-11-06 22 h, 99,76 % des lignes jointes
+(975 932 sur 978 233 ; 2 296 sans clé : distributions de frais `creator`
+sans mint), 99,9995 % des opérations achat/vente, 5 lignes sans
+correspondance, **5 min 33 par heure** (≈ 1 Go lu en flux depuis
+SQD, rien d'écrit à part `order.t2`, 1,2 Mo). Les 637 heures d'archives
+prennent donc ≈ 59 h d'une seule commande `order-hours` (`--fetchers 3`).
+
 ### Sauvegarde et restauration
 
 Il n’y a plus de sauvegarde propre à `token-api`. Sauvegarder le magasin THP2
