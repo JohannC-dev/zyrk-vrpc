@@ -223,21 +223,21 @@ pub(super) fn sidecars(s: &Store, hour: i64) -> Result<String> {
         return Ok("-".into());
     };
     let hdir = s.directory().join("hours").join(&row.name);
-    let stamp = |name: &str, current: bool| -> String {
+    let stamp = |path: std::path::PathBuf, current: bool| -> String {
         if !current {
             return "-".into();
         }
-        std::fs::metadata(hdir.join(name)).map_or("-".into(), |m| {
+        std::fs::metadata(path).map_or("-".into(), |m| {
             use std::os::unix::fs::MetadataExt;
             format!("{}.{}.{}", m.len(), m.mtime(), m.mtime_nsec())
         })
     };
     let order = stamp(
-        order::ORDER_FILE,
+        order::order_path(s.directory(), &row.name),
         order::hour::has_current_order(s.directory(), &row, false),
     );
     let tx = stamp(
-        crate::tx::TX_FILE,
+        hdir.join(crate::tx::TX_FILE),
         crate::tx::TxFile::current(s.directory(), &row)?.is_some(),
     );
     Ok(format!("o{order}t{tx}"))
@@ -474,7 +474,7 @@ impl HourOrder {
             return Ok(None);
         };
         let rev = order::order_revision(&row.name, row.rows, &row.receipt);
-        let Some(file) = OrderFile::open(&s.directory().join("hours").join(&row.name))?
+        let Some(file) = OrderFile::open_hour(s.directory(), &row.name)?
             .filter(|f| f.revision == rev && u64::from(f.rows) == row.rows)
         else {
             return Ok(None);

@@ -142,7 +142,7 @@ impl Scan {
             return Ok(());
         }
         let rev = chain::order_revision(&row.name, row.rows, &row.receipt);
-        self.order = OrderFile::open(&dir.join("hours").join(&row.name))?
+        self.order = OrderFile::open_hour(dir, &row.name)?
             .filter(|f| f.revision == rev && u64::from(f.rows) == row.rows)
             .map(OrderReader::new);
         Ok(())

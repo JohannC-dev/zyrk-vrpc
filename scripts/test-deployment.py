@@ -33,13 +33,16 @@ live = services['thp2-live']
 assert live['command'] == ['history2', 'live', '/data/thp2']
 live_mount = live['volumes'][0]
 assert live_mount['type'] == 'volume' and live_mount['source'] == 'thp2-data' and not live_mount.get('read_only')
-# Ordre on-chain : seul écrivain d'order.t2, même volume en écriture,
-# priorité basse et plafonné pour ne pas affamer thp2-live.
+# Ordre on-chain : le magasin en lecture seule, seul thp2/order (order.t2)
+# en écriture ; priorité basse et plafonné pour ne pas affamer thp2-live.
 order = services['thp2-order']
 assert order['command'] == ['nice', '-n', '10', 'history2', 'order-hours', '/data/thp2', '--loop', '60']
-order_mount = order['volumes'][0]
+order_mount, order_rw = order['volumes']
 assert order_mount['type'] == 'volume' and order_mount['source'] == 'thp2-data' and order_mount['target'] == '/data'
-assert not order_mount.get('read_only')
+assert order_mount.get('read_only')
+assert order_rw['source'] == 'thp2-data' and order_rw['target'] == '/data/thp2/order'
+assert order_rw['volume']['subpath'] == 'thp2/order' and not order_rw.get('read_only')
+assert order['read_only'] and 'thp2-live' in order['depends_on']
 assert order['restart'] == 'unless-stopped' and order.get('stop_grace_period')
 assert order['mem_limit'] and order['cpus'] and 'healthcheck' not in order
 assert services['token-api']['read_only']

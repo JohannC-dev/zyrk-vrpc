@@ -187,7 +187,9 @@ bots qui envoient deux fois exactement le même trade dans le même slot.
 
 ## Stockage
 
-`hours/<heure>/order.t2`, à côté des blocs, un fichier par heure :
+`order/<heure>/order.t2`, un fichier par heure, dans le seul sous-dossier
+que `order-hours` écrit (le reste du magasin peut lui être monté en lecture
+seule) ; un ancien `hours/<heure>/order.t2` est encore lu s'il est seul :
 
 ```text
 order.t2 = trames zstd de 4 096 lignes | heures des blocs | statistiques | table | pied
@@ -258,7 +260,7 @@ sans `order.t2` courant, de la plus récente à la plus ancienne
 (`--oldest-first`, `--hours`, `--max-hours`, `--force`). Il ne lit que
 l'index et les blocs ; il n'écrit que `order.t2` (nom temporaire, synchronisé,
 renommé, puis vérifié contre la ligne `hours`). Une seule instance à la fois
-(`live/order-hours.lock`). Une heure en erreur est journalisée et la passe
+(`order/order-hours.lock`). Une heure en erreur est journalisée et la passe
 continue.
 
 Durée : 5 à 10 min par heure de données sur le portail public avec une seule

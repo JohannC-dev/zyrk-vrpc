@@ -14,11 +14,12 @@
 use super::*;
 use token_history::order::{finality, hour, sqd};
 
-/// The lock `order-hours` holds for its whole run.
-pub const ORDER_LOCK: &str = "live/order-hours.lock";
+/// The lock `order-hours` holds for its whole run, in `order/` (the only
+/// directory it writes: the rest of the store may be mounted read-only).
+pub const ORDER_LOCK: &str = "order/order-hours.lock";
 
 pub fn order_hours(dir: &Path, a: &Args) -> Result<()> {
-    fs::create_dir_all(dir.join("live"))?;
+    fs::create_dir_all(dir.join(token_history::order::ORDER_DIR))?;
     let lock = fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -302,6 +303,20 @@ mod tests {
         assert_eq!((done.stats.known, done.stats.not_finalized), (0, 10));
         let row = token_history::thp2::hour_row(&Store::open(d)?.db, h)?.unwrap();
         assert!(hour::has_current_order(d, &row, false));
+        // Written in order/<hour>/ only: the hour's directory is untouched
+        // (thp2-order mounts it read-only).
+        let name = hour_name(h * HOUR_MS);
+        assert!(
+            token_history::order::order_hour_dir(d, &name)
+                .join(token_history::order::ORDER_FILE)
+                .exists()
+        );
+        assert!(
+            !d.join("hours")
+                .join(&name)
+                .join(token_history::order::ORDER_FILE)
+                .exists()
+        );
         assert!(
             !hour::has_current_order(d, &row, true),
             "SQD mode redoes it"
@@ -411,12 +426,7 @@ mod tests {
                 Ok(())
             },
         )?;
-        assert!(
-            !d.join("hours")
-                .join(hour_name(base * HOUR_MS))
-                .join(token_history::order::ORDER_FILE)
-                .exists()
-        );
+        assert!(!token_history::order::order_path(d, &hour_name(base * HOUR_MS)).exists());
         Ok(())
     }
 

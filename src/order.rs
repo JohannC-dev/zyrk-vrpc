@@ -47,6 +47,33 @@ type Content = (
 
 /// File name of the order of an hour, in its directory.
 pub const ORDER_FILE: &str = "order.t2";
+/// Sub-directory of the store holding the order files, one directory per
+/// hour (`order/<hour>/order.t2`): the only place `order-hours` writes, so
+/// its container mounts the rest of the store read-only.
+pub const ORDER_DIR: &str = "order";
+
+/// Directory of the order file of hour `name` in store `dir`.
+pub fn order_hour_dir(dir: &Path, name: &str) -> std::path::PathBuf {
+    dir.join(ORDER_DIR).join(name)
+}
+
+/// Path of the order file of hour `name`: `order/<hour>/order.t2`, or the
+/// hour directory's when only that one exists (written before `order/`).
+pub fn order_path(dir: &Path, name: &str) -> std::path::PathBuf {
+    let new = order_hour_dir(dir, name).join(ORDER_FILE);
+    let old = dir.join("hours").join(name).join(ORDER_FILE);
+    if !new.exists() && old.exists() {
+        old
+    } else {
+        new
+    }
+}
+
+/// Removes the order files of hour `name` (both places).
+pub fn remove_order(dir: &Path, name: &str) {
+    std::fs::remove_file(dir.join("hours").join(name).join(ORDER_FILE)).ok();
+    std::fs::remove_dir_all(order_hour_dir(dir, name)).ok();
+}
 /// Rows per compressed chunk of `order.t2`.
 pub const CHUNK_ROWS: u32 = 4096;
 /// Largest `chunk_rows` a file may declare: a chunk is decompressed whole and
@@ -1088,6 +1115,12 @@ pub struct OrderFile {
 }
 
 impl OrderFile {
+    /// The order file of hour `name` of store `dir` ([`order_path`]).
+    pub fn open_hour(dir: &Path, name: &str) -> Result<Option<OrderFile>> {
+        let p = order_path(dir, name);
+        OrderFile::open(p.parent().context("order path")?)
+    }
+
     /// `Ok(None)` when the hour has no `order.t2`.
     pub fn open(hdir: &Path) -> Result<Option<OrderFile>> {
         let file = match File::open(hdir.join(ORDER_FILE)) {

@@ -731,7 +731,7 @@ Avec une clé d'API d'un compte de test qui a les fonctions activées
    `"status": "succeeded"`.
 6. **Infos d'un token** : `GET $API/v1/tokens/<mint>/info` répond en moins de
    20 ms.
-7. **Trades fantômes** : `sh_ 'ls /data/thp2/hours/*/order.t2 | wc -l'` ≈ le
+7. **Trades fantômes** : `sh_ 'ls /data/thp2/order/*/order.t2 | wc -l'` ≈ le
    nombre d'heures gardées (≈ 720) ≈ 12 h après P1 ; journaux de
    `thp2-order` sans `failed` qui reste au-dessus de 0. Une lecture
    `withOrder: true` sur une heure scellée montre `order.flags`

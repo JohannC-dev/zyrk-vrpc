@@ -568,7 +568,7 @@ pub fn derive_hour_with(
         .context("rows of the hour are not numbered contiguously")?;
     let hdir = dir.join("hours").join(&files.row.name);
     let rev = crate::order::order_revision(&files.row.name, files.row.rows, &files.row.receipt);
-    let mut order = crate::order::OrderFile::open(&hdir)?
+    let mut order = crate::order::OrderFile::open_hour(dir, &files.row.name)?
         .filter(|f| f.revision == rev && f.rows as usize == n_rows)
         .map(crate::order::OrderReader::new);
     let mut out = Vec::with_capacity(n_rows);

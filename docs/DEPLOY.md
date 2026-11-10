@@ -720,12 +720,27 @@ un bloc finalisé ; les lignes des autres slots sont marquées `notFinalized`
 requête par heure, quelques secondes ; plus vieux, seul le RPC public de
 Solana répond, par paquets de 1 000 slots, ≈ 1 min par heure), ≈ 10 Mo de réseau. L'ordre complet SQD (décrit ci-dessous) ne tourne
 qu'avec `ORDER_SOURCE=sqd` ; la réception de nos propres shreds
-(`feat/order-own-shreds`) est en pause, gardée pour plus tard. Même image, même image et même
-volume `thp2-data` (en écriture) que `thp2-live`, `restart: unless-stopped`,
-`stop_grace_period: 30s`, pas de healthcheck (comme `thp2-live`). Il n'écrit
-que `hours/<heure>/order.t2` (nom temporaire, synchronisé, renommé, puis
+(`feat/order-own-shreds`) est en pause, gardée pour plus tard. Même image et même
+volume `thp2-data` que `thp2-live`, **monté en lecture seule**, plus le seul
+sous-dossier `thp2/order` du volume monté par-dessus en écriture (`subpath`
+de Compose : Docker Engine ≥ 26, Compose ≥ 2.26) ; conteneur `read_only`,
+`depends_on: thp2-live`, `restart: unless-stopped`, `stop_grace_period: 30s`,
+pas de healthcheck (comme `thp2-live`). Il n'écrit donc que
+`order/<heure>/order.t2` (nom temporaire, synchronisé, renommé, puis
 revérifié contre la ligne `hours`), sous son propre verrou
-`live/order-hours.lock`. Détail : [ORDER.md](ORDER.md#bascule-en-prod).
+`order/order-hours.lock`. Les lecteurs (token-api, funrun, `upgrade-hours`)
+lisent `order/<heure>/order.t2`, et encore `hours/<heure>/order.t2` s'il
+n'y a que celui-là (fichiers écrits avant ce changement). `thp2-live` crée
+`/data/thp2/order` dès son démarrage et supprime l'ordre des heures qu'il
+retire (rétention, `remove-hours`, nouveau scellement) ; son balayage de
+démarrage retire les dossiers `order/<heure>` d'heures disparues.
+Détail : [ORDER.md](ORDER.md#bascule-en-prod).
+
+**Avant le premier déploiement qui contient `order/`** : Docker refuse un
+`subpath` qui n'existe pas encore. `thp2-live` le crée au démarrage, mais
+`thp2-order` peut être créé avant : le créer une fois à la main,
+`docker run --rm -v 6u5xevgcihosduqswjogl2jl_thp2-data:/data alpine mkdir -p /data/thp2/order`
+(ou relancer le déploiement s'il a échoué sur ce point).
 
 **Avant le premier déploiement qui contient ce service**, réinstaller
 `scripts/coolify-service-status.sh` sur Contabo sous
@@ -778,7 +793,7 @@ Cohabitation, vérifiée dans le code :
 - Un redéploiement du compose redémarre `thp2-order` : il reprend où il en
   était (les heures sans `order.t2` courant).
 - **Ne pas lancer `history2 order-hours` à la main pendant que `thp2-order`
-  tourne** : la commande prend le même verrou (`live/order-hours.lock`) et
+  tourne** : la commande prend le même verrou (`order/order-hours.lock`) et
   s'arrête aussitôt en erreur. Pour recalculer une heure (`--force`,
   `--hours`), arrêter d'abord `thp2-order` dans Coolify, puis le redémarrer.
 

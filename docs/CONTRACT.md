@@ -47,7 +47,7 @@ curseurs du contrat 1 reçoivent `400 invalid_cursor`.
 
 **Ordre on-chain (ajout compatible au contrat 3).** `order` de chaque
 opération porte aussi `txIndex`, `eventIndex`, `blockTimeMs` et `flags`, lus
-dans `hours/<heure>/order.t2` quand ce fichier est courant
+dans `order/<heure>/order.t2` quand ce fichier est courant
 (`order_revision` = lignes actuelles de l'heure) ; sinon `null` et
 `flags: ["unknownNotCovered"]` (heure ouverte, pas encore ordonnée, réparée).
 `tokens/{mint}/operations`, `wallets/{w}/buys` et `wallets/{w}/operations`

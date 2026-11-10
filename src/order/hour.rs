@@ -339,6 +339,7 @@ pub fn order_loaded(
         return Err(e);
     }
     let hdir = dir.join("hours").join(&row.name);
+    let odir = order_hour_dir(dir, &row.name);
     let revision = order_revision(&row.name, row.rows, &row.receipt);
     let mut summary = serde_json::to_value(&stats)?;
     summary["mode"] = mode_name(source.finality_only()).into();
@@ -349,10 +350,13 @@ pub fn order_loaded(
     if !still(&store)? || !hdir.is_dir() {
         return Ok(None);
     }
-    let file_bytes = write_order_file(&hdir, revision, &orders, &times, &covered, &summary)?;
+    std::fs::create_dir_all(&odir)?;
+    let file_bytes = write_order_file(&odir, revision, &orders, &times, &covered, &summary)?;
+    // A file of the hour's directory (written before `order/`) is superseded.
+    std::fs::remove_file(hdir.join(ORDER_FILE)).ok();
     if !still(&store)? {
         // Repaired or removed while computed: never leave a stale file.
-        std::fs::remove_file(hdir.join(ORDER_FILE)).ok();
+        std::fs::remove_file(odir.join(ORDER_FILE)).ok();
         return Ok(None);
     }
     Ok(Some(HourOrder {
@@ -376,7 +380,7 @@ pub fn mode_name(finality_only: bool) -> &'static str {
 /// `need_chain`, one with the full chain order (a finality-only file is not
 /// enough; a file written before the mode was recorded holds chain order).
 pub fn has_current_order(dir: &Path, row: &crate::thp2::HourRow, need_chain: bool) -> bool {
-    OrderFile::open(&dir.join("hours").join(&row.name))
+    OrderFile::open_hour(dir, &row.name)
         .ok()
         .flatten()
         .filter(|f| f.revision == order_revision(&row.name, row.rows, &row.receipt))

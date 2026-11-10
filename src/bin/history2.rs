@@ -178,7 +178,7 @@ fn seal_hour(
     fs::create_dir_all(&hdir)?;
     // The order of the rows being replaced (`history2 order-hours` computes
     // the new one once the hour is committed).
-    fs::remove_file(hdir.join(token_history::order::ORDER_FILE)).ok();
+    token_history::order::remove_order(out, name);
     fs::remove_file(hdir.join(token_history::tx::TX_FILE)).ok();
     fs::create_dir_all(&tmp)?;
     // Pass 1: spill compact JSON lines into hash buckets (zstd level 1).
@@ -1623,6 +1623,7 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
         t.commit()?;
         delete_token_hour(db, hour.div_euclid(24), hour.rem_euclid(24))?;
         let _ = fs::remove_dir_all(dir.join("hours").join(name));
+        token_history::order::remove_order(dir, name);
     }
     // Whole days of an index version 0 (outside the window by now).
     while db.execute(
@@ -2023,6 +2024,9 @@ impl Journals {
 /// Live ingestion from the PumpAPI WebSocket into the THP2 store, with a
 /// one-time catch-up from archives up to a handoff hour. Single writer.
 fn live(dir: &Path, a: &Args) -> Result<()> {
+    // First thing: thp2-order mounts this sub-directory (Docker subpath),
+    // which must exist before it starts.
+    fs::create_dir_all(dir.join(token_history::order::ORDER_DIR))?;
     let url = a
         .opt("--url")
         .unwrap_or("wss://stream.pumpapi.io/")
@@ -2358,6 +2362,7 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
         let hour = hour_id(name)?;
         delete_token_hour(&db, hour.div_euclid(24), hour.rem_euclid(24))?;
         fs::remove_dir_all(dir.join("hours").join(name))?;
+        token_history::order::remove_order(dir, name);
     }
     println!("{}", json!({"removed_hours": names}));
     Ok(())
@@ -2672,15 +2677,19 @@ mod storage_v2_tests {
         // Retention drops the first day only, files included (`order.t2` of
         // `history2 order-hours` too).
         let order = token_history::order::ORDER_FILE;
-        let kept = d.join("hours").join(hour_name((base + 24) * HOUR_MS));
-        fs::write(h0.join(order), b"order of h0")?;
-        fs::write(h1.join(order), b"order of h1")?;
-        fs::write(kept.join(order), b"order of the next day")?;
+        let odir = |h: i64| token_history::order::order_hour_dir(d, &hour_name(h * HOUR_MS));
+        for h in [base, base + 1, base + 24] {
+            fs::create_dir_all(odir(h))?;
+            fs::write(odir(h).join(order), b"order")?;
+        }
+        // One written before order/ existed, in the hour's directory.
+        fs::write(h1.join(order), b"old order of h1")?;
         prune_days(d, &db, &dict, base / 24 + 1)?;
         assert_eq!(wallet_files(d)?.len(), 1);
         assert!(!h0.exists() && !h1.exists());
-        assert!(kept.join(order).exists());
-        fs::remove_file(kept.join(order))?;
+        assert!(!odir(base).exists() && !odir(base + 1).exists());
+        assert!(odir(base + 24).join(order).exists());
+        fs::remove_dir_all(odir(base + 24))?;
         exact(d)?;
         Ok(())
     }
@@ -3942,8 +3951,17 @@ mod storage_v2_tests {
         File::open(&orphan)?.set_modified(old)?;
         let fresh = d.join("hours").join(hour_name((base - 31) * HOUR_MS));
         fs::create_dir_all(&fresh)?;
+        // order/<hour>/ of an hour gone (stale), a stale temporary order file.
+        let gone = token_history::order::order_hour_dir(d, &hour_name((base - 30) * HOUR_MS));
+        fs::create_dir_all(&gone)?;
+        File::open(&gone)?.set_modified(old)?;
+        let o0 = token_history::order::order_hour_dir(d, &hour_name(base * HOUR_MS));
+        fs::create_dir_all(&o0)?;
+        fs::write(o0.join("order.t2.tmp"), b"x")?;
+        set_old(&o0.join("order.t2.tmp"))?;
         let swept = maintenance::sweep_hours(d, &db)?;
-        assert_eq!((swept.files, swept.orphan_dirs), (8, 1));
+        assert_eq!((swept.files, swept.orphan_dirs), (9, 2));
+        assert!(!gone.exists() && o0.exists() && !o0.join("order.t2.tmp").exists());
         assert!(!orphan.exists() && fresh.exists());
         assert!(!h0.join("tx.t2.tmp").exists());
         assert!(h0.join("wallets.build.t2.tmp").exists());

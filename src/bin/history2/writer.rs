@@ -98,6 +98,8 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
     lock.try_lock()
         .context("another materializer holds writer.lock")?;
     let workers = archive_workers(args)?;
+    // The order files' directory exists before thp2-order mounts it.
+    fs::create_dir_all(dir.join(token_history::order::ORDER_DIR))?;
     // Nothing in tmp/ is in use before this process starts: archive
     // preparations, downloads and seal spills of an interrupted run.
     let freed = maintenance::sweep_tmp(dir, 0)?;
