@@ -181,7 +181,10 @@ fn rejected<'s>(
     code: &str,
     message: &str,
 ) -> v8::Local<'s, v8::Value> {
-    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    // `None` only while the isolate is terminating: no promise to settle.
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return v8::undefined(scope).into();
+    };
     let error = sdk_error(scope, code, message, None);
     resolver.reject(scope, error);
     resolver.get_promise(scope).into()
@@ -259,11 +262,20 @@ fn op(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv)
             return;
         }
     };
+    // Made first: without a promise (the isolate is terminating) the op is
+    // not sent, so no answer can arrive for a call nobody waits for.
+    let resolver = if awaited {
+        let Some(resolver) = v8::PromiseResolver::new(scope) else {
+            return;
+        };
+        Some(resolver)
+    } else {
+        None
+    };
     s.host_ops += 1;
     let call = s.next_call;
     s.next_call += 1;
-    if awaited {
-        let resolver = v8::PromiseResolver::new(scope).unwrap();
+    if let Some(resolver) = resolver {
         s.pending.insert(
             call,
             PendingOp {
