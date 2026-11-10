@@ -107,6 +107,8 @@ publiées par la CI, uniquement pour les services modifiés.
      `COOLIFY_GATEWAY_UUID`, `COOLIFY_DASHBOARD_UUID`, `NEXT_PUBLIC_CONVEX_URL`,
      `NEXT_PUBLIC_API_BASE_URL` ;
    - secret : `COOLIFY_TOKEN` (jeton API Coolify, permissions read + write + deploy).
+     Le mettre dans l'environnement `production` (pas au niveau du dépôt), et
+     limiter cet environnement à la branche `main` (*Deployment branches*).
    - vérification du compose Rust : secret d'environnement `COOLIFY_SERVICE_VERIFY_KEY`,
      variables `COOLIFY_SERVICE_SSH_TARGET` (`zyrk@5.189.173.137`) et
      `COOLIFY_SERVICE_SSH_KNOWN_HOSTS` (clé d'hôte vérifiée). Installer
@@ -123,7 +125,7 @@ publiées par la CI, uniquement pour les services modifiés.
 À chaque push sur `main` : tests des services modifiés → images `:<sha>` →
 `scripts/coolify-deploy.sh` met le tag (`docker_registry_image_tag` pour une
 application, variable `RUST_SHA` pour le service) puis appelle `/api/v1/deploy`
-dans l'ordre Rust → gateway → dashboard. Pour les applications, le script attend
+dans l'ordre funrun → Rust → gateway → dashboard. Pour les applications, le script attend
 `finished` via `/deployments/{uuid}`. Pour un service Compose, Coolify ne renvoie
 pas de `deployment_uuid` : le script vérifie directement sur le serveur que les
 deux conteneurs ont été recréés avec le SHA attendu, que l'API est saine et que
@@ -147,6 +149,44 @@ le contrôle avant toute modification Coolify. Pour un appel local, fournir
 **Rollback d'image** : relancer le script avec l'ancien SHA
 (`COOLIFY_URL=… COOLIFY_TOKEN=… scripts/coolify-deploy.sh application <uuid> <ancien-sha>`).
 
+## Sécurité de la CI (runner auto-hébergé)
+
+Le runner `nathan-linux` (machine de développement, utilisateur `johann`)
+exécute les tests **et** construit les images de production puis lance le
+déploiement (`COOLIFY_TOKEN`, clé SSH de vérification). Du code qui tourne sur
+ce runner peut lire tout ce que cet utilisateur lit et, avec l'accès Docker,
+devenir root sur la machine. Ce que fait `.github/workflows/ci.yml` :
+
+- **Pas de code de fork** : le job `changes`, dont tous les autres dépendent,
+  ne tourne pas pour une PR dont la branche vient d'un autre dépôt
+  (`github.event.pull_request.head.repo.full_name == github.repository`).
+- **Caches séparés** : `~/.cache/zyrk-ci/main/…` pour `main`,
+  `~/.cache/zyrk-ci/pr/…` pour les PR (cargo `target`, mix, npm, bun). Les
+  anciens dossiers `~/.cache/zyrk-ci/cargo-target` et `~/.cache/zyrk-ci/gateway`
+  ne servent plus : les supprimer à la main quand aucun job ne tourne.
+- **Images et déploiement** : seulement sur un push vers `main`. Le builder
+  BuildKit `zyrk-ci-v1` ne sert qu'au job `images` (jamais aux PR) ;
+  `vars.RELEASE_NO_CACHE=true` reconstruit sans aucune couche en cache.
+- **Runners** : `vars.CI_RUNNER_LABELS` (tests) et `vars.RELEASE_RUNNER_LABELS`
+  (`images`, `deploy`) choisissent les runners, en JSON, par exemple
+  `["self-hosted","linux","x64","zyrk-release"]`. Vides : tout reste sur le
+  runner actuel.
+- **Droits** : `permissions: {}` au niveau du workflow, `contents: read` par
+  job, `packages: write` pour `images` seulement. Le seul secret d'un job de
+  test est `CONVEX_DEV_DEPLOY_KEY` (déploiement Convex **de dev**, nécessaire
+  au codegen des composants) ; les secrets de production ne vont qu'au job
+  `deploy`.
+- **Épinglage** : actions tierces par SHA de commit (version en commentaire),
+  images de base des Dockerfile par `@sha256:`. Pour monter de version :
+  `gh api repos/<action>/commits/<tag> --jq .sha` et
+  `docker buildx imagetools inspect <image>:<tag>`.
+
+Ces protections ne remplacent pas une séparation réelle : tant que tests et
+images partagent la même machine et le même utilisateur Docker, une PR
+(même d'un collaborateur) peut atteindre les caches et le builder de `main`.
+Réglages à faire hors du dépôt : voir le rapport de la PR #42 et
+`docs/RELEASE_GUIDE.md`, A0.
+
 ## Fonctions hébergées : funrun v2 (bascule)
 
 funrun (`crates/funrun` + `crates/funrun-sandbox`) remplace l'ancien runtime
@@ -154,8 +194,9 @@ des fonctions. C'est une ressource Coolify **séparée**, sur Contabo, à côté
 la ressource « rust » dont elle lit le volume THP2 en lecture seule. Elle n'a
 pas de port public : seule la gateway l'appelle. L'image
 `ghcr.io/<owner>/token-history-funrun:<sha>` est construite par la CI au push
-sur `main` ; tant que la variable GitHub `COOLIFY_FUNRUN_UUID` est vide, la CI
-ne la déploie pas.
+sur `main`. Si la variable GitHub `COOLIFY_FUNRUN_UUID` est vide, un push qui
+touche funrun **ne déploie rien** (le job `deploy` échoue avant toute étape,
+pour ne jamais déployer rust sans funrun).
 
 ### À faire dans Coolify et GitHub **avant le merge**, dans cet ordre
 
@@ -295,17 +336,78 @@ ne la déploie pas.
    `COOLIFY_FUNRUN_UUID` = UUID de l'étape 2. À partir de là, chaque push sur
    `main` qui touche funrun construit l'image, met `FUNRUN_SHA` et attend un
    conteneur `funrun-<uuid>` sain avec le bon SHA.
-6. **Merger la PR.** La CI construit et déploie funrun (après rust, gateway et
-   dashboard). Au démarrage, funrun lance `funrun-sandbox --probe` avec un vrai
+6. **Merger la PR.** La CI construit et déploie funrun **en premier**, puis
+   rust, la gateway et le dashboard. Au démarrage, funrun lance `funrun-sandbox --probe` avec un vrai
    utilisateur de sandbox ; **si l'isolation est incomplète, le service
    s'arrête** (journal `fatal`, conteneur jamais sain, déploiement CI en
    échec). Dans les journaux d'un démarrage réussi : `sandbox_users`,
    `memory_cap mode=cgroup`, `sandbox_probe` puis `listening 0.0.0.0:8790`.
-   Les étapes de déploiement s'enchaînent : **si rust, la gateway ou le
-   dashboard échoue, funrun n'est pas déployé**. Dans ce cas, corriger puis
-   relancer le job `deploy` (*Re-run failed jobs*), ou déployer funrun seul avec
-   `scripts/coolify-deploy.sh service <uuid funrun> <sha> FUNRUN_SHA`, et ne
-   passer à l'étape 7 qu'avec un conteneur funrun sain.
+   Les étapes de déploiement s'enchaînent : **si funrun échoue, rust, la
+   gateway et le dashboard ne sont pas déployés**. Dans ce cas, corriger puis
+   relancer le job `deploy` (*Re-run failed jobs*), et ne passer à l'étape 7
+   qu'avec un conteneur funrun sain.
+
+### Sécurité du conteneur funrun : root et `seccomp=unconfined`
+
+**Ce qui est en place.** L'orchestrateur tourne en uid 0 *dans* le conteneur,
+mais sans les pouvoirs de root : `cap_drop: ALL` puis seulement `SETUID`,
+`SETGID` (lancer chaque sandbox sous l'uid de son compte) et `KILL` (arrêter
+un sandbox bloqué), `no-new-privileges`, système de fichiers en lecture seule,
+profil AppArmor `funrun` (celui de Docker + `userns`), cgroup privé,
+`pids_limit`, mémoire et CPU plafonnés. Le code des clients ne tourne jamais
+dans l'orchestrateur : chaque sandbox prend un uid sans capacité, un
+namespace réseau vide, Landlock (lecture seule sur THP2) et **son propre
+filtre seccomp, bien plus strict que celui de Docker**, avant la première
+ligne de code client (`crates/funrun-sandbox/README.md`).
+
+**Pourquoi `seccomp=unconfined`.** Le profil seccomp par défaut de Docker
+refuse `unshare(CLONE_NEWUSER | CLONE_NEWNET)` aux processus sans
+`CAP_SYS_ADMIN` ; or chaque sandbox en a besoin pour son namespace réseau
+vide. Donner `CAP_SYS_ADMIN` serait bien pire. Pourquoi root : Docker ne donne
+aucune capacité à un `USER` non root (pas d'ensemble *ambient*) et
+`no-new-privileges` interdit les capacités de fichier ; un orchestrateur non
+root ne pourrait donc pas changer d'uid pour lancer les sandboxes.
+
+**Le compromis (risque restant).**
+
+- L'orchestrateur, `funrun-live-index` et chaque sandbox *avant* son propre
+  filtre n'ont **aucun filtre seccomp** : tous les appels système du noyau
+  leur sont ouverts (mais sans capacité, sous AppArmor). Une faille du noyau
+  atteignable sans privilège serait exploitable depuis l'orchestrateur s'il
+  était compromis. Le code client, lui, reste toujours derrière le filtre du
+  sandbox.
+- Un orchestrateur compromis (il n'écoute que la gateway, sur le réseau
+  interne, avec `FUNCTIONS_TOKEN`) est uid 0 avec `SETUID` : il peut lire la
+  base `funrun.sqlite` et le stockage de **tous** les comptes, et prendre
+  l'uid de n'importe quel sandbox. Il ne peut ni monter, ni charger de module,
+  ni sortir du conteneur sans une faille du noyau.
+
+**Proposition : un profil seccomp sur mesure (pas encore appliqué).** Partir
+du profil par défaut de Docker *de la version du démon de Contabo* et y
+ajouter seulement `unshare` (et `clone`/`clone3` avec `CLONE_NEWUSER` et
+`CLONE_NEWNET`) sans condition de capacité. Tout le reste du profil Docker
+reste bloqué pour l'orchestrateur. Étapes, sur une machine de test d'abord :
+
+1. Récupérer le profil de la version du démon (`docker version`) :
+   `https://raw.githubusercontent.com/moby/profiles/<version>/seccomp/default.json`
+   (ou `moby/moby`, `profiles/seccomp/default.json`, au tag de la version).
+2. Dans `syscalls`, ajouter une entrée
+   `{"names": ["unshare", "setns"], "action": "SCMP_ACT_ALLOW"}` et retirer
+   `unshare` des entrées conditionnées par `CAP_SYS_ADMIN` ; pour `clone`,
+   enlever le masque qui refuse `CLONE_NEWUSER|CLONE_NEWNET` (`clone3` est
+   déjà renvoyé en `ENOSYS` par Docker, la glibc retombe sur `clone`).
+3. L'enregistrer dans le dépôt (`deploy/seccomp/funrun.json`), le copier sur
+   l'hôte (`/etc/docker/seccomp/funrun.json`, root, 644) et remplacer
+   `seccomp=unconfined` par `seccomp=/etc/docker/seccomp/funrun.json` dans le
+   compose (le chemin est lu sur l'hôte, au lancement du conteneur).
+4. Démarrer : funrun lance `funrun-sandbox --probe` et **refuse de démarrer**
+   si le namespace réseau, Landlock ou le filtre du sandbox manquent. Un
+   démarrage sain (`sandbox_probe` puis `listening`) valide le profil ; un
+   refus ne casse rien d'autre (remettre `seccomp=unconfined`).
+
+Pas appliqué dans cette mise en production : un profil faux empêche funrun
+de démarrer, et il doit suivre chaque mise à jour de Docker. À faire après la
+bascule, avec un essai sur une copie du compose.
 
 ### Suivi de funrun (page admin « Fonctions »)
 
