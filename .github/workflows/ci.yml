@@ -46,10 +46,10 @@ jobs:
       sdk: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.sdk }}
       images: ${{ steps.matrix.outputs.images }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - id: f
         if: github.event_name != 'workflow_dispatch'
-        uses: dorny/paths-filter@v3
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         with:
           # Le contrat interne (docs/CONTRACT.md, src/serve/http.rs) concerne Rust ET Phoenix.
           filters: |
@@ -97,8 +97,8 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: [self-hosted, linux, x64]
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@f00cc37de62c899691b45db1cc585604520c95a7 # branch 1.91.0
         with: { components: clippy }
       - &cargo-target
         name: Use the persistent cargo target
@@ -125,7 +125,7 @@ jobs:
     if: needs.changes.outputs.gateway == 'true'
     runs-on: [self-hosted, linux, x64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # Hex, deps and _build persist on the runner (~/.cache/zyrk-ci/gateway): only
       # mix.lock changes fetch or compile dependencies again. `compile --force` always
       # recompiles the gateway itself, so --warnings-as-errors sees every warning even
@@ -139,7 +139,7 @@ jobs:
             -e MIX_DEPS_PATH=/cache/deps -e MIX_BUILD_ROOT=/cache/build \
             -v "$cache:/cache" \
             -v "$GITHUB_WORKSPACE:/workspace" -w /workspace/gateway \
-            hexpm/elixir:1.17.3-erlang-27.1.2-alpine-3.20.3 \
+            hexpm/elixir:1.17.3-erlang-27.1.2-alpine-3.20.3@sha256:1ec24d1913fa669eb93797df02e70a021da73786ab2bbb1f0de1a6360ba90255 \
             sh -ec '
               mix local.hex --force --if-missing
               mix local.rebar --force --if-missing
@@ -155,8 +155,8 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     defaults: { run: { working-directory: dashboard } }
     steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with: { bun-version: 1.4.4 }
       - run: bun install --frozen-lockfile
       - run: bunx convex codegen --typecheck enable && git diff --exit-code convex/_generated
@@ -184,8 +184,8 @@ jobs:
       RUSTY_V8_SHA256: b6683e9afcb77fbd8cb2c3acf45d34d52029ab216b332522c95179c12f0fed3c
       CRATES: -p funrun-proto -p history-columns -p funrun-sandbox -p funrun
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.91.0
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@f00cc37de62c899691b45db1cc585604520c95a7 # branch 1.91.0
         with: { components: 'clippy, rustfmt' }
       - *cargo-target
       - name: Fetch the pinned prebuilt V8
@@ -208,7 +208,7 @@ jobs:
       # synthetic THP2 store builder and bundles built with the SDK 0.2 build.
       # No `cache: npm`: ~/.npm already persists on this runner, and restoring the
       # 870 MB archive from the GitHub cache took ~50 s per job.
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - run: npm ci --ignore-scripts && npm run build
@@ -227,9 +227,9 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     defaults: { run: { working-directory: funrun/sdk } }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       # No `cache: npm`: ~/.npm persists on this runner (see the funrun job).
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '24'
       - run: npm ci --ignore-scripts
@@ -252,12 +252,12 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.images) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - id: image
         env:
           OWNER: ${{ github.repository_owner }}
         run: echo "owner=${OWNER,,}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
         if: contains(matrix.platforms, 'arm64')
         with: { platforms: arm64 }
       # Persistent BuildKit builder instead of a fresh one per job: layers and the
@@ -283,9 +283,9 @@ jobs:
               || docker buildx inspect "$builder" >/dev/null
           fi
           docker buildx inspect --bootstrap "$builder" >/dev/null
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with: { registry: ghcr.io, username: '${{ github.actor }}', password: '${{ secrets.GITHUB_TOKEN }}' }
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           builder: zyrk-ci-v1
           context: ${{ matrix.context }}
@@ -313,7 +313,7 @@ jobs:
       COOLIFY_TOKEN: ${{ secrets.COOLIFY_TOKEN }}
       SHA: ${{ github.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Configure read-only Compose deployment verification
         if: needs.changes.outputs.rust == 'true' || (needs.changes.outputs.funrun == 'true' && vars.COOLIFY_FUNRUN_UUID != '')
         env:

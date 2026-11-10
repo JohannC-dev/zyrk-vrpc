@@ -1,5 +1,5 @@
 # glibc avoids the contended musl allocator seen during archive conversion.
-FROM rust:1.91-bookworm AS build
+FROM rust:1.91-bookworm@sha256:c1e5f19e773b7878c3f7a805dd00a495e747acbdc76fb2337a4ebf0418896b33 AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
@@ -13,7 +13,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cp target/release/token-api target/release/history2 /out/ \
     && strip /out/*
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 # tini relaie SIGTERM ; ca-certificates pour les commandes history2.
 RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates wget \
     && rm -rf /var/lib/apt/lists/* \

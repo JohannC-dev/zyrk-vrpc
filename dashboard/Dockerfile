@@ -2,7 +2,7 @@
 # Sur la plateforme de la machine qui construit ($BUILDPLATFORM) : la sortie standalone
 # n'est que du JavaScript, identique pour amd64 et arm64. Le build n'est donc fait
 # qu'une fois, en natif, au lieu d'une seconde fois sous émulation QEMU (~100 s).
-FROM --platform=$BUILDPLATFORM oven/bun:1.4.4-alpine AS build
+FROM --platform=$BUILDPLATFORM oven/bun:1.4.4-alpine@sha256:4cf82f5686b196504fe119db3fcd9185b191f82ece82c40680e597228ec6070a AS build
 WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile
@@ -18,7 +18,7 @@ RUN bun run build && rm -rf .next/standalone/node_modules/sharp .next/standalone
        fi
 
 # Runtime : sortie `standalone` de Next sur Alpine + Node d'apk (sans npm/yarn/corepack).
-FROM alpine:3.22
+FROM alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
 RUN apk add --no-cache nodejs tini && addgroup -S -g 10003 app && adduser -S -u 10003 -G app app
 ENV NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
 WORKDIR /app

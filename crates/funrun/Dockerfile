@@ -3,7 +3,7 @@
 #   docker build -f crates/funrun/Dockerfile -t token-history-funrun .
 # Run it with the options of deploy/funrun.compose.yml (capabilities, seccomp,
 # writable cgroups): without them the start-up probe fails and funrun exits.
-FROM rust:1.91-bookworm AS build
+FROM rust:1.91-bookworm@sha256:c1e5f19e773b7878c3f7a805dd00a495e747acbdc76fb2337a4ebf0418896b33 AS build
 WORKDIR /src
 # Prebuilt V8 of rusty_v8 =152.2.0, pinned: a tampered archive fails the build
 # and the build never downloads V8 itself (crates/funrun-sandbox/README.md).
@@ -25,7 +25,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cp target/release/funrun target/release/funrun-sandbox target/release/funrun-live-index /out/ \
     && strip /out/*
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc
 # tini relays SIGTERM and reaps; wget serves the healthcheck.
 RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates wget \
     && rm -rf /var/lib/apt/lists/* \
