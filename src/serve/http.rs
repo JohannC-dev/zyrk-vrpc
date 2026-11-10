@@ -104,6 +104,24 @@ pub fn route(
     p: &Params,
 ) -> (u16, Value) {
     let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
+    // `market` of trade items (pool state, fees, signer: ~500 bytes each) is
+    // opt-in: `market=true`. Pool events always carry theirs.
+    let with_market = match p.get("market").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => {
+            return (
+                400,
+                json!({"error": "invalid_parameter", "detail": {"parameter": "market"}}),
+            );
+        }
+    };
+    let trade_items = matches!(
+        seg.as_slice(),
+        ["internal", "v1", "tokens", _, "operations"]
+            | ["internal", "v1", "wallets", _, "buys" | "operations"]
+            | ["internal", "v1", "events"]
+    );
     let r: Result<Value> = match seg.as_slice() {
         ["health", "live"] => Ok(json!({"status": "alive"})),
         ["health", "ready"] => return readiness(cfg, draining),
@@ -190,7 +208,12 @@ pub fn route(
         _ => return (404, json!({"error": "not_found"})),
     };
     match r {
-        Ok(v) => (200, v),
+        Ok(mut v) => {
+            if trade_items && !with_market {
+                strip_trade_market(&mut v);
+            }
+            (200, v)
+        }
         Err(e) => match e.downcast_ref::<ApiError>() {
             Some(a) => (a.status, json!({"error": a.code, "detail": a.detail})),
             None => {
@@ -208,6 +231,22 @@ pub fn route(
                 }
             }
         },
+    }
+}
+
+/// Removes `market` from the trade items of a page (`items`, or `events` of the
+/// publication feed); pool events (`type`) keep it.
+fn strip_trade_market(v: &mut Value) {
+    for key in ["items", "events"] {
+        if let Some(items) = v.get_mut(key).and_then(Value::as_array_mut) {
+            for item in items {
+                if let Some(o) = item.as_object_mut()
+                    && !o.contains_key("type")
+                {
+                    o.remove("market");
+                }
+            }
+        }
     }
 }
 
@@ -391,4 +430,22 @@ pub fn serve(
         let _ = h.join();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod market_tests {
+    use super::*;
+
+    #[test]
+    fn trade_items_drop_market_unless_asked_and_pool_events_keep_it() {
+        let page = json!({"items": [
+            {"id": "t", "market": {"tokenReserveRaw": "1"}},
+            {"id": "p", "type": "poolEvent", "market": {"tokenReserveRaw": "2"}},
+        ]});
+        let mut v = page.clone();
+        strip_trade_market(&mut v);
+        assert!(v["items"][0].get("market").is_none());
+        assert_eq!(v["items"][1]["market"]["tokenReserveRaw"], "2");
+        assert_eq!(v["items"][0]["id"], "t");
+    }
 }

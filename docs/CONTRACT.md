@@ -21,7 +21,7 @@ Transport HTTP privé, `Authorization: Bearer <INTERNAL_TOKEN>` d'au moins
 | `GET /internal/v1/wallets/{w}/buys` | achats dont `trader` est le wallet |
 | `GET /internal/v1/wallets/{w}/operations` | achats et ventes, également utilisé par les fonctions hébergées |
 | `GET /internal/v1/volume/search` | volumes en devise native depuis les bougies THP2 |
-| `GET /internal/v1/events?after_seq&limit[&type]` | publication live volatile, `publishSeq` croissant dans un processus ; sans `type` (ou `trade`) les trades seuls, au format inchangé ; `type=poolEvent` les événements de pool seuls (`{"type":"poolEvent","kind","code",…}`, gardés 20 000 au plus contre 10 000 trades) ; `type=all` les deux, fusionnés. Trades et événements partagent la numérotation : une page filtrée saute des numéros, `scannedSeq` dit jusqu'où le filtre a tout vu |
+| `GET /internal/v1/events?after_seq&limit[&type][&market]` | publication live volatile, `publishSeq` croissant dans un processus ; `market=true` ajoute `market` (réserves après la ligne, frais, signataire) aux trades, absent par défaut (les événements de pool l'ont toujours) ; sans `type` (ou `trade`) les trades seuls, au format inchangé ; `type=poolEvent` les événements de pool seuls (`{"type":"poolEvent","kind","code",…}`, gardés 20 000 au plus contre 10 000 trades) ; `type=all` les deux, fusionnés. Trades et événements partagent la numérotation : une page filtrée saute des numéros, `scannedSeq` dit jusqu'où le filtre a tout vu |
 
 ## Historique
 

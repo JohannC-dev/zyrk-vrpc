@@ -90,6 +90,12 @@ complet pour les signaux.
 
 Les prix fournisseur ne sont pas des prix d'exécution. Aucune simulation n'est fournie.
 
+**`market=true`** (listes d'un token, achats et opérations d'un wallet) ajoute
+à chaque opération `market` : réserves du pool après la ligne du fournisseur
+(entiers bruts en texte), taux de frais en points de base, signataire et frais
+de priorité. Absent par défaut (≈ 500 octets par opération) ; `market=false`
+ou absent : pas de champ ; toute autre valeur : `400 invalid_parameter`.
+
 `signature` devient `null` lorsque THP2 supprime le sidecar, normalement deux
 heures après la fin de l'heure. `id` ne dépend pas de la signature mais peut
 changer si une heure live est remplacée par une archive. Dans l'historique,

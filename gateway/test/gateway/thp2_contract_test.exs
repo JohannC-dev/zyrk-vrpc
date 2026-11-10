@@ -67,10 +67,11 @@ defmodule Gateway.Thp2ContractTest do
     assert Plug.Conn.get_resp_header(conn, "cache-control") == ["no-store"]
   end
 
-  test "trade lists forward the chain order parameter, not unknown ones" do
+  test "trade lists forward the chain order and market parameters, not unknown ones" do
     Application.put_env(:gateway, :rust_req_options,
       plug: fn conn ->
         assert conn.query_params["order"] == "chain"
+        assert conn.query_params["market"] == "true"
         refute Map.has_key?(conn.query_params, "other")
 
         conn
@@ -88,6 +89,7 @@ defmodule Gateway.Thp2ContractTest do
       |> GatewayWeb.HistoryController.token_operations(%{
         "mint" => mint,
         "order" => "chain",
+        "market" => "true",
         "other" => "x"
       })
 
