@@ -3,16 +3,19 @@
 //!
 //! One query asks, for a slot range, every committed instruction of the two
 //! programs whose data starts with the Anchor event tag (the self-CPI that
-//! `emit_cpi!` makes), with its transaction (index, first signature, fee
-//! payer), and every block header (`includeAllBlocks`) so the coverage is
+//! `emit_cpi!` makes), with its transaction (index, fee payer, and the first
+//! signature only when the hour's rows still have signatures), and every block header (`includeAllBlocks`) so the coverage is
 //! exact. The portal answers a batch of blocks; the next query starts after
 //! the last block received and names its hash (`parentBlockHash`), so a
 //! missing or forked block fails instead of being skipped. Overload answers
-//! (429, 503, 529) are retried after their `Retry-After`.
+//! (429, 503, 529) are retried after their `Retry-After`. Responses come
+//! zstd-compressed (the portal does not compress with gzip).
 use super::*;
 use pump_decode::Decoder;
 use serde_json::json;
-use std::io::BufRead;
+use std::io::{BufRead, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_URL: &str = "https://portal.sqd.dev/datasets/solana-mainnet";
@@ -24,15 +27,21 @@ const BODY_LIMIT: u64 = 1 << 30;
 /// (~1 min of slots; skipped-slot runs are a few slots long).
 const MAX_SKIPPED_RUN: u64 = 150;
 
-/// The query for slots `from..=to`.
-pub fn query(from: u64, to: u64, parent: Option<&str>) -> Value {
+/// The query for slots `from..=to`. `signatures`: only the join by signature
+/// (rows that kept theirs, `sigs.bin`) needs them; a backfill does not. The
+/// selection already keeps committed instructions only.
+pub fn query(from: u64, to: u64, parent: Option<&str>, signatures: bool) -> Value {
+    let mut tx = json!({"transactionIndex": true, "feePayer": true});
+    if signatures {
+        tx["signatures"] = true.into();
+    }
     let mut q = json!({
         "type": "solana", "fromBlock": from, "toBlock": to, "includeAllBlocks": true,
         "fields": {
             "block": {"number": true, "hash": true, "parentHash": true, "timestamp": true},
-            "transaction": {"transactionIndex": true, "signatures": true, "feePayer": true},
+            "transaction": tx,
             "instruction": {"transactionIndex": true, "instructionAddress": true, "programId": true,
-                            "data": true, "isCommitted": true}
+                            "data": true}
         },
         "instructions": [{"programId": [pump_decode::PUMP_FUN, pump_decode::PUMP_SWAP],
                           "d8": [EVENT_TAG], "isCommitted": true, "transaction": true}]
@@ -135,7 +144,32 @@ pub struct FetchStats {
     pub blocks: u64,
     /// Decompressed JSON bytes received.
     pub bytes: u64,
+    /// Bytes on the wire (compressed).
+    pub wire_bytes: u64,
     pub seconds: f64,
+}
+
+/// Counts the bytes read through it.
+struct Counting<R> {
+    inner: R,
+    n: Arc<AtomicU64>,
+}
+impl<R: Read> Read for Counting<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let k = self.inner.read(buf)?;
+        self.n.fetch_add(k as u64, Ordering::Relaxed);
+        Ok(k)
+    }
+}
+
+/// The portal's delay hint (`Retry-After` in seconds), else `default`.
+fn retry_after(r: &ureq::http::Response<ureq::Body>, default: u64) -> u64 {
+    r.headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok()?.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite())
+        .map_or(default, |s| s.ceil() as u64)
+        .clamp(1, 60)
 }
 
 pub struct Portal {
@@ -145,6 +179,9 @@ pub struct Portal {
     /// Longest wait on an overloaded portal before giving up.
     pub max_wait: Duration,
     pub stats: FetchStats,
+    /// Ask for the transactions' signatures (`query`).
+    pub signatures: bool,
+    wire: Arc<AtomicU64>,
 }
 
 impl Portal {
@@ -165,6 +202,8 @@ impl Portal {
             decoder: Decoder::new(),
             max_wait: Duration::from_secs(1800),
             stats: FetchStats::default(),
+            signatures: true,
+            wire: Arc::default(),
         })
     }
 
@@ -183,7 +222,7 @@ impl Portal {
                             5
                         }
                     },
-                    429 | 503 | 529 | 500 | 502 | 504 => 5,
+                    429 | 503 | 529 | 500 | 502 | 504 => retry_after(&r, 5),
                     code => bail!("portal {path}: HTTP {code}"),
                 },
                 Err(e) => {
@@ -211,30 +250,40 @@ impl Portal {
         from: u64,
         to: u64,
         parent: Option<&str>,
-    ) -> Result<Option<ureq::BodyReader<'static>>> {
+    ) -> Result<Option<Box<dyn Read + Send>>> {
         let url = format!("{}/finalized-stream", self.base);
         let started = Instant::now();
         loop {
             self.stats.requests += 1;
-            let wait = match self.agent.post(&url).send_json(query(from, to, parent)) {
+            let sent = self
+                .agent
+                .post(&url)
+                .header("Accept-Encoding", "zstd")
+                .send_json(query(from, to, parent, self.signatures));
+            let wait = match sent {
                 Ok(r) => {
                     let code = r.status().as_u16();
                     match code {
                         200 => {
-                            return Ok(Some(
-                                r.into_body().into_with_config().limit(BODY_LIMIT).reader(),
-                            ));
+                            let zstd = r
+                                .headers()
+                                .get("content-encoding")
+                                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"zstd"));
+                            let raw = Counting {
+                                inner: r.into_body().into_with_config().limit(BODY_LIMIT).reader(),
+                                n: self.wire.clone(),
+                            };
+                            return Ok(Some(if zstd {
+                                Box::new(zstd::stream::read::Decoder::new(raw)?)
+                            } else {
+                                Box::new(raw)
+                            }));
                         }
                         204 => return Ok(None),
                         409 => bail!(
                             "portal: block {from} does not follow the previous one (fork or gap)"
                         ),
-                        429 | 503 | 529 | 500 | 502 | 504 => r
-                            .headers()
-                            .get("retry-after")
-                            .and_then(|v| v.to_str().ok()?.parse::<u64>().ok())
-                            .unwrap_or(5)
-                            .clamp(1, 60),
+                        429 | 503 | 529 | 500 | 502 | 504 => retry_after(&r, 5),
                         _ => {
                             let mut r = r;
                             let text = r.body_mut().read_to_string().unwrap_or_default();
@@ -348,6 +397,7 @@ impl Portal {
             }
         }
         self.stats.seconds += t0.elapsed().as_secs_f64();
+        self.stats.wire_bytes = self.wire.load(Ordering::Relaxed);
         Ok(())
     }
 }
@@ -445,6 +495,7 @@ impl Parallel {
             s.retries += p.stats.retries;
             s.blocks += p.stats.blocks;
             s.bytes += p.stats.bytes;
+            s.wire_bytes += p.stats.wire_bytes;
             s.seconds = s.seconds.max(p.stats.seconds);
         }
         s

@@ -21,6 +21,9 @@ pub trait BlockSource {
     fn exact_coverage(&self) -> bool {
         false
     }
+    /// Whether the next ranges need the transactions' signatures (some rows
+    /// still have theirs). A source that always has them ignores it.
+    fn want_signatures(&mut self, _on: bool) {}
 }
 impl BlockSource for sqd::Portal {
     fn blocks(
@@ -36,6 +39,9 @@ impl BlockSource for sqd::Portal {
     }
     fn exact_coverage(&self) -> bool {
         true
+    }
+    fn want_signatures(&mut self, on: bool) {
+        self.signatures = on;
     }
 }
 
@@ -53,6 +59,11 @@ impl BlockSource for sqd::Parallel {
     }
     fn exact_coverage(&self) -> bool {
         true
+    }
+    fn want_signatures(&mut self, on: bool) {
+        for p in &mut self.portals {
+            p.signatures = on;
+        }
     }
 }
 
@@ -118,6 +129,7 @@ pub fn order_rows(
     stats: &mut MatchStats,
 ) -> Result<Ordered> {
     let source_exact = source.exact_coverage();
+    source.want_signatures(rows.iter().any(|r| r.signature.is_some()));
     let mut by_slot: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (i, r) in rows.iter().enumerate() {
         if let Some(s) = r.slot {
@@ -220,6 +232,24 @@ pub fn hour_keys(
     Ok(Some((files.row, rows)))
 }
 
+/// The rows of a stored hour, read ahead of `order_loaded` (seconds taken).
+pub struct Loaded {
+    pub row: crate::thp2::HourRow,
+    pub rows: Vec<RowKeys>,
+    pub read_seconds: f64,
+}
+
+/// Reads the rows of a stored hour; `Ok(None)` when it is gone.
+pub fn load_hour(dir: &Path, hour: i64) -> Result<Option<Loaded>> {
+    let t0 = std::time::Instant::now();
+    let mut store = Store::open(dir)?;
+    Ok(hour_keys(&mut store, hour)?.map(|(row, rows)| Loaded {
+        row,
+        rows,
+        read_seconds: t0.elapsed().as_secs_f64(),
+    }))
+}
+
 /// Computes and installs `order.t2` of a stored hour. `Ok(None)` when the
 /// hour is gone or changed meanwhile (nothing installed).
 pub fn order_hour(
@@ -227,12 +257,37 @@ pub fn order_hour(
     hour: i64,
     source: &mut dyn BlockSource,
 ) -> Result<Option<HourOrder>> {
+    let loaded = load_hour(dir, hour)?;
+    order_loaded(dir, hour, loaded, source)
+}
+
+/// `order_hour` with rows read beforehand (e.g. while the previous hour was
+/// fetched). Rows read before the hour changed are read again first.
+pub fn order_loaded(
+    dir: &Path,
+    hour: i64,
+    loaded: Option<Loaded>,
+    source: &mut dyn BlockSource,
+) -> Result<Option<HourOrder>> {
     let t0 = std::time::Instant::now();
-    let mut store = Store::open(dir)?;
-    let Some((row, rows)) = hour_keys(&mut store, hour)? else {
-        return Ok(None);
+    let store = Store::open(dir)?;
+    let current = |l: &Loaded| -> Result<bool> {
+        let rev = order_revision(&l.row.name, l.row.rows, &l.row.receipt);
+        Ok(hour_row(&store.db, hour)?
+            .is_some_and(|r| order_revision(&r.name, r.rows, &r.receipt) == rev))
     };
-    let read_seconds = t0.elapsed().as_secs_f64();
+    let loaded = match loaded {
+        Some(l) if current(&l)? => l,
+        _ => match load_hour(dir, hour)? {
+            Some(l) => l,
+            None => return Ok(None),
+        },
+    };
+    let Loaded {
+        row,
+        rows,
+        read_seconds,
+    } = loaded;
     let mut stats = MatchStats::default();
     let (orders, times, covered) = order_rows(&rows, source, &mut stats)?;
     drop(rows);
@@ -257,7 +312,7 @@ pub fn order_hour(
         rows: row.rows,
         file_bytes,
         read_seconds,
-        seconds: t0.elapsed().as_secs_f64(),
+        seconds: read_seconds + t0.elapsed().as_secs_f64(),
         stats,
         fetch: source.fetch_stats(),
     }))
