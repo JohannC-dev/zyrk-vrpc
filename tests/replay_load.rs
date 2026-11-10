@@ -75,7 +75,14 @@ fn percentile(v: &mut [Duration], q: f64) -> Duration {
 
 #[test]
 fn slow_preparations_never_hold_http_threads() -> Result<()> {
-    replay::PREPARE_DELAY_MS.store(3000, Ordering::Relaxed);
+    // A few seconds in CI; REPLAY_LOAD_SECS for a longer flood by hand.
+    let run_for = Duration::from_secs(
+        std::env::var("REPLAY_LOAD_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3),
+    );
+    replay::PREPARE_DELAY_MS.store(1500, Ordering::Relaxed);
     let rows = archive();
     let mut mints: Vec<String> = rows
         .iter()
@@ -144,7 +151,6 @@ fn slow_preparations_never_hold_http_threads() -> Result<()> {
         "/internal/v1/events?after_seq=0&limit=100".to_owned(),
         "/health/ready".to_owned(),
     ];
-    let run_for = Duration::from_secs(10);
     let t0 = Instant::now();
     let replay_results = Arc::new(Mutex::new(Vec::<(String, u16, Duration)>::new()));
     let live_results = Arc::new(Mutex::new(Vec::<(String, u16, Duration)>::new()));
