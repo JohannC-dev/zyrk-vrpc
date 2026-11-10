@@ -3618,12 +3618,14 @@ mod storage_v2_tests {
     }
 
     #[test]
-    fn retention_defaults_to_ninety_days() -> Result<()> {
+    fn retention_defaults_to_thirty_days_and_is_capped_at_sixty() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        assert_eq!(token_history::ingestion::retention_days(dir.path()), 90);
-        fs::create_dir_all(dir.path().join("live"))?;
-        fs::write(dir.path().join("live/retention_days"), "30\n")?;
         assert_eq!(token_history::ingestion::retention_days(dir.path()), 30);
+        fs::create_dir_all(dir.path().join("live"))?;
+        fs::write(dir.path().join("live/retention_days"), "45\n")?;
+        assert_eq!(token_history::ingestion::retention_days(dir.path()), 45);
+        fs::write(dir.path().join("live/retention_days"), "90\n")?;
+        assert_eq!(token_history::ingestion::retention_days(dir.path()), 60);
         Ok(())
     }
 
