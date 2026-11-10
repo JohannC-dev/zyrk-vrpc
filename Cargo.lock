@@ -621,6 +621,7 @@ dependencies = [
  "axum",
  "bs58",
  "funrun-proto",
+ "history-columns",
  "hyper",
  "hyper-util",
  "libc",
@@ -787,6 +788,7 @@ name = "history-columns"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bs58",
  "funrun-proto",
  "libc",

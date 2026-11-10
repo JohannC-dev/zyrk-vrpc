@@ -27,6 +27,9 @@
     "./errors": "./dist/errors.js",
     "./build": "./dist/build.js",
     "./limits": "./dist/limits.js",
+    "./local": "./dist/local.js",
+    "./export": "./dist/export.js",
+    "./hourfile": "./dist/hourfile.js",
     "./globals": {
       "types": "./dist/globals.d.ts"
     }

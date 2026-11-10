@@ -337,7 +337,29 @@ async fn main() {
     };
     log_event("listening", &[("address", &address)]);
     let scheduler = tokio::spawn(engine.clone().run_loop(events));
-    let app = funrun::server::router(engine.clone(), &token);
+    // Hours served to `zyrk export` (local runs), read like a sandbox reads them.
+    let history = {
+        let live = match &live_index {
+            Some(index) => history_columns::Live::Snapshot(index.sandbox_env().1.into()),
+            None => history_columns::Live::Off,
+        };
+        match history_columns::ColumnsReader::open(&thp2_dir, live) {
+            Ok(reader) => Some(std::sync::Arc::new(reader)),
+            Err(error) => {
+                log_event(
+                    "warning",
+                    &[("message", &format!("history export disabled: {error:#}"))],
+                );
+                None
+            }
+        }
+    };
+    let app = funrun::server::router_with_history(
+        engine.clone(),
+        &token,
+        funrun::server::HttpLimits::default().request_timeout,
+        history,
+    );
     let shutdown = async {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("SIGTERM handler");

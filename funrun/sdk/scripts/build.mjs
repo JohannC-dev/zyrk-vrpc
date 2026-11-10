@@ -15,3 +15,14 @@ copyFileSync(
   new URL("../types/globals.d.ts", import.meta.url),
   new URL("../dist/globals.d.ts", import.meta.url),
 );
+// The sandbox bootstrap, run by `zyrk dev` / `runLocal` exactly as the
+// sandbox runs it (test/local.test.ts checks the copy), and the guest side
+// of ctx.storage until the user-storage branch brings it into the bootstrap.
+copyFileSync(
+  new URL("../../../crates/funrun-sandbox/src/bootstrap.js", import.meta.url),
+  new URL("../dist/sandbox-bootstrap.js", import.meta.url),
+);
+copyFileSync(
+  new URL("../src/local-storage-guest.js", import.meta.url),
+  new URL("../dist/local-storage-guest.js", import.meta.url),
+);

@@ -41,6 +41,7 @@ use token_history::{
 };
 
 mod batch;
+pub mod export;
 #[doc(hidden)]
 pub mod profile;
 mod row;
@@ -342,6 +343,50 @@ impl ColumnsReader {
             id,
             sealed,
         })
+    }
+
+    /// `query::coverage_live` of a window, as `read_hour` checks it (gaps,
+    /// retention horizon, sealed and live edges). The export route sends it
+    /// with each hour so that a local reader applies the same coverage rules.
+    pub fn coverage(&self, since: i64, until: i64) -> Result<Value, ReadError> {
+        if since < 0 || until <= since || until.saturating_sub(since) > MAX_WINDOW_MS {
+            return Err(error(
+                "invalid_window",
+                format!(
+                    "window must be non-empty, start at 0 or later and span at most {MAX_WINDOW_MS} ms"
+                ),
+                None,
+            ));
+        }
+        let mut c = self.conn().map_err(read_error)?;
+        let out = (|| -> Result<Value> {
+            c.store.db.execute_batch("BEGIN")?;
+            let r = (|| -> Result<Value> {
+                let version: i64 = c
+                    .store
+                    .db
+                    .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+                if c.version != Some(version) {
+                    reload_hours(&mut c.store)?;
+                    c.version = Some(version);
+                }
+                let s = &c.store;
+                let live = self
+                    .open
+                    .as_ref()
+                    .map(|o| o.curves().coverage(&s.hours))
+                    .unwrap_or_default();
+                query::coverage_live(s, &live, since, until)
+            })();
+            c.store
+                .db
+                .execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+            r
+        })();
+        if out.is_ok() {
+            self.give(c);
+        }
+        out.map_err(read_error)
     }
 
     fn live_hour(&self, t: &Target, hour: i64) -> Result<batch::Scan> {
