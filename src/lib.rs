@@ -1,6 +1,7 @@
 pub mod decode;
 pub mod history;
 pub mod ingestion;
+pub mod lines;
 pub mod model;
 pub mod order;
 pub mod packed;

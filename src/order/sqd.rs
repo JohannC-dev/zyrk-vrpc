@@ -13,7 +13,7 @@
 use super::*;
 use pump_decode::Decoder;
 use serde_json::json;
-use std::io::{BufRead, Read};
+use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -23,6 +23,9 @@ const EVENT_TAG: &str = "0xe445a52e51cb9a1d";
 /// A response is a batch of a few tens of MB, read line by line; refuse
 /// anything absurd.
 const BODY_LIMIT: u64 = 1 << 30;
+/// Largest decompressed line (one block with its selected instructions,
+/// a few hundred KB to a few MB): a longer one is refused, never buffered.
+pub const LINE_LIMIT: usize = 64 << 20;
 /// Longest run of slots without a block accepted at the end of a range
 /// (~1 min of slots; skipped-slot runs are a few slots long).
 const MAX_SKIPPED_RUN: u64 = 150;
@@ -181,6 +184,8 @@ pub struct Portal {
     pub stats: FetchStats,
     /// Ask for the transactions' signatures (`query`).
     pub signatures: bool,
+    /// Largest decompressed line accepted ([`LINE_LIMIT`]).
+    pub line_limit: usize,
     wire: Arc<AtomicU64>,
 }
 
@@ -203,6 +208,7 @@ impl Portal {
             max_wait: Duration::from_secs(1800),
             stats: FetchStats::default(),
             signatures: true,
+            line_limit: LINE_LIMIT,
             wire: Arc::default(),
         })
     }
@@ -274,7 +280,9 @@ impl Portal {
                                 n: self.wire.clone(),
                             };
                             return Ok(Some(if zstd {
-                                Box::new(zstd::stream::read::Decoder::new(raw)?)
+                                let mut d = zstd::stream::read::Decoder::new(raw)?;
+                                d.window_log_max(crate::lines::ZSTD_WINDOW_LOG_MAX)?;
+                                Box::new(d)
                             } else {
                                 Box::new(raw)
                             }));
@@ -336,9 +344,13 @@ impl Portal {
             };
             let mut last = None;
             let mut cut = None;
-            for line in std::io::BufReader::new(body).lines() {
+            for line in crate::lines::capped(std::io::BufReader::new(body), self.line_limit) {
                 let line = match line {
-                    Ok(l) => l,
+                    // Too long: an answer we refuse, not a cut to resume.
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        bail!("portal: at slot {next}: {e}")
+                    }
+                    Ok(l) => String::from_utf8(l).context("portal: line not UTF-8")?,
                     Err(e) => {
                         cut = Some(e);
                         break;

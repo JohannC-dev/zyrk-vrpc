@@ -1167,6 +1167,11 @@ const HANDOFF_WINDOW_MS: i64 = 60_000;
 /// The contract asks for 60 s after the seal; two hours covers a slow consumer.
 const SEALED_KEEP_MS: i64 = 2 * HOUR_MS;
 const ARCHIVE_ORIGIN: &str = "https://replay.pumpapi.io/";
+/// Largest archive line decoded (one event: a few KB).
+const ARCHIVE_LINE_LIMIT: usize = 16 << 20;
+/// Largest archive hour the manifest may announce (~600 MB measured on
+/// 9 November): a larger size is refused before any download.
+const ARCHIVE_MAX_BYTES: u64 = 4 << 30;
 
 /// Archive projection, identical to the THP1 import: every input line counts
 /// for `_archiveLine` (1-based), only pump/pump-amm events are kept.
@@ -1204,12 +1209,26 @@ fn archive_entry(hour: i64) -> Result<Option<(String, u64)>> {
         .body_mut()
         .read_json()?;
     ensure!(m["prefix"] == prefix.as_str(), "unexpected manifest prefix");
-    Ok(m["files"]
+    manifest_entry(&m, &key)
+}
+
+/// The (key, size) of `key` in a day manifest; a size above
+/// [`ARCHIVE_MAX_BYTES`] is refused (it sizes the download and its checks).
+fn manifest_entry(m: &Value, key: &str) -> Result<Option<(String, u64)>> {
+    let Some(f) = m["files"]
         .as_array()
         .context("manifest files")?
         .iter()
-        .find(|f| f["key"] == key.as_str())
-        .and_then(|f| Some((key.clone(), f["size"].as_u64()?))))
+        .find(|f| f["key"] == key)
+    else {
+        return Ok(None);
+    };
+    let size = f["size"].as_u64().context("manifest size")?;
+    ensure!(
+        size <= ARCHIVE_MAX_BYTES,
+        "manifest announces {size} bytes for {key} (more than {ARCHIVE_MAX_BYTES})"
+    );
+    Ok(Some((key.to_owned(), size)))
 }
 
 /// Downloads one archive hour (size and SHA-256 checked), seals it and adds it
@@ -1262,9 +1281,9 @@ fn download_archive(part: &Path, url: &str, size: u64) -> Result<String> {
 fn names_from_archive_file(part: &Path, hdir: &Path) -> Result<(usize, u64)> {
     let mut names = token_history::token_meta::Builder::default();
     let mut d = zstd::stream::read::Decoder::new(File::open(part)?)?;
-    d.window_log_max(31)?;
+    d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
     let mut lines = 0u64;
-    for line in BufReader::new(d).split(b'\n') {
+    for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
         let line = line?;
         lines += 1;
         if line.is_empty() {
@@ -1373,9 +1392,9 @@ fn tx_from_archive_file(
     // Content → its signature, `None` once two archive rows disagree.
     let mut sigs: HashMap<[u8; 32], Option<token_history::order::Sig>> = HashMap::new();
     let mut d = zstd::stream::read::Decoder::new(File::open(part)?)?;
-    d.window_log_max(31)?;
+    d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
     let mut lines = 0u64;
-    for line in BufReader::new(d).split(b'\n') {
+    for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
         let line = line?;
         lines += 1;
         if line.is_empty() {
@@ -1414,8 +1433,8 @@ fn compare_archive(dir: &Path, name: &str, work: &Path) -> Result<()> {
     let mut count: HashMap<[u8; 32], i64> = HashMap::new();
     let (mut archive_rows, mut lines) = (0u64, 0u64);
     let mut d = zstd::stream::read::Decoder::new(File::open(&part)?)?;
-    d.window_log_max(31)?;
-    for line in BufReader::new(d).split(b'\n') {
+    d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
+    for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
         let line = line?;
         lines += 1;
         if line.is_empty() {
@@ -1508,8 +1527,8 @@ fn fetch_archive_hour(
     let mut lines = 0u64;
     let r = seal_hour(dir, &name, receipt, None, o, dict, &mut |emit| {
         let mut d = zstd::stream::read::Decoder::new(File::open(&part)?)?;
-        d.window_log_max(31)?;
-        for line in BufReader::new(d).split(b'\n') {
+        d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
+        for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
             let line = line?;
             lines += 1;
             if line.is_empty() {
@@ -3949,6 +3968,16 @@ mod storage_v2_tests {
         )?;
         assert_eq!(prune_sealed_journals(&sealed, SEALED_KEEP_MS)?, 1);
         assert!(!late.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_absurd_archive_size_in_the_manifest_is_refused() -> Result<()> {
+        let m = json!({"files": [{"key": "a", "size": 620_975_264u64},
+            {"key": "b", "size": 1u64 << 40}]});
+        assert_eq!(manifest_entry(&m, "a")?, Some(("a".into(), 620_975_264)));
+        assert!(manifest_entry(&m, "b").is_err());
+        assert_eq!(manifest_entry(&m, "c")?, None);
         Ok(())
     }
 

@@ -520,6 +520,22 @@ fn an_empty_portal_batch_before_the_end_is_an_error_unless_finalized_past_it() {
 }
 
 #[test]
+fn a_huge_portal_line_is_refused_not_buffered_or_retried() {
+    let calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let seen = calls.clone();
+    let (url, h) = fake_portal(move |_, _| {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (200, portal_block(100) + &"x".repeat(10_000) + "\n", false)
+    });
+    let mut p = sqd::Portal::new(&url).unwrap();
+    p.line_limit = 4096;
+    let e = p.blocks(100, 104, &mut |_| Ok(())).unwrap_err();
+    assert!(format!("{e:#}").contains("longer than 4096"), "{e:#}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    stop(&url, h);
+}
+
+#[test]
 fn a_cut_portal_body_resumes_after_its_last_block() {
     let calls = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
     let seen = calls.clone();
