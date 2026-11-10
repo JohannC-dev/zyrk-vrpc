@@ -276,3 +276,95 @@ async fn the_route_reuses_a_recent_snapshot() {
     );
     h.close().await;
 }
+
+#[tokio::test]
+async fn the_snapshot_counts_storage_webhooks_replays_and_exports() {
+    use funrun::storage::PutOptions;
+    use funrun_proto::ipc::StorageArea;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    let h = Harness::with(|o| {
+        o.storage.dir = Some(path);
+        o.storage.min_free_bytes = 0;
+        o.storage.min_object_bytes = 0;
+        o.webhook.allow_http = true;
+    });
+    let storage = h.engine.storage.clone().expect("storage enabled");
+    storage
+        .put(
+            "alice",
+            StorageArea::Short,
+            "a",
+            &[1u8; 100],
+            PutOptions::default(),
+        )
+        .unwrap();
+    storage
+        .put(
+            "alice",
+            StorageArea::Durable,
+            "b",
+            &[1u8; 50],
+            PutOptions::default(),
+        )
+        .unwrap();
+    storage
+        .put(
+            "bob",
+            StorageArea::Long,
+            "c",
+            &[1u8; 10],
+            PutOptions::default(),
+        )
+        .unwrap();
+    let now = funrun::model::now_ms();
+    let options = h.engine.options.webhook.clone();
+    h.db.tx(|s| {
+        let body: funrun::webhooks::ConfigBody =
+            serde_json::from_value(json!({"url": "http://127.0.0.1:9/hook"})).unwrap();
+        s.put_webhook("alice", &body, &options, now)?;
+        s.enqueue_webhook(
+            "alice",
+            "message",
+            None,
+            None,
+            json!({"x": 1}),
+            &options,
+            now,
+        )?;
+        s.put_replay(
+            "alice",
+            &json!({"id": "r1", "program": "p", "status": "running", "createdAt": now}),
+        )?;
+        s.measure_export("bob", now, 2048, 12.5)
+    })
+    .unwrap();
+    let limits = funrun::export::ExportLimits::default();
+    let snapshot = funrun::admin::snapshot_with(&h.engine, Some(&limits)).unwrap();
+    let st = &snapshot["storage"];
+    assert_eq!(st["enabled"], true);
+    assert_eq!(st["accountCount"], 2);
+    assert_eq!(st["accounts"][0]["account"], "alice");
+    assert_eq!(st["accounts"][0]["areas"]["durable"], 51);
+    let w = &snapshot["webhooks"];
+    assert_eq!(
+        (w["configured"].as_i64(), w["pending"].as_i64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(w["accounts"][0]["account"], "alice");
+    let r = &snapshot["replays"];
+    assert_eq!(
+        (r["active"].as_i64(), r["startedToday"].as_i64()),
+        (Some(1), Some(1))
+    );
+    assert_eq!(r["limits"]["concurrent"], 2);
+    let e = &snapshot["exports"];
+    assert_eq!(e["enabled"], true);
+    assert_eq!(e["bytes"], 2048);
+    assert_eq!(e["top"][0]["account"], "bob");
+    assert_eq!(e["limits"]["dailyBytes"], limits.daily_bytes);
+    // Without the export route, its budgets are absent.
+    let plain = funrun::admin::snapshot(&h.engine).unwrap();
+    assert_eq!(plain["exports"]["enabled"], false);
+    h.close().await;
+}

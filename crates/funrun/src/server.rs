@@ -50,7 +50,8 @@ impl Api {
         {
             return Ok(value.clone());
         }
-        let value = crate::admin::snapshot(&self.engine)?;
+        let value =
+            crate::admin::snapshot_with(&self.engine, self.history.as_ref().map(|h| &h.limits))?;
         *cached = Some((Instant::now(), value.clone()));
         Ok(value)
     }

@@ -56,7 +56,39 @@ export type Snapshot = {
   /** Échecs dus au service (mémoire, sandbox, panne interne) : liste séparée. */
   serviceFailures: Entry[];
   incidents: Entry[];
+  /** Absents d'un funrun plus ancien que ces fonctions. */
+  storage?: StorageSummary;
+  webhooks?: WebhookSummary;
+  replays?: ReplaySummary;
+  exports?: ExportSummary;
 };
+
+export type StorageSummary =
+  | { enabled: false }
+  | {
+      enabled: true; committedBytes: number; ledgerBytes: number; diskCapBytes: number;
+      accountCount: number; otherAccounts: number;
+      accounts: { account: string; committedBytes: number; objects: number; areas: Record<string, number> }[];
+    };
+export type WebhookSummary = {
+  configured: number; pending: number; failed: number; dropped: number; slowAccounts: number;
+  oldestPendingAgeMs: number | null; otherAccounts: number;
+  accounts: { account: string; enabled: boolean; pending: number; failed: number; oldestPendingAgeMs: number | null; dropped: number; failedTotal: number; slow: boolean }[];
+};
+export type ReplaySummary = {
+  limits: { concurrent: number; perDay: number; global: number; cpuMs: number; readBytes: number; maxDeliveries: number };
+  active: number; startedToday: number;
+  accounts: { account: string; active: number; startedToday: number; failedToday: number }[];
+};
+export type ExportSummary = {
+  enabled: boolean; limits: { dailyBytes: number; dailyReadMs: number } | null;
+  accounts: number; requests: number; bytes: number; readMs: number;
+  top: { account: string; requests: number; bytes: number; readMs: number }[];
+};
+
+/** Part d'un budget utilisée (0 à 1), `null` sans budget. */
+export const budgetShare = (used: number, limit: number | null | undefined) =>
+  limit ? Math.min(1, Math.max(0, used / limit)) : null;
 
 export const BUCKET_MS = 5 * 60_000;
 /** Rafraîchissement de la page ouverte ; au-delà de STALE_MS sans réponse, alerte rouge. */

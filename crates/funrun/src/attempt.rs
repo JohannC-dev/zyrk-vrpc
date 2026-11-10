@@ -843,7 +843,9 @@ impl Attempt {
         if self.job.replay.is_some() {
             // A replay is isolated: nothing reaches the bot. Same checks and
             // output charge as live, answered as a message never queued.
-            return Ok(serde_json::json!({"id": null, "seq": null, "dropped": true, "replayed": true}));
+            return Ok(
+                serde_json::json!({"id": null, "seq": null, "dropped": true, "replayed": true}),
+            );
         }
         let job = self.job.clone();
         let usage = self.usage.clone();

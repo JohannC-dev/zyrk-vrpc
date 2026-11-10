@@ -9,7 +9,7 @@ import { Nav } from "@/components/nav";
 import { Loading } from "@/components/ui";
 import { fmt } from "@/lib/format";
 import {
-  OUTCOMES, OUTCOME_LABELS, displayedAccounts, REFRESH_MS, SERVICE_OUTCOMES, downtimes, failed, fmtBytes, fmtDuration, fmtTime, gaps, refreshBanner, trendSlots,
+  OUTCOMES, OUTCOME_LABELS, budgetShare, displayedAccounts, REFRESH_MS, SERVICE_OUTCOMES, downtimes, failed, fmtBytes, fmtDuration, fmtTime, gaps, refreshBanner, trendSlots,
   type Account, type Entry, type OutcomeName, type Outcomes, type Refresh, type Snapshot, type Usage,
 } from "@/lib/funrun";
 
@@ -147,6 +147,7 @@ function Body({ s, now, name, period, setPeriod }: { s: Snapshot; now: number; n
       <Problems title="Échecs récents des programmes" entries={s.failures} name={name} empty="Aucun échec récent." />
       <Problems title="Incidents du service" entries={s.incidents} name={name} empty="Aucun incident récent." />
       <Days s={s} />
+      <Features s={s} name={name} />
       <h2>Limites configurées</h2>
       <p className="muted">
         Par exécution : CPU {fmt(cfg.execCpuMs)} ms, lecture {fmt(cfg.execReadMs)} ms, durée {fmt(cfg.execWallMs)} ms, tas {fmtBytes(cfg.execHeapBytes)}.
@@ -322,6 +323,61 @@ function Problems({ title, entries, name, empty }: { title: string; entries: Ent
             </tbody>
           </table>
         </div>
+      )}
+    </>
+  );
+}
+
+/** Stockage des comptes, webhooks, replays et exports (funrun récent seulement). */
+function Features({ s, name }: { s: Snapshot; name: (a?: string) => string }) {
+  const st = s.storage, w = s.webhooks, r = s.replays, e = s.exports;
+  if (!st && !w && !r && !e) return null;
+  const exportShare = e?.limits ? budgetShare(e.top[0]?.bytes ?? 0, e.limits.dailyBytes) : null;
+  return (
+    <>
+      <h2>Stockage, webhooks, replays, exports</h2>
+      <div className="stats">
+        {st && (st.enabled
+          ? <Stat label="Stockage des comptes" value={`${fmtBytes(st.committedBytes)} / ${fmtBytes(st.diskCapBytes)}`}
+              meter={[st.committedBytes, st.diskCapBytes]} sub={`${fmt(st.accountCount)} compte(s)`} />
+          : <Stat label="Stockage des comptes" value="désactivé" tone="warn" />)}
+        {w && <Stat label="Webhooks en attente" value={fmt(w.pending)} tone={w.failed > 0 || w.slowAccounts > 0 ? "warn" : undefined}
+          sub={`${fmt(w.configured)} configuré(s) · ${fmt(w.failed)} échoué(s) · ${fmt(w.dropped)} perdu(s)${w.oldestPendingAgeMs != null ? ` · plus ancien ${fmtDuration(w.oldestPendingAgeMs)}` : ""}`} />}
+        {r && <Stat label="Replays en cours" value={`${fmt(r.active)} / ${r.limits.global}`} meter={[r.active, r.limits.global]}
+          sub={`${fmt(r.startedToday)} lancé(s) aujourd'hui`} />}
+        {e && <Stat label="Exports aujourd'hui" value={fmtBytes(e.bytes)} tone={exportShare != null && exportShare > 0.8 ? "warn" : undefined}
+          sub={e.enabled && e.limits ? `${fmt(e.requests)} requête(s) · budget ${fmtBytes(e.limits.dailyBytes)} par compte` : "route d'export désactivée"} />}
+      </div>
+      {st?.enabled && st.accounts.length > 0 && (
+        <table>
+          <thead><tr><th>Compte</th><th className="num">Stockage</th><th className="num">Objets</th><th>Par espace</th></tr></thead>
+          <tbody>
+            {st.accounts.map((a) => (
+              <tr key={a.account}>
+                <td>{name(a.account)}</td>
+                <td className="num">{fmtBytes(a.committedBytes)}</td>
+                <td className="num">{fmt(a.objects)}</td>
+                <td>{Object.entries(a.areas).map(([k, v]) => `${k} ${fmtBytes(v)}`).join(" · ")}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+      {w && w.accounts.some((a) => a.pending > 0 || a.failed > 0) && (
+        <table>
+          <thead><tr><th>Compte (webhook)</th><th className="num">En attente</th><th className="num">Échoués</th><th className="num">Perdus</th><th>État</th></tr></thead>
+          <tbody>
+            {w.accounts.filter((a) => a.pending > 0 || a.failed > 0).map((a) => (
+              <tr key={a.account}>
+                <td>{name(a.account)}</td>
+                <td className="num">{fmt(a.pending)}</td>
+                <td className={`num ${a.failed > 0 ? "bad" : ""}`}>{fmt(a.failed)}</td>
+                <td className="num">{fmt(a.dropped)}</td>
+                <td>{!a.enabled ? "désactivé" : a.slow ? "lent" : "normal"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       )}
     </>
   );

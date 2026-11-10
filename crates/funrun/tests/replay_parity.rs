@@ -46,13 +46,24 @@ fn normalize(delivery: &Value) -> Value {
         .iter()
         .map(|e| {
             if e["kind"] == "gap" {
-                json!(["gap", e["reason"], e["fromMs"], e["toMs"], e["after"],
-                    e["resumeAfter"], e["missed"]])
+                json!([
+                    "gap",
+                    e["reason"],
+                    e["fromMs"],
+                    e["toMs"],
+                    e["after"],
+                    e["resumeAfter"],
+                    e["missed"]
+                ])
             } else {
                 let o = &e["operation"];
-                json!([e["kind"], o["order"]["ord"], o["publishSeq"],
+                json!([
+                    e["kind"],
+                    o["order"]["ord"],
+                    o["publishSeq"],
                     e.get("windowQuoteRaw").cloned().unwrap_or(Value::Null),
-                    e["orderFallback"] == true])
+                    e["orderFallback"] == true
+                ])
             }
         })
         .collect()
@@ -99,16 +110,15 @@ async fn the_service_replay_delivers_the_local_runners_deliveries() {
             assert!(tokio::time::Instant::now() < deadline, "{name} did not end");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let deliveries: Vec<Value> = h
-            .db
-            .read(|s| s.replay_jobs("alice", &id, 0, 1000))
-            .unwrap()
-            .into_iter()
-            .map(|j| {
-                assert_eq!(j.status, JobStatus::Succeeded, "{j:?}");
-                normalize(&j.result.unwrap())
-            })
-            .collect();
+        let deliveries: Vec<Value> =
+            h.db.read(|s| s.replay_jobs("alice", &id, 0, 1000))
+                .unwrap()
+                .into_iter()
+                .map(|j| {
+                    assert_eq!(j.status, JobStatus::Succeeded, "{j:?}");
+                    normalize(&j.result.unwrap())
+                })
+                .collect();
         got.insert(name.clone(), Value::Array(deliveries));
     }
     assert_eq!(

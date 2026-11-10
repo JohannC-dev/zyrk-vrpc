@@ -133,6 +133,134 @@ pub fn snapshot(engine: &Engine) -> Result<Value> {
     snapshot_at(engine, now_ms())
 }
 
+/// [`snapshot`] plus the history export's daily budgets (they live in the
+/// HTTP layer, not in the engine).
+pub fn snapshot_with(
+    engine: &Engine,
+    export: Option<&crate::export::ExportLimits>,
+) -> Result<Value> {
+    let mut v = snapshot_at(engine, now_ms())?;
+    if let Some(l) = export {
+        v["exports"]["limits"] = json!({
+            "dailyBytes": l.daily_bytes,
+            "dailyReadMs": l.daily_read_ms,
+        });
+        v["exports"]["enabled"] = true.into();
+    }
+    Ok(v)
+}
+
+/// Keeps the `limit` rows of `rows` with the largest `key` (then account),
+/// and the number of rows left out.
+fn top_by(rows: Vec<Value>, key: impl Fn(&Value) -> i64, limit: usize) -> (Vec<Value>, usize) {
+    let mut rows = rows;
+    rows.sort_by(|a, b| {
+        key(b)
+            .cmp(&key(a))
+            .then_with(|| a["account"].as_str().cmp(&b["account"].as_str()))
+    });
+    let others = rows.len().saturating_sub(limit);
+    rows.truncate(limit);
+    (rows, others)
+}
+
+/// User storage, webhook queues, replays and exports: the parts other
+/// features add to the snapshot. Each is bounded to [`TOP_ACCOUNTS`] accounts.
+fn features(engine: &Engine, now: i64, today: &str) -> Result<Value> {
+    let storage = match &engine.storage {
+        None => json!({"enabled": false}),
+        Some(st) => {
+            let all = st.usage_all()?;
+            // One row per (account, area): summed per account, areas kept.
+            let mut per: BTreeMap<String, Value> = BTreeMap::new();
+            for r in all["accounts"].as_array().into_iter().flatten() {
+                let id = r["account"].as_str().unwrap_or_default().to_string();
+                let e = per.entry(id.clone()).or_insert_with(
+                    || json!({"account": id, "committedBytes": 0, "objects": 0, "areas": {}}),
+                );
+                let bytes = r["committedBytes"].as_i64().unwrap_or(0);
+                e["committedBytes"] = (e["committedBytes"].as_i64().unwrap_or(0) + bytes).into();
+                e["objects"] = (e["objects"].as_i64().unwrap_or(0)
+                    + r["objects"].as_i64().unwrap_or(0))
+                .into();
+                let area = r["area"].as_str().unwrap_or("?").to_string();
+                e["areas"][area] = bytes.into();
+            }
+            let accounts = per.len();
+            let (top, others) = top_by(
+                per.into_values().collect(),
+                |v| v["committedBytes"].as_i64().unwrap_or(0),
+                TOP_ACCOUNTS,
+            );
+            json!({
+                "enabled": true,
+                "committedBytes": all["committedBytes"],
+                "ledgerBytes": all["ledgerBytes"],
+                "diskCapBytes": all["diskCapBytes"],
+                "accountCount": accounts,
+                "accounts": top,
+                "otherAccounts": others,
+            })
+        }
+    };
+    let (webhooks, replays, exports) = engine.db.read(|s: &Store| {
+        Ok((
+            s.webhook_summary(now)?,
+            s.admin_replays(now - now.rem_euclid(DAY_MS), TOP_ACCOUNTS)?,
+            s.admin_exports(today, TOP_ACCOUNTS)?,
+        ))
+    })?;
+    let hooks = webhooks.as_array().cloned().unwrap_or_default();
+    let sum = |k: &str| {
+        hooks
+            .iter()
+            .map(|h| h[k].as_i64().unwrap_or(0))
+            .sum::<i64>()
+    };
+    let (pending, failed, dropped) = (sum("pending"), sum("failed"), sum("dropped"));
+    let slow = hooks.iter().filter(|h| h["slow"] == true).count();
+    let oldest = hooks
+        .iter()
+        .filter_map(|h| h["oldestPendingAgeMs"].as_i64())
+        .max();
+    let configured = hooks.len();
+    let (top, others) = top_by(
+        hooks,
+        |h| h["pending"].as_i64().unwrap_or(0) * 1_000_000 + h["failed"].as_i64().unwrap_or(0),
+        TOP_ACCOUNTS,
+    );
+    let mut exports = exports;
+    exports["enabled"] = false.into();
+    exports["limits"] = Value::Null;
+    Ok(json!({
+        "storage": storage,
+        "webhooks": {
+            "configured": configured,
+            "pending": pending,
+            "failed": failed,
+            "dropped": dropped,
+            "slowAccounts": slow,
+            "oldestPendingAgeMs": oldest,
+            "accounts": top,
+            "otherAccounts": others,
+        },
+        "replays": {
+            "limits": {
+                "concurrent": engine.options.replay.concurrent,
+                "perDay": engine.options.replay.per_day,
+                "global": engine.options.replay.global,
+                "cpuMs": engine.options.replay.cpu_ms,
+                "readBytes": engine.options.replay.read_bytes,
+                "maxDeliveries": engine.options.replay.max_deliveries,
+            },
+            "active": replays["active"],
+            "startedToday": replays["startedToday"],
+            "accounts": replays["accounts"],
+        },
+        "exports": exports,
+    }))
+}
+
 pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
     let today = utc_day(now);
     let month_start = utc_day(now - 29 * DAY_MS);
@@ -290,6 +418,7 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
     let running: usize = live.running.values().sum();
     let waiting: u32 = live.waiting.values().sum();
 
+    let mut features = features(engine, now, &today)?;
     let monitor = &engine.monitor;
     let mut report = monitor.report();
     let take = |key: &str, report: &mut Value| report.get_mut(key).map(Value::take);
@@ -349,5 +478,9 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
         "failures": take("failures", &mut report),
         "serviceFailures": take("serviceFailures", &mut report),
         "incidents": take("incidents", &mut report),
+        "storage": features["storage"].take(),
+        "webhooks": features["webhooks"].take(),
+        "replays": features["replays"].take(),
+        "exports": features["exports"].take(),
     }))
 }

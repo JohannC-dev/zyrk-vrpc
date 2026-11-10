@@ -1764,6 +1764,64 @@ impl Store {
         )?)
     }
 
+    /// Replays of every account for the admin snapshot: how many are
+    /// unfinished, how many started since `since`, and the `limit` accounts
+    /// with the most unfinished then started ones (`replays_account` index).
+    pub fn admin_replays(&self, since: i64, limit: usize) -> Result<Value> {
+        let (active, started): (i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(status IN ('queued','running','cancelling')),0),
+                    COALESCE(SUM(created>=?1),0) FROM replays",
+            params![since],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT account, SUM(status IN ('queued','running','cancelling')) AS active,
+                    SUM(created>=?1) AS started, SUM(status='failed' AND created>=?1)
+             FROM replays GROUP BY account HAVING active>0 OR started>0
+             ORDER BY active DESC, started DESC, account LIMIT ?2",
+        )?;
+        let rows: Vec<Value> = stmt
+            .query_map(params![since, limit as i64], |r| {
+                Ok(json!({
+                    "account": r.get::<_, String>(0)?,
+                    "active": r.get::<_, i64>(1)?,
+                    "startedToday": r.get::<_, i64>(2)?,
+                    "failedToday": r.get::<_, i64>(3)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(json!({"active": active, "startedToday": started, "accounts": rows}))
+    }
+
+    /// History exports of `day` for the admin snapshot: totals and the
+    /// `limit` accounts that used the most bytes.
+    pub fn admin_exports(&self, day: &str, limit: usize) -> Result<Value> {
+        let (accounts, requests, bytes, read_ms): (i64, i64, i64, f64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(requests),0), COALESCE(SUM(bytes),0),
+                    COALESCE(SUM(read_ms),0) FROM export_usage WHERE day=?",
+            params![day],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT account, requests, bytes, read_ms FROM export_usage WHERE day=?
+             ORDER BY bytes DESC, account LIMIT ?",
+        )?;
+        let rows: Vec<Value> = stmt
+            .query_map(params![day, limit as i64], |r| {
+                Ok(json!({
+                    "account": r.get::<_, String>(0)?,
+                    "requests": r.get::<_, i64>(1)?,
+                    "bytes": r.get::<_, i64>(2)?,
+                    "readMs": r.get::<_, f64>(3)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(
+            json!({"accounts": accounts, "requests": requests, "bytes": bytes,
+            "readMs": read_ms, "top": rows}),
+        )
+    }
+
     /// Whether a job of the replay is queued or running (children included).
     pub fn replay_busy(&self, replay: &str) -> Result<bool> {
         Ok(self.conn.query_row(

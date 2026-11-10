@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { BUCKET_MS, STALE_MS, downtimes, failed, gaps, refreshBanner, trendSlots, type Bucket, type Outcomes } from "../lib/funrun.ts";
+import { BUCKET_MS, STALE_MS, budgetShare, downtimes, failed, gaps, refreshBanner, trendSlots, type Bucket, type Outcomes } from "../lib/funrun.ts";
 import { fetchFunrunSnapshot } from "../convex/funrunFetch.ts";
 
 const secret = "s".repeat(32);
@@ -58,4 +58,10 @@ test("l'action distingue gateway injoignable, funrun injoignable et secret refus
   assert.equal(refused.ok ? null : refused.error, "gateway_unreachable");
   const garbage = await fetchFunrunSnapshot("http://gw", secret, answer(200, { schema: 2 }));
   assert.equal(garbage.ok ? null : garbage.error, "invalid_snapshot");
+});
+
+test("budgetShare: part of a daily budget, capped, null without a budget", () => {
+  assert.equal(budgetShare(512, 1024), 0.5);
+  assert.equal(budgetShare(4096, 1024), 1);
+  assert.equal(budgetShare(10, null), null);
 });
