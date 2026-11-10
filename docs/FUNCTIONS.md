@@ -366,7 +366,7 @@ Mesuré sur l'heure du 7 novembre 12 h : 13 665 lignes, 100 067 couples
   et les créateurs, pas les destinataires de frais. L'ajouter demanderait
   d'indexer les destinataires (~100 000 entrées par heure en plus, +11 % ;
   les lignes de frais copiées pèsent au plus ~1,7 Mo par heure en zstd 19,
-  soit ≤ ~3,7 Go sur 90 jours), une version 4 de `wallets.t2` et la
+  soit ≤ ~1,2 Go à 30 jours, ~2,4 Go à 60), une version 4 de `wallets.t2` et la
   reconstruction de tous les fichiers (`upgrade-hours`) ; les blocs, eux,
   gardent déjà tout (`type`, `feeMint`, `recipients`) : rien à redécouper.
 - Avec `withOrder`, ces lignes sont jointes à leur événement de chaîne :

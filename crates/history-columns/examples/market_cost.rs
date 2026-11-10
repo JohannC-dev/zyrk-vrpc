@@ -1,5 +1,6 @@
 //! Cost and content of `with_market` reads on a real store: for each scope,
-//! the read time without and with the market columns (best of N), the bytes
+//! the read time without options, with the market columns, and with every
+//! option (`withMarket` + `withEvents` + `withOrder`), best of N; the bytes
 //! sent, and how the reserve flags are spread.
 //!
 //!   cargo run --release -p history-columns --example market_cost -- \
@@ -17,8 +18,9 @@ fn read(
     scope: &Scope,
     since: i64,
     until: i64,
-    market: bool,
+    mode: usize,
 ) -> Result<(f64, Vec<HourBatch>)> {
+    let market = mode > 0;
     let mut q = ReadRequest {
         scope: scope.clone(),
         since_ms: since,
@@ -28,8 +30,8 @@ fn read(
         allow_partial: true,
         after_hour: None,
         with_market: market,
-        with_events: false,
-        with_order: false,
+        with_events: mode == 2,
+        with_order: mode == 2,
     };
     let t = Instant::now();
     let mut out = Vec::new();
@@ -52,21 +54,21 @@ fn main() -> Result<()> {
             Some(("token", m)) => Scope::Token(m.into()),
             _ => continue,
         };
-        let mut best = [f64::MAX; 2];
+        let mut best = [f64::MAX; 3];
+        let mut bytes = [0usize; 3];
+        let mut rows = [0usize; 3];
         let mut batches = Vec::new();
         for _ in 0..runs {
-            for (k, market) in [false, true].into_iter().enumerate() {
-                let (ms, b) = read(&reader, &scope, since, until, market)?;
-                best[k] = best[k].min(ms);
-                if market {
-                    batches = b;
+            for (k, b) in best.iter_mut().enumerate() {
+                let (ms, out) = read(&reader, &scope, since, until, k)?;
+                *b = b.min(ms);
+                bytes[k] = out.iter().map(batch_bytes).sum();
+                rows[k] = out.iter().map(|b| b.len).sum();
+                if k == 1 {
+                    batches = out;
                 }
             }
         }
-        let (plain, _) = read(&reader, &scope, since, until, false)?;
-        let _ = plain;
-        let rows: usize = batches.iter().map(|b| b.len).sum();
-        let bytes: usize = batches.iter().map(batch_bytes).sum();
         let count = |bit: u16| -> usize {
             batches
                 .iter()
@@ -83,7 +85,7 @@ fn main() -> Result<()> {
         println!(
             "{}",
             json!({"scope": s, "rows": rows, "ms_plain": best[0], "ms_market": best[1],
-                "bytes_market": bytes, "flags": flags})
+                "ms_all": best[2], "bytes": bytes, "flags": flags})
         );
     }
     Ok(())

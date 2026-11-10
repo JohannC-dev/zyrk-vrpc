@@ -282,7 +282,7 @@ rien et repointe l'heure vers un autre fichier qui contient exactement ses
 blocs (sinon il journalise un incident). Il retire les temporaires de plus
 d'une heure (`*.t2.tmp`, `wallets.build.*`, `wallets.upgrade.*`,
 `wallets.verify.*`) et les dossiers d'heure sans ligne dans l'index de plus
-d'une heure. La rétention par défaut passe à 90 jours (`live/retention_days`).
+d'une heure. La rétention par défaut est de 30 jours, 60 au plus (`live/retention_days`, plafonné à 60).
 
 **Lecture d'un fichier corrompu.** Le pied de `wallets.t2` est borné à ce que
 le fichier peut contenir, et le nombre d'entrées d'un wallet aux octets

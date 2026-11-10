@@ -150,9 +150,11 @@ pied     : révision, lignes, taille des trames, positions, magique THPORD1
   jamais un faux ordre (testé).
 - **Coût mesuré : 5 748 903 octets pour 4 754 146 lignes (5 heures), 1,21
   octet par ligne.** Moyenne locale 902 000 lignes par heure : ~1,1 Mo par
-  heure, **~2,4 Go pour 90 jours** (projection linéaire, pas une mesure sur
-  90 jours).
-- La signature n'est pas gardée (64 octets par ligne, ~110 Go pour 90 jours) :
+  heure ; au débit de la prod, **~0,7 Go à 30 jours, ~1,4 Go à 60 jours**
+  (projection linéaire ; 1 261 083 octets mesurés pour l'heure 2026-11-07
+  15 h, 1 027 916 lignes, frais créateur joints compris).
+- La signature n'est pas gardée (64 octets par ligne, ~37 Go à 30 jours, ~74 Go
+  à 60) :
   `(slot, txIndex)` désigne la transaction de façon unique, la signature se
   retrouve avec un `getBlock` de ce slot.
 - Les lignes restent rangées comme aujourd'hui (par token, ordre fournisseur).
@@ -204,8 +206,10 @@ Durée : 5 à 10 min par heure de données sur le portail public avec une seule
 connexion ; `--fetchers N` (3 par défaut) découpe chaque heure en parts
 récupérées en parallèle, vérifiées bout à bout (hash du bloc précédent) :
 **300 s par heure mesurées avec 3 connexions** (heure 2026-11-07 11 h), contre
-~600 s avec une seule. Les 727 heures de la prod (30 jours) : **~2,5 jours** à 3 connexions ;
-90 jours : ~7,5 jours. Mémoire mesurée : ~400 Mo. Téléchargement : ~480 Mo par heure de
+~600 s avec une seule (archives : 333 s, 2026-11-06 22 h ; 358 s pour
+2026-11-07 15 h le 10 novembre). La rétention de la prod est de 30 jours (60
+au plus) : le rattrapage de la bascule couvre ses ~720 heures, **~2,5 à
+3 jours** à 3 connexions ; 60 jours : ~5 à 6 jours. Mémoire mesurée : ~400 Mo. Téléchargement : ~480 Mo par heure de
 données (~350 Go pour 30 jours).
 
 ## Bascule en prod

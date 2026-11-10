@@ -524,7 +524,8 @@ réparation.
 Espace attendu : −10 Go de journaux scellés dans les 2 h qui suivent l'étape 1,
 −4 Go de `tmp/` au démarrage, +16,5 Go de sauvegarde (étape 0, rendus à
 l'étape 4), +17 Go à l'étape 2, −13 Go environ à l'étape 4, puis la
-croissance vers ≈ 146 Go à 90 jours (WALLET_READ_COST.md § 9.6).
+croissance vers ≈ 55 Go à 30 jours (≈ 110 Go si la rétention passe un jour à
+60 jours, le maximum ; WALLET_READ_COST.md § 9.6).
 
 ### Ordre on-chain (`order.t2`)
 
@@ -555,7 +556,8 @@ conteneur absent n'est pas listé).
   n'accélérerait guère.
 - **Premier rattrapage** : les heures récentes d'abord (une heure scellée est
   ordonnée ~5 min après son scellement), puis les anciennes : ~2,5 jours pour
-  30 jours de données à 3 connexions, ~7,5 jours pour 90 jours. Pendant ce
+  30 jours de données à 3 connexions (la rétention de la prod : c'est le
+  rattrapage de la bascule), ~5 jours pour 60 jours. Pendant ce
   temps, l'API sert `flags: ["unknownNotCovered"]` pour les heures pas encore
   ordonnées ([API.md](API.md#ordre-on-chain)).
 - **Journaux** : une ligne JSON par heure ordonnée (`known`, `no_match`,
@@ -608,10 +610,12 @@ ne changerait pas :
 `history2 order-hours` ordonne ces heures sans signature (`sigs.bin` est
 supprimé après 2 h) : mesuré sur 2026-11-06 22 h, 99,76 % des lignes jointes
 (975 932 sur 978 233 ; 2 296 sans clé : distributions de frais `creator`
-sans mint), 99,9995 % des opérations achat/vente, 5 lignes sans
+sans mint, que cette branche joint maintenant à leur événement on-chain), 99,9995 % des opérations achat/vente, 5 lignes sans
 correspondance, **5 min 33 par heure** (≈ 1 Go lu en flux depuis
-SQD, rien d'écrit à part `order.t2`, 1,2 Mo). Les 637 heures d'archives
-prennent donc ≈ 59 h d'une seule commande `order-hours` (`--fetchers 3`).
+SQD, rien d'écrit à part `order.t2`, 1,2 Mo). Avec la rétention de 30 jours,
+le rattrapage de la bascule couvre ~720 heures, dont les heures d'archives
+encore dans la fenêtre : ≈ 2,5 à 3 jours d'une seule commande `order-hours`
+(`--fetchers 3`), le service `thp2-order` le fait de lui-même.
 
 ### Sauvegarde et restauration
 
