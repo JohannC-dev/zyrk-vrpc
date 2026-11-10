@@ -31,8 +31,9 @@ pub fn order_hours(dir: &Path, a: &Args) -> Result<()> {
         Some(files) => Box::new(hour::SavedBlocks(
             files.split(',').map(Into::into).collect(),
         )),
-        None => Box::new(sqd::Portal::new(
+        None => Box::new(sqd::Parallel::new(
             a.opt("--portal").unwrap_or(sqd::DEFAULT_URL),
+            a.num("--fetchers", 3)?,
         )?),
     };
     let mut done = 0usize;

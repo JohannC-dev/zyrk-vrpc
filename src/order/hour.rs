@@ -39,6 +39,23 @@ impl BlockSource for sqd::Portal {
     }
 }
 
+impl BlockSource for sqd::Parallel {
+    fn blocks(
+        &mut self,
+        from: u64,
+        to: u64,
+        f: &mut dyn FnMut(ChainBlock) -> Result<()>,
+    ) -> Result<()> {
+        sqd::Parallel::blocks(self, from, to, f)
+    }
+    fn fetch_stats(&self) -> Value {
+        serde_json::to_value(self.stats()).unwrap_or(Value::Null)
+    }
+    fn exact_coverage(&self) -> bool {
+        true
+    }
+}
+
 /// Blocks saved from the portal (JSON lines, zstd or plain), for audits and
 /// tests. Covers the range only if every saved line lies in it in order.
 pub struct SavedBlocks(pub Vec<std::path::PathBuf>);

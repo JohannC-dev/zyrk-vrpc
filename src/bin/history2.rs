@@ -2202,7 +2202,7 @@ fn main() -> Result<()> {
              | verify OUT [THP1_DATASET]\n\
              | upgrade-hours OUT [--workers N] [--max-hours N] [--force]   (alias build-wallet-files)\n\
              | recompress OUT [--max-hours N]\n\
-             | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--portal URL | --saved FILES]\n\
+             | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--fetchers N] [--portal URL | --saved FILES]\n\
              | drop-wallet-tables OUT [--force]"
         ),
     }

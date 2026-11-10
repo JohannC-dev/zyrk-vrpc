@@ -293,3 +293,102 @@ impl Portal {
         Ok(())
     }
 }
+
+/// Several portal connections fetching consecutive parts of a range at
+/// once (the portal takes ~20 s to prepare a batch). The parts are checked
+/// to link (first block of a part after the last of the previous one) and
+/// handed over in slot order.
+pub struct Parallel {
+    pub portals: Vec<Portal>,
+}
+
+impl Parallel {
+    pub fn new(base: &str, n: usize) -> Result<Parallel> {
+        ensure!((1..=8).contains(&n), "between 1 and 8 fetchers");
+        Ok(Parallel {
+            portals: (0..n).map(|_| Portal::new(base)).collect::<Result<_>>()?,
+        })
+    }
+
+    /// Slots a fetcher takes per round: bounds the blocks held in memory.
+    const SPAN: u64 = 2000;
+
+    pub fn blocks(
+        &mut self,
+        from: u64,
+        to: u64,
+        f: &mut dyn FnMut(ChainBlock) -> Result<()>,
+    ) -> Result<()> {
+        let n = self.portals.len() as u64;
+        let mut last: Option<String> = None;
+        let mut start = from;
+        while start <= to {
+            let end = to.min(start + n * Self::SPAN - 1);
+            self.round(start, end, &mut last, f)?;
+            start = end + 1;
+        }
+        Ok(())
+    }
+
+    fn round(
+        &mut self,
+        from: u64,
+        to: u64,
+        last: &mut Option<String>,
+        f: &mut dyn FnMut(ChainBlock) -> Result<()>,
+    ) -> Result<()> {
+        let n = self.portals.len() as u64;
+        let span = (to - from) / n + 1;
+        let parts: Vec<Result<Vec<ChainBlock>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = self
+                .portals
+                .iter_mut()
+                .enumerate()
+                .map(|(i, p)| {
+                    let a = from + i as u64 * span;
+                    let z = (a + span - 1).min(to);
+                    s.spawn(move || -> Result<Vec<ChainBlock>> {
+                        let mut out = Vec::new();
+                        if a <= z {
+                            p.blocks(a, z, &mut |b| {
+                                out.push(b);
+                                Ok(())
+                            })?;
+                        }
+                        Ok(out)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| bail!("fetcher panicked")))
+                .collect()
+        });
+        for part in parts {
+            for b in part? {
+                if let Some(h) = last.as_ref() {
+                    ensure!(
+                        &b.parent_hash == h,
+                        "portal: block {} does not follow the previous part",
+                        b.slot
+                    );
+                }
+                *last = Some(b.hash.clone());
+                f(b)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn stats(&self) -> FetchStats {
+        let mut s = FetchStats::default();
+        for p in &self.portals {
+            s.requests += p.stats.requests;
+            s.retries += p.stats.retries;
+            s.blocks += p.stats.blocks;
+            s.bytes += p.stats.bytes;
+            s.seconds = s.seconds.max(p.stats.seconds);
+        }
+        s
+    }
+}
