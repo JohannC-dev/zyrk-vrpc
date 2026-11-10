@@ -326,6 +326,9 @@ async fn route(
     let Some(storage) = engine.storage.clone() else {
         return Err(disabled());
     };
+    // A few requests of the account at once, and a server-wide bound below
+    // the connection limit: slow transfers never take every connection.
+    let slot = storage.enter_http(account)?;
     let text = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
     match (rest, method) {
         (["usage"], &Method::GET) => {
@@ -377,6 +380,7 @@ async fn route(
                     read(
                         engine,
                         storage,
+                        slot,
                         account,
                         area,
                         key,
@@ -430,6 +434,8 @@ struct Meter {
     account: String,
     started: Instant,
     sent: u64,
+    /// The account's HTTP storage slot, held until the body is sent.
+    _slot: crate::storage::HttpSlot,
 }
 
 impl Drop for Meter {
@@ -442,6 +448,7 @@ impl Drop for Meter {
 async fn read(
     engine: &Arc<Engine>,
     storage: Arc<UserStorage>,
+    slot: crate::storage::HttpSlot,
     account: &str,
     area: StorageArea,
     key: String,
@@ -450,7 +457,8 @@ async fn read(
     head_only: bool,
 ) -> Result<Response> {
     let owner = account.to_string();
-    let found = blocking(move || storage.open_object(&owner, area, &key)).await?;
+    let opener = storage.clone();
+    let found = blocking(move || opener.open_object(&owner, area, &key)).await?;
     let Some((head, mut file)) = found else {
         return Err(not_found());
     };
@@ -498,32 +506,53 @@ async fn read(
         account: account.to_string(),
         started: Instant::now(),
         sent: 0,
+        _slot: slot,
     };
+    // A reader slower than `http_min_bytes_per_sec` is cut (its connection
+    // goes back to the others); the account's I/O rate paces each chunk.
+    let cut_at = storage.http_deadline(end - start);
     // One blocking read of at most IO_BYTES per chunk sent.
     let stream = futures_util::stream::unfold(
         (Some(file), end - start, meter),
-        |(file, left, mut meter)| async move {
-            let mut file = file?;
-            if left == 0 {
-                return None;
-            }
-            let n = left.min(IO_BYTES as u64) as usize;
-            let read = tokio::task::spawn_blocking(move || {
-                let mut buf = vec![0u8; n];
-                let result = file.read_exact(&mut buf);
-                (file, buf, result)
-            })
-            .await;
-            match read {
-                Ok((file, buf, Ok(()))) => {
-                    meter.sent += buf.len() as u64;
-                    Some((
-                        Ok::<_, std::io::Error>(Bytes::from(buf)),
-                        (Some(file), left - n as u64, meter),
-                    ))
+        move |(file, left, mut meter)| {
+            let storage = storage.clone();
+            async move {
+                let mut file = file?;
+                if left == 0 {
+                    return None;
                 }
-                Ok((_, _, Err(e))) => Some((Err(e), (None, 0, meter))),
-                Err(e) => Some((Err(std::io::Error::other(e)), (None, 0, meter))),
+                let n = left.min(IO_BYTES as u64) as usize;
+                if Instant::now() > cut_at {
+                    let slow = std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "the client reads too slowly",
+                    );
+                    return Some((Err(slow), (None, 0, meter)));
+                }
+                match storage.io_delay(&meter.account, n as u64) {
+                    Ok(wait) if !wait.is_zero() => tokio::time::sleep(wait).await,
+                    Ok(_) => {}
+                    Err(e) => {
+                        return Some((Err(std::io::Error::other(e.to_string())), (None, 0, meter)));
+                    }
+                }
+                let read = tokio::task::spawn_blocking(move || {
+                    let mut buf = vec![0u8; n];
+                    let result = file.read_exact(&mut buf);
+                    (file, buf, result)
+                })
+                .await;
+                match read {
+                    Ok((file, buf, Ok(()))) => {
+                        meter.sent += buf.len() as u64;
+                        Some((
+                            Ok::<_, std::io::Error>(Bytes::from(buf)),
+                            (Some(file), left - n as u64, meter),
+                        ))
+                    }
+                    Ok((_, _, Err(e))) => Some((Err(e), (None, 0, meter))),
+                    Err(e) => Some((Err(std::io::Error::other(e)), (None, 0, meter))),
+                }
             }
         },
     );
@@ -575,9 +604,13 @@ async fn write(
             options.metadata.insert(meta.to_string(), value.to_string());
         }
     }
+    // At least `http_min_bytes_per_sec` once the grace period is over: a
+    // trickling upload never holds its slot and connection for long.
+    let deadline = deadline.min(storage.http_deadline(declared));
     let owner = account.to_string();
+    let uploader = storage.clone();
     let mut upload =
-        blocking(move || storage.upload(&owner, area, &key, options, Some(declared))).await?;
+        blocking(move || uploader.upload(&owner, area, &key, options, Some(declared))).await?;
     let mut stream = body.into_data_stream();
     let mut buffer: Vec<u8> = Vec::with_capacity(IO_BYTES.min(declared as usize));
     let flush = |mut upload: crate::storage::Upload, data: Vec<u8>| async move {
@@ -603,6 +636,8 @@ async fn write(
                 }
                 buffer.extend_from_slice(&bytes);
                 if buffer.len() >= IO_BYTES {
+                    let wait = storage.io_delay(account, buffer.len() as u64)?;
+                    tokio::time::sleep(wait).await;
                     let data = std::mem::take(&mut buffer);
                     let (u, result) = flush(upload, data).await?;
                     upload = u;

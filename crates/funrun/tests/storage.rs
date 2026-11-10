@@ -666,3 +666,71 @@ async fn http_counts_bytes_sent_serves_xml_as_download_and_refuses_etag_if_none_
     assert!(days[0]["storageMs"].as_f64().unwrap() > 0.0);
     h.close().await;
 }
+
+#[tokio::test]
+async fn http_storage_requests_of_one_account_are_bounded() {
+    let (h, _dir) = with_storage(1 << 30);
+    let http = Http::start(&h).await;
+    let storage = h.engine.storage.clone().unwrap();
+    storage
+        .put(
+            "alice",
+            StorageArea::Long,
+            "big",
+            &vec![7u8; 32 << 20],
+            Default::default(),
+        )
+        .unwrap();
+    // Four downloads that the client does not read: they keep their slots.
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        let r = http
+            .request("GET", "/v1/storage/long/big", "alice")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        held.push(r);
+    }
+    let r = http
+        .request("GET", "/v1/storage/usage", "alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 429);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["error"]["code"], "storage_busy");
+    // Another account is not held back.
+    let r = http
+        .request("GET", "/v1/storage/usage", "bob")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    drop(held);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let r = http
+            .request("GET", "/v1/storage/usage", "alice")
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 200 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "slots never freed");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_peer_that_stops_reading_loses_its_connection() {
+    use tokio::io::AsyncWriteExt;
+    let (near, _far) = tokio::io::duplex(64);
+    let mut guarded = funrun::server::StallGuard::new(near, std::time::Duration::from_millis(100));
+    let started = std::time::Instant::now();
+    let error = guarded.write_all(&[0u8; 4096]).await.unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
