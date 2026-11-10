@@ -229,12 +229,25 @@ async fn main() {
     account.workflow_read_ms = number("FUNRUN_WORKFLOW_READ_MS", account.workflow_read_ms);
     account.workflow_read_bytes =
         number("FUNRUN_WORKFLOW_READ_MB", account.workflow_read_bytes >> 20) << 20;
+    let live_batch = options.delivery_batch;
     let exec = &mut options.exec;
     exec.cpu_ms = number("FUNRUN_EXEC_CPU_MS", exec.cpu_ms);
     exec.wall_ms = number("FUNRUN_EXEC_WALL_MS", exec.wall_ms);
     exec.read_ms = number("FUNRUN_EXEC_READ_MS", exec.read_ms);
     exec.event_input_bytes =
         number("FUNRUN_EXEC_EVENT_INPUT_KB", exec.event_input_bytes >> 10) << 10;
+    // A replay delivery multiplies it by up to ⌈1000 / 32⌉ = 32: it must
+    // still fit in one sandbox frame (`MAX_FRAME_BYTES`).
+    let event_input_max = funrun::replay::max_event_input_bytes(live_batch);
+    if exec.event_input_bytes == 0 || exec.event_input_bytes > event_input_max {
+        fatal(&format!(
+            "FUNRUN_EXEC_EVENT_INPUT_KB must be between 1 and {} (a replay batch of {} events \
+             multiplies it, and must fit in one {} MiB sandbox frame)",
+            event_input_max >> 10,
+            funrun::replay::MAX_BATCH,
+            funrun_proto::ipc::MAX_FRAME_BYTES >> 20
+        ));
+    }
     exec.heap_bytes = number("FUNRUN_EXEC_HEAP_MB", exec.heap_bytes >> 20) << 20;
     // User storage (`ctx.storage`): one directory on the data volume, only
     // the orchestrator's (sandboxes never see it). Empty: disabled.

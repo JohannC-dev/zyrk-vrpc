@@ -56,6 +56,18 @@ pub const MAX_PRICE_WINDOW_MS: i64 = 6 * HOUR_MS;
 const MAX_TOTALS: usize = 200_000;
 /// Largest `batchSize` of a replay (live delivers 32 events at most).
 pub const MAX_BATCH: u32 = 1_000;
+/// Room kept in a sandbox frame next to a delivery's arguments (execution
+/// metadata, limits, JSON framing).
+const FRAME_HEADROOM: u64 = 1 << 20;
+
+/// Largest `FUNRUN_EXEC_EVENT_INPUT_KB` (in bytes) such that the arguments of
+/// the largest replay delivery (`MAX_BATCH` events, the limit times
+/// ⌈MAX_BATCH / live batch⌉) still fit in one sandbox frame.
+pub fn max_event_input_bytes(live_batch: u32) -> u64 {
+    let scale = u64::from(MAX_BATCH).div_ceil(u64::from(live_batch.max(1)));
+    (funrun_proto::ipc::MAX_FRAME_BYTES as u64 - FRAME_HEADROOM) / scale
+}
+
 /// Inline deliveries between two checkpoints (records, emits, usage and
 /// progress written in one transaction), at most.
 const CHECKPOINT_DELIVERIES: u64 = 1_024;
@@ -1472,5 +1484,20 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
         run.last_execution = Some(job_id.clone());
         last = Some(job_id);
         engine.job_changed();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_largest_replay_delivery_fits_in_a_frame() {
+        let max = max_event_input_bytes(32);
+        // ⌈1000 / 32⌉ = 32 times the limit, plus the frame's headroom.
+        assert!(max * 32 + FRAME_HEADROOM <= funrun_proto::ipc::MAX_FRAME_BYTES as u64);
+        assert!((max + 1024) * 32 + FRAME_HEADROOM > funrun_proto::ipc::MAX_FRAME_BYTES as u64);
+        // The default (128 KiB) is far below it.
+        assert!(funrun_proto::limits::ExecLimits::default().event_input_bytes <= max);
     }
 }
