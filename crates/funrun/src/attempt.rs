@@ -110,6 +110,9 @@ struct Attempt {
     /// back when the attempt is abandoned for a queued run
     /// ([`InlineEnd::NeedsJobs`]), which is the real one.
     workflow_before: Option<WorkflowUsage>,
+    /// Time the current storage op waited for the account's I/O allowance
+    /// (not counted in `storage_ms`, which bills the work: disk, base64).
+    io_waited_ms: f64,
     /// An inline replay attempt: state, workflow, emits and records in memory.
     inline: Option<Arc<Mutex<ReplayMemory>>>,
     /// The argument, output and op limits of this attempt are this many
@@ -246,6 +249,7 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         logs: Vec::new(),
         uploads: BTreeMap::new(),
         webhooks_sent: 0,
+        io_waited_ms: 0.0,
         workflow_before: None,
         inline: None,
         scale,
@@ -310,6 +314,7 @@ pub async fn run_inline(
         logs: Vec::new(),
         uploads: BTreeMap::new(),
         webhooks_sent: 0,
+        io_waited_ms: 0.0,
         workflow_before: None,
         inline: Some(memory),
         scale: scale.max(1),
@@ -599,6 +604,23 @@ impl Attempt {
         if self.usage.rpc_calls > self.engine.options.exec.host_ops.saturating_mul(self.scale) {
             return Err(fault(Kind::Limit, "rpc_limit"));
         }
+        // The orchestrator's work for the account is paced (state, emits,
+        // jobs, storage, webhooks: what reaches the store or the disk; an
+        // inline replay's state and emits stay in memory).
+        let costly = match &op {
+            HostOp::Log { .. } | HostOp::Continue { .. } | HostOp::StateDelete { .. } => false,
+            HostOp::StateGet { .. }
+            | HostOp::StateSet { .. }
+            | HostOp::Emit { .. }
+            | HostOp::WebhookSend { .. } => self.inline.is_none(),
+            _ => true,
+        };
+        if costly {
+            let wait = self.engine.op_delay(&self.job.account);
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
+        }
         // Children and their records live in the store: the driver runs
         // this execution again as a queued job.
         if self.inline.is_some()
@@ -695,9 +717,12 @@ impl Attempt {
             HostOp::JobWait { .. } => unreachable!("handled by start_wait"),
             storage => {
                 let started = Instant::now();
+                self.io_waited_ms = 0.0;
                 let result = self.storage_op(storage).await;
                 self.usage.storage_calls += 1;
-                self.usage.storage_ms += started.elapsed().as_secs_f64() * 1000.0;
+                // The work (disk, base64 encoding, JSON), not the pacing.
+                self.usage.storage_ms +=
+                    (started.elapsed().as_secs_f64() * 1000.0 - self.io_waited_ms).max(0.0);
                 result
             }
         }
@@ -717,6 +742,22 @@ impl Attempt {
             return Err(io_limit());
         }
         self.usage.storage_write_bytes += n;
+        Ok(())
+    }
+
+    /// Waits for the account's storage I/O allowance for `bytes`
+    /// (`StorageOptions::account_io_bytes_per_sec`, shared with HTTP).
+    async fn pace(
+        &mut self,
+        storage: &crate::storage::UserStorage,
+        account: &str,
+        bytes: u64,
+    ) -> Result<()> {
+        let wait = storage.io_delay(account, bytes)?;
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+            self.io_waited_ms += wait.as_secs_f64() * 1000.0;
+        }
         Ok(())
     }
 
@@ -769,6 +810,11 @@ impl Attempt {
                 })
                 .await
                 .map_err(|e| Error::Internal(format!("storage task: {e}")))??;
+                if let Some((_, data)) = &found {
+                    let storage = self.engine.storage.clone().expect("storage is on");
+                    let owner = self.job.account.clone();
+                    self.pace(&storage, &owner, data.len() as u64).await?;
+                }
                 Ok(match found {
                     None => Value::Null,
                     Some((head, data)) => {
@@ -788,6 +834,7 @@ impl Attempt {
             } => {
                 let data = decode(&data)?;
                 self.charge_storage_write(data.len() as u64)?;
+                self.pace(&storage, &account, data.len() as u64).await?;
                 let o = options(o);
                 blocking(Box::new(move || {
                     Ok(storage.put(&account, area, &key, &data, o)?.to_json())
@@ -821,6 +868,8 @@ impl Attempt {
                     return Err(invalid("upload: unknown upload"));
                 };
                 self.charge_storage_write(data.len() as u64)?;
+                // Refused, the chunk ends the upload (as any failed chunk).
+                self.pace(&storage, &account, data.len() as u64).await?;
                 let (open, result) = tokio::task::spawn_blocking(move || {
                     let result = open.write(&data);
                     (open, result)
@@ -1828,6 +1877,7 @@ pub(crate) mod tests {
             parallel: 1,
             rss_bytes: 0,
             idle_ms: 60_000,
+            hold_ms: 0,
             start_timeout_ms: 1_000,
             rss_sample_ms: 50,
             allow_weak_isolation: true,

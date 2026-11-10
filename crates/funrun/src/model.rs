@@ -782,6 +782,10 @@ pub struct Options {
     pub webhook: crate::webhooks::WebhookOptions,
     /// History replays (`crate::replay`).
     pub replay: crate::replay::ReplayLimits,
+    /// Host operations per second of one account that reach the store or
+    /// the disk (state, emits, jobs, storage, webhooks), all its executions
+    /// together; one second of burst. Over it, operations wait. 0: no limit.
+    pub ops_per_sec: u32,
 }
 
 impl Default for Options {
@@ -806,6 +810,7 @@ impl Default for Options {
             storage: crate::storage::StorageOptions::default(),
             webhook: crate::webhooks::WebhookOptions::default(),
             replay: Default::default(),
+            ops_per_sec: 2_000,
         }
     }
 }

@@ -122,6 +122,9 @@ pub struct Engine {
     pub storage: Option<Arc<crate::storage::UserStorage>>,
     /// What running replays send to their users (`crate::replay_feed`).
     pub feeds: Arc<crate::replay_feed::Feeds>,
+    /// Per account: host operations left this second (may be negative) and
+    /// when they were refilled ([`Engine::op_delay`]).
+    ops: Mutex<HashMap<String, (f64, std::time::Instant)>>,
     /// Wakes the scheduler loop (new work, finished attempt).
     pub wake: Arc<Notify>,
     /// Bumped whenever a job changes status (`ctx.jobs.wait` listens to it).
@@ -202,6 +205,7 @@ impl Engine {
         let engine = Arc::new(Engine {
             storage,
             feeds,
+            ops: Mutex::new(HashMap::new()),
             db,
             options: Arc::new(options),
             upstream,
@@ -375,6 +379,28 @@ impl Engine {
         for id in ids {
             self.abort(&id, fault(Kind::Permission, "cancelled"));
         }
+    }
+
+    /// How long a host operation of `account` waits for the account's
+    /// rate (`Options::ops_per_sec`, one second of burst, at most one second
+    /// of wait): the orchestrator's work for one account stays bounded,
+    /// whatever its executions ask.
+    pub(crate) fn op_delay(&self, account: &str) -> Duration {
+        let rate = f64::from(self.options.ops_per_sec);
+        if rate <= 0.0 {
+            return Duration::ZERO;
+        }
+        let mut ops = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if ops.len() > 10_000 {
+            ops.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(1));
+        }
+        let (left, at) = ops.entry(account.to_string()).or_insert((rate, now));
+        *left = (*left + now.duration_since(*at).as_secs_f64() * rate).min(rate);
+        *at = now;
+        // Never more than a second in debt: a flood waits, it does not queue.
+        *left = (*left - 1.0).max(-rate);
+        Duration::from_secs_f64((-*left).max(0.0) / rate)
     }
 
     pub(crate) fn job_changed(&self) {
