@@ -154,6 +154,11 @@ pub struct ChainBlock {
     pub parent_hash: String,
     pub txs: Vec<ChainTx>,
     pub events: Vec<ChainEvent>,
+    /// False for a source that lists the block's transactions (index and
+    /// signature) without their events (RPC `getBlock`, signatures only):
+    /// rows join by signature alone, and the rank of a row's operations in
+    /// its transaction is the provider's order (exact within a pool).
+    pub events_known: bool,
 }
 
 fn key(v: &Value) -> Option<Key> {
@@ -587,6 +592,13 @@ pub fn match_slot(block: &ChainBlock, rows: &[&RowKeys]) -> (Vec<RowOrder>, u64)
     let mut order: Vec<usize> = (0..rows.len()).collect();
     order.sort_by_key(|&i| (rows[i].line, rows[i].row));
     let mut out = vec![RowOrder::default(); rows.len()];
+    if !block.events_known {
+        let mut ranks: HashMap<u32, u16> = HashMap::new();
+        for &i in &order {
+            out[i] = match_by_signature_only(rows[i], &tx_of_sig, &mut ranks);
+        }
+        return (out, 0);
+    }
     for &i in &order {
         out[i] = match_row(block, rows[i], &by_pool, &tx_of_sig, &payer, &mut used);
     }
@@ -620,6 +632,46 @@ pub fn match_slot(block: &ChainBlock, rows: &[&RowKeys]) -> (Vec<RowOrder>, u64)
         .filter(|(e, u)| e.kind == Kind::Trade && !**u)
         .count() as u64;
     (out, unmatched)
+}
+
+/// A block known by its signatures only: the row's signature names its
+/// transaction; its operations take the next ranks of that transaction in
+/// provider order (rows arrive in provider order).
+fn match_by_signature_only(
+    row: &RowKeys,
+    tx_of_sig: &HashMap<Sig, u32>,
+    ranks: &mut HashMap<u32, u16>,
+) -> RowOrder {
+    let Some(sig) = row.signature else {
+        // No content to compare with: the source cannot place this row.
+        return RowOrder::unknown(flags::UNKNOWN_NO_MATCH);
+    };
+    let Some(&tx) = tx_of_sig.get(&sig) else {
+        return RowOrder::unknown(flags::UNKNOWN_NO_MATCH);
+    };
+    let rank = ranks.entry(tx).or_insert(0);
+    let n = if row.ops.is_empty() {
+        1
+    } else {
+        row.n_ops.max(1) as usize
+    };
+    let mut events = vec![NO_EVENT; n];
+    if row.ops.is_empty() {
+        events[0] = *rank;
+        *rank = rank.saturating_add(1);
+    } else {
+        for op in &row.ops {
+            if let Some(s) = events.get_mut(op.index as usize) {
+                *s = *rank;
+                *rank = rank.saturating_add(1);
+            }
+        }
+    }
+    RowOrder {
+        flags: flags::KNOWN | flags::BY_SIGNATURE,
+        tx,
+        events,
+    }
 }
 
 fn match_row(
@@ -1228,6 +1280,7 @@ impl OrderReader {
 }
 
 pub mod hour;
+pub mod rpc;
 pub mod sqd;
 
 #[cfg(test)]

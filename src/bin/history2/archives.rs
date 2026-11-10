@@ -927,6 +927,7 @@ mod tests {
                 parent_hash: String::new(),
                 txs: vec![],
                 events: vec![],
+                events_known: true,
             });
             b.txs.push(ChainTx {
                 index: tx,

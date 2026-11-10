@@ -125,6 +125,7 @@ pub fn decode_block(v: &Value, decoder: &Decoder) -> Result<ChainBlock> {
         parent_hash: h["parentHash"].as_str().context("parent hash")?.to_owned(),
         txs,
         events,
+        events_known: true,
     })
 }
 

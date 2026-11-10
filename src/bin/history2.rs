@@ -2309,7 +2309,7 @@ fn main() -> Result<()> {
              | upgrade-hours OUT [--workers N] [--max-hours N] [--force]   (alias build-wallet-files)\n\
              | recompress OUT [--max-hours N]\n\
              | names-from-archives OUT [--hours NAMES] [--max-hours N] [--force] [--work DIR]\n\
-             | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--fetchers N] [--portal URL | --saved FILES]\n\
+             | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--fetchers N] [--portal URL | --saved FILES | --rpc [--rpc-workers N]]\n\
              | drop-wallet-tables OUT [--force]"
         ),
     }

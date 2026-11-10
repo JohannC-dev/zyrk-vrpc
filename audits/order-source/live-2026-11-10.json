@@ -1,0 +1,74 @@
+{
+ "rows": 50289,
+ "found": 50289,
+ "not_in_block": 0,
+ "slot_skipped": 0,
+ "slot_unfetched": 0,
+ "missing_detail": {},
+ "found_sample_status": {
+  "checked": 1024,
+  "failed": 0,
+  "no_status": 0
+ },
+ "delay_after_row": {
+  "p50": 0.75,
+  "p90": 1.08,
+  "p99": 1.64,
+  "max": 2.39
+ },
+ "delay_after_blocktime": {
+  "p50": 1.21,
+  "p90": 1.72,
+  "p99": 2.31,
+  "max": 2.94
+ },
+ "slots_with_rows": 829,
+ "blocks_fetched": 829,
+ "slots_skipped": [],
+ "block_txs_avg": 395.2,
+ "ws": {
+  "msgs": 128241,
+  "pump_rows": 50289,
+  "bytes": 215928054,
+  "no_sig": 0
+ },
+ "rpc": {
+  "https://api.mainnet-beta.solana.com": {
+   "req": 105,
+   "ok": 77,
+   "limited": 28,
+   "err": 0,
+   "wire": 2450436
+  },
+  "https://api.mainnet.solana.com": {
+   "req": 110,
+   "ok": 82,
+   "limited": 28,
+   "err": 0,
+   "wire": 2611479
+  },
+  "https://public.rpc.solanavibestation.com": {
+   "req": 130,
+   "ok": 101,
+   "limited": 29,
+   "err": 0,
+   "wire": 3145692
+  },
+  "https://solana-rpc.publicnode.com": {
+   "req": 1052,
+   "ok": 1052,
+   "limited": 0,
+   "err": 0,
+   "wire": 15782953
+  },
+  "https://solana-mainnet.gateway.tatum.io": {
+   "req": 48,
+   "ok": 15,
+   "limited": 33,
+   "err": 0,
+   "wire": 272635
+  }
+ },
+ "rpc_wire_per_block": 29268,
+ "seconds": 180.0
+}

@@ -52,7 +52,14 @@ index et même signature pour toutes**, même heure de bloc.
 
 Si le portail public devient insuffisant (surcharge, quotas), deux secours
 sans changer le reste : la formule payante de SQD (clé à fournir) ou un RPC
-`getBlock` (l'interface `BlockSource` les accueille ; non écrit).
+`getBlock` (l'interface `BlockSource` les accueille).
+
+**Source RPC (prototype, branche `research/order-source`)** :
+`history2 order-hours STORE --rpc`, points d'accès dans `ORDER_RPC_URLS`.
+`getBlock` signatures seules (~30–40 Ko par bloc), jointure par signature
+pour les lignes qui l'ont encore ; mesuré en direct : 100 % des lignes
+placées, 0,75 s après leur arrivée (médiane). Évaluation des sources et
+plan : [audits/order-source](../audits/order-source/README.md).
 
 ## Appariement
 

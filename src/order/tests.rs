@@ -50,6 +50,7 @@ fn block(events: Vec<ChainEvent>) -> ChainBlock {
         parent_hash: "p".into(),
         txs,
         events,
+        events_known: true,
     }
 }
 /// A pumpswap row of one or more operations (token at 6, SOL at 9 decimals).
@@ -577,4 +578,169 @@ fn corrupt_order_files_never_panic() {
     data[at..at + 4].copy_from_slice(&(1u32 << 20).to_le_bytes());
     std::fs::write(&p, &data).unwrap();
     assert!(OrderFile::open(dir.path()).is_err());
+}
+
+// ---- RPC source (signatures only) -------------------------------------------
+
+fn sig_str(i: u8) -> String {
+    bs58::encode([i; 64]).into_string()
+}
+
+/// A `getBlock` (signatures) answer for `slot`, its parent `parent`.
+fn rpc_block(slot: u64, parent: u64, sigs: &[u8]) -> Value {
+    json!({"blockHeight": slot, "blockTime": 1_794_000_000 + slot, "blockhash": format!("h{slot}"),
+           "parentSlot": parent, "previousBlockhash": format!("h{parent}"),
+           "signatures": sigs.iter().map(|&s| sig_str(s)).collect::<Vec<_>>()})
+}
+
+#[test]
+fn an_rpc_block_lists_its_transactions_in_order_without_events() {
+    let b = rpc::decode_block(10, &rpc_block(10, 9, &[5, 6, 7])).unwrap();
+    assert_eq!(b.parent_slot, 9);
+    assert!(!b.block.events_known);
+    assert_eq!(
+        b.block
+            .txs
+            .iter()
+            .map(|t| (t.index, t.signature.unwrap()[0]))
+            .collect::<Vec<_>>(),
+        vec![(0, 5), (1, 6), (2, 7)]
+    );
+    assert_eq!(
+        (
+            b.block.time,
+            b.block.hash.as_str(),
+            b.block.parent_hash.as_str()
+        ),
+        (1_794_000_010, "h10", "h9")
+    );
+}
+
+#[test]
+fn rows_join_a_signatures_only_block_by_signature_in_provider_order() {
+    let block = rpc::decode_block(10, &rpc_block(10, 9, &[1, 2, 3]))
+        .unwrap()
+        .block;
+    let mut a = row(1, 1, &[("buy", 7, "100", "1000")]);
+    a["signature"] = sig_str(3).into();
+    // Two rows of one transaction (a router through two pools): ranks 0, 1.
+    let mut b = row(2, 2, &[("sell", 7, "50", "500"), ("sell", 7, "60", "600")]);
+    b["signature"] = sig_str(2).into();
+    let mut c = row(3, 3, &[("buy", 8, "10", "100")]);
+    c["signature"] = sig_str(2).into();
+    let unknown_sig = {
+        let mut r = row(4, 1, &[("buy", 9, "1", "1")]);
+        r["signature"] = sig_str(99).into();
+        r
+    };
+    let no_sig = row(5, 1, &[("buy", 9, "1", "1")]);
+    let keys: Vec<RowKeys> = [&a, &b, &c, &unknown_sig, &no_sig]
+        .iter()
+        .enumerate()
+        .map(|(i, r)| RowKeys::of(i as u32, r))
+        .collect();
+    let refs: Vec<&RowKeys> = keys.iter().collect();
+    let (out, unmatched) = match_slot(&block, &refs);
+    assert_eq!(unmatched, 0);
+    let known = flags::KNOWN | flags::BY_SIGNATURE;
+    assert_eq!(
+        (out[0].flags, out[0].tx, out[0].events.clone()),
+        (known, 2, vec![0])
+    );
+    assert_eq!(
+        (out[1].flags, out[1].tx, out[1].events.clone()),
+        (known, 1, vec![0, 1])
+    );
+    assert_eq!(
+        (out[2].flags, out[2].tx, out[2].events.clone()),
+        (known, 1, vec![2])
+    );
+    assert_eq!(out[3].flags, flags::UNKNOWN_NO_MATCH);
+    assert_eq!(out[4].flags, flags::UNKNOWN_NO_MATCH);
+}
+
+/// A fake JSON-RPC node: finalized head 200, blocks 100, 101, 103 (102 skipped).
+fn fake_rpc(fork_at_103: bool, limited_first: bool) -> (String, std::thread::JoinHandle<()>) {
+    let first = std::sync::atomic::AtomicBool::new(limited_first);
+    fake_portal(move |_, q| {
+        if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return (429, String::new(), false);
+        }
+        let result = match q["method"].as_str().unwrap() {
+            "getSlot" => json!(200),
+            "getBlocks" => {
+                let (a, b) = (
+                    q["params"][0].as_u64().unwrap(),
+                    q["params"][1].as_u64().unwrap(),
+                );
+                json!(
+                    [100u64, 101, 103]
+                        .iter()
+                        .filter(|s| (a..=b).contains(s))
+                        .collect::<Vec<_>>()
+                )
+            }
+            "getBlock" => match q["params"][0].as_u64().unwrap() {
+                100 => rpc_block(100, 99, &[1, 2]),
+                101 => rpc_block(101, 100, &[3]),
+                // A block naming a parent the listed chain does not have.
+                103 if fork_at_103 => rpc_block(103, 102, &[4]),
+                103 => rpc_block(103, 101, &[4]),
+                _ => {
+                    return (
+                        200,
+                        json!({"jsonrpc": "2.0", "id": 1,
+                    "error": {"code": -32007, "message": "skipped"}})
+                        .to_string(),
+                        false,
+                    );
+                }
+            },
+            m => panic!("{m}"),
+        };
+        (
+            200,
+            json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string(),
+            false,
+        )
+    })
+}
+
+#[test]
+fn the_rpc_source_delivers_listed_blocks_linked_in_order() {
+    let (url, h) = fake_rpc(false, true);
+    let mut r = rpc::Rpc::new(std::slice::from_ref(&url), 3).unwrap();
+    let mut got = vec![];
+    hour::BlockSource::blocks(&mut r, 100, 110, &mut |b| {
+        got.push((b.slot, b.txs.len()));
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(got, vec![(100, 2), (101, 1), (103, 1)]);
+    assert!(hour::BlockSource::exact_coverage(&r));
+    assert_eq!(r.stats().rate_limited, 1);
+    stop(&url, h);
+}
+
+#[test]
+fn the_rpc_source_refuses_a_block_that_does_not_follow_the_previous_one() {
+    let (url, h) = fake_rpc(true, false);
+    let mut r = rpc::Rpc::new(std::slice::from_ref(&url), 2).unwrap();
+    let mut got = vec![];
+    let e = hour::BlockSource::blocks(&mut r, 100, 110, &mut |b| {
+        got.push(b.slot);
+        Ok(())
+    })
+    .unwrap_err();
+    assert!(e.to_string().contains("does not follow"), "{e}");
+    assert_eq!(got, vec![100, 101]);
+    stop(&url, h);
+}
+
+#[test]
+fn the_rpc_source_refuses_a_range_not_yet_finalized() {
+    let (url, h) = fake_rpc(false, false);
+    let mut r = rpc::Rpc::new(std::slice::from_ref(&url), 1).unwrap();
+    assert!(hour::BlockSource::blocks(&mut r, 150, 300, &mut |_| Ok(())).is_err());
+    stop(&url, h);
 }

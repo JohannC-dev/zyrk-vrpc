@@ -6,7 +6,7 @@
 //! each newly sealed hour, newest first; without it, a backfill of the
 //! hours missing an order.
 use super::*;
-use token_history::order::{hour, sqd};
+use token_history::order::{hour, rpc, sqd};
 
 /// The lock `order-hours` holds for its whole run.
 pub const ORDER_LOCK: &str = "live/order-hours.lock";
@@ -31,6 +31,11 @@ pub fn order_hours(dir: &Path, a: &Args) -> Result<()> {
         Some(files) => Box::new(hour::SavedBlocks(
             files.split(',').map(Into::into).collect(),
         )),
+        // Signatures only, endpoints from ORDER_RPC_URLS (keys stay out
+        // of the command line): joins the rows that kept their signature.
+        None if a.0.iter().any(|x| x == "--rpc") => {
+            Box::new(rpc::Rpc::from_env(a.num("--rpc-workers", 4)?)?)
+        }
         None => Box::new(sqd::Parallel::new(
             a.opt("--portal").unwrap_or(sqd::DEFAULT_URL),
             a.num("--fetchers", 3)?,
@@ -137,6 +142,7 @@ mod tests {
                 parent_hash: String::new(),
                 txs: vec![],
                 events: vec![],
+                events_known: true,
             });
             b.txs.push(ChainTx {
                 index: tx,
