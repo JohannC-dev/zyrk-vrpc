@@ -423,7 +423,7 @@ struct HourOrder {
     file: OrderFile,
     /// First row number of each block.
     starts: HashMap<u32, u32>,
-    chunks: HashMap<u32, Vec<RowOrder>>,
+    chunks: HashMap<u32, order::IndexedChunk>,
 }
 impl HourOrder {
     /// `None` without a current file: an hour not ordered yet, or whose rows
@@ -460,9 +460,9 @@ impl HourOrder {
         };
         let k = n / self.file.chunk_rows();
         if !self.chunks.contains_key(&k) {
-            self.chunks.insert(k, self.file.chunk(k)?);
+            self.chunks.insert(k, self.file.indexed_chunk(k)?);
         }
-        Ok(self.chunks[&k][(n - k * self.file.chunk_rows()) as usize].clone())
+        self.chunks[&k].get((n - k * self.file.chunk_rows()) as usize)
     }
     /// Order of operation `op` (its breakdown index) of a row of slot `slot`.
     fn op(&self, r: &RowOrder, op: usize, slot: i64) -> OpOrder {

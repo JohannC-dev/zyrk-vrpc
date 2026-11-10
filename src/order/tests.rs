@@ -262,6 +262,18 @@ fn order_file_round_trips_and_rejects_damage() {
         assert_eq!(r.get(i).unwrap(), orders[i as usize]);
     }
     assert_eq!(r.get(10_000).unwrap().flags, flags::UNKNOWN_NOT_COVERED);
+    // Rows decoded one by one equal the whole-chunk decoding, every row.
+    for k in 0..3 {
+        let whole = r.file.chunk(k).unwrap();
+        let indexed = r.file.indexed_chunk(k).unwrap();
+        for (i, o) in whole.iter().enumerate() {
+            assert_eq!(&indexed.get(i).unwrap(), o);
+        }
+    }
+    assert_eq!(
+        (0..10_000).map(|i| r.get(i).unwrap()).collect::<Vec<_>>(),
+        orders
+    );
     assert!(OrderFile::open(&dir.path().join("none")).unwrap().is_none());
     // Truncation or a flipped byte: an error, never a wrong order.
     let p = dir.path().join(ORDER_FILE);

@@ -890,6 +890,85 @@ fn decode_chunk(raw: &[u8], expect: usize) -> Result<Vec<RowOrder>> {
     Ok(out)
 }
 
+/// A decompressed chunk of `order.t2`, indexed in one pass without
+/// allocating per row; [`IndexedChunk::get`] decodes one row. A wallet read
+/// needs a few rows of many chunks: decoding every row of each chunk
+/// (`decode_chunk`) cost ~100 µs per chunk.
+pub struct IndexedChunk {
+    raw: Vec<u8>,
+    known: usize,
+    /// Per row: its rank among the known rows, `u16::MAX` when unknown.
+    rank: Vec<u16>,
+    /// Per known row: offset of its first event varint.
+    events_at: Vec<u32>,
+}
+
+impl IndexedChunk {
+    pub fn new(raw: Vec<u8>, expect: usize) -> Result<Self> {
+        let n = u32::from_le_bytes(raw.get(..4).context("order chunk")?.try_into()?) as usize;
+        ensure!(n == expect, "order chunk rows");
+        ensure!(n < usize::from(u16::MAX), "order chunk too large");
+        let fl = raw.get(4..4 + n).context("order chunk flags")?;
+        let mut rank = Vec::with_capacity(n);
+        let mut known = 0usize;
+        for f in fl {
+            if f & flags::KNOWN != 0 {
+                rank.push(known as u16);
+                known += 1;
+            } else {
+                rank.push(u16::MAX);
+            }
+        }
+        let counts_at = 4 + n + 3 * known;
+        let mut at = counts_at + known;
+        ensure!(raw.len() >= at, "order chunk counts");
+        let mut events_at = Vec::with_capacity(known);
+        for k in 0..known {
+            events_at.push(u32::try_from(at)?);
+            for _ in 0..raw[counts_at + k] {
+                get_varint(&raw, &mut at)?;
+            }
+        }
+        ensure!(at == raw.len(), "order chunk trailing bytes");
+        Ok(IndexedChunk {
+            raw,
+            known,
+            rank,
+            events_at,
+        })
+    }
+
+    /// Row `i` of the chunk.
+    pub fn get(&self, i: usize) -> Result<RowOrder> {
+        let f = self.raw[4 + i];
+        let k = self.rank[i];
+        if k == u16::MAX {
+            return Ok(RowOrder::unknown(f));
+        }
+        let (k, n, known) = (usize::from(k), self.rank.len(), self.known);
+        let planes = 4 + n;
+        let tx = u32::from(self.raw[planes + k])
+            | u32::from(self.raw[planes + known + k]) << 8
+            | u32::from(self.raw[planes + 2 * known + k]) << 16;
+        let count = self.raw[planes + 3 * known + k];
+        let mut at = self.events_at[k] as usize;
+        let mut events = Vec::with_capacity(usize::from(count));
+        for _ in 0..count {
+            let v = get_varint(&self.raw, &mut at)?;
+            events.push(if v == 0 {
+                NO_EVENT
+            } else {
+                u16::try_from(v - 1)?
+            });
+        }
+        Ok(RowOrder {
+            flags: f,
+            tx,
+            events,
+        })
+    }
+}
+
 fn encode_times(times: &[(u64, i64)], covered: &[(u64, u64)]) -> Result<Vec<u8>> {
     let mut b = Vec::with_capacity(times.len() * 2 + 32);
     put_varint(&mut b, covered.len() as u64);
@@ -1083,6 +1162,15 @@ impl OrderFile {
         let n = self.chunk_rows.min(self.rows - start) as usize;
         decode_chunk(&decompress_frame(&c)?, n)
     }
+    /// Chunk `k`, decompressed and indexed (rows decoded on demand).
+    pub fn indexed_chunk(&self, k: u32) -> Result<IndexedChunk> {
+        let &(off, len) = self.chunks.get(k as usize).context("order chunk")?;
+        let mut c = vec![0; len as usize];
+        self.file.read_exact_at(&mut c, off)?;
+        let start = k * self.chunk_rows;
+        let n = self.chunk_rows.min(self.rows - start) as usize;
+        IndexedChunk::new(decompress_frame(&c)?, n)
+    }
     pub fn chunk_rows(&self) -> u32 {
         self.chunk_rows
     }
@@ -1096,14 +1184,22 @@ impl OrderFile {
     }
 }
 
-/// Reads the orders of chosen rows of an hour, chunk by chunk (cached).
+/// Chunks an [`OrderReader`] keeps, decompressed (~25 Ko each): a whole hour.
+const CACHED_CHUNKS: usize = 256;
+
+/// Reads the orders of chosen rows of an hour, chunk by chunk (cached). A
+/// wallet read jumps between the blocks of its tokens: several chunks stay
+/// decoded, not only the last one.
 pub struct OrderReader {
     pub file: OrderFile,
-    cache: Option<(u32, Vec<RowOrder>)>,
+    cache: std::collections::HashMap<u32, IndexedChunk>,
 }
 impl OrderReader {
     pub fn new(file: OrderFile) -> Self {
-        OrderReader { file, cache: None }
+        OrderReader {
+            file,
+            cache: std::collections::HashMap::new(),
+        }
     }
     /// Order of row `row` of the hour; unknown beyond the file's rows.
     pub fn get(&mut self, row: u32) -> Result<RowOrder> {
@@ -1111,11 +1207,13 @@ impl OrderReader {
             return Ok(RowOrder::unknown(flags::UNKNOWN_NOT_COVERED));
         }
         let k = row / self.file.chunk_rows;
-        if self.cache.as_ref().is_none_or(|c| c.0 != k) {
-            self.cache = Some((k, self.file.chunk(k)?));
+        if !self.cache.contains_key(&k) {
+            if self.cache.len() >= CACHED_CHUNKS {
+                self.cache.clear();
+            }
+            self.cache.insert(k, self.file.indexed_chunk(k)?);
         }
-        let c = self.cache.as_ref().unwrap();
-        Ok(c.1[(row - k * self.file.chunk_rows) as usize].clone())
+        self.cache[&k].get((row - k * self.file.chunk_rows) as usize)
     }
 }
 
