@@ -74,6 +74,11 @@ export const Usage = Schema.Struct({
   hostOps: Schema.optionalKey(Schema.Number),
   outputBytes: Schema.optionalKey(Schema.Number),
   peakHeapBytes: Schema.optionalKey(Schema.Number),
+  /** User storage (`ctx.storage`), counted by the service. */
+  storageReadBytes: Schema.optionalKey(Schema.Number),
+  storageWriteBytes: Schema.optionalKey(Schema.Number),
+  storageCalls: Schema.optionalKey(Schema.Number),
+  storageMs: Schema.optionalKey(Schema.Number),
 });
 export type Usage = typeof Usage.Type;
 

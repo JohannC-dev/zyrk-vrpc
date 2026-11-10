@@ -58,7 +58,11 @@ tunables = set(re.findall(r'\$\{([A-Z_]+):-', compose_text))
 assert tunables == {'FUNRUN_MAX_SANDBOXES', 'FUNRUN_MAX_RUNNING', 'FUNRUN_SANDBOX_RSS_BYTES', 'FUNRUN_SANDBOX_IDLE_MS',
                     'FUNRUN_ACCOUNT_PARALLEL', 'FUNRUN_ACCOUNT_QUEUED', 'FUNRUN_WORKFLOW_CPU_MS', 'FUNRUN_EXEC_CPU_MS',
                     'FUNRUN_WORKFLOW_READ_MS', 'FUNRUN_WORKFLOW_READ_MB', 'FUNRUN_EXEC_READ_MS',
-                    'FUNRUN_EXEC_WALL_MS', 'FUNRUN_EXEC_HEAP_MB', 'FUNRUN_MEM_LIMIT', 'FUNRUN_CPUS'}, tunables
+                    'FUNRUN_EXEC_WALL_MS', 'FUNRUN_EXEC_HEAP_MB', 'FUNRUN_MEM_LIMIT', 'FUNRUN_CPUS',
+                    'FUNRUN_EXEC_STORAGE_MB', 'FUNRUN_STORAGE_DIR', 'FUNRUN_STORAGE_SHORT_QUOTA_MB',
+                    'FUNRUN_STORAGE_SHORT_TTL_HOURS', 'FUNRUN_STORAGE_LONG_QUOTA_MB', 'FUNRUN_STORAGE_LONG_TTL_HOURS',
+                    'FUNRUN_STORAGE_MAX_OBJECT_MB', 'FUNRUN_STORAGE_DURABLE_MB',
+                    'FUNRUN_STORAGE_MAX_OBJECTS', 'FUNRUN_STORAGE_MIN_OBJECT_BYTES', 'FUNRUN_STORAGE_DISK_CAP_GB', 'FUNRUN_STORAGE_MIN_FREE_GB'}, tunables
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']
 assert 'no-new-privileges:true' in runtime['security_opt']
@@ -73,4 +77,8 @@ assert '127.0.0.1:8790/health/live' in ' '.join(runtime['healthcheck']['test'])
 thp2 = [mount for mount in runtime['volumes'] if mount['source'] == 'thp2-data']
 assert len(thp2) == 1 and thp2[0]['read_only']
 assert funrun_config['volumes']['thp2-data']['external']
+# User storage lives on the writable funrun data volume (the root fs is read-only).
+storage_dir = runtime['environment']['FUNRUN_STORAGE_DIR']
+data = [mount for mount in runtime['volumes'] if mount['source'] == 'funrun-data']
+assert len(data) == 1 and not data[0].get('read_only') and storage_dir.startswith(data[0]['target'] + '/')
 print('Deployment configuration checks passed')

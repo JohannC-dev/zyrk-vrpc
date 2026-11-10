@@ -62,6 +62,8 @@ pub struct Engine {
     pub pool: Arc<Pool>,
     /// Counters, incidents and trend of the admin snapshot.
     pub monitor: Arc<Monitor>,
+    /// User storage, when `options.storage.dir` is set.
+    pub storage: Option<Arc<crate::storage::UserStorage>>,
     /// Wakes the scheduler loop (new work, finished attempt).
     pub wake: Arc<Notify>,
     /// Bumped whenever a job changes status (`ctx.jobs.wait` listens to it).
@@ -134,7 +136,12 @@ impl Engine {
             Duration::from_millis(options.verdict_ttl_ms),
             Duration::from_millis(options.verdict_error_ttl_ms),
         );
+        let storage = match options.storage.dir {
+            Some(_) => Some(crate::storage::UserStorage::open(options.storage.clone())?),
+            None => None,
+        };
         let engine = Arc::new(Engine {
+            storage,
             db,
             options: Arc::new(options),
             upstream,

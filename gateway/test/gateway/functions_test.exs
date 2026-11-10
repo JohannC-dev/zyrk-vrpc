@@ -109,4 +109,192 @@ defmodule Gateway.FunctionsTest do
     assert call.("/v1/functions/%2E%2E/admin/snapshot").status == 400
     refute_received {:forwarded, _, _}
   end
+
+  defp storage_call(method, path, body \\ nil, headers \\ []) do
+    conn = conn(method, path, body)
+
+    headers
+    |> Enum.reduce(conn, fn {k, v}, c -> put_req_header(c, k, v) end)
+    |> put_req_header("authorization", "Bearer " <> @raw)
+    |> GatewayWeb.Router.call(GatewayWeb.Router.init([]))
+  end
+
+  test "storage proxy streams objects with the key's account, never the caller's" do
+    parent = self()
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn req ->
+        {:ok, body, req} = read_body(req)
+
+        send(parent, {
+          :funrun,
+          req.method,
+          req.request_path,
+          req.query_string,
+          get_req_header(req, "x-functions-account"),
+          get_req_header(req, "authorization"),
+          get_req_header(req, "x-meta-source"),
+          get_req_header(req, "content-type"),
+          body
+        })
+
+        req
+        |> put_resp_header("content-type", "text/csv")
+        |> put_resp_header("etag", "\"e1\"")
+        |> put_resp_header("x-expires-at", "2026-11-11T00:00:00.000Z")
+        |> put_resp_header("x-meta-source", "upload")
+        |> put_resp_header("set-cookie", "dropped=1")
+        |> resp(if(req.method == "PUT", do: 201, else: 200), "a,b\n1,2\n")
+      end
+    )
+
+    got =
+      storage_call(:get, "/v1/functions/storage/short/bt/run%201.csv", nil, [
+        {"x-functions-account", "someone-else"},
+        {"accept", "text/csv"}
+      ])
+
+    assert got.status == 200
+    assert got.resp_body == "a,b\n1,2\n"
+    assert get_resp_header(got, "content-type") == ["text/csv"]
+    assert get_resp_header(got, "etag") == ["\"e1\""]
+    assert get_resp_header(got, "x-expires-at") == ["2026-11-11T00:00:00.000Z"]
+    assert get_resp_header(got, "x-meta-source") == ["upload"]
+    assert get_resp_header(got, "set-cookie") == []
+
+    assert_received {:funrun, "GET", "/v1/storage/short/bt/run%201.csv", "", ["account1"],
+                     ["Bearer " <> @token], [], _, ""}
+
+    data = String.duplicate("x", 3 * 1_048_576 + 7)
+
+    put =
+      storage_call(:put, "/v1/functions/storage/long/in/data.bin", data, [
+        {"content-type", "application/octet-stream"},
+        {"content-length", Integer.to_string(byte_size(data))},
+        {"x-meta-source", "upload"}
+      ])
+
+    assert put.status == 201
+
+    assert_received {:funrun, "PUT", "/v1/storage/long/in/data.bin", "", ["account1"], _,
+                     ["upload"], ["application/octet-stream"], ^data}
+
+    _ = storage_call(:get, "/v1/functions/storage/short?prefix=bt%2F&limit=10")
+    assert_received {:funrun, "GET", "/v1/storage/short", "prefix=bt%2F&limit=10", _, _, _, _, _}
+  end
+
+  test "storage proxy refuses before calling funrun" do
+    Application.put_env(:gateway, :functions_storage_max_bytes, 10)
+    on_exit(fn -> Application.delete_env(:gateway, :functions_storage_max_bytes) end)
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn _req -> flunk("funrun must not be called") end
+    )
+
+    too_large =
+      storage_call(:put, "/v1/functions/storage/short/k", String.duplicate("x", 11), [
+        {"content-length", "11"}
+      ])
+
+    assert too_large.status == 413
+    assert %{"error" => %{"code" => "too_large"}} = Jason.decode!(too_large.resp_body)
+
+    no_length = storage_call(:put, "/v1/functions/storage/short/k", "x")
+    assert no_length.status == 411
+
+    for path <- ["/v1/functions/storage/medium/k", "/v1/functions/storage/short/a%00b"] do
+      assert storage_call(:get, path).status == 400
+    end
+
+    assert storage_call(:post, "/v1/functions/storage/short/k").status == 405
+
+    Keys.put_all(snapshot(false))
+    denied = storage_call(:get, "/v1/functions/storage/short/k")
+    assert denied.status == 403
+    assert Jason.decode!(denied.resp_body) == %{"error" => "functions_disabled"}
+
+    anonymous =
+      conn(:get, "/v1/functions/storage/short/k")
+      |> GatewayWeb.Router.call(GatewayWeb.Router.init([]))
+
+    assert anonymous.status == 401
+  end
+
+  test "storage bodies skip the JSON parser" do
+    conn =
+      conn(:put, "/v1/functions/storage/short/k", "<not json>")
+      |> put_req_header("content-type", "application/json")
+
+    assert GatewayWeb.Plugs.Parsers.call(
+             conn,
+             GatewayWeb.Plugs.Parsers.init(
+               parsers: [:json],
+               pass: ["application/json"],
+               json_decoder: Jason
+             )
+           ) ==
+             conn
+  end
+
+  test "storage proxy forwards the durable area and conditional writes" do
+    parent = self()
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn req ->
+        send(parent, {
+          :funrun,
+          req.method,
+          req.request_path,
+          req.query_string,
+          get_req_header(req, "if-match"),
+          get_req_header(req, "if-none-match")
+        })
+
+        {status, body} =
+          case {req.method, get_req_header(req, "if-match")} do
+            {_, ["\"old\""]} ->
+              {412, ~s({"error":{"kind":"program","code":"precondition_failed","message":"m"}})}
+
+            _ ->
+              {201, "{}"}
+          end
+
+        req |> put_resp_content_type("application/json") |> resp(status, body)
+      end
+    )
+
+    got = storage_call(:get, "/v1/functions/storage/durable/pos")
+    assert got.status == 201
+    assert_received {:funrun, "GET", "/v1/storage/durable/pos", "", [], []}
+
+    stale =
+      storage_call(:put, "/v1/functions/storage/durable/pos", "{}", [
+        {"content-length", "2"},
+        {"if-match", "\"old\""}
+      ])
+
+    assert stale.status == 412
+    assert %{"error" => %{"code" => "precondition_failed"}} = Jason.decode!(stale.resp_body)
+    assert_received {:funrun, "PUT", "/v1/storage/durable/pos", "", ["\"old\""], []}
+
+    created =
+      storage_call(:put, "/v1/functions/storage/durable/journal", "{}", [
+        {"content-length", "2"},
+        {"if-none-match", "*"}
+      ])
+
+    assert created.status == 201
+    assert_received {:funrun, "PUT", "/v1/storage/durable/journal", "", [], ["*"]}
+
+    gone =
+      storage_call(:delete, "/v1/functions/storage/durable/pos", nil, [{"if-match", "\"old\""}])
+
+    assert gone.status == 412
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn _req -> flunk("funrun must not be called") end
+    )
+
+    assert storage_call(:post, "/v1/functions/storage/durable/pos?touch").status == 405
+  end
 end

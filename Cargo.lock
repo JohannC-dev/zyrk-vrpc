@@ -621,6 +621,7 @@ dependencies = [
  "axum",
  "bs58",
  "funrun-proto",
+ "futures-util",
  "hyper",
  "hyper-util",
  "libc",

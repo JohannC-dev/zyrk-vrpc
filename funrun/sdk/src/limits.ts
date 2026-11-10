@@ -32,6 +32,29 @@ export const execLimits = {
    * decompression, filtering) for one execution. Over it: `read_time_limit`.
    */
   readMs: 30_000,
+  /** User storage bytes read plus written by one execution (`io_limit`). */
+  storageBytes: 1024 * MIB,
+} as const;
+
+/** User storage (`ctx.storage`), per account. Server defaults; operators may change them. */
+export const storageLimits = {
+  shortQuotaBytes: 1024 * MIB,
+  shortTtlMs: 24 * 3_600_000,
+  longQuotaBytes: 500 * MIB,
+  longTtlMs: 7 * 24 * 3_600_000,
+  /** Never expires. */
+  durableQuotaBytes: 50 * MIB,
+  /** Largest object (`too_large`). Reading one whole keeps it in memory (`heapBytes`). */
+  maxObjectBytes: 64 * MIB,
+  /** Bytes per host operation: larger values take several. */
+  chunkBytes: 4 * MIB,
+  maxKeyBytes: 512,
+  maxMetadataEntries: 16,
+  maxMetadataBytes: 4096,
+  /** Items per `list` page. */
+  maxList: 1000,
+  /** `writer()`s open at once in one execution. */
+  maxUploads: 4,
 } as const;
 
 /** Per account and per workflow, enforced by the orchestrator. */

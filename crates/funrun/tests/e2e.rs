@@ -541,6 +541,51 @@ async fn limits_and_cancellation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn user_storage_keeps_values_between_executions() {
+    let f = fixture_or_skip!();
+    let storage = tempfile::tempdir().unwrap();
+    let mut options = options();
+    options.storage.dir = Some(storage.path().to_path_buf());
+    options.storage.min_free_bytes = 0;
+    let s = Service::start(f, options, ISOLATED, false).await;
+    s.deploy_ok("e2e", "e2e").await;
+    let put = s.run("e2e", "storagePut", json!({"mb": 9})).await;
+    assert_eq!(put["status"], "succeeded", "{put}");
+    let size = 9 * 1024 * 1024;
+    assert_eq!(
+        put["result"],
+        json!({"size": size, "ttl": 24 * 3_600_000, "type": "application/x-pattern"})
+    );
+    assert!(put["usage"]["storageWriteBytes"].as_u64().unwrap() > size);
+    let get = s.run("e2e", "storageGet", json!(null)).await;
+    assert_eq!(get["status"], "succeeded", "{get}");
+    assert_eq!(
+        get["result"],
+        json!({
+            "size": size, "ok": true, "metadata": {"mb": "9"}, "summary": {"mb": 9, "size": size},
+            // Charged: the bytes, key "cache/big" and metadata "mb"/"9".
+            "keys": ["cache/big"], "usage": size + 9 + 3, "missing": null,
+        })
+    );
+    // The same object over HTTP, as the gateway asks for it.
+    let r = s
+        .http
+        .get(format!("{}/v1/storage/short/cache/big", s.url))
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("x-functions-account", "alice")
+        .header("range", "bytes=0-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 206);
+    assert_eq!(r.headers()["x-meta-mb"], "9");
+    assert_eq!(r.bytes().await.unwrap().as_ref(), &[0, 31, 62, 93]);
+    // The value and the JSON summary.
+    assert!(get["usage"]["storageReadBytes"].as_u64().unwrap() > size);
+    s.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn v1_bundles_and_weak_sandboxes_are_refused() {
     let f = fixture_or_skip!();
     let s = Service::start(f, options(), ISOLATED, false).await;

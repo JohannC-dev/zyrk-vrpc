@@ -25,7 +25,11 @@ if config_env() == :prod do
   if functions_url = System.get_env("FUNCTIONS_URL") do
     config :gateway,
       functions_url: functions_url,
-      functions_token: fetch.("FUNCTIONS_TOKEN")
+      functions_token: fetch.("FUNCTIONS_TOKEN"),
+      # Largest user storage upload (PUT /v1/functions/storage/*), refused
+      # before reaching funrun; keep it equal to FUNRUN_STORAGE_MAX_OBJECT_MB.
+      functions_storage_max_bytes:
+        String.to_integer(System.get_env("FUNCTIONS_STORAGE_MAX_MB", "64")) * 1_048_576
   end
 
   # Abonnement réactif aux clés dès qu'une clé de signature est fournie ;

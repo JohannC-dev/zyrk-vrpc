@@ -213,6 +213,130 @@ body at once, so the 15 s body allowance does not add up in practice.
 
 SQLite in WAL mode at `/data/funrun/funrun.sqlite`. Fresh start, no v1 data.
 
+### User storage (`ctx.storage`, `crates/funrun/src/storage.rs`)
+
+Decided 2026-11-10: per account, `short` (1 GiB, each object expires 24 h
+after its last write) and `long` (500 MiB, 7 days); reads never extend an
+expiry. Added 2026-11-10 for a client: `durable` (50 MiB,
+`FUNRUN_STORAGE_DURABLE_MB`), which never expires (`expires_at` is
+`i64::MAX` in the index, so neither reads nor the sweep ever reach it;
+`expiresAt` is `null`, no `x-expires-at`), for trading state that must
+outlive an outage longer than 7 days; and conditional writes: `ifMatch`
+on `put`/`delete` (HTTP `If-Match`, `"*"` for any existing object) fails
+with `precondition_failed` (412) unless the live etag matches, checked
+in the commit itself under the ledger lock (an early check at upload
+start only saves a useless upload). Reachable from functions and, since 2026-11-10, over HTTP through
+the gateway (`/v1/functions/storage/*` → funrun `/v1/storage/*`,
+`storage_http.rs`), so users fetch what functions produced without a
+WebSocket.
+
+- **Lakebed's shape.** The surface follows Lakebed's storage
+  (`lakebed/dist/storage.d.ts`, `storage-ledger.d.ts`): `put(key, body,
+  {contentType, metadata, ifAbsent})`, `get` → `{body, contentType,
+  metadata, size}`, `head`, `delete` (idempotent), `list(prefix,
+  {maxObjects})` → `{key, size, contentType, lastModified}`; its error codes
+  and statuses (`quota_exceeded` 413, `too_large` 413, `not_found` 404,
+  `invalid_request` 400, `forbidden` 403, `unavailable` 503, `blocked_type`
+  415); its content-type sanitizing, blocked types and magic-byte sniffing;
+  its serve-time headers (`nosniff`, `default-src 'none'; sandbox`, active
+  types as downloads); and its ledger with the same usage split. On top:
+  TTL areas, `expiresAt`/`etag` in heads, ranges, a chunked `writer`, JSON
+  and text helpers, `after` to page `list`, and four codes Lakebed lacks
+  (`already_exists` 409, `value_changed` 409, `io_limit` 429,
+  `upload_limit` 429, `precondition_failed` 412).
+- **Not mapped.** Lakebed's visibility (`public`/`private` objects, public
+  URLs) and per-uploader delete rights: here one account owns its objects,
+  every access needs the API key, and nothing is public. Lakebed's random
+  object ids: our keys are chosen by the program (stable cache keys).
+  `recover(before, inspect)` with a staleness window and `head` probes of a
+  remote bucket: one process owns our disk, so `recover` runs once at
+  start and settles every entry from the index itself. Lakebed's
+  `"recovered"` is a transient state there; here it is only logged. Its
+  `reserve(input, listExisting)` import of pre-ledger objects: our ledger
+  exists from the first object.
+- **Through the orchestrator, not a mounted directory.** Storage ops are
+  `HostOp::Storage*` over the existing socket and the orchestrator serves
+  them for the attempt's own account; over HTTP, for the account of the
+  gateway's `x-functions-account` (after `Engine::authorize`), never one
+  in the path. Sandboxes keep a read-only, network-less, Landlocked view
+  with no writable path. The cost is base64 in JSON frames (4/3 bytes,
+  ~0.6 s of CPU for 64 MiB written then read in a release build).
+- **Layout.** `FUNRUN_STORAGE_DIR` (default `/data/funrun/storage`, mode
+  0700): its own SQLite index `index.sqlite` (`items` keyed by
+  account/area/key with an `expires_at` index, `usage` per account and
+  area, `ledger` of non-committed entries) and one file per object under
+  `blobs/<sha256(account)[..16]>/` named by a random id. Keys are only SQL
+  strings, never paths (1–512 bytes of UTF-8 without control characters).
+- **Charge and count.** An object costs `max(size, 4096) + key + metadata`
+  bytes of quota (`FUNRUN_STORAGE_MIN_OBJECT_BYTES`): a loop of empty
+  objects with long keys cannot grow the index or the inode count for
+  free. Each area also holds at most `FUNRUN_STORAGE_MAX_OBJECTS` (100 000)
+  objects per account, uploads of new keys in progress included, checked
+  at reservation and again in the commit.
+- **Lock.** One mutex guards the index (one SQLite connection). Only SQL
+  runs under it: an upload's file is fsynced, renamed to its final name
+  under `blobs/` and its directory fsynced *before* the commit takes the
+  lock (no reader can name it until its row exists; `recover` deletes such
+  a file if its `writing` entry is left). Measured with small writes
+  (1 KiB, release build, this machine): before, ~3 000 puts/s for one
+  account and ~3 200 for two in parallel; after, ~4 350 and ~4 650. What
+  remains serialized is SQLite's own commit (WAL, `synchronous=FULL`):
+  per-account locks would not help with one connection; a pool of
+  connections or relaxed sync would, at a cost in safety, and is left out.
+- **Ledger.** A write is `reserved` (quota checked against committed +
+  ledger bytes, Lakebed's `usedBytes`), then `writing` once its temporary
+  file exists; an HTTP `PUT` holds its `content-length` at once, a
+  function `writer` grows its entry chunk by chunk. The commit transaction
+  checks the quota exactly, records the object, drops its entry and moves
+  the replaced object to `deleting` until its file is unlinked (deletes and
+  expiries too). `usage` answers `usedBytes`, `reservedBytes`,
+  `uncertainBytes` (`writing`), `committedBytes`, `deletingBytes` and the
+  first 100 entries. An upload not committed when its execution or request
+  ends is cancelled.
+- **Crash safety.** At start, `recover` renames committed objects still in
+  `tmp/` into place, cancels `reserved`/`writing` entries (deleting their
+  temporary and final files) and finishes `deleting` ones; index rows whose
+  file is missing are dropped, logged (`storage_missing_file`) and taken
+  out of usage. `tmp/` is fsynced after a new file, `blobs/` after a new
+  shard directory, a shard after each rename. A reader sees the old or the new
+  object, never a mix; a chunked read reports `value_changed` if the object
+  is replaced between chunks. Tested with a real `kill -9` of a writing
+  process.
+- **Expiry.** Reads filter on `expires_at`, so expiry is exact. A sweeper
+  thread moves expired objects to `deleting` every 30 s, 1000 per
+  transaction along the `expires_at` index, then unlinks them; a write
+  refused for its quota first drops that area's expired objects.
+- **HTTP.** `GET`/`HEAD` stream the file in 1 MiB reads with
+  `content-type`, `content-length`, `etag`, `last-modified`,
+  `x-expires-at`, `x-meta-*`, single `Range` (206/416) and `If-None-Match`
+  (304); `PUT` streams the body in 1 MiB writes (`content-length`
+  required, `x-meta-*`, `If-None-Match: *` = `ifAbsent`, 5 min to arrive);
+  `DELETE` 204; `GET /v1/storage/{area}?prefix=&cursor=&limit=` and
+  `GET /v1/storage/usage`. The gateway refuses a `PUT` without length or
+  over 64 MiB before calling funrun, skips its JSON parser for these
+  routes, and relays bodies in 1 MiB chunks both ways. It talks HTTP/1 to
+  funrun on purpose: Finch then runs the request in the controller's
+  process, which owns `conn`, so the body stream and the relay callback can
+  read and write it (through the process dictionary). HTML, JavaScript and
+  XML (SVG included) are served as attachments.
+- **Limits and accounting.** 64 MiB per object
+  (`FUNRUN_STORAGE_MAX_OBJECT_MB`), metadata 16 entries / 4 KiB, 1000
+  objects per `list`, 4 uploads per execution, and
+  `ExecLimits::storage_bytes` (1 GiB read + written per execution,
+  `FUNRUN_EXEC_STORAGE_MB`, `io_limit`). Job `Usage` has
+  `storageReadBytes`, `storageWriteBytes`, `storageCalls`, `storageMs`; the
+  daily `measurements` count function and HTTP bytes in
+  `storage_read`/`storage_written`, and calls and time in
+  `storage_calls`/`storage_ms` (columns added in place); an HTTP download
+  counts the bytes actually handed to the connection (a client that leaves
+  early is charged what it got). Writes are not
+  part of the attempt's staged effects: a failed or retried attempt keeps
+  what it wrote.
+- **Operators.** `UserStorage::usage_all()` answers every account's
+  committed bytes and objects plus the global committed, ledger and cap:
+  the hook for the admin snapshot (`feat/funrun-admin-observability`, not
+  merged when this landed).
+
 ## Wiring
 
 - The sandbox reads THP2 through `history_columns::ColumnsReader` opened after

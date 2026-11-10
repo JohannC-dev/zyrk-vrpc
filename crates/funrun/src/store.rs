@@ -19,8 +19,9 @@ use crate::monitor::{
 /// 1: initial. 2: `jobs.wseq` (stable order of a workflow) and `jobs.spawn`
 /// (hash of what started a child). 3: `read_ms` (history read time) of
 /// workflows and measurements. 4: outcome counters of measurements (see
-/// [`Ending`]) and their `day` index.
-const SCHEMA_VERSION: i64 = 4;
+/// [`Ending`]) and their `day` index. 5: user storage counters of
+/// measurements.
+const SCHEMA_VERSION: i64 = 5;
 /// Days summed in `measurement_recent` (today included).
 pub const RECENT_DAYS: i64 = 30;
 /// Daily measurements are kept this long (the API shows the last 31).
@@ -32,6 +33,11 @@ const OUTCOME_COLUMNS: &str = "ok INTEGER NOT NULL DEFAULT 0, program INTEGER NO
   sandbox INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0,
   budget INTEGER NOT NULL DEFAULT 0, other_limit INTEGER NOT NULL DEFAULT 0,
   infra INTEGER NOT NULL DEFAULT 0, refused INTEGER NOT NULL DEFAULT 0";
+
+/// The `measurements` columns added by schema 5 (user storage).
+const STORAGE_COLUMNS: &str = "storage_read INTEGER NOT NULL DEFAULT 0,
+  storage_written INTEGER NOT NULL DEFAULT 0, storage_calls INTEGER NOT NULL DEFAULT 0,
+  storage_ms REAL NOT NULL DEFAULT 0";
 
 /// Summed columns of `measurements` and `measurement_days`, in the order
 /// [`Store::day_usage_row`] reads them (usage, then [`Ending::ALL`]).
@@ -336,7 +342,27 @@ impl Store {
             ));
             conn.execute_batch(&step)?;
         }
-        conn.execute_batch("PRAGMA user_version=4;")?;
+        if version < 5 {
+            // User storage counters (also on a new database). Columns already
+            // there are kept: the step can be replayed.
+            let present: std::collections::HashSet<String> = conn
+                .prepare("SELECT name FROM pragma_table_info('measurements')")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut step = String::from("BEGIN IMMEDIATE;");
+            for column in STORAGE_COLUMNS.split(',') {
+                let name = column.split_whitespace().next().unwrap_or_default();
+                if !present.contains(name) {
+                    step.push_str(&format!(
+                        "ALTER TABLE measurements ADD COLUMN {};",
+                        column.trim()
+                    ));
+                }
+            }
+            step.push_str("PRAGMA user_version=5; COMMIT;");
+            conn.execute_batch(&step)?;
+        }
+        conn.execute_batch("PRAGMA user_version=5;")?;
         Ok(Store { conn })
     }
 
@@ -1133,6 +1159,21 @@ impl Store {
                 ],
             )?;
         }
+        if usage.storage_calls > 0 {
+            self.conn.execute(
+                "UPDATE measurements SET storage_read=storage_read+?3,
+                   storage_written=storage_written+?4, storage_calls=storage_calls+?5,
+                   storage_ms=storage_ms+?6 WHERE account=?1 AND day=?2",
+                params![
+                    account,
+                    day,
+                    usage.storage_read_bytes as i64,
+                    usage.storage_write_bytes as i64,
+                    usage.storage_calls as i64,
+                    usage.storage_ms
+                ],
+            )?;
+        }
         self.add_recent(account, &day, 1, usage.cpu_ms)
     }
 
@@ -1204,6 +1245,17 @@ impl Store {
             "INSERT INTO measurement_meta VALUES('recent_day',?)
              ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![today],
+    /// Adds one HTTP storage request (functions count theirs in
+    /// [`Store::measure`]) to the account's daily counters: bytes actually
+    /// sent or stored, and the time it took.
+    pub fn measure_storage(&self, account: &str, read: u64, written: u64, ms: f64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO measurements(account,day,storage_read,storage_written,storage_calls,storage_ms)
+               VALUES(?,?,?,?,1,?)
+               ON CONFLICT(account,day) DO UPDATE SET storage_read=storage_read+excluded.storage_read,
+               storage_written=storage_written+excluded.storage_written,
+               storage_calls=storage_calls+1, storage_ms=storage_ms+excluded.storage_ms",
+            params![account, utc_day(now_ms()), read as i64, written as i64, ms],
         )?;
         Ok(())
     }
@@ -1327,7 +1379,9 @@ impl Store {
 
     pub fn measurements(&self, account: &str) -> Result<Value> {
         let mut stmt = self.conn.prepare(
-            "SELECT day,attempts,cpu,wall,reads,outputs,read_ms FROM measurements WHERE account=? AND attempts>0 ORDER BY day DESC LIMIT 31",
+            "SELECT day,attempts,cpu,wall,reads,outputs,read_ms,storage_read,storage_written,
+                 storage_calls,storage_ms FROM measurements
+               WHERE account=? AND (attempts>0 OR storage_calls>0) ORDER BY day DESC LIMIT 31",
         )?;
         let rows = stmt.query_map(params![account], |r| {
             Ok(json!({
@@ -1338,6 +1392,10 @@ impl Store {
                 "readBytes": r.get::<_, i64>(4)?,
                 "outputBytes": r.get::<_, i64>(5)?,
                 "readMs": r.get::<_, f64>(6)?,
+                "storageReadBytes": r.get::<_, i64>(7)?,
+                "storageWrittenBytes": r.get::<_, i64>(8)?,
+                "storageCalls": r.get::<_, i64>(9)?,
+                "storageMs": r.get::<_, f64>(10)?,
             }))
         })?;
         Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))

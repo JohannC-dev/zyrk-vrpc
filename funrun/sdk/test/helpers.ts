@@ -13,7 +13,12 @@ import type {
   Json,
   JobResult,
   Program,
+  StorageArea,
+  StorageBody,
+  StorageObjectHead,
+  StoragePutOptions,
 } from "../dist/sdk.js";
+import { storageLimits } from "../dist/limits.js";
 
 export interface Row {
   line: number;
@@ -122,6 +127,160 @@ export interface FakeWorld {
   trades: Row[];
   state?: Map<string, Json>;
   emitted?: Json[];
+  storage?: Context["storage"];
+}
+
+const toBytes = (v: StorageBody): Uint8Array =>
+  typeof v === "string"
+    ? new TextEncoder().encode(v)
+    : v instanceof ArrayBuffer
+      ? new Uint8Array(v)
+      : new Uint8Array(v.buffer, v.byteOffset, v.byteLength).slice();
+
+/** An in-memory `ctx.storage` area, Lakebed's `MemoryStorageProvider` with our shape (no quota, no expiry). */
+export function memoryStorageArea(
+  area: "short" | "long" | "durable",
+  objects = new Map<string, { body: Uint8Array; head: StorageObjectHead }>(),
+): StorageArea {
+  let etag = 0;
+  const store = (
+    key: string,
+    body: Uint8Array,
+    o: StoragePutOptions = {},
+    fallback = "application/octet-stream",
+  ): StorageObjectHead => {
+    if (o.ifAbsent && objects.has(key))
+      throw Object.assign(new Error("exists"), { code: "already_exists" });
+    const current = objects.get(key)?.head.etag;
+    if (
+      o.ifMatch !== undefined &&
+      (current === undefined || (o.ifMatch !== "*" && o.ifMatch !== current))
+    )
+      throw Object.assign(new Error("changed"), {
+        code: "precondition_failed",
+      });
+    const head = {
+      key,
+      size: body.length,
+      contentType: o.contentType ?? fallback,
+      metadata: { ...o.metadata },
+      lastModified: new Date(0).toISOString(),
+      writtenAt: 0,
+      expiresAt: area === "durable" ? null : 1,
+      etag: String(++etag),
+    };
+    objects.set(key, { body, head });
+    return head;
+  };
+  const self: StorageArea = {
+    put: async (key, body, o) =>
+      store(
+        key,
+        toBytes(body),
+        o,
+        typeof body === "string" ? "text/plain; charset=utf-8" : undefined,
+      ),
+    get: async (key, range) => {
+      const object = objects.get(key);
+      if (!object) return null;
+      const offset = range?.offset ?? 0;
+      return {
+        ...object.head,
+        body: object.body.slice(offset, offset + (range?.length ?? Infinity)),
+      };
+    },
+    head: async (key) => objects.get(key)?.head ?? null,
+    delete: async (key, o) => {
+      const current = objects.get(key)?.head.etag;
+      if (
+        o?.ifMatch !== undefined &&
+        (current === undefined || (o.ifMatch !== "*" && o.ifMatch !== current))
+      )
+        throw Object.assign(new Error("changed"), {
+          code: "precondition_failed",
+        });
+      objects.delete(key);
+    },
+    list: async (prefix = "", o) => {
+      const all = [...objects.values()]
+        .map((x) => x.head)
+        .filter(
+          (h) =>
+            h.key.startsWith(prefix) &&
+            (o?.after === undefined || h.key > o.after),
+        )
+        .sort((a, b) => (a.key < b.key ? -1 : 1));
+      const max = o?.maxObjects ?? storageLimits.maxList;
+      const page = all
+        .slice(0, max)
+        .map(({ key, size, contentType, lastModified, expiresAt }) => ({
+          key,
+          size,
+          contentType,
+          lastModified,
+          expiresAt,
+        }));
+      const truncated = all.length > max;
+      return Object.assign(page, {
+        cursor: truncated ? page[page.length - 1]!.key : null,
+        truncated,
+      });
+    },
+    usage: async () => {
+      const bytes = [...objects.values()].reduce((n, x) => n + x.head.size, 0);
+      return {
+        area,
+        initialized: true,
+        usedBytes: bytes,
+        reservedBytes: 0,
+        uncertainBytes: 0,
+        committedBytes: bytes,
+        deletingBytes: 0,
+        objects: objects.size,
+        reservations: [],
+        quotaBytes:
+          storageLimits[
+            area === "short"
+              ? "shortQuotaBytes"
+              : area === "long"
+                ? "longQuotaBytes"
+                : "durableQuotaBytes"
+          ],
+        ttlMs:
+          area === "durable"
+            ? null
+            : storageLimits[area === "short" ? "shortTtlMs" : "longTtlMs"],
+        maxObjectBytes: storageLimits.maxObjectBytes,
+      };
+    },
+    getText: async (key) => {
+      const object = await self.get(key);
+      return object && new TextDecoder().decode(object.body);
+    },
+    getJSON: async (key) => {
+      const text = await self.getText(key);
+      return text === null ? null : (JSON.parse(text) as Json);
+    },
+    putJSON: async (key, value, o) =>
+      store(key, toBytes(JSON.stringify(value)), {
+        ...o,
+        contentType: "application/json",
+      }),
+    writer: async (key, o) => {
+      const parts: Uint8Array[] = [];
+      return {
+        write: async (chunk) => void parts.push(toBytes(chunk)),
+        close: async () => {
+          const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+          let at = 0;
+          for (const p of parts) (out.set(p, at), (at += p.length));
+          return store(key, out, o);
+        },
+        abort: async () => void (parts.length = 0),
+      };
+    },
+  };
+  return self;
 }
 
 /**
@@ -201,6 +360,11 @@ export async function runFunction(
       result: async (id) => jobs.get(id) ?? { id, status: "expired" },
       continue: async () => "next",
     },
+    storage: (world.storage ??= {
+      short: memoryStorageArea("short"),
+      long: memoryStorageArea("long"),
+      durable: memoryStorageArea("durable"),
+    }),
     subscriptions: { set: async () => {}, remove: async () => {} },
     invoke: async (name, a) =>
       json(await program.functions[name]!(ctx, json(a))),

@@ -132,6 +132,7 @@ aucune API réseau, pas de timers (`setTimeout`), pas d'API Node, pas de DOM.
 | `ctx.data.tokenTotals(mint, { quote? })`          | même JSON que `/v1/tokens/{mint}/totals`                                                   |
 | `ctx.data.volumeSearch(params)`                   | pages JSON de `/v1/volume/search`, parcourues pour vous                                    |
 | `ctx.state.get/set/delete(key)`                   | petit état JSON privé du programme, conservé entre exécutions                              |
+| `ctx.storage.short` / `ctx.storage.long`          | fichiers du compte (octets, texte ou JSON), voir [Stockage](#stockage)                     |
 | `ctx.jobs.start({ function, args, onComplete? })` | lance une fonction du programme en parallèle ; renvoie son id                              |
 | `ctx.jobs.wait(ids, { timeoutMs? })`              | attend que les travaux soient finis ; renvoie leurs [`JobResult`](#travaux-parallèles)     |
 | `ctx.jobs.result(id)`                             | où en est un travail, sans attendre                                                        |
@@ -398,6 +399,147 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
 - Les baux des abonnements de prix sont enregistrés : après un redémarrage du
   service, un bail encore valide ne produit pas de `gap` `lease_recovery`.
 
+## Stockage
+
+Deux espaces par **compte** (partagés par tous ses programmes), pour ce qui ne
+tient pas dans l'état : cache de résultats de backtests, fichiers
+intermédiaires, gros jeux de données, résultats à récupérer plus tard par HTTP.
+
+| Espace              | Taille max par compte | Durée de vie d'un objet             |
+| ------------------- | --------------------- | ----------------------------------- |
+| `ctx.storage.short` | 1 GiB                 | 24 h après sa **dernière écriture** |
+| `ctx.storage.long`  | 500 MiB               | 7 jours après sa dernière écriture  |
+| `ctx.storage.durable` | 50 MiB              | **jamais** (positions ouvertes, journal d'ordres) |
+
+Lire ne prolonge pas la durée de vie : réécrivez un objet pour le garder.
+Dans `durable`, rien n'expire : `expiresAt` vaut `null` et la réponse HTTP n'a
+pas d'en-tête `x-expires-at` ; supprimez vous-même ce qui ne sert plus.
+
+L'interface suit celle du stockage de Lakebed (`put`, `get`, `head`, `delete`,
+`list`, mêmes codes d'erreur), avec quelques aides en plus :
+
+```ts
+const area = ctx.storage.short;
+
+// put(key, body, { contentType, metadata, ifAbsent })
+await area.put(`bt/${mint}.csv`, csv, {
+  contentType: "text/csv",
+  metadata: { strategy: "momentum" },
+});
+const obj = await area.get(`bt/${mint}.csv`);   // { body, contentType, metadata, size, … } | null
+const head = await area.head(`bt/${mint}.csv`); // sans le contenu
+const part = await area.get("prices.bin", { offset: 0, length: 4096 }); // une plage
+const objects = await area.list("bt/", { maxObjects: 100 }); // [{ key, size, contentType, lastModified, expiresAt }]
+await area.delete("old");                     // ne fait rien si absent
+
+// Aides : JSON, texte, écriture morceau par morceau
+const hit = await area.getJSON(`cache/${key}`);
+await area.putJSON(`cache/${key}`, result);   // contentType application/json
+const w = await area.writer("dataset.csv", { contentType: "text/csv" });
+for (const part of parts) await w.write(part);
+await w.close();                              // visible seulement ici
+
+const u = await area.usage(); // usedBytes, committedBytes, reservedBytes, uncertainBytes, deletingBytes, quotaBytes…
+```
+
+- **Clés** : 1 à 512 octets UTF-8, sans caractère de contrôle. `/` n'est qu'un
+  caractère (pratique pour les préfixes) : une clé n'est jamais un chemin de
+  fichier. `list` rend un tableau avec en plus `cursor` et `truncated` : page
+  suivante avec `{ after: page.cursor }` (`cursor` vaut `null` à la fin).
+- **Ce qui compte dans le quota** : chaque objet compte au moins 4 KiB, plus
+  sa clé et ses métadonnées (un objet vide n'est pas gratuit). Au plus
+  100 000 objets par espace ; au-delà, `quota_exceeded`.
+- **Contenu** : 64 MiB au plus par objet, envoyé par morceaux de 4 MiB.
+  `contentType` vaut `text/plain` pour une chaîne, sinon
+  `application/octet-stream`. Les exécutables, le HTML et les scripts sont
+  refusés (`blocked_type`), par type déclaré ou par leurs premiers octets.
+- **Métadonnées** : 16 entrées au plus ; noms `a-z`, `0-9`, `-` ; valeurs en
+  ASCII imprimable (1024 caractères), 4 KiB en tout. Servies par HTTP en
+  en-têtes `x-meta-<nom>`.
+- **`ifAbsent: true`** : échoue (`already_exists`) si la clé existe déjà.
+- **`ifMatch: etag`** (sur `put` et `delete`) : n'écrit ou ne supprime que si
+  l'objet a encore cet `etag` (`"*"` : n'importe quel objet existant), sinon
+  `precondition_failed`. La vérification se fait dans la même opération que
+  l'écriture : de deux exécutions qui ont lu le même `etag`, une seule passe.
+
+  ```ts
+  const d = ctx.storage.durable;
+  const pos = await d.get("positions");
+  const next = update(pos ? JSON.parse(new TextDecoder().decode(pos.body)) : {});
+  await d.putJSON("positions", next, pos ? { ifMatch: pos.etag } : { ifAbsent: true });
+  ```
+- **Immédiat** : une écriture est visible tout de suite par les autres
+  exécutions et par HTTP, et n'est **pas** annulée si l'exécution échoue
+  ensuite (contrairement à `ctx.state`). Deux écritures de la même clé : la
+  dernière gagne.
+- **Quotas** : une écriture qui ferait dépasser l'espace échoue avec
+  `quota_exceeded`, même quand plusieurs exécutions écrivent en même temps ;
+  rien n'est écrit. Remplacer un objet ne compte que la différence. Les
+  envois en cours comptent dès leur début (`usage().reservedBytes`,
+  `uncertainBytes`), comme dans le registre de Lakebed.
+- **Par exécution** : 1 GiB lu + écrit (`io_limit`), 4 `writer()` ouverts
+  (`upload_limit`) ; chaque morceau de 4 MiB est un appel `ctx`. Lire un objet
+  entier le met en mémoire (256 MiB par exécution) : lisez les très gros
+  objets par plages. Objet réécrit pendant une lecture en plusieurs
+  morceaux : `value_changed`, relisez.
+
+### Par HTTP
+
+Les mêmes objets se lisent et s'écrivent avec la clé d'API, sans WebSocket :
+une fonction range ses résultats, vous les récupérez quand vous voulez. Mêmes
+quotas et même compte que `/v1/functions/*` (il faut les fonctions activées).
+
+| Requête                                                     | Effet                                                      |
+| ----------------------------------------------------------- | ---------------------------------------------------------- |
+| `GET /v1/functions/storage/{espace}/{clé}`                   | le contenu (`Range`, `If-None-Match` acceptés)              |
+| `HEAD /v1/functions/storage/{espace}/{clé}`                  | les en-têtes seuls                                          |
+| `PUT /v1/functions/storage/{espace}/{clé}`                   | range le corps (`content-length` obligatoire, ≤ 64 MiB)     |
+| `DELETE /v1/functions/storage/{espace}/{clé}`                | supprime (204, même si absent)                              |
+| `GET /v1/functions/storage/{espace}?prefix=&cursor=&limit=`  | `{ objects, cursor }` (passez `cursor` pour la suite)       |
+| `GET /v1/functions/storage/usage`                           | l'usage des deux espaces                                    |
+
+```sh
+# Résultat rangé par une fonction
+curl -H "authorization: Bearer $ZYRK_API_KEY" \
+  https://api.example/v1/functions/storage/short/bt/run-42.csv -o run-42.csv
+
+# Un jeu de données pour une fonction
+curl -X PUT -H "authorization: Bearer $ZYRK_API_KEY" \
+  -H "content-type: text/csv" -H "x-meta-source: export" \
+  --data-binary @prices.csv \
+  https://api.example/v1/functions/storage/long/in/prices.csv
+```
+
+Réponses d'un `GET` : `content-type`, `content-length`, `etag`,
+`last-modified`, `x-expires-at` (ISO 8601), `x-meta-*`, `accept-ranges`
+(206 et `content-range` avec `Range`, 304 si `If-None-Match` correspond).
+`{espace}` : `short`, `long` ou `durable`. Le HTML, le JavaScript et le XML
+(SVG compris) sont toujours servis en téléchargement (`content-disposition:
+attachment`), jamais affichés. Sur `PUT`, `If-None-Match` n'accepte que `*`
+(400 sinon). `PUT` avec `If-None-Match: *` =
+`ifAbsent` ; `PUT` ou `DELETE` avec `If-Match: "<etag>"` = `ifMatch` (412
+`precondition_failed` si l'objet a changé ou n'existe pas). Erreurs : `{ "error": { kind,
+code, message } }` avec le statut du code (table ci-dessous). Une clé dont un
+morceau entre `/` est vide, `.` ou `..` ne passe pas dans une URL : elle reste
+utilisable depuis les fonctions. Dans le client du SDK :
+`new FunctionsClient(config).storage("short").get(key)` (et `head`, `put`,
+`delete`, `list`, `usage`).
+
+| Code             | Statut HTTP | Quand                                                     |
+| ---------------- | ----------- | --------------------------------------------------------- |
+| `quota_exceeded` | 413         | espace `short`/`long` du compte plein                     |
+| `too_large`      | 413         | objet > 64 MiB                                            |
+| `not_found`      | 404         | aucun objet (HTTP ; en fonction, `get`/`head` rendent `null`) |
+| `invalid_request`| 400         | clé, métadonnées, plage ou corps refusés                  |
+| `forbidden`      | 403         | fonctions désactivées pour le compte                      |
+| `unavailable`    | 503         | stockage indisponible, plein, ou désactivé sur ce serveur |
+| `blocked_type`   | 415         | exécutable, HTML ou script                                |
+| `already_exists` | 409         | `ifAbsent` et la clé existe                               |
+| `value_changed`  | 409         | objet réécrit pendant une lecture en morceaux             |
+| `io_limit`       | 429         | plus de 1 GiB lu + écrit par l'exécution                  |
+| `upload_limit`   | 429         | plus de 4 `writer()` ouverts                              |
+| `precondition_failed` | 412    | `ifMatch` / `If-Match` : l'objet a changé ou n'existe pas |
+
 ## État, versions et migrations
 
 - `ctx.state` : JSON privé au programme, partagé entre ses versions. **32 MiB
@@ -443,6 +585,7 @@ code, jamais le message (qui peut changer). Codes actuels :
 | `unknown_function`                                                                                 | `jobs.start`/`invoke` vers une fonction inexistante | corriger le nom                               |
 | `execution_not_found`                                                                              | `jobs.result`/`wait` sur un id inconnu ou expiré    |                                               |
 | `state_value_too_large`                                                                            | valeur d'état > 1 MiB                               | découper                                      |
+| codes du [stockage](#stockage)                                                                     | voir la table du stockage                           |                                               |
 | `state_too_large`                                                                                  | état total > 32 MiB                                 | supprimer des clés                            |
 | `child_execution_limit`                                                                            | plus de 32 travaux lancés, ou profondeur 16         | regrouper                                     |
 | `child_mismatch`                                                                                   | rang de `jobs.start` réutilisé autrement            | même ordre et mêmes appels                    |
@@ -518,7 +661,7 @@ code 1.
 ## Limites
 
 Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
-`@johannc-dev/zyrk/limits` (`execLimits`, `accountLimits`).
+`@johannc-dev/zyrk/limits` (`execLimits`, `accountLimits`, `storageLimits`).
 
 | Ressource                  | Limite                                                |
 | -------------------------- | ----------------------------------------------------- |
@@ -537,6 +680,7 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | Travaux lancés             | 32 par exécution, profondeur 16                       |
 | Budget d'un workflow       | 60 s de CPU, 1 GiB lu, 180 s de lecture, 256 tentatives (chaque exécution en réserve une part, voir [Travaux parallèles](#travaux-parallèles)) |
 | État                       | **32 MiB par programme, 1 MiB par valeur**            |
+| Stockage                   | `short` 1 GiB (24 h), `long` 500 MiB (7 jours), `durable` 50 MiB (sans expiration) par compte ; 64 MiB par objet ; 1 GiB lu + écrit par exécution |
 | Bundle                     | 1 MiB                                                 |
 | Programmes                 | 32 par compte, 32 MiB de code stocké                  |
 | Abonnements                | 64 par programme, 8 abonnements de prix par compte    |
@@ -546,7 +690,7 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 
 Ce sont des garde-fous, pas des offres commerciales. `GET /v1/functions/measurements`
 (`zyrk measurements`) donne la consommation par jour (`cpuMs`, `readMs`,
-`wallMs`, `readBytes`, `outputBytes`).
+`wallMs`, `readBytes`, `outputBytes`, `storageReadBytes`, `storageWrittenBytes`).
 
 **CPU et lectures.** Lire l'historique (`walletTrades`, `tokenTrades`,
 `tokenTotals`, `volumeSearch`) coûte surtout au service : décompresser les

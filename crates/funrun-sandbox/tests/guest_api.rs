@@ -163,6 +163,11 @@ fn context_has_the_sdk_shape() {
         }"#,
     );
     let ran = fake.run("p", "shape", json!({}));
+    let storage_area = json!({
+        "put": "function", "get": "function", "head": "function", "delete": "function",
+        "list": "function", "usage": "function", "getText": "function", "getJSON": "function",
+        "putJSON": "function", "writer": "function"
+    });
     assert_eq!(
         ran.ok()["shape"],
         json!({
@@ -171,6 +176,7 @@ fn context_has_the_sdk_shape() {
             "state": { "get": "function", "set": "function", "delete": "function" },
             "jobs": { "start": "function", "wait": "function", "result": "function", "continue": "function" },
             "subscriptions": { "set": "function", "remove": "function" },
+            "storage": { "short": storage_area, "long": storage_area, "durable": storage_area },
             "invoke": "function", "log": "function", "emit": "function"
         })
     );
@@ -639,7 +645,7 @@ fn bad_arguments_are_catchable() {
               () => ctx.data.walletTrades("w", { sinceMs: 0, untilMs: 1, side: "both" }),
             ]) { try { f(); } catch (e) { codes.push(e.code); } }
             try { await ctx.state.set("k", 1n); } catch (e) { codes.push(e.code); }
-            try { await ctx.state.set("k", "x".repeat(3 * 1024 * 1024)); } catch (e) { codes.push(e.code); }
+            try { await ctx.state.set("k", "x".repeat(7 * 1024 * 1024)); } catch (e) { codes.push(e.code); }
             return codes;
         }"#,
     );

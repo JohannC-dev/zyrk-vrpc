@@ -102,6 +102,8 @@ struct Attempt {
     continuation: Option<Job>,
     subs: BTreeMap<String, Option<StoredSubscription>>,
     logs: Vec<Value>,
+    /// `ctx.storage` uploads in progress (dropped, so deleted, with the attempt).
+    uploads: BTreeMap<String, crate::storage::Upload>,
 }
 
 /// What ends the event loop.
@@ -157,6 +159,7 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         continuation: None,
         subs: BTreeMap::new(),
         logs: Vec::new(),
+        uploads: BTreeMap::new(),
     };
     // Cancellation before the sandbox starts is always a plain cancellation.
     if abort.borrow().is_some() {
@@ -473,6 +476,195 @@ impl Attempt {
                 Ok(Value::Null)
             }
             HostOp::JobWait { .. } => unreachable!("handled by start_wait"),
+            storage => {
+                let started = Instant::now();
+                let result = self.storage_op(storage).await;
+                self.usage.storage_calls += 1;
+                self.usage.storage_ms += started.elapsed().as_secs_f64() * 1000.0;
+                result
+            }
+        }
+    }
+
+    /// Bytes this execution may still read or write in user storage.
+    fn storage_room(&self) -> u64 {
+        self.engine
+            .options
+            .exec
+            .storage_bytes
+            .saturating_sub(self.usage.storage_read_bytes + self.usage.storage_write_bytes)
+    }
+
+    fn charge_storage_write(&mut self, n: u64) -> Result<()> {
+        if n > self.storage_room() {
+            return Err(io_limit());
+        }
+        self.usage.storage_write_bytes += n;
+        Ok(())
+    }
+
+    /// `ctx.storage`: always the attempt's own account (never one sent by
+    /// the sandbox). Disk work runs on the blocking pool.
+    async fn storage_op(&mut self, op: HostOp) -> Result<Value> {
+        use crate::storage::{PutOptions, StorageCode, storage_error};
+        use funrun_proto::{b64, ipc::STORAGE_CHUNK_BYTES};
+        let Some(storage) = self.engine.storage.clone() else {
+            return Err(crate::storage::disabled());
+        };
+        let account = self.job.account.clone();
+        let invalid = |m: &str| storage_error(StorageCode::InvalidRequest, m);
+        let decode = |data: &str| -> Result<Vec<u8>> {
+            if data.len() > b64::encoded_len(STORAGE_CHUNK_BYTES as usize) {
+                return Err(invalid("data: a chunk is at most 4 MiB"));
+            }
+            b64::decode(data).ok_or_else(|| invalid("data: expected base64"))
+        };
+        let options = |o: funrun_proto::ipc::StoragePutOptions| PutOptions {
+            content_type: o.content_type,
+            metadata: o.metadata,
+            if_absent: o.if_absent,
+            if_match: o.if_match,
+        };
+        let blocking = |run: Box<dyn FnOnce() -> Result<Value> + Send>| async move {
+            tokio::task::spawn_blocking(run)
+                .await
+                .map_err(|e| Error::Internal(format!("storage task: {e}")))?
+        };
+        match op {
+            HostOp::StorageGet {
+                area,
+                key,
+                offset,
+                length,
+            } => {
+                let room = self.storage_room();
+                if room == 0 {
+                    return Err(io_limit());
+                }
+                let length = length.unwrap_or(STORAGE_CHUNK_BYTES).min(room);
+                let found = tokio::task::spawn_blocking(move || {
+                    storage.get(&account, area, &key, offset, length)
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("storage task: {e}")))??;
+                Ok(match found {
+                    None => Value::Null,
+                    Some((head, data)) => {
+                        self.usage.storage_read_bytes += data.len() as u64;
+                        let mut value = head.to_json();
+                        value["offset"] = offset.min(head.size).into();
+                        value["data"] = b64::encode(&data).into();
+                        value
+                    }
+                })
+            }
+            HostOp::StoragePut {
+                area,
+                key,
+                data,
+                options: o,
+            } => {
+                let data = decode(&data)?;
+                self.charge_storage_write(data.len() as u64)?;
+                let o = options(o);
+                blocking(Box::new(move || {
+                    Ok(storage.put(&account, area, &key, &data, o)?.to_json())
+                }))
+                .await
+            }
+            HostOp::StorageUploadStart {
+                area,
+                key,
+                options: o,
+            } => {
+                if self.uploads.len() >= storage.options.max_uploads {
+                    return Err(storage_error(
+                        StorageCode::UploadLimit,
+                        "Too many storage writers open in this execution; close one first",
+                    ));
+                }
+                let o = options(o);
+                let upload = tokio::task::spawn_blocking(move || {
+                    storage.upload(&account, area, &key, o, None)
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("storage task: {e}")))??;
+                let id = crate::model::random_id();
+                self.uploads.insert(id.clone(), upload);
+                Ok(Value::String(id))
+            }
+            HostOp::StorageUploadChunk { upload, data } => {
+                let data = decode(&data)?;
+                let Some(mut open) = self.uploads.remove(&upload) else {
+                    return Err(invalid("upload: unknown upload"));
+                };
+                self.charge_storage_write(data.len() as u64)?;
+                let (open, result) = tokio::task::spawn_blocking(move || {
+                    let result = open.write(&data);
+                    (open, result)
+                })
+                .await
+                .map_err(|e| Error::Internal(format!("storage task: {e}")))?;
+                // A failed chunk ends the upload (its ledger entry is cancelled).
+                result?;
+                self.uploads.insert(upload, open);
+                Ok(Value::Null)
+            }
+            HostOp::StorageUploadCommit { upload } => {
+                let Some(open) = self.uploads.remove(&upload) else {
+                    return Err(invalid("upload: unknown upload"));
+                };
+                blocking(Box::new(move || Ok(open.commit()?.to_json()))).await
+            }
+            HostOp::StorageUploadAbort { upload } => {
+                self.uploads.remove(&upload);
+                Ok(Value::Null)
+            }
+            HostOp::StorageDelete {
+                area,
+                key,
+                if_match,
+            } => {
+                blocking(Box::new(move || {
+                    storage.delete_if(&account, area, &key, if_match.as_deref())?;
+                    Ok(Value::Null)
+                }))
+                .await
+            }
+
+            HostOp::StorageHead { area, key } => {
+                blocking(Box::new(move || {
+                    Ok(storage
+                        .head(&account, area, &key)?
+                        .map_or(Value::Null, |h| h.to_json()))
+                }))
+                .await
+            }
+            HostOp::StorageList {
+                area,
+                prefix,
+                after,
+                max_objects,
+            } => {
+                blocking(Box::new(move || {
+                    let (objects, next) = storage.list(
+                        &account,
+                        area,
+                        &prefix,
+                        after.as_deref(),
+                        max_objects.unwrap_or(crate::storage::MAX_LIST),
+                    )?;
+                    Ok(serde_json::json!({
+                        "objects": objects.iter().map(|h| h.summary()).collect::<Vec<_>>(),
+                        "cursor": next,
+                    }))
+                }))
+                .await
+            }
+            HostOp::StorageUsage { area } => {
+                blocking(Box::new(move || storage.usage_json(&account, area))).await
+            }
+            other => Err(Error::Internal(format!("not a storage op: {other:?}"))),
         }
     }
 
@@ -947,6 +1139,13 @@ impl Attempt {
 
 /// Records of the listed jobs (`JobRecord`), each followed through its
 /// continuations, and whether they are all final.
+fn io_limit() -> Error {
+    crate::storage::storage_error(
+        crate::storage::StorageCode::IoLimit,
+        "This execution read and wrote its user storage byte limit",
+    )
+}
+
 fn snapshot(engine: &Engine, account: &str, ids: &[String]) -> Result<(bool, Vec<JobRecord>)> {
     #[cfg(test)]
     tests::SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

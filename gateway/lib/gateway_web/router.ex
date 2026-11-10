@@ -23,6 +23,15 @@ defmodule GatewayWeb.Router do
   # Admin page (Convex action, on demand): GATEWAY_SYNC_SECRET, never an API key.
   scope "/internal/funrun", GatewayWeb do
     get("/snapshot", FunrunAdminController, :snapshot)
+  # User storage: any content type in and out (no `accepts`), same API key
+  # and quotas as the other functions routes.
+  pipeline :storage do
+    plug(GatewayWeb.Plugs.ApiKey)
+  end
+
+  scope "/v1/functions/storage", GatewayWeb do
+    pipe_through(:storage)
+    match(:*, "/*path", FunctionsController, :storage)
   end
 
   scope "/v1", GatewayWeb do

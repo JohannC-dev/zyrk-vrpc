@@ -144,6 +144,25 @@ pub struct Usage {
     /// CPU time spent serving history reads (not in `cpu_ms`).
     #[serde(default)]
     pub read_ms: f64,
+    /// User storage (`ctx.storage`): bytes read and written, operations,
+    /// and the orchestrator's time serving them. Measured by the
+    /// orchestrator (trusted); absent from JSON while zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub storage_read_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub storage_write_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub storage_calls: u64,
+    #[serde(default, skip_serializing_if = "is_zero_f")]
+    pub storage_ms: f64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_f(v: &f64) -> bool {
+    *v == 0.0
 }
 
 fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
@@ -639,6 +658,8 @@ pub struct Options {
     /// `authorize_ms` it stays under the gateway's 30 s proxy timeout
     /// (`functions_controller.ex`, `receive_timeout: 30_000`).
     pub deploy_ms: u64,
+    /// User storage (`ctx.storage`); disabled while `storage.dir` is `None`.
+    pub storage: crate::storage::StorageOptions,
 }
 
 impl Default for Options {
@@ -660,6 +681,7 @@ impl Default for Options {
             verdict_schedule_ms: 500,
             authorize_ms: 4_000,
             deploy_ms: 25_000,
+            storage: crate::storage::StorageOptions::default(),
         }
     }
 }

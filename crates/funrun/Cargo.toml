@@ -17,6 +17,8 @@ path = "src/bin/fake_sandbox.rs"
 [dependencies]
 funrun-proto = { path = "../funrun-proto" }
 async-trait = "0.1"
+# Streams of storage bodies (`storage_http.rs`).
+futures-util = { version = "0.3", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
 # The HTTP server loop (connection cap, header timeout, graceful shutdown).
 hyper = { version = "1", features = ["server", "http1"] }
