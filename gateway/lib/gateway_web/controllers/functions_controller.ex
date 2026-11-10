@@ -279,8 +279,7 @@ defmodule GatewayWeb.FunctionsController do
 
   defp charge_export(key, ["history" | _], bytes) do
     extra = export_cost(bytes)
-    id = key["keyId"]
-    if extra > 0 and is_binary(id), do: Gateway.Usage.incr(id, :requests, extra)
+    if extra > 0 and is_binary(key["keyId"]), do: Gateway.Usage.incr_request(key, extra)
     :ok
   end
 

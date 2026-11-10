@@ -30,7 +30,12 @@ et, pour les clés, par le WebSocket de synchronisation Convex (`CONVEX_URL`).
   les clés sont refusées.
 * **Usage** : un envoi par heure (`usage_flush_interval_ms`), par lots de 100
   enchaînés. Les compteurs sont durables sur disque ; les quotas sont appliqués
-  localement en temps réel. Le dashboard affiche l'usage avec jusqu'à 1 h de
+  localement en temps réel. Le quota journalier (`daily`) est **par compte** :
+  toutes ses clés, révoquées comprises (`accountUsageToday` de l'instantané,
+  plus le compteur local du compte) ; révoquer ou régénérer une clé ne le
+  remet pas à zéro. `rpm` reste par clé. L'usage par clé est gardé pour
+  l'affichage. Le jour du déploiement de ce changement, ce que la session
+  avait compté avant ne compte pas dans le total du compte (une fois). Le dashboard affiche l'usage avec jusqu'à 1 h de
   retard.
 
 Mise en place de la clé de signature (une fois) :

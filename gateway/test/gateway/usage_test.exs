@@ -228,6 +228,13 @@ defmodule Gateway.UsageTest do
   end
 
   test "a crash loses at most the counts since the last batch write" do
+    # No timer write between the two counts below (the 1 s timer made the
+    # test flaky): only `persist/0` writes.
+    interval = Application.fetch_env!(:gateway, :usage_persist_interval_ms)
+    on_exit(fn -> Application.put_env(:gateway, :usage_persist_interval_ms, interval) end)
+    Application.put_env(:gateway, :usage_persist_interval_ms, 3_600_000)
+    :ok = Supervisor.terminate_child(Gateway.Supervisor, Usage)
+    {:ok, _} = Supervisor.restart_child(Gateway.Supervisor, Usage)
     id = "crash-#{System.unique_integer([:positive])}"
     Usage.incr(id, :requests, 7)
     :ok = Usage.persist()
@@ -250,6 +257,60 @@ defmodule Gateway.UsageTest do
     Process.sleep(interval + 200)
     :sys.get_state(Usage)
     assert [{_, 1_000}] = :dets.lookup(:gateway_usage_store, {id, Usage.day(), :requests})
+  end
+
+  test "a batch write reads only the rows of today and yesterday" do
+    id = "days-#{System.unique_integer([:positive])}"
+    old_day = Date.utc_today() |> Date.add(-5) |> Date.to_iso8601()
+    # A row of an old day changed in ETS only (never happens: old days are
+    # never bumped): the batch does not even look at it.
+    :ets.insert(:gateway_usage, {{id, old_day, :requests}, 9})
+    Usage.incr(id, :requests, 3)
+    :ok = Usage.persist()
+    assert [{_, 3}] = :dets.lookup(:gateway_usage_store, {id, Usage.day(), :requests})
+    assert [] = :dets.lookup(:gateway_usage_store, {id, old_day, :requests})
+    :ets.delete(:gateway_usage, {id, old_day, :requests})
+  end
+
+  test "account rows count the quota and are never reported to Convex" do
+    key = %{"keyId" => "acct-key-1", "accountId" => "acct-#{System.unique_integer([:positive])}"}
+    Usage.incr_request(key, 2)
+    Usage.incr_request(%{key | "keyId" => "acct-key-2"}, 3)
+    assert Usage.today({:account, key["accountId"]}, :requests) == 5
+    assert Usage.today("acct-key-1", :requests) >= 2
+    parent = self()
+
+    saved =
+      for k <- [:usage_req_options, :convex_site_url, :gateway_sync_secret],
+          do: {k, Application.get_env(:gateway, k)}
+
+    on_exit(fn ->
+      for {k, v} <- saved,
+          do:
+            if(v,
+              do: Application.put_env(:gateway, k, v),
+              else: Application.delete_env(:gateway, k)
+            )
+    end)
+
+    Application.put_env(:gateway, :convex_site_url, "http://localhost")
+    Application.put_env(:gateway, :gateway_sync_secret, String.duplicate("x", 32))
+
+    Application.put_env(:gateway, :usage_req_options,
+      plug: fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        send(parent, {:report, Jason.decode!(body)})
+
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(200, ~s({"expiredDays":[]}))
+      end
+    )
+
+    send(Usage, :flush)
+    assert_receive {:report, %{"reports" => reports}}, 2_000
+    assert Enum.all?(reports, &is_binary(&1["keyId"]))
+    refute Enum.any?(reports, &(&1["keyId"] == key["accountId"]))
   end
 
   test "shutdown writes the last counts" do

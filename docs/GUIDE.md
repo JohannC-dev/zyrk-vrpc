@@ -18,8 +18,10 @@ Référence détaillée des formats : [API.md](API.md).
 `Authorization: Bearer thk_…` (ou en-tête `x-api-key`). Sur le WebSocket : paramètre
 `api_key`. Erreurs : JSON `{"error": "code"}` ; `429`/`503` portent `Retry-After`.
 
-Limites par clé (défaut, ajustables par un admin) : 60 requêtes/min,
-10 000 requêtes/jour, 2 connexions WebSocket, 50 abonnements par connexion.
+Limites (défaut, ajustables par un admin) : 60 requêtes/min par clé ;
+10 000 requêtes/jour **par compte**, toutes ses clés ensemble (une clé
+révoquée ou régénérée garde ce qu'elle a consommé dans la journée UTC) ;
+2 connexions WebSocket, 50 abonnements par connexion.
 
 ### HTTP
 

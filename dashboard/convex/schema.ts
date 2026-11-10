@@ -11,6 +11,9 @@ export const accountStatus = v.union(
   v.literal("suspended"),
 );
 
+// Per account (`users.limits`): `daily` is the account's quota over all its
+// keys, revoked ones included (convex/gateway.ts, accountUsageToday); `rpm`
+// is per key.
 export const limits = v.object({
   rpm: v.number(),
   daily: v.number(),

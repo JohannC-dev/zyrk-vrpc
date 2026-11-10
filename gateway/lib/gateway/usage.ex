@@ -28,7 +28,22 @@ defmodule Gateway.Usage do
 
   def incr(id, kind, n \\ 1, d \\ day()) when kind in @kinds do
     key = {id, d, kind}
+    # A count on another day than today (late, tests): its day is marked
+    # for the next batch write, which otherwise reads today and yesterday.
+    if d != day(), do: :ets.insert(@table, {{:dirty_day, d}, true})
     :ets.update_counter(@table, key, n, {key, 0})
+  end
+
+  @doc """
+  `n` requests of `key` (a `Gateway.Key` or a map with `"keyId"`,
+  `"accountId"`): counted on the key (shown per key, reported to Convex) and
+  on its account (`{:account, id}`, the daily quota; kept on disk, never
+  reported).
+  """
+  def incr_request(key, n \\ 1, d \\ day()) do
+    count = incr(key["keyId"], :requests, n, d)
+    if is_binary(key["accountId"]), do: incr({:account, key["accountId"]}, :requests, n, d)
+    count
   end
 
   @doc "Writes the changed counters to disk now (tests, drain)."
@@ -125,8 +140,9 @@ defmodule Gateway.Usage do
 
       batches =
         s.persisted
-        |> Enum.filter(fn {{_, d, _} = k, n} ->
-          n > Map.get(s.acknowledged, k, 0) and not MapSet.member?(s.expired_days, d)
+        |> Enum.filter(fn {{id, d, _} = k, n} ->
+          is_binary(id) and n > Map.get(s.acknowledged, k, 0) and
+            not MapSet.member?(s.expired_days, d)
         end)
         |> Enum.sort_by(&elem(&1, 0))
         |> then(fn rows ->
@@ -185,9 +201,22 @@ defmodule Gateway.Usage do
     %{s | flushing: ref, batches: rest, cursor: rows |> List.last() |> elem(0)}
   end
 
+  # Only rows of today, yesterday (around midnight) and days marked by
+  # `incr/4` can change: the pass reads those days only (one select per day),
+  # not the whole table of 30 days.
   defp persist_now(s) do
+    now = System.system_time(:millisecond)
+
+    marked =
+      for [d] <- :ets.match(@table, {{:dirty_day, :"$1"}, :_}),
+          _ <- :ets.take(@table, {:dirty_day, d}),
+          do: d
+
+    days = Enum.uniq([day(now), day(now - 86_400_000) | marked])
+
     changed =
-      :ets.tab2list(@table)
+      days
+      |> Enum.flat_map(fn d -> :ets.match_object(@table, {{:_, d, :_}, :_}) end)
       |> Enum.filter(fn {k, n} -> Map.get(s.persisted, k) != n end)
 
     if changed == [] do
@@ -251,6 +280,18 @@ defmodule Gateway.Usage do
         else
           {acc, persisted}
         end
+      end)
+
+    # Account rows (quota only, never reported) of old days.
+    persisted =
+      Enum.reduce(persisted, persisted, fn
+        {{{:account, _}, d, _} = k, n}, acc when d < oldest ->
+          :ok = :dets.delete(@store, k)
+          :ets.delete_object(@table, {k, n})
+          Map.delete(acc, k)
+
+        _, acc ->
+          acc
       end)
 
     %{s | acknowledged: ack, persisted: persisted}

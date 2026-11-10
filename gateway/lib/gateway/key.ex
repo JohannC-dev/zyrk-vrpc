@@ -11,7 +11,9 @@ defmodule Gateway.Key do
     :limits,
     :usage_day,
     :usage_today,
-    :usage_session_today
+    :usage_session_today,
+    :account_usage_today,
+    :account_usage_session_today
   ]
 
   def parse(
@@ -41,7 +43,9 @@ defmodule Gateway.Key do
          limits: limits,
          usage_day: row["usageDay"],
          usage_today: row["usageToday"],
-         usage_session_today: row["usageSessionToday"]
+         usage_session_today: row["usageSessionToday"],
+         account_usage_today: row["accountUsageToday"],
+         account_usage_session_today: row["accountUsageSessionToday"]
        }}
     else
       :error
@@ -62,9 +66,12 @@ defmodule Gateway.Key do
 
   defp valid_usage?(row) do
     (is_nil(row["usageDay"]) or is_binary(row["usageDay"])) and
-      Enum.all?(~w(usageToday usageSessionToday), fn k ->
-        is_nil(row[k]) or (is_integer(row[k]) and row[k] >= 0)
-      end)
+      Enum.all?(
+        ~w(usageToday usageSessionToday accountUsageToday accountUsageSessionToday),
+        fn k ->
+          is_nil(row[k]) or (is_integer(row[k]) and row[k] >= 0)
+        end
+      )
   end
 
   @impl Access
@@ -80,7 +87,9 @@ defmodule Gateway.Key do
         "limits" => :limits,
         "usageDay" => :usage_day,
         "usageToday" => :usage_today,
-        "usageSessionToday" => :usage_session_today
+        "usageSessionToday" => :usage_session_today,
+        "accountUsageToday" => :account_usage_today,
+        "accountUsageSessionToday" => :account_usage_session_today
       }[name]
 
     if field, do: {:ok, Map.fetch!(key, field)}, else: :error

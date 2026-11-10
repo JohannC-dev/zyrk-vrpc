@@ -71,3 +71,32 @@ test("subscription reads usage for its explicit UTC day", async () => {
   }
   await assert.rejects(gw.query(app.api.gateway.subscription, { sessionId, day: "2026-02-30" }), /invalid day/);
 });
+
+test("the daily quota is the account's: every key, revoked ones included", async () => {
+  const t = await setup();
+  await t.run(async ({ db }) => {
+    const key = await db.query("apiKeys").unique();
+    assert.ok(key);
+    // A revoked key and a second active key of the same account.
+    await db.insert("apiKeys", { userId: key.userId, keyId: "old", hash: "h2", label: "old", status: "revoked", createdAt: 0, revokedAt: 1 });
+    await db.insert("apiKeys", { userId: key.userId, keyId: "key2", hash: "h3", label: "two", status: "active", createdAt: 0 });
+    for (const [keyId, requests, mine] of [["key", 3, 1], ["old", 5, 5], ["key2", 2, 0]] as const) {
+      await db.insert("usageDaily", { keyId, userId: key.userId, day, requests, wsMessages: 0, rejected: 0 });
+      if (mine) await db.insert("usageSessions", { sessionId, keyId, day, kind: "requests", count: mine });
+    }
+    // Another account's usage does not count.
+    const other = await db.insert("users", { googleId: "g2", email: "b@example.com", role: "user", status: "active" });
+    await db.insert("apiKeys", { userId: other, keyId: "other", hash: "h4", label: "x", status: "active", createdAt: 0 });
+    await db.insert("usageDaily", { keyId: "other", userId: other, day, requests: 100, wsMessages: 0, rejected: 0 });
+  });
+  const gw = t.withIdentity({ issuer: GATEWAY_JWT_ISSUER, subject: GATEWAY_JWT_SUBJECT });
+  const result = await gw.query(app.api.gateway.subscription, { sessionId, day });
+  const byId = Object.fromEntries(result.keys.map((k) => [k.keyId, k]));
+  assert.deepEqual(Object.keys(byId).sort(), ["key", "key2", "other"]);
+  for (const id of ["key", "key2"]) {
+    assert.equal(byId[id].accountUsageToday, 10);
+    assert.equal(byId[id].accountUsageSessionToday, 6);
+  }
+  assert.equal(byId.key.usageToday, 3, "per key kept for display");
+  assert.equal(byId.other.accountUsageToday, 100);
+});
