@@ -3635,10 +3635,20 @@ mod storage_v2_tests {
             add(d, &db, &dict, &mut persisted, h, &rows(h, 60, 0))?;
         }
         let stop = std::sync::atomic::AtomicBool::new(false);
+        /// Stops the builder however the repairs end: an error (`?`) or a
+        /// panic before the end would otherwise leave `scope` joining a
+        /// builder that never stops (a CI job stuck for 30 minutes).
+        struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
         std::thread::scope(|scope| -> Result<()> {
             let builder = scope.spawn(|| -> Result<u32> {
                 let mut runs = 0;
-                while !stop.load(Ordering::Relaxed) {
+                // Bounded too: never more than a few seconds of builds.
+                while !stop.load(Ordering::Relaxed) && runs < 200 {
                     maintenance::build_wallet_files(
                         d,
                         &args(&[
@@ -3651,9 +3661,13 @@ mod storage_v2_tests {
                         ]),
                     )?;
                     runs += 1;
+                    // Room for the repairs' writes (rollback journal: back
+                    // to back readers can starve a writer).
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
                 Ok(runs)
             });
+            let _stop = StopOnDrop(&stop);
             for round in 0..4u64 {
                 for &h in &hours[1..] {
                     if !hour_present(&db, h)? {
