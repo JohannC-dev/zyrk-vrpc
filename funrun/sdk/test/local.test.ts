@@ -19,110 +19,25 @@ import {
   encodeHour,
   parseHour,
 } from "../dist/hourfile.js";
-import { LocalData, READ_FORMAT, readId, spec } from "../dist/local-data.js";
+import { READ_FORMAT, readId, sha256, spec } from "../dist/local-data.js";
 import { LocalRunner, runLocal, sandboxBootstrap } from "../dist/local.js";
-import { exportHistory } from "../dist/export.js";
 import type { HourBatch } from "../dist/sdk.js";
-import { makeBatch, SOL, type Row } from "./helpers.ts";
-
-const MINT = "3pc8Smp5Cg6xbAPe4NfBhQgE6dJe77DTFBJEJPiRpump";
-const WALLET = "HpKUzxQetUfbEMRRt96HfGZ5w1MjqYaQkhZaLyxDooDW";
-const OTHER = "9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin";
-const H = 3_600_000;
-const H0 = 498_348;
-const T0 = H0 * H;
-const DAY = 24 * H;
-
-/** A bundle shaped like `zyrk build` output (IIFE, `__app`), as the Rust tests write them. */
-const bundle = (functions: string, extra = "") => ({
-  code: `var __app = (() => { const functions = { ${functions} }; return { default: { __zyrkSdk: "0.2", functions${extra ? ", " + extra : ""} } }; })();`,
-});
-
-const row = (
-  line: number,
-  t: number,
-  side: "buy" | "sell",
-  quote = 1,
-  trader = WALLET,
-): Row => ({
-  line,
-  timeMs: t,
-  side,
-  mint: MINT,
-  trader,
-  tokenAmount: 1000,
-  quoteAmount: quote,
-});
-
-const coverage = (
-  since: number,
-  until: number,
-  gaps: { fromMs: number; toMs: number }[] = [],
-) => ({
-  complete: gaps.length === 0,
-  preparing: false,
-  retentionHorizonMs: since - 10 * DAY,
-  sealedUntilMs: until + 10 * DAY,
-  liveUntilMs: null,
-  gaps,
-});
-
-/** Writes an export of `batches` as `zyrk export` would. */
-function dataset(
-  batches: HourBatch[],
-  options: {
-    since?: number;
-    until?: number;
-    gaps?: { fromMs: number; toMs: number }[];
-    dir?: string;
-  } = {},
-) {
-  const dir = options.dir ?? mkdtempSync(join(tmpdir(), "zyrk-local-"));
-  const since = options.since ?? T0;
-  const until = options.until ?? T0 + 3 * H;
-  const s = spec({ scope: "token", key: MINT });
-  const id = readId(s, since, until);
-  mkdirSync(join(dir, "reads", id), { recursive: true });
-  for (const b of batches)
-    writeFileSync(join(dir, "reads", id, `${b.hour}.zhb`), compressHour(b));
-  writeFileSync(
-    join(dir, "reads", id, "read.json"),
-    JSON.stringify({
-      format: READ_FORMAT,
-      ...s,
-      sinceMs: since,
-      untilMs: until,
-      coverage: coverage(since, until, options.gaps),
-      afterHour: batches.at(-1)?.hour ?? null,
-      done: true,
-      hours: batches.map((b) => b.hour),
-      updatedAt: new Date(0).toISOString(),
-    }),
-  );
-  return dir;
-}
-
-const threeHours = () => [
-  makeBatch(H0, [row(1, T0 + 10, "buy", 1), row(2, T0 + 20, "sell", 2)]),
-  makeBatch(H0 + 2, [row(3, T0 + 2 * H + 5, "buy", 4, OTHER)]),
-];
-
-const SUM = `
-  sum: async (ctx, a) => {
-    const hours = [];
-    let quote = 0;
-    for await (const b of ctx.data.tokenTrades(a.mint, { sinceMs: a.since, untilMs: a.until, allowPartial: a.partial })) {
-      hours.push([b.hour, b.length, b.complete, b.addresses.length, b.line instanceof Uint32Array, b.tokenRaw instanceof BigUint64Array]);
-      for (let i = 0; i < b.length; i++) quote += b.quoteAmount[i];
-    }
-    return { hours, quote };
-  },
-  fails: async (ctx, a) => {
-    try {
-      for await (const b of ctx.data.tokenTrades(a.mint, { sinceMs: a.since, untilMs: a.until, allowPartial: a.partial })) {}
-      return "ok";
-    } catch (e) { return [e.code, e instanceof Error]; }
-  },`;
+import { makeBatch, SOL } from "./helpers.ts";
+import {
+  MINT,
+  WALLET,
+  OTHER,
+  H,
+  H0,
+  T0,
+  DAY,
+  bundle,
+  row,
+  coverage,
+  dataset,
+  threeHours,
+  SUM,
+} from "./local-helpers.ts";
 
 test("the bootstrap shipped with the SDK is the sandbox's", () => {
   const source = readFileSync(
@@ -422,57 +337,6 @@ test("ctx.storage: put, get, ranges, list, writer, quotas, folder", async () => 
   rmSync(dir, { recursive: true });
 });
 
-test("replay: a volume subscription receives its crossings in order", async () => {
-  const data = dataset([
-    makeBatch(H0, [
-      row(1, T0 + 1000, "buy", 3),
-      row(2, T0 + 2000, "buy", 3),
-      row(3, T0 + 3000, "sell", 5),
-    ]),
-    makeBatch(H0 + 2, [
-      row(4, T0 + 2 * H, "buy", 9),
-      row(5, T0 + 2 * H + 1000, "buy", 9),
-    ]),
-  ]);
-  const runner = await LocalRunner.load(
-    bundle(
-      `onVolume: async (ctx, d) => {
-         const seen = (await ctx.state.get("seen")) ?? [];
-         for (const e of d.events) seen.push([e.kind, e.operation.id, e.windowQuoteRaw ?? e.operation.cumulativeQuoteRawAfter]);
-         await ctx.state.set("seen", seen);
-         return seen.length;
-       }`,
-      `subscriptions: {
-         total: { function: "onVolume", recovery: "replay", trigger: { kind: "volume", mint: "${MINT}", thresholdRaw: "10000000000" } },
-         window: { function: "onVolume", recovery: "replay", trigger: { kind: "volume", mint: "${MINT}", thresholdRaw: "10000000000", windowMs: 60000 } },
-       }`,
-    ),
-    { data },
-  );
-  const total = await runner.replay({
-    subscription: "total",
-    sinceMs: T0,
-    untilMs: T0 + 3 * H,
-  });
-  assert.equal(total.length, 1);
-  assert.deepEqual(runner.state.get("seen"), [
-    ["volume", `${H0}:3:0`, "11000000000"],
-  ]);
-  runner.state.delete("seen");
-  const windowed = await runner.replay({
-    subscription: "window",
-    sinceMs: T0,
-    untilMs: T0 + 3 * H,
-  });
-  // 3+3+5 = 11 crosses at line 3; 9 alone does not; 9+9 = 18 crosses again at line 5.
-  assert.deepEqual(runner.state.get("seen"), [
-    ["volume", `${H0}:3:0`, "11000000000"],
-    ["volume", `${H0 + 2}:5:0`, "18000000000"],
-  ]);
-  assert.equal(windowed.length, 2);
-  rmSync(data, { recursive: true });
-});
-
 test("an entry point is built as zyrk deploy builds it", async () => {
   const data = dataset(threeHours());
   const example = fileURLToPath(
@@ -481,81 +345,6 @@ test("an entry point is built as zyrk deploy builds it", async () => {
   const runner = await LocalRunner.load(example, { data, typecheck: false });
   assert.ok(runner.subscriptions instanceof Map);
   rmSync(data, { recursive: true });
-});
-
-test("export: one request per hour, 429 respected, resumed after an interruption", async () => {
-  const out = mkdtempSync(join(tmpdir(), "zyrk-export-"));
-  const hours = threeHours();
-  const cov = coverage(T0, T0 + 3 * H);
-  const calls: string[] = [];
-  let failOnce = true;
-  let crash = true;
-  const fetch = (async (url: URL, init: RequestInit) => {
-    assert.equal(
-      (init.headers as Record<string, string>).authorization,
-      "Bearer thk_test",
-    );
-    calls.push(url.pathname + url.search);
-    if (failOnce) {
-      failOnce = false;
-      return new Response(JSON.stringify({ error: "rate_limited" }), {
-        status: 429,
-        headers: { "retry-after": "0" },
-      });
-    }
-    const after = url.searchParams.get("after_hour");
-    const next = hours.find((b) => after === null || b.hour > Number(after));
-    if (after !== null && crash) {
-      crash = false;
-      throw new TypeError("connection reset");
-    }
-    return Response.json({
-      format: "zyrk-hour/1",
-      coverage: cov,
-      batch: next
-        ? {
-            hour: next.hour,
-            length: next.length,
-            zstd: Buffer.from(compressHour(next)).toString("base64"),
-          }
-        : null,
-    });
-  }) as unknown as typeof globalThis.fetch;
-  const read = {
-    scope: "token" as const,
-    key: MINT,
-    sinceMs: T0,
-    untilMs: T0 + 3 * H,
-  };
-  const summary = await exportHistory(
-    { url: "http://api.test/", apiKey: "thk_test", fetch },
-    out,
-    read,
-  );
-  assert.equal(summary.reads[0]!.done, true);
-  assert.deepEqual(summary.reads[0]!.hours, [H0, H0 + 2]);
-  assert.match(
-    calls[0]!,
-    /^\/v1\/functions\/history\/token\/3pc8.*since_ms=.*allow_partial=true/,
-  );
-  // Run again: nothing left to fetch.
-  const again = await exportHistory(
-    { url: "http://api.test", apiKey: "thk_test", fetch },
-    out,
-    read,
-  );
-  assert.equal(again.requests, 0);
-  const run = await runLocal(
-    bundle(SUM),
-    "sum",
-    { mint: MINT, since: T0, until: T0 + 3 * H },
-    { data: out },
-  );
-  assert.equal((run.result as { quote: number }).quote, 7);
-  // An interrupted export resumes from its last hour.
-  const meta = new LocalData(out).reads()[0]!;
-  assert.equal(meta.afterHour, H0 + 2);
-  rmSync(out, { recursive: true });
 });
 
 test("export: windows over 30 days are cut on day boundaries", async () => {

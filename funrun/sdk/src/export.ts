@@ -14,14 +14,18 @@
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import { decompressHour } from "./hourfile.js";
 import {
+  HOUR_MS,
   READ_FORMAT,
+  sha256,
   readId,
   spec as readSpec,
   totalsName,
@@ -50,6 +54,8 @@ export interface ExportConnection {
   readonly fetch?: typeof fetch;
   readonly signal?: AbortSignal;
   readonly onProgress?: (progress: ExportProgress) => void;
+  /** Hours that may still change (open, not sealed), files downloaded again. */
+  readonly onWarning?: (message: string) => void;
 }
 
 export interface ExportProgress {
@@ -70,6 +76,8 @@ export interface ExportRead {
   readonly withMarket?: boolean;
   readonly withEvents?: boolean;
   readonly withOrder?: boolean;
+  /** Download every hour again, even those of a finished export. */
+  readonly refresh?: boolean;
 }
 
 export class ExportError extends Error {
@@ -123,13 +131,25 @@ const writeAtomic = (file: string, data: string | Uint8Array) => {
   renameSync(tmp, file);
 };
 
-/** GETs JSON with the API key, retrying 429/5xx/network failures as documented above. */
+interface Answer {
+  readonly status: number;
+  readonly contentType: string;
+  readonly bytes: Uint8Array;
+}
+
+/**
+ * GETs with the API key. 429 waits `Retry-After` (or `retryAfterMs`) and
+ * tries again, unless the wait is a daily quota; 5xx and network failures
+ * are retried with backoff, except `history_timeout`: the server already
+ * spent a whole request on one hour, trying again at once would only repeat
+ * it.
+ */
 class Http {
   requests = 0;
   #last = 0;
   constructor(readonly c: ExportConnection) {}
 
-  async get(path: string, query: Record<string, string>): Promise<Json> {
+  async raw(path: string, query: Record<string, string>): Promise<Answer> {
     const f = this.c.fetch ?? fetch;
     const url = new URL(this.c.url.replace(/\/+$/, "") + path);
     for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
@@ -142,11 +162,13 @@ class Http {
       this.#last = Date.now();
       this.requests++;
       let response: Response;
+      let bytes: Uint8Array;
       try {
         response = await f(url, {
           headers: { authorization: `Bearer ${this.c.apiKey}` },
           ...(this.c.signal ? { signal: this.c.signal } : {}),
         });
+        bytes = new Uint8Array(await response.arrayBuffer());
       } catch (error) {
         if (this.c.signal?.aborted) throw error;
         if (++failures > (this.c.maxRetries ?? 8))
@@ -157,14 +179,14 @@ class Http {
         await sleep(Math.min(30_000, 500 * 2 ** failures), this.c.signal);
         continue;
       }
-      const text = await response.text();
+      const contentType = response.headers.get("content-type") ?? "";
+      if (response.ok) return { status: response.status, contentType, bytes };
       let body: Json = null;
       try {
-        body = text ? (JSON.parse(text) as Json) : null;
+        body = JSON.parse(new TextDecoder().decode(bytes)) as Json;
       } catch {
         body = null;
       }
-      if (response.ok) return body;
       const err = (body as { error?: unknown } | null)?.error;
       const code =
         typeof err === "string"
@@ -188,14 +210,14 @@ class Http {
         const wait = retryMs ?? 60_000;
         if (wait > (this.c.maxWaitMs ?? 300_000))
           throw new ExportError(
-            `${code}: quota reached, retry after ${Math.round(wait / 1000)} s. Run the same command again then: the export resumes where it stopped.`,
+            `${code}: ${message} Retry after ${Math.round(wait / 1000)} s: run the same command again then, the export resumes where it stopped.`,
             code,
             429,
           );
         await sleep(wait, this.c.signal);
         continue;
       }
-      if (response.status >= 500) {
+      if (response.status >= 500 && code !== "history_timeout") {
         if (++failures > (this.c.maxRetries ?? 8))
           throw new ExportError(
             `${response.status} ${code}: ${message}`,
@@ -215,12 +237,98 @@ class Http {
       );
     }
   }
+
+  async get(path: string, query: Record<string, string>): Promise<Json> {
+    const answer = await this.raw(path, query);
+    const text = new TextDecoder().decode(answer.bytes);
+    try {
+      return text ? (JSON.parse(text) as Json) : null;
+    } catch {
+      throw new ExportError(`${path}: the answer is not JSON`, "decode");
+    }
+  }
+}
+
+/** Meta of an export answer (`history_columns::export::hour_response`). */
+interface HourMeta {
+  readonly format?: string;
+  readonly coverage?: ReadMeta["coverage"];
+  readonly batch?: { hour: number; zstdBytes: number } | null;
+  readonly resumeAfterHour?: number | null;
+  readonly done?: boolean;
+}
+
+/** `"ZXH1" | u32 LE meta length | meta JSON | exported hour`. */
+export function parseFrame(bytes: Uint8Array): {
+  meta: HourMeta;
+  file: Uint8Array;
+} {
+  const magic = String.fromCharCode(...bytes.subarray(0, 4));
+  if (bytes.length < 8 || magic !== "ZXH1")
+    throw new ExportError(
+      "Unexpected answer from the history route (not an export frame)",
+      "decode",
+    );
+  const n = new DataView(bytes.buffer, bytes.byteOffset).getUint32(4, true);
+  if (8 + n > bytes.length)
+    throw new ExportError("Truncated answer of the history route", "decode");
+  const meta = JSON.parse(
+    new TextDecoder().decode(bytes.subarray(8, 8 + n)),
+  ) as HourMeta;
+  if (meta.format !== "zyrk-hour/2")
+    throw new ExportError(
+      `Unexpected answer from the history route (format ${String(meta.format)}): update the SDK`,
+      "decode",
+    );
+  const file = bytes.subarray(8 + n);
+  if (meta.batch && file.length !== meta.batch.zstdBytes)
+    throw new ExportError("Truncated answer of the history route", "decode");
+  return { meta, file };
 }
 
 function loadMeta(file: string): ReadMeta | undefined {
-  return existsSync(file)
-    ? (JSON.parse(readFileSync(file, "utf8")) as ReadMeta)
-    : undefined;
+  if (!existsSync(file)) return undefined;
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as ReadMeta;
+  } catch {
+    // A progress file cut by a crash: start this part again.
+    return undefined;
+  }
+}
+
+/** Removes temporary files left by an interrupted run (any process). */
+function cleanTemporaries(dir: string) {
+  for (const name of readdirSync(dir))
+    if (/\.tmp-\d+$/.test(name)) rmSync(join(dir, name), { force: true });
+}
+
+/**
+ * The first hour to download again in a finished export: an hour that was
+ * open (`live`) or not sealed yet when it was exported may have changed.
+ * `null`: nothing to refresh.
+ */
+export function staleFrom(meta: ReadMeta, dir: string): number | null {
+  const sealed = meta.coverage?.sealedUntilMs ?? 0;
+  let from: number | null =
+    sealed < meta.untilMs || meta.coverage?.preparing
+      ? Math.floor(Math.max(sealed, meta.sinceMs) / HOUR_MS) - 1
+      : null;
+  for (const hour of meta.hours) {
+    if (from !== null && hour >= from) break;
+    let live = false;
+    try {
+      live =
+        decompressHour(readFileSync(join(dir, `${hour}.zhb`))).header.source ===
+        "live";
+    } catch {
+      live = true; // unreadable: download it again
+    }
+    if (live) {
+      from = hour;
+      break;
+    }
+  }
+  return from;
 }
 
 async function exportPart(
@@ -230,13 +338,16 @@ async function exportPart(
   sinceMs: number,
   untilMs: number,
   progress: { bytes: number },
+  refresh: boolean,
   onProgress?: (p: ExportProgress) => void,
+  onWarning?: (message: string) => void,
 ): Promise<ReadMeta> {
   const id = readId(s, sinceMs, untilMs);
   const dir = join(out, "reads", id);
   mkdirSync(dir, { recursive: true });
+  cleanTemporaries(dir);
   const file = join(dir, "read.json");
-  let meta: ReadMeta = loadMeta(file) ?? {
+  const fresh: ReadMeta = {
     format: READ_FORMAT,
     ...s,
     sinceMs,
@@ -245,8 +356,28 @@ async function exportPart(
     afterHour: null,
     done: false,
     hours: [],
+    hashes: {},
     updatedAt: new Date().toISOString(),
   };
+  let meta: ReadMeta = refresh ? fresh : (loadMeta(file) ?? fresh);
+  if (meta.done) {
+    const from = staleFrom(meta, dir);
+    if (from !== null) {
+      onWarning?.(
+        `${id}: hours from ${new Date(from * HOUR_MS).toISOString()} were open or not sealed when exported; downloading them again`,
+      );
+      const hours = meta.hours.filter((h) => h < from);
+      meta = {
+        ...meta,
+        done: false,
+        afterHour: hours.length ? from - 1 : null,
+        hours,
+        hashes: Object.fromEntries(
+          Object.entries(meta.hashes ?? {}).filter(([h]) => Number(h) < from),
+        ),
+      };
+    }
+  }
   const save = () => writeAtomic(file, JSON.stringify(meta, null, 1));
   save();
   while (!meta.done) {
@@ -261,21 +392,20 @@ async function exportPart(
       with_order: String(s.withOrder),
     };
     if (meta.afterHour !== null) query.after_hour = String(meta.afterHour);
-    const body = (await http.get(
+    const answer = await http.raw(
       `/v1/functions/history/${s.scope}/${encodeURIComponent(s.key)}`,
       query,
-    )) as {
-      format?: string;
-      coverage?: ReadMeta["coverage"];
-      batch?: { hour: number; zstd: string } | null;
-    } | null;
-    if (body?.format !== "zyrk-hour/1")
-      throw new ExportError(
-        `Unexpected answer from the history route (format ${String(body?.format)})`,
-        "decode",
-      );
-    const coverage = body.coverage ?? meta.coverage;
-    if (!body.batch) {
+    );
+    const { meta: m, file: bytes } = parseFrame(answer.bytes);
+    const coverage = m.coverage ?? meta.coverage;
+    if (!m.batch) {
+      if (typeof m.resumeAfterHour === "number") {
+        // The server scanned its share of empty hours: carry on after them.
+        meta = { ...meta, coverage, afterHour: m.resumeAfterHour };
+        save();
+        continue;
+      }
+      const sealed = coverage?.sealedUntilMs ?? 0;
       meta = {
         ...meta,
         coverage,
@@ -283,6 +413,10 @@ async function exportPart(
         updatedAt: new Date().toISOString(),
       };
       save();
+      if (sealed < untilMs)
+        onWarning?.(
+          `${id}: history after ${new Date(sealed).toISOString()} was not sealed yet; run zyrk export again later to get its final hours`,
+        );
       onProgress?.({
         read: id,
         hour: null,
@@ -292,10 +426,16 @@ async function exportPart(
       });
       break;
     }
-    const { hour } = body.batch;
-    const bytes = Buffer.from(body.batch.zstd, "base64");
-    // Checked before it is kept: a truncated answer never becomes a file.
-    if (decompressHour(bytes).header.hour !== hour)
+    const { hour } = m.batch;
+    // Checked before it is kept: a truncated or altered answer never becomes
+    // a file (zstd checks its frame checksum).
+    let header;
+    try {
+      header = decompressHour(bytes).header;
+    } catch (e) {
+      throw new ExportError(`Hour ${hour}: ${(e as Error).message}`, "decode");
+    }
+    if (header.hour !== hour)
       throw new ExportError(`Hour ${hour}: inconsistent file`, "decode");
     if (meta.afterHour !== null && hour <= meta.afterHour)
       throw new ExportError(`Hour ${hour} came twice`, "decode");
@@ -306,6 +446,7 @@ async function exportPart(
       coverage,
       afterHour: hour,
       hours: [...meta.hours, hour],
+      hashes: { ...meta.hashes, [String(hour)]: sha256(bytes) },
       updatedAt: new Date().toISOString(),
     };
     save();
@@ -333,7 +474,17 @@ export async function exportHistory(
   for (const [a, b] of parts(read.sinceMs, read.untilMs)) {
     if (b - a > MAX_WINDOW_MS) throw new ExportError("part too long", "bug");
     reads.push(
-      await exportPart(http, out, s, a, b, progress, connection.onProgress),
+      await exportPart(
+        http,
+        out,
+        s,
+        a,
+        b,
+        progress,
+        !!read.refresh,
+        connection.onProgress,
+        connection.onWarning,
+      ),
     );
   }
   return { reads, requests: http.requests, bytes: progress.bytes };

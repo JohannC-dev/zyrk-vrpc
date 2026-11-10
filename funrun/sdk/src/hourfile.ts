@@ -13,7 +13,7 @@
  * Columns are the bytes the sandbox hands to V8: decoding is a copy into a
  * typed array, no parsing. Runs on your machine only (uses `node:zlib`).
  */
-import { zstdCompressSync, zstdDecompressSync } from "node:zlib";
+import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
 import type { HourBatch } from "./sdk.js";
 
 export const HOUR_MAGIC = "ZHB1";
@@ -28,6 +28,8 @@ export interface HourHeader {
   readonly length: number;
   readonly addresses: readonly string[];
   readonly signatures?: readonly (string | null)[];
+  /** Exports: timestamp of each operation counted in `skipped` (`null`: unknown). */
+  readonly skippedTimes?: readonly (number | null)[];
   readonly market: boolean;
   readonly order: boolean;
   readonly columns: readonly (readonly [string, ColumnType, number])[];
@@ -138,23 +140,135 @@ export interface RawHour {
 }
 
 export function decompressHour(file: Uint8Array): RawHour {
-  return parseHour(new Uint8Array(zstdDecompressSync(file)));
+  let bytes: Uint8Array;
+  try {
+    bytes = new Uint8Array(zstdDecompressSync(file));
+  } catch (e) {
+    throw new HourFileError(`Not a valid zstd frame: ${(e as Error).message}`);
+  }
+  return parseHour(bytes);
 }
 
+const isInt = (v: unknown, min = 0) =>
+  typeof v === "number" && Number.isSafeInteger(v) && v >= min;
+
+/** Checks the header and every column, then the address indexes (see {@link checkIndexes}). */
 export function parseHour(bytes: Uint8Array): RawHour {
+  if (bytes.length < 8)
+    throw new HourFileError(`Truncated exported hour (${bytes.length} bytes)`);
   const magic = String.fromCharCode(...bytes.subarray(0, 4));
   if (magic !== HOUR_MAGIC)
     throw new HourFileError(`Not an exported hour (magic ${magic})`);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const n = view.getUint32(4, true);
-  const header = JSON.parse(
-    new TextDecoder().decode(bytes.subarray(8, 8 + n)),
-  ) as HourHeader;
-  for (const [name, type, offset] of header.columns) {
-    if (offset % 8 !== 0 || offset + header.length * SIZE[type] > bytes.length)
+  if (8 + n > bytes.length)
+    throw new HourFileError("Truncated header of an exported hour");
+  let header: HourHeader;
+  try {
+    header = JSON.parse(
+      new TextDecoder("utf-8", { fatal: true }).decode(
+        bytes.subarray(8, 8 + n),
+      ),
+    ) as HourHeader;
+  } catch (e) {
+    throw new HourFileError(`Unreadable header: ${(e as Error).message}`);
+  }
+  const h = header as unknown as Record<string, unknown>;
+  const fail = (what: string) => {
+    throw new HourFileError(`Invalid header: ${what}`);
+  };
+  if (!isInt(h.hour)) fail("hour");
+  if (h.source !== "sealed" && h.source !== "live") fail("source");
+  if (typeof h.complete !== "boolean") fail("complete");
+  if (!isInt(h.skipped)) fail("skipped");
+  if (!isInt(h.length)) fail("length");
+  if (typeof h.market !== "boolean" || typeof h.order !== "boolean")
+    fail("market/order");
+  if (
+    !Array.isArray(h.addresses) ||
+    !h.addresses.every((a) => typeof a === "string")
+  )
+    fail("addresses");
+  if (
+    h.signatures !== undefined &&
+    (!Array.isArray(h.signatures) ||
+      h.signatures.length !== header.length ||
+      !h.signatures.every((x) => x === null || typeof x === "string"))
+  )
+    fail("signatures");
+  if (
+    h.skippedTimes !== undefined &&
+    (!Array.isArray(h.skippedTimes) ||
+      h.skippedTimes.length !== header.skipped ||
+      !h.skippedTimes.every((x) => x === null || isInt(x)))
+  )
+    fail("skippedTimes");
+  if (!Array.isArray(h.columns)) fail("columns");
+  const expected = [
+    ...COLUMNS,
+    ...(header.market
+      ? MARKET_COLUMNS.map(([k, t]) => [`market.${k}`, t] as const)
+      : []),
+    ...(header.order
+      ? ORDER_COLUMNS.map(([k, t]) => [`order.${k}`, t] as const)
+      : []),
+  ];
+  const at = new Map<string, readonly [string, ColumnType, number]>();
+  for (const c of header.columns) {
+    if (
+      !Array.isArray(c) ||
+      typeof c[0] !== "string" ||
+      !(c[1] in SIZE) ||
+      !isInt(c[2])
+    )
+      fail("column entry");
+    at.set(c[0], c);
+  }
+  for (const [name, type] of expected) {
+    const c = at.get(name);
+    if (!c || c[1] !== type) fail(`column ${name}`);
+    const [, , offset] = c!;
+    if (
+      offset % 8 !== 0 ||
+      offset < 8 + n ||
+      offset + header.length * SIZE[type] > bytes.length
+    )
       throw new HourFileError(`Column ${name} out of the file`);
   }
-  return { header, bytes };
+  const raw = { header, bytes };
+  checkIndexes(raw);
+  return raw;
+}
+
+/** Every address column indexes `addresses` (`-1` allowed where the SDK says absent). */
+function checkIndexes(raw: RawHour) {
+  const { header, bytes } = raw;
+  const n = header.addresses.length;
+  const at = new Map(header.columns.map((c) => [c[0], c] as const));
+  const check = (name: string, signed: boolean) => {
+    const c = at.get(name);
+    if (!c) return;
+    const view = new DataView(
+      bytes.buffer,
+      bytes.byteOffset + c[2],
+      header.length * 4,
+    );
+    for (let i = 0; i < header.length; i++) {
+      const v = signed
+        ? view.getInt32(i * 4, true)
+        : view.getUint32(i * 4, true);
+      if (v >= n || v < (signed ? -1 : 0))
+        throw new HourFileError(
+          `${name}[${i}] = ${v}: not an index of addresses (${n})`,
+        );
+    }
+  };
+  check("mint", false);
+  check("quoteMint", false);
+  check("pool", true);
+  check("trader", true);
+  check("market.creatorFeeRecipient", true);
+  check("market.signer", true);
 }
 
 /**
@@ -247,6 +361,9 @@ export function encodeHour(batch: HourBatch): Uint8Array {
       order: !!batch.order,
       columns,
       ...(batch.signatures ? { signatures: batch.signatures } : {}),
+      ...((batch as { skippedTimes?: unknown }).skippedTimes
+        ? { skippedTimes: (batch as { skippedTimes?: unknown }).skippedTimes }
+        : {}),
     });
   };
   let base = 0;
@@ -273,6 +390,18 @@ export function encodeHour(batch: HourBatch): Uint8Array {
   return out;
 }
 
+/** zstd with the frame checksum, as the server writes exported hours. */
+export function compress(raw: Uint8Array): Uint8Array {
+  return new Uint8Array(
+    zstdCompressSync(raw, {
+      params: {
+        [constants.ZSTD_c_compressionLevel]: 3,
+        [constants.ZSTD_c_checksumFlag]: 1,
+      },
+    }),
+  );
+}
+
 export function compressHour(batch: HourBatch): Uint8Array {
-  return new Uint8Array(zstdCompressSync(encodeHour(batch)));
+  return compress(encodeHour(batch));
 }

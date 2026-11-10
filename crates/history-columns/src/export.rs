@@ -17,22 +17,32 @@
 //! array of that type without parsing anything: the arrays are the bytes the
 //! sandbox would hand to V8 (`NaN` payloads included).
 //!
-//! [`hour_response`] is the body of `GET /v1/history/{token|wallet}/{key}` on
-//! funrun (`/v1/functions/history/...` through the gateway): one hour per
-//! request, read by the same [`ColumnsReader`] as the sandbox.
-use crate::ColumnsReader;
-use base64::Engine as _;
+//! With an export, the header also holds `skippedTimes`: the timestamp of
+//! each operation counted in `skipped` (`null`: unknown), so that a local
+//! reader recounts `skipped` for a narrower window as the server would.
+//!
+//! [`hour_response`] answers `GET /v1/history/{token|wallet}/{key}` on funrun
+//! (`/v1/functions/history/...` through the gateway): at most one hour per
+//! request, read by the same [`ColumnsReader`] as the sandbox, as a binary
+//! frame ([`FRAME_MAGIC`]): `"ZXH1" | u32 LE meta length | meta JSON | the
+//! exported hour (zstd, with its checksum)`. Content type [`CONTENT_TYPE`]:
+//! the gateway passes it through without decoding it.
+use crate::{ColumnsReader, ExportRead};
 use funrun_proto::columns::{
-    BatchSource, HistoryReader, HourBatch, MarketColumns, OrderColumns, ReadError, ReadRequest,
-    Scope, SideFilter,
+    BatchSource, HourBatch, MarketColumns, OrderColumns, ReadError, ReadRequest, Scope, SideFilter,
 };
 use serde_json::{Value, json};
 
 pub const MAGIC: &[u8; 4] = b"ZHB1";
-/// `format` of [`hour_response`].
-pub const RESPONSE_FORMAT: &str = "zyrk-hour/1";
-/// zstd level of an exported hour: close to the best ratio, still fast to write.
-pub const ZSTD_LEVEL: i32 = 9;
+/// First bytes of an export answer.
+pub const FRAME_MAGIC: &[u8; 4] = b"ZXH1";
+/// Content type of an export answer.
+pub const CONTENT_TYPE: &str = "application/vnd.zyrk.hour";
+/// `format` of the meta of [`hour_response`].
+pub const RESPONSE_FORMAT: &str = "zyrk-hour/2";
+/// zstd level of an exported hour: cheap for the server (the file is written
+/// once per request, not stored), within ~15 % of level 9 on real hours.
+pub const ZSTD_LEVEL: i32 = 3;
 
 /// Little-endian bytes of a column.
 trait Le: Copy {
@@ -70,6 +80,11 @@ impl Writer {
 
 /// The `ZHB1` buffer of a batch (not compressed).
 pub fn encode_hour(b: &HourBatch) -> Vec<u8> {
+    encode_hour_with(b, None)
+}
+
+/// [`encode_hour`] with the timestamps of the rejected operations (exports).
+pub fn encode_hour_with(b: &HourBatch, skipped_times: Option<&[Option<i64>]>) -> Vec<u8> {
     let mut w = Writer {
         data: Vec::new(),
         columns: Vec::new(),
@@ -115,6 +130,9 @@ pub fn encode_hour(b: &HourBatch) -> Vec<u8> {
     });
     if let Some(s) = &b.signatures {
         header["signatures"] = json!(s);
+    }
+    if let Some(t) = skipped_times {
+        header["skippedTimes"] = json!(t);
     }
     // Offsets are absolute: the header length must be known first. The
     // padding absorbs any length, so two passes are enough.
@@ -165,7 +183,15 @@ fn order(w: &mut Writer, o: &OrderColumns) {
 
 /// The file content of an exported hour: zstd of [`encode_hour`].
 pub fn compress_hour(b: &HourBatch) -> Vec<u8> {
-    zstd::bulk::compress(&encode_hour(b), ZSTD_LEVEL).expect("zstd in memory")
+    compress(&encode_hour(b))
+}
+
+/// zstd at [`ZSTD_LEVEL`] with the frame checksum: a truncated or altered
+/// file fails to decompress instead of giving other columns.
+pub fn compress(raw: &[u8]) -> Vec<u8> {
+    let mut c = zstd::bulk::Compressor::new(ZSTD_LEVEL).expect("zstd level");
+    c.include_checksum(true).expect("zstd checksum");
+    c.compress(raw).expect("zstd in memory")
 }
 
 /// A read request from the query of the export route. `allow_partial`
@@ -242,53 +268,106 @@ pub fn request_from_query(
 pub fn status_of(e: &ReadError) -> u16 {
     match e.code.as_str() {
         "storage_busy" | "history_preparing" | "history_unavailable" => 503,
+        "export_too_large" => 413,
         _ => 400,
     }
 }
 
-/// `(status, body)` of the export route: the next hour of the read after
-/// `after_hour`, with the coverage of the whole window (the local runner
-/// derives `partial_coverage` and `complete` of narrower windows from it).
-pub fn hour_response(reader: &ColumnsReader, r: &ReadRequest) -> (u16, Value) {
-    let failure = |e: ReadError| {
-        let kind = if status_of(&e) == 503 {
-            "infrastructure"
-        } else {
-            "program"
-        };
-        (
-            status_of(&e),
-            json!({"error": {"kind": kind, "code": e.code, "message": e.message},
-                   "retryAfterMs": e.retry_after_ms}),
-        )
+/// Bounds of one export request.
+#[derive(Clone, Copy, Debug)]
+pub struct ExportBounds {
+    /// Hours scanned at most (empty ones included) before answering a cursor.
+    pub max_hours: u32,
+    /// Raw size of one exported hour at most (`export_too_large` beyond).
+    pub max_bytes: u64,
+    /// The scan stops between hours once this is past.
+    pub deadline: std::time::Instant,
+}
+
+/// One answer of the export route.
+pub struct ExportAnswer {
+    pub status: u16,
+    /// JSON error body, or the meta of the frame.
+    pub meta: Value,
+    /// The frame (`None`: answer `meta` as JSON).
+    pub body: Option<Vec<u8>>,
+    /// Raw bytes of the hour sent (what the daily budget counts).
+    pub raw_bytes: u64,
+}
+
+fn failure(e: ReadError) -> ExportAnswer {
+    let kind = match status_of(&e) {
+        503 => "infrastructure",
+        413 => "limit",
+        _ => "program",
     };
-    let coverage = match reader.coverage(r.since_ms, r.until_ms) {
-        Ok(c) => c,
+    ExportAnswer {
+        status: status_of(&e),
+        meta: json!({"error": {"kind": kind, "code": e.code, "message": e.message},
+                     "retryAfterMs": e.retry_after_ms}),
+        body: None,
+        raw_bytes: 0,
+    }
+}
+
+/// `"ZXH1" | u32 LE meta length | meta JSON | file`.
+pub fn frame(meta: &Value, file: &[u8]) -> Vec<u8> {
+    let text = serde_json::to_vec(meta).expect("meta is JSON");
+    let mut out = Vec::with_capacity(8 + text.len() + file.len());
+    out.extend_from_slice(FRAME_MAGIC);
+    out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    out.extend_from_slice(&text);
+    out.extend_from_slice(file);
+    out
+}
+
+/// The next hour of a read after `after_hour`, or a cursor when the scan
+/// stopped early, with the coverage of the whole window (the local runner
+/// derives `partial_coverage` and `complete` of narrower windows from it).
+///
+/// Meta: `{ format, coverage, batch: null | { hour, length, bytes, zstdBytes },
+/// resumeAfterHour: null | h, done }`. `done` with no batch: nothing left.
+pub fn hour_response(
+    reader: &ColumnsReader,
+    r: &ReadRequest,
+    bounds: ExportBounds,
+) -> ExportAnswer {
+    let read: ExportRead = match reader.read_export(r, bounds.max_hours, bounds.deadline) {
+        Ok(read) => read,
         Err(e) => return failure(e),
     };
-    match reader.read_hour(r) {
-        Err(e) => failure(e),
-        Ok(None) => (
-            200,
-            json!({"format": RESPONSE_FORMAT, "coverage": coverage, "batch": null}),
-        ),
-        Ok(Some(b)) => {
-            let raw = encode_hour(&b);
-            let packed = zstd::bulk::compress(&raw, ZSTD_LEVEL).expect("zstd in memory");
-            (
-                200,
-                json!({
-                    "format": RESPONSE_FORMAT,
-                    "coverage": coverage,
-                    "batch": {
-                        "hour": b.hour,
-                        "length": b.len,
-                        "bytes": raw.len(),
-                        "zstd": base64::engine::general_purpose::STANDARD.encode(packed),
-                    },
-                }),
-            )
-        }
+    let Some(b) = read.batch else {
+        let meta = json!({"format": RESPONSE_FORMAT, "coverage": read.coverage, "batch": null,
+            "resumeAfterHour": read.resume_after, "done": read.resume_after.is_none()});
+        return ExportAnswer {
+            status: 200,
+            body: Some(frame(&meta, &[])),
+            meta,
+            raw_bytes: 0,
+        };
+    };
+    let raw = encode_hour_with(&b, Some(&read.skipped_times));
+    if raw.len() as u64 > bounds.max_bytes {
+        return failure(ReadError {
+            code: "export_too_large".into(),
+            message: format!(
+                "hour {} of this read is {} bytes, over the {} bytes an export answer holds: export without --with-signatures, or ask the operator to raise FUNRUN_EXPORT_MAX_MB",
+                b.hour,
+                raw.len(),
+                bounds.max_bytes
+            ),
+            retry_after_ms: None,
+        });
+    }
+    let packed = compress(&raw);
+    let meta = json!({"format": RESPONSE_FORMAT, "coverage": read.coverage,
+        "batch": {"hour": b.hour, "length": b.len, "bytes": raw.len(), "zstdBytes": packed.len()},
+        "resumeAfterHour": null, "done": false});
+    ExportAnswer {
+        status: 200,
+        body: Some(frame(&meta, &packed)),
+        meta,
+        raw_bytes: raw.len() as u64,
     }
 }
 
@@ -350,5 +429,55 @@ mod tests {
         let last = columns.last().unwrap();
         assert_eq!(last[0], "order.flags");
         assert_eq!(raw.len(), last[2].as_u64().unwrap() as usize + 2);
+    }
+
+    #[test]
+    fn a_corrupt_file_fails_to_decompress() {
+        let mut packed = compress(&encode_hour(&HourBatch::empty(
+            1,
+            BatchSource::Sealed,
+            false,
+        )));
+        assert!(zstd::stream::decode_all(&packed[..]).is_ok());
+        let n = packed.len();
+        packed[n - 6] ^= 0x40;
+        assert!(zstd::stream::decode_all(&packed[..]).is_err());
+    }
+
+    #[test]
+    fn export_queries_are_checked() {
+        let q = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            request_from_query(
+                "token",
+                "3pc8Smp5Cg6xbAPe4NfBhQgE6dJe77DTFBJEJPiRpump",
+                &pairs,
+            )
+        };
+        let ok = q(&[
+            ("since_ms", "0"),
+            ("until_ms", "3600000"),
+            ("with_events", "true"),
+        ])
+        .unwrap();
+        assert!(ok.with_market && ok.allow_partial);
+        assert_eq!(q(&[("since_ms", "0")]).unwrap_err().code, "invalid_window");
+        assert_eq!(
+            q(&[("since_ms", "x"), ("until_ms", "1")]).unwrap_err().code,
+            "invalid_argument"
+        );
+        assert_eq!(
+            q(&[("since_ms", "0"), ("until_ms", "1"), ("side", "both")])
+                .unwrap_err()
+                .code,
+            "invalid_argument"
+        );
+        assert_eq!(
+            request_from_query("pool", "x", &[]).unwrap_err().code,
+            "invalid_argument"
+        );
     }
 }

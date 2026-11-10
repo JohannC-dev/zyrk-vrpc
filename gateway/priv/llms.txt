@@ -283,11 +283,17 @@ export default defineProgram({
   `ctx.invoke`, `ctx.emit`, `ctx.log`. Limits per execution: 10 s CPU, 60 s
   wall, 256 MiB heap, 64 KiB output, bundle ≤ 1 MiB.
 - **Run and test locally** (same `ctx`, on exported history): export once,
-  then iterate without the service. Export reads one hour per request from
-  `GET /v1/functions/history/{token|wallet}/{key}?since_ms&until_ms&side&with_signatures&with_market&with_events&with_order&after_hour`
-  (answer `{format:"zyrk-hour/1", coverage, batch: null | {hour, zstd}}`:
-  the batch exactly as a hosted program gets it, zstd + base64); key quotas
-  apply (429 + `Retry-After`), reruns resume.
+  then iterate without the service. Export reads at most one hour per request
+  from `GET /v1/functions/history/{token|wallet}/{key}?since_ms&until_ms&side&with_signatures&with_market&with_events&with_order&after_hour`
+  (binary `application/vnd.zyrk.hour`: `"ZXH1"`, u32 meta length, meta JSON
+  `{format:"zyrk-hour/2", coverage, batch: null|{hour, zstdBytes}, resumeAfterHour, done}`,
+  then the hour file, zstd with checksum). A request scans at most 48 hours
+  and answers a cursor (`resumeAfterHour`) when it stops early. Costs 1 + 1
+  per MiB in the key quota; per-account daily export budget (429
+  `export_budget_exhausted`), one read at a time per account (429
+  `export_busy`), 64 MiB per hour (413 `export_too_large`); usage in
+  `measurements` (`exportBytes`, `exportReadMs`, `exportRequests`). Reruns
+  resume, and re-download hours that were open or not sealed (`--refresh`: all).
   ```sh
   npx zyrk export --token <mint> --since 2026-11-01 --until 2026-11-08 --with-market --with-order -o data/
   npx zyrk dev prog.ts backtest '{"mint":"<mint>","sinceMs":1793491200000,"untilMs":1794096000000}' --data data/
@@ -296,13 +302,16 @@ export default defineProgram({
   In tests: `import { runLocal, LocalRunner } from "@johannc-dev/zyrk/local"`;
   `await runLocal("prog.ts", "fn", args, { data: "data/", state: {}, storage: "memory" })`
   → `{status, result, resultText, error, logs, emits, executions, warnings}`;
-  `runner.replay({ subscription, sinceMs, untilMs })` feeds trade/volume/poolEvent/interval
-  deliveries in chain order. Identical to the service: the sandbox bootstrap,
-  batches byte for byte when the read uses the exported window and options,
-  read errors, state/jobs/subscriptions/output/op limits, `ctx.storage`.
-  Different: CPU and memory only measured roughly (warnings, nothing
-  preempted), narrower windows re-cut edge hours (dictionary indexes may
-  differ), data frozen at export, no retries, no `priceVariation` replay.
+  `runner.replay({ subscription, sinceMs, untilMs })` → `{runs, state, emits, progress}`,
+  deliveries as the service's replays (32 events, `replay` field, gaps,
+  `orderFallback`, isolated state that starts empty). Identical to the
+  service: the sandbox bootstrap, batches byte for byte when the read uses
+  the exported window and options, read errors, state/jobs/subscriptions/output/op
+  limits, `ctx.storage`. Different: CPU and memory only measured roughly
+  (warnings, nothing preempted), narrower windows re-cut edge hours
+  (dictionary indexes may differ), data frozen at export, no retries, no
+  `priceVariation` replay; replayed operations lack `prices`, `usdValue`,
+  `finality`, `provenance`, `market`. Corrupt files: `local_data_corrupt`.
 - HTTP without SDK, under `/v1/functions/`: `PUT programs/{prog}` `{code, force}`,
   `POST programs/{prog}/invoke` `{function, args, requestId}` → `{id}`,
   `GET executions/{id}`, `POST executions/{id}/ack`, `POST executions/{id}/cancel`.

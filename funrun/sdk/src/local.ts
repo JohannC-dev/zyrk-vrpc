@@ -25,15 +25,16 @@ import { fileURLToPath } from "node:url";
 import { getHeapStatistics } from "node:v8";
 import vm from "node:vm";
 import { buildProgram } from "./build.js";
-import { batchOf, decompressHour, type Realm } from "./hourfile.js";
+import type { Realm } from "./hourfile.js";
 import {
-  HOUR_MS,
-  LocalData,
-  ReadFailed,
-  readId,
-  spec as readSpec,
-  type ReadMeta,
-} from "./local-data.js";
+  DELIVERY_BATCH,
+  MISSING_OPERATION_FIELDS,
+  intervalEvents,
+  replayEvents,
+  type PendingEvent,
+  type ReplayProgress,
+} from "./local-replay.js";
+import { LocalData, ReadFailed, spec as readSpec } from "./local-data.js";
 import {
   LocalStorage,
   StorageOpError,
@@ -41,16 +42,12 @@ import {
 } from "./local-storage.js";
 import { accountLimits, execLimits, subscriptionLimits } from "./limits.js";
 import {
-  MarketEvent,
-  compareChainOrder,
-  type HourBatch,
   type JobFailure,
   type JobResult,
   type JobStatus,
   type Json,
   type Program,
   type Subscription,
-  type SubscriptionEvent,
 } from "./sdk.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -260,6 +257,8 @@ interface Exec {
   state: Map<string, Json | undefined>;
   subs: Map<string, Subscription | null>;
   fatal?: HostError;
+  /** Its parent failed for good: nothing it does is committed. */
+  cancelled?: boolean;
   readOver: boolean;
   pending: number;
   io: { bytes: number };
@@ -315,6 +314,8 @@ export class LocalRunner {
   readonly #queue: Exec[] = [];
   readonly #workflows = new Map<string, Workflow>();
   readonly #errors = new WeakMap<object, HostError>();
+  /** A replay's copy: subscriptions cannot change (`replay_isolated`). */
+  #isolated = false;
   #running = 0;
   #waiting = 0;
   #runs = 0;
@@ -500,6 +501,27 @@ export class LocalRunner {
     }
   }
 
+  #cancelChildren(e: Exec) {
+    for (const id of e.children) {
+      const child = this.#jobs.get(id);
+      if (!child) continue;
+      for (let x: Exec | undefined = child; x; x = x.next) {
+        if (x.status === "queued") {
+          const at = this.#queue.indexOf(x);
+          if (at >= 0) this.#queue.splice(at, 1);
+          x.status = "cancelled";
+          x.error = {
+            kind: "permission",
+            code: "cancelled",
+            message: "Its parent failed: the job was cancelled",
+          };
+          x.finish();
+          this.#cancelChildren(x);
+        } else if (x.status === "running") x.cancelled = true;
+      }
+    }
+  }
+
   /** Resolves when no execution runs or waits any more (jobs, completions). */
   idle(): Promise<void> {
     if (this.#running === 0 && this.#queue.length === 0)
@@ -606,6 +628,19 @@ export class LocalRunner {
           `Result, logs and emits went over ${this.limits.exec.outputBytes} bytes`,
         );
       e.usage.outputBytes += size;
+      // Checked before anything is committed, as the service ends an
+      // execution at 60 s (here it is only measured: nothing is preempted).
+      if (performance.now() - e.startedAt > this.limits.exec.wallMs)
+        throw limit(
+          "wall_limit",
+          `The execution ran over ${this.limits.exec.wallMs} ms (measured locally, not preempted)`,
+        );
+      if (e.cancelled)
+        throw new HostError(
+          "permission",
+          "cancelled",
+          "Its parent failed: the job was cancelled",
+        );
       // Effects are committed with the result, as by the orchestrator.
       for (const [k, v] of e.state)
         if (v === undefined) this.state.delete(k);
@@ -648,14 +683,11 @@ export class LocalRunner {
         (cpu.user + cpu.system) / 1000 - e.usage.readMs,
       );
     }
-    if (e.status === "succeeded" && e.usage.wallMs > this.limits.exec.wallMs) {
-      e.status = "failed";
-      e.error = {
-        kind: "limit",
-        code: "wall_limit",
-        message: `The execution ran over ${this.limits.exec.wallMs} ms (measured locally, not preempted)`,
-      };
-    }
+    if (e.error?.code === "cancelled") e.status = "cancelled";
+    // As `policy::fail_job`: a parent that fails for good (there are no
+    // retries locally) cancels the jobs it started that are not over.
+    if (e.status === "failed" || e.status === "cancelled")
+      this.#cancelChildren(e);
     if (e.usage.cpuMs > this.limits.exec.cpuMs)
       this.#warn(
         `${e.function}: about ${Math.round(e.usage.cpuMs)} ms of CPU, over the service's ${this.limits.exec.cpuMs} ms (cpu_limit). Measured roughly here: check with zyrk run.`,
@@ -851,6 +883,10 @@ export class LocalRunner {
           sample();
         }
         if (hour === null) return null;
+        if (hour.stale)
+          this.#warn(
+            "Some hours were open or not sealed when they were exported: the service may now answer otherwise. Run zyrk export again to download them again.",
+          );
         if (hour.recut)
           this.#warn(
             "A read used a narrower window than its export: its edge hours were cut locally. Values are the service's; the address indexes and market.flags (chainBreak, chainUnchecked) of a cut hour may differ. Export the exact window for byte-identical batches.",
@@ -1127,7 +1163,7 @@ export class LocalRunner {
           );
         const args = (a.args ?? null) as Json;
         if (jsonBytes(args) > this.limits.exec.inputBytes)
-          throw limit("input_limit", "Job arguments over 32 KiB");
+          throw limit("input_too_large", "Job arguments over 32 KiB");
         const id = `${e.chain}.${e.children.length}`;
         e.children.push(id);
         this.#schedule(
@@ -1182,6 +1218,15 @@ export class LocalRunner {
           );
         return jobResult(j);
       }
+      case "Subscribe":
+      case "Unsubscribe":
+        if (this.#isolated)
+          throw program(
+            "replay_isolated",
+            "A replay cannot change subscriptions",
+          );
+    }
+    switch (name) {
       case "Subscribe": {
         const n = a.name;
         if (typeof n !== "string" || !NAME.test(n))
@@ -1234,54 +1279,126 @@ export class LocalRunner {
   // -------------------------------------------------------------- replay --
 
   /**
-   * Feeds a subscription the events it would have received over
-   * `[sinceMs, untilMs)`, built from exported history in chain order (export
-   * with `--with-order`) or provider order, and runs its function on each
-   * delivery, one at a time and in order, as the service does. Stops at the
-   * first failed delivery (the service pauses the subscription).
+   * Replays a subscription over `[sinceMs, untilMs)` from exported history,
+   * as the service's replays do (local-replay.ts): the same deliveries, at
+   * most 32 events each, one at a time (the next waits for the previous one
+   * and its jobs), with `replay: { id, delivery, clockMs, sinceMs, untilMs,
+   * simulated: true }`. The deliveries run in an isolated copy of the
+   * program: its state starts empty and is not this runner's, and
+   * `ctx.subscriptions` fails there (`replay_isolated`). Stops at the first
+   * delivery that fails (`delivery_failed`).
    */
-  async replay(options: ReplayOptions): Promise<LocalRun[]> {
+  async replay(options: ReplayOptions): Promise<LocalReplay> {
     const s = this.subscriptions.get(options.subscription);
     if (!s)
       throw new Error(
         `Unknown subscription ${options.subscription}: declare it in subscriptions or set it with ctx.subscriptions.set`,
       );
-    const events = this.replayEvents(s, options);
+    const progress: ReplayProgress = {
+      eventsRead: 0,
+      eventsDelivered: 0,
+      deliveries: 0,
+      gaps: 0,
+      orderFallbacks: 0,
+    };
+    const warnings: string[] = [];
+    const pending = this.#replayEvents(s, options, progress, warnings);
+    const isolated = new LocalRunner(
+      this.#code,
+      this.#object,
+      [...this.#functions],
+      {},
+      {
+        ...this.#options,
+        state: {},
+        storage: this.storage,
+        data: this.data ?? "",
+      },
+    );
+    isolated.#isolated = true;
     const per = Math.min(
-      Math.max(1, options.eventsPerDelivery ?? 1),
+      Math.max(1, options.eventsPerDelivery ?? DELIVERY_BATCH),
       subscriptionLimits.eventsPerDelivery,
     );
+    const id = `replay-${++this.#runs}`;
     const runs: LocalRun[] = [];
-    for (let i = 0; i < events.length; i += per) {
+    let error: JobFailure | undefined;
+    for (let i = 0; i < pending.length; i += per) {
       if (
         options.maxDeliveries !== undefined &&
         runs.length >= options.maxDeliveries
       )
         break;
-      const run = await this.run(s.function, {
+      const chunk = pending.slice(i, i + per);
+      const clock = chunk[chunk.length - 1]!.time;
+      progress.eventsDelivered += chunk.filter((p) => !p.gap).length;
+      progress.deliveries++;
+      const run = await isolated.run(s.function, {
         kind: "events",
         subscription: options.subscription,
-        events: events.slice(i, i + per) as unknown as Json[],
+        events: chunk.map((p) => p.event) as Json[],
+        replay: {
+          id,
+          delivery: progress.deliveries,
+          clockMs: clock,
+          sinceMs: options.sinceMs,
+          untilMs: options.untilMs,
+          simulated: true,
+        },
       });
-      await this.idle();
+      await isolated.idle();
       runs.push(run);
-      if (run.status !== "succeeded") break;
+      if (run.status !== "succeeded") {
+        error = {
+          kind: run.error?.kind ?? "program",
+          code: "delivery_failed",
+          message: `Delivery ${progress.deliveries} failed: ${run.error?.code ?? run.status}`,
+        };
+        break;
+      }
     }
-    return runs;
+    for (const w of isolated.warnings)
+      if (!warnings.includes(w)) warnings.push(w);
+    return {
+      id,
+      status: error ? "failed" : "succeeded",
+      ...(error ? { error } : {}),
+      runs,
+      state: new Map(isolated.state),
+      emits: runs.flatMap((r) => r.emits),
+      progress,
+      warnings,
+    };
   }
 
   /** The events {@link replay} delivers, without running anything. */
-  replayEvents(s: Subscription, o: ReplayOptions): SubscriptionEvent[] {
+  replayEvents(s: Subscription, o: ReplayOptions): PendingEvent[] {
+    return this.#replayEvents(
+      s,
+      o,
+      {
+        eventsRead: 0,
+        eventsDelivered: 0,
+        deliveries: 0,
+        gaps: 0,
+        orderFallbacks: 0,
+      },
+      [],
+    );
+  }
+
+  #replayEvents(
+    s: Subscription,
+    o: ReplayOptions,
+    progress: ReplayProgress,
+    warnings: string[],
+  ): PendingEvent[] {
     const t = s.trigger;
-    if (t.kind === "interval") {
-      const out: SubscriptionEvent[] = [];
-      for (let at = o.sinceMs; at < o.untilMs; at += t.everyMs)
-        out.push({ kind: "interval", scheduledAt: at });
-      return out;
-    }
+    if (t.kind === "interval")
+      return intervalEvents(t.everyMs, o.sinceMs, o.untilMs);
     if (t.kind === "priceVariation")
       throw new Error(
-        "priceVariation signals come from the live price service: they cannot be replayed from exported trades",
+        "priceVariation signals come from the service's price engine: replay them with client.replay (they cannot be rebuilt from exported trades)",
       );
     if (!this.data) throw new Error("replay needs exported history (data)");
     const wallet = t.kind === "trade" ? t.wallet : undefined;
@@ -1293,11 +1410,17 @@ export class LocalRunner {
     const key = t.mint ?? wallet;
     if (!scope || !key)
       throw new Error(
-        "Replay needs a trigger with a mint (or a wallet for trade): market-wide triggers cannot be exported",
+        "A local replay needs a trigger with a mint (or a wallet for trade): market-wide triggers cannot be exported",
       );
     const events = t.kind === "poolEvent";
-    const meta = this.data
-      .reads()
+    const sinceCreation = t.kind === "volume" && t.windowMs === undefined;
+    let reads;
+    try {
+      reads = this.data.reads();
+    } catch (e) {
+      throw new Error(e instanceof Error ? e.message : String(e));
+    }
+    const meta = reads
       .filter(
         (r) =>
           r.scope === scope &&
@@ -1308,86 +1431,25 @@ export class LocalRunner {
           r.done &&
           (!events || r.withEvents),
       )
-      .sort((a, b) => Number(b.withOrder) - Number(a.withOrder))[0];
-    if (!meta)
-      throw new Error(
-        `No export covers this replay: zyrk export --${scope} ${key} --since ${new Date(o.sinceMs).toISOString()} --until ${new Date(o.untilMs).toISOString()} --with-order${events ? " --with-events" : ""}`,
+      .sort(
+        (a, b) =>
+          Number(b.withOrder) - Number(a.withOrder) ||
+          Number(b.withMarket) - Number(a.withMarket),
+      )[0];
+    const command = `zyrk export --${scope} ${key} --since ${new Date(o.sinceMs).toISOString()} --until ${new Date(o.untilMs).toISOString()} --with-order${events ? " --with-events" : sinceCreation ? " --with-market" : ""}`;
+    if (!meta) throw new Error(`No export covers this replay: ${command}`);
+    if (!meta.withOrder)
+      warnings.push(
+        `The export has no on-chain order: events come in provider order, each with orderFallback: true. For the service's order: ${command}`,
       );
-    const rows = replayRows(this.data, meta, o.sinceMs, o.untilMs);
-    const out: SubscriptionEvent[] = [];
-    if (t.kind === "trade") {
-      for (const [b, i] of rows)
-        if (
-          b.side[i] !== 2 &&
-          (!t.mint || mintAt(b, i) === t.mint) &&
-          (!t.wallet || traderAt(b, i) === t.wallet)
-        )
-          out.push({ kind: "trade", operation: operation(b, i) as never });
-      return out;
-    }
-    if (t.kind === "poolEvent") {
-      const names = new Map<number, string>(
-        Object.entries(MarketEvent).map(([k, v]) => [v as number, k]),
+    if (sinceCreation && !meta.withMarket)
+      warnings.push(
+        `volume since creation needs the creations (market flags): without them no token has a complete total and nothing fires. Export with: ${command}`,
       );
-      for (const [b, i] of rows) {
-        if (b.side[i] !== 2) continue;
-        const code = b.market!.event[i]!;
-        const kind = names.get(code);
-        // Fee distributions are history only (never published live).
-        if (!kind || code < 1 || code > 5) continue;
-        if (t.events && !(t.events as readonly string[]).includes(kind))
-          continue;
-        out.push({
-          kind: "poolEvent",
-          event: poolEvent(b, i, kind) as never,
-        });
-      }
-      return out;
-    }
-    // volume (events.rs `matches` / `windowed_volume`)
-    const threshold = BigInt(t.thresholdRaw);
-    const cumulative = new Map<string, bigint>();
-    const windows = new Map<string, { t: number; raw: bigint }[]>();
-    const sums = new Map<string, bigint>();
-    const warm = o.warmup ? o.sinceMs + (t.windowMs ?? 0) + 30_000 : -Infinity;
-    for (const [b, i] of rows) {
-      if (b.side[i] === 2) continue;
-      const mint = mintAt(b, i);
-      const quote = b.addresses[b.quoteMint[i]!]!;
-      if (t.mint && mint !== t.mint) continue;
-      if (t.quote && quote !== t.quote) continue;
-      const raw = b.quoteRaw[i]!;
-      const op = operation(b, i);
-      if (t.windowMs === undefined) {
-        const before =
-          cumulative.get(mint) ?? BigInt(o.cumulativeQuoteRaw ?? 0);
-        const after = before + raw;
-        cumulative.set(mint, after);
-        op.cumulativeQuoteRawAfter = after.toString();
-        if (before < threshold && threshold <= after)
-          out.push({ kind: "volume", operation: op as never });
-      } else {
-        const k = `${mint}/${quote}`;
-        const now = b.timeMs[i]!;
-        const list = windows.get(k) ?? [];
-        let sum = sums.get(k) ?? 0n;
-        while (list.length && list[0]!.t <= now - t.windowMs)
-          sum -= list.shift()!.raw;
-        const before = sum;
-        sum += raw;
-        list.push({ t: now, raw });
-        windows.set(k, list);
-        sums.set(k, sum);
-        if (now >= warm && before < threshold && threshold <= sum)
-          out.push({
-            kind: "volume",
-            operation: op as never,
-            windowMs: t.windowMs,
-            windowQuoteRaw: sum.toString(),
-          });
-      }
-    }
-    return out;
+    warnings.push(
+      `Replayed operations lack fields of the live JSON: ${MISSING_OPERATION_FIELDS.join(", ")}.`,
+    );
+    return replayEvents(this.data, meta, s, o.sinceMs, o.untilMs, progress);
   }
 }
 
@@ -1396,14 +1458,25 @@ export interface ReplayOptions {
   readonly subscription: string;
   readonly sinceMs: number;
   readonly untilMs: number;
-  /** Events per delivery, 1 (default) to 32. */
+  /** Events per delivery, 1 to 32 (default 32, as the service). */
   readonly eventsPerDelivery?: number;
   /** Stop after this many deliveries. */
   readonly maxDeliveries?: number;
-  /** `volume` without `windowMs`: the token's volume since creation at `sinceMs` (default 0). */
-  readonly cumulativeQuoteRaw?: string | bigint;
-  /** `volume` with `windowMs`: fire only after a whole window plus 30 s was seen, as after a restart of the service. */
-  readonly warmup?: boolean;
+}
+
+/** What {@link LocalRunner.replay} answers (the service's replay record, locally). */
+export interface LocalReplay {
+  readonly id: string;
+  readonly status: "succeeded" | "failed";
+  /** `delivery_failed` when a delivery failed for good. */
+  readonly error?: JobFailure;
+  /** One run per delivery, in order. */
+  readonly runs: readonly LocalRun[];
+  /** The isolated state at the end (the runner's own state is untouched). */
+  readonly state: ReadonlyMap<string, Json>;
+  readonly emits: readonly Json[];
+  readonly progress: Readonly<ReplayProgress>;
+  readonly warnings: readonly string[];
 }
 
 const chainDone = async (e: Exec) => {
@@ -1498,123 +1571,6 @@ function fnv(text: string): string {
     h = (h * 0x100000001b3n) & 0xffffffffffffffffn;
   }
   return h.toString(16).padStart(16, "0");
-}
-
-// ----------------------------------------------------------- replay rows --
-
-const mintAt = (b: HourBatch, i: number) => b.addresses[b.mint[i]!] ?? "";
-const addressAt = (b: HourBatch, index: number | undefined) =>
-  index === undefined || index < 0 ? null : (b.addresses[index] ?? null);
-const traderAt = (b: HourBatch, i: number) => addressAt(b, b.trader[i]);
-
-/** Rows of an export in `[since, until)`, in chain order when it has the order. */
-function replayRows(
-  data: LocalData,
-  meta: ReadMeta,
-  since: number,
-  until: number,
-): [HourBatch, number][] {
-  const rows: [HourBatch, number][] = [];
-  const id = readId(meta, meta.sinceMs, meta.untilMs);
-  for (const hour of meta.hours) {
-    if (
-      hour < Math.floor(since / HOUR_MS) - 1 ||
-      hour > Math.floor((until - 1) / HOUR_MS) + 1
-    )
-      continue;
-    const b = batchOf(
-      decompressHour(readFileSync(join(data.dir, "reads", id, `${hour}.zhb`))),
-    );
-    for (let i = 0; i < b.length; i++) {
-      const t = b.timeMs[i]!;
-      if (t >= since && t < until) rows.push([b, i]);
-    }
-  }
-  if (meta.withOrder)
-    rows.sort(([a, i], [b, j]) => compareChainOrder(a, i, b, j));
-  return rows;
-}
-
-/** Decimal string of a raw amount. */
-export function formatRaw(raw: bigint, decimals: number): string {
-  if (decimals === 0) return raw.toString();
-  const s = raw.toString().padStart(decimals + 1, "0");
-  const whole = s.slice(0, -decimals);
-  const frac = s.slice(-decimals).replace(/0+$/, "");
-  return frac ? `${whole}.${frac}` : whole;
-}
-
-const orNull = (v: number | undefined) =>
-  v === undefined || Number.isNaN(v) ? null : v;
-
-/** A trade in the shape of the live feed (`MarketOperation`), from its row. */
-function operation(b: HourBatch, i: number): Record<string, unknown> {
-  const id = `${b.hour}:${b.line[i]}:${b.op[i]}`;
-  return {
-    id,
-    mint: mintAt(b, i),
-    trader: traderAt(b, i),
-    pool: addressAt(b, b.pool[i]),
-    side: b.side[i] === 1 ? "sell" : "buy",
-    protocol: b.protocol[i] === 1 ? "pumpswap" : "pumpfun",
-    token: {
-      raw: b.tokenRaw[i]!.toString(),
-      amount: formatRaw(b.tokenRaw[i]!, b.tokenDecimals[i]!),
-      decimals: b.tokenDecimals[i]!,
-    },
-    quote: {
-      mint: b.addresses[b.quoteMint[i]!]!,
-      raw: b.quoteRaw[i]!.toString(),
-      amount: formatRaw(b.quoteRaw[i]!, b.quoteDecimals[i]!),
-      decimals: b.quoteDecimals[i]!,
-    },
-    time: { ms: b.timeMs[i]!, receivedMs: orNull(b.receivedMs[i]) },
-    order: { ord: id, slot: b.slot[i]! },
-    signature: b.signatures?.[i] ?? null,
-    publishSeq: null,
-    cumulativeQuoteRawAfter: null,
-  };
-}
-
-function poolEvent(
-  b: HourBatch,
-  i: number,
-  kind: string,
-): Record<string, unknown> {
-  const m = b.market!;
-  const flags = m.flags[i]!;
-  const reserves = (flags & 1) !== 0;
-  const virtual = (flags & 2) !== 0;
-  const op = operation(b, i);
-  return {
-    type: "poolEvent",
-    kind,
-    code: m.event[i]!,
-    id: op.id,
-    mint: op.mint,
-    pool: op.pool,
-    protocol: op.protocol,
-    trader: kind === "add" || kind === "remove" ? op.trader : null,
-    signature: op.signature,
-    token: op.token,
-    quote: op.quote,
-    time: op.time,
-    order: op.order,
-    publishSeq: null,
-    market: {
-      tokenReserveRaw: reserves ? m.tokenReserve[i]!.toString() : null,
-      quoteReserveRaw: reserves ? m.quoteReserve[i]!.toString() : null,
-      virtualTokenReserveRaw: virtual
-        ? m.virtualTokenReserve[i]!.toString()
-        : null,
-      virtualQuoteReserveRaw: virtual
-        ? m.virtualQuoteReserve[i]!.toString()
-        : null,
-      signer: addressAt(b, m.signer[i]),
-      creatorFeeRecipient: addressAt(b, m.creatorFeeRecipient[i]),
-      poolFeeBps: orNull(m.poolFeeBps[i]),
-    },
-  };
 }
 
 /**

@@ -84,4 +84,59 @@ defmodule Gateway.FunctionsTest do
 
     assert denied.status == 403
   end
+
+  test "history exports pass through undecoded and cost one request per MiB" do
+    body = "ZXH1" <> <<0, 0, 0, 0>> <> :binary.copy(<<7>>, 3 * 1_048_576 + 10)
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn req ->
+        assert req.request_path ==
+                 "/v1/history/token/3pc8Smp5Cg6xbAPe4NfBhQgE6dJe77DTFBJEJPiRpump"
+
+        assert req.query_string =~ "since_ms=0"
+
+        req
+        |> put_resp_header("content-type", "application/vnd.zyrk.hour")
+        |> put_resp_header("x-zyrk-export-usage", "bytes=1")
+        |> resp(200, body)
+      end
+    )
+
+    before = Gateway.Usage.today(@id, :requests)
+
+    result =
+      conn(
+        :get,
+        "/v1/functions/history/token/3pc8Smp5Cg6xbAPe4NfBhQgE6dJe77DTFBJEJPiRpump?since_ms=0&until_ms=1"
+      )
+      |> put_req_header("authorization", "Bearer " <> @raw)
+      |> GatewayWeb.Router.call(GatewayWeb.Router.init([]))
+
+    assert result.status == 200
+    assert result.resp_body == body
+    assert get_resp_header(result, "content-type") == ["application/vnd.zyrk.hour"]
+    assert get_resp_header(result, "x-zyrk-export-usage") == ["bytes=1"]
+    # The request itself, plus 3 MiB.
+    assert Gateway.Usage.today(@id, :requests) == before + 4
+  end
+
+  test "JSON errors of the export route stay JSON" do
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn req ->
+        req
+        |> put_resp_content_type("application/json")
+        |> resp(429, ~s({"error":{"code":"export_busy"},"retryAfterMs":1000}))
+      end
+    )
+
+    result =
+      conn(:get, "/v1/functions/history/token/3pc8Smp5Cg6xbAPe4NfBhQgE6dJe77DTFBJEJPiRpump")
+      |> put_req_header("authorization", "Bearer " <> @raw)
+      |> GatewayWeb.Router.call(GatewayWeb.Router.init([]))
+
+    assert result.status == 429
+    assert Jason.decode!(result.resp_body)["error"]["code"] == "export_busy"
+    assert GatewayWeb.FunctionsController.export_cost(1_048_575) == 0
+    assert GatewayWeb.FunctionsController.export_cost(2 * 1_048_576) == 2
+  end
 end

@@ -6,7 +6,6 @@ description = "funrun v2: THP2 history read hour by hour, straight into columns.
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
 bs58 = "0.5"
 funrun-proto = { path = "../funrun-proto" }
 libc = "0.2"

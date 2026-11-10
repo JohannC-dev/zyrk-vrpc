@@ -178,6 +178,10 @@ const exportCommand = Command.make(
       "Export pool events too (implies --with-market)",
     ),
     "with-order": flag("with-order", "Export batch.order (on-chain order)"),
+    refresh: flag(
+      "refresh",
+      "Download every hour again (a finished export only re-downloads the hours that were open or not sealed)",
+    ),
     totals: optionalString(
       "totals",
       "Also save /v1/tokens/{mint}/totals of this mint",
@@ -206,6 +210,7 @@ const exportCommand = Command.make(
         url,
         apiKey,
         ...(Option.isSome(input.rpm) ? { rpm: input.rpm.value } : {}),
+        onWarning: (m) => process.stderr.write(`warning: ${m}\n`),
         onProgress: (p) =>
           process.stderr.write(
             p.done
@@ -235,6 +240,7 @@ const exportCommand = Command.make(
           withMarket: input["with-market"],
           withEvents: input["with-events"],
           withOrder: input["with-order"],
+          refresh: input.refresh,
         });
         process.stderr.write(
           `${summary.reads.length} part(s), ${summary.requests} requests, ${summary.bytes} bytes written to ${input.out}\n`,
@@ -321,7 +327,7 @@ const devCommand = Command.make(
         const until = value(input.until);
         if (!since || !until)
           throw new Error("--replay needs --since and --until");
-        const runs = await runner.replay({
+        const r = await runner.replay({
           subscription: replay,
           sinceMs: timeOf(since),
           untilMs: timeOf(until),
@@ -329,20 +335,27 @@ const devCommand = Command.make(
             ? { eventsPerDelivery: input["events-per-delivery"].value }
             : {}),
         });
-        for (const w of runner.warnings)
+        for (const w of [...r.warnings, ...runner.warnings])
           process.stderr.write(`warning: ${w}\n`);
         console.log(
           JSON.stringify(
-            runs.map((r) => ({
+            {
               id: r.id,
               status: r.status,
-              ...(r.error ? { error: r.error } : { result: r.result }),
-            })),
+              ...(r.error ? { error: r.error } : {}),
+              progress: r.progress,
+              deliveries: r.runs.map((x) => ({
+                id: x.id,
+                status: x.status,
+                ...(x.error ? { error: x.error } : { result: x.result }),
+              })),
+              state: Object.fromEntries(r.state),
+            },
             null,
             2,
           ),
         );
-        if (runs.some((r) => r.status !== "succeeded")) process.exitCode = 1;
+        if (r.status !== "succeeded") process.exitCode = 1;
         return;
       }
       const parsed = JSON.parse(

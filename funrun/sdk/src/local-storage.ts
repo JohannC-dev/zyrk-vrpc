@@ -9,6 +9,7 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -109,10 +110,24 @@ export class LocalStorage {
     for (const area of Object.keys(areas)) {
       const index = new Map<string, Stored>();
       this.#objects.set(area, index);
-      const file = dir && join(dir, area, "index.json");
-      if (file && existsSync(file))
-        for (const o of JSON.parse(readFileSync(file, "utf8")) as Stored[])
-          index.set(o.key, o);
+      if (!dir) continue;
+      const folder = join(dir, area);
+      // Writes interrupted by a crash leave `*.tmp`: never read, removed.
+      if (existsSync(folder))
+        for (const name of readdirSync(folder))
+          if (name.endsWith(".tmp"))
+            rmSync(join(folder, name), { force: true });
+      const file = join(folder, "index.json");
+      if (!existsSync(file)) continue;
+      let objects: Stored[];
+      try {
+        objects = JSON.parse(readFileSync(file, "utf8")) as Stored[];
+      } catch (e) {
+        throw new Error(
+          `${file} is corrupt (${(e as Error).message}): delete the storage folder to start empty`,
+        );
+      }
+      for (const o of objects) index.set(o.key, o);
     }
   }
 
@@ -135,7 +150,15 @@ export class LocalStorage {
     const k = this.#bodyKey(area, key);
     let body = this.#bodies.get(k);
     if (!body && this.dir) {
-      body = new Uint8Array(readFileSync(join(this.dir, k)));
+      try {
+        body = new Uint8Array(readFileSync(join(this.dir, k)));
+      } catch (e) {
+        throw err(
+          "unavailable",
+          `The body of ${key} is missing from the storage folder (${(e as NodeJS.ErrnoException).code ?? "unreadable"})`,
+          "infrastructure",
+        );
+      }
       this.#bodies.set(k, body);
     }
     if (!body) throw err("unavailable", "Object body lost", "infrastructure");

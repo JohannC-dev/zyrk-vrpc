@@ -71,6 +71,8 @@ export interface ReadMeta extends ReadSpec {
   readonly done: boolean;
   /** Hours with a file, in order. */
   readonly hours: readonly number[];
+  /** SHA-256 (hex) of each hour file, checked before it is read. */
+  readonly hashes?: Readonly<Record<string, string>>;
   readonly updatedAt: string;
 }
 
@@ -117,7 +119,12 @@ const sameSpec = (a: ReadSpec, b: ReadSpec) =>
   a.withOrder === b.withOrder;
 
 /** The `zyrk export` command that would produce a read. */
-export function exportCommand(s: ReadSpec, sinceMs: number, untilMs: number) {
+export function exportCommand(
+  s: ReadSpec,
+  sinceMs: number,
+  untilMs: number,
+  refresh = false,
+) {
   return [
     "zyrk export",
     `--${s.scope} ${s.key}`,
@@ -128,6 +135,7 @@ export function exportCommand(s: ReadSpec, sinceMs: number, untilMs: number) {
     s.withMarket && !s.withEvents ? "--with-market" : "",
     s.withEvents ? "--with-events" : "",
     s.withOrder ? "--with-order" : "",
+    refresh ? "--refresh" : "",
   ]
     .filter(Boolean)
     .join(" ");
@@ -150,6 +158,16 @@ const failed = (code: string, message: string, retryAfterMs?: number) =>
     message,
     ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
   });
+
+/** A file of the data directory is unreadable, truncated or altered. */
+const corrupt = (what: string, error: unknown, again: string) =>
+  failed(
+    "local_data_corrupt",
+    `${what} is corrupt (${error instanceof Error ? error.message : String(error)}). Export it again: ${again}`,
+  );
+
+export const sha256 = (bytes: Uint8Array) =>
+  createHash("sha256").update(bytes).digest("hex");
 
 // ---------------------------------------------------------------- coverage --
 // `history_columns::{require, hour_complete}` and `query::coverage_live`'s
@@ -297,6 +315,11 @@ export interface HourRead {
   readonly bytes: number;
   /** The hour was re-cut to a narrower window than the export's. */
   readonly recut: boolean;
+  /**
+   * The hour may have changed since the export: it was open (`live`) or not
+   * sealed yet. `zyrk export` run again downloads such hours again.
+   */
+  readonly stale: boolean;
 }
 
 export class LocalData {
@@ -313,7 +336,16 @@ export class LocalData {
       for (const id of readdirSync(root).sort()) {
         const file = join(root, id, "read.json");
         if (!existsSync(file)) continue;
-        const meta = JSON.parse(readFileSync(file, "utf8")) as ReadMeta;
+        let meta: ReadMeta;
+        try {
+          meta = JSON.parse(readFileSync(file, "utf8")) as ReadMeta;
+        } catch (e) {
+          throw corrupt(
+            file,
+            e,
+            `zyrk export ... --refresh (or delete ${join(root, id)})`,
+          );
+        }
         if (meta.format === READ_FORMAT) out.push(meta);
       }
     return (this.#reads = out);
@@ -335,9 +367,22 @@ export class LocalData {
     const key = `${id}/${hour}`;
     let raw = this.#hours.get(key);
     if (!raw) {
-      raw = decompressHour(
-        readFileSync(join(this.dir, "reads", id, `${hour}.zhb`)),
-      );
+      const file = join(this.dir, "reads", id, `${hour}.zhb`);
+      try {
+        const bytes = new Uint8Array(readFileSync(file));
+        const want = meta.hashes?.[String(hour)];
+        if (want !== undefined && sha256(bytes) !== want)
+          throw new Error("its SHA-256 is not the one recorded by the export");
+        raw = decompressHour(bytes);
+        if (raw.header.hour !== hour)
+          throw new Error(`it holds hour ${raw.header.hour}`);
+      } catch (e) {
+        throw corrupt(
+          file,
+          e,
+          exportCommand(meta, meta.sinceMs, meta.untilMs, true),
+        );
+      }
       this.#hours.set(key, raw);
     }
     return raw;
@@ -385,6 +430,9 @@ export class LocalData {
       );
     }
     const exact = since === meta.sinceMs && until === meta.untilMs;
+    const sealedUntil = cov.sealedUntilMs ?? 0;
+    const stale = (source: string, h: number) =>
+      source === "live" || (h + 1) * HOUR_MS > sealedUntil;
     const files = new Set(meta.hours);
     const first = Math.max(
       Math.floor(since / HOUR_MS) - 1,
@@ -398,6 +446,7 @@ export class LocalData {
       let raw = files.has(hour) ? this.#raw(meta, hour) : undefined;
       let recuts = false;
       if (raw && !exact) {
+        const times = raw.header.skippedTimes;
         const b = batchOf(raw);
         const keep: number[] = [];
         for (let i = 0; i < b.length; i++) {
@@ -407,6 +456,22 @@ export class LocalData {
         if (keep.length !== b.length) {
           raw = recut(raw, keep);
           recuts = true;
+        }
+        // `skipped` of this window: the server counts a rejected operation
+        // whose time is unknown or in the window.
+        if (times) {
+          const kept = times.filter(
+            (t) => t === null || (t >= since && t < until),
+          );
+          if (kept.length !== raw.header.skipped)
+            raw = {
+              header: {
+                ...raw.header,
+                skipped: kept.length,
+                skippedTimes: kept,
+              },
+              bytes: raw.bytes,
+            };
         }
         raw = withComplete(
           raw,
@@ -429,7 +494,12 @@ export class LocalData {
           };
           for (const [name] of COLUMNS) empty[name] = new Uint8Array(0);
           const parsed = parseHour(encodeHour(empty as unknown as HourBatch));
-          return { batch: batchOf(parsed, realm), bytes: 0, recut: false };
+          return {
+            batch: batchOf(parsed, realm),
+            bytes: 0,
+            recut: false,
+            stale: stale(source, hour),
+          };
         }
         continue;
       }
@@ -442,25 +512,36 @@ export class LocalData {
         batch: batchOf(raw, realm),
         bytes: batchBytes(raw.header),
         recut: recuts,
+        stale: stale(raw.header.source, hour),
       };
     }
     return null;
   }
 
+  #json(file: string, again: string): unknown {
+    if (!existsSync(file)) return undefined;
+    try {
+      return JSON.parse(readFileSync(file, "utf8")) as unknown;
+    } catch (e) {
+      throw corrupt(file, e, again);
+    }
+  }
+
   /** `/v1/tokens/{mint}/totals` saved by the export, or `undefined`. */
   totals(mint: string, quote: string | null): Json | undefined {
-    const file = join(this.dir, "totals", totalsName(mint, quote));
-    return existsSync(file)
-      ? (JSON.parse(readFileSync(file, "utf8")) as Json)
-      : undefined;
+    return this.#json(
+      join(this.dir, "totals", totalsName(mint, quote)),
+      `zyrk export --totals ${mint}${quote ? ` --quote ${quote}` : ""}`,
+    ) as Json | undefined;
   }
 
   /** A `/v1/volume/search` page saved by the export for exactly these parameters. */
   volumePage(params: readonly (readonly [string, string])[]): Json | undefined {
-    const file = join(this.dir, "volume", `${volumeName(params)}.json`);
-    return existsSync(file)
-      ? (JSON.parse(readFileSync(file, "utf8")) as { page: Json }).page
-      : undefined;
+    const saved = this.#json(
+      join(this.dir, "volume", `${volumeName(params)}.json`),
+      "zyrk export --volume-search '<params>'",
+    ) as { page: Json } | undefined;
+    return saved?.page;
   }
 }
 

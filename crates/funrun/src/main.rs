@@ -344,7 +344,10 @@ async fn main() {
             None => history_columns::Live::Off,
         };
         match history_columns::ColumnsReader::open(&thp2_dir, live) {
-            Ok(reader) => Some(std::sync::Arc::new(reader)),
+            Ok(reader) => Some(funrun::export::HistoryExport::new(
+                std::sync::Arc::new(reader),
+                funrun::export::ExportLimits::from_env(),
+            )),
             Err(error) => {
                 log_event(
                     "warning",

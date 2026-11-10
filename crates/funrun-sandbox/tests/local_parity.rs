@@ -44,7 +44,8 @@ const MINTS: [&str; 4] = [
     "41WpXn15fxQXEGhiKnkqHcoJn14tNXXgmymLKE57pump",
 ];
 
-const BUNDLE: &str = r#"var __app = (() => {
+const BUNDLE_TEMPLATE: &str = r#"var __app = (() => {
+  const MINT = "%MINT%";
   const SOL = "So11111111111111111111111111111111111111112";
   const fnv = (h, bytes) => {
     for (let i = 0; i < bytes.length; i++) h = Math.imul(h ^ bytes[i], 16777619) >>> 0;
@@ -99,7 +100,29 @@ const BUNDLE: &str = r#"var __app = (() => {
       return { n, buys, sells, events, vol: vol.toString(), pnl, pos, vwap, traders: traders.size, first, last };
     },
   };
-  return { default: { __zyrkSdk: "0.2", functions } };
+  // Replay parity: what a handler sees of each delivery.
+  functions.onEvents = async (ctx, d) => {
+    const kinds = {};
+    let first = null, last = null;
+    for (const e of d.events) {
+      kinds[e.kind] = (kinds[e.kind] ?? 0) + 1;
+      const seq = (e.operation ?? e.event)?.publishSeq;
+      if (seq != null) { first ??= seq; last = seq; }
+    }
+    return { delivery: d.replay.delivery, clock: d.replay.clockMs, n: d.events.length, kinds, first, last,
+      // Keys sorted: the sandbox receives args through serde_json, which
+      // orders object keys; the content is what is compared.
+      events: text(JSON.stringify(d.events, (k, v) =>
+        v && typeof v === "object" && !Array.isArray(v)
+          ? Object.fromEntries(Object.keys(v).sort().map((x) => [x, v[x]]))
+          : v)) };
+  };
+  const subscriptions = {
+    trades: { function: "onEvents", recovery: "replay", trigger: { kind: "trade", mint: MINT } },
+    window: { function: "onEvents", recovery: "replay", trigger: { kind: "volume", mint: MINT, thresholdRaw: "20000000000", windowMs: 60000 } },
+    pools: { function: "onEvents", recovery: "replay", trigger: { kind: "poolEvent", mint: MINT } },
+  };
+  return { default: { __zyrkSdk: "0.2", functions, subscriptions } };
 })();"#;
 
 fn source() -> Option<PathBuf> {
@@ -155,21 +178,37 @@ fn query(read: &Value, after: Option<i64>) -> Vec<(String, String)> {
 }
 
 /// Every answer of the export route for one read, in the order the CLI asks.
-fn answers(reader: &ColumnsReader, read: &Value) -> Vec<String> {
+fn answers(reader: &ColumnsReader, read: &Value) -> Vec<Vec<u8>> {
     let scope = read["scope"].as_str().unwrap();
     let key = read["key"].as_str().unwrap();
     let mut out = Vec::new();
     let mut after = None;
     loop {
         let request = export::request_from_query(scope, key, &query(read, after)).unwrap();
-        let (status, body) = export::hour_response(reader, &request);
-        assert_eq!(status, 200, "{body}");
-        out.push(body.to_string());
-        match body["batch"]["hour"].as_i64() {
-            Some(h) => after = Some(h),
-            None => return out,
+        let bounds = export::ExportBounds {
+            max_hours: 48,
+            max_bytes: 1 << 30,
+            deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
+        };
+        let answer = export::hour_response(reader, &request, bounds);
+        assert_eq!(answer.status, 200, "{}", answer.meta);
+        out.push(answer.body.unwrap());
+        let m = &answer.meta;
+        match (m["batch"]["hour"].as_i64(), m["resumeAfterHour"].as_i64()) {
+            (Some(h), _) | (None, Some(h)) => after = Some(h),
+            (None, None) => return out,
         }
     }
+}
+
+/// Answers one after the other, each prefixed by its u32 LE length.
+fn frames(answers: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for a in answers {
+        out.extend_from_slice(&(a.len() as u32).to_le_bytes());
+        out.extend_from_slice(a);
+    }
+    out
 }
 
 fn rows(
@@ -296,11 +335,12 @@ fn local_runs_match_the_sandbox_on_real_hours() {
     ];
     let mut spec = Vec::new();
     let mut expected = Vec::new();
+    let bundle = BUNDLE_TEMPLATE.replace("%MINT%", mint);
     let mut fake = Fake::with_reader(reader.clone(), 2);
-    fake.load("p", BUNDLE).unwrap();
+    fake.load("p", &bundle).unwrap();
     for (name, r) in &cases {
-        let file = format!("{name}.jsonl");
-        std::fs::write(work.path().join(&file), answers(&reader, r).join("\n")).unwrap();
+        let file = format!("{name}.bin");
+        std::fs::write(work.path().join(&file), frames(&answers(&reader, r))).unwrap();
         let key = r["key"].clone();
         let scope = r["scope"].clone();
         let mut runs = Vec::new();
@@ -325,11 +365,16 @@ fn local_runs_match_the_sandbox_on_real_hours() {
         }
         spec.push(json!({"name": name, "read": r, "responses": file, "runs": runs}));
     }
-    fake.shutdown();
-    std::fs::write(work.path().join("program.js"), BUNDLE).unwrap();
+    // Replays over 20 minutes of the full export (chain order, events).
+    let (replay_since, replay_until) = (since + 30 * 60_000, since + 50 * 60_000);
+    let replays: Vec<Value> = ["trades", "window", "pools"]
+        .iter()
+        .map(|s| json!({"subscription": s, "sinceMs": replay_since, "untilMs": replay_until}))
+        .collect();
+    std::fs::write(work.path().join("program.js"), &bundle).unwrap();
     std::fs::write(
         work.path().join("cases.json"),
-        json!({"bundle": "program.js", "cases": spec}).to_string(),
+        json!({"bundle": "program.js", "cases": spec, "replays": replays}).to_string(),
     )
     .unwrap();
 
@@ -343,12 +388,47 @@ fn local_runs_match_the_sandbox_on_real_hours() {
         "parity driver failed:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let local: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    let printed: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let local = printed["runs"].as_array().unwrap();
     assert_eq!(local.len(), expected.len());
+    // Each delivery of a local replay, run by the real sandbox: the handler
+    // sees the same events (hashed over their JSON) and replay fields.
+    let mut replay_report = Vec::new();
+    for r in printed["replays"].as_array().unwrap() {
+        let deliveries = r["deliveries"].as_array().unwrap();
+        let mut events = 0;
+        for d in deliveries {
+            let ran = fake.run("p", "onEvents", d["args"].clone());
+            let local: Value = serde_json::from_str(d["resultText"].as_str().unwrap()).unwrap();
+            assert_eq!(
+                *ran.ok(),
+                local,
+                "replay {} delivery {}",
+                r["subscription"],
+                d["args"]["replay"]
+            );
+            events += local["n"].as_u64().unwrap();
+        }
+        replay_report.push(format!(
+            "same  replay {}: {} deliveries, {events} events, {} order fallbacks",
+            r["subscription"],
+            deliveries.len(),
+            r["progress"]["orderFallbacks"]
+        ));
+    }
+    fake.shutdown();
+    assert!(
+        printed["replays"][0]["deliveries"]
+            .as_array()
+            .unwrap()
+            .len()
+            > 1,
+        "the trade replay spans several deliveries"
+    );
 
     let mut report = Vec::new();
     let mut same = 0;
-    for ((name, f, args, sandbox), local) in expected.iter().zip(&local) {
+    for ((name, f, args, sandbox), local) in expected.iter().zip(local) {
         assert_eq!(local["case"], json!(name));
         let local_outcome = match local["resultText"].as_str() {
             Some(text) => json!({"ok": serde_json::from_str::<Value>(text).unwrap()}),
@@ -395,6 +475,7 @@ fn local_runs_match_the_sandbox_on_real_hours() {
         );
     }
     eprintln!("{}", report.join("\n"));
+    eprintln!("{}", replay_report.join("\n"));
     eprintln!("{same}/{} results byte-identical", expected.len());
     // Every read of the exported window itself is identical.
     assert!(

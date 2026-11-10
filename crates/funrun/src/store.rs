@@ -160,7 +160,10 @@ impl Store {
             CREATE INDEX IF NOT EXISTS events_created ON events(created);
             CREATE TABLE IF NOT EXISTS event_heads(account TEXT PRIMARY KEY, head INTEGER NOT NULL,
               pruned INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);",
+            CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS export_usage(account TEXT NOT NULL, day TEXT NOT NULL,
+              requests INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
+              read_ms REAL NOT NULL DEFAULT 0, PRIMARY KEY(account,day));",
         )?;
         if version == 1 {
             // A workflow's order was MIN(rowid) of its jobs: keep it, stored.
@@ -967,22 +970,83 @@ impl Store {
         Ok(())
     }
 
+    /// One request of the history export (`crate::export`).
+    pub fn measure_export(&self, account: &str, now: i64, bytes: u64, read_ms: f64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO export_usage(account,day,requests,bytes,read_ms) VALUES(?,?,1,?,?)
+               ON CONFLICT(account,day) DO UPDATE SET requests=requests+1,
+               bytes=bytes+excluded.bytes, read_ms=read_ms+excluded.read_ms",
+            params![account, utc_day(now), bytes as i64, read_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Export usage of `account` on the UTC day of `now`.
+    pub fn export_today(&self, account: &str, now: i64) -> Result<crate::export::ExportUsage> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT requests,bytes,read_ms FROM export_usage WHERE account=? AND day=?",
+                params![account, utc_day(now)],
+                |r| {
+                    Ok(crate::export::ExportUsage {
+                        requests: r.get::<_, i64>(0)? as u64,
+                        bytes: r.get::<_, i64>(1)? as u64,
+                        read_ms: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Daily usage, executions and history exports (`exportRequests`,
+    /// `exportBytes`, `exportReadMs`), newest day first, 31 days.
     pub fn measurements(&self, account: &str) -> Result<Value> {
+        let mut days: BTreeMap<String, Value> = BTreeMap::new();
         let mut stmt = self.conn.prepare(
             "SELECT day,attempts,cpu,wall,reads,outputs,read_ms FROM measurements WHERE account=? ORDER BY day DESC LIMIT 31",
         )?;
         let rows = stmt.query_map(params![account], |r| {
-            Ok(json!({
-                "day": r.get::<_, String>(0)?,
-                "attempts": r.get::<_, i64>(1)?,
-                "cpuMs": r.get::<_, f64>(2)?,
-                "wallMs": r.get::<_, f64>(3)?,
-                "readBytes": r.get::<_, i64>(4)?,
-                "outputBytes": r.get::<_, i64>(5)?,
-                "readMs": r.get::<_, f64>(6)?,
-            }))
+            Ok((
+                r.get::<_, String>(0)?,
+                json!({
+                    "day": r.get::<_, String>(0)?,
+                    "attempts": r.get::<_, i64>(1)?,
+                    "cpuMs": r.get::<_, f64>(2)?,
+                    "wallMs": r.get::<_, f64>(3)?,
+                    "readBytes": r.get::<_, i64>(4)?,
+                    "outputBytes": r.get::<_, i64>(5)?,
+                    "readMs": r.get::<_, f64>(6)?,
+                }),
+            ))
         })?;
-        Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+        for row in rows {
+            let (day, v) = row?;
+            days.insert(day, v);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT day,requests,bytes,read_ms FROM export_usage WHERE account=? ORDER BY day DESC LIMIT 31",
+        )?;
+        let rows = stmt.query_map(params![account], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, f64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (day, requests, bytes, ms) = row?;
+            let v = days.entry(day.clone()).or_insert_with(|| {
+                json!({"day": day, "attempts": 0, "cpuMs": 0.0, "wallMs": 0.0,
+                       "readBytes": 0, "outputBytes": 0, "readMs": 0.0})
+            });
+            v["exportRequests"] = requests.into();
+            v["exportBytes"] = bytes.into();
+            v["exportReadMs"] = ms.into();
+        }
+        Ok(Value::Array(days.into_values().rev().take(31).collect()))
     }
 
     // ---- price leases ---------------------------------------------------

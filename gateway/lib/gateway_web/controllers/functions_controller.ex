@@ -56,9 +56,71 @@ defmodule GatewayWeb.FunctionsController do
         case Req.request(
                Keyword.merge(request, Application.get_env(:gateway, :functions_req_options, []))
              ) do
-          {:ok, %{status: status, body: body}} -> conn |> put_status(status) |> json(body)
-          {:error, _} -> conn |> put_status(503) |> json(%{error: "functions_unavailable"})
+          {:ok, %{status: status, body: body} = response} when is_binary(body) ->
+            if binary_type?(response) do
+              # History exports (`/functions/history/...`): passed through
+              # undecoded, and charged by size on top of the request.
+              charge_export(key, segments, byte_size(body))
+
+              conn
+              |> put_resp_header("cache-control", "no-store")
+              |> pass_header(response, "x-zyrk-export-usage")
+              |> put_resp_content_type(content_type(response), nil)
+              |> send_resp(status, body)
+            else
+              conn |> put_status(status) |> json(decode(body))
+            end
+
+          {:ok, %{status: status, body: body}} ->
+            conn |> put_status(status) |> json(body)
+
+          {:error, _} ->
+            conn |> put_status(503) |> json(%{error: "functions_unavailable"})
         end
+    end
+  end
+
+  # One extra request per started MiB of an export answer: an hour of a busy
+  # token costs what it weighs, not a single request.
+  @export_unit 1_048_576
+
+  @doc false
+  def export_cost(bytes), do: div(bytes, @export_unit)
+
+  defp charge_export(key, ["history" | _], bytes) do
+    extra = export_cost(bytes)
+    id = key["keyId"]
+    if extra > 0 and is_binary(id), do: Gateway.Usage.incr(id, :requests, extra)
+    :ok
+  end
+
+  defp charge_export(_, _, _), do: :ok
+
+  defp content_type(response) do
+    case Req.Response.get_header(response, "content-type") do
+      [ct | _] -> ct
+      _ -> "application/octet-stream"
+    end
+  end
+
+  defp binary_type?(response) do
+    ct = content_type(response)
+
+    String.starts_with?(ct, "application/vnd.zyrk.") or
+      String.starts_with?(ct, "application/octet-stream")
+  end
+
+  defp pass_header(conn, response, name) do
+    case Req.Response.get_header(response, name) do
+      [v | _] -> put_resp_header(conn, name, v)
+      _ -> conn
+    end
+  end
+
+  defp decode(body) do
+    case Jason.decode(body) do
+      {:ok, v} -> v
+      _ -> %{error: "upstream_error"}
     end
   end
 end

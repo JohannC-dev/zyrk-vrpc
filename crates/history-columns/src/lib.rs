@@ -174,6 +174,29 @@ impl ColumnsReader {
     }
 
     fn read(&self, r: &ReadRequest) -> ReadResult {
+        self.read_bounded(r, None).map(|o| o.batch)
+    }
+
+    /// One request of an export (`export::hour_response`): the next hour
+    /// with data after `after_hour`, scanning at most `max_hours` hours and
+    /// stopping between hours once `deadline` is past. When it stops before
+    /// the end of the window, `resume_after` is the last hour scanned (the
+    /// next request's `after_hour`). Also gives the window's coverage, as
+    /// computed for the read, and the timestamps of the rejected operations.
+    pub fn read_export(
+        &self,
+        r: &ReadRequest,
+        max_hours: u32,
+        deadline: std::time::Instant,
+    ) -> Result<ExportRead, ReadError> {
+        self.read_bounded(r, Some((max_hours.max(1), deadline)))
+    }
+
+    fn read_bounded(
+        &self,
+        r: &ReadRequest,
+        stop: Option<(u32, std::time::Instant)>,
+    ) -> Result<ExportRead, ReadError> {
         let (key, wallet) = match &r.scope {
             Scope::Wallet(w) => (w.as_str(), true),
             Scope::Token(m) => (m.as_str(), false),
@@ -200,7 +223,7 @@ impl ColumnsReader {
             order: r.with_order,
         };
         let mut c = self.conn().map_err(read_error)?;
-        let out = self.read_with(&mut c, &t, r);
+        let out = self.read_with(&mut c, &t, r, stop);
         // A connection whose read failed for a storage reason is not reused.
         if out.as_ref().is_ok()
             || out
@@ -212,9 +235,21 @@ impl ColumnsReader {
         out
     }
 
-    fn read_with(&self, c: &mut Conn, t: &Target, r: &ReadRequest) -> ReadResult {
+    fn read_with(
+        &self,
+        c: &mut Conn,
+        t: &Target,
+        r: &ReadRequest,
+        stop: Option<(u32, std::time::Instant)>,
+    ) -> Result<ExportRead, ReadError> {
         let t0 = std::time::Instant::now();
         let plan = self.plan(c, t).map_err(read_error)?;
+        let done = |batch, skipped_times, resume_after, coverage| ExportRead {
+            batch,
+            skipped_times,
+            resume_after,
+            coverage,
+        };
         profile::add(0, t0);
         require(&plan.coverage, r.allow_partial)?;
         let (first, last) = (
@@ -231,13 +266,19 @@ impl ColumnsReader {
         }
         let first = first.max(r.after_hour.map_or(i64::MIN, |a| a.saturating_add(1)));
         if first > last {
-            return Ok(None);
+            return Ok(done(None, Vec::new(), None, plan.coverage));
         }
         let mut ext = HashMap::new();
         // Hours that intersect the window: one without operations but with a
         // coverage gap is still returned, empty and incomplete.
         let window = t.since.div_euclid(HOUR)..=(t.until - 1).div_euclid(HOUR);
-        for hour in first..=last {
+        for (scanned, hour) in (first..=last).enumerate() {
+            if let Some((max, deadline)) = stop
+                && scanned > 0
+                && (scanned >= max as usize || std::time::Instant::now() >= deadline)
+            {
+                return Ok(done(None, Vec::new(), Some(hour - 1), plan.coverage));
+            }
             let source = sources.get(&hour).copied();
             let scan = match source {
                 Some(BatchSource::Sealed) => {
@@ -255,7 +296,8 @@ impl ColumnsReader {
                     } else {
                         BatchSource::Live
                     });
-                    return Ok(Some(HourBatch::empty(hour, source, t.with_signatures)));
+                    let batch = HourBatch::empty(hour, source, t.with_signatures);
+                    return Ok(done(Some(batch), Vec::new(), None, plan.coverage));
                 }
                 continue;
             };
@@ -272,11 +314,16 @@ impl ColumnsReader {
             }
             let complete = skipped == 0 && hour_complete(&plan.coverage, hour, t.since, t.until);
             let t0 = std::time::Instant::now();
+            let skipped_times = if stop.is_some() {
+                scan.skipped_times()
+            } else {
+                Vec::new()
+            };
             let batch = scan.finish(hour, source, complete);
             profile::add(9, t0);
-            return Ok(Some(batch));
+            return Ok(done(Some(batch), skipped_times, None, plan.coverage));
         }
-        Ok(None)
+        Ok(done(None, Vec::new(), None, plan.coverage))
     }
 
     /// One short read transaction: hour list, coverage, postings, table readiness.
@@ -345,50 +392,6 @@ impl ColumnsReader {
         })
     }
 
-    /// `query::coverage_live` of a window, as `read_hour` checks it (gaps,
-    /// retention horizon, sealed and live edges). The export route sends it
-    /// with each hour so that a local reader applies the same coverage rules.
-    pub fn coverage(&self, since: i64, until: i64) -> Result<Value, ReadError> {
-        if since < 0 || until <= since || until.saturating_sub(since) > MAX_WINDOW_MS {
-            return Err(error(
-                "invalid_window",
-                format!(
-                    "window must be non-empty, start at 0 or later and span at most {MAX_WINDOW_MS} ms"
-                ),
-                None,
-            ));
-        }
-        let mut c = self.conn().map_err(read_error)?;
-        let out = (|| -> Result<Value> {
-            c.store.db.execute_batch("BEGIN")?;
-            let r = (|| -> Result<Value> {
-                let version: i64 = c
-                    .store
-                    .db
-                    .query_row("PRAGMA data_version", [], |r| r.get(0))?;
-                if c.version != Some(version) {
-                    reload_hours(&mut c.store)?;
-                    c.version = Some(version);
-                }
-                let s = &c.store;
-                let live = self
-                    .open
-                    .as_ref()
-                    .map(|o| o.curves().coverage(&s.hours))
-                    .unwrap_or_default();
-                query::coverage_live(s, &live, since, until)
-            })();
-            c.store
-                .db
-                .execute_batch(if r.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
-            r
-        })();
-        if out.is_ok() {
-            self.give(c);
-        }
-        out.map_err(read_error)
-    }
-
     fn live_hour(&self, t: &Target, hour: i64) -> Result<batch::Scan> {
         let mut scan = batch::Scan::new(t);
         let mut each = |refs: &[RowRef], get: &dyn Fn(u32) -> Result<Arc<Vec<u8>>>| {
@@ -444,6 +447,19 @@ struct Plan {
     /// Stored hours around the window: with postings of a token, every one
     /// for a wallet.
     sealed: BTreeSet<i64>,
+}
+
+/// What [`ColumnsReader::read_export`] answers.
+pub struct ExportRead {
+    /// The next hour with data, `None` when the scan stopped or ended.
+    pub batch: Option<HourBatch>,
+    /// Timestamp of each operation counted in `batch.skipped` (`None`:
+    /// unknown, always counted).
+    pub skipped_times: Vec<Option<i64>>,
+    /// Set when the scan stopped early: the last hour scanned.
+    pub resume_after: Option<i64>,
+    /// `query::coverage_live` of the window, the one the read checked.
+    pub coverage: Value,
 }
 
 /// What one read selects.

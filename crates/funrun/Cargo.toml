@@ -35,6 +35,9 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+# tests/export.rs: the synthetic stores of history-columns' tests.
+anyhow = "1"
+zstd = "0.13"
 # End-to-end tests (`tests/e2e.rs`): the synthetic store and its addresses.
 bs58 = "0.5"
 token-history = { path = "../.." }
