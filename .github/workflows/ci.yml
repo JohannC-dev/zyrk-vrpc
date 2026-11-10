@@ -7,13 +7,30 @@ on:
     branches: [main]
     paths-ignore: ['**.md', 'docs/**', 'audits/**']
 
-# Un seul run à la fois : le suivant attend (jamais annulé en plein déploiement).
+# Un seul run à la fois par ref. Sur main le suivant attend (jamais annulé en plein
+# déploiement) ; sur une PR, un nouveau push annule le run devenu obsolète, qui
+# occuperait sinon l'unique runner pour rien.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+
+# Runner auto-hébergé persistant : les caches restent sur la machine (~/.cache/zyrk-ci,
+# ~/.npm, ~/.bun, builder BuildKit) au lieu d'être téléchargés puis renvoyés vers le
+# cache GitHub à chaque job. Ils sont bornés (voir « persistent cargo target » et
+# « persistent BuildKit builder ») car le disque du runner est partagé.
+env:
+  CARGO_TERM_COLOR: always
+  # Le dossier target est conservé : l'incrémental n'y recompile que ce qui a changé.
+  CARGO_INCREMENTAL: '1'
+  # Tests en opt-level 1 : les tests de calcul (partial_decode, wallet_trades, e2e,
+  # equivalence) tournent 3 à 10 fois plus vite. debug-assertions et overflow-checks
+  # restent actifs (ils ne dépendent pas d'opt-level), la couverture ne change pas.
+  CARGO_PROFILE_DEV_OPT_LEVEL: '1'
+  # Numéros de ligne dans les backtraces, sans le reste du debuginfo (target 2x plus petit).
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   changes:
@@ -70,7 +87,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.91.0
-      - uses: Swatinem/rust-cache@v2
+      - &cargo-target
+        name: Use the persistent cargo target
+        # Partagé par les jobs rust et funrun (mêmes dépendances ; le verrou de cargo
+        # sérialise deux builds simultanés). Vidé au-delà de 10 Go ou si le disque
+        # passe sous 6 Go libres : le run suivant repart à froid (~2 min de plus).
+        run: |
+          dir="$HOME/.cache/zyrk-ci/cargo-target"
+          mkdir -p "$dir"
+          used=$(du -sm "$dir" | cut -f1)
+          free=$(df --output=avail -m "$HOME" | tail -1)
+          echo "cargo target: ${used} MB used, ${free} MB free on disk"
+          if [ "$used" -gt 10000 ] || [ "$free" -lt 6000 ]; then
+            echo "::notice::wiping the persistent cargo target (${used} MB, ${free} MB free)"
+            rm -rf "$dir" && mkdir -p "$dir"
+          fi
+          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
       - run: cargo test --locked
       - run: cargo build --release --locked --bin token-api --bin history2
 
@@ -80,18 +112,26 @@ jobs:
     runs-on: [self-hosted, linux, x64]
     steps:
       - uses: actions/checkout@v4
+      # Hex, deps and _build persist on the runner (~/.cache/zyrk-ci/gateway): only
+      # mix.lock changes fetch or compile dependencies again. `compile --force` always
+      # recompiles the gateway itself, so --warnings-as-errors sees every warning even
+      # for files a previous run already compiled.
       - name: Compile and test Phoenix
         run: |
+          cache="$HOME/.cache/zyrk-ci/gateway"
+          mkdir -p "$cache"
           docker run --rm --user "$(id -u):$(id -g)" \
-            -e MIX_ENV=test -e MIX_HOME=/tmp/mix -e HEX_HOME=/tmp/hex \
+            -e MIX_ENV=test -e MIX_HOME=/cache/mix -e HEX_HOME=/cache/hex \
+            -e MIX_DEPS_PATH=/cache/deps -e MIX_BUILD_ROOT=/cache/build \
+            -v "$cache:/cache" \
             -v "$GITHUB_WORKSPACE:/workspace" -w /workspace/gateway \
             hexpm/elixir:1.17.3-erlang-27.1.2-alpine-3.20.3 \
             sh -ec '
-              mix local.hex --force
-              mix local.rebar --force
+              mix local.hex --force --if-missing
+              mix local.rebar --force --if-missing
               mix deps.get
               mix format --check-formatted
-              mix compile --warnings-as-errors
+              mix compile --force --warnings-as-errors
               mix test
             '
 
@@ -116,7 +156,8 @@ jobs:
   # picks the *release* archive for every Cargo profile (the debug one is only
   # used with V8_FORCE_DEBUG=true), so `cargo test` (debug) needs the same
   # archive as the image. It is downloaded once, checked against its pinned
-  # sha256 (here and again by the v8 build script) and kept in actions/cache.
+  # sha256 (here and again by the v8 build script) and kept on the runner
+  # (~/.cache/rusty_v8, persistent self-hosted machine).
   # Bump RUSTY_V8_VERSION and RUSTY_V8_SHA256 with `v8 = "=..."` in
   # crates/funrun-sandbox/Cargo.toml and crates/funrun/Dockerfile.
   funrun:
@@ -132,11 +173,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.91.0
         with: { components: 'clippy, rustfmt' }
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/rusty_v8/v${{ env.RUSTY_V8_VERSION }}
-          key: rusty-v8-v${{ env.RUSTY_V8_VERSION }}-${{ env.RUSTY_V8_FILE }}-${{ env.RUSTY_V8_SHA256 }}
+      - *cargo-target
       - name: Fetch the pinned prebuilt V8
         run: |
           set -euo pipefail
@@ -155,11 +192,11 @@ jobs:
       - run: cargo clippy --locked --no-deps $CRATES --all-targets -- -D warnings
       # End to end (crates/funrun/tests/e2e.rs): the real sandbox binary, the
       # synthetic THP2 store builder and bundles built with the SDK 0.2 build.
+      # No `cache: npm`: ~/.npm already persists on this runner, and restoring the
+      # 870 MB archive from the GitHub cache took ~50 s per job.
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: funrun/sdk/package-lock.json
       - run: npm ci --ignore-scripts && npm run build
         working-directory: funrun/sdk
       - run: cargo build --locked -p funrun-sandbox --bins && cargo build --locked --bin history2 --example thp2_service_storage
@@ -177,13 +214,10 @@ jobs:
     defaults: { run: { working-directory: funrun/sdk } }
     steps:
       - uses: actions/checkout@v4
+      # No `cache: npm`: ~/.npm persists on this runner (see the funrun job).
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-          cache: npm
-          cache-dependency-path: |
-            funrun/sdk/package-lock.json
-            funrun/bench/package-lock.json
       - run: npm ci --ignore-scripts
       - run: npm run format:check
       - run: npm test
@@ -212,18 +246,39 @@ jobs:
       - uses: docker/setup-qemu-action@v3
         if: contains(matrix.platforms, 'arm64')
         with: { platforms: arm64 }
-      - uses: docker/setup-buildx-action@v3
+      # Persistent BuildKit builder instead of a fresh one per job: layers and the
+      # `RUN --mount=type=cache` cargo targets survive between runs, so a release build
+      # only recompiles what changed, and nothing is exported to the GitHub cache
+      # (that export alone took up to 140 s for the dashboard). GC keeps it at 8 GB at
+      # most and keeps 6 GB free on the disk. Bump the -vN suffix to apply a new config.
+      - name: Ensure the persistent BuildKit builder
+        run: |
+          builder=zyrk-ci-v1
+          if ! docker buildx inspect "$builder" >/dev/null 2>&1; then
+            cat > "$RUNNER_TEMP/buildkitd.toml" <<'TOML'
+          [worker.oci]
+            gc = true
+            [[worker.oci.gcpolicy]]
+              all = true
+              maxUsedSpace = "8GB"
+              minFreeSpace = "6GB"
+          TOML
+            # `|| inspect`: another job may have created it in the meantime.
+            docker buildx create --name "$builder" --driver docker-container \
+              --buildkitd-config "$RUNNER_TEMP/buildkitd.toml" \
+              || docker buildx inspect "$builder" >/dev/null
+          fi
+          docker buildx inspect --bootstrap "$builder" >/dev/null
       - uses: docker/login-action@v3
         with: { registry: ghcr.io, username: '${{ github.actor }}', password: '${{ secrets.GITHUB_TOKEN }}' }
       - uses: docker/build-push-action@v6
         with:
+          builder: zyrk-ci-v1
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
           platforms: ${{ matrix.platforms }}
           push: true
           tags: ghcr.io/${{ steps.image.outputs.owner }}/token-history-${{ matrix.name }}:${{ github.sha }}
-          cache-from: type=gha,scope=${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
           build-args: |
             NEXT_PUBLIC_CONVEX_URL=${{ vars.NEXT_PUBLIC_CONVEX_URL }}
             NEXT_PUBLIC_API_BASE_URL=${{ vars.NEXT_PUBLIC_API_BASE_URL }}

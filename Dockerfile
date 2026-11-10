@@ -4,15 +4,21 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
 COPY src src
-RUN cargo build --release --locked --bin token-api --bin history2 \
-    && strip target/release/token-api target/release/history2
+# Cache mounts (same as crates/funrun/Dockerfile): with CI's persistent builder only
+# the crates that changed are rebuilt. The binaries leave the mount through /out.
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked --bin token-api --bin history2 \
+    && mkdir -p /out \
+    && cp target/release/token-api target/release/history2 /out/ \
+    && strip /out/*
 
 FROM debian:bookworm-slim
 # tini relaie SIGTERM ; ca-certificates pour les commandes history2.
 RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates wget \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --uid 10001 --create-home --home-dir /data app
-COPY --from=build /src/target/release/token-api /src/target/release/history2 /usr/local/bin/
+COPY --from=build /out/ /usr/local/bin/
 USER app
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["token-api", "run", "--thp2", "/thp2", "--listen", "0.0.0.0:8787"]
