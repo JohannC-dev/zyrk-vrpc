@@ -2,14 +2,14 @@
 // État de funrun pour les administrateurs. Lu à la demande (action Convex ->
 // gateway -> funrun) toutes les 15 s tant que l'onglet est visible ; rien
 // n'est stocké dans Convex.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useAction, useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { Nav } from "@/components/nav";
 import { Loading } from "@/components/ui";
 import { fmt } from "@/lib/format";
 import {
-  OUTCOMES, OUTCOME_LABELS, REFRESH_MS, SERVICE_OUTCOMES, downtimes, failed, fmtBytes, fmtDuration, fmtTime, gaps, refreshBanner, trendSlots,
+  OUTCOMES, OUTCOME_LABELS, displayedAccounts, REFRESH_MS, SERVICE_OUTCOMES, downtimes, failed, fmtBytes, fmtDuration, fmtTime, gaps, refreshBanner, trendSlots,
   type Account, type Entry, type OutcomeName, type Outcomes, type Refresh, type Snapshot, type Usage,
 } from "@/lib/funrun";
 
@@ -72,14 +72,17 @@ function useNow(every = 1000) {
 export default function Functions() {
   const me = useQuery(api.me.get);
   const isAdmin = me?.role === "admin";
-  const users = useQuery(api.admin.users, isAdmin ? {} : "skip");
   const { snapshot: s, refresh, run } = useFunrun(isAdmin);
+  // Seulement les profils des comptes affichés (pas toute la table) ; mêmes
+  // arguments tant que la liste ne change pas, donc un seul abonnement.
+  const key = displayedAccounts(s).join(",");
+  const ids = useMemo(() => (key ? key.split(",") : []), [key]);
+  const emails = useQuery(api.admin.emails, isAdmin && ids.length ? { ids } : "skip");
   const now = useNow();
   const [period, setPeriod] = useState<"today" | "month">("today");
   if (me === undefined) return <Loading />;
   if (!isAdmin) return <main>Accès réservé aux administrateurs.</main>;
-  const emails = new Map(users?.map((u) => [u.id as string, u.email]) ?? []);
-  const name = (account?: string) => (account ? emails.get(account) ?? account : "—");
+  const name = (account?: string) => (account ? emails?.[account] ?? account : "—");
   const banner = refreshBanner(refresh, now);
   return (
     <main style={{ maxWidth: 1240 }}>
@@ -140,7 +143,8 @@ function Body({ s, now, name, period, setPeriod }: { s: Snapshot; now: number; n
       <Restarts s={s} />
       <Accounts s={s} name={name} period={period} setPeriod={setPeriod} />
       <Sandboxes s={s} name={name} />
-      <Problems title="Échecs récents d'exécutions" entries={s.failures} name={name} empty="Aucun échec récent." />
+      <Problems title="Échecs dus au service" entries={s.serviceFailures ?? []} name={name} empty="Aucun échec dû au service (mémoire, sandbox, panne interne)." />
+      <Problems title="Échecs récents des programmes" entries={s.failures} name={name} empty="Aucun échec récent." />
       <Problems title="Incidents du service" entries={s.incidents} name={name} empty="Aucun incident récent." />
       <Days s={s} />
       <h2>Limites configurées</h2>

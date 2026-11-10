@@ -53,3 +53,26 @@ export const setFunctionsEnabled = mutation({
     await bumpAuthVersion(ctx);
   },
 });
+
+/** Au plus autant d'identifiants par appel (page « Fonctions » : comptes listés, sandboxes, échecs, incidents). */
+export const MAX_EMAIL_IDS = 300;
+
+/**
+ * E-mails des comptes affichés sur la page « Fonctions » : ne lit (et ne
+ * s'abonne qu') aux profils demandés, pas à toute la table. Un identifiant
+ * inconnu ou invalide est ignoré.
+ */
+export const emails = query({
+  args: { ids: v.array(v.string()) },
+  handler: async (ctx, { ids }) => {
+    await requireAdmin(ctx);
+    if (ids.length > MAX_EMAIL_IDS) throw new Error("too_many_ids");
+    const out: Record<string, string> = {};
+    for (const raw of new Set(ids)) {
+      const id = ctx.db.normalizeId("users", raw);
+      const user = id ? await ctx.db.get(id) : null;
+      if (user) out[raw] = user.email;
+    }
+    return out;
+  },
+});

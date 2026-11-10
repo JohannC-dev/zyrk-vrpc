@@ -53,6 +53,8 @@ export type Snapshot = {
   incidentCounts: Record<string, number>;
   trend: Bucket[];
   failures: Entry[];
+  /** Échecs dus au service (mémoire, sandbox, panne interne) : liste séparée. */
+  serviceFailures: Entry[];
   incidents: Entry[];
 };
 
@@ -143,4 +145,14 @@ export function gaps(slots: (Bucket | null)[], now: number): { from: number; to:
   });
   if (open !== null) out.push({ from: open, to: end + BUCKET_MS });
   return out;
+}
+
+/** Identifiants de comptes affichés (pour leurs e-mails), triés, sans doublon, bornés. */
+export function displayedAccounts(s: Snapshot | null, max = 300): string[] {
+  if (!s) return [];
+  const ids = new Set<string>();
+  for (const a of s.accounts) ids.add(a.account);
+  for (const b of s.sandboxes) ids.add(b.account);
+  for (const e of [...s.failures, ...(s.serviceFailures ?? []), ...s.incidents]) if (e.account) ids.add(e.account);
+  return [...ids].sort().slice(0, max);
 }

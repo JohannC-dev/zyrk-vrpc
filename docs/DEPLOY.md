@@ -279,7 +279,8 @@ funrun garde lui-même l'historique, borné : compteurs par compte et par jour
 (400 jours, table `measurements`, dont les issues : réussies, erreur du
 programme, CPU, lecture, durée, mémoire, sandbox, annulées, budget, autres
 limites, panne interne, refus pour file pleine), tendance par tranches de
-5 min (48 h), 200 derniers échecs et incidents de chaque sorte, 100 derniers
+5 min (48 h), 200 derniers échecs des programmes, échecs dus au service et
+incidents (trois listes séparées), 100 derniers
 démarrages (avec arrêt propre ou non). Écrits environ chaque minute et à
 l'arrêt. Chaque incident est aussi dans les journaux (`execution_failed`,
 `sandbox_crashed`, `sandbox_memory_limit`, `sandbox_killed`,
