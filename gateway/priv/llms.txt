@@ -320,21 +320,25 @@ POST /v1/functions/replays/{id}/cancel
 In code: `ctx.subscriptions.replay({subscription, sinceMs, untilMs, mints?})`.
 - Scope: the trigger's `mint`; or `mints` (1..100 tokens, merged in one
   order); or neither = every token (window ≤ 1 h). Window ≤ 24 h, in the past,
-  sealed hours only. `priceVariation` ≤ 6 h; `interval` ticks on the
+  sealed hours only. `priceVariation` ≤ 6 h and named tokens only; `interval` ticks on the
   simulated clock.
 - Order: hour by hour, real on-chain order inside an hour; pool events after
   the trades of their line. Unknown chain position: provider order and
   `orderFallback: true` on the event.
-- Deliveries as live: ≤ 32 events, one at a time, replay-local `publishSeq`,
+- Deliveries as live: ≤ 32 events (`interval`: one tick each), one at a time, replay-local `publishSeq`,
   `gap` events (`history_gap`, `retention`, `not_sealed`, with `fromMs`/`toMs`),
   plus `replay: {id, delivery, clockMs, sinceMs, untilMs, simulated: true}`.
-  Use `deliveryNow(delivery)` for the time (simulated clock); `Date.now()`
-  stays real. `signalEligible` is always true; since-creation volume is known
+  Use `deliveryNow(delivery)` for the time (simulated clock, never goes
+  back); `Date.now()` stays real. `ctx.data.*` reads today's history, not the
+  state at the simulated time: bound reads with `untilMs: replay.clockMs`. `signalEligible` is always true; since-creation volume is known
   only for tokens created inside the window.
 - Isolation: no webhook, nothing on `/v1/functions/events`; `ctx.state` is a
   private copy that starts empty; `ctx.subscriptions.*` fails with
   `replay_isolated`. A delivery that fails for good stops the replay
   (`delivery_failed`).
+- Replay jobs (and their children) see only that replay's executions and
+  share 2 of the account's 8 execution slots. `cancel` → `cancelling` (slot
+  kept) until the replay really stops, then `cancelled`.
 - Quotas per account: 2 running, 24 per 24 h, 10 min of CPU and 8 GiB of reads
   per replay, 50 000 deliveries; CPU and reads count in `/v1/functions/measurements`.
 - Speed (measured, empty function): ~2 600 events/s for one active token

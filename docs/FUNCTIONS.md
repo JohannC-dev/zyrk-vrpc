@@ -714,7 +714,8 @@ fournisseur et l'événement porte **`orderFallback: true`** (compté dans
 événements, 0 hors ordre, 1 sans position.
 
 **Livraisons.** Comme en direct : `{ kind: "events", subscription, events }`,
-32 événements au plus, une livraison à la fois (la suivante attend que la
+32 événements au plus (`interval` : un tick par livraison, comme en direct
+quand il est à l'heure), une livraison à la fois (la suivante attend que la
 précédente et ses suites soient finies), `publishSeq` propre au replay
 (1, 2, 3…). Seul ajout : `replay: { id, delivery, clockMs, sinceMs, untilMs,
 simulated: true }`. Les trous deviennent des `gap` à leur place :
@@ -726,9 +727,19 @@ moteur de prix pour `priceVariation`, recréé pour le replay).
 
 **Ce qui diffère du direct.**
 
-- Horloge simulée : `replay.clockMs` est l'heure du dernier événement de la
+- Horloge simulée : `replay.clockMs` est l'horloge du dernier événement de la
   livraison ; `deliveryNow(delivery)` la donne (et `Date.now()` en direct).
-  `Date.now()` reste l'heure réelle dans un replay.
+  `Date.now()` reste l'heure réelle dans un replay. L'horloge **ne recule
+  jamais** : dans l'ordre on-chain, les horodatages du fournisseur ne sont pas
+  toujours croissants, l'horloge d'un événement est donc la plus petite heure
+  des événements qui le suivent dans la page (500 événements). Les `gap` sont
+  placés sur cette horloge : jamais avant un événement plus ancien qu'eux
+  dans la page.
+- `ctx.data.*` (`tokenTotals`, `tokenInfo`, `tokenTrades`…) lit l'historique
+  **d'aujourd'hui**, pas l'état à l'heure simulée : un total ou une
+  métadonnée lus pendant un replay incluent ce qui s'est passé après
+  `clockMs`. Pour une lecture « à l'époque », bornez vos lectures avec
+  `untilMs: delivery.replay.clockMs` (`tokenTrades`, `walletTrades`).
 - `time.receivedMs` est la réception d'origine ; la latence n'a pas de sens
   (livraison aussi vite que possible, `speed: "max"` seul).
 - `signalEligible` vaut toujours `true`. `cumulativeQuoteRawAfter` /
@@ -737,7 +748,9 @@ moteur de prix pour `priceVariation`, recréé pour le replay).
   les tokens créés depuis son démarrage) ; un `gap` les rend incomplets.
 - `priceVariation` : le moteur démarre au début de la fenêtre et se « chauffe »
   `durationMs` avant le premier signal ; pas d'événement `priceStatus` ;
-  fenêtre de 6 h au plus. La réception simulée est l'horodatage.
+  fenêtre de 6 h au plus, **tokens nommés** (`mint` ou `mints`, 100 au plus :
+  pas de replay de prix sur tous les tokens). La réception simulée est
+  l'horodatage.
 - Heures scellées seulement : l'heure ouverte n'est pas rejouée (`not_sealed`).
 
 **Isolation.** Un replay ne déclenche **aucun webhook** et n'écrit **rien sur
@@ -749,6 +762,16 @@ livraisons, et l'état réel n'est jamais lu ni modifié. `ctx.subscriptions.set
 `remove` et `replay` y échouent (`replay_isolated`). Les sous-travaux
 (`ctx.jobs.start`, `continue`, `onComplete`) héritent du replay.
 
+Les sous-travaux d'un replay ne voient que les exécutions de ce replay :
+`ctx.jobs.result`/`wait` sur une exécution en direct (ou d'un autre replay)
+répond `execution_not_found`, et inversement.
+
+**Annulation.** `cancel` passe le replay à `cancelling` et annule ses
+exécutions ; il garde sa place dans les quotas tant que son pilote n'est pas
+réellement arrêté (au plus une page d'historique en cours), puis `cancelled`.
+L'annulation et le budget de lecture sont vérifiés avant chaque page
+d'historique et entre ses nouvelles tentatives.
+
 **Erreurs.** Une livraison qui échoue définitivement arrête le replay
 (`delivery_failed`, comme le direct met l'abonnement en pause). Un redémarrage
 de funrun arrête les replays en cours (`service_restarted`) : les relancer.
@@ -759,7 +782,9 @@ de funrun arrête les replays en cours (`service_restarted`) : les relancer.
 | --- | --- | --- |
 | replays en cours par compte | 2 | `FUNRUN_REPLAY_CONCURRENT` |
 | replays lancés par compte sur 24 h | 24 | `FUNRUN_REPLAY_PER_DAY` |
-| replays en cours, tous comptes | 8 | `FUNRUN_REPLAY_GLOBAL` |
+| replays en cours, tous comptes | 4 | `FUNRUN_REPLAY_GLOBAL` |
+| exécutions en parallèle de tous les replays d'un compte (livraisons et sous-travaux) | 2 | `FUNRUN_REPLAY_PARALLEL` |
+| attente de préparation de l'historique, par page | 30 min | `FUNRUN_REPLAY_SOURCE_WAIT_MS` |
 | fenêtre (token ou liste) | 24 h | `FUNRUN_REPLAY_MAX_WINDOW_MS` |
 | fenêtre tous tokens | 1 h | `FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS` |
 | tokens de `mints` | 100 | `FUNRUN_REPLAY_MAX_MINTS` |
@@ -770,8 +795,9 @@ de funrun arrête les replays en cours (`service_restarted`) : les relancer.
 Le CPU et les lectures des exécutions d'un replay comptent dans les mesures du
 compte (`/v1/measurements`) comme toute exécution, l'historique rejoué aussi
 (`readBytes`). Chaque livraison est une exécution ordinaire (budget par
-exécution, 8 exécutions par compte en parallèle) : avec 2 replays au plus, il
-reste au moins 6 places au direct.
+exécution). Toutes les exécutions des replays d'un compte, sous-travaux
+compris, partagent `FUNRUN_REPLAY_PARALLEL` (2) des 8 places du compte : il en
+reste toujours au moins 6 au direct.
 
 **Coût mesuré** (heure réelle 2026-11-07 04:00, 812 567 lignes, `order.t2`
 calculé ; 12 cœurs). Lecture (token-api, `examples/replay_cost.rs`) :
@@ -788,11 +814,14 @@ Livraison (funrun, bac à sable de test, fonction vide) : 3 550 événements/s
 (~0,25 h/min), 1 750 pour tous les tokens (~8 min par heure). Préparer une
 heure de tous les tokens lit ~1 400 blocs (l'heure et ses deux voisines, qui
 peuvent contenir des lignes de la fenêtre) en ~200 s sur un cœur, écrit
-~140 Mo de fichiers temporaires compressés (`TOKEN_API_REPLAY_DIR`, 4 heures
-gardées au plus, `TOKEN_API_REPLAY_CACHE_HOURS`) et tient sous ~300 Mo de
-mémoire. token-api prépare une heure à la fois : un replay « tous tokens »
-occupe un cœur de token-api, jamais plus, et fait attendre les préparations
-des autres replays (pas les lectures en direct).
+~140 Mo de fichiers temporaires compressés et tient sous ~300 Mo de mémoire.
+Une heure préparée sert à toutes les fenêtres et pages qui la lisent (12
+heures gardées par défaut). token-api prépare **à part**, sur ses propres
+threads de replay (1 par défaut), jamais sur ceux qui servent les lectures :
+une requête de replay n'attend jamais une préparation, elle reçoit « revenez
+dans N ms » et funrun réessaie sans occuper token-api (voir `docs/API.md`). Un
+replay « tous tokens » occupe donc au plus un cœur de token-api et fait
+attendre les préparations des autres replays, pas les lectures en direct.
 
 **Alignement avec le lanceur local (`feat/funrun-local-runner`).** Le lanceur
 local doit produire les mêmes livraisons à partir des données exportées :

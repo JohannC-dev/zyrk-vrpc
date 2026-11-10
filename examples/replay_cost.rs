@@ -2,14 +2,49 @@
 //! every page of a window, for one token, the N busiest tokens of the first
 //! hour, or every token. Prints events/s and simulated hours per minute (of
 //! the read side only: funrun adds its executions, see docs/FUNCTIONS.md).
+//! Hours are prepared on the replay pool, as in token-api: a call answered
+//! `503 replay_preparing` (or `429 replay_busy`) is retried after its
+//! `retryAfterMs`, so the time includes the preparations. A price replay
+//! needs tokens (not `all`).
 //!
 //!   cargo run --release --example replay_cost -- STORE SINCE_MS UNTIL_MS (MINT|top:N|all) [price]
-use anyhow::Result;
-use std::{collections::HashMap, path::Path, time::Instant};
+use anyhow::{Result, bail};
+use serde_json::Value;
+use std::{collections::HashMap, path::Path, thread, time::Duration, time::Instant};
 use token_history::{
-    serve::{query::Params, replay},
+    serve::{
+        query::{ApiError, Params},
+        replay,
+    },
     thp2::Store,
 };
+
+/// Calls `f` until it is no longer preparing; returns the result and the
+/// time spent waiting.
+fn poll(
+    f: fn(&mut Store, &Params) -> Result<Value>,
+    s: &mut Store,
+    p: &Params,
+) -> Result<(Value, Duration)> {
+    let mut waited = Duration::ZERO;
+    loop {
+        match f(s, p) {
+            Ok(v) => return Ok((v, waited)),
+            Err(e) => {
+                let Some(a) = e.downcast_ref::<ApiError>() else {
+                    return Err(e);
+                };
+                if !matches!(a.code, "replay_preparing" | "replay_busy") {
+                    return Err(e);
+                }
+                // Polled faster than advised: the measure is the point here.
+                let ms = a.detail["retryAfterMs"].as_u64().unwrap_or(1000).min(250);
+                thread::sleep(Duration::from_millis(ms));
+                waited += Duration::from_millis(ms);
+            }
+        }
+    }
+}
 
 fn busiest(s: &mut Store, hour: i64, n: usize) -> Result<Vec<String>> {
     let blocks: u32 =
@@ -58,10 +93,13 @@ fn main() -> Result<()> {
     let price = a.get(5).is_some_and(|x| x == "price");
     let t0 = Instant::now();
     if price {
+        if mints.is_none() {
+            bail!("a price replay needs tokens (MINT or top:N)");
+        }
         p.insert("mode".into(), "both".into());
         p.insert("factor".into(), "1.5".into());
         p.insert("duration_ms".into(), "60000".into());
-        let r = replay::price_signals(&mut s, &p)?;
+        let (r, _) = poll(replay::price_signals, &mut s, &p)?;
         let secs = t0.elapsed().as_secs_f64();
         let ops = r["workCost"]["operations"].as_f64().unwrap_or(0.0);
         println!(
@@ -76,10 +114,12 @@ fn main() -> Result<()> {
     let (mut items, mut pages, mut prepare_ms, mut blocks) = (0u64, 0u64, 0.0, 0u64);
     let mut first_page_ms = None;
     let mut fallback = 0u64;
+    let mut waited = Duration::ZERO;
     // Chain order check: (hour file, slot, txIndex, eventIndex) never goes back.
     let (mut last, mut disorder) = ((0i64, 0u64, 0u64, 0u64), 0u64);
     loop {
-        let r = replay::events(&mut s, &p)?;
+        let (r, w) = poll(replay::events, &mut s, &p)?;
+        waited += w;
         pages += 1;
         for i in r["items"].as_array().into_iter().flatten() {
             let o = &i["order"];
@@ -125,10 +165,11 @@ fn main() -> Result<()> {
     let secs = t0.elapsed().as_secs_f64();
     println!(
         "{} : {items} events ({fallback} without chain position, {disorder} out of chain order), {pages} pages, {secs:.2} s \
-         (first page {:.0} ms, preparing {prepare_ms:.0} ms, {blocks} blocks), {:.0} events/s, \
-         {:.1} simulated h/min",
+         (first page {:.0} ms, preparing {prepare_ms:.0} ms on the pool, {:.0} ms waited, {blocks} blocks), \
+         {:.0} events/s, {:.1} simulated h/min",
         a[4],
         first_page_ms.unwrap_or(0.0),
+        waited.as_secs_f64() * 1000.0,
         items as f64 / secs,
         (until - since) as f64 / 3_600_000.0 / (secs / 60.0)
     );

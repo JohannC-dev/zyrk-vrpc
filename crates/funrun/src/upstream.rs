@@ -433,8 +433,12 @@ impl ReplayQuery {
 
 /// Largest replay answer (a page of 500 items, or the signals of a window).
 pub const MAX_REPLAY_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
-/// A replay page may prepare an hour of history first.
-const REPLAY_TIMEOUT: Duration = Duration::from_secs(120);
+/// A replay page is a merge of prepared runs (token-api prepares apart and
+/// answers [`REPLAY_WAIT`] meanwhile): no request waits for a preparation.
+const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Fault code of a replay source that asks to come back later; the message
+/// is the wait in milliseconds.
+pub const REPLAY_WAIT: &str = "replay_wait";
 
 #[derive(Clone, Debug)]
 pub struct UpstreamConfig {
@@ -527,6 +531,12 @@ impl HttpUpstream {
             .bearer_auth(&self.config.rust_token)
             .header("x-functions-query", "1");
         let (status, body) = self.send_within(request, MAX_REPLAY_RESPONSE_BYTES).await?;
+        // token-api never holds a request while it prepares an hour: it
+        // answers "come back in N ms" (`replay_preparing`, `replay_busy`).
+        let wait = || {
+            let ms = body["detail"]["retryAfterMs"].as_u64().unwrap_or(2_000);
+            fault_msg(Kind::Infrastructure, REPLAY_WAIT, &ms.to_string())
+        };
         match status {
             200 => Ok(body),
             409 => Err(fault_msg(
@@ -534,9 +544,16 @@ impl HttpUpstream {
                 "replay_cursor_expired",
                 &body.to_string(),
             )),
+            503 if body["error"] == "replay_preparing" => Err(wait()),
+            429 if body["error"] == "replay_busy" => Err(wait()),
             429 => Err(fault_msg(
                 Kind::Limit,
                 "replay_work_limit",
+                &body.to_string(),
+            )),
+            502 if body["error"] == "replay_prepare_failed" => Err(fault_msg(
+                Kind::Infrastructure,
+                "replay_prepare_failed",
                 &body.to_string(),
             )),
             s if s >= 500 => Err(fault(Kind::Infrastructure, "history_unavailable")),

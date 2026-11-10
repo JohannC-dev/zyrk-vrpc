@@ -427,7 +427,12 @@ impl Attempt {
                 if !is_execution_id(&id) {
                     return Err(invalid("id", "invalid execution id"));
                 }
-                let (_, records) = snapshot(&self.engine, &self.job.account, &[id])?;
+                let (_, records) = snapshot(
+                    &self.engine,
+                    &self.job.account,
+                    self.job.replay.as_deref(),
+                    &[id],
+                )?;
                 Ok(serde_json::to_value(&records[0])?)
             }
             HostOp::Subscribe { .. } | HostOp::Unsubscribe { .. } | HostOp::Replay { .. }
@@ -729,8 +734,9 @@ impl Attempt {
         let sandbox = sandbox.clone();
         let exec = exec.to_string();
         let account = self.job.account.clone();
+        let replay = self.job.replay.clone();
         waits.spawn(async move {
-            let answer = wait_for_jobs(&engine, &account, &ids, deadline).await;
+            let answer = wait_for_jobs(&engine, &account, replay.as_deref(), &ids, deadline).await;
             drop(slot);
             let reply = answer.map_err(|error| match op_reply(error) {
                 Ok(reply) => reply,
@@ -929,7 +935,14 @@ impl Attempt {
 
 /// Records of the listed jobs (`JobRecord`), each followed through its
 /// continuations, and whether they are all final.
-fn snapshot(engine: &Engine, account: &str, ids: &[String]) -> Result<(bool, Vec<JobRecord>)> {
+/// Only the jobs of the same context are visible: a replay's from that
+/// replay, live work's from live work (`replay`: the caller's).
+fn snapshot(
+    engine: &Engine,
+    account: &str,
+    replay: Option<&str>,
+    ids: &[String],
+) -> Result<(bool, Vec<JobRecord>)> {
     #[cfg(test)]
     tests::SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     engine.db.read(|s| {
@@ -938,6 +951,7 @@ fn snapshot(engine: &Engine, account: &str, ids: &[String]) -> Result<(bool, Vec
         for id in ids {
             let mut job = s
                 .job(account, id)?
+                .filter(|j| j.replay.as_deref() == replay)
                 .ok_or_else(|| fault(Kind::Program, "execution_not_found"))?;
             // Bounded: a chain longer than the attempts of a workflow is broken.
             let mut hops = 0;
@@ -985,13 +999,14 @@ const WAIT_RECHECK: Duration = Duration::from_secs(5);
 async fn wait_for_jobs(
     engine: &Engine,
     account: &str,
+    replay: Option<&str>,
     ids: &[String],
     deadline: Instant,
 ) -> Result<Value> {
     let mut changes = engine.subscribe_changes();
     loop {
         changes.borrow_and_update();
-        let (all_final, jobs) = snapshot(engine, account, ids)?;
+        let (all_final, jobs) = snapshot(engine, account, replay, ids)?;
         if all_final || Instant::now() >= deadline {
             return Ok(serde_json::to_value(&jobs)?);
         }
@@ -1079,9 +1094,15 @@ pub(crate) mod tests {
         db.tx(|s| s.put_job(&job)).unwrap();
         let before = SNAPSHOTS.load(Ordering::SeqCst);
         let deadline = Instant::now() + Duration::from_millis(1_200);
-        let reply = wait_for_jobs(&engine, "alice", std::slice::from_ref(&job.id), deadline)
-            .await
-            .unwrap();
+        let reply = wait_for_jobs(
+            &engine,
+            "alice",
+            None,
+            std::slice::from_ref(&job.id),
+            deadline,
+        )
+        .await
+        .unwrap();
         assert_eq!(reply[0]["status"], "queued");
         // The first read and the one at the deadline, nothing in between
         // (it used to re-read every 250 ms).
@@ -1091,7 +1112,7 @@ pub(crate) mod tests {
         let id = job.id.clone();
         let waiting = tokio::spawn(async move {
             let deadline = Instant::now() + Duration::from_secs(10);
-            wait_for_jobs(&engine2, "alice", &[id], deadline).await
+            wait_for_jobs(&engine2, "alice", None, &[id], deadline).await
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         engine.cancel("alice", &job.id).unwrap();

@@ -351,6 +351,9 @@ pub fn serve(
     stop: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
 ) -> Result<()> {
+    // Replay runs left by an earlier process (preparations run on their own
+    // pool, never on these threads: see `replay`).
+    super::replay::cleanup_stale();
     let server = Arc::new(Server::http(addr).map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?);
     eprintln!(
         "{}",

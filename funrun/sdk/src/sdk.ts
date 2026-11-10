@@ -656,7 +656,12 @@ export interface ReplayRequest {
 export interface ReplayRecord {
   readonly id: string;
   readonly program: string;
-  readonly status: "running" | "succeeded" | "failed" | "cancelled";
+  readonly status:
+    | "running"
+    | "cancelling"
+    | "succeeded"
+    | "failed"
+    | "cancelled";
   readonly sinceMs: number;
   readonly untilMs: number;
   readonly progress: {

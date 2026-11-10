@@ -905,23 +905,24 @@ fn page(
     )
 }
 /// Every operation and pool event of one sealed hour file for a replay, of
-/// the listed tokens (`None`: every token), timestamp in `[since, until)`,
-/// handed to `sink` with its page key, block by block (unsorted). Returns
-/// whether the hour has a current `order.t2` (keys in chain order; provider
-/// order otherwise) and the operations rejected by normalization.
+/// the listed tokens (`None`: every token), whatever its timestamp (the
+/// replay filters its window when merging), handed to `sink` with its page
+/// key, block by block (unsorted). Returns whether the hour has a current
+/// `order.t2` (keys in chain order; provider order otherwise) and the
+/// operations rejected by normalization.
 pub(super) fn replay_hour(
     s: &mut Store,
     hour: i64,
     mints: Option<&HashSet<String>>,
-    (since, until): (i64, i64),
     sink: &mut dyn FnMut(PageKey, Value) -> Result<()>,
 ) -> Result<(bool, u64)> {
     let blocks: BTreeSet<u32> = match mints {
         Some(set) => {
+            // The postings of this hour (its own day range).
             let mut b = BTreeSet::new();
             for m in set {
                 if let Some(Source::Blocks(found)) =
-                    sealed_sources(s, m, false, since, until)?.remove(&hour)
+                    sealed_sources(s, m, false, hour * HOUR, (hour + 1) * HOUR)?.remove(&hour)
                 {
                     b.extend(found);
                 }
@@ -936,6 +937,7 @@ pub(super) fn replay_hour(
             (0..n).collect()
         }
     };
+    let (since, until) = (i64::MIN, i64::MAX);
     let order = HourOrder::open(s, hour)?;
     let ordered = order.is_some();
     let mut scan = Scan {

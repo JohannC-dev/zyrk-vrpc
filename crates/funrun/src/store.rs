@@ -1140,9 +1140,9 @@ impl Store {
 
     /// Replays not finished yet, of every account.
     pub fn unfinished_replays(&self) -> Result<Vec<(String, Value)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT account, body FROM replays WHERE status IN ('queued','running')")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT account, body FROM replays WHERE status IN ('queued','running','cancelling')",
+        )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = Vec::new();
         for row in rows {
@@ -1155,7 +1155,7 @@ impl Store {
     /// `(running, started since `since`)` replays of an account.
     pub fn replay_counts(&self, account: &str, since: i64) -> Result<(u32, u32)> {
         Ok(self.conn.query_row(
-            "SELECT COALESCE(SUM(status IN ('queued','running')),0), COALESCE(SUM(created>=?2),0)
+            "SELECT COALESCE(SUM(status IN ('queued','running','cancelling')),0), COALESCE(SUM(created>=?2),0)
              FROM replays WHERE account=?1",
             params![account, since],
             |r| Ok((r.get(0)?, r.get(1)?)),

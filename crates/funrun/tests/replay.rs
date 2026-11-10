@@ -60,6 +60,19 @@ fn code() -> String {
             ret(arg("")),
         ],
         "slow": [{"sleep": 400}, ret(json!(null))],
+        // Starts children (they sleep), reads a live execution whose id is
+        // the signature of the first trade, writes state.
+        "spawns": [
+            {"repeat": 4, "steps": [op("JobStart", json!({"function": "child", "args": null}))]},
+            {"try": [op("JobResult", json!({"id": arg("events.0.operation.signature")}))], "catch": "e"},
+            ret(var("e")),
+        ],
+        "child": [
+            op("StateSet", json!({"key": "child", "value": 1})),
+            op("Emit", json!({"value": "from child"})),
+            {"sleep": 150},
+            ret(json!(null)),
+        ],
         "subscribes": [
             op("Subscribe", json!({"name": "x", "subscription": {"function": "onEvents",
                 "trigger": {"kind": "interval", "everyMs": 1000}, "recovery": "latest"}})),
@@ -83,7 +96,7 @@ async fn finish(h: &Harness, id: &str) -> Value {
         h.engine.tick().await;
         h.engine.drain().await;
         let r = record(h, id);
-        if r["status"] != "running" {
+        if r["status"] != "running" && r["status"] != "cancelling" {
             // Let the last attempt record itself.
             h.engine.drain().await;
             return record(h, id);
@@ -350,11 +363,13 @@ async fn several_tokens_merge_in_replay_order_with_pool_events_and_volume_window
     .await;
     finish(&h, volume["id"].as_str().unwrap()).await;
     let got = events(&deliveries(&h, volume["id"].as_str().unwrap()));
-    assert!(!got.is_empty());
-    assert!(
-        got.iter()
-            .all(|e| e["kind"] == "volume" && e["windowMs"] == 10_000)
-    );
+    let fired: Vec<&Value> = got.iter().filter(|e| e["kind"] == "volume").collect();
+    assert!(!fired.is_empty());
+    assert!(fired.iter().all(|e| e["windowMs"] == 10_000));
+    // As live: the trades seen before the window was observed are reported once.
+    let unobserved: Vec<&Value> = got.iter().filter(|e| e["kind"] == "gap").collect();
+    assert_eq!(unobserved.len(), 1, "{got:?}");
+    assert_eq!(unobserved[0]["reason"], "window_not_observed");
     h.close().await;
 }
 
@@ -365,7 +380,7 @@ async fn intervals_tick_on_the_simulated_clock() {
     let r = start(
         &h,
         json!({"subscription": sub(json!({"kind": "interval", "everyMs": 1_000})),
-            "sinceMs": T0, "untilMs": T0 + 40_000}),
+            "sinceMs": T0, "untilMs": T0 + 10_000}),
     )
     .await;
     finish(&h, r["id"].as_str().unwrap()).await;
@@ -374,8 +389,8 @@ async fn intervals_tick_on_the_simulated_clock() {
         .iter()
         .map(|e| e["scheduledAt"].as_i64().unwrap())
         .collect();
-    assert_eq!(at, (0..40).map(|i| T0 + i * 1_000).collect::<Vec<_>>());
-    assert_eq!(d.len(), 2);
+    assert_eq!(at, (0..10).map(|i| T0 + i * 1_000).collect::<Vec<_>>());
+    assert_eq!(d.len(), 10, "one tick per delivery, as live");
     assert!(
         h.upstream.state().replay_queries.is_empty(),
         "no history read"
@@ -476,7 +491,7 @@ async fn a_cancelled_replay_stops_and_cancels_its_execution() {
     let cancelled = funrun::replay::cancel(&h.engine, "alice", id)
         .unwrap()
         .unwrap();
-    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["status"], "cancelling", "until the driver stops");
     h.engine.drain().await;
     tokio::time::sleep(Duration::from_millis(600)).await;
     h.engine.tick().await;
@@ -590,4 +605,240 @@ async fn throughput() {
         deliveries / secs
     );
     run.abort();
+}
+
+/// Every page classified to nothing: the replay reads page after page.
+fn quiet_history(h: &Harness, n: i64) {
+    h.upstream.state().history = (1..=n).map(|i| trade(i, A, true)).collect();
+}
+
+fn quiet_trigger() -> Value {
+    // No trade of this trader: no delivery, the source is read on and on.
+    sub(json!({"kind": "trade", "mint": A, "wallet": B}))
+}
+
+fn slow_source(h: &Harness, ms: u64) {
+    h.upstream
+        .set_events_hook(Some(std::sync::Arc::new(move || {
+            Box::pin(tokio::time::sleep(Duration::from_millis(ms)))
+        })));
+}
+
+#[tokio::test]
+async fn a_cancel_stops_the_history_reads_and_keeps_the_slot_until_then() {
+    let h = Harness::with(|o| {
+        o.replay.concurrent = 1;
+        o.replay.page = 10;
+    });
+    h.deploy_ok("alice", "p", &code()).await;
+    quiet_history(&h, 2_000);
+    slow_source(&h, 100);
+    let (since, until) = window();
+    let body = json!({"subscription": quiet_trigger(), "sinceMs": since, "untilMs": until});
+    let r = start(&h, body.clone()).await;
+    let id = r["id"].as_str().unwrap();
+    while h.upstream.state().replay_queries.len() < 2 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let c = funrun::replay::cancel(&h.engine, "alice", id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(c["status"], "cancelling");
+    // The slot is held while the driver still runs.
+    let refused = funrun::replay::start(&h.engine, "alice", "p", body.clone()).unwrap_err();
+    assert_eq!(refused.failure().code, "replay_concurrency_limit");
+    let done = finish(&h, id).await;
+    assert_eq!(done["status"], "cancelled");
+    let read = h.upstream.state().replay_queries.len();
+    assert!(
+        read <= 4,
+        "stopped within a page or two of the cancel: {read} pages"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        h.upstream.state().replay_queries.len(),
+        read,
+        "no read after the stop"
+    );
+    // Now free.
+    let again = start(&h, body).await;
+    funrun::replay::cancel(&h.engine, "alice", again["id"].as_str().unwrap()).unwrap();
+    finish(&h, again["id"].as_str().unwrap()).await;
+    h.upstream.set_events_hook(None);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_read_budget_is_checked_between_history_pages() {
+    let h = Harness::with(|o| {
+        o.replay.page = 50;
+        o.replay.read_bytes = 30_000;
+    });
+    h.deploy_ok("alice", "p", &code()).await;
+    quiet_history(&h, 5_000);
+    let (since, until) = window();
+    let r = start(
+        &h,
+        json!({"subscription": quiet_trigger(), "sinceMs": since, "untilMs": until}),
+    )
+    .await;
+    let done = finish(&h, r["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "failed");
+    assert_eq!(done["error"]["code"], "replay_budget_exhausted");
+    let pages = h.upstream.state().replay_queries.len();
+    let read = done["progress"]["historyReadBytes"].as_u64().unwrap();
+    assert!(read >= 30_000 && pages < 5, "{pages} pages, {read} bytes");
+    assert_eq!(done["progress"]["deliveries"], 0);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn price_variation_replays_deliver_the_signals_of_the_source() {
+    let h = Harness::new();
+    h.deploy_ok("alice", "p", &code()).await;
+    let signal = |seq: i64, t: i64| {
+        json!({"type": "signal", "publishSeq": seq, "ruleId": "1", "instance": "replay",
+            "series": {"mint": A}, "observedAtMs": T0 + t, "legs": [{"direction": "rise"}]})
+    };
+    h.upstream.state().replay_prices = Some(json!({"items": [
+        signal(1, 10_000),
+        {"type": "coverage_gap", "publishSeq": 2, "mint": A, "coverageSinceMs": T0 + 20_000,
+            "reason": "stale_or_future_operation"},
+        signal(3, 30_000),
+    ], "truncated": false, "coverage": {"complete": true, "gaps": []}}));
+    let trigger =
+        json!({"kind": "priceVariation", "mode": "rise", "factor": 2, "durationMs": 15000});
+    let r = start(
+        &h,
+        json!({"subscription": sub(trigger.clone()), "mints": [A],
+            "sinceMs": T0, "untilMs": T0 + 3_600_000}),
+    )
+    .await;
+    let done = finish(&h, r["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let got = events(&deliveries(&h, r["id"].as_str().unwrap()));
+    assert_eq!(
+        got.iter().map(|e| e["kind"].clone()).collect::<Vec<_>>(),
+        [
+            json!("priceVariation"),
+            json!("gap"),
+            json!("priceVariation")
+        ]
+    );
+    assert!(got[0]["signal"].get("type").is_none());
+    assert_eq!(got[0]["signal"]["series"]["mint"], A);
+    assert_eq!(got[1]["reason"], "price_coverage");
+    assert_eq!(
+        h.upstream.state().replay_queries[0].mints,
+        Some(vec![A.to_string()])
+    );
+    // Every token: refused (one engine over every token does not fit a request).
+    let error = funrun::replay::start(
+        &h.engine,
+        "alice",
+        "p",
+        json!({"subscription": sub(trigger), "sinceMs": T0, "untilMs": T0 + 3_600_000}),
+    )
+    .unwrap_err();
+    assert_eq!(error.failure().code, "invalid_sdk_request");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn replay_children_are_isolated_and_share_two_slots() {
+    let h = Harness::with(|o| o.replay.parallel = 2);
+    h.deploy_ok("alice", "p", &code()).await;
+    let live = h.launch("alice", "p", "onEvents", json!({"events": []}), "live-1");
+    h.settle("alice", &live.id).await;
+    let mut first = trade(1, A, true);
+    first["signature"] = live.id.clone().into();
+    h.upstream.state().history = vec![first];
+    let (since, until) = window();
+    let r = start(
+        &h,
+        json!({"subscription": {"function": "spawns", "trigger": {"kind": "trade", "mint": A}},
+            "sinceMs": since, "untilMs": until}),
+    )
+    .await;
+    let id = r["id"].as_str().unwrap().to_string();
+    let mut most = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        h.engine.tick().await;
+        let running: Vec<String> = h.engine.running();
+        let replaying = jobs(&h, &id)
+            .iter()
+            .filter(|j| running.contains(&j.id))
+            .count();
+        most = most.max(replaying);
+        if record(&h, &id)["status"] != "running" {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    h.engine.drain().await;
+    assert!(most <= 2, "{most} replay executions at once");
+    let all = jobs(&h, &id);
+    assert_eq!(
+        all.len(),
+        5,
+        "the delivery and its 4 children belong to the replay"
+    );
+    assert!(all.iter().all(|j| j.replay.as_deref() == Some(id.as_str())));
+    let delivery = all.iter().find(|j| j.function == "spawns").unwrap();
+    assert_eq!(
+        delivery.result,
+        Some(json!("execution_not_found")),
+        "a live execution is invisible from a replay"
+    );
+    assert_eq!(
+        h.db.read(|s| s.state_get("alice", "p", "child")).unwrap(),
+        None
+    );
+    let emits = h.db.read(|s| s.replay_emits("alice", &id, 0, 100)).unwrap();
+    assert_eq!(emits.iter().filter(|e| e["kind"] == "emitted").count(), 4);
+    let stream = h.db.read(|s| s.stream("alice", Some(0), 1000)).unwrap();
+    assert!(
+        stream["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["data"] != "from child")
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn gaps_follow_a_monotone_clock_when_times_are_out_of_order() {
+    let h = Harness::new();
+    h.deploy_ok("alice", "p", &code()).await;
+    // Chain order, times not monotone: the trade at 5 s comes before one at 3 s.
+    let mut ahead = trade(2, A, true);
+    ahead["time"]["ms"] = json!(T0 + 5_000);
+    h.upstream.state().history = vec![
+        trade(1, A, true),
+        ahead,
+        trade(3, A, true),
+        trade(6, A, true),
+    ];
+    h.upstream.state().history_coverage = Some(json!({"complete": false,
+        "gaps": [{"fromMs": T0 + 4_000, "toMs": T0 + 4_500}]}));
+    let (since, until) = window();
+    let r = start(
+        &h,
+        json!({"subscription": sub(json!({"kind": "trade", "mint": A})), "sinceMs": since, "untilMs": until}),
+    )
+    .await;
+    finish(&h, r["id"].as_str().unwrap()).await;
+    let d = deliveries(&h, r["id"].as_str().unwrap());
+    let got = events(&d);
+    let kinds: Vec<&str> = got.iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(
+        kinds,
+        ["trade", "trade", "trade", "gap", "trade"],
+        "the gap after the 3 s trade"
+    );
+    assert_eq!(d.last().unwrap()["replay"]["clockMs"], T0 + 6_000);
+    h.close().await;
 }

@@ -193,20 +193,67 @@ ou de tous les tokens (sans `mints`), fusionnés : heure par heure, ordre
 on-chain dans l'heure si son `order.t2` est courant (sinon ordre
 fournisseur), événement de pool (`op` 65535) après les trades de sa ligne.
 Fenêtre de 7 jours au plus, `limit` ≤ 1000 (500 par défaut). Les trades d'une
-ligne `create` portent `replayCreate: true`. Réponse : `items`, `nextCursor`
-(lié à la portée et à la fenêtre ; `409 cursor_expired` si l'heure a été
-réparée), `hours` (`ordered`, `operations`, `normalizationSkipped`),
-`coverage` (première page), `retentionHorizonMs`, `sealedUntilMs`,
-`workCost`. Une page peut être vide avec un curseur : l'heure suivante est en
-préparation (une heure à la fois, 20 s par page puis reprise).
+ligne `create` portent `replayCreate: true`. Réponse `200` : `items`,
+`nextCursor` (lié à la portée et à la fenêtre ; `409 cursor_expired` si
+l'heure a été réparée), `hours` (`ordered`, `operations` de tout le fichier
+d'heure, `normalizationSkipped`, `preparedBytes`), `coverage` (première
+page), `retentionHorizonMs`, `sealedUntilMs`, `workCost` (`hoursPrepared` et
+`prepareMs` : préparations servies pour la première fois par cette page).
+
+**Préparation, jamais dans la requête.** Une heure est préparée une fois par
+(heure, révision, ensemble de tokens), quelle que soit la fenêtre : toutes
+ses lignes, triées, dans des fichiers zstd temporaires
+(`$TOKEN_API_REPLAY_DIR`, défaut le répertoire temporaire,
+`token-api-replay-<pid>/`) ; la fenêtre `[since_ms, until_ms)` est filtrée à
+la fusion sur `time.ms`. Préparer une heure de tous les tokens prend des
+minutes : cela se fait uniquement sur un pool dédié, hors des threads HTTP.
+Une requête n'attend jamais :
+
+- heure prête : `200`, la page (fusion ≈ 50 ms, sur le thread HTTP, 2 à la
+  fois au plus) ;
+- heure absente : elle est mise en file (une seule fois même si plusieurs
+  requêtes la demandent) et la réponse est immédiate :
+  `503 {"error":"replay_preparing","detail":{"hour":H,"retryAfterMs":N,"retryAfterSeconds":S}}`
+  (en-tête `Retry-After: S` ; N ≈ 2000, plus quand la file est longue). Une
+  page qui a déjà des items s'arrête à l'heure non prête (`nextCursor` sur
+  elle) ;
+- file pleine, ou déjà 2 fusions en cours :
+  `429 {"error":"replay_busy","detail":{"retryAfterMs":N,"retryAfterSeconds":S}}` ;
+- préparation échouée : `502 {"error":"replay_prepare_failed","detail":{"message":...}}`,
+  une seule fois (la requête suivante relance la préparation).
+
+Le client redemande après `retryAfterMs`. Pendant qu'une page est lue,
+l'heure suivante est préparée si le pool est libre.
 
 `GET /internal/v1/replay/price-signals?since_ms&until_ms&mints&mode&factor&duration_ms` :
 le moteur de signaux de prix, neuf, nourri de ce même flux sur une horloge
-simulée (6 h au plus ; une règle par token listé, une règle globale sans
-`mints`). Mêmes signaux que `/internal/v1/price-signals/events`, `instance:
-"replay"` (déterministe), 10 000 au plus (`truncated`).
+simulée : une règle par token listé. `mints` est **obligatoire** (1 à 100,
+sinon `400 invalid_parameter` `mints`), fenêtre de 6 h au plus. Même
+schéma : la première requête met le calcul en file (clé : tous les
+paramètres) et reçoit `503 replay_preparing` (ou `429 replay_busy`) ; la
+requête identique suivante reçoit `200` une fois le résultat prêt (`items`,
+`truncated`, `rules`, `window`, `simulatedUntilMs`, `coverage`, `workCost`),
+puis le résultat est oublié (gardé 10 min au plus, 4 résultats au plus).
+Mêmes signaux que `/internal/v1/price-signals/events`, `instance: "replay"`
+(déterministe), 10 000 au plus (`truncated`). Le calcul prépare lui-même les
+heures qu'il lit (même cache) et s'arrête au-delà de 10 min (`502
+replay_prepare_failed`).
 
-Coût et mesures : `examples/replay_cost.rs`.
+Réglages (variables d'environnement de token-api) :
+
+| Variable | Défaut | Rôle |
+| --- | --- | --- |
+| `TOKEN_API_REPLAY_THREADS` | 1 (max 2) | threads du pool de préparation |
+| `TOKEN_API_REPLAY_QUEUE` | 4 | travaux en attente au plus (au-delà : `429`) |
+| `TOKEN_API_REPLAY_CACHE_HOURS` | 12 | heures préparées gardées (fichiers supprimés à l'éviction, une fois plus lus) |
+| `TOKEN_API_REPLAY_DIR` | répertoire temporaire | fichiers des heures préparées |
+
+Les répertoires `token-api-replay-*` de processus terminés sont supprimés au
+démarrage de token-api ; les fichiers d'une préparation qui échoue sont
+supprimés aussitôt.
+
+Coût et mesures : `examples/replay_cost.rs` ; tenue en charge :
+`tests/replay_load.rs`.
 
 ## WebSocket
 

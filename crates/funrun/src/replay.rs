@@ -38,7 +38,7 @@ use crate::model::{
     random_id,
 };
 use crate::policy;
-use crate::upstream::{EventPage, MarketEvent, ReplayQuery};
+use crate::upstream::{EventPage, MarketEvent, REPLAY_WAIT, ReplayQuery};
 use crate::windows::VolumeWindows;
 
 const DAY_MS: i64 = 86_400_000;
@@ -74,6 +74,12 @@ pub struct ReplayLimits {
     pub max_deliveries: u64,
     /// Items per source page.
     pub page: u32,
+    /// Executions of all the replays of one account running at once
+    /// (deliveries and their children): the other
+    /// `parallel_executions - replay_parallel` slots stay for live work.
+    pub parallel: u32,
+    /// Longest wait for token-api to prepare history, per page.
+    pub source_wait_ms: u64,
 }
 
 impl Default for ReplayLimits {
@@ -81,7 +87,7 @@ impl Default for ReplayLimits {
         Self {
             concurrent: 2,
             per_day: 24,
-            global: 8,
+            global: 4,
             max_window_ms: 24 * HOUR_MS,
             all_tokens_window_ms: HOUR_MS,
             max_mints: 100,
@@ -89,6 +95,8 @@ impl Default for ReplayLimits {
             read_bytes: 8 << 30,
             max_deliveries: 50_000,
             page: 500,
+            parallel: 2,
+            source_wait_ms: 30 * 60_000,
         }
     }
 }
@@ -207,6 +215,9 @@ pub fn decode_request(
     if window > max {
         return Err(format!("window: at most {max} ms for this scope"));
     }
+    if subscription.trigger.is_price() && mints.is_none() {
+        return Err("mints: a priceVariation replay names its tokens (1 to 100)".into());
+    }
     if subscription.trigger.is_price() && window > MAX_PRICE_WINDOW_MS {
         return Err(format!(
             "window: at most {MAX_PRICE_WINDOW_MS} ms for priceVariation"
@@ -296,25 +307,30 @@ pub fn start(engine: &Arc<Engine>, account: &str, program: &str, body: Value) ->
 pub fn recover(engine: &Engine) -> Result<()> {
     engine.db.tx(|s| {
         for (account, mut record) in s.unfinished_replays()? {
-            record["status"] = "failed".into();
             record["endedAt"] = now_ms().into();
-            record["error"] = json!({"kind": "infrastructure", "code": "service_restarted",
-                "message": "The replay was interrupted by a restart: start it again"});
+            if record["status"] == "cancelling" {
+                record["status"] = "cancelled".into();
+            } else {
+                record["status"] = "failed".into();
+                record["error"] = json!({"kind": "infrastructure", "code": "service_restarted",
+                    "message": "The replay was interrupted by a restart: start it again"});
+            }
             s.put_replay(&account, &record)?;
         }
         Ok(())
     })
 }
 
-/// Cancels a replay and its executions; answers its record.
+/// Cancels a replay and its executions; answers its record. The replay is
+/// `cancelling` (and keeps its slot) until its driver has really stopped,
+/// then `cancelled`.
 pub fn cancel(engine: &Arc<Engine>, account: &str, id: &str) -> Result<Option<Value>> {
     let record = engine.db.tx(|s| {
         let Some(mut record) = s.replay(account, id)? else {
             return Ok(None);
         };
         if record["status"] == "running" {
-            record["status"] = "cancelled".into();
-            record["endedAt"] = now_ms().into();
+            record["status"] = "cancelling".into();
             s.put_replay(account, &record)?;
         }
         Ok(Some(record))
@@ -421,13 +437,14 @@ impl Run {
         }
     }
 
-    /// Delivers the pending gaps that start at or before `time`.
-    fn gaps_until(&mut self, time: i64) {
-        while self.gaps.front().is_some_and(|g| g.0 <= time) {
+    /// Delivers the pending gaps that start at or before `clock` (the
+    /// monotone simulated clock).
+    fn gaps_until(&mut self, clock: i64) {
+        while self.gaps.front().is_some_and(|g| g.0 <= clock) {
             let (from, to, reason) = self.gaps.pop_front().unwrap();
             self.pending.push_back(Pending {
                 event: gap_event(reason, from, to, self.seq),
-                time: from,
+                time: from.max(self.clock),
                 gap: true,
             });
             // The next event is not `seq + 1`: the window index restarts, as
@@ -464,10 +481,9 @@ impl Run {
         self.gaps = gaps.into();
     }
 
-    /// Turns one history item into its deliveries (live classification).
-    fn ingest(&mut self, mut item: Value) -> std::result::Result<(), String> {
-        let time = item["time"]["ms"].as_i64().unwrap_or(self.clock);
-        self.gaps_until(time);
+    /// Numbers one history item and completes it as the live publication
+    /// would (since-creation total, `signalEligible`).
+    fn publication(&mut self, mut item: Value) -> std::result::Result<(MarketEvent, bool), String> {
         let create = item
             .as_object_mut()
             .and_then(|o| o.remove("replayCreate"))
@@ -505,47 +521,85 @@ impl Run {
             item["signalEligible"] = true.into();
         }
         let event = MarketEvent::decode(item).map_err(|e| format!("history item: {e}"))?;
+        Ok((event, fallback))
+    }
+
+    /// Classifies a run of publications without a gap between them, as live
+    /// classifies a page (`events::classify_page`), and queues the deliveries
+    /// at their simulated times.
+    fn classify(&mut self, run: Vec<(MarketEvent, bool, i64)>) {
+        if run.is_empty() {
+            return;
+        }
+        let meta: HashMap<i64, (bool, i64)> = run
+            .iter()
+            .map(|(e, f, t)| (e.publish_seq, (*f, *t)))
+            .collect();
+        let events: Vec<MarketEvent> = run.into_iter().map(|(e, _, _)| e).collect();
+        self.count("eventsRead", events.len() as u64);
         if let Some(index) = &mut self.windows {
             index.ingest(&EventPage {
-                head_seq: self.seq,
+                head_seq: events.last().map_or(0, |e| e.publish_seq),
                 oldest_seq: 0,
-                items: vec![event.clone()],
+                items: events.clone(),
                 scanned_seq: None,
                 stream_losses: None,
             });
         }
-        self.clock = self.clock.max(time);
-        self.count("eventsRead", 1);
-        let classified = crate::events::classify_market(
+        let classified = crate::events::classify_page(
             &self.request.subscription.trigger,
-            &event,
+            events,
             self.windows.as_ref(),
         );
-        for mut e in classified {
-            if fallback {
-                e["orderFallback"] = true.into();
-                self.count("orderFallbacks", 1);
+        for (seq, out) in classified {
+            let (fallback, time) = meta[&seq];
+            for mut e in out {
+                let gap = e["kind"] == "gap";
+                if fallback && !gap {
+                    e["orderFallback"] = true.into();
+                    self.count("orderFallbacks", 1);
+                }
+                self.pending.push_back(Pending {
+                    event: e,
+                    time,
+                    gap,
+                });
             }
-            self.pending.push_back(Pending {
-                event: e,
-                time,
-                gap: false,
-            });
         }
+    }
+
+    /// One page of history: gaps placed on the monotone simulated clock,
+    /// publications classified between them.
+    fn ingest_page(&mut self, items: Vec<Value>) -> std::result::Result<(), String> {
+        let times = monotone_clock(
+            &items
+                .iter()
+                .map(|i| i["time"]["ms"].as_i64())
+                .collect::<Vec<_>>(),
+            self.clock,
+        );
+        let mut run = Vec::new();
+        for (item, clock) in items.into_iter().zip(times) {
+            if self.gaps.front().is_some_and(|g| g.0 <= clock) {
+                self.classify(std::mem::take(&mut run));
+                self.gaps_until(clock);
+            }
+            self.clock = clock;
+            let (event, fallback) = self.publication(item)?;
+            run.push((event, fallback, clock));
+        }
+        self.classify(run);
         Ok(())
     }
 
     /// Reads one more page of the source.
     async fn fetch(&mut self, engine: &Engine) -> Result<()> {
         let page_size = engine.options.replay.page;
-        let batch = engine.options.delivery_batch.max(1) as i64;
         match std::mem::replace(&mut self.source, Source::Done) {
             Source::Done => {}
+            // One tick per delivery, as live sends it when on time.
             Source::Interval { mut next, every } => {
-                for _ in 0..batch {
-                    if next >= self.request.until_ms {
-                        break;
-                    }
+                if next < self.request.until_ms {
                     self.pending.push_back(Pending {
                         event: json!({"kind": "interval", "scheduledAt": next}),
                         time: next,
@@ -570,16 +624,26 @@ impl Run {
                 };
                 let rule = json!({"mode": mode, "factor": factor, "durationMs": duration_ms});
                 let query = self.query(None, 0);
-                let page = with_retries(|| engine.upstream.replay_prices(&query, &rule)).await?;
+                let page = self
+                    .with_retries(engine, || engine.upstream.replay_prices(&query, &rule))
+                    .await?;
                 self.charge_history(engine, &page)?;
                 self.plan_gaps(&page);
-                for item in page["items"].as_array().cloned().unwrap_or_default() {
-                    let time = item["observedAtMs"]
-                        .as_i64()
-                        .or_else(|| item["coverageSinceMs"].as_i64())
-                        .unwrap_or(self.clock);
+                let items = page["items"].as_array().cloned().unwrap_or_default();
+                let times = monotone_clock(
+                    &items
+                        .iter()
+                        .map(|i| {
+                            i["observedAtMs"]
+                                .as_i64()
+                                .or_else(|| i["coverageSinceMs"].as_i64())
+                        })
+                        .collect::<Vec<_>>(),
+                    self.clock,
+                );
+                for (item, time) in items.into_iter().zip(times) {
                     self.gaps_until(time);
-                    self.clock = self.clock.max(time);
+                    self.clock = time;
                     self.count("eventsRead", 1);
                     let after = item["publishSeq"].as_i64().unwrap_or(1) - 1;
                     let event = match item["type"].as_str() {
@@ -615,7 +679,9 @@ impl Run {
             }
             Source::Market { cursor, first } => {
                 let query = self.query(cursor, page_size);
-                let page = with_retries(|| engine.upstream.replay_events(&query)).await?;
+                let page = self
+                    .with_retries(engine, || engine.upstream.replay_events(&query))
+                    .await?;
                 self.charge_history(engine, &page)?;
                 if first {
                     self.plan_gaps(&page);
@@ -627,10 +693,8 @@ impl Run {
                         }
                     }
                 }
-                for item in page["items"].as_array().cloned().unwrap_or_default() {
-                    self.ingest(item)
-                        .map_err(|e| fault_msg(Kind::Infrastructure, "invalid_history", &e))?;
-                }
+                self.ingest_page(page["items"].as_array().cloned().unwrap_or_default())
+                    .map_err(|e| fault_msg(Kind::Infrastructure, "invalid_history", &e))?;
                 match page["nextCursor"].as_str() {
                     Some(c) => {
                         self.source = Source::Market {
@@ -658,38 +722,109 @@ impl Run {
     }
 
     /// The next delivery: up to `batch` events, in order.
-    fn take(&mut self, batch: usize) -> (Vec<Value>, i64) {
-        let mut events = Vec::new();
-        let mut clock = self.clock;
-        while events.len() < batch
+    fn take(&mut self, batch: usize) -> Vec<Pending> {
+        let mut taken = Vec::new();
+        while taken.len() < batch
             && let Some(p) = self.pending.pop_front()
         {
-            clock = p.time;
-            if !p.gap {
-                self.count("eventsDelivered", 1);
-            }
-            events.push(p.event);
+            taken.push(p);
         }
-        (events, clock)
+        taken
+    }
+
+    /// Stops the replay when it was cancelled or used its read budget: checked
+    /// before every source request and between its retries.
+    fn check(&self, engine: &Engine) -> Result<()> {
+        let record = engine
+            .db
+            .read(|s| s.replay(&self.account, &self.id))?
+            .ok_or_else(|| fault(Kind::Program, "replay_not_found"))?;
+        if record["status"] != "running" {
+            return Err(fault(Kind::Program, STOPPED).into());
+        }
+        let limits = &engine.options.replay;
+        let usage = &record["usage"];
+        let read = usage["readBytes"].as_u64().unwrap_or(0)
+            + self.progress["historyReadBytes"].as_u64().unwrap_or(0);
+        if usage["cpuMs"].as_f64().unwrap_or(0.0) >= limits.cpu_ms as f64
+            || read >= limits.read_bytes
+        {
+            return Err(fault_msg(
+                Kind::Limit,
+                "replay_budget_exhausted",
+                "The replay used its CPU or read budget",
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// One source request: outages retried a few times, "come back later"
+    /// answers waited out (up to `source_wait_ms`), the replay checked first.
+    async fn with_retries<F, Fut>(&self, engine: &Engine, mut call: F) -> Result<Value>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<Value, crate::error::Fault>>,
+    {
+        let mut attempt = 0;
+        let mut waited = 0u64;
+        loop {
+            self.check(engine)?;
+            match call().await {
+                Ok(v) => return Ok(v),
+                Err(f) if f.0.code == REPLAY_WAIT => {
+                    let ms =
+                        f.0.message
+                            .parse::<u64>()
+                            .unwrap_or(2_000)
+                            .clamp(100, 10_000);
+                    if waited >= engine.options.replay.source_wait_ms {
+                        return Err(fault_msg(
+                            Kind::Infrastructure,
+                            "replay_source_timeout",
+                            "token-api did not prepare the history in time",
+                        )
+                        .into());
+                    }
+                    waited += ms;
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+                Err(f) if f.kind() == Kind::Infrastructure && attempt < 4 => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+                }
+                Err(f) => return Err(Error::Fault(f)),
+            }
+        }
     }
 }
 
-async fn with_retries<F, Fut>(mut call: F) -> Result<Value>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = std::result::Result<Value, crate::error::Fault>>,
-{
-    let mut attempt = 0;
-    loop {
-        match call().await {
-            Ok(v) => return Ok(v),
-            Err(f) if f.kind() == Kind::Infrastructure && attempt < 4 => {
-                attempt += 1;
-                tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
-            }
-            Err(f) => return Err(Error::Fault(f)),
+/// Code of the internal stop of a cancelled replay.
+const STOPPED: &str = "replay_stopped";
+
+/// A non-decreasing simulated clock for items in replay order: each item's
+/// clock is the earliest time of the items left in the page (so a gap is
+/// never delivered before an event that happened before it), never before
+/// `start`; items without a time take the previous clock.
+fn monotone_clock(times: &[Option<i64>], start: i64) -> Vec<i64> {
+    let mut suffix = vec![i64::MAX; times.len()];
+    let mut min = i64::MAX;
+    for (i, t) in times.iter().enumerate().rev() {
+        if let Some(t) = t {
+            min = min.min(*t);
         }
+        suffix[i] = min;
     }
+    let mut clock = start;
+    suffix
+        .into_iter()
+        .map(|m| {
+            if m != i64::MAX {
+                clock = clock.max(m);
+            }
+            clock
+        })
+        .collect()
 }
 
 enum Outcome {
@@ -699,13 +834,21 @@ enum Outcome {
 
 async fn drive(engine: Arc<Engine>, account: String, id: String, request: ReplayRequest) {
     let mut run = Run::new(account.clone(), id.clone(), request);
-    let outcome = run_replay(&engine, &mut run).await;
+    let outcome = match run_replay(&engine, &mut run).await {
+        Err(Error::Fault(f)) if f.0.code == STOPPED => Ok(Outcome::Stopped),
+        other => other,
+    };
     let ended = now_ms();
     let result = engine.db.tx(|s| {
         let Some(mut record) = s.replay(&account, &id)? else {
             return Ok(());
         };
         merge_progress(&mut record, &run);
+        // The driver has stopped: the slot of a cancelled replay is free now.
+        if record["status"] == "cancelling" {
+            record["status"] = "cancelled".into();
+            record["endedAt"] = ended.into();
+        }
         if record["status"] == "running" {
             match &outcome {
                 Ok(Outcome::Finished) => record["status"] = "succeeded".into(),
@@ -772,7 +915,11 @@ fn delivery_failed(engine: &Engine, account: &str, id: &str) -> Result<Option<St
 
 async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
     let limits = engine.options.replay.clone();
-    let batch = engine.options.delivery_batch.max(1) as usize;
+    // `interval`: one tick per delivery, as live.
+    let batch = match run.request.subscription.trigger {
+        Trigger::Interval { .. } => 1,
+        _ => engine.options.delivery_batch.max(1) as usize,
+    };
     let mut changes = engine.subscribe_changes();
     let mut last: Option<String> = None;
     let (account, id) = (run.account.clone(), run.id.clone());
@@ -801,20 +948,9 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
             )
             .into());
         }
-        let usage = &record["usage"];
-        let read = usage["readBytes"].as_u64().unwrap_or(0)
-            + run.progress["historyReadBytes"].as_u64().unwrap_or(0);
-        if usage["cpuMs"].as_f64().unwrap_or(0.0) >= limits.cpu_ms as f64
-            || read >= limits.read_bytes
-        {
-            return Err(fault_msg(
-                Kind::Limit,
-                "replay_budget_exhausted",
-                "The replay used its CPU or read budget",
-            )
-            .into());
-        }
+        run.check(engine)?;
         while run.pending.len() < batch && !matches!(run.source, Source::Done) {
+            run.check(engine)?;
             run.fetch(engine).await?;
         }
         if run.done() {
@@ -832,7 +968,9 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
             )
             .into());
         }
-        let (events, clock) = run.take(batch);
+        let taken = run.take(batch);
+        let clock = taken.last().map_or(run.clock, |p| p.time);
+        let events: Vec<Value> = taken.iter().map(|p| p.event.clone()).collect();
         let args = json!({"kind": "events", "subscription": run.request.name, "events": events,
             "replay": {"id": id, "delivery": deliveries + 1, "clockMs": clock,
                 "sinceMs": run.request.since_ms, "untilMs": run.request.until_ms,
@@ -861,6 +999,8 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
                 now_ms(),
             ))?;
             run.count("deliveries", 1);
+            let delivered = taken.iter().filter(|p| !p.gap).count() as u64;
+            run.count("eventsDelivered", delivered);
             merge_progress(&mut record, run);
             record["lastExecution"] = job_id.clone().into();
             s.put_replay(&account, &record)?;
@@ -871,19 +1011,9 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
             Ok(false) => return Ok(Outcome::Stopped),
             // The account's queue is full: wait for room, the delivery is retried.
             Err(Error::Fault(f)) if f.0.code == "service_capacity" => {
-                let events = args["events"].as_array().cloned().unwrap_or_default();
-                let delivered = events.iter().filter(|e| e["kind"] != "gap").count() as u64;
-                let counted = run.progress["eventsDelivered"].as_u64().unwrap_or(0);
-                run.progress["eventsDelivered"] = counted.saturating_sub(delivered).into();
-                for (i, e) in events.into_iter().enumerate() {
-                    run.pending.insert(
-                        i,
-                        Pending {
-                            gap: e["kind"] == "gap",
-                            event: e,
-                            time: clock,
-                        },
-                    );
+                // Each event keeps its own simulated time.
+                for (i, p) in taken.into_iter().enumerate() {
+                    run.pending.insert(i, p);
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 continue;

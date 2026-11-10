@@ -121,7 +121,14 @@ pub(crate) fn classify_page(
     for event in events {
         let seq = event.publish_seq;
         let out = match (trigger, trigger_kind(trigger), windows) {
-            (Trigger::PoolEvent { mint, events: kinds }, _, _) => match event.pool_kind() {
+            (
+                Trigger::PoolEvent {
+                    mint,
+                    events: kinds,
+                },
+                _,
+                _,
+            ) => match event.pool_kind() {
                 Some(kind)
                     if mint.as_deref().is_none_or(|m| m == event.mint())
                         && kinds.as_ref().is_none_or(|k| k.iter().any(|w| w == kind)) =>

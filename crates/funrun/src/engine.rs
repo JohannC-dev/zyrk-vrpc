@@ -713,13 +713,21 @@ impl Engine {
                     break;
                 }
                 let mut running: HashMap<String, usize> = HashMap::new();
+                let mut replaying: HashMap<String, usize> = HashMap::new();
                 for a in state.active.values() {
                     *running.entry(a.job.account.clone()).or_default() += 1;
+                    if a.job.replay.is_some() {
+                        *replaying.entry(a.job.account.clone()).or_default() += 1;
+                    }
                 }
                 let deploying = self.deploying_set().clone();
                 let pool = self.pool.clone();
+                let replay_parallel = self.options.replay.parallel as usize;
                 state.turns.next(&mut queues, |job: &Job| {
                     running.get(&job.account).copied().unwrap_or(0) < parallel
+                        // Replays (deliveries and children) share a few slots.
+                        && (job.replay.is_none()
+                            || replaying.get(&job.account).copied().unwrap_or(0) < replay_parallel)
                         && !deploying.contains(&(job.account.clone(), job.program.clone()))
                         && pool.can_host(&job.account)
                 })
@@ -747,8 +755,14 @@ impl Engine {
                 .values()
                 .filter(|a| a.job.account == job.account)
                 .count();
+            let replaying = state
+                .active
+                .values()
+                .filter(|a| a.job.account == job.account && a.job.replay.is_some())
+                .count();
             if state.stopping
                 || busy >= parallel
+                || (job.replay.is_some() && replaying >= self.options.replay.parallel as usize)
                 || state.active.len() >= self.options.max_running
                 || self.is_deploying(&job.account, &job.program)
             {
