@@ -32,8 +32,18 @@ chaîne finalisée a sauté (140 lignes sur 5 h, `notFinalized`).
   l'heure après 15 min (reprise à la passe suivante) ;
 - un slot n'est déclaré sans bloc que si `getSlot` (finalisé) dépasse la fin
   de la plage de 75 slots (~30 s de marge après les ~13 s de finalisation).
-  Une réponse trop creuse (moins de la moitié des slots d'une plage d'au
-  moins 64 slots) est refusée : c'est un nœud qui n'a pas cet historique ;
+  Une réponse incomplète est refusée (RPC suivant) : trop creuse (moins de
+  la moitié des slots d'une plage d'au moins 64 slots), ou plus de 64 slots
+  de suite sans bloc au début, à la fin ou au milieu (nœud en retard derrière
+  un équilibreur, bord de l'historique de PublicNode, trou). Un leader tient
+  4 slots : un leader absent laisse 4 slots vides, deux de suite 8 ; 64 slots,
+  c'est 16 leaders d'affilée (~26 s sans bloc), seule une chaîne arrêtée fait
+  ça. Chaque plage est élargie de 32 slots de chaque côté (même une plage d'un
+  slot est contrôlée), et un RPC dont `getFirstAvailableBlock` est après la
+  plage n'est pas interrogé. Enfin, une heure où plus de 1 % des lignes (et
+  plus de 200) seraient `notFinalized` n'est pas écrite (mesuré : 74 au plus
+  par heure) : elle est refaite à la passe suivante, en commençant par un
+  autre RPC. Les journaux ne donnent que l'hôte des URL ;
 - résultat dans le même `order.t2` : chaque ligne d'un slot finalisé a
   `unknownNotCovered` (pas d'index de transaction), les autres
   `notFinalized` ; pas d'heures de bloc ; `mode: "finality"` dans les

@@ -582,12 +582,24 @@ fn corrupt_order_files_never_panic() {
 /// A fake JSON-RPC node: `blocks` are the finalized slots it knows, `head`
 /// its finalized slot; `busy` answers 429 to everything.
 fn fake_rpc(head: u64, blocks: Vec<u64>, busy: bool) -> (String, std::thread::JoinHandle<()>) {
+    fake_rpc_from(head, blocks, busy, None)
+}
+
+/// `fake_rpc` whose `getFirstAvailableBlock` answers `floor` (an error
+/// without).
+fn fake_rpc_from(
+    head: u64,
+    blocks: Vec<u64>,
+    busy: bool,
+    floor: Option<u64>,
+) -> (String, std::thread::JoinHandle<()>) {
     fake_portal(move |_, q| {
         if busy {
             return (429, String::new(), false);
         }
         let result = match q["method"].as_str() {
             Some("getSlot") => json!(head),
+            Some("getFirstAvailableBlock") if floor.is_some() => json!(floor),
             Some("getBlocks") => {
                 let (a, b) = (
                     q["params"][0].as_u64().unwrap(),
@@ -681,9 +693,127 @@ fn finality_splits_ranges_longer_than_one_request() {
     let (url, h) = fake_rpc(end + 1000, blocks, false);
     let mut src = rpcs(vec![url.clone()]);
     assert_eq!(src.finalized_blocks(0, end).unwrap().len() as u64, end + 1);
-    // getSlot, then two getBlocks.
-    assert_eq!((src.stats.requests, src.stats.slots_checked), (3, end + 1));
+    // getSlot, getFirstAvailableBlock once, then two getBlocks; the range
+    // asked is widened by PAD at the end (none before slot 0).
+    assert_eq!(
+        (src.stats.requests, src.stats.slots_checked),
+        (4, end + 1 + finality::PAD)
+    );
     stop(&url, h);
+}
+
+/// Real trades of slots a node did not return are never called skipped: a
+/// partial answer (lagging node, pruned edge, hole) is refused and the next
+/// RPC asked.
+#[test]
+fn finality_refuses_partial_answers() {
+    let all: Vec<u64> = (900..1300).collect();
+    let without = |lo: u64, hi: u64| -> Vec<u64> {
+        all.iter().copied().filter(|s| !(lo..hi).contains(s)).collect()
+    };
+    let cases = [
+        // A node behind (load balancer): nothing after 1150.
+        ("lagging", without(1150, 1300)),
+        // The edge of a pruned history: nothing before 1100.
+        ("pruned", without(900, 1100)),
+        // A hole of 80 slots (more than MAX_GAP) inside the range.
+        ("hole", without(1050, 1130)),
+    ];
+    for (what, partial) in cases {
+        let (bad, h1) = fake_rpc(10_000, partial, false);
+        let mut src = rpcs(vec![bad.clone()]);
+        assert!(src.finalized_blocks(1000, 1199).is_err(), "{what} accepted");
+        let (good, h2) = fake_rpc(10_000, all.clone(), false);
+        let mut src = rpcs(vec![bad.clone(), good.clone()]);
+        assert_eq!(
+            src.finalized_blocks(1000, 1199).unwrap(),
+            (1000..1200).collect::<Vec<_>>(),
+            "{what}"
+        );
+        stop(&bad, h1);
+        stop(&good, h2);
+    }
+    // Leader-sized skips (4 or 8 slots in a row) are fine.
+    let skips: Vec<u64> = all
+        .iter()
+        .copied()
+        .filter(|s| !(1040..1044).contains(s) && !(1100..1108).contains(s))
+        .collect();
+    let (url, h) = fake_rpc(10_000, skips.clone(), false);
+    let mut src = rpcs(vec![url.clone()]);
+    let got = src.finalized_blocks(1000, 1199).unwrap();
+    assert_eq!(got.len(), 200 - 12);
+    stop(&url, h);
+}
+
+#[test]
+fn finality_widens_a_one_slot_range() {
+    // A node without that history answers an empty list: for one slot that
+    // looked like a skipped slot (a real trade flagged notFinalized).
+    let (empty, h1) = fake_rpc(10_000, vec![], false);
+    let mut src = rpcs(vec![empty.clone()]);
+    assert!(src.finalized_blocks(1050, 1050).is_err());
+    let rows = vec![RowKeys::of(
+        0,
+        &json!({"block": 1050, "pool": "pump", "action": "buy"}),
+    )];
+    assert!(hour::order_rows(&rows, &mut src, &mut MatchStats::default()).is_err());
+    // A real skipped slot among its neighbours is still found.
+    let blocks: Vec<u64> = (1000..1100).filter(|s| *s != 1050).collect();
+    let (good, h2) = fake_rpc(10_000, blocks, false);
+    let mut src = rpcs(vec![good.clone()]);
+    assert_eq!(src.finalized_blocks(1050, 1050).unwrap(), Vec::<u64>::new());
+    assert_eq!(src.finalized_blocks(1049, 1049).unwrap(), vec![1049]);
+    assert_eq!(src.stats.slots_checked, 2 * (2 * finality::PAD + 1));
+    stop(&empty, h1);
+    stop(&good, h2);
+}
+
+#[test]
+fn finality_skips_a_node_whose_history_starts_later() {
+    let all: Vec<u64> = (900..1300).collect();
+    // Claims the range in getBlocks, but says its ledger starts at 5000.
+    let (pruned, h1) = fake_rpc_from(10_000, all.clone(), false, Some(5000));
+    let (good, h2) = fake_rpc_from(10_000, all, false, Some(0));
+    let mut src = rpcs(vec![pruned.clone(), good.clone()]);
+    assert_eq!(src.finalized_blocks(1000, 1199).unwrap().len(), 200);
+    assert!(src.stats.retries >= 1);
+    // Alone, it is never used, though its getBlocks would answer.
+    let mut src = rpcs(vec![pruned.clone()]);
+    assert!(src.finalized_blocks(1000, 1199).is_err());
+    stop(&pruned, h1);
+    stop(&good, h2);
+}
+
+#[test]
+fn an_hour_with_too_many_not_finalized_rows_is_refused() {
+    let mut s = MatchStats {
+        rows: 1_000_000,
+        not_finalized: 74,
+        ..Default::default()
+    };
+    assert!(hour::check_not_finalized(&s).is_ok());
+    s.not_finalized = 10_001;
+    assert!(hour::check_not_finalized(&s).is_err());
+    // Small hours: up to MAX_NOT_FINALIZED_ROWS.
+    let s = MatchStats {
+        rows: 300,
+        not_finalized: 250,
+        ..Default::default()
+    };
+    assert!(hour::check_not_finalized(&s).is_err());
+}
+
+#[test]
+fn finality_logs_only_the_host_of_an_rpc_url() {
+    assert_eq!(
+        finality::host_of("https://user:key@rpc.example.com/v1/SECRETKEY?api-key=x"),
+        "https://rpc.example.com"
+    );
+    assert_eq!(
+        finality::host_of("http://127.0.0.1:8899"),
+        "http://127.0.0.1:8899"
+    );
 }
 
 /// One raw HTTP exchange per connection: the request (head, JSON body) to

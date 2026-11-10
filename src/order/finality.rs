@@ -6,10 +6,15 @@
 //! `getBlocks(start, end)` lists the confirmed slots of a range (up to
 //! 500,000 slots per request), so one stored hour (~9,000 slots) costs a
 //! request or two. The slots are only trusted when `getSlot` (finalized) is
-//! at or past the range end, and when the answer is dense enough to be a real
-//! answer (a node missing that history answers an empty or short list). Each
-//! URL is tried in turn (PublicNode first); overloads and errors move to the
-//! next one, a full round without answer waits before the next round.
+//! at or past the range end, and when the answer looks complete: dense enough
+//! (a node missing that history answers an empty or short list), no run of
+//! more than [`MAX_GAP`] slots without block at its start, its end or inside
+//! (a lagging node behind a load balancer, the edge of a pruned history), and
+//! a range not older than the URL's `getFirstAvailableBlock`. Short ranges are
+//! widened by [`PAD`] slots on each side so these checks always apply. Each
+//! URL is tried in turn (PublicNode first); overloads, errors and refused
+//! answers move to the next one, a full round without answer waits before the
+//! next round.
 //!
 //! The order file written from this source holds only finality: every row
 //! of a finalized slot gets `UNKNOWN_NOT_COVERED` (no transaction index),
@@ -39,6 +44,19 @@ const DENSE_FROM: u64 = 64;
 /// Slots the finalized head must be past the range end (~30 s beyond the
 /// ~13 s finalization) before a slot without block is called skipped.
 pub const MARGIN: u64 = 75;
+/// Longest run of consecutive slots without block an answer may have. A
+/// leader holds 4 slots, so a skipped leader leaves 4 empty slots, two in a
+/// row 8; mainnet skips a few percent of slots, mostly alone or by leader
+/// (runs over ~12 are rare). 64 slots is 16 leaders in a row (~26 s without
+/// any block): only a halted chain does that, where a node missing part of
+/// the history leaves runs of thousands.
+pub const MAX_GAP: u64 = 64;
+/// Slots added on each side of a range, so even a one-slot range is checked
+/// for density and gaps (at least `2 * PAD + 1` >= [`DENSE_FROM`] slots).
+pub const PAD: u64 = 32;
+/// How long a URL's `getFirstAvailableBlock` is trusted (PublicNode prunes
+/// continuously).
+const FLOOR_TTL: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct FinalityStats {
@@ -57,6 +75,8 @@ pub struct Rpcs {
     ranges: Vec<u64>,
     /// The URL tried first (the last one that answered).
     current: usize,
+    /// Per URL, its `getFirstAvailableBlock` (None: unknown) and when asked.
+    floors: Vec<Option<(Option<u64>, Instant)>>,
     /// Least time between two requests (politeness on free endpoints).
     pub interval: Duration,
     last: Option<Instant>,
@@ -85,6 +105,7 @@ impl Rpcs {
         Ok(Rpcs {
             agent,
             ranges: vec![MAX_RANGE; urls.len()],
+            floors: vec![None; urls.len()],
             urls,
             current: 0,
             interval: Duration::from_millis(250),
@@ -134,11 +155,42 @@ impl Rpcs {
         v.get("result").cloned().context("no result")
     }
 
+    /// The URL as logged: its host only (a keyed RPC URL keeps its key in
+    /// the path or the query).
+    fn label(&self, i: usize) -> String {
+        host_of(&self.urls[i])
+    }
+
+    /// First slot URL `i` still has (`getFirstAvailableBlock`), asked at
+    /// most every [`FLOOR_TTL`]; None when the node does not say.
+    fn floor(&mut self, i: usize) -> Option<u64> {
+        if let Some((f, at)) = self.floors[i]
+            && at.elapsed() < FLOOR_TTL
+        {
+            return f;
+        }
+        let url = self.urls[i].clone();
+        let f = self
+            .call_one(&url, "getFirstAvailableBlock", &json!([]))
+            .ok()
+            .and_then(|v| v.as_u64());
+        self.floors[i] = Some((f, Instant::now()));
+        f
+    }
+
+    /// The next call starts with another URL (the current one gave a
+    /// suspicious answer).
+    pub fn rotate(&mut self) {
+        self.current = (self.current + 1) % self.urls.len();
+    }
+
     /// `call_one` over the URLs in turn until one answers with something
-    /// `check` accepts; `params` and `check` get the range of the URL.
+    /// `check` accepts; `params` and `check` get the range of the URL. With
+    /// `from`, a URL whose history starts after it is skipped.
     fn call<T>(
         &mut self,
         method: &str,
+        from: Option<u64>,
         params: impl Fn(u64) -> Value,
         check: impl Fn(&Value, u64) -> Result<T>,
     ) -> Result<T> {
@@ -147,6 +199,18 @@ impl Rpcs {
         loop {
             for k in 0..self.urls.len() {
                 let i = (self.current + k) % self.urls.len();
+                if let Some(from) = from
+                    && let Some(floor) = self.floor(i)
+                    && floor > from
+                {
+                    self.stats.retries += 1;
+                    eprintln!(
+                        "finality: RPC {} ({}) starts at slot {floor}, after {from}; next RPC",
+                        i + 1,
+                        self.label(i)
+                    );
+                    continue;
+                }
                 let (url, range) = (self.urls[i].clone(), self.ranges[i]);
                 match self
                     .call_one(&url, method, &params(range))
@@ -162,7 +226,12 @@ impl Rpcs {
                             // Timeout or cut connection: ask less next time.
                             self.ranges[i] = (range / 4).max(MIN_RANGE);
                         }
-                        eprintln!("finality: {url} {method}: {e:#}; next RPC");
+                        eprintln!(
+                            "finality: RPC {} ({}) {method}: {}; next RPC",
+                            i + 1,
+                            self.label(i),
+                            redact(&format!("{e:#}"), &url)
+                        );
                     }
                 }
             }
@@ -180,26 +249,39 @@ impl Rpcs {
     pub fn finalized_slot(&mut self) -> Result<u64> {
         self.call(
             "getSlot",
+            None,
             |_| json!([{"commitment": "finalized"}]),
             |v, _| v.as_u64().context("slot"),
         )
     }
 
     /// Slots of `from..=to` with a finalized block. Fails while `to` is not
-    /// finalized yet: a slot is never called skipped before that.
+    /// finalized yet: a slot is never called skipped before that. The range
+    /// asked is `from - PAD ..= to + PAD`, so every answer, even for one
+    /// slot, is checked by [`check_answer`].
     pub fn finalized_blocks(&mut self, from: u64, to: u64) -> Result<Vec<u64>> {
         ensure!(from <= to, "empty range");
+        let (qa, qb) = (from.saturating_sub(PAD), to + PAD);
         let head = self.finalized_slot()?;
         ensure!(
-            head >= to + MARGIN,
+            head >= qb + MARGIN,
             "slot {to} is not finalized yet (finalized head {head})"
         );
         let mut out = Vec::new();
-        let mut a = from;
-        while a <= to {
-            let end = |range: u64| to.min(a + range - 1);
+        let mut a = qa;
+        while a <= qb {
+            // Never a last piece too short to be checked for density.
+            let end = |range: u64| {
+                let e = qb.min(a + range - 1);
+                if e < qb && qb - e < DENSE_FROM {
+                    qb - DENSE_FROM
+                } else {
+                    e
+                }
+            };
             let (b, slots) = self.call(
                 "getBlocks",
+                Some(a),
                 |range| json!([a, end(range), {"commitment": "finalized"}]),
                 |v, range| {
                     let b = end(range);
@@ -209,26 +291,74 @@ impl Rpcs {
                         .iter()
                         .map(|x| x.as_u64().context("slot"))
                         .collect::<Result<_>>()?;
-                    ensure!(
-                        s.iter().all(|x| (a..=b).contains(x)) && s.windows(2).all(|w| w[0] < w[1]),
-                        "slots out of range or unsorted"
-                    );
-                    let len = b - a + 1;
-                    ensure!(
-                        len < DENSE_FROM || s.len() as u64 * 2 >= len,
-                        "only {} blocks in {len} slots: history missing on this node",
-                        s.len()
-                    );
+                    check_answer(a, b, &s)?;
                     Ok((b, s))
                 },
             )?;
             self.stats.slots_checked += b - a + 1;
             self.stats.slots_without_block += b - a + 1 - slots.len() as u64;
-            out.extend(slots);
+            out.extend(slots.into_iter().filter(|s| (from..=to).contains(s)));
             a = b + 1;
         }
         Ok(out)
     }
+}
+
+/// Refuses a `getBlocks(a, b)` answer that does not look complete: out of
+/// range or unsorted, too sparse (at least [`DENSE_FROM`] slots, under half
+/// with a block), or with more than [`MAX_GAP`] slots in a row without block
+/// after `a`, before `b` or between two blocks. `b` is already finalized (the
+/// caller checked the head), so a missing end is the node's, not the chain's.
+pub fn check_answer(a: u64, b: u64, s: &[u64]) -> Result<()> {
+    ensure!(
+        s.iter().all(|x| (a..=b).contains(x)) && s.windows(2).all(|w| w[0] < w[1]),
+        "slots out of range or unsorted"
+    );
+    let len = b - a + 1;
+    ensure!(
+        len < DENSE_FROM || s.len() as u64 * 2 >= len,
+        "only {} blocks in {len} slots: history missing on this node",
+        s.len()
+    );
+    let (first, last) = match (s.first(), s.last()) {
+        (Some(&f), Some(&l)) => (f, l),
+        _ => {
+            ensure!(len <= MAX_GAP, "no block in {len} slots ({a}..={b})");
+            return Ok(());
+        }
+    };
+    ensure!(
+        first - a <= MAX_GAP,
+        "first block {first} is {} slots after {a}: history missing on this node",
+        first - a
+    );
+    ensure!(
+        b - last <= MAX_GAP,
+        "last block {last} is {} slots before {b}: node behind or history missing",
+        b - last
+    );
+    if let Some(w) = s.windows(2).find(|w| w[1] - w[0] - 1 > MAX_GAP) {
+        bail!(
+            "{} slots without block between {} and {}: hole in this node's history",
+            w[1] - w[0] - 1,
+            w[0],
+            w[1]
+        );
+    }
+    Ok(())
+}
+
+/// `scheme://host[:port]` of a URL, without path, query or credentials.
+pub fn host_of(url: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("", url));
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or(host);
+    format!("{scheme}://{host}")
+}
+
+/// An error message with the full URL (ureq writes it) cut to its host.
+fn redact(msg: &str, url: &str) -> String {
+    msg.replace(url, &host_of(url))
 }
 
 impl hour::BlockSource for Rpcs {
@@ -261,5 +391,8 @@ impl hour::BlockSource for Rpcs {
     }
     fn finality_only(&self) -> bool {
         true
+    }
+    fn distrust(&mut self) {
+        self.rotate();
     }
 }

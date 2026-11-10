@@ -29,6 +29,33 @@ pub trait BlockSource {
     /// Whether the next ranges need the transactions' signatures (some rows
     /// still have theirs). A source that always has them ignores it.
     fn want_signatures(&mut self, _on: bool) {}
+    /// The last answer looked wrong (see [`check_not_finalized`]): the next
+    /// try should ask elsewhere if the source can.
+    fn distrust(&mut self) {}
+}
+
+/// Most rows of an hour that may be `NOT_FINALIZED` before its order file is
+/// refused: [`MAX_NOT_FINALIZED_SHARE`] of the rows, and never fewer than
+/// this. Measured 10 November: 140 rows over 5 hours (4.8 million rows), at
+/// most 74 in one hour, 0.003 %.
+pub const MAX_NOT_FINALIZED_ROWS: u64 = 200;
+/// 1 %: three hundred times the share measured.
+pub const MAX_NOT_FINALIZED_SHARE: f64 = 0.01;
+
+/// Refuses an order where far more rows are `NOT_FINALIZED` than the chain
+/// ever skips: the source most likely missed blocks it has not (a lagging or
+/// pruned node), and writing it would flag real trades for good. The hour is
+/// retried at the next pass, from another URL.
+pub fn check_not_finalized(stats: &MatchStats) -> Result<()> {
+    let limit = MAX_NOT_FINALIZED_ROWS.max((stats.rows as f64 * MAX_NOT_FINALIZED_SHARE) as u64);
+    ensure!(
+        stats.not_finalized <= limit,
+        "{} of {} rows without finalized block (more than {limit}): source answer \
+         not trusted, order not written",
+        stats.not_finalized,
+        stats.rows
+    );
+    Ok(())
 }
 impl BlockSource for sqd::Portal {
     fn blocks(
@@ -307,6 +334,10 @@ pub fn order_loaded(
     let mut stats = MatchStats::default();
     let (orders, times, covered) = order_rows(&rows, source, &mut stats)?;
     drop(rows);
+    if let Err(e) = check_not_finalized(&stats) {
+        source.distrust();
+        return Err(e);
+    }
     let hdir = dir.join("hours").join(&row.name);
     let revision = order_revision(&row.name, row.rows, &row.receipt);
     let mut summary = serde_json::to_value(&stats)?;
