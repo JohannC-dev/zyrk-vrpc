@@ -1,0 +1,74 @@
+{
+ "hour": "2026-11-07-13",
+ "provider_vs_chain_in_slot": {
+  "adjacent_pairs": 816913,
+  "reversed": 188522,
+  "same_pool_pairs": 241262,
+  "same_pool_reversed": 0,
+  "slots": 16741,
+  "slots_with_reversal": 16715
+ },
+ "pumpswap_token_reserve_chaining": {
+  "chain_order": {
+   "chained_after": 371440,
+   "chained_before": 12579,
+   "pairs": 638088,
+   "rate_after": 0.5821140657714924,
+   "rate_before": 0.01971358182570429
+  },
+  "provider_order": {
+   "chained_after": 371440,
+   "chained_before": 12579,
+   "pairs": 638088,
+   "rate_after": 0.5821140657714924,
+   "rate_before": 0.01971358182570429
+  },
+  "rows_at_another_place": 0
+ },
+ "status_by_action": {
+  "add/pump-amm": {
+   "known": 19
+  },
+  "buy/pump": {
+   "known": 85951,
+   "known_ambiguous": 33,
+   "not_covered": 5
+  },
+  "buy/pump-amm": {
+   "known": 453074,
+   "no_match": 1,
+   "not_covered": 33
+  },
+  "create/pump": {
+   "known": 1550,
+   "not_covered": 1
+  },
+  "createPool/pump-amm": {
+   "known": 114
+  },
+  "distributeFees/pump": {
+   "known": 2066,
+   "known_ambiguous": 9999,
+   "no_key": 1009
+  },
+  "distributeFees/pump-amm": {
+   "no_key": 285
+  },
+  "migrate/pump-amm": {
+   "known": 32
+  },
+  "remove/pump-amm": {
+   "known": 136
+  },
+  "sell/pump": {
+   "known": 74246,
+   "known_ambiguous": 126,
+   "not_covered": 8
+  },
+  "sell/pump-amm": {
+   "known": 216466,
+   "known_ambiguous": 42,
+   "not_covered": 27
+  }
+ }
+}

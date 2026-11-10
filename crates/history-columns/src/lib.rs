@@ -37,11 +37,12 @@ use token_history::{
         open::{LiveCoverage, LiveCurves, OpenHours, RowRef},
         query::{self, ApiError, MAX_WINDOW_MS},
     },
-    thp2::{Store, parse_entries, parse_postings},
-    wallet_trades,
+    thp2::{Store, parse_entries},
 };
 
 mod batch;
+#[doc(hidden)]
+pub mod profile;
 mod row;
 mod sealed;
 pub mod snapshot;
@@ -151,8 +152,13 @@ impl ColumnsReader {
     }
 
     fn conn(&self) -> Result<Conn> {
-        if let Some(c) = self.pool.lock().unwrap().pop() {
-            return Ok(c);
+        // A connection to an index replaced since (`history2 drop-wallet-tables`)
+        // would never see new hours.
+        let ino = Store::index_inode(&self.dir)?;
+        while let Some(c) = self.pool.lock().unwrap().pop() {
+            if c.store.index_ino == ino {
+                return Ok(c);
+            }
         }
         Ok(Conn {
             store: Store::open(&self.dir)?,
@@ -188,6 +194,9 @@ impl ColumnsReader {
             since,
             until,
             with_signatures: r.with_signatures,
+            market: r.with_market || r.with_events,
+            events: r.with_events,
+            order: r.with_order,
         };
         let mut c = self.conn().map_err(read_error)?;
         let out = self.read_with(&mut c, &t, r);
@@ -203,7 +212,9 @@ impl ColumnsReader {
     }
 
     fn read_with(&self, c: &mut Conn, t: &Target, r: &ReadRequest) -> ReadResult {
+        let t0 = std::time::Instant::now();
         let plan = self.plan(c, t).map_err(read_error)?;
+        profile::add(0, t0);
         require(&plan.coverage, r.allow_partial)?;
         let (first, last) = (
             t.since.div_euclid(HOUR) - 1,
@@ -229,8 +240,7 @@ impl ColumnsReader {
             let source = sources.get(&hour).copied();
             let scan = match source {
                 Some(BatchSource::Sealed) => {
-                    sealed::hour(c, &self.dir, t, hour, plan.id, plan.table, &mut ext)
-                        .map_err(read_error)?
+                    sealed::hour(c, &self.dir, t, hour, plan.id, &mut ext).map_err(read_error)?
                 }
                 Some(BatchSource::Live) => Some(self.live_hour(t, hour).map_err(read_error)?),
                 // Removed since the plan, or nothing stored for the scope.
@@ -260,7 +270,10 @@ impl ColumnsReader {
                 ));
             }
             let complete = skipped == 0 && hour_complete(&plan.coverage, hour, t.since, t.until);
-            return Ok(Some(scan.finish(hour, source, complete)));
+            let t0 = std::time::Instant::now();
+            let batch = scan.finish(hour, source, complete);
+            profile::add(9, t0);
+            return Ok(Some(batch));
         }
         Ok(None)
     }
@@ -284,7 +297,9 @@ impl ColumnsReader {
             .db
             .query_row("PRAGMA data_version", [], |r| r.get(0))?;
         if c.version != Some(version) {
+            let t0 = std::time::Instant::now();
             reload_hours(&mut c.store)?;
+            profile::add(1, t0);
             c.version = Some(version);
         }
         let s = &c.store;
@@ -296,46 +311,36 @@ impl ColumnsReader {
         let coverage = query::coverage_live(s, &live, t.since, t.until)?;
         let id = s.id(t.key)?;
         let mut sealed = BTreeSet::new();
+        // Same days around the window as `query::page`: a token's hours from
+        // its postings, a wallet's are every stored hour (probed in `wallets.t2`).
+        let (first_day, last_day) = (t.since / HOUR / 24 - 1, t.until / HOUR / 24 + 1);
         if let Some(id) = id {
-            let sql = if t.wallet {
-                "SELECT day,postings FROM wallet_days WHERE wallet=?1 AND day>=?2 AND day<=?3"
+            if t.wallet {
+                sealed.extend(
+                    s.hours
+                        .keys()
+                        .filter(|h| (first_day * 24..(last_day + 1) * 24).contains(*h)),
+                );
             } else {
-                "SELECT day,blocks FROM token_days WHERE mint=?1 AND day>=?2 AND day<=?3"
-            };
-            let mut st = s.db.prepare_cached(sql)?;
-            let mut q = st.query(rusqlite::params![
-                id,
-                t.since / HOUR / 24 - 1,
-                t.until / HOUR / 24 + 1
-            ])?;
-            while let Some(row) = q.next()? {
-                let (day, data): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
-                if t.wallet {
-                    for (h, _, roles) in parse_postings(&data)? {
-                        if roles & 3 != 0 {
-                            sealed.insert(day * 24 + h as i64);
-                        }
-                    }
-                } else {
+                let mut st = s.db.prepare_cached(
+                    "SELECT day,blocks FROM token_days WHERE mint=?1 AND day>=?2 AND day<=?3",
+                )?;
+                let mut q = st.query(rusqlite::params![id, first_day, last_day])?;
+                while let Some(row) = q.next()? {
+                    let (day, data): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
                     for e in parse_entries(&data, 4)? {
                         sealed.insert(day * 24 + e[0] as i64);
                     }
                 }
+                // Rows written ahead of their hour's publication.
+                sealed.retain(|h| s.hours.contains_key(h));
             }
         }
-        // Same hour range and rule as `wallet_index::Index::new`.
-        let table = t.wallet
-            && wallet_trades::ready_range(
-                &s.db,
-                (t.since / HOUR / 24 - 1) * 24,
-                (t.until / HOUR / 24 + 2) * 24,
-            )?;
         Ok(Plan {
             live,
             coverage,
             id,
             sealed,
-            table,
         })
     }
 
@@ -391,10 +396,9 @@ struct Plan {
     live: LiveCoverage,
     coverage: Value,
     id: Option<u32>,
-    /// Stored hours with postings of the scope around the window.
+    /// Stored hours around the window: with postings of a token, every one
+    /// for a wallet.
     sealed: BTreeSet<i64>,
-    /// Sealed wallet hours read through `wallet_trades`.
-    table: bool,
 }
 
 /// What one read selects.
@@ -405,6 +409,12 @@ pub(crate) struct Target<'a> {
     pub since: i64,
     pub until: i64,
     pub with_signatures: bool,
+    /// `ReadRequest::with_market` (or `with_events`).
+    pub market: bool,
+    /// `ReadRequest::with_events`.
+    pub events: bool,
+    /// `ReadRequest::with_order`.
+    pub order: bool,
 }
 impl Target<'_> {
     /// Side code: 0 buy, 1 sell.
@@ -508,7 +518,7 @@ fn read_error(e: anyhow::Error) -> ReadError {
         let retry = a.detail["retryAfterSeconds"].as_u64().map(|s| s * 1000);
         return error(a.code, message, retry);
     }
-    if e.is::<sealed::Changed>() {
+    if e.is::<token_history::thp2::Changed>() {
         return error(
             "storage_busy",
             "History is being updated. Please retry shortly.".into(),

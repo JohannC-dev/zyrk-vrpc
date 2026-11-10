@@ -288,3 +288,95 @@ fn late_live_row_uses_its_journal_hour_for_identity() -> Result<()> {
     assert!(events["items"][0]["signature"].is_string());
     Ok(())
 }
+
+#[test]
+fn pool_events_share_the_sequence_and_stay_out_of_the_trade_page() -> Result<()> {
+    use token_history::serve::journal::Filter;
+    let now = now_ms();
+    let mut stream = Stream::new(now - 1);
+    let hour = now / 3_600_000;
+    let mut remove = live(2, now);
+    remove["action"] = "remove".into();
+    remove["breakdown"] =
+        json!([{"action":"remove","trader":WALLET,"tokenAmount":500.25,"quoteAmount":0.5}]);
+    remove["tokensInPool"] = json!(206900000.5);
+    remove["quoteInPool"] = json!(84.99);
+    let mut migrate = live(4, now);
+    migrate["action"] = "migrate".into();
+    migrate["poolId"] = QUOTE.into();
+    migrate.as_object_mut().unwrap().remove("breakdown");
+    for r in [live(1, now), remove, live(3, now), migrate] {
+        stream.publish_row(&r, hour, now, 30_000)?;
+    }
+    let seqs = |v: &serde_json::Value| -> Vec<i64> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["publishSeq"].as_i64().unwrap())
+            .collect()
+    };
+    let start = (now - 1) * 1000;
+    // Contract-2 readers: trades only, in their shape.
+    let trades = stream.events(0, 10, now);
+    assert_eq!(seqs(&trades), vec![start + 1, start + 3]);
+    assert!(
+        trades["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i.get("type").is_none())
+    );
+    let all = stream.page(0, 10, now, Some(Filter::All));
+    assert_eq!(seqs(&all), (1..=4).map(|i| start + i).collect::<Vec<_>>());
+    let pool = stream.page(0, 10, now, Some(Filter::Pool));
+    assert_eq!(seqs(&pool), vec![start + 2, start + 4]);
+    assert_eq!(pool["scannedSeq"], start + 4);
+    assert_eq!(pool["oldestSeq"], start + 1);
+    let r = &pool["items"][0];
+    assert_eq!(
+        (r["type"].clone(), r["kind"].clone(), r["code"].clone()),
+        (json!("poolEvent"), json!("remove"), json!(4))
+    );
+    assert_eq!(r["trader"], WALLET);
+    assert_eq!(r["token"]["raw"], "500250000");
+    assert_eq!(r["quote"]["raw"], "500000000");
+    assert_eq!(r["order"]["ord"], format!("{hour}:2:65535"));
+    assert_eq!(r["market"]["tokenReserveRaw"], "206900000500000");
+    assert_eq!(r["market"]["quoteReserveRaw"], "84990000000");
+    let m = &pool["items"][1];
+    assert_eq!(
+        (m["kind"].clone(), m["pool"].clone()),
+        (json!("migrate"), json!(QUOTE))
+    );
+    assert_eq!(
+        (m["trader"].clone(), m["token"]["raw"].clone()),
+        (json!(null), json!("0"))
+    );
+    // A full filtered page resumes after its last item.
+    let first = stream.page(0, 1, now, Some(Filter::Pool));
+    assert_eq!(first["scannedSeq"], start + 2);
+    assert_eq!(
+        seqs(&stream.page(start + 2, 1, now, Some(Filter::Pool))),
+        vec![start + 4]
+    );
+    // A liquidity change is not a lost trade: volume totals stay complete.
+    assert_eq!(stream.losses, 0);
+    let mut created = Stream::new(now - 1);
+    let mut c = live(1, now);
+    c["action"] = "create".into();
+    c["breakdown"] = json!([]);
+    created.publish_row(&c, hour, now, 30_000)?;
+    let mut remove = live(2, now);
+    remove["action"] = "remove".into();
+    remove["breakdown"] =
+        json!([{"action":"remove","trader":WALLET,"tokenAmount":1.0,"quoteAmount":0.5}]);
+    created.publish_row(&remove, hour, now, 30_000)?;
+    created.publish_row(&live(3, now), hour, now, 30_000)?;
+    assert_eq!(
+        created.events(0, 10, now)["items"][0]["sinceCreationComplete"],
+        true
+    );
+    assert_eq!(created.losses, 0);
+    Ok(())
+}

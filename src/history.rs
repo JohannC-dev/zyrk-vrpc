@@ -33,16 +33,14 @@ pub const ROLE_SIGNER: u8 = 8;
 pub fn reduce(mut row: Value) -> Result<(Value, [u8; SIG])> {
     let mut sig = [0u8; SIG];
     let object = row.as_object_mut().context("row is not an object")?;
-    if let Some(Value::String(s)) = object.get("signature") {
-        if let Ok(raw) = bs58::decode(s).into_vec() {
-            if raw.len() == SIG
-                && raw.iter().any(|b| *b != 0)
-                && bs58::encode(&raw).into_string() == *s
-            {
-                sig.copy_from_slice(&raw);
-                object.remove("signature");
-            }
-        }
+    if let Some(Value::String(s)) = object.get("signature")
+        && let Ok(raw) = bs58::decode(s).into_vec()
+        && raw.len() == SIG
+        && raw.iter().any(|b| *b != 0)
+        && bs58::encode(&raw).into_string() == *s
+    {
+        sig.copy_from_slice(&raw);
+        object.remove("signature");
     }
     let parent: Map<String, Value> = ELISIONS
         .iter()
@@ -491,6 +489,29 @@ pub fn dec_text(n: i128, scale: u32) -> String {
     d
 }
 
+/// Restores a row from a signature sidecar of `prefix.len()` bytes per row.
+/// With fewer than 64 bytes the full signature is not stored: the row gets
+/// `signaturePrefix` (base58 of the stored bytes) instead of `signature`.
+pub fn expand_stored(row: Value, prefix: &[u8]) -> Result<Value> {
+    if prefix.len() == SIG {
+        return expand(row, prefix);
+    }
+    let mut v = expand(row, &[0u8; SIG])?;
+    if prefix.iter().any(|b| *b != 0) {
+        let o = v.as_object_mut().context("row")?;
+        ensure!(!o.contains_key(SIG_PREFIX), "reserved signaturePrefix key");
+        o.insert(SIG_PREFIX.into(), bs58::encode(prefix).into_string().into());
+    }
+    Ok(v)
+}
+pub const SIG_PREFIX: &str = "signaturePrefix";
+
+/// The value a store with `width`-byte signatures must restore for `row`.
+pub fn as_stored(row: &Value, width: usize) -> Result<Value> {
+    let (r, s) = reduce(row.clone())?;
+    expand_stored(r, &s[..width])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,27 +584,4 @@ mod tests {
         assert_eq!(dec_text(400_500_000_000_000_000_000, 18), "400.5");
         Ok(())
     }
-}
-
-/// Restores a row from a signature sidecar of `prefix.len()` bytes per row.
-/// With fewer than 64 bytes the full signature is not stored: the row gets
-/// `signaturePrefix` (base58 of the stored bytes) instead of `signature`.
-pub fn expand_stored(row: Value, prefix: &[u8]) -> Result<Value> {
-    if prefix.len() == SIG {
-        return expand(row, prefix);
-    }
-    let mut v = expand(row, &[0u8; SIG])?;
-    if prefix.iter().any(|b| *b != 0) {
-        let o = v.as_object_mut().context("row")?;
-        ensure!(!o.contains_key(SIG_PREFIX), "reserved signaturePrefix key");
-        o.insert(SIG_PREFIX.into(), bs58::encode(prefix).into_string().into());
-    }
-    Ok(v)
-}
-pub const SIG_PREFIX: &str = "signaturePrefix";
-
-/// The value a store with `width`-byte signatures must restore for `row`.
-pub fn as_stored(row: &Value, width: usize) -> Result<Value> {
-    let (r, s) = reduce(row.clone())?;
-    expand_stored(r, &s[..width])
 }

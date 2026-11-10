@@ -1,0 +1,35 @@
+{"copied_seconds":0.020477483}
+{"commit":"keys","seconds":0.003016395}
+{"commit":"token rows","seconds":0.200542584}
+{"commit":"token rows","seconds":0.215415458}
+{"commit":"token rows","seconds":0.201922962}
+{"commit":"token rows","seconds":0.236650461}
+{"commit":"token rows","seconds":0.249092056}
+{"commit":"token rows","seconds":0.153220553}
+{"commit":"token rows","seconds":0.153316933}
+{"commit":"token rows","seconds":0.132404786}
+{"commit":"token rows","seconds":0.022966708}
+{"commit":"token rows","seconds":0.00637933}
+{"commit":"token rows","seconds":0.006203741}
+{"commit":"token rows","seconds":0.005917634}
+{"commit":"token rows","seconds":0.006217356}
+{"commit":"hour","seconds":0.004568656}
+{"commit":"token rows","seconds":2.072839614}
+{"commit":"token rows","seconds":1.366504237}
+{"commit":"token rows","seconds":0.068779136}
+{"commit":"token rows","seconds":0.097515538}
+{"commit":"token rows","seconds":0.158923265}
+{"commit":"token rows","seconds":0.072244613}
+{"commit":"token rows","seconds":0.073927538}
+{"commit":"token rows","seconds":0.098633483}
+{"commit":"token rows","seconds":0.015729607}
+{"commit":"token rows","seconds":0.007388872}
+{"commit":"token rows","seconds":0.009327255}
+{"commit":"token rows","seconds":0.007623502}
+{"commit":"token rows","seconds":0.006098302}
+{"commit":"token rows","seconds":0.007845428}
+{"commit":"token rows","seconds":0.004045615}
+{"commit":"hour","seconds":0.003165695}
+{"before_day":"2026-10-10-00","pruned_hours":1,"token_keys_removed":0}
+{"phases":[{"from_s":0.001063053,"phase":"seal 2026-11-07-14","to_s":114.440923841},{"from_s":114.440924412,"phase":"append 2026-11-07-14","to_s":119.400121347},{"from_s":119.425218771,"phase":"seal 2026-11-07-15","to_s":252.005243972},{"from_s":252.005244232,"phase":"append 2026-11-07-15","to_s":258.479956443},{"from_s":258.488159601,"phase":"prune one day","to_s":267.351503207}],"slow_reads":[{"at_s":22.396705544,"ms":115.521753},{"at_s":26.928011406,"ms":400.094511},{"at_s":72.836216403,"ms":657.0014050000001},{"at_s":74.882994903,"ms":553.1856379999999},{"at_s":88.645029802,"ms":322.36184000000003},{"at_s":90.329816771,"ms":349.363743},{"at_s":92.132368108,"ms":141.370091},{"at_s":92.315544521,"ms":117.423674},{"at_s":93.02140568,"ms":213.462395},{"at_s":116.024798629,"ms":228.757793},{"at_s":116.564660842,"ms":228.731243},{"at_s":117.136597078,"ms":228.703912},{"at_s":117.632861892,"ms":328.81496300000003},{"at_s":118.16555329,"ms":328.817158},{"at_s":118.573435691,"ms":178.666409},{"at_s":118.945620264,"ms":178.7041},{"at_s":119.203340296,"ms":228.72624299999998},{"at_s":233.264513541,"ms":419.413665},{"at_s":235.308259053,"ms":708.727023},{"at_s":251.252573073,"ms":630.4565789999999},{"at_s":253.701992068,"ms":2130.087804},{"at_s":255.859392755,"ms":1429.506755},{"at_s":257.502264935,"ms":103.58211},{"at_s":257.760055191,"ms":178.86509},{"at_s":258.30314276,"ms":128.55498500000002},{"at_s":260.9928601,"ms":128.595822},{"at_s":261.129801396,"ms":128.58856799999998},{"at_s":261.268749194,"ms":178.686804},{"at_s":261.451569868,"ms":728.997882},{"at_s":262.269411721,"ms":128.612333},{"at_s":262.891624187,"ms":829.0746879999999},{"at_s":263.842893577,"ms":1029.182498},{"at_s":264.986248076,"ms":428.807761},{"at_s":265.419189777,"ms":829.036204},{"at_s":266.496466893,"ms":528.873076},{"at_s":267.141912891,"ms":228.765742}]}
+{"hours":[{"append_seconds":4.959202776,"blocks":1033,"blocks_bytes":46800125,"hour":"2026-11-07-14","rows":953539,"seal_seconds":114.439858173,"wallet_file":"Written { entries: 959025, wallets: 130804, copied_wallets: 8122, copied: 608606, frames: 595, frame_bytes: 24911577, directory_bytes: 7587732, bytes: 32519089 }","wallet_file_seconds":18.760390175998744},{"append_seconds":6.474717892,"blocks":1103,"blocks_bytes":50457810,"hour":"2026-11-07-15","rows":1027916,"seal_seconds":132.580022646,"wallet_file":"Written { entries: 1031120, wallets: 128398, copied_wallets: 8415, copied: 640739, frames: 626, frame_bytes: 26118730, directory_bytes: 8139846, bytes: 34279280 }","wallet_file_seconds":28.665987938998377}],"open_rw_seconds":49.011343544,"prune_day_seconds":8.863345049,"reader_latency":[{"phase":"seal 2026-11-07-14","reader":{"max_ms":657.0014050000001,"p50_ms":0.02172,"p99_ms":0.072135,"reads":53333},"seconds":114.439860788},{"phase":"append 2026-11-07-14","reader":{"max_ms":328.817158,"p50_ms":0.025608,"p99_ms":0.44192899999999996,"reads":1459},"seconds":4.959196934999994},{"phase":"seal 2026-11-07-15","reader":{"max_ms":708.727023,"p50_ms":0.02141,"p99_ms":0.065503,"reads":62691},"seconds":132.58002520099998},{"phase":"append 2026-11-07-15","reader":{"max_ms":2130.087804,"p50_ms":0.025537999999999998,"p99_ms":0.35731,"reads":1061},"seconds":6.474712210999996},{"phase":"prune one day","reader":{"max_ms":1029.182498,"p50_ms":0.018746,"p99_ms":78.483198,"reads":1253},"seconds":8.863343606},{"phase":"whole run","reader":{"max_ms":2130.087804,"p50_ms":0.02162,"p99_ms":0.074389,"reads":119795}}]}

@@ -2,10 +2,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { join } from "node:path";
-import { Effect, Exit } from "effect";
+import { Effect, Exit, Schema } from "effect";
+import { Subscription } from "../dist/contracts.js";
 import {
   addressAt,
   addressIndex,
+  compareChainOrder,
   compareTradeIds,
   defineProgram,
   isCompletion,
@@ -16,6 +18,7 @@ import {
   operationTradeId,
   parseTradeId,
   poolOf,
+  priceFactor,
   protocolOf,
   SDK_MARKER,
   sideOf,
@@ -312,10 +315,88 @@ test("types: columns are read-only and triggers are checked", async () => {
   );
 });
 
+test("types: poolEvent triggers and their deliveries", async () => {
+  await accepts(`
+    import { defineProgram, isDelivery, MarketEvent, type PoolEvent } from "@johannc-dev/zyrk";
+    export default defineProgram({
+      subscriptions: {
+        exits: { function: "on", trigger: { kind: "poolEvent", mint: "m", events: ["migrate", "remove"] }, recovery: "replay" },
+        creations: { function: "on", trigger: { kind: "poolEvent", events: ["create"] }, recovery: "latest" },
+      },
+      functions: {
+        async on(_ctx, args) {
+          if (!isDelivery(args)) return null;
+          const out: string[] = [];
+          for (const e of args.events) {
+            if (e.kind !== "poolEvent") continue;
+            const p: PoolEvent = e.event;
+            if (p.kind === "migrate") out.push(p.pool);
+            if (p.code === MarketEvent.remove) out.push(p.market.quoteReserveRaw ?? "", p.trader ?? "");
+          }
+          return out;
+        },
+      },
+    });
+  `);
+  await rejects(
+    `import { defineProgram } from "@johannc-dev/zyrk";
+     export default defineProgram({ functions: { f: () => null },
+       subscriptions: { s: { function: "f", trigger: { kind: "poolEvent", events: ["swap"] }, recovery: "latest" } } });`,
+    /swap/,
+  );
+});
+
+test("contracts decode poolEvent subscriptions", () => {
+  const sub = Schema.decodeUnknownSync(Subscription)({
+    function: "on",
+    trigger: {
+      kind: "poolEvent",
+      mint: "So11111111111111111111111111111111111111112",
+      events: ["migrate", "remove", "aKindAddedLater"],
+    },
+    recovery: "replay",
+  });
+  assert.equal(sub.trigger.kind, "poolEvent");
+  assert.equal(sub.maxReplayEvents, 1000);
+});
+
 test("types: results must be JSON", async () => {
   await rejects(
     `import { defineProgram } from "@johannc-dev/zyrk";
      export default defineProgram({ functions: { f: () => new Map() } });`,
     /not assignable/,
   );
+});
+
+test("compareChainOrder sorts by slot, transaction, event; unknown last in its slot", () => {
+  const slots = [10, 10, 10, 9];
+  const b = {
+    ...batch,
+    hour: 1,
+    length: 4,
+    line: Uint32Array.from([0, 1, 2, 3]),
+    op: new Uint16Array(4),
+    slot: Float64Array.from(slots),
+    order: {
+      txIndex: Uint32Array.from([7, 0xffff_ffff, 3, 900]),
+      eventIndex: Uint16Array.from([0, 0xffff, 1, 0]),
+      blockTimeMs: new Float64Array(4),
+      flags: Uint8Array.from([1, 32, 1, 1]),
+    },
+  };
+  const idx = [0, 1, 2, 3].sort((i, j) => compareChainOrder(b, i, b, j));
+  assert.deepEqual(idx, [3, 2, 0, 1]);
+  assert.throws(() => compareChainOrder(batch, 0, batch, 0), RangeError);
+});
+
+test("priceFactor turns percents into factors the service accepts", () => {
+  assert.equal(priceFactor(20), 1.2);
+  assert.equal(priceFactor(100), 2);
+  assert.equal(priceFactor(-50), 2);
+  assert.equal(priceFactor(-10), 1.1111);
+  assert.equal(priceFactor(1), 1.01);
+  assert.equal(priceFactor(1000), 11);
+  for (const bad of [0, 0.5, -0.5, 1001, -95, Number.NaN]) {
+    assert.throws(() => priceFactor(bad), RangeError, String(bad));
+  }
 });

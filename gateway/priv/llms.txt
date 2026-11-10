@@ -28,8 +28,8 @@ incomplete the call returns `409 partial_coverage` unless `allow_partial=true`.
 
 | Route | Purpose |
 | --- | --- |
-| `GET /v1/tokens/{mint}/operations?since_ms&until_ms&limit&cursor&allow_partial` | trades of one token |
-| `GET /v1/wallets/{wallet}/buys?since_ms&until_ms&limit&cursor&allow_partial` | buys made by one wallet |
+| `GET /v1/tokens/{mint}/operations?since_ms&until_ms&limit&cursor&allow_partial&order` | trades of one token |
+| `GET /v1/wallets/{wallet}/buys?since_ms&until_ms&limit&cursor&allow_partial&order` | buys made by one wallet |
 | `GET /v1/tokens/{mint}/totals?quote` | cumulative volume since creation (`cumulativeRaw`, `sinceCreation.complete`) |
 | `GET /v1/volume/search?since&until&min&max&quote&limit&cursor&allow_partial` | tokens ranked by volume |
 
@@ -49,9 +49,23 @@ Operation shape (abridged):
  "side":"buy|sell","token":{"raw":"…","amount":"…","decimals":6},
  "quote":{"mint":"So11111111111111111111111111111111111111112","raw":"…","amount":"…","decimals":9},
  "time":{"ms":0,"precision":"provider_timestamp_ms"},
+ "order":{"slot":0,"ord":"hour:line:op","txIndex":12,"eventIndex":0,"blockTimeMs":0,"flags":["known"]},
  "prices":{"priceSol":{"value":"…","kind":"provider_reported_unvalidated"}},
  "usdValue":{"amount":"…","validated":false}}
 ```
+
+- On-chain order: `order.txIndex` (transaction index in the block),
+  `order.eventIndex` (rank of the trade's event in its transaction),
+  `order.blockTimeMs` and `order.flags` (`known`, `bySignature`, `ambiguous`,
+  `amountDiffers`, `unknownNoMatch`, `unknownNotCovered`, `unknownNoKey`,
+  `notFinalized` = phantom trade, drop it) come from the chain, available
+  ~5 min after an hour is sealed; before that (and for the open hour) they
+  are `null` with `flags: ["unknownNotCovered"]`.
+- Default order is the provider's (wrong between pools inside a slot).
+  `order=chain` sorts each hour by `(slot, txIndex, eventIndex)`, unknown last
+  in their slot; hours without on-chain order stay in provider order. Hours
+  stay ascending (neighbouring hours may overlap by a few slots). Cursors are
+  stable; a provider cursor is refused with `order=chain` (`invalid_cursor`).
 
 Provider prices are reported, not validated execution prices. `signature` may
 become `null` a few hours after the trade.
@@ -191,7 +205,7 @@ export default defineProgram({
 
 - **History in columns, one hour per batch**: `ctx.data.walletTrades(wallet, q)`
   and `ctx.data.tokenTrades(mint, q)` are async iterators of `HourBatch`, with
-  `q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?}` (window ≤ 31
+  `q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?}` (window ≤ 31
   days, includes the open live hour, `source: "live"`). A batch has `hour`,
   `source` (`"sealed"|"live"`), `complete`, `skipped`, `length`, `addresses`
   (dictionary of this batch) and one typed array per field: `line`, `op`,
@@ -200,22 +214,74 @@ export default defineProgram({
   `addresses`, `-1` = absent), `tokenRaw`/`quoteRaw` (BigUint64, exact),
   `tokenDecimals`/`quoteDecimals`, `tokenAmount`/`quoteAmount`, `price`,
   `priceSol`, `priceUsd`, `quotePriceUsd`, `usdValue` (provider prices,
-  unvalidated; absent = `NaN`), `signatures?`. Without `allowPartial`, an
+  unvalidated; absent = `NaN`), `signatures?`, and with `withOrder: true`
+  `order` = `{txIndex (Uint32, 0xffffffff unknown), eventIndex (Uint16, rank
+  of the trade's event in its transaction, 0xffff unknown), blockTimeMs
+  (chain block time, NaN unknown), flags (OrderFlag: known 1, bySignature 2,
+  ambiguous 4, amountDiffers 8, unknownNoMatch 16, unknownNotCovered 32,
+  unknownNoKey 64, notFinalized 128 = the slot has no finalized block: a phantom trade, drop it)}`; the batch is then sorted in on-chain order
+  `(slot, txIndex, eventIndex)` (unknown last in its slot; the open hour is
+  not ordered yet; `compareChainOrder` sorts across batches). Without `allowPartial`, an
   incomplete hour fails with `partial_coverage`. Trade id = `"hour:line:op"`
   (`tradeId(batch, i)`), the same id as trades delivered by subscriptions.
+- `withMarket: true` adds `batch.market`: `tokenReserve`/`quoteReserve`
+  (BigUint64, raw, pool state **after** the provider row), `virtualTokenReserve`/
+  `virtualQuoteReserve` (pumpfun curve), `poolFeeBps`/`routeFeeBps`/
+  `holderRewardsBps`, `creatorFeeRecipient`/`signer` (indexes into `addresses`),
+  `priorityFeeRaw` (lamports), `flags` (`MarketFlag`: reserves 1, virtualReserves
+  2, multiOpRow 4, chainBreak 8, chainUnchecked 16, creatorInitialBuy 32,
+  cashback 64, mayhem 128, feeWithoutToken 256, invertedPool 512: PumpSwap pool inverted on-chain, fees in tokens, a buy receives 0.30 % less than tokenRaw), `event` (`MarketEvent`).
+  `withEvents: true` (implies `withMarket`) adds pool events as rows with
+  `side` 2 (`Side.event`) and `op` 65535: migrate 1 (new pool in `pool`),
+  createPool 2, add 3, remove 4, create 5, and fee distributions of the
+  token: feeHolders 6, feeShareholders 7, feeCreator 8, feeSocial 9,
+  feeOther 10 (`quoteMint` = mint paid, `quoteRaw` = total paid by the row,
+  `tokenRaw` 0, `trader` = the recipient if only one, else -1); wallet reads
+  get the tokens the wallet created (not the fees it received). Creator
+  fees collected from a creator vault name no token (`feeWithoutToken`) and
+  are in no token read. Pumpfun
+  `quoteAmount` excludes fees; compute execution prices from reserves and
+  `poolFeeBps`. `tokenTotals` has `creation` (`timeMs`, `slot`, `signer`,
+  `creator`, `pool`, `initialBuyRaw`, and its `name`/`symbol`/`uri`) and
+  `metadata` (`TokenMetadata`: latest `name`, `symbol`, `uri`, `supply`,
+  `decimals`, authorities, quote metadata, `asOfMs`, `source`,
+  `namesTruncated`; names cut at 128/64/512 UTF-8 bytes), or `null`.
 - `ctx.data.tokenTotals(mint, {quote?})` and `ctx.data.volumeSearch(params)`
   keep the JSON of `/v1/tokens/{mint}/totals` and `/v1/volume/search`.
-- Helpers: `tradeId`, `tradeAt`, `addressAt`, `addressIndex`, `mintOf`,
+- Helpers: `compareChainOrder`, `OrderFlag`, `tradeId`, `tradeAt`, `addressAt`, `addressIndex`, `mintOf`,
   `traderOf`, `sideOf`, `operationTradeId`, `isDelivery`, `isFinal`, `Side`,
+  `MarketFlag`, `MarketEvent`,
   `SOL_MINT`, `HOUR_MS`.
 - Parallel work: `ctx.jobs.start({function, args, onComplete?})` → id, then
   `ctx.jobs.wait(ids, {timeoutMs?})` → `[{id, status, result | error}]` in id
   order (up to 8 executions at once per account). `ctx.jobs.result(id)`,
   `ctx.jobs.continue(args)`. A retried parent gets the same children back.
-- Triggers: `{kind:"trade", mint?, wallet?}`, `{kind:"volume", thresholdRaw, mint?, quote?}`,
+- Triggers: `{kind:"trade", mint?, wallet?}`, `{kind:"volume", thresholdRaw, mint?, quote?, windowMs?}`,
   `{kind:"priceVariation", mode, factor, durationMs, mint?}`,
-  `{kind:"interval", everyMs}` (1 s to 24 h). Omit `mint` to react to **any**
-  token. Deliveries of one subscription run one at a time, in order.
+  `{kind:"interval", everyMs}` (1 s to 24 h),
+  `{kind:"poolEvent", mint?, events?}` with `events` among `migrate`,
+  `createPool`, `add`, `remove`, `create` (default: all). Omit `mint` to react
+  to **any** token. Deliveries of one subscription run one at a time, in order.
+- A `poolEvent` delivery is `{kind:"poolEvent", event}`: `event.kind`, `mint`,
+  `pool` (a migration's **new** PumpSwap pool), `trader` (liquidity provider of
+  `add`/`remove`), `token.raw`/`quote.raw` (amounts added or removed),
+  `market.tokenReserveRaw`/`quoteReserveRaw` (reserves **after** the event),
+  `id` = `"hour:line:65535"` (its `withEvents` row in history).
+- `volume` without `windowMs`: volume since creation crosses `thresholdRaw`
+  (fires once). With `windowMs` (1000..3600000): the token's volume over the
+  last `windowMs` (provider time) goes from below the threshold to at least it
+  on a trade; the event adds `windowMs` and `windowQuoteRaw`. It fires again
+  only after the window volume fell back below the threshold. Needs one full
+  window (+30 s) observed after a funrun restart or a stream loss; trades it
+  could not judge (that time, or a subscription lagging more than the largest
+  window + 10 min) come as `{kind:"gap", reason:"window_not_observed", after,
+  resumeAfter, missed}`, never silently.
+- `priceVariation.factor`: 1.01 to 11, at most 4 decimals (integers 2..11 as
+  before). `rise`: end ≥ start × factor; `fall`: end ≤ start ÷ factor. Percent
+  helper: `priceFactor(20)` = 1.2 (+20 %), `priceFactor(-10)` = 1.1111 (−10 %).
+  8 price subscriptions per account; the service holds at most 128 distinct
+  global rules and 4096 distinct token rules (`price_rule_limit` beyond).
+  WebSocket `price_variation` still takes integer factors 2..11.
 - `ctx.state.get/set/delete` (32 MiB per program), `ctx.subscriptions.set/remove`,
   `ctx.invoke`, `ctx.emit`, `ctx.log`. Limits per execution: 10 s CPU, 60 s
   wall, 256 MiB heap, 64 KiB output, bundle ≤ 1 MiB.

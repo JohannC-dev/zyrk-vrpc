@@ -104,6 +104,9 @@ fn columns(
         with_signatures: signatures,
         allow_partial: true,
         after_hour: None,
+        with_market: false,
+        with_events: false,
+        with_order: false,
     };
     let mut out = Vec::new();
     while let Some(b) = reader.read_hour(&r).unwrap() {

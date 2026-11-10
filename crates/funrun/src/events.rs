@@ -1,8 +1,8 @@
 //! Subscription polling (`events.ts`): market publications (`trade`,
-//! `volume`), price signals (`priceVariation`) and `interval` triggers become
+//! `volume`, `poolEvent`), price signals (`priceVariation`) and `interval` triggers become
 //! queued delivery jobs. The cursor and the work it implies commit in one
 //! transaction; one delivery per subscription is pending at a time.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -12,12 +12,14 @@ use crate::model::{
     Job, NewJob, Options, Program, Recovery, StoredSubscription, Trigger, random_id,
 };
 use crate::policy::check_queue;
+use crate::pool_events::PoolFeed;
 use crate::prices::{
     DrainError, LeaseCandidate, PlannedLease, Polled, PriceDrain, PriceLeases, PriceSource,
     Progress, plan_leases, price_rule, subscription_key,
 };
 use crate::store::Db;
 use crate::upstream::{MarketEvent, Upstream};
+use crate::windows::{self, VolumeWindows};
 
 pub type Deploying = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
@@ -29,6 +31,8 @@ pub struct Events {
     wake: Arc<tokio::sync::Notify>,
     /// Held for a whole round: an overlapping round is skipped, not queued.
     round: tokio::sync::Mutex<PriceLeases>,
+    /// Shared by every `volume` subscription with a `windowMs`.
+    windows: std::sync::Mutex<VolumeWindows>,
 }
 
 /// One page of a sequenced source, already classified for the subscription.
@@ -43,6 +47,7 @@ enum Source<'a> {
     Market {
         upstream: &'a dyn Upstream,
         trigger: &'a Trigger,
+        windows: &'a std::sync::Mutex<VolumeWindows>,
     },
     Price(&'a PriceSource),
 }
@@ -50,24 +55,68 @@ enum Source<'a> {
 impl Source<'_> {
     async fn page(&self, after: i64, limit: u32) -> Result<Page, DrainError> {
         match self {
-            Source::Market { upstream, trigger } => {
+            Source::Market {
+                upstream,
+                trigger,
+                windows,
+            } => {
                 let page = upstream.events(after, limit).await?;
+                let windowed = matches!(
+                    trigger,
+                    Trigger::Volume {
+                        window_ms: Some(_),
+                        ..
+                    }
+                );
+                // Every publication this page classifies must be in the shared index.
+                let last = page.items.last().map(|e| e.publish_seq);
+                if windowed && last.is_some_and(|l| l > windows.lock().unwrap().cursor()) {
+                    windows::advance(windows, *upstream, last).await?;
+                }
+                let index = windowed.then(|| windows.lock().unwrap());
+                let mut items: Vec<(i64, Vec<Value>)> = Vec::with_capacity(page.items.len());
+                // A run of trades whose window the index does not cover: one
+                // `window_not_observed` gap on its last trade (per page).
+                let mut unobserved: Option<(i64, u64)> = None;
+                for event in page.items {
+                    let seq = event.publish_seq;
+                    let events = match (trigger_kind(trigger), &index) {
+                        (Some(_), Some(index)) => match windowed_volume(trigger, &event, index) {
+                            Windowed::Fire(v) => vec![v],
+                            Windowed::Nothing => vec![],
+                            Windowed::Quiet => {
+                                if let Some(gap) =
+                                    unobserved.take().and_then(|r| close_run(r, &items))
+                                {
+                                    items.last_mut().expect("run item").1.push(gap);
+                                }
+                                vec![]
+                            }
+                            Windowed::NotObserved => {
+                                let run = unobserved.get_or_insert((seq, 0));
+                                run.1 += 1;
+                                vec![]
+                            }
+                        },
+                        (Some(kind), None) if matches(trigger, &event) => {
+                            vec![json!({"kind": kind, "operation": event.operation()})]
+                        }
+                        _ => vec![],
+                    };
+                    if !events.is_empty()
+                        && let Some(gap) = unobserved.take().and_then(|r| close_run(r, &items))
+                    {
+                        items.last_mut().expect("run item").1.push(gap);
+                    }
+                    items.push((seq, events));
+                }
+                if let Some(gap) = unobserved.take().and_then(|r| close_run(r, &items)) {
+                    items.last_mut().expect("run item").1.push(gap);
+                }
                 Ok(Page {
                     head_seq: page.head_seq,
                     oldest_seq: page.oldest_seq,
-                    items: page
-                        .items
-                        .into_iter()
-                        .map(|event| {
-                            let events = match trigger_kind(trigger) {
-                                Some(kind) if matches(trigger, &event) => {
-                                    vec![json!({"kind": kind, "operation": event.operation()})]
-                                }
-                                _ => vec![],
-                            };
-                            (event.publish_seq, events)
-                        })
-                        .collect(),
+                    items,
                     rules: vec![],
                 })
             }
@@ -105,6 +154,10 @@ fn trigger_kind(trigger: &Trigger) -> Option<&'static str> {
 }
 
 fn matches(trigger: &Trigger, event: &MarketEvent) -> bool {
+    // Pool events (and later kinds) share the publication: never a trade.
+    if !event.is_trade() {
+        return false;
+    }
     match trigger {
         Trigger::Trade { mint, wallet } => {
             mint.as_deref().is_none_or(|m| m == event.mint())
@@ -114,6 +167,7 @@ fn matches(trigger: &Trigger, event: &MarketEvent) -> bool {
             threshold_raw,
             mint,
             quote,
+            window_ms: None,
         } => {
             if mint.as_deref().is_some_and(|m| m != event.mint())
                 || quote.as_deref().is_some_and(|q| q != event.quote_mint())
@@ -133,6 +187,65 @@ fn matches(trigger: &Trigger, event: &MarketEvent) -> bool {
             total < threshold.saturating_add(amount) && threshold <= total
         }
         _ => false,
+    }
+}
+
+enum Windowed {
+    Fire(Value),
+    /// Not a trade this trigger looks at.
+    Nothing,
+    /// A matching trade, its window observed, below the threshold.
+    Quiet,
+    /// A matching trade whose window the shared index does not cover.
+    NotObserved,
+}
+
+/// The `window_not_observed` gap of a run of unobserved trades `(first, n)`,
+/// put on the last item read so far.
+fn close_run((first, missed): (i64, u64), items: &[(i64, Vec<Value>)]) -> Option<Value> {
+    let last = items.last()?.0;
+    Some(json!({
+        "kind": "gap", "reason": "window_not_observed",
+        "after": first - 1, "resumeAfter": last, "missed": missed,
+    }))
+}
+
+/// A `volume` trigger with `windowMs` fires on the trade that brings the
+/// volume of `(t - windowMs, t]` from below the threshold to at least it. It
+/// fires again only after the window volume fell back below the threshold
+/// (older trades left the window) and a later trade crosses it again.
+fn windowed_volume(trigger: &Trigger, event: &MarketEvent, index: &VolumeWindows) -> Windowed {
+    let Trigger::Volume {
+        threshold_raw,
+        mint,
+        quote,
+        window_ms: Some(window),
+    } = trigger
+    else {
+        return Windowed::Nothing;
+    };
+    if !event.is_trade()
+        || mint.as_deref().is_some_and(|m| m != event.mint())
+        || quote.as_deref().is_some_and(|q| q != event.quote_mint())
+        || !event.signal_eligible()
+    {
+        return Windowed::Nothing;
+    }
+    let Ok(threshold) = threshold_raw.parse::<u128>() else {
+        return Windowed::Nothing;
+    };
+    let Some(w) = index.lookup(event, *window as i64) else {
+        return Windowed::NotObserved;
+    };
+    if w.before < threshold && threshold <= w.after {
+        Windowed::Fire(json!({
+            "kind": "volume",
+            "operation": event.operation(),
+            "windowMs": window,
+            "windowQuoteRaw": w.after.to_string(),
+        }))
+    } else {
+        Windowed::Quiet
     }
 }
 
@@ -156,6 +269,7 @@ impl Events {
         });
         Events {
             round: tokio::sync::Mutex::new(PriceLeases::load(upstream.clone(), rows)),
+            windows: Default::default(),
             db,
             options,
             upstream,
@@ -231,8 +345,23 @@ impl Events {
             })
             .collect();
         let plan = plan_leases(&candidates, self.options.account.max_price_subscriptions);
+        // The shared window index keeps the largest window in use, or nothing.
+        let largest = active
+            .iter()
+            .filter_map(|a| match &a.sub.spec.trigger {
+                Trigger::Volume { window_ms, .. } => window_ms.map(|w| w as i64),
+                _ => None,
+            })
+            .max();
+        self.windows.lock().unwrap().retain_for(largest);
+        if largest.is_some()
+            && let Err(error) = windows::advance(&self.windows, self.upstream.as_ref(), None).await
+        {
+            log_event("volume_window_error", &[("message", &error.0.message)]);
+        }
         leases.sync(&plan, now).await;
         self.save_leases(leases);
+        let pool = self.pool_feed(&active).await?;
         for Active {
             program,
             sub,
@@ -241,6 +370,21 @@ impl Events {
         {
             // Backpressure keeps one pending delivery per subscription.
             if *deploying {
+                continue;
+            }
+            if matches!(sub.spec.trigger, Trigger::PoolEvent { .. }) {
+                // Ready subscriptions only: `pool_feed` checked the backlog.
+                if let Some((feed, ready)) = &pool
+                    && ready.contains(&(
+                        program.account.as_str(),
+                        program.name.as_str(),
+                        sub.name.as_str(),
+                    ))
+                    && let Some(polled) = feed.poll(sub, &self.options, now)
+                {
+                    self.deliver(program, sub, polled, leases)
+                        .unwrap_or_else(|message| self.poll_error(program, sub, &message));
+                }
                 continue;
             }
             let backlogged = self.db.tx(|s| {
@@ -256,18 +400,61 @@ impl Events {
                 &sub.name,
             ));
             if let Err(message) = self.poll(leases, program, sub, lease, now).await {
-                log_event(
-                    "subscription_poll_error",
-                    &[
-                        ("account", &program.account),
-                        ("program", &program.name),
-                        ("subscription", &sub.name),
-                        ("message", &message),
-                    ],
-                );
+                self.poll_error(program, sub, &message);
             }
         }
         Ok(())
+    }
+
+    fn poll_error(&self, program: &Program, sub: &StoredSubscription, message: &str) {
+        log_event(
+            "subscription_poll_error",
+            &[
+                ("account", &program.account),
+                ("program", &program.name),
+                ("subscription", &sub.name),
+                ("message", message),
+            ],
+        );
+    }
+
+    /// The pool events of this round, read once from the lowest cursor of
+    /// the `poolEvent` subscriptions ready for a delivery, with those
+    /// subscriptions. `None` when there is none, or the read failed (logged:
+    /// they wait for the next round).
+    async fn pool_feed<'a>(
+        &self,
+        active: &'a [Active],
+    ) -> Result<Option<(PoolFeed, HashSet<(&'a str, &'a str, &'a str)>)>, Error> {
+        let mut ready = HashSet::new();
+        let mut from = i64::MAX;
+        for a in active {
+            if a.deploying || !matches!(a.sub.spec.trigger, Trigger::PoolEvent { .. }) {
+                continue;
+            }
+            let (account, program) = (&a.program.account, &a.program.name);
+            if self
+                .db
+                .tx(|s| s.has_active_subscription_job(account, program, &a.sub.name))?
+            {
+                continue;
+            }
+            from = from.min(a.sub.cursor);
+            ready.insert((account.as_str(), program.as_str(), a.sub.name.as_str()));
+        }
+        if ready.is_empty() {
+            return Ok(None);
+        }
+        match PoolFeed::read(self.upstream.as_ref(), from).await {
+            Ok(feed) => Ok(Some((feed, ready))),
+            Err(fault) => {
+                log_event(
+                    "pool_event_poll_error",
+                    &[("code", &fault.0.code), ("message", &fault.0.message)],
+                );
+                Ok(None)
+            }
+        }
     }
 
     async fn poll(
@@ -284,6 +471,7 @@ impl Events {
                 let source = Source::Market {
                     upstream: self.upstream.as_ref(),
                     trigger,
+                    windows: &self.windows,
                 };
                 let drained = self
                     .drain(&source, sub, sub.cursor, now)
@@ -315,10 +503,23 @@ impl Events {
                     .await
                     .map_err(|e| e.to_string())?
             }
+            // Served from the round's shared read (`round_body`).
+            Trigger::PoolEvent { .. } => None,
         };
         let Some(polled) = polled else {
             return Ok(());
         };
+        self.deliver(program, sub, polled, leases)
+    }
+
+    /// Commits a poll and wakes the scheduler for its delivery.
+    fn deliver(
+        &self,
+        program: &Program,
+        sub: &StoredSubscription,
+        polled: Polled,
+        leases: &mut PriceLeases,
+    ) -> Result<(), String> {
         let queued = !polled.events.is_empty();
         let advanced = self
             .commit(program, sub, &polled)
@@ -607,7 +808,7 @@ mod tests {
             scope: RuleScope::Global,
             mint: None,
             mode: PriceMode::Rise,
-            factor: 2,
+            factor: crate::model::PriceFactor::whole(2),
             duration_ms: 15000,
         }
     }
@@ -702,6 +903,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn windowed_volume_fires_on_each_crossing_from_below() {
+        let f = fixture();
+        f.deploy(
+            "analysis",
+            "v1",
+            json!({"w": {"function": "main", "trigger": {"kind": "volume", "thresholdRaw": "30", "windowMs": 5000}, "recovery": "replay"}}),
+            now_ms(),
+        );
+        // 10 raw per trade. One trade per second from t = 0, then a pause, then again.
+        let times: Vec<i64> = (0..40)
+            .map(|i| i * 1000)
+            .chain((0..6).map(|i| 60_000 + i * 1000))
+            .collect();
+        let market: Vec<Value> = times
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut e = FakeUpstream::market_event(i as i64 + 1);
+                e["time"] = json!({"ms": t});
+                e["sinceCreationComplete"] = json!(false);
+                e
+            })
+            .collect();
+        f.fake.state().market = market;
+        let mut fired = vec![];
+        for _ in 0..4 {
+            f.events.tick(now_ms()).await;
+            for job in f.active() {
+                fired.extend(f.settle(&job));
+            }
+        }
+        // Coverage starts at t = 0 + 30 s of lag: the trades before it are one
+        // `window_not_observed` gap. The steady 50 raw window never crosses
+        // afterwards; after the pause the window refills and crosses once.
+        let (gaps, fired): (Vec<_>, Vec<_>) = fired.into_iter().partition(|e| e["kind"] == "gap");
+        // One gap per delivery batch at most (32 publications here).
+        assert!(gaps.iter().all(|g| g["reason"] == "window_not_observed"));
+        assert_eq!(gaps[0]["after"], 0);
+        assert_eq!(gaps.last().unwrap()["resumeAfter"], 35);
+        let missed: u64 = gaps.iter().map(|g| g["missed"].as_u64().unwrap()).sum();
+        assert_eq!(missed, 35);
+        let at: Vec<_> = fired
+            .iter()
+            .map(|e| {
+                (
+                    e["operation"]["time"]["ms"].clone(),
+                    e["windowQuoteRaw"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(at, vec![(json!(62_000), json!("30"))]);
+        assert_eq!(fired[0]["windowMs"], 5000);
+        assert_eq!(f.subs("analysis")[0].cursor, 46);
+    }
+
+    #[tokio::test]
+    async fn a_windowed_volume_subscription_behind_the_index_gets_a_gap() {
+        let f = fixture();
+        f.deploy(
+            "analysis",
+            "v1",
+            json!({"w": {"function": "main", "trigger": {"kind": "volume", "thresholdRaw": "30", "windowMs": 5000}, "recovery": "replay"}}),
+            now_ms(),
+        );
+        // One trade a second for 20 minutes: the index keeps the 5 s window
+        // plus 10 min of slack, so the subscription (cursor 0) starts far
+        // behind what it still covers.
+        let market: Vec<Value> = (0..1200)
+            .map(|i| {
+                let mut e = FakeUpstream::market_event(i + 1);
+                e["time"] = json!({"ms": i * 1000});
+                e["sinceCreationComplete"] = json!(false);
+                e
+            })
+            .collect();
+        f.fake.state().market = market;
+        f.events.windows.lock().unwrap().retain_for(Some(5000));
+        crate::windows::advance(&f.events.windows, f.fake.as_ref(), None)
+            .await
+            .unwrap();
+        let mut seen = vec![];
+        for _ in 0..200 {
+            if f.subs("analysis")[0].cursor >= 1200 {
+                break;
+            }
+            f.events.tick(now_ms()).await;
+            for job in f.active() {
+                seen.extend(f.settle(&job));
+            }
+        }
+        assert_eq!(f.subs("analysis")[0].cursor, 1200);
+        // Replay is capped first (`replay_limit`); the trades it replays that
+        // the index no longer covers are reported, never silently skipped.
+        let gaps: Vec<_> = seen
+            .iter()
+            .filter(|e| e["reason"] == "window_not_observed")
+            .collect();
+        assert!(!gaps.is_empty(), "{seen:?}");
+        let missed: u64 = gaps.iter().map(|g| g["missed"].as_u64().unwrap()).sum();
+        let last = gaps.last().unwrap()["resumeAfter"].as_i64().unwrap();
+        let first = gaps[0]["after"].as_i64().unwrap();
+        assert_eq!(missed as i64, last - first, "contiguous runs");
+        // The index covers 5 s + 10 min before the head (trade 1200).
+        assert!(
+            (1200 - 606..=1200 - 595).contains(&last),
+            "resume after {last}"
+        );
+    }
+
+    #[tokio::test]
     async fn market_gaps_report_retention_and_missing_events() {
         let f = fixture();
         f.deploy(
@@ -767,6 +1078,174 @@ mod tests {
         assert_eq!(f.subs("replay")[0].next_at, t0 + 5000);
         f.events.tick(now + 100).await;
         assert!(f.active().is_empty(), "not due yet");
+    }
+
+    /// Trades 1..=8 with pool events of `MINT` and `OTHER` in between.
+    fn pool_market() -> Vec<Value> {
+        let mut market: Vec<Value> = (1..=8).map(FakeUpstream::market_event).collect();
+        for (seq, mint, kind) in [
+            (2, MINT, "migrate"),
+            (4, OTHER, "remove"),
+            (5, MINT, "add"),
+            (7, MINT, "remove"),
+        ] {
+            market[seq as usize - 1] = FakeUpstream::pool_event(seq, mint, kind);
+        }
+        market
+    }
+
+    fn pool_sub(trigger: Value) -> Value {
+        let mut t = json!({"kind": "poolEvent"});
+        for (k, v) in trigger.as_object().unwrap() {
+            t[k] = v.clone();
+        }
+        json!({"function": "main", "trigger": t, "recovery": "replay"})
+    }
+
+    #[tokio::test]
+    async fn pool_event_triggers_deliver_their_token_and_kinds_from_one_read() {
+        let f = fixture();
+        f.deploy(
+            "pools",
+            "v1",
+            json!({
+                "exits": pool_sub(json!({"mint": MINT, "events": ["migrate", "remove"]})),
+                "any": pool_sub(json!({"mint": MINT})),
+                "other": pool_sub(json!({"mint": OTHER, "events": ["migrate"]})),
+                "all": pool_sub(json!({})),
+                "trades": {"function": "main", "trigger": {"kind": "trade"}, "recovery": "replay"},
+            }),
+            now_ms(),
+        );
+        f.fake.state().market = pool_market();
+        let calls = f.fake.state().events_calls;
+        f.events.tick(now_ms()).await;
+        // One read for the four pool subscriptions, one drain for the trades.
+        assert_eq!(f.fake.state().events_calls - calls, 1 + 2);
+        let jobs = f.active();
+        let of = |name: &str| -> Vec<Value> {
+            jobs.iter()
+                .find(|j| j.subscription.as_deref() == Some(name))
+                .map(|j| j.args["events"].as_array().unwrap().clone())
+                .unwrap_or_default()
+        };
+        let kinds = |events: Vec<Value>| -> Vec<(String, i64)> {
+            events
+                .iter()
+                .map(|e| {
+                    assert_eq!(e["kind"], "poolEvent");
+                    (
+                        e["event"]["kind"].as_str().unwrap().to_string(),
+                        e["event"]["publishSeq"].as_i64().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            kinds(of("exits")),
+            vec![("migrate".into(), 2), ("remove".into(), 7)]
+        );
+        assert_eq!(kinds(of("any")).len(), 3);
+        assert_eq!(kinds(of("all")).len(), 4);
+        assert!(of("other").is_empty(), "its migrate never came");
+        // The trade id convention of history columns.
+        assert_eq!(of("exits")[0]["event"]["id"], "490000:2:65535");
+        assert_eq!(of("exits")[0]["event"]["market"]["tokenReserveRaw"], "1");
+        // Trade triggers see the trades only.
+        assert!(of("trades").iter().all(|e| e["kind"] == "trade"));
+        assert_eq!(of("trades").len(), 4);
+        for sub in f.subs("pools") {
+            assert_eq!(sub.cursor, 8, "{}", sub.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_event_catch_up_is_batched_and_bounded_by_its_own_events() {
+        let options = Options {
+            delivery_batch: 2,
+            ..Default::default()
+        };
+        let f = fixture_with(options);
+        f.deploy(
+            "pools",
+            "v1",
+            json!({"any": {"function": "main", "trigger": {"kind": "poolEvent", "mint": MINT},
+                "recovery": "replay", "maxReplayEvents": 2}}),
+            now_ms(),
+        );
+        let mut market: Vec<Value> = (1..=12).map(FakeUpstream::market_event).collect();
+        for seq in [3, 6, 9, 11] {
+            market[seq - 1] = FakeUpstream::pool_event(seq as i64, MINT, "add");
+        }
+        f.fake.state().market = market;
+        let events = f.deliver().await;
+        // Four events pending, two replayed: the two oldest are skipped.
+        assert_eq!(
+            events[0],
+            json!({"kind": "gap", "reason": "replay_limit", "after": 0, "resumeAfter": 6})
+        );
+        let seqs: Vec<_> = events[1..]
+            .iter()
+            .map(|e| e["event"]["publishSeq"].as_i64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![9, 11]);
+        assert_eq!(f.subs("pools")[0].cursor, 12);
+        // A batch smaller than the backlog resumes after its last event.
+        let options = Options {
+            delivery_batch: 1,
+            ..Default::default()
+        };
+        let g = fixture_with(options);
+        g.deploy(
+            "pools",
+            "v1",
+            json!({"any": pool_sub(json!({"mint": MINT}))}),
+            now_ms(),
+        );
+        g.fake.state().market = pool_market();
+        let first = g.deliver().await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(g.subs("pools")[0].cursor, 2);
+        let second = g.deliver().await;
+        assert_eq!(second[0]["event"]["publishSeq"], 5);
+        g.deliver().await;
+        assert_eq!(g.subs("pools")[0].cursor, 8);
+    }
+
+    #[tokio::test]
+    async fn pool_event_triggers_report_retention_and_skip_while_backlogged() {
+        let f = fixture();
+        f.deploy("pools", "v1", json!({"any": pool_sub(json!({}))}), now_ms());
+        {
+            let mut state = f.fake.state();
+            state.market = pool_market();
+            state.oldest = Some(4);
+        }
+        let events = f.deliver().await;
+        assert_eq!(
+            events[0],
+            json!({"kind": "gap", "reason": "retention", "after": 0, "resumeAfter": 3})
+        );
+        assert_eq!(events.len(), 1 + 3);
+        f.fake
+            .state()
+            .market
+            .push(FakeUpstream::pool_event(9, MINT, "migrate"));
+        f.events.tick(now_ms()).await;
+        let jobs = f.active();
+        assert_eq!(jobs.len(), 1);
+        // Backlogged: no read, no second delivery.
+        let calls = f.fake.state().events_calls;
+        f.fake
+            .state()
+            .market
+            .push(FakeUpstream::pool_event(10, MINT, "remove"));
+        f.events.tick(now_ms()).await;
+        assert_eq!(f.fake.state().events_calls, calls);
+        assert_eq!(f.active().len(), 1);
+        f.settle(&jobs[0]);
+        let next = f.deliver().await;
+        assert_eq!(next[0]["event"]["kind"], "remove");
     }
 
     #[tokio::test]
@@ -870,7 +1349,7 @@ mod tests {
         f.fake.signal(&global(), json!({"invalidated": true}));
         f.fake.signal(
             &PriceRule {
-                factor: 3,
+                factor: crate::model::PriceFactor::whole(3),
                 ..global()
             },
             json!({}),

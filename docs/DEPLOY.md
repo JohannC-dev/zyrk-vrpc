@@ -9,7 +9,7 @@ healthchecks, webhooks, proxy WebSocket) **doivent être vérifiées avant confi
 
 | VPS | Services | Exposition |
 | --- | --- | --- |
-| Contabo | compose **rust** (`thp2-live` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
+| Contabo | compose **rust** (`thp2-live` + `thp2-order` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
 | Hetzner | `dashboard` (Next) | HTTPS |
 | Convex cloud | fonctions `dashboard/convex` | `*.convex.cloud` / `*.convex.site` |
 
@@ -113,7 +113,8 @@ publiées par la CI, uniquement pour les services modifiés.
      `/usr/local/bin/zyrk-deploy-status`, propriétaire root, mode 755. Autoriser
      la clé publique dédiée dans `~zyrk/.ssh/authorized_keys` avec le préfixe
      `restrict,command="/usr/local/bin/zyrk-deploy-status"`. Cette clé ne peut
-     exécuter que la lecture des versions et états des deux conteneurs Rust.
+     exécuter que la lecture des versions et états des trois conteneurs Rust
+     (`thp2-live`, `thp2-order`, `token-api`).
      Elle ne permet ni shell, ni tunnel, ni lecture des variables d'environnement.
    - Au niveau du dépôt, définir le secret `CONVEX_DEV_DEPLOY_KEY` : le job
      dashboard ne dépend pas de l'environnement `production`.
@@ -370,11 +371,10 @@ les demandes de réparation déjà enregistrées pour éviter un second import.
 Chaque reprise recherche les trous internes et reconstruit les préparations non
 publiées. L'image utilise glibc pour éviter la contention mémoire observée avec musl.
 
-La fusion des courbes réutilise directement les agrégats lorsque les minutes
-importées ne chevauchent aucune minute de la même série pool/devise. Elle ne relit
-les anciens blocs que si l'insertion au milieu de la journée crée un chevauchement
-qui impose de reconstruire l'ordre fournisseur, avant la transaction d'écriture
-SQLite. Une publication échouée remet `addrs.bin` à sa longueur
+Chaque heure a ses propres lignes `token_days` (une par token) : combler un
+trou au milieu d'une journée insère ses lignes sans relire les anciens blocs,
+et les lecteurs fusionnent les bougies dans l'ordre des heures, qui est l'ordre
+fournisseur. Une publication de clés échouée remet `addrs.bin` à sa longueur
 validée ; une archive préparée est conservée pendant une attente de verrou
 SQLite, sans nouveau téléchargement. Au redémarrage, les données d'adresses non
 validées d'une ancienne version sont également tronquées à l'état de l'index.
@@ -393,9 +393,11 @@ L'image crée `/data` pour l'UID 10001 : le volume nommé hérite de ce
 propriétaire à sa création.
 
 `token-api run --thp2 /data/thp2` ne prend ni `--data` ni `--retention-days`,
-et aucun RPC. La rétention (30 jours par défaut, fichier `live/retention_days`
-du volume) et la suppression des signatures après 2 h sont gérées uniquement
-par le processus de conversion. Ne jamais lancer deux `thp2-live` sur le même
+et aucun RPC. La rétention (30 jours par défaut, 60 jours au plus : une valeur plus grande
+de `live/retention_days` est ramenée à 60 ; fichier `live/retention_days` du
+volume), la suppression des signatures après 2 h, des
+journaux scellés après 2 h et des restes de `tmp/` sont gérées uniquement par
+le processus de conversion. Ne jamais lancer deux `thp2-live` sur le même
 volume ou deux connexions WSS PumpAPI depuis la même IP. `materialize` est une
 commande interne supervisée ; ne pas la lancer indépendamment du collecteur.
 
@@ -426,6 +428,295 @@ Aucun fichier THP2 ni schéma du collecteur n’est modifié. Le lecteur refuse 
 format autre que THP2 ou une version d’index inconnue. Une restauration de
 l’ancienne image seule ne restaure pas les garanties du contrat 1 : restaurer
 ensemble l’ancienne gateway, sa configuration RPC et la sauvegarde de service.
+
+### Bascule vers le stockage v2 (`wallets.t2`)
+
+Cette PR ne fait **aucune** de ces opérations sur le serveur. Les commandes
+`history2` se lancent dans un conteneur de l'image Rust **neuve** qui monte le
+volume en écriture, par exemple :
+
+```sh
+V=<uuid>_thp2-data          # docker volume ls | grep thp2-data
+IMG=ghcr.io/johannc-dev/token-history-rust:<sha-neuf>
+run() { docker run --rm -v "$V":/data --user 10001 "$IMG" history2 "$@"; }
+sh_() { docker run --rm -v "$V":/data --user 10001 alpine sh -c "$1"; }
+```
+
+Durées : mesurées en local sur 24 vraies heures copiées de la prod et sur un
+index à l'échelle de la prod (détails dans
+[WALLET_READ_COST.md § 9](WALLET_READ_COST.md#9-résultats-de-la-refonte)), puis
+extrapolées à 729 heures avec une prod 1,3 fois plus lente.
+
+**Ce que tous les clients voient** : à la bascule, tout curseur de liste déjà
+remis expire (`409 cursor_expired`), car le format de la révision des heures
+change ; un curseur expire encore une fois quand `upgrade-hours` redécoupe son
+heure (étape 2). Les clients recommencent la pagination, comme après une
+réparation.
+
+0. **Avant le déploiement.**
+   - **Vérifier la rétention** : le nouveau binaire garde 30 jours par défaut,
+     comme la prod aujourd'hui. Un fichier `live/retention_days` resté à une
+     autre valeur la remplace (plafonnée à 60) : le lire, et le remettre à 30
+     s'il dit autre chose, sinon un rattrapage d'archives démarrerait en
+     concurrence avec l'étape 2.
+     `sh_ 'cat /data/thp2/live/retention_days 2>/dev/null; echo 30 > /data/thp2/live/retention_days'`.
+   - **Sauvegarder l'index version 0**, collecteur arrêté (arrêter `thp2-live`
+     dans Coolify ; l'API peut tourner) :
+     `sh_ 'apk add -q sqlite >/dev/null; sqlite3 /data/thp2/index.sqlite ".backup /data/index-v0.sqlite"'`.
+     Il faut l'espace de l'index (≈ 16,5 Go). C'est la seule voie de retour
+     arrière : voir l'étape 1.
+   *Interruption* : sans effet ; une sauvegarde interrompue est à refaire.
+1. **Déployer funrun, puis l'image Rust** (compose `rust` : `thp2-live`,
+   `token-api`, `thp2-order`), dans cet ordre (voir « Ordre des
+   déploiements » plus bas). Le nouveau funrun lit le même volume : avant la
+   mise à niveau de l'index, ses lectures répondent `history_unavailable`
+   (quelques minutes). L'ancien funrun, lui, ne sait lire ni l'index
+   version 1 ni `wallets.t2` version 3 : il ne doit jamais tourner face au
+   nouveau collecteur. Au démarrage, `thp2-live`
+   passe l'index en version 1 en **une transaction de 20 à 40 s** (colonne
+   `hours.blocks_file`, `token_days` recopié avec `hod = -1`) : pendant ce
+   temps l'API répond `503 storage_busy` et les clients réessaient. **Espace
+   temporaire : ≈ 4 Go libres** (la copie de `token_days`, ≈ 1,75 Go, plus son
+   journal ; l'index ne rétrécit qu'à l'étape 4). Il vide ensuite `tmp/`,
+   puis scelle les heures suivantes avec leur `wallets.t2`. Vérifier dans les
+   journaux de `thp2-live` : `tmp_bytes_freed` au démarrage, puis `"sealed"`
+   avec `wallet_file_bytes` et `index_seconds`. Tant que l'étape 2 n'est pas
+   faite, les lectures wallet des anciennes heures parcourent tous les blocs
+   de l'heure : résultats justes, mais lents (`429 query_work_limit` possible
+   sur plusieurs heures).
+   *Interruption* : la mise à niveau est une seule transaction ; interrompue,
+   elle est annulée et refaite au démarrage suivant.
+   *Retour arrière* (jusqu'à l'étape 4 seulement) : arrêter `thp2-live`,
+   remettre la sauvegarde
+   (`sh_ 'cp /data/index-v0.sqlite /data/thp2/index.sqlite'`), redéployer
+   l'ancienne image. Les fichiers `blocks.t2` des anciennes heures sont
+   intacts jusqu'à l'étape 4, **sauf ceux des heures déjà redécoupées par
+   l'étape 2**, qui pointent vers le nouveau fichier : ne revenir en arrière
+   qu'avant l'étape 2, ou accepter de réimporter ces heures depuis leurs
+   archives (`remove-hours` avec l'ancienne image). Les heures scellées par la
+   nouvelle image ne sont pas dans la sauvegarde : l'ancien collecteur les
+   réimporte depuis les archives (ses dossiers sont écrasés). La recompression
+   (P4) ne démarre qu'après l'étape 4.
+2. **Mettre toutes les heures au format v2** — une lecture de chaque heure :
+   blocs redécoupés à 2 048 lignes au plus (zstd 19 pour les heures de plus de
+   48 h), `wallets.t2` construit, y compris pour les heures du 10 au 24 octobre
+   que `wallet_trades` n'a jamais couvertes. Collecteur et API en marche :
+   `run upgrade-hours /data/thp2 --workers 2` (`build-wallet-files` est le même
+   nom). Lectures courtes de l'index, un commit court par heure redécoupée,
+   fichiers écrits puis renommés, priorité CPU et E/S basse, une seule
+   commande à la fois (verrou `live/build-wallet-files.lock`).
+   **Durée : ≈ 9 h 30 avec `--workers 2`** pour 729 heures (72 s de CPU par
+   heure mesurées, × 1,3 ; ≈ 4 h 45 avec 4 workers si quatre cœurs sont
+   libres), ≈ 220 Mo de RAM par worker. **Espace : ≈ +24 Go** (≈ 37 Mo de
+   `wallets.t2` par heure depuis que les copies gardent réserves, frais et
+   signataire, blocs −3,5 %) ; prévoir ≥ 28 Go libres. Les `wallets.t2` de
+   version 2 (avant ces champs) sont ignorés à la lecture et refaits par cette
+   même passe : ne pas lancer l'étape 2 avec une image plus ancienne.
+   L'ordre on-chain (`order.t2`) n'est pas touché par cette passe : il reste
+   valable (les lignes gardent leur numéro). Pendant la réécriture d'une heure, ses
+   deux fichiers de blocs coexistent : ≈ 2 × 40 Mo par worker en plus.
+   *Interruption* (Ctrl-C, redémarrage) : relancer la même commande ; les
+   heures faites sont sautées (plus aucun bloc au-dessus de 2 048 lignes et un
+   `wallets.t2` courant), une heure interrompue avant son commit est refaite
+   depuis son ancien fichier, qui n'est supprimé qu'après le commit ; les
+   temporaires d'une passe tuée sont nettoyés au démarrage suivant du
+   collecteur. Une heure en erreur est journalisée (`upgrade_error`) et
+   comptée dans `failed` ; la passe continue.
+3. **Vérifier.** Relancer la commande : `"hours_cut": 0`, `"built": 0`,
+   `"hours_remaining": 0`, `"failed": []`. Puis `run top /data/thp2` (liste de
+   wallets) et une page `/internal/v1/wallets/<w>/operations` d'un bot sur 24 h :
+   `workCost` montre `walletFileHours` > 0 et peu de `blocksRead`. Facultatif,
+   sur quelques heures : `history2 verify` (contrôle complet, long).
+   *Interruption* : sans effet.
+4. **Retirer les anciennes tables et compacter l'index**, collecteur arrêté
+   (l'API peut tourner) : arrêter `thp2-live` dans Coolify, puis
+   `run drop-wallet-tables /data/thp2`, puis redémarrer `thp2-live`. La
+   commande refuse de tourner si le collecteur tient ses verrous, si une heure
+   n'est pas passée par l'étape 2, si un `index.sqlite-journal` existe (écriture
+   du collecteur à récupérer : le démarrer une fois puis l'arrêter), ou si
+   l'espace libre ne couvre pas la copie : **prévoir ≥ 5 Go libres** (la
+   copie compacte des tables gardées, ≈ 3,5 Go, plus son journal ; la
+   commande vérifie l'estimation exacte avant d'écrire). Elle écrit
+   `index.sqlite.compact` sous une transaction de lecture, vérifie les comptes
+   de lignes et `quick_check`, puis la renomme sur `index.sqlite`. **Durée : 1
+   à 2 min** (38,7 s mesurées à l'échelle de la prod). Les lecteurs ne sont
+   jamais bloqués : l'API sert l'ancien index, puis la copie. Une connexion
+   encore ouverte sur l'ancien fichier continue de le lire (tous les lecteurs
+   sont en lecture seule et ne créent jamais de journal ; le pool de funrun
+   rouvre les connexions dont l'inode a changé, `token-api` ouvre une
+   connexion par requête) ; le seul écrivain, le collecteur, est arrêté, et
+   aucun journal ne peut exister au moment du renommage. Collecteur arrêté,
+   rien n'est collecté : la coupure est enregistrée comme trou au redémarrage
+   et réparée par l'archive de l'heure, comme à toute mise à jour.
+   *Interruption* : sur toute erreur ou à l'arrêt du processus avant le
+   renommage, l'ancien index reste en place et intact ; la copie est supprimée
+   (ou le sera par la relance). Le renommage est atomique. Après cette étape,
+   la sauvegarde de l'étape 0 ne sert plus et peut être supprimée
+   (`sh_ 'rm /data/index-v0.sqlite'`).
+   Ensuite `thp2-live` reprend et la recompression des heures de plus de
+   48 h qui ne le sont pas encore commence (une heure par passe quand il est à
+   jour ; après l'étape 2 il ne reste que les heures récentes). *Interruption
+   de la recompression* : un fichier temporaire, ou l'ancien fichier de blocs
+   resté après le commit, sont retirés au démarrage suivant ; si le fichier
+   que l'index désigne manquait (perte de courant), rien n'est supprimé et
+   l'heure est repointée vers l'autre fichier quand il contient ses blocs
+   (`"hours_relocated"`), sinon un incident est journalisé (`"incident"`).
+5. **Plus tard, si besoin : passer à 60 jours** (le maximum prévu) :
+   `sh_ 'echo 60 > /data/thp2/live/retention_days'`. Le materializer rattrape
+   alors les archives des 30 jours manquants, des plus récentes aux plus
+   anciennes, avec leurs `wallets.t2`. **Pendant ce rattrapage, les heures
+   live ne sont pas scellées** (la file des archives passe d'abord) : leurs
+   journaux restent servis depuis `live/`, mais au-delà des 6 heures ouvertes
+   les plus récentes (`MAX_OPEN_HOURS`), les plus anciennes ne sont plus
+   servies (couverture incomplète) jusqu'à la fin du rattrapage. À ≈ 150 à
+   175 s de préparation par heure d'archive et par worker (scellement mesuré
+   × 1,3), 5 workers mettent ≈ 7 h pour 720 heures : le faire en période
+   creuse, ou par paliers (`echo 45`, puis `60`) pour borner chaque attente.
+   `thp2-order` ordonne ensuite ces heures (≈ 2,5 jours de fond). Rien de
+   cela n'est nécessaire à la bascule, qui reste à 30 jours.
+   *Interruption* : reprise automatique au redémarrage.
+6. **Supprimer les restes du 7 octobre dans `tmp/`** (4,0 Go). Le premier
+   démarrage de l'étape 1 les a déjà supprimés (`tmp/` est vidé au
+   démarrage du materializer) : vérifier avec `sh_ 'du -sh /data/thp2/tmp'`.
+   S'il en reste (ancienne image redéployée entre-temps), les supprimer
+   collecteur arrêté : `sh_ 'rm -rf /data/thp2/tmp/2026-10-07-*'`.
+   *Interruption* : sans effet.
+
+Espace attendu : −10 Go de journaux scellés dans les 2 h qui suivent l'étape 1,
+−4 Go de `tmp/` au démarrage, +16,5 Go de sauvegarde (étape 0, rendus à
+l'étape 4), +17 Go à l'étape 2, −13 Go environ à l'étape 4, puis la
+croissance vers ≈ 55 Go à 30 jours (≈ 110 Go si la rétention passe un jour à
+60 jours, le maximum ; WALLET_READ_COST.md § 9.6).
+
+### Ordre on-chain (`order.t2`)
+
+Service `thp2-order` du compose `rust` :
+`nice -n 10 history2 order-hours /data/thp2 --loop 60`, même image et même
+volume `thp2-data` (en écriture) que `thp2-live`, `restart: unless-stopped`,
+`stop_grace_period: 30s`, pas de healthcheck (comme `thp2-live`). Il n'écrit
+que `hours/<heure>/order.t2` (nom temporaire, synchronisé, renommé, puis
+revérifié contre la ligne `hours`), sous son propre verrou
+`live/order-hours.lock`. Détail : [ORDER.md](ORDER.md#bascule-en-prod).
+
+**Avant le premier déploiement qui contient ce service**, réinstaller
+`scripts/coolify-service-status.sh` sur Contabo sous
+`/usr/local/bin/zyrk-deploy-status` (root, mode 755) : sa liste de conteneurs
+« rust » inclut maintenant `thp2-order`. Avec l'ancien script, la vérification
+CI ne voit jamais `thp2-order` (`scripts/coolify-deploy.py` l'attend dans
+`SERVICES`) et le déploiement rust échoue par délai dépassé, sans rien casser.
+La nouvelle version du script est compatible avec l'ancien compose (un
+conteneur absent n'est pas listé).
+
+- **Réseau** : sortie HTTPS vers `portal.sqd.dev` (portail SQD public, sans
+  clé). Mesuré le 10 novembre : 0,86 à 1,04 Go lus par heure de données
+  (heures du 7 novembre, 13 h à 15 h ; l'ancienne mesure de 480 Mo date d'une
+  heure plus calme). Compter **≈ 1 Go par heure : ≈ 720 Go pour le
+  rattrapage des 30 jours de la bascule**, puis ≈ 24 Go par jour.
+- **Mémoire** : ~400 Mo mesurés ; plafond `mem_limit: 1g`.
+- **CPU** : `cpus: 1.0` et `nice -n 10` : le rattrapage ne prend jamais plus
+  d'un cœur et cède la priorité à `thp2-live` et `token-api`. Le travail est
+  surtout réseau (portail limité à 20 requêtes/10 s) ; un plafond plus haut
+  n'accélérerait guère.
+- **Premier rattrapage** : les heures récentes d'abord (une heure scellée est
+  ordonnée ~5 min après son scellement), puis les anciennes : ~2,5 jours pour
+  30 jours de données à 3 connexions (la rétention de la prod : c'est le
+  rattrapage de la bascule), ~5 jours pour 60 jours. Pendant ce
+  temps, l'API sert `flags: ["unknownNotCovered"]` pour les heures pas encore
+  ordonnées ([API.md](API.md#ordre-on-chain)).
+- **Journaux** : une ligne JSON par heure ordonnée (`known`, `no_match`,
+  `chain_trades_unmatched`, octets) ; une heure en erreur est journalisée et
+  reprise à la passe suivante (60 s).
+
+Cohabitation, vérifiée dans le code :
+
+- `thp2-live` (scellement, réparation) supprime `order.t2` de l'heure qu'il
+  réécrit ; un `order.t2` calculé pendant ce temps porte l'ancienne
+  `order_revision` : les lecteurs l'ignorent et `order-hours` le refait à sa
+  passe suivante. Un fichier écrit après une suppression d'heure est retiré par
+  `order-hours` lui-même (revérification après le renommage).
+- La rétention de `thp2-live` supprime le répertoire de l'heure, `order.t2`
+  compris (testé). `order.t2.tmp` abandonné (arrêt pendant l'écriture) est
+  balayé avec les autres temporaires de plus d'une heure.
+- `upgrade-hours` (redécoupage, recompression) ne change ni les lignes ni
+  leur numéro : `order.t2` reste valable ; aucun fichier commun, aucun verrou
+  partagé nécessaire.
+- Un redéploiement du compose redémarre `thp2-order` : il reprend où il en
+  était (les heures sans `order.t2` courant).
+- **Ne pas lancer `history2 order-hours` à la main pendant que `thp2-order`
+  tourne** : la commande prend le même verrou (`live/order-hours.lock`) et
+  s'arrête aussitôt en erreur. Pour recalculer une heure (`--force`,
+  `--hours`), arrêter d'abord `thp2-order` dans Coolify, puis le redémarrer.
+
+### Ordre des déploiements
+
+**funrun avant rust**, à chaque déploiement qui change le format du magasin
+(cette bascule : index version 1, `wallets.t2` version 3, événements de pool
+dans la séquence de publication). Un funrun récent face à un magasin ancien
+répond `history_unavailable` et sait lire les pages sans `scannedSeq` ; un
+funrun ancien face au nouveau collecteur échoue sur ses fichiers (ou, pour les
+abonnements, voit les numéros des événements de pool comme des trous). La CI
+déploie donc funrun d'abord, et l'étape rust ne part pas si celle de funrun
+échoue (`.github/workflows/ci.yml`, job `deploy`). Tant que
+`COOLIFY_FUNRUN_UUID` n'est pas défini (funrun manuel), déployer funrun à la
+main **avant** de pousser l'image Rust, et avant `upgrade-hours`.
+
+### Noms des tokens (`tokens.t2`)
+
+Depuis cette version, `name`, `symbol` et `uri` restent dans le journal de
+l'heure ouverte (≈ +8 % de journal : +18 Mo par heure mesurés, quelques
+heures de journaux gardées) et le scellement les range dans
+`hours/<heure>/tokens.t2` (≈ 540 Ko par heure : ≈ 0,4 Go à 30 jours,
+0,8 Go à 60). Live, import d'archives et réparations passent tous par le
+scellement ; `upgrade-hours` ne touche pas ce fichier (il ne dépend pas de la
+découpe des blocs) ; la rétention le supprime avec son heure.
+
+**Les heures déjà en prod n'ont pas les noms** (ils étaient jetés à
+l'import). Pour les retrouver sans rien réécrire d'autre, après le
+déploiement : `run names-from-archives /data/thp2` (les heures les plus
+récentes d'abord ; `--hours`, `--max-hours`, `--force`). Elle télécharge
+l'archive PumpAPI de chaque heure (≈ 600 Mo, supprimée aussitôt, dans
+`tmp/names/`), en tire les noms et écrit le seul `tokens.t2` : moins de 2 min de calcul
+par heure mesurées ici, plus le téléchargement, ≈ 720 heures et ≈ 430 Go téléchargés pour 30 jours. Une
+heure sans archive publiée est sautée. Sans cette commande, les noms
+n'apparaissent qu'au fil des nouvelles heures (un token qui trade encore les
+retrouve dès sa prochaine heure scellée).
+
+### Heures construites depuis les archives PumpAPI
+
+En prod, 637 heures viennent des archives `replay.pumpapi.io` (du 11 octobre
+au 5 novembre, puis les heures réparées ; `source-report.json` de l'heure :
+`"source": "https://replay.pumpapi.io/…"`). **Aucune reconstruction n'est
+nécessaire** : l'import des archives et le direct passent par la même
+projection (filtre `pump`/`pump-amm`, `OMIT_V2`) et le même scellement, donc
+mêmes lignes (événements de pool et distributions de frais compris) et mêmes
+champs dans les blocs. L'étape 2 (`upgrade-hours`) leur construit leur
+`wallets.t2` version 3 comme aux autres heures. Mesuré le 10 novembre sur
+l'heure d'archive 2026-11-06 22 h comparée aux heures directes de 21 h et
+23 h, lues avec `with_events` : réserves, réserves virtuelles, frais,
+signataire, priority fee, `creatorFeeAddress`, cashback, mayhem et les cinq
+sortes d'événements ont la même couverture (à la variation d'une heure à
+l'autre près). Test : `an_archive_hour_keeps_the_market_fields_and_events_of_the_live_path`.
+
+Différences qui viennent des fichiers du fournisseur, qu'une reconstruction
+ne changerait pas :
+
+- avant le **29 octobre entre 18 h et 21 h UTC**, les archives n'ont ni
+  `solRouteFeeRate`, ni `priceSol`, ni `priceUsd`, ni `quotePriceUsd` :
+  `route_fee_bps`, `price_sol`, `price_usd` sont `NaN` sur ces heures (le
+  `price` brut et les autres champs de marché sont là) ;
+- une archive n'a pas d'heure de réception du collecteur (`_receivedMs`) :
+  `received_ms` est `NaN`. Le fournisseur donne `localTimestamp` (sa propre
+  réception), gardé dans les blocs mais lu par personne.
+
+`history2 order-hours` ordonne ces heures sans signature (`sigs.bin` est
+supprimé après 2 h) : mesuré sur 2026-11-06 22 h, 99,76 % des lignes jointes
+(975 932 sur 978 233 ; 2 296 sans clé : distributions de frais `creator`
+sans mint, que cette branche joint maintenant à leur événement on-chain), 99,9995 % des opérations achat/vente, 5 lignes sans
+correspondance, **5 min 33 par heure** (≈ 1 Go lu en flux depuis
+SQD, rien d'écrit à part `order.t2`, 1,2 Mo). Avec la rétention de 30 jours,
+le rattrapage de la bascule couvre ~720 heures, dont les heures d'archives
+encore dans la fenêtre : ≈ 2,5 à 3 jours d'une seule commande `order-hours`
+(`--fetchers 3`), le service `thp2-order` le fait de lui-même.
 
 ### Sauvegarde et restauration
 

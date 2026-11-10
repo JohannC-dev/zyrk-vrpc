@@ -1,0 +1,13 @@
+{"name": "meta", "interior": 0, "leaves": 1, "bad": 0, "est_rows": 0, "est_overflow": 0, "est_payload": 0}
+{"name": "hours", "interior": 1, "leaves": 96, "bad": 0, "est_rows": 729, "est_overflow": 0, "est_payload": 205328}
+{"name": "blocks", "interior": 69, "leaves": 4975, "bad": 0, "est_rows": 564430, "est_overflow": 0, "est_payload": 12835135}
+{"name": "keys", "interior": 2631, "leaves": 211238, "bad": 0, "est_rows": 18575565, "est_overflow": 0, "est_payload": 716162303}
+{"name": "token_days", "interior": 14738, "leaves": 144206, "bad": 0, "est_rows": 2090987, "est_overflow": 260234, "est_payload": 1144372189}
+{"name": "wallet_days", "interior": 12054, "leaves": 301126, "bad": 0, "est_rows": 25839622, "est_overflow": 23276, "est_payload": 961749267}
+{"name": "gaps", "interior": 0, "leaves": 1, "bad": 0, "est_rows": 0, "est_overflow": 0, "est_payload": 0}
+{"name": "token_days_day", "interior": 27, "leaves": 6433, "bad": 0, "est_rows": 2285001, "est_overflow": 0, "est_payload": 19236599}
+{"name": "wallet_trades", "interior": 26685, "leaves": 2911907, "bad": 0, "est_rows": 304284575, "est_overflow": 0, "est_payload": 7440145631}
+{"name": "wallet_trades_hours", "interior": 1, "leaves": 48, "bad": 0, "est_rows": 380, "est_overflow": 0, "est_payload": 106121}
+{"name": "wallet_trades_wallets", "interior": 1220, "leaves": 163280, "bad": 0, "est_rows": 48305299, "est_overflow": 0, "est_payload": 434641563}
+
+[exited with code 0]

@@ -2,6 +2,7 @@ pub mod decode;
 pub mod history;
 pub mod ingestion;
 pub mod model;
+pub mod order;
 pub mod packed;
 pub mod packed2;
 pub mod pumpapi;
@@ -10,4 +11,6 @@ pub mod serve;
 pub mod store;
 
 pub mod thp2;
+pub mod token_meta;
+pub mod wallet_file;
 pub mod wallet_trades;

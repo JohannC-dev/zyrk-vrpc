@@ -1,0 +1,38 @@
+{
+ "hour": "2026-11-07-04 (812 567 rows, 666 232 pump-amm rows)",
+ "chain_by_kind_program_quote": {
+  "_note": "pairs = consecutive rows of one pool whose second row has one op; ok = tokensInPool chains exactly (pools_an.py)",
+  "custom spl-token SOL quote": {"pools": 60, "pairs": 10502, "ok": 856},
+  "custom spl-token other quote": {"pools": 79, "pairs": 132, "ok": 80},
+  "custom spl-token-2022 SOL quote": {"pools": 139, "pairs": 260342, "ok": 121},
+  "custom spl-token-2022 other quote": {"pools": 43, "pairs": 279, "ok": 279},
+  "pump spl-token SOL quote": {"pools": 197, "pairs": 1734, "ok": 1734},
+  "pump spl-token-2022 SOL quote": {"pools": 1825, "pairs": 314634, "ok": 314634},
+  "pump spl-token-2022 other quote": {"pools": 498, "pairs": 44981, "ok": 44981}
+ },
+ "provider_token_extensions_by_pool": {
+  "pump metadataPointer+tokenMetadata": 2323,
+  "pump none": 197,
+  "custom metadataPointer+tokenMetadata": 177,
+  "custom none": 139,
+  "custom metadataPointer+tokenMetadata+transferHook": 5,
+  "any transferFeeConfig": 0
+ },
+ "lagged_fee_test_custom_SOL_quote": {
+  "_note": "lag_an.py: mis_k = R_k - R_(k-1) - d_k compared with the token fee of row k-1 (both rows single-op), raw units",
+  "chain ok": 882,
+  "prev buy: mis == ceil(X_prev*25/10000)": 176474,
+  "prev buy: mis == floor(X_prev*25/10000)": 87,
+  "prev sell: mis == -ceil(y*5/10000), y + ceil(25y/10000) + ceil(5y/10000) = X_prev": 73081,
+  "prev sell: mis == -round(X_prev*5/10030)": 71,
+  "within 2 raw units": 423,
+  "other, different slot": 5212,
+  "other, same slot": 730,
+  "multi-op or no op (not tested)": 39288,
+  "prev remove": 1
+ },
+ "signal_hour_2026-11-07-15_custom_pools_min_3_pairs": {
+  "rows carry virtualTokensInPool": {"pools": 195, "pools_that_chain": 0, "pairs": 280703},
+  "rows carry virtualQuoteInPool": {"pools_that_chain": 48, "pools_that_break": 5, "pairs_chain": 2517, "pairs_break": 409}
+ }
+}

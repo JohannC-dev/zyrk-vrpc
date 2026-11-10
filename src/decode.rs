@@ -83,12 +83,12 @@ fn invocations(logs: &[Value], decoder: &Decoder) -> Result<Vec<Invocation>> {
                     "invocation completion mismatch"
                 );
                 calls[id].success = rest.ends_with(" success");
-            } else if let Some(data) = rest.strip_prefix("data: ") {
-                if let Some(&id) = stack.last().filter(|&&id| target(&calls[id].program)) {
-                    let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
-                    let decoded = event(decoder, &bytes, &calls[id].program)?;
-                    calls[id].events.push((order, decoded));
-                }
+            } else if let Some(data) = rest.strip_prefix("data: ")
+                && let Some(&id) = stack.last().filter(|&&id| target(&calls[id].program))
+            {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
+                let decoded = event(decoder, &bytes, &calls[id].program)?;
+                calls[id].events.push((order, decoded));
             }
         }
     }
@@ -129,7 +129,7 @@ fn program<'a>(ix: &Value, keys: &'a [String]) -> Result<&'a str> {
     Ok(keys.get(index).context("program index out of bounds")?)
 }
 
-fn ordered_instructions<'a>(tx: &'a Value) -> Result<Vec<&'a Value>> {
+fn ordered_instructions(tx: &Value) -> Result<Vec<&Value>> {
     let top = tx["transaction"]["message"]["instructions"]
         .as_array()
         .context("missing instructions")?;

@@ -1,0 +1,133 @@
+{
+ "pool": "Cfsn5dJGjQogQk7wwSxLzWh989LKhPGy9psqe8V9CwSS",
+ "decimals": 6,
+ "mint": "34uxKrr5NCDrY2U4kKU952UNPPwf8MEyojAEbEtQvaUc",
+ "rows": [
+  {
+   "block": 466558088,
+   "_liveLine": 205517,
+   "action": "sell",
+   "tokenAmount": "601247.588755",
+   "quoteAmount": "0.395219597",
+   "tokensInPool": "129379190.044987",
+   "quoteInPool": "84.903879904",
+   "txSigner": "Cm3CCGrdUFymkVJ3quyFDDPvA33nvHjimkGBUkAEgbBB",
+   "signatures_in_slot": [
+    "2NFTzzQ7fakxRhFX2JBj4wjdkxNincWEkg4SX5NHmkR81qTBPs977RfRFGV2fm3JeaF4L24ZxTJ7Y5GHMgfAJD8H",
+    "4F7vmpVcUB855LdZZmT8WsUT8fXywYctuyrT4hxyRKnpFxvewqGGLfXtKYjpC537tG4K1bcHhygJXor9WfpbQPNH",
+    "s4K4KY6ZSpL3DCUh5iYTdqY5dWM3npcWUM3LjHLZZWg6fz47Jffdj2SCAKg4wWKsVfVJowqcs5XFUteGGQh2mei"
+   ],
+   "tx": [
+    {
+     "signature": "2NFTzzQ7fakxRhFX2JBj4wjdkxNincWEkg4SX5NHmkR81qTBPs977RfRFGV2fm3JeaF4L24ZxTJ7Y5GHMgfAJD8H",
+     "signer": "HVSaALzm7PoKvyhKxDH9TjivFJZ8EtCM72QU7aFeFB4E",
+     "pool_vault_pre": 129201247087381,
+     "pool_vault_post": 128778096483257,
+     "pool_vault_delta": -423150604124,
+     "other_token_deltas": {
+      "62qc2CNXwrYqQScmEdiZFFAnJR262PxWEuNQtxfafNgV": 106052783,
+      "HVSaALzm7PoKvyhKxDH9TjivFJZ8EtCM72QU7aFeFB4E": 422938498558,
+      "A7hAgCzFw14fejgCp387JUJRMNyz4j89JKnhtKU8piqW": 106052783,
+      "8N3GDaZ2iwN65oxVatKTLPNooAVUJTbfiVJ1ahyqwjSk": 0
+     }
+    },
+    {
+     "signature": "4F7vmpVcUB855LdZZmT8WsUT8fXywYctuyrT4hxyRKnpFxvewqGGLfXtKYjpC537tG4K1bcHhygJXor9WfpbQPNH",
+     "signer": "CPducdLfgwTsJQEgWa1DA2BMCmU4jULAbVezWY8wL54o",
+     "pool_vault_pre": 128778096483257,
+     "pool_vault_post": 128777942456232,
+     "pool_vault_delta": -154027025,
+     "other_token_deltas": {
+      "62qc2CNXwrYqQScmEdiZFFAnJR262PxWEuNQtxfafNgV": 38604,
+      "CPducdLfgwTsJQEgWa1DA2BMCmU4jULAbVezWY8wL54o": 153949818,
+      "A7hAgCzFw14fejgCp387JUJRMNyz4j89JKnhtKU8piqW": 38603,
+      "8N3GDaZ2iwN65oxVatKTLPNooAVUJTbfiVJ1ahyqwjSk": 0
+     }
+    },
+    {
+     "signature": "s4K4KY6ZSpL3DCUh5iYTdqY5dWM3npcWUM3LjHLZZWg6fz47Jffdj2SCAKg4wWKsVfVJowqcs5XFUteGGQh2mei",
+     "signer": "Cm3CCGrdUFymkVJ3quyFDDPvA33nvHjimkGBUkAEgbBB",
+     "pool_vault_pre": 128777942456232,
+     "pool_vault_post": 129378890320366,
+     "pool_vault_delta": 600947864134,
+     "other_token_deltas": {
+      "62qc2CNXwrYqQScmEdiZFFAnJR262PxWEuNQtxfafNgV": 149862311,
+      "A7hAgCzFw14fejgCp387JUJRMNyz4j89JKnhtKU8piqW": 149862310,
+      "Cm3CCGrdUFymkVJ3quyFDDPvA33nvHjimkGBUkAEgbBB": -601247588755,
+      "8N3GDaZ2iwN65oxVatKTLPNooAVUJTbfiVJ1ahyqwjSk": 0
+     }
+    }
+   ]
+  },
+  {
+   "block": 466558089,
+   "_liveLine": 205551,
+   "action": "buy",
+   "tokenAmount": "540401.020456",
+   "quoteAmount": "0.356121403",
+   "tokensInPool": "128838489.29991",
+   "quoteInPool": "85.260001307",
+   "txSigner": "54VRaFqHRqbjE3pY6kHvtS42sPoFPFvkzKpSzfKwfUCr",
+   "signatures_in_slot": [
+    "41r74rNbhEFAQzYPCE2nLWst9PS5bx1TqPCDCpnaxigRkqWn2KU6LdvUS8gtYw5UsHuPu6opmnQppSgf6FzN8Dro"
+   ],
+   "tx": [
+    {
+     "signature": "41r74rNbhEFAQzYPCE2nLWst9PS5bx1TqPCDCpnaxigRkqWn2KU6LdvUS8gtYw5UsHuPu6opmnQppSgf6FzN8Dro",
+     "signer": "54VRaFqHRqbjE3pY6kHvtS42sPoFPFvkzKpSzfKwfUCr",
+     "pool_vault_pre": 129378890320366,
+     "pool_vault_post": 128839840302462,
+     "pool_vault_delta": -539050017904,
+     "other_token_deltas": {
+      "62qc2CNXwrYqQScmEdiZFFAnJR262PxWEuNQtxfafNgV": 135100256,
+      "54VRaFqHRqbjE3pY6kHvtS42sPoFPFvkzKpSzfKwfUCr": 538779817393,
+      "A7hAgCzFw14fejgCp387JUJRMNyz4j89JKnhtKU8piqW": 135100255,
+      "8N3GDaZ2iwN65oxVatKTLPNooAVUJTbfiVJ1ahyqwjSk": 0
+     }
+    }
+   ]
+  },
+  {
+   "block": 466558090,
+   "_liveLine": 205611,
+   "action": "buy",
+   "tokenAmount": "250.303312",
+   "quoteAmount": "0.000165639",
+   "tokensInPool": "128839589.99915",
+   "quoteInPool": "85.260166946",
+   "txSigner": "J4gWjsQUs97mGA76AEfy5PuGYgGgzfDRULFDRWt25uxs",
+   "signatures_in_slot": [
+    "23DJw1YC4ziJoyowWgV42XEn9kS3nJEYjF9FiNHfEKxTC3d36XJBShV5BqTrE81ohWRsJhsgVEYpvRVvbcwhge4A",
+    "2LEFsGrPR4VQKUxudHXPs7dMeLjqjgmmcRjtjKD4D6oN231Eommh1qbsbiS1rrzLzRH8wWc6YSBwiFEy9wTEXpcz"
+   ],
+   "tx": [
+    {
+     "signature": "23DJw1YC4ziJoyowWgV42XEn9kS3nJEYjF9FiNHfEKxTC3d36XJBShV5BqTrE81ohWRsJhsgVEYpvRVvbcwhge4A",
+     "signer": "9A1trXUK2FSCk51Mvj4WGP8EEuoQPxpHmLZudx51R52g",
+     "pool_vault_pre": 128839590624909,
+     "pool_vault_post": 127190739890421,
+     "pool_vault_delta": -1648850734488,
+     "other_token_deltas": {
+      "62qc2CNXwrYqQScmEdiZFFAnJR262PxWEuNQtxfafNgV": 413245799,
+      "9A1trXUK2FSCk51Mvj4WGP8EEuoQPxpHmLZudx51R52g": 1648024242891,
+      "A7hAgCzFw14fejgCp387JUJRMNyz4j89JKnhtKU8piqW": 413245798,
+      "8N3GDaZ2iwN65oxVatKTLPNooAVUJTbfiVJ1ahyqwjSk": 0
+     }
+    },
+    {
+     "signature": "2LEFsGrPR4VQKUxudHXPs7dMeLjqjgmmcRjtjKD4D6oN231Eommh1qbsbiS1rrzLzRH8wWc6YSBwiFEy9wTEXpcz",
+     "signer": "J4gWjsQUs97mGA76AEfy5PuGYgGgzfDRULFDRWt25uxs",
+     "pool_vault_pre": 128839840302462,
+     "pool_vault_post": 128839590624909,
+     "pool_vault_delta": -249677553,
+     "other_token_deltas": {
+      "62qc2CNXwrYqQScmEdiZFFAnJR262PxWEuNQtxfafNgV": 62576,
+      "J4gWjsQUs97mGA76AEfy5PuGYgGgzfDRULFDRWt25uxs": 249552401,
+      "A7hAgCzFw14fejgCp387JUJRMNyz4j89JKnhtKU8piqW": 62576,
+      "8N3GDaZ2iwN65oxVatKTLPNooAVUJTbfiVJ1ahyqwjSk": 0
+     }
+    }
+   ]
+  }
+ ]
+}

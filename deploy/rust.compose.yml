@@ -8,9 +8,22 @@ services:
   thp2-live:
     image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
     # Un seul flux WSS ; conversion et rattrapage dans un processus enfant.
-    # Rétention : live/retention_days (30 jours par défaut).
+    # Rétention : live/retention_days (30 jours par défaut, 60 au plus).
     command: ["history2", "live", "/data/thp2"]
     volumes: ["thp2-data:/data"]
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # Ordre on-chain (order.t2) de chaque heure scellée, depuis le portail SQD
+  # public (sortie vers portal.sqd.dev). N'écrit que hours/<heure>/order.t2
+  # (verrou live/order-hours.lock) ; jamais dans le chemin de thp2-live.
+  # Priorité basse et plafonds : le rattrapage ne doit pas affamer la collecte.
+  thp2-order:
+    image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
+    command: ["nice", "-n", "10", "history2", "order-hours", "/data/thp2", "--loop", "60"]
+    volumes: ["thp2-data:/data"]
+    mem_limit: 1g
+    cpus: 1.0
     stop_grace_period: 30s
     restart: unless-stopped
 

@@ -8,7 +8,7 @@
 //! are identical before and after sealing (unless the hour is repaired).
 use super::query::HOUR;
 use crate::{
-    history::{Curves, ROLE_BUY, ROLE_SELL, mint_key, wallet_roles},
+    history::{Curves, mint_key},
     thp2::{hour_id, hour_name},
 };
 use anyhow::{Context, Result, ensure};
@@ -555,6 +555,11 @@ pub trait LiveCurves {
         f: &mut dyn FnMut(&str, &Curves) -> Result<()>,
     ) -> Result<()>;
     fn summary(&self, hours: &BTreeSet<i64>, mint: &str) -> Summary;
+    /// The mint's last row (highest line) of the newest of `hours` holding
+    /// postings of it: token metadata (`token_info`). One frame read.
+    fn latest_row(&self, _hours: &BTreeSet<i64>, _mint: &str) -> Result<Option<Value>> {
+        Ok(None)
+    }
 }
 impl LiveCurves for OpenHours {
     fn coverage(&self, sealed: &HashMap<i64, String>) -> LiveCoverage {
@@ -570,6 +575,27 @@ impl LiveCurves for OpenHours {
     fn summary(&self, hours: &BTreeSet<i64>, mint: &str) -> Summary {
         OpenHours::summary(self, hours, mint)
     }
+    fn latest_row(&self, hours: &BTreeSet<i64>, mint: &str) -> Result<Option<Value>> {
+        for h in hours.iter().rev() {
+            let Some(p) = self.postings(*h, mint, false) else {
+                continue;
+            };
+            if let Some(r) = p.refs.iter().max_by_key(|r| r.line) {
+                return journal_row(&self.frame(&p, r.frame)?.0, r).map(Some);
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// The row `r` points to in its decoded journal frame.
+pub fn journal_row(frame: &[u8], r: &RowRef) -> Result<Value> {
+    let bytes = r
+        .start
+        .checked_add(r.len)
+        .and_then(|end| frame.get(r.start as usize..end as usize))
+        .context("journal row out of frame")?;
+    Ok(serde_json::from_slice(bytes)?)
 }
 impl<T: LiveCurves + ?Sized> LiveCurves for Arc<T> {
     fn coverage(&self, sealed: &HashMap<i64, String>) -> LiveCoverage {
@@ -584,6 +610,9 @@ impl<T: LiveCurves + ?Sized> LiveCurves for Arc<T> {
     }
     fn summary(&self, hours: &BTreeSet<i64>, mint: &str) -> Summary {
         (**self).summary(hours, mint)
+    }
+    fn latest_row(&self, hours: &BTreeSet<i64>, mint: &str) -> Result<Option<Value>> {
+        (**self).latest_row(hours, mint)
     }
 }
 
@@ -619,7 +648,6 @@ fn handoff_ms(journal: &Path) -> Option<i64> {
 fn apply(hour: &mut Hour, d: Delta) {
     let frame = hour.frames.len() as u32;
     hour.frames.push(d.frame);
-    let mut roles = Vec::new();
     let handoff = handoff_ms(&hour.path);
     for (row, start, len) in d.rows {
         hour.rows += 1;
@@ -653,14 +681,9 @@ fn apply(hour: &mut Hour, d: Delta) {
                 }
             }
         }
-        // Same rule as the sealed wallet postings (buy or sell trader role).
-        wallet_roles(&row, &mut roles, &mut Default::default());
-        let mut seen: Vec<&str> = Vec::new();
-        for (w, role) in &roles {
-            if role & (ROLE_BUY | ROLE_SELL) != 0 && !seen.contains(&w.as_str()) {
-                seen.push(w);
-                hour.wallets.entry(w.clone()).or_default().push(r);
-            }
+        // Same rule as the sealed wallet postings.
+        for w in crate::wallet_file::traders(&row) {
+            hour.wallets.entry(w.to_owned()).or_default().push(r);
         }
     }
 }

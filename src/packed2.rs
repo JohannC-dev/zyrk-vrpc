@@ -621,6 +621,17 @@ pub enum Spec {
     Fields(&'static [(&'static str, Spec)]),
     /// An array whose elements follow the inner spec.
     Items(&'static Spec),
+    /// An object with any keys (a wallet-keyed map): every entry, its value
+    /// following the inner spec.
+    Map(&'static Spec),
+}
+
+/// A key of an [`Item::Map`]: a dictionary word (sparse objects) or the key
+/// text itself (dense objects).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MapKey<'a> {
+    Word(u32),
+    Text(&'a str),
 }
 
 /// A projected value. Strings stay dictionary indices until asked for.
@@ -637,6 +648,8 @@ pub enum Item<'a> {
     Items(Vec<Item<'a>>),
     /// The values of the spec keys, in spec order; `None` when absent.
     Fields(Vec<Option<Item<'a>>>),
+    /// [`Spec::Map`]: the entries of the object, in stored order.
+    Map(Vec<(MapKey<'a>, Item<'a>)>),
     /// An array or object the spec does not open.
     Nested,
 }
@@ -915,6 +928,12 @@ impl<'a> Reader<'a> {
                         }
                     }
                 }
+                6 if matches!(spec, Spec::Map(_)) && any => {
+                    let Spec::Map(inner) = spec else {
+                        unreachable!()
+                    };
+                    self.map(&wanted, depth, inner)?
+                }
                 6 => {
                     let mode = self.byte()?;
                     ensure!(mode <= 1, "object mode");
@@ -1012,6 +1031,54 @@ impl<'a> Reader<'a> {
     }
 }
 
+impl<'a> Reader<'a> {
+    /// The objects of one column read as maps ([`Spec::Map`]).
+    fn map(
+        &mut self,
+        wanted: &[bool],
+        depth: usize,
+        inner: &Spec,
+    ) -> Result<Vec<Option<Item<'a>>>> {
+        let mut maps: Vec<Option<Vec<(MapKey<'a>, Item<'a>)>>> =
+            wanted.iter().map(|w| w.then(Vec::new)).collect();
+        match self.byte()? {
+            1 => {
+                let (lengths, total) = self.lengths(wanted.len())?;
+                let mut keys = Vec::with_capacity(total);
+                let mut inner_want = Vec::with_capacity(total);
+                for (length, w) in lengths.iter().zip(wanted) {
+                    for _ in 0..*length {
+                        keys.push(self.word_id()?);
+                        inner_want.push(*w);
+                    }
+                }
+                let values = self.project(total, depth + 1, &inner_want, inner)?;
+                let mut entries = keys.into_iter().zip(values);
+                for (length, m) in lengths.into_iter().zip(&mut maps) {
+                    for (key, value) in entries.by_ref().take(length) {
+                        if let Some(m) = m {
+                            m.push((MapKey::Word(key), value.context("missing map value")?));
+                        }
+                    }
+                }
+            }
+            0 => {
+                for _ in 0..self.count()? {
+                    let key = std::str::from_utf8(self.raw_string()?)?;
+                    let field = self.project(wanted.len(), depth + 1, wanted, inner)?;
+                    for (m, value) in maps.iter_mut().zip(field) {
+                        if let (Some(m), Some(value)) = (m, value) {
+                            m.push((MapKey::Text(key), value));
+                        }
+                    }
+                }
+            }
+            _ => bail!("object mode"),
+        }
+        Ok(maps.into_iter().map(|m| m.map(Item::Map)).collect())
+    }
+}
+
 fn result_assign<'a>(
     result: &mut [Option<Item<'a>>],
     positions: &[usize],
@@ -1074,6 +1141,11 @@ mod tests {
             (Spec::Items(inner), Value::Array(a)) => {
                 serde_json::json!({ "items": a.iter().map(|v| expected(v, inner)).collect::<Vec<_>>() })
             }
+            (Spec::Map(inner), Value::Object(o)) => Value::Object(
+                o.iter()
+                    .map(|(k, v)| (k.clone(), expected(v, inner)))
+                    .collect(),
+            ),
             (_, Value::Array(_) | Value::Object(_)) => "<nested>".into(),
             (_, Value::Number(n)) => serde_json::json!({ "number": n.to_string() }),
             (_, v) => v.clone(),
@@ -1098,6 +1170,21 @@ mod tests {
                     .map(|i| {
                         i.as_ref()
                             .map_or(Value::String("<absent>".into()), |i| projected(p, i))
+                    })
+                    .collect(),
+            ),
+            Item::Map(v) => Value::Object(
+                v.iter()
+                    .map(|(k, i)| {
+                        let k = match k {
+                            MapKey::Text(t) => (*t).to_owned(),
+                            MapKey::Word(id) => match p.word(*id).unwrap() {
+                                WordRef::Text(t) => t.to_owned(),
+                                WordRef::Base58(b) => bs58::encode(b).into_string(),
+                                WordRef::External(_) => unreachable!(),
+                            },
+                        };
+                        (k, projected(p, i))
                     })
                     .collect(),
             ),
@@ -1152,6 +1239,38 @@ mod tests {
         );
         for n in 0..packed.len() {
             assert!(project(&packed[..n], None, &ROW).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn maps_project_every_entry_dense_or_sparse() -> Result<()> {
+        static AMOUNT: Spec = Spec::Fields(&[("amount", Spec::Value)]);
+        static MAP: Spec = Spec::Fields(&[("r", Spec::Map(&AMOUNT)), ("n", Spec::Value)]);
+        let w = |i: u8| bs58::encode([i; 32]).into_string();
+        // One frame with a dense map (few keys), one with sparse maps.
+        let dense: Vec<Value> = vec![
+            serde_json::json!({"r": {w(1): {"amount": 1.5, "share": "100%"}}, "n": 1}),
+            serde_json::json!({"r": {w(1): {"amount": 2}, w(2): {"amount": null}}}),
+            serde_json::json!({"r": 7, "n": 3}),
+        ];
+        let sparse: Vec<Value> = (0..40u8)
+            .map(|i| {
+                serde_json::json!({"r": {w(i): {"amount": i, "x": [1]}, w(i + 100): {"amount": 0.5}}, "n": i})
+            })
+            .collect();
+        for rows in [dense, sparse] {
+            let packed = encode(&rows)?;
+            let decoded = decode(&packed)?;
+            let p = project(&packed, None, &MAP)?;
+            for (r, v) in p.rows.iter().zip(&decoded) {
+                assert_eq!(projected(&p, r.as_ref().unwrap()), expected(v, &MAP));
+            }
+            let some = project(&packed, Some(&[1]), &MAP)?;
+            assert_eq!(
+                projected(&some, some.rows[1].as_ref().unwrap()),
+                expected(&decoded[1], &MAP)
+            );
         }
         Ok(())
     }

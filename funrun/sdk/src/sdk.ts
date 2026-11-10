@@ -46,6 +46,26 @@ export interface Window {
   readonly allowPartial?: boolean;
   /** Fill `HourBatch.signatures` (88 characters per trade: ask only if needed). */
   readonly withSignatures?: boolean;
+  /**
+   * Fill `HourBatch.market`: pool reserves, fee rates, signer, priority fee
+   * and flags of each trade (75 more bytes per trade, counted in the read
+   * limit). Without it these fields are neither read nor sent.
+   */
+  readonly withMarket?: boolean;
+  /**
+   * Also return pool events as rows with `side` {@link Side.event} and their
+   * kind in `market.event` (implies `withMarket`). Token reads: every event of
+   * the mint (creation, migration, pool creation, liquidity added or
+   * removed). Wallet reads: the tokens the wallet created. Event rows have
+   * `op` 65535; skip them (`side[i] === Side.event`) when you sum trades.
+   */
+  readonly withEvents?: boolean;
+  /**
+   * Fill `HourBatch.order` (on-chain order: transaction index, event rank,
+   * block time) and deliver each batch in on-chain order instead of provider
+   * order. 15 bytes per trade.
+   */
+  readonly withOrder?: boolean;
 }
 
 /** Options of `ctx.data.walletTrades` and `ctx.data.tokenTrades`. */
@@ -55,9 +75,59 @@ export interface TradeQuery extends Window {
 }
 
 /** `HourBatch.side` values. */
-export const Side = { buy: 0, sell: 1 } as const;
+export const Side = { buy: 0, sell: 1, event: 2 } as const;
 /** `HourBatch.protocol` values. */
 export const Protocol = { pumpfun: 0, pumpswap: 1 } as const;
+/** Bits of `HourBatch.order.flags`. A trade has `known` or one `unknown*` reason. */
+export const OrderFlag = {
+  /** `txIndex` and `eventIndex` are set. */
+  known: 1,
+  /** Joined by the trade's signature. */
+  bySignature: 2,
+  /**
+   * An identical trade (same slot, pool, trader and amounts) sits in another
+   * transaction of the slot: which of the two is which is not certain.
+   */
+  ambiguous: 4,
+  /** An amount of the trade equals none of its chain event's. */
+  amountDiffers: 8,
+  /** The slot's block was searched; no transaction fits the trade. */
+  unknownNoMatch: 16,
+  /** Order not known yet: open hour, hour not ordered yet, slot not covered. */
+  unknownNotCovered: 32,
+  /** Nothing to join (no slot, or no operation with a chain event). */
+  unknownNoKey: 64,
+  /**
+   * The finalized chain has no block at the trade's slot (skipped slot,
+   * abandoned fork): the provider published a trade that did not happen.
+   * Drop it from a backtest.
+   */
+  notFinalized: 128,
+} as const;
+/** `order.txIndex` value when unknown. */
+export const NO_TX_INDEX = 0xffff_ffff;
+/** `order.eventIndex` value when unknown. */
+export const NO_EVENT_INDEX = 0xffff;
+
+/**
+ * On-chain order of each trade of a batch (`withOrder: true`). With it, the
+ * batch is sorted by `(slot, txIndex, eventIndex)`, trades of unknown order
+ * last within their slot. `(slot, txIndex)` names the transaction.
+ */
+export interface OrderColumns {
+  /** Index of the transaction in its block (votes included, as `getBlock`); {@link NO_TX_INDEX} when unknown. */
+  readonly txIndex: Uint32Array;
+  /**
+   * Rank of the trade's event among the Pump.fun/PumpSwap events of its
+   * transaction, in execution order; {@link NO_EVENT_INDEX} when unknown.
+   */
+  readonly eventIndex: Uint16Array;
+  /** Block time from the chain in ms (1 s resolution); `NaN` when unknown. */
+  readonly blockTimeMs: Float64Array;
+  /** {@link OrderFlag} bits. */
+  readonly flags: Uint8Array;
+}
+
 /** Value of an address column (`pool`, `trader`) when the address is absent. */
 export const NO_ADDRESS = -1;
 export const HOUR_MS = 3_600_000;
@@ -66,7 +136,8 @@ export const SOL_MINT: Address = "So11111111111111111111111111111111111111112";
 
 /**
  * The trades of one hour of a window, as columns: entry `i` of every array
- * describes trade `i`. Rows are in provider order `(hour, line, op)`.
+ * describes trade `i`. Rows are in provider order `(hour, line, op)`, or in
+ * on-chain order with `withOrder: true` (see {@link OrderColumns}).
  *
  * Arrays are read-only views of server memory, valid for the whole
  * execution. Copy what you keep (`Array.from`, `slice`) only if you need to
@@ -132,7 +203,164 @@ export interface HourBatch {
 
   /** Only with `withSignatures: true`; `null` when not stored for a trade. */
   readonly signatures?: readonly (string | null)[];
+  /** Only with `withMarket: true`. */
+  readonly market?: MarketColumns;
+  /** Only with `withOrder: true`; the batch is then in on-chain order. */
+  readonly order?: OrderColumns;
 }
+
+/** `MarketColumns.event` values. */
+export const MarketEvent = {
+  /** A trade. */
+  none: 0,
+  /** The token left its bonding curve: `pool` is the new pumpswap pool, reserves are its own. */
+  migrate: 1,
+  createPool: 2,
+  /** Liquidity added by `trader`: amounts added, reserves after. */
+  add: 3,
+  /** Liquidity removed by `trader`: amounts removed, reserves after. */
+  remove: 4,
+  /**
+   * The token was created: `market.signer` signed it, `market.creatorFeeRecipient`
+   * is the creator named by the bonding curve (they differ for 17 % of
+   * creations). The creator's initial buy, if any, is the trade of the same
+   * `line`, flagged {@link MarketFlag.creatorInitialBuy}.
+   */
+  create: 5,
+  /**
+   * Fee distributions (provider `distributeFees` rows, `withEvents` token
+   * reads). `quoteMint` is the mint paid (`feeMint`; SOL for `sol`),
+   * `quoteRaw` the total paid by the row (at `quoteDecimals`: the mint's
+   * decimals when known, else those the amounts are written with),
+   * `tokenRaw` 0, `trader` the recipient when the row has a single one
+   * ({@link NO_ADDRESS} otherwise). Fees to the token's holders, up to 8
+   * recipients per row.
+   */
+  feeHolders: 6,
+  /** Creator fees paid to the shareholders of a fee-sharing token. */
+  feeShareholders: 7,
+  /**
+   * Creator fees collected by the creator. Usually without token
+   * ({@link MarketFlag.feeWithoutToken}): such rows are in no token read.
+   */
+  feeCreator: 8,
+  /** Fees claimed by a social account. */
+  feeSocial: 9,
+  /** A fee distribution of another type. */
+  feeOther: 10,
+} as const;
+
+/** Bits of `MarketColumns.flags`. */
+export const MarketFlag = {
+  /** `tokenReserve` and `quoteReserve` are set. */
+  reserves: 1,
+  /** `virtualTokenReserve` and `virtualQuoteReserve` are set. */
+  virtualReserves: 2,
+  /**
+   * The provider row holds several operations on this pool (e.g. a buy and
+   * a sell in one transaction): its reserves are the state after the whole
+   * row, not after this operation.
+   */
+  multiOpRow: 4,
+  /**
+   * Token reads only: the previous trade of this pool in the batch, with
+   * this trade's token amount, does not give this trade's token reserve. An
+   * event between them is missing (liquidity, migration, a row the provider
+   * did not send) or the provider order differs from the chain order.
+   */
+  chainBreak: 8,
+  /** No earlier trade of this pool in the batch to check against. */
+  chainUnchecked: 16,
+  /** The creator's initial buy, made by the `create` of the token. */
+  creatorInitialBuy: 32,
+  /** `cashbackEnabled` of the provider row. */
+  cashback: 64,
+  /** `mayhemMode` of the provider row. */
+  mayhem: 128,
+  /**
+   * A fee distribution that names no token (`mint` is the empty address):
+   * creator fees collected from the creator's vault, which pools the fees
+   * of all the creator's tokens. No read returns such rows today (they are
+   * in no token read): reserved for a read of fee recipients.
+   */
+  feeWithoutToken: 256,
+  /**
+   * PumpSwap pool inverted on-chain (token is the on-chain quote): fees are
+   * taken in tokens. The reserve is the provider's, which leaves them out: a
+   * buy of X leaves `ceil(X * 25 / 10000)` more tokens in the pool, and the
+   * trader receives 0.30 % less than `tokenRaw`. `chainBreak` accounts for it.
+   */
+  invertedPool: 512,
+} as const;
+
+/**
+ * Pool state and fees of each trade (`withMarket: true`), entry `i` for
+ * trade `i`. Reserves are raw integers (token at `tokenDecimals`, quote at
+ * `quoteDecimals`): the state of the pool **after** the provider row of the
+ * trade. `0` when absent (see `flags`). Rates in basis points, `NaN` when
+ * absent. See docs/FUNCTIONS.md, "Pool state".
+ */
+export interface MarketColumns {
+  /** Real reserves (provider `tokensInPool`, `quoteInPool`). */
+  readonly tokenReserve: BigUint64Array;
+  readonly quoteReserve: BigUint64Array;
+  /**
+   * Pumpfun: the virtual reserves of the bonding curve, the ones its
+   * constant product uses. Pumpswap: the provider's virtual reserves, when
+   * it gives them.
+   */
+  readonly virtualTokenReserve: BigUint64Array;
+  readonly virtualQuoteReserve: BigUint64Array;
+  /** Provider `poolFeeRate` × 10 000. */
+  readonly poolFeeBps: Float64Array;
+  /** Provider `solRouteFeeRate` × 10 000. */
+  readonly routeFeeBps: Float64Array;
+  /** Provider `holderRewardsRate` × 10 000. */
+  readonly holderRewardsBps: Float64Array;
+  /** Index in `addresses` of the creator fee recipient; `-1` when absent. */
+  readonly creatorFeeRecipient: Int32Array;
+  /** Index in `addresses` of the transaction signer; `-1` when absent. */
+  readonly signer: Int32Array;
+  /** Priority fee of the transaction in lamports; `2n ** 64n - 1n` when absent. */
+  readonly priorityFeeRaw: BigUint64Array;
+  /** {@link MarketFlag} bits. */
+  readonly flags: Uint16Array;
+  /** {@link MarketEvent}: `0` for a trade. */
+  readonly event: Uint8Array;
+}
+
+/**
+ * Latest known token metadata (`metadata` of `tokenTotals`): provider values
+ * copied verbatim from the newest row of the mint that is cheap to reach,
+ * `null` when the row lacks them. `name`, `symbol` and `uri` of stored hours
+ * come from the hour's `tokens.t2` (the newest hour that has them), cut at
+ * 128, 64 and 512 UTF-8 bytes.
+ */
+export type TokenMetadata = {
+  readonly name: string | null;
+  readonly symbol: string | null;
+  readonly uri: string | null;
+  /** Provider value in token units (may be fractional). */
+  readonly supply: number | null;
+  readonly decimals: number | null;
+  readonly tokenProgram: string | null;
+  readonly mintAuthority: string | null;
+  readonly freezeAuthority: string | null;
+  readonly quoteMint: string | null;
+  readonly quoteName: string | null;
+  readonly quoteSymbol: string | null;
+  readonly quoteUri: string | null;
+  /** Time, slot and signature of the row the values come from. */
+  readonly asOfMs: number | null;
+  readonly slot: number | null;
+  readonly signature: string | null;
+  /** `"open"`: the hour being written; `"sealed"`: a stored hour. */
+  readonly source: "sealed" | "open";
+  /** Time of the row `name`/`symbol`/`uri` come from (absent: no names known). */
+  readonly namesAsOfMs?: number | null;
+  /** One of `name`/`symbol`/`uri` was longer than its limit and was cut. */
+  readonly namesTruncated?: boolean;
+};
 
 /**
  * Parameters of `/v1/volume/search`, with the same names and units
@@ -211,16 +439,28 @@ export type Trigger =
     }
   | {
       readonly kind: "volume";
-      /** Cumulative quote volume since creation, raw units, decimal string. */
+      /**
+       * Quote volume threshold, raw units, decimal string: volume since
+       * creation, or over the last `windowMs` when given.
+       */
       readonly thresholdRaw: string;
       readonly mint?: Address;
       readonly quote?: Address;
+      /**
+       * Sliding window, 1 000 to 3 600 000 ms: fires on the trade that brings
+       * the token's volume of the last `windowMs` from below the threshold to
+       * at least it; again only after it fell back below.
+       */
+      readonly windowMs?: number;
     }
   | {
       readonly kind: "priceVariation";
       readonly mint?: Address;
       readonly mode: "rise" | "fall" | "both";
-      /** 2 to 11. */
+      /**
+       * 1.01 to 11, at most four decimals: `rise` is end ≥ start × factor,
+       * `fall` end ≤ start ÷ factor. See {@link priceFactor} for percents.
+       */
       readonly factor: number;
       /** 15 000 to 3 600 000. */
       readonly durationMs: number;
@@ -229,7 +469,20 @@ export type Trigger =
       readonly kind: "interval";
       /** 1 000 to 86 400 000. */
       readonly everyMs: number;
+    }
+  | {
+      /**
+       * Pool events of the live feed ({@link PoolEvent}): of `mint`, or of
+       * every token without it; of the listed kinds, or every kind.
+       */
+      readonly kind: "poolEvent";
+      readonly mint?: Address;
+      /** Non-empty, no duplicate. */
+      readonly events?: readonly PoolEventKind[];
     };
+
+/** Names of the pool events ({@link MarketEvent} keys other than `none`). */
+export type PoolEventKind = Exclude<keyof typeof MarketEvent, "none">;
 
 export interface Subscription {
   /** Function called with a {@link Delivery}. */
@@ -272,15 +525,71 @@ export interface MarketOperation {
   readonly [field: string]: unknown;
 }
 
+/**
+ * A pool event as published by the live feed: the same values as the
+ * `withEvents` row of {@link HourBatch} for the same provider row (`order.ord`
+ * is its `"hour:line:65535"` id, `code` its `market.event`).
+ */
+export interface PoolEvent {
+  readonly type: "poolEvent";
+  readonly kind: PoolEventKind;
+  /** {@link MarketEvent} value. */
+  readonly code: number;
+  readonly id: string;
+  readonly mint: Address;
+  /** For a migration, the new pumpswap pool. */
+  readonly pool: Address;
+  readonly protocol: "pumpfun" | "pumpswap";
+  /** The liquidity provider of `add` / `remove`; `null` otherwise. */
+  readonly trader: Address | null;
+  readonly signature: string | null;
+  /** Amounts added or removed; `"0"` for other kinds. */
+  readonly token: {
+    readonly raw: string;
+    readonly amount: string;
+    readonly decimals: number;
+  };
+  readonly quote: {
+    readonly mint: Address;
+    readonly raw: string;
+    readonly amount: string;
+    readonly decimals: number;
+  };
+  readonly time: { readonly ms: number; readonly receivedMs: number | null };
+  readonly order: { readonly ord: string; readonly slot: number };
+  readonly publishSeq: number;
+  /** The pool after the row: raw reserves (decimal strings), fees, signer. */
+  readonly market: {
+    readonly tokenReserveRaw: string | null;
+    readonly quoteReserveRaw: string | null;
+    readonly virtualTokenReserveRaw: string | null;
+    readonly virtualQuoteReserveRaw: string | null;
+    readonly signer: Address | null;
+    readonly [field: string]: unknown;
+  };
+  readonly [field: string]: unknown;
+}
+
 export type SubscriptionEvent =
   | { readonly kind: "trade"; readonly operation: MarketOperation }
-  | { readonly kind: "volume"; readonly operation: MarketOperation }
+  | { readonly kind: "poolEvent"; readonly event: PoolEvent }
+  | {
+      readonly kind: "volume";
+      readonly operation: MarketOperation;
+      /** With `windowMs` only: the window and its volume after this trade. */
+      readonly windowMs?: number;
+      readonly windowQuoteRaw?: string;
+    }
   | { readonly kind: "interval"; readonly scheduledAt: number }
   | { readonly kind: "priceVariation"; readonly signal: Json }
   | { readonly kind: "priceStatus"; readonly status: Json }
   | {
       readonly kind: "gap";
-      /** `retention`, `replay_limit`, `missing_events`, `source_reset`, `price_coverage`… */
+      /**
+       * `retention`, `replay_limit`, `missing_events`, `source_reset`,
+       * `price_coverage`, `window_not_observed` (windowed `volume`: trades
+       * whose window was not observed)…
+       */
       readonly reason: string;
       readonly [field: string]: unknown;
     };
@@ -601,6 +910,21 @@ export function operationTradeId(operation: MarketOperation): string | null {
   return operation.order?.ord ?? null;
 }
 
+/**
+ * `priceVariation` factor for a percent change: `priceFactor(20)` is 1.2
+ * (rise of 20 %), `priceFactor(-10)` is 1.1111 (fall of 10 %: 1 / 0.9,
+ * rounded down to four decimals so that an exact 10 % fall fires). Throws a
+ * `RangeError` outside 1.01 to 11 (+1 % to +1 000 %, −1 % to −90.9 %).
+ */
+export function priceFactor(percent: number): number {
+  const ratio = percent >= 0 ? 1 + percent / 100 : 1 / (1 + percent / 100);
+  const factor = Math.floor(ratio * 10_000 + 1e-9) / 10_000;
+  if (!(factor >= 1.01 && factor <= 11)) {
+    throw new RangeError(`priceFactor: ${percent} % is outside 1.01..11`);
+  }
+  return factor;
+}
+
 /** Entry `index` of the batch dictionary; `null` for {@link NO_ADDRESS}. */
 export function addressAt(batch: HourBatch, index: number): Address | null {
   return index < 0 ? null : (batch.addresses[index] ?? null);
@@ -627,6 +951,8 @@ export function quoteMintOf(batch: HourBatch, i: number): Address {
   return addressAt(batch, batch.quoteMint[i] ?? NO_ADDRESS) ?? "";
 }
 export function sideOf(batch: HourBatch, i: number): "buy" | "sell" {
+  if (batch.side[i] === Side.event)
+    throw new RangeError(`Row ${i} is a pool event (withEvents), not a trade`);
   return batch.side[i] === Side.sell ? "sell" : "buy";
 }
 export function protocolOf(
@@ -634,6 +960,35 @@ export function protocolOf(
   i: number,
 ): "pumpfun" | "pumpswap" {
   return batch.protocol[i] === Protocol.pumpswap ? "pumpswap" : "pumpfun";
+}
+
+/**
+ * On-chain order of trades `i` and `j` of batches with `withOrder: true`
+ * (possibly two batches), for `Array#sort`: slot, transaction, event; a
+ * trade of unknown order after the known ones of its slot. Batches of
+ * consecutive hours can overlap by a few slots (the provider files a trade
+ * by its reception): sort across batches with this when that matters.
+ */
+export function compareChainOrder(
+  a: HourBatch,
+  i: number,
+  b: HourBatch,
+  j: number,
+): number {
+  const x = a.order,
+    y = b.order;
+  if (!x || !y)
+    throw new RangeError(
+      "compareChainOrder needs batches read withOrder: true",
+    );
+  return (
+    (a.slot[i] ?? 0) - (b.slot[j] ?? 0) ||
+    (x.txIndex[i] ?? NO_TX_INDEX) - (y.txIndex[j] ?? NO_TX_INDEX) ||
+    (x.eventIndex[i] ?? NO_EVENT_INDEX) - (y.eventIndex[j] ?? NO_EVENT_INDEX) ||
+    a.hour - b.hour ||
+    (a.line[i] ?? 0) - (b.line[j] ?? 0) ||
+    (a.op[i] ?? 0) - (b.op[j] ?? 0)
+  );
 }
 
 /** First millisecond of an hour number. */

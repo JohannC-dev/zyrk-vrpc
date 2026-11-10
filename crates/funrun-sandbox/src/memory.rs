@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use funrun_proto::columns::{
-    HistoryReader, HourBatch, ReadError, ReadRequest, ReadResult, Scope, SideFilter,
+    HistoryReader, HourBatch, MarketColumns, OrderColumns, ReadError, ReadRequest, ReadResult,
+    Scope, SideFilter,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -74,6 +75,18 @@ fn map_floats(history: &mut MemoryHistory, f: impl Fn(f64) -> f64) {
             &mut batch.usd_value,
         ] {
             column.iter_mut().for_each(|v| *v = f(*v));
+        }
+        if let Some(m) = &mut batch.market {
+            for column in [
+                &mut m.pool_fee_bps,
+                &mut m.route_fee_bps,
+                &mut m.holder_rewards_bps,
+            ] {
+                column.iter_mut().for_each(|v| *v = f(*v));
+            }
+        }
+        if let Some(o) = &mut batch.order {
+            o.block_time_ms.iter_mut().for_each(|v| *v = f(*v));
         }
     }
 }
@@ -211,6 +224,35 @@ fn filter(batch: &HourBatch, request: &ReadRequest) -> HourBatch {
         out.quote_price_usd.push(batch.quote_price_usd[i]);
         out.usd_value.push(batch.usd_value[i]);
     }
+    if let (true, Some(m)) = (request.with_market, &batch.market) {
+        let mut o = MarketColumns::with_capacity(keep.len());
+        for &i in &keep {
+            o.token_reserve.push(m.token_reserve[i]);
+            o.quote_reserve.push(m.quote_reserve[i]);
+            o.virtual_token_reserve.push(m.virtual_token_reserve[i]);
+            o.virtual_quote_reserve.push(m.virtual_quote_reserve[i]);
+            o.pool_fee_bps.push(m.pool_fee_bps[i]);
+            o.route_fee_bps.push(m.route_fee_bps[i]);
+            o.holder_rewards_bps.push(m.holder_rewards_bps[i]);
+            o.creator_fee_recipient
+                .push(address(m.creator_fee_recipient[i] as i64) as i32);
+            o.signer.push(address(m.signer[i] as i64) as i32);
+            o.priority_fee_raw.push(m.priority_fee_raw[i]);
+            o.flags.push(m.flags[i]);
+            o.event.push(m.event[i]);
+        }
+        out.market = Some(o);
+    }
+    if let (true, Some(o)) = (request.with_order, &batch.order) {
+        let mut c = OrderColumns::with_capacity(keep.len());
+        for &i in &keep {
+            c.tx_index.push(o.tx_index[i]);
+            c.event_index.push(o.event_index[i]);
+            c.block_time_ms.push(o.block_time_ms[i]);
+            c.flags.push(o.flags[i]);
+        }
+        out.order = Some(c);
+    }
     out.addresses = addresses;
     if request.with_signatures {
         out.signatures = batch
@@ -261,6 +303,47 @@ pub fn sample_batch(hour: i64, rows: usize, trader: &str, mint: &str) -> HourBat
                 .map(|i| (i % 7 != 6).then(|| format!("sig{hour}-{i}")))
                 .collect(),
         ),
+        market: Some(MarketColumns {
+            token_reserve: (0..rows as u64).map(|i| 800_000_000_000_000 - i).collect(),
+            quote_reserve: (0..rows as u64).map(|i| 5_000_000_000 + i).collect(),
+            virtual_token_reserve: vec![1_073_000_000_000_000; rows],
+            virtual_quote_reserve: vec![30_000_000_000; rows],
+            pool_fee_bps: vec![125.0; rows],
+            route_fee_bps: vec![125.0; rows],
+            holder_rewards_bps: vec![f64::NAN; rows],
+            creator_fee_recipient: vec![-1; rows],
+            signer: vec![1; rows],
+            priority_fee_raw: vec![21_004; rows],
+            flags: (0..rows).map(|i| 3 | if i == 0 { 32 } else { 0 }).collect(),
+            event: vec![0; rows],
+        }),
+        // One trade per slot; the last one's order is not known.
+        order: Some(OrderColumns {
+            tx_index: (0..rows)
+                .map(|i| {
+                    if i + 1 == rows {
+                        u32::MAX
+                    } else {
+                        (i % 9) as u32 * 40
+                    }
+                })
+                .collect(),
+            event_index: (0..rows)
+                .map(|i| if i + 1 == rows { u16::MAX } else { 0 })
+                .collect(),
+            block_time_ms: (0..rows)
+                .map(|i| {
+                    if i + 1 == rows {
+                        f64::NAN
+                    } else {
+                        ((base / 1000.0).floor() + i as f64) * 1000.0
+                    }
+                })
+                .collect(),
+            flags: (0..rows)
+                .map(|i| if i + 1 == rows { 32 } else { 1 })
+                .collect(),
+        }),
     }
 }
 

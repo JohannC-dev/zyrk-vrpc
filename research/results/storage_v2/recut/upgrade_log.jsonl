@@ -1,0 +1,25 @@
+{"blocks":[821,1046],"blocks_bytes":[46183930,44583572],"cut":true,"done":2,"level":19,"seconds":81.862163598,"todo":24,"upgraded":"2026-11-07-14","wallet_file_bytes":30467861}
+{"blocks":[873,1122],"blocks_bytes":[49715134,48086468],"cut":true,"done":1,"level":19,"seconds":89.921583618,"todo":24,"upgraded":"2026-11-07-15","wallet_file_bytes":32139642}
+{"blocks":[759,956],"blocks_bytes":[41209063,39685355],"cut":true,"done":3,"level":19,"seconds":66.160742817,"todo":24,"upgraded":"2026-11-07-13","wallet_file_bytes":26586357}
+{"blocks":[661,849],"blocks_bytes":[37372872,36090024],"cut":true,"done":4,"level":19,"seconds":62.100426331,"todo":24,"upgraded":"2026-11-07-12","wallet_file_bytes":25278439}
+{"blocks":[636,819],"blocks_bytes":[35065182,33820055],"cut":true,"done":6,"level":19,"seconds":58.457239834,"todo":24,"upgraded":"2026-11-07-10","wallet_file_bytes":23926811}
+{"blocks":[623,829],"blocks_bytes":[37689508,36454130],"cut":true,"done":5,"level":19,"seconds":63.71173449,"todo":24,"upgraded":"2026-11-07-11","wallet_file_bytes":25905677}
+{"blocks":[606,771],"blocks_bytes":[33529842,32381176],"cut":true,"done":8,"level":19,"seconds":58.233035384,"todo":24,"upgraded":"2026-11-07-08","wallet_file_bytes":23137971}
+{"blocks":[613,800],"blocks_bytes":[36034521,34886154],"cut":true,"done":7,"level":19,"seconds":64.640512296,"todo":24,"upgraded":"2026-11-07-09","wallet_file_bytes":25083436}
+{"blocks":[680,872],"blocks_bytes":[37763305,36453655],"cut":true,"done":9,"level":19,"seconds":62.387258972,"todo":24,"upgraded":"2026-11-07-07","wallet_file_bytes":25865953}
+{"blocks":[712,923],"blocks_bytes":[40613016,39211630],"cut":true,"done":10,"level":19,"seconds":66.807286261,"todo":24,"upgraded":"2026-11-07-06","wallet_file_bytes":26819032}
+{"blocks":[686,901],"blocks_bytes":[41208377,39862045],"cut":true,"done":11,"level":19,"seconds":68.072143891,"todo":24,"upgraded":"2026-11-07-05","wallet_file_bytes":27098793}
+{"blocks":[693,894],"blocks_bytes":[39957642,38586378],"cut":true,"done":12,"level":19,"seconds":65.895531991,"todo":24,"upgraded":"2026-11-07-04","wallet_file_bytes":26480687}
+{"blocks":[732,918],"blocks_bytes":[40622287,39157104],"cut":true,"done":13,"level":19,"seconds":65.461579147,"todo":24,"upgraded":"2026-11-07-03","wallet_file_bytes":26208762}
+{"blocks":[787,1003],"blocks_bytes":[45586560,43975153],"cut":true,"done":14,"level":19,"seconds":75.430555517,"todo":24,"upgraded":"2026-11-07-02","wallet_file_bytes":29031773}
+{"blocks":[783,1004],"blocks_bytes":[45021490,43427832],"cut":true,"done":15,"level":19,"seconds":78.905408274,"todo":24,"upgraded":"2026-11-07-01","wallet_file_bytes":28216075}
+{"blocks":[848,1066],"blocks_bytes":[46385602,44651407],"cut":true,"done":16,"level":19,"seconds":81.995887576,"todo":24,"upgraded":"2026-11-07-00","wallet_file_bytes":29044766}
+{"blocks":[898,1139],"blocks_bytes":[49705101,47871737],"cut":true,"done":17,"level":19,"seconds":81.541769457,"todo":24,"upgraded":"2026-11-06-23","wallet_file_bytes":31811138}
+{"blocks":[947,1164],"blocks_bytes":[50198613,48310232],"cut":true,"done":18,"level":19,"seconds":79.413036536,"todo":24,"upgraded":"2026-11-06-22","wallet_file_bytes":30707332}
+{"blocks":[972,1226],"blocks_bytes":[54573645,52584884],"cut":true,"done":19,"level":19,"seconds":88.011685725,"todo":24,"upgraded":"2026-11-06-21","wallet_file_bytes":34139560}
+{"blocks":[929,1158],"blocks_bytes":[50996968,49060155],"cut":true,"done":20,"level":19,"seconds":81.886988067,"todo":24,"upgraded":"2026-11-06-20","wallet_file_bytes":31835983}
+{"blocks":[877,1089],"blocks_bytes":[49235374,47445228],"cut":true,"done":21,"level":19,"seconds":85.461395172,"todo":24,"upgraded":"2026-11-06-19","wallet_file_bytes":30580242}
+{"blocks":[937,1161],"blocks_bytes":[51406893,49430860],"cut":true,"done":22,"level":19,"seconds":87.854746605,"todo":24,"upgraded":"2026-11-06-18","wallet_file_bytes":32082456}
+{"blocks":[987,1229],"blocks_bytes":[55075434,53088166],"cut":true,"done":23,"level":19,"seconds":88.818100791,"todo":24,"upgraded":"2026-11-06-17","wallet_file_bytes":33779571}
+{"blocks":[1007,1276],"blocks_bytes":[57001734,55048153],"cut":true,"done":24,"level":19,"seconds":91.330744434,"todo":24,"upgraded":"2026-11-06-16","wallet_file_bytes":35924664}
+{"wall_s": 905.8, "user_s": 1724.3, "sys_s": 10.9, "max_rss_mb": 440, "exit": 0}

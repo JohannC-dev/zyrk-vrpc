@@ -9,12 +9,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::{Fault, Kind, fault, fault_msg};
-use crate::model::PriceMode;
+use crate::model::{PriceFactor, PriceMode};
 
 /// Largest upstream answer accepted (v1 `maxPageBytes`).
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-/// One market publication. Unknown fields are kept and delivered as is.
+/// One market publication: a trade, or (with a `type`) a pool event or a
+/// kind this version does not know, which no trigger matches. Unknown fields
+/// are kept and delivered as is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarketEvent {
     pub publish_seq: i64,
@@ -37,7 +39,8 @@ fn is_trade_id(text: &str) -> bool {
 }
 
 impl MarketEvent {
-    /// Checks the fields funrun relies on (`MarketEvent` schema of v1).
+    /// Checks the fields funrun relies on (`MarketEvent` schema of v1 for a
+    /// trade).
     pub fn decode(raw: Value) -> Result<MarketEvent, String> {
         let object = raw.as_object().ok_or("expected an object")?;
         let publish_seq = object
@@ -45,6 +48,23 @@ impl MarketEvent {
             .and_then(Value::as_i64)
             .filter(|n| *n >= 0)
             .ok_or("publishSeq")?;
+        match object.get("type") {
+            None => {}
+            Some(Value::String(t)) if t == POOL_EVENT => {
+                object.get("mint").and_then(Value::as_str).ok_or("mint")?;
+                object.get("kind").and_then(Value::as_str).ok_or("kind")?;
+                object
+                    .get("order")
+                    .and_then(|o| o.get("ord"))
+                    .and_then(Value::as_str)
+                    .filter(|ord| is_trade_id(ord))
+                    .ok_or("order.ord")?;
+                return Ok(MarketEvent { publish_seq, raw });
+            }
+            // A later kind of publication: carried, never matched.
+            Some(Value::String(_)) => return Ok(MarketEvent { publish_seq, raw }),
+            Some(_) => return Err("type".into()),
+        }
         object.get("mint").and_then(Value::as_str).ok_or("mint")?;
         match object.get("trader") {
             Some(Value::String(_)) | Some(Value::Null) => {}
@@ -96,6 +116,17 @@ impl MarketEvent {
         operation["id"] = Value::String(self.trade_id().to_string());
         operation
     }
+    /// A trade (no `type`): what `trade` and `volume` triggers match.
+    pub fn is_trade(&self) -> bool {
+        self.raw.get("type").is_none()
+    }
+    /// The kind of a pool event (`market_flags::EVENTS` name), `None` otherwise.
+    pub fn pool_kind(&self) -> Option<&str> {
+        if self.raw["type"] != POOL_EVENT {
+            return None;
+        }
+        self.raw["kind"].as_str()
+    }
     pub fn mint(&self) -> &str {
         self.raw["mint"].as_str().unwrap_or_default()
     }
@@ -122,13 +153,30 @@ impl MarketEvent {
     pub fn since_creation_complete(&self) -> bool {
         self.raw["sinceCreationComplete"].as_bool().unwrap_or(false)
     }
+    /// Provider timestamp (`time.ms`).
+    pub fn time_ms(&self) -> Option<i64> {
+        self.raw["time"]["ms"].as_i64()
+    }
+    /// Reception time of the collector (`time.receivedMs`), when known.
+    pub fn received_ms(&self) -> Option<i64> {
+        self.raw["time"]["receivedMs"].as_i64()
+    }
 }
+
+/// `type` of a pool event publication.
+pub const POOL_EVENT: &str = "poolEvent";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EventPage {
     pub head_seq: i64,
     pub oldest_seq: i64,
     pub items: Vec<MarketEvent>,
+    /// `scannedSeq` of a filtered page: every publication of the filter up
+    /// to it is in `items`. `None` from a token-api that does not filter.
+    pub scanned_seq: Option<i64>,
+    /// Losses of the publisher since it started (`streamLosses`): a change
+    /// means some trades were not published.
+    pub stream_losses: Option<i64>,
 }
 
 impl EventPage {
@@ -148,10 +196,16 @@ impl EventPage {
             .cloned()
             .map(MarketEvent::decode)
             .collect::<Result<_, _>>()?;
+        let scanned_seq = match &value["scannedSeq"] {
+            Value::Null => None,
+            v => Some(v.as_i64().filter(|n| *n >= 0).ok_or("scannedSeq")?),
+        };
         Ok(EventPage {
             head_seq,
             oldest_seq,
             items,
+            scanned_seq,
+            stream_losses: value["streamLosses"].as_i64(),
         })
     }
 }
@@ -171,7 +225,7 @@ pub struct PriceRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mint: Option<String>,
     pub mode: PriceMode,
-    pub factor: i64,
+    pub factor: PriceFactor,
     pub duration_ms: i64,
 }
 
@@ -322,14 +376,23 @@ impl PricePage {
 pub trait Upstream: Send + Sync {
     /// Whether the account may use hosted functions (gateway registry).
     async fn allowed(&self, account: &str) -> Result<bool, Fault>;
+    /// Every publication: trades and pool events (`type=all`).
     async fn events(&self, after: i64, limit: u32) -> Result<EventPage, Fault>;
+    /// Pool events only (`type=poolEvent`), in the same sequence.
+    async fn pool_events(&self, after: i64, limit: u32) -> Result<EventPage, Fault>;
     /// Renews up to 256 leases; each result carries its own status.
     async fn renew_price_leases(
         &self,
         leases: &[(String, PriceRule)],
     ) -> Result<Vec<LeaseResult>, Fault>;
     async fn release_price_leases(&self, ids: &[String]) -> Result<(), Fault>;
-    async fn price_events(&self, after: i64, limit: u32) -> Result<PricePage, Fault>;
+    /// `rule`: report only this rule's status in `rules`.
+    async fn price_events(
+        &self,
+        after: i64,
+        limit: u32,
+        rule: Option<&str>,
+    ) -> Result<PricePage, Fault>;
 }
 
 #[derive(Clone, Debug)]
@@ -421,6 +484,22 @@ impl HttpUpstream {
     }
 }
 
+impl HttpUpstream {
+    async fn publications(&self, after: i64, limit: u32, kind: &str) -> Result<EventPage, Fault> {
+        let body = self
+            .read(
+                "/internal/v1/events",
+                &[
+                    ("after_seq", after.to_string()),
+                    ("limit", limit.to_string()),
+                    ("type", kind.to_string()),
+                ],
+            )
+            .await?;
+        EventPage::decode(body).map_err(|e| invalid_response("events", &e))
+    }
+}
+
 fn percent_encode(text: &str) -> String {
     let mut out = String::new();
     for byte in text.bytes() {
@@ -458,16 +537,11 @@ impl Upstream for HttpUpstream {
     }
 
     async fn events(&self, after: i64, limit: u32) -> Result<EventPage, Fault> {
-        let body = self
-            .read(
-                "/internal/v1/events",
-                &[
-                    ("after_seq", after.to_string()),
-                    ("limit", limit.to_string()),
-                ],
-            )
-            .await?;
-        EventPage::decode(body).map_err(|e| invalid_response("events", &e))
+        self.publications(after, limit, "all").await
+    }
+
+    async fn pool_events(&self, after: i64, limit: u32) -> Result<EventPage, Fault> {
+        self.publications(after, limit, POOL_EVENT).await
     }
 
     async fn renew_price_leases(
@@ -517,15 +591,21 @@ impl Upstream for HttpUpstream {
         .map(|_| ())
     }
 
-    async fn price_events(&self, after: i64, limit: u32) -> Result<PricePage, Fault> {
+    async fn price_events(
+        &self,
+        after: i64,
+        limit: u32,
+        rule: Option<&str>,
+    ) -> Result<PricePage, Fault> {
+        let mut query = vec![
+            ("after_seq", after.to_string()),
+            ("limit", limit.to_string()),
+        ];
+        if let Some(rule) = rule {
+            query.push(("rule_ids", rule.to_string()));
+        }
         let body = self
-            .read(
-                "/internal/v1/price-signals/events",
-                &[
-                    ("after_seq", after.to_string()),
-                    ("limit", limit.to_string()),
-                ],
-            )
+            .read("/internal/v1/price-signals/events", &query)
             .await?;
         PricePage::decode(body).map_err(|e| invalid_response("price events", &e))
     }
@@ -566,12 +646,31 @@ mod tests {
     }
 
     #[test]
+    fn pool_events_and_later_kinds_decode_without_trade_fields() {
+        let pool = MarketEvent::decode(json!({
+            "publishSeq": 4, "type": "poolEvent", "kind": "migrate", "mint": "m",
+            "pool": "p", "id": "x", "order": {"ord": "493000:12:65535"}
+        }))
+        .unwrap();
+        assert!(!pool.is_trade());
+        assert_eq!(pool.pool_kind(), Some("migrate"));
+        assert_eq!(pool.operation()["id"], "493000:12:65535");
+        let later = MarketEvent::decode(json!({"publishSeq": 5, "type": "somethingNew"})).unwrap();
+        assert!(!later.is_trade() && later.pool_kind().is_none());
+        assert!(MarketEvent::decode(json!({"publishSeq": 5, "type": 3})).is_err());
+        assert!(
+            MarketEvent::decode(json!({"publishSeq": 4, "type": "poolEvent", "kind": "add"}))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn global_rules_omit_mint() {
         let rule = PriceRule {
             scope: RuleScope::Global,
             mint: None,
             mode: PriceMode::Rise,
-            factor: 2,
+            factor: PriceFactor::whole(2),
             duration_ms: 15000,
         };
         assert_eq!(

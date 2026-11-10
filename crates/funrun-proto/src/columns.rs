@@ -32,7 +32,29 @@ pub struct ReadRequest {
     pub allow_partial: bool,
     /// Exclusive: the next batch starts after this hour. `None` = first hour.
     pub after_hour: Option<i64>,
+    /// Also send [`MarketColumns`] (pool state, fees, signer). Off by
+    /// default: those fields are then neither decoded nor sent.
+    #[serde(default)]
+    pub with_market: bool,
+    /// Also send pool events as rows with `side` 2 and their kind in
+    /// `MarketColumns::event`: token reads, every event of the mint (creation,
+    /// migration, pool creation, liquidity added or removed, fee
+    /// distributions); wallet reads, the creations the wallet signed (not the
+    /// fees it received: `wallets.t2` does not index fee recipients).
+    /// Implies `with_market`.
+    #[serde(default)]
+    pub with_events: bool,
+    /// Also send [`OrderColumns`] (on-chain order), and deliver each batch in
+    /// on-chain order instead of provider order.
+    #[serde(default)]
+    pub with_order: bool,
 }
+
+/// `HourBatch::side` of a pool event (`with_events`).
+pub const SIDE_EVENT: u8 = 2;
+/// `HourBatch::op` of a pool event: after the operations of its line, so
+/// `"{hour}:{line}:65535"` never collides with a trade id.
+pub const EVENT_OP: u16 = u16::MAX;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BatchSource {
@@ -105,6 +127,266 @@ pub struct HourBatch {
     /// Only with `with_signatures`; `None` entries (`null` in JS) are trades
     /// whose signature is not stored.
     pub signatures: Option<Vec<Option<String>>>,
+    /// Only with `with_market`.
+    #[serde(default)]
+    pub market: Option<MarketColumns>,
+    /// Only with `with_order`.
+    #[serde(default)]
+    pub order: Option<OrderColumns>,
+}
+
+/// Bits of [`MarketColumns::flags`].
+pub mod market_flags {
+    /// `token_reserve` and `quote_reserve` are set.
+    pub const RESERVES: u16 = 1;
+    /// `virtual_token_reserve` and `virtual_quote_reserve` are set.
+    pub const VIRTUAL_RESERVES: u16 = 2;
+    /// The provider row holds several operations on this pool: the reserves
+    /// are the state after the whole row, not after this operation.
+    pub const MULTI_OP_ROW: u16 = 4;
+    /// The previous trade of this pool in the batch, with this trade's
+    /// amounts, does not give this trade's reserves (token reads only).
+    pub const CHAIN_BREAK: u16 = 8;
+    /// No earlier trade of this pool in the batch to check against (first of
+    /// the pool in the hour, or a wallet read).
+    pub const CHAIN_UNCHECKED: u16 = 16;
+    /// The creator's initial buy, made by the `create` of the token.
+    pub const CREATOR_INITIAL_BUY: u16 = 32;
+    /// `cashbackEnabled` of the provider row.
+    pub const CASHBACK: u16 = 64;
+    /// `mayhemMode` of the provider row.
+    pub const MAYHEM: u16 = 128;
+    /// A fee distribution that names no token (`mint` is the empty address):
+    /// creator fees collected from the creator's vault, which pools the fees
+    /// of all the creator's tokens. The chain event (`collect_creator_fee`)
+    /// names no mint either.
+    pub const FEE_WITHOUT_TOKEN: u16 = 256;
+    /// PumpSwap pool inverted on-chain (wSOL base, token quote; provider
+    /// rows with `virtualTokensInPool` and no `virtualQuoteInPool`): its fees
+    /// are taken in tokens. The token reserve is the provider's, which leaves
+    /// out the token fee of the row: a buy of X really leaves
+    /// `ceil(X × 25 / 10 000)` more tokens in the pool (LP fee) and the trader
+    /// gets 0.30 % less than `token_raw`. The chain check accounts for it.
+    pub const INVERTED_POOL: u16 = 512;
+
+    /// [`super::MarketColumns::event`] values: a trade, or a pool event.
+    pub const EVENT_NONE: u8 = 0;
+    /// The token left its bonding curve: `pool` is its new pumpswap pool,
+    /// the reserves are those of that pool.
+    pub const EVENT_MIGRATE: u8 = 1;
+    pub const EVENT_CREATE_POOL: u8 = 2;
+    /// Liquidity added: `trader` the provider, amounts added, reserves after.
+    pub const EVENT_ADD: u8 = 3;
+    /// Liquidity removed: `trader` the provider, amounts removed, reserves after.
+    pub const EVENT_REMOVE: u8 = 4;
+    /// The token was created: `signer` signed the creation, `creator_fee_recipient`
+    /// is the creator named by the bonding curve; amounts 0 (the creator's
+    /// initial buy, if any, is the trade of the same line, flagged
+    /// `CREATOR_INITIAL_BUY`). Wallet reads with `with_events` get the
+    /// creations the wallet signed.
+    pub const EVENT_CREATE: u8 = 5;
+    /// Fee distributions (`distributeFees` rows). `quote_mint` is the mint
+    /// paid (`feeMint`), `quote_raw` the total paid by the row, `token_raw`
+    /// 0, `trader` the recipient when the row has only one (`-1` otherwise).
+    /// Holders of the token paid (`holderRewardsRate` fees), up to 8 per row.
+    pub const EVENT_FEE_HOLDERS: u8 = 6;
+    /// Shareholders of the token's creator fees (fee sharing).
+    pub const EVENT_FEE_SHAREHOLDERS: u8 = 7;
+    /// Creator fees collected by the creator; usually without token
+    /// ([`FEE_WITHOUT_TOKEN`]).
+    pub const EVENT_FEE_CREATOR: u8 = 8;
+    /// Fees claimed by a social account (`platform`, `userId`).
+    pub const EVENT_FEE_SOCIAL: u8 = 9;
+    /// A fee distribution of another `type`.
+    pub const EVENT_FEE_OTHER: u8 = 10;
+
+    /// Fee distribution kinds (`distributeFees` rows, by their `type`), with
+    /// the names of the SDK's `MarketEvent`. History reads only.
+    pub const FEE_EVENTS: &[(u8, &str)] = &[
+        (EVENT_FEE_HOLDERS, "feeHolders"),
+        (EVENT_FEE_SHAREHOLDERS, "feeShareholders"),
+        (EVENT_FEE_CREATOR, "feeCreator"),
+        (EVENT_FEE_SOCIAL, "feeSocial"),
+        (EVENT_FEE_OTHER, "feeOther"),
+    ];
+
+    /// Every pool event: its value and its name, which is the provider row's
+    /// `action`. History reads (`Row::event`), the live publication of
+    /// token-api and the `poolEvent` subscription trigger all derive from it,
+    /// so a kind added here flows through all three. Fee distributions
+    /// ([`FEE_EVENTS`]) are history only: 12 500 to 26 000 rows an hour would
+    /// flood the live ring of pool events (20 000).
+    pub const EVENTS: &[(u8, &str)] = &[
+        (EVENT_MIGRATE, "migrate"),
+        (EVENT_CREATE_POOL, "createPool"),
+        (EVENT_ADD, "add"),
+        (EVENT_REMOVE, "remove"),
+        (EVENT_CREATE, "create"),
+    ];
+
+    /// The event value of a provider `action`, `None` for a trade or an
+    /// unknown action.
+    pub fn event_kind(action: &str) -> Option<u8> {
+        EVENTS.iter().find(|e| e.1 == action).map(|e| e.0)
+    }
+
+    /// The name of an event value.
+    pub fn event_name(kind: u8) -> Option<&'static str> {
+        EVENTS.iter().find(|e| e.0 == kind).map(|e| e.1)
+    }
+}
+
+/// Pool state and fees of each trade, as the provider row reports them.
+/// Reserves are raw integers (token at `token_decimals`, quote at
+/// `quote_decimals`), the state of the pool **after** the provider row (see
+/// `docs/FUNCTIONS.md`); `0` with the matching flag bit unset when absent.
+/// Fee rates are in basis points, `NaN` when absent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct MarketColumns {
+    /// Real reserves (`tokensInPool`, `quoteInPool`).
+    pub token_reserve: Vec<u64>,
+    pub quote_reserve: Vec<u64>,
+    /// Pumpfun: the virtual reserves of the bonding curve
+    /// (`vTokensInBondingCurve`, `vQuoteInBondingCurve`), the ones its
+    /// constant product uses. Pumpswap: `virtualTokensInPool`,
+    /// `virtualQuoteInPool` when the provider gives them.
+    pub virtual_token_reserve: Vec<u64>,
+    pub virtual_quote_reserve: Vec<u64>,
+    /// `poolFeeRate`, `solRouteFeeRate`, `holderRewardsRate`, × 10 000.
+    pub pool_fee_bps: Vec<f64>,
+    pub route_fee_bps: Vec<f64>,
+    pub holder_rewards_bps: Vec<f64>,
+    /// `creatorFeeAddress`: index in `addresses`, `-1` when absent.
+    pub creator_fee_recipient: Vec<i32>,
+    /// `txSigner`: index in `addresses`, `-1` when absent.
+    pub signer: Vec<i32>,
+    /// `priorityFee` in lamports (raw SOL, 9 decimals); `u64::MAX` when absent.
+    pub priority_fee_raw: Vec<u64>,
+    /// [`market_flags`].
+    pub flags: Vec<u16>,
+    /// `market_flags::EVENT_*`: 0 for a trade.
+    pub event: Vec<u8>,
+}
+
+impl MarketColumns {
+    pub fn with_capacity(n: usize) -> Self {
+        Self {
+            token_reserve: Vec::with_capacity(n),
+            quote_reserve: Vec::with_capacity(n),
+            virtual_token_reserve: Vec::with_capacity(n),
+            virtual_quote_reserve: Vec::with_capacity(n),
+            pool_fee_bps: Vec::with_capacity(n),
+            route_fee_bps: Vec::with_capacity(n),
+            holder_rewards_bps: Vec::with_capacity(n),
+            creator_fee_recipient: Vec::with_capacity(n),
+            signer: Vec::with_capacity(n),
+            priority_fee_raw: Vec::with_capacity(n),
+            flags: Vec::with_capacity(n),
+            event: Vec::with_capacity(n),
+        }
+    }
+    fn lens(&self) -> [usize; 12] {
+        [
+            self.token_reserve.len(),
+            self.quote_reserve.len(),
+            self.virtual_token_reserve.len(),
+            self.virtual_quote_reserve.len(),
+            self.pool_fee_bps.len(),
+            self.route_fee_bps.len(),
+            self.holder_rewards_bps.len(),
+            self.creator_fee_recipient.len(),
+            self.signer.len(),
+            self.priority_fee_raw.len(),
+            self.flags.len(),
+            self.event.len(),
+        ]
+    }
+    pub fn shrink(&mut self) {
+        self.token_reserve.shrink_to_fit();
+        self.quote_reserve.shrink_to_fit();
+        self.virtual_token_reserve.shrink_to_fit();
+        self.virtual_quote_reserve.shrink_to_fit();
+        self.pool_fee_bps.shrink_to_fit();
+        self.route_fee_bps.shrink_to_fit();
+        self.holder_rewards_bps.shrink_to_fit();
+        self.creator_fee_recipient.shrink_to_fit();
+        self.signer.shrink_to_fit();
+        self.priority_fee_raw.shrink_to_fit();
+        self.flags.shrink_to_fit();
+        self.event.shrink_to_fit();
+    }
+    /// Bytes per trade sent to the guest.
+    pub const ROW_BYTES: usize = 4 * 8 + 3 * 8 + 2 * 4 + 8 + 2 + 1;
+}
+
+/// Bits of [`OrderColumns::flags`] (same values as `order.t2`). A trade has
+/// `KNOWN` or one `UNKNOWN_*` reason.
+pub mod order_flags {
+    /// `tx_index` and `event_index` are set.
+    pub const KNOWN: u8 = 1;
+    /// Joined by the trade's signature.
+    pub const BY_SIGNATURE: u8 = 2;
+    /// An identical trade (same slot, pool, trader and amounts) exists in
+    /// another transaction of the slot: which of the two is which is not
+    /// certain (their content is the same).
+    pub const AMBIGUOUS: u8 = 4;
+    /// An amount of the trade equals none of its chain event's.
+    pub const AMOUNT_DIFFERS: u8 = 8;
+    /// The slot's block was searched; no transaction fits the trade.
+    pub const UNKNOWN_NO_MATCH: u8 = 16;
+    /// The order of this hour or slot is not known yet (open hour, hour not
+    /// ordered yet, slot outside the source).
+    pub const UNKNOWN_NOT_COVERED: u8 = 32;
+    /// Nothing to join (no slot, or no operation with a chain event).
+    pub const UNKNOWN_NO_KEY: u8 = 64;
+    /// The finalized chain has no block at the trade's slot (skipped slot,
+    /// abandoned fork): the provider published a trade that did not happen.
+    pub const NOT_FINALIZED: u8 = 128;
+}
+
+/// On-chain order of each trade. Sort key: `(slot, tx_index, event_index)`;
+/// unknown values sort last within their slot.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OrderColumns {
+    /// Index of the transaction in its block (votes included, as `getBlock`
+    /// numbers them); `u32::MAX` when unknown. `(slot, tx_index)` names the
+    /// transaction uniquely.
+    pub tx_index: Vec<u32>,
+    /// Rank of the trade's event among the Pump.fun/PumpSwap events of the
+    /// transaction, in execution order; `u16::MAX` when unknown.
+    pub event_index: Vec<u16>,
+    /// Block time from the chain, in ms (the chain has 1 s resolution);
+    /// `NaN` when unknown.
+    pub block_time_ms: Vec<f64>,
+    /// [`order_flags`].
+    pub flags: Vec<u8>,
+}
+
+impl OrderColumns {
+    pub fn with_capacity(n: usize) -> Self {
+        Self {
+            tx_index: Vec::with_capacity(n),
+            event_index: Vec::with_capacity(n),
+            block_time_ms: Vec::with_capacity(n),
+            flags: Vec::with_capacity(n),
+        }
+    }
+    fn lens(&self) -> [usize; 4] {
+        [
+            self.tx_index.len(),
+            self.event_index.len(),
+            self.block_time_ms.len(),
+            self.flags.len(),
+        ]
+    }
+    pub fn shrink(&mut self) {
+        self.tx_index.shrink_to_fit();
+        self.event_index.shrink_to_fit();
+        self.block_time_ms.shrink_to_fit();
+        self.flags.shrink_to_fit();
+    }
+    /// Bytes per trade sent to the guest.
+    pub const ROW_BYTES: usize = 4 + 2 + 8 + 1;
 }
 
 impl HourBatch {
@@ -149,6 +431,14 @@ impl HourBatch {
         .iter()
         .all(|&l| l == n)
             && self.signatures.as_ref().is_none_or(|s| s.len() == n)
+            && self
+                .market
+                .as_ref()
+                .is_none_or(|m| m.lens().iter().all(|&l| l == n))
+            && self
+                .order
+                .as_ref()
+                .is_none_or(|o| o.lens().iter().all(|&l| l == n))
     }
 
     /// Drops spare capacity so that no column is copied on its way to V8.
@@ -183,6 +473,12 @@ impl HourBatch {
         );
         if let Some(s) = &mut self.signatures {
             s.shrink_to_fit();
+        }
+        if let Some(m) = &mut self.market {
+            m.shrink();
+        }
+        if let Some(o) = &mut self.order {
+            o.shrink();
         }
     }
 }

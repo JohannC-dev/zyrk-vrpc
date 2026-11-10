@@ -6,7 +6,7 @@ defmodule GatewayWeb.HistoryController do
   """
   use Phoenix.Controller, formats: [:json]
 
-  @window ~w(since_ms until_ms limit cursor allow_partial)
+  @window ~w(since_ms until_ms limit cursor allow_partial order market)
 
   def token_operations(conn, %{"mint" => m} = p),
     do: proxy(conn, m, "/internal/v1/tokens/#{m}/operations", p, @window)

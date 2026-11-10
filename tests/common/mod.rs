@@ -21,6 +21,8 @@ pub fn row(line: u64, buy: bool) -> Value {
         "_archiveLine":line,"action":if buy{"buy"}else{"sell"},"price":"0.000123000",
         "breakdown":[{"action":if buy{"buy"}else{"sell"},"trader":WALLET,"tokenAmount":1000.5,"quoteAmount":1.25}]})
 }
+/// A store of one hour (one row per block, without `wallets.t2`: wallet reads
+/// scan every block until `with_wallet_files`).
 pub fn fixture(rows: &[Value]) -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     let hdir = dir.path().join("hours/2027-01-15-08");
@@ -58,7 +60,6 @@ pub fn fixture(rows: &[Value]) -> Result<tempfile::TempDir> {
     let mut blocks = Vec::new();
     let mut sigs = Vec::new();
     let mut tokens: BTreeMap<String, (Vec<u8>, Curves)> = BTreeMap::new();
-    let mut wallets: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     for (i, row) in rows.iter().enumerate() {
         let (reduced, sig) = history::reduce(row.clone())?;
         let compressed = zstd::stream::encode_all(packed2::encode(&[reduced])?.as_slice(), 3)?;
@@ -75,31 +76,15 @@ pub fn fixture(rows: &[Value]) -> Result<tempfile::TempDir> {
             packed2::uint(&mut entry.0, x);
         }
         entry.1.add_row(row);
-        let mut roles = Vec::new();
-        history::wallet_roles(row, &mut roles, &mut Default::default());
-        for (w, r) in roles {
-            if ids.contains_key(&w) {
-                let p = wallets.entry(w).or_default();
-                packed2::uint(p, HOUR.rem_euclid(24) as u128);
-                packed2::uint(p, i as u128);
-                p.push(r);
-            }
-        }
     }
     db.execute(
-        "INSERT INTO hours VALUES(?1,'2027-01-15-08',?2,?2,?3,?4,'fixture')",
+        "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,'2027-01-15-08',?2,?2,?3,?4,'fixture')",
         params![HOUR, rows.len(), blocks.len(), sigs.len()],
     )?;
     for (mint, (b, c)) in tokens {
         db.execute(
-            "INSERT INTO token_days VALUES(?1,?2,?3,?4)",
-            params![ids[&mint], HOUR / 24, b, c.encode()?],
-        )?;
-    }
-    for (wallet, p) in wallets {
-        db.execute(
-            "INSERT INTO wallet_days VALUES(?1,?2,?3)",
-            params![ids[&wallet], HOUR / 24, p],
+            token_history::thp2::TOKEN_DAYS_INSERT,
+            params![ids[&mint], HOUR / 24, HOUR % 24, b, c.encode()?],
         )?;
     }
     fs::write(hdir.join("blocks.t2"), blocks)?;
@@ -112,4 +97,14 @@ pub fn params() -> token_history::serve::query::Params {
         "since_ms={START}&until_ms={}&limit=2",
         START + 3_600_000
     ))
+}
+
+/// Builds `wallets.t2` for every stored hour, as `history2 build-wallet-files`.
+#[allow(dead_code)]
+pub fn with_wallet_files(dir: &std::path::Path) -> Result<()> {
+    let s = token_history::thp2::Store::open(dir)?;
+    for &h in s.hours.keys() {
+        token_history::wallet_file::build_from_blocks(&s, h, 1)?;
+    }
+    Ok(())
 }

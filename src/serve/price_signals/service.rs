@@ -19,7 +19,7 @@ const QUEUE: usize = 4096;
 const DEADLINE: Duration = Duration::from_millis(1500);
 type Request = Box<dyn FnOnce(&mut Engine, i64) -> Result<Value> + Send>;
 enum Work {
-    Observe(Op, i64, i64),
+    Observe(Box<Op>, i64, i64),
     Invalidate(&'static str),
     Row(Value),
     Request(Request, SyncSender<Result<Value>>, Instant),
@@ -92,8 +92,9 @@ impl PriceService {
             price_usd: None,
             quote_price_usd: None,
             usd_micro: None,
+            market: None,
         };
-        self.publish(Work::Observe(point, seq, lag), now);
+        self.publish(Work::Observe(Box::new(point), seq, lag), now);
     }
     pub fn invalidate(&self, now: i64, reason: &'static str) {
         self.publish(Work::Invalidate(reason), now);
@@ -141,8 +142,16 @@ impl PriceService {
             Ok(json!({"results":results}))
         })
     }
-    pub fn events(&self, after: i64, limit: usize, now: i64) -> Result<Value> {
-        self.request(now, move |e, t| Ok(e.events(after, limit, t)))
+    pub fn events(
+        &self,
+        after: i64,
+        limit: usize,
+        now: i64,
+        only: Option<Vec<u64>>,
+    ) -> Result<Value> {
+        self.request(now, move |e, t| {
+            Ok(e.events(after, limit, t, only.as_deref()))
+        })
     }
 }
 fn unavailable() -> anyhow::Error {
@@ -251,7 +260,7 @@ mod tests {
                         scope: "global".into(),
                         mint: None,
                         mode: super::super::Mode::Rise,
-                        factor: 2,
+                        factor: super::super::Factor::whole(2),
                         duration_ms: 15_000,
                     },
                     t,
@@ -274,7 +283,7 @@ mod tests {
                 generation: service.generation.load(Ordering::SeqCst),
                 now,
                 work: Work::Request(
-                    Box::new(|e, t| Ok(e.events(0, 100, t))),
+                    Box::new(|e, t| Ok(e.events(0, 100, t, None))),
                     tx,
                     Instant::now() + DEADLINE,
                 ),

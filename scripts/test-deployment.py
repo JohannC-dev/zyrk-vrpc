@@ -25,7 +25,7 @@ compose = ['docker', 'compose', '-f', str(root / 'deploy/rust.compose.yml'), 'co
 env = os.environ | {'GHCR_OWNER': 'johannc-dev', 'RUST_SHA': 'abc1234', 'INTERNAL_TOKEN': 'test'}
 config = json.loads(subprocess.check_output(compose + ['--format', 'json'], env=env, text=True))
 services = config['services']
-assert sorted(services) == ['thp2-live', 'token-api']
+assert sorted(services) == ['thp2-live', 'thp2-order', 'token-api']
 for name in services:
     assert services[name]['image'] == 'ghcr.io/johannc-dev/token-history-rust:abc1234'
 # Un seul écrivain : le collecteur monte le volume en écriture, l'API en lecture seule.
@@ -33,6 +33,15 @@ live = services['thp2-live']
 assert live['command'] == ['history2', 'live', '/data/thp2']
 live_mount = live['volumes'][0]
 assert live_mount['type'] == 'volume' and live_mount['source'] == 'thp2-data' and not live_mount.get('read_only')
+# Ordre on-chain : seul écrivain d'order.t2, même volume en écriture,
+# priorité basse et plafonné pour ne pas affamer thp2-live.
+order = services['thp2-order']
+assert order['command'] == ['nice', '-n', '10', 'history2', 'order-hours', '/data/thp2', '--loop', '60']
+order_mount = order['volumes'][0]
+assert order_mount['type'] == 'volume' and order_mount['source'] == 'thp2-data' and order_mount['target'] == '/data'
+assert not order_mount.get('read_only')
+assert order['restart'] == 'unless-stopped' and order.get('stop_grace_period')
+assert order['mem_limit'] and order['cpus'] and 'healthcheck' not in order
 assert services['token-api']['read_only']
 mount = services['token-api']['volumes'][0]
 assert mount['type'] == 'volume' and mount['source'] == 'thp2-data' and mount['read_only']

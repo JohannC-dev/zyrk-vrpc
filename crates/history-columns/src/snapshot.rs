@@ -46,7 +46,7 @@ use std::{
 use token_history::{
     history::{Candle, Curves, Series},
     serve::{
-        open::{HourView, LiveCoverage, LiveCurves, OpenHours, RowRef, Summary},
+        open::{self, HourView, LiveCoverage, LiveCurves, OpenHours, RowRef, Summary},
         query,
     },
 };
@@ -962,6 +962,18 @@ impl LiveCurves for Reader {
             }
         }
         s
+    }
+
+    fn latest_row(&self, hours: &BTreeSet<i64>, mint: &str) -> Result<Option<Value>> {
+        for h in hours.iter().rev() {
+            let Some(p) = self.postings(*h, mint, false) else {
+                continue;
+            };
+            if let Some(r) = p.refs.iter().max_by_key(|r| r.line) {
+                return open::journal_row(&self.frame(&p, r.frame)?, r).map(Some);
+            }
+        }
+        Ok(None)
     }
 }
 

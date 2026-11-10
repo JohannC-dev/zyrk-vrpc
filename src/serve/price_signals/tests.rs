@@ -8,7 +8,7 @@ fn spec(mode: Mode) -> RuleSpec {
         scope: "global".into(),
         mint: None,
         mode,
-        factor: 2,
+        factor: Factor::whole(2),
         duration_ms: 15_000,
     }
 }
@@ -35,13 +35,14 @@ fn op(t: i64, price: i64) -> Op {
         price_usd: None,
         quote_price_usd: None,
         usd_micro: None,
+        market: None,
     }
 }
 fn feed(e: &mut Engine, seq: i64, t: i64, p: i64) {
     e.observe(&op(t, p), seq, t, 30_000);
 }
 fn items(e: &mut Engine, t: i64) -> Vec<Value> {
-    e.events(0, 5000, t)["items"]
+    e.events(0, 5000, t, None)["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -101,7 +102,7 @@ fn combined_expiration_rearms_before_new_proof_and_timer_expires() {
     assert!(
         e.series
             .values()
-            .all(|s| s.episodes.values().all(|e| !e.active))
+            .all(|s| s.episodes.values().all(|e| !e.active()))
     );
     e.maintain(110_000);
     assert!(e.registry.rules.is_empty());
@@ -116,7 +117,7 @@ fn gaps_and_backwards_time_discard_buffered_notifications() {
     assert_eq!(items(&mut e, 15_001).len(), 1);
     e.invalidate(15_002, "source_gap");
     assert!(items(&mut e, 15_002).is_empty());
-    assert_eq!(e.events(0, 10, 15_002)["gap"], true);
+    assert_eq!(e.events(0, 10, 15_002, None)["gap"], true);
     feed(&mut e, 3, 15_003, 1);
     feed(&mut e, 4, 15_004, 2);
     assert!(items(&mut e, 15_004).is_empty());
@@ -185,8 +186,8 @@ fn thresholds_use_exact_large_integer_ratios_and_inclusive_duration() {
         quote: i64::MAX as u64,
         token: 1,
     };
-    assert!(qualifies(a, b, 11, true));
-    assert!(!qualifies(b, a, 11, true));
+    assert!(qualifies(a, b, Factor::whole(11), true));
+    assert!(!qualifies(b, a, Factor::whole(11), true));
     let mut e = Engine::new(0);
     e.upsert("a", spec(Mode::Rise), 0).unwrap();
     feed(&mut e, 1, 0, 1);
@@ -250,7 +251,7 @@ fn hour_window_and_target_scope_preserve_the_inclusive_boundary() {
     let joined = e.upsert("b", rule, HOUR).unwrap();
     assert_eq!(joined["afterSeq"], got[0]["publishSeq"]);
     assert!(
-        e.events(joined["afterSeq"].as_i64().unwrap(), 10, HOUR)["items"]
+        e.events(joined["afterSeq"].as_i64().unwrap(), 10, HOUR, None)["items"]
             .as_array()
             .unwrap()
             .is_empty()
@@ -271,7 +272,7 @@ fn maintenance_does_not_rearm_a_delayed_but_admissible_trade() {
 
 #[test]
 fn all_modes_match_independent_exhaustive_episode_oracle() {
-    fn truth(points: &[Point], now: i64, f: u8, mode: Mode, endpoint_only: bool) -> bool {
+    fn truth(points: &[Point], now: i64, f: u32, mode: Mode, endpoint_only: bool) -> bool {
         let mut found = [false; 2];
         for (i, b) in points.iter().enumerate() {
             if endpoint_only && i + 1 != points.len() {
@@ -281,10 +282,11 @@ fn all_modes_match_independent_exhaustive_episode_oracle() {
                 if a.time < now - 15_000 {
                     continue;
                 }
-                let up = b.quote as u128 * a.token as u128;
-                let down = a.quote as u128 * b.token as u128;
-                found[0] |= down.checked_mul(f as u128).is_some_and(|rhs| up >= rhs);
-                found[1] |= up.checked_mul(f as u128).is_some_and(|rhs| down >= rhs);
+                // Prices here are small: ratios fit in u128 with the 10 000 scale.
+                let up = b.quote as u128 * a.token as u128 * 10_000;
+                let down = a.quote as u128 * b.token as u128 * 10_000;
+                found[0] |= up >= down / 10_000 * f as u128;
+                found[1] |= down >= up / 10_000 * f as u128;
             }
         }
         match mode {
@@ -294,10 +296,14 @@ fn all_modes_match_independent_exhaustive_episode_oracle() {
         }
     }
     for mode in [Mode::Rise, Mode::Fall, Mode::Both] {
-        for factor in 2..=11 {
+        // Integer factors 2..11 as before, plus decimal ones down to the minimum.
+        let units = (2..=11)
+            .map(|f| f * 10_000)
+            .chain([10_100, 11_112, 12_000, 12_500, 15_000, 25_001]);
+        for factor in units {
             let mut e = Engine::new(0);
             let mut rule = spec(mode);
-            rule.factor = factor;
+            rule.factor = Factor(factor);
             e.upsert("a", rule.clone(), 0).unwrap();
             let (mut points, mut expected, mut active, mut random) = (vec![], vec![], false, 17u64);
             for i in 0..150 {
@@ -309,7 +315,12 @@ fn all_modes_match_independent_exhaustive_episode_oracle() {
                     active = false;
                 }
                 random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
-                let price = (1 + random % 30) as i64;
+                // The original integer sequences, finer prices for decimal factors.
+                let price = if factor % 10_000 == 0 {
+                    1 + random % 30
+                } else {
+                    100 + random % 3000
+                } as i64;
                 let o = op(now, price);
                 points.push(Point {
                     time: now,
@@ -331,4 +342,32 @@ fn all_modes_match_independent_exhaustive_episode_oracle() {
             assert_eq!(actual, expected, "mode={mode:?} factor={factor}");
         }
     }
+}
+
+#[test]
+fn decimal_factors_fire_below_two_and_echo_their_rule() {
+    let mut e = Engine::new(0);
+    let mut rise = spec(Mode::Rise);
+    rise.factor = Factor(12_000);
+    let mut fall = spec(Mode::Fall);
+    // −10 %: 1 / 0.9 rounded down to four decimals (fires from −9.999 %).
+    fall.factor = Factor(11_111);
+    e.upsert("rise", rise, 0).unwrap();
+    e.upsert("fall", fall, 0).unwrap();
+    // +19 % does not reach ×1.2, +20 % does.
+    feed(&mut e, 1, 15_000, 100);
+    feed(&mut e, 2, 15_001, 119);
+    assert!(items(&mut e, 15_001).is_empty());
+    feed(&mut e, 3, 15_002, 120);
+    let got = items(&mut e, 15_002);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0]["rule"]["factor"].to_string(), "1.2");
+    // From 120: 109 is −9.2 %, 108 is −10 %.
+    feed(&mut e, 4, 15_003, 109);
+    assert_eq!(items(&mut e, 15_003).len(), 1);
+    feed(&mut e, 5, 15_004, 108);
+    let got = items(&mut e, 15_004);
+    assert_eq!(got.len(), 2);
+    assert_eq!(got[1]["rule"]["factor"].to_string(), "1.1111");
+    assert_eq!(got[1]["legs"][0]["direction"], "fall");
 }
