@@ -268,6 +268,8 @@ defmodule GatewayWeb.FunctionsController do
         do: put_resp_header(conn, name, Enum.join(List.wrap(values), ", ")),
         else: conn
     end)
+  end
+
   # One extra request per started MiB of an export answer: an hour of a busy
   # token costs what it weighs, not a single request.
   @export_unit 1_048_576
