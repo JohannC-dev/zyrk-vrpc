@@ -110,7 +110,9 @@ async fn outcomes_refusals_and_incidents_are_counted_without_guest_content() {
     assert_eq!(snapshot["totals"]["sandbox"], 3);
     // Collapsed into one entry each.
     let failures = snapshot["failures"].as_array().unwrap();
-    let crash = failures
+    let crash = snapshot["serviceFailures"]
+        .as_array()
+        .unwrap()
         .iter()
         .find(|f| f["code"] == "sandbox_crashed")
         .expect("crash recorded");
@@ -158,8 +160,18 @@ async fn busy_accounts_are_listed_and_the_others_summed() {
     assert_eq!(snapshot["accountCount"], 30);
     let others = &snapshot["otherAccounts"];
     assert_eq!(others["accounts"], 5);
-    // acct00..acct04: 1 + 2 + 3 + 4 + 5 attempts.
+    // acct00..acct04: 1 + 2 + 3 + 4 + 5 attempts, from the daily totals
+    // minus the listed accounts.
     assert_eq!(others["today"]["attempts"], 15);
+    assert_eq!(others["month"]["attempts"], 15);
+    assert_eq!(others["today"]["outcomes"]["ok"], 15);
+    let listed_sum: u64 = listed
+        .iter()
+        .map(|a| a["today"]["attempts"].as_u64().unwrap())
+        .sum();
+    let all: u64 = (1..=30).sum();
+    assert_eq!(listed_sum + 15, all);
+    assert_eq!(snapshot["days"][0]["attempts"], all);
     h.close().await;
 }
 
@@ -174,7 +186,7 @@ async fn history_and_restarts_survive_a_restart_of_the_service() {
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     let restarted = h.restart().unwrap();
     let snapshot = funrun::admin::snapshot(&restarted).unwrap();
-    let failures = snapshot["failures"].as_array().unwrap();
+    let failures = snapshot["serviceFailures"].as_array().unwrap();
     assert!(
         failures.iter().any(|f| f["code"] == "sandbox_crashed"),
         "{failures:?}"
@@ -190,4 +202,77 @@ async fn history_and_restarts_survive_a_restart_of_the_service() {
     assert!(starts[0]["stoppedAt"].is_null());
     assert!(starts[1]["stoppedAt"].as_i64().is_some());
     restarted.stop().await;
+}
+
+/// Measure (not run by default): `cargo test --release -p funrun --test admin
+/// -- --ignored --nocapture snapshot_cost`. 5,000 accounts × 31 days.
+#[tokio::test]
+#[ignore]
+async fn snapshot_cost_with_5000_accounts() {
+    let h = Harness::new();
+    let today = funrun::store::utc_day(funrun::model::now_ms());
+    let days: Vec<String> = (0..31)
+        .map(|d| funrun::store::utc_day(funrun::model::now_ms() - d * 86_400_000))
+        .collect();
+    let mut sql = String::from("BEGIN;");
+    for a in 0..5_000 {
+        for day in &days {
+            sql.push_str(&format!(
+                "INSERT INTO measurements(account,day,attempts,cpu,wall,reads,outputs,read_ms,ok,program)
+                 VALUES('acct{a:05}','{day}',{n},{n}.5,1.0,100,10,2.0,{n},0);",
+                n = 1 + (a * 7 + day.len()) % 50
+            ));
+        }
+    }
+    sql.push_str(
+        "INSERT INTO measurement_days(day,attempts,cpu,wall,reads,outputs,read_ms,ok)
+           SELECT day,SUM(attempts),SUM(cpu),SUM(wall),SUM(reads),SUM(outputs),SUM(read_ms),SUM(ok)
+           FROM measurements GROUP BY day;
+         COMMIT;",
+    );
+    h.db.exec_batch(&sql).unwrap();
+    // What the first scheduler round does (`expire`): builds the 30-day ranking.
+    h.db.tx(|s| s.roll_recent(funrun::model::now_ms())).unwrap();
+    let _ = funrun::admin::snapshot(&h.engine).unwrap();
+    let runs = 10;
+    let start = std::time::Instant::now();
+    let mut snapshot = serde_json::Value::Null;
+    for _ in 0..runs {
+        snapshot = funrun::admin::snapshot(&h.engine).unwrap();
+    }
+    let each = start.elapsed() / runs;
+    println!(
+        "snapshot: {each:?} each, {} bytes, today {today}, accountCount {}",
+        snapshot.to_string().len(),
+        snapshot["accountCount"]
+    );
+    assert_eq!(snapshot["accountCount"], 5_000);
+    assert_eq!(snapshot["accounts"].as_array().unwrap().len(), 25);
+    assert_eq!(snapshot["days"].as_array().unwrap().len(), 31);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_route_reuses_a_recent_snapshot() {
+    let h = Harness::new();
+    let url = serve(&h).await;
+    let (_, first) = get(&format!("{url}/admin/snapshot"), TOKEN, None).await;
+    h.db.tx(|s| {
+        s.measure(
+            "late",
+            &funrun::model::Usage::default(),
+            0,
+            funrun::monitor::Ending::Ok,
+        )
+    })
+    .unwrap();
+    let (_, second) = get(&format!("{url}/admin/snapshot"), TOKEN, None).await;
+    // Same build (within CACHE_MS): the new measurement is not there yet.
+    assert_eq!(first["now"], second["now"]);
+    assert_eq!(second["accountCount"], 0);
+    assert_eq!(
+        funrun::admin::snapshot(&h.engine).unwrap()["accountCount"],
+        1
+    );
+    h.close().await;
 }

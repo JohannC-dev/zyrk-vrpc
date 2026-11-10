@@ -148,8 +148,8 @@ impl Engine {
         });
         engine.recover()?;
         let since = now_ms() - (crate::monitor::BUCKETS as i64) * crate::monitor::BUCKET_MS;
-        let (buckets, failures, incidents) = engine.db.read(|s| s.ops_load(since))?;
-        engine.monitor.restore(buckets, failures, incidents);
+        let (buckets, entries) = engine.db.read(|s| s.ops_load(since))?;
+        engine.monitor.restore(buckets, entries);
         engine.save_monitor();
         Ok(engine)
     }
@@ -166,9 +166,13 @@ impl Engine {
                 now_ms(),
             )
         });
-        if let Err(error) = saved {
-            self.monitor
-                .incident("store_error", None, &[("message", &error.to_string())]);
+        match saved {
+            // Marked saved only now: a failed write is retried next time.
+            Ok(()) => self.monitor.saved(&pending),
+            Err(error) => {
+                self.monitor
+                    .incident("store_error", None, &[("message", &error.to_string())])
+            }
         }
     }
 

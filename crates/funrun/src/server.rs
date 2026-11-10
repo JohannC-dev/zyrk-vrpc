@@ -32,6 +32,25 @@ pub struct Api {
     expected: Vec<u8>,
     /// See [`HttpLimits::request_timeout`].
     request_timeout: Duration,
+    /// The last admin snapshot and when it was built ([`crate::admin::CACHE_MS`]).
+    snapshot: std::sync::Mutex<Option<(Instant, Value)>>,
+}
+
+impl Api {
+    /// The admin snapshot, rebuilt at most every [`crate::admin::CACHE_MS`].
+    /// Concurrent callers wait for one build instead of each running it.
+    fn admin_snapshot(&self) -> Result<Value> {
+        let mut cached = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = Duration::from_millis(crate::admin::CACHE_MS);
+        if let Some((at, value)) = cached.as_ref()
+            && at.elapsed() < fresh
+        {
+            return Ok(value.clone());
+        }
+        let value = crate::admin::snapshot(&self.engine)?;
+        *cached = Some((Instant::now(), value.clone()));
+        Ok(value)
+    }
 }
 
 /// The limits of v1 (deleted `functions-runtime/src/server.ts`: `requestTimeout`,
@@ -83,6 +102,7 @@ pub fn router_with(engine: Arc<Engine>, token: &str, request_timeout: Duration) 
         engine,
         expected: format!("Bearer {token}").into_bytes(),
         request_timeout,
+        snapshot: std::sync::Mutex::new(None),
     });
     Router::new().fallback(handle).with_state(api)
 }
@@ -213,7 +233,7 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
         if parts.headers.contains_key("x-functions-account") || parts.method != Method::GET {
             return Ok(reply(404, json!({"error": "not_found"})));
         }
-        return Ok(reply(200, crate::admin::snapshot(&api.engine)?));
+        return Ok(reply(200, api.admin_snapshot()?));
     }
     let account = parts
         .headers

@@ -23,7 +23,9 @@ use serde_json::{Value, json};
 use crate::error::{Failure, Kind, log_event};
 use crate::model::now_ms;
 
-/// Recent execution failures and service incidents kept, each.
+/// Recent entries kept, in each of the three lists: failures of guest
+/// programs, failures caused by the service ([`Ending::is_service`]: a
+/// user's failing programs never push these out) and service incidents.
 pub const RECENT: usize = 50;
 /// Trend buckets: 5 minutes each, 24 hours.
 pub const BUCKET_MS: i64 = 5 * 60_000;
@@ -237,6 +239,7 @@ pub struct LiveIndexState {
 struct Inner {
     serial: u64,
     failures: VecDeque<Entry>,
+    service_failures: VecDeque<Entry>,
     incidents: VecDeque<Entry>,
     trend: VecDeque<Bucket>,
     totals: EndingCounts,
@@ -244,17 +247,42 @@ struct Inner {
     incident_counts: std::collections::BTreeMap<String, u64>,
     probe: Option<Probe>,
     live: LiveIndexState,
-    /// When [`Monitor::pending`] last ran.
+    /// When the last successful save was prepared ([`Monitor::saved`]).
     saved_at: i64,
     /// Entries with a higher [`Entry::rev`] are not saved yet.
     saved_rev: u64,
 }
 
-/// What changed since the last save: buckets that may have moved, and
-/// failures (`"failure"`) and incidents (`"incident"`) updated since.
+/// The three lists of entries, by their kind in SQLite (`ops_entries.kind`).
+pub const ENTRY_KINDS: [&str; 3] = ["failure", "service_failure", "incident"];
+
+impl Inner {
+    fn ring(&mut self, kind: &str) -> Option<&mut VecDeque<Entry>> {
+        match kind {
+            "failure" => Some(&mut self.failures),
+            "service_failure" => Some(&mut self.service_failures),
+            "incident" => Some(&mut self.incidents),
+            _ => None,
+        }
+    }
+
+    fn rings(&self) -> [(&'static str, &VecDeque<Entry>); 3] {
+        [
+            ("failure", &self.failures),
+            ("service_failure", &self.service_failures),
+            ("incident", &self.incidents),
+        ]
+    }
+}
+
+/// What changed since the last successful save: buckets that may have
+/// moved, and entries ([`ENTRY_KINDS`]) updated since. Marked saved only by
+/// [`Monitor::saved`] once written: a failed write is retried next time.
 pub struct Pending {
     pub buckets: Vec<Bucket>,
     pub entries: Vec<(&'static str, Entry)>,
+    at: i64,
+    rev: u64,
 }
 
 pub struct Monitor {
@@ -433,8 +461,13 @@ impl Monitor {
         }
         let code: String = code.unwrap_or(outcome.name()).chars().take(64).collect();
         let execution = execution.to_string();
+        let ring = if outcome.is_service() {
+            &mut inner.service_failures
+        } else {
+            &mut inner.failures
+        };
         let collapsed = collapse(
-            &mut inner.failures,
+            ring,
             now,
             |e| {
                 e.code == code
@@ -451,8 +484,13 @@ impl Monitor {
             return;
         }
         let id = self.next_id(&mut inner);
+        let ring = if outcome.is_service() {
+            &mut inner.service_failures
+        } else {
+            &mut inner.failures
+        };
         push(
-            &mut inner.failures,
+            ring,
             Entry {
                 id,
                 at: now,
@@ -590,14 +628,18 @@ impl Monitor {
         self.lock().incidents.iter().rev().cloned().collect()
     }
 
-    /// What to write since the previous call (the first call: everything).
+    pub fn service_failures(&self) -> Vec<Entry> {
+        self.lock().service_failures.iter().rev().cloned().collect()
+    }
+
+    /// What to write since the last successful save (at first: everything
+    /// this process recorded). Nothing is marked saved here: call
+    /// [`Monitor::saved`] once the write committed.
     pub fn pending(&self) -> Pending {
         let now = now_ms();
-        let mut inner = self.lock();
+        let inner = self.lock();
         let since = inner.saved_at;
-        inner.saved_at = now;
-        let saved_rev = inner.saved_rev;
-        let mut highest = saved_rev;
+        let mut rev = inner.saved_rev;
         let buckets = inner
             .trend
             .iter()
@@ -605,19 +647,34 @@ impl Monitor {
             .cloned()
             .collect();
         let mut entries = Vec::new();
-        for (kind, ring) in [("failure", &inner.failures), ("incident", &inner.incidents)] {
-            for e in ring.iter().filter(|e| e.rev > saved_rev) {
-                highest = highest.max(e.rev);
+        for (kind, ring) in inner.rings() {
+            for e in ring.iter().filter(|e| e.rev > inner.saved_rev) {
+                rev = rev.max(e.rev);
                 entries.push((kind, e.clone()));
             }
         }
-        inner.saved_rev = highest;
-        Pending { buckets, entries }
+        Pending {
+            buckets,
+            entries,
+            at: now,
+            rev,
+        }
     }
 
-    /// Reloads saved history (oldest first) under what this process has
-    /// recorded so far: a bucket of both is summed.
-    pub fn restore(&self, buckets: Vec<Bucket>, failures: Vec<Entry>, incidents: Vec<Entry>) {
+    /// `pending` was written: what it held is saved. Changes made since it
+    /// was taken have a higher rev (or a newer bucket) and stay pending.
+    pub fn saved(&self, pending: &Pending) {
+        let mut inner = self.lock();
+        inner.saved_at = inner.saved_at.max(pending.at);
+        inner.saved_rev = inner.saved_rev.max(pending.rev);
+    }
+
+    /// Reloads saved history (each kind oldest first) under what this
+    /// process has recorded so far: a bucket of both is summed. What this
+    /// process recorded before (start-up incidents, `service_restarted`…)
+    /// stays pending: restored entries come back with rev 0, so the saved
+    /// marks are left alone.
+    pub fn restore(&self, buckets: Vec<Bucket>, entries: Vec<(String, Entry)>) {
         let mut guard = self.lock();
         let inner = &mut *guard;
         let cutoff = now_ms() - BUCKETS as i64 * BUCKET_MS;
@@ -645,24 +702,25 @@ impl Monitor {
             trend.pop_front();
         }
         inner.trend = trend;
-        for (ring, saved) in [
-            (&mut inner.failures, failures),
-            (&mut inner.incidents, incidents),
-        ] {
+        let mut saved: [Vec<Entry>; 3] = Default::default();
+        for (kind, mut e) in entries {
+            // Saved before the lists were split: service failures were "failure".
+            let kind = match Ending::ALL.iter().find(|o| o.name() == e.kind) {
+                Some(o) if kind == "failure" && o.is_service() => "service_failure".to_string(),
+                _ => kind,
+            };
+            if let Some(i) = ENTRY_KINDS.iter().position(|k| *k == kind) {
+                e.rev = 0;
+                saved[i].push(e);
+            }
+        }
+        for (kind, saved) in ENTRY_KINDS.iter().zip(saved) {
+            let ring = inner.ring(kind).expect("known kind");
             let own = std::mem::take(ring);
             for e in saved.into_iter().chain(own) {
                 push(ring, e);
             }
         }
-        // Everything restored is saved already.
-        inner.saved_at = now_ms();
-        let highest = inner
-            .failures
-            .iter()
-            .chain(&inner.incidents)
-            .map(|e| e.rev)
-            .max();
-        inner.saved_rev = inner.saved_rev.max(highest.unwrap_or(0));
     }
 
     /// Health, trend and recent problems (the in-memory part of the snapshot).
@@ -675,6 +733,7 @@ impl Monitor {
             "incidentCounts": inner.incident_counts,
             "trend": inner.trend,
             "failures": inner.failures.iter().rev().collect::<Vec<_>>(),
+            "serviceFailures": inner.service_failures.iter().rev().collect::<Vec<_>>(),
             "incidents": inner.incidents.iter().rev().collect::<Vec<_>>(),
         })
     }
@@ -795,10 +854,12 @@ mod tests {
             );
             m.incident_at(t0 + i, "store_error", None, &[("code", &format!("c{i}"))]);
         }
-        assert_eq!(m.failures().len(), RECENT);
+        // Service failures have their own list: the guest ones are kept.
+        assert_eq!(m.failures().len(), 2);
+        assert_eq!(m.service_failures().len(), RECENT);
         assert_eq!(m.incidents().len(), RECENT);
         // Newest first.
-        assert_eq!(m.failures()[0].account.as_deref(), Some("acct149"));
+        assert_eq!(m.service_failures()[0].account.as_deref(), Some("acct149"));
         let totals = m.totals();
         assert_eq!(totals.get(Ending::Cpu), 6);
         assert_eq!(totals.get(Ending::Sandbox), RECENT as u64 * 3);
@@ -836,6 +897,7 @@ mod tests {
         let saved = before.pending();
         assert_eq!(saved.buckets.len(), 1);
         assert_eq!(saved.entries.len(), 2);
+        before.saved(&saved);
         // Nothing new: nothing but the open bucket to save.
         let again = before.pending();
         assert!(again.entries.is_empty());
@@ -843,22 +905,90 @@ mod tests {
 
         let after = Monitor::default();
         after.attempt("a", "p", "e3", Ending::Ok, None, 1.0, 0.0);
-        let pick = |kind: &str| {
-            saved
-                .entries
-                .iter()
-                .filter(|(k, _)| *k == kind)
-                .map(|(_, e)| e.clone())
-                .collect::<Vec<_>>()
-        };
-        after.restore(saved.buckets.clone(), pick("failure"), pick("incident"));
+        // Recorded before the restore (start-up probe, live index,
+        // `service_restarted`): must still be written afterwards.
+        after.incident("sandbox_probe_failed", None, &[("message", "no netns")]);
+        let entries = saved
+            .entries
+            .iter()
+            .map(|(k, e)| (k.to_string(), e.clone()))
+            .collect();
+        after.restore(saved.buckets.clone(), entries);
         let report = after.report();
         let trend = report["trend"].as_array().unwrap();
         assert_eq!(trend.len(), 1);
         assert_eq!(trend[0]["attempts"], 3);
         assert_eq!(after.failures()[0].code, "wall_limit");
-        assert_eq!(after.incidents()[0].kind, "sandbox_crashed");
-        assert!(after.pending().entries.is_empty());
+        assert_eq!(after.incidents().len(), 2);
+        let pending = after.pending();
+        let kinds: Vec<&str> = pending
+            .entries
+            .iter()
+            .map(|(_, e)| e.kind.as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            ["sandbox_probe_failed"],
+            "restored entries are not rewritten"
+        );
+    }
+
+    #[test]
+    fn a_failed_save_is_retried() {
+        let m = Monitor::default();
+        m.incident("store_error", None, &[("message", "disk full")]);
+        let first = m.pending();
+        assert_eq!(first.entries.len(), 1);
+        // The write failed: `saved` not called. Everything is offered again.
+        let retry = m.pending();
+        assert_eq!(retry.entries.len(), 1);
+        assert_eq!(retry.buckets.len(), first.buckets.len());
+        m.incident("live_index_restart", None, &[("message", "exited")]);
+        m.saved(&retry);
+        // Only what changed after the successful save remains.
+        let rest = m.pending();
+        let kinds: Vec<&str> = rest.entries.iter().map(|(_, e)| e.kind.as_str()).collect();
+        assert_eq!(kinds, ["live_index_restart"]);
+    }
+
+    #[test]
+    fn guest_failures_never_push_out_service_failures() {
+        let m = Monitor::default();
+        m.attempt(
+            "a",
+            "p",
+            "e0",
+            Ending::Memory,
+            Some("process_memory_limit"),
+            0.0,
+            0.0,
+        );
+        for i in 0..(RECENT * 3) {
+            m.attempt(
+                &format!("noisy{i}"),
+                "p",
+                "e",
+                Ending::Program,
+                None,
+                0.0,
+                0.0,
+            );
+        }
+        assert_eq!(m.failures().len(), RECENT);
+        let service = m.service_failures();
+        assert_eq!(service.len(), 1);
+        assert_eq!(service[0].code, "process_memory_limit");
+        assert_eq!(
+            m.report()["serviceFailures"][0]["code"],
+            "process_memory_limit"
+        );
+        // Persisted under their own kind.
+        assert!(
+            m.pending()
+                .entries
+                .iter()
+                .any(|(k, e)| *k == "service_failure" && e.code == "process_memory_limit")
+        );
     }
 
     #[test]
