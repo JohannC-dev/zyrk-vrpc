@@ -134,6 +134,9 @@ pub mod order_flags {
     pub const UNKNOWN_NOT_COVERED: u8 = 32;
     /// Nothing to join (no slot, or no operation with a chain event).
     pub const UNKNOWN_NO_KEY: u8 = 64;
+    /// The finalized chain has no block at the trade's slot (skipped slot,
+    /// abandoned fork): the provider published a trade that did not happen.
+    pub const NOT_FINALIZED: u8 = 128;
 }
 
 /// On-chain order of each trade. Sort key: `(slot, tx_index, event_index)`;

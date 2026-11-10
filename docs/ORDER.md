@@ -1,0 +1,228 @@
+# Ordre réel on-chain des trades (`order.t2`)
+
+Branche `feat/thp2-block-order`, sur `feat/thp2-storage-v2` (PR #37).
+Mesures du 10 novembre 2026, détail et fichiers bruts dans
+[audits/order](../audits/order/README.md). Aucun déploiement.
+
+## Le problème, mesuré
+
+PumpAPI donne le slot de chaque ligne, mais ni l'index de la transaction dans
+le bloc, ni l'ordre dans la transaction, ni l'heure du bloc (son `timestamp`
+est une heure de réception). Sur l'heure 2026-11-07 12 h (780 415 lignes,
+16 824 blocs), comparé à l'ordre réel :
+
+| Mesure | Valeur |
+| --- | ---: |
+| Paires de lignes voisines d'un même slot, ordre fournisseur contre ordre réel | 751 842 |
+| … dont inversées | **187 407 (24,9 %)** |
+| Slots avec au moins une inversion | 16 808 sur 16 824 |
+| Paires voisines d'un même slot **et d'un même pool** | 226 054 |
+| … dont inversées | **0** |
+
+L'ordre du fournisseur est donc juste à l'intérieur d'un pool, faux entre
+pools. Qui a acheté en premier sur deux tokens, les bundles, le rang d'un bot
+dans son slot : impossible sans l'ordre réel. Le rejeu d'un seul pool n'en
+souffrait pas sur cette heure (à revérifier sur d'autres heures).
+
+## Sources évaluées
+
+Volume : ~17 000 blocs par heure (slots de ~0,21 s), ~12 millions par mois ;
+~900 000 lignes PumpAPI par heure.
+
+| Source | Coût par mois à ce volume | Latence | Historique | Risques |
+| --- | --- | --- | --- | --- |
+| **SQD Portal public** (retenu) | **0 €** | bloc finalisé disponible ~2,5 s après l'heure du bloc (p90 4 s) | depuis la genèse | gratuit sans engagement ; limite 20 req/10 s ; réponses « overloaded » (529) fréquentes, réessayées ; ~480 Mo téléchargés par heure de données |
+| SQD Portal payant (Starter) | ~99 $ | idem | idem | plus de débit pour le rattrapage, clé requise |
+| RPC `getBlock` complet (Helius, QuickNode…) | 1 crédit/bloc chez Helius : ~60 $ (Developer 49 $ + 2 M crédits) | secondes | selon fournisseur | ~2,6 Mo par bloc : ~30 To/mois à télécharger, irréaliste |
+| RPC `getBlock` signatures seules | même nombre d'appels | secondes | selon fournisseur | ne donne que l'index : suffit quand la ligne a sa signature (direct, 2 h de `sigs.bin`), pas pour le rattrapage |
+| RPC public `api.mainnet-beta` | 0 € | secondes | quelques jours | limité par IP ; utilisé ici pour **vérifier** SQD |
+| Yellowstone gRPC (Shyft 199 $, Chainstack 98 $, QuickNode 499 $, Triton ~0,08 $/Go, Helius LaserStream ≥ 499 $) | 98 à 500 $ | < 1 s | ~150 slots de rejeu | direct seulement ; rattrapage ailleurs |
+| Jito ShredStream | gratuit/sur demande | le plus bas | aucun | shreds bruts à reconstruire ; pas d'exécution (pas d'événements) |
+| Nœud RPC à nous | ≥ 1 000 $ (≥ 512 Go de RAM, disques NVMe) | < 1 s | à constituer | trop lourd pour ce besoin |
+| PumpAPI | — | — | — | aucun index dans le flux ni les archives (audit du 4 novembre, 24 h relues ici) |
+| Bitquery | dès 49 $, archive Solana 210–350 $ | secondes | 30 jours ou add-on | quotas de points |
+| Old Faithful (Triton) | 0 € | fichier d'une époque (~2 jours) 10–20 h après sa fin | depuis la genèse | des centaines de Go par époque ; secours pour un rattrapage lointain |
+
+**Choix : SQD Portal public.** Gratuit, il filtre côté serveur (seuls les
+événements Anchor de Pump.fun et PumpSwap et leurs transactions arrivent),
+couvre tout l'historique et donne l'index de transaction, l'adresse
+d'instruction, la signature, le payeur et l'heure du bloc. Vérifié contre le
+RPC public Solana : 40 slots tirés au hasard, 1 844 transactions, **même
+index et même signature pour toutes**, même heure de bloc.
+
+Si le portail public devient insuffisant (surcharge, quotas), deux secours
+sans changer le reste : la formule payante de SQD (clé à fournir) ou un RPC
+`getBlock` (l'interface `BlockSource` les accueille ; non écrit).
+
+## Appariement
+
+`src/order.rs`, `match_slot`. Pour chaque slot, les lignes PumpAPI sont
+jointes aux événements du bloc :
+
+1. **par signature** quand la ligne l'a encore (direct, `sigs.bin` pendant
+   2 h) : la transaction est connue, exacte ;
+2. sinon **par contenu** : même slot, même pool (le mint sur Pump.fun), même
+   sens, même trader et **même montant brut de token** pour chaque achat ou
+   vente de la ligne, tous dans la même transaction, chaque événement pris une
+   seule fois. Le montant de quote, le payeur de la transaction (= `txSigner`)
+   puis l'ordre d'arrivée départagent. Les pools PumpSwap dont la base est le
+   SOL sont lus dans les deux sens ;
+3. lignes sans achat/vente : création, migration, création de pool, ajout et
+   retrait de liquidité, distributions de frais, jointes à leur événement.
+
+Jamais d'ordre deviné : une ligne sans correspondance garde son slot, sans
+index, avec la raison. Indicateurs par ligne (`flags`) : `KNOWN`,
+`BY_SIGNATURE`, `NOT_FINALIZED` (voir plus bas), `AMBIGUOUS` (une ligne identique — même slot, pool, trader,
+montants — est dans une autre transaction du slot : laquelle est laquelle
+n'est pas sûr), `AMOUNT_DIFFERS`, et pour un ordre inconnu
+`UNKNOWN_NO_MATCH`, `UNKNOWN_NOT_COVERED`, `UNKNOWN_NO_KEY`.
+
+**Trades fantômes.** Le portail livre tous les blocs finalisés d'une plage,
+chacun relié au précédent par son hash. Un slot de la plage sans bloc n'a donc
+pas été finalisé (slot sauté ou fork abandonné). Sur l'heure 13 h, 74 lignes
+PumpAPI viennent des slots 466536017 et 466536018, que le RPC public déclare
+sautés (`getBlocks` passe de 466536016 à 466536020) : PumpAPI a publié des
+trades qui n'ont jamais eu lieu. Ces lignes ont `NOT_FINALIZED` ; un backtest
+doit les écarter.
+
+PumpAPI écrit les montants en nombres JSON : au-delà de 2⁵³ unités brutes
+(token à 9 décimales, centaines de millions de tokens), ses montants ont
+perdu leurs derniers chiffres. Ces montants sont égaux à 2 pas de flottant
+près, et seulement eux.
+
+### Taux mesurés
+
+Heure 2026-11-07 12 h, par contenu (signatures déjà retirées de la copie
+locale), sources SQD :
+
+| | Valeur |
+| --- | ---: |
+| Lignes | 780 415 |
+| Lignes jointes | 779 378 (**99,87 %**) |
+| Opérations achat/vente jointes | 801 094 sur 801 096 (**99,9998 %**) |
+| … dont `AMBIGUOUS` (lignes identiques) | 10 712 lignes, dont 10 646 distributions de frais |
+| Sans correspondance (`NO_MATCH`) | 2 |
+| Rien à joindre (`NO_KEY`) | 1 035 : distributions de frais `creator` sans mint |
+| Trades on-chain sans ligne PumpAPI (cœur de l'heure) | 167 sur 785 413 (0,02 %) |
+
+Par type : achats et ventes Pump.fun et PumpSwap, créations (1 224),
+créations de pool (96), migrations (31), retraits (108), ajouts (4) : tous
+joints sauf 2 trades. Les ambiguïtés de trades sont rares (66 lignes) : des
+bots qui envoient deux fois exactement le même trade dans le même slot.
+
+## Stockage
+
+`hours/<heure>/order.t2`, à côté des blocs, un fichier par heure :
+
+```text
+order.t2 = trames zstd de 4 096 lignes | heures des blocs | statistiques | table | pied
+trame    : indicateurs de chaque ligne ; pour les lignes jointes, index de
+           transaction en 3 plans d'octets, nombre de rangs, rangs (varint)
+heures   : plages de slots couvertes, (slot, heure du bloc) en écarts
+pied     : révision, lignes, taille des trames, positions, magique THPORD1
+```
+
+- **Indexé par numéro de ligne** de l'heure (`row_start` du bloc + position),
+  comme `sigs.bin`. Le redécoupage d'`upgrade-hours` (PR #37) et la
+  recompression ne changent ni les lignes ni leur numéro : le fichier reste
+  valable (test `the_order_survives_the_re_cut_of_upgrade_hours`). Aucune
+  réécriture des blocs, ni maintenant ni plus tard.
+- Lié aux lignes par `order_revision = SHA-256("order1:" nom:lignes:reçu)` :
+  une réparation ou un nouveau scellement le rend périmé (ignoré) ; le
+  scellement supprime d'ailleurs le fichier de l'heure qu'il réécrit.
+- Trames zstd 19 avec somme de contrôle : un fichier abîmé donne une erreur,
+  jamais un faux ordre (testé).
+- **Coût mesuré : 895 214 octets pour 780 415 lignes, 1,15 octet par
+  ligne.** Moyenne locale 902 000 lignes par heure : ~1,0 Mo par heure, **~2,2
+  Go pour 90 jours** (projection linéaire, pas une mesure sur 90 jours).
+- La signature n'est pas gardée (64 octets par ligne, ~110 Go pour 90 jours) :
+  `(slot, txIndex)` désigne la transaction de façon unique, la signature se
+  retrouve avec un `getBlock` de ce slot.
+- Les lignes restent rangées comme aujourd'hui (par token, ordre fournisseur).
+  Les ranger dans l'ordre réel imposerait de tout réécrire (`sigs.bin`,
+  `wallets.t2`, positions) pour un gain nul : les lecteurs trient une heure en
+  mémoire.
+
+## Lecture
+
+funrun, `ctx.data.walletTrades` / `tokenTrades` avec `withOrder: true`
+([FUNCTIONS.md](FUNCTIONS.md)) : colonnes `order.txIndex`, `order.eventIndex`,
+`order.blockTimeMs`, `order.flags`, et chaque lot trié par `(slot, txIndex,
+eventIndex)`. 15 octets par trade envoyés en plus, seulement sur demande.
+`eventIndex` est le rang de l'événement du trade parmi les événements
+Pump.fun/PumpSwap de la transaction, dans l'ordre d'exécution : il ordonne les
+trades d'une même transaction (routeur, achat puis vente).
+
+L'API HTTP (`src/serve`) n'expose pas encore ces champs.
+
+## Direct
+
+- La publication en direct (WebSocket, abonnements funrun) ne change pas :
+  **aucune latence ajoutée**. L'ordre n'est pas nécessaire pour réagir à un
+  trade 1 s après lui.
+- `history2 order-hours /data/thp2 --loop 60` ordonne chaque heure scellée, la
+  plus récente d'abord, puis rattrape les anciennes. Pendant les 2 h où
+  `sigs.bin` existe, la jointure se fait par signature (exacte).
+- L'ordre d'une heure est disponible **5 à 10 min après son scellement**
+  (mesure : 6 à 7 min de téléchargement par heure de données sur le portail
+  public, plus ~2 min de lecture et de calcul ; plus si le portail est
+  surchargé). L'heure ouverte a `UNKNOWN_NOT_COVERED`.
+- Pour avoir l'ordre en quelques secondes, il faudrait suivre le portail en
+  continu (SQD finalisé ~2,5 s) et joindre par signature au fil de l'eau, ou
+  un flux Yellowstone gRPC (98 à 500 $ par mois). Non fait : rien ne le
+  demande aujourd'hui.
+
+## Rattrapage
+
+`history2 order-hours /data/thp2` (sans `--loop`) traite toutes les heures
+sans `order.t2` courant, de la plus récente à la plus ancienne
+(`--oldest-first`, `--hours`, `--max-hours`, `--force`). Il ne lit que
+l'index et les blocs ; il n'écrit que `order.t2` (nom temporaire, synchronisé,
+renommé, puis vérifié contre la ligne `hours`). Une seule instance à la fois
+(`live/order-hours.lock`). Une heure en erreur est journalisée et la passe
+continue.
+
+Durée : ~7 min par heure de données sur le portail public, une heure à la
+fois. Les 727 heures de la prod (30 jours) : **~3,5 jours** ; 90 jours :
+~10 jours. Mémoire mesurée : ~400 Mo. Téléchargement : ~480 Mo par heure de
+données (~350 Go pour 30 jours).
+
+## Bascule en prod (non faite)
+
+Indépendante de la PR #37 : `order.t2` n'est lié ni à la découpe des blocs ni
+à `wallets.t2`.
+
+1. Déployer l'image de cette branche après la PR #37 (ou avec elle). Rien ne
+   change tant qu'aucune fonction ne demande `withOrder`.
+2. Ajouter au compose `rust` un service à côté de `thp2-live`, même image et
+   même volume :
+
+   ```yaml
+   thp2-order:
+     image: ghcr.io/${GHCR_OWNER}/token-history-rust:${RUST_SHA}
+     command: ["history2", "order-hours", "/data/thp2", "--loop", "60"]
+     volumes: ["thp2-data:/data"]
+     restart: unless-stopped
+   ```
+
+   Il ordonne d'abord les heures récentes, puis rattrape les 30 jours
+   (~3,5 jours de fond). Sortie réseau vers `portal.sqd.dev` requise.
+3. Suivre ses journaux : une ligne JSON par heure (`known`, `no_match`,
+   `chain_trades_unmatched`, octets).
+4. `upgrade-hours` (PR #37) peut tourner avant, pendant ou après : aucun
+   conflit de fichier, et l'ordre déjà calculé reste valable.
+
+## Limites et suite
+
+- Le portail public est gratuit sans garantie : surcharges fréquentes
+  (réessayées), et il peut changer ses conditions. Secours : SQD payant ou RPC.
+- Les distributions de frais `creator` sans mint (1 035 lignes par heure) ne
+  sont pas jointes.
+- Deux heures consécutives se chevauchent de quelques slots (le fournisseur
+  range une ligne à sa réception) : `compareChainOrder` trie à travers les
+  lots.
+- Les événements de SQD portent aussi les réserves exactes du pool et le
+  détail des frais à chaque trade (demandes 1 et 2) : ils ne sont pas gardés
+  ici, mais la même passe pourrait les écrire.
+- 167 trades on-chain par heure n'ont pas de ligne PumpAPI : on pourrait les
+  ajouter depuis la même source (non fait).

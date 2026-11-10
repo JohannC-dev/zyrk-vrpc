@@ -233,6 +233,9 @@ fournisseur.
 - `ambiguous` : un trade identique (même slot, pool, trader et montants) est
   dans une autre transaction du slot ; lequel est lequel n'est pas certain.
   Leur contenu est le même, seul leur rang l'un par rapport à l'autre l'est.
+- `notFinalized` : la chaîne finalisée n'a **aucun bloc** à ce slot (slot
+  sauté, fork abandonné). Le fournisseur a publié un trade qui n'a pas eu
+  lieu : écartez-le d'un backtest (74 lignes sur l'heure du 7 novembre 13 h).
 - Un trade d'ordre inconnu garde son slot et passe **après** les trades connus
   de son slot. L'heure ouverte (`source: "live"`) et une heure pas encore
   ordonnée ont `unknownNotCovered` : l'ordre arrive quelques minutes après le

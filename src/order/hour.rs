@@ -12,6 +12,15 @@ pub trait BlockSource {
         to: u64,
         f: &mut dyn FnMut(ChainBlock) -> Result<()>,
     ) -> Result<()>;
+    /// What fetching cost so far (requests, retries, bytes), if measured.
+    fn fetch_stats(&self) -> Value {
+        Value::Null
+    }
+    /// True when `blocks` delivers every finalized block of the range (each
+    /// linked to the previous one): a slot without block was not finalized.
+    fn exact_coverage(&self) -> bool {
+        false
+    }
 }
 impl BlockSource for sqd::Portal {
     fn blocks(
@@ -21,6 +30,12 @@ impl BlockSource for sqd::Portal {
         f: &mut dyn FnMut(ChainBlock) -> Result<()>,
     ) -> Result<()> {
         sqd::Portal::blocks(self, from, to, f)
+    }
+    fn fetch_stats(&self) -> Value {
+        serde_json::to_value(&self.stats).unwrap_or(Value::Null)
+    }
+    fn exact_coverage(&self) -> bool {
+        true
     }
 }
 
@@ -82,6 +97,7 @@ pub fn order_rows(
     source: &mut dyn BlockSource,
     stats: &mut MatchStats,
 ) -> Result<(Vec<RowOrder>, Vec<(u64, i64)>, Vec<(u64, u64)>)> {
+    let source_exact = source.exact_coverage();
     let mut by_slot: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (i, r) in rows.iter().enumerate() {
         if let Some(s) = r.slot {
@@ -130,8 +146,11 @@ pub fn order_rows(
             let o = o.unwrap_or_else(|| {
                 RowOrder::unknown(if r.slot.is_none() {
                     flags::UNKNOWN_NO_KEY
+                } else if source_exact {
+                    // Every produced block of the range came, linked to
+                    // the previous one: no block means none was finalized.
+                    flags::NOT_FINALIZED
                 } else {
-                    // A covered slot without block (skipped) or not fetched.
                     flags::UNKNOWN_NOT_COVERED
                 })
             });
@@ -151,6 +170,8 @@ pub struct HourOrder {
     pub read_seconds: f64,
     pub seconds: f64,
     pub stats: MatchStats,
+    /// The source's counters after this hour (cumulative over a run).
+    pub fetch: Value,
 }
 
 /// Rows of a stored hour as `RowKeys` (row number = `row_start` + position).
@@ -218,6 +239,7 @@ pub fn order_hour(
         read_seconds,
         seconds: t0.elapsed().as_secs_f64(),
         stats,
+        fetch: source.fetch_stats(),
     }))
 }
 

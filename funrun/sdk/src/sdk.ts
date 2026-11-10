@@ -83,6 +83,12 @@ export const OrderFlag = {
   unknownNotCovered: 32,
   /** Nothing to join (no slot, or no operation with a chain event). */
   unknownNoKey: 64,
+  /**
+   * The finalized chain has no block at the trade's slot (skipped slot,
+   * abandoned fork): the provider published a trade that did not happen.
+   * Drop it from a backtest.
+   */
+  notFinalized: 128,
 } as const;
 /** `order.txIndex` value when unknown. */
 export const NO_TX_INDEX = 0xffff_ffff;

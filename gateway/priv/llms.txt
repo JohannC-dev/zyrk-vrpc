@@ -205,7 +205,7 @@ export default defineProgram({
   of the trade's event in its transaction, 0xffff unknown), blockTimeMs
   (chain block time, NaN unknown), flags (OrderFlag: known 1, bySignature 2,
   ambiguous 4, amountDiffers 8, unknownNoMatch 16, unknownNotCovered 32,
-  unknownNoKey 64)}`; the batch is then sorted in on-chain order
+  unknownNoKey 64, notFinalized 128 = the slot has no finalized block: a phantom trade, drop it)}`; the batch is then sorted in on-chain order
   `(slot, txIndex, eventIndex)` (unknown last in its slot; the open hour is
   not ordered yet; `compareChainOrder` sorts across batches). Without `allowPartial`, an
   incomplete hour fails with `partial_coverage`. Trade id = `"hour:line:op"`

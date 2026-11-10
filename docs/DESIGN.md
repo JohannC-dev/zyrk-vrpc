@@ -41,7 +41,7 @@ Ces composants et leurs politiques de compte ne sont pas modifiés.
 | --- | --- |
 | Confiance | Politique de publication des archives PumpAPI ; aucune preuve RPC par opération. Le contrôle WS/archive de 1 064 958 événements sur une heure est documenté dans l’audit THP2 ; il ne prouve pas toutes les heures futures. |
 | Historique | Lecture de `token_days`, `wallets.t2`, blocs compressés et dictionnaire existants. Seulement les heures scellées ; fenêtre par défaut arrêtée à leur fin. |
-| Ordre et identité | Heure, ligne fournisseur, index du breakdown. La signature ne participe pas à l’identité. Une réparation peut changer les positions et les identités. |
+| Ordre et identité | Heure, ligne fournisseur, index du breakdown. La signature ne participe pas à l’identité. Une réparation peut changer les positions et les identités. L’ordre réel on-chain (index de transaction, rang dans la transaction, heure du bloc) est à part, dans `order.t2` ([ORDER.md](ORDER.md)). |
 | Pagination | Curseur version 2, lié au périmètre et à la fenêtre. La révision de contenu de l’heure invalide les curseurs de listes après réparation, pas après recompression. Une pagination de volume doit être recommencée après réparation. |
 | Signatures | Sidecar existant seulement ; `null` après retrait, normalement deux heures après la fin de l’heure. Aucun exemplaire durable dans l’API. |
 | Volumes | Bougies THP2 exactes à l’échelle décimale 18, somme achats + ventes sur tous les pools du mint. Pas de net top-level et pas de reconstruction depuis un prix flottant. |
@@ -115,6 +115,7 @@ hours/<YYYY-MM-DD-HH>/
   wallets.t2                  postings de tous les wallets (P1)
                               + copie des wallets actifs (P2a) + révision de l'heure
   sigs.bin                    2 h (inchangé)
+  order.t2                    ordre on-chain des lignes (history2 order-hours, ORDER.md)
 index.sqlite                  hours (+ blocks_file), blocks, keys, gaps, meta,
                               token_days : une ligne par (token, jour, heure)
 ```

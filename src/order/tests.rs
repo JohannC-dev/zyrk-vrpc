@@ -291,3 +291,43 @@ fn float_rounded_provider_amounts_still_join() {
         262_470_383_000_000_000
     ));
 }
+
+struct Blocks(Vec<ChainBlock>, bool);
+impl hour::BlockSource for Blocks {
+    fn blocks(
+        &mut self,
+        from: u64,
+        to: u64,
+        f: &mut dyn FnMut(ChainBlock) -> Result<()>,
+    ) -> Result<()> {
+        for b in self.0.iter().filter(|b| (from..=to).contains(&b.slot)) {
+            f(b.clone())?;
+        }
+        Ok(())
+    }
+    fn exact_coverage(&self) -> bool {
+        self.1
+    }
+}
+
+#[test]
+fn a_row_of_a_slot_without_finalized_block_is_flagged() {
+    let mut b = block(vec![trade(4, 0, 1, 50, 1, 0, 1_000_000, 10_000_000)]);
+    b.slot = 10;
+    let on_chain = RowKeys::of(0, &row(1, 50, &[("buy", 1, "1", "0.01")]));
+    let mut v = row(2, 50, &[("buy", 1, "1", "0.01")]);
+    v["block"] = 11.into();
+    let forked = RowKeys::of(1, &v);
+    let rows = [on_chain, forked];
+    for (exact, flag) in [
+        (true, flags::NOT_FINALIZED),
+        (false, flags::UNKNOWN_NOT_COVERED),
+    ] {
+        let mut stats = MatchStats::default();
+        let (o, times, covered) =
+            hour::order_rows(&rows, &mut Blocks(vec![b.clone()], exact), &mut stats).unwrap();
+        assert_eq!((o[0].tx, o[1].flags), (4, flag));
+        assert_eq!((times, covered), (vec![(10, b.time)], vec![(10, 11)]));
+        assert_eq!(stats.not_finalized, u64::from(exact));
+    }
+}

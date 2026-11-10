@@ -66,6 +66,10 @@ pub mod flags {
     /// Nothing to join: the row has no slot, or no operation or action that
     /// has a chain event.
     pub const UNKNOWN_NO_KEY: u8 = 64;
+    /// The source covered the row's slot and the finalized chain has no
+    /// block there (skipped slot, abandoned fork): the provider published a
+    /// trade that did not happen. Readers should drop it.
+    pub const NOT_FINALIZED: u8 = 128;
 }
 
 /// What a chain event or a provider row is about.
@@ -405,6 +409,8 @@ pub struct MatchStats {
     pub amount_differs: u64,
     pub no_match: u64,
     pub not_covered: u64,
+    /// Rows of a slot without block in the finalized chain.
+    pub not_finalized: u64,
     pub no_key: u64,
     /// Buy/sell operations with a known event, and all of them.
     pub trade_ops_known: u64,
@@ -424,6 +430,7 @@ impl MatchStats {
         self.amount_differs += c(flags::AMOUNT_DIFFERS);
         self.no_match += c(flags::UNKNOWN_NO_MATCH);
         self.not_covered += c(flags::UNKNOWN_NOT_COVERED);
+        self.not_finalized += c(flags::NOT_FINALIZED);
         self.no_key += c(flags::UNKNOWN_NO_KEY);
         self.trade_ops += row.ops.len() as u64;
         if o.known() {

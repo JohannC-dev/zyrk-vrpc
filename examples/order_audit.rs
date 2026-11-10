@@ -55,6 +55,8 @@ fn main() -> Result<()> {
                 } else {
                     "known"
                 }
+            } else if o.flags & flags::NOT_FINALIZED != 0 {
+                "not_finalized"
             } else if o.flags & flags::UNKNOWN_NO_KEY != 0 {
                 "no_key"
             } else if o.flags & flags::UNKNOWN_NOT_COVERED != 0 {
