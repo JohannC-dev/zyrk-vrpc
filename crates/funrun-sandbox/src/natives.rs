@@ -320,10 +320,11 @@ fn read_request(
         with_market: args.get(8).is_true() || args.get(9).is_true(),
         with_events: args.get(9).is_true(),
         with_order: args.get(10).is_true(),
+        with_tx: args.get(11).is_true(),
     })
 }
 
-/// `N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder)`:
+/// `N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx)`:
 /// one hour of history, or `null` after the last one.
 fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
     let request = match read_request(scope, &args) {
@@ -403,7 +404,10 @@ pub fn batch_bytes(b: &HourBatch) -> u64 {
         .order
         .as_ref()
         .map_or(0, |_| funrun_proto::columns::OrderColumns::ROW_BYTES);
-    (b.len * (per_row + market + order) + strings) as u64
+    let tx =
+        b.tx.as_ref()
+            .map_or(0, |_| funrun_proto::columns::TxColumns::ROW_BYTES);
+    (b.len * (per_row + market + order + tx) + strings) as u64
 }
 
 /// Moves a Rust `Vec` into an `ArrayBuffer` without copying its contents,
@@ -552,6 +556,24 @@ fn batch_object<'s>(
         let v = column!(scope, budget, o.flags, Uint8Array)?;
         oput(scope, "flags", v.into());
         put(scope, "order", order.into());
+    }
+    if let Some(t) = b.tx {
+        let tx = v8::Object::new(scope);
+        let tput = |scope: &mut v8::PinScope<'s, '_>,
+                    name: &str,
+                    value: v8::Local<'s, v8::Value>| {
+            let key =
+                v8::String::new_from_utf8(scope, name.as_bytes(), v8::NewStringType::Internalized)
+                    .unwrap();
+            tx.set(scope, key.into(), value);
+        };
+        let v = column!(scope, budget, t.id, Uint32Array)?;
+        tput(scope, "id", v.into());
+        let v = column!(scope, budget, t.index, Uint16Array)?;
+        tput(scope, "index", v.into());
+        let v = column!(scope, budget, t.flags, Uint8Array)?;
+        tput(scope, "flags", v.into());
+        put(scope, "tx", tx.into());
     }
     Some(object)
 }

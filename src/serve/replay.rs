@@ -483,7 +483,12 @@ impl Pool {
 
     fn build(&self, job: &HourJob) -> Result<Prepared> {
         let mut s = Store::snapshot(&job.dir)?;
-        if query::generation(&s, job.hour)? != job.generation {
+        if format!(
+            "{}|{}",
+            query::generation(&s, job.hour)?,
+            query::sidecars(&s, job.hour)?
+        ) != job.generation
+        {
             bail!("hour {} changed while queued", job.hour);
         }
         let delay = PREPARE_DELAY_MS.load(Ordering::Relaxed);
@@ -703,7 +708,13 @@ fn hour_job(
     mints: Option<&Arc<HashSet<String>>>,
     scope: &str,
 ) -> Result<HourJob> {
-    let generation = query::generation(s, hour)?;
+    // The order and transactions of the hour are part of what is prepared:
+    // an `order.t2` computed since is a different preparation.
+    let generation = format!(
+        "{}|{}",
+        query::generation(s, hour)?,
+        query::sidecars(s, hour)?
+    );
     let dir = s.directory().to_path_buf();
     Ok(HourJob {
         id: format!("{}|{hour}|{generation}|{scope}", dir.display()),
@@ -937,7 +948,20 @@ pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
                 json!({"hint": "the hour was repaired or left retention: restart the replay"})
             ));
         }
+        // Mid-hour, the rest of the hour must come in the same order as its
+        // start: an `order.t2` (or `tx.t2`) written since changes positions.
         let job = hour_job(s, hour, mints.as_ref(), &scope)?;
+        if resume
+            && let Some(o) = cursor.as_ref().and_then(|c| c["o"].as_str())
+            && o != job.generation
+        {
+            bail!(api_err(
+                409,
+                "cursor_expired",
+                json!({"hint": "the chain order of the hour was computed meanwhile: restart the replay (it then follows chain order)"})
+            ));
+        }
+        let prepared_as = job.generation.clone();
         let prep = match pool.hour(job, items.is_empty()) {
             Ok(prep) => prep,
             Err(e) if items.is_empty() => {
@@ -973,7 +997,7 @@ pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
         })?;
         if items.len() >= limit {
             if more {
-                next = Some(json!({"h": hour, "k": last.map(|k| key_text(&k))}));
+                next = Some(json!({"h": hour, "k": last.map(|k| key_text(&k)), "o": prepared_as}));
             } else {
                 next = Some(json!({"h": hour + 1, "k": null}));
             }
@@ -992,6 +1016,7 @@ pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
         c["g"] = query::generation(s, h)
             .map(Value::String)
             .unwrap_or(Value::Null);
+
         c["scope"] = scope.clone().into();
         c["since"] = w.0.into();
         c["until"] = w.1.into();

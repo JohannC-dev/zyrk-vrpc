@@ -61,13 +61,22 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
     let max: usize = a.num("--max-hours", usize::MAX)?;
     let max_rows: usize = a.num("--max-block-rows", MAX_BLOCK_ROWS)?;
     let force = a.0.iter().any(|x| x == "--force");
-    let pending = |store: &Store, h: i64| -> Result<bool> {
+    let needs_upgrade = |store: &Store, h: i64| -> Result<bool> {
         Ok(match store.hour_files(h)? {
             Some(files) => {
                 needs_cut(&store.db, h, max_rows)? || wallet_file::current(&files, dir)?.is_none()
             }
             None => false,
         })
+    };
+    // `tx.t2` of an hour sealed before transaction ids, from its signatures
+    // or its `order.t2` (`names-from-archives` uses the archive otherwise).
+    let needs_tx = |store: &Store, h: i64| -> Result<bool> {
+        Ok(token_history::thp2::hour_row(&store.db, h)?
+            .is_some_and(|r| token_history::tx::needs_derive(dir, &r)))
+    };
+    let pending = |store: &Store, h: i64| -> Result<bool> {
+        Ok(needs_upgrade(store, h)? || needs_tx(store, h)?)
     };
     let store = Store::open(dir)?;
     // A run killed before a commit left its new blocks file under its final
@@ -123,7 +132,9 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
                         };
                         // --force on a cut hour: its wallet file rebuilt next to
                         // the current one, then renamed over it (never deleted first).
-                        let done = if force && !needs_cut(&store.db, h, max_rows)? {
+                        let done = if !force && !needs_upgrade(&store, h)? {
+                            Ok(Some(Upgraded::default()))
+                        } else if force && !needs_cut(&store.db, h, max_rows)? {
                             wallet_file::build_from_blocks(&store, h, level).map(|w| {
                                 w.map(|w| Upgraded {
                                     wallet_file: Some(w),
@@ -133,6 +144,13 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
                         } else {
                             upgrade_hour(&store, &db, h, max_rows, level)
                         };
+                        let done = done.and_then(|d| match d {
+                            Some(mut u) if needs_tx(&store, h)? => {
+                                u.tx = token_history::tx::derive_hour(dir, h)?;
+                                Ok(Some(u))
+                            }
+                            d => Ok(d),
+                        });
                         let mut t = totals.lock().unwrap();
                         match done {
                             Err(e) => {
@@ -161,6 +179,7 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
                                     "blocks": [u.blocks_before, u.blocks_after],
                                     "blocks_bytes": [u.bytes_before, u.bytes_after],
                                     "wallet_file_bytes": u.wallet_file.as_ref().map(|w| w.bytes),
+                                    "tx": u.tx,
                                     "level": level, "seconds": t0.elapsed().as_secs_f64(),
                                     "done": i + 1, "todo": todo.len()})
                                 );
@@ -484,6 +503,8 @@ pub struct Upgraded {
     pub bytes_before: u64,
     pub bytes_after: u64,
     pub wallet_file: Option<wallet_file::Written>,
+    /// `tx.t2` derived (from `sigs.bin` or `order.t2`).
+    pub tx: Option<token_history::tx::TxStats>,
 }
 
 /// Whether an hour still has a block above `max_rows` rows.
@@ -682,6 +703,7 @@ pub fn upgrade_hour_with(
             bytes_before: plan.row.data_bytes,
             bytes_after: offset,
             wallet_file: Some(w),
+            tx: None,
         }))
     })();
     if !matches!(result, Ok(Some(_))) {

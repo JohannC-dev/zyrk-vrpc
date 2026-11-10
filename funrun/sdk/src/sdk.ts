@@ -66,6 +66,12 @@ export interface Window {
    * order. 15 bytes per trade.
    */
   readonly withOrder?: boolean;
+  /**
+   * Fill `HourBatch.tx`: the transaction of each trade (an id shared by the
+   * trades of one transaction, kept after signatures are dropped) and its
+   * place in it. Does not change the batch order. 7 bytes per trade.
+   */
+  readonly withTx?: boolean;
 }
 
 /** Options of `ctx.data.walletTrades` and `ctx.data.tokenTrades`. */
@@ -125,6 +131,47 @@ export interface OrderColumns {
   /** Block time from the chain in ms (1 s resolution); `NaN` when unknown. */
   readonly blockTimeMs: Float64Array;
   /** {@link OrderFlag} bits. */
+  readonly flags: Uint8Array;
+}
+
+/** `tx.id` value when the transaction is unknown. */
+export const NO_TX_ID = 0xffff_ffff;
+/**
+ * Bits of `HourBatch.tx.flags`. A trade has one grouping bit
+ * (`bySignature`, `byChain` or `unknown`) and, when grouped, one index bit
+ * (`chainIndex` or `providerIndex`).
+ */
+export const TxFlag = {
+  /** Grouped by its signature (live, sealing or provider archive). */
+  bySignature: 1,
+  /** Grouped by its on-chain `(slot, txIndex)`, for an hour stored without signatures. */
+  byChain: 2,
+  /** `index` is the on-chain event rank: exact execution order. */
+  chainIndex: 4,
+  /**
+   * `index` is the provider's order. The provider groups the events of a
+   * transaction by type (transfers, trades, liquidity, fees): not exact,
+   * though it matched the chain for 99.9 % of the pairs of trades measured.
+   */
+  providerIndex: 8,
+  /** No transaction known: `id` is {@link NO_TX_ID}. */
+  unknown: 16,
+} as const;
+
+/**
+ * The transaction of each trade of a batch (`withTx: true`). Trades of one
+ * batch with the same `id` are in the same transaction (a route through
+ * several pools, a bundle-like multi-operation transaction): `id` is unique
+ * within the hour (the provider line of the transaction's first row), so
+ * `(hour, id)` names it. Order the trades of one transaction by `index`
+ * when they share the same index bit of `flags`, else by `(line, op)`.
+ */
+export interface TxColumns {
+  /** Transaction id within the hour; {@link NO_TX_ID} when unknown. */
+  readonly id: Uint32Array;
+  /** Place of the trade in its transaction (see {@link TxFlag}); 65535 when unknown. */
+  readonly index: Uint16Array;
+  /** {@link TxFlag} bits. */
   readonly flags: Uint8Array;
 }
 
@@ -207,6 +254,8 @@ export interface HourBatch {
   readonly market?: MarketColumns;
   /** Only with `withOrder: true`; the batch is then in on-chain order. */
   readonly order?: OrderColumns;
+  /** Only with `withTx: true`. */
+  readonly tx?: TxColumns;
 }
 
 /** `MarketColumns.event` values. */
@@ -530,6 +579,8 @@ export interface MarketOperation {
   readonly time: { readonly ms: number; readonly receivedMs: number | null };
   /** `ord` is `"hour:line:op"`, the id used by {@link HourBatch}. */
   readonly order: { readonly ord: string; readonly slot: number } | null;
+  /** The trade's transaction, as {@link TxColumns} (absent from older servers). */
+  readonly tx?: OperationTx;
   readonly publishSeq: number | null;
   readonly cumulativeQuoteRawAfter: string | null;
   readonly [field: string]: unknown;
@@ -567,6 +618,8 @@ export interface PoolEvent {
   };
   readonly time: { readonly ms: number; readonly receivedMs: number | null };
   readonly order: { readonly ord: string; readonly slot: number };
+  /** The event's transaction, as {@link TxColumns} (absent from older servers). */
+  readonly tx?: OperationTx;
   readonly publishSeq: number;
   /** The pool after the row: raw reserves (decimal strings), fees, signer. */
   readonly market: {
@@ -578,6 +631,40 @@ export interface PoolEvent {
     readonly [field: string]: unknown;
   };
   readonly [field: string]: unknown;
+}
+
+/**
+ * The transaction of a published operation: `(hour, id)` names it, as
+ * {@link TxColumns}. `id` and `index` are `null` when unknown; `flags` are
+ * the {@link TxFlag} names.
+ */
+export interface OperationTx {
+  readonly id: number | null;
+  readonly index: number | null;
+  readonly flags: readonly (keyof typeof TxFlag)[];
+}
+
+/** Names of {@link TxFlag} bits, in bit order (the `tx.flags` of an operation). */
+export function txFlagNames(flags: number): (keyof typeof TxFlag)[] {
+  return (Object.keys(TxFlag) as (keyof typeof TxFlag)[]).filter(
+    (k) => (flags & TxFlag[k]) !== 0,
+  );
+}
+
+/**
+ * Same transaction: trades `i` and `j` of batches read `withTx: true`
+ * (possibly two batches of the same hour).
+ */
+export function sameTransaction(
+  a: HourBatch,
+  i: number,
+  b: HourBatch,
+  j: number,
+): boolean {
+  if (!a.tx || !b.tx)
+    throw new RangeError("sameTransaction needs batches read withTx: true");
+  const x = a.tx.id[i] ?? NO_TX_ID;
+  return a.hour === b.hour && x !== NO_TX_ID && x === b.tx.id[j];
 }
 
 export type SubscriptionEvent =

@@ -40,6 +40,8 @@ pub struct RowRef {
     pub start: u32,
     pub len: u32,
     pub line: u64,
+    /// The row's transaction (`tx.t2` of the sealed hour, same ids).
+    pub tx: crate::tx::RowTx,
 }
 
 struct Hour {
@@ -60,6 +62,8 @@ struct Hour {
     /// Compressed size of the failing frame, so a retry reads only that frame.
     broken_need: usize,
     sealed_seen: Option<i64>,
+    /// Transaction ids, assigned in line order as the sealer does.
+    txs: crate::tx::Assigner,
 }
 impl Hour {
     fn new(path: PathBuf, ino: u64) -> Self {
@@ -77,6 +81,7 @@ impl Hour {
             broken_len: 0,
             broken_need: 0,
             sealed_seen: None,
+            txs: crate::tx::Assigner::default(),
         }
     }
 }
@@ -655,6 +660,9 @@ fn apply(hour: &mut Hour, d: Delta) {
         let Some(line) = row.get("_liveLine").and_then(Value::as_u64) else {
             continue;
         };
+        // Every row with a line, withheld or not: the sealer keeps the
+        // handoff rows the archive lacks.
+        let tx = hour.txs.add(&crate::tx::TxKey::of(&row));
         // Handoff window (before `handoff_ms`): the archive of the previous
         // hour normally holds these events; the sealer drops those it finds
         // there. Withheld here so the open hour never double-counts them.
@@ -666,6 +674,7 @@ fn apply(hour: &mut Hour, d: Delta) {
             start,
             len,
             line,
+            tx,
         };
         let mint = mint_key(&row);
         if !mint.is_empty() {

@@ -28,6 +28,7 @@ import {
   COLUMNS,
   MARKET_COLUMNS,
   ORDER_COLUMNS,
+  TX_COLUMNS,
 } from "./hourfile.js";
 import { MAX_WINDOW_MS } from "./limits.js";
 import type { HourBatch, Json } from "./sdk.js";
@@ -45,6 +46,8 @@ export interface ReadSpec {
   readonly withMarket: boolean;
   readonly withEvents: boolean;
   readonly withOrder: boolean;
+  /** Absent from exports written before transaction ids (false). */
+  readonly withTx?: boolean;
 }
 
 /** `coverage` of the export window, as the server computed it. */
@@ -84,6 +87,7 @@ export function spec(input: {
   withMarket?: boolean | undefined;
   withEvents?: boolean | undefined;
   withOrder?: boolean | undefined;
+  withTx?: boolean | undefined;
 }): ReadSpec {
   const withEvents = !!input.withEvents;
   return {
@@ -94,6 +98,7 @@ export function spec(input: {
     withMarket: !!input.withMarket || withEvents,
     withEvents,
     withOrder: !!input.withOrder,
+    withTx: !!input.withTx,
   };
 }
 
@@ -101,7 +106,8 @@ const flagsOf = (s: ReadSpec) =>
   (s.withSignatures ? "s" : "") +
   (s.withMarket ? "m" : "") +
   (s.withEvents ? "e" : "") +
-  (s.withOrder ? "o" : "");
+  (s.withOrder ? "o" : "") +
+  (s.withTx ? "t" : "");
 
 /** Directory name of an exported read. */
 export function readId(s: ReadSpec, sinceMs: number, untilMs: number): string {
@@ -116,7 +122,8 @@ const sameSpec = (a: ReadSpec, b: ReadSpec) =>
   a.withSignatures === b.withSignatures &&
   a.withMarket === b.withMarket &&
   a.withEvents === b.withEvents &&
-  a.withOrder === b.withOrder;
+  a.withOrder === b.withOrder &&
+  !!a.withTx === !!b.withTx;
 
 /** The `zyrk export` command that would produce a read. */
 export function exportCommand(
@@ -135,6 +142,7 @@ export function exportCommand(
     s.withMarket && !s.withEvents ? "--with-market" : "",
     s.withEvents ? "--with-events" : "",
     s.withOrder ? "--with-order" : "",
+    s.withTx ? "--with-tx" : "",
     refresh ? "--refresh" : "",
   ]
     .filter(Boolean)
@@ -288,6 +296,15 @@ function recut(raw: RawHour, keep: readonly number[]): RawHour {
       ORDER_COLUMNS.map(([name]) => [name, pick(o[name]!)]),
     );
   }
+  if (b.tx) {
+    const t = b.tx as unknown as Record<
+      string,
+      ArrayLike<number> & { constructor: unknown }
+    >;
+    next.tx = Object.fromEntries(
+      TX_COLUMNS.map(([name]) => [name, pick(t[name]!)]),
+    );
+  }
   return parseHour(encodeHour(next as unknown as HourBatch));
 }
 
@@ -301,7 +318,14 @@ const withComplete = (raw: RawHour, complete: boolean): RawHour =>
 /** `funrun_sandbox::natives::batch_bytes`: what a batch costs against `readBytes`. */
 export function batchBytes(h: HourHeader): number {
   const perRow =
-    4 + 2 + 14 * 8 + 4 + 4 * 4 + (h.market ? 75 : 0) + (h.order ? 15 : 0);
+    4 +
+    2 +
+    14 * 8 +
+    4 +
+    4 * 4 +
+    (h.market ? 75 : 0) +
+    (h.order ? 15 : 0) +
+    (h.tx ? 7 : 0);
   let strings = 0;
   for (const a of h.addresses) strings += Buffer.byteLength(a) + 16;
   for (const s of h.signatures ?? []) strings += (s?.length ?? 0) + 16;

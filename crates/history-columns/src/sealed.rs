@@ -239,8 +239,8 @@ fn wallet_hour(
         }
         let ids: Vec<u32> = by_block.keys().copied().collect();
         let copy = p.copy.is_some();
-        // Row numbers of the copies (`with_order`) come from the blocks too.
-        let need_blocks = !copy || (t.with_signatures && w > 0) || t.order;
+        // Row numbers of the copies (`with_order`, `with_tx`) come from the blocks too.
+        let need_blocks = !copy || (t.with_signatures && w > 0) || t.order || t.tx;
         let locs = if need_blocks {
             block_locs(&c.store.db, hour, &ids)?
         } else {

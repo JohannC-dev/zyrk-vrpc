@@ -37,7 +37,10 @@ import {
   MarketEvent,
   MarketFlag,
   NO_EVENT_INDEX,
+  NO_TX_ID,
   NO_TX_INDEX,
+  TxFlag,
+  txFlagNames,
   OrderFlag,
   type HourBatch,
   type Subscription,
@@ -104,6 +107,9 @@ export function operationOf(b: HourBatch, i: number): Record<string, unknown> {
   const o = b.order;
   const known = o !== undefined && o.txIndex[i] !== NO_TX_INDEX;
   const flags = o?.flags[i] ?? OrderFlag.unknownNotCovered;
+  const t = b.tx;
+  const txId = t?.id[i] ?? NO_TX_ID;
+  const txKnown = txId !== NO_TX_ID;
   return {
     id: ord,
     mint: addressAt(b, b.mint[i]) ?? "",
@@ -139,6 +145,11 @@ export function operationOf(b: HourBatch, i: number): Record<string, unknown> {
       flags: ORDER_FLAG_NAMES.filter(([, bit]) => (flags & bit) !== 0).map(
         ([name]) => name,
       ),
+    },
+    tx: {
+      id: txKnown ? txId : null,
+      index: txKnown ? t!.index[i]! : null,
+      flags: txFlagNames(t?.flags[i] ?? TxFlag.unknown),
     },
     publishSeq: null,
     cumulativeQuoteRawAfter: null,

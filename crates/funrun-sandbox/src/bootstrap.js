@@ -194,16 +194,17 @@
     const withMarket = !!w.withMarket;
     const withEvents = !!w.withEvents;
     const withOrder = !!w.withOrder;
+    const withTx = !!w.withTx;
     if (typeof since !== "number" || typeof until !== "number")
       throw fail("invalid_argument", "sinceMs and untilMs must be numbers (ms since epoch)");
     const side = rawSide === undefined ? "any" : rawSide;
     if (side !== "any" && side !== "buy" && side !== "sell")
       throw fail("invalid_argument", 'side must be "buy" or "sell"');
-    return { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder };
+    return { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx };
   };
   const trades = (kind) => (key, w) => {
     if (typeof key !== "string") throw fail("invalid_argument", "Expected an address string");
-    const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder } = checkWindow(w);
+    const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx } = checkWindow(w);
     return freeze({
       [asyncIterator]() {
         let after = null;
@@ -211,7 +212,7 @@
         return {
           async next() {
             if (done) return { done: true, value: undefined };
-            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder);
+            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);
             if (batch === null) {
               done = true;
               return { done: true, value: undefined };

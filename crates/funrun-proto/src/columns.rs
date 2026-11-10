@@ -48,6 +48,10 @@ pub struct ReadRequest {
     /// on-chain order instead of provider order.
     #[serde(default)]
     pub with_order: bool,
+    /// Also send [`TxColumns`]: the transaction of each trade and its place
+    /// in it. Does not change the batch order.
+    #[serde(default)]
+    pub with_tx: bool,
 }
 
 /// `HourBatch::side` of a pool event (`with_events`).
@@ -133,6 +137,9 @@ pub struct HourBatch {
     /// Only with `with_order`.
     #[serde(default)]
     pub order: Option<OrderColumns>,
+    /// Only with `with_tx`.
+    #[serde(default)]
+    pub tx: Option<TxColumns>,
 }
 
 /// Bits of [`MarketColumns::flags`].
@@ -389,6 +396,61 @@ impl OrderColumns {
     pub const ROW_BYTES: usize = 4 + 2 + 8 + 1;
 }
 
+/// [`TxColumns::id`] of a trade whose transaction is unknown.
+pub const NO_TX_ID: u32 = u32::MAX;
+
+/// Bits of [`TxColumns::flags`]. A trade has one grouping bit
+/// (`BY_SIGNATURE`, `BY_CHAIN` or `UNKNOWN`) and, when grouped, one index
+/// bit (`CHAIN_INDEX` or `PROVIDER_INDEX`).
+pub mod tx_flags {
+    /// Grouped by its signature (sealing, live journal or provider archive).
+    pub const BY_SIGNATURE: u8 = 1;
+    /// Grouped by its on-chain `(slot, txIndex)` (`order.t2`), for an hour
+    /// stored without signatures.
+    pub const BY_CHAIN: u8 = 2;
+    /// `index` is the on-chain `eventIndex`: exact execution order.
+    pub const CHAIN_INDEX: u8 = 4;
+    /// `index` is the provider's order, which groups the events of a
+    /// transaction by type: not exact (matches the chain for 99.9 % of the
+    /// pairs of trades measured).
+    pub const PROVIDER_INDEX: u8 = 8;
+    /// No transaction known (`id` is [`super::NO_TX_ID`]).
+    pub const UNKNOWN: u8 = 16;
+}
+
+/// The transaction of each trade. Trades of the same batch with the same
+/// `id` are in the same transaction (`id` is the provider line of the
+/// transaction's first row in the hour: unique within the hour).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TxColumns {
+    /// Transaction id within the hour; [`NO_TX_ID`] when unknown.
+    pub id: Vec<u32>,
+    /// Place of the trade in its transaction (see [`tx_flags`] for which
+    /// order); `u16::MAX` when unknown.
+    pub index: Vec<u16>,
+    /// [`tx_flags`].
+    pub flags: Vec<u8>,
+}
+impl TxColumns {
+    pub fn with_capacity(n: usize) -> Self {
+        Self {
+            id: Vec::with_capacity(n),
+            index: Vec::with_capacity(n),
+            flags: Vec::with_capacity(n),
+        }
+    }
+    fn lens(&self) -> [usize; 3] {
+        [self.id.len(), self.index.len(), self.flags.len()]
+    }
+    pub fn shrink(&mut self) {
+        self.id.shrink_to_fit();
+        self.index.shrink_to_fit();
+        self.flags.shrink_to_fit();
+    }
+    /// Bytes per trade sent to the guest.
+    pub const ROW_BYTES: usize = 4 + 2 + 1;
+}
+
 impl HourBatch {
     /// An hour with nothing to deliver but its (incomplete) coverage.
     pub fn empty(hour: i64, source: BatchSource, with_signatures: bool) -> Self {
@@ -439,6 +501,10 @@ impl HourBatch {
                 .order
                 .as_ref()
                 .is_none_or(|o| o.lens().iter().all(|&l| l == n))
+            && self
+                .tx
+                .as_ref()
+                .is_none_or(|o| o.lens().iter().all(|&l| l == n))
     }
 
     /// Drops spare capacity so that no column is copied on its way to V8.
@@ -479,6 +545,9 @@ impl HourBatch {
         }
         if let Some(o) = &mut self.order {
             o.shrink();
+        }
+        if let Some(t) = &mut self.tx {
+            t.shrink();
         }
     }
 }

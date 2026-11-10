@@ -396,6 +396,7 @@ pub fn request(
         with_market: false,
         with_events: false,
         with_order: false,
+        with_tx: false,
     }
 }
 

@@ -820,6 +820,7 @@ export class LocalRunner {
         withMarket: unknown,
         withEvents: unknown,
         withOrder: unknown,
+        withTx: unknown,
       ) => {
         if (typeof key !== "string")
           throw sdkError(
@@ -858,6 +859,7 @@ export class LocalRunner {
               withMarket: withMarket === true,
               withEvents: withEvents === true,
               withOrder: withOrder === true,
+              withTx: withTx === true,
             }),
             sinceMs,
             untilMs,
@@ -1499,13 +1501,18 @@ export class LocalRunner {
       .sort(
         (a, b) =>
           Number(b.withOrder) - Number(a.withOrder) ||
+          Number(!!b.withTx) - Number(!!a.withTx) ||
           Number(b.withMarket) - Number(a.withMarket),
       )[0];
-    const command = `zyrk export --${scope} ${key} --since ${new Date(o.sinceMs).toISOString()} --until ${new Date(o.untilMs).toISOString()} --with-order${events ? " --with-events" : sinceCreation ? " --with-market" : ""}`;
+    const command = `zyrk export --${scope} ${key} --since ${new Date(o.sinceMs).toISOString()} --until ${new Date(o.untilMs).toISOString()} --with-order --with-tx${events ? " --with-events" : sinceCreation ? " --with-market" : ""}`;
     if (!meta) throw new Error(`No export covers this replay: ${command}`);
     if (!meta.withOrder)
       warnings.push(
         `The export has no on-chain order: events come in provider order, each with orderFallback: true. For the service's order: ${command}`,
+      );
+    if (!meta.withTx)
+      warnings.push(
+        `The export has no transaction ids: every operation.tx is unknown. For the service's: ${command}`,
       );
     if (sinceCreation && !meta.withMarket)
       warnings.push(

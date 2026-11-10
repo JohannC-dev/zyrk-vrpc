@@ -55,6 +55,7 @@ fn run(reader: &ColumnsReader, scope: &Scope, since: i64, until: i64) -> (usize,
         with_market: false,
         with_events: false,
         with_order: false,
+        with_tx: false,
     };
     let (mut hours, mut ops) = (0, 0);
     let t = Instant::now();

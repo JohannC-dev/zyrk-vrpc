@@ -76,6 +76,7 @@ fn main() -> Result<()> {
                 with_market: true,
                 with_events: true,
                 with_order: false,
+                with_tx: false,
             };
             let Some(b) = reader.read_hour(&q).map_err(|e| anyhow::anyhow!("{e:?}"))? else {
                 continue;

@@ -178,6 +178,10 @@ const exportCommand = Command.make(
       "Export pool events too (implies --with-market)",
     ),
     "with-order": flag("with-order", "Export batch.order (on-chain order)"),
+    "with-tx": flag(
+      "with-tx",
+      "Export batch.tx (transaction of each trade, place in it)",
+    ),
     refresh: flag(
       "refresh",
       "Download every hour again (a finished export only re-downloads the hours that were open or not sealed)",
@@ -240,6 +244,7 @@ const exportCommand = Command.make(
           withMarket: input["with-market"],
           withEvents: input["with-events"],
           withOrder: input["with-order"],
+          withTx: input["with-tx"],
           refresh: input.refresh,
         });
         process.stderr.write(
