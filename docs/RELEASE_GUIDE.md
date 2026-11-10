@@ -315,9 +315,11 @@ sudo install -o root -g root -m 755 /tmp/zyrk-deploy-status /usr/local/bin/zyrk-
 - **Si ça échoue** : l'ancien fichier reste (une copie existe déjà :
   `zyrk-deploy-status.bak-funrun`).
 
-### A7. Le nouveau service `thp2-order` — rien à créer
+### A7. Le nouveau service `thp2-order` — un dossier à créer — [agent, avec ton accord] (droit Docker requis)
 
-Il est dans le compose `rust` (même image, même volume). Par défaut il fait
+Il est dans le compose `rust` (même image, même volume, **monté en lecture
+seule** : il n'écrit que le sous-dossier `thp2/order`, monté par-dessus en
+écriture avec un `subpath`). Par défaut il fait
 seulement le **contrôle de finalité** : pour chaque heure scellée, il demande à
 des RPC publics gratuits (PublicNode, puis le RPC public de Solana ; sans clé)
 quels slots ont un bloc finalisé, et marque `notFinalized` les trades publiés
@@ -326,6 +328,26 @@ depuis un slot sauté (trades fantômes). Priorité basse, au plus un cœur et
 `solana-rpc.publicnode.com` et `api.mainnet-beta.solana.com`. Rien à
 régler : `ORDER_SOURCE` reste vide (= `finality`), `ORDER_RPC_URLS` vide (=
 liste par défaut). Il démarre tout seul avec le nouveau compose (A8).
+
+**Une seule chose à préparer** : Docker refuse un `subpath` qui n'existe pas
+encore, et `thp2-order` peut démarrer avant que `thp2-live` crée le dossier.
+Le créer une fois (en utilisateur 10001, propriétaire du volume), et vérifier
+les versions :
+
+```sh
+sh_ 'mkdir -p /data/thp2/order && ls -ld /data/thp2/order'
+docker version --format '{{.Server.Version}}'   # 26 ou plus
+docker compose version                          # 2.26 ou plus
+```
+
+- **Si une version est trop vieille** : ne pas fusionner (le `subpath` ne
+  marcherait pas ; `thp2-order` ne démarrerait pas et le déploiement rust
+  échouerait).
+
+**Clés d'API des RPC** : si un jour un RPC payant est mis dans
+`ORDER_RPC_URLS` (souvent avec la clé dans l'adresse), les journaux de
+`thp2-order` n'affichent que le **nom d'hôte**, jamais l'adresse complète :
+cette PR #42 bloque les clés d'API dans les journaux.
 
 ### A8. Recoller les composes dans Coolify — [toi]
 
@@ -354,6 +376,7 @@ Coolify ne lit pas les composes du dépôt : il faut les recopier à la main.
 - [ ] A5 : variables posées, `GATEWAY_URL` et `API_KEY_ENCRYPTION_KEY` dans Convex
 - [ ] A5 : **`COOLIFY_FUNRUN_UUID` posé** et égal à l'UUID de la ressource funrun
 - [ ] A6 : script réinstallé
+- [ ] A7 : `/data/thp2/order` créé, Docker ≥ 26 et Compose ≥ 2.26
 - [ ] A8 : composes recollés, sans *Deploy*
 - [ ] P5 : message envoyé aux clients (la veille si possible)
 - [ ] A1 : CI verte
