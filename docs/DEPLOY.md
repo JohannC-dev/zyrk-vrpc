@@ -62,6 +62,7 @@ clés sont refusées : retirer `GATEWAY_JWT_PRIVATE_KEY` rebascule en HTTP.
 | `CONVEX_SITE_URL` | gateway | `https://<deployment>.convex.site` |
 | `GATEWAY_JWT_PRIVATE_KEY` | gateway | clé RSA PEM signant les JWT de la gateway (active l'abonnement aux clés) |
 | `GATEWAY_JWKS` | Convex | clé publique correspondante (data URI, `mix gateway.jwks`) |
+| `WEBHOOK_BLOCKED_CIDRS` | gateway (recommandé) | nos propres adresses publiques (IP de Contabo, proxy Coolify), en plus des plages privées : `1.2.3.4, 2a02:…/64`. Une valeur invalide empêche la gateway de démarrer. `WEBHOOK_RATE_PER_SEC` (20) et `WEBHOOK_HOST_RATE_PER_SEC` (50) règlent les débits par compte et par hôte de destination |
 | `CONVEX_URL` | gateway (optionnel) | `https://<deployment>.convex.cloud` ; déduit de `CONVEX_SITE_URL` par défaut |
 | `API_KEY_ENCRYPTION_KEY` | Convex (`npx convex env set`) | secret de 32 octets en base64 (`openssl rand -base64 32`) qui chiffre la copie des clés API (AES-256-GCM) pour le bouton « Copier ». Absente ou invalide : la création marche, sans copie, et le dashboard l'indique. À garder : la changer rend les copies existantes illisibles (il faut alors régénérer les clés) ; jamais dans le dépôt |
 | `ADMIN_EMAILS` | Convex | amorçage des administrateurs (e-mails Google vérifiés) |

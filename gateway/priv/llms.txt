@@ -381,9 +381,13 @@ export default defineProgram({
   timeout (5 s), 408, 429, 5xx with backoff for 24 h counted from when the
   message heads its queue; 3xx/4xx fail at once. `send(payload, {onFull:
   "drop"})` drops instead of failing when the queue is full (`{dropped: true}`). Private/internal
-  addresses are refused. A disabled webhook keeps its queue (nothing is given
-  up meanwhile; the 24 h restart when it is enabled again). `DELETE` removes
-  the configuration and the queue, the delivery log stays readable. Errors: `webhook_not_configured`,
+  addresses are refused; https on port 443 or 8443 only; 20 deliveries/s per
+  account and 50/s per destination host; 5 s for DNS + connect + send +
+  answer. Delivery errors: `timeout`, `connect_error`, `dns_error`,
+  `blocked_address`, `invalid_url`, `redirect`, `rate_limited`. A disabled
+  webhook keeps its queue (nothing is given up meanwhile; the 24 h restart
+  when it is enabled again). `DELETE` removes the configuration and the
+  queue, the delivery log stays readable. Errors: `webhook_not_configured`,
   `webhook_queue_full` (1000 pending), `webhook_limit`, `webhook_payload_too_large`.
 - Files of the account: `ctx.storage.short` (1 GiB, each object expires 24 h
   after its last write), `ctx.storage.long` (500 MiB, 7 days) and

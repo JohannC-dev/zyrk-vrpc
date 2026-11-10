@@ -1494,7 +1494,8 @@ Répondez `2xx` vite (moins de 5 s) : c'est l'accusé de réception.
 | Taille d'un message          | 16 KiB de JSON, compté dans les 64 KiB de sortie (+256 octets) |
 | Envois                       | 32 par exécution (`webhook_limit`)             |
 | File                         | 1 000 messages en attente par compte (`webhook_queue_full`, ou abandon avec `onFull: "drop"`) |
-| Débit de livraison           | 20 par seconde par compte                      |
+| Débit de livraison           | 20 par seconde par compte ; 50 par seconde par hôte de destination, tous comptes confondus |
+| URL                          | `https://` seulement, ports 443 (par défaut) et 8443 |
 | Journal                      | 100 dernières tentatives, 1 000 échecs gardés (+ `failedTotal`) |
 
 Erreurs de `send` : `webhook_not_configured`, `webhook_payload_too_large`,
@@ -1515,11 +1516,17 @@ suite à l'ancien secret : elle est refusée (`rotation_in_progress`) sauf avec
 ### Sécurité (gateway)
 
 Le gateway résout le nom, refuse toute adresse privée, loopback, link-local
-(métadonnées cloud), CGNAT, multicast, réservée ou Docker (IPv4, IPv6, IPv4
-encapsulée, NAT64 dont `64:ff9b:1::/48`), puis se connecte à **l'adresse vérifiée** (pas de seconde
-résolution : pas de DNS rebinding). Pas de proxy, pas de redirection, lecture de
-la réponse plafonnée à 4 KiB, délai total 5 s. Plages supplémentaires :
-`:webhook_blocked_cidrs`. Le secret est stocké en clair dans la base de funrun
+(métadonnées cloud), CGNAT, multicast, réservée ou Docker (IPv4, IPv6, toute
+IPv4 encapsulée `::ffff:0:0/96` et `::/96`, NAT64 dont `64:ff9b:1::/48`) et
+nos propres adresses publiques, puis se connecte à **l'adresse vérifiée** (pas
+de seconde résolution : pas de DNS rebinding). Pas de proxy, pas de
+redirection, ports 443 et 8443 seulement, lecture de la réponse plafonnée à
+4 KiB, délai total 5 s pour tout (résolution DNS, connexion, envoi, réponse ;
+au-delà la livraison est coupée). Plages supplémentaires : variable
+`WEBHOOK_BLOCKED_CIDRS` du gateway. Erreurs visibles dans `deliveries` :
+`timeout`, `connect_error` (connexion refusée ou coupée, TLS : pas de
+détail), `dns_error`, `blocked_address`, `invalid_url`, `redirect`,
+`rate_limited`. Le secret est stocké en clair dans la base de funrun
 (il faut le connaître pour signer).
 
 Capacité : 256 livraisons en même temps ; les comptes dont le récepteur a

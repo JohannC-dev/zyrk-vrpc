@@ -7,8 +7,14 @@ defmodule Gateway.Webhooks.Guard do
   checked address (pinned): a second resolution (DNS rebinding) never
   happens.
 
-  `:webhook_blocked_cidrs` (app env) adds ranges, e.g. the Docker networks
-  of the host when they are not in the usual private ranges.
+  `:webhook_blocked_cidrs` (app env, `WEBHOOK_BLOCKED_CIDRS` in production)
+  adds ranges: our own public addresses (a webhook to the gateway or funrun
+  from outside), the Docker networks of the host when they are not in the
+  usual private ranges.
+
+  Ports: 443 (the default) and 8443 only, as funrun accepts them
+  (`crates/funrun/src/webhooks.rs`, `WEBHOOK_PORTS`); any port only with
+  `allow_http` (tests and local development).
   """
   import Bitwise
 
@@ -36,6 +42,10 @@ defmodule Gateway.Webhooks.Guard do
   @v6 [
     {{0, 0, 0, 0, 0, 0, 0, 0}, 128},
     {{0, 0, 0, 0, 0, 0, 0, 1}, 128},
+    # IPv4-mapped and IPv4-compatible blocks as a whole (the mapped ones are
+    # also judged by their IPv4 address below; never a public destination)
+    {{0, 0, 0, 0, 0, 0xFFFF, 0, 0}, 96},
+    {{0, 0, 0, 0, 0, 0, 0, 0}, 96},
     # Discard prefix
     {{0x100, 0, 0, 0, 0, 0, 0, 0}, 64},
     {{0x2001, 0xDB8, 0, 0, 0, 0, 0, 0}, 32},
@@ -56,10 +66,12 @@ defmodule Gateway.Webhooks.Guard do
           path: String.t()
         }
 
+  @ports [443, 8443]
+
   @doc """
   Parses a webhook URL: https only (http when `allow_http`), no user info,
-  and over https a host name, never an IP address (no valid SNI or
-  certificate name for it).
+  over https a host name, never an IP address (no valid SNI or certificate
+  name for it), port 443 or 8443 (any with `allow_http`).
   """
   @spec parse(String.t(), boolean()) :: {:ok, target()} | {:error, :invalid_url}
   def parse(url, allow_http \\ false) when is_binary(url) do
@@ -67,9 +79,11 @@ defmodule Gateway.Webhooks.Guard do
       {:ok, %URI{scheme: scheme, host: host, userinfo: nil, fragment: nil} = uri}
       when is_binary(host) and host != "" and
              (scheme == "https" or (scheme == "http" and allow_http)) ->
-        if scheme == "https" and ip_literal?(host),
-          do: {:error, :invalid_url},
-          else: target(uri, scheme, host)
+        cond do
+          scheme == "https" and ip_literal?(host) -> {:error, :invalid_url}
+          not allow_http and (uri.port || 443) not in @ports -> {:error, :invalid_url}
+          true -> target(uri, scheme, host)
+        end
 
       _ ->
         {:error, :invalid_url}
@@ -97,21 +111,38 @@ defmodule Gateway.Webhooks.Guard do
   Resolves `host` (A and AAAA) with `resolver` and returns the first address
   if none is blocked. An IP literal is checked as is.
   """
-  @spec resolve(String.t(), (charlist() -> [:inet.ip_address()]), [:inet.ip_address()]) ::
-          {:ok, :inet.ip_address()} | {:error, :blocked_address | :dns_error}
-  def resolve(host, resolver \\ &default_resolver/1, allow \\ []) do
+  @spec resolve(
+          String.t(),
+          (charlist() -> [:inet.ip_address()]),
+          [:inet.ip_address()],
+          timeout()
+        ) ::
+          {:ok, :inet.ip_address()} | {:error, :blocked_address | :dns_error | :timeout}
+  def resolve(host, resolver \\ &default_resolver/1, allow \\ [], timeout \\ 5_000) do
     bare = host |> String.trim_leading("[") |> String.trim_trailing("]")
 
     addresses =
       case :inet.parse_strict_address(String.to_charlist(bare)) do
         {:ok, ip} -> [ip]
-        {:error, _} -> resolver.(String.to_charlist(bare))
+        {:error, _} -> bounded(fn -> resolver.(String.to_charlist(bare)) end, timeout)
       end
 
     cond do
+      addresses == :timeout -> {:error, :timeout}
       addresses == [] -> {:error, :dns_error}
       Enum.any?(addresses, &(blocked?(&1) and &1 not in allow)) -> {:error, :blocked_address}
       true -> {:ok, hd(addresses)}
+    end
+  end
+
+  # The resolver in a task of its own, killed at the deadline (`:inet`
+  # lookups have no timeout of their own).
+  defp bounded(fun, timeout) do
+    task = Task.async(fun)
+
+    case Task.yield(task, max(timeout, 0)) || Task.shutdown(task, :brutal_kill) do
+      {:ok, addresses} -> addresses
+      _ -> :timeout
     end
   end
 
@@ -138,10 +169,12 @@ defmodule Gateway.Webhooks.Guard do
     ip == {255, 255, 255, 255} or Enum.any?(@v4 ++ extra(4), &in_range?(ip, &1))
   end
 
-  # IPv4-mapped (::ffff:a.b.c.d), IPv4-compatible (::a.b.c.d) and NAT64
-  # (64:ff9b::a.b.c.d) addresses are judged by their IPv4 address.
-  def blocked?({0, 0, 0, 0, 0, 0xFFFF, hi, lo}), do: blocked?(v4_of(hi, lo))
-  def blocked?({0, 0, 0, 0, 0, 0, hi, lo}) when hi != 0, do: blocked?(v4_of(hi, lo))
+  # IPv4-mapped (::ffff:a.b.c.d) and IPv4-compatible (::a.b.c.d): always
+  # refused (a host answering such an AAAA is either broken or aiming at
+  # the IPv4 side of our own stack). NAT64 (64:ff9b::a.b.c.d) is judged by
+  # its IPv4 address.
+  def blocked?({0, 0, 0, 0, 0, 0xFFFF, _, _}), do: true
+  def blocked?({0, 0, 0, 0, 0, 0, _, _}), do: true
   def blocked?({0x64, 0xFF9B, 0, 0, 0, 0, hi, lo}), do: blocked?(v4_of(hi, lo))
   # Local-use NAT64 (RFC 8215): translated by the operator's own gateway.
   def blocked?({0x64, 0xFF9B, 1, _, _, _, _, _}), do: true
@@ -156,7 +189,54 @@ defmodule Gateway.Webhooks.Guard do
   defp extra(size) do
     :gateway
     |> Application.get_env(:webhook_blocked_cidrs, [])
+    |> cidrs!()
     |> Enum.filter(fn {ip, _} -> tuple_size(ip) == size end)
+  end
+
+  @doc """
+  `{address, prefix bits}` ranges from a list of them, or from the text of
+  `WEBHOOK_BLOCKED_CIDRS` (`"203.0.113.7, 198.51.100.0/24, 2001:db8::/32"`,
+  an address alone is the address only). Raises on an invalid entry (checked
+  at startup).
+  """
+  def cidrs!(list) when is_list(list), do: list
+
+  def cidrs!(text) when is_binary(text) do
+    key = {__MODULE__, :cidrs, text}
+
+    case :persistent_term.get(key, nil) do
+      nil ->
+        parsed =
+          text
+          |> String.split([",", " ", "\n"], trim: true)
+          |> Enum.map(&cidr!/1)
+
+        :persistent_term.put(key, parsed)
+        parsed
+
+      parsed ->
+        parsed
+    end
+  end
+
+  defp cidr!(entry) do
+    {addr, bits} =
+      case String.split(entry, "/") do
+        [a] -> {a, nil}
+        [a, b] -> {a, String.to_integer(b)}
+        _ -> raise ArgumentError, "invalid CIDR #{inspect(entry)}"
+      end
+
+    case :inet.parse_strict_address(String.to_charlist(addr)) do
+      {:ok, ip} ->
+        max = if tuple_size(ip) == 4, do: 32, else: 128
+        bits = bits || max
+        unless bits in 0..max, do: raise(ArgumentError, "invalid CIDR #{inspect(entry)}")
+        {ip, bits}
+
+      _ ->
+        raise ArgumentError, "invalid CIDR #{inspect(entry)}"
+    end
   end
 
   defp in_range?(ip, {net, bits}) when tuple_size(ip) == tuple_size(net) do

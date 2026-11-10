@@ -17,8 +17,16 @@ defmodule Gateway.Webhooks.Worker do
   milliseconds).
 
   Each account is also rate limited on this node (`:webhook_rate_per_sec`,
-  default 20 per second, a local ETS counter); beyond, the attempt is
-  reported `rate_limited` and retried.
+  default 20 per second), and each destination host over all accounts
+  (`:webhook_host_rate_per_sec`, default 50 per second: many accounts cannot
+  aim the gateway at one third-party host); one ETS row per account or host,
+  reset each second, rows idle for a minute dropped every minute. Beyond,
+  the attempt is reported `rate_limited` and retried.
+
+  A delivery is killed (`Task.shutdown(:brutal_kill)`) a second past its
+  `timeoutMs` and reported `timeout`, whatever it was blocked on. An empty
+  lease answered quickly (funrun restarting, a proxy cutting the long poll)
+  waits a second before the next one.
   """
   use GenServer
   require Logger
@@ -49,15 +57,27 @@ defmodule Gateway.Webhooks.Worker do
       slow_slots: Application.get_env(:gateway, :webhook_slow_slots, 32)
     }
 
+    Process.send_after(self(), :sweep, 60_000)
     {:ok, poll(state)}
   end
 
   @impl true
-  def handle_info({ref, result}, %{poll: {ref, _}} = state) do
+  def handle_info({ref, result}, %{poll: {ref, _, started}} = state) do
     Process.demonitor(ref, [:flush])
     state = %{state | poll: nil}
 
     case result do
+      {:ok, []} ->
+        # An empty answer before the long poll's wait: never a busy loop.
+        elapsed = System.monotonic_time(:millisecond) - started
+
+        if elapsed < 1_000 do
+          Process.send_after(self(), :poll, 1_000)
+          {:noreply, state}
+        else
+          {:noreply, poll(state)}
+        end
+
       {:ok, messages} ->
         state = Enum.reduce(messages, state, &start_delivery/2)
         {:noreply, poll(state)}
@@ -74,7 +94,7 @@ defmodule Gateway.Webhooks.Worker do
     {:noreply, poll(finish(state, ref))}
   end
 
-  def handle_info({:DOWN, ref, :process, _, _}, %{poll: {ref, _}} = state) do
+  def handle_info({:DOWN, ref, :process, _, _}, %{poll: {ref, _, _}} = state) do
     Process.send_after(self(), :poll, 1_000)
     {:noreply, %{state | poll: nil}}
   end
@@ -83,6 +103,13 @@ defmodule Gateway.Webhooks.Worker do
     do: {:noreply, poll(finish(state, ref))}
 
   def handle_info(:poll, state), do: {:noreply, poll(state)}
+
+  def handle_info(:sweep, state) do
+    sweep()
+    Process.send_after(self(), :sweep, 60_000)
+    {:noreply, state}
+  end
+
   def handle_info(_, state), do: {:noreply, state}
 
   @impl true
@@ -102,7 +129,7 @@ defmodule Gateway.Webhooks.Worker do
     if max > 0 do
       max_slow = max(min(state.slow_slots - state.slow, max), 0)
       task = Task.Supervisor.async_nolink(state.sup, fn -> lease(max, max_slow) end)
-      %{state | poll: {task.ref, max}}
+      %{state | poll: {task.ref, max, System.monotonic_time(:millisecond)}}
     else
       state
     end
@@ -117,9 +144,9 @@ defmodule Gateway.Webhooks.Worker do
     task =
       Task.Supervisor.async_nolink(state.sup, fn ->
         report =
-          case admit(message["account"]) do
+          case admit_delivery(message) do
             :ok ->
-              Gateway.Webhooks.Deliver.run(message, opts)
+              deliver_bounded(message, opts)
 
             {:error, retry_ms} ->
               %{
@@ -141,22 +168,81 @@ defmodule Gateway.Webhooks.Worker do
     }
   end
 
+  # `Deliver.run` in a task of its own, killed a second past the message's
+  # deadline: a delivery never outlives it, whatever blocks it.
+  @doc false
+  def deliver_bounded(message, opts) do
+    timeout = min(message["timeoutMs"] || 5_000, 5_000)
+    task = Task.async(fn -> Gateway.Webhooks.Deliver.run(message, opts) end)
+
+    case Task.yield(task, timeout + Keyword.get(opts, :kill_margin_ms, 1_000)) ||
+           Task.shutdown(task, :brutal_kill) do
+      {:ok, report} ->
+        report
+
+      _ ->
+        %{
+          "id" => message["id"],
+          "attempt" => message["attempt"],
+          "error" => "timeout",
+          "latencyMs" => timeout
+        }
+    end
+  end
+
+  # The account's limit, then the destination host's (all accounts).
+  defp admit_delivery(message) do
+    with :ok <- admit(message["account"]) do
+      case URI.new(message["url"] || "") do
+        {:ok, %URI{host: host}} when is_binary(host) and host != "" ->
+          admit_host(String.downcase(host))
+
+        _ ->
+          :ok
+      end
+    end
+  end
+
   @doc """
   At most `:webhook_rate_per_sec` deliveries per account and second on this
-  node: one `:ets.update_counter/4` per call, no lock.
+  node: one ETS row per account (`{key, second, count}`), reset atomically
+  when the second changes, no lock.
   """
-  def admit(account, now_ms \\ System.system_time(:millisecond)) do
+  def admit(account, now_ms \\ System.system_time(:millisecond)),
+    do:
+      bump({:account, account}, Application.get_env(:gateway, :webhook_rate_per_sec, 20), now_ms)
+
+  @doc """
+  At most `:webhook_host_rate_per_sec` deliveries per destination host and
+  second on this node, all accounts together.
+  """
+  def admit_host(host, now_ms \\ System.system_time(:millisecond)),
+    do: bump({:host, host}, Application.get_env(:gateway, :webhook_host_rate_per_sec, 50), now_ms)
+
+  defp bump(key, rate, now_ms) do
     init_table()
-    rate = Application.get_env(:gateway, :webhook_rate_per_sec, 20)
     second = div(now_ms, 1000)
-    key = {account, second}
-    count = :ets.update_counter(@table, key, {2, 1}, {key, 0})
-    if count == 1, do: :ets.delete(@table, {account, second - 1})
+    # A row of an earlier second starts again at 0 (atomic per row).
+    :ets.select_replace(@table, [
+      {{key, :"$1", :_}, [{:<, :"$1", second}], [{{{:const, key}, second, 0}}]}
+    ])
+
+    count = :ets.update_counter(@table, key, {3, 1}, {key, second, 0})
 
     if count <= rate,
       do: :ok,
       else: {:error, 1000 - rem(now_ms, 1000)}
   end
+
+  @doc "Drops the rows idle for a minute (accounts and hosts seen once)."
+  def sweep(now_ms \\ System.system_time(:millisecond)) do
+    init_table()
+    old = div(now_ms, 1000) - 60
+    :ets.select_delete(@table, [{{:_, :"$1", :_}, [{:<, :"$1", old}], [true]}])
+  end
+
+  @doc false
+  def rows, do: :ets.info(@table, :size)
 
   defp lease(max, max_slow) do
     case call("lease", %{"waitMs" => 10_000, "max" => max, "maxSlow" => max_slow}, 15_000) do

@@ -74,6 +74,33 @@ defmodule Gateway.WebhooksTest do
   # The local receiver is loopback: allowed only in these tests.
   defp local, do: [allow_http: true, allow: [{127, 0, 0, 1}]]
 
+  # A receiver that accepts and never reads: a large body fills the socket
+  # buffers, then the send blocks.
+  defp deaf_server do
+    {:ok, listen} =
+      :gen_tcp.listen(0, [
+        :binary,
+        active: false,
+        reuseaddr: true,
+        ip: {127, 0, 0, 1},
+        recbuf: 4096
+      ])
+
+    {:ok, port} = :inet.port(listen)
+    test = self()
+
+    pid =
+      spawn(fn ->
+        {:ok, socket} = :gen_tcp.accept(listen)
+        send(test, :accepted)
+        Process.sleep(:infinity)
+        :gen_tcp.close(socket)
+      end)
+
+    on_exit(fn -> Process.exit(pid, :kill) end)
+    "http://127.0.0.1:#{port}"
+  end
+
   describe "guard" do
     test "refuses private, loopback, link-local, CGNAT, metadata and Docker addresses" do
       for ip <- [
@@ -119,6 +146,31 @@ defmodule Gateway.WebhooksTest do
       Application.put_env(:gateway, :webhook_blocked_cidrs, [{{203, 1, 0, 0}, 16}])
       assert Guard.blocked?({203, 1, 9, 9})
       refute Guard.blocked?({203, 2, 9, 9})
+      # WEBHOOK_BLOCKED_CIDRS: our own public addresses, as text.
+      Application.put_env(
+        :gateway,
+        :webhook_blocked_cidrs,
+        "93.184.216.34, 198.18.0.0/15,2606:4700::/32"
+      )
+
+      assert Guard.blocked?({93, 184, 216, 34})
+      refute Guard.blocked?({93, 184, 216, 35})
+      assert Guard.blocked?({0x2606, 0x4700, 0, 0, 0, 0, 0, 0x1111})
+      assert_raise ArgumentError, fn -> Guard.cidrs!("10.0.0.0/33") end
+      assert_raise ArgumentError, fn -> Guard.cidrs!("not-an-ip") end
+    end
+
+    test "IPv4-mapped and IPv4-compatible IPv6 are refused even for public IPv4" do
+      assert Guard.blocked?({0, 0, 0, 0, 0, 0xFFFF, 0x5DB8, 0xD822})
+      assert Guard.blocked?({0, 0, 0, 0, 0, 0, 0x5DB8, 0xD822})
+      refute Guard.blocked?({0x64, 0xFF9B, 0, 0, 0, 0, 0x5DB8, 0xD822})
+    end
+
+    test "only ports 443 and 8443, as funrun" do
+      assert {:ok, %{port: 8443}} = Guard.parse("https://bot.example:8443/h")
+      assert {:ok, %{port: 443}} = Guard.parse("https://bot.example:443/h")
+      assert {:error, :invalid_url} = Guard.parse("https://bot.example:8080/h")
+      assert {:error, :invalid_url} = Guard.parse("https://bot.example:22/h")
     end
 
     test "a host resolving to any blocked address is refused" do
@@ -221,6 +273,79 @@ defmodule Gateway.WebhooksTest do
       refute_received {:connect, _, _, _, _}
     end
 
+    test "a receiver that stops reading cannot hold the send past the deadline" do
+      base = deaf_server()
+      body = String.duplicate("x", 32 * 1024 * 1024)
+      started = System.monotonic_time(:millisecond)
+
+      assert %{"error" => "timeout"} =
+               Deliver.run(message(base <> "/h", %{"timeoutMs" => 500, "body" => body}), local())
+
+      assert_received :accepted
+      assert System.monotonic_time(:millisecond) - started < 1_500
+    end
+
+    test "a slow DNS answer is cut at the deadline" do
+      resolver = fn _ ->
+        Process.sleep(5_000)
+        [{93, 184, 216, 34}]
+      end
+
+      started = System.monotonic_time(:millisecond)
+
+      assert %{"error" => "timeout"} =
+               Deliver.run(message("https://bot.example/h", %{"timeoutMs" => 300}),
+                 resolver: resolver
+               )
+
+      assert System.monotonic_time(:millisecond) - started < 1_000
+    end
+
+    test "a delivery stuck anywhere is killed past its deadline" do
+      test = self()
+
+      connect = fn _, _, _, _ ->
+        send(test, {:stuck, self()})
+        Process.sleep(:infinity)
+      end
+
+      started = System.monotonic_time(:millisecond)
+
+      report =
+        Worker.deliver_bounded(
+          message("https://bot.example/h", %{"timeoutMs" => 500}),
+          resolver: fn _ -> [{93, 184, 216, 34}] end,
+          connect: connect,
+          kill_margin_ms: 200
+        )
+
+      assert %{"error" => "timeout", "id" => "wh_1"} = report
+      assert System.monotonic_time(:millisecond) - started < 1_500
+      # The connection attempt, when it was reached, is dead too.
+      receive do
+        {:stuck, pid} -> refute Process.alive?(pid)
+      after
+        100 -> :ok
+      end
+    end
+
+    test "errors seen by the user do not tell connection and TLS failures apart" do
+      for reason <- [
+            :closed,
+            :econnrefused,
+            {:tls_alert, {:bad_certificate, ~c"x"}},
+            {:options, :x}
+          ] do
+        connect = fn _, _, _, _ -> {:error, %Mint.TransportError{reason: reason}} end
+
+        assert %{"error" => "connect_error"} =
+                 Deliver.run(message("https://bot.example/h"),
+                   resolver: fn _ -> [{93, 184, 216, 34}] end,
+                   connect: connect
+                 )
+      end
+    end
+
     test "invalid URLs are reported, never fetched" do
       assert %{"error" => "invalid_url"} = Deliver.run(message("http://bot.example/h"))
       assert %{"error" => "invalid_url"} = Deliver.run(message("https://user@bot.example/h"))
@@ -241,6 +366,66 @@ defmodule Gateway.WebhooksTest do
     assert :ok = Worker.admit(account, now + 1_000)
   end
 
+  test "rate rows: one per account or host, idle ones swept" do
+    Worker.sweep(System.system_time(:millisecond) + 3_600_000)
+    before = Worker.rows()
+    account = "rows-#{System.unique_integer([:positive])}"
+    # A thousand seconds of traffic: still one row for the account.
+    for s <- 0..999, do: Worker.admit(account, 2_000_000_000_000 + s * 1_000)
+    assert Worker.rows() == before + 1
+    # Idle for a minute: dropped.
+    Worker.sweep(2_000_000_000_000 + 999_000 + 61_000)
+    assert Worker.rows() == before
+  end
+
+  test "per-host limit over all accounts" do
+    Application.put_env(:gateway, :webhook_host_rate_per_sec, 3)
+    on_exit(fn -> Application.delete_env(:gateway, :webhook_host_rate_per_sec) end)
+    host = "victim-#{System.unique_integer([:positive])}.example"
+    now = 1_000_000_100
+    results = for i <- 1..4, do: Worker.admit_host(host, now + i)
+    assert [:ok, :ok, :ok, {:error, _}] = results
+    assert :ok = Worker.admit_host(host <> ".other", now)
+  end
+
+  defmodule EmptyFunrun do
+    @behaviour Plug
+    import Plug.Conn
+    def init(test), do: test
+
+    def call(conn, test) do
+      {:ok, _, conn} = read_body(conn)
+      send(test, {:lease, System.monotonic_time(:millisecond)})
+
+      conn
+      |> put_resp_content_type("application/json")
+      |> send_resp(200, ~s({"messages":[]}))
+    end
+  end
+
+  test "an empty lease answered at once waits a second before the next" do
+    {:ok, funrun} =
+      Bandit.start_link(plug: {EmptyFunrun, self()}, port: 0, ip: :loopback, startup_log: false)
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(funrun)
+    Application.put_env(:gateway, :functions_url, "http://127.0.0.1:#{port}")
+    Application.put_env(:gateway, :functions_token, String.duplicate("t", 32))
+
+    on_exit(fn ->
+      Application.delete_env(:gateway, :functions_url)
+      Application.delete_env(:gateway, :functions_token)
+    end)
+
+    start_supervised!({Worker, local()})
+    assert_receive {:lease, t1}, 3_000
+    assert_receive {:lease, t2}, 3_000
+    assert t2 - t1 >= 900
+    # About one a second, never a busy loop.
+    Process.sleep(2_000)
+    leases = for {:lease, _} <- :erlang.process_info(self(), :messages) |> elem(1), do: 1
+    assert length(leases) <= 3
+  end
+
   defmodule FakeFunrun do
     @behaviour Plug
     import Plug.Conn
@@ -253,8 +438,24 @@ defmodule Gateway.WebhooksTest do
 
       case conn.request_path do
         "/internal/webhooks/lease" ->
-          messages = Agent.get_and_update(agent, fn queue -> {queue, []} end)
-          if messages == [], do: Process.sleep(100)
+          # A long poll, as funrun: answers once messages are queued (or
+          # empty after 1.5 s).
+          messages =
+            Enum.find_value(1..150, [], fn _ ->
+              # The test may be over (its agent gone): an empty answer.
+              case (try do
+                      Agent.get_and_update(agent, fn queue -> {queue, []} end)
+                    catch
+                      :exit, _ -> []
+                    end) do
+                [] ->
+                  Process.sleep(10)
+                  nil
+
+                queue ->
+                  queue
+              end
+            end)
 
           conn
           |> put_resp_content_type("application/json")
@@ -304,8 +505,8 @@ defmodule Gateway.WebhooksTest do
         arrived - sent
       end
 
-    # Bounded by the fake's 100 ms empty-lease sleep: the real funrun answers
-    # a waiting lease as soon as a message is queued.
+    # The fake answers a waiting lease within 10 ms of a message, as the
+    # real funrun does at once.
     median = latencies |> Enum.sort() |> Enum.at(10)
     IO.puts("gateway worker: lease answer to arrival, median #{div(median, 1000)} ms")
     assert median < 200_000

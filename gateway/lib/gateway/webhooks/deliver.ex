@@ -7,7 +7,12 @@ defmodule Gateway.Webhooks.Deliver do
 
   No redirects (a 3xx is reported as `redirect`), no proxy (Mint does not read
   proxy variables), one connection per delivery, a hard deadline of
-  `timeoutMs` for connect + request + response.
+  `timeoutMs` for DNS + connect + send + response (the resolution in a task
+  killed at the deadline, `send_timeout` on the socket; the worker kills the
+  whole delivery past it).
+
+  Errors reported: `invalid_url`, `blocked_address`, `dns_error`, `timeout`,
+  `connect_error` (refused, cut or TLS failure, not told apart), `redirect`.
 
   Returns the report funrun expects on `POST /internal/webhooks/result`.
   """
@@ -32,7 +37,8 @@ defmodule Gateway.Webhooks.Deliver do
              Gateway.Webhooks.Guard.resolve(
                target.host,
                Keyword.get(opts, :resolver, &Gateway.Webhooks.Guard.default_resolver/1),
-               Keyword.get(opts, :allow, Application.get_env(:gateway, :webhook_allow, []))
+               Keyword.get(opts, :allow, Application.get_env(:gateway, :webhook_allow, [])),
+               deadline - System.monotonic_time(:millisecond)
              ) do
         post(target, ip, message, deadline, Keyword.get(opts, :connect, &Mint.HTTP.connect/4))
       end
@@ -78,8 +84,10 @@ defmodule Gateway.Webhooks.Deliver do
   defp post(target, ip, message, deadline, connect) do
     remaining = max(deadline - System.monotonic_time(:millisecond), 1)
 
+    # `send_timeout`: a receiver that stops reading cannot hold the send
+    # past the deadline (the socket is then closed).
     transport_opts =
-      [timeout: remaining] ++
+      [timeout: remaining, send_timeout: remaining, send_timeout_close: true] ++
         if target.scheme == :https,
           do: [
             server_name_indication: String.to_charlist(target.host),
@@ -115,7 +123,7 @@ defmodule Gateway.Webhooks.Deliver do
             {:status, status, resp_headers}
 
           {:error, reason, conn} ->
-            Mint.HTTP.close(conn)
+            abort(conn)
             {:error, reason}
         end
 
@@ -159,12 +167,27 @@ defmodule Gateway.Webhooks.Deliver do
     end
   end
 
+  # Closes at once, unsent data dropped (RST): a plain close waits up to 5 s
+  # for a receiver that stopped reading to take what is queued.
+  defp abort(conn) do
+    try do
+      case Mint.HTTP.get_socket(conn) do
+        socket when is_port(socket) -> :inet.setopts(socket, linger: {true, 0})
+        socket -> :ssl.setopts(socket, linger: {true, 0})
+      end
+    rescue
+      _ -> :ok
+    catch
+      _, _ -> :ok
+    end
+
+    Mint.HTTP.close(conn)
+  end
+
   defp downcase(headers), do: Enum.map(headers, fn {k, v} -> {String.downcase(k), v} end)
 
+  # What the user sees: `timeout` or `connect_error` (connection refused or
+  # cut, TLS failure alike: no detail about our side of the network).
   defp classify(%Mint.TransportError{reason: :timeout}), do: :timeout
-  defp classify(%Mint.TransportError{reason: :closed}), do: :closed
-  defp classify(%Mint.TransportError{reason: {:tls_alert, _}}), do: :tls_error
-  defp classify(%Mint.TransportError{reason: {:options, _}}), do: :tls_error
-  defp classify(%Mint.TransportError{}), do: :connect_error
   defp classify(_), do: :connect_error
 end
