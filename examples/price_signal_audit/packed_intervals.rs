@@ -128,12 +128,12 @@ pub(crate) fn build(work: &Path, source_name: &str, name: &str) -> Result<()> {
     let (mut count, mut chunks, mut compressed_bytes) = (0u64, 0u64, 0u64);
     while let Some(row) = rows.next()? {
         let key: (u64, u32, u32) = (row.get(0)?, row.get(1)?, row.get(2)?);
-        if let Some(old) = current {
-            if key != old || raw.len() == CHUNK_RECORDS * WIDTH {
-                compressed_bytes += flush(&tx, old, chunk, &mut raw)?;
-                chunks += 1;
-                chunk += 1;
-            }
+        if let Some(old) = current
+            && (key != old || raw.len() == CHUNK_RECORDS * WIDTH)
+        {
+            compressed_bytes += flush(&tx, old, chunk, &mut raw)?;
+            chunks += 1;
+            chunk += 1;
         }
         if current != Some(key) {
             current = Some(key);

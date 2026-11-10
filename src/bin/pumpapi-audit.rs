@@ -227,19 +227,20 @@ fn main() -> Result<()> {
         previous_slot = slot;
         if let Some(&index) = reference.get(&(slot, text(&v, "signature").to_owned())) {
             matched += 1;
-            if let Some((prev_slot, prev_index)) = previous_reference {
-                if prev_slot == slot && index < prev_index {
-                    inversions += 1;
-                }
+            if let Some((prev_slot, prev_index)) = previous_reference
+                && prev_slot == slot
+                && index < prev_index
+            {
+                inversions += 1;
             }
             previous_reference = Some((slot, index));
             let pool_id = text(&v, "poolId").to_owned();
             if let Some((prev_slot, prev_index)) =
                 previous_pool_reference.insert(pool_id, (slot, index))
+                && prev_slot == slot
+                && index < prev_index
             {
-                if prev_slot == slot && index < prev_index {
-                    pool_inversions += 1;
-                }
+                pool_inversions += 1;
             }
         }
         if v["breakdown"].as_array().is_some_and(|x| x.len() > 1) {
@@ -262,13 +263,13 @@ fn main() -> Result<()> {
                     "vTokensInBondingCurve",
                     "virtualTokensInPool",
                 ] {
-                    if let Some(number) = v.get(key).and_then(Value::as_number) {
-                        if !on_grid(&number.to_string(), decimals) {
-                            increment(&mut off_grid, format!("{pool}/{key}"));
-                            examples
-                                .entry(format!("off_grid/{key}"))
-                                .or_insert_with(|| v.clone());
-                        }
+                    if let Some(number) = v.get(key).and_then(Value::as_number)
+                        && !on_grid(&number.to_string(), decimals)
+                    {
+                        increment(&mut off_grid, format!("{pool}/{key}"));
+                        examples
+                            .entry(format!("off_grid/{key}"))
+                            .or_insert_with(|| v.clone());
                     }
                 }
             }

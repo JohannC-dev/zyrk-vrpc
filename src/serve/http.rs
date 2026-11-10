@@ -73,9 +73,9 @@ fn pct_decode(s: &str) -> String {
 pub fn parse_query(q: &str) -> Params {
     q.split('&')
         .filter(|s| !s.is_empty())
-        .filter_map(|kv| {
+        .map(|kv| {
             let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-            Some((pct_decode(k), pct_decode(v)))
+            (pct_decode(k), pct_decode(v))
         })
         .collect()
 }

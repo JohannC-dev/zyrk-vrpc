@@ -69,7 +69,7 @@ struct HourResult {
     name: String,
     rows: u64,
     blocks: Vec<BlockMeta>,
-    mints: Vec<(String, Vec<(u32, u32, u32)>)>,
+    mints: Vec<MintBlocks>,
     /// `wallets.t2` written next to the blocks, and the time it took.
     wallet_file: wallet_file::Written,
     wallet_file_seconds: f64,
@@ -81,7 +81,12 @@ struct HourResult {
     reduced_bytes: u64,
 }
 
-fn read_thp1_frames(dir: &Path) -> Result<(Vec<(u64, u64, usize)>, File)> {
+/// A mint and its blocks of the hour `(block, first row, rows)`.
+type MintBlocks = (String, Vec<(u32, u32, u32)>);
+/// THP1 frames `(offset, length, rows)` and the data file.
+type Thp1Frames = (Vec<(u64, u64, usize)>, File);
+
+fn read_thp1_frames(dir: &Path) -> Result<Thp1Frames> {
     let db =
         Connection::open_with_flags(dir.join("index.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut st = db.prepare("SELECT offset,length,rows FROM frames ORDER BY id")?;
@@ -598,7 +603,7 @@ fn curve(dir: &Path, mint: &str, a: &Args) -> Result<()> {
     let (since, until, sd, ud) = day_range(a)?;
     let bucket: u64 = a.num("--bucket-secs", 60)?;
     ensure!(
-        bucket >= 60 && bucket % 60 == 0 && bucket <= 86_400,
+        bucket >= 60 && bucket.is_multiple_of(60) && bucket <= 86_400,
         "bucket must be a multiple of 60 s, at most one day"
     );
     let mut all = Curves::default();
@@ -933,6 +938,7 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
     let n = list.len();
     let f = fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(dir.join("addrs.bin"))?;
     ensure!(
@@ -1277,6 +1283,7 @@ fn compare_archive(dir: &Path, name: &str, work: &Path) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_archive(
     dir: &Path,
     db: &Connection,
@@ -1831,6 +1838,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     // blocks the automatic restart.
     let _lock = fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(&lock)?;
     _lock
@@ -2027,9 +2035,9 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
                         .copied()
                         .unwrap_or(rx.div_euclid(HOUR_MS));
                 }
-                if !js.open.contains_key(&hour) {
+                if let std::collections::btree_map::Entry::Vacant(e) = js.open.entry(hour) {
                     let (j, _) = Journal::open(dir, hour)?;
-                    js.open.insert(hour, j);
+                    e.insert(j);
                 }
                 let j = js.open.get_mut(&hour).unwrap();
                 let o2 = row.as_object_mut().unwrap();

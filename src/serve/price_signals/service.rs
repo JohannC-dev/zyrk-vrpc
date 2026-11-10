@@ -19,7 +19,7 @@ const QUEUE: usize = 4096;
 const DEADLINE: Duration = Duration::from_millis(1500);
 type Request = Box<dyn FnOnce(&mut Engine, i64) -> Result<Value> + Send>;
 enum Work {
-    Observe(Op, i64, i64),
+    Observe(Box<Op>, i64, i64),
     Invalidate(&'static str),
     Row(Value),
     Request(Request, SyncSender<Result<Value>>, Instant),
@@ -94,7 +94,7 @@ impl PriceService {
             usd_micro: None,
             market: None,
         };
-        self.publish(Work::Observe(point, seq, lag), now);
+        self.publish(Work::Observe(Box::new(point), seq, lag), now);
     }
     pub fn invalidate(&self, now: i64, reason: &'static str) {
         self.publish(Work::Invalidate(reason), now);

@@ -122,10 +122,11 @@ impl Registry {
         {
             return Err(api_err(400, "invalid_lease", json!({})));
         }
-        if let Some(old) = self.leases.get(id) {
-            if old.expires > now && self.rules.get(&old.rule).is_some_and(|r| r.spec != spec) {
-                return Err(api_err(409, "lease_rule_conflict", json!({})));
-            }
+        if let Some(old) = self.leases.get(id)
+            && old.expires > now
+            && self.rules.get(&old.rule).is_some_and(|r| r.spec != spec)
+        {
+            return Err(api_err(409, "lease_rule_conflict", json!({})));
         }
         if !self.leases.contains_key(id) && self.leases.len() >= MAX_LEASES {
             return Err(api_err(429, "price_lease_limit", json!({})));

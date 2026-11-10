@@ -1007,7 +1007,7 @@ mod tests {
         assert_eq!(missed as i64, last - first, "contiguous runs");
         // The index covers 5 s + 10 min before the head (trade 1200).
         assert!(
-            last >= 1200 - 606 && last <= 1200 - 595,
+            (1200 - 606..=1200 - 595).contains(&last),
             "resume after {last}"
         );
     }

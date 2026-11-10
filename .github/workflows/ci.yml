@@ -71,7 +71,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.91.0
+        with: { components: clippy }
       - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --locked --no-deps -p token-history -p pump-decode --all-targets -- -D warnings
       - run: cargo test --locked
       - run: cargo build --release --locked --bin token-api --bin history2
 

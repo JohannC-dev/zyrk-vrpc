@@ -92,6 +92,7 @@ fn progress(
 pub fn run(dir: &Path, args: &Args) -> Result<()> {
     let lock = fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(dir.join("live/writer.lock"))?;
     lock.try_lock()
