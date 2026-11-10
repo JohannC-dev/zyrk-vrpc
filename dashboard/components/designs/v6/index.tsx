@@ -1,9 +1,14 @@
 "use client";
 import type { DesignVersion } from "@/lib/views";
-
-const Todo = () => <main className="p-8">v6 : à faire</main>;
+import { ClientDashboard } from "./client";
+import { AdminAccounts } from "./accounts";
+import { AdminFunrun } from "./funrun";
+import { Home, Loading, Message, SignIn } from "./pages";
+import "./theme.css";
 
 export const v6: DesignVersion = {
-  id: "v6", name: "Version 6", pitch: "À faire",
-  Home: Todo, SignIn: Todo, ClientDashboard: Todo, AdminAccounts: Todo, AdminFunrun: Todo, Loading: Todo, Message: Todo,
+  id: "v6",
+  name: "Centre de commande",
+  pitch: "Maître-détail au clavier : rail d'icônes, palette ⌘K, listes navigables ↑/↓ et fiches détaillées, pour qui gère beaucoup de comptes.",
+  Home, SignIn, ClientDashboard, AdminAccounts, AdminFunrun, Loading, Message,
 };

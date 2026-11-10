@@ -1,9 +1,14 @@
 "use client";
+import "./theme.css";
 import type { DesignVersion } from "@/lib/views";
-
-const Todo = () => <main className="p-8">v4 : à faire</main>;
+import { AdminAccounts } from "./accounts";
+import { ClientDashboard } from "./client";
+import { AdminFunrun } from "./funrun";
+import { Home, Loading, Message, SignIn } from "./shell";
 
 export const v4: DesignVersion = {
-  id: "v4", name: "Version 4", pitch: "À faire",
-  Home: Todo, SignIn: Todo, ClientDashboard: Todo, AdminAccounts: Todo, AdminFunrun: Todo, Loading: Todo, Message: Todo,
+  id: "v4",
+  name: "Bento coloré",
+  pitch: "Cartes pastel de tailles variées, jauges rondes et onglets en bas d'écran, pensé d'abord pour le téléphone.",
+  Home, SignIn, ClientDashboard, AdminAccounts, AdminFunrun, Loading, Message,
 };
