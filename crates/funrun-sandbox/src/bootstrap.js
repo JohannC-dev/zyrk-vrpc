@@ -339,7 +339,13 @@
       log: (value) => call({ Log: { value: value === undefined ? null : value } }),
       emit: (value) => call({ Emit: { value: value === undefined ? null : value } }),
       webhook: freeze({
-        send: (payload) => call({ WebhookSend: { payload: payload === undefined ? null : payload } }),
+        send: (payload, o) =>
+          call({
+            WebhookSend: {
+              payload: payload === undefined ? null : payload,
+              drop_if_full: !!o && o.onFull === "drop",
+            },
+          }),
       }),
     });
     return (async () => {

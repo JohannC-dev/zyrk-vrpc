@@ -122,13 +122,21 @@ export interface ZyrkClientService {
   setWebhook(config: WebhookConfig): Effect.Effect<Json, RequestError>;
   deleteWebhook(): Effect.Effect<Json, RequestError>;
   /** New secret (returned in clear); the previous one also signs for 24 h. */
+  /** Refused (`rotation_in_progress`) while the previous secret is valid, unless `force`. */
   rotateWebhookSecret(
-    keepPreviousMs?: number,
+    options?: RotateOptions,
   ): Effect.Effect<Json, RequestError>;
   /** Queues a `test` message. */
   testWebhook(): Effect.Effect<Json, RequestError>;
   /** Last delivery attempts, pending count, failed messages. */
   webhookDeliveries(limit?: number): Effect.Effect<Json, RequestError>;
+}
+
+export interface RotateOptions {
+  /** How long the previous secret keeps signing (default and maximum 24 h). */
+  keepPreviousMs?: number;
+  /** Rotate even though the previous secret is still valid (it ends now). */
+  force?: boolean;
 }
 
 export interface WebhookConfig {
@@ -372,12 +380,8 @@ export const make = (config: ClientConfig): ZyrkClientService => {
     webhook: () => request("GET", "webhook"),
     setWebhook: (config) => request("PUT", "webhook", config),
     deleteWebhook: () => request("DELETE", "webhook"),
-    rotateWebhookSecret: (keepPreviousMs) =>
-      request(
-        "POST",
-        "webhook/rotate",
-        keepPreviousMs === undefined ? {} : { keepPreviousMs },
-      ),
+    rotateWebhookSecret: (options = {}) =>
+      request("POST", "webhook/rotate", options),
     testWebhook: () => request("POST", "webhook/test", {}),
     webhookDeliveries: (limit) =>
       request(
@@ -520,10 +524,10 @@ export class FunctionsClient {
     return runPromise(this.client.deleteWebhook(), signal);
   }
   rotateWebhookSecret(
-    keepPreviousMs?: number,
+    options: RotateOptions = {},
     signal?: AbortSignal,
   ): Promise<Json> {
-    return runPromise(this.client.rotateWebhookSecret(keepPreviousMs), signal);
+    return runPromise(this.client.rotateWebhookSecret(options), signal);
   }
   testWebhook(signal?: AbortSignal): Promise<Json> {
     return runPromise(this.client.testWebhook(), signal);

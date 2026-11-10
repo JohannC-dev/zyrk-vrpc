@@ -819,17 +819,18 @@ interne) qui fait l'appel HTTP sortant.
 zyrk webhook set https://bot.example.com/zyrk --events failed,limit   # affiche le secret une seule fois
 zyrk webhook test          # message de test
 zyrk webhook deliveries    # dernières tentatives, en attente, échecs
-zyrk webhook rotate        # nouveau secret ; l'ancien reste valable 24 h
+zyrk webhook rotate        # nouveau secret ; l'ancien reste valable 24 h (refusé pendant ces 24 h sans --force)
 zyrk webhook get | delete
 ```
 
 Ou en HTTP, avec la clé d'API : `PUT /v1/functions/webhook`
 `{url, events?, enabled?}`, `GET /v1/functions/webhook`,
 `DELETE /v1/functions/webhook`, `POST /v1/functions/webhook/rotate`
-`{keepPreviousMs?}`, `POST /v1/functions/webhook/test`,
+`{keepPreviousMs?, force?}`, `POST /v1/functions/webhook/test`,
 `GET /v1/functions/webhook/deliveries?limit=50`.
 
-- `url` : `https://` uniquement.
+- `url` : `https://` et un nom d'hôte (pas d'adresse IP : un certificat TLS
+  nomme un hôte).
 - `events` : alertes automatiques, en plus de `ctx.webhook.send` :
   `failed` (tout échec définitif d'une exécution), `limit` (échecs de type
   limite), ou un code précis (`cpu_limit`, `read_time_limit`, …). Message de
@@ -869,8 +870,12 @@ Répondez `2xx` vite (moins de 5 s) : c'est l'accusé de réception.
 - **Signature** HMAC-SHA256, horodatée (refusez au-delà de 5 minutes).
 - **`id` unique** par message, identique à chaque nouvelle tentative de
   livraison : dédupliquez dessus (livraison *au moins une fois*).
-- **`seq`** croît de 1 par compte. Un trou = un message abandonné (visible dans
-  `deliveries`).
+- **`seq`** croît de 1 par compte, et continue après un `DELETE` puis un
+  nouveau `PUT` (il ne repart jamais à 1). Un trou = un message abandonné
+  (visible dans `deliveries`). Un message **non mis en file** (file pleine avec
+  `onFull: "drop"`, ou alerte automatique sur file pleine) ne prend pas de
+  `seq` : il ne laisse pas de trou, il est compté dans `dropped` (`GET
+  .../webhook` et `deliveries`) : surveillez les deux.
 - **Ordre par compte** : le message suivant attend que le précédent soit
   acquitté ou abandonné. Un récepteur lent ou en panne retarde donc tous les
   messages du compte (alternative non retenue : ordre par programme, ou sans
@@ -879,7 +884,10 @@ Répondez `2xx` vite (moins de 5 s) : c'est l'accusé de réception.
   grand ; `executionId` + `index` les relient.
 - **Nouvelles tentatives** sur délai dépassé (5 s), erreur réseau, `408`, `429`
   (`Retry-After` respecté) et `5xx`, avec attente exponentielle (1 s, 2 s, 4 s…,
-  1 h au plus, avec aléa) pendant 24 h ; puis le message est marqué en échec.
+  1 h au plus, avec aléa) pendant 24 h **à partir du moment où le message est
+  en tête de file** (le temps passé à attendre derrière un autre ne compte
+  pas) ; puis il est marqué en échec et le suivant part. Les 1 000 derniers
+  échecs restent visibles, `failedTotal` les compte tous.
   Une autre réponse (`3xx`, `4xx`) est un échec immédiat. Les redirections ne
   sont pas suivies.
 - **Durable** : la file est dans la base de funrun et survit à un redémarrage.
@@ -890,23 +898,39 @@ Répondez `2xx` vite (moins de 5 s) : c'est l'accusé de réception.
 | ---------------------------- | ---------------------------------------------- |
 | Taille d'un message          | 16 KiB de JSON, compté dans les 64 KiB de sortie (+256 octets) |
 | Envois                       | 32 par exécution (`webhook_limit`)             |
-| File                         | 1 000 messages en attente par compte (`webhook_queue_full`) |
-| Débit de livraison           | 20 par seconde par compte (rafale 40)          |
-| Journal                      | 100 dernières tentatives, 100 échecs gardés    |
+| File                         | 1 000 messages en attente par compte (`webhook_queue_full`, ou abandon avec `onFull: "drop"`) |
+| Débit de livraison           | 20 par seconde par compte                      |
+| Journal                      | 100 dernières tentatives, 1 000 échecs gardés (+ `failedTotal`) |
 
 Erreurs de `send` : `webhook_not_configured`, `webhook_payload_too_large`,
 `webhook_limit`, `webhook_queue_full` (toutes rattrapables ; non rattrapées,
 l'exécution échoue avec ce code).
 
+**File pleine.** Si votre serveur est en panne, la file se remplit (1 000).
+Par défaut `send` échoue alors avec `webhook_queue_full`. Pour qu'une panne de
+votre récepteur ne fasse pas échouer vos fonctions, passez
+`ctx.webhook.send(payload, { onFull: "drop" })` : le message est abandonné,
+compté dans `dropped`, et l'appel répond `{ id: null, seq: null, dropped: true }`.
+
+**Rotation.** `rotate` crée un secret ; l'ancien signe encore 24 h (ou
+`keepPreviousMs`). Une deuxième rotation pendant ces 24 h mettrait fin tout de
+suite à l'ancien secret : elle est refusée (`rotation_in_progress`) sauf avec
+`force: true` (`zyrk webhook rotate --force`).
+
 ### Sécurité (gateway)
 
 Le gateway résout le nom, refuse toute adresse privée, loopback, link-local
-(métadonnées cloud), CGNAT, multicast, réservée ou Docker (IPv4, IPv6 et IPv4
-encapsulée), puis se connecte à **l'adresse vérifiée** (pas de seconde
+(métadonnées cloud), CGNAT, multicast, réservée ou Docker (IPv4, IPv6, IPv4
+encapsulée, NAT64 dont `64:ff9b:1::/48`), puis se connecte à **l'adresse vérifiée** (pas de seconde
 résolution : pas de DNS rebinding). Pas de proxy, pas de redirection, lecture de
 la réponse plafonnée à 4 KiB, délai total 5 s. Plages supplémentaires :
 `:webhook_blocked_cidrs`. Le secret est stocké en clair dans la base de funrun
 (il faut le connaître pour signer).
+
+Capacité : 256 livraisons en même temps ; les comptes dont le récepteur a
+récemment dépassé le délai (« lents », 10 minutes) n'en occupent que 32 au
+plus, servis après les autres : quelques récepteurs lents ne ralentissent pas
+les comptes sains.
 
 Côté exploitation, `Store::webhook_summary` donne par compte les messages en
 attente, en échec et l'âge du plus ancien (point d'accroche pour le snapshot

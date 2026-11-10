@@ -58,6 +58,8 @@ pub struct Charge {
 
 pub struct Store {
     pub(crate) conn: Connection,
+    /// Last run of the webhook expiry (`crate::webhooks`).
+    pub(crate) webhook_expired_at: std::cell::Cell<i64>,
 }
 
 /// The process-wide store behind a mutex: one connection, one writer.
@@ -163,6 +165,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);",
         )?;
         conn.execute_batch(crate::webhooks::SCHEMA)?;
+        crate::webhooks::migrate(&conn)?;
         if version == 1 {
             // A workflow's order was MIN(rowid) of its jobs: keep it, stored.
             conn.execute_batch(
@@ -184,7 +187,10 @@ impl Store {
             )?;
         }
         conn.execute_batch("PRAGMA user_version=3;")?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            webhook_expired_at: std::cell::Cell::new(0),
+        })
     }
 
     fn transaction<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {

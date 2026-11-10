@@ -237,6 +237,7 @@ impl Api {
 fn fast(o: &mut funrun::model::Options) {
     o.webhook.allow_http = true;
     o.webhook.timeout_ms = 300;
+    o.webhook.expiry_every_ms = 0;
     o.webhook.retry_base_ms = 20;
     o.webhook.retry_max_ms = 100;
 }
@@ -506,7 +507,7 @@ async fn messages_survive_a_restart_and_a_lost_lease_is_given_again() {
         first_id = a["id"].as_str().unwrap().to_string();
         // A deliverer leased the head and died before reporting.
         let leased = db
-            .tx(|s| s.lease_webhooks(10, &options.webhook, now_ms()))
+            .tx(|s| s.lease_webhooks(10, 10, &options.webhook, now_ms()))
             .unwrap();
         assert_eq!(leased.len(), 1);
         assert_eq!(leased[0]["id"], first_id.as_str());
@@ -727,7 +728,7 @@ async fn configuration_https_only_rotation_and_validation() {
     api.call("POST", "/v1/webhook/test", Some(json!({})), "acct")
         .await;
     let leased =
-        h.db.tx(|s| s.lease_webhooks(10, &h.engine.options.webhook, now_ms()))
+        h.db.tx(|s| s.lease_webhooks(10, 10, &h.engine.options.webhook, now_ms()))
             .unwrap();
     let signature = leased[0]["headers"]["x-zyrk-signature"].as_str().unwrap();
     let body = leased[0]["body"].as_str().unwrap();
@@ -739,7 +740,7 @@ async fn configuration_https_only_rotation_and_validation() {
     api.call(
         "POST",
         "/v1/webhook/rotate",
-        Some(json!({"keepPreviousMs": 0})),
+        Some(json!({"keepPreviousMs": 0, "force": true})),
         "acct",
     )
     .await;
@@ -773,12 +774,12 @@ async fn a_stale_report_is_ignored() {
         .await;
     let options = h.engine.options.webhook.clone();
     let leased =
-        h.db.tx(|s| s.lease_webhooks(10, &options, now_ms()))
+        h.db.tx(|s| s.lease_webhooks(10, 10, &options, now_ms()))
             .unwrap();
     let id = leased[0]["id"].as_str().unwrap().to_string();
     // Nothing else is leased while the head is out.
     assert!(
-        h.db.tx(|s| s.lease_webhooks(10, &options, now_ms()))
+        h.db.tx(|s| s.lease_webhooks(10, 10, &options, now_ms()))
             .unwrap()
             .is_empty()
     );
@@ -802,5 +803,247 @@ async fn a_stale_report_is_ignored() {
             .tx(|s| s.record_webhook(&report(1, 200), &options, now_ms()))
             .unwrap()
     );
+    h.close().await;
+}
+
+// ---- review fixes ------------------------------------------------------------
+
+fn opts() -> funrun::webhooks::WebhookOptions {
+    let mut o = funrun::webhooks::WebhookOptions {
+        allow_http: true,
+        expiry_every_ms: 0,
+        ..Default::default()
+    };
+    o.queue_per_account = 2_000;
+    o
+}
+
+fn configure_direct(db: &funrun::store::Db, account: &str, o: &funrun::webhooks::WebhookOptions) {
+    let body: funrun::webhooks::ConfigBody =
+        serde_json::from_value(json!({"url": "http://127.0.0.1:9/h"})).unwrap();
+    db.tx(|s| s.put_webhook(account, &body, o, now_ms()))
+        .unwrap();
+}
+
+fn queue(
+    db: &funrun::store::Db,
+    account: &str,
+    n: usize,
+    o: &funrun::webhooks::WebhookOptions,
+    at: i64,
+) {
+    db.tx(|s| {
+        for _ in 0..n {
+            s.enqueue_webhook(account, "test", None, None, json!(null), o, at)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn lease_reads_only_queue_heads_100_accounts_of_1000() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = funrun::store::Db::open(&dir.path().join("f.sqlite")).unwrap();
+    let o = opts();
+    let now = now_ms();
+    for a in 0..100 {
+        let account = format!("a{a}");
+        configure_direct(&db, &account, &o);
+        queue(&db, &account, 1_000, &o, now);
+    }
+    let timed = |label: &str| {
+        let started = std::time::Instant::now();
+        let leased = db
+            .tx(|s| s.lease_webhooks(1024, 1024, &o, now_ms()))
+            .unwrap();
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "lease with 100 x 1000 pending, {label}: {} leased in {ms:.1} ms",
+            leased.len()
+        );
+        (leased, ms)
+    };
+    let (first, _) = timed("all heads due");
+    assert_eq!(first.len(), 100);
+    assert!(first.iter().all(|m| m["seq"] == 1), "only heads");
+    // The steady state of the 250 ms loop: every head leased, nothing due.
+    let mut worst = 0.0f64;
+    for _ in 0..5 {
+        let (none, ms) = timed("heads leased");
+        assert!(none.is_empty());
+        worst = worst.max(ms);
+    }
+    assert!(worst < 100.0, "idle lease took {worst:.1} ms");
+}
+
+#[test]
+fn give_up_counts_from_when_a_message_becomes_the_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = funrun::store::Db::open(&dir.path().join("f.sqlite")).unwrap();
+    let mut o = opts();
+    o.give_up_ms = 1_000;
+    let t0 = now_ms();
+    configure_direct(&db, "acct", &o);
+    // A head queued 0.5 s ago, then two messages created 10 s ago (their
+    // clock must not start before they are heads).
+    queue(&db, "acct", 1, &o, t0 - 500);
+    queue(&db, "acct", 2, &o, t0 - 10_000);
+    let leased = db.tx(|s| s.lease_webhooks(10, 10, &o, t0)).unwrap();
+    assert_eq!(leased[0]["seq"], 1);
+    db.tx(|s| s.release_webhook_leases()).unwrap();
+    // seq 1 has been the head for 1.1 s: given up; seq 2 becomes the head now.
+    let next = db.tx(|s| s.lease_webhooks(10, 10, &o, t0 + 600)).unwrap();
+    assert_eq!(next[0]["seq"], 2, "alive although queued 10.6 s ago");
+    let log = db.tx(|s| s.webhook_deliveries("acct", 10)).unwrap();
+    assert_eq!(log["failed"][0]["seq"], 1);
+    db.tx(|s| s.release_webhook_leases()).unwrap();
+    // 1 s after becoming the head, seq 2 goes too.
+    let last = db.tx(|s| s.lease_webhooks(10, 10, &o, t0 + 1_700)).unwrap();
+    assert_eq!(last[0]["seq"], 3);
+    let log = db.tx(|s| s.webhook_deliveries("acct", 10)).unwrap();
+    assert_eq!(log["failed"][0]["seq"], 2);
+    assert_eq!(log["pending"], 1);
+    assert_eq!(log["failedTotal"], 2);
+}
+
+#[test]
+fn expiry_runs_at_most_every_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = funrun::store::Db::open(&dir.path().join("f.sqlite")).unwrap();
+    let mut o = opts();
+    o.give_up_ms = 1_000;
+    o.expiry_every_ms = 60_000;
+    let t0 = now_ms();
+    configure_direct(&db, "acct", &o);
+    db.tx(|s| s.lease_webhooks(10, 10, &o, t0)).unwrap(); // first scan at t0
+    queue(&db, "acct", 1, &o, t0);
+    db.tx(|s| s.release_webhook_leases()).unwrap();
+    // Over its give-up time, but the next scan is only due at t0 + 60 s.
+    assert_eq!(
+        db.tx(|s| s.lease_webhooks(10, 10, &o, t0 + 2_000))
+            .unwrap()
+            .len(),
+        1
+    );
+    db.tx(|s| s.release_webhook_leases()).unwrap();
+    assert!(
+        db.tx(|s| s.lease_webhooks(10, 10, &o, t0 + 61_000))
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn slow_accounts_take_at_most_max_slow() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = funrun::store::Db::open(&dir.path().join("f.sqlite")).unwrap();
+    let o = opts();
+    let t0 = now_ms();
+    for a in ["slow1", "slow2", "fast"] {
+        configure_direct(&db, a, &o);
+        queue(&db, a, 2, &o, t0);
+    }
+    let leased = db.tx(|s| s.lease_webhooks(10, 10, &o, t0)).unwrap();
+    for m in &leased {
+        let error = (m["account"] != "fast").then(|| "timeout".to_string());
+        let status = (m["account"] == "fast").then_some(200);
+        let r = funrun::webhooks::Report {
+            id: m["id"].as_str().unwrap().into(),
+            attempt: 1,
+            error,
+            status,
+            ..Default::default()
+        };
+        db.tx(|s| s.record_webhook(&r, &o, t0)).unwrap();
+    }
+    // Retries due later; ask at a time where all heads are due again.
+    let later = t0 + 10_000;
+    let leased = db.tx(|s| s.lease_webhooks(10, 1, &o, later)).unwrap();
+    let accounts: Vec<&str> = leased
+        .iter()
+        .map(|m| m["account"].as_str().unwrap())
+        .collect();
+    assert_eq!(accounts[0], "fast", "healthy accounts first");
+    assert_eq!(accounts.len(), 2, "one slow slot: {accounts:?}");
+    assert_eq!(leased[1]["slow"], true);
+    let summary = db.tx(|s| s.webhook_summary(later)).unwrap();
+    assert_eq!(
+        summary
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| a["slow"] == true)
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn rotation_twice_needs_force_and_seq_survives_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = funrun::store::Db::open(&dir.path().join("f.sqlite")).unwrap();
+    let o = opts();
+    let t0 = now_ms();
+    configure_direct(&db, "acct", &o);
+    db.tx(|s| s.rotate_webhook("acct", None, false, &o, t0))
+        .unwrap();
+    let again = db.tx(|s| s.rotate_webhook("acct", None, false, &o, t0 + 1));
+    match again {
+        Err(funrun::error::Error::Fault(f)) => assert_eq!(f.code(), "rotation_in_progress"),
+        other => panic!("{other:?}"),
+    }
+    assert!(
+        db.tx(|s| s.rotate_webhook("acct", None, true, &o, t0 + 2))
+            .unwrap()
+            .is_some()
+    );
+    // After the previous secret expired, a plain rotation works.
+    assert!(
+        db.tx(|s| s.rotate_webhook("acct", None, false, &o, t0 + o.rotation_ms + 10))
+            .unwrap()
+            .is_some()
+    );
+    queue(&db, "acct", 3, &o, t0);
+    assert!(db.tx(|s| s.delete_webhook("acct")).unwrap());
+    configure_direct(&db, "acct", &o);
+    let id = db
+        .tx(|s| s.enqueue_webhook("acct", "test", None, None, json!(null), &o, t0))
+        .unwrap();
+    assert_eq!(id.unwrap().1, 4, "seq goes on after delete + set");
+}
+
+#[tokio::test]
+async fn a_full_queue_can_drop_instead_of_failing() {
+    let h = Harness::with(|o| {
+        fast(o);
+        o.webhook.queue_per_account = 1;
+    });
+    let api = Api::start(h.engine.clone()).await;
+    api.configure("acct", "http://127.0.0.1:9/hook", json!([]))
+        .await;
+    h.deploy_ok(
+        "acct",
+        "bot",
+        &program(json!({"main": [
+            op_as("WebhookSend", json!({"payload": 1, "drop_if_full": true}), "a"),
+            op_as("WebhookSend", json!({"payload": 2, "drop_if_full": true}), "b"),
+            {"return": {"a": {"$var": "a"}, "b": {"$var": "b"}}}
+        ]})),
+    )
+    .await;
+    let job = h.launch("acct", "bot", "main", json!(null), "d");
+    let done = h.settle("acct", &job.id).await;
+    assert_eq!(done.status, JobStatus::Succeeded);
+    let result = done.result.unwrap();
+    assert_eq!(result["a"]["dropped"], false);
+    assert_eq!(
+        result["b"],
+        json!({"id": null, "seq": null, "dropped": true})
+    );
+    let (_, log) = api
+        .call("GET", "/v1/webhook/deliveries", None, "acct")
+        .await;
+    assert_eq!(log["dropped"], 1);
     h.close().await;
 }

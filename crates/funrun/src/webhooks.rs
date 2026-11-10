@@ -49,8 +49,15 @@ pub struct WebhookOptions {
     pub lease_ms: i64,
     pub retry_base_ms: i64,
     pub retry_max_ms: i64,
-    /// A message still not acknowledged this long after it was queued fails.
+    /// A message still not acknowledged this long after it became the head
+    /// of its account's queue fails (time spent behind other messages does
+    /// not count).
     pub give_up_ms: i64,
+    /// The expiry scan runs at most this often.
+    pub expiry_every_ms: i64,
+    /// An account whose receiver timed out is "slow" for this long (its
+    /// deliveries take at most `maxSlow` of the gateway's slots).
+    pub slow_ms: i64,
     /// `http://` URLs (tests and local development only).
     pub allow_http: bool,
     /// Delivery attempts kept per account in the log.
@@ -73,9 +80,11 @@ impl Default for WebhookOptions {
             retry_base_ms: 1_000,
             retry_max_ms: 3_600_000,
             give_up_ms: 24 * 3_600_000,
+            expiry_every_ms: 60_000,
+            slow_ms: 600_000,
             allow_http: false,
             log_keep: 100,
-            failed_keep: 100,
+            failed_keep: 1_000,
             rotation_ms: 24 * 3_600_000,
         }
     }
@@ -84,17 +93,51 @@ impl Default for WebhookOptions {
 pub const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS webhooks(account TEXT PRIMARY KEY, url TEXT NOT NULL, events TEXT NOT NULL,
       enabled INTEGER NOT NULL, secret TEXT NOT NULL, previous TEXT, previous_until INTEGER,
-      next_seq INTEGER NOT NULL DEFAULT 1, dropped INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL);
+      next_seq INTEGER NOT NULL DEFAULT 1, dropped INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL,
+      slow_until INTEGER, failed_total INTEGER NOT NULL DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS webhook_seq(account TEXT PRIMARY KEY, next_seq INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS webhook_messages(id TEXT PRIMARY KEY, account TEXT NOT NULL, seq INTEGER NOT NULL,
       kind TEXT NOT NULL, created INTEGER NOT NULL, body TEXT NOT NULL, state TEXT NOT NULL,
       attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, lease_until INTEGER,
-      last_error TEXT, ended INTEGER);
+      last_error TEXT, ended INTEGER, head_since INTEGER);
     CREATE INDEX IF NOT EXISTS webhook_queue ON webhook_messages(account, state, seq);
-    CREATE INDEX IF NOT EXISTS webhook_due ON webhook_messages(state, next_at);
+    DROP INDEX IF EXISTS webhook_due;
     CREATE TABLE IF NOT EXISTS webhook_log(id INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
       message TEXT NOT NULL, seq INTEGER NOT NULL, attempt INTEGER NOT NULL, at INTEGER NOT NULL,
       status INTEGER, latency_ms INTEGER, error TEXT, outcome TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS webhook_log_account ON webhook_log(account, id);";
+
+/// Columns added after the first version of these tables (development
+/// databases), then the index that needs them.
+pub fn migrate(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
+    for (table, column, declaration) in [
+        ("webhooks", "slow_until", "INTEGER"),
+        ("webhooks", "failed_total", "INTEGER NOT NULL DEFAULT 0"),
+        ("webhook_messages", "head_since", "INTEGER"),
+    ] {
+        let present: bool = conn.query_row(
+            &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='{column}'"),
+            [],
+            |r| r.get::<_, i64>(0).map(|n| n > 0),
+        )?;
+        if !present {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {declaration}"
+            ))?;
+            if column == "head_since" {
+                // Current heads start their clock now.
+                conn.execute(
+                    "UPDATE webhook_messages SET head_since=?1 WHERE state='pending' AND seq=\
+                     (SELECT MIN(seq) FROM webhook_messages h WHERE h.account=webhook_messages.account AND h.state='pending')",
+                    [now_ms()],
+                )?;
+            }
+        }
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS webhook_expiry ON webhook_messages(state, head_since);",
+    )
+}
 
 // ---- signature -------------------------------------------------------------
 
@@ -233,6 +276,12 @@ pub fn check_url(url: &str, allow_http: bool) -> Result<()> {
     {
         return bad("invalid host");
     }
+    // A TLS certificate names a host: an address has no valid SNI.
+    if url.starts_with("https://")
+        && (authority.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok())
+    {
+        return bad("use a host name, not an IP address");
+    }
     Ok(())
 }
 
@@ -344,6 +393,11 @@ impl Store {
             "lastSeq": row.next_seq - 1,
             "pending": pending,
             "failed": failed,
+            "failedTotal": self.conn.query_row(
+                "SELECT failed_total FROM webhooks WHERE account=?",
+                params![account],
+                |r| r.get::<_, i64>(0),
+            )?,
             "dropped": row.dropped,
         }))
     }
@@ -369,9 +423,12 @@ impl Store {
         } else {
             let secret = new_secret();
             self.conn.execute(
-                "INSERT INTO webhooks(account,url,events,enabled,secret,updated) VALUES(?,?,?,?,?,?)",
+                "INSERT INTO webhooks(account,url,events,enabled,secret,updated,next_seq) VALUES(?1,?2,?3,?4,?5,?6, \
+                 COALESCE((SELECT next_seq FROM webhook_seq WHERE account=?1),1))",
                 params![account, body.url, events, body.enabled, secret, now],
             )?;
+            self.conn
+                .execute("DELETE FROM webhook_seq WHERE account=?", params![account])?;
             Some(secret)
         };
         let mut config = self.webhook_config(account, now)?;
@@ -383,16 +440,28 @@ impl Store {
 
     /// `POST /v1/webhook/rotate`: a new secret signs from now on; the
     /// previous one also signs for `rotation_ms` (or `keep_ms`, shorter).
+    /// A rotation while the previous secret is still valid would end it
+    /// at once: refused (`rotation_in_progress`) unless `force`.
     pub fn rotate_webhook(
         &self,
         account: &str,
         keep_ms: Option<i64>,
+        force: bool,
         options: &WebhookOptions,
         now: i64,
     ) -> Result<Option<Value>> {
         let Some(row) = self.webhook_row(account)? else {
             return Ok(None);
         };
+        if !force && row.previous.is_some() && row.previous_until.is_some_and(|u| u > now) {
+            return Err(fault_msg(
+                Kind::Program,
+                "rotation_in_progress",
+                "The previous secret is still valid: a new rotation would end it now. \
+                 Pass force: true to do it anyway",
+            )
+            .into());
+        }
         let keep = keep_ms
             .unwrap_or(options.rotation_ms)
             .clamp(0, options.rotation_ms);
@@ -407,7 +476,14 @@ impl Store {
     }
 
     /// `DELETE /v1/webhook`: the configuration and every queued message.
+    /// The account's `seq` goes on from where it was if a webhook is set
+    /// again (a receiver never sees it restart at 1).
     pub fn delete_webhook(&self, account: &str) -> Result<bool> {
+        self.conn.execute(
+            "INSERT INTO webhook_seq(account,next_seq) SELECT account,next_seq FROM webhooks WHERE account=? \
+             ON CONFLICT(account) DO UPDATE SET next_seq=excluded.next_seq",
+            params![account],
+        )?;
         self.conn.execute(
             "DELETE FROM webhook_messages WHERE account=?",
             params![account],
@@ -480,6 +556,7 @@ impl Store {
             "INSERT INTO webhook_messages(id,account,seq,kind,created,body,state,next_at) VALUES(?,?,?,?,?,?,'pending',?)",
             params![id, account, seq, kind, now, body.to_string(), now],
         )?;
+        self.promote_head(account, now)?;
         WAKE.notify_waiters();
         Ok(Some((id, seq)))
     }
@@ -515,21 +592,42 @@ impl Store {
             now_ms(),
         ) {
             Ok(_) => Ok(()),
-            Err(crate::error::Error::Fault(_)) => {
-                self.conn.execute(
-                    "UPDATE webhooks SET dropped=dropped+1 WHERE account=?",
-                    params![job.account],
-                )?;
-                Ok(())
-            }
+            Err(crate::error::Error::Fault(_)) => self.count_dropped(&job.account),
             Err(other) => Err(other),
         }
     }
 
-    /// Fails pending messages older than `give_up_ms` (not leased).
+    /// A message dropped because the queue was full (`onFull: "drop"`, or
+    /// an automatic alert): it takes no `seq`, so `dropped` is the signal.
+    pub fn count_dropped(&self, account: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE webhooks SET dropped=dropped+1 WHERE account=?",
+            params![account],
+        )?;
+        Ok(())
+    }
+
+    /// The oldest pending message of the account starts its give-up clock
+    /// when it becomes the head.
+    fn promote_head(&self, account: &str, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE webhook_messages SET head_since=?2 WHERE id=(SELECT id FROM webhook_messages \
+             WHERE account=?1 AND state='pending' ORDER BY seq LIMIT 1) AND head_since IS NULL",
+            params![account, now],
+        )?;
+        Ok(())
+    }
+
+    /// Fails heads that have been heads for `give_up_ms` (not leased). Only
+    /// heads have `head_since`: at most one row per account is read, through
+    /// `webhook_expiry`. Runs at most every `expiry_every_ms`.
     fn expire_webhooks(&self, options: &WebhookOptions, now: i64) -> Result<()> {
+        if now - self.webhook_expired_at.get() < options.expiry_every_ms {
+            return Ok(());
+        }
+        self.webhook_expired_at.set(now);
         let mut stmt = self.conn.prepare(
-            "SELECT id,account,seq,attempts FROM webhook_messages WHERE state='pending' AND created<? AND (lease_until IS NULL OR lease_until<=?)",
+            "SELECT id,account,seq,attempts FROM webhook_messages WHERE state='pending' AND head_since<? AND (lease_until IS NULL OR lease_until<=?)",
         )?;
         let old: Vec<(String, String, i64, i64)> = stmt
             .query_map(params![now - options.give_up_ms, now], |r| {
@@ -566,6 +664,11 @@ impl Store {
             "UPDATE webhook_messages SET state='failed', lease_until=NULL, ended=?, last_error=? WHERE id=?",
             params![now, error, id],
         )?;
+        self.conn.execute(
+            "UPDATE webhooks SET failed_total=failed_total+1 WHERE account=?",
+            params![account],
+        )?;
+        self.promote_head(account, now)?;
         self.conn.execute(
             "DELETE FROM webhook_messages WHERE account=?1 AND state='failed' AND id NOT IN \
              (SELECT id FROM webhook_messages WHERE account=?1 AND state='failed' ORDER BY seq DESC LIMIT ?2)",
@@ -604,28 +707,49 @@ impl Store {
     /// Leases the oldest pending message of at most `max` accounts whose
     /// head is due and not leased, signs it now and returns what the gateway
     /// sends.
+    ///
+    /// One index seek per configured account (its head, through
+    /// `webhook_queue`), whatever the queue lengths. Slow accounts (a recent
+    /// timeout) come last and take at most `max_slow` of the `max`.
     pub fn lease_webhooks(
         &self,
         max: u32,
+        max_slow: u32,
         options: &WebhookOptions,
         now: i64,
     ) -> Result<Vec<Value>> {
         self.expire_webhooks(options, now)?;
-        let mut stmt = self.conn.prepare(
-            "SELECT m.id, m.account, m.seq, m.body, m.attempts FROM webhook_messages m
-             JOIN webhooks w ON w.account=m.account AND w.enabled=1
-             WHERE m.state='pending'
-               AND m.seq=(SELECT MIN(seq) FROM webhook_messages h WHERE h.account=m.account AND h.state='pending')
-               AND m.next_at<=?1 AND (m.lease_until IS NULL OR m.lease_until<=?1)
-             ORDER BY m.next_at LIMIT ?2",
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT m.id, m.account, m.seq, m.body, m.attempts,
+                    COALESCE(w.slow_until > ?1, 0) AS slow
+             FROM webhooks w
+             JOIN webhook_messages m ON m.id=(SELECT h.id FROM webhook_messages h
+               WHERE h.account=w.account AND h.state='pending' ORDER BY h.seq LIMIT 1)
+             WHERE w.enabled=1 AND m.next_at<=?1 AND (m.lease_until IS NULL OR m.lease_until<=?1)
+             ORDER BY slow, m.next_at LIMIT ?2",
         )?;
-        let heads: Vec<(String, String, i64, String, i64)> = stmt
+        let heads: Vec<(String, String, i64, String, i64, bool)> = stmt
             .query_map(params![now, max], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get::<_, i64>(5)? != 0,
+                ))
             })?
             .collect::<rusqlite::Result<_>>()?;
+        drop(stmt);
         let mut leases = Vec::with_capacity(heads.len());
-        for (id, account, seq, body, attempts) in heads {
+        let mut slow_left = max_slow;
+        for (id, account, seq, body, attempts, slow) in heads {
+            if slow {
+                if slow_left == 0 {
+                    break;
+                }
+                slow_left -= 1;
+            }
             let Some(row) = self.webhook_row(&account)? else {
                 continue;
             };
@@ -648,6 +772,7 @@ impl Store {
                 "seq": seq,
                 "attempt": attempt,
                 "timeoutMs": options.timeout_ms,
+                "slow": slow,
                 "body": body,
                 "headers": {
                     "content-type": "application/json",
@@ -673,12 +798,12 @@ impl Store {
         let current: Option<(String, i64, i64, i64)> = self
             .conn
             .query_row(
-                "SELECT account, seq, attempts, created FROM webhook_messages WHERE id=? AND state='pending' AND lease_until IS NOT NULL",
+                "SELECT account, seq, attempts, COALESCE(head_since, created) FROM webhook_messages WHERE id=? AND state='pending' AND lease_until IS NOT NULL",
                 params![report.id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((account, seq, attempts, created)) = current else {
+        let Some((account, seq, attempts, head_since)) = current else {
             return Ok(false);
         };
         if attempts != report.attempt {
@@ -697,6 +822,7 @@ impl Store {
                     "DELETE FROM webhook_messages WHERE id=?",
                     params![report.id],
                 )?;
+                self.promote_head(&account, now)?;
             }
             Outcome::Retry => {
                 let delay = backoff_ms(options, attempts as u32).max(
@@ -706,7 +832,7 @@ impl Store {
                         .min(options.retry_max_ms as u64) as i64,
                 );
                 let next = now + delay;
-                if next - created > options.give_up_ms {
+                if next - head_since > options.give_up_ms {
                     self.fail_message(&report.id, &account, "gave_up", options, now)?;
                 } else {
                     self.conn.execute(
@@ -752,6 +878,18 @@ impl Store {
             label,
             options,
         )?;
+        // A timeout marks the account slow; a delivery clears it.
+        if outcome == Outcome::Delivered {
+            self.conn.execute(
+                "UPDATE webhooks SET slow_until=NULL WHERE account=? AND slow_until IS NOT NULL",
+                params![account],
+            )?;
+        } else if report.error.as_deref() == Some("timeout") {
+            self.conn.execute(
+                "UPDATE webhooks SET slow_until=? WHERE account=?",
+                params![now + options.slow_ms, account],
+            )?;
+        }
         // The next message of the account may go now.
         WAKE.notify_waiters();
         Ok(true)
@@ -799,9 +937,20 @@ impl Store {
             |r| r.get(0),
         )?;
         let (pending, _) = self.webhook_counts(account)?;
+        let (dropped, failed_total) = self
+            .conn
+            .query_row(
+                "SELECT dropped, failed_total FROM webhooks WHERE account=?",
+                params![account],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0));
         Ok(json!({
             "pending": pending,
             "oldestPendingAt": oldest,
+            "dropped": dropped,
+            "failedTotal": failed_total,
             "attempts": attempts,
             "failed": failed,
         }))
@@ -816,11 +965,11 @@ impl Store {
                (SELECT COUNT(*) FROM webhook_messages m WHERE m.account=w.account AND m.state='pending'),
                (SELECT COUNT(*) FROM webhook_messages m WHERE m.account=w.account AND m.state='failed'),
                (SELECT MIN(created) FROM webhook_messages m WHERE m.account=w.account AND m.state='pending'),
-               w.dropped
+               w.dropped, w.failed_total, COALESCE(w.slow_until > ?1, 0)
              FROM webhooks w ORDER BY w.account",
         )?;
         let rows: Vec<Value> = stmt
-            .query_map([], |r| {
+            .query_map(params![now], |r| {
                 Ok(json!({
                     "account": r.get::<_, String>(0)?,
                     "enabled": r.get::<_, i64>(1)? != 0,
@@ -828,6 +977,8 @@ impl Store {
                     "failed": r.get::<_, i64>(3)?,
                     "oldestPendingAgeMs": r.get::<_, Option<i64>>(4)?.map(|c| now - c),
                     "dropped": r.get::<_, i64>(5)?,
+                    "failedTotal": r.get::<_, i64>(6)?,
+                    "slow": r.get::<_, i64>(7)? != 0,
                 }))
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -905,6 +1056,7 @@ pub async fn lease_wait(
     db: &Db,
     options: &WebhookOptions,
     max: u32,
+    max_slow: u32,
     wait: Duration,
 ) -> Result<Vec<Value>> {
     let deadline = tokio::time::Instant::now() + wait;
@@ -912,7 +1064,7 @@ pub async fn lease_wait(
         let notified = WAKE.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        let leases = db.tx(|s| s.lease_webhooks(max, options, now_ms()))?;
+        let leases = db.tx(|s| s.lease_webhooks(max, max_slow, options, now_ms()))?;
         let now = tokio::time::Instant::now();
         if !leases.is_empty() || now >= deadline {
             return Ok(leases);
@@ -961,7 +1113,9 @@ mod tests {
     #[test]
     fn urls() {
         assert!(check_url("https://bot.example.com/hook?x=1", false).is_ok());
-        assert!(check_url("https://[2001:db8::1]:8443/h", false).is_ok());
+        assert!(check_url("https://bot.example.com:8443/h", false).is_ok());
+        assert!(check_url("https://[2001:db8::1]:8443/h", false).is_err());
+        assert!(check_url("https://93.184.216.34/h", false).is_err());
         assert!(check_url("http://bot.example.com/", false).is_err());
         assert!(check_url("http://127.0.0.1:9/", true).is_ok());
         assert!(check_url("https://user@bot.example.com/", false).is_err());

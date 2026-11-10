@@ -33,12 +33,16 @@ defmodule Gateway.WebhooksTest do
           conn = send_chunked(conn, 200)
           chunk = String.duplicate("x", 65_536)
 
-          Enum.reduce_while(1..200, conn, fn _, conn ->
-            case chunk(conn, chunk) do
-              {:ok, conn} -> {:cont, conn}
-              _ -> {:halt, conn}
-            end
-          end)
+          {conn, sent} =
+            Enum.reduce_while(1..1_000, {conn, 0}, fn _, {conn, n} ->
+              case chunk(conn, chunk) do
+                {:ok, conn} -> {:cont, {conn, n + 1}}
+                _ -> {:halt, {conn, n}}
+              end
+            end)
+
+          send(test, {:huge_sent_bytes, sent * 65_536})
+          conn
       end
     end
   end
@@ -91,7 +95,10 @@ defmodule Gateway.WebhooksTest do
             # ::ffff:10.0.0.1 and 64:ff9b::7f00:1 (NAT64 of 127.0.0.1)
             {0, 0, 0, 0, 0, 0xFFFF, 0x0A00, 0x0001},
             {0x64, 0xFF9B, 0, 0, 0, 0, 0x7F00, 0x0001},
-            {0x2002, 0x0A00, 0x0001, 0, 0, 0, 0, 1}
+            {0x2002, 0x0A00, 0x0001, 0, 0, 0, 0, 1},
+            # 64:ff9b:1::/48, local-use NAT64 (RFC 8215)
+            {0x64, 0xFF9B, 1, 0, 0, 0, 0x0A00, 1},
+            {0x64, 0xFF9B, 1, 0xFFFF, 0, 0, 0x5DB8, 0xD822}
           ] do
         assert Guard.blocked?(ip), inspect(ip)
       end
@@ -134,6 +141,10 @@ defmodule Gateway.WebhooksTest do
       assert {:ok, %{scheme: :http}} = Guard.parse("http://bot.example/h", true)
       assert {:error, :invalid_url} = Guard.parse("https://u:p@bot.example/h")
       assert {:error, :invalid_url} = Guard.parse("ftp://bot.example/h")
+      # No IP literal over https (no certificate name for it).
+      assert {:error, :invalid_url} = Guard.parse("https://93.184.216.34/h")
+      assert {:error, :invalid_url} = Guard.parse("https://[2606:4700::1111]/h")
+      assert {:ok, %{host: "127.0.0.1"}} = Guard.parse("http://127.0.0.1:9/h", true)
     end
   end
 
@@ -174,9 +185,11 @@ defmodule Gateway.WebhooksTest do
     end
 
     test "the response read is capped", %{base: base} do
-      started = System.monotonic_time(:millisecond)
       assert %{"status" => 200} = Deliver.run(message(base <> "/huge"), local())
-      assert System.monotonic_time(:millisecond) - started < 1_000
+      # The connection was closed after the head: the server could not push
+      # the 64 MiB, only what socket buffers absorbed.
+      assert_receive {:huge_sent_bytes, bytes}, 10_000
+      assert bytes < 32 * 1024 * 1024
     end
 
     test "DNS rebinding: one resolution per delivery, the socket goes to the checked address" do
@@ -214,18 +227,17 @@ defmodule Gateway.WebhooksTest do
     end
   end
 
-  test "per-account rate limit" do
+  test "per-account rate limit: a local counter per second" do
     Application.put_env(:gateway, :webhook_rate_per_sec, 5)
     on_exit(fn -> Application.delete_env(:gateway, :webhook_rate_per_sec) end)
-    now = 1_000_000
+    now = 1_000_000_250
     account = "rate-#{System.unique_integer([:positive])}"
-    results = for _ <- 1..11, do: Worker.admit(account, now)
-    assert Enum.count(results, &(&1 == :ok)) == 10
-    assert {:error, retry} = List.last(results)
-    assert retry > 0
+    results = for _ <- 1..6, do: Worker.admit(account, now)
+    assert Enum.count(results, &(&1 == :ok)) == 5
+    assert {:error, 750} = List.last(results)
     # Another account is not affected.
     assert :ok = Worker.admit(account <> "-other", now)
-    # Tokens come back with time.
+    # The next second starts again.
     assert :ok = Worker.admit(account, now + 1_000)
   end
 
@@ -278,7 +290,7 @@ defmodule Gateway.WebhooksTest do
 
     start_supervised!({Worker, local()})
     assert_receive {:funrun, "/internal/webhooks/lease", ["Bearer " <> _], lease}, 1_000
-    assert %{"waitMs" => 10_000, "max" => 64} = Jason.decode!(lease)
+    assert %{"waitMs" => 10_000, "max" => 256, "maxSlow" => 32} = Jason.decode!(lease)
 
     latencies =
       for i <- 1..20 do
@@ -297,5 +309,62 @@ defmodule Gateway.WebhooksTest do
     median = latencies |> Enum.sort() |> Enum.at(10)
     IO.puts("gateway worker: lease answer to arrival, median #{div(median, 1000)} ms")
     assert median < 200_000
+  end
+
+  test "slow accounts are held to their slots; healthy ones keep theirs", %{base: base} do
+    {:ok, agent} = Agent.start_link(fn -> [] end)
+
+    {:ok, funrun} =
+      Bandit.start_link(
+        plug: {FakeFunrun, {self(), agent}},
+        port: 0,
+        ip: :loopback,
+        startup_log: false
+      )
+
+    {:ok, {_, port}} = ThousandIsland.listener_info(funrun)
+    Application.put_env(:gateway, :functions_url, "http://127.0.0.1:#{port}")
+    Application.put_env(:gateway, :functions_token, String.duplicate("t", 32))
+    Application.put_env(:gateway, :webhook_slots, 8)
+    Application.put_env(:gateway, :webhook_slow_slots, 2)
+
+    on_exit(fn ->
+      for k <- [:functions_url, :functions_token, :webhook_slots, :webhook_slow_slots],
+          do: Application.delete_env(:gateway, k)
+    end)
+
+    start_supervised!({Worker, local()})
+    assert_receive {:funrun, "/internal/webhooks/lease", _, first}, 1_000
+    assert %{"max" => 8, "maxSlow" => 2} = Jason.decode!(first)
+
+    slow =
+      for i <- 1..2,
+          do:
+            message(base <> "/slow", %{"id" => "s#{i}", "account" => "slow#{i}", "slow" => true})
+
+    Agent.update(agent, fn _ -> slow end)
+    # While the two slow deliveries hang, the next lease offers no slow slot
+    # and the six others to healthy accounts.
+    lease =
+      Enum.find_value(1..30, fn _ ->
+        receive do
+          {:funrun, "/internal/webhooks/lease", _, body} ->
+            case Jason.decode!(body) do
+              %{"maxSlow" => 0} = b -> b
+              _ -> nil
+            end
+        after
+          200 -> nil
+        end
+      end)
+
+    assert %{"max" => 6, "maxSlow" => 0} = lease
+    assert %{in_flight: 2, slow: 2} = GenServer.call(Worker, :stats)
+    Agent.update(agent, fn _ -> [message(base <> "/ok", %{"id" => "h1", "account" => "h"})] end)
+    assert_receive {:received, "/ok", _, _}, 2_000
+    # The slow ones time out: their slots come back.
+    for _ <- 1..3, do: assert_receive({:funrun, "/internal/webhooks/result", _, _}, 3_000)
+    Process.sleep(100)
+    assert %{in_flight: 0, slow: 0} = GenServer.call(Worker, :stats)
   end
 end

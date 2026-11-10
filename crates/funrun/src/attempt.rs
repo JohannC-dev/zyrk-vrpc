@@ -417,7 +417,10 @@ impl Attempt {
                 Ok(Value::Null)
             }
             HostOp::Emit { value } => self.emit(value),
-            HostOp::WebhookSend { payload } => self.webhook_send(payload),
+            HostOp::WebhookSend {
+                payload,
+                drop_if_full,
+            } => self.webhook_send(payload, drop_if_full),
             HostOp::Continue { args } => self.continue_with(args),
             HostOp::JobStart {
                 function,
@@ -544,7 +547,7 @@ impl Attempt {
     /// `ctx.webhook.send`: queued now (not at commit) so that it leaves as
     /// soon as possible; a retried attempt sends again, under a new `id` and
     /// its own `attempt`.
-    fn webhook_send(&mut self, payload: Value) -> Result<Value> {
+    fn webhook_send(&mut self, payload: Value, drop_if_full: bool) -> Result<Value> {
         let options = self.engine.options.webhook.clone();
         if self.webhooks_sent >= options.max_per_execution {
             return Err(fault_msg(
@@ -578,7 +581,7 @@ impl Attempt {
             if !s.update_running_usage(&job.account, &job.id, &usage)? {
                 return Err(fault(Kind::Permission, "cancelled").into());
             }
-            s.enqueue_webhook(
+            match s.enqueue_webhook(
                 &job.account,
                 "send",
                 Some(&job),
@@ -586,10 +589,19 @@ impl Attempt {
                 payload,
                 &options,
                 now_ms(),
-            )
+            ) {
+                Err(Error::Fault(f)) if drop_if_full && f.code() == "webhook_queue_full" => {
+                    s.count_dropped(&job.account)?;
+                    Ok(Some(None))
+                }
+                other => other.map(|q| q.map(Some)),
+            }
         })?;
         match queued {
-            Some((id, seq)) => Ok(serde_json::json!({"id": id, "seq": seq})),
+            Some(Some((id, seq))) => {
+                Ok(serde_json::json!({"id": id, "seq": seq, "dropped": false}))
+            }
+            Some(None) => Ok(serde_json::json!({"id": null, "seq": null, "dropped": true})),
             None => Err(fault_msg(
                 Kind::Program,
                 "webhook_not_configured",

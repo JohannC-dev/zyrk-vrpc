@@ -116,7 +116,7 @@ test("the client calls the webhook routes", async () => {
   });
   await client.setWebhook({ url: "https://bot.example/h", events: ["failed"] });
   await client.webhook();
-  await client.rotateWebhookSecret();
+  await client.rotateWebhookSecret({ force: true });
   await client.testWebhook();
   await client.webhookDeliveries(10);
   await client.deleteWebhook();
@@ -124,7 +124,7 @@ test("the client calls the webhook routes", async () => {
   assert.deepEqual(seen, [
     'PUT /v1/functions/webhook {"url":"https://bot.example/h","events":["failed"]}',
     "GET /v1/functions/webhook ",
-    "POST /v1/functions/webhook/rotate {}",
+    'POST /v1/functions/webhook/rotate {"force":true}',
     "POST /v1/functions/webhook/test {}",
     "GET /v1/functions/webhook/deliveries?limit=10 ",
     "DELETE /v1/functions/webhook ",

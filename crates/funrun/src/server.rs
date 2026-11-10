@@ -292,6 +292,9 @@ struct LeaseBody {
     wait_ms: u64,
     #[serde(default)]
     max: Option<u32>,
+    /// Of `max`, how many may belong to slow accounts (default: all).
+    #[serde(default)]
+    max_slow: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -299,6 +302,8 @@ struct LeaseBody {
 struct RotateBody {
     #[serde(default)]
     keep_previous_ms: Option<i64>,
+    #[serde(default)]
+    force: bool,
 }
 
 /// Routes of the gateway's webhook deliverer (service token, no account).
@@ -316,8 +321,10 @@ async fn internal(
             let payload: LeaseBody = body(api, request_body, deadline).await?;
             // Under the HTTP request timeout of both sides.
             let wait = Duration::from_millis(payload.wait_ms.min(10_000));
-            let max = payload.max.unwrap_or(64).clamp(1, 256);
-            let leases = crate::webhooks::lease_wait(&engine.db, options, max, wait).await?;
+            let max = payload.max.unwrap_or(64).clamp(1, 1024);
+            let max_slow = payload.max_slow.unwrap_or(max).min(max);
+            let leases =
+                crate::webhooks::lease_wait(&engine.db, options, max, max_slow, wait).await?;
             Ok(reply(200, json!({"messages": leases})))
         }
         (["internal", "webhooks", "result"], &Method::POST) => {
@@ -368,10 +375,15 @@ async fn webhook(
         }
         (Some("rotate"), 3, &Method::POST) => {
             let payload: RotateBody = body(api, request_body, deadline).await?;
-            match engine
-                .db
-                .tx(|s| s.rotate_webhook(account, payload.keep_previous_ms, options, now_ms()))?
-            {
+            match engine.db.tx(|s| {
+                s.rotate_webhook(
+                    account,
+                    payload.keep_previous_ms,
+                    payload.force,
+                    options,
+                    now_ms(),
+                )
+            })? {
                 Some(config) => Ok(reply(200, config)),
                 None => Ok(not_configured()),
             }

@@ -211,7 +211,11 @@ export async function runFunction(
       send: async (payload) => {
         const webhooks = (world.webhooks ??= []);
         webhooks.push(json(payload));
-        return { id: `wh_${webhooks.length}`, seq: webhooks.length };
+        return {
+          id: `wh_${webhooks.length}`,
+          seq: webhooks.length,
+          dropped: false as const,
+        };
       },
     },
   };

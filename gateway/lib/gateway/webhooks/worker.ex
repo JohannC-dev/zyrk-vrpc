@@ -7,15 +7,23 @@ defmodule Gateway.Webhooks.Worker do
   `POST /internal/webhooks/result`.
 
   funrun leases at most one message per account at a time (the oldest
-  pending one): order per account holds however many tasks run. Each
-  account is also rate limited here (`:webhook_rate_per_sec`, default 20,
-  burst 40); beyond, the attempt is reported `rate_limited` and retried.
+  pending one): order per account holds however many tasks run.
+
+  Capacity: `:webhook_slots` deliveries at once (default 256). Accounts
+  whose receiver recently timed out are "slow" (funrun marks them): they
+  share at most `:webhook_slow_slots` of them (default 32), so slow
+  receivers cannot starve healthy accounts (224 healthy slots at 5 s worst
+  case is still about 45 deliveries/s, and a healthy receiver answers in
+  milliseconds).
+
+  Each account is also rate limited on this node (`:webhook_rate_per_sec`,
+  default 20 per second, a local ETS counter); beyond, the attempt is
+  reported `rate_limited` and retried.
   """
   use GenServer
   require Logger
 
   @table :gateway_webhook_rate
-  @max_in_flight 64
 
   def start_link(opts \\ []), do: GenServer.start_link(__MODULE__, opts, name: __MODULE__)
 
@@ -30,7 +38,17 @@ defmodule Gateway.Webhooks.Worker do
   def init(opts) do
     init_table()
     {:ok, sup} = Task.Supervisor.start_link()
-    state = %{sup: sup, in_flight: 0, opts: opts, poll: nil}
+
+    state = %{
+      sup: sup,
+      tasks: %{},
+      slow: 0,
+      opts: opts,
+      poll: nil,
+      slots: Application.get_env(:gateway, :webhook_slots, 256),
+      slow_slots: Application.get_env(:gateway, :webhook_slow_slots, 32)
+    }
+
     {:ok, poll(state)}
   end
 
@@ -53,7 +71,7 @@ defmodule Gateway.Webhooks.Worker do
 
   def handle_info({ref, :delivered}, state) when is_reference(ref) do
     Process.demonitor(ref, [:flush])
-    {:noreply, poll(%{state | in_flight: state.in_flight - 1})}
+    {:noreply, poll(finish(state, ref))}
   end
 
   def handle_info({:DOWN, ref, :process, _, _}, %{poll: {ref, _}} = state) do
@@ -61,70 +79,87 @@ defmodule Gateway.Webhooks.Worker do
     {:noreply, %{state | poll: nil}}
   end
 
-  def handle_info({:DOWN, _, :process, _, _}, state),
-    do: {:noreply, poll(%{state | in_flight: state.in_flight - 1})}
+  def handle_info({:DOWN, ref, :process, _, _}, state),
+    do: {:noreply, poll(finish(state, ref))}
 
   def handle_info(:poll, state), do: {:noreply, poll(state)}
   def handle_info(_, state), do: {:noreply, state}
 
-  defp poll(%{poll: nil, in_flight: n} = state) when n < @max_in_flight do
-    max = @max_in_flight - n
-    task = Task.Supervisor.async_nolink(state.sup, fn -> lease(max) end)
-    %{state | poll: {task.ref, max}}
+  @impl true
+  def handle_call(:stats, _from, state),
+    do: {:reply, %{in_flight: map_size(state.tasks), slow: state.slow}, state}
+
+  defp finish(state, ref) do
+    case Map.pop(state.tasks, ref) do
+      {nil, _} -> state
+      {slow, tasks} -> %{state | tasks: tasks, slow: state.slow - if(slow, do: 1, else: 0)}
+    end
+  end
+
+  defp poll(%{poll: nil} = state) do
+    max = state.slots - map_size(state.tasks)
+
+    if max > 0 do
+      max_slow = max(min(state.slow_slots - state.slow, max), 0)
+      task = Task.Supervisor.async_nolink(state.sup, fn -> lease(max, max_slow) end)
+      %{state | poll: {task.ref, max}}
+    else
+      state
+    end
   end
 
   defp poll(state), do: state
 
   defp start_delivery(message, state) do
     opts = state.opts
+    slow = message["slow"] == true
 
-    Task.Supervisor.async_nolink(state.sup, fn ->
-      report =
-        case admit(message["account"]) do
-          :ok ->
-            Gateway.Webhooks.Deliver.run(message, opts)
+    task =
+      Task.Supervisor.async_nolink(state.sup, fn ->
+        report =
+          case admit(message["account"]) do
+            :ok ->
+              Gateway.Webhooks.Deliver.run(message, opts)
 
-          {:error, retry_ms} ->
-            %{
-              "id" => message["id"],
-              "attempt" => message["attempt"],
-              "error" => "rate_limited",
-              "retryAfterMs" => retry_ms
-            }
-        end
+            {:error, retry_ms} ->
+              %{
+                "id" => message["id"],
+                "attempt" => message["attempt"],
+                "error" => "rate_limited",
+                "retryAfterMs" => retry_ms
+              }
+          end
 
-      result(report)
-      :delivered
-    end)
+        result(report)
+        :delivered
+      end)
 
-    %{state | in_flight: state.in_flight + 1}
+    %{
+      state
+      | tasks: Map.put(state.tasks, task.ref, slow),
+        slow: state.slow + if(slow, do: 1, else: 0)
+    }
   end
 
-  @doc "Token bucket per account: `rate` per second, burst twice that."
-  def admit(account, now_ms \\ System.monotonic_time(:millisecond)) do
+  @doc """
+  At most `:webhook_rate_per_sec` deliveries per account and second on this
+  node: one `:ets.update_counter/4` per call, no lock.
+  """
+  def admit(account, now_ms \\ System.system_time(:millisecond)) do
     init_table()
     rate = Application.get_env(:gateway, :webhook_rate_per_sec, 20)
-    burst = rate * 2
+    second = div(now_ms, 1000)
+    key = {account, second}
+    count = :ets.update_counter(@table, key, {2, 1}, {key, 0})
+    if count == 1, do: :ets.delete(@table, {account, second - 1})
 
-    :global.trans({{__MODULE__, account}, self()}, fn ->
-      {tokens, at} =
-        case :ets.lookup(@table, account) do
-          [{_, tokens, at}] -> {min(burst, tokens + (now_ms - at) * rate / 1000), now_ms}
-          [] -> {burst, now_ms}
-        end
-
-      if tokens >= 1 do
-        :ets.insert(@table, {account, tokens - 1, at})
-        :ok
-      else
-        :ets.insert(@table, {account, tokens, at})
-        {:error, ceil((1 - tokens) * 1000 / rate)}
-      end
-    end)
+    if count <= rate,
+      do: :ok,
+      else: {:error, 1000 - rem(now_ms, 1000)}
   end
 
-  defp lease(max) do
-    case call("lease", %{"waitMs" => 10_000, "max" => max}, 15_000) do
+  defp lease(max, max_slow) do
+    case call("lease", %{"waitMs" => 10_000, "max" => max, "maxSlow" => max_slow}, 15_000) do
       {:ok, %{"messages" => messages}} when is_list(messages) -> {:ok, messages}
       {:ok, other} -> {:error, {:unexpected, other}}
       error -> error

@@ -56,26 +56,41 @@ defmodule Gateway.Webhooks.Guard do
           path: String.t()
         }
 
-  @doc "Parses a webhook URL: https only (http when `allow_http`), no user info."
+  @doc """
+  Parses a webhook URL: https only (http when `allow_http`), no user info,
+  and over https a host name, never an IP address (no valid SNI or
+  certificate name for it).
+  """
   @spec parse(String.t(), boolean()) :: {:ok, target()} | {:error, :invalid_url}
   def parse(url, allow_http \\ false) when is_binary(url) do
     case URI.new(url) do
       {:ok, %URI{scheme: scheme, host: host, userinfo: nil, fragment: nil} = uri}
       when is_binary(host) and host != "" and
              (scheme == "https" or (scheme == "http" and allow_http)) ->
-        path = (uri.path || "/") <> if(uri.query, do: "?" <> uri.query, else: "")
-
-        {:ok,
-         %{
-           scheme: String.to_atom(scheme),
-           host: host,
-           port: uri.port || if(scheme == "https", do: 443, else: 80),
-           path: path
-         }}
+        if scheme == "https" and ip_literal?(host),
+          do: {:error, :invalid_url},
+          else: target(uri, scheme, host)
 
       _ ->
         {:error, :invalid_url}
     end
+  end
+
+  defp ip_literal?(host) do
+    bare = host |> String.trim_leading("[") |> String.trim_trailing("]")
+    match?({:ok, _}, :inet.parse_strict_address(String.to_charlist(bare)))
+  end
+
+  defp target(uri, scheme, host) do
+    path = (uri.path || "/") <> if(uri.query, do: "?" <> uri.query, else: "")
+
+    {:ok,
+     %{
+       scheme: String.to_atom(scheme),
+       host: host,
+       port: uri.port || if(scheme == "https", do: 443, else: 80),
+       path: path
+     }}
   end
 
   @doc """
@@ -128,6 +143,8 @@ defmodule Gateway.Webhooks.Guard do
   def blocked?({0, 0, 0, 0, 0, 0xFFFF, hi, lo}), do: blocked?(v4_of(hi, lo))
   def blocked?({0, 0, 0, 0, 0, 0, hi, lo}) when hi != 0, do: blocked?(v4_of(hi, lo))
   def blocked?({0x64, 0xFF9B, 0, 0, 0, 0, hi, lo}), do: blocked?(v4_of(hi, lo))
+  # Local-use NAT64 (RFC 8215): translated by the operator's own gateway.
+  def blocked?({0x64, 0xFF9B, 1, _, _, _, _, _}), do: true
 
   def blocked?({_, _, _, _, _, _, _, _} = ip),
     do: Enum.any?(@v6 ++ extra(8), &in_range?(ip, &1))

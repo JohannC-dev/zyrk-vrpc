@@ -162,8 +162,18 @@ const webhook = Command.make("webhook").pipe(
         "Set the URL and alerts; the first time prints the secret (keep it)",
       ),
     ),
-    Command.make("rotate", {}, () =>
-      withClient((c) => c.rotateWebhookSecret()),
+    Command.make(
+      "rotate",
+      {
+        force: Flag.Boolean("force").pipe(
+          Flag.withDescription(
+            "Rotate again although the previous secret is still valid (it stops working now)",
+          ),
+          Flag.withDefault(false),
+        ),
+      },
+      (input) =>
+        withClient((c) => c.rotateWebhookSecret({ force: input.force })),
     ).pipe(
       Command.withDescription(
         "New secret (printed); the previous one stays valid for 24 h",
