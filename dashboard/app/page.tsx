@@ -1,14 +1,6 @@
-import Link from "next/link";
+"use client";
+import { UI } from "@/components/designs/current";
 
 export default function Home() {
-  return (
-    <main>
-      <h1>Espace développeur</h1>
-      <p>Gérez vos clés API, suivez votre consommation et vos quotas.</p>
-      <p>
-        <Link href="/signin">Se connecter avec Google</Link>. Les comptes sont activés après validation
-        par un administrateur.
-      </p>
-    </main>
-  );
+  return <UI.Home />;
 }
