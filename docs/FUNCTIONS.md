@@ -268,10 +268,14 @@ lignes d'un même pool : la réserve en tokens d'une ligne est celle de la
 précédente moins les tokens achetés plus les tokens vendus dans 100 % des
 paires sur la courbe pumpfun (126 691 sur 126 692) et sur les pools pumpswap
 créés par pump (366 187 sur 366 187). Sur les pools pumpswap « custom »
-(créés hors pump), elle ne s'enchaîne que dans 0,45 % des cas : l'écart est
-petit (0 à 1,3 % du montant), ne vient ni de l'ordre dans le slot ni d'une
-ligne manquante, et ressemble à des frais pris côté token (frais de transfert
-Token-2022, non prouvé). Ces lignes portent `chainBreak`.
+(créés hors pump), elle ne s'enchaîne que dans 0,4 % des cas. La cause est
+connue ([audits/custom-pools](../audits/custom-pools/README.md)) : ces pools
+sont inversés on-chain (SOL en base, token en quote), donc PumpSwap prend ses
+frais en tokens, et le fournisseur calcule la réserve sans eux. L'écart est
+exactement les frais de la ligne précédente (+0,25 % après un achat, −0,05 %
+après une vente). Ce ne sont pas des frais de transfert Token-2022. Sur ces
+pools, un achat rapporte aussi 0,30 % de tokens de moins que `tokenAmount`.
+Ces lignes portent `chainBreak`.
 
 Bits de `flags` (`MarketFlag`) :
 

@@ -158,7 +158,10 @@ Conséquences :
     SOL/USD de la minute dans 60 % des lignes ;
   - les réserves du pool (`tokensInPool`, `quoteInPool`) s'enchaînent exactement,
     à partir de la réserve précédente et du montant échangé, dans 53 à 60 % des
-    cas.
+    cas. Presque toutes les ruptures viennent des pools PumpSwap custom
+    inversés (frais pris en tokens, oubliés par le fournisseur). En ajoutant
+    les frais de la ligne précédente, on passe à environ 97 %
+    ([audits/custom-pools](../audits/custom-pools/README.md)).
 
   Un codage « prédiction + écart », toujours sans perte, gagnerait environ
   10 à 17 % des blocs, soit 8 à 14 Go à 90 jours. C'est complexe, à garder pour

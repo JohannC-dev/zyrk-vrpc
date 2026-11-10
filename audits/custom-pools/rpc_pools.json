@@ -1,0 +1,611 @@
+[
+ {
+  "group": "breaking",
+  "pool": "5qXKn5HKyGYpRvjzyaaPrSdsgi6hAU1wFTxRaWmyfW4c",
+  "mint": "AniYawUzuvLg148pfVEkbwW9LYTSuKQUjYPeXX3n7g3P",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token-2022",
+  "ext": [
+   "metadataPointer",
+   "tokenMetadata"
+  ],
+  "pairs": 16827,
+  "ok": 1,
+  "fee": "0.003",
+  "chain_rate": 0.0001,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "AniYawUzuvLg148pfVEkbwW9LYTSuKQUjYPeXX3n7g3P",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "DDQvWnnKjyZCA7BvC78TVm1UmxY7Yit8gd6fnSr8ZFNd",
+  "pool_quote_vault": "7Up5NKELFdDqbUcwcpyhpKMhN4SwvaCPz76GmTpuBzNB",
+  "mint_owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "mint_extensions": {
+   "metadataPointer": {
+    "authority": null,
+    "metadataAddress": "AniYawUzuvLg148pfVEkbwW9LYTSuKQUjYPeXX3n7g3P"
+   }
+  }
+ },
+ {
+  "group": "breaking",
+  "pool": "3b3DZBekgu5PWpFE2EJdjwYnvjRkGSMShmxTUzZdmcvB",
+  "mint": "7BCVLQxT6sTaLRKmKUxYzYGkoS3NKNekMEMgBhxXrRtc",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token-2022",
+  "ext": [
+   "metadataPointer",
+   "tokenMetadata"
+  ],
+  "pairs": 15614,
+  "ok": 3,
+  "fee": "0.003",
+  "chain_rate": 0.0002,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "7BCVLQxT6sTaLRKmKUxYzYGkoS3NKNekMEMgBhxXrRtc",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "GPiwp1FixWnciNNfMCHPPSpgt7U3yxndaStUcCYmKaPQ",
+  "pool_quote_vault": "E2KAGMcnJJgAm3PwiATUqR7pLbzw6dfMaWq8ErLvGHUy",
+  "mint_owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "mint_extensions": {
+   "metadataPointer": {
+    "authority": null,
+    "metadataAddress": "7BCVLQxT6sTaLRKmKUxYzYGkoS3NKNekMEMgBhxXrRtc"
+   }
+  }
+ },
+ {
+  "group": "breaking",
+  "pool": "7VHPgZBEjZBLG7byGjPz1mvgXkmtWzky69tukDJ8RFkx",
+  "mint": "EKmaVXefXv5WtubM1HEZwvb6i1urBTW6HYxLECpRMR35",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token-2022",
+  "ext": [
+   "metadataPointer",
+   "tokenMetadata"
+  ],
+  "pairs": 13819,
+  "ok": 1,
+  "fee": "0.003",
+  "chain_rate": 0.0001,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "EKmaVXefXv5WtubM1HEZwvb6i1urBTW6HYxLECpRMR35",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "2CH6ASjBUriSzisi42agtW9XQHrVBgFMaZ2LhouNpoYr",
+  "pool_quote_vault": "6ngMg1qL48nNUirSQoFg5GVYtCXSBSwUH5mUouHsdpFJ",
+  "mint_owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "mint_extensions": {
+   "metadataPointer": {
+    "authority": null,
+    "metadataAddress": "EKmaVXefXv5WtubM1HEZwvb6i1urBTW6HYxLECpRMR35"
+   }
+  }
+ },
+ {
+  "group": "breaking",
+  "pool": "CtHTdwURma4KKtJtU8bbMa99ywXy2i8ahkSH7jyyfvbJ",
+  "mint": "689yj1d7XYsLJtNKuam2pX42pxkLTeGVYGH6jpW8i17e",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token-2022",
+  "ext": [
+   "metadataPointer",
+   "tokenMetadata"
+  ],
+  "pairs": 13149,
+  "ok": 1,
+  "fee": "0.003",
+  "chain_rate": 0.0001,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "689yj1d7XYsLJtNKuam2pX42pxkLTeGVYGH6jpW8i17e",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "FQgZVBb4cJZMerpbCcfbrEwUSSrax1KSR4K2H7NMDewX",
+  "pool_quote_vault": "7EtpwSCprD397WeCid24VWqB5JMZg17VeTFYXxcus3d6",
+  "mint_owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "mint_extensions": {
+   "metadataPointer": {
+    "authority": null,
+    "metadataAddress": "689yj1d7XYsLJtNKuam2pX42pxkLTeGVYGH6jpW8i17e"
+   }
+  }
+ },
+ {
+  "group": "breaking",
+  "pool": "9ZEn9S7oKTSpcZbR2WSJaa2BYCDfRsjM1RNJmVV1NhKm",
+  "mint": "4672bbv4drqvL5rk4UbGdpAvmYNbbfR2WF35S8mRj8WZ",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token-2022",
+  "ext": [
+   "metadataPointer",
+   "tokenMetadata"
+  ],
+  "pairs": 9167,
+  "ok": 2,
+  "fee": "0.003",
+  "chain_rate": 0.0002,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "4672bbv4drqvL5rk4UbGdpAvmYNbbfR2WF35S8mRj8WZ",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "JC2QyXTwMF5QL6VV2MSL2p4G17n8THhUoZi8McJGRZTN",
+  "pool_quote_vault": "D9QAoWU4gTpup2Q6PbZ16NuT92MHMWexUL2ZJqVzk6no",
+  "mint_owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "mint_extensions": {
+   "metadataPointer": {
+    "authority": null,
+    "metadataAddress": "4672bbv4drqvL5rk4UbGdpAvmYNbbfR2WF35S8mRj8WZ"
+   }
+  }
+ },
+ {
+  "group": "breaking",
+  "pool": "3eWWT8ubc6RbrEQCo1EmUboz99c1419MD8zN8e8vnTGd",
+  "mint": "AN1L2cCZL8hs5rbEHv6PWdZK8mzgJsALwBzt3ADAbPT2",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token-2022",
+  "ext": [
+   "metadataPointer",
+   "tokenMetadata"
+  ],
+  "pairs": 7764,
+  "ok": 0,
+  "fee": "0.003",
+  "chain_rate": 0.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "AN1L2cCZL8hs5rbEHv6PWdZK8mzgJsALwBzt3ADAbPT2",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "8GyjYBk6qNni8Q1Vh3cqLEAvhS8HrNcQvwYE8TkAeiCA",
+  "pool_quote_vault": "267kFLAgupdeUALruGXm7hijnAFrD8ehioo7HMWL4MhU",
+  "mint_owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "mint_extensions": {
+   "metadataPointer": {
+    "authority": null,
+    "metadataAddress": "AN1L2cCZL8hs5rbEHv6PWdZK8mzgJsALwBzt3ADAbPT2"
+   }
+  }
+ },
+ {
+  "group": "breaking",
+  "pool": "AAR29bbvdsyv56CdggmHgM4L5BfmRHjVDuHkpoMEH3Pg",
+  "mint": "9nSjyykavwXGiryiaXe7ReaknN7qJwAbz7eRR7j2qsjT",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token-2022",
+  "ext": [
+   "metadataPointer",
+   "tokenMetadata"
+  ],
+  "pairs": 7484,
+  "ok": 1,
+  "fee": "0.003",
+  "chain_rate": 0.0001,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "9nSjyykavwXGiryiaXe7ReaknN7qJwAbz7eRR7j2qsjT",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "DXwktt37xdYUAaB5KzCM7S1oFn8D9Nd1iNbKVAeWrGVY",
+  "pool_quote_vault": "7yMDKCSLLvr3zY77q557DVTwUXNpguqdg38KfgYjT6Q",
+  "mint_owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "mint_extensions": {
+   "metadataPointer": {
+    "authority": null,
+    "metadataAddress": "9nSjyykavwXGiryiaXe7ReaknN7qJwAbz7eRR7j2qsjT"
+   }
+  }
+ },
+ {
+  "group": "breaking",
+  "pool": "8xbmzDFSvnVWNqdgCV9jMeALxbpLDxvRPRX9V3FsDLZ9",
+  "mint": "FftPJzs8q19pnb6Mk29iYGXai6bhzgzfsECYXwHaRWzd",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token-2022",
+  "ext": [
+   "metadataPointer",
+   "tokenMetadata"
+  ],
+  "pairs": 5779,
+  "ok": 1,
+  "fee": "0.003",
+  "chain_rate": 0.0002,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "FftPJzs8q19pnb6Mk29iYGXai6bhzgzfsECYXwHaRWzd",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "AhTofc8e1P3uwtEqoEDZhdZPFGLm2tEEwhKdTfbusvJy",
+  "pool_quote_vault": "Fgjz5hCfCso2ChHUjUtp9bSzko9enDkSj5JGsZGzcq2b",
+  "mint_owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "mint_extensions": {
+   "metadataPointer": {
+    "authority": null,
+    "metadataAddress": "FftPJzs8q19pnb6Mk29iYGXai6bhzgzfsECYXwHaRWzd"
+   }
+  }
+ },
+ {
+  "group": "breaking",
+  "pool": "9iQASr2MGy1x1hkch3TwAMSkvjVDdmSoPbnGiuxpUSaE",
+  "mint": "EhSEWb3tTA8iCAGVDaL48f5NUroUtWEJ2hxE2muV3RTP",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token-2022",
+  "ext": [
+   "metadataPointer",
+   "tokenMetadata"
+  ],
+  "pairs": 5156,
+  "ok": 1,
+  "fee": "0.003",
+  "chain_rate": 0.0002,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "EhSEWb3tTA8iCAGVDaL48f5NUroUtWEJ2hxE2muV3RTP",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "DFnZXXrTXQW2kkqUjBMt8KvCcNYFtdpGis9ji5gWbvJ4",
+  "pool_quote_vault": "AHY9ePUqi8f3j6XyMG67fPx1qfspvfvWWNyQxU1Morac",
+  "mint_owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "mint_extensions": {
+   "metadataPointer": {
+    "authority": null,
+    "metadataAddress": "EhSEWb3tTA8iCAGVDaL48f5NUroUtWEJ2hxE2muV3RTP"
+   }
+  }
+ },
+ {
+  "group": "breaking",
+  "pool": "2zF6oqaCvEimchf8u5u5H8UFT4KdAzn1tRNwGgWifc24",
+  "mint": "FfT3wyay9kVUkFPRXiUkQSWy971ypfVJNBJAwt9jKF58",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token-2022",
+  "ext": [
+   "metadataPointer",
+   "tokenMetadata"
+  ],
+  "pairs": 5124,
+  "ok": 1,
+  "fee": "0.003",
+  "chain_rate": 0.0002,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "FfT3wyay9kVUkFPRXiUkQSWy971ypfVJNBJAwt9jKF58",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "DhXqiyXBBsdypZ5Xxrd6x1z46XoNCQ2mKiNaBfMqQusx",
+  "pool_quote_vault": "25wwJkcXYGQE3GPeH6F7J3CfpnSeriy221qa3NoRUYM8",
+  "mint_owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "mint_extensions": {
+   "metadataPointer": {
+    "authority": null,
+    "metadataAddress": "FfT3wyay9kVUkFPRXiUkQSWy971ypfVJNBJAwt9jKF58"
+   }
+  }
+ },
+ {
+  "group": "breaking",
+  "pool": "2FZ7Zt8ofK2C95sxn6RzxhMuBs81yihE1PYaZ5ndv1YU",
+  "mint": "Cf2csE9QWqamTjqWqWTqd55vQ54XnDqqCBzLv6bSRcW",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token",
+  "ext": [],
+  "pairs": 2454,
+  "ok": 0,
+  "fee": "0.003",
+  "chain_rate": 0.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "Cf2csE9QWqamTjqWqWTqd55vQ54XnDqqCBzLv6bSRcW",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "C83Xv4yjBtcovMnreCSMuPt8UhPUArpCzJ3X2uHYanac",
+  "pool_quote_vault": "B3D5Exfa7obgk1Z7rVxeNSTcqbsPLnPTGXQJ1vPwfutw",
+  "mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "mint_extensions": {}
+ },
+ {
+  "group": "breaking",
+  "pool": "7ZWYpPBfBtjQS6DdcGCm9UVSMgC17qYHc44K8Xu2ukn9",
+  "mint": "6hhod1M68NfcmjAtsX8m3GG5tNBjCgEAU8grFgzFXqw",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token",
+  "ext": [],
+  "pairs": 2202,
+  "ok": 0,
+  "fee": "0.003",
+  "chain_rate": 0.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "6hhod1M68NfcmjAtsX8m3GG5tNBjCgEAU8grFgzFXqw",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "13Nfm5KT4JxwcVKjgEq7pWGmsCdV4DsaydKJVfppB58j",
+  "pool_quote_vault": "5FCzCurtBrvViAJwTqmSJLmyLDutsiLfeoEyyx5uvJuK",
+  "mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "mint_extensions": {}
+ },
+ {
+  "group": "breaking",
+  "pool": "BZZLxAmXNJ1kA3EQN9kCAD5g3byJZverzFnvEmKpgiXH",
+  "mint": "ExCVDaYqPLkjiAMzbo9SyCuf41TNz1Esw4oZM2CYTL2Z",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token",
+  "ext": [],
+  "pairs": 1824,
+  "ok": 0,
+  "fee": "0.003",
+  "chain_rate": 0.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "ExCVDaYqPLkjiAMzbo9SyCuf41TNz1Esw4oZM2CYTL2Z",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "EwnMFAnGH1aacwzAtscxVzqpCzbmM25m95C79mdJXpRP",
+  "pool_quote_vault": "GcVG6UTGxf1LNmYFn6YPDQLuKQDgaFRfMd1wzekwaRKH",
+  "mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "mint_extensions": {}
+ },
+ {
+  "group": "breaking",
+  "pool": "9TpYkWuTvRvSPw6ZJ1UJVxNW4mgBuj7hG9MJvYd4rPb3",
+  "mint": "AB61YSKA8VfPa33mG1QNLVVip71Vpb4AfbasfAsiaNj",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token",
+  "ext": [],
+  "pairs": 1653,
+  "ok": 0,
+  "fee": "0.003",
+  "chain_rate": 0.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "AB61YSKA8VfPa33mG1QNLVVip71Vpb4AfbasfAsiaNj",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "GpSTrui9RoY6Dif7cViK5njihGXJPA31Z4ucEpQKm92x",
+  "pool_quote_vault": "9pfERAkupFfY5gSThyZhr5TdLJswaeJqgFnrwdjR9mLJ",
+  "mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "mint_extensions": {}
+ },
+ {
+  "group": "breaking",
+  "pool": "6n6AQtJb2MYQ2dAWnBsX92QANZkJfqYk2u5zwphArPXe",
+  "mint": "JYyenmZEFAnPwE4QQ4wedqg9Gs7WQ7qWqa9SwVqqVvF",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token",
+  "ext": [],
+  "pairs": 961,
+  "ok": 0,
+  "fee": "0.003",
+  "chain_rate": 0.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "So11111111111111111111111111111111111111112",
+  "onchain_quote_mint": "JYyenmZEFAnPwE4QQ4wedqg9Gs7WQ7qWqa9SwVqqVvF",
+  "token_is_onchain": "quote",
+  "pool_base_vault": "HphNNQ58EGMBoVkXhXDP9RkK79gGjC1x5E8AiZCfD9iL",
+  "pool_quote_vault": "9AaSM5rhoTNMPTPbDQeampbtpmYyyekGhSSj4idnfxKp",
+  "mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "mint_extensions": {}
+ },
+ {
+  "group": "chaining",
+  "pool": "Gf7sXMoP8iRw4iiXmJ1nq4vxcRycbGXy5RL8a8LnTd3v",
+  "mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token",
+  "ext": [],
+  "pairs": 688,
+  "ok": 688,
+  "fee": "0.003",
+  "chain_rate": 1.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+  "onchain_quote_mint": "So11111111111111111111111111111111111111112",
+  "token_is_onchain": "base",
+  "pool_base_vault": "nML7msD1MiJHxFvhv4po1u6C4KpWr64ugKqc75DMuD2",
+  "pool_quote_vault": "EjHirXt2bQd2DDNveagHHCWYzUwtY1iwNbBrV5j84e6j",
+  "mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "mint_extensions": {}
+ },
+ {
+  "group": "chaining",
+  "pool": "2uF4Xh61rDwxnG9woyxsVQP7zuA6kLFpb3NvnRQeoiSd",
+  "mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+  "quote": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+  "prog": "spl-token-2022",
+  "ext": [
+   "metadataPointer",
+   "tokenMetadata",
+   "transferHook"
+  ],
+  "pairs": 230,
+  "ok": 230,
+  "fee": "0.003",
+  "chain_rate": 1.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn",
+  "onchain_quote_mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+  "token_is_onchain": "base",
+  "pool_base_vault": "8TqK4PL3x7zWR2dNinr1LMi8Uf4vTRSFE2Ev1yYW9bhC",
+  "pool_quote_vault": "68Vdm7mQJ7RBxWioLVEUXbeTTpTtyiR1CL9vLRxmdr8t",
+  "mint_owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "mint_extensions": {
+   "transferHook": {
+    "authority": "DMdBa812dBW1CHVhmTyUyVcrBnSbZbfoFC7U14k4riH1",
+    "programId": null
+   },
+   "metadataPointer": {
+    "authority": null,
+    "metadataAddress": "pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn"
+   }
+  }
+ },
+ {
+  "group": "chaining",
+  "pool": "9qKxzRejsV6Bp2zkefXWCbGvg61c3hHei7ShXJ4FythA",
+  "mint": "2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token",
+  "ext": [],
+  "pairs": 22,
+  "ok": 22,
+  "fee": "0.003",
+  "chain_rate": 1.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "2zMMhcVQEXDtdE6vsFS7S7D5oUodfJHE8vd1gnBouauv",
+  "onchain_quote_mint": "So11111111111111111111111111111111111111112",
+  "token_is_onchain": "base",
+  "pool_base_vault": "Gjf3veaUaWk4eYdksHUXvXFGZDZmGAdTRhe2yTG26hbk",
+  "pool_quote_vault": "Fkq88cXY51ANFL7jXJivs3GX2YfTTTSsiRn4Vu9oMtWu",
+  "mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "mint_extensions": {}
+ },
+ {
+  "group": "chaining",
+  "pool": "92mq3BBST7wLjYTZ3Png1ce3CGdvn27JWFDHhTQd4HN5",
+  "mint": "G1huxQGFiWA6TBU2oqVBvxUVQEb5SskLTt9Zb14dYRk1",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token",
+  "ext": [],
+  "pairs": 18,
+  "ok": 18,
+  "fee": "0.003",
+  "chain_rate": 1.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "G1huxQGFiWA6TBU2oqVBvxUVQEb5SskLTt9Zb14dYRk1",
+  "onchain_quote_mint": "So11111111111111111111111111111111111111112",
+  "token_is_onchain": "base",
+  "pool_base_vault": "CEUKPtfu6zhcbDj9wDpoNmbFPy8AmQKuTwE9KDs445oq",
+  "pool_quote_vault": "5twr1WWx5uBfQEsJr12E3ToZ3X3dXArr7Y52orTu5u57",
+  "mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "mint_extensions": {}
+ },
+ {
+  "group": "chaining",
+  "pool": "GbyTnKNoSbBEuTt3W4ZKPjCNaFaFTRjYPNDVB1Cf8m8P",
+  "mint": "SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token",
+  "ext": [],
+  "pairs": 12,
+  "ok": 12,
+  "fee": "0.003",
+  "chain_rate": 1.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "SKRbvo6Gf7GondiT3BbTfuRDPqLWei4j2Qy2NPGZhW3",
+  "onchain_quote_mint": "So11111111111111111111111111111111111111112",
+  "token_is_onchain": "base",
+  "pool_base_vault": "44KcyJr6kHD5ejUrFe3Qep21vQamojLNSzck9HkVci8z",
+  "pool_quote_vault": "HppJXCNrYh7uunTtD9f7kAomAPyc8S6vbAnDVo3UNaz9",
+  "mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "mint_extensions": {}
+ },
+ {
+  "group": "chaining",
+  "pool": "bZQtd21MZAxTiJ4ZqB1jk9nzHTD1xRznGBCSfQWDXrm",
+  "mint": "C6oFsE8nXRDThzrMEQ5SxaNFGKoyyfWDDVPw37JKvPTe",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token",
+  "ext": [],
+  "pairs": 10,
+  "ok": 10,
+  "fee": "0.003",
+  "chain_rate": 1.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "C6oFsE8nXRDThzrMEQ5SxaNFGKoyyfWDDVPw37JKvPTe",
+  "onchain_quote_mint": "So11111111111111111111111111111111111111112",
+  "token_is_onchain": "base",
+  "pool_base_vault": "BWiaXgCwTVHSpP7nbRjTX8KmnDYbEfchfXBxYx2BpRfk",
+  "pool_quote_vault": "Bf6n2x35mLqi7VT5pkaKueqMXuEdMzyWWc3PX3k8og3P",
+  "mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "mint_extensions": {}
+ },
+ {
+  "group": "chaining",
+  "pool": "HiY74wmuxHpoVZJbVCqgSCArPWdGHN6u8KFbAJywFGGN",
+  "mint": "66LPmREAYBqPeyidL7LMW7RaJjKbfADbuUMsqatkpump",
+  "quote": "Bv1a7cEj5aRnJQhMw4kRQqAFesMSd5LwcDnUzq52BMmr",
+  "prog": "spl-token",
+  "ext": [],
+  "pairs": 8,
+  "ok": 8,
+  "fee": "0.003",
+  "chain_rate": 1.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "66LPmREAYBqPeyidL7LMW7RaJjKbfADbuUMsqatkpump",
+  "onchain_quote_mint": "Bv1a7cEj5aRnJQhMw4kRQqAFesMSd5LwcDnUzq52BMmr",
+  "token_is_onchain": "base",
+  "pool_base_vault": "76bdJMVzVRYLGMKEPNvp2DTrMmdmHnYffcYEXRDSZdac",
+  "pool_quote_vault": "F8UfguwWhTxUStTBbecfZBT1zoEv2HVCoZzhyW5XFM81",
+  "mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "mint_extensions": {}
+ },
+ {
+  "group": "chaining",
+  "pool": "5cgSraPsM8NYE13hJ36gi5jUQic5poQQH1KcMJg48gye",
+  "mint": "J9t6qN3t9ZDh2punTLeBfvR5fnszpEbhepAyLxQBYQTB",
+  "quote": "5tCju6YNxHq5zrA6tGndr6F7TK42mpUFmeE31cSFpump",
+  "prog": "spl-token",
+  "ext": [],
+  "pairs": 7,
+  "ok": 7,
+  "fee": "0.003",
+  "chain_rate": 1.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "J9t6qN3t9ZDh2punTLeBfvR5fnszpEbhepAyLxQBYQTB",
+  "onchain_quote_mint": "5tCju6YNxHq5zrA6tGndr6F7TK42mpUFmeE31cSFpump",
+  "token_is_onchain": "base",
+  "pool_base_vault": "CmLsZBW993WtHb5E2ZMzmcbD8AqnP86xG5Wgi2MHYWYz",
+  "pool_quote_vault": "AP7Sa5ifDFSPgd5D1GTsKmH4tSEvch5dcsHobkX67L32",
+  "mint_owner": "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+  "mint_extensions": {}
+ },
+ {
+  "group": "canonical",
+  "pool": "4XrZpAWStTEfctYpbyAypHUUaE6hJwB1WFH15GsJ47VF",
+  "mint": "4gJDPfoyRrphRwfm49iedjssAxpP4H8ujSHnZCVQpump",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token-2022",
+  "ext": [
+   "metadataPointer",
+   "tokenMetadata"
+  ],
+  "pairs": 21453,
+  "ok": 21453,
+  "fee": "0.0125",
+  "chain_rate": 1.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "4gJDPfoyRrphRwfm49iedjssAxpP4H8ujSHnZCVQpump",
+  "onchain_quote_mint": "So11111111111111111111111111111111111111112",
+  "token_is_onchain": "base",
+  "pool_base_vault": "3R9jM94nbgAVCG3Qf9Jdog3riDew6byYatgxdwL3AWVS",
+  "pool_quote_vault": "5VS9RVjJHEbD5NQjdn6YURsvqbAdKjGBm4qv6tqfKphH",
+  "mint_owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "mint_extensions": {
+   "metadataPointer": {
+    "authority": null,
+    "metadataAddress": "4gJDPfoyRrphRwfm49iedjssAxpP4H8ujSHnZCVQpump"
+   }
+  }
+ },
+ {
+  "group": "canonical",
+  "pool": "ArCmcURKeTGJ9f8uU7ybP2SeAZowMbdFqqLEtV2VM476",
+  "mint": "Bhe7zAmLTxsV2JiiibujUX4yHJbKjPFYTLSGTQUzpump",
+  "quote": "So11111111111111111111111111111111111111112",
+  "prog": "spl-token-2022",
+  "ext": [
+   "metadataPointer",
+   "tokenMetadata"
+  ],
+  "pairs": 19207,
+  "ok": 19207,
+  "fee": "0.0125",
+  "chain_rate": 1.0,
+  "pool_owner": "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+  "onchain_base_mint": "Bhe7zAmLTxsV2JiiibujUX4yHJbKjPFYTLSGTQUzpump",
+  "onchain_quote_mint": "So11111111111111111111111111111111111111112",
+  "token_is_onchain": "base",
+  "pool_base_vault": "7S5Tpe5SdZHrj5VxYM2FfCFongbvqYj4H3VweDab5Rtp",
+  "pool_quote_vault": "5caEqABD6qB68c3S63SbX1KvawHedqW9Ufutb2cMMdoG",
+  "mint_owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+  "mint_extensions": {
+   "metadataPointer": {
+    "authority": null,
+    "metadataAddress": "Bhe7zAmLTxsV2JiiibujUX4yHJbKjPFYTLSGTQUzpump"
+   }
+  }
+ }
+]
