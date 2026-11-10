@@ -116,6 +116,27 @@ export interface ZyrkClientService {
   events(afterSeq?: number): Effect.Effect<Json, RequestError>;
   /** Daily usage of the account. */
   measurements(): Effect.Effect<Json, RequestError>;
+  /** The webhook configuration (secrets masked) and its queue counts. */
+  webhook(): Effect.Effect<Json, RequestError>;
+  /** Sets the webhook; the first call returns the secret in clear (keep it). */
+  setWebhook(config: WebhookConfig): Effect.Effect<Json, RequestError>;
+  deleteWebhook(): Effect.Effect<Json, RequestError>;
+  /** New secret (returned in clear); the previous one also signs for 24 h. */
+  rotateWebhookSecret(
+    keepPreviousMs?: number,
+  ): Effect.Effect<Json, RequestError>;
+  /** Queues a `test` message. */
+  testWebhook(): Effect.Effect<Json, RequestError>;
+  /** Last delivery attempts, pending count, failed messages. */
+  webhookDeliveries(limit?: number): Effect.Effect<Json, RequestError>;
+}
+
+export interface WebhookConfig {
+  /** `https://` only. */
+  url: string;
+  /** Automatic alerts: `failed`, `limit` or failure codes like `cpu_limit`. */
+  events?: readonly string[];
+  enabled?: boolean;
 }
 
 const ServerError = Schema.Struct({
@@ -348,6 +369,23 @@ export const make = (config: ClientConfig): ZyrkClientService => {
         afterSeq === undefined ? "events" : `events?after_seq=${afterSeq}`,
       ),
     measurements: () => request("GET", "measurements"),
+    webhook: () => request("GET", "webhook"),
+    setWebhook: (config) => request("PUT", "webhook", config),
+    deleteWebhook: () => request("DELETE", "webhook"),
+    rotateWebhookSecret: (keepPreviousMs) =>
+      request(
+        "POST",
+        "webhook/rotate",
+        keepPreviousMs === undefined ? {} : { keepPreviousMs },
+      ),
+    testWebhook: () => request("POST", "webhook/test", {}),
+    webhookDeliveries: (limit) =>
+      request(
+        "GET",
+        limit === undefined
+          ? "webhook/deliveries"
+          : `webhook/deliveries?limit=${limit}`,
+      ),
   };
 };
 
@@ -471,5 +509,26 @@ export class FunctionsClient {
   }
   measurements(signal?: AbortSignal): Promise<Json> {
     return runPromise(this.client.measurements(), signal);
+  }
+  webhook(signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.webhook(), signal);
+  }
+  setWebhook(config: WebhookConfig, signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.setWebhook(config), signal);
+  }
+  deleteWebhook(signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.deleteWebhook(), signal);
+  }
+  rotateWebhookSecret(
+    keepPreviousMs?: number,
+    signal?: AbortSignal,
+  ): Promise<Json> {
+    return runPromise(this.client.rotateWebhookSecret(keepPreviousMs), signal);
+  }
+  testWebhook(signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.testWebhook(), signal);
+  }
+  webhookDeliveries(limit?: number, signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.webhookDeliveries(limit), signal);
   }
 }

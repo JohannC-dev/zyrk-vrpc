@@ -57,7 +57,7 @@ pub struct Charge {
 }
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 /// The process-wide store behind a mutex: one connection, one writer.
@@ -162,6 +162,7 @@ impl Store {
               pruned INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);",
         )?;
+        conn.execute_batch(crate::webhooks::SCHEMA)?;
         if version == 1 {
             // A workflow's order was MIN(rowid) of its jobs: keep it, stored.
             conn.execute_batch(

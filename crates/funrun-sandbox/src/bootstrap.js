@@ -338,6 +338,9 @@
       invoke,
       log: (value) => call({ Log: { value: value === undefined ? null : value } }),
       emit: (value) => call({ Emit: { value: value === undefined ? null : value } }),
+      webhook: freeze({
+        send: (payload) => call({ WebhookSend: { payload: payload === undefined ? null : payload } }),
+      }),
     });
     return (async () => {
       const value = await invoke(functionName, parse(argsText));

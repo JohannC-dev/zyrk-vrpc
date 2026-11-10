@@ -282,6 +282,23 @@ export default defineProgram({
 - `ctx.state.get/set/delete` (32 MiB per program), `ctx.subscriptions.set/remove`,
   `ctx.invoke`, `ctx.emit`, `ctx.log`. Limits per execution: 10 s CPU, 60 s
   wall, 256 MiB heap, 64 KiB output, bundle ≤ 1 MiB.
+- **Webhooks** (push to your bot, no polling, outside the 60 req/min):
+  `await ctx.webhook.send(payload)` (JSON ≤ 16 KiB, counted in the 64 KiB
+  output, 32 per execution) queues it at once → `{id, seq}`. Configure with
+  `PUT /v1/functions/webhook {url: "https://…", events?: ["failed","limit","cpu_limit"…]}`
+  (first call returns the secret), `GET`/`DELETE /v1/functions/webhook`,
+  `POST /v1/functions/webhook/rotate` (old secret valid 24 h more),
+  `POST /v1/functions/webhook/test`, `GET /v1/functions/webhook/deliveries`
+  (CLI: `zyrk webhook set|get|test|deliveries|rotate|delete`). Each POST has
+  `x-zyrk-signature: t=<unix>,v1=<hex>` = HMAC-SHA256(secret, t + "." + raw body),
+  `x-zyrk-id`, `x-zyrk-seq`; body `{id, seq, type, createdAt, executionId,
+  attempt, index, data}`. Verify with `verifyWebhook(secret, headers, rawBody,
+  {toleranceSec: 300})` from `@johannc-dev/zyrk/webhook`. Dedup on `id`
+  (at least once); `seq` +1 per account (a gap = a message given up); ordered
+  per account (next waits for 2xx or give-up); retries on timeout (5 s), 408,
+  429, 5xx with backoff for 24 h; 3xx/4xx fail at once. Private/internal
+  addresses are refused. Errors: `webhook_not_configured`,
+  `webhook_queue_full` (1000 pending), `webhook_limit`, `webhook_payload_too_large`.
 - HTTP without SDK, under `/v1/functions/`: `PUT programs/{prog}` `{code, force}`,
   `POST programs/{prog}/invoke` `{function, args, requestId}` → `{id}`,
   `GET executions/{id}`, `POST executions/{id}/ack`, `POST executions/{id}/cancel`.

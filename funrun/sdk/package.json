@@ -27,6 +27,7 @@
     "./errors": "./dist/errors.js",
     "./build": "./dist/build.js",
     "./limits": "./dist/limits.js",
+    "./webhook": "./dist/webhook.js",
     "./globals": {
       "types": "./dist/globals.d.ts"
     }

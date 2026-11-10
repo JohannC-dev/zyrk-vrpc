@@ -202,6 +202,9 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
     if !same(supplied, &api.expected) {
         return Ok(reply(401, json!({"error": "unauthorized"})));
     }
+    if path.first() == Some(&"internal") {
+        return internal(api, &parts.method, &path, request_body, deadline).await;
+    }
     let account = parts
         .headers
         .get("x-functions-account")
@@ -246,6 +249,9 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
         (Some("measurements"), 2) if method == Method::GET => {
             return Ok(reply(200, engine.db.tx(|s| s.measurements(&account))?));
         }
+        (Some("webhook"), _) => {
+            return webhook(api, &account, &method, &path, query, request_body, deadline).await;
+        }
         (Some("programs"), _) => {
             return programs(api, &account, &method, &path, request_body, deadline).await;
         }
@@ -277,6 +283,134 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
         _ => {}
     }
     Ok(reply(404, json!({"error": "not_found"})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LeaseBody {
+    #[serde(default)]
+    wait_ms: u64,
+    #[serde(default)]
+    max: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RotateBody {
+    #[serde(default)]
+    keep_previous_ms: Option<i64>,
+}
+
+/// Routes of the gateway's webhook deliverer (service token, no account).
+async fn internal(
+    api: &Api,
+    method: &Method,
+    path: &[&str],
+    request_body: Body,
+    deadline: Instant,
+) -> Result<Response> {
+    let engine = &api.engine;
+    let options = &engine.options.webhook;
+    match (path, method) {
+        (["internal", "webhooks", "lease"], &Method::POST) => {
+            let payload: LeaseBody = body(api, request_body, deadline).await?;
+            // Under the HTTP request timeout of both sides.
+            let wait = Duration::from_millis(payload.wait_ms.min(10_000));
+            let max = payload.max.unwrap_or(64).clamp(1, 256);
+            let leases = crate::webhooks::lease_wait(&engine.db, options, max, wait).await?;
+            Ok(reply(200, json!({"messages": leases})))
+        }
+        (["internal", "webhooks", "result"], &Method::POST) => {
+            let report: crate::webhooks::Report = body(api, request_body, deadline).await?;
+            let current = engine
+                .db
+                .tx(|s| s.record_webhook(&report, options, now_ms()))?;
+            Ok(reply(200, json!({"recorded": current})))
+        }
+        _ => Ok(reply(404, json!({"error": "not_found"}))),
+    }
+}
+
+/// `/v1/webhook` (the user's `/v1/functions/webhook`).
+#[allow(clippy::too_many_arguments)]
+async fn webhook(
+    api: &Api,
+    account: &str,
+    method: &Method,
+    path: &[&str],
+    query: &str,
+    request_body: Body,
+    deadline: Instant,
+) -> Result<Response> {
+    let engine = &api.engine;
+    let options = &engine.options.webhook;
+    let not_configured = || reply(404, json!({"error": "webhook_not_configured"}));
+    match (path.get(2).copied(), path.len(), method) {
+        (None, 2, &Method::GET) => Ok(reply(
+            200,
+            engine.db.tx(|s| s.webhook_config(account, now_ms()))?,
+        )),
+        (None, 2, &Method::PUT) => {
+            let payload: crate::webhooks::ConfigBody = body(api, request_body, deadline).await?;
+            Ok(reply(
+                200,
+                engine
+                    .db
+                    .tx(|s| s.put_webhook(account, &payload, options, now_ms()))?,
+            ))
+        }
+        (None, 2, &Method::DELETE) => {
+            if engine.db.tx(|s| s.delete_webhook(account))? {
+                Ok(reply(200, json!({"ok": true})))
+            } else {
+                Ok(not_configured())
+            }
+        }
+        (Some("rotate"), 3, &Method::POST) => {
+            let payload: RotateBody = body(api, request_body, deadline).await?;
+            match engine
+                .db
+                .tx(|s| s.rotate_webhook(account, payload.keep_previous_ms, options, now_ms()))?
+            {
+                Some(config) => Ok(reply(200, config)),
+                None => Ok(not_configured()),
+            }
+        }
+        (Some("test"), 3, &Method::POST) => {
+            let queued = engine.db.tx(|s| {
+                s.enqueue_webhook(
+                    account,
+                    "test",
+                    None,
+                    None,
+                    json!({"message": "Test message from Zyrk hosted functions"}),
+                    options,
+                    now_ms(),
+                )
+            })?;
+            match queued {
+                Some((id, seq)) => Ok(reply(202, json!({"id": id, "seq": seq}))),
+                None => Ok(not_configured()),
+            }
+        }
+        (Some("deliveries"), 3, &Method::GET) => {
+            let mut limit = 50u32;
+            for pair in query.split('&') {
+                if let Some(value) = pair.strip_prefix("limit=") {
+                    limit = value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| (1..=100).contains(n))
+                        .ok_or_else(|| invalid("limit", "expected 1 to 100"))?;
+                }
+            }
+            Ok(reply(
+                200,
+                engine.db.tx(|s| s.webhook_deliveries(account, limit))?,
+            ))
+        }
+        _ => Ok(reply(404, json!({"error": "not_found"}))),
+    }
 }
 
 async fn programs(

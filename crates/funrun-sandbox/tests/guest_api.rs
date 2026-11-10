@@ -171,7 +171,8 @@ fn context_has_the_sdk_shape() {
             "state": { "get": "function", "set": "function", "delete": "function" },
             "jobs": { "start": "function", "wait": "function", "result": "function", "continue": "function" },
             "subscriptions": { "set": "function", "remove": "function" },
-            "invoke": "function", "log": "function", "emit": "function"
+            "invoke": "function", "log": "function", "emit": "function",
+            "webhook": { "send": "function" }
         })
     );
     assert_eq!(

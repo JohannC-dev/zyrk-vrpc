@@ -797,6 +797,121 @@ quelques centaines de millisecondes. Au-delà de 30 s, l'exécution s'arrête
 avec `read_time_limit` (`limit`) ; une lecture déjà commencée se termine
 d'abord. La durée (60 s) borne toujours le tout.
 
+## Webhooks
+
+Un programme peut pousser une décision vers votre bot **tout de suite**, sans
+que le bot interroge l'API (et sans consommer ses 60 requêtes/minute) :
+
+```ts
+async onTrade(ctx, args) {
+  if (shouldBuy(args)) await ctx.webhook.send({ action: "buy", mint: args.mint });
+}
+```
+
+`ctx.webhook.send(payload)` met le message en file **dès l'appel** (pas à la fin
+de l'exécution) et répond `{ id, seq }`. Le sandbox reste sans réseau : funrun
+écrit le message dans sa base SQLite, et c'est le gateway (hors du réseau
+interne) qui fait l'appel HTTP sortant.
+
+### Configurer
+
+```sh
+zyrk webhook set https://bot.example.com/zyrk --events failed,limit   # affiche le secret une seule fois
+zyrk webhook test          # message de test
+zyrk webhook deliveries    # dernières tentatives, en attente, échecs
+zyrk webhook rotate        # nouveau secret ; l'ancien reste valable 24 h
+zyrk webhook get | delete
+```
+
+Ou en HTTP, avec la clé d'API : `PUT /v1/functions/webhook`
+`{url, events?, enabled?}`, `GET /v1/functions/webhook`,
+`DELETE /v1/functions/webhook`, `POST /v1/functions/webhook/rotate`
+`{keepPreviousMs?}`, `POST /v1/functions/webhook/test`,
+`GET /v1/functions/webhook/deliveries?limit=50`.
+
+- `url` : `https://` uniquement.
+- `events` : alertes automatiques, en plus de `ctx.webhook.send` :
+  `failed` (tout échec définitif d'une exécution), `limit` (échecs de type
+  limite), ou un code précis (`cpu_limit`, `read_time_limit`, …). Message de
+  type `execution.failed` ou `execution.limit`, `data = { error }`. Par défaut :
+  aucune.
+
+### Recevoir
+
+Chaque message est un `POST` JSON :
+
+```json
+{"id":"wh_…","seq":42,"type":"send","createdAt":1794300000000,
+ "executionId":"…","attempt":1,"index":0,"program":"bot","function":"onTrade",
+ "data":{"action":"buy","mint":"…"}}
+```
+
+En-têtes : `x-zyrk-signature: t=<unix>,v1=<hex>` (HMAC-SHA256 du texte
+`t + "." + corps` avec votre secret ; deux `v1` pendant une rotation),
+`x-zyrk-id`, `x-zyrk-seq`, `x-zyrk-delivery-attempt`.
+
+```ts
+import { verifyWebhook } from "@johannc-dev/zyrk/webhook";
+
+app.post("/zyrk", express.raw({ type: "application/json" }), (req, res) => {
+  const msg = verifyWebhook(process.env.ZYRK_WEBHOOK_SECRET!, req.headers, req.body, { toleranceSec: 300 });
+  if (seen.has(msg.id)) return res.sendStatus(200); // déjà traité
+  seen.add(msg.id);
+  handle(msg.data);
+  res.sendStatus(200);
+});
+```
+
+Répondez `2xx` vite (moins de 5 s) : c'est l'accusé de réception.
+
+### Garanties
+
+- **Signature** HMAC-SHA256, horodatée (refusez au-delà de 5 minutes).
+- **`id` unique** par message, identique à chaque nouvelle tentative de
+  livraison : dédupliquez dessus (livraison *au moins une fois*).
+- **`seq`** croît de 1 par compte. Un trou = un message abandonné (visible dans
+  `deliveries`).
+- **Ordre par compte** : le message suivant attend que le précédent soit
+  acquitté ou abandonné. Un récepteur lent ou en panne retarde donc tous les
+  messages du compte (alternative non retenue : ordre par programme, ou sans
+  ordre avec `seq` seulement — à demander si la latence devient un problème).
+- **Exécution réessayée** : elle renvoie ses messages avec un `attempt` plus
+  grand ; `executionId` + `index` les relient.
+- **Nouvelles tentatives** sur délai dépassé (5 s), erreur réseau, `408`, `429`
+  (`Retry-After` respecté) et `5xx`, avec attente exponentielle (1 s, 2 s, 4 s…,
+  1 h au plus, avec aléa) pendant 24 h ; puis le message est marqué en échec.
+  Une autre réponse (`3xx`, `4xx`) est un échec immédiat. Les redirections ne
+  sont pas suivies.
+- **Durable** : la file est dans la base de funrun et survit à un redémarrage.
+
+### Limites
+
+| Ressource                    | Limite                                         |
+| ---------------------------- | ---------------------------------------------- |
+| Taille d'un message          | 16 KiB de JSON, compté dans les 64 KiB de sortie (+256 octets) |
+| Envois                       | 32 par exécution (`webhook_limit`)             |
+| File                         | 1 000 messages en attente par compte (`webhook_queue_full`) |
+| Débit de livraison           | 20 par seconde par compte (rafale 40)          |
+| Journal                      | 100 dernières tentatives, 100 échecs gardés    |
+
+Erreurs de `send` : `webhook_not_configured`, `webhook_payload_too_large`,
+`webhook_limit`, `webhook_queue_full` (toutes rattrapables ; non rattrapées,
+l'exécution échoue avec ce code).
+
+### Sécurité (gateway)
+
+Le gateway résout le nom, refuse toute adresse privée, loopback, link-local
+(métadonnées cloud), CGNAT, multicast, réservée ou Docker (IPv4, IPv6 et IPv4
+encapsulée), puis se connecte à **l'adresse vérifiée** (pas de seconde
+résolution : pas de DNS rebinding). Pas de proxy, pas de redirection, lecture de
+la réponse plafonnée à 4 KiB, délai total 5 s. Plages supplémentaires :
+`:webhook_blocked_cidrs`. Le secret est stocké en clair dans la base de funrun
+(il faut le connaître pour signer).
+
+Côté exploitation, `Store::webhook_summary` donne par compte les messages en
+attente, en échec et l'âge du plus ancien (point d'accroche pour le snapshot
+admin).
+
 ## Client, CLI et flux
 
 ### CLI
@@ -814,6 +929,7 @@ d'abord. La durée (60 s) borne toujours le tout.
 | `zyrk programs` / `inspect <program>` / `executions <program>` | lister, détailler                                  |
 | `zyrk pause` / `resume <program>`                              | suspendre / reprendre les livraisons               |
 | `zyrk measurements`                                            | consommation du compte                             |
+| `zyrk webhook set <url> [--events …]` / `get` / `test` / `deliveries` / `rotate` / `delete` | webhook du compte ([Webhooks](#webhooks)) |
 
 ### Client
 
@@ -821,7 +937,8 @@ d'abord. La durée (60 s) borne toujours le tout.
 (service [Effect](https://effect.website) 4, mêmes méthodes, erreurs typées) :
 `deploy`, `programs`, `inspect`, `pause`, `executions`, `start`, `execution`,
 `result`, `wait`, `waitAll`, `run`, `acknowledge`, `cancel`, `events`,
-`measurements`.
+`measurements`, `webhook`, `setWebhook`, `deleteWebhook`,
+`rotateWebhookSecret`, `testWebhook`, `webhookDeliveries`.
 
 ```ts
 import { FunctionsClient } from "@johannc-dev/zyrk/client";

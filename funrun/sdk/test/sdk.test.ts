@@ -205,6 +205,8 @@ test("types: a full 0.2 program type-checks", async () => {
           await ctx.state.set("k", { n: results.length, maybe: undefined });
           await ctx.subscriptions.set("t", { function: "on", trigger: { kind: "trade", wallet: "w" }, recovery: "latest" });
           await ctx.emit({ totals });
+          const sent: { id: string; seq: number } = await ctx.webhook.send({ totals });
+          void sent;
           console.log(new TextEncoder().encode("x"), structuredClone({ a: 1 }));
           crypto.getRandomValues(new Uint8Array(4));
           return ctx.jobs.continue({ cursor: ctx.execution.workflow });

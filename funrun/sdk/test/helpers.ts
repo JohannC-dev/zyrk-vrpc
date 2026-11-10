@@ -122,6 +122,7 @@ export interface FakeWorld {
   trades: Row[];
   state?: Map<string, Json>;
   emitted?: Json[];
+  webhooks?: Json[];
 }
 
 /**
@@ -206,6 +207,13 @@ export async function runFunction(
       json(await program.functions[name]!(ctx, json(a))),
     log: async () => {},
     emit: async (value) => void emitted.push(json(value)),
+    webhook: {
+      send: async (payload) => {
+        const webhooks = (world.webhooks ??= []);
+        webhooks.push(json(payload));
+        return { id: `wh_${webhooks.length}`, seq: webhooks.length };
+      },
+    },
   };
   return json(await program.functions[fn]!(ctx, args));
 }

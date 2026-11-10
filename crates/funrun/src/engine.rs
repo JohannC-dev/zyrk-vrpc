@@ -132,6 +132,7 @@ impl Engine {
     fn recover(&self) -> Result<()> {
         let now = now_ms();
         self.db.tx(|s| {
+            s.release_webhook_leases()?;
             for job in s.active_jobs()? {
                 if job.status == JobStatus::Running {
                     policy::fail_job(

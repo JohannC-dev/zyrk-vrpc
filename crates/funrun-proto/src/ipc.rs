@@ -259,6 +259,11 @@ pub enum HostOp {
     Emit {
         value: Value,
     },
+    /// `ctx.webhook.send`: queued for delivery at once (not at commit),
+    /// answered with `{ id, seq }`.
+    WebhookSend {
+        payload: Value,
+    },
 }
 
 /// A failed op. Guest code receives it as an error with `code`; uncaught, it

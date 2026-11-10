@@ -121,6 +121,80 @@ const timeoutOf = (value: Option.Option<number>) =>
     onSome: (timeoutMs) => ({ timeoutMs }),
   });
 
+const webhook = Command.make("webhook").pipe(
+  Command.withDescription(
+    "Outbound webhook of the account: configuration, test, delivery log",
+  ),
+  Command.withSubcommands([
+    Command.make("get", {}, () => withClient((c) => c.webhook())).pipe(
+      Command.withDescription("Show the configuration (secrets masked)"),
+    ),
+    Command.make(
+      "set",
+      {
+        url: Argument.String("url").pipe(
+          Argument.withDescription("https:// URL of your receiver"),
+        ),
+        events: Flag.String("events").pipe(
+          Flag.withDescription(
+            "Automatic alerts, comma separated: failed, limit, cpu_limit…",
+          ),
+          Flag.withDefault(""),
+        ),
+        disabled: Flag.Boolean("disabled").pipe(
+          Flag.withDescription("Keep the configuration but deliver nothing"),
+          Flag.withDefault(false),
+        ),
+      },
+      (input) =>
+        withClient((c) =>
+          c.setWebhook({
+            url: input.url,
+            events: input.events
+              .split(",")
+              .map((e) => e.trim())
+              .filter((e) => e !== ""),
+            enabled: !input.disabled,
+          }),
+        ),
+    ).pipe(
+      Command.withDescription(
+        "Set the URL and alerts; the first time prints the secret (keep it)",
+      ),
+    ),
+    Command.make("rotate", {}, () =>
+      withClient((c) => c.rotateWebhookSecret()),
+    ).pipe(
+      Command.withDescription(
+        "New secret (printed); the previous one stays valid for 24 h",
+      ),
+    ),
+    Command.make("test", {}, () => withClient((c) => c.testWebhook())).pipe(
+      Command.withDescription("Send a test message"),
+    ),
+    Command.make(
+      "deliveries",
+      {
+        limit: Flag.Int("limit").pipe(
+          Flag.withDescription("Attempts to show (1 to 100)"),
+          Flag.optional,
+        ),
+      },
+      (input) =>
+        withClient((c) =>
+          c.webhookDeliveries(Option.getOrUndefined(input.limit)),
+        ),
+    ).pipe(
+      Command.withDescription(
+        "Last delivery attempts (status, latency, error) and pending count",
+      ),
+    ),
+    Command.make("delete", {}, () => withClient((c) => c.deleteWebhook())).pipe(
+      Command.withDescription("Remove the webhook and its queued messages"),
+    ),
+  ]),
+);
+
 const zyrk = Command.make("zyrk").pipe(
   Command.withDescription(
     "Zyrk hosted functions (SDK 0.2). Environment: TH_API_URL, TH_API_KEY. Install npm dependencies locally; the service receives only the bundle.",
@@ -219,6 +293,7 @@ const zyrk = Command.make("zyrk").pipe(
     Command.make("measurements", {}, () =>
       withClient((c) => c.measurements()),
     ).pipe(Command.withDescription("Daily usage of the account")),
+    webhook,
   ]),
 );
 
