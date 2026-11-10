@@ -89,6 +89,30 @@ realized PnL −0.548939614.
   "hour:line:op"` too. Only an archive import that renumbered a live hour's
   lines into `_archiveLine` would make the two differ.
 
+### Decided after launch (2026-11-09)
+
+- **History reads are not guest CPU.** Reads run in-process on the
+  execution's worker thread (zstd decompression, ~60 ms per hour of an
+  active wallet): counted in `cpu_ms`, a 7-day read hit the 10 s limit while
+  the user's code took 150 ms. The worker measures its thread CPU inside every
+  `HistoryReader` call (`watchdog::ReadClock`); guest `cpu_ms` = thread CPU −
+  read time. Reads are not free: they have their own limits,
+  `ExecLimits::read_ms` (30 s, `read_time_limit`, Limit) and
+  `AccountLimits::workflow_read_ms` (180 s), are reported in
+  `Usage::read_ms` (`readMs` on executions and daily measurements) and
+  charged/settled on the workflow like CPU. The watchdog checks both every
+  tick (the read in progress counted); a reader call already started
+  finishes (it is bounded to one hour or one page), the next one is refused.
+  Wall time still bounds everything.
+- **Workflow budgets are reserved by share.** Reserving the full
+  per-execution limits (10 s CPU, 256 MiB) let only a parent and 3 children
+  of a workflow run at once. An attempt now reserves, for CPU, read bytes and
+  read time each, `min(exec_limit, max(remaining / parallel_executions,
+  exec_limit / 4), remaining)` and runs with that as its limits; it is
+  refused (`workflow_budget_exhausted`) only when a budget is exhausted. The
+  unused part is refunded when the attempt is settled. With default limits a
+  parent and 7 children are all admitted.
+
 ## Layout
 
 | Path | What |
@@ -158,7 +182,9 @@ realized PnL −0.548939614.
   process are dropped, failure codes must be short `[a-z0-9_]` words
   (otherwise `sandbox_error`), messages are truncated, manifests re-validated,
   and every usage number is clamped (CPU ≤ its own wall clock and the
-  reservation, reads ≤ the limit it passed, finite, non-negative).
+  reservation, read time ≤ wall clock − CPU and the reservation, reads ≤ the
+  limit it passed, finite, non-negative). `Usage` also gains `read_ms` (CPU
+  spent serving history reads, not in `cpu_ms`).
 
 ### Guest API
 
@@ -268,8 +294,8 @@ v1 behaviours dropped or changed on purpose:
 - **Global queue of 1,000** → `AccountLimits::queued_executions` per account.
   **Global concurrency 4** → `FUNRUN_MAX_RUNNING` plus 8 per account.
 - **Read metering in the orchestrator** → reads happen in the sandbox; the
-  orchestrator reserves `min(read_bytes, workflow remainder)` at admission and
-  settles it against the (clamped) reported usage.
+  orchestrator reserves a share of the workflow remainder at admission (see
+  decisions) and settles it against the (clamped) reported usage.
 - **Lease recovery gap after every restart** → leases are persisted.
 - **Per-attempt RSS sampling** → per account process (cgroup `memory.max`,
   watchdog fallback): going over fails every execution of the process with

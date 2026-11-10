@@ -222,7 +222,10 @@ ne la déploie pas.
    | `FUNRUN_ACCOUNT_PARALLEL` (8) | exécutions en même temps pour un compte (2 à 64) |
    | `FUNRUN_ACCOUNT_QUEUED` (1000) | exécutions en file pour un compte |
    | `FUNRUN_WORKFLOW_CPU_MS` (60000) | CPU total d'un workflow, enfants compris |
-   | `FUNRUN_EXEC_CPU_MS` (10000) | CPU d'une exécution |
+   | `FUNRUN_WORKFLOW_READ_MS` (180000) | temps de lecture d'historique d'un workflow (CPU passé à servir les lectures), enfants compris |
+   | `FUNRUN_WORKFLOW_READ_MB` (1024) | volume d'historique lu par un workflow, enfants compris |
+   | `FUNRUN_EXEC_CPU_MS` (10000) | CPU d'une exécution, lectures d'historique non comprises |
+   | `FUNRUN_EXEC_READ_MS` (30000) | temps de lecture d'historique d'une exécution |
    | `FUNRUN_EXEC_WALL_MS` (60000) | durée d'une exécution (≥ CPU) |
    | `FUNRUN_EXEC_HEAP_MB` (256) | mémoire JavaScript d'une exécution |
    | `FUNRUN_MEM_LIMIT` (6g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |

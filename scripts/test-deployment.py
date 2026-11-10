@@ -57,6 +57,7 @@ assert required == {'FUNRUN_SHA', 'FUNCTIONS_TOKEN', 'INTERNAL_TOKEN'}, required
 tunables = set(re.findall(r'\$\{([A-Z_]+):-', compose_text))
 assert tunables == {'FUNRUN_MAX_SANDBOXES', 'FUNRUN_MAX_RUNNING', 'FUNRUN_SANDBOX_RSS_BYTES', 'FUNRUN_SANDBOX_IDLE_MS',
                     'FUNRUN_ACCOUNT_PARALLEL', 'FUNRUN_ACCOUNT_QUEUED', 'FUNRUN_WORKFLOW_CPU_MS', 'FUNRUN_EXEC_CPU_MS',
+                    'FUNRUN_WORKFLOW_READ_MS', 'FUNRUN_WORKFLOW_READ_MB', 'FUNRUN_EXEC_READ_MS',
                     'FUNRUN_EXEC_WALL_MS', 'FUNRUN_EXEC_HEAP_MB', 'FUNRUN_MEM_LIMIT', 'FUNRUN_CPUS'}, tunables
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']

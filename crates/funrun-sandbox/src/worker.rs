@@ -22,7 +22,9 @@ use crate::codes;
 use crate::engine::{BufferBudget, buffer_allocator};
 use crate::frame::Outbox;
 use crate::natives;
-use crate::watchdog::{Running, StopReason, Watchdog, clock_ns, current_thread_clock};
+use crate::watchdog::{
+    Limits, ReadClock, Running, StopReason, Watchdog, clock_ns, current_thread_clock,
+};
 
 /// `ctx.invoke` nesting, as in v1.
 pub const MAX_INVOKE_DEPTH: u32 = 32;
@@ -234,6 +236,9 @@ pub struct ExecState {
     pub read_bytes: u64,
     pub read_calls: u64,
     pub read_over: bool,
+    /// CPU time spent inside `HistoryReader` calls (shared with the
+    /// watchdog): it counts in `read_ms`, not in `cpu_ms`.
+    pub reads: Arc<ReadClock>,
     /// Array buffer budget of the isolate: natives charge the buffers they
     /// hand to the guest (history columns, `TextEncoder`) to it.
     pub budget: Arc<BufferBudget>,
@@ -253,14 +258,19 @@ fn run_execution(
     let clock = current_thread_clock();
     let cpu0 = clock_ns(clock);
     let limits = &request.limits;
-    let usage = |state: Option<&ExecState>, peak: u64, output_bytes: u64| Usage {
-        cpu_ms: clock_ns(clock).saturating_sub(cpu0) as f64 / 1e6,
-        wall_ms: started.elapsed().as_secs_f64() * 1e3,
-        read_bytes: state.map_or(0, |s| s.read_bytes),
-        read_calls: state.map_or(0, |s| s.read_calls),
-        host_ops: state.map_or(0, |s| s.host_ops),
-        peak_heap_bytes: peak,
-        output_bytes,
+    let usage = |state: Option<&ExecState>, peak: u64, output_bytes: u64| {
+        let read_ns = state.map_or(0, |s| s.reads.ns());
+        let cpu_ns = clock_ns(clock).saturating_sub(cpu0).saturating_sub(read_ns);
+        Usage {
+            cpu_ms: cpu_ns as f64 / 1e6,
+            read_ms: read_ns as f64 / 1e6,
+            wall_ms: started.elapsed().as_secs_f64() * 1e3,
+            read_bytes: state.map_or(0, |s| s.read_bytes),
+            read_calls: state.map_or(0, |s| s.read_calls),
+            host_ops: state.map_or(0, |s| s.host_ops),
+            peak_heap_bytes: peak,
+            output_bytes,
+        }
     };
     let args_text = match serde_json::to_string(&request.args) {
         Ok(text) => text,
@@ -288,6 +298,7 @@ fn run_execution(
     .to_string();
 
     let engine_ref = Engine::ready(engine, limits.heap_bytes);
+    let reads = Arc::new(ReadClock::new());
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Run,
         exec: request.execution.id.clone(),
@@ -300,12 +311,17 @@ fn run_execution(
         read_bytes: 0,
         read_calls: 0,
         read_over: false,
+        reads: reads.clone(),
         budget: engine_ref.budget.clone(),
     }));
     let running = Arc::new(Running::new(
         request.execution.id.clone(),
-        limits.cpu_ms,
-        limits.wall_ms,
+        Limits {
+            cpu_ms: limits.cpu_ms,
+            read_ms: limits.read_ms,
+            wall_ms: limits.wall_ms,
+        },
+        reads,
         engine_ref.isolate.thread_safe_handle(),
         tx.clone(),
     ));
@@ -384,6 +400,13 @@ fn run_execution(
     (outcome, usage)
 }
 
+pub fn read_time_failure(limits: &ExecLimits) -> Failure {
+    codes::limit(
+        codes::READ_TIME_LIMIT,
+        format!("History read time limit of {} ms exceeded", limits.read_ms),
+    )
+}
+
 fn memory_failure(limits: &ExecLimits) -> Failure {
     codes::limit(
         codes::MEMORY_LIMIT,
@@ -404,6 +427,7 @@ fn load_bundle(
     limits: &ExecLimits,
 ) -> Result<Manifest, Failure> {
     let engine_ref = Engine::ready(engine, limits.heap_bytes);
+    let reads = Arc::new(ReadClock::new());
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Load,
         exec: String::new(),
@@ -416,12 +440,18 @@ fn load_bundle(
         read_bytes: 0,
         read_calls: 0,
         read_over: false,
+        reads: reads.clone(),
         budget: engine_ref.budget.clone(),
     }));
     let running = Arc::new(Running::new(
         format!("load:{}", bundle.hash),
-        LOAD_CPU_MS,
-        limits.wall_ms.min(LOAD_CPU_MS * 4),
+        Limits {
+            cpu_ms: LOAD_CPU_MS,
+            // Reads are refused at load.
+            read_ms: 0,
+            wall_ms: limits.wall_ms.min(LOAD_CPU_MS * 4),
+        },
+        reads,
         engine_ref.isolate.thread_safe_handle(),
         tx.clone(),
     ));
@@ -754,6 +784,7 @@ pub fn stop_failure(reason: StopReason, limits: &ExecLimits) -> Failure {
             codes::CPU_LIMIT,
             format!("CPU time limit of {} ms exceeded", limits.cpu_ms),
         ),
+        StopReason::ReadTime => read_time_failure(limits),
         StopReason::Wall => codes::limit(
             codes::WALL_LIMIT,
             format!("Wall time limit of {} ms exceeded", limits.wall_ms),

@@ -304,8 +304,16 @@ Un `JobResult` vaut :
 - Les reprises (`ctx.jobs.continue`) sont suivies : `id` reste celui que vous
   avez reçu, le statut est celui de la dernière exécution de la chaîne.
 - 32 travaux au plus par exécution, profondeur 16. Les travaux partagent le
-  **budget du workflow** de leur parent (60 s de CPU, 1 GiB lu, 256 tentatives
-  au total).
+  **budget du workflow** de leur parent (60 s de CPU, 1 GiB lu, 180 s de
+  lecture d'historique, 256 tentatives au total). Chaque exécution réserve en
+  démarrant une **part** de ce qui reste du budget : sa limite normale (10 s
+  de CPU, 256 MiB, 30 s de lecture) quand il en reste beaucoup, sinon le reste
+  divisé par 8 (les exécutions parallèles d'un compte), jamais moins d'un
+  quart de sa limite normale tant qu'il en reste. Un parent et 7 enfants
+  peuvent donc tourner en même temps ; leurs limites sont alors un peu plus
+  basses. À la fin de chaque exécution, la part non consommée est rendue au
+  workflow. Une exécution n'est refusée (`workflow_budget_exhausted`) que
+  quand un des budgets est épuisé.
 - Un travail **démarre tout de suite**, sans attendre la fin de son parent.
   Son id est **déterministe** : l'id du parent et le rang de l'appel
   (`0`, `1`, `2`… dans l'ordre des `ctx.jobs.start` de l'exécution). Si le
@@ -444,6 +452,7 @@ code, jamais le message (qui peut changer). Codes actuels :
 | `price_subscription_limit`                                                                         | plus de 8 abonnements de prix                       |                                               |
 | `output_limit`                                                                                     | résultat + logs + emits > 64 KiB                    | réduire la sortie                             |
 | `read_limit`                                                                                       | plus de 256 MiB d'historique lu                     | lire moins, ou `continue`                     |
+| `read_time_limit`                                                                                  | plus de 30 s passées à servir les lectures          | lire moins, ou `continue`                     |
 | `op_limit` / `rpc_limit`                                                                           | plus de 10 000 appels `ctx`                         | regrouper                                     |
 | `query_work_limit`                                                                                 | `volumeSearch`/`tokenTotals` trop coûteux           | fenêtre plus courte                           |
 | `invalid_parameter`, `invalid_limit`, `invalid_amount`, `invalid_cursor`, `usd_volume_unavailable` | paramètre refusé par `volumeSearch`                 | corriger les paramètres                       |
@@ -483,7 +492,8 @@ Une exécution échouée porte `error: { kind, code, message }` :
 Une nouvelle tentative recommence la fonction depuis le début (ses travaux déjà
 lancés sont retrouvés, voir [Travaux parallèles](#travaux-parallèles)).
 
-Codes posés par le service : `cpu_limit`, `wall_limit`, `execution_timeout`,
+Codes posés par le service : `cpu_limit`, `read_time_limit`, `wall_limit`,
+`execution_timeout`, `workflow_budget_exhausted`,
 `memory_limit`, `stack_limit`, `input_limit`, `output_limit` (limit) ;
 `program_error`, `invalid_program`, `invalid_manifest`,
 `sdk_version_unsupported`, `unknown_function`, `unawaited_operation`,
@@ -512,7 +522,8 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 
 | Ressource                  | Limite                                                |
 | -------------------------- | ----------------------------------------------------- |
-| CPU d'une exécution        | 10 s de temps CPU réel (pas un compte d'instructions) |
+| CPU d'une exécution        | 10 s de temps CPU réel (pas un compte d'instructions), lectures d'historique non comprises |
+| Temps de lecture           | 30 s par exécution, 180 s par workflow (CPU passé par le service à servir `ctx.data.*`) |
 | Durée d'une exécution      | 60 s, attentes comprises (`jobs.wait`, appels `ctx`)  |
 | Mémoire JavaScript         | 256 MiB                                               |
 | Arguments                  | 32 KiB                                                |
@@ -524,7 +535,7 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | Mémoire du processus       | 2 GiB résidents pour le processus du compte           |
 | File                       | 1 000 travaux actifs par compte                       |
 | Travaux lancés             | 32 par exécution, profondeur 16                       |
-| Budget d'un workflow       | 60 s de CPU, 1 GiB lu, 256 tentatives                 |
+| Budget d'un workflow       | 60 s de CPU, 1 GiB lu, 180 s de lecture, 256 tentatives (chaque exécution en réserve une part, voir [Travaux parallèles](#travaux-parallèles)) |
 | État                       | **32 MiB par programme, 1 MiB par valeur**            |
 | Bundle                     | 1 MiB                                                 |
 | Programmes                 | 32 par compte, 32 MiB de code stocké                  |
@@ -534,7 +545,18 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | Nouvelles tentatives       | 3 au total, seulement pour `infrastructure`           |
 
 Ce sont des garde-fous, pas des offres commerciales. `GET /v1/functions/measurements`
-(`zyrk measurements`) donne la consommation par jour.
+(`zyrk measurements`) donne la consommation par jour (`cpuMs`, `readMs`,
+`wallMs`, `readBytes`, `outputBytes`).
+
+**CPU et lectures.** Lire l'historique (`walletTrades`, `tokenTrades`,
+`tokenTotals`, `volumeSearch`) coûte surtout au service : décompresser les
+blocs d'une heure d'un wallet actif prend environ 60 ms. Ce temps n'est **pas**
+compté dans le CPU de l'exécution (`cpuMs`, limite de 10 s) mais à part, dans
+`readMs` (limite de 30 s par exécution et 180 s par workflow) : lire 7 jours
+d'un wallet actif ne fait plus échouer une fonction dont le code ne prend que
+quelques centaines de millisecondes. Au-delà de 30 s, l'exécution s'arrête
+avec `read_time_limit` (`limit`) ; une lecture déjà commencée se termine
+d'abord. La durée (60 s) borne toujours le tout.
 
 ## Client, CLI et flux
 
@@ -681,14 +703,16 @@ Mêmes routes, même authentification qu'en 0.1 (`/v1/functions/…` côté gate
 | Route                          | Changement                                                                                                                                                                                          |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `PUT /programs/{name}`         | refuse un bundle sans la marque 0.2 : `400 { error: { kind: "program", code: "sdk_version_unsupported", message } }`                                                                                |
-| `GET /executions/{id}`         | `usage` devient `{ cpuMs, wallMs, readBytes, readCalls, hostOps, outputBytes, peakHeapBytes }` (le client accepte des champs absents ; `rpcCalls`, `peakMemoryBytes` et `querySteps` disparaissent) |
+| `GET /executions/{id}`         | `usage` devient `{ cpuMs, readMs, wallMs, readBytes, readCalls, hostOps, outputBytes, peakHeapBytes }` (le client accepte des champs absents ; `rpcCalls`, `peakMemoryBytes` et `querySteps` disparaissent) |
 | `GET /executions/{id}`         | les champs `account`, `args`, `depth`, `endedAt`, `expiresAt`, `availableAt`, `startedAt` restent permis mais ne sont plus lus par le client                                                        |
 | `POST /programs/{name}/invoke` | inchangé : `{ function, args, onComplete?, requestId }` → `202 { id, … }`                                                                                                                           |
 | erreurs                        | `{ error: "code" }` ou `{ error: { kind, code, message } }` ; `message` optionnel à côté d'un code texte                                                                                            |
 | `GET /programs/{name}`         | ajoute `stateBytes` (taille de l'état)                                                                                                                                                              |
 | `GET /health/ready`            | ajouté, sans jeton, comme `/health/live`                                                                                                                                                            |
 
-Mesures (`usage`) : `readCalls` compte les heures lues ; `readBytes` les octets
+Mesures (`usage`) : `cpuMs` est le CPU de votre code, lectures d'historique
+non comprises ; `readMs` le CPU passé par le service à servir ces lectures ;
+`readCalls` compte les heures lues ; `readBytes` les octets
 de colonnes lus dans THP2 (et non plus les octets JSON reçus) ; `hostOps` les
 appels `ctx` qui passent par l'orchestrateur (les lectures n'en font plus
 partie) ; `peakHeapBytes` le pic du tas V8 de l'exécution (et non plus le pic

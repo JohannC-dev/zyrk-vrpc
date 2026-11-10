@@ -39,8 +39,15 @@ services:
       FUNRUN_ACCOUNT_QUEUED: ${FUNRUN_ACCOUNT_QUEUED:-1000}
       # CPU of one workflow, every attempt and child included (ms).
       FUNRUN_WORKFLOW_CPU_MS: ${FUNRUN_WORKFLOW_CPU_MS:-60000}
+      # History read time (CPU spent serving reads, ms) and read volume (MiB)
+      # of one workflow.
+      FUNRUN_WORKFLOW_READ_MS: ${FUNRUN_WORKFLOW_READ_MS:-180000}
+      FUNRUN_WORKFLOW_READ_MB: ${FUNRUN_WORKFLOW_READ_MB:-1024}
       # --- Per execution.
+      # CPU of the function itself, history reads excluded (ms).
       FUNRUN_EXEC_CPU_MS: ${FUNRUN_EXEC_CPU_MS:-10000}
+      # CPU spent serving history reads of one execution (ms).
+      FUNRUN_EXEC_READ_MS: ${FUNRUN_EXEC_READ_MS:-30000}
       FUNRUN_EXEC_WALL_MS: ${FUNRUN_EXEC_WALL_MS:-60000}
       FUNRUN_EXEC_HEAP_MB: ${FUNRUN_EXEC_HEAP_MB:-256}
     volumes:

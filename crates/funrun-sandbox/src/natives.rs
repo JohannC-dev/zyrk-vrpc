@@ -326,28 +326,15 @@ fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: R
             return;
         }
     };
+    if !read_allowed(scope) {
+        return;
+    }
     let slot = state(scope);
     let mut s = slot.borrow_mut();
-    if s.mode == Mode::Load {
-        drop(s);
-        throw(
-            scope,
-            codes::INVALID_PROGRAM,
-            "History reads are not available at load",
-            None,
-        );
-        return;
-    }
-    if s.read_over || s.read_bytes >= s.limits.read_bytes {
-        s.read_over = true;
-        let message = format!("History reads went over {} bytes", s.limits.read_bytes);
-        drop(s);
-        throw(scope, codes::READ_LIMIT, &message, None);
-        return;
-    }
     let reader = s.reader.clone();
+    let reads = s.reads.clone();
     s.read_calls += 1;
-    let result = reader.read_hour(&request);
+    let result = reads.measure(|| reader.read_hour(&request));
     let batch = match result {
         Ok(None) => {
             rv.set_null();
@@ -520,16 +507,6 @@ fn json_result<'s>(
 ) -> Option<v8::Local<'s, v8::Value>> {
     let slot = state(scope);
     let mut s = slot.borrow_mut();
-    if s.mode == Mode::Load {
-        drop(s);
-        throw(
-            scope,
-            codes::INVALID_PROGRAM,
-            "History reads are not available at load",
-            None,
-        );
-        return None;
-    }
     s.read_calls += 1;
     let value = match result {
         Ok(value) => value,
@@ -553,14 +530,34 @@ fn json_result<'s>(
     v8::json::parse(scope, text)
 }
 
+/// Checked before every `HistoryReader` call: not at load, and under the
+/// read limits (bytes and read time). A read in progress always finishes:
+/// one call is bounded (one hour, one page).
 fn read_allowed(scope: &mut v8::PinScope<'_, '_>) -> bool {
     let slot = state(scope);
-    let s = slot.borrow();
+    let mut s = slot.borrow_mut();
+    if s.mode == Mode::Load {
+        drop(s);
+        throw(
+            scope,
+            codes::INVALID_PROGRAM,
+            "History reads are not available at load",
+            None,
+        );
+        return false;
+    }
     if s.read_over || s.read_bytes >= s.limits.read_bytes {
+        s.read_over = true;
         let message = format!("History reads went over {} bytes", s.limits.read_bytes);
         drop(s);
-        slot.borrow_mut().read_over = true;
         throw(scope, codes::READ_LIMIT, &message, None);
+        return false;
+    }
+    if s.reads.ns() > s.limits.read_ms.saturating_mul(1_000_000) {
+        // The watchdog stops the execution at its next tick.
+        let failure = crate::worker::read_time_failure(&s.limits);
+        drop(s);
+        throw(scope, &failure.code, &failure.message, None);
         return false;
     }
     true
@@ -588,8 +585,12 @@ fn totals(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
         );
         return;
     };
-    let reader = state(scope).borrow().reader.clone();
-    let result = reader.token_totals(&mint, quote.as_deref());
+    let (reader, reads) = {
+        let slot = state(scope);
+        let s = slot.borrow();
+        (s.reader.clone(), s.reads.clone())
+    };
+    let result = reads.measure(|| reader.token_totals(&mint, quote.as_deref()));
     if let Some(v) = json_result(scope, result) {
         rv.set(v);
     }
@@ -610,8 +611,12 @@ fn volume(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
         );
         return;
     };
-    let reader = state(scope).borrow().reader.clone();
-    let result = reader.volume_search(&params);
+    let (reader, reads) = {
+        let slot = state(scope);
+        let s = slot.borrow();
+        (s.reader.clone(), s.reads.clone())
+    };
+    let result = reads.measure(|| reader.volume_search(&params));
     if let Some(v) = json_result(scope, result) {
         rv.set(v);
     }

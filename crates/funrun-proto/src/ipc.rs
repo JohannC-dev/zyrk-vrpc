@@ -322,6 +322,9 @@ pub struct Usage {
     pub peak_heap_bytes: u64,
     /// Bytes of the JSON result.
     pub output_bytes: u64,
+    /// CPU time spent serving history reads (not in `cpu_ms`).
+    #[serde(default)]
+    pub read_ms: f64,
 }
 
 /// Where a job stands, as `ctx.jobs.wait` and `ctx.jobs.result` answer it

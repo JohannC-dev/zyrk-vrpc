@@ -4,7 +4,8 @@
 //! (`e.code`) and the orchestrator stores them on failed executions.
 use funrun_proto::ipc::{Failure, FailureKind};
 
-/// The thread spent more than `ExecLimits::cpu_ms` of CPU time.
+/// The thread spent more than `ExecLimits::cpu_ms` of CPU time, history
+/// reads excluded.
 pub const CPU_LIMIT: &str = "cpu_limit";
 /// The execution ran longer than `ExecLimits::wall_ms`.
 pub const WALL_LIMIT: &str = "wall_limit";
@@ -18,6 +19,8 @@ pub const INPUT_LIMIT: &str = "input_limit";
 pub const OUTPUT_LIMIT: &str = "output_limit";
 /// History reads went over `ExecLimits::read_bytes`. Catchable.
 pub const READ_LIMIT: &str = "read_limit";
+/// History reads spent more than `ExecLimits::read_ms` of CPU time.
+pub const READ_TIME_LIMIT: &str = "read_time_limit";
 /// More host operations than `ExecLimits::host_ops`. Catchable.
 pub const OP_LIMIT: &str = "op_limit";
 /// The orchestrator cancelled the execution.
@@ -63,8 +66,8 @@ pub const HISTORY_UNAVAILABLE: &str = "history_unavailable";
 /// SDK errors are tagged by the sandbox: guest code cannot forge them.
 pub fn kind_of_sdk_code(code: &str) -> FailureKind {
     match code {
-        READ_LIMIT | OP_LIMIT | MEMORY_LIMIT | CPU_LIMIT | WALL_LIMIT | OUTPUT_LIMIT
-        | INPUT_LIMIT | STACK_LIMIT | QUERY_WORK_LIMIT => FailureKind::Limit,
+        READ_LIMIT | READ_TIME_LIMIT | OP_LIMIT | MEMORY_LIMIT | CPU_LIMIT | WALL_LIMIT
+        | OUTPUT_LIMIT | INPUT_LIMIT | STACK_LIMIT | QUERY_WORK_LIMIT => FailureKind::Limit,
         CANCELLED => FailureKind::Cancelled,
         HISTORY_PREPARING | STORAGE_BUSY | HISTORY_UNAVAILABLE | SANDBOX_ERROR => {
             FailureKind::Infrastructure

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use funrun_proto::columns::HistoryReader;
 use funrun_proto::ipc::{
     ExecutionMeta, Failure, FailureKind, FromSandbox, HostOp, IsolationReport, Manifest, OpError,
     Outcome, RunRequest, ToSandbox, Usage,
@@ -73,13 +74,16 @@ pub fn default_answer(op: &HostOp) -> Result<Value, OpError> {
 
 impl Fake {
     pub fn in_process(history: MemoryHistory, workers: usize) -> Self {
+        Self::with_reader(Arc::new(history), workers)
+    }
+
+    pub fn with_reader(history: Arc<dyn HistoryReader>, workers: usize) -> Self {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let config = SandboxConfig {
             workers,
             ..SandboxConfig::default()
         };
-        let thread =
-            std::thread::spawn(move || funrun_sandbox::serve(theirs, Arc::new(history), config));
+        let thread = std::thread::spawn(move || funrun_sandbox::serve(theirs, history, config));
         Self::ready(ours, Some(thread), None)
     }
 
