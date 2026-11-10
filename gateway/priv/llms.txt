@@ -30,7 +30,8 @@ incomplete the call returns `409 partial_coverage` unless `allow_partial=true`.
 | --- | --- |
 | `GET /v1/tokens/{mint}/operations?since_ms&until_ms&limit&cursor&allow_partial&order` | trades of one token |
 | `GET /v1/wallets/{wallet}/buys?since_ms&until_ms&limit&cursor&allow_partial&order` | buys made by one wallet |
-| `GET /v1/tokens/{mint}/totals?quote` | cumulative volume since creation (`cumulativeRaw`, `sinceCreation.complete`) |
+| `GET /v1/tokens/{mint}/totals?quote` | cumulative volume since creation (`cumulativeRaw`, `sinceCreation.complete`), `creation`, `metadata` |
+| `GET /v1/tokens/{mint}/info` | token metadata and creation, no volumes (`known`, `createdMs`, `creation`, `metadata`) |
 | `GET /v1/volume/search?since&until&min&max&quote&limit&cursor&allow_partial` | tokens ranked by volume |
 
 - `limit` ≤ 1000 (default 100). Window ≤ 31 days. Default `since_ms` is 7 days
@@ -248,6 +249,20 @@ export default defineProgram({
   `namesTruncated`; names cut at 128/64/512 UTF-8 bytes), or `null`.
 - `ctx.data.tokenTotals(mint, {quote?})` and `ctx.data.volumeSearch(params)`
   keep the JSON of `/v1/tokens/{mint}/totals` and `/v1/volume/search`.
+- `ctx.data.tokenInfo(mint)` = `/v1/tokens/{mint}/info`: `{mint, known,
+  createdMs, creation, metadata}`, no volumes, at most two rows decoded
+  (a few ms); prefer it to `tokenTotals` when volumes are not needed.
+  `metadata` (also in `tokenTotals`) holds the **latest known values**,
+  copied from the newest row of the token reachable without a scan (last row
+  of the newest open hour, else of its last sealed hour, else its `create`):
+  `name`, `symbol`, `uri`, `supply` (token units, may be fractional),
+  `decimals`, `tokenProgram`, `mintAuthority`, `freezeAuthority`,
+  `quoteMint`, `quoteName`, `quoteSymbol`, `quoteUri` (`null` when the row
+  lacks them; `name`/`symbol`/`uri` of sealed hours come from `tokens.t2`,
+  with `namesAsOfMs`/`namesTruncated`), plus `asOfMs`,
+  `slot`, `signature` of that row and `source` (`"open"` or `"sealed"`).
+  `null` without any row. `creation` is only looked for in the token's first
+  retained row.
 - Helpers: `compareChainOrder`, `OrderFlag`, `tradeId`, `tradeAt`, `addressAt`, `addressIndex`, `mintOf`,
   `traderOf`, `sideOf`, `operationTradeId`, `isDelivery`, `isFinal`, `Side`,
   `MarketFlag`, `MarketEvent`,
@@ -341,6 +356,50 @@ export default defineProgram({
   `POST programs/{prog}/invoke` `{function, args, requestId}` → `{id}`,
   `GET executions/{id}`, `POST executions/{id}/ack`, `POST executions/{id}/cancel`.
   `requestId` makes invocations idempotent.
+
+### Replaying history to a function
+
+Send past events to a function **in exactly the live delivery format**, so the
+same code runs in tests and live:
+
+```text
+POST /v1/functions/programs/{p}/replay
+{"subscription":{"function":"onTrades","trigger":{"kind":"trade","mint":"<MINT>"}},
+ "sinceMs":1794024000000,"untilMs":1794027600000,"speed":"max"}
+→ 202 {"id":"…","status":"running","progress":{…},…}
+GET  /v1/functions/replays/{id}              status, progress (fraction, simulatedMs), usage
+GET  /v1/functions/replays/{id}/executions   delivery executions and results (?after=N)
+GET  /v1/functions/replays/{id}/emits        ctx.emit values (?after_seq=N)
+POST /v1/functions/replays/{id}/cancel
+```
+
+In code: `ctx.subscriptions.replay({subscription, sinceMs, untilMs, mints?})`.
+- Scope: the trigger's `mint`; or `mints` (1..100 tokens, merged in one
+  order); or neither = every token (window ≤ 1 h). Window ≤ 24 h, in the past,
+  sealed hours only. `priceVariation` ≤ 6 h and named tokens only; `interval` ticks on the
+  simulated clock.
+- Order: hour by hour, real on-chain order inside an hour; pool events after
+  the trades of their line. Unknown chain position: provider order and
+  `orderFallback: true` on the event.
+- Deliveries as live: ≤ 32 events (`interval`: one tick each), one at a time, replay-local `publishSeq`,
+  `gap` events (`history_gap`, `retention`, `not_sealed`, with `fromMs`/`toMs`),
+  plus `replay: {id, delivery, clockMs, sinceMs, untilMs, simulated: true}`.
+  Use `deliveryNow(delivery)` for the time (simulated clock, never goes
+  back); `Date.now()` stays real. `ctx.data.*` reads today's history, not the
+  state at the simulated time: bound reads with `untilMs: replay.clockMs`. `signalEligible` is always true; since-creation volume is known
+  only for tokens created inside the window.
+- Isolation: no webhook, nothing on `/v1/functions/events`; `ctx.state` is a
+  private copy that starts empty; `ctx.subscriptions.*` fails with
+  `replay_isolated`. A delivery that fails for good stops the replay
+  (`delivery_failed`).
+- Replay jobs (and their children) see only that replay's executions and
+  share 2 of the account's 8 execution slots. `cancel` → `cancelling` (slot
+  kept) until the replay really stops, then `cancelled`.
+- Quotas per account: 2 running, 24 per 24 h, 10 min of CPU and 8 GiB of reads
+  per replay, 50 000 deliveries; CPU and reads count in `/v1/functions/measurements`.
+- Speed (measured, empty function): ~2 600 events/s for one active token
+  (~7 simulated hours per minute), ~2 400/s for 100 tokens, ~1 750/s for every
+  token (~8 min per hour).
 
 ## Health
 

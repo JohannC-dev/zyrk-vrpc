@@ -207,6 +207,21 @@ async fn main() {
         options.account.sandbox_rss_bytes,
     );
     // Per-account and per-execution limits, tunable without a rebuild.
+    let replay = &mut options.replay;
+    replay.concurrent = number("FUNRUN_REPLAY_CONCURRENT", replay.concurrent);
+    replay.per_day = number("FUNRUN_REPLAY_PER_DAY", replay.per_day);
+    replay.global = number("FUNRUN_REPLAY_GLOBAL", replay.global);
+    replay.max_window_ms = number("FUNRUN_REPLAY_MAX_WINDOW_MS", replay.max_window_ms);
+    replay.all_tokens_window_ms = number(
+        "FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS",
+        replay.all_tokens_window_ms,
+    );
+    replay.max_mints = number("FUNRUN_REPLAY_MAX_MINTS", replay.max_mints);
+    replay.cpu_ms = number("FUNRUN_REPLAY_CPU_MS", replay.cpu_ms);
+    replay.read_bytes = number("FUNRUN_REPLAY_READ_MB", replay.read_bytes >> 20) << 20;
+    replay.max_deliveries = number("FUNRUN_REPLAY_MAX_DELIVERIES", replay.max_deliveries);
+    replay.parallel = number("FUNRUN_REPLAY_PARALLEL", replay.parallel);
+    replay.source_wait_ms = number("FUNRUN_REPLAY_SOURCE_WAIT_MS", replay.source_wait_ms);
     let account = &mut options.account;
     account.parallel_executions = number("FUNRUN_ACCOUNT_PARALLEL", account.parallel_executions);
     account.queued_executions = number("FUNRUN_ACCOUNT_QUEUED", account.queued_executions);
@@ -266,6 +281,12 @@ async fn main() {
     // jobs.wait keeps at most parallel - 1 executions waiting: 2 is the floor.
     if !(2..=64).contains(&options.account.parallel_executions) {
         fatal("FUNRUN_ACCOUNT_PARALLEL must be between 2 and 64");
+    }
+    // Replays never take every slot of an account: live work keeps the rest.
+    if options.replay.parallel == 0
+        || options.replay.parallel >= options.account.parallel_executions
+    {
+        fatal("FUNRUN_REPLAY_PARALLEL must be between 1 and FUNRUN_ACCOUNT_PARALLEL - 1");
     }
     if options.exec.cpu_ms == 0 || options.exec.wall_ms < options.exec.cpu_ms {
         fatal("FUNRUN_EXEC_CPU_MS must be > 0 and FUNRUN_EXEC_WALL_MS >= FUNRUN_EXEC_CPU_MS");

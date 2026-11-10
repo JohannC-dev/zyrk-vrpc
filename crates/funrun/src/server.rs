@@ -25,7 +25,7 @@ use tokio::sync::Semaphore;
 
 use crate::engine::{Engine, Launch};
 use crate::error::{Error, Kind, Result, fault, invalid, log_event};
-use crate::model::{is_account, is_execution_id, is_name, now_ms};
+use crate::model::{Job, is_account, is_execution_id, is_name, now_ms};
 
 pub struct Api {
     pub engine: Arc<Engine>,
@@ -328,6 +328,56 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
         (Some("programs"), _) => {
             return programs(api, &account, &method, &path, request_body, deadline).await;
         }
+        (Some("replays"), 2) if method == Method::GET => {
+            let list = engine.db.read(|s| s.replays(&account, None, 100))?;
+            return Ok(reply(200, Value::Array(list)));
+        }
+        (Some("replays"), 3 | 4) => {
+            let id = path[2];
+            if !is_execution_id(id) {
+                return Err(invalid("replay id", "expected ^[A-Za-z0-9:-]{1,100}$"));
+            }
+            let number = |key: &str| -> i64 {
+                query
+                    .split('&')
+                    .find_map(|p| p.strip_prefix(key)?.strip_prefix('='))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            };
+            let found = match (path.get(3).copied(), &method) {
+                (None, &Method::GET) => engine.db.read(|s| s.replay(&account, id))?,
+                (Some("cancel"), &Method::POST) => crate::replay::cancel(engine, &account, id)?,
+                (Some("executions"), &Method::GET) => {
+                    if engine.db.read(|s| s.replay(&account, id))?.is_none() {
+                        None
+                    } else {
+                        let after = number("after").clamp(0, u32::MAX as i64) as u32;
+                        let jobs = engine.db.tx(|s| {
+                            s.expire(now_ms())?;
+                            s.replay_jobs(&account, id, after, 100)
+                        })?;
+                        Some(Value::Array(jobs.iter().map(Job::to_value).collect()))
+                    }
+                }
+                (Some("emits"), &Method::GET) => {
+                    if engine.db.read(|s| s.replay(&account, id))?.is_none() {
+                        None
+                    } else {
+                        let after = number("after_seq");
+                        Some(Value::Array(
+                            engine
+                                .db
+                                .read(|s| s.replay_emits(&account, id, after, 200))?,
+                        ))
+                    }
+                }
+                _ => return Ok(reply(404, json!({"error": "not_found"}))),
+            };
+            return Ok(match found {
+                Some(v) => reply(200, v),
+                None => reply(404, json!({"error": "replay_not_found"})),
+            });
+        }
         (Some("executions"), 3 | 4) => {
             let id = path[2];
             if !is_execution_id(id) {
@@ -584,6 +634,15 @@ async fn programs(
                 &payload.request_id,
             )?;
             Ok(reply(202, job.summary()))
+        }
+        (Some("replay" | "replays"), 4, &Method::POST) => {
+            let payload: Value = body(api, request_body, deadline).await?;
+            let record = crate::replay::start(engine, account, program, payload)?;
+            Ok(reply(202, record))
+        }
+        (Some("replays"), 4, &Method::GET) => {
+            let list = engine.db.read(|s| s.replays(account, Some(program), 100))?;
+            Ok(reply(200, Value::Array(list)))
         }
         (Some("executions"), 4, &Method::GET) => {
             let jobs: Vec<Value> = engine

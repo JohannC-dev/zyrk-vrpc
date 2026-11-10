@@ -74,45 +74,7 @@ impl Source<'_> {
                     windows::advance(windows, *upstream, last).await?;
                 }
                 let index = windowed.then(|| windows.lock().unwrap());
-                let mut items: Vec<(i64, Vec<Value>)> = Vec::with_capacity(page.items.len());
-                // A run of trades whose window the index does not cover: one
-                // `window_not_observed` gap on its last trade (per page).
-                let mut unobserved: Option<(i64, u64)> = None;
-                for event in page.items {
-                    let seq = event.publish_seq;
-                    let events = match (trigger_kind(trigger), &index) {
-                        (Some(_), Some(index)) => match windowed_volume(trigger, &event, index) {
-                            Windowed::Fire(v) => vec![v],
-                            Windowed::Nothing => vec![],
-                            Windowed::Quiet => {
-                                if let Some(gap) =
-                                    unobserved.take().and_then(|r| close_run(r, &items))
-                                {
-                                    items.last_mut().expect("run item").1.push(gap);
-                                }
-                                vec![]
-                            }
-                            Windowed::NotObserved => {
-                                let run = unobserved.get_or_insert((seq, 0));
-                                run.1 += 1;
-                                vec![]
-                            }
-                        },
-                        (Some(kind), None) if matches(trigger, &event) => {
-                            vec![json!({"kind": kind, "operation": event.operation()})]
-                        }
-                        _ => vec![],
-                    };
-                    if !events.is_empty()
-                        && let Some(gap) = unobserved.take().and_then(|r| close_run(r, &items))
-                    {
-                        items.last_mut().expect("run item").1.push(gap);
-                    }
-                    items.push((seq, events));
-                }
-                if let Some(gap) = unobserved.take().and_then(|r| close_run(r, &items)) {
-                    items.last_mut().expect("run item").1.push(gap);
-                }
+                let items = classify_page(trigger, page.items, index.as_deref());
                 Ok(Page {
                     head_seq: page.head_seq,
                     oldest_seq: page.oldest_seq,
@@ -143,6 +105,69 @@ fn gap_to(events: &mut Vec<Value>, cursor: &mut i64, reason: &str, to: i64, fiel
     gap[field] = json!(to);
     events.push(gap);
     *cursor = to;
+}
+
+/// The deliveries of a run of market publications, in sequence order, for a
+/// `trade`, `volume` or `poolEvent` trigger (`windows`: the shared index, for
+/// a `volume` with `windowMs`; a run of trades whose window it does not cover
+/// ends with one `window_not_observed` gap). Live polling and replays share it.
+pub(crate) fn classify_page(
+    trigger: &Trigger,
+    events: Vec<MarketEvent>,
+    windows: Option<&VolumeWindows>,
+) -> Vec<(i64, Vec<Value>)> {
+    let mut items: Vec<(i64, Vec<Value>)> = Vec::with_capacity(events.len());
+    let mut unobserved: Option<(i64, u64)> = None;
+    for event in events {
+        let seq = event.publish_seq;
+        let out = match (trigger, trigger_kind(trigger), windows) {
+            (
+                Trigger::PoolEvent {
+                    mint,
+                    events: kinds,
+                },
+                _,
+                _,
+            ) => match event.pool_kind() {
+                Some(kind)
+                    if mint.as_deref().is_none_or(|m| m == event.mint())
+                        && kinds.as_ref().is_none_or(|k| k.iter().any(|w| w == kind)) =>
+                {
+                    vec![json!({"kind": "poolEvent", "event": event.operation()})]
+                }
+                _ => vec![],
+            },
+            (_, Some(_), Some(index)) => match windowed_volume(trigger, &event, index) {
+                Windowed::Fire(v) => vec![v],
+                Windowed::Nothing => vec![],
+                Windowed::Quiet => {
+                    if let Some(gap) = unobserved.take().and_then(|r| close_run(r, &items)) {
+                        items.last_mut().expect("run item").1.push(gap);
+                    }
+                    vec![]
+                }
+                Windowed::NotObserved => {
+                    let run = unobserved.get_or_insert((seq, 0));
+                    run.1 += 1;
+                    vec![]
+                }
+            },
+            (_, Some(kind), None) if matches(trigger, &event) => {
+                vec![json!({"kind": kind, "operation": event.operation()})]
+            }
+            _ => vec![],
+        };
+        if !out.is_empty()
+            && let Some(gap) = unobserved.take().and_then(|r| close_run(r, &items))
+        {
+            items.last_mut().expect("run item").1.push(gap);
+        }
+        items.push((seq, out));
+    }
+    if let Some(gap) = unobserved.take().and_then(|r| close_run(r, &items)) {
+        items.last_mut().expect("run item").1.push(gap);
+    }
+    items
 }
 
 fn trigger_kind(trigger: &Trigger) -> Option<&'static str> {

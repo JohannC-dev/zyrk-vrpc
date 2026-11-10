@@ -393,7 +393,52 @@ pub trait Upstream: Send + Sync {
         limit: u32,
         rule: Option<&str>,
     ) -> Result<PricePage, Fault>;
+    /// One page of a replay source (`/internal/v1/replay/events`): sealed
+    /// history in chain order within each hour, live publication JSON.
+    async fn replay_events(&self, _query: &ReplayQuery) -> Result<Value, Fault> {
+        Err(fault(Kind::Infrastructure, "replay_unavailable"))
+    }
+    /// The price signals of a replay window (`/internal/v1/replay/price-signals`).
+    async fn replay_prices(&self, _query: &ReplayQuery, _rule: &Value) -> Result<Value, Fault> {
+        Err(fault(Kind::Infrastructure, "replay_unavailable"))
+    }
 }
+
+/// What a replay reads: a window, its tokens (`None`: every token), a cursor.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ReplayQuery {
+    pub since_ms: i64,
+    pub until_ms: i64,
+    pub mints: Option<Vec<String>>,
+    pub cursor: Option<String>,
+    pub limit: u32,
+}
+
+impl ReplayQuery {
+    fn params(&self) -> Vec<(&'static str, String)> {
+        let mut q = vec![
+            ("since_ms", self.since_ms.to_string()),
+            ("until_ms", self.until_ms.to_string()),
+            ("limit", self.limit.to_string()),
+        ];
+        if let Some(m) = &self.mints {
+            q.push(("mints", m.join(",")));
+        }
+        if let Some(c) = &self.cursor {
+            q.push(("cursor", c.clone()));
+        }
+        q
+    }
+}
+
+/// Largest replay answer (a page of 500 items, or the signals of a window).
+pub const MAX_REPLAY_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+/// A replay page is a merge of prepared runs (token-api prepares apart and
+/// answers [`REPLAY_WAIT`] meanwhile): no request waits for a preparation.
+const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Fault code of a replay source that asks to come back later; the message
+/// is the wait in milliseconds.
+pub const REPLAY_WAIT: &str = "replay_wait";
 
 #[derive(Clone, Debug)]
 pub struct UpstreamConfig {
@@ -435,12 +480,20 @@ impl HttpUpstream {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<(u16, Value), Fault> {
+        self.send_within(request, MAX_RESPONSE_BYTES).await
+    }
+
+    async fn send_within(
+        &self,
+        request: reqwest::RequestBuilder,
+        max: usize,
+    ) -> Result<(u16, Value), Fault> {
         let mut response = request.send().await.map_err(|_| unavailable())?;
         let status = response.status().as_u16();
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
             body.extend_from_slice(&chunk);
-            if body.len() > MAX_RESPONSE_BYTES {
+            if body.len() > max {
                 return Err(fault(Kind::Limit, "upstream_page_too_large"));
             }
         }
@@ -467,6 +520,49 @@ impl HttpUpstream {
             ));
         }
         Ok(body)
+    }
+
+    async fn replay_read(&self, path: &str, query: &[(&str, String)]) -> Result<Value, Fault> {
+        let request = self
+            .client
+            .get(Self::url(&self.config.rust_url, path))
+            .query(query)
+            .timeout(REPLAY_TIMEOUT)
+            .bearer_auth(&self.config.rust_token)
+            .header("x-functions-query", "1");
+        let (status, body) = self.send_within(request, MAX_REPLAY_RESPONSE_BYTES).await?;
+        // token-api never holds a request while it prepares an hour: it
+        // answers "come back in N ms" (`replay_preparing`, `replay_busy`).
+        let wait = || {
+            let ms = body["detail"]["retryAfterMs"].as_u64().unwrap_or(2_000);
+            fault_msg(Kind::Infrastructure, REPLAY_WAIT, &ms.to_string())
+        };
+        match status {
+            200 => Ok(body),
+            409 => Err(fault_msg(
+                Kind::Program,
+                "replay_cursor_expired",
+                &body.to_string(),
+            )),
+            503 if body["error"] == "replay_preparing" => Err(wait()),
+            429 if body["error"] == "replay_busy" => Err(wait()),
+            429 => Err(fault_msg(
+                Kind::Limit,
+                "replay_work_limit",
+                &body.to_string(),
+            )),
+            502 if body["error"] == "replay_prepare_failed" => Err(fault_msg(
+                Kind::Infrastructure,
+                "replay_prepare_failed",
+                &body.to_string(),
+            )),
+            s if s >= 500 => Err(fault(Kind::Infrastructure, "history_unavailable")),
+            _ => Err(fault_msg(
+                Kind::Program,
+                "replay_request_failed",
+                &body.to_string(),
+            )),
+        }
     }
 
     /// Lease mutations are supervisor-owned: no read-only `x-functions-query` header.
@@ -514,6 +610,32 @@ fn percent_encode(text: &str) -> String {
 
 #[async_trait]
 impl Upstream for HttpUpstream {
+    async fn replay_events(&self, query: &ReplayQuery) -> Result<Value, Fault> {
+        self.replay_read("/internal/v1/replay/events", &query.params())
+            .await
+    }
+
+    async fn replay_prices(&self, query: &ReplayQuery, rule: &Value) -> Result<Value, Fault> {
+        let mut q = query.params();
+        q.retain(|(k, _)| *k != "limit" && *k != "cursor");
+        for key in ["mode", "factor", "durationMs"] {
+            let value = match &rule[key] {
+                Value::String(s) => s.clone(),
+                v => v.to_string(),
+            };
+            q.push((
+                if key == "durationMs" {
+                    "duration_ms"
+                } else {
+                    key
+                },
+                value,
+            ));
+        }
+        self.replay_read("/internal/v1/replay/price-signals", &q)
+            .await
+    }
+
     async fn allowed(&self, account: &str) -> Result<bool, Fault> {
         let url = Self::url(
             &self.config.gateway_url,

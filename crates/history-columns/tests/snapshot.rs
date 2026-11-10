@@ -161,6 +161,12 @@ impl Both {
                 strip(mapped.token_totals(&m, None)),
                 "totals {m}"
             );
+            let info = shared.token_info(&m).unwrap();
+            assert_eq!(info, mapped.token_info(&m).unwrap(), "info {m}");
+            assert_eq!(
+                info["metadata"],
+                strip(shared.token_totals(&m, None))["metadata"]
+            );
         }
         for (since, until) in [
             (H0 * 3600, (OPEN + 1) * 3600),

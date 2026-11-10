@@ -131,6 +131,7 @@ aucune API réseau, pas de timers (`setTimeout`), pas d'API Node, pas de DOM.
 | `ctx.data.walletTrades(wallet, q)`                | trades d'un wallet, **une heure par lot** ([`HourBatch`](#lhistorique-en-colonnes))        |
 | `ctx.data.tokenTrades(mint, q)`                   | trades d'un token, une heure par lot                                                       |
 | `ctx.data.tokenTotals(mint, { quote? })`          | même JSON que `/v1/tokens/{mint}/totals`                                                   |
+| `ctx.data.tokenInfo(mint)`                        | même JSON que `/v1/tokens/{mint}/info` : métadonnées et création, sans volumes             |
 | `ctx.data.volumeSearch(params)`                   | pages JSON de `/v1/volume/search`, parcourues pour vous                                    |
 | `ctx.state.get/set/delete(key)`                   | petit état JSON privé du programme, conservé entre exécutions                              |
 | `ctx.storage.short` / `ctx.storage.long`          | fichiers du compte (octets, texte ou JSON), voir [Stockage](#stockage)                     |
@@ -401,6 +402,39 @@ création si elle diffère (token renommé dans l'heure). Valeurs telles quelles
 Le plus long vu sur une heure réelle : 32, 13 et 172 octets. Les heures
 scellées avant cette version n'en ont pas, sauf après
 `history2 names-from-archives` (voir DEPLOY.md).
+
+### Métadonnées d'un token
+
+`tokenTotals` et `tokenInfo` renvoient `metadata` : les **dernières valeurs
+connues** du token, copiées telles quelles depuis la ligne fournisseur la plus
+récente qu'on atteint sans parcours (`null` si aucune) :
+
+```json
+{"name":"Example","symbol":"EX","uri":"https://…","supply":995525164.373672,"decimals":6,
+ "tokenProgram":"spl-token-2022","mintAuthority":null,"freezeAuthority":null,
+ "quoteMint":"So11111111111111111111111111111111111111112","quoteName":null,"quoteSymbol":null,"quoteUri":null,
+ "asOfMs":1794067199925,"slot":466571584,"signature":"…","source":"sealed"}
+```
+
+- Ligne lue : la dernière ligne du token dans l'heure ouverte la plus récente
+  (`source: "open"`), sinon dans le dernier bloc de sa dernière heure scellée
+  (`"sealed"`) ; à défaut, la ligne `create`. Un champ absent de cette ligne
+  vaut `null`. `asOfMs`, `slot`, `signature` sont ceux de cette ligne.
+- Les valeurs peuvent changer dans le temps (`supply`, autorités) : c'est la
+  dernière connue, pas un historique.
+- `name`, `symbol`, `uri` : les blocs ne les gardent pas ; pour une heure
+  scellée ils viennent de `tokens.t2` (voir « Noms des tokens » plus haut),
+  avec `namesAsOfMs` et `namesTruncated`. `quoteName/Symbol/Uri` n'existent
+  que pour certaines devises.
+- `supply` : valeur du fournisseur en unités du token (peut être décimale).
+
+`tokenInfo(mint)` renvoie `{ mint, known, createdMs, creation, metadata }`.
+`creation` (même forme que dans `tokenTotals`) n'est cherchée que dans la
+première ligne du token dans les heures retenues : `null` si elle n'y est pas.
+Coût : au plus deux lignes décodées (ou une trame du journal), 1 à 16 ms
+mesurés ; `metadata` ajoute une ligne et quelques ms à `tokenTotals`.
+Préférez `tokenInfo` quand les volumes ne servent pas : `tokenTotals` lit
+toutes les heures du token (plusieurs secondes pour un token très actif).
 
 Les index de `addresses` sont propres à **chaque lot** : gardez l'adresse
 (`addresses[i]`), pas l'index, d'un lot à l'autre. Pour tester beaucoup de
@@ -796,6 +830,172 @@ utilisable depuis les fonctions. Dans le client du SDK :
 | `io_limit`       | 429         | plus de 1 GiB lu + écrit par l'exécution                  |
 | `upload_limit`   | 429         | plus de 4 `writer()` ouverts                              |
 | `precondition_failed` | 412    | `ifMatch` / `If-Match` : l'objet a changé ou n'existe pas |
+## Rejouer l'historique (replay)
+
+Un **replay** envoie à une fonction les événements passés (trades, volumes,
+événements de pool, signaux de prix, intervalles), **dans le format exact des
+livraisons en direct** : le même code sert aux tests et au direct.
+
+```ts
+// Depuis un client (passerelle : POST /v1/functions/programs/{p}/replay)
+const r = await client.replay("bot", {
+  subscription: { function: "onTrades", trigger: { kind: "trade", mint } },
+  sinceMs: Date.parse("2026-11-07T04:00:00Z"),
+  untilMs: Date.parse("2026-11-07T06:00:00Z"),
+  speed: "max",
+});
+await client.replayStatus(r.id);            // statut, progression, usage
+await client.replayExecutions(r.id);        // exécutions (résultats), 100 par page
+await client.replayEmits(r.id);             // valeurs de ctx.emit
+await client.cancelReplay(r.id);
+
+// Depuis une fonction (pas depuis un replay)
+await ctx.subscriptions.replay({ subscription, mints: [a, b], sinceMs, untilMs });
+```
+
+Routes funrun (préfixe `/v1/functions` côté passerelle) : `POST
+programs/{p}/replay` (202, l'enregistrement), `GET programs/{p}/replays`,
+`GET replays`, `GET replays/{id}`, `POST replays/{id}/cancel`, `GET
+replays/{id}/executions?after=N`, `GET replays/{id}/emits?after_seq=N`.
+
+**Portée.** `subscription` est la même spécification qu'un abonnement
+(`recovery` facultatif, ignoré). Un trigger avec `mint` lit ce token ; sans
+`mint`, `mints` (1 à 100 tokens) les lit tous **fusionnés dans un seul ordre** ;
+sans l'un ni l'autre, **tous les tokens** (fenêtre d'1 h au plus). Un `trade`
+avec `wallet` sans `mint` lit tous les tokens puis filtre le trader.
+`interval` ne lit rien : il avance sur l'horloge simulée.
+
+**Ordre.** Fichier d'heure par fichier d'heure ; dans une heure, l'ordre réel
+on-chain `(slot, txIndex, eventIndex)` de `order.t2` ; les événements de pool
+après les trades de leur ligne, comme en direct. Une heure sans `order.t2`
+courant, ou une opération sans position connue, reste dans l'ordre du
+fournisseur et l'événement porte **`orderFallback: true`** (compté dans
+`progress.orderFallbacks`). Mesuré sur une heure réelle ordonnée : 832 535
+événements, 0 hors ordre, 1 sans position.
+
+**Livraisons.** Comme en direct : `{ kind: "events", subscription, events }`,
+32 événements au plus (`interval` : un tick par livraison, comme en direct
+quand il est à l'heure), une livraison à la fois (la suivante attend que la
+précédente et ses suites soient finies), `publishSeq` propre au replay
+(1, 2, 3…). Seul ajout : `replay: { id, delivery, clockMs, sinceMs, untilMs,
+simulated: true }`. Les trous deviennent des `gap` à leur place :
+`history_gap` (trou de collecte), `retention` (avant la rétention),
+`not_sealed` (heure pas encore scellée), avec `fromMs`/`toMs`. Les
+déclencheurs sont **ceux du direct** (même classement, même fenêtre glissante
+de `volume`, qui repart après un `gap` comme après une perte en direct ; même
+moteur de prix pour `priceVariation`, recréé pour le replay).
+
+**Ce qui diffère du direct.**
+
+- Horloge simulée : `replay.clockMs` est l'horloge du dernier événement de la
+  livraison ; `deliveryNow(delivery)` la donne (et `Date.now()` en direct).
+  `Date.now()` reste l'heure réelle dans un replay. L'horloge **ne recule
+  jamais** : dans l'ordre on-chain, les horodatages du fournisseur ne sont pas
+  toujours croissants, l'horloge d'un événement est donc la plus petite heure
+  des événements qui le suivent dans la page (500 événements). Les `gap` sont
+  placés sur cette horloge : jamais avant un événement plus ancien qu'eux
+  dans la page.
+- `ctx.data.*` (`tokenTotals`, `tokenInfo`, `tokenTrades`…) lit l'historique
+  **d'aujourd'hui**, pas l'état à l'heure simulée : un total ou une
+  métadonnée lus pendant un replay incluent ce qui s'est passé après
+  `clockMs`. Pour une lecture « à l'époque », bornez vos lectures avec
+  `untilMs: delivery.replay.clockMs` (`tokenTrades`, `walletTrades`).
+- `time.receivedMs` est la réception d'origine ; la latence n'a pas de sens
+  (livraison aussi vite que possible, `speed: "max"` seul).
+- `signalEligible` vaut toujours `true`. `cumulativeQuoteRawAfter` /
+  `sinceCreationComplete` (volume depuis la création) ne sont connus que pour
+  les tokens **créés dans la fenêtre** (comme le direct ne les connaît que pour
+  les tokens créés depuis son démarrage) ; un `gap` les rend incomplets.
+- `priceVariation` : le moteur démarre au début de la fenêtre et se « chauffe »
+  `durationMs` avant le premier signal ; pas d'événement `priceStatus` ;
+  fenêtre de 6 h au plus, **tokens nommés** (`mint` ou `mints`, 100 au plus :
+  pas de replay de prix sur tous les tokens). La réception simulée est
+  l'horodatage.
+- Heures scellées seulement : l'heure ouverte n'est pas rejouée (`not_sealed`).
+
+**Isolation.** Un replay ne déclenche **aucun webhook** et n'écrit **rien sur
+le flux du compte** (`/v1/events`) : ses `ctx.emit` et les statuts de ses
+exécutions restent dans le replay (`/emits`, `/executions`). `ctx.state` lit et
+écrit une **copie isolée qui démarre vide** (état propre au replay, supprimé
+24 h après sa fin) : deux replays de la même fenêtre donnent les mêmes
+livraisons, et l'état réel n'est jamais lu ni modifié. `ctx.subscriptions.set`,
+`remove` et `replay` y échouent (`replay_isolated`). Les sous-travaux
+(`ctx.jobs.start`, `continue`, `onComplete`) héritent du replay.
+
+Les sous-travaux d'un replay ne voient que les exécutions de ce replay :
+`ctx.jobs.result`/`wait` sur une exécution en direct (ou d'un autre replay)
+répond `execution_not_found`, et inversement.
+
+**Annulation.** `cancel` passe le replay à `cancelling` et annule ses
+exécutions ; il garde sa place dans les quotas tant que son pilote n'est pas
+réellement arrêté (au plus une page d'historique en cours), puis `cancelled`.
+L'annulation et le budget de lecture sont vérifiés avant chaque page
+d'historique et entre ses nouvelles tentatives.
+
+**Erreurs.** Une livraison qui échoue définitivement arrête le replay
+(`delivery_failed`, comme le direct met l'abonnement en pause). Un redémarrage
+de funrun arrête les replays en cours (`service_restarted`) : les relancer.
+
+**Quotas (réglables, valeurs par défaut).**
+
+| Réglage | Défaut | Variable |
+| --- | --- | --- |
+| replays en cours par compte | 2 | `FUNRUN_REPLAY_CONCURRENT` |
+| replays lancés par compte sur 24 h | 24 | `FUNRUN_REPLAY_PER_DAY` |
+| replays en cours, tous comptes | 4 | `FUNRUN_REPLAY_GLOBAL` |
+| exécutions en parallèle de tous les replays d'un compte (livraisons et sous-travaux) | 2 | `FUNRUN_REPLAY_PARALLEL` |
+| attente de préparation de l'historique, par page | 30 min | `FUNRUN_REPLAY_SOURCE_WAIT_MS` |
+| fenêtre (token ou liste) | 24 h | `FUNRUN_REPLAY_MAX_WINDOW_MS` |
+| fenêtre tous tokens | 1 h | `FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS` |
+| tokens de `mints` | 100 | `FUNRUN_REPLAY_MAX_MINTS` |
+| CPU des exécutions d'un replay | 10 min | `FUNRUN_REPLAY_CPU_MS` |
+| lectures d'un replay (historique rejoué + lectures des fonctions) | 8 Gio | `FUNRUN_REPLAY_READ_MB` |
+| livraisons d'un replay | 50 000 | `FUNRUN_REPLAY_MAX_DELIVERIES` |
+
+Le CPU et les lectures des exécutions d'un replay comptent dans les mesures du
+compte (`/v1/measurements`) comme toute exécution, l'historique rejoué aussi
+(`readBytes`). Chaque livraison est une exécution ordinaire (budget par
+exécution). Toutes les exécutions des replays d'un compte, sous-travaux
+compris, partagent `FUNRUN_REPLAY_PARALLEL` (2) des 8 places du compte : il en
+reste toujours au moins 6 au direct.
+
+**Coût mesuré** (heure réelle 2026-11-07 04:00, 812 567 lignes, `order.t2`
+calculé ; 12 cœurs). Lecture (token-api, `examples/replay_cost.rs`) :
+
+| Portée | Événements | Durée | Événements/s | Heures simulées/min |
+| --- | --- | --- | --- | --- |
+| 1 token actif | 21 464 | 2,1 s | 10 240 | 28,6 |
+| 100 tokens les plus actifs | 571 007 | 76 s | 7 490 | 0,8 |
+| tous les tokens | 832 535 | 241 s | 3 450 | 0,25 |
+
+Livraison (funrun, bac à sable de test, fonction vide) : 3 550 événements/s
+(111 livraisons/s de 32). Bout à bout, sans le CPU de la fonction : environ
+2 600 événements/s pour 1 token (~7 h simulées/min), 2 400 pour 100 tokens
+(~0,25 h/min), 1 750 pour tous les tokens (~8 min par heure). Préparer une
+heure de tous les tokens lit ~1 400 blocs (l'heure et ses deux voisines, qui
+peuvent contenir des lignes de la fenêtre) en ~200 s sur un cœur, écrit
+~140 Mo de fichiers temporaires compressés et tient sous ~300 Mo de mémoire.
+Une heure préparée sert à toutes les fenêtres et pages qui la lisent (12
+heures gardées par défaut). token-api prépare **à part**, sur ses propres
+threads de replay (1 par défaut), jamais sur ceux qui servent les lectures :
+une requête de replay n'attend jamais une préparation, elle reçoit « revenez
+dans N ms » et funrun réessaie sans occuper token-api (voir `docs/API.md`). Un
+replay « tous tokens » occupe donc au plus un cœur de token-api et fait
+attendre les préparations des autres replays, pas les lectures en direct.
+
+**Alignement avec le lanceur local (`feat/funrun-local-runner`).** Le lanceur
+local doit produire les mêmes livraisons à partir des données exportées :
+mêmes objets d'événement (opération JSON de l'API, `id` = `hour:line:op`,
+`publishSeq` 1, 2, 3… propre au replay), même ordre (heure par heure, chain
+order puis ordre fournisseur, événement de pool en `op` 65535 après les trades
+de sa ligne), mêmes lots (32), mêmes `gap` (`history_gap`, `retention`,
+`not_sealed`, `fromMs`/`toMs`), même champ `replay` (`clockMs` = heure du
+dernier événement) et `orderFallback`, même règle du volume depuis la création
+(connu seulement pour les tokens créés dans la fenêtre) et état isolé qui
+démarre vide. À la fusion : partager `classify_market` (funrun) ou en
+reproduire les règles, et vérifier sur une même heure exportée que les deux
+donnent des livraisons identiques (le test `replays_deliver_in_order_batched_and_deterministically`
+sert de référence de format).
 
 ## État, versions et migrations
 

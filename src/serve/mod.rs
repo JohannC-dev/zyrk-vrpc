@@ -5,3 +5,4 @@ pub mod open;
 pub mod ops;
 pub mod price_signals;
 pub mod query;
+pub mod replay;

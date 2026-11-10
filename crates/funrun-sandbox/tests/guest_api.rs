@@ -172,10 +172,10 @@ fn context_has_the_sdk_shape() {
         ran.ok()["shape"],
         json!({
             "execution": { "id": "string", "workflow": "string", "program": "string", "version": "string", "attempt": "number" },
-            "data": { "walletTrades": "function", "tokenTrades": "function", "tokenTotals": "function", "volumeSearch": "function" },
+            "data": { "walletTrades": "function", "tokenTrades": "function", "tokenTotals": "function", "tokenInfo": "function", "volumeSearch": "function" },
             "state": { "get": "function", "set": "function", "delete": "function" },
             "jobs": { "start": "function", "wait": "function", "result": "function", "continue": "function" },
-            "subscriptions": { "set": "function", "remove": "function" },
+            "subscriptions": { "set": "function", "remove": "function", "replay": "function" },
             "storage": { "short": storage_area, "long": storage_area, "durable": storage_area },
             "invoke": "function", "log": "function", "emit": "function",
             "webhook": { "send": "function" }
@@ -201,6 +201,7 @@ fn context_methods_become_host_operations() {
             await ctx.jobs.result(job);
             await ctx.subscriptions.set("s", { kind: "interval", everyMs: 1000 });
             await ctx.subscriptions.remove("s");
+            await ctx.subscriptions.replay({ subscription: { function: "f", trigger: { kind: "interval", everyMs: 1000 } }, sinceMs: 1, untilMs: 2 });
             await ctx.log("hello");
             await ctx.emit({ e: 1 });
             return { got, job };
@@ -236,6 +237,9 @@ fn context_methods_become_host_operations() {
                 subscription: json!({ "kind": "interval", "everyMs": 1000 })
             },
             HostOp::Unsubscribe { name: "s".into() },
+            HostOp::Replay {
+                request: json!({ "subscription": { "function": "f", "trigger": { "kind": "interval", "everyMs": 1000 } }, "sinceMs": 1, "untilMs": 2 })
+            },
             HostOp::Log {
                 value: json!("hello")
             },
@@ -244,7 +248,7 @@ fn context_methods_become_host_operations() {
             },
         ]
     );
-    assert_eq!(ran.usage.host_ops, 11);
+    assert_eq!(ran.usage.host_ops, 12);
 }
 
 #[test]
@@ -513,6 +517,37 @@ fn totals_and_volume_search_keep_json() {
     assert_eq!(
         ran.ok()["pages"],
         json!([{ "items": [{ "mint": MINT }], "nextCursor": null }])
+    );
+}
+
+#[test]
+fn token_info_returns_metadata_and_creation() {
+    let mut h = history();
+    let metadata = json!({ "name": "Coin", "symbol": "C", "decimals": 6, "source": "sealed" });
+    h.totals.insert(
+        MINT.into(),
+        json!({ "mint": MINT, "known": true, "sinceCreation": { "createdMs": 5 },
+            "creation": { "timeMs": 5 }, "metadata": metadata }),
+    );
+    let mut fake = Fake::in_process(h, 1);
+    let code = program(&format!(
+        r#"info: async (ctx) => [await ctx.data.tokenInfo("{MINT}"), await ctx.data.tokenInfo("other")],
+           bad: async (ctx) => {{ try {{ await ctx.data.tokenInfo(1); }} catch (e) {{ return e.code; }} }}"#
+    ));
+    fake.load("p", &code).unwrap();
+    let ran = fake.run("p", "info", json!({}));
+    assert_eq!(
+        ran.ok()[0],
+        json!({ "mint": MINT, "known": true, "createdMs": 5, "creation": { "timeMs": 5 }, "metadata": metadata })
+    );
+    assert_eq!(
+        ran.ok()[1],
+        json!({ "mint": "other", "known": false, "createdMs": null, "creation": null, "metadata": null })
+    );
+    assert_eq!(ran.usage.read_calls, 2);
+    assert_eq!(
+        fake.run("p", "bad", json!({})).ok(),
+        &json!("invalid_argument")
     );
 }
 

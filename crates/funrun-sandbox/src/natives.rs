@@ -37,6 +37,7 @@ pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Loca
         ("op", op.map_fn_to()),
         ("read", read.map_fn_to()),
         ("totals", totals.map_fn_to()),
+        ("info", info.map_fn_to()),
         ("volume", volume.map_fn_to()),
         ("encode", encode.map_fn_to()),
         ("decode", decode.map_fn_to()),
@@ -661,6 +662,31 @@ fn totals(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
         (s.reader.clone(), s.reads.clone())
     };
     let result = reads.measure(|| reader.token_totals(&mint, quote.as_deref()));
+    if let Some(v) = json_result(scope, result) {
+        rv.set(v);
+    }
+}
+
+/// `N.info(mint)`: `/v1/tokens/{mint}/info`.
+fn info(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    if !read_allowed(scope) {
+        return;
+    }
+    let Some(mint) = string_arg(scope, args.get(0)) else {
+        throw(
+            scope,
+            codes::INVALID_ARGUMENT,
+            "Expected a mint address",
+            None,
+        );
+        return;
+    };
+    let (reader, reads) = {
+        let slot = state(scope);
+        let s = slot.borrow();
+        (s.reader.clone(), s.reads.clone())
+    };
+    let result = reads.measure(|| reader.token_info(&mint));
     if let Some(v) = json_result(scope, result) {
         rv.set(v);
     }

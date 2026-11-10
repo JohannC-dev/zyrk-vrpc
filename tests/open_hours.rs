@@ -845,5 +845,13 @@ fn metadata_prefers_the_last_row_of_the_newest_open_hour() -> Result<()> {
     assert_eq!(t["metadata"]["source"], "open");
     assert_eq!(t["metadata"]["asOfMs"], OPEN * H + 2000);
     assert_eq!(t["metadata"]["namesTruncated"], false);
+    let info = query::token_info_live(&mut s, &open, MINT)?;
+    assert_eq!(info["metadata"], t["metadata"]);
+    // Sealed hours only: the sealed row.
+    let sealed = query::token_info(&mut s, MINT)?;
+    assert_eq!(sealed["metadata"]["name"], "sealed");
+    assert_eq!(sealed["metadata"]["source"], "sealed");
+    assert_eq!(sealed["metadata"]["decimals"], 6);
+    assert_eq!(sealed["metadata"]["uri"], Value::Null);
     Ok(())
 }

@@ -135,6 +135,11 @@ pub fn route(
         ["internal", "v1", "tokens", mint, "totals"] => {
             query::token_totals_live(store, &cfg.open, mint, p)
         }
+        ["internal", "v1", "tokens", mint, "info"] => {
+            query::token_info_live(store, &cfg.open, mint)
+        }
+        ["internal", "v1", "replay", "events"] => super::replay::events(store, p),
+        ["internal", "v1", "replay", "price-signals"] => super::replay::price_signals(store, p),
         ["internal", "v1", "wallets", w, "buys"] => query::wallet_buys_live(store, &cfg.open, w, p),
         ["internal", "v1", "wallets", w, "operations"] => {
             query::wallet_operations_live(store, &cfg.open, w, p)
@@ -346,6 +351,9 @@ pub fn serve(
     stop: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
 ) -> Result<()> {
+    // Replay runs left by an earlier process (preparations run on their own
+    // pool, never on these threads: see `replay`).
+    super::replay::cleanup_stale();
     let server = Arc::new(Server::http(addr).map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?);
     eprintln!(
         "{}",
