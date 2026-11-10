@@ -225,6 +225,9 @@ pub fn backoff_ms(options: &WebhookOptions, attempts: u32) -> i64 {
 
 // ---- configuration ---------------------------------------------------------
 
+/// Ports a webhook URL may name (none: 443).
+pub const WEBHOOK_PORTS: [&str; 2] = ["443", "8443"];
+
 /// `https://host[:port][/path][?query]`, no user info, no fragment, at most
 /// 2048 bytes. The address itself is checked by the gateway at each delivery.
 pub fn check_url(url: &str, allow_http: bool) -> Result<()> {
@@ -269,6 +272,17 @@ pub fn check_url(url: &str, allow_http: bool) -> Result<()> {
         }
         host
     };
+    // Only the HTTPS ports (same list as the gateway's deliverer): a
+    // webhook never reaches another service of the receiving host. Local
+    // development (`allow_http`) takes any port.
+    let port = authority
+        .rsplit_once(']')
+        .map_or(authority, |(_, after)| after)
+        .rsplit_once(':')
+        .map(|(_, p)| p);
+    if !allow_http && port.is_some_and(|p| !WEBHOOK_PORTS.contains(&p)) {
+        return bad("only ports 443 (the default) and 8443 are accepted");
+    }
     if host.is_empty()
         || !host
             .bytes()
@@ -414,11 +428,20 @@ impl Store {
         check_url(&body.url, options.allow_http)?;
         check_events(&body.events)?;
         let events = serde_json::to_string(&body.events)?;
-        let created = if self.webhook_row(account)?.is_some() {
+        let created = if let Some(row) = self.webhook_row(account)? {
             self.conn.execute(
                 "UPDATE webhooks SET url=?, events=?, enabled=?, updated=? WHERE account=?",
                 params![body.url, events, body.enabled, now, account],
             )?;
+            // Nothing is given up while a webhook is disabled: its head's
+            // give-up clock starts again when it is enabled again.
+            if body.enabled && !row.enabled {
+                self.conn.execute(
+                    "UPDATE webhook_messages SET head_since=?2 WHERE account=?1 AND state='pending' \
+                     AND head_since IS NOT NULL",
+                    params![account, now],
+                )?;
+            }
             None
         } else {
             let secret = new_secret();
@@ -477,7 +500,9 @@ impl Store {
 
     /// `DELETE /v1/webhook`: the configuration and every queued message.
     /// The account's `seq` goes on from where it was if a webhook is set
-    /// again (a receiver never sees it restart at 1).
+    /// again (a receiver never sees it restart at 1). The delivery log
+    /// (`/deliveries` attempts, at most `log_keep`) is kept: it tells what
+    /// happened before the deletion.
     pub fn delete_webhook(&self, account: &str) -> Result<bool> {
         self.conn.execute(
             "INSERT INTO webhook_seq(account,next_seq) SELECT account,next_seq FROM webhooks WHERE account=? \
@@ -488,8 +513,6 @@ impl Store {
             "DELETE FROM webhook_messages WHERE account=?",
             params![account],
         )?;
-        self.conn
-            .execute("DELETE FROM webhook_log WHERE account=?", params![account])?;
         Ok(self
             .conn
             .execute("DELETE FROM webhooks WHERE account=?", params![account])?
@@ -622,8 +645,12 @@ impl Store {
         Ok(())
     }
 
-    /// Fails heads that have been heads for `give_up_ms` (not leased). Only
-    /// heads have `head_since`: at most one row per account is read, through
+    /// Fails heads that have been heads for `give_up_ms` (not leased), of
+    /// enabled webhooks only (a disabled one keeps its queue; its clock
+    /// starts again when enabled). The last retry is due at exactly
+    /// `head_since + give_up_ms` ([`Store::record_webhook`]): such a head is
+    /// left to it (one lease period to be taken) instead of given up first. Only heads
+    /// have `head_since`: at most one row per account is read, through
     /// `webhook_expiry`. Runs at most every `expiry_every_ms`.
     fn expire_webhooks(&self, options: &WebhookOptions, now: i64) -> Result<()> {
         if now - self.webhook_expired_at.get() < options.expiry_every_ms {
@@ -631,12 +658,21 @@ impl Store {
         }
         self.webhook_expired_at.set(now);
         let mut stmt = self.conn.prepare(
-            "SELECT id,account,seq,attempts FROM webhook_messages WHERE state='pending' AND head_since<? AND (lease_until IS NULL OR lease_until<=?)",
+            "SELECT m.id,m.account,m.seq,m.attempts FROM webhook_messages m
+               JOIN webhooks w ON w.account=m.account AND w.enabled=1
+               WHERE m.state='pending' AND m.head_since<?1 AND (m.lease_until IS NULL OR m.lease_until<=?2)
+                 AND (m.next_at < m.head_since + ?3 OR m.next_at + ?4 < ?2)",
         )?;
         let old: Vec<(String, String, i64, i64)> = stmt
-            .query_map(params![now - options.give_up_ms, now], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?
+            .query_map(
+                params![
+                    now - options.give_up_ms,
+                    now,
+                    options.give_up_ms,
+                    options.lease_ms
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?
             .collect::<rusqlite::Result<_>>()?;
         for (id, account, seq, attempts) in old {
             self.fail_message(&id, &account, "gave_up", options, now)?;
@@ -835,8 +871,12 @@ impl Store {
                         .unwrap_or(0)
                         .min(options.retry_max_ms as u64) as i64,
                 );
-                let next = now + delay;
-                if next - head_since > options.give_up_ms {
+                // The last try is due when the head reaches its give-up
+                // time, not before: a message is retried for the whole
+                // `give_up_ms` (24 h), whatever the backoff.
+                let deadline = head_since + options.give_up_ms;
+                let next = (now + delay).min(deadline);
+                if now >= deadline {
                     self.fail_message(&report.id, &account, "gave_up", options, now)?;
                 } else {
                     self.conn.execute(
@@ -1118,6 +1158,13 @@ mod tests {
     fn urls() {
         assert!(check_url("https://bot.example.com/hook?x=1", false).is_ok());
         assert!(check_url("https://bot.example.com:8443/h", false).is_ok());
+        assert!(check_url("https://bot.example.com:443/h", false).is_ok());
+        for port in ["8080", "22", "6379", "80", "8444"] {
+            let url = format!("https://bot.example.com:{port}/h");
+            assert!(check_url(&url, false).is_err(), "{url}");
+        }
+        // Local development keeps any port.
+        assert!(check_url("http://127.0.0.1:41235/h", true).is_ok());
         assert!(check_url("https://[2001:db8::1]:8443/h", false).is_err());
         assert!(check_url("https://93.184.216.34/h", false).is_err());
         assert!(check_url("http://bot.example.com/", false).is_err());

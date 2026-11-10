@@ -907,6 +907,113 @@ fn give_up_counts_from_when_a_message_becomes_the_head() {
     assert_eq!(log["failedTotal"], 2);
 }
 
+fn put(
+    db: &funrun::store::Db,
+    account: &str,
+    enabled: bool,
+    o: &funrun::webhooks::WebhookOptions,
+    at: i64,
+) {
+    let body: funrun::webhooks::ConfigBody =
+        serde_json::from_value(json!({"url": "http://127.0.0.1:9/h", "enabled": enabled})).unwrap();
+    db.tx(|s| s.put_webhook(account, &body, o, at)).unwrap();
+}
+
+#[test]
+fn nothing_is_given_up_while_the_webhook_is_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = funrun::store::Db::open(&dir.path().join("f.sqlite")).unwrap();
+    let mut o = opts();
+    o.give_up_ms = 1_000;
+    o.lease_ms = 100;
+    let t0 = now_ms();
+    configure_direct(&db, "acct", &o);
+    queue(&db, "acct", 2, &o, t0);
+    put(&db, "acct", false, &o, t0 + 10);
+    // Disabled for far longer than the give-up time: nothing is leased,
+    // nothing fails.
+    assert!(
+        db.tx(|s| s.lease_webhooks(10, 10, &o, t0 + 60_000))
+            .unwrap()
+            .is_empty()
+    );
+    let log = db.tx(|s| s.webhook_deliveries("acct", 10)).unwrap();
+    assert_eq!(
+        (
+            log["pending"].as_i64(),
+            log["failed"].as_array().unwrap().len()
+        ),
+        (Some(2), 0)
+    );
+    // Enabled again: the head's clock starts now, it goes out.
+    put(&db, "acct", true, &o, t0 + 60_000);
+    let leased = db
+        .tx(|s| s.lease_webhooks(10, 10, &o, t0 + 60_500))
+        .unwrap();
+    assert_eq!(leased.len(), 1);
+    assert_eq!(leased[0]["seq"], 1);
+}
+
+#[test]
+fn the_last_retry_happens_at_the_give_up_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = funrun::store::Db::open(&dir.path().join("f.sqlite")).unwrap();
+    let mut o = opts();
+    o.give_up_ms = 10_000;
+    o.retry_base_ms = 8_000;
+    let t0 = now_ms();
+    configure_direct(&db, "acct", &o);
+    queue(&db, "acct", 1, &o, t0);
+    let report = |id: &str, attempt: i64| funrun::webhooks::Report {
+        id: id.into(),
+        attempt,
+        status: Some(500),
+        ..Default::default()
+    };
+    let first = db.tx(|s| s.lease_webhooks(10, 10, &o, t0)).unwrap();
+    let id = first[0]["id"].as_str().unwrap().to_string();
+    // At t0 + 6 s a backoff of 4 to 8 s would pass the give-up time: the
+    // message is not given up, its last try is due at t0 + 10 s.
+    db.tx(|s| s.record_webhook(&report(&id, 1), &o, t0 + 6_000))
+        .unwrap();
+    assert!(
+        db.tx(|s| s.lease_webhooks(10, 10, &o, t0 + 9_999))
+            .unwrap()
+            .is_empty()
+    );
+    let last = db
+        .tx(|s| s.lease_webhooks(10, 10, &o, t0 + 10_000))
+        .unwrap();
+    assert_eq!(last.len(), 1, "the last try goes at the give-up time");
+    db.tx(|s| s.record_webhook(&report(&id, 2), &o, t0 + 10_050))
+        .unwrap();
+    let log = db.tx(|s| s.webhook_deliveries("acct", 10)).unwrap();
+    assert_eq!(log["failed"][0]["seq"], 1);
+    assert_eq!(log["failed"][0]["attempts"], 2);
+}
+
+#[test]
+fn deleting_the_webhook_keeps_the_delivery_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = funrun::store::Db::open(&dir.path().join("f.sqlite")).unwrap();
+    let o = opts();
+    let t0 = now_ms();
+    configure_direct(&db, "acct", &o);
+    queue(&db, "acct", 1, &o, t0);
+    let leased = db.tx(|s| s.lease_webhooks(10, 10, &o, t0)).unwrap();
+    let r = funrun::webhooks::Report {
+        id: leased[0]["id"].as_str().unwrap().into(),
+        attempt: 1,
+        status: Some(204),
+        ..Default::default()
+    };
+    db.tx(|s| s.record_webhook(&r, &o, t0)).unwrap();
+    assert!(db.tx(|s| s.delete_webhook("acct")).unwrap());
+    let log = db.tx(|s| s.webhook_deliveries("acct", 10)).unwrap();
+    assert_eq!(log["attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(log["attempts"][0]["outcome"], "delivered");
+}
+
 #[test]
 fn expiry_runs_at_most_every_interval() {
     let dir = tempfile::tempdir().unwrap();
