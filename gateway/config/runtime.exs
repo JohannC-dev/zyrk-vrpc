@@ -20,7 +20,9 @@ if config_env() == :prod do
     rust_url: System.get_env("RUST_API_URL", "http://token-api:8787"),
     internal_token: fetch.("INTERNAL_TOKEN"),
     convex_site_url: fetch.("CONVEX_SITE_URL"),
-    gateway_sync_secret: fetch.("GATEWAY_SYNC_SECRET")
+    gateway_sync_secret: fetch.("GATEWAY_SYNC_SECRET"),
+    # /internal/funrun/snapshot (admin page, via Convex): its own secret.
+    funrun_admin_secret: System.get_env("FUNRUN_ADMIN_SECRET")
 
   if functions_url = System.get_env("FUNCTIONS_URL") do
     config :gateway,

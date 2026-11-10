@@ -20,7 +20,7 @@ defmodule GatewayWeb.Router do
     get("/accounts/:account", FunctionsController, :account)
   end
 
-  # Admin page (Convex action, on demand): GATEWAY_SYNC_SECRET, never an API key.
+  # Admin page (Convex action, on demand): FUNRUN_ADMIN_SECRET, never an API key.
   scope "/internal/funrun", GatewayWeb do
     get("/snapshot", FunrunAdminController, :snapshot)
   end

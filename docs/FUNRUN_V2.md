@@ -484,7 +484,7 @@ The publisher costs 1.6–1.8 % of one core and catches up a full hour in
 `x-functions-account` (with one: 404; the gateway's user proxy always sends
 one and only reaches `/v1/...`). Fetched on demand only: dashboard page
 `/admin/functions` → Convex action `funrun.snapshot` → gateway
-`/internal/funrun/snapshot` (`GATEWAY_SYNC_SECRET`) → here, every 15 s while
+`/internal/funrun/snapshot` (`FUNRUN_ADMIN_SECRET`) → here, every 15 s while
 the page is visible; funrun reuses a snapshot for 10 s. Nothing is pushed
 to or stored in Convex; the page reads only the e-mails of the accounts it
 shows (`admin.emails`).

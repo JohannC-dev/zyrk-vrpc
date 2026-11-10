@@ -282,8 +282,13 @@ seraient plus (il faudrait les régénérer). Sans lui, tout marche, mais la cop
 après création n'est pas disponible. Les clés créées avant cette version n'ont
 pas de copie : leur propriétaire doit cliquer « Régénérer ».
 
-**Secrets** : aucun autre nouveau que `API_KEY_ENCRYPTION_KEY`. `FUNCTIONS_TOKEN` (gateway = funrun),
-`INTERNAL_TOKEN` (rust = funrun) et `GATEWAY_SYNC_SECRET` restent les mêmes.
+**Secrets** : deux nouveaux, `API_KEY_ENCRYPTION_KEY` (ci-dessus) et
+`FUNRUN_ADMIN_SECRET` (page admin « Fonctions » : même valeur dans les
+variables de la gateway et `npx convex env set FUNRUN_ADMIN_SECRET "$(openssl rand -hex 32)"` ;
+sans lui, seule cette page est indisponible). Recommandé :
+`WEBHOOK_BLOCKED_CIDRS` sur la gateway (nos IP publiques, voir DEPLOY.md).
+`FUNCTIONS_TOKEN` (gateway = funrun), `INTERNAL_TOKEN` (rust = funrun) et
+`GATEWAY_SYNC_SECRET` restent les mêmes.
 
 **GitHub** : vérifier que la variable `COOLIFY_FUNRUN_UUID` est posée
 (*Settings → Secrets and variables → Actions → Variables*, au niveau du dépôt ;

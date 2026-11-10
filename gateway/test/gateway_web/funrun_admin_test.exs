@@ -9,14 +9,21 @@ defmodule GatewayWeb.FunrunAdminTest do
 
   setup do
     for {k, v} <- [
-          gateway_sync_secret: @secret,
+          funrun_admin_secret: @secret,
+          gateway_sync_secret: String.duplicate("g", 32),
           functions_url: "http://funrun",
           functions_token: @token
         ],
         do: Application.put_env(:gateway, k, v)
 
     on_exit(fn ->
-      for k <- [:gateway_sync_secret, :functions_url, :functions_token, :funrun_admin_req_options],
+      for k <- [
+            :funrun_admin_secret,
+            :gateway_sync_secret,
+            :functions_url,
+            :functions_token,
+            :funrun_admin_req_options
+          ],
           do: Application.delete_env(:gateway, k)
     end)
   end
@@ -51,6 +58,8 @@ defmodule GatewayWeb.FunrunAdminTest do
     assert call(nil).status == 401
     assert call("Bearer " <> @raw).status == 401
     assert call("Bearer " <> String.duplicate("x", 32)).status == 401
+    # The key sync secret does not open the admin view.
+    assert call("Bearer " <> String.duplicate("g", 32)).status == 401
     refute_received {:asked, _, _, _}
     ok = call("Bearer " <> @secret)
     assert ok.status == 200

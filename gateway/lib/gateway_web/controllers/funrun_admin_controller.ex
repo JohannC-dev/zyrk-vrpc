@@ -2,9 +2,13 @@ defmodule GatewayWeb.FunrunAdminController do
   @moduledoc """
   Relays funrun's admin snapshot (`GET /admin/snapshot` on the internal
   network) to the dashboard's Convex action, only when an admin has the page
-  open. Authenticated with `GATEWAY_SYNC_SECRET` (the secret the gateway
-  already shares with Convex, here in the other direction); an API key never
-  gets in. funrun's snapshot is bounded (top accounts, last incidents); the
+  open. Authenticated with its own secret, `FUNRUN_ADMIN_SECRET` (set on the
+  gateway and in Convex; never the key sync secret, which must not open an
+  admin view); an API key never gets in. Without it the route answers 401.
+
+  Timeouts: 2 s to connect to funrun, 4 s for its answer, under the 10 s the
+  Convex action waits (`dashboard/convex/funrunFetch.ts`), so the page shows
+  the real cause (`funrun_unreachable`) rather than its own timeout. funrun's snapshot is bounded (top accounts, last incidents); the
   relay refuses anything larger than #{div(1_048_576, 1024)} KiB.
   """
   use Phoenix.Controller, formats: [:json]
@@ -13,7 +17,7 @@ defmodule GatewayWeb.FunrunAdminController do
   @max_bytes 1_048_576
 
   def snapshot(conn, _params) do
-    secret = Application.get_env(:gateway, :gateway_sync_secret)
+    secret = Application.get_env(:gateway, :funrun_admin_secret)
     supplied = List.first(get_req_header(conn, "authorization")) || ""
 
     cond do
@@ -51,8 +55,8 @@ defmodule GatewayWeb.FunrunAdminController do
            [
              url: base <> "/admin/snapshot",
              auth: {:bearer, token},
-             receive_timeout: 5_000,
-             connect_options: [timeout: 3_000],
+             receive_timeout: 4_000,
+             connect_options: [timeout: 2_000],
              retry: false,
              redirect: false,
              decode_body: false

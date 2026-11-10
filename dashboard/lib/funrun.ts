@@ -130,8 +130,8 @@ export function refreshBanner(r: Refresh, now: number): { tone: "good" | "bad" |
     const why: Record<string, string> = {
       funrun_unreachable: "funrun injoignable",
       gateway_unreachable: "gateway injoignable",
-      gateway_unauthorized: "la gateway refuse l'accès (GATEWAY_SYNC_SECRET différent ?)",
-      not_configured: "Convex n'est pas configuré (GATEWAY_URL / GATEWAY_SYNC_SECRET)",
+      gateway_unauthorized: "la gateway refuse l'accès (FUNRUN_ADMIN_SECRET différent ?)",
+      not_configured: "Convex n'est pas configuré (GATEWAY_URL / FUNRUN_ADMIN_SECRET)",
       invalid_snapshot: "réponse de funrun illisible",
       action_failed: "l'appel Convex a échoué",
     };

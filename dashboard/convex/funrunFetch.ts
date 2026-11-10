@@ -2,7 +2,7 @@
 // Rien n'est écrit dans la base Convex (coût d'E/S nul quand personne ne regarde).
 
 export type FunrunFailure =
-  | "not_configured" // GATEWAY_URL ou GATEWAY_SYNC_SECRET absent côté Convex
+  | "not_configured" // GATEWAY_URL ou FUNRUN_ADMIN_SECRET absent côté Convex
   | "gateway_unreachable" // pas de réponse de la gateway (arrêtée, réseau, délai)
   | "gateway_unauthorized" // secrets différents entre Convex et la gateway
   | "funrun_unreachable" // la gateway répond, funrun non
@@ -12,7 +12,10 @@ export type FunrunResult =
   | { ok: true; fetchedAt: number; snapshot: Record<string, unknown> }
   | { ok: false; fetchedAt: number; error: FunrunFailure; detail?: string };
 
-export const FETCH_TIMEOUT_MS = 8_000;
+// Plus long que ce que la gateway attend de funrun (2 s de connexion + 4 s
+// de réponse) : une panne de funrun s'affiche comme telle, pas comme un délai
+// dépassé de la gateway.
+export const FETCH_TIMEOUT_MS = 10_000;
 
 /** Interroge la gateway ; ne lève jamais : toute panne devient un `error` lisible. */
 export async function fetchFunrunSnapshot(

@@ -62,7 +62,8 @@ clés sont refusées : retirer `GATEWAY_JWT_PRIVATE_KEY` rebascule en HTTP.
 | --- | --- | --- |
 | `INTERNAL_TOKEN` | token-api, gateway | API privée Rust |
 | `SECRET_KEY_BASE`, `PHX_HOST` | gateway | Phoenix |
-| `GATEWAY_SYNC_SECRET` | gateway **et** Convex (`npx convex env set`) | synchro clés/usage ; sert aussi, dans l'autre sens, à la page admin « Fonctions » (Convex → gateway `/internal/funrun/snapshot`) |
+| `GATEWAY_SYNC_SECRET` | gateway **et** Convex (`npx convex env set`) | synchro clés/usage |
+| `FUNRUN_ADMIN_SECRET` | gateway **et** Convex (`npx convex env set`), même valeur | page admin « Fonctions » seulement (Convex → gateway `/internal/funrun/snapshot`), 32 octets au moins (`openssl rand -hex 32`), différent de `GATEWAY_SYNC_SECRET`. Absent : la page affiche « Convex n'est pas configuré » (ou 401 côté gateway) |
 | `GATEWAY_URL` | Convex (`npx convex env set`) | URL publique de la gateway (`https://api.…`, sans `/` final) ; seule la page admin « Fonctions » s'en sert. Absente : la page affiche « Convex n'est pas configuré » |
 | `CONVEX_SITE_URL` | gateway | `https://<deployment>.convex.site` |
 | `GATEWAY_JWT_PRIVATE_KEY` | gateway | clé RSA PEM signant les JWT de la gateway (active l'abonnement aux clés) |
@@ -431,7 +432,7 @@ bascule, avec un essai sur une copie du compose.
 `/admin/functions` du dashboard, réservée aux administrateurs. Elle ne lit
 rien dans la base Convex : tant qu'elle est ouverte et visible, elle appelle
 toutes les 15 s l'action Convex `funrun.snapshot`, qui interroge la gateway
-(`GET /internal/funrun/snapshot`, `GATEWAY_SYNC_SECRET`), qui relaie
+(`GET /internal/funrun/snapshot`, `FUNRUN_ADMIN_SECRET`), qui relaie
 `GET /admin/snapshot` de funrun (réseau interne, `FUNCTIONS_TOKEN`, sans
 en-tête de compte ; le proxy utilisateur n'y accède jamais). Coût Convex nul
 quand personne ne regarde, ~240 appels d'action par heure de consultation.
@@ -451,8 +452,12 @@ rouge sur la page (« funrun injoignable » / « gateway injoignable », avec
 l'heure de la dernière réponse), les coupures passées dans « Redémarrages » et
 les trous de la courbe 24 h.
 
-Pour l'activer : `npx convex env set GATEWAY_URL https://api.…` (le
-`GATEWAY_SYNC_SECRET` est déjà posé des deux côtés).
+Pour l'activer : `npx convex env set GATEWAY_URL https://api.…`, puis un
+secret propre à cette page, posé des deux côtés avec la même valeur :
+`FUNRUN_ADMIN_SECRET` (`openssl rand -hex 32`) dans les variables de la
+gateway (Coolify) et `npx convex env set FUNRUN_ADMIN_SECRET …`. Délais : la
+gateway attend funrun 2 s (connexion) + 4 s (réponse), l'action Convex attend
+la gateway 10 s.
 
 ### Bascule, après un déploiement funrun sain
 
