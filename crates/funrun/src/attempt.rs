@@ -106,6 +106,10 @@ struct Attempt {
     uploads: BTreeMap<String, crate::storage::Upload>,
     /// `ctx.webhook.send` calls of this attempt (the `index` of the next).
     webhooks_sent: u32,
+    /// The workflow's usage before this inline attempt was admitted: put
+    /// back when the attempt is abandoned for a queued run
+    /// ([`InlineEnd::NeedsJobs`]), which is the real one.
+    workflow_before: Option<WorkflowUsage>,
     /// An inline replay attempt: state, workflow, emits and records in memory.
     inline: Option<Arc<Mutex<ReplayMemory>>>,
     /// The argument, output and op limits of this attempt are this many
@@ -126,7 +130,7 @@ pub struct ReplayMemory {
     /// Sum of the stored sizes and the keys (`Store::state_bytes`).
     pub state_bytes: u64,
     pub workflows: HashMap<String, WorkflowUsage>,
-    /// `replay_emits` rows: (created, body).
+    /// Emits for the replay's feed: (created, body).
     pub emits: Vec<(i64, Value)>,
     /// Final records (succeeded, continued, failed, cancelled).
     pub jobs: Vec<Job>,
@@ -134,6 +138,9 @@ pub struct ReplayMemory {
     pub usages: Vec<(Usage, u64, Ending)>,
     /// First emit of the running attempt.
     attempt_emits: usize,
+    /// JSON bytes of `emits` and `jobs` (a checkpoint comes sooner when
+    /// they grow, `replay::FEED_FLUSH_BYTES`).
+    pub feed_bytes: u64,
 }
 
 impl ReplayMemory {
@@ -174,16 +181,37 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
     let started_ms = now_ms();
     let options = engine.options.clone();
     let admitted = engine.db.tx(|s| {
+        // A job of a replay that no longer runs (cancelled, failed, a
+        // restart) never runs: cancelled at once.
+        if let Some(replay) = &job.replay
+            && s.replay(&job.account, replay)?
+                .is_none_or(|r| r["status"] != "running")
+        {
+            s.cancel_job(&job.account, &job.id, started_ms)?;
+            return Ok(Err(()));
+        }
         let reserved = policy::admit(s, &options, &job)?;
         let Some(program) = s.program(&job.account, &job.program)? else {
-            return Ok(None);
+            return Ok(Ok(None));
         };
         let code = s.code(&job.account, &job.program, &job.version)?;
-        Ok(Some((reserved, program, code)))
+        Ok(Ok(Some((reserved, program, code))))
     });
     let (reserved, program, code) = match admitted {
-        Ok(Some(admitted)) => admitted,
-        Ok(None) => {
+        Ok(Err(())) => {
+            engine.monitor.attempt(
+                &job.account,
+                &job.program,
+                &job.id,
+                Ending::Cancelled,
+                Some("cancelled"),
+                0.0,
+                0.0,
+            );
+            return engine.job_changed();
+        }
+        Ok(Ok(Some(admitted))) => admitted,
+        Ok(Ok(None)) => {
             return record_start_failure(
                 &engine,
                 &job,
@@ -200,6 +228,7 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         ..Usage::default()
     };
     usage.read_calls = 0;
+    let scale = u64::from(job.scale.max(1));
     let mut attempt = Attempt {
         engine: engine.clone(),
         job,
@@ -217,8 +246,9 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         logs: Vec::new(),
         uploads: BTreeMap::new(),
         webhooks_sent: 0,
+        workflow_before: None,
         inline: None,
-        scale: 1,
+        scale,
     };
     let end = attempt.run_sandbox(&code, &mut abort).await;
     // An abort that raced with `Done` (cancel, forced deploy) wins: nothing commits.
@@ -251,7 +281,10 @@ pub async fn run_inline(
         let mut m = ReplayMemory::lock(&memory);
         m.attempt_emits = m.emits.len();
         let workflow = m.workflows.entry(job.workflow.clone()).or_default();
-        policy::reserve(workflow, &options).inspect(|r| workflow.add(&r.charge()))
+        let before = *workflow;
+        policy::reserve(workflow, &options)
+            .inspect(|r| workflow.add(&r.charge()))
+            .map(|r| (r, before))
     };
     let mut attempt = Attempt {
         engine: engine.clone(),
@@ -277,11 +310,15 @@ pub async fn run_inline(
         logs: Vec::new(),
         uploads: BTreeMap::new(),
         webhooks_sent: 0,
+        workflow_before: None,
         inline: Some(memory),
         scale: scale.max(1),
     };
     match admitted {
-        Ok(reserved) => attempt.reserved = reserved,
+        Ok((reserved, before)) => {
+            attempt.reserved = reserved;
+            attempt.workflow_before = Some(before);
+        }
         Err(error) => return attempt.fail_inline(Engine::error_fault(&error), None),
     }
     let end = attempt.run_sandbox(code, &mut abort).await;
@@ -443,12 +480,13 @@ impl Attempt {
             cpu_ms: self.reserved.cpu_ms,
             read_bytes: self.reserved.read_bytes,
             read_ms: self.reserved.read_ms,
+            // Only a delivery's events grow with its batch: other arguments
+            // (continuations, children) keep the live limit.
             input_bytes: if self.job.args["kind"] == "events" {
-                options.exec.event_input_bytes
+                options.exec.event_input_bytes.saturating_mul(self.scale)
             } else {
                 options.exec.input_bytes
-            }
-            .saturating_mul(self.scale),
+            },
             output_bytes: options.exec.output_bytes.saturating_mul(self.scale),
             host_ops: options.exec.host_ops.saturating_mul(self.scale),
             ..options.exec.clone()
@@ -690,7 +728,12 @@ impl Attempt {
         let Some(storage) = self.engine.storage.clone() else {
             return Err(crate::storage::disabled());
         };
-        let account = self.job.account.clone();
+        // A replay reads and writes its own space, never the account's
+        // objects (`storage::scratch_account`).
+        let account = match &self.job.replay {
+            Some(replay) => crate::storage::scratch_account(&self.job.account, replay),
+            None => self.job.account.clone(),
+        };
         let invalid = |m: &str| storage_error(StorageCode::InvalidRequest, m);
         let decode = |data: &str| -> Result<Vec<u8>> {
             if data.len() > b64::encoded_len(STORAGE_CHUNK_BYTES as usize) {
@@ -966,21 +1009,31 @@ impl Attempt {
         if let Some(memory) = &self.inline {
             let created = now_ms();
             let body = crate::store::replay_emit_body(&self.job, "emitted", value, created);
-            ReplayMemory::lock(memory).emits.push((created, body));
+            let mut m = ReplayMemory::lock(memory);
+            m.feed_bytes += json_bytes(&body);
+            m.emits.push((created, body));
             return Ok(Value::Null);
         }
         let usage = self.usage.clone();
         let job = self.job.clone();
+        let replay = job.replay.is_some();
         let running = self.engine.db.tx(|s| {
             // Only the usage of a job still running: never revive a cancelled one.
             if !s.update_running_usage(&job.account, &job.id, &usage)? {
                 return Ok(false);
             }
-            s.emit(&job, "emitted", value.clone())?;
+            if !replay {
+                s.emit(&job, "emitted", value.clone())?;
+            }
             Ok(true)
         })?;
         if !running {
             return Err(fault(Kind::Permission, "cancelled").into());
+        }
+        // A replay's emits go to its feed (to the user, never the store).
+        if let Some(id) = &job.replay {
+            let body = crate::store::replay_emit_body(&job, "emitted", value, now_ms());
+            self.engine.feeds.push(id, [body]);
         }
         Ok(Value::Null)
     }
@@ -1067,6 +1120,7 @@ impl Attempt {
             return Err(fault(Kind::Limit, "continuation_state_too_large").into());
         }
         let id = derived_id(&self.job.id, "continue");
+        let scale = self.job.scale;
         self.continuation = Some(self.job.derived(
             NewJob {
                 id: Some(id.clone()),
@@ -1079,6 +1133,10 @@ impl Attempt {
             },
             now_ms(),
         ));
+        // A delivery's continuation keeps its limits.
+        if let Some(next) = &mut self.continuation {
+            next.scale = scale;
+        }
         Ok(Value::String(id))
     }
 
@@ -1511,6 +1569,8 @@ impl Attempt {
             .output_bytes
             .saturating_sub(self.job.usage.output_bytes);
         m.usages.push((self.usage.clone(), output, Ending::Ok));
+        m.feed_bytes += completed.result.as_ref().map_or(0, json_bytes)
+            + completed.logs.iter().map(json_bytes).sum::<u64>();
         m.jobs.push(completed);
         Ok(self.continuation.take().map(Box::new))
     }
@@ -1538,9 +1598,13 @@ impl Attempt {
             .saturating_sub(self.job.usage.output_bytes);
         let job = &self.job;
         if reason.code() == NEEDS_JOBS {
-            // Not an outcome of the function: its usage is counted, as a
-            // cancelled attempt, its emits dropped; the queued run is the
-            // real one.
+            // Not an outcome of the function: its usage is measured for the
+            // account (as a cancelled attempt), but it costs the workflow
+            // nothing (attempt, CPU, reads, output: put back as before it
+            // started); its emits are dropped; the queued run is the real one.
+            if let Some(before) = self.workflow_before.take() {
+                m.workflows.insert(self.job.workflow.clone(), before);
+            }
             let from = m.attempt_emits;
             m.emits.truncate(from);
             m.usages

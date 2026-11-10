@@ -123,15 +123,19 @@ async fn the_service_replay_delivers_the_local_runners_deliveries() {
             assert!(tokio::time::Instant::now() < deadline, "{name} did not end");
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let deliveries: Vec<Value> =
-            h.db.read(|s| s.replay_jobs("alice", &id, 0, 1000))
-                .unwrap()
-                .into_iter()
-                .map(|j| {
-                    assert_eq!(j.status, JobStatus::Succeeded, "{j:?}");
-                    normalize(&j.result.unwrap())
-                })
-                .collect();
+        let deliveries: Vec<Value> = h
+            .engine
+            .feeds
+            .read("alice", &id, 0, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e["kind"] == "execution")
+            .map(|e| serde_json::from_value::<funrun::model::Job>(e["execution"].clone()).unwrap())
+            .map(|j| {
+                assert_eq!(j.status, JobStatus::Succeeded, "{j:?}");
+                normalize(&j.result.unwrap())
+            })
+            .collect();
         got.insert(name, Value::Array(deliveries));
     }
     assert_eq!(

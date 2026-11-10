@@ -15,23 +15,31 @@
 //!   The driver runs them itself (`attempt::run_inline`): one execution per
 //!   delivery, as live, in an execution slot of the account kept from one
 //!   delivery to the next; the replay's state, the delivery's workflow, its
-//!   emits and its record stay in memory ([`ReplayMemory`]) and are written
-//!   at checkpoints (every [`CHECKPOINT_MS`] or [`CHECKPOINT_DELIVERIES`]).
+//!   emits and its record stay in memory ([`ReplayMemory`]) until a
+//!   checkpoint (every [`CHECKPOINT_MS`], [`CHECKPOINT_DELIVERIES`] or
+//!   [`FEED_FLUSH_BYTES`]): measurements in the store, emits and records
+//!   to the replay's feed (`crate::replay_feed`: sent to the user, never
+//!   stored), state and progress in the store.
 //!   A delivery that asks for jobs (`ctx.jobs.start`, `wait`, `result`)
 //!   hands everything to the store and the replay goes on with queued jobs
-//!   (the next one queued once every job of the replay is final).
+//!   (the next one queued once every job of the replay is final; the final
+//!   ones then leave the store for the feed).
 //! - Source pages are read one ahead, while the deliveries run.
 //! - Isolation: replay jobs (`Job::replay`) read and write a sandboxed
-//!   state that starts empty ([`state_owner`]), their emits and status
-//!   events stay in the replay (never on the account stream), and they may
-//!   not change subscriptions nor start replays.
+//!   state that starts empty ([`state_owner`]) and a storage space of
+//!   their own (`storage::scratch_account`, in the account's `short` quota,
+//!   deleted at the end unless `keepStorage` copies it), their emits and
+//!   status events stay in the replay (never on the account stream), and
+//!   they may not change subscriptions nor start replays.
 //! - Budgets: the CPU and reads of replay jobs count in the account's
 //!   measurements like any execution, the history read by the source too;
-//!   each replay has its own CPU, read, delivery and event bounds, an account runs
+//!   each replay has its own CPU, read, delivery, event and wall-clock
+//!   bounds ([`ReplayLimits::max_duration_ms`]), an account runs
 //!   [`ReplayLimits::concurrent`] at once (no daily quota).
 //!
 //! Replays are driven in memory: a restart of the orchestrator fails the
-//! running ones (`service_restarted`).
+//! running ones (`service_restarted`) and cancels their jobs; a driver
+//! that panics fails its replay (`replay_crashed`, [`DriveGuard`]).
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -48,6 +56,7 @@ use crate::model::{
 use crate::policy;
 use crate::upstream::{EventPage, MarketEvent, REPLAY_WAIT, ReplayQuery};
 use crate::windows::VolumeWindows;
+use funrun_proto::ipc::StorageArea;
 
 const HOUR_MS: i64 = 3_600_000;
 /// Window of a `priceVariation` replay (token-api computes it in one request).
@@ -73,6 +82,13 @@ pub fn max_event_input_bytes(live_batch: u32) -> u64 {
 const CHECKPOINT_DELIVERIES: u64 = 1_024;
 /// Longest time between two checkpoints of a running replay.
 const CHECKPOINT_MS: i64 = 1_000;
+/// Emits and records in memory that make a checkpoint come sooner (they
+/// then go to the feed, whose room is checked before each delivery).
+const FEED_FLUSH_BYTES: u64 = 1 << 20;
+/// Checkpoints in a row that may fail on a store error before the replay does.
+const MAX_FAILED_CHECKPOINTS: u32 = 3;
+/// Keys a `keepStorage.keys` list names, at most.
+pub const MAX_KEEP_KEYS: usize = 1_000;
 
 /// Per-account and per-replay bounds (`FUNRUN_REPLAY_*`, see `main.rs`).
 /// Defaults come from the measured cost (docs/FUNCTIONS.md, *Replay*).
@@ -106,6 +122,11 @@ pub struct ReplayLimits {
     pub parallel: u32,
     /// Longest wait for token-api to prepare history, per page.
     pub source_wait_ms: u64,
+    /// Longest wall-clock time of one replay, waits included (an idle
+    /// replay never keeps its place for longer).
+    pub max_duration_ms: u64,
+    /// What waits in the feeds of the replays to be read by the user.
+    pub feed: crate::replay_feed::FeedLimits,
 }
 
 impl Default for ReplayLimits {
@@ -123,6 +144,8 @@ impl Default for ReplayLimits {
             page: 500,
             parallel: 2,
             source_wait_ms: 30 * 60_000,
+            max_duration_ms: 30 * 60_000,
+            feed: crate::replay_feed::FeedLimits::default(),
         }
     }
 }
@@ -143,6 +166,64 @@ pub struct ReplayRequest {
     pub until_ms: i64,
     /// Events per delivery (`batchSize`), when not live's.
     pub batch: Option<u32>,
+    /// `keepStorage`: what of the replay's storage is copied to the
+    /// account's storage when it succeeds (else everything is deleted).
+    pub keep_storage: Option<KeepStorage>,
+}
+
+/// `keepStorage: {to: "long" | "durable", from?: area, keys?: [key]}`:
+/// the objects the replay wrote in `from` (default: `to`), or only `keys`,
+/// copied to the account's `to` area at the end of a successful replay.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeepStorage {
+    pub to: StorageArea,
+    pub from: StorageArea,
+    pub keys: Option<Vec<String>>,
+}
+
+fn decode_keep(value: &Value) -> std::result::Result<KeepStorage, String> {
+    let object = value.as_object().ok_or("keepStorage: expected an object")?;
+    if let Some(key) = object
+        .keys()
+        .find(|k| !["to", "from", "keys"].contains(&k.as_str()))
+    {
+        return Err(format!("keepStorage: unknown key {key}"));
+    }
+    let area = |v: Option<&Value>, what: &str| match v.and_then(Value::as_str) {
+        Some("short") => Ok(StorageArea::Short),
+        Some("long") => Ok(StorageArea::Long),
+        Some("durable") => Ok(StorageArea::Durable),
+        _ => Err(format!(
+            "keepStorage.{what}: expected short, long or durable"
+        )),
+    };
+    let to = match object.get("to").and_then(Value::as_str) {
+        Some("long") => StorageArea::Long,
+        Some("durable") => StorageArea::Durable,
+        _ => return Err("keepStorage.to: expected long or durable".into()),
+    };
+    let from = match object.get("from") {
+        None | Some(Value::Null) => to,
+        v => area(v, "from")?,
+    };
+    let keys = match object.get("keys") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(keys)) => {
+            if keys.is_empty() || keys.len() > MAX_KEEP_KEYS {
+                return Err(format!("keepStorage.keys: 1 to {MAX_KEEP_KEYS} keys"));
+            }
+            let mut out = Vec::with_capacity(keys.len());
+            for key in keys {
+                let key = key.as_str().ok_or("keepStorage.keys: expected strings")?;
+                crate::storage::check_key("keepStorage.keys", key, false)
+                    .map_err(|e| e.failure().message)?;
+                out.push(key.to_string());
+            }
+            Some(out)
+        }
+        Some(_) => return Err("keepStorage.keys: expected an array".into()),
+    };
+    Ok(KeepStorage { to, from, keys })
 }
 
 fn trigger_mint(t: &Trigger) -> Option<&Option<String>> {
@@ -156,7 +237,7 @@ fn trigger_mint(t: &Trigger) -> Option<&Option<String>> {
 }
 
 /// Checks a request: `{subscription, sinceMs, untilMs, mints?, name?, speed?,
-/// batchSize?}`.
+/// batchSize?, keepStorage?}`.
 pub fn decode_request(
     value: &Value,
     limits: &ReplayLimits,
@@ -172,6 +253,7 @@ pub fn decode_request(
             "name",
             "speed",
             "batchSize",
+            "keepStorage",
         ]
         .contains(&key.as_str())
         {
@@ -203,6 +285,10 @@ pub fn decode_request(
             Some(n) if (1..=u64::from(MAX_BATCH)).contains(&n) => Some(n as u32),
             _ => return Err(format!("batchSize: 1 to {MAX_BATCH} events")),
         },
+    };
+    let keep_storage = match object.get("keepStorage") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(decode_keep(v)?),
     };
     let name = match object.get("name") {
         None | Some(Value::Null) => "replay".to_string(),
@@ -270,6 +356,7 @@ pub fn decode_request(
         since_ms,
         until_ms,
         batch,
+        keep_storage,
     })
 }
 
@@ -319,28 +406,42 @@ pub fn start(engine: &Arc<Engine>, account: &str, program: &str, body: Value) ->
             "subscription": request.name,
             "spec": serde_json::to_value(&request.subscription)?,
             "mints": request.mints, "sinceMs": request.since_ms, "untilMs": request.until_ms,
-            "speed": "max", "batchSize": request.batch, "status": "running", "createdAt": now, "startedAt": now,
+            "speed": "max", "batchSize": request.batch,
+            "keepStorage": request.keep_storage.as_ref().map(|k| json!({"to": k.to, "from": k.from, "keys": k.keys})),
+            "status": "running", "createdAt": now, "startedAt": now,
             "endedAt": null, "error": null, "lastExecution": null,
             "progress": {"simulatedMs": request.since_ms, "fraction": 0.0, "eventsRead": 0,
                 "eventsDelivered": 0, "deliveries": 0, "gaps": 0, "orderFallbacks": 0,
                 "historyPages": 0, "historyReadBytes": 0},
             "usage": {"cpuMs": 0.0, "readBytes": 0, "readMs": 0.0, "attempts": 0},
             "limits": {"cpuMs": limits.cpu_ms, "readBytes": limits.read_bytes,
-                "maxDeliveries": limits.max_deliveries, "maxEvents": limits.max_events},
+                "maxDeliveries": limits.max_deliveries, "maxEvents": limits.max_events,
+                "maxDurationMs": limits.max_duration_ms,
+                "feedBytes": limits.feed.replay_bytes},
         });
         s.put_replay(account, &record)?;
         Ok(record)
     })?;
-    let (engine, account) = (engine.clone(), account.to_string());
-    tokio::spawn(async move { drive(engine, account, id, request).await });
+    engine.feeds.open(account, &id);
+    let guard = DriveGuard {
+        engine: engine.clone(),
+        account: account.to_string(),
+        id: id.clone(),
+        armed: true,
+    };
+    tokio::spawn(drive(guard, request));
     Ok(record)
 }
 
-/// Fails the replays a previous process left running (they are driven in memory).
+/// Fails the replays a previous process left running (they are driven in
+/// memory), cancels their queued and running jobs (a retried job of a
+/// failed replay would run for nobody) and deletes every replay's storage
+/// space.
 pub fn recover(engine: &Engine) -> Result<()> {
+    let now = now_ms();
     engine.db.tx(|s| {
         for (account, mut record) in s.unfinished_replays()? {
-            record["endedAt"] = now_ms().into();
+            record["endedAt"] = now.into();
             if record["status"] == "cancelling" {
                 record["status"] = "cancelled".into();
             } else {
@@ -349,9 +450,73 @@ pub fn recover(engine: &Engine) -> Result<()> {
                     "message": "The replay was interrupted by a restart: start it again"});
             }
             s.put_replay(&account, &record)?;
+            let id = record["id"].as_str().unwrap_or_default();
+            for job in s.replay_jobs(&account, id, 0, u32::MAX)? {
+                if matches!(job.status, JobStatus::Queued | JobStatus::Running) {
+                    s.cancel_job(&account, &job.id, now)?;
+                }
+            }
         }
         Ok(())
-    })
+    })?;
+    if let Some(storage) = &engine.storage {
+        storage.drop_scratch()?;
+    }
+    Ok(())
+}
+
+/// Fails the replay if its driver ends without recording an outcome (a
+/// panic, or the task dropped): never a replay `running` forever.
+pub(crate) struct DriveGuard {
+    engine: Arc<Engine>,
+    account: String,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for DriveGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let ended = now_ms();
+        let result = self.engine.db.tx(|s| {
+            let Some(mut record) = s.replay(&self.account, &self.id)? else {
+                return Ok(());
+            };
+            if record["status"] == "cancelling" {
+                record["status"] = "cancelled".into();
+            } else if record["status"] == "running" {
+                record["status"] = "failed".into();
+                record["error"] = json!({"kind": "infrastructure", "code": "replay_crashed",
+                    "message": "The replay stopped on an internal error: start it again"});
+            }
+            record["endedAt"] = ended.into();
+            s.put_replay(&self.account, &record)
+        });
+        if let Err(error) = result {
+            log_event(
+                "replay_record_error",
+                &[("replay", &self.id), ("message", &error.to_string())],
+            );
+        }
+        log_event("replay_crashed", &[("replay", &self.id)]);
+        self.engine.feeds.end(&self.id);
+        drop_storage(&self.engine, &self.account, &self.id);
+    }
+}
+
+/// Deletes a replay's storage space (logged on failure: the next start
+/// deletes it anyway).
+fn drop_storage(engine: &Engine, account: &str, id: &str) {
+    if let Some(storage) = &engine.storage
+        && let Err(error) = storage.drop_account(&crate::storage::scratch_account(account, id))
+    {
+        log_event(
+            "replay_storage_error",
+            &[("replay", id), ("message", &error.to_string())],
+        );
+    }
 }
 
 /// Cancels a replay and its executions; answers its record. The replay is
@@ -443,6 +608,8 @@ struct Run {
     /// The execution slot of the inline deliveries, kept from one to the
     /// next while history is ready.
     slot: Option<crate::engine::InlineSlot>,
+    /// When the replay must have ended (`max_duration_ms` after its start).
+    deadline_ms: i64,
 }
 
 fn gap_event(reason: &str, from: i64, to: i64, after: i64) -> Value {
@@ -492,6 +659,7 @@ impl Run {
             last_execution: None,
             state_version: 0,
             slot: None,
+            deadline_ms: i64::MAX,
         }
     }
 
@@ -533,8 +701,8 @@ impl Run {
     /// Delivers the pending gaps that start at or before `clock` (the
     /// monotone simulated clock).
     fn gaps_until(&mut self, clock: i64) {
-        while self.gaps.front().is_some_and(|g| g.0 <= clock) {
-            let (from, to, reason) = self.gaps.pop_front().unwrap();
+        while let Some(&(from, to, reason)) = self.gaps.front().filter(|g| g.0 <= clock) {
+            self.gaps.pop_front();
             self.pending.push_back(Pending {
                 event: gap_event(reason, from, to, self.seq),
                 time: from.max(self.clock),
@@ -645,7 +813,9 @@ impl Run {
             self.windows.as_ref(),
         );
         for (seq, out) in classified {
-            let (fallback, time) = meta[&seq];
+            // Every classified event comes from `run`; an unknown one keeps
+            // the clock and no fallback flag rather than stopping the replay.
+            let (fallback, time) = meta.get(&seq).copied().unwrap_or((false, self.clock));
             for mut e in out {
                 let gap = e["kind"] == "gap";
                 if fallback && !gap {
@@ -811,9 +981,9 @@ impl Run {
                         let query = self.query(Some(c.to_string()), page_size);
                         let (engine, account, id) =
                             (engine.clone(), self.account.clone(), self.id.clone());
-                        let unrecorded = self.unrecorded();
+                        let bounds = (self.unrecorded(), self.deadline_ms);
                         let next = tokio::spawn(async move {
-                            let page = with_retries(&engine, &account, &id, unrecorded, || {
+                            let page = with_retries(&engine, &account, &id, bounds, || {
                                 engine.upstream.replay_events(&query)
                             })
                             .await?;
@@ -833,7 +1003,6 @@ impl Run {
         Ok(())
     }
 
-    /// History read by the source counts in the account's reads and in the replay's.
     /// History read by the source counts in the account's reads (at the
     /// next checkpoint) and in the replay's.
     fn count_history(&mut self, bytes: u64) {
@@ -861,12 +1030,19 @@ impl Run {
     /// budget: checked before every source request, between its retries,
     /// and at every checkpoint.
     fn check(&self, engine: &Engine) -> Result<()> {
-        check(engine, &self.account, &self.id, self.unrecorded())
+        check(
+            engine,
+            &self.account,
+            &self.id,
+            self.unrecorded(),
+            self.deadline_ms,
+        )
     }
 
     /// The budget of the record at the last checkpoint and what the inline
     /// attempts used since: checked before every inline delivery.
     fn check_budget(&self, engine: &Engine) -> Result<()> {
+        duration(engine, self.deadline_ms)?;
         let (cpu, read) = self.unrecorded();
         budget(
             engine,
@@ -880,12 +1056,29 @@ impl Run {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = std::result::Result<Value, crate::error::Fault>>,
     {
-        with_retries(engine, &self.account, &self.id, self.unrecorded(), call).await
+        with_retries(
+            engine,
+            &self.account,
+            &self.id,
+            (self.unrecorded(), self.deadline_ms),
+            call,
+        )
+        .await
     }
 
-    /// Writes what the inline attempts left in memory (records, emits,
-    /// usage), the history read and the progress in one transaction, and
-    /// the state when `state` is set; answers whether the replay still runs.
+    /// Hands over what the inline attempts left in memory, and answers
+    /// whether the replay still runs:
+    ///
+    /// 1. measurements (the account's) and the replay's usage, with the
+    ///    history read, in their own transaction: true whatever the replay
+    ///    becomes; when it fails, everything goes back to memory for the
+    ///    next checkpoint (nothing is lost);
+    /// 2. emits and final records to the replay's feed (to the user, never
+    ///    the database);
+    /// 3. progress, and the state when `state` is set, in the replay's
+    ///    record, after the program's state version is checked (a
+    ///    migration stops the replay, as it fails a live execution that
+    ///    ran on the previous state version).
     fn checkpoint(&mut self, engine: &Engine, state: bool) -> Result<bool> {
         let (jobs, emits, usages, snapshot) = {
             let mut m = ReplayMemory::lock(&self.memory);
@@ -895,6 +1088,7 @@ impl Run {
                     .map(|(k, (v, _))| (k.clone(), v.clone()))
                     .collect::<serde_json::Map<String, Value>>()
             });
+            m.feed_bytes = 0;
             (
                 std::mem::take(&mut m.jobs),
                 std::mem::take(&mut m.emits),
@@ -904,40 +1098,50 @@ impl Run {
         };
         let history = std::mem::take(&mut self.history_unrecorded);
         let (account, id) = (self.account.clone(), self.id.clone());
-        let run = &*self;
-        let record = engine.db.tx(|s| {
-            for job in &jobs {
-                s.put_job(job)?;
-            }
-            s.replay_emits_insert(&account, &id, &emits)?;
+        let measured = engine.db.tx(|s| {
             for (usage, output, ending) in &usages {
                 s.measure(&account, usage, *output, *ending)?;
+                s.charge_replay(&id, usage)?;
             }
             if history > 0 {
                 s.measure_reads(&account, history)?;
             }
+            Ok(())
+        });
+        if let Err(error) = measured {
+            let mut m = ReplayMemory::lock(&self.memory);
+            m.usages.splice(0..0, usages);
+            m.emits.splice(0..0, emits);
+            m.jobs.splice(0..0, jobs);
+            drop(m);
+            self.history_unrecorded += history;
+            return Err(error);
+        }
+        engine.feeds.push(
+            &id,
+            emits
+                .into_iter()
+                .map(|(_, body)| body)
+                .chain(jobs.iter().map(execution_item)),
+        );
+        let run = &*self;
+        let record = engine.db.tx(|s| {
             let Some(mut record) = s.replay(&account, &id)? else {
                 return Ok(None);
             };
-            // A migration of the program stops the replay, as it fails a
-            // live execution that ran on the previous state version.
-            let program = record["program"].as_str().unwrap_or_default();
-            if s.program(&account, program)?.map(|p| p.state_version) != Some(run.state_version) {
+            let program = record["program"].as_str().unwrap_or_default().to_string();
+            if s.program(&account, &program)?.map(|p| p.state_version) != Some(run.state_version) {
                 return Err(fault(Kind::Program, "state_version_changed").into());
             }
             if let Some(state) = &snapshot {
-                let program = record["program"].as_str().unwrap_or_default();
-                s.state_replace(&account, &state_owner(program, &id), state)?;
+                s.state_replace(&account, &state_owner(&program, &id), state)?;
             }
             merge_progress(&mut record, run);
             if let Some(last) = &run.last_execution {
                 record["lastExecution"] = last.clone().into();
             }
             s.put_replay(&account, &record)?;
-            for (usage, _, _) in &usages {
-                s.charge_replay(&id, usage)?;
-            }
-            s.replay(&account, &id)
+            Ok(Some(record))
         })?;
         let Some(record) = record else {
             return Err(fault(Kind::Program, "replay_not_found").into());
@@ -950,8 +1154,28 @@ impl Run {
     }
 }
 
+/// A final execution record as its feed item.
+fn execution_item(job: &Job) -> Value {
+    json!({"kind": "execution", "execution": job.to_value()})
+}
+
+/// Moves the final records of a replay's queued jobs from the store to its
+/// feed (the store only keeps the jobs that still run).
+fn forward_jobs(engine: &Engine, account: &str, id: &str) -> Result<()> {
+    let jobs = engine.db.tx(|s| s.take_replay_jobs(account, id))?;
+    engine.feeds.push(id, jobs.iter().map(execution_item));
+    Ok(())
+}
+
 /// [`Run::check`] for a page read ahead (it has no `Run`).
-fn check(engine: &Engine, account: &str, id: &str, unrecorded: (f64, u64)) -> Result<()> {
+fn check(
+    engine: &Engine,
+    account: &str,
+    id: &str,
+    unrecorded: (f64, u64),
+    deadline_ms: i64,
+) -> Result<()> {
+    duration(engine, deadline_ms)?;
     let record = engine
         .db
         .read(|s| s.replay(account, id))?
@@ -968,6 +1192,22 @@ fn check(engine: &Engine, account: &str, id: &str, unrecorded: (f64, u64)) -> Re
             .unwrap_or(0)
             .saturating_add(unrecorded.1),
     )
+}
+
+/// The wall-clock bound of a replay (`max_duration_ms`).
+fn duration(engine: &Engine, deadline_ms: i64) -> Result<()> {
+    if now_ms() >= deadline_ms {
+        return Err(fault_msg(
+            Kind::Limit,
+            "replay_duration_limit",
+            &format!(
+                "A replay runs at most {} minutes (waits included): split the window",
+                engine.options.replay.max_duration_ms / 60_000
+            ),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn budget(engine: &Engine, cpu_ms: f64, read: u64) -> Result<()> {
@@ -989,7 +1229,7 @@ async fn with_retries<F, Fut>(
     engine: &Engine,
     account: &str,
     id: &str,
-    unrecorded: (f64, u64),
+    (unrecorded, deadline_ms): ((f64, u64), i64),
     mut call: F,
 ) -> Result<Value>
 where
@@ -999,7 +1239,7 @@ where
     let mut attempt = 0;
     let mut waited = 0u64;
     loop {
-        check(engine, account, id, unrecorded)?;
+        check(engine, account, id, unrecorded, deadline_ms)?;
         match call().await {
             Ok(v) => return Ok(v),
             Err(f) if f.0.code == REPLAY_WAIT => {
@@ -1066,19 +1306,47 @@ enum Outcome {
     Stopped,
 }
 
-async fn drive(engine: Arc<Engine>, account: String, id: String, request: ReplayRequest) {
+async fn drive(mut guard: DriveGuard, request: ReplayRequest) {
+    let (engine, account, id) = (
+        guard.engine.clone(),
+        guard.account.clone(),
+        guard.id.clone(),
+    );
+    let keep = request.keep_storage.clone();
     let mut run = Run::new(account.clone(), id.clone(), request);
-    let outcome = match run_replay(&engine, &mut run).await {
+    run.deadline_ms = now_ms().saturating_add(engine.options.replay.max_duration_ms as i64);
+    let mut outcome = match run_replay(&engine, &mut run).await {
         Err(Error::Fault(f)) if f.0.code == STOPPED => Ok(Outcome::Stopped),
         other => other,
     };
     run.slot = None;
-    // What the inline attempts left in memory, whatever the outcome.
+    // What the inline attempts left in memory, whatever the outcome. A
+    // replay whose last results could not be handed over did not succeed.
     if let Err(error) = run.checkpoint(&engine, true) {
         log_event(
             "replay_record_error",
             &[("replay", &id), ("message", &error.to_string())],
         );
+        if matches!(outcome, Ok(Outcome::Finished)) {
+            outcome = Err(error);
+        }
+    }
+    // Final records of queued jobs (the ones that still run stay in the store).
+    if let Err(error) = forward_jobs(&engine, &account, &id) {
+        log_event(
+            "replay_record_error",
+            &[("replay", &id), ("message", &error.to_string())],
+        );
+    }
+    let kept = match (&outcome, &keep) {
+        (Ok(Outcome::Finished), Some(keep)) => {
+            Some(keep_storage(&engine, &account, &id, keep).await)
+        }
+        _ => None,
+    };
+    {
+        let (engine, account, id) = (engine.clone(), account.clone(), id.clone());
+        let _ = tokio::task::spawn_blocking(move || drop_storage(&engine, &account, &id)).await;
     }
     let ended = now_ms();
     let result = engine.db.tx(|s| {
@@ -1086,6 +1354,9 @@ async fn drive(engine: Arc<Engine>, account: String, id: String, request: Replay
             return Ok(());
         };
         merge_progress(&mut record, &run);
+        if let Some(kept) = &kept {
+            record["keptStorage"] = kept.clone();
+        }
         // The driver has stopped: the slot of a cancelled replay is free now.
         if record["status"] == "cancelling" {
             record["status"] = "cancelled".into();
@@ -1111,6 +1382,29 @@ async fn drive(engine: Arc<Engine>, account: String, id: String, request: Replay
             "replay_record_error",
             &[("replay", &id), ("message", &error.to_string())],
         );
+    }
+    engine.feeds.end(&id);
+    guard.armed = false;
+}
+
+/// Copies what `keepStorage` names from the replay's storage space to the
+/// account's (quota of the target area, refused as a whole when it does
+/// not fit); answers the record's `keptStorage`.
+async fn keep_storage(engine: &Arc<Engine>, account: &str, id: &str, keep: &KeepStorage) -> Value {
+    let Some(storage) = engine.storage.clone() else {
+        return json!({"copied": false, "error": crate::storage::disabled().failure()});
+    };
+    let scratch = crate::storage::scratch_account(account, id);
+    let (to, keep) = (account.to_string(), keep.clone());
+    let copied = tokio::task::spawn_blocking(move || {
+        storage.copy_objects(&scratch, keep.from, &to, keep.to, keep.keys.as_deref())
+    })
+    .await
+    .map_err(|e| Error::Internal(format!("storage task: {e}")))
+    .and_then(|r| r);
+    match copied {
+        Ok((objects, bytes)) => json!({"copied": true, "objects": objects, "bytes": bytes}),
+        Err(error) => json!({"copied": false, "error": error.failure()}),
     }
 }
 
@@ -1222,12 +1516,13 @@ async fn deliver_attempts(
                 slot
             }
             None => loop {
+                // Never a new slot for a replay that was cancelled or ran out.
+                run.check(engine)?;
                 let mut changes = engine.subscribe_changes();
                 if let Some(slot) = engine.enter_inline(&job)? {
                     break slot;
                 }
                 let _ = tokio::time::timeout(Duration::from_millis(500), changes.changed()).await;
-                run.check(engine)?;
             },
         };
         job.status = JobStatus::Running;
@@ -1293,6 +1588,10 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
     let mut changes = engine.subscribe_changes();
     let mut last: Option<String> = None;
     let mut since_checkpoint = 0u64;
+    let mut failed_checkpoints = 0u32;
+    // What may wait in memory before it goes to the feed: a fraction of
+    // the feed's bound, so that bound holds closely.
+    let flush_bytes = FEED_FLUSH_BYTES.min(limits.feed.replay_bytes / 4).max(1);
     let mut checkpointed = now_ms();
     let (account, id) = (run.account.clone(), run.id.clone());
     loop {
@@ -1316,18 +1615,47 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
             {
                 return Err(delivery_error(job, &error));
             }
+            // Every job of the replay is final: their records go to the user.
+            forward_jobs(engine, &account, &id)?;
             run.check(engine)?;
         } else {
             run.check_budget(engine)?;
             let now = now_ms();
-            if since_checkpoint >= CHECKPOINT_DELIVERIES || now - checkpointed >= CHECKPOINT_MS {
+            let pending = ReplayMemory::lock(&run.memory).feed_bytes;
+            if since_checkpoint >= CHECKPOINT_DELIVERIES
+                || now - checkpointed >= CHECKPOINT_MS
+                || pending >= flush_bytes
+            {
                 since_checkpoint = 0;
                 checkpointed = now;
-                if !run.checkpoint(engine, false)? {
-                    return Ok(Outcome::Stopped);
+                match run.checkpoint(engine, false) {
+                    Ok(true) => failed_checkpoints = 0,
+                    Ok(false) => return Ok(Outcome::Stopped),
+                    // A store outage: everything stayed in memory, the next
+                    // checkpoint tries again (a few times, then the replay
+                    // fails). A fault (state version changed) stops it.
+                    Err(Error::Fault(f)) => return Err(Error::Fault(f)),
+                    Err(error) if failed_checkpoints < MAX_FAILED_CHECKPOINTS => {
+                        failed_checkpoints += 1;
+                        log_event(
+                            "replay_checkpoint_error",
+                            &[("replay", &id), ("message", &error.to_string())],
+                        );
+                    }
+                    Err(error) => return Err(error),
                 }
                 run.check_budget(engine)?;
             }
+        }
+        // The user has not read enough of the feed: the replay waits (its
+        // slot freed), then fails if nothing is read for `feed.wait_ms`.
+        if !engine.feeds.has_room(&account, &id) {
+            run.slot = None;
+            let replay = &*run;
+            engine
+                .feeds
+                .wait_room(&account, &id, || replay.check(engine))
+                .await?;
         }
         // Waiting for history (an hour being prepared) frees the slot.
         if run.pending.len() < batch && !run.page_ready() {
@@ -1404,9 +1732,14 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
                 Delivered::NeedsJobs(job) => {
                     // Queued jobs take their own slots.
                     run.slot = None;
-                    run.checkpoint(engine, true)?;
+                    if !run.checkpoint(engine, true)? {
+                        return Ok(Outcome::Stopped);
+                    }
                     run.classic = true;
-                    Some(*job)
+                    let mut job = *job;
+                    // Its limits stay the delivery's (×⌈batchSize / 32⌉).
+                    job.scale = scale as u32;
+                    Some(job)
                 }
             }
         };
@@ -1414,15 +1747,17 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
             .as_ref()
             .map_or_else(random_id, |j: &Job| j.id.clone());
         let options = engine.options.clone();
+        let history = run.history_unrecorded;
         let queued = engine.db.tx(|s| {
+            // Read whatever the replay becomes.
+            if history > 0 {
+                s.measure_reads(&account, history)?;
+            }
             let Some(mut record) = s.replay(&account, &id)? else {
                 return Ok(false);
             };
             if record["status"] != "running" {
                 return Ok(false);
-            }
-            if run.history_unrecorded > 0 {
-                s.measure_reads(&account, run.history_unrecorded)?;
             }
             match &queued {
                 Some(job) => {
@@ -1445,7 +1780,7 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
                 }
                 None => {
                     policy::check_queue(s, &options, &account, 1)?;
-                    s.put_job(&Job::queued(
+                    let mut job = Job::queued(
                         NewJob {
                             id: Some(job_id.clone()),
                             account: account.clone(),
@@ -1457,7 +1792,9 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
                             ..Default::default()
                         },
                         now_ms(),
-                    ))?;
+                    );
+                    job.scale = scale as u32;
+                    s.put_job(&job)?;
                     run.count("deliveries", 1);
                     run.count("eventsDelivered", delivered);
                 }
@@ -1469,7 +1806,11 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
         });
         match queued {
             Ok(true) => run.history_unrecorded = 0,
-            Ok(false) => return Ok(Outcome::Stopped),
+            // Measured in that transaction too (it committed).
+            Ok(false) => {
+                run.history_unrecorded = 0;
+                return Ok(Outcome::Stopped);
+            }
             // The account's queue is full: wait for room, the delivery is retried.
             Err(Error::Fault(f)) if f.0.code == "service_capacity" => {
                 // Each event keeps its own simulated time.
@@ -1490,6 +1831,53 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_driver_that_dies_fails_its_replay() {
+        use crate::sandbox::{Pool, PoolConfig};
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::store::Db::open(&dir.path().join("f.sqlite")).unwrap());
+        let pool = Pool::new(PoolConfig {
+            command: "/nonexistent".into(),
+            args: Vec::new(),
+            run_dir: dir.path().join("run"),
+            env: Vec::new(),
+            max_processes: 1,
+            parallel: 1,
+            rss_bytes: 0,
+            idle_ms: 60_000,
+            start_timeout_ms: 1_000,
+            rss_sample_ms: 50,
+            allow_weak_isolation: true,
+            accounts: None,
+        });
+        let engine = Engine::new(
+            db.clone(),
+            crate::model::Options::default(),
+            crate::testing::FakeUpstream::new(),
+            pool,
+        )
+        .unwrap();
+        let record = json!({"id": "r1", "program": "p", "status": "running", "createdAt": 1});
+        db.tx(|s| s.put_replay("alice", &record)).unwrap();
+        engine.feeds.open("alice", "r1");
+        let guard = DriveGuard {
+            engine: engine.clone(),
+            account: "alice".into(),
+            id: "r1".into(),
+            armed: true,
+        };
+        // A panic in the driver task drops the guard while unwinding.
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            panic!("driver bug");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        let after = db.read(|s| s.replay("alice", "r1")).unwrap().unwrap();
+        assert_eq!(after["status"], "failed");
+        assert_eq!(after["error"]["code"], "replay_crashed");
+        assert!(after["endedAt"].is_i64());
+    }
 
     #[test]
     fn the_largest_replay_delivery_fits_in_a_frame() {

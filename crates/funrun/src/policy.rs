@@ -171,7 +171,12 @@ pub fn charge_output(store: &Store, options: &Options, job: &Job, size: u64) -> 
             ..Charge::default()
         },
     )?;
-    Ok(store.workflow_usage(&job.workflow)?.outputs > options.exec.output_bytes)
+    // A large replay delivery (and its chain) keeps its ×scale output.
+    let limit = options
+        .exec
+        .output_bytes
+        .saturating_mul(u64::from(job.scale.max(1)));
+    Ok(store.workflow_usage(&job.workflow)?.outputs > limit)
 }
 
 #[cfg(test)]

@@ -360,6 +360,8 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
                         Some(Value::Array(jobs.iter().map(Job::to_value).collect()))
                     }
                 }
+                // The replay's feed (emits, then final records of its
+                // executions): reading after N frees up to N.
                 (Some("emits"), &Method::GET) => {
                     if engine.db.read(|s| s.replay(&account, id))?.is_none() {
                         None
@@ -367,8 +369,9 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
                         let after = number("after_seq");
                         Some(Value::Array(
                             engine
-                                .db
-                                .read(|s| s.replay_emits(&account, id, after, 200))?,
+                                .feeds
+                                .read(&account, id, after, 200)
+                                .unwrap_or_default(),
                         ))
                     }
                 }

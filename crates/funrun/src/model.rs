@@ -195,6 +195,11 @@ pub struct Job {
     /// continuations, children and completions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replay: Option<String>,
+    /// A replay delivery `batchSize` times larger than live's (and its
+    /// continuations): its argument, output and op limits are this many
+    /// times `ExecLimits`' (`replay.rs`); 1 otherwise.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub scale: u32,
     pub usage: Usage,
     pub logs: Vec<Value>,
     pub status: JobStatus,
@@ -216,6 +221,14 @@ pub struct Job {
     pub ended_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
 }
 
 /// What a new job is built from (`queuedJob` in v1).
@@ -253,6 +266,7 @@ impl Job {
             parent: input.parent,
             subscription: input.subscription,
             replay: input.replay,
+            scale: 1,
             usage: Usage::default(),
             logs: Vec::new(),
             status: JobStatus::Queued,

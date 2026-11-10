@@ -211,7 +211,7 @@ impl Db {
     }
 }
 
-/// A `replay_emits` row: what a replay job's `ctx.emit` writes.
+/// A replay feed item: what a replay job's `ctx.emit` sends.
 pub fn replay_emit_body(job: &Job, kind: &str, data: Value, created: i64) -> Value {
     json!({"kind": kind, "executionId": job.id, "function": job.function,
         "attempt": job.attempt, "createdAt": created, "data": data})
@@ -960,17 +960,13 @@ impl Store {
         )? == 1)
     }
 
-    /// Appends an event to the account's private stream; a replay job's go
-    /// to its replay (`replay_emits`), never to the stream.
+    /// Appends an event to the account's private stream. A replay job's
+    /// never reach it: they go to the replay's feed (`crate::replay_feed`,
+    /// sent by the caller), never to the store.
     pub fn emit(&self, job: &Job, kind: &str, data: Value) -> Result<()> {
         let created = now_ms();
         if job.replay.is_some() {
-            let event = replay_emit_body(job, kind, data, created);
-            return self.replay_emits_insert(
-                &job.account,
-                job.replay.as_deref().unwrap_or_default(),
-                &[(created, event)],
-            );
+            return Ok(());
         }
         let event = json!({
             "kind": kind,
@@ -1871,27 +1867,23 @@ impl Store {
         )
     }
 
-    pub fn replay_emits(
-        &self,
-        account: &str,
-        replay: &str,
-        after: i64,
-        limit: u32,
-    ) -> Result<Vec<Value>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT seq, body FROM replay_emits WHERE account=? AND replay=? AND seq>? ORDER BY seq LIMIT ?",
+    /// Removes the final jobs of a replay (every status but queued and
+    /// running) and answers them, oldest first: their records go to the
+    /// replay's feed (`replay::forward_jobs`), the store keeps only work
+    /// that still runs.
+    pub fn take_replay_jobs(&self, account: &str, replay: &str) -> Result<Vec<Job>> {
+        let jobs = self.jobs_where(
+            "WHERE account=? AND json_extract(body,'$.replay')=? AND status NOT IN ('queued','running')
+             ORDER BY rowid",
+            params![account, replay],
         )?;
-        let rows = stmt.query_map(params![account, replay, after, limit], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (seq, body) = row?;
-            let mut v: Value = serde_json::from_str(&body)?;
-            v["seq"] = seq.into();
-            out.push(v);
+        for job in &jobs {
+            self.conn.execute(
+                "DELETE FROM jobs WHERE account=? AND id=?",
+                params![account, job.id],
+            )?;
         }
-        Ok(out)
+        Ok(jobs)
     }
 
     /// Adds an attempt's usage to its replay (`usage` of the record).
@@ -1908,7 +1900,8 @@ impl Store {
         Ok(())
     }
 
-    /// Drops the replays ended before `before`, their sandboxed state and emits.
+    /// Drops the replays ended before `before`, their sandboxed state, the
+    /// final jobs left of them and the emits older versions stored.
     pub fn purge_replays(&self, before: i64) -> Result<()> {
         let mut stmt = self
             .conn
@@ -1920,24 +1913,12 @@ impl Store {
             self.state_clear(&account, &crate::replay::state_owner(&program, &id))?;
             self.conn
                 .execute("DELETE FROM replay_emits WHERE replay=?", params![id])?;
+            self.conn.execute(
+                "DELETE FROM jobs WHERE json_extract(body,'$.replay')=? AND status NOT IN ('queued','running')",
+                params![id],
+            )?;
             self.conn
                 .execute("DELETE FROM replays WHERE id=?", params![id])?;
-        }
-        Ok(())
-    }
-
-    /// Appends `replay_emits` rows of a replay, in order.
-    pub fn replay_emits_insert(
-        &self,
-        account: &str,
-        replay: &str,
-        rows: &[(i64, Value)],
-    ) -> Result<()> {
-        let mut stmt = self.conn.prepare_cached(
-            "INSERT INTO replay_emits(account,replay,created,body) VALUES(?,?,?,?)",
-        )?;
-        for (created, body) in rows {
-            stmt.execute(params![account, replay, created, body.to_string()])?;
         }
         Ok(())
     }

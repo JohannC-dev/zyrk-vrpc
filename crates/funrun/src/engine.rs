@@ -120,6 +120,8 @@ pub struct Engine {
     pub monitor: Arc<Monitor>,
     /// User storage, when `options.storage.dir` is set.
     pub storage: Option<Arc<crate::storage::UserStorage>>,
+    /// What running replays send to their users (`crate::replay_feed`).
+    pub feeds: Arc<crate::replay_feed::Feeds>,
     /// Wakes the scheduler loop (new work, finished attempt).
     pub wake: Arc<Notify>,
     /// Bumped whenever a job changes status (`ctx.jobs.wait` listens to it).
@@ -196,8 +198,10 @@ impl Engine {
             Some(_) => Some(crate::storage::UserStorage::open(options.storage.clone())?),
             None => None,
         };
+        let feeds = Arc::new(crate::replay_feed::Feeds::new(options.replay.feed.clone()));
         let engine = Arc::new(Engine {
             storage,
+            feeds,
             db,
             options: Arc::new(options),
             upstream,
@@ -886,6 +890,7 @@ impl Engine {
             self.monitor
                 .incident("expire_error", None, &[("message", &error.to_string())]);
         }
+        self.feeds.purge(now_ms());
         let active: Vec<(String, String, String)> = self
             .lock()
             .active

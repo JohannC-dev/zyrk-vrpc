@@ -205,6 +205,9 @@ async fn run(file: &str, name: &str, code: &str) {
     options.replay.max_events = u64::MAX;
     options.replay.cpu_ms = u64::MAX / 4;
     options.replay.read_bytes = u64::MAX / 4;
+    // Nobody reads the feed here: room for every emit and record.
+    options.replay.feed.replay_bytes = u64::MAX / 4;
+    options.replay.feed.account_bytes = u64::MAX / 4;
     let pool = Pool::new(PoolConfig {
         command: sandbox(),
         args: vec!["--netns".into(), "best-effort".into()],
@@ -262,9 +265,10 @@ async fn run(file: &str, name: &str, code: &str) {
     let sandbox_cpu = engine.pool.current("alice").map_or(0.0, |s| cpu_ms(s.pid));
     assert_eq!(record["status"], "succeeded", "{record}");
     let p = &record["progress"];
-    let emits = db
-        .read(|s| s.replay_emits("alice", &id, 0, u32::MAX))
-        .map_or(0, |e| e.len());
+    let emits = engine
+        .feeds
+        .read("alice", &id, 0, usize::MAX)
+        .map_or(0, |e| e.iter().filter(|e| e["kind"] == "emitted").count());
     println!(
         "{file} {name}: {total} items, {} delivered, {} deliveries, {emits} emits, {secs:.2} s, \
          {:.0} events/s, {:.0} deliveries/s, function cpu {:.0} ms, \
