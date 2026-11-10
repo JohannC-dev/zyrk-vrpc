@@ -212,6 +212,22 @@ Indépendante de la PR #37 : `order.t2` n'est lié ni à la découpe des blocs n
 4. `upgrade-hours` (PR #37) peut tourner avant, pendant ou après : aucun
    conflit de fichier, et l'ordre déjà calculé reste valable.
 
+## Fusion avec la PR #37
+
+Essai le 10 novembre : le travail en cours de la PR #37 (colonnes `market`,
+`withMarket`/`withEvents`) appliqué sur cette branche donne 33 conflits dans
+14 fichiers, **tous des ajouts voisins** (champs de `ReadRequest`,
+`HourBatch`, `Entry`, `Scan`, colonnes JS, types du SDK, docs) : on garde les
+deux côtés. Les deux groupes de colonnes sont optionnels et séparés
+(`market`, `order`). Positions de `N.read` : 8 et 9 pour la PR #37, 10 pour
+`withOrder`.
+
+Un point de fond : `CHAIN_BREAK` (la réserve d'un trade suit-elle celle du
+trade précédent du pool) se calcule dans l'ordre des entrées du lot. Avec
+`withOrder`, trier **avant** ce contrôle le fait porter sur l'ordre réel. Sur
+les heures mesurées, l'ordre dans un pool était déjà juste, donc le taux
+d'enchaînement ne change pas (58 %) : la cause de ces ruptures est ailleurs.
+
 ## Limites et suite
 
 - Le portail public est gratuit sans garantie : surcharges fréquentes
