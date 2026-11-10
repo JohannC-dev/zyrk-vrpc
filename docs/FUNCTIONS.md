@@ -847,7 +847,15 @@ const u = await area.usage(); // usedBytes, committedBytes, reservedBytes, uncer
   envois en cours comptent dès leur début (`usage().reservedBytes`,
   `uncertainBytes`), comme dans le registre de Lakebed.
 - **Par exécution** : 1 GiB lu + écrit (`io_limit`), 4 `writer()` ouverts
-  (`upload_limit`) ; chaque morceau de 4 MiB est un appel `ctx`. Lire un objet
+  (`upload_limit`) ; chaque morceau de 4 MiB est un appel `ctx`.
+- **Par compte** : 64 MiB/s lus + écrits, fonctions et HTTP ensemble ; au-delà
+  les appels attendent leur tour (5 s au plus, sinon `storage_rate_limited`,
+  à réessayer). Le temps compté dans `storageMs` est le travail (disque,
+  encodage base64), pas cette attente. `get(clé, { length: 0 })` ne lit rien
+  (l'en-tête seul).
+- **Serveur plein** : le stockage de tous les comptes a un plafond (50 Go par
+  défaut). `short` et `long` s'arrêtent 5 Go avant : `durable` (positions,
+  journaux) reste écrivable. Plein : `unavailable`. Lire un objet
   entier le met en mémoire (256 MiB par exécution) : lisez les très gros
   objets par plages. Objet réécrit pendant une lecture en plusieurs
   morceaux : `value_changed`, relisez.
@@ -865,7 +873,12 @@ quotas et même compte que `/v1/functions/*` (il faut les fonctions activées).
 | `PUT /v1/functions/storage/{espace}/{clé}`                   | range le corps (`content-length` obligatoire, ≤ 64 MiB)     |
 | `DELETE /v1/functions/storage/{espace}/{clé}`                | supprime (204, même si absent)                              |
 | `GET /v1/functions/storage/{espace}?prefix=&cursor=&limit=`  | `{ objects, cursor }` (passez `cursor` pour la suite)       |
-| `GET /v1/functions/storage/usage`                           | l'usage des deux espaces                                    |
+| `GET /v1/functions/storage/usage`                           | l'usage des trois espaces                                   |
+
+Au plus 4 requêtes de stockage d'un compte en même temps (429
+`storage_busy` au-delà : attendez qu'une finisse). Un envoi ou un
+téléchargement plus lent que 64 KiB/s après ses 10 premières secondes est
+coupé, comme un client qui ne lit plus pendant 30 s.
 
 ```sh
 # Résultat rangé par une fonction
@@ -908,6 +921,8 @@ utilisable depuis les fonctions. Dans le client du SDK :
 | `io_limit`       | 429         | plus de 1 GiB lu + écrit par l'exécution                  |
 | `upload_limit`   | 429         | plus de 4 `writer()` ouverts                              |
 | `precondition_failed` | 412    | `ifMatch` / `If-Match` : l'objet a changé ou n'existe pas |
+| `storage_rate_limited` | 429   | plus de 64 MiB/s lus + écrits par le compte (réessayer)   |
+| `storage_busy`   | 429         | plus de 4 requêtes HTTP de stockage du compte à la fois  |
 ## Rejouer l'historique (replay)
 
 Un **replay** envoie à une fonction les événements passés (trades, volumes,
@@ -922,10 +937,17 @@ const r = await client.replay("bot", {
   untilMs: Date.parse("2026-11-07T06:00:00Z"),
   speed: "max",
   // batchSize: 1000,                       // facultatif : lots plus gros que le direct
+  // keepStorage: { to: "long" },           // facultatif : garder ce que le replay a stocké
 });
-await client.replayStatus(r.id);            // statut, progression, usage
-await client.replayExecutions(r.id);        // exécutions (résultats), 100 par page
-await client.replayEmits(r.id);             // valeurs de ctx.emit
+// Les emits et les résultats arrivent en direct : lisez-les pendant le replay.
+let after = 0;
+for (;;) {
+  const items = await client.replayEmits(r.id, after); // libère tout jusqu'à `after`
+  for (const item of items) after = item.seq;           // { kind: "emitted" | "execution", … }
+  const status = await client.replayStatus(r.id);       // statut, progression, usage
+  if (status.status !== "running" && items.length === 0) break;
+  await new Promise((ok) => setTimeout(ok, 500));
+}
 await client.cancelReplay(r.id);
 
 // Depuis une fonction (pas depuis un replay)
@@ -935,7 +957,31 @@ await ctx.subscriptions.replay({ subscription, mints: [a, b], sinceMs, untilMs }
 Routes funrun (préfixe `/v1/functions` côté passerelle) : `POST
 programs/{p}/replay` (202, l'enregistrement), `GET programs/{p}/replays`,
 `GET replays`, `GET replays/{id}`, `POST replays/{id}/cancel`, `GET
-replays/{id}/executions?after=N`, `GET replays/{id}/emits?after_seq=N`.
+replays/{id}/executions?after=N` (exécutions encore en cours en mode
+travaux), `GET replays/{id}/emits?after_seq=N` (le flux direct, ci-dessous).
+
+**Résultats en direct (rien n'est gardé 24 h).** Les `ctx.emit` et le
+résultat de chaque livraison ne sont **pas** stockés : ils vous sont envoyés
+pendant le replay, comme le flux d'un abonnement en direct, par `GET
+replays/{id}/emits?after_seq=N` (200 éléments au plus par appel). Chaque
+élément a un `seq` (1, 2, 3…), dans l'ordre où les choses se sont passées :
+`{ seq, kind: "emitted", executionId, function, attempt, createdAt, data }`
+pour un `ctx.emit`, puis `{ seq, kind: "execution", execution: { id, status,
+result, error, logs, usage, … } }` pour le résultat de la livraison. Lire
+après `N` **libère** les éléments 1 à N : repassez le dernier `seq` reçu. Ce
+qui attend d'être lu est borné (16 Mio par replay, 32 Mio par compte,
+`FUNRUN_REPLAY_FEED_*`) : au-delà, le replay **se met en pause** (sa place
+d'exécution est rendue) jusqu'à ce que vous lisiez ; sans lecture pendant
+2 min, il échoue avec `replay_feed_full`. Un replay fini garde ses éléments
+non lus 15 min (moins si un autre replay du compte a besoin de la place).
+Seul l'enregistrement du replay (statut, progression, usage, erreur,
+`keptStorage`) est gardé, 24 h.
+
+**Durée.** Un replay dure **30 minutes au plus** en temps réel, attentes
+comprises (préparation de l'historique, pause du flux) :
+`replay_duration_limit` au-delà (`FUNRUN_REPLAY_MAX_DURATION_MS`). Découpez
+les longues fenêtres. Une place de replay n'est donc jamais gardée plus
+longtemps par un replay inactif.
 
 **Portée.** `subscription` est la même spécification qu'un abonnement
 (`recovery` facultatif, ignoré). Un trigger avec `mint` lit ce token ; sans
@@ -1029,23 +1075,46 @@ ainsi jusqu'à la fin (plus lentement, une écriture par livraison).
   pas de replay de prix sur tous les tokens). La réception simulée est
   l'horodatage.
 - Heures scellées seulement : l'heure ouverte n'est pas rejouée (`not_sealed`).
-- Écritures groupées : `/executions`, `/emits`, `progress` et `usage` avancent
-  par lots (au plus une seconde de retard) ; un redémarrage perd au plus la
-  dernière seconde, et le replay échoue de toute façon (`service_restarted`).
+- Envois groupés : `/emits`, `progress` et `usage` avancent par lots (au plus
+  une seconde de retard) ; un redémarrage arrête le replay
+  (`service_restarted`), annule ses travaux en file et efface son brouillon.
+  Si le dernier lot ne peut pas être enregistré, le replay est `failed` (pas
+  `succeeded`) ; les mesures du compte sont enregistrées à part, avant le
+  contrôle de `stateVersion`, et ne se perdent pas.
 - Une livraison n'occupe pas la file d'attente du compte : `service_capacity`
   (file pleine) ne la retarde pas ; elle attend une place d'exécution.
 - Une livraison qui passe en file (premier `ctx.jobs.start`, `wait` ou
   `result`) refait son début : ce qu'elle a écrit dans `ctx.storage` avant cet
-  appel est écrit deux fois, et son CPU compte deux fois.
+  appel est écrit deux fois (dans le brouillon), et son CPU compte deux fois
+  dans les mesures du compte, mais pas dans le budget du workflow (la
+  tentative abandonnée n'y compte pas). En mode travaux, la livraison garde
+  ses limites × ⌈batchSize / 32⌉ ; ses sous-travaux ont celles du direct.
+  Les exécutions finies d'une livraison quittent la base pour le flux : un
+  `ctx.jobs.result` d'une livraison suivante sur elles répond
+  `execution_not_found`.
 - Un changement de `stateVersion` du programme arrête le replay
   (`state_version_changed`) au prochain lot d'écritures, pas sur la livraison
   qui suit le déploiement.
+
+**Stockage du replay.** `ctx.storage` (les trois espaces) lit et écrit
+pendant un replay dans un **espace brouillon propre au replay** : vide au
+départ, jamais les vrais objets du compte (rien n'y est lu ni modifié). Ce
+brouillon compte dans le quota `short` du compte (1 Gio, avec les objets
+`short` du compte) tant que le replay tourne, puis il est **effacé à la fin**
+(et au redémarrage du service). Pour garder ce que le replay a produit :
+`keepStorage: { to: "long" | "durable", from?: "short" | "long" | "durable",
+keys?: [clés] }` copie, à la fin d'un replay réussi, les objets de l'espace
+`from` du brouillon (par défaut le même nom que `to`), ou seulement `keys`
+(1 000 au plus), vers l'espace `to` du compte, dans son quota habituel. Si
+tout ne tient pas, **rien** n'est copié : l'enregistrement porte
+`keptStorage: { copied: false, error: { code: "quota_exceeded", … } }` (sinon
+`{ copied: true, objects, bytes }`) ; le replay reste `succeeded`.
 
 **Isolation.** Un replay ne déclenche **aucun webhook** (`ctx.webhook.send`
 fait les mêmes vérifications qu'en direct puis répond `{ id: null, seq: null,
 dropped: true, replayed: true }` ; pas d'alerte d'échec) et n'écrit **rien sur
 le flux du compte** (`/v1/events`) : ses `ctx.emit` et les statuts de ses
-exécutions restent dans le replay (`/emits`, `/executions`). `ctx.state` lit et
+exécutions restent dans le replay (son flux `/emits`). `ctx.state` lit et
 écrit une **copie isolée qui démarre vide** (état propre au replay, supprimé
 24 h après sa fin) : deux replays de la même fenêtre donnent les mêmes
 livraisons, et l'état réel n'est jamais lu ni modifié. `ctx.subscriptions.set`,
@@ -1083,6 +1152,9 @@ de funrun arrête les replays en cours (`service_restarted`) : les relancer.
 | lectures d'un replay (historique rejoué + lectures des fonctions) | 8 Gio | `FUNRUN_REPLAY_READ_MB` |
 | livraisons d'un replay | 250 000 | `FUNRUN_REPLAY_MAX_DELIVERIES` |
 | événements livrés par un replay (hors `gap`) | 10 000 000 | `FUNRUN_REPLAY_MAX_EVENTS` |
+| durée réelle d'un replay, attentes comprises | 30 min | `FUNRUN_REPLAY_MAX_DURATION_MS` |
+| emits et résultats en attente de lecture : par replay, par compte | 16 Mio, 32 Mio | `FUNRUN_REPLAY_FEED_MB`, `FUNRUN_REPLAY_FEED_ACCOUNT_MB` |
+| attente d'une lecture avant `replay_feed_full` | 2 min | `FUNRUN_REPLAY_FEED_WAIT_MS` |
 
 Pas de limite par jour : un compte relance autant de replays qu'il veut, au
 plus 2 à la fois (3 au total sur le service).
@@ -1346,7 +1418,13 @@ Ou en HTTP, avec la clé d'API : `PUT /v1/functions/webhook`
 `GET /v1/functions/webhook/deliveries?limit=50`.
 
 - `url` : `https://` et un nom d'hôte (pas d'adresse IP : un certificat TLS
-  nomme un hôte).
+  nomme un hôte), port 443 (par défaut) ou 8443 seulement (un autre port est
+  refusé : `url: only ports 443 (the default) and 8443 are accepted`).
+- `enabled: false` met le webhook en pause : `send` répond
+  `webhook_not_configured`, les messages déjà en file attendent sans être
+  abandonnés ; à la réactivation, leurs 24 h repartent de zéro.
+- `DELETE` supprime la configuration et la file ; le journal des tentatives
+  (`deliveries`) reste lisible.
 - `events` : alertes automatiques, en plus de `ctx.webhook.send` :
   `failed` (tout échec définitif d'une exécution), `limit` (échecs de type
   limite), ou un code précis (`cpu_limit`, `read_time_limit`, …). Message de
@@ -1402,7 +1480,8 @@ Répondez `2xx` vite (moins de 5 s) : c'est l'accusé de réception.
   (`Retry-After` respecté) et `5xx`, avec attente exponentielle (1 s, 2 s, 4 s…,
   1 h au plus, avec aléa) pendant 24 h **à partir du moment où le message est
   en tête de file** (le temps passé à attendre derrière un autre ne compte
-  pas) ; puis il est marqué en échec et le suivant part. Les 1 000 derniers
+  pas), dernière tentative à 24 h pile ; puis il est marqué en échec et le
+  suivant part. Les 1 000 derniers
   échecs restent visibles, `failedTotal` les compte tous.
   Une autre réponse (`3xx`, `4xx`) est un échec immédiat. Les redirections ne
   sont pas suivies.
@@ -1658,7 +1737,15 @@ donne `local_data_corrupt`, avec la commande d'export à relancer
   256 MiB lus, 32 KiB d'arguments ; codes et `kind` des erreurs.
 - `ctx.storage` : mêmes opérations, clés, métadonnées, quotas, durées de vie,
   types refusés et codes que le stockage du service (en mémoire ou dans un
-  dossier).
+  dossier). Dans un dossier, chaque contenu porte son etag dans son nom et
+  l'ancien n'est supprimé qu'après l'écriture de `index.json` : un arrêt
+  brutal laisse l'ancien objet ou le nouveau, jamais un mélange. Un morceau
+  refusé (`writer()`) ferme l'envoi, comme sur le service.
+- `ctx.webhook.send` : mêmes vérifications et mêmes codes. Sans webhook
+  configuré (par défaut), `webhook_not_configured`, comme un compte qui n'en
+  a pas ; avec `{ webhook: { configured: true, enabled?, queueLimit? } }`, les
+  messages vont dans une file locale jamais envoyée (1 000 par défaut, puis
+  `webhook_queue_full` ou `dropped: true` avec `onFull: "drop"`).
 
 ### Ce qui diffère
 
@@ -1696,8 +1783,17 @@ donne `local_data_corrupt`, avec la commande d'export à relancer
   « depuis la création » seulement pour les tokens créés dans la fenêtre,
   ce qui demande `--with-market` ; fenêtre glissante fiable 30 s après le
   début ou un trou). L'état du replay est **isolé et démarre vide**
-  (`replay.state`), `ctx.subscriptions` y échoue (`replay_isolated`), et
-  le replay s'arrête à la première livraison en échec (`delivery_failed`).
+  (`replay.state`), son `ctx.storage` est un brouillon vide compté dans le
+  quota `short` et effacé à la fin (`keepStorage` pour le garder, comme le
+  service, résultat dans `replay.keptStorage`), `ctx.subscriptions` y échoue
+  (`replay_isolated`), et le replay s'arrête à la première livraison en
+  échec (`delivery_failed`). `onFeed(item)` reçoit les éléments du flux du
+  service au fur et à mesure (`{ seq, kind: "emitted", data }` puis `{ seq,
+  kind: "execution", execution }`) et rien n'est gardé ; sans `onFeed`, au-delà
+  de `feedBytes` (16 Mio) le replay échoue avec `replay_feed_full`.
+  `maxDurationMs` (30 min) borne sa durée (`replay_duration_limit`). Avec
+  `batchSize`, seules la livraison et ses suites ont les limites × k, pas ses
+  sous-travaux.
   Il faut un déclencheur avec `mint` (ou `wallet` pour `trade`) ; pas de
   `priceVariation` (moteur de prix du service). Les opérations rejouées
   n'ont pas les champs que les colonnes ne gardent pas : `prices` (chaînes

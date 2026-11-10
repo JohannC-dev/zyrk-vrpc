@@ -347,12 +347,16 @@ export default defineProgram({
   In tests: `import { runLocal, LocalRunner } from "@johannc-dev/zyrk/local"`;
   `await runLocal("prog.ts", "fn", args, { data: "data/", state: {}, storage: "memory" })`
   → `{status, result, resultText, error, logs, emits, executions, warnings}`;
-  `runner.replay({ subscription, sinceMs, untilMs, batchSize? })` → `{runs, state, emits, progress}`,
+  `runner.replay({ subscription, sinceMs, untilMs, batchSize?, onFeed?, keepStorage?, maxDurationMs? })`
+  → `{runs, state, emits, progress, keptStorage?}` (with `onFeed(item)` the
+  service's feed items arrive as they come and nothing is kept; without it,
+  over 16 MiB → `replay_feed_full`; own storage space as the service's),
   deliveries as the service's replays (32 events or `batchSize`, `replay` field, gaps,
   `orderFallback`, isolated state that starts empty). Identical to the
   service: the sandbox bootstrap, batches byte for byte when the read uses
   the exported window and options, read errors, state/jobs/subscriptions/output/op
-  limits, `ctx.storage`. Different: CPU and memory only measured roughly
+  limits, `ctx.storage`, `ctx.webhook.send` (`webhook_not_configured` unless
+  `{ webhook: { configured: true } }`; never sent). Different: CPU and memory only measured roughly
   (warnings, nothing preempted), narrower windows re-cut edge hours
   (dictionary indexes may differ), data frozen at export, no retries, no
   `priceVariation` replay; replayed operations lack `prices`, `usdValue`,
@@ -364,7 +368,7 @@ export default defineProgram({
   (first call returns the secret), `GET`/`DELETE /v1/functions/webhook`,
   `POST /v1/functions/webhook/rotate` (old secret valid 24 h more; a second
   rotation within that time needs `{"force": true}`), https URL with a host
-  name (no IP literal),
+  name (no IP literal) on port 443 (default) or 8443 only,
   `POST /v1/functions/webhook/test`, `GET /v1/functions/webhook/deliveries`
   (CLI: `zyrk webhook set|get|test|deliveries|rotate|delete`). Each POST has
   `x-zyrk-signature: t=<unix>,v1=<hex>` = HMAC-SHA256(secret, t + "." + raw body),
@@ -377,7 +381,9 @@ export default defineProgram({
   timeout (5 s), 408, 429, 5xx with backoff for 24 h counted from when the
   message heads its queue; 3xx/4xx fail at once. `send(payload, {onFull:
   "drop"})` drops instead of failing when the queue is full (`{dropped: true}`). Private/internal
-  addresses are refused. Errors: `webhook_not_configured`,
+  addresses are refused. A disabled webhook keeps its queue (nothing is given
+  up meanwhile; the 24 h restart when it is enabled again). `DELETE` removes
+  the configuration and the queue, the delivery log stays readable. Errors: `webhook_not_configured`,
   `webhook_queue_full` (1000 pending), `webhook_limit`, `webhook_payload_too_large`.
 - Files of the account: `ctx.storage.short` (1 GiB, each object expires 24 h
   after its last write), `ctx.storage.long` (500 MiB, 7 days) and
@@ -391,7 +397,10 @@ export default defineProgram({
   4 KiB + key + metadata, ≤ 100 000 per area; 1 GiB read +
   written per execution. Errors: `quota_exceeded`, `too_large`,
   `invalid_request`, `blocked_type` (executables, HTML, scripts),
-  `already_exists`, `precondition_failed`, `unavailable`. `ifMatch: etag` on
+  `already_exists`, `precondition_failed`, `unavailable`, `storage_rate_limited`
+  (an account reads + writes its storage at 64 MiB/s, functions and HTTP
+  together; beyond, calls wait up to 5 s). `get(key, {length: 0})` reads
+  nothing (head only). `ifMatch: etag` on
   `put`/`delete` writes only if the object did not change (atomic). Writes are immediate and kept even if the
   execution fails.
 - The same objects over HTTP with the API key (no WebSocket needed):
@@ -399,7 +408,9 @@ export default defineProgram({
   (`If-Match` → 412 if changed, `Range`,
   `If-None-Match`, `x-meta-*` headers, `x-expires-at`; `PUT` needs
   `content-length` ≤ 64 MiB), `GET /v1/functions/storage/{area}?prefix=&cursor=&limit=`
-  → `{objects, cursor}`, `GET /v1/functions/storage/usage`.
+  → `{objects, cursor}`, `GET /v1/functions/storage/usage`. At most 4 storage
+  requests of an account at once (429 `storage_busy`), and a transfer slower
+  than 64 KiB/s after its first 10 s is cut.
 - HTTP without SDK, under `/v1/functions/`: `PUT programs/{prog}` `{code, force}`,
   `POST programs/{prog}/invoke` `{function, args, requestId}` → `{id}`,
   `GET executions/{id}`, `POST executions/{id}/ack`, `POST executions/{id}/cancel`.
@@ -416,12 +427,23 @@ POST /v1/functions/programs/{p}/replay
  "sinceMs":1794024000000,"untilMs":1794027600000,"speed":"max"}
 → 202 {"id":"…","status":"running","progress":{…},…}
 GET  /v1/functions/replays/{id}              status, progress (fraction, simulatedMs), usage
-GET  /v1/functions/replays/{id}/executions   delivery executions and results (?after=N)
-GET  /v1/functions/replays/{id}/emits        ctx.emit values (?after_seq=N)
+GET  /v1/functions/replays/{id}/emits        live feed: emits and results (?after_seq=N, frees ≤ N)
+GET  /v1/functions/replays/{id}/executions   executions still queued or running (ctx.jobs mode)
 POST /v1/functions/replays/{id}/cancel
 ```
 
-In code: `ctx.subscriptions.replay({subscription, sinceMs, untilMs, mints?})`.
+In code: `ctx.subscriptions.replay({subscription, sinceMs, untilMs, mints?, batchSize?, keepStorage?})`.
+- Results come live, nothing is stored for 24 h: read `/emits?after_seq=N`
+  while the replay runs, passing the last `seq` you got. Items, in order:
+  `{seq, kind: "emitted", executionId, data, …}` (a `ctx.emit`) and
+  `{seq, kind: "execution", execution: {id, status, result, error, logs, …}}`
+  (each delivery's final record, after its emits). Reading after N frees
+  1..N. What waits is bounded (16 MiB per replay, 32 MiB per account): the
+  replay then pauses, and fails with `replay_feed_full` if nothing is read
+  for 2 min. A finished replay's unread items stay 15 min. Only the replay
+  record (status, progress, usage, error) is kept (24 h).
+- A replay runs 30 minutes at most, waits included (`replay_duration_limit`):
+  split long windows.
 - Scope: the trigger's `mint`; or `mints` (1..100 tokens, merged in one
   order); or neither = every token (window ≤ 1 h). Window ≤ 24 h, in the past,
   sealed hours only. `priceVariation` ≤ 6 h and named tokens only; `interval` ticks on the
@@ -440,12 +462,18 @@ In code: `ctx.subscriptions.replay({subscription, sinceMs, untilMs, mints?})`.
   state at the simulated time: bound reads with `untilMs: replay.clockMs`. `signalEligible` is always true; since-creation volume is known
   only for tokens created inside the window.
 - Isolation: no webhook, nothing on `/v1/functions/events`; `ctx.state` is a
-  private copy that starts empty; `ctx.subscriptions.*` fails with
-  `replay_isolated`. A delivery that fails for good stops the replay
+  private copy that starts empty; `ctx.storage` (all areas) is the replay's
+  own space, empty at start, never the account's objects, counted in the
+  account's `short` quota (1 GiB) while it runs and deleted at the end. To
+  keep it: `keepStorage: {to: "long"|"durable", from?: area (default: to),
+  keys?: [≤1000 keys]}` copies it at the end of a successful replay, within
+  the target area's quota (refused as a whole: record `keptStorage:
+  {copied: false, error}`; else `{copied: true, objects, bytes}`).
+  `ctx.subscriptions.*` fails with `replay_isolated`. A delivery that fails for good stops the replay
   (`delivery_failed`).
 - Each delivery is still a normal execution (fresh context, same limits,
   retries), run by the replay itself: state, emits and results are kept in
-  memory and written in batches (at most 1 s late on `/executions`, `/emits`,
+  memory and handed over in batches (at most 1 s late on `/emits` and
   `progress`). Execution ids are derived from the replay. A delivery that calls
   `ctx.jobs.start`/`wait`/`result` restarts as a queued job (its emits dropped,
   `ctx.storage` writes before the call happen twice) and the replay goes on
