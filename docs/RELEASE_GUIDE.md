@@ -267,7 +267,19 @@ gateway : elle doit pouvoir sortir en HTTPS vers Internet (c'est déjà le cas).
 cd dashboard && npx convex env set GATEWAY_URL https://<adresse publique de la gateway>
 ```
 
-(sans `/` à la fin). `GATEWAY_SYNC_SECRET` est déjà en place des deux côtés.
+(sans `/` à la fin). La page a aussi **son propre secret**,
+`FUNRUN_ADMIN_SECRET`, avec **la même valeur** dans la gateway et dans Convex.
+Le générer une seule fois, le poser des deux côtés, puis l'oublier :
+
+```sh
+S=$(openssl rand -hex 32)
+cd dashboard && npx convex env set FUNRUN_ADMIN_SECRET "$S"
+printf '%s\n' "$S"     # à coller dans Coolify → gateway → variable FUNRUN_ADMIN_SECRET
+unset S
+```
+
+(différent de `GATEWAY_SYNC_SECRET`, qui reste en place pour la synchro des
+clés et de l'usage).
 
 **Convex** (pour le bouton « Copier » des clés API) — [toi] : un nouveau
 secret de 32 octets, généré sur ta machine et posé directement, sans le
@@ -283,9 +295,9 @@ après création n'est pas disponible. Les clés créées avant cette version n'
 pas de copie : leur propriétaire doit cliquer « Régénérer ».
 
 **Secrets** : deux nouveaux, `API_KEY_ENCRYPTION_KEY` (ci-dessus) et
-`FUNRUN_ADMIN_SECRET` (page admin « Fonctions » : même valeur dans les
-variables de la gateway et `npx convex env set FUNRUN_ADMIN_SECRET "$(openssl rand -hex 32)"` ;
-sans lui, seule cette page est indisponible). Recommandé :
+`FUNRUN_ADMIN_SECRET` (page admin « Fonctions », ci-dessus : une seule
+valeur, posée dans la gateway **et** dans Convex ; sans lui, seule cette page
+est indisponible). Recommandé :
 `WEBHOOK_BLOCKED_CIDRS` sur la gateway (nos IP publiques, voir DEPLOY.md).
 `FUNCTIONS_TOKEN` (gateway = funrun), `INTERNAL_TOKEN` (rust = funrun) et
 `GATEWAY_SYNC_SECRET` restent les mêmes.
@@ -307,8 +319,12 @@ fois** (`FUNRUN_MAX_SANDBOXES`=2, 2 Gio chacun) dans 6 Go
 **refuse de démarrer** si elle n'est pas tenue (journal `fatal`).
 
 - **Durée** : 10 min.
+**Clés d'API dans les journaux** : cette PR #42 les bloque aussi côté
+gateway (paramètres filtrés, plus de ligne de connexion WebSocket avec
+`?api_key=`). Rien à régler.
+
 - **Vérifier** : Coolify affiche les variables ; `npx convex env list` montre
-  `GATEWAY_URL` et `API_KEY_ENCRYPTION_KEY`.
+  `GATEWAY_URL`, `API_KEY_ENCRYPTION_KEY` et `FUNRUN_ADMIN_SECRET`.
 
 ### A6. Réinstaller le script de vérification sur le serveur — [toi] (root)
 
@@ -386,7 +402,7 @@ Coolify ne lit pas les composes du dépôt : il faut les recopier à la main.
 - [ ] A2 : `retention_days` = 30 (et pas de `STOP`)
 - [ ] A3 : anciens `RUST_SHA`, `FUNRUN_SHA`, tags gateway et dashboard, anciens composes notés
 - [ ] A4 : ≥ 45 Go libres (28 Go pour P2 + 17 Go de sauvegarde), budget de 200 Go respecté
-- [ ] A5 : variables posées, `GATEWAY_URL` et `API_KEY_ENCRYPTION_KEY` dans Convex
+- [ ] A5 : variables posées ; `GATEWAY_URL`, `API_KEY_ENCRYPTION_KEY` et `FUNRUN_ADMIN_SECRET` dans Convex ; `FUNRUN_ADMIN_SECRET` (même valeur) et `WEBHOOK_BLOCKED_CIDRS` dans la gateway
 - [ ] A5 : **`COOLIFY_FUNRUN_UUID` posé** et égal à l'UUID de la ressource funrun
 - [ ] A6 : script réinstallé
 - [ ] A7 : `/data/thp2/order` créé, Docker ≥ 26 et Compose ≥ 2.26
@@ -613,6 +629,10 @@ qu'il tourne (même verrou : la commande s'arrête en erreur).
 | P3 (`thp2-live` arrêté) | **direct coupé** | 1 à 2 min |
 
 Autres effets, sans coupure :
+
+- **Quota journalier** : compté **par compte** (toutes ses clés, révoquées
+  comprises), plus par clé ; révoquer ou régénérer une clé ne le remet pas à
+  zéro.
 
 - **Curseurs de liste** : un curseur déjà donné expire une fois à la
   bascule, puis une fois quand P2 redécoupe son heure (`409
