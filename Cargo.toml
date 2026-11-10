@@ -25,3 +25,11 @@ signal-hook = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+
+# Dev and test builds keep only line tables: backtraces still give file:line,
+# but `target/` shrinks several-fold (full debuginfo was most of a build).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
