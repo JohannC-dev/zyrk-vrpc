@@ -19,6 +19,7 @@ use crate::prices::{
 };
 use crate::store::Db;
 use crate::upstream::{MarketEvent, Upstream};
+use crate::windows::{self, VolumeWindows};
 
 pub type Deploying = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 
@@ -30,6 +31,8 @@ pub struct Events {
     wake: Arc<tokio::sync::Notify>,
     /// Held for a whole round: an overlapping round is skipped, not queued.
     round: tokio::sync::Mutex<PriceLeases>,
+    /// Shared by every `volume` subscription with a `windowMs`.
+    windows: std::sync::Mutex<VolumeWindows>,
 }
 
 /// One page of a sequenced source, already classified for the subscription.
@@ -44,6 +47,7 @@ enum Source<'a> {
     Market {
         upstream: &'a dyn Upstream,
         trigger: &'a Trigger,
+        windows: &'a std::sync::Mutex<VolumeWindows>,
     },
     Price(&'a PriceSource),
 }
@@ -51,8 +55,25 @@ enum Source<'a> {
 impl Source<'_> {
     async fn page(&self, after: i64, limit: u32) -> Result<Page, DrainError> {
         match self {
-            Source::Market { upstream, trigger } => {
+            Source::Market {
+                upstream,
+                trigger,
+                windows,
+            } => {
                 let page = upstream.events(after, limit).await?;
+                let windowed = matches!(
+                    trigger,
+                    Trigger::Volume {
+                        window_ms: Some(_),
+                        ..
+                    }
+                );
+                // Every publication this page classifies must be in the shared index.
+                let last = page.items.last().map(|e| e.publish_seq);
+                if windowed && last.is_some_and(|l| l > windows.lock().unwrap().cursor()) {
+                    windows::advance(windows, *upstream, last).await?;
+                }
+                let index = windowed.then(|| windows.lock().unwrap());
                 Ok(Page {
                     head_seq: page.head_seq,
                     oldest_seq: page.oldest_seq,
@@ -60,8 +81,11 @@ impl Source<'_> {
                         .items
                         .into_iter()
                         .map(|event| {
-                            let events = match trigger_kind(trigger) {
-                                Some(kind) if matches(trigger, &event) => {
+                            let events = match (trigger_kind(trigger), &index) {
+                                (Some(_), Some(index)) => windowed_volume(trigger, &event, index)
+                                    .into_iter()
+                                    .collect(),
+                                (Some(kind), None) if matches(trigger, &event) => {
                                     vec![json!({"kind": kind, "operation": event.operation()})]
                                 }
                                 _ => vec![],
@@ -119,6 +143,7 @@ fn matches(trigger: &Trigger, event: &MarketEvent) -> bool {
             threshold_raw,
             mint,
             quote,
+            window_ms: None,
         } => {
             if mint.as_deref().is_some_and(|m| m != event.mint())
                 || quote.as_deref().is_some_and(|q| q != event.quote_mint())
@@ -141,6 +166,38 @@ fn matches(trigger: &Trigger, event: &MarketEvent) -> bool {
     }
 }
 
+/// A `volume` trigger with `windowMs` fires on the trade that brings the
+/// volume of `(t - windowMs, t]` from below the threshold to at least it. It
+/// fires again only after the window volume fell back below the threshold
+/// (older trades left the window) and a later trade crosses it again.
+fn windowed_volume(trigger: &Trigger, event: &MarketEvent, index: &VolumeWindows) -> Option<Value> {
+    let Trigger::Volume {
+        threshold_raw,
+        mint,
+        quote,
+        window_ms: Some(window),
+    } = trigger
+    else {
+        return None;
+    };
+    if mint.as_deref().is_some_and(|m| m != event.mint())
+        || quote.as_deref().is_some_and(|q| q != event.quote_mint())
+        || !event.signal_eligible()
+    {
+        return None;
+    }
+    let threshold = threshold_raw.parse::<u128>().ok()?;
+    let w = index.lookup(event, *window as i64)?;
+    (w.before < threshold && threshold <= w.after).then(|| {
+        json!({
+            "kind": "volume",
+            "operation": event.operation(),
+            "windowMs": window,
+            "windowQuoteRaw": w.after.to_string(),
+        })
+    })
+}
+
 struct Active {
     program: Program,
     sub: StoredSubscription,
@@ -161,6 +218,7 @@ impl Events {
         });
         Events {
             round: tokio::sync::Mutex::new(PriceLeases::load(upstream.clone(), rows)),
+            windows: Default::default(),
             db,
             options,
             upstream,
@@ -236,6 +294,20 @@ impl Events {
             })
             .collect();
         let plan = plan_leases(&candidates, self.options.account.max_price_subscriptions);
+        // The shared window index keeps the largest window in use, or nothing.
+        let largest = active
+            .iter()
+            .filter_map(|a| match &a.sub.spec.trigger {
+                Trigger::Volume { window_ms, .. } => window_ms.map(|w| w as i64),
+                _ => None,
+            })
+            .max();
+        self.windows.lock().unwrap().retain_for(largest);
+        if largest.is_some()
+            && let Err(error) = windows::advance(&self.windows, self.upstream.as_ref(), None).await
+        {
+            log_event("volume_window_error", &[("message", &error.0.message)]);
+        }
         leases.sync(&plan, now).await;
         self.save_leases(leases);
         let pool = self.pool_feed(&active).await?;
@@ -348,6 +420,7 @@ impl Events {
                 let source = Source::Market {
                     upstream: self.upstream.as_ref(),
                     trigger,
+                    windows: &self.windows,
                 };
                 let drained = self
                     .drain(&source, sub, sub.cursor, now)
@@ -684,7 +757,7 @@ mod tests {
             scope: RuleScope::Global,
             mint: None,
             mode: PriceMode::Rise,
-            factor: 2,
+            factor: crate::model::PriceFactor::whole(2),
             duration_ms: 15000,
         }
     }
@@ -776,6 +849,54 @@ mod tests {
             5,
             "filtered publications advance the cursor"
         );
+    }
+
+    #[tokio::test]
+    async fn windowed_volume_fires_on_each_crossing_from_below() {
+        let f = fixture();
+        f.deploy(
+            "analysis",
+            "v1",
+            json!({"w": {"function": "main", "trigger": {"kind": "volume", "thresholdRaw": "30", "windowMs": 5000}, "recovery": "replay"}}),
+            now_ms(),
+        );
+        // 10 raw per trade. One trade per second from t = 0, then a pause, then again.
+        let times: Vec<i64> = (0..40)
+            .map(|i| i * 1000)
+            .chain((0..6).map(|i| 60_000 + i * 1000))
+            .collect();
+        let market: Vec<Value> = times
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                let mut e = FakeUpstream::market_event(i as i64 + 1);
+                e["time"] = json!({"ms": t});
+                e["sinceCreationComplete"] = json!(false);
+                e
+            })
+            .collect();
+        f.fake.state().market = market;
+        let mut fired = vec![];
+        for _ in 0..4 {
+            f.events.tick(now_ms()).await;
+            for job in f.active() {
+                fired.extend(f.settle(&job));
+            }
+        }
+        // Coverage starts at t = 0 + 30 s of lag: the steady 50 raw window never
+        // crosses afterwards; after the pause the window refills and crosses once.
+        let at: Vec<_> = fired
+            .iter()
+            .map(|e| {
+                (
+                    e["operation"]["time"]["ms"].clone(),
+                    e["windowQuoteRaw"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(at, vec![(json!(62_000), json!("30"))]);
+        assert_eq!(fired[0]["windowMs"], 5000);
+        assert_eq!(f.subs("analysis")[0].cursor, 46);
     }
 
     #[tokio::test]
@@ -1115,7 +1236,7 @@ mod tests {
         f.fake.signal(&global(), json!({"invalidated": true}));
         f.fake.signal(
             &PriceRule {
-                factor: 3,
+                factor: crate::model::PriceFactor::whole(3),
                 ..global()
             },
             json!({}),

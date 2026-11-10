@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::{Fault, Kind, fault, fault_msg};
-use crate::model::PriceMode;
+use crate::model::{PriceFactor, PriceMode};
 
 /// Largest upstream answer accepted (v1 `maxPageBytes`).
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
@@ -153,6 +153,10 @@ impl MarketEvent {
     pub fn since_creation_complete(&self) -> bool {
         self.raw["sinceCreationComplete"].as_bool().unwrap_or(false)
     }
+    /// Provider timestamp (`time.ms`).
+    pub fn time_ms(&self) -> Option<i64> {
+        self.raw["time"]["ms"].as_i64()
+    }
 }
 
 /// `type` of a pool event publication.
@@ -166,6 +170,9 @@ pub struct EventPage {
     /// `scannedSeq` of a filtered page: every publication of the filter up
     /// to it is in `items`. `None` from a token-api that does not filter.
     pub scanned_seq: Option<i64>,
+    /// Losses of the publisher since it started (`streamLosses`): a change
+    /// means some trades were not published.
+    pub stream_losses: Option<i64>,
 }
 
 impl EventPage {
@@ -194,6 +201,7 @@ impl EventPage {
             oldest_seq,
             items,
             scanned_seq,
+            stream_losses: value["streamLosses"].as_i64(),
         })
     }
 }
@@ -213,7 +221,7 @@ pub struct PriceRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mint: Option<String>,
     pub mode: PriceMode,
-    pub factor: i64,
+    pub factor: PriceFactor,
     pub duration_ms: i64,
 }
 
@@ -374,7 +382,13 @@ pub trait Upstream: Send + Sync {
         leases: &[(String, PriceRule)],
     ) -> Result<Vec<LeaseResult>, Fault>;
     async fn release_price_leases(&self, ids: &[String]) -> Result<(), Fault>;
-    async fn price_events(&self, after: i64, limit: u32) -> Result<PricePage, Fault>;
+    /// `rule`: report only this rule's status in `rules`.
+    async fn price_events(
+        &self,
+        after: i64,
+        limit: u32,
+        rule: Option<&str>,
+    ) -> Result<PricePage, Fault>;
 }
 
 #[derive(Clone, Debug)]
@@ -573,15 +587,21 @@ impl Upstream for HttpUpstream {
         .map(|_| ())
     }
 
-    async fn price_events(&self, after: i64, limit: u32) -> Result<PricePage, Fault> {
+    async fn price_events(
+        &self,
+        after: i64,
+        limit: u32,
+        rule: Option<&str>,
+    ) -> Result<PricePage, Fault> {
+        let mut query = vec![
+            ("after_seq", after.to_string()),
+            ("limit", limit.to_string()),
+        ];
+        if let Some(rule) = rule {
+            query.push(("rule_ids", rule.to_string()));
+        }
         let body = self
-            .read(
-                "/internal/v1/price-signals/events",
-                &[
-                    ("after_seq", after.to_string()),
-                    ("limit", limit.to_string()),
-                ],
-            )
+            .read("/internal/v1/price-signals/events", &query)
             .await?;
         PricePage::decode(body).map_err(|e| invalid_response("price events", &e))
     }
@@ -646,7 +666,7 @@ mod tests {
             scope: RuleScope::Global,
             mint: None,
             mode: PriceMode::Rise,
-            factor: 2,
+            factor: PriceFactor::whole(2),
             duration_ms: 15000,
         };
         assert_eq!(

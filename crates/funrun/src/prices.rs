@@ -83,7 +83,7 @@ pub fn price_rule(trigger: &Trigger) -> Option<PriceRule> {
             },
             mint: mint.clone(),
             mode: *mode,
-            factor: i64::from(*factor),
+            factor: *factor,
             duration_ms: *duration_ms as i64,
         }),
         _ => None,
@@ -220,12 +220,17 @@ pub struct PriceDrain {
 pub struct PriceSource {
     upstream: Arc<dyn Upstream>,
     rule: PriceRule,
+    rule_id: String,
     instance: String,
 }
 
 impl PriceSource {
     pub async fn page(&self, after: i64, limit: u32) -> Result<PricePage, DrainError> {
-        let page = self.upstream.price_events(after, limit).await?;
+        // Only this rule's status: a page with every rule grows with all users.
+        let page = self
+            .upstream
+            .price_events(after, limit, Some(&self.rule_id))
+            .await?;
         if page.instance != self.instance {
             return Err(DrainError::InstanceChanged);
         }
@@ -497,6 +502,7 @@ impl PriceLeases {
                 let source = PriceSource {
                     upstream: self.upstream.clone(),
                     rule: lease.rule.clone(),
+                    rule_id: binding.rule_id.clone(),
                     instance: binding.instance.clone(),
                 };
                 let drained = match read(cursor, source).await {
@@ -604,7 +610,7 @@ mod tests {
             scope: RuleScope::Global,
             mint: None,
             mode: PriceMode::Rise,
-            factor: 2,
+            factor: crate::model::PriceFactor::whole(2),
             duration_ms: 15000,
         }
     }

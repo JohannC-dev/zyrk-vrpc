@@ -8,7 +8,7 @@ use std::{
 use token_history::{
     serve::{
         ops::{self, Op},
-        price_signals::{Engine, Mode, RuleSpec},
+        price_signals::{Engine, Factor, Mode, RuleSpec},
     },
     thp2::{Store, hour_id},
 };
@@ -35,14 +35,14 @@ fn main() -> Result<()> {
     let mut now = start;
     let mut engine = Engine::new(now);
     let mut rules = vec![];
-    for factor in [2, 4, 11] {
+    for factor in [2u32, 4, 11] {
         for mode in [Mode::Rise, Mode::Fall, Mode::Both] {
             for duration_ms in [15_000, 3_600_000] {
                 rules.push(RuleSpec {
                     scope: "global".into(),
                     mint: None,
                     mode,
-                    factor,
+                    factor: Factor::whole(factor),
                     duration_ms,
                 });
             }
@@ -142,7 +142,7 @@ fn main() -> Result<()> {
                 engine.invalidate_row(&invalid_rows[row.quote as usize], now);
             }
             if now - last_drain >= 250 {
-                let page = engine.events(after, 5000, now);
+                let page = engine.events(after, 5000, now, None);
                 last_drain = now;
                 if page["gap"] == true {
                     gaps += 1;
@@ -174,7 +174,7 @@ fn main() -> Result<()> {
             }
         }
     }
-    let final_state = engine.events(after, 5000, now);
+    let final_state = engine.events(after, 5000, now, None);
     println!(
         "{}",
         json!({"scope":"provider-ordered local historical replay with simulated reception; not end-to-end live latency","hours":hours,"rows":rows,"normalizedOperations":operations,

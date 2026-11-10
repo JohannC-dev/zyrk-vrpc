@@ -24,6 +24,15 @@ const IntBetween = (min: number, max: number) =>
     Schema.isBetween({ minimum: min, maximum: max }),
   );
 
+/** `priceVariation` factor: 1.01 to 11, at most four decimals. */
+const PriceFactor = Schema.Number.check(
+  Schema.isBetween({ minimum: 1.01, maximum: 11 }),
+  Schema.makeFilter<number>(
+    (n) => Math.abs(n * 10_000 - Math.round(n * 10_000)) < 1e-6,
+    { description: "at most four decimals" },
+  ),
+);
+
 export const Trigger = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("trade"),
@@ -35,12 +44,13 @@ export const Trigger = Schema.Union([
     thresholdRaw: Schema.String.check(Schema.isPattern(/^[1-9][0-9]{0,19}$/)),
     mint: Schema.optionalKey(Address),
     quote: Schema.optionalKey(Address),
+    windowMs: Schema.optionalKey(IntBetween(1000, 3600000)),
   }),
   Schema.Struct({
     kind: Schema.Literal("priceVariation"),
     mint: Schema.optionalKey(Address),
     mode: Schema.Literals(["rise", "fall", "both"]),
-    factor: IntBetween(2, 11),
+    factor: PriceFactor,
     durationMs: IntBetween(15000, 3600000),
   }),
   Schema.Struct({

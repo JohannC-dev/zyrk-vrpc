@@ -473,8 +473,8 @@ subscriptions: {
 | `trigger.kind`   | Champs                                                                                       | Quand                                                                    |
 | ---------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | `trade`          | `mint?`, `wallet?`                                                                           | chaque trade publié (filtré)                                             |
-| `volume`         | `thresholdRaw` (entier en unités brutes), `mint?`, `quote?`                                  | volume cumulé depuis la création qui franchit le seuil                   |
-| `priceVariation` | `mode` (`rise`/`fall`/`both`), `factor` (2 à 11), `durationMs` (15 000 à 3 600 000), `mint?` | signal de variation de prix en direct ([signaux](PRICE_SIGNALS_LIVE.md)) |
+| `volume`         | `thresholdRaw` (entier en unités brutes), `mint?`, `quote?`, `windowMs?` (1 000 à 3 600 000) | volume cumulé depuis la création, ou sur les `windowMs` dernières millisecondes, qui franchit le seuil |
+| `priceVariation` | `mode` (`rise`/`fall`/`both`), `factor` (1,01 à 11, 4 décimales au plus), `durationMs` (15 000 à 3 600 000), `mint?` | signal de variation de prix en direct ([signaux](PRICE_SIGNALS_LIVE.md)) |
 | `interval`       | `everyMs` (1 000 à 86 400 000)                                                               | appel périodique                                                         |
 | `poolEvent`      | `mint?`, `events?` (`migrate`, `createPool`, `add`, `remove`, `create`)                      | événement de pool publié en direct (migration, liquidité, création)      |
 
@@ -522,6 +522,35 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
   tentatives et `continue` compris. Des abonnements différents, les travaux
   lancés à la main et les grilles tournent, eux, en parallèle (8 exécutions
   par compte).
+- `volume` **sans** `windowMs` : le volume cumulé depuis la création du token
+  franchit le seuil ; une seule fois par token.
+- `volume` **avec** `windowMs` (fenêtre glissante) : l'abonnement se déclenche
+  sur le trade qui fait passer le volume du token sur `(t − windowMs, t]`
+  (temps du fournisseur, par token et devise) d'**en dessous** du seuil à **au
+  moins** le seuil. Il se **réarme** quand le volume de la fenêtre redescend
+  sous le seuil (les trades anciens sortent de la fenêtre) : le trade suivant
+  qui le refait franchir déclenche de nouveau. Un volume qui reste au-dessus
+  ne redéclenche pas. L'événement ajoute `windowMs` et `windowQuoteRaw` (volume
+  de la fenêtre après ce trade). Exemple : seuil 10 SOL sur 60 s, trades de
+  4 SOL à 0, 20 et 40 s → déclenche à 40 s (12 SOL) ; plus rien jusqu'à ce que
+  la fenêtre retombe sous 10 SOL, puis un nouveau franchissement déclenche.
+- La fenêtre est tenue en mémoire par funrun, partagée par tous les
+  abonnements. Après un redémarrage de funrun, une perte du flux de marché
+  (`streamLosses`, trou de séquence) ou une fenêtre agrandie, elle ne
+  déclenche qu'une fois une fenêtre entière observée de nouveau, plus 30 s de
+  marge pour les horodatages en retard. Mémoire mesurée : environ 29 Mio pour
+  une heure de marché réelle (925 000 trades) avec `windowMs` = 1 h.
+- `priceVariation.factor` : 1,01 à 11, quatre décimales au plus ; les entiers
+  2 à 11 gardent le même sens. `rise` : prix final ≥ départ × facteur ;
+  `fall` : prix final ≤ départ ÷ facteur. Une baisse de 10 % est donc le
+  facteur 1/0,9 ≈ 1,1111 ; `priceFactor(20)` donne 1,2 (+20 %) et
+  `priceFactor(-10)` donne 1,1111 (−10 %, arrondi vers le bas pour qu'une
+  baisse d'exactement 10 % déclenche). Un petit facteur déclenche beaucoup :
+  ×1,01 global se déclenche sur presque tous les tokens actifs.
+- Le service de prix partage ses règles entre tous les abonnements
+  identiques : au plus **128 règles globales distinctes** et **4 096 règles
+  distinctes sur un token**, 16 384 baux ; au-delà, `price_rule_limit`
+  (statut `unavailable`).
 - `interval` : `{ kind: "interval", scheduledAt }`. Prix : `priceVariation`
   (`signal`), `priceStatus` (`status`) et des `gap` dédiés (`price_coverage`,
   `lease_recovery`…), comme dans les [signaux en direct](PRICE_SIGNALS_LIVE.md).

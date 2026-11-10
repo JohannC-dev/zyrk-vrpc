@@ -247,7 +247,7 @@ export default defineProgram({
   `ctx.jobs.wait(ids, {timeoutMs?})` → `[{id, status, result | error}]` in id
   order (up to 8 executions at once per account). `ctx.jobs.result(id)`,
   `ctx.jobs.continue(args)`. A retried parent gets the same children back.
-- Triggers: `{kind:"trade", mint?, wallet?}`, `{kind:"volume", thresholdRaw, mint?, quote?}`,
+- Triggers: `{kind:"trade", mint?, wallet?}`, `{kind:"volume", thresholdRaw, mint?, quote?, windowMs?}`,
   `{kind:"priceVariation", mode, factor, durationMs, mint?}`,
   `{kind:"interval", everyMs}` (1 s to 24 h),
   `{kind:"poolEvent", mint?, events?}` with `events` among `migrate`,
@@ -258,6 +258,18 @@ export default defineProgram({
   `add`/`remove`), `token.raw`/`quote.raw` (amounts added or removed),
   `market.tokenReserveRaw`/`quoteReserveRaw` (reserves **after** the event),
   `id` = `"hour:line:65535"` (its `withEvents` row in history).
+- `volume` without `windowMs`: volume since creation crosses `thresholdRaw`
+  (fires once). With `windowMs` (1000..3600000): the token's volume over the
+  last `windowMs` (provider time) goes from below the threshold to at least it
+  on a trade; the event adds `windowMs` and `windowQuoteRaw`. It fires again
+  only after the window volume fell back below the threshold. Needs one full
+  window (+30 s) observed after a funrun restart or a stream loss.
+- `priceVariation.factor`: 1.01 to 11, at most 4 decimals (integers 2..11 as
+  before). `rise`: end ≥ start × factor; `fall`: end ≤ start ÷ factor. Percent
+  helper: `priceFactor(20)` = 1.2 (+20 %), `priceFactor(-10)` = 1.1111 (−10 %).
+  8 price subscriptions per account; the service holds at most 128 distinct
+  global rules and 4096 distinct token rules (`price_rule_limit` beyond).
+  WebSocket `price_variation` still takes integer factors 2..11.
 - `ctx.state.get/set/delete` (32 MiB per program), `ctx.subscriptions.set/remove`,
   `ctx.invoke`, `ctx.emit`, `ctx.log`. Limits per execution: 10 s CPU, 60 s
   wall, 256 MiB heap, 64 KiB output, bundle ≤ 1 MiB.

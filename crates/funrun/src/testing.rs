@@ -28,6 +28,8 @@ pub struct FakeState {
     pub head: Option<i64>,
     /// Overrides `oldestSeq` (default: first `publishSeq`, or head + 1).
     pub oldest: Option<i64>,
+    /// `streamLosses` reported by `events`.
+    pub stream_losses: Option<i64>,
     pub events_calls: u64,
     pub price_instance: String,
     /// Price buffer items (`{type: "signal"|"coverage_gap", publishSeq, ...}`).
@@ -132,6 +134,7 @@ impl FakeUpstream {
             oldest_seq: oldest.min(head + 1).max(0),
             items,
             scanned_seq,
+            stream_losses: state.stream_losses,
         }
     }
 
@@ -245,7 +248,12 @@ impl Upstream for FakeUpstream {
         Ok(())
     }
 
-    async fn price_events(&self, after: i64, limit: u32) -> Result<PricePage, Fault> {
+    async fn price_events(
+        &self,
+        after: i64,
+        limit: u32,
+        _rule: Option<&str>,
+    ) -> Result<PricePage, Fault> {
         let state = self.state();
         let head = Self::price_head(&state);
         let oldest = state

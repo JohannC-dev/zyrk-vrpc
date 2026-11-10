@@ -1,5 +1,5 @@
 //! Price arithmetic and episodes: no leases, delivery queues, JSON values or clocks.
-use super::registry::{Registry, RuleSpec};
+use super::registry::{Factor, Registry, RuleSpec};
 use crate::serve::{ops::Op, query::HOUR};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -40,37 +40,66 @@ impl SeriesKey {
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Point {
     pub time: i64,
     pub quote: u64,
     pub token: u64,
     pub seq: i64,
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Proof {
     pub start: Point,
     pub end: Point,
 }
-#[derive(Default)]
-pub(super) struct Episode {
-    pub best: [Option<Proof>; 2],
-    pub active: bool,
+/// Episode of one rule on one series. Only non-idle episodes are stored.
+pub(super) enum Episode {
+    /// `rise` or `fall`: the start time of the proof that keeps it active.
+    Single { start: Option<i64>, active: bool },
+    /// `both`: the latest admissible proof in each direction.
+    Both(Box<([Option<Proof>; 2], bool)>),
 }
 impl Episode {
-    fn satisfied(&self, mode: Mode) -> bool {
-        mode.directions()
-            .iter()
-            .enumerate()
-            .all(|(i, wanted)| !wanted || self.best[i].is_some())
+    fn new(mode: Mode) -> Self {
+        match mode {
+            Mode::Both => Self::Both(Box::new(([None, None], false))),
+            _ => Self::Single {
+                start: None,
+                active: false,
+            },
+        }
     }
-    pub fn expire(&mut self, time: i64, duration: i64, mode: Mode) {
-        for p in &mut self.best {
-            if p.is_some_and(|p| p.start.time < time - duration) {
-                *p = None;
+    #[cfg(test)]
+    pub fn active(&self) -> bool {
+        match self {
+            Self::Single { active, .. } => *active,
+            Self::Both(b) => b.1,
+        }
+    }
+    /// Equivalent to a fresh episode: nothing to remember.
+    pub fn idle(&self) -> bool {
+        match self {
+            Self::Single { start, active } => start.is_none() && !active,
+            Self::Both(b) => b.0 == [None, None] && !b.1,
+        }
+    }
+    pub fn expire(&mut self, time: i64, duration: i64) {
+        match self {
+            Self::Single { start, active } => {
+                if start.is_some_and(|s| s < time - duration) {
+                    *start = None;
+                }
+                *active &= start.is_some();
+            }
+            Self::Both(b) => {
+                for p in &mut b.0 {
+                    if p.is_some_and(|p| p.start.time < time - duration) {
+                        *p = None;
+                    }
+                }
+                b.1 &= b.0[0].is_some() && b.0[1].is_some();
             }
         }
-        self.active &= self.satisfied(mode);
     }
     fn observe(
         &mut self,
@@ -79,24 +108,35 @@ impl Episode {
         time: i64,
         since: i64,
     ) -> Option<[Option<Proof>; 2]> {
-        self.expire(time, rule.duration_ms, rule.mode);
-        let old = self.active;
-        for (dir, wanted) in rule.mode.directions().into_iter().enumerate() {
-            let new = proofs[dir].filter(|p| {
-                wanted && p.end.time - p.start.time <= rule.duration_ms && p.start.time >= since
-            });
-            if rule.mode == Mode::Both {
-                if let Some(p) = new {
-                    if self.best[dir].is_none_or(|old| p.start.time > old.start.time) {
-                        self.best[dir] = Some(p);
+        self.expire(time, rule.duration_ms);
+        let admissible = |p: Option<Proof>| {
+            p.filter(|p| p.end.time - p.start.time <= rule.duration_ms && p.start.time >= since)
+        };
+        let ready = time - since >= rule.duration_ms;
+        match self {
+            Self::Single { start, active } => {
+                let dir = usize::from(rule.mode == Mode::Fall);
+                let new = admissible(proofs[dir]);
+                let old = *active;
+                *start = new.map(|p| p.start.time);
+                *active = new.is_some();
+                let mut legs = [None, None];
+                legs[dir] = new;
+                (*active && !old && ready).then_some(legs)
+            }
+            Self::Both(b) => {
+                let old = b.1;
+                for (dir, p) in proofs.into_iter().enumerate() {
+                    if let Some(p) = admissible(p)
+                        && b.0[dir].is_none_or(|old| p.start.time > old.start.time)
+                    {
+                        b.0[dir] = Some(p);
                     }
                 }
-            } else {
-                self.best[dir] = new;
+                b.1 = b.0[0].is_some() && b.0[1].is_some();
+                (b.1 && !old && ready).then_some(b.0)
             }
         }
-        self.active = self.satisfied(rule.mode);
-        (self.active && !old && time - since >= rule.duration_ms).then_some(self.best)
     }
 }
 pub(super) struct Match {
@@ -145,6 +185,12 @@ impl Series {
             + key.protocol.capacity()
             + (self.low.capacity() + self.high.capacity()) * std::mem::size_of::<Point>()
             + self.episodes.capacity() * (std::mem::size_of::<(u64, Episode)>() + 16)
+            + self
+                .episodes
+                .values()
+                .filter(|e| matches!(e, Episode::Both(_)))
+                .count()
+                * std::mem::size_of::<([Option<Proof>; 2], bool)>()
     }
     fn advance(
         &mut self,
@@ -157,36 +203,42 @@ impl Series {
         self.last_time = point.time;
         self.last_seen = now;
         let applicable: Vec<_> = rules
-            .rules
-            .iter()
-            .filter(|(_, r)| r.expires > now && r.spec.applies(&key.mint))
+            .applicable(&key.mint, now)
+            .map(|(id, r)| (id, r, r.spec.mode.directions()))
             .collect();
-        let mut wanted = [[false; 10]; 2];
-        for (_, r) in &applicable {
-            for (dir, yes) in r.spec.mode.directions().into_iter().enumerate() {
-                wanted[dir][(r.spec.factor - 2) as usize] |= yes;
-            }
-        }
-        let mut proofs = [[None; 10]; 2];
-        let mut searches = 0;
-        for (dir, q) in [&self.low, &self.high].into_iter().enumerate() {
-            for f in 0..10 {
-                if wanted[dir][f] {
-                    searches += 1;
-                    proofs[dir][f] = latest(q, point, f as u8 + 2, dir == 0);
-                }
-            }
-        }
+        // One search per distinct (direction, factor), however many rules share it.
+        let mut wanted: Vec<(usize, Factor)> = applicable
+            .iter()
+            .flat_map(|(_, r, dirs)| {
+                (0..2)
+                    .filter(|d| dirs[*d])
+                    .map(|d| (d, r.spec.factor))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let proofs: Vec<Option<Proof>> = wanted
+            .iter()
+            .map(|&(dir, f)| latest([&self.low, &self.high][dir], point, f, dir == 0))
+            .collect();
+        let searches = wanted.len() as u64;
+        let proof =
+            |dir: usize, f: Factor| wanted.binary_search(&(dir, f)).ok().and_then(|i| proofs[i]);
         let mut matches = vec![];
-        for (&id, r) in applicable {
-            let f = (r.spec.factor - 2) as usize;
+        for (id, r, dirs) in applicable {
+            let f = r.spec.factor;
+            let legs = [0, 1].map(|d| if dirs[d] { proof(d, f) } else { None });
             let since = r.since.max(self.since);
-            if let Some(legs) = self.episodes.entry(id).or_default().observe(
-                &r.spec,
-                [proofs[0][f], proofs[1][f]],
-                point.time,
-                since,
-            ) {
+            let episode = self
+                .episodes
+                .entry(id)
+                .or_insert_with(|| Episode::new(r.spec.mode));
+            let found = episode.observe(&r.spec, legs, point.time, since);
+            if episode.idle() {
+                self.episodes.remove(&id);
+            }
+            if let Some(legs) = found {
                 matches.push(Match {
                     rule: id,
                     spec: r.spec.clone(),
@@ -214,6 +266,9 @@ impl Series {
         }
     }
 }
+/// Above either budget the engine pauses (`capacity_limited`).
+pub(super) const MAX_STATE_BYTES: usize = 128 << 20;
+pub(super) const MAX_EPISODES: usize = 1_000_000;
 #[derive(Default)]
 pub(super) struct SeriesStore {
     entries: HashMap<SeriesKey, Series>,
@@ -265,7 +320,7 @@ impl SeriesStore {
         let mut result = s.advance(&key, point, now, rules);
         self.bytes = self.bytes - old_bytes + s.bytes(&key);
         self.episodes = self.episodes - old_states + s.episodes.len();
-        result.over_budget |= self.bytes > (64 << 20) || self.episodes > 200_000;
+        result.over_budget |= self.bytes > MAX_STATE_BYTES || self.episodes > MAX_EPISODES;
         Some(result)
     }
     fn retain(&mut self, mut keep: impl FnMut(&SeriesKey, &mut Series) -> bool) {
@@ -291,8 +346,8 @@ impl SeriesStore {
             s.expire(now.saturating_sub(lag));
             s.episodes.retain(|id, e| {
                 if let Some(r) = rules.rules.get(id) {
-                    e.expire(now.saturating_sub(lag), r.spec.duration_ms, r.spec.mode);
-                    true
+                    e.expire(now.saturating_sub(lag), r.spec.duration_ms);
+                    !e.idle()
                 } else {
                     false
                 }
@@ -304,7 +359,16 @@ impl SeriesStore {
 fn price_ge(a: Point, b: Point) -> bool {
     a.quote as u128 * b.token as u128 >= b.quote as u128 * a.token as u128
 }
-pub(super) fn qualifies(a: Point, b: Point, f: u8, up: bool) -> bool {
+/// `x * m` as a 256-bit `(high, low)` pair.
+fn widen(x: u128, m: u32) -> (u128, u128) {
+    let m = u128::from(m);
+    let lo = (x as u64 as u128) * m;
+    let hi = (x >> 64) * m;
+    let (low, carry) = lo.overflowing_add(hi << 64);
+    ((hi >> 64) + u128::from(carry), low)
+}
+/// Exact: `end / start >= f` for a rise, `start / end >= f` for a fall.
+pub(super) fn qualifies(a: Point, b: Point, f: Factor, up: bool) -> bool {
     let (lhs, rhs) = if up {
         (
             b.quote as u128 * a.token as u128,
@@ -316,9 +380,9 @@ pub(super) fn qualifies(a: Point, b: Point, f: u8, up: bool) -> bool {
             b.quote as u128 * a.token as u128,
         )
     };
-    lhs / rhs >= f as u128
+    widen(lhs, Factor::SCALE) >= widen(rhs, f.0)
 }
-fn latest(q: &VecDeque<Point>, end: Point, f: u8, up: bool) -> Option<Proof> {
+fn latest(q: &VecDeque<Point>, end: Point, f: Factor, up: bool) -> Option<Proof> {
     let (mut lo, mut hi) = (0, q.len());
     while lo < hi {
         let mid = (lo + hi) / 2;

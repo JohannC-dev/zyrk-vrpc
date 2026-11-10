@@ -142,8 +142,16 @@ impl PriceService {
             Ok(json!({"results":results}))
         })
     }
-    pub fn events(&self, after: i64, limit: usize, now: i64) -> Result<Value> {
-        self.request(now, move |e, t| Ok(e.events(after, limit, t)))
+    pub fn events(
+        &self,
+        after: i64,
+        limit: usize,
+        now: i64,
+        only: Option<Vec<u64>>,
+    ) -> Result<Value> {
+        self.request(now, move |e, t| {
+            Ok(e.events(after, limit, t, only.as_deref()))
+        })
     }
 }
 fn unavailable() -> anyhow::Error {
@@ -252,7 +260,7 @@ mod tests {
                         scope: "global".into(),
                         mint: None,
                         mode: super::super::Mode::Rise,
-                        factor: 2,
+                        factor: super::super::Factor::whole(2),
                         duration_ms: 15_000,
                     },
                     t,
@@ -275,7 +283,7 @@ mod tests {
                 generation: service.generation.load(Ordering::SeqCst),
                 now,
                 work: Work::Request(
-                    Box::new(|e, t| Ok(e.events(0, 100, t))),
+                    Box::new(|e, t| Ok(e.events(0, 100, t, None))),
                     tx,
                     Instant::now() + DEADLINE,
                 ),
