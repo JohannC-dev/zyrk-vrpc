@@ -4,7 +4,11 @@
 //! (comparaison en temps constant). Écoute locale par défaut. Aucune donnée
 //! de compte ni de clé client n'est connue ici.
 use super::query::{self, ApiError, Params};
-use super::{journal::Stream, open::OpenHours, query::now_ms};
+use super::{
+    journal::{Filter, Stream},
+    open::OpenHours,
+    query::now_ms,
+};
 use crate::thp2::Store;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -147,16 +151,29 @@ pub fn route(
                     })
                     .unwrap_or(Ok(default))
             };
-            parse("after_seq", 0).and_then(|after| {
-                parse("limit", 1000).and_then(|lim| {
-                    if after < 0 || !(1..=5000).contains(&lim) {
-                        return Err(query::api_err(400, "invalid_parameter", json!({})));
-                    }
-                    Ok(cfg
-                        .stream
-                        .lock()
-                        .unwrap()
-                        .events(after, lim as usize, now_ms()))
+            // Without `type`: trades only, the shape every contract-2 reader decodes.
+            let filter = match p.get("type").map(String::as_str) {
+                None | Some("trade") => Ok(None),
+                Some("poolEvent") => Ok(Some(Filter::Pool)),
+                Some("all") => Ok(Some(Filter::All)),
+                Some(_) => Err(query::api_err(
+                    400,
+                    "invalid_parameter",
+                    json!({"parameter": "type"}),
+                )),
+            };
+            filter.and_then(|filter| {
+                parse("after_seq", 0).and_then(|after| {
+                    parse("limit", 1000).and_then(|lim| {
+                        if after < 0 || !(1..=5000).contains(&lim) {
+                            return Err(query::api_err(400, "invalid_parameter", json!({})));
+                        }
+                        Ok(cfg
+                            .stream
+                            .lock()
+                            .unwrap()
+                            .page(after, lim as usize, now_ms(), filter))
+                    })
                 })
             })
         }

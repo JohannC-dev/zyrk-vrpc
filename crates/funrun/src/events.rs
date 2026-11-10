@@ -1,8 +1,8 @@
 //! Subscription polling (`events.ts`): market publications (`trade`,
-//! `volume`), price signals (`priceVariation`) and `interval` triggers become
+//! `volume`, `poolEvent`), price signals (`priceVariation`) and `interval` triggers become
 //! queued delivery jobs. The cursor and the work it implies commit in one
 //! transaction; one delivery per subscription is pending at a time.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ use crate::model::{
     Job, NewJob, Options, Program, Recovery, StoredSubscription, Trigger, random_id,
 };
 use crate::policy::check_queue;
+use crate::pool_events::PoolFeed;
 use crate::prices::{
     DrainError, LeaseCandidate, PlannedLease, Polled, PriceDrain, PriceLeases, PriceSource,
     Progress, plan_leases, price_rule, subscription_key,
@@ -105,6 +106,10 @@ fn trigger_kind(trigger: &Trigger) -> Option<&'static str> {
 }
 
 fn matches(trigger: &Trigger, event: &MarketEvent) -> bool {
+    // Pool events (and later kinds) share the publication: never a trade.
+    if !event.is_trade() {
+        return false;
+    }
     match trigger {
         Trigger::Trade { mint, wallet } => {
             mint.as_deref().is_none_or(|m| m == event.mint())
@@ -233,6 +238,7 @@ impl Events {
         let plan = plan_leases(&candidates, self.options.account.max_price_subscriptions);
         leases.sync(&plan, now).await;
         self.save_leases(leases);
+        let pool = self.pool_feed(&active).await?;
         for Active {
             program,
             sub,
@@ -241,6 +247,21 @@ impl Events {
         {
             // Backpressure keeps one pending delivery per subscription.
             if *deploying {
+                continue;
+            }
+            if matches!(sub.spec.trigger, Trigger::PoolEvent { .. }) {
+                // Ready subscriptions only: `pool_feed` checked the backlog.
+                if let Some((feed, ready)) = &pool
+                    && ready.contains(&(
+                        program.account.as_str(),
+                        program.name.as_str(),
+                        sub.name.as_str(),
+                    ))
+                    && let Some(polled) = feed.poll(sub, &self.options, now)
+                {
+                    self.deliver(program, sub, polled, leases)
+                        .unwrap_or_else(|message| self.poll_error(program, sub, &message));
+                }
                 continue;
             }
             let backlogged = self.db.tx(|s| {
@@ -256,18 +277,61 @@ impl Events {
                 &sub.name,
             ));
             if let Err(message) = self.poll(leases, program, sub, lease, now).await {
-                log_event(
-                    "subscription_poll_error",
-                    &[
-                        ("account", &program.account),
-                        ("program", &program.name),
-                        ("subscription", &sub.name),
-                        ("message", &message),
-                    ],
-                );
+                self.poll_error(program, sub, &message);
             }
         }
         Ok(())
+    }
+
+    fn poll_error(&self, program: &Program, sub: &StoredSubscription, message: &str) {
+        log_event(
+            "subscription_poll_error",
+            &[
+                ("account", &program.account),
+                ("program", &program.name),
+                ("subscription", &sub.name),
+                ("message", message),
+            ],
+        );
+    }
+
+    /// The pool events of this round, read once from the lowest cursor of
+    /// the `poolEvent` subscriptions ready for a delivery, with those
+    /// subscriptions. `None` when there is none, or the read failed (logged:
+    /// they wait for the next round).
+    async fn pool_feed<'a>(
+        &self,
+        active: &'a [Active],
+    ) -> Result<Option<(PoolFeed, HashSet<(&'a str, &'a str, &'a str)>)>, Error> {
+        let mut ready = HashSet::new();
+        let mut from = i64::MAX;
+        for a in active {
+            if a.deploying || !matches!(a.sub.spec.trigger, Trigger::PoolEvent { .. }) {
+                continue;
+            }
+            let (account, program) = (&a.program.account, &a.program.name);
+            if self
+                .db
+                .tx(|s| s.has_active_subscription_job(account, program, &a.sub.name))?
+            {
+                continue;
+            }
+            from = from.min(a.sub.cursor);
+            ready.insert((account.as_str(), program.as_str(), a.sub.name.as_str()));
+        }
+        if ready.is_empty() {
+            return Ok(None);
+        }
+        match PoolFeed::read(self.upstream.as_ref(), from).await {
+            Ok(feed) => Ok(Some((feed, ready))),
+            Err(fault) => {
+                log_event(
+                    "pool_event_poll_error",
+                    &[("code", &fault.0.code), ("message", &fault.0.message)],
+                );
+                Ok(None)
+            }
+        }
     }
 
     async fn poll(
@@ -315,10 +379,23 @@ impl Events {
                     .await
                     .map_err(|e| e.to_string())?
             }
+            // Served from the round's shared read (`round_body`).
+            Trigger::PoolEvent { .. } => None,
         };
         let Some(polled) = polled else {
             return Ok(());
         };
+        self.deliver(program, sub, polled, leases)
+    }
+
+    /// Commits a poll and wakes the scheduler for its delivery.
+    fn deliver(
+        &self,
+        program: &Program,
+        sub: &StoredSubscription,
+        polled: Polled,
+        leases: &mut PriceLeases,
+    ) -> Result<(), String> {
         let queued = !polled.events.is_empty();
         let advanced = self
             .commit(program, sub, &polled)
@@ -767,6 +844,174 @@ mod tests {
         assert_eq!(f.subs("replay")[0].next_at, t0 + 5000);
         f.events.tick(now + 100).await;
         assert!(f.active().is_empty(), "not due yet");
+    }
+
+    /// Trades 1..=8 with pool events of `MINT` and `OTHER` in between.
+    fn pool_market() -> Vec<Value> {
+        let mut market: Vec<Value> = (1..=8).map(FakeUpstream::market_event).collect();
+        for (seq, mint, kind) in [
+            (2, MINT, "migrate"),
+            (4, OTHER, "remove"),
+            (5, MINT, "add"),
+            (7, MINT, "remove"),
+        ] {
+            market[seq as usize - 1] = FakeUpstream::pool_event(seq, mint, kind);
+        }
+        market
+    }
+
+    fn pool_sub(trigger: Value) -> Value {
+        let mut t = json!({"kind": "poolEvent"});
+        for (k, v) in trigger.as_object().unwrap() {
+            t[k] = v.clone();
+        }
+        json!({"function": "main", "trigger": t, "recovery": "replay"})
+    }
+
+    #[tokio::test]
+    async fn pool_event_triggers_deliver_their_token_and_kinds_from_one_read() {
+        let f = fixture();
+        f.deploy(
+            "pools",
+            "v1",
+            json!({
+                "exits": pool_sub(json!({"mint": MINT, "events": ["migrate", "remove"]})),
+                "any": pool_sub(json!({"mint": MINT})),
+                "other": pool_sub(json!({"mint": OTHER, "events": ["migrate"]})),
+                "all": pool_sub(json!({})),
+                "trades": {"function": "main", "trigger": {"kind": "trade"}, "recovery": "replay"},
+            }),
+            now_ms(),
+        );
+        f.fake.state().market = pool_market();
+        let calls = f.fake.state().events_calls;
+        f.events.tick(now_ms()).await;
+        // One read for the four pool subscriptions, one drain for the trades.
+        assert_eq!(f.fake.state().events_calls - calls, 1 + 2);
+        let jobs = f.active();
+        let of = |name: &str| -> Vec<Value> {
+            jobs.iter()
+                .find(|j| j.subscription.as_deref() == Some(name))
+                .map(|j| j.args["events"].as_array().unwrap().clone())
+                .unwrap_or_default()
+        };
+        let kinds = |events: Vec<Value>| -> Vec<(String, i64)> {
+            events
+                .iter()
+                .map(|e| {
+                    assert_eq!(e["kind"], "poolEvent");
+                    (
+                        e["event"]["kind"].as_str().unwrap().to_string(),
+                        e["event"]["publishSeq"].as_i64().unwrap(),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            kinds(of("exits")),
+            vec![("migrate".into(), 2), ("remove".into(), 7)]
+        );
+        assert_eq!(kinds(of("any")).len(), 3);
+        assert_eq!(kinds(of("all")).len(), 4);
+        assert!(of("other").is_empty(), "its migrate never came");
+        // The trade id convention of history columns.
+        assert_eq!(of("exits")[0]["event"]["id"], "490000:2:65535");
+        assert_eq!(of("exits")[0]["event"]["market"]["tokenReserveRaw"], "1");
+        // Trade triggers see the trades only.
+        assert!(of("trades").iter().all(|e| e["kind"] == "trade"));
+        assert_eq!(of("trades").len(), 4);
+        for sub in f.subs("pools") {
+            assert_eq!(sub.cursor, 8, "{}", sub.name);
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_event_catch_up_is_batched_and_bounded_by_its_own_events() {
+        let options = Options {
+            delivery_batch: 2,
+            ..Default::default()
+        };
+        let f = fixture_with(options);
+        f.deploy(
+            "pools",
+            "v1",
+            json!({"any": {"function": "main", "trigger": {"kind": "poolEvent", "mint": MINT},
+                "recovery": "replay", "maxReplayEvents": 2}}),
+            now_ms(),
+        );
+        let mut market: Vec<Value> = (1..=12).map(FakeUpstream::market_event).collect();
+        for seq in [3, 6, 9, 11] {
+            market[seq - 1] = FakeUpstream::pool_event(seq as i64, MINT, "add");
+        }
+        f.fake.state().market = market;
+        let events = f.deliver().await;
+        // Four events pending, two replayed: the two oldest are skipped.
+        assert_eq!(
+            events[0],
+            json!({"kind": "gap", "reason": "replay_limit", "after": 0, "resumeAfter": 6})
+        );
+        let seqs: Vec<_> = events[1..]
+            .iter()
+            .map(|e| e["event"]["publishSeq"].as_i64().unwrap())
+            .collect();
+        assert_eq!(seqs, vec![9, 11]);
+        assert_eq!(f.subs("pools")[0].cursor, 12);
+        // A batch smaller than the backlog resumes after its last event.
+        let options = Options {
+            delivery_batch: 1,
+            ..Default::default()
+        };
+        let g = fixture_with(options);
+        g.deploy(
+            "pools",
+            "v1",
+            json!({"any": pool_sub(json!({"mint": MINT}))}),
+            now_ms(),
+        );
+        g.fake.state().market = pool_market();
+        let first = g.deliver().await;
+        assert_eq!(first.len(), 1);
+        assert_eq!(g.subs("pools")[0].cursor, 2);
+        let second = g.deliver().await;
+        assert_eq!(second[0]["event"]["publishSeq"], 5);
+        g.deliver().await;
+        assert_eq!(g.subs("pools")[0].cursor, 8);
+    }
+
+    #[tokio::test]
+    async fn pool_event_triggers_report_retention_and_skip_while_backlogged() {
+        let f = fixture();
+        f.deploy("pools", "v1", json!({"any": pool_sub(json!({}))}), now_ms());
+        {
+            let mut state = f.fake.state();
+            state.market = pool_market();
+            state.oldest = Some(4);
+        }
+        let events = f.deliver().await;
+        assert_eq!(
+            events[0],
+            json!({"kind": "gap", "reason": "retention", "after": 0, "resumeAfter": 3})
+        );
+        assert_eq!(events.len(), 1 + 3);
+        f.fake
+            .state()
+            .market
+            .push(FakeUpstream::pool_event(9, MINT, "migrate"));
+        f.events.tick(now_ms()).await;
+        let jobs = f.active();
+        assert_eq!(jobs.len(), 1);
+        // Backlogged: no read, no second delivery.
+        let calls = f.fake.state().events_calls;
+        f.fake
+            .state()
+            .market
+            .push(FakeUpstream::pool_event(10, MINT, "remove"));
+        f.events.tick(now_ms()).await;
+        assert_eq!(f.fake.state().events_calls, calls);
+        assert_eq!(f.active().len(), 1);
+        f.settle(&jobs[0]);
+        let next = f.deliver().await;
+        assert_eq!(next[0]["event"]["kind"], "remove");
     }
 
     #[tokio::test]

@@ -168,7 +168,28 @@ fn hour_rows(hour: i64) -> Vec<Value> {
         &amm(),
         &[("sell", &b, "10.0", "0.004")],
         ("206000000.0", "85.0"),
-        amm_extra,
+        amm_extra.clone(),
+    ));
+    // The provider removes liquidity, then another pool of the token is created.
+    v.push(row(
+        hour,
+        54,
+        "remove",
+        "pump-amm",
+        &amm(),
+        &[("remove", &lp(), "300.0", "0.12")],
+        ("205999700.0", "84.88"),
+        amm_extra.clone(),
+    ));
+    v.push(row(
+        hour,
+        55,
+        "createPool",
+        "pump-amm",
+        &address("amm", 1),
+        &[],
+        ("1000.0", "0.5"),
+        json!({"poolCreatedBy": "custom", "txSigner": lp()}),
     ));
     v
 }
@@ -202,6 +223,7 @@ fn market_rows(bs: &[HourBatch]) -> Vec<Value> {
             out.push(
                 json!({"hour": b.hour, "line": b.line[i], "op": b.op[i], "side": b.side[i],
                 "pool": name(b.pool[i]), "trader": name(b.trader[i]),
+                "tokenRaw": b.token_raw[i], "quoteRaw": b.quote_raw[i],
                 "tokenReserve": m.token_reserve[i], "quoteReserve": m.quote_reserve[i],
                 "vToken": m.virtual_token_reserve[i], "vQuote": m.virtual_quote_reserve[i],
                 "poolFeeBps": m.pool_fee_bps[i], "routeFeeBps": m.route_fee_bps[i],
@@ -443,6 +465,102 @@ fn market_columns_give_the_pool_state_after_each_row() -> Result<()> {
             .map(|b| (b.hour, b.complete, b.skipped, b.len))
             .collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+/// The event rows of the open hour (journal, read through the shared index
+/// and through a published snapshot) are those of the same rows sealed:
+/// every kind, every column but the line numbering.
+#[test]
+fn open_hour_events_equal_sealed_hour_events() -> Result<()> {
+    let hours: BTreeMap<i64, Vec<Value>> = [(H0, hour_rows(H0))].into();
+    let built = build(&hours, 7, 64)?;
+    let dir = built.dir.path();
+    let open = open_hour(dir)?;
+    let snap = tempfile::tempdir()?;
+    let mut publisher = history_columns::snapshot::Publisher::new(dir, snap.path())?;
+    publisher.tick(now_ms())?;
+    let events = |reader: &dyn HistoryReader, hour: i64| -> Vec<Value> {
+        let mut batches = read(reader, req(Scope::Token(mint()), true, true));
+        batches.retain(|b| b.hour == hour);
+        market_rows(&batches)
+            .into_iter()
+            .filter(|r| r["side"] == SIDE_EVENT)
+            .map(|mut r| {
+                let line = r["line"].as_u64().unwrap();
+                r["line"] = if hour == OPEN {
+                    hour_rows(OPEN)[line as usize - 1]["_archiveLine"].clone()
+                } else {
+                    line.into()
+                };
+                r.as_object_mut().unwrap().remove("hour");
+                r
+            })
+            .collect()
+    };
+    let sealed = events(&ColumnsReader::open(dir, Live::Off)?, H0);
+    let kinds: Vec<u64> = sealed
+        .iter()
+        .map(|r| r["event"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            mf::EVENT_CREATE,
+            mf::EVENT_MIGRATE,
+            mf::EVENT_ADD,
+            mf::EVENT_REMOVE,
+            mf::EVENT_CREATE_POOL
+        ]
+        .map(u64::from)
+    );
+    let remove = &sealed[3];
+    assert_eq!(remove["trader"], lp());
+    assert_eq!(remove["tokenReserve"], 205_999_700_000_000u64);
+    assert_eq!(sealed[4]["pool"], address("amm", 1));
+    for reader in [
+        ColumnsReader::open(dir, Live::Shared(open.clone()))?,
+        ColumnsReader::open(dir, Live::Snapshot(snap.path().into()))?,
+    ] {
+        assert_eq!(events(&reader, OPEN), sealed);
+    }
+    // The live publication of token-api carries the same events, values and ids.
+    let mut stream = token_history::serve::journal::Stream::new(0);
+    for (i, r) in hour_rows(OPEN).into_iter().enumerate() {
+        stream.publish_row(&live(r, i as u64 + 1), OPEN, now_ms(), 30_000)?;
+    }
+    let page = stream.page(
+        0,
+        100,
+        now_ms(),
+        Some(token_history::serve::journal::Filter::Pool),
+    );
+    let published: Vec<Value> = page["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["mint"] == mint())
+        .map(|e| {
+            let line: u64 = e["order"]["ord"].as_str().unwrap().split(':').nth(1).unwrap().parse().unwrap();
+            assert_eq!(e["order"]["ord"], format!("{OPEN}:{line}:65535"));
+            json!({"line": hour_rows(OPEN)[line as usize - 1]["_archiveLine"],
+                "event": e["code"], "pool": e["pool"], "trader": e["trader"],
+                "tokenRaw": e["token"]["raw"].as_str().unwrap().parse::<u64>().unwrap(),
+                "quoteRaw": e["quote"]["raw"].as_str().unwrap().parse::<u64>().unwrap(),
+                "tokenReserve": e["market"]["tokenReserveRaw"].as_str().unwrap().parse::<u64>().unwrap(),
+                "quoteReserve": e["market"]["quoteReserveRaw"].as_str().unwrap().parse::<u64>().unwrap(),
+                "signer": e["market"]["signer"]})
+        })
+        .collect();
+    let expected: Vec<Value> = sealed
+        .iter()
+        .map(|r| {
+            json!({"line": r["line"], "event": r["event"], "pool": r["pool"], "trader": r["trader"],
+                "tokenRaw": r["tokenRaw"], "quoteRaw": r["quoteRaw"], "tokenReserve": r["tokenReserve"],
+                "quoteReserve": r["quoteReserve"], "signer": r["signer"]})
+        })
+        .collect();
+    assert_eq!(published, expected);
     Ok(())
 }
 

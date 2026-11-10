@@ -171,6 +171,29 @@ pub mod market_flags {
     /// `CREATOR_INITIAL_BUY`). Wallet reads with `with_events` get the
     /// creations the wallet signed.
     pub const EVENT_CREATE: u8 = 5;
+
+    /// Every pool event: its value and its name, which is the provider row's
+    /// `action`. The only list of kinds: history reads (`Row::event`), the
+    /// live publication of token-api and the `poolEvent` subscription trigger
+    /// all derive from it, so a kind added here flows through all three.
+    pub const EVENTS: &[(u8, &str)] = &[
+        (EVENT_MIGRATE, "migrate"),
+        (EVENT_CREATE_POOL, "createPool"),
+        (EVENT_ADD, "add"),
+        (EVENT_REMOVE, "remove"),
+        (EVENT_CREATE, "create"),
+    ];
+
+    /// The event value of a provider `action`, `None` for a trade or an
+    /// unknown action.
+    pub fn event_kind(action: &str) -> Option<u8> {
+        EVENTS.iter().find(|e| e.1 == action).map(|e| e.0)
+    }
+
+    /// The name of an event value.
+    pub fn event_name(kind: u8) -> Option<&'static str> {
+        EVENTS.iter().find(|e| e.0 == kind).map(|e| e.1)
+    }
 }
 
 /// Pool state and fees of each trade, as the provider row reports them.

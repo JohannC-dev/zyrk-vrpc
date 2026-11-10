@@ -240,6 +240,57 @@ pub fn operation(op: &Op, hour: i64, line: u64, source: &str) -> Value {
         "market":op.market.as_deref()})
 }
 
+/// `HourBatch::op` of a pool event (`funrun_proto::columns::EVENT_OP`).
+pub const EVENT_OP: u16 = funrun_proto::columns::EVENT_OP;
+
+/// The pool event of a provider row (`market_flags::EVENTS`), in the JSON
+/// shape of an operation: the same values as the `withEvents` row of
+/// history columns (`Row::event`): the trader and amounts of the first
+/// operation (none for a creation), the pool after the row (`market`).
+/// `None` for a trade, or a row history columns would not read either.
+pub fn pool_event(row: &Value, hour: i64, line: u64, source: &str) -> Option<Value> {
+    let action = row.get("action")?.as_str()?;
+    let code = funrun_proto::columns::market_flags::event_kind(action)?;
+    let protocol = match row.get("pool")?.as_str()? {
+        p @ ("pump" | "pump-amm") => p,
+        _ => return None,
+    };
+    let mint = row.get("mint")?.as_str()?;
+    let ts = row.get("timestamp")?.as_i64()?;
+    let slot = row.get("block")?.as_i64()?;
+    let quote = row.get("quoteMint")?.as_str()?;
+    let dec_t = u8::try_from(row.get("decimals")?.as_u64()?).ok()?;
+    let dec_q = ops::quote_decimals(row, quote)?;
+    let create = code == funrun_proto::columns::market_flags::EVENT_CREATE;
+    let op = row
+        .get("breakdown")
+        .and_then(Value::as_array)
+        .and_then(|b| b.first())
+        .filter(|_| !create);
+    let raw = |k: &str, d: u8| {
+        op.and_then(|o| o.get(k))
+            .and_then(|v| ops::raw_units(v, d))
+            .unwrap_or(0)
+    };
+    let (token_raw, quote_raw) = (raw("tokenAmount", dec_t), raw("quoteAmount", dec_q));
+    let ord = format!("{hour}:{line}:{EVENT_OP}");
+    let id = format!("{:x}", Sha256::digest(format!("thp2:{source}:{ord}")))[..32].to_owned();
+    Some(
+        json!({"type":"poolEvent","kind":action,"code":code,"id":id,"mint":mint,
+        "pool":row.get("poolId").and_then(Value::as_str).unwrap_or(protocol),
+        "protocol":if protocol=="pump" {"pumpfun"} else {"pumpswap"},
+        "trader":op.and_then(|o| o.get("trader")).and_then(Value::as_str),
+        "signature":row.get("signature").and_then(Value::as_str),
+        "token":{"raw":token_raw.to_string(),"amount":dec_text(token_raw as i128,dec_t as u32),"decimals":dec_t},
+        "quote":{"mint":quote,"raw":quote_raw.to_string(),"amount":dec_text(quote_raw as i128,dec_q as u32),"decimals":dec_q},
+        "time":{"ms":ts,"precision":"provider_timestamp_ms","receivedMs":row.get("_receivedMs").and_then(Value::as_i64)},
+        "order":{"slot":slot,"ord":ord,"basis":"provider_hour_line_operation"},
+        "provenance":{"source":"pumpapi","collection":source,"providerLine":line},
+        "publishSeq":null,
+        "market":ops::row_market(row, protocol, dec_t, dec_q)}),
+    )
+}
+
 /// Where a page reads one hour from.
 enum Source {
     /// A sealed hour of a token: the blocks of its postings.

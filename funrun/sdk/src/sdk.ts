@@ -389,7 +389,20 @@ export type Trigger =
       readonly kind: "interval";
       /** 1 000 to 86 400 000. */
       readonly everyMs: number;
+    }
+  | {
+      /**
+       * Pool events of the live feed ({@link PoolEvent}): of `mint`, or of
+       * every token without it; of the listed kinds, or every kind.
+       */
+      readonly kind: "poolEvent";
+      readonly mint?: Address;
+      /** Non-empty, no duplicate. */
+      readonly events?: readonly PoolEventKind[];
     };
+
+/** Names of the pool events ({@link MarketEvent} keys other than `none`). */
+export type PoolEventKind = Exclude<keyof typeof MarketEvent, "none">;
 
 export interface Subscription {
   /** Function called with a {@link Delivery}. */
@@ -432,8 +445,54 @@ export interface MarketOperation {
   readonly [field: string]: unknown;
 }
 
+/**
+ * A pool event as published by the live feed: the same values as the
+ * `withEvents` row of {@link HourBatch} for the same provider row (`order.ord`
+ * is its `"hour:line:65535"` id, `code` its `market.event`).
+ */
+export interface PoolEvent {
+  readonly type: "poolEvent";
+  readonly kind: PoolEventKind;
+  /** {@link MarketEvent} value. */
+  readonly code: number;
+  readonly id: string;
+  readonly mint: Address;
+  /** For a migration, the new pumpswap pool. */
+  readonly pool: Address;
+  readonly protocol: "pumpfun" | "pumpswap";
+  /** The liquidity provider of `add` / `remove`; `null` otherwise. */
+  readonly trader: Address | null;
+  readonly signature: string | null;
+  /** Amounts added or removed; `"0"` for other kinds. */
+  readonly token: {
+    readonly raw: string;
+    readonly amount: string;
+    readonly decimals: number;
+  };
+  readonly quote: {
+    readonly mint: Address;
+    readonly raw: string;
+    readonly amount: string;
+    readonly decimals: number;
+  };
+  readonly time: { readonly ms: number; readonly receivedMs: number | null };
+  readonly order: { readonly ord: string; readonly slot: number };
+  readonly publishSeq: number;
+  /** The pool after the row: raw reserves (decimal strings), fees, signer. */
+  readonly market: {
+    readonly tokenReserveRaw: string | null;
+    readonly quoteReserveRaw: string | null;
+    readonly virtualTokenReserveRaw: string | null;
+    readonly virtualQuoteReserveRaw: string | null;
+    readonly signer: Address | null;
+    readonly [field: string]: unknown;
+  };
+  readonly [field: string]: unknown;
+}
+
 export type SubscriptionEvent =
   | { readonly kind: "trade"; readonly operation: MarketOperation }
+  | { readonly kind: "poolEvent"; readonly event: PoolEvent }
   | { readonly kind: "volume"; readonly operation: MarketOperation }
   | { readonly kind: "interval"; readonly scheduledAt: number }
   | { readonly kind: "priceVariation"; readonly signal: Json }
