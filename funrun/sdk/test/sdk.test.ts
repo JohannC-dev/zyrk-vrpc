@@ -219,6 +219,11 @@ test("types: a full 0.2 program type-checks", async () => {
           void cfg; void listed[0]?.lastModified; void used; void (await w.close()).etag;
           const gone: void = await ctx.storage.short.delete("big"); void gone;
           void (await ctx.storage.short.head("x"))?.contentType;
+          const pos = await ctx.storage.durable.putJSON("positions", { btc: 1 }, { ifAbsent: true });
+          const never: number | null = pos.expiresAt;
+          await ctx.storage.durable.put("positions", "{}", { ifMatch: pos.etag });
+          await ctx.storage.durable.delete("positions", { ifMatch: pos.etag });
+          const ttl: number | null = (await ctx.storage.durable.usage()).ttlMs; void never; void ttl;
           console.log(new TextEncoder().encode("x"), structuredClone({ a: 1 }));
           crypto.getRandomValues(new Uint8Array(4));
           return ctx.jobs.continue({ cursor: ctx.execution.workflow });
@@ -256,6 +261,7 @@ test("storage error codes carry Lakebed's HTTP statuses", async () => {
       forbidden: STORAGE_STATUS_BY_CODE.forbidden,
       unavailable: STORAGE_STATUS_BY_CODE.unavailable,
       blocked_type: STORAGE_STATUS_BY_CODE.blocked_type,
+      precondition_failed: STORAGE_STATUS_BY_CODE.precondition_failed,
     },
     {
       quota_exceeded: 413,
@@ -265,6 +271,7 @@ test("storage error codes carry Lakebed's HTTP statuses", async () => {
       forbidden: 403,
       unavailable: 503,
       blocked_type: 415,
+      precondition_failed: 412,
     },
   );
 });

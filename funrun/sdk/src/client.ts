@@ -407,7 +407,7 @@ export class FunctionsClient {
    * What functions stored in `ctx.storage.short` / `ctx.storage.long`, over
    * HTTP (no WebSocket needed). Same shapes as in functions.
    */
-  storage(area: "short" | "long"): HttpStorageArea {
+  storage(area: "short" | "long" | "durable"): HttpStorageArea {
     return httpStorageArea(this.config, area);
   }
   request(
@@ -492,8 +492,8 @@ export interface HttpStorageHead {
   readonly contentType: string;
   readonly metadata: Readonly<Record<string, string>>;
   readonly lastModified: string;
-  /** ISO 8601 (`x-expires-at`). */
-  readonly expiresAt: string;
+  /** ISO 8601 (`x-expires-at`); `null` in `durable`. */
+  readonly expiresAt: string | null;
   readonly etag: string;
 }
 
@@ -517,10 +517,15 @@ export interface HttpStorageArea {
       contentType?: string;
       metadata?: Record<string, string>;
       ifAbsent?: boolean;
+      /** `If-Match`: only if the object still has this etag (412 `precondition_failed`). */
+      ifMatch?: string;
       signal?: AbortSignal;
     },
   ): Promise<Json>;
-  delete(key: string, signal?: AbortSignal): Promise<void>;
+  delete(
+    key: string,
+    options?: { ifMatch?: string; signal?: AbortSignal },
+  ): Promise<void>;
   list(
     prefix?: string,
     options?: { cursor?: string | null; limit?: number; signal?: AbortSignal },
@@ -547,7 +552,7 @@ export const storageKeyPath = (key: string): string => {
 
 const httpStorageArea = (
   config: ClientConfig,
-  area: "short" | "long",
+  area: "short" | "long" | "durable",
 ): HttpStorageArea => {
   const base = `${config.url.replace(/\/$/, "")}/v1/functions/storage/`;
   const call = async (
@@ -603,7 +608,7 @@ const httpStorageArea = (
       contentType: h.get("content-type") ?? "application/octet-stream",
       metadata,
       lastModified: h.get("last-modified") ?? "",
-      expiresAt: h.get("x-expires-at") ?? "",
+      expiresAt: h.get("x-expires-at"),
       etag: (h.get("etag") ?? "").replace(/^"|"$/g, ""),
     };
   };
@@ -646,6 +651,8 @@ const httpStorageArea = (
       for (const [name, value] of Object.entries(options.metadata ?? {}))
         headers[`x-meta-${name}`] = value;
       if (options.ifAbsent) headers["if-none-match"] = "*";
+      if (options.ifMatch !== undefined)
+        headers["if-match"] = `"${options.ifMatch}"`;
       return json(
         await call("PUT", objectPath(key), {
           headers,
@@ -654,8 +661,14 @@ const httpStorageArea = (
         }),
       );
     },
-    delete: async (key, signal) => {
-      const response = await call("DELETE", objectPath(key), { signal });
+    delete: async (key, options = {}) => {
+      const headers: Record<string, string> = {};
+      if (options.ifMatch !== undefined)
+        headers["if-match"] = `"${options.ifMatch}"`;
+      const response = await call("DELETE", objectPath(key), {
+        headers,
+        signal: options.signal,
+      });
       if (!response.ok) await fail(response);
     },
     list: async (prefix = "", options = {}) => {

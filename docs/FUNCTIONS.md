@@ -409,8 +409,11 @@ intermédiaires, gros jeux de données, résultats à récupérer plus tard par 
 | ------------------- | --------------------- | ----------------------------------- |
 | `ctx.storage.short` | 1 GiB                 | 24 h après sa **dernière écriture** |
 | `ctx.storage.long`  | 500 MiB               | 7 jours après sa dernière écriture  |
+| `ctx.storage.durable` | 50 MiB              | **jamais** (positions ouvertes, journal d'ordres) |
 
 Lire ne prolonge pas la durée de vie : réécrivez un objet pour le garder.
+Dans `durable`, rien n'expire : `expiresAt` vaut `null` et la réponse HTTP n'a
+pas d'en-tête `x-expires-at` ; supprimez vous-même ce qui ne sert plus.
 
 L'interface suit celle du stockage de Lakebed (`put`, `get`, `head`, `delete`,
 `list`, mêmes codes d'erreur), avec quelques aides en plus :
@@ -450,6 +453,17 @@ const u = await area.usage(); // usedBytes, committedBytes, reservedBytes, uncer
   ASCII imprimable (1024 caractères), 4 KiB en tout. Servies par HTTP en
   en-têtes `x-meta-<nom>`.
 - **`ifAbsent: true`** : échoue (`already_exists`) si la clé existe déjà.
+- **`ifMatch: etag`** (sur `put` et `delete`) : n'écrit ou ne supprime que si
+  l'objet a encore cet `etag` (`"*"` : n'importe quel objet existant), sinon
+  `precondition_failed`. La vérification se fait dans la même opération que
+  l'écriture : de deux exécutions qui ont lu le même `etag`, une seule passe.
+
+  ```ts
+  const d = ctx.storage.durable;
+  const pos = await d.get("positions");
+  const next = update(pos ? JSON.parse(new TextDecoder().decode(pos.body)) : {});
+  await d.putJSON("positions", next, pos ? { ifMatch: pos.etag } : { ifAbsent: true });
+  ```
 - **Immédiat** : une écriture est visible tout de suite par les autres
   exécutions et par HTTP, et n'est **pas** annulée si l'exécution échoue
   ensuite (contrairement à `ctx.state`). Deux écritures de la même clé : la
@@ -473,11 +487,11 @@ quotas et même compte que `/v1/functions/*` (il faut les fonctions activées).
 
 | Requête                                                     | Effet                                                      |
 | ----------------------------------------------------------- | ---------------------------------------------------------- |
-| `GET /v1/functions/storage/{short\|long}/{clé}`             | le contenu (`Range`, `If-None-Match` acceptés)              |
-| `HEAD /v1/functions/storage/{short\|long}/{clé}`            | les en-têtes seuls                                          |
-| `PUT /v1/functions/storage/{short\|long}/{clé}`             | range le corps (`content-length` obligatoire, ≤ 64 MiB)     |
-| `DELETE /v1/functions/storage/{short\|long}/{clé}`          | supprime (204, même si absent)                              |
-| `GET /v1/functions/storage/{short\|long}?prefix=&cursor=&limit=` | `{ objects, cursor }` (passez `cursor` pour la suite)  |
+| `GET /v1/functions/storage/{espace}/{clé}`                   | le contenu (`Range`, `If-None-Match` acceptés)              |
+| `HEAD /v1/functions/storage/{espace}/{clé}`                  | les en-têtes seuls                                          |
+| `PUT /v1/functions/storage/{espace}/{clé}`                   | range le corps (`content-length` obligatoire, ≤ 64 MiB)     |
+| `DELETE /v1/functions/storage/{espace}/{clé}`                | supprime (204, même si absent)                              |
+| `GET /v1/functions/storage/{espace}?prefix=&cursor=&limit=`  | `{ objects, cursor }` (passez `cursor` pour la suite)       |
 | `GET /v1/functions/storage/usage`                           | l'usage des deux espaces                                    |
 
 ```sh
@@ -495,7 +509,9 @@ curl -X PUT -H "authorization: Bearer $ZYRK_API_KEY" \
 Réponses d'un `GET` : `content-type`, `content-length`, `etag`,
 `last-modified`, `x-expires-at` (ISO 8601), `x-meta-*`, `accept-ranges`
 (206 et `content-range` avec `Range`, 304 si `If-None-Match` correspond).
-`PUT` avec `If-None-Match: *` = `ifAbsent`. Erreurs : `{ "error": { kind,
+`{espace}` : `short`, `long` ou `durable`. `PUT` avec `If-None-Match: *` =
+`ifAbsent` ; `PUT` ou `DELETE` avec `If-Match: "<etag>"` = `ifMatch` (412
+`precondition_failed` si l'objet a changé ou n'existe pas). Erreurs : `{ "error": { kind,
 code, message } }` avec le statut du code (table ci-dessous). Une clé dont un
 morceau entre `/` est vide, `.` ou `..` ne passe pas dans une URL : elle reste
 utilisable depuis les fonctions. Dans le client du SDK :
@@ -515,6 +531,7 @@ utilisable depuis les fonctions. Dans le client du SDK :
 | `value_changed`  | 409         | objet réécrit pendant une lecture en morceaux             |
 | `io_limit`       | 429         | plus de 1 GiB lu + écrit par l'exécution                  |
 | `upload_limit`   | 429         | plus de 4 `writer()` ouverts                              |
+| `precondition_failed` | 412    | `ifMatch` / `If-Match` : l'objet a changé ou n'existe pas |
 
 ## État, versions et migrations
 
@@ -656,7 +673,7 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | Travaux lancés             | 32 par exécution, profondeur 16                       |
 | Budget d'un workflow       | 60 s de CPU, 1 GiB lu, 180 s de lecture, 256 tentatives (chaque exécution en réserve une part, voir [Travaux parallèles](#travaux-parallèles)) |
 | État                       | **32 MiB par programme, 1 MiB par valeur**            |
-| Stockage                   | `short` 1 GiB (24 h), `long` 500 MiB (7 jours) par compte ; 64 MiB par objet ; 1 GiB lu + écrit par exécution |
+| Stockage                   | `short` 1 GiB (24 h), `long` 500 MiB (7 jours), `durable` 50 MiB (sans expiration) par compte ; 64 MiB par objet ; 1 GiB lu + écrit par exécution |
 | Bundle                     | 1 MiB                                                 |
 | Programmes                 | 32 par compte, 32 MiB de code stocké                  |
 | Abonnements                | 64 par programme, 8 abonnements de prix par compte    |

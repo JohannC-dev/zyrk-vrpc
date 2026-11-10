@@ -139,7 +139,7 @@ const toBytes = (v: StorageBody): Uint8Array =>
 
 /** An in-memory `ctx.storage` area, Lakebed's `MemoryStorageProvider` with our shape (no quota, no expiry). */
 export function memoryStorageArea(
-  area: "short" | "long",
+  area: "short" | "long" | "durable",
   objects = new Map<string, { body: Uint8Array; head: StorageObjectHead }>(),
 ): StorageArea {
   let etag = 0;
@@ -151,6 +151,14 @@ export function memoryStorageArea(
   ): StorageObjectHead => {
     if (o.ifAbsent && objects.has(key))
       throw Object.assign(new Error("exists"), { code: "already_exists" });
+    const current = objects.get(key)?.head.etag;
+    if (
+      o.ifMatch !== undefined &&
+      (current === undefined || (o.ifMatch !== "*" && o.ifMatch !== current))
+    )
+      throw Object.assign(new Error("changed"), {
+        code: "precondition_failed",
+      });
     const head = {
       key,
       size: body.length,
@@ -158,7 +166,7 @@ export function memoryStorageArea(
       metadata: { ...o.metadata },
       lastModified: new Date(0).toISOString(),
       writtenAt: 0,
-      expiresAt: 1,
+      expiresAt: area === "durable" ? null : 1,
       etag: String(++etag),
     };
     objects.set(key, { body, head });
@@ -182,7 +190,17 @@ export function memoryStorageArea(
       };
     },
     head: async (key) => objects.get(key)?.head ?? null,
-    delete: async (key) => void objects.delete(key),
+    delete: async (key, o) => {
+      const current = objects.get(key)?.head.etag;
+      if (
+        o?.ifMatch !== undefined &&
+        (current === undefined || (o.ifMatch !== "*" && o.ifMatch !== current))
+      )
+        throw Object.assign(new Error("changed"), {
+          code: "precondition_failed",
+        });
+      objects.delete(key);
+    },
     list: async (prefix = "", o) =>
       [...objects.values()]
         .map((x) => x.head)
@@ -214,9 +232,16 @@ export function memoryStorageArea(
         reservations: [],
         quotaBytes:
           storageLimits[
-            area === "short" ? "shortQuotaBytes" : "longQuotaBytes"
+            area === "short"
+              ? "shortQuotaBytes"
+              : area === "long"
+                ? "longQuotaBytes"
+                : "durableQuotaBytes"
           ],
-        ttlMs: storageLimits[area === "short" ? "shortTtlMs" : "longTtlMs"],
+        ttlMs:
+          area === "durable"
+            ? null
+            : storageLimits[area === "short" ? "shortTtlMs" : "longTtlMs"],
         maxObjectBytes: storageLimits.maxObjectBytes,
       };
     },
@@ -330,6 +355,7 @@ export async function runFunction(
     storage: (world.storage ??= {
       short: memoryStorageArea("short"),
       long: memoryStorageArea("long"),
+      durable: memoryStorageArea("durable"),
     }),
     subscriptions: { set: async () => {}, remove: async () => {} },
     invoke: async (name, a) =>

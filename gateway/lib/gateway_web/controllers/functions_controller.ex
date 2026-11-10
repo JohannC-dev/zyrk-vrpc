@@ -73,7 +73,7 @@ defmodule GatewayWeb.FunctionsController do
   @chunk 1_048_576
   @max_storage_bytes 64 * 1_048_576
   @max_key_bytes 512
-  @forwarded_request ~w(content-type content-length range if-none-match)
+  @forwarded_request ~w(content-type content-length range if-none-match if-match)
   @forwarded_response ~w(content-type content-length content-range etag last-modified
                          x-expires-at accept-ranges cache-control x-content-type-options
                          content-security-policy content-disposition)
@@ -121,7 +121,7 @@ defmodule GatewayWeb.FunctionsController do
   end
 
   defp valid_storage_path?([area | key]) do
-    area in ["short", "long", "usage"] and
+    area in ["short", "long", "durable", "usage"] and
       byte_size(Enum.join(key, "/")) <= @max_key_bytes and
       Enum.all?(key, fn segment ->
         segment != "" and String.valid?(segment) and

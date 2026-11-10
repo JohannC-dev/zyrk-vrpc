@@ -335,6 +335,11 @@ export interface StoragePutOptions {
   readonly metadata?: Readonly<Record<string, string>>;
   /** Fail with `already_exists` instead of replacing an object. */
   readonly ifAbsent?: boolean;
+  /**
+   * Write only if the object still has this etag (`"*"`: any existing
+   * object), else `precondition_failed`. Checked atomically with the write.
+   */
+  readonly ifMatch?: string;
 }
 
 /** Lakebed's `StorageObjectHead`, plus where the object stands in time. */
@@ -347,8 +352,8 @@ export interface StorageObjectHead {
   readonly lastModified: string;
   /** Last write (ms since epoch). Reads do not change it. */
   readonly writtenAt: number;
-  /** `writtenAt` + the area's lifetime: the object is gone after it. */
-  readonly expiresAt: number;
+  /** `writtenAt` + the area's lifetime: the object is gone after it. `null` in `durable`. */
+  readonly expiresAt: number | null;
   /** Changes at every write (HTTP `ETag`). */
   readonly etag: string;
 }
@@ -364,12 +369,12 @@ export interface StorageObjectSummary {
   readonly size: number;
   readonly contentType: string;
   readonly lastModified: string;
-  readonly expiresAt: number;
+  readonly expiresAt: number | null;
 }
 
 /** Lakebed's `StorageLedgerUsage` for one area of the account, with its limits. */
 export interface StorageUsage {
-  readonly area: "short" | "long";
+  readonly area: "short" | "long" | "durable";
   readonly initialized: boolean;
   /** committed + reserved + uncertain + deleting: what the quota counts. */
   readonly usedBytes: number;
@@ -386,8 +391,8 @@ export interface StorageUsage {
     readonly updatedAt: string;
   }[];
   readonly quotaBytes: number;
-  /** Lifetime of an object after its last write. */
-  readonly ttlMs: number;
+  /** Lifetime of an object after its last write; `null` in `durable` (never expires). */
+  readonly ttlMs: number | null;
   readonly maxObjectBytes: number;
 }
 
@@ -424,8 +429,8 @@ export interface StorageArea {
     range?: { offset?: number; length?: number },
   ): Promise<StorageReadResult | null>;
   head(key: string): Promise<StorageObjectHead | null>;
-  /** Idempotent. */
-  delete(key: string): Promise<void>;
+  /** Idempotent. With `ifMatch`, only if the object still has that etag (`precondition_failed`). */
+  delete(key: string, options?: { ifMatch?: string }): Promise<void>;
   /**
    * Lakebed's `list`: keys starting with `prefix`, in byte order, at most
    * `maxObjects` (1000). For the next page, pass the last key as `after`.
@@ -491,11 +496,14 @@ export interface Context {
   };
   /**
    * Files of the account, kept between executions: `short` (1 GiB, 24 h
-   * after the last write) and `long` (500 MiB, 7 days after the last write).
+   * after the last write), `long` (500 MiB, 7 days after the last write) and
+   * `durable` (50 MiB, never expires).
    */
   readonly storage: {
     readonly short: StorageArea;
     readonly long: StorageArea;
+    /** 50 MiB, never expires: open positions, order journals. */
+    readonly durable: StorageArea;
   };
   readonly subscriptions: {
     set(name: string, subscription: Subscription): Promise<void>;
@@ -721,7 +729,7 @@ export type SdkErrorCode =
   // Anything newer: always compare to a string.
   | (string & {});
 
-/** Lakebed's `StorageErrorCode`, plus `already_exists`, `value_changed`, `io_limit`, `upload_limit`. */
+/** Lakebed's `StorageErrorCode`, plus `already_exists`, `value_changed`, `io_limit`, `upload_limit`, `precondition_failed`. */
 export type StorageErrorCode =
   | "quota_exceeded"
   | "too_large"
@@ -733,7 +741,8 @@ export type StorageErrorCode =
   | "already_exists"
   | "value_changed"
   | "io_limit"
-  | "upload_limit";
+  | "upload_limit"
+  | "precondition_failed";
 
 /** HTTP status of each storage code (Lakebed's for its seven). */
 export const STORAGE_STATUS_BY_CODE: Readonly<
@@ -750,6 +759,7 @@ export const STORAGE_STATUS_BY_CODE: Readonly<
   value_changed: 409,
   io_limit: 429,
   upload_limit: 429,
+  precondition_failed: 412,
 };
 
 /** Error thrown by a `ctx` call. `retryAfterMs` comes with `storage_busy`/`history_preparing`. */

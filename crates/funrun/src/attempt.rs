@@ -486,6 +486,7 @@ impl Attempt {
             content_type: o.content_type,
             metadata: o.metadata,
             if_absent: o.if_absent,
+            if_match: o.if_match,
         };
         let blocking = |run: Box<dyn FnOnce() -> Result<Value> + Send>| async move {
             tokio::task::spawn_blocking(run)
@@ -582,13 +583,18 @@ impl Attempt {
                 self.uploads.remove(&upload);
                 Ok(Value::Null)
             }
-            HostOp::StorageDelete { area, key } => {
+            HostOp::StorageDelete {
+                area,
+                key,
+                if_match,
+            } => {
                 blocking(Box::new(move || {
-                    storage.delete(&account, area, &key)?;
+                    storage.delete_if(&account, area, &key, if_match.as_deref())?;
                     Ok(Value::Null)
                 }))
                 .await
             }
+
             HostOp::StorageHead { area, key } => {
                 blocking(Box::new(move || {
                     Ok(storage

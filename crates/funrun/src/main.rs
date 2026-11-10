@@ -223,8 +223,12 @@ async fn main() {
         "FUNRUN_STORAGE_LONG_QUOTA_MB",
         storage.long.quota_bytes >> 20,
     ) << 20;
-    storage.short.ttl_ms = number::<i64>("FUNRUN_STORAGE_SHORT_TTL_HOURS", 24) * 3_600_000;
-    storage.long.ttl_ms = number::<i64>("FUNRUN_STORAGE_LONG_TTL_HOURS", 168) * 3_600_000;
+    storage.short.ttl_ms = Some(number::<i64>("FUNRUN_STORAGE_SHORT_TTL_HOURS", 24) * 3_600_000);
+    storage.long.ttl_ms = Some(number::<i64>("FUNRUN_STORAGE_LONG_TTL_HOURS", 168) * 3_600_000);
+    storage.durable.quota_bytes = number(
+        "FUNRUN_STORAGE_DURABLE_MB",
+        storage.durable.quota_bytes >> 20,
+    ) << 20;
     storage.max_object_bytes = number(
         "FUNRUN_STORAGE_MAX_OBJECT_MB",
         storage.max_object_bytes >> 20,
@@ -236,8 +240,8 @@ async fn main() {
     options.exec.storage_bytes =
         number("FUNRUN_EXEC_STORAGE_MB", options.exec.storage_bytes >> 20) << 20;
     let storage = &options.storage;
-    if storage.short.ttl_ms <= 0
-        || storage.long.ttl_ms <= 0
+    if storage.short.ttl_ms.is_none_or(|t| t <= 0)
+        || storage.long.ttl_ms.is_none_or(|t| t <= 0)
         || storage.max_object_bytes == 0
         || options.exec.storage_bytes == 0
     {

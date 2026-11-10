@@ -11,6 +11,8 @@ const objects = new Map<
 >();
 const paths: string[] = [];
 let server: Server;
+/** `x-expires-at` the fake sends (none for a durable object). */
+let durableExpiry: string | null = "2026-11-11T00:00:00.000Z";
 let client: FunctionsClient;
 
 before(async () => {
@@ -37,6 +39,15 @@ before(async () => {
       });
     const key = rest.split("/").slice(1).map(decodeURIComponent).join("/");
     const object = objects.get(key);
+    const match = req.headers["if-match"];
+    if (match !== undefined && (!object || match !== '"e1"'))
+      return json(412, {
+        error: {
+          kind: "program",
+          code: "precondition_failed",
+          message: "changed",
+        },
+      });
     if (req.method === "PUT") {
       if (req.headers["if-none-match"] === "*" && object)
         return json(409, {
@@ -64,7 +75,7 @@ before(async () => {
     const headers: Record<string, string> = {
       "content-type": object.type,
       etag: '"e1"',
-      "x-expires-at": "2026-11-11T00:00:00.000Z",
+      ...(durableExpiry ? { "x-expires-at": durableExpiry } : {}),
       "last-modified": "Tue, 10 Nov 2026 00:00:00 GMT",
     };
     for (const [name, value] of Object.entries(object.meta))
@@ -140,7 +151,18 @@ test("storage over HTTP: put, get, ranges, head, list, usage, delete", async () 
     ((await area.usage()) as { short: { usedBytes: number } }).short.usedBytes,
     1,
   );
-  await area.delete("in/data set.csv");
+  await assert.rejects(
+    area.put("in/data set.csv", "x", { ifMatch: "old" }),
+    (e: unknown) => {
+      assert.ok(e instanceof ApiError);
+      assert.equal(e.status, 412);
+      assert.equal(e.code, "precondition_failed");
+      return true;
+    },
+  );
+  await area.put("in/data set.csv", "a,b\n1,2\n", { ifMatch: "e1" });
+  await assert.rejects(area.delete("in/data set.csv", { ifMatch: "old" }));
+  await area.delete("in/data set.csv", { ifMatch: "e1" });
   assert.equal(await area.head("in/data set.csv"), null);
 });
 

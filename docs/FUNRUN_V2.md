@@ -217,7 +217,15 @@ SQLite in WAL mode at `/data/funrun/funrun.sqlite`. Fresh start, no v1 data.
 
 Decided 2026-11-10: per account, `short` (1 GiB, each object expires 24 h
 after its last write) and `long` (500 MiB, 7 days); reads never extend an
-expiry. Reachable from functions and, since 2026-11-10, over HTTP through
+expiry. Added 2026-11-10 for a client: `durable` (50 MiB,
+`FUNRUN_STORAGE_DURABLE_MB`), which never expires (`expires_at` is
+`i64::MAX` in the index, so neither reads nor the sweep ever reach it;
+`expiresAt` is `null`, no `x-expires-at`), for trading state that must
+outlive an outage longer than 7 days; and conditional writes: `ifMatch`
+on `put`/`delete` (HTTP `If-Match`, `"*"` for any existing object) fails
+with `precondition_failed` (412) unless the live etag matches, checked
+in the commit itself under the ledger lock (an early check at upload
+start only saves a useless upload). Reachable from functions and, since 2026-11-10, over HTTP through
 the gateway (`/v1/functions/storage/*` → funrun `/v1/storage/*`,
 `storage_http.rs`), so users fetch what functions produced without a
 WebSocket.
@@ -235,7 +243,7 @@ WebSocket.
   TTL areas, `expiresAt`/`etag` in heads, ranges, a chunked `writer`, JSON
   and text helpers, `after` to page `list`, and four codes Lakebed lacks
   (`already_exists` 409, `value_changed` 409, `io_limit` 429,
-  `upload_limit` 429).
+  `upload_limit` 429, `precondition_failed` 412).
 - **Not mapped.** Lakebed's visibility (`public`/`private` objects, public
   URLs) and per-uploader delete rights: here one account owns its objects,
   every access needs the API key, and nothing is public. Lakebed's random

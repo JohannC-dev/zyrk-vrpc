@@ -124,7 +124,7 @@ impl Map {
                 }
                 value
             }
-            HostOp::StorageDelete { area, key } => {
+            HostOp::StorageDelete { area, key, .. } => {
                 self.objects.remove(&(area.as_str().into(), key.clone()));
                 Value::Null
             }
@@ -199,6 +199,13 @@ const FUNCTIONS: &str = r#"
     await ctx.storage.short.put("v", new Uint8Array(5 * 1024 * 1024));
     try { await ctx.storage.short.get("v"); return "no"; } catch (e) { return e.code; }
   },
+  conditional: async (ctx) => {
+    const d = ctx.storage.durable;
+    const first = await d.putJSON("positions", { btc: 1 }, { ifAbsent: true });
+    await d.put("positions", "{}", { ifMatch: first.etag });
+    await d.delete("positions", { ifMatch: "e2" });
+    return first.etag;
+  },
   bad: async (ctx) => {
     const codes = [];
     for (const f of [
@@ -209,6 +216,8 @@ const FUNCTIONS: &str = r#"
       () => ctx.storage.long.putJSON("k", 1n),
       () => ctx.storage.long.put("k", "v", { metadata: { a: 1 } }),
       () => ctx.storage.long.put("k", "v", { contentType: 5 }),
+      () => ctx.storage.durable.put("k", "v", { ifMatch: 5 }),
+      () => ctx.storage.durable.delete("k", { ifMatch: {} }),
     ]) { try { await f(); codes.push("none"); } catch (e) { codes.push(e.code); } }
     return codes;
   },
@@ -271,5 +280,38 @@ fn an_object_changed_between_chunks_is_reported_and_bad_arguments_are_catchable(
     });
     assert_eq!(ran.ok(), &json!("value_changed"));
     let ran = run_with(&mut fake, &mut map, "bad", json!({}));
-    assert_eq!(ran.ok(), &json!(vec!["invalid_request"; 7]));
+    assert_eq!(ran.ok(), &json!(vec!["invalid_request"; 9]));
+}
+
+#[test]
+fn conditional_writes_and_the_durable_area_reach_the_orchestrator() {
+    let mut fake = Fake::in_process(MemoryHistory::default(), 1);
+    fake.load("p", &program(FUNCTIONS)).unwrap();
+    let mut map = Map::default();
+    let ran = run_with(&mut fake, &mut map, "conditional", json!({}));
+    assert_eq!(ran.ok(), &json!("1"));
+    let ops: Vec<String> = ran
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            HostOp::StoragePut { area, options, .. } => Some(format!(
+                "put {} absent={} match={:?}",
+                area.as_str(),
+                options.if_absent,
+                options.if_match
+            )),
+            HostOp::StorageDelete { area, if_match, .. } => {
+                Some(format!("delete {} match={if_match:?}", area.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ops,
+        [
+            "put durable absent=true match=None",
+            "put durable absent=false match=Some(\"1\")",
+            "delete durable match=Some(\"e2\")",
+        ]
+    );
 }

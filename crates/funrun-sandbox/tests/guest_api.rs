@@ -176,7 +176,7 @@ fn context_has_the_sdk_shape() {
             "state": { "get": "function", "set": "function", "delete": "function" },
             "jobs": { "start": "function", "wait": "function", "result": "function", "continue": "function" },
             "subscriptions": { "set": "function", "remove": "function" },
-            "storage": { "short": storage_area, "long": storage_area },
+            "storage": { "short": storage_area, "long": storage_area, "durable": storage_area },
             "invoke": "function", "log": "function", "emit": "function"
         })
     );

@@ -9,11 +9,11 @@
 //!
 //! | Route | |
 //! | --- | --- |
-//! | `GET /v1/storage/usage` | ledger usage of both areas |
+//! | `GET /v1/storage/usage` | ledger usage of the three areas |
 //! | `GET /v1/storage/{area}?prefix=&cursor=&limit=` | `{objects, cursor}` |
 //! | `GET`/`HEAD /v1/storage/{area}/{key}` | the object (`Range`, `If-None-Match`) |
-//! | `PUT /v1/storage/{area}/{key}` | stores the body (`content-type`, `x-meta-*`, `If-None-Match: *`) |
-//! | `DELETE /v1/storage/{area}/{key}` | 204, idempotent |
+//! | `PUT /v1/storage/{area}/{key}` | stores the body (`content-type`, `x-meta-*`, `If-None-Match: *`, `If-Match`) |
+//! | `DELETE /v1/storage/{area}/{key}` | 204, idempotent (`If-Match`: 412 if changed) |
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::time::Instant;
@@ -84,7 +84,8 @@ fn area(text: &str) -> Result<StorageArea> {
     match text {
         "short" => Ok(StorageArea::Short),
         "long" => Ok(StorageArea::Long),
-        _ => Err(invalid("area: expected short or long")),
+        "durable" => Ok(StorageArea::Durable),
+        _ => Err(invalid("area: expected short, long or durable")),
     }
 }
 
@@ -227,7 +228,9 @@ fn object_headers(head: &Head, headers: &mut HeaderMap) {
     }
     set("etag", &format!("\"{}\"", head.etag));
     set("last-modified", &http_date(head.written_at));
-    set("x-expires-at", &crate::storage::iso_ms(head.expires_at));
+    if head.expires_at != crate::storage::NEVER {
+        set("x-expires-at", &crate::storage::iso_ms(head.expires_at));
+    }
     set("accept-ranges", "bytes");
     set("cache-control", "private, no-store");
     set("x-content-type-options", "nosniff");
@@ -235,6 +238,25 @@ fn object_headers(head: &Head, headers: &mut HeaderMap) {
     for (name, value) in &head.metadata {
         set(&format!("x-meta-{name}"), value);
     }
+}
+
+/// `If-Match: "<etag>"` (or `*`, any existing object), quotes and `W/` dropped.
+fn if_match(headers: &HeaderMap) -> Result<Option<String>> {
+    let Some(value) = headers.get(header::IF_MATCH) else {
+        return Ok(None);
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| invalid("if-match: expected one etag"))?
+        .trim();
+    if value.contains(',') {
+        return Err(invalid("if-match: expected one etag"));
+    }
+    let etag = value.trim_start_matches("W/").trim_matches('"');
+    if etag.is_empty() {
+        return Err(invalid("if-match: expected one etag"));
+    }
+    Ok(Some(etag.to_string()))
 }
 
 fn etag_matches(if_none_match: Option<&str>, etag: &str) -> bool {
@@ -291,6 +313,7 @@ async fn route(
                 Ok(json!({
                     "short": storage.usage_json(&account, StorageArea::Short)?,
                     "long": storage.usage_json(&account, StorageArea::Long)?,
+                    "durable": storage.usage_json(&account, StorageArea::Durable)?,
                 }))
             })
             .await?;
@@ -347,8 +370,9 @@ async fn route(
                 }
                 Method::DELETE => {
                     let account = account.to_string();
+                    let if_match = if_match(headers)?;
                     blocking(move || {
-                        storage.delete(&account, area, &key)?;
+                        storage.delete_if(&account, area, &key, if_match.as_deref())?;
                         Ok(Value::Null)
                     })
                     .await?;
@@ -482,6 +506,7 @@ async fn write(
         if_absent: headers
             .get(header::IF_NONE_MATCH)
             .is_some_and(|v| v.as_bytes() == b"*"),
+        if_match: if_match(headers)?,
         ..PutOptions::default()
     };
     for (name, value) in headers {

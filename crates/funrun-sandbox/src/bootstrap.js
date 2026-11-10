@@ -295,6 +295,10 @@
     const rawType = o ? o.contentType : undefined;
     const rawMeta = o ? o.metadata : undefined;
     const ifAbsent = !!(o && o.ifAbsent);
+    const rawMatch = o ? o.ifMatch : undefined;
+    if (rawMatch !== undefined && rawMatch !== null && typeof rawMatch !== "string")
+      throw bad("ifMatch must be an etag string");
+    const ifMatch = rawMatch === undefined ? null : rawMatch;
     if (rawType !== undefined && typeof rawType !== "string") throw bad("contentType must be a string");
     const metadata = {};
     if (rawMeta !== undefined && rawMeta !== null) {
@@ -307,7 +311,7 @@
     }
     const contentType =
       rawType !== undefined ? rawType : typeof body === "string" ? "text/plain; charset=utf-8" : null;
-    return { contentType, metadata, ifAbsent };
+    return { contentType, metadata, ifAbsent, ifMatch };
   };
   const head = (r) =>
     freeze({
@@ -410,8 +414,11 @@
         const r = await call({ StorageHead: { area, key: keyOf(key) } });
         return r === null ? null : head(r);
       },
-      delete: async (key) => {
-        await call({ StorageDelete: { area, key: keyOf(key) } });
+      delete: async (key, o) => {
+        const rawMatch = o ? o.ifMatch : undefined;
+        if (rawMatch !== undefined && rawMatch !== null && typeof rawMatch !== "string")
+          throw bad("ifMatch must be an etag string");
+        await call({ StorageDelete: { area, key: keyOf(key), if_match: rawMatch === undefined ? null : rawMatch } });
       },
       list: async (prefix, o) => {
         const p = prefix === undefined || prefix === null ? "" : prefix;
@@ -442,7 +449,11 @@
       writer,
     });
   };
-  const storage = freeze({ short: storageArea("short"), long: storageArea("long") });
+  const storage = freeze({
+    short: storageArea("short"),
+    long: storageArea("long"),
+    durable: storageArea("durable"),
+  });
 
   const start = (functionName, argsText, executionText) => {
     const p = program();

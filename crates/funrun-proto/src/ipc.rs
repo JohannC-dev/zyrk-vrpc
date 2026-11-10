@@ -312,11 +312,15 @@ pub enum HostOp {
     StorageUploadAbort {
         upload: String,
     },
-    /// Idempotent; answered with `null`.
+    /// Idempotent; answered with `null`. With `if_match`, only if the
+    /// object still has that etag (`precondition_failed` otherwise).
     StorageDelete {
         area: StorageArea,
         key: String,
+        #[serde(default)]
+        if_match: Option<String>,
     },
+
     /// Answered with `{objects: [{key, size, contentType, lastModified,
     /// expiresAt}], cursor}` in key order; pass `cursor` back as `after`
     /// (`null` at the end).
@@ -347,6 +351,9 @@ pub struct StoragePutOptions {
     pub metadata: BTreeMap<String, String>,
     #[serde(default)]
     pub if_absent: bool,
+    /// Write only if the object still has this etag (`precondition_failed`).
+    #[serde(default)]
+    pub if_match: Option<String>,
 }
 
 /// The two storage areas of an account (quotas and lifetimes are the
@@ -358,6 +365,8 @@ pub enum StorageArea {
     Short,
     /// 500 MiB by default, each item expires 7 days after its last write.
     Long,
+    /// 50 MiB by default, never expires.
+    Durable,
 }
 
 impl StorageArea {
@@ -365,6 +374,7 @@ impl StorageArea {
         match self {
             StorageArea::Short => "short",
             StorageArea::Long => "long",
+            StorageArea::Durable => "durable",
         }
     }
 }

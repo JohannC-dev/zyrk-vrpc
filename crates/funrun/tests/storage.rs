@@ -470,3 +470,112 @@ async fn http_is_isolated_per_account_and_refuses_disabled_accounts_and_bad_uplo
     assert_eq!((u.used_bytes, u.committed_bytes), (12, 12));
     h.close().await;
 }
+
+#[tokio::test]
+async fn http_durable_area_and_conditional_writes() {
+    let (h, _dir) = with_storage(1 << 20);
+    let http = Http::start(&h).await;
+    let path = "/v1/storage/durable/bot/positions.json";
+    let put = |body: &'static str, if_match: Option<&str>, account: &str| {
+        let mut request = http
+            .request("PUT", path, account)
+            .header("content-type", "application/json")
+            .body(body);
+        if let Some(etag) = if_match {
+            request = request.header("if-match", etag);
+        }
+        request.send()
+    };
+    let r = put("{\"btc\":1}", None, "alice").await.unwrap();
+    assert_eq!(r.status(), 201);
+    let etag = r.headers()["etag"].to_str().unwrap().to_string();
+    let created: Value = r.json().await.unwrap();
+    assert_eq!(created["expiresAt"], Value::Null);
+
+    // Durable: no expiry header, `null` in listings, its own usage.
+    let r = http.request("GET", path, "alice").send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert!(!r.headers().contains_key("x-expires-at"));
+    let list: Value = http
+        .request("GET", "/v1/storage/durable?prefix=bot%2F", "alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(list["objects"][0]["expiresAt"], Value::Null);
+    let usage: Value = http
+        .request("GET", "/v1/storage/usage", "alice")
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(usage["durable"]["committedBytes"], 9);
+    assert_eq!(usage["durable"]["ttlMs"], Value::Null);
+    assert_eq!(usage["durable"]["quotaBytes"], 50 * 1024 * 1024);
+
+    // Two writers holding the same etag: exactly one wins, the other gets 412.
+    let (a, b) = tokio::join!(
+        put("{\"btc\":2}", Some(&etag), "alice"),
+        put("{\"btc\":3}", Some(&etag), "alice")
+    );
+    let mut statuses = [a.unwrap().status().as_u16(), b.unwrap().status().as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [201, 412]);
+    let r = put("{\"btc\":4}", Some(&etag), "alice").await.unwrap();
+    assert_eq!(r.status(), 412);
+    let error: Value = r.json().await.unwrap();
+    assert_eq!(error["error"]["code"], "precondition_failed");
+
+    // Bob holds alice's etag: it means nothing for his account.
+    let current = http.request("HEAD", path, "alice").send().await.unwrap();
+    let current = current.headers()["etag"].to_str().unwrap().to_string();
+    assert_eq!(
+        put("{}", Some(&current), "bob").await.unwrap().status(),
+        412
+    );
+    let r = http
+        .request("DELETE", path, "bob")
+        .header("if-match", &current)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 412);
+
+    // `If-None-Match: *` is ifAbsent; DELETE with a stale etag is refused.
+    let r = http
+        .request("PUT", path, "alice")
+        .header("if-none-match", "*")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409);
+    let r = http
+        .request("DELETE", path, "alice")
+        .header("if-match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 412);
+    let r = http
+        .request("DELETE", path, "alice")
+        .header("if-match", &current)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    let r = http.request("GET", path, "alice").send().await.unwrap();
+    assert_eq!(r.status(), 404);
+    // There is no touch route.
+    let r = http
+        .request("POST", &format!("{path}?touch"), "alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 405);
+    h.close().await;
+}

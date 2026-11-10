@@ -42,6 +42,8 @@ export const storageLimits = {
   shortTtlMs: 24 * 3_600_000,
   longQuotaBytes: 500 * MIB,
   longTtlMs: 7 * 24 * 3_600_000,
+  /** Never expires. */
+  durableQuotaBytes: 50 * MIB,
   /** Largest object (`too_large`). Reading one whole keeps it in memory (`heapBytes`). */
   maxObjectBytes: 64 * MIB,
   /** Bytes per host operation: larger values take several. */

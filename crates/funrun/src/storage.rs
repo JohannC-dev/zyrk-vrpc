@@ -64,8 +64,27 @@ const GIB: u64 = 1024 * MIB;
 #[derive(Clone, Debug, PartialEq)]
 pub struct AreaOptions {
     pub quota_bytes: u64,
-    /// Each object expires this long after its last write (reads do not count).
-    pub ttl_ms: i64,
+    /// Each object expires this long after its last write (reads do not
+    /// count); `None`: never (`durable`).
+    pub ttl_ms: Option<i64>,
+}
+
+impl AreaOptions {
+    /// When an object written (or touched) at `now` expires.
+    pub fn expiry(&self, now: i64) -> i64 {
+        self.ttl_ms.map_or(NEVER, |ttl| now + ttl)
+    }
+}
+
+/// `expires_at` of objects that never expire: no sweep or read ever reaches it.
+pub const NEVER: i64 = i64::MAX;
+
+fn expiry_json(expires_at: i64) -> Value {
+    if expires_at == NEVER {
+        Value::Null
+    } else {
+        expires_at.into()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -74,6 +93,8 @@ pub struct StorageOptions {
     pub dir: Option<PathBuf>,
     pub short: AreaOptions,
     pub long: AreaOptions,
+    /// Never expires: state that must outlive any outage (positions, journals).
+    pub durable: AreaOptions,
     /// Largest object (Lakebed's `STORAGE_MAX_FILE_BYTES`).
     pub max_object_bytes: u64,
     /// Bytes of all the accounts (committed and in the ledger): writes are
@@ -96,11 +117,15 @@ impl Default for StorageOptions {
             dir: None,
             short: AreaOptions {
                 quota_bytes: GIB,
-                ttl_ms: 24 * 3_600_000,
+                ttl_ms: Some(24 * 3_600_000),
             },
             long: AreaOptions {
                 quota_bytes: 500 * MIB,
-                ttl_ms: 7 * 24 * 3_600_000,
+                ttl_ms: Some(7 * 24 * 3_600_000),
+            },
+            durable: AreaOptions {
+                quota_bytes: 50 * MIB,
+                ttl_ms: None,
             },
             max_object_bytes: 64 * MIB,
             disk_cap_bytes: 100 * GIB,
@@ -118,6 +143,7 @@ impl StorageOptions {
         match area {
             StorageArea::Short => &self.short,
             StorageArea::Long => &self.long,
+            StorageArea::Durable => &self.durable,
         }
     }
 }
@@ -155,9 +181,11 @@ pub enum StorageCode {
     IoLimit,
     /// Too many `writer()`s open in one execution.
     UploadLimit,
+    /// `ifMatch` / `If-Match` and the object changed (or is absent).
+    PreconditionFailed,
 }
 
-const ALL_CODES: [StorageCode; 11] = [
+const ALL_CODES: [StorageCode; 12] = [
     StorageCode::QuotaExceeded,
     StorageCode::TooLarge,
     StorageCode::NotFound,
@@ -169,6 +197,7 @@ const ALL_CODES: [StorageCode; 11] = [
     StorageCode::ValueChanged,
     StorageCode::IoLimit,
     StorageCode::UploadLimit,
+    StorageCode::PreconditionFailed,
 ];
 
 impl StorageCode {
@@ -185,6 +214,7 @@ impl StorageCode {
             StorageCode::ValueChanged => "value_changed",
             StorageCode::IoLimit => "io_limit",
             StorageCode::UploadLimit => "upload_limit",
+            StorageCode::PreconditionFailed => "precondition_failed",
         }
     }
 
@@ -203,6 +233,7 @@ impl StorageCode {
             StorageCode::Unavailable => 503,
             StorageCode::AlreadyExists | StorageCode::ValueChanged => 409,
             StorageCode::IoLimit | StorageCode::UploadLimit => 429,
+            StorageCode::PreconditionFailed => 412,
         }
     }
 
@@ -264,6 +295,18 @@ fn quota_error(area: StorageArea, quota: u64) -> Error {
             "The {} storage area is limited to {quota} bytes per account; delete objects you no longer need",
             area.as_str()
         ),
+    )
+}
+
+/// `If-Match`: the live etag is `expected`, or any live object for `*`.
+fn etag_matches(live: Option<&str>, expected: &str) -> bool {
+    live.is_some_and(|etag| expected == "*" || etag == expected)
+}
+
+fn precondition_failed() -> Error {
+    storage_error(
+        StorageCode::PreconditionFailed,
+        "The object changed (its etag differs) or is absent; read it again",
     )
 }
 
@@ -413,6 +456,9 @@ pub struct PutOptions {
     pub content_type: Option<String>,
     pub metadata: BTreeMap<String, String>,
     pub if_absent: bool,
+    /// Write only if the live object has this etag (checked under the
+    /// ledger lock, in the commit itself).
+    pub if_match: Option<String>,
 }
 
 impl PutOptions {
@@ -477,7 +523,7 @@ impl Head {
             "metadata": self.metadata,
             "lastModified": iso_ms(self.written_at),
             "writtenAt": self.written_at,
-            "expiresAt": self.expires_at,
+            "expiresAt": expiry_json(self.expires_at),
             "etag": self.etag,
         })
     }
@@ -489,7 +535,7 @@ impl Head {
             "size": self.size,
             "contentType": self.content_type,
             "lastModified": iso_ms(self.written_at),
-            "expiresAt": self.expires_at,
+            "expiresAt": expiry_json(self.expires_at),
         })
     }
 }
@@ -555,6 +601,7 @@ pub struct Upload {
     content_type: String,
     metadata: BTreeMap<String, String>,
     if_absent: bool,
+    if_match: Option<String>,
     file: Option<File>,
     written: u64,
     /// Bytes held in the ledger (the declared size, or what was written).
@@ -1098,8 +1145,8 @@ impl UserStorage {
             &upload.blob,
             upload.written,
         );
-        let ttl = self.options.area(area).ttl_ms;
-        let quota = self.options.area(area).quota_bytes;
+        let limits = self.options.area(area).clone();
+        let quota = limits.quota_bytes;
         let target = self.blob_path(account, blob);
         let parent = target
             .parent()
@@ -1131,11 +1178,18 @@ impl UserStorage {
         if over {
             return Err(Uncommitted(quota_error(area, quota)));
         }
-        if upload.if_absent && old.as_ref().is_some_and(|o| o.2 > now) {
+        let live_etag = old.as_ref().filter(|o| o.2 > now).map(|o| o.0.as_str());
+        if upload.if_absent && live_etag.is_some() {
             return Err(Uncommitted(storage_error(
                 StorageCode::AlreadyExists,
                 "An object already has this key (ifAbsent)",
             )));
+        }
+        // Atomic with the write: same lock, same check as the transaction below.
+        if let Some(expected) = &upload.if_match
+            && !etag_matches(live_etag, expected)
+        {
+            return Err(Uncommitted(precondition_failed()));
         }
         let old_size = old.as_ref().map_or(0, |o| o.1.max(0) as u64);
         let metadata =
@@ -1171,7 +1225,7 @@ impl UserStorage {
                     upload.content_type,
                     metadata,
                     now,
-                    now + ttl
+                    limits.expiry(now)
                 ],
             )?;
             tx.execute(
@@ -1209,7 +1263,7 @@ impl UserStorage {
             content_type: upload.content_type.clone(),
             metadata: upload.metadata.clone(),
             written_at: now,
-            expires_at: now + ttl,
+            expires_at: limits.expiry(now),
             etag: blob.clone(),
         })
     }
@@ -1239,6 +1293,12 @@ impl UserStorage {
                     StorageCode::AlreadyExists,
                     "An object already has this key (ifAbsent)",
                 ));
+            }
+            // Early refusal; the commit checks again under the same lock.
+            if let Some(expected) = &options.if_match
+                && !etag_matches(current.as_ref().map(|h| h.etag.as_str()), expected)
+            {
+                return Err(precondition_failed());
             }
             let replaced = current.map_or(0, |h| h.size);
             self.hold(
@@ -1279,6 +1339,7 @@ impl UserStorage {
             content_type,
             metadata: options.metadata,
             if_absent: options.if_absent,
+            if_match: options.if_match,
             file: Some(file),
             written: 0,
             reserved: declared.unwrap_or(0),
@@ -1354,9 +1415,27 @@ impl UserStorage {
 
     /// Lakebed's `delete` (idempotent). Answers whether a live object was deleted.
     pub fn delete(&self, account: &str, area: StorageArea, key: &str) -> Result<bool> {
+        self.delete_if(account, area, key, None)
+    }
+
+    /// `delete`, only if the live object has the etag `if_match` (checked
+    /// under the lock): else `precondition_failed`, also when it is absent.
+    pub fn delete_if(
+        &self,
+        account: &str,
+        area: StorageArea,
+        key: &str,
+        if_match: Option<&str>,
+    ) -> Result<bool> {
         check_key("key", key, false)?;
         let mut inner = self.lock();
         let now = now_ms();
+        if let Some(expected) = if_match {
+            let live = Self::live(&inner.conn, account, area, key)?;
+            if !etag_matches(live.as_ref().map(|h| h.etag.as_str()), expected) {
+                return Err(precondition_failed());
+            }
+        }
         let row: Option<(i64, String, i64, i64)> = inner
             .conn
             .query_row(
@@ -1586,6 +1665,7 @@ mod tests {
             content_type: Some("Text/CSV; charset=utf-8".into()),
             metadata: [("source".to_string(), "backtest".to_string())].into(),
             if_absent: false,
+            if_match: None,
         };
         let h = s.put("acc", a, "bt/1", b"hello", options).unwrap();
         assert_eq!((h.size, h.content_type.as_str()), (5, "text/csv"));
@@ -1837,7 +1917,7 @@ mod tests {
     #[test]
     fn objects_expire_after_last_write_and_reads_do_not_extend() {
         let dir = tempfile::tempdir().unwrap();
-        let s = open(dir.path(), |o| o.short.ttl_ms = 200);
+        let s = open(dir.path(), |o| o.short.ttl_ms = Some(200));
         let a = StorageArea::Short;
         let first = put(&s, "acc", a, "k", b"v").unwrap();
         assert_eq!(first.expires_at - first.written_at, 200);
@@ -1862,7 +1942,7 @@ mod tests {
     fn sweep_works_in_batches() {
         let dir = tempfile::tempdir().unwrap();
         let s = open(dir.path(), |o| {
-            o.short.ttl_ms = 1;
+            o.short.ttl_ms = Some(1);
             o.sweep_batch = 7;
         });
         for i in 0..30 {
@@ -2006,6 +2086,169 @@ mod tests {
         assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
         let u = s.usage("acc", StorageArea::Short).unwrap();
         assert_eq!((u.used_bytes, u.uncertain_bytes), (9, 0));
+    }
+
+    #[test]
+    fn durable_objects_never_expire_and_have_their_own_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path(), |o| {
+            o.short.ttl_ms = Some(1);
+            o.durable.quota_bytes = 100;
+        });
+        let d = StorageArea::Durable;
+        let h = put(&s, "acc", d, "positions", &[1; 60]).unwrap();
+        assert_eq!(h.expires_at, NEVER);
+        assert_eq!(h.to_json()["expiresAt"], Value::Null);
+        assert_eq!(h.summary()["expiresAt"], Value::Null);
+        assert_eq!(
+            code(put(&s, "acc", d, "journal", &[0; 41]).unwrap_err()),
+            "quota_exceeded"
+        );
+        put(&s, "acc", d, "journal", &[0; 40]).unwrap();
+        put(&s, "acc", StorageArea::Short, "tmp", b"x").unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        // The sweep at the end of time removes the short object only.
+        assert_eq!(s.sweep(NEVER - 1).unwrap(), 1);
+        assert_eq!(s.sweep(now_ms() + 100 * 365 * 86_400_000).unwrap(), 0);
+        let u = s.usage("acc", d).unwrap();
+        assert_eq!((u.committed_bytes, u.objects), (100, 2));
+        assert_eq!(
+            s.get("acc", d, "positions", 0, 9).unwrap().unwrap().1,
+            [1; 9]
+        );
+        let json = s.usage_json("acc", d).unwrap();
+        assert_eq!(
+            (json["ttlMs"].clone(), json["quotaBytes"].clone()),
+            (Value::Null, json!(100))
+        );
+        // The global disk cap counts durable bytes too.
+        let dir2 = tempfile::tempdir().unwrap();
+        let capped = open(dir2.path(), |o| o.disk_cap_bytes = 10);
+        put(&capped, "a", d, "k", &[0; 10]).unwrap();
+        assert_eq!(
+            code(put(&capped, "b", StorageArea::Short, "k", b"1").unwrap_err()),
+            "unavailable"
+        );
+    }
+
+    #[test]
+    fn if_match_writes_and_deletes_only_the_object_they_saw() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path(), |_| {});
+        let d = StorageArea::Durable;
+        let matching = |etag: &str| PutOptions {
+            if_match: Some(etag.to_string()),
+            ..PutOptions::default()
+        };
+        // Absent: no etag can match.
+        assert_eq!(
+            code(s.put("acc", d, "k", b"0", matching("x")).unwrap_err()),
+            "precondition_failed"
+        );
+        assert_eq!(
+            code(s.put("acc", d, "k", b"0", matching("*")).unwrap_err()),
+            "precondition_failed"
+        );
+        let v1 = put(&s, "acc", d, "k", b"1").unwrap();
+        let v2 = s.put("acc", d, "k", b"2", matching(&v1.etag)).unwrap();
+        assert_eq!(
+            code(s.put("acc", d, "k", b"3", matching(&v1.etag)).unwrap_err()),
+            "precondition_failed"
+        );
+        assert_eq!(s.get("acc", d, "k", 0, 9).unwrap().unwrap().1, b"2");
+        s.put("acc", d, "k", b"3", matching("*")).unwrap();
+        let v3 = s.head("acc", d, "k").unwrap().unwrap();
+        assert_ne!(v3.etag, v2.etag);
+        // Another account never matches alice's etag.
+        assert_eq!(
+            code(s.put("bob", d, "k", b"x", matching(&v3.etag)).unwrap_err()),
+            "precondition_failed"
+        );
+        assert_eq!(
+            code(s.delete_if("bob", d, "k", Some(&v3.etag)).unwrap_err()),
+            "precondition_failed"
+        );
+        assert_eq!(
+            code(s.delete_if("acc", d, "k", Some(&v2.etag)).unwrap_err()),
+            "precondition_failed"
+        );
+        assert!(s.delete_if("acc", d, "k", Some(&v3.etag)).unwrap());
+        assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
+        assert_eq!(s.usage("acc", d).unwrap().used_bytes, 0);
+    }
+
+    #[test]
+    fn concurrent_writers_holding_the_same_etag_exactly_one_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path(), |_| {});
+        let d = StorageArea::Durable;
+        for round in 0..5 {
+            let seen = put(&s, "acc", d, "positions", format!("v{round}").as_bytes()).unwrap();
+            let barrier = Arc::new(std::sync::Barrier::new(16));
+            let writers: Vec<_> = (0..16)
+                .map(|w| {
+                    let (s, etag, barrier) = (s.clone(), seen.etag.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        // Each writer uploads in two chunks: the commits race.
+                        let options = PutOptions {
+                            if_match: Some(etag),
+                            ..PutOptions::default()
+                        };
+                        let mut u = s.upload("acc", d, "positions", options, None).ok()?;
+                        u.write(format!("writer {w} ").as_bytes()).ok()?;
+                        barrier.wait();
+                        u.write(b"done").ok()?;
+                        match u.commit() {
+                            Ok(_) => Some(w),
+                            Err(e) => {
+                                assert_eq!(code(e), "precondition_failed");
+                                None
+                            }
+                        }
+                    })
+                })
+                .collect();
+            let winners: Vec<usize> = writers
+                .into_iter()
+                .filter_map(|t| t.join().unwrap())
+                .collect();
+            assert_eq!(winners.len(), 1, "round {round}: {winners:?}");
+            let (_, body) = s.get("acc", d, "positions", 0, 100).unwrap().unwrap();
+            assert_eq!(body, format!("writer {} done", winners[0]).as_bytes());
+            // The losers left nothing behind: no file, no ledger entry.
+            let u = s.usage("acc", d).unwrap();
+            assert_eq!((u.used_bytes, u.reservations.len()), (body.len() as u64, 0));
+            assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
+        }
+    }
+
+    #[test]
+    fn durable_objects_survive_a_crash_and_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let etag = {
+            let s = open(dir.path(), |_| {});
+            let h = put(&s, "acc", StorageArea::Durable, "journal", b"order 1").unwrap();
+            let mut u = s
+                .upload(
+                    "acc",
+                    StorageArea::Durable,
+                    "journal",
+                    PutOptions::default(),
+                    None,
+                )
+                .unwrap();
+            u.write(b"half-written").unwrap();
+            std::mem::forget(u);
+            h.etag
+        };
+        let s = open(dir.path(), |o| o.short.ttl_ms = Some(1));
+        s.sweep(now_ms() + 365 * 86_400_000).unwrap();
+        let (head, body) = s
+            .get("acc", StorageArea::Durable, "journal", 0, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!((head.etag, body.as_slice()), (etag, &b"order 1"[..]));
+        assert_eq!(s.usage("acc", StorageArea::Durable).unwrap().used_bytes, 7);
     }
 
     #[test]

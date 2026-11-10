@@ -202,5 +202,65 @@ defmodule Gateway.FunctionsTest do
     assert GatewayWeb.Plugs.Parsers.call(conn, GatewayWeb.Plugs.Parsers.init(parsers: [:json])) ==
              conn
   end
+
+  test "storage proxy forwards the durable area and conditional writes" do
+    parent = self()
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn req ->
+        send(parent, {
+          :funrun,
+          req.method,
+          req.request_path,
+          req.query_string,
+          get_req_header(req, "if-match"),
+          get_req_header(req, "if-none-match")
+        })
+
+        {status, body} =
+          case {req.method, get_req_header(req, "if-match")} do
+            {_, ["\"old\""]} ->
+              {412, ~s({"error":{"kind":"program","code":"precondition_failed","message":"m"}})}
+
+            _ ->
+              {201, "{}"}
+          end
+
+        req |> put_resp_content_type("application/json") |> resp(status, body)
+      end
+    )
+
+    got = storage_call(:get, "/v1/functions/storage/durable/pos")
+    assert got.status == 201
+    assert_received {:funrun, "GET", "/v1/storage/durable/pos", "", [], []}
+
+    stale =
+      storage_call(:put, "/v1/functions/storage/durable/pos", "{}", [
+        {"content-length", "2"},
+        {"if-match", "\"old\""}
+      ])
+
+    assert stale.status == 412
+    assert %{"error" => %{"code" => "precondition_failed"}} = Jason.decode!(stale.resp_body)
+    assert_received {:funrun, "PUT", "/v1/storage/durable/pos", "", ["\"old\""], []}
+
+    created =
+      storage_call(:put, "/v1/functions/storage/durable/journal", "{}", [
+        {"content-length", "2"},
+        {"if-none-match", "*"}
+      ])
+
+    assert created.status == 201
+    assert_received {:funrun, "PUT", "/v1/storage/durable/journal", "", [], ["*"]}
+
+    gone = storage_call(:delete, "/v1/functions/storage/durable/pos", nil, [{"if-match", "\"old\""}])
+    assert gone.status == 412
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn _req -> flunk("funrun must not be called") end
+    )
+
+    assert storage_call(:post, "/v1/functions/storage/durable/pos?touch").status == 405
+  end
 end
 
