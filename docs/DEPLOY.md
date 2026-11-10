@@ -791,9 +791,12 @@ répond `history_unavailable` et sait lire les pages sans `scannedSeq` ; un
 funrun ancien face au nouveau collecteur échoue sur ses fichiers (ou, pour les
 abonnements, voit les numéros des événements de pool comme des trous). La CI
 déploie donc funrun d'abord, et l'étape rust ne part pas si celle de funrun
-échoue (`.github/workflows/ci.yml`, job `deploy`). Tant que
-`COOLIFY_FUNRUN_UUID` n'est pas défini (funrun manuel), déployer funrun à la
-main **avant** de pousser l'image Rust, et avant `upgrade-hours`.
+échoue (`.github/workflows/ci.yml`, job `deploy`). Si
+`COOLIFY_FUNRUN_UUID` n'est pas défini, le job `deploy` refuse de partir (rien
+n'est déployé) : un déploiement de funrun à la main pendant que la CI déploie
+rust juste après n'est pas possible à temps. Sans la variable, il faut soit la
+poser, soit passer `DEPLOY_ENABLED=false`, déployer funrun à la main, puis
+rust (`docs/RELEASE_GUIDE.md`, A9).
 
 ### Noms des tokens (`tokens.t2`)
 
