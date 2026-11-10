@@ -28,6 +28,7 @@ import { buildProgram } from "./build.js";
 import type { Realm } from "./hourfile.js";
 import {
   DELIVERY_BATCH,
+  REPLAY_MAX_BATCH,
   MISSING_OPERATION_FIELDS,
   intervalEvents,
   replayEvents,
@@ -1368,6 +1369,30 @@ export class LocalRunner {
     };
     const warnings: string[] = [];
     const pending = this.#replayEvents(s, options, progress, warnings);
+    if (
+      options.batchSize !== undefined &&
+      (!Number.isInteger(options.batchSize) ||
+        options.batchSize < 1 ||
+        options.batchSize > REPLAY_MAX_BATCH)
+    )
+      throw new Error(`batchSize: 1 to ${REPLAY_MAX_BATCH} events`);
+    if (options.batchSize !== undefined && s.trigger.kind === "interval")
+      throw new Error(
+        "batchSize: an interval replay delivers one tick at a time",
+      );
+    // `interval`: one tick per delivery, as the service.
+    const per =
+      s.trigger.kind === "interval"
+        ? 1
+        : (options.batchSize ??
+          Math.min(
+            Math.max(1, options.eventsPerDelivery ?? DELIVERY_BATCH),
+            subscriptionLimits.eventsPerDelivery,
+          ));
+    // Larger batches than live's: argument, output and op limits in
+    // proportion, as the service (CPU, wall and memory stay).
+    const scale = Math.ceil(per / DELIVERY_BATCH);
+    const exec = this.limits.exec;
     const isolated = new LocalRunner(
       this.#code,
       this.#object,
@@ -1378,13 +1403,18 @@ export class LocalRunner {
         state: {},
         storage: this.storage,
         data: this.data ?? "",
+        limits: {
+          account: this.limits.account,
+          exec: {
+            ...exec,
+            inputBytes: exec.inputBytes * scale,
+            outputBytes: exec.outputBytes * scale,
+            hostOps: exec.hostOps * scale,
+          },
+        },
       },
     );
     isolated.#isolated = true;
-    const per = Math.min(
-      Math.max(1, options.eventsPerDelivery ?? DELIVERY_BATCH),
-      subscriptionLimits.eventsPerDelivery,
-    );
     const id = `replay-${++this.#runs}`;
     const runs: LocalRun[] = [];
     let error: JobFailure | undefined;
@@ -1525,6 +1555,11 @@ export interface ReplayOptions {
   readonly untilMs: number;
   /** Events per delivery, 1 to 32 (default 32, as the service). */
   readonly eventsPerDelivery?: number;
+  /**
+   * Events per delivery, 1 to 1,000: the service's `batchSize` (larger
+   * batches than live, opt-in). Wins over `eventsPerDelivery`.
+   */
+  readonly batchSize?: number;
   /** Stop after this many deliveries. */
   readonly maxDeliveries?: number;
 }

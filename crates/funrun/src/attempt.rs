@@ -11,8 +11,8 @@
 //! a retry of the parent finds the children of its previous attempts instead
 //! of starting them again. They are cancelled only when the parent ends for
 //! good (`policy::fail_job`, `Store::cancel_job`).
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use funrun_proto::ipc::{
@@ -33,7 +33,7 @@ use crate::model::{
 use crate::monitor::Ending;
 use crate::policy::{self, Reservation};
 use crate::sandbox::{ExecEvent, Sandbox, failure_fault};
-use crate::store::Charge;
+use crate::store::{Charge, WorkflowUsage};
 use crate::subscriptions::SubscriptionPlan;
 
 /// Clamped usage reported by the sandbox, to settle on the workflow.
@@ -106,7 +106,61 @@ struct Attempt {
     uploads: BTreeMap<String, crate::storage::Upload>,
     /// `ctx.webhook.send` calls of this attempt (the `index` of the next).
     webhooks_sent: u32,
+    /// An inline replay attempt: state, workflow, emits and records in memory.
+    inline: Option<Arc<Mutex<ReplayMemory>>>,
+    /// The argument, output and op limits of this attempt are this many
+    /// times `ExecLimits`' (a replay delivery `scale` times larger than
+    /// live's); 1 otherwise.
+    scale: u64,
 }
+
+/// What the inline attempts of one replay (`replay.rs`) keep in memory
+/// instead of the store: the replay's sandboxed state (it starts empty and
+/// only these attempts use it), the workflows of the current delivery, and
+/// what the driver writes at its next checkpoint (emits, final records,
+/// measurements).
+#[derive(Default)]
+pub struct ReplayMemory {
+    /// Committed state: value and its stored size (JSON bytes).
+    pub state: BTreeMap<String, (Value, u64)>,
+    /// Sum of the stored sizes and the keys (`Store::state_bytes`).
+    pub state_bytes: u64,
+    pub workflows: HashMap<String, WorkflowUsage>,
+    /// `replay_emits` rows: (created, body).
+    pub emits: Vec<(i64, Value)>,
+    /// Final records (succeeded, continued, failed, cancelled).
+    pub jobs: Vec<Job>,
+    /// Usage of each ended attempt: measured and charged to the replay.
+    pub usages: Vec<(Usage, u64, Ending)>,
+    /// First emit of the running attempt.
+    attempt_emits: usize,
+}
+
+impl ReplayMemory {
+    pub fn lock(this: &Mutex<ReplayMemory>) -> std::sync::MutexGuard<'_, ReplayMemory> {
+        this.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// How an inline attempt ended.
+#[derive(Debug)]
+pub enum InlineEnd {
+    /// Recorded; the continuation, if any, runs next.
+    Done(Option<Box<Job>>),
+    /// Failed with a retried fault: run `job` again after this many ms.
+    Retry(u64, Box<Job>),
+    /// Failed for good (recorded).
+    Failed(Failure),
+    /// Cancelled (recorded).
+    Cancelled,
+    /// The function used `ctx.jobs.start`, `wait` or `result`, which need
+    /// records in the store: nothing was recorded; the driver runs this
+    /// execution again as a queued job.
+    NeedsJobs(Box<Job>),
+}
+
+/// Internal code that stops an inline attempt asking for jobs.
+const NEEDS_JOBS: &str = "replay_needs_jobs";
 
 /// What ends the event loop.
 enum End {
@@ -163,47 +217,79 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         logs: Vec::new(),
         uploads: BTreeMap::new(),
         webhooks_sent: 0,
+        inline: None,
+        scale: 1,
     };
-    // Cancellation before the sandbox starts is always a plain cancellation.
-    if abort.borrow().is_some() {
-        return attempt.fail(fault(Kind::Permission, "cancelled"), None);
-    }
-    let lease = match engine.pool.get(&attempt.job.account).await {
-        Ok(lease) => lease,
-        Err(reason) => return attempt.fail(reason, None),
-    };
-    let sandbox = lease.sandbox.clone();
-    // A bundle that never finishes loading must not pin the attempt forever.
-    let load_timeout = Duration::from_millis(options.load_ms + options.kill_grace_ms);
-    let loaded = tokio::select! {
-        loaded = tokio::time::timeout(load_timeout, sandbox.load(&attempt.job.version, &code)) => loaded,
-        _ = abort.changed() => {
-            let reason = abort.borrow().clone().unwrap_or_else(|| fault(Kind::Permission, "cancelled"));
-            return attempt.fail(reason, None);
-        }
-    };
-    match loaded {
-        Ok(Ok(_)) => {}
-        Ok(Err(reason)) => return attempt.fail(reason, None),
-        Err(_) => {
-            sandbox.kill(fault(Kind::Infrastructure, "sandbox_killed"));
-            return attempt.fail(fault(Kind::Infrastructure, "sandbox_load_timeout"), None);
-        }
-    }
-    let limits = ExecLimits {
-        cpu_ms: reserved.cpu_ms,
-        read_bytes: reserved.read_bytes,
-        read_ms: reserved.read_ms,
-        ..options.exec.clone()
-    };
-    let end = attempt.execute(&sandbox, limits, &mut abort).await;
-    drop(lease);
+    let end = attempt.run_sandbox(&code, &mut abort).await;
     // An abort that raced with `Done` (cancel, forced deploy) wins: nothing commits.
     let aborted = abort.borrow().clone();
     match (end, aborted) {
         (End::Done(_, reported), Some(reason)) => attempt.fail(reason, Some(&reported)),
         (End::Done(outcome, reported), None) => attempt.finish(outcome, reported).await,
         (End::Failed(reason, reported), _) => attempt.fail(reason, reported.as_ref()),
+    }
+}
+
+/// Runs one inline attempt of a replay delivery (`replay.rs`): the same
+/// admission, sandbox run, ops, limits and outcome rules as [`run`], with
+/// the replay's state, the delivery's workflow, its emits and its record in
+/// `memory` (the driver writes them at its checkpoints). `job` is running
+/// (its attempt counted); `program` and `code` are its version's; `scale`
+/// multiplies the argument, output and op limits (larger batches).
+pub async fn run_inline(
+    engine: Arc<Engine>,
+    job: Job,
+    program: Program,
+    code: &str,
+    memory: Arc<Mutex<ReplayMemory>>,
+    scale: u64,
+    mut abort: watch::Receiver<Option<Fault>>,
+) -> InlineEnd {
+    let started_ms = now_ms();
+    let options = engine.options.clone();
+    let admitted = {
+        let mut m = ReplayMemory::lock(&memory);
+        m.attempt_emits = m.emits.len();
+        let workflow = m.workflows.entry(job.workflow.clone()).or_default();
+        policy::reserve(workflow, &options).inspect(|r| workflow.add(&r.charge()))
+    };
+    let mut attempt = Attempt {
+        engine: engine.clone(),
+        usage: Usage {
+            output_bytes: job.usage.output_bytes,
+            ..Usage::default()
+        },
+        job,
+        program,
+        started_ms,
+        reserved: Reservation {
+            cpu_ms: 0,
+            read_bytes: 0,
+            read_ms: 0,
+        },
+        unsettled: None,
+        state: BTreeMap::new(),
+        committed_total: None,
+        committed_keys: BTreeMap::new(),
+        started_children: 0,
+        continuation: None,
+        subs: BTreeMap::new(),
+        logs: Vec::new(),
+        uploads: BTreeMap::new(),
+        webhooks_sent: 0,
+        inline: Some(memory),
+        scale: scale.max(1),
+    };
+    match admitted {
+        Ok(reserved) => attempt.reserved = reserved,
+        Err(error) => return attempt.fail_inline(Engine::error_fault(&error), None),
+    }
+    let end = attempt.run_sandbox(code, &mut abort).await;
+    let aborted = abort.borrow().clone();
+    match (end, aborted) {
+        (End::Done(_, reported), Some(reason)) => attempt.fail_inline(reason, Some(&reported)),
+        (End::Done(outcome, reported), None) => attempt.finish_inline(outcome, reported).await,
+        (End::Failed(reason, reported), _) => attempt.fail_inline(reason, reported.as_ref()),
     }
 }
 
@@ -324,6 +410,49 @@ fn op_error(f: Fault) -> OpError {
 }
 
 impl Attempt {
+    /// Leases the account's sandbox, loads the bundle and runs the attempt.
+    async fn run_sandbox(&mut self, code: &str, abort: &mut watch::Receiver<Option<Fault>>) -> End {
+        let options = self.engine.options.clone();
+        // Cancellation before the sandbox starts is always a plain cancellation.
+        if abort.borrow().is_some() {
+            return End::Failed(fault(Kind::Permission, "cancelled"), None);
+        }
+        let lease = match self.engine.pool.get(&self.job.account).await {
+            Ok(lease) => lease,
+            Err(reason) => return End::Failed(reason, None),
+        };
+        let sandbox = lease.sandbox.clone();
+        // A bundle that never finishes loading must not pin the attempt forever.
+        let load_timeout = Duration::from_millis(options.load_ms + options.kill_grace_ms);
+        let loaded = tokio::select! {
+            loaded = tokio::time::timeout(load_timeout, sandbox.load(&self.job.version, code)) => loaded,
+            _ = abort.changed() => {
+                let reason = abort.borrow().clone().unwrap_or_else(|| fault(Kind::Permission, "cancelled"));
+                return End::Failed(reason, None);
+            }
+        };
+        match loaded {
+            Ok(Ok(_)) => {}
+            Ok(Err(reason)) => return End::Failed(reason, None),
+            Err(_) => {
+                sandbox.kill(fault(Kind::Infrastructure, "sandbox_killed"));
+                return End::Failed(fault(Kind::Infrastructure, "sandbox_load_timeout"), None);
+            }
+        }
+        let limits = ExecLimits {
+            cpu_ms: self.reserved.cpu_ms,
+            read_bytes: self.reserved.read_bytes,
+            read_ms: self.reserved.read_ms,
+            input_bytes: options.exec.input_bytes.saturating_mul(self.scale),
+            output_bytes: options.exec.output_bytes.saturating_mul(self.scale),
+            host_ops: options.exec.host_ops.saturating_mul(self.scale),
+            ..options.exec.clone()
+        };
+        let end = self.execute(&sandbox, limits, abort).await;
+        drop(lease);
+        end
+    }
+
     fn meta(&self) -> ExecutionMeta {
         ExecutionMeta {
             id: self.job.id.clone(),
@@ -341,16 +470,17 @@ impl Attempt {
         abort: &mut watch::Receiver<Option<Fault>>,
     ) -> End {
         let exec = self.job.id.clone();
-        let mut events = match sandbox
-            .start(RunRequest {
-                execution: self.meta(),
-                code_hash: self.job.version.clone(),
-                function: self.job.function.clone(),
-                args: self.job.args.clone(),
-                limits: limits.clone(),
-            })
-            .await
-        {
+        // The arguments go to the request and come back (no copy).
+        let run = RunRequest {
+            execution: self.meta(),
+            code_hash: self.job.version.clone(),
+            function: self.job.function.clone(),
+            args: std::mem::take(&mut self.job.args),
+            limits: limits.clone(),
+        };
+        let started = sandbox.start(&run).await;
+        self.job.args = run.args;
+        let mut events = match started {
             Ok(events) => events,
             Err(reason) => return End::Failed(reason, None),
         };
@@ -423,8 +553,18 @@ impl Attempt {
         waits: &mut JoinSet<()>,
     ) -> std::result::Result<(), Fault> {
         self.usage.rpc_calls += 1;
-        if self.usage.rpc_calls > self.engine.options.exec.host_ops {
+        if self.usage.rpc_calls > self.engine.options.exec.host_ops.saturating_mul(self.scale) {
             return Err(fault(Kind::Limit, "rpc_limit"));
+        }
+        // Children and their records live in the store: the driver runs
+        // this execution again as a queued job.
+        if self.inline.is_some()
+            && matches!(
+                op,
+                HostOp::JobStart { .. } | HostOp::JobWait { .. } | HostOp::JobResult { .. }
+            )
+        {
+            return Err(fault(Kind::Infrastructure, NEEDS_JOBS));
         }
         if let HostOp::JobWait { ids, timeout_ms } = op {
             return match self.start_wait(sandbox, exec, call, ids, timeout_ms, wait_deadline, waits)
@@ -723,6 +863,12 @@ impl Attempt {
         if let Some(staged) = self.state.get(key) {
             return Ok(staged.clone().unwrap_or(Value::Null));
         }
+        if let Some(memory) = &self.inline {
+            return Ok(ReplayMemory::lock(memory)
+                .state
+                .get(key)
+                .map_or(Value::Null, |(v, _)| v.clone()));
+        }
         Ok(self
             .engine
             .db
@@ -743,14 +889,22 @@ impl Attempt {
             .into());
         }
         let (account, program) = (self.job.account.clone(), self.state_program());
+        let memory = self.inline.clone();
+        let memory = memory.as_deref().map(ReplayMemory::lock);
         if self.committed_total.is_none() {
-            self.committed_total = Some(self.engine.db.tx(|s| s.state_bytes(&account, &program))?);
+            self.committed_total = Some(match &memory {
+                Some(m) => m.state_bytes,
+                None => self.engine.db.tx(|s| s.state_bytes(&account, &program))?,
+            });
         }
         if !self.committed_keys.contains_key(&key) {
-            let bytes = self
-                .engine
-                .db
-                .tx(|s| s.state_value_bytes(&account, &program, &key))?;
+            let bytes = match &memory {
+                Some(m) => m.state.get(&key).map_or(0, |(_, b)| *b),
+                None => self
+                    .engine
+                    .db
+                    .tx(|s| s.state_value_bytes(&account, &program, &key))?,
+            };
             let bytes = if bytes > 0 {
                 bytes + key.len() as u64
             } else {
@@ -758,6 +912,7 @@ impl Attempt {
             };
             self.committed_keys.insert(key.clone(), bytes);
         }
+        drop(memory);
         self.state.insert(key, Some(value));
         if self.projected_state_bytes() > limits.state_bytes_per_program {
             return Err(fault(Kind::Limit, "state_too_large").into());
@@ -781,11 +936,21 @@ impl Attempt {
     fn charge_output(&mut self, size: u64) -> Result<()> {
         self.usage.output_bytes += size;
         let options = self.engine.options.clone();
-        let over_workflow = self
-            .engine
-            .db
-            .tx(|s| policy::charge_output(s, &options, &self.job, size))?;
-        if self.usage.output_bytes > options.exec.output_bytes || over_workflow {
+        let over_workflow = match &self.inline {
+            Some(memory) => {
+                let mut m = ReplayMemory::lock(memory);
+                let workflow = m.workflows.entry(self.job.workflow.clone()).or_default();
+                workflow.outputs += size;
+                workflow.outputs > options.exec.output_bytes.saturating_mul(self.scale)
+            }
+            None => self
+                .engine
+                .db
+                .tx(|s| policy::charge_output(s, &options, &self.job, size))?,
+        };
+        if self.usage.output_bytes > options.exec.output_bytes.saturating_mul(self.scale)
+            || over_workflow
+        {
             return Err(fault(Kind::Limit, "output_limit").into());
         }
         Ok(())
@@ -793,6 +958,12 @@ impl Attempt {
 
     fn emit(&mut self, value: Value) -> Result<Value> {
         self.charge_output(json_bytes(&value) + self.engine.options.emit_overhead_bytes)?;
+        if let Some(memory) = &self.inline {
+            let created = now_ms();
+            let body = crate::store::replay_emit_body(&self.job, "emitted", value, created);
+            ReplayMemory::lock(memory).emits.push((created, body));
+            return Ok(Value::Null);
+        }
         let usage = self.usage.clone();
         let job = self.job.clone();
         let running = self.engine.db.tx(|s| {
@@ -1127,18 +1298,21 @@ impl Attempt {
     /// reported: the unused part is refunded, an overshoot charged (a
     /// missing report keeps the reservations).
     fn settle(&mut self, s: &crate::store::Store) -> Result<()> {
-        let Some(reported) = self.unsettled.take() else {
+        let Some(charge) = self.settlement() else {
             return Ok(());
         };
-        s.charge_workflow(
-            &self.job,
-            &Charge {
-                cpu_ms: reported.cpu_ms - self.reserved.cpu_ms as f64,
-                read_bytes: reported.read_bytes as i64 - self.reserved.read_bytes as i64,
-                read_ms: reported.read_ms - self.reserved.read_ms as f64,
-                ..Charge::default()
-            },
-        )
+        s.charge_workflow(&self.job, &charge)
+    }
+
+    /// The settlement of the reservations, once.
+    fn settlement(&mut self) -> Option<Charge> {
+        let reported = self.unsettled.take()?;
+        Some(Charge {
+            cpu_ms: reported.cpu_ms - self.reserved.cpu_ms as f64,
+            read_bytes: reported.read_bytes as i64 - self.reserved.read_bytes as i64,
+            read_ms: reported.read_ms - self.reserved.read_ms as f64,
+            ..Charge::default()
+        })
     }
 
     /// The commit's checks and writes; runs inside the commit transaction.
@@ -1189,23 +1363,7 @@ impl Attempt {
             return Err(fault(Kind::Limit, "state_too_large").into());
         }
         let ended = now_ms();
-        self.usage.wall_ms = (ended - self.started_ms) as f64;
-        let mut completed = job.clone();
-        completed.args = Value::Null;
-        completed.logs = std::mem::take(&mut self.logs);
-        completed.usage = self.usage.clone();
-        completed.ended_at = Some(ended);
-        completed.expires_at = Some(ended + options.account.result_ttl_ms as i64);
-        match &self.continuation {
-            Some(next) => {
-                completed.status = JobStatus::Continued;
-                completed.next_execution_id = Some(next.id.clone());
-            }
-            None => {
-                completed.status = JobStatus::Succeeded;
-                completed.result = Some(value.clone());
-            }
-        }
+        let completed = self.completed(value, ended);
         for (name, sub) in &self.subs {
             match sub {
                 Some(sub) => s.put_subscription(&job.account, &job.program, sub)?,
@@ -1231,6 +1389,199 @@ impl Attempt {
             policy::queue_completion(s, &options, &completed, ended)?;
         }
         Ok(Ending::Ok)
+    }
+
+    /// The record of a successful attempt that ended at `ended`.
+    fn completed(&mut self, value: &Value, ended: i64) -> Job {
+        self.usage.wall_ms = (ended - self.started_ms) as f64;
+        // Without cloning the arguments (a failed commit still needs them).
+        let args = std::mem::take(&mut self.job.args);
+        let mut completed = self.job.clone();
+        self.job.args = args;
+        completed.logs = std::mem::take(&mut self.logs);
+        completed.usage = self.usage.clone();
+        completed.ended_at = Some(ended);
+        completed.expires_at = Some(ended + self.engine.options.account.result_ttl_ms as i64);
+        match &self.continuation {
+            Some(next) => {
+                completed.status = JobStatus::Continued;
+                completed.next_execution_id = Some(next.id.clone());
+            }
+            None => {
+                completed.status = JobStatus::Succeeded;
+                completed.result = Some(value.clone());
+            }
+        }
+        completed
+    }
+
+    /// [`Attempt::finish`] of an inline attempt: the same checks, recorded
+    /// in memory.
+    async fn finish_inline(mut self, outcome: Outcome, reported: SandboxUsage) -> InlineEnd {
+        self.absorb(&reported);
+        let value = match outcome {
+            Outcome::Ok(value) if self.continuation.is_none() => value,
+            Outcome::Ok(_) => Value::Null,
+            Outcome::Failed(failure) => return self.fail_inline(failure_fault(&failure), None),
+        };
+        if self.continuation.is_none()
+            && let Err(error) = self.charge_output(json_bytes(&value))
+        {
+            return self.fail_inline(Engine::error_fault(&error), None);
+        }
+        if let Err(error) = self.engine.authorize(&self.job.account).await {
+            return self.fail_inline(Engine::error_fault(&error), None);
+        }
+        let unsettled = self.unsettled;
+        match self.record_inline(&value) {
+            Ok(next) => {
+                self.engine.monitor.attempt(
+                    &self.job.account,
+                    &self.job.program,
+                    &self.job.id,
+                    Ending::Ok,
+                    None,
+                    self.usage.cpu_ms,
+                    self.usage.read_ms,
+                );
+                InlineEnd::Done(next)
+            }
+            Err(error) => {
+                self.unsettled = unsettled;
+                self.fail_inline(Engine::error_fault(&error), None)
+            }
+        }
+    }
+
+    /// [`Attempt::record`] in memory: checks first, then applies.
+    fn record_inline(&mut self, value: &Value) -> Result<Option<Box<Job>>> {
+        let options = self.engine.options.clone();
+        // The program's state version is checked by the driver at each
+        // checkpoint (the replay's state is its own).
+        let memory = self.inline.clone().expect("inline attempt");
+        let mut m = ReplayMemory::lock(&memory);
+        let mut total = m.state_bytes;
+        let mut sized = Vec::with_capacity(self.state.len());
+        for (key, value) in &self.state {
+            if let Some((_, old)) = m.state.get(key) {
+                total -= old + key.len() as u64;
+            }
+            let size = match value {
+                Some(v) => {
+                    let size = serde_json::to_string(v)?.len() as u64;
+                    total += size + key.len() as u64;
+                    Some(size)
+                }
+                None => None,
+            };
+            sized.push(size);
+        }
+        if total > options.account.state_bytes_per_program {
+            return Err(fault(Kind::Limit, "state_too_large").into());
+        }
+        if let Some(charge) = self.settlement() {
+            m.workflows
+                .entry(self.job.workflow.clone())
+                .or_default()
+                .add(&charge);
+        }
+        for ((key, value), size) in std::mem::take(&mut self.state).into_iter().zip(sized) {
+            match (value, size) {
+                (Some(v), Some(size)) => {
+                    m.state.insert(key, (v, size));
+                }
+                _ => {
+                    m.state.remove(&key);
+                }
+            }
+        }
+        m.state_bytes = total;
+        let completed = self.completed(value, now_ms());
+        // Recorded: the arguments (thousands of small JSON values in a large
+        // delivery) are freed off the replay's path.
+        let args = std::mem::take(&mut self.job.args);
+        tokio::task::spawn_blocking(move || drop(args));
+        let output = self
+            .usage
+            .output_bytes
+            .saturating_sub(self.job.usage.output_bytes);
+        m.usages.push((self.usage.clone(), output, Ending::Ok));
+        m.jobs.push(completed);
+        Ok(self.continuation.take().map(Box::new))
+    }
+
+    /// [`Attempt::fail`] of an inline attempt: settles in memory, then a
+    /// retry, a cancelled or failed record, or [`InlineEnd::NeedsJobs`].
+    fn fail_inline(mut self, reason: Fault, reported: Option<&SandboxUsage>) -> InlineEnd {
+        if let Some(reported) = reported {
+            self.absorb(reported);
+        }
+        self.usage.wall_ms = (now_ms() - self.started_ms) as f64;
+        let now = now_ms();
+        let options = self.engine.options.clone();
+        let memory = self.inline.clone().expect("inline attempt");
+        let mut m = ReplayMemory::lock(&memory);
+        if let Some(charge) = self.settlement() {
+            m.workflows
+                .entry(self.job.workflow.clone())
+                .or_default()
+                .add(&charge);
+        }
+        let output = self
+            .usage
+            .output_bytes
+            .saturating_sub(self.job.usage.output_bytes);
+        let job = &self.job;
+        if reason.code() == NEEDS_JOBS {
+            // Not an outcome of the function: its usage is counted, as a
+            // cancelled attempt, its emits dropped; the queued run is the
+            // real one.
+            let from = m.attempt_emits;
+            m.emits.truncate(from);
+            m.usages
+                .push((self.usage.clone(), output, Ending::Cancelled));
+            drop(m);
+            return InlineEnd::NeedsJobs(Box::new(self.job));
+        }
+        let failure = reason.0.clone();
+        if failure.kind == Kind::Infrastructure && failure.code == "runtime_failure" {
+            self.engine.monitor.incident(
+                "runtime_failure",
+                Some(&job.account),
+                &[("execution", &job.id)],
+            );
+        }
+        let cancelled = failure.kind == Kind::Permission && failure.code == "cancelled";
+        let outcome = if cancelled {
+            Ending::Cancelled
+        } else {
+            Ending::of(&failure)
+        };
+        m.usages.push((self.usage.clone(), output, outcome));
+        drop(m);
+        observe_failure(&self.engine, job, &self.usage, &reason, Ok(outcome));
+        if crate::error::kinds::retried(failure.kind)
+            && job.attempt < options.account.retry_attempts
+        {
+            let after = options.account.retry_backoff_ms * (1u64 << job.attempt.min(20));
+            return InlineEnd::Retry(after, Box::new(self.job));
+        }
+        let mut ended = self.job;
+        ended.args = Value::Null;
+        ended.logs = Vec::new();
+        ended.usage = self.usage.clone();
+        ended.ended_at = Some(now);
+        let end = if cancelled {
+            ended.status = JobStatus::Cancelled;
+            InlineEnd::Cancelled
+        } else {
+            ended.status = JobStatus::Failed;
+            ended.error = Some(failure.clone());
+            ended.expires_at = Some(now + options.account.result_ttl_ms as i64);
+            InlineEnd::Failed(failure)
+        };
+        ReplayMemory::lock(&memory).jobs.push(ended);
+        end
     }
 
     /// Records the failed execution (usage, CPU settlement, retry or failure)

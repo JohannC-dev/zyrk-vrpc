@@ -657,6 +657,15 @@ export interface ReplayRequest {
   /** `subscription` of the deliveries (default `"replay"`). */
   readonly name?: string;
   readonly speed?: "max";
+  /**
+   * Events per delivery, 1 to 1,000 (default: 32, as live). Larger batches
+   * make a replay faster; the function then receives up to `batchSize`
+   * events per call, which live never sends. The argument, output and op
+   * limits of these deliveries are multiplied by ⌈batchSize / 32⌉ (CPU,
+   * wall time and memory stay live's). Not for `interval` (one tick per
+   * delivery).
+   */
+  readonly batchSize?: number;
 }
 
 export interface ReplayRecord {

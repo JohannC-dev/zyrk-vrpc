@@ -10,32 +10,41 @@
 //! - Triggers: the live classification (`events::classify_market`, the
 //!   sliding-window index [`VolumeWindows`]), fed in replay order with a
 //!   replay-local `publishSeq`.
-//! - Deliveries: at most `delivery_batch` events, one at a time (the next
-//!   one is queued once every job of the replay is final), `gap` events
-//!   where history has holes.
+//! - Deliveries: at most `delivery_batch` events (or the request's
+//!   `batchSize`), one at a time, `gap` events where history has holes.
+//!   The driver runs them itself (`attempt::run_inline`): one execution per
+//!   delivery, as live, in an execution slot of the account kept from one
+//!   delivery to the next; the replay's state, the delivery's workflow, its
+//!   emits and its record stay in memory ([`ReplayMemory`]) and are written
+//!   at checkpoints (every [`CHECKPOINT_MS`] or [`CHECKPOINT_DELIVERIES`]).
+//!   A delivery that asks for jobs (`ctx.jobs.start`, `wait`, `result`)
+//!   hands everything to the store and the replay goes on with queued jobs
+//!   (the next one queued once every job of the replay is final).
+//! - Source pages are read one ahead, while the deliveries run.
 //! - Isolation: replay jobs (`Job::replay`) read and write a sandboxed
 //!   state that starts empty ([`state_owner`]), their emits and status
 //!   events stay in the replay (never on the account stream), and they may
 //!   not change subscriptions nor start replays.
 //! - Budgets: the CPU and reads of replay jobs count in the account's
 //!   measurements like any execution, the history read by the source too;
-//!   each replay has its own CPU, read and delivery bounds, an account runs
+//!   each replay has its own CPU, read, delivery and event bounds, an account runs
 //!   [`ReplayLimits::concurrent`] at once and starts
 //!   [`ReplayLimits::per_day`] a day.
 //!
 //! Replays are driven in memory: a restart of the orchestrator fails the
 //! running ones (`service_restarted`).
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::attempt::{InlineEnd, ReplayMemory};
 use crate::engine::Engine;
 use crate::error::{Error, Kind, Result, fault, fault_msg, invalid, log_event};
 use crate::model::{
-    Job, JobStatus, NewJob, Subscription, Trigger, decode_subscription, is_address, now_ms,
-    random_id,
+    Job, JobStatus, NewJob, Program, Subscription, Trigger, decode_subscription, derived_id,
+    is_address, now_ms, random_id,
 };
 use crate::policy;
 use crate::upstream::{EventPage, MarketEvent, REPLAY_WAIT, ReplayQuery};
@@ -47,6 +56,13 @@ const HOUR_MS: i64 = 3_600_000;
 pub const MAX_PRICE_WINDOW_MS: i64 = 6 * HOUR_MS;
 /// Since-creation totals kept per replay (then all are dropped, incomplete).
 const MAX_TOTALS: usize = 200_000;
+/// Largest `batchSize` of a replay (live delivers 32 events at most).
+pub const MAX_BATCH: u32 = 1_000;
+/// Inline deliveries between two checkpoints (records, emits, usage and
+/// progress written in one transaction), at most.
+const CHECKPOINT_DELIVERIES: u64 = 1_024;
+/// Longest time between two checkpoints of a running replay.
+const CHECKPOINT_MS: i64 = 1_000;
 
 /// Per-account and per-replay bounds (`FUNRUN_REPLAY_*`, see `main.rs`).
 /// Defaults come from the measured cost (docs/FUNCTIONS.md, *Replay*).
@@ -72,6 +88,8 @@ pub struct ReplayLimits {
     pub read_bytes: u64,
     /// Deliveries of one replay.
     pub max_deliveries: u64,
+    /// Events delivered by one replay (gaps aside).
+    pub max_events: u64,
     /// Items per source page.
     pub page: u32,
     /// Executions of all the replays of one account running at once
@@ -87,13 +105,14 @@ impl Default for ReplayLimits {
         Self {
             concurrent: 2,
             per_day: 24,
-            global: 4,
+            global: 3,
             max_window_ms: 24 * HOUR_MS,
             all_tokens_window_ms: HOUR_MS,
             max_mints: 100,
             cpu_ms: 600_000,
             read_bytes: 8 << 30,
-            max_deliveries: 50_000,
+            max_deliveries: 250_000,
+            max_events: 10_000_000,
             page: 500,
             parallel: 2,
             source_wait_ms: 30 * 60_000,
@@ -115,6 +134,8 @@ pub struct ReplayRequest {
     pub mints: Option<Vec<String>>,
     pub since_ms: i64,
     pub until_ms: i64,
+    /// Events per delivery (`batchSize`), when not live's.
+    pub batch: Option<u32>,
 }
 
 fn trigger_mint(t: &Trigger) -> Option<&Option<String>> {
@@ -127,7 +148,8 @@ fn trigger_mint(t: &Trigger) -> Option<&Option<String>> {
     }
 }
 
-/// Checks a request: `{subscription, sinceMs, untilMs, mints?, name?, speed?}`.
+/// Checks a request: `{subscription, sinceMs, untilMs, mints?, name?, speed?,
+/// batchSize?}`.
 pub fn decode_request(
     value: &Value,
     limits: &ReplayLimits,
@@ -142,6 +164,7 @@ pub fn decode_request(
             "mints",
             "name",
             "speed",
+            "batchSize",
         ]
         .contains(&key.as_str())
         {
@@ -164,6 +187,16 @@ pub fn decode_request(
         o.insert("recovery".into(), "replay".into());
     }
     let subscription = decode_subscription(&spec).map_err(|e| format!("subscription: {e}"))?;
+    let batch = match object.get("batchSize") {
+        None | Some(Value::Null) => None,
+        Some(v) => match v.as_u64() {
+            _ if matches!(subscription.trigger, Trigger::Interval { .. }) => {
+                return Err("batchSize: an interval replay delivers one tick at a time".into());
+            }
+            Some(n) if (1..=u64::from(MAX_BATCH)).contains(&n) => Some(n as u32),
+            _ => return Err(format!("batchSize: 1 to {MAX_BATCH} events")),
+        },
+    };
     let name = match object.get("name") {
         None | Some(Value::Null) => "replay".to_string(),
         Some(Value::String(n)) if crate::model::is_name(n) => n.clone(),
@@ -229,6 +262,7 @@ pub fn decode_request(
         mints,
         since_ms,
         until_ms,
+        batch,
     })
 }
 
@@ -286,14 +320,14 @@ pub fn start(engine: &Arc<Engine>, account: &str, program: &str, body: Value) ->
             "subscription": request.name,
             "spec": serde_json::to_value(&request.subscription)?,
             "mints": request.mints, "sinceMs": request.since_ms, "untilMs": request.until_ms,
-            "speed": "max", "status": "running", "createdAt": now, "startedAt": now,
+            "speed": "max", "batchSize": request.batch, "status": "running", "createdAt": now, "startedAt": now,
             "endedAt": null, "error": null, "lastExecution": null,
             "progress": {"simulatedMs": request.since_ms, "fraction": 0.0, "eventsRead": 0,
                 "eventsDelivered": 0, "deliveries": 0, "gaps": 0, "orderFallbacks": 0,
                 "historyPages": 0, "historyReadBytes": 0},
             "usage": {"cpuMs": 0.0, "readBytes": 0, "readMs": 0.0, "attempts": 0},
             "limits": {"cpuMs": limits.cpu_ms, "readBytes": limits.read_bytes,
-                "maxDeliveries": limits.max_deliveries},
+                "maxDeliveries": limits.max_deliveries, "maxEvents": limits.max_events},
         });
         s.put_replay(account, &record)?;
         Ok(record)
@@ -336,6 +370,7 @@ pub fn cancel(engine: &Arc<Engine>, account: &str, id: &str) -> Result<Option<Va
         Ok(Some(record))
     })?;
     if record.is_some() {
+        engine.abort_replay(id);
         let active: Vec<Job> = engine
             .db
             .read(|s| s.replay_jobs(account, id, 0, u32::MAX))?;
@@ -356,10 +391,27 @@ struct Pending {
     gap: bool,
 }
 
+/// The next page of history, requested while the deliveries run; dropped
+/// (with the replay), it stops.
+struct Prefetch(tokio::task::JoinHandle<Result<(Value, u64)>>);
+
+impl Drop for Prefetch {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 enum Source {
-    Market { cursor: Option<String>, first: bool },
+    Market {
+        cursor: Option<String>,
+        first: bool,
+        next: Option<Prefetch>,
+    },
     Price,
-    Interval { next: i64, every: i64 },
+    Interval {
+        next: i64,
+        every: i64,
+    },
     Done,
 }
 
@@ -378,6 +430,20 @@ struct Run {
     totals: HashMap<(String, String), (u128, bool)>,
     clock: i64,
     progress: Value,
+    /// State, workflows, records and emits of the inline attempts.
+    memory: Arc<Mutex<ReplayMemory>>,
+    /// Deliveries run as queued jobs (after one asked for jobs).
+    classic: bool,
+    /// The record's `usage` (cpuMs, readBytes) at the last checkpoint.
+    recorded: (f64, u64),
+    /// History bytes not yet in the account's measurements.
+    history_unrecorded: u64,
+    last_execution: Option<String>,
+    /// State version of the program when the replay started.
+    state_version: u64,
+    /// The execution slot of the inline deliveries, kept from one to the
+    /// next while history is ready.
+    slot: Option<crate::engine::InlineSlot>,
 }
 
 fn gap_event(reason: &str, from: i64, to: i64, after: i64) -> Value {
@@ -395,6 +461,7 @@ impl Run {
             _ => Source::Market {
                 cursor: None,
                 first: true,
+                next: None,
             },
         };
         let windows = match &request.subscription.trigger {
@@ -419,7 +486,34 @@ impl Run {
             windows,
             totals: HashMap::new(),
             progress: json!({}),
+            memory: Arc::default(),
+            classic: false,
+            recorded: (0.0, 0),
+            history_unrecorded: 0,
+            last_execution: None,
+            state_version: 0,
+            slot: None,
         }
+    }
+
+    /// Whether the next page is read already (or none is needed).
+    fn page_ready(&self) -> bool {
+        match &self.source {
+            Source::Market { next, .. } => next.as_ref().is_some_and(|n| n.0.is_finished()),
+            Source::Done => true,
+            _ => false,
+        }
+    }
+
+    /// CPU and read bytes not yet in the record, with the history read.
+    fn unrecorded(&self) -> (f64, u64) {
+        let m = ReplayMemory::lock(&self.memory);
+        let cpu = m.usages.iter().map(|u| u.0.cpu_ms).sum();
+        let read: u64 = m.usages.iter().map(|u| u.0.read_bytes).sum();
+        (
+            cpu,
+            read + self.progress["historyReadBytes"].as_u64().unwrap_or(0),
+        )
     }
 
     fn count(&mut self, key: &str, n: u64) {
@@ -593,7 +687,7 @@ impl Run {
     }
 
     /// Reads one more page of the source.
-    async fn fetch(&mut self, engine: &Engine) -> Result<()> {
+    async fn fetch(&mut self, engine: &Arc<Engine>) -> Result<()> {
         let page_size = engine.options.replay.page;
         match std::mem::replace(&mut self.source, Source::Done) {
             Source::Done => {}
@@ -627,7 +721,7 @@ impl Run {
                 let page = self
                     .with_retries(engine, || engine.upstream.replay_prices(&query, &rule))
                     .await?;
-                self.charge_history(engine, &page)?;
+                self.count_history(page_bytes(&page));
                 self.plan_gaps(&page);
                 let items = page["items"].as_array().cloned().unwrap_or_default();
                 let times = monotone_clock(
@@ -677,12 +771,25 @@ impl Run {
                 }
                 self.gaps_until(i64::MAX);
             }
-            Source::Market { cursor, first } => {
-                let query = self.query(cursor, page_size);
-                let page = self
-                    .with_retries(engine, || engine.upstream.replay_events(&query))
-                    .await?;
-                self.charge_history(engine, &page)?;
+            Source::Market {
+                cursor,
+                first,
+                next,
+            } => {
+                let (mut page, bytes) = match next {
+                    Some(mut next) => (&mut next.0).await.map_err(|e| {
+                        crate::error::Error::Internal(format!("replay page: {e}"))
+                    })??,
+                    None => {
+                        let query = self.query(cursor, page_size);
+                        let page = self
+                            .with_retries(engine, || engine.upstream.replay_events(&query))
+                            .await?;
+                        let bytes = page_bytes(&page);
+                        (page, bytes)
+                    }
+                };
+                self.count_history(bytes);
                 if first {
                     self.plan_gaps(&page);
                 }
@@ -693,13 +800,31 @@ impl Run {
                         }
                     }
                 }
-                self.ingest_page(page["items"].as_array().cloned().unwrap_or_default())
+                let items = match page["items"].take() {
+                    Value::Array(items) => items,
+                    _ => Vec::new(),
+                };
+                self.ingest_page(items)
                     .map_err(|e| fault_msg(Kind::Infrastructure, "invalid_history", &e))?;
                 match page["nextCursor"].as_str() {
                     Some(c) => {
+                        // The next page is read while these deliveries run.
+                        let query = self.query(Some(c.to_string()), page_size);
+                        let (engine, account, id) =
+                            (engine.clone(), self.account.clone(), self.id.clone());
+                        let unrecorded = self.unrecorded();
+                        let next = tokio::spawn(async move {
+                            let page = with_retries(&engine, &account, &id, unrecorded, || {
+                                engine.upstream.replay_events(&query)
+                            })
+                            .await?;
+                            let bytes = page_bytes(&page);
+                            Ok((page, bytes))
+                        });
                         self.source = Source::Market {
                             cursor: Some(c.to_string()),
                             first: false,
+                            next: Some(Prefetch(next)),
                         }
                     }
                     None => self.gaps_until(i64::MAX),
@@ -710,11 +835,12 @@ impl Run {
     }
 
     /// History read by the source counts in the account's reads and in the replay's.
-    fn charge_history(&mut self, engine: &Engine, page: &Value) -> Result<()> {
-        let bytes = serde_json::to_vec(page).map_or(0, |b| b.len() as u64);
+    /// History read by the source counts in the account's reads (at the
+    /// next checkpoint) and in the replay's.
+    fn count_history(&mut self, bytes: u64) {
         self.count("historyPages", 1);
         self.count("historyReadBytes", bytes);
-        engine.db.tx(|s| s.measure_reads(&self.account, bytes))
+        self.history_unrecorded += bytes;
     }
 
     fn done(&self) -> bool {
@@ -732,71 +858,180 @@ impl Run {
         taken
     }
 
-    /// Stops the replay when it was cancelled or used its read budget: checked
-    /// before every source request and between its retries.
+    /// Stops the replay when it was cancelled or used its CPU or read
+    /// budget: checked before every source request, between its retries,
+    /// and at every checkpoint.
     fn check(&self, engine: &Engine) -> Result<()> {
-        let record = engine
-            .db
-            .read(|s| s.replay(&self.account, &self.id))?
-            .ok_or_else(|| fault(Kind::Program, "replay_not_found"))?;
-        if record["status"] != "running" {
-            return Err(fault(Kind::Program, STOPPED).into());
-        }
-        let limits = &engine.options.replay;
-        let usage = &record["usage"];
-        let read = usage["readBytes"].as_u64().unwrap_or(0)
-            + self.progress["historyReadBytes"].as_u64().unwrap_or(0);
-        if usage["cpuMs"].as_f64().unwrap_or(0.0) >= limits.cpu_ms as f64
-            || read >= limits.read_bytes
-        {
-            return Err(fault_msg(
-                Kind::Limit,
-                "replay_budget_exhausted",
-                "The replay used its CPU or read budget",
-            )
-            .into());
-        }
-        Ok(())
+        check(engine, &self.account, &self.id, self.unrecorded())
     }
 
-    /// One source request: outages retried a few times, "come back later"
-    /// answers waited out (up to `source_wait_ms`), the replay checked first.
-    async fn with_retries<F, Fut>(&self, engine: &Engine, mut call: F) -> Result<Value>
+    /// The budget of the record at the last checkpoint and what the inline
+    /// attempts used since: checked before every inline delivery.
+    fn check_budget(&self, engine: &Engine) -> Result<()> {
+        let (cpu, read) = self.unrecorded();
+        budget(
+            engine,
+            self.recorded.0 + cpu,
+            self.recorded.1.saturating_add(read),
+        )
+    }
+
+    async fn with_retries<F, Fut>(&self, engine: &Engine, call: F) -> Result<Value>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = std::result::Result<Value, crate::error::Fault>>,
     {
-        let mut attempt = 0;
-        let mut waited = 0u64;
-        loop {
-            self.check(engine)?;
-            match call().await {
-                Ok(v) => return Ok(v),
-                Err(f) if f.0.code == REPLAY_WAIT => {
-                    let ms =
-                        f.0.message
-                            .parse::<u64>()
-                            .unwrap_or(2_000)
-                            .clamp(100, 10_000);
-                    if waited >= engine.options.replay.source_wait_ms {
-                        return Err(fault_msg(
-                            Kind::Infrastructure,
-                            "replay_source_timeout",
-                            "token-api did not prepare the history in time",
-                        )
-                        .into());
-                    }
-                    waited += ms;
-                    tokio::time::sleep(Duration::from_millis(ms)).await;
-                }
-                Err(f) if f.kind() == Kind::Infrastructure && attempt < 4 => {
-                    attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
-                }
-                Err(f) => return Err(Error::Fault(f)),
+        with_retries(engine, &self.account, &self.id, self.unrecorded(), call).await
+    }
+
+    /// Writes what the inline attempts left in memory (records, emits,
+    /// usage), the history read and the progress in one transaction, and
+    /// the state when `state` is set; answers whether the replay still runs.
+    fn checkpoint(&mut self, engine: &Engine, state: bool) -> Result<bool> {
+        let (jobs, emits, usages, snapshot) = {
+            let mut m = ReplayMemory::lock(&self.memory);
+            let snapshot = (state && !self.classic).then(|| {
+                m.state
+                    .iter()
+                    .map(|(k, (v, _))| (k.clone(), v.clone()))
+                    .collect::<serde_json::Map<String, Value>>()
+            });
+            (
+                std::mem::take(&mut m.jobs),
+                std::mem::take(&mut m.emits),
+                std::mem::take(&mut m.usages),
+                snapshot,
+            )
+        };
+        let history = std::mem::take(&mut self.history_unrecorded);
+        let (account, id) = (self.account.clone(), self.id.clone());
+        let run = &*self;
+        let record = engine.db.tx(|s| {
+            for job in &jobs {
+                s.put_job(job)?;
             }
+            s.replay_emits_insert(&account, &id, &emits)?;
+            for (usage, output, ending) in &usages {
+                s.measure(&account, usage, *output, *ending)?;
+            }
+            if history > 0 {
+                s.measure_reads(&account, history)?;
+            }
+            let Some(mut record) = s.replay(&account, &id)? else {
+                return Ok(None);
+            };
+            // A migration of the program stops the replay, as it fails a
+            // live execution that ran on the previous state version.
+            let program = record["program"].as_str().unwrap_or_default();
+            if s.program(&account, program)?.map(|p| p.state_version) != Some(run.state_version) {
+                return Err(fault(Kind::Program, "state_version_changed").into());
+            }
+            if let Some(state) = &snapshot {
+                let program = record["program"].as_str().unwrap_or_default();
+                s.state_replace(&account, &state_owner(program, &id), state)?;
+            }
+            merge_progress(&mut record, run);
+            if let Some(last) = &run.last_execution {
+                record["lastExecution"] = last.clone().into();
+            }
+            s.put_replay(&account, &record)?;
+            for (usage, _, _) in &usages {
+                s.charge_replay(&id, usage)?;
+            }
+            s.replay(&account, &id)
+        })?;
+        let Some(record) = record else {
+            return Err(fault(Kind::Program, "replay_not_found").into());
+        };
+        self.recorded = (
+            record["usage"]["cpuMs"].as_f64().unwrap_or(0.0),
+            record["usage"]["readBytes"].as_u64().unwrap_or(0),
+        );
+        Ok(record["status"] == "running")
+    }
+}
+
+/// [`Run::check`] for a page read ahead (it has no `Run`).
+fn check(engine: &Engine, account: &str, id: &str, unrecorded: (f64, u64)) -> Result<()> {
+    let record = engine
+        .db
+        .read(|s| s.replay(account, id))?
+        .ok_or_else(|| fault(Kind::Program, "replay_not_found"))?;
+    if record["status"] != "running" {
+        return Err(fault(Kind::Program, STOPPED).into());
+    }
+    let usage = &record["usage"];
+    budget(
+        engine,
+        usage["cpuMs"].as_f64().unwrap_or(0.0) + unrecorded.0,
+        usage["readBytes"]
+            .as_u64()
+            .unwrap_or(0)
+            .saturating_add(unrecorded.1),
+    )
+}
+
+fn budget(engine: &Engine, cpu_ms: f64, read: u64) -> Result<()> {
+    let limits = &engine.options.replay;
+    if cpu_ms >= limits.cpu_ms as f64 || read >= limits.read_bytes {
+        return Err(fault_msg(
+            Kind::Limit,
+            "replay_budget_exhausted",
+            "The replay used its CPU or read budget",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// One source request: outages retried a few times, "come back later"
+/// answers waited out (up to `source_wait_ms`), the replay checked first.
+async fn with_retries<F, Fut>(
+    engine: &Engine,
+    account: &str,
+    id: &str,
+    unrecorded: (f64, u64),
+    mut call: F,
+) -> Result<Value>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<Value, crate::error::Fault>>,
+{
+    let mut attempt = 0;
+    let mut waited = 0u64;
+    loop {
+        check(engine, account, id, unrecorded)?;
+        match call().await {
+            Ok(v) => return Ok(v),
+            Err(f) if f.0.code == REPLAY_WAIT => {
+                let ms =
+                    f.0.message
+                        .parse::<u64>()
+                        .unwrap_or(2_000)
+                        .clamp(100, 10_000);
+                if waited >= engine.options.replay.source_wait_ms {
+                    return Err(fault_msg(
+                        Kind::Infrastructure,
+                        "replay_source_timeout",
+                        "token-api did not prepare the history in time",
+                    )
+                    .into());
+                }
+                waited += ms;
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            Err(f) if f.kind() == Kind::Infrastructure && attempt < 4 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
+            }
+            Err(f) => return Err(Error::Fault(f)),
         }
     }
+}
+
+/// The bytes a history page counts for (its JSON).
+fn page_bytes(page: &Value) -> u64 {
+    serde_json::to_vec(page).map_or(0, |b| b.len() as u64)
 }
 
 /// Code of the internal stop of a cancelled replay.
@@ -838,6 +1073,14 @@ async fn drive(engine: Arc<Engine>, account: String, id: String, request: Replay
         Err(Error::Fault(f)) if f.0.code == STOPPED => Ok(Outcome::Stopped),
         other => other,
     };
+    run.slot = None;
+    // What the inline attempts left in memory, whatever the outcome.
+    if let Err(error) = run.checkpoint(&engine, true) {
+        log_event(
+            "replay_record_error",
+            &[("replay", &id), ("message", &error.to_string())],
+        );
+    }
     let ended = now_ms();
     let result = engine.db.tx(|s| {
         let Some(mut record) = s.replay(&account, &id)? else {
@@ -913,42 +1156,184 @@ fn delivery_failed(engine: &Engine, account: &str, id: &str) -> Result<Option<St
     })
 }
 
+/// The version a replay runs: its program (as the store has it now) and code.
+fn version_of(engine: &Engine, run: &Run) -> Result<(Program, String, String)> {
+    engine.db.read(|s| {
+        let record = s
+            .replay(&run.account, &run.id)?
+            .ok_or_else(|| fault(Kind::Program, "replay_not_found"))?;
+        let name = record["program"].as_str().unwrap_or_default().to_string();
+        let version = record["version"].as_str().unwrap_or_default().to_string();
+        let program = s
+            .program(&run.account, &name)?
+            .ok_or_else(|| fault(Kind::Program, "program_not_found"))?;
+        let code = s.code(&run.account, &name, &version)?;
+        Ok((program, version, code))
+    })
+}
+
+/// How the inline run of one delivery ended.
+enum Delivered {
+    Done,
+    /// The function asked for jobs: this execution (delivery or
+    /// continuation) runs again as a queued job.
+    NeedsJobs(Box<Job>),
+}
+
+fn delivery_error(job: &str, error: &str) -> Error {
+    fault_msg(
+        Kind::Program,
+        "delivery_failed",
+        &format!("execution {job} failed: {error}"),
+    )
+    .into()
+}
+
+/// Runs one delivery and its continuations inline, retries included, one
+/// attempt at a time in a replay slot of the account.
+async fn deliver_inline(
+    engine: &Arc<Engine>,
+    run: &mut Run,
+    job: Job,
+    program: &Program,
+    code: &str,
+    scale: u64,
+) -> Result<Delivered> {
+    let workflow = job.workflow.clone();
+    let delivered = deliver_attempts(engine, run, job, program, code, scale).await;
+    // The delivery's budget ends with it (a queued run takes it along).
+    if !matches!(delivered, Ok(Delivered::NeedsJobs(_))) {
+        ReplayMemory::lock(&run.memory).workflows.remove(&workflow);
+    }
+    delivered
+}
+
+async fn deliver_attempts(
+    engine: &Arc<Engine>,
+    run: &mut Run,
+    mut job: Job,
+    program: &Program,
+    code: &str,
+    scale: u64,
+) -> Result<Delivered> {
+    loop {
+        let slot = match run.slot.take().filter(|s| !s.aborted()) {
+            Some(mut slot) => {
+                slot.rebind(&job);
+                slot
+            }
+            None => loop {
+                let mut changes = engine.subscribe_changes();
+                if let Some(slot) = engine.enter_inline(&job)? {
+                    break slot;
+                }
+                let _ = tokio::time::timeout(Duration::from_millis(500), changes.changed()).await;
+                run.check(engine)?;
+            },
+        };
+        job.status = JobStatus::Running;
+        job.attempt += 1;
+        job.started_at = Some(now_ms());
+        run.last_execution = Some(job.id.clone());
+        let id = job.id.clone();
+        let end = crate::attempt::run_inline(
+            engine.clone(),
+            job,
+            program.clone(),
+            code,
+            run.memory.clone(),
+            scale,
+            slot.abort.clone(),
+        )
+        .await;
+        if !slot.aborted() {
+            run.slot = Some(slot);
+        }
+        match end {
+            InlineEnd::Done(Some(next)) => job = *next,
+            InlineEnd::Done(None) => return Ok(Delivered::Done),
+            InlineEnd::Retry(ms, again) => {
+                job = *again;
+                job.status = JobStatus::Queued;
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                run.check(engine)?;
+            }
+            InlineEnd::Failed(f) => {
+                return Err(delivery_error(&id, &format!("{}: {}", f.code, f.message)));
+            }
+            // Cancelled with the replay, or by a forced deployment (live
+            // goes on with the next delivery).
+            InlineEnd::Cancelled => {
+                run.check(engine)?;
+                return Ok(Delivered::Done);
+            }
+            InlineEnd::NeedsJobs(again) => {
+                let mut job = *again;
+                job.status = JobStatus::Queued;
+                job.attempt -= 1;
+                job.started_at = None;
+                return Ok(Delivered::NeedsJobs(Box::new(job)));
+            }
+        }
+    }
+}
+
 async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
     let limits = engine.options.replay.clone();
     // `interval`: one tick per delivery, as live.
+    let live_batch = engine.options.delivery_batch.max(1);
     let batch = match run.request.subscription.trigger {
         Trigger::Interval { .. } => 1,
-        _ => engine.options.delivery_batch.max(1) as usize,
+        _ => run.request.batch.unwrap_or(live_batch) as usize,
     };
+    // Larger batches than live's: argument, output and op limits in
+    // proportion (CPU, wall and memory stay live's).
+    let scale = (batch as u64).div_ceil(u64::from(live_batch));
+    let (program, version, code) = version_of(engine, run)?;
+    run.state_version = program.state_version;
     let mut changes = engine.subscribe_changes();
     let mut last: Option<String> = None;
+    let mut since_checkpoint = 0u64;
+    let mut checkpointed = now_ms();
     let (account, id) = (run.account.clone(), run.id.clone());
     loop {
-        let record = engine
-            .db
-            .read(|s| s.replay(&account, &id))?
-            .ok_or_else(|| fault(Kind::Program, "replay_not_found"))?;
-        if record["status"] != "running" {
-            return Ok(Outcome::Stopped);
+        if run.classic {
+            let record = engine
+                .db
+                .read(|s| s.replay(&account, &id))?
+                .ok_or_else(|| fault(Kind::Program, "replay_not_found"))?;
+            if record["status"] != "running" {
+                return Ok(Outcome::Stopped);
+            }
+            // One delivery at a time: every job of the replay final first.
+            if engine.db.read(|s| s.replay_busy(&id))? {
+                let _ = tokio::time::timeout(Duration::from_millis(500), changes.changed()).await;
+                continue;
+            }
+            // A delivery that failed for good stops the replay (live pauses the
+            // subscription the same way).
+            if let Some(job) = &last
+                && let Some(error) = delivery_failed(engine, &account, job)?
+            {
+                return Err(delivery_error(job, &error));
+            }
+            run.check(engine)?;
+        } else {
+            run.check_budget(engine)?;
+            let now = now_ms();
+            if since_checkpoint >= CHECKPOINT_DELIVERIES || now - checkpointed >= CHECKPOINT_MS {
+                since_checkpoint = 0;
+                checkpointed = now;
+                if !run.checkpoint(engine, false)? {
+                    return Ok(Outcome::Stopped);
+                }
+                run.check_budget(engine)?;
+            }
         }
-        // One delivery at a time: every job of the replay final first.
-        if engine.db.read(|s| s.replay_busy(&id))? {
-            let _ = tokio::time::timeout(Duration::from_millis(500), changes.changed()).await;
-            continue;
+        // Waiting for history (an hour being prepared) frees the slot.
+        if run.pending.len() < batch && !run.page_ready() {
+            run.slot = None;
         }
-        // A delivery that failed for good stops the replay (live pauses the
-        // subscription the same way).
-        if let Some(job) = &last
-            && let Some(error) = delivery_failed(engine, &account, job)?
-        {
-            return Err(fault_msg(
-                Kind::Program,
-                "delivery_failed",
-                &format!("execution {job} failed: {error}"),
-            )
-            .into());
-        }
-        run.check(engine)?;
         while run.pending.len() < batch && !matches!(run.source, Source::Done) {
             run.check(engine)?;
             run.fetch(engine).await?;
@@ -957,6 +1342,14 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
             return Ok(Outcome::Finished);
         }
         let deliveries = run.progress["deliveries"].as_u64().unwrap_or(0);
+        if run.progress["eventsDelivered"].as_u64().unwrap_or(0) >= limits.max_events {
+            return Err(fault_msg(
+                Kind::Limit,
+                "replay_event_limit",
+                &format!("A replay delivers at most {} events", limits.max_events),
+            )
+            .into());
+        }
         if deliveries >= limits.max_deliveries {
             return Err(fault_msg(
                 Kind::Limit,
@@ -968,14 +1361,59 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
             )
             .into());
         }
-        let taken = run.take(batch);
+        let mut taken = run.take(batch);
         let clock = taken.last().map_or(run.clock, |p| p.time);
-        let events: Vec<Value> = taken.iter().map(|p| p.event.clone()).collect();
-        let args = json!({"kind": "events", "subscription": run.request.name, "events": events,
+        let delivered = taken.iter().filter(|p| !p.gap).count() as u64;
+        // Inline deliveries never go back to the queue: their events move.
+        let events: Vec<Value> = if run.classic {
+            taken.iter().map(|p| p.event.clone()).collect()
+        } else {
+            std::mem::take(&mut taken)
+                .into_iter()
+                .map(|p| p.event)
+                .collect()
+        };
+        let mut args = json!({"kind": "events", "subscription": run.request.name, "events": null,
             "replay": {"id": id, "delivery": deliveries + 1, "clockMs": clock,
                 "sinceMs": run.request.since_ms, "untilMs": run.request.until_ms,
                 "simulated": true}});
-        let job_id = random_id();
+        // Moved in (`json!` would copy every event).
+        args["events"] = Value::Array(events);
+        let queued = if run.classic {
+            None
+        } else {
+            let job = Job::queued(
+                NewJob {
+                    id: Some(derived_id(&id, &format!("delivery:{}", deliveries + 1))),
+                    account: account.clone(),
+                    program: program.name.clone(),
+                    version: version.clone(),
+                    function: run.request.subscription.function.clone(),
+                    args: std::mem::take(&mut args),
+                    replay: Some(id.clone()),
+                    ..Default::default()
+                },
+                now_ms(),
+            );
+            run.count("deliveries", 1);
+            run.count("eventsDelivered", delivered);
+            since_checkpoint += 1;
+            match deliver_inline(engine, run, job, &program, &code, scale).await? {
+                Delivered::Done => continue,
+                // Children need records in the store: everything in memory
+                // goes there, and this replay goes on with queued jobs.
+                Delivered::NeedsJobs(job) => {
+                    // Queued jobs take their own slots.
+                    run.slot = None;
+                    run.checkpoint(engine, true)?;
+                    run.classic = true;
+                    Some(*job)
+                }
+            }
+        };
+        let job_id = queued
+            .as_ref()
+            .map_or_else(random_id, |j: &Job| j.id.clone());
         let options = engine.options.clone();
         let queued = engine.db.tx(|s| {
             let Some(mut record) = s.replay(&account, &id)? else {
@@ -984,30 +1422,54 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
             if record["status"] != "running" {
                 return Ok(false);
             }
-            policy::check_queue(s, &options, &account, 1)?;
-            s.put_job(&Job::queued(
-                NewJob {
-                    id: Some(job_id.clone()),
-                    account: account.clone(),
-                    program: record["program"].as_str().unwrap_or_default().to_string(),
-                    version: record["version"].as_str().unwrap_or_default().to_string(),
-                    function: run.request.subscription.function.clone(),
-                    args: args.clone(),
-                    replay: Some(id.clone()),
-                    ..Default::default()
-                },
-                now_ms(),
-            ))?;
-            run.count("deliveries", 1);
-            let delivered = taken.iter().filter(|p| !p.gap).count() as u64;
-            run.count("eventsDelivered", delivered);
+            if run.history_unrecorded > 0 {
+                s.measure_reads(&account, run.history_unrecorded)?;
+            }
+            match &queued {
+                Some(job) => {
+                    // The workflow of the delivery so far.
+                    if let Some(usage) =
+                        ReplayMemory::lock(&run.memory).workflows.get(&job.workflow)
+                    {
+                        s.charge_workflow(
+                            job,
+                            &crate::store::Charge {
+                                attempts: usage.attempts,
+                                cpu_ms: usage.cpu,
+                                read_bytes: usage.reads as i64,
+                                read_ms: usage.read_ms,
+                                output_bytes: usage.outputs,
+                            },
+                        )?;
+                    }
+                    s.put_job(job)?;
+                }
+                None => {
+                    policy::check_queue(s, &options, &account, 1)?;
+                    s.put_job(&Job::queued(
+                        NewJob {
+                            id: Some(job_id.clone()),
+                            account: account.clone(),
+                            program: program.name.clone(),
+                            version: version.clone(),
+                            function: run.request.subscription.function.clone(),
+                            args: args.clone(),
+                            replay: Some(id.clone()),
+                            ..Default::default()
+                        },
+                        now_ms(),
+                    ))?;
+                    run.count("deliveries", 1);
+                    run.count("eventsDelivered", delivered);
+                }
+            }
             merge_progress(&mut record, run);
             record["lastExecution"] = job_id.clone().into();
             s.put_replay(&account, &record)?;
             Ok(true)
         });
         match queued {
-            Ok(true) => {}
+            Ok(true) => run.history_unrecorded = 0,
             Ok(false) => return Ok(Outcome::Stopped),
             // The account's queue is full: wait for room, the delivery is retried.
             Err(Error::Fault(f)) if f.0.code == "service_capacity" => {
@@ -1020,6 +1482,7 @@ async fn run_replay(engine: &Arc<Engine>, run: &mut Run) -> Result<Outcome> {
             }
             Err(e) => return Err(e),
         }
+        run.last_execution = Some(job_id.clone());
         last = Some(job_id);
         engine.job_changed();
     }

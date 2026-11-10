@@ -47,6 +47,8 @@ import {
 export const LAG_MS = 30_000;
 /** Events per delivery, as `delivery_batch` of the service. */
 export const DELIVERY_BATCH = 32;
+/** Largest `batchSize` of a replay (`replay::MAX_BATCH` of the service). */
+export const REPLAY_MAX_BATCH = 1000;
 /** History items per source page of the service (`ReplayLimits::page`). */
 export const SOURCE_PAGE = 500;
 

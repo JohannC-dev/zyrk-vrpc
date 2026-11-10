@@ -225,7 +225,9 @@ Une requête n'attend jamais :
   `503 {"error":"replay_preparing","detail":{"hour":H,"retryAfterMs":N,"retryAfterSeconds":S}}`
   (en-tête `Retry-After: S` ; N ≈ 2000, plus quand la file est longue). Une
   page qui a déjà des items s'arrête à l'heure non prête (`nextCursor` sur
-  elle) ;
+  elle) ; une page qui a déjà lu des heures sans item (tokens calmes)
+  aussi, sans item : son `nextCursor` garde ces heures lues (sinon plus
+  d'heures calmes que le cache n'en garde ne finiraient jamais) ;
 - file pleine, ou déjà 2 fusions en cours :
   `429 {"error":"replay_busy","detail":{"retryAfterMs":N,"retryAfterSeconds":S}}` ;
 - préparation échouée : `502 {"error":"replay_prepare_failed","detail":{"message":...}}`,

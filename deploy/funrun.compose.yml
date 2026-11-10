@@ -79,17 +79,18 @@ services:
       # l'historique »). Per account: at once, started per 24 h; all accounts.
       FUNRUN_REPLAY_CONCURRENT: ${FUNRUN_REPLAY_CONCURRENT:-2}
       FUNRUN_REPLAY_PER_DAY: ${FUNRUN_REPLAY_PER_DAY:-24}
-      FUNRUN_REPLAY_GLOBAL: ${FUNRUN_REPLAY_GLOBAL:-4}
+      FUNRUN_REPLAY_GLOBAL: ${FUNRUN_REPLAY_GLOBAL:-3}
       # Executions of all the replays of one account at once (< FUNRUN_ACCOUNT_PARALLEL).
       FUNRUN_REPLAY_PARALLEL: ${FUNRUN_REPLAY_PARALLEL:-2}
       # Longest window (ms): one token or a list; every token.
       FUNRUN_REPLAY_MAX_WINDOW_MS: ${FUNRUN_REPLAY_MAX_WINDOW_MS:-86400000}
       FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS: ${FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS:-3600000}
       FUNRUN_REPLAY_MAX_MINTS: ${FUNRUN_REPLAY_MAX_MINTS:-100}
-      # One replay: CPU of its executions (ms), reads (MiB), deliveries.
+      # One replay: CPU of its executions (ms), reads (MiB), deliveries, events.
       FUNRUN_REPLAY_CPU_MS: ${FUNRUN_REPLAY_CPU_MS:-600000}
       FUNRUN_REPLAY_READ_MB: ${FUNRUN_REPLAY_READ_MB:-8192}
-      FUNRUN_REPLAY_MAX_DELIVERIES: ${FUNRUN_REPLAY_MAX_DELIVERIES:-50000}
+      FUNRUN_REPLAY_MAX_DELIVERIES: ${FUNRUN_REPLAY_MAX_DELIVERIES:-250000}
+      FUNRUN_REPLAY_MAX_EVENTS: ${FUNRUN_REPLAY_MAX_EVENTS:-10000000}
       # Longest wait for token-api to prepare one page of history (ms).
       FUNRUN_REPLAY_SOURCE_WAIT_MS: ${FUNRUN_REPLAY_SOURCE_WAIT_MS:-1800000}
       # --- History export for local runs (zyrk export). Per account and UTC

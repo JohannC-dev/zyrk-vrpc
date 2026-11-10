@@ -87,13 +87,26 @@ async fn the_service_replay_delivers_the_local_runners_deliveries() {
         s.history_sealed_until = f["sealedUntilMs"].as_i64();
     }
     let mut got = serde_json::Map::new();
-    for (name, trigger) in f["subscriptions"].as_object().unwrap() {
+    let sizes: Vec<Value> = std::iter::once(Value::Null)
+        .chain(f["batchSizes"].as_array().cloned().unwrap_or_default())
+        .collect();
+    let runs = f["subscriptions"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .flat_map(|(name, trigger)| sizes.iter().map(move |size| (name, trigger, size)));
+    for (name, trigger, size) in runs {
+        let name = match size {
+            Value::Null => name.clone(),
+            size => format!("{name}@{size}"),
+        };
         let r = funrun::replay::start(
             &h.engine,
             "alice",
             "p",
             json!({"subscription": {"function": "on", "trigger": trigger},
-                "sinceMs": f["sinceMs"], "untilMs": f["untilMs"], "speed": "max"}),
+                "sinceMs": f["sinceMs"], "untilMs": f["untilMs"], "speed": "max",
+                "batchSize": size}),
         )
         .expect("replay starts");
         let id = r["id"].as_str().unwrap().to_string();
@@ -119,7 +132,7 @@ async fn the_service_replay_delivers_the_local_runners_deliveries() {
                     normalize(&j.result.unwrap())
                 })
                 .collect();
-        got.insert(name.clone(), Value::Array(deliveries));
+        got.insert(name, Value::Array(deliveries));
     }
     assert_eq!(
         Value::Object(got),

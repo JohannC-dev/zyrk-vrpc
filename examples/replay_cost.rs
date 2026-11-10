@@ -8,6 +8,9 @@
 //! needs tokens (not `all`).
 //!
 //!   cargo run --release --example replay_cost -- STORE SINCE_MS UNTIL_MS (MINT|top:N|all) [price]
+//!
+//! `REPLAY_DUMP=FILE` also writes every page, one JSON per line (the input
+//! of funrun's `replay_bench`).
 use anyhow::{Result, bail};
 use serde_json::Value;
 use std::{collections::HashMap, path::Path, thread, time::Duration, time::Instant};
@@ -36,6 +39,9 @@ fn poll(
                 };
                 if !matches!(a.code, "replay_preparing" | "replay_busy") {
                     return Err(e);
+                }
+                if waited.as_secs().is_multiple_of(30) && waited.subsec_millis() < 250 {
+                    eprintln!("waiting {:?}: {} {}", waited, a.code, a.detail);
                 }
                 // Polled faster than advised: the measure is the point here.
                 let ms = a.detail["retryAfterMs"].as_u64().unwrap_or(1000).min(250);
@@ -111,6 +117,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     p.insert("limit".into(), "1000".into());
+    let mut dump = match std::env::var("REPLAY_DUMP") {
+        Ok(path) => Some(std::io::BufWriter::new(std::fs::File::create(path)?)),
+        Err(_) => None,
+    };
     let (mut items, mut pages, mut prepare_ms, mut blocks) = (0u64, 0u64, 0.0, 0u64);
     let mut first_page_ms = None;
     let mut fallback = 0u64;
@@ -121,6 +131,11 @@ fn main() -> Result<()> {
         let (r, w) = poll(replay::events, &mut s, &p)?;
         waited += w;
         pages += 1;
+        if let Some(d) = &mut dump {
+            use std::io::Write;
+            serde_json::to_writer(&mut *d, &r)?;
+            d.write_all(b"\n")?;
+        }
         for i in r["items"].as_array().into_iter().flatten() {
             let o = &i["order"];
             let Some(tx) = o["txIndex"].as_u64() else {

@@ -328,8 +328,8 @@ export default defineProgram({
   In tests: `import { runLocal, LocalRunner } from "@johannc-dev/zyrk/local"`;
   `await runLocal("prog.ts", "fn", args, { data: "data/", state: {}, storage: "memory" })`
   → `{status, result, resultText, error, logs, emits, executions, warnings}`;
-  `runner.replay({ subscription, sinceMs, untilMs })` → `{runs, state, emits, progress}`,
-  deliveries as the service's replays (32 events, `replay` field, gaps,
+  `runner.replay({ subscription, sinceMs, untilMs, batchSize? })` → `{runs, state, emits, progress}`,
+  deliveries as the service's replays (32 events or `batchSize`, `replay` field, gaps,
   `orderFallback`, isolated state that starts empty). Identical to the
   service: the sandbox bootstrap, batches byte for byte when the read uses
   the exported window and options, read errors, state/jobs/subscriptions/output/op
@@ -411,6 +411,9 @@ In code: `ctx.subscriptions.replay({subscription, sinceMs, untilMs, mints?})`.
   the trades of their line. Unknown chain position: provider order and
   `orderFallback: true` on the event.
 - Deliveries as live: ≤ 32 events (`interval`: one tick each), one at a time, replay-local `publishSeq`,
+  or up to `batchSize` events (optional, 1..1000, not for `interval`; argument,
+  output and op limits × ⌈batchSize/32⌉, CPU/wall/memory unchanged; live never
+  sends more than 32),
   `gap` events (`history_gap`, `retention`, `not_sealed`, with `fromMs`/`toMs`),
   plus `replay: {id, delivery, clockMs, sinceMs, untilMs, simulated: true}`.
   Use `deliveryNow(delivery)` for the time (simulated clock, never goes
@@ -421,14 +424,24 @@ In code: `ctx.subscriptions.replay({subscription, sinceMs, untilMs, mints?})`.
   private copy that starts empty; `ctx.subscriptions.*` fails with
   `replay_isolated`. A delivery that fails for good stops the replay
   (`delivery_failed`).
+- Each delivery is still a normal execution (fresh context, same limits,
+  retries), run by the replay itself: state, emits and results are kept in
+  memory and written in batches (at most 1 s late on `/executions`, `/emits`,
+  `progress`). Execution ids are derived from the replay. A delivery that calls
+  `ctx.jobs.start`/`wait`/`result` restarts as a queued job (its emits dropped,
+  `ctx.storage` writes before the call happen twice) and the replay goes on
+  that way, slower.
 - Replay jobs (and their children) see only that replay's executions and
   share 2 of the account's 8 execution slots. `cancel` → `cancelling` (slot
   kept) until the replay really stops, then `cancelled`.
 - Quotas per account: 2 running, 24 per 24 h, 10 min of CPU and 8 GiB of reads
-  per replay, 50 000 deliveries; CPU and reads count in `/v1/functions/measurements`.
-- Speed (measured, empty function): ~2 600 events/s for one active token
-  (~7 simulated hours per minute), ~2 400/s for 100 tokens, ~1 750/s for every
-  token (~8 min per hour).
+  per replay, 250 000 deliveries, 10 million events; 3 replays at once on the
+  service; CPU and reads count in `/v1/functions/measurements`.
+- Speed (measured on real hours, history already prepared): ~15 000 events/s
+  with live's 32-event batches (an hour of every token in ~1 min with an empty
+  function, ~2 min with a copy-trading bot), ~22 000/s with `batchSize: 1000`.
+  An hour never replayed before first waits for token-api to prepare it
+  (~2 min for every token).
 
 ## Health
 

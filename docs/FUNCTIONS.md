@@ -857,6 +857,7 @@ const r = await client.replay("bot", {
   sinceMs: Date.parse("2026-11-07T04:00:00Z"),
   untilMs: Date.parse("2026-11-07T06:00:00Z"),
   speed: "max",
+  // batchSize: 1000,                       // facultatif : lots plus gros que le direct
 });
 await client.replayStatus(r.id);            // statut, progression, usage
 await client.replayExecutions(r.id);        // exécutions (résultats), 100 par page
@@ -899,6 +900,32 @@ déclencheurs sont **ceux du direct** (même classement, même fenêtre glissant
 de `volume`, qui repart après un `gap` comme après une perte en direct ; même
 moteur de prix pour `priceVariation`, recréé pour le replay).
 
+**Lots plus gros (`batchSize`, facultatif).** `batchSize: N` (1 à 1 000)
+livre jusqu'à N événements par livraison au lieu de 32 : même ordre, mêmes
+`gap`, mêmes objets, seulement coupés en lots plus longs (le direct n'envoie
+jamais plus de 32 événements). Les limites qui suivent le nombre
+d'événements sont multipliées par k = ⌈N / 32⌉ pour ces livraisons :
+arguments (32 Kio × k), sortie (résultat, logs, `emit` : 64 Kio × k) et
+opérations `ctx` (10 000 × k) ; le CPU, la durée et la mémoire d'une
+exécution restent ceux du direct (une fonction lourde doit garder des lots
+plus petits). Pas pour `interval` (un tick par livraison). Sans `batchSize`, les lots sont ceux du direct. Le lanceur local
+accepte la même option (`runner.replay({ …, batchSize })`).
+
+**Exécution.** Le pilote du replay exécute lui-même ses livraisons, une à la
+fois, dans une des places de replay du compte (voir les quotas), sans passer
+par la file d'attente : chaque livraison reste une exécution ordinaire
+(nouveau contexte, mêmes limites, même budget, mêmes nouvelles tentatives
+sur une panne d'infrastructure, même échec définitif), mais son état
+(`ctx.state` du replay), ses `ctx.emit` et son résultat sont gardés en
+mémoire et écrits **par lots**, au plus toutes les secondes (ou toutes les
+1 024 livraisons) et à la fin. L'identifiant d'exécution d'une livraison est
+dérivé du replay et de son numéro. Si une livraison appelle
+`ctx.jobs.start`, `ctx.jobs.wait` ou `ctx.jobs.result`, qui ont besoin
+d'exécutions enregistrées, cette tentative s'arrête sans rien valider (ses
+`emit` sont retirés), l'état et les livraisons précédentes sont écrits, et
+la livraison est **relancée comme travail en file** ; le replay continue
+ainsi jusqu'à la fin (plus lentement, une écriture par livraison).
+
 **Ce qui diffère du direct.**
 
 - Horloge simulée : `replay.clockMs` est l'horloge du dernier événement de la
@@ -926,6 +953,17 @@ moteur de prix pour `priceVariation`, recréé pour le replay).
   pas de replay de prix sur tous les tokens). La réception simulée est
   l'horodatage.
 - Heures scellées seulement : l'heure ouverte n'est pas rejouée (`not_sealed`).
+- Écritures groupées : `/executions`, `/emits`, `progress` et `usage` avancent
+  par lots (au plus une seconde de retard) ; un redémarrage perd au plus la
+  dernière seconde, et le replay échoue de toute façon (`service_restarted`).
+- Une livraison n'occupe pas la file d'attente du compte : `service_capacity`
+  (file pleine) ne la retarde pas ; elle attend une place d'exécution.
+- Une livraison qui passe en file (premier `ctx.jobs.start`, `wait` ou
+  `result`) refait son début : ce qu'elle a écrit dans `ctx.storage` avant cet
+  appel est écrit deux fois, et son CPU compte deux fois.
+- Un changement de `stateVersion` du programme arrête le replay
+  (`state_version_changed`) au prochain lot d'écritures, pas sur la livraison
+  qui suit le déploiement.
 
 **Isolation.** Un replay ne déclenche **aucun webhook** (`ctx.webhook.send`
 fait les mêmes vérifications qu'en direct puis répond `{ id: null, seq: null,
@@ -945,8 +983,10 @@ répond `execution_not_found`, et inversement.
 **Annulation.** `cancel` passe le replay à `cancelling` et annule ses
 exécutions ; il garde sa place dans les quotas tant que son pilote n'est pas
 réellement arrêté (au plus une page d'historique en cours), puis `cancelled`.
-L'annulation et le budget de lecture sont vérifiés avant chaque page
-d'historique et entre ses nouvelles tentatives.
+L'annulation arrête aussi la livraison en cours. L'annulation et le budget de
+lecture sont vérifiés avant chaque page d'historique (la page suivante est lue
+pendant les livraisons) et entre ses nouvelles tentatives, le budget CPU et de
+lecture avant chaque livraison.
 
 **Erreurs.** Une livraison qui échoue définitivement arrête le replay
 (`delivery_failed`, comme le direct met l'abonnement en pause). Un redémarrage
@@ -958,7 +998,7 @@ de funrun arrête les replays en cours (`service_restarted`) : les relancer.
 | --- | --- | --- |
 | replays en cours par compte | 2 | `FUNRUN_REPLAY_CONCURRENT` |
 | replays lancés par compte sur 24 h | 24 | `FUNRUN_REPLAY_PER_DAY` |
-| replays en cours, tous comptes | 4 | `FUNRUN_REPLAY_GLOBAL` |
+| replays en cours, tous comptes | 3 | `FUNRUN_REPLAY_GLOBAL` |
 | exécutions en parallèle de tous les replays d'un compte (livraisons et sous-travaux) | 2 | `FUNRUN_REPLAY_PARALLEL` |
 | attente de préparation de l'historique, par page | 30 min | `FUNRUN_REPLAY_SOURCE_WAIT_MS` |
 | fenêtre (token ou liste) | 24 h | `FUNRUN_REPLAY_MAX_WINDOW_MS` |
@@ -966,14 +1006,20 @@ de funrun arrête les replays en cours (`service_restarted`) : les relancer.
 | tokens de `mints` | 100 | `FUNRUN_REPLAY_MAX_MINTS` |
 | CPU des exécutions d'un replay | 10 min | `FUNRUN_REPLAY_CPU_MS` |
 | lectures d'un replay (historique rejoué + lectures des fonctions) | 8 Gio | `FUNRUN_REPLAY_READ_MB` |
-| livraisons d'un replay | 50 000 | `FUNRUN_REPLAY_MAX_DELIVERIES` |
+| livraisons d'un replay | 250 000 | `FUNRUN_REPLAY_MAX_DELIVERIES` |
+| événements livrés par un replay (hors `gap`) | 10 000 000 | `FUNRUN_REPLAY_MAX_EVENTS` |
 
 Le CPU et les lectures des exécutions d'un replay comptent dans les mesures du
 compte (`/v1/measurements`) comme toute exécution, l'historique rejoué aussi
 (`readBytes`). Chaque livraison est une exécution ordinaire (budget par
 exécution). Toutes les exécutions des replays d'un compte, sous-travaux
 compris, partagent `FUNRUN_REPLAY_PARALLEL` (2) des 8 places du compte : il en
-reste toujours au moins 6 au direct.
+reste toujours au moins 6 au direct. Un replay garde sa place d'une
+livraison à la suivante tant que l'historique est prêt, et la rend quand il
+attend token-api. Les vraies bornes d'un long replay sont son CPU (10 min) et
+ses lectures (8 Gio, soit ~4,5 millions d'événements réels de ~1,9 Ko) ; les
+plafonds de livraisons et d'événements bornent le travail fixe par livraison
+et par événement (de l'ordre de la minute à la vitesse mesurée ci-dessous).
 
 **Coût mesuré** (heure réelle 2026-11-07 04:00, 812 567 lignes, `order.t2`
 calculé ; 12 cœurs). Lecture (token-api, `examples/replay_cost.rs`) :
@@ -984,10 +1030,24 @@ calculé ; 12 cœurs). Lecture (token-api, `examples/replay_cost.rs`) :
 | 100 tokens les plus actifs | 571 007 | 76 s | 7 490 | 0,8 |
 | tous les tokens | 832 535 | 241 s | 3 450 | 0,25 |
 
-Livraison (funrun, bac à sable de test, fonction vide) : 3 550 événements/s
-(111 livraisons/s de 32). Bout à bout, sans le CPU de la fonction : environ
-2 600 événements/s pour 1 token (~7 h simulées/min), 2 400 pour 100 tokens
-(~0,25 h/min), 1 750 pour tous les tokens (~8 min par heure). Préparer une
+Livraison (funrun, vrai bac à sable, vraies heures du 2026-11-06/07 lues
+d'avance depuis token-api, `crates/funrun/tests/replay_bench.rs` ; fonction
+vide, ou « copie » : état par token, une décision `emit` par achat suivi ;
+12 cœurs) :
+
+| Portée | Événements | vide, lots de 32 | copie, lots de 32 | vide, `batchSize: 1000` | copie, `batchSize: 1000` |
+| --- | --- | --- | --- | --- | --- |
+| 1 token actif × 24 h | 53 985 | 3,3 s (16 500/s) | 3,6 s (15 200/s) | 2,3 s (23 400/s) | 2,3 s (23 900/s) |
+| 100 tokens × 1 h | 570 907 | 35 s (16 500/s) | 67 s (8 600/s) | 27 s (21 300/s) | 44 s (13 000/s) |
+| tous les tokens × 1 h | 830 991 | 57 s (14 500/s) | 108 s (7 700/s) | 38 s (22 100/s) | 53 s (15 800/s) |
+
+Un replay en cours occupe environ 1 cœur du service (lecture JSON des pages,
+classement, envoi) et 0,8 cœur du bac à sable du compte. Un événement réel
+pèse ~1,9 Ko de JSON : le coût restant est surtout le JSON (pages lues,
+arguments envoyés au bac à sable, `JSON.parse` dans la fonction) et, par
+livraison, un contexte neuf (~1 ms). Sur une heure jamais préparée, la
+lecture côté token-api (tableau précédent, préparation comprise) devient la
+limite pour 100 tokens et tous les tokens. Préparer une
 heure de tous les tokens lit ~1 400 blocs (l'heure et ses deux voisines, qui
 peuvent contenir des lignes de la fenêtre) en ~200 s sur un cœur, écrit
 ~140 Mo de fichiers temporaires compressés et tient sous ~300 Mo de mémoire.
@@ -1004,7 +1064,7 @@ local doit produire les mêmes livraisons à partir des données exportées :
 mêmes objets d'événement (opération JSON de l'API, `id` = `hour:line:op`,
 `publishSeq` 1, 2, 3… propre au replay), même ordre (heure par heure, chain
 order puis ordre fournisseur, événement de pool en `op` 65535 après les trades
-de sa ligne), mêmes lots (32), mêmes `gap` (`history_gap`, `retention`,
+de sa ligne), mêmes lots (32, ou `batchSize`), mêmes `gap` (`history_gap`, `retention`,
 `not_sealed`, `fromMs`/`toMs`), même champ `replay` (`clockMs` = heure du
 dernier événement) et `orderFallback`, même règle du volume depuis la création
 (connu seulement pour les tokens créés dans la fenêtre) et état isolé qui

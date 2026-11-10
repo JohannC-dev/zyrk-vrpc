@@ -133,6 +133,17 @@ pub struct WorkflowUsage {
     pub read_ms: f64,
 }
 
+impl WorkflowUsage {
+    /// [`Store::charge_workflow`] in memory.
+    pub fn add(&mut self, c: &Charge) {
+        self.attempts += c.attempts;
+        self.cpu += c.cpu_ms;
+        self.reads = (self.reads as i64 + c.read_bytes).max(0) as u64;
+        self.outputs += c.output_bytes;
+        self.read_ms += c.read_ms;
+    }
+}
+
 /// Added to a workflow's usage; negative `cpu_ms`, `read_bytes` and
 /// `read_ms` refund a reservation.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -198,6 +209,12 @@ impl Db {
         self.lock().conn.execute_batch(sql)?;
         Ok(())
     }
+}
+
+/// A `replay_emits` row: what a replay job's `ctx.emit` writes.
+pub fn replay_emit_body(job: &Job, kind: &str, data: Value, created: i64) -> Value {
+    json!({"kind": kind, "executionId": job.id, "function": job.function,
+        "attempt": job.attempt, "createdAt": created, "data": data})
 }
 
 /// `YYYY-MM-DD` (UTC) of a millisecond timestamp.
@@ -938,14 +955,13 @@ impl Store {
     /// to its replay (`replay_emits`), never to the stream.
     pub fn emit(&self, job: &Job, kind: &str, data: Value) -> Result<()> {
         let created = now_ms();
-        if let Some(replay) = &job.replay {
-            let event = json!({"kind": kind, "executionId": job.id, "function": job.function,
-                "attempt": job.attempt, "createdAt": created, "data": data});
-            self.conn.execute(
-                "INSERT INTO replay_emits(account,replay,created,body) VALUES(?,?,?,?)",
-                params![job.account, replay, created, event.to_string()],
-            )?;
-            return Ok(());
+        if job.replay.is_some() {
+            let event = replay_emit_body(job, kind, data, created);
+            return self.replay_emits_insert(
+                &job.account,
+                job.replay.as_deref().unwrap_or_default(),
+                &[(created, event)],
+            );
         }
         let event = json!({
             "kind": kind,
@@ -1897,6 +1913,22 @@ impl Store {
                 .execute("DELETE FROM replay_emits WHERE replay=?", params![id])?;
             self.conn
                 .execute("DELETE FROM replays WHERE id=?", params![id])?;
+        }
+        Ok(())
+    }
+
+    /// Appends `replay_emits` rows of a replay, in order.
+    pub fn replay_emits_insert(
+        &self,
+        account: &str,
+        replay: &str,
+        rows: &[(i64, Value)],
+    ) -> Result<()> {
+        let mut stmt = self.conn.prepare_cached(
+            "INSERT INTO replay_emits(account,replay,created,body) VALUES(?,?,?,?)",
+        )?;
+        for (created, body) in rows {
+            stmt.execute(params![account, replay, created, body.to_string()])?;
         }
         Ok(())
     }

@@ -481,13 +481,8 @@ async fn a_cancelled_replay_stops_and_cancels_its_execution() {
     )
     .await;
     let id = r["id"].as_str().unwrap();
-    for _ in 0..200 {
-        h.engine.tick().await;
-        if jobs(&h, id).iter().any(|j| j.status == JobStatus::Running) {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // Inline deliveries: the first one (400 ms) is running.
+    tokio::time::sleep(Duration::from_millis(150)).await;
     let cancelled = funrun::replay::cancel(&h.engine, "alice", id)
         .unwrap()
         .unwrap();
@@ -499,6 +494,7 @@ async fn a_cancelled_replay_stops_and_cancels_its_execution() {
     let all = jobs(&h, id);
     assert_eq!(all.len(), 1, "no delivery after the cancel");
     assert_eq!(all[0].status, JobStatus::Cancelled);
+    assert_eq!(record(&h, id)["progress"]["deliveries"], 1);
     assert_eq!(record(&h, id)["status"], "cancelled");
     h.close().await;
 }
@@ -840,5 +836,122 @@ async fn gaps_follow_a_monotone_clock_when_times_are_out_of_order() {
         "the gap after the 3 s trade"
     );
     assert_eq!(d.last().unwrap()["replay"]["clockMs"], T0 + 6_000);
+    h.close().await;
+}
+
+/// Counts deliveries in state, emits the count, and starts a child at the
+/// third: the replay goes on with queued jobs from there, with the state of
+/// the inline deliveries.
+fn counter() -> String {
+    program(json!({
+        "count": [
+            op_as("StateGet", json!({"key": "n"}), "n"),
+            {"if": {"$eq": [var("n"), null]}, "then": [{"let": "m", "value": 1}],
+                "else": [{"let": "m", "value": {"$add": [var("n"), 1]}}]},
+            op("StateSet", json!({"key": "n", "value": var("m")})),
+            op("Emit", json!({"value": var("m")})),
+            {"if": {"$eq": [var("m"), 3]}, "then": [
+                op("JobStart", json!({"function": "child", "args": null})),
+            ]},
+            ret(json!({"n": var("m"), "events": {"$len": arg("events")}})),
+        ],
+        "child": [ret(json!(null))],
+        "flaky": [{"crashIfAttempt": 1}, ret(json!("ok"))],
+    }))
+}
+
+#[tokio::test]
+async fn inline_deliveries_hand_their_state_to_queued_jobs() {
+    let h = Harness::new();
+    h.deploy_ok("alice", "p", &counter()).await;
+    h.upstream.state().history = (1..=5).map(|n| trade(n, A, true)).collect();
+    let (since, until) = window();
+    let r = start(
+        &h,
+        json!({"subscription": {"function": "count", "trigger": {"kind": "trade", "mint": A}},
+            "sinceMs": since, "untilMs": until, "batchSize": 1}),
+    )
+    .await;
+    let id = r["id"].as_str().unwrap().to_string();
+    let done = finish(&h, &id).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert_eq!(done["progress"]["deliveries"], 5);
+    let all = jobs(&h, &id);
+    let deliveries: Vec<Value> = all
+        .iter()
+        .filter(|j| j.function == "count")
+        .map(|j| {
+            assert_eq!(j.status, JobStatus::Succeeded, "{j:?}");
+            j.result.clone().unwrap()
+        })
+        .collect();
+    assert_eq!(
+        deliveries,
+        (1..=5)
+            .map(|n| json!({"n": n, "events": 1}))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(all.iter().filter(|j| j.function == "child").count(), 1);
+    // The inline attempt stopped at `ctx.jobs.start` left no emit behind.
+    let emits = h.db.read(|s| s.replay_emits("alice", &id, 0, 100)).unwrap();
+    assert_eq!(
+        emits.iter().map(|e| e["data"].clone()).collect::<Vec<_>>(),
+        (1..=5).map(|n| json!(n)).collect::<Vec<_>>()
+    );
+    let owner = funrun::replay::state_owner("p", &id);
+    assert_eq!(
+        h.db.read(|s| s.state_get("alice", &owner, "n")).unwrap(),
+        Some(json!(5))
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn inline_deliveries_persist_their_state_and_retry_outages() {
+    let h = Harness::with(|o| o.account.retry_backoff_ms = 10);
+    h.deploy_ok("alice", "p", &counter()).await;
+    h.upstream.state().history = (1..=2).map(|n| trade(n, A, true)).collect();
+    let (since, until) = window();
+    let r = start(
+        &h,
+        json!({"subscription": {"function": "flaky", "trigger": {"kind": "trade", "mint": A}},
+            "sinceMs": since, "untilMs": until}),
+    )
+    .await;
+    let done = finish(&h, r["id"].as_str().unwrap()).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let all = jobs(&h, r["id"].as_str().unwrap());
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].attempt, 2, "the sandbox crash was retried");
+    assert_eq!(all[0].result, Some(json!("ok")));
+    assert_eq!(done["usage"]["attempts"], 2);
+    // Larger batches are opt-in and bounded.
+    let r = funrun::replay::start(
+        &h.engine,
+        "alice",
+        "p",
+        json!({"subscription": {"function": "flaky", "trigger": {"kind": "trade", "mint": A}},
+            "sinceMs": since, "untilMs": until, "batchSize": 1001}),
+    );
+    assert!(r.unwrap_err().to_string().contains("batchSize"));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_events_a_replay_delivers_are_bounded() {
+    let h = Harness::with(|o| o.replay.max_events = 40);
+    h.deploy_ok("alice", "p", &code()).await;
+    h.upstream.state().history = (1..=100).map(|n| trade(n, A, true)).collect();
+    let (since, until) = window();
+    let r = start(
+        &h,
+        json!({"subscription": sub(json!({"kind": "trade", "mint": A})),
+            "sinceMs": since, "untilMs": until}),
+    )
+    .await;
+    let done = finish(&h, r["id"].as_str().unwrap()).await;
+    assert_eq!(done["error"]["code"], "replay_event_limit", "{done}");
+    assert_eq!(done["progress"]["eventsDelivered"], 64);
+    assert_eq!(done["limits"]["maxEvents"], 40);
     h.close().await;
 }

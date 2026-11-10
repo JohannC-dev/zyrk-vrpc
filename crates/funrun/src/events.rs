@@ -133,7 +133,7 @@ pub(crate) fn classify_page(
                     if mint.as_deref().is_none_or(|m| m == event.mint())
                         && kinds.as_ref().is_none_or(|k| k.iter().any(|w| w == kind)) =>
                 {
-                    vec![json!({"kind": "poolEvent", "event": event.operation()})]
+                    vec![tagged("poolEvent", "event", event.into_operation())]
                 }
                 _ => vec![],
             },
@@ -153,7 +153,7 @@ pub(crate) fn classify_page(
                 }
             },
             (_, Some(kind), None) if matches(trigger, &event) => {
-                vec![json!({"kind": kind, "operation": event.operation()})]
+                vec![tagged(kind, "operation", event.into_operation())]
             }
             _ => vec![],
         };
@@ -168,6 +168,14 @@ pub(crate) fn classify_page(
         items.last_mut().expect("run item").1.push(gap);
     }
     items
+}
+
+/// `{"kind": kind, field: value}`, `value` moved (`json!` would copy it).
+fn tagged(kind: &str, field: &str, value: Value) -> Value {
+    let mut object = serde_json::Map::with_capacity(2);
+    object.insert("kind".into(), kind.into());
+    object.insert(field.into(), value);
+    Value::Object(object)
 }
 
 fn trigger_kind(trigger: &Trigger) -> Option<&'static str> {

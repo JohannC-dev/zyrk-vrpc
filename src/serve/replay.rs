@@ -940,6 +940,14 @@ pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
         let job = hour_job(s, hour, mints.as_ref(), &scope)?;
         let prep = match pool.hour(job, items.is_empty()) {
             Ok(prep) => prep,
+            // Hours read already, without items (the tokens were quiet):
+            // a page without items whose cursor keeps them read. Waiting
+            // instead would read them again, and more such hours than the
+            // cache keeps would never end.
+            Err(_) if items.is_empty() && n > 0 => {
+                next = Some(json!({"h": hour, "k": null}));
+                break;
+            }
             Err(e) if items.is_empty() => {
                 // Waiting anyway: the following hour too, if the pool idles.
                 if let Some(&h) = todo.get(n + 1) {

@@ -23,10 +23,20 @@ pub fn row(line: u64, buy: bool) -> Value {
 }
 /// A store of one hour (one row per block, without `wallets.t2`: wallet reads
 /// scan every block until `with_wallet_files`).
+#[allow(dead_code)]
 pub fn fixture(rows: &[Value]) -> Result<tempfile::TempDir> {
+    store(rows, false)
+}
+
+/// [`fixture`] with each row in the hour of its `timestamp` (several hours).
+#[allow(dead_code)]
+pub fn fixture_hours(rows: &[Value]) -> Result<tempfile::TempDir> {
+    store(rows, true)
+}
+
+fn store(rows: &[Value], by_time: bool) -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
-    let hdir = dir.path().join("hours/2027-01-15-08");
-    fs::create_dir_all(&hdir)?;
+    fs::create_dir_all(dir.path().join("hours"))?;
     fs::create_dir_all(dir.path().join("live/sealed"))?;
     fs::write(dir.path().join("report.json"), r#"{"format":"THP2"}"#)?;
     fs::write(
@@ -57,38 +67,62 @@ pub fn fixture(rows: &[Value]) -> Result<tempfile::TempDir> {
         db.execute("INSERT INTO keys VALUES(?1,?2)", params![bytes, i as u32])?;
     }
     fs::write(dir.path().join("addrs.bin"), addrs)?;
-    let mut blocks = Vec::new();
-    let mut sigs = Vec::new();
-    let mut tokens: BTreeMap<String, (Vec<u8>, Curves)> = BTreeMap::new();
-    for (i, row) in rows.iter().enumerate() {
-        let (reduced, sig) = history::reduce(row.clone())?;
-        let compressed = zstd::stream::encode_all(packed2::encode(&[reduced])?.as_slice(), 3)?;
-        db.execute(
-            "INSERT INTO blocks VALUES(?1,?2,?3,?4,1,?2)",
-            params![HOUR, i as u32, blocks.len(), compressed.len()],
-        )?;
-        blocks.extend(compressed);
-        sigs.extend(sig);
-        let entry = tokens
-            .entry(row["mint"].as_str().unwrap().into())
-            .or_default();
-        for x in [HOUR.rem_euclid(24) as u128, i as u128, 0, 1] {
-            packed2::uint(&mut entry.0, x);
+    // Rows grouped by hour (one hour directory each), in order; without
+    // rows, one empty hour.
+    let mut by_hour: BTreeMap<i64, Vec<&Value>> = BTreeMap::from([(HOUR, Vec::new())]);
+    for row in rows {
+        let hour = match row["timestamp"].as_i64() {
+            Some(t) if by_time => t.div_euclid(3_600_000),
+            _ => HOUR,
+        };
+        by_hour.entry(hour).or_default().push(row);
+    }
+    if by_time {
+        by_hour.retain(|h, r| *h == HOUR && rows.is_empty() || !r.is_empty());
+    }
+    for (hour, rows) in by_hour {
+        let name = token_history::thp2::hour_name(hour * 3_600_000);
+        let hdir = dir.path().join("hours").join(&name);
+        fs::create_dir_all(&hdir)?;
+        let mut blocks = Vec::new();
+        let mut sigs = Vec::new();
+        let mut tokens: BTreeMap<String, (Vec<u8>, Curves)> = BTreeMap::new();
+        for (i, row) in rows.iter().enumerate() {
+            let (reduced, sig) = history::reduce((*row).clone())?;
+            let compressed = zstd::stream::encode_all(packed2::encode(&[reduced])?.as_slice(), 3)?;
+            db.execute(
+                "INSERT INTO blocks VALUES(?1,?2,?3,?4,1,?2)",
+                params![hour, i as u32, blocks.len(), compressed.len()],
+            )?;
+            blocks.extend(compressed);
+            sigs.extend(sig);
+            let entry = tokens
+                .entry(row["mint"].as_str().unwrap().into())
+                .or_default();
+            for x in [hour.rem_euclid(24) as u128, i as u128, 0, 1] {
+                packed2::uint(&mut entry.0, x);
+            }
+            entry.1.add_row(row);
         }
-        entry.1.add_row(row);
-    }
-    db.execute(
-        "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,'2027-01-15-08',?2,?2,?3,?4,'fixture')",
-        params![HOUR, rows.len(), blocks.len(), sigs.len()],
-    )?;
-    for (mint, (b, c)) in tokens {
         db.execute(
-            token_history::thp2::TOKEN_DAYS_INSERT,
-            params![ids[&mint], HOUR / 24, HOUR % 24, b, c.encode()?],
+            "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,?3,?3,?4,?5,'fixture')",
+            params![hour, name, rows.len(), blocks.len(), sigs.len()],
         )?;
+        for (mint, (b, c)) in tokens {
+            db.execute(
+                token_history::thp2::TOKEN_DAYS_INSERT,
+                params![
+                    ids[&mint],
+                    hour.div_euclid(24),
+                    hour.rem_euclid(24),
+                    b,
+                    c.encode()?
+                ],
+            )?;
+        }
+        fs::write(hdir.join("blocks.t2"), blocks)?;
+        fs::write(hdir.join("sigs.bin"), sigs)?;
     }
-    fs::write(hdir.join("blocks.t2"), blocks)?;
-    fs::write(hdir.join("sigs.bin"), sigs)?;
     Ok(dir)
 }
 #[allow(dead_code)]

@@ -220,6 +220,7 @@ async fn main() {
     replay.cpu_ms = number("FUNRUN_REPLAY_CPU_MS", replay.cpu_ms);
     replay.read_bytes = number("FUNRUN_REPLAY_READ_MB", replay.read_bytes >> 20) << 20;
     replay.max_deliveries = number("FUNRUN_REPLAY_MAX_DELIVERIES", replay.max_deliveries);
+    replay.max_events = number("FUNRUN_REPLAY_MAX_EVENTS", replay.max_events);
     replay.parallel = number("FUNRUN_REPLAY_PARALLEL", replay.parallel);
     replay.source_wait_ms = number("FUNRUN_REPLAY_SOURCE_WAIT_MS", replay.source_wait_ms);
     let account = &mut options.account;
