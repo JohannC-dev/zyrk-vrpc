@@ -444,7 +444,11 @@ const u = await area.usage(); // usedBytes, committedBytes, reservedBytes, uncer
 
 - **Clés** : 1 à 512 octets UTF-8, sans caractère de contrôle. `/` n'est qu'un
   caractère (pratique pour les préfixes) : une clé n'est jamais un chemin de
-  fichier. Page suivante de `list` : `{ after: dernièreClé }`.
+  fichier. `list` rend un tableau avec en plus `cursor` et `truncated` : page
+  suivante avec `{ after: page.cursor }` (`cursor` vaut `null` à la fin).
+- **Ce qui compte dans le quota** : chaque objet compte au moins 4 KiB, plus
+  sa clé et ses métadonnées (un objet vide n'est pas gratuit). Au plus
+  100 000 objets par espace ; au-delà, `quota_exceeded`.
 - **Contenu** : 64 MiB au plus par objet, envoyé par morceaux de 4 MiB.
   `contentType` vaut `text/plain` pour une chaîne, sinon
   `application/octet-stream`. Les exécutables, le HTML et les scripts sont
@@ -509,7 +513,10 @@ curl -X PUT -H "authorization: Bearer $ZYRK_API_KEY" \
 Réponses d'un `GET` : `content-type`, `content-length`, `etag`,
 `last-modified`, `x-expires-at` (ISO 8601), `x-meta-*`, `accept-ranges`
 (206 et `content-range` avec `Range`, 304 si `If-None-Match` correspond).
-`{espace}` : `short`, `long` ou `durable`. `PUT` avec `If-None-Match: *` =
+`{espace}` : `short`, `long` ou `durable`. Le HTML, le JavaScript et le XML
+(SVG compris) sont toujours servis en téléchargement (`content-disposition:
+attachment`), jamais affichés. Sur `PUT`, `If-None-Match` n'accepte que `*`
+(400 sinon). `PUT` avec `If-None-Match: *` =
 `ifAbsent` ; `PUT` ou `DELETE` avec `If-Match: "<etag>"` = `ifMatch` (412
 `precondition_failed` si l'objet a changé ou n'existe pas). Erreurs : `{ "error": { kind,
 code, message } }` avec le statut du code (table ci-dessous). Une clé dont un

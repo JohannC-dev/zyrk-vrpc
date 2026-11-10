@@ -563,7 +563,8 @@ async fn user_storage_keeps_values_between_executions() {
         get["result"],
         json!({
             "size": size, "ok": true, "metadata": {"mb": "9"}, "summary": {"mb": 9, "size": size},
-            "keys": ["cache/big"], "usage": size, "missing": null,
+            // Charged: the bytes, key "cache/big" and metadata "mb"/"9".
+            "keys": ["cache/big"], "usage": size + 9 + 3, "missing": null,
         })
     );
     // The same object over HTTP, as the gateway asks for it.

@@ -174,7 +174,7 @@ const rejects = async (source: string, pattern: RegExp) => {
 
 test("types: a full 0.2 program type-checks", async () => {
   await accepts(`
-    import { defineProgram, tradeId, type HourBatch, type JobResult, type StorageObjectHead, type StorageReadResult, type StorageObjectSummary } from "@johannc-dev/zyrk";
+    import { defineProgram, tradeId, type HourBatch, type JobResult, type StorageObjectHead, type StorageReadResult, type StorageObjectSummary, type StorageListPage } from "@johannc-dev/zyrk";
     export default defineProgram({
       stateVersion: 1,
       migration: "migrate",
@@ -213,10 +213,10 @@ test("types: a full 0.2 program type-checks", async () => {
           const cfg = await ctx.storage.long.getJSON("cfg");
           const w = await ctx.storage.short.writer("big", { contentType: "text/csv" });
           await w.write("text"); await w.write(new ArrayBuffer(2));
-          const listed: StorageObjectSummary[] = await ctx.storage.short.list("bt/", { maxObjects: 10, after: "bt/0" });
+          const listed: StorageListPage = await ctx.storage.short.list("bt/", { maxObjects: 10, after: "bt/0" });
           const u = await ctx.storage.short.usage();
           const used: number = u.usedBytes + u.reservedBytes + u.uncertainBytes + u.committedBytes + u.deletingBytes;
-          void cfg; void listed[0]?.lastModified; void used; void (await w.close()).etag;
+          void cfg; const first: StorageObjectSummary | undefined = listed[0]; void first?.lastModified; const next: string | null = listed.cursor; void next; void listed.truncated; void used; void (await w.close()).etag;
           const gone: void = await ctx.storage.short.delete("big"); void gone;
           void (await ctx.storage.short.head("x"))?.contentType;
           const pos = await ctx.storage.durable.putJSON("positions", { btc: 1 }, { ifAbsent: true });

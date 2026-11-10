@@ -150,6 +150,7 @@ defmodule Gateway.FunctionsTest do
       ])
 
     assert put.status == 201
+
     assert_received {:funrun, "PUT", "/v1/storage/long/in/data.bin", "", ["account1"], _,
                      ["upload"], ["application/octet-stream"], ^data}
 
@@ -199,7 +200,14 @@ defmodule Gateway.FunctionsTest do
       conn(:put, "/v1/functions/storage/short/k", "<not json>")
       |> put_req_header("content-type", "application/json")
 
-    assert GatewayWeb.Plugs.Parsers.call(conn, GatewayWeb.Plugs.Parsers.init(parsers: [:json])) ==
+    assert GatewayWeb.Plugs.Parsers.call(
+             conn,
+             GatewayWeb.Plugs.Parsers.init(
+               parsers: [:json],
+               pass: ["application/json"],
+               json_decoder: Jason
+             )
+           ) ==
              conn
   end
 
@@ -253,7 +261,9 @@ defmodule Gateway.FunctionsTest do
     assert created.status == 201
     assert_received {:funrun, "PUT", "/v1/storage/durable/journal", "", [], ["*"]}
 
-    gone = storage_call(:delete, "/v1/functions/storage/durable/pos", nil, [{"if-match", "\"old\""}])
+    gone =
+      storage_call(:delete, "/v1/functions/storage/durable/pos", nil, [{"if-match", "\"old\""}])
+
     assert gone.status == 412
 
     Application.put_env(:gateway, :functions_req_options,
@@ -263,4 +273,3 @@ defmodule Gateway.FunctionsTest do
     assert storage_call(:post, "/v1/functions/storage/durable/pos?touch").status == 405
   end
 end
-

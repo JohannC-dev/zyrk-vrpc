@@ -201,23 +201,31 @@ export function memoryStorageArea(
         });
       objects.delete(key);
     },
-    list: async (prefix = "", o) =>
-      [...objects.values()]
+    list: async (prefix = "", o) => {
+      const all = [...objects.values()]
         .map((x) => x.head)
         .filter(
           (h) =>
             h.key.startsWith(prefix) &&
             (o?.after === undefined || h.key > o.after),
         )
-        .sort((a, b) => (a.key < b.key ? -1 : 1))
-        .slice(0, o?.maxObjects ?? storageLimits.maxList)
+        .sort((a, b) => (a.key < b.key ? -1 : 1));
+      const max = o?.maxObjects ?? storageLimits.maxList;
+      const page = all
+        .slice(0, max)
         .map(({ key, size, contentType, lastModified, expiresAt }) => ({
           key,
           size,
           contentType,
           lastModified,
           expiresAt,
-        })),
+        }));
+      const truncated = all.length > max;
+      return Object.assign(page, {
+        cursor: truncated ? page[page.length - 1]!.key : null,
+        truncated,
+      });
+    },
     usage: async () => {
       const bytes = [...objects.values()].reduce((n, x) => n + x.head.size, 0);
       return {

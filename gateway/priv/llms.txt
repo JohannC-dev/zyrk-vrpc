@@ -226,8 +226,9 @@ export default defineProgram({
   ifAbsent})`, `get(key, {offset?, length?})` → `{body, contentType,
   metadata, size, expiresAt, etag} | null`, `head`, `delete`,
   `list(prefix, {maxObjects, after})` → `[{key, size, contentType,
-  lastModified}]`, `usage()`; helpers `getJSON`/`putJSON`, `getText`,
-  `writer(key)`. Keys 1–512 bytes UTF-8; objects ≤ 64 MiB; 1 GiB read +
+  lastModified}]` with `.cursor` / `.truncated`, `usage()`; helpers `getJSON`/`putJSON`, `getText`,
+  `writer(key)`. Keys 1–512 bytes UTF-8; objects ≤ 64 MiB, each counting at least
+  4 KiB + key + metadata, ≤ 100 000 per area; 1 GiB read +
   written per execution. Errors: `quota_exceeded`, `too_large`,
   `invalid_request`, `blocked_type` (executables, HTML, scripts),
   `already_exists`, `precondition_failed`, `unavailable`. `ifMatch: etag` on

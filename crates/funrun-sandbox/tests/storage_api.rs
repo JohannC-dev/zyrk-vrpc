@@ -138,6 +138,19 @@ impl Map {
                     Value::Null
                 }
             }
+            HostOp::StorageList {
+                area,
+                prefix,
+                max_objects: Some(1),
+                ..
+            } => {
+                let first = self
+                    .objects
+                    .keys()
+                    .find(|(a, k)| a == area.as_str() && k.starts_with(prefix.as_str()))
+                    .map(|(a, k)| self.head(a, k));
+                json!({"objects": first.into_iter().collect::<Vec<_>>(), "cursor": "big"})
+            }
             HostOp::StorageList { area, prefix, .. } => {
                 let objects: Vec<Value> = self
                     .objects
@@ -190,6 +203,8 @@ const FUNCTIONS: &str = r#"
       missing: await s.get("nope"),
       streamed: [streamed.size, streamed.contentType],
       listed: (await s.list("b")).map((o) => o.key),
+      page: await s.list("", { maxObjects: 1 }).then((p) => [p.length, p.cursor, p.truncated]),
+      whole: await s.list("b").then((p) => [p.cursor, p.truncated]),
       headSize: head.size,
       afterDelete: await s.head("text"),
       usage: (await s.usage()).area,
@@ -241,7 +256,8 @@ fn objects_round_trip_in_chunks_with_helpers() {
                 "meta": {"run": "7"}, "type": "application/x-backtest",
                 "json": {"a": [1, 2], "b": "é"}, "jsonType": "application/json",
                 "textType": "text/plain; charset=utf-8", "ab": 3, "missing": null,
-                "streamed": [4, "text/csv"], "listed": ["big"], "headSize": 6,
+                "streamed": [4, "text/csv"], "listed": ["big"], "page": [1, "big", true],
+                "whole": [null, false], "headSize": 6,
                 "afterDelete": null, "usage": "short",
             })
         );

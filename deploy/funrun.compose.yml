@@ -63,6 +63,10 @@ services:
       FUNRUN_STORAGE_LONG_TTL_HOURS: ${FUNRUN_STORAGE_LONG_TTL_HOURS:-168}
       # Durable area (never expires: bot positions, order journals), MiB.
       FUNRUN_STORAGE_DURABLE_MB: ${FUNRUN_STORAGE_DURABLE_MB:-50}
+      # Objects per area and account, and the least quota one object costs
+      # (bytes, plus its key and metadata): empty objects are not free.
+      FUNRUN_STORAGE_MAX_OBJECTS: ${FUNRUN_STORAGE_MAX_OBJECTS:-100000}
+      FUNRUN_STORAGE_MIN_OBJECT_BYTES: ${FUNRUN_STORAGE_MIN_OBJECT_BYTES:-4096}
       # Largest value (MiB, written and read in 4 MiB chunks).
       FUNRUN_STORAGE_MAX_OBJECT_MB: ${FUNRUN_STORAGE_MAX_OBJECT_MB:-64}
       # All accounts together (GiB): writes are refused (storage_full) beyond,

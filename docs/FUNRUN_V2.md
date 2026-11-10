@@ -267,6 +267,22 @@ WebSocket.
   area, `ledger` of non-committed entries) and one file per object under
   `blobs/<sha256(account)[..16]>/` named by a random id. Keys are only SQL
   strings, never paths (1–512 bytes of UTF-8 without control characters).
+- **Charge and count.** An object costs `max(size, 4096) + key + metadata`
+  bytes of quota (`FUNRUN_STORAGE_MIN_OBJECT_BYTES`): a loop of empty
+  objects with long keys cannot grow the index or the inode count for
+  free. Each area also holds at most `FUNRUN_STORAGE_MAX_OBJECTS` (100 000)
+  objects per account, uploads of new keys in progress included, checked
+  at reservation and again in the commit.
+- **Lock.** One mutex guards the index (one SQLite connection). Only SQL
+  runs under it: an upload's file is fsynced, renamed to its final name
+  under `blobs/` and its directory fsynced *before* the commit takes the
+  lock (no reader can name it until its row exists; `recover` deletes such
+  a file if its `writing` entry is left). Measured with small writes
+  (1 KiB, release build, this machine): before, ~3 000 puts/s for one
+  account and ~3 200 for two in parallel; after, ~4 350 and ~4 650. What
+  remains serialized is SQLite's own commit (WAL, `synchronous=FULL`):
+  per-account locks would not help with one connection; a pool of
+  connections or relaxed sync would, at a cost in safety, and is left out.
 - **Ledger.** A write is `reserved` (quota checked against committed +
   ledger bytes, Lakebed's `usedBytes`), then `writing` once its temporary
   file exists; an HTTP `PUT` holds its `content-length` at once, a
@@ -279,7 +295,10 @@ WebSocket.
   ends is cancelled.
 - **Crash safety.** At start, `recover` renames committed objects still in
   `tmp/` into place, cancels `reserved`/`writing` entries (deleting their
-  files) and finishes `deleting` ones. A reader sees the old or the new
+  temporary and final files) and finishes `deleting` ones; index rows whose
+  file is missing are dropped, logged (`storage_missing_file`) and taken
+  out of usage. `tmp/` is fsynced after a new file, `blobs/` after a new
+  shard directory, a shard after each rename. A reader sees the old or the new
   object, never a mix; a chunked read reports `value_changed` if the object
   is replaced between chunks. Tested with a real `kill -9` of a writing
   process.
@@ -295,7 +314,11 @@ WebSocket.
   `DELETE` 204; `GET /v1/storage/{area}?prefix=&cursor=&limit=` and
   `GET /v1/storage/usage`. The gateway refuses a `PUT` without length or
   over 64 MiB before calling funrun, skips its JSON parser for these
-  routes, and relays bodies in 1 MiB chunks both ways.
+  routes, and relays bodies in 1 MiB chunks both ways. It talks HTTP/1 to
+  funrun on purpose: Finch then runs the request in the controller's
+  process, which owns `conn`, so the body stream and the relay callback can
+  read and write it (through the process dictionary). HTML, JavaScript and
+  XML (SVG included) are served as attachments.
 - **Limits and accounting.** 64 MiB per object
   (`FUNRUN_STORAGE_MAX_OBJECT_MB`), metadata 16 entries / 4 KiB, 1000
   objects per `list`, 4 uploads per execution, and
@@ -303,7 +326,10 @@ WebSocket.
   `FUNRUN_EXEC_STORAGE_MB`, `io_limit`). Job `Usage` has
   `storageReadBytes`, `storageWriteBytes`, `storageCalls`, `storageMs`; the
   daily `measurements` count function and HTTP bytes in
-  `storage_read`/`storage_written` (columns added in place). Writes are not
+  `storage_read`/`storage_written`, and calls and time in
+  `storage_calls`/`storage_ms` (columns added in place); an HTTP download
+  counts the bytes actually handed to the connection (a client that leaves
+  early is charged what it got). Writes are not
   part of the attempt's staged effects: a failed or retried attempt keeps
   what it wrote.
 - **Operators.** `UserStorage::usage_all()` answers every account's

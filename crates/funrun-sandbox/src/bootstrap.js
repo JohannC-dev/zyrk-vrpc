@@ -428,7 +428,11 @@
         if (max !== null && (!Number.isSafeInteger(max) || max < 1))
           throw bad("maxObjects must be a positive integer");
         const r = await call({ StorageList: { area, prefix: p, after, max_objects: max } });
-        return freeze(r.objects.map(summary));
+        // Lakebed's array, plus where the next page starts (`after: cursor`).
+        const page = r.objects.map(summary);
+        page.cursor = r.cursor;
+        page.truncated = r.cursor !== null;
+        return freeze(page);
       },
       usage: async () => freeze(await call({ StorageUsage: { area } })),
       getText,

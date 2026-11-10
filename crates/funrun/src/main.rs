@@ -229,6 +229,11 @@ async fn main() {
         "FUNRUN_STORAGE_DURABLE_MB",
         storage.durable.quota_bytes >> 20,
     ) << 20;
+    let max_objects = number("FUNRUN_STORAGE_MAX_OBJECTS", storage.short.max_objects);
+    for area in [&mut storage.short, &mut storage.long, &mut storage.durable] {
+        area.max_objects = max_objects;
+    }
+    storage.min_object_bytes = number("FUNRUN_STORAGE_MIN_OBJECT_BYTES", storage.min_object_bytes);
     storage.max_object_bytes = number(
         "FUNRUN_STORAGE_MAX_OBJECT_MB",
         storage.max_object_bytes >> 20,

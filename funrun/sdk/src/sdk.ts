@@ -372,6 +372,15 @@ export interface StorageObjectSummary {
   readonly expiresAt: number | null;
 }
 
+/**
+ * What `list` answers: Lakebed's array of summaries, plus `cursor` (pass it
+ * as `after` for the next page, `null` at the end) and `truncated`.
+ */
+export type StorageListPage = StorageObjectSummary[] & {
+  readonly cursor: string | null;
+  readonly truncated: boolean;
+};
+
 /** Lakebed's `StorageLedgerUsage` for one area of the account, with its limits. */
 export interface StorageUsage {
   readonly area: "short" | "long" | "durable";
@@ -438,7 +447,7 @@ export interface StorageArea {
   list(
     prefix?: string,
     options?: { maxObjects?: number; after?: string },
-  ): Promise<StorageObjectSummary[]>;
+  ): Promise<StorageListPage>;
   usage(): Promise<StorageUsage>;
   /** Helpers. */
   getText(key: string): Promise<string | null>;

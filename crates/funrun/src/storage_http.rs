@@ -31,6 +31,15 @@ use crate::storage::{
     Head, MAX_LIST, PutOptions, StorageCode, UserStorage, disabled, storage_error,
 };
 
+/// How a response is counted in `measurements` (see [`handle`]).
+#[derive(Clone, Copy)]
+enum Metered {
+    /// The body's [`Meter`] records the bytes sent.
+    Streaming,
+    /// An upload of this many bytes.
+    Written(u64),
+}
+
 /// Bytes read from disk, or gathered from the request, per blocking call.
 pub const IO_BYTES: usize = 1 << 20;
 
@@ -209,6 +218,10 @@ fn object_headers(head: &Head, headers: &mut HeaderMap) {
     let active = ["html", "javascript", "ecmascript"]
         .iter()
         .any(|t| head.content_type.contains(t));
+    // XML documents (SVG included) can carry script: never rendered inline.
+    let xml = head.content_type.ends_with("+xml")
+        || head.content_type == "text/xml"
+        || head.content_type == "application/xml";
     let content_type = if active {
         crate::storage::DEFAULT_CONTENT_TYPE
     } else {
@@ -223,7 +236,7 @@ fn object_headers(head: &Head, headers: &mut HeaderMap) {
         }
     };
     set("content-type", content_type);
-    if active {
+    if active || xml {
         set("content-disposition", "attachment");
     }
     set("etag", &format!("\"{}\"", head.etag));
@@ -281,14 +294,22 @@ pub async fn handle(
     body: Body,
     deadline: Instant,
 ) -> Response {
-    match route(
+    let started = Instant::now();
+    let routed = route(
         engine, account, method, rest, query, headers, body, deadline,
     )
-    .await
-    {
+    .await;
+    let response = match routed {
         Ok(response) => response,
         Err(error) => failure(error),
+    };
+    match response.extensions().get::<Metered>() {
+        // A download records itself when its body ends (bytes sent).
+        Some(Metered::Streaming) => {}
+        Some(Metered::Written(n)) => measure(engine, account, 0, *n, started),
+        None => measure(engine, account, 0, 0, started),
     }
+    response
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -365,9 +386,7 @@ async fn route(
                     )
                     .await
                 }
-                Method::PUT => {
-                    write(engine, storage, account, area, key, headers, body, deadline).await
-                }
+                Method::PUT => write(storage, account, area, key, headers, body, deadline).await,
                 Method::DELETE => {
                     let account = account.to_string();
                     let if_match = if_match(headers)?;
@@ -393,9 +412,29 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| Error::Internal(format!("storage task: {e}")))?
 }
 
-fn measure(engine: &Engine, account: &str, read: u64, written: u64) {
-    if let Err(error) = engine.db.tx(|s| s.measure_storage(account, read, written)) {
+fn measure(engine: &Engine, account: &str, read: u64, written: u64, started: Instant) {
+    let ms = started.elapsed().as_secs_f64() * 1000.0;
+    if let Err(error) = engine
+        .db
+        .tx(|s| s.measure_storage(account, read, written, ms))
+    {
         crate::error::log_event("measure_error", &[("message", &error.to_string())]);
+    }
+}
+
+/// Counts the bytes of a download as they are handed to the connection, and
+/// records them when the body ends or is dropped (client gone mid-way):
+/// only what was actually sent is counted.
+struct Meter {
+    engine: Arc<Engine>,
+    account: String,
+    started: Instant,
+    sent: u64,
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        measure(&self.engine, &self.account, self.sent, 0, self.started);
     }
 }
 
@@ -452,12 +491,18 @@ async fn read(
     if head_only {
         return Ok(response);
     }
-    measure(engine, account, end - start, 0);
     file.seek(SeekFrom::Start(start))
         .map_err(|e| storage_error(StorageCode::Unavailable, &format!("storage read: {e}")))?;
+    let meter = Meter {
+        engine: engine.clone(),
+        account: account.to_string(),
+        started: Instant::now(),
+        sent: 0,
+    };
     // One blocking read of at most IO_BYTES per chunk sent.
-    let stream =
-        futures_util::stream::unfold((Some(file), end - start), |(file, left)| async move {
+    let stream = futures_util::stream::unfold(
+        (Some(file), end - start, meter),
+        |(file, left, mut meter)| async move {
             let mut file = file?;
             if left == 0 {
                 return None;
@@ -470,21 +515,25 @@ async fn read(
             })
             .await;
             match read {
-                Ok((file, buf, Ok(()))) => Some((
-                    Ok::<_, std::io::Error>(Bytes::from(buf)),
-                    (Some(file), left - n as u64),
-                )),
-                Ok((_, _, Err(e))) => Some((Err(e), (None, 0))),
-                Err(e) => Some((Err(std::io::Error::other(e)), (None, 0))),
+                Ok((file, buf, Ok(()))) => {
+                    meter.sent += buf.len() as u64;
+                    Some((
+                        Ok::<_, std::io::Error>(Bytes::from(buf)),
+                        (Some(file), left - n as u64, meter),
+                    ))
+                }
+                Ok((_, _, Err(e))) => Some((Err(e), (None, 0, meter))),
+                Err(e) => Some((Err(std::io::Error::other(e)), (None, 0, meter))),
             }
-        });
+        },
+    );
     *response.body_mut() = Body::from_stream(stream);
+    response.extensions_mut().insert(Metered::Streaming);
     Ok(response)
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn write(
-    engine: &Arc<Engine>,
     storage: Arc<UserStorage>,
     account: &str,
     area: StorageArea,
@@ -498,6 +547,15 @@ async fn write(
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok())
         .ok_or_else(|| invalid("content-length: required (the size is reserved up front)"))?;
+    // `If-None-Match: *` is ifAbsent; an etag there would mean "unless it is
+    // this version", which no write needs: refused rather than ignored.
+    if let Some(value) = headers.get(header::IF_NONE_MATCH)
+        && value.as_bytes() != b"*"
+    {
+        return Err(invalid(
+            "if-none-match: only * (create if absent) is supported on PUT; use if-match for versions",
+        ));
+    }
     let mut options = PutOptions {
         content_type: headers
             .get(header::CONTENT_TYPE)
@@ -561,8 +619,10 @@ async fn write(
         result?;
     }
     let head = blocking(move || upload.commit()).await?;
-    measure(engine, account, 0, head.size);
     let mut response = json_reply(201, head.to_json());
+    response
+        .extensions_mut()
+        .insert(Metered::Written(head.size));
     response.headers_mut().insert(
         header::ETAG,
         HeaderValue::from_str(&format!("\"{}\"", head.etag)).expect("ASCII"),

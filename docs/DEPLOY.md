@@ -233,6 +233,8 @@ ne la déploie pas.
    | `FUNRUN_STORAGE_SHORT_QUOTA_MB` (1024), `FUNRUN_STORAGE_SHORT_TTL_HOURS` (24) | espace `short` d'un compte et durée de vie après la dernière écriture |
    | `FUNRUN_STORAGE_LONG_QUOTA_MB` (500), `FUNRUN_STORAGE_LONG_TTL_HOURS` (168) | espace `long` |
    | `FUNRUN_STORAGE_DURABLE_MB` (50) | espace `durable` d'un compte (n'expire jamais) |
+   | `FUNRUN_STORAGE_MAX_OBJECTS` (100000) | objets par espace et par compte (borne l'index et les inodes) |
+   | `FUNRUN_STORAGE_MIN_OBJECT_BYTES` (4096) | quota minimal compté par objet, plus sa clé et ses métadonnées |
    | `FUNRUN_STORAGE_MAX_OBJECT_MB` (64) | plus gros objet stocké |
    | `FUNRUN_STORAGE_DISK_CAP_GB` (100), `FUNRUN_STORAGE_MIN_FREE_GB` (10) | plafond de tout le stockage utilisateur, et place libre minimale du volume : au-delà, les écritures échouent (`storage_full`) |
    | `FUNRUN_MEM_LIMIT` (6g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |

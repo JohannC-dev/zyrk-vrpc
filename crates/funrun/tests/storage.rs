@@ -17,6 +17,9 @@ fn with_storage(quota: u64) -> (Harness, tempfile::TempDir) {
     let h = Harness::with(|o| {
         o.storage.dir = Some(path);
         o.storage.min_free_bytes = 0;
+        // Exact byte counts in assertions: no least charge per object
+        // (its own unit test covers it); keys and metadata still count.
+        o.storage.min_object_bytes = 0;
         o.storage.short.quota_bytes = quota;
     });
     (h, dir)
@@ -72,8 +75,9 @@ async fn objects_are_per_account_and_counted_in_usage_and_measurements() {
     }
     let usage = h.launch("alice", "p", "usage", json!(null), "usage");
     let usage = h.settle("alice", &usage.id).await.result.unwrap();
-    assert_eq!(usage["committedBytes"], 5);
-    assert_eq!(usage["usedBytes"], 5);
+    // 5 bytes + key "../k" + metadata "run"/"1".
+    assert_eq!(usage["committedBytes"], 13);
+    assert_eq!(usage["usedBytes"], 13);
     assert_eq!(usage["quotaBytes"], 500 * 1024 * 1024);
 
     let days = h.db.read(|s| s.measurements("alice")).unwrap();
@@ -85,7 +89,8 @@ async fn objects_are_per_account_and_counted_in_usage_and_measurements() {
 #[tokio::test]
 async fn parallel_executions_of_one_account_never_overshoot_the_quota() {
     // 1000 bytes; 16 executions write 200 bytes (base64 of 200 zero bytes) each.
-    let (h, _dir) = with_storage(1000);
+    // Each object costs 200 bytes + its 3-byte key: room for exactly 5.
+    let (h, _dir) = with_storage(1015);
     let data = funrun_proto::b64::encode(&[0u8; 200]);
     let code = program(json!({
         "main": attempt(json!([op("StoragePut", json!({"area": "short", "key": arg(""), "data": data}))]))
@@ -100,7 +105,7 @@ async fn parallel_executions_of_one_account_never_overshoot_the_quota() {
                 "alice",
                 "p",
                 "main",
-                json!(format!("k{i}")),
+                json!(format!("k{i:02}")),
                 &format!("r{i}"),
             )
         })
@@ -122,7 +127,7 @@ async fn parallel_executions_of_one_account_never_overshoot_the_quota() {
         .unwrap()
         .usage("alice", StorageArea::Short)
         .unwrap();
-    assert_eq!((usage.committed_bytes, usage.used_bytes), (1000, 1000));
+    assert_eq!((usage.committed_bytes, usage.used_bytes), (1015, 1015));
     h.close().await;
 }
 
@@ -348,8 +353,9 @@ async fn http_reads_what_functions_wrote_with_ranges_etags_and_metadata() {
         .json()
         .await
         .unwrap();
-    assert_eq!(usage["short"]["committedBytes"], 8);
-    assert_eq!(usage["long"]["committedBytes"], body.len());
+    // Bodies + keys + metadata.
+    assert_eq!(usage["short"]["committedBytes"], 8 + 12 + 16);
+    assert_eq!(usage["long"]["committedBytes"], body.len() + 11 + 12);
     let days = h.db.read(|s| s.measurements("alice")).unwrap();
     assert!(days[0]["storageWrittenBytes"].as_u64().unwrap() >= body.len() as u64);
     assert!(days[0]["storageReadBytes"].as_u64().unwrap() >= 8);
@@ -467,7 +473,8 @@ async fn http_is_isolated_per_account_and_refuses_disabled_accounts_and_bad_uplo
         0
     );
     let u = storage.usage("alice", StorageArea::Short).unwrap();
-    assert_eq!((u.used_bytes, u.committed_bytes), (12, 12));
+    // 12 bytes + key "secret".
+    assert_eq!((u.used_bytes, u.committed_bytes), (18, 18));
     h.close().await;
 }
 
@@ -513,7 +520,7 @@ async fn http_durable_area_and_conditional_writes() {
         .json()
         .await
         .unwrap();
-    assert_eq!(usage["durable"]["committedBytes"], 9);
+    assert_eq!(usage["durable"]["committedBytes"], 9 + 18);
     assert_eq!(usage["durable"]["ttlMs"], Value::Null);
     assert_eq!(usage["durable"]["quotaBytes"], 50 * 1024 * 1024);
 
@@ -577,5 +584,85 @@ async fn http_durable_area_and_conditional_writes() {
         .await
         .unwrap();
     assert_eq!(r.status(), 405);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn http_counts_bytes_sent_serves_xml_as_download_and_refuses_etag_if_none_match() {
+    let (h, _dir) = with_storage(1 << 30);
+    let http = Http::start(&h).await;
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>alert(1)</script></svg>";
+    for (key, content_type) in [
+        ("a.svg", "image/svg+xml"),
+        ("a.xml", "application/xml"),
+        ("b.xml", "text/xml"),
+    ] {
+        let r = http
+            .request("PUT", &format!("/v1/storage/long/{key}"), "alice")
+            .header("content-type", content_type)
+            .body(svg)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201, "{key}");
+        let r = http
+            .request("GET", &format!("/v1/storage/long/{key}"), "alice")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.headers()["content-type"], content_type);
+        assert_eq!(r.headers()["content-disposition"], "attachment", "{key}");
+    }
+    let r = http
+        .request("PUT", "/v1/storage/long/a.svg", "alice")
+        .header("if-none-match", "\"some-etag\"")
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let error: Value = r.json().await.unwrap();
+    assert_eq!(error["error"]["code"], "invalid_request");
+
+    // Only the bytes actually sent count: a 4-byte range, then a body the
+    // client drops after the first chunk.
+    let before = |days: &Value| {
+        (
+            days[0]["storageReadBytes"].as_u64().unwrap(),
+            days[0]["storageCalls"].as_u64().unwrap(),
+        )
+    };
+    let (read0, calls0) = before(&h.db.read(|s| s.measurements("alice")).unwrap());
+    let r = http
+        .request("GET", "/v1/storage/long/a.svg", "alice")
+        .header("range", "bytes=0-3")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.bytes().await.unwrap().len(), 4);
+    let big = vec![1u8; 8 * 1024 * 1024];
+    let r = http
+        .request("PUT", "/v1/storage/long/big", "alice")
+        .body(big)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let r = http
+        .request("GET", "/v1/storage/long/big", "alice")
+        .send()
+        .await
+        .unwrap();
+    let mut r = r;
+    let first = r.chunk().await.unwrap().unwrap();
+    assert!(!first.is_empty());
+    drop(r);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let days = h.db.read(|s| s.measurements("alice")).unwrap();
+    let (read1, calls1) = before(&days);
+    assert!(read1 - read0 >= 4 + first.len() as u64);
+    assert!(read1 - read0 < 4 + 8 * 1024 * 1024, "{read0} {read1}");
+    assert_eq!(calls1 - calls0, 3);
+    assert!(days[0]["storageMs"].as_f64().unwrap() > 0.0);
     h.close().await;
 }

@@ -67,6 +67,9 @@ pub struct AreaOptions {
     /// Each object expires this long after its last write (reads do not
     /// count); `None`: never (`durable`).
     pub ttl_ms: Option<i64>,
+    /// Objects of the area per account (index rows and files stay bounded
+    /// even for empty objects).
+    pub max_objects: u64,
 }
 
 impl AreaOptions {
@@ -74,6 +77,20 @@ impl AreaOptions {
     pub fn expiry(&self, now: i64) -> i64 {
         self.ttl_ms.map_or(NEVER, |ttl| now + ttl)
     }
+}
+
+/// Quota cost of an object of `size` bytes with `overhead` key and metadata
+/// bytes: at least `min` (`StorageOptions::min_object_bytes`) plus the
+/// overhead, so empty objects are not free (index row, file, inode).
+pub fn charge(size: u64, overhead: u64, min: u64) -> u64 {
+    size.max(min) + overhead
+}
+
+fn metadata_bytes(metadata: &BTreeMap<String, String>) -> u64 {
+    metadata
+        .iter()
+        .map(|(k, v)| (k.len() + v.len()) as u64)
+        .sum()
 }
 
 /// `expires_at` of objects that never expire: no sweep or read ever reaches it.
@@ -102,6 +119,8 @@ pub struct StorageOptions {
     pub disk_cap_bytes: u64,
     /// Writes are also refused when the volume has less free space than this.
     pub min_free_bytes: u64,
+    /// Least quota an object costs (see [`charge`]).
+    pub min_object_bytes: u64,
     /// Uploads in progress per execution.
     pub max_uploads: usize,
     /// Expired objects deleted per sweep transaction.
@@ -118,18 +137,22 @@ impl Default for StorageOptions {
             short: AreaOptions {
                 quota_bytes: GIB,
                 ttl_ms: Some(24 * 3_600_000),
+                max_objects: 100_000,
             },
             long: AreaOptions {
                 quota_bytes: 500 * MIB,
                 ttl_ms: Some(7 * 24 * 3_600_000),
+                max_objects: 100_000,
             },
             durable: AreaOptions {
                 quota_bytes: 50 * MIB,
                 ttl_ms: None,
+                max_objects: 100_000,
             },
             max_object_bytes: 64 * MIB,
             disk_cap_bytes: 100 * GIB,
             min_free_bytes: 10 * GIB,
+            min_object_bytes: 4096,
             max_uploads: 4,
             sweep_batch: 1000,
             sweep_interval_ms: 30_000,
@@ -301,6 +324,11 @@ fn quota_error(area: StorageArea, quota: u64) -> Error {
 /// `If-Match`: the live etag is `expected`, or any live object for `*`.
 fn etag_matches(live: Option<&str>, expected: &str) -> bool {
     live.is_some_and(|etag| expected == "*" || etag == expected)
+}
+
+/// fsync of a directory: makes a create, rename or unlink in it durable.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    File::open(dir)?.sync_all()
 }
 
 fn precondition_failed() -> Error {
@@ -604,11 +632,14 @@ pub struct Upload {
     if_match: Option<String>,
     file: Option<File>,
     written: u64,
-    /// Bytes held in the ledger (the declared size, or what was written).
+    /// Quota held in the ledger ([`charge`] of the declared size, or of what
+    /// was written).
     reserved: u64,
+    /// Key and metadata bytes (see [`charge`]).
+    overhead: u64,
     /// The declared size (HTTP `content-length`): the upload must match it.
     declared: Option<u64>,
-    /// Size of the object it replaces when it started (credited once).
+    /// Charge of the object it replaces when it started (credited once).
     replaced: u64,
     /// First bytes, for [`detect_blocked_content`].
     sniff: Vec<u8>,
@@ -642,16 +673,17 @@ impl Upload {
         if self.declared.is_some_and(|d| end > d) {
             return Err(invalid("upload: more bytes than announced"));
         }
-        if end > self.reserved {
+        let needed = charge(end, self.overhead, self.storage.options.min_object_bytes);
+        if needed > self.reserved {
             self.storage.grow(
                 &self.account,
                 self.area,
                 &self.blob,
                 self.reserved,
-                end,
+                needed,
                 self.replaced,
             )?;
-            self.reserved = end;
+            self.reserved = needed;
         }
         if self.sniff.len() < SNIFF_BYTES {
             let take = (SNIFF_BYTES - self.sniff.len()).min(data.len());
@@ -674,31 +706,32 @@ impl Upload {
             return Err(blocked());
         }
         let file = self.file.take().expect("an open upload has its file");
-        file.sync_all().map_err(|e| io_fault("fsync", e))?;
-        drop(file);
         let storage = self.storage.clone();
-        let committed = storage.commit_row(&self);
-        if matches!(committed, Err(Uncommitted(_))) {
+        let target = storage.blob_path(&self.account, &self.blob);
+        // Durable under its final name before the transaction, and outside
+        // the lock: other accounts' writes go on meanwhile. Until the row is
+        // committed, no reader can name the file; if the process dies here,
+        // `recover` finds it through its `writing` ledger entry.
+        let placed = file
+            .sync_all()
+            .and_then(|()| storage.shard_dir(&self.account))
+            .and_then(|shard| {
+                fs::rename(storage.tmp_path(&self.blob), &target)?;
+                sync_dir(&shard)
+            });
+        drop(file);
+        if let Err(error) = placed {
             let _ = fs::remove_file(storage.tmp_path(&self.blob));
+            let _ = fs::remove_file(&target);
+            storage.cancel(&self.blob);
+            return Err(io_fault("place", error));
+        }
+        let committed = storage.commit_row(&self);
+        if committed.is_err() {
+            let _ = fs::remove_file(&target);
             storage.cancel(&self.blob);
         }
-        committed.map_err(CommitError::into_inner)
-    }
-}
-
-/// Why a commit failed, and whether its object is in the index.
-enum CommitError {
-    Uncommitted(Error),
-    /// Committed but the rename failed: `recover` finishes it at the next start.
-    Committed(Error),
-}
-use CommitError::{Committed, Uncommitted};
-
-impl CommitError {
-    fn into_inner(self) -> Error {
-        match self {
-            Uncommitted(e) | Committed(e) => e,
-        }
+        committed
     }
 }
 
@@ -742,8 +775,8 @@ impl UserStorage {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
             CREATE TABLE IF NOT EXISTS items(account TEXT NOT NULL, area TEXT NOT NULL, key TEXT NOT NULL,
-              blob TEXT NOT NULL, size INTEGER NOT NULL, content_type TEXT NOT NULL, metadata TEXT NOT NULL,
-              written_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(account,area,key));
+              blob TEXT NOT NULL, size INTEGER NOT NULL, charge INTEGER NOT NULL,
+              content_type TEXT NOT NULL, metadata TEXT NOT NULL, written_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, PRIMARY KEY(account,area,key));
             CREATE INDEX IF NOT EXISTS items_expiry ON items(expires_at);
             CREATE UNIQUE INDEX IF NOT EXISTS items_blob ON items(blob);
             CREATE TABLE IF NOT EXISTS usage(account TEXT NOT NULL, area TEXT NOT NULL,
@@ -784,6 +817,16 @@ impl UserStorage {
         self.dir.join("tmp").join(blob)
     }
 
+    /// The account's shard directory, created (and `blobs/` fsynced) if new.
+    fn shard_dir(&self, account: &str) -> std::io::Result<PathBuf> {
+        let shard = self.dir.join("blobs").join(Self::shard(account));
+        if !shard.is_dir() {
+            fs::create_dir_all(&shard)?;
+            sync_dir(&self.dir.join("blobs"))?;
+        }
+        Ok(shard)
+    }
+
     /// The ledger's `recover`, once at start (one process owns the storage,
     /// so every entry left is stale): committed objects still in `tmp/` are
     /// renamed into place (`recovered`); `reserved` and `writing` entries are
@@ -819,14 +862,31 @@ impl UserStorage {
                     }
                 }
             }
-            let cancelled = inner.conn.execute(
+            // Uploads cut short: their file may already have its final name
+            // (placed before the commit that never came): delete both names.
+            let cancelled: Vec<(String, String)> = {
+                let mut stmt = inner.conn.prepare(
+                    "SELECT blob,account FROM ledger WHERE state IN ('reserved','writing')",
+                )?;
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            for (blob, account) in &cancelled {
+                let _ = fs::remove_file(self.tmp_path(blob));
+                let _ = fs::remove_file(self.blob_path(account, blob));
+            }
+            inner.conn.execute(
                 "DELETE FROM ledger WHERE state IN ('reserved','writing')",
                 [],
             )?;
-            if cancelled > 0 {
-                log_event("storage_cancelled", &[("entries", &cancelled.to_string())]);
+            if !cancelled.is_empty() {
+                log_event(
+                    "storage_cancelled",
+                    &[("entries", &cancelled.len().to_string())],
+                );
             }
         }
+        self.drop_missing()?;
         self.finish_deletes()?;
         let inner = &mut *self.lock();
         let total: i64 =
@@ -835,6 +895,52 @@ impl UserStorage {
                 .query_row("SELECT COALESCE(SUM(size),0) FROM ledger", [], |r| r.get(0))?;
         inner.ledger_total = total.max(0) as u64;
         Ok(())
+    }
+
+    /// Index rows whose file is gone (lost by the volume): dropped, logged,
+    /// usage fixed. One `stat` per object, in batches, at start only.
+    fn drop_missing(&self) -> Result<()> {
+        let mut after = 0i64;
+        loop {
+            let mut inner = self.lock();
+            let rows: Vec<(i64, String, String, String, i64)> = {
+                let mut stmt = inner.conn.prepare_cached(
+                    "SELECT rowid,account,area,blob,charge FROM items WHERE rowid>? ORDER BY rowid LIMIT 1000",
+                )?;
+                stmt.query_map(params![after], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?
+            };
+            let Some(last) = rows.last() else {
+                return Ok(());
+            };
+            after = last.0;
+            let missing: Vec<_> = rows
+                .into_iter()
+                .filter(|(_, account, _, blob, _)| !self.blob_path(account, blob).exists())
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let tx = inner.conn.transaction()?;
+            let mut freed = 0u64;
+            for (rowid, account, area, blob, charge) in &missing {
+                tx.execute("DELETE FROM items WHERE rowid=?", params![rowid])?;
+                tx.execute(
+                    "UPDATE usage SET bytes=bytes-?, items=items-1 WHERE account=? AND area=?",
+                    params![charge, account, area],
+                )?;
+                freed += (*charge).max(0) as u64;
+                log_event(
+                    "storage_missing_file",
+                    &[("account", account), ("area", area), ("blob", blob)],
+                );
+            }
+            tx.execute("DELETE FROM usage WHERE items<=0", [])?;
+            tx.commit()?;
+            inner.committed_total = inner.committed_total.saturating_sub(freed);
+        }
     }
 
     /// Unlinks the files of `deleting` entries and removes the entries.
@@ -975,7 +1081,7 @@ impl UserStorage {
                 let mut inner = self.lock();
                 let rows = Self::select_drops(
                     &inner,
-                    "SELECT rowid,account,area,blob,size FROM items WHERE expires_at<=?
+                    "SELECT rowid,account,area,blob,charge FROM items WHERE expires_at<=?
                        ORDER BY expires_at LIMIT ?",
                     params![now, self.options.sweep_batch],
                 )?;
@@ -997,7 +1103,7 @@ impl UserStorage {
         let now = now_ms();
         let rows = Self::select_drops(
             inner,
-            "SELECT rowid,account,area,blob,size FROM items WHERE account=? AND area=? AND expires_at<=?",
+            "SELECT rowid,account,area,blob,charge FROM items WHERE account=? AND area=? AND expires_at<=?",
             params![account, area.as_str(), now],
         )?;
         if !rows.is_empty() {
@@ -1096,6 +1202,9 @@ impl UserStorage {
         if inner.committed_total + inner.ledger_total + n > self.options.disk_cap_bytes {
             return Err(full());
         }
+        if from.is_none() && !key.is_empty() {
+            self.check_count(inner, account, area, key, true)?;
+        }
         let now = now_ms();
         match from {
             None => inner.conn.execute(
@@ -1108,6 +1217,60 @@ impl UserStorage {
             )?,
         };
         inner.ledger_total += n;
+        Ok(())
+    }
+
+    /// Refuses a new key when the area holds `max_objects` already, counting
+    /// (with `pending`) the uploads in progress of other new keys.
+    fn check_count(
+        &self,
+        inner: &mut Inner,
+        account: &str,
+        area: StorageArea,
+        key: &str,
+        pending: bool,
+    ) -> Result<()> {
+        let exists = |inner: &Inner| -> Result<bool> {
+            Ok(inner
+                .conn
+                .query_row(
+                    "SELECT 1 FROM items WHERE account=? AND area=? AND key=?",
+                    params![account, area.as_str(), key],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some())
+        };
+        if exists(inner)? {
+            return Ok(());
+        }
+        let count = |inner: &Inner| -> Result<u64> {
+            let mut n = Self::committed(&inner.conn, account, area)?.objects;
+            if pending {
+                let other: i64 = inner.conn.query_row(
+                    "SELECT COUNT(DISTINCT key) FROM ledger l WHERE l.account=? AND l.area=?
+                       AND l.state IN ('reserved','writing') AND l.key<>? AND NOT EXISTS
+                       (SELECT 1 FROM items i WHERE i.account=l.account AND i.area=l.area AND i.key=l.key)",
+                    params![account, area.as_str(), key],
+                    |r| r.get(0),
+                )?;
+                n += other.max(0) as u64;
+            }
+            Ok(n)
+        };
+        let max = self.options.area(area).max_objects;
+        if count(inner)? >= max {
+            Self::drop_expired(inner, account, area)?;
+            if count(inner)? >= max {
+                return Err(storage_error(
+                    StorageCode::QuotaExceeded,
+                    &format!(
+                        "The {} storage area holds at most {max} objects per account; delete some first",
+                        area.as_str()
+                    ),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1135,9 +1298,9 @@ impl UserStorage {
         )
     }
 
-    /// The transaction that makes `tmp/<blob>` the object of its key, then
-    /// the rename.
-    fn commit_row(&self, upload: &Upload) -> std::result::Result<Head, CommitError> {
+    /// The transaction that makes the already placed file `blobs/…/<blob>`
+    /// the object of its key. Only SQLite work happens under the lock.
+    fn commit_row(&self, upload: &Upload) -> Result<Head> {
         let (account, area, key, blob, size) = (
             &upload.account,
             upload.area,
@@ -1145,14 +1308,9 @@ impl UserStorage {
             &upload.blob,
             upload.written,
         );
+        let cost = charge(size, upload.overhead, self.options.min_object_bytes);
         let limits = self.options.area(area).clone();
         let quota = limits.quota_bytes;
-        let target = self.blob_path(account, blob);
-        let parent = target
-            .parent()
-            .expect("blob paths have a parent")
-            .to_path_buf();
-        fs::create_dir_all(&parent).map_err(|e| Uncommitted(io_fault("mkdir", e)))?;
         let mut inner = self.lock();
         let now = now_ms();
         type Old = Option<(String, i64, i64)>;
@@ -1160,102 +1318,93 @@ impl UserStorage {
             let old: Old = inner
                 .conn
                 .query_row(
-                    "SELECT blob,size,expires_at FROM items WHERE account=? AND area=? AND key=?",
+                    "SELECT blob,charge,expires_at FROM items WHERE account=? AND area=? AND key=?",
                     params![account, area.as_str(), key],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let old_size = old.as_ref().map_or(0, |o| o.1.max(0) as u64);
+            let old_charge = old.as_ref().map_or(0, |o| o.1.max(0) as u64);
             let used = Self::used_except(&inner.conn, account, area, blob)?;
             // Exact, under the lock: committed + ledger never exceed the quota.
-            Ok((old, used - old_size.min(used) + size > quota))
+            Ok((old, used - old_charge.min(used) + cost > quota))
         };
-        let (mut old, mut over) = check(&inner).map_err(Uncommitted)?;
+        let (mut old, mut over) = check(&inner)?;
         if over {
-            Self::drop_expired(&mut inner, account, area).map_err(Uncommitted)?;
-            (old, over) = check(&inner).map_err(Uncommitted)?;
+            Self::drop_expired(&mut inner, account, area)?;
+            (old, over) = check(&inner)?;
         }
         if over {
-            return Err(Uncommitted(quota_error(area, quota)));
+            return Err(quota_error(area, quota));
+        }
+        if old.is_none() {
+            self.check_count(&mut inner, account, area, key, false)?;
+            (old, _) = check(&inner)?;
         }
         let live_etag = old.as_ref().filter(|o| o.2 > now).map(|o| o.0.as_str());
         if upload.if_absent && live_etag.is_some() {
-            return Err(Uncommitted(storage_error(
+            return Err(storage_error(
                 StorageCode::AlreadyExists,
                 "An object already has this key (ifAbsent)",
-            )));
+            ));
         }
         // Atomic with the write: same lock, same check as the transaction below.
         if let Some(expected) = &upload.if_match
             && !etag_matches(live_etag, expected)
         {
-            return Err(Uncommitted(precondition_failed()));
+            return Err(precondition_failed());
         }
-        let old_size = old.as_ref().map_or(0, |o| o.1.max(0) as u64);
-        let metadata =
-            serde_json::to_string(&upload.metadata).map_err(|e| Uncommitted(e.into()))?;
+        let old_charge = old.as_ref().map_or(0, |o| o.1.max(0) as u64);
+        let metadata = serde_json::to_string(&upload.metadata)?;
         let reserved: i64 = inner
             .conn
             .query_row("SELECT size FROM ledger WHERE blob=?", params![blob], |r| {
                 r.get(0)
             })
-            .optional()
-            .map_err(|e| Uncommitted(e.into()))?
+            .optional()?
             .unwrap_or(0);
-        let recorded = (|| -> Result<()> {
-            let tx = inner.conn.transaction()?;
-            if let Some((old_blob, old_size, _)) = &old {
-                tx.execute("DELETE FROM items WHERE blob=?", params![old_blob])?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO ledger(blob,account,area,key,size,state,updated_at)
-                       VALUES(?,?,?,?,?,'deleting',?)",
-                    params![old_blob, account, area.as_str(), key, old_size, now],
-                )?;
-            }
-            tx.execute("DELETE FROM ledger WHERE blob=?", params![blob])?;
+        let tx = inner.conn.transaction()?;
+        if let Some((old_blob, old_charge, _)) = &old {
+            tx.execute("DELETE FROM items WHERE blob=?", params![old_blob])?;
             tx.execute(
-                "INSERT INTO items(account,area,key,blob,size,content_type,metadata,written_at,expires_at)
-                   VALUES(?,?,?,?,?,?,?,?,?)",
-                params![
-                    account,
-                    area.as_str(),
-                    key,
-                    blob,
-                    size as i64,
-                    upload.content_type,
-                    metadata,
-                    now,
-                    limits.expiry(now)
-                ],
+                "INSERT OR IGNORE INTO ledger(blob,account,area,key,size,state,updated_at)
+                   VALUES(?,?,?,?,?,'deleting',?)",
+                params![old_blob, account, area.as_str(), key, old_charge, now],
             )?;
-            tx.execute(
-                "INSERT INTO usage(account,area,bytes,items) VALUES(?,?,?,?)
-                   ON CONFLICT(account,area) DO UPDATE SET bytes=bytes+excluded.bytes-?, items=items+excluded.items",
-                params![
-                    account,
-                    area.as_str(),
-                    size as i64,
-                    i64::from(old.is_none()),
-                    old_size as i64
-                ],
-            )?;
-            tx.commit()?;
-            Ok(())
-        })();
-        recorded.map_err(Uncommitted)?;
-        inner.committed_total = inner.committed_total.saturating_sub(old_size) + size;
-        inner.ledger_total = inner.ledger_total.saturating_sub(reserved.max(0) as u64) + old_size;
-        // Still under the lock: a reader sees the object only with its file.
-        let renamed = fs::rename(self.tmp_path(blob), &target);
-        if let Ok(dir) = File::open(&parent) {
-            let _ = dir.sync_all();
         }
+        tx.execute("DELETE FROM ledger WHERE blob=?", params![blob])?;
+        tx.execute(
+            "INSERT INTO items(account,area,key,blob,size,charge,content_type,metadata,written_at,expires_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![
+                account,
+                area.as_str(),
+                key,
+                blob,
+                size as i64,
+                cost as i64,
+                upload.content_type,
+                metadata,
+                now,
+                limits.expiry(now)
+            ],
+        )?;
+        tx.execute(
+            "INSERT INTO usage(account,area,bytes,items) VALUES(?,?,?,?)
+               ON CONFLICT(account,area) DO UPDATE SET bytes=bytes+excluded.bytes-?, items=items+excluded.items",
+            params![
+                account,
+                area.as_str(),
+                cost as i64,
+                i64::from(old.is_none()),
+                old_charge as i64
+            ],
+        )?;
+        tx.commit()?;
+        inner.committed_total = inner.committed_total.saturating_sub(old_charge) + cost;
+        inner.ledger_total = inner.ledger_total.saturating_sub(reserved.max(0) as u64) + old_charge;
         drop(inner);
-        if let Err(error) = renamed {
-            return Err(Committed(io_fault("rename", error)));
-        }
         if let Some((old_blob, _, _)) = old {
-            self.finish_delete(account, &old_blob, old_size);
+            self.finish_delete(account, &old_blob, old_charge);
         }
         Ok(Head {
             key: key.clone(),
@@ -1285,6 +1434,12 @@ impl UserStorage {
             return Err(too_large(max));
         }
         let blob = random_id();
+        let overhead = key.len() as u64 + metadata_bytes(&options.metadata);
+        let initial = charge(
+            declared.unwrap_or(0),
+            overhead,
+            self.options.min_object_bytes,
+        );
         let replaced = {
             let mut inner = self.lock();
             let current = Self::live(&inner.conn, account, area, key)?;
@@ -1300,7 +1455,17 @@ impl UserStorage {
             {
                 return Err(precondition_failed());
             }
-            let replaced = current.map_or(0, |h| h.size);
+            let replaced = match &current {
+                Some(h) => inner
+                    .conn
+                    .query_row(
+                        "SELECT charge FROM items WHERE blob=?",
+                        params![h.etag],
+                        |r| r.get::<_, i64>(0),
+                    )?
+                    .max(0) as u64,
+                None => 0,
+            };
             self.hold(
                 &mut inner,
                 Hold {
@@ -1309,7 +1474,7 @@ impl UserStorage {
                     key,
                     blob: &blob,
                     from: None,
-                    to: declared.unwrap_or(0),
+                    to: initial,
                     replaced,
                 },
             )?;
@@ -1319,9 +1484,11 @@ impl UserStorage {
             .write(true)
             .create_new(true)
             .open(self.tmp_path(&blob));
-        let file = match file {
+        // The new name in `tmp/` is durable before the ledger says `writing`.
+        let file = match file.and_then(|f| sync_dir(&self.dir.join("tmp")).map(|()| f)) {
             Ok(file) => file,
             Err(e) => {
+                let _ = fs::remove_file(self.tmp_path(&blob));
                 self.cancel(&blob);
                 return Err(io_fault("create", e));
             }
@@ -1342,7 +1509,8 @@ impl UserStorage {
             if_match: options.if_match,
             file: Some(file),
             written: 0,
-            reserved: declared.unwrap_or(0),
+            reserved: initial,
+            overhead,
             declared,
             replaced,
             sniff: Vec::new(),
@@ -1439,7 +1607,7 @@ impl UserStorage {
         let row: Option<(i64, String, i64, i64)> = inner
             .conn
             .query_row(
-                "SELECT rowid,blob,size,expires_at FROM items WHERE account=? AND area=? AND key=?",
+                "SELECT rowid,blob,charge,expires_at FROM items WHERE account=? AND area=? AND key=?",
                 params![account, area.as_str(), key],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -1620,9 +1788,11 @@ mod tests {
     use super::*;
 
     fn open(dir: &Path, f: impl FnOnce(&mut StorageOptions)) -> Arc<UserStorage> {
+        // Tests count bytes exactly: no least charge, only key + metadata.
         let mut options = StorageOptions {
             dir: Some(dir.to_path_buf()),
             min_free_bytes: 0,
+            min_object_bytes: 0,
             sweep_interval_ms: 3_600_000,
             ..StorageOptions::default()
         };
@@ -1680,14 +1850,15 @@ mod tests {
         let (objects, next) = s.list("acc", a, "bt/", next.as_deref(), 1).unwrap();
         assert_eq!((objects[0].key.as_str(), next), ("bt/2", None));
         let u = s.usage("acc", a).unwrap();
-        assert_eq!((u.committed_bytes, u.used_bytes, u.objects), (7, 7, 3));
+        // Charged: body + key + metadata (5+4+14, 1+4, 1+5).
+        assert_eq!((u.committed_bytes, u.used_bytes, u.objects), (34, 34, 3));
         // Replacing frees the old object.
         put(&s, "acc", a, "bt/1", b"hi").unwrap();
-        assert_eq!(s.usage("acc", a).unwrap().used_bytes, 4);
+        assert_eq!(s.usage("acc", a).unwrap().used_bytes, 17);
         assert!(s.delete("acc", a, "bt/1").unwrap());
         assert!(!s.delete("acc", a, "bt/1").unwrap());
         let u = s.usage("acc", a).unwrap();
-        assert_eq!((u.committed_bytes, u.deleting_bytes, u.objects), (2, 0, 2));
+        assert_eq!((u.committed_bytes, u.deleting_bytes, u.objects), (11, 0, 2));
         assert_eq!(files(dir.path()), 2);
         // The other area is apart.
         assert!(
@@ -1755,7 +1926,7 @@ mod tests {
         }
         // Nothing was left behind by the refused writes.
         assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
-        assert_eq!(s.usage("acc", a).unwrap().used_bytes, 1);
+        assert_eq!(s.usage("acc", a).unwrap().used_bytes, 2);
     }
 
     #[test]
@@ -1819,15 +1990,16 @@ mod tests {
         let a = StorageArea::Long;
         put(&s, "acc", a, "a", &[0; 60]).unwrap();
         assert_eq!(
-            code(put(&s, "acc", a, "b", &[0; 41]).unwrap_err()),
+            code(put(&s, "acc", a, "b", &[0; 39]).unwrap_err()),
             "quota_exceeded"
         );
-        put(&s, "acc", a, "b", &[0; 40]).unwrap();
+        // 61 + 39 (key bytes count).
+        put(&s, "acc", a, "b", &[0; 38]).unwrap();
         // Replacing a by an object of the same size fits.
         put(&s, "acc", a, "a", &[1; 60]).unwrap();
         assert_eq!(s.usage("acc", a).unwrap().committed_bytes, 100);
         // Another account has its own quota.
-        put(&s, "other", a, "a", &[0; 100]).unwrap();
+        put(&s, "other", a, "a", &[0; 99]).unwrap();
         assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
         assert_eq!(StorageCode::QuotaExceeded.status(), 413);
         assert_eq!(
@@ -1839,14 +2011,14 @@ mod tests {
     #[test]
     fn concurrent_writes_never_overshoot() {
         let dir = tempfile::tempdir().unwrap();
-        let s = open(dir.path(), |o| o.short.quota_bytes = 10_000);
+        let s = open(dir.path(), |o| o.short.quota_bytes = 10_500);
         let threads: Vec<_> = (0..16)
             .map(|t| {
                 let s = s.clone();
                 std::thread::spawn(move || {
                     let mut ok = 0;
                     for i in 0..20 {
-                        let key = format!("{t}/{i}");
+                        let key = format!("{t:02}/{i:02}");
                         if put(&s, "acc", StorageArea::Short, &key, &[7; 100]).is_ok() {
                             ok += 1;
                         }
@@ -1860,7 +2032,7 @@ mod tests {
         assert_eq!(ok, 100);
         assert_eq!(
             (u.committed_bytes, u.objects, u.used_bytes),
-            (10_000, 100, 10_000)
+            (10_500, 100, 10_500)
         );
         assert_eq!(files(dir.path()), 100);
     }
@@ -1875,7 +2047,7 @@ mod tests {
             .upload("acc", a, "a", PutOptions::default(), Some(60))
             .unwrap();
         let u = s.usage("acc", a).unwrap();
-        assert_eq!((u.uncertain_bytes, u.used_bytes), (60, 60));
+        assert_eq!((u.uncertain_bytes, u.used_bytes), (61, 61));
         assert_eq!(u.reservations[0]["state"], "writing");
         // Growing chunk by chunk (writer): refused when over.
         let mut u2 = s
@@ -1890,7 +2062,7 @@ mod tests {
         let u = s.usage("acc", a).unwrap();
         assert_eq!(
             (u.committed_bytes, u.uncertain_bytes, u.reservations.len()),
-            (60, 0, 0)
+            (61, 0, 0)
         );
         // A short upload is refused at commit.
         let mut short = s
@@ -1898,7 +2070,7 @@ mod tests {
             .unwrap();
         short.write(&[0; 5]).unwrap();
         assert_eq!(code(short.commit().unwrap_err()), "invalid_request");
-        put(&s, "acc", a, "c", &[0; 40]).unwrap();
+        put(&s, "acc", a, "c", &[0; 38]).unwrap();
         assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
         assert_eq!(s.usage("acc", a).unwrap().used_bytes, 100);
     }
@@ -2035,7 +2207,7 @@ mod tests {
                     assert!(chunk.iter().all(|&b| b == f), "torn object {}", object.key);
                     offset += chunk.len() as u64;
                 }
-                total += object.size;
+                total += object.size + object.key.len() as u64;
             }
             // `recover` cancelled the writes in flight and finished the deletes.
             let u = s.usage("acc", StorageArea::Short).unwrap();
@@ -2060,7 +2232,7 @@ mod tests {
             std::mem::forget(u);
             assert_eq!(
                 s.usage("acc", StorageArea::Short).unwrap().uncertain_bytes,
-                7
+                8
             );
         }
         // A committed object whose rename did not happen yet.
@@ -2085,7 +2257,7 @@ mod tests {
         assert_eq!((head.etag, data.as_slice()), (blob, &b"committed"[..]));
         assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
         let u = s.usage("acc", StorageArea::Short).unwrap();
-        assert_eq!((u.used_bytes, u.uncertain_bytes), (9, 0));
+        assert_eq!((u.used_bytes, u.uncertain_bytes), (10, 0));
     }
 
     #[test]
@@ -2101,10 +2273,11 @@ mod tests {
         assert_eq!(h.to_json()["expiresAt"], Value::Null);
         assert_eq!(h.summary()["expiresAt"], Value::Null);
         assert_eq!(
-            code(put(&s, "acc", d, "journal", &[0; 41]).unwrap_err()),
+            // 60 + 9 key bytes, then 25 + 7: one byte over.
+            code(put(&s, "acc", d, "journal", &[0; 25]).unwrap_err()),
             "quota_exceeded"
         );
-        put(&s, "acc", d, "journal", &[0; 40]).unwrap();
+        put(&s, "acc", d, "journal", &[0; 24]).unwrap();
         put(&s, "acc", StorageArea::Short, "tmp", b"x").unwrap();
         std::thread::sleep(Duration::from_millis(5));
         // The sweep at the end of time removes the short object only.
@@ -2123,7 +2296,7 @@ mod tests {
         );
         // The global disk cap counts durable bytes too.
         let dir2 = tempfile::tempdir().unwrap();
-        let capped = open(dir2.path(), |o| o.disk_cap_bytes = 10);
+        let capped = open(dir2.path(), |o| o.disk_cap_bytes = 11);
         put(&capped, "a", d, "k", &[0; 10]).unwrap();
         assert_eq!(
             code(put(&capped, "b", StorageArea::Short, "k", b"1").unwrap_err()),
@@ -2217,7 +2390,10 @@ mod tests {
             assert_eq!(body, format!("writer {} done", winners[0]).as_bytes());
             // The losers left nothing behind: no file, no ledger entry.
             let u = s.usage("acc", d).unwrap();
-            assert_eq!((u.used_bytes, u.reservations.len()), (body.len() as u64, 0));
+            assert_eq!(
+                (u.used_bytes, u.reservations.len()),
+                (body.len() as u64 + 9, 0)
+            );
             assert_eq!(fs::read_dir(dir.path().join("tmp")).unwrap().count(), 0);
         }
     }
@@ -2248,12 +2424,150 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!((head.etag, body.as_slice()), (etag, &b"order 1"[..]));
-        assert_eq!(s.usage("acc", StorageArea::Durable).unwrap().used_bytes, 7);
+        assert_eq!(s.usage("acc", StorageArea::Durable).unwrap().used_bytes, 14);
+    }
+
+    #[test]
+    fn empty_objects_cost_a_least_charge_and_areas_hold_a_bounded_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = open(dir.path(), |o| {
+            o.min_object_bytes = 4096;
+            o.short.quota_bytes = 3 * 4096 + 100;
+            o.long.max_objects = 3;
+        });
+        let meta = PutOptions {
+            metadata: [("m".to_string(), "v".repeat(10))].into(),
+            ..PutOptions::default()
+        };
+        // 0 bytes, key "e0" and 11 metadata bytes: 4096 + 2 + 11.
+        let h = s
+            .put("acc", StorageArea::Short, "e0", b"", meta.clone())
+            .unwrap();
+        assert_eq!(h.size, 0);
+        assert_eq!(
+            s.usage("acc", StorageArea::Short).unwrap().committed_bytes,
+            4109
+        );
+        put(&s, "acc", StorageArea::Short, "e1", b"").unwrap();
+        put(&s, "acc", StorageArea::Short, "e2", b"").unwrap();
+        // A loop of empty objects stops at the quota.
+        assert_eq!(
+            code(put(&s, "acc", StorageArea::Short, "e3", b"").unwrap_err()),
+            "quota_exceeded"
+        );
+        // Count limit: the fourth new key is refused, replacing one is fine.
+        for k in ["a", "b", "c"] {
+            put(&s, "acc", StorageArea::Long, k, b"1").unwrap();
+        }
+        let e = put(&s, "acc", StorageArea::Long, "d", b"1").unwrap_err();
+        assert_eq!(code(e), "quota_exceeded");
+        put(&s, "acc", StorageArea::Long, "a", b"2").unwrap();
+        // Uploads in progress of new keys count too.
+        s.delete("acc", StorageArea::Long, "c").unwrap();
+        let pending = s
+            .upload("acc", StorageArea::Long, "p", PutOptions::default(), None)
+            .unwrap();
+        assert_eq!(
+            code(put(&s, "acc", StorageArea::Long, "q", b"1").unwrap_err()),
+            "quota_exceeded"
+        );
+        drop(pending);
+        put(&s, "acc", StorageArea::Long, "q", b"1").unwrap();
+        assert_eq!(s.usage("acc", StorageArea::Long).unwrap().objects, 3);
+        // Another account has its own count.
+        put(&s, "bob", StorageArea::Long, "d", b"1").unwrap();
+    }
+
+    #[test]
+    fn recover_drops_rows_without_files_and_files_without_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (lost, orphan) = {
+            let s = open(dir.path(), |_| {});
+            let lost = put(&s, "acc", StorageArea::Long, "lost", b"12345").unwrap();
+            put(&s, "acc", StorageArea::Long, "kept", b"1").unwrap();
+            // A file placed under its final name whose commit never came.
+            let u = s
+                .upload(
+                    "acc",
+                    StorageArea::Long,
+                    "half",
+                    PutOptions::default(),
+                    None,
+                )
+                .unwrap();
+            let orphan = s.blob_path("acc", &u.blob);
+            fs::write(&orphan, b"placed").unwrap();
+            std::mem::forget(u);
+            (lost, orphan)
+        };
+        fs::remove_file(
+            dir.path()
+                .join("blobs")
+                .join(UserStorage::shard("acc"))
+                .join(&lost.etag),
+        )
+        .unwrap();
+        let s = open(dir.path(), |_| {});
+        assert!(s.head("acc", StorageArea::Long, "lost").unwrap().is_none());
+        assert!(!orphan.exists());
+        let u = s.usage("acc", StorageArea::Long).unwrap();
+        assert_eq!((u.committed_bytes, u.objects, u.used_bytes), (5, 1, 5));
+        assert_eq!(files(dir.path()), 1);
     }
 
     #[test]
     fn iso_dates() {
         assert_eq!(iso_ms(0), "1970-01-01T00:00:00.000Z");
         assert_eq!(iso_ms(1_700_000_000_123), "2023-11-14T22:13:20.123Z");
+    }
+}
+
+/// Throughput of small writes by two accounts in parallel (run with
+/// `cargo test --release -p funrun --lib storage_bench -- --ignored --nocapture`).
+#[cfg(test)]
+mod storage_bench {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn two_accounts_writing_in_parallel() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = UserStorage::open(StorageOptions {
+            dir: Some(dir.path().to_path_buf()),
+            min_free_bytes: 0,
+            sweep_interval_ms: 3_600_000,
+            ..StorageOptions::default()
+        })
+        .unwrap();
+        let per_account = 300;
+        let rate = |accounts: usize| {
+            let started = std::time::Instant::now();
+            let threads: Vec<_> = (0..accounts)
+                .map(|a| {
+                    let s = s.clone();
+                    std::thread::spawn(move || {
+                        for i in 0..per_account {
+                            s.put(
+                                &format!("acc{a}"),
+                                StorageArea::Short,
+                                &format!("k{i}"),
+                                &[7; 1024],
+                                PutOptions::default(),
+                            )
+                            .unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for t in threads {
+                t.join().unwrap();
+            }
+            (accounts * per_account) as f64 / started.elapsed().as_secs_f64()
+        };
+        let one = rate(1);
+        let two = rate(2);
+        eprintln!(
+            "BENCH one account: {one:.0} puts/s; two accounts in parallel: {two:.0} puts/s in all"
+        );
     }
 }

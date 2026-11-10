@@ -7,6 +7,12 @@ defmodule GatewayWeb.Endpoint do
   )
 
   plug(Plug.RequestId)
-  plug(GatewayWeb.Plugs.Parsers, parsers: [:json], pass: ["application/json"], json_decoder: Jason)
+
+  plug(GatewayWeb.Plugs.Parsers,
+    parsers: [:json],
+    pass: ["application/json"],
+    json_decoder: Jason
+  )
+
   plug(GatewayWeb.Router)
 end

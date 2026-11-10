@@ -189,10 +189,15 @@ impl Store {
             .prepare("SELECT name FROM pragma_table_info('measurements')")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        for column in ["storage_read", "storage_written"] {
+        for (column, kind) in [
+            ("storage_read", "INTEGER"),
+            ("storage_written", "INTEGER"),
+            ("storage_calls", "INTEGER"),
+            ("storage_ms", "REAL"),
+        ] {
             if !columns.iter().any(|c| c == column) {
                 conn.execute_batch(&format!(
-                    "ALTER TABLE measurements ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0;"
+                    "ALTER TABLE measurements ADD COLUMN {column} {kind} NOT NULL DEFAULT 0;"
                 ))?;
             }
         }
@@ -963,12 +968,14 @@ impl Store {
     ) -> Result<()> {
         self.conn.execute(
             "INSERT INTO measurements(account,day,attempts,cpu,wall,reads,outputs,read_ms,
-                 storage_read,storage_written)
-               VALUES(?,?,1,?,?,?,?,?,?,?) ON CONFLICT(account,day) DO UPDATE SET
+                 storage_read,storage_written,storage_calls,storage_ms)
+               VALUES(?,?,1,?,?,?,?,?,?,?,?,?) ON CONFLICT(account,day) DO UPDATE SET
                attempts=attempts+1, cpu=cpu+excluded.cpu, wall=wall+excluded.wall,
                reads=reads+excluded.reads, outputs=outputs+excluded.outputs,
                read_ms=read_ms+excluded.read_ms, storage_read=storage_read+excluded.storage_read,
-               storage_written=storage_written+excluded.storage_written",
+               storage_written=storage_written+excluded.storage_written,
+               storage_calls=storage_calls+excluded.storage_calls,
+               storage_ms=storage_ms+excluded.storage_ms",
             params![
                 account,
                 utc_day(now_ms()),
@@ -978,28 +985,33 @@ impl Store {
                 output_bytes as i64,
                 usage.read_ms,
                 usage.storage_read_bytes as i64,
-                usage.storage_write_bytes as i64
+                usage.storage_write_bytes as i64,
+                usage.storage_calls as i64,
+                usage.storage_ms
             ],
         )?;
         Ok(())
     }
 
-    /// Adds user storage bytes moved over HTTP (functions count theirs in
-    /// [`Store::measure`]) to the account's daily counters.
-    pub fn measure_storage(&self, account: &str, read: u64, written: u64) -> Result<()> {
+    /// Adds one HTTP storage request (functions count theirs in
+    /// [`Store::measure`]) to the account's daily counters: bytes actually
+    /// sent or stored, and the time it took.
+    pub fn measure_storage(&self, account: &str, read: u64, written: u64, ms: f64) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO measurements(account,day,storage_read,storage_written) VALUES(?,?,?,?)
+            "INSERT INTO measurements(account,day,storage_read,storage_written,storage_calls,storage_ms)
+               VALUES(?,?,?,?,1,?)
                ON CONFLICT(account,day) DO UPDATE SET storage_read=storage_read+excluded.storage_read,
-               storage_written=storage_written+excluded.storage_written",
-            params![account, utc_day(now_ms()), read as i64, written as i64],
+               storage_written=storage_written+excluded.storage_written,
+               storage_calls=storage_calls+1, storage_ms=storage_ms+excluded.storage_ms",
+            params![account, utc_day(now_ms()), read as i64, written as i64, ms],
         )?;
         Ok(())
     }
 
     pub fn measurements(&self, account: &str) -> Result<Value> {
         let mut stmt = self.conn.prepare(
-            "SELECT day,attempts,cpu,wall,reads,outputs,read_ms,storage_read,storage_written
-               FROM measurements WHERE account=? ORDER BY day DESC LIMIT 31",
+            "SELECT day,attempts,cpu,wall,reads,outputs,read_ms,storage_read,storage_written,
+                 storage_calls,storage_ms FROM measurements WHERE account=? ORDER BY day DESC LIMIT 31",
         )?;
         let rows = stmt.query_map(params![account], |r| {
             Ok(json!({
@@ -1012,6 +1024,8 @@ impl Store {
                 "readMs": r.get::<_, f64>(6)?,
                 "storageReadBytes": r.get::<_, i64>(7)?,
                 "storageWrittenBytes": r.get::<_, i64>(8)?,
+                "storageCalls": r.get::<_, i64>(9)?,
+                "storageMs": r.get::<_, f64>(10)?,
             }))
         })?;
         Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))

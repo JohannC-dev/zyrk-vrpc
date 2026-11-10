@@ -157,7 +157,12 @@ defmodule GatewayWeb.FunctionsController do
       redirect: false,
       raw: true,
       decode_body: false,
-      into: &relay/2
+      into: &relay/2,
+      # HTTP/1 only: Finch then runs the request in this process, so the
+      # body stream (`upload_stream/0`) and `relay/2` read and write `conn`
+      # through this process's dictionary. An HTTP/2 pool would run them in
+      # the pool's process, where `read_body/2` and `chunk/2` are not allowed.
+      connect_options: [protocols: [:http1]]
     ]
 
     request =
@@ -216,7 +221,8 @@ defmodule GatewayWeb.FunctionsController do
     )
   end
 
-  # funrun's answer, relayed to the client as it arrives.
+  # funrun's answer, relayed to the client as it arrives (same process as
+  # the request: see `connect_options` in `forward_storage/5`).
   defp relay({:data, data}, {req, response}) do
     conn = Process.get(@conn_key)
 
@@ -246,4 +252,3 @@ defmodule GatewayWeb.FunctionsController do
     end)
   end
 end
-
