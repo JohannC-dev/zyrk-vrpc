@@ -2741,16 +2741,11 @@ mod storage_v2_tests {
         ));
         p.insert("cursor".into(), cursor);
         query::wallet_operations(&mut Store::snapshot(d)?, &wallet(3), &p)?;
-        // A crash after the commit left the old file: removed at startup,
-        // since the file the index names is there.
+        // A crash after the commit left the old file: removed at the next
+        // startup, however fresh (no rewrite can be in flight then), since
+        // the file the index names is there.
         fs::write(h0.join("blocks.t2"), b"old")?;
-        // A fresh one may be a rewrite in flight: kept.
-        assert_eq!(maintenance::sweep_hours(d, &db)?.files, 1, "stale tmp only");
-        File::options()
-            .write(true)
-            .open(h0.join("blocks.t2"))?
-            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))?;
-        assert_eq!(maintenance::sweep_hours(d, &db)?.files, 1, "old file");
+        assert_eq!(maintenance::sweep_hours(d, &db)?.files, 2, "old file, stale tmp");
         assert!(!h0.join("blocks.t2").exists() && !stale.exists());
 
         // Power loss before the new name reached the disk: the index names
@@ -2775,6 +2770,30 @@ mod storage_v2_tests {
         remove_hours(d, &[hour_name(base * HOUR_MS)])?;
         add(d, &db, &dict, &mut persisted, base, &rows(base, 40, 0))?;
         assert_eq!(rows_of(base)?, before_rows.0);
+        exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_background_recompression_never_holds_back_the_sealing_loop() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        add(d, &db, &dict, &mut persisted, base, &rows(base, 30, 0))?;
+        // The index locked by someone else: the step waits on it, the loop
+        // does not.
+        let other = Connection::open(d.join("index.sqlite"))?;
+        other.execute_batch("BEGIN EXCLUSIVE")?;
+        let mut bg = maintenance::Background::default();
+        let t = Instant::now();
+        assert!(bg.start(d));
+        assert!(!bg.start(d), "one step at a time");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        other.execute_batch("COMMIT")?;
+        bg.wait();
+        let cold = blocks_file(&db, base)?;
+        assert!(cold.starts_with(maintenance::COLD_PREFIX), "{cold}");
         exact(d)?;
         Ok(())
     }
@@ -3325,14 +3344,14 @@ mod storage_v2_tests {
         let lock = maintenance::try_upgrade_lock(d)?.unwrap();
         maintenance::upgrade_hour_with(&store, &db, base, 3, wallet_file::LEVEL, &hooks)?.unwrap();
         assert!(swept.take().unwrap().deferred);
+        // Nor can `recompress` or `drop-wallet-tables` run meanwhile.
+        let e = maintenance::recompress(d, &Args(vec![])).unwrap_err();
+        assert!(format!("{e:#}").contains("upgrade-hours"), "{e:#}");
+        let e = maintenance::drop_wallet_tables_with(d, true, &|_| Ok(u64::MAX), &|_| Ok(()))
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("upgrade-hours"), "{e:#}");
         drop(lock);
-        // Without the lock (a rewrite of another kind): its fresh file is
-        // not stale, so kept too.
-        maintenance::upgrade_hour_with(&store, &db, base + 1, 3, wallet_file::LEVEL, &hooks)?
-            .unwrap();
-        let s = swept.take().unwrap();
-        assert!(!s.deferred && s.files == 0 && s.incidents == 0, "{s:?}");
-        for h in [base, base + 1] {
+        for h in [base] {
             let f = blocks_file(&db, h)?;
             assert!(
                 d.join("hours")
@@ -3789,6 +3808,16 @@ mod storage_v2_tests {
             h0.join("wallets.build.t2.tmp"),
             b"fresh: a build may be running",
         )?;
+        // Any other `*.tmp` left by a crash, however named.
+        for t in [
+            "wallets.upgrade.t2.tmp",
+            "wallets.recompress.t2.tmp",
+            "wallets.verify.spill.tmp",
+            "tx.t2.tmp",
+        ] {
+            fs::write(h0.join(t), b"x")?;
+            set_old(&h0.join(t))?;
+        }
         // An orphan directory (seal of an hour pruned meanwhile), and a fresh one.
         let orphan = d.join("hours").join(hour_name((base - 30) * HOUR_MS));
         fs::create_dir_all(&orphan)?;
@@ -3797,8 +3826,9 @@ mod storage_v2_tests {
         let fresh = d.join("hours").join(hour_name((base - 31) * HOUR_MS));
         fs::create_dir_all(&fresh)?;
         let swept = maintenance::sweep_hours(d, &db)?;
-        assert_eq!((swept.files, swept.orphan_dirs), (4, 1));
+        assert_eq!((swept.files, swept.orphan_dirs), (8, 1));
         assert!(!orphan.exists() && fresh.exists());
+        assert!(!h0.join("tx.t2.tmp").exists());
         assert!(h0.join("wallets.build.t2.tmp").exists());
         assert!(h0.join("blocks.t2").exists() && h0.join(wallet_file::NAME).exists());
         exact(d)?;

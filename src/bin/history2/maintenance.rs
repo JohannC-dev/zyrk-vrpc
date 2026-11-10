@@ -729,6 +729,49 @@ fn old_tables_present(db: &Connection) -> Result<bool> {
     Ok(false)
 }
 
+/// The collector's recompression, one [`recompress_step`] at a time on a
+/// thread of its own (lowered CPU and I/O priority, own index connection):
+/// the sealing loop starts a step when none runs and never waits for it.
+#[derive(Default)]
+pub struct Background {
+    running: Option<std::thread::JoinHandle<Failures>>,
+    failures: Failures,
+}
+impl Background {
+    /// Starts the next step unless one still runs; returns whether it did.
+    pub fn start(&mut self, dir: &Path) -> bool {
+        if let Some(h) = self.running.take() {
+            if !h.is_finished() {
+                self.running = Some(h);
+                return false;
+            }
+            // A panicked step loses its failure list (retried at once).
+            self.failures = h.join().unwrap_or_default();
+        }
+        let mut failures = std::mem::take(&mut self.failures);
+        let dir = dir.to_owned();
+        self.running = Some(std::thread::spawn(move || {
+            lower_priority();
+            let step = (|| -> Result<bool> {
+                let db = Connection::open(dir.join("index.sqlite"))?;
+                db.busy_timeout(std::time::Duration::from_secs(60))?;
+                recompress_step(&dir, &db, &mut failures)
+            })();
+            if let Err(error) = step {
+                eprintln!("{}", json!({"recompression_error":format!("{error:#}")}));
+            }
+            failures
+        }));
+        true
+    }
+    /// Waits for the running step, if any (tests).
+    pub fn wait(&mut self) {
+        if let Some(h) = self.running.take() {
+            self.failures = h.join().unwrap_or_default();
+        }
+    }
+}
+
 /// One step of the background recompression (materializer, when caught up):
 /// the oldest cold hour not recompressed yet and not failed recently. Returns
 /// whether one was tried. An hour that fails is logged, then skipped for a
@@ -770,10 +813,16 @@ pub fn recompress_step(dir: &Path, db: &Connection, failures: &mut Failures) -> 
     Ok(true)
 }
 
-/// The collector's locks (`live/run.lock`, `live/writer.lock`), held until
-/// dropped; an error while the collector runs.
+/// The collector's locks (`live/run.lock`, `live/writer.lock`) and the
+/// `upgrade-hours` lock, held until dropped; an error while the collector or
+/// an `upgrade-hours` runs (its files renamed in place before their commit
+/// would be lost in a copied index, or recompressed under it).
 fn writer_locks(dir: &Path) -> Result<Vec<File>> {
     let mut locks = Vec::new();
+    locks.push(
+        try_upgrade_lock(dir)?
+            .with_context(|| format!("{UPGRADE_LOCK} is held: wait for upgrade-hours to finish"))?,
+    );
     fs::create_dir_all(dir.join("live"))?;
     for name in ["run.lock", "writer.lock"] {
         let f = fs::OpenOptions::new()
@@ -823,23 +872,21 @@ pub fn recompress(dir: &Path, a: &Args) -> Result<()> {
 }
 
 /// Temporary names in an hour directory, left by an interrupted recompression,
-/// seal or `build-wallet-files`; never the name of a live file.
-const STALE_TEMPS: [&str; 12] = [
-    // Left by an `order-hours` stopped while writing (it writes in seconds).
-    "order.t2.tmp",
-    // Left by a seal stopped while writing the token names.
-    "tokens.t2.tmp",
+/// seal or `build-wallet-files`, that do not end in `.tmp` (every `*.tmp`
+/// file is temporary: [`is_temp`]); never the name of a live file.
+const STALE_TEMPS: [&str; 5] = [
     "wallets.prev.t2",
     "wallets.recompress.t2",
     "wallets.upgrade.t2",
-    "wallets.upgrade.spill.tmp",
-    "wallets.t2.tmp",
     "wallets.build.t2",
-    "wallets.build.t2.tmp",
-    "wallets.build.spill.tmp",
     "wallets.verify.t2",
-    "wallets.verify.t2.tmp",
 ];
+/// A temporary file of an hour directory: `*.tmp` (`order.t2.tmp`,
+/// `tx.t2.tmp`, `tokens.t2.tmp`, `wallets.*.tmp`, `blocks*.t2.tmp`, spills)
+/// or one of [`STALE_TEMPS`].
+fn is_temp(name: &str) -> bool {
+    name.ends_with(".tmp") || STALE_TEMPS.contains(&name)
+}
 /// A temporary file or orphan directory younger than this may still be in use
 /// by a running `build-wallet-files` or `verify`.
 const STALE_AFTER_MS: i64 = HOUR_MS;
@@ -921,9 +968,13 @@ pub fn try_upgrade_lock(dir: &Path) -> Result<Option<File>> {
 ///
 /// While `upgrade-hours` runs (its lock held), nothing is touched: the files
 /// it renames into place just before committing are not leftovers. The lock
-/// is held for the sweep, so an `upgrade-hours` cannot start meanwhile. Other
-/// blocks files are removed only once older than [`STALE_AFTER_MS`] too (the
-/// collector's own recompression renames its file just before its commit).
+/// is held for the sweep, so an `upgrade-hours` cannot start meanwhile. The
+/// caller holds `live/writer.lock` (collector startup): no other rewrite can
+/// be in flight (the collector's own recompression has not started,
+/// `recompress` and `drop-wallet-tables` take both locks), so the other
+/// blocks file of an hour left by a crash goes at once. Temporary files go
+/// once older than [`STALE_AFTER_MS`]: `order-hours` writes beside the
+/// collector without these locks.
 pub fn sweep_hours(dir: &Path, db: &Connection) -> Result<Swept> {
     let mut out = Swept::default();
     let Some(_lock) = try_upgrade_lock(dir)? else {
@@ -947,8 +998,11 @@ pub fn sweep_hours(dir: &Path, db: &Connection) -> Result<Swept> {
         if let Ok(rd) = fs::read_dir(&hdir) {
             for e in rd.flatten() {
                 let n = e.file_name().to_string_lossy().into_owned();
-                if n.starts_with("blocks") && n.ends_with(".t2.tmp") {
-                    if age_ms(&e.path()) >= STALE_AFTER_MS && fs::remove_file(e.path()).is_ok() {
+                if is_temp(&n) {
+                    if e.file_type().is_ok_and(|t| t.is_file())
+                        && age_ms(&e.path()) >= STALE_AFTER_MS
+                        && fs::remove_file(e.path()).is_ok()
+                    {
                         out.files += 1;
                     }
                 } else if is_blocks_file(&n) && n != *file {
@@ -958,8 +1012,7 @@ pub fn sweep_hours(dir: &Path, db: &Connection) -> Result<Swept> {
         }
         if hdir.join(file).exists() {
             for o in &others {
-                let p = hdir.join(o);
-                if age_ms(&p) >= STALE_AFTER_MS && fs::remove_file(&p).is_ok() {
+                if fs::remove_file(hdir.join(o)).is_ok() {
                     out.files += 1;
                 }
             }
@@ -990,12 +1043,6 @@ pub fn sweep_hours(dir: &Path, db: &Connection) -> Result<Swept> {
                         "missing": file, "kept": others, "hint": "remove-hours then let the archive repair it"})
                     );
                 }
-            }
-        }
-        for t in STALE_TEMPS {
-            let p = hdir.join(t);
-            if p.exists() && age_ms(&p) >= STALE_AFTER_MS && fs::remove_file(&p).is_ok() {
-                out.files += 1;
             }
         }
     }

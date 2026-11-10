@@ -109,7 +109,7 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
         "orphan_hour_dirs_removed": swept.orphan_dirs, "hours_relocated": swept.relocated,
         "hour_incidents": swept.incidents})
     );
-    let mut recompression_failures = maintenance::Failures::default();
+    let mut recompression = maintenance::Background::default();
     let handoff = fs::read_to_string(dir.join("live/handoff_ms"))?
         .trim()
         .parse()?;
@@ -249,14 +249,14 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
             &[],
         )?;
         // Leftovers of a failed preparation, then cold hours one at a time
-        // (lowered priority) once nothing else is to do.
+        // once nothing else is to do: on a thread of its own (lowered
+        // priority, never waited for), so a zstd 19 pass of minutes never
+        // holds back the next seal.
         if let Err(error) = maintenance::sweep_tmp(dir, 24 * HOUR_MS) {
             eprintln!("{}", json!({"tmp_sweep_error":format!("{error:#}")}));
         }
-        if pending.is_empty()
-            && let Err(error) = maintenance::recompress_step(dir, &db, &mut recompression_failures)
-        {
-            eprintln!("{}", json!({"recompression_error":format!("{error:#}")}));
+        if pending.is_empty() {
+            recompression.start(dir);
         }
         match rx.recv_timeout(Duration::from_secs(10)) {
             Ok(value) => open = value?,
