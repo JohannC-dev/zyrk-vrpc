@@ -227,13 +227,23 @@ ignoré). Un replay est borné par lui-même : 10 min de CPU, 8 Gio de
 lectures, 250 000 livraisons, 10 millions d'événements. Les replays sont
 ≈ 10 fois plus rapides qu'avant (exécutés directement, écritures groupées) ;
 l'option `batchSize` des clients les accélère encore jusqu'à ≈ 2×.
+Un replay dure aussi **30 min au plus** (attentes comprises) ; il a son
+propre espace de stockage (pris sur le quota `short` du compte), et ses
+résultats remontent au client au fil de l'eau.
+
+**Webhooks** : les adresses de destination n'acceptent que les ports **443**
+et **8443** (HTTPS). Un client qui envoyait vers un autre port doit changer
+d'adresse.
 
 **Nouvelle limite d'entrée des livraisons.** Un vrai trade pèse ≈ 2 Ko de
 JSON : un lot de 32 fait ≈ 64 Ko et dépassait les 32 Kio d'arguments
 (`input_limit` dès la première livraison réelle). Les livraisons
 d'événements (direct et replay) ont maintenant leur propre limite, 128 Kio
 (× ⌈`batchSize`/32⌉ en replay) ; les appels directs et les travaux
-(`ctx.jobs.start`) gardent 32 Kio.
+(`ctx.jobs.start`) gardent 32 Kio. `FUNRUN_EXEC_EVENT_INPUT_KB` a un maximum
+(≈ 1 500 Kio : une livraison de replay de 1 000 événements doit tenir dans
+une trame du sandbox) ; au-delà, funrun refuse de démarrer (journal
+`fatal`).
 
 | Variable | Rôle |
 | --- | --- |
