@@ -506,6 +506,13 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
   au plus), contre une trentaine de secondes pour les trades : une livraison
   longue ne les perd pas. `maxReplayEvents` compte les événements de
   l'abonnement (pas les trades).
+  Délai : le fournisseur envoie la ligne 7 ms après son horodatage (médiane,
+  99 % sous 22 ms) ; le collecteur l'écrit au plus 1 s après réception, puis
+  token-api l'indexe (heure ouverte, `withEvents`) et la publie en 100 ms au
+  plus, et funrun la lit à son tour suivant (250 ms au plus). Soit environ
+  0,6 s en moyenne et 1,4 s au plus de la réception à la mise en file de la
+  livraison, hors démarrage de l'exécution (rejeu local :
+  `examples/live_latency.rs`).
 - Les livraisons d'**un même abonnement** sont traitées **une à la fois, dans
   l'ordre** : la suivante attend que la précédente soit finie, nouvelles
   tentatives et `continue` compris. Des abonnements différents, les travaux
