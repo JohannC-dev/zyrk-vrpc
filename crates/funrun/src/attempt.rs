@@ -840,6 +840,11 @@ impl Attempt {
         self.charge_output(size + options.overhead_bytes)?;
         let index = self.webhooks_sent;
         self.webhooks_sent += 1;
+        if self.job.replay.is_some() {
+            // A replay is isolated: nothing reaches the bot. Same checks and
+            // output charge as live, answered as a message never queued.
+            return Ok(serde_json::json!({"id": null, "seq": null, "dropped": true, "replayed": true}));
+        }
         let job = self.job.clone();
         let usage = self.usage.clone();
         let queued = self.engine.db.tx(|s| {

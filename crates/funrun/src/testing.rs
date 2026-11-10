@@ -48,6 +48,8 @@ pub struct FakeState {
     pub history: Vec<Value>,
     /// `coverage` of the first replay page (default: complete).
     pub history_coverage: Option<Value>,
+    /// `sealedUntilMs` of every replay page (default: far in the future).
+    pub history_sealed_until: Option<i64>,
     /// `hours` of every replay page.
     pub history_hours: Vec<Value>,
     /// Answer of `replay_prices`.
@@ -287,7 +289,7 @@ impl Upstream for FakeUpstream {
         Ok(
             json!({"items": items, "nextCursor": next, "coverage": coverage,
             "hours": state.history_hours, "retentionHorizonMs": 0,
-            "sealedUntilMs": i64::MAX / 2}),
+            "sealedUntilMs": state.history_sealed_until.unwrap_or(i64::MAX / 2)}),
         )
     }
 

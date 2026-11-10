@@ -1,9 +1,10 @@
 /**
  * `ctx.storage` for local runs: the host side of the `Storage*` operations
- * of the user-storage API (feat/funrun-user-storage, docs/FUNCTIONS.md,
- * "Stockage"), in memory or in a folder. Same keys, quotas, lifetimes,
- * chunking and error codes as the documented service; the guest side is the
- * sandbox's (local-storage-guest.js until both branches are merged).
+ * of the user storage (crates/funrun/src/storage.rs, docs/FUNCTIONS.md,
+ * "Stockage"), in memory or in a folder. Same areas (`short`, `long`,
+ * `durable`), keys, quota cost, lifetimes, chunking, `ifAbsent` / `ifMatch`
+ * and error codes as the service; the guest side is the sandbox bootstrap's
+ * own `ctx.storage`.
  */
 import { createHash, randomBytes } from "node:crypto";
 import {
@@ -30,16 +31,45 @@ export const localStorageLimits = {
   maxUploads: 4,
   /** Bytes read plus written by one execution (`io_limit`). */
   ioBytes: 1024 * MIB,
+  /** Quota cost floor of one object (`StorageOptions::min_object_bytes`). */
+  minObjectBytes: 4096,
+  /** Objects per area (`AreaOptions::max_objects`). */
+  maxObjects: 100_000,
 } as const;
 
 export interface AreaConfig {
   readonly quotaBytes: number;
-  readonly ttlMs: number;
+  /** `null`: objects never expire (`durable`). */
+  readonly ttlMs: number | null;
 }
-/** `short` and `long` as documented; add an area here to test another one. */
+/** The service's defaults; add an area here to test another one. */
 export const defaultAreas: Readonly<Record<string, AreaConfig>> = {
   short: { quotaBytes: 1024 * MIB, ttlMs: 24 * 3_600_000 },
   long: { quotaBytes: 500 * MIB, ttlMs: 7 * 24 * 3_600_000 },
+  durable: { quotaBytes: 50 * MIB, ttlMs: null },
+};
+
+/** Quota cost of an object, as `storage::charge` (empty objects are not free). */
+const cost = (o: {
+  key: string;
+  size: number;
+  metadata: Record<string, string>;
+}) => {
+  let overhead = Buffer.byteLength(o.key);
+  for (const [k, v] of Object.entries(o.metadata))
+    overhead += k.length + v.length;
+  return Math.max(o.size, localStorageLimits.minObjectBytes) + overhead;
+};
+
+/** `ifMatch`: the object must exist and, unless `"*"`, still have that etag. */
+const checkMatch = (
+  ifMatch: string | null,
+  current: { etag: string } | undefined,
+  key: string,
+) => {
+  if (ifMatch === null) return;
+  if (!current || (ifMatch !== "*" && ifMatch !== current.etag))
+    throw err("precondition_failed", `${key} changed or does not exist`);
 };
 
 export class StorageOpError extends Error {
@@ -72,6 +102,7 @@ interface Upload {
   contentType: string;
   metadata: Record<string, string>;
   ifAbsent: boolean;
+  ifMatch: string | null;
   chunks: Uint8Array[];
   size: number;
   owner: string;
@@ -141,6 +172,7 @@ export class LocalStorage {
   }
   #expire(area: string, index: Map<string, Stored>) {
     const ttl = this.areas[area]!.ttlMs;
+    if (ttl === null) return;
     for (const [key, o] of index)
       if (this.now() >= o.writtenAt + ttl) this.#remove(area, index, key);
   }
@@ -179,6 +211,11 @@ export class LocalStorage {
     renameSync(`${file}.tmp`, file);
   }
 
+  #expiresAt(area: string, o: Stored): number | null {
+    const ttl = this.areas[area]!.ttlMs;
+    return ttl === null ? null : o.writtenAt + ttl;
+  }
+
   #head(area: string, o: Stored) {
     return {
       key: o.key,
@@ -187,7 +224,7 @@ export class LocalStorage {
       metadata: o.metadata,
       lastModified: new Date(o.writtenAt).toISOString(),
       writtenAt: o.writtenAt,
-      expiresAt: o.writtenAt + this.areas[area]!.ttlMs,
+      expiresAt: this.#expiresAt(area, o),
       etag: o.etag,
     };
   }
@@ -209,7 +246,11 @@ export class LocalStorage {
       contentType?: unknown;
       metadata?: unknown;
       ifAbsent?: unknown;
+      ifMatch?: unknown;
     };
+    if (options.ifMatch !== undefined && options.ifMatch !== null)
+      if (typeof options.ifMatch !== "string")
+        throw err("invalid_request", "ifMatch must be an etag string");
     let type =
       typeof options.contentType === "string" && options.contentType
         ? options.contentType
@@ -243,12 +284,13 @@ export class LocalStorage {
       contentType: type,
       metadata: { ...metadata },
       ifAbsent: !!options.ifAbsent,
+      ifMatch: typeof options.ifMatch === "string" ? options.ifMatch : null,
     };
   }
 
   #used(area: string, index: Map<string, Stored>) {
     let committed = 0;
-    for (const o of index.values()) committed += o.size;
+    for (const o of index.values()) committed += cost(o);
     let reserved = 0;
     for (const u of this.#uploads.values())
       if (u.area === area) reserved += u.size;
@@ -263,6 +305,7 @@ export class LocalStorage {
       contentType: string;
       metadata: Record<string, string>;
       ifAbsent: boolean;
+      ifMatch: string | null;
     },
     pending = 0,
   ) {
@@ -271,9 +314,18 @@ export class LocalStorage {
       throw err("too_large", "An object holds at most 64 MiB", "limit");
     const previous = index.get(key);
     if (previous && o.ifAbsent) throw err("already_exists", `${key} exists`);
+    checkMatch(o.ifMatch, previous, key);
+    if (!previous && index.size >= localStorageLimits.maxObjects)
+      throw err(
+        "quota_exceeded",
+        `The ${area} area holds too many objects`,
+        "limit",
+      );
     const { committed, reserved } = this.#used(area, index);
-    const used = committed + reserved - pending - (previous?.size ?? 0);
-    if (used + body.length > this.areas[area]!.quotaBytes)
+    const used =
+      committed + reserved - pending - (previous ? cost(previous) : 0);
+    const needed = cost({ key, size: body.length, metadata: o.metadata });
+    if (used + needed > this.areas[area]!.quotaBytes)
       throw err("quota_exceeded", `The ${area} area is full`, "limit");
     const stored: Stored = {
       key,
@@ -421,6 +473,10 @@ export class LocalStorage {
         const area = a.area as string;
         const index = this.#area(area);
         const key = this.#key(a.key);
+        const ifMatch = a.if_match ?? null;
+        if (ifMatch !== null && typeof ifMatch !== "string")
+          throw err("invalid_request", "ifMatch must be an etag string");
+        checkMatch(ifMatch, index.get(key), key);
         if (index.has(key)) this.#remove(area, index, key);
         return null;
       }

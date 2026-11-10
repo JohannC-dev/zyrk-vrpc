@@ -913,7 +913,9 @@ moteur de prix pour `priceVariation`, recréé pour le replay).
   l'horodatage.
 - Heures scellées seulement : l'heure ouverte n'est pas rejouée (`not_sealed`).
 
-**Isolation.** Un replay ne déclenche **aucun webhook** et n'écrit **rien sur
+**Isolation.** Un replay ne déclenche **aucun webhook** (`ctx.webhook.send`
+fait les mêmes vérifications qu'en direct puis répond `{ id: null, seq: null,
+dropped: true, replayed: true }` ; pas d'alerte d'échec) et n'écrit **rien sur
 le flux du compte** (`/v1/events`) : ses `ctx.emit` et les statuts de ses
 exécutions restent dans le replay (`/emits`, `/executions`). `ctx.state` lit et
 écrit une **copie isolée qui démarre vide** (état propre au replay, supprimé

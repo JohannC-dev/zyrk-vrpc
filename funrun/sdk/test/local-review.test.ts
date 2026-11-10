@@ -592,3 +592,51 @@ test("replay: a sliding window fires once observed, and again after falling back
   );
   rmSync(data, { recursive: true });
 });
+
+// ------------------------------------------- ctx.storage from the sandbox --
+
+test("local ctx.storage is the sandbox's: durable area, ifMatch, webhook and tokenInfo", async () => {
+  const runner = await LocalRunner.load(
+    bundle(`
+      run: async (ctx) => {
+        const d = ctx.storage.durable;
+        const first = await d.putJSON("positions", { btc: 1 }, { ifAbsent: true });
+        const second = await d.putJSON("positions", { btc: 2 }, { ifMatch: first.etag });
+        let stale = null;
+        try { await d.putJSON("positions", { btc: 3 }, { ifMatch: first.etag }); } catch (e) { stale = e.code; }
+        let staleDelete = null;
+        try { await d.delete("positions", { ifMatch: first.etag }); } catch (e) { staleDelete = e.code; }
+        const kept = await d.getJSON("positions");
+        await d.delete("positions", { ifMatch: second.etag });
+        const usage = await d.usage();
+        const empty = await ctx.storage.short.put("e", "");
+        const shortUsage = await ctx.storage.short.usage();
+        const sent = await ctx.webhook.send({ hello: 1 });
+        let info = null;
+        try { await ctx.data.tokenInfo("${MINT}"); } catch (e) { info = e.code; }
+        let replay = null;
+        try { await ctx.subscriptions.replay({}); } catch (e) { replay = e.code; }
+        return { expires: first.expiresAt, stale, staleDelete, kept, gone: await d.head("positions"),
+          ttl: usage.ttlMs, quota: usage.quotaBytes, emptyCost: shortUsage.committedBytes,
+          emptyExpires: typeof empty.expiresAt, sent: [sent.seq, sent.dropped], info, replay };
+      },`),
+  );
+  const r = await runner.run("run", null);
+  assert.equal(r.status, "succeeded", JSON.stringify(r.error));
+  assert.deepEqual(r.result, {
+    expires: null,
+    stale: "precondition_failed",
+    staleDelete: "precondition_failed",
+    kept: { btc: 2 },
+    gone: null,
+    ttl: null,
+    quota: 50 * 1024 * 1024,
+    // An empty object costs 4 KiB plus its key, as the service counts it.
+    emptyCost: 4096 + 1,
+    emptyExpires: "number",
+    sent: [1, false],
+    info: "local_data_missing",
+    replay: "local_unsupported",
+  });
+  assert.deepEqual(r.webhooks, [{ hello: 1 }]);
+});

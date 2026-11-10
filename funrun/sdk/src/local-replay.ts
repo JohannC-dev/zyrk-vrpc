@@ -16,7 +16,10 @@
  *   (known only for tokens created in the window, lost at a gap or an hour
  *   with rejected operations), `volume` with `windowMs` (a window fires
  *   only once observed entirely, from 30 s after the start or a gap);
- *   `signalEligible` is always `true`, as in replays.
+ *   `signalEligible` is always `true`, as in replays; trades a window
+ *   cannot judge yet give one `window_not_observed` gap per run, as
+ *   `events::classify_page` (a run ends at a fire, a quiet trade, a gap or
+ *   the end of a source page of {@link SOURCE_PAGE} items).
  *
  * The rules are reproduced, not shared: the service's are in Rust. What a
  * history column cannot give is listed in {@link MISSING_OPERATION_FIELDS}.
@@ -44,6 +47,8 @@ import {
 export const LAG_MS = 30_000;
 /** Events per delivery, as `delivery_batch` of the service. */
 export const DELIVERY_BATCH = 32;
+/** History items per source page of the service (`ReplayLimits::page`). */
+export const SOURCE_PAGE = 500;
 
 /**
  * Fields of the live operation JSON (`query::operation`) that exported
@@ -283,7 +288,27 @@ export function replayEvents(
   const totals = new Map<string, { total: bigint; complete: boolean }>();
   const windows =
     t.kind === "volume" && t.windowMs !== undefined ? new Windows() : null;
+  // The last item read (seq, time) and the run of trades whose window was
+  // not observed (`events::classify_page`, `close_run`).
+  let lastItem: { seq: number; time: number } | null = null;
+  let run: { first: number; missed: number } | null = null;
+  const closeRun = () => {
+    if (run && lastItem)
+      out.push({
+        event: {
+          kind: "gap",
+          reason: "window_not_observed",
+          after: run.first - 1,
+          resumeAfter: lastItem.seq,
+          missed: run.missed,
+        },
+        time: lastItem.time,
+        gap: true,
+      });
+    run = null;
+  };
   const gapsUntil = (time: number) => {
+    if (gaps.length && gaps[0]![0] <= time) closeRun();
     while (gaps.length && gaps[0]![0] <= time) {
       const [from, to, reason] = gaps.shift()!;
       out.push({
@@ -367,13 +392,19 @@ export function replayEvents(
               classified.push({ kind: "volume", operation: item });
           } else {
             const w = windows!.lookup(`${mint}/${quote}`, seq, t.windowMs);
-            if (w && w.before < threshold && threshold <= w.after)
-              classified.push({
-                kind: "volume",
-                operation: item,
-                windowMs: t.windowMs,
-                windowQuoteRaw: w.after.toString(),
-              });
+            if (!w) {
+              run ??= { first: seq, missed: 0 };
+              run.missed++;
+            } else {
+              closeRun();
+              if (w.before < threshold && threshold <= w.after)
+                classified.push({
+                  kind: "volume",
+                  operation: item,
+                  windowMs: t.windowMs,
+                  windowQuoteRaw: w.after.toString(),
+                });
+            }
           }
         }
       }
@@ -384,8 +415,12 @@ export function replayEvents(
         }
         out.push({ event: e, time, gap: false });
       }
+      lastItem = { seq, time };
+      // The service classifies page by page: a run ends with its page.
+      if (progress.eventsRead % SOURCE_PAGE === 0) closeRun();
     }
   }
+  closeRun();
   gapsUntil(Number.MAX_SAFE_INTEGER);
   return out;
 }

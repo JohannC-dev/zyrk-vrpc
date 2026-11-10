@@ -564,10 +564,14 @@ impl Store {
     /// Opt-in alert for the final failure of an execution (`events`:
     /// `failed`, `limit` or the failure code). Never fails the caller: a
     /// full queue counts the alert as `dropped`.
+    /// Replays never send webhooks (docs/FUNCTIONS.md, Replay).
     pub fn webhook_on_failure(&self, job: &Job, options: &WebhookOptions) -> Result<()> {
         let Some(error) = &job.error else {
             return Ok(());
         };
+        if job.replay.is_some() {
+            return Ok(());
+        }
         let Some(row) = self.webhook_row(&job.account)? else {
             return Ok(());
         };

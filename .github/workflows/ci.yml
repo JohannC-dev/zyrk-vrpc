@@ -61,9 +61,20 @@ jobs:
             # pump-decode and funrun-proto (columns, event kinds); the other
             # crates/*/Cargo.toml are listed for the workspace lockfile.
             funrun: ['crates/funrun/**', 'crates/funrun-proto/**', 'crates/funrun-sandbox/**', 'crates/history-columns/**', 'deploy/funrun.compose.yml', 'Cargo.*', 'src/**', '.github/workflows/ci.yml', 'scripts/coolify-*', 'scripts/test-coolify-*']
-            sdk: ['funrun/sdk/**', 'funrun/bench/**', '.github/workflows/ci.yml']
+            # The SDK ships the sandbox bootstrap (local runner) and shares the replay
+            # parity fixture with the funrun tests.
+            sdk: ['funrun/sdk/**', 'funrun/bench/**', 'crates/funrun-sandbox/src/bootstrap.js', 'crates/funrun/tests/fixtures/**', '.github/workflows/ci.yml']
       - run: python3 scripts/test-deployment.py
       - run: python3 scripts/test-coolify-deploy.py
+      - name: No local ctx.storage shim
+        # The local runner takes ctx.storage from the sandbox bootstrap itself
+        # (PR #39 shipped a temporary copy until #38 was merged). A second copy
+        # would drift from the sandbox: refuse it coming back.
+        run: |
+          if git grep -nE 'local-storage-guest|withStorage\(|shim: (true|false)' -- funrun/sdk ':!funrun/sdk/node_modules'; then
+            echo "::error::the local ctx.storage shim is back: use the sandbox bootstrap's ctx.storage"
+            exit 1
+          fi
       - id: matrix
         env:
           RUST_CHANGED: ${{ github.event_name == 'workflow_dispatch' && 'true' || steps.f.outputs.rust }}

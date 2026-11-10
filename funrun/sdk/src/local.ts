@@ -52,33 +52,12 @@ import {
 
 const here = dirname(fileURLToPath(import.meta.url));
 let bootstrapText: string | undefined;
-let storageGuestText: string | undefined;
 /** The sandbox bootstrap shipped with the package (see scripts/build.mjs). */
 export function sandboxBootstrap(): string {
   return (bootstrapText ??= readFileSync(
     join(here, "sandbox-bootstrap.js"),
     "utf8",
   ));
-}
-
-/**
- * Until the user-storage branch is merged the bootstrap has no
- * `ctx.storage`: it is added from local-storage-guest.js (the same guest
- * code), at the place the storage branch puts it. A bootstrap that already
- * has it is used as is.
- */
-export function withStorage(bootstrap: string): {
-  code: string;
-  shim: boolean;
-} {
-  if (bootstrap.includes("StorageGet")) return { code: bootstrap, shim: false };
-  const anchor = "      subscriptions: freeze({";
-  if (!bootstrap.includes(anchor))
-    throw new Error("sandbox bootstrap changed: cannot add ctx.storage");
-  return {
-    code: bootstrap.replace(anchor, "      storage: N.storage,\n" + anchor),
-    shim: true,
-  };
 }
 
 // ------------------------------------------------------------------ types --
@@ -124,7 +103,7 @@ export interface LocalOptions {
 }
 
 export interface ConsoleLine {
-  readonly kind: "log" | "emit";
+  readonly kind: "log" | "emit" | "webhook";
   readonly execution: string;
   readonly function: string;
   readonly value: Json;
@@ -170,6 +149,8 @@ export interface LocalRun {
   /** Logs and emits of the whole chain (continuations included). */
   readonly logs: readonly Json[];
   readonly emits: readonly Json[];
+  /** `ctx.webhook.send` payloads of the chain (never sent locally). */
+  readonly webhooks: readonly Json[];
   readonly executions: readonly LocalExecution[];
   /** Where this run may differ from the service. */
   readonly warnings: readonly string[];
@@ -225,6 +206,10 @@ const NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const MAX_OP_BYTES = 2 * 1024 * 1024 + 4096;
 const MAX_STORAGE_OP_BYTES = 6 * 1024 * 1024 + 4096;
 const EMIT_OVERHEAD_BYTES = 768;
+/** `WebhookOptions` defaults: per-execution sends, payload and output charge. */
+const WEBHOOK_MAX_PER_EXECUTION = 32;
+const WEBHOOK_PAYLOAD_BYTES = 16 * 1024;
+const WEBHOOK_OVERHEAD_BYTES = 256;
 const MAX_MESSAGE_BYTES = 2048;
 const jsonBytes = (v: unknown) =>
   Buffer.byteLength(JSON.stringify(v) ?? "null");
@@ -250,6 +235,8 @@ interface Exec {
   error?: JobFailure;
   logs: Json[];
   emits: Json[];
+  /** `ctx.webhook.send` payloads (never sent anywhere locally). */
+  webhooks: Json[];
   usage: LocalUsage;
   children: string[];
   next?: Exec;
@@ -316,6 +303,8 @@ export class LocalRunner {
   readonly #errors = new WeakMap<object, HostError>();
   /** A replay's copy: subscriptions cannot change (`replay_isolated`). */
   #isolated = false;
+  /** `seq` of the local webhook messages (per runner, like per account). */
+  #webhookSeq = 0;
   #running = 0;
   #waiting = 0;
   #runs = 0;
@@ -451,6 +440,7 @@ export class LocalRunner {
       status: "queued",
       logs: [],
       emits: [],
+      webhooks: [],
       usage: {
         cpuMs: 0,
         readMs: 0,
@@ -573,6 +563,7 @@ export class LocalRunner {
       ...(f.error ? { error: f.error } : {}),
       logs: chain.flatMap((x) => x.logs),
       emits: chain.flatMap((x) => x.emits),
+      webhooks: chain.flatMap((x) => x.webhooks),
       executions: chain.map(view),
       warnings: [...this.warnings],
     };
@@ -915,6 +906,43 @@ export class LocalRunner {
         charge(jsonBytes(value));
         return guestJson(value);
       },
+      info: (mint: unknown) => {
+        readAllowed();
+        e.usage.readCalls++;
+        if (typeof mint !== "string")
+          throw sdkError(
+            program("invalid_argument", "Expected a mint address"),
+          );
+        // `/info` is `totals` without volumes: derived from the exported totals.
+        const t = data().totals(mint, null) as
+          | { creation?: Json; metadata?: Json; createdMs?: Json }
+          | undefined;
+        if (t === undefined)
+          throw sdkError(
+            program(
+              "local_data_missing",
+              `No exported totals for ${mint}: zyrk export --totals ${mint}`,
+            ),
+          );
+        const creation = (t.creation ?? null) as Json;
+        const metadata = (t.metadata ?? null) as Json;
+        const created =
+          creation !== null &&
+          typeof creation === "object" &&
+          !Array.isArray(creation) &&
+          typeof (creation as { timestamp?: unknown }).timestamp === "number"
+            ? ((creation as { timestamp: number }).timestamp as Json)
+            : ((t.createdMs ?? null) as Json);
+        const value: Json = {
+          mint,
+          known: creation !== null || metadata !== null || created !== null,
+          createdMs: created,
+          creation,
+          metadata,
+        };
+        charge(jsonBytes(value));
+        return guestJson(value);
+      },
       volume: (text: unknown) => {
         readAllowed();
         e.usage.readCalls++;
@@ -1076,7 +1104,7 @@ export class LocalRunner {
         );
       return k;
     };
-    const print = (kind: "log" | "emit", value: Json) => {
+    const print = (kind: "log" | "emit" | "webhook", value: Json) => {
       const c = this.#options.console;
       if (typeof c === "function")
         c({ kind, execution: e.id, function: e.function, value });
@@ -1130,6 +1158,43 @@ export class LocalRunner {
         print("emit", value);
         return null;
       }
+      case "WebhookSend": {
+        // Same checks and output charge as the service; nothing is sent.
+        if (e.webhooks.length >= WEBHOOK_MAX_PER_EXECUTION)
+          throw limit(
+            "webhook_limit",
+            `At most ${WEBHOOK_MAX_PER_EXECUTION} ctx.webhook.send calls per execution`,
+          );
+        const payload = (a.payload ?? null) as Json;
+        const size = jsonBytes(payload);
+        if (size > WEBHOOK_PAYLOAD_BYTES)
+          throw limit(
+            "webhook_payload_too_large",
+            `A webhook payload is limited to ${WEBHOOK_PAYLOAD_BYTES} bytes`,
+          );
+        output(size + WEBHOOK_OVERHEAD_BYTES);
+        e.webhooks.push(payload);
+        print("webhook", payload);
+        // A replay never reaches the bot (as the service answers it).
+        if (this.#isolated)
+          return { id: null, seq: null, dropped: true, replayed: true };
+        this.#webhookSeq++;
+        return {
+          id: `${e.id}~webhook-${e.webhooks.length - 1}`,
+          seq: this.#webhookSeq,
+          dropped: false,
+        };
+      }
+      case "Replay":
+        if (this.#isolated)
+          throw program(
+            "replay_isolated",
+            "A replay never changes live subscriptions nor starts another replay",
+          );
+        throw program(
+          "local_unsupported",
+          "ctx.subscriptions.replay is not run locally: use runner.replay(...) or zyrk dev --replay",
+        );
       case "Continue": {
         if (e.continuation)
           throw program(
@@ -1531,23 +1596,10 @@ function loadContext(
   ) as GuestRealm;
   let mode: "load" | "run" = "load";
   const N = natives(realm, () => mode);
-  const { code: bootstrap, shim } = withStorage(sandboxBootstrap());
-  const factory = vm.runInContext(bootstrap, context, {
+  const factory = vm.runInContext(sandboxBootstrap(), context, {
     filename: "bootstrap.js",
   }) as (n: unknown) => Guest;
-  // The bootstrap defines the globals (TextDecoder...) the storage code
-  // uses; `ctx`, and so `N.storage`, is only read at `start`.
   const guest = factory(N);
-  if (shim) {
-    storageGuestText ??= readFileSync(
-      join(here, "local-storage-guest.js"),
-      "utf8",
-    );
-    const storage = vm.runInContext(storageGuestText, context, {
-      filename: "local-storage-guest.js",
-    }) as (n: unknown) => unknown;
-    N.storage = storage(N);
-  }
   if (object) (context as Record<string, unknown>).__app = { default: object };
   else
     vm.runInContext(code, context, {
