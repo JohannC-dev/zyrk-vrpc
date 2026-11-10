@@ -130,10 +130,10 @@ pub struct ReplayMemory {
     /// Sum of the stored sizes and the keys (`Store::state_bytes`).
     pub state_bytes: u64,
     pub workflows: HashMap<String, WorkflowUsage>,
-    /// Emits for the replay's feed: (created, body).
+    /// What goes to the replay's feed, in the order it happened: emits
+    /// and final records (succeeded, continued, failed, cancelled) as
+    /// (created, item).
     pub emits: Vec<(i64, Value)>,
-    /// Final records (succeeded, continued, failed, cancelled).
-    pub jobs: Vec<Job>,
     /// Usage of each ended attempt: measured and charged to the replay.
     pub usages: Vec<(Usage, u64, Ending)>,
     /// First emit of the running attempt.
@@ -1569,9 +1569,9 @@ impl Attempt {
             .output_bytes
             .saturating_sub(self.job.usage.output_bytes);
         m.usages.push((self.usage.clone(), output, Ending::Ok));
-        m.feed_bytes += completed.result.as_ref().map_or(0, json_bytes)
-            + completed.logs.iter().map(json_bytes).sum::<u64>();
-        m.jobs.push(completed);
+        let item = crate::replay::execution_item(&completed);
+        m.feed_bytes += json_bytes(&item);
+        m.emits.push((now_ms(), item));
         Ok(self.continuation.take().map(Box::new))
     }
 
@@ -1649,7 +1649,8 @@ impl Attempt {
             ended.expires_at = Some(now + options.account.result_ttl_ms as i64);
             InlineEnd::Failed(failure)
         };
-        ReplayMemory::lock(&memory).jobs.push(ended);
+        let item = crate::replay::execution_item(&ended);
+        ReplayMemory::lock(&memory).emits.push((now, item));
         end
     }
 

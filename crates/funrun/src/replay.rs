@@ -1073,14 +1073,14 @@ impl Run {
     ///    history read, in their own transaction: true whatever the replay
     ///    becomes; when it fails, everything goes back to memory for the
     ///    next checkpoint (nothing is lost);
-    /// 2. emits and final records to the replay's feed (to the user, never
-    ///    the database);
+    /// 2. emits and final records to the replay's feed, in the order they
+    ///    happened (to the user, never the database);
     /// 3. progress, and the state when `state` is set, in the replay's
     ///    record, after the program's state version is checked (a
     ///    migration stops the replay, as it fails a live execution that
     ///    ran on the previous state version).
     fn checkpoint(&mut self, engine: &Engine, state: bool) -> Result<bool> {
-        let (jobs, emits, usages, snapshot) = {
+        let (emits, usages, snapshot) = {
             let mut m = ReplayMemory::lock(&self.memory);
             let snapshot = (state && !self.classic).then(|| {
                 m.state
@@ -1090,7 +1090,6 @@ impl Run {
             });
             m.feed_bytes = 0;
             (
-                std::mem::take(&mut m.jobs),
                 std::mem::take(&mut m.emits),
                 std::mem::take(&mut m.usages),
                 snapshot,
@@ -1112,18 +1111,13 @@ impl Run {
             let mut m = ReplayMemory::lock(&self.memory);
             m.usages.splice(0..0, usages);
             m.emits.splice(0..0, emits);
-            m.jobs.splice(0..0, jobs);
             drop(m);
             self.history_unrecorded += history;
             return Err(error);
         }
-        engine.feeds.push(
-            &id,
-            emits
-                .into_iter()
-                .map(|(_, body)| body)
-                .chain(jobs.iter().map(execution_item)),
-        );
+        engine
+            .feeds
+            .push(&id, emits.into_iter().map(|(_, item)| item));
         let run = &*self;
         let record = engine.db.tx(|s| {
             let Some(mut record) = s.replay(&account, &id)? else {
@@ -1155,7 +1149,7 @@ impl Run {
 }
 
 /// A final execution record as its feed item.
-fn execution_item(job: &Job) -> Value {
+pub(crate) fn execution_item(job: &Job) -> Value {
     json!({"kind": "execution", "execution": job.to_value()})
 }
 
