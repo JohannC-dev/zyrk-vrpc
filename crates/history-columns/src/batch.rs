@@ -51,6 +51,9 @@ struct Market {
     priority_fee_raw: u64,
     flags: u16,
     event: u8,
+    /// PumpSwap pool inverted on-chain (token = on-chain quote): its fees are
+    /// taken in tokens, which the provider's token reserve leaves out.
+    inverted: bool,
 }
 
 fn bps(v: Option<&row::V<'_>>) -> f64 {
@@ -366,6 +369,14 @@ impl Scan {
         if is_true(x(row::X_MAYHEM)) {
             flags |= mf::MAYHEM;
         }
+        // audits/custom-pools: inverted pools carry `virtualTokensInPool`
+        // (0) and no `virtualQuoteInPool`.
+        let inverted = ctx.protocol == 1
+            && x(row::X_V_TOKENS_POOL).is_some()
+            && x(row::X_V_QUOTE_POOL).is_none();
+        if inverted {
+            flags |= mf::INVERTED_POOL;
+        }
         if ctx.mint.is_empty() {
             flags |= mf::FEE_WITHOUT_TOKEN;
         }
@@ -382,6 +393,7 @@ impl Scan {
                 .map_or(u64::MAX, |r| r as u64),
             flags,
             event: mf::EVENT_NONE,
+            inverted,
         }
     }
 
@@ -527,7 +539,9 @@ impl Scan {
 /// the same pool, minus the tokens it bought, plus those it sold. Only a
 /// token read with every side sees every row of its pools.
 fn chain(entries: &mut [Entry], checkable: bool) {
-    let mut last: HashMap<u32, (u64, u64)> = HashMap::new();
+    // Per pool: provider token reserve after its last row, and the token fee
+    // of that row the provider left out (inverted pools, else 0).
+    let mut last: HashMap<u32, (u64, i128)> = HashMap::new();
     let mut i = 0;
     while i < entries.len() {
         // One provider row: consecutive entries of one line.
@@ -564,8 +578,10 @@ fn chain(entries: &mut [Entry], checkable: bool) {
             })
             .sum();
         let flag = match (checkable, last.get(&pool), after) {
-            (true, Some(&(_, prev)), Some((t, _))) => {
-                if prev as i128 + delta == t as i128 {
+            (true, Some(&(prev, adj)), Some((t, _))) => {
+                // Fee amounts are rounded per fee account: ±2 raw units.
+                let tolerance = if adj == 0 { 0 } else { 2 };
+                if (prev as i128 + delta + adj - t as i128).abs() <= tolerance {
                     0
                 } else {
                     mf::CHAIN_BREAK
@@ -573,6 +589,15 @@ fn chain(entries: &mut [Entry], checkable: bool) {
             }
             _ => mf::CHAIN_UNCHECKED,
         };
+        // Every trade of the row pays its own fee.
+        let adj: i128 = entries[i..j]
+            .iter()
+            .filter_map(|e| {
+                let m = e.market.as_ref()?;
+                (m.inverted && m.event == mf::EVENT_NONE)
+                    .then(|| inverted_fee_adjustment(e.side, e.token_raw, m.pool_fee_bps))
+            })
+            .sum();
         for e in &mut entries[i..j] {
             if let Some(m) = &mut e.market {
                 m.flags |= flag;
@@ -580,13 +605,35 @@ fn chain(entries: &mut [Entry], checkable: bool) {
         }
         match after {
             Some((t, _)) => {
-                last.insert(pool, (entries[i].line, t));
+                last.insert(pool, (t, adj));
             }
             None => {
                 last.remove(&pool);
             }
         }
         i = j;
+    }
+}
+
+/// Tokens the provider's reserve of an inverted PumpSwap pool misses after
+/// one trade of a row (audits/custom-pools): a buy of `x` leaves the LP fee
+/// (25 bps) in the pool, a sell of `x` sends the protocol fee (pool fee − 25
+/// bps, on the amount before fees) out of it. 0 when the fee is unknown.
+fn inverted_fee_adjustment(side: u8, x: u64, pool_fee_bps: f64) -> i128 {
+    const LP_BPS: i128 = 25;
+    if !pool_fee_bps.is_finite() || pool_fee_bps.round() < LP_BPS as f64 {
+        return 0;
+    }
+    let total = pool_fee_bps.round() as i128;
+    let x = i128::from(x);
+    let ceil = |n: i128, bps: i128| (n * bps + 9_999) / 10_000;
+    match side {
+        0 => ceil(x, LP_BPS),
+        1 => {
+            let y = x * 10_000 / (10_000 + total);
+            -ceil(y, total - LP_BPS)
+        }
+        _ => 0,
     }
 }
 
@@ -606,4 +653,26 @@ pub fn batch_bytes(b: &HourBatch) -> usize {
             .as_ref()
             .map_or(0, |s| s.iter().flatten().map(String::len).sum());
     fixed + text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::inverted_fee_adjustment;
+
+    #[test]
+    fn inverted_pool_fees_match_the_measured_transactions() {
+        // audits/custom-pools/tx_samples.json, buy 54VRaF: the vault lost
+        // 1 351 002 552 tokens less than the provider's `tokenAmount`.
+        assert_eq!(
+            inverted_fee_adjustment(0, 540_401_020_456, 30.0),
+            1_351_002_552
+        );
+        // A sell of X: the protocol fee (5 bps of the amount before fees)
+        // leaves the pool.
+        let x = 1_003_000_000u64;
+        assert_eq!(inverted_fee_adjustment(1, x, 30.0), -500_000);
+        // Unknown or too small a fee: no correction.
+        assert_eq!(inverted_fee_adjustment(0, x, f64::NAN), 0);
+        assert_eq!(inverted_fee_adjustment(0, x, 20.0), 0);
+    }
 }

@@ -283,6 +283,13 @@ export const MarketFlag = {
    * of all the creator's tokens.
    */
   feeWithoutToken: 256,
+  /**
+   * PumpSwap pool inverted on-chain (token is the on-chain quote): fees are
+   * taken in tokens. The reserve is the provider's, which leaves them out: a
+   * buy of X leaves `ceil(X * 25 / 10000)` more tokens in the pool, and the
+   * trader receives 0.30 % less than `tokenRaw`. `chainBreak` accounts for it.
+   */
+  invertedPool: 512,
 } as const;
 
 /**

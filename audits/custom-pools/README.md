@@ -115,3 +115,19 @@ aussi les backtests, à cause des 0,30 % en moins sur les achats.
 - `pools_an.py`, `lag_an.py` : analyses sur un vidage JSON d'une heure
   (`examples/dump_rows.rs`, lignes pump-amm). `rpc_pools.py`, `tx_pick.py` :
   requêtes RPC publiques (≤ 1 req/s).
+
+## Correction appliquée (2026-11-10)
+
+`chain()` (`crates/history-columns/src/batch.rs`) applique maintenant la
+correction ci-dessus, pour chaque trade d'une ligne d'un pool inversé, avec le
+bit `invertedPool` (512) de `market.flags`. Mesure sur les 24 heures réelles
+mises à niveau (`examples/chain_rate.rs`) :
+
+| Heure | Pools inversés, lignes vérifiées | s'enchaînent | Pumpswap, tout | Pumpfun |
+| --- | ---: | ---: | ---: | ---: |
+| 2026-11-07-04 | 320 712 | 78,0 % (0,4 % avant) | 89,8 % | 99,999 % |
+| 2026-11-07-15 | 326 664 | 79,8 % | 92,1 % | 99,999 % |
+
+Lignes à une opération des pools inversés : 92 à 94 %. Lignes à plusieurs
+opérations de ces pools (≈ 16 %) : 0 %, cause non trouvée (le fournisseur
+semble calculer ces réserves autrement) ; elles gardent `chainBreak`.

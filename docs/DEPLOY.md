@@ -336,8 +336,9 @@ L'image crée `/data` pour l'UID 10001 : le volume nommé hérite de ce
 propriétaire à sa création.
 
 `token-api run --thp2 /data/thp2` ne prend ni `--data` ni `--retention-days`,
-et aucun RPC. La rétention (90 jours par défaut depuis le stockage v2, fichier
-`live/retention_days` du volume), la suppression des signatures après 2 h, des
+et aucun RPC. La rétention (30 jours par défaut, 60 jours au plus : une valeur plus grande
+de `live/retention_days` est ramenée à 60 ; fichier `live/retention_days` du
+volume), la suppression des signatures après 2 h, des
 journaux scellés après 2 h et des restes de `tmp/` sont gérées uniquement par
 le processus de conversion. Ne jamais lancer deux `thp2-live` sur le même
 volume ou deux connexions WSS PumpAPI depuis la même IP. `materialize` est une
@@ -396,9 +397,11 @@ heure (étape 2). Les clients recommencent la pagination, comme après une
 réparation.
 
 0. **Avant le déploiement.**
-   - **Figer la rétention à 30 jours** : sans fichier `live/retention_days`,
-     le nouveau binaire garde 90 jours et lancerait tout de suite le rattrapage
-     de 60 jours d'archives, en concurrence avec l'étape 2.
+   - **Vérifier la rétention** : le nouveau binaire garde 30 jours par défaut,
+     comme la prod aujourd'hui. Un fichier `live/retention_days` resté à une
+     autre valeur la remplace (plafonnée à 60) : le lire, et le remettre à 30
+     s'il dit autre chose, sinon un rattrapage d'archives démarrerait en
+     concurrence avec l'étape 2.
      `sh_ 'cat /data/thp2/live/retention_days 2>/dev/null; echo 30 > /data/thp2/live/retention_days'`.
    - **Sauvegarder l'index version 0**, collecteur arrêté (arrêter `thp2-live`
      dans Coolify ; l'API peut tourner) :
@@ -497,18 +500,19 @@ réparation.
    que l'index désigne manquait (perte de courant), rien n'est supprimé et
    l'heure est repointée vers l'autre fichier quand il contient ses blocs
    (`"hours_relocated"`), sinon un incident est journalisé (`"incident"`).
-5. **Passer à 90 jours** : `sh_ 'echo 90 > /data/thp2/live/retention_days'`.
-   Le materializer rattrape alors les archives des 60 jours manquants, des
-   plus récentes aux plus anciennes, avec leurs `wallets.t2`. **Pendant ce
-   rattrapage, les heures live ne sont pas scellées** (la file des archives
-   passe d'abord) : leurs journaux restent servis depuis `live/`, mais au-delà
-   des 6 heures ouvertes les plus récentes (`MAX_OPEN_HOURS`), les plus
-   anciennes ne sont plus servies (couverture incomplète) jusqu'à la fin du
-   rattrapage. À ≈ 150 à 175 s de préparation par heure d'archive et par worker
-   (scellement mesuré × 1,3), 5 workers mettent ≈ 14 h pour 1 440 heures : le
-   faire en période creuse, ou par paliers
-   (`echo 45`, puis `60`, `75`, `90` une fois chaque palier rattrapé) pour
-   borner chaque attente à quelques heures.
+5. **Plus tard, si besoin : passer à 60 jours** (le maximum prévu) :
+   `sh_ 'echo 60 > /data/thp2/live/retention_days'`. Le materializer rattrape
+   alors les archives des 30 jours manquants, des plus récentes aux plus
+   anciennes, avec leurs `wallets.t2`. **Pendant ce rattrapage, les heures
+   live ne sont pas scellées** (la file des archives passe d'abord) : leurs
+   journaux restent servis depuis `live/`, mais au-delà des 6 heures ouvertes
+   les plus récentes (`MAX_OPEN_HOURS`), les plus anciennes ne sont plus
+   servies (couverture incomplète) jusqu'à la fin du rattrapage. À ≈ 150 à
+   175 s de préparation par heure d'archive et par worker (scellement mesuré
+   × 1,3), 5 workers mettent ≈ 7 h pour 720 heures : le faire en période
+   creuse, ou par paliers (`echo 45`, puis `60`) pour borner chaque attente.
+   `thp2-order` ordonne ensuite ces heures (≈ 2,5 jours de fond). Rien de
+   cela n'est nécessaire à la bascule, qui reste à 30 jours.
    *Interruption* : reprise automatique au redémarrage.
 6. **Supprimer les restes du 7 octobre dans `tmp/`** (4,0 Go). Le premier
    démarrage de l'étape 1 les a déjà supprimés (`tmp/` est vidé au

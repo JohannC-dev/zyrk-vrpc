@@ -275,7 +275,16 @@ frais en tokens, et le fournisseur calcule la réserve sans eux. L'écart est
 exactement les frais de la ligne précédente (+0,25 % après un achat, −0,05 %
 après une vente). Ce ne sont pas des frais de transfert Token-2022. Sur ces
 pools, un achat rapporte aussi 0,30 % de tokens de moins que `tokenAmount`.
-Ces lignes portent `chainBreak`.
+Ces lignes portent `invertedPool` (repérées par `virtualTokensInPool` présent
+et `virtualQuoteInPool` absent), et la vérification de l'enchaînement ajoute
+ces frais : après un achat de X, `ceil(X × 25 / 10 000)` tokens de plus restent
+dans le pool ; après une vente de X, `ceil(y × (frais − 25) / 10 000)` en
+sortent (y = montant avant frais), à ±2 unités brutes près. Mesuré sur deux
+heures réelles : l'enchaînement des pools inversés passe de 0,4 % à 78–80 %
+(92–94 % des lignes à une opération ; les lignes à plusieurs opérations de ces
+pools ne s'enchaînent toujours pas), et l'ensemble de pumpswap de 57 % à
+90–92 %. La réserve publiée reste celle du fournisseur : la vraie réserve après
+un achat est `tokenReserve + ceil(X × 25 / 10 000)`.
 
 **Tous les indicateurs, les deux colonnes.** Deux colonnes `flags` distinctes :
 `market.flags` (`Uint16Array`, `MarketFlag`) et `order.flags` (`Uint8Array`,
@@ -292,6 +301,7 @@ colonne ; à l'intérieur d'une colonne, aucun bit n'est partagé.
 | `market.flags` | `creatorInitialBuy` |     32 | achat initial du créateur, fait par la ligne `create` du token                             |
 | `market.flags` | `cashback`, `mayhem`| 64, 128 | `cashbackEnabled`, `mayhemMode` de la ligne                                               |
 | `market.flags` | `feeWithoutToken`   |    256 | distribution de frais **sans token** : frais créateur retirés du coffre du créateur (`mint` vide) |
+| `market.flags` | `invertedPool`      |    512 | pool pumpswap inversé on-chain (token en quote) : frais pris en tokens, achat reçu −0,30 % |
 | `order.flags`  | `known`             |      1 | `txIndex` et `eventIndex` connus                                                           |
 | `order.flags`  | `bySignature`       |      2 | joint par la signature (heure récente)                                                     |
 | `order.flags`  | `ambiguous`         |      4 | une ligne identique est dans une autre transaction du slot                                 |

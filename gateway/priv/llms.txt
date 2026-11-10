@@ -230,7 +230,7 @@ export default defineProgram({
   `holderRewardsBps`, `creatorFeeRecipient`/`signer` (indexes into `addresses`),
   `priorityFeeRaw` (lamports), `flags` (`MarketFlag`: reserves 1, virtualReserves
   2, multiOpRow 4, chainBreak 8, chainUnchecked 16, creatorInitialBuy 32,
-  cashback 64, mayhem 128, feeWithoutToken 256), `event` (`MarketEvent`).
+  cashback 64, mayhem 128, feeWithoutToken 256, invertedPool 512: PumpSwap pool inverted on-chain, fees in tokens, a buy receives 0.30 % less than tokenRaw), `event` (`MarketEvent`).
   `withEvents: true` (implies `withMarket`) adds pool events as rows with
   `side` 2 (`Side.event`) and `op` 65535: migrate 1 (new pool in `pool`),
   createPool 2, add 3, remove 4, create 5, and fee distributions of the

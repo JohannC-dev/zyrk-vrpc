@@ -161,6 +161,13 @@ pub mod market_flags {
     /// of all the creator's tokens. The chain event (`collect_creator_fee`)
     /// names no mint either.
     pub const FEE_WITHOUT_TOKEN: u16 = 256;
+    /// PumpSwap pool inverted on-chain (wSOL base, token quote; provider
+    /// rows with `virtualTokensInPool` and no `virtualQuoteInPool`): its fees
+    /// are taken in tokens. The token reserve is the provider's, which leaves
+    /// out the token fee of the row: a buy of X really leaves
+    /// `ceil(X × 25 / 10 000)` more tokens in the pool (LP fee) and the trader
+    /// gets 0.30 % less than `token_raw`. The chain check accounts for it.
+    pub const INVERTED_POOL: u16 = 512;
 
     /// [`super::MarketColumns::event`] values: a trade, or a pool event.
     pub const EVENT_NONE: u8 = 0;

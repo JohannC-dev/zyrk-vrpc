@@ -29,10 +29,14 @@ const COLS: [&str; 12] = [
 fn mints(dir: &Path, hour: i64) -> Result<BTreeSet<String>> {
     let store = Store::open(dir)?;
     let db = Connection::open(dir.join("index.sqlite"))?;
+    let blocks_file: String =
+        db.query_row("SELECT blocks_file FROM hours WHERE hour=?1", [hour], |r| {
+            r.get(0)
+        })?;
     let file = std::fs::File::open(
         dir.join("hours")
             .join(&store.hours[&hour])
-            .join("blocks.t2"),
+            .join(blocks_file),
     )?;
     let mut st = db.prepare("SELECT offset,length FROM blocks WHERE hour=?1 ORDER BY id")?;
     let blocks: Vec<(u64, u64)> = st
