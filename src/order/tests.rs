@@ -7,6 +7,7 @@ fn k(i: u8) -> Key {
 fn addr(i: u8) -> String {
     bs58::encode([i; 32]).into_string()
 }
+#[allow(clippy::too_many_arguments)]
 fn trade(
     tx: u32,
     ordinal: u16,

@@ -47,10 +47,10 @@ pub fn order_hours(dir: &Path, a: &Args) -> Result<()> {
         }
         let mut pending = Vec::new();
         for h in hours {
-            if let Some(row) = token_history::thp2::hour_row(&store.db, h)? {
-                if force || !hour::has_current_order(dir, &row) {
-                    pending.push(h);
-                }
+            if let Some(row) = token_history::thp2::hour_row(&store.db, h)?
+                && (force || !hour::has_current_order(dir, &row))
+            {
+                pending.push(h);
             }
         }
         drop(store);
@@ -163,7 +163,9 @@ mod tests {
         Chain(blocks.into_values().collect())
     }
     /// (scope, line, op, tx, event, flags) of every trade read with the order.
-    fn reads(d: &Path, since: i64) -> Result<Vec<(String, u32, u16, f64, u32, u16, u8)>> {
+    /// (scope, line, op, slot, tx, event, flags).
+    type Read = (String, u32, u16, f64, u32, u16, u8);
+    fn reads(d: &Path, since: i64) -> Result<Vec<Read>> {
         let reader = history_columns::ColumnsReader::open(d, history_columns::Live::Off)?;
         let mut out = Vec::new();
         let scopes = [

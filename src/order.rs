@@ -34,6 +34,16 @@ use std::{collections::HashMap, fs::File, io::Write, os::unix::fs::FileExt, path
 
 pub type Key = [u8; 32];
 pub type Sig = [u8; 64];
+/// Kind, program (0 Pump.fun, 1 PumpSwap), pool, mint, user and trade keys
+/// of an event.
+pub type EventKeys = (Kind, u8, Key, Option<Key>, Option<Key>, Vec<TradeKey>);
+/// What makes two joined rows identical: program, pool, kind and operations.
+type Content = (
+    Option<u8>,
+    Option<Key>,
+    Option<Kind>,
+    Vec<(u8, Option<Key>, u64, u64)>,
+);
 
 /// File name of the order of an hour, in its directory.
 pub const ORDER_FILE: &str = "order.t2";
@@ -157,11 +167,7 @@ fn nums(f: &Value, names: &[&str]) -> Vec<u64> {
 
 /// The kind, pool and trade keys of a decoded Pump event; `None` for the
 /// events no provider row stands for (volume accumulators, admin, ...).
-pub fn event_keys(
-    program: &pump_decode::Program,
-    name: &str,
-    f: &Value,
-) -> Option<(Kind, u8, Key, Option<Key>, Option<Key>, Vec<TradeKey>)> {
+pub fn event_keys(program: &pump_decode::Program, name: &str, f: &Value) -> Option<EventKeys> {
     use pump_decode::Program::*;
     let user = key(&f["user"]);
     Some(match (program, name) {
@@ -499,15 +505,7 @@ pub fn match_slot(block: &ChainBlock, rows: &[&RowKeys]) -> (Vec<RowOrder>, u64)
     }
     // Rows identical in content, joined without signature: which one is
     // which transaction is not known.
-    let mut same: HashMap<
-        (
-            Option<u8>,
-            Option<Key>,
-            Option<Kind>,
-            Vec<(u8, Option<Key>, u64, u64)>,
-        ),
-        Vec<usize>,
-    > = HashMap::new();
+    let mut same: HashMap<Content, Vec<usize>> = HashMap::new();
     for &i in &order {
         if out[i].known() && out[i].flags & flags::BY_SIGNATURE == 0 {
             let r = rows[i];
@@ -579,10 +577,10 @@ fn match_row(
                     if ev.tx != tx || used[e] || taken.iter().any(|t| t.1 == e) {
                         continue;
                     }
-                    if let Some(q) = trade_fits(ev, proto, &pool, op) {
-                        if best.is_none_or(|b| q && !b.1) {
-                            best = Some((e, q));
-                        }
+                    if let Some(q) = trade_fits(ev, proto, &pool, op)
+                        && best.is_none_or(|b| q && !b.1)
+                    {
+                        best = Some((e, q));
                     }
                 }
                 match best {

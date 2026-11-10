@@ -106,6 +106,9 @@ pub fn slot_ranges(slots: impl Iterator<Item = u64>, gap: u64) -> Vec<(u64, u64)
     out
 }
 
+/// Orders by row number, block times seen (slot, s), slot ranges covered.
+pub type Ordered = (Vec<RowOrder>, Vec<(u64, i64)>, Vec<(u64, u64)>);
+
 /// Joins rows (any order, row numbers `0..rows.len()`) with the blocks of
 /// their slots. Returns the orders by row number, the block times seen and
 /// the ranges covered.
@@ -113,7 +116,7 @@ pub fn order_rows(
     rows: &[RowKeys],
     source: &mut dyn BlockSource,
     stats: &mut MatchStats,
-) -> Result<(Vec<RowOrder>, Vec<(u64, i64)>, Vec<(u64, u64)>)> {
+) -> Result<Ordered> {
     let source_exact = source.exact_coverage();
     let mut by_slot: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (i, r) in rows.iter().enumerate() {

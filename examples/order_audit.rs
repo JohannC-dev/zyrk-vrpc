@@ -15,6 +15,9 @@ use token_history::{
     thp2::Store,
 };
 
+/// (line, chain key, token reserve after, signed token delta).
+type PoolRow = (u64, (u64, u32, u16), i128, i128);
+
 fn raw(v: &Value, d: u32) -> Option<i128> {
     let (n, s) = dec(v)?;
     (s <= d).then(|| n * 10i128.pow(d - s))
@@ -38,7 +41,7 @@ fn main() -> Result<()> {
     // slot -> [(line, tx, event, pool)] of the joined rows
     let mut slots: HashMap<u64, Vec<(u64, u32, u16, String)>> = HashMap::new();
     // pool -> [(line, chain key, token reserve after, signed token delta)]
-    let mut pools: HashMap<String, Vec<(u64, (u64, u32, u16), i128, i128)>> = HashMap::new();
+    let mut pools: HashMap<String, Vec<PoolRow>> = HashMap::new();
     for b in &files.blocks {
         let (start, rows) = store.block(hour, b.id)?;
         let rows = rows.to_vec();

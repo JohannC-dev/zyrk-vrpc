@@ -182,8 +182,9 @@ renommé, puis vérifié contre la ligne `hours`). Une seule instance à la fois
 (`live/order-hours.lock`). Une heure en erreur est journalisée et la passe
 continue.
 
-Durée : ~7 min par heure de données sur le portail public, une heure à la
-fois. Les 727 heures de la prod (30 jours) : **~3,5 jours** ; 90 jours :
+Durée : 5 à 10 min par heure de données sur le portail public avec une seule
+connexion ; `--fetchers N` (3 par défaut) découpe chaque heure en parts
+récupérées en parallèle, vérifiées bout à bout (hash du bloc précédent). Les 727 heures de la prod (30 jours) : **~3,5 jours** ; 90 jours :
 ~10 jours. Mémoire mesurée : ~400 Mo. Téléchargement : ~480 Mo par heure de
 données (~350 Go pour 30 jours).
 
