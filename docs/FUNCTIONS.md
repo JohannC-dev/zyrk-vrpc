@@ -21,6 +21,7 @@ Sommaire : [Démarrer](#démarrer) · [Programme](#programme) ·
 [Aides](#aides-de-lecture) · [Travaux parallèles](#travaux-parallèles) ·
 [Abonnements](#abonnements) · [État](#état-versions-et-migrations) ·
 [Erreurs](#erreurs) · [Limites](#limites) · [Client, CLI, flux](#client-cli-et-flux) ·
+[Tester en local](#tester-en-local) ·
 [Migration](#migration-depuis-01) · [Contrat HTTP](#changements-du-contrat-http) ·
 [Isolation](#isolation) · [Vérifications](#vérifications)
 
@@ -67,7 +68,7 @@ Détails :
   présence sans l'utiliser. Si ce chemin s'exécute, il lève une erreur, car
   `fetch` n'existe pas dans le sandbox.
 - Les modules du SDK qui tournent sur votre machine (`/client`, `/stream`,
-  `/build`, `/contracts`, `/errors`) sont refusés dans un programme. Seuls
+  `/build`, `/contracts`, `/errors`, `/local`, `/export`, `/hourfile`) sont refusés dans un programme. Seuls
   `@johannc-dev/zyrk` et `@johannc-dev/zyrk/limits` y sont utilisables.
 - Ces contrôles sont statiques et donnent un message clair au plus tôt. La
   vraie barrière reste le sandbox, quel que soit le contenu du bundle.
@@ -975,6 +976,8 @@ d'abord. La durée (60 s) borne toujours le tout.
 | `zyrk programs` / `inspect <program>` / `executions <program>` | lister, détailler                                  |
 | `zyrk pause` / `resume <program>`                              | suspendre / reprendre les livraisons               |
 | `zyrk measurements`                                            | consommation du compte                             |
+| `zyrk export --token\|--wallet <clé> --since --until [-o dir]` | exporter l'historique pour `zyrk dev`              |
+| `zyrk dev <entry> <function> [json] --data dir`                | lancer en local ([Tester en local](#tester-en-local)) |
 
 ### Client
 
@@ -1017,6 +1020,198 @@ provisoires) et un `kind` (`queued`, `running`, `succeeded`, `failed`…,
 `emitted`). Rétention 15 minutes, rattrapage de 1 000 événements ; au-delà, un
 `gap` demande de relire les statuts par HTTP. Recevoir un événement ne vaut pas
 acquittement.
+
+## Tester en local
+
+Pour itérer vite (un backtest, par exemple), exportez une fois l'historique
+dont votre programme a besoin, puis lancez vos fonctions sur votre machine
+avec **le même `ctx`** que le service. Rien
+n'est envoyé au service pendant les essais.
+
+```sh
+export TH_API_URL=https://api.example.com TH_API_KEY=thk_...
+# 1. Exporter (une requête par heure ; relancer la même commande reprend là où elle s'est arrêtée)
+npx zyrk export --token <mint> --since 2026-11-01 --until 2026-11-08 \
+  --with-market --with-events --with-order -o data/
+npx zyrk export --totals <mint> -o data/            # pour ctx.data.tokenTotals
+# 2. Lancer une fonction sur ces données
+npx zyrk dev program.ts backtest '{"mint":"<mint>","sinceMs":1793491200000,"untilMs":1794096000000}' --data data/
+# 3. Rejouer un abonnement (ici « crossings ») sur une période
+npx zyrk dev program.ts - --data data/ --replay crossings --since 2026-11-01 --until 2026-11-02
+```
+
+Dans des tests (vitest, jest, `node:test`) :
+
+```ts
+import { runLocal, LocalRunner } from "@johannc-dev/zyrk/local";
+
+test("backtest", async () => {
+  const run = await runLocal("program.ts", "backtest", { mint, sinceMs, untilMs }, {
+    data: "data/",          // dossier de zyrk export
+    state: { seen: [] },    // état de départ en mémoire (ou un dossier)
+    storage: "memory",      // ctx.storage en mémoire (ou un dossier)
+  });
+  expect(run.status).toBe("succeeded");
+  expect(run.result).toMatchSnapshot();
+  expect(run.emits).toHaveLength(3);
+});
+
+// Plusieurs exécutions qui partagent l'état, et un abonnement rejoué
+const runner = await LocalRunner.load("program.ts", { data: "data/" });
+const replay = await runner.replay({ subscription: "crossings", sinceMs, untilMs });
+// replay.runs (une par livraison), replay.state (état isolé), replay.emits, replay.progress
+```
+
+`runLocal` accepte le chemin d'un fichier d'entrée (construit comme par
+`zyrk deploy`, vérifications comprises), un bundle déjà construit
+(`{ code }`) ou l'objet du programme importé dans le test (pratique, mais il
+tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
+`resultText` (le JSON exact que le service stockerait), `error`
+(`{ kind, code, message }`), `logs`, `emits`, les exécutions de la chaîne
+(reprises et travaux) avec leurs mesures, et `warnings`.
+
+### L'export
+
+- `zyrk export --token <mint> | --wallet <adresse> --since --until` avec
+  `--side`, `--with-signatures`, `--with-market`, `--with-events`,
+  `--with-order` : ce sont les options de la lecture. Le runner sert une
+  lecture depuis un export **fait avec les mêmes options** (`side` et les
+  `with*`) dont la fenêtre contient celle demandée ; sinon la lecture échoue
+  avec `local_data_missing` et le message donne la commande d'export.
+- Les heures viennent de `GET /v1/functions/history/{token|wallet}/{clé}`
+  (fonctions activées sur le compte, même clé d'API) : **une heure au plus
+  par requête**, lue côté service par le même lecteur de colonnes que le
+  sandbox. La réponse est binaire (`application/vnd.zyrk.hour` :
+  `"ZXH1"`, longueur, petit en-tête JSON, puis le fichier de l'heure), passée
+  telle quelle par la passerelle. Une requête parcourt au plus 48 heures
+  (vides comprises) et s'arrête entre deux heures après 8 s : elle rend alors
+  un curseur (`resumeAfterHour`) et le CLI continue de là.
+- **Quotas.** Une requête d'export compte dans le quota de la clé pour
+  **1 + une requête par Mio** de réponse. funrun tient en plus, par compte et
+  par jour UTC, un budget d'export en octets et en temps de lecture
+  (`export_budget_exhausted`, 429, reprise après minuit UTC), une lecture à
+  la fois par compte et quelques-unes pour tout le service (`export_busy`,
+  429, le CLI réessaie). Une heure de plus de 64 Mio est refusée
+  (`export_too_large`, 413 : exportez sans `--with-signatures`). La
+  consommation apparaît dans `zyrk measurements` (`exportRequests`,
+  `exportBytes`, `exportReadMs`) et dans l'en-tête `x-zyrk-export-usage`.
+
+  | Réglage (funrun) | Défaut | Variable |
+  | --- | --- | --- |
+  | octets exportés par compte et par jour | 4 Gio | `FUNRUN_EXPORT_DAILY_MB` |
+  | temps de lecture par compte et par jour | 30 min | `FUNRUN_EXPORT_DAILY_READ_S` |
+  | lectures d'export en même temps (tous comptes) | 4 | `FUNRUN_EXPORT_GLOBAL` |
+  | heures parcourues par requête | 48 | `FUNRUN_EXPORT_MAX_HOURS` |
+  | taille d'une heure exportée | 64 Mio | `FUNRUN_EXPORT_MAX_MB` |
+  | durée d'une lecture avant curseur | 8 s | `FUNRUN_EXPORT_READ_MS` |
+
+- **Reprises.** Un `429` est attendu (`Retry-After`) ; un quota du jour ou le
+  budget d'export arrête l'export avec un message clair (relancez plus tard :
+  il reprend), et `--rpm` limite le rythme. Un `503` est réessayé quelques
+  fois, sauf `history_timeout` (une heure a pris toute une requête : le CLI
+  s'arrête au lieu de répéter). Chaque heure est vérifiée (somme de contrôle
+  zstd), écrite, puis notée dans `read.json` avec son SHA-256 : une coupure ne
+  perd rien et ne duplique rien ; les fichiers temporaires d'un arrêt brutal
+  sont supprimés au lancement suivant.
+- **Heures pas encore définitives.** Relancer un export terminé retélécharge
+  les heures qui étaient ouvertes (`live`) ou pas encore scellées au moment de
+  l'export, avec un avertissement ; `--refresh` retélécharge tout.
+- Une fenêtre de plus de 31 jours est découpée en parties d'au plus 30 jours
+  qui finissent à minuit UTC : une lecture d'un jour tombe toujours dans une
+  seule partie.
+- `--totals <mint> [--quote]` et `--volume-search '<params JSON>'` gardent
+  les réponses de `tokenTotals` et de chaque page de `volumeSearch` (mêmes
+  paramètres attendus en local). Ces deux réponses sont celles du moment de
+  l'export.
+
+**Format.** `data/reads/<lecture>/<heure>.zhb` : un fichier par heure, en
+colonnes, compressé avec zstd (comme les fichiers THP2). Après un en-tête JSON
+(heure, `source`, `complete`, `skipped`, `length`, `addresses`, signatures et
+la liste des colonnes avec leur type ; `skippedTimes`, l'heure de chaque
+opération rejetée, pour recompter `skipped` sur une fenêtre plus étroite),
+chaque colonne est rangée telle quelle,
+en petit-boutiste, alignée sur 8 octets : la lecture est une copie dans un
+tableau typé du même type que `HourBatch` (`BigUint64Array`, `NaN` compris),
+sans conversion. Pourquoi pas Parquet ou Arrow : il faudrait une dépendance de
+plusieurs Mo, et rien n'y garantit au bit près les `NaN`, les `u64` et l'ordre
+du dictionnaire ; ce format est celui du lecteur du service, écrit côté
+serveur (`crates/history-columns/src/export.rs`) et lu par le SDK
+(`hourfile.ts`, `decompressHour`, `batchOf`). `read.json` garde les options,
+la fenêtre, la couverture du service, l'avancement et le SHA-256 de chaque
+heure.
+
+**Fichiers abîmés.** Avant de servir une heure, le runner vérifie son SHA-256,
+la somme de contrôle zstd, l'en-tête (types, longueurs, colonnes attendues) et
+que chaque index (`mint`, `pool`, `trader`, `quoteMint`, `market.signer`…)
+désigne bien une adresse du lot. Un fichier tronqué, modifié ou illisible
+donne `local_data_corrupt`, avec la commande d'export à relancer
+(`--refresh`).
+
+### Ce qui est identique au service
+
+- Le code qui construit `ctx` : le runner exécute **le fichier d'amorçage du
+  sandbox** (`bootstrap.js`, copié dans le paquet), dans un contexte V8 neuf
+  par exécution, sans `fetch`, timers ni API Node.
+- Les lots : mêmes colonnes, mêmes types, mêmes octets, même ordre, un par
+  heure, mêmes heures vides incomplètes, mêmes erreurs (`invalid_window`,
+  `partial_coverage`, `read_limit`…), calculées depuis la couverture
+  enregistrée.
+- État validé avec le résultat (rien si l'exécution échoue), clés et tailles
+  (1 MiB, 32 MiB) ; travaux en parallèle (8 au plus, 7 en attente), ids
+  stables, `wait`, `result`, `continue`, `onComplete` ; abonnements (64, 8 de
+  prix) ; `log`/`emit` et la limite de sortie (64 KiB) ; 10 000 appels `ctx`,
+  256 MiB lus, 32 KiB d'arguments ; codes et `kind` des erreurs.
+- `ctx.storage` : mêmes opérations, clés, métadonnées, quotas, durées de vie,
+  types refusés et codes que le stockage du service (en mémoire ou dans un
+  dossier).
+
+### Ce qui diffère
+
+- **CPU, mémoire, durée.** Mesurés grossièrement (CPU du processus Node
+  pendant l'exécution, croissance du tas) : un dépassement donne un
+  `warning`, pas un échec. Rien n'est interrompu : une boucle infinie bloque
+  `zyrk dev` (Ctrl-C). Une exécution de plus de 60 s échoue (`wall_limit`) à
+  sa fin. Le temps de lecture (30 s) est celui du disque local.
+- **Fenêtre plus étroite que l'export.** Les heures du bord sont recoupées
+  localement : les valeurs et `skipped` sont ceux du service, mais les index
+  du dictionnaire `addresses` et `market.flags` (`chainBreak`,
+  `chainUnchecked`) d'une heure recoupée peuvent différer (un `warning` le
+  signale). Exportez exactement la fenêtre lue pour des lots identiques à
+  l'octet.
+- **Données figées.** Pas d'heure ouverte : les lots sont ceux du moment de
+  l'export (`source` reste celle d'alors) ; une lecture qui touche une heure
+  qui pouvait encore changer donne un `warning` (relancez `zyrk export`).
+  `tokenTotals` et `volumeSearch` rendent la réponse enregistrée.
+- **Pannes et travaux.** **Aucune nouvelle tentative** : une erreur
+  `infrastructure` fait échouer l'exécution tout de suite (les données ne
+  changent pas), `attempt` vaut toujours 1. Comme dans le service, un parent
+  qui échoue annule ses travaux pas encore finis (`cancelled`, rien n'est
+  validé) ; des arguments de travail trop gros donnent `input_too_large`.
+  Pas de budget de CPU de workflow.
+- **Abonnements rejoués** (`--replay`, `runner.replay`), alignés sur les
+  replays du service (section « Rejouer l'historique » de la PR #41) : mêmes livraisons
+  (`{ kind: "events", subscription, events, replay: { id, delivery, clockMs,
+  sinceMs, untilMs, simulated: true } }`), 32 événements au plus, une à la
+  fois (la suivante attend la précédente et ses travaux) ; même ordre (heure
+  par heure, ordre de la chaîne puis du fournisseur, un événement de pool
+  après les trades de sa ligne ; sans position connue, `orderFallback: true`,
+  et un avertissement si l'export n'a pas `--with-order`) ; `publishSeq` 1,
+  2, 3… ; trous (`retention`, `history_gap`, `not_sealed`) à leur place ;
+  mêmes règles de déclenchement (`signalEligible` toujours vrai ; volume
+  « depuis la création » seulement pour les tokens créés dans la fenêtre,
+  ce qui demande `--with-market` ; fenêtre glissante fiable 30 s après le
+  début ou un trou). L'état du replay est **isolé et démarre vide**
+  (`replay.state`), `ctx.subscriptions` y échoue (`replay_isolated`), et
+  le replay s'arrête à la première livraison en échec (`delivery_failed`).
+  Il faut un déclencheur avec `mint` (ou `wallet` pour `trade`) ; pas de
+  `priceVariation` (moteur de prix du service). Les opérations rejouées
+  n'ont pas les champs que les colonnes ne gardent pas : `prices` (chaînes
+  du fournisseur ; lisez `batch.price`…), `usdValue`, `finality`,
+  `provenance`, `market` (objet brut du fournisseur). Les règles sont
+  reproduites en TypeScript (`local-replay.ts`), pas partagées : à la fusion
+  de la PR #41, comparer sur une même heure exportée.
+- Un programme passé comme objet (et non comme fichier) tourne avec les
+  globaux de Node.
 
 ## Migration depuis 0.1
 

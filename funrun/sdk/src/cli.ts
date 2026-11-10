@@ -17,6 +17,14 @@ import { BUNDLE_PATH, writeBundleEffect, type BuildResult } from "./build.js";
 import { ZyrkClient, type RequestError } from "./client.js";
 import { decode, Json } from "./contracts.js";
 import {
+  exportHistory,
+  exportTotals,
+  exportVolumeSearch,
+  type ExportConnection,
+} from "./export.js";
+import { LocalRunner } from "./local.js";
+import type { Json as JsonValue, VolumeSearchParams } from "./sdk.js";
+import {
   BuildError,
   DecodeError,
   messageOf,
@@ -121,6 +129,258 @@ const timeoutOf = (value: Option.Option<number>) =>
     onSome: (timeoutMs) => ({ timeoutMs }),
   });
 
+/** `2026-11-07`, `2026-11-07T13:00:00Z` or milliseconds since the epoch. */
+export function timeOf(text: string): number {
+  const ms = /^\d+$/.test(text) ? Number(text) : Date.parse(text);
+  if (!Number.isFinite(ms)) throw new Error(`Not a date: ${text}`);
+  return ms;
+}
+
+/** Runs a local command; failures become one `error[...]` line and exit code 1. */
+const local = (name: string, body: () => Promise<void>) =>
+  Effect.promise(() =>
+    body().catch((error: unknown) => {
+      process.stderr.write(
+        `error[${name}]: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      process.exitCode = 1;
+    }),
+  );
+
+const optionalString = (name: string, description: string) =>
+  Flag.String(name).pipe(Flag.withDescription(description), Flag.optional);
+const flag = (name: string, description: string) =>
+  Flag.Boolean(name).pipe(
+    Flag.withDescription(description),
+    Flag.withDefault(false),
+  );
+const value = <A>(o: Option.Option<A>): A | undefined =>
+  Option.getOrUndefined(o);
+
+const exportCommand = Command.make(
+  "export",
+  {
+    token: optionalString("token", "Mint whose trades to export"),
+    wallet: optionalString("wallet", "Wallet whose trades to export"),
+    since: optionalString(
+      "since",
+      "Start (included): 2026-11-07, ISO time or ms",
+    ),
+    until: optionalString(
+      "until",
+      "End (excluded): 2026-11-08, ISO time or ms",
+    ),
+    side: optionalString("side", "buy or sell (default: both)"),
+    "with-signatures": flag("with-signatures", "Export batch.signatures"),
+    "with-market": flag("with-market", "Export batch.market (reserves, fees)"),
+    "with-events": flag(
+      "with-events",
+      "Export pool events too (implies --with-market)",
+    ),
+    "with-order": flag("with-order", "Export batch.order (on-chain order)"),
+    refresh: flag(
+      "refresh",
+      "Download every hour again (a finished export only re-downloads the hours that were open or not sealed)",
+    ),
+    totals: optionalString(
+      "totals",
+      "Also save /v1/tokens/{mint}/totals of this mint",
+    ),
+    quote: optionalString("quote", "Quote mint of --totals"),
+    "volume-search": optionalString(
+      "volume-search",
+      "Also save every page of ctx.data.volumeSearch(<json params>)",
+    ),
+    rpm: Flag.Int("rpm").pipe(
+      Flag.withDescription("At most this many requests per minute"),
+      Flag.optional,
+    ),
+    out: Flag.String("out").pipe(
+      Flag.withAlias("o"),
+      Flag.withDescription("Data directory (created, resumed if it exists)"),
+      Flag.withDefault("data"),
+    ),
+  },
+  (input) =>
+    local("export", async () => {
+      const url = process.env.TH_API_URL;
+      const apiKey = process.env.TH_API_KEY;
+      if (!url || !apiKey) throw new Error("Set TH_API_URL and TH_API_KEY");
+      const connection: ExportConnection = {
+        url,
+        apiKey,
+        ...(Option.isSome(input.rpm) ? { rpm: input.rpm.value } : {}),
+        onWarning: (m) => process.stderr.write(`warning: ${m}\n`),
+        onProgress: (p) =>
+          process.stderr.write(
+            p.done
+              ? `${p.read}: done, ${p.hours} hour files, ${p.bytes} bytes\n`
+              : `${p.read}: hour ${p.hour} (${p.hours})\r`,
+          ),
+      };
+      const token = value(input.token);
+      const wallet = value(input.wallet);
+      let work = false;
+      if (token || wallet) {
+        if (token && wallet) throw new Error("--token or --wallet, not both");
+        const since = value(input.since);
+        const until = value(input.until);
+        if (!since || !until)
+          throw new Error("--since and --until are required");
+        const side = value(input.side);
+        if (side !== undefined && side !== "buy" && side !== "sell")
+          throw new Error("--side is buy or sell");
+        const summary = await exportHistory(connection, input.out, {
+          scope: token ? "token" : "wallet",
+          key: (token ?? wallet)!,
+          sinceMs: timeOf(since),
+          untilMs: timeOf(until),
+          ...(side ? { side } : {}),
+          withSignatures: input["with-signatures"],
+          withMarket: input["with-market"],
+          withEvents: input["with-events"],
+          withOrder: input["with-order"],
+          refresh: input.refresh,
+        });
+        process.stderr.write(
+          `${summary.reads.length} part(s), ${summary.requests} requests, ${summary.bytes} bytes written to ${input.out}\n`,
+        );
+        work = true;
+      }
+      const totals = value(input.totals);
+      if (totals) {
+        await exportTotals(
+          connection,
+          input.out,
+          totals,
+          value(input.quote) ?? null,
+        );
+        work = true;
+      }
+      const volume = value(input["volume-search"]);
+      if (volume) {
+        const pages = await exportVolumeSearch(
+          connection,
+          input.out,
+          JSON.parse(volume) as VolumeSearchParams,
+        );
+        process.stderr.write(`volumeSearch: ${pages} page(s)\n`);
+        work = true;
+      }
+      if (!work)
+        throw new Error(
+          "Nothing to export: --token/--wallet, --totals or --volume-search",
+        );
+    }),
+).pipe(
+  Command.withDescription(
+    "Download history (one file per hour, as hosted programs see it) for zyrk dev. Resumes an interrupted export.",
+  ),
+);
+
+const devCommand = Command.make(
+  "dev",
+  {
+    entry,
+    function: fn,
+    json: args,
+    data: optionalString("data", "Directory written by zyrk export"),
+    state: optionalString(
+      "state",
+      "Keep the program state in this folder between runs",
+    ),
+    storage: optionalString(
+      "storage",
+      "Keep ctx.storage in this folder (default: memory)",
+    ),
+    bundle: flag("bundle", "entry is a built bundle (.functions/program.js)"),
+    replay: optionalString(
+      "replay",
+      "Replay this subscription over --since/--until: <function> is ignored, json is unused",
+    ),
+    since: optionalString("since", "Replay start"),
+    until: optionalString("until", "Replay end"),
+    "events-per-delivery": Flag.Int("events-per-delivery").pipe(
+      Flag.withDescription("Events per replayed delivery (1 to 32, default 1)"),
+      Flag.optional,
+    ),
+    quiet: flag("quiet", "Do not print logs and emits as they happen"),
+    "no-typecheck": noTypecheck,
+  },
+  (input) =>
+    local("dev", async () => {
+      const source = input.bundle
+        ? { code: (await import("node:fs")).readFileSync(input.entry, "utf8") }
+        : input.entry;
+      const runner = await LocalRunner.load(source, {
+        ...(Option.isSome(input.data) ? { data: input.data.value } : {}),
+        ...(Option.isSome(input.state) ? { state: input.state.value } : {}),
+        ...(Option.isSome(input.storage)
+          ? { storage: input.storage.value }
+          : {}),
+        console: !input.quiet,
+        typecheck: !input["no-typecheck"],
+      });
+      const replay = value(input.replay);
+      if (replay) {
+        const since = value(input.since);
+        const until = value(input.until);
+        if (!since || !until)
+          throw new Error("--replay needs --since and --until");
+        const r = await runner.replay({
+          subscription: replay,
+          sinceMs: timeOf(since),
+          untilMs: timeOf(until),
+          ...(Option.isSome(input["events-per-delivery"])
+            ? { eventsPerDelivery: input["events-per-delivery"].value }
+            : {}),
+        });
+        for (const w of [...r.warnings, ...runner.warnings])
+          process.stderr.write(`warning: ${w}\n`);
+        console.log(
+          JSON.stringify(
+            {
+              id: r.id,
+              status: r.status,
+              ...(r.error ? { error: r.error } : {}),
+              progress: r.progress,
+              deliveries: r.runs.map((x) => ({
+                id: x.id,
+                status: x.status,
+                ...(x.error ? { error: x.error } : { result: x.result }),
+              })),
+              state: Object.fromEntries(r.state),
+            },
+            null,
+            2,
+          ),
+        );
+        if (r.status !== "succeeded") process.exitCode = 1;
+        return;
+      }
+      const parsed = JSON.parse(
+        Option.getOrElse(input.json, () => "null"),
+      ) as JsonValue;
+      const run = await runner.run(input.function, parsed);
+      await runner.idle();
+      for (const w of runner.warnings) process.stderr.write(`warning: ${w}\n`);
+      const last = run.executions[run.executions.length - 1];
+      if (last) process.stderr.write(`usage: ${JSON.stringify(last.usage)}\n`);
+      if (run.status === "succeeded")
+        console.log(JSON.stringify(run.result, null, 2));
+      else {
+        process.stderr.write(
+          `error[ExecutionFailed ${run.error?.kind}/${run.error?.code}]: ${run.error?.message}\n`,
+        );
+        process.exitCode = 1;
+      }
+    }),
+).pipe(
+  Command.withDescription(
+    "Run a function on your machine with the same ctx as the service, on data from zyrk export",
+  ),
+);
+
 const zyrk = Command.make("zyrk").pipe(
   Command.withDescription(
     "Zyrk hosted functions (SDK 0.2). Environment: TH_API_URL, TH_API_KEY. Install npm dependencies locally; the service receives only the bundle.",
@@ -216,6 +476,8 @@ const zyrk = Command.make("zyrk").pipe(
     onArgument("resume", "Resume a program", program, (c, p) =>
       c.pause(p, false),
     ),
+    exportCommand,
+    devCommand,
     Command.make("measurements", {}, () =>
       withClient((c) => c.measurements()),
     ).pipe(Command.withDescription("Daily usage of the account")),

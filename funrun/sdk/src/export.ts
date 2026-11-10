@@ -1,0 +1,545 @@
+/**
+ * `zyrk export`: downloads history through the public HTTP API into a data
+ * directory that `zyrk dev` / `runLocal` read (layout in local-data.ts).
+ *
+ * Hours come from `GET /v1/functions/history/{token|wallet}/{key}`, one per
+ * request, read on the server by the same column reader as the sandbox and
+ * sent as the exported file itself: what is written is what a hosted
+ * program receives. Windows longer than 31 days are cut into parts that end
+ * on UTC day boundaries. Every hour is written before the progress file, so
+ * an interrupted export resumes where it stopped. 429 (rate limit) and 503
+ * are retried after `Retry-After`; a daily quota stops the export, to be
+ * resumed the next day.
+ */
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import { decompressHour } from "./hourfile.js";
+import {
+  HOUR_MS,
+  READ_FORMAT,
+  sha256,
+  readId,
+  spec as readSpec,
+  totalsName,
+  volumeName,
+  type ReadMeta,
+  type ReadSpec,
+} from "./local-data.js";
+import { MAX_WINDOW_MS } from "./limits.js";
+import type { Json, VolumeSearchParams } from "./sdk.js";
+
+const DAY_MS = 86_400_000;
+/** Longest part of an export: 30 days, so that a part ending on a day boundary stays under 31. */
+const PART_MS = 30 * DAY_MS;
+
+export interface ExportConnection {
+  /** Gateway URL (`TH_API_URL`). */
+  readonly url: string;
+  /** API key (`TH_API_KEY`) of an account with hosted functions. */
+  readonly apiKey: string;
+  /** At most this many requests per minute (default: as fast as the server allows). */
+  readonly rpm?: number;
+  /** Network or 5xx failures tolerated in a row before giving up (default 8). */
+  readonly maxRetries?: number;
+  /** Longest wait accepted on a 429 before stopping (default 5 minutes): a daily quota stops the export. */
+  readonly maxWaitMs?: number;
+  readonly fetch?: typeof fetch;
+  readonly signal?: AbortSignal;
+  readonly onProgress?: (progress: ExportProgress) => void;
+  /** Hours that may still change (open, not sealed), files downloaded again. */
+  readonly onWarning?: (message: string) => void;
+}
+
+export interface ExportProgress {
+  readonly read: string;
+  readonly hour: number | null;
+  readonly hours: number;
+  readonly done: boolean;
+  readonly bytes: number;
+}
+
+export interface ExportRead {
+  readonly scope: "token" | "wallet";
+  readonly key: string;
+  readonly sinceMs: number;
+  readonly untilMs: number;
+  readonly side?: "any" | "buy" | "sell";
+  readonly withSignatures?: boolean;
+  readonly withMarket?: boolean;
+  readonly withEvents?: boolean;
+  readonly withOrder?: boolean;
+  /** Download every hour again, even those of a finished export. */
+  readonly refresh?: boolean;
+}
+
+export class ExportError extends Error {
+  override readonly name = "ExportError";
+  constructor(
+    message: string,
+    readonly code: string,
+    readonly status?: number,
+  ) {
+    super(message);
+  }
+}
+
+export interface ExportSummary {
+  readonly reads: readonly ReadMeta[];
+  readonly requests: number;
+  /** Compressed bytes written. */
+  readonly bytes: number;
+}
+
+/** `[since, until)` in parts of at most 30 days, ending on UTC day boundaries. */
+export function parts(sinceMs: number, untilMs: number): [number, number][] {
+  if (!(untilMs > sinceMs) || sinceMs < 0)
+    throw new ExportError("--until must be after --since", "invalid_window");
+  const out: [number, number][] = [];
+  for (let a = sinceMs; a < untilMs; ) {
+    const b = Math.min(untilMs, Math.floor(a / DAY_MS) * DAY_MS + PART_MS);
+    out.push([a, b]);
+    a = b;
+  }
+  return out;
+}
+
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) return reject(signal.reason);
+    const t = setTimeout(resolve, ms);
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(t);
+        reject(signal.reason);
+      },
+      { once: true },
+    );
+  });
+
+const writeAtomic = (file: string, data: string | Uint8Array) => {
+  const tmp = `${file}.tmp-${process.pid}`;
+  writeFileSync(tmp, data);
+  renameSync(tmp, file);
+};
+
+interface Answer {
+  readonly status: number;
+  readonly contentType: string;
+  readonly bytes: Uint8Array;
+}
+
+/**
+ * GETs with the API key. 429 waits `Retry-After` (or `retryAfterMs`) and
+ * tries again, unless the wait is a daily quota; 5xx and network failures
+ * are retried with backoff, except `history_timeout`: the server already
+ * spent a whole request on one hour, trying again at once would only repeat
+ * it.
+ */
+class Http {
+  requests = 0;
+  #last = 0;
+  constructor(readonly c: ExportConnection) {}
+
+  async raw(path: string, query: Record<string, string>): Promise<Answer> {
+    const f = this.c.fetch ?? fetch;
+    const url = new URL(this.c.url.replace(/\/+$/, "") + path);
+    for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
+    let failures = 0;
+    for (;;) {
+      if (this.c.rpm) {
+        const gap = 60_000 / this.c.rpm - (Date.now() - this.#last);
+        if (gap > 0) await sleep(gap, this.c.signal);
+      }
+      this.#last = Date.now();
+      this.requests++;
+      let response: Response;
+      let bytes: Uint8Array;
+      try {
+        response = await f(url, {
+          headers: { authorization: `Bearer ${this.c.apiKey}` },
+          ...(this.c.signal ? { signal: this.c.signal } : {}),
+        });
+        bytes = new Uint8Array(await response.arrayBuffer());
+      } catch (error) {
+        if (this.c.signal?.aborted) throw error;
+        if (++failures > (this.c.maxRetries ?? 8))
+          throw new ExportError(
+            `Network error on ${url.pathname}: ${String(error)}`,
+            "network",
+          );
+        await sleep(Math.min(30_000, 500 * 2 ** failures), this.c.signal);
+        continue;
+      }
+      const contentType = response.headers.get("content-type") ?? "";
+      if (response.ok) return { status: response.status, contentType, bytes };
+      let body: Json = null;
+      try {
+        body = JSON.parse(new TextDecoder().decode(bytes)) as Json;
+      } catch {
+        body = null;
+      }
+      const err = (body as { error?: unknown } | null)?.error;
+      const code =
+        typeof err === "string"
+          ? err
+          : typeof (err as { code?: unknown } | undefined)?.code === "string"
+            ? (err as { code: string }).code
+            : `http_${response.status}`;
+      const message =
+        (err as { message?: string } | undefined)?.message ?? code;
+      const after = response.headers.get("retry-after");
+      const header = after === null ? Number.NaN : Number(after);
+      const bodyRetry = (body as { retryAfterMs?: unknown } | null)
+        ?.retryAfterMs;
+      const retryMs =
+        typeof bodyRetry === "number"
+          ? bodyRetry
+          : Number.isFinite(header) && header >= 0
+            ? header * 1000
+            : undefined;
+      if (response.status === 429) {
+        const wait = retryMs ?? 60_000;
+        if (wait > (this.c.maxWaitMs ?? 300_000))
+          throw new ExportError(
+            `${code}: ${message} Retry after ${Math.round(wait / 1000)} s: run the same command again then, the export resumes where it stopped.`,
+            code,
+            429,
+          );
+        await sleep(wait, this.c.signal);
+        continue;
+      }
+      if (response.status >= 500 && code !== "history_timeout") {
+        if (++failures > (this.c.maxRetries ?? 8))
+          throw new ExportError(
+            `${response.status} ${code}: ${message}`,
+            code,
+            response.status,
+          );
+        await sleep(
+          retryMs ?? Math.min(30_000, 500 * 2 ** failures),
+          this.c.signal,
+        );
+        continue;
+      }
+      throw new ExportError(
+        `${response.status} ${code}: ${message}`,
+        code,
+        response.status,
+      );
+    }
+  }
+
+  async get(path: string, query: Record<string, string>): Promise<Json> {
+    const answer = await this.raw(path, query);
+    const text = new TextDecoder().decode(answer.bytes);
+    try {
+      return text ? (JSON.parse(text) as Json) : null;
+    } catch {
+      throw new ExportError(`${path}: the answer is not JSON`, "decode");
+    }
+  }
+}
+
+/** Meta of an export answer (`history_columns::export::hour_response`). */
+interface HourMeta {
+  readonly format?: string;
+  readonly coverage?: ReadMeta["coverage"];
+  readonly batch?: { hour: number; zstdBytes: number } | null;
+  readonly resumeAfterHour?: number | null;
+  readonly done?: boolean;
+}
+
+/** `"ZXH1" | u32 LE meta length | meta JSON | exported hour`. */
+export function parseFrame(bytes: Uint8Array): {
+  meta: HourMeta;
+  file: Uint8Array;
+} {
+  const magic = String.fromCharCode(...bytes.subarray(0, 4));
+  if (bytes.length < 8 || magic !== "ZXH1")
+    throw new ExportError(
+      "Unexpected answer from the history route (not an export frame)",
+      "decode",
+    );
+  const n = new DataView(bytes.buffer, bytes.byteOffset).getUint32(4, true);
+  if (8 + n > bytes.length)
+    throw new ExportError("Truncated answer of the history route", "decode");
+  const meta = JSON.parse(
+    new TextDecoder().decode(bytes.subarray(8, 8 + n)),
+  ) as HourMeta;
+  if (meta.format !== "zyrk-hour/2")
+    throw new ExportError(
+      `Unexpected answer from the history route (format ${String(meta.format)}): update the SDK`,
+      "decode",
+    );
+  const file = bytes.subarray(8 + n);
+  if (meta.batch && file.length !== meta.batch.zstdBytes)
+    throw new ExportError("Truncated answer of the history route", "decode");
+  return { meta, file };
+}
+
+function loadMeta(file: string): ReadMeta | undefined {
+  if (!existsSync(file)) return undefined;
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as ReadMeta;
+  } catch {
+    // A progress file cut by a crash: start this part again.
+    return undefined;
+  }
+}
+
+/** Removes temporary files left by an interrupted run (any process). */
+function cleanTemporaries(dir: string) {
+  for (const name of readdirSync(dir))
+    if (/\.tmp-\d+$/.test(name)) rmSync(join(dir, name), { force: true });
+}
+
+/**
+ * The first hour to download again in a finished export: an hour that was
+ * open (`live`) or not sealed yet when it was exported may have changed.
+ * `null`: nothing to refresh.
+ */
+export function staleFrom(meta: ReadMeta, dir: string): number | null {
+  const sealed = meta.coverage?.sealedUntilMs ?? 0;
+  let from: number | null =
+    sealed < meta.untilMs || meta.coverage?.preparing
+      ? Math.floor(Math.max(sealed, meta.sinceMs) / HOUR_MS) - 1
+      : null;
+  for (const hour of meta.hours) {
+    if (from !== null && hour >= from) break;
+    let live = false;
+    try {
+      live =
+        decompressHour(readFileSync(join(dir, `${hour}.zhb`))).header.source ===
+        "live";
+    } catch {
+      live = true; // unreadable: download it again
+    }
+    if (live) {
+      from = hour;
+      break;
+    }
+  }
+  return from;
+}
+
+async function exportPart(
+  http: Http,
+  out: string,
+  s: ReadSpec,
+  sinceMs: number,
+  untilMs: number,
+  progress: { bytes: number },
+  refresh: boolean,
+  onProgress?: (p: ExportProgress) => void,
+  onWarning?: (message: string) => void,
+): Promise<ReadMeta> {
+  const id = readId(s, sinceMs, untilMs);
+  const dir = join(out, "reads", id);
+  mkdirSync(dir, { recursive: true });
+  cleanTemporaries(dir);
+  const file = join(dir, "read.json");
+  const fresh: ReadMeta = {
+    format: READ_FORMAT,
+    ...s,
+    sinceMs,
+    untilMs,
+    coverage: null,
+    afterHour: null,
+    done: false,
+    hours: [],
+    hashes: {},
+    updatedAt: new Date().toISOString(),
+  };
+  let meta: ReadMeta = refresh ? fresh : (loadMeta(file) ?? fresh);
+  if (meta.done) {
+    const from = staleFrom(meta, dir);
+    if (from !== null) {
+      onWarning?.(
+        `${id}: hours from ${new Date(from * HOUR_MS).toISOString()} were open or not sealed when exported; downloading them again`,
+      );
+      const hours = meta.hours.filter((h) => h < from);
+      meta = {
+        ...meta,
+        done: false,
+        afterHour: hours.length ? from - 1 : null,
+        hours,
+        hashes: Object.fromEntries(
+          Object.entries(meta.hashes ?? {}).filter(([h]) => Number(h) < from),
+        ),
+      };
+    }
+  }
+  const save = () => writeAtomic(file, JSON.stringify(meta, null, 1));
+  save();
+  while (!meta.done) {
+    const query: Record<string, string> = {
+      since_ms: String(sinceMs),
+      until_ms: String(untilMs),
+      side: s.side,
+      allow_partial: "true",
+      with_signatures: String(s.withSignatures),
+      with_market: String(s.withMarket),
+      with_events: String(s.withEvents),
+      with_order: String(s.withOrder),
+    };
+    if (meta.afterHour !== null) query.after_hour = String(meta.afterHour);
+    const answer = await http.raw(
+      `/v1/functions/history/${s.scope}/${encodeURIComponent(s.key)}`,
+      query,
+    );
+    const { meta: m, file: bytes } = parseFrame(answer.bytes);
+    const coverage = m.coverage ?? meta.coverage;
+    if (!m.batch) {
+      if (typeof m.resumeAfterHour === "number") {
+        // The server scanned its share of empty hours: carry on after them.
+        meta = { ...meta, coverage, afterHour: m.resumeAfterHour };
+        save();
+        continue;
+      }
+      const sealed = coverage?.sealedUntilMs ?? 0;
+      meta = {
+        ...meta,
+        coverage,
+        done: true,
+        updatedAt: new Date().toISOString(),
+      };
+      save();
+      if (sealed < untilMs)
+        onWarning?.(
+          `${id}: history after ${new Date(sealed).toISOString()} was not sealed yet; run zyrk export again later to get its final hours`,
+        );
+      onProgress?.({
+        read: id,
+        hour: null,
+        hours: meta.hours.length,
+        done: true,
+        bytes: progress.bytes,
+      });
+      break;
+    }
+    const { hour } = m.batch;
+    // Checked before it is kept: a truncated or altered answer never becomes
+    // a file (zstd checks its frame checksum).
+    let header;
+    try {
+      header = decompressHour(bytes).header;
+    } catch (e) {
+      throw new ExportError(`Hour ${hour}: ${(e as Error).message}`, "decode");
+    }
+    if (header.hour !== hour)
+      throw new ExportError(`Hour ${hour}: inconsistent file`, "decode");
+    if (meta.afterHour !== null && hour <= meta.afterHour)
+      throw new ExportError(`Hour ${hour} came twice`, "decode");
+    writeAtomic(join(dir, `${hour}.zhb`), bytes);
+    progress.bytes += bytes.length;
+    meta = {
+      ...meta,
+      coverage,
+      afterHour: hour,
+      hours: [...meta.hours, hour],
+      hashes: { ...meta.hashes, [String(hour)]: sha256(bytes) },
+      updatedAt: new Date().toISOString(),
+    };
+    save();
+    onProgress?.({
+      read: id,
+      hour,
+      hours: meta.hours.length,
+      done: false,
+      bytes: progress.bytes,
+    });
+  }
+  return meta;
+}
+
+/** Exports one read (cut into parts of at most 30 days). Resumes an interrupted export. */
+export async function exportHistory(
+  connection: ExportConnection,
+  out: string,
+  read: ExportRead,
+): Promise<ExportSummary> {
+  const http = new Http(connection);
+  const s = readSpec(read);
+  const progress = { bytes: 0 };
+  const reads: ReadMeta[] = [];
+  for (const [a, b] of parts(read.sinceMs, read.untilMs)) {
+    if (b - a > MAX_WINDOW_MS) throw new ExportError("part too long", "bug");
+    reads.push(
+      await exportPart(
+        http,
+        out,
+        s,
+        a,
+        b,
+        progress,
+        !!read.refresh,
+        connection.onProgress,
+        connection.onWarning,
+      ),
+    );
+  }
+  return { reads, requests: http.requests, bytes: progress.bytes };
+}
+
+/** Saves `/v1/tokens/{mint}/totals` for `ctx.data.tokenTotals`. */
+export async function exportTotals(
+  connection: ExportConnection,
+  out: string,
+  mint: string,
+  quote: string | null = null,
+): Promise<Json> {
+  const http = new Http(connection);
+  const body = await http.get(
+    `/v1/tokens/${encodeURIComponent(mint)}/totals`,
+    quote ? { quote } : {},
+  );
+  mkdirSync(join(out, "totals"), { recursive: true });
+  writeAtomic(
+    join(out, "totals", totalsName(mint, quote)),
+    JSON.stringify(body),
+  );
+  return body;
+}
+
+/**
+ * Saves every page of `/v1/volume/search` for `params`, following the
+ * cursor exactly as `ctx.data.volumeSearch` does, so that the same call in
+ * a local run finds each page.
+ */
+export async function exportVolumeSearch(
+  connection: ExportConnection,
+  out: string,
+  params: VolumeSearchParams,
+): Promise<number> {
+  const http = new Http(connection);
+  mkdirSync(join(out, "volume"), { recursive: true });
+  let p: Record<string, unknown> = { ...params };
+  for (let pages = 1; ; pages++) {
+    const flat: [string, string][] = Object.entries(p)
+      .filter(([, v]) => v !== undefined && v !== null)
+      .map(([k, v]) => [k, String(v)]);
+    const page = await http.get("/v1/volume/search", Object.fromEntries(flat));
+    writeAtomic(
+      join(out, "volume", `${volumeName(flat)}.json`),
+      JSON.stringify({ params: flat, page }),
+    );
+    const next = (page as { nextCursor?: unknown } | null)?.nextCursor;
+    if (next === null || next === undefined) return pages;
+    if (typeof next !== "string" || next === p.cursor)
+      throw new ExportError("Invalid next cursor", "decode");
+    const w = (page as { window?: { since?: unknown; until?: unknown } })
+      .window;
+    if (w && typeof w === "object" && "since" in w)
+      p = { ...p, since: w.since, until: w.until };
+    p = { ...p, cursor: next };
+  }
+}

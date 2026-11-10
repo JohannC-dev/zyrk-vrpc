@@ -82,6 +82,9 @@ pub(crate) struct Scan {
     token_skipped: u64,
     /// Wallet scope: rejected buy/sell operations of the wallet in the window.
     wallet_skipped: u64,
+    /// Timestamp of each counted rejected operation (`None`: unknown), for
+    /// exports: a local reader recounts `skipped` for a narrower window.
+    skipped_times: Vec<Option<i64>>,
     /// No side filter: a token read then holds every trade of its rows.
     all_sides: bool,
     /// With `Target::order`: the hour's `order.t2` when it is current.
@@ -101,6 +104,7 @@ impl Scan {
             addresses: Vec::new(),
             token_skipped: 0,
             wallet_skipped: 0,
+            skipped_times: Vec::new(),
             all_sides: t.side == funrun_proto::columns::SideFilter::Any,
             order: None,
             starts: HashMap::new(),
@@ -158,6 +162,10 @@ impl Scan {
             self.token_skipped
         }
     }
+    /// See [`Scan::skipped_times`]: one entry per operation counted in `skipped`.
+    pub fn skipped_times(&self) -> Vec<Option<i64>> {
+        self.skipped_times.clone()
+    }
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.skipped() == 0
     }
@@ -177,6 +185,7 @@ impl Scan {
     pub fn wallet_rejected(&mut self, t: &Target, hour: i64, ts_offset: Option<i64>) {
         if ts_offset.is_none_or(|o| t.in_window(hour * HOUR + o)) {
             self.wallet_skipped += 1;
+            self.skipped_times.push(ts_offset.map(|o| hour * HOUR + o));
         }
     }
 
@@ -197,20 +206,28 @@ impl Scan {
         }
         let token = !t.wallet;
         let Some(ts) = row::as_i64(row.get(row::TIMESTAMP)) else {
-            self.token_skipped += u64::from(token);
+            if token {
+                self.token_skipped += 1;
+                self.skipped_times.push(None);
+            }
             return Ok(());
         };
         if !t.in_window(ts) || (token && row::as_str(row.get(row::MINT)) != Some(t.key)) {
             return Ok(());
         }
         let Some(line) = row.provider_line() else {
-            self.token_skipped += u64::from(token);
+            if token {
+                self.token_skipped += 1;
+                self.skipped_times.push(Some(ts));
+            }
             return Ok(());
         };
         let mut ops = Vec::new();
         let (ctx, rejected) = row.ops(&mut ops);
         if token {
             self.token_skipped += rejected;
+            self.skipped_times
+                .extend(std::iter::repeat_n(Some(ts), rejected as usize));
         }
         let event = if t.events && t.accepts(SIDE_EVENT) && (token || row.created_by(t.key)) {
             row.event().zip(row.ctx(0))

@@ -51,6 +51,9 @@ impl Api {
         *cached = Some((Instant::now(), value.clone()));
         Ok(value)
     }
+    /// `GET /v1/history/...` (exports for local runs); `None`: the route
+    /// answers `history_unavailable`.
+    history: Option<Arc<crate::export::HistoryExport>>,
 }
 
 /// The limits of v1 (deleted `functions-runtime/src/server.ts`: `requestTimeout`,
@@ -94,6 +97,16 @@ pub fn router(engine: Arc<Engine>, token: &str) -> Router {
 }
 
 pub fn router_with(engine: Arc<Engine>, token: &str, request_timeout: Duration) -> Router {
+    router_with_history(engine, token, request_timeout, None)
+}
+
+/// [`router_with`], with the history served to `zyrk export`.
+pub fn router_with_history(
+    engine: Arc<Engine>,
+    token: &str,
+    request_timeout: Duration,
+    history: Option<Arc<crate::export::HistoryExport>>,
+) -> Router {
     assert!(
         token.len() >= 32,
         "FUNCTIONS_TOKEN must contain at least 32 bytes"
@@ -103,6 +116,7 @@ pub fn router_with(engine: Arc<Engine>, token: &str, request_timeout: Duration) 
         expected: format!("Bearer {token}").into_bytes(),
         request_timeout,
         snapshot: std::sync::Mutex::new(None),
+        history,
     });
     Router::new().fallback(handle).with_state(api)
 }
@@ -275,6 +289,18 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
             }
             let stream = engine.db.tx(|s| s.stream(&account, cursor, 50))?;
             return Ok(reply(200, stream));
+        }
+        (Some("history"), 4) if method == Method::GET => {
+            let Some(export) = api.history.clone() else {
+                return Ok(reply(
+                    503,
+                    json!({"error": {"kind": "infrastructure", "code": "history_unavailable",
+                        "message": "History export is not enabled on this server"}, "retryAfterMs": 5000}),
+                ));
+            };
+            return Ok(export
+                .handle(engine, &account, path[2], path[3], query, deadline)
+                .await);
         }
         (Some("measurements"), 2) if method == Method::GET => {
             return Ok(reply(200, engine.db.tx(|s| s.measurements(&account))?));

@@ -286,6 +286,9 @@ impl Store {
             CREATE INDEX IF NOT EXISTS ops_entries_kind ON ops_entries(kind, updated);
             CREATE TABLE IF NOT EXISTS ops_starts(started INTEGER PRIMARY KEY, version TEXT NOT NULL,
               last_seen INTEGER NOT NULL, stopped INTEGER);",
+            CREATE TABLE IF NOT EXISTS export_usage(account TEXT NOT NULL, day TEXT NOT NULL,
+              requests INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
+              read_ms REAL NOT NULL DEFAULT 0, PRIMARY KEY(account,day));",
         )?;
         if version == 1 {
             // A workflow's order was MIN(rowid) of its jobs: keep it, stored.
@@ -1187,64 +1190,11 @@ impl Store {
         Ok(())
     }
 
-    /// Keeps `measurement_recent` on the last [`RECENT_DAYS`] days: when the
-    /// UTC day changed, subtracts each day that left the window (one indexed
-    /// pass over that day's rows) and drops accounts without a day left in
-    /// it. Rebuilt from `measurements` the first time, or after a gap longer
-    /// than the window. Called by [`Store::expire`] (every scheduler round).
-    pub fn roll_recent(&self, now: i64) -> Result<()> {
-        let today_ms = now - now.rem_euclid(DAY_MS);
-        let today = utc_day(today_ms);
-        let stored: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT value FROM measurement_meta WHERE key='recent_day'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if stored.as_deref() == Some(today.as_str()) {
-            return Ok(());
-        }
-        let first = utc_day(today_ms - (RECENT_DAYS - 1) * DAY_MS);
-        let gap = stored.as_deref().and_then(|stored| {
-            (1..=RECENT_DAYS).find(|k| utc_day(today_ms - k * DAY_MS) == stored)
-        });
-        match gap {
-            Some(gap) => {
-                for step in (0..gap).rev() {
-                    // Becoming `today - step`, the day 30 days before it leaves.
-                    let leaving = utc_day(today_ms - step * DAY_MS - RECENT_DAYS * DAY_MS);
-                    self.conn.execute(
-                        "UPDATE measurement_recent SET
-                           attempts=attempts-(SELECT attempts FROM measurements m
-                             WHERE m.account=measurement_recent.account AND m.day=?1),
-                           cpu=cpu-(SELECT cpu FROM measurements m
-                             WHERE m.account=measurement_recent.account AND m.day=?1)
-                         WHERE account IN
-                           (SELECT account FROM measurements INDEXED BY measurements_by_day WHERE day=?1)",
-                        params![leaving],
-                    )?;
-                }
-                self.conn.execute(
-                    "DELETE FROM measurement_recent WHERE last_day<?",
-                    params![first],
-                )?;
-            }
-            None => {
-                self.conn.execute("DELETE FROM measurement_recent", [])?;
-                self.conn.execute(
-                    "INSERT INTO measurement_recent(account,last_day,attempts,cpu)
-                     SELECT account, MAX(day), SUM(attempts), SUM(cpu) FROM measurements
-                     WHERE day>=? AND day<=? GROUP BY account",
-                    params![first, today],
-                )?;
-            }
-        }
-        self.conn.execute(
-            "INSERT INTO measurement_meta VALUES('recent_day',?)
-             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             params![today],
+        )?;
+        Ok(())
+    }
+
     /// Adds one HTTP storage request (functions count theirs in
     /// [`Store::measure`]) to the account's daily counters: bytes actually
     /// sent or stored, and the time it took.
@@ -1256,6 +1206,17 @@ impl Store {
                storage_written=storage_written+excluded.storage_written,
                storage_calls=storage_calls+1, storage_ms=storage_ms+excluded.storage_ms",
             params![account, utc_day(now_ms()), read as i64, written as i64, ms],
+        )?;
+        Ok(())
+    }
+
+    /// One request of the history export (`crate::export`).
+    pub fn measure_export(&self, account: &str, now: i64, bytes: u64, read_ms: f64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO export_usage(account,day,requests,bytes,read_ms) VALUES(?,?,1,?,?)
+               ON CONFLICT(account,day) DO UPDATE SET requests=requests+1,
+               bytes=bytes+excluded.bytes, read_ms=read_ms+excluded.read_ms",
+            params![account, utc_day(now), bytes as i64, read_ms],
         )?;
         Ok(())
     }
@@ -1377,28 +1338,80 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Export usage of `account` on the UTC day of `now`.
+    pub fn export_today(&self, account: &str, now: i64) -> Result<crate::export::ExportUsage> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT requests,bytes,read_ms FROM export_usage WHERE account=? AND day=?",
+                params![account, utc_day(now)],
+                |r| {
+                    Ok(crate::export::ExportUsage {
+                        requests: r.get::<_, i64>(0)? as u64,
+                        bytes: r.get::<_, i64>(1)? as u64,
+                        read_ms: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Daily usage, executions and history exports (`exportRequests`,
+    /// `exportBytes`, `exportReadMs`), newest day first, 31 days.
     pub fn measurements(&self, account: &str) -> Result<Value> {
+        let mut days: BTreeMap<String, Value> = BTreeMap::new();
         let mut stmt = self.conn.prepare(
             "SELECT day,attempts,cpu,wall,reads,outputs,read_ms,storage_read,storage_written,
                  storage_calls,storage_ms FROM measurements
                WHERE account=? AND (attempts>0 OR storage_calls>0) ORDER BY day DESC LIMIT 31",
         )?;
         let rows = stmt.query_map(params![account], |r| {
-            Ok(json!({
-                "day": r.get::<_, String>(0)?,
-                "attempts": r.get::<_, i64>(1)?,
-                "cpuMs": r.get::<_, f64>(2)?,
-                "wallMs": r.get::<_, f64>(3)?,
-                "readBytes": r.get::<_, i64>(4)?,
-                "outputBytes": r.get::<_, i64>(5)?,
-                "readMs": r.get::<_, f64>(6)?,
-                "storageReadBytes": r.get::<_, i64>(7)?,
-                "storageWrittenBytes": r.get::<_, i64>(8)?,
-                "storageCalls": r.get::<_, i64>(9)?,
-                "storageMs": r.get::<_, f64>(10)?,
-            }))
+            Ok((
+                r.get::<_, String>(0)?,
+                json!({
+                    "day": r.get::<_, String>(0)?,
+                    "attempts": r.get::<_, i64>(1)?,
+                    "cpuMs": r.get::<_, f64>(2)?,
+                    "wallMs": r.get::<_, f64>(3)?,
+                    "readBytes": r.get::<_, i64>(4)?,
+                    "outputBytes": r.get::<_, i64>(5)?,
+                    "readMs": r.get::<_, f64>(6)?,
+                    "storageReadBytes": r.get::<_, i64>(7)?,
+                    "storageWrittenBytes": r.get::<_, i64>(8)?,
+                    "storageCalls": r.get::<_, i64>(9)?,
+                    "storageMs": r.get::<_, f64>(10)?,
+                }),
+            ))
         })?;
-        Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+        for row in rows {
+            let (day, v) = row?;
+            days.insert(day, v);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT day,requests,bytes,read_ms FROM export_usage WHERE account=? ORDER BY day DESC LIMIT 31",
+        )?;
+        let rows = stmt.query_map(params![account], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, f64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (day, requests, bytes, ms) = row?;
+            let v = days.entry(day.clone()).or_insert_with(|| {
+                json!({"day": day, "attempts": 0, "cpuMs": 0.0, "wallMs": 0.0,
+                       "readBytes": 0, "outputBytes": 0, "readMs": 0.0,
+                       "storageReadBytes": 0, "storageWrittenBytes": 0, "storageCalls": 0,
+                       "storageMs": 0.0})
+            });
+            v["exportRequests"] = requests.into();
+            v["exportBytes"] = bytes.into();
+            v["exportReadMs"] = ms.into();
+        }
+        Ok(Value::Array(days.into_values().rev().take(31).collect()))
     }
 
     // ---- operator history (crate::monitor) -----------------------------

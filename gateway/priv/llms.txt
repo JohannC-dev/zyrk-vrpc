@@ -285,27 +285,36 @@ export default defineProgram({
 - `ctx.state.get/set/delete` (32 MiB per program), `ctx.subscriptions.set/remove`,
   `ctx.invoke`, `ctx.emit`, `ctx.log`. Limits per execution: 10 s CPU, 60 s
   wall, 256 MiB heap, 64 KiB output, bundle ≤ 1 MiB.
-- Files of the account: `ctx.storage.short` (1 GiB, each object expires 24 h
-  after its last write), `ctx.storage.long` (500 MiB, 7 days) and
-  `ctx.storage.durable` (50 MiB, never expires: `expiresAt` is `null`); reads
-  do not extend expiry. Lakebed-style: `put(key, body, {contentType, metadata,
-  ifAbsent})`, `get(key, {offset?, length?})` → `{body, contentType,
-  metadata, size, expiresAt, etag} | null`, `head`, `delete`,
-  `list(prefix, {maxObjects, after})` → `[{key, size, contentType,
-  lastModified}]` with `.cursor` / `.truncated`, `usage()`; helpers `getJSON`/`putJSON`, `getText`,
-  `writer(key)`. Keys 1–512 bytes UTF-8; objects ≤ 64 MiB, each counting at least
-  4 KiB + key + metadata, ≤ 100 000 per area; 1 GiB read +
-  written per execution. Errors: `quota_exceeded`, `too_large`,
-  `invalid_request`, `blocked_type` (executables, HTML, scripts),
-  `already_exists`, `precondition_failed`, `unavailable`. `ifMatch: etag` on
-  `put`/`delete` writes only if the object did not change (atomic). Writes are immediate and kept even if the
-  execution fails.
-- The same objects over HTTP with the API key (no WebSocket needed):
-  `GET|HEAD|PUT|DELETE /v1/functions/storage/{short|long|durable}/{key}`
-  (`If-Match` → 412 if changed, `Range`,
-  `If-None-Match`, `x-meta-*` headers, `x-expires-at`; `PUT` needs
-  `content-length` ≤ 64 MiB), `GET /v1/functions/storage/{area}?prefix=&cursor=&limit=`
-  → `{objects, cursor}`, `GET /v1/functions/storage/usage`.
+- **Run and test locally** (same `ctx`, on exported history): export once,
+  then iterate without the service. Export reads at most one hour per request
+  from `GET /v1/functions/history/{token|wallet}/{key}?since_ms&until_ms&side&with_signatures&with_market&with_events&with_order&after_hour`
+  (binary `application/vnd.zyrk.hour`: `"ZXH1"`, u32 meta length, meta JSON
+  `{format:"zyrk-hour/2", coverage, batch: null|{hour, zstdBytes}, resumeAfterHour, done}`,
+  then the hour file, zstd with checksum). A request scans at most 48 hours
+  and answers a cursor (`resumeAfterHour`) when it stops early. Costs 1 + 1
+  per MiB in the key quota; per-account daily export budget (429
+  `export_budget_exhausted`), one read at a time per account (429
+  `export_busy`), 64 MiB per hour (413 `export_too_large`); usage in
+  `measurements` (`exportBytes`, `exportReadMs`, `exportRequests`). Reruns
+  resume, and re-download hours that were open or not sealed (`--refresh`: all).
+  ```sh
+  npx zyrk export --token <mint> --since 2026-11-01 --until 2026-11-08 --with-market --with-order -o data/
+  npx zyrk dev prog.ts backtest '{"mint":"<mint>","sinceMs":1793491200000,"untilMs":1794096000000}' --data data/
+  npx zyrk dev prog.ts - --data data/ --replay big --since 2026-11-01 --until 2026-11-02
+  ```
+  In tests: `import { runLocal, LocalRunner } from "@johannc-dev/zyrk/local"`;
+  `await runLocal("prog.ts", "fn", args, { data: "data/", state: {}, storage: "memory" })`
+  → `{status, result, resultText, error, logs, emits, executions, warnings}`;
+  `runner.replay({ subscription, sinceMs, untilMs })` → `{runs, state, emits, progress}`,
+  deliveries as the service's replays (32 events, `replay` field, gaps,
+  `orderFallback`, isolated state that starts empty). Identical to the
+  service: the sandbox bootstrap, batches byte for byte when the read uses
+  the exported window and options, read errors, state/jobs/subscriptions/output/op
+  limits, `ctx.storage`. Different: CPU and memory only measured roughly
+  (warnings, nothing preempted), narrower windows re-cut edge hours
+  (dictionary indexes may differ), data frozen at export, no retries, no
+  `priceVariation` replay; replayed operations lack `prices`, `usdValue`,
+  `finality`, `provenance`, `market`. Corrupt files: `local_data_corrupt`.
 - HTTP without SDK, under `/v1/functions/`: `PUT programs/{prog}` `{code, force}`,
   `POST programs/{prog}/invoke` `{function, args, requestId}` → `{id}`,
   `GET executions/{id}`, `POST executions/{id}/ack`, `POST executions/{id}/cancel`.
