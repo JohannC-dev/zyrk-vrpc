@@ -1,7 +1,8 @@
 # Guide de mise en production : funrun v2 + stockage THP2 v2
 
-Ce guide met en production la PR d'intégration « funrun v2 + THP2 storage v2 »
-(PR #34, #35, #38, #36, #37, #39, #40 et #41 réunies). Il est écrit pour être
+Ce guide met en production la PR d'intégration #42 « funrun v2 + THP2 storage
+v2 » (PR #34, #35, #38, #36, #37, #39, #40 et #41 réunies, plus les
+corrections faites sur la branche `release/funrun-v2-storage`). Il est écrit pour être
 suivi pas à pas, dans l'ordre.
 
 - **[toi]** : une étape que tu fais toi-même (Coolify, Convex, GitHub, ou une
@@ -105,7 +106,7 @@ absent ou vaut déjà 30 :
 
 ```sh
 sh_ 'f=/data/thp2/live/retention_days
-v=$(tr -d " \n" < "$f" 2>/dev/null || true)
+v=$(tr -d " \n" 2>/dev/null < "$f" || true)
 echo "actuel: ${v:-absent}"
 if [ -z "$v" ] || [ "$v" = 30 ]; then echo 30 > "$f" && echo "écrit: $(cat "$f")"
 else echo "STOP: retention_days vaut $v, rien écrit"; exit 1; fi'
