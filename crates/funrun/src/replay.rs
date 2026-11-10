@@ -28,8 +28,7 @@
 //! - Budgets: the CPU and reads of replay jobs count in the account's
 //!   measurements like any execution, the history read by the source too;
 //!   each replay has its own CPU, read, delivery and event bounds, an account runs
-//!   [`ReplayLimits::concurrent`] at once and starts
-//!   [`ReplayLimits::per_day`] a day.
+//!   [`ReplayLimits::concurrent`] at once (no daily quota).
 //!
 //! Replays are driven in memory: a restart of the orchestrator fails the
 //! running ones (`service_restarted`).
@@ -50,7 +49,6 @@ use crate::policy;
 use crate::upstream::{EventPage, MarketEvent, REPLAY_WAIT, ReplayQuery};
 use crate::windows::VolumeWindows;
 
-const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
 /// Window of a `priceVariation` replay (token-api computes it in one request).
 pub const MAX_PRICE_WINDOW_MS: i64 = 6 * HOUR_MS;
@@ -70,8 +68,6 @@ const CHECKPOINT_MS: i64 = 1_000;
 pub struct ReplayLimits {
     /// Replays of one account running at once.
     pub concurrent: u32,
-    /// Replays one account starts per 24 h (rolling).
-    pub per_day: u32,
     /// Replays running at once over every account (token-api prepares one
     /// hour at a time; this bounds its queue and disk).
     pub global: u32,
@@ -104,7 +100,6 @@ impl Default for ReplayLimits {
     fn default() -> Self {
         Self {
             concurrent: 2,
-            per_day: 24,
             global: 3,
             max_window_ms: 24 * HOUR_MS,
             all_tokens_window_ms: HOUR_MS,
@@ -287,7 +282,7 @@ pub fn start(engine: &Arc<Engine>, account: &str, program: &str, body: Value) ->
             &request.subscription.function,
             None,
         )?;
-        let (running, today) = s.replay_counts(account, now - DAY_MS)?;
+        let running = s.running_replays(account)?;
         if running >= limits.concurrent {
             return Err(fault_msg(
                 Kind::Limit,
@@ -296,14 +291,6 @@ pub fn start(engine: &Arc<Engine>, account: &str, program: &str, body: Value) ->
                     "At most {} replays of an account run at once",
                     limits.concurrent
                 ),
-            )
-            .into());
-        }
-        if today >= limits.per_day {
-            return Err(fault_msg(
-                Kind::Limit,
-                "replay_daily_limit",
-                &format!("At most {} replays per account per 24 h", limits.per_day),
             )
             .into());
         }

@@ -969,11 +969,23 @@ livre jusqu'à N événements par livraison au lieu de 32 : même ordre, mêmes
 `gap`, mêmes objets, seulement coupés en lots plus longs (le direct n'envoie
 jamais plus de 32 événements). Les limites qui suivent le nombre
 d'événements sont multipliées par k = ⌈N / 32⌉ pour ces livraisons :
-arguments (32 Kio × k), sortie (résultat, logs, `emit` : 64 Kio × k) et
+arguments (128 Kio × k), sortie (résultat, logs, `emit` : 64 Kio × k) et
 opérations `ctx` (10 000 × k) ; le CPU, la durée et la mémoire d'une
 exécution restent ceux du direct (une fonction lourde doit garder des lots
 plus petits). Pas pour `interval` (un tick par livraison). Sans `batchSize`, les lots sont ceux du direct. Le lanceur local
 accepte la même option (`runner.replay({ …, batchSize })`).
+
+*Quand l'utiliser.* Pour un replay long ou sur beaucoup de tokens, quand la
+vitesse compte, avec une fonction qui traite chaque événement vite et
+indépendamment des autres. Gain mesuré : jusqu'à ~2× plus rapide que les lots
+par défaut (tous les tokens × 1 h, fonction « copie » : 108 s → 53 s avec
+`batchSize: 1000` ; voir *Coût mesuré* plus bas). Le compromis : le CPU
+(10 s), la durée (60 s) et la mémoire (256 MiB) **par livraison** restent ceux
+du direct, alors qu'une livraison porte k fois plus d'événements ; une
+fonction lourde (lectures `ctx.data.*`, calcul par événement) garde donc des
+lots plus petits, ou ceux par défaut. Les décisions sont identiques quelle que
+soit la taille des lots (mêmes événements, même ordre, même état) : seul le
+découpage en livraisons change.
 
 **Exécution.** Le pilote du replay exécute lui-même ses livraisons, une à la
 fois, dans une des places de replay du compte (voir les quotas), sans passer
@@ -1061,7 +1073,6 @@ de funrun arrête les replays en cours (`service_restarted`) : les relancer.
 | Réglage | Défaut | Variable |
 | --- | --- | --- |
 | replays en cours par compte | 2 | `FUNRUN_REPLAY_CONCURRENT` |
-| replays lancés par compte sur 24 h | 24 | `FUNRUN_REPLAY_PER_DAY` |
 | replays en cours, tous comptes | 3 | `FUNRUN_REPLAY_GLOBAL` |
 | exécutions en parallèle de tous les replays d'un compte (livraisons et sous-travaux) | 2 | `FUNRUN_REPLAY_PARALLEL` |
 | attente de préparation de l'historique, par page | 30 min | `FUNRUN_REPLAY_SOURCE_WAIT_MS` |
@@ -1072,6 +1083,9 @@ de funrun arrête les replays en cours (`service_restarted`) : les relancer.
 | lectures d'un replay (historique rejoué + lectures des fonctions) | 8 Gio | `FUNRUN_REPLAY_READ_MB` |
 | livraisons d'un replay | 250 000 | `FUNRUN_REPLAY_MAX_DELIVERIES` |
 | événements livrés par un replay (hors `gap`) | 10 000 000 | `FUNRUN_REPLAY_MAX_EVENTS` |
+
+Pas de limite par jour : un compte relance autant de replays qu'il veut, au
+plus 2 à la fois (3 au total sur le service).
 
 Le CPU et les lectures des exécutions d'un replay comptent dans les mesures du
 compte (`/v1/measurements`) comme toute exécution, l'historique rejoué aussi
@@ -1266,7 +1280,7 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | Temps de lecture           | 30 s par exécution, 180 s par workflow (CPU passé par le service à servir `ctx.data.*`) |
 | Durée d'une exécution      | 60 s, attentes comprises (`jobs.wait`, appels `ctx`)  |
 | Mémoire JavaScript         | 256 MiB                                               |
-| Arguments                  | 32 KiB                                                |
+| Arguments                  | 32 KiB (appel direct, travail) ; 128 KiB par livraison d'événements, direct ou replay (32 vrais trades ≈ 64 Ko ; × ⌈`batchSize`/32⌉ en replay) |
 | Résultat + logs + emits    | 64 KiB par exécution                                  |
 | Historique lu              | 256 MiB par exécution, 1 GiB par workflow             |
 | Appels `ctx` hors lectures | 10 000 par exécution                                  |

@@ -443,7 +443,12 @@ impl Attempt {
             cpu_ms: self.reserved.cpu_ms,
             read_bytes: self.reserved.read_bytes,
             read_ms: self.reserved.read_ms,
-            input_bytes: options.exec.input_bytes.saturating_mul(self.scale),
+            input_bytes: if self.job.args["kind"] == "events" {
+                options.exec.event_input_bytes
+            } else {
+                options.exec.input_bytes
+            }
+            .saturating_mul(self.scale),
             output_bytes: options.exec.output_bytes.saturating_mul(self.scale),
             host_ops: options.exec.host_ops.saturating_mul(self.scale),
             ..options.exec.clone()

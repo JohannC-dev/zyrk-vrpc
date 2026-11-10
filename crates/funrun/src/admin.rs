@@ -247,7 +247,6 @@ fn features(engine: &Engine, now: i64, today: &str) -> Result<Value> {
         "replays": {
             "limits": {
                 "concurrent": engine.options.replay.concurrent,
-                "perDay": engine.options.replay.per_day,
                 "global": engine.options.replay.global,
                 "cpuMs": engine.options.replay.cpu_ms,
                 "readBytes": engine.options.replay.read_bytes,

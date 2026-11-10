@@ -324,7 +324,9 @@ export default defineProgram({
   WebSocket `price_variation` still takes integer factors 2..11.
 - `ctx.state.get/set/delete` (32 MiB per program), `ctx.subscriptions.set/remove`,
   `ctx.invoke`, `ctx.emit`, `ctx.log`. Limits per execution: 10 s CPU, 60 s
-  wall, 256 MiB heap, 64 KiB output, bundle ≤ 1 MiB.
+  wall, 256 MiB heap, 64 KiB output, bundle ≤ 1 MiB; arguments 32 KiB for
+  direct calls and jobs, 128 KiB for an event delivery (live or replay; 32
+  real trades are ~64 KB).
 - **Run and test locally** (same `ctx`, on exported history): export once,
   then iterate without the service. Export reads at most one hour per request
   from `GET /v1/functions/history/{token|wallet}/{key}?since_ms&until_ms&side&with_signatures&with_market&with_events&with_order&after_hour`
@@ -430,7 +432,7 @@ In code: `ctx.subscriptions.replay({subscription, sinceMs, untilMs, mints?})`.
 - Deliveries as live: ≤ 32 events (`interval`: one tick each), one at a time, replay-local `publishSeq`,
   or up to `batchSize` events (optional, 1..1000, not for `interval`; argument,
   output and op limits × ⌈batchSize/32⌉, CPU/wall/memory unchanged; live never
-  sends more than 32),
+  sends more than 32; event arguments 128 KiB × ⌈batchSize/32⌉),
   `gap` events (`history_gap`, `retention`, `not_sealed`, with `fromMs`/`toMs`),
   plus `replay: {id, delivery, clockMs, sinceMs, untilMs, simulated: true}`.
   Use `deliveryNow(delivery)` for the time (simulated clock, never goes
@@ -451,14 +453,21 @@ In code: `ctx.subscriptions.replay({subscription, sinceMs, untilMs, mints?})`.
 - Replay jobs (and their children) see only that replay's executions and
   share 2 of the account's 8 execution slots. `cancel` → `cancelling` (slot
   kept) until the replay really stops, then `cancelled`.
-- Quotas per account: 2 running, 24 per 24 h, 10 min of CPU and 8 GiB of reads
-  per replay, 250 000 deliveries, 10 million events; 3 replays at once on the
-  service; CPU and reads count in `/v1/functions/measurements`.
+- Quotas per account: 2 running at once, no daily limit; per replay 10 min of
+  CPU, 8 GiB of reads, 250 000 deliveries, 10 million events; 3 replays at
+  once on the service; CPU and reads count in `/v1/functions/measurements`.
 - Speed (measured on real hours, history already prepared): ~15 000 events/s
   with live's 32-event batches (an hour of every token in ~1 min with an empty
   function, ~2 min with a copy-trading bot), ~22 000/s with `batchSize: 1000`.
   An hour never replayed before first waits for token-api to prepare it
   (~2 min for every token).
+- When to use `batchSize`: long replays or many tokens where speed matters,
+  with a function that handles each event quickly and independently. Up to
+  ~2× faster than default batches (every token × 1 h, copy-trading function:
+  108 s → 53 s with `batchSize: 1000`). Trade-off: CPU (10 s), wall (60 s)
+  and memory per delivery stay live's, so a heavy function keeps smaller
+  batches. Decisions are identical whatever the batch size (same events,
+  order and state; only the split into deliveries changes).
 
 ## Health
 

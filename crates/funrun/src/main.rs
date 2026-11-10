@@ -209,7 +209,6 @@ async fn main() {
     // Per-account and per-execution limits, tunable without a rebuild.
     let replay = &mut options.replay;
     replay.concurrent = number("FUNRUN_REPLAY_CONCURRENT", replay.concurrent);
-    replay.per_day = number("FUNRUN_REPLAY_PER_DAY", replay.per_day);
     replay.global = number("FUNRUN_REPLAY_GLOBAL", replay.global);
     replay.max_window_ms = number("FUNRUN_REPLAY_MAX_WINDOW_MS", replay.max_window_ms);
     replay.all_tokens_window_ms = number(
@@ -234,6 +233,8 @@ async fn main() {
     exec.cpu_ms = number("FUNRUN_EXEC_CPU_MS", exec.cpu_ms);
     exec.wall_ms = number("FUNRUN_EXEC_WALL_MS", exec.wall_ms);
     exec.read_ms = number("FUNRUN_EXEC_READ_MS", exec.read_ms);
+    exec.event_input_bytes =
+        number("FUNRUN_EXEC_EVENT_INPUT_KB", exec.event_input_bytes >> 10) << 10;
     exec.heap_bytes = number("FUNRUN_EXEC_HEAP_MB", exec.heap_bytes >> 20) << 20;
     // User storage (`ctx.storage`): one directory on the data volume, only
     // the orchestrator's (sandboxes never see it). Empty: disabled.

@@ -503,7 +503,6 @@ async fn a_cancelled_replay_stops_and_cancels_its_execution() {
 async fn replays_are_bounded_per_account_and_per_replay() {
     let h = Harness::with(|o| {
         o.replay.concurrent = 2;
-        o.replay.per_day = 3;
         o.replay.max_deliveries = 1;
     });
     h.deploy_ok("alice", "p", &code()).await;
@@ -524,8 +523,9 @@ async fn replays_are_bounded_per_account_and_per_replay() {
     for id in [_b["id"].as_str().unwrap(), _c["id"].as_str().unwrap()] {
         finish(&h, id).await;
     }
-    let fourth = funrun::replay::start(&h.engine, "alice", "p", body.clone()).unwrap_err();
-    assert_eq!(fourth.failure().code, "replay_daily_limit");
+    // No daily quota: a fourth replay of the day starts.
+    let fourth = start(&h, body.clone()).await;
+    finish(&h, fourth["id"].as_str().unwrap()).await;
     // Windows: one hour without a token list, 24 h with one.
     let all_tokens = json!({"subscription": sub(json!({"kind": "trade"})),
         "sinceMs": since, "untilMs": since + 2 * 3_600_000});
@@ -953,5 +953,128 @@ async fn the_events_a_replay_delivers_are_bounded() {
     assert_eq!(done["error"]["code"], "replay_event_limit", "{done}");
     assert_eq!(done["progress"]["eventsDelivered"], 64);
     assert_eq!(done["limits"]["maxEvents"], 40);
+    h.close().await;
+}
+
+/// A trade the size of a real one (~1.9 KB of JSON): pool reserves,
+/// market data and token metadata as token-api sends them.
+fn real_size_trade(n: i64) -> Value {
+    let mut e = trade(n, A, true);
+    e["id"] = format!("{n:0>64}").into();
+    e["signature"] = format!("{n:0>88}").into();
+    e["trader"] = "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU".into();
+    e["pool"] = "8sLbNZoA1cfnvMJLPfp98ZLAnFSYCFApfJKMbiXNLwxj".into();
+    e["market"] = json!({
+        "tokenReserveRaw": "793100000000000", "quoteReserveRaw": "30000000000",
+        "virtualTokenReserveRaw": "1073000000000000", "virtualQuoteReserveRaw": "30000000000",
+        "realTokenReserveRaw": "793100000000000", "realQuoteReserveRaw": "0",
+        "priceQuote": "0.0000000279589934762348555452003727865796831314072693383038210624",
+        "priceUsd": "0.00000412345678901234", "marketCapQuote": "27.958993476234855545",
+        "marketCapUsd": "4123.4567890123456789", "bondingCurveProgress": "0.0123456789",
+        "feeBps": 95, "creatorFeeBps": 5, "complete": false,
+        "creator": "CreatorWa11etAddre55xxxxxxxxxxxxxxxxxxxxxxxxx",
+        "bondingCurve": "BondingCurveAddre55xxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "associatedBondingCurve": "AssociatedBondingCurveAddre55xxxxxxxxxxxxxxx",
+    });
+    e["metadata"] = json!({
+        "name": "Some Token Name That Is Fairly Long", "symbol": "SOMETKN",
+        "uri": "https://ipfs.io/ipfs/bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+        "createdMs": T0, "creationSignature": format!("{:x>88}", ""),
+    });
+    e["fees"] = json!({"protocolRaw": "950000", "creatorRaw": "50000", "lpRaw": "0", "totalRaw": "1000000"});
+    e["balances"] =
+        json!({"traderTokenRawAfter": "123456789012", "traderQuoteRawAfter": "9876543210"});
+    e["tx"] = json!({"id": 490_000_000 + n, "index": 0, "flags": []});
+    e
+}
+
+/// Counts the events of its delivery (a small result, a large argument).
+fn count_code() -> String {
+    program(json!({"onEvents": [ret(json!({"$len": arg("events")}))]}))
+}
+
+#[tokio::test]
+async fn deliveries_of_32_real_size_events_fit_live_and_replay() {
+    let h = Harness::new();
+    h.deploy_ok("alice", "p", &count_code()).await;
+    let history: Vec<Value> = (1..=64).map(real_size_trade).collect();
+    let size = serde_json::to_vec(&history[0]).unwrap().len();
+    assert!(
+        (1800..2200).contains(&size),
+        "a real trade is ~1.9 KB: {size}"
+    );
+    // 32 of them do not fit the 32 KiB of a direct call.
+    assert!(32 * size > 32 << 10);
+    {
+        let mut s = h.upstream.state();
+        s.history = history.clone();
+        s.market = history
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let mut e = e.clone();
+                e["publishSeq"] = json!(i as i64 + 1);
+                e["signalEligible"] = true.into();
+                e["sinceCreationComplete"] = false.into();
+                e
+            })
+            .collect();
+        s.head = Some(0);
+    }
+    let trigger = json!({"kind": "trade", "mint": A});
+    // Live.
+    h.db.tx(|s| {
+        s.put_subscription(
+            "alice",
+            "p",
+            &funrun::model::StoredSubscription {
+                spec: funrun::model::decode_subscription(&json!({"function": "onEvents",
+                    "trigger": trigger, "recovery": "replay"}))
+                .unwrap(),
+                name: "live".into(),
+                cursor: 0,
+                instance: None,
+                next_at: now_ms(),
+                paused: false,
+                revision: String::new(),
+            },
+        )
+    })
+    .unwrap();
+    h.upstream.state().head = None;
+    h.events.tick(now_ms()).await;
+    let live: Vec<Job> =
+        h.db.read(|s| s.jobs(Some("alice"), Some("p"), 100))
+            .unwrap()
+            .into_iter()
+            .filter(|j| j.subscription.as_deref() == Some("live"))
+            .collect();
+    assert!(!live.is_empty());
+    for j in live {
+        assert_eq!(j.args["events"].as_array().unwrap().len(), 32);
+        let done = h.settle_live("alice", &j.id).await;
+        assert_eq!(done.status, JobStatus::Succeeded, "{done:?}");
+        assert_eq!(done.result, Some(json!(32)));
+    }
+    // Replay, default batches and batchSize 64.
+    let (since, until) = window();
+    for batch in [None, Some(64)] {
+        let mut body =
+            json!({"subscription": sub(trigger.clone()), "sinceMs": since, "untilMs": until});
+        if let Some(b) = batch {
+            body["batchSize"] = b.into();
+        }
+        let r = start(&h, body).await;
+        let id = r["id"].as_str().unwrap();
+        let done = finish(&h, id).await;
+        assert_eq!(done["status"], "succeeded", "batch {batch:?}: {done}");
+        let counts = deliveries(&h, id);
+        let want = if batch.is_some() {
+            vec![json!(64)]
+        } else {
+            vec![json!(32), json!(32)]
+        };
+        assert_eq!(counts, want);
+    }
     h.close().await;
 }

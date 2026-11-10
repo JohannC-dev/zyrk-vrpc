@@ -751,6 +751,12 @@ export interface ReplayRequest {
    * limits of these deliveries are multiplied by ⌈batchSize / 32⌉ (CPU,
    * wall time and memory stay live's). Not for `interval` (one tick per
    * delivery).
+   *
+   * Use it for long replays or many tokens where speed matters, with a
+   * function that handles each event quickly and independently: up to ~2×
+   * faster (every token × 1 h, copy-trading function: 108 s → 53 s with
+   * 1000). A heavy function keeps smaller batches (per-delivery CPU, wall and
+   * memory do not grow). Decisions are the same whatever the batch size.
    */
   readonly batchSize?: number;
 }

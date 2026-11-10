@@ -52,6 +52,10 @@ services:
       FUNRUN_EXEC_READ_MS: ${FUNRUN_EXEC_READ_MS:-30000}
       FUNRUN_EXEC_WALL_MS: ${FUNRUN_EXEC_WALL_MS:-60000}
       FUNRUN_EXEC_HEAP_MB: ${FUNRUN_EXEC_HEAP_MB:-256}
+      # JSON arguments of one event delivery, live or replay (KiB; a replay
+      # batchSize multiplies it). 32 real trade events are ~64 KB. Direct
+      # calls and jobs keep 32 KiB.
+      FUNRUN_EXEC_EVENT_INPUT_KB: ${FUNRUN_EXEC_EVENT_INPUT_KB:-128}
       # User storage bytes (read + written) of one execution (MiB).
       FUNRUN_EXEC_STORAGE_MB: ${FUNRUN_EXEC_STORAGE_MB:-1024}
       # --- User storage (ctx.storage), on the funrun-data volume, only
@@ -76,9 +80,8 @@ services:
       FUNRUN_STORAGE_DISK_CAP_GB: ${FUNRUN_STORAGE_DISK_CAP_GB:-100}
       FUNRUN_STORAGE_MIN_FREE_GB: ${FUNRUN_STORAGE_MIN_FREE_GB:-10}
       # --- History replays of subscriptions (docs/FUNCTIONS.md, « Rejouer
-      # l'historique »). Per account: at once, started per 24 h; all accounts.
+      # l'historique »). Per account at once (no daily quota); all accounts.
       FUNRUN_REPLAY_CONCURRENT: ${FUNRUN_REPLAY_CONCURRENT:-2}
-      FUNRUN_REPLAY_PER_DAY: ${FUNRUN_REPLAY_PER_DAY:-24}
       FUNRUN_REPLAY_GLOBAL: ${FUNRUN_REPLAY_GLOBAL:-3}
       # Executions of all the replays of one account at once (< FUNRUN_ACCOUNT_PARALLEL).
       FUNRUN_REPLAY_PARALLEL: ${FUNRUN_REPLAY_PARALLEL:-2}

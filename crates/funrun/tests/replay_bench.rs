@@ -200,8 +200,6 @@ async fn run(file: &str, name: &str, code: &str) {
     let mut options = Options::default();
     options.exec.cpu_ms = 2_000;
     options.exec.wall_ms = 30_000;
-    // Real events are ~1.9 KB of JSON: 32 of them exceed the 32 KiB default.
-    options.exec.input_bytes = 128 << 10;
     options.verdict_ttl_ms = 0;
     options.replay.max_deliveries = u64::MAX;
     options.replay.max_events = u64::MAX;

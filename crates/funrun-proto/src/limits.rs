@@ -14,7 +14,13 @@ pub struct ExecLimits {
     pub cpu_ms: u64,
     pub wall_ms: u64,
     pub heap_bytes: u64,
+    /// JSON arguments of a direct call or a job (`ctx.jobs.start`, launches).
     pub input_bytes: u64,
+    /// JSON arguments of an event delivery (live or replay, `kind:
+    /// "events"`): a batch of 32 real trade events is ~60 KiB (~1.9 KB each).
+    /// A replay with a larger `batchSize` multiplies it.
+    #[serde(default = "default_event_input_bytes")]
+    pub event_input_bytes: u64,
     pub output_bytes: u64,
     pub read_bytes: u64,
     pub host_ops: u64,
@@ -32,6 +38,10 @@ fn default_storage_bytes() -> u64 {
     ExecLimits::default().storage_bytes
 }
 
+fn default_event_input_bytes() -> u64 {
+    ExecLimits::default().event_input_bytes
+}
+
 fn default_read_ms() -> u64 {
     ExecLimits::default().read_ms
 }
@@ -47,6 +57,7 @@ impl Default for ExecLimits {
             wall_ms: 60_000,
             heap_bytes: 256 * MIB,
             input_bytes: 32 * KIB,
+            event_input_bytes: 128 * KIB,
             output_bytes: 64 * KIB,
             read_bytes: 256 * MIB,
             host_ops: 10_000,

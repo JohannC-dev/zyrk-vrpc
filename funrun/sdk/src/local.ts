@@ -587,10 +587,14 @@ export class LocalRunner {
       if (wf.executions > this.limits.account.workflowAttempts)
         throw limit("workflow_budget_exhausted", "Workflow budget exhausted");
       const argsText = JSON.stringify(e.args) ?? "null";
-      if (Buffer.byteLength(argsText) > this.limits.exec.inputBytes)
+      const inputBytes =
+        (e.args as { kind?: unknown } | null)?.kind === "events"
+          ? this.limits.exec.eventInputBytes
+          : this.limits.exec.inputBytes;
+      if (Buffer.byteLength(argsText) > inputBytes)
         throw limit(
           "input_limit",
-          `The arguments are larger than ${this.limits.exec.inputBytes} bytes`,
+          `The arguments are larger than ${inputBytes} bytes`,
         );
       const guest = loadContext(this.#code, this.#object, (realm, mode) =>
         this.#natives(e, realm, mode, sample),
@@ -1410,6 +1414,7 @@ export class LocalRunner {
           exec: {
             ...exec,
             inputBytes: exec.inputBytes * scale,
+            eventInputBytes: exec.eventInputBytes * scale,
             outputBytes: exec.outputBytes * scale,
             hostOps: exec.hostOps * scale,
           },

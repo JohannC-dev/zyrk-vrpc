@@ -169,9 +169,29 @@ par défaut entre parenthèses) :
 | `FUNRUN_STORAGE_DURABLE_MB` (50) | espace `durable` (n'expire jamais) |
 | `FUNRUN_STORAGE_MAX_OBJECTS` (100000), `FUNRUN_STORAGE_MIN_OBJECT_BYTES` (4096), `FUNRUN_STORAGE_MAX_OBJECT_MB` (64) | bornes par objet |
 | `FUNRUN_STORAGE_DISK_CAP_GB` (100), `FUNRUN_STORAGE_MIN_FREE_GB` (10) | plafond total et place libre minimale |
-| `FUNRUN_REPLAY_CONCURRENT` (2), `FUNRUN_REPLAY_PER_DAY` (24), `FUNRUN_REPLAY_GLOBAL` (3), `FUNRUN_REPLAY_PARALLEL` (2) | nombre de replays |
+| `FUNRUN_EXEC_EVENT_INPUT_KB` (128) | taille des arguments d'une livraison d'événements, direct ou replay (voir plus bas) |
+| `FUNRUN_REPLAY_CONCURRENT` (2), `FUNRUN_REPLAY_GLOBAL` (3), `FUNRUN_REPLAY_PARALLEL` (2) | nombre de replays (2 en cours par compte, 3 en tout) |
 | `FUNRUN_REPLAY_MAX_WINDOW_MS` (86400000), `FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS` (3600000), `FUNRUN_REPLAY_MAX_MINTS` (100) | taille d'un replay |
 | `FUNRUN_REPLAY_CPU_MS` (600000), `FUNRUN_REPLAY_READ_MB` (8192), `FUNRUN_REPLAY_MAX_DELIVERIES` (250000), `FUNRUN_REPLAY_MAX_EVENTS` (10000000), `FUNRUN_REPLAY_SOURCE_WAIT_MS` (1800000) | budget d'un replay |
+
+**Replays : plus de limite par jour.** L'ancien réglage
+`FUNRUN_REPLAY_PER_DAY` (24 replays par compte et par jour) est **supprimé** :
+un compte relance autant de replays qu'il veut, 2 à la fois au plus (3 sur
+tout le service). S'il avait été posé dans Coolify, l'enlever (il est
+ignoré). Un replay est borné par lui-même : 10 min de CPU, 8 Gio de
+lectures, 250 000 livraisons, 10 millions d'événements. Les replays sont
+≈ 10 fois plus rapides qu'avant (exécutés directement, écritures groupées) ;
+l'option `batchSize` des clients les accélère encore jusqu'à ≈ 2×.
+
+**Nouvelle limite d'entrée des livraisons.** Un vrai trade pèse ≈ 2 Ko de
+JSON : un lot de 32 fait ≈ 64 Ko et dépassait les 32 Kio d'arguments
+(`input_limit` dès la première livraison réelle). Les livraisons
+d'événements (direct et replay) ont maintenant leur propre limite, 128 Kio
+(× ⌈`batchSize`/32⌉ en replay) ; les appels directs et les travaux
+(`ctx.jobs.start`) gardent 32 Kio.
+
+| Variable | Rôle |
+| --- | --- |
 | `FUNRUN_EXPORT_DAILY_MB` (4096), `FUNRUN_EXPORT_DAILY_READ_S` (1800), `FUNRUN_EXPORT_GLOBAL` (4) | export d'historique (`zyrk export`) par compte et par jour |
 | `FUNRUN_EXPORT_MAX_HOURS` (48), `FUNRUN_EXPORT_MAX_MB` (64), `FUNRUN_EXPORT_READ_MS` (8000) | taille d'une requête d'export |
 
@@ -264,7 +284,13 @@ Coolify ne lit pas les composes du dépôt : il faut les recopier à la main.
 Cliquer *Merge* sur la PR. La CI fait, dans cet ordre :
 
 1. **funrun** d'abord (l'ancien funrun ne sait pas lire le nouvel index ;
-   l'inverse marche). Au démarrage, la base funrun passe en version 5 (moins
+   l'inverse marche). **L'index du direct passe au format v2** (`THPLIVE2`,
+   chaque ligne porte sa transaction : `tx`, `withTx`) : le service qui le
+   publie (`funrun-live-index`, lancé par funrun) et ceux qui le lisent (les
+   bacs à sable de funrun) doivent **redémarrer ensemble**, c'est-à-dire
+   redéployer le conteneur funrun en entier (jamais un seul des processus) ;
+   un lecteur v1 face à des segments v2, ou l'inverse, ne lit plus le direct.
+   Au démarrage le publieur efface les segments de l'ancien format. Au démarrage, la base funrun passe en version 5 (moins
    d'une seconde). Tant que l'index THP2 n'est pas mis à niveau, ses lectures
    d'historique répondent `history_unavailable` (quelques minutes).
 2. **rust** (`thp2-live`, `token-api`, `thp2-order`). Au démarrage,

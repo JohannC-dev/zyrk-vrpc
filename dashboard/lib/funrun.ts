@@ -76,7 +76,7 @@ export type WebhookSummary = {
   accounts: { account: string; enabled: boolean; pending: number; failed: number; oldestPendingAgeMs: number | null; dropped: number; failedTotal: number; slow: boolean }[];
 };
 export type ReplaySummary = {
-  limits: { concurrent: number; perDay: number; global: number; cpuMs: number; readBytes: number; maxDeliveries: number };
+  limits: { concurrent: number; global: number; cpuMs: number; readBytes: number; maxDeliveries: number };
   active: number; startedToday: number;
   accounts: { account: string; active: number; startedToday: number; failedToday: number }[];
 };

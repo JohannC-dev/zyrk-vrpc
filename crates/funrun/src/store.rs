@@ -1770,13 +1770,13 @@ impl Store {
         Ok(out)
     }
 
-    /// `(running, started since `since`)` replays of an account.
-    pub fn replay_counts(&self, account: &str, since: i64) -> Result<(u32, u32)> {
+    /// Unfinished replays of an account.
+    pub fn running_replays(&self, account: &str) -> Result<u32> {
         Ok(self.conn.query_row(
-            "SELECT COALESCE(SUM(status IN ('queued','running','cancelling')),0), COALESCE(SUM(created>=?2),0)
-             FROM replays WHERE account=?1",
-            params![account, since],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            "SELECT COUNT(*) FROM replays
+             WHERE account=?1 AND status IN ('queued','running','cancelling')",
+            params![account],
+            |r| r.get(0),
         )?)
     }
 

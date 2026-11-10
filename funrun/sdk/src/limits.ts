@@ -19,8 +19,13 @@ export const execLimits = {
   /** Wall time, waits (`ctx.jobs.wait`, host operations) included. */
   wallMs: 60_000,
   heapBytes: 256 * MIB,
-  /** JSON arguments of one execution. */
+  /** JSON arguments of a direct call or a job. */
   inputBytes: 32 * KIB,
+  /**
+   * JSON arguments of an event delivery (live or replay): 32 real trade events
+   * are ~64 KB (~2 KB each). A replay `batchSize` multiplies it.
+   */
+  eventInputBytes: 128 * KIB,
   /** Result + logs + emits of one execution. */
   outputBytes: 64 * KIB,
   /** History bytes served to one execution (columns, totals, volume pages). */
