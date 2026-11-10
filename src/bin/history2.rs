@@ -1289,13 +1289,15 @@ fn names_from_archive_file(part: &Path, hdir: &Path) -> Result<(usize, u64)> {
 /// the archive row with the same content). Blocks, index and `wallets.t2`
 /// are only read.
 fn names_from_archives(dir: &Path, a: &Args) -> Result<()> {
+    // Held for the run: the collector's tmp/ sweeps spare tmp/names meanwhile.
+    let _lock = maintenance::names_lock(dir)?.context("another names-from-archives is running")?;
     let s = Store::open(dir)?;
     let force = a.0.iter().any(|x| x == "--force");
     let max: usize = a.num("--max-hours", usize::MAX)?;
     let work = a
         .opt("--work")
         .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| dir.join("tmp").join("names"));
+        .unwrap_or_else(|| dir.join("tmp").join(maintenance::NAMES_WORK));
     let only: Option<Vec<i64>> = a
         .opt("--hours")
         .map(|v| v.split(',').map(hour_id).collect::<Result<_>>())
@@ -2745,7 +2747,11 @@ mod storage_v2_tests {
         // startup, however fresh (no rewrite can be in flight then), since
         // the file the index names is there.
         fs::write(h0.join("blocks.t2"), b"old")?;
-        assert_eq!(maintenance::sweep_hours(d, &db)?.files, 2, "old file, stale tmp");
+        assert_eq!(
+            maintenance::sweep_hours(d, &db)?.files,
+            2,
+            "old file, stale tmp"
+        );
         assert!(!h0.join("blocks.t2").exists() && !stale.exists());
 
         // Power loss before the new name reached the disk: the index names
@@ -3104,6 +3110,86 @@ mod storage_v2_tests {
     }
 
     #[test]
+    fn tx_ids_of_an_hour_repaired_while_derived_are_not_installed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let base = 500_000 * 24;
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let mut rows = rows(base, 12, 0);
+        for r in &mut rows {
+            r.as_object_mut().unwrap().remove("signature");
+        }
+        add(d, &db, &dict, &mut persisted, base, &rows)?;
+        let hdir = d.join("hours").join(hour_name(base * HOUR_MS));
+        fs::remove_file(hdir.join(token_history::tx::TX_FILE)).ok();
+        // The hour is repaired (new receipt) while its rows are read.
+        let repaired = std::cell::Cell::new(false);
+        let mut sig = |_: &Value| {
+            if !repaired.replace(true) {
+                Connection::open(d.join("index.sqlite"))
+                    .unwrap()
+                    .execute("UPDATE hours SET receipt='repaired' WHERE hour=?1", [base])
+                    .unwrap();
+            }
+            Some([1u8; 64])
+        };
+        assert!(token_history::tx::derive_hour_with(d, base, &mut sig)?.is_none());
+        assert!(!hdir.join(token_history::tx::TX_FILE).exists());
+        // Unchanged meanwhile: installed.
+        assert!(token_history::tx::derive_hour_with(d, base, &mut |_| Some([1u8; 64]))?.is_some());
+        assert!(hdir.join(token_history::tx::TX_FILE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn token_metadata_comes_from_the_last_rows_after_a_re_cut() -> Result<()> {
+        // One mint over two sealed blocks (8 and 3 rows, the first cut into
+        // pieces numbered after the second): its latest metadata is that of
+        // its last row, not of the piece with the highest block id.
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let base = 500_000 * 24;
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let mut rows = rows(base, 11, 0);
+        let mint = bs58::encode([99u8; 32]).into_string();
+        for (i, r) in rows.iter_mut().enumerate() {
+            r["mint"] = mint.clone().into();
+            r["supply"] = (1000 + i as u64).to_string().into();
+        }
+        add(d, &db, &dict, &mut persisted, base, &rows)?;
+        let blocks: u32 = db.query_row("SELECT count(*) FROM blocks", [], |r| r.get(0))?;
+        assert_eq!(blocks, 2);
+        let meta = |d: &Path| -> Result<Value> {
+            Ok(query::token_totals(&mut Store::snapshot(d)?, &mint, &Default::default())?["metadata"].clone())
+        };
+        let before = meta(d)?;
+        assert_eq!(before["supply"], "1010", "{before}");
+        // Only the first block cut (the second is left as it is).
+        let store = Store::open(d)?;
+        maintenance::upgrade_hour_with(
+            &store,
+            &db,
+            base,
+            3,
+            wallet_file::LEVEL,
+            &Default::default(),
+        )?
+        .unwrap();
+        let ids: Vec<(u32, u32)> = db
+            .prepare("SELECT id,row_start FROM blocks WHERE hour=?1 ORDER BY id")?
+            .query_map([base], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let last_by_id = ids.last().unwrap();
+        let last_by_row = ids.iter().max_by_key(|b| b.1).unwrap();
+        assert_ne!(
+            last_by_id, last_by_row,
+            "{ids:?}: highest id is not the last rows"
+        );
+        assert_eq!(meta(d)?, before);
+        Ok(())
+    }
+
+    #[test]
     fn upgrade_hours_cuts_blocks_and_every_read_stays_the_same() -> Result<()> {
         for whole_days in [false, true] {
             let dir = tempfile::tempdir()?;
@@ -3351,16 +3437,14 @@ mod storage_v2_tests {
             .unwrap_err();
         assert!(format!("{e:#}").contains("upgrade-hours"), "{e:#}");
         drop(lock);
-        for h in [base] {
-            let f = blocks_file(&db, h)?;
-            assert!(
-                d.join("hours")
-                    .join(hour_name(h * HOUR_MS))
-                    .join(&f)
-                    .exists(),
-                "{f}"
-            );
-        }
+        let f = blocks_file(&db, base)?;
+        assert!(
+            d.join("hours")
+                .join(hour_name(base * HOUR_MS))
+                .join(&f)
+                .exists(),
+            "{f}"
+        );
         assert_eq!(all_rows(d)?, rows_before);
         exact(d)?;
         token_index_exact(d)?;
@@ -3865,6 +3949,25 @@ mod storage_v2_tests {
         )?;
         assert_eq!(prune_sealed_journals(&sealed, SEALED_KEEP_MS)?, 1);
         assert!(!late.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn the_tmp_sweep_spares_a_running_names_from_archives() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        fs::create_dir_all(d.join("tmp/names"))?;
+        fs::write(d.join("tmp/names/2026-10-07-04.archive"), vec![0u8; 700])?;
+        fs::write(d.join("tmp/2026-10-07-05.archive"), vec![0u8; 300])?;
+        let lock = maintenance::names_lock(d)?.unwrap();
+        assert!(maintenance::names_lock(d)?.is_none(), "one run at a time");
+        // Collector startup while names-from-archives downloads: kept.
+        assert_eq!(maintenance::sweep_tmp(d, 0)?, 300);
+        assert!(d.join("tmp/names/2026-10-07-04.archive").exists());
+        drop(lock);
+        // Its leftovers once it stopped: removed.
+        assert_eq!(maintenance::sweep_tmp(d, 0)?, 700);
+        assert_eq!(fs::read_dir(d.join("tmp"))?.count(), 0);
         Ok(())
     }
 

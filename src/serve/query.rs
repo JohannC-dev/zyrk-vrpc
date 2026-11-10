@@ -12,7 +12,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -1366,7 +1366,10 @@ fn metadata_of(row: &Value, source: &str) -> Option<Value> {
 }
 
 /// `(hour, block, first row, rows)` of each posting of a token in the stored
-/// hours around `[since, until)`, in storage order (as `sealed_sources`).
+/// hours around `[since, until)`, in row order: by hour, then by the hour row
+/// of the posting (its block's `row_start` plus its first row). Not by block
+/// id: a re-cut hour (`upgrade-hours`) numbers its new blocks after the old
+/// ones, so the highest id is not the last rows.
 fn token_postings(
     s: &Store,
     mint: &str,
@@ -1377,21 +1380,26 @@ fn token_postings(
         return Ok(Vec::new());
     };
     let mut out = Vec::new();
+    let mut row_start =
+        s.db.prepare_cached("SELECT row_start FROM blocks WHERE hour=?1 AND id=?2")?;
     for (day, data) in s.token_days(id, "blocks", since / HOUR / 24 - 1, until / HOUR / 24 + 1)? {
         for e in parse_entries(&data, 4)? {
             let hour = day * 24 + e[0] as i64;
             if s.hours.contains_key(&hour) {
+                let (block, start) = (u32::try_from(e[1])?, u32::try_from(e[2])?);
+                let first: u64 = row_start
+                    .query_row(params![hour, block], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(0);
                 out.push((
-                    hour,
-                    u32::try_from(e[1])?,
-                    u32::try_from(e[2])?,
-                    u32::try_from(e[3])?,
+                    (hour, first + u64::from(start)),
+                    (hour, block, start, u32::try_from(e[3])?),
                 ));
             }
         }
     }
     out.sort_unstable();
-    Ok(out)
+    Ok(out.into_iter().map(|(_, p)| p).collect())
 }
 
 /// Latest known metadata of a mint, without a scan: its last row (highest

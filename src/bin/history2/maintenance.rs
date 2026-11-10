@@ -765,6 +765,7 @@ impl Background {
         true
     }
     /// Waits for the running step, if any (tests).
+    #[cfg(test)]
     pub fn wait(&mut self) {
         if let Some(h) = self.running.take() {
             self.failures = h.join().unwrap_or_default();
@@ -819,10 +820,10 @@ pub fn recompress_step(dir: &Path, db: &Connection, failures: &mut Failures) -> 
 /// would be lost in a copied index, or recompressed under it).
 fn writer_locks(dir: &Path) -> Result<Vec<File>> {
     let mut locks = Vec::new();
-    locks.push(
-        try_upgrade_lock(dir)?
-            .with_context(|| format!("{UPGRADE_LOCK} is held: wait for upgrade-hours to finish"))?,
-    );
+    locks
+        .push(try_upgrade_lock(dir)?.with_context(|| {
+            format!("{UPGRADE_LOCK} is held: wait for upgrade-hours to finish")
+        })?);
     fs::create_dir_all(dir.join("live"))?;
     for name in ["run.lock", "writer.lock"] {
         let f = fs::OpenOptions::new()
@@ -1121,17 +1122,41 @@ pub fn relocate_blocks(dir: &Path, db: &Connection, hour: i64, file: &str) -> Re
     Ok(true)
 }
 
+/// Work directory of `names-from-archives` under `tmp/` (its default).
+pub const NAMES_WORK: &str = "names";
+/// The lock `names-from-archives` holds for its whole run.
+pub const NAMES_LOCK: &str = "live/names-from-archives.lock";
+
+/// Takes the `names-from-archives` lock without waiting: `None` while one runs.
+pub fn names_lock(dir: &Path) -> Result<Option<File>> {
+    fs::create_dir_all(dir.join("live"))?;
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(NAMES_LOCK))?;
+    Ok(f.try_lock().is_ok().then_some(f))
+}
+
 /// Removes entries of `tmp/` (the materializer's staging: archive downloads,
 /// seal spills, archive preparations) last modified before `older_than_ms`
-/// ago; 0 removes everything (startup, nothing can be in use).
+/// ago; 0 removes everything (startup: nothing of the collector can be in
+/// use). `tmp/names` is spared while `names-from-archives` runs (its lock
+/// held): it runs beside the collector.
 pub fn sweep_tmp(dir: &Path, older_than_ms: i64) -> Result<u64> {
     let tmp = dir.join("tmp");
     let Ok(rd) = fs::read_dir(&tmp) else {
         return Ok(0);
     };
     let mut freed = 0u64;
+    let mut names_running = None;
     for e in rd.flatten() {
         let path = e.path();
+        if e.file_name() == NAMES_WORK
+            && *names_running.get_or_insert_with(|| matches!(names_lock(dir), Ok(None)))
+        {
+            continue;
+        }
         let age_ms = e
             .metadata()
             .and_then(|m| m.modified())

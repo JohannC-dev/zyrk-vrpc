@@ -709,7 +709,10 @@ fn finality_splits_ranges_longer_than_one_request() {
 fn finality_refuses_partial_answers() {
     let all: Vec<u64> = (900..1300).collect();
     let without = |lo: u64, hi: u64| -> Vec<u64> {
-        all.iter().copied().filter(|s| !(lo..hi).contains(s)).collect()
+        all.iter()
+            .copied()
+            .filter(|s| !(lo..hi).contains(s))
+            .collect()
     };
     let cases = [
         // A node behind (load balancer): nothing after 1150.

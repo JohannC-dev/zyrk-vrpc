@@ -587,12 +587,25 @@ pub fn derive_hour_with(
     if st.unknown == st.rows {
         return Ok(None);
     }
+    // As `order_loaded`: the hour repaired or removed while its rows were
+    // read gets no file, and one installed meanwhile is taken back.
+    let still = |store: &crate::thp2::Store| -> Result<bool> {
+        Ok(crate::thp2::hour_row(&store.db, hour)?
+            .is_some_and(|r| crate::order::order_revision(&r.name, r.rows, &r.receipt) == rev))
+    };
+    if !still(&store)? || !hdir.is_dir() {
+        return Ok(None);
+    }
     write_tx_file(
         &hdir,
         tx_revision(&files.row.name, files.row.rows, &files.row.receipt),
         &rows,
         &st,
     )?;
+    if !still(&store)? {
+        std::fs::remove_file(hdir.join(TX_FILE)).ok();
+        return Ok(None);
+    }
     Ok(Some(st))
 }
 
