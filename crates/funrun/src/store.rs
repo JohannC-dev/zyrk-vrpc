@@ -2096,6 +2096,135 @@ mod tests {
         assert_eq!(days[0]["cpuMs"], 10.0);
     }
 
+    /// A store created by the production schema (`testdata/schema-v2.sql`:
+    /// `main`) or by #34 (`schema-v3.sql`), with rows, upgraded to
+    /// [`SCHEMA_VERSION`] in one open: nothing lost, every later column and
+    /// table there, and a second open changes nothing.
+    fn upgrade_from(schema: &str, version: i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("funrun.sqlite");
+        let today = utc_day(now_ms());
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(schema).unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO programs VALUES('alice','p','v1',1,0,3);
+                 INSERT INTO state VALUES('alice','p','k','{{\"n\":1}}',7);
+                 INSERT INTO workflows(id,account,attempts,cpu,reads,outputs) VALUES('w','alice',2,5.0,7,1);
+                 INSERT INTO measurements(account,day,attempts,cpu,wall,reads,outputs)
+                   VALUES('alice','2026-01-01',4,8.0,9.0,10,11),('alice','{today}',1,2.0,3.0,4,5);"
+            ))
+            .unwrap();
+            let v: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, version);
+        }
+        for round in 0..2 {
+            let db = Db::open(&path).unwrap();
+            let v: i64 = db
+                .lock()
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SCHEMA_VERSION, "round {round}");
+            let columns: Vec<String> = db
+                .lock()
+                .conn
+                .prepare("SELECT name FROM pragma_table_info('measurements')")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            for c in USAGE_COLUMNS.iter().copied().chain([
+                "storage_read",
+                "storage_written",
+                "storage_calls",
+                "storage_ms",
+            ]) {
+                assert!(
+                    columns.iter().any(|x| x == c),
+                    "measurements.{c} (round {round})"
+                );
+            }
+            for table in [
+                "measurement_days",
+                "measurement_recent",
+                "ops_buckets",
+                "export_usage",
+                "replays",
+                "replay_emits",
+                "webhooks",
+                "webhook_messages",
+            ] {
+                let n: i64 = db
+                    .lock()
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+                        params![table],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(n, 1, "table {table}");
+            }
+            let usage = db.read(|s| s.workflow_usage("w")).unwrap();
+            assert_eq!((usage.cpu, usage.reads), (5.0, 7));
+            if round == 0 {
+                // The daily totals were rebuilt from the old rows.
+                let days = db.read(|s| s.admin_days("2025-12-31")).unwrap();
+                assert_eq!(days.len(), 2);
+                assert_eq!(days[0].cpu_ms, 8.0);
+                db.tx(|s| {
+                    let usage = crate::model::Usage {
+                        cpu_ms: 1.0,
+                        storage_read_bytes: 100,
+                        storage_write_bytes: 50,
+                        storage_calls: 2,
+                        storage_ms: 1.5,
+                        ..Default::default()
+                    };
+                    s.measure("alice", &usage, 0, Ending::Ok)?;
+                    s.measure_storage("bob", 10, 0, 0.5)
+                })
+                .unwrap();
+            }
+            let m = db.read(|s| s.measurements("alice")).unwrap();
+            assert_eq!(m[0]["day"], today.as_str());
+            assert_eq!(m[0]["attempts"], 2);
+            assert_eq!(m[0]["cpuMs"], 3.0);
+            assert_eq!(m[0]["storageReadBytes"], 100);
+            assert_eq!(m[0]["storageCalls"], 2);
+            assert_eq!(m[1]["day"], "2026-01-01");
+            assert_eq!(m[1]["attempts"], 4);
+            // HTTP storage only: listed although no execution ran.
+            assert_eq!(
+                db.read(|s| s.measurements("bob")).unwrap()[0]["storageCalls"],
+                1
+            );
+            let state: Option<String> = db
+                .lock()
+                .conn
+                .query_row("SELECT value FROM state WHERE account='alice'", [], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .unwrap();
+            assert_eq!(state.as_deref(), Some("{\"n\":1}"));
+        }
+    }
+
+    #[test]
+    fn the_production_v2_store_upgrades_to_the_current_schema() {
+        upgrade_from(include_str!("testdata/schema-v2.sql"), 2);
+    }
+
+    #[test]
+    fn a_v3_store_upgrades_to_the_current_schema() {
+        upgrade_from(include_str!("testdata/schema-v3.sql"), 3);
+    }
+
     #[test]
     fn a_version_3_store_gets_outcome_counters_and_keeps_its_days() {
         let dir = tempfile::tempdir().unwrap();

@@ -71,7 +71,26 @@ assert tunables == {'FUNRUN_MAX_SANDBOXES', 'FUNRUN_MAX_RUNNING', 'FUNRUN_SANDBO
                     'FUNRUN_EXEC_STORAGE_MB', 'FUNRUN_STORAGE_DIR', 'FUNRUN_STORAGE_SHORT_QUOTA_MB',
                     'FUNRUN_STORAGE_SHORT_TTL_HOURS', 'FUNRUN_STORAGE_LONG_QUOTA_MB', 'FUNRUN_STORAGE_LONG_TTL_HOURS',
                     'FUNRUN_STORAGE_MAX_OBJECT_MB', 'FUNRUN_STORAGE_DURABLE_MB',
-                    'FUNRUN_STORAGE_MAX_OBJECTS', 'FUNRUN_STORAGE_MIN_OBJECT_BYTES', 'FUNRUN_STORAGE_DISK_CAP_GB', 'FUNRUN_STORAGE_MIN_FREE_GB'}, tunables
+                    'FUNRUN_STORAGE_MAX_OBJECTS', 'FUNRUN_STORAGE_MIN_OBJECT_BYTES', 'FUNRUN_STORAGE_DISK_CAP_GB', 'FUNRUN_STORAGE_MIN_FREE_GB',
+                    'FUNRUN_REPLAY_CONCURRENT', 'FUNRUN_REPLAY_PER_DAY', 'FUNRUN_REPLAY_GLOBAL', 'FUNRUN_REPLAY_PARALLEL',
+                    'FUNRUN_REPLAY_MAX_WINDOW_MS', 'FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS', 'FUNRUN_REPLAY_MAX_MINTS',
+                    'FUNRUN_REPLAY_CPU_MS', 'FUNRUN_REPLAY_READ_MB', 'FUNRUN_REPLAY_MAX_DELIVERIES', 'FUNRUN_REPLAY_SOURCE_WAIT_MS',
+                    'FUNRUN_EXPORT_DAILY_MB', 'FUNRUN_EXPORT_DAILY_READ_S', 'FUNRUN_EXPORT_GLOBAL',
+                    'FUNRUN_EXPORT_MAX_HOURS', 'FUNRUN_EXPORT_MAX_MB', 'FUNRUN_EXPORT_READ_MS'}, tunables
+# Every tunable funrun reads (main.rs, export.rs) is in the compose, with the
+# code's default (so the compose never silently changes a limit).
+code = '\n'.join((root / f).read_text() for f in ['crates/funrun/src/main.rs', 'crates/funrun/src/export.rs'])
+read = set(re.findall(r'"(FUNRUN_(?:REPLAY|EXPORT|STORAGE|EXEC|WORKFLOW|ACCOUNT)_[A-Z_]+)"', code))
+assert read <= tunables, sorted(read - tunables)
+defaults = dict(re.findall(r'\$\{([A-Z_]+):-([^}]*)\}', compose_text))
+expected = {'FUNRUN_REPLAY_CONCURRENT': '2', 'FUNRUN_REPLAY_PER_DAY': '24', 'FUNRUN_REPLAY_GLOBAL': '4',
+            'FUNRUN_REPLAY_PARALLEL': '2', 'FUNRUN_REPLAY_MAX_WINDOW_MS': '86400000',
+            'FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS': '3600000', 'FUNRUN_REPLAY_MAX_MINTS': '100',
+            'FUNRUN_REPLAY_CPU_MS': '600000', 'FUNRUN_REPLAY_READ_MB': '8192', 'FUNRUN_REPLAY_MAX_DELIVERIES': '50000',
+            'FUNRUN_REPLAY_SOURCE_WAIT_MS': '1800000', 'FUNRUN_EXPORT_DAILY_MB': '4096',
+            'FUNRUN_EXPORT_DAILY_READ_S': '1800', 'FUNRUN_EXPORT_GLOBAL': '4', 'FUNRUN_EXPORT_MAX_HOURS': '48',
+            'FUNRUN_EXPORT_MAX_MB': '64', 'FUNRUN_EXPORT_READ_MS': '8000'}
+assert {k: defaults[k] for k in expected} == expected, defaults
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']
 assert 'no-new-privileges:true' in runtime['security_opt']
