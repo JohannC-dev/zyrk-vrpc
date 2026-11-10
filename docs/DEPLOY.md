@@ -218,7 +218,7 @@ ne la déploie pas.
 
    | Variable | Rôle |
    | --- | --- |
-   | `FUNRUN_MAX_SANDBOXES` (4) | comptes actifs en même temps (un processus chacun) |
+   | `FUNRUN_MAX_SANDBOXES` (2) | comptes actifs en même temps (un processus chacun) |
    | `FUNRUN_MAX_RUNNING` (16) | exécutions en même temps, tous comptes confondus |
    | `FUNRUN_SANDBOX_RSS_BYTES` (2147483648) | mémoire max d'un processus de compte |
    | `FUNRUN_SANDBOX_IDLE_MS` (300000) | arrêt d'un processus de compte inactif |
@@ -242,14 +242,28 @@ ne la déploie pas.
    | `FUNRUN_STORAGE_DISK_CAP_GB` (100), `FUNRUN_STORAGE_MIN_FREE_GB` (10) | plafond de tout le stockage utilisateur, et place libre minimale du volume : au-delà, les écritures échouent (`storage_full`) |
    | `FUNRUN_MEM_LIMIT` (6g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |
 
-   Garder `FUNRUN_MEM_LIMIT` ≥ `FUNRUN_MAX_SANDBOXES` × `FUNRUN_SANDBOX_RSS_BYTES`
-   + 0,5 Go. Une valeur incohérente arrête funrun au démarrage (journal `fatal`).
+   **Règle mémoire** : garder `FUNRUN_MEM_LIMIT` ≥ `FUNRUN_MAX_SANDBOXES` ×
+   `FUNRUN_SANDBOX_RSS_BYTES` + 0,5 Go (le tmpfs de l'index du direct compte
+   dans la mémoire du conteneur). Par défaut : 2 × 2 Gio + 0,5 Gio ≤ 6 Go.
+   Pour 4 comptes actifs à la fois : `FUNRUN_MAX_SANDBOXES=4` **et**
+   `FUNRUN_MEM_LIMIT=9g` (si l'hôte a cette mémoire libre). funrun ne vérifie
+   pas cette règle au démarrage : une valeur incohérente laisse le noyau tuer
+   un processus quelconque du conteneur (parfois l'orchestrateur) quand les
+   sandboxes se remplissent. `python3 scripts/test-deployment.py` la vérifie
+   pour les valeurs par défaut ; la vérifier à la main pour celles posées dans
+   Coolify.
 
    Le volume de données `funrun-data` (base SQLite `/data/funrun/funrun.sqlite`)
    est créé par le compose ; rien à préparer. `FUNRUN_VERSION` (affichée sur
    la page admin) est posée par le compose à partir de `FUNRUN_SHA` : rien à
    régler. **Jamais**
    `FUNRUN_ALLOW_WEAK_ISOLATION=1` en production.
+
+   Réglages internes, **à laisser vides en production** : `FUNRUN_SANDBOX_UID_BASE`
+   et `FUNRUN_SANDBOX_UID_COUNT` (plage d'utilisateurs des sandboxes ; le
+   nombre doit dépasser 2 × `FUNRUN_MAX_SANDBOXES`), `FUNRUN_CGROUP_ROOT`
+   (`off` retire la limite mémoire par sandbox), `FUNRUN_SANDBOX_LOG`
+   (journaux de débogage des sandboxes, relayé tel quel).
 
    **Stockage utilisateur** (`ctx.storage`) : même volume, dossier
    `/data/funrun/storage` (créé au démarrage, mode 0700, lisible par

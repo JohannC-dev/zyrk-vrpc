@@ -111,4 +111,46 @@ assert funrun_config['volumes']['thp2-data']['external']
 storage_dir = runtime['environment']['FUNRUN_STORAGE_DIR']
 data = [mount for mount in runtime['volumes'] if mount['source'] == 'funrun-data']
 assert len(data) == 1 and not data[0].get('read_only') and storage_dir.startswith(data[0]['target'] + '/')
+# --- Capacity rules of the funrun compose defaults (docs/DEPLOY.md, « Capacité »).
+def size_bytes(value):
+    units = {'k': 1 << 10, 'm': 1 << 20, 'g': 1 << 30}
+    value = value.strip().lower().removesuffix('b')
+    return int(float(value[:-1]) * units[value[-1]]) if value[-1] in units else int(value)
+sandboxes = int(defaults['FUNRUN_MAX_SANDBOXES'])
+sandbox_rss = int(defaults['FUNRUN_SANDBOX_RSS_BYTES'])
+mem_limit = size_bytes(defaults['FUNRUN_MEM_LIMIT'])
+assert int(runtime['mem_limit']) == mem_limit == int(runtime['memswap_limit']), runtime['mem_limit']
+# The live index tmpfs is charged to the container's memory cgroup.
+live_tmpfs = next(size_bytes(t.split('size=')[1].split(',')[0]) for t in runtime['tmpfs'] if t.startswith('/run/funrun-live:'))
+assert sandboxes * sandbox_rss + live_tmpfs <= mem_limit, (
+    f'FUNRUN_MAX_SANDBOXES x FUNRUN_SANDBOX_RSS_BYTES + live index ({sandboxes} x {sandbox_rss} + {live_tmpfs}) '
+    f'exceeds FUNRUN_MEM_LIMIT ({mem_limit})')
+heap = int(defaults['FUNRUN_EXEC_HEAP_MB']) << 20
+assert heap < sandbox_rss
+assert int(defaults['FUNRUN_REPLAY_PARALLEL']) < int(defaults['FUNRUN_ACCOUNT_PARALLEL'])
+assert int(runtime['pids_limit']) >= sandboxes * (int(defaults['FUNRUN_ACCOUNT_PARALLEL']) + 4)
+# Disk budget of the host (docs/RELEASE_GUIDE.md, « Budget disque ») : THP2 at its
+# migration peak (30 days) plus the user storage cap stay within 200 GB.
+DISK_BUDGET_GB, THP2_MIGRATION_PEAK_GB = 200, 90
+assert THP2_MIGRATION_PEAK_GB + int(defaults['FUNRUN_STORAGE_DISK_CAP_GB']) <= DISK_BUDGET_GB, defaults['FUNRUN_STORAGE_DISK_CAP_GB']
+# The gateway's largest upload equals funrun's largest object.
+runtime_exs = (root / 'gateway/config/runtime.exs').read_text()
+gateway_max = re.search(r'"FUNCTIONS_STORAGE_MAX_MB",\s*"(\d+)"', runtime_exs).group(1)
+assert gateway_max == defaults['FUNRUN_STORAGE_MAX_OBJECT_MB'], (gateway_max, defaults['FUNRUN_STORAGE_MAX_OBJECT_MB'])
+
+# --- Every variable a service reads is documented for the operator: funrun and
+# rust composes, funrun's code, the gateway's runtime config and Convex.
+docs = '\n'.join((root / f).read_text() for f in ['docs/DEPLOY.md', 'docs/RELEASE_GUIDE.md', 'docs/FUNRUN_V2.md', 'deploy/contabo.env.example'])
+rust_text = (root / 'deploy/rust.compose.yml').read_text()
+variables = set(re.findall(r'\$\{([A-Z][A-Z0-9_]+)', compose_text + rust_text))
+variables |= set(re.findall(r'"(FUNRUN_[A-Z0-9_]+)"', code))
+variables |= set(re.findall(r'(?:fetch\.|get_env|fetch_env!?)\(\s*"([A-Z][A-Z0-9_]+)"', runtime_exs))
+for f in (root / 'dashboard/convex').rglob('*.ts'):
+    if '_generated' not in f.parts:
+        variables |= set(re.findall(r'process\.env\.([A-Z][A-Z0-9_]+)', f.read_text()))
+# Set by the image or the compose itself, never by the operator.
+internal = {'PORT', 'FUNRUN_VERSION', 'FUNRUN_DB', 'FUNRUN_RUN_DIR', 'FUNRUN_SANDBOX_BIN', 'FUNRUN_LIVE_INDEX_BIN',
+            'FUNRUN_THP2_DIR', 'FUNRUN_LIVE_INDEX_DIR', 'CONVEX_SITE_URL'}
+undocumented = sorted(v for v in variables - internal if not re.search(r'\b' + v + r'\b', docs))
+assert not undocumented, f'variables missing from docs/DEPLOY.md, docs/RELEASE_GUIDE.md and docs/FUNRUN_V2.md: {undocumented}'
 print('Deployment configuration checks passed')
