@@ -239,7 +239,7 @@ impl Sandbox {
         }
     }
 
-    async fn send(&self, message: &ToSandbox) -> Result<(), Fault> {
+    async fn send(&self, message: &impl serde::Serialize) -> Result<(), Fault> {
         let bytes = serde_json::to_vec(message)
             .map_err(|_| fault(Kind::Infrastructure, "invalid_sandbox_message"))?;
         let Some(header) = frame_header(bytes.len()) else {
@@ -302,7 +302,7 @@ impl Sandbox {
     }
 
     /// Starts an execution; its ops and outcome arrive on the receiver.
-    pub async fn start(&self, run: RunRequest) -> Result<mpsc::Receiver<ExecEvent>, Fault> {
+    pub async fn start(&self, run: &RunRequest) -> Result<mpsc::Receiver<ExecEvent>, Fault> {
         let (tx, rx) = mpsc::channel(EXEC_EVENTS);
         {
             let mut shared = self.lock();
@@ -313,7 +313,7 @@ impl Sandbox {
             shared.last_used = Instant::now();
         }
         let exec = run.execution.id.clone();
-        if let Err(error) = self.send(&ToSandbox::Run(run)).await {
+        if let Err(error) = self.send(&RunFrame::Run(run)).await {
             self.finish(&exec);
             return Err(error);
         }
@@ -483,6 +483,13 @@ impl Sandbox {
             }
         }
     }
+}
+
+/// [`ToSandbox::Run`] serialized from a borrowed request (the same JSON;
+/// the arguments of a large delivery are not copied).
+#[derive(serde::Serialize)]
+enum RunFrame<'a> {
+    Run(&'a RunRequest),
 }
 
 async fn write_frames(
@@ -972,6 +979,27 @@ impl Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_borrowed_run_frame_is_the_run_message() {
+        let run = RunRequest {
+            execution: funrun_proto::ipc::ExecutionMeta {
+                id: "e".into(),
+                workflow: "w".into(),
+                program: "p".into(),
+                version: "v".into(),
+                attempt: 2,
+            },
+            code_hash: "v".into(),
+            function: "f".into(),
+            args: serde_json::json!({"events": [1, "two", {"x": null}]}),
+            limits: funrun_proto::limits::ExecLimits::default(),
+        };
+        assert_eq!(
+            serde_json::to_vec(&RunFrame::Run(&run)).unwrap(),
+            serde_json::to_vec(&ToSandbox::Run(run.clone())).unwrap()
+        );
+    }
 
     fn sandbox() -> (Arc<Sandbox>, mpsc::Receiver<Vec<u8>>, mpsc::Receiver<()>) {
         let (writer, frames) = mpsc::channel(WRITE_QUEUE);

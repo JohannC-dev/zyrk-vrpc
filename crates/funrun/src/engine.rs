@@ -44,6 +44,62 @@ pub(crate) struct Active {
     pub done: watch::Receiver<bool>,
 }
 
+/// The slot of an inline replay attempt ([`Engine::enter_inline`]): freed,
+/// and the scheduler woken, when dropped.
+pub(crate) struct InlineSlot {
+    engine: Arc<Engine>,
+    id: String,
+    pub abort: watch::Receiver<Option<Fault>>,
+    done: watch::Sender<bool>,
+}
+
+impl InlineSlot {
+    /// Keeps the slot for the next attempt of the replay (`job`): the
+    /// scheduler's checks then follow that execution.
+    pub(crate) fn rebind(&mut self, job: &Job) {
+        let mut state = self.engine.lock();
+        if let Some(mut active) = state.active.remove(&self.id) {
+            active.job = identity(job);
+            state.active.insert(job.id.clone(), active);
+        }
+        self.id = job.id.clone();
+    }
+
+    /// Whether an abort reached this slot (it is then dropped).
+    pub(crate) fn aborted(&self) -> bool {
+        self.abort.borrow().is_some()
+    }
+}
+
+/// What the engine keeps of an inline attempt: the job without its
+/// arguments (a large delivery is not copied).
+fn identity(job: &Job) -> Job {
+    let mut kept = Job::queued(
+        crate::model::NewJob {
+            id: Some(job.id.clone()),
+            account: job.account.clone(),
+            program: job.program.clone(),
+            version: job.version.clone(),
+            function: job.function.clone(),
+            workflow: Some(job.workflow.clone()),
+            replay: job.replay.clone(),
+            ..Default::default()
+        },
+        job.created_at,
+    );
+    kept.status = job.status;
+    kept.attempt = job.attempt;
+    kept
+}
+
+impl Drop for InlineSlot {
+    fn drop(&mut self) {
+        self.engine.lock().active.remove(&self.id);
+        let _ = self.done.send(true);
+        self.engine.job_changed();
+    }
+}
+
 #[derive(Default)]
 struct EngineState {
     active: HashMap<String, Active>,
@@ -251,6 +307,69 @@ impl Engine {
         if let Err(error) = self.db.tx(|s| s.measure_refused(account)) {
             self.monitor
                 .incident("store_error", None, &[("message", &error.to_string())]);
+        }
+    }
+
+    /// Takes an execution slot for an attempt that the replay driver runs
+    /// itself (`replay.rs`, inline deliveries): the same bounds as
+    /// [`Engine::start_job`] (account slots, replay slots, deployment, pool),
+    /// and the same stops (cancel, revocation, forced deployment, service
+    /// stop) through the returned abort channel. `None`: no slot now; an
+    /// error when the service stops.
+    pub(crate) fn enter_inline(self: &Arc<Self>, job: &Job) -> Result<Option<InlineSlot>> {
+        let parallel = self.options.account.parallel_executions as usize;
+        let mut state = self.lock();
+        let busy = state
+            .active
+            .values()
+            .filter(|a| a.job.account == job.account)
+            .count();
+        let replaying = state
+            .active
+            .values()
+            .filter(|a| a.job.account == job.account && a.job.replay.is_some())
+            .count();
+        if state.stopping {
+            return Err(fault(Kind::Infrastructure, "service_stopping").into());
+        }
+        if busy >= parallel
+            || replaying >= self.options.replay.parallel as usize
+            || state.active.len() >= self.options.max_running
+            || self.is_deploying(&job.account, &job.program)
+            || !self.pool.can_host(&job.account)
+        {
+            return Ok(None);
+        }
+        let (abort_tx, abort_rx) = watch::channel(None);
+        let (done_tx, done_rx) = watch::channel(false);
+        state.active.insert(
+            job.id.clone(),
+            Active {
+                job: identity(job),
+                abort: abort_tx,
+                done: done_rx,
+            },
+        );
+        Ok(Some(InlineSlot {
+            engine: self.clone(),
+            id: job.id.clone(),
+            abort: abort_rx,
+            done: done_tx,
+        }))
+    }
+
+    /// Stops the inline attempts of a replay (its queued and running jobs
+    /// are cancelled in the store by `replay::cancel`).
+    pub(crate) fn abort_replay(&self, replay: &str) {
+        let ids: Vec<String> = self
+            .lock()
+            .active
+            .values()
+            .filter(|a| a.job.replay.as_deref() == Some(replay))
+            .map(|a| a.job.id.clone())
+            .collect();
+        for id in ids {
+            self.abort(&id, fault(Kind::Permission, "cancelled"));
         }
     }
 
@@ -595,7 +714,7 @@ impl Engine {
         };
         let id = format!("deploy:{}", random_id());
         let mut events = sandbox
-            .start(RunRequest {
+            .start(&RunRequest {
                 execution: ExecutionMeta {
                     id: id.clone(),
                     workflow: id.clone(),

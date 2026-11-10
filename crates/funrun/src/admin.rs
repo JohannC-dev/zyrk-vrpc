@@ -252,6 +252,7 @@ fn features(engine: &Engine, now: i64, today: &str) -> Result<Value> {
                 "cpuMs": engine.options.replay.cpu_ms,
                 "readBytes": engine.options.replay.read_bytes,
                 "maxDeliveries": engine.options.replay.max_deliveries,
+                "maxEvents": engine.options.replay.max_events,
             },
             "active": replays["active"],
             "startedToday": replays["startedToday"],

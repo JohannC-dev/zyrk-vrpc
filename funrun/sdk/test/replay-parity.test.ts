@@ -36,6 +36,8 @@ interface Fixture {
   sealedUntilMs: number;
   rows: FixtureRow[];
   subscriptions: Record<string, Record<string, unknown>>;
+  /** Also replayed with these `batchSize`s (expected under "name@size"). */
+  batchSizes?: number[];
   expected: Record<string, unknown[][]> | null;
 }
 
@@ -105,13 +107,17 @@ test("replay parity: the local runner delivers the service's deliveries", async 
   );
   const got: Record<string, unknown[][]> = {};
   for (const name of Object.keys(f.subscriptions)) {
-    const r = await runner.replay({
-      subscription: name,
-      sinceMs: f.sinceMs,
-      untilMs: f.untilMs,
-    });
-    assert.equal(r.status, "succeeded", name);
-    got[name] = r.runs.map((run) => run.result as unknown[]);
+    for (const size of [undefined, ...(f.batchSizes ?? [])]) {
+      const r = await runner.replay({
+        subscription: name,
+        sinceMs: f.sinceMs,
+        untilMs: f.untilMs,
+        ...(size === undefined ? {} : { batchSize: size }),
+      });
+      const key = size === undefined ? name : `${name}@${size}`;
+      assert.equal(r.status, "succeeded", key);
+      got[key] = r.runs.map((run) => run.result as unknown[]);
+    }
   }
   rmSync(data, { recursive: true });
   if (process.env.ZYRK_PARITY_WRITE === "1") {

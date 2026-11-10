@@ -122,7 +122,14 @@ fn share(exec_limit: u64, remaining: u64, parallel: u32) -> u64 {
 /// attempts of one workflow cannot each spend the whole remainder. Refused
 /// only when a budget is exhausted.
 pub fn admit(store: &Store, options: &Options, job: &Job) -> Result<Reservation> {
-    let prior = store.workflow_usage(&job.workflow)?;
+    let reservation = reserve(&store.workflow_usage(&job.workflow)?, options)?;
+    store.charge_workflow(job, &reservation.charge())?;
+    Ok(reservation)
+}
+
+/// The reservation [`admit`] makes for a workflow that used `prior` (the
+/// inline attempts of a replay keep their workflows in memory).
+pub fn reserve(prior: &crate::store::WorkflowUsage, options: &Options) -> Result<Reservation> {
     let limits = &options.account;
     let remaining = |limit: u64, used: f64| (limit as f64 - used).max(0.0) as u64;
     let cpu_left = remaining(limits.workflow_cpu_ms, prior.cpu);
@@ -136,25 +143,26 @@ pub fn admit(store: &Store, options: &Options, job: &Job) -> Result<Reservation>
         return Err(fault(Kind::Limit, "workflow_budget_exhausted").into());
     }
     let parallel = limits.parallel_executions;
-    let reservation = Reservation {
+    Ok(Reservation {
         cpu_ms: share(options.exec.cpu_ms, cpu_left, parallel),
         read_bytes: share(options.exec.read_bytes, reads_left, parallel),
         read_ms: share(options.exec.read_ms, read_ms_left, parallel),
-    };
-    store.charge_workflow(
-        job,
-        &Charge {
-            attempts: 1,
-            cpu_ms: reservation.cpu_ms as f64,
-            read_bytes: reservation.read_bytes as i64,
-            read_ms: reservation.read_ms as f64,
-            output_bytes: 0,
-        },
-    )?;
-    Ok(reservation)
+    })
 }
 
-/// Charges output bytes (kept when over the limit); true if the workflow is over it.
+impl Reservation {
+    /// What admission adds to the workflow: one attempt and the reservation.
+    pub fn charge(&self) -> Charge {
+        Charge {
+            attempts: 1,
+            cpu_ms: self.cpu_ms as f64,
+            read_bytes: self.read_bytes as i64,
+            read_ms: self.read_ms as f64,
+            output_bytes: 0,
+        }
+    }
+}
+
 pub fn charge_output(store: &Store, options: &Options, job: &Job, size: u64) -> Result<bool> {
     store.charge_workflow(
         job,

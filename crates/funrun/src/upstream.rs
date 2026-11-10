@@ -116,6 +116,13 @@ impl MarketEvent {
         operation["id"] = Value::String(self.trade_id().to_string());
         operation
     }
+    /// [`MarketEvent::operation`], without a copy.
+    pub fn into_operation(self) -> Value {
+        let id = self.trade_id().to_string();
+        let mut operation = self.raw;
+        operation["id"] = Value::String(id);
+        operation
+    }
     /// A trade (no `type`): what `trade` and `volume` triggers match.
     pub fn is_trade(&self) -> bool {
         self.raw.get("type").is_none()
