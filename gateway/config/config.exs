@@ -10,6 +10,11 @@ config :gateway, GatewayWeb.Endpoint,
 
 config :phoenix, :json_library, Jason
 
+# Never an API key (`api_key=` of the WebSocket URL, a query string) nor a
+# secret or token in the logs: Phoenix writes "[FILTERED]" for any parameter
+# whose name contains one of these.
+config :phoenix, :filter_parameters, ["password", "api_key", "secret", "token"]
+
 config :logger, :default_formatter,
   format: "$time $metadata[$level] $message\n",
   metadata: [:request_id]
