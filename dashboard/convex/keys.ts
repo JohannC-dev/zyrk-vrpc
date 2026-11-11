@@ -3,9 +3,9 @@ import { action, internalMutation, internalQuery, mutation, query } from "./_gen
 import type { MutationCtx, QueryCtx } from "./_generated/server";
 import type { Doc } from "./_generated/dataModel";
 import { internal } from "./_generated/api";
-import { bumpAuthVersion, requireActive } from "./lib";
+import { bumpAuthVersion, currentUser, requireActive } from "./lib";
 import { generateKey, keyPreview } from "./keyformat";
-import { decryptKey, encryptedKey, encryptionSecret, maybeEncrypt } from "./keycrypto";
+import { decryptKey, encryptedKey, encryptionConfigured, encryptionSecret, maybeEncrypt } from "./keycrypto";
 
 const MAX_ACTIVE_KEYS = 5;
 
@@ -33,8 +33,9 @@ export const mine = query({
 export const copyEnabled = query({
   args: {},
   handler: async (ctx) => {
-    await requireActive(ctx);
-    return (await encryptionSecret()) !== null;
+    const u = await currentUser(ctx);
+    if (!u || u.status !== "active") return false;
+    return encryptionConfigured();
   },
 });
 

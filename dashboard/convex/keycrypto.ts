@@ -22,6 +22,12 @@ function fromB64(s: string): Uint8Array<ArrayBuffer> | null {
   }
 }
 
+/** Vrai si le secret est posé et fait 32 octets (sans WebCrypto : appelable depuis une query). */
+export function encryptionConfigured(): boolean {
+  const raw = fromB64(process.env.API_KEY_ENCRYPTION_KEY ?? "");
+  return raw !== null && raw.length === 32;
+}
+
 /** Le secret de la version donnée, ou null s'il manque ou n'a pas 32 octets. */
 export async function encryptionSecret(version = ENCRYPTION_VERSION): Promise<CryptoKey | null> {
   if (version !== ENCRYPTION_VERSION) return null;
