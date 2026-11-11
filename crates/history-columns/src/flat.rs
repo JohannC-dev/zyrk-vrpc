@@ -15,6 +15,11 @@
 //! Otherwise [`Flat::row`] equals `row::from_item` of the projected row and
 //! [`Flat::used`] the words `sealed::used_words` collects. After a `None` the
 //! caller projects the frame: same result as before, one parse more.
+//!
+//! Fail closed, as `project` does: only the rows asked for are kept (their
+//! words alone resolved), [`Flat::object`] of another row is the error of
+//! `project` ("missing root value"), and [`Words::text`] of a word not
+//! resolved an error ("dictionary word"), never a default value.
 use crate::row::{self, Row, V};
 use std::borrow::Cow;
 use token_history::packed2::{self, MAX_BYTES, MAX_DEPTH, MAX_ITEMS, Spec, WordRef};
@@ -68,23 +73,26 @@ pub(crate) enum Key {
 /// A frame read into columns.
 pub(crate) struct Flat<'a> {
     words: Vec<WordRef<'a>>,
-    /// Frame row → its object (the projected rows are objects); `NONE` for
-    /// another value.
+    /// Frame row → its object among the rows asked for (the projected rows
+    /// are objects), the index of its values; `NONE` for a row not asked
+    /// for.
     obj: Vec<u32>,
+    /// Objects kept: the rows asked for (only they are allocated a row of
+    /// columns, as `project` builds only them).
     nobj: usize,
     /// Spec fields (`row_spec`): `nf` columns of `nobj` values.
     nf: usize,
     cols: Vec<Val>,
     big: Vec<(i128, u8)>,
     lits: Vec<&'a str>,
-    /// Breakdown of each object: its elements `(first, count)` in `elems`,
+    /// Breakdown of each object kept: its elements `(first, count)` in `elems`,
     /// `count == NONE` when it is not an array.
     bd: Vec<(u32, u32)>,
     elems: Vec<Val>,
     /// Fields of the object elements, `OP_FIELDS` columns of `nops`.
     ops: Vec<Val>,
     nops: usize,
-    /// Recipients of each object: `(first, count)` in `entries`, `count ==
+    /// Recipients of each object kept: `(first, count)` in `entries`, `count ==
     /// NONE` when they are not a map (or not read).
     rec: Vec<(u32, u32)>,
     entries: Vec<(Key, Val)>,
@@ -714,12 +722,37 @@ impl<'a> Flat<'a> {
             });
         }
         p.words = words.len();
+        // The root column first: a frame claiming more rows than it holds
+        // is rejected before anything is allocated for them.
+        let tags = p.enter(n, 0)?;
         // Rows asked for: objects only (`from_item` rejects another value,
         // `project` an absent one), and in the frame.
         let mut want = vec![positions.is_none(); n];
         for &r in positions.into_iter().flatten() {
             *want.get_mut(r as usize).ok_or(Bail)? = true;
         }
+        if tags.iter().zip(&want).any(|(t, w)| *w && *t != 6) {
+            return Err(Bail);
+        }
+        // Each row asked for: its index among the objects kept; and, when
+        // some objects are not asked for, the objects kept.
+        let mut obj = vec![NONE; n];
+        let mut keep = Vec::new();
+        let (mut objects, mut kept) = (0u32, 0u32);
+        for ((o, t), w) in obj.iter_mut().zip(tags).zip(&want) {
+            if *t == 6 {
+                if *w {
+                    *o = kept;
+                    kept += 1;
+                    if positions.is_some() {
+                        keep.push(objects);
+                    }
+                }
+                objects += 1;
+            }
+        }
+        drop(want);
+        let keep = (kept != objects).then_some(keep);
         let mut d = D {
             p,
             mark: positions.is_none(),
@@ -732,8 +765,8 @@ impl<'a> Flat<'a> {
         };
         let mut f = Flat {
             words: Vec::new(),
-            obj: Vec::new(),
-            nobj: 0,
+            obj,
+            nobj: kept as usize,
             nf: layout.names.len(),
             cols: Vec::new(),
             big: Vec::new(),
@@ -747,33 +780,21 @@ impl<'a> Flat<'a> {
             amounts: Vec::new(),
             used: Vec::new(),
         };
-        // The root column: rows (objects), with the other values parsed as
-        // `project` parses them with a `Fields` spec.
-        let tags = d.p.enter(n, 0)?;
-        if tags.iter().zip(&want).any(|(t, w)| *w && *t != 6) {
-            return Err(Bail);
-        }
+        // The other root values, parsed as `project` parses them with a
+        // `Fields` spec.
         let mut count = [0usize; 7];
         for t in tags {
             count[*t as usize] += 1;
         }
-        let mut other = vec![Val::Absent; n];
-        d.scalars(tags, &count, &mut other)?;
+        if count[2] + count[3] + count[4] > 0 {
+            d.scalars(tags, &count, &mut vec![Val::Absent; n])?;
+        }
         if count[5] > 0 {
             let total = d.p.skip_lengths(count[5])?;
             d.p.skip(total, 1)?;
         }
-        f.obj = vec![NONE; n];
-        let mut k = 0u32;
-        for (o, t) in f.obj.iter_mut().zip(tags) {
-            if *t == 6 {
-                *o = k;
-                k += 1;
-            }
-        }
-        f.nobj = count[6];
-        if f.nobj > 0 {
-            f.root(&mut d, layout)?;
+        if objects > 0 {
+            f.root(&mut d, layout, objects as usize, keep.as_deref())?;
         }
         if d.p.at != data.len() {
             return Err(Bail);
@@ -781,30 +802,48 @@ impl<'a> Flat<'a> {
         f.words = d.words;
         f.big = d.big;
         f.lits = d.lits;
-        f.asked(&want, layout, d.mark, d.used)?;
+        f.asked(layout, d.mark, d.used)?;
         Ok(f)
     }
 
-    /// The row objects (root tag-6 group): dense objects only (a sparse root
-    /// is left to `project`, which may answer `SparseProjection`).
-    fn root(&mut self, d: &mut D<'a>, layout: &Layout) -> R<()> {
+    /// The row objects (root tag-6 group, `total` objects): dense objects
+    /// only (a sparse root is left to `project`, which may answer
+    /// `SparseProjection`). With `keep` (the objects asked for, when not
+    /// all), each column is read whole then only theirs kept.
+    fn root(
+        &mut self,
+        d: &mut D<'a>,
+        layout: &Layout,
+        total: usize,
+        keep: Option<&[u32]>,
+    ) -> R<()> {
         let n = self.nobj;
         if d.p.byte()? != 0 {
             return Err(Bail);
         }
         self.cols = vec![Val::Absent; self.nf * n];
+        let mut whole = match keep {
+            Some(_) => vec![Val::Absent; total],
+            None => Vec::new(),
+        };
         let mut seen = vec![false; self.nf];
         for _ in 0..d.p.count()? {
             let key = d.p.raw()?;
             let Some(s) = layout.names.iter().position(|f| f.as_bytes() == key) else {
-                d.p.skip(n, 1)?;
+                d.p.skip(total, 1)?;
                 continue;
             };
             if std::mem::replace(&mut seen[s], true) {
                 return Err(Bail);
             }
             let mut col = std::mem::take(&mut self.cols);
-            let out = &mut col[s * n..(s + 1) * n];
+            let out = match keep {
+                None => &mut col[s * n..(s + 1) * n],
+                Some(_) => {
+                    whole.fill(Val::Absent);
+                    &mut whole[..]
+                }
+            };
             if s == layout.breakdown {
                 self.read_breakdown(d, layout, out)?;
             } else if layout.recipients.is_some_and(|r| r.0 == s) {
@@ -812,7 +851,20 @@ impl<'a> Flat<'a> {
             } else {
                 d.values(1, out)?;
             }
+            if let Some(keep) = keep {
+                for (o, &j) in col[s * n..(s + 1) * n].iter_mut().zip(keep) {
+                    *o = whole[j as usize];
+                }
+            }
             self.cols = col;
+        }
+        if let Some(keep) = keep {
+            if !self.bd.is_empty() {
+                self.bd = keep.iter().map(|&j| self.bd[j as usize]).collect();
+            }
+            if !self.rec.is_empty() {
+                self.rec = keep.iter().map(|&j| self.rec[j as usize]).collect();
+            }
         }
         Ok(())
     }
@@ -1012,36 +1064,22 @@ impl<'a> Flat<'a> {
         Ok(out)
     }
 
-    /// For the rows asked for: elided operation fields restored (as
-    /// `from_item` does; any error there is left to the projection) and the
-    /// words they use, unless `marked` while reading (every row asked for).
-    fn asked(
-        &mut self,
-        want: &[bool],
-        layout: &Layout,
-        marked: bool,
-        mut used: Vec<bool>,
-    ) -> R<()> {
+    /// For the rows asked for (the objects kept): elided operation fields
+    /// restored (as `from_item` does; any error there is left to the
+    /// projection) and the words they use, unless `marked` while reading
+    /// (every row asked for).
+    fn asked(&mut self, layout: &Layout, marked: bool, mut used: Vec<bool>) -> R<()> {
         fn mark(used: &mut [bool], v: Val) {
             if let Val::Word(id) = v {
                 used[id as usize] = true;
             }
         }
-        let n = self.nobj;
-        let objects: Vec<usize> = want
-            .iter()
-            .enumerate()
-            .filter(|(_, w)| **w)
-            .map(|(r, _)| self.obj[r] as usize)
-            .collect();
-        self.expand(&objects)?;
+        self.expand()?;
         if !marked {
-            for s in 0..self.nf {
-                for &j in &objects {
-                    mark(&mut used, self.cols[s * n + j]);
-                }
+            for &v in &self.cols {
+                mark(&mut used, v);
             }
-            for &j in &objects {
+            for j in 0..self.nobj {
                 if let Some(&(first, len)) = self.bd.get(j)
                     && len != NONE
                 {
@@ -1079,8 +1117,8 @@ impl<'a> Flat<'a> {
     }
 
     /// `from_item`'s restoration of the elided fields of the operations of
-    /// `objects` (`history::ELISIONS`), field by field.
-    fn expand(&mut self, objects: &[usize]) -> R<()> {
+    /// the objects kept (`history::ELISIONS`), field by field.
+    fn expand(&mut self) -> R<()> {
         let nops = self.nops;
         if nops == 0 {
             return Ok(());
@@ -1089,7 +1127,7 @@ impl<'a> Flat<'a> {
         let mut masks = vec![0u8; nops];
         let mut rows = vec![0u32; nops];
         let mut any = false;
-        for &j in objects {
+        for j in 0..self.nobj {
             let Some(&(first, len)) = self.bd.get(j) else {
                 continue;
             };
@@ -1150,14 +1188,20 @@ impl<'a> Flat<'a> {
 // ---- Reading a decoded frame ------------------------------------------------
 
 /// Text of the words a frame uses, by dictionary id: what `sealed::words`
-/// builds (global words from the cache), in a vector.
+/// builds (global words from the cache), in a vector; `None` for a word the
+/// rows asked for do not use (not resolved).
 pub(crate) struct Words<'t> {
-    text: Vec<Cow<'t, str>>,
+    text: Vec<Option<Cow<'t, str>>>,
 }
 impl Words<'_> {
+    /// The text of word `id`; a word not resolved is the error of
+    /// `sealed::words`' lookup, never a default text.
     #[inline]
-    pub(crate) fn text(&self, id: u32) -> &str {
-        &self.text[id as usize]
+    pub(crate) fn text(&self, id: u32) -> anyhow::Result<&str> {
+        match self.text.get(id as usize) {
+            Some(Some(s)) => Ok(s),
+            _ => Err(anyhow::anyhow!("dictionary word")),
+        }
     }
 }
 
@@ -1183,22 +1227,27 @@ impl<'a> Flat<'a> {
         external: &'t std::collections::HashMap<u32, String>,
     ) -> anyhow::Result<Words<'t>> {
         use anyhow::Context;
-        let mut text = vec![Cow::Borrowed(""); self.words.len()];
+        let mut text = vec![None; self.words.len()];
         for &id in &self.used {
-            text[id as usize] = match self.words[id as usize] {
+            text[id as usize] = Some(match self.words[id as usize] {
                 WordRef::Text(s) => Cow::Borrowed(s),
                 WordRef::Base58(bytes) => Cow::Owned(crate::b58::encode(bytes)),
                 WordRef::External(e) => {
                     Cow::Borrowed(external.get(&e).context("dictionary word")?.as_str())
                 }
-            };
+            });
         }
         Ok(Words { text })
     }
-    /// The object of frame row `pos` (a row asked for).
+    /// The object of frame row `pos`. A row not asked for at decode (or out
+    /// of the frame) is the error `sealed::read` gets from the projection,
+    /// at the same point: its values were not kept.
     #[inline]
-    pub(crate) fn object(&self, pos: u32) -> usize {
-        self.obj[pos as usize] as usize
+    pub(crate) fn object(&self, pos: u32) -> anyhow::Result<usize> {
+        match self.obj.get(pos as usize) {
+            Some(&j) if j != NONE => Ok(j as usize),
+            _ => Err(anyhow::anyhow!("missing root value")),
+        }
     }
     /// Field `s` (index in `row_spec`) of object `j`.
     #[inline]
@@ -1233,62 +1282,65 @@ impl<'a> Flat<'a> {
     }
 
     /// `row::scalar`: the [`V`] of a value.
-    pub(crate) fn v<'t>(&'t self, v: Val, w: &'t Words<'_>) -> Option<V<'t>> {
-        Some(match v {
-            Val::Absent => return None,
+    pub(crate) fn v<'t>(&'t self, v: Val, w: &'t Words<'_>) -> anyhow::Result<Option<V<'t>>> {
+        Ok(Some(match v {
+            Val::Absent => return Ok(None),
             Val::Null => V::Null,
             Val::Bool(b) => V::Bool(b),
             Val::Dec(n, s) => V::Dec(i128::from(n), s),
             Val::Big(i) => V::Dec(self.big[i as usize].0, self.big[i as usize].1),
             Val::Lit(i) => V::Num(Cow::Borrowed(self.lits[i as usize])),
-            Val::Word(id) => V::Str(Cow::Borrowed(w.text(id))),
+            Val::Word(id) => V::Str(Cow::Borrowed(w.text(id)?)),
             Val::Other | Val::Obj(_) => V::Other,
-        })
+        }))
     }
 
     /// `row::from_item` of object `j` (its elided fields restored at decode).
-    pub(crate) fn row<'t>(&'t self, j: usize, w: &'t Words<'_>) -> Row<'t> {
+    pub(crate) fn row<'t>(&'t self, j: usize, w: &'t Words<'_>) -> anyhow::Result<Row<'t>> {
         let mut row = Row::default();
         for (k, slot) in row.f.iter_mut().enumerate() {
-            *slot = self.v(self.get(k, j), w);
+            *slot = self.v(self.get(k, j), w)?;
         }
         if let Some(elements) = self.breakdown(j) {
-            row.ops = Some(
-                elements
-                    .map(|e| match self.element(e) {
-                        Val::Obj(k) => Some(std::array::from_fn(|s| self.v(self.op(k, s), w))),
-                        _ => None,
-                    })
-                    .collect(),
-            );
+            let mut ops = Vec::with_capacity(elements.len());
+            for e in elements {
+                ops.push(match self.element(e) {
+                    Val::Obj(k) => {
+                        let mut op: [Option<V<'t>>; 4] = Default::default();
+                        for (s, slot) in op.iter_mut().enumerate() {
+                            *slot = self.v(self.op(k, s), w)?;
+                        }
+                        Some(op)
+                    }
+                    _ => None,
+                });
+            }
+            row.ops = Some(ops);
         }
         if self.nf > row::FIELDS + 1 {
             for (k, slot) in row.x.iter_mut().enumerate() {
-                *slot = self.v(self.get(row::FIELDS + 1 + k, j), w);
+                *slot = self.v(self.get(row::FIELDS + 1 + k, j), w)?;
             }
             if let Some(&(first, len)) = self.rec.get(j)
                 && len != NONE
             {
                 let entries = &self.entries[first as usize..(first + len) as usize];
-                row.recipients = Some(
-                    entries
-                        .iter()
-                        .map(|&(key, value)| {
-                            let key = match key {
-                                Key::Word(id) => w.text(id),
-                                Key::Text(i) => self.lits[i as usize],
-                            };
-                            let amount = match value {
-                                Val::Obj(k) => self.v(self.amounts[k as usize], w),
-                                _ => None,
-                            };
-                            (Cow::Borrowed(key), amount)
-                        })
-                        .collect(),
-                );
+                let mut recipients = Vec::with_capacity(entries.len());
+                for &(key, value) in entries {
+                    let key = match key {
+                        Key::Word(id) => w.text(id)?,
+                        Key::Text(i) => self.lits[i as usize],
+                    };
+                    let amount = match value {
+                        Val::Obj(k) => self.v(self.amounts[k as usize], w)?,
+                        _ => None,
+                    };
+                    recipients.push((Cow::Borrowed(key), amount));
+                }
+                row.recipients = Some(recipients);
             }
         }
-        row
+        Ok(row)
     }
 
     // Accessors of `row` on values, without building a `V`.
@@ -1319,23 +1371,23 @@ impl<'a> Flat<'a> {
             _ => None,
         }
     }
-    /// `row::dec`.
+    /// `row::dec` (`Err` only for a word not resolved, see [`Words::text`]).
     #[inline]
-    pub(crate) fn dec(&self, v: Val, w: &Words) -> Option<(i128, u32)> {
-        match v {
+    pub(crate) fn dec(&self, v: Val, w: &Words) -> anyhow::Result<Option<(i128, u32)>> {
+        Ok(match v {
             Val::Dec(n, s) => (s <= 30).then_some((i128::from(n), u32::from(s))),
             Val::Big(i) => {
                 let (n, s) = self.big(i);
                 (s <= 30).then_some((n, u32::from(s)))
             }
             Val::Lit(i) => row::dec_str(self.lit(i)),
-            Val::Word(id) => row::dec_str(w.text(id)),
+            Val::Word(id) => row::dec_str(w.text(id)?),
             _ => None,
-        }
+        })
     }
     /// `row::raw_units`, in `i64` when exact.
     #[inline]
-    pub(crate) fn raw_units(&self, v: Val, decimals: u8, w: &Words) -> Option<i64> {
+    pub(crate) fn raw_units(&self, v: Val, decimals: u8, w: &Words) -> anyhow::Result<Option<i64>> {
         if let Val::Dec(n, s) = v
             && s <= 30
         {
@@ -1343,70 +1395,76 @@ impl<'a> Flat<'a> {
             // Same result as in i128: a product or quotient beyond i64 is
             // rejected there too.
             if s <= d && d - s <= 18 {
-                let r = n.checked_mul(10i64.pow(d - s))?;
-                return (r >= 0).then_some(r);
+                let r = n.checked_mul(10i64.pow(d - s));
+                return Ok(r.filter(|r| *r >= 0));
             }
             if s > d && s - d <= 18 {
                 let p = 10i64.pow(s - d);
-                if n % p != 0 {
-                    return None;
-                }
                 let r = n / p;
-                return (r >= 0).then_some(r);
+                return Ok((n % p == 0 && r >= 0).then_some(r));
             }
         }
-        let (n, scale) = self.dec(v, w)?;
+        let Some((n, scale)) = self.dec(v, w)? else {
+            return Ok(None);
+        };
         let d = decimals as u32;
         let r = if scale <= d {
-            n.checked_mul(10i128.checked_pow(d - scale)?)?
+            10i128.checked_pow(d - scale).and_then(|p| n.checked_mul(p))
         } else {
-            let p = 10i128.checked_pow(scale - d)?;
-            if n % p != 0 {
-                return None;
-            }
-            n / p
+            10i128
+                .checked_pow(scale - d)
+                .and_then(|p| (n % p == 0).then(|| n / p))
         };
-        if r < 0 {
-            return None;
-        }
-        i64::try_from(r).ok()
+        Ok(r.filter(|r| *r >= 0).and_then(|r| i64::try_from(r).ok()))
     }
     /// `row::mul_micro`.
-    pub(crate) fn mul_micro(&self, a: Val, b: Val, w: &Words) -> Option<i64> {
-        let (x, sx) = self.dec(a, w)?;
-        let (y, sy) = self.dec(b, w)?;
-        let p = x.checked_mul(y)?;
-        let s = sx + sy;
-        let r = if s <= 6 {
-            p.checked_mul(10i128.checked_pow(6 - s)?)?
-        } else {
-            let d = 10i128.checked_pow(s - 6)?;
-            (p + d / 2) / d
+    pub(crate) fn mul_micro(&self, a: Val, b: Val, w: &Words) -> anyhow::Result<Option<i64>> {
+        let (Some((x, sx)), Some((y, sy))) = (self.dec(a, w)?, self.dec(b, w)?) else {
+            return Ok(None);
         };
-        i64::try_from(r).ok()
+        Ok(mul_micro(x, sx, y, sy))
     }
     /// `row::price`: a number read as `f64`, `NaN` when absent or not one.
     #[inline]
-    pub(crate) fn price(&self, v: Val, w: &Words) -> f64 {
-        match v {
+    pub(crate) fn price(&self, v: Val, w: &Words) -> anyhow::Result<f64> {
+        Ok(match v {
             Val::Dec(n, s) => decimal_f64(i128::from(n), u32::from(s)),
             Val::Big(i) => {
                 let (n, s) = self.big(i);
                 decimal_f64(n, u32::from(s))
             }
             Val::Lit(i) => self.lit(i).parse().unwrap_or(f64::NAN),
-            Val::Word(id) if row::dec_str(w.text(id)).is_some() => {
-                w.text(id).parse().unwrap_or(f64::NAN)
+            Val::Word(id) => {
+                let t = w.text(id)?;
+                match row::dec_str(t) {
+                    Some(_) => t.parse().unwrap_or(f64::NAN),
+                    None => f64::NAN,
+                }
             }
             _ => f64::NAN,
-        }
+        })
     }
     /// `batch::bps`.
     #[inline]
-    pub(crate) fn bps(&self, v: Val, w: &Words) -> f64 {
-        self.dec(v, w)
-            .map_or(f64::NAN, |(n, s)| decimal_f64(n, s) * 10_000.0)
+    pub(crate) fn bps(&self, v: Val, w: &Words) -> anyhow::Result<f64> {
+        Ok(self
+            .dec(v, w)?
+            .map_or(f64::NAN, |(n, s)| decimal_f64(n, s) * 10_000.0))
     }
+}
+
+/// `ops::mul_micro` of `x / 10^sx` by `y / 10^sy`.
+#[inline]
+fn mul_micro(x: i128, sx: u32, y: i128, sy: u32) -> Option<i64> {
+    let p = x.checked_mul(y)?;
+    let s = sx + sy;
+    let r = if s <= 6 {
+        p.checked_mul(10i128.checked_pow(6 - s)?)?
+    } else {
+        let d = 10i128.checked_pow(s - 6)?;
+        (p + d / 2) / d
+    };
+    i64::try_from(r).ok()
 }
 
 /// `row::decimal_f64` without allocating: its exact case, then
@@ -1557,11 +1615,11 @@ pub(crate) fn select<'s>(
     sig: &dyn Fn(u32) -> Option<&'s [u8]>,
     scan: &mut crate::batch::Scan,
 ) -> anyhow::Result<()> {
-    let mut memo = crate::batch::Memo::new(f, w, t.key);
+    let mut memo = crate::batch::Memo::new(f, w, t.key)?;
     match positions {
         Some(positions) => {
             for &pos in positions {
-                let j = f.object(pos);
+                let j = f.object(pos)?;
                 if t.wallet && !memo.trades_of(f, j) {
                     anyhow::bail!("wallets.t2 out of sync with blocks (hour {hour}, block {blk})");
                 }
@@ -1570,7 +1628,7 @@ pub(crate) fn select<'s>(
         }
         None => {
             for pos in 0..rows {
-                let j = f.object(pos);
+                let j = f.object(pos)?;
                 scan.flat_row(t, hour, f, w, &mut memo, j, (blk, pos), sig(pos))?;
             }
         }
@@ -2002,7 +2060,8 @@ mod tests {
         for r in rows {
             let item = p.rows[r as usize].as_ref().unwrap();
             let expected = row::from_item(item, &word).expect("flat reads a row from_item rejects");
-            assert_eq!(f.row(f.object(r), &w), expected, "row {r}");
+            let j = f.object(r).expect("a row asked for");
+            assert_eq!(f.row(j, &w).unwrap(), expected, "row {r}");
             if !matches!(item, Item::Fields(_)) {
                 panic!("not an object");
             }
@@ -2238,23 +2297,27 @@ mod tests {
         vals.extend([Val::Absent, Val::Null, Val::Bool(true), Val::Other]);
         let w = Words { text: Vec::new() };
         for &v in &vals {
-            let x = f.v(v, &w);
+            let x = f.v(v, &w).unwrap();
             let x = x.as_ref();
             assert_eq!(f.as_i64(v), row::as_i64(x), "{v:?}");
             assert_eq!(f.as_u64(v), row::as_u64(x), "{v:?}");
-            assert_eq!(f.dec(v, &w), row::dec(x), "{v:?}");
-            assert_eq!(f.price(v, &w).to_bits(), row::price(x).to_bits(), "{v:?}");
+            assert_eq!(f.dec(v, &w).unwrap(), row::dec(x), "{v:?}");
+            let price = f.price(v, &w).unwrap();
+            assert_eq!(price.to_bits(), row::price(x).to_bits(), "{v:?}");
             let bps = row::dec(x).map_or(f64::NAN, |(n, s)| row::decimal_f64(n, s) * 10_000.0);
-            assert_eq!(f.bps(v, &w).to_bits(), bps.to_bits(), "{v:?}");
+            assert_eq!(f.bps(v, &w).unwrap().to_bits(), bps.to_bits(), "{v:?}");
             for d in [0u8, 6, 9, 18, 30] {
-                assert_eq!(f.raw_units(v, d, &w), row::raw_units(x, d), "{v:?} {d}");
+                let r = f.raw_units(v, d, &w).unwrap();
+                assert_eq!(r, row::raw_units(x, d), "{v:?} {d}");
             }
             for &b in &vals[..40] {
-                // Products near i128::MAX overflow `p + d / 2` in both (a
-                // panic in debug builds, the same wrap in release).
+                // Products near i128::MAX overflow `p + d / 2` of
+                // `row::mul_micro` in both (a panic in debug builds, the
+                // same wrap in release).
                 let near = f
                     .dec(v, &w)
-                    .zip(f.dec(b, &w))
+                    .unwrap()
+                    .zip(f.dec(b, &w).unwrap())
                     .is_some_and(|((x, _), (y, _))| {
                         x.checked_mul(y)
                             .is_some_and(|p| p.unsigned_abs() > u128::MAX / 8)
@@ -2263,8 +2326,8 @@ mod tests {
                     continue;
                 }
                 assert_eq!(
-                    f.mul_micro(v, b, &w),
-                    row::mul_micro(x, f.v(b, &w).as_ref()),
+                    f.mul_micro(v, b, &w).unwrap(),
+                    row::mul_micro(x, f.v(b, &w).unwrap().as_ref()),
                     "{v:?} {b:?}"
                 );
             }
@@ -2292,6 +2355,204 @@ mod tests {
                     row::decimal_f64(n.into(), s.into()).to_bits()
                 );
             }
+        }
+    }
+
+    /// The old path's error for row `pos` of a projection (`sealed::read`,
+    /// `sealed::copied`), `None` when the row is there.
+    fn projected_error(p: &packed2::Projection, pos: u32) -> Option<String> {
+        use anyhow::Context;
+        // `projection.rows[pos]` (an out-of-frame row panics there; the
+        // callers check positions against the frame first).
+        let item = p.rows.get(pos as usize)?;
+        item.as_ref()
+            .context("missing root value")
+            .err()
+            .map(|e| format!("{e:#}"))
+    }
+
+    #[test]
+    fn rows_not_asked_for_fail_as_the_projection_does() {
+        let (a, b) = (address(1), address(3));
+        let rows = [
+            json!({"mint": a, "pool": "pump", "timestamp": 5, "breakdown": []}),
+            json!({"mint": b, "pool": "pump-amm", "timestamp": 6, "breakdown": []}),
+            json!(5),
+        ];
+        let raw = packed2::encode(&rows).unwrap();
+        for market in [false, true] {
+            let f = Flat::decode(&raw, Some(&[0]), market).expect("flat");
+            let p = packed2::project(&raw, Some(&[0]), row::row_spec(market)).unwrap();
+            // The row asked for reads.
+            assert_eq!(f.object(0).unwrap(), 0);
+            assert!(projected_error(&p, 0).is_none());
+            // Another object, a row that is not one: the projection's error,
+            // never a default row.
+            for pos in [1, 2] {
+                let e = f.object(pos).unwrap_err();
+                assert_eq!(Some(format!("{e:#}")), projected_error(&p, pos), "{pos}");
+            }
+            // Out of the frame: an error too (the projection would panic).
+            assert_eq!(f.object(3).unwrap_err().to_string(), "missing root value");
+            assert_eq!(
+                f.object(u32::MAX).unwrap_err().to_string(),
+                "missing root value"
+            );
+            // Row 1's mint is not resolved: its word is an error, as the
+            // projection's word table answers it, never "".
+            let ext = HashMap::new();
+            let w = f.words(&ext).unwrap();
+            let all = Flat::decode(&raw[..], None, market);
+            assert!(
+                all.is_none(),
+                "row 2 is not an object: every row can't be asked"
+            );
+            let used: Vec<u32> = f.used().to_vec();
+            let b_id = (0..f.word_count() as u32)
+                .find(|id| matches!(f.words[*id as usize], WordRef::Base58(k) if bs58::encode(k).into_string() == b))
+                .expect("b in the dictionary");
+            assert!(!used.contains(&b_id));
+            assert_eq!(w.text(b_id).unwrap_err().to_string(), "dictionary word");
+            assert_eq!(w.text(u32::MAX).unwrap_err().to_string(), "dictionary word");
+            let mut ids = Vec::new();
+            row::words(p.rows[0].as_ref().unwrap(), &mut ids);
+            assert!(
+                !ids.contains(&b_id),
+                "the projection does not resolve it either"
+            );
+            // A value of that word through every accessor: the error.
+            let v = Val::Word(b_id);
+            assert!(f.v(v, &w).is_err() && f.dec(v, &w).is_err());
+            assert!(f.price(v, &w).is_err() && f.bps(v, &w).is_err());
+            assert!(f.raw_units(v, 6, &w).is_err() && f.mul_micro(v, v, &w).is_err());
+            // The row asked for reads as `from_item` reads it.
+            let mut table = HashMap::new();
+            for id in ids {
+                let WordRef::Base58(k) = p.word(id).unwrap() else {
+                    table.insert(
+                        id,
+                        match p.word(id).unwrap() {
+                            WordRef::Text(s) => s.to_owned(),
+                            _ => unreachable!(),
+                        },
+                    );
+                    continue;
+                };
+                table.insert(id, bs58::encode(k).into_string());
+            }
+            let word = |id: u32| -> anyhow::Result<&str> {
+                use anyhow::Context;
+                table
+                    .get(&id)
+                    .map(String::as_str)
+                    .context("dictionary word")
+            };
+            let expected = row::from_item(p.rows[0].as_ref().unwrap(), &word).unwrap();
+            assert_eq!(f.row(0, &w).unwrap(), expected);
+        }
+    }
+
+    /// The scan of rows `read` of a frame decoded with rows `asked`, through
+    /// both decoders (`sealed::select`'s loop): the batch, or the error.
+    fn scan_rows(
+        raw: &[u8],
+        asked: &[u32],
+        read: &[u32],
+        flat: bool,
+    ) -> Result<(u32, usize), String> {
+        use crate::{Target, batch::Scan};
+        use funrun_proto::columns::{BatchSource, SideFilter};
+        let a = address(1);
+        let t = Target {
+            key: &a,
+            wallet: false,
+            side: SideFilter::Any,
+            since: 0,
+            until: i64::MAX,
+            with_signatures: false,
+            market: true,
+            events: false,
+            order: false,
+            tx: false,
+        };
+        let mut scan = Scan::new(&t);
+        let ext = HashMap::new();
+        let r: anyhow::Result<()> = (|| {
+            if flat {
+                let f = Flat::decode(raw, Some(asked), true).expect("flat");
+                let w = f.words(&ext)?;
+                let mut memo = crate::batch::Memo::new(&f, &w, t.key)?;
+                for &pos in read {
+                    let j = f.object(pos)?;
+                    scan.flat_row(&t, 0, &f, &w, &mut memo, j, (0, pos), None)?;
+                }
+            } else {
+                use anyhow::Context;
+                let p = packed2::project(raw, Some(asked), row::row_spec(true))?;
+                let mut ids = Vec::new();
+                for item in p.rows.iter().flatten() {
+                    row::words(item, &mut ids);
+                }
+                let mut table = HashMap::new();
+                for id in ids {
+                    table.insert(
+                        id,
+                        match p.word(id)? {
+                            WordRef::Text(s) => s.to_owned(),
+                            WordRef::Base58(k) => bs58::encode(k).into_string(),
+                            WordRef::External(_) => unreachable!(),
+                        },
+                    );
+                }
+                let word = |id: u32| -> anyhow::Result<&str> {
+                    table
+                        .get(&id)
+                        .map(String::as_str)
+                        .context("dictionary word")
+                };
+                for &pos in read {
+                    let item = p.rows[pos as usize]
+                        .as_ref()
+                        .context("missing root value")?;
+                    let r = row::from_item(item, &word)?;
+                    scan.row(&t, 0, &r, (0, pos), None)?;
+                }
+            }
+            Ok(())
+        })();
+        // The point of an error: what the scan held then.
+        let b = scan.finish(0, BatchSource::Sealed, true);
+        match r {
+            Ok(()) => Ok((b.skipped, b.len)),
+            Err(e) => Err(format!("{e:#} after {} ops, {} skipped", b.len, b.skipped)),
+        }
+    }
+
+    #[test]
+    fn a_selection_drifting_from_the_decode_fails_at_the_same_row() {
+        let a = address(1);
+        let trade = |line: u64| {
+            json!({"mint": a, "pool": "pump-amm", "poolId": address(2), "quoteMint": address(4),
+                "quoteDecimals": 9, "decimals": 6, "timestamp": 5, "block": 7, "_archiveLine": line,
+                "action": "buy", "breakdown": [{"action": "buy", "trader": address(5),
+                "tokenAmount": 1, "quoteAmount": 2}, 5]})
+        };
+        let rows = [trade(1), trade(2), json!(5), trade(3)];
+        let raw = packed2::encode(&rows).unwrap();
+        for (asked, read) in [
+            (&[0u32][..], &[0u32, 1][..]),
+            (&[0], &[0, 2]),
+            (&[1, 3], &[3, 1, 0]),
+            (&[0, 1], &[0, 1, 1]),
+            (&[0, 0, 3], &[3, 0]),
+        ] {
+            let (tree, flat) = (
+                scan_rows(&raw, asked, read, false),
+                scan_rows(&raw, asked, read, true),
+            );
+            assert_eq!(tree, flat, "{asked:?} {read:?}");
+            let drift = read.iter().any(|r| !asked.contains(r));
+            assert_eq!(tree.is_err(), drift, "{tree:?}");
         }
     }
 }

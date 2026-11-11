@@ -41,10 +41,10 @@ pub(crate) struct Memo {
 }
 
 impl Memo {
-    pub(crate) fn new(f: &Flat, w: &Words, key: &str) -> Memo {
+    pub(crate) fn new(f: &Flat, w: &Words, key: &str) -> Result<Memo> {
         let mut class = vec![0u16; f.word_count()];
         for &id in f.used() {
-            let s = w.text(id);
+            let s = w.text(id)?;
             let mut c = match s {
                 "pump" => PUMP,
                 "pump-amm" => PUMP_AMM,
@@ -64,11 +64,11 @@ impl Memo {
             }
             class[id as usize] = c;
         }
-        Memo {
+        Ok(Memo {
             address: vec![NONE; class.len()],
             class,
             ops: Vec::new(),
-        }
+        })
     }
     #[inline]
     fn class(&self, v: Val) -> u16 {
@@ -159,7 +159,7 @@ impl Scan {
         let action = m.class(f.get(row::ACTION, j));
         if action & (CREATE | FEES) != 0 || (t.events && action & EVENT != 0) {
             crate::profile::bump(13, 1);
-            return self.row(t, hour, &f.row(j, w), at, sidecar);
+            return self.row(t, hour, &f.row(j, w)?, at, sidecar);
         }
         let mut ops = std::mem::take(&mut m.ops);
         let r = self.flat_trade_row(t, hour, f, w, m, j, at, sidecar, &mut ops);
@@ -202,7 +202,7 @@ impl Scan {
             // normalization rejects.
             ops.clear();
             if let (Some(ts), Some(_)) = (ts, line) {
-                normalized = Some(normalize(f, w, m, j, ts, elements.clone(), ops));
+                normalized = Some(normalize(f, w, m, j, ts, elements.clone(), ops)?);
             }
             for (i, e) in elements.enumerate() {
                 let Val::Obj(k) = f.element(e) else {
@@ -246,7 +246,7 @@ impl Scan {
         };
         let (ctx, skipped) = match normalized {
             Some(n) => n,
-            None => normalize(f, w, m, j, ts, elements, ops),
+            None => normalize(f, w, m, j, ts, elements, ops)?,
         };
         if token {
             self.token_skipped += skipped as u64;
@@ -293,12 +293,12 @@ impl Scan {
 
     /// The batch index of word `id` (`Scan::address` once per frame word).
     #[inline]
-    fn word_address(&mut self, id: u32, w: &Words, m: &mut Memo) -> u32 {
+    fn word_address(&mut self, id: u32, w: &Words, m: &mut Memo) -> Result<u32> {
         let slot = &mut m.address[id as usize];
         if *slot == NONE {
-            *slot = self.address(w.text(id));
+            *slot = self.address(w.text(id)?);
         }
-        *slot
+        Ok(*slot)
     }
 
     /// [`Scan::push`].
@@ -325,39 +325,56 @@ impl Scan {
                     ensure!(ctx.signature.is_none(), "duplicate signature");
                     Some(crate::b58::encode(s))
                 }
-                None => ctx.signature.map(|id| w.text(id).to_owned()),
+                None => match ctx.signature {
+                    Some(id) => Some(w.text(id)?.to_owned()),
+                    None => None,
+                },
             }
         } else {
             None
         };
-        let [price_sol, price_usd, quote_price_usd, price] = *ctx.prices.get_or_insert_with(|| {
-            let j = ctx.j;
-            let sol = f.get(row::PRICE_SOL, j);
-            let price_sol = f.price(sol, w);
-            let p = f.get(row::PRICE, j);
-            // The same value (often): the same number.
-            let price = if p == sol { price_sol } else { f.price(p, w) };
-            [
-                price_sol,
-                f.price(f.get(row::PRICE_USD, j), w),
-                f.price(f.get(row::QUOTE_PRICE_USD, j), w),
-                price,
-            ]
-        });
+        let [price_sol, price_usd, quote_price_usd, price] = match ctx.prices {
+            Some(p) => p,
+            None => {
+                let j = ctx.j;
+                let sol = f.get(row::PRICE_SOL, j);
+                let price_sol = f.price(sol, w)?;
+                let p = f.get(row::PRICE, j);
+                // The same value (often): the same number.
+                let price = if p == sol { price_sol } else { f.price(p, w)? };
+                *ctx.prices.insert([
+                    price_sol,
+                    f.price(f.get(row::PRICE_USD, j), w)?,
+                    f.price(f.get(row::QUOTE_PRICE_USD, j), w)?,
+                    price,
+                ])
+            }
+        };
+        // The batch dictionary in `Scan::push`'s order: mint, pool, trader,
+        // quote, then the market's addresses.
+        let mint = self.word_address(ctx.mint, w, m)?;
+        let pool = match ctx.pool_id {
+            PoolId::Word(id) => self.word_address(id, w, m)?,
+            PoolId::Name(s) => self.address(s),
+        };
+        let trader = match op.trader {
+            Some(id) => self.word_address(id, w, m)? as i32,
+            None => -1,
+        };
+        let quote = self.word_address(ctx.quote, w, m)?;
+        let market = match t.market {
+            true => Some(Box::new(self.flat_market(ctx, f, w, m)?)),
+            false => None,
+        };
         let entry = Entry {
             line,
             op: op.op_index,
             side: op.side,
             protocol: ctx.protocol,
-            mint: self.word_address(ctx.mint, w, m),
-            pool: match ctx.pool_id {
-                PoolId::Word(id) => self.word_address(id, w, m),
-                PoolId::Name(s) => self.address(s),
-            },
-            trader: op
-                .trader
-                .map_or(-1, |id| self.word_address(id, w, m) as i32),
-            quote: self.word_address(ctx.quote, w, m),
+            mint,
+            pool,
+            trader,
+            quote,
             token_raw: op.token_raw as u64,
             decimals: ctx.decimals,
             quote_raw: op.quote_raw as u64,
@@ -371,7 +388,7 @@ impl Scan {
             price,
             usd_micro: op.usd_micro,
             signature,
-            market: t.market.then(|| Box::new(self.flat_market(ctx, f, w, m))),
+            market,
             order: (
                 chain::NO_TX,
                 chain::NO_EVENT,
@@ -385,19 +402,21 @@ impl Scan {
     }
 
     /// [`Scan::market`].
-    fn flat_market(&mut self, ctx: &FastCtx, f: &Flat, w: &Words, m: &mut Memo) -> Market {
+    fn flat_market(&mut self, ctx: &FastCtx, f: &Flat, w: &Words, m: &mut Memo) -> Result<Market> {
         let x = |k: usize| f.get(row::FIELDS + 1 + k, ctx.j);
-        let pair = |a: Val, b: Val| -> Option<(u64, u64)> {
-            Some((
-                f.raw_units(a, ctx.decimals, w)? as u64,
-                f.raw_units(b, ctx.quote_decimals, w)? as u64,
-            ))
+        let pair = |a: Val, b: Val| -> Result<Option<(u64, u64)>> {
+            // `batch::pair`: the second only after the first.
+            let Some(a) = f.raw_units(a, ctx.decimals, w)? else {
+                return Ok(None);
+            };
+            Ok(f.raw_units(b, ctx.quote_decimals, w)?
+                .map(|b| (a as u64, b as u64)))
         };
-        let reserves = pair(x(row::X_TOKENS), x(row::X_QUOTE));
+        let reserves = pair(x(row::X_TOKENS), x(row::X_QUOTE))?;
         let virtual_reserves = if ctx.protocol == 0 {
-            pair(x(row::X_V_TOKENS_CURVE), x(row::X_V_QUOTE_CURVE))
+            pair(x(row::X_V_TOKENS_CURVE), x(row::X_V_QUOTE_CURVE))?
         } else {
-            pair(x(row::X_V_TOKENS_POOL), x(row::X_V_QUOTE_POOL))
+            pair(x(row::X_V_TOKENS_POOL), x(row::X_V_QUOTE_POOL))?
         };
         let mut flags = 0;
         if reserves.is_some() {
@@ -422,29 +441,30 @@ impl Scan {
         if inverted {
             flags |= mf::INVERTED_POOL;
         }
-        if w.text(ctx.mint).is_empty() {
+        if w.text(ctx.mint)?.is_empty() {
             flags |= mf::FEE_WITHOUT_TOKEN;
         }
-        Market {
+        Ok(Market {
             reserves,
             virtual_reserves,
-            pool_fee_bps: f.bps(x(row::X_POOL_FEE), w),
-            route_fee_bps: f.bps(x(row::X_ROUTE_FEE), w),
-            holder_rewards_bps: f.bps(x(row::X_HOLDER_REWARDS), w),
+            pool_fee_bps: f.bps(x(row::X_POOL_FEE), w)?,
+            route_fee_bps: f.bps(x(row::X_ROUTE_FEE), w)?,
+            holder_rewards_bps: f.bps(x(row::X_HOLDER_REWARDS), w)?,
             creator_fee_recipient: match x(row::X_CREATOR_FEE) {
-                Val::Word(id) => self.word_address(id, w, m) as i32,
+                Val::Word(id) => self.word_address(id, w, m)? as i32,
                 _ => -1,
             },
-            signer: ctx
-                .signer
-                .map_or(-1, |id| self.word_address(id, w, m) as i32),
+            signer: match ctx.signer {
+                Some(id) => self.word_address(id, w, m)? as i32,
+                None => -1,
+            },
             priority_fee_raw: f
-                .raw_units(x(row::X_PRIORITY_FEE), 9, w)
+                .raw_units(x(row::X_PRIORITY_FEE), 9, w)?
                 .map_or(u64::MAX, |r| r as u64),
             flags,
             event: mf::EVENT_NONE,
             inverted,
-        }
+        })
     }
 }
 
@@ -460,14 +480,14 @@ fn normalize(
     ts: i64,
     elements: std::ops::Range<u32>,
     ops: &mut Vec<FastOp>,
-) -> (Option<FastCtx>, usize) {
+) -> Result<(Option<FastCtx>, usize)> {
     ops.clear();
     let n = elements.len();
     let Some(ctx) = ctx(f, m, j, ts, n) else {
-        return (None, n);
+        return Ok((None, n));
     };
     let qpu = f.get(row::QUOTE_PRICE_USD, j);
-    let qpu = f.dec(qpu, w).is_some_and(|x| x.0 > 0).then_some(qpu);
+    let qpu = f.dec(qpu, w)?.is_some_and(|x| x.0 > 0).then_some(qpu);
     let mut skipped = 0usize;
     for (i, e) in elements.enumerate() {
         let Val::Obj(k) = f.element(e) else {
@@ -484,11 +504,15 @@ fn normalize(
         };
         let quote = f.op(k, 3);
         let (Some(token_raw), Some(quote_raw)) = (
-            f.raw_units(f.op(k, 2), ctx.decimals, w),
-            f.raw_units(quote, ctx.quote_decimals, w),
+            f.raw_units(f.op(k, 2), ctx.decimals, w)?,
+            f.raw_units(quote, ctx.quote_decimals, w)?,
         ) else {
             skipped += 1;
             continue;
+        };
+        let usd_micro = match qpu {
+            Some(p) if !matches!(quote, Val::Absent) => f.mul_micro(quote, p, w)?,
+            _ => None,
         };
         ops.push(FastOp {
             op_index: i as u32,
@@ -499,14 +523,10 @@ fn normalize(
             },
             token_raw,
             quote_raw,
-            usd_micro: qpu.and_then(|p| {
-                (!matches!(quote, Val::Absent))
-                    .then(|| f.mul_micro(quote, p, w))
-                    .flatten()
-            }),
+            usd_micro,
         });
     }
-    (Some(ctx), skipped)
+    Ok((Some(ctx), skipped))
 }
 
 /// `Row::ctx` of a trade row (`Row::fee_ctx` rows take `Scan::row`).

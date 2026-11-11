@@ -827,9 +827,9 @@ fn copied(
                     let w = f.words(external)?;
                     crate::profile::add(7, t0);
                     let t0 = std::time::Instant::now();
-                    let mut memo = crate::batch::Memo::new(&f, &w, t.key);
+                    let mut memo = crate::batch::Memo::new(&f, &w, t.key)?;
                     for &(_, pos) in *group {
-                        let j = f.object(pos);
+                        let j = f.object(pos)?;
                         ensure!(memo.trades_of(&f, j), "wallets.t2 copy of another wallet");
                         let (e, s) = (p.entries[keep[i]], sig_of.as_ref().map(|s| s.get(i)));
                         scan.flat_row(t, hour, &f, &w, &mut memo, j, e, s)?;
