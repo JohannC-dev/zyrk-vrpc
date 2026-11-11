@@ -2,19 +2,30 @@
 //!
 //! A cold read waits on the disk once per `pread`; issued one at a time, a
 //! virtual SSD with erratic latency serves a few hundred per second, with ~8
-//! in flight several times more. Both helpers here coalesce the ranges asked
-//! for into runs, hint the kernel (`POSIX_FADV_WILLNEED`, asynchronous
-//! readahead of every run at once), then read the runs with at most
-//! [`IN_FLIGHT`] preads in flight. Memory stays bounded by what was asked for
-//! (plus small gaps between coalesced ranges).
+//! in flight several times more. The helpers here coalesce the ranges asked
+//! for into runs, then read each run from the page cache without waiting
+//! (`preadv2(RWF_NOWAIT)`): a warm read ends there, on the calling thread.
+//! What the cache misses is hinted to the kernel (`POSIX_FADV_WILLNEED`,
+//! asynchronous readahead of every missing run at once) and read with
+//! blocking preads: inline for one run, with at most [`IN_FLIGHT`] in flight
+//! for several. Memory stays bounded by what was asked for (plus the gaps
+//! bridged between coalesced ranges).
 use anyhow::{Result, ensure};
-use std::{fs::File, os::fd::AsRawFd, os::unix::fs::FileExt, sync::atomic::AtomicUsize};
+use std::{
+    fs::File,
+    os::fd::AsRawFd,
+    os::unix::fs::FileExt,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    },
+};
 
 /// Preads in flight at most.
 pub const IN_FLIGHT: usize = 8;
 /// Bytes of a gap that a run still spans (read and dropped) rather than split.
-const GAP: u64 = 16 << 10;
-/// Longest coalesced run of address pages.
+pub const GAP: u64 = 16 << 10;
+/// Longest run that bridges gaps (adjacent or overlapping ranges always merge).
 const RUN: u64 = 256 << 10;
 
 /// Asynchronous readahead of `[offset, offset + len)`; a hint, errors ignored.
@@ -32,15 +43,69 @@ pub fn will_need(file: &File, offset: u64, len: u64) {
     }
 }
 
-/// Runs `f(i)` for `i in 0..n`, with up to [`IN_FLIGHT`] at once; results in order.
-fn overlapped<T: Send>(n: usize, f: impl Fn(usize) -> Result<T> + Sync) -> Result<Vec<T>> {
-    if n <= 1 {
-        return (0..n).map(f).collect();
+/// Reads into `buf` the bytes at `offset` the page cache holds, without
+/// waiting on the disk: how many were read before the first missing page
+/// (fewer than asked also when the file ends, or the call is unsupported;
+/// the blocking read that follows decides).
+fn from_cache(file: &File, buf: &mut [u8], offset: u64) -> usize {
+    let mut done = 0;
+    while done < buf.len() && !NO_PREADV2.load(Relaxed) {
+        let rest = &mut buf[done..];
+        let iov = libc::iovec {
+            iov_base: rest.as_mut_ptr().cast(),
+            iov_len: rest.len(),
+        };
+        // SAFETY: `iov` points into `buf`, writable for `iov_len` bytes, for
+        // the duration of the call; the descriptor is valid.
+        let n = unsafe {
+            libc::preadv2(
+                file.as_raw_fd(),
+                &iov,
+                1,
+                (offset + done as u64) as libc::off_t,
+                libc::RWF_NOWAIT,
+            )
+        };
+        if n < 0 {
+            // Refused for the whole process (seccomp, old kernel): not asked again.
+            let e = std::io::Error::last_os_error().raw_os_error();
+            if matches!(e, Some(libc::EPERM | libc::ENOSYS)) {
+                NO_PREADV2.store(true, Relaxed);
+            }
+        }
+        if n <= 0 {
+            break;
+        }
+        done += n as usize;
     }
+    done
+}
+
+/// `preadv2` refused to this process: the cache is not read first.
+static NO_PREADV2: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    /// Fan-outs (worker threads started) by the calling thread.
+    static FANOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `f` of each item, with up to [`IN_FLIGHT`] at once; results in order.
+/// One item is run inline.
+fn overlapped<I: Send, T: Send>(
+    items: Vec<I>,
+    f: impl Fn(I) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let n = items.len();
+    if n <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    #[cfg(test)]
+    FANOUTS.with(|c| c.set(c.get() + 1));
+    let slots: Vec<Mutex<Option<I>>> = items.into_iter().map(|i| Mutex::new(Some(i))).collect();
     let next = AtomicUsize::new(0);
-    let threads = n.min(IN_FLIGHT);
     let parts: Vec<Result<Vec<(usize, T)>>> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..threads)
+        let handles: Vec<_> = (0..n.min(IN_FLIGHT))
             .map(|_| {
                 s.spawn(|| {
                     let mut out = Vec::new();
@@ -49,7 +114,8 @@ fn overlapped<T: Send>(n: usize, f: impl Fn(usize) -> Result<T> + Sync) -> Resul
                         if i >= n {
                             return Ok(out);
                         }
-                        out.push((i, f(i)?));
+                        let item = slots[i].lock().unwrap().take().expect("item taken once");
+                        out.push((i, f(item)?));
                     }
                 })
             })
@@ -71,104 +137,211 @@ fn overlapped<T: Send>(n: usize, f: impl Fn(usize) -> Result<T> + Sync) -> Resul
         .collect())
 }
 
-/// The bytes of each `(offset, len)` range of `file`, in the order asked.
-/// Exactly adjacent ranges (a token's consecutive blocks) are read with one
-/// pread; the runs are read overlapped.
-pub fn read_ranges(file: &File, ranges: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
-    if ranges.len() <= 1 {
-        return ranges
-            .iter()
-            .map(|&(o, l)| {
-                let mut b = vec![0; l as usize];
-                file.read_exact_at(&mut b, o)?;
-                Ok(b)
-            })
-            .collect();
+/// The bytes of each `(file, offset, len)`: from the page cache first, then
+/// what it missed hinted and read blocking, overlapped when several miss.
+fn fetch(reads: &[(&File, u64, u64)]) -> Result<Vec<Vec<u8>>> {
+    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(reads.len());
+    // Reads the cache did not complete: (read, bytes already read, buffer).
+    let mut missing: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    for (k, &(file, offset, len)) in reads.iter().enumerate() {
+        let mut b = vec![0; usize::try_from(len)?];
+        let done = from_cache(file, &mut b, offset);
+        if done < b.len() {
+            missing.push((k, done, std::mem::take(&mut b)));
+        }
+        bufs.push(b);
     }
+    for &(k, done, _) in &missing {
+        let (file, offset, len) = reads[k];
+        will_need(file, offset + done as u64, len - done as u64);
+    }
+    let read = overlapped(missing, |(k, done, mut b)| {
+        let (file, offset, _) = reads[k];
+        file.read_exact_at(&mut b[done..], offset + done as u64)?;
+        Ok((k, b))
+    })?;
+    for (k, b) in read {
+        bufs[k] = b;
+    }
+    Ok(bufs)
+}
+
+/// Ranges of one file to read together; ranges closer than `gap` bytes are
+/// read with one pread (the bytes between are read and dropped).
+pub struct Batch<'a> {
+    pub file: &'a File,
+    pub ranges: &'a [(u64, u64)],
+    pub gap: u64,
+}
+
+/// The bytes of each range of a [`Batch`], slices of the runs read.
+pub struct Slices {
+    bufs: Vec<Vec<u8>>,
+    /// (run, start in the run, length) of each range, in the order asked.
+    at: Vec<(usize, usize, usize)>,
+}
+
+impl Slices {
+    pub fn get(&self, i: usize) -> &[u8] {
+        let (b, s, l) = self.at[i];
+        &self.bufs[b][s..s + l]
+    }
+    pub fn len(&self) -> usize {
+        self.at.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.at.is_empty()
+    }
+    /// Runs read (preads issued, at most).
+    pub fn runs(&self) -> usize {
+        self.bufs.len()
+    }
+    /// Each range in its own buffer: a run of exactly one range is moved,
+    /// the ranges of a coalesced run are copied out.
+    pub fn into_vecs(mut self) -> Vec<Vec<u8>> {
+        let mut members = vec![0usize; self.bufs.len()];
+        for &(b, _, _) in &self.at {
+            members[b] += 1;
+        }
+        let at = std::mem::take(&mut self.at);
+        at.iter()
+            .map(|&(b, s, l)| {
+                if members[b] == 1 && s == 0 && l == self.bufs[b].len() {
+                    std::mem::take(&mut self.bufs[b])
+                } else {
+                    self.bufs[b][s..s + l].to_vec()
+                }
+            })
+            .collect()
+    }
+}
+
+/// Runs of ranges: `(offset, end)` each, and `(run, start in run)` of each range.
+type Plan = (Vec<(u64, u64)>, Vec<(usize, usize)>);
+
+/// The runs of `ranges`. Sorted by offset, a range joins the last run when it overlaps or
+/// touches it, or starts within `gap` bytes of its end and the run stays
+/// within [`RUN`] bytes.
+fn plan(ranges: &[(u64, u64)], gap: u64) -> Result<Plan> {
     let mut order: Vec<usize> = (0..ranges.len()).collect();
     order.sort_by_key(|&i| ranges[i]);
-    // Runs: (offset, end, indices into `order`).
-    let mut runs: Vec<(u64, u64, std::ops::Range<usize>)> = Vec::new();
-    for (k, &i) in order.iter().enumerate() {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut at = vec![(0, 0); ranges.len()];
+    for i in order {
         let (o, l) = ranges[i];
         let end = o.checked_add(l).expect("range end");
         match runs.last_mut() {
-            Some(r) if o == r.1 => {
-                r.1 = end;
-                r.2.end = k + 1;
+            Some(r) if o <= r.1 || (o - r.1 <= gap && end - r.0 <= RUN) => r.1 = r.1.max(end),
+            _ => runs.push((o, end)),
+        }
+        let r = runs.len() - 1;
+        at[i] = (r, usize::try_from(o - runs[r].0)?);
+    }
+    Ok((runs, at))
+}
+
+/// The ranges of each batch, all read in one pass (page cache, then the
+/// misses of every batch overlapped).
+pub fn read_batches(batches: &[Batch<'_>]) -> Result<Vec<Slices>> {
+    let mut reads: Vec<(&File, u64, u64)> = Vec::new();
+    let mut plans = Vec::with_capacity(batches.len());
+    for b in batches {
+        let (runs, at) = plan(b.ranges, b.gap)?;
+        plans.push((runs.len(), at));
+        reads.extend(runs.iter().map(|&(o, e)| (b.file, o, e - o)));
+    }
+    let mut bufs = fetch(&reads)?.into_iter();
+    Ok(plans
+        .into_iter()
+        .zip(batches)
+        .map(|((n, at), b)| Slices {
+            bufs: bufs.by_ref().take(n).collect(),
+            at: at
+                .into_iter()
+                .zip(b.ranges)
+                .map(|((r, s), &(_, l))| (r, s, l as usize))
+                .collect(),
+        })
+        .collect())
+}
+
+/// The bytes of each `(offset, len)` range of `file`, as slices of runs
+/// coalesced across gaps of up to `gap` bytes.
+pub fn read_slices(file: &File, ranges: &[(u64, u64)], gap: u64) -> Result<Slices> {
+    let mut v = read_batches(&[Batch { file, ranges, gap }])?;
+    Ok(v.pop().expect("one batch"))
+}
+
+/// Bytes of runs read together at most by [`read_packed`].
+const PACKED_BATCH: u64 = 8 << 20;
+
+/// The bytes of each `(offset, len)` range of `file`, as [`read_slices`]
+/// reads them, copied out into one buffer: the runs (and the gaps they
+/// bridge) are read [`PACKED_BATCH`] bytes at a time and dropped, so memory
+/// stays bounded by the bytes asked for, however sparse.
+pub fn read_packed(file: &File, ranges: &[(u64, u64)], gap: u64) -> Result<Slices> {
+    let (runs, at) = plan(ranges, gap)?;
+    let mut members: Vec<Vec<usize>> = vec![Vec::new(); runs.len()];
+    for (i, &(r, _)) in at.iter().enumerate() {
+        members[r].push(i);
+    }
+    let mut packed = Vec::with_capacity(ranges.len());
+    let mut total = 0;
+    for &(_, l) in ranges {
+        let l = usize::try_from(l)?;
+        packed.push((0, total, l));
+        total += l;
+    }
+    let mut flat = vec![0u8; total];
+    let mut k = 0;
+    while k < runs.len() {
+        let (mut end, mut bytes) = (k + 1, runs[k].1 - runs[k].0);
+        while end < runs.len() && bytes + runs[end].1 - runs[end].0 <= PACKED_BATCH {
+            bytes += runs[end].1 - runs[end].0;
+            end += 1;
+        }
+        let reads: Vec<(&File, u64, u64)> = runs[k..end]
+            .iter()
+            .map(|&(o, e)| (file, o, e - o))
+            .collect();
+        for (r, buf) in (k..end).zip(fetch(&reads)?) {
+            for &i in &members[r] {
+                let (s, (_, to, l)) = (at[i].1, packed[i]);
+                flat[to..to + l].copy_from_slice(&buf[s..s + l]);
             }
-            _ => runs.push((o, end, k..k + 1)),
         }
+        k = end;
     }
-    for r in &runs {
-        will_need(file, r.0, r.1 - r.0);
-    }
-    let bufs = overlapped(runs.len(), |k| {
-        let (o, end, _) = &runs[k];
-        let mut b = vec![0; (end - o) as usize];
-        file.read_exact_at(&mut b, *o)?;
-        Ok(b)
-    })?;
-    let mut out: Vec<Vec<u8>> = vec![Vec::new(); ranges.len()];
-    for ((o, _, members), buf) in runs.iter().zip(bufs) {
-        if members.len() == 1 {
-            out[order[members.start]] = buf;
-            continue;
-        }
-        for &i in &order[members.clone()] {
-            let (ro, rl) = ranges[i];
-            let at = (ro - o) as usize;
-            out[i] = buf[at..at + rl as usize].to_vec();
-        }
-    }
-    Ok(out)
+    Ok(Slices {
+        bufs: vec![flat],
+        at: packed,
+    })
+}
+
+/// The bytes of each `(offset, len)` range of `file`, in the order asked.
+/// Adjacent ranges (a token's consecutive blocks) are read with one pread.
+pub fn read_ranges(file: &File, ranges: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
+    Ok(read_slices(file, ranges, 0)?.into_vecs())
 }
 
 /// Fixed-size records `ids` of `file` (record `i` at `i * N`): sorted, deduped,
-/// coalesced into runs (gaps up to 16 KiB, runs up to 256 KiB), read
-/// overlapped. Returned in id order, one per distinct id.
+/// coalesced into runs (gaps up to 16 KiB, runs up to 256 KiB). Returned in id
+/// order, one per distinct id.
 pub fn records<const N: usize>(file: &File, ids: &[u32]) -> Result<Vec<(u32, [u8; N])>> {
     let mut ids = ids.to_vec();
     ids.sort_unstable();
     ids.dedup();
-    if ids.len() == 1 {
-        let mut k = [0u8; N];
-        file.read_exact_at(&mut k, ids[0] as u64 * N as u64)?;
-        return Ok(vec![(ids[0], k)]);
-    }
-    let at = |id: u32| id as u64 * N as u64;
-    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
-    for k in 0..ids.len() {
-        match runs.last_mut() {
-            Some(r)
-                if at(ids[k]) <= at(ids[k - 1]) + N as u64 + GAP
-                    && at(ids[k]) + N as u64 - at(ids[r.start]) <= RUN =>
-            {
-                r.end = k + 1
-            }
-            _ => runs.push(k..k + 1),
-        }
-    }
-    let span = |r: &std::ops::Range<usize>| (at(ids[r.start]), at(ids[r.end - 1]) + N as u64);
-    for r in &runs {
-        let (o, e) = span(r);
-        will_need(file, o, e - o);
-    }
-    let parts = overlapped(runs.len(), |k| {
-        let (o, e) = span(&runs[k]);
-        let mut b = vec![0; (e - o) as usize];
-        file.read_exact_at(&mut b, o)?;
-        Ok(ids[runs[k].clone()]
-            .iter()
-            .map(|&id| {
-                let s = (at(id) - o) as usize;
-                (id, b[s..s + N].try_into().unwrap())
-            })
-            .collect::<Vec<_>>())
-    })?;
-    let out: Vec<(u32, [u8; N])> = parts.into_iter().flatten().collect();
-    ensure!(out.len() == ids.len(), "records read");
-    Ok(out)
+    let ranges: Vec<(u64, u64)> = ids
+        .iter()
+        .map(|&id| (id as u64 * N as u64, N as u64))
+        .collect();
+    let read = read_packed(file, &ranges, GAP)?;
+    ensure!(read.len() == ids.len(), "records read");
+    Ok(ids
+        .iter()
+        .enumerate()
+        .map(|(k, &id)| (id, read.get(k).try_into().expect("record size")))
+        .collect())
 }
 
 #[cfg(test)]
@@ -183,10 +356,21 @@ mod tests {
         (f, data)
     }
 
+    fn fanouts() -> usize {
+        FANOUTS.with(|c| c.get())
+    }
+
+    /// Drops `f` from the page cache (where the file system lets it).
+    fn evict(f: &File) {
+        f.sync_all().unwrap();
+        // SAFETY: plain syscall on a valid descriptor.
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    }
+
     #[test]
     fn ranges_in_asked_order() -> Result<()> {
         let (f, d) = file(1 << 20);
-        // Adjacent, overlapping-free, unordered, a duplicate, empty.
+        // Adjacent, overlapping, unordered, a duplicate, empty.
         let ranges = [
             (5000, 100),
             (0, 10),
@@ -194,15 +378,131 @@ mod tests {
             (30, 0),
             (700_000, 4096),
             (5000, 100),
+            (5050, 100),
             (5100, 1),
             (1_000_000, 48_576),
         ];
-        let got = read_ranges(f.as_file(), &ranges)?;
-        for (&(o, l), g) in ranges.iter().zip(&got) {
-            assert_eq!(&d[o as usize..(o + l) as usize], &g[..]);
+        for cold in [false, true] {
+            if cold {
+                evict(f.as_file());
+            }
+            let got = read_ranges(f.as_file(), &ranges)?;
+            for (&(o, l), g) in ranges.iter().zip(&got) {
+                assert_eq!(&d[o as usize..(o + l) as usize], &g[..]);
+            }
         }
         assert!(read_ranges(f.as_file(), &[(1 << 20, 1)]).is_err());
         assert!(read_ranges(f.as_file(), &[(0, 1), (1 << 20, 1)]).is_err());
+        assert!(read_ranges(f.as_file(), &[((1 << 20) - 10, 20)]).is_err());
+        assert!(read_ranges(f.as_file(), &[])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn gaps_coalesced() -> Result<()> {
+        let (f, d) = file(4 << 20);
+        // 64-byte rows a few KiB apart, unordered: one run per 256 KiB.
+        let mut ranges: Vec<(u64, u64)> = (0..1000u64).map(|i| (i * 3000 + 17, 64)).collect();
+        ranges.reverse();
+        ranges.swap(3, 500);
+        // A row past a gap too wide to bridge, a duplicate, one overlapping.
+        ranges.push((3 << 20, 64));
+        ranges.push((17, 64));
+        ranges.push((40, 64));
+        let s = read_slices(f.as_file(), &ranges, GAP)?;
+        assert_eq!(s.len(), ranges.len());
+        for (k, &(o, l)) in ranges.iter().enumerate() {
+            assert_eq!(&d[o as usize..(o + l) as usize], s.get(k));
+        }
+        // 88 rows per 256 KiB run (87 * 3000 + 64 <= RUN), plus the far row.
+        assert_eq!(s.runs(), 1000usize.div_ceil(88) + 1);
+        // Without a gap, each row is its own run (the overlapping one joins).
+        let s = read_slices(f.as_file(), &ranges, 0)?;
+        assert_eq!(s.runs(), 1001);
+        assert_eq!(s.get(1002), &d[40..104]);
+        Ok(())
+    }
+
+    #[test]
+    fn one_run_read_inline() -> Result<()> {
+        let (f, d) = file(1 << 20);
+        let before = fanouts();
+        // Cold or warm, adjacent ranges are one run: no thread.
+        evict(f.as_file());
+        let got = read_ranges(f.as_file(), &[(4096, 10), (4106, 90_000), (0, 4096)])?;
+        assert_eq!(got[1], &d[4106..94_106]);
+        assert_eq!(got[2], &d[..4096]);
+        let r = records::<32>(f.as_file(), &[3, 1, 2])?;
+        assert_eq!(r[2].1, d[96..128]);
+        assert_eq!(fanouts(), before);
+        // Several runs from the page cache: read without threads too, where
+        // the file system serves `RWF_NOWAIT`.
+        let ranges = [(0, 4096), (500_000, 4096), (900_000, 100)];
+        read_ranges(f.as_file(), &ranges)?;
+        let mut probe = vec![0; 4096];
+        let warm = from_cache(f.as_file(), &mut probe, 500_000) == probe.len();
+        let before = fanouts();
+        let got = read_ranges(f.as_file(), &ranges)?;
+        assert_eq!(got[1], &d[500_000..504_096]);
+        if warm {
+            assert_eq!(fanouts(), before);
+        }
+        // Cold, several runs are read overlapped (where eviction works).
+        // (Probed away from the ranges: a miss starts readahead.)
+        evict(f.as_file());
+        let cold = from_cache(f.as_file(), &mut probe, 200_000) == 0;
+        let before = fanouts();
+        let got = read_ranges(f.as_file(), &ranges)?;
+        assert_eq!(got[2], &d[900_000..900_100]);
+        if cold {
+            assert_eq!(fanouts(), before + 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batches_in_one_pass() -> Result<()> {
+        let (a, da) = file(1 << 20);
+        let (b, db) = file(300_000);
+        let ra = [(10, 100), (800_000, 5)];
+        let rb = [(299_990, 10), (0, 1), (100, 64)];
+        let s = read_batches(&[
+            Batch {
+                file: a.as_file(),
+                ranges: &ra,
+                gap: 0,
+            },
+            Batch {
+                file: b.as_file(),
+                ranges: &rb,
+                gap: GAP,
+            },
+        ])?;
+        assert_eq!((s[0].runs(), s[1].runs()), (2, 2));
+        assert_eq!(s[0].get(1), &da[800_000..800_005]);
+        assert_eq!(s[1].get(0), &db[299_990..]);
+        assert_eq!(s[1].get(2), &db[100..164]);
+        Ok(())
+    }
+
+    #[test]
+    fn packed_in_batches() -> Result<()> {
+        let (f, d) = file(30 << 20);
+        // Runs of 1 MiB (several batches), rows a gap apart, unordered.
+        let mut ranges: Vec<(u64, u64)> =
+            (0..12u64).map(|i| (i * (2 << 20), (1 << 20) + 1)).collect();
+        ranges.extend((0..500u64).map(|i| ((25 << 20) + i * 5000, 64)));
+        ranges.push((7, 3));
+        ranges.push((0, 0));
+        ranges.reverse();
+        let p = read_packed(f.as_file(), &ranges, GAP)?;
+        assert_eq!((p.len(), p.runs()), (ranges.len(), 1));
+        for (k, &(o, l)) in ranges.iter().enumerate() {
+            assert_eq!(p.get(k), &d[o as usize..(o + l) as usize]);
+        }
+        assert_eq!(p.bufs[0].len(), 12 * ((1 << 20) + 1) + 500 * 64 + 3);
+        assert!(read_packed(f.as_file(), &[(30 << 20, 1)], GAP).is_err());
+        assert!(read_packed(f.as_file(), &[], GAP)?.is_empty());
         Ok(())
     }
 

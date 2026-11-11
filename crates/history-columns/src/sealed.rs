@@ -31,6 +31,7 @@ use std::{
 use token_history::{
     history::{SIG, expand_stored},
     packed2::{self, WordRef},
+    pread::{self, Batch, GAP},
     thp2::{BlockLoc, Changed, HourRow, decompress_frame, hour_row, parse_entries},
     wallet_file::{self, Postings, WalletFile},
 };
@@ -403,8 +404,9 @@ fn scan_hour(
 
 /// Compressed bytes of the blocks read together at most: the blocks of a
 /// group are read overlapped (adjacent ones with one pread), then their global
-/// words in one batch; memory stays bounded by the group, not the hour.
-const GROUP_BYTES: u64 = 8 << 20;
+/// words in one batch; memory stays bounded by the group (decoded, several
+/// times its compressed size), not the hour.
+const GROUP_BYTES: u64 = 2 << 20;
 /// Copy frames of `wallets.t2` read together at most.
 const GROUP_FRAMES: usize = 16;
 
@@ -532,52 +534,56 @@ fn read(
     scan: &mut Scan,
 ) -> Result<()> {
     for b in blocks {
-        ensure!(b.loc.length <= 256 << 20, "block length");
+        let loc = &b.loc;
+        ensure!(loc.length <= 256 << 20, "block length");
+        if let Some(p) = b.positions.iter().flatten().find(|p| **p >= loc.rows) {
+            bail!(
+                "wallets.t2 row out of block: row {p} out of block ({} rows)",
+                loc.rows
+            );
+        }
     }
     let sigs = sigs.filter(|_| w > 0);
-    let sig_range = |l: &BlockLoc| (l.row_start as u64 * w as u64, l.rows as u64 * w as u64);
     let groups = groups(blocks, GROUP_BYTES, |b| b.loc.length);
     for (k, group) in groups.iter().enumerate() {
         // The next group is read ahead while this one is decoded.
         if let Some(next) = groups.get(k + 1) {
             for b in *next {
-                token_history::pread::will_need(file, b.loc.offset, b.loc.length);
+                pread::will_need(file, b.loc.offset, b.loc.length);
             }
         }
         let t0 = std::time::Instant::now();
         let ranges: Vec<(u64, u64)> = group.iter().map(|b| (b.loc.offset, b.loc.length)).collect();
-        let (compressed, sidecars) = std::thread::scope(|s| {
-            let side = sigs.map(|f| {
-                let r: Vec<(u64, u64)> = group.iter().map(|b| sig_range(&b.loc)).collect();
-                s.spawn(move || token_history::pread::read_ranges(f, &r))
+        let (sig_ranges, sig_first) = block_sig_ranges(group, if sigs.is_some() { w } else { 0 });
+        // Blocks and signatures in one pass: from the page cache without a
+        // thread, the misses of both files overlapped.
+        let mut batches = vec![Batch {
+            file,
+            ranges: &ranges,
+            gap: 0,
+        }];
+        if let Some(f) = sigs {
+            batches.push(Batch {
+                file: f,
+                ranges: &sig_ranges,
+                gap: GAP,
             });
-            let c = token_history::pread::read_ranges(file, &ranges);
-            let side = side.map(|h| h.join().expect("signature reads"));
-            (c, side)
-        });
-        let compressed = compressed?;
-        let sidecars = sidecars.transpose()?;
+        }
+        let mut read = pread::read_batches(&batches)?;
+        let sidecar = sigs.map(|_| read.pop().expect("signatures"));
+        let compressed = read.pop().expect("blocks");
         crate::profile::add(4, t0);
         let mut raws = Vec::with_capacity(group.len());
-        for (b, c) in group.iter().zip(compressed) {
+        for (j, b) in group.iter().enumerate() {
             let loc = &b.loc;
             let t0 = std::time::Instant::now();
-            let raw = decompress_frame(&c)?;
+            let raw = decompress_frame(compressed.get(j))?;
             crate::profile::add(5, t0);
             crate::profile::count(1, loc.rows as u64);
             ensure!(packed2::row_count(&raw)? == loc.rows as usize, "block rows");
-            if let Some(p) = b
-                .positions
-                .as_ref()
-                .and_then(|p| p.iter().find(|p| **p >= loc.rows))
-            {
-                bail!(
-                    "wallets.t2 row out of block: row {p} out of block ({} rows)",
-                    loc.rows
-                );
-            }
             raws.push(raw);
         }
+        drop(compressed);
         let mut ids = Vec::new();
         let shapes = group
             .iter()
@@ -591,8 +597,14 @@ fn read(
         for (j, (b, shaped)) in group.iter().zip(shapes).enumerate() {
             let loc = &b.loc;
             scan.block_start(loc.id, loc.row_start);
-            let sidecar = sidecars.as_ref().map(|s| &s[j]);
-            let sig = |pos: u32| sidecar.map(|s| &s[pos as usize * w..(pos as usize + 1) * w]);
+            let sig = |pos: u32| -> Option<&[u8]> {
+                let s = sidecar.as_ref()?;
+                match &b.positions {
+                    None => Some(&s.get(sig_first[j])[pos as usize * w..(pos as usize + 1) * w]),
+                    // Positions are sorted.
+                    Some(p) => p.binary_search(&pos).ok().map(|i| s.get(sig_first[j] + i)),
+                }
+            };
             match shaped {
                 Shape::Projected(projection, ids) => {
                     let t0 = std::time::Instant::now();
@@ -628,6 +640,43 @@ fn read(
         }
     }
     Ok(())
+}
+
+/// Signature ranges of a group of blocks (`w` bytes a row): a block's whole
+/// range when every row is read, else one per position; and the index of the
+/// first range of each block.
+fn block_sig_ranges(group: &[BlockPlan], w: usize) -> (Vec<(u64, u64)>, Vec<usize>) {
+    let (mut ranges, mut first) = (Vec::new(), Vec::with_capacity(group.len()));
+    if w == 0 {
+        return (ranges, first);
+    }
+    for b in group {
+        first.push(ranges.len());
+        let at = |pos: u32| (b.loc.row_start as u64 + pos as u64) * w as u64;
+        match &b.positions {
+            None => ranges.push((at(0), b.loc.rows as u64 * w as u64)),
+            Some(p) => ranges.extend(p.iter().map(|&pos| (at(pos), w as u64))),
+        }
+    }
+    (ranges, first)
+}
+
+/// Signature range of each kept copied entry (`w` bytes a row), in `keep` order.
+fn copy_sig_ranges(
+    blocks: &[BlockLoc],
+    entries: &[(u32, u32)],
+    keep: &[usize],
+    w: usize,
+) -> Result<Vec<(u64, u64)>> {
+    let by_id: HashMap<u32, &BlockLoc> = blocks.iter().map(|b| (b.id, b)).collect();
+    keep.iter()
+        .map(|&i| {
+            let (blk, pos) = entries[i];
+            let loc = by_id.get(&blk).context("wallets.t2 block out of hour")?;
+            ensure!(pos < loc.rows, "wallets.t2 row out of block");
+            Ok(((loc.row_start as u64 + pos as u64) * w as u64, w as u64))
+        })
+        .collect()
 }
 
 /// The rows of one block: the wallet's postings, or every row.
@@ -680,26 +729,16 @@ fn copied(
         .iter()
         .map(|&i| p.copied(i).context("copied entry"))
         .collect::<Result<_>>()?;
-    // Signatures of the rows kept, read in one overlapped batch.
-    let mut sig_of: HashMap<(u32, u32), Vec<u8>> = HashMap::new();
-    if let Some(f) = sigs {
-        let mut want = Vec::with_capacity(keep.len());
-        for &i in keep {
-            let (blk, pos) = p.entries[i];
-            let loc = blocks
-                .iter()
-                .find(|b| b.id == blk)
-                .context("wallets.t2 block out of hour")?;
-            ensure!(pos < loc.rows, "wallets.t2 row out of block");
-            want.push((
-                (blk, pos),
-                ((loc.row_start as u64 + pos as u64) * w as u64, w as u64),
-            ));
-        }
-        let ranges: Vec<(u64, u64)> = want.iter().map(|x| x.1).collect();
-        let read = token_history::pread::read_ranges(f, &ranges)?;
-        sig_of = want.into_iter().map(|x| x.0).zip(read).collect();
-    }
+    // Signatures of the rows kept (`keep` order), rows close together read
+    // with one pread, kept packed (the bytes between rows dropped).
+    let sig_of = match sigs {
+        Some(f) => Some(pread::read_packed(
+            f,
+            &copy_sig_ranges(blocks, &p.entries, keep, w)?,
+            GAP,
+        )?),
+        None => None,
+    };
     for loc in blocks {
         scan.block_start(loc.id, loc.row_start);
     }
@@ -741,7 +780,7 @@ fn copied(
                         let r = row::from_item(item, &word)?;
                         ensure!(r.trades_of(t.key), "wallets.t2 copy of another wallet");
                         let e = p.entries[keep[i]];
-                        scan.row(t, hour, &r, e, sig_of.get(&e).map(|s| &s[..]))?;
+                        scan.row(t, hour, &r, e, sig_of.as_ref().map(|s| s.get(i)))?;
                         i += 1;
                     }
                     crate::profile::add(8, t0);
@@ -753,7 +792,7 @@ fn copied(
                         let v = expand_stored(decoded[pos as usize].clone(), &[])?;
                         let r = row::from_value(&v)?;
                         ensure!(r.trades_of(t.key), "wallets.t2 copy of another wallet");
-                        scan.row(t, hour, &r, e, sig_of.get(&e).map(|s| &s[..]))?;
+                        scan.row(t, hour, &r, e, sig_of.as_ref().map(|s| s.get(i)))?;
                         i += 1;
                     }
                 }
@@ -765,6 +804,90 @@ fn copied(
 
 #[cfg(test)]
 mod tests {
+    use super::{BlockLoc, BlockPlan};
+    use std::io::Write;
+
+    fn loc(id: u32, rows: u32, row_start: u32) -> BlockLoc {
+        BlockLoc {
+            id,
+            offset: 0,
+            length: 0,
+            rows,
+            row_start,
+        }
+    }
+
+    /// A signatures file of `rows` rows, `w` bytes each.
+    fn sigs(rows: usize, w: usize) -> (tempfile::NamedTempFile, Vec<u8>) {
+        let data: Vec<u8> = (0..rows * w).map(|i| (i * 31 + i / 7) as u8).collect();
+        let mut f = tempfile::NamedTempFile::new().unwrap();
+        f.write_all(&data).unwrap();
+        (f, data)
+    }
+
+    #[test]
+    fn copy_signatures_coalesced() -> anyhow::Result<()> {
+        let w = 64;
+        let (f, d) = sigs(100_000, w);
+        // Three blocks, out of id order; rows of the wallet a few apart.
+        let blocks = [
+            loc(7, 40_000, 50_000),
+            loc(2, 50_000, 0),
+            loc(9, 10_000, 90_000),
+        ];
+        let mut entries = Vec::new();
+        for k in 0..300u32 {
+            entries.push((2, k * 100));
+            entries.push((7, k * 120));
+        }
+        entries.push((9, 9_999));
+        entries.push((2, 3));
+        let keep: Vec<usize> = (0..entries.len()).filter(|i| i % 3 != 1).collect();
+        let ranges = super::copy_sig_ranges(&blocks, &entries, &keep, w)?;
+        let read = token_history::pread::read_packed(f.as_file(), &ranges, super::GAP)?;
+        assert_eq!(read.len(), keep.len());
+        for (k, &i) in keep.iter().enumerate() {
+            let (blk, pos) = entries[i];
+            let start = blocks.iter().find(|b| b.id == blk).unwrap().row_start;
+            let at = (start + pos) as usize * w;
+            assert_eq!(read.get(k), &d[at..at + w]);
+        }
+        // Hundreds of rows, a few preads.
+        let runs = token_history::pread::read_slices(f.as_file(), &ranges, super::GAP)?.runs();
+        assert!(runs <= 20, "{runs} runs");
+        let err = |e: (u32, u32)| {
+            super::copy_sig_ranges(&blocks, &[e], &[0], w)
+                .unwrap_err()
+                .to_string()
+        };
+        assert_eq!(err((3, 0)), "wallets.t2 block out of hour");
+        assert_eq!(err((9, 10_000)), "wallets.t2 row out of block");
+        Ok(())
+    }
+
+    #[test]
+    fn block_signatures_whole_or_positions() {
+        let plan = |l: BlockLoc, positions: Option<Vec<u32>>| BlockPlan { loc: l, positions };
+        let group = [
+            plan(loc(1, 10, 100), None),
+            plan(loc(2, 50, 110), Some(vec![0, 7, 49])),
+            plan(loc(3, 5, 160), None),
+        ];
+        let (ranges, first) = super::block_sig_ranges(&group, 32);
+        assert_eq!(
+            ranges,
+            vec![
+                (3200, 320),
+                (110 * 32, 32),
+                (117 * 32, 32),
+                (159 * 32, 32),
+                (160 * 32, 160)
+            ]
+        );
+        assert_eq!(first, vec![0, 1, 4]);
+        assert_eq!(super::block_sig_ranges(&group, 0), (vec![], vec![]));
+    }
+
     #[test]
     fn groups_bounded_in_order() {
         let sizes = [5u64, 3, 9, 1, 1, 20, 2];
