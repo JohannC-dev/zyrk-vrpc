@@ -131,6 +131,50 @@ Cycle de vie :
   n'est plus utilisé pour cette heure, la maintenance le refait ;
 - recompression : mêmes révisions, l'index reste valable.
 
+### Mesures de l'index par jour
+
+Répartition (`examples/wallet_day_stats.rs`, 24 h réelles, 631 443 wallets) :
+heures où un wallet a des entrées, sur 24.
+
+| Wallets | 1 h | 2-3 h | 4-8 h | 9-23 h | 24 h | moyenne |
+|---|---|---|---|---|---|---|
+| tous | 43,2 % | 24,3 % | 13,9 % | 16,4 % | 2,2 % | 4,9 h |
+| ≥ 10 entrées (222 095) | 5,5 % | 16,4 % | 25,7 % | 46,2 % | 6,2 % | 10,8 h |
+| ≥ 100 entrées (24 087) | 0,7 % | 4,3 % | 17,7 % | 57,4 % | 19,9 % | 15,8 h |
+| ≥ 1 000 entrées (2 303) | 0,2 % | 1,2 % | 9,1 % | 41,0 % | 48,5 % | 19,6 h |
+
+Les trois wallets du banc (FFWM…, haqq…, ARu4…) ont des entrées dans les
+24 heures : l'index ne leur évite rien.
+
+Lectures bloquantes à froid faites une à la fois, et temps avec 5 ms par
+lecture bloquante (`research/slowdisk`, sans signatures, médianes de 3 à 5,
+lectures de base et nouvelles en alternance ; résultats identiques octet
+pour octet, même empreinte SHA-256) :
+
+| Wallet (heures/jour) | 24 h réelles : avant → après | 7 jours : avant → après |
+|---|---|---|
+| 5TZm… (1) | 52 → 11 ; 266 → 46 ms | 313 → 24 ; 1 656 → 124 ms |
+| B5Hq… (1) | 58 → 16 ; 300 → 76 ms | 347 → 37 ; 1 839 → 279 ms |
+| 14FG… (2) | 59 → 19 ; 319 → 107 ms | 335 → 46 ; 1 868 → 415 ms |
+| x1zu… (3) | 59 → 25 ; 306 → 126 ms | 355 → 67 ; 1 898 → 484 ms |
+| 28xj… (6) | 57 → 31 ; 313 → 176 ms | 332 → 106 ; 1 828 → 738 ms |
+| CxGA… (7) | 61 → 35 ; 450 → 307 ms | 332 → 116 ; 2 189 → 1 038 ms |
+| 6fsi… (18) | 71 → 72 | 320 → 276 |
+| FFWM…, haqq…, ARu4… (24) | +1 à +4 | +3 à +9 (fichiers d'index) ; temps dans le bruit |
+
+À chaud (cache plein, médianes de 9 à 18, temps CPU du thread lecteur) :
+pas d'écart mesurable pour les wallets de 24 heures (haqq… sur 7 jours :
+555 ms index actif, 553 ms index coupé ; FFWM… sur 24 h : 128 ms contre
+136 ms coupé) ; les wallets rares gagnent (5TZm… sur 7 jours : 20 → 12 ms).
+
+« 7 jours » : un store synthétique (7 jours complets faits de copies
+reflink des 24 heures réelles, chaque heure HH copie de l'heure réelle HH),
+lu sur une fenêtre qui garde les lignes (horodatées au 6-7 novembre). Il
+mesure les lectures et leur enchaînement sur plusieurs jours ; il ne
+montre pas un wallet absent de jours entiers (chaque jour y est le même),
+cas où le gain est plus grand encore. Sur 24 h réelles, l'index est
+partiel (8 + 16 heures, `--partial`) : aucun jour UTC complet dans le store.
+
 Sandbox : Landlock autorise déjà la lecture de tout le dossier THP2 (donc
 `days/`) ; aucun appel système nouveau (`openat`, `statx`, `pread64`,
 `preadv2(RWF_NOWAIT)` déjà permis).
