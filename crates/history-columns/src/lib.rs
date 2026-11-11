@@ -111,6 +111,8 @@ struct Conn {
     postings: Option<sealed::TokenPostings>,
     /// The block plan of the window last read ([`ReadOptions::window_plan`]).
     window: Option<sealed::WindowPlan>,
+    /// Whether `window`'s block locations were read (`WindowPlan::locate`).
+    located: bool,
     /// `index.sqlite` (the file of `store.db`), read to prefetch index pages
     /// ([`ReadOptions::index_prefetch`]).
     index: Option<std::fs::File>,
@@ -315,6 +317,7 @@ impl ColumnsReader {
             version: None,
             postings: None,
             window: None,
+            located: true,
             index,
             tree: None,
             cached: Cached::default(),
@@ -508,15 +511,30 @@ impl ColumnsReader {
 
     /// One short read transaction: hour list, coverage, postings, table
     /// readiness; and the window's block plan from hour `scan.0` to `scan.1`.
+    /// Then, outside that transaction, the locations of a token's planned
+    /// blocks (`WindowPlan::locate`: index pages prefetched without holding
+    /// the read lock, one query in a short transaction of its own).
     fn plan(&self, c: &mut Conn, t: &Target, scan: (i64, i64), min_span: usize) -> Result<Plan> {
         c.store.db.execute_batch("BEGIN")?;
+        let t0 = std::time::Instant::now();
         let plan = self.plan_in(c, t, scan, min_span);
         let end = c
             .store
             .db
             .execute_batch(if plan.is_ok() { "COMMIT" } else { "ROLLBACK" });
+        profile::tx(t0);
         let plan = plan?;
         end?;
+        if !c.located {
+            c.located = true;
+            if let Some(w) = c.window.as_mut() {
+                let tree = c.index.as_ref().zip(c.tree.as_ref());
+                if !w.locate(&c.store.db, tree)? {
+                    // A commit since the plan: hours planned one by one.
+                    c.window = None;
+                }
+            }
+        }
         Ok(plan)
     }
 
@@ -620,17 +638,15 @@ impl ColumnsReader {
                     Some(&h) if hours.len() < all.len() => h,
                     _ => scan.1,
                 };
-                let tree = c.index.as_ref().zip(c.tree.as_ref());
                 c.window = sealed::WindowPlan::read(
-                    &s.db,
                     version,
                     id,
                     t.wallet,
                     (scan.0, end),
                     hours,
                     c.postings.as_ref(),
-                    tree,
                 )?;
+                c.located = false;
             }
         }
         Ok(Plan {

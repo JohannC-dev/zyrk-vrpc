@@ -158,6 +158,9 @@ pub(crate) struct WindowPlan {
     /// A token's blocks of each planned hour, by id. An hour missing here
     /// (a block without its row) is read the per-hour way.
     blocks: HashMap<i64, Vec<BlockLoc>>,
+    /// A token's block ids of each planned hour whose locations are still to
+    /// be read ([`WindowPlan::locate`]).
+    pending: Vec<(i64, BTreeSet<u32>)>,
 }
 
 impl WindowPlan {
@@ -189,29 +192,84 @@ impl WindowPlan {
     }
 
     /// Plans hours `scan.0..=scan.1`, whose sealed hours are `hours`
-    /// (ascending), as of `version`:
-    /// one query on `hours`, and for a token one on `blocks` for every
-    /// (hour, block) of its postings, up to [`PLANNED_BLOCKS`] blocks, the
-    /// B-tree pages it visits read first (`tree`). Inside the caller's read
-    /// transaction.
+    /// (ascending), as of `version`: for a token, the ids of its blocks of
+    /// each hour (its postings, already read), up to [`PLANNED_BLOCKS`]
+    /// blocks. Inside the caller's read transaction; the hours' rows and the
+    /// blocks' locations are read after it, by [`WindowPlan::locate`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn read(
-        db: &Connection,
         version: i64,
         id: u32,
         wallet: bool,
         scan: (i64, i64),
         hours: &[i64],
         postings: Option<&TokenPostings>,
-        tree: Option<(&File, &Tree)>,
     ) -> Result<Option<WindowPlan>> {
         if hours.is_empty() {
             return Ok(None);
         }
         let (first, end) = scan;
-        let mut rows = BTreeMap::new();
+        let mut last = end;
+        // A token's block ids of each planned hour (its postings).
+        let mut per_hour: Vec<(i64, BTreeSet<u32>)> = Vec::new();
+        let mut planned = 0;
+        if !wallet {
+            let postings = postings.context("token postings")?;
+            for &h in hours {
+                let Some(ids) = postings.of(version, id, h) else {
+                    // Not covered by these postings: the per-hour way.
+                    last = h - 1;
+                    break;
+                };
+                if planned > 0 && planned + ids.len() > PLANNED_BLOCKS {
+                    last = h - 1;
+                    break;
+                }
+                planned += ids.len();
+                per_hour.push((h, ids));
+            }
+        }
+        Ok(Some(WindowPlan {
+            version,
+            id,
+            wallet,
+            span: hours.len(),
+            first,
+            last,
+            rows: BTreeMap::new(),
+            blocks: HashMap::new(),
+            pending: per_hour,
+        }))
+    }
+
+    /// Reads what [`WindowPlan::read`] planned: first the `blocks` B-tree
+    /// pages the lookups of a token's blocks visit (`tree`, a hint, outside
+    /// any transaction: a cold walk does not hold the index's read lock),
+    /// then, in a short read transaction of its own, the hours' rows (one
+    /// query) and the blocks' locations (one query), used only if the index
+    /// is still at the plan's version (`false` otherwise: the plan is stale
+    /// and must be dropped).
+    pub(crate) fn locate(&mut self, db: &Connection, tree: Option<(&File, &Tree)>) -> Result<bool> {
+        let per_hour = std::mem::take(&mut self.pending);
+        let planned: usize = per_hour.iter().map(|(_, ids)| ids.len()).sum();
+        if planned > 0
+            && let Some((index, tree)) = tree
         {
-            let mut st = db.prepare_cached(
+            let keys: Vec<(i64, i64)> = per_hour
+                .iter()
+                .flat_map(|(h, ids)| ids.iter().map(move |&b| (*h, b as i64)))
+                .collect();
+            tree.prefetch(index, &keys);
+        }
+        let t0 = std::time::Instant::now();
+        let tx = db.unchecked_transaction()?;
+        if data_version(&tx)? != self.version {
+            return Ok(false);
+        }
+        let (first, end) = (self.first, self.last.max(self.first));
+        let rows = &mut self.rows;
+        {
+            let mut st = tx.prepare_cached(
                 "SELECT hour,name,rows,blocks,data_bytes,sig_bytes,receipt,blocks_file FROM hours WHERE hour>=?1 AND hour<=?2",
             )?;
             let mut q = st.query(params![first, end])?;
@@ -230,49 +288,17 @@ impl WindowPlan {
                 );
             }
         }
-        let mut last = end;
-        // A token's block ids of each planned hour (its postings).
-        let mut per_hour: Vec<(i64, BTreeSet<u32>)> = Vec::new();
-        let mut planned = 0;
-        if !wallet {
-            let postings = postings.context("token postings")?;
-            for &h in hours {
-                if !rows.contains_key(&h) {
-                    continue;
-                }
-                let Some(ids) = postings.of(version, id, h) else {
-                    // Not covered by these postings: the per-hour way.
-                    last = h - 1;
-                    break;
-                };
-                if planned > 0 && planned + ids.len() > PLANNED_BLOCKS {
-                    last = h - 1;
-                    break;
-                }
-                planned += ids.len();
-                per_hour.push((h, ids));
-            }
-        }
+        let keys = format!(
+            "[{}]",
+            per_hour
+                .iter()
+                .flat_map(|(h, ids)| ids.iter().map(move |&b| ((h << 32) | b as i64).to_string()))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
         let mut found: HashMap<(i64, u32), BlockLoc> = HashMap::with_capacity(planned);
         if planned > 0 {
-            if let Some((index, tree)) = tree {
-                let keys: Vec<(i64, i64)> = per_hour
-                    .iter()
-                    .flat_map(|(h, ids)| ids.iter().map(move |&b| (*h, b as i64)))
-                    .collect();
-                tree.prefetch(index, &keys);
-            }
-            let keys = format!(
-                "[{}]",
-                per_hour
-                    .iter()
-                    .flat_map(|(h, ids)| ids
-                        .iter()
-                        .map(move |&b| ((h << 32) | b as i64).to_string()))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-            let mut st = db.prepare_cached(
+            let mut st = tx.prepare_cached(
                 "SELECT j.value,b.offset,b.length,b.rows,b.row_start FROM json_each(?1) AS j \
                  CROSS JOIN blocks AS b ON b.hour=(j.value>>32) AND b.id=(j.value&4294967295)",
             )?;
@@ -292,24 +318,20 @@ impl WindowPlan {
                 );
             }
         }
-        let mut blocks: HashMap<i64, Vec<BlockLoc>> = HashMap::with_capacity(per_hour.len());
-        for (h, ids) in per_hour {
+        tx.commit()?;
+        crate::profile::tx(t0);
+        // An hour without its row is not stored: read as such, not planned.
+        for (h, ids) in per_hour
+            .into_iter()
+            .filter(|(h, _)| self.rows.contains_key(h))
+        {
             // In id order, as `token_plan` reads them.
             let locs: Option<Vec<BlockLoc>> = ids.iter().map(|&b| found.remove(&(h, b))).collect();
             if let Some(locs) = locs {
-                blocks.insert(h, locs);
+                self.blocks.insert(h, locs);
             }
         }
-        Ok(Some(WindowPlan {
-            version,
-            id,
-            wallet,
-            span: hours.len(),
-            first,
-            last,
-            rows,
-            blocks,
-        }))
+        Ok(true)
     }
 
     /// The planned row and blocks of a token's `hour`, as [`token_plan`] would
@@ -401,6 +423,7 @@ fn token_plan(
     id: u32,
     cached: Option<&TokenPostings>,
 ) -> Result<Option<(HourRow, Vec<BlockPlan>)>> {
+    let _timer = crate::profile::TxTimer::start();
     let tx = db.unchecked_transaction()?;
     let Some(row) = hour_row(&tx, hour)? else {
         return Ok(None);

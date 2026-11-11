@@ -28,6 +28,17 @@ mod on {
     pub fn hour() {
         HOURS.fetch_add(1, Ordering::Relaxed);
     }
+    /// Read transactions of the plan (and of its block locations): count,
+    /// total and longest.
+    pub static TXS: AtomicU64 = AtomicU64::new(0);
+    pub static TX_NS: AtomicU64 = AtomicU64::new(0);
+    pub static TX_MAX_NS: AtomicU64 = AtomicU64::new(0);
+    pub fn tx(t: std::time::Instant) {
+        let ns = t.elapsed().as_nanos() as u64;
+        TXS.fetch_add(1, Ordering::Relaxed);
+        TX_NS.fetch_add(ns, Ordering::Relaxed);
+        TX_MAX_NS.fetch_max(ns, Ordering::Relaxed);
+    }
     pub fn add(i: usize, t: std::time::Instant) {
         NS[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -44,11 +55,14 @@ mod on {
         v.push(("rows decoded(count)", ROWS.swap(0, Ordering::Relaxed)));
         v.push(("sql statements(count)", SQL.swap(0, Ordering::Relaxed)));
         v.push(("sealed hours(count)", HOURS.swap(0, Ordering::Relaxed)));
+        v.push(("plan txs(count)", TXS.swap(0, Ordering::Relaxed)));
+        v.push(("plan txs(ns)", TX_NS.swap(0, Ordering::Relaxed)));
+        v.push(("longest plan tx(ns)", TX_MAX_NS.swap(0, Ordering::Relaxed)));
         v
     }
 }
 #[cfg(feature = "profile")]
-pub use on::{add, count, hour, sql, take};
+pub use on::{add, count, hour, sql, take, tx};
 
 #[cfg(not(feature = "profile"))]
 #[inline(always)]
@@ -59,6 +73,24 @@ pub fn count(_: u64, _: u64) {}
 #[cfg(not(feature = "profile"))]
 #[inline(always)]
 pub fn hour() {}
+#[cfg(not(feature = "profile"))]
+#[inline(always)]
+pub fn tx(_: std::time::Instant) {}
+
+/// Times a read transaction ([`tx`]) until dropped.
+pub struct TxTimer(#[allow(dead_code)] std::time::Instant);
+impl TxTimer {
+    #[inline(always)]
+    pub fn start() -> Self {
+        TxTimer(std::time::Instant::now())
+    }
+}
+impl Drop for TxTimer {
+    #[inline(always)]
+    fn drop(&mut self) {
+        tx(self.0);
+    }
+}
 #[cfg(not(feature = "profile"))]
 pub fn take() -> Vec<(&'static str, u64)> {
     Vec::new()
