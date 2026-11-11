@@ -586,3 +586,102 @@ async fn the_operations_of_one_account_are_paced() {
     assert!(took >= std::time::Duration::from_millis(1_600), "{took:?}");
     h.close().await;
 }
+
+/// 300 log lines of 100 bytes each (`"x"` × 97, quoted, plus one).
+fn log_lines() -> serde_json::Value {
+    json!({"repeat": 300, "steps": [op("Log", json!({"value": {"$repeat": ["x", 97]}}))]})
+}
+
+#[tokio::test]
+async fn log_lines_are_charged_on_the_workflow_without_a_commit_each() {
+    let h = Harness::new();
+    let code = program(json!({
+        "quiet": [ret(json!(null))],
+        "chatty": [log_lines(), ret(json!(null))],
+    }));
+    h.deploy_ok("alice", "analysis", &code).await;
+    let before = h.db.commits();
+    let quiet = h.launch("alice", "analysis", "quiet", json!(null), "quiet");
+    assert_eq!(
+        h.settle("alice", &quiet.id).await.status,
+        JobStatus::Succeeded
+    );
+    let quiet_commits = h.db.commits() - before;
+    let before = h.db.commits();
+    let chatty = h.launch("alice", "analysis", "chatty", json!(null), "chatty");
+    let chatty = h.settle("alice", &chatty.id).await;
+    assert_eq!(chatty.status, JobStatus::Succeeded);
+    assert_eq!(chatty.logs.len(), 300);
+    let chatty_commits = h.db.commits() - before;
+    eprintln!("commits: no log {quiet_commits}, 300 log lines {chatty_commits}");
+    // One commit per 4 KiB block (30 KB of logs) instead of one per line.
+    assert!(
+        chatty_commits <= quiet_commits + 10,
+        "{quiet_commits} then {chatty_commits}"
+    );
+    let usage = h.db.read(|s| s.workflow_usage(&chatty.workflow)).unwrap();
+    assert_eq!(usage.outputs, 300 * 100 + 4);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_output_limit_stops_at_the_same_byte() {
+    // 300 lines of 100 bytes and `null` (4 bytes): 30_004 bytes.
+    for (limit, ok) in [(30_004, true), (30_003, false)] {
+        let h = Harness::with(|o| o.exec.output_bytes = limit);
+        let code = program(json!({"main": [log_lines(), ret(json!(null))]}));
+        h.deploy_ok("alice", "analysis", &code).await;
+        let job = h.launch("alice", "analysis", "main", json!(null), "main");
+        let job = h.settle("alice", &job.id).await;
+        if ok {
+            assert_eq!(job.status, JobStatus::Succeeded, "{limit}: {job:?}");
+        } else {
+            assert_eq!(job.status, JobStatus::Failed, "{limit}");
+            assert_eq!(job.error.unwrap().code, "output_limit");
+        }
+        let usage = h.db.read(|s| s.workflow_usage(&job.workflow)).unwrap();
+        assert_eq!(
+            usage.outputs, 30_004,
+            "{limit}: the refused bytes stay charged"
+        );
+        h.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_parent_holding_a_reservation_does_not_starve_its_child() {
+    // The parent logs (and keeps what it reserved) while its child logs to
+    // the workflow's limit: 2 × 30_004 bytes, the parent's `null` last.
+    for (limit, parent_ok) in [(60_008, true), (60_007, false)] {
+        let h = Harness::with(|o| o.exec.output_bytes = limit);
+        let code = program(json!({
+            "parent": [
+                op_as("JobStart", json!({"function": "child", "args": null}), "id"),
+                log_lines(),
+                op_as("JobWait", json!({"ids": [var("id")]}), "r"),
+                ret(json!(null)),
+            ],
+            "child": [log_lines(), ret(json!(null))],
+        }));
+        h.deploy_ok("alice", "analysis", &code).await;
+        let parent = h.launch("alice", "analysis", "parent", json!(null), "parent");
+        let parent = h.settle_live("alice", &parent.id).await;
+        let children: Vec<_> =
+            h.db.read(|s| s.jobs(Some("alice"), Some("analysis"), 10))
+                .unwrap()
+                .into_iter()
+                .filter(|j| j.id != parent.id)
+                .collect();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].status, JobStatus::Succeeded, "{limit}: child");
+        if parent_ok {
+            assert_eq!(parent.status, JobStatus::Succeeded, "{limit}: {parent:?}");
+        } else {
+            assert_eq!(parent.status, JobStatus::Failed, "{limit}");
+            assert_eq!(parent.error.unwrap().code, "output_limit");
+        }
+        let usage = h.db.read(|s| s.workflow_usage(&parent.workflow)).unwrap();
+        assert_eq!(usage.outputs, 60_008, "{limit}");
+        h.close().await;
+    }
+}
