@@ -1,0 +1,241 @@
+//! Read-ahead across hours: what is sent, when, and that reads do not change.
+mod support;
+use anyhow::Result;
+use funrun_proto::columns::{HistoryReader, HourBatch, ReadError, ReadRequest, Scope, SideFilter};
+use history_columns::{ColumnsReader, Live, ReadAhead, ReadOptions};
+use std::collections::BTreeMap;
+use support::*;
+
+const H0: i64 = 500_000;
+const HOURS: i64 = 8;
+
+fn bot() -> String {
+    address("bot", 0)
+}
+fn mint() -> String {
+    address("mint", 0)
+}
+
+/// `HOURS` sealed hours, each with the bot trading mint 0 every minute.
+fn store() -> Result<Built> {
+    let mut hours = BTreeMap::new();
+    for h in H0..H0 + HOURS {
+        let rows = (0..30u64)
+            .map(|i| {
+                let ts = h * H + i as i64 * 60_000 + 500;
+                trade(&mint(), ts, i, &[("buy", &bot(), "10", "0.5")])
+            })
+            .collect();
+        hours.insert(h, rows);
+    }
+    build(&hours, 4, 64)
+}
+
+fn reader(dir: &std::path::Path, read_ahead: Option<ReadAhead>) -> Result<ColumnsReader> {
+    let r = ColumnsReader::open(dir, Live::Off)?.with_options(ReadOptions {
+        read_ahead,
+        ..ReadOptions::default()
+    });
+    r.record_read_ahead();
+    Ok(r)
+}
+
+fn window(scope: &Scope, until_hour: i64) -> ReadRequest {
+    request(scope, SideFilter::Any, H0 * H, until_hour * H, true, true)
+}
+
+/// Reads `hours` hours of `r` (all when `None`), as a guest does.
+fn read(reader: &ColumnsReader, mut r: ReadRequest, hours: Option<usize>) -> Vec<HourBatch> {
+    let mut out = Vec::new();
+    while hours.is_none_or(|n| out.len() < n) {
+        let Some(b) = reader.read_hour(&r).unwrap() else {
+            break;
+        };
+        r.after_hour = Some(b.hour);
+        out.push(b);
+    }
+    out
+}
+
+fn exact(r: Result<Vec<HourBatch>, ReadError>) -> Result<Vec<String>, ReadError> {
+    r.map(|bs| {
+        bs.iter()
+            .map(|b| serde_json::to_string(b).unwrap())
+            .collect()
+    })
+}
+
+fn hours_sent(reader: &ColumnsReader, what: &str) -> Vec<i64> {
+    reader
+        .read_ahead_log()
+        .into_iter()
+        .filter(|(_, w)| *w == what)
+        .map(|(h, _)| h)
+        .collect()
+}
+
+#[test]
+fn a_token_read_is_read_ahead_after_two_hours_within_the_window() -> Result<()> {
+    let built = store()?;
+    let dir = built.dir.path();
+    let token = Scope::Token(mint());
+    let reader = reader(dir, Some(ReadAhead::default()))?;
+    // One hour read, twice from the start: nothing sent.
+    read(&reader, window(&token, H0 + HOURS), Some(1));
+    read(&reader, window(&token, H0 + HOURS), Some(1));
+    assert!(reader.read_ahead_log().is_empty());
+    // The second hour sends the 4 next ones, each later hour one more,
+    // each once, none past the window's last hour.
+    let all = read(&reader, window(&token, H0 + HOURS), None);
+    assert_eq!(all.len(), HOURS as usize);
+    assert_eq!(
+        hours_sent(&reader, "blocks"),
+        (H0 + 2..H0 + HOURS).collect::<Vec<_>>()
+    );
+    // A window ending in H0 + 4: nothing after it.
+    reader.record_read_ahead();
+    read(&reader, window(&token, H0 + 4), None);
+    assert_eq!(hours_sent(&reader, "blocks"), vec![H0 + 2, H0 + 3]);
+    // Two hours ahead at most, or the bytes of one hour.
+    let reader = self::reader(
+        dir,
+        Some(ReadAhead {
+            hours: 2,
+            bytes: 32 << 20,
+        }),
+    )?;
+    read(&reader, window(&token, H0 + HOURS), Some(2));
+    assert_eq!(hours_sent(&reader, "blocks"), vec![H0 + 2, H0 + 3]);
+    let reader = self::reader(dir, Some(ReadAhead { hours: 4, bytes: 1 }))?;
+    read(&reader, window(&token, H0 + HOURS), None);
+    assert!(reader.read_ahead_log().is_empty());
+    // Off.
+    let reader = self::reader(dir, None)?;
+    read(&reader, window(&token, H0 + HOURS), None);
+    assert!(reader.read_ahead_log().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_wallet_read_sends_tails_then_directory_chunks() -> Result<()> {
+    let built = store()?;
+    let dir = built.dir.path();
+    let wallet = Scope::Wallet(bot());
+    let reader = reader(dir, Some(ReadAhead::default()))?;
+    read(&reader, window(&wallet, H0 + HOURS), Some(1));
+    assert!(reader.read_ahead_log().is_empty());
+    reader.record_read_ahead();
+    read(&reader, window(&wallet, H0 + 6), None);
+    assert_eq!(
+        hours_sent(&reader, "wallet tail"),
+        (H0 + 2..=H0 + 5).collect::<Vec<_>>()
+    );
+    // Each hour's chunk tried on the next reads, twice at most.
+    let chunks = hours_sent(&reader, "wallet chunk");
+    assert!(!chunks.is_empty());
+    for h in H0 + 2..=H0 + 5 {
+        let n = chunks.iter().filter(|&&c| c == h).count();
+        assert!(n <= 2, "hour {h}: {n} chunk tries");
+    }
+    assert!(chunks.iter().all(|&h| h <= H0 + 5));
+    Ok(())
+}
+
+#[test]
+fn reads_are_the_same_with_and_without_read_ahead() -> Result<()> {
+    let built = store()?;
+    let dir = built.dir.path();
+    let on = self::reader(dir, Some(ReadAhead::default()))?;
+    let off = ColumnsReader::open(dir, Live::Off)?.with_options(ReadOptions {
+        window_plan: false,
+        index_prefetch: false,
+        read_ahead: None,
+    });
+    for scope in [
+        Scope::Token(mint()),
+        Scope::Wallet(bot()),
+        Scope::Token(address("mint", 9)),
+    ] {
+        for until in [H0 + 1, H0 + 3, H0 + HOURS] {
+            let r = window(&scope, until);
+            assert_eq!(
+                exact(batches(&on, r.clone())),
+                exact(batches(&off, r)),
+                "{scope:?} {until}"
+            );
+        }
+    }
+    // Callers interleaved on threads of their own: each reads ahead its own.
+    std::thread::scope(|s| {
+        for scope in [Scope::Token(mint()), Scope::Wallet(bot())] {
+            let (on, off) = (&on, &off);
+            s.spawn(move || {
+                for _ in 0..3 {
+                    let r = window(&scope, H0 + HOURS);
+                    assert_eq!(exact(batches(on, r.clone())), exact(batches(off, r)));
+                }
+            });
+        }
+    });
+    Ok(())
+}
+
+/// Pages of `path` in the page cache.
+fn cached(path: &std::path::Path) -> usize {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::open(path).unwrap();
+    let len = f.metadata().unwrap().len() as usize;
+    let mut v = vec![0u8; len.div_ceil(4096)];
+    // SAFETY: a read-only shared mapping of the file, unmapped below.
+    unsafe {
+        let p = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            f.as_raw_fd(),
+            0,
+        );
+        assert_ne!(p, libc::MAP_FAILED);
+        libc::mincore(p, len, v.as_mut_ptr());
+        libc::munmap(p, len);
+    }
+    v.iter().filter(|b| **b & 1 == 1).count()
+}
+
+#[test]
+fn the_next_hours_are_in_the_page_cache_before_they_are_read() -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let built = store()?;
+    let dir = built.dir.path();
+    let blocks = |h: i64| {
+        dir.join("hours")
+            .join(token_history::thp2::hour_name(h * H))
+            .join("blocks.t2")
+    };
+    let evict = |h: i64| {
+        let f = std::fs::File::open(blocks(h)).unwrap();
+        f.sync_all().unwrap();
+        // SAFETY: plain syscall on a valid descriptor.
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    };
+    for h in H0..H0 + HOURS {
+        evict(h);
+    }
+    if cached(&blocks(H0 + 3)) > 0 {
+        eprintln!("SKIP: eviction not honoured here (tmpfs?)");
+        return Ok(());
+    }
+    let reader = reader(dir, Some(ReadAhead::default()))?;
+    read(&reader, window(&Scope::Token(mint()), H0 + HOURS), Some(2));
+    // Sent to the read queue: served by its I/O threads shortly.
+    let t = std::time::Instant::now();
+    while cached(&blocks(H0 + 3)) == 0 && t.elapsed() < std::time::Duration::from_secs(10) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(cached(&blocks(H0 + 3)) > 0);
+    assert!(cached(&blocks(H0 + 5)) > 0);
+    // Not past the read-ahead depth.
+    assert_eq!(cached(&blocks(H0 + 7)), 0);
+    Ok(())
+}

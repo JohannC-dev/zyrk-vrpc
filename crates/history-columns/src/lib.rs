@@ -40,6 +40,7 @@ use token_history::{
     thp2::Store,
 };
 
+mod ahead;
 mod batch;
 mod btree;
 pub mod export;
@@ -49,6 +50,7 @@ mod row;
 mod sealed;
 pub mod snapshot;
 
+pub use ahead::ReadAhead;
 pub use batch::batch_bytes;
 /// The process-wide read queue (`funrun-sandbox --probe` checks it starts
 /// under seccomp).
@@ -144,6 +146,11 @@ pub struct ReadOptions {
     /// overlapped, instead of letting SQLite wait on them one by one.
     /// A hint only (SQLite still reads them). `TOKEN_HISTORY_INDEX_PREFETCH=off`.
     pub index_prefetch: bool,
+    /// Read-ahead of the next hours of a read, once a caller has read two
+    /// hours in a row (see `ahead.rs`): readahead hints only, sent by the
+    /// read queue's I/O threads. `None`: off (`TOKEN_HISTORY_READ_AHEAD=off`).
+    /// Needs `window_plan` for a token's blocks.
+    pub read_ahead: Option<ReadAhead>,
 }
 
 impl Default for ReadOptions {
@@ -151,8 +158,14 @@ impl Default for ReadOptions {
         ReadOptions {
             window_plan: true,
             index_prefetch: true,
+            read_ahead: Some(ReadAhead::default()),
         }
     }
+}
+
+/// Positive integer switch `name`, if set.
+fn number(name: &str) -> Option<u64> {
+    std::env::var(name).ok()?.trim().parse().ok()
 }
 
 /// Whether switch `name` is off (`off`, `0` or `false`).
@@ -163,9 +176,18 @@ fn off(name: &str) -> bool {
 impl ReadOptions {
     /// The defaults, with the environment's switches applied.
     pub fn from_env() -> Self {
+        let d = ReadAhead::default();
+        let read_ahead = ReadAhead {
+            hours: number("TOKEN_HISTORY_READ_AHEAD_HOURS").map_or(d.hours, |h| h as usize),
+            bytes: number("TOKEN_HISTORY_READ_AHEAD_MB").map_or(d.bytes, |mb| mb << 20),
+        };
         ReadOptions {
             window_plan: !off("TOKEN_HISTORY_WINDOW_PLAN"),
             index_prefetch: !off("TOKEN_HISTORY_INDEX_PREFETCH"),
+            read_ahead: (!off("TOKEN_HISTORY_READ_AHEAD")
+                && read_ahead.hours > 0
+                && read_ahead.bytes > 0)
+                .then_some(read_ahead),
         }
     }
 }
@@ -175,6 +197,8 @@ pub struct ColumnsReader {
     open: Option<Index>,
     pool: Mutex<Vec<Conn>>,
     options: ReadOptions,
+    /// Each caller's read in progress ([`ReadOptions::read_ahead`]).
+    ahead: ahead::Callers,
     _ticker: Option<Ticker>,
 }
 
@@ -215,6 +239,7 @@ impl ColumnsReader {
             open,
             pool: Mutex::new(Vec::new()),
             options: ReadOptions::from_env(),
+            ahead: ahead::Callers::default(),
             _ticker: ticker,
         };
         // Fail early on a directory that is not a THP2 store.
@@ -231,6 +256,18 @@ impl ColumnsReader {
 
     pub fn options(&self) -> &ReadOptions {
         &self.options
+    }
+
+    /// Starts recording the hours read ahead (tests, measurements).
+    #[doc(hidden)]
+    pub fn record_read_ahead(&self) {
+        *self.ahead.log.lock().unwrap() = Some(Vec::new());
+    }
+
+    /// The hours read ahead since [`Self::record_read_ahead`], and what.
+    #[doc(hidden)]
+    pub fn read_ahead_log(&self) -> Vec<(i64, &'static str)> {
+        self.ahead.log.lock().unwrap().clone().unwrap_or_default()
     }
 
     /// A pooled connection (a new one when none fits): preferably one whose
@@ -282,7 +319,18 @@ impl ColumnsReader {
     }
 
     fn read(&self, r: &ReadRequest) -> ReadResult {
-        self.read_bounded(r, None).map(|o| o.batch)
+        let Some(limits) = &self.options.read_ahead else {
+            return self.read_bounded(r, None, None).map(|o| o.batch);
+        };
+        let mut streak = self.ahead.take(r);
+        let out = self.read_bounded(r, None, streak.as_mut().map(|s| (limits, s)));
+        let hour = out
+            .as_ref()
+            .ok()
+            .and_then(|o| o.batch.as_ref())
+            .map(|b| b.hour);
+        self.ahead.put(r, streak, hour);
+        out.map(|o| o.batch)
     }
 
     /// One request of an export (`export::hour_response`): the next hour
@@ -297,13 +345,16 @@ impl ColumnsReader {
         max_hours: u32,
         deadline: std::time::Instant,
     ) -> Result<ExportRead, ReadError> {
-        self.read_bounded(r, Some((max_hours.max(1), deadline)))
+        self.read_bounded(r, Some((max_hours.max(1), deadline)), None)
     }
 
+    /// `ahead`: this read is the second hour in a row (or later) of its
+    /// caller, read ahead as far as these limits allow.
     fn read_bounded(
         &self,
         r: &ReadRequest,
         stop: Option<(u32, std::time::Instant)>,
+        ahead: Option<(&ReadAhead, &mut ahead::Streak)>,
     ) -> Result<ExportRead, ReadError> {
         let (key, wallet) = match &r.scope {
             Scope::Wallet(w) => (w.as_str(), true),
@@ -332,7 +383,7 @@ impl ColumnsReader {
             tx: r.with_tx,
         };
         let mut c = self.conn(Some(key)).map_err(read_error)?;
-        let out = self.read_with(&mut c, &t, r, stop);
+        let out = self.read_with(&mut c, &t, r, stop, ahead);
         // A connection whose read failed for a storage reason is not reused.
         if out.as_ref().is_ok()
             || out
@@ -350,6 +401,7 @@ impl ColumnsReader {
         t: &Target,
         r: &ReadRequest,
         stop: Option<(u32, std::time::Instant)>,
+        mut ahead: Option<(&ReadAhead, &mut ahead::Streak)>,
     ) -> Result<ExportRead, ReadError> {
         let t0 = std::time::Instant::now();
         let (first, last) = (
@@ -357,7 +409,11 @@ impl ColumnsReader {
             (t.until - 1).div_euclid(HOUR) + 1,
         );
         let first = first.max(r.after_hour.map_or(i64::MIN, |a| a.saturating_add(1)));
-        let plan = self.plan(c, t, (first, last)).map_err(read_error)?;
+        // A read ahead plans at least the hours it reads ahead.
+        let min_span = ahead.as_ref().map_or(1, |(l, _)| 1 + l.hours);
+        let plan = self
+            .plan(c, t, (first, last), min_span)
+            .map_err(read_error)?;
         let done = |batch, skipped_times, resume_after, coverage| ExportRead {
             batch,
             skipped_times,
@@ -406,6 +462,9 @@ impl ColumnsReader {
                         BatchSource::Live
                     });
                     let batch = HourBatch::empty(hour, source, t.with_signatures);
+                    if let Some((limits, streak)) = ahead.as_mut() {
+                        ahead::send(&self.ahead, limits, &self.dir, c, t, plan.id, hour, streak);
+                    }
                     return Ok(done(Some(batch), Vec::new(), None, plan.coverage));
                 }
                 continue;
@@ -430,6 +489,9 @@ impl ColumnsReader {
             };
             let batch = scan.finish(hour, source, complete);
             profile::add(9, t0);
+            if let Some((limits, streak)) = ahead.as_mut() {
+                ahead::send(&self.ahead, limits, &self.dir, c, t, plan.id, hour, streak);
+            }
             return Ok(done(Some(batch), skipped_times, None, plan.coverage));
         }
         Ok(done(None, Vec::new(), None, plan.coverage))
@@ -437,9 +499,9 @@ impl ColumnsReader {
 
     /// One short read transaction: hour list, coverage, postings, table
     /// readiness; and the window's block plan from hour `scan.0` to `scan.1`.
-    fn plan(&self, c: &mut Conn, t: &Target, scan: (i64, i64)) -> Result<Plan> {
+    fn plan(&self, c: &mut Conn, t: &Target, scan: (i64, i64), min_span: usize) -> Result<Plan> {
         c.store.db.execute_batch("BEGIN")?;
-        let plan = self.plan_in(c, t, scan);
+        let plan = self.plan_in(c, t, scan, min_span);
         let end = c
             .store
             .db
@@ -449,7 +511,7 @@ impl ColumnsReader {
         Ok(plan)
     }
 
-    fn plan_in(&self, c: &mut Conn, t: &Target, scan: (i64, i64)) -> Result<Plan> {
+    fn plan_in(&self, c: &mut Conn, t: &Target, scan: (i64, i64), min_span: usize) -> Result<Plan> {
         let version: i64 = c
             .store
             .db
@@ -524,22 +586,24 @@ impl ColumnsReader {
             } else {
                 c.tree = None;
             }
-            // Nothing to scan (resumed after the window's end): nothing to plan.
+            // Nothing to scan (resumed after the window's end): nothing to
+            // plan. Planned again when the plan does not cover the hours to
+            // read (and to read ahead).
             if keep
                 && scan.0 <= scan.1
-                && !c
-                    .window
-                    .as_ref()
-                    .is_some_and(|w| w.covers(version, id, t.wallet, scan.0))
+                && !c.window.as_ref().is_some_and(|w| {
+                    w.covers(version, id, t.wallet, scan.0) && w.reaches(scan.0, min_span, scan.1)
+                })
             {
                 // A token's hours are planned a span at a time, doubling as the
                 // read goes on (a read of one hour plans one); a wallet's rows,
                 // one query whatever the span, at once.
                 let span = match &c.window {
                     _ if t.wallet => usize::MAX,
-                    Some(w) if w.follows(version, id, t.wallet, scan.0) => w.span() * 2,
+                    Some(w) if w.continued(version, id, t.wallet, scan.0) => w.span() * 2,
                     _ => 1,
-                };
+                }
+                .max(min_span);
                 let all: Vec<i64> = sealed.range(scan.0..=scan.1).copied().collect();
                 let hours = &all[..all.len().min(span)];
                 // Up to the scan's end when every sealed hour of it is planned.

@@ -259,6 +259,7 @@ fn per_hour() -> ReadOptions {
     ReadOptions {
         window_plan: false,
         index_prefetch: false,
+        read_ahead: None,
     }
 }
 

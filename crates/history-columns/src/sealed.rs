@@ -167,10 +167,21 @@ impl WindowPlan {
             && (self.first..=self.last).contains(&hour)
     }
 
-    /// Whether a read of `(version, id, wallet)` at `hour` is past this plan
-    /// (the next span of the same read).
-    pub(crate) fn follows(&self, version: i64, id: u32, wallet: bool, hour: i64) -> bool {
-        (self.version, self.id, self.wallet) == (version, id, wallet) && hour > self.last
+    /// Whether a read of `(version, id, wallet)` from `hour` goes on with
+    /// this plan's read (the next plan of it plans more hours).
+    pub(crate) fn continued(&self, version: i64, id: u32, wallet: bool, hour: i64) -> bool {
+        (self.version, self.id, self.wallet) == (version, id, wallet) && hour >= self.first
+    }
+
+    /// Whether this plan holds, from `hour`, `hours` planned hours or every
+    /// hour up to `end`.
+    pub(crate) fn reaches(&self, hour: i64, hours: usize, end: i64) -> bool {
+        self.last >= end
+            || if self.wallet {
+                self.rows.range(hour..).count() >= hours
+            } else {
+                self.blocks.keys().filter(|&&h| h >= hour).count() >= hours
+            }
     }
 
     pub(crate) fn span(&self) -> usize {
@@ -333,6 +344,41 @@ impl WindowPlan {
             return None;
         }
         Some(self.rows.get(&hour).cloned())
+    }
+
+    /// The planned hours of a token after `after` up to `end`, in order,
+    /// with their row, blocks and signature width (read-ahead).
+    pub(crate) fn token_hours_after(
+        &self,
+        version: Option<i64>,
+        id: u32,
+        after: i64,
+        end: i64,
+    ) -> impl Iterator<Item = (i64, &HourRow, &[BlockLoc], usize)> {
+        let from = after.saturating_add(1);
+        let ok = version == Some(self.version) && self.id == id && !self.wallet && from <= end;
+        // An empty range when there is nothing after `after` (no inverted range).
+        self.rows
+            .range(from..=end.max(from))
+            .filter(move |_| ok)
+            .filter_map(|(&h, row)| {
+                let blocks = self.blocks.get(&h)?;
+                Some((h, row, blocks.as_slice(), width(row.rows, row.sig_bytes)?))
+            })
+    }
+
+    /// The planned row of a wallet's `hour` (read-ahead).
+    pub(crate) fn wallet_row(
+        &self,
+        version: Option<i64>,
+        id: u32,
+        hour: i64,
+    ) -> Option<Option<&HourRow>> {
+        (version == Some(self.version)
+            && self.id == id
+            && self.wallet
+            && (self.first..=self.last).contains(&hour))
+        .then(|| self.rows.get(&hour))
     }
 
     /// Whether the index is still at the plan's version (no commit since).

@@ -35,18 +35,27 @@ pub const GAP: u64 = 16 << 10;
 /// Longest run that bridges gaps (adjacent or overlapping ranges always merge).
 const RUN: u64 = 256 << 10;
 
+/// Bytes hinted per `posix_fadvise` call at most: Linux reads at most the
+/// larger of the file's readahead window and the device's largest I/O per
+/// `WILLNEED` (128 KiB by default) and drops the rest of the range.
+const HINT_CHUNK: u64 = 128 << 10;
+
 /// Asynchronous readahead of `[offset, offset + len)`; a hint, errors ignored.
 pub fn will_need(file: &File, offset: u64, len: u64) {
-    if len > 0 {
+    let end = offset.saturating_add(len);
+    let mut at = offset;
+    while at < end {
+        let n = (end - at).min(HINT_CHUNK);
         // SAFETY: plain syscall on a valid descriptor.
         unsafe {
             libc::posix_fadvise(
                 file.as_raw_fd(),
-                offset as libc::off_t,
-                len as libc::off_t,
+                at as libc::off_t,
+                n as libc::off_t,
                 libc::POSIX_FADV_WILLNEED,
             );
         }
+        at += n;
     }
 }
 
@@ -94,6 +103,12 @@ fn from_cache(file: &File, buf: &mut [u8], offset: u64) -> usize {
         done += n as usize;
     }
     done
+}
+
+/// The bytes at `offset` the page cache holds, read into `buf` without
+/// waiting on the disk: how many, from the start of `buf`.
+pub fn read_cached(file: &File, buf: &mut [u8], offset: u64) -> usize {
+    from_cache(file, buf, offset)
 }
 
 /// `preadv2` refused to this process: the cache is not read first.
