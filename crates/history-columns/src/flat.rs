@@ -1887,6 +1887,9 @@ pub fn skip_frame(data: &[u8]) -> bool {
 }
 
 #[cfg(test)]
+mod fuzz;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
