@@ -975,9 +975,11 @@ Mesuré en prod sur 15 heures : les blocs prennent +32,6 %, `wallets.t2`
 Le budget de 200 Go tient, même à 60 jours (environ 26 Go de marge, avant
 l'index SQLite et `addrs.bin`).
 
-Pendant la migration, une seule heure est réécrite à la fois : l'ancien et le
-nouveau fichier coexistent quelques minutes. Il faut environ **1 Go libre**
-en plus de la croissance finale (+11 Go à 30 jours). Vérifier avant :
+Pendant la migration, chaque heure en cours de réécriture a son ancien et
+son nouveau fichier en même temps, pendant quelques minutes (une heure à la
+fois avec le collecteur seul, 4 à la fois avec la conversion rapide
+ci-dessous, soit environ 300 Mo). Il faut environ **1 Go libre** en plus de
+la croissance finale (**+11 Go à 30 jours**). Vérifier avant :
 
 ```sh
 df -h /chemin/du/store
@@ -985,19 +987,54 @@ df -h /chemin/du/store
 
 ### Durée
 
-La recompression au niveau 19 coûte à peu près le même temps qu'avant (le
-décodage et le réencodage sont rapides devant zstd 19) : de l'ordre de 2 à
-3 minutes par heure stockée, sur un seul fil de basse priorité. Pour 30 jours
-(720 heures), compter **environ 1 à 1,5 jour** de travail de fond. Le
-collecteur ne la lance que quand il est à jour : elle ne le ralentit pas.
+Mesuré : **60 à 90 s par heure** sur un seul fil, au niveau zstd 19.
+
+- **Sans rien faire** : le collecteur réécrit une heure à la fois, en fond,
+  seulement quand il est à jour. Pour 30 jours (720 heures), compter **1 à
+  2 jours**.
+- **Avec la conversion rapide** (`upgrade-hours --workers 4`, ci-dessous) :
+  720 × 60-90 s ÷ 4 ≈ 3 à 4,5 h de calcul. Avec le disque irrégulier, la
+  basse priorité et le rattrapage des noms qui peut tourner en même temps,
+  compter **environ 4 à 6 heures**.
+
+Pourquoi 4 : la machine a 8 cœurs. Il en reste 4 pour le collecteur, l'API et
+le rattrapage des noms. Chaque fil prend environ 220 Mo de mémoire (moins de
+1 Go pour 4, sur ~14 Go libres). Plus de fils irait à peine plus vite : le
+disque devient la limite.
 
 ### Étapes
 
 1. Déployer le nouveau binaire comme d'habitude (`history2`, `token-api`).
-2. Rien d'autre : la recompression de fond démarre seule. Elle écrit dans le
-   journal une ligne par heure :
-   `{"recompressed": "...", "blocks_bytes": [avant, après], "wallets_bytes": [avant, après]}`.
-3. Suivre l'avancement : nombre d'heures encore à réécrire.
+   La recompression de fond du collecteur démarre seule (une heure à la
+   fois). On peut s'arrêter là.
+2. **Facultatif, pour aller beaucoup plus vite** : lancer la conversion
+   rapide, **collecteur laissé en marche**. Remplacer `<sha du merge>` par le
+   commit fusionné (l'image que la CI a publiée) :
+
+   ```sh
+   sudo docker run -d --rm --name upgrade-inline \
+     -v 6u5xevgcihosduqswjogl2jl_thp2-data:/data --user 10001 \
+     ghcr.io/johannc-dev/token-history-rust:<sha du merge> \
+     history2 upgrade-hours /data/thp2 --workers 4
+   ```
+
+   `-d` et `--name` : le travail continue même si la connexion SSH coupe.
+   Pendant qu'elle tourne, le collecteur ne réécrit plus d'heure lui-même
+   (même verrou, `live/build-wallet-files.lock`) : jamais deux réécritures
+   de la même heure. Si le collecteur est justement en train d'en réécrire
+   une au lancement, la commande attend qu'il finisse (au plus 10 min, ligne
+   `{"waiting_for": ...}` dans le journal).
+3. Suivre l'avancement :
+
+   ```sh
+   sudo docker logs -f upgrade-inline 2>&1 | grep upgraded
+   ```
+
+   Une ligne par heure : `"upgraded": "<heure>"`, `"done": 37, "todo": 720`
+   (37 heures faites sur 720), et `"recompressed"` avec la taille avant/après.
+   À la fin, une ligne de bilan avec `"hours_remaining": 0`, puis le
+   conteneur s'arrête et disparaît seul (`--rm`). On peut aussi compter les
+   heures froides qui restent :
 
    ```sh
    sqlite3 /chemin/du/store/index.sqlite \
@@ -1005,9 +1042,12 @@ collecteur ne la lance que quand il est à jour : elle ne le ralentit pas.
    ```
 
    Le chiffre descend jusqu'à 0.
-4. Pour aller plus vite à la main (collecteur **arrêté**, il prend les mêmes
-   verrous) : `history2 recompress /chemin/du/store --max-hours 50`. On peut
-   l'arrêter et le relancer : il reprend où il en était.
+4. Si elle est interrompue (redémarrage, `docker stop upgrade-inline`, panne) :
+   relancer **la même commande**. Elle reprend où elle en était (les heures
+   déjà faites sont sautées). Une deuxième lancée quand tout est fait ne
+   change rien et affiche `"hours_remaining": 0`. Si elle dit
+   `another upgrade-hours is running` : une autre tourne déjà
+   (`sudo docker ps`), attendre ou l'arrêter.
 
 ### Si ça s'arrête au milieu
 

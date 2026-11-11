@@ -52,14 +52,23 @@ pub fn lower_priority() {
 /// collector: index reads in short transactions, one short commit per cut
 /// hour, files written then renamed, lowered CPU and I/O priority. Resumable:
 /// an hour already cut with a current wallet file is skipped (`--force`
-/// rebuilds wallet files). An hour that fails is logged and left; the run
+/// rebuilds wallet files). A cold hour not inline yet (blocks file not
+/// [`COLD_PREFIX`], or `wallets.t2` not inline at [`COLD_LEVEL`]) is
+/// pending too: converted by [`recompress_hour`], the collector's own
+/// crash-safe rewrite, so `--workers N` runs the migration of old hours N at
+/// a time instead of the collector's one at a time. The collector's
+/// [`recompress_step`] takes the same lock, so the two never rewrite at once
+/// (this run waits, `--wait-lock-secs`, default 600, for a step in flight).
+/// An hour that fails is logged and left; the run
 /// goes on and reports it in `failed` (and `hours_remaining`). One run at a
 /// time (`live/build-wallet-files.lock`): two would write the same temporary
 /// files.
 pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
     let started = Instant::now();
-    let lock = try_upgrade_lock(dir)?
-        .context("another upgrade-hours is running, or the collector is sweeping at its start")?;
+    let wait_s: u64 = a.num("--wait-lock-secs", 600)?;
+    let lock = wait_upgrade_lock(dir, wait_s)?.context(
+        "another upgrade-hours is running, or the collector is sweeping or recompressing an hour",
+    )?;
     let workers: usize = a.num("--workers", 2)?;
     ensure!((1..=16).contains(&workers), "--workers must be in 1..=16");
     let max: usize = a.num("--max-hours", usize::MAX)?;
@@ -79,10 +88,26 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
         Ok(token_history::thp2::hour_row(&store.db, h)?
             .is_some_and(|r| token_history::tx::needs_derive(dir, &r)))
     };
-    let pending = |store: &Store, h: i64| -> Result<bool> {
-        Ok(needs_upgrade(store, h)? || needs_tx(store, h)?)
-    };
     let store = Store::open(dir)?;
+    // As [`recompress_step`]: not before `drop-wallet-tables` (the store may
+    // still go back to the previous binary).
+    let convert_cold = !old_tables_present(&store.db)?;
+    let needs_cold = |store: &Store, h: i64| -> Result<bool> {
+        if !convert_cold || (h + 1) * HOUR_MS + COLD_AFTER_MS > now_ms() {
+            return Ok(false);
+        }
+        Ok(match store.hour_files(h)? {
+            Some(files) => {
+                !files.row.blocks_file.starts_with(COLD_PREFIX)
+                    || wallet_file::current(&files, dir)?
+                        .is_some_and(|w| !w.inline || w.level < COLD_LEVEL)
+            }
+            None => false,
+        })
+    };
+    let pending = |store: &Store, h: i64| -> Result<bool> {
+        Ok(needs_upgrade(store, h)? || needs_tx(store, h)? || needs_cold(store, h)?)
+    };
     // A run killed before a commit left its new blocks file under its final
     // name: removed once stale (a recompression of the collector renames its
     // file just before committing, so a fresh one may be in flight).
@@ -111,6 +136,7 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
         blocks: (u64, u64),
         bytes: (u64, u64),
         changed: u64,
+        recompressed: u64,
         failed: Vec<String>,
     }
     let next = AtomicUsize::new(0);
@@ -155,6 +181,20 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
                             }
                             d => Ok(d),
                         });
+                        // Cut and wallet file current: a cold hour not inline
+                        // yet is rewritten inline at COLD_LEVEL.
+                        let done = done.and_then(|d| match d {
+                            Some(mut u) if needs_cold(&store, h)? => {
+                                match recompress_hour(dir, &db, h, COLD_LEVEL)? {
+                                    Some(r) => {
+                                        u.recompressed = Some(r);
+                                        Ok(Some(u))
+                                    }
+                                    None => Ok(None),
+                                }
+                            }
+                            d => Ok(d),
+                        });
                         let mut t = totals.lock().unwrap();
                         match done {
                             Err(e) => {
@@ -177,6 +217,9 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
                                     t.bytes.0 += u.bytes_before;
                                     t.bytes.1 += u.bytes_after;
                                 }
+                                if u.recompressed.is_some() {
+                                    t.recompressed += 1;
+                                }
                                 eprintln!(
                                     "{}",
                                     json!({"upgraded": hour_name(h * HOUR_MS), "cut": u.cut,
@@ -184,6 +227,9 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
                                     "blocks_bytes": [u.bytes_before, u.bytes_after],
                                     "wallet_file_bytes": u.wallet_file.as_ref().map(|w| w.bytes),
                                     "tx": u.tx,
+                                    "recompressed": u.recompressed.as_ref().map(|r| json!({
+                                        "blocks_bytes": [r.blocks_before, r.blocks_after],
+                                        "wallets_bytes": [r.wallets_before, r.wallets_after]})),
                                     "level": level, "seconds": t0.elapsed().as_secs_f64(),
                                     "done": i + 1, "todo": todo.len()})
                                 );
@@ -211,7 +257,7 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
         "{}",
         json!({"built": t.wallet_files, "bytes": t.wallet_bytes, "hours_cut": t.cut,
         "blocks_before_after": [t.blocks.0, t.blocks.1], "blocks_bytes_before_after": [t.bytes.0, t.bytes.1],
-        "already_current": current, "hours_changed_during_read": t.changed, "failed": t.failed,
+        "already_current": current, "hours_changed_during_read": t.changed, "hours_recompressed": t.recompressed, "failed": t.failed,
         "hours_remaining": remaining, "seconds": started.elapsed().as_secs_f64()})
     );
     drop(lock);
@@ -447,7 +493,7 @@ fn commit_blocks(db: &Connection, hour: i64, before: &HourRow, new: &NewBlocks) 
     Ok(true)
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Recompressed {
     pub blocks_before: u64,
     pub blocks_after: u64,
@@ -544,6 +590,8 @@ pub struct Upgraded {
     pub wallet_file: Option<wallet_file::Written>,
     /// `tx.t2` derived (from `sigs.bin` or `order.t2`).
     pub tx: Option<token_history::tx::TxStats>,
+    /// Cold hour rewritten inline at [`COLD_LEVEL`] ([`recompress_hour`]).
+    pub recompressed: Option<Recompressed>,
 }
 
 /// Whether an hour still has a block above `max_rows` rows.
@@ -733,6 +781,7 @@ pub fn upgrade_hour_with(
             bytes_after: offset,
             wallet_file: Some(w),
             tx: None,
+            recompressed: None,
         }))
     })();
     if !matches!(result, Ok(Some(_))) {
@@ -808,10 +857,18 @@ impl Background {
 /// while (`failures`), so it neither burns CPU every pass nor holds back the
 /// later hours. Waits for `drop-wallet-tables`: until then the store can go
 /// back to the previous binary, and the disk is busy with `build-wallet-files`.
+///
+/// Holds the `upgrade-hours` lock for the step: while an `upgrade-hours`
+/// runs (it converts cold hours itself, in parallel), the step does nothing,
+/// and an `upgrade-hours` starting meanwhile waits for the step's end. Never
+/// two rewrites of one hour at once.
 pub fn recompress_step(dir: &Path, db: &Connection, failures: &mut Failures) -> Result<bool> {
     if old_tables_present(db)? {
         return Ok(false);
     }
+    let Some(_lock) = try_upgrade_lock(dir)? else {
+        return Ok(false);
+    };
     let now = now_ms();
     let Some(hour) = next_cold_hour(db, now, &|h| failures.skip(h, now))? else {
         return Ok(false);
@@ -986,6 +1043,26 @@ pub fn try_upgrade_lock(dir: &Path) -> Result<Option<File>> {
         .write(true)
         .open(dir.join(UPGRADE_LOCK))?;
     Ok(f.try_lock().is_ok().then_some(f))
+}
+
+/// [`try_upgrade_lock`], retried every second for up to `secs` (a step of
+/// the collector's recompression takes a few minutes at most).
+fn wait_upgrade_lock(dir: &Path, secs: u64) -> Result<Option<File>> {
+    let deadline = Instant::now() + std::time::Duration::from_secs(secs);
+    let mut said = false;
+    loop {
+        if let Some(f) = try_upgrade_lock(dir)? {
+            return Ok(Some(f));
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        if !said {
+            eprintln!("{}", json!({"waiting_for": UPGRADE_LOCK}));
+            said = true;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
 }
 
 /// Removes what an interruption can leave behind (writer, at startup): the

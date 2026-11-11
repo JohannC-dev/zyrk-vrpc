@@ -2880,6 +2880,85 @@ mod storage_v2_tests {
     }
 
     #[test]
+    fn upgrade_hours_converts_old_cold_hours_inline_in_parallel_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        let hours = [base, base + 1, base + 2];
+        for (k, &h) in hours.iter().enumerate() {
+            add(
+                d,
+                &db,
+                &dict,
+                &mut persisted,
+                h,
+                &rows(h, 20 + 7 * k as u64, 0),
+            )?;
+        }
+        let since = base * HOUR_MS;
+        let pages = every_page(d, since)?;
+        let all = all_rows(d)?;
+        let revisions: Vec<_> = hours
+            .iter()
+            .map(|&h| Store::open(d)?.hour_revision(h))
+            .collect::<Result<_>>()?;
+        for &h in &hours {
+            make_legacy(d, &db, h)?;
+        }
+        let args = |v: &[&str]| Args(v.iter().map(|s| s.to_string()).collect());
+        // The collector's step in flight (lock held): upgrade-hours does not
+        // start beside it; while upgrade-hours runs, the step does nothing.
+        let lock = maintenance::try_upgrade_lock(d)?.unwrap();
+        assert!(maintenance::build_wallet_files(d, &args(&["--wait-lock-secs", "0"])).is_err());
+        let mut failures = maintenance::Failures::default();
+        assert!(!maintenance::recompress_step(d, &db, &mut failures)?);
+        drop(lock);
+        maintenance::build_wallet_files(d, &args(&["--workers", "3"]))?;
+        let s = Store::open(d)?;
+        for (&h, rev) in hours.iter().zip(&revisions) {
+            let plan = s.hour_files(h)?.unwrap();
+            assert!(
+                plan.row.blocks_file.starts_with(maintenance::COLD_PREFIX),
+                "{}",
+                plan.row.blocks_file
+            );
+            for b in &plan.blocks {
+                packed2::decode(&plan.raw_block(b)?)?;
+            }
+            let wf = wallet_file::current(&plan, d)?.unwrap();
+            assert!(wf.inline && wf.level == maintenance::COLD_LEVEL);
+            assert_eq!(&s.hour_revision(h)?, rev);
+        }
+        drop(s);
+        assert_eq!(all_rows(d)?, all);
+        assert_eq!(every_page(d, since)?, pages);
+        exact(d)?;
+        // Nothing left: neither the collector's step nor a second run
+        // changes a file.
+        let snapshot = || -> Result<Vec<String>> {
+            let mut v = Vec::new();
+            for &h in &hours {
+                for e in fs::read_dir(d.join("hours").join(hour_name(h * HOUR_MS)))? {
+                    let e = e?;
+                    v.push(format!(
+                        "{} {}",
+                        e.file_name().to_string_lossy(),
+                        e.metadata()?.len()
+                    ));
+                }
+            }
+            v.sort();
+            Ok(v)
+        };
+        let before = (snapshot()?, wallet_files(d)?);
+        assert!(!maintenance::recompress_step(d, &db, &mut failures)?);
+        maintenance::build_wallet_files(d, &args(&["--workers", "3"]))?;
+        assert_eq!((snapshot()?, wallet_files(d)?), before, "idempotent");
+        Ok(())
+    }
+
+    #[test]
     fn inline_frames_read_like_external_ones_and_old_cold_hours_migrate_once() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let d = dir.path();
@@ -4008,8 +4087,17 @@ mod storage_v2_tests {
             .open(d.join("live/build-wallet-files.lock"))?;
         held.lock()?;
         assert!(
-            maintenance::build_wallet_files(d, &args(&["history2", "build-wallet-files", "x"]))
-                .is_err()
+            maintenance::build_wallet_files(
+                d,
+                &args(&[
+                    "history2",
+                    "build-wallet-files",
+                    "x",
+                    "--wait-lock-secs",
+                    "0"
+                ])
+            )
+            .is_err()
         );
         Ok(())
     }
