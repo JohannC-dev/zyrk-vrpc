@@ -39,7 +39,7 @@ fn varint(b: &[u8], at: &mut usize) -> Option<u64> {
 /// The first two columns of a record, when both are integers.
 fn first_two_ints(record: &[u8]) -> Option<(i64, i64)> {
     let mut at = 0;
-    let header = varint(record, &mut at)? as usize;
+    let header = usize::try_from(varint(record, &mut at)?).ok()?;
     let t0 = varint(record, &mut at)?;
     let t1 = varint(record, &mut at)?;
     if at > header {
@@ -61,8 +61,9 @@ fn int(b: &[u8], at: &mut usize, t: u64) -> Option<i64> {
         6 => 8,
         _ => return None,
     };
-    let bytes = b.get(*at..*at + n)?;
-    *at += n;
+    let end = at.checked_add(n)?;
+    let bytes = b.get(*at..end)?;
+    *at = end;
     // Big-endian two's complement of `n` bytes.
     let mut v: i64 = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
     for &x in bytes {
@@ -82,19 +83,28 @@ fn children(page: &[u8], no: u32, keys: &[(i64, i64)]) -> Option<Vec<u32>> {
         0x02 => {}
         _ => return None,
     }
-    let u16_at = |i: usize| Some(u16::from_be_bytes(page.get(i..i + 2)?.try_into().ok()?));
-    let u32_at = |i: usize| Some(u32::from_be_bytes(page.get(i..i + 4)?.try_into().ok()?));
+    // Offsets come from the page: checked arithmetic throughout.
+    let u16_at = |i: usize| {
+        Some(u16::from_be_bytes(
+            page.get(i..i.checked_add(2)?)?.try_into().ok()?,
+        ))
+    };
+    let u32_at = |i: usize| {
+        Some(u32::from_be_bytes(
+            page.get(i..i.checked_add(4)?)?.try_into().ok()?,
+        ))
+    };
     let cells = u16_at(h + 3)? as usize;
     let right = u32_at(h + 8)?;
     // (key, left child) of each cell, in key order.
-    let mut seps = Vec::with_capacity(cells);
+    let mut seps = Vec::with_capacity(cells.min(page.len() / 2));
     for i in 0..cells {
-        let off = u16_at(h + 12 + 2 * i)? as usize;
+        let off = u16_at(h.checked_add(12)?.checked_add(i.checked_mul(2)?)?)? as usize;
         let left = u32_at(off)?;
-        let mut at = off + 4;
-        let len = varint(page, &mut at)? as usize;
+        let mut at = off.checked_add(4)?;
+        let len = usize::try_from(varint(page, &mut at)?).unwrap_or(usize::MAX);
         // The record's start is always local (overflow only cuts its end).
-        let record = page.get(at..(at + len).min(page.len()))?;
+        let record = page.get(at..at.saturating_add(len).min(page.len()))?;
         seps.push((first_two_ints(record)?, left));
     }
     // A lookup by `(hour, id)` seeks a prefix of the cells' records, which
@@ -126,12 +136,12 @@ pub fn prefetch(index: &File, page_size: u64, root: u32, keys: &[(i64, i64)]) ->
     keys.dedup();
     let len = index.metadata()?.len();
     let mut level = vec![root];
-    let mut read = 0;
+    let mut read: usize = 0;
     for _ in 0..MAX_DEPTH {
         level.sort_unstable();
         level.dedup();
-        level.retain(|&p| p >= 1 && (p as u64) * page_size <= len);
-        if level.is_empty() || read + level.len() > MAX_PAGES {
+        level.retain(|&p| p >= 1 && (p as u64).saturating_mul(page_size) <= len);
+        if level.is_empty() || read.saturating_add(level.len()) > MAX_PAGES {
             break;
         }
         let ranges: Vec<(u64, u64)> = level
@@ -290,6 +300,110 @@ mod tests {
             missed.is_empty(),
             "pages the batched lookup read that the walk did not: {missed:?}"
         );
+        Ok(())
+    }
+
+    /// An interior index page of one cell whose payload length is the
+    /// varint of nine 0xff bytes (u64::MAX): no overflow, no record.
+    #[test]
+    fn a_huge_payload_length_is_refused_without_overflow() {
+        let mut page = vec![0u8; 4096];
+        page[0] = 0x02;
+        page[3..5].copy_from_slice(&1u16.to_be_bytes());
+        page[8..12].copy_from_slice(&7u32.to_be_bytes());
+        // Cell pointer to 100: left child 5, then the payload length.
+        page[12..14].copy_from_slice(&100u16.to_be_bytes());
+        page[100..104].copy_from_slice(&5u32.to_be_bytes());
+        page[104..113].fill(0xff);
+        assert_eq!(children(&page, 2, &[(1, 1)]), None);
+        // Cell pointers past the page, integers past the record.
+        page[12..14].copy_from_slice(&u16::MAX.to_be_bytes());
+        assert_eq!(children(&page, 2, &[(1, 1)]), None);
+        let mut at = usize::MAX;
+        assert_eq!(int(&[1, 2], &mut at, 6), None);
+        assert_eq!(first_two_ints(&[0xff; 12]), None);
+    }
+
+    /// Small deterministic generator (xorshift).
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+    }
+
+    /// Random pages, and real index pages corrupted at random: never a
+    /// panic (overflow checks on in tests), never more than `MAX_PAGES`
+    /// read, and the walk ends.
+    #[test]
+    fn random_and_corrupted_pages_never_panic() -> Result<()> {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..20_000 {
+            let len = [0, 1, 13, 100, 512, 4096][rng.below(6) as usize];
+            let mut page: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+            if len > 0 && rng.below(2) == 0 {
+                page[0] = [0x02, 0x0a][rng.below(2) as usize];
+            }
+            let keys: Vec<(i64, i64)> = (0..rng.below(5))
+                .map(|_| (rng.next() as i64, rng.next() as i64))
+                .collect();
+            let _ = children(&page, 1 + rng.below(3) as u32, &keys);
+            let mut at = rng.below(len as u64 + 2) as usize;
+            let _ = varint(&page, &mut at);
+            let _ = first_two_ints(&page);
+        }
+        // A real `blocks` table, its pages corrupted.
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("index.sqlite");
+        {
+            let db = Connection::open(&path)?;
+            db.execute_batch(
+                "PRAGMA page_size=4096;
+                 CREATE TABLE blocks(hour INTEGER NOT NULL, id INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, rows INTEGER NOT NULL, row_start INTEGER NOT NULL, PRIMARY KEY(hour,id)) WITHOUT ROWID;",
+            )?;
+            let tx = db.unchecked_transaction()?;
+            for hour in 0..10i64 {
+                for id in 0..800i64 {
+                    tx.execute(
+                        "INSERT INTO blocks VALUES(?1,?2,?3,40000,2048,?4)",
+                        [hour, id, id * 40_000, id * 2048],
+                    )?;
+                }
+            }
+            tx.commit()?;
+        }
+        let root: u32 = Connection::open(&path)?.query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name='blocks'",
+            [],
+            |r| r.get(0),
+        )?;
+        let clean = std::fs::read(&path)?;
+        let keys: Vec<(i64, i64)> = (0..10).flat_map(|h| [(h, 1), (h, 700)]).collect();
+        let bad = dir.path().join("bad.sqlite");
+        for _ in 0..300 {
+            let mut b = clean.clone();
+            for _ in 0..1 + rng.below(40) {
+                let i = rng.below(b.len() as u64) as usize;
+                b[i] = match rng.below(3) {
+                    0 => 0xff,
+                    1 => 0,
+                    _ => rng.next() as u8,
+                };
+            }
+            std::fs::write(&bad, &b)?;
+            let f = File::open(&bad)?;
+            let pages = b.len() as u32 / 4096;
+            for r in [root, 1 + rng.below(pages as u64 + 3) as u32] {
+                let n = prefetch(&f, 4096, r, &keys)?;
+                assert!(n <= MAX_PAGES);
+            }
+        }
         Ok(())
     }
 
