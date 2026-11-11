@@ -42,7 +42,9 @@
 //! bounded (per stream, per caller, in all); beyond, they are refused and
 //! the reader sends them again on its next read, or never.
 //!
-//! The pool is started lazily, on the first cold read: in the sandbox, after
+//! The pool is started lazily, on the first cold read, and grows only while
+//! reads wait with no free thread, [`DEPTH`] threads at most (the hint thread
+//! starts on the first hint): in the sandbox, after
 //! seccomp, whose allow-list lets threads be created (`clone` with
 //! `CLONE_THREAD`, see `funrun-sandbox/src/isolation.rs`; `--probe` checks
 //! it). If threads cannot be created, reads fall back to the calling thread.
@@ -151,6 +153,7 @@ struct Grant {
 struct Ring {
     turn: VecDeque<u64>,
     waiting: HashMap<u64, VecDeque<Item>>,
+    len: usize,
 }
 
 impl Ring {
@@ -160,6 +163,7 @@ impl Ring {
             self.turn.push_back(caller);
         }
         q.push_back(item);
+        self.len += 1;
     }
     fn is_empty(&self) -> bool {
         self.turn.is_empty()
@@ -170,6 +174,7 @@ impl Ring {
         let caller = self.turn.pop_front()?;
         let q = self.waiting.get_mut(&caller).expect("caller in turn");
         let item = q.pop_front().expect("caller with work");
+        self.len -= 1;
         if q.is_empty() {
             self.waiting.remove(&caller);
         } else {
@@ -183,6 +188,11 @@ impl Ring {
 struct State {
     in_flight: usize,
     reads: Ring,
+    /// I/O threads started (lazily, as many as the reads waiting need, the
+    /// depth at most), waiting for work, and starting.
+    workers: usize,
+    idle: usize,
+    starting: usize,
     /// Most reads in flight at once so far (tests, measurements).
     peak: usize,
 }
@@ -324,18 +334,48 @@ impl Queue {
         self.depth
     }
 
-    /// Starts the I/O threads (one per slot); how many started.
+    /// Starts the first I/O thread; how many started (0 or 1). More start
+    /// when reads wait and no thread is free, the depth at most.
     pub fn start(&'static self) -> usize {
-        (0..self.depth)
-            .filter(|i| {
-                std::thread::Builder::new()
-                    .name(format!("read-queue-{i}"))
-                    // Jobs are a pread or a hint: no deep stacks.
-                    .stack_size(256 << 10)
-                    .spawn(move || self.serve())
-                    .is_ok()
-            })
-            .count()
+        let mut s = self.lock();
+        if s.workers == 0 {
+            self.spawn(&mut s);
+        }
+        s.workers
+    }
+
+    /// One more I/O thread; `false` when it cannot start.
+    fn spawn(&'static self, s: &mut State) -> bool {
+        let started = std::thread::Builder::new()
+            .name(format!("read-queue-{}", s.workers))
+            // Jobs are a pread: no deep stacks.
+            .stack_size(256 << 10)
+            .spawn(move || self.serve())
+            .is_ok();
+        if started {
+            s.workers += 1;
+            s.starting += 1;
+        }
+        started
+    }
+
+    /// Starts I/O threads while the reads waiting that a free slot lets run
+    /// outnumber the threads free to take them (the depth at most).
+    fn grow(&'static self, s: &mut State) {
+        let runnable = s
+            .reads
+            .len
+            .min(self.depth.saturating_sub(s.in_flight).max(1));
+        while s.idle + s.starting < runnable && s.workers < self.depth {
+            if !self.spawn(s) {
+                break;
+            }
+        }
+    }
+
+    /// I/O threads started so far.
+    pub fn threads(&self) -> usize {
+        self.lock().workers
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -345,6 +385,7 @@ impl Queue {
 
     /// The loop of an I/O thread: the next read when a slot is free.
     fn serve(&self) {
+        self.lock().starting -= 1;
         loop {
             let mut s = self.lock();
             let item = loop {
@@ -353,7 +394,9 @@ impl Queue {
                 {
                     break item;
                 }
+                s.idle += 1;
                 s = self.work.wait(s).unwrap_or_else(|e| e.into_inner());
+                s.idle -= 1;
             };
             s.in_flight += 1;
             s.peak = s.peak.max(s.in_flight);
@@ -385,7 +428,7 @@ impl Queue {
 
     /// Runs `read` on the calling thread once a slot is free (at once when
     /// none is free and nobody waits: no thread involved).
-    pub fn with_permit<T>(&self, read: impl FnOnce() -> T) -> T {
+    pub fn with_permit<T>(&'static self, read: impl FnOnce() -> T) -> T {
         let grant = {
             let mut s = self.lock();
             if s.in_flight < self.depth && s.reads.is_empty() {
@@ -395,6 +438,7 @@ impl Queue {
             } else {
                 let g = Arc::new(Grant::default());
                 s.reads.push(caller(), Item::Permit(g.clone()));
+                self.grow(&mut s);
                 Some(g)
             }
         };
@@ -420,7 +464,7 @@ impl Queue {
     /// every item ran (or was skipped after an error): `f` and the items may
     /// borrow from the caller.
     pub fn run_all<I: Send, T: Send>(
-        &self,
+        &'static self,
         items: Vec<I>,
         f: impl Fn(I) -> anyhow::Result<T> + Sync,
     ) -> anyhow::Result<Vec<T>> {
@@ -470,6 +514,7 @@ impl Queue {
                 let job: Job = unsafe { std::mem::transmute(job) };
                 s.reads.push(me, Item::Job(job));
             }
+            self.grow(&mut s);
             drop(s);
             for _ in 0..n.min(self.depth) {
                 self.work.notify_one();
@@ -936,8 +981,38 @@ mod tests {
 
     fn queue(depth: usize) -> &'static Queue {
         let q: &'static Queue = Box::leak(Box::new(Queue::new(depth)));
-        assert_eq!(q.start(), depth);
+        assert_eq!(q.start(), 1);
         q
+    }
+
+    #[test]
+    fn io_threads_start_as_reads_need_them() {
+        let q = queue(6);
+        assert_eq!(q.threads(), 1);
+        // Inline reads and one job at a time: one thread is enough.
+        for _ in 0..20 {
+            q.with_permit(|| ());
+            q.run_all(vec![1], Ok).unwrap();
+        }
+        assert_eq!(q.threads(), 1);
+        // Batches of 3, then of 40: as many threads as can run, the depth at most.
+        q.run_all((0..3).collect(), |_| {
+            std::thread::sleep(Duration::from_millis(5));
+            Ok(())
+        })
+        .unwrap();
+        assert!(q.threads() <= 3, "{}", q.threads());
+        q.run_all((0..40).collect(), |_| {
+            std::thread::sleep(Duration::from_millis(2));
+            Ok(())
+        })
+        .unwrap();
+        assert!(q.threads() <= 6);
+        // Hints start their own thread, once.
+        let before = q.threads();
+        assert!(q.hint(|| ()));
+        assert!(q.hint(|| ()));
+        assert_eq!(q.threads(), before);
     }
 
     /// Counts jobs running at once.
