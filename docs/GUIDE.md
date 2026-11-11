@@ -209,7 +209,8 @@ Base `/v1/functions/`, même authentification :
 | --- | --- |
 | `PUT programs/{prog}` `{code, force}` | déployer (code = bundle produit par `zyrk build`) |
 | `POST programs/{prog}/invoke` `{function, args, onComplete?, requestId}` | lancer → `{id}` |
-| `GET executions/{id}` | statut : `queued`, `running`, `continued`, `succeeded`, `failed`, `cancelled`, `expired`, `acknowledged` |
+| `GET executions/{id}` | statut : `queued`, `running`, `continued`, `succeeded`, `failed`, `cancelled`, `expired`, `acknowledged` ; avec `?waitMs=N` (≤ 10 000), répond dès que l'exécution se termine ou continue (voir FUNCTIONS.md, « Attente longue ») |
+| `POST executions/wait` `{ids, waitMs}` | jusqu'à 100 exécutions d'un coup, répond dès que l'une se termine |
 | `POST executions/{id}/ack` | acquitter un résultat |
 | `POST executions/{id}/cancel` | annuler |
 
