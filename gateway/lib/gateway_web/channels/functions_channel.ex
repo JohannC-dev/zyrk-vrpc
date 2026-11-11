@@ -100,6 +100,29 @@ defmodule GatewayWeb.FunctionsChannel do
     end
   end
 
+  # A page of our account at another cursor: the poller's view of this
+  # socket and ours differ. Never pushed; the socket subscribes again from
+  # its own cursor, so that it cannot stay behind unanswered.
+  def handle_info({:functions_page, account, _, _}, %{assigns: %{poller: ref}} = socket)
+      when account == socket.assigns.key.account_id and is_reference(ref) do
+    a = socket.assigns
+
+    case FunctionsPoller.subscribe(
+           a.key.account_id,
+           socket.transport_pid,
+           a.cursor,
+           a.failures,
+           max(a.due - now(), 0)
+         ) do
+      {:ok, poller} ->
+        Process.demonitor(ref, [:flush])
+        {:noreply, assign(socket, poller: Process.monitor(poller))}
+
+      {:error, _} ->
+        {:noreply, socket}
+    end
+  end
+
   # Anything else (a stale answer, another account's tag) is never pushed.
   def handle_info(_, socket), do: {:noreply, socket}
 

@@ -37,6 +37,9 @@ defmodule Gateway.FunctionsPoller do
   @supervisor Gateway.FunctionsPollerSupervisor
   @tasks Gateway.FunctionsTasks
   @page 50
+  # Longest a request may take: above Req's connect (30 s) and receive (5 s)
+  # timeouts, so only a request that would otherwise never end is cut.
+  @deadline 40_000
 
   @doc "The poller of `account`, if running."
   def whereis(account) do
@@ -126,7 +129,14 @@ defmodule Gateway.FunctionsPoller do
   end
 
   @impl true
-  def handle_info(:tick, s) do
+  # Only the current timer's tick counts: a cancelled timer's message may
+  # already sit in the mailbox, and acting on it would orphan the live timer.
+  def handle_info({:tick, token}, %{timer: {_, current}} = s) when token != current,
+    do: {:noreply, s}
+
+  def handle_info({:tick, _}, %{timer: nil} = s), do: {:noreply, s}
+
+  def handle_info({:tick, _}, s) do
     now = now()
     due = for {pid, sub} <- s.subs, is_nil(sub.waiting), sub.due <= now, do: pid
 
@@ -160,6 +170,15 @@ defmodule Gateway.FunctionsPoller do
   def handle_info({:DOWN, ref, :process, _, _}, s) when is_map_key(s.inflight, ref),
     do: {:noreply, schedule(answered(s, ref, :error))}
 
+  # A request that never ends (a connection that stalls or trickles) is
+  # failed for the subscribers waiting on it, so that it cannot hold them,
+  # and the account's checks, forever.
+  def handle_info({:deadline, ref}, s) when is_map_key(s.inflight, ref) do
+    Process.demonitor(ref, [:flush])
+    Task.Supervisor.terminate_child(@tasks, s.inflight[ref].pid)
+    {:noreply, schedule(answered(s, ref, :error))}
+  end
+
   def handle_info({:DOWN, ref, :process, pid, _}, s) do
     case s.subs do
       %{^pid => %{ref: ^ref}} -> stop_if_empty(schedule(%{s | subs: Map.delete(s.subs, pid)}))
@@ -181,10 +200,12 @@ defmodule Gateway.FunctionsPoller do
         account = s.account
         cursor = sub.cursor
         task = Task.Supervisor.async_nolink(@tasks, fn -> fetch(account, cursor) end)
+        Process.send_after(self(), {:deadline, task.ref}, @deadline)
 
         %{
           s
-          | inflight: Map.put(s.inflight, task.ref, %{cursor: cursor, started: now}),
+          | inflight:
+              Map.put(s.inflight, task.ref, %{cursor: cursor, started: now, pid: task.pid}),
             subs: Map.put(s.subs, pid, %{sub | waiting: task.ref})
         }
     end
@@ -230,11 +251,16 @@ defmodule Gateway.FunctionsPoller do
   end
 
   defp schedule(s) do
-    if s.timer, do: Process.cancel_timer(s.timer)
+    with {timer, _} <- s.timer, do: Process.cancel_timer(timer)
 
     case for {_, sub} <- s.subs, is_nil(sub.waiting), do: sub.due do
-      [] -> %{s | timer: nil}
-      dues -> %{s | timer: Process.send_after(self(), :tick, max(Enum.min(dues) - now(), 0))}
+      [] ->
+        %{s | timer: nil}
+
+      dues ->
+        token = make_ref()
+        timer = Process.send_after(self(), {:tick, token}, max(Enum.min(dues) - now(), 0))
+        %{s | timer: {timer, token}}
     end
   end
 
