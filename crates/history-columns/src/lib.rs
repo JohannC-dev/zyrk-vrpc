@@ -201,6 +201,11 @@ pub struct ColumnsReader {
     options: ReadOptions,
     /// Each caller's read in progress ([`ReadOptions::read_ahead`]).
     ahead: ahead::Callers,
+    /// Blocks planned per window at most (`sealed::PLANNED_BLOCKS`; lowered
+    /// by tests).
+    planned_blocks: usize,
+    /// Window plans made so far (tests, measurements).
+    window_plans: std::sync::atomic::AtomicU64,
     _ticker: Option<Ticker>,
 }
 
@@ -242,6 +247,8 @@ impl ColumnsReader {
             pool: Mutex::new(Vec::new()),
             options: ReadOptions::from_env(),
             ahead: ahead::Callers::default(),
+            planned_blocks: sealed::PLANNED_BLOCKS,
+            window_plans: Default::default(),
             _ticker: ticker,
         };
         // Fail early on a directory that is not a THP2 store.
@@ -258,6 +265,19 @@ impl ColumnsReader {
 
     pub fn options(&self) -> &ReadOptions {
         &self.options
+    }
+
+    /// This reader with at most `n` blocks planned per window (tests).
+    #[doc(hidden)]
+    pub fn with_planned_blocks(mut self, n: usize) -> Self {
+        self.planned_blocks = n.max(1);
+        self
+    }
+
+    /// Window plans made so far (tests, measurements).
+    #[doc(hidden)]
+    pub fn window_plans(&self) -> u64 {
+        self.window_plans.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Starts recording the hours read ahead (tests, measurements).
@@ -645,8 +665,11 @@ impl ColumnsReader {
                     (scan.0, end),
                     hours,
                     c.postings.as_ref(),
+                    self.planned_blocks,
                 )?;
                 c.located = false;
+                self.window_plans
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
         Ok(Plan {

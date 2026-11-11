@@ -161,6 +161,9 @@ pub(crate) struct WindowPlan {
     /// A token's block ids of each planned hour whose locations are still to
     /// be read ([`WindowPlan::locate`]).
     pending: Vec<(i64, BTreeSet<u32>)>,
+    /// When the block cap ended this plan before its hours: the first
+    /// planned hour (a plan from it or later is cut the same way or sooner).
+    capped: Option<i64>,
 }
 
 impl WindowPlan {
@@ -177,9 +180,11 @@ impl WindowPlan {
     }
 
     /// Whether this plan holds, from `hour`, `hours` planned hours or every
-    /// hour up to `end`.
+    /// hour up to `end`, or as many as its block cap let it hold (a plan of
+    /// the same read from `hour` would hold no more).
     pub(crate) fn reaches(&self, hour: i64, hours: usize, end: i64) -> bool {
         self.last >= end
+            || self.capped.is_some_and(|from| from <= hour)
             || if self.wallet {
                 self.rows.range(hour..).count() >= hours
             } else {
@@ -204,6 +209,7 @@ impl WindowPlan {
         scan: (i64, i64),
         hours: &[i64],
         postings: Option<&TokenPostings>,
+        cap: usize,
     ) -> Result<Option<WindowPlan>> {
         if hours.is_empty() {
             return Ok(None);
@@ -213,6 +219,7 @@ impl WindowPlan {
         // A token's block ids of each planned hour (its postings).
         let mut per_hour: Vec<(i64, BTreeSet<u32>)> = Vec::new();
         let mut planned = 0;
+        let mut capped = None;
         if !wallet {
             let postings = postings.context("token postings")?;
             for &h in hours {
@@ -221,8 +228,9 @@ impl WindowPlan {
                     last = h - 1;
                     break;
                 };
-                if planned > 0 && planned + ids.len() > PLANNED_BLOCKS {
+                if planned > 0 && planned + ids.len() > cap {
                     last = h - 1;
+                    capped = per_hour.first().map(|p| p.0);
                     break;
                 }
                 planned += ids.len();
@@ -239,6 +247,7 @@ impl WindowPlan {
             rows: BTreeMap::new(),
             blocks: HashMap::new(),
             pending: per_hour,
+            capped,
         }))
     }
 

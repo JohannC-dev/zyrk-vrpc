@@ -316,3 +316,45 @@ fn interleaved_token_reads_are_each_read_ahead_from_their_second_hour() -> Resul
     }
     Ok(())
 }
+
+#[test]
+fn a_plan_cut_by_its_block_cap_is_kept_until_the_read_passes_it() -> Result<()> {
+    let built = store()?;
+    let dir = built.dir.path();
+    let token = Scope::Token(mint());
+    let blocks_per_hour = {
+        let probe = reader(dir, None)?.with_planned_blocks(1);
+        read(&probe, window(&token, H0 + HOURS), None);
+        // A cap of one block plans one hour at a time.
+        assert_eq!(probe.window_plans(), HOURS as u64);
+        let db = rusqlite::Connection::open(dir.join("index.sqlite"))?;
+        db.query_row(
+            "SELECT max(c) FROM (SELECT count(*) AS c FROM blocks GROUP BY hour)",
+            [],
+            |r| r.get::<_, i64>(0),
+        )? as usize
+    };
+    assert!(blocks_per_hour > 1);
+    // A cap of about 3 hours of blocks, under the 5 hours a read ahead plans:
+    // planned again when the read passes the plan, not at every hour.
+    let off = ColumnsReader::open(dir, Live::Off)?.with_options(ReadOptions {
+        window_plan: false,
+        index_prefetch: false,
+        read_ahead: None,
+    });
+    for ahead in [Some(ReadAhead::default()), None] {
+        let capped = reader(dir, ahead)?.with_planned_blocks(3 * blocks_per_hour);
+        let got = read(&capped, window(&token, H0 + HOURS), None);
+        assert_eq!(got.len(), HOURS as usize);
+        assert!(
+            capped.window_plans() <= HOURS as u64 / 2,
+            "{} plans for {HOURS} hours",
+            capped.window_plans()
+        );
+        assert_eq!(
+            exact(Ok(got)),
+            exact(batches(&off, window(&token, H0 + HOURS)))
+        );
+    }
+    Ok(())
+}
