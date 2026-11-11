@@ -312,7 +312,8 @@ impl Store {
             -- not used at its last commit (`policy::charge_output`); given
             -- back by its record, or at restart (Store::refund_output_holds).
             CREATE TABLE IF NOT EXISTS output_holds(job TEXT PRIMARY KEY, account TEXT NOT NULL,
-              workflow TEXT NOT NULL, bytes INTEGER NOT NULL, at_output INTEGER NOT NULL);
+              workflow TEXT NOT NULL, bytes INTEGER NOT NULL, at_output INTEGER NOT NULL,
+              attempt INTEGER NOT NULL DEFAULT 0);
             -- Sum of every account's measurements per day (schema 4).
             CREATE TABLE IF NOT EXISTS measurement_days(day TEXT PRIMARY KEY,
               attempts INTEGER NOT NULL DEFAULT 0, cpu REAL NOT NULL DEFAULT 0, wall REAL NOT NULL DEFAULT 0,
@@ -530,15 +531,16 @@ impl Store {
                 .execute("DELETE FROM output_holds WHERE job=?", params![job.id])?;
         } else {
             self.conn.execute(
-                "INSERT INTO output_holds(job,account,workflow,bytes,at_output) VALUES(?,?,?,?,?)
+                "INSERT INTO output_holds(job,account,workflow,bytes,at_output,attempt) VALUES(?,?,?,?,?,?)
                  ON CONFLICT(job) DO UPDATE SET workflow=excluded.workflow, bytes=excluded.bytes,
-                   at_output=excluded.at_output",
+                   at_output=excluded.at_output, attempt=excluded.attempt",
                 params![
                     job.id,
                     job.account,
                     job.workflow,
                     bytes as i64,
-                    at_output as i64
+                    at_output as i64,
+                    job.attempt
                 ],
             )?;
         }
@@ -564,22 +566,38 @@ impl Store {
     /// since then and saved with its usage (`ctx.emit`, webhooks) is kept.
     /// Logs since then died with the process, and so is their charge.
     /// Reservations of this process' own running attempts stay.
+    ///
+    /// The saved usage only tells what the attempt that reserved used: when
+    /// the job has moved on to another attempt since (a binary that does not
+    /// know this table ran in between and retried it), its usage is the
+    /// retry's, already charged in full, and the whole reservation goes back.
     pub fn refund_output_holds(&self) -> Result<()> {
-        let rows: Vec<(String, String, String, i64, i64)> = {
+        let rows: Vec<(String, String, String, i64, i64, u32)> = {
             let mut stmt = self
                 .conn
-                .prepare("SELECT job,account,workflow,bytes,at_output FROM output_holds")?;
+                .prepare("SELECT job,account,workflow,bytes,at_output,attempt FROM output_holds")?;
             stmt.query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })?
             .collect::<rusqlite::Result<_>>()?
         };
-        for (id, account, workflow, bytes, at_output) in rows {
+        for (id, account, workflow, bytes, at_output, attempt) in rows {
             if self.output_holds.borrow().contains_key(&id) {
                 continue;
             }
-            let saved = self.job(&account, &id)?.map_or(0, |j| j.usage.output_bytes);
-            let used = saved.saturating_sub(at_output as u64);
+            let used = match self.job(&account, &id)? {
+                Some(job) if job.attempt == attempt => {
+                    job.usage.output_bytes.saturating_sub(at_output as u64)
+                }
+                _ => 0,
+            };
             let refund = (bytes as u64).saturating_sub(used);
             self.conn.execute(
                 "UPDATE workflows SET outputs=MAX(outputs-?,0) WHERE id=?",

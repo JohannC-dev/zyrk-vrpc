@@ -531,6 +531,41 @@ mod tests {
     }
 
     #[test]
+    fn a_reservation_left_through_a_retry_by_an_older_binary_is_given_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.sqlite");
+        let options = Options::default();
+        let db = Db::open(&path).unwrap();
+        let mut a = Running::new("a");
+        db.tx(|s| s.put_job(&a.job)).unwrap();
+        a.charge(&db, &options, 100);
+        let block = output_block(options.exec.output_bytes);
+        assert_eq!(stored(&db), 100 + block);
+        drop(db);
+        // A binary that does not know `output_holds` restarts and retries
+        // the job: no refund, the retry's output charged call by call.
+        let db = Db::open(&path).unwrap();
+        db.tx(|s| {
+            s.charge_workflow(
+                &a.job,
+                &Charge {
+                    output_bytes: 5000,
+                    ..Charge::default()
+                },
+            )?;
+            let mut retried = a.job.clone();
+            retried.attempt += 1;
+            retried.usage.output_bytes = 5000;
+            s.put_job(&retried)
+        })
+        .unwrap();
+        drop(db);
+        let db = Db::open(&path).unwrap();
+        db.tx(|s| s.refund_output_holds()).unwrap();
+        assert_eq!(stored(&db), 100 + 5000);
+    }
+
+    #[test]
     fn a_parent_and_seven_children_run_at_once() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("f.sqlite")).unwrap();

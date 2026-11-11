@@ -236,7 +236,8 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
         return Ok(reply(200, json!({"status": "alive"})));
     }
     if path == ["health", "ready"] {
-        return Ok(match api.engine.db.read(|s| s.programs(Some(""))) {
+        // A write transaction on purpose: ready means the store takes writes.
+        return Ok(match api.engine.db.tx(|s| s.programs(Some(""))) {
             Ok(_) => reply(200, json!({"status": "ready"})),
             Err(_) => reply(503, json!({"status": "unavailable"})),
         });
