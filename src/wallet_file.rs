@@ -689,11 +689,18 @@ impl WalletFile {
     pub fn all(&self) -> Result<Vec<(u32, Postings)>> {
         let mut v = Vec::new();
         for k in 0..self.chunks.len() {
-            self.walk(k, &mut |w, read| {
-                v.push((w, read()?));
-                Ok(false)
-            })?;
+            v.extend(self.chunk_postings(k)?);
         }
+        Ok(v)
+    }
+
+    /// The wallets of directory chunk `k` with their entries, in id order.
+    fn chunk_postings(&self, k: usize) -> Result<Vec<(u32, Postings)>> {
+        let mut v = Vec::new();
+        self.walk(k, &mut |w, read| {
+            v.push((w, read()?));
+            Ok(false)
+        })?;
         Ok(v)
     }
 
@@ -781,7 +788,8 @@ fn rewrite(
         copied: wf.copied,
         ..Default::default()
     };
-    let mut rows = Vec::with_capacity(wf.frames.len());
+    // One frame at a time: an hour holds about a million copied rows, and
+    // all of them decoded at once took gigabytes.
     for i in 0..wf.frames.len() {
         let values = packed2::decode_with(&wf.frame(i as u32)?, external)?;
         let mut uses_ids = false;
@@ -790,9 +798,9 @@ fn rewrite(
             uses_ids |= id.is_some();
             id
         })?;
+        drop(values);
         inline &= !uses_ids;
         let c = zc.compress(&frame)?;
-        rows.push(values);
         out.write_all(&c)?;
         frames.push((offset, c.len() as u32));
         offset += c.len() as u64;
@@ -819,15 +827,27 @@ fn rewrite(
     f.sync_all()?;
     let new = f.metadata()?.len();
     drop(f);
-    // Same content: check it before replacing the file.
+    // Same content: check it before replacing the file, chunk by chunk and
+    // frame by frame (each old frame decoded again) to keep memory bounded.
     let back = WalletFile::open(&tmp)?;
     ensure!(
-        back.revision == wf.revision && back.all()? == wf.all()?,
+        back.revision == wf.revision
+            && (back.wallets, back.entries, back.copied) == (wf.wallets, wf.entries, wf.copied)
+            && back.chunks.len() == wf.chunks.len()
+            && back.frames.len() == wf.frames.len(),
         "recompressed wallet file differs"
     );
-    for (i, want) in rows.iter().enumerate() {
+    for k in 0..wf.chunks.len() {
         ensure!(
-            &packed2::decode_with(&back.frame(i as u32)?, external)? == want,
+            (back.chunks[k].0, back.chunks[k].1) == (wf.chunks[k].0, wf.chunks[k].1)
+                && back.chunk_postings(k)? == wf.chunk_postings(k)?,
+            "recompressed wallet file differs"
+        );
+    }
+    for i in 0..wf.frames.len() as u32 {
+        ensure!(
+            packed2::decode_with(&back.frame(i)?, external)?
+                == packed2::decode_with(&wf.frame(i)?, external)?,
             "recompressed wallet frame differs"
         );
     }
@@ -1026,6 +1046,91 @@ mod tests {
             1,
         )?;
         Ok(f)
+    }
+
+    fn address(tag: u8, i: u32) -> String {
+        let mut k = [tag; 32];
+        k[..4].copy_from_slice(&i.to_le_bytes());
+        bs58::encode(k).into_string()
+    }
+
+    /// A wallet file of `rows` rows over `wallets` wallets (each traded by
+    /// one of them, in turn), every wallet active: all rows are copied.
+    fn synthetic(path: &Path, wallets: u32, rows: u32) -> Result<Written> {
+        let hour = 490_000;
+        let mut b = Builder::new(&path.with_extension("spill"), hour)?;
+        let mut ids = HashMap::new();
+        for n in 0..rows {
+            let w = address(1, n % wallets);
+            let row = serde_json::json!({
+                "mint": address(2, n % 7),
+                "signature": format!("sig{n}"),
+                "timestamp": hour * 3_600_000 + n as i64,
+                "_archiveLine": n,
+                "action": "buy",
+                "txSigner": w,
+                "tokenAmount": (n * 1000).to_string(),
+                "quoteAmount": n.to_string(),
+                "priceSol": 1.5e-7,
+                "breakdown": [{"action": "buy", "trader": w, "tokenAmount": "1", "quoteAmount": "2"}],
+            });
+            let next = ids.len() as u32;
+            b.add(n / 64, n % 64, &row, &row, &mut |t| {
+                Ok(*ids.entry(t.to_owned()).or_insert(next))
+            })?;
+        }
+        b.finish(path, &[7; 32], 1)
+    }
+
+    /// Every copied row of the file, frame by frame.
+    fn copied_rows(wf: &WalletFile) -> Result<Vec<Vec<Value>>> {
+        let none = |e: u32| -> Result<String> { bail!("global id {e}") };
+        (0..wf.frame_count() as u32)
+            .map(|i| packed2::decode_with(&wf.frame(i)?, &none))
+            .collect()
+    }
+
+    #[test]
+    fn recompress_of_a_multi_frame_legacy_file_keeps_every_row() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let src = dir.path().join("src.t2");
+        // Three full frames and a partial one, over several directory chunks.
+        let rows = 3 * FRAME_ROWS as u32 + 100;
+        let w = synthetic(&src, 150, rows)?;
+        assert_eq!((w.copied, w.frames), (rows as u64, 4));
+        let built = WalletFile::open(&src)?;
+        assert!(built.inline && built.chunks.len() > 1);
+        let want = copied_rows(&built)?;
+        assert_eq!(want.iter().map(Vec::len).sum::<usize>(), rows as usize);
+
+        // Older encoding: wallet `i` named by global id `i`.
+        let mut ids = |k: &[u8; 32]| {
+            (k[4..] == [1; 28]).then(|| u32::from_le_bytes(k[..4].try_into().unwrap()))
+        };
+        let external = |e: u32| -> Result<String> { Ok(address(1, e)) };
+        let legacy = dir.path().join("legacy.t2");
+        legacy_copy(&src, &legacy, &mut ids, &external)?;
+        let old = WalletFile::open(&legacy)?;
+        assert!(!old.inline && copied_rows(&old).is_err());
+
+        let out = dir.path().join("out.t2");
+        let (before, after) = recompress(&legacy, &out, 3, &external)?;
+        assert_eq!(before, fs::metadata(&legacy)?.len());
+        assert_eq!(after, fs::metadata(&out)?.len());
+        assert!(!out.with_extension("t2.tmp").exists());
+        let new = WalletFile::open(&out)?;
+        assert!(new.inline && new.level == 3);
+        assert_eq!(new.revision(), built.revision());
+        assert_eq!(new.all()?, built.all()?);
+        assert_eq!(copied_rows(&new)?, want);
+        // The source is left as it was.
+        assert!(!WalletFile::open(&legacy)?.inline);
+
+        // A global id that no longer resolves: refused, nothing installed.
+        let missing = dir.path().join("missing.t2");
+        assert!(recompress(&legacy, &missing, 3, &|e| bail!("global id {e}")).is_err());
+        assert!(!missing.exists());
+        Ok(())
     }
 
     #[test]
