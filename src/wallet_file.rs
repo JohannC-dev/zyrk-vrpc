@@ -511,7 +511,7 @@ impl WalletFile {
         // (a cold open waits on the disk once, not twice).
         let tail_len = len.min(TAIL);
         let mut tail = vec![0u8; tail_len as usize];
-        file.read_exact_at(&mut tail, len - tail_len)?;
+        crate::pread::read_exact_at(&file, &mut tail, len - tail_len)?;
         let f: [u8; FOOTER] = tail[tail.len() - FOOTER..].try_into().unwrap();
         ensure!(&f[48..52] == MAGIC, "not a wallet file");
         let u32_at = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().unwrap());
@@ -534,7 +534,7 @@ impl WalletFile {
             tail[at..at + size].to_vec()
         } else {
             let mut t = vec![0u8; size];
-            file.read_exact_at(&mut t, table)?;
+            crate::pread::read_exact_at(&file, &mut t, table)?;
             t
         };
         let rd32 = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
@@ -593,7 +593,7 @@ impl WalletFile {
     fn chunk(&self, k: usize) -> Result<Vec<u8>> {
         let (_, _, off, len) = self.chunks[k];
         let mut c = vec![0u8; len as usize];
-        self.file.read_exact_at(&mut c, off)?;
+        crate::pread::read_exact_at(&self.file, &mut c, off)?;
         crate::thp2::decompress_within(&c, PART_LIMIT as u64)
     }
 

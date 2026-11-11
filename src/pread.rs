@@ -7,9 +7,16 @@
 //! (`preadv2(RWF_NOWAIT)`): a warm read ends there, on the calling thread.
 //! What the cache misses is hinted to the kernel (`POSIX_FADV_WILLNEED`,
 //! asynchronous readahead of every missing run at once) and read with
-//! blocking preads: inline for one run, with at most [`IN_FLIGHT`] in flight
-//! for several. Memory stays bounded by what was asked for (plus the gaps
-//! bridged between coalesced ranges).
+//! blocking preads: inline for one run, overlapped for several. Memory stays
+//! bounded by what was asked for (plus the gaps bridged between coalesced
+//! ranges).
+//!
+//! Blocking reads go through the process-wide fair queue of
+//! [`crate::read_queue`] (`TOKEN_HISTORY_READ_DEPTH` in flight at most for
+//! the whole process, default 8, callers served round robin): a single run
+//! is read inline once the queue gives it a slot, several by the queue's I/O
+//! threads. With `TOKEN_HISTORY_READ_QUEUE=off` (or when no I/O thread can be
+//! started), each batch starts its own threads instead, [`IN_FLIGHT`] at most.
 use anyhow::{Result, ensure};
 use std::{
     fs::File,
@@ -21,7 +28,7 @@ use std::{
     },
 };
 
-/// Preads in flight at most.
+/// Preads in flight at most per batch, without the queue.
 pub const IN_FLIGHT: usize = 8;
 /// Bytes of a gap that a run still spans (read and dropped) rather than split.
 pub const GAP: u64 = 16 << 10;
@@ -41,6 +48,14 @@ pub fn will_need(file: &File, offset: u64, len: u64) {
             );
         }
     }
+}
+
+/// Readahead of `ranges` of `file`, sent later by the queue's I/O threads
+/// (served when no read waits, fair between callers): nothing is read, and
+/// the calling thread only queues it. `false` when not sent (queue off,
+/// or this caller's hints already at their bound).
+pub fn will_need_later(job: impl FnOnce() + Send + 'static) -> bool {
+    crate::read_queue::Queue::global().is_some_and(|q| q.hint(job))
 }
 
 /// Reads into `buf` the bytes at `offset` the page cache holds, without
@@ -90,9 +105,33 @@ thread_local! {
     static FANOUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// `f` of each item, with up to [`IN_FLIGHT`] at once; results in order.
-/// One item is run inline.
+/// `f` of each blocking read, through the process-wide queue; results in
+/// order. One read is run inline (once the queue gives it a slot).
 fn overlapped<I: Send, T: Send>(
+    items: Vec<I>,
+    f: impl Fn(I) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let n = items.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    #[cfg(test)]
+    if n > 1 {
+        FANOUTS.with(|c| c.set(c.get() + 1));
+    }
+    match crate::read_queue::Queue::global() {
+        Some(q) if n == 1 => {
+            let item = items.into_iter().next().expect("one item");
+            Ok(vec![q.with_permit(|| f(item))?])
+        }
+        Some(q) => q.run_all(items, f),
+        None => per_batch_threads(items, f),
+    }
+}
+
+/// [`overlapped`] without the queue: up to [`IN_FLIGHT`] threads of this
+/// batch's own (one item inline; inline too when no thread can start).
+fn per_batch_threads<I: Send, T: Send>(
     items: Vec<I>,
     f: impl Fn(I) -> Result<T> + Sync,
 ) -> Result<Vec<T>> {
@@ -100,30 +139,34 @@ fn overlapped<I: Send, T: Send>(
     if n <= 1 {
         return items.into_iter().map(f).collect();
     }
-    #[cfg(test)]
-    FANOUTS.with(|c| c.set(c.get() + 1));
     let slots: Vec<Mutex<Option<I>>> = items.into_iter().map(|i| Mutex::new(Some(i))).collect();
     let next = AtomicUsize::new(0);
     let parts: Vec<Result<Vec<(usize, T)>>> = std::thread::scope(|s| {
+        let work = || {
+            let mut out = Vec::new();
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n {
+                    return Ok(out);
+                }
+                let item = slots[i].lock().unwrap().take().expect("item taken once");
+                out.push((i, f(item)?));
+            }
+        };
         let handles: Vec<_> = (0..n.min(IN_FLIGHT))
-            .map(|_| {
-                s.spawn(|| {
-                    let mut out = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= n {
-                            return Ok(out);
-                        }
-                        let item = slots[i].lock().unwrap().take().expect("item taken once");
-                        out.push((i, f(item)?));
-                    }
-                })
-            })
+            .map_while(|_| std::thread::Builder::new().spawn_scoped(s, work).ok())
             .collect();
-        handles
-            .into_iter()
-            .map(|h| h.join().expect("pread worker panicked"))
-            .collect()
+        // No thread could start: read here.
+        let mut parts: Vec<Result<Vec<(usize, T)>>> = Vec::new();
+        if handles.is_empty() {
+            parts.push(work());
+        }
+        parts.extend(
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("pread worker panicked")),
+        );
+        parts
     });
     let mut all: Vec<Option<T>> = (0..n).map(|_| None).collect();
     for p in parts {
@@ -164,6 +207,22 @@ fn fetch(reads: &[(&File, u64, u64)]) -> Result<Vec<Vec<u8>>> {
         bufs[k] = b;
     }
     Ok(bufs)
+}
+
+/// `file.read_exact_at(buf, offset)` as the batches read: from the page
+/// cache first, without waiting; what it misses read blocking on the calling
+/// thread once the queue gives it a slot (no hint: a single read).
+pub fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+    let done = from_cache(file, buf, offset);
+    if done == buf.len() {
+        return Ok(());
+    }
+    let rest = &mut buf[done..];
+    let at = offset + done as u64;
+    match crate::read_queue::Queue::global() {
+        Some(q) => q.with_permit(|| file.read_exact_at(rest, at)),
+        None => file.read_exact_at(rest, at),
+    }
 }
 
 /// Ranges of one file to read together; ranges closer than `gap` bytes are
@@ -582,6 +641,51 @@ mod tests {
         assert!(read_ranges(f.as_file(), &ranges).is_err());
         ranges.remove(7);
         assert!(read_ranges(f.as_file(), &ranges).is_ok());
+    }
+
+    #[test]
+    fn without_the_queue_batches_read_alike() -> Result<()> {
+        let (f, d) = file(2 << 20);
+        let items: Vec<(u64, u64)> = (0..40u64).map(|k| (k * 50_000 + k, 1 + k * 97)).collect();
+        let read = |(o, l): (u64, u64)| {
+            let mut b = vec![0; l as usize];
+            f.as_file().read_exact_at(&mut b, o)?;
+            Ok(b)
+        };
+        let queued = overlapped(items.clone(), read)?;
+        let own = per_batch_threads(items.clone(), read)?;
+        assert_eq!(queued, own);
+        for (&(o, l), b) in items.iter().zip(&own) {
+            assert_eq!(&d[o as usize..(o + l) as usize], &b[..]);
+        }
+        assert!(per_batch_threads(vec![(2 << 20, 1)], read).is_err());
+        assert!(per_batch_threads(Vec::new(), read)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_cold_readers_share_the_process_depth() -> Result<()> {
+        let Some(q) = crate::read_queue::Queue::global() else {
+            return Ok(());
+        };
+        let files: Vec<_> = (0..6).map(|_| file(3 << 20)).collect();
+        std::thread::scope(|s| {
+            for (f, d) in &files {
+                s.spawn(move || {
+                    for round in 0..3u64 {
+                        evict(f.as_file());
+                        let ranges: Vec<(u64, u64)> =
+                            (0..30u64).map(|k| (k * 100_000 + round, 4096)).collect();
+                        let got = read_ranges(f.as_file(), &ranges).unwrap();
+                        for (&(o, l), g) in ranges.iter().zip(&got) {
+                            assert_eq!(&d[o as usize..(o + l) as usize], &g[..]);
+                        }
+                    }
+                });
+            }
+        });
+        assert!(q.peak() <= q.depth(), "{} > {}", q.peak(), q.depth());
+        Ok(())
     }
 
     #[test]

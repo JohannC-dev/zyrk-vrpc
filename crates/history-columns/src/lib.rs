@@ -49,6 +49,10 @@ mod sealed;
 pub mod snapshot;
 
 pub use batch::batch_bytes;
+/// The process-wide read queue (`funrun-sandbox --probe` checks it starts
+/// under seccomp).
+#[doc(hidden)]
+pub use token_history::read_queue;
 
 pub const HOUR: i64 = 3_600_000;
 
