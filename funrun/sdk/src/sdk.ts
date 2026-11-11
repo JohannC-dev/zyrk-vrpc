@@ -379,7 +379,7 @@ export interface MarketColumns {
 }
 
 /**
- * Latest known token metadata (`/v1/tokens/{mint}/info`, also `metadata` of
+ * Latest known token metadata (`ctx.data.tokenInfo`, also `metadata` of
  * `tokenTotals`): provider values copied verbatim from the newest row of the
  * mint that is cheap to reach, `null` when the row lacks them. `name`,
  * `symbol` and `uri` of stored hours come from the hour's `tokens.t2` (the
@@ -422,8 +422,8 @@ export type TokenInfo = {
 };
 
 /**
- * Parameters of `/v1/volume/search`, with the same names and units
- * (`since`/`until` in **seconds**, multiples of 60). Paging is handled by
+ * Parameters of `ctx.data.volumeSearch` (`since`/`until` in **seconds**,
+ * multiples of 60, `[since, until)`, at most 31 days). Paging is handled by
  * `ctx.data.volumeSearch`: there is no `cursor`.
  */
 export interface VolumeSearchParams {
@@ -554,9 +554,9 @@ export interface Subscription {
 }
 
 /**
- * A trade as published by the live feed, in the JSON shape of the public API
- * (`/v1/tokens/{mint}/operations`). Only the fields most programs read are
- * typed; the others are kept as they come.
+ * A trade as published by the live feed (the `operation` of a `trade` or
+ * `volume` event), with `id` the trade id `"hour:line:op"`. Only the fields
+ * most programs read are typed; the others are kept as they come.
  */
 export interface MarketOperation {
   readonly id: string;
@@ -1023,14 +1023,21 @@ export interface Context {
     walletTrades(wallet: Address, query: TradeQuery): AsyncIterable<HourBatch>;
     /** Trades of a token, one hour per batch, oldest first. */
     tokenTrades(mint: Address, query: TradeQuery): AsyncIterable<HourBatch>;
-    /** Same JSON as `/v1/tokens/{mint}/totals` (with `metadata`). */
+    /**
+     * Volume of a token since its creation (`cumulativeRaw`, `buyRaw`,
+     * `sellRaw`, `buys`, `sells`, `sinceCreation.complete`, `coverage`), its
+     * `creation` and `metadata`, as JSON.
+     */
     tokenTotals(mint: Address, options?: { quote?: Address }): Promise<Json>;
     /**
-     * Same JSON as `/v1/tokens/{mint}/info`: latest known metadata and the
-     * creation, at most two blocks read (no volumes).
+     * Latest known metadata and the creation, at most two blocks read (no
+     * volumes).
      */
     tokenInfo(mint: Address): Promise<TokenInfo>;
-    /** Pages of `/v1/volume/search`, in its JSON shape. */
+    /**
+     * Tokens ranked by volume over a window, page by page (`items` of
+     * `{mint, volume, buyVolume, sellVolume, buys, sells, volumeRaw}`).
+     */
     volumeSearch(params: VolumeSearchParams): AsyncIterable<Json>;
   };
   /** Private JSON state of the program, kept between executions. */

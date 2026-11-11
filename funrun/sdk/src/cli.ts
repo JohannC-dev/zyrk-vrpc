@@ -188,7 +188,7 @@ const exportCommand = Command.make(
     ),
     totals: optionalString(
       "totals",
-      "Also save /v1/tokens/{mint}/totals of this mint",
+      "Also save the totals of this mint (ctx.data.tokenTotals, tokenInfo)",
     ),
     quote: optionalString("quote", "Quote mint of --totals"),
     "volume-search": optionalString(

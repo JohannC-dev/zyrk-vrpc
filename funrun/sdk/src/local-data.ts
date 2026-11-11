@@ -9,8 +9,8 @@
  * reads/<id>/read.json   what was read (scope, key, side, with*), window,
  *                        coverage, progress (afterHour, done), hours written
  * reads/<id>/<hour>.zhb  one exported hour (see hourfile.ts)
- * totals/<mint>[~<quote>].json   /v1/tokens/{mint}/totals
- * volume/<sha256>.json   one /v1/volume/search page and its parameters
+ * totals/<mint>[~<quote>].json   totals of a mint (ctx.data.tokenTotals)
+ * volume/<sha256>.json   one volume search page and its parameters
  * ```
  */
 import { createHash } from "node:crypto";
@@ -551,7 +551,7 @@ export class LocalData {
     }
   }
 
-  /** `/v1/tokens/{mint}/totals` saved by the export, or `undefined`. */
+  /** Totals of a mint saved by the export, or `undefined`. */
   totals(mint: string, quote: string | null): Json | undefined {
     return this.#json(
       join(this.dir, "totals", totalsName(mint, quote)),
@@ -559,7 +559,7 @@ export class LocalData {
     ) as Json | undefined;
   }
 
-  /** A `/v1/volume/search` page saved by the export for exactly these parameters. */
+  /** A volume search page saved by the export for exactly these parameters. */
   volumePage(params: readonly (readonly [string, string])[]): Json | undefined {
     const saved = this.#json(
       join(this.dir, "volume", `${volumeName(params)}.json`),

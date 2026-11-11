@@ -1,5 +1,5 @@
 /**
- * `zyrk export`: downloads history through the public HTTP API into a data
+ * `zyrk export`: downloads history with the API key into a data
  * directory that `zyrk dev` / `runLocal` read (layout in local-data.ts).
  *
  * Hours come from `GET /v1/functions/history/{token|wallet}/{key}`, one per
@@ -492,7 +492,7 @@ export async function exportHistory(
   return { reads, requests: http.requests, bytes: progress.bytes };
 }
 
-/** Saves `/v1/tokens/{mint}/totals` for `ctx.data.tokenTotals`. */
+/** Saves the totals of a mint for `ctx.data.tokenTotals` and `ctx.data.tokenInfo`. */
 export async function exportTotals(
   connection: ExportConnection,
   out: string,
@@ -513,7 +513,7 @@ export async function exportTotals(
 }
 
 /**
- * Saves every page of `/v1/volume/search` for `params`, following the
+ * Saves every page of a volume search for `params`, following the
  * cursor exactly as `ctx.data.volumeSearch` does, so that the same call in
  * a local run finds each page.
  */
