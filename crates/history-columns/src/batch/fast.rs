@@ -162,7 +162,7 @@ impl Scan {
             return self.row(t, hour, &f.row(j, w)?, at, sidecar);
         }
         let mut ops = std::mem::take(&mut m.ops);
-        let r = self.flat_trade_row(t, hour, f, w, m, j, at, sidecar, &mut ops);
+        let r = self.flat_trade_row(t, f, w, m, j, at, sidecar, &mut ops);
         m.ops = ops;
         r
     }
@@ -173,7 +173,6 @@ impl Scan {
     fn flat_trade_row(
         &mut self,
         t: &Target,
-        hour: i64,
         f: &Flat,
         w: &Words,
         m: &mut Memo,
@@ -214,7 +213,13 @@ impl Scan {
                 {
                     continue;
                 }
-                self.wallet_rejected(t, hour, ts.map(|ts| ts - hour * crate::HOUR));
+                // `wallet_rejected(t, hour, ts - hour * HOUR)` as release
+                // builds compute it: the offset wraps and `hour * HOUR +
+                // offset` is `ts` again (no overflow panic in debug builds).
+                if ts.is_none_or(|ts| t.in_window(ts)) {
+                    self.wallet_skipped += 1;
+                    self.skipped_times.push(ts);
+                }
             }
         }
         let rtx = if t.tx {

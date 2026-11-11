@@ -1417,7 +1417,9 @@ impl<'a> Flat<'a> {
         };
         Ok(r.filter(|r| *r >= 0).and_then(|r| i64::try_from(r).ok()))
     }
-    /// `row::mul_micro`.
+    /// `row::mul_micro`, with the rounding sum wrapped as release builds of
+    /// `row::mul_micro` wrap it (a product near `i128::MAX`), instead of
+    /// the overflow panic of debug builds.
     pub(crate) fn mul_micro(&self, a: Val, b: Val, w: &Words) -> anyhow::Result<Option<i64>> {
         let (Some((x, sx)), Some((y, sy))) = (self.dec(a, w)?, self.dec(b, w)?) else {
             return Ok(None);
@@ -1453,7 +1455,7 @@ impl<'a> Flat<'a> {
     }
 }
 
-/// `ops::mul_micro` of `x / 10^sx` by `y / 10^sy`.
+/// `ops::mul_micro` of `x / 10^sx` by `y / 10^sy`, the rounding sum wrapped.
 #[inline]
 fn mul_micro(x: i128, sx: u32, y: i128, sy: u32) -> Option<i64> {
     let p = x.checked_mul(y)?;
@@ -1462,17 +1464,18 @@ fn mul_micro(x: i128, sx: u32, y: i128, sy: u32) -> Option<i64> {
         p.checked_mul(10i128.checked_pow(6 - s)?)?
     } else {
         let d = 10i128.checked_pow(s - 6)?;
-        (p + d / 2) / d
+        p.wrapping_add(d / 2) / d
     };
     i64::try_from(r).ok()
 }
 
 /// `row::decimal_f64` without allocating: its exact case, then
 /// [`nearest`] (17 to 19 digits, the usual prices), then the text of
-/// `history::dec_text` parsed from a stack buffer.
+/// `history::dec_text` parsed from a stack buffer. `|i128::MIN|` wraps to
+/// itself, as `i128::abs` does in release builds (no overflow panic).
 #[inline]
 pub(crate) fn decimal_f64(n: i128, scale: u32) -> f64 {
-    if n.abs() < row::EXACT && (scale as usize) < row::POW10.len() {
+    if n.wrapping_abs() < row::EXACT && (scale as usize) < row::POW10.len() {
         return n as f64 / row::POW10[scale as usize];
     }
     if let Some(v) = nearest(n, scale) {
@@ -2312,8 +2315,8 @@ mod tests {
             }
             for &b in &vals[..40] {
                 // Products near i128::MAX overflow `p + d / 2` of
-                // `row::mul_micro` in both (a panic in debug builds, the
-                // same wrap in release).
+                // `row::mul_micro` (a panic in debug builds, a wrap in
+                // release); the flat one wraps in both (`mul_micro_wraps`).
                 let near = f
                     .dec(v, &w)
                     .unwrap()
@@ -2322,11 +2325,12 @@ mod tests {
                         x.checked_mul(y)
                             .is_some_and(|p| p.unsigned_abs() > u128::MAX / 8)
                     });
+                let flat = f.mul_micro(v, b, &w).unwrap();
                 if near {
                     continue;
                 }
                 assert_eq!(
-                    f.mul_micro(v, b, &w).unwrap(),
+                    flat,
                     row::mul_micro(x, f.v(b, &w).unwrap().as_ref()),
                     "{v:?} {b:?}"
                 );
@@ -2554,5 +2558,31 @@ mod tests {
             let drift = read.iter().any(|r| !asked.contains(r));
             assert_eq!(tree.is_err(), drift, "{tree:?}");
         }
+    }
+
+    #[test]
+    fn extreme_numbers_wrap_as_release_builds() {
+        // `i128::abs(i128::MIN)` wraps to itself in release: the exact case
+        // up to scale 22, the text beyond.
+        for s in 0..=38u32 {
+            let expected = if s < 23 {
+                i128::MIN as f64 / row::POW10[s as usize]
+            } else {
+                token_history::history::dec_text(i128::MIN, s)
+                    .parse()
+                    .unwrap()
+            };
+            assert_eq!(
+                decimal_f64(i128::MIN, s).to_bits(),
+                expected.to_bits(),
+                "{s}"
+            );
+        }
+        // `p + d / 2` beyond i128::MAX wraps, then divides.
+        let d = 10i128.pow(24);
+        assert_eq!(
+            mul_micro(i128::MAX, 30, 1, 0),
+            Some((i128::MAX.wrapping_add(d / 2) / d) as i64)
+        );
     }
 }
