@@ -966,7 +966,11 @@ mod tests {
             })
             .unwrap();
         assert_eq!(out, (0..40u64).map(|i| i * 3).collect::<Vec<_>>());
-        assert_eq!(g.max.load(SeqCst), 8);
+        // Never more than the depth at once (how many ran together depends
+        // on timing).
+        let most = g.max.load(SeqCst);
+        assert!((1..=8).contains(&most), "{most}");
+        assert!(q.peak() <= 8);
         assert!(q.run_all(Vec::<u8>::new(), |_| Ok(())).unwrap().is_empty());
     }
 

@@ -211,36 +211,64 @@ fn cached(path: &std::path::Path) -> usize {
 #[test]
 fn the_next_hours_are_in_the_page_cache_before_they_are_read() -> Result<()> {
     use std::os::fd::AsRawFd;
-    let built = store()?;
+    use std::time::{Duration, Instant};
+    // On the build's file system, not a tmpfs TMPDIR (no eviction there).
+    let mut hours = BTreeMap::new();
+    for h in H0..H0 + HOURS {
+        let rows = (0..30u64)
+            .map(|i| {
+                let ts = h * H + i as i64 * 60_000 + 500;
+                trade(&mint(), ts, i, &[("buy", &bot(), "10", "0.5")])
+            })
+            .collect();
+        hours.insert(h, rows);
+    }
+    let built = build_in(on_disk()?, &hours, 4, 64)?;
     let dir = built.dir.path();
     let blocks = |h: i64| {
-        dir.join("hours")
-            .join(token_history::thp2::hour_name(h * H))
-            .join("blocks.t2")
+        let hdir = dir
+            .join("hours")
+            .join(token_history::thp2::hour_name(h * H));
+        std::fs::read_dir(&hdir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("blocks")
+            })
+            .unwrap()
     };
-    let evict = |h: i64| {
+    for h in H0..H0 + HOURS {
         let f = std::fs::File::open(blocks(h)).unwrap();
         f.sync_all().unwrap();
         // SAFETY: plain syscall on a valid descriptor.
         unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-    };
-    for h in H0..H0 + HOURS {
-        evict(h);
     }
-    if cached(&blocks(H0 + 3)) > 0 {
-        eprintln!("SKIP: eviction not honoured here (tmpfs?)");
-        return Ok(());
-    }
+    assert_eq!(cached(&blocks(H0 + 3)), 0, "evicted");
     let reader = reader(dir, Some(ReadAhead::default()))?;
     read(&reader, window(&Scope::Token(mint()), H0 + HOURS), Some(2));
-    // Sent to the read queue: served by its I/O threads shortly.
-    let t = std::time::Instant::now();
-    while cached(&blocks(H0 + 3)) == 0 && t.elapsed() < std::time::Duration::from_secs(10) {
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    // The 4 hours after the second, sent to the hint thread step by step:
+    // each waited for on its own.
+    let t = Instant::now();
+    for h in H0 + 2..=H0 + 5 {
+        while cached(&blocks(h)) == 0 {
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "hour {h} not read ahead"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
     }
-    assert!(cached(&blocks(H0 + 3)) > 0);
-    assert!(cached(&blocks(H0 + 5)) > 0);
-    // Not past the read-ahead depth.
+    // Nothing more sent (the queue idle): not past the read-ahead depth.
+    let q = history_columns::read_queue::Queue::global().expect("read queue");
+    while q.hints_waiting() > 0 || q.hints_in_flight() > 0 {
+        assert!(t.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(cached(&blocks(H0 + 6)), 0);
     assert_eq!(cached(&blocks(H0 + 7)), 0);
     Ok(())
 }
