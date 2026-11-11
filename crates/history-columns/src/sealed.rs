@@ -526,6 +526,7 @@ pub(crate) fn hour(
         };
         crate::profile::add(2, t0);
         let t0 = std::time::Instant::now();
+        crate::test_hooks::before_open(dir, hour);
         let Some(files) = open_files(dir, t, &row)? else {
             continue;
         };
@@ -718,6 +719,7 @@ fn wallet_hour(
             },
             (true, None) => block_locs(&c.store.db, hour, &ids)?,
         };
+        crate::test_hooks::before_open(dir, hour);
         let Some((blocks_file, sigs)) = open_files(dir, t, &row)? else {
             continue;
         };

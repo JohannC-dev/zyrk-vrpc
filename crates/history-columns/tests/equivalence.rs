@@ -781,3 +781,57 @@ fn an_index_changed_between_two_calls_is_read_as_changed() -> Result<()> {
     assert!(planned_reads >= 16, "{planned_reads}");
     Ok(())
 }
+
+#[test]
+fn an_index_changed_between_the_plan_and_the_opened_files_is_read_as_changed() -> Result<()> {
+    use std::sync::{Arc, Mutex, atomic::AtomicBool};
+    type Change = fn(&std::path::Path) -> Result<()>;
+    let changes: [(&str, Change); 4] = [
+        ("block 0 dropped", |d| drop_block(d, H0 + 2, 0)),
+        ("block 3 dropped", |d| drop_block(d, H0 + 2, 3)),
+        ("recompressed", |d| rewrite_hour(d, H0 + 2, None)),
+        ("repaired", |d| rewrite_hour(d, H0 + 2, Some("repaired"))),
+    ];
+    // Stores whose hour H0 + 2 is changed once, when its read is about to
+    // open its files (after its plan).
+    type Armed = Vec<(std::path::PathBuf, Change, Arc<AtomicBool>)>;
+    let armed: Arc<Mutex<Armed>> = Arc::default();
+    let hooks = armed.clone();
+    history_columns::test_hooks::set_before_open(Some(Arc::new(move |dir, hour| {
+        if hour != H0 + 2 {
+            return;
+        }
+        let armed = hooks.lock().unwrap();
+        for (d, change, done) in armed.iter() {
+            if d == dir && !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                change(dir).unwrap();
+            }
+        }
+    })));
+    let mut fired = 0;
+    for (what, change) in changes {
+        for scope in scopes() {
+            // The same store and change, read with the window's plan and with
+            // the per-hour plan: the same outcome.
+            let mut outcomes = Vec::new();
+            for options in [ReadOptions::default(), per_hour()] {
+                let built = build(&sealed_hours(), 7, 64)?;
+                let dir = built.dir.path().to_owned();
+                let done = Arc::new(AtomicBool::new(false));
+                armed
+                    .lock()
+                    .unwrap()
+                    .push((dir.clone(), change, done.clone()));
+                let reader = ColumnsReader::open(&dir, Live::Off)?.with_options(options);
+                let r = request(&scope, SideFilter::Any, H0 * H, (H0 + 3) * H, true, true);
+                outcomes.push(exact(batches(&reader, r)));
+                fired += done.load(std::sync::atomic::Ordering::SeqCst) as usize;
+                armed.lock().unwrap().retain(|(d, _, _)| *d != dir);
+            }
+            assert_eq!(outcomes[0], outcomes[1], "{what}, {scope:?}");
+        }
+    }
+    history_columns::test_hooks::set_before_open(None);
+    assert!(fired >= 16, "{fired}");
+    Ok(())
+}

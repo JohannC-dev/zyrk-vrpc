@@ -59,6 +59,42 @@ pub use token_history::read_queue;
 
 pub const HOUR: i64 = 3_600_000;
 
+/// Tests only: a hook run by a sealed hour's read between its plan and the
+/// opening of its files (both ways: the window's plan and the per-hour
+/// plan), to change the index there. One relaxed load when unset.
+#[doc(hidden)]
+pub mod test_hooks {
+    use std::{
+        path::Path,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicBool, Ordering::Relaxed},
+        },
+    };
+
+    /// Called with the store's directory and the hour about to be opened.
+    pub type Hook = Arc<dyn Fn(&Path, i64) + Send + Sync>;
+    static SET: AtomicBool = AtomicBool::new(false);
+    static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// Sets (or, `None`, removes) the hook, for the whole process: a hook
+    /// should act only on its test's own store directory.
+    pub fn set_before_open(hook: Option<Hook>) {
+        let mut h = HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        SET.store(hook.is_some(), Relaxed);
+        *h = hook;
+    }
+
+    pub(crate) fn before_open(dir: &Path, hour: i64) {
+        if SET.load(Relaxed) {
+            let hook = HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(hook) = hook {
+                hook(dir, hour);
+            }
+        }
+    }
+}
+
 /// Where the open live hours come from.
 pub enum Live {
     /// Sealed hours only.
