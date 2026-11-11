@@ -29,7 +29,8 @@
 //!   from (32 bytes). A reader uses the file only when it equals the current one;
 //! - footer ([`FOOTER`] bytes): frame rows u32, frames u32, chunks u32,
 //!   version u32, wallets u64, entries u64, copied u64, frame table offset u64,
-//!   magic `THW2`, zstd level u32 (to recompress only once).
+//!   magic `THW2`, zstd level u32 (to recompress only once; bit [`INLINE`]
+//!   set when every copy frame stores its addresses inline).
 //!
 //! The file is written to a temporary name then renamed: a reader sees the old
 //! file or the new one, never a partial one.
@@ -74,6 +75,9 @@ pub const CHUNK_BYTES: usize = 16 << 10;
 pub const ACTIVE_ROWS: usize = 20;
 /// zstd level of a new file (recompressed later, see [`recompress`]).
 pub const LEVEL: i32 = 9;
+/// Footer flag beside the level: copy frames hold no global dictionary id.
+/// Files without it (older ones) are re-encoded by [`recompress`].
+pub const INLINE: u32 = 1 << 8;
 const FOOTER: usize = 56;
 /// Copied rows held in memory at once while writing (JSON bytes).
 const GROUP_ROWS: usize = 131_072;
@@ -255,15 +259,8 @@ impl Builder {
     }
 
     /// Writes the file at `path` (through `path.tmp`, then a rename), tagged
-    /// with `revision`. `external` maps a 32-byte address to its id in the
-    /// global dictionary, as for `blocks.t2`.
-    pub fn finish(
-        mut self,
-        path: &Path,
-        revision: &[u8; 32],
-        level: i32,
-        external: &mut dyn FnMut(&[u8; 32]) -> Option<u32>,
-    ) -> Result<Written> {
+    /// with `revision`. Addresses are stored inline in the copy frames.
+    pub fn finish(mut self, path: &Path, revision: &[u8; 32], level: i32) -> Result<Written> {
         self.spill
             .take()
             .context("builder finished")?
@@ -311,7 +308,7 @@ impl Builder {
                 .iter()
                 .map(|r| Ok(serde_json::from_slice::<Value>(r)?))
                 .collect::<Result<Vec<_>>>()?;
-            let c = zc.compress(&packed2::encode_with(&values, external)?)?;
+            let c = zc.compress(&packed2::encode(&values)?)?;
             out.write_all(&c)?;
             frames.push((offset, c.len() as u32));
             offset += c.len() as u64;
@@ -387,7 +384,13 @@ impl Builder {
             written.directory_bytes += c.len() as u64;
         }
         write_tail(
-            &mut out, offset, &frames, &chunks, revision, &written, level,
+            &mut out,
+            offset,
+            &frames,
+            &chunks,
+            revision,
+            &written,
+            level.max(0) as u32 | INLINE,
         )?;
         let f = out.into_inner()?;
         f.sync_all()?;
@@ -413,7 +416,8 @@ fn write_tail(
     chunks: &[(u32, u64, u64, u32)],
     revision: &[u8; 32],
     w: &Written,
-    level: i32,
+    // zstd level, with [`INLINE`] when set.
+    footer_level: u32,
 ) -> Result<()> {
     for (o, l) in frames {
         out.write_all(&o.to_le_bytes())?;
@@ -435,7 +439,7 @@ fn write_tail(
     out.write_all(&w.copied.to_le_bytes())?;
     out.write_all(&table.to_le_bytes())?;
     out.write_all(MAGIC)?;
-    out.write_all(&(level.max(0) as u32).to_le_bytes())?;
+    out.write_all(&footer_level.to_le_bytes())?;
     Ok(())
 }
 
@@ -486,6 +490,8 @@ pub struct WalletFile {
     pub copied: u64,
     /// zstd level the file was written with.
     pub level: i32,
+    /// Copy frames hold their addresses inline (no global dictionary id).
+    pub inline: bool,
 }
 
 impl WalletFile {
@@ -558,7 +564,8 @@ impl WalletFile {
             wallets,
             entries,
             copied,
-            level: u32_at(52) as i32,
+            level: (u32_at(52) & (INLINE - 1)) as i32,
+            inline: u32_at(52) & INLINE != 0,
         })
     }
 
@@ -699,8 +706,39 @@ pub fn not_found(e: &anyhow::Error) -> bool {
 /// Rewrites a wallet file with every frame and chunk recompressed at `level`
 /// (same content, same revision) into `out`, through a temporary file and a
 /// durable rename; `path` is not touched (the caller installs `out` when the
-/// hour still has that revision). Returns (old size, new size).
-pub fn recompress(path: &Path, out_path: &Path, level: i32) -> Result<(u64, u64)> {
+/// hour still has that revision). Copy frames are re-encoded with their
+/// addresses inline (`external` resolves the global ids of older files).
+/// Returns (old size, new size).
+pub fn recompress(
+    path: &Path,
+    out_path: &Path,
+    level: i32,
+    external: &dyn Fn(u32) -> Result<String>,
+) -> Result<(u64, u64)> {
+    rewrite(path, out_path, level, external, &mut |_| None)
+}
+
+/// A copy of a wallet file in the older encoding: copy frames name the
+/// addresses `ids` maps by global id (tests of the migration only).
+#[doc(hidden)]
+pub fn legacy_copy(
+    path: &Path,
+    out_path: &Path,
+    ids: &mut dyn FnMut(&[u8; 32]) -> Option<u32>,
+    external: &dyn Fn(u32) -> Result<String>,
+) -> Result<(u64, u64)> {
+    let level = WalletFile::open(path)?.level;
+    rewrite(path, out_path, level, external, ids)
+}
+
+fn rewrite(
+    path: &Path,
+    out_path: &Path,
+    level: i32,
+    external: &dyn Fn(u32) -> Result<String>,
+    ids: &mut dyn FnMut(&[u8; 32]) -> Option<u32>,
+) -> Result<(u64, u64)> {
+    let mut inline = true;
     let wf = WalletFile::open(path)?;
     let old = wf.file.metadata()?.len();
     let tmp = out_path.with_extension("t2.tmp");
@@ -714,8 +752,18 @@ pub fn recompress(path: &Path, out_path: &Path, level: i32) -> Result<(u64, u64)
         copied: wf.copied,
         ..Default::default()
     };
+    let mut rows = Vec::with_capacity(wf.frames.len());
     for i in 0..wf.frames.len() {
-        let c = zc.compress(&wf.frame(i as u32)?)?;
+        let values = packed2::decode_with(&wf.frame(i as u32)?, external)?;
+        let mut uses_ids = false;
+        let frame = packed2::encode_with(&values, &mut |k| {
+            let id = ids(k);
+            uses_ids |= id.is_some();
+            id
+        })?;
+        inline &= !uses_ids;
+        let c = zc.compress(&frame)?;
+        rows.push(values);
         out.write_all(&c)?;
         frames.push((offset, c.len() as u32));
         offset += c.len() as u64;
@@ -736,7 +784,7 @@ pub fn recompress(path: &Path, out_path: &Path, level: i32) -> Result<(u64, u64)
         &chunks,
         &wf.revision,
         &written,
-        level,
+        level.max(0) as u32 | if inline { INLINE } else { 0 },
     )?;
     let f = out.into_inner()?;
     f.sync_all()?;
@@ -748,9 +796,9 @@ pub fn recompress(path: &Path, out_path: &Path, level: i32) -> Result<(u64, u64)
         back.revision == wf.revision && back.all()? == wf.all()?,
         "recompressed wallet file differs"
     );
-    for i in 0..wf.frames.len() as u32 {
+    for (i, want) in rows.iter().enumerate() {
         ensure!(
-            back.frame(i)? == wf.frame(i)?,
+            &packed2::decode_with(&back.frame(i as u32)?, external)? == want,
             "recompressed wallet frame differs"
         );
     }
@@ -764,7 +812,6 @@ pub fn build_file(store: &Store, plan: &HourFiles, out: &Path, level: i32) -> Re
     let mut b = Builder::new(&out.with_extension("spill.tmp"), plan.hour)?;
     let names: RefCell<HashMap<u32, String>> = RefCell::new(HashMap::new());
     let mut ids: HashMap<String, u32> = HashMap::new();
-    let mut keys: HashMap<[u8; 32], u32> = HashMap::new();
     for blk in &plan.blocks {
         let raw = plan.raw_block(blk)?;
         let rows = packed2::decode_with(&raw, &|e| {
@@ -777,9 +824,6 @@ pub fn build_file(store: &Store, plan: &HourFiles, out: &Path, level: i32) -> Re
         })?;
         ensure!(rows.len() == blk.rows as usize, "block rows");
         for (id, name) in names.borrow_mut().drain() {
-            if let Ok(k) = <[u8; 32]>::try_from(crate::history::address_key(&name).as_slice()) {
-                keys.insert(k, id);
-            }
             ids.insert(name, id);
         }
         for (pos, reduced) in rows.iter().enumerate() {
@@ -798,7 +842,7 @@ pub fn build_file(store: &Store, plan: &HourFiles, out: &Path, level: i32) -> Re
             })?;
         }
     }
-    b.finish(out, &plan.revision, level, &mut |k| keys.get(k).copied())
+    b.finish(out, &plan.revision, level)
 }
 
 /// Builds the wallet file of a stored hour from its blocks and installs it
@@ -864,7 +908,7 @@ pub fn build_from_blocks(store: &Store, hour: i64, level: i32) -> Result<Option<
 }
 
 /// True when the hour's current wallet file holds what its blocks give
-/// (same entries and frame contents; the compression level may differ).
+/// (same entries and frame rows; the level and address encoding may differ).
 pub fn matches_blocks(store: &Store, hour: i64) -> Result<bool> {
     let plan = store.hour_files(hour)?.context("hour not stored")?;
     let Some(have) = current(&plan, store.directory())? else {
@@ -882,8 +926,10 @@ pub fn matches_blocks(store: &Store, hour: i64) -> Result<bool> {
     if want.all()? != have.all()? || want.frame_count() != have.frame_count() {
         return Ok(false);
     }
+    // Rows compared, not bytes: an older file names addresses by global id.
+    let external = |e: u32| store.address(e);
     for i in 0..want.frame_count() as u32 {
-        if want.frame(i)? != have.frame(i)? {
+        if packed2::decode(&want.frame(i)?)? != packed2::decode_with(&have.frame(i)?, &external)? {
             return Ok(false);
         }
     }

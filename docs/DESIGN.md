@@ -111,7 +111,10 @@ hours/<YYYY-MM-DD-HH>/
   blocks*.t2                  blocs par token, 2 048 lignes au plus par bloc (P3) ;
                               zstd 9, puis zstd 19 deux jours après la fin de l'heure (P4) ;
                               blocks.t2 au scellement, puis blocks-z9-<n>.t2 ou
-                              blocks-z19-<n>.t2 à chaque réécriture (nom unique)
+                              blocks-i19-<n>.t2 à chaque réécriture (nom unique ;
+                              « i19 » : zstd 19, adresses en clair dans les trames.
+                              L'ancien nom blocks-z19-* désigne des trames qui
+                              renvoient vers addrs.bin, réécrites par la recompression)
   wallets.t2                  postings de tous les wallets (P1)
                               + copie des wallets actifs (P2a) + révision de l'heure
   sigs.bin                    2 h (inchangé)
@@ -244,12 +247,14 @@ CPU et E/S basse.
 
 **Recompression (P4).** Quand il est à jour, le materializer recompresse, une
 heure par passe et sur un fil de basse priorité, la plus ancienne heure finie
-depuis plus de 48 h dont le fichier n'est pas `blocks-z19*` : nouveau fichier
-au nom unique, vérifié trame par trame, synchronisé avec son répertoire, puis
+depuis plus de 48 h dont le fichier n'est pas `blocks-i19*` : chaque trame est
+décodée puis réécrite avec ses adresses en clair (32 octets, plus aucun numéro
+dans `addrs.bin`), dans un nouveau fichier au nom unique, vérifié trame par trame, synchronisé avec son répertoire, puis
 le même commit court, enfin suppression de l'ancien. Un lecteur qui avait
 ouvert l'ancien fichier le garde ; un lecteur qui ne l'a pas encore ouvert
 refait son plan. `wallets.t2` est recompressé sur place (renommage durable,
-même révision). Une heure dont la recompression échoue est journalisée puis
+même révision), ses trames de copie aussi réécrites en clair ; son pied de
+fichier porte alors le drapeau `INLINE` (bit 8 du niveau zstd). Une heure dont la recompression échoue est journalisée puis
 sautée (nouvel essai après 10 min, puis de plus en plus tard, jusqu'à un
 jour), sans retenir les suivantes. `history2 recompress OUT` fait le même
 travail à la main, collecteur arrêté.
