@@ -328,7 +328,8 @@ main entre les deux.
 fois** (`FUNRUN_MAX_SANDBOXES`=4, 2 Gio chacun) dans 9 Go
 (`FUNRUN_MEM_LIMIT`). Règle à garder si tu changes ces valeurs :
 `FUNRUN_MAX_SANDBOXES` × `FUNRUN_SANDBOX_RSS_BYTES` + 0,5 Go ≤
-`FUNRUN_MEM_LIMIT` (plus ≈ 0,3 Go pour `/tmp` et l'orchestrateur ). funrun la vérifie au démarrage et
+`FUNRUN_MEM_LIMIT` (plus ≈ 0,3 Go pour `/tmp` et l'orchestrateur ; le
+serveur a 23 Go). funrun la vérifie au démarrage et
 **refuse de démarrer** si elle n'est pas tenue (journal `fatal`).
 
 - **Durée** : 10 min.
@@ -897,9 +898,9 @@ Avec une clé d'API d'un compte de test qui a les fonctions activées
   15 min, l'heure est reprise à la passe suivante ; rien d'autre ne casse
   (les heures non contrôlées restent `unknownNotCovered`, sans marque de
   trade fantôme). Un autre RPC se met dans `ORDER_RPC_URLS`.
-- **Compteur d'usage de la gateway** : il écrit sur le disque (fsync) **à
-  chaque requête**. Sous forte charge, cela peut ralentir la gateway. À
-  surveiller ; correction prévue à part.
+- **Compteur d'usage de la gateway** : gardé en mémoire et écrit sur le
+  disque une fois par seconde ; un crash de la gateway perd au plus la
+  dernière seconde de comptage.
 - **rustup cassé sur la machine de développement** : `cargo` n'est pas dans le
   `PATH` ; les outils sont dans `~/.rustup/toolchains/*/bin`. À réinstaller
   (`rustup self uninstall` puis l'installeur officiel) avant le prochain
