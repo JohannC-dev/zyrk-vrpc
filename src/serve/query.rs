@@ -329,15 +329,20 @@ pub const EVENT_OP: u16 = funrun_proto::columns::EVENT_OP;
 pub fn pool_event(row: &Value, hour: i64, line: u64, source: &str) -> Option<Value> {
     pool_event_in_order(row, hour, line, source, &OpOrder::NOT_COVERED)
 }
-/// [`pool_event`] with the chain order of the row's first operation (its
-/// transaction; `eventIndex` is that operation's event).
-pub fn pool_event_in_order(
-    row: &Value,
-    hour: i64,
-    line: u64,
-    source: &str,
-    o: &OpOrder,
-) -> Option<Value> {
+/// The fields a pool event needs; `None` exactly when [`pool_event_in_order`]
+/// gives none (a replay counts the events of rows it does not build).
+struct PoolEventHead<'a> {
+    action: &'a str,
+    code: u8,
+    protocol: &'a str,
+    mint: &'a str,
+    ts: i64,
+    slot: i64,
+    quote: &'a str,
+    dec_t: u8,
+    dec_q: u8,
+}
+fn pool_event_head(row: &Value) -> Option<PoolEventHead<'_>> {
     let action = row.get("action")?.as_str()?;
     let code = funrun_proto::columns::market_flags::event_kind(action)?;
     let protocol = match row.get("pool")?.as_str()? {
@@ -350,6 +355,38 @@ pub fn pool_event_in_order(
     let quote = row.get("quoteMint")?.as_str()?;
     let dec_t = u8::try_from(row.get("decimals")?.as_u64()?).ok()?;
     let dec_q = ops::quote_decimals(row, quote)?;
+    Some(PoolEventHead {
+        action,
+        code,
+        protocol,
+        mint,
+        ts,
+        slot,
+        quote,
+        dec_t,
+        dec_q,
+    })
+}
+/// [`pool_event`] with the chain order of the row's first operation (its
+/// transaction; `eventIndex` is that operation's event).
+pub fn pool_event_in_order(
+    row: &Value,
+    hour: i64,
+    line: u64,
+    source: &str,
+    o: &OpOrder,
+) -> Option<Value> {
+    let PoolEventHead {
+        action,
+        code,
+        protocol,
+        mint,
+        ts,
+        slot,
+        quote,
+        dec_t,
+        dec_q,
+    } = pool_event_head(row)?;
     let create = code == funrun_proto::columns::market_flags::EVENT_CREATE;
     let op = row
         .get("breakdown")
@@ -579,6 +616,14 @@ struct Scan<'a> {
     replay: bool,
     /// Replays: the tokens kept (`None`: every token), instead of `key`.
     mints: Option<&'a HashSet<String>>,
+    /// Replays: items of rows timed outside this window are not built, only
+    /// their keys kept in `dropped` (counted as the hour's operations).
+    keep: Option<(i64, i64)>,
+    /// Keys of the items not built, as `out` would hold them: an item built
+    /// later under the same key replaces the dropped one, and the reverse.
+    dropped: BTreeSet<PageKey>,
+    /// Rows whose items were built.
+    rows_built: u64,
 }
 /// `(hour, chain position, line, op)` of a rejected operation; `line` is
 /// negative for a row without provider line, as in `wallet_trades`.
@@ -621,10 +666,16 @@ impl Scan<'_> {
             Some(o) => Some(o.row((blk, pos))?),
             None => None,
         };
+        // A replay row timed outside `keep` builds no item: no transaction.
+        let dropping = self.keep.is_some_and(|(a, b)| {
+            row["timestamp"]
+                .as_i64()
+                .is_some_and(|ts| ts < a || ts >= b)
+        });
         let row_tx = match (self.live_tx.take(), self.tx.as_mut()) {
             (Some(t), _) => t,
-            (None, Some(t)) => t.row((blk, pos))?,
-            (None, None) => crate::tx::RowTx::UNKNOWN,
+            (None, Some(t)) if !dropping => t.row((blk, pos))?,
+            _ => crate::tx::RowTx::UNKNOWN,
         };
         let slot = row["block"].as_i64().unwrap_or(0);
         let order = self.order.as_ref();
@@ -679,6 +730,24 @@ impl Scan<'_> {
         if token {
             self.skipped += rejected;
         }
+        // Replay rows timed outside the window: their items would be filtered
+        // out when merging. Only their keys are kept (the hour's operation
+        // count, and an item of the same key replacing them or replaced).
+        if dropping {
+            for op in &ops {
+                let o = op_order(op.op_index as usize);
+                let k = (hour, chain_pos(&o), line, op.op_index as u64);
+                out.remove(&k);
+                self.dropped.insert(k);
+            }
+            if token && pool_event_head(row).is_some() {
+                let k = (hour, chain_pos(&op_order(0)), line, u64::from(EVENT_OP));
+                out.remove(&k);
+                self.dropped.insert(k);
+            }
+            return Ok(());
+        }
+        self.rows_built += 1;
         for op in ops {
             if self.wallet
                 && (op.trader.as_deref() != Some(self.key) || (self.buys && op.side != Side::Buy))
@@ -701,6 +770,7 @@ impl Scan<'_> {
             if self.replay && row["action"] == "create" {
                 item["replayCreate"] = true.into();
             }
+            self.dropped.remove(&k);
             out.insert(k, item);
         }
         if self.replay && token {
@@ -711,6 +781,7 @@ impl Scan<'_> {
                 && let Some(mut item) = pool_event_in_order(row, hour, line, source, &o)
             {
                 item["tx"] = crate::tx::op_json(&row_tx, line, None, row_order.as_ref());
+                self.dropped.remove(&k);
                 out.insert(k, item);
             }
         }
@@ -816,6 +887,9 @@ fn page(
         trades: Vec::new(),
         replay: false,
         mints: None,
+        keep: None,
+        dropped: BTreeSet::new(),
+        rows_built: 0,
     };
     // Sealed hours win over a journal still lingering after its seal.
     let mut sources = sealed_sources(s, key, wallet, since, until)?;
@@ -989,19 +1063,10 @@ fn page(
         "workCost":{"blocksRead":s.blocks_read,"journalFramesDecoded":frames_read,"walletFileHours":s.wallet_file_hours,"walletFramesRead":s.wallet_frames_read}}),
     )
 }
-/// Every operation and pool event of one sealed hour file for a replay, of
-/// the listed tokens (`None`: every token), whatever its timestamp (the
-/// replay filters its window when merging), handed to `sink` with its page
-/// key, block by block (unsorted). Returns whether the hour has a current
-/// `order.t2` (keys in chain order; provider order otherwise) and the
-/// operations rejected by normalization.
-pub(super) fn replay_hour(
-    s: &mut Store,
-    hour: i64,
-    mints: Option<&HashSet<String>>,
-    sink: &mut dyn FnMut(PageKey, Value) -> Result<()>,
-) -> Result<(bool, u64)> {
-    let blocks: BTreeSet<u32> = match mints {
+/// Blocks of one sealed hour a replay reads: the postings of the listed
+/// tokens (`None`: every block).
+fn replay_blocks(s: &Store, hour: i64, mints: Option<&HashSet<String>>) -> Result<BTreeSet<u32>> {
+    Ok(match mints {
         Some(set) => {
             // The postings of this hour (its own day range).
             let mut b = BTreeSet::new();
@@ -1021,16 +1086,23 @@ pub(super) fn replay_hour(
                 })?;
             (0..n).collect()
         }
-    };
-    let (since, until) = (i64::MIN, i64::MAX);
+    })
+}
+
+fn replay_scan<'a>(
+    s: &Store,
+    hour: i64,
+    mints: Option<&'a HashSet<String>>,
+    keep: Option<(i64, i64)>,
+) -> Result<Scan<'a>> {
     let order = HourOrder::open(s, hour)?;
     let ordered = order.is_some();
-    let mut scan = Scan {
+    Ok(Scan {
         key: "",
         wallet: false,
         buys: false,
-        since,
-        until,
+        since: i64::MIN,
+        until: i64::MAX,
         after: None,
         order,
         tx: HourTx::open(s, hour)?,
@@ -1041,17 +1113,109 @@ pub(super) fn replay_hour(
         trades: Vec::new(),
         replay: true,
         mints,
+        keep,
+        dropped: BTreeSet::new(),
+        rows_built: 0,
+    })
+}
+
+/// What [`replay_hour`] read of an hour file.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReplayRead {
+    /// The hour has a current `order.t2` (keys in chain order).
+    pub ordered: bool,
+    /// Operations rejected by normalization (every row of the scope).
+    pub skipped: u64,
+    /// Items handed to the sink.
+    pub items: u64,
+    /// Items of rows timed outside `keep`, counted but not built.
+    pub dropped: u64,
+    /// Rows decoded, and rows whose items were built.
+    pub rows_read: u64,
+    pub rows_built: u64,
+}
+
+/// Every operation and pool event of one sealed hour file for a replay, of
+/// the listed tokens (`None`: every token), handed to `sink` with its page
+/// key, block by block (unsorted). With `keep`, the items of rows timed
+/// outside it are not built: counted only ([`ReplayRead::dropped`]), the
+/// items sunk are exactly those of the full read whose time is in `keep`
+/// (an item's `time.ms` is its row's `timestamp`). Without, every item,
+/// whatever its timestamp (the replay filters its window when merging).
+///
+/// The hour is planned first (postings, `order.t2`, `tx.t2`, block
+/// locations in one query, files opened), then `s`'s read snapshot ends:
+/// what is read after is the planned files, whatever the index becomes.
+/// Blocks are read in bounded groups ([`Store::read_blocks`]).
+pub(super) fn replay_hour(
+    s: &mut Store,
+    hour: i64,
+    mints: Option<&HashSet<String>>,
+    keep: Option<(i64, i64)>,
+    sink: &mut dyn FnMut(PageKey, Value) -> Result<()>,
+) -> Result<ReplayRead> {
+    let blocks: Vec<u32> = replay_blocks(s, hour, mints)?.into_iter().collect();
+    let files = match blocks.is_empty() {
+        true => None,
+        false => Some(s.hour_blocks(hour)?),
+    };
+    let mut scan = replay_scan(s, hour, mints, keep)?;
+    s.end_snapshot()?;
+    let mut read = ReplayRead {
+        ordered: scan.order.is_some(),
+        ..ReplayRead::default()
+    };
+    let mut selected = BTreeMap::new();
+    if let Some(files) = &files {
+        s.read_blocks(files, &blocks, &mut |block, rows| {
+            for (pos, row) in rows.iter().enumerate() {
+                scan.row(row, hour, (block, pos as u32), &mut selected)?;
+            }
+            read.rows_read += rows.len() as u64;
+            read.dropped += scan.dropped.len() as u64;
+            scan.dropped.clear();
+            for (k, v) in std::mem::take(&mut selected) {
+                read.items += 1;
+                sink(k, v)?;
+            }
+            Ok(())
+        })?;
+    }
+    read.skipped = scan.skipped;
+    read.rows_built = scan.rows_built;
+    Ok(read)
+}
+
+/// [`replay_hour`] as it was before window filtering and grouped reads:
+/// every item, one query and one read per block, the snapshot held. Kept
+/// to check the new path against (tests, `replay_prep` example).
+pub(super) fn replay_hour_legacy(
+    s: &mut Store,
+    hour: i64,
+    mints: Option<&HashSet<String>>,
+    sink: &mut dyn FnMut(PageKey, Value) -> Result<()>,
+) -> Result<ReplayRead> {
+    let blocks = replay_blocks(s, hour, mints)?;
+    let mut scan = replay_scan(s, hour, mints, None)?;
+    let mut read = ReplayRead {
+        ordered: scan.order.is_some(),
+        ..ReplayRead::default()
     };
     let mut selected = BTreeMap::new();
     for block in blocks {
-        for (pos, row) in s.block(hour, block)?.1.iter().enumerate() {
+        let rows = s.block(hour, block)?.1;
+        read.rows_read += rows.len() as u64;
+        for (pos, row) in rows.iter().enumerate() {
             scan.row(row, hour, (block, pos as u32), &mut selected)?;
         }
         for (k, v) in std::mem::take(&mut selected) {
+            read.items += 1;
             sink(k, v)?;
         }
     }
-    Ok((ordered, scan.skipped))
+    read.skipped = scan.skipped;
+    read.rows_built = scan.rows_built;
+    Ok(read)
 }
 
 pub fn token_operations(s: &mut Store, mint: &str, p: &Params) -> Result<Value> {

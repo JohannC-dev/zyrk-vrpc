@@ -209,12 +209,21 @@ d'heure, `normalizationSkipped`, `preparedBytes`), `coverage` (première
 page), `retentionHorizonMs`, `sealedUntilMs`, `workCost` (`hoursPrepared` et
 `prepareMs` : préparations servies pour la première fois par cette page).
 
-**Préparation, jamais dans la requête.** Une heure est préparée une fois par
-(heure, révision, ensemble de tokens), quelle que soit la fenêtre : toutes
-ses lignes, triées, dans des fichiers zstd temporaires
-(`$TOKEN_API_REPLAY_DIR`, défaut le répertoire temporaire,
-`token-api-replay-<pid>/`) ; la fenêtre `[since_ms, until_ms)` est filtrée à
-la fusion sur `time.ms`. Préparer une heure de tous les tokens prend des
+**Préparation, jamais dans la requête.** Une heure que la fenêtre couvre à
+plus d'un quart est préparée une fois par (heure, révision, ensemble de
+tokens), quelle que soit la fenêtre : toutes ses lignes, triées, dans des
+fichiers zstd temporaires (`$TOKEN_API_REPLAY_DIR`, défaut le répertoire
+temporaire, `token-api-replay-<pid>/`) ; la fenêtre `[since_ms, until_ms)`
+est filtrée à la fusion sur `time.ms`. Une heure voisine (lue pour les
+lignes de la fenêtre que son fichier peut contenir) ou une heure de bord
+couverte au plus d'un quart est préparée pour la fenêtre seule (clé :
+la fenêtre en plus) : ses lignes sont lues et comptées (`operations`,
+`normalizationSkipped` restent ceux du fichier entier) mais seuls les items
+de la fenêtre sont construits ; si sa préparation complète est déjà prête,
+c'est elle qui sert. Les pages sont les mêmes ; seul `preparedBytes` (octets
+écrits) est plus petit. Les blocs d'une heure sont localisés en une requête
+et lus par groupes de 2 Mo ; l'instantané de l'index est relâché une fois
+la lecture planifiée. Préparer une heure de tous les tokens prend des
 minutes : cela se fait uniquement sur un pool dédié, hors des threads HTTP.
 Une requête n'attend jamais :
 

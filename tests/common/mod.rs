@@ -34,7 +34,36 @@ pub fn fixture_hours(rows: &[Value]) -> Result<tempfile::TempDir> {
     store(rows, true)
 }
 
+/// [`fixture`] with each row in the hour file given with it (a row can sit
+/// in the file of an hour next to its `timestamp`'s).
+#[allow(dead_code)]
+pub fn fixture_placed(rows: &[(i64, Value)]) -> Result<tempfile::TempDir> {
+    let values: Vec<Value> = rows.iter().map(|r| r.1.clone()).collect();
+    let mut by_hour: BTreeMap<i64, Vec<&Value>> = BTreeMap::new();
+    for ((hour, _), row) in rows.iter().zip(&values) {
+        by_hour.entry(*hour).or_default().push(row);
+    }
+    write_store(&values, by_hour)
+}
+
 fn store(rows: &[Value], by_time: bool) -> Result<tempfile::TempDir> {
+    // Rows grouped by hour (one hour directory each), in order; without
+    // rows, one empty hour.
+    let mut by_hour: BTreeMap<i64, Vec<&Value>> = BTreeMap::from([(HOUR, Vec::new())]);
+    for row in rows {
+        let hour = match row["timestamp"].as_i64() {
+            Some(t) if by_time => t.div_euclid(3_600_000),
+            _ => HOUR,
+        };
+        by_hour.entry(hour).or_default().push(row);
+    }
+    if by_time {
+        by_hour.retain(|h, r| *h == HOUR && rows.is_empty() || !r.is_empty());
+    }
+    write_store(rows, by_hour)
+}
+
+fn write_store(rows: &[Value], by_hour: BTreeMap<i64, Vec<&Value>>) -> Result<tempfile::TempDir> {
     let dir = tempfile::tempdir()?;
     fs::create_dir_all(dir.path().join("hours"))?;
     fs::create_dir_all(dir.path().join("live/sealed"))?;
@@ -67,19 +96,6 @@ fn store(rows: &[Value], by_time: bool) -> Result<tempfile::TempDir> {
         db.execute("INSERT INTO keys VALUES(?1,?2)", params![bytes, i as u32])?;
     }
     fs::write(dir.path().join("addrs.bin"), addrs)?;
-    // Rows grouped by hour (one hour directory each), in order; without
-    // rows, one empty hour.
-    let mut by_hour: BTreeMap<i64, Vec<&Value>> = BTreeMap::from([(HOUR, Vec::new())]);
-    for row in rows {
-        let hour = match row["timestamp"].as_i64() {
-            Some(t) if by_time => t.div_euclid(3_600_000),
-            _ => HOUR,
-        };
-        by_hour.entry(hour).or_default().push(row);
-    }
-    if by_time {
-        by_hour.retain(|h, r| *h == HOUR && rows.is_empty() || !r.is_empty());
-    }
     for (hour, rows) in by_hour {
         let name = token_history::thp2::hour_name(hour * 3_600_000);
         let hdir = dir.path().join("hours").join(&name);

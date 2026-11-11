@@ -6,12 +6,20 @@
 //! `order.t2`), hour files in sequence. Items are the JSON of the live
 //! publication (`query::operation`, `query::pool_event`).
 //!
-//! An hour is prepared once per (store, hour revision, tokens), whatever the
-//! window: one pass over its blocks (every block for every token, the
-//! postings otherwise) writes sorted runs of items (`key\ttime\tjson` lines)
-//! to compressed temporary files; pages then merge the runs from a cursor,
-//! reading a few frames each and keeping the window by item time. Memory
-//! stays bounded by one run under construction ([`RUN_ITEMS`] items);
+//! An hour the window covers for more than a quarter is prepared once per
+//! (store, hour revision, tokens), whatever the window: one pass over its
+//! blocks (every block for every token, the postings otherwise) writes sorted
+//! runs of items (`key\ttime\tjson` lines) to compressed temporary files;
+//! pages then merge the runs from a cursor, reading a few frames each and
+//! keeping the window by item time. A neighbour hour (read for the rows of
+//! the window its file may hold) or a thin edge hour is prepared for the
+//! window only, under a key naming it ([`keep_of`]): its rows are still
+//! decoded and counted (the hour's `operations` and `normalizationSkipped`
+//! are those of the whole file), but only the items of the window are built
+//! and written; its full preparation is served instead when ready. Blocks
+//! are located in one query and read in bounded groups, after which the
+//! preparation no longer holds the index snapshot. Memory stays bounded by
+//! one run under construction ([`RUN_ITEMS`] items) and one group of blocks;
 //! [`cache_hours`] prepared hours are kept (files deleted once evicted and no
 //! longer read).
 //!
@@ -69,6 +77,11 @@ pub static PREPARE_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 /// Test hook: items per run instead of [`RUN_ITEMS`] (0: default).
 #[doc(hidden)]
 pub static TEST_RUN_ITEMS: AtomicUsize = AtomicUsize::new(0);
+/// Test hook: hours are prepared as before window filtering and grouped
+/// reads (every row, one read per block), under keys of their own: the
+/// pages of both ways can be compared in one process.
+#[doc(hidden)]
+pub static LEGACY_PREPARE: AtomicBool = AtomicBool::new(false);
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -147,6 +160,14 @@ pub struct Prepared {
     pub bytes: u64,
     pub build_ms: f64,
     pub blocks_read: u64,
+    /// Rows decoded, rows whose items were built, items written (`items`
+    /// also counts those not built), block and signature reads issued.
+    pub rows_read: u64,
+    pub rows_built: u64,
+    pub items_written: u64,
+    pub block_preads: u64,
+    /// The window its items were limited to (`None`: every item).
+    pub keep: Option<(i64, i64)>,
     runs: Vec<Run>,
     paths: Vec<PathBuf>,
     /// A page already reported its preparation cost.
@@ -179,6 +200,13 @@ struct HourJob {
     hour: i64,
     generation: String,
     mints: Option<Arc<HashSet<String>>>,
+    /// Only the items timed in this window are built ([`keep_of`]); the id
+    /// then names it. `None`: every item, under the id shared by windows.
+    keep: Option<(i64, i64)>,
+    /// With `keep`: the id of the full preparation, served when ready.
+    full_id: Option<String>,
+    /// [`LEGACY_PREPARE`] when queued.
+    legacy: bool,
 }
 
 struct PriceJob {
@@ -304,6 +332,9 @@ impl Pool {
     /// only when `take_failure`.
     fn hour(&self, job: HourJob, take_failure: bool) -> Result<Arc<Prepared>> {
         let mut st = self.lock();
+        if let Some(p) = full_ready(&mut st, &job) {
+            return Ok(p);
+        }
         match st.hours.get(&job.id) {
             Some(Slot::Ready(p)) => {
                 let p = p.clone();
@@ -336,7 +367,11 @@ impl Pool {
     /// Queues `job` ahead of need when the pool is idle.
     fn prefetch(&self, job: HourJob) {
         let mut st = self.lock();
-        if st.queue.is_empty() && !st.hours.contains_key(&job.id) {
+        let full = job.full_id.as_ref();
+        if st.queue.is_empty()
+            && !st.hours.contains_key(&job.id)
+            && !full.is_some_and(|f| matches!(st.hours.get(f), Some(Slot::Ready(_))))
+        {
             st.hours.insert(job.id.clone(), Slot::Queued);
             st.queue.push_back(Job::Hour(Arc::new(job)));
             self.wake.notify_one();
@@ -496,7 +531,7 @@ impl Pool {
             std::thread::sleep(Duration::from_millis(delay));
         }
         let start = Instant::now();
-        let blocks_before = s.blocks_read;
+        let (blocks_before, preads_before) = (s.blocks_read, s.block_preads);
         let dir = runs_dir(&job.dir);
         std::fs::create_dir_all(&dir)?;
         let per_run = match TEST_RUN_ITEMS.load(Ordering::Relaxed) {
@@ -505,7 +540,7 @@ impl Pool {
         };
         let mut partial = Partial(Vec::new());
         let mut runs = Vec::new();
-        let (mut items, mut bytes) = (0u64, 0u64);
+        let mut bytes = 0u64;
         let mut chunk: Vec<(PageKey, i64, Vec<u8>)> = Vec::new();
         let mut flush =
             |chunk: &mut Vec<(PageKey, i64, Vec<u8>)>, partial: &mut Partial| -> Result<()> {
@@ -519,29 +554,39 @@ impl Pool {
                 Ok(())
             };
         let mut failed = None;
-        let (ordered, skipped) =
-            query::replay_hour(&mut s, job.hour, job.mints.as_deref(), &mut |k, v| {
-                items += 1;
-                let time = v["time"]["ms"].as_i64().unwrap_or(i64::MIN);
-                chunk.push((k, time, serde_json::to_vec(&v)?));
-                if chunk.len() >= per_run
-                    && let Err(e) = flush(&mut chunk, &mut partial)
-                {
-                    failed = Some(e);
-                    bail!("replay run write failed");
-                }
-                Ok(())
-            })
-            .map_err(|e| failed.take().unwrap_or(e))?;
+        let mut sink = |k, v: Value| {
+            let time = v["time"]["ms"].as_i64().unwrap_or(i64::MIN);
+            chunk.push((k, time, serde_json::to_vec(&v)?));
+            if chunk.len() >= per_run
+                && let Err(e) = flush(&mut chunk, &mut partial)
+            {
+                failed = Some(e);
+                bail!("replay run write failed");
+            }
+            Ok(())
+        };
+        let mints = job.mints.as_deref();
+        let read = if job.legacy {
+            query::replay_hour_legacy(&mut s, job.hour, mints, &mut sink)
+        } else {
+            query::replay_hour(&mut s, job.hour, mints, job.keep, &mut sink)
+        }
+        .map_err(|e| failed.take().unwrap_or(e))?;
         flush(&mut chunk, &mut partial)?;
         Ok(Prepared {
             hour: job.hour,
-            ordered,
-            skipped,
-            items,
+            ordered: read.ordered,
+            skipped: read.skipped,
+            // Every operation of the hour file, built or not.
+            items: read.items + read.dropped,
             bytes,
             build_ms: start.elapsed().as_secs_f64() * 1000.0,
             blocks_read: s.blocks_read - blocks_before,
+            rows_read: read.rows_read,
+            rows_built: read.rows_built,
+            items_written: read.items,
+            block_preads: s.block_preads - preads_before,
+            keep: job.keep,
             runs,
             paths: std::mem::take(&mut partial.0),
             reported: AtomicBool::new(false),
@@ -553,6 +598,9 @@ impl Pool {
     fn hour_for_worker(&self, job: HourJob) -> Result<Arc<Prepared>> {
         let mut st = self.lock();
         loop {
+            if let Some(p) = full_ready(&mut st, &job) {
+                return Ok(p);
+            }
             match st.hours.get(&job.id) {
                 Some(Slot::Ready(p)) => {
                     let p = p.clone();
@@ -596,7 +644,7 @@ impl Pool {
         let mut truncated = false;
         let mut failed = None;
         for hour in hours_of(&s, w) {
-            let hj = hour_job(&s, hour, Some(&job.mints), &scope)?;
+            let hj = hour_job(&s, hour, Some(&job.mints), &scope, w)?;
             let prep = self.hour_for_worker(hj)?;
             merge(&prep, None, w, &mut |_, v| {
                 if start.elapsed() > PRICE_WALL {
@@ -645,6 +693,18 @@ impl Pool {
 fn touch(lru: &mut VecDeque<String>, id: &str) {
     lru.retain(|x| x != id);
     lru.push_back(id.to_owned());
+}
+
+/// The full preparation of a filtered job's hour, when ready: it serves
+/// every window (the merge filters), so nothing is prepared again.
+fn full_ready(st: &mut State, job: &HourJob) -> Option<Arc<Prepared>> {
+    let full = job.full_id.as_ref()?;
+    let Some(Slot::Ready(p)) = st.hours.get(full) else {
+        return None;
+    };
+    let p = p.clone();
+    touch(&mut st.lru, full);
+    Some(p)
 }
 
 struct MergeSlot<'a>(&'a AtomicUsize);
@@ -702,11 +762,27 @@ fn scope_id(mints: Option<&HashSet<String>>) -> String {
     }
 }
 
+/// The window an hour file is prepared for: the window itself (only its
+/// items are built) when it covers at most a quarter of the hour's own
+/// range — a neighbour hour, read for the few rows of the window its file
+/// may hold, or a thin edge hour — else `None`: every item, the one
+/// preparation all windows share. A filtered preparation still decodes and
+/// counts every row: on real hours it costs about half a full one (a
+/// neighbour, nothing built) to two thirds (a quarter built), so the hours
+/// filtered are those where one window gains most; the hours most of the
+/// window covers keep the shared preparation.
+fn keep_of(hour: i64, (since, until): (i64, i64)) -> Option<(i64, i64)> {
+    let (lo, hi) = (hour * HOUR, (hour + 1) * HOUR);
+    let covered = (until.min(hi) - since.max(lo)).max(0);
+    (4 * covered <= HOUR).then_some((since, until))
+}
+
 fn hour_job(
     s: &Store,
     hour: i64,
     mints: Option<&Arc<HashSet<String>>>,
     scope: &str,
+    window: (i64, i64),
 ) -> Result<HourJob> {
     // The order and transactions of the hour are part of what is prepared:
     // an `order.t2` computed since is a different preparation.
@@ -716,12 +792,23 @@ fn hour_job(
         query::sidecars(s, hour)?
     );
     let dir = s.directory().to_path_buf();
+    let full = format!("{}|{hour}|{generation}|{scope}", dir.display());
+    let legacy = LEGACY_PREPARE.load(Ordering::Relaxed);
+    let keep = keep_of(hour, window).filter(|_| !legacy);
+    let (id, full_id) = match keep {
+        _ if legacy => (format!("legacy|{full}"), None),
+        None => (full, None),
+        Some((a, b)) => (format!("{full}|keep:{a}-{b}"), Some(full)),
+    };
     Ok(HourJob {
-        id: format!("{}|{hour}|{generation}|{scope}", dir.display()),
+        id,
         dir,
         hour,
         generation,
         mints: mints.cloned(),
+        keep,
+        full_id,
+        legacy,
     })
 }
 
@@ -897,6 +984,70 @@ fn hours_of(s: &Store, (since, until): (i64, i64)) -> Vec<i64> {
     v
 }
 
+/// CPU time of this process so far, user and system, in ms.
+fn cpu_ms() -> f64 {
+    // SAFETY: `getrusage` fills the zeroed struct it is given.
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+    let ms = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
+    ms(u.ru_utime) + ms(u.ru_stime)
+}
+
+/// Read syscalls and bytes of this process so far (`/proc/self/io`).
+fn proc_io() -> (u64, u64) {
+    let text = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    (field("syscr:"), field("rchar:"))
+}
+
+/// Prepares hour `hour` for `window` now, on this thread (the
+/// `replay_prep` example): its counts, and a digest of the items the
+/// window merges (key and JSON of each, in page order). `legacy`: as
+/// before window filtering and grouped reads. Not cached.
+#[doc(hidden)]
+pub fn prepare_stats(
+    dir: &Path,
+    hour: i64,
+    mints: Option<HashSet<String>>,
+    window: (i64, i64),
+    legacy: bool,
+) -> Result<Value> {
+    let s = Store::snapshot(dir)?;
+    let mints = mints.map(Arc::new);
+    let scope = scope_id(mints.as_deref());
+    let mut job = hour_job(&s, hour, mints.as_ref(), &scope, window)?;
+    drop(s);
+    if legacy {
+        (job.legacy, job.keep, job.full_id) = (true, None, None);
+    }
+    let (io, cpu) = (proc_io(), cpu_ms());
+    let p = pool().build(&job)?;
+    let (after, cpu) = (proc_io(), cpu_ms() - cpu);
+    let (mut merged, mut digest) = (0u64, Sha256::new());
+    merge(&p, None, window, &mut |k, v| {
+        merged += 1;
+        digest.update(key_text(&k));
+        digest.update(b"\t");
+        digest.update(v.as_bytes());
+        digest.update(b"\n");
+        Ok(true)
+    })?;
+    Ok(
+        json!({"hour": hour, "legacy": legacy, "filtered": p.keep.is_some(),
+        "rowsRead": p.rows_read, "rowsBuilt": p.rows_built,
+        "operations": p.items, "itemsWritten": p.items_written, "itemsInWindow": merged,
+        "normalizationSkipped": p.skipped, "ordered": p.ordered,
+        "blocksRead": p.blocks_read, "blockPreads": p.block_preads,
+        "readSyscalls": after.0 - io.0, "readBytes": after.1 - io.1,
+        "preparedBytes": p.bytes, "ms": p.build_ms, "cpuMs": cpu,
+        "digest": format!("{:x}", digest.finalize())}),
+    )
+}
+
 /// `GET /internal/v1/replay/events?since_ms&until_ms&mints&cursor&limit`.
 /// Never prepares: see the module documentation.
 pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
@@ -950,7 +1101,7 @@ pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
         }
         // Mid-hour, the rest of the hour must come in the same order as its
         // start: an `order.t2` (or `tx.t2`) written since changes positions.
-        let job = hour_job(s, hour, mints.as_ref(), &scope)?;
+        let job = hour_job(s, hour, mints.as_ref(), &scope, w)?;
         if resume
             && let Some(o) = cursor.as_ref().and_then(|c| c["o"].as_str())
             && o != job.generation
@@ -975,7 +1126,7 @@ pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
             Err(e) if items.is_empty() => {
                 // Waiting anyway: the following hour too, if the pool idles.
                 if let Some(&h) = todo.get(n + 1) {
-                    pool.prefetch(hour_job(s, h, mints.as_ref(), &scope)?);
+                    pool.prefetch(hour_job(s, h, mints.as_ref(), &scope, w)?);
                 }
                 return Err(e);
             }
@@ -1017,7 +1168,7 @@ pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
     if let Some(h) = next.as_ref().and_then(|c| c["h"].as_i64())
         && let Some(&h) = todo.iter().find(|&&x| x >= h)
     {
-        pool.prefetch(hour_job(s, h, mints.as_ref(), &scope)?);
+        pool.prefetch(hour_job(s, h, mints.as_ref(), &scope, w)?);
     }
     let next = next.map(|mut c| {
         let h = c["h"].as_i64().unwrap_or(0);
