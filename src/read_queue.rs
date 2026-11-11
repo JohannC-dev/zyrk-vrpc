@@ -1,20 +1,46 @@
 //! One fair queue for the blocking reads of the whole process.
 //!
-//! Every read that misses the page cache ([`crate::pread`]) and every
-//! readahead hint goes through [`Queue::global`]: a fixed pool of I/O threads
-//! started on first use, and one process-wide limit of reads in flight
-//! ([`DEPTH`], `TOKEN_HISTORY_READ_DEPTH`). Waiting work is kept per caller
-//! (the calling thread: one guest execution in a sandbox) and served round
-//! robin between callers, so that one heavy reader cannot starve another,
-//! while a caller alone still gets the whole depth.
+//! Every read that misses the page cache ([`crate::pread`]) goes through
+//! [`Queue::global`]: a pool of I/O threads, and one process-wide limit of
+//! reads in flight ([`DEPTH`], `TOKEN_HISTORY_READ_DEPTH`). Waiting work is
+//! kept per caller (the calling thread: one guest execution in a sandbox)
+//! and served round robin between callers, so that one heavy reader cannot
+//! starve another, while a caller alone still gets the whole depth. Reads
+//! are jobs run by the pool ([`Queue::run_all`]) or *permits*, a slot taken
+//! by a caller that reads inline itself ([`Queue::with_permit`]: a single
+//! blocking read, no thread hop).
 //!
-//! Two classes of work, each fair between callers:
-//! - *reads*, which a caller waits for: jobs run by the pool ([`Queue::run_all`])
-//!   and *permits*, a slot taken by a caller that reads inline itself
-//!   ([`Queue::with_permit`]: a single blocking read, no thread hop);
-//! - *hints* ([`Queue::hint`]): fire-and-forget readahead (`posix_fadvise`),
-//!   served only when no read waits, at most half the depth at once, and
-//!   dropped beyond [`HINTS_PER_CALLER`] waiting per caller.
+//! Readahead hints ([`Queue::hint_push`], `posix_fadvise(WILLNEED)` of the
+//! hours a read will reach next) take no read slot: one hint thread sends
+//! them, one small step at a time ([`crate::pread::HINT_STEP`]), and only
+//! when
+//! - no read waits in the queue (reads always go first), and
+//! - the bytes hinted and not known to be read yet, for the whole process,
+//!   stay within [`HintLimits::in_flight`] (`TOKEN_HISTORY_READ_AHEAD_INFLIGHT_KB`,
+//!   default 128 KiB, one step): the kernel reads a hint asynchronously, after the
+//!   call returned, and the disk serves the reads queued before a new one
+//!   first (the scheduler is `none`). Bounding what hints keep queued at the
+//!   disk bounds what they add to the wait of any other read, of this
+//!   process or another.
+//!
+//! The kernel tells nothing when a hint is read. Bytes hinted are counted in
+//! flight until, whichever comes first:
+//! - the caller has read their hour ([`Queue::hints_read_past`]): its read
+//!   found them in the cache or waited for them;
+//! - the last page of the step is in the cache and read (`preadv2(RWF_NOWAIT)`
+//!   of one byte, checked every [`POLL`] by the hint thread);
+//! - when the file system cannot tell (no `RWF_NOWAIT`), or for a step whose
+//!   pages are not known, the time an assumed device throughput takes to read
+//!   them ([`HintLimits::throughput`], `TOKEN_HISTORY_READ_AHEAD_ASSUMED_MBPS`,
+//!   default 100 MB/s);
+//! - [`MAX_HOLD`] in any case (pages read then evicted at once).
+//!
+//! Hints waiting are kept per caller, then per *stream* (one read of one
+//! scope), served round robin at both levels one step at a time: one caller
+//! reading 60 scopes at once does not take the budget from another, and its
+//! first scope does not take it from the 59 others. Waiting hints are
+//! bounded (per stream, per caller, in all); beyond, they are refused and
+//! the reader sends them again on its next read, or never.
 //!
 //! The pool is started lazily, on the first cold read: in the sandbox, after
 //! seccomp, whose allow-list lets threads be created (`clone` with
@@ -26,14 +52,85 @@
 //! hints are not sent.
 use std::{
     collections::{HashMap, VecDeque},
+    fs::File,
     panic::{AssertUnwindSafe, catch_unwind},
+    path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock},
+    time::{Duration, Instant},
 };
 
 /// Reads in flight at most in the process, by default.
 pub const DEPTH: usize = 8;
-/// Hints kept waiting per caller at most (more are dropped).
-pub const HINTS_PER_CALLER: usize = 64;
+/// Hint jobs kept waiting at most: per stream, per caller, in all (more are
+/// refused).
+pub const HINTS_PER_STREAM: usize = 16;
+pub const HINTS_PER_CALLER: usize = 256;
+pub const HINTS_WAITING: usize = 1024;
+/// How often the hint thread looks whether the steps it sent were read.
+pub const POLL: Duration = Duration::from_micros(500);
+/// A hinted step is counted in flight this long at most.
+pub const MAX_HOLD: Duration = Duration::from_millis(250);
+
+/// How much read-ahead the process keeps queued at the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HintLimits {
+    /// Bytes hinted and not known to be read, at most (a step is sent when
+    /// none is in flight, whatever its size).
+    pub in_flight: u64,
+    /// Device throughput assumed, bytes per second, for steps whose
+    /// completion cannot be seen.
+    pub throughput: u64,
+}
+
+impl Default for HintLimits {
+    fn default() -> Self {
+        HintLimits {
+            in_flight: 128 << 10,
+            throughput: 100_000_000,
+        }
+    }
+}
+
+impl HintLimits {
+    /// The defaults with `TOKEN_HISTORY_READ_AHEAD_INFLIGHT_KB` and
+    /// `TOKEN_HISTORY_READ_AHEAD_ASSUMED_MBPS` applied (positive integers).
+    pub fn from_env() -> Self {
+        let n = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+        };
+        let d = HintLimits::default();
+        HintLimits {
+            in_flight: n("TOKEN_HISTORY_READ_AHEAD_INFLIGHT_KB").map_or(d.in_flight, |k| k << 10),
+            throughput: n("TOKEN_HISTORY_READ_AHEAD_ASSUMED_MBPS")
+                .map_or(d.throughput, |m| m.saturating_mul(1_000_000)),
+        }
+    }
+}
+
+/// What a hint job sends.
+pub enum HintWork {
+    /// `posix_fadvise(WILLNEED)` of `ranges` of the file at `path`, one
+    /// [`crate::pread::HINT_STEP`] at a time (a missing file is skipped).
+    Ranges {
+        path: PathBuf,
+        ranges: VecDeque<(u64, u64)>,
+    },
+    /// One step whose pages are found when it runs (a wallet's lookup):
+    /// `run` returns the bytes it hinted; `bytes` are counted at least.
+    Once {
+        bytes: u64,
+        run: Box<dyn FnOnce() -> u64 + Send>,
+    },
+}
+
+/// A new stream id (one read of one scope, for [`Queue::hint_push`]).
+pub fn new_stream() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
@@ -64,9 +161,6 @@ impl Ring {
         }
         q.push_back(item);
     }
-    fn waiting_of(&self, caller: u64) -> usize {
-        self.waiting.get(&caller).map_or(0, VecDeque::len)
-    }
     fn is_empty(&self) -> bool {
         self.turn.is_empty()
     }
@@ -88,19 +182,78 @@ impl Ring {
 #[derive(Default)]
 struct State {
     in_flight: usize,
-    hints_in_flight: usize,
     reads: Ring,
-    hints: Ring,
     /// Most reads in flight at once so far (tests, measurements).
     peak: usize,
 }
 
 pub struct Queue {
     depth: usize,
-    hint_depth: usize,
     state: Mutex<State>,
     /// I/O threads wait here for work and a free slot.
     work: Condvar,
+    hints: Hints,
+}
+
+/// The hint class: one thread, its own lock (never taken on a read's path
+/// but by [`Queue::hints_read_past`]), within [`HintLimits`].
+struct Hints {
+    limits: HintLimits,
+    state: Mutex<HintState>,
+    /// The hint thread waits here.
+    cv: Condvar,
+}
+
+struct HintJob {
+    /// Unique among the jobs of the process.
+    id: u64,
+    tag: i64,
+    work: HintWork,
+    /// The file of `HintWork::Ranges`, once opened.
+    file: Option<Arc<File>>,
+}
+
+/// A caller's waiting hints, by stream, streams served round robin.
+#[derive(Default)]
+struct CallerHints {
+    turn: VecDeque<u64>,
+    streams: HashMap<u64, VecDeque<HintJob>>,
+    waiting: usize,
+}
+
+/// A step sent and not known to be read yet.
+struct Sending {
+    stream: u64,
+    tag: i64,
+    bytes: u64,
+    at: Instant,
+    /// The byte whose page shows the step read, when known.
+    probe: Option<(Arc<File>, u64)>,
+}
+
+#[derive(Default)]
+struct HintState {
+    /// Callers with waiting hints, round robin.
+    turn: VecDeque<u64>,
+    callers: HashMap<u64, CallerHints>,
+    waiting: usize,
+    grants: Vec<Sending>,
+    /// Bytes of `grants`.
+    in_flight: u64,
+    /// The hint thread: not started, started, or could not start.
+    thread: Option<bool>,
+    stats: HintStats,
+}
+
+/// What the hint thread did so far (tests, measurements).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HintStats {
+    /// Steps sent.
+    pub steps: u64,
+    /// Bytes sent.
+    pub bytes: u64,
+    /// Most bytes in flight at once.
+    pub peak_in_flight: u64,
 }
 
 thread_local! {
@@ -140,19 +293,30 @@ impl Queue {
             if !configured_on() {
                 return None;
             }
-            let q: &'static Queue = Box::leak(Box::new(Queue::new(configured_depth())));
+            let q: &'static Queue = Box::leak(Box::new(Queue::with_hint_limits(
+                configured_depth(),
+                HintLimits::from_env(),
+            )));
             (q.start() > 0).then_some(q)
         })
     }
 
     /// A queue of `depth` slots; no thread until [`Queue::start`].
     pub fn new(depth: usize) -> Queue {
-        let depth = depth.max(1);
+        Queue::with_hint_limits(depth, HintLimits::default())
+    }
+
+    /// [`Queue::new`] with these hint limits.
+    pub fn with_hint_limits(depth: usize, limits: HintLimits) -> Queue {
         Queue {
-            depth,
-            hint_depth: (depth / 2).max(1),
+            depth: depth.max(1),
             state: Mutex::new(State::default()),
             work: Condvar::new(),
+            hints: Hints {
+                limits,
+                state: Mutex::new(HintState::default()),
+                cv: Condvar::new(),
+            },
         }
     }
 
@@ -179,29 +343,26 @@ impl Queue {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The loop of an I/O thread: the next read (else hint) when a slot is free.
+    /// The loop of an I/O thread: the next read when a slot is free.
     fn serve(&self) {
         loop {
             let mut s = self.lock();
-            let (item, hint) = loop {
-                if s.in_flight < self.depth {
-                    if let Some(item) = s.reads.pop() {
-                        break (item, false);
-                    }
-                    if s.hints_in_flight < self.hint_depth
-                        && let Some(item) = s.hints.pop()
-                    {
-                        break (item, true);
-                    }
+            let item = loop {
+                if s.in_flight < self.depth
+                    && let Some(item) = s.reads.pop()
+                {
+                    break item;
                 }
                 s = self.work.wait(s).unwrap_or_else(|e| e.into_inner());
             };
             s.in_flight += 1;
             s.peak = s.peak.max(s.in_flight);
-            if hint {
-                s.hints_in_flight += 1;
-            }
+            let idle = s.reads.is_empty();
             drop(s);
+            if idle {
+                // Hints may go on (the hint thread also looks every `POLL`).
+                self.hints.cv.notify_one();
+            }
             match item {
                 // The caller gives the slot back (`release`).
                 Item::Permit(g) => {
@@ -211,11 +372,7 @@ impl Queue {
                 Item::Job(job) => {
                     // A panic is reported to the waiting caller by the job itself.
                     let _ = catch_unwind(AssertUnwindSafe(job));
-                    let mut s = self.lock();
-                    s.in_flight -= 1;
-                    if hint {
-                        s.hints_in_flight -= 1;
-                    }
+                    self.lock().in_flight -= 1;
                 }
             }
         }
@@ -337,19 +494,127 @@ impl Queue {
         }
     }
 
-    /// Queues readahead `hint` for the I/O threads (served when no read
-    /// waits); `false` when the caller already has [`HINTS_PER_CALLER`]
-    /// waiting (dropped).
-    pub fn hint(&self, hint: impl FnOnce() + Send + 'static) -> bool {
+    /// Queues hint `work` of stream `stream` (one read of one scope, from
+    /// [`new_stream`]) for the hint thread, `tag` the hour it is for (see
+    /// [`Queue::hints_read_past`]). `false` when refused: the hints waiting
+    /// of this stream, of this caller or in all are at their bound, or the
+    /// hint thread cannot start.
+    pub fn hint_push(&'static self, stream: u64, tag: i64, work: HintWork) -> bool {
         let me = caller();
-        let mut s = self.lock();
-        if s.hints.waiting_of(me) >= HINTS_PER_CALLER {
+        let mut h = self.hints.lock();
+        if h.thread.is_none() {
+            let started = std::thread::Builder::new()
+                .name("read-queue-hints".into())
+                .stack_size(256 << 10)
+                .spawn(move || self.serve_hints())
+                .is_ok();
+            h.thread = Some(started);
+        }
+        if h.thread != Some(true) || h.waiting >= HINTS_WAITING {
             return false;
         }
-        s.hints.push(me, Item::Job(Box::new(hint)));
-        drop(s);
-        self.work.notify_one();
+        let c = h.callers.entry(me).or_default();
+        let fresh = c.waiting == 0;
+        if c.waiting >= HINTS_PER_CALLER
+            || c.streams
+                .get(&stream)
+                .is_some_and(|q| q.len() >= HINTS_PER_STREAM)
+        {
+            return false;
+        }
+        let work = match work {
+            HintWork::Ranges { path, mut ranges } => {
+                ranges.retain(|r| r.1 > 0);
+                if ranges.is_empty() {
+                    return true;
+                }
+                HintWork::Ranges { path, ranges }
+            }
+            once => once,
+        };
+        let q = c.streams.entry(stream).or_default();
+        if q.is_empty() {
+            c.turn.push_back(stream);
+        }
+        q.push_back(HintJob {
+            id: new_stream(),
+            tag,
+            work,
+            file: None,
+        });
+        c.waiting += 1;
+        h.waiting += 1;
+        if fresh {
+            h.turn.push_back(me);
+        }
+        drop(h);
+        self.hints.cv.notify_one();
         true
+    }
+
+    /// The caller of `stream` has read its hour `tag`: its hints up to that
+    /// hour are dropped if waiting, and no longer counted in flight if sent.
+    pub fn hints_read_past(&self, stream: u64, tag: i64) {
+        let mut h = self.hints.lock();
+        let before = (h.waiting, h.in_flight);
+        h.drop_waiting(stream, |t| t <= tag);
+        h.release(|g| g.stream == stream && g.tag <= tag);
+        let changed = before != (h.waiting, h.in_flight);
+        drop(h);
+        if changed {
+            self.hints.cv.notify_one();
+        }
+    }
+
+    /// `stream` ended (its read ended, or is no longer followed): its waiting
+    /// hints are dropped (those sent stay counted until read).
+    pub fn hints_end(&self, stream: u64) {
+        self.hints.lock().drop_waiting(stream, |_| true);
+    }
+
+    /// Sends `hint` once on the hint thread (a stream of its own, counted as
+    /// one step). `false` when refused.
+    pub fn hint(&'static self, hint: impl FnOnce() + Send + 'static) -> bool {
+        self.hint_push(
+            new_stream(),
+            0,
+            HintWork::Once {
+                bytes: 0,
+                run: Box::new(move || {
+                    hint();
+                    0
+                }),
+            },
+        )
+    }
+
+    /// The loop of the hint thread: the next step of the next stream when no
+    /// read waits and the bytes in flight allow it.
+    fn serve_hints(&self) {
+        let limits = self.hints.limits;
+        let mut h = self.hints.lock();
+        loop {
+            h.settle(Instant::now(), limits.throughput);
+            let full = h.in_flight > 0
+                && h.in_flight.saturating_add(crate::pread::HINT_STEP) > limits.in_flight;
+            if h.waiting == 0 || full || !self.lock().reads.is_empty() {
+                h = if h.waiting == 0 && h.grants.is_empty() {
+                    self.hints.cv.wait(h).unwrap_or_else(|e| e.into_inner())
+                } else {
+                    // Grants are settled by looking, not by a wake-up.
+                    self.hints
+                        .cv
+                        .wait_timeout(h, POLL)
+                        .map_or_else(|e| e.into_inner().0, |r| r.0)
+                };
+                continue;
+            }
+            let step = h.next_step().expect("a hint waits");
+            drop(h);
+            let sent = step.run();
+            h = self.hints.lock();
+            h.sent(sent);
+        }
     }
 
     /// Most reads in flight at once since the queue started.
@@ -359,8 +624,284 @@ impl Queue {
 
     /// Hints waiting, all callers.
     pub fn hints_waiting(&self) -> usize {
-        self.lock().hints.waiting.values().map(VecDeque::len).sum()
+        self.hints.lock().waiting
     }
+
+    /// Bytes hinted and not known to be read yet.
+    pub fn hints_in_flight(&self) -> u64 {
+        self.hints.lock().in_flight
+    }
+
+    /// What the hint thread did so far.
+    pub fn hint_stats(&self) -> HintStats {
+        self.hints.lock().stats
+    }
+
+    pub fn hint_limits(&self) -> HintLimits {
+        self.hints.limits
+    }
+}
+
+impl Hints {
+    fn lock(&self) -> MutexGuard<'_, HintState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// One step taken from a waiting job, sent without the lock.
+enum Step {
+    Range {
+        stream: u64,
+        tag: i64,
+        job: u64,
+        path: PathBuf,
+        file: Option<Arc<File>>,
+        offset: u64,
+        len: u64,
+    },
+    Once {
+        stream: u64,
+        tag: i64,
+        bytes: u64,
+        run: Box<dyn FnOnce() -> u64 + Send>,
+    },
+}
+
+/// What a step sent: the grant to count, and for a range the file opened.
+struct Sent {
+    stream: u64,
+    tag: i64,
+    bytes: u64,
+    probe: Option<(Arc<File>, u64)>,
+    /// (job, its file: `None` when missing) when the step opened it.
+    opened: Option<(u64, Option<Arc<File>>)>,
+}
+
+impl Step {
+    fn run(self) -> Sent {
+        match self {
+            Step::Range {
+                stream,
+                tag,
+                job,
+                path,
+                file,
+                offset,
+                len,
+            } => {
+                let (file, opened) = match file {
+                    Some(f) => (Some(f), None),
+                    None => {
+                        let f = File::open(&path).ok().map(Arc::new);
+                        (f.clone(), Some((job, f)))
+                    }
+                };
+                let (bytes, probe) = match file {
+                    Some(f) => {
+                        let n = crate::pread::will_need_step(&f, offset, len);
+                        (n, Some((f, offset + n.max(1) - 1)))
+                    }
+                    None => (0, None),
+                };
+                Sent {
+                    stream,
+                    tag,
+                    bytes,
+                    probe,
+                    opened,
+                }
+            }
+            Step::Once {
+                stream,
+                tag,
+                bytes,
+                run,
+            } => {
+                let ran = catch_unwind(AssertUnwindSafe(run)).unwrap_or(0);
+                Sent {
+                    stream,
+                    tag,
+                    bytes: bytes.max(ran),
+                    probe: None,
+                    opened: None,
+                }
+            }
+        }
+    }
+}
+
+impl HintState {
+    /// The next step of the next stream of the next caller, round robin at
+    /// both levels; a job keeps its place in its stream while steps are
+    /// left.
+    fn next_step(&mut self) -> Option<Step> {
+        let me = self.turn.pop_front()?;
+        let c = self.callers.get_mut(&me).expect("caller in turn");
+        let stream = c.turn.pop_front().expect("caller with hints");
+        let q = c.streams.get_mut(&stream).expect("stream in turn");
+        let job = q.front_mut().expect("stream with hints");
+        let (step, finished) = match &mut job.work {
+            HintWork::Ranges { path, ranges } => {
+                let (o, l) = ranges.front_mut().expect("ranges left");
+                let n = (*l).min(crate::pread::HINT_STEP);
+                let offset = *o;
+                *o += n;
+                *l -= n;
+                if *l == 0 {
+                    ranges.pop_front();
+                }
+                let step = Step::Range {
+                    stream,
+                    tag: job.tag,
+                    job: job.id,
+                    path: path.clone(),
+                    file: job.file.clone(),
+                    offset,
+                    len: n,
+                };
+                (Some(step), ranges.is_empty())
+            }
+            HintWork::Once { .. } => (None, true),
+        };
+        let step = if finished {
+            let job = q.pop_front().expect("the front job");
+            c.waiting -= 1;
+            self.waiting -= 1;
+            match (step, job.work) {
+                (Some(step), _) => step,
+                (None, HintWork::Once { bytes, run }) => Step::Once {
+                    stream,
+                    tag: job.tag,
+                    bytes,
+                    run,
+                },
+                (None, HintWork::Ranges { .. }) => unreachable!("a range step"),
+            }
+        } else {
+            step.expect("a range step")
+        };
+        if q.is_empty() {
+            c.streams.remove(&stream);
+        } else {
+            c.turn.push_back(stream);
+        }
+        if c.waiting == 0 {
+            self.callers.remove(&me);
+        } else {
+            self.turn.push_back(me);
+        }
+        Some(step)
+    }
+
+    /// Counts what a step sent; keeps the file it opened for the next steps
+    /// of its job (the job dropped when the file is missing).
+    fn sent(&mut self, s: Sent) {
+        if let Some((job, file)) = s.opened {
+            let missing = file.is_none();
+            let mut dropped = 0;
+            for c in self.callers.values_mut() {
+                if let Some(q) = c.streams.get_mut(&s.stream) {
+                    if missing {
+                        let n = q.len();
+                        q.retain(|j| j.id != job);
+                        dropped = n - q.len();
+                        c.waiting -= dropped;
+                        if q.is_empty() {
+                            c.streams.remove(&s.stream);
+                            c.turn.retain(|&t| t != s.stream);
+                        }
+                    } else if let Some(j) = q.iter_mut().find(|j| j.id == job) {
+                        j.file = file.clone();
+                    }
+                    break;
+                }
+            }
+            self.waiting -= dropped;
+            self.forget_idle_callers();
+        }
+        if s.bytes == 0 {
+            return;
+        }
+        self.stats.steps += 1;
+        self.stats.bytes += s.bytes;
+        self.in_flight += s.bytes;
+        self.stats.peak_in_flight = self.stats.peak_in_flight.max(self.in_flight);
+        self.grants.push(Sending {
+            stream: s.stream,
+            tag: s.tag,
+            bytes: s.bytes,
+            at: Instant::now(),
+            probe: s.probe,
+        });
+    }
+
+    /// Drops the waiting jobs of `stream` whose tag `drop` selects.
+    fn drop_waiting(&mut self, stream: u64, drop: impl Fn(i64) -> bool) {
+        let mut dropped = 0;
+        for c in self.callers.values_mut() {
+            if let Some(q) = c.streams.get_mut(&stream) {
+                let n = q.len();
+                q.retain(|j| !drop(j.tag));
+                dropped = n - q.len();
+                c.waiting -= dropped;
+                if q.is_empty() {
+                    c.streams.remove(&stream);
+                    c.turn.retain(|&t| t != stream);
+                }
+                break;
+            }
+        }
+        if dropped > 0 {
+            self.waiting -= dropped;
+            self.forget_idle_callers();
+        }
+    }
+
+    fn forget_idle_callers(&mut self) {
+        let callers = &mut self.callers;
+        callers.retain(|_, c| c.waiting > 0);
+        self.turn.retain(|t| callers.contains_key(t));
+    }
+
+    /// No longer counts the grants `done` selects.
+    fn release(&mut self, done: impl Fn(&Sending) -> bool) {
+        let mut freed = 0;
+        self.grants.retain(|g| {
+            let d = done(g);
+            if d {
+                freed += g.bytes;
+            }
+            !d
+        });
+        self.in_flight -= freed;
+    }
+
+    /// Releases the grants read by now: their last page in the cache, else
+    /// (when that cannot be told) the time `throughput` takes, at most
+    /// [`MAX_HOLD`].
+    fn settle(&mut self, now: Instant, throughput: u64) {
+        if self.grants.is_empty() {
+            return;
+        }
+        self.release(|g| {
+            let age = now.saturating_duration_since(g.at);
+            if age >= MAX_HOLD {
+                return true;
+            }
+            let seen = g
+                .probe
+                .as_ref()
+                .and_then(|(f, at)| crate::pread::is_cached(f, *at));
+            seen.unwrap_or_else(|| age >= hold(g.bytes, throughput))
+        });
+    }
+}
+
+/// The time a device reading `throughput` bytes per second takes to read
+/// `bytes`.
+fn hold(bytes: u64, throughput: u64) -> Duration {
+    let ns = (bytes as u128 * 1_000_000_000) / throughput.max(1) as u128;
+    Duration::from_nanos(ns.min(u64::MAX as u128) as u64)
 }
 
 /// (result of each item, items not done, an item failed).
@@ -449,7 +990,7 @@ mod tests {
         });
         assert!(g.max.load(SeqCst) <= 4, "{}", g.max.load(SeqCst));
         assert!(q.peak() <= 4);
-        assert_eq!(q.lock().in_flight, 0);
+        wait_for(|| q.lock().in_flight == 0);
     }
 
     fn waiting_reads(q: &Queue) -> usize {
@@ -511,59 +1052,255 @@ mod tests {
         assert_eq!(r.unwrap_err().to_string(), "read job panicked");
         // The pool survives both.
         assert_eq!(q.run_all(vec![1, 2], |i| Ok(i + 1)).unwrap(), vec![2, 3]);
-        assert_eq!(q.lock().in_flight, 0);
+        // The last job's slot is given back just after its caller woke up.
+        wait_for(|| q.lock().in_flight == 0);
+    }
+
+    /// A queue whose `depth` slots are taken by reads held until `open`, and
+    /// with one more read waiting: hints cannot start meanwhile.
+    struct Held {
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl Held {
+        fn open(&self) {
+            let (m, cv) = &*self.gate;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+    }
+    fn hold<'s>(q: &'static Queue, s: &'s std::thread::Scope<'s, '_>) -> Held {
+        let gate: Arc<(Mutex<bool>, Condvar)> = Arc::default();
+        let g = gate.clone();
+        s.spawn(move || {
+            q.run_all((0..q.depth()).collect(), |_| {
+                let (m, cv) = &*g;
+                let mut open = m.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+                Ok(())
+            })
+            .unwrap();
+        });
+        while q.lock().in_flight < q.depth() {
+            std::thread::yield_now();
+        }
+        s.spawn(move || q.run_all(vec![0], |_| Ok(())).unwrap());
+        while waiting_reads(q) < 1 {
+            std::thread::yield_now();
+        }
+        Held { gate }
+    }
+
+    fn once(f: impl FnOnce() + Send + 'static) -> HintWork {
+        HintWork::Once {
+            bytes: 1,
+            run: Box::new(move || {
+                f();
+                1
+            }),
+        }
+    }
+
+    fn wait_for(what: impl Fn() -> bool) {
+        let t = Instant::now();
+        while !what() {
+            assert!(t.elapsed() < Duration::from_secs(20), "timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
-    fn hints_wait_for_reads_and_are_bounded_per_caller() {
+    fn hints_wait_for_reads_run_one_at_a_time_and_are_bounded() {
         let q = queue(2);
-        let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        // Both slots busy with reads; hints and more reads queue meanwhile.
+        // Each hint notes whether a read was waiting when it ran, and how
+        // many hints ran at once.
+        let log: Arc<Mutex<Vec<bool>>> = Arc::default();
+        let running = Arc::new(Gauge::default());
         std::thread::scope(|s| {
-            s.spawn(|| {
-                q.run_all(vec![0, 1], |_| {
-                    let (m, cv) = &*gate;
-                    let mut open = m.lock().unwrap();
-                    while !*open {
-                        open = cv.wait(open).unwrap();
-                    }
-                    Ok(())
-                })
-                .unwrap();
-            });
-            while q.lock().in_flight < 2 {
-                std::thread::yield_now();
-            }
-            // Each hint notes whether a read was still waiting when it ran.
-            let hinted: Arc<Mutex<Vec<bool>>> = Arc::default();
+            let held = hold(q, s);
+            let stream = new_stream();
             let mut accepted = 0;
-            for _ in 0..HINTS_PER_CALLER + 10 {
-                let h = hinted.clone();
-                accepted += q.hint(move || {
-                    let waiting = !q.lock().reads.is_empty();
-                    h.lock().unwrap().push(waiting)
-                }) as usize;
+            for _ in 0..HINTS_PER_STREAM + 5 {
+                let (log, running) = (log.clone(), running.clone());
+                accepted += q.hint_push(
+                    stream,
+                    0,
+                    once(move || {
+                        let waiting = !q.lock().reads.is_empty();
+                        running.run(1);
+                        log.lock().unwrap().push(waiting)
+                    }),
+                ) as usize;
             }
-            assert_eq!(accepted, HINTS_PER_CALLER);
-            s.spawn(|| {
-                q.run_all(vec![0, 1, 2], |_| Ok(())).unwrap();
-            });
-            while waiting_reads(q) < 3 {
-                std::thread::yield_now();
+            assert_eq!(accepted, HINTS_PER_STREAM);
+            // Other streams of this caller, up to the caller's bound.
+            let mut more = 0;
+            while q.hint_push(new_stream(), 0, once(|| ())) {
+                more += 1;
             }
-            let (m, cv) = &*gate;
-            *m.lock().unwrap() = true;
-            cv.notify_all();
-            let t = Instant::now();
-            while hinted.lock().unwrap().len() < HINTS_PER_CALLER {
-                assert!(t.elapsed() < Duration::from_secs(10));
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            // Reads waiting went first.
-            let h = hinted.lock().unwrap();
-            assert_eq!(h.len(), HINTS_PER_CALLER);
-            assert!(h.iter().all(|waiting| !waiting));
+            assert_eq!(more + HINTS_PER_STREAM, HINTS_PER_CALLER);
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(
+                log.lock().unwrap().is_empty(),
+                "a hint ran before the reads"
+            );
+            held.open();
+            wait_for(|| log.lock().unwrap().len() == HINTS_PER_STREAM);
         });
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), HINTS_PER_STREAM);
+        assert!(log.iter().all(|waiting| !waiting));
+        assert_eq!(running.max.load(SeqCst), 1);
+    }
+
+    #[test]
+    fn a_lone_reader_keeps_every_slot_while_hints_wait() {
+        let q = queue(4);
+        let hinted = Arc::new(AtomicUsize::new(0));
+        let stream = new_stream();
+        for _ in 0..HINTS_PER_STREAM {
+            let h = hinted.clone();
+            q.hint_push(
+                stream,
+                0,
+                once(move || {
+                    std::thread::sleep(Duration::from_millis(2));
+                    h.fetch_add(1, SeqCst);
+                }),
+            );
+        }
+        let g = Gauge::default();
+        q.run_all((0..40).collect(), |_| {
+            g.run(3);
+            Ok(())
+        })
+        .unwrap();
+        // Hints never take a read slot: the reads alone are bounded by the
+        // depth, and while they waited no hint started (one at most was
+        // running when they arrived).
+        assert!(g.max.load(SeqCst) <= 4);
+        assert!(q.peak() <= 4);
+        wait_for(|| hinted.load(SeqCst) == HINTS_PER_STREAM);
+    }
+
+    #[test]
+    fn streams_and_callers_take_turns_one_step_each() {
+        let q = queue(1);
+        let order: Arc<Mutex<Vec<(u8, u8)>>> = Arc::default();
+        std::thread::scope(|s| {
+            let held = hold(q, s);
+            // Caller 1 with streams a and b, caller 2 with stream c.
+            let push = |who: u8, stream: u64| {
+                for _ in 0..3 {
+                    let o = order.clone();
+                    let me = (who, stream as u8);
+                    assert!(q.hint_push(stream, 0, once(move || o.lock().unwrap().push(me))));
+                }
+            };
+            let (a, b, c) = (new_stream(), new_stream(), new_stream());
+            push(1, a);
+            push(1, b);
+            s.spawn(move || push(2, c)).join().unwrap();
+            held.open();
+            wait_for(|| order.lock().unwrap().len() == 9);
+            let order = order.lock().unwrap();
+            let who: Vec<u8> = order.iter().map(|o| o.0).collect();
+            // Callers alternate while both have hints; within caller 1, its
+            // streams alternate.
+            assert_eq!(&who[..6], &[1, 2, 1, 2, 1, 2]);
+            let streams: Vec<u8> = order.iter().filter(|o| o.0 == 1).map(|o| o.1).collect();
+            assert_eq!(streams, [a, b, a, b, a, b].map(|x| x as u8));
+        });
+    }
+
+    /// A directory on the file system of the build (`/tmp` may be tmpfs,
+    /// which neither evicts nor reads ahead).
+    fn scratch() -> tempfile::TempDir {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&base).unwrap();
+        tempfile::tempdir_in(base).unwrap()
+    }
+
+    #[test]
+    fn hinted_bytes_in_flight_stay_within_the_limit_and_reads_release_them() {
+        // A slow assumed device (1 MB/s: a 128 KiB step holds ~130 ms when
+        // its pages cannot be seen).
+        let limits = HintLimits {
+            in_flight: 300 << 10,
+            throughput: 1_000_000,
+        };
+        let q: &'static Queue = Box::leak(Box::new(Queue::with_hint_limits(2, limits)));
+        q.start();
+        let dir = scratch();
+        let path = dir.path().join("f");
+        std::fs::write(&path, vec![7u8; 4 << 20]).unwrap();
+        let stream = new_stream();
+        for hour in 0..4i64 {
+            let o = hour as u64 * (1 << 20);
+            assert!(q.hint_push(
+                stream,
+                hour,
+                HintWork::Ranges {
+                    path: path.clone(),
+                    ranges: VecDeque::from(vec![(o, 1 << 20), (o, 0)]),
+                },
+            ));
+        }
+        // Steps of one `posix_fadvise` each, never more than the limit in
+        // flight (two steps of 128 KiB fit 300 KiB, three do not).
+        wait_for(|| q.hint_stats().steps >= 2);
+        let st = q.hint_stats();
+        assert!(st.peak_in_flight <= limits.in_flight, "{st:?}");
+        assert_eq!(st.bytes, st.steps * crate::pread::HINT_STEP);
+        // Hour 0 read, and 1: their steps no longer count; what waits of
+        // them is dropped; hours 2 and 3 go on.
+        q.hints_read_past(stream, 1);
+        let left = q.hints_waiting();
+        assert!(left <= 2, "{left}");
+        wait_for(|| q.hint_stats().steps >= 4);
+        assert!(q.hint_stats().peak_in_flight <= limits.in_flight);
+        q.hints_end(stream);
         assert_eq!(q.hints_waiting(), 0);
+        // Sent steps settle by themselves (page seen, or the assumed time).
+        wait_for(|| q.hints_in_flight() == 0);
+        // A missing file: its job is dropped, nothing counted.
+        let before = q.hint_stats();
+        assert!(q.hint_push(
+            stream,
+            9,
+            HintWork::Ranges {
+                path: dir.path().join("none"),
+                ranges: VecDeque::from(vec![(0, 1 << 20)]),
+            },
+        ));
+        wait_for(|| q.hints_waiting() == 0);
+        assert_eq!(q.hint_stats(), before);
+    }
+
+    #[test]
+    fn steps_are_counted_until_their_pages_are_seen_or_the_time_passes() {
+        let mut h = HintState::default();
+        let t0 = Instant::now();
+        h.in_flight = 3;
+        for (stream, bytes) in [(1, 1), (2, 2)] {
+            h.grants.push(Sending {
+                stream,
+                tag: 0,
+                bytes,
+                at: t0,
+                probe: None,
+            });
+        }
+        // 1 byte/s: 1 s and 2 s.
+        h.settle(t0 + Duration::from_millis(100), 1);
+        assert_eq!(h.in_flight, 3);
+        // Bound by `MAX_HOLD` whatever the throughput says.
+        h.settle(t0 + MAX_HOLD, 1);
+        assert_eq!(h.in_flight, 0);
+        assert_eq!(
+            super::hold(128 << 10, 100_000_000),
+            Duration::from_nanos(1_310_720)
+        );
     }
 }

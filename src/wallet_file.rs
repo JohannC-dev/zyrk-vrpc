@@ -608,28 +608,29 @@ impl WalletFile {
     /// `path` waits on: its tail (footer and tables), and its directory
     /// chunk once the tail is in the page cache (found from the cached
     /// tail). Only `posix_fadvise(WILLNEED)` and cache-only reads: nothing is
-    /// waited for or decoded. `chunk`: look for the chunk too; returns
-    /// whether it was hinted.
-    pub fn will_need_lookup(path: &Path, wallet: u32, chunk: bool) -> bool {
+    /// waited for or decoded. `chunk`: look for the chunk too. Returns
+    /// whether the chunk was looked for, and the bytes hinted (one
+    /// [`crate::pread::HINT_STEP`] at most).
+    pub fn will_need_lookup(path: &Path, wallet: u32, chunk: bool) -> (bool, u64) {
         let Ok(file) = File::open(path) else {
-            return false;
+            return (false, 0);
         };
         let Ok(len) = file.metadata().map(|m| m.len()) else {
-            return false;
+            return (false, 0);
         };
         if chunk
             && let Ok(dup) = file.try_clone()
             && let Some(wf) = Self::from_cache(dup)
         {
             let k = wf.chunks.partition_point(|c| c.0 <= wallet);
-            if let Some(&(_, _, off, l)) = k.checked_sub(1).and_then(|k| wf.chunks.get(k)) {
-                crate::pread::will_need(&wf.file, off, l as u64);
-            }
-            return true;
+            let sent = match k.checked_sub(1).and_then(|k| wf.chunks.get(k)) {
+                Some(&(_, _, off, l)) => crate::pread::will_need_step(&wf.file, off, l as u64),
+                None => 0,
+            };
+            return (true, sent);
         }
         let tail = len.min(TAIL);
-        crate::pread::will_need(&file, len - tail, tail);
-        false
+        (false, crate::pread::will_need_step(&file, len - tail, tail))
     }
 
     pub fn frame_count(&self) -> usize {
@@ -1190,22 +1191,21 @@ mod tests {
         // where the file system reads from the cache alone (not tmpfs).
         let nowait = crate::pread::read_cached(&File::open(&path)?, &mut [0; 1], 0) == 1;
         for wallet in [0, 75, 149, 10_000] {
-            assert_eq!(WalletFile::will_need_lookup(&path, wallet, true), nowait);
+            assert_eq!(WalletFile::will_need_lookup(&path, wallet, true).0, nowait);
         }
         // Tail only, or no file: nothing more.
-        assert!(!WalletFile::will_need_lookup(&path, 3, false));
-        assert!(!WalletFile::will_need_lookup(
-            &dir.path().join("none"),
-            3,
-            true
-        ));
+        let len = std::fs::metadata(&path)?.len();
+        assert_eq!(
+            WalletFile::will_need_lookup(&path, 3, false),
+            (false, len.min(TAIL))
+        );
+        assert_eq!(
+            WalletFile::will_need_lookup(&dir.path().join("none"), 3, true),
+            (false, 0)
+        );
         // A file that is not a wallet file: its tail hinted, nothing parsed.
         std::fs::write(dir.path().join("x"), vec![0u8; 100_000])?;
-        assert!(!WalletFile::will_need_lookup(
-            &dir.path().join("x"),
-            3,
-            true
-        ));
+        assert!(!WalletFile::will_need_lookup(&dir.path().join("x"), 3, true).0);
         Ok(())
     }
 

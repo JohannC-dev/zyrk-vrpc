@@ -4,11 +4,15 @@
 //! returned). Once a caller (a thread: one execution in a sandbox) has read
 //! two hours of the same scope and window in a row, each of its reads sends,
 //! for the next hours of the window, the files the next reads will wait on
-//! as readahead hints: `posix_fadvise(WILLNEED)` run by the I/O threads of
-//! the process-wide read queue (`token_history::read_queue`, hint class:
-//! after every waiting read, fair between callers). Nothing is decoded, nor
-//! read on the caller's thread, so nothing is charged to its read time but
-//! choosing what to send.
+//! as readahead hints: `posix_fadvise(WILLNEED)` sent by the hint thread of
+//! the process-wide read queue (`token_history::read_queue`), which
+//! sends them one small step at a time, after every waiting read, fair
+//! between callers and between their reads, and keeps what the whole process
+//! has hinted and not yet read within a small bound
+//! (`TOKEN_HISTORY_READ_AHEAD_INFLIGHT_KB`). Nothing is decoded, nor read on
+//! the caller's thread, so nothing is charged to its read time but choosing
+//! what to send. Each hour returned tells the queue that the hints up to it
+//! are read.
 //!
 //! - a token's hour: its blocks (and signature ranges), whose locations the
 //!   window's plan holds;
@@ -23,20 +27,24 @@
 use crate::{HOUR, Target};
 use funrun_proto::columns::ReadRequest;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     fs::File,
     path::PathBuf,
     sync::Mutex,
     thread::ThreadId,
 };
-use token_history::wallet_file::{self, WalletFile};
+use token_history::{
+    read_queue::{HintWork, Queue},
+    wallet_file::{self, WalletFile},
+};
 
 /// How far a read is read ahead.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadAhead {
     /// Hours ahead at most (`TOKEN_HISTORY_READ_AHEAD_HOURS`, default 4).
     pub hours: usize,
-    /// Bytes hinted ahead at most (`TOKEN_HISTORY_READ_AHEAD_MB`, default 32).
+    /// Bytes ahead of the hour returned at most, per read
+    /// (`TOKEN_HISTORY_READ_AHEAD_MB`, default 8).
     pub bytes: u64,
 }
 
@@ -44,7 +52,7 @@ impl Default for ReadAhead {
     fn default() -> Self {
         ReadAhead {
             hours: 4,
-            bytes: 32 << 20,
+            bytes: 8 << 20,
         }
     }
 }
@@ -67,6 +75,8 @@ pub(crate) struct Streak {
     last: i64,
     /// Hours sent, and for a wallet hour how far: 1 tail, 2.. chunk tries.
     sent: BTreeMap<i64, u8>,
+    /// Its hints in the read queue.
+    stream: u64,
 }
 
 impl Streak {
@@ -79,6 +89,16 @@ impl Streak {
             signatures: r.with_signatures,
             last: hour,
             sent: BTreeMap::new(),
+            stream: token_history::read_queue::new_stream(),
+        }
+    }
+
+    /// No more read ahead: its hints still waiting are dropped.
+    fn end(self) {
+        if !self.sent.is_empty()
+            && let Some(q) = Queue::global()
+        {
+            q.hints_end(self.stream);
         }
     }
 
@@ -115,25 +135,42 @@ impl Callers {
     pub(crate) fn take(&self, r: &ReadRequest) -> Option<Streak> {
         let me = std::thread::current().id();
         let s = self.lock().remove(&me)?;
-        s.continued_by(r).then_some(s)
+        if s.continued_by(r) {
+            Some(s)
+        } else {
+            s.end();
+            None
+        }
     }
 
     /// Records that `r` returned `hour` (`None`: the read ended or failed,
     /// the streak with it).
     pub(crate) fn put(&self, r: &ReadRequest, streak: Option<Streak>, hour: Option<i64>) {
         let Some(hour) = hour else {
+            if let Some(s) = streak {
+                s.end();
+            }
             return;
         };
         let mut s = streak.unwrap_or_else(|| Streak::of(r, hour));
         s.last = hour;
+        if !s.sent.is_empty()
+            && let Some(q) = Queue::global()
+        {
+            // Read: no longer in flight at the disk, nor worth sending.
+            q.hints_read_past(s.stream, hour);
+        }
         s.sent.retain(|&h, _| h > hour);
         let mut streaks = self.lock();
         if streaks.len() >= CALLERS
             && let Some(k) = streaks.keys().next().copied()
+            && let Some(old) = streaks.remove(&k)
         {
-            streaks.remove(&k);
+            old.end();
         }
-        streaks.insert(std::thread::current().id(), s);
+        if let Some(old) = streaks.insert(std::thread::current().id(), s) {
+            old.end();
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ThreadId, Streak>> {
@@ -185,29 +222,48 @@ pub(crate) fn send(
                 .map(|b| (b.row_start as u64 * w as u64, b.rows as u64 * w as u64))
                 .collect();
             let size: u64 = ranges.iter().chain(&sigs).map(|r| r.1).sum();
-            if bytes + size > limits.bytes {
+            // An hour larger than the bytes allowed alone, the next one: its
+            // first bytes (what its read waits on first).
+            let cut = bytes == 0 && size > limits.bytes;
+            if bytes + size > limits.bytes && !cut {
                 break;
             }
             bytes += size;
             if streak.sent.contains_key(&h) {
+                if cut {
+                    break;
+                }
                 continue;
             }
             merge(&mut ranges);
             let mut sigs = sigs;
             merge(&mut sigs);
+            if cut {
+                let mut left = limits.bytes;
+                keep_first(&mut ranges, &mut left);
+                keep_first(&mut sigs, &mut left);
+            }
             let blocks_path = hdir(&row.name).join(&row.blocks_file);
             let sigs_path = hdir(&row.name).join("sigs.bin");
-            let sent = token_history::pread::will_need_later(move || {
-                hint(&blocks_path, &ranges);
-                if !sigs.is_empty() {
-                    hint(&sigs_path, &sigs);
-                }
-            });
-            if !sent {
+            let later = |path: PathBuf, ranges: Vec<(u64, u64)>| {
+                token_history::pread::will_need_later(
+                    streak.stream,
+                    h,
+                    HintWork::Ranges {
+                        path,
+                        ranges: VecDeque::from(ranges),
+                    },
+                )
+            };
+            if !later(blocks_path, ranges) {
                 break;
             }
             callers.note(h, "blocks");
             streak.sent.insert(h, 1);
+            // Signatures (when read) after the blocks, as the read reads them.
+            if (!sigs.is_empty() && !later(sigs_path, sigs)) || cut {
+                break;
+            }
         }
     } else {
         let mut hours: Vec<i64> = c
@@ -245,12 +301,20 @@ pub(crate) fn send(
                 }
             }
             let chunk = stage > 0;
-            let sent = token_history::pread::will_need_later(move || {
-                WalletFile::will_need_lookup(&path, id, chunk);
-                for p in opened {
-                    let _ = File::open(p);
-                }
-            });
+            let sent = token_history::pread::will_need_later(
+                streak.stream,
+                h,
+                HintWork::Once {
+                    bytes: WALLET_HOUR_BYTES,
+                    run: Box::new(move || {
+                        let (_, bytes) = WalletFile::will_need_lookup(&path, id, chunk);
+                        for p in opened {
+                            let _ = File::open(p);
+                        }
+                        bytes
+                    }),
+                },
+            );
             if !sent {
                 break;
             }
@@ -258,6 +322,20 @@ pub(crate) fn send(
             streak.sent.insert(h, stage + 1);
         }
     }
+}
+
+/// The first `left` bytes of `ranges` (in order), `left` lowered by them.
+fn keep_first(ranges: &mut Vec<(u64, u64)>, left: &mut u64) {
+    let mut out = Vec::new();
+    for &(o, l) in ranges.iter() {
+        if *left == 0 {
+            break;
+        }
+        let n = l.min(*left);
+        out.push((o, n));
+        *left -= n;
+    }
+    *ranges = out;
 }
 
 /// Sorted, adjacent ranges merged.
@@ -273,16 +351,6 @@ fn merge(ranges: &mut Vec<(u64, u64)>) {
     *ranges = out;
 }
 
-/// `posix_fadvise(WILLNEED)` of `ranges` of the file at `path` (a hint:
-/// a missing file is skipped).
-fn hint(path: &std::path::Path, ranges: &[(u64, u64)]) {
-    if let Ok(f) = File::open(path) {
-        for &(o, l) in ranges {
-            token_history::pread::will_need(&f, o, l);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -290,5 +358,8 @@ mod tests {
         let mut r = vec![(100, 10), (0, 50), (50, 20), (110, 5), (200, 1), (60, 5)];
         super::merge(&mut r);
         assert_eq!(r, vec![(0, 70), (100, 15), (200, 1)]);
+        let mut left = 80;
+        super::keep_first(&mut r, &mut left);
+        assert_eq!((r, left), (vec![(0, 70), (100, 10)], 0));
     }
 }

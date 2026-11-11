@@ -35,36 +35,78 @@ pub const GAP: u64 = 16 << 10;
 /// Longest run that bridges gaps (adjacent or overlapping ranges always merge).
 const RUN: u64 = 256 << 10;
 
-/// Bytes hinted per `posix_fadvise` call at most: Linux reads at most the
-/// larger of the file's readahead window and the device's largest I/O per
-/// `WILLNEED` (128 KiB by default) and drops the rest of the range.
-const HINT_CHUNK: u64 = 128 << 10;
+/// Bytes of one read-ahead step ([`will_need_step`]): one `posix_fadvise`
+/// call, which Linux serves up to the larger of the file's readahead window
+/// and the device's largest I/O (128 KiB by default), dropping the rest.
+pub const HINT_STEP: u64 = 128 << 10;
 
 /// Asynchronous readahead of `[offset, offset + len)`; a hint, errors ignored.
+/// One call, as before the read queue: Linux reads at most one readahead
+/// window of it (the blocking read that follows reads the rest).
 pub fn will_need(file: &File, offset: u64, len: u64) {
-    let end = offset.saturating_add(len);
-    let mut at = offset;
-    while at < end {
-        let n = (end - at).min(HINT_CHUNK);
+    if len > 0 {
         // SAFETY: plain syscall on a valid descriptor.
         unsafe {
             libc::posix_fadvise(
                 file.as_raw_fd(),
-                at as libc::off_t,
-                n as libc::off_t,
+                offset as libc::off_t,
+                len as libc::off_t,
                 libc::POSIX_FADV_WILLNEED,
             );
         }
-        at += n;
     }
 }
 
-/// Readahead of `ranges` of `file`, sent later by the queue's I/O threads
-/// (served when no read waits, fair between callers): nothing is read, and
-/// the calling thread only queues it. `false` when not sent (queue off,
-/// or this caller's hints already at their bound).
-pub fn will_need_later(job: impl FnOnce() + Send + 'static) -> bool {
-    crate::read_queue::Queue::global().is_some_and(|q| q.hint(job))
+/// One read-ahead step: readahead of `[offset, offset + len)` with `len` at
+/// most [`HINT_STEP`] (more is cut); the bytes hinted.
+pub fn will_need_step(file: &File, offset: u64, len: u64) -> u64 {
+    let n = len.min(HINT_STEP);
+    will_need(file, offset, n);
+    n
+}
+
+/// Whether the page holding byte `offset` of `file` is in the page cache and
+/// read (`preadv2(RWF_NOWAIT)` of one byte, never waits): `Some(false)` while
+/// it is still being read from the disk or absent, `None` when this cannot
+/// be told (unsupported by the file system, refused). Past the end: `Some(true)`.
+pub fn is_cached(file: &File, offset: u64) -> Option<bool> {
+    if NO_PREADV2.load(Relaxed) {
+        return None;
+    }
+    let mut b = [0u8; 1];
+    let iov = libc::iovec {
+        iov_base: b.as_mut_ptr().cast(),
+        iov_len: 1,
+    };
+    // SAFETY: `iov` points into `b`, writable for one byte for the duration
+    // of the call; the descriptor is valid.
+    let n = unsafe {
+        libc::preadv2(
+            file.as_raw_fd(),
+            &iov,
+            1,
+            offset as libc::off_t,
+            libc::RWF_NOWAIT,
+        )
+    };
+    if n >= 0 {
+        return Some(true);
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EAGAIN) => Some(false),
+        Some(libc::EPERM | libc::ENOSYS) => {
+            NO_PREADV2.store(true, Relaxed);
+            None
+        }
+        _ => None,
+    }
+}
+
+/// A read-ahead job for the queue's hint thread (see
+/// [`crate::read_queue::Queue::hint_push`]); `false` when not taken (queue
+/// off, or the hints waiting already at their bounds).
+pub fn will_need_later(stream: u64, tag: i64, work: crate::read_queue::HintWork) -> bool {
+    crate::read_queue::Queue::global().is_some_and(|q| q.hint_push(stream, tag, work))
 }
 
 /// Reads into `buf` the bytes at `offset` the page cache holds, without

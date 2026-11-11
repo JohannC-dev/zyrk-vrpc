@@ -106,9 +106,14 @@ fn a_token_read_is_read_ahead_after_two_hours_within_the_window() -> Result<()> 
     )?;
     read(&reader, window(&token, H0 + HOURS), Some(2));
     assert_eq!(hours_sent(&reader, "blocks"), vec![H0 + 2, H0 + 3]);
+    // An hour larger than the bytes allowed: the first bytes of the next
+    // hour only.
     let reader = self::reader(dir, Some(ReadAhead { hours: 4, bytes: 1 }))?;
     read(&reader, window(&token, H0 + HOURS), None);
-    assert!(reader.read_ahead_log().is_empty());
+    assert_eq!(
+        hours_sent(&reader, "blocks"),
+        (H0 + 2..H0 + HOURS).collect::<Vec<_>>()
+    );
     // Off.
     let reader = self::reader(dir, None)?;
     read(&reader, window(&token, H0 + HOURS), None);

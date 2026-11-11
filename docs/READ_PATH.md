@@ -15,8 +15,10 @@ Chacune a un interrupteur.
 | `TOKEN_HISTORY_WINDOW_PLAN` | on | `off` : chaque heure est planifiée par ses propres requêtes SQLite, comme avant. |
 | `TOKEN_HISTORY_INDEX_PREFETCH` | on | `off` : pas de préchargement des pages du B-tree `blocks` (n'agit qu'avec le plan de fenêtre). |
 | `TOKEN_HISTORY_READ_AHEAD` | on | `off` : pas de lecture anticipée des heures suivantes. |
-| `TOKEN_HISTORY_READ_AHEAD_HOURS` | 4 | Heures lues en avance au plus. |
-| `TOKEN_HISTORY_READ_AHEAD_MB` | 32 | Octets indiqués en avance au plus (Mo). |
+| `TOKEN_HISTORY_READ_AHEAD_HOURS` | 4 | Heures lues en avance au plus, par lecture. |
+| `TOKEN_HISTORY_READ_AHEAD_MB` | 8 | Octets en avance de l'heure rendue au plus, par lecture (Mo). |
+| `TOKEN_HISTORY_READ_AHEAD_INFLIGHT_KB` | 128 | Octets indiqués et pas encore lus au plus, pour tout le processus (Kio). |
+| `TOKEN_HISTORY_READ_AHEAD_ASSUMED_MBPS` | 100 | Débit du disque supposé (Mo/s), quand la fin d'une indication ne peut pas se voir. |
 
 Les mêmes réglages existent en code : `ColumnsReader::with_options(ReadOptions { .. })`.
 
@@ -32,15 +34,17 @@ Les mêmes réglages existent en code : `ColumnsReader::with_options(ReadOptions
 - Une lecture bloquante isolée reste faite par l'appelant, avec une place
   prise dans la même limite (sans passage par un autre thread si une place
   est libre).
-- Les indications de lecture anticipée (`posix_fadvise(WILLNEED)`) passent
-  par la même file, après toutes les lectures en attente, la moitié de la
-  profondeur au plus, 64 en attente par appelant au plus.
+- Les indications de lecture anticipée (`posix_fadvise(WILLNEED)`) ne
+  prennent aucune place de lecture : un seul thread d'indications les envoie,
+  par pas de 128 Kio (un appel), et seulement quand aucune lecture n'attend
+  dans la file (voir « Limite des indications » plus bas).
 - Sandbox : le groupe de threads démarre après seccomp ; la liste blanche
   n'a pas changé (`clone` avec `CLONE_THREAD` y était déjà).
   `funrun-sandbox --probe` vérifie que la file lit et envoie une indication
   sous isolation (`read_queue: ok`).
-- `posix_fadvise(WILLNEED)` est découpé en morceaux de 128 Kio : Linux ne lit
-  qu'une fenêtre de lecture anticipée par appel et ignore le reste.
+- Les lectures réelles gardent l'indication d'avant la file : un seul
+  `posix_fadvise(WILLNEED)` par lecture manquante (Linux en lit une fenêtre
+  de lecture anticipée ; la lecture bloquante qui suit lit le reste).
 
 ## 2. Un plan pour toute la fenêtre (`sealed::WindowPlan`, `btree.rs`)
 
@@ -65,8 +69,44 @@ Les mêmes réglages existent en code : `ColumnsReader::with_options(ReadOptions
   répertoire du wallet, trouvé dans la fin déjà en cache (aucune lecture
   disque, aucun décodage). Les frames de la copie d'un wallet actif ne sont
   connues qu'après décodage : pas lues en avance.
-- Seulement des `posix_fadvise(WILLNEED)` exécutés par les threads d'E/S :
-  rien n'est décodé en avance ni compté dans `read_ms` à part le choix.
+- Seulement des `posix_fadvise(WILLNEED)` envoyés par le thread
+  d'indications : rien n'est décodé en avance ni compté dans `read_ms` à part
+  le choix (sur le thread appelant : la liste des plages, quelques µs).
+- Une heure plus grosse que `TOKEN_HISTORY_READ_AHEAD_MB` à elle seule (la
+  suivante) : ses premiers octets seulement.
+
+### Limite des indications (tout le processus)
+
+Le noyau lit une indication après le retour de l'appel, et le disque (file
+`none`) sert d'abord ce qui est déjà en file : une indication de 32 Mo
+retardait de 15 ms une lecture de 4 Kio sans rapport (même sur NVMe). Les
+indications sont donc bornées là où elles coûtent, au disque :
+
+- Un seul thread d'indications (démarré à la première), pas de 128 Kio, à
+  tour de rôle entre appelants puis entre les lectures (portées) d'un
+  appelant : la première portée ne prend pas tout.
+- Aucun pas ne part tant qu'une lecture attend dans la file.
+- Octets indiqués et pas encore lus, pour tout le processus :
+  `TOKEN_HISTORY_READ_AHEAD_INFLIGHT_KB` (128 Kio, un pas) au plus ; un pas
+  part toujours si rien n'est en vol.
+- Le noyau ne dit pas quand une indication est lue. Un pas compte « en vol »
+  jusqu'au premier de :
+  1. l'appelant a lu son heure (sa lecture l'a trouvé en cache, ou l'a
+     attendu) ;
+  2. la dernière page du pas est en cache et lue (`preadv2(RWF_NOWAIT)`
+     d'un octet, regardé toutes les 0,5 ms par le thread d'indications) :
+     un disque lent ou chargé par d'autres processus garde le pas en vol ;
+  3. si le système de fichiers ne peut pas le dire (pas de `RWF_NOWAIT`), ou
+     pour un pas dont les pages ne sont pas connues (wallet), le temps que
+     `TOKEN_HISTORY_READ_AHEAD_ASSUMED_MBPS` met à le lire ;
+  4. 250 ms dans tous les cas (pages lues puis aussitôt évincées).
+- En attente : 16 par portée, 256 par appelant, 1 024 en tout ; au-delà,
+  refusé (renvoyé à l'appel suivant, ou jamais). Une lecture terminée ou
+  abandonnée retire ses indications en attente.
+
+Ce qu'une lecture sans rapport attend en plus à cause des indications est
+donc borné par ce que le disque met à lire 128 Kio (≈ 0,07 ms ici, ≈ 0,65 ms
+à 200 Mo/s), quel que soit le nombre de lectures anticipées.
 
 ## Mesures (store réel de 24 h, `research/slowdisk`)
 
