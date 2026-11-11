@@ -3,7 +3,7 @@
 #[cfg(feature = "profile")]
 mod on {
     use std::sync::atomic::{AtomicU64, Ordering};
-    pub const NAMES: [&str; 11] = [
+    pub const NAMES: [&str; 14] = [
         "read_plan(coverage,postings,ready)",
         "reload_hours",
         "sealed_plan(sqlite)",
@@ -15,11 +15,18 @@ mod on {
         "select(rows,ops,push)",
         "finish(batch)",
         "blocks(count)",
+        "flat frames(count)",
+        "projected frames(count)",
+        "flat rows via Row(count)",
     ];
-    pub static NS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+    pub static NS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
     pub static ROWS: AtomicU64 = AtomicU64::new(0);
     pub fn add(i: usize, t: std::time::Instant) {
         NS[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    /// Adds `n` to counter `i` (a `(count)` entry of `NAMES`).
+    pub fn bump(i: usize, n: u64) {
+        NS[i].fetch_add(n, Ordering::Relaxed);
     }
     pub fn count(blocks: u64, rows: u64) {
         NS[10].fetch_add(blocks, Ordering::Relaxed);
@@ -36,11 +43,14 @@ mod on {
     }
 }
 #[cfg(feature = "profile")]
-pub use on::{add, count, take};
+pub use on::{add, bump, count, take};
 
 #[cfg(not(feature = "profile"))]
 #[inline(always)]
 pub fn add(_: usize, _: std::time::Instant) {}
+#[cfg(not(feature = "profile"))]
+#[inline(always)]
+pub fn bump(_: usize, _: u64) {}
 #[cfg(not(feature = "profile"))]
 #[inline(always)]
 pub fn count(_: u64, _: u64) {}
@@ -98,4 +108,19 @@ pub fn decode_cost(
         n += ops.len();
     }
     Ok(n)
+}
+
+/// The decoders of `sealed::read` alone on one decompressed frame, every
+/// row asked for (`examples/flat_cost.rs`): `packed2::project` on the read's
+/// spec (its row count), the flat decoder (`None`: left to the projection),
+/// and a parse of every byte with `Reader::skip`'s checks.
+pub fn project_rows(raw: &[u8], market: bool) -> anyhow::Result<usize> {
+    let p = token_history::packed2::project(raw, None, crate::row::row_spec(market))?;
+    Ok(p.rows.len())
+}
+pub fn flat_decode(raw: &[u8], market: bool) -> Option<usize> {
+    crate::flat::Flat::decode(raw, None, market).map(|f| f.used().len())
+}
+pub fn flat_skip(raw: &[u8]) -> bool {
+    crate::flat::skip_frame(raw)
 }

@@ -40,8 +40,10 @@ use token_history::{
     thp2::Store,
 };
 
+mod b58;
 mod batch;
 pub mod export;
+mod flat;
 #[doc(hidden)]
 pub mod profile;
 mod row;
@@ -49,6 +51,7 @@ mod sealed;
 pub mod snapshot;
 
 pub use batch::batch_bytes;
+pub use flat::{DECODER_ENV, batch_difference, frame_counts, set_flat};
 
 pub const HOUR: i64 = 3_600_000;
 
