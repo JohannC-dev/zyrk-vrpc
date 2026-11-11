@@ -1,6 +1,5 @@
 /**
- * Limits of funrun v2, mirrored from `crates/funrun-proto/src/limits.rs`
- * (`ExecLimits::default()` and `AccountLimits::default()`). The server is the
+ * Limits of funrun v2, mirrored from the server defaults. The server is the
  * authority; these constants let tools and programs plan around them.
  *
  * No dependency: safe to import from guest code.

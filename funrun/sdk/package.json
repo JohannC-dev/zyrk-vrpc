@@ -3,11 +3,6 @@
   "version": "0.2.0",
   "description": "SDK and CLI for Zyrk hosted functions (funrun v2)",
   "license": "UNLICENSED",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/JohannC-dev/zyrk-vrpc.git",
-    "directory": "funrun/sdk"
-  },
   "publishConfig": {
     "access": "public",
     "provenance": false
