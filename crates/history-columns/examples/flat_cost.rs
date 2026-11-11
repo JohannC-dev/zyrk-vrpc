@@ -14,7 +14,7 @@ use rusqlite::{Connection, params};
 use std::{path::Path, time::Instant};
 use token_history::thp2::{Store, parse_entries};
 
-/// Instruction pointers sampled by `SIGPROF` (`SAMPLE=1`).
+/// Instruction pointers sampled by `SIGPROF` (`SAMPLE`).
 static SAMPLES: [std::sync::atomic::AtomicU64; 1 << 20] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 1 << 20];
 static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

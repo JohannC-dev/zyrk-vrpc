@@ -11,10 +11,13 @@
 //! with_tx), unless `FLAGS=quick` (side any, all flags off or all on).
 //! `THREADS` workers (default: all cores) each read with one decoder at a
 //! time, on their own thread (the decoder is chosen per thread). Prints one
-//! JSON line per difference and a summary; exits with 1 when any differs.
+//! JSON line per difference and a summary (with the frames the flat decoder
+//! read and those it left to the projection); exits with 1 when any differs.
+//! `with_signatures` reads restore stored signatures on a store with
+//! `sigs.bin` (e.g. `coldbench/store-sigs`).
 use anyhow::Result;
 use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
-use history_columns::{ColumnsReader, Live, batch_difference, set_flat};
+use history_columns::{ColumnsReader, Live, batch_difference, frame_counts, set_flat};
 use rusqlite::Connection;
 use serde_json::json;
 use std::{
@@ -158,6 +161,7 @@ fn main() -> Result<()> {
         AtomicU64::new(0),
     );
     let (tree_ns, flat_ns) = (AtomicU64::new(0), AtomicU64::new(0));
+    let (flat_frames, projected_frames) = (AtomicU64::new(0), AtomicU64::new(0));
     let out = Mutex::new(std::io::stdout());
     let t0 = Instant::now();
     std::thread::scope(|s| {
@@ -170,8 +174,12 @@ fn main() -> Result<()> {
                     let tree = read_all(&reader, r, false);
                     tree_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     let t = Instant::now();
+                    frame_counts();
                     let flat = read_all(&reader, r, true);
                     flat_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    let (f, p) = frame_counts();
+                    flat_frames.fetch_add(f, Ordering::Relaxed);
+                    projected_frames.fetch_add(p, Ordering::Relaxed);
                     let mut diff = None;
                     if tree.len() != flat.len() {
                         diff = Some(format!("{} batches != {}", tree.len(), flat.len()));
@@ -221,6 +229,7 @@ fn main() -> Result<()> {
     let summary = json!({"store": dir, "scopes": scopes.len(), "reads_per_decoder": tasks.len(),
         "batches_compared": batches.load(Ordering::Relaxed), "ops_compared": ops.load(Ordering::Relaxed),
         "errors_compared": errors.load(Ordering::Relaxed), "reads_differing": differ.load(Ordering::Relaxed),
+        "frames_flat": flat_frames.load(Ordering::Relaxed), "frames_projected": projected_frames.load(Ordering::Relaxed),
         "tree_thread_s": tree_ns.load(Ordering::Relaxed) as f64 / 1e9, "flat_thread_s": flat_ns.load(Ordering::Relaxed) as f64 / 1e9,
         "wall_s": t0.elapsed().as_secs_f64()});
     println!("{summary}");

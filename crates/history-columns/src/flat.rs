@@ -1409,15 +1409,67 @@ impl<'a> Flat<'a> {
     }
 }
 
-/// `row::decimal_f64` without allocating: the exact case first, then the
-/// text of `history::dec_text` parsed from a stack buffer.
+/// `row::decimal_f64` without allocating: its exact case, then
+/// [`nearest`] (17 to 19 digits, the usual prices), then the text of
+/// `history::dec_text` parsed from a stack buffer.
 #[inline]
 pub(crate) fn decimal_f64(n: i128, scale: u32) -> f64 {
     if n.abs() < row::EXACT && (scale as usize) < row::POW10.len() {
         return n as f64 / row::POW10[scale as usize];
     }
+    if let Some(v) = nearest(n, scale) {
+        return v;
+    }
     let mut buf = [0u8; 96];
     dec_text(n, scale, &mut buf).parse().unwrap_or(f64::NAN)
+}
+
+/// Powers of 5 up to 5^31 (below 2^72).
+const POW5: [u128; 32] = {
+    let mut p = [1u128; 32];
+    let mut i = 1;
+    while i < 32 {
+        p[i] = p[i - 1] * 5;
+        i += 1;
+    }
+    p
+};
+
+/// `n / 10^scale` rounded to the nearest `f64`, ties to even: the value
+/// parsing its exact decimal text gives (Rust's float parsing rounds
+/// correctly). For `2^53 <= |n| < 2^64` and `4 <= scale <= 31`, else `None`.
+///
+/// `n / 10^scale = (n / 5^scale) / 2^scale`: the quotient of `n << k` by
+/// `5^scale` (`k` so that it has 54 or 55 bits, in 128 bits since
+/// `5^scale < 2^72`) and its remainder give the 53 bits and the rounding.
+#[inline]
+fn nearest(n: i128, scale: u32) -> Option<f64> {
+    let u = n.unsigned_abs();
+    if !(1u128 << 53..1u128 << 64).contains(&u) || !(4..=31).contains(&scale) {
+        return None;
+    }
+    let d = POW5[scale as usize];
+    let (a, b) = (128 - u.leading_zeros(), 128 - d.leading_zeros());
+    // a <= 64, b >= 10 (5^4): k >= 0; u << k < 2^(54 + b) <= 2^126.
+    let k = 54 + b - a;
+    let x = u << k;
+    let q = x / d;
+    let r = x - q * d;
+    // 2^53 < q < 2^55: 1 or 2 bits beyond the 53 kept.
+    let e = 128 - q.leading_zeros() - 53;
+    let mut m = (q >> e) as u64;
+    let (rest, half) = (q & ((1 << e) - 1), 1u128 << (e - 1));
+    if rest > half || (rest == half && (r > 0 || m & 1 == 1)) {
+        m += 1;
+    }
+    // The value is m * 2^(e - k - scale), m in [2^52, 2^53].
+    let mut exp = 52 + e as i32 - k as i32 - scale as i32;
+    if m == 1 << 53 {
+        m >>= 1;
+        exp += 1;
+    }
+    let v = f64::from_bits(((exp + 1023) as u64) << 52 | (m & ((1 << 52) - 1)));
+    Some(if n < 0 { -v } else { v })
 }
 
 /// `history::dec_text(n, scale)` written in `buf`.
@@ -1493,8 +1545,7 @@ pub(crate) fn resolve(
 }
 
 /// `sealed::select` for a flat frame: the rows of a block, its wallet's
-/// positions or every row. Token rows take `Scan::flat_row`, wallet rows
-/// `Scan::row` of their [`Row`].
+/// positions or every row, through `Scan::flat_row`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn select<'s>(
     t: &crate::Target,
@@ -1506,30 +1557,21 @@ pub(crate) fn select<'s>(
     sig: &dyn Fn(u32) -> Option<&'s [u8]>,
     scan: &mut crate::batch::Scan,
 ) -> anyhow::Result<()> {
+    let mut memo = crate::batch::Memo::new(f, w, t.key);
     match positions {
         Some(positions) => {
             for &pos in positions {
-                crate::profile::bump(13, 1);
-                let row = f.row(f.object(pos), w);
-                if t.wallet && !row.trades_of(t.key) {
+                let j = f.object(pos);
+                if t.wallet && !memo.trades_of(f, j) {
                     anyhow::bail!("wallets.t2 out of sync with blocks (hour {hour}, block {blk})");
                 }
-                scan.row(t, hour, &row, (blk, pos), sig(pos))?;
+                scan.flat_row(t, hour, f, w, &mut memo, j, (blk, pos), sig(pos))?;
             }
         }
         None => {
-            let mut memo = crate::batch::Memo::new(f, w, t.key);
             for pos in 0..rows {
-                scan.flat_row(
-                    t,
-                    hour,
-                    f,
-                    w,
-                    &mut memo,
-                    f.object(pos),
-                    (blk, pos),
-                    sig(pos),
-                )?;
+                let j = f.object(pos);
+                scan.flat_row(t, hour, f, w, &mut memo, j, (blk, pos), sig(pos))?;
             }
         }
     }
@@ -2085,6 +2127,47 @@ mod tests {
                 .unwrap()
                 .is::<packed2::SparseProjection>()
         );
+    }
+
+    #[test]
+    fn nearest_rounds_as_parsing_the_text() {
+        let mut g = Rng(0xfeed_beef_1234_5678);
+        let check = |n: i128, s: u32| {
+            if let Some(v) = nearest(n, s) {
+                let t = token_history::history::dec_text(n, s);
+                assert_eq!(v.to_bits(), t.parse::<f64>().unwrap().to_bits(), "{n} {s}");
+            }
+        };
+        for _ in 0..300_000 {
+            let s = 4 + g.below(28) as u32;
+            let bits = 53 + g.below(11);
+            let n = (g.next() >> (64 - bits)) | 1 << (bits - 1);
+            check(n as i128, s);
+            check(-(n as i128), s);
+        }
+        // Exact halves between two doubles (scale 4 only, in this range):
+        // (2m + 1) * 5^4, then neighbours.
+        for _ in 0..100_000 {
+            let m = (1u64 << 52) | (g.next() >> 12);
+            let n = (2 * m as u128 + 1) * 625;
+            for d in [-2i128, -1, 0, 1, 2] {
+                check(n as i128 + d, 4);
+            }
+        }
+        // The edges of the range.
+        for n in [
+            1i128 << 53,
+            (1 << 53) + 1,
+            (1 << 64) - 1,
+            (1 << 63) - 1,
+            1 << 63,
+        ] {
+            for s in [4, 5, 17, 22, 23, 30, 31] {
+                check(n, s);
+            }
+        }
+        assert!(nearest(1 << 53, 3).is_none() && nearest(1 << 53, 32).is_none());
+        assert!(nearest((1 << 53) - 1, 10).is_none() && nearest(1 << 64, 10).is_none());
     }
 
     #[test]

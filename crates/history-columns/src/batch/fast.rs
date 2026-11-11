@@ -1,10 +1,11 @@
-//! [`Scan::row`] of a token row of a flat frame (`crate::flat`), straight
-//! from its columns: no [`Row`](crate::row::Row), strings compared and
-//! looked up in the batch dictionary once per frame word, numbers converted
-//! without allocating. Same steps, in the same order, as `Scan::row`,
-//! `Row::ops`, `Row::ctx`, `Scan::push` and `Scan::market`; the rows it does
-//! not cover (a wallet's, a create, a fee distribution, an event with
-//! `with_events`) take `Scan::row` of their `Row`.
+//! [`Scan::row`] of a row of a flat frame (`crate::flat`), straight from its
+//! columns: no [`Row`](crate::row::Row), strings compared and looked up in
+//! the batch dictionary once per frame word, numbers converted without
+//! allocating. Same steps, in the same order, as `Scan::row` (token and
+//! wallet scopes), `Row::rejected_of`, `Row::ops`, `Row::ctx`, `Scan::push`
+//! and `Scan::market`; the rows it does not cover (a create, a fee
+//! distribution, an event read `with_events`) take `Scan::row` of their
+//! `Row`.
 use super::{Entry, Market, Scan};
 use crate::{
     Target,
@@ -76,6 +77,31 @@ impl Memo {
             _ => 0,
         }
     }
+
+    /// The key is the trader of `op`.
+    #[inline]
+    fn mine(&self, op: &FastOp) -> bool {
+        op.trader
+            .is_some_and(|id| self.class[id as usize] & KEY != 0)
+    }
+
+    /// `Row::trades_of` the key: a create it signed, or one of its buy or
+    /// sell operations.
+    pub(crate) fn trades_of(&self, f: &Flat, j: usize) -> bool {
+        if self.class(f.get(row::ACTION, j)) & CREATE != 0
+            && self.class(f.get(row::TX_SIGNER, j)) & KEY != 0
+        {
+            return true;
+        }
+        f.breakdown(j).is_some_and(|mut e| {
+            e.any(|e| match f.element(e) {
+                Val::Obj(k) => {
+                    self.class(f.op(k, 1)) & KEY != 0 && self.class(f.op(k, 0)) & (BUY | SELL) != 0
+                }
+                _ => false,
+            })
+        })
+    }
 }
 
 /// `NormOp`, with the trader as a word.
@@ -131,24 +157,33 @@ impl Scan {
         sidecar: Option<&[u8]>,
     ) -> Result<()> {
         let action = m.class(f.get(row::ACTION, j));
-        if t.wallet || action & (CREATE | FEES) != 0 || (t.events && action & EVENT != 0) {
+        if action & (CREATE | FEES) != 0 || (t.events && action & EVENT != 0) {
             crate::profile::bump(13, 1);
             return self.row(t, hour, &f.row(j, w), at, sidecar);
         }
-        let rtx = if t.tx {
-            self.row_tx(at)?
-        } else {
-            self.live_tx = None;
-            RowTx::UNKNOWN
-        };
-        let Some(ts) = f.as_i64(f.get(row::TIMESTAMP, j)) else {
-            self.token_skipped += 1;
-            self.skipped_times.push(None);
-            return Ok(());
-        };
-        if !t.in_window(ts) || m.class(f.get(row::MINT, j)) & KEY == 0 {
-            return Ok(());
-        }
+        let mut ops = std::mem::take(&mut m.ops);
+        let r = self.flat_trade_row(t, hour, f, w, m, j, at, sidecar, &mut ops);
+        m.ops = ops;
+        r
+    }
+
+    /// [`Scan::row`] of a row that is neither a create nor a fee
+    /// distribution, nor an event read `with_events`.
+    #[allow(clippy::too_many_arguments)]
+    fn flat_trade_row(
+        &mut self,
+        t: &Target,
+        hour: i64,
+        f: &Flat,
+        w: &Words,
+        m: &mut Memo,
+        j: usize,
+        at: (u32, u32),
+        sidecar: Option<&[u8]>,
+        ops: &mut Vec<FastOp>,
+    ) -> Result<()> {
+        let token = !t.wallet;
+        let ts = f.as_i64(f.get(row::TIMESTAMP, j));
         // `Row::provider_line`: `_archiveLine` when present, even null.
         let archive = f.get(row::ARCHIVE_LINE, j);
         let line = f.as_u64(if matches!(archive, Val::Absent) {
@@ -156,72 +191,81 @@ impl Scan {
         } else {
             archive
         });
-        let Some(line) = line else {
-            self.token_skipped += 1;
-            self.skipped_times.push(Some(ts));
-            return Ok(());
-        };
-        // `Row::ops`. Not a create: no rejected initial buy.
-        let Some(elements) = f.breakdown(j) else {
-            return Ok(());
-        };
-        let n = elements.len();
-        let Some(mut ctx) = ctx(f, m, j, ts, n) else {
-            self.token_skipped += n as u64;
-            self.skipped_times.extend(std::iter::repeat_n(Some(ts), n));
-            return Ok(());
-        };
-        let qpu = f.get(row::QUOTE_PRICE_USD, j);
-        let qpu = f.dec(qpu, w).is_some_and(|x| x.0 > 0).then_some(qpu);
-        let mut ops = std::mem::take(&mut m.ops);
-        ops.clear();
-        let mut skipped = 0usize;
-        for (i, e) in elements.enumerate() {
-            let Val::Obj(k) = f.element(e) else {
-                skipped += 1;
-                continue;
-            };
-            let side = match m.class(f.op(k, 0)) & (BUY | SELL) {
-                BUY => 0,
-                SELL => 1,
-                _ => {
-                    skipped += 1;
+        let elements = f.breakdown(j);
+        // `Row::ops` (pure), computed once: the context and the count of
+        // rejected operations, the normalized ones in `ops`.
+        let mut normalized = None;
+        if t.wallet
+            && let Some(elements) = elements.clone()
+        {
+            // `Row::rejected_of`: the wallet's buy/sell operations that
+            // normalization rejects.
+            ops.clear();
+            if let (Some(ts), Some(_)) = (ts, line) {
+                normalized = Some(normalize(f, w, m, j, ts, elements.clone(), ops));
+            }
+            for (i, e) in elements.enumerate() {
+                let Val::Obj(k) = f.element(e) else {
+                    continue;
+                };
+                if m.class(f.op(k, 1)) & KEY == 0
+                    || m.class(f.op(k, 0)) & (BUY | SELL) == 0
+                    || ops.iter().any(|o| o.op_index == i as u32)
+                {
                     continue;
                 }
-            };
-            let quote = f.op(k, 3);
-            let (Some(token_raw), Some(quote_raw)) = (
-                f.raw_units(f.op(k, 2), ctx.decimals, w),
-                f.raw_units(quote, ctx.quote_decimals, w),
-            ) else {
-                skipped += 1;
-                continue;
-            };
-            ops.push(FastOp {
-                op_index: i as u32,
-                side,
-                trader: match f.op(k, 1) {
-                    Val::Word(id) => Some(id),
-                    _ => None,
-                },
-                token_raw,
-                quote_raw,
-                usd_micro: qpu.and_then(|p| {
-                    (!matches!(quote, Val::Absent))
-                        .then(|| f.mul_micro(quote, p, w))
-                        .flatten()
-                }),
-            });
+                self.wallet_rejected(t, hour, ts.map(|ts| ts - hour * crate::HOUR));
+            }
         }
-        self.token_skipped += skipped as u64;
-        self.skipped_times
-            .extend(std::iter::repeat_n(Some(ts), skipped));
-        let order = if (t.order || t.tx) && !ops.is_empty() {
+        let rtx = if t.tx {
+            self.row_tx(at)?
+        } else {
+            self.live_tx = None;
+            RowTx::UNKNOWN
+        };
+        let Some(ts) = ts else {
+            if token {
+                self.token_skipped += 1;
+                self.skipped_times.push(None);
+            }
+            return Ok(());
+        };
+        if !t.in_window(ts) || (token && m.class(f.get(row::MINT, j)) & KEY == 0) {
+            return Ok(());
+        }
+        let Some(line) = line else {
+            if token {
+                self.token_skipped += 1;
+                self.skipped_times.push(Some(ts));
+            }
+            return Ok(());
+        };
+        // No breakdown array: no operation (not a create: no initial buy).
+        let Some(elements) = elements else {
+            return Ok(());
+        };
+        let (ctx, skipped) = match normalized {
+            Some(n) => n,
+            None => normalize(f, w, m, j, ts, elements, ops),
+        };
+        if token {
+            self.token_skipped += skipped as u64;
+            self.skipped_times
+                .extend(std::iter::repeat_n(Some(ts), skipped));
+        }
+        let Some(mut ctx) = ctx else {
+            return Ok(());
+        };
+        let wants_ops = ops.iter().any(|op| token || m.mine(op));
+        let order = if (t.order || t.tx) && wants_ops {
             Some(self.row_order(at, ctx.slot)?)
         } else {
             None
         };
-        for op in &ops {
+        for op in ops.iter() {
+            if t.wallet && !m.mine(op) {
+                continue;
+            }
             let o = order.as_ref().map(|(o, time)| {
                 let e = o.event_of(op.op_index as usize);
                 (o.tx, e, *time, o.flags)
@@ -244,7 +288,6 @@ impl Scan {
                 }
             }
         }
-        m.ops = ops;
         Ok(())
     }
 
@@ -405,8 +448,68 @@ impl Scan {
     }
 }
 
-/// `Row::ctx` of a trade row whose mint is the key (`Row::fee_ctx` rows
-/// take `Scan::row`).
+/// `Row::ops` of a row that is not a create (no rejected initial buy) nor a
+/// fee distribution: its context and count of rejected operations, the
+/// normalized ones in `ops`.
+#[allow(clippy::too_many_arguments)]
+fn normalize(
+    f: &Flat,
+    w: &Words,
+    m: &Memo,
+    j: usize,
+    ts: i64,
+    elements: std::ops::Range<u32>,
+    ops: &mut Vec<FastOp>,
+) -> (Option<FastCtx>, usize) {
+    ops.clear();
+    let n = elements.len();
+    let Some(ctx) = ctx(f, m, j, ts, n) else {
+        return (None, n);
+    };
+    let qpu = f.get(row::QUOTE_PRICE_USD, j);
+    let qpu = f.dec(qpu, w).is_some_and(|x| x.0 > 0).then_some(qpu);
+    let mut skipped = 0usize;
+    for (i, e) in elements.enumerate() {
+        let Val::Obj(k) = f.element(e) else {
+            skipped += 1;
+            continue;
+        };
+        let side = match m.class(f.op(k, 0)) & (BUY | SELL) {
+            BUY => 0,
+            SELL => 1,
+            _ => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let quote = f.op(k, 3);
+        let (Some(token_raw), Some(quote_raw)) = (
+            f.raw_units(f.op(k, 2), ctx.decimals, w),
+            f.raw_units(quote, ctx.quote_decimals, w),
+        ) else {
+            skipped += 1;
+            continue;
+        };
+        ops.push(FastOp {
+            op_index: i as u32,
+            side,
+            trader: match f.op(k, 1) {
+                Val::Word(id) => Some(id),
+                _ => None,
+            },
+            token_raw,
+            quote_raw,
+            usd_micro: qpu.and_then(|p| {
+                (!matches!(quote, Val::Absent))
+                    .then(|| f.mul_micro(quote, p, w))
+                    .flatten()
+            }),
+        });
+    }
+    (Some(ctx), skipped)
+}
+
+/// `Row::ctx` of a trade row (`Row::fee_ctx` rows take `Scan::row`).
 fn ctx(f: &Flat, m: &Memo, j: usize, ts: i64, ops_in_row: usize) -> Option<FastCtx> {
     let word = |s: usize| match f.get(s, j) {
         Val::Word(id) => Some(id),

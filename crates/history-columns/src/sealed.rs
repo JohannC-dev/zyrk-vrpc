@@ -827,11 +827,12 @@ fn copied(
                     let w = f.words(external)?;
                     crate::profile::add(7, t0);
                     let t0 = std::time::Instant::now();
+                    let mut memo = crate::batch::Memo::new(&f, &w, t.key);
                     for &(_, pos) in *group {
-                        let r = f.row(f.object(pos), &w);
-                        ensure!(r.trades_of(t.key), "wallets.t2 copy of another wallet");
-                        let e = p.entries[keep[i]];
-                        scan.row(t, hour, &r, e, sig_of.as_ref().map(|s| s.get(i)))?;
+                        let j = f.object(pos);
+                        ensure!(memo.trades_of(&f, j), "wallets.t2 copy of another wallet");
+                        let (e, s) = (p.entries[keep[i]], sig_of.as_ref().map(|s| s.get(i)));
+                        scan.flat_row(t, hour, &f, &w, &mut memo, j, e, s)?;
                         i += 1;
                     }
                     crate::profile::add(8, t0);
