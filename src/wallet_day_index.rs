@@ -37,6 +37,10 @@
 //!
 //! Written to a temporary name in the day's directory, synced, then renamed
 //! (and the directory synced): a reader sees the old file or the new one.
+//! The rename is done under the days lock ([`LOCK`]), right after a last
+//! check that every `wallets.t2` read is still the file read; writers remove
+//! the index under the same lock once their new files are in place, so a
+//! stale index is never visible (see [`build`]).
 use crate::{
     thp2::{HourRow, hour_name, hour_row},
     wallet_file::{self, WalletFile},
@@ -362,13 +366,100 @@ pub enum Skipped {
 /// Builds the index of `day` from the `wallets.t2` directories of its hours.
 /// Without `partial`, only a day whose 24 hours are stored, each with a
 /// current `wallets.t2`; with it, the hours that have one (measurements).
-/// The hours' rows are read again at the end: an hour changed meanwhile
-/// leaves nothing written.
+/// Nothing is written when an hour changed meanwhile.
+///
+/// A stale index is never visible: the files read are checked again (same
+/// file: device, inode, size, mtime and ctime; same footer) once the index
+/// is written and synced, then a last time under the days lock ([`LOCK`]),
+/// which is held until the rename. Every writer that replaces or removes a
+/// `wallets.t2` of a published hour takes the same lock to remove the index
+/// ([`invalidate`], [`replace_hour_file`]) once its new files are in place:
+/// either this last check sees them, or the writer removes this index. The
+/// lock is held for that check (one `statx` per hour) and the rename only:
+/// the reads, the compression and the fsyncs are done outside it.
 pub fn build(
     dir: &Path,
     db: &Connection,
     day: i64,
     partial: bool,
+) -> Result<std::result::Result<Built, Skipped>> {
+    build_with(dir, db, day, partial, &BuildHooks::default())
+}
+
+/// Called by [`build_with`] at its worst moments (tests only).
+#[doc(hidden)]
+#[derive(Default)]
+pub struct BuildHooks<'a> {
+    /// After the last check of the files read (under the days lock), just
+    /// before the rename.
+    pub before_rename: Option<&'a dyn Fn()>,
+    /// Once the index is in place (the lock released).
+    pub after_publish: Option<&'a dyn Fn()>,
+}
+
+/// What identifies a file read by the builder: a file replaced since (even
+/// one that got the inode of a removed one back) differs in its ctime.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileId {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+fn file_id(m: &fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    FileId {
+        dev: m.dev(),
+        ino: m.ino(),
+        len: m.len(),
+        mtime: (m.mtime(), m.mtime_nsec()),
+        ctime: (m.ctime(), m.ctime_nsec()),
+    }
+}
+
+/// Bytes of the end of a `wallets.t2` compared again before the rename
+/// (its footer, revision included).
+const SOURCE_FOOTER: u64 = 64;
+
+/// A `wallets.t2` read by the builder.
+struct Source {
+    path: PathBuf,
+    id: FileId,
+    footer: Vec<u8>,
+}
+
+fn footer_of(f: &File, len: u64) -> Result<Vec<u8>> {
+    let n = len.min(SOURCE_FOOTER);
+    let mut b = vec![0u8; n as usize];
+    crate::pread::read_exact_at(f, &mut b, len - n)?;
+    Ok(b)
+}
+
+impl Source {
+    /// The same file is still in place.
+    fn in_place(&self) -> bool {
+        fs::metadata(&self.path).is_ok_and(|m| file_id(&m) == self.id)
+    }
+    /// [`Source::in_place`], and its footer reads the same.
+    fn unchanged(&self) -> bool {
+        let Ok(f) = File::open(&self.path) else {
+            return false;
+        };
+        f.metadata().is_ok_and(|m| file_id(&m) == self.id)
+            && footer_of(&f, self.id.len).is_ok_and(|b| b == self.footer)
+    }
+}
+
+/// [`build`] with [`BuildHooks`].
+#[doc(hidden)]
+pub fn build_with(
+    dir: &Path,
+    db: &Connection,
+    day: i64,
+    partial: bool,
+    hooks: &BuildHooks,
 ) -> Result<std::result::Result<Built, Skipped>> {
     let rows = day_rows(db, day)?;
     if !partial && rows.len() < 24 {
@@ -379,18 +470,22 @@ pub fn build(
     let mut covered = 0u32;
     let mut revisions = [[0u8; 32]; 24];
     let mut uncovered = 0u32;
-    // Each `wallets.t2` read, with its inode: checked again once the index
-    // is in place (a file replaced meanwhile with the same revision).
-    let mut read: Vec<(PathBuf, u64)> = Vec::new();
+    // Each `wallets.t2` read, as it was read: checked again before the rename.
+    let mut read: Vec<Source> = Vec::new();
     for (hod, row) in &rows {
         let p = dir.join("hours").join(&row.name).join(wallet_file::NAME);
         let opened = File::open(&p).map_err(anyhow::Error::from).and_then(|f| {
-            let ino = std::os::unix::fs::MetadataExt::ino(&f.metadata()?);
-            Ok((WalletFile::from_file(f)?, ino))
+            let id = file_id(&f.metadata()?);
+            let footer = footer_of(&f, id.len)?;
+            Ok((WalletFile::from_file(f)?, id, footer))
         });
         let wf = match opened {
-            Ok((f, ino)) if f.revision() == &row.revision() => {
-                read.push((p.clone(), ino));
+            Ok((f, id, footer)) if f.revision() == &row.revision() => {
+                read.push(Source {
+                    path: p.clone(),
+                    id,
+                    footer,
+                });
                 Some(f)
             }
             Ok(_) => None,
@@ -415,14 +510,9 @@ pub fn build(
     if covered == 0 {
         return Ok(Err(Skipped::Empty));
     }
-    // The hours read are still the ones planned (a repair meanwhile would
-    // make the index stale at once; nothing written then).
-    let unchanged = || -> Result<bool> {
-        Ok(day_rows(db, day)? == rows
-            && read.iter().all(|(p, ino)| {
-                fs::metadata(p).is_ok_and(|m| std::os::unix::fs::MetadataExt::ino(&m) == *ino)
-            }))
-    };
+    // The hours read are still the ones planned, their files the ones read.
+    let unchanged =
+        || -> Result<bool> { Ok(day_rows(db, day)? == rows && read.iter().all(Source::unchanged)) };
     if !unchanged()? {
         return Ok(Err(Skipped::Changed));
     }
@@ -447,31 +537,44 @@ pub fn build(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos())
     ));
-    let written = (|| -> Result<(u64, u32, u64)> {
+    let written = (|| -> Result<Option<(u64, u32)>> {
         let mut f = BufWriter::new(File::create(&tmp)?);
-        let (offset, chunks) = write(&mut f, day, covered, &revisions, &records, flags)?;
-        let f = f.into_inner()?;
-        f.sync_all()?;
-        let ino = std::os::unix::fs::MetadataExt::ino(&f.metadata()?);
-        drop(f);
-        crate::thp2::rename_durable(&tmp, &out)?;
-        Ok((offset, chunks, ino))
+        let (bytes, chunks) = write(&mut f, day, covered, &revisions, &records, flags)?;
+        f.into_inner()?.sync_all()?;
+        // Checked again now that the slow part is done, outside the lock.
+        if !unchanged()? {
+            return Ok(None);
+        }
+        {
+            // `None`: `days/` removed meanwhile (retention).
+            let Some(_lock) = lock_days(dir)? else {
+                return Ok(None);
+            };
+            if !read.iter().all(Source::in_place) {
+                return Ok(None);
+            }
+            if let Some(h) = hooks.before_rename {
+                h();
+            }
+            fs::rename(&tmp, &out)?;
+        }
+        // Durable after the unlock: a writer never waits for this fsync.
+        crate::thp2::sync_dir(ddir)?;
+        Ok(Some((bytes, chunks)))
     })();
-    let (bytes, chunks, ino) = match written {
-        Ok(w) => w,
+    let (bytes, chunks) = match written {
+        Ok(Some(w)) => w,
+        Ok(None) => {
+            fs::remove_file(&tmp).ok();
+            return Ok(Err(Skipped::Changed));
+        }
         Err(e) => {
             fs::remove_file(&tmp).ok();
             return Err(e);
         }
     };
-    // An hour sealed again meanwhile removed the index before its commit,
-    // maybe before this rename: checked again, this index removed if so.
-    if !unchanged()? {
-        if fs::metadata(&out).is_ok_and(|m| std::os::unix::fs::MetadataExt::ino(&m) == ino) {
-            fs::remove_file(&out).ok();
-            crate::thp2::sync_dir(ddir).ok();
-        }
-        return Ok(Err(Skipped::Changed));
+    if let Some(h) = hooks.after_publish {
+        h();
     }
     Ok(Ok(Built {
         day,
@@ -554,16 +657,87 @@ fn sweep_temps(ddir: &Path) {
     }
 }
 
-/// Removes the index of the day of `hour` (one of its hours is rewritten
-/// or removed): readers fall back to the per-hour path for that day until
-/// the collector's maintenance builds it again.
+/// File of the days lock (in `days/`): an exclusive `flock` held by a
+/// builder from its last check of the files it read to its rename, and by
+/// [`invalidate`] and [`replace_hour_file`] around their change. One lock
+/// for the whole tree: each holder keeps it for milliseconds (a few `statx`,
+/// a rename or an unlink), and it never goes away with a day's directory
+/// (retention removes those whole). Readers never take it.
+pub const LOCK: &str = "wallets.lock";
+
+/// The days lock, held until the file is dropped (or the process dies).
+/// `Ok(None)`: there is no `days/` directory, hence no index at all (a
+/// builder creates it before its checks).
+fn lock_days(dir: &Path) -> std::io::Result<Option<File>> {
+    let f = match fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(DIR).join(LOCK))
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    f.lock()?;
+    Ok(Some(f))
+}
+
+/// Removes the index of the day of `hour`: one of its hours was rewritten or
+/// removed, its new files already in place (or its `hours` row not yet
+/// published). Readers fall back to the per-hour path for that day until
+/// the collector's maintenance builds it again. Under the days lock: a
+/// builder that checked the old files before has renamed its index by now
+/// (removed here), one that checks after sees the new files.
 pub fn invalidate(dir: &Path, hour: i64) {
     let p = path(dir, hour.div_euclid(24));
-    if fs::remove_file(&p).is_ok()
-        && let Some(d) = p.parent()
-    {
+    let lock = match lock_days(dir) {
+        Ok(Some(l)) => Some(l),
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!(
+                "{}",
+                serde_json::json!({"wallet_day_lock_error": format!("{e}")})
+            );
+            None
+        }
+    };
+    let removed = fs::remove_file(&p).is_ok();
+    drop(lock);
+    if removed && let Some(d) = p.parent() {
         crate::thp2::sync_dir(d).ok();
     }
+}
+
+/// Installs `from` as `to` (a file of a published `hour`, `wallets.t2`),
+/// removing the day's index in the same step, under the days lock: no
+/// index built from the file replaced is visible once `to` is the new
+/// file. Both directories are synced after the unlock.
+pub fn replace_hour_file(dir: &Path, hour: i64, from: &Path, to: &Path) -> Result<()> {
+    let p = path(dir, hour.div_euclid(24));
+    let removed = match lock_days(dir) {
+        Ok(lock) => {
+            let removed = fs::remove_file(&p).is_ok();
+            fs::rename(from, to)?;
+            drop(lock);
+            removed
+        }
+        Err(e) => {
+            // No lock (should not happen): removed before and after.
+            eprintln!(
+                "{}",
+                serde_json::json!({"wallet_day_lock_error": format!("{e}")})
+            );
+            let a = fs::remove_file(&p).is_ok();
+            fs::rename(from, to)?;
+            a | fs::remove_file(&p).is_ok()
+        }
+    };
+    crate::thp2::sync_dir(to.parent().context("rename target without directory")?)?;
+    if removed && let Some(d) = p.parent() {
+        crate::thp2::sync_dir(d).ok();
+    }
+    Ok(())
 }
 
 /// Removes the index directories of days before `first_day` (retention).

@@ -56,7 +56,31 @@ pub struct Built {
 /// Seals `hours` (storage hour → rows) into a new store. `block_rows` rows per
 /// block after clustering by mint; `width` signature bytes kept per row.
 pub fn build(hours: &BTreeMap<i64, Vec<Value>>, block_rows: usize, width: usize) -> Result<Built> {
-    let dir = tempfile::tempdir()?;
+    build_in(tempfile::tempdir()?, hours, block_rows, width)
+}
+
+/// [`build`] in a directory on disk (`CARGO_TARGET_TMPDIR`), not `/tmp`:
+/// tmpfs refuses `preadv2(RWF_NOWAIT)`, so a reader never finds there what
+/// the page cache holds (the per-day wallet indexes are read only from it).
+pub fn build_on_disk(
+    hours: &BTreeMap<i64, Vec<Value>>,
+    block_rows: usize,
+    width: usize,
+) -> Result<Built> {
+    build_in(
+        tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?,
+        hours,
+        block_rows,
+        width,
+    )
+}
+
+fn build_in(
+    dir: tempfile::TempDir,
+    hours: &BTreeMap<i64, Vec<Value>>,
+    block_rows: usize,
+    width: usize,
+) -> Result<Built> {
     let root = dir.path();
     fs::create_dir_all(root.join("live/sealed"))?;
     fs::write(root.join("report.json"), r#"{"format":"THP2"}"#)?;

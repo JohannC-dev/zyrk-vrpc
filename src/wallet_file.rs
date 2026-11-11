@@ -989,16 +989,19 @@ pub fn build_from_blocks(store: &Store, hour: i64, level: i32) -> Result<Option<
         let ours = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&tmp)?);
         // A day index built from the file in place would no longer describe
         // this one for certain (same revision, rebuilt directory): removed
-        // before the rename, and again after it (one built meanwhile from
-        // the old file).
-        crate::wallet_day_index::invalidate(store.directory(), hour);
-        crate::thp2::rename_durable(&tmp, &target)?;
-        crate::wallet_day_index::invalidate(store.directory(), hour);
+        // with the rename, under the days lock (no builder publishes one
+        // from the old file once this one is in place).
+        crate::wallet_day_index::replace_hour_file(store.directory(), hour, &tmp, &target)?;
         if !current(store)? {
             // Replaced in between (a repair sealed it anew): put back what
             // was there, or at least never leave this stale file in place.
             if kept {
-                crate::thp2::rename_durable(&backup, &target)?;
+                crate::wallet_day_index::replace_hour_file(
+                    store.directory(),
+                    hour,
+                    &backup,
+                    &target,
+                )?;
             } else if fs::metadata(&target)
                 .is_ok_and(|m| std::os::unix::fs::MetadataExt::ino(&m) == ours)
             {
