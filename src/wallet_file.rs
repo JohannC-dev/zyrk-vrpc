@@ -488,6 +488,9 @@ pub struct WalletFile {
     pub level: i32,
 }
 
+/// Bytes read from the end of a wallet file at open (footer and tables).
+const TAIL: u64 = 64 << 10;
+
 impl WalletFile {
     /// Opens a wallet file. A missing file is an `std::io::Error` of kind
     /// `NotFound` in the chain (see [`not_found`]).
@@ -498,8 +501,12 @@ impl WalletFile {
     pub fn from_file(file: File) -> Result<WalletFile> {
         let len = file.metadata()?.len();
         ensure!(len >= (FOOTER + 32) as u64, "wallet file too short");
-        let mut f = [0u8; FOOTER];
-        file.read_exact_at(&mut f, len - FOOTER as u64)?;
+        // Footer and tables in one pread from the end when they fit `TAIL`
+        // (a cold open waits on the disk once, not twice).
+        let tail_len = len.min(TAIL);
+        let mut tail = vec![0u8; tail_len as usize];
+        file.read_exact_at(&mut tail, len - tail_len)?;
+        let f: [u8; FOOTER] = tail[tail.len() - FOOTER..].try_into().unwrap();
         ensure!(&f[48..52] == MAGIC, "not a wallet file");
         let u32_at = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().unwrap());
         let u64_at = |i: usize| u64::from_le_bytes(f[i..i + 8].try_into().unwrap());
@@ -516,8 +523,14 @@ impl WalletFile {
             table.checked_add((size + FOOTER) as u64) == Some(len),
             "wallet file tables"
         );
-        let mut t = vec![0u8; size];
-        file.read_exact_at(&mut t, table)?;
+        let t = if table >= len - tail_len {
+            let at = (table - (len - tail_len)) as usize;
+            tail[at..at + size].to_vec()
+        } else {
+            let mut t = vec![0u8; size];
+            file.read_exact_at(&mut t, table)?;
+            t
+        };
         let rd32 = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
         let rd64 = |b: &[u8]| u64::from_le_bytes(b[..8].try_into().unwrap());
         let frames: Vec<(u64, u32)> = (0..nf)
@@ -675,6 +688,22 @@ impl WalletFile {
             })?;
         }
         Ok(v)
+    }
+
+    /// Copy frames `ids`, decompressed, read overlapped
+    /// ([`crate::pread::read_ranges`]).
+    pub fn frames(&self, ids: &[u32]) -> Result<Vec<Vec<u8>>> {
+        let ranges = ids
+            .iter()
+            .map(|&i| {
+                let (off, len) = *self.frames.get(i as usize).context("frame index")?;
+                Ok((off, len as u64))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        crate::pread::read_ranges(&self.file, &ranges)?
+            .iter()
+            .map(|c| crate::thp2::decompress_within(c, PART_LIMIT as u64))
+            .collect()
     }
 
     /// Copy frame `i`, decompressed (packed2).

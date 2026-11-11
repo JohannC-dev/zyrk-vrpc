@@ -37,7 +37,7 @@ use token_history::{
         open::{LiveCoverage, LiveCurves, OpenHours, RowRef},
         query::{self, ApiError, MAX_WINDOW_MS},
     },
-    thp2::{Store, parse_entries},
+    thp2::Store,
 };
 
 mod batch;
@@ -99,6 +99,9 @@ impl Drop for Ticker {
 struct Conn {
     store: Store,
     version: Option<i64>,
+    /// A token's postings of the last plan, reused by the next `read_hour`
+    /// calls (and their hours' plans) while the index did not change.
+    postings: Option<sealed::TokenPostings>,
 }
 
 pub struct ColumnsReader {
@@ -164,6 +167,7 @@ impl ColumnsReader {
         Ok(Conn {
             store: Store::open(&self.dir)?,
             version: None,
+            postings: None,
         })
     }
     fn give(&self, c: Conn) {
@@ -371,16 +375,15 @@ impl ColumnsReader {
                         .filter(|h| (first_day * 24..(last_day + 1) * 24).contains(*h)),
                 );
             } else {
-                let mut st = s.db.prepare_cached(
-                    "SELECT day,blocks FROM token_days WHERE mint=?1 AND day>=?2 AND day<=?3",
-                )?;
-                let mut q = st.query(rusqlite::params![id, first_day, last_day])?;
-                while let Some(row) = q.next()? {
-                    let (day, data): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
-                    for e in parse_entries(&data, 4)? {
-                        sealed.insert(day * 24 + e[0] as i64);
-                    }
+                let days = (first_day, last_day);
+                if !c
+                    .postings
+                    .as_ref()
+                    .is_some_and(|p| p.matches(version, id, days))
+                {
+                    c.postings = Some(sealed::TokenPostings::read(&s.db, version, id, days)?);
                 }
+                sealed.extend(c.postings.as_ref().unwrap().hours.keys());
                 // Rows written ahead of their hour's publication.
                 sealed.retain(|h| s.hours.contains_key(h));
             }
