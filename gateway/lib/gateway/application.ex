@@ -35,6 +35,7 @@ defmodule Gateway.Application do
         Gateway.Connections,
         Gateway.Usage
       ] ++
+        Gateway.FunctionsWait.children() ++
         workers ++ [GatewayWeb.Endpoint]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Gateway.Supervisor)
