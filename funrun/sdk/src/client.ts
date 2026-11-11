@@ -48,7 +48,7 @@ export interface StartInput {
   readonly requestId?: string;
 }
 export interface WaitOptions {
-  /** Delay between two status checks, in milliseconds (default 1000). */
+  /** Delay between two status checks, in milliseconds (default 1000, faster during the first 2 s). */
   readonly pollMs?: number;
   /** Give up after this many milliseconds (default: never). The execution keeps running. */
   readonly timeoutMs?: number;
@@ -189,6 +189,17 @@ const segment = encodeURIComponent;
 const isFinal = (r: JobResult) =>
   r.status !== "queued" && r.status !== "running";
 
+/** Last hop reached in a continuation chain. */
+interface Cursor {
+  current: string;
+  hops: number;
+}
+/**
+ * Default delays of the first polls (checks at 0, 250, 500, 1000, 1500 and
+ * 2000 ms), then 1000 ms: at most 3 checks more than a fixed 1000 ms.
+ */
+const FIRST_DELAYS: readonly number[] = [250, 250, 500, 500, 500];
+
 /** Builds the client service for a gateway URL and API key. */
 export const make = (config: ClientConfig): ZyrkClientService => {
   const base = `${config.url.replace(/\/$/, "")}/v1/functions/`;
@@ -243,23 +254,33 @@ export const make = (config: ClientConfig): ZyrkClientService => {
       Effect.flatMap(decode(Job, "execution")),
     );
 
-  /** Follows `nextExecutionId` links; reports under the id asked for. */
-  const result = (id: string): Effect.Effect<JobResult, RequestError> => {
-    const follow = (
-      current: string,
-      hops: number,
-    ): Effect.Effect<JobResult, RequestError> =>
-      execution(current).pipe(
-        Effect.flatMap((job) =>
-          job.status === "continued" && hops < 10_000
-            ? follow(job.nextExecutionId, hops + 1)
-            : Effect.succeed({ ...toJobResult(job), id }),
-        ),
-      );
-    return follow(id, 0);
-  };
+  /**
+   * Follows `nextExecutionId` links from `cursor`, moving it to the last hop
+   * reached (a `continued` record never changes), so the next poll resumes
+   * there; reports under the id asked for.
+   */
+  const follow = (
+    id: string,
+    cursor: Cursor,
+  ): Effect.Effect<JobResult, RequestError> =>
+    Effect.suspend(() =>
+      execution(cursor.current).pipe(
+        Effect.flatMap((job) => {
+          if (job.status !== "continued" || cursor.hops >= 10_000)
+            return Effect.succeed({ ...toJobResult(job), id });
+          cursor.current = job.nextExecutionId;
+          cursor.hops++;
+          return follow(id, cursor);
+        }),
+      ),
+    );
+  const cursorAt = (id: string): Cursor => ({ current: id, hops: 0 });
+  const result = (id: string) => follow(id, cursorAt(id));
 
-  /** Repeats `check` every `pollMs` until it returns `Some` or `timeoutMs` elapses. */
+  /**
+   * Repeats `check` every `pollMs` until it returns `Some` or `timeoutMs`
+   * elapses. Without `pollMs`, polls faster during the first 2 s.
+   */
   const poll = <A, E>(
     check: Effect.Effect<Option.Option<A>, E>,
     options: WaitOptions,
@@ -269,26 +290,29 @@ export const make = (config: ClientConfig): ZyrkClientService => {
       options.timeoutMs === undefined
         ? Infinity
         : Date.now() + options.timeoutMs;
-    const step: Effect.Effect<A, E> = check.pipe(
-      Effect.flatMap(
-        Option.match({
-          onSome: Effect.succeed,
-          onNone: () => {
-            const left = deadline - Date.now();
-            if (left <= 0) return onTimeout();
-            return Effect.sleep(Math.min(options.pollMs ?? 1000, left)).pipe(
-              Effect.flatMap(() => step),
-            );
-          },
-        }),
-      ),
-    );
-    return step;
+    const step = (n: number): Effect.Effect<A, E> =>
+      check.pipe(
+        Effect.flatMap(
+          Option.match({
+            onSome: Effect.succeed,
+            onNone: () => {
+              const left = deadline - Date.now();
+              if (left <= 0) return onTimeout();
+              const delay = options.pollMs ?? FIRST_DELAYS[n] ?? 1000;
+              return Effect.sleep(Math.min(delay, left)).pipe(
+                Effect.flatMap(() => step(n + 1)),
+              );
+            },
+          }),
+        ),
+      );
+    return Effect.suspend(() => step(0));
   };
 
-  const wait = (id: string, options: WaitOptions = {}) =>
-    poll<Json, WaitError>(
-      result(id).pipe(
+  const wait = (id: string, options: WaitOptions = {}) => {
+    const cursor = cursorAt(id);
+    return poll<Json, WaitError>(
+      follow(id, cursor).pipe(
         Effect.flatMap((r): Effect.Effect<Option.Option<Json>, WaitError> => {
           switch (r.status) {
             case "succeeded":
@@ -318,17 +342,26 @@ export const make = (config: ClientConfig): ZyrkClientService => {
           }),
         ),
     );
+  };
 
   const waitAll = (ids: readonly string[], options: WaitOptions = {}) => {
     const latest = new Map<string, JobResult>();
+    const cursors = new Map<string, Cursor>();
+    const cursorOf = (id: string) => {
+      let cursor = cursors.get(id);
+      if (!cursor) cursors.set(id, (cursor = cursorAt(id)));
+      return cursor;
+    };
     const snapshot = () => ids.map((id) => latest.get(id)!);
-    const check = Effect.forEach(
-      ids.filter((id) => !latest.has(id) || !isFinal(latest.get(id)!)),
-      (id) =>
-        result(id).pipe(
-          Effect.tap((r) => Effect.sync(() => latest.set(id, r))),
-        ),
-      { concurrency: 8 },
+    const check = Effect.suspend(() =>
+      Effect.forEach(
+        ids.filter((id) => !latest.has(id) || !isFinal(latest.get(id)!)),
+        (id) =>
+          follow(id, cursorOf(id)).pipe(
+            Effect.tap((r) => Effect.sync(() => latest.set(id, r))),
+          ),
+        { concurrency: 8 },
+      ),
     ).pipe(
       Effect.map(() =>
         ids.every((id) => isFinal(latest.get(id)!))
