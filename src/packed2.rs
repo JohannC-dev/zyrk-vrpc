@@ -563,6 +563,20 @@ pub fn decode_with(data: &[u8], external: &dyn Fn(u32) -> Result<String>) -> Res
     Ok(rows)
 }
 
+/// Global dictionary ids of a frame (its header only), to resolve them in
+/// one batch ([`crate::pread::records`]) before [`decode_with`].
+pub fn external_ids(data: &[u8]) -> Result<Vec<u32>> {
+    let (reader, _) = reader(data, &|_| bail!("unused"), false)?;
+    Ok(reader
+        .dictionary
+        .iter()
+        .filter_map(|w| match w {
+            Word::External(e) => Some(*e),
+            _ => None,
+        })
+        .collect())
+}
+
 /// Number of rows of a frame, from its header.
 pub fn row_count(data: &[u8]) -> Result<usize> {
     let mut reader = Reader {

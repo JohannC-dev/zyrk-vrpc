@@ -6,6 +6,7 @@ pub mod model;
 pub mod order;
 pub mod packed;
 pub mod packed2;
+pub mod pread;
 pub mod pumpapi;
 pub mod rpc;
 pub mod serve;
