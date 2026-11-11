@@ -48,7 +48,7 @@ export interface StartInput {
   readonly requestId?: string;
 }
 export interface WaitOptions {
-  /** Delay between two status checks, in milliseconds (default 1000, faster during the first 2 s). */
+  /** Delay between two status checks, in milliseconds (default 1000). */
   readonly pollMs?: number;
   /** Give up after this many milliseconds (default: never). The execution keeps running. */
   readonly timeoutMs?: number;
@@ -194,11 +194,6 @@ interface Cursor {
   current: string;
   hops: number;
 }
-/**
- * Default delays of the first polls (checks at 0, 250, 500, 1000, 1500 and
- * 2000 ms), then 1000 ms: at most 3 checks more than a fixed 1000 ms.
- */
-const FIRST_DELAYS: readonly number[] = [250, 250, 500, 500, 500];
 
 /** Builds the client service for a gateway URL and API key. */
 export const make = (config: ClientConfig): ZyrkClientService => {
@@ -277,10 +272,7 @@ export const make = (config: ClientConfig): ZyrkClientService => {
   const cursorAt = (id: string): Cursor => ({ current: id, hops: 0 });
   const result = (id: string) => follow(id, cursorAt(id));
 
-  /**
-   * Repeats `check` every `pollMs` until it returns `Some` or `timeoutMs`
-   * elapses. Without `pollMs`, polls faster during the first 2 s.
-   */
+  /** Repeats `check` every `pollMs` until it returns `Some` or `timeoutMs` elapses. */
   const poll = <A, E>(
     check: Effect.Effect<Option.Option<A>, E>,
     options: WaitOptions,
@@ -290,28 +282,30 @@ export const make = (config: ClientConfig): ZyrkClientService => {
       options.timeoutMs === undefined
         ? Infinity
         : Date.now() + options.timeoutMs;
-    const step = (n: number): Effect.Effect<A, E> =>
-      check.pipe(
-        Effect.flatMap(
-          Option.match({
-            onSome: Effect.succeed,
-            onNone: () => {
-              const left = deadline - Date.now();
-              if (left <= 0) return onTimeout();
-              const delay = options.pollMs ?? FIRST_DELAYS[n] ?? 1000;
-              return Effect.sleep(Math.min(delay, left)).pipe(
-                Effect.flatMap(() => step(n + 1)),
-              );
-            },
-          }),
-        ),
-      );
-    return Effect.suspend(() => step(0));
+    const step: Effect.Effect<A, E> = check.pipe(
+      Effect.flatMap(
+        Option.match({
+          onSome: Effect.succeed,
+          onNone: () => {
+            const left = deadline - Date.now();
+            if (left <= 0) return onTimeout();
+            return Effect.sleep(Math.min(options.pollMs ?? 1000, left)).pipe(
+              Effect.flatMap(() => step),
+            );
+          },
+        }),
+      ),
+    );
+    return step;
   };
 
-  const wait = (id: string, options: WaitOptions = {}) => {
-    const cursor = cursorAt(id);
-    return poll<Json, WaitError>(
+  // The cursor belongs to one run of the effect: running it again starts
+  // from the first id, as a new call does.
+  const wait = (id: string, options: WaitOptions = {}) =>
+    Effect.suspend(() => waitFrom(id, cursorAt(id), options));
+
+  const waitFrom = (id: string, cursor: Cursor, options: WaitOptions) =>
+    poll<Json, WaitError>(
       follow(id, cursor).pipe(
         Effect.flatMap((r): Effect.Effect<Option.Option<Json>, WaitError> => {
           switch (r.status) {
@@ -342,35 +336,32 @@ export const make = (config: ClientConfig): ZyrkClientService => {
           }),
         ),
     );
-  };
 
-  const waitAll = (ids: readonly string[], options: WaitOptions = {}) => {
-    const latest = new Map<string, JobResult>();
-    const cursors = new Map<string, Cursor>();
-    const cursorOf = (id: string) => {
-      let cursor = cursors.get(id);
-      if (!cursor) cursors.set(id, (cursor = cursorAt(id)));
-      return cursor;
-    };
-    const snapshot = () => ids.map((id) => latest.get(id)!);
-    const check = Effect.suspend(() =>
-      Effect.forEach(
-        ids.filter((id) => !latest.has(id) || !isFinal(latest.get(id)!)),
-        (id) =>
-          follow(id, cursorOf(id)).pipe(
+  // Every id is read again on every round, finished ones included: the
+  // statuses returned are those of the last round (a result acknowledged
+  // meanwhile is reported so). Only the chains are not walked again: each
+  // entry keeps its own cursor, for one run of the effect.
+  const waitAll = (ids: readonly string[], options: WaitOptions = {}) =>
+    Effect.suspend(() => {
+      const latest = new Map<string, JobResult>();
+      const entries = ids.map((id) => ({ id, cursor: cursorAt(id) }));
+      const snapshot = () => ids.map((id) => latest.get(id)!);
+      const check = Effect.forEach(
+        entries,
+        ({ id, cursor }) =>
+          follow(id, cursor).pipe(
             Effect.tap((r) => Effect.sync(() => latest.set(id, r))),
           ),
         { concurrency: 8 },
-      ),
-    ).pipe(
-      Effect.map(() =>
-        ids.every((id) => isFinal(latest.get(id)!))
-          ? Option.some(snapshot())
-          : Option.none(),
-      ),
-    );
-    return poll(check, options, () => Effect.sync(snapshot));
-  };
+      ).pipe(
+        Effect.map(() =>
+          ids.every((id) => isFinal(latest.get(id)!))
+            ? Option.some(snapshot())
+            : Option.none(),
+        ),
+      );
+      return poll(check, options, () => Effect.sync(snapshot));
+    });
 
   const start = (program: string, input: StartInput) =>
     request("POST", `programs/${segment(program)}/invoke`, {

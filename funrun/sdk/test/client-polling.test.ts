@@ -1,7 +1,9 @@
 /**
  * Request counts of `wait` / `waitAll` under fake timers: every GET counts
- * against the per-minute quota at the gateway. `fetch` is stubbed and jobs
- * advance with the mocked clock.
+ * against the per-minute quota at the gateway (60 a minute by default, which
+ * one check a second just fits), so a wait never costs more requests than it
+ * did, and reports at the same time. `fetch` is stubbed and jobs advance with
+ * the mocked clock.
  */
 import { test, mock, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
@@ -129,55 +131,54 @@ const BEFORE = {
   chain1: 11,
   chain3: 18,
   chain10: 42,
+  bunched: 5,
   waitAll20: 217,
 } as const;
-/** How many more requests the faster first 2 s may cost. */
-const SLACK = 3;
+/** Counts now: pinned, so that walking a chain again shows. */
+const AFTER = {
+  noop: 2,
+  fiveSeconds: 6,
+  sixtySeconds: 61,
+  chain1: 8,
+  chain3: 10,
+  chain10: 17,
+  bunched: 5,
+  waitAll20: 155,
+} as const;
 
 const report: Record<string, { before: number; after: number; ms: number }> =
   {};
 const check = (
   name: keyof typeof BEFORE,
   run: { requests: number; elapsed: number },
-  strict: boolean,
 ) => {
   report[name] = { before: BEFORE[name], after: run.requests, ms: run.elapsed };
-  if (strict)
-    assert.ok(run.requests < BEFORE[name], `${name}: ${run.requests}`);
-  else
-    assert.ok(
-      run.requests <= BEFORE[name] + SLACK,
-      `${name}: ${run.requests} > ${BEFORE[name]} + ${SLACK}`,
-    );
+  assert.equal(run.requests, AFTER[name], name);
+  assert.ok(run.requests <= BEFORE[name], `${name}: ${run.requests}`);
 };
 
-test("a no-op job is reported within 250 ms", async () => {
+test("a no-op job is reported at the first poll, as before", async () => {
   single("n", 50, { ok: true });
   const run = await drive(() => client.wait("n"));
-  assert.deepEqual(run, {
-    ok: true,
-    value: { ok: true },
-    requests: run.requests,
-    elapsed: run.elapsed,
-  });
-  assert.equal(run.elapsed, 250);
-  check("noop", run, false);
+  assert.deepEqual(run.ok && run.value, { ok: true });
+  assert.equal(run.elapsed, 1_000);
+  check("noop", run);
 });
 
-test("a 5 s job costs at most 3 more requests", async () => {
+test("a 5 s job costs the same requests", async () => {
   single("five", 5_000);
   const run = await drive(() => client.wait("five"));
   assert.equal(run.ok, true);
   assert.equal(run.elapsed, 5_000);
-  check("fiveSeconds", run, false);
+  check("fiveSeconds", run);
 });
 
-test("a 60 s job costs at most 3 more requests", async () => {
+test("a 60 s job stays within 61 requests", async () => {
   single("sixty", 60_000);
   const run = await drive(() => client.wait("sixty"));
   assert.equal(run.ok, true);
   assert.equal(run.elapsed, 60_000);
-  check("sixtySeconds", run, false);
+  check("sixtySeconds", run);
 });
 
 for (const [hops, key] of [
@@ -190,8 +191,30 @@ for (const [hops, key] of [
     const run = await drive(() => client.wait(`c${hops}`));
     assert.deepEqual(run.ok && run.value, hops);
     assert.equal(run.elapsed, 6_000);
-    check(key, run, hops >= 2);
+    check(key, run);
+    assert.ok(run.requests < BEFORE[key]);
   });
+
+test("a chain whose hops all end between two polls costs the same", async () => {
+  const ends = [1_800, 1_850, 1_900];
+  const name = (i: number) => (i === 0 ? "b" : `b.${i}`);
+  ends.forEach((end, i) =>
+    jobs.set(name(i), (elapsed) =>
+      elapsed < end
+        ? record(name(i), { status: "running" })
+        : i < ends.length - 1
+          ? record(name(i), {
+              status: "continued",
+              nextExecutionId: name(i + 1),
+            })
+          : record(name(i), { status: "succeeded", result: "B" }),
+    ),
+  );
+  const run = await drive(() => client.wait("b"));
+  assert.deepEqual(run.ok && run.value, "B");
+  assert.equal(run.elapsed, 2_000);
+  check("bunched", run);
+});
 
 test("waitAll over 20 executions resumes each chain", async () => {
   const ids = Array.from({ length: 20 }, (_, k) => `a${k}`);
@@ -206,7 +229,62 @@ test("waitAll over 20 executions resumes each chain", async () => {
     ids.map((id, k) => [id, "succeeded", k % 4 === 0 ? 3 : k]),
   );
   assert.equal(run.elapsed, 6_000);
-  check("waitAll20", run, true);
+  check("waitAll20", run);
+  assert.ok(run.requests < BEFORE.waitAll20);
+});
+
+test("waitAll reports the statuses of its last round", async () => {
+  // Finished at 500 ms, acknowledged elsewhere at 1500 ms, while the other
+  // execution still runs: reported as acknowledged, as before.
+  jobs.set("early", (elapsed) =>
+    elapsed < 500
+      ? record("early", { status: "running" })
+      : elapsed < 1_500
+        ? record("early", { status: "succeeded", result: 1 })
+        : record("early", { status: "acknowledged" }),
+  );
+  single("late", 2_500, 2);
+  const run = await drive(() => client.waitAll(["early", "late"]));
+  assert.deepEqual(run.ok && run.value.map((r) => r.status), [
+    "acknowledged",
+    "succeeded",
+  ]);
+  assert.equal(run.elapsed, 3_000);
+  // Every id is read on every round: 4 rounds of 2.
+  assert.equal(run.requests, 8);
+});
+
+test("waitAll handles the same id several times and an empty list", async () => {
+  chain("d", 3, 3_000);
+  const run = await drive(() => client.waitAll(["d", "d", "d"]));
+  assert.deepEqual(run.ok && run.value.map((r) => [r.id, r.status]), [
+    ["d", "succeeded"],
+    ["d", "succeeded"],
+    ["d", "succeeded"],
+  ]);
+  requests = 0;
+  const none = await drive(() => client.waitAll([]));
+  assert.deepEqual(none.ok && none.value, []);
+  assert.equal(none.requests, 0);
+});
+
+test("waitAll runs at most 8 requests at once", async () => {
+  const ids = Array.from({ length: 30 }, (_, k) => `p${k}`);
+  ids.forEach((id) => single(id, 0));
+  let inFlight = 0;
+  let most = 0;
+  const stubbed = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL) => {
+    inFlight++;
+    most = Math.max(most, inFlight);
+    await new Promise((r) => realImmediate(r));
+    inFlight--;
+    return stubbed(input);
+  }) as typeof fetch;
+  const run = await drive(() => client.waitAll(ids));
+  assert.equal(run.ok, true);
+  assert.equal(run.requests, 30);
+  assert.equal(most, 8);
 });
 
 test("an explicit pollMs is honoured exactly", async () => {
@@ -227,6 +305,7 @@ test("timeout and 429 behave as before", async () => {
   const timedOut = await drive(() => client.wait("slow", { timeoutMs: 3_500 }));
   assert.ok(!timedOut.ok && timedOut.error instanceof WaitTimeout);
   assert.equal(timedOut.elapsed, 3_500);
+  assert.equal(timedOut.requests, 5);
   jobs.set("slow", () => {
     throw new Error("unused");
   });
