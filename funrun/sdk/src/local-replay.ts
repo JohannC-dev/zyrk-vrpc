@@ -1,8 +1,6 @@
 /**
  * Subscription replays from exported history, with the rules of the
- * service's replays (feat/functions-replay: `crates/funrun/src/replay.rs`,
- * `events::classify_market`, `windows::VolumeWindows`; docs/FUNCTIONS.md,
- * "Rejouer l'historique"), so that a local replay and a hosted one deliver
+ * service's replays, so that a local replay and a hosted one deliver
  * the same events:
  *
  * - order: hour file by hour file; within an hour, chain order

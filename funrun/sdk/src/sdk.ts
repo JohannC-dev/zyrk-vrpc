@@ -347,7 +347,7 @@ export const MarketFlag = {
  * trade `i`. Reserves are raw integers (token at `tokenDecimals`, quote at
  * `quoteDecimals`): the state of the pool **after** the provider row of the
  * trade. `0` when absent (see `flags`). Rates in basis points, `NaN` when
- * absent. See docs/FUNCTIONS.md, "Pool state".
+ * absent.
  */
 export interface MarketColumns {
   /** Real reserves (provider `tokensInPool`, `quoteInPool`). */
@@ -1076,7 +1076,7 @@ export interface Context {
     remove(name: string): Promise<void>;
     /**
      * Replays history to a function of this program, in the live delivery
-     * format (see `docs/FUNCTIONS.md`, Replay). Refused inside a replay.
+     * format. Refused inside a replay.
      */
     replay(request: ReplayRequest): Promise<ReplayRecord>;
   };

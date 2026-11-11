@@ -3,8 +3,7 @@
  * `ctx` as the service, on exported history (`zyrk export`).
  *
  * Each execution gets a fresh V8 context (`node:vm`) in which the sandbox's
- * own bootstrap (`crates/funrun-sandbox/src/bootstrap.js`, copied into the
- * package at build) builds `ctx`, `console`, `TextEncoder`... before the
+ * own bootstrap (shipped in the package) builds `ctx`, `console`, `TextEncoder`... before the
  * bundle runs: the guest code paths are the production ones. This module
  * answers what the sandbox's natives and the orchestrator answer there:
  * history reads from the exported hours, state, jobs, subscriptions, logs,

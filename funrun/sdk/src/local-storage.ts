@@ -1,7 +1,6 @@
 /**
  * `ctx.storage` for local runs: the host side of the `Storage*` operations
- * of the user storage (crates/funrun/src/storage.rs, docs/FUNCTIONS.md,
- * "Stockage"), in memory or in a folder. Same areas (`short`, `long`,
+ * of the user storage, in memory or in a folder. Same areas (`short`, `long`,
  * `durable`), keys, quota cost, lifetimes, chunking, `ifAbsent` / `ifMatch`
  * and error codes as the service; the guest side is the sandbox bootstrap's
  * own `ctx.storage`.

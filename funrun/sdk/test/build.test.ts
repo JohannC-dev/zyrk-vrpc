@@ -206,7 +206,7 @@ export default defineProgram({ functions: { async f(ctx: any) {
 } } });`,
     },
     "v1_api",
-    /entry\.ts:3:\d+ {2}ctx\.data\.pages[\s\S]*walletTrades\(wallet, \{ sinceMs, untilMs, side: "buy" \}\)[\s\S]*Migration depuis 0\.1/,
+    /entry\.ts:3:\d+ {2}ctx\.data\.pages[\s\S]*walletTrades\(wallet, \{ sinceMs, untilMs, side: "buy" \}\)/,
   );
 });
 

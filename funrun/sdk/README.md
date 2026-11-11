@@ -66,17 +66,7 @@ Modules :
 | `@johannc-dev/zyrk/contracts` | schémas des réponses HTTP                             |
 | `@johannc-dev/zyrk/errors`    | erreurs du client, du CLI et du build                 |
 
-Documentation complète (API, colonnes, limites, erreurs, migration depuis
-0.1) : `docs/FUNCTIONS.md` du dépôt. Exemples : `examples/`.
-
-Développement :
-
-```sh
-cd funrun/sdk
-npm ci --ignore-scripts
-npm test              # build + typecheck + node --test
-npm run format:check
-```
+Chaque fonction et type est documenté dans l'éditeur (autocomplétion).
 
 ## Replays
 
@@ -87,5 +77,4 @@ each delivery's record; reading frees what was read; the replay pauses when
 16 MiB wait and fails after 2 minutes unread). A replay runs 30 minutes at
 most. Its `ctx.storage` is its own space, deleted at the end unless
 `keepStorage: { to: "long" | "durable" }` copies it. Locally,
-`runner.replay({ ..., onFeed })` does the same. Details: `docs/FUNCTIONS.md`,
-« Rejouer l'historique ».
+`runner.replay({ ..., onFeed })` does the same.
