@@ -522,4 +522,98 @@ mod tests {
         assert!(records::<32>(f.as_file(), &[]).unwrap().is_empty());
         Ok(())
     }
+
+    /// Deterministic pseudo-random order (no rand dependency).
+    fn shuffle<T>(v: &mut [T], mut seed: u64) {
+        for i in (1..v.len()).rev() {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            v.swap(i, (seed >> 33) as usize % (i + 1));
+        }
+    }
+
+    #[test]
+    fn many_far_apart_ranges_more_runs_than_workers() -> Result<()> {
+        let (f, d) = file(4 << 20);
+        // 64 runs 64 KiB apart (> IN_FLIGHT, so each worker reads several),
+        // some of them several adjacent ranges, plus duplicates and empties.
+        let mut ranges: Vec<(u64, u64)> = Vec::new();
+        for k in 0..64u64 {
+            let o = k * 65_536 + k;
+            let l = 1 + k * 37 % 3000;
+            ranges.push((o, l));
+            if k % 3 == 0 {
+                ranges.push((o + l, 17));
+                ranges.push((o + l + 17, 5));
+            }
+            if k % 5 == 0 {
+                ranges.push((o, l));
+                ranges.push((o + 40_000, 0));
+            }
+        }
+        ranges.push(((4 << 20) - 9, 9));
+        ranges.push((0, 0));
+        assert!(ranges.len() >= 50);
+        for seed in 0..5 {
+            shuffle(&mut ranges, seed);
+            let got = read_ranges(f.as_file(), &ranges)?;
+            assert_eq!(got.len(), ranges.len());
+            for (&(o, l), g) in ranges.iter().zip(&got) {
+                assert_eq!(&d[o as usize..(o + l) as usize], &g[..], "({o}, {l})");
+            }
+        }
+        // Empty ranges only, and nothing asked.
+        let empty = read_ranges(f.as_file(), &[(10, 0), (5, 0), (10, 0)])?;
+        assert!(empty.iter().all(|b| b.is_empty()) && empty.len() == 3);
+        assert!(read_ranges(f.as_file(), &[])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn a_short_read_among_many_runs_is_an_error() {
+        let (f, _) = file(1 << 20);
+        let mut ranges: Vec<(u64, u64)> = (0..60u64).map(|k| (k * 16_000, 100)).collect();
+        // Past the end, and straddling it, among the last runs read.
+        ranges.push(((1 << 20) - 50, 100));
+        assert!(read_ranges(f.as_file(), &ranges).is_err());
+        ranges.pop();
+        ranges.insert(7, (1 << 20, 1));
+        assert!(read_ranges(f.as_file(), &ranges).is_err());
+        ranges.remove(7);
+        assert!(read_ranges(f.as_file(), &ranges).is_ok());
+    }
+
+    #[test]
+    fn many_records_runs_in_id_order() -> Result<()> {
+        let n = 200_000u32;
+        let (f, d) = file(32 * n as usize);
+        // Ids 20 000 records (640 KB, > GAP) apart: one run each, 10 runs
+        // per worker; with near neighbours (same run) and duplicates.
+        let mut ids: Vec<u32> = Vec::new();
+        for k in 0..80u32 {
+            let id = k * 2_500 + k % 7;
+            ids.extend([id, id + 1, id + 300, id]);
+        }
+        ids.push(n - 1);
+        // A long dense stretch: cut into several runs by the RUN cap.
+        ids.extend(100_000..120_000);
+        let mut want = ids.clone();
+        want.sort_unstable();
+        want.dedup();
+        for seed in 0..3 {
+            shuffle(&mut ids, seed);
+            let got = records::<32>(f.as_file(), &ids)?;
+            assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), want);
+            for (id, k) in &got {
+                let at = *id as usize * 32;
+                assert_eq!(&d[at..at + 32], &k[..]);
+            }
+        }
+        // Short read: an id past the end among many runs.
+        ids.push(n);
+        assert!(records::<32>(f.as_file(), &ids).is_err());
+        assert_eq!(records::<32>(f.as_file(), &[7, 7, 7])?.len(), 1);
+        Ok(())
+    }
 }
