@@ -310,6 +310,27 @@ fn allow_list(arch: TargetArch) -> io::Result<SeccompFilter> {
             thread,
         )?])?],
     );
+    // Cold history reads (src/pread.rs), on files already open: a
+    // cache-only first try (`preadv2` with exactly `RWF_NOWAIT`, a `pread`
+    // that never waits for the disk) and a readahead hint (`posix_fadvise`
+    // with `WILLNEED` only: no `DONTNEED`, which could evict pages shared
+    // with other readers).
+    rules.insert(
+        libc::SYS_preadv2,
+        vec![rule(vec![cond(
+            5,
+            SeccompCmpOp::Eq,
+            libc::RWF_NOWAIT as u64,
+        )?])?],
+    );
+    rules.insert(
+        libc::SYS_fadvise64,
+        vec![rule(vec![cond(
+            3,
+            SeccompCmpOp::Eq,
+            libc::POSIX_FADV_WILLNEED as u64,
+        )?])?],
+    );
     // Reading limits only (`getrlimit` is `prlimit64(0, r, NULL, old)`).
     rules.insert(
         libc::SYS_prlimit64,
@@ -385,6 +406,47 @@ pub fn probe(
         out.insert("read_history", result(readable(dir)));
         let write = std::fs::write(dir.join("probe-write"), b"x");
         out.insert("write_history", result(write));
+        let file = std::fs::read_dir(dir).ok().and_then(|d| {
+            d.flatten()
+                .map(|e| e.path())
+                .find(|p| p.is_file())
+                .and_then(|p| std::fs::File::open(p).ok())
+        });
+        if let Some(f) = file {
+            use std::os::fd::AsRawFd;
+            let fd = f.as_raw_fd();
+            // SAFETY: hints on an open fd; the result is the errno only.
+            let advise = |advice| match unsafe { libc::posix_fadvise(fd, 0, 0, advice) } {
+                0 => Ok(()),
+                e => Err(io::Error::from_raw_os_error(e)),
+            };
+            out.insert(
+                "fadvise_willneed",
+                result(advise(libc::POSIX_FADV_WILLNEED)),
+            );
+            out.insert(
+                "fadvise_dontneed",
+                result(advise(libc::POSIX_FADV_DONTNEED)),
+            );
+            let mut buf = [0u8; 8];
+            let mut preadv2 = |flags| {
+                let iov = libc::iovec {
+                    iov_base: buf.as_mut_ptr().cast(),
+                    iov_len: buf.len(),
+                };
+                // SAFETY: one iovec over a local buffer, on an open fd.
+                let n = unsafe { libc::preadv2(fd, &iov, 1, 0, flags) };
+                let e = io::Error::last_os_error();
+                // Not cached yet / unsupported here: the call itself passed.
+                match (n, e.raw_os_error()) {
+                    (n, _) if n >= 0 => Ok(()),
+                    (_, Some(libc::EAGAIN | libc::EOPNOTSUPP)) => Ok(()),
+                    _ => Err(e),
+                }
+            };
+            out.insert("preadv2_nowait", result(preadv2(libc::RWF_NOWAIT)));
+            out.insert("preadv2_other_flags", result(preadv2(0)));
+        }
     }
     if let Some(dir) = live_index_dir {
         out.insert("read_live_index", result(readable(dir)));

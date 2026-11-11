@@ -328,6 +328,14 @@ impl Store {
         self.addrs.read_exact_at(&mut bytes, id as u64 * 32)?;
         Ok(bs58::encode(bytes).into_string())
     }
+    /// Addresses of global ids `ids`, read overlapped ([`crate::pread::records`]):
+    /// one per distinct id, in id order.
+    pub fn addresses(&self, ids: &[u32]) -> Result<Vec<(u32, String)>> {
+        Ok(crate::pread::records::<32>(&self.addrs, ids)?
+            .into_iter()
+            .map(|(id, k)| (id, bs58::encode(k).into_string()))
+            .collect())
+    }
     pub fn open(dir: &Path) -> Result<Store> {
         Self::open_inner(dir, false)
     }
@@ -460,12 +468,26 @@ impl Store {
     fn sigs(&self) -> Option<&File> {
         self.files.as_ref().and_then(|f| f.2.as_ref())
     }
-    fn external(addrs: &File) -> impl Fn(u32) -> Result<String> + '_ {
-        move |id| {
-            let mut k = [0u8; 32];
-            addrs.read_exact_at(&mut k, id as u64 * 32)?;
-            Ok(bs58::encode(k).into_string())
-        }
+    /// The global words of frame `raw`, fetched in one overlapped batch, as
+    /// the resolver of `decode_with`. A word the batch could not read (bad
+    /// frame, id past `addrs.bin`) is read alone when asked for, as before.
+    fn external<'f>(addrs: &'f File, raw: &[u8]) -> Result<impl Fn(u32) -> Result<String> + 'f> {
+        let known: HashMap<u32, String> = packed2::external_ids(raw)
+            .and_then(|ids| crate::pread::records::<32>(addrs, &ids))
+            .map(|v| {
+                v.into_iter()
+                    .map(|(id, k)| (id, bs58::encode(k).into_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(move |id| match known.get(&id) {
+            Some(s) => Ok(s.clone()),
+            None => {
+                let mut k = [0u8; 32];
+                addrs.read_exact_at(&mut k, id as u64 * 32)?;
+                Ok(bs58::encode(k).into_string())
+            }
+        })
     }
     /// Expanded rows of one block (row_start of the block returned too).
     pub fn block(&mut self, hour: i64, id: u32) -> Result<(u32, &[Value])> {
@@ -476,7 +498,7 @@ impl Store {
             if let Some(sigs) = self.sigs() {
                 sigs.read_exact_at(&mut s, row_start as u64 * w as u64)?;
             }
-            let decoded = packed2::decode_with(&raw, &Self::external(&self.addrs))?;
+            let decoded = packed2::decode_with(&raw, &Self::external(&self.addrs, &raw)?)?;
             ensure!(decoded.len() == rows as usize, "block rows");
             let v = decoded
                 .into_iter()
@@ -514,7 +536,7 @@ impl Store {
             return Err(RowOutOfBlock { position: p, rows }.into());
         }
         ensure!(packed2::row_count(&raw)? == rows as usize, "block rows");
-        let decoded = packed2::decode_rows(&raw, positions, &Self::external(&self.addrs))?;
+        let decoded = packed2::decode_rows(&raw, positions, &Self::external(&self.addrs, &raw)?)?;
         let w = self.widths[&hour];
         let mut s = vec![0; w];
         let v = decoded
@@ -599,7 +621,7 @@ impl Store {
                     }
                     let raw = &frames[&group[0].0];
                     let decoded =
-                        packed2::decode_rows(raw, &positions, &Self::external(&self.addrs))?;
+                        packed2::decode_rows(raw, &positions, &Self::external(&self.addrs, raw)?)?;
                     let mut v = Vec::with_capacity(group.len());
                     for (r, g) in decoded.into_iter().zip(group) {
                         let sig = self.signature(hour, p.entries[g.2], w)?;

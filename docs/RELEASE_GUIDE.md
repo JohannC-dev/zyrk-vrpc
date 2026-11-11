@@ -931,3 +931,177 @@ tokens d'un même slot (`txIndex`, `eventIndex`).
 - **Vérifier** : journaux de `thp2-order`, `known` proche de `rows`.
 - **Plus tard** : la réception de nos propres shreds (branche
   `feat/order-own-shreds`) est **en pause**, gardée pour plus tard.
+
+# Version suivante : adresses en clair dans les trames
+
+## Adresses en clair dans les trames (fin des lectures dans `addrs.bin`)
+
+### Ce qui change
+
+Avant, une trame de `blocks*.t2` ou de `wallets.t2` gardait pour chaque
+adresse un numéro, et la vraie adresse se trouvait dans `addrs.bin`. Une
+lecture à froid devait donc aller chercher chaque adresse dans ce fichier, une
+par une : sur le token le plus actif, 59 s sur 88 s.
+
+Maintenant, les trames gardent l'adresse elle-même (32 octets). Une lecture
+n'a plus besoin de `addrs.bin`.
+
+- Les nouvelles heures (scellement du collecteur) sont écrites ainsi tout de
+  suite.
+- Les heures déjà stockées sont réécrites par la recompression de fond qui
+  existe déjà (une heure à la fois, priorité basse, plus ancienne d'abord).
+  Une heure réécrite a un fichier `blocks-i19-<n>.t2`. Les anciennes heures
+  froides (`blocks-z19-<n>.t2`) ne sont plus considérées comme finies : la
+  recompression les reprend d'elle-même. Il n'y a rien à lancer.
+- Les numéros restent utilisés là où il le faut : `token_days`, l'annuaire
+  et les postings de `wallets.t2`, la table `keys`.
+- Le lecteur n'a pas changé : il lisait déjà les deux formes. On peut revenir
+  à l'ancien binaire à tout moment, il lit les heures réécrites (voir
+  « Retour en arrière » pour ce que ça coûte).
+
+### Place sur le disque
+
+Mesuré en prod sur 15 heures (zstd 19) : les blocs prennent +32,6 %,
+`wallets.t2` +10,7 %. Aujourd'hui, à 30 jours, l'historique fait 51 Go en
+tout : blocs 27,2 Go, `wallets.t2` 22,6 Go, index 2,35 Go, `addrs.bin`
+0,64 Go. Les chiffres « historique (total) » ci-dessous comptent tout cela.
+
+| | avant (30 j) | après (30 j) | après (60 j) |
+|---|---|---|---|
+| blocs | 27,2 Go | ~36,1 Go | ~72 Go |
+| `wallets.t2` | 22,6 Go | ~25,0 Go | ~50 Go |
+| historique (total) | 51 Go | ~62 Go | ~124 Go |
+| + stockage funrun (plafond) | 50 Go | 50 Go | 50 Go |
+| **total** | **~101 Go** | **~112 Go** | **~174 Go** |
+
+À 30 jours (la prod), il reste une large marge : ~112 Go sur 200 Go
+(+~11 Go par rapport à aujourd'hui).
+
+À 60 jours, ce n'est **pas garanti**. Les heures récentes sont plus grosses
+que la moyenne : le 9 novembre, environ 50 Mo de blocs + 43 Mo de
+`wallets.t2` par heure. Si tout un mois ressemblait à ça, 60 jours feraient
+~160 Go d'historique, + 50 Go de funrun = **~210 Go, au-dessus des 200 Go**.
+Surveiller la place avant d'allonger la durée de garde.
+
+Pendant la migration, chaque heure en cours de réécriture a son ancien et
+son nouveau fichier en même temps, pendant quelques minutes (une heure à la
+fois avec le collecteur seul, 4 à la fois avec la conversion rapide
+ci-dessous, soit environ 300 Mo). Il faut environ **1 Go libre** en plus de
+la croissance finale (**+11 Go à 30 jours**). Vérifier avant :
+
+```sh
+df -h "$(sudo docker volume inspect -f '{{ .Mountpoint }}' 6u5xevgcihosduqswjogl2jl_thp2-data)"
+```
+
+### Durée
+
+Mesuré : **60 à 90 s par heure** sur un seul fil, au niveau zstd 19.
+
+- **Sans rien faire** : le collecteur réécrit une heure à la fois, en fond,
+  seulement quand il est à jour. Pour 30 jours (720 heures), compter **1 à
+  2 jours**.
+- **Avec la conversion rapide** (`upgrade-hours --workers 4`, ci-dessous) :
+  720 × 60-90 s ÷ 4 ≈ 3 à 4,5 h de calcul. Avec le disque irrégulier, la
+  basse priorité et le rattrapage des noms qui peut tourner en même temps,
+  compter **environ 4 à 6 heures**.
+
+Pourquoi 4 : la machine a 8 cœurs. Il en reste 4 pour le collecteur, l'API et
+le rattrapage des noms. Chaque fil prend environ 220 Mo de mémoire (moins de
+1 Go pour 4, sur ~14 Go libres). Plus de fils irait à peine plus vite : le
+disque devient la limite.
+
+### Étapes
+
+1. Déployer le nouveau binaire comme d'habitude (`history2`, `token-api`).
+   La recompression de fond du collecteur démarre seule (une heure à la
+   fois). On peut s'arrêter là.
+2. Avant la conversion rapide, mettre en pause le rattrapage des noms (il
+   prend lui aussi du disque et du processeur) :
+
+   ```sh
+   sudo docker stop names-backfill
+   ```
+
+   Le relancer à la fin (étape 5).
+3. **Facultatif, pour aller beaucoup plus vite** : lancer la conversion
+   rapide, **collecteur laissé en marche**. Remplacer `<sha du merge>` par le
+   commit fusionné (l'image que la CI a publiée) :
+
+   ```sh
+   sudo docker run -d --rm --name upgrade-inline \
+     -v 6u5xevgcihosduqswjogl2jl_thp2-data:/data --user 10001 \
+     ghcr.io/johannc-dev/token-history-rust:<sha du merge> \
+     history2 upgrade-hours /data/thp2 --workers 4
+   ```
+
+   `-d` et `--name` : le travail continue même si la connexion SSH coupe.
+   Pendant qu'elle tourne, le collecteur ne réécrit plus d'heure lui-même
+   (même verrou, `live/build-wallet-files.lock`) : jamais deux réécritures
+   de la même heure. Si le collecteur est justement en train d'en réécrire
+   une au lancement, la commande attend qu'il finisse (au plus 10 min, ligne
+   `{"waiting_for": ...}` dans le journal). C'est voulu : la recompression de
+   fond du collecteur reste en pause tant que `upgrade-hours` tourne.
+
+   **Vérifier la mémoire avant de mettre 4 fils.** Une heure très active
+   prend plus de mémoire que la moyenne. Le plus sûr : lancer d'abord la même
+   commande avec `--workers 1`, regarder la mémoire quelques minutes, puis
+   l'arrêter (`sudo docker stop upgrade-inline`) et la relancer avec
+   `--workers 4` (elle reprend où elle en était). Pour regarder la mémoire :
+
+   ```sh
+   sudo docker stats upgrade-inline
+   ```
+
+   Colonne `MEM USAGE` : à 4 fils, elle doit rester bien en dessous de la
+   mémoire libre de la machine (`free -h`). Sinon, rester à 1 ou 2 fils.
+4. Suivre l'avancement :
+
+   ```sh
+   sudo docker logs --tail 3 upgrade-inline            # dernières lignes
+   sudo docker logs -f upgrade-inline 2>&1 | grep upgraded   # en continu
+   ```
+
+   Une ligne par heure : `"upgraded": "<heure>"`, `"done": 37, "todo": 720`
+   (37 heures faites sur 720), et `"recompressed"` avec la taille avant/après.
+   À la fin, une ligne de bilan avec `"hours_remaining": 0`, puis le
+   conteneur s'arrête et disparaît seul (`--rm`). On peut aussi compter les
+   heures froides qui restent :
+
+   ```sh
+   sudo docker run --rm -v 6u5xevgcihosduqswjogl2jl_thp2-data:/data:ro alpine:3.22 sh -ec \
+     'apk add -q sqlite >/dev/null && sqlite3 -readonly /data/thp2/index.sqlite "SELECT count(*) FROM hours WHERE blocks_file NOT LIKE 'blocks-i19%' AND (hour+1)*3600000 <= strftime('%s','now')*1000 - 48*3600000"'
+   ```
+
+   (Lecture seule : le volume est monté en `:ro`.) Le chiffre descend
+   jusqu'à 0.
+5. À la fin, relancer le rattrapage des noms :
+
+   ```sh
+   sudo docker start names-backfill
+   ```
+6. Si elle est interrompue (redémarrage, `docker stop upgrade-inline`, panne) :
+   relancer **la même commande**. Elle reprend où elle en était (les heures
+   déjà faites sont sautées). Une deuxième lancée quand tout est fait ne
+   change rien et affiche `"hours_remaining": 0`. Si elle dit
+   `another upgrade-hours is running` : une autre tourne déjà
+   (`sudo docker ps`), attendre ou l'arrêter.
+
+### Si ça s'arrête au milieu
+
+Rien n'est perdu. Une heure est réécrite dans un nouveau fichier, vérifiée,
+puis l'index bascule en une seule petite transaction, et l'ancien fichier
+est supprimé ensuite. Après un crash, l'heure lit soit l'ancien fichier, soit
+le nouveau. Les fichiers temporaires laissés sont nettoyés au démarrage. Une
+heure qui échoue est notée dans le journal (`recompression_error`) et
+réessayée plus tard ; les suivantes continuent.
+
+### Retour en arrière
+
+Redéployer l'ancien binaire. C'est sans danger : il lit les adresses en
+clair et le nouveau `wallets.t2`, rien n'est perdu, il ne faut rien défaire.
+
+Mais ça coûte du travail pour rien : l'ancien binaire ne reconnaît pas
+`blocks-i19` comme « fini ». Il recompresse donc une fois de plus chaque
+heure déjà convertie, et peut reconstruire certains `wallets.t2` sans
+raison (il compare les fichiers octet par octet). Compter des heures de
+processeur et de disque, sans perte de données.

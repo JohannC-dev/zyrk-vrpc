@@ -298,7 +298,8 @@ fn seal_hour(
                     r.curves.entry(m.to_owned()).or_default().add_row(row);
                 }
             }
-            let encoded = packed2::encode_with(&reduced, &mut |k| Some(dict_id(dict, k.to_vec())))?;
+            // Addresses inline (32 raw bytes): a cold read needs no addrs.bin lookup.
+            let encoded = packed2::encode(&reduced)?;
             r.reduced_bytes += encoded.len() as u64;
             // One-shot frame: it records its size, so readers decode it without a window buffer.
             let compressed = zstd::bulk::compress(&encoded, o.level)?;
@@ -337,12 +338,7 @@ fn seal_hour(
     sigs.into_inner()?.sync_all()?;
     let revision = content_revision(name, r.rows, r.blocks.len() as u64, &r.receipt);
     let t = Instant::now();
-    r.wallet_file = wallets.finish(
-        &hdir.join(wallet_file::NAME),
-        &revision,
-        wallet_file::LEVEL,
-        &mut |k| Some(dict_id(dict, k.to_vec())),
-    )?;
+    r.wallet_file = wallets.finish(&hdir.join(wallet_file::NAME), &revision, wallet_file::LEVEL)?;
     r.wallet_file_seconds += t.elapsed().as_secs_f64();
     r.names_bytes = names.write(&hdir)?;
     let txs = token_history::tx::assign(&tx_keys);
@@ -2836,6 +2832,233 @@ mod storage_v2_tests {
         Ok(())
     }
 
+    /// Rewrites a stored hour in the encoding of older binaries: frames of
+    /// its blocks and of its `wallets.t2` name every address of the key
+    /// table by its id in `addrs.bin`, under a `blocks-z19-` name (an hour
+    /// recompressed before inline frames). Same rows, same revision.
+    fn make_legacy(d: &Path, db: &Connection, hour: i64) -> Result<String> {
+        let ids: HashMap<Vec<u8>, u32> = db
+            .prepare("SELECT addr,id FROM keys")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut lookup = |k: &[u8; 32]| ids.get(k.as_slice()).copied();
+        let s = Store::open(d)?;
+        let plan = s.hour_files(hour)?.unwrap();
+        let hdir = d.join("hours").join(&plan.name);
+        let name = "blocks-z19-legacy.t2".to_owned();
+        let mut out = Vec::new();
+        let mut locs = Vec::new();
+        for b in &plan.blocks {
+            let rows = packed2::decode(&plan.raw_block(b)?)?;
+            let frame = packed2::encode_with(&rows, &mut lookup)?;
+            assert!(packed2::decode(&frame).is_err(), "frame names global ids");
+            let c = zstd::bulk::compress(&frame, maintenance::COLD_LEVEL)?;
+            locs.push((b.id, out.len() as u64, c.len() as u64));
+            out.extend(c);
+        }
+        fs::write(hdir.join(&name), &out)?;
+        let external = |e: u32| s.address(e);
+        let w = hdir.join(wallet_file::NAME);
+        let legacy = hdir.join("wallets.legacy.t2");
+        wallet_file::legacy_copy(&w, &legacy, &mut lookup, &external)?;
+        fs::rename(&legacy, &w)?;
+        let wf = wallet_file::WalletFile::open(&w)?;
+        assert!(!wf.inline);
+        assert!(packed2::decode(&wf.frame(0)?).is_err());
+        for (id, offset, length) in locs {
+            db.execute(
+                "UPDATE blocks SET offset=?3, length=?4 WHERE hour=?1 AND id=?2",
+                params![hour, id, offset, length],
+            )?;
+        }
+        db.execute(
+            "UPDATE hours SET blocks_file=?2, data_bytes=?3 WHERE hour=?1",
+            params![hour, name, out.len() as u64],
+        )?;
+        fs::remove_file(hdir.join(&plan.row.blocks_file))?;
+        Ok(name)
+    }
+
+    #[test]
+    fn upgrade_hours_converts_old_cold_hours_inline_in_parallel_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        let hours = [base, base + 1, base + 2];
+        for (k, &h) in hours.iter().enumerate() {
+            add(
+                d,
+                &db,
+                &dict,
+                &mut persisted,
+                h,
+                &rows(h, 20 + 7 * k as u64, 0),
+            )?;
+        }
+        let since = base * HOUR_MS;
+        let pages = every_page(d, since)?;
+        let all = all_rows(d)?;
+        let revisions: Vec<_> = hours
+            .iter()
+            .map(|&h| Store::open(d)?.hour_revision(h))
+            .collect::<Result<_>>()?;
+        for &h in &hours {
+            make_legacy(d, &db, h)?;
+        }
+        let args = |v: &[&str]| Args(v.iter().map(|s| s.to_string()).collect());
+        // The collector's step in flight (lock held): upgrade-hours does not
+        // start beside it; while upgrade-hours runs, the step does nothing.
+        let lock = maintenance::try_upgrade_lock(d)?.unwrap();
+        assert!(maintenance::build_wallet_files(d, &args(&["--wait-lock-secs", "0"])).is_err());
+        let mut failures = maintenance::Failures::default();
+        assert!(!maintenance::recompress_step(d, &db, &mut failures)?);
+        drop(lock);
+        maintenance::build_wallet_files(d, &args(&["--workers", "3"]))?;
+        let s = Store::open(d)?;
+        for (&h, rev) in hours.iter().zip(&revisions) {
+            let plan = s.hour_files(h)?.unwrap();
+            assert!(
+                plan.row.blocks_file.starts_with(maintenance::COLD_PREFIX),
+                "{}",
+                plan.row.blocks_file
+            );
+            for b in &plan.blocks {
+                packed2::decode(&plan.raw_block(b)?)?;
+            }
+            let wf = wallet_file::current(&plan, d)?.unwrap();
+            assert!(wf.inline && wf.level == maintenance::COLD_LEVEL);
+            assert_eq!(&s.hour_revision(h)?, rev);
+        }
+        drop(s);
+        assert_eq!(all_rows(d)?, all);
+        assert_eq!(every_page(d, since)?, pages);
+        exact(d)?;
+        // Nothing left: neither the collector's step nor a second run
+        // changes a file.
+        let snapshot = || -> Result<Vec<String>> {
+            let mut v = Vec::new();
+            for &h in &hours {
+                for e in fs::read_dir(d.join("hours").join(hour_name(h * HOUR_MS)))? {
+                    let e = e?;
+                    v.push(format!(
+                        "{} {}",
+                        e.file_name().to_string_lossy(),
+                        e.metadata()?.len()
+                    ));
+                }
+            }
+            v.sort();
+            Ok(v)
+        };
+        let before = (snapshot()?, wallet_files(d)?);
+        assert!(!maintenance::recompress_step(d, &db, &mut failures)?);
+        maintenance::build_wallet_files(d, &args(&["--workers", "3"]))?;
+        assert_eq!((snapshot()?, wallet_files(d)?), before, "idempotent");
+        Ok(())
+    }
+
+    #[test]
+    fn inline_frames_read_like_external_ones_and_old_cold_hours_migrate_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        for (h, n) in [(base, 40), (base + 1, 25)] {
+            add(d, &db, &dict, &mut persisted, h, &rows(h, n, 0))?;
+        }
+        // A new seal writes every frame inline: readable without addrs.bin.
+        {
+            let s = Store::open(d)?;
+            for h in [base, base + 1] {
+                let plan = s.hour_files(h)?.unwrap();
+                for b in &plan.blocks {
+                    packed2::decode(&plan.raw_block(b)?)?;
+                }
+                let wf = wallet_file::current(&plan, d)?.unwrap();
+                assert!(wf.inline);
+                for i in 0..wf.frame_count() as u32 {
+                    packed2::decode(&wf.frame(i)?)?;
+                }
+            }
+        }
+        let since = base * HOUR_MS;
+        let rows_of = |hour: i64| -> Result<Vec<Value>> {
+            let mut s = Store::open(d)?;
+            let n: u32 =
+                s.db.query_row("SELECT blocks FROM hours WHERE hour=?1", [hour], |r| {
+                    r.get(0)
+                })?;
+            let mut v = Vec::new();
+            for b in 0..n {
+                v.extend(s.block(hour, b)?.1.iter().cloned());
+            }
+            Ok(v)
+        };
+        let pages = every_page(d, since)?;
+        let rows_before = rows_of(base)?;
+        let revision = Store::open(d)?.hour_revision(base)?;
+        // Hour `base` as an older binary left it (external ids, cold, z19):
+        // every read is the same.
+        let legacy = make_legacy(d, &db, base)?;
+        assert_eq!(rows_of(base)?, rows_before);
+        assert_eq!(every_page(d, since)?, pages);
+        assert_eq!(Store::open(d)?.hour_revision(base)?, revision);
+        exact(d)?;
+        // A migration that fails (addrs.bin unreadable, as for a crash before
+        // the commit) leaves the old hour in place, readable.
+        let addrs = fs::read(d.join("addrs.bin"))?;
+        fs::write(d.join("addrs.bin"), [])?;
+        let mut failures = maintenance::Failures::default();
+        assert!(maintenance::recompress_step(d, &db, &mut failures)?);
+        assert_eq!(blocks_file(&db, base)?, legacy);
+        let h0 = d.join("hours").join(hour_name(base * HOUR_MS));
+        let names = |dir: &Path| -> Result<Vec<String>> {
+            let mut v: Vec<String> = fs::read_dir(dir)?
+                .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<_>>()?;
+            v.sort();
+            Ok(v)
+        };
+        assert!(
+            !names(&h0)?
+                .iter()
+                .any(|n| n.ends_with(".tmp") || n.contains("recompress")),
+            "{:?}",
+            names(&h0)?
+        );
+        fs::write(d.join("addrs.bin"), &addrs)?;
+        assert_eq!(rows_of(base)?, rows_before);
+        // The background recompression migrates it (and the other hour),
+        // then has nothing left: done once.
+        let mut failures = maintenance::Failures::default();
+        while maintenance::recompress_step(d, &db, &mut failures)? {}
+        for h in [base, base + 1] {
+            let f = blocks_file(&db, h)?;
+            assert!(f.starts_with(maintenance::COLD_PREFIX), "{f}");
+        }
+        assert!(!h0.join(&legacy).exists());
+        let s = Store::open(d)?;
+        let plan = s.hour_files(base)?.unwrap();
+        for b in &plan.blocks {
+            packed2::decode(&plan.raw_block(b)?)?;
+        }
+        let wf = wallet_file::current(&plan, d)?.unwrap();
+        assert!(wf.inline && wf.level == maintenance::COLD_LEVEL);
+        for i in 0..wf.frame_count() as u32 {
+            packed2::decode(&wf.frame(i)?)?;
+        }
+        drop(s);
+        assert_eq!(rows_of(base)?, rows_before);
+        assert_eq!(every_page(d, since)?, pages);
+        assert_eq!(Store::open(d)?.hour_revision(base)?, revision);
+        exact(d)?;
+        let files = (names(&h0)?, wallet_files(d)?);
+        assert!(!maintenance::recompress_step(d, &db, &mut failures)?);
+        assert_eq!((names(&h0)?, wallet_files(d)?), files, "idempotent");
+        Ok(())
+    }
+
     #[test]
     fn the_background_recompression_never_holds_back_the_sealing_loop() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -3612,6 +3835,143 @@ mod storage_v2_tests {
         Ok(())
     }
 
+    /// Set by the busy handler of the step's connection: the step reached
+    /// its commit (it holds the `upgrade-hours` lock, its new blocks file
+    /// written) and waits for the index.
+    static STEP_BLOCKED: (std::sync::Mutex<bool>, std::sync::Condvar) =
+        (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+    fn step_busy(_: i32) -> bool {
+        let (m, c) = &STEP_BLOCKED;
+        *m.lock().unwrap() = true;
+        c.notify_all();
+        // Back-off between retries, not a synchronisation.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        true
+    }
+
+    #[test]
+    fn the_collector_step_and_upgrade_hours_on_threads_never_rewrite_one_hour_twice() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        let hours = [base, base + 1];
+        for (k, &h) in hours.iter().enumerate() {
+            add(
+                d,
+                &db,
+                &dict,
+                &mut persisted,
+                h,
+                &rows(h, 20 + 7 * k as u64, 0),
+            )?;
+        }
+        let since = base * HOUR_MS;
+        let (pages, all) = (every_page(d, since)?, all_rows(d)?);
+        let revisions: Vec<_> = hours
+            .iter()
+            .map(|&h| Store::open(d)?.hour_revision(h))
+            .collect::<Result<_>>()?;
+        let legacy: Vec<String> = hours
+            .iter()
+            .map(|&h| make_legacy(d, &db, h))
+            .collect::<Result<_>>()?;
+        let hdir = |h: i64| d.join("hours").join(hour_name(h * HOUR_MS));
+        let blocks_files = |h: i64| -> Result<Vec<String>> {
+            let mut v: Vec<String> = fs::read_dir(hdir(h))?
+                .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|n| n.starts_with("blocks"))
+                .collect();
+            v.sort();
+            Ok(v)
+        };
+        // Another writer holds the index: the step, once it holds the lock
+        // and its new file is written, blocks on its commit (busy handler).
+        let blocker = Connection::open(d.join("index.sqlite"))?;
+        blocker.execute_batch("BEGIN IMMEDIATE")?;
+        *STEP_BLOCKED.0.lock().unwrap() = false;
+        std::thread::scope(|s| -> Result<()> {
+            let step = s.spawn(|| -> Result<bool> {
+                let c = Connection::open(d.join("index.sqlite"))?;
+                c.busy_handler(Some(step_busy))?;
+                let mut failures = maintenance::Failures::default();
+                maintenance::recompress_step(d, &c, &mut failures)
+            });
+            {
+                let (m, c) = &STEP_BLOCKED;
+                let mut blocked = m.lock().unwrap();
+                while !*blocked {
+                    blocked = c.wait(blocked).unwrap();
+                }
+            }
+            // The step is in flight on the oldest hour: its file is there,
+            // not committed.
+            let mine: Vec<String> = blocks_files(base)?
+                .into_iter()
+                .filter(|n| n.starts_with(maintenance::COLD_PREFIX))
+                .collect();
+            assert_eq!(mine.len(), 1, "{mine:?}");
+            assert_eq!(blocks_file(&db, base)?, legacy[0]);
+            assert!(maintenance::try_upgrade_lock(d)?.is_none(), "step holds it");
+            // --wait-lock-secs 0: refused at once; 1: refused after waiting.
+            let t = Instant::now();
+            let e =
+                maintenance::build_wallet_files(d, &args(&["--wait-lock-secs", "0"])).unwrap_err();
+            assert!(format!("{e:#}").contains("upgrade-hours"), "{e:#}");
+            assert!(t.elapsed() < std::time::Duration::from_secs(1));
+            let t = Instant::now();
+            assert!(maintenance::build_wallet_files(d, &args(&["--wait-lock-secs", "1"])).is_err());
+            assert!(t.elapsed() >= std::time::Duration::from_secs(1));
+            // Nothing was touched by the refused runs.
+            for (&h, l) in hours.iter().zip(&legacy) {
+                assert_eq!(&blocks_file(&db, h)?, l);
+            }
+            // A run that waits long enough: started while the step holds
+            // the lock, it proceeds once the step is done.
+            let upgrade = s.spawn(|| {
+                maintenance::build_wallet_files(
+                    d,
+                    &args(&["--wait-lock-secs", "60", "--workers", "3"]),
+                )
+            });
+            assert!(!upgrade.is_finished() && !step.is_finished());
+            blocker.execute_batch("COMMIT")?;
+            assert!(step.join().unwrap()?, "the step recompressed an hour");
+            upgrade.join().unwrap()?;
+            // The step's hour kept the step's file: upgrade-hours, which
+            // only got the lock after its commit, did not rewrite it.
+            assert_eq!(blocks_files(base)?, mine);
+            assert_eq!(blocks_file(&db, base)?, mine[0]);
+            Ok(())
+        })?;
+        let s = Store::open(d)?;
+        for (&h, rev) in hours.iter().zip(&revisions) {
+            let plan = s.hour_files(h)?.unwrap();
+            assert!(plan.row.blocks_file.starts_with(maintenance::COLD_PREFIX));
+            assert_eq!(
+                blocks_files(h)?,
+                std::slice::from_ref(&plan.row.blocks_file)
+            );
+            for b in &plan.blocks {
+                packed2::decode(&plan.raw_block(b)?)?;
+            }
+            let wf = wallet_file::current(&plan, d)?.unwrap();
+            assert!(wf.inline && wf.level == maintenance::COLD_LEVEL);
+            assert_eq!(&s.hour_revision(h)?, rev);
+        }
+        drop(s);
+        assert_eq!(all_rows(d)?, all);
+        assert_eq!(every_page(d, since)?, pages);
+        exact(d)?;
+        let mut failures = maintenance::Failures::default();
+        assert!(!maintenance::recompress_step(d, &db, &mut failures)?);
+        Ok(())
+    }
+
     fn blocks_file(db: &Connection, hour: i64) -> Result<String> {
         Ok(
             db.query_row("SELECT blocks_file FROM hours WHERE hour=?1", [hour], |r| {
@@ -3864,8 +4224,17 @@ mod storage_v2_tests {
             .open(d.join("live/build-wallet-files.lock"))?;
         held.lock()?;
         assert!(
-            maintenance::build_wallet_files(d, &args(&["history2", "build-wallet-files", "x"]))
-                .is_err()
+            maintenance::build_wallet_files(
+                d,
+                &args(&[
+                    "history2",
+                    "build-wallet-files",
+                    "x",
+                    "--wait-lock-secs",
+                    "0"
+                ])
+            )
+            .is_err()
         );
         Ok(())
     }
