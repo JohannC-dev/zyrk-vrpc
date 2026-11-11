@@ -993,6 +993,9 @@ pub fn split_token_rows(dir: &Path, a: &Args) -> Result<()> {
         rows += b.rows as u64;
         bytes += b.bytes;
         peak = peak.max(pages(&db)?.0);
+        // Leaves the index to the readers and the collector between two
+        // transactions (see `split_pause`).
+        std::thread::sleep(token_history::thp2::split_pause(t.elapsed()));
     }
     let after = pages(&db)?;
     println!(

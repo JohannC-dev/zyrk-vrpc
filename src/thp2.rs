@@ -328,6 +328,12 @@ pub fn migrate_index(db: &Connection) -> Result<()> {
         tx.commit()?;
     }
     let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+    // Another process (`history2 split-token-rows` next to the collector)
+    // may have started the split since the version was read above.
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version == INDEX_VERSION {
+        return Ok(());
+    }
     // The day index of `token_days_v1` serves market-wide reads until the
     // split ends.
     tx.execute_batch(TOKEN_DAYS_DAY_INDEX)?;
@@ -413,14 +419,26 @@ pub fn split_step(db: &Connection, max_rows: usize, max_bytes: u64) -> Result<Sp
     Ok(batch)
 }
 
-/// Runs [`split_step`] batches until the split is over or `budget` has
-/// elapsed; whether it is over.
+/// How long the split stays off the index after a transaction that took
+/// `took`: at least as long as it held the lock, and longer than SQLite's
+/// longest busy-handler sleep (100 ms). Batches run back to back would leave
+/// the write lock free for microseconds only: a waiting reader or writer
+/// (a seal, retention, a repair) would then wait for the whole split rather
+/// than for one transaction.
+pub fn split_pause(took: std::time::Duration) -> std::time::Duration {
+    took.max(std::time::Duration::from_millis(150))
+}
+
+/// Runs [`split_step`] batches, each followed by its [`split_pause`], until
+/// the split is over or `budget` has elapsed; whether it is over.
 pub fn split_for(db: &Connection, budget: std::time::Duration) -> Result<bool> {
     let t0 = std::time::Instant::now();
     loop {
+        let t = std::time::Instant::now();
         if split_step(db, SPLIT_ROWS_PER_COMMIT, SPLIT_BYTES_PER_COMMIT)?.done {
             return Ok(true);
         }
+        std::thread::sleep(split_pause(t.elapsed()));
         if t0.elapsed() >= budget {
             return Ok(false);
         }
