@@ -1,7 +1,7 @@
 //! Cost of preparing the hours of a replay window (`/internal/v1/replay/events`)
-//! on a real store, the current way against the previous one (every row
-//! built, one query and one read per block): rows read and built, reads
-//! issued, time, and whether both give the same items for the window.
+//! on a real store, the current way (blocks read in groups) against the
+//! previous one (one query and one read per block): reads issued, time, and
+//! whether both give the same items for the window.
 //!
 //!   cargo run --release --example replay_prep -- STORE SINCE_MS UNTIL_MS (MINT,..|top:N[@HOUR]|all) [RUNS]
 //!
@@ -96,6 +96,7 @@ fn main() -> Result<()> {
         let both = !old.is_null() && !new.is_null();
         for k in [
             "digest",
+            "preparedBytes",
             "operations",
             "normalizationSkipped",
             "ordered",
@@ -110,17 +111,13 @@ fn main() -> Result<()> {
         }
         for r in [&old, &new].into_iter().filter(|r| !r.is_null()) {
             println!(
-                "hour {hour} {:6} filtered={:5} rows read {:>7} built {:>7} | items {:>7} written {:>7} in window {:>7} | blocks {:>4} preads {:>4} read syscalls {:>6} | cpu {:>9.1} ms wall {:>9.1} ms | {:>9} bytes",
+                "hour {hour} {:6} | items {:>7} in window {:>7} | blocks {:>4} preads {:>4} read syscalls {:>6} | cpu {:>9.1} ms wall {:>9.1} ms | {:>9} bytes",
                 if r["legacy"] == true {
                     "before"
                 } else {
                     "after"
                 },
-                r["filtered"],
-                r["rowsRead"],
-                r["rowsBuilt"],
                 r["operations"],
-                r["itemsWritten"],
                 r["itemsInWindow"],
                 r["blocksRead"],
                 r["blockPreads"],

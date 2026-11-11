@@ -1,11 +1,15 @@
 #![allow(dead_code)]
-//! Replay preparation: filtering rows outside the window and reading blocks
-//! in groups give the same pages as preparing every row block by block (the
-//! previous way, [`replay::LEGACY_PREPARE`]): same items, order, cursors and
-//! hour entries, for every token, a few, or one, over windows aligned on
-//! hours or not, with rows sitting in the file of a neighbouring hour, an
-//! hour in chain order and one with its `tx.t2`. Its own process: the
-//! legacy switch is global.
+//! Replay preparation: reading an hour's blocks in groups (one query for
+//! their locations, adjacent blocks in one read) gives the same pages as
+//! reading them one query and one read at a time (the previous way,
+//! [`replay::LEGACY_PREPARE`]): same items, order, cursors and hour entries
+//! (`preparedBytes` included), for every token, a few, or one, over windows
+//! aligned on hours or not, page sizes 1000, 7 and 1, with rows sitting in
+//! the file of a neighbouring hour, an hour in chain order and one with its
+//! `tx.t2`, blocks of one row or several, some larger than a read group.
+//! Each case and way runs on a store of its own, so that no preparation
+//! cached by one is served to the other. Its own process: the legacy switch
+//! is global.
 mod common;
 use anyhow::Result;
 use common::*;
@@ -20,6 +24,9 @@ use token_history::{
 };
 
 const H: i64 = 3_600_000;
+/// Compressed bytes of a read group in these tests: several groups per
+/// hour, and blocks larger than one.
+const GROUP: u64 = 3000;
 
 fn archive() -> Vec<Value> {
     let text = include_str!("../src/bin/history2/testdata/archive-2026-11-06-22.jsonl");
@@ -88,7 +95,28 @@ fn sidecars(dir: &std::path::Path, rows: &[(i64, Value)]) -> Result<()> {
         &json!({}),
     )?;
     token_history::tx::derive_hour(dir, HOUR + 1)?;
+    // One modification time for every store: it is part of the hour's
+    // preparation key, and of the cursors compared.
+    for (hour, file) in [(HOUR, "order.t2"), (HOUR + 1, "tx.t2")] {
+        let path = dir.join("hours").join(thp2::hour_name(hour * H)).join(file);
+        std::fs::File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000))?;
+    }
     Ok(())
+}
+
+/// Blocks of one row; blocks of 1, 3, 25 and 2 rows in turn (25 archive
+/// rows compress to more than [`GROUP`]).
+const LAYOUTS: [&[usize]; 2] = [&[1], &[1, 3, 25, 2]];
+
+/// A fresh store of [`rows`] in blocks of `sizes`, with its sidecars.
+fn store(sizes: &[usize]) -> Result<tempfile::TempDir> {
+    let placed = rows();
+    let dir = fixture_blocks(&placed, sizes)?;
+    sidecars(dir.path(), &placed)?;
+    Ok(dir)
 }
 
 fn setup() {
@@ -96,8 +124,7 @@ fn setup() {
     ONCE.call_once(|| {
         unsafe { std::env::set_var("TOKEN_API_REPLAY_CACHE_HOURS", "512") };
         replay::TEST_RUN_ITEMS.store(7, Ordering::Relaxed);
-        // Several groups per hour (blocks of one row, a few hundred bytes).
-        thp2::TEST_BLOCK_GROUP_BYTES.store(3000, Ordering::Relaxed);
+        thp2::TEST_BLOCK_GROUP_BYTES.store(GROUP, Ordering::Relaxed);
     });
 }
 
@@ -120,8 +147,7 @@ fn ready(s: &mut Store, p: &query::Params) -> Result<Value> {
     }
 }
 
-/// Every page of a window, as text; only the timing (`pageMs`, and the
-/// bytes of the runs written, `preparedBytes`) left out.
+/// Every page of a window, as text; only the timing (`pageMs`) left out.
 fn pages(
     s: &mut Store,
     (since, until): (i64, i64),
@@ -136,9 +162,8 @@ fn pages(
         let mut r = ready(s, &p)?;
         let next = r["nextCursor"].as_str().map(str::to_owned);
         r["workCost"].as_object_mut().unwrap().remove("pageMs");
-        for h in r["hours"].as_array_mut().unwrap() {
-            h.as_object_mut().unwrap().remove("preparedBytes");
-        }
+        // `prepareMs` is a duration; `hoursPrepared` and `blocksRead` stay.
+        r["workCost"].as_object_mut().unwrap().remove("prepareMs");
         out.push(serde_json::to_string(&r)?);
         match next {
             Some(c) => p.insert("cursor".into(), c),
@@ -148,47 +173,49 @@ fn pages(
     Ok(out)
 }
 
-/// Pages of each case, the hours prepared first (a warm pass), so that
-/// readiness never splits pages differently.
-fn all_pages(s: &mut Store, cases: &[((i64, i64), String, usize)]) -> Result<Vec<Vec<String>>> {
-    cases
-        .iter()
-        .map(|(w, extra, limit)| {
-            pages(s, *w, extra, *limit)?;
-            pages(s, *w, extra, *limit)
-        })
-        .collect()
+/// The pages of a case on a fresh store, its hours prepared by a first
+/// pass, so that readiness never splits the compared pages differently.
+fn case_pages(
+    sizes: &[usize],
+    legacy: bool,
+    (w, extra, limit): &((i64, i64), String, usize),
+) -> Result<Vec<String>> {
+    replay::LEGACY_PREPARE.store(legacy, Ordering::Relaxed);
+    let dir = store(sizes)?;
+    let mut s = Store::snapshot(dir.path())?;
+    pages(&mut s, *w, extra, *limit)?;
+    let warm = pages(&mut s, *w, extra, *limit)?;
+    drop(s);
+    replay::LEGACY_PREPARE.store(false, Ordering::Relaxed);
+    Ok(warm)
 }
 
 fn windows() -> Vec<(i64, i64)> {
     vec![
-        // Inside hour HOUR, under a quarter of it: filtered.
+        // Inside hour HOUR.
         (START + 1_000_000, START + 1_500_000),
         // Thin edges (5 min, 200 s) around a full hour.
         (START + H - 300_000, START + 2 * H + 200_000),
-        // Not aligned, edges over a quarter.
+        // Not aligned.
         (START + 1_234_567, START + H + 2_777_777),
-        // Aligned: its neighbours are filtered.
+        // Aligned: one hour, three hours.
         (START, START + H),
         (START - H, START + 2 * H),
-        // The first again: hour HOUR is now prepared in full (served).
-        (START + 1_000_000, START + 1_500_000),
     ]
 }
 
-#[test]
-fn filtered_grouped_preparation_gives_the_pages_of_the_full_one() -> Result<()> {
-    setup();
-    let placed = rows();
-    let dir = fixture_placed(&placed)?;
-    sidecars(dir.path(), &placed)?;
-    let mut s = Store::snapshot(dir.path())?;
-    let mints: Vec<String> = {
-        let set: HashSet<&str> = placed.iter().filter_map(|r| r.1["mint"].as_str()).collect();
-        let mut v: Vec<String> = set.into_iter().map(str::to_owned).collect();
-        v.sort();
-        v
-    };
+fn mints() -> Vec<String> {
+    let set: HashSet<String> = rows()
+        .into_iter()
+        .filter_map(|r| r.1["mint"].as_str().map(str::to_owned))
+        .collect();
+    let mut v: Vec<String> = set.into_iter().collect();
+    v.sort();
+    v
+}
+
+fn cases() -> Vec<((i64, i64), String, usize)> {
+    let mints = mints();
     assert!(mints.len() >= 3);
     let scopes = [
         String::new(),
@@ -203,91 +230,125 @@ fn filtered_grouped_preparation_gives_the_pages_of_the_full_one() -> Result<()> 
             }
         }
     }
-    replay::LEGACY_PREPARE.store(true, Ordering::Relaxed);
-    let before = all_pages(&mut s, &cases)?;
-    replay::LEGACY_PREPARE.store(false, Ordering::Relaxed);
-    let after = all_pages(&mut s, &cases)?;
-    for ((case, b), a) in cases.iter().zip(&before).zip(&after) {
-        assert_eq!(b, a, "{case:?}");
+    cases
+}
+
+#[test]
+fn grouped_reads_give_the_pages_of_block_by_block_reads() -> Result<()> {
+    setup();
+    let cases = cases();
+    let mut seen: Vec<Value> = Vec::new();
+    for sizes in LAYOUTS {
+        // The layout is what the test says: blocks of several rows, some
+        // larger than a group, several groups per hour.
+        let dir = store(sizes)?;
+        let db = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
+        let (max_rows, max_len, blocks): (u32, u64, u64) = db.query_row(
+            "SELECT max(rows), max(length), count(*) FROM blocks WHERE hour=?1",
+            [HOUR],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let data: u64 =
+            db.query_row("SELECT data_bytes FROM hours WHERE hour=?1", [HOUR], |r| {
+                r.get(0)
+            })?;
+        assert!(data > 3 * GROUP, "{data}");
+        if sizes.len() > 1 {
+            assert!(max_rows > 1 && max_len > GROUP, "{max_rows} {max_len}");
+            assert!(blocks > 4);
+        }
+        for case in &cases {
+            let old = case_pages(sizes, true, case)?;
+            let new = case_pages(sizes, false, case)?;
+            assert_eq!(old, new, "{sizes:?} {case:?}");
+            for p in &old {
+                seen.push(serde_json::from_str(p)?);
+            }
+        }
     }
     // Not vacuous: windows hold items from a neighbouring hour's file, the
-    // chain-ordered hour and transactions show up.
-    let all: Vec<Value> = before
-        .iter()
-        .flatten()
-        .map(|p| serde_json::from_str::<Value>(p).unwrap())
-        .collect();
-    let items: Vec<&Value> = all
+    // chain-ordered hour and transactions show up, rejected operations are
+    // counted, and the last rows of each hour file (its last block, the
+    // last group read) are served.
+    let items: Vec<&Value> = seen
         .iter()
         .flat_map(|p| p["items"].as_array().unwrap())
         .collect();
-    let file_hour = |i: &Value| -> i64 {
-        i["order"]["ord"]
-            .as_str()
-            .unwrap()
-            .split(':')
-            .next()
-            .unwrap()
-            .parse()
-            .unwrap()
+    let ord = |i: &Value| -> (i64, u64) {
+        let o = i["order"]["ord"].as_str().unwrap();
+        let mut f = o.split(':');
+        (
+            f.next().unwrap().parse().unwrap(),
+            f.next().unwrap().parse().unwrap(),
+        )
     };
     assert!(
         items
             .iter()
-            .any(|i| file_hour(i) != i["time"]["ms"].as_i64().unwrap().div_euclid(H))
+            .any(|i| ord(i).0 != i["time"]["ms"].as_i64().unwrap().div_euclid(H))
     );
     assert!(items.iter().any(|i| i["order"]["txIndex"].is_number()));
     assert!(items.iter().any(|i| i["tx"]["id"].is_number()));
     assert!(items.iter().any(|i| i["type"] == "poolEvent"));
     assert!(
-        all.iter()
+        seen.iter()
             .flat_map(|p| p["hours"].as_array().unwrap())
             .any(|h| h["normalizationSkipped"].as_u64() > Some(0))
     );
+    let placed = rows();
+    for hour in HOUR - 1..=HOUR + 1 {
+        // Its last 3 rows (one may be rejected by normalization).
+        let lines: Vec<u64> = placed
+            .iter()
+            .filter(|r| r.0 == hour)
+            .map(|r| r.1["_archiveLine"].as_u64().unwrap())
+            .collect();
+        let last = &lines[lines.len() - 3..];
+        assert!(
+            items
+                .iter()
+                .any(|i| ord(i).0 == hour && last.contains(&ord(i).1)),
+            "hour {hour}"
+        );
+    }
     Ok(())
 }
 
-/// Hour by hour: the items a window merges, the operation count and the
-/// rejected operations are those of the full preparation; neighbours and
-/// thin edges build only the rows of the window.
+/// Hour by hour: the items a window merges, the operation count, the
+/// rejected operations and the bytes written are those of block-by-block
+/// reads, with fewer reads issued.
 #[test]
 fn each_prepared_hour_merges_the_same_items() -> Result<()> {
     setup();
-    let placed = rows();
-    let dir = fixture_placed(&placed)?;
-    sidecars(dir.path(), &placed)?;
-    let mints: HashSet<String> = placed
-        .iter()
-        .filter_map(|r| r.1["mint"].as_str().map(str::to_owned))
-        .collect();
+    let mints: HashSet<String> = mints().into_iter().collect();
     let one: HashSet<String> = mints.iter().take(1).cloned().collect();
-    let (mut filtered, mut fewer) = (0, 0);
-    for w in windows() {
-        for scope in [None, Some(one.clone()), Some(mints.clone())] {
-            for hour in HOUR - 2..=HOUR + 2 {
-                let old = replay::prepare_stats(dir.path(), hour, scope.clone(), w, true)?;
-                let new = replay::prepare_stats(dir.path(), hour, scope.clone(), w, false)?;
-                for k in [
-                    "digest",
-                    "itemsInWindow",
-                    "operations",
-                    "normalizationSkipped",
-                    "ordered",
-                    "rowsRead",
-                    "blocksRead",
-                ] {
-                    assert_eq!(old[k], new[k], "{k} of hour {hour}, window {w:?}");
-                }
-                assert!(new["blockPreads"].as_u64() <= old["blockPreads"].as_u64());
-                if new["filtered"] == true {
-                    filtered += 1;
-                    assert!(new["itemsWritten"].as_u64() <= old["itemsWritten"].as_u64());
-                    fewer += u64::from(new["rowsBuilt"].as_u64() < old["rowsBuilt"].as_u64());
+    let mut fewer = 0;
+    for sizes in LAYOUTS {
+        let dir = store(sizes)?;
+        for w in windows() {
+            for scope in [None, Some(one.clone()), Some(mints.clone())] {
+                for hour in HOUR - 2..=HOUR + 2 {
+                    let old = replay::prepare_stats(dir.path(), hour, scope.clone(), w, true)?;
+                    let new = replay::prepare_stats(dir.path(), hour, scope.clone(), w, false)?;
+                    for k in [
+                        "digest",
+                        "itemsInWindow",
+                        "operations",
+                        "normalizationSkipped",
+                        "ordered",
+                        "blocksRead",
+                        "preparedBytes",
+                    ] {
+                        assert_eq!(old[k], new[k], "{k} of hour {hour}, window {w:?}");
+                    }
+                    let (o, n) = (old["blockPreads"].as_u64(), new["blockPreads"].as_u64());
+                    assert!(n <= o, "{n:?} {o:?}");
+                    fewer += u64::from(n < o);
                 }
             }
         }
     }
-    assert!(filtered > 0 && fewer > 0, "{filtered} {fewer}");
+    assert!(fewer > 0);
     Ok(())
 }
 

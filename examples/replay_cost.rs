@@ -10,8 +10,8 @@
 //!   cargo run --release --example replay_cost -- STORE SINCE_MS UNTIL_MS (MINT|top:N|all) [price]
 //!
 //! `REPLAY_DUMP=FILE` also writes every page, one JSON per line (the input
-//! of funrun's `replay_bench`). `REPLAY_LEGACY=1` prepares hours the
-//! previous way (every row built, one read per block), to compare.
+//! of funrun's `replay_bench`). `REPLAY_LEGACY=1` reads hours the
+//! previous way (one query and one read per block), to compare.
 use anyhow::{Result, bail};
 use serde_json::Value;
 use std::{collections::HashMap, path::Path, thread, time::Duration, time::Instant};
