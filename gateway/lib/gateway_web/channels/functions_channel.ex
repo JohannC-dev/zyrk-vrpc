@@ -1,6 +1,14 @@
 defmodule GatewayWeb.FunctionsChannel do
-  @moduledoc "Private execution stream; account identity comes exclusively from the authenticated socket."
+  @moduledoc """
+  Private execution stream; account identity comes exclusively from the
+  authenticated socket.
+
+  The account's `Gateway.FunctionsPoller` polls funrun for all of its sockets;
+  this channel keeps its own cursor, so if the poller dies it subscribes again
+  from where it is, without loss or repetition.
+  """
   use Phoenix.Channel
+  alias Gateway.FunctionsPoller
 
   @impl true
   def join("functions", params, socket) do
@@ -15,85 +23,85 @@ defmodule GatewayWeb.FunctionsChannel do
              socket.transport_pid,
              self(),
              Gateway.RateLimit.limit(key, "subs")
-           ) do
-      send(self(), :poll)
-      {:ok, %{replay: true}, assign(socket, cursor: cursor, failures: 0)}
+           ),
+         {:ok, poller} <-
+           FunctionsPoller.subscribe(key.account_id, socket.transport_pid, cursor) do
+      {:ok, %{replay: true},
+       assign(socket,
+         cursor: cursor,
+         failures: 0,
+         due: now(),
+         poller: Process.monitor(poller),
+         restarts: 0
+       )}
     else
       _ -> {:error, %{reason: "functions_unavailable"}}
     end
   end
 
   @impl true
-  def handle_info(:poll, socket) do
-    case {Process.info(socket.transport_pid, :message_queue_len),
-          Gateway.Keys.functions_enabled(socket.assigns.key.account_id)} do
-      {{:message_queue_len, queued}, _} when queued > 100 ->
-        {:stop, :normal, socket}
+  def handle_info({:functions_page, account, cursor, page}, socket)
+      when account == socket.assigns.key.account_id and cursor == socket.assigns.cursor do
+    if page.gap, do: push(socket, "gap", %{resumeAfter: page.resume, headSeq: page.head})
 
-      {_, {:ok, true}} ->
-        poll(socket)
+    Enum.each(page.items, fn event ->
+      Gateway.Usage.incr(socket.assigns.key.key_id, :ws_messages)
+      push(socket, "execution", event)
+    end)
 
-      _ ->
-        push(socket, "status", %{available: false, reason: "functions_disabled"})
-        {:stop, :normal, socket}
+    if socket.assigns.failures > 0, do: push(socket, "status", %{available: true})
+    {next, delay} = FunctionsPoller.advance(page)
+    {:noreply, assign(socket, cursor: next, failures: 0, due: now() + delay, restarts: 0)}
+  end
+
+  def handle_info({:functions_failed, account, cursor}, socket)
+      when account == socket.assigns.key.account_id and cursor == socket.assigns.cursor do
+    if socket.assigns.failures == 0, do: push(socket, "status", %{available: false})
+    {failures, delay} = FunctionsPoller.failed(socket.assigns.failures)
+    {:noreply, assign(socket, failures: failures, due: now() + delay)}
+  end
+
+  def handle_info({:functions_stop, account, reason}, socket)
+      when account == socket.assigns.key.account_id do
+    if reason == :disabled,
+      do: push(socket, "status", %{available: false, reason: "functions_disabled"})
+
+    {:stop, :normal, socket}
+  end
+
+  # The poller died: subscribe again from our own cursor, after a short and
+  # growing pause so that a crashing poller cannot spin.
+  def handle_info({:DOWN, ref, :process, _, _}, %{assigns: %{poller: ref}} = socket) do
+    Process.send_after(
+      self(),
+      :resubscribe,
+      min(5_000, 50 * Integer.pow(2, socket.assigns.restarts))
+    )
+
+    {:noreply, assign(socket, poller: nil, restarts: min(socket.assigns.restarts + 1, 7))}
+  end
+
+  def handle_info(:resubscribe, %{assigns: %{poller: nil}} = socket) do
+    a = socket.assigns
+
+    case FunctionsPoller.subscribe(
+           a.key.account_id,
+           socket.transport_pid,
+           a.cursor,
+           a.failures,
+           max(a.due - now(), 0)
+         ) do
+      {:ok, poller} ->
+        {:noreply, assign(socket, poller: Process.monitor(poller))}
+
+      {:error, _} ->
+        Process.send_after(self(), :resubscribe, min(5_000, 50 * Integer.pow(2, a.restarts)))
+        {:noreply, assign(socket, restarts: min(a.restarts + 1, 7))}
     end
   end
 
-  defp poll(socket) do
-    base = Application.get_env(:gateway, :functions_url)
-    token = Application.get_env(:gateway, :functions_token)
-    params = if is_nil(socket.assigns.cursor), do: [], else: [after_seq: socket.assigns.cursor]
-    opts = Application.get_env(:gateway, :functions_req_options, [])
+  # Anything else (a stale answer, another account's tag) is never pushed.
+  def handle_info(_, socket), do: {:noreply, socket}
 
-    result =
-      if is_binary(base) and is_binary(token) do
-        Req.get(
-          base <> "/v1/events",
-          Keyword.merge(
-            [
-              params: params,
-              auth: {:bearer, token},
-              headers: [{"x-functions-account", socket.assigns.key.account_id}],
-              receive_timeout: 5000,
-              retry: false,
-              redirect: false
-            ],
-            opts
-          )
-        )
-      else
-        {:error, :not_configured}
-      end
-
-    case result do
-      {:ok,
-       %{
-         status: 200,
-         body: %{"items" => items, "headSeq" => head, "resumeAfter" => resume, "gap" => gap}
-       }}
-      when is_list(items) and is_integer(head) and is_integer(resume) and is_boolean(gap) ->
-        if gap, do: push(socket, "gap", %{resumeAfter: resume, headSeq: head})
-
-        Enum.each(items, fn event ->
-          Gateway.Usage.incr(socket.assigns.key.key_id, :ws_messages)
-          push(socket, "execution", event)
-        end)
-
-        cursor =
-          case List.last(items) do
-            %{"seq" => seq} -> seq
-            _ -> resume
-          end
-
-        if socket.assigns.failures > 0, do: push(socket, "status", %{available: true})
-        Process.send_after(self(), :poll, if(length(items) >= 50, do: 10, else: 500))
-        {:noreply, assign(socket, cursor: cursor, failures: 0)}
-
-      _ ->
-        if socket.assigns.failures == 0, do: push(socket, "status", %{available: false})
-        failures = min(socket.assigns.failures + 1, 6)
-        Process.send_after(self(), :poll, min(30000, 500 * Integer.pow(2, failures)))
-        {:noreply, assign(socket, :failures, failures)}
-    end
-  end
+  defp now, do: System.monotonic_time(:millisecond)
 end

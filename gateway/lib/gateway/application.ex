@@ -33,7 +33,11 @@ defmodule Gateway.Application do
         {Phoenix.PubSub, name: Gateway.PubSub},
         {Task.Supervisor, name: Gateway.PriceTasks},
         Gateway.Connections,
-        Gateway.Usage
+        Gateway.Usage,
+        # One funrun poller per account with Functions subscribers.
+        {Registry, keys: :unique, name: Gateway.FunctionsPollers},
+        {Task.Supervisor, name: Gateway.FunctionsTasks},
+        {DynamicSupervisor, name: Gateway.FunctionsPollerSupervisor, strategy: :one_for_one}
       ] ++
         workers ++ [GatewayWeb.Endpoint]
 
