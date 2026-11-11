@@ -267,6 +267,15 @@ impl ColumnsReader {
     /// The hours read ahead since [`Self::record_read_ahead`], and what.
     #[doc(hidden)]
     pub fn read_ahead_log(&self) -> Vec<(i64, &'static str)> {
+        self.read_ahead_log_by_scope()
+            .into_iter()
+            .map(|(_, h, w)| (h, w))
+            .collect()
+    }
+
+    /// [`Self::read_ahead_log`] with the scope (mint or wallet) of each entry.
+    #[doc(hidden)]
+    pub fn read_ahead_log_by_scope(&self) -> Vec<(String, i64, &'static str)> {
         self.ahead.log.lock().unwrap().clone().unwrap_or_default()
     }
 

@@ -60,8 +60,12 @@ impl Default for ReadAhead {
 /// Bytes counted for a wallet hour (its `wallets.t2` tail; the chunk is
 /// smaller than what the tail designates, and unknown until then).
 const WALLET_HOUR_BYTES: u64 = 64 << 10;
-/// Callers tracked at most (a sandbox has a few isolate threads).
-const CALLERS: usize = 64;
+/// Reads followed at most per caller thread, and in all (least recently
+/// read dropped first): a guest iterating up to 256 scopes at once on one
+/// isolate thread keeps read-ahead for each; a sandbox has 8 isolate
+/// threads. A few hundred bytes each (the key, a few hours sent).
+pub(crate) const READS_PER_CALLER: usize = 256;
+pub(crate) const READS: usize = 1024;
 /// Tries at the directory chunk of a wallet hour (its tail may not be
 /// cached yet at the first).
 const CHUNK_TRIES: u8 = 2;
@@ -72,7 +76,11 @@ pub(crate) struct Streak {
     wallet: bool,
     window: (i64, i64),
     signatures: bool,
+    /// What else the read asks for (side, market, events, order, tx).
+    flags: (funrun_proto::columns::SideFilter, [bool; 5]),
     last: i64,
+    /// When last read (the table's clock), to drop the least recent.
+    used: u64,
     /// Hours sent, and for a wallet hour how far: 1 tail, 2.. chunk tries.
     sent: BTreeMap<i64, u8>,
     /// Its hints in the read queue.
@@ -87,7 +95,9 @@ impl Streak {
             wallet,
             window: (r.since_ms, r.until_ms),
             signatures: r.with_signatures,
+            flags: flags(r),
             last: hour,
+            used: 0,
             sent: BTreeMap::new(),
             stream: token_history::read_queue::new_stream(),
         }
@@ -102,16 +112,35 @@ impl Streak {
         }
     }
 
-    /// Whether `r` reads on from this streak: same scope and window, from the
-    /// hour after the last one returned.
-    fn continued_by(&self, r: &ReadRequest) -> bool {
+    /// Whether `r` is a request of this read (scope, window and flags), from
+    /// any hour.
+    fn same_read(&self, r: &ReadRequest) -> bool {
         let (key, wallet) = scope(r);
         self.key == key
             && self.wallet == wallet
             && self.window == (r.since_ms, r.until_ms)
             && self.signatures == r.with_signatures
-            && r.after_hour == Some(self.last)
+            && self.flags == flags(r)
     }
+
+    /// Whether `r` reads on from this streak: the same read, from the hour
+    /// after the last one returned.
+    fn continued_by(&self, r: &ReadRequest) -> bool {
+        self.same_read(r) && r.after_hour == Some(self.last)
+    }
+}
+
+fn flags(r: &ReadRequest) -> (funrun_proto::columns::SideFilter, [bool; 5]) {
+    (
+        r.side,
+        [
+            r.allow_partial,
+            r.with_market,
+            r.with_events,
+            r.with_order,
+            r.with_tx,
+        ],
+    )
 }
 
 fn scope(r: &ReadRequest) -> (&str, bool) {
@@ -121,20 +150,110 @@ fn scope(r: &ReadRequest) -> (&str, bool) {
     }
 }
 
-/// The streak of each caller.
+/// The reads in progress of each caller thread, by scope: a caller reading
+/// several scopes in turn (a guest iterating many tokens at once) keeps a
+/// streak for each, so that each is read ahead from its own second hour.
 #[derive(Default)]
 pub(crate) struct Callers {
-    streaks: Mutex<HashMap<ThreadId, Streak>>,
-    /// Hours sent and what, when recording (tests, measurements): bounded.
-    pub(crate) log: Mutex<Option<Vec<(i64, &'static str)>>>,
+    table: Mutex<Table>,
+    /// Scope, hour sent and what, when recording (tests, measurements):
+    /// bounded.
+    pub(crate) log: Mutex<Option<Vec<Sent>>>,
+}
+
+/// A log entry: scope, hour, what.
+pub(crate) type Sent = (String, i64, &'static str);
+
+#[derive(Default)]
+struct Table {
+    /// Streaks of each thread, by scope key (several reads of one scope
+    /// differ by window or flags).
+    by_caller: HashMap<ThreadId, HashMap<String, Vec<Streak>>>,
+    /// Streaks of each thread, and in all.
+    per_caller: HashMap<ThreadId, usize>,
+    len: usize,
+    clock: u64,
+}
+
+impl Table {
+    fn remove(&mut self, me: ThreadId, r: &ReadRequest) -> Option<Streak> {
+        let (key, _) = scope(r);
+        let scopes = self.by_caller.get_mut(&me)?;
+        let reads = scopes.get_mut(key)?;
+        let i = reads.iter().position(|s| s.same_read(r))?;
+        let s = reads.swap_remove(i);
+        if reads.is_empty() {
+            scopes.remove(key);
+        }
+        self.forget(me);
+        Some(s)
+    }
+
+    /// One streak of `me` less.
+    fn forget(&mut self, me: ThreadId) {
+        self.len -= 1;
+        let n = self.per_caller.get_mut(&me).expect("caller counted");
+        *n -= 1;
+        if *n == 0 {
+            self.per_caller.remove(&me);
+            self.by_caller.remove(&me);
+        }
+    }
+
+    /// The least recently read streak (of `me` only when `mine`), removed.
+    fn evict(&mut self, me: ThreadId, mine: bool) -> Option<Streak> {
+        let (caller, key, i, _) = self
+            .by_caller
+            .iter()
+            .filter(|(c, _)| !mine || **c == me)
+            .flat_map(|(c, scopes)| {
+                scopes.iter().flat_map(move |(k, reads)| {
+                    reads
+                        .iter()
+                        .enumerate()
+                        .map(move |(i, s)| (*c, k, i, s.used))
+                })
+            })
+            .min_by_key(|x| x.3)
+            .map(|(c, k, i, u)| (c, k.clone(), i, u))?;
+        let scopes = self.by_caller.get_mut(&caller)?;
+        let reads = scopes.get_mut(&key)?;
+        let s = reads.swap_remove(i);
+        if reads.is_empty() {
+            scopes.remove(&key);
+        }
+        self.forget(caller);
+        Some(s)
+    }
+
+    fn insert(&mut self, me: ThreadId, mut s: Streak) -> Vec<Streak> {
+        let mut out = Vec::new();
+        while self.per_caller.get(&me).copied().unwrap_or(0) >= READS_PER_CALLER {
+            out.extend(self.evict(me, true));
+        }
+        while self.len >= READS {
+            out.extend(self.evict(me, false));
+        }
+        self.clock += 1;
+        s.used = self.clock;
+        self.by_caller
+            .entry(me)
+            .or_default()
+            .entry(s.key.clone())
+            .or_default()
+            .push(s);
+        *self.per_caller.entry(me).or_default() += 1;
+        self.len += 1;
+        out
+    }
 }
 
 impl Callers {
-    /// The calling thread's streak when `r` continues it: this read is then
-    /// at least the second hour in a row, and reads ahead.
+    /// The calling thread's streak of the read of `r` when `r` continues it:
+    /// this read is then at least the second hour in a row, and reads ahead.
     pub(crate) fn take(&self, r: &ReadRequest) -> Option<Streak> {
         let me = std::thread::current().id();
-        let s = self.lock().remove(&me)?;
+        let s = self.lock().remove(me, r)?;
         if s.continued_by(r) {
             Some(s)
         } else {
@@ -161,28 +280,38 @@ impl Callers {
             q.hints_read_past(s.stream, hour);
         }
         s.sent.retain(|&h, _| h > hour);
-        let mut streaks = self.lock();
-        if streaks.len() >= CALLERS
-            && let Some(k) = streaks.keys().next().copied()
-            && let Some(old) = streaks.remove(&k)
-        {
-            old.end();
-        }
-        if let Some(old) = streaks.insert(std::thread::current().id(), s) {
+        let me = std::thread::current().id();
+        let dropped = {
+            let mut t = self.lock();
+            // A streak of the same read left by another request (a failed
+            // read, two iterations of one read): replaced.
+            let mut old: Vec<Streak> = t.remove(me, r).into_iter().collect();
+            old.extend(t.insert(me, s));
+            old
+        };
+        for old in dropped {
             old.end();
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ThreadId, Streak>> {
-        self.streaks.lock().unwrap_or_else(|e| e.into_inner())
+    /// Streaks kept: of the calling thread, and in all.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> (usize, usize) {
+        let t = self.lock();
+        let me = std::thread::current().id();
+        (t.per_caller.get(&me).copied().unwrap_or(0), t.len)
     }
 
-    fn note(&self, hour: i64, what: &'static str) {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn note(&self, key: &str, hour: i64, what: &'static str) {
         let mut log = self.log.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(log) = log.as_mut()
             && log.len() < 4096
         {
-            log.push((hour, what));
+            log.push((key.to_owned(), hour, what));
         }
     }
 }
@@ -258,7 +387,7 @@ pub(crate) fn send(
             if !later(blocks_path, ranges) {
                 break;
             }
-            callers.note(h, "blocks");
+            callers.note(&streak.key, h, "blocks");
             streak.sent.insert(h, 1);
             // Signatures (when read) after the blocks, as the read reads them.
             if (!sigs.is_empty() && !later(sigs_path, sigs)) || cut {
@@ -318,7 +447,11 @@ pub(crate) fn send(
             if !sent {
                 break;
             }
-            callers.note(h, if chunk { "wallet chunk" } else { "wallet tail" });
+            callers.note(
+                &streak.key,
+                h,
+                if chunk { "wallet chunk" } else { "wallet tail" },
+            );
             streak.sent.insert(h, stage + 1);
         }
     }
@@ -353,6 +486,84 @@ fn merge(ranges: &mut Vec<(u64, u64)>) {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use funrun_proto::columns::{Scope, SideFilter};
+
+    fn request(key: u64, after: Option<i64>) -> ReadRequest {
+        ReadRequest {
+            scope: Scope::Token(format!("mint{key}")),
+            since_ms: 0,
+            until_ms: 100 * HOUR,
+            side: SideFilter::Any,
+            with_signatures: false,
+            allow_partial: true,
+            after_hour: after,
+            with_market: false,
+            with_events: false,
+            with_order: false,
+            with_tx: false,
+        }
+    }
+
+    /// One `read_hour` of `r` returning `hour`: whether it read ahead.
+    fn read(c: &Callers, r: &ReadRequest, hour: i64) -> bool {
+        let s = c.take(r);
+        let ahead = s.is_some();
+        c.put(r, s, Some(hour));
+        ahead
+    }
+
+    #[test]
+    fn interleaved_reads_each_read_ahead_from_their_second_hour() {
+        let c = Callers::default();
+        for hour in 0..4i64 {
+            for k in 0..60 {
+                let r = request(k, (hour > 0).then(|| hour - 1));
+                assert_eq!(read(&c, &r, hour), hour > 0, "scope {k} hour {hour}");
+            }
+        }
+        // One hour of each of many scopes: none reads ahead.
+        let c = Callers::default();
+        for k in 0..500 {
+            assert!(!read(&c, &request(k, None), 0));
+        }
+        // Another window, or other flags: another read.
+        let c = Callers::default();
+        let r = request(1, None);
+        read(&c, &r, 0);
+        let mut other = request(1, Some(0));
+        other.until_ms += 1;
+        assert!(!read(&c, &other, 1));
+        let mut other = request(1, Some(0));
+        other.with_order = true;
+        assert!(!read(&c, &other, 1));
+        assert!(read(&c, &request(1, Some(0)), 1));
+    }
+
+    #[test]
+    fn the_table_is_bounded_per_caller_and_in_all() {
+        let c = Callers::default();
+        for k in 0..2000 {
+            read(&c, &request(k, None), 0);
+        }
+        assert_eq!(c.len(), (READS_PER_CALLER, READS_PER_CALLER));
+        // The least recently read went first: the last ones are kept.
+        assert!(read(&c, &request(1999, Some(0)), 1));
+        assert!(!read(&c, &request(0, Some(0)), 1));
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let c = &c;
+                s.spawn(move || {
+                    for k in 0..300 {
+                        read(c, &request(t * 1000 + k, None), 0);
+                    }
+                    assert!(c.len().0 <= READS_PER_CALLER);
+                });
+            }
+        });
+        assert_eq!(c.len().1, READS);
+    }
+
     #[test]
     fn ranges_merged() {
         let mut r = vec![(100, 10), (0, 50), (50, 20), (110, 5), (200, 1), (60, 5)];

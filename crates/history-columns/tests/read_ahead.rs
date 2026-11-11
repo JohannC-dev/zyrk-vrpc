@@ -244,3 +244,75 @@ fn the_next_hours_are_in_the_page_cache_before_they_are_read() -> Result<()> {
     assert_eq!(cached(&blocks(H0 + 7)), 0);
     Ok(())
 }
+
+#[test]
+fn interleaved_token_reads_are_each_read_ahead_from_their_second_hour() -> Result<()> {
+    // 60 mints trading every hour.
+    let mints: Vec<String> = (0..60).map(|k| address("mint", 100 + k)).collect();
+    let mut hours = BTreeMap::new();
+    for h in H0..H0 + 5 {
+        let rows = mints
+            .iter()
+            .enumerate()
+            .flat_map(|(k, m)| {
+                (0..3u64).map(move |i| {
+                    let line = k as u64 * 10 + i;
+                    trade(
+                        m,
+                        h * H + line as i64 * 1000 + 500,
+                        line,
+                        &[("buy", &bot(), "10", "0.5")],
+                    )
+                })
+            })
+            .collect();
+        hours.insert(h, rows);
+    }
+    let built = build(&hours, 4, 64)?;
+    // One hour ahead: at most two hints (blocks, signatures) waiting per
+    // scope, whatever the hint thread's pace.
+    let reader = reader(
+        built.dir.path(),
+        Some(ReadAhead {
+            hours: 1,
+            bytes: 8 << 20,
+        }),
+    )?;
+    let on = |m: &str| window(&Scope::Token(m.to_owned()), H0 + 5);
+    // A function reading the first hour of each: nothing sent.
+    for m in &mints {
+        read(&reader, on(m), Some(1));
+    }
+    assert!(reader.read_ahead_log().is_empty());
+    // A function iterating all 60 at once, one hour of each in turn.
+    let mut reqs: Vec<ReadRequest> = mints.iter().map(|m| on(m)).collect();
+    let off = ColumnsReader::open(built.dir.path(), Live::Off)?.with_options(ReadOptions {
+        window_plan: false,
+        index_prefetch: false,
+        read_ahead: None,
+    });
+    for round in 0..5 {
+        for (k, r) in reqs.iter_mut().enumerate() {
+            let b = reader.read_hour(r).unwrap().expect("an hour");
+            assert_eq!(b.hour, H0 + round);
+            // The same bytes as without any of it.
+            assert_eq!(
+                serde_json::to_string(&b).unwrap(),
+                serde_json::to_string(&off.read_hour(r).unwrap().unwrap()).unwrap(),
+                "mint {k} hour {round}"
+            );
+            r.after_hour = Some(b.hour);
+        }
+    }
+    let log = reader.read_ahead_log_by_scope();
+    for m in &mints {
+        let sent: Vec<i64> = log
+            .iter()
+            .filter(|(k, _, w)| k == m && *w == "blocks")
+            .map(|(_, h, _)| *h)
+            .collect();
+        // From its second hour (H0 + 1, read-ahead of H0 + 2) to the end.
+        assert_eq!(sent, (H0 + 2..H0 + 5).collect::<Vec<_>>(), "{m}");
+    }
+    Ok(())
+}

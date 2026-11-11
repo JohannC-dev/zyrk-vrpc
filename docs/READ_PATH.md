@@ -61,9 +61,17 @@ Les mêmes réglages existent en code : `ColumnsReader::with_options(ReadOptions
 
 ## 3. Lecture anticipée des heures suivantes (`ahead.rs`)
 
-- Démarre quand un appelant a lu deux heures de suite de la même portée et
-  fenêtre (`after_hour` = heure précédente) ; une lecture d'une heure
-  n'envoie rien. Jamais au-delà de la fin de la fenêtre.
+- Démarre quand un appelant a lu deux heures de suite de la même lecture
+  (portée, fenêtre et options ; `after_hour` = heure précédente) ; une
+  lecture d'une heure n'envoie rien. Jamais au-delà de la fin de la fenêtre.
+- Suivie par lecture, pas seulement par thread : une fonction qui avance 60
+  tokens à la fois (chaque `next()` sur une portée différente) a la lecture
+  anticipée de chacun dès sa deuxième heure, sans rien changer à l'ordre de
+  ses lectures ni de ses promesses. Table bornée : 256 lectures par thread,
+  1 024 pour le processus (quelques centaines d'octets chacune), la moins
+  récemment lue retirée d'abord ; au-delà de 256 portées en alternance sur
+  un thread, pas de lecture anticipée (comme sans elle). Les lectures se
+  partagent la limite des indications à tour de rôle.
 - Token : les blocs (et signatures) des heures suivantes.
 - Wallet : la fin de `wallets.t2`, puis, à l'appel suivant, le morceau de
   répertoire du wallet, trouvé dans la fin déjà en cache (aucune lecture

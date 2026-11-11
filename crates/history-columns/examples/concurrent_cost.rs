@@ -8,8 +8,10 @@
 //!   cargo run --release -p history-columns --example concurrent_cost -- \
 //!       STORE_DIR SINCE_MS UNTIL_MS [wallet:ADDR|token:MINT]...
 //!
-//! `SIGS=1` reads with signatures. Pair with `research/slowdisk` to count
-//! (and slow down) the reads that miss the page cache.
+//! `SIGS=1` reads with signatures. `CYCLE=1`: one thread reads every scope
+//! in turn, one hour of each (a guest iterating many scopes at once), and
+//! prints one line for all. Pair with `research/slowdisk` to count (and
+//! slow down) the reads that miss the page cache.
 use anyhow::Result;
 use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
 use history_columns::{ColumnsReader, Live};
@@ -42,6 +44,57 @@ fn main() -> Result<()> {
         })
         .collect();
     let reader = ColumnsReader::open(dir, Live::Off)?;
+    let request = |scope: &Scope| ReadRequest {
+        scope: scope.clone(),
+        since_ms: since,
+        until_ms: until,
+        side: SideFilter::Any,
+        with_signatures: sigs,
+        allow_partial: true,
+        after_hour: None,
+        with_market: false,
+        with_events: false,
+        with_order: false,
+        with_tx: false,
+    };
+    if std::env::var("CYCLE").is_ok_and(|v| v == "1") {
+        let t = Instant::now();
+        let cpu = thread_cpu_ms();
+        let mut reqs: Vec<Option<ReadRequest>> = scopes.iter().map(|s| Some(request(s))).collect();
+        let mut digests: Vec<sha2::Sha256> = scopes.iter().map(|_| sha2::Sha256::new()).collect();
+        let (mut hours, mut ops) = (0, 0);
+        while reqs.iter().any(Option::is_some) {
+            for (k, slot) in reqs.iter_mut().enumerate() {
+                let Some(r) = slot else { continue };
+                match reader.read_hour(r).unwrap() {
+                    Some(b) => {
+                        digests[k].update(serde_json::to_vec(&b).unwrap());
+                        r.after_hour = Some(b.hour);
+                        hours += 1;
+                        ops += b.len;
+                    }
+                    None => *slot = None,
+                }
+            }
+        }
+        let mut all = sha2::Sha256::new();
+        for d in digests {
+            all.update(d.finalize());
+        }
+        let hash: String = all
+            .finalize()
+            .iter()
+            .take(12)
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        println!(
+            "{}",
+            json!({"cycle": scopes.len(), "hours": hours, "ops": ops,
+                "ms": (t.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
+                "cpu_ms": ((thread_cpu_ms() - cpu) * 10.0).round() / 10.0, "sha": hash})
+        );
+        return Ok(());
+    }
     let start = Barrier::new(scopes.len());
     let t = Instant::now();
     let out: Vec<_> = std::thread::scope(|s| {
@@ -49,20 +102,9 @@ fn main() -> Result<()> {
             .iter()
             .map(|scope| {
                 let (reader, start) = (&reader, &start);
+                let request = &request;
                 s.spawn(move || {
-                    let mut r = ReadRequest {
-                        scope: scope.clone(),
-                        since_ms: since,
-                        until_ms: until,
-                        side: SideFilter::Any,
-                        with_signatures: sigs,
-                        allow_partial: true,
-                        after_hour: None,
-                        with_market: false,
-                        with_events: false,
-                        with_order: false,
-                        with_tx: false,
-                    };
+                    let mut r = request(scope);
                     start.wait();
                     let t = Instant::now();
                     let cpu = thread_cpu_ms();
