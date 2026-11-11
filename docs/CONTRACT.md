@@ -21,25 +21,45 @@ Transport HTTP privé, `Authorization: Bearer <INTERNAL_TOKEN>` d'au moins
 | `GET /internal/v1/wallets/{w}/buys` | achats dont `trader` est le wallet |
 | `GET /internal/v1/wallets/{w}/operations` | achats et ventes, également utilisé par les fonctions hébergées |
 | `GET /internal/v1/volume/search` | volumes en devise native depuis les bougies THP2 |
-| `GET /internal/v1/events?after_seq&limit` | publication live volatile, `publishSeq` croissant dans un processus |
+| `GET /internal/v1/events?after_seq&limit[&type][&market]` | publication live volatile, `publishSeq` croissant dans un processus ; `market=true` ajoute `market` (réserves après la ligne, frais, signataire) aux trades, absent par défaut (les événements de pool l'ont toujours) ; sans `type` (ou `trade`) les trades seuls, au format inchangé ; `type=poolEvent` les événements de pool seuls (`{"type":"poolEvent","kind","code",…}`, gardés 20 000 au plus contre 10 000 trades) ; `type=all` les deux, fusionnés. Trades et événements partagent la numérotation : une page filtrée saute des numéros, `scannedSeq` dit jusqu'où le filtre a tout vu |
 
 ## Historique
 
 Chaque requête ouvre une connexion THP2 en lecture seule et un instantané de
-l'index. Les lectures utilisent `token_days`, `wallet_days`, `blocks`,
-`addrs.bin` et les bougies existantes. Les listes wallet utilisent en plus
-`wallet_trades`, un index d'ordre et de position par wallet maintenu par le
-collecteur (voir DESIGN.md). Sans cet index à jour pour la fenêtre, elles
-gardent le parcours des blocs. Aucune table `operations`, `canonical_trades`,
-`slot_proofs`, `minute_volume` ou `token_totals` n'est créée.
+l'index. Les lectures utilisent `token_days`, `blocks`, `addrs.bin` et les
+bougies existantes. Les listes wallet lisent en plus, pour chaque heure scellée,
+`hours/<heure>/wallets.t2` : les positions des lignes du wallet et, pour un
+wallet actif, une copie de ses lignes, écrits par le collecteur au scellement
+(voir DESIGN.md, « Stockage v2 »). Sans fichier à la révision courante de
+l'heure, elles parcourent tous les blocs de l'heure, avec le même résultat.
+Aucune table `operations`, `canonical_trades`, `slot_proofs`, `minute_volume`
+ou `token_totals` n'est créée.
 
 `order.ord` est une chaîne `heure:ligneFournisseur:indexBreakdown`, triée par
-ses composantes numériques. `txIndex` et `eventIndex` sont retirés. L'identité
+ses composantes numériques. L'identité
 vient de cette position et du type de source, sans signature. Une réparation
 live → archive peut modifier ces positions et les identités. Les curseurs de
-listes sont liés au périmètre, à la fenêtre et à la révision du fichier de
-l'heure ; `409 cursor_expired` impose de recommencer la pagination. Les
+listes sont liés au périmètre, à la fenêtre et à la révision de contenu de
+l'heure (nom, lignes, blocs, reçu) : une réparation les expire, la
+recompression des fichiers non. `409 cursor_expired` impose de recommencer la
+pagination. Les
 curseurs du contrat 1 reçoivent `400 invalid_cursor`.
+
+**Ordre on-chain (ajout compatible au contrat 3).** `order` de chaque
+opération porte aussi `txIndex`, `eventIndex`, `blockTimeMs` et `flags`, lus
+dans `order/<heure>/order.t2` quand ce fichier est courant
+(`order_revision` = lignes actuelles de l'heure) ; sinon `null` et
+`flags: ["unknownNotCovered"]` (heure ouverte, pas encore ordonnée, réparée).
+`tokens/{mint}/operations`, `wallets/{w}/buys` et `wallets/{w}/operations`
+acceptent `order=provider` (défaut) ou `order=chain` : tri par
+`(slot, txIndex, eventIndex)` à l'intérieur de chaque heure ordonnée, inconnus
+en dernier dans leur slot, puis `(ligne, op)` ; une heure sans `order.t2`
+courant reste en ordre fournisseur. La réponse porte `sort`. Le curseur
+`order=chain` contient en plus la position on-chain et l'état trié ou non de
+son heure : une heure ordonnée entre deux pages garde l'ordre fournisseur
+jusqu'à la fin de la pagination ; un `order.t2` de l'heure du curseur qui
+n'est plus courant donne `409 cursor_expired`. Règles détaillées :
+[API.md](API.md#ordre-on-chain). La gateway transmet `order`.
 
 `volume/search` décode les bougies journalières des tokens concernés. Pour une
 fenêtre de moins de 24 h, seuls les tokens ayant des lignes dans une heure de la
@@ -74,8 +94,8 @@ absent), après le curseur et jusqu'à la dernière opération renvoyée par la 
 (toute la fenêtre restante sur la dernière page). Une opération malformée d'un
 autre trader, même dans la même ligne ou le même bloc, ne rend pas la page du
 wallet incomplète. La règle est la même pour les heures scellées, lues par
-`wallet_trades` ou par les blocs, et pour les heures ouvertes. La migration ne
-change donc ni ce décompte ni les pages. Les listes par token comptent toutes
+`wallets.t2` ou par les blocs, et pour les heures ouvertes. La reconstruction
+des fichiers ne change donc ni ce décompte ni les pages. Les listes par token comptent toutes
 les opérations rejetées des lignes du token parcourues.
 Les anciens compteurs de finalité sont retirés.
 
@@ -104,17 +124,19 @@ Le collecteur écrit chaque heure dans `live/<heure>.jsonl.zst` (une trame zstd
 par seconde), puis `history2` la scelle à fin + 3 min 30 s à partir de ce même
 fichier, avec les mêmes `_liveLine`. `token-api` indexe en mémoire, sur un
 thread dédié, les trames complètes des journaux non scellés (au plus les 6 plus
-récents) : postings par mint et par wallet trader (même règle que
-`wallet_days`), et bougies par minute calculées par le même code que l'index
+récents) : postings par mint et par wallet trader d'un achat ou d'une vente
+(même règle que `wallets.t2`), et bougies par minute calculées par le même code que l'index
 scellé. Rien n'est écrit sur disque. Les lignes sont décodées à la demande, et
 un cache borné à 128 Mio partage les trames récentes entre requêtes.
 
 * **Fusion.** Une heure présente dans l'instantané scellé est toujours lue
   scellée. Sinon, l'heure ouverte est lue depuis son journal. L'ordre reste
-  `(heure, ligne, op)` ; dans une heure ouverte, les lignes du journal sont
+  `(heure, ligne, op)`, y compris avec `order=chain` (pas d'`order.t2` pour une
+  heure ouverte) ; dans une heure ouverte, les lignes du journal sont
   déjà dans cet ordre, et la lecture s'arrête à la fin de la page. Un journal
   déplacé dans `live/sealed/` reste servi 60 s après le scellement, pour une
-  requête dont l'instantané le précède.
+  requête dont l'instantané le précède ; le collecteur le supprime 2 h après
+  la fin de l'heure.
 * **Couverture.** `liveUntilMs` est la valeur de `live/last_rx` lue avant un
   parcours qui a atteint la fin de chaque journal. Le collecteur l'écrit après
   chaque flush, donc toutes les lignes reçues jusque-là sont indexées. Si le
@@ -186,5 +208,7 @@ scellées couvrent sa création et dépassent déjà son seuil.
 Codes : `400` paramètre ou USD indisponible, `409 partial_coverage` ou
 `cursor_expired`, `429 query_work_limit`, `503 storage_busy` / stockage absent.
 Les fonctions hébergées suivent les mêmes règles. Le décodage des blocs
-est borné à 4096 lectures et à un budget de travail de 5 secondes
-contrôlé entre blocs. Cela n'est pas une garantie de latence.
+est borné à 4096 lectures (blocs, trames de `wallets.t2` et trames de journal)
+et à un budget de travail de 5 secondes contrôlé entre lectures. Cela n'est
+pas une garantie de latence. `workCost` d'une page : `blocksRead`,
+`journalFramesDecoded`, `walletFileHours` et `walletFramesRead`.

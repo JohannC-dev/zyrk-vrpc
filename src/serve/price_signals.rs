@@ -11,7 +11,7 @@ use coverage::Coverage;
 pub use model::Mode;
 use model::{Point, SeriesKey, SeriesStore};
 use registry::Registry;
-pub use registry::RuleSpec;
+pub use registry::{Factor, RuleSpec};
 use wire::EventBuffer;
 const LEASE_MS: i64 = 60_000;
 pub const MIN_QUOTE_RAW: i64 = 1_000_000;
@@ -182,12 +182,14 @@ impl Engine {
                 .signal(&key, point, now, self.coverage.epoch, found);
         }
     }
-    pub fn events(&mut self, after: i64, limit: usize, now: i64) -> Value {
+    /// `only`: the rules whose status the page reports (all of them when `None`).
+    pub fn events(&mut self, after: i64, limit: usize, now: i64, only: Option<&[u64]>) -> Value {
         self.maintain(now);
         let statuses = self
             .registry
             .rules
             .keys()
+            .filter(|id| only.is_none_or(|o| o.contains(id)))
             .map(|id| self.rule_status(*id, now))
             .collect();
         let stats = json!({"series":self.series.len(),"rules":self.registry.rules.len(),"leases":self.registry.len(),"episodeStates":self.series.episodes,"estimatedStateBytes":self.series.bytes,"mintCoverageExceptions":self.coverage.len(),"eventBytes":self.delivery.event_bytes,"resets":self.coverage.resets,"admittedOperations":self.admitted,"factorSearches":self.factor_searches});

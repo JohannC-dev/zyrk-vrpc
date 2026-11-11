@@ -1,5 +1,13 @@
 defmodule Gateway.RateLimit do
-  @moduledoc "Per-key admission limits for a single gateway node."
+  @moduledoc """
+  Admission limits for a single gateway node: requests per minute per key,
+  and the daily quota **per account** (all its keys, revoked ones included,
+  over the UTC day: revoking or regenerating a key never resets it). The
+  account's total is its count on this node (`Gateway.Usage`, account row)
+  plus what other sessions reported to Convex (`accountUsageToday` minus
+  this session's share, `accountUsageSessionToday`). A key without account
+  keeps its own quota.
+  """
   @table :gateway_ratelimit
   def init_table do
     if :ets.whereis(@table) == :undefined,
@@ -13,7 +21,10 @@ defmodule Gateway.RateLimit do
   def hit(key, now_ms \\ System.system_time(:millisecond)) do
     id = key["keyId"]
 
-    :global.trans({{__MODULE__, id}, self()}, fn ->
+    # One admission at a time per account (its keys share the quota).
+    lock = if is_binary(key["accountId"]), do: {:account, key["accountId"]}, else: id
+
+    :global.trans({{__MODULE__, lock}, self()}, fn ->
       minute = div(now_ms, 60_000)
       day = Gateway.Usage.day(now_ms)
 
@@ -24,9 +35,19 @@ defmodule Gateway.RateLimit do
         end
 
       :ets.insert(@table, {{:rpm, id}, minute, rpm})
-      local = Gateway.Usage.today(id, :requests, day)
-      remote = if key["usageDay"] == day, do: key["usageToday"] || 0, else: 0
-      baseline_key = {:daily, id}
+
+      {counter, remote, remote_session} =
+        case key["accountId"] do
+          account when is_binary(account) ->
+            {{:account, account}, key["accountUsageToday"], key["accountUsageSessionToday"]}
+
+          _ ->
+            {id, key["usageToday"], key["usageSessionToday"]}
+        end
+
+      local = Gateway.Usage.today(counter, :requests, day)
+      remote = if key["usageDay"] == day, do: remote || 0, else: 0
+      baseline_key = {:daily, counter}
 
       previous =
         case :ets.lookup(@table, baseline_key) do
@@ -34,7 +55,12 @@ defmodule Gateway.RateLimit do
           _ -> 0
         end
 
-      baseline = max(previous, max(0, remote - (key["usageSessionToday"] || 0)))
+      baseline =
+        max(
+          previous,
+          max(0, remote - if(key["usageDay"] == day, do: remote_session || 0, else: 0))
+        )
+
       :ets.insert(@table, {baseline_key, day, baseline})
 
       cond do
@@ -45,7 +71,7 @@ defmodule Gateway.RateLimit do
           {:error, :daily_quota, 86_400 - rem(div(now_ms, 1000), 86_400)}
 
         true ->
-          Gateway.Usage.incr(id, :requests, 1, day)
+          Gateway.Usage.incr_request(key, 1, day)
           :ok
       end
     end)

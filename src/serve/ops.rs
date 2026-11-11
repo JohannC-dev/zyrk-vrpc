@@ -45,6 +45,51 @@ pub struct Op {
     /// Valorisation USD de l'opération = quoteAmount * quotePriceUsd (micro-USD),
     /// uniquement si quotePriceUsd est fourni. Jamais déduite d'un ratio.
     pub usd_micro: Option<i64>,
+    /// État du pool après la ligne, frais, signataire (`market` d'un item,
+    /// même contenu que `MarketColumns` de funrun). Partagé par les
+    /// opérations d'une ligne.
+    pub market: Option<std::sync::Arc<Value>>,
+}
+
+/// `market` d'une ligne : réserves brutes (texte entier), taux en points de
+/// base, signataire, frais de priorité en lamports, drapeaux.
+pub fn row_market(row: &Value, protocol: &str, dec_t: u8, dec_q: u8) -> Value {
+    let raw = |k: &str, d: u8| {
+        row.get(k)
+            .and_then(|v| raw_units(v, d))
+            .map(|n| n.to_string())
+    };
+    let bps = |k: &str| {
+        row.get(k)
+            .and_then(dec)
+            .and_then(|(n, s)| Some(crate::history::dec_text(n.checked_mul(10_000)?, s)))
+    };
+    let (vt, vq) = if protocol == "pump" {
+        ("vTokensInBondingCurve", "vQuoteInBondingCurve")
+    } else {
+        ("virtualTokensInPool", "virtualQuoteInPool")
+    };
+    let n = row
+        .get("breakdown")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    serde_json::json!({
+        "tokenReserveRaw": raw("tokensInPool", dec_t),
+        "quoteReserveRaw": raw("quoteInPool", dec_q),
+        "virtualTokenReserveRaw": raw(vt, dec_t),
+        "virtualQuoteReserveRaw": raw(vq, dec_q),
+        "reserveConvention": "after_row",
+        "poolFeeBps": bps("poolFeeRate"),
+        "routeFeeBps": bps("solRouteFeeRate"),
+        "holderRewardsBps": bps("holderRewardsRate"),
+        "creatorFeeRecipient": row.get("creatorFeeAddress").and_then(Value::as_str),
+        "signer": row.get("txSigner").and_then(Value::as_str),
+        "priorityFeeLamports": raw("priorityFee", 9),
+        "multiOpRow": n > 1,
+        "creatorInitialBuy": row.get("action").and_then(Value::as_str) == Some("create"),
+        "cashback": row.get("cashbackEnabled").and_then(Value::as_bool),
+        "mayhem": row.get("mayhemMode").and_then(Value::as_bool),
+    })
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -157,6 +202,7 @@ pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
     let qpu = row
         .get("quotePriceUsd")
         .filter(|v| dec(v).is_some_and(|x| x.0 > 0));
+    let market = std::sync::Arc::new(row_market(row, &protocol, dec_t, dec_q));
     for (i, op) in ops.iter().enumerate() {
         let side = match op.get("action").and_then(Value::as_str) {
             Some("buy") => Side::Buy,
@@ -199,6 +245,7 @@ pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
             price_usd: num_text(row.get("priceUsd")),
             quote_price_usd: num_text(row.get("quotePriceUsd")),
             usd_micro: qpu.and_then(|p| mul_micro(op.get("quoteAmount")?, p)),
+            market: Some(market.clone()),
         });
     }
     o
@@ -207,6 +254,14 @@ pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_fee_rate_gives_no_bps_instead_of_overflowing() {
+        let row = serde_json::json!({"poolFeeRate": "1e36", "solRouteFeeRate": 0.0125});
+        let m = super::row_market(&row, "pump-amm", 6, 9);
+        assert!(m["poolFeeBps"].is_null());
+        assert_eq!(m["routeFeeBps"], "125");
+    }
 
     fn example() -> Value {
         let d: Value = serde_json::from_str(

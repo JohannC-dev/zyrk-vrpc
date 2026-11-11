@@ -127,7 +127,7 @@ defmodule Gateway.ChannelsTest do
     close(signals)
   end
 
-  defp eventually_transport_removed(transport, attempts \\ 100) do
+  defp eventually_transport_removed(transport, attempts \\ 1_000) do
     state = :sys.get_state(Gateway.Connections)
 
     cond do

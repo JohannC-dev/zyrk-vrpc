@@ -1,7 +1,8 @@
 //! `read_hour`, hour after hour, returns exactly the operations of
 //! `query::page`, page after page: same order, fields, rejected-operation
-//! counts and errors, on sealed hours (through `wallet_trades` and through the
-//! block scan) and on open live hours.
+//! counts and errors, on sealed hours (through `wallets.t2`, its copy of an
+//! active wallet or its postings, and through the scan of every block when the
+//! file is missing or stale) and on open live hours.
 mod support;
 use anyhow::Result;
 use funrun_proto::columns::{BatchSource, HistoryReader, Scope, SideFilter};
@@ -254,17 +255,22 @@ fn compare_all(
 }
 
 #[test]
-fn sealed_hours_through_the_table_and_the_block_scan() -> Result<()> {
+fn sealed_hours_through_the_wallet_file_and_the_block_scan() -> Result<()> {
     for (block_rows, width) in [(7, 64), (1, 64), (64, 0)] {
         let built = build(&sealed_hours(), block_rows, width)?;
         let dir = built.dir.path();
-        assert!(token_history::wallet_trades::ready(
-            &Store::snapshot(dir)?.db
-        )?);
+        // The bot has a copy (active), alice and bob postings only.
+        let s = Store::open(dir)?;
+        let files = s.hour_files(H0)?.unwrap();
+        let wf = token_history::wallet_file::current(&files, dir)?.unwrap();
+        let (bot, alice) = (s.id(&bot())?.unwrap(), s.id(&alice())?.unwrap());
+        assert!(wf.lookup(bot)?.unwrap().copy.is_some());
+        assert!(wf.lookup(alice)?.unwrap().copy.is_none());
+        drop(s);
         assert!(compare_all(dir, None, width == 64)? > 50);
-        // Hours no longer indexed at their revision: wallets fall back to the block scan.
-        rusqlite::Connection::open(dir.join("index.sqlite"))?
-            .execute("DELETE FROM wallet_trades_hours WHERE hour=?1", [H0 + 1])?;
+        // No wallet file for one hour: wallets scan its blocks.
+        let name = token_history::thp2::hour_name((H0 + 1) * H);
+        std::fs::remove_file(dir.join("hours").join(name).join("wallets.t2"))?;
         assert!(compare_all(dir, None, width == 64)? > 50);
     }
     Ok(())

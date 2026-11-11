@@ -50,7 +50,10 @@ pub struct Instruction {
 
 impl Instruction {
     pub fn account(&self, name: &str) -> Option<&str> {
-        self.accounts.iter().find(|(n, _)| n == name).map(|(_, a)| a.as_str())
+        self.accounts
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, a)| a.as_str())
     }
 
     /// Mint du token échangé, quel que soit le nom du compte selon la version
@@ -93,7 +96,10 @@ impl Decoder {
     }
 
     pub fn program_of(&self, program_id: &[u8; 32]) -> Option<&Program> {
-        self.programs.iter().find(|(_, id, _)| id == program_id).map(|(p, _, _)| p)
+        self.programs
+            .iter()
+            .find(|(_, id, _)| id == program_id)
+            .map(|(p, _, _)| p)
     }
 
     pub fn program_ids(&self) -> impl Iterator<Item = (&Program, &[u8; 32])> {
@@ -102,7 +108,12 @@ impl Decoder {
 
     /// Décode une instruction adressée à un programme Pump.
     /// `accounts` : clés des comptes de l'instruction, dans l'ordre (déjà résolues).
-    pub fn decode_instruction(&self, program_id: &[u8; 32], data: &[u8], accounts: &[[u8; 32]]) -> Option<Instruction> {
+    pub fn decode_instruction(
+        &self,
+        program_id: &[u8; 32],
+        data: &[u8],
+        accounts: &[[u8; 32]],
+    ) -> Option<Instruction> {
         let (program, _, idl) = self.programs.iter().find(|(_, id, _)| id == program_id)?;
         let disc: [u8; 8] = data.get(..8)?.try_into().ok()?;
         let ix = idl.instructions.get(&disc)?;
@@ -129,11 +140,21 @@ impl Decoder {
             .iter()
             .enumerate()
             .map(|(i, k)| {
-                let name = ix.accounts.get(i).cloned().unwrap_or_else(|| format!("remaining_{}", i - ix.accounts.len()));
+                let name = ix
+                    .accounts
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_else(|| format!("remaining_{}", i - ix.accounts.len()));
                 (name, bs58::encode(k).into_string())
             })
             .collect();
-        Some(Instruction { program: program.clone(), name: ix.name.clone(), args: Value::Object(args), accounts, truncated_args })
+        Some(Instruction {
+            program: program.clone(),
+            name: ix.name.clone(),
+            args: Value::Object(args),
+            accounts,
+            truncated_args,
+        })
     }
 
     /// Décode un event à partir de ses octets (discriminant inclus), avec ou sans
@@ -145,7 +166,11 @@ impl Decoder {
             if let Some(ev) = idl.events.get(&disc) {
                 let mut r = borsh::Reader::new(&data[8..]);
                 let fields = r.read(&idl::Type::Defined(ev.clone()), &idl.types)?;
-                return Some(Event { program: program.clone(), name: ev.clone(), fields });
+                return Some(Event {
+                    program: program.clone(),
+                    name: ev.clone(),
+                    fields,
+                });
             }
         }
         None
@@ -158,15 +183,24 @@ impl Decoder {
         let disc: [u8; 8] = data.get(..8)?.try_into().ok()?;
         let (program, _, idl) = self.programs.iter().find(|(_, id, _)| id == program_id)?;
         let name = idl.events.get(&disc)?;
-        let fields = borsh::Reader::new(&data[8..]).read(&idl::Type::Defined(name.clone()), &idl.types)?;
-        Some(Event { program: program.clone(), name: name.clone(), fields })
+        let fields =
+            borsh::Reader::new(&data[8..]).read(&idl::Type::Defined(name.clone()), &idl.types)?;
+        Some(Event {
+            program: program.clone(),
+            name: name.clone(),
+            fields,
+        })
     }
 
     /// Décode les events présents dans les logs d'une transaction (`Program data: <base64>`).
     pub fn decode_logs<'a>(&self, logs: impl IntoIterator<Item = &'a str>) -> Vec<Event> {
         logs.into_iter()
             .filter_map(|l| l.strip_prefix("Program data: "))
-            .filter_map(|b64| base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok())
+            .filter_map(|b64| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .ok()
+            })
             .filter_map(|bytes| self.decode_event(&bytes))
             .collect()
     }
@@ -175,7 +209,12 @@ impl Decoder {
     pub fn instruction_names(&self) -> HashMap<&'static str, Vec<String>> {
         self.programs
             .iter()
-            .map(|(p, _, idl)| (p.label(), idl.instructions.values().map(|i| i.name.clone()).collect()))
+            .map(|(p, _, idl)| {
+                (
+                    p.label(),
+                    idl.instructions.values().map(|i| i.name.clone()).collect(),
+                )
+            })
             .collect()
     }
 }

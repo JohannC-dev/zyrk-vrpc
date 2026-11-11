@@ -21,6 +21,7 @@ Sommaire : [Démarrer](#démarrer) · [Programme](#programme) ·
 [Aides](#aides-de-lecture) · [Travaux parallèles](#travaux-parallèles) ·
 [Abonnements](#abonnements) · [État](#état-versions-et-migrations) ·
 [Erreurs](#erreurs) · [Limites](#limites) · [Client, CLI, flux](#client-cli-et-flux) ·
+[Tester en local](#tester-en-local) ·
 [Migration](#migration-depuis-01) · [Contrat HTTP](#changements-du-contrat-http) ·
 [Isolation](#isolation) · [Vérifications](#vérifications)
 
@@ -67,7 +68,7 @@ Détails :
   présence sans l'utiliser. Si ce chemin s'exécute, il lève une erreur, car
   `fetch` n'existe pas dans le sandbox.
 - Les modules du SDK qui tournent sur votre machine (`/client`, `/stream`,
-  `/build`, `/contracts`, `/errors`) sont refusés dans un programme. Seuls
+  `/build`, `/contracts`, `/errors`, `/local`, `/export`, `/hourfile`) sont refusés dans un programme. Seuls
   `@johannc-dev/zyrk` et `@johannc-dev/zyrk/limits` y sont utilisables.
 - Ces contrôles sont statiques et donnent un message clair au plus tôt. La
   vraie barrière reste le sandbox, quel que soit le contenu du bundle.
@@ -130,8 +131,10 @@ aucune API réseau, pas de timers (`setTimeout`), pas d'API Node, pas de DOM.
 | `ctx.data.walletTrades(wallet, q)`                | trades d'un wallet, **une heure par lot** ([`HourBatch`](#lhistorique-en-colonnes))        |
 | `ctx.data.tokenTrades(mint, q)`                   | trades d'un token, une heure par lot                                                       |
 | `ctx.data.tokenTotals(mint, { quote? })`          | même JSON que `/v1/tokens/{mint}/totals`                                                   |
+| `ctx.data.tokenInfo(mint)`                        | même JSON que `/v1/tokens/{mint}/info` : métadonnées et création, sans volumes             |
 | `ctx.data.volumeSearch(params)`                   | pages JSON de `/v1/volume/search`, parcourues pour vous                                    |
 | `ctx.state.get/set/delete(key)`                   | petit état JSON privé du programme, conservé entre exécutions                              |
+| `ctx.storage.short` / `ctx.storage.long`          | fichiers du compte (octets, texte ou JSON), voir [Stockage](#stockage)                     |
 | `ctx.jobs.start({ function, args, onComplete? })` | lance une fonction du programme en parallèle ; renvoie son id                              |
 | `ctx.jobs.wait(ids, { timeoutMs? })`              | attend que les travaux soient finis ; renvoie leurs [`JobResult`](#travaux-parallèles)     |
 | `ctx.jobs.result(id)`                             | où en est un travail, sans attendre                                                        |
@@ -155,6 +158,10 @@ Les fenêtres de lecture `q` :
   side?: "buy" | "sell";    // défaut : les deux
   allowPartial?: boolean;   // accepter les heures avec trous (complete: false)
   withSignatures?: boolean; // remplir batch.signatures (88 caractères par trade)
+  withMarket?: boolean;     // remplir batch.market : réserves, frais, signataire (75 octets par trade)
+  withEvents?: boolean;     // ajouter les événements de pool (side 2), implique withMarket
+  withOrder?: boolean;      // ordre réel on-chain : batch.order, lot trié dans cet ordre
+  withTx?: boolean;         // transaction de chaque trade : batch.tx (7 octets par trade), ordre du lot inchangé
 }
 ```
 
@@ -208,6 +215,304 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 | `price`                                             | `Float64Array`               | prix brut du fournisseur (quote par token), souvent le seul présent        |
 | `priceSol`, `priceUsd`, `quotePriceUsd`, `usdValue` | `Float64Array`               | prix **fournis par le fournisseur, non validés**, pas des prix d'exécution |
 | `signatures?`                                       | `(string \| null)[]`         | seulement avec `withSignatures: true` ; `null` si non conservée            |
+| `order?`                                            | `OrderColumns`               | seulement avec `withOrder: true` : ordre réel dans la chaîne (ci-dessous)  |
+| `tx?`                                               | `TxColumns`                  | seulement avec `withTx: true` : transaction du trade et rang dans celle-ci (ci-dessous) |
+
+### Ordre réel on-chain (`withOrder`)
+
+Le fournisseur ne donne ni l'index de la transaction dans le bloc ni l'ordre
+dans la transaction, et son ordre de lignes n'est pas celui de la chaîne :
+dans un même slot, une paire de lignes voisines sur quatre est inversée entre
+pools différents (mesure du 7 novembre, voir `docs/ORDER.md`). Avec
+`withOrder: true`, chaque lot porte `order` et arrive trié par
+`(slot, txIndex, eventIndex, line, op)` ; `line`/`op` gardent l'identité
+fournisseur.
+
+Ce qui est garanti :
+
+- **l'ordre à l'intérieur d'un token est exact** (celui du fournisseur, 0
+  erreur mesurée sur 226 054 paires) ;
+- **entre tokens différents d'un même slot, l'ordre est celui du
+  fournisseur** : stable et déterministe (même lecture, même ordre), mais pas
+  celui de la chaîne ;
+- l'ordre complet de la chaîne (`txIndex`, `eventIndex`) est **optionnel** :
+  le service ne le calcule que si on l'active (source SQD). Sans lui,
+  `txIndex`/`eventIndex` sont inconnus, le lot garde l'ordre ci-dessus, et
+  un replay marque ces événements `orderFallback: true`. Les trades
+  fantômes (`notFinalized`) sont marqués **dans les deux cas**, environ une
+  minute après le scellement de l'heure.
+
+| Champ               | Type           | Sens                                                                                       |
+| ------------------- | -------------- | ------------------------------------------------------------------------------------------ |
+| `order.txIndex`     | `Uint32Array`  | index de la transaction dans son bloc (votes compris, comme `getBlock`) ; `NO_TX_INDEX` si inconnu |
+| `order.eventIndex`  | `Uint16Array`  | rang de l'événement Pump.fun/PumpSwap du trade dans sa transaction, ordre d'exécution ; `NO_EVENT_INDEX` si inconnu |
+| `order.blockTimeMs` | `Float64Array` | heure du bloc donnée par la chaîne, en ms (précision 1 s) ; `NaN` si inconnue              |
+| `order.flags`       | `Uint8Array`   | `OrderFlag` : `known`, `bySignature`, `ambiguous`, `amountDiffers`, ou la raison d'un ordre inconnu |
+
+- `(slot, txIndex)` désigne une transaction de façon unique : deux trades qui
+  l'ont en commun sont dans la même transaction (bundle, routeur).
+- `ambiguous` : un trade identique (même slot, pool, trader et montants) est
+  dans une autre transaction du slot ; lequel est lequel n'est pas certain.
+  Leur contenu est le même, seul leur rang l'un par rapport à l'autre l'est.
+- `notFinalized` : la chaîne finalisée n'a **aucun bloc** à ce slot (slot
+  sauté, fork abandonné). Le fournisseur a publié un trade qui n'a pas eu
+  lieu : écartez-le d'un backtest (74 lignes sur l'heure du 7 novembre 13 h).
+- Un trade d'ordre inconnu garde son slot et passe **après** les trades connus
+  de son slot. L'heure ouverte (`source: "live"`) et une heure pas encore
+  ordonnée ont `unknownNotCovered` : l'ordre arrive quelques minutes après le
+  scellement de l'heure.
+- Deux lots consécutifs peuvent se chevaucher de quelques slots (le
+  fournisseur range un trade à sa réception) : pour un ordre exact à travers
+  les heures, triez avec `compareChainOrder(a, i, b, j)`.
+
+### Un seul ordre, toujours le même
+
+Toute lecture (lots, API HTTP, replay du service, replay local, livraisons en
+direct) suit un **ordre total** : dans un lot, `(line, op)` (ordre
+fournisseur) ; avec `withOrder`, `(slot, txIndex, eventIndex, line, op)`,
+`line`/`op` départageant toujours ; entre lots, `hour` croissante (replays :
+heure par heure, événement de pool après les trades de sa ligne). Deux
+lectures ou replays identiques donnent les mêmes octets, quels que soient les
+threads, le processus ou le découpage des blocs (tests
+`reads_are_byte_identical_across_threads_readers_and_layouts`,
+`identical_replays_match_and_a_new_sidecar_is_not_hidden_by_the_cache`).
+
+**Le seul changement légitime** : une heure qui reçoit plus tard son
+`order.t2` (quelques minutes après son scellement) passe de l'ordre
+fournisseur à l'ordre de la chaîne. On le voit à `order.flags`
+(`unknownNotCovered` = pas encore d'`order.t2`), au champ `ordered` des
+heures d'un replay et à `orderFallback: true` sur ses événements. Un replay
+déjà préparé n'est **jamais** resservi après ce changement (la préparation
+est liée aux fichiers `order.t2`/`tx.t2` de l'heure) ; un curseur pris au
+milieu d'une heure dont l'ordre arrive entre deux pages répond
+`cursor_expired` (relancer le replay) plutôt que de mélanger les deux
+ordres.
+
+### Transactions (`withTx`)
+
+Avec `withTx: true`, chaque lot porte `tx` : les trades **de la même
+transaction** (achat routé par deux pools, transaction à plusieurs
+opérations) ont le même `tx.id`. Il est gardé après la suppression des
+signatures (2 h).
+
+| Champ      | Type          | Sens |
+| ---------- | ------------- | ---- |
+| `tx.id`    | `Uint32Array` | identifiant de la transaction dans l'heure (la `line` de sa première ligne) ; `NO_TX_ID` si inconnu |
+| `tx.index` | `Uint16Array` | rang du trade dans sa transaction (voir `flags`) ; 65535 si inconnu |
+| `tx.flags` | `Uint8Array`  | `TxFlag` : `bySignature` 1, `byChain` 2, `chainIndex` 4, `providerIndex` 8, `unknown` 16 |
+
+- `(hour, tx.id)` désigne une transaction : `sameTransaction(a, i, b, j)`.
+  Exemple : un achat routé, lignes 120 et 121 de l'heure → les deux trades
+  ont `tx.id = 120`, `tx.index` 1 puis 3.
+- Regroupement par signature (au scellement, en direct, depuis l'archive),
+  sinon par `(slot, txIndex)` d'un `order.t2` complet ; sans l'un ni
+  l'autre, `unknown`. Une ligne rejoint sa transaction dans les 65 536
+  lignes qui suivent la première (le fournisseur les envoie ensemble).
+- `tx.index` : rang exact on-chain (`chainIndex`, l'`eventIndex`) quand
+  l'ordre complet est connu ; sinon **ordre du fournisseur**
+  (`providerIndex`), qui range les événements d'une transaction par type
+  (transferts, trades, liquidité, frais) : pas exact. Mesuré sur 6 heures
+  réelles ordonnées : il suit la chaîne pour 99,94 % des paires de trades
+  consécutifs d'une même transaction (239 253 / 239 393), 99,70 % entre pools
+  différents (46 681 / 46 821), 99,93 % des transactions entières. L'ordre
+  complet étant optionnel, la plupart des heures ont `providerIndex`.
+  Comparez des `index` de même bit, sinon `(line, op)`.
+- En direct, le même `id` que l'heure scellée (`operation.tx` des
+  livraisons : `{id, index, flags}`, noms des bits).
+- Heures scellées avant : `history2 upgrade-hours` (ou `tx-hours`) calcule
+  `tx.t2` depuis `sigs.bin` s'il existe encore, ou un `order.t2` complet ;
+  `history2 names-from-archives` le calcule depuis l'archive PumpAPI, dans
+  le même téléchargement que les noms. Sinon `unknown`.
+- Coût : `tx.t2` ≈ 0,03 octet par ligne (18 à 36 Ko par heure mesurés), soit
+  ~18 Mo à 30 jours et ~36 Mo à 60 jours. Lecture : +1 % (`withTx`) à +10 %
+  (`withOrder` + `withTx`) sur 50 tokens actifs d'une heure réelle.
+
+### État du pool, frais et événements (`withMarket`, `withEvents`)
+
+Avec `withMarket: true`, chaque lot porte `batch.market`, une colonne par champ
+(entrée `i` = trade `i`). Sans l'option, ces champs ne sont ni décodés ni
+envoyés : une lecture normale ne coûte rien de plus.
+
+| Champ                                         | Type             | Sens                                                                     |
+| --------------------------------------------- | ---------------- | ------------------------------------------------------------------------ |
+| `tokenReserve`, `quoteReserve`                | `BigUint64Array` | réserves réelles du pool, entiers bruts, **après la ligne** du trade     |
+| `virtualTokenReserve`, `virtualQuoteReserve`  | `BigUint64Array` | pumpfun : réserves virtuelles de la courbe (celles du produit constant)  |
+| `poolFeeBps`, `routeFeeBps`, `holderRewardsBps` | `Float64Array` | `poolFeeRate`, `solRouteFeeRate`, `holderRewardsRate` × 10 000           |
+| `creatorFeeRecipient`, `signer`               | `Int32Array`     | index dans `addresses` (créateur payé par la courbe, signataire), `-1`   |
+| `priorityFeeRaw`                              | `BigUint64Array` | frais de priorité en lamports (`2n**64n-1n` si absent)                   |
+| `flags`                                       | `Uint16Array`    | bits `MarketFlag` (ci-dessous)                                           |
+| `event`                                       | `Uint8Array`     | `MarketEvent` : `0` pour un trade                                        |
+
+**Convention unique : les réserves sont l'état du pool après la ligne du
+fournisseur.** Mesuré sur une heure réelle (812 567 lignes) en enchaînant les
+lignes d'un même pool : la réserve en tokens d'une ligne est celle de la
+précédente moins les tokens achetés plus les tokens vendus dans 100 % des
+paires sur la courbe pumpfun (126 691 sur 126 692) et sur les pools pumpswap
+créés par pump (366 187 sur 366 187). Sur les pools pumpswap « custom »
+(créés hors pump), elle ne s'enchaîne que dans 0,4 % des cas. La cause est
+connue ([audits/custom-pools](../audits/custom-pools/README.md)) : ces pools
+sont inversés on-chain (SOL en base, token en quote), donc PumpSwap prend ses
+frais en tokens, et le fournisseur calcule la réserve sans eux. L'écart est
+exactement les frais de la ligne précédente (+0,25 % après un achat, −0,05 %
+après une vente). Ce ne sont pas des frais de transfert Token-2022. Sur ces
+pools, un achat rapporte aussi 0,30 % de tokens de moins que `tokenAmount`.
+Ces lignes portent `invertedPool` (repérées par `virtualTokensInPool` présent
+et `virtualQuoteInPool` absent), et la vérification de l'enchaînement ajoute
+ces frais : après un achat de X, `ceil(X × 25 / 10 000)` tokens de plus restent
+dans le pool ; après une vente de X, `ceil(y × (frais − 25) / 10 000)` en
+sortent (y = montant avant frais), à ±2 unités brutes près. Mesuré sur deux
+heures réelles : l'enchaînement des pools inversés passe de 0,4 % à 78–80 %
+(92–94 % des lignes à une opération ; les lignes à plusieurs opérations de ces
+pools ne s'enchaînent toujours pas), et l'ensemble de pumpswap de 57 % à
+90–92 %. La réserve publiée reste celle du fournisseur : la vraie réserve après
+un achat est `tokenReserve + ceil(X × 25 / 10 000)`.
+
+**Tous les indicateurs, les deux colonnes.** Deux colonnes `flags` distinctes :
+`market.flags` (`Uint16Array`, `MarketFlag`) et `order.flags` (`Uint8Array`,
+`OrderFlag`, mêmes valeurs que `order.t2`). Une valeur n'a de sens que dans sa
+colonne ; à l'intérieur d'une colonne, aucun bit n'est partagé.
+
+| Colonne        | Bit                 | Valeur | Sens                                                                                       |
+| -------------- | ------------------- | -----: | ------------------------------------------------------------------------------------------ |
+| `market.flags` | `reserves`          |      1 | `tokenReserve`/`quoteReserve` présents                                                     |
+| `market.flags` | `virtualReserves`   |      2 | réserves virtuelles présentes                                                              |
+| `market.flags` | `multiOpRow`        |      4 | ligne à plusieurs opérations (achat + vente…) : réserves après **toute** la ligne          |
+| `market.flags` | `chainBreak`        |      8 | lecture de token : la ligne précédente du pool, plus ce trade, ne donne pas cette réserve  |
+| `market.flags` | `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, lecture de wallet, événement, ligne après une ligne de pool inversé sans `poolFeeRate`) |
+| `market.flags` | `creatorInitialBuy` |     32 | achat initial du créateur, fait par la ligne `create` du token                             |
+| `market.flags` | `cashback`, `mayhem`| 64, 128 | `cashbackEnabled`, `mayhemMode` de la ligne                                               |
+| `market.flags` | `feeWithoutToken`   |    256 | distribution de frais **sans token** (frais créateur du coffre, `mint` vide) ; aucune lecture ne rend ces lignes aujourd'hui : bit réservé à une lecture des destinataires de frais |
+| `market.flags` | `invertedPool`      |    512 | pool pumpswap inversé on-chain (token en quote) : frais pris en tokens, achat reçu −0,30 % |
+| `order.flags`  | `known`             |      1 | `txIndex` et `eventIndex` connus                                                           |
+| `order.flags`  | `bySignature`       |      2 | joint par la signature (heure récente)                                                     |
+| `order.flags`  | `ambiguous`         |      4 | une ligne identique est dans une autre transaction du slot                                 |
+| `order.flags`  | `amountDiffers`     |      8 | un montant de la ligne n'est celui d'aucun événement joint                                 |
+| `order.flags`  | `unknownNoMatch`    |     16 | bloc lu, aucune transaction ne correspond                                                  |
+| `order.flags`  | `unknownNotCovered` |     32 | pas d'ordre de chaîne (heure ouverte, heure pas contrôlée, ou finalité seule)              |
+| `order.flags`  | `unknownNoKey`      |     64 | rien à joindre (pas de slot, ni opération ni action avec un événement de chaîne)           |
+| `order.flags`  | `notFinalized`      |    128 | aucun bloc finalisé à ce slot : trade fantôme, à écarter                                   |
+
+`order.flags` utilise ses 8 bits : un nouvel indicateur d'ordre demandera une
+colonne plus large (nouvelle version d'`order.t2`).
+
+**Frais et `quoteAmount`.** Sur la courbe pumpfun, `quoteAmount` est le montant
+qui entre dans la courbe (achat) ou en sort (vente), **frais non compris** :
+la réserve en quote varie exactement de `quoteAmount` et le produit constant
+des réserves virtuelles tombe juste sans frais (98 à 99 % des lignes). Sur les pools
+pumpswap créés par pump, un achat inclut les frais de `poolFeeRate` dans 55 %
+des lignes et pas dans 34 % ; une vente donne le montant brut sorti du pool
+(avant frais) dans 90 % des lignes. Calculez donc votre prix d'exécution
+depuis les réserves avec `poolFeeBps`, pas depuis `quoteAmount`. Le
+fournisseur ne donne qu'un taux total (`poolFeeRate`) : la répartition
+protocole / créateur / LP n'est pas stockée.
+
+**Événements (`withEvents: true`).** Les lignes de type `side === Side.event`
+(2) sont des événements, avec `op = 65535` et leur nature dans `market.event` :
+`migrate` (1, le token quitte sa courbe : `pool` est le nouveau pool pumpswap,
+réserves du nouveau pool), `createPool` (2), `add` (3) et `remove` (4)
+(liquidité : `trader` le fournisseur de liquidité, montants, réserves après),
+`create` (5, `market.signer` a signé la création, `market.creatorFeeRecipient`
+est le créateur nommé par la courbe ; ils diffèrent pour 17 % des créations).
+Une lecture de token donne tous les événements du mint ; une lecture de wallet
+donne **les tokens que ce wallet a créés**, avec ou sans achat initial.
+
+**Distributions de frais** (lignes `distributeFees` du fournisseur, 12 500 à
+26 000 par heure sur les 24 heures locales) : `feeHolders` (6, frais versés
+aux détenteurs du token, jusqu'à 8 destinataires par ligne ; 11 000 à 22 600
+par heure), `feeShareholders` (7, frais créateur partagés entre associés ;
+640 à 1 430), `feeCreator` (8, frais retirés par le créateur ; 890 à 2 440),
+`feeSocial` (9, frais réclamés par un compte social ; 1 à 6), `feeOther`
+(10, autre type, aucun vu). Pour ces lignes : `quoteMint` est
+le mint payé (`feeMint` : SOL, le token PUMP, un autre token), `quoteRaw` le
+total payé par la ligne, à `quoteDecimals` (celles du mint quand elles sont
+connues : SOL 9, USDC 6, token pump.fun ou PUMP 6 ; sinon le nombre de
+décimales du montant publié, exact mais pas forcément celui du mint),
+`tokenRaw` 0, `trader` le destinataire s'il est seul (`-1` s'il y en a
+plusieurs : le détail par destinataire n'est pas envoyé), pas de réserves.
+Mesuré sur l'heure du 7 novembre 12 h : 13 665 lignes, 100 067 couples
+(ligne, destinataire).
+
+- **Frais créateur sans token.** Les frais créateur retirés du coffre du
+  créateur (`collect_creator_fee` sur Pump.fun, `collect_coin_creator_fee`
+  sur PumpSwap) ne nomment aucun mint, ni chez le fournisseur ni sur la
+  chaîne : le coffre est par créateur et réunit les frais de **tous** ses
+  tokens. Ces lignes portent `feeWithoutToken` et un `mint` vide ; elles ne
+  sont dans aucune lecture de token. Deviner le token n'est pas fait : sur
+  l'heure 12 h, le créateur n'est nommé (`creatorFeeAddress`) par les trades
+  que d'un seul token dans 64 à 70 % des cas (heures 12 h et 13 h), de 0 ou
+  de plusieurs dans les autres, et
+  ce token n'est pas forcément celui dont viennent les frais.
+- **Lecture de wallet.** Une lecture de wallet avec `withEvents` ne donne
+  **pas** les frais que le wallet a reçus : `wallets.t2` indexe les traders
+  et les créateurs, pas les destinataires de frais. L'ajouter demanderait
+  d'indexer les destinataires (~100 000 entrées par heure en plus, +11 % ;
+  les lignes de frais copiées pèsent au plus ~1,7 Mo par heure en zstd 19,
+  soit ≤ ~1,2 Go à 30 jours, ~2,4 Go à 60), une version 4 de `wallets.t2` et la
+  reconstruction de tous les fichiers (`upgrade-hours`) ; les blocs, eux,
+  gardent déjà tout (`type`, `feeMint`, `recipients`) : rien à redécouper.
+- Avec `withOrder`, ces lignes sont jointes à leur événement de chaîne :
+  `DistributeFeeToHolders`/`DistributeCreatorFees` par le mint, les frais
+  créateur sans token par le créateur et le montant (voir
+  [ORDER.md](ORDER.md)).
+
+Pensez
+à sauter ces lignes (`side[i] === Side.event`) quand vous additionnez des
+trades ; `sideOf` refuse une ligne d'événement.
+
+`tokenTotals` renvoie aussi `creation` : `timeMs`, `slot`, `signature`,
+`signer`, `creator`, `pool`, `initialBuyRaw`, et les `name`, `symbol`, `uri`
+de la création (lu dans l'heure scellée de la
+création ; `null` tant que la création est dans l'heure ouverte : lisez alors
+`tokenTrades(mint, { withEvents: true })`), et `metadata` (type
+`TokenMetadata` du SDK) : dernières valeurs connues de `name`, `symbol`,
+`uri`, `supply`, `decimals`, programme et autorités du token, métadonnées de
+la devise, avec `asOfMs`, `slot`, `source` (`open` : heure en cours,
+`sealed` : heure stockée), `namesAsOfMs` et `namesTruncated` ; `null` si rien
+n'est connu.
+
+**Noms des tokens (`name`, `symbol`, `uri`).** Le fournisseur les répète sur
+chaque ligne ; les blocs ne les gardent pas. Le journal de l'heure ouverte les
+garde, et le scellement d'une heure les range dans `hours/<heure>/tokens.t2` :
+pour chaque token de l'heure, la valeur de sa dernière ligne, et celle de sa
+création si elle diffère (token renommé dans l'heure). Valeurs telles quelles
+(espaces, unicode), coupées à **128 octets** UTF-8 pour `name`, **64** pour
+`symbol`, **512** pour `uri`, sur une limite de caractère (`namesTruncated`).
+Le plus long vu sur une heure réelle : 32, 13 et 172 octets. Les heures
+scellées avant cette version n'en ont pas, sauf après
+`history2 names-from-archives` (voir DEPLOY.md).
+
+### Métadonnées d'un token
+
+`tokenTotals` et `tokenInfo` renvoient `metadata` : les **dernières valeurs
+connues** du token, copiées telles quelles depuis la ligne fournisseur la plus
+récente qu'on atteint sans parcours (`null` si aucune) :
+
+```json
+{"name":"Example","symbol":"EX","uri":"https://…","supply":995525164.373672,"decimals":6,
+ "tokenProgram":"spl-token-2022","mintAuthority":null,"freezeAuthority":null,
+ "quoteMint":"So11111111111111111111111111111111111111112","quoteName":null,"quoteSymbol":null,"quoteUri":null,
+ "asOfMs":1794067199925,"slot":466571584,"signature":"…","source":"sealed"}
+```
+
+- Ligne lue : la dernière ligne du token dans l'heure ouverte la plus récente
+  (`source: "open"`), sinon dans le dernier bloc de sa dernière heure scellée
+  (`"sealed"`) ; à défaut, la ligne `create`. Un champ absent de cette ligne
+  vaut `null`. `asOfMs`, `slot`, `signature` sont ceux de cette ligne.
+- Les valeurs peuvent changer dans le temps (`supply`, autorités) : c'est la
+  dernière connue, pas un historique.
+- `name`, `symbol`, `uri` : les blocs ne les gardent pas ; pour une heure
+  scellée ils viennent de `tokens.t2` (voir « Noms des tokens » plus haut),
+  avec `namesAsOfMs` et `namesTruncated`. `quoteName/Symbol/Uri` n'existent
+  que pour certaines devises.
+- `supply` : valeur du fournisseur en unités du token (peut être décimale).
+
+`tokenInfo(mint)` renvoie `{ mint, known, createdMs, creation, metadata }`.
+`creation` (même forme que dans `tokenTotals`) n'est cherchée que dans la
+première ligne du token dans les heures retenues : `null` si elle n'y est pas.
+Coût : au plus deux lignes décodées (ou une trame du journal), 1 à 16 ms
+mesurés ; `metadata` ajoute une ligne et quelques ms à `tokenTotals`.
+Préférez `tokenInfo` quand les volumes ne servent pas : `tokenTotals` lit
+toutes les heures du token (plusieurs secondes pour un token très actif).
 
 Les index de `addresses` sont propres à **chaque lot** : gardez l'adresse
 (`addresses[i]`), pas l'index, d'un lot à l'autre. Pour tester beaucoup de
@@ -304,8 +609,16 @@ Un `JobResult` vaut :
 - Les reprises (`ctx.jobs.continue`) sont suivies : `id` reste celui que vous
   avez reçu, le statut est celui de la dernière exécution de la chaîne.
 - 32 travaux au plus par exécution, profondeur 16. Les travaux partagent le
-  **budget du workflow** de leur parent (60 s de CPU, 1 GiB lu, 256 tentatives
-  au total).
+  **budget du workflow** de leur parent (60 s de CPU, 1 GiB lu, 180 s de
+  lecture d'historique, 256 tentatives au total). Chaque exécution réserve en
+  démarrant une **part** de ce qui reste du budget : sa limite normale (10 s
+  de CPU, 256 MiB, 30 s de lecture) quand il en reste beaucoup, sinon le reste
+  divisé par 8 (les exécutions parallèles d'un compte), jamais moins d'un
+  quart de sa limite normale tant qu'il en reste. Un parent et 7 enfants
+  peuvent donc tourner en même temps ; leurs limites sont alors un peu plus
+  basses. À la fin de chaque exécution, la part non consommée est rendue au
+  workflow. Une exécution n'est refusée (`workflow_budget_exhausted`) que
+  quand un des budgets est épuisé.
 - Un travail **démarre tout de suite**, sans attendre la fin de son parent.
   Son id est **déterministe** : l'id du parent et le rang de l'appel
   (`0`, `1`, `2`… dans l'ordre des `ctx.jobs.start` de l'exécution). Si le
@@ -357,16 +670,17 @@ subscriptions: {
 | `trigger.kind`   | Champs                                                                                       | Quand                                                                    |
 | ---------------- | -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
 | `trade`          | `mint?`, `wallet?`                                                                           | chaque trade publié (filtré)                                             |
-| `volume`         | `thresholdRaw` (entier en unités brutes), `mint?`, `quote?`                                  | volume cumulé depuis la création qui franchit le seuil                   |
-| `priceVariation` | `mode` (`rise`/`fall`/`both`), `factor` (2 à 11), `durationMs` (15 000 à 3 600 000), `mint?` | signal de variation de prix en direct ([signaux](PRICE_SIGNALS_LIVE.md)) |
+| `volume`         | `thresholdRaw` (entier en unités brutes), `mint?`, `quote?`, `windowMs?` (1 000 à 3 600 000) | volume cumulé depuis la création, ou sur les `windowMs` dernières millisecondes, qui franchit le seuil |
+| `priceVariation` | `mode` (`rise`/`fall`/`both`), `factor` (1,01 à 11, 4 décimales au plus), `durationMs` (15 000 à 3 600 000), `mint?` | signal de variation de prix en direct ([signaux](PRICE_SIGNALS_LIVE.md)) |
 | `interval`       | `everyMs` (1 000 à 86 400 000)                                                               | appel périodique                                                         |
+| `poolEvent`      | `mint?`, `events?` (`migrate`, `createPool`, `add`, `remove`, `create`)                      | événement de pool publié en direct (migration, liquidité, création)      |
 
 La fonction reçoit une **livraison** (`isDelivery(args)`) :
 
 ```ts
 { kind: "events", subscription: "crossings", events: [
   { kind: "volume", operation: { id, mint, trader, side, quote, token, time, order, … } },
-  { kind: "gap", reason: "retention" | "replay_limit" | "missing_events" | "source_reset" | … },
+  { kind: "gap", reason: "retention" | "replay_limit" | "missing_events" | "source_reset" | "window_not_observed" | … },
 ] }
 ```
 
@@ -374,11 +688,75 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
   avec `id` = `"hour:line:op"`, **le même identifiant que dans les colonnes**
   (`tradeId(batch, i)`) : un trade reçu en direct et relu plus tard dans
   l'historique se reconnaît. `operationTradeId(op)` le lit.
+- `poolEvent` : `{ kind: "poolEvent", event }`, `event` (type `PoolEvent`)
+  au format d'une opération : `kind` (`"migrate"`…), `code` (valeur de
+  `MarketEvent`, celle de `market.event` dans les colonnes), `mint`, `pool`
+  (pour une migration, **le nouveau pool PumpSwap**), `trader` (le
+  fournisseur de liquidité d'un `add`/`remove`, sinon `null`), `token`/`quote`
+  (montants ajoutés ou retirés, `"0"` sinon), `market` (réserves brutes
+  **après** la ligne, frais, signataire), `time`, `order` et `id` =
+  `"hour:line:65535"`, l'identifiant de la ligne d'événement de
+  `withEvents`. Mêmes valeurs que l'historique relu plus tard. Sans `mint` :
+  les événements de tous les tokens ; sans `events` : tous les types,
+  y compris ceux ajoutés plus tard.
+  ```ts
+  exits: { function: "onExit", recovery: "replay",
+    trigger: { kind: "poolEvent", mint, events: ["migrate", "remove"] } },
+  ```
+  Les événements de pool sont gardés plusieurs heures côté service (20 000
+  au plus), contre une trentaine de secondes pour les trades : une livraison
+  longue ne les perd pas. `maxReplayEvents` compte les événements de
+  l'abonnement (pas les trades).
+  Délai : le fournisseur envoie la ligne 7 ms après son horodatage (médiane,
+  99 % sous 22 ms) ; le collecteur l'écrit au plus 1 s après réception, puis
+  token-api l'indexe (heure ouverte, `withEvents`) et la publie en 100 ms au
+  plus, et funrun la lit à son tour suivant (250 ms au plus). Soit environ
+  0,6 s en moyenne et 1,4 s au plus de la réception à la mise en file de la
+  livraison, hors démarrage de l'exécution (rejeu local :
+  `examples/live_latency.rs`).
 - Les livraisons d'**un même abonnement** sont traitées **une à la fois, dans
   l'ordre** : la suivante attend que la précédente soit finie, nouvelles
   tentatives et `continue` compris. Des abonnements différents, les travaux
   lancés à la main et les grilles tournent, eux, en parallèle (8 exécutions
   par compte).
+- `volume` **sans** `windowMs` : le volume cumulé depuis la création du token
+  franchit le seuil ; une seule fois par token.
+- `volume` **avec** `windowMs` (fenêtre glissante) : l'abonnement se déclenche
+  sur le trade qui fait passer le volume du token sur `(t − windowMs, t]`
+  (temps du fournisseur, par token et devise) d'**en dessous** du seuil à **au
+  moins** le seuil. Il se **réarme** quand le volume de la fenêtre redescend
+  sous le seuil (les trades anciens sortent de la fenêtre) : le trade suivant
+  qui le refait franchir déclenche de nouveau. Un volume qui reste au-dessus
+  ne redéclenche pas. L'événement ajoute `windowMs` et `windowQuoteRaw` (volume
+  de la fenêtre après ce trade). Exemple : seuil 10 SOL sur 60 s, trades de
+  4 SOL à 0, 20 et 40 s → déclenche à 40 s (12 SOL) ; plus rien jusqu'à ce que
+  la fenêtre retombe sous 10 SOL, puis un nouveau franchissement déclenche.
+- La fenêtre est tenue en mémoire par funrun, partagée par tous les
+  abonnements. Après un redémarrage de funrun, une perte du flux de marché
+  (`streamLosses`, trou de séquence) ou une fenêtre agrandie, elle ne
+  déclenche qu'une fois une fenêtre entière observée de nouveau, plus 30 s de
+  marge pour les horodatages en retard. Les trades de l'abonnement que la
+  fenêtre n'a pas pu juger (pendant ce temps, ou parce que l'abonnement a
+  plus de la plus grande fenêtre + 10 min de retard sur le flux) ne sont
+  jamais sautés en silence : ils donnent un événement
+  `{kind: "gap", reason: "window_not_observed", after, resumeAfter, missed}`
+  (un au plus par livraison). Un horodatage du fournisseur plus d'une minute
+  après sa réception est ramené à la réception + 1 min. Mémoire mesurée :
+  environ 29 Mio pour une heure de marché réelle (925 000 trades) avec
+  `windowMs` = 1 h ; plafond 4 millions de trades (~130 Mio, une heure plus
+  10 min au pic mesuré × 1,4), au-delà la fenêtre repart de zéro et le dit
+  par ces mêmes `gap`.
+- `priceVariation.factor` : 1,01 à 11, quatre décimales au plus ; les entiers
+  2 à 11 gardent le même sens. `rise` : prix final ≥ départ × facteur ;
+  `fall` : prix final ≤ départ ÷ facteur. Une baisse de 10 % est donc le
+  facteur 1/0,9 ≈ 1,1111 ; `priceFactor(20)` donne 1,2 (+20 %) et
+  `priceFactor(-10)` donne 1,1111 (−10 %, arrondi vers le bas pour qu'une
+  baisse d'exactement 10 % déclenche). Un petit facteur déclenche beaucoup :
+  ×1,01 global se déclenche sur presque tous les tokens actifs.
+- Le service de prix partage ses règles entre tous les abonnements
+  identiques : au plus **128 règles globales distinctes** et **4 096 règles
+  distinctes sur un token**, 16 384 baux ; au-delà, `price_rule_limit`
+  (statut `unavailable`).
 - `interval` : `{ kind: "interval", scheduledAt }`. Prix : `priceVariation`
   (`signal`), `priceStatus` (`status`) et des `gap` dédiés (`price_coverage`,
   `lease_recovery`…), comme dans les [signaux en direct](PRICE_SIGNALS_LIVE.md).
@@ -389,6 +767,464 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
   redéployer ou remplacer l'abonnement le réactive.
 - Les baux des abonnements de prix sont enregistrés : après un redémarrage du
   service, un bail encore valide ne produit pas de `gap` `lease_recovery`.
+
+## Stockage
+
+Trois espaces par **compte** (partagés par tous ses programmes), pour ce qui ne
+tient pas dans l'état : cache de résultats de backtests, fichiers
+intermédiaires, gros jeux de données, résultats à récupérer plus tard par HTTP.
+
+| Espace              | Taille max par compte | Durée de vie d'un objet             |
+| ------------------- | --------------------- | ----------------------------------- |
+| `ctx.storage.short` | 1 GiB                 | 24 h après sa **dernière écriture** |
+| `ctx.storage.long`  | 500 MiB               | 7 jours après sa dernière écriture  |
+| `ctx.storage.durable` | 50 MiB              | **jamais** (positions ouvertes, journal d'ordres) |
+
+Lire ne prolonge pas la durée de vie : réécrivez un objet pour le garder.
+Dans `durable`, rien n'expire : `expiresAt` vaut `null` et la réponse HTTP n'a
+pas d'en-tête `x-expires-at` ; supprimez vous-même ce qui ne sert plus.
+
+L'interface suit celle du stockage de Lakebed (`put`, `get`, `head`, `delete`,
+`list`, mêmes codes d'erreur), avec quelques aides en plus :
+
+```ts
+const area = ctx.storage.short;
+
+// put(key, body, { contentType, metadata, ifAbsent })
+await area.put(`bt/${mint}.csv`, csv, {
+  contentType: "text/csv",
+  metadata: { strategy: "momentum" },
+});
+const obj = await area.get(`bt/${mint}.csv`);   // { body, contentType, metadata, size, … } | null
+const head = await area.head(`bt/${mint}.csv`); // sans le contenu
+const part = await area.get("prices.bin", { offset: 0, length: 4096 }); // une plage
+const objects = await area.list("bt/", { maxObjects: 100 }); // [{ key, size, contentType, lastModified, expiresAt }]
+await area.delete("old");                     // ne fait rien si absent
+
+// Aides : JSON, texte, écriture morceau par morceau
+const hit = await area.getJSON(`cache/${key}`);
+await area.putJSON(`cache/${key}`, result);   // contentType application/json
+const w = await area.writer("dataset.csv", { contentType: "text/csv" });
+for (const part of parts) await w.write(part);
+await w.close();                              // visible seulement ici
+
+const u = await area.usage(); // usedBytes, committedBytes, reservedBytes, uncertainBytes, deletingBytes, quotaBytes…
+```
+
+- **Clés** : 1 à 512 octets UTF-8, sans caractère de contrôle. `/` n'est qu'un
+  caractère (pratique pour les préfixes) : une clé n'est jamais un chemin de
+  fichier. `list` rend un tableau avec en plus `cursor` et `truncated` : page
+  suivante avec `{ after: page.cursor }` (`cursor` vaut `null` à la fin).
+- **Ce qui compte dans le quota** : chaque objet compte au moins 4 KiB, plus
+  sa clé et ses métadonnées (un objet vide n'est pas gratuit). Au plus
+  100 000 objets par espace ; au-delà, `quota_exceeded`.
+- **Contenu** : 64 MiB au plus par objet, envoyé par morceaux de 4 MiB.
+  `contentType` vaut `text/plain` pour une chaîne, sinon
+  `application/octet-stream`. Les exécutables, le HTML et les scripts sont
+  refusés (`blocked_type`), par type déclaré ou par leurs premiers octets.
+- **Métadonnées** : 16 entrées au plus ; noms `a-z`, `0-9`, `-` ; valeurs en
+  ASCII imprimable (1024 caractères), 4 KiB en tout. Servies par HTTP en
+  en-têtes `x-meta-<nom>`.
+- **`ifAbsent: true`** : échoue (`already_exists`) si la clé existe déjà.
+- **`ifMatch: etag`** (sur `put` et `delete`) : n'écrit ou ne supprime que si
+  l'objet a encore cet `etag` (`"*"` : n'importe quel objet existant), sinon
+  `precondition_failed`. La vérification se fait dans la même opération que
+  l'écriture : de deux exécutions qui ont lu le même `etag`, une seule passe.
+
+  ```ts
+  const d = ctx.storage.durable;
+  const pos = await d.get("positions");
+  const next = update(pos ? JSON.parse(new TextDecoder().decode(pos.body)) : {});
+  await d.putJSON("positions", next, pos ? { ifMatch: pos.etag } : { ifAbsent: true });
+  ```
+- **Immédiat** : une écriture est visible tout de suite par les autres
+  exécutions et par HTTP, et n'est **pas** annulée si l'exécution échoue
+  ensuite (contrairement à `ctx.state`). Deux écritures de la même clé : la
+  dernière gagne.
+- **Quotas** : une écriture qui ferait dépasser l'espace échoue avec
+  `quota_exceeded`, même quand plusieurs exécutions écrivent en même temps ;
+  rien n'est écrit. Remplacer un objet ne compte que la différence. Les
+  envois en cours comptent dès leur début (`usage().reservedBytes`,
+  `uncertainBytes`), comme dans le registre de Lakebed.
+- **Par exécution** : 1 GiB lu + écrit (`io_limit`), 4 `writer()` ouverts
+  (`upload_limit`) ; chaque morceau de 4 MiB est un appel `ctx`.
+- **Par compte** : 64 MiB/s lus + écrits, fonctions et HTTP ensemble ; au-delà
+  les appels attendent leur tour (5 s au plus, sinon `storage_rate_limited`,
+  à réessayer). Le temps compté dans `storageMs` est le travail (disque,
+  encodage base64), pas cette attente. `get(clé, { length: 0 })` ne lit rien
+  (l'en-tête seul).
+- **Serveur plein** : le stockage de tous les comptes a un plafond (50 Go par
+  défaut). `short` et `long` s'arrêtent 5 Go avant : `durable` (positions,
+  journaux) reste écrivable. Plein : `unavailable`. Lire un objet
+  entier le met en mémoire (256 MiB par exécution) : lisez les très gros
+  objets par plages. Objet réécrit pendant une lecture en plusieurs
+  morceaux : `value_changed`, relisez.
+
+### Par HTTP
+
+Les mêmes objets se lisent et s'écrivent avec la clé d'API, sans WebSocket :
+une fonction range ses résultats, vous les récupérez quand vous voulez. Mêmes
+quotas et même compte que `/v1/functions/*` (il faut les fonctions activées).
+Chaque requête compte 1 dans le quota de la clé, **plus 1 par Mio entier**
+transféré (envoyé par `PUT` et reçu par `GET`, arrondi vers le bas) : un
+objet de 10 Kio coûte 1 requête, un de 5,5 Mio en coûte 6.
+
+| Requête                                                     | Effet                                                      |
+| ----------------------------------------------------------- | ---------------------------------------------------------- |
+| `GET /v1/functions/storage/{espace}/{clé}`                   | le contenu (`Range`, `If-None-Match` acceptés)              |
+| `HEAD /v1/functions/storage/{espace}/{clé}`                  | les en-têtes seuls                                          |
+| `PUT /v1/functions/storage/{espace}/{clé}`                   | range le corps (`content-length` obligatoire, ≤ 64 MiB)     |
+| `DELETE /v1/functions/storage/{espace}/{clé}`                | supprime (204, même si absent)                              |
+| `GET /v1/functions/storage/{espace}?prefix=&cursor=&limit=`  | `{ objects, cursor }` (passez `cursor` pour la suite)       |
+| `GET /v1/functions/storage/usage`                           | l'usage des trois espaces                                   |
+
+Au plus 4 requêtes de stockage d'un compte en même temps (429
+`storage_busy` au-delà : attendez qu'une finisse). Un envoi ou un
+téléchargement plus lent que 64 KiB/s après ses 10 premières secondes est
+coupé, comme un client qui ne lit plus pendant 30 s.
+
+```sh
+# Résultat rangé par une fonction
+curl -H "authorization: Bearer $ZYRK_API_KEY" \
+  https://api.example/v1/functions/storage/short/bt/run-42.csv -o run-42.csv
+
+# Un jeu de données pour une fonction
+curl -X PUT -H "authorization: Bearer $ZYRK_API_KEY" \
+  -H "content-type: text/csv" -H "x-meta-source: export" \
+  --data-binary @prices.csv \
+  https://api.example/v1/functions/storage/long/in/prices.csv
+```
+
+Réponses d'un `GET` : `content-type`, `content-length`, `etag`,
+`last-modified`, `x-expires-at` (ISO 8601), `x-meta-*`, `accept-ranges`
+(206 et `content-range` avec `Range`, 304 si `If-None-Match` correspond).
+`{espace}` : `short`, `long` ou `durable`. Le HTML, le JavaScript et le XML
+(SVG compris) sont toujours servis en téléchargement (`content-disposition:
+attachment`), jamais affichés. Sur `PUT`, `If-None-Match` n'accepte que `*`
+(400 sinon). `PUT` avec `If-None-Match: *` =
+`ifAbsent` ; `PUT` ou `DELETE` avec `If-Match: "<etag>"` = `ifMatch` (412
+`precondition_failed` si l'objet a changé ou n'existe pas). Erreurs : `{ "error": { kind,
+code, message } }` avec le statut du code (table ci-dessous). Une clé dont un
+morceau entre `/` est vide, `.` ou `..` ne passe pas dans une URL (refusée en
+`400 invalid_request`) : elle reste utilisable depuis les fonctions. Dans le client du SDK :
+`new FunctionsClient(config).storage("short").get(key)` (et `head`, `put`,
+`delete`, `list`, `usage`).
+
+| Code             | Statut HTTP | Quand                                                     |
+| ---------------- | ----------- | --------------------------------------------------------- |
+| `quota_exceeded` | 413         | espace `short`/`long` du compte plein                     |
+| `too_large`      | 413         | objet > 64 MiB                                            |
+| `not_found`      | 404         | aucun objet (HTTP ; en fonction, `get`/`head` rendent `null`) |
+| `invalid_request`| 400         | clé, métadonnées, plage ou corps refusés                  |
+| `forbidden`      | 403         | fonctions désactivées pour le compte                      |
+| `unavailable`    | 503         | stockage indisponible, plein, ou désactivé sur ce serveur |
+| `blocked_type`   | 415         | exécutable, HTML ou script                                |
+| `already_exists` | 409         | `ifAbsent` et la clé existe                               |
+| `value_changed`  | 409         | objet réécrit pendant une lecture en morceaux             |
+| `io_limit`       | 429         | plus de 1 GiB lu + écrit par l'exécution                  |
+| `upload_limit`   | 429         | plus de 4 `writer()` ouverts                              |
+| `precondition_failed` | 412    | `ifMatch` / `If-Match` : l'objet a changé ou n'existe pas |
+| `storage_rate_limited` | 429   | plus de 64 MiB/s lus + écrits par le compte (réessayer)   |
+| `storage_busy`   | 429         | plus de 4 requêtes HTTP de stockage du compte à la fois  |
+## Rejouer l'historique (replay)
+
+Un **replay** envoie à une fonction les événements passés (trades, volumes,
+événements de pool, signaux de prix, intervalles), **dans le format exact des
+livraisons en direct** : le même code sert aux tests et au direct.
+
+```ts
+// Depuis un client (passerelle : POST /v1/functions/programs/{p}/replay)
+const r = await client.replay("bot", {
+  subscription: { function: "onTrades", trigger: { kind: "trade", mint } },
+  sinceMs: Date.parse("2026-11-07T04:00:00Z"),
+  untilMs: Date.parse("2026-11-07T06:00:00Z"),
+  speed: "max",
+  // batchSize: 1000,                       // facultatif : lots plus gros que le direct
+  // keepStorage: { to: "long" },           // facultatif : garder ce que le replay a stocké
+});
+// Les emits et les résultats arrivent en direct : lisez-les pendant le replay.
+let after = 0;
+for (;;) {
+  const items = await client.replayEmits(r.id, after); // libère tout jusqu'à `after`
+  for (const item of items) after = item.seq;           // { kind: "emitted" | "execution", … }
+  const status = await client.replayStatus(r.id);       // statut, progression, usage
+  if (status.status !== "running" && items.length === 0) break;
+  await new Promise((ok) => setTimeout(ok, 500));
+}
+await client.cancelReplay(r.id);
+
+// Depuis une fonction (pas depuis un replay)
+await ctx.subscriptions.replay({ subscription, mints: [a, b], sinceMs, untilMs });
+```
+
+Routes funrun (préfixe `/v1/functions` côté passerelle) : `POST
+programs/{p}/replay` (202, l'enregistrement), `GET programs/{p}/replays`,
+`GET replays`, `GET replays/{id}`, `POST replays/{id}/cancel`, `GET
+replays/{id}/executions?after=N` (exécutions encore en cours en mode
+travaux), `GET replays/{id}/emits?after_seq=N` (le flux direct, ci-dessous).
+
+**Résultats en direct (rien n'est gardé 24 h).** Les `ctx.emit` et le
+résultat de chaque livraison ne sont **pas** stockés : ils vous sont envoyés
+pendant le replay, comme le flux d'un abonnement en direct, par `GET
+replays/{id}/emits?after_seq=N` (200 éléments au plus par appel). Chaque
+élément a un `seq` (1, 2, 3…), dans l'ordre où les choses se sont passées :
+`{ seq, kind: "emitted", executionId, function, attempt, createdAt, data }`
+pour un `ctx.emit`, puis `{ seq, kind: "execution", execution: { id, status,
+result, error, logs, usage, … } }` pour le résultat de la livraison. Lire
+après `N` **libère** les éléments 1 à N : repassez le dernier `seq` reçu. Ce
+qui attend d'être lu est borné (16 Mio par replay, 32 Mio par compte,
+`FUNRUN_REPLAY_FEED_*`) : au-delà, le replay **se met en pause** (sa place
+d'exécution est rendue) jusqu'à ce que vous lisiez ; sans lecture pendant
+2 min, il échoue avec `replay_feed_full`. Un replay fini garde ses éléments
+non lus 15 min (moins si un autre replay du compte a besoin de la place).
+Seul l'enregistrement du replay (statut, progression, usage, erreur,
+`keptStorage`) est gardé, 24 h.
+
+**Durée.** Un replay dure **30 minutes au plus** en temps réel, attentes
+comprises (préparation de l'historique, pause du flux) :
+`replay_duration_limit` au-delà (`FUNRUN_REPLAY_MAX_DURATION_MS`). Découpez
+les longues fenêtres. Une place de replay n'est donc jamais gardée plus
+longtemps par un replay inactif.
+
+**Portée.** `subscription` est la même spécification qu'un abonnement
+(`recovery` facultatif, ignoré). Un trigger avec `mint` lit ce token ; sans
+`mint`, `mints` (1 à 100 tokens) les lit tous **fusionnés dans un seul ordre** ;
+sans l'un ni l'autre, **tous les tokens** (fenêtre d'1 h au plus). Un `trade`
+avec `wallet` sans `mint` lit tous les tokens puis filtre le trader.
+`interval` ne lit rien : il avance sur l'horloge simulée.
+
+**Ordre.** Fichier d'heure par fichier d'heure ; dans une heure, l'ordre réel
+on-chain `(slot, txIndex, eventIndex)` de `order.t2` ; les événements de pool
+après les trades de leur ligne, comme en direct. Une heure sans `order.t2`
+courant, ou une opération sans position connue, reste dans l'ordre du
+fournisseur et l'événement porte **`orderFallback: true`** (compté dans
+`progress.orderFallbacks`). Mesuré sur une heure réelle ordonnée : 832 535
+événements, 0 hors ordre, 1 sans position.
+
+**Livraisons.** Comme en direct : `{ kind: "events", subscription, events }`,
+32 événements au plus (`interval` : un tick par livraison, comme en direct
+quand il est à l'heure), une livraison à la fois (la suivante attend que la
+précédente et ses suites soient finies), `publishSeq` propre au replay
+(1, 2, 3…). Seul ajout : `replay: { id, delivery, clockMs, sinceMs, untilMs,
+simulated: true }`. Les trous deviennent des `gap` à leur place :
+`history_gap` (trou de collecte), `retention` (avant la rétention),
+`not_sealed` (heure pas encore scellée), avec `fromMs`/`toMs`. Les
+déclencheurs sont **ceux du direct** (même classement, même fenêtre glissante
+de `volume`, qui repart après un `gap` comme après une perte en direct ; même
+moteur de prix pour `priceVariation`, recréé pour le replay).
+
+**Lots plus gros (`batchSize`, facultatif).** `batchSize: N` (1 à 1 000)
+livre jusqu'à N événements par livraison au lieu de 32 : même ordre, mêmes
+`gap`, mêmes objets, seulement coupés en lots plus longs (le direct n'envoie
+jamais plus de 32 événements). Les limites qui suivent le nombre
+d'événements sont multipliées par k = ⌈N / 32⌉ pour ces livraisons :
+arguments (128 Kio × k), sortie (résultat, logs, `emit` : 64 Kio × k) et
+opérations `ctx` (10 000 × k) ; le CPU, la durée et la mémoire d'une
+exécution restent ceux du direct (une fonction lourde doit garder des lots
+plus petits). Pas pour `interval` (un tick par livraison). Sans `batchSize`, les lots sont ceux du direct. Le lanceur local
+accepte la même option (`runner.replay({ …, batchSize })`).
+
+*Quand l'utiliser.* Pour un replay long ou sur beaucoup de tokens, quand la
+vitesse compte, avec une fonction qui traite chaque événement vite et
+indépendamment des autres. Gain mesuré : jusqu'à ~2× plus rapide que les lots
+par défaut (tous les tokens × 1 h, fonction « copie » : 108 s → 53 s avec
+`batchSize: 1000` ; voir *Coût mesuré* plus bas). Le compromis : le CPU
+(10 s), la durée (60 s) et la mémoire (256 MiB) **par livraison** restent ceux
+du direct, alors qu'une livraison porte k fois plus d'événements ; une
+fonction lourde (lectures `ctx.data.*`, calcul par événement) garde donc des
+lots plus petits, ou ceux par défaut. Les décisions sont identiques quelle que
+soit la taille des lots (mêmes événements, même ordre, même état) : seul le
+découpage en livraisons change.
+
+**Exécution.** Le pilote du replay exécute lui-même ses livraisons, une à la
+fois, dans une des places de replay du compte (voir les quotas), sans passer
+par la file d'attente : chaque livraison reste une exécution ordinaire
+(nouveau contexte, mêmes limites, même budget, mêmes nouvelles tentatives
+sur une panne d'infrastructure, même échec définitif), mais son état
+(`ctx.state` du replay), ses `ctx.emit` et son résultat sont gardés en
+mémoire et écrits **par lots**, au plus toutes les secondes (ou toutes les
+1 024 livraisons) et à la fin. L'identifiant d'exécution d'une livraison est
+dérivé du replay et de son numéro. Si une livraison appelle
+`ctx.jobs.start`, `ctx.jobs.wait` ou `ctx.jobs.result`, qui ont besoin
+d'exécutions enregistrées, cette tentative s'arrête sans rien valider (ses
+`emit` sont retirés), l'état et les livraisons précédentes sont écrits, et
+la livraison est **relancée comme travail en file** ; le replay continue
+ainsi jusqu'à la fin (plus lentement, une écriture par livraison).
+
+**Ce qui diffère du direct.**
+
+- Horloge simulée : `replay.clockMs` est l'horloge du dernier événement de la
+  livraison ; `deliveryNow(delivery)` la donne (et `Date.now()` en direct).
+  `Date.now()` reste l'heure réelle dans un replay. L'horloge **ne recule
+  jamais** : dans l'ordre on-chain, les horodatages du fournisseur ne sont pas
+  toujours croissants, l'horloge d'un événement est donc la plus petite heure
+  des événements qui le suivent dans la page (500 événements). Les `gap` sont
+  placés sur cette horloge : jamais avant un événement plus ancien qu'eux
+  dans la page.
+- `ctx.data.*` (`tokenTotals`, `tokenInfo`, `tokenTrades`…) lit l'historique
+  **d'aujourd'hui**, pas l'état à l'heure simulée : un total ou une
+  métadonnée lus pendant un replay incluent ce qui s'est passé après
+  `clockMs`. Pour une lecture « à l'époque », bornez vos lectures avec
+  `untilMs: delivery.replay.clockMs` (`tokenTrades`, `walletTrades`).
+- `time.receivedMs` est la réception d'origine ; la latence n'a pas de sens
+  (livraison aussi vite que possible, `speed: "max"` seul).
+- `signalEligible` vaut toujours `true`. `cumulativeQuoteRawAfter` /
+  `sinceCreationComplete` (volume depuis la création) ne sont connus que pour
+  les tokens **créés dans la fenêtre** (comme le direct ne les connaît que pour
+  les tokens créés depuis son démarrage) ; un `gap` les rend incomplets.
+- `priceVariation` : le moteur démarre au début de la fenêtre et se « chauffe »
+  `durationMs` avant le premier signal ; pas d'événement `priceStatus` ;
+  fenêtre de 6 h au plus, **tokens nommés** (`mint` ou `mints`, 100 au plus :
+  pas de replay de prix sur tous les tokens). La réception simulée est
+  l'horodatage.
+- Heures scellées seulement : l'heure ouverte n'est pas rejouée (`not_sealed`).
+- Envois groupés : `/emits`, `progress` et `usage` avancent par lots (au plus
+  une seconde de retard) ; un redémarrage arrête le replay
+  (`service_restarted`), annule ses travaux en file et efface son brouillon.
+  Si le dernier lot ne peut pas être enregistré, le replay est `failed` (pas
+  `succeeded`) ; les mesures du compte sont enregistrées à part, avant le
+  contrôle de `stateVersion`, et ne se perdent pas.
+- Une livraison n'occupe pas la file d'attente du compte : `service_capacity`
+  (file pleine) ne la retarde pas ; elle attend une place d'exécution.
+- Une livraison qui passe en file (premier `ctx.jobs.start`, `wait` ou
+  `result`) refait son début : ce qu'elle a écrit dans `ctx.storage` avant cet
+  appel est écrit deux fois (dans le brouillon), et son CPU compte deux fois
+  dans les mesures du compte, mais pas dans le budget du workflow (la
+  tentative abandonnée n'y compte pas). En mode travaux, la livraison garde
+  ses limites × ⌈batchSize / 32⌉ ; ses sous-travaux ont celles du direct.
+  Les exécutions finies d'une livraison quittent la base pour le flux : un
+  `ctx.jobs.result` d'une livraison suivante sur elles répond
+  `execution_not_found`.
+- Un changement de `stateVersion` du programme arrête le replay
+  (`state_version_changed`) au prochain lot d'écritures, pas sur la livraison
+  qui suit le déploiement.
+
+**Stockage du replay.** `ctx.storage` (les trois espaces) lit et écrit
+pendant un replay dans un **espace brouillon propre au replay** : vide au
+départ, jamais les vrais objets du compte (rien n'y est lu ni modifié). Ce
+brouillon compte dans le quota `short` du compte (1 Gio, avec les objets
+`short` du compte) tant que le replay tourne, puis il est **effacé à la fin**
+(et au redémarrage du service). Pour garder ce que le replay a produit :
+`keepStorage: { to: "long" | "durable", from?: "short" | "long" | "durable",
+keys?: [clés] }` copie, à la fin d'un replay réussi, les objets de l'espace
+`from` du brouillon (par défaut le même nom que `to`), ou seulement `keys`
+(1 000 au plus), vers l'espace `to` du compte, dans son quota habituel. Si
+tout ne tient pas, **rien** n'est copié : l'enregistrement porte
+`keptStorage: { copied: false, error: { code: "quota_exceeded", … } }` (sinon
+`{ copied: true, objects, bytes }`) ; le replay reste `succeeded`.
+
+**Isolation.** Un replay ne déclenche **aucun webhook** (`ctx.webhook.send`
+fait les mêmes vérifications qu'en direct puis répond `{ id: null, seq: null,
+dropped: true, replayed: true }` ; pas d'alerte d'échec) et n'écrit **rien sur
+le flux du compte** (`/v1/events`) : ses `ctx.emit` et les statuts de ses
+exécutions restent dans le replay (son flux `/emits`). `ctx.state` lit et
+écrit une **copie isolée qui démarre vide** (état propre au replay, supprimé
+24 h après sa fin) : deux replays de la même fenêtre donnent les mêmes
+livraisons, et l'état réel n'est jamais lu ni modifié. `ctx.subscriptions.set`,
+`remove` et `replay` y échouent (`replay_isolated`). Les sous-travaux
+(`ctx.jobs.start`, `continue`, `onComplete`) héritent du replay.
+
+Les sous-travaux d'un replay ne voient que les exécutions de ce replay :
+`ctx.jobs.result`/`wait` sur une exécution en direct (ou d'un autre replay)
+répond `execution_not_found`, et inversement.
+
+**Annulation.** `cancel` passe le replay à `cancelling` et annule ses
+exécutions ; il garde sa place dans les quotas tant que son pilote n'est pas
+réellement arrêté (au plus une page d'historique en cours), puis `cancelled`.
+L'annulation arrête aussi la livraison en cours. L'annulation et le budget de
+lecture sont vérifiés avant chaque page d'historique (la page suivante est lue
+pendant les livraisons) et entre ses nouvelles tentatives, le budget CPU et de
+lecture avant chaque livraison.
+
+**Erreurs.** Une livraison qui échoue définitivement arrête le replay
+(`delivery_failed`, comme le direct met l'abonnement en pause). Un redémarrage
+de funrun arrête les replays en cours (`service_restarted`) : les relancer.
+
+**Quotas (réglables, valeurs par défaut).**
+
+| Réglage | Défaut | Variable |
+| --- | --- | --- |
+| replays en cours par compte | 2 | `FUNRUN_REPLAY_CONCURRENT` |
+| replays en cours, tous comptes | 3 | `FUNRUN_REPLAY_GLOBAL` |
+| exécutions en parallèle de tous les replays d'un compte (livraisons et sous-travaux) | 2 | `FUNRUN_REPLAY_PARALLEL` |
+| attente de préparation de l'historique, par page | 30 min | `FUNRUN_REPLAY_SOURCE_WAIT_MS` |
+| fenêtre (token ou liste) | 24 h | `FUNRUN_REPLAY_MAX_WINDOW_MS` |
+| fenêtre tous tokens | 1 h | `FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS` |
+| tokens de `mints` | 100 | `FUNRUN_REPLAY_MAX_MINTS` |
+| CPU des exécutions d'un replay | 10 min | `FUNRUN_REPLAY_CPU_MS` |
+| lectures d'un replay (historique rejoué + lectures des fonctions) | 8 Gio | `FUNRUN_REPLAY_READ_MB` |
+| livraisons d'un replay | 250 000 | `FUNRUN_REPLAY_MAX_DELIVERIES` |
+| événements livrés par un replay (hors `gap`) | 10 000 000 | `FUNRUN_REPLAY_MAX_EVENTS` |
+| durée réelle d'un replay, attentes comprises | 30 min | `FUNRUN_REPLAY_MAX_DURATION_MS` |
+| emits et résultats en attente de lecture : par replay, par compte | 16 Mio, 32 Mio | `FUNRUN_REPLAY_FEED_MB`, `FUNRUN_REPLAY_FEED_ACCOUNT_MB` |
+| attente d'une lecture avant `replay_feed_full` | 2 min | `FUNRUN_REPLAY_FEED_WAIT_MS` |
+
+Pas de limite par jour : un compte relance autant de replays qu'il veut, au
+plus 2 à la fois (3 au total sur le service).
+
+Le CPU et les lectures des exécutions d'un replay comptent dans les mesures du
+compte (`/v1/measurements`) comme toute exécution, l'historique rejoué aussi
+(`readBytes`). Chaque livraison est une exécution ordinaire (budget par
+exécution). Toutes les exécutions des replays d'un compte, sous-travaux
+compris, partagent `FUNRUN_REPLAY_PARALLEL` (2) des 8 places du compte : il en
+reste toujours au moins 6 au direct. Un replay garde sa place d'une
+livraison à la suivante tant que l'historique est prêt, et la rend quand il
+attend token-api. Les vraies bornes d'un long replay sont son CPU (10 min) et
+ses lectures (8 Gio, soit ~4,5 millions d'événements réels de ~1,9 Ko) ; les
+plafonds de livraisons et d'événements bornent le travail fixe par livraison
+et par événement (de l'ordre de la minute à la vitesse mesurée ci-dessous).
+
+**Coût mesuré** (heure réelle 2026-11-07 04:00, 812 567 lignes, `order.t2`
+calculé ; 12 cœurs). Lecture (token-api, `examples/replay_cost.rs`) :
+
+| Portée | Événements | Durée | Événements/s | Heures simulées/min |
+| --- | --- | --- | --- | --- |
+| 1 token actif | 21 464 | 2,1 s | 10 240 | 28,6 |
+| 100 tokens les plus actifs | 571 007 | 76 s | 7 490 | 0,8 |
+| tous les tokens | 832 535 | 241 s | 3 450 | 0,25 |
+
+Livraison (funrun, vrai bac à sable, vraies heures du 2026-11-06/07 lues
+d'avance depuis token-api, `crates/funrun/tests/replay_bench.rs` ; fonction
+vide, ou « copie » : état par token, une décision `emit` par achat suivi ;
+12 cœurs) :
+
+| Portée | Événements | vide, lots de 32 | copie, lots de 32 | vide, `batchSize: 1000` | copie, `batchSize: 1000` |
+| --- | --- | --- | --- | --- | --- |
+| 1 token actif × 24 h | 53 985 | 3,3 s (16 500/s) | 3,6 s (15 200/s) | 2,3 s (23 400/s) | 2,3 s (23 900/s) |
+| 100 tokens × 1 h | 570 907 | 35 s (16 500/s) | 67 s (8 600/s) | 27 s (21 300/s) | 44 s (13 000/s) |
+| tous les tokens × 1 h | 830 991 | 57 s (14 500/s) | 108 s (7 700/s) | 38 s (22 100/s) | 53 s (15 800/s) |
+
+Un replay en cours occupe environ 1 cœur du service (lecture JSON des pages,
+classement, envoi) et 0,8 cœur du bac à sable du compte. Un événement réel
+pèse ~1,9 Ko de JSON : le coût restant est surtout le JSON (pages lues,
+arguments envoyés au bac à sable, `JSON.parse` dans la fonction) et, par
+livraison, un contexte neuf (~1 ms). Sur une heure jamais préparée, la
+lecture côté token-api (tableau précédent, préparation comprise) devient la
+limite pour 100 tokens et tous les tokens. Préparer une
+heure de tous les tokens lit ~1 400 blocs (l'heure et ses deux voisines, qui
+peuvent contenir des lignes de la fenêtre) en ~200 s sur un cœur, écrit
+~140 Mo de fichiers temporaires compressés et tient sous ~300 Mo de mémoire.
+Une heure préparée sert à toutes les fenêtres et pages qui la lisent (12
+heures gardées par défaut). token-api prépare **à part**, sur ses propres
+threads de replay (1 par défaut), jamais sur ceux qui servent les lectures :
+une requête de replay n'attend jamais une préparation, elle reçoit « revenez
+dans N ms » et funrun réessaie sans occuper token-api (voir `docs/API.md`). Un
+replay « tous tokens » occupe donc au plus un cœur de token-api et fait
+attendre les préparations des autres replays, pas les lectures en direct.
+
+**Alignement avec le lanceur local (`feat/funrun-local-runner`).** Le lanceur
+local doit produire les mêmes livraisons à partir des données exportées :
+mêmes objets d'événement (opération JSON de l'API, `id` = `hour:line:op`,
+`publishSeq` 1, 2, 3… propre au replay), même ordre (heure par heure, chain
+order puis ordre fournisseur, événement de pool en `op` 65535 après les trades
+de sa ligne), mêmes lots (32, ou `batchSize`), mêmes `gap` (`history_gap`, `retention`,
+`not_sealed`, `fromMs`/`toMs`), même champ `replay` (`clockMs` = heure du
+dernier événement) et `orderFallback`, même règle du volume depuis la création
+(connu seulement pour les tokens créés dans la fenêtre) et état isolé qui
+démarre vide. À la fusion : partager `classify_market` (funrun) ou en
+reproduire les règles, et vérifier sur une même heure exportée que les deux
+donnent des livraisons identiques (le test `replays_deliver_in_order_batched_and_deterministically`
+sert de référence de format).
 
 ## État, versions et migrations
 
@@ -435,6 +1271,7 @@ code, jamais le message (qui peut changer). Codes actuels :
 | `unknown_function`                                                                                 | `jobs.start`/`invoke` vers une fonction inexistante | corriger le nom                               |
 | `execution_not_found`                                                                              | `jobs.result`/`wait` sur un id inconnu ou expiré    |                                               |
 | `state_value_too_large`                                                                            | valeur d'état > 1 MiB                               | découper                                      |
+| codes du [stockage](#stockage)                                                                     | voir la table du stockage                           |                                               |
 | `state_too_large`                                                                                  | état total > 32 MiB                                 | supprimer des clés                            |
 | `child_execution_limit`                                                                            | plus de 32 travaux lancés, ou profondeur 16         | regrouper                                     |
 | `child_mismatch`                                                                                   | rang de `jobs.start` réutilisé autrement            | même ordre et mêmes appels                    |
@@ -444,6 +1281,7 @@ code, jamais le message (qui peut changer). Codes actuels :
 | `price_subscription_limit`                                                                         | plus de 8 abonnements de prix                       |                                               |
 | `output_limit`                                                                                     | résultat + logs + emits > 64 KiB                    | réduire la sortie                             |
 | `read_limit`                                                                                       | plus de 256 MiB d'historique lu                     | lire moins, ou `continue`                     |
+| `read_time_limit`                                                                                  | plus de 30 s passées à servir les lectures          | lire moins, ou `continue`                     |
 | `op_limit` / `rpc_limit`                                                                           | plus de 10 000 appels `ctx`                         | regrouper                                     |
 | `query_work_limit`                                                                                 | `volumeSearch`/`tokenTotals` trop coûteux           | fenêtre plus courte                           |
 | `invalid_parameter`, `invalid_limit`, `invalid_amount`, `invalid_cursor`, `usd_volume_unavailable` | paramètre refusé par `volumeSearch`                 | corriger les paramètres                       |
@@ -483,7 +1321,8 @@ Une exécution échouée porte `error: { kind, code, message }` :
 Une nouvelle tentative recommence la fonction depuis le début (ses travaux déjà
 lancés sont retrouvés, voir [Travaux parallèles](#travaux-parallèles)).
 
-Codes posés par le service : `cpu_limit`, `wall_limit`, `execution_timeout`,
+Codes posés par le service : `cpu_limit`, `read_time_limit`, `wall_limit`,
+`execution_timeout`, `workflow_budget_exhausted`,
 `memory_limit`, `stack_limit`, `input_limit`, `output_limit` (limit) ;
 `program_error`, `invalid_program`, `invalid_manifest`,
 `sdk_version_unsupported`, `unknown_function`, `unawaited_operation`,
@@ -508,14 +1347,15 @@ code 1.
 ## Limites
 
 Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
-`@johannc-dev/zyrk/limits` (`execLimits`, `accountLimits`).
+`@johannc-dev/zyrk/limits` (`execLimits`, `accountLimits`, `storageLimits`).
 
 | Ressource                  | Limite                                                |
 | -------------------------- | ----------------------------------------------------- |
-| CPU d'une exécution        | 10 s de temps CPU réel (pas un compte d'instructions) |
+| CPU d'une exécution        | 10 s de temps CPU réel (pas un compte d'instructions), lectures d'historique non comprises |
+| Temps de lecture           | 30 s par exécution, 180 s par workflow (CPU passé par le service à servir `ctx.data.*`) |
 | Durée d'une exécution      | 60 s, attentes comprises (`jobs.wait`, appels `ctx`)  |
 | Mémoire JavaScript         | 256 MiB                                               |
-| Arguments                  | 32 KiB                                                |
+| Arguments                  | 32 KiB (appel direct, travail) ; 128 KiB par livraison d'événements, direct ou replay (32 vrais trades ≈ 64 Ko ; × ⌈`batchSize`/32⌉ en replay) |
 | Résultat + logs + emits    | 64 KiB par exécution                                  |
 | Historique lu              | 256 MiB par exécution, 1 GiB par workflow             |
 | Appels `ctx` hors lectures | 10 000 par exécution                                  |
@@ -524,8 +1364,9 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | Mémoire du processus       | 2 GiB résidents pour le processus du compte           |
 | File                       | 1 000 travaux actifs par compte                       |
 | Travaux lancés             | 32 par exécution, profondeur 16                       |
-| Budget d'un workflow       | 60 s de CPU, 1 GiB lu, 256 tentatives                 |
+| Budget d'un workflow       | 60 s de CPU, 1 GiB lu, 180 s de lecture, 256 tentatives (chaque exécution en réserve une part, voir [Travaux parallèles](#travaux-parallèles)) |
 | État                       | **32 MiB par programme, 1 MiB par valeur**            |
+| Stockage                   | `short` 1 GiB (24 h), `long` 500 MiB (7 jours), `durable` 50 MiB (sans expiration) par compte ; 64 MiB par objet ; 1 GiB lu + écrit par exécution |
 | Bundle                     | 1 MiB                                                 |
 | Programmes                 | 32 par compte, 32 MiB de code stocké                  |
 | Abonnements                | 64 par programme, 8 abonnements de prix par compte    |
@@ -534,7 +1375,171 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | Nouvelles tentatives       | 3 au total, seulement pour `infrastructure`           |
 
 Ce sont des garde-fous, pas des offres commerciales. `GET /v1/functions/measurements`
-(`zyrk measurements`) donne la consommation par jour.
+(`zyrk measurements`) donne la consommation par jour (`cpuMs`, `readMs`,
+`wallMs`, `readBytes`, `outputBytes`, `storageReadBytes`, `storageWrittenBytes`).
+
+**CPU et lectures.** Lire l'historique (`walletTrades`, `tokenTrades`,
+`tokenTotals`, `volumeSearch`) coûte surtout au service : décompresser les
+blocs d'une heure d'un wallet actif prend environ 60 ms. Ce temps n'est **pas**
+compté dans le CPU de l'exécution (`cpuMs`, limite de 10 s) mais à part, dans
+`readMs` (limite de 30 s par exécution et 180 s par workflow) : lire 7 jours
+d'un wallet actif ne fait plus échouer une fonction dont le code ne prend que
+quelques centaines de millisecondes. Au-delà de 30 s, l'exécution s'arrête
+avec `read_time_limit` (`limit`) ; une lecture déjà commencée se termine
+d'abord. La durée (60 s) borne toujours le tout.
+
+## Webhooks
+
+Un programme peut pousser une décision vers votre bot **tout de suite**, sans
+que le bot interroge l'API (et sans consommer ses 60 requêtes/minute) :
+
+```ts
+async onTrade(ctx, args) {
+  if (shouldBuy(args)) await ctx.webhook.send({ action: "buy", mint: args.mint });
+}
+```
+
+`ctx.webhook.send(payload)` met le message en file **dès l'appel** (pas à la fin
+de l'exécution) et répond `{ id, seq }`. Le sandbox reste sans réseau : funrun
+écrit le message dans sa base SQLite, et c'est le gateway (hors du réseau
+interne) qui fait l'appel HTTP sortant.
+
+### Configurer
+
+```sh
+zyrk webhook set https://bot.example.com/zyrk --events failed,limit   # affiche le secret une seule fois
+zyrk webhook test          # message de test
+zyrk webhook deliveries    # dernières tentatives, en attente, échecs
+zyrk webhook rotate        # nouveau secret ; l'ancien reste valable 24 h (refusé pendant ces 24 h sans --force)
+zyrk webhook get | delete
+```
+
+Ou en HTTP, avec la clé d'API : `PUT /v1/functions/webhook`
+`{url, events?, enabled?}`, `GET /v1/functions/webhook`,
+`DELETE /v1/functions/webhook`, `POST /v1/functions/webhook/rotate`
+`{keepPreviousMs?, force?}`, `POST /v1/functions/webhook/test`,
+`GET /v1/functions/webhook/deliveries?limit=50`.
+
+- `url` : `https://` et un nom d'hôte (pas d'adresse IP : un certificat TLS
+  nomme un hôte), port 443 (par défaut) ou 8443 seulement (un autre port est
+  refusé : `url: only ports 443 (the default) and 8443 are accepted`).
+- `enabled: false` met le webhook en pause : `send` répond
+  `webhook_not_configured`, les messages déjà en file attendent sans être
+  abandonnés ; à la réactivation, leurs 24 h repartent de zéro.
+- `DELETE` supprime la configuration et la file ; le journal des tentatives
+  (`deliveries`) reste lisible.
+- `events` : alertes automatiques, en plus de `ctx.webhook.send` :
+  `failed` (tout échec définitif d'une exécution), `limit` (échecs de type
+  limite), ou un code précis (`cpu_limit`, `read_time_limit`, …). Message de
+  type `execution.failed` ou `execution.limit`, `data = { error }`. Par défaut :
+  aucune.
+
+### Recevoir
+
+Chaque message est un `POST` JSON :
+
+```json
+{"id":"wh_…","seq":42,"type":"send","createdAt":1794300000000,
+ "executionId":"…","attempt":1,"index":0,"program":"bot","function":"onTrade",
+ "data":{"action":"buy","mint":"…"}}
+```
+
+En-têtes : `x-zyrk-signature: t=<unix>,v1=<hex>` (HMAC-SHA256 du texte
+`t + "." + corps` avec votre secret ; deux `v1` pendant une rotation),
+`x-zyrk-id`, `x-zyrk-seq`, `x-zyrk-delivery-attempt`.
+
+```ts
+import { verifyWebhook } from "@johannc-dev/zyrk/webhook";
+
+app.post("/zyrk", express.raw({ type: "application/json" }), (req, res) => {
+  const msg = verifyWebhook(process.env.ZYRK_WEBHOOK_SECRET!, req.headers, req.body, { toleranceSec: 300 });
+  if (seen.has(msg.id)) return res.sendStatus(200); // déjà traité
+  seen.add(msg.id);
+  handle(msg.data);
+  res.sendStatus(200);
+});
+```
+
+Répondez `2xx` vite (moins de 5 s) : c'est l'accusé de réception.
+
+### Garanties
+
+- **Signature** HMAC-SHA256, horodatée (refusez au-delà de 5 minutes).
+- **`id` unique** par message, identique à chaque nouvelle tentative de
+  livraison : dédupliquez dessus (livraison *au moins une fois*).
+- **`seq`** croît de 1 par compte, et continue après un `DELETE` puis un
+  nouveau `PUT` (il ne repart jamais à 1). Un trou = un message abandonné
+  (visible dans `deliveries`). Un message **non mis en file** (file pleine avec
+  `onFull: "drop"`, ou alerte automatique sur file pleine) ne prend pas de
+  `seq` : il ne laisse pas de trou, il est compté dans `dropped` (`GET
+  .../webhook` et `deliveries`) : surveillez les deux.
+- **Ordre par compte** : le message suivant attend que le précédent soit
+  acquitté ou abandonné. Un récepteur lent ou en panne retarde donc tous les
+  messages du compte (alternative non retenue : ordre par programme, ou sans
+  ordre avec `seq` seulement — à demander si la latence devient un problème).
+- **Exécution réessayée** : elle renvoie ses messages avec un `attempt` plus
+  grand ; `executionId` + `index` les relient.
+- **Nouvelles tentatives** sur délai dépassé (5 s), erreur réseau, `408`, `429`
+  (`Retry-After` respecté) et `5xx`, avec attente exponentielle (1 s, 2 s, 4 s…,
+  1 h au plus, avec aléa) pendant 24 h **à partir du moment où le message est
+  en tête de file** (le temps passé à attendre derrière un autre ne compte
+  pas), dernière tentative à 24 h pile ; puis il est marqué en échec et le
+  suivant part. Les 1 000 derniers
+  échecs restent visibles, `failedTotal` les compte tous.
+  Une autre réponse (`3xx`, `4xx`) est un échec immédiat. Les redirections ne
+  sont pas suivies.
+- **Durable** : la file est dans la base de funrun et survit à un redémarrage.
+
+### Limites
+
+| Ressource                    | Limite                                         |
+| ---------------------------- | ---------------------------------------------- |
+| Taille d'un message          | 16 KiB de JSON, compté dans les 64 KiB de sortie (+256 octets) |
+| Envois                       | 32 par exécution (`webhook_limit`)             |
+| File                         | 1 000 messages en attente par compte (`webhook_queue_full`, ou abandon avec `onFull: "drop"`) |
+| Débit de livraison           | 20 par seconde par compte ; 50 par seconde par hôte de destination, tous comptes confondus |
+| URL                          | `https://` seulement, ports 443 (par défaut) et 8443 |
+| Journal                      | 100 dernières tentatives, 1 000 échecs gardés (+ `failedTotal`) |
+
+Erreurs de `send` : `webhook_not_configured`, `webhook_payload_too_large`,
+`webhook_limit`, `webhook_queue_full` (toutes rattrapables ; non rattrapées,
+l'exécution échoue avec ce code).
+
+**File pleine.** Si votre serveur est en panne, la file se remplit (1 000).
+Par défaut `send` échoue alors avec `webhook_queue_full`. Pour qu'une panne de
+votre récepteur ne fasse pas échouer vos fonctions, passez
+`ctx.webhook.send(payload, { onFull: "drop" })` : le message est abandonné,
+compté dans `dropped`, et l'appel répond `{ id: null, seq: null, dropped: true }`.
+
+**Rotation.** `rotate` crée un secret ; l'ancien signe encore 24 h (ou
+`keepPreviousMs`). Une deuxième rotation pendant ces 24 h mettrait fin tout de
+suite à l'ancien secret : elle est refusée (`rotation_in_progress`) sauf avec
+`force: true` (`zyrk webhook rotate --force`).
+
+### Sécurité (gateway)
+
+Le gateway résout le nom, refuse toute adresse privée, loopback, link-local
+(métadonnées cloud), CGNAT, multicast, réservée ou Docker (IPv4, IPv6, toute
+IPv4 encapsulée `::ffff:0:0/96` et `::/96`, NAT64 dont `64:ff9b:1::/48`) et
+nos propres adresses publiques, puis se connecte à **l'adresse vérifiée** (pas
+de seconde résolution : pas de DNS rebinding). Pas de proxy, pas de
+redirection, ports 443 et 8443 seulement, lecture de la réponse plafonnée à
+4 KiB, délai total 5 s pour tout (résolution DNS, connexion, envoi, réponse ;
+au-delà la livraison est coupée). Plages supplémentaires : variable
+`WEBHOOK_BLOCKED_CIDRS` du gateway. Erreurs visibles dans `deliveries` :
+`timeout`, `connect_error` (connexion refusée ou coupée, TLS : pas de
+détail), `dns_error`, `blocked_address`, `invalid_url`, `redirect`,
+`rate_limited`. Le secret est stocké en clair dans la base de funrun
+(il faut le connaître pour signer).
+
+Capacité : 256 livraisons en même temps ; les comptes dont le récepteur a
+récemment dépassé le délai (« lents », 10 minutes) n'en occupent que 32 au
+plus, servis après les autres : quelques récepteurs lents ne ralentissent pas
+les comptes sains.
+
+Côté exploitation, `Store::webhook_summary` donne par compte les messages en
+attente, en échec et l'âge du plus ancien (point d'accroche pour le snapshot
+admin).
 
 ## Client, CLI et flux
 
@@ -553,6 +1558,9 @@ Ce sont des garde-fous, pas des offres commerciales. `GET /v1/functions/measurem
 | `zyrk programs` / `inspect <program>` / `executions <program>` | lister, détailler                                  |
 | `zyrk pause` / `resume <program>`                              | suspendre / reprendre les livraisons               |
 | `zyrk measurements`                                            | consommation du compte                             |
+| `zyrk export --token\|--wallet <clé> --since --until [-o dir]` | exporter l'historique pour `zyrk dev`              |
+| `zyrk dev <entry> <function> [json] --data dir`                | lancer en local ([Tester en local](#tester-en-local)) |
+| `zyrk webhook set <url> [--events …]` / `get` / `test` / `deliveries` / `rotate` / `delete` | webhook du compte ([Webhooks](#webhooks)) |
 
 ### Client
 
@@ -560,7 +1568,8 @@ Ce sont des garde-fous, pas des offres commerciales. `GET /v1/functions/measurem
 (service [Effect](https://effect.website) 4, mêmes méthodes, erreurs typées) :
 `deploy`, `programs`, `inspect`, `pause`, `executions`, `start`, `execution`,
 `result`, `wait`, `waitAll`, `run`, `acknowledge`, `cancel`, `events`,
-`measurements`.
+`measurements`, `webhook`, `setWebhook`, `deleteWebhook`,
+`rotateWebhookSecret`, `testWebhook`, `webhookDeliveries`.
 
 ```ts
 import { FunctionsClient } from "@johannc-dev/zyrk/client";
@@ -595,6 +1604,220 @@ provisoires) et un `kind` (`queued`, `running`, `succeeded`, `failed`…,
 `emitted`). Rétention 15 minutes, rattrapage de 1 000 événements ; au-delà, un
 `gap` demande de relire les statuts par HTTP. Recevoir un événement ne vaut pas
 acquittement.
+
+## Tester en local
+
+Pour itérer vite (un backtest, par exemple), exportez une fois l'historique
+dont votre programme a besoin, puis lancez vos fonctions sur votre machine
+avec **le même `ctx`** que le service. Rien
+n'est envoyé au service pendant les essais.
+
+```sh
+export TH_API_URL=https://api.example.com TH_API_KEY=thk_...
+# 1. Exporter (une requête par heure ; relancer la même commande reprend là où elle s'est arrêtée)
+npx zyrk export --token <mint> --since 2026-11-01 --until 2026-11-08 \
+  --with-market --with-events --with-order -o data/
+npx zyrk export --totals <mint> -o data/            # pour ctx.data.tokenTotals
+# 2. Lancer une fonction sur ces données
+npx zyrk dev program.ts backtest '{"mint":"<mint>","sinceMs":1793491200000,"untilMs":1794096000000}' --data data/
+# 3. Rejouer un abonnement (ici « crossings ») sur une période
+npx zyrk dev program.ts - --data data/ --replay crossings --since 2026-11-01 --until 2026-11-02
+```
+
+Dans des tests (vitest, jest, `node:test`) :
+
+```ts
+import { runLocal, LocalRunner } from "@johannc-dev/zyrk/local";
+
+test("backtest", async () => {
+  const run = await runLocal("program.ts", "backtest", { mint, sinceMs, untilMs }, {
+    data: "data/",          // dossier de zyrk export
+    state: { seen: [] },    // état de départ en mémoire (ou un dossier)
+    storage: "memory",      // ctx.storage en mémoire (ou un dossier)
+  });
+  expect(run.status).toBe("succeeded");
+  expect(run.result).toMatchSnapshot();
+  expect(run.emits).toHaveLength(3);
+});
+
+// Plusieurs exécutions qui partagent l'état, et un abonnement rejoué
+const runner = await LocalRunner.load("program.ts", { data: "data/" });
+const replay = await runner.replay({ subscription: "crossings", sinceMs, untilMs });
+// replay.runs (une par livraison), replay.state (état isolé), replay.emits, replay.progress
+```
+
+`runLocal` accepte le chemin d'un fichier d'entrée (construit comme par
+`zyrk deploy`, vérifications comprises), un bundle déjà construit
+(`{ code }`) ou l'objet du programme importé dans le test (pratique, mais il
+tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
+`resultText` (le JSON exact que le service stockerait), `error`
+(`{ kind, code, message }`), `logs`, `emits`, les exécutions de la chaîne
+(reprises et travaux) avec leurs mesures, et `warnings`.
+
+### L'export
+
+- `zyrk export --token <mint> | --wallet <adresse> --since --until` avec
+  `--side`, `--with-signatures`, `--with-market`, `--with-events`,
+  `--with-order` : ce sont les options de la lecture. Le runner sert une
+  lecture depuis un export **fait avec les mêmes options** (`side` et les
+  `with*`) dont la fenêtre contient celle demandée ; sinon la lecture échoue
+  avec `local_data_missing` et le message donne la commande d'export.
+- Les heures viennent de `GET /v1/functions/history/{token|wallet}/{clé}`
+  (fonctions activées sur le compte, même clé d'API) : **une heure au plus
+  par requête**, lue côté service par le même lecteur de colonnes que le
+  sandbox. La réponse est binaire (`application/vnd.zyrk.hour` :
+  `"ZXH1"`, longueur, petit en-tête JSON, puis le fichier de l'heure), passée
+  telle quelle par la passerelle. Une requête parcourt au plus 48 heures
+  (vides comprises) et s'arrête entre deux heures après 8 s : elle rend alors
+  un curseur (`resumeAfterHour`) et le CLI continue de là.
+- **Quotas.** Une requête d'export compte dans le quota de la clé pour
+  **1 + une requête par Mio entier** de réponse (arrondi vers le bas : une
+  réponse de moins de 1 Mio coûte 1 requête, une de 3,2 Mio en coûte 4). La
+  réponse est relayée au fil de l'eau ; si funrun la coupe, la connexion est
+  coupée aussi (jamais un fichier tronqué qui aurait l'air complet). Une
+  requête qui n'atteint pas funrun (`503 functions_unavailable`) n'est pas
+  comptée. funrun tient en plus, par compte et
+  par jour UTC, un budget d'export en octets et en temps de lecture
+  (`export_budget_exhausted`, 429, reprise après minuit UTC), une lecture à
+  la fois par compte et quelques-unes pour tout le service (`export_busy`,
+  429, le CLI réessaie). Une heure de plus de 64 Mio est refusée
+  (`export_too_large`, 413 : exportez sans `--with-signatures`). La
+  consommation apparaît dans `zyrk measurements` (`exportRequests`,
+  `exportBytes`, `exportReadMs`) et dans l'en-tête `x-zyrk-export-usage`.
+
+  | Réglage (funrun) | Défaut | Variable |
+  | --- | --- | --- |
+  | octets exportés par compte et par jour | 4 Gio | `FUNRUN_EXPORT_DAILY_MB` |
+  | temps de lecture par compte et par jour | 30 min | `FUNRUN_EXPORT_DAILY_READ_S` |
+  | lectures d'export en même temps (tous comptes) | 4 | `FUNRUN_EXPORT_GLOBAL` |
+  | heures parcourues par requête | 48 | `FUNRUN_EXPORT_MAX_HOURS` |
+  | taille d'une heure exportée | 64 Mio | `FUNRUN_EXPORT_MAX_MB` |
+  | durée d'une lecture avant curseur | 8 s | `FUNRUN_EXPORT_READ_MS` |
+
+- **Reprises.** Un `429` est attendu (`Retry-After`) ; un quota du jour ou le
+  budget d'export arrête l'export avec un message clair (relancez plus tard :
+  il reprend), et `--rpm` limite le rythme. Un `503` est réessayé quelques
+  fois, sauf `history_timeout` (une heure a pris toute une requête : le CLI
+  s'arrête au lieu de répéter). Chaque heure est vérifiée (somme de contrôle
+  zstd), écrite, puis notée dans `read.json` avec son SHA-256 : une coupure ne
+  perd rien et ne duplique rien ; les fichiers temporaires d'un arrêt brutal
+  sont supprimés au lancement suivant.
+- **Heures pas encore définitives.** Relancer un export terminé retélécharge
+  les heures qui étaient ouvertes (`live`) ou pas encore scellées au moment de
+  l'export, avec un avertissement ; `--refresh` retélécharge tout.
+- Une fenêtre de plus de 31 jours est découpée en parties d'au plus 30 jours
+  qui finissent à minuit UTC : une lecture d'un jour tombe toujours dans une
+  seule partie.
+- `--totals <mint> [--quote]` et `--volume-search '<params JSON>'` gardent
+  les réponses de `tokenTotals` et de chaque page de `volumeSearch` (mêmes
+  paramètres attendus en local). Ces deux réponses sont celles du moment de
+  l'export.
+
+**Format.** `data/reads/<lecture>/<heure>.zhb` : un fichier par heure, en
+colonnes, compressé avec zstd (comme les fichiers THP2). Après un en-tête JSON
+(heure, `source`, `complete`, `skipped`, `length`, `addresses`, signatures et
+la liste des colonnes avec leur type ; `skippedTimes`, l'heure de chaque
+opération rejetée, pour recompter `skipped` sur une fenêtre plus étroite),
+chaque colonne est rangée telle quelle,
+en petit-boutiste, alignée sur 8 octets : la lecture est une copie dans un
+tableau typé du même type que `HourBatch` (`BigUint64Array`, `NaN` compris),
+sans conversion. Pourquoi pas Parquet ou Arrow : il faudrait une dépendance de
+plusieurs Mo, et rien n'y garantit au bit près les `NaN`, les `u64` et l'ordre
+du dictionnaire ; ce format est celui du lecteur du service, écrit côté
+serveur (`crates/history-columns/src/export.rs`) et lu par le SDK
+(`hourfile.ts`, `decompressHour`, `batchOf`). `read.json` garde les options,
+la fenêtre, la couverture du service, l'avancement et le SHA-256 de chaque
+heure.
+
+**Fichiers abîmés.** Avant de servir une heure, le runner vérifie son SHA-256,
+la somme de contrôle zstd, l'en-tête (types, longueurs, colonnes attendues) et
+que chaque index (`mint`, `pool`, `trader`, `quoteMint`, `market.signer`…)
+désigne bien une adresse du lot. Un fichier tronqué, modifié ou illisible
+donne `local_data_corrupt`, avec la commande d'export à relancer
+(`--refresh`).
+
+### Ce qui est identique au service
+
+- Le code qui construit `ctx` : le runner exécute **le fichier d'amorçage du
+  sandbox** (`bootstrap.js`, copié dans le paquet), dans un contexte V8 neuf
+  par exécution, sans `fetch`, timers ni API Node.
+- Les lots : mêmes colonnes, mêmes types, mêmes octets, même ordre, un par
+  heure, mêmes heures vides incomplètes, mêmes erreurs (`invalid_window`,
+  `partial_coverage`, `read_limit`…), calculées depuis la couverture
+  enregistrée.
+- État validé avec le résultat (rien si l'exécution échoue), clés et tailles
+  (1 MiB, 32 MiB) ; travaux en parallèle (8 au plus, 7 en attente), ids
+  stables, `wait`, `result`, `continue`, `onComplete` ; abonnements (64, 8 de
+  prix) ; `log`/`emit` et la limite de sortie (64 KiB) ; 10 000 appels `ctx`,
+  256 MiB lus, 32 KiB d'arguments ; codes et `kind` des erreurs.
+- `ctx.storage` : mêmes opérations, clés, métadonnées, quotas, durées de vie,
+  types refusés et codes que le stockage du service (en mémoire ou dans un
+  dossier). Dans un dossier, chaque contenu porte son etag dans son nom et
+  l'ancien n'est supprimé qu'après l'écriture de `index.json` : un arrêt
+  brutal laisse l'ancien objet ou le nouveau, jamais un mélange. Un morceau
+  refusé (`writer()`) ferme l'envoi, comme sur le service.
+- `ctx.webhook.send` : mêmes vérifications et mêmes codes. Sans webhook
+  configuré (par défaut), `webhook_not_configured`, comme un compte qui n'en
+  a pas ; avec `{ webhook: { configured: true, enabled?, queueLimit? } }`, les
+  messages vont dans une file locale jamais envoyée (1 000 par défaut, puis
+  `webhook_queue_full` ou `dropped: true` avec `onFull: "drop"`).
+
+### Ce qui diffère
+
+- **CPU, mémoire, durée.** Mesurés grossièrement (CPU du processus Node
+  pendant l'exécution, croissance du tas) : un dépassement donne un
+  `warning`, pas un échec. Rien n'est interrompu : une boucle infinie bloque
+  `zyrk dev` (Ctrl-C). Une exécution de plus de 60 s échoue (`wall_limit`) à
+  sa fin. Le temps de lecture (30 s) est celui du disque local.
+- **Fenêtre plus étroite que l'export.** Les heures du bord sont recoupées
+  localement : les valeurs et `skipped` sont ceux du service, mais les index
+  du dictionnaire `addresses` et `market.flags` (`chainBreak`,
+  `chainUnchecked`) d'une heure recoupée peuvent différer (un `warning` le
+  signale). Exportez exactement la fenêtre lue pour des lots identiques à
+  l'octet.
+- **Données figées.** Pas d'heure ouverte : les lots sont ceux du moment de
+  l'export (`source` reste celle d'alors) ; une lecture qui touche une heure
+  qui pouvait encore changer donne un `warning` (relancez `zyrk export`).
+  `tokenTotals` et `volumeSearch` rendent la réponse enregistrée.
+- **Pannes et travaux.** **Aucune nouvelle tentative** : une erreur
+  `infrastructure` fait échouer l'exécution tout de suite (les données ne
+  changent pas), `attempt` vaut toujours 1. Comme dans le service, un parent
+  qui échoue annule ses travaux pas encore finis (`cancelled`, rien n'est
+  validé) ; des arguments de travail trop gros donnent `input_too_large`.
+  Pas de budget de CPU de workflow.
+- **Abonnements rejoués** (`--replay`, `runner.replay`), alignés sur les
+  replays du service (section « Rejouer l'historique » de la PR #41) : mêmes livraisons
+  (`{ kind: "events", subscription, events, replay: { id, delivery, clockMs,
+  sinceMs, untilMs, simulated: true } }`), 32 événements au plus, une à la
+  fois (la suivante attend la précédente et ses travaux) ; même ordre (heure
+  par heure, ordre de la chaîne puis du fournisseur, un événement de pool
+  après les trades de sa ligne ; sans position connue, `orderFallback: true`,
+  et un avertissement si l'export n'a pas `--with-order`) ; `publishSeq` 1,
+  2, 3… ; trous (`retention`, `history_gap`, `not_sealed`) à leur place ;
+  mêmes règles de déclenchement (`signalEligible` toujours vrai ; volume
+  « depuis la création » seulement pour les tokens créés dans la fenêtre,
+  ce qui demande `--with-market` ; fenêtre glissante fiable 30 s après le
+  début ou un trou). L'état du replay est **isolé et démarre vide**
+  (`replay.state`), son `ctx.storage` est un brouillon vide compté dans le
+  quota `short` et effacé à la fin (`keepStorage` pour le garder, comme le
+  service, résultat dans `replay.keptStorage`), `ctx.subscriptions` y échoue
+  (`replay_isolated`), et le replay s'arrête à la première livraison en
+  échec (`delivery_failed`). `onFeed(item)` reçoit les éléments du flux du
+  service au fur et à mesure (`{ seq, kind: "emitted", data }` puis `{ seq,
+  kind: "execution", execution }`) et rien n'est gardé ; sans `onFeed`, au-delà
+  de `feedBytes` (16 Mio) le replay échoue avec `replay_feed_full`.
+  `maxDurationMs` (30 min) borne sa durée (`replay_duration_limit`). Avec
+  `batchSize`, seules la livraison et ses suites ont les limites × k, pas ses
+  sous-travaux.
+  Il faut un déclencheur avec `mint` (ou `wallet` pour `trade`) ; pas de
+  `priceVariation` (moteur de prix du service). Les opérations rejouées
+  n'ont pas les champs que les colonnes ne gardent pas : `prices` (chaînes
+  du fournisseur ; lisez `batch.price`…), `usdValue`, `finality`,
+  `provenance`, `market` (objet brut du fournisseur). Les règles sont
+  reproduites en TypeScript (`local-replay.ts`), pas partagées : à la fusion
+  de la PR #41, comparer sur une même heure exportée.
+- Un programme passé comme objet (et non comme fichier) tourne avec les
+  globaux de Node.
 
 ## Migration depuis 0.1
 
@@ -681,14 +1904,16 @@ Mêmes routes, même authentification qu'en 0.1 (`/v1/functions/…` côté gate
 | Route                          | Changement                                                                                                                                                                                          |
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `PUT /programs/{name}`         | refuse un bundle sans la marque 0.2 : `400 { error: { kind: "program", code: "sdk_version_unsupported", message } }`                                                                                |
-| `GET /executions/{id}`         | `usage` devient `{ cpuMs, wallMs, readBytes, readCalls, hostOps, outputBytes, peakHeapBytes }` (le client accepte des champs absents ; `rpcCalls`, `peakMemoryBytes` et `querySteps` disparaissent) |
+| `GET /executions/{id}`         | `usage` devient `{ cpuMs, readMs, wallMs, readBytes, readCalls, hostOps, outputBytes, peakHeapBytes }` (le client accepte des champs absents ; `rpcCalls`, `peakMemoryBytes` et `querySteps` disparaissent) |
 | `GET /executions/{id}`         | les champs `account`, `args`, `depth`, `endedAt`, `expiresAt`, `availableAt`, `startedAt` restent permis mais ne sont plus lus par le client                                                        |
 | `POST /programs/{name}/invoke` | inchangé : `{ function, args, onComplete?, requestId }` → `202 { id, … }`                                                                                                                           |
 | erreurs                        | `{ error: "code" }` ou `{ error: { kind, code, message } }` ; `message` optionnel à côté d'un code texte                                                                                            |
 | `GET /programs/{name}`         | ajoute `stateBytes` (taille de l'état)                                                                                                                                                              |
 | `GET /health/ready`            | ajouté, sans jeton, comme `/health/live`                                                                                                                                                            |
 
-Mesures (`usage`) : `readCalls` compte les heures lues ; `readBytes` les octets
+Mesures (`usage`) : `cpuMs` est le CPU de votre code, lectures d'historique
+non comprises ; `readMs` le CPU passé par le service à servir ces lectures ;
+`readCalls` compte les heures lues ; `readBytes` les octets
 de colonnes lus dans THP2 (et non plus les octets JSON reçus) ; `hostOps` les
 appels `ctx` qui passent par l'orchestrateur (les lectures n'en font plus
 partie) ; `peakHeapBytes` le pic du tas V8 de l'exécution (et non plus le pic

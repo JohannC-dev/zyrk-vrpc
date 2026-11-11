@@ -4,7 +4,11 @@
 //! (comparaison en temps constant). Écoute locale par défaut. Aucune donnée
 //! de compte ni de clé client n'est connue ici.
 use super::query::{self, ApiError, Params};
-use super::{journal::Stream, open::OpenHours, query::now_ms};
+use super::{
+    journal::{Filter, Stream},
+    open::OpenHours,
+    query::now_ms,
+};
 use crate::thp2::Store;
 use anyhow::Result;
 use serde_json::{Value, json};
@@ -69,9 +73,9 @@ fn pct_decode(s: &str) -> String {
 pub fn parse_query(q: &str) -> Params {
     q.split('&')
         .filter(|s| !s.is_empty())
-        .filter_map(|kv| {
+        .map(|kv| {
             let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
-            Some((pct_decode(k), pct_decode(v)))
+            (pct_decode(k), pct_decode(v))
         })
         .collect()
 }
@@ -100,6 +104,24 @@ pub fn route(
     p: &Params,
 ) -> (u16, Value) {
     let seg: Vec<&str> = path.trim_matches('/').split('/').collect();
+    // `market` of trade items (pool state, fees, signer: ~500 bytes each) is
+    // opt-in: `market=true`. Pool events always carry theirs.
+    let with_market = match p.get("market").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => {
+            return (
+                400,
+                json!({"error": "invalid_parameter", "detail": {"parameter": "market"}}),
+            );
+        }
+    };
+    let trade_items = matches!(
+        seg.as_slice(),
+        ["internal", "v1", "tokens", _, "operations"]
+            | ["internal", "v1", "wallets", _, "buys" | "operations"]
+            | ["internal", "v1", "events"]
+    );
     let r: Result<Value> = match seg.as_slice() {
         ["health", "live"] => Ok(json!({"status": "alive"})),
         ["health", "ready"] => return readiness(cfg, draining),
@@ -113,6 +135,11 @@ pub fn route(
         ["internal", "v1", "tokens", mint, "totals"] => {
             query::token_totals_live(store, &cfg.open, mint, p)
         }
+        ["internal", "v1", "tokens", mint, "info"] => {
+            query::token_info_live(store, &cfg.open, mint)
+        }
+        ["internal", "v1", "replay", "events"] => super::replay::events(store, p),
+        ["internal", "v1", "replay", "price-signals"] => super::replay::price_signals(store, p),
         ["internal", "v1", "wallets", w, "buys"] => query::wallet_buys_live(store, &cfg.open, w, p),
         ["internal", "v1", "wallets", w, "operations"] => {
             query::wallet_operations_live(store, &cfg.open, w, p)
@@ -125,10 +152,20 @@ pub fn route(
             }
             let after = p.get("after_seq").map_or(Ok(0), |v| v.parse::<i64>());
             let limit = p.get("limit").map_or(Ok(1000), |v| v.parse::<usize>());
-            match (after, limit) {
-                (Ok(after), Ok(limit)) if after >= 0 && (1..=5000).contains(&limit) => {
+            // `rule_ids=1,2`: report only these rule statuses (hosted subscriptions).
+            let only = p.get("rule_ids").map(|v| {
+                v.split(',')
+                    .map(|id| id.parse::<u64>())
+                    .collect::<Result<Vec<_>, _>>()
+            });
+            match (after, limit, only.transpose()) {
+                (Ok(after), Ok(limit), Ok(only))
+                    if after >= 0
+                        && (1..=5000).contains(&limit)
+                        && only.as_ref().is_none_or(|o| o.len() <= 64) =>
+                {
                     let prices = cfg.stream.lock().unwrap().prices.clone();
-                    prices.events(after, limit, now_ms())
+                    prices.events(after, limit, now_ms(), only)
                 }
                 _ => Err(query::api_err(400, "invalid_parameter", json!({}))),
             }
@@ -147,23 +184,41 @@ pub fn route(
                     })
                     .unwrap_or(Ok(default))
             };
-            parse("after_seq", 0).and_then(|after| {
-                parse("limit", 1000).and_then(|lim| {
-                    if after < 0 || !(1..=5000).contains(&lim) {
-                        return Err(query::api_err(400, "invalid_parameter", json!({})));
-                    }
-                    Ok(cfg
-                        .stream
-                        .lock()
-                        .unwrap()
-                        .events(after, lim as usize, now_ms()))
+            // Without `type`: trades only, the shape every contract-2 reader decodes.
+            let filter = match p.get("type").map(String::as_str) {
+                None | Some("trade") => Ok(None),
+                Some("poolEvent") => Ok(Some(Filter::Pool)),
+                Some("all") => Ok(Some(Filter::All)),
+                Some(_) => Err(query::api_err(
+                    400,
+                    "invalid_parameter",
+                    json!({"parameter": "type"}),
+                )),
+            };
+            filter.and_then(|filter| {
+                parse("after_seq", 0).and_then(|after| {
+                    parse("limit", 1000).and_then(|lim| {
+                        if after < 0 || !(1..=5000).contains(&lim) {
+                            return Err(query::api_err(400, "invalid_parameter", json!({})));
+                        }
+                        Ok(cfg
+                            .stream
+                            .lock()
+                            .unwrap()
+                            .page(after, lim as usize, now_ms(), filter))
+                    })
                 })
             })
         }
         _ => return (404, json!({"error": "not_found"})),
     };
     match r {
-        Ok(v) => (200, v),
+        Ok(mut v) => {
+            if trade_items && !with_market {
+                strip_trade_market(&mut v);
+            }
+            (200, v)
+        }
         Err(e) => match e.downcast_ref::<ApiError>() {
             Some(a) => (a.status, json!({"error": a.code, "detail": a.detail})),
             None => {
@@ -181,6 +236,22 @@ pub fn route(
                 }
             }
         },
+    }
+}
+
+/// Removes `market` from the trade items of a page (`items`, or `events` of the
+/// publication feed); pool events (`type`) keep it.
+fn strip_trade_market(v: &mut Value) {
+    for key in ["items", "events"] {
+        if let Some(items) = v.get_mut(key).and_then(Value::as_array_mut) {
+            for item in items {
+                if let Some(o) = item.as_object_mut()
+                    && !o.contains_key("type")
+                {
+                    o.remove("market");
+                }
+            }
+        }
     }
 }
 
@@ -280,6 +351,9 @@ pub fn serve(
     stop: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
 ) -> Result<()> {
+    // Replay runs left by an earlier process (preparations run on their own
+    // pool, never on these threads: see `replay`).
+    super::replay::cleanup_stale();
     let server = Arc::new(Server::http(addr).map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?);
     eprintln!(
         "{}",
@@ -364,4 +438,22 @@ pub fn serve(
         let _ = h.join();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod market_tests {
+    use super::*;
+
+    #[test]
+    fn trade_items_drop_market_unless_asked_and_pool_events_keep_it() {
+        let page = json!({"items": [
+            {"id": "t", "market": {"tokenReserveRaw": "1"}},
+            {"id": "p", "type": "poolEvent", "market": {"tokenReserveRaw": "2"}},
+        ]});
+        let mut v = page.clone();
+        strip_trade_market(&mut v);
+        assert!(v["items"][0].get("market").is_none());
+        assert_eq!(v["items"][1]["market"]["tokenReserveRaw"], "2");
+        assert_eq!(v["items"][0]["id"], "t");
+    }
 }

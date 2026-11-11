@@ -332,12 +332,15 @@ fn read_only_queries_create_no_storage_and_future_formats_are_refused() -> Resul
     std::fs::write(dir.path().join("report.json"), r#"{"format":"THP3"}"#)?;
     assert!(Store::snapshot(dir.path()).is_err());
     std::fs::write(dir.path().join("report.json"), r#"{"format":"THP2"}"#)?;
-    rusqlite::Connection::open(dir.path().join("index.sqlite"))?.pragma_update(
-        None,
-        "user_version",
-        1,
-    )?;
-    assert!(Store::snapshot(dir.path()).is_err());
+    // A future index version, and version 0 (not upgraded by the collector yet).
+    for version in [token_history::thp2::INDEX_VERSION + 1, 0] {
+        rusqlite::Connection::open(dir.path().join("index.sqlite"))?.pragma_update(
+            None,
+            "user_version",
+            version,
+        )?;
+        assert!(Store::snapshot(dir.path()).is_err());
+    }
     Ok(())
 }
 
@@ -371,8 +374,8 @@ fn volume_search_never_decodes_curves_of_tokens_inactive_around_the_window() -> 
         token_history::packed2::uint(&mut blocks, x);
     }
     rusqlite::Connection::open(dir.path().join("index.sqlite"))?.execute(
-        "INSERT INTO token_days VALUES(?1,?2,?3,?4)",
-        rusqlite::params![999u32, HOUR / 24, blocks, vec![0xffu8; 16]],
+        token_history::thp2::TOKEN_DAYS_INSERT,
+        rusqlite::params![999u32, HOUR / 24, HOUR % 24, blocks, vec![0xffu8; 16]],
     )?;
     let s = Store::snapshot(dir.path())?;
     let window = |from: i64| {
@@ -487,6 +490,133 @@ fn unattributed_initial_buy_never_establishes_a_complete_lifetime() -> Result<()
     assert_eq!(
         query::token_totals(&mut s, MINT, &Default::default())?["sinceCreation"]["complete"],
         false
+    );
+    Ok(())
+}
+
+#[test]
+fn token_rows_written_ahead_of_their_hour_stay_invisible_until_published() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    let db = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
+    let mint = Store::snapshot(dir.path())?.id(MINT)?.unwrap();
+    // The next hour's row, written before its `hours` row; its curves are
+    // corrupt, so any reader that uses it fails.
+    let mut blocks = Vec::new();
+    for x in [((HOUR + 1) % 24) as u128, 0, 0, 1] {
+        token_history::packed2::uint(&mut blocks, x);
+    }
+    db.execute(
+        token_history::thp2::TOKEN_DAYS_INSERT,
+        rusqlite::params![mint, HOUR / 24, (HOUR + 1) % 24, blocks, vec![0xffu8; 16]],
+    )?;
+    let two_hours = parse_query(&format!(
+        "since_ms={START}&until_ms={}&allow_partial=true",
+        START + 2 * 3_600_000
+    ));
+    let volume = parse_query(&format!(
+        "since={}&until={}&allow_partial=true",
+        START / 1000,
+        (START + 2 * 3_600_000) / 1000
+    ));
+    let mut s = Store::snapshot(dir.path())?;
+    let page = query::token_operations(&mut s, MINT, &two_hours)?;
+    assert_eq!(page["items"].as_array().unwrap().len(), 1);
+    query::volume_search(&s, &volume)?;
+    query::token_totals(&mut s, MINT, &Default::default())?;
+    drop(s);
+    // Published: now read (and its corrupt curves surface).
+    db.execute(
+        token_history::thp2::HOURS_INSERT,
+        rusqlite::params![HOUR + 1, "2027-01-15-09", 0, 0, 0, 0, "r"],
+    )?;
+    let s = Store::snapshot(dir.path())?;
+    assert!(query::volume_search(&s, &volume).is_err());
+    Ok(())
+}
+
+/// Real provider rows (`history2` archive sample) as stored: the archive
+/// projection drops `name`, `symbol`, `uri` (`pumpapi::OMIT_V2`).
+fn archive_row(line: u64) -> Value {
+    let text = include_str!("../src/bin/history2/testdata/archive-2026-11-06-22.jsonl");
+    let mut row = text
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|l| l["line"] == line)
+        .unwrap()["row"]
+        .take();
+    for k in token_history::pumpapi::OMIT_V2 {
+        row.as_object_mut().unwrap().remove(*k);
+    }
+    row["_archiveLine"] = line.into();
+    row["timestamp"] = (START + line as i64).into();
+    row
+}
+
+#[test]
+fn metadata_is_the_latest_row_of_the_last_block_and_info_reads_two_blocks() -> Result<()> {
+    // `create` of a token, then a real buy of another token rewritten as a
+    // later trade of it, with changed values; an unrelated token after.
+    let create = archive_row(4383);
+    let mint = create["mint"].as_str().unwrap().to_owned();
+    let mut trade = archive_row(5);
+    let mut other = trade.clone();
+    trade["mint"] = mint.clone().into();
+    trade["_archiveLine"] = 5000.into();
+    trade["timestamp"] = (START + 5000).into();
+    trade["supply"] = json!(1999999999.5);
+    trade["mintAuthority"] = WALLET.into();
+    trade["name"] = "Renamed".into();
+    other["_archiveLine"] = 6000.into();
+    let dir = fixture(&[create.clone(), trade.clone(), other])?;
+    let mut s = Store::snapshot(dir.path())?;
+    let t = query::token_totals(&mut s, &mint, &Default::default())?;
+    let m = &t["metadata"];
+    assert_ne!(create["supply"], trade["supply"]);
+    assert_eq!(m["supply"], 1999999999.5);
+    assert_eq!(m["mintAuthority"], WALLET);
+    assert_eq!(m["name"], "Renamed");
+    assert_eq!(m["symbol"], Value::Null);
+    assert_eq!(m["uri"], Value::Null);
+    assert_eq!(m["decimals"], 6);
+    assert_eq!(m["tokenProgram"], trade["tokenProgram"]);
+    assert_eq!(m["freezeAuthority"], Value::Null);
+    assert_eq!(m["quoteMint"], trade["quoteMint"]);
+    assert_eq!(m["quoteName"], Value::Null);
+    assert_eq!(m["asOfMs"], START + 5000);
+    assert_eq!(m["slot"], trade["block"]);
+    assert_eq!(m["signature"], trade["signature"]);
+    assert_eq!(m["source"], "sealed");
+    assert_eq!(t["creation"]["timeMs"], START + 4383);
+
+    let before = s.blocks_read;
+    let info = query::token_info(&mut s, &mint)?;
+    assert!(s.blocks_read - before <= 2);
+    assert_eq!(info["metadata"], t["metadata"]);
+    assert_eq!(info["createdMs"], START + 4383);
+    assert_eq!(info["creation"], t["creation"]);
+    assert_eq!(info["known"], true);
+
+    // The creation row alone: its own values (quote metadata included).
+    let dir = fixture(&[archive_row(1549)])?;
+    let mut s = Store::snapshot(dir.path())?;
+    let only = archive_row(1549);
+    let info = query::token_info(&mut s, only["mint"].as_str().unwrap())?;
+    assert_eq!(info["metadata"]["supply"], only["supply"]);
+    assert_eq!(info["metadata"]["quoteName"], "Pump");
+    assert_eq!(info["metadata"]["quoteName"], only["quoteName"]);
+    assert_eq!(info["metadata"]["quoteSymbol"], only["quoteSymbol"]);
+    assert_eq!(info["metadata"]["quoteUri"], only["quoteUri"]);
+    // Unknown token: nothing read, nulls.
+    let before = s.blocks_read;
+    let none = query::token_info(&mut s, MINT)?;
+    assert_eq!(s.blocks_read, before);
+    assert_eq!(
+        none,
+        json!({"mint":MINT,"known":false,"createdMs":null,"creation":null,"metadata":null})
+    );
+    assert_eq!(
+        query::token_totals(&mut s, MINT, &Default::default())?["metadata"],
+        Value::Null
     );
     Ok(())
 }

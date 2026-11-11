@@ -6,16 +6,17 @@ use super::{
 };
 use crate::{
     history::{AGG_SCALE, Curves, dec, dec_text},
-    thp2::{Store, parse_entries, parse_postings},
-    wallet_trades,
+    order::{self, OrderFile, RowOrder},
+    thp2::{Store, parse_entries},
+    token_meta, wallet_trades,
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -212,13 +213,89 @@ pub(super) fn generation(s: &Store, hour: i64) -> Result<String> {
     let raw = s.hour_revision(hour)?;
     Ok(format!("{:x}", Sha256::digest(raw))[..16].into())
 }
+/// What else than its rows a prepared replay hour depends on: its current
+/// `order.t2` (chain or provider order) and `tx.t2`, each as its size and
+/// modification time, `-` when absent or stale. Computing the order of an
+/// hour after a replay prepared it changes this, so the next identical
+/// replay prepares it again instead of serving the provider order.
+pub(super) fn sidecars(s: &Store, hour: i64) -> Result<String> {
+    let Some(row) = crate::thp2::hour_row(&s.db, hour)? else {
+        return Ok("-".into());
+    };
+    let hdir = s.directory().join("hours").join(&row.name);
+    let stamp = |path: std::path::PathBuf, current: bool| -> String {
+        if !current {
+            return "-".into();
+        }
+        std::fs::metadata(path).map_or("-".into(), |m| {
+            use std::os::unix::fs::MetadataExt;
+            format!("{}.{}.{}", m.len(), m.mtime(), m.mtime_nsec())
+        })
+    };
+    let order = stamp(
+        order::order_path(s.directory(), &row.name),
+        order::hour::has_current_order(s.directory(), &row, false),
+    );
+    let tx = stamp(
+        hdir.join(crate::tx::TX_FILE),
+        crate::tx::TxFile::current(s.directory(), &row)?.is_some(),
+    );
+    Ok(format!("o{order}t{tx}"))
+}
 pub fn provider_line(row: &Value) -> Option<u64> {
     row.get("_archiveLine")
         .or_else(|| row.get("_liveLine"))
         .and_then(Value::as_u64)
 }
 
+/// Chain order of one operation, from the hour's `order.t2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpOrder {
+    pub tx: Option<u32>,
+    pub event: Option<u16>,
+    pub block_time_ms: Option<i64>,
+    pub flags: u8,
+}
+impl OpOrder {
+    /// No current `order.t2` for the hour (open hour, not computed yet, stale).
+    pub const NOT_COVERED: OpOrder = OpOrder {
+        tx: None,
+        event: None,
+        block_time_ms: None,
+        flags: order::flags::UNKNOWN_NOT_COVERED,
+    };
+    /// Position in chain order: unknown transactions and events last in their slot.
+    fn chain_pos(&self, slot: i64) -> ChainPos {
+        (
+            u64::try_from(slot).unwrap_or(0),
+            self.tx.unwrap_or(order::NO_TX),
+            self.event.unwrap_or(order::NO_EVENT),
+        )
+    }
+}
+/// Names of `order.t2` flags, as `OrderFlag` of the functions SDK.
+const FLAG_NAMES: [(u8, &str); 8] = [
+    (order::flags::KNOWN, "known"),
+    (order::flags::BY_SIGNATURE, "bySignature"),
+    (order::flags::AMBIGUOUS, "ambiguous"),
+    (order::flags::AMOUNT_DIFFERS, "amountDiffers"),
+    (order::flags::UNKNOWN_NO_MATCH, "unknownNoMatch"),
+    (order::flags::UNKNOWN_NOT_COVERED, "unknownNotCovered"),
+    (order::flags::UNKNOWN_NO_KEY, "unknownNoKey"),
+    (order::flags::NOT_FINALIZED, "notFinalized"),
+];
+pub fn flag_names(flags: u8) -> Vec<&'static str> {
+    FLAG_NAMES
+        .iter()
+        .filter(|(f, _)| flags & f != 0)
+        .map(|(_, n)| *n)
+        .collect()
+}
+
 pub fn operation(op: &Op, hour: i64, line: u64, source: &str) -> Value {
+    operation_in_order(op, hour, line, source, &OpOrder::NOT_COVERED)
+}
+pub fn operation_in_order(op: &Op, hour: i64, line: u64, source: &str, o: &OpOrder) -> Value {
     let ord = format!("{hour}:{line}:{}", op.op_index);
     let id = format!("{:x}", Sha256::digest(format!("thp2:{source}:{ord}")))[..32].to_owned();
     let price = |v: &Option<String>| {
@@ -230,48 +307,122 @@ pub fn operation(op: &Op, hour: i64, line: u64, source: &str) -> Value {
         "token":{"raw":op.token_raw.to_string(),"amount":dec_text(op.token_raw as i128,op.decimals as u32),"decimals":op.decimals},
         "quote":{"mint":op.quote_mint,"raw":op.quote_raw.to_string(),"amount":dec_text(op.quote_raw as i128,op.quote_decimals as u32),"decimals":op.quote_decimals},
         "time":{"ms":op.ts_ms,"precision":"provider_timestamp_ms","receivedMs":op.received_ms},
-        "order":{"slot":op.slot,"ord":ord,"basis":"provider_hour_line_operation"},
+        "order":{"slot":op.slot,"ord":ord,"basis":"provider_hour_line_operation",
+            "txIndex":o.tx,"eventIndex":o.event,"blockTimeMs":o.block_time_ms,"flags":flag_names(o.flags)},
         "provenance":{"source":"pumpapi","collection":source,"providerOpIndex":op.op_index,"providerOpsInRow":op.ops_in_row,"providerLine":line},
         "finality":{"status":"provider_reported","method":"provider_archive_policy","independentlyVerified":false},
         "prices":{"note":"provider fields kept verbatim; spot/reference semantics not validated, not an execution price",
             "price":price(&op.price),"priceSol":price(&op.price_sol),"priceUsd":price(&op.price_usd),"quotePriceUsd":price(&op.quote_price_usd)},
         "usdValue":op.usd_micro.map(|u|json!({"amount":dec_text(u as i128,6),"method":"quoteAmount*quotePriceUsd","validated":false})),
-        "publishSeq":null,"cumulativeQuoteRawAfter":null})
+        "publishSeq":null,"cumulativeQuoteRawAfter":null,
+        "market":op.market.as_deref()})
 }
 
-fn postings(
+/// `HourBatch::op` of a pool event (`funrun_proto::columns::EVENT_OP`).
+pub const EVENT_OP: u16 = funrun_proto::columns::EVENT_OP;
+
+/// The pool event of a provider row (`market_flags::EVENTS`), in the JSON
+/// shape of an operation: the same values as the `withEvents` row of
+/// history columns (`Row::event`): the trader and amounts of the first
+/// operation (none for a creation), the pool after the row (`market`).
+/// `None` for a trade, or a row history columns would not read either.
+pub fn pool_event(row: &Value, hour: i64, line: u64, source: &str) -> Option<Value> {
+    pool_event_in_order(row, hour, line, source, &OpOrder::NOT_COVERED)
+}
+/// [`pool_event`] with the chain order of the row's first operation (its
+/// transaction; `eventIndex` is that operation's event).
+pub fn pool_event_in_order(
+    row: &Value,
+    hour: i64,
+    line: u64,
+    source: &str,
+    o: &OpOrder,
+) -> Option<Value> {
+    let action = row.get("action")?.as_str()?;
+    let code = funrun_proto::columns::market_flags::event_kind(action)?;
+    let protocol = match row.get("pool")?.as_str()? {
+        p @ ("pump" | "pump-amm") => p,
+        _ => return None,
+    };
+    let mint = row.get("mint")?.as_str()?;
+    let ts = row.get("timestamp")?.as_i64()?;
+    let slot = row.get("block")?.as_i64()?;
+    let quote = row.get("quoteMint")?.as_str()?;
+    let dec_t = u8::try_from(row.get("decimals")?.as_u64()?).ok()?;
+    let dec_q = ops::quote_decimals(row, quote)?;
+    let create = code == funrun_proto::columns::market_flags::EVENT_CREATE;
+    let op = row
+        .get("breakdown")
+        .and_then(Value::as_array)
+        .and_then(|b| b.first())
+        .filter(|_| !create);
+    let raw = |k: &str, d: u8| {
+        op.and_then(|o| o.get(k))
+            .and_then(|v| ops::raw_units(v, d))
+            .unwrap_or(0)
+    };
+    let (token_raw, quote_raw) = (raw("tokenAmount", dec_t), raw("quoteAmount", dec_q));
+    let ord = format!("{hour}:{line}:{EVENT_OP}");
+    let id = format!("{:x}", Sha256::digest(format!("thp2:{source}:{ord}")))[..32].to_owned();
+    Some(
+        json!({"type":"poolEvent","kind":action,"code":code,"id":id,"mint":mint,
+        "pool":row.get("poolId").and_then(Value::as_str).unwrap_or(protocol),
+        "protocol":if protocol=="pump" {"pumpfun"} else {"pumpswap"},
+        "trader":op.and_then(|o| o.get("trader")).and_then(Value::as_str),
+        "signature":row.get("signature").and_then(Value::as_str),
+        "token":{"raw":token_raw.to_string(),"amount":dec_text(token_raw as i128,dec_t as u32),"decimals":dec_t},
+        "quote":{"mint":quote,"raw":quote_raw.to_string(),"amount":dec_text(quote_raw as i128,dec_q as u32),"decimals":dec_q},
+        "time":{"ms":ts,"precision":"provider_timestamp_ms","receivedMs":row.get("_receivedMs").and_then(Value::as_i64)},
+        "order":{"slot":slot,"ord":ord,"basis":"provider_hour_line_operation",
+            "txIndex":o.tx,"eventIndex":o.event,"blockTimeMs":o.block_time_ms,"flags":flag_names(o.flags)},
+        "provenance":{"source":"pumpapi","collection":source,"providerLine":line},
+        "publishSeq":null,
+        "market":ops::row_market(row, protocol, dec_t, dec_q)}),
+    )
+}
+
+/// Where a page reads one hour from.
+enum Source {
+    /// A sealed hour of a token: the blocks of its postings.
+    Blocks(BTreeSet<u32>),
+    /// A sealed hour of a wallet: `wallets.t2`, or every block without it.
+    Wallet,
+    /// An open hour: its journal.
+    Live,
+}
+
+/// Sealed hours a page reads, around the window (rows can sit in a provider
+/// hour file next to their timestamp's hour): a token's from `token_days`,
+/// a wallet's are every stored hour of those days, probed in `wallets.t2`.
+fn sealed_sources(
     s: &Store,
     key: &str,
     wallet: bool,
     since: i64,
     until: i64,
-) -> Result<BTreeMap<i64, BTreeSet<u32>>> {
-    let mut out: BTreeMap<i64, BTreeSet<u32>> = BTreeMap::new();
+) -> Result<BTreeMap<i64, Source>> {
+    let (first_day, last_day) = (since / HOUR / 24 - 1, until / HOUR / 24 + 1);
+    let mut out: BTreeMap<i64, Source> = BTreeMap::new();
+    if wallet {
+        for &h in s.hours.keys() {
+            if (first_day * 24..(last_day + 1) * 24).contains(&h) {
+                out.insert(h, Source::Wallet);
+            }
+        }
+        return Ok(out);
+    }
     if let Some(id) = s.id(key)? {
-        let (table, col, blob) = if wallet {
-            ("wallet_days", "wallet", "postings")
-        } else {
-            ("token_days", "mint", "blocks")
-        };
-        for (day, data) in s.days(
-            table,
-            col,
-            id,
-            blob,
-            since / HOUR / 24 - 1,
-            until / HOUR / 24 + 1,
-        )? {
-            if wallet {
-                for (h, b, roles) in parse_postings(&data)? {
-                    if roles & 3 != 0 {
-                        out.entry(day * 24 + h as i64).or_default().insert(b);
-                    }
+        for (day, data) in s.token_days(id, "blocks", first_day, last_day)? {
+            for e in parse_entries(&data, 4)? {
+                // Only stored hours (a whole-day row lists every hour of it).
+                if !s.hours.contains_key(&(day * 24 + e[0] as i64)) {
+                    continue;
                 }
-            } else {
-                for e in parse_entries(&data, 4)? {
-                    out.entry(day * 24 + e[0] as i64)
-                        .or_default()
-                        .insert(u32::try_from(e[1])?);
+                let blocks = out
+                    .entry(day * 24 + e[0] as i64)
+                    .or_insert_with(|| Source::Blocks(BTreeSet::new()));
+                if let Source::Blocks(b) = blocks {
+                    b.insert(u32::try_from(e[1])?);
                 }
             }
         }
@@ -300,40 +451,162 @@ fn sealed_from_live(s: &Store, hour: i64) -> Result<bool> {
     Ok(handoff_hour != Some(hour) || r["handoff_window_kept"] == 0)
 }
 
+/// `(slot, txIndex, eventIndex)` of an operation; [`PROVIDER`] in an hour a
+/// page does not sort by chain order.
+pub(super) type ChainPos = (u64, u32, u16);
+pub(super) const PROVIDER: ChainPos = (0, 0, 0);
+/// Position of an operation in a page: hour, chain position, provider line, op.
+pub(super) type PageKey = (i64, ChainPos, u64, u64);
+
+/// The current `order.t2` of a sealed hour (bound to its rows by
+/// `order_revision`), chunks decoded on demand and kept for the page.
+struct HourOrder {
+    file: OrderFile,
+    /// First row number of each block.
+    starts: HashMap<u32, u32>,
+    chunks: HashMap<u32, order::IndexedChunk>,
+}
+impl HourOrder {
+    /// `None` without a current file: an hour not ordered yet, or whose rows
+    /// changed since (repair, new seal).
+    fn open(s: &Store, hour: i64) -> Result<Option<HourOrder>> {
+        let Some(row) = crate::thp2::hour_row(&s.db, hour)? else {
+            return Ok(None);
+        };
+        let rev = order::order_revision(&row.name, row.rows, &row.receipt);
+        let Some(file) = OrderFile::open_hour(s.directory(), &row.name)?
+            .filter(|f| f.revision == rev && u64::from(f.rows) == row.rows)
+        else {
+            return Ok(None);
+        };
+        let starts =
+            s.db.prepare_cached("SELECT id,row_start FROM blocks WHERE hour=?1")?
+                .query_map([hour], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+        Ok(Some(HourOrder {
+            file,
+            starts,
+            chunks: HashMap::new(),
+        }))
+    }
+    /// Order of the row at `(blk, pos)`.
+    fn row(&mut self, (blk, pos): (u32, u32)) -> Result<RowOrder> {
+        let Some(n) = self
+            .starts
+            .get(&blk)
+            .and_then(|s| s.checked_add(pos))
+            .filter(|n| *n < self.file.rows)
+        else {
+            return Ok(RowOrder::unknown(order::flags::UNKNOWN_NOT_COVERED));
+        };
+        let k = n / self.file.chunk_rows();
+        if !self.chunks.contains_key(&k) {
+            self.chunks.insert(k, self.file.indexed_chunk(k)?);
+        }
+        self.chunks[&k].get((n - k * self.file.chunk_rows()) as usize)
+    }
+    /// Order of operation `op` (its breakdown index) of a row of slot `slot`.
+    fn op(&self, r: &RowOrder, op: usize, slot: i64) -> OpOrder {
+        let e = r.event_of(op);
+        OpOrder {
+            tx: r.known().then_some(r.tx),
+            event: (r.known() && e != order::NO_EVENT).then_some(e),
+            block_time_ms: u64::try_from(slot)
+                .ok()
+                .and_then(|s| self.file.block_time(s))
+                .map(|t| t * 1000),
+            flags: r.flags,
+        }
+    }
+}
+
+/// The current `tx.t2` of a sealed hour, frames decoded on demand.
+struct HourTx {
+    reader: crate::tx::TxReader,
+    /// First row number of each block.
+    starts: HashMap<u32, u32>,
+}
+impl HourTx {
+    /// `None` without a current file (hour sealed before transaction ids,
+    /// not derived yet, or whose rows changed since).
+    fn open(s: &Store, hour: i64) -> Result<Option<HourTx>> {
+        let Some(row) = crate::thp2::hour_row(&s.db, hour)? else {
+            return Ok(None);
+        };
+        let Some(file) = crate::tx::TxFile::current(s.directory(), &row)? else {
+            return Ok(None);
+        };
+        let starts =
+            s.db.prepare_cached("SELECT id,row_start FROM blocks WHERE hour=?1")?
+                .query_map([hour], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+        Ok(Some(HourTx {
+            reader: crate::tx::TxReader::new(file),
+            starts,
+        }))
+    }
+    fn row(&mut self, (blk, pos): (u32, u32)) -> Result<crate::tx::RowTx> {
+        match self.starts.get(&blk).and_then(|s| s.checked_add(pos)) {
+            Some(n) => self.reader.get(n),
+            None => Ok(crate::tx::RowTx::UNKNOWN),
+        }
+    }
+}
+
 struct Scan<'a> {
     key: &'a str,
     wallet: bool,
     buys: bool,
     since: i64,
     until: i64,
-    after: Option<(i64, u64, u64)>,
+    after: Option<PageKey>,
+    /// `order.t2` of the hour being read, if current.
+    order: Option<HourOrder>,
+    /// `tx.t2` of the sealed hour being read, if current.
+    tx: Option<HourTx>,
+    /// The transaction of the next journal row (open hours: the live index).
+    live_tx: Option<crate::tx::RowTx>,
+    /// This hour is sorted in chain order (`order=chain` and `order`).
+    chain_sort: bool,
     /// Token scope: every rejected operation of the rows read.
     skipped: u64,
     /// Wallet scope: rejected operations of this wallet after the cursor.
     wallet_skipped: Vec<SkipKey>,
     trades: Vec<(String, wallet_trades::Trade)>,
+    /// Replays ([`replay_hour`]): pool events too, after the trades of their
+    /// line as in the live publication, and `replayCreate` on the trades of a
+    /// `create` row (funrun starts its since-creation total there).
+    replay: bool,
+    /// Replays: the tokens kept (`None`: every token), instead of `key`.
+    mints: Option<&'a HashSet<String>>,
 }
-/// `(hour, line, op)` of a rejected operation; `line` is negative for a row
-/// without provider line, as in `wallet_trades`.
-pub(super) type SkipKey = (i64, i64, u64);
+/// `(hour, chain position, line, op)` of a rejected operation; `line` is
+/// negative for a row without provider line, as in `wallet_trades`.
+pub(super) type SkipKey = (i64, ChainPos, i64, u64);
 /// Rejected operations of a wallet counted by a page: in the window, after the
 /// cursor. Same rule as `wallet_trades` (trader and buy/sell action from the raw
 /// breakdown), so the block scan, the open hours and the table agree.
-pub(super) fn wallet_skip(
+fn wallet_skip(
     since: i64,
     until: i64,
-    after: Option<(i64, u64, u64)>,
-    hour: i64,
-    line: i64,
-    op: u64,
+    after: Option<PageKey>,
+    k: SkipKey,
     ts_offset: Option<i64>,
 ) -> Option<SkipKey> {
-    let k = (hour, line, op);
+    let hour = k.0;
     let in_window = ts_offset.is_none_or(|o| (since..until).contains(&(hour * HOUR + o)));
-    let after_cursor = after.is_none_or(|a| k > (a.0, a.1 as i64, a.2));
+    let after_cursor = after.is_none_or(|a| k > (a.0, a.1, a.2 as i64, a.3));
     (in_window && after_cursor).then_some(k)
 }
 impl Scan<'_> {
+    /// Token scope: the row is of `key`, or (replays) of a kept token.
+    fn keeps(&self, row: &Value) -> bool {
+        if !self.replay {
+            return row["mint"] == self.key;
+        }
+        self.mints
+            .is_none_or(|m| row["mint"].as_str().is_some_and(|r| m.contains(r)))
+    }
     /// Operations of one row selected by the scope, keyed by provider order.
     /// `(blk, pos)` locate the row, as in `wallet_trades`.
     fn row(
@@ -341,20 +614,48 @@ impl Scan<'_> {
         row: &Value,
         hour: i64,
         (blk, pos): (u32, u32),
-        out: &mut BTreeMap<(i64, u64, u64), Value>,
-    ) {
+        out: &mut BTreeMap<PageKey, Value>,
+    ) -> Result<()> {
+        // Journal rows (open hours) have no order: `order` is `None` there.
+        let row_order = match self.order.as_mut() {
+            Some(o) => Some(o.row((blk, pos))?),
+            None => None,
+        };
+        let row_tx = match (self.live_tx.take(), self.tx.as_mut()) {
+            (Some(t), _) => t,
+            (None, Some(t)) => t.row((blk, pos))?,
+            (None, None) => crate::tx::RowTx::UNKNOWN,
+        };
+        let slot = row["block"].as_i64().unwrap_or(0);
+        let order = self.order.as_ref();
+        let op_order = |op: usize| match (order, &row_order) {
+            (Some(f), Some(r)) => f.op(r, op, slot),
+            _ => OpOrder::NOT_COVERED,
+        };
+        let chain_sort = self.chain_sort;
+        let chain_pos = |o: &OpOrder| {
+            if chain_sort {
+                o.chain_pos(slot)
+            } else {
+                PROVIDER
+            }
+        };
         if self.wallet {
             self.trades.clear();
             wallet_trades::row_trades(row, hour, blk, pos, &mut self.trades);
             for (w, t) in &self.trades {
                 if w == self.key && t.side == wallet_trades::SKIPPED {
+                    let k = (
+                        hour,
+                        chain_pos(&op_order(t.op as usize)),
+                        t.line,
+                        u64::from(t.op),
+                    );
                     self.wallet_skipped.extend(wallet_skip(
                         self.since,
                         self.until,
                         self.after,
-                        hour,
-                        t.line,
-                        u64::from(t.op),
+                        k,
                         t.ts_offset,
                     ));
                 }
@@ -363,14 +664,14 @@ impl Scan<'_> {
         let token = !self.wallet;
         let Some(ts) = row["timestamp"].as_i64() else {
             self.skipped += u64::from(token);
-            return;
+            return Ok(());
         };
-        if ts < self.since || ts >= self.until || (!self.wallet && row["mint"] != self.key) {
-            return;
+        if ts < self.since || ts >= self.until || (!self.wallet && !self.keeps(row)) {
+            return Ok(());
         }
         let Some(line) = provider_line(row) else {
             self.skipped += u64::from(token);
-            return;
+            return Ok(());
         };
         let live = row.get("_liveLine").is_some();
         let mut ops = Vec::new();
@@ -384,15 +685,36 @@ impl Scan<'_> {
             {
                 continue;
             }
-            let k = (hour, line, op.op_index as u64);
+            let o = op_order(op.op_index as usize);
+            let k = (hour, chain_pos(&o), line, op.op_index as u64);
             if self.after.is_some_and(|a| k <= a) {
                 continue;
             }
-            out.insert(
-                k,
-                operation(&op, hour, line, if live { "live" } else { "catchup" }),
+            let source = if live { "live" } else { "catchup" };
+            let mut item = operation_in_order(&op, hour, line, source, &o);
+            item["tx"] = crate::tx::op_json(
+                &row_tx,
+                line,
+                Some(op.op_index as usize),
+                row_order.as_ref(),
             );
+            if self.replay && row["action"] == "create" {
+                item["replayCreate"] = true.into();
+            }
+            out.insert(k, item);
         }
+        if self.replay && token {
+            let o = op_order(0);
+            let k = (hour, chain_pos(&o), line, u64::from(EVENT_OP));
+            let source = if live { "live" } else { "catchup" };
+            if self.after.is_none_or(|a| k > a)
+                && let Some(mut item) = pool_event_in_order(row, hour, line, source, &o)
+            {
+                item["tx"] = crate::tx::op_json(&row_tx, line, None, row_order.as_ref());
+                out.insert(k, item);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -414,7 +736,20 @@ fn page(
     let mut cov = coverage_live(s, &live, since, until)?;
     require_coverage(&cov, p)?;
     let lim = limit(p)?;
-    let scope = format!("{wallet}:{buys}:{key}:{since}:{until}");
+    let chain = match p.get("order").map(String::as_str) {
+        None | Some("provider") => false,
+        Some("chain") => true,
+        Some(_) => bail!(api_err(
+            400,
+            "invalid_parameter",
+            json!({"parameter":"order","allowed":["provider","chain"]})
+        )),
+    };
+    // Provider-order cursors keep their scope; chain-order ones are distinct.
+    let scope = format!(
+        "{wallet}:{buys}:{key}:{since}:{until}{}",
+        if chain { ":chain" } else { "" }
+    );
     let after_key = if let Some(c) = &after {
         if c["scope"] != scope {
             bail!(api_err(400, "invalid_cursor", json!({})));
@@ -437,18 +772,34 @@ fn page(
                 json!({"hint":"restart pagination after repair or retention"})
             ));
         }
+        let bad = || api_err(400, "invalid_cursor", json!({}));
+        let pos = if chain {
+            let c = c["chain"]
+                .as_array()
+                .filter(|c| c.len() == 3)
+                .ok_or_else(bad)?;
+            let n = |i: usize| c[i].as_u64().ok_or_else(bad);
+            (
+                n(0)?,
+                u32::try_from(n(1)?).map_err(|_| bad())?,
+                u16::try_from(n(2)?).map_err(|_| bad())?,
+            )
+        } else {
+            PROVIDER
+        };
         Some((
             h,
-            c["line"]
-                .as_u64()
-                .ok_or_else(|| api_err(400, "invalid_cursor", json!({})))?,
-            c["op"]
-                .as_u64()
-                .ok_or_else(|| api_err(400, "invalid_cursor", json!({})))?,
+            pos,
+            c["line"].as_u64().ok_or_else(bad)?,
+            c["op"].as_u64().ok_or_else(bad)?,
         ))
     } else {
         None
     };
+    // Chain order: was the cursor's hour sorted by its `order.t2`? An hour
+    // ordered after the cursor keeps provider order for the rest of the
+    // pagination, so no operation is skipped or repeated.
+    let cursor_ordered = chain && after.as_ref().is_some_and(|c| c["ordered"] == true);
     let mut scan = Scan {
         key,
         wallet,
@@ -456,70 +807,118 @@ fn page(
         since,
         until,
         after: after_key,
+        order: None,
+        tx: None,
+        live_tx: None,
+        chain_sort: false,
         skipped: 0,
         wallet_skipped: Vec::new(),
         trades: Vec::new(),
+        replay: false,
+        mints: None,
     };
     // Sealed hours win over a journal still lingering after its seal.
-    let mut sources: BTreeMap<i64, Option<BTreeSet<u32>>> = postings(s, key, wallet, since, until)?
-        .into_iter()
-        .map(|(h, b)| (h, Some(b)))
-        .collect();
+    let mut sources = sealed_sources(s, key, wallet, since, until)?;
     for h in &live.hours {
-        sources.entry(*h).or_insert(None);
+        sources.entry(*h).or_insert(Source::Live);
     }
-    // Sealed wallet hours read their page rows from `wallet_trades` when every
-    // stored hour around the window is indexed at its current revision.
-    let indexed = if wallet {
-        super::wallet_index::Index::new(s, key, buys, since, until, after_key)?
-    } else {
-        None
-    };
-    let mut table_hours = 0u64;
+    let wallet_id = if wallet { s.id(key)? } else { None };
     let mut items = Vec::new();
     let mut last = None;
+    let mut last_ordered = false;
     let mut more = false;
     let mut frames_read = 0u64;
-    for (hour, blocks) in sources {
+    for (hour, source) in sources {
         if after_key.is_some_and(|k| hour < k.0) {
             continue;
         }
+        let cursor_hour = after_key.is_some_and(|a| a.0 == hour);
+        scan.order = match source {
+            Source::Live => None,
+            _ => HourOrder::open(s, hour)?,
+        };
+        scan.tx = match source {
+            Source::Live => None,
+            _ => HourTx::open(s, hour)?,
+        };
+        if cursor_hour && cursor_ordered && scan.order.is_none() {
+            bail!(api_err(
+                409,
+                "cursor_expired",
+                json!({"hint":"restart pagination: the chain order of the cursor hour changed"})
+            ));
+        }
+        scan.chain_sort = chain && scan.order.is_some() && (!cursor_hour || cursor_ordered);
         let mut selected = BTreeMap::new();
-        match blocks {
+        let work = |s: &Store, frames_read: u64| {
+            check_work(start, s.blocks_read + s.wallet_frames_read + frames_read)
+        };
+        match source {
             // Provider order differs from the physical mint-clustered block order.
             // Keep only the next page from each hour while scanning its postings.
-            Some(_) if indexed.is_some() => {
-                let need = lim + 1 - items.len();
-                table_hours += 1;
-                indexed.as_ref().unwrap().hour(
-                    s,
-                    hour,
-                    need,
-                    (start, frames_read),
-                    &mut selected,
-                    &mut scan.wallet_skipped,
-                )?;
-            }
-            Some(blocks) => {
+            Source::Blocks(blocks) => {
                 for block in blocks {
-                    check_work(start, s.blocks_read + frames_read)?;
+                    work(s, frames_read)?;
                     for (pos, row) in s.block(hour, block)?.1.iter().enumerate() {
-                        scan.row(row, hour, (block, pos as u32), &mut selected);
+                        scan.row(row, hour, (block, pos as u32), &mut selected)?;
                         while selected.len() > lim + 1 {
                             selected.pop_last();
                         }
                     }
                 }
             }
+            Source::Wallet => {
+                let Some(id) = wallet_id else { continue };
+                work(s, frames_read)?;
+                // A page starts at its cursor and stops once full: rows come in
+                // line order, so later ones only hold later operations. In
+                // chain order, every row of the hour is a candidate.
+                let need = lim + 1 - items.len();
+                let line_order = !scan.chain_sort;
+                let from_line = after_key.filter(|a| a.0 == hour && line_order).map(|a| a.2);
+                let mut failed = None;
+                let served =
+                    s.wallet_rows(hour, id, key, (since, until), from_line, &mut |at, row| {
+                        if let Err(e) = scan.row(row, hour, at, &mut selected) {
+                            failed = Some(e);
+                            return true;
+                        }
+                        while selected.len() > lim + 1 {
+                            selected.pop_last();
+                        }
+                        line_order && selected.len() >= need
+                    })?;
+                if let Some(e) = failed {
+                    return Err(e);
+                }
+                // No wallet file at the hour's revision (rebuild pending):
+                // every block of the hour.
+                if !served {
+                    let n =
+                        s.db.query_row("SELECT blocks FROM hours WHERE hour=?1", [hour], |r| {
+                            r.get::<_, u32>(0)
+                        })?;
+                    for block in 0..n {
+                        work(s, frames_read)?;
+                        for (pos, row) in s.block(hour, block)?.1.iter().enumerate() {
+                            scan.row(row, hour, (block, pos as u32), &mut selected)?;
+                            while selected.len() > lim + 1 {
+                                selected.pop_last();
+                            }
+                        }
+                    }
+                }
+                work(s, frames_read)?;
+            }
             // Journal rows are already in line order: stop at the page end.
-            None => {
+            Source::Live => {
                 let Some(postings) = open.and_then(|o| o.postings(hour, key, wallet)) else {
                     continue;
                 };
                 let open = open.unwrap();
                 let need = lim + 1 - items.len();
                 for r in &postings.refs {
-                    if after_key.is_some_and(|a| hour == a.0 && r.line < a.1) {
+                    if after_key.is_some_and(|a| hour == a.0 && r.line < a.2) {
                         continue;
                     }
                     if selected.len() >= need {
@@ -533,7 +932,8 @@ fn page(
                     let row: Value =
                         serde_json::from_slice(&raw[r.start as usize..(r.start + r.len) as usize])?;
                     // Journal rows always carry a line: (blk, pos) is never used.
-                    scan.row(&row, hour, (r.frame, 0), &mut selected);
+                    scan.live_tx = Some(r.tx);
+                    scan.row(&row, hour, (r.frame, 0), &mut selected)?;
                 }
             }
         }
@@ -543,6 +943,7 @@ fn page(
                 break;
             }
             last = Some(k);
+            last_ordered = scan.chain_sort;
             items.push(item);
         }
         if more {
@@ -553,7 +954,7 @@ fn page(
     let skipped = if wallet {
         let end = last
             .filter(|_| more)
-            .map(|(h, line, op): (i64, u64, u64)| (h, line as i64, op));
+            .map(|(h, pos, line, op): PageKey| (h, pos, line as i64, op));
         scan.wallet_skipped
             .iter()
             .filter(|k| end.is_none_or(|e| **k <= e))
@@ -568,23 +969,91 @@ fn page(
     }
     let partial = require_coverage(&cov, p)?;
     let next = if more {
-        let (h, line, op) = last.unwrap();
+        let (h, pos, line, op) = last.unwrap();
         let generation = if s.hours.contains_key(&h) {
             generation(s, h)?
         } else {
             "live".to_owned()
         };
-        Some(cursor(
-            &json!({"v":2,"scope":scope,"since":since,"until":until,"h":h,"line":line,"op":op,"generation":generation}),
-        ))
+        let mut c = json!({"v":2,"scope":scope,"since":since,"until":until,"h":h,"line":line,"op":op,"generation":generation});
+        if chain {
+            c["chain"] = json!([pos.0, pos.1, pos.2]);
+            c["ordered"] = last_ordered.into();
+        }
+        Some(cursor(&c))
     } else {
         None
     };
     Ok(
-        json!({"items":items,"nextCursor":next,"coverage":cov,"partial":partial,"retentionHorizonMs":bounds(s).0,"window":{"sinceMs":since,"untilMs":until},
-        "workCost":{"blocksRead":s.blocks_read,"journalFramesDecoded":frames_read,"tableHours":table_hours}}),
+        json!({"items":items,"nextCursor":next,"sort":if chain {"chain_within_hour"} else {"provider_hour_line_operation"},"coverage":cov,"partial":partial,"retentionHorizonMs":bounds(s).0,"window":{"sinceMs":since,"untilMs":until},
+        "workCost":{"blocksRead":s.blocks_read,"journalFramesDecoded":frames_read,"walletFileHours":s.wallet_file_hours,"walletFramesRead":s.wallet_frames_read}}),
     )
 }
+/// Every operation and pool event of one sealed hour file for a replay, of
+/// the listed tokens (`None`: every token), whatever its timestamp (the
+/// replay filters its window when merging), handed to `sink` with its page
+/// key, block by block (unsorted). Returns whether the hour has a current
+/// `order.t2` (keys in chain order; provider order otherwise) and the
+/// operations rejected by normalization.
+pub(super) fn replay_hour(
+    s: &mut Store,
+    hour: i64,
+    mints: Option<&HashSet<String>>,
+    sink: &mut dyn FnMut(PageKey, Value) -> Result<()>,
+) -> Result<(bool, u64)> {
+    let blocks: BTreeSet<u32> = match mints {
+        Some(set) => {
+            // The postings of this hour (its own day range).
+            let mut b = BTreeSet::new();
+            for m in set {
+                if let Some(Source::Blocks(found)) =
+                    sealed_sources(s, m, false, hour * HOUR, (hour + 1) * HOUR)?.remove(&hour)
+                {
+                    b.extend(found);
+                }
+            }
+            b
+        }
+        None => {
+            let n: u32 =
+                s.db.query_row("SELECT blocks FROM hours WHERE hour=?1", [hour], |r| {
+                    r.get(0)
+                })?;
+            (0..n).collect()
+        }
+    };
+    let (since, until) = (i64::MIN, i64::MAX);
+    let order = HourOrder::open(s, hour)?;
+    let ordered = order.is_some();
+    let mut scan = Scan {
+        key: "",
+        wallet: false,
+        buys: false,
+        since,
+        until,
+        after: None,
+        order,
+        tx: HourTx::open(s, hour)?,
+        live_tx: None,
+        chain_sort: ordered,
+        skipped: 0,
+        wallet_skipped: Vec::new(),
+        trades: Vec::new(),
+        replay: true,
+        mints,
+    };
+    let mut selected = BTreeMap::new();
+    for block in blocks {
+        for (pos, row) in s.block(hour, block)?.1.iter().enumerate() {
+            scan.row(row, hour, (block, pos as u32), &mut selected)?;
+        }
+        for (k, v) in std::mem::take(&mut selected) {
+            sink(k, v)?;
+        }
+    }
+    Ok((ordered, scan.skipped))
+}
+
 pub fn token_operations(s: &mut Store, mint: &str, p: &Params) -> Result<Value> {
     page(s, None, OperationScope::Mint(mint), p)
 }
@@ -715,11 +1184,13 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
     if until - since >= 86400 {
         // Nearly every token of the day is active: one scan beats a second lookup per token.
         let mut st =
-            s.db.prepare("SELECT mint,curves FROM token_days WHERE day>=?1 AND day<=?2")?;
+            s.db.prepare("SELECT mint,day,hod,curves FROM token_days WHERE day>=?1 AND day<=?2")?;
         let mut rows = st.query(days)?;
         while let Some(row) = rows.next()? {
             check_work(start, 0)?;
-            add(row.get(0)?, &row.get::<_, Vec<u8>>(1)?)?;
+            if s.published(row.get(1)?, row.get(2)?) {
+                add(row.get(0)?, &row.get::<_, Vec<u8>>(3)?)?;
+            }
         }
     } else {
         // Curves hold a whole day; decode only those of tokens with rows in an hour around the
@@ -728,18 +1199,21 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
         let first_hour = since / 3600 - 1;
         let end_hour = (until / 3600).saturating_add(i64::from(until % 3600 != 0)) + 1;
         let mut st =
-            s.db.prepare("SELECT mint,day,blocks FROM token_days WHERE day>=?1 AND day<=?2")?;
+            s.db.prepare("SELECT mint,day,hod,blocks FROM token_days WHERE day>=?1 AND day<=?2")?;
         let mut curves =
-            s.db.prepare("SELECT curves FROM token_days WHERE mint=?1 AND day=?2")?;
+            s.db.prepare("SELECT curves FROM token_days WHERE mint=?1 AND day=?2 AND hod=?3")?;
         let mut rows = st.query(days)?;
         while let Some(row) = rows.next()? {
             check_work(start, 0)?;
-            let (mint, day): (u32, i64) = (row.get(0)?, row.get(1)?);
-            let active = parse_entries(&row.get::<_, Vec<u8>>(2)?, 4)?
+            let (mint, day, hod): (u32, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+            if !s.published(day, hod) {
+                continue;
+            }
+            let active = parse_entries(&row.get::<_, Vec<u8>>(3)?, 4)?
                 .iter()
                 .any(|e| (first_hour..end_hour).contains(&(day * 24 + e[0] as i64)));
             if active {
-                let data: Vec<u8> = curves.query_row(params![mint, day], |r| r.get(0))?;
+                let data: Vec<u8> = curves.query_row(params![mint, day, hod], |r| r.get(0))?;
                 add(mint, &data)?;
             }
         }
@@ -844,6 +1318,243 @@ pub fn token_totals_live(
 ) -> Result<Value> {
     totals(s, Some(o), mint, p)
 }
+/// `creation` of `/totals`: the `create` row of a sealed hour (`null` while
+/// the token was created in an open hour: see `with_events` reads).
+fn creation_of(row: &Value) -> Value {
+    let decimals = row["decimals"].as_u64().and_then(|d| u8::try_from(d).ok());
+    json!({"timeMs": row["timestamp"].as_i64(), "slot": row["block"].as_i64(),
+        "signature": row["signature"].as_str(),
+        "signer": row["txSigner"].as_str(), "creator": row["creatorFeeAddress"].as_str(),
+        "pool": row["poolId"].as_str(),
+        "initialBuyRaw": decimals.and_then(|d| ops::raw_units(row.get("initialBuy")?, d)).map(|n| n.to_string())})
+}
+
+/// Token metadata of a provider row, copied verbatim (`null` when absent).
+const METADATA_FIELDS: [&str; 12] = [
+    "name",
+    "symbol",
+    "uri",
+    "supply",
+    "decimals",
+    "tokenProgram",
+    "mintAuthority",
+    "freezeAuthority",
+    "quoteMint",
+    "quoteName",
+    "quoteSymbol",
+    "quoteUri",
+];
+
+/// `metadata` of `/totals` and `/info` from one row of the mint; `None` for a
+/// row carrying none of name, symbol, uri, supply, decimals.
+fn metadata_of(row: &Value, source: &str) -> Option<Value> {
+    if !METADATA_FIELDS[..5]
+        .iter()
+        .any(|k| row.get(*k).is_some_and(|v| !v.is_null()))
+    {
+        return None;
+    }
+    let mut m: serde_json::Map<String, Value> = METADATA_FIELDS
+        .iter()
+        .map(|k| (k.to_string(), row.get(*k).cloned().unwrap_or(Value::Null)))
+        .collect();
+    m.insert("asOfMs".into(), row["timestamp"].as_i64().into());
+    m.insert("slot".into(), row["block"].as_i64().into());
+    m.insert("signature".into(), row["signature"].as_str().into());
+    m.insert("source".into(), source.into());
+    Some(Value::Object(m))
+}
+
+/// `(hour, block, first row, rows)` of each posting of a token in the stored
+/// hours around `[since, until)`, in row order: by hour, then by the hour row
+/// of the posting (its block's `row_start` plus its first row). Not by block
+/// id: a re-cut hour (`upgrade-hours`) numbers its new blocks after the old
+/// ones, so the highest id is not the last rows.
+fn token_postings(
+    s: &Store,
+    mint: &str,
+    since: i64,
+    until: i64,
+) -> Result<Vec<(i64, u32, u32, u32)>> {
+    let Some(id) = s.id(mint)? else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut row_start =
+        s.db.prepare_cached("SELECT row_start FROM blocks WHERE hour=?1 AND id=?2")?;
+    for (day, data) in s.token_days(id, "blocks", since / HOUR / 24 - 1, until / HOUR / 24 + 1)? {
+        for e in parse_entries(&data, 4)? {
+            let hour = day * 24 + e[0] as i64;
+            if s.hours.contains_key(&hour) {
+                let (block, start) = (u32::try_from(e[1])?, u32::try_from(e[2])?);
+                let first: u64 = row_start
+                    .query_row(params![hour, block], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(0);
+                out.push((
+                    (hour, first + u64::from(start)),
+                    (hour, block, start, u32::try_from(e[3])?),
+                ));
+            }
+        }
+    }
+    out.sort_unstable();
+    Ok(out.into_iter().map(|(_, p)| p).collect())
+}
+
+/// Latest known metadata of a mint, without a scan: its last row (highest
+/// provider line) in the newest open hour holding postings of it, else the
+/// last row of its last posting in the stored hours (blocks are sorted by
+/// mint then line), decoded alone (`block_rows`). The names (`name`,
+/// `symbol`, `uri`) of sealed hours are not in the blocks: they come from
+/// `tokens.t2` ([`sealed_names`]).
+fn latest_metadata(
+    s: &mut Store,
+    open: Option<&dyn LiveCurves>,
+    live: &LiveCoverage,
+    mint: &str,
+    postings: &[(i64, u32, u32, u32)],
+) -> Result<Option<Value>> {
+    let mut found = None;
+    if let Some(o) = open.filter(|_| !live.hours.is_empty())
+        && let Some(r) = o.latest_row(&live.hours, mint)?
+        && let Some(mut m) = metadata_of(&r, "open")
+    {
+        // The journal keeps the names (capped at projection).
+        if token_meta::FIELDS.iter().any(|k| !m[*k].is_null()) {
+            m["namesAsOfMs"] = m["asOfMs"].clone();
+            m["namesTruncated"] = (r["_namesTruncated"] == true).into();
+        }
+        found = Some(m);
+    }
+    if found.is_none()
+        && let Some(&(hour, block, start, len)) = postings.last()
+    {
+        // A row without metadata (a fee event): the rows just before it.
+        let positions: Vec<u32> =
+            (start + len.saturating_sub(METADATA_LOOKBACK)..start + len).collect();
+        let rows = s.block_rows(hour, block, &positions)?;
+        found = rows
+            .iter()
+            .rev()
+            .filter(|r| r["mint"] == mint)
+            .find_map(|r| metadata_of(r, "sealed"));
+    }
+    let named = found
+        .as_ref()
+        .is_some_and(|m| token_meta::FIELDS.iter().any(|k| !m[*k].is_null()));
+    if named {
+        return Ok(found);
+    }
+    let Some((_, e)) = sealed_names(s, mint, postings)? else {
+        return Ok(found);
+    };
+    let mut m = found.unwrap_or_else(|| {
+        let mut m: serde_json::Map<String, Value> = METADATA_FIELDS
+            .iter()
+            .map(|k| (k.to_string(), Value::Null))
+            .collect();
+        m.insert("asOfMs".into(), e.latest.time_ms.into());
+        m.insert("slot".into(), e.latest.slot.into());
+        m.insert("signature".into(), Value::Null);
+        m.insert("source".into(), "sealed".into());
+        Value::Object(m)
+    });
+    put_names(&mut m, &e.latest);
+    Ok(Some(m))
+}
+/// Rows of the last posting decoded for `metadata` (partial decode: about
+/// one millisecond per row on real blocks).
+const METADATA_LOOKBACK: u32 = 8;
+
+/// Writes the names of `seen` into a `metadata` object, with the time of
+/// the row they come from and whether one was cut.
+fn put_names(m: &mut Value, seen: &token_meta::Seen) {
+    m["name"] = seen.names.name.clone().into();
+    m["symbol"] = seen.names.symbol.clone().into();
+    m["uri"] = seen.names.uri.clone().into();
+    m["namesAsOfMs"] = seen.time_ms.into();
+    m["namesTruncated"] = seen.names.truncated.into();
+}
+
+/// The names of `mint` in the newest sealed hour that has them
+/// (`tokens.t2`), among the hours of its postings. Hours sealed before
+/// names were kept have no file and are skipped.
+pub fn sealed_names(
+    s: &Store,
+    mint: &str,
+    postings: &[(i64, u32, u32, u32)],
+) -> Result<Option<(i64, token_meta::Entry)>> {
+    let mut hours: Vec<i64> = postings.iter().map(|p| p.0).collect();
+    hours.dedup();
+    for hour in hours.into_iter().rev() {
+        if let Some(e) = hour_names(s, hour, mint)? {
+            return Ok(Some((hour, e)));
+        }
+    }
+    Ok(None)
+}
+
+/// The `tokens.t2` entry of `mint` in `hour`, if any.
+fn hour_names(s: &Store, hour: i64, mint: &str) -> Result<Option<token_meta::Entry>> {
+    let Some(name) = s.hours.get(&hour) else {
+        return Ok(None);
+    };
+    match token_meta::TokenFile::open(&s.directory().join("hours").join(name))? {
+        Some(f) => f.get(mint),
+        None => Ok(None),
+    }
+}
+
+/// `/v1/tokens/{mint}/info`: latest known metadata and the creation, without
+/// volumes or curves. Decodes at most two rows (or one journal frame): the
+/// creation is the first row of the token's first posting in the retained
+/// hours, when that row is its `create`. The creation's names come from its
+/// hour's `tokens.t2`, as in [`token_totals`].
+pub fn token_info(s: &mut Store, mint: &str) -> Result<Value> {
+    info(s, None, mint)
+}
+pub fn token_info_live(s: &mut Store, o: &dyn LiveCurves, mint: &str) -> Result<Value> {
+    info(s, Some(o), mint)
+}
+fn info(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str) -> Result<Value> {
+    let live = open.map(|o| o.coverage(&s.hours)).unwrap_or_default();
+    let (since, until) = bounds(s);
+    let postings = token_postings(s, mint, since, until)?;
+    let mut creation = Value::Null;
+    let mut created = None;
+    let mut create_hour = None;
+    if let Some(&(hour, block, start, _)) = postings.first().filter(|p| p.3 > 0)
+        && let Some(row) = s
+            .block_rows(hour, block, &[start])?
+            .first()
+            .filter(|r| r["mint"] == mint && r["action"] == "create")
+    {
+        created = row["timestamp"].as_i64();
+        creation = creation_of(row);
+        create_hour = Some(hour);
+    }
+    if let Some(hour) = create_hour
+        && let Some(e) = hour_names(s, hour, mint)?
+        && let Some(c) = creation.as_object_mut()
+    {
+        let seen = e.creation.as_ref().unwrap_or(&e.latest);
+        c.insert("name".into(), seen.names.name.clone().into());
+        c.insert("symbol".into(), seen.names.symbol.clone().into());
+        c.insert("uri".into(), seen.names.uri.clone().into());
+    }
+    if postings.is_empty()
+        && let Some(o) = open.filter(|_| !live.hours.is_empty())
+    {
+        created = o.summary(&live.hours, mint).created.map(|c| c.0);
+    }
+    let metadata = latest_metadata(s, open, &live, mint, &postings)?;
+    Ok(
+        json!({"mint":mint,"known":!postings.is_empty() || metadata.is_some() || created.is_some(),
+        "createdMs":created,"creation":creation,"metadata":metadata}),
+    )
+}
+
 fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) -> Result<Value> {
     let start = Instant::now();
     let live = open.map(|o| o.coverage(&s.hours)).unwrap_or_default();
@@ -865,33 +1576,45 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     };
     let mut v = Volume::default();
     let mut created = None;
+    let mut creation = Value::Null;
     let mut creation_complete = false;
+    let mut create_hour = None;
     let id = s.id(mint)?;
     if let Some(id) = id {
-        for (_, data) in s.days(
-            "token_days",
-            "mint",
-            id,
-            "curves",
-            since / HOUR / 24,
-            until / HOUR / 24,
-        )? {
+        for (_, data) in s.token_days(id, "curves", since / HOUR / 24, until / HOUR / 24)? {
             check_work(start, s.blocks_read)?;
             v.add(&Curves::decode(&data)?, quote, since, until)?;
         }
-        'find: for (hour, blocks) in postings(s, mint, false, since, until)? {
+        'find: for (hour, source) in sealed_sources(s, mint, false, since, until)? {
+            let Source::Blocks(blocks) = source else {
+                continue;
+            };
             for block in blocks {
                 check_work(start, s.blocks_read)?;
                 for row in s.block(hour, block)?.1 {
                     if row["mint"] == mint && row["action"] == "create" {
                         created = row["timestamp"].as_i64();
+                        creation = creation_of(row);
                         creation_complete = ops::row_ops(row, &mut Vec::new()).skipped_ops == 0;
+                        create_hour = Some(hour);
                         break 'find;
                     }
                 }
             }
         }
     }
+    // Names of the creation: its hour's `tokens.t2`.
+    if let Some(hour) = create_hour
+        && let Some(e) = hour_names(s, hour, mint)?
+        && let Some(c) = creation.as_object_mut()
+    {
+        let seen = e.creation.as_ref().unwrap_or(&e.latest);
+        c.insert("name".into(), seen.names.name.clone().into());
+        c.insert("symbol".into(), seen.names.symbol.clone().into());
+        c.insert("uri".into(), seen.names.uri.clone().into());
+    }
+    let postings = token_postings(s, mint, since, until)?;
+    let metadata = latest_metadata(s, open, &live, mint, &postings)?;
     // Open hours follow the sealed ones; their rows are counted once, by journal hour.
     if let Some(o) = open.filter(|_| !live.hours.is_empty()) {
         let summary = o.summary(&live.hours, mint);
@@ -936,6 +1659,7 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
         json!({"mint":mint,"quoteMint":quote,"cumulativeRaw":raw(v.total()?),"buyRaw":raw(v.buy),"sellRaw":raw(v.sell),"buys":v.buys,"sells":v.sells,
         "known":id.is_some() || created.is_some() || v.buys + v.sells > 0,"asOfMs":as_of,
         "scope":if live_until.is_some() {"retained_sealed_and_open_hours"} else {"retained_sealed_hours"},"coverage":cov,"partial":cov["complete"]!=true,
-        "sinceCreation":{"complete":complete,"createdMs":created,"reason":if complete {None}else{Some("creation, retained hours or collection coverage incomplete")}}}),
+        "sinceCreation":{"complete":complete,"createdMs":created,"reason":if complete {None}else{Some("creation, retained hours or collection coverage incomplete")}},
+        "creation":creation,"metadata":metadata}),
     )
 }

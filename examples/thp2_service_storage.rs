@@ -2,7 +2,7 @@
 //! cargo build --release --bin history2 --example thp2_service_storage
 //! target/release/examples/thp2_service_storage NEW_DIR OPS SEED [BOT_EVERY]
 //! BOT_EVERY=k gives every k-th operation to one bot wallet trading every mint
-//! and adds `wallet_trades` measurements (size, migration, page latency).
+//! and adds `wallets.t2` measurements (size, rebuild, page latency).
 //! THP2_BLOCK_ROWS overrides the 512-row blocks (production default: 2048).
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -174,46 +174,48 @@ fn main() -> Result<()> {
         "non-repeatable responses"
     );
     ensure!(files(&thp2)? == before, "API changed stored bytes");
-    let wallet_trades = if bot_every > 0 {
-        measure_wallet_trades(&thp2, &binary, &p)?
+    let wallet_files = if bot_every > 0 {
+        measure_wallet_files(&thp2, &binary, &p)?
     } else {
         Value::Null
     };
     println!(
         "{}",
-        json!({"wallet_trades":wallet_trades,"seed":seed,"ops":n,"mints":mints,"wallets":wallets,"thp2_bytes_with_signatures":with_sigs,
+        json!({"wallet_files":wallet_files,"seed":seed,"ops":n,"mints":mints,"wallets":wallets,"thp2_bytes_with_signatures":with_sigs,
         "thp2_bytes_without_signatures":bytes,"thp2_bytes_per_op":bytes as f64/n as f64,"api_additional_bytes":0,
         "query_passes":5,"operation_count_checked":n,"api_response_sha256":responses[0],"files_unchanged":true})
     );
     Ok(())
 }
 
-/// Table size, migration time and bot wallet pages, table versus block scan.
-fn measure_wallet_trades(thp2: &Path, binary: &Path, window: &query::Params) -> Result<Value> {
+fn wallet_file_paths(thp2: &Path) -> Result<Vec<PathBuf>> {
+    let mut v = Vec::new();
+    for e in fs::read_dir(thp2.join("hours"))? {
+        let p = e?.path().join(token_history::wallet_file::NAME);
+        if p.exists() {
+            v.push(p);
+        }
+    }
+    Ok(v)
+}
+
+/// `wallets.t2` size, rebuild time and bot wallet pages, wallet file versus
+/// the scan of every block (no wallet file).
+fn measure_wallet_files(thp2: &Path, binary: &Path, window: &query::Params) -> Result<Value> {
     use std::time::Instant;
-    let index = thp2.join("index.sqlite");
-    let rows: i64 = rusqlite::Connection::open(&index)?.query_row(
-        "SELECT count(*) FROM wallet_trades",
-        [],
-        |r| r.get(0),
-    )?;
-    let with_table = fs::metadata(&index)?.len();
-    let copy = thp2.with_extension("no-table.sqlite");
-    fs::copy(&index, &copy)?;
-    let db = rusqlite::Connection::open(&copy)?;
-    db.execute_batch("DROP TABLE wallet_trades_wallets; VACUUM;")?;
-    let without_wallets = fs::metadata(&copy)?.len();
-    db.execute_batch("DROP TABLE wallet_trades; DROP TABLE wallet_trades_hours; VACUUM;")?;
-    drop(db);
-    let without = fs::metadata(&copy)?.len();
-    fs::remove_file(&copy)?;
+    let paths = wallet_file_paths(thp2)?;
+    let (mut bytes, mut entries) = (0u64, 0u64);
+    for p in &paths {
+        bytes += fs::metadata(p)?.len();
+        entries += token_history::wallet_file::WalletFile::open(p)?.entries;
+    }
     let bot = address("bot", 0);
     let mut pages = serde_json::Map::new();
     pages.insert("per_block".into(), measure_blocks(thp2, &bot)?);
     for limit in [200, 1000] {
         let mut p = window.clone();
         p.insert("limit".into(), limit.to_string());
-        for path in ["table", "block_scan"] {
+        for path in ["wallet_file", "block_scan"] {
             let mut times = Vec::new();
             let mut outcome = Value::Null;
             let mut p = p.clone();
@@ -228,7 +230,7 @@ fn measure_wallet_trades(thp2: &Path, binary: &Path, window: &query::Params) -> 
                     best = best.min(t.elapsed().as_secs_f64() * 1000.0);
                     v = match r {
                         Ok(v) => {
-                            json!({"items":v["items"].as_array().unwrap().len(),"next":v["nextCursor"],"blocks":store.blocks_read})
+                            json!({"items":v["items"].as_array().unwrap().len(),"next":v["nextCursor"],"blocks":store.blocks_read,"frames":store.wallet_frames_read})
                         }
                         Err(e) => json!({"error":e.to_string(),"blocks":store.blocks_read}),
                     };
@@ -245,36 +247,29 @@ fn measure_wallet_trades(thp2: &Path, binary: &Path, window: &query::Params) -> 
                 format!("limit_{limit}_{path}"),
                 json!({"ms_first_then_next":times,"last":outcome}),
             );
-            if path == "table" {
-                // Force the block scan: the hour is no longer marked as indexed.
-                rusqlite::Connection::open(&index)?
-                    .execute("DELETE FROM wallet_trades_hours", [])?;
+            if path == "wallet_file" {
+                // Force the block scan: no wallet file.
+                for f in wallet_file_paths(thp2)? {
+                    fs::remove_file(f)?;
+                }
             }
         }
-        // Restore through the real migration command and time it.
-        rusqlite::Connection::open(&index)?.execute_batch("DELETE FROM wallet_trades;")?;
+        // Restore through the real rebuild command and time it.
         let t = Instant::now();
         let ok = Command::new(binary)
-            .args(["index-wallet-trades".into(), thp2.display().to_string()])
+            .args(["build-wallet-files".into(), thp2.display().to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()?
             .success();
-        ensure!(ok, "index-wallet-trades failed");
+        ensure!(ok, "build-wallet-files failed");
         pages.insert(
-            format!("migration_seconds_run_{limit}"),
+            format!("rebuild_seconds_run_{limit}"),
             t.elapsed().as_secs_f64().into(),
         );
     }
-    let bot_trades: i64 = rusqlite::Connection::open(&index)?.query_row(
-        "SELECT count(*) FROM wallet_trades WHERE wallet=(SELECT id FROM keys WHERE addr=?1)",
-        [token_history::history::address_key(&bot)],
-        |r| r.get(0),
-    )?;
-    Ok(
-        json!({"rows":rows,"bot_trades":bot_trades,"index_bytes_with_table":with_table,"index_bytes_without_table":without,
-        "table_bytes":with_table-without,"table_bytes_per_trade":(with_table-without) as f64/rows as f64,"hour_wallets_bytes":with_table-without_wallets,"hour_wallets_bytes_per_trade":(with_table-without_wallets) as f64/rows as f64,"pages":pages}),
-    )
+    Ok(json!({"files":paths.len(),"entries":entries,"bytes":bytes,
+        "bytes_per_entry":bytes as f64/entries.max(1) as f64,"pages":pages}))
 }
 
 /// ms per block of the bot: full `block()` versus `block_rows()` on the bot rows
@@ -283,16 +278,15 @@ fn measure_blocks(thp2: &Path, bot: &str) -> Result<Value> {
     use std::{collections::BTreeMap, time::Instant};
     let store = Store::snapshot(thp2)?;
     let mut groups: BTreeMap<(i64, u32), Vec<u32>> = BTreeMap::new();
-    {
-        let mut st = store.db.prepare(
-            "SELECT hour,blk,pos FROM wallet_trades WHERE wallet=(SELECT id FROM keys WHERE addr=?1)",
-        )?;
-        let mut q = st.query([token_history::history::address_key(bot)])?;
-        while let Some(r) = q.next()? {
-            groups
-                .entry((r.get(0)?, r.get(1)?))
-                .or_default()
-                .push(r.get(2)?);
+    let id = store.id(bot)?.unwrap_or(u32::MAX);
+    for &hour in store.hours.keys() {
+        let files = store.hour_files(hour)?.unwrap();
+        if let Some(wf) = token_history::wallet_file::current(&files, thp2)?
+            && let Some(p) = wf.lookup(id)?
+        {
+            for (blk, pos) in p.entries {
+                groups.entry((hour, blk)).or_default().push(pos);
+            }
         }
     }
     drop(store);

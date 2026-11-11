@@ -350,7 +350,6 @@ pub(super) fn query(
         }
         json!({"representation":"rows"})
     };
-    drop(accept);
     check_revisions(&db)?;
     let report = json!({"stage":"temporal_query","factor":factor,"duration_ms":duration,"mode":mode,
         "since_ms":since,"until_ms":until,"seconds":clock.elapsed().as_secs_f64(),

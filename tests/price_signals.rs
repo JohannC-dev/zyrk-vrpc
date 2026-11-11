@@ -110,7 +110,7 @@ fn normalized_journal_operations_reach_the_separate_signal_api() -> Result<()> {
     assert_eq!(body["rules"][0]["warmingMints"], 1);
     assert_eq!(price_control(&cfg, &Method::Delete, lease, b"", now).0, 200);
     assert_eq!(
-        shared.lock().unwrap().prices.events(0, 100, now)?["statistics"]["leases"],
+        shared.lock().unwrap().prices.events(0, 100, now, None)?["statistics"]["leases"],
         0
     );
     Ok(())
@@ -253,13 +253,13 @@ fn batch_leases_are_bounded_and_return_individual_errors() -> Result<()> {
         413
     );
     let prices = cfg.stream.lock().unwrap().prices.clone();
-    assert_eq!(prices.events(0, 10, now)?["statistics"]["leases"], 2);
+    assert_eq!(prices.events(0, 10, now, None)?["statistics"]["leases"], 2);
     let release = "/internal/v1/price-signals/leases/release";
     assert_eq!(
         price_control(&cfg, &Method::Post, release, br#"{"ids":["a","b"]}"#, now).0,
         200
     );
-    let stats = prices.events(0, 10, now)?;
+    let stats = prices.events(0, 10, now, None)?;
     assert_eq!(stats["statistics"]["leases"], 0);
     assert_eq!(stats["statistics"]["rules"], 0);
     Ok(())

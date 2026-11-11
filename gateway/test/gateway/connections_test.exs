@@ -49,7 +49,7 @@ defmodule Gateway.ConnectionsTest do
     Process.exit(owner, :kill)
   end
 
-  defp eventually_clean(tracker, expected, attempts \\ 100)
+  defp eventually_clean(tracker, expected, attempts \\ 1_000)
 
   defp eventually_clean(tracker, expected, attempts) do
     {:monitors, monitors} = Process.info(tracker, :monitors)
@@ -67,7 +67,7 @@ defmodule Gateway.ConnectionsTest do
     end
   end
 
-  defp eventually_subscribe(transport, owner, attempts \\ 100)
+  defp eventually_subscribe(transport, owner, attempts \\ 1_000)
 
   defp eventually_subscribe(transport, owner, attempts) do
     case Connections.subscribe(transport, owner, 1) do

@@ -134,7 +134,8 @@ impl Both {
             for side in [SideFilter::Any, SideFilter::Buy, SideFilter::Sell] {
                 for (since, until) in windows {
                     for partial in [false, true] {
-                        let r = request(&scope, side, since, until, partial, true);
+                        let mut r = request(&scope, side, since, until, partial, true);
+                        r.with_tx = true;
                         // Debug text: `NaN` columns compare equal there.
                         let a = batches(&shared, r.clone());
                         let b = batches(&mapped, r);
@@ -160,6 +161,12 @@ impl Both {
                 strip(shared.token_totals(&m, None)),
                 strip(mapped.token_totals(&m, None)),
                 "totals {m}"
+            );
+            let info = shared.token_info(&m).unwrap();
+            assert_eq!(info, mapped.token_info(&m).unwrap(), "info {m}");
+            assert_eq!(
+                info["metadata"],
+                strip(shared.token_totals(&m, None))["metadata"]
             );
         }
         for (since, until) in [

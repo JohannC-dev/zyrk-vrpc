@@ -7,6 +7,8 @@ defmodule Gateway.Application do
     Gateway.Keys.init_table()
     Gateway.Usage.init_table()
     Gateway.RateLimit.init_table()
+    # A wrong WEBHOOK_BLOCKED_CIDRS stops the start, never a delivery.
+    Gateway.Webhooks.Guard.cidrs!(Application.get_env(:gateway, :webhook_blocked_cidrs, []))
 
     workers =
       if Application.get_env(:gateway, :start_workers, true) do
@@ -14,7 +16,14 @@ defmodule Gateway.Application do
           if(Application.get_env(:gateway, :key_source) == :subscription,
             do: [Gateway.ConvexSync],
             else: []
-          ) ++ [Gateway.EventPoller, Gateway.PricePoller]
+          ) ++
+          [Gateway.EventPoller, Gateway.PricePoller] ++
+          if(
+            is_binary(Application.get_env(:gateway, :functions_url)) and
+              Application.get_env(:gateway, :webhooks_enabled, true),
+            do: [Gateway.Webhooks.Worker],
+            else: []
+          )
       else
         []
       end

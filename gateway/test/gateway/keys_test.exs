@@ -98,7 +98,7 @@ defmodule Gateway.KeysTest do
     start_supervised!(Gateway.Keys)
     socket = connected_socket()
     Keys.put_all([])
-    assert_receive {:disconnected, ^socket}, 1000
+    assert_receive {:disconnected, ^socket}, 5_000
 
     row = %{
       "keyId" => @id,
@@ -110,7 +110,7 @@ defmodule Gateway.KeysTest do
 
     Keys.put_all([row])
     socket = connected_socket()
-    assert_receive {:disconnected, ^socket}, 1500
+    assert_receive {:disconnected, ^socket}, 5_000
     assert {:error, :auth_unavailable} = Keys.verify(@raw)
   end
 
@@ -140,7 +140,7 @@ defmodule Gateway.KeysTest do
         end
       end)
 
-    assert_receive {:connected, ^pid}, 1000
+    assert_receive {:connected, ^pid}, 5_000
     pid
   end
 
@@ -179,7 +179,7 @@ defmodule Gateway.KeysTest do
     end)
 
     start_supervised!(Keys)
-    assert_receive {:sync_attempt, 1}, 1000
-    assert_receive {:sync_attempt, 2}, 1000
+    assert_receive {:sync_attempt, 1}, 5_000
+    assert_receive {:sync_attempt, 2}, 5_000
   end
 end

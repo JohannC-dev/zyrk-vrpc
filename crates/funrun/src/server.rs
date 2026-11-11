@@ -2,6 +2,11 @@
 //! token, same `x-functions-account` header, same status codes and error
 //! bodies. Only `/health/*` answers without the token.
 //!
+//! `GET /admin/snapshot` ([`crate::admin`]) is the operator's: same token,
+//! and only **without** `x-functions-account`. The gateway's user proxy
+//! always sends that header and only reaches `/v1/...`, so no user request
+//! can get there.
+//!
 //! [`serve`] runs it with the limits of v1's `node:http` server
 //! ([`HttpLimits`]).
 use std::future::Future;
@@ -20,13 +25,36 @@ use tokio::sync::Semaphore;
 
 use crate::engine::{Engine, Launch};
 use crate::error::{Error, Kind, Result, fault, invalid, log_event};
-use crate::model::{is_account, is_execution_id, is_name, now_ms};
+use crate::model::{Job, is_account, is_execution_id, is_name, now_ms};
 
 pub struct Api {
     pub engine: Arc<Engine>,
     expected: Vec<u8>,
     /// See [`HttpLimits::request_timeout`].
     request_timeout: Duration,
+    /// The last admin snapshot and when it was built ([`crate::admin::CACHE_MS`]).
+    snapshot: std::sync::Mutex<Option<(Instant, Value)>>,
+    /// `GET /v1/history/...` (exports for local runs); `None`: the route
+    /// answers `history_unavailable`.
+    history: Option<Arc<crate::export::HistoryExport>>,
+}
+
+impl Api {
+    /// The admin snapshot, rebuilt at most every [`crate::admin::CACHE_MS`].
+    /// Concurrent callers wait for one build instead of each running it.
+    fn admin_snapshot(&self) -> Result<Value> {
+        let mut cached = self.snapshot.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = Duration::from_millis(crate::admin::CACHE_MS);
+        if let Some((at, value)) = cached.as_ref()
+            && at.elapsed() < fresh
+        {
+            return Ok(value.clone());
+        }
+        let value =
+            crate::admin::snapshot_with(&self.engine, self.history.as_ref().map(|h| &h.limits))?;
+        *cached = Some((Instant::now(), value.clone()));
+        Ok(value)
+    }
 }
 
 /// The limits of v1 (deleted `functions-runtime/src/server.ts`: `requestTimeout`,
@@ -50,6 +78,10 @@ pub struct HttpLimits {
     pub request_timeout: Duration,
     /// After the shutdown signal, requests in flight get this long.
     pub shutdown_grace: Duration,
+    /// A peer that takes nothing of a response for this long (it stopped
+    /// reading) loses its connection ([`StallGuard`]): a slow client never
+    /// keeps one of the `max_connections`.
+    pub send_stall: Duration,
 }
 
 impl Default for HttpLimits {
@@ -59,6 +91,7 @@ impl Default for HttpLimits {
             header_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(15),
             shutdown_grace: Duration::from_secs(20),
+            send_stall: Duration::from_secs(30),
         }
     }
 }
@@ -70,6 +103,16 @@ pub fn router(engine: Arc<Engine>, token: &str) -> Router {
 }
 
 pub fn router_with(engine: Arc<Engine>, token: &str, request_timeout: Duration) -> Router {
+    router_with_history(engine, token, request_timeout, None)
+}
+
+/// [`router_with`], with the history served to `zyrk export`.
+pub fn router_with_history(
+    engine: Arc<Engine>,
+    token: &str,
+    request_timeout: Duration,
+    history: Option<Arc<crate::export::HistoryExport>>,
+) -> Router {
     assert!(
         token.len() >= 32,
         "FUNCTIONS_TOKEN must contain at least 32 bytes"
@@ -78,6 +121,8 @@ pub fn router_with(engine: Arc<Engine>, token: &str, request_timeout: Duration) 
         engine,
         expected: format!("Bearer {token}").into_bytes(),
         request_timeout,
+        snapshot: std::sync::Mutex::new(None),
+        history,
     });
     Router::new().fallback(handle).with_state(api)
 }
@@ -105,7 +150,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
     a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn failure(error: Error) -> Response {
+fn failure(api: &Api, error: Error) -> Response {
     match error {
         Error::Fault(f) if f.0.code == REQUEST_TIMEOUT => {
             let mut response = reply(408, json!({"error": f.0}));
@@ -124,7 +169,9 @@ fn failure(error: Error) -> Response {
             reply(400, json!({"error": "invalid_request", "message": message}))
         }
         Error::Internal(message) => {
-            log_event("api_error", &[("message", &message)]);
+            api.engine
+                .monitor
+                .incident("api_error", None, &[("message", &message)]);
             reply(500, json!({"error": "internal_error"}))
         }
     }
@@ -134,7 +181,7 @@ async fn handle(State(api): State<Arc<Api>>, request: Request) -> Response {
     let deadline = Instant::now() + api.request_timeout;
     match route(&api, request, deadline).await {
         Ok(response) => response,
-        Err(error) => failure(error),
+        Err(error) => failure(&api, error),
     }
 }
 
@@ -202,6 +249,15 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
     if !same(supplied, &api.expected) {
         return Ok(reply(401, json!({"error": "unauthorized"})));
     }
+    if path == ["admin", "snapshot"] {
+        if parts.headers.contains_key("x-functions-account") || parts.method != Method::GET {
+            return Ok(reply(404, json!({"error": "not_found"})));
+        }
+        return Ok(reply(200, api.admin_snapshot()?));
+    }
+    if path.first() == Some(&"internal") {
+        return internal(api, &parts.method, &path, request_body, deadline).await;
+    }
     let account = parts
         .headers
         .get("x-functions-account")
@@ -243,11 +299,93 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
             let stream = engine.db.tx(|s| s.stream(&account, cursor, 50))?;
             return Ok(reply(200, stream));
         }
+        (Some("history"), 4) if method == Method::GET => {
+            let Some(export) = api.history.clone() else {
+                return Ok(reply(
+                    503,
+                    json!({"error": {"kind": "infrastructure", "code": "history_unavailable",
+                        "message": "History export is not enabled on this server"}, "retryAfterMs": 5000}),
+                ));
+            };
+            return Ok(export
+                .handle(engine, &account, path[2], path[3], query, deadline)
+                .await);
+        }
         (Some("measurements"), 2) if method == Method::GET => {
             return Ok(reply(200, engine.db.tx(|s| s.measurements(&account))?));
         }
+        (Some("storage"), _) => {
+            let deadline = Instant::now() + Duration::from_millis(engine.options.storage.upload_ms);
+            return Ok(crate::storage_http::handle(
+                engine,
+                &account,
+                &method,
+                &path[2..],
+                query,
+                &parts.headers,
+                request_body,
+                deadline,
+            )
+            .await);
+        }
+        (Some("webhook"), _) => {
+            return webhook(api, &account, &method, &path, query, request_body, deadline).await;
+        }
         (Some("programs"), _) => {
             return programs(api, &account, &method, &path, request_body, deadline).await;
+        }
+        (Some("replays"), 2) if method == Method::GET => {
+            let list = engine.db.read(|s| s.replays(&account, None, 100))?;
+            return Ok(reply(200, Value::Array(list)));
+        }
+        (Some("replays"), 3 | 4) => {
+            let id = path[2];
+            if !is_execution_id(id) {
+                return Err(invalid("replay id", "expected ^[A-Za-z0-9:-]{1,100}$"));
+            }
+            let number = |key: &str| -> i64 {
+                query
+                    .split('&')
+                    .find_map(|p| p.strip_prefix(key)?.strip_prefix('='))
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0)
+            };
+            let found = match (path.get(3).copied(), &method) {
+                (None, &Method::GET) => engine.db.read(|s| s.replay(&account, id))?,
+                (Some("cancel"), &Method::POST) => crate::replay::cancel(engine, &account, id)?,
+                (Some("executions"), &Method::GET) => {
+                    if engine.db.read(|s| s.replay(&account, id))?.is_none() {
+                        None
+                    } else {
+                        let after = number("after").clamp(0, u32::MAX as i64) as u32;
+                        let jobs = engine.db.tx(|s| {
+                            s.expire(now_ms())?;
+                            s.replay_jobs(&account, id, after, 100)
+                        })?;
+                        Some(Value::Array(jobs.iter().map(Job::to_value).collect()))
+                    }
+                }
+                // The replay's feed (emits, then final records of its
+                // executions): reading after N frees up to N.
+                (Some("emits"), &Method::GET) => {
+                    if engine.db.read(|s| s.replay(&account, id))?.is_none() {
+                        None
+                    } else {
+                        let after = number("after_seq");
+                        Some(Value::Array(
+                            engine
+                                .feeds
+                                .read(&account, id, after, 200)
+                                .unwrap_or_default(),
+                        ))
+                    }
+                }
+                _ => return Ok(reply(404, json!({"error": "not_found"}))),
+            };
+            return Ok(match found {
+                Some(v) => reply(200, v),
+                None => reply(404, json!({"error": "replay_not_found"})),
+            });
         }
         (Some("executions"), 3 | 4) => {
             let id = path[2];
@@ -277,6 +415,146 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
         _ => {}
     }
     Ok(reply(404, json!({"error": "not_found"})))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LeaseBody {
+    #[serde(default)]
+    wait_ms: u64,
+    #[serde(default)]
+    max: Option<u32>,
+    /// Of `max`, how many may belong to slow accounts (default: all).
+    #[serde(default)]
+    max_slow: Option<u32>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RotateBody {
+    #[serde(default)]
+    keep_previous_ms: Option<i64>,
+    #[serde(default)]
+    force: bool,
+}
+
+/// Routes of the gateway's webhook deliverer (service token, no account).
+async fn internal(
+    api: &Api,
+    method: &Method,
+    path: &[&str],
+    request_body: Body,
+    deadline: Instant,
+) -> Result<Response> {
+    let engine = &api.engine;
+    let options = &engine.options.webhook;
+    match (path, method) {
+        (["internal", "webhooks", "lease"], &Method::POST) => {
+            let payload: LeaseBody = body(api, request_body, deadline).await?;
+            // Under the HTTP request timeout of both sides.
+            let wait = Duration::from_millis(payload.wait_ms.min(10_000));
+            let max = payload.max.unwrap_or(64).clamp(1, 1024);
+            let max_slow = payload.max_slow.unwrap_or(max).min(max);
+            let leases =
+                crate::webhooks::lease_wait(&engine.db, options, max, max_slow, wait).await?;
+            Ok(reply(200, json!({"messages": leases})))
+        }
+        (["internal", "webhooks", "result"], &Method::POST) => {
+            let report: crate::webhooks::Report = body(api, request_body, deadline).await?;
+            let current = engine
+                .db
+                .tx(|s| s.record_webhook(&report, options, now_ms()))?;
+            Ok(reply(200, json!({"recorded": current})))
+        }
+        _ => Ok(reply(404, json!({"error": "not_found"}))),
+    }
+}
+
+/// `/v1/webhook` (the user's `/v1/functions/webhook`).
+#[allow(clippy::too_many_arguments)]
+async fn webhook(
+    api: &Api,
+    account: &str,
+    method: &Method,
+    path: &[&str],
+    query: &str,
+    request_body: Body,
+    deadline: Instant,
+) -> Result<Response> {
+    let engine = &api.engine;
+    let options = &engine.options.webhook;
+    let not_configured = || reply(404, json!({"error": "webhook_not_configured"}));
+    match (path.get(2).copied(), path.len(), method) {
+        (None, 2, &Method::GET) => Ok(reply(
+            200,
+            engine.db.tx(|s| s.webhook_config(account, now_ms()))?,
+        )),
+        (None, 2, &Method::PUT) => {
+            let payload: crate::webhooks::ConfigBody = body(api, request_body, deadline).await?;
+            Ok(reply(
+                200,
+                engine
+                    .db
+                    .tx(|s| s.put_webhook(account, &payload, options, now_ms()))?,
+            ))
+        }
+        (None, 2, &Method::DELETE) => {
+            if engine.db.tx(|s| s.delete_webhook(account))? {
+                Ok(reply(200, json!({"ok": true})))
+            } else {
+                Ok(not_configured())
+            }
+        }
+        (Some("rotate"), 3, &Method::POST) => {
+            let payload: RotateBody = body(api, request_body, deadline).await?;
+            match engine.db.tx(|s| {
+                s.rotate_webhook(
+                    account,
+                    payload.keep_previous_ms,
+                    payload.force,
+                    options,
+                    now_ms(),
+                )
+            })? {
+                Some(config) => Ok(reply(200, config)),
+                None => Ok(not_configured()),
+            }
+        }
+        (Some("test"), 3, &Method::POST) => {
+            let queued = engine.db.tx(|s| {
+                s.enqueue_webhook(
+                    account,
+                    "test",
+                    None,
+                    None,
+                    json!({"message": "Test message from Zyrk hosted functions"}),
+                    options,
+                    now_ms(),
+                )
+            })?;
+            match queued {
+                Some((id, seq)) => Ok(reply(202, json!({"id": id, "seq": seq}))),
+                None => Ok(not_configured()),
+            }
+        }
+        (Some("deliveries"), 3, &Method::GET) => {
+            let mut limit = 50u32;
+            for pair in query.split('&') {
+                if let Some(value) = pair.strip_prefix("limit=") {
+                    limit = value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|n| (1..=100).contains(n))
+                        .ok_or_else(|| invalid("limit", "expected 1 to 100"))?;
+                }
+            }
+            Ok(reply(
+                200,
+                engine.db.tx(|s| s.webhook_deliveries(account, limit))?,
+            ))
+        }
+        _ => Ok(reply(404, json!({"error": "not_found"}))),
+    }
 }
 
 async fn programs(
@@ -366,6 +644,15 @@ async fn programs(
             )?;
             Ok(reply(202, job.summary()))
         }
+        (Some("replay" | "replays"), 4, &Method::POST) => {
+            let payload: Value = body(api, request_body, deadline).await?;
+            let record = crate::replay::start(engine, account, program, payload)?;
+            Ok(reply(202, record))
+        }
+        (Some("replays"), 4, &Method::GET) => {
+            let list = engine.db.read(|s| s.replays(account, Some(program), 100))?;
+            Ok(reply(200, Value::Array(list)))
+        }
         (Some("executions"), 4, &Method::GET) => {
             let jobs: Vec<Value> = engine
                 .db
@@ -387,6 +674,90 @@ async fn programs(
     }
 }
 
+/// A connection whose writes may not stall: when the peer accepts no byte
+/// for `limit` while a response is being written, the write fails and the
+/// connection closes.
+pub struct StallGuard<S> {
+    inner: S,
+    limit: Duration,
+    stalled: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> StallGuard<S> {
+    pub fn new(inner: S, limit: Duration) -> Self {
+        Self {
+            inner,
+            limit,
+            stalled: None,
+        }
+    }
+
+    /// `Pending` from the peer: armed (once) and polled, so that the task
+    /// wakes when the limit passes.
+    fn stall(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        use std::future::Future as _;
+        let limit = self.limit;
+        let sleep = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        match sleep.as_mut().poll(cx) {
+            std::task::Poll::Ready(()) => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the peer stopped reading",
+            ))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for StallGuard<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for StallGuard<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        use std::task::Poll;
+        match std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) {
+            Poll::Ready(result) => {
+                self.stalled = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => self.stall(cx).map(|r| r.map(|()| 0)),
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        use std::task::Poll;
+        match std::pin::Pin::new(&mut self.inner).poll_flush(cx) {
+            Poll::Ready(result) => {
+                self.stalled = None;
+                Poll::Ready(result)
+            }
+            Poll::Pending => self.stall(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// Serves `app` on `listener` with `limits` until `shutdown` resolves, then
 /// lets requests in flight finish for at most `limits.shutdown_grace`.
 pub async fn serve(
@@ -395,6 +766,21 @@ pub async fn serve(
     limits: HttpLimits,
     shutdown: impl Future<Output = ()>,
 ) {
+    serve_monitored(listener, app, limits, shutdown, None).await
+}
+
+/// [`serve`], recording refused connections and accept errors as incidents.
+pub async fn serve_monitored(
+    listener: TcpListener,
+    app: Router,
+    limits: HttpLimits,
+    shutdown: impl Future<Output = ()>,
+    monitor: Option<Arc<crate::monitor::Monitor>>,
+) {
+    let incident = |event: &str, fields: &[(&str, &str)]| match &monitor {
+        Some(monitor) => monitor.incident(event, None, fields),
+        None => log_event(event, fields),
+    };
     use hyper_util::rt::{TokioIo, TokioTimer};
     use hyper_util::server::graceful::GracefulShutdown;
     use hyper_util::service::TowerToHyperService;
@@ -415,7 +801,7 @@ pub async fn serve(
                 Ok((stream, _)) => stream,
                 Err(error) => {
                     // Out of descriptors and the like: retry shortly.
-                    log_event("accept_failed", &[("message", &error.to_string())]);
+                    incident("accept_failed", &[("message", &error.to_string())]);
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
@@ -426,7 +812,7 @@ pub async fn serve(
             drop(stream);
             refused += 1;
             if refused_logged.is_none_or(|at| at.elapsed() >= Duration::from_secs(10)) {
-                log_event(
+                incident(
                     "connection_refused",
                     &[
                         ("message", "too many connections"),
@@ -439,6 +825,7 @@ pub async fn serve(
             continue;
         };
         let _ = stream.set_nodelay(true);
+        let stream = StallGuard::new(stream, limits.send_stall);
         let connection =
             builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(app.clone()));
         let connection = graceful.watch(connection);

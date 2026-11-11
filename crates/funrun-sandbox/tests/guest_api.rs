@@ -163,15 +163,22 @@ fn context_has_the_sdk_shape() {
         }"#,
     );
     let ran = fake.run("p", "shape", json!({}));
+    let storage_area = json!({
+        "put": "function", "get": "function", "head": "function", "delete": "function",
+        "list": "function", "usage": "function", "getText": "function", "getJSON": "function",
+        "putJSON": "function", "writer": "function"
+    });
     assert_eq!(
         ran.ok()["shape"],
         json!({
             "execution": { "id": "string", "workflow": "string", "program": "string", "version": "string", "attempt": "number" },
-            "data": { "walletTrades": "function", "tokenTrades": "function", "tokenTotals": "function", "volumeSearch": "function" },
+            "data": { "walletTrades": "function", "tokenTrades": "function", "tokenTotals": "function", "tokenInfo": "function", "volumeSearch": "function" },
             "state": { "get": "function", "set": "function", "delete": "function" },
             "jobs": { "start": "function", "wait": "function", "result": "function", "continue": "function" },
-            "subscriptions": { "set": "function", "remove": "function" },
-            "invoke": "function", "log": "function", "emit": "function"
+            "subscriptions": { "set": "function", "remove": "function", "replay": "function" },
+            "storage": { "short": storage_area, "long": storage_area, "durable": storage_area },
+            "invoke": "function", "log": "function", "emit": "function",
+            "webhook": { "send": "function" }
         })
     );
     assert_eq!(
@@ -194,6 +201,7 @@ fn context_methods_become_host_operations() {
             await ctx.jobs.result(job);
             await ctx.subscriptions.set("s", { kind: "interval", everyMs: 1000 });
             await ctx.subscriptions.remove("s");
+            await ctx.subscriptions.replay({ subscription: { function: "f", trigger: { kind: "interval", everyMs: 1000 } }, sinceMs: 1, untilMs: 2 });
             await ctx.log("hello");
             await ctx.emit({ e: 1 });
             return { got, job };
@@ -229,6 +237,9 @@ fn context_methods_become_host_operations() {
                 subscription: json!({ "kind": "interval", "everyMs": 1000 })
             },
             HostOp::Unsubscribe { name: "s".into() },
+            HostOp::Replay {
+                request: json!({ "subscription": { "function": "f", "trigger": { "kind": "interval", "everyMs": 1000 } }, "sinceMs": 1, "untilMs": 2 })
+            },
             HostOp::Log {
                 value: json!("hello")
             },
@@ -237,7 +248,7 @@ fn context_methods_become_host_operations() {
             },
         ]
     );
-    assert_eq!(ran.usage.host_ops, 11);
+    assert_eq!(ran.usage.host_ops, 12);
 }
 
 #[test]
@@ -414,6 +425,43 @@ fn token_trades_filter_side_and_signatures() {
 }
 
 #[test]
+fn market_columns_only_when_asked() {
+    let mut fake = sandbox(&format!(
+        r#"read: async (ctx) => {{
+            const w = {w};
+            const out = [];
+            for await (const b of ctx.data.tokenTrades("{MINT}", w)) out.push({{ market: b.market === undefined }});
+            for await (const b of ctx.data.tokenTrades("{MINT}", {{ ...w, withMarket: true }})) {{
+                const m = b.market;
+                out.push({{
+                    reserve: typeof m.tokenReserve[0], first: String(m.tokenReserve[0]),
+                    fee: m.poolFeeBps[0], signer: b.addresses[m.signer[0]], priority: String(m.priorityFeeRaw[0]),
+                    flags: m.flags[0], event: m.event[0], len: m.flags.length === b.length,
+                    kinds: [m.tokenReserve, m.flags, m.event, m.signer].map((a) => a.constructor.name),
+                }});
+            }}
+            return out;
+        }}"#,
+        w = window(4)
+    ));
+    let ran = fake.run("p", "read", json!({}));
+    let out = ran.ok().as_array().unwrap();
+    assert!(out[..3].iter().all(|b| b["market"] == true), "{out:?}");
+    assert_eq!(out[3]["reserve"], "bigint");
+    assert_eq!(out[3]["first"], "800000000000000");
+    assert_eq!(out[3]["fee"], 125.0);
+    assert_eq!(out[3]["signer"], WALLET);
+    assert_eq!(out[3]["priority"], "21004");
+    assert_eq!(out[3]["flags"], 35);
+    assert_eq!(out[3]["event"], 0);
+    assert_eq!(out[3]["len"], true);
+    assert_eq!(
+        out[3]["kinds"],
+        json!(["BigUint64Array", "Uint16Array", "Uint8Array", "Int32Array"])
+    );
+}
+
+#[test]
 fn partial_hours_need_allow_partial() {
     let since = H0 * 3_600_000;
     let mut fake = sandbox(&format!(
@@ -469,6 +517,37 @@ fn totals_and_volume_search_keep_json() {
     assert_eq!(
         ran.ok()["pages"],
         json!([{ "items": [{ "mint": MINT }], "nextCursor": null }])
+    );
+}
+
+#[test]
+fn token_info_returns_metadata_and_creation() {
+    let mut h = history();
+    let metadata = json!({ "name": "Coin", "symbol": "C", "decimals": 6, "source": "sealed" });
+    h.totals.insert(
+        MINT.into(),
+        json!({ "mint": MINT, "known": true, "sinceCreation": { "createdMs": 5 },
+            "creation": { "timeMs": 5 }, "metadata": metadata }),
+    );
+    let mut fake = Fake::in_process(h, 1);
+    let code = program(&format!(
+        r#"info: async (ctx) => [await ctx.data.tokenInfo("{MINT}"), await ctx.data.tokenInfo("other")],
+           bad: async (ctx) => {{ try {{ await ctx.data.tokenInfo(1); }} catch (e) {{ return e.code; }} }}"#
+    ));
+    fake.load("p", &code).unwrap();
+    let ran = fake.run("p", "info", json!({}));
+    assert_eq!(
+        ran.ok()[0],
+        json!({ "mint": MINT, "known": true, "createdMs": 5, "creation": { "timeMs": 5 }, "metadata": metadata })
+    );
+    assert_eq!(
+        ran.ok()[1],
+        json!({ "mint": "other", "known": false, "createdMs": null, "creation": null, "metadata": null })
+    );
+    assert_eq!(ran.usage.read_calls, 2);
+    assert_eq!(
+        fake.run("p", "bad", json!({})).ok(),
+        &json!("invalid_argument")
     );
 }
 
@@ -639,7 +718,7 @@ fn bad_arguments_are_catchable() {
               () => ctx.data.walletTrades("w", { sinceMs: 0, untilMs: 1, side: "both" }),
             ]) { try { f(); } catch (e) { codes.push(e.code); } }
             try { await ctx.state.set("k", 1n); } catch (e) { codes.push(e.code); }
-            try { await ctx.state.set("k", "x".repeat(3 * 1024 * 1024)); } catch (e) { codes.push(e.code); }
+            try { await ctx.state.set("k", "x".repeat(7 * 1024 * 1024)); } catch (e) { codes.push(e.code); }
             return codes;
         }"#,
     );

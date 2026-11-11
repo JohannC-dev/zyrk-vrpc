@@ -24,7 +24,7 @@ def snapshot(tag=SHA, generation='new', health='healthy'):
     return [dict(name=f'/{name}-{UUID}', id=f'{name}-{generation}',
                  image=f'ghcr.io/johannc-dev/token-history-rust:{tag}',
                  status='running', health=health if name == 'token-api' else 'none')
-            for name in ('thp2-live', 'token-api')]
+            for name in ('thp2-live', 'thp2-order', 'token-api')]
 
 
 def funrun_snapshot(tag=SHA, generation='new', health='healthy'):
@@ -67,7 +67,9 @@ class DeploymentTests(unittest.TestCase):
             do_GET = do_POST = do_PATCH = respond
 
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        # serve_forever polls for shutdown every 0.5 s by default: 0.5 s per test.
+        self.thread = threading.Thread(target=self.server.serve_forever,
+                                       kwargs={'poll_interval': 0.01}, daemon=True)
         self.thread.start()
         self.env = patch.dict(os.environ, COOLIFY_URL=f'http://127.0.0.1:{self.server.server_port}',
                               COOLIFY_TOKEN='fixture')
@@ -107,6 +109,17 @@ class DeploymentTests(unittest.TestCase):
     def test_live_without_healthcheck_does_not_wait_for_aggregate_healthy(self):
         self.states = iter(['running:unknown'] * 3)
         self.assertEqual(self.run_service([snapshot(generation='old')] + [snapshot()] * 3), 2)
+
+    def test_order_service_without_healthcheck_is_required(self):
+        # A host forced command not yet listing thp2-order never shows it:
+        # the deployment cannot be confirmed (update the host script first).
+        old_host = [c for c in snapshot() if c['name'] != f'/thp2-order-{UUID}']
+        with self.assertRaises(TimeoutError):
+            self.run_service([old_host] * 4)
+        stopped = snapshot()
+        stopped[1]['status'] = 'exited'
+        with self.assertRaises(TimeoutError):
+            self.run_service([snapshot(generation='old')] + [stopped] * 3)
 
     def test_api_without_healthcheck_does_not_count_as_ready(self):
         with self.assertRaises(TimeoutError):

@@ -1,5 +1,5 @@
 //! Synthetic THP2 stores with several hours, multi-row blocks clustered by
-//! mint (as `history2` seals them), signatures, `wallet_trades`, gaps and live
+//! mint (as `history2` seals them), signatures, `wallets.t2`, gaps and live
 //! journals; and the comparison of `query::page` with `read_hour`.
 #![allow(dead_code)]
 use anyhow::Result;
@@ -23,7 +23,7 @@ use token_history::{
         query::{self, ApiError, Params},
     },
     thp2::{SCHEMA, Store, hour_name},
-    wallet_trades,
+    wallet_file,
 };
 
 pub const H: i64 = 3_600_000;
@@ -63,7 +63,6 @@ pub fn build(hours: &BTreeMap<i64, Vec<Value>>, block_rows: usize, width: usize)
     let db = Connection::open(root.join("index.sqlite"))?;
     db.execute_batch(SCHEMA)?;
     db.execute_batch("CREATE TABLE gaps(from_ms INTEGER,to_ms INTEGER,reason TEXT)")?;
-    db.execute_batch(wallet_trades::SCHEMA)?;
     // Mints and traders go through the global dictionary; other addresses stay in frames.
     let mut addresses: BTreeSet<String> = BTreeSet::new();
     for row in hours.values().flatten() {
@@ -97,8 +96,7 @@ pub fn build(hours: &BTreeMap<i64, Vec<Value>>, block_rows: usize, width: usize)
         )?;
     }
     fs::write(root.join("addrs.bin"), flat)?;
-    let mut tokens: BTreeMap<(String, i64), (Vec<u8>, Curves)> = BTreeMap::new();
-    let mut wallets: BTreeMap<(String, i64), Vec<u8>> = BTreeMap::new();
+    let mut tokens: BTreeMap<(String, i64, i64), (Vec<u8>, Curves)> = BTreeMap::new();
     for (&hour, rows) in hours {
         let name = hour_name(hour * H);
         let hdir = root.join("hours").join(&name);
@@ -108,7 +106,6 @@ pub fn build(hours: &BTreeMap<i64, Vec<Value>>, block_rows: usize, width: usize)
         order.sort_by_key(|&i| rows[i]["mint"].as_str().unwrap_or("").to_owned());
         let mut blocks = Vec::new();
         let mut sigs = Vec::new();
-        let mut trades = Vec::new();
         let mut row_start = 0u32;
         for (blk, chunk) in order.chunks(block_rows).enumerate() {
             let mut reduced = Vec::new();
@@ -131,57 +128,39 @@ pub fn build(hours: &BTreeMap<i64, Vec<Value>>, block_rows: usize, width: usize)
                 ],
             )?;
             blocks.extend(compressed);
-            for (pos, &i) in chunk.iter().enumerate() {
+            for &i in chunk {
                 let row = &rows[i];
-                let stored = history::as_stored(row, width)?;
                 let mint = history::mint_key(row).to_owned();
                 if !mint.is_empty() {
-                    let e = tokens.entry((mint, day)).or_default();
+                    let e = tokens.entry((mint, day, hour.rem_euclid(24))).or_default();
                     for x in [hod, blk as u128, 0, 1] {
                         packed2::uint(&mut e.0, x);
                     }
                     e.1.add_row(row);
-                }
-                let mut roles = Vec::new();
-                history::wallet_roles(row, &mut roles, &mut Default::default());
-                for (w, r) in roles {
-                    if ids.contains_key(&w) {
-                        let p = wallets.entry((w, day)).or_default();
-                        packed2::uint(p, hod);
-                        packed2::uint(p, blk as u128);
-                        p.push(r);
-                    }
-                }
-                let mut found = Vec::new();
-                wallet_trades::row_trades(&stored, hour, blk as u32, pos as u32, &mut found);
-                for (w, t) in found {
-                    trades.push((ids[&w], t));
                 }
             }
             row_start += chunk.len() as u32;
         }
         let nblocks = order.chunks(block_rows).count();
         db.execute(
-            "INSERT INTO hours VALUES(?1,?2,?3,?4,?5,?6,'fixture')",
+            "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,?3,?4,?5,?6,'fixture')",
             params![hour, name, rows.len(), nblocks, blocks.len(), sigs.len()],
         )?;
         fs::write(hdir.join("blocks.t2"), blocks)?;
         if width > 0 {
             fs::write(hdir.join("sigs.bin"), sigs)?;
         }
-        wallet_trades::insert_hour(&db, hour, trades.iter().map(|(w, t)| (*w, t)))?;
     }
-    for ((mint, day), (b, c)) in tokens {
+    for ((mint, day, hod), (b, c)) in tokens {
         db.execute(
-            "INSERT INTO token_days VALUES(?1,?2,?3,?4)",
-            params![ids[&mint], day, b, c.encode()?],
+            token_history::thp2::TOKEN_DAYS_INSERT,
+            params![ids[&mint], day, hod, b, c.encode()?],
         )?;
     }
-    for ((wallet, day), p) in wallets {
-        db.execute(
-            "INSERT INTO wallet_days VALUES(?1,?2,?3)",
-            params![ids[&wallet], day, p],
-        )?;
+    // As `history2` seals them, then `build-wallet-files` would.
+    let store = Store::open(root)?;
+    for &hour in hours.keys() {
+        wallet_file::build_from_blocks(&store, hour, 1)?;
     }
     Ok(Built { dir })
 }
@@ -414,6 +393,10 @@ pub fn request(
         with_signatures: signatures,
         allow_partial,
         after_hour: None,
+        with_market: false,
+        with_events: false,
+        with_order: false,
+        with_tx: false,
     }
 }
 

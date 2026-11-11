@@ -1,0 +1,348 @@
+//! `GET /v1/history/{token|wallet}/{key}` (exports for local runs) over a
+//! real socket, on a synthetic THP2 store: authorization, parameters, the
+//! binary frame, cursors over empty hours, the deadline between hours, the
+//! daily budget and its measurements, one read at a time per account.
+mod common;
+#[path = "../../history-columns/tests/support/mod.rs"]
+mod support;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::*;
+use funrun::export::{ExportLimits, HistoryExport};
+use history_columns::{ColumnsReader, Live};
+use serde_json::{Value, json};
+use support::{Built, H, address, build, trade};
+
+const TOKEN: &str = "test-token-test-token-test-token-test-token-";
+const H0: i64 = 500_000;
+
+/// Six hours of trades of one mint; the wallet trades only in the first and the last.
+fn store() -> Built {
+    let mut hours = BTreeMap::new();
+    for h in H0..H0 + 6 {
+        let mut rows: Vec<Value> = (0..6)
+            .map(|i| {
+                trade(
+                    &address("mint", 0),
+                    h * H + i as i64 * 60_000,
+                    i,
+                    &[("buy", &address("bot", 0), "1", "0.5")],
+                )
+            })
+            .collect();
+        if h == H0 || h == H0 + 5 {
+            rows.push(trade(
+                &address("mint", 0),
+                h * H + 30 * 60_000,
+                50,
+                &[("sell", &address("bot", 1), "2", "0.75")],
+            ));
+        }
+        hours.insert(h, rows);
+    }
+    build(&hours, 4, 64).unwrap()
+}
+
+struct Server {
+    url: String,
+    client: reqwest::Client,
+}
+
+async fn serve(h: &Harness, export: Option<Arc<HistoryExport>>) -> Server {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = funrun::server::router_with_history(
+        h.engine.clone(),
+        TOKEN,
+        Duration::from_secs(15),
+        export,
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Server {
+        url: format!("http://{address}"),
+        client: reqwest::Client::new(),
+    }
+}
+
+/// `(status, meta or JSON error, file bytes, usage header)`.
+struct Answer {
+    status: u16,
+    meta: Value,
+    file: Vec<u8>,
+    usage: Option<String>,
+}
+
+impl Server {
+    async fn get(&self, path: &str, account: &str, token: Option<&str>) -> Answer {
+        let mut r = self
+            .client
+            .get(format!("{}{path}", self.url))
+            .header("x-functions-account", account);
+        if let Some(t) = token {
+            r = r.header("authorization", format!("Bearer {t}"));
+        }
+        let response = r.send().await.unwrap();
+        let status = response.status().as_u16();
+        let usage = response
+            .headers()
+            .get("x-zyrk-export-usage")
+            .map(|v| v.to_str().unwrap().to_string());
+        let binary = response
+            .headers()
+            .get("content-type")
+            .is_some_and(|v| v == "application/vnd.zyrk.hour");
+        let bytes = response.bytes().await.unwrap().to_vec();
+        if !binary {
+            return Answer {
+                status,
+                meta: serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+                file: vec![],
+                usage,
+            };
+        }
+        assert_eq!(&bytes[..4], b"ZXH1");
+        let n = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        Answer {
+            status,
+            meta: serde_json::from_slice(&bytes[8..8 + n]).unwrap(),
+            file: bytes[8 + n..].to_vec(),
+            usage,
+        }
+    }
+}
+
+fn export(built: &Built, limits: ExportLimits) -> Arc<HistoryExport> {
+    let reader = ColumnsReader::open(built.dir.path(), Live::Off).unwrap();
+    HistoryExport::new(Arc::new(reader), limits)
+}
+
+fn path(scope: &str, key: &str, after: Option<i64>) -> String {
+    let mut p = format!(
+        "/v1/history/{scope}/{key}?since_ms={}&until_ms={}&with_market=true",
+        H0 * H,
+        (H0 + 6) * H
+    );
+    if let Some(a) = after {
+        p.push_str(&format!("&after_hour={a}"));
+    }
+    p
+}
+
+#[tokio::test]
+async fn authorization_parameters_and_a_disabled_export() {
+    let built = store();
+    let h = Harness::new();
+    let mint = address("mint", 0);
+    let disabled = serve(&h, None).await;
+    let a = disabled
+        .get(&path("token", &mint, None), "acct", Some(TOKEN))
+        .await;
+    assert_eq!(a.status, 503);
+    assert_eq!(a.meta["error"]["code"], "history_unavailable");
+
+    let s = serve(&h, Some(export(&built, ExportLimits::default()))).await;
+    assert_eq!(
+        s.get(&path("token", &mint, None), "acct", None)
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        s.get(
+            &path("token", &mint, None),
+            "acct",
+            Some("wrong-token-wrong-token-wrong-token-xx")
+        )
+        .await
+        .status,
+        401
+    );
+    let bad_account = s
+        .get(&path("token", &mint, None), "not an account!", Some(TOKEN))
+        .await;
+    assert_eq!(bad_account.status, 400);
+    let cases = [
+        (
+            format!("/v1/history/token/{mint}?since_ms=0"),
+            "invalid_window",
+        ),
+        (
+            format!("/v1/history/token/{mint}?since_ms=10&until_ms=5"),
+            "invalid_window",
+        ),
+        (
+            format!("/v1/history/token/{mint}?since_ms=0&until_ms=3000000000"),
+            "invalid_window",
+        ),
+        (
+            format!("/v1/history/token/{mint}?since_ms=0&until_ms=1&side=both"),
+            "invalid_argument",
+        ),
+        (
+            format!("/v1/history/pool/{mint}?since_ms=0&until_ms=1"),
+            "invalid_argument",
+        ),
+        (
+            "/v1/history/token/0OIl?since_ms=0&until_ms=1".to_string(),
+            "invalid_argument",
+        ),
+    ];
+    for (p, code) in cases {
+        let a = s.get(&p, "acct", Some(TOKEN)).await;
+        assert_eq!(a.status, 400, "{p}: {}", a.meta);
+        assert_eq!(a.meta["error"]["code"], code, "{p}");
+    }
+    h.close().await;
+}
+
+#[tokio::test]
+async fn frames_cursors_and_measurements() {
+    let built = store();
+    let h = Harness::new();
+    let limits = ExportLimits {
+        max_hours: 2,
+        ..ExportLimits::default()
+    };
+    let s = serve(&h, Some(export(&built, limits))).await;
+    let wallet = address("bot", 1);
+    // A wallet read probes every stored hour: two per request at most.
+    let mut after = None;
+    let mut hours = Vec::new();
+    let mut cursors = 0;
+    loop {
+        let a = s
+            .get(&path("wallet", &wallet, after), "acct", Some(TOKEN))
+            .await;
+        assert_eq!(a.status, 200, "{}", a.meta);
+        assert_eq!(a.meta["format"], "zyrk-hour/2");
+        if let Some(b) = a.meta["batch"].as_object() {
+            let hour = b["hour"].as_i64().unwrap();
+            assert_eq!(a.file.len() as u64, b["zstdBytes"].as_u64().unwrap());
+            let raw = zstd::stream::decode_all(&a.file[..]).unwrap();
+            assert_eq!(&raw[..4], b"ZHB1");
+            assert!(a.usage.as_deref().unwrap().contains("dayBytes="));
+            hours.push(hour);
+            after = Some(hour);
+        } else if let Some(c) = a.meta["resumeAfterHour"].as_i64() {
+            assert_eq!(a.meta["done"], false);
+            cursors += 1;
+            after = Some(c);
+        } else {
+            assert_eq!(a.meta["done"], true);
+            break;
+        }
+    }
+    assert_eq!(hours, vec![H0, H0 + 5]);
+    assert!(cursors >= 1, "empty hours were scanned in bounded steps");
+    let m = h.engine.db.read(|st| st.measurements("acct")).unwrap();
+    assert!(m[0]["exportRequests"].as_i64().unwrap() >= 4, "{m}");
+    assert!(m[0]["exportBytes"].as_i64().unwrap() > 0, "{m}");
+    assert!(m[0]["exportReadMs"].as_f64().is_some(), "{m}");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_read_stops_between_hours_at_its_deadline() {
+    let built = store();
+    let h = Harness::new();
+    let limits = ExportLimits {
+        read_ms: 0,
+        ..ExportLimits::default()
+    };
+    let s = serve(&h, Some(export(&built, limits))).await;
+    // Past its deadline at once: one hour per request, then a cursor.
+    let a = s
+        .get(
+            &path("wallet", &address("bot", 1), Some(H0)),
+            "acct",
+            Some(TOKEN),
+        )
+        .await;
+    assert_eq!(a.status, 200);
+    assert_eq!(a.meta["batch"], Value::Null);
+    assert_eq!(a.meta["resumeAfterHour"], json!(H0 + 1));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_daily_budget_is_enforced_and_clear() {
+    let built = store();
+    let h = Harness::new();
+    let limits = ExportLimits {
+        daily_bytes: 1,
+        ..ExportLimits::default()
+    };
+    let s = serve(&h, Some(export(&built, limits))).await;
+    let mint = address("mint", 0);
+    let first = s
+        .get(&path("token", &mint, None), "acct", Some(TOKEN))
+        .await;
+    assert_eq!(first.status, 200);
+    let over = s
+        .get(&path("token", &mint, Some(H0)), "acct", Some(TOKEN))
+        .await;
+    assert_eq!(over.status, 429);
+    assert_eq!(over.meta["error"]["code"], "export_budget_exhausted");
+    assert!(over.meta["retryAfterMs"].as_i64().unwrap() > 0);
+    // Another account has its own budget.
+    let other = s
+        .get(&path("token", &mint, None), "other", Some(TOKEN))
+        .await;
+    assert_eq!(other.status, 200);
+    h.close().await;
+}
+
+#[tokio::test]
+async fn one_read_at_a_time_per_account_and_a_few_in_all() {
+    let built = store();
+    let h = Harness::new();
+    let limits = ExportLimits {
+        global: 2,
+        ..ExportLimits::default()
+    };
+    let e = export(&built, limits);
+    let held = e.try_slot("acct").expect("a free slot");
+    assert!(e.try_slot("acct").is_none(), "one per account");
+    let other = e.try_slot("b").expect("a second account");
+    assert!(e.try_slot("c").is_none(), "global cap");
+    let s = serve(&h, Some(e.clone())).await;
+    let mint = address("mint", 0);
+    let busy = s
+        .get(&path("token", &mint, None), "acct", Some(TOKEN))
+        .await;
+    assert_eq!(busy.status, 429);
+    assert_eq!(busy.meta["error"]["code"], "export_busy");
+    drop(held);
+    drop(other);
+    let ok = s
+        .get(&path("token", &mint, None), "acct", Some(TOKEN))
+        .await;
+    assert_eq!(ok.status, 200);
+    // The slot is released once the read ends.
+    assert!(e.try_slot("acct").is_some());
+    h.close().await;
+}
+
+#[tokio::test]
+async fn an_hour_over_the_size_cap_is_refused() {
+    let built = store();
+    let h = Harness::new();
+    let limits = ExportLimits {
+        max_bytes: 64,
+        ..ExportLimits::default()
+    };
+    let s = serve(&h, Some(export(&built, limits))).await;
+    let a = s
+        .get(
+            &path("token", &address("mint", 0), None),
+            "acct",
+            Some(TOKEN),
+        )
+        .await;
+    assert_eq!(a.status, 413);
+    assert_eq!(a.meta["error"]["code"], "export_too_large");
+    h.close().await;
+}

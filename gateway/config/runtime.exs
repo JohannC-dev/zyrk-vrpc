@@ -20,12 +20,25 @@ if config_env() == :prod do
     rust_url: System.get_env("RUST_API_URL", "http://token-api:8787"),
     internal_token: fetch.("INTERNAL_TOKEN"),
     convex_site_url: fetch.("CONVEX_SITE_URL"),
-    gateway_sync_secret: fetch.("GATEWAY_SYNC_SECRET")
+    gateway_sync_secret: fetch.("GATEWAY_SYNC_SECRET"),
+    # /internal/funrun/snapshot (admin page, via Convex): its own secret.
+    funrun_admin_secret: System.get_env("FUNRUN_ADMIN_SECRET")
 
   if functions_url = System.get_env("FUNCTIONS_URL") do
     config :gateway,
       functions_url: functions_url,
-      functions_token: fetch.("FUNCTIONS_TOKEN")
+      functions_token: fetch.("FUNCTIONS_TOKEN"),
+      # Largest user storage upload (PUT /v1/functions/storage/*), refused
+      # before reaching funrun; keep it equal to FUNRUN_STORAGE_MAX_OBJECT_MB.
+      functions_storage_max_bytes:
+        String.to_integer(System.get_env("FUNCTIONS_STORAGE_MAX_MB", "64")) * 1_048_576,
+      # Ranges webhooks may never reach beyond the built-in private ones:
+      # our own public addresses (Contabo host, Coolify proxy), comma
+      # separated, `1.2.3.4` or `1.2.3.0/24` (Gateway.Webhooks.Guard.cidrs!/1).
+      webhook_blocked_cidrs: System.get_env("WEBHOOK_BLOCKED_CIDRS", ""),
+      webhook_rate_per_sec: String.to_integer(System.get_env("WEBHOOK_RATE_PER_SEC", "20")),
+      webhook_host_rate_per_sec:
+        String.to_integer(System.get_env("WEBHOOK_HOST_RATE_PER_SEC", "50"))
   end
 
   # Abonnement réactif aux clés dès qu'une clé de signature est fournie ;

@@ -24,6 +24,15 @@ const IntBetween = (min: number, max: number) =>
     Schema.isBetween({ minimum: min, maximum: max }),
   );
 
+/** `priceVariation` factor: 1.01 to 11, at most four decimals. */
+const PriceFactor = Schema.Number.check(
+  Schema.isBetween({ minimum: 1.01, maximum: 11 }),
+  Schema.makeFilter<number>(
+    (n) => Math.abs(n * 10_000 - Math.round(n * 10_000)) < 1e-6,
+    { description: "at most four decimals" },
+  ),
+);
+
 export const Trigger = Schema.Union([
   Schema.Struct({
     kind: Schema.Literal("trade"),
@@ -35,17 +44,24 @@ export const Trigger = Schema.Union([
     thresholdRaw: Schema.String.check(Schema.isPattern(/^[1-9][0-9]{0,19}$/)),
     mint: Schema.optionalKey(Address),
     quote: Schema.optionalKey(Address),
+    windowMs: Schema.optionalKey(IntBetween(1000, 3600000)),
   }),
   Schema.Struct({
     kind: Schema.Literal("priceVariation"),
     mint: Schema.optionalKey(Address),
     mode: Schema.Literals(["rise", "fall", "both"]),
-    factor: IntBetween(2, 11),
+    factor: PriceFactor,
     durationMs: IntBetween(15000, 3600000),
   }),
   Schema.Struct({
     kind: Schema.Literal("interval"),
     everyMs: IntBetween(1000, 86400000),
+  }),
+  Schema.Struct({
+    kind: Schema.Literal("poolEvent"),
+    mint: Schema.optionalKey(Address),
+    // Any name: kinds added by the service decode in older clients (it checks them).
+    events: Schema.optionalKey(Schema.Array(Schema.String)),
   }),
 ]);
 export type Trigger = typeof Trigger.Type;
@@ -69,9 +85,16 @@ export const Usage = Schema.Struct({
   wallMs: Schema.optionalKey(Schema.Number),
   readBytes: Schema.optionalKey(Schema.Number),
   readCalls: Schema.optionalKey(Schema.Number),
+  /** CPU time spent serving history reads (not in `cpuMs`). */
+  readMs: Schema.optionalKey(Schema.Number),
   hostOps: Schema.optionalKey(Schema.Number),
   outputBytes: Schema.optionalKey(Schema.Number),
   peakHeapBytes: Schema.optionalKey(Schema.Number),
+  /** User storage (`ctx.storage`), counted by the service. */
+  storageReadBytes: Schema.optionalKey(Schema.Number),
+  storageWriteBytes: Schema.optionalKey(Schema.Number),
+  storageCalls: Schema.optionalKey(Schema.Number),
+  storageMs: Schema.optionalKey(Schema.Number),
 });
 export type Usage = typeof Usage.Type;
 

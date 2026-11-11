@@ -2,7 +2,7 @@
 //! indexes and exact minute aggregates, rebuilt from a verified THP1 dataset.
 //! Provider order only; no chain order or finality is inferred.
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,9 +22,10 @@ use token_history::{
     history::*,
     packed, packed2,
     thp2::{
-        SCHEMA, Store, TOKEN_DAYS_DAY_INDEX, hour_id, hour_name, parse_entries, parse_postings,
+        HOURS_INSERT, SCHEMA, Store, TOKEN_DAYS_DAY_INDEX, TOKEN_DAYS_INSERT, content_revision,
+        hour_id, hour_name, migrate_index, parse_entries,
     },
-    wallet_trades,
+    wallet_file,
 };
 
 #[path = "history2/archives.rs"]
@@ -33,8 +34,17 @@ mod live_archives;
 #[path = "history2/writer.rs"]
 mod live_writer;
 
+#[path = "history2/maintenance.rs"]
+mod maintenance;
+
+#[path = "history2/order.rs"]
+mod order;
+
 const FRAME_LIMIT: u64 = 256 << 20;
 const BUCKETS: usize = 32;
+/// Rows of one mint per block at most: a wallet's row in a big token costs the
+/// decoding of its block (measured in docs/WALLET_READ_COST.md, P3).
+const MAX_BLOCK_ROWS: usize = 2048;
 
 #[derive(Clone)]
 struct Opts {
@@ -59,10 +69,14 @@ struct HourResult {
     name: String,
     rows: u64,
     blocks: Vec<BlockMeta>,
-    mints: Vec<(String, Vec<(u32, u32, u32)>)>,
-    wallets: HashMap<String, BTreeMap<u32, u8>>,
-    /// `wallet_trades` rows of the hour, by trader address.
-    trades: Vec<(String, wallet_trades::Trade)>,
+    mints: Vec<MintBlocks>,
+    /// `wallets.t2` written next to the blocks, and the time it took.
+    wallet_file: wallet_file::Written,
+    /// Bytes of `tokens.t2` (token names), 0 when the rows had none.
+    names_bytes: u64,
+    /// Bytes of `tx.t2` (transaction ids), 0 when no row had a signature.
+    tx_bytes: u64,
+    wallet_file_seconds: f64,
     curves: HashMap<String, Curves>,
     unattributed: Unattributed,
     data_bytes: u64,
@@ -71,7 +85,12 @@ struct HourResult {
     reduced_bytes: u64,
 }
 
-fn read_thp1_frames(dir: &Path) -> Result<(Vec<(u64, u64, usize)>, File)> {
+/// A mint and its blocks of the hour `(block, first row, rows)`.
+type MintBlocks = (String, Vec<(u32, u32, u32)>);
+/// THP1 frames `(offset, length, rows)` and the data file.
+type Thp1Frames = (Vec<(u64, u64, usize)>, File);
+
+fn read_thp1_frames(dir: &Path) -> Result<Thp1Frames> {
     let db =
         Connection::open_with_flags(dir.join("index.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut st = db.prepare("SELECT offset,length,rows FROM frames ORDER BY id")?;
@@ -139,8 +158,9 @@ pub fn line_of(row: &Value) -> Option<u64> {
 
 type Feed<'a> = dyn FnMut(&mut dyn FnMut(Value) -> Result<()>) -> Result<()> + 'a;
 
-/// Writes one THP2 hour (blocks, signatures) from any row source and returns
-/// what the index needs. Bounded memory: rows are spilled into hash buckets.
+/// Writes one THP2 hour (blocks, signatures, `wallets.t2`) from any row source
+/// and returns what the index needs. Bounded memory: rows are spilled into
+/// hash buckets, and the wallet file's rows into their own spill.
 fn seal_hour(
     out: &Path,
     name: &str,
@@ -150,12 +170,16 @@ fn seal_hour(
     dict: &Dict,
     feed: &mut Feed,
 ) -> Result<HourResult> {
-    let hour = hour_id(name)?;
+    hour_id(name)?;
     let hdir = out.join("hours").join(name);
     let tmp = out.join("tmp").join(name);
     // A partial hour from an interrupted seal is rewritten from its source.
     let _ = fs::remove_dir_all(&tmp);
     fs::create_dir_all(&hdir)?;
+    // The order of the rows being replaced (`history2 order-hours` computes
+    // the new one once the hour is committed).
+    token_history::order::remove_order(out, name);
+    fs::remove_file(hdir.join(token_history::tx::TX_FILE)).ok();
     fs::create_dir_all(&tmp)?;
     // Pass 1: spill compact JSON lines into hash buckets (zstd level 1).
     let mut spills = (0..BUCKETS)
@@ -167,11 +191,15 @@ fn seal_hour(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut source_hashes = Vec::with_capacity(expected.unwrap_or(0) as usize);
-    feed(&mut |row| {
+    let mut names = token_history::token_meta::Builder::default();
+    feed(&mut |mut row| {
         ensure!(
             row.is_object() && line_of(&row).is_some(),
             "row without provider line"
         );
+        // Token names go to `tokens.t2`, never into the blocks.
+        let line = line_of(&row).unwrap_or_default();
+        names.take(&mut row, line);
         source_hashes.push(row_hash(&as_stored(&row, o.sig_bytes)?)?);
         let w = &mut spills[bucket(mint_key(&row))];
         serde_json::to_writer(&mut *w, &row)?;
@@ -195,6 +223,10 @@ fn seal_hour(
     };
     let mut out_hashes = Vec::with_capacity(expected as usize);
     let mut roles = Vec::new();
+    let mut wallets = wallet_file::Builder::new(&tmp.join("wallets.spill"), hour_id(name)?)?;
+    let mut wallet_id = |w: &str| Ok(dict_id(dict, address_key(w)));
+    // Transactions by signature, row number = position in the blocks.
+    let mut tx_keys = Vec::with_capacity(expected as usize);
     for i in 0..BUCKETS {
         let path = tmp.join(format!("{i}.zst"));
         let mut rows = Vec::new();
@@ -253,14 +285,14 @@ fn seal_hour(
             let mut reduced = Vec::with_capacity(original.len());
             let mut block_sigs = Vec::with_capacity(original.len() * SIG);
             for (pos, row) in original.iter().enumerate() {
-                wallet_trades::row_trades(row, hour, block, pos as u32, &mut r.trades);
+                tx_keys.push(token_history::tx::TxKey::of(row));
                 let (v, s) = reduce(row.clone())?;
+                let t = Instant::now();
+                wallets.add(block, pos as u32, row, &v, &mut wallet_id)?;
+                r.wallet_file_seconds += t.elapsed().as_secs_f64();
                 reduced.push(v);
                 block_sigs.extend_from_slice(&s[..o.sig_bytes]);
                 wallet_roles(row, &mut roles, &mut r.unattributed);
-                for (w, role) in roles.drain(..) {
-                    *r.wallets.entry(w).or_default().entry(block).or_default() |= role;
-                }
                 let m = mint_key(row);
                 if !m.is_empty() {
                     r.curves.entry(m.to_owned()).or_default().add_row(row);
@@ -268,7 +300,8 @@ fn seal_hour(
             }
             let encoded = packed2::encode_with(&reduced, &mut |k| Some(dict_id(dict, k.to_vec())))?;
             r.reduced_bytes += encoded.len() as u64;
-            let compressed = zstd::stream::encode_all(encoded.as_slice(), o.level)?;
+            // One-shot frame: it records its size, so readers decode it without a window buffer.
+            let compressed = zstd::bulk::compress(&encoded, o.level)?;
             // Verify the compressed frame restores every original row exactly.
             let back =
                 packed2::decode_with(&zstd::stream::decode_all(compressed.as_slice())?, &|id| {
@@ -302,6 +335,31 @@ fn seal_hour(
     }
     data.into_inner()?.sync_all()?;
     sigs.into_inner()?.sync_all()?;
+    let revision = content_revision(name, r.rows, r.blocks.len() as u64, &r.receipt);
+    let t = Instant::now();
+    r.wallet_file = wallets.finish(
+        &hdir.join(wallet_file::NAME),
+        &revision,
+        wallet_file::LEVEL,
+        &mut |k| Some(dict_id(dict, k.to_vec())),
+    )?;
+    r.wallet_file_seconds += t.elapsed().as_secs_f64();
+    r.names_bytes = names.write(&hdir)?;
+    let txs = token_history::tx::assign(&tx_keys);
+    let tx_stats = token_history::tx::stats(&txs, tx_keys.iter().map(|k| k.line));
+    drop(tx_keys);
+    if tx_stats.unknown < tx_stats.rows {
+        r.tx_bytes = token_history::tx::write_tx_file(
+            &hdir,
+            token_history::tx::tx_revision(name, r.rows, &r.receipt),
+            &txs,
+            &tx_stats,
+        )?;
+    }
+    // The hour's directory and files survive a power loss before its index
+    // row is committed.
+    token_history::thp2::sync_dir(&hdir)?;
+    token_history::thp2::sync_dir(&out.join("hours"))?;
     fs::remove_dir(&tmp)?;
     source_hashes.sort_unstable();
     out_hashes.sort_unstable();
@@ -314,32 +372,6 @@ fn seal_hour(
 
 fn put_uint(out: &mut Vec<u8>, n: u64) {
     packed2::uint(out, n as u128)
-}
-
-#[derive(Default)]
-struct Day {
-    tokens: HashMap<u32, (Vec<u8>, Curves)>,
-    wallets: HashMap<u32, Vec<u8>>,
-}
-
-fn flush_day(db: &Connection, day: i64, d: Day) -> Result<()> {
-    let tx = db.unchecked_transaction()?;
-    {
-        let mut st = tx.prepare("INSERT INTO token_days VALUES(?1,?2,?3,?4)")?;
-        let mut t: Vec<_> = d.tokens.into_iter().collect();
-        t.sort_unstable_by_key(|x| x.0);
-        for (id, (blocks, curves)) in t {
-            st.execute(params![id, day, blocks, curves.encode()?])?;
-        }
-        let mut st = tx.prepare("INSERT INTO wallet_days VALUES(?1,?2,?3)")?;
-        let mut w: Vec<_> = d.wallets.into_iter().collect();
-        w.sort_unstable_by_key(|x| x.0);
-        for (id, p) in w {
-            st.execute(params![id, day, p])?;
-        }
-    }
-    tx.commit()?;
-    Ok(())
 }
 
 fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
@@ -364,7 +396,6 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
     let db = Connection::open(out.join("index.sqlite"))?;
     db.execute_batch(SCHEMA)?;
     db.execute_batch(TOKEN_DAYS_DAY_INDEX)?;
-    db.execute_batch(wallet_trades::SCHEMA)?;
     let next = AtomicUsize::new(0);
     let (tx, rx) = mpsc::channel::<(usize, Result<HourResult>)>();
     let names_ref = &names;
@@ -373,7 +404,7 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
     let dict: Dict = Mutex::new((HashMap::new(), Vec::new()));
     let dict_ref = &dict;
     let mut mint_set = std::collections::HashSet::new();
-    let mut wallet_set = std::collections::HashSet::new();
+    let mut wallet_file_bytes = 0u64;
     let mut unattributed = Unattributed::default();
     let (mut rows, mut data_bytes, mut sig_bytes, mut reduced_bytes) = (0u64, 0u64, 0u64, 0u64);
     std::thread::scope(|scope| -> Result<()> {
@@ -398,7 +429,6 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
         drop(tx);
         let mut waiting = BTreeMap::new();
         let mut cur = 0usize;
-        let mut day: Option<(i64, Day)> = None;
         for (i, r) in rx {
             waiting.insert(i, r);
             while let Some(r) = waiting.remove(&cur) {
@@ -414,14 +444,9 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
                 let hour = hour_id(&r.name)?;
                 let d = hour.div_euclid(24);
                 let hod = hour.rem_euclid(24) as u64;
-                if day.as_ref().is_some_and(|x| x.0 != d) {
-                    let (dd, dv) = day.take().unwrap();
-                    flush_day(&db, dd, dv)?;
-                }
-                let dv = &mut day.get_or_insert_with(|| (d, Day::default())).1;
                 let t = db.unchecked_transaction()?;
                 t.execute(
-                    "INSERT INTO hours VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    HOURS_INSERT,
                     params![
                         hour,
                         r.name,
@@ -437,39 +462,22 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
                     for (id, b) in r.blocks.iter().enumerate() {
                         st.execute(params![hour, id, b.offset, b.length, b.rows, b.row_start])?;
                     }
-                }
-                let trades: Vec<_> = r
-                    .trades
-                    .iter()
-                    .map(|(w, x)| (dict_id(&dict, address_key(w)), x))
-                    .collect();
-                wallet_trades::insert_hour(&t, hour, trades)?;
-                t.commit()?;
-                for (mint, parts) in r.mints {
-                    let id = dict_id(&dict, address_key(&mint));
-                    mint_set.insert(id);
-                    let e = dv.tokens.entry(id).or_default();
-                    for (b, s, c) in parts {
-                        for x in [hod, b as u64, s as u64, c as u64] {
-                            put_uint(&mut e.0, x);
+                    let mut put = t.prepare(TOKEN_DAYS_INSERT)?;
+                    for (mint, parts) in &r.mints {
+                        let id = dict_id(&dict, address_key(mint));
+                        mint_set.insert(id);
+                        let mut e = Vec::new();
+                        for (b, s, c) in parts {
+                            for x in [hod, *b as u64, *s as u64, *c as u64] {
+                                put_uint(&mut e, x);
+                            }
                         }
-                    }
-                    if let Some(c) = r.curves.get(&mint) {
-                        e.1.merge(c.clone());
-                    }
-                }
-                let mut ws: Vec<_> = r.wallets.into_iter().collect();
-                ws.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                for (w, blocks) in ws {
-                    let id = dict_id(&dict, address_key(&w));
-                    wallet_set.insert(id);
-                    let p = dv.wallets.entry(id).or_default();
-                    for (b, role) in blocks {
-                        put_uint(p, hod);
-                        put_uint(p, b as u64);
-                        p.push(role);
+                        let curves = r.curves.get(mint).cloned().unwrap_or_default();
+                        put.execute(params![id, d, hod as i64, e, curves.encode()?])?;
                     }
                 }
+                t.commit()?;
+                wallet_file_bytes += r.wallet_file.bytes;
                 unattributed.ops_without_trader += r.unattributed.ops_without_trader;
                 unattributed.create_initial_buy_without_breakdown +=
                     r.unattributed.create_initial_buy_without_breakdown;
@@ -488,13 +496,10 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
                 );
             }
         }
-        if let Some((dd, dv)) = day.take() {
-            flush_day(&db, dd, dv)?;
-        }
         Ok(())
     })?;
     let errors = errors.into_inner().unwrap();
-    let (mint_count, wallet_count) = (mint_set.len(), wallet_set.len());
+    let mint_count = mint_set.len();
     ensure!(errors.is_empty(), "build failed: {errors:?}");
     let t = db.unchecked_transaction()?;
     let (keys, list) = dict.into_inner().unwrap();
@@ -518,7 +523,7 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
     let report = json!({
         "format": "THP2", "source": src, "hours": names.len(), "rows": rows,
         "block_rows": o.block_rows, "max_block_rows": o.max_block_rows, "zstd_level": o.level, "sig_bytes_per_row": o.sig_bytes,
-        "mints": mint_count, "wallets": wallet_count, "dictionary_keys": list.len(),
+        "mints": mint_count, "dictionary_keys": list.len(), "wallet_file_bytes": wallet_file_bytes,
         "ops_without_trader": unattributed.ops_without_trader,
         "create_initial_buy_without_breakdown": unattributed.create_initial_buy_without_breakdown,
         "data_bytes": data_bytes, "sig_bytes": sig_bytes, "reduced_before_zstd_bytes": reduced_bytes,
@@ -533,7 +538,7 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
     let mut report = report;
     report["index_bytes"] = index_bytes.into();
     report["addrs_bin_bytes"] = flat.len().into();
-    report["total_bytes"] = (data_bytes + sig_bytes + index_bytes).into();
+    report["total_bytes"] = (data_bytes + sig_bytes + wallet_file_bytes + index_bytes).into();
     report["elapsed_seconds"] = started.elapsed().as_secs_f64().into();
     fs::write(out.join("report.json"), serde_json::to_vec_pretty(&report)?)?;
     println!("{}", serde_json::to_string_pretty(&report)?);
@@ -583,7 +588,7 @@ fn token(dir: &Path, mint: &str, a: &Args) -> Result<()> {
     let mut out = BufWriter::new(std::io::stdout().lock());
     let mut n = 0usize;
     if let Some(id) = s.id(mint)? {
-        'outer: for (day, blob) in s.days("token_days", "mint", id, "blocks", sd, ud)? {
+        'outer: for (day, blob) in s.token_days(id, "blocks", sd, ud)? {
             let mut es = parse_entries(&blob, 4)?;
             es.sort_unstable();
             for e in es {
@@ -622,13 +627,13 @@ fn curve(dir: &Path, mint: &str, a: &Args) -> Result<()> {
     let (since, until, sd, ud) = day_range(a)?;
     let bucket: u64 = a.num("--bucket-secs", 60)?;
     ensure!(
-        bucket >= 60 && bucket % 60 == 0 && bucket <= 86_400,
+        bucket >= 60 && bucket.is_multiple_of(60) && bucket <= 86_400,
         "bucket must be a multiple of 60 s, at most one day"
     );
     let mut all = Curves::default();
     let mut bytes = 0usize;
     if let Some(id) = s.id(mint)? {
-        for (_, blob) in s.days("token_days", "mint", id, "curves", sd, ud)? {
+        for (_, blob) in s.token_days(id, "curves", sd, ud)? {
             bytes += blob.len();
             all.merge(Curves::decode(&blob)?);
         }
@@ -675,110 +680,8 @@ fn curve(dir: &Path, mint: &str, a: &Args) -> Result<()> {
     Ok(())
 }
 
-fn wallet(dir: &Path, w: &str, a: &Args) -> Result<()> {
-    let t0 = Instant::now();
-    let mut s = Store::open(dir)?;
-    let (since, until, sd, ud) = day_range(a)?;
-    let limit: usize = a.num("--limit", 1000)?;
-    ensure!(
-        (1..=100_000).contains(&limit),
-        "limit must be in 1..=100000"
-    );
-    let role = match a.opt("--role").unwrap_or("buy") {
-        "buy" => ROLE_BUY,
-        "sell" => ROLE_SELL,
-        "signer" => ROLE_SIGNER,
-        r => bail!("unknown role {r}"),
-    };
-    // cursor = hour:block:row:op of the last returned item; resume strictly after it.
-    let after: Option<(i64, u32, u32, u32)> = match a.opt("--after") {
-        Some(c) => {
-            let p: Vec<i64> = c.split(':').map(str::parse).collect::<Result<_, _>>()?;
-            ensure!(p.len() == 4, "cursor format hour:block:row:op");
-            Some((p[0], p[1] as u32, p[2] as u32, p[3] as u32))
-        }
-        None => None,
-    };
-    let mut out = BufWriter::new(std::io::stdout().lock());
-    let mut n = 0usize;
-    let mut next: Option<String> = None;
-    let mut truncated = false;
-    let mut postings_scanned = 0;
-    if let Some(id) = s.id(w)? {
-        'outer: for (day, blob) in s.days("wallet_days", "wallet", id, "postings", sd, ud)? {
-            let mut ps = parse_postings(&blob)?;
-            ps.sort_unstable();
-            for (hod, block, roles) in ps {
-                let hour = day * 24 + hod as i64;
-                if roles & role == 0 || after.is_some_and(|c| (hour, block) < (c.0, c.1)) {
-                    continue;
-                }
-                postings_scanned += 1;
-                let (_, rows) = s.block(hour, block)?;
-                let rows = rows.to_vec();
-                for (ri, row) in rows.iter().enumerate() {
-                    if !in_range(row, since, until) {
-                        continue;
-                    }
-                    let mut items: Vec<(u32, Value)> = Vec::new();
-                    if role == ROLE_SIGNER {
-                        if row.get("txSigner").and_then(Value::as_str) == Some(w) {
-                            items.push((0, json!({"row": row})));
-                        }
-                    } else if let Some(ops) = row.get("breakdown").and_then(Value::as_array) {
-                        let want = if role == ROLE_BUY { "buy" } else { "sell" };
-                        for (oi, op) in ops.iter().enumerate() {
-                            if op.get("trader").and_then(Value::as_str) == Some(w)
-                                && op.get("action").and_then(Value::as_str) == Some(want)
-                            {
-                                items.push((oi as u32, json!({
-                                    "mint": row.get("mint"), "pool": row.get("pool"), "poolId": row.get("poolId"),
-                                    "quoteMint": row.get("quoteMint"), "decimals": row.get("decimals"),
-                                    "quoteDecimals": row.get("quoteDecimals"),
-                                    "tokenAmount": op.get("tokenAmount"), "quoteAmount": op.get("quoteAmount"),
-                                    "rowAction": row.get("action"), "opIndex": oi, "opsInRow": ops.len(),
-                                    "txSigner": row.get("txSigner"),
-                                    "signerIsTrader": row.get("txSigner").and_then(Value::as_str) == Some(w),
-                                    "signature": row.get("signature"), "signaturePrefix": row.get(SIG_PREFIX),
-                                    "slot": row.get("block"),
-                                    "timestamp": row.get("timestamp"), "archiveLine": row.get("_archiveLine"), "liveLine": row.get("_liveLine"),
-                                    "hour": s.hours.get(&hour)})));
-                            }
-                        }
-                    }
-                    for (oi, mut item) in items {
-                        let key = (hour, block, ri as u32, oi);
-                        if after.is_some_and(|c| key <= c) {
-                            continue;
-                        }
-                        if n >= limit {
-                            truncated = true;
-                            break 'outer;
-                        }
-                        let cur = format!("{}:{}:{}:{}", key.0, key.1, key.2, key.3);
-                        item["cursor"] = cur.clone().into();
-                        serde_json::to_writer(&mut out, &item)?;
-                        out.write_all(b"\n")?;
-                        n += 1;
-                        next = Some(cur);
-                    }
-                }
-            }
-        }
-    }
-    out.flush()?;
-    // next_cursor is only given when the limit stopped the scan.
-    let next = if truncated { next } else { None };
-    eprintln!(
-        "{}",
-        json!({"items": n, "next_cursor": next, "postings_scanned": postings_scanned,
-        "blocks_read": s.blocks_read, "bytes_read": s.compressed_read, "seconds": t0.elapsed().as_secs_f64()})
-    );
-    Ok(())
-}
-
 /// Independent check: every source row restored exactly, token index covers
-/// every row exactly once, wallet postings and curves recomputed from blocks.
+/// every row exactly once, curves and `wallets.t2` recomputed from blocks.
 /// Drops full signatures of hours that ended more than `--keep-hours` ago
 /// (default 2). The index is updated first, then the sidecar is removed, so a
 /// reader never points at a missing file. Event identity does not depend on it.
@@ -812,7 +715,7 @@ fn drop_sigs(dir: &Path, a: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Most active mints (indexed rows) and wallets (buy postings), to pick test cases.
+/// Most active mints (indexed rows) and wallets (rows traded), to pick test cases.
 fn top(dir: &Path, a: &Args) -> Result<()> {
     let s = Store::open(dir)?;
     let limit: usize = a.num("--limit", 10)?;
@@ -833,16 +736,19 @@ fn top(dir: &Path, a: &Args) -> Result<()> {
         let (m, b) = row?;
         *mints.entry(m).or_default() += parse_entries(&b, 4)?.iter().map(|e| e[3]).sum::<u64>();
     }
+    // Rows traded per wallet, from the wallet files of the stored hours.
     let mut buys: HashMap<u32, u64> = HashMap::new();
-    for row in
-        s.db.prepare("SELECT wallet,postings FROM wallet_days")?
-            .query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?)))?
-    {
-        let (w, p) = row?;
-        *buys.entry(w).or_default() += parse_postings(&p)?
-            .iter()
-            .filter(|x| x.2 & ROLE_BUY != 0)
-            .count() as u64;
+    let mut hours: Vec<i64> = s.hours.keys().copied().collect();
+    hours.sort_unstable();
+    for h in hours {
+        let Some(files) = s.hour_files(h)? else {
+            continue;
+        };
+        if let Some(wf) = wallet_file::current(&files, dir)? {
+            for (w, p) in wf.all()? {
+                *buys.entry(w).or_default() += p.entries.len() as u64;
+            }
+        }
     }
     let pick = |m: HashMap<u32, u64>| -> Result<Vec<Value>> {
         let mut v: Vec<_> = m.into_iter().filter(|x| x.1 > 0).collect();
@@ -858,7 +764,7 @@ fn top(dir: &Path, a: &Args) -> Result<()> {
     };
     println!(
         "{}",
-        json!({"mints_by_rows": pick(mints)?, "wallets_by_buy_postings": pick(buys)?})
+        json!({"mints_by_rows": pick(mints)?, "wallets_by_rows": pick(buys)?})
     );
     Ok(())
 }
@@ -874,10 +780,6 @@ fn verify(dir: &Path, src: Option<&Path>) -> Result<()> {
         s.db.prepare("SELECT id,addr FROM keys")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-    let wallets: HashMap<Vec<u8>, u32> =
-        s.db.prepare("SELECT addr,id FROM keys")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?;
     let mut total = 0u64;
     let mut ops_total = 0u64;
     let mut days: BTreeMap<i64, Vec<(i64, String, u64, u32)>> = BTreeMap::new();
@@ -885,10 +787,7 @@ fn verify(dir: &Path, src: Option<&Path>) -> Result<()> {
         days.entry(h.0.div_euclid(24)).or_default().push(h);
     }
     for (day, hs) in days {
-        let mut expect_wallets: HashMap<u32, Vec<u8>> = HashMap::new();
         let mut expect_curves: HashMap<u32, Curves> = HashMap::new();
-        let mut roles = Vec::new();
-        let mut un = Unattributed::default();
         // token index -> rows covered exactly once and pointing at the right mint
         let tok: Vec<(u32, Vec<u8>)> =
             s.db.prepare("SELECT mint,blocks FROM token_days WHERE day=?1")?
@@ -897,34 +796,20 @@ fn verify(dir: &Path, src: Option<&Path>) -> Result<()> {
         for (hour, name, rows, nblocks) in &hs {
             let mut cov = vec![0u8; *rows as usize];
             let mut out_hashes = Vec::with_capacity(*rows as usize);
-            let mut wmap: HashMap<u32, BTreeMap<u32, u8>> = HashMap::new();
             for b in 0..*nblocks {
                 let block = s.block(*hour, b)?.1.to_vec();
                 for row in &block {
                     out_hashes.push(row_hash(row)?);
-                    wallet_roles(row, &mut roles, &mut un);
-                    for (w, role) in roles.drain(..) {
-                        let id = *wallets
-                            .get(&address_key(&w))
-                            .context("wallet missing from dictionary")?;
-                        *wmap.entry(id).or_default().entry(b).or_default() |= role;
-                    }
                     ops_total += row
                         .get("breakdown")
                         .and_then(Value::as_array)
                         .map_or(0, |v| v.len() as u64);
                 }
             }
-            let mut ws: Vec<_> = wmap.into_iter().collect();
-            ws.sort_unstable_by_key(|x| x.0);
-            for (id, bl) in ws {
-                let p = expect_wallets.entry(id).or_default();
-                for (b, role) in bl {
-                    put_uint(p, hour.rem_euclid(24) as u64);
-                    put_uint(p, b as u64);
-                    p.push(role);
-                }
-            }
+            ensure!(
+                wallet_file::matches_blocks(&s, *hour)?,
+                "wallets.t2 differs from the blocks of {name}"
+            );
             // Source rows (THP1) vs restored rows, as multisets of (line, sha256).
             // Without a source dataset, the row count is checked against the
             // source report kept with the hour (rows were compared at build time).
@@ -991,17 +876,18 @@ fn verify(dir: &Path, src: Option<&Path>) -> Result<()> {
                 t0.elapsed().as_secs_f64()
             );
         }
-        let got: HashMap<u32, Vec<u8>> =
-            s.db.prepare("SELECT wallet,postings FROM wallet_days WHERE day=?1")?
-                .query_map([day], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-        ensure!(got == expect_wallets, "wallet postings differ on day {day}");
-        let got: HashMap<u32, Vec<u8>> =
-            s.db.prepare("SELECT mint,curves FROM token_days WHERE day=?1")?
-                .query_map([day], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?;
-        for (mid, blob) in got {
-            let c = Curves::decode(&blob)?;
+        // A day's rows merged in hour order, as readers do.
+        let mut got: BTreeMap<u32, Curves> = BTreeMap::new();
+        for row in
+            s.db.prepare("SELECT mint,curves FROM token_days WHERE day=?1 ORDER BY mint, hod")?
+                .query_map([day], |r| {
+                    Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?))
+                })?
+        {
+            let (mid, blob) = row?;
+            got.entry(mid).or_default().merge(Curves::decode(&blob)?);
+        }
+        for (mid, c) in got {
             let e = expect_curves.remove(&mid).unwrap_or_default();
             ensure!(
                 c.encode()? == e.encode()?,
@@ -1036,9 +922,13 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
     if fresh {
         db.execute_batch(SCHEMA)?;
     }
+    migrate_index(&db)?;
     db.execute_batch(LIVE_SCHEMA)?;
     db.execute_batch(TOKEN_DAYS_DAY_INDEX)?;
-    db.execute_batch(wallet_trades::SCHEMA)?;
+    // Rollback journal: a write that spills its cache takes the exclusive lock
+    // early and blocks readers until its commit. An hour's index rows fit in
+    // memory, so readers wait only for the commit itself.
+    db.execute_batch("PRAGMA cache_size=-262144")?;
     if !dir.join("report.json").exists() {
         let r = json!({"format": "THP2", "sig_bytes_per_row": SIG, "provider_order_only": true,
             "note": "incremental store; sizes are those of the files on disk"});
@@ -1072,6 +962,7 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
     let n = list.len();
     let f = fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(dir.join("addrs.bin"))?;
     ensure!(
@@ -1083,8 +974,11 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
     Ok((db, Mutex::new((map, list)), n))
 }
 
-/// Adds one sealed hour to the store: dictionary, hour, blocks, token and
-/// wallet day rows (merged with rows already present for that day).
+/// Adds one sealed hour to the store. Its files, `wallets.t2` included, are
+/// already written. Short transactions only: the new dictionary keys (after
+/// `addrs.bin`), the hour's `token_days` rows (one per mint, inserted, never a
+/// day rewritten) by [`TOKEN_ROWS_PER_COMMIT`], then `hours` and `blocks`,
+/// which publish the hour.
 fn append_hour(
     dir: &Path,
     db: &Connection,
@@ -1102,166 +996,117 @@ fn append_hour(
                 put_uint(&mut e, x);
             }
         }
-        tokens.push((dict_id(dict, address_key(mint)), e, r.curves.get(mint)));
-    }
-    let mut wallets = Vec::with_capacity(r.wallets.len());
-    for (w, blocks) in &r.wallets {
-        let mut p = Vec::new();
-        for (b, role) in blocks {
-            put_uint(&mut p, hod);
-            put_uint(&mut p, *b as u64);
-            p.push(*role);
-        }
-        wallets.push((dict_id(dict, address_key(w)), p));
+        let curves = r.curves.get(mint).cloned().unwrap_or_default().encode()?;
+        tokens.push((dict_id(dict, address_key(mint)), e, curves));
     }
     tokens.sort_unstable_by_key(|x| x.0);
-    wallets.sort_unstable_by_key(|x| x.0);
-    // Read existing blocks before taking SQLite's write lock. Cache spilling can
-    // make that lock exclusive, including against a second connection here.
-    let mut merged_tokens = Vec::with_capacity(tokens.len());
-    for (id, mut entries, incoming) in tokens {
-        let old: Option<(Vec<u8>, Vec<u8>)> = db
-            .query_row(
-                "SELECT blocks,curves FROM token_days WHERE mint=?1 AND day=?2",
-                params![id, day],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let mut curves = incoming.cloned().unwrap_or_default();
-        if let Some((blocks, encoded_curves)) = old {
-            curves =
-                merge_hour_curves(dir, hour, &blocks, Curves::decode(&encoded_curves)?, curves)?;
-            let mut blocks = blocks;
-            blocks.extend(entries);
-            entries = blocks;
-        }
-        merged_tokens.push((id, entries, curves.encode()?));
-    }
-    let trades: Vec<_> = r
-        .trades
-        .iter()
-        .map(|(w, x)| (dict_id(dict, address_key(w)), x))
-        .collect();
     let fresh: Vec<Vec<u8>> = dict.lock().unwrap().1[*persisted..].to_vec();
-    let mut flat = Vec::with_capacity(fresh.len() * 32);
-    for k in &fresh {
-        flat.extend_from_slice(if k.len() == 32 { k } else { &[0u8; 32] });
+    if !fresh.is_empty() {
+        let mut flat = Vec::with_capacity(fresh.len() * 32);
+        for k in &fresh {
+            flat.extend_from_slice(if k.len() == 32 { k } else { &[0u8; 32] });
+        }
+        use std::io::Seek;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .open(dir.join("addrs.bin"))?;
+        ensure!(
+            f.metadata()?.len() == *persisted as u64 * 32,
+            "addrs.bin out of sync"
+        );
+        f.seek(std::io::SeekFrom::End(0))?;
+        let publish = (|| -> Result<()> {
+            f.write_all(&flat)?;
+            f.sync_all()?;
+            let t = db.unchecked_transaction()?;
+            {
+                let mut st = t.prepare("INSERT INTO keys VALUES(?1,?2)")?;
+                for (i, k) in fresh.iter().enumerate() {
+                    st.execute(params![k, (*persisted + i) as u32])?;
+                }
+            }
+            commit(t, "keys")?;
+            Ok(())
+        })();
+        if let Err(error) = publish {
+            // No committed key references these appended addresses. Keep the
+            // in-memory dictionary so the same prepared hour can be retried.
+            f.set_len(*persisted as u64 * 32)?;
+            f.sync_all()?;
+            return Err(error);
+        }
+        // Committed keys of an hour not yet published are harmless: readers
+        // find no row of theirs until the hour is.
+        *persisted += fresh.len();
     }
-    use std::io::Seek;
-    let mut f = fs::OpenOptions::new()
-        .write(true)
-        .open(dir.join("addrs.bin"))?;
-    ensure!(
-        f.metadata()?.len() == *persisted as u64 * 32,
-        "addrs.bin out of sync"
-    );
-    f.seek(std::io::SeekFrom::End(0))?;
-    let publish = (|| -> Result<()> {
-        f.write_all(&flat)?;
-        f.sync_all()?;
+    // Token rows first, by short transactions: readers ignore them until the
+    // hours row below publishes the hour. Rows left by an interrupted seal of
+    // this hour go first.
+    delete_token_hour(db, day, hod as i64)?;
+    for chunk in tokens.chunks(TOKEN_ROWS_PER_COMMIT) {
         let t = db.unchecked_transaction()?;
         {
-            let mut st = t.prepare("INSERT INTO keys VALUES(?1,?2)")?;
-            for (i, k) in fresh.iter().enumerate() {
-                st.execute(params![k, (*persisted + i) as u32])?;
+            let mut put = t.prepare_cached(TOKEN_DAYS_INSERT)?;
+            for (id, entries, curves) in chunk {
+                put.execute(params![id, day, hod as i64, entries, curves])?;
             }
-            t.execute(
-                "INSERT INTO hours VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                params![
-                    hour,
-                    r.name,
-                    r.rows,
-                    r.blocks.len(),
-                    r.data_bytes,
-                    r.sig_bytes,
-                    r.receipt
-                ],
-            )?;
-            let mut st = t.prepare("INSERT INTO blocks VALUES(?1,?2,?3,?4,?5,?6)")?;
-            for (id, b) in r.blocks.iter().enumerate() {
-                st.execute(params![hour, id, b.offset, b.length, b.rows, b.row_start])?;
-            }
-            let mut put = t.prepare("INSERT OR REPLACE INTO token_days VALUES(?1,?2,?3,?4)")?;
-            for (id, entries, curves) in merged_tokens {
-                put.execute(params![id, day, entries, curves])?;
-            }
-            let mut get =
-                t.prepare("SELECT postings FROM wallet_days WHERE wallet=?1 AND day=?2")?;
-            let mut put = t.prepare("INSERT OR REPLACE INTO wallet_days VALUES(?1,?2,?3)")?;
-            for (id, p) in wallets {
-                let mut old: Vec<u8> = get
-                    .query_row(params![id, day], |x| x.get(0))
-                    .optional()?
-                    .unwrap_or_default();
-                old.extend(p);
-                put.execute(params![id, day, old])?;
-            }
-            wallet_trades::insert_hour(&t, hour, trades)?;
         }
-        t.commit()?;
-        Ok(())
-    })();
-    if let Err(error) = publish {
-        // No committed hour references these appended addresses. Keep the in-memory
-        // dictionary so the same prepared hour can be retried without downloading.
-        f.set_len(*persisted as u64 * 32)?;
-        f.sync_all()?;
-        return Err(error);
+        commit(t, "token rows")?;
     }
-    *persisted += fresh.len();
+    let t = db.unchecked_transaction()?;
+    t.execute(
+        HOURS_INSERT,
+        params![
+            hour,
+            r.name,
+            r.rows,
+            r.blocks.len(),
+            r.data_bytes,
+            r.sig_bytes,
+            r.receipt
+        ],
+    )?;
+    {
+        let mut st = t.prepare("INSERT INTO blocks VALUES(?1,?2,?3,?4,?5,?6)")?;
+        for (id, b) in r.blocks.iter().enumerate() {
+            st.execute(params![hour, id, b.offset, b.length, b.rows, b.row_start])?;
+        }
+    }
+    commit(t, "hour")?;
     Ok(())
 }
 
-fn merge_hour_curves(
-    dir: &Path,
-    hour: i64,
-    postings: &[u8],
-    mut existing: Curves,
-    mut incoming: Curves,
-) -> Result<Curves> {
-    let mut entries = parse_entries(postings, 4)?;
-    entries.sort_unstable();
-    let hod = hour.rem_euclid(24) as u64;
-    if entries.first().is_none_or(|e| e[0] > hod) {
-        incoming.merge(existing);
-        return Ok(incoming);
+/// Commits, and with `THP2_DEBUG_COMMIT` logs how long it took: readers wait
+/// at most that long for a writer (rollback journal).
+fn commit(t: rusqlite::Transaction, what: &str) -> Result<()> {
+    let t0 = Instant::now();
+    t.commit()?;
+    if std::env::var_os("THP2_DEBUG_COMMIT").is_some() {
+        eprintln!(
+            "{}",
+            json!({"commit": what, "seconds": t0.elapsed().as_secs_f64()})
+        );
     }
-    if entries.last().is_some_and(|e| e[0] < hod) {
-        existing.merge(incoming);
-        return Ok(existing);
-    }
-    // Provider order only affects candles sharing a minute in the same series.
-    // Filling a hole with disjoint minutes can use the stored aggregates directly.
-    let overlaps = incoming.series.iter().any(|(key, series)| {
-        existing.series.get(key).is_some_and(|old| {
-            series
-                .minutes
-                .keys()
-                .any(|minute| old.minutes.contains_key(minute))
-        })
-    });
-    if !overlaps {
-        existing.merge(incoming);
-        return Ok(existing);
-    }
-    // A resumed import can fill a hole between stored hours. Rebuild this mint's
-    // curves in provider order so overlapping boundary minutes keep their OHLC.
-    let mut store = Store::open(dir)?;
-    let mut ordered = BTreeMap::<u64, Curves>::new();
-    ordered.insert(hod, incoming);
-    for e in entries {
-        let rows = &store
-            .block(hour.div_euclid(24) * 24 + e[0] as i64, e[1] as u32)?
-            .1;
-        for row in &rows[e[2] as usize..(e[2] + e[3]) as usize] {
-            ordered.entry(e[0]).or_default().add_row(row);
+    Ok(())
+}
+
+/// `token_days` rows a commit writes or deletes at most: one page each
+/// (rows of a mint are clustered), so a commit stays short.
+const TOKEN_ROWS_PER_COMMIT: usize = 500;
+
+/// Deletes the token rows of one hour (`hod >= 0`), by short transactions.
+/// Callers make the hour invisible first (no `hours` row).
+fn delete_token_hour(db: &Connection, day: i64, hod: i64) -> Result<()> {
+    loop {
+        let n = db.execute(
+            "DELETE FROM token_days WHERE (mint,day,hod) IN
+             (SELECT mint,day,hod FROM token_days WHERE day=?1 AND hod=?2 LIMIT ?3)",
+            params![day, hod, TOKEN_ROWS_PER_COMMIT as i64],
+        )?;
+        if n == 0 {
+            return Ok(());
         }
     }
-    let mut merged = Curves::default();
-    for curves in ordered.into_values() {
-        merged.merge(curves);
-    }
-    Ok(merged)
 }
 
 fn drop_old_sigs(
@@ -1319,8 +1164,14 @@ const GRACE_MS: i64 = 3 * 60_000;
 /// that the archive of the previous hour does not contain (file boundary jitter).
 const HANDOFF_WINDOW_MS: i64 = 60_000;
 /// Sealed live journals kept for the serving consumer before deletion.
-const SEALED_KEEP_MS: i64 = 48 * HOUR_MS;
+/// The contract asks for 60 s after the seal; two hours covers a slow consumer.
+const SEALED_KEEP_MS: i64 = 2 * HOUR_MS;
 const ARCHIVE_ORIGIN: &str = "https://replay.pumpapi.io/";
+/// Largest archive line decoded (one event: a few KB).
+const ARCHIVE_LINE_LIMIT: usize = 16 << 20;
+/// Largest archive hour the manifest may announce (~600 MB measured on
+/// 9 November): a larger size is refused before any download.
+const ARCHIVE_MAX_BYTES: u64 = 4 << 30;
 
 /// Archive projection, identical to the THP1 import: every input line counts
 /// for `_archiveLine` (1-based), only pump/pump-amm events are kept.
@@ -1329,10 +1180,11 @@ fn project_archive(line_no: u64, mut row: Value) -> Result<Option<Value>> {
         return Ok(None);
     }
     let o = row.as_object_mut().context("event object")?;
-    ensure!(!o.contains_key("_archiveLine"), "reserved provenance key");
-    for k in token_history::pumpapi::OMIT_V2 {
-        o.remove(*k);
-    }
+    ensure!(
+        !o.contains_key("_archiveLine") && !o.contains_key("_namesTruncated"),
+        "reserved provenance key"
+    );
+    token_history::pumpapi::project(o);
     o.insert("_archiveLine".into(), line_no.into());
     Ok(Some(row))
 }
@@ -1357,12 +1209,26 @@ fn archive_entry(hour: i64) -> Result<Option<(String, u64)>> {
         .body_mut()
         .read_json()?;
     ensure!(m["prefix"] == prefix.as_str(), "unexpected manifest prefix");
-    Ok(m["files"]
+    manifest_entry(&m, &key)
+}
+
+/// The (key, size) of `key` in a day manifest; a size above
+/// [`ARCHIVE_MAX_BYTES`] is refused (it sizes the download and its checks).
+fn manifest_entry(m: &Value, key: &str) -> Result<Option<(String, u64)>> {
+    let Some(f) = m["files"]
         .as_array()
         .context("manifest files")?
         .iter()
-        .find(|f| f["key"] == key.as_str())
-        .and_then(|f| Some((key.clone(), f["size"].as_u64()?))))
+        .find(|f| f["key"] == key)
+    else {
+        return Ok(None);
+    };
+    let size = f["size"].as_u64().context("manifest size")?;
+    ensure!(
+        size <= ARCHIVE_MAX_BYTES,
+        "manifest announces {size} bytes for {key} (more than {ARCHIVE_MAX_BYTES})"
+    );
+    Ok(Some((key.to_owned(), size)))
 }
 
 /// Downloads one archive hour (size and SHA-256 checked), seals it and adds it
@@ -1409,6 +1275,183 @@ fn download_archive(part: &Path, url: &str, size: u64) -> Result<String> {
 /// Compares a live hour of the store with the provider archive of the same
 /// hour, event by event (content without signature and provenance fields).
 /// Read-only for the store; the archive is downloaded to WORK and deleted.
+/// `tokens.t2` of an hour from its provider archive file (zstd JSON lines):
+/// the names of the projected rows, by their archive line. Returns the
+/// tokens named and the file size.
+fn names_from_archive_file(part: &Path, hdir: &Path) -> Result<(usize, u64)> {
+    let mut names = token_history::token_meta::Builder::default();
+    let mut d = zstd::stream::read::Decoder::new(File::open(part)?)?;
+    d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
+    let mut lines = 0u64;
+    for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
+        let line = line?;
+        lines += 1;
+        if line.is_empty() {
+            continue;
+        }
+        let v: Value =
+            serde_json::from_slice(&line).with_context(|| format!("archive line {lines}"))?;
+        if let Some(mut row) = project_archive(lines, v)? {
+            names.take(&mut row, lines);
+        }
+    }
+    let n = names.len();
+    Ok((n, names.write(hdir)?))
+}
+
+/// `history2 names-from-archives OUT [--hours H,..] [--max-hours N] [--force]
+/// [--work DIR]`: writes `tokens.t2` (token names) and `tx.t2` (transaction
+/// ids) for stored hours sealed before they were kept, from their PumpAPI
+/// archives, in one download (~600 MB per hour, deleted after use). Newest
+/// hours first; an hour that already has both is skipped unless `--force`.
+/// `tx.t2` joins the stored rows to the archive's by content (signature of
+/// the archive row with the same content). Blocks, index and `wallets.t2`
+/// are only read.
+/// Removes the directory of an hour whose index rows are already gone. An
+/// `upgrade-hours` working on it may create a temporary file meanwhile
+/// (`remove_dir_all` then fails with "directory not empty"): tried again a
+/// few times; if it still fails, the directory is left to the startup sweep
+/// (an orphan hour directory) rather than failing a removal already
+/// committed in the index.
+fn remove_hour_dir(path: &Path) -> Result<()> {
+    for attempt in 0..5 {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty && attempt < 4 => {
+                std::thread::sleep(std::time::Duration::from_millis(20 << attempt));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                eprintln!(
+                    "{}",
+                    json!({"hour_dir_kept": path.display().to_string(), "error": e.to_string(),
+                    "hint": "removed by the collector's startup sweep"})
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+fn names_from_archives(dir: &Path, a: &Args) -> Result<()> {
+    // Held for the run: the collector's tmp/ sweeps spare tmp/names meanwhile.
+    let _lock = maintenance::names_lock(dir)?.context("another names-from-archives is running")?;
+    let s = Store::open(dir)?;
+    let force = a.0.iter().any(|x| x == "--force");
+    let max: usize = a.num("--max-hours", usize::MAX)?;
+    let work = a
+        .opt("--work")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| dir.join("tmp").join(maintenance::NAMES_WORK));
+    let only: Option<Vec<i64>> = a
+        .opt("--hours")
+        .map(|v| v.split(',').map(hour_id).collect::<Result<_>>())
+        .transpose()?;
+    let mut hours: Vec<(i64, String)> = s.hours.iter().map(|(h, n)| (*h, n.clone())).collect();
+    hours.sort_unstable_by(|x, y| y.0.cmp(&x.0));
+    let mut done = 0;
+    for (hour, name) in hours {
+        if done >= max {
+            break;
+        }
+        if only.as_ref().is_some_and(|o| !o.contains(&hour)) {
+            continue;
+        }
+        let hdir = dir.join("hours").join(&name);
+        let want_names = force || !hdir.join(token_history::token_meta::FILE).exists();
+        let want_tx = match token_history::thp2::hour_row(&s.db, hour)? {
+            Some(row) => force || token_history::tx::TxFile::current(dir, &row)?.is_none(),
+            None => false,
+        };
+        if !want_names && !want_tx {
+            continue;
+        }
+        let t = Instant::now();
+        let r = (|| -> Result<_> {
+            let Some((key, size)) = archive_entry(hour)? else {
+                return Ok(None);
+            };
+            fs::create_dir_all(&work)?;
+            let part = work.join(format!("{name}.archive"));
+            download_archive(&part, &format!("{ARCHIVE_ORIGIN}{key}"), size)?;
+            let r = (|| -> Result<_> {
+                let names = if want_names {
+                    Some(names_from_archive_file(&part, &hdir)?)
+                } else {
+                    None
+                };
+                let tx = if want_tx {
+                    Some(tx_from_archive_file(&part, dir, hour)?)
+                } else {
+                    None
+                };
+                Ok((names, tx))
+            })();
+            fs::remove_file(&part)?;
+            r.map(Some)
+        })();
+        match r {
+            Ok(Some((names, tx))) => {
+                done += 1;
+                eprintln!(
+                    "{}",
+                    json!({"names": name, "tokens": names.map(|n| n.0), "bytes": names.map(|n| n.1),
+                        "tx": tx, "seconds": t.elapsed().as_secs_f64()})
+                );
+            }
+            Ok(None) => eprintln!("{}", json!({"names": name, "skipped": "no archive"})),
+            Err(e) => eprintln!("{}", json!({"names": name, "error": format!("{e:#}")})),
+        }
+    }
+    Ok(())
+}
+
+/// `tx.t2` of a stored hour from its provider archive: each stored row takes
+/// the signature of the archive row with the same content ([`content_key`]).
+/// A content shared by rows of different signatures stays unknown, as do
+/// rows absent from the archive; `order.t2` still groups them when current.
+fn tx_from_archive_file(
+    part: &Path,
+    dir: &Path,
+    hour: i64,
+) -> Result<Option<token_history::tx::TxStats>> {
+    // Content → its signature, `None` once two archive rows disagree.
+    let mut sigs: HashMap<[u8; 32], Option<token_history::order::Sig>> = HashMap::new();
+    let mut d = zstd::stream::read::Decoder::new(File::open(part)?)?;
+    d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
+    let mut lines = 0u64;
+    for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
+        let line = line?;
+        lines += 1;
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(mut row) = project_archive(lines, serde_json::from_slice(&line)?)? {
+            let Some(sig) = row["signature"]
+                .as_str()
+                .and_then(token_history::tx::signature)
+            else {
+                continue;
+            };
+            if let Some(o) = row.as_object_mut() {
+                token_history::token_meta::take(o);
+            }
+            sigs.entry(content_key(&row)?)
+                .and_modify(|s| {
+                    if *s != Some(sig) {
+                        *s = None
+                    }
+                })
+                .or_insert(Some(sig));
+        }
+    }
+    token_history::tx::derive_hour_with(dir, hour, &mut |row| {
+        sigs.get(&content_key(row).ok()?).copied().flatten()
+    })
+}
+
 fn compare_archive(dir: &Path, name: &str, work: &Path) -> Result<()> {
     let hour = hour_id(name)?;
     let (key, size) = archive_entry(hour)?.context("archive not published yet")?;
@@ -1418,15 +1461,19 @@ fn compare_archive(dir: &Path, name: &str, work: &Path) -> Result<()> {
     let mut count: HashMap<[u8; 32], i64> = HashMap::new();
     let (mut archive_rows, mut lines) = (0u64, 0u64);
     let mut d = zstd::stream::read::Decoder::new(File::open(&part)?)?;
-    d.window_log_max(31)?;
-    for line in BufReader::new(d).split(b'\n') {
+    d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
+    for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
         let line = line?;
         lines += 1;
         if line.is_empty() {
             continue;
         }
-        if let Some(row) = project_archive(lines, serde_json::from_slice(&line)?)? {
+        if let Some(mut row) = project_archive(lines, serde_json::from_slice(&line)?)? {
             archive_rows += 1;
+            // The blocks hold no names (`tokens.t2` does).
+            if let Some(o) = row.as_object_mut() {
+                token_history::token_meta::take(o);
+            }
             *count.entry(content_key(&row)?).or_default() += 1;
         }
     }
@@ -1461,6 +1508,7 @@ fn compare_archive(dir: &Path, name: &str, work: &Path) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_archive(
     dir: &Path,
     db: &Connection,
@@ -1474,10 +1522,13 @@ fn import_archive(
     let t0 = Instant::now();
     let r = fetch_archive_hour(dir, hour, key, size, o, dict)?;
     let (name, rows) = (r.name.clone(), r.rows);
+    let t1 = Instant::now();
     append_hour(dir, db, dict, persisted, &r)?;
     eprintln!(
         "{}",
-        json!({"archive_imported": name, "rows": rows, "seconds": t0.elapsed().as_secs_f64()})
+        json!({"archive_imported": name, "rows": rows, "seconds": t0.elapsed().as_secs_f64(),
+        "wallet_file_seconds": r.wallet_file_seconds, "wallet_file_bytes": r.wallet_file.bytes, "names_bytes": r.names_bytes,
+        "index_seconds": t1.elapsed().as_secs_f64()})
     );
     Ok(())
 }
@@ -1504,8 +1555,8 @@ fn fetch_archive_hour(
     let mut lines = 0u64;
     let r = seal_hour(dir, &name, receipt, None, o, dict, &mut |emit| {
         let mut d = zstd::stream::read::Decoder::new(File::open(&part)?)?;
-        d.window_log_max(31)?;
-        for line in BufReader::new(d).split(b'\n') {
+        d.window_log_max(token_history::lines::ZSTD_WINDOW_LOG_MAX)?;
+        for line in token_history::lines::capped(BufReader::new(d), ARCHIVE_LINE_LIMIT) {
             let line = line?;
             lines += 1;
             if line.is_empty() {
@@ -1558,7 +1609,10 @@ fn hour_present(db: &Connection, hour: i64) -> Result<bool> {
 }
 
 /// Removes every UTC day strictly before `first_day`: index rows, hours,
-/// blocks and data files. The address dictionary is not compacted.
+/// blocks and data files, by short transactions (an hour's `hours` and
+/// `blocks` rows first, which hides it, then its token rows), then the lookup
+/// keys of tokens gone from the window.
+/// The address dictionary is not compacted.
 fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Result<()> {
     let old: Vec<(i64, String)> = db
         .prepare("SELECT hour,name FROM hours WHERE hour < ?1 ORDER BY hour")?
@@ -1567,11 +1621,10 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
     if old.is_empty() {
         return Ok(());
     }
-    let t = db.unchecked_transaction()?;
     // Tokens leaving the window entirely: their mint and pool addresses leave
     // the lookup table (wallets stay). The 32 bytes in addrs.bin are kept: ids
     // are offsets, and an address seen again simply gets a new id.
-    let gone: Vec<(u32, Vec<u8>)> = t
+    let gone: Vec<(u32, Vec<u8>)> = db
         .prepare("SELECT mint, curves FROM token_days WHERE day < ?1 AND mint NOT IN (SELECT mint FROM token_days WHERE day >= ?1)")?
         .query_map([first_day], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
@@ -1590,27 +1643,40 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
             }
         }
     }
-    {
-        let mut st = t.prepare("DELETE FROM keys WHERE addr=?1")?;
-        let mut g = dict.lock().unwrap();
-        for k in &drop_keys {
-            st.execute([k])?;
-            g.0.remove(k);
-        }
+    for (hour, name) in &old {
+        // The hour leaves first (readers stop using its rows), then its rows.
+        let t = db.unchecked_transaction()?;
+        t.execute("DELETE FROM blocks WHERE hour=?1", [hour])?;
+        t.execute("DELETE FROM hours WHERE hour=?1", [hour])?;
+        t.commit()?;
+        delete_token_hour(db, hour.div_euclid(24), hour.rem_euclid(24))?;
+        let _ = fs::remove_dir_all(dir.join("hours").join(name));
+        token_history::order::remove_order(dir, name);
     }
-    wallet_trades::delete_hours(&t, i64::MIN, first_day * 24)?;
-    t.execute("DELETE FROM token_days WHERE day < ?1", [first_day])?;
-    t.execute("DELETE FROM wallet_days WHERE day < ?1", [first_day])?;
-    t.execute("DELETE FROM blocks WHERE hour < ?1", [first_day * 24])?;
-    t.execute("DELETE FROM hours WHERE hour < ?1", [first_day * 24])?;
-    t.execute(
+    // Whole days of an index version 0 (outside the window by now).
+    while db.execute(
+        "DELETE FROM token_days WHERE (mint,day,hod) IN
+         (SELECT mint,day,hod FROM token_days WHERE day < ?1 LIMIT ?2)",
+        params![first_day, TOKEN_ROWS_PER_COMMIT as i64],
+    )? > 0
+    {}
+    let keys: Vec<&Vec<u8>> = drop_keys.iter().collect();
+    for chunk in keys.chunks(TOKEN_ROWS_PER_COMMIT) {
+        let t = db.unchecked_transaction()?;
+        {
+            let mut st = t.prepare_cached("DELETE FROM keys WHERE addr=?1")?;
+            let mut g = dict.lock().unwrap();
+            for k in chunk {
+                st.execute([k])?;
+                g.0.remove(*k);
+            }
+        }
+        commit(t, "pruned keys")?;
+    }
+    db.execute(
         "DELETE FROM gaps WHERE to_ms <= ?1",
         [first_day * 24 * HOUR_MS],
     )?;
-    t.commit()?;
-    for (_, name) in &old {
-        let _ = fs::remove_dir_all(dir.join("hours").join(name));
-    }
     eprintln!(
         "{}",
         json!({"pruned_hours": old.len(), "token_keys_removed": drop_keys.len(), "before_day": hour_name(first_day * 24 * HOUR_MS)})
@@ -1656,6 +1722,32 @@ fn record_archive_coverage(dir: &Path, db: &Connection, h: i64) -> Result<()> {
     writeln!(fd, "{h}")?;
     fd.sync_all()?;
     Ok(())
+}
+
+/// Removes the sealed journals moved more than `keep_ms` ago (mtime set at
+/// the move): an hour sealed late keeps its journal as long as any other.
+fn prune_sealed_journals(sealed: &Path, keep_ms: i64) -> Result<u64> {
+    let mut removed = 0;
+    let Ok(rd) = fs::read_dir(sealed) else {
+        return Ok(0);
+    };
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let age = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map_or(0, |d| d.as_millis() as i64);
+        if n.strip_suffix(".jsonl.zst")
+            .is_some_and(|n| hour_id(n).is_ok())
+            && age > keep_ms
+        {
+            fs::remove_file(e.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 /// Materializes one recent journal and one repair, then performs retention.
@@ -1751,8 +1843,9 @@ fn writer_pass(
                 serde_json::to_vec(&json!({"rows": rows, "source": "live journal",
                     "handoff_window_rows": window, "handoff_already_in_archive": dropped}))?,
             )?;
-            // A long reader or the wallet_trades migration can hold the write lock
-            // past busy_timeout; the prepared hour is retried, never dropped.
+            // A long reader can hold the lock past busy_timeout; the prepared
+            // hour is retried, never dropped.
+            let t1 = Instant::now();
             loop {
                 match append_hour(dir, db, dict, persisted, &r) {
                     Err(e) if live_archives::is_busy(&e) => {
@@ -1765,26 +1858,26 @@ fn writer_pass(
             eprintln!(
                 "{}",
                 json!({"sealed": name, "rows": rows, "handoff_window_rows": window,
-                "handoff_already_in_archive": dropped, "seconds": t0.elapsed().as_secs_f64()})
+                "handoff_already_in_archive": dropped, "seconds": t0.elapsed().as_secs_f64(),
+                "wallet_file_seconds": r.wallet_file_seconds, "wallet_file_bytes": r.wallet_file.bytes, "names_bytes": r.names_bytes,
+                "index_seconds": t1.elapsed().as_secs_f64()})
             );
         }
-        // Kept for the serving consumer (token-api) for SEALED_KEEP_MS, then pruned.
+        // Kept for the serving consumer (token-api) for SEALED_KEEP_MS after
+        // its move, then pruned: the move time is the file's mtime.
         let sealed = jdir.join("sealed");
         fs::create_dir_all(&sealed)?;
-        fs::rename(&path, sealed.join(format!("{name}.jsonl.zst")))?;
+        let moved = sealed.join(format!("{name}.jsonl.zst"));
+        // mtime first: a crash between the two never leaves an old one.
+        File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(std::time::SystemTime::now())?;
+        fs::rename(&path, &moved)?;
         // Yield to archive catch-up between completed live hours.
         break;
     }
-    if let Ok(rd) = fs::read_dir(jdir.join("sealed")) {
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if let Some(h) = n.strip_suffix(".jsonl.zst").and_then(|n| hour_id(n).ok())
-                && (h + 1) * HOUR_MS + SEALED_KEEP_MS < now_ms()
-            {
-                fs::remove_file(e.path())?;
-            }
-        }
-    }
+    prune_sealed_journals(&jdir.join("sealed"), SEALED_KEEP_MS)?;
     // Gap repair: hours touched by a live gap are replaced by their archive
     // once sealed and published (requests appended by the ingester).
     let lv = dir.join("live");
@@ -1818,10 +1911,7 @@ fn writer_pass(
         break;
     }
     // Rolling retention by whole UTC days.
-    let keep_days: i64 = fs::read_to_string(lv.join("retention_days"))
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(30);
+    let keep_days = token_history::ingestion::retention_days(dir);
     prune_days(dir, db, dict, now_ms().div_euclid(HOUR_MS * 24) - keep_days)?;
     let (n, freed) = drop_old_sigs(dir, db, 2, now_ms())?;
     if n > 0 {
@@ -1962,6 +2052,9 @@ impl Journals {
 /// Live ingestion from the PumpAPI WebSocket into the THP2 store, with a
 /// one-time catch-up from archives up to a handoff hour. Single writer.
 fn live(dir: &Path, a: &Args) -> Result<()> {
+    // First thing: thp2-order mounts this sub-directory (Docker subpath),
+    // which must exist before it starts.
+    fs::create_dir_all(dir.join(token_history::order::ORDER_DIR))?;
     let url = a
         .opt("--url")
         .unwrap_or("wss://stream.pumpapi.io/")
@@ -1974,6 +2067,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     // blocks the automatic restart.
     let _lock = fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .write(true)
         .open(&lock)?;
     _lock
@@ -2145,12 +2239,13 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
                 ensure!(
                     !o2.contains_key("_liveLine")
                         && !o2.contains_key("_receivedMs")
-                        && !o2.contains_key("_archiveLine"),
+                        && !o2.contains_key("_archiveLine")
+                        && !o2.contains_key("_namesTruncated"),
                     "reserved provenance key"
                 );
-                for k in token_history::pumpapi::OMIT_V2 {
-                    o2.remove(*k);
-                }
+                // Names stay in the journal (the open hour reads them); the
+                // seal moves them into `tokens.t2`.
+                token_history::pumpapi::project(o2);
                 // Exact duplicates of the projected event within 2 minutes are dropped.
                 let h: [u8; 32] = Sha256::digest(serde_json::to_vec(&row)?).into();
                 if recent.insert(h, rx).is_some_and(|t| rx - t < 120_000) {
@@ -2170,9 +2265,9 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
                         .copied()
                         .unwrap_or(rx.div_euclid(HOUR_MS));
                 }
-                if !js.open.contains_key(&hour) {
+                if let std::collections::btree_map::Entry::Vacant(e) = js.open.entry(hour) {
                     let (j, _) = Journal::open(dir, hour)?;
-                    js.open.insert(hour, j);
+                    e.insert(j);
                 }
                 let j = js.open.get_mut(&hour).unwrap();
                 let o2 = row.as_object_mut().unwrap();
@@ -2205,38 +2300,55 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     Ok(())
 }
 
-/// Removes whole hours from a store (index rows, blocks, curve minutes of the
-/// hour, data files). Curves are cut by minute: only valid when no event of
-/// these hours lies outside them (checked: the hour must hold no row outside).
+/// Removes whole hours from a store (index rows, blocks, token rows, data
+/// files). An hour sealed into a whole-day `token_days` row of index version
+/// 0 has its curve minutes cut instead: only valid when no event of the hour
+/// lies outside it (checked).
 fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
     let mut s = Store::open(dir)?;
+    // Per hour and mint, the rejected operations the hour counted in a
+    // whole-day row (its minutes go; so must its share of the counter).
+    let mut skipped: HashMap<(i64, u32), u64> = HashMap::new();
     for name in names {
         let hour = hour_id(name)?;
+        let whole_day: bool = s.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM token_days WHERE day=?1 AND hod=-1)",
+            [hour.div_euclid(24)],
+            |r| r.get(0),
+        )?;
+        if !whole_day {
+            continue;
+        }
         let nblocks: u32 =
             s.db.query_row("SELECT blocks FROM hours WHERE hour=?1", [hour], |r| {
                 r.get(0)
             })?;
         for b in 0..nblocks {
-            for row in s.block(hour, b)?.1 {
+            for row in s.block(hour, b)?.1.to_vec() {
                 let t = row["timestamp"].as_i64().context("timestamp")?;
                 ensure!(
                     t.div_euclid(HOUR_MS) == hour,
                     "{name} holds an event outside its hour; minute cut would be wrong"
                 );
+                if let Some(id) = s.id(mint_key(&row))? {
+                    let mut c = Curves::default();
+                    c.add_row(&row);
+                    *skipped.entry((hour, id)).or_default() += c.skipped_ops;
+                }
             }
         }
     }
     drop(s);
     let db = Connection::open(dir.join("index.sqlite"))?;
-    db.execute_batch(wallet_trades::SCHEMA)?;
     let t = db.unchecked_transaction()?;
     for name in names {
         let hour = hour_id(name)?;
-        wallet_trades::delete_hours(&t, hour, hour + 1)?;
         let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24) as u64);
+        // Whole days of an index version 0: the hour's entries and minutes cut.
+        // The hour's own rows go after the commit, once it is hidden.
         let (m0, m1) = ((hour * 60) as u32, (hour * 60 + 60) as u32);
         let toks: Vec<(u32, Vec<u8>, Vec<u8>)> = t
-            .prepare("SELECT mint,blocks,curves FROM token_days WHERE day=?1")?
+            .prepare("SELECT mint,blocks,curves FROM token_days WHERE day=?1 AND hod=-1")?
             .query_map([day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         for (mint, blob, curves) in toks {
@@ -2255,42 +2367,18 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
                 s.minutes.retain(|m, _| *m < m0 || *m >= m1);
             }
             c.series.retain(|_, s| !s.minutes.is_empty());
+            c.skipped_ops = c
+                .skipped_ops
+                .saturating_sub(skipped.get(&(hour, mint)).copied().unwrap_or(0));
             if nb.is_empty() {
                 t.execute(
-                    "DELETE FROM token_days WHERE mint=?1 AND day=?2",
+                    "DELETE FROM token_days WHERE mint=?1 AND day=?2 AND hod=-1",
                     params![mint, day],
                 )?;
             } else {
                 t.execute(
-                    "UPDATE token_days SET blocks=?3, curves=?4 WHERE mint=?1 AND day=?2",
+                    "UPDATE token_days SET blocks=?3, curves=?4 WHERE mint=?1 AND day=?2 AND hod=-1",
                     params![mint, day, nb, c.encode()?],
-                )?;
-            }
-        }
-        let ws: Vec<(u32, Vec<u8>)> = t
-            .prepare("SELECT wallet,postings FROM wallet_days WHERE day=?1")?
-            .query_map([day], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<_, _>>()?;
-        for (w, blob) in ws {
-            let p = parse_postings(&blob)?;
-            if !p.iter().any(|x| x.0 == hod) {
-                continue;
-            }
-            let mut nb = Vec::new();
-            for (h, b, role) in p.into_iter().filter(|x| x.0 != hod) {
-                put_uint(&mut nb, h);
-                put_uint(&mut nb, b as u64);
-                nb.push(role);
-            }
-            if nb.is_empty() {
-                t.execute(
-                    "DELETE FROM wallet_days WHERE wallet=?1 AND day=?2",
-                    params![w, day],
-                )?;
-            } else {
-                t.execute(
-                    "UPDATE wallet_days SET postings=?3 WHERE wallet=?1 AND day=?2",
-                    params![w, day, nb],
                 )?;
             }
         }
@@ -2299,9 +2387,48 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
     }
     t.commit()?;
     for name in names {
-        fs::remove_dir_all(dir.join("hours").join(name))?;
+        let hour = hour_id(name)?;
+        delete_token_hour(&db, hour.div_euclid(24), hour.rem_euclid(24))?;
+        remove_hour_dir(&dir.join("hours").join(name))?;
+        token_history::order::remove_order(dir, name);
     }
     println!("{}", json!({"removed_hours": names}));
+    Ok(())
+}
+
+/// `history2 tx-hours OUT [--hours H,..] [--force]`: writes `tx.t2`
+/// (transaction ids) of stored hours from their stored signatures or
+/// current `order.t2`, nothing else (`upgrade-hours` does it too, with the
+/// rest of storage v2). Newest first; hours with a current `tx.t2` are
+/// skipped unless `--force`.
+fn tx_hours(dir: &Path, a: &Args) -> Result<()> {
+    let s = Store::open(dir)?;
+    let force = a.0.iter().any(|x| x == "--force");
+    let only: Option<Vec<i64>> = a
+        .opt("--hours")
+        .map(|v| v.split(',').map(hour_id).collect::<Result<_>>())
+        .transpose()?;
+    let mut hours: Vec<i64> = s.hours.keys().copied().collect();
+    hours.sort_unstable_by(|x, y| y.cmp(x));
+    for hour in hours {
+        if only.as_ref().is_some_and(|o| !o.contains(&hour)) {
+            continue;
+        }
+        let Some(row) = token_history::thp2::hour_row(&s.db, hour)? else {
+            continue;
+        };
+        if !force && !token_history::tx::needs_derive(dir, &row) {
+            continue;
+        }
+        let t = Instant::now();
+        let st = token_history::tx::derive_hour(dir, hour)?;
+        let bytes = token_history::tx::TxFile::current(dir, &row)?.map(|f| f.bytes());
+        eprintln!(
+            "{}",
+            json!({"tx": row.name, "rows": row.rows, "stats": st, "bytes": bytes,
+                "seconds": t.elapsed().as_secs_f64()})
+        );
+    }
     Ok(())
 }
 
@@ -2314,7 +2441,7 @@ fn main() -> Result<()> {
             Path::new(&v[3]),
             Opts {
                 block_rows: a.num("--block-rows", 2048)?,
-                max_block_rows: a.num("--max-block-rows", 8192)?,
+                max_block_rows: a.num("--max-block-rows", MAX_BLOCK_ROWS)?,
                 level: a.num("--level", 9)?,
                 sig_bytes: a.num("--sig-bytes", SIG)?,
                 workers: a.num("--workers", 3)?,
@@ -2323,77 +2450,54 @@ fn main() -> Result<()> {
         ),
         Some("token") if v.len() >= 4 => token(Path::new(&v[2]), &v[3], &a),
         Some("curve") if v.len() >= 4 => curve(Path::new(&v[2]), &v[3], &a),
-        Some("wallet") if v.len() >= 4 => wallet(Path::new(&v[2]), &v[3], &a),
         Some("verify") if v.len() >= 3 => verify(Path::new(&v[2]), v.get(3).map(Path::new)),
         Some("top") if v.len() >= 3 => top(Path::new(&v[2]), &a),
         Some("drop-sigs") if v.len() >= 3 => drop_sigs(Path::new(&v[2]), &a),
         Some("live") if v.len() >= 3 => live(Path::new(&v[2]), &a),
         Some("materialize") if v.len() >= 3 => live_writer::run(Path::new(&v[2]), &a),
+        Some("names-from-archives") if v.len() >= 3 => names_from_archives(Path::new(&v[2]), &a),
         Some("compare-archive") if v.len() >= 5 => {
             compare_archive(Path::new(&v[2]), &v[3], Path::new(&v[4]))
         }
         Some("remove-hours") if v.len() >= 4 => remove_hours(Path::new(&v[2]), &v[3..]),
-        Some("index-wallet-trades") if v.len() >= 3 => {
-            let max = a.opt("--max-hours").map(str::parse).transpose()?;
-            let report = wallet_trades::migrate(Path::new(&v[2]), max)?;
-            println!("{report}");
-            Ok(())
+        Some("upgrade-hours" | "build-wallet-files") if v.len() >= 3 => {
+            maintenance::build_wallet_files(Path::new(&v[2]), &a)
+        }
+        Some("order-hours") if v.len() >= 3 => order::order_hours(Path::new(&v[2]), &a),
+        Some("tx-hours") if v.len() >= 3 => tx_hours(Path::new(&v[2]), &a),
+        Some("recompress") if v.len() >= 3 => maintenance::recompress(Path::new(&v[2]), &a),
+        Some("drop-wallet-tables") if v.len() >= 3 => {
+            maintenance::drop_wallet_tables(Path::new(&v[2]), &a)
         }
         _ => bail!(
             "usage: history2 build THP1_DATASET NEW_OUT [--block-rows N] [--max-block-rows N] [--level L] [--workers W] [--hours N]\n\
              | token OUT MINT [--since-ms T] [--until-ms T] [--limit N]\n\
              | curve OUT MINT [--bucket-secs S] [--since-ms T] [--until-ms T]\n\
-             | wallet OUT WALLET [--role buy|sell|signer] [--after CURSOR] [--limit N] [--since-ms T] [--until-ms T]\n\
              | top OUT [--limit N]\n\
              | drop-sigs OUT [--keep-hours 2] [--now-ms T]\n\
              | live OUT [--url WSS] [--max-seconds N] [--archive-workers N]\n\
              | verify OUT [THP1_DATASET]\n\
-             | index-wallet-trades OUT [--max-hours N]"
+             | upgrade-hours OUT [--workers N] [--max-hours N] [--force]   (alias build-wallet-files)\n\
+             | recompress OUT [--max-hours N]\n\
+             | names-from-archives OUT [--hours NAMES] [--max-hours N] [--force] [--work DIR]\n\
+             | tx-hours OUT [--hours NAMES] [--force]\n\
+             | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--fetchers N] [--portal URL | --saved FILES]\n\
+             | drop-wallet-tables OUT [--force]"
         ),
     }
 }
 
 #[cfg(test)]
-mod wallet_trades_tests {
+mod storage_v2_tests {
     use super::*;
+    use rusqlite::OptionalExtension;
     use token_history::serve::{http::parse_query, query};
 
-    type Row = (u32, i64, i64, i64, Option<i64>, i64, u32, u32);
-    fn table(db: &Connection) -> Result<Vec<Row>> {
-        Ok(db
-            .prepare("SELECT * FROM wallet_trades ORDER BY wallet,hour,line,op")?
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                ))
-            })?
-            .collect::<Result<_, _>>()?)
-    }
-    /// The table must equal a recomputation from the stored blocks.
-    fn recomputed(dir: &Path) -> Result<Vec<Row>> {
-        let mut s = Store::open(dir)?;
-        let mut hours: Vec<i64> = s.hours.keys().copied().collect();
-        hours.sort();
-        let mut v = Vec::new();
-        for h in hours {
-            for (w, t) in wallet_trades::hour_trades(&mut s, h)? {
-                v.push((w, h, t.line, t.op as i64, t.ts_offset, t.side, t.blk, t.pos));
-            }
-        }
-        v.sort();
-        v.dedup_by_key(|x| (x.0, x.1, x.2, x.3));
-        Ok(v)
-    }
     fn wallet(i: u8) -> String {
         bs58::encode([i; 32]).into_string()
     }
+    /// Wallet 3 is in every row (active from 20 rows), wallets 1 and 2 in
+    /// every other one; every 5th operation of wallet 3 is rejected.
     fn rows(hour: i64, n: u64, variant: u64) -> Vec<Value> {
         (0..n)
             .map(|i| {
@@ -2403,6 +2507,7 @@ mod wallet_trades_tests {
                     "quoteMint":token_history::serve::ops::SOL_MINT,"decimals":6,"block":1,
                     "signature":bs58::encode([(i % 200) as u8 + 1; 64]).into_string(),
                     "timestamp":hour*HOUR_MS+(i as i64)*1000,"_archiveLine":i,"action":side,"price":"0.5",
+                    "txSigner":wallet(1 + (i % 2) as u8),
                     "breakdown":[{"action":side,"trader":wallet(1 + (i % 2) as u8),"tokenAmount":(i+variant+1).to_string(),"quoteAmount":"0.001"},
                                  {"action":"buy","trader":wallet(3),"tokenAmount":"1","quoteAmount":if i.is_multiple_of(5) {"x"} else {"0.5"}}]})
             })
@@ -2450,11 +2555,12 @@ mod wallet_trades_tests {
         let mut out = Vec::new();
         loop {
             let mut s = Store::snapshot(dir)?;
-            let v = if buys {
+            let mut v = if buys {
                 query::wallet_buys(&mut s, w, &p)?
             } else {
                 query::wallet_operations(&mut s, w, &p)?
             };
+            v.as_object_mut().unwrap().remove("workCost");
             let next = v["nextCursor"].as_str().map(str::to_owned);
             out.push(v);
             match next {
@@ -2464,9 +2570,38 @@ mod wallet_trades_tests {
         }
         Ok(out)
     }
+    fn every_page(dir: &Path, since: i64) -> Result<Vec<Vec<Value>>> {
+        let mut v = Vec::new();
+        for w in [wallet(1), wallet(2), wallet(3), wallet(4)] {
+            for buys in [false, true] {
+                for limit in [1, 4, 1000] {
+                    v.push(all_pages(dir, &w, buys, since, limit)?);
+                }
+            }
+        }
+        Ok(v)
+    }
+    fn wallet_files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut out = BTreeMap::new();
+        for e in fs::read_dir(dir.join("hours"))? {
+            let p = e?.path().join(wallet_file::NAME);
+            if p.exists() {
+                out.insert(p.display().to_string(), fs::read(&p)?);
+            }
+        }
+        Ok(out)
+    }
+    /// Every hour's wallet file is current and equals its rebuild from blocks.
+    fn exact(dir: &Path) -> Result<()> {
+        let s = Store::open(dir)?;
+        for &h in s.hours.keys() {
+            assert!(wallet_file::matches_blocks(&s, h)?, "hour {h}");
+        }
+        Ok(())
+    }
 
     #[test]
-    fn sealing_repair_retention_and_migration_keep_the_table_exact() -> Result<()> {
+    fn sealing_repair_retention_and_rebuild_keep_wallet_files_exact() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let d = dir.path();
         let (db, dict, mut persisted) = open_rw(d)?;
@@ -2474,47 +2609,30 @@ mod wallet_trades_tests {
         for (h, n) in [(base, 23), (base + 1, 17), (base + 24, 9)] {
             add(d, &db, &dict, &mut persisted, h, &rows(h, n, 0))?;
         }
-        assert!(wallet_trades::ready(&db)?);
-        assert_eq!(table(&db)?, recomputed(d)?);
-        // Skipped operations (invalid amount) are kept as markers.
-        let skipped: i64 =
-            db.query_row("SELECT count(*) FROM wallet_trades WHERE side=2", [], |r| {
-                r.get(0)
-            })?;
-        assert_eq!(skipped, 5 + 4 + 2);
+        exact(d)?;
+        // A seal writes the file a rebuild from the blocks writes, byte for byte.
+        let sealed = wallet_files(d)?;
+        assert_eq!(sealed.len(), 3);
+        let s = Store::open(d)?;
+        let first = s.hour_files(base)?.unwrap();
+        let wf = wallet_file::current(&first, d)?.unwrap();
+        assert_eq!((wf.wallets, wf.entries), (3, 23 + 23));
+        assert_eq!(wf.copied, 23, "only wallet 3 is active");
+        for &h in s.hours.keys() {
+            wallet_file::build_from_blocks(&s, h, wallet_file::LEVEL)?.unwrap();
+        }
+        drop(s);
+        assert_eq!(wallet_files(d)?, sealed);
 
-        // Same responses through the table and through the block scan.
+        // Same pages through the wallet files and through the block scan.
         let since = base * HOUR_MS;
-        let mut with_table = Vec::new();
-        for w in [wallet(1), wallet(2), wallet(3)] {
-            for buys in [false, true] {
-                for limit in [1, 4, 1000] {
-                    with_table.push(all_pages(d, &w, buys, since, limit)?);
-                }
-            }
+        let with_files = every_page(d, since)?;
+        for p in sealed.keys() {
+            fs::remove_file(p)?;
         }
-        db.execute("DELETE FROM wallet_trades_hours WHERE hour=?1", [base + 1])?;
-        assert!(!wallet_trades::ready(&db)?);
-        let mut scan = Vec::new();
-        for w in [wallet(1), wallet(2), wallet(3)] {
-            for buys in [false, true] {
-                for limit in [1, 4, 1000] {
-                    scan.push(all_pages(d, &w, buys, since, limit)?);
-                }
-            }
-        }
-        // Items, cursors and partial match; wallet 3's skip count is per wallet
-        // with the table, per scanned block in the scan (documented difference).
-        for (a, b) in with_table.iter().zip(&scan) {
-            assert_eq!(a.len(), b.len());
-            for (x, y) in a.iter().zip(b) {
-                for k in ["items", "nextCursor", "partial", "window"] {
-                    assert_eq!(x[k], y[k], "{k}");
-                }
-            }
-        }
+        assert_eq!(every_page(d, since)?, with_files);
         // Provider order across hours and pages: (hour, line, op) strictly increasing.
-        for pages in &with_table {
+        for pages in &with_files {
             let keys: Vec<(String, u64)> = pages
                 .iter()
                 .flat_map(|v| v["items"].as_array().unwrap().clone())
@@ -2530,50 +2648,39 @@ mod wallet_trades_tests {
                 .collect();
             assert!(keys.windows(2).all(|w| w[0] < w[1]), "{keys:?}");
         }
-        assert!(with_table.iter().any(|pages| {
-            pages
-                .iter()
-                .flat_map(|v| v["items"].as_array().unwrap().clone())
-                .map(|x| {
-                    x["order"]["ord"]
-                        .as_str()
-                        .unwrap()
-                        .split(':')
-                        .next()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect::<std::collections::BTreeSet<_>>()
-                .len()
-                >= 3
-        }));
+        // Wallet 3's rejected operations are counted on both paths.
         assert!(
-            with_table
+            with_files
                 .iter()
                 .flatten()
-                .any(|v| v["coverage"]["normalizationSkipped"] == 0)
+                .any(|v| v["coverage"]["normalizationSkipped"].as_u64() > Some(0))
         );
 
-        // Migration: idempotent, resumable.
-        db.execute("DELETE FROM wallet_trades", [])?;
-        db.execute("DELETE FROM wallet_trades_hours", [])?;
-        let r = wallet_trades::migrate(d, Some(1))?;
-        assert_eq!(
-            (r["hours_indexed"].as_u64(), r["ready"].as_bool()),
-            (Some(1), Some(false))
-        );
-        let r = wallet_trades::migrate(d, None)?;
-        assert_eq!(
-            (r["hours_indexed"].as_u64(), r["ready"].as_bool()),
-            (Some(2), Some(true))
-        );
-        assert_eq!(wallet_trades::migrate(d, None)?["hours_indexed"], 0);
-        assert_eq!(table(&db)?, recomputed(d)?);
+        // Rebuild: resumable (an interrupted run leaves hours to do), idempotent.
+        let a = |extra: &[&str]| {
+            let mut v = vec![
+                "history2".to_owned(),
+                "build-wallet-files".into(),
+                d.display().to_string(),
+            ];
+            v.extend(extra.iter().map(|x| x.to_string()));
+            Args(v)
+        };
+        // Leftovers of an interrupted build are ignored and replaced.
+        let h0 = d.join("hours").join(hour_name(base * HOUR_MS));
+        fs::write(h0.join("wallets.build.t2.tmp"), b"partial")?;
+        fs::write(h0.join("wallets.build.spill.tmp"), b"partial")?;
+        maintenance::build_wallet_files(d, &a(&["--max-hours", "1"]))?;
+        assert_eq!(wallet_files(d)?.len(), 1);
+        maintenance::build_wallet_files(d, &a(&["--workers", "2"]))?;
+        assert_eq!(wallet_files(d)?, sealed);
+        maintenance::build_wallet_files(d, &a(&[]))?;
+        assert_eq!(wallet_files(d)?, sealed);
+        assert!(!h0.join("wallets.build.spill.tmp").exists());
+        exact(d)?;
 
         // Hour repair: removal then a different content for the same hour.
         remove_hours(d, &[hour_name((base + 1) * HOUR_MS)])?;
-        assert!(table(&db)?.iter().all(|r| r.1 != base + 1));
-        assert!(wallet_trades::ready(&db)?);
         add(
             d,
             &db,
@@ -2582,16 +2689,1453 @@ mod wallet_trades_tests {
             base + 1,
             &rows(base + 1, 11, 1),
         )?;
-        assert_eq!(table(&db)?, recomputed(d)?);
+        exact(d)?;
+        // A file built for the replaced content is stale, not served.
+        let h1 = d.join("hours").join(hour_name((base + 1) * HOUR_MS));
+        let s = Store::open(d)?;
+        let files = s.hour_files(base + 1)?.unwrap();
+        assert!(wallet_file::current(&files, d)?.is_some());
+        db.execute("UPDATE hours SET receipt='other' WHERE hour=?1", [base + 1])?;
+        let files = s.hour_files(base + 1)?.unwrap();
+        assert!(wallet_file::current(&files, d)?.is_none());
+        db.execute("UPDATE hours SET receipt='{}' WHERE hour=?1", [base + 1])?;
+        assert!(h1.join(wallet_file::NAME).exists());
+        drop(s);
 
-        // Retention drops the first day only.
+        // Retention drops the first day only, files included (`order.t2` of
+        // `history2 order-hours` too).
+        let order = token_history::order::ORDER_FILE;
+        let odir = |h: i64| token_history::order::order_hour_dir(d, &hour_name(h * HOUR_MS));
+        for h in [base, base + 1, base + 24] {
+            fs::create_dir_all(odir(h))?;
+            fs::write(odir(h).join(order), b"order")?;
+        }
+        // One written before order/ existed, in the hour's directory.
+        fs::write(h1.join(order), b"old order of h1")?;
         prune_days(d, &db, &dict, base / 24 + 1)?;
-        let t = table(&db)?;
-        assert!(!t.is_empty() && t.iter().all(|r| r.1 >= base + 24));
-        let marks: i64 =
-            db.query_row("SELECT count(*) FROM wallet_trades_hours", [], |r| r.get(0))?;
-        assert_eq!(marks, 1);
-        assert_eq!(t, recomputed(d)?);
+        assert_eq!(wallet_files(d)?.len(), 1);
+        assert!(!h0.exists() && !h1.exists());
+        assert!(!odir(base).exists() && !odir(base + 1).exists());
+        assert!(odir(base + 24).join(order).exists());
+        fs::remove_dir_all(odir(base + 24))?;
+        exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn recompression_is_atomic_keeps_rows_cursors_and_wallet_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        // Old enough to be cold.
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        for (h, n) in [(base, 40), (base + 1, 25)] {
+            add(d, &db, &dict, &mut persisted, h, &rows(h, n, 0))?;
+        }
+        let since = base * HOUR_MS;
+        let before_pages = every_page(d, since)?;
+        let cursor = {
+            let mut s = Store::snapshot(d)?;
+            let p = parse_query(&format!(
+                "since_ms={since}&until_ms={}&limit=3&allow_partial=true",
+                since + 2 * HOUR_MS
+            ));
+            query::wallet_operations(&mut s, &wallet(3), &p)?["nextCursor"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let rows_of = |hour: i64| -> Result<Vec<Value>> {
+            let mut s = Store::open(d)?;
+            let n: u32 =
+                s.db.query_row("SELECT blocks FROM hours WHERE hour=?1", [hour], |r| {
+                    r.get(0)
+                })?;
+            let mut v = Vec::new();
+            for b in 0..n {
+                v.extend(s.block(hour, b)?.1.iter().cloned());
+            }
+            Ok(v)
+        };
+        let before_rows = (rows_of(base)?, rows_of(base + 1)?);
+        let revision = Store::open(d)?.hour_revision(base)?;
+        // A reader that planned the hour and opened its blocks file before
+        // the recompression keeps reading consistent bytes.
+        let held = Store::open(d)?.hour_files(base)?.unwrap();
+        // An interrupted recompression left a temporary file: swept once stale.
+        let h0 = d.join("hours").join(hour_name(base * HOUR_MS));
+        let stale = h0.join("blocks-z19-dead.t2.tmp");
+        fs::write(&stale, b"partial")?;
+        File::options()
+            .write(true)
+            .open(&stale)?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))?;
+        let original = fs::read(h0.join("blocks.t2"))?;
+        let mut failures = maintenance::Failures::default();
+        assert!(maintenance::recompress_step(d, &db, &mut failures)?);
+        assert!(maintenance::recompress_step(d, &db, &mut failures)?);
+        assert!(
+            !maintenance::recompress_step(d, &db, &mut failures)?,
+            "nothing left"
+        );
+        let cold = blocks_file(&db, base)?;
+        assert!(cold.starts_with(maintenance::COLD_PREFIX), "{cold}");
+        assert!(!h0.join("blocks.t2").exists());
+        assert!(h0.join(&cold).exists());
+        let raw = held.raw_block(&held.blocks[0])?;
+        assert_eq!(packed2::row_count(&raw)?, held.blocks[0].rows as usize);
+        assert_eq!((rows_of(base)?, rows_of(base + 1)?), before_rows);
+        assert_eq!(Store::open(d)?.hour_revision(base)?, revision);
+        let s = Store::open(d)?;
+        let wf = wallet_file::current(&s.hour_files(base)?.unwrap(), d)?.unwrap();
+        assert_eq!(wf.level, maintenance::COLD_LEVEL);
+        drop(s);
+        exact(d)?;
+        assert_eq!(every_page(d, since)?, before_pages);
+        // A cursor taken before stays valid (same content revision).
+        let mut p = parse_query(&format!(
+            "since_ms={since}&until_ms={}&limit=3&allow_partial=true",
+            since + 2 * HOUR_MS
+        ));
+        p.insert("cursor".into(), cursor);
+        query::wallet_operations(&mut Store::snapshot(d)?, &wallet(3), &p)?;
+        // A crash after the commit left the old file: removed at the next
+        // startup, however fresh (no rewrite can be in flight then), since
+        // the file the index names is there.
+        fs::write(h0.join("blocks.t2"), b"old")?;
+        assert_eq!(
+            maintenance::sweep_hours(d, &db)?.files,
+            2,
+            "old file, stale tmp"
+        );
+        assert!(!h0.join("blocks.t2").exists() && !stale.exists());
+
+        // Power loss before the new name reached the disk: the index names
+        // the recompressed file, which is gone, and blocks.t2 is still there.
+        // Nothing is deleted; the hour is pointed back at blocks.t2 and reads
+        // the same.
+        fs::remove_file(h0.join(&cold))?;
+        fs::write(h0.join("blocks.t2"), &original)?;
+        let swept = maintenance::sweep_hours(d, &db)?;
+        assert_eq!((swept.relocated, swept.incidents, swept.files), (1, 0, 0));
+        assert!(h0.join("blocks.t2").exists());
+        assert_eq!(rows_of(base)?, before_rows.0);
+        assert_eq!(every_page(d, since)?, before_pages);
+        // Neither file usable: an incident, both kept, nothing deleted.
+        fs::remove_file(h0.join("blocks.t2"))?;
+        fs::write(h0.join(&cold), b"not the hour")?;
+        let swept = maintenance::sweep_hours(d, &db)?;
+        assert_eq!((swept.relocated, swept.incidents), (0, 1));
+        assert!(h0.join(&cold).exists());
+        // The hour can still be repaired: removed, then sealed again.
+        fs::write(h0.join("blocks.t2"), &original)?;
+        remove_hours(d, &[hour_name(base * HOUR_MS)])?;
+        add(d, &db, &dict, &mut persisted, base, &rows(base, 40, 0))?;
+        assert_eq!(rows_of(base)?, before_rows.0);
+        exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_background_recompression_never_holds_back_the_sealing_loop() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        add(d, &db, &dict, &mut persisted, base, &rows(base, 30, 0))?;
+        // The index locked by someone else: the step waits on it, the loop
+        // does not.
+        let other = Connection::open(d.join("index.sqlite"))?;
+        other.execute_batch("BEGIN EXCLUSIVE")?;
+        let mut bg = maintenance::Background::default();
+        let t = Instant::now();
+        assert!(bg.start(d));
+        assert!(!bg.start(d), "one step at a time");
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        other.execute_batch("COMMIT")?;
+        bg.wait();
+        let cold = blocks_file(&db, base)?;
+        assert!(cold.starts_with(maintenance::COLD_PREFIX), "{cold}");
+        exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_failing_recompression_is_skipped_and_later_hours_go_on() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        for (h, n) in [(base, 30), (base + 1, 25)] {
+            add(d, &db, &dict, &mut persisted, h, &rows(h, n, 0))?;
+        }
+        // The oldest hour's blocks file is damaged: its recompression fails.
+        let h0 = d.join("hours").join(hour_name(base * HOUR_MS));
+        fs::write(h0.join("blocks.t2"), b"damaged")?;
+        let mut failures = maintenance::Failures::default();
+        assert!(maintenance::recompress_step(d, &db, &mut failures)?);
+        assert!(maintenance::recompress_step(d, &db, &mut failures)?);
+        let files: Vec<String> = db
+            .prepare("SELECT blocks_file FROM hours ORDER BY hour")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(files[0], "blocks.t2");
+        assert!(files[1].starts_with(maintenance::COLD_PREFIX));
+        // Nothing else to do until the failed hour's retry time.
+        assert!(!maintenance::recompress_step(d, &db, &mut failures)?);
+        Ok(())
+    }
+
+    /// Measurement, not a check (ignored): seals two real hours as the
+    /// materializer does into a copy of a production-sized index, with a
+    /// reader polling the index meanwhile, then prunes a day.
+    /// THP2_BENCH_SOURCE: store holding the real hours; THP2_BENCH_HOURS: two
+    /// of its hours, `a,b`; THP2_BENCH_INDEX: index to copy (keys, token_days at
+    /// production size); THP2_BENCH_DIR: new scratch directory (same disk).
+    #[test]
+    #[ignore]
+    fn bench_seal_append_and_prune_on_a_production_sized_index() -> Result<()> {
+        use std::{
+            path::PathBuf,
+            sync::{Arc, atomic::AtomicBool},
+        };
+        let env = |k: &str| std::env::var(k).with_context(|| k.to_owned());
+        let src = PathBuf::from(env("THP2_BENCH_SOURCE")?);
+        let out = PathBuf::from(env("THP2_BENCH_DIR")?);
+        ensure!(!out.exists(), "THP2_BENCH_DIR must be new");
+        fs::create_dir_all(&out)?;
+        let t = Instant::now();
+        fs::copy(env("THP2_BENCH_INDEX")?, out.join("index.sqlite"))?;
+        fs::copy(src.join("addrs.bin"), out.join("addrs.bin"))?;
+        fs::write(out.join("report.json"), r#"{"format":"THP2"}"#)?;
+        eprintln!("{}", json!({"copied_seconds": t.elapsed().as_secs_f64()}));
+        let t = Instant::now();
+        let (db, dict, mut persisted) = open_rw(&out)?;
+        let open_seconds = t.elapsed().as_secs_f64();
+        // Hours of a day the index does not hold: the first one inserts the
+        // day's token rows, the second updates them (the case of most hours).
+        let last: i64 = db.query_row("SELECT max(day) FROM token_days", [], |r| r.get(0))?;
+        let opts = Opts {
+            block_rows: 512,
+            max_block_rows: MAX_BLOCK_ROWS,
+            level: 9,
+            sig_bytes: SIG,
+            workers: 1,
+            hours: usize::MAX,
+        };
+        // A reader polling like an API request: hour list, a token day row.
+        let stop = Arc::new(AtomicBool::new(false));
+        let base = Instant::now();
+        let reader = {
+            let (stop, path) = (stop.clone(), out.join("index.sqlite"));
+            std::thread::spawn(move || -> Result<Vec<(f64, f64)>> {
+                let c = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                c.busy_timeout(std::time::Duration::from_secs(30))?;
+                let mut lat = Vec::new();
+                let mut i = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    let t = Instant::now();
+                    let at = base.elapsed().as_secs_f64();
+                    c.execute_batch("BEGIN")?;
+                    let _: i64 = c.query_row("SELECT count(*) FROM hours", [], |r| r.get(0))?;
+                    let _: Option<Vec<u8>> = c
+                        .query_row(
+                            "SELECT blocks FROM token_days WHERE mint=?1 AND day=?2",
+                            params![i.wrapping_mul(2_654_435_761) % 20_000_000, last],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    c.execute_batch("COMMIT")?;
+                    lat.push((at, t.elapsed().as_secs_f64() * 1000.0));
+                    i += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Ok(lat)
+            })
+        };
+        // Reads that started or ended inside each phase.
+        let mut phases: Vec<(String, f64, f64)> = Vec::new();
+        let summary = |lat: &[(f64, f64)], (a, b): (f64, f64)| {
+            let mut v: Vec<f64> = lat
+                .iter()
+                .filter(|(at, ms)| *at <= b && at + ms / 1000.0 >= a)
+                .map(|x| x.1)
+                .collect();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let q = |p: f64| v.get(((v.len().max(1) - 1) as f64 * p) as usize).copied();
+            json!({"reads": v.len(), "p50_ms": q(0.5), "p99_ms": q(0.99), "max_ms": q(1.0)})
+        };
+        let source = Store::open(&src)?;
+        let mut report = Vec::new();
+        for (k, real) in env("THP2_BENCH_HOURS")?.split(',').enumerate() {
+            let real_hour = hour_id(real)?;
+            let hour = (last + 1) * 24 + 10 + k as i64;
+            let nblocks: u32 = source.db.query_row(
+                "SELECT blocks FROM hours WHERE hour=?1",
+                [real_hour],
+                |r| r.get(0),
+            )?;
+            let t = Instant::now();
+            let seal_from = base.elapsed().as_secs_f64();
+            let mut feed_store = Store::open(&src)?;
+            let r = seal_hour(
+                &out,
+                &hour_name(hour * HOUR_MS),
+                "{}".into(),
+                None,
+                &opts,
+                &dict,
+                &mut |emit| {
+                    for b in 0..nblocks {
+                        for row in feed_store.block(real_hour, b)?.1.to_vec() {
+                            emit(row)?;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            let seal_seconds = t.elapsed().as_secs_f64();
+            phases.push((
+                format!("seal {real}"),
+                seal_from,
+                base.elapsed().as_secs_f64(),
+            ));
+            let t = Instant::now();
+            let a = base.elapsed().as_secs_f64();
+            append_hour(&out, &db, &dict, &mut persisted, &r)?;
+            phases.push((format!("append {real}"), a, base.elapsed().as_secs_f64()));
+            report.push(
+                json!({"hour": real, "rows": r.rows, "blocks": r.blocks.len(),
+                "blocks_bytes": r.data_bytes, "wallet_file": format!("{:?}", r.wallet_file),
+                "seal_seconds": seal_seconds, "wallet_file_seconds": r.wallet_file_seconds,
+                "append_seconds": t.elapsed().as_secs_f64()}),
+            );
+        }
+        let first: i64 = db.query_row("SELECT min(day) FROM token_days", [], |r| r.get(0))?;
+        // An hour of the oldest day, so that retention has a day to drop.
+        db.execute(
+            HOURS_INSERT,
+            params![
+                first * 24,
+                hour_name(first * 24 * HOUR_MS),
+                0,
+                0,
+                0,
+                0,
+                "{}"
+            ],
+        )?;
+        let t = Instant::now();
+        let a = base.elapsed().as_secs_f64();
+        prune_days(&out, &db, &dict, first + 1)?;
+        phases.push(("prune one day".into(), a, base.elapsed().as_secs_f64()));
+        let prune_seconds = t.elapsed().as_secs_f64();
+        stop.store(true, Ordering::Relaxed);
+        let lat = reader.join().unwrap()?;
+        let slow: Vec<Value> = lat
+            .iter()
+            .filter(|x| x.1 > 100.0)
+            .map(|(at, ms)| json!({"at_s": at, "ms": ms}))
+            .collect();
+        let bounds: Vec<Value> = phases
+            .iter()
+            .map(|(n, a, b)| json!({"phase": n, "from_s": a, "to_s": b}))
+            .collect();
+        eprintln!("{}", json!({"slow_reads": slow, "phases": bounds}));
+        let readers: Vec<Value> = phases
+            .iter()
+            .map(|(n, a, b)| json!({"phase": n, "seconds": b - a, "reader": summary(&lat, (*a, *b))}))
+            .chain([json!({"phase": "whole run", "reader": summary(&lat, (0.0, f64::MAX))})])
+            .collect();
+        println!(
+            "{}",
+            json!({"open_rw_seconds": open_seconds, "hours": report, "prune_day_seconds": prune_seconds,
+            "reader_latency": readers})
+        );
+        Ok(())
+    }
+
+    /// Rewrites an index as version 0 had it: whole-day `token_days`, no
+    /// `hours.blocks_file`.
+    fn downgrade_to_v0(db: &Connection) -> Result<()> {
+        let mut days: BTreeMap<(u32, i64), (Vec<u8>, Curves)> = BTreeMap::new();
+        let rows: Vec<(u32, i64, Vec<u8>, Vec<u8>)> = db
+            .prepare("SELECT mint,day,blocks,curves FROM token_days ORDER BY mint,day,hod")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<Result<_, _>>()?;
+        for (mint, day, blocks, curves) in rows {
+            let e = days.entry((mint, day)).or_default();
+            e.0.extend(blocks);
+            e.1.merge(Curves::decode(&curves)?);
+        }
+        db.execute_batch(
+            "DROP TABLE token_days;
+             CREATE TABLE token_days(mint INTEGER NOT NULL, day INTEGER NOT NULL, blocks BLOB NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day)) WITHOUT ROWID;
+             CREATE INDEX token_days_day ON token_days(day);
+             ALTER TABLE hours DROP COLUMN blocks_file;
+             PRAGMA user_version=0;",
+        )?;
+        for ((mint, day), (blocks, curves)) in days {
+            db.execute(
+                "INSERT INTO token_days VALUES(?1,?2,?3,?4)",
+                params![mint, day, blocks, curves.encode()?],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// One big mint (two rows in three) and five small ones.
+    fn big_mint_rows(hour: i64, n: u64) -> Vec<Value> {
+        rows(hour, n, 0)
+            .into_iter()
+            .enumerate()
+            .map(|(i, mut r)| {
+                if i % 3 != 0 {
+                    r["mint"] = bs58::encode([99u8; 32]).into_string().into();
+                }
+                r
+            })
+            .collect()
+    }
+
+    /// Every row of every hour (signatures included), in provider order.
+    fn all_rows(d: &Path) -> Result<Vec<Value>> {
+        let mut s = Store::open(d)?;
+        let mut hours: Vec<i64> = s.hours.keys().copied().collect();
+        hours.sort_unstable();
+        let mut v = Vec::new();
+        for h in hours {
+            let ids: Vec<u32> =
+                s.db.prepare("SELECT id FROM blocks WHERE hour=?1 ORDER BY row_start")?
+                    .query_map([h], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+            for b in ids {
+                v.extend(s.block(h, b)?.1.iter().cloned());
+            }
+        }
+        Ok(v)
+    }
+
+    /// Token pages and totals of every mint of the store.
+    fn token_reads(d: &Path, since: i64) -> Result<Vec<Value>> {
+        let s = Store::open(d)?;
+        let mints: Vec<String> =
+            s.db.prepare("SELECT DISTINCT mint FROM token_days")?
+                .query_map([], |r| r.get::<_, u32>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|m| s.address(m))
+                .collect::<Result<_>>()?;
+        drop(s);
+        let mut out = Vec::new();
+        for m in mints {
+            let mut p = parse_query(&format!(
+                "since_ms={since}&until_ms={}&limit=4&allow_partial=true",
+                since + 3 * 24 * 3_600_000
+            ));
+            loop {
+                let mut v = query::token_operations(&mut Store::snapshot(d)?, &m, &p)?;
+                v.as_object_mut().unwrap().remove("workCost");
+                let next = v["nextCursor"].as_str().map(str::to_owned);
+                v.as_object_mut().unwrap().remove("nextCursor");
+                out.push(v);
+                match next {
+                    Some(c) => p.insert("cursor".into(), c),
+                    None => break,
+                };
+            }
+            out.push(query::token_totals(
+                &mut Store::snapshot(d)?,
+                &m,
+                &Default::default(),
+            )?);
+        }
+        Ok(out)
+    }
+
+    /// Wallet pages without cursors (a cut changes the hour's revision, so
+    /// cursors differ; their pages do not).
+    fn pages_without_cursors(d: &Path, since: i64) -> Result<Vec<Vec<Value>>> {
+        let mut v = every_page(d, since)?;
+        for pages in &mut v {
+            for p in pages {
+                p.as_object_mut().unwrap().remove("nextCursor");
+            }
+        }
+        Ok(v)
+    }
+
+    #[test]
+    fn tx_ids_of_an_hour_repaired_while_derived_are_not_installed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let base = 500_000 * 24;
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let mut rows = rows(base, 12, 0);
+        for r in &mut rows {
+            r.as_object_mut().unwrap().remove("signature");
+        }
+        add(d, &db, &dict, &mut persisted, base, &rows)?;
+        let hdir = d.join("hours").join(hour_name(base * HOUR_MS));
+        fs::remove_file(hdir.join(token_history::tx::TX_FILE)).ok();
+        // The hour is repaired (new receipt) while its rows are read.
+        let repaired = std::cell::Cell::new(false);
+        let mut sig = |_: &Value| {
+            if !repaired.replace(true) {
+                Connection::open(d.join("index.sqlite"))
+                    .unwrap()
+                    .execute("UPDATE hours SET receipt='repaired' WHERE hour=?1", [base])
+                    .unwrap();
+            }
+            Some([1u8; 64])
+        };
+        assert!(token_history::tx::derive_hour_with(d, base, &mut sig)?.is_none());
+        assert!(!hdir.join(token_history::tx::TX_FILE).exists());
+        // Unchanged meanwhile: installed.
+        assert!(token_history::tx::derive_hour_with(d, base, &mut |_| Some([1u8; 64]))?.is_some());
+        assert!(hdir.join(token_history::tx::TX_FILE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn token_metadata_comes_from_the_last_rows_after_a_re_cut() -> Result<()> {
+        // One mint over two sealed blocks (8 and 3 rows, the first cut into
+        // pieces numbered after the second): its latest metadata is that of
+        // its last row, not of the piece with the highest block id.
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let base = 500_000 * 24;
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let mut rows = rows(base, 11, 0);
+        let mint = bs58::encode([99u8; 32]).into_string();
+        for (i, r) in rows.iter_mut().enumerate() {
+            r["mint"] = mint.clone().into();
+            r["supply"] = (1000 + i as u64).to_string().into();
+        }
+        add(d, &db, &dict, &mut persisted, base, &rows)?;
+        let blocks: u32 = db.query_row("SELECT count(*) FROM blocks", [], |r| r.get(0))?;
+        assert_eq!(blocks, 2);
+        let meta = |d: &Path| -> Result<Value> {
+            Ok(query::token_totals(&mut Store::snapshot(d)?, &mint, &Default::default())?["metadata"].clone())
+        };
+        let before = meta(d)?;
+        assert_eq!(before["supply"], "1010", "{before}");
+        // Only the first block cut (the second is left as it is).
+        let store = Store::open(d)?;
+        maintenance::upgrade_hour_with(
+            &store,
+            &db,
+            base,
+            3,
+            wallet_file::LEVEL,
+            &Default::default(),
+        )?
+        .unwrap();
+        let ids: Vec<(u32, u32)> = db
+            .prepare("SELECT id,row_start FROM blocks WHERE hour=?1 ORDER BY id")?
+            .query_map([base], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let last_by_id = ids.last().unwrap();
+        let last_by_row = ids.iter().max_by_key(|b| b.1).unwrap();
+        assert_ne!(
+            last_by_id, last_by_row,
+            "{ids:?}: highest id is not the last rows"
+        );
+        assert_eq!(meta(d)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn upgrade_hours_cuts_blocks_and_every_read_stays_the_same() -> Result<()> {
+        for whole_days in [false, true] {
+            let dir = tempfile::tempdir()?;
+            let d = dir.path();
+            let base = 500_000 * 24;
+            {
+                let (db, dict, mut persisted) = open_rw(d)?;
+                for (h, n) in [(base, 60), (base + 1, 41), (base + 2, 7)] {
+                    add(d, &db, &dict, &mut persisted, h, &big_mint_rows(h, n))?;
+                }
+                if whole_days {
+                    downgrade_to_v0(&db)?;
+                }
+            }
+            let (db, _dict, _persisted) = open_rw(d)?;
+            let since = base * HOUR_MS;
+            let (rows_before, pages, tokens) = (
+                all_rows(d)?,
+                pages_without_cursors(d, since)?,
+                token_reads(d, since)?,
+            );
+            let max_rows: u32 = db.query_row("SELECT max(rows) FROM blocks", [], |r| r.get(0))?;
+            assert_eq!(max_rows, 8, "sealed at 8 rows per mint and block");
+            // One hour without its wallet file: built in the same pass.
+            fs::remove_file(
+                d.join("hours")
+                    .join(hour_name((base + 1) * HOUR_MS))
+                    .join(wallet_file::NAME),
+            )?;
+            let a = args(&[
+                "history2",
+                "upgrade-hours",
+                "x",
+                "--max-block-rows",
+                "3",
+                "--max-hours",
+                "1",
+            ]);
+            maintenance::build_wallet_files(d, &a)?;
+            assert!(
+                !maintenance::needs_cut(&db, base + 2, 3)?,
+                "newest hour first"
+            );
+            assert!(
+                maintenance::needs_cut(&db, base, 3)?,
+                "resumable: the rest is left"
+            );
+            let a = args(&["history2", "upgrade-hours", "x", "--max-block-rows", "3"]);
+            maintenance::build_wallet_files(d, &a)?;
+            let max_rows: u32 = db.query_row("SELECT max(rows) FROM blocks", [], |r| r.get(0))?;
+            assert_eq!(max_rows, 3);
+            let names: Vec<String> = db
+                .prepare("SELECT blocks_file FROM hours ORDER BY hour")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            for (h, n) in [base, base + 1, base + 2].iter().zip(&names) {
+                let hdir = d.join("hours").join(hour_name(h * HOUR_MS));
+                assert!(n.starts_with("blocks-z9-") && hdir.join(n).exists(), "{n}");
+                assert!(!hdir.join("blocks.t2").exists(), "old file deleted");
+            }
+            assert_eq!(all_rows(d)?, rows_before, "same rows, order and signatures");
+            exact(d)?;
+            token_index_exact(d)?;
+            assert_eq!(pages_without_cursors(d, since)?, pages);
+            assert_eq!(token_reads(d, since)?, tokens);
+            // Done: a new run changes nothing.
+            maintenance::build_wallet_files(d, &a)?;
+            let again: Vec<String> = db
+                .prepare("SELECT blocks_file FROM hours ORDER BY hour")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?;
+            assert_eq!(again, names);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_cut_racing_a_repair_leaves_nothing_behind() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base,
+            &big_mint_rows(base, 50),
+        )?;
+        let hdir = d.join("hours").join(hour_name(base * HOUR_MS));
+        let files = |p: &Path| -> Result<Vec<String>> {
+            let mut v: Vec<String> = fs::read_dir(p)?
+                .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<_>>()?;
+            v.sort();
+            Ok(v)
+        };
+        let before = (files(&hdir)?, fs::read(hdir.join(wallet_file::NAME))?);
+        let store = Store::open(d)?;
+        // The hour is replaced between the plan and the commit.
+        let repaired = || -> Result<()> {
+            db.execute("UPDATE hours SET receipt='repaired' WHERE hour=?1", [base])?;
+            Ok(())
+        };
+        let hooks = maintenance::Hooks {
+            before_commit: Some(&repaired),
+            ..Default::default()
+        };
+        let r = maintenance::upgrade_hour_with(&store, &db, base, 3, wallet_file::LEVEL, &hooks)?;
+        assert!(r.is_none());
+        assert_eq!(
+            (files(&hdir)?, fs::read(hdir.join(wallet_file::NAME))?),
+            before
+        );
+        assert!(maintenance::needs_cut(&db, base, 3)?);
+        assert_eq!(blocks_file(&db, base)?, "blocks.t2");
+        Ok(())
+    }
+
+    /// Every hour batch funrun reads (`history_columns`, sealed hours) for
+    /// the given wallets and every mint of the store, sides any/buy, with
+    /// addresses in place of dictionary indices.
+    fn funrun_reads(d: &Path, wallets: &[String], since: i64) -> Result<Vec<Value>> {
+        use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
+        let s = Store::open(d)?;
+        let mints: Vec<String> =
+            s.db.prepare("SELECT DISTINCT mint FROM token_days")?
+                .query_map([], |r| r.get::<_, u32>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .map(|m| s.address(m))
+                .collect::<Result<_>>()?;
+        drop(s);
+        let reader = history_columns::ColumnsReader::open(d, history_columns::Live::Off)?;
+        let scopes = wallets
+            .iter()
+            .map(|w| Scope::Wallet(w.clone()))
+            .chain(mints.into_iter().map(Scope::Token));
+        let mut out = Vec::new();
+        for scope in scopes {
+            for side in [SideFilter::Any, SideFilter::Buy] {
+                let mut r = ReadRequest {
+                    scope: scope.clone(),
+                    since_ms: since,
+                    until_ms: since + 3 * 24 * HOUR_MS,
+                    side,
+                    with_signatures: true,
+                    allow_partial: true,
+                    after_hour: None,
+                    with_market: false,
+                    with_events: false,
+                    with_order: false,
+                    with_tx: false,
+                };
+                while let Some(b) = reader.read_hour(&r).map_err(|e| anyhow::anyhow!("{e:?}"))? {
+                    r.after_hour = Some(b.hour);
+                    let mut v = serde_json::to_value(&b)?;
+                    let name = |i: i64| -> Value {
+                        if i < 0 {
+                            Value::Null
+                        } else {
+                            b.addresses[i as usize].clone().into()
+                        }
+                    };
+                    let o = v.as_object_mut().unwrap();
+                    o.remove("addresses");
+                    o.insert(
+                        "mint".into(),
+                        b.mint.iter().map(|&i| name(i as i64)).collect(),
+                    );
+                    o.insert(
+                        "quote_mint".into(),
+                        b.quote_mint.iter().map(|&i| name(i as i64)).collect(),
+                    );
+                    o.insert(
+                        "pool".into(),
+                        b.pool.iter().map(|&i| name(i as i64)).collect(),
+                    );
+                    o.insert(
+                        "trader".into(),
+                        b.trader.iter().map(|&i| name(i as i64)).collect(),
+                    );
+                    out.push(v);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn funrun_reads_a_re_cut_hour_exactly_as_before() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        for (h, n) in [(base, 60), (base + 1, 41)] {
+            add(d, &db, &dict, &mut persisted, h, &big_mint_rows(h, n))?;
+        }
+        let wallets = [wallet(1), wallet(2), wallet(3), wallet(9)];
+        let since = base * HOUR_MS;
+        let before = funrun_reads(d, &wallets, since)?;
+        assert!(before.len() > 10);
+        let a = args(&["history2", "upgrade-hours", "x", "--max-block-rows", "3"]);
+        maintenance::build_wallet_files(d, &a)?;
+        assert!(!maintenance::needs_cut(&db, base, 3)?);
+        // Wallet copies, wallet postings, token blocks: all through the cut layout.
+        assert_eq!(funrun_reads(d, &wallets, since)?, before);
+        // And without wallet files (the block scan of the hour).
+        for f in wallet_files(d)?.keys() {
+            fs::remove_file(f)?;
+        }
+        assert_eq!(funrun_reads(d, &wallets, since)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn the_startup_sweep_never_removes_the_files_of_an_upgrade_in_flight() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        for (h, n) in [(base, 50), (base + 1, 40)] {
+            add(d, &db, &dict, &mut persisted, h, &big_mint_rows(h, n))?;
+        }
+        let rows_before = all_rows(d)?;
+        let store = Store::open(d)?;
+        let swept = std::cell::Cell::new(None);
+        let sweep = || -> Result<()> {
+            swept.set(Some(maintenance::sweep_hours(d, &db)?));
+            Ok(())
+        };
+        let hooks = maintenance::Hooks {
+            before_commit: Some(&sweep),
+            ..Default::default()
+        };
+        // As upgrade-hours runs it: its lock held. The sweep touches nothing.
+        let lock = maintenance::try_upgrade_lock(d)?.unwrap();
+        maintenance::upgrade_hour_with(&store, &db, base, 3, wallet_file::LEVEL, &hooks)?.unwrap();
+        assert!(swept.take().unwrap().deferred);
+        // Nor can `recompress` or `drop-wallet-tables` run meanwhile.
+        let e = maintenance::recompress(d, &Args(vec![])).unwrap_err();
+        assert!(format!("{e:#}").contains("upgrade-hours"), "{e:#}");
+        let e = maintenance::drop_wallet_tables_with(d, true, &|_| Ok(u64::MAX), &|_| Ok(()))
+            .unwrap_err();
+        assert!(format!("{e:#}").contains("upgrade-hours"), "{e:#}");
+        drop(lock);
+        let f = blocks_file(&db, base)?;
+        assert!(
+            d.join("hours")
+                .join(hour_name(base * HOUR_MS))
+                .join(&f)
+                .exists(),
+            "{f}"
+        );
+        assert_eq!(all_rows(d)?, rows_before);
+        exact(d)?;
+        token_index_exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_crash_after_an_upgrade_commit_leaves_a_readable_hour_finished_by_a_rerun() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base,
+            &big_mint_rows(base, 50),
+        )?;
+        let since = base * HOUR_MS;
+        let (rows_before, pages) = (all_rows(d)?, pages_without_cursors(d, since)?);
+        let store = Store::open(d)?;
+        let crash = || -> Result<()> { bail!("crash before wallets.t2 is installed") };
+        let hooks = maintenance::Hooks {
+            after_commit: Some(&crash),
+            ..Default::default()
+        };
+        assert!(
+            maintenance::upgrade_hour_with(&store, &db, base, 3, wallet_file::LEVEL, &hooks)
+                .is_err()
+        );
+        // Cut in the index; the wallet file in place has the old revision:
+        // not read (the hour is scanned), same answers.
+        assert!(!maintenance::needs_cut(&db, base, 3)?);
+        let files = store.hour_files(base)?.unwrap();
+        assert!(wallet_file::current(&files, d)?.is_none());
+        assert_eq!(all_rows(d)?, rows_before);
+        assert_eq!(pages_without_cursors(d, since)?, pages);
+        token_index_exact(d)?;
+        // A rerun installs the file.
+        maintenance::build_wallet_files(
+            d,
+            &args(&["history2", "upgrade-hours", "x", "--max-block-rows", "3"]),
+        )?;
+        exact(d)?;
+        assert_eq!(pages_without_cursors(d, since)?, pages);
+        Ok(())
+    }
+
+    #[test]
+    fn an_upgrade_racing_the_collector_recompression_commits_one_of_them() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        // Cold: older than two days.
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base,
+            &big_mint_rows(base, 50),
+        )?;
+        let since = base * HOUR_MS;
+        let (rows_before, pages) = (all_rows(d)?, pages_without_cursors(d, since)?);
+        let store = Store::open(d)?;
+        let failures = std::cell::RefCell::new(maintenance::Failures::default());
+        let recompress = || -> Result<()> {
+            assert!(maintenance::recompress_step(
+                d,
+                &db,
+                &mut failures.borrow_mut()
+            )?);
+            Ok(())
+        };
+        let hooks = maintenance::Hooks {
+            before_commit: Some(&recompress),
+            ..Default::default()
+        };
+        // The recompression commits first: the upgrade sees the hour changed
+        // and leaves nothing behind.
+        let r =
+            maintenance::upgrade_hour_with(&store, &db, base, 3, maintenance::COLD_LEVEL, &hooks)?;
+        assert!(r.is_none());
+        let f = blocks_file(&db, base)?;
+        assert!(f.starts_with(maintenance::COLD_PREFIX), "{f}");
+        let hdir = d.join("hours").join(hour_name(base * HOUR_MS));
+        let blocks: Vec<String> = fs::read_dir(&hdir)?
+            .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|n| n.starts_with("blocks"))
+            .collect();
+        assert_eq!(blocks, [f], "only the recompressed file");
+        exact(d)?;
+        assert_eq!(all_rows(d)?, rows_before);
+        // The next run cuts it.
+        maintenance::build_wallet_files(
+            d,
+            &args(&["history2", "upgrade-hours", "x", "--max-block-rows", "3"]),
+        )?;
+        assert!(!maintenance::needs_cut(&db, base, 3)?);
+        exact(d)?;
+        token_index_exact(d)?;
+        assert_eq!(all_rows(d)?, rows_before);
+        assert_eq!(pages_without_cursors(d, since)?, pages);
+        Ok(())
+    }
+
+    fn blocks_file(db: &Connection, hour: i64) -> Result<String> {
+        Ok(
+            db.query_row("SELECT blocks_file FROM hours WHERE hour=?1", [hour], |r| {
+                r.get(0)
+            })?,
+        )
+    }
+
+    fn args(v: &[&str]) -> Args {
+        Args(v.iter().map(|x| x.to_string()).collect())
+    }
+
+    /// Token rows as readers see them equal a recomputation from the blocks:
+    /// per (mint, hour) row counts, and per (mint, day) curves.
+    /// (mint, day, hod, blocks, curves)
+    type TokenRow = (u32, i64, i64, Vec<u8>, Vec<u8>);
+
+    fn token_index_exact(d: &Path) -> Result<()> {
+        let mut s = Store::open(d)?;
+        let mut hours: Vec<i64> = s.hours.keys().copied().collect();
+        hours.sort_unstable();
+        let mut want_rows: BTreeMap<(u32, i64), u64> = BTreeMap::new();
+        let mut want_curves: BTreeMap<(u32, i64), Curves> = BTreeMap::new();
+        for &h in &hours {
+            // Provider order: blocks by row_start (after a cut, ids are not).
+            let ids: Vec<u32> =
+                s.db.prepare("SELECT id FROM blocks WHERE hour=?1 ORDER BY row_start")?
+                    .query_map([h], |r| r.get(0))?
+                    .collect::<Result<_, _>>()?;
+            for b in ids {
+                for row in s.block(h, b)?.1.to_vec() {
+                    let id = s.id(mint_key(&row))?.unwrap();
+                    *want_rows.entry((id, h)).or_default() += 1;
+                    want_curves
+                        .entry((id, h.div_euclid(24)))
+                        .or_default()
+                        .add_row(&row);
+                }
+            }
+        }
+        let mut got_rows: BTreeMap<(u32, i64), u64> = BTreeMap::new();
+        let mut got_curves: BTreeMap<(u32, i64), Curves> = BTreeMap::new();
+        let rows: Vec<TokenRow> = s
+            .db
+            .prepare("SELECT mint,day,hod,blocks,curves FROM token_days ORDER BY mint,day,hod")?
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        // Rows of a mint seen through its entries, exactly once each.
+        let mut seen: std::collections::HashSet<(i64, u32, u64)> = Default::default();
+        for (mint, day, hod, blocks, curves) in rows {
+            if !s.published(day, hod) {
+                continue;
+            }
+            let address = s.address(mint)?;
+            for e in parse_entries(&blocks, 4)? {
+                let hour = day * 24 + e[0] as i64;
+                *got_rows.entry((mint, hour)).or_default() += e[3];
+                // The offsets: every row of the slice is in the block and
+                // is the mint's.
+                let block = s.block(hour, e[1] as u32)?.1.to_vec();
+                let slice = block
+                    .get(e[2] as usize..(e[2] + e[3]) as usize)
+                    .with_context(|| format!("entry {e:?} out of block"))?;
+                assert!(slice.iter().all(|r| mint_key(r) == address), "entry {e:?}");
+                for k in e[2]..e[2] + e[3] {
+                    assert!(
+                        seen.insert((hour, e[1] as u32, k)),
+                        "row listed twice {e:?}"
+                    );
+                }
+            }
+            got_curves
+                .entry((mint, day))
+                .or_default()
+                .merge(Curves::decode(&curves)?);
+        }
+        assert_eq!(got_rows, want_rows);
+        assert_eq!(got_curves.len(), want_curves.len());
+        for (k, c) in want_curves {
+            assert_eq!(got_curves[&k].encode()?, c.encode()?, "curves of {k:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_real_version_0_index_upgrades_then_repairs_an_hour_of_a_whole_day() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let base = 500_000 * 24;
+        {
+            let (db, dict, mut persisted) = open_rw(d)?;
+            for (h, n) in [(base, 23), (base + 1, 17), (base + 2, 12), (base + 24, 9)] {
+                add(d, &db, &dict, &mut persisted, h, &rows(h, n, 0))?;
+            }
+            downgrade_to_v0(&db)?;
+        }
+        assert!(Store::open(d).is_err(), "readers wait for the upgrade");
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let hods: Vec<i64> = db
+            .prepare("SELECT DISTINCT hod FROM token_days")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(hods, [-1]);
+        token_index_exact(d)?;
+        let pages = every_page(d, base * HOUR_MS)?;
+        // Repair an hour inside a whole day: its entries and minutes leave the
+        // day's row, its new content gets its own row.
+        remove_hours(d, &[hour_name((base + 1) * HOUR_MS)])?;
+        token_index_exact(d)?;
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base + 1,
+            &rows(base + 1, 17, 0),
+        )?;
+        token_index_exact(d)?;
+        assert_eq!(every_page(d, base * HOUR_MS)?, pages);
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base + 3,
+            &rows(base + 3, 8, 1),
+        )?;
+        remove_hours(d, &[hour_name((base + 1) * HOUR_MS)])?;
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base + 1,
+            &rows(base + 1, 11, 2),
+        )?;
+        token_index_exact(d)?;
+        exact(d)?;
+        // Retention drops whole days and hour rows alike.
+        prune_days(d, &db, &dict, base / 24 + 1)?;
+        token_index_exact(d)?;
+        let left: i64 = db.query_row(
+            "SELECT count(*) FROM token_days WHERE day < ?1",
+            [base / 24 + 1],
+            |r| r.get(0),
+        )?;
+        assert_eq!(left, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn build_wallet_files_beside_repairs_and_retention_installs_only_current_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        let hours: Vec<i64> = (0..6).map(|k| base + k * 7).collect();
+        for &h in &hours {
+            add(d, &db, &dict, &mut persisted, h, &rows(h, 60, 0))?;
+        }
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        /// Stops the builder however the repairs end: an error (`?`) or a
+        /// panic before the end would otherwise leave `scope` joining a
+        /// builder that never stops (a CI job stuck for 30 minutes).
+        struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        std::thread::scope(|scope| -> Result<()> {
+            let builder = scope.spawn(|| -> Result<u32> {
+                let mut runs = 0;
+                // Bounded too: never more than a few seconds of builds.
+                while !stop.load(Ordering::Relaxed) && runs < 200 {
+                    maintenance::build_wallet_files(
+                        d,
+                        &args(&[
+                            "history2",
+                            "build-wallet-files",
+                            "x",
+                            "--force",
+                            "--workers",
+                            "2",
+                        ]),
+                    )?;
+                    runs += 1;
+                    // Room for the repairs' writes (rollback journal: back
+                    // to back readers can starve a writer).
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Ok(runs)
+            });
+            let _stop = StopOnDrop(&stop);
+            for round in 0..4u64 {
+                for &h in &hours[1..] {
+                    if !hour_present(&db, h)? {
+                        continue;
+                    }
+                    remove_hours(d, &[hour_name(h * HOUR_MS)])?;
+                    add(
+                        d,
+                        &db,
+                        &dict,
+                        &mut persisted,
+                        h,
+                        &rows(h, 40 + round * 5, round),
+                    )?;
+                }
+            }
+            prune_days(d, &db, &dict, base / 24 + 1)?;
+            stop.store(true, Ordering::Relaxed);
+            assert!(builder.join().unwrap()? > 0);
+            Ok(())
+        })?;
+        // Every stored hour's file is current and right; a pass that raced
+        // a repair installed nothing readers would use.
+        exact(d)?;
+        maintenance::build_wallet_files(d, &args(&["history2", "build-wallet-files", "x"]))?;
+        exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn build_wallet_files_skips_a_failing_hour_and_runs_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        for h in [base, base + 1, base + 2] {
+            add(d, &db, &dict, &mut persisted, h, &rows(h, 25, 0))?;
+        }
+        for f in wallet_files(d)?.keys() {
+            fs::remove_file(f)?;
+        }
+        // The middle hour's blocks are damaged: its build fails, not the run.
+        fs::write(
+            d.join("hours")
+                .join(hour_name((base + 1) * HOUR_MS))
+                .join("blocks.t2"),
+            b"damaged",
+        )?;
+        maintenance::build_wallet_files(d, &args(&["history2", "build-wallet-files", "x"]))?;
+        assert_eq!(wallet_files(d)?.len(), 2);
+        // Two runs at once: the second is refused.
+        let held = fs::OpenOptions::new()
+            .write(true)
+            .open(d.join("live/build-wallet-files.lock"))?;
+        held.lock()?;
+        assert!(
+            maintenance::build_wallet_files(d, &args(&["history2", "build-wallet-files", "x"]))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    /// A store of version 1 that still holds the wallet tables of version 0.
+    fn with_old_tables(d: &Path) -> Result<(Connection, Dict, usize)> {
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        add(d, &db, &dict, &mut persisted, base, &rows(base, 30, 0))?;
+        db.execute_batch(
+            "CREATE TABLE wallet_days(wallet INTEGER, day INTEGER, postings BLOB, PRIMARY KEY(wallet,day)) WITHOUT ROWID;
+             CREATE TABLE wallet_trades(wallet INTEGER, hour INTEGER, line INTEGER, op INTEGER, ts INTEGER, side INTEGER, blk INTEGER, pos INTEGER, PRIMARY KEY(wallet,hour,line,op)) WITHOUT ROWID;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000)
+             INSERT INTO wallet_trades SELECT i, i, i, 0, 0, 0, 0, 0 FROM n;",
+        )?;
+        Ok((db, dict, persisted))
+    }
+
+    #[test]
+    fn drop_wallet_tables_interrupted_or_short_of_space_leaves_the_index_alone() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, _dict, _p) = with_old_tables(d)?;
+        drop(db);
+        let index = d.join("index.sqlite");
+        let original = fs::read(&index)?;
+        let none = |_: &str| -> Result<()> { Ok(()) };
+        // A full disk (simulated): refused before writing anything.
+        let e =
+            maintenance::drop_wallet_tables_with(d, false, &|_| Ok(1 << 20), &none).unwrap_err();
+        assert!(e.to_string().contains("free space"), "{e}");
+        assert_eq!(fs::read(&index)?, original);
+        assert!(!d.join("index.sqlite.compact").exists());
+        // Interrupted after the copy, before the rename: the copy goes, the
+        // index stays.
+        let fail = |stage: &str| -> Result<()> {
+            ensure!(stage != "copied", "interrupted");
+            Ok(())
+        };
+        assert!(
+            maintenance::drop_wallet_tables_with(d, false, &maintenance::free_bytes, &fail)
+                .is_err()
+        );
+        assert_eq!(fs::read(&index)?, original);
+        assert!(!d.join("index.sqlite.compact").exists());
+        // A journal left by a crashed writer: refused, nothing touched.
+        fs::write(d.join("index.sqlite-journal"), b"hot")?;
+        assert!(
+            maintenance::drop_wallet_tables(d, &args(&["history2", "drop-wallet-tables", "x"]))
+                .is_err()
+        );
+        fs::remove_file(d.join("index.sqlite-journal"))?;
+        // Leftovers of a killed run do not matter to the next one.
+        fs::write(d.join("index.sqlite.compact"), b"partial")?;
+        fs::write(d.join("index.sqlite.compact-journal"), b"partial")?;
+        maintenance::drop_wallet_tables(d, &args(&["history2", "drop-wallet-tables", "x"]))?;
+        assert!(!d.join("index.sqlite.compact").exists());
+        assert!(!d.join("index.sqlite.compact-journal").exists());
+        let tables: Vec<String> = Connection::open(&index)?
+            .prepare("SELECT name FROM sqlite_schema WHERE type='table'")?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert!(
+            tables.iter().all(|t| !t.starts_with("wallet")),
+            "{tables:?}"
+        );
+        exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn stale_temporary_files_and_orphan_hour_dirs_are_swept_live_files_kept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        add(d, &db, &dict, &mut persisted, base, &rows(base, 25, 0))?;
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        let set_old = |p: &Path| -> Result<()> {
+            File::options().write(true).open(p)?.set_modified(old)?;
+            Ok(())
+        };
+        let h0 = d.join("hours").join(hour_name(base * HOUR_MS));
+        for t in [
+            "wallets.t2.tmp",
+            "wallets.build.t2",
+            "wallets.build.spill.tmp",
+            "wallets.verify.t2",
+        ] {
+            fs::write(h0.join(t), b"x")?;
+            set_old(&h0.join(t))?;
+        }
+        fs::write(
+            h0.join("wallets.build.t2.tmp"),
+            b"fresh: a build may be running",
+        )?;
+        // Any other `*.tmp` left by a crash, however named.
+        for t in [
+            "wallets.upgrade.t2.tmp",
+            "wallets.recompress.t2.tmp",
+            "wallets.verify.spill.tmp",
+            "tx.t2.tmp",
+        ] {
+            fs::write(h0.join(t), b"x")?;
+            set_old(&h0.join(t))?;
+        }
+        // An orphan directory (seal of an hour pruned meanwhile), and a fresh one.
+        let orphan = d.join("hours").join(hour_name((base - 30) * HOUR_MS));
+        fs::create_dir_all(&orphan)?;
+        fs::write(orphan.join("blocks.t2"), b"x")?;
+        File::open(&orphan)?.set_modified(old)?;
+        let fresh = d.join("hours").join(hour_name((base - 31) * HOUR_MS));
+        fs::create_dir_all(&fresh)?;
+        // order/<hour>/ of an hour gone (stale), a stale temporary order file.
+        let gone = token_history::order::order_hour_dir(d, &hour_name((base - 30) * HOUR_MS));
+        fs::create_dir_all(&gone)?;
+        File::open(&gone)?.set_modified(old)?;
+        let o0 = token_history::order::order_hour_dir(d, &hour_name(base * HOUR_MS));
+        fs::create_dir_all(&o0)?;
+        fs::write(o0.join("order.t2.tmp"), b"x")?;
+        set_old(&o0.join("order.t2.tmp"))?;
+        let swept = maintenance::sweep_hours(d, &db)?;
+        assert_eq!((swept.files, swept.orphan_dirs), (9, 2));
+        assert!(!gone.exists() && o0.exists() && !o0.join("order.t2.tmp").exists());
+        assert!(!orphan.exists() && fresh.exists());
+        assert!(!h0.join("tx.t2.tmp").exists());
+        assert!(h0.join("wallets.build.t2.tmp").exists());
+        assert!(h0.join("blocks.t2").exists() && h0.join(wallet_file::NAME).exists());
+        exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn sealed_journals_are_kept_from_their_move_not_from_their_hour() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let sealed = dir.path().join("sealed");
+        fs::create_dir_all(&sealed)?;
+        // An hour long past, sealed now (archive catch-up): kept.
+        let late = sealed.join(format!("{}.jsonl.zst", hour_name(100 * HOUR_MS)));
+        fs::write(&late, b"x")?;
+        assert_eq!(prune_sealed_journals(&sealed, SEALED_KEEP_MS)?, 0);
+        assert!(late.exists());
+        // Moved three hours ago: removed.
+        File::options().write(true).open(&late)?.set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600),
+        )?;
+        assert_eq!(prune_sealed_journals(&sealed, SEALED_KEEP_MS)?, 1);
+        assert!(!late.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn an_absurd_archive_size_in_the_manifest_is_refused() -> Result<()> {
+        let m = json!({"files": [{"key": "a", "size": 620_975_264u64},
+            {"key": "b", "size": 1u64 << 40}]});
+        assert_eq!(manifest_entry(&m, "a")?, Some(("a".into(), 620_975_264)));
+        assert!(manifest_entry(&m, "b").is_err());
+        assert_eq!(manifest_entry(&m, "c")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn the_tmp_sweep_spares_a_running_names_from_archives() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        fs::create_dir_all(d.join("tmp/names"))?;
+        fs::write(d.join("tmp/names/2026-10-07-04.archive"), vec![0u8; 700])?;
+        fs::write(d.join("tmp/2026-10-07-05.archive"), vec![0u8; 300])?;
+        let lock = maintenance::names_lock(d)?.unwrap();
+        assert!(maintenance::names_lock(d)?.is_none(), "one run at a time");
+        // Collector startup while names-from-archives downloads: kept.
+        assert_eq!(maintenance::sweep_tmp(d, 0)?, 300);
+        assert!(d.join("tmp/names/2026-10-07-04.archive").exists());
+        drop(lock);
+        // Its leftovers once it stopped: removed.
+        assert_eq!(maintenance::sweep_tmp(d, 0)?, 700);
+        assert_eq!(fs::read_dir(d.join("tmp"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn tmp_leftovers_are_swept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        fs::create_dir_all(d.join("tmp/archive-preparation/2026-10-07-03/tmp"))?;
+        fs::write(
+            d.join("tmp/archive-preparation/2026-10-07-03/tmp/a"),
+            vec![0u8; 1000],
+        )?;
+        fs::create_dir_all(d.join("tmp/2026-10-07-04"))?;
+        fs::write(d.join("tmp/2026-10-07-04.archive"), vec![0u8; 500])?;
+        // Recent entries survive a periodic sweep, not the startup one.
+        assert_eq!(maintenance::sweep_tmp(d, 24 * HOUR_MS)?, 0);
+        assert_eq!(fs::read_dir(d.join("tmp"))?.count(), 3);
+        assert_eq!(maintenance::sweep_tmp(d, 0)?, 1500);
+        assert_eq!(fs::read_dir(d.join("tmp"))?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn retention_defaults_to_thirty_days_and_is_capped_at_sixty() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        assert_eq!(token_history::ingestion::retention_days(dir.path()), 30);
+        fs::create_dir_all(dir.path().join("live"))?;
+        fs::write(dir.path().join("live/retention_days"), "45\n")?;
+        assert_eq!(token_history::ingestion::retention_days(dir.path()), 45);
+        fs::write(dir.path().join("live/retention_days"), "90\n")?;
+        assert_eq!(token_history::ingestion::retention_days(dir.path()), 60);
+        Ok(())
+    }
+
+    #[test]
+    fn index_tables_of_version_0_are_dropped_by_a_compact_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        add(d, &db, &dict, &mut persisted, base, &rows(base, 30, 0))?;
+        // The tables a version 0 store still holds.
+        db.execute_batch(
+            "CREATE TABLE wallet_days(wallet INTEGER, day INTEGER, postings BLOB, PRIMARY KEY(wallet,day)) WITHOUT ROWID;
+             CREATE TABLE wallet_trades(wallet INTEGER, hour INTEGER, line INTEGER, op INTEGER, ts INTEGER, side INTEGER, blk INTEGER, pos INTEGER, PRIMARY KEY(wallet,hour,line,op)) WITHOUT ROWID;
+             CREATE TABLE wallet_trades_hours(hour INTEGER PRIMARY KEY, revision TEXT);
+             CREATE TABLE wallet_trades_wallets(hour INTEGER, wallet INTEGER, PRIMARY KEY(hour,wallet)) WITHOUT ROWID;
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20000)
+             INSERT INTO wallet_trades SELECT i, i, i, 0, 0, 0, 0, 0 FROM n;",
+        )?;
+        drop(db);
+        let since = base * HOUR_MS;
+        let pages = every_page(d, since)?;
+        let tables = |path: &Path| -> Result<Vec<String>> {
+            Ok(Connection::open(path)?
+                .prepare("SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name")?
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<_, _>>()?)
+        };
+        let a = Args(vec![
+            "history2".into(),
+            "drop-wallet-tables".into(),
+            d.display().to_string(),
+        ]);
+        // Refused while the collector holds its lock.
+        fs::create_dir_all(d.join("live"))?;
+        let held = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(d.join("live/writer.lock"))?;
+        held.lock()?;
+        assert!(maintenance::drop_wallet_tables(d, &a).is_err());
+        drop(held);
+        let before = fs::metadata(d.join("index.sqlite"))?.len();
+        maintenance::drop_wallet_tables(d, &a)?;
+        assert!(fs::metadata(d.join("index.sqlite"))?.len() < before);
+        assert!(!d.join("index.sqlite.compact").exists());
+        let t = tables(&d.join("index.sqlite"))?;
+        assert!(t.iter().all(|t| !t.starts_with("wallet")), "{t:?}");
+        assert!(t.contains(&"keys".to_owned()) && t.contains(&"gaps".to_owned()));
+        assert_eq!(every_page(d, since)?, pages);
+        // The writer reopens it and keeps sealing.
+        let (db, dict, mut persisted) = open_rw(d)?;
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base + 1,
+            &rows(base + 1, 5, 0),
+        )?;
+        exact(d)?;
         Ok(())
     }
 }

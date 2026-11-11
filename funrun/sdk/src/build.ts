@@ -46,7 +46,7 @@ export const FORBIDDEN_GLOBALS = [
 ] as const;
 const GLOBAL_OBJECTS = new Set(["globalThis", "window", "self", "global"]);
 const CLIENT_ONLY =
-  /^@johannc-dev\/zyrk\/(client|stream|build|contracts|errors)$/;
+  /^@johannc-dev\/zyrk\/(client|stream|build|contracts|errors|local|export|hourfile)$/;
 
 const builtins = new Set(builtinModules);
 /** `fs`, `fs/promises`, `node:anything`. */

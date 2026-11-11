@@ -11,7 +11,8 @@ defmodule GatewayWeb.StreamSocket do
   Une révocation synchronisée ferme les connexions concernées. Si la dernière
   synchronisation devient trop ancienne, toutes les connexions sont fermées.
   """
-  use Phoenix.Socket
+  # No connect log: its parameters are the API key (`api_key=thk_…`).
+  use Phoenix.Socket, log: false
 
   channel("trades:*", GatewayWeb.TradesChannel)
   channel("signals", GatewayWeb.SignalsChannel)

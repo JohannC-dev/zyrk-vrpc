@@ -9,12 +9,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::error::{Fault, Kind, fault, fault_msg};
-use crate::model::PriceMode;
+use crate::model::{PriceFactor, PriceMode};
 
 /// Largest upstream answer accepted (v1 `maxPageBytes`).
 pub const MAX_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
-/// One market publication. Unknown fields are kept and delivered as is.
+/// One market publication: a trade, or (with a `type`) a pool event or a
+/// kind this version does not know, which no trigger matches. Unknown fields
+/// are kept and delivered as is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MarketEvent {
     pub publish_seq: i64,
@@ -37,7 +39,8 @@ fn is_trade_id(text: &str) -> bool {
 }
 
 impl MarketEvent {
-    /// Checks the fields funrun relies on (`MarketEvent` schema of v1).
+    /// Checks the fields funrun relies on (`MarketEvent` schema of v1 for a
+    /// trade).
     pub fn decode(raw: Value) -> Result<MarketEvent, String> {
         let object = raw.as_object().ok_or("expected an object")?;
         let publish_seq = object
@@ -45,6 +48,23 @@ impl MarketEvent {
             .and_then(Value::as_i64)
             .filter(|n| *n >= 0)
             .ok_or("publishSeq")?;
+        match object.get("type") {
+            None => {}
+            Some(Value::String(t)) if t == POOL_EVENT => {
+                object.get("mint").and_then(Value::as_str).ok_or("mint")?;
+                object.get("kind").and_then(Value::as_str).ok_or("kind")?;
+                object
+                    .get("order")
+                    .and_then(|o| o.get("ord"))
+                    .and_then(Value::as_str)
+                    .filter(|ord| is_trade_id(ord))
+                    .ok_or("order.ord")?;
+                return Ok(MarketEvent { publish_seq, raw });
+            }
+            // A later kind of publication: carried, never matched.
+            Some(Value::String(_)) => return Ok(MarketEvent { publish_seq, raw }),
+            Some(_) => return Err("type".into()),
+        }
         object.get("mint").and_then(Value::as_str).ok_or("mint")?;
         match object.get("trader") {
             Some(Value::String(_)) | Some(Value::Null) => {}
@@ -96,6 +116,24 @@ impl MarketEvent {
         operation["id"] = Value::String(self.trade_id().to_string());
         operation
     }
+    /// [`MarketEvent::operation`], without a copy.
+    pub fn into_operation(self) -> Value {
+        let id = self.trade_id().to_string();
+        let mut operation = self.raw;
+        operation["id"] = Value::String(id);
+        operation
+    }
+    /// A trade (no `type`): what `trade` and `volume` triggers match.
+    pub fn is_trade(&self) -> bool {
+        self.raw.get("type").is_none()
+    }
+    /// The kind of a pool event (`market_flags::EVENTS` name), `None` otherwise.
+    pub fn pool_kind(&self) -> Option<&str> {
+        if self.raw["type"] != POOL_EVENT {
+            return None;
+        }
+        self.raw["kind"].as_str()
+    }
     pub fn mint(&self) -> &str {
         self.raw["mint"].as_str().unwrap_or_default()
     }
@@ -122,13 +160,30 @@ impl MarketEvent {
     pub fn since_creation_complete(&self) -> bool {
         self.raw["sinceCreationComplete"].as_bool().unwrap_or(false)
     }
+    /// Provider timestamp (`time.ms`).
+    pub fn time_ms(&self) -> Option<i64> {
+        self.raw["time"]["ms"].as_i64()
+    }
+    /// Reception time of the collector (`time.receivedMs`), when known.
+    pub fn received_ms(&self) -> Option<i64> {
+        self.raw["time"]["receivedMs"].as_i64()
+    }
 }
+
+/// `type` of a pool event publication.
+pub const POOL_EVENT: &str = "poolEvent";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EventPage {
     pub head_seq: i64,
     pub oldest_seq: i64,
     pub items: Vec<MarketEvent>,
+    /// `scannedSeq` of a filtered page: every publication of the filter up
+    /// to it is in `items`. `None` from a token-api that does not filter.
+    pub scanned_seq: Option<i64>,
+    /// Losses of the publisher since it started (`streamLosses`): a change
+    /// means some trades were not published.
+    pub stream_losses: Option<i64>,
 }
 
 impl EventPage {
@@ -148,10 +203,16 @@ impl EventPage {
             .cloned()
             .map(MarketEvent::decode)
             .collect::<Result<_, _>>()?;
+        let scanned_seq = match &value["scannedSeq"] {
+            Value::Null => None,
+            v => Some(v.as_i64().filter(|n| *n >= 0).ok_or("scannedSeq")?),
+        };
         Ok(EventPage {
             head_seq,
             oldest_seq,
             items,
+            scanned_seq,
+            stream_losses: value["streamLosses"].as_i64(),
         })
     }
 }
@@ -171,7 +232,7 @@ pub struct PriceRule {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mint: Option<String>,
     pub mode: PriceMode,
-    pub factor: i64,
+    pub factor: PriceFactor,
     pub duration_ms: i64,
 }
 
@@ -322,15 +383,69 @@ impl PricePage {
 pub trait Upstream: Send + Sync {
     /// Whether the account may use hosted functions (gateway registry).
     async fn allowed(&self, account: &str) -> Result<bool, Fault>;
+    /// Every publication: trades and pool events (`type=all`).
     async fn events(&self, after: i64, limit: u32) -> Result<EventPage, Fault>;
+    /// Pool events only (`type=poolEvent`), in the same sequence.
+    async fn pool_events(&self, after: i64, limit: u32) -> Result<EventPage, Fault>;
     /// Renews up to 256 leases; each result carries its own status.
     async fn renew_price_leases(
         &self,
         leases: &[(String, PriceRule)],
     ) -> Result<Vec<LeaseResult>, Fault>;
     async fn release_price_leases(&self, ids: &[String]) -> Result<(), Fault>;
-    async fn price_events(&self, after: i64, limit: u32) -> Result<PricePage, Fault>;
+    /// `rule`: report only this rule's status in `rules`.
+    async fn price_events(
+        &self,
+        after: i64,
+        limit: u32,
+        rule: Option<&str>,
+    ) -> Result<PricePage, Fault>;
+    /// One page of a replay source (`/internal/v1/replay/events`): sealed
+    /// history in chain order within each hour, live publication JSON.
+    async fn replay_events(&self, _query: &ReplayQuery) -> Result<Value, Fault> {
+        Err(fault(Kind::Infrastructure, "replay_unavailable"))
+    }
+    /// The price signals of a replay window (`/internal/v1/replay/price-signals`).
+    async fn replay_prices(&self, _query: &ReplayQuery, _rule: &Value) -> Result<Value, Fault> {
+        Err(fault(Kind::Infrastructure, "replay_unavailable"))
+    }
 }
+
+/// What a replay reads: a window, its tokens (`None`: every token), a cursor.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct ReplayQuery {
+    pub since_ms: i64,
+    pub until_ms: i64,
+    pub mints: Option<Vec<String>>,
+    pub cursor: Option<String>,
+    pub limit: u32,
+}
+
+impl ReplayQuery {
+    fn params(&self) -> Vec<(&'static str, String)> {
+        let mut q = vec![
+            ("since_ms", self.since_ms.to_string()),
+            ("until_ms", self.until_ms.to_string()),
+            ("limit", self.limit.to_string()),
+        ];
+        if let Some(m) = &self.mints {
+            q.push(("mints", m.join(",")));
+        }
+        if let Some(c) = &self.cursor {
+            q.push(("cursor", c.clone()));
+        }
+        q
+    }
+}
+
+/// Largest replay answer (a page of 500 items, or the signals of a window).
+pub const MAX_REPLAY_RESPONSE_BYTES: usize = 24 * 1024 * 1024;
+/// A replay page is a merge of prepared runs (token-api prepares apart and
+/// answers [`REPLAY_WAIT`] meanwhile): no request waits for a preparation.
+const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Fault code of a replay source that asks to come back later; the message
+/// is the wait in milliseconds.
+pub const REPLAY_WAIT: &str = "replay_wait";
 
 #[derive(Clone, Debug)]
 pub struct UpstreamConfig {
@@ -372,12 +487,20 @@ impl HttpUpstream {
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Result<(u16, Value), Fault> {
+        self.send_within(request, MAX_RESPONSE_BYTES).await
+    }
+
+    async fn send_within(
+        &self,
+        request: reqwest::RequestBuilder,
+        max: usize,
+    ) -> Result<(u16, Value), Fault> {
         let mut response = request.send().await.map_err(|_| unavailable())?;
         let status = response.status().as_u16();
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|_| unavailable())? {
             body.extend_from_slice(&chunk);
-            if body.len() > MAX_RESPONSE_BYTES {
+            if body.len() > max {
                 return Err(fault(Kind::Limit, "upstream_page_too_large"));
             }
         }
@@ -406,6 +529,49 @@ impl HttpUpstream {
         Ok(body)
     }
 
+    async fn replay_read(&self, path: &str, query: &[(&str, String)]) -> Result<Value, Fault> {
+        let request = self
+            .client
+            .get(Self::url(&self.config.rust_url, path))
+            .query(query)
+            .timeout(REPLAY_TIMEOUT)
+            .bearer_auth(&self.config.rust_token)
+            .header("x-functions-query", "1");
+        let (status, body) = self.send_within(request, MAX_REPLAY_RESPONSE_BYTES).await?;
+        // token-api never holds a request while it prepares an hour: it
+        // answers "come back in N ms" (`replay_preparing`, `replay_busy`).
+        let wait = || {
+            let ms = body["detail"]["retryAfterMs"].as_u64().unwrap_or(2_000);
+            fault_msg(Kind::Infrastructure, REPLAY_WAIT, &ms.to_string())
+        };
+        match status {
+            200 => Ok(body),
+            409 => Err(fault_msg(
+                Kind::Program,
+                "replay_cursor_expired",
+                &body.to_string(),
+            )),
+            503 if body["error"] == "replay_preparing" => Err(wait()),
+            429 if body["error"] == "replay_busy" => Err(wait()),
+            429 => Err(fault_msg(
+                Kind::Limit,
+                "replay_work_limit",
+                &body.to_string(),
+            )),
+            502 if body["error"] == "replay_prepare_failed" => Err(fault_msg(
+                Kind::Infrastructure,
+                "replay_prepare_failed",
+                &body.to_string(),
+            )),
+            s if s >= 500 => Err(fault(Kind::Infrastructure, "history_unavailable")),
+            _ => Err(fault_msg(
+                Kind::Program,
+                "replay_request_failed",
+                &body.to_string(),
+            )),
+        }
+    }
+
     /// Lease mutations are supervisor-owned: no read-only `x-functions-query` header.
     async fn mutate(&self, path: &str, body: Value) -> Result<Value, Fault> {
         let request = self
@@ -418,6 +584,22 @@ impl HttpUpstream {
             return Err(fault(Kind::Infrastructure, "price_signals_unavailable"));
         }
         Ok(body)
+    }
+}
+
+impl HttpUpstream {
+    async fn publications(&self, after: i64, limit: u32, kind: &str) -> Result<EventPage, Fault> {
+        let body = self
+            .read(
+                "/internal/v1/events",
+                &[
+                    ("after_seq", after.to_string()),
+                    ("limit", limit.to_string()),
+                    ("type", kind.to_string()),
+                ],
+            )
+            .await?;
+        EventPage::decode(body).map_err(|e| invalid_response("events", &e))
     }
 }
 
@@ -435,6 +617,32 @@ fn percent_encode(text: &str) -> String {
 
 #[async_trait]
 impl Upstream for HttpUpstream {
+    async fn replay_events(&self, query: &ReplayQuery) -> Result<Value, Fault> {
+        self.replay_read("/internal/v1/replay/events", &query.params())
+            .await
+    }
+
+    async fn replay_prices(&self, query: &ReplayQuery, rule: &Value) -> Result<Value, Fault> {
+        let mut q = query.params();
+        q.retain(|(k, _)| *k != "limit" && *k != "cursor");
+        for key in ["mode", "factor", "durationMs"] {
+            let value = match &rule[key] {
+                Value::String(s) => s.clone(),
+                v => v.to_string(),
+            };
+            q.push((
+                if key == "durationMs" {
+                    "duration_ms"
+                } else {
+                    key
+                },
+                value,
+            ));
+        }
+        self.replay_read("/internal/v1/replay/price-signals", &q)
+            .await
+    }
+
     async fn allowed(&self, account: &str) -> Result<bool, Fault> {
         let url = Self::url(
             &self.config.gateway_url,
@@ -458,16 +666,11 @@ impl Upstream for HttpUpstream {
     }
 
     async fn events(&self, after: i64, limit: u32) -> Result<EventPage, Fault> {
-        let body = self
-            .read(
-                "/internal/v1/events",
-                &[
-                    ("after_seq", after.to_string()),
-                    ("limit", limit.to_string()),
-                ],
-            )
-            .await?;
-        EventPage::decode(body).map_err(|e| invalid_response("events", &e))
+        self.publications(after, limit, "all").await
+    }
+
+    async fn pool_events(&self, after: i64, limit: u32) -> Result<EventPage, Fault> {
+        self.publications(after, limit, POOL_EVENT).await
     }
 
     async fn renew_price_leases(
@@ -517,15 +720,21 @@ impl Upstream for HttpUpstream {
         .map(|_| ())
     }
 
-    async fn price_events(&self, after: i64, limit: u32) -> Result<PricePage, Fault> {
+    async fn price_events(
+        &self,
+        after: i64,
+        limit: u32,
+        rule: Option<&str>,
+    ) -> Result<PricePage, Fault> {
+        let mut query = vec![
+            ("after_seq", after.to_string()),
+            ("limit", limit.to_string()),
+        ];
+        if let Some(rule) = rule {
+            query.push(("rule_ids", rule.to_string()));
+        }
         let body = self
-            .read(
-                "/internal/v1/price-signals/events",
-                &[
-                    ("after_seq", after.to_string()),
-                    ("limit", limit.to_string()),
-                ],
-            )
+            .read("/internal/v1/price-signals/events", &query)
             .await?;
         PricePage::decode(body).map_err(|e| invalid_response("price events", &e))
     }
@@ -566,12 +775,31 @@ mod tests {
     }
 
     #[test]
+    fn pool_events_and_later_kinds_decode_without_trade_fields() {
+        let pool = MarketEvent::decode(json!({
+            "publishSeq": 4, "type": "poolEvent", "kind": "migrate", "mint": "m",
+            "pool": "p", "id": "x", "order": {"ord": "493000:12:65535"}
+        }))
+        .unwrap();
+        assert!(!pool.is_trade());
+        assert_eq!(pool.pool_kind(), Some("migrate"));
+        assert_eq!(pool.operation()["id"], "493000:12:65535");
+        let later = MarketEvent::decode(json!({"publishSeq": 5, "type": "somethingNew"})).unwrap();
+        assert!(!later.is_trade() && later.pool_kind().is_none());
+        assert!(MarketEvent::decode(json!({"publishSeq": 5, "type": 3})).is_err());
+        assert!(
+            MarketEvent::decode(json!({"publishSeq": 4, "type": "poolEvent", "kind": "add"}))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn global_rules_omit_mint() {
         let rule = PriceRule {
             scope: RuleScope::Global,
             mint: None,
             mode: PriceMode::Rise,
-            factor: 2,
+            factor: PriceFactor::whole(2),
             duration_ms: 15000,
         };
         assert_eq!(

@@ -253,13 +253,149 @@ pub enum HostOp {
     Unsubscribe {
         name: String,
     },
+    /// `ctx.subscriptions.replay`: starts a history replay of this program
+    /// (same body as `POST /v1/programs/{p}/replay`), answered with its record.
+    Replay {
+        request: Value,
+    },
     Log {
         value: Value,
     },
     Emit {
         value: Value,
     },
+    /// User storage (`ctx.storage.short` / `ctx.storage.long`), served by
+    /// the orchestrator for the sandbox's account only, shaped like Lakebed's
+    /// `StorageProvider`. Binary data is [`crate::b64`] in `data` fields, at
+    /// most [`STORAGE_CHUNK_BYTES`] decoded bytes per op. See
+    /// `docs/FUNRUN_V2.md`, section User storage.
+    ///
+    /// Answered with `null` (absent or expired) or the head
+    /// (`{key, size, contentType, metadata, lastModified, writtenAt,
+    /// expiresAt, etag}`) plus `offset` and `data`: `length` bytes (default
+    /// and maximum [`STORAGE_CHUNK_BYTES`]) from `offset`. Reads never extend
+    /// the expiry.
+    StorageGet {
+        area: StorageArea,
+        key: String,
+        #[serde(default)]
+        offset: u64,
+        #[serde(default)]
+        length: Option<u64>,
+    },
+    /// The head, or `null`.
+    StorageHead {
+        area: StorageArea,
+        key: String,
+    },
+    /// Writes a whole object of at most [`STORAGE_CHUNK_BYTES`]; answered
+    /// with its head.
+    StoragePut {
+        area: StorageArea,
+        key: String,
+        data: String,
+        #[serde(default)]
+        options: StoragePutOptions,
+    },
+    /// Larger objects: start an upload (answered with its id), send chunks
+    /// in order, then commit (answered with the head). Nothing is visible
+    /// before the commit; an upload not committed when the execution ends is
+    /// cancelled.
+    StorageUploadStart {
+        area: StorageArea,
+        key: String,
+        #[serde(default)]
+        options: StoragePutOptions,
+    },
+    StorageUploadChunk {
+        upload: String,
+        data: String,
+    },
+    StorageUploadCommit {
+        upload: String,
+    },
+    StorageUploadAbort {
+        upload: String,
+    },
+    /// Idempotent; answered with `null`. With `if_match`, only if the
+    /// object still has that etag (`precondition_failed` otherwise).
+    StorageDelete {
+        area: StorageArea,
+        key: String,
+        #[serde(default)]
+        if_match: Option<String>,
+    },
+
+    /// Answered with `{objects: [{key, size, contentType, lastModified,
+    /// expiresAt}], cursor}` in key order; pass `cursor` back as `after`
+    /// (`null` at the end).
+    StorageList {
+        area: StorageArea,
+        #[serde(default)]
+        prefix: String,
+        #[serde(default)]
+        after: Option<String>,
+        #[serde(default)]
+        max_objects: Option<u32>,
+    },
+    /// Answered with the ledger usage of the area (`usedBytes`,
+    /// `reservedBytes`, `uncertainBytes`, `committedBytes`, `deletingBytes`,
+    /// `reservations`) and its limits.
+    StorageUsage {
+        area: StorageArea,
+    },
+    /// `ctx.webhook.send`: queued for delivery at once (not at commit),
+    /// answered with `{ id, seq, dropped: false }`. With `drop_if_full`, a
+    /// full queue answers `{ id: null, seq: null, dropped: true }` instead of
+    /// failing with `webhook_queue_full`.
+    WebhookSend {
+        payload: Value,
+        #[serde(default)]
+        drop_if_full: bool,
+    },
 }
+
+/// Lakebed's `StoragePutOptions`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoragePutOptions {
+    #[serde(default)]
+    pub content_type: Option<String>,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, String>,
+    #[serde(default)]
+    pub if_absent: bool,
+    /// Write only if the object still has this etag (`precondition_failed`).
+    #[serde(default)]
+    pub if_match: Option<String>,
+}
+
+/// The two storage areas of an account (quotas and lifetimes are the
+/// orchestrator's options).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageArea {
+    /// 1 GiB by default, each item expires 24 h after its last write.
+    Short,
+    /// 500 MiB by default, each item expires 7 days after its last write.
+    Long,
+    /// 50 MiB by default, never expires.
+    Durable,
+}
+
+impl StorageArea {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StorageArea::Short => "short",
+            StorageArea::Long => "long",
+            StorageArea::Durable => "durable",
+        }
+    }
+}
+
+/// Decoded bytes carried by one storage op (one read or written chunk):
+/// 4 MiB, about 5.4 MiB of base64, far under [`MAX_FRAME_BYTES`].
+pub const STORAGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 
 /// A failed op. Guest code receives it as an error with `code`; uncaught, it
 /// fails the execution with this `kind` (a limit stays a limit, an outage
@@ -322,6 +458,9 @@ pub struct Usage {
     pub peak_heap_bytes: u64,
     /// Bytes of the JSON result.
     pub output_bytes: u64,
+    /// CPU time spent serving history reads (not in `cpu_ms`).
+    #[serde(default)]
+    pub read_ms: f64,
 }
 
 /// Where a job stands, as `ctx.jobs.wait` and `ctx.jobs.result` answer it

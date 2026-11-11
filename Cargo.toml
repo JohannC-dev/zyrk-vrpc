@@ -22,6 +22,19 @@ ureq = { version = "3", features = ["json"] }
 tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tiny_http = "0.12"
 signal-hook = "0.3"
+libc = "0.2"
+# Pool event kinds shared with history-columns and funrun (`market_flags::EVENTS`).
+funrun-proto = { path = "crates/funrun-proto" }
 
 [dev-dependencies]
 tempfile = "3"
+# history2's tests read re-cut hours as funrun does.
+history-columns = { path = "crates/history-columns" }
+
+# Dev and test builds keep only line tables: backtraces still give file:line,
+# but `target/` shrinks several-fold (full debuginfo was most of a build).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use funrun_proto::ipc::{
@@ -35,6 +35,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::error::{Fault, Kind, fault, fault_msg, kinds, log_event};
+use crate::monitor::Monitor;
 
 /// Events (ops, outcome) of one execution not yet taken by its attempt. The
 /// attempt answers ops one at a time: more buffering would only hold memory.
@@ -59,6 +60,11 @@ pub struct PoolConfig {
     pub rss_bytes: u64,
     /// An idle process is stopped after this long.
     pub idle_ms: u64,
+    /// A process busy without a break for this long is taken from its
+    /// account when another account needs a process and none is free (its
+    /// executions fail with `sandbox_preempted` and are retried): a few
+    /// accounts never keep every process. 0: never.
+    pub hold_ms: u64,
     pub start_timeout_ms: u64,
     pub rss_sample_ms: u64,
     /// Accept sandboxes whose `Ready` report is not
@@ -160,8 +166,11 @@ enum LoadState {
 
 struct Shared {
     routes: HashMap<ExecId, mpsc::Sender<ExecEvent>>,
-    /// Holders of a [`Lease`]: a process handed out is never evicted.
+    /// Holders of a [`Lease`]: a process handed out is never evicted
+    /// (except by preemption, [`PoolConfig::hold_ms`]).
     leases: usize,
+    /// Since when it has had a lease without a break.
+    busy_since: Option<Instant>,
     loads: HashMap<String, LoadState>,
     last_used: Instant,
     /// Set once: why the process is gone (or going).
@@ -170,11 +179,26 @@ struct Shared {
     kill_reason: Option<Fault>,
 }
 
+/// One account process as the admin snapshot shows it.
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SandboxInfo {
+    pub account: String,
+    pub pid: u32,
+    pub started_at: i64,
+    pub rss_bytes: u64,
+    /// Executions routed to it plus leases held.
+    pub active: usize,
+    pub idle_ms: u64,
+    pub bundles: usize,
+}
+
 /// One live account sandbox process.
 pub struct Sandbox {
     pub account: String,
     pub pid: u32,
     serial: u64,
+    started_at: i64,
     /// Frames go through one writer task, so a cancelled caller can never
     /// leave half a frame on the socket.
     writer: mpsc::Sender<Vec<u8>>,
@@ -201,7 +225,29 @@ impl Sandbox {
         self.lock().last_used = Instant::now();
     }
 
-    async fn send(&self, message: &ToSandbox) -> Result<(), Fault> {
+    pub fn info(&self) -> SandboxInfo {
+        let (active, idle_ms, bundles) = {
+            let shared = self.lock();
+            let active = shared.routes.len() + shared.leases;
+            let idle = if active == 0 {
+                shared.last_used.elapsed().as_millis() as u64
+            } else {
+                0
+            };
+            (active, idle, shared.loads.len())
+        };
+        SandboxInfo {
+            account: self.account.clone(),
+            pid: self.pid,
+            started_at: self.started_at,
+            rss_bytes: rss_bytes(self.pid),
+            active,
+            idle_ms,
+            bundles,
+        }
+    }
+
+    async fn send(&self, message: &impl serde::Serialize) -> Result<(), Fault> {
         let bytes = serde_json::to_vec(message)
             .map_err(|_| fault(Kind::Infrastructure, "invalid_sandbox_message"))?;
         let Some(header) = frame_header(bytes.len()) else {
@@ -264,7 +310,7 @@ impl Sandbox {
     }
 
     /// Starts an execution; its ops and outcome arrive on the receiver.
-    pub async fn start(&self, run: RunRequest) -> Result<mpsc::Receiver<ExecEvent>, Fault> {
+    pub async fn start(&self, run: &RunRequest) -> Result<mpsc::Receiver<ExecEvent>, Fault> {
         let (tx, rx) = mpsc::channel(EXEC_EVENTS);
         {
             let mut shared = self.lock();
@@ -275,7 +321,7 @@ impl Sandbox {
             shared.last_used = Instant::now();
         }
         let exec = run.execution.id.clone();
-        if let Err(error) = self.send(&ToSandbox::Run(run)).await {
+        if let Err(error) = self.send(&RunFrame::Run(run)).await {
             self.finish(&exec);
             return Err(error);
         }
@@ -447,6 +493,13 @@ impl Sandbox {
     }
 }
 
+/// [`ToSandbox::Run`] serialized from a borrowed request (the same JSON;
+/// the arguments of a large delivery are not copied).
+#[derive(serde::Serialize)]
+enum RunFrame<'a> {
+    Run(&'a RunRequest),
+}
+
 async fn write_frames(
     mut writer: OwnedWriteHalf,
     mut frames: mpsc::Receiver<Vec<u8>>,
@@ -511,7 +564,11 @@ pub struct Lease {
 
 impl Lease {
     fn new(sandbox: Arc<Sandbox>) -> Lease {
-        sandbox.lock().leases += 1;
+        {
+            let mut shared = sandbox.lock();
+            shared.leases += 1;
+            shared.busy_since.get_or_insert_with(Instant::now);
+        }
         Lease { sandbox }
     }
 }
@@ -528,11 +585,16 @@ impl Drop for Lease {
         let mut shared = self.sandbox.lock();
         shared.leases = shared.leases.saturating_sub(1);
         shared.last_used = Instant::now();
+        if shared.leases == 0 {
+            shared.busy_since = None;
+        }
     }
 }
 
 pub struct Pool {
     config: PoolConfig,
+    /// Set by the engine: where incidents go (else only logged).
+    monitor: OnceLock<Arc<Monitor>>,
     procs: Mutex<HashMap<String, Arc<Sandbox>>>,
     spawning: tokio::sync::Mutex<()>,
     serial: AtomicU64,
@@ -551,11 +613,43 @@ impl Pool {
         }
         Arc::new(Pool {
             config,
+            monitor: OnceLock::new(),
             procs: Mutex::new(HashMap::new()),
             spawning: tokio::sync::Mutex::new(()),
             serial: AtomicU64::new(0),
             spawned: AtomicU64::new(0),
         })
+    }
+
+    pub fn attach(&self, monitor: Arc<Monitor>) {
+        let _ = self.monitor.set(monitor);
+    }
+
+    pub fn config(&self) -> &PoolConfig {
+        &self.config
+    }
+
+    /// Records an incident (and logs it).
+    fn incident(&self, event: &str, account: &str, fields: &[(&str, &str)]) {
+        match self.monitor.get() {
+            Some(monitor) => monitor.incident(event, Some(account), fields),
+            None => {
+                let mut all = vec![("account", account)];
+                all.extend_from_slice(fields);
+                log_event(event, &all);
+            }
+        }
+    }
+
+    /// Every live process, as the admin snapshot shows it.
+    pub fn infos(&self) -> Vec<SandboxInfo> {
+        let live: Vec<Arc<Sandbox>> = self
+            .procs()
+            .values()
+            .filter(|s| s.is_alive())
+            .cloned()
+            .collect();
+        live.iter().map(|s| s.info()).collect()
     }
 
     fn procs(&self) -> MutexGuard<'_, HashMap<String, Arc<Sandbox>>> {
@@ -567,12 +661,34 @@ impl Pool {
         self.procs().get(account).filter(|s| s.is_alive()).cloned()
     }
 
-    /// Whether an execution of `account` could get a process right now.
+    /// Whether an execution of `account` could get a process right now
+    /// (its own, a free place, an idle process, or one to preempt).
     pub fn can_host(&self, account: &str) -> bool {
         let procs = self.procs();
         procs.contains_key(account)
             || procs.len() < self.config.max_processes
             || procs.values().any(|s| s.active() == 0)
+            || self.hogging(&procs, account).is_some()
+    }
+
+    /// The process busy the longest without a break, if over `hold_ms`,
+    /// of another account than `account`.
+    fn hogging(
+        &self,
+        procs: &HashMap<String, Arc<Sandbox>>,
+        account: &str,
+    ) -> Option<Arc<Sandbox>> {
+        if self.config.hold_ms == 0 {
+            return None;
+        }
+        let hold = Duration::from_millis(self.config.hold_ms);
+        procs
+            .values()
+            .filter(|s| s.account != account)
+            .filter_map(|s| s.lock().busy_since.map(|b| (b, s)))
+            .filter(|(b, _)| b.elapsed() >= hold)
+            .min_by_key(|(b, _)| *b)
+            .map(|(_, s)| s.clone())
     }
 
     /// The account's process, started (or restarted) if needed.
@@ -598,7 +714,20 @@ impl Pool {
                         procs.remove(&idle.account);
                         Some(idle)
                     }
-                    None => return Err(fault(Kind::Infrastructure, "sandbox_capacity")),
+                    None => match self.hogging(&procs, account) {
+                        // Taken from an account that kept it too long.
+                        Some(hog) => {
+                            procs.remove(&hog.account);
+                            self.incident("sandbox_preempted", &hog.account, &[("for", account)]);
+                            hog.kill(fault_msg(
+                                Kind::Infrastructure,
+                                "sandbox_preempted",
+                                "This account kept its sandbox busy too long while others waited: retried",
+                            ));
+                            None
+                        }
+                        None => return Err(fault(Kind::Infrastructure, "sandbox_capacity")),
+                    },
                 }
             } else {
                 None
@@ -624,10 +753,7 @@ impl Pool {
 
     async fn spawn(self: &Arc<Self>, account: &str) -> Result<Arc<Sandbox>, Fault> {
         let start_failed = |what: &str| {
-            log_event(
-                "sandbox_start_failed",
-                &[("account", account), ("message", what)],
-            );
+            self.incident("sandbox_start_failed", account, &[("message", what)]);
             fault(Kind::Infrastructure, "sandbox_start_failed")
         };
         let serial = self.serial.fetch_add(1, Ordering::Relaxed);
@@ -728,10 +854,10 @@ impl Pool {
             None => Ok(()),
         });
         if let Err(e) = checked {
-            log_event(
+            self.incident(
                 "sandbox_isolation_refused",
+                account,
                 &[
-                    ("account", account),
                     ("message", &e),
                     (
                         "report",
@@ -749,8 +875,10 @@ impl Pool {
             account: account.to_string(),
             pid,
             serial,
+            started_at: crate::model::now_ms(),
             writer: frames_tx,
             shared: Mutex::new(Shared {
+                busy_since: None,
                 routes: HashMap::new(),
                 leases: 0,
                 loads: HashMap::new(),
@@ -780,24 +908,54 @@ impl Pool {
                 _ = kill_rx.recv() => {
                     // Fails with EPERM when the sandbox runs as another uid
                     // and the orchestrator lacks CAP_KILL (main checks it).
-                    if let Err(error) = child.start_kill() {
-                        log_event(
+                    if let Err(error) = child.start_kill()
+                        && let Some(pool) = pool.upgrade()
+                    {
+                        pool.incident(
                             "sandbox_kill_failed",
-                            &[("account", &supervised.account), ("message", &error.to_string())],
+                            &supervised.account,
+                            &[("message", &error.to_string())],
                         );
                     }
                     child.wait().await.ok()
                 }
             };
-            let detail = format!("{status:?}");
+            // "exit status: 134", "signal: 9 (SIGKILL)" (logs and admin page).
+            let detail = status.map_or_else(|| "unknown".to_string(), |s| s.to_string());
             // The kernel's verdict wins over the end of stream the reader
             // may have reported first (`sandbox_crashed`).
             if placement.as_ref().is_some_and(|p| p.memory_exceeded()) {
                 supervised.lock().kill_reason = Some(memory_limit());
             }
+            let killed = supervised.lock().kill_reason.clone();
             supervised.died(fault(Kind::Infrastructure, "sandbox_crashed"));
             // Reaped: its uid and cgroup may serve another account now.
             drop(placement);
+            let clean = status.is_some_and(|s| s.success());
+            // A stop we asked for (idle, eviction, shutdown) is no incident.
+            // The reader may have named a clean exit `sandbox_crashed` first
+            // (end of stream): the exit status decides.
+            let incident = match killed.as_ref().map(|k| k.code()) {
+                Some("process_memory_limit") => Some("sandbox_memory_limit"),
+                _ if clean => None,
+                Some("sandbox_stopped") => None,
+                Some("sandbox_crashed") | None => Some("sandbox_crashed"),
+                Some(_) => Some("sandbox_killed"),
+            };
+            match (incident, pool.upgrade()) {
+                (Some(event), Some(pool)) => {
+                    let code = killed.as_ref().map_or("sandbox_crashed", |k| k.code());
+                    pool.incident(
+                        event,
+                        &supervised.account,
+                        &[("code", code), ("status", &detail)],
+                    );
+                }
+                _ => log_event(
+                    "sandbox_exited",
+                    &[("account", &supervised.account), ("status", &detail)],
+                ),
+            }
             if let Some(pool) = pool.upgrade() {
                 let mut procs = pool.procs();
                 if procs
@@ -807,10 +965,6 @@ impl Pool {
                     procs.remove(&supervised.account);
                 }
             }
-            log_event(
-                "sandbox_exited",
-                &[("account", &supervised.account), ("status", &detail)],
-            );
         });
         // Resident memory watchdog, kept with a cgroup `memory.max` too (the
         // only cap without one; with one the kernel usually acts first, and
@@ -877,6 +1031,27 @@ impl Pool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_borrowed_run_frame_is_the_run_message() {
+        let run = RunRequest {
+            execution: funrun_proto::ipc::ExecutionMeta {
+                id: "e".into(),
+                workflow: "w".into(),
+                program: "p".into(),
+                version: "v".into(),
+                attempt: 2,
+            },
+            code_hash: "v".into(),
+            function: "f".into(),
+            args: serde_json::json!({"events": [1, "two", {"x": null}]}),
+            limits: funrun_proto::limits::ExecLimits::default(),
+        };
+        assert_eq!(
+            serde_json::to_vec(&RunFrame::Run(&run)).unwrap(),
+            serde_json::to_vec(&ToSandbox::Run(run.clone())).unwrap()
+        );
+    }
+
     fn sandbox() -> (Arc<Sandbox>, mpsc::Receiver<Vec<u8>>, mpsc::Receiver<()>) {
         let (writer, frames) = mpsc::channel(WRITE_QUEUE);
         let (kill, killed) = mpsc::channel(1);
@@ -884,8 +1059,10 @@ mod tests {
             account: "alice".into(),
             pid: 0,
             serial: 0,
+            started_at: 0,
             writer,
             shared: Mutex::new(Shared {
+                busy_since: None,
                 routes: HashMap::new(),
                 leases: 0,
                 loads: HashMap::new(),

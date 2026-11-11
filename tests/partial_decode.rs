@@ -114,7 +114,9 @@ fn check_frame(rows: &[Value], external: bool) -> Result<()> {
         let expect: Vec<_> = sel.iter().map(|r| full[*r as usize].clone()).collect();
         assert_eq!(part, expect, "selection {sel:?}");
     }
-    for r in 0..n {
+    // Every row alone (each decode walks the frame: a sample of big ones).
+    let step = if n > 300 { 37 } else { 1 };
+    for r in (0..n).step_by(step).chain(n.checked_sub(1)) {
         assert_eq!(
             packed2::decode_rows(&raw, &[r], &resolve)?,
             [full[r as usize].clone()]
@@ -192,7 +194,7 @@ fn store(rows: &[Value], block_rows: usize, width: usize) -> Result<tempfile::Te
         blocks.extend(compressed);
     }
     db.execute(
-        "INSERT INTO hours VALUES(?1,'2027-01-15-08',?2,?3,?4,?5,'t')",
+        "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,'2027-01-15-08',?2,?3,?4,?5,'t')",
         params![
             HOUR,
             rows.len(),

@@ -27,8 +27,14 @@ La désinscription reste `unsubscribe {"id":"…"}`. Les abonnements de prix
 et de volume consomment le même quota de connexion.
 
 - `mode` accepte `rise`, `fall` ou `both`.
-- `factor` est un entier de 2 à 11. Une hausse de facteur 11 signifie +1000 % ;
-  une chute de facteur 11 signifie un prix divisé par 11, environ −90,91 %.
+- `factor` va de 1,01 à 11 avec quatre décimales au plus (`1.2`, `1.1111`).
+  Une hausse de facteur 11 signifie +1000 % ; une chute de facteur 11 signifie
+  un prix divisé par 11, environ −90,91 %. Une hausse de 20 % est le facteur
+  1,2 ; une baisse de 10 % est 1/0,9 ≈ 1,1111. Le canal WebSocket accepte pour
+  l'instant les entiers 2 à 11 ; les décimaux passent par les abonnements
+  hébergés (`priceVariation`) et l'API interne des baux. Un facteur entier
+  s'écrit et se renvoie en entier (`"factor":3`), un décimal en nombre
+  décimal (`"factor":1.25`).
 - `durationMs` est une durée maximale entière entre 15 000 et 3 600 000 ms.
   Un départ exactement à cette limite est inclus.
 - En mode `both`, les deux mouvements utilisent le même facteur et leurs quatre
@@ -100,9 +106,17 @@ ne garantit pas une notification livrée en moins de 15 s.
 Deux files de points utiles sont partagées par série, séparée par mint, pool,
 protocole et décimales. Le fallback Pump.fun sans `poolId` utilise son mint,
 car il identifie sa courbe unique. PumpSwap sans identité de pool est refusé.
-Les facteurs sont dédupliqués entre règles ; chaque durée réutilise le départ
-admissible le plus récent. Les quantités sont comparées par calcul entier exact,
-sans multiplier trois valeurs pouvant dépasser `u128`.
+Les règles identiques sont partagées entre baux. Pour chaque trade, le moteur
+ne visite que les règles globales et les règles du token (index par mint), et
+fait une recherche binaire par couple (direction, facteur) distinct parmi
+elles, pas par règle ni par bail ; chaque durée réutilise le départ admissible
+le plus récent. Le facteur est stocké en dix-millièmes ; la comparaison
+`fin × 10 000 ≥ départ × facteur` est faite en entier exact sur 256 bits.
+
+Un épisode (série, règle) n'est gardé que s'il porte quelque chose : preuve en
+cours ou état actif. En `rise` et `fall`, il tient en 16 octets (début de la
+preuve et état) ; seul `both` garde ses deux preuves. Les épisodes inactifs
+disparaissent au trade suivant ou à l'entretien.
 
 Les calculs regardent au plus une heure de temps fournisseur. L'entretien sans
 nouveau trade conserve aussi la marge de retard autorisée, 30 s par défaut,
@@ -113,16 +127,27 @@ Les limites initiales sont explicites et arrêtent la détection en cas de satur
 
 | État | Limite |
 | --- | ---: |
-| Règles distinctes | 128 |
-| Abonnements internes renouvelables | 4 096 |
+| Règles globales distinctes | 128 |
+| Règles distinctes sur un token (tous tokens confondus) | 4 096 |
+| Abonnements internes renouvelables | 16 384 |
 | Séries suivies et exceptions de couverture par mint | 20 000 chacune |
 | Emplacements alloués aux deux files d'une série | 16 384 |
-| États d'épisode série/règle | 200 000 |
-| Estimation des allocations des séries | 64 Mio |
+| États d'épisode série/règle non vides | 1 000 000 |
+| Estimation des allocations des séries | 128 Mio |
 | Tampon de notifications | 10 000 entrées et 8 Mio sérialisés |
 | File d'entrée du traitement de prix | 4 096 commandes |
 
 La limite en octets est une estimation des structures, pas un plafond de RSS.
+Mesure (rejeu d'une heure réelle, 925 000 trades SOL, 4 660 tokens, 2026-11,
+`tests/price_signals_bench.rs`, release, un cœur) : 1 000 baux mêlant facteurs
+décimaux et entiers, trois modes et six durées (974 règles, dont 100 globales)
+coûtent 34 µs par trade (22 recherches par trade) pour 21 000 épisodes et
+17 Mio estimés ; 10 000 baux (4 224 règles, plafonds atteints) 50 µs par trade,
+31 000 épisodes, 21 Mio. Le pire cas global (128 règles globales distinctes,
+facteurs dès 1,01) coûte 39 µs par trade, 33 000 épisodes, 20 Mio. À 257 trades/s,
+c'est environ 1 % d'un cœur. Le renouvellement de 10 000 baux prend 30 ms par
+tour de 20 s.
+
 Les tables de règles, exceptions de couverture, allocations JSON et requêtes
 HTTP ont un coût supplémentaire borné par leurs quotas. Au dépassement d'un
 budget de calcul, cette version remet le moteur en attente pendant 60 s,
@@ -170,8 +195,12 @@ Ces routes exigent le même jeton interne que l'API existante :
   la réponse du renouvellement ou son erreur. Au plus 256 entrées par lot.
 - `POST /internal/v1/price-signals/leases/release` prend `{"ids":["…"]}`,
   au plus 256 identifiants. Les corps des mutations sont limités à 128 Kio.
-- `GET /internal/v1/price-signals/events?after_seq=N&limit=1000` fournit le flux
+- `GET /internal/v1/price-signals/events?after_seq=N&limit=1000[&rule_ids=1,2]` fournit le flux
   séquencé, son `instance`, ses statuts de règles et ses compteurs.
+  `rule_ids` (64 identifiants au plus) limite `rules` à ces règles : funrun ne
+  demande que la sienne, pour que la page ne grossisse pas avec le nombre de
+  règles de tous les utilisateurs. Sans ce paramètre, toutes les règles sont
+  rapportées (passerelle).
 
 Le flux contient des entrées `type: "signal"` et `type: "coverage_gap"`.
 Une notification marquée `invalidated: true` fait avancer le curseur mais ne doit

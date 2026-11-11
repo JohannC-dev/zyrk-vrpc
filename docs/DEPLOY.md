@@ -9,7 +9,7 @@ healthchecks, webhooks, proxy WebSocket) **doivent être vérifiées avant confi
 
 | VPS | Services | Exposition |
 | --- | --- | --- |
-| Contabo | compose **rust** (`thp2-live` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
+| Contabo | compose **rust** (`thp2-live` + `thp2-order` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
 | Hetzner | `dashboard` (Next) | HTTPS |
 | Convex cloud | fonctions `dashboard/convex` | `*.convex.cloud` / `*.convex.site` |
 
@@ -30,7 +30,12 @@ et, pour les clés, par le WebSocket de synchronisation Convex (`CONVEX_URL`).
   les clés sont refusées.
 * **Usage** : un envoi par heure (`usage_flush_interval_ms`), par lots de 100
   enchaînés. Les compteurs sont durables sur disque ; les quotas sont appliqués
-  localement en temps réel. Le dashboard affiche l'usage avec jusqu'à 1 h de
+  localement en temps réel. Le quota journalier (`daily`) est **par compte** :
+  toutes ses clés, révoquées comprises (`accountUsageToday` de l'instantané,
+  plus le compteur local du compte) ; révoquer ou régénérer une clé ne le
+  remet pas à zéro. `rpm` reste par clé. L'usage par clé est gardé pour
+  l'affichage. Le jour du déploiement de ce changement, ce que la session
+  avait compté avant ne compte pas dans le total du compte (une fois). Le dashboard affiche l'usage avec jusqu'à 1 h de
   retard.
 
 Mise en place de la clé de signature (une fois) :
@@ -58,10 +63,14 @@ clés sont refusées : retirer `GATEWAY_JWT_PRIVATE_KEY` rebascule en HTTP.
 | `INTERNAL_TOKEN` | token-api, gateway | API privée Rust |
 | `SECRET_KEY_BASE`, `PHX_HOST` | gateway | Phoenix |
 | `GATEWAY_SYNC_SECRET` | gateway **et** Convex (`npx convex env set`) | synchro clés/usage |
+| `FUNRUN_ADMIN_SECRET` | gateway **et** Convex (`npx convex env set --prod`), même valeur | page admin « Fonctions » seulement (Convex → gateway `/internal/funrun/snapshot`), 32 octets au moins (`openssl rand -hex 32`), différent de `GATEWAY_SYNC_SECRET`. Absent : la page affiche « Convex n'est pas configuré » (ou 401 côté gateway) |
+| `GATEWAY_URL` | Convex (`npx convex env set`) | URL publique de la gateway (`https://api.…`, sans `/` final) ; seule la page admin « Fonctions » s'en sert. Absente : la page affiche « Convex n'est pas configuré » |
 | `CONVEX_SITE_URL` | gateway | `https://<deployment>.convex.site` |
 | `GATEWAY_JWT_PRIVATE_KEY` | gateway | clé RSA PEM signant les JWT de la gateway (active l'abonnement aux clés) |
 | `GATEWAY_JWKS` | Convex | clé publique correspondante (data URI, `mix gateway.jwks`) |
+| `WEBHOOK_BLOCKED_CIDRS` | gateway (recommandé) | nos propres adresses publiques (IP de Contabo, proxy Coolify), en plus des plages privées : `1.2.3.4, 2a02:…/64`. Une valeur invalide empêche la gateway de démarrer. `WEBHOOK_RATE_PER_SEC` (20) et `WEBHOOK_HOST_RATE_PER_SEC` (50) règlent les débits par compte et par hôte de destination |
 | `CONVEX_URL` | gateway (optionnel) | `https://<deployment>.convex.cloud` ; déduit de `CONVEX_SITE_URL` par défaut |
+| `API_KEY_ENCRYPTION_KEY` | Convex (`npx convex env set --prod`) | secret de 32 octets en base64 (`openssl rand -base64 32`) qui chiffre la copie des clés API (AES-256-GCM) pour le bouton « Copier ». Absente ou invalide : la création marche, sans copie, et le dashboard l'indique. À garder : la changer rend les copies existantes illisibles (il faut alors régénérer les clés) ; jamais dans le dépôt |
 | `ADMIN_EMAILS` | Convex | amorçage des administrateurs (e-mails Google vérifiés) |
 | `AUTH_PRIVATE_KEY`, `AUTH_JWKS` | Convex | Convex Auth v2 (`npx @convex-dev/auth@beta` les génère et les pose) |
 | `AUTH_GOOGLE_CLIENT_ID`, `AUTH_GOOGLE_CLIENT_SECRET` | Convex | client OAuth Google ; redirection `<CONVEX_SITE_URL>/oauth/google/callback` |
@@ -105,6 +114,8 @@ publiées par la CI, uniquement pour les services modifiés.
      `COOLIFY_GATEWAY_UUID`, `COOLIFY_DASHBOARD_UUID`, `NEXT_PUBLIC_CONVEX_URL`,
      `NEXT_PUBLIC_API_BASE_URL` ;
    - secret : `COOLIFY_TOKEN` (jeton API Coolify, permissions read + write + deploy).
+     Le mettre dans l'environnement `production` (pas au niveau du dépôt), et
+     limiter cet environnement à la branche `main` (*Deployment branches*).
    - vérification du compose Rust : secret d'environnement `COOLIFY_SERVICE_VERIFY_KEY`,
      variables `COOLIFY_SERVICE_SSH_TARGET` (`zyrk@5.189.173.137`) et
      `COOLIFY_SERVICE_SSH_KNOWN_HOSTS` (clé d'hôte vérifiée). Installer
@@ -112,7 +123,8 @@ publiées par la CI, uniquement pour les services modifiés.
      `/usr/local/bin/zyrk-deploy-status`, propriétaire root, mode 755. Autoriser
      la clé publique dédiée dans `~zyrk/.ssh/authorized_keys` avec le préfixe
      `restrict,command="/usr/local/bin/zyrk-deploy-status"`. Cette clé ne peut
-     exécuter que la lecture des versions et états des deux conteneurs Rust.
+     exécuter que la lecture des versions et états des trois conteneurs Rust
+     (`thp2-live`, `thp2-order`, `token-api`).
      Elle ne permet ni shell, ni tunnel, ni lecture des variables d'environnement.
    - Au niveau du dépôt, définir le secret `CONVEX_DEV_DEPLOY_KEY` : le job
      dashboard ne dépend pas de l'environnement `production`.
@@ -120,7 +132,7 @@ publiées par la CI, uniquement pour les services modifiés.
 À chaque push sur `main` : tests des services modifiés → images `:<sha>` →
 `scripts/coolify-deploy.sh` met le tag (`docker_registry_image_tag` pour une
 application, variable `RUST_SHA` pour le service) puis appelle `/api/v1/deploy`
-dans l'ordre Rust → gateway → dashboard. Pour les applications, le script attend
+dans l'ordre funrun → Rust → gateway → dashboard. Pour les applications, le script attend
 `finished` via `/deployments/{uuid}`. Pour un service Compose, Coolify ne renvoie
 pas de `deployment_uuid` : le script vérifie directement sur le serveur que les
 deux conteneurs ont été recréés avec le SHA attendu, que l'API est saine et que
@@ -144,6 +156,46 @@ le contrôle avant toute modification Coolify. Pour un appel local, fournir
 **Rollback d'image** : relancer le script avec l'ancien SHA
 (`COOLIFY_URL=… COOLIFY_TOKEN=… scripts/coolify-deploy.sh application <uuid> <ancien-sha>`).
 
+## Sécurité de la CI (runner auto-hébergé)
+
+Le runner `nathan-linux` (machine de développement, utilisateur `johann`)
+exécute les tests **et** construit les images de production puis lance le
+déploiement (`COOLIFY_TOKEN`, clé SSH de vérification). Du code qui tourne sur
+ce runner peut lire tout ce que cet utilisateur lit et, avec l'accès Docker,
+devenir root sur la machine. Ce que fait `.github/workflows/ci.yml` :
+
+- **Pas de code de fork** : le job `changes`, dont tous les autres dépendent,
+  ne tourne pas pour une PR dont la branche vient d'un autre dépôt
+  (`github.event.pull_request.head.repo.full_name == github.repository`).
+- **Caches séparés** : `~/.cache/zyrk-ci/main/…` pour `main`,
+  `~/.cache/zyrk-ci/pr/…` pour les PR (cargo `target`, mix, npm, bun). Les
+  anciens dossiers `~/.cache/zyrk-ci/cargo-target` et `~/.cache/zyrk-ci/gateway`
+  ne servent plus : les supprimer à la main quand aucun job ne tourne.
+- **Images et déploiement** : seulement sur un push vers `main`. Le builder
+  BuildKit `zyrk-ci-v1` ne sert qu'au job `images` (jamais aux PR) ;
+  `vars.RELEASE_NO_CACHE=true` reconstruit sans aucune couche en cache.
+- **Runners** : `vars.CI_RUNNER_LABELS` (tests) et `vars.RELEASE_RUNNER_LABELS`
+  (`images`, `deploy`) choisissent les runners, en JSON, par exemple
+  `["self-hosted","linux","x64","zyrk-release"]`. Vides : tout reste sur le
+  runner actuel.
+- **Durée bornée** : le job `rust` a `timeout-minutes: 30` (un test bloqué
+  ne garde pas le runner).
+- **Droits** : `permissions: {}` au niveau du workflow, `contents: read` par
+  job, `packages: write` pour `images` seulement. Le seul secret d'un job de
+  test est `CONVEX_DEV_DEPLOY_KEY` (déploiement Convex **de dev**, nécessaire
+  au codegen des composants) ; les secrets de production ne vont qu'au job
+  `deploy`.
+- **Épinglage** : actions tierces par SHA de commit (version en commentaire),
+  images de base des Dockerfile par `@sha256:`. Pour monter de version :
+  `gh api repos/<action>/commits/<tag> --jq .sha` et
+  `docker buildx imagetools inspect <image>:<tag>`.
+
+Ces protections ne remplacent pas une séparation réelle : tant que tests et
+images partagent la même machine et le même utilisateur Docker, une PR
+(même d'un collaborateur) peut atteindre les caches et le builder de `main`.
+Réglages à faire hors du dépôt : voir le rapport de la PR #42 et
+`docs/RELEASE_GUIDE.md`, A0.
+
 ## Fonctions hébergées : funrun v2 (bascule)
 
 funrun (`crates/funrun` + `crates/funrun-sandbox`) remplace l'ancien runtime
@@ -151,8 +203,9 @@ des fonctions. C'est une ressource Coolify **séparée**, sur Contabo, à côté
 la ressource « rust » dont elle lit le volume THP2 en lecture seule. Elle n'a
 pas de port public : seule la gateway l'appelle. L'image
 `ghcr.io/<owner>/token-history-funrun:<sha>` est construite par la CI au push
-sur `main` ; tant que la variable GitHub `COOLIFY_FUNRUN_UUID` est vide, la CI
-ne la déploie pas.
+sur `main`. Si la variable GitHub `COOLIFY_FUNRUN_UUID` est vide, un push qui
+touche funrun **ne déploie rien** (le job `deploy` échoue avant toute étape,
+pour ne jamais déployer rust sans funrun).
 
 ### À faire dans Coolify et GitHub **avant le merge**, dans cet ordre
 
@@ -219,20 +272,76 @@ ne la déploie pas.
    | `FUNRUN_MAX_RUNNING` (16) | exécutions en même temps, tous comptes confondus |
    | `FUNRUN_SANDBOX_RSS_BYTES` (2147483648) | mémoire max d'un processus de compte |
    | `FUNRUN_SANDBOX_IDLE_MS` (300000) | arrêt d'un processus de compte inactif |
+   | `FUNRUN_SANDBOX_HOLD_MS` (120000) | un processus occupé sans pause depuis ce temps est repris pour un autre compte qui attend (ses exécutions sont relancées, `sandbox_preempted`) |
+   | `FUNRUN_ACCOUNT_OPS_PER_SEC` (2000) | opérations `ctx` par seconde d'un compte qui touchent la base ou le disque (état, emit, jobs, stockage) ; au-delà, elles attendent |
    | `FUNRUN_ACCOUNT_PARALLEL` (8) | exécutions en même temps pour un compte (2 à 64) |
    | `FUNRUN_ACCOUNT_QUEUED` (1000) | exécutions en file pour un compte |
    | `FUNRUN_WORKFLOW_CPU_MS` (60000) | CPU total d'un workflow, enfants compris |
-   | `FUNRUN_EXEC_CPU_MS` (10000) | CPU d'une exécution |
+   | `FUNRUN_WORKFLOW_READ_MS` (180000) | temps de lecture d'historique d'un workflow (CPU passé à servir les lectures), enfants compris |
+   | `FUNRUN_WORKFLOW_READ_MB` (1024) | volume d'historique lu par un workflow, enfants compris |
+   | `FUNRUN_EXEC_CPU_MS` (10000) | CPU d'une exécution, lectures d'historique non comprises |
+   | `FUNRUN_EXEC_READ_MS` (30000) | temps de lecture d'historique d'une exécution |
    | `FUNRUN_EXEC_WALL_MS` (60000) | durée d'une exécution (≥ CPU) |
    | `FUNRUN_EXEC_HEAP_MB` (256) | mémoire JavaScript d'une exécution |
-   | `FUNRUN_MEM_LIMIT` (6g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |
+   | `FUNRUN_EXEC_STORAGE_MB` (1024) | stockage utilisateur lu + écrit par une exécution |
+   | `FUNRUN_STORAGE_DIR` (`/data/funrun/storage`) | stockage utilisateur (`ctx.storage`) ; vide : désactivé |
+   | `FUNRUN_STORAGE_SHORT_QUOTA_MB` (1024), `FUNRUN_STORAGE_SHORT_TTL_HOURS` (24) | espace `short` d'un compte et durée de vie après la dernière écriture |
+   | `FUNRUN_STORAGE_LONG_QUOTA_MB` (500), `FUNRUN_STORAGE_LONG_TTL_HOURS` (168) | espace `long` |
+   | `FUNRUN_STORAGE_DURABLE_MB` (50) | espace `durable` d'un compte (n'expire jamais) |
+   | `FUNRUN_STORAGE_MAX_OBJECTS` (100000) | objets par espace et par compte (borne l'index et les inodes) |
+   | `FUNRUN_STORAGE_MIN_OBJECT_BYTES` (4096) | quota minimal compté par objet, plus sa clé et ses métadonnées |
+   | `FUNRUN_STORAGE_MAX_OBJECT_MB` (64) | plus gros objet stocké |
+   | `FUNRUN_STORAGE_DISK_CAP_GB` (50), `FUNRUN_STORAGE_MIN_FREE_GB` (10) | plafond de tout le stockage utilisateur, et place libre minimale du volume : au-delà, les écritures échouent (`storage_full`) ; au-delà de 90 % du plafond, journal `storage_near_cap` et `nearCap` dans le snapshot admin |
+   | `FUNRUN_STORAGE_DURABLE_RESERVE_GB` (5) | part du plafond gardée pour `durable` : `short` et `long` s'arrêtent avant, `durable` reste écrivable |
+   | `FUNRUN_STORAGE_ACCOUNT_IO_MBPS` (64) | débit de lecture + écriture du stockage d'un compte (fonctions et HTTP) ; au-delà, les opérations attendent (5 s au plus, puis `storage_rate_limited`) |
+   | `FUNRUN_STORAGE_HTTP_PER_ACCOUNT` (4), `FUNRUN_STORAGE_HTTP_GLOBAL` (32) | requêtes HTTP de stockage en même temps, par compte et en tout (< 64 connexions) ; au-delà, 429 `storage_busy` |
+   | `FUNRUN_STORAGE_HTTP_MIN_KBPS` (64) | débit minimal d'un envoi ou d'un téléchargement HTTP après 10 s : plus lent, il est coupé |
+   | `FUNRUN_REPLAY_MAX_DURATION_MS` (1800000) | durée réelle maximale d'un replay, attentes comprises |
+   | `FUNRUN_REPLAY_FEED_MB` (16), `FUNRUN_REPLAY_FEED_ACCOUNT_MB` (32), `FUNRUN_REPLAY_FEED_WAIT_MS` (120000) | emits et résultats d'un replay en attente de lecture, par replay et par compte ; sans lecture pendant ce délai, le replay échoue (`replay_feed_full`) |
+   | `FUNRUN_MEM_LIMIT` (9g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |
 
-   Garder `FUNRUN_MEM_LIMIT` ≥ `FUNRUN_MAX_SANDBOXES` × `FUNRUN_SANDBOX_RSS_BYTES`
-   + 0,5 Go. Une valeur incohérente arrête funrun au démarrage (journal `fatal`).
+   **Règle mémoire** : garder `FUNRUN_MEM_LIMIT` ≥ `FUNRUN_MAX_SANDBOXES` ×
+   `FUNRUN_SANDBOX_RSS_BYTES` + les tmpfs (0,5 Gio d'index du direct + 16 Mio
+   de `/tmp`, comptés dans la mémoire du conteneur) + 256 Mio pour
+   l'orchestrateur. Par défaut : 4 × 2 Gio + 0,53 Gio + 0,25 Gio ≤ 9 Go (le serveur a
+   23 Go). Pour 2 comptes seulement : `FUNRUN_MAX_SANDBOXES=2` et
+   `FUNRUN_MEM_LIMIT=6g`. funrun vérifie
+   cette règle au démarrage (il lit `memory.max` de son cgroup) et **refuse de
+   démarrer** si elle est fausse (journal `fatal` avec la valeur à changer).
+   Le compose pose `oom_score_adj: -900` sur le conteneur et chaque sandbox
+   remonte le sien à 1000 : si la mémoire manque quand même, le noyau tue une
+   sandbox, jamais l'orchestrateur. `python3 scripts/test-deployment.py`
+   vérifie la même règle pour les valeurs par défaut.
 
    Le volume de données `funrun-data` (base SQLite `/data/funrun/funrun.sqlite`)
-   est créé par le compose ; rien à préparer. **Jamais**
+   est créé par le compose ; rien à préparer. `FUNRUN_VERSION` (affichée sur
+   la page admin) est posée par le compose à partir de `FUNRUN_SHA` : rien à
+   régler. **Jamais**
    `FUNRUN_ALLOW_WEAK_ISOLATION=1` en production.
+
+   Réglages internes, **à laisser vides en production** : `FUNRUN_SANDBOX_UID_BASE`
+   et `FUNRUN_SANDBOX_UID_COUNT` (plage d'utilisateurs des sandboxes ; le
+   nombre doit dépasser 2 × `FUNRUN_MAX_SANDBOXES`), `FUNRUN_CGROUP_ROOT`
+   (`off` retire la limite mémoire par sandbox), `FUNRUN_SANDBOX_LOG`
+   (journaux de débogage des sandboxes, relayé tel quel).
+
+   **Stockage utilisateur** (`ctx.storage`) : même volume, dossier
+   `/data/funrun/storage` (créé au démarrage, mode 0700, lisible par
+   l'orchestrateur seul ; les sandboxes n'y ont jamais accès). Il contient un
+   index SQLite (`index.sqlite`) et un fichier par objet. Accessible aussi par
+   HTTP via la passerelle (`/v1/functions/storage/*`, envois de 64 MiB au plus,
+   relayés par morceaux de 1 Mo sans tout garder en mémoire). Capacité :
+   au pire 1,55 GiB par compte actif (1 GiB `short` + 500 MiB `long` + 50 MiB
+   `durable`), soit **155 GiB pour 100 comptes pleins**, dont 5 GiB qui ne
+   partent jamais d'eux-mêmes (`durable`, à sauvegarder avec le volume) ; en pratique `short` se vide 24 h
+   après la dernière écriture. Le plafond `FUNRUN_STORAGE_DISK_CAP_GB`
+   (50 GiB par défaut, dont 5 GiB réservés à `durable` ; le disque entier du
+   serveur fait 200 Go, THP2 compris) et la place libre minimale
+   (`FUNRUN_STORAGE_MIN_FREE_GB`, 10 GiB) protègent le disque de l'hôte (qui
+   porte aussi THP2) : régler le plafond sur la place réellement libre. Pour un
+   volume dédié, monter un autre volume sur `/data/funrun/storage` (ou changer
+   `FUNRUN_STORAGE_DIR`). Suivi : `du -sh` du dossier sur l'hôte ; les
+   expirations sont supprimées toutes les 30 s.
 4. **Clé de vérification de la CI** (la même que pour « rust ») :
    réinstaller la nouvelle version de `scripts/coolify-service-status.sh` sous
    `/usr/local/bin/zyrk-deploy-status` (root, mode 755), puis changer la ligne
@@ -247,17 +356,110 @@ ne la déploie pas.
    `COOLIFY_FUNRUN_UUID` = UUID de l'étape 2. À partir de là, chaque push sur
    `main` qui touche funrun construit l'image, met `FUNRUN_SHA` et attend un
    conteneur `funrun-<uuid>` sain avec le bon SHA.
-6. **Merger la PR.** La CI construit et déploie funrun (après rust, gateway et
-   dashboard). Au démarrage, funrun lance `funrun-sandbox --probe` avec un vrai
+6. **Merger la PR.** La CI construit et déploie funrun **en premier**, puis
+   rust, la gateway et le dashboard. Au démarrage, funrun lance `funrun-sandbox --probe` avec un vrai
    utilisateur de sandbox ; **si l'isolation est incomplète, le service
    s'arrête** (journal `fatal`, conteneur jamais sain, déploiement CI en
    échec). Dans les journaux d'un démarrage réussi : `sandbox_users`,
    `memory_cap mode=cgroup`, `sandbox_probe` puis `listening 0.0.0.0:8790`.
-   Les étapes de déploiement s'enchaînent : **si rust, la gateway ou le
-   dashboard échoue, funrun n'est pas déployé**. Dans ce cas, corriger puis
-   relancer le job `deploy` (*Re-run failed jobs*), ou déployer funrun seul avec
-   `scripts/coolify-deploy.sh service <uuid funrun> <sha> FUNRUN_SHA`, et ne
-   passer à l'étape 7 qu'avec un conteneur funrun sain.
+   Les étapes de déploiement s'enchaînent : **si funrun échoue, rust, la
+   gateway et le dashboard ne sont pas déployés**. Dans ce cas, corriger puis
+   relancer le job `deploy` (*Re-run failed jobs*), et ne passer à l'étape 7
+   qu'avec un conteneur funrun sain.
+
+### Sécurité du conteneur funrun : root et `seccomp=unconfined`
+
+**Ce qui est en place.** L'orchestrateur tourne en uid 0 *dans* le conteneur,
+mais sans les pouvoirs de root : `cap_drop: ALL` puis seulement `SETUID`,
+`SETGID` (lancer chaque sandbox sous l'uid de son compte) et `KILL` (arrêter
+un sandbox bloqué), `no-new-privileges`, système de fichiers en lecture seule,
+profil AppArmor `funrun` (celui de Docker + `userns`), cgroup privé,
+`pids_limit`, mémoire et CPU plafonnés. Le code des clients ne tourne jamais
+dans l'orchestrateur : chaque sandbox prend un uid sans capacité, un
+namespace réseau vide, Landlock (lecture seule sur THP2) et **son propre
+filtre seccomp, bien plus strict que celui de Docker**, avant la première
+ligne de code client (`crates/funrun-sandbox/README.md`).
+
+**Pourquoi `seccomp=unconfined`.** Le profil seccomp par défaut de Docker
+refuse `unshare(CLONE_NEWUSER | CLONE_NEWNET)` aux processus sans
+`CAP_SYS_ADMIN` ; or chaque sandbox en a besoin pour son namespace réseau
+vide. Donner `CAP_SYS_ADMIN` serait bien pire. Pourquoi root : Docker ne donne
+aucune capacité à un `USER` non root (pas d'ensemble *ambient*) et
+`no-new-privileges` interdit les capacités de fichier ; un orchestrateur non
+root ne pourrait donc pas changer d'uid pour lancer les sandboxes.
+
+**Le compromis (risque restant).**
+
+- L'orchestrateur, `funrun-live-index` et chaque sandbox *avant* son propre
+  filtre n'ont **aucun filtre seccomp** : tous les appels système du noyau
+  leur sont ouverts (mais sans capacité, sous AppArmor). Une faille du noyau
+  atteignable sans privilège serait exploitable depuis l'orchestrateur s'il
+  était compromis. Le code client, lui, reste toujours derrière le filtre du
+  sandbox.
+- Un orchestrateur compromis (il n'écoute que la gateway, sur le réseau
+  interne, avec `FUNCTIONS_TOKEN`) est uid 0 avec `SETUID` : il peut lire la
+  base `funrun.sqlite` et le stockage de **tous** les comptes, et prendre
+  l'uid de n'importe quel sandbox. Il ne peut ni monter, ni charger de module,
+  ni sortir du conteneur sans une faille du noyau.
+
+**Proposition : un profil seccomp sur mesure (pas encore appliqué).** Partir
+du profil par défaut de Docker *de la version du démon de Contabo* et y
+ajouter seulement `unshare` (et `clone`/`clone3` avec `CLONE_NEWUSER` et
+`CLONE_NEWNET`) sans condition de capacité. Tout le reste du profil Docker
+reste bloqué pour l'orchestrateur. Étapes, sur une machine de test d'abord :
+
+1. Récupérer le profil de la version du démon (`docker version`) :
+   `https://raw.githubusercontent.com/moby/profiles/<version>/seccomp/default.json`
+   (ou `moby/moby`, `profiles/seccomp/default.json`, au tag de la version).
+2. Dans `syscalls`, ajouter une entrée
+   `{"names": ["unshare", "setns"], "action": "SCMP_ACT_ALLOW"}` et retirer
+   `unshare` des entrées conditionnées par `CAP_SYS_ADMIN` ; pour `clone`,
+   enlever le masque qui refuse `CLONE_NEWUSER|CLONE_NEWNET` (`clone3` est
+   déjà renvoyé en `ENOSYS` par Docker, la glibc retombe sur `clone`).
+3. L'enregistrer dans le dépôt (`deploy/seccomp/funrun.json`), le copier sur
+   l'hôte (`/etc/docker/seccomp/funrun.json`, root, 644) et remplacer
+   `seccomp=unconfined` par `seccomp=/etc/docker/seccomp/funrun.json` dans le
+   compose (le chemin est lu sur l'hôte, au lancement du conteneur).
+4. Démarrer : funrun lance `funrun-sandbox --probe` et **refuse de démarrer**
+   si le namespace réseau, Landlock ou le filtre du sandbox manquent. Un
+   démarrage sain (`sandbox_probe` puis `listening`) valide le profil ; un
+   refus ne casse rien d'autre (remettre `seccomp=unconfined`).
+
+Pas appliqué dans cette mise en production : un profil faux empêche funrun
+de démarrer, et il doit suivre chaque mise à jour de Docker. À faire après la
+bascule, avec un essai sur une copie du compose.
+
+### Suivi de funrun (page admin « Fonctions »)
+
+`/admin/functions` du dashboard, réservée aux administrateurs. Elle ne lit
+rien dans la base Convex : tant qu'elle est ouverte et visible, elle appelle
+toutes les 15 s l'action Convex `funrun.snapshot`, qui interroge la gateway
+(`GET /internal/funrun/snapshot`, `FUNRUN_ADMIN_SECRET`), qui relaie
+`GET /admin/snapshot` de funrun (réseau interne, `FUNCTIONS_TOKEN`, sans
+en-tête de compte ; le proxy utilisateur n'y accède jamais). Coût Convex nul
+quand personne ne regarde, ~240 appels d'action par heure de consultation.
+
+funrun garde lui-même l'historique, borné : compteurs par compte et par jour
+(400 jours, table `measurements`, dont les issues : réussies, erreur du
+programme, CPU, lecture, durée, mémoire, sandbox, annulées, budget, autres
+limites, panne interne, refus pour file pleine), tendance par tranches de
+5 min (48 h), 200 derniers échecs des programmes, échecs dus au service et
+incidents (trois listes séparées), 100 derniers
+démarrages (avec arrêt propre ou non). Écrits environ chaque minute et à
+l'arrêt. Chaque incident est aussi dans les journaux (`execution_failed`,
+`sandbox_crashed`, `sandbox_memory_limit`, `sandbox_killed`,
+`live_index_restart`, `store_error`…, une répétition au plus par minute).
+**Aucune alerte automatique** : un funrun ou une gateway arrêté s'affiche en
+rouge sur la page (« funrun injoignable » / « gateway injoignable », avec
+l'heure de la dernière réponse), les coupures passées dans « Redémarrages » et
+les trous de la courbe 24 h.
+
+Pour l'activer : `npx convex env set GATEWAY_URL https://api.…`, puis un
+secret propre à cette page, posé des deux côtés avec la même valeur :
+`FUNRUN_ADMIN_SECRET` (`openssl rand -hex 32`) dans les variables de la
+gateway (Coolify) et `npx convex env set FUNRUN_ADMIN_SECRET …`. Délais : la
+gateway attend funrun 2 s (connexion) + 4 s (réponse), l'action Convex attend
+la gateway 10 s.
 
 ### Bascule, après un déploiement funrun sain
 
@@ -310,11 +512,10 @@ les demandes de réparation déjà enregistrées pour éviter un second import.
 Chaque reprise recherche les trous internes et reconstruit les préparations non
 publiées. L'image utilise glibc pour éviter la contention mémoire observée avec musl.
 
-La fusion des courbes réutilise directement les agrégats lorsque les minutes
-importées ne chevauchent aucune minute de la même série pool/devise. Elle ne relit
-les anciens blocs que si l'insertion au milieu de la journée crée un chevauchement
-qui impose de reconstruire l'ordre fournisseur, avant la transaction d'écriture
-SQLite. Une publication échouée remet `addrs.bin` à sa longueur
+Chaque heure a ses propres lignes `token_days` (une par token) : combler un
+trou au milieu d'une journée insère ses lignes sans relire les anciens blocs,
+et les lecteurs fusionnent les bougies dans l'ordre des heures, qui est l'ordre
+fournisseur. Une publication de clés échouée remet `addrs.bin` à sa longueur
 validée ; une archive préparée est conservée pendant une attente de verrou
 SQLite, sans nouveau téléchargement. Au redémarrage, les données d'adresses non
 validées d'une ancienne version sont également tronquées à l'état de l'index.
@@ -333,9 +534,11 @@ L'image crée `/data` pour l'UID 10001 : le volume nommé hérite de ce
 propriétaire à sa création.
 
 `token-api run --thp2 /data/thp2` ne prend ni `--data` ni `--retention-days`,
-et aucun RPC. La rétention (30 jours par défaut, fichier `live/retention_days`
-du volume) et la suppression des signatures après 2 h sont gérées uniquement
-par le processus de conversion. Ne jamais lancer deux `thp2-live` sur le même
+et aucun RPC. La rétention (30 jours par défaut, 60 jours au plus : une valeur plus grande
+de `live/retention_days` est ramenée à 60 ; fichier `live/retention_days` du
+volume), la suppression des signatures après 2 h, des
+journaux scellés après 2 h et des restes de `tmp/` sont gérées uniquement par
+le processus de conversion. Ne jamais lancer deux `thp2-live` sur le même
 volume ou deux connexions WSS PumpAPI depuis la même IP. `materialize` est une
 commande interne supervisée ; ne pas la lancer indépendamment du collecteur.
 
@@ -366,6 +569,331 @@ Aucun fichier THP2 ni schéma du collecteur n’est modifié. Le lecteur refuse 
 format autre que THP2 ou une version d’index inconnue. Une restauration de
 l’ancienne image seule ne restaure pas les garanties du contrat 1 : restaurer
 ensemble l’ancienne gateway, sa configuration RPC et la sauvegarde de service.
+
+### Bascule vers le stockage v2 (`wallets.t2`)
+
+Cette PR ne fait **aucune** de ces opérations sur le serveur. Les commandes
+`history2` se lancent dans un conteneur de l'image Rust **neuve** qui monte le
+volume en écriture, par exemple :
+
+```sh
+V=<uuid>_thp2-data          # docker volume ls | grep thp2-data
+IMG=ghcr.io/johannc-dev/token-history-rust:<sha-neuf>
+run() { docker run --rm -v "$V":/data --user 10001 "$IMG" history2 "$@"; }
+sh_() { docker run --rm -v "$V":/data --user 10001 alpine sh -c "$1"; }
+```
+
+Durées : mesurées en local sur 24 vraies heures copiées de la prod et sur un
+index à l'échelle de la prod (détails dans
+[WALLET_READ_COST.md § 9](WALLET_READ_COST.md#9-résultats-de-la-refonte)), puis
+extrapolées à 729 heures avec une prod 1,3 fois plus lente.
+
+**Ce que tous les clients voient** : à la bascule, tout curseur de liste déjà
+remis expire (`409 cursor_expired`), car le format de la révision des heures
+change ; un curseur expire encore une fois quand `upgrade-hours` redécoupe son
+heure (étape 2). Les clients recommencent la pagination, comme après une
+réparation.
+
+0. **Avant le déploiement.**
+   - **Vérifier la rétention** : le nouveau binaire garde 30 jours par défaut,
+     comme la prod aujourd'hui. Un fichier `live/retention_days` resté à une
+     autre valeur la remplace (plafonnée à 60) : le lire, et le remettre à 30
+     s'il dit autre chose, sinon un rattrapage d'archives démarrerait en
+     concurrence avec l'étape 2.
+     `sh_ 'cat /data/thp2/live/retention_days 2>/dev/null; echo 30 > /data/thp2/live/retention_days'`.
+   - **Sauvegarder l'index version 0**, collecteur arrêté (arrêter `thp2-live`
+     dans Coolify ; l'API peut tourner) :
+     `sh_ 'apk add -q sqlite >/dev/null; sqlite3 /data/thp2/index.sqlite ".backup /data/index-v0.sqlite"'`.
+     Il faut l'espace de l'index (≈ 16,5 Go). C'est la seule voie de retour
+     arrière : voir l'étape 1.
+   *Interruption* : sans effet ; une sauvegarde interrompue est à refaire.
+1. **Déployer funrun, puis l'image Rust** (compose `rust` : `thp2-live`,
+   `token-api`, `thp2-order`), dans cet ordre (voir « Ordre des
+   déploiements » plus bas). Le nouveau funrun lit le même volume : avant la
+   mise à niveau de l'index, ses lectures répondent `history_unavailable`
+   (quelques minutes). L'ancien funrun, lui, ne sait lire ni l'index
+   version 1 ni `wallets.t2` version 3 : il ne doit jamais tourner face au
+   nouveau collecteur. Au démarrage, `thp2-live`
+   passe l'index en version 1 en **une transaction de 20 à 40 s** (colonne
+   `hours.blocks_file`, `token_days` recopié avec `hod = -1`) : pendant ce
+   temps l'API répond `503 storage_busy` et les clients réessaient. **Espace
+   temporaire : ≈ 4 Go libres** (la copie de `token_days`, ≈ 1,75 Go, plus son
+   journal ; l'index ne rétrécit qu'à l'étape 4). Il vide ensuite `tmp/`,
+   puis scelle les heures suivantes avec leur `wallets.t2`. Vérifier dans les
+   journaux de `thp2-live` : `tmp_bytes_freed` au démarrage, puis `"sealed"`
+   avec `wallet_file_bytes` et `index_seconds`. Tant que l'étape 2 n'est pas
+   faite, les lectures wallet des anciennes heures parcourent tous les blocs
+   de l'heure : résultats justes, mais lents (`429 query_work_limit` possible
+   sur plusieurs heures).
+   *Interruption* : la mise à niveau est une seule transaction ; interrompue,
+   elle est annulée et refaite au démarrage suivant.
+   *Retour arrière* (jusqu'à l'étape 4 seulement) : arrêter `thp2-live`,
+   remettre la sauvegarde
+   (`sh_ 'cp /data/index-v0.sqlite /data/thp2/index.sqlite'`), redéployer
+   l'ancienne image. Les fichiers `blocks.t2` des anciennes heures sont
+   intacts jusqu'à l'étape 4, **sauf ceux des heures déjà redécoupées par
+   l'étape 2**, qui pointent vers le nouveau fichier : ne revenir en arrière
+   qu'avant l'étape 2, ou accepter de réimporter ces heures depuis leurs
+   archives (`remove-hours` avec l'ancienne image). Les heures scellées par la
+   nouvelle image ne sont pas dans la sauvegarde : l'ancien collecteur les
+   réimporte depuis les archives (ses dossiers sont écrasés). La recompression
+   (P4) ne démarre qu'après l'étape 4.
+2. **Mettre toutes les heures au format v2** — une lecture de chaque heure :
+   blocs redécoupés à 2 048 lignes au plus (zstd 19 pour les heures de plus de
+   48 h), `wallets.t2` construit, y compris pour les heures du 10 au 24 octobre
+   que `wallet_trades` n'a jamais couvertes. Collecteur et API en marche :
+   `run upgrade-hours /data/thp2 --workers 2` (`build-wallet-files` est le même
+   nom). Lectures courtes de l'index, un commit court par heure redécoupée,
+   fichiers écrits puis renommés, priorité CPU et E/S basse, une seule
+   commande à la fois (verrou `live/build-wallet-files.lock`).
+   **Durée : ≈ 9 h 30 avec `--workers 2`** pour 729 heures (72 s de CPU par
+   heure mesurées, × 1,3 ; ≈ 4 h 45 avec 4 workers si quatre cœurs sont
+   libres), ≈ 220 Mo de RAM par worker. **Espace : ≈ +24 Go** (≈ 37 Mo de
+   `wallets.t2` par heure depuis que les copies gardent réserves, frais et
+   signataire, blocs −3,5 %) ; prévoir ≥ 28 Go libres. Les `wallets.t2` de
+   version 2 (avant ces champs) sont ignorés à la lecture et refaits par cette
+   même passe : ne pas lancer l'étape 2 avec une image plus ancienne.
+   L'ordre on-chain (`order.t2`) n'est pas touché par cette passe : il reste
+   valable (les lignes gardent leur numéro). Pendant la réécriture d'une heure, ses
+   deux fichiers de blocs coexistent : ≈ 2 × 40 Mo par worker en plus.
+   *Interruption* (Ctrl-C, redémarrage) : relancer la même commande ; les
+   heures faites sont sautées (plus aucun bloc au-dessus de 2 048 lignes et un
+   `wallets.t2` courant), une heure interrompue avant son commit est refaite
+   depuis son ancien fichier, qui n'est supprimé qu'après le commit ; les
+   temporaires d'une passe tuée sont nettoyés au démarrage suivant du
+   collecteur. Une heure en erreur est journalisée (`upgrade_error`) et
+   comptée dans `failed` ; la passe continue.
+3. **Vérifier.** Relancer la commande : `"hours_cut": 0`, `"built": 0`,
+   `"hours_remaining": 0`, `"failed": []`. Puis `run top /data/thp2` (liste de
+   wallets) et une page `/internal/v1/wallets/<w>/operations` d'un bot sur 24 h :
+   `workCost` montre `walletFileHours` > 0 et peu de `blocksRead`. Facultatif,
+   sur quelques heures : `history2 verify` (contrôle complet, long).
+   *Interruption* : sans effet.
+4. **Retirer les anciennes tables et compacter l'index**, collecteur arrêté
+   (l'API peut tourner) : arrêter `thp2-live` dans Coolify, puis
+   `run drop-wallet-tables /data/thp2`, puis redémarrer `thp2-live`. La
+   commande refuse de tourner si le collecteur tient ses verrous, si une heure
+   n'est pas passée par l'étape 2, si un `index.sqlite-journal` existe (écriture
+   du collecteur à récupérer : le démarrer une fois puis l'arrêter), ou si
+   l'espace libre ne couvre pas la copie : **prévoir ≥ 5 Go libres** (la
+   copie compacte des tables gardées, ≈ 3,5 Go, plus son journal ; la
+   commande vérifie l'estimation exacte avant d'écrire). Elle écrit
+   `index.sqlite.compact` sous une transaction de lecture, vérifie les comptes
+   de lignes et `quick_check`, puis la renomme sur `index.sqlite`. **Durée : 1
+   à 2 min** (38,7 s mesurées à l'échelle de la prod). Les lecteurs ne sont
+   jamais bloqués : l'API sert l'ancien index, puis la copie. Une connexion
+   encore ouverte sur l'ancien fichier continue de le lire (tous les lecteurs
+   sont en lecture seule et ne créent jamais de journal ; le pool de funrun
+   rouvre les connexions dont l'inode a changé, `token-api` ouvre une
+   connexion par requête) ; le seul écrivain, le collecteur, est arrêté, et
+   aucun journal ne peut exister au moment du renommage. Collecteur arrêté,
+   rien n'est collecté : la coupure est enregistrée comme trou au redémarrage
+   et réparée par l'archive de l'heure, comme à toute mise à jour.
+   *Interruption* : sur toute erreur ou à l'arrêt du processus avant le
+   renommage, l'ancien index reste en place et intact ; la copie est supprimée
+   (ou le sera par la relance). Le renommage est atomique. Après cette étape,
+   la sauvegarde de l'étape 0 ne sert plus et peut être supprimée
+   (`sh_ 'rm /data/index-v0.sqlite'`).
+   Ensuite `thp2-live` reprend et la recompression des heures de plus de
+   48 h qui ne le sont pas encore commence (une heure par passe quand il est à
+   jour ; après l'étape 2 il ne reste que les heures récentes). *Interruption
+   de la recompression* : un fichier temporaire, ou l'ancien fichier de blocs
+   resté après le commit, sont retirés au démarrage suivant ; si le fichier
+   que l'index désigne manquait (perte de courant), rien n'est supprimé et
+   l'heure est repointée vers l'autre fichier quand il contient ses blocs
+   (`"hours_relocated"`), sinon un incident est journalisé (`"incident"`).
+5. **Plus tard, si besoin : passer à 60 jours** (le maximum prévu) :
+   `sh_ 'echo 60 > /data/thp2/live/retention_days'`. Le materializer rattrape
+   alors les archives des 30 jours manquants, des plus récentes aux plus
+   anciennes, avec leurs `wallets.t2`. **Pendant ce rattrapage, les heures
+   live ne sont pas scellées** (la file des archives passe d'abord) : leurs
+   journaux restent servis depuis `live/`, mais au-delà des 6 heures ouvertes
+   les plus récentes (`MAX_OPEN_HOURS`), les plus anciennes ne sont plus
+   servies (couverture incomplète) jusqu'à la fin du rattrapage. À ≈ 150 à
+   175 s de préparation par heure d'archive et par worker (scellement mesuré
+   × 1,3), 5 workers mettent ≈ 7 h pour 720 heures : le faire en période
+   creuse, ou par paliers (`echo 45`, puis `60`) pour borner chaque attente.
+   `thp2-order` contrôle ensuite la finalité de ces heures (quelques
+   minutes). Rien de
+   cela n'est nécessaire à la bascule, qui reste à 30 jours.
+   *Interruption* : reprise automatique au redémarrage.
+6. **Supprimer les restes du 7 octobre dans `tmp/`** (4,0 Go). Le premier
+   démarrage de l'étape 1 les a déjà supprimés (`tmp/` est vidé au
+   démarrage du materializer) : vérifier avec `sh_ 'du -sh /data/thp2/tmp'`.
+   S'il en reste (ancienne image redéployée entre-temps), les supprimer
+   collecteur arrêté : `sh_ 'rm -rf /data/thp2/tmp/2026-10-07-*'`.
+   *Interruption* : sans effet.
+
+Espace attendu : −10 Go de journaux scellés dans les 2 h qui suivent l'étape 1,
+−4 Go de `tmp/` au démarrage, +16,5 Go de sauvegarde (étape 0, rendus à
+l'étape 4), +17 Go à l'étape 2, −13 Go environ à l'étape 4, puis la
+croissance vers ≈ 55 Go à 30 jours (≈ 110 Go si la rétention passe un jour à
+60 jours, le maximum ; WALLET_READ_COST.md § 9.6).
+
+### Ordre on-chain (`order.t2`)
+
+Service `thp2-order` du compose `rust` :
+`nice -n 10 history2 order-hours /data/thp2 --loop 60`. **Par défaut il ne
+fait que le contrôle de finalité** (`ORDER_SOURCE` vide = `finality`) : pour
+chaque heure, `getBlocks` sur des RPC publics gratuits (`ORDER_RPC_URLS`, par
+défaut PublicNode puis `api.mainnet-beta.solana.com`) donne les slots qui ont
+un bloc finalisé ; les lignes des autres slots sont marquées `notFinalized`
+(trades fantômes), les autres gardent l'ordre du fournisseur. Une ou deux
+à dix requêtes par heure : le rattrapage prend **quelques minutes pour les
+3 derniers jours, ≈ 10 à 12 h pour les 30 jours** (mesuré le 10 novembre : les ~3 derniers jours sont chez PublicNode, une
+requête par heure, quelques secondes ; plus vieux, seul le RPC public de
+Solana répond, par paquets de 1 000 slots, ≈ 1 min par heure), ≈ 10 Mo de réseau. L'ordre complet SQD (décrit ci-dessous) ne tourne
+qu'avec `ORDER_SOURCE=sqd` ; la réception de nos propres shreds
+(`feat/order-own-shreds`) est en pause, gardée pour plus tard. Même image et même
+volume `thp2-data` que `thp2-live`, **monté en lecture seule**, plus le seul
+sous-dossier `thp2/order` du volume monté par-dessus en écriture (`subpath`
+de Compose : Docker Engine ≥ 26, Compose ≥ 2.26) ; conteneur `read_only`,
+`depends_on: thp2-live`, `restart: unless-stopped`, `stop_grace_period: 30s`,
+pas de healthcheck (comme `thp2-live`). Il n'écrit donc que
+`order/<heure>/order.t2` (nom temporaire, synchronisé, renommé, puis
+revérifié contre la ligne `hours`), sous son propre verrou
+`order/order-hours.lock`. Les lecteurs (token-api, funrun, `upgrade-hours`)
+lisent `order/<heure>/order.t2`, et encore `hours/<heure>/order.t2` s'il
+n'y a que celui-là (fichiers écrits avant ce changement). `thp2-live` crée
+`/data/thp2/order` dès son démarrage et supprime l'ordre des heures qu'il
+retire (rétention, `remove-hours`, nouveau scellement) ; son balayage de
+démarrage retire les dossiers `order/<heure>` d'heures disparues.
+Détail : [ORDER.md](ORDER.md#bascule-en-prod).
+
+**Avant le premier déploiement qui contient `order/`** : Docker refuse un
+`subpath` qui n'existe pas encore. `thp2-live` le crée au démarrage, mais
+`thp2-order` peut être créé avant : le créer une fois à la main,
+`docker run --rm -v 6u5xevgcihosduqswjogl2jl_thp2-data:/data alpine mkdir -p /data/thp2/order`
+(ou relancer le déploiement s'il a échoué sur ce point).
+
+**Avant le premier déploiement qui contient ce service**, réinstaller
+`scripts/coolify-service-status.sh` sur Contabo sous
+`/usr/local/bin/zyrk-deploy-status` (root, mode 755) : sa liste de conteneurs
+« rust » inclut maintenant `thp2-order`. Avec l'ancien script, la vérification
+CI ne voit jamais `thp2-order` (`scripts/coolify-deploy.py` l'attend dans
+`SERVICES`) et le déploiement rust échoue par délai dépassé, sans rien casser.
+La nouvelle version du script est compatible avec l'ancien compose (un
+conteneur absent n'est pas listé).
+
+- **Réseau, mode finalité (défaut)** : sortie HTTPS vers
+  `solana-rpc.publicnode.com` et `api.mainnet-beta.solana.com`, ≈ 10 Mo en
+  tout. Pause de 250 ms entre requêtes, RPC suivant en cas d'erreur ou de
+  surcharge, jamais un slot déclaré sauté avant que le RPC le dise finalisé
+  (`getSlot` finalisé ≥ fin de la plage + 75 slots).
+- **Réseau, mode SQD (optionnel)** : sortie HTTPS vers `portal.sqd.dev`
+  (portail SQD public, sans clé ; offre gratuite non commerciale selon sa page
+  de tarifs). Mesuré le 10 novembre : 0,86 à 1,04 Go lus par heure de données
+  (heures du 7 novembre, 13 h à 15 h ; l'ancienne mesure de 480 Mo date d'une
+  heure plus calme). Compter **≈ 1 Go par heure : ≈ 720 Go pour le
+  rattrapage des 30 jours de la bascule**, puis ≈ 24 Go par jour.
+- **Mémoire** : ~400 Mo mesurés ; plafond `mem_limit: 1g`.
+- **CPU** : `cpus: 1.0` et `nice -n 10` : le rattrapage ne prend jamais plus
+  d'un cœur et cède la priorité à `thp2-live` et `token-api`. Le travail est
+  surtout réseau (portail limité à 20 requêtes/10 s) ; un plafond plus haut
+  n'accélérerait guère.
+- **Premier rattrapage (mode SQD seulement)** : les heures récentes d'abord (une heure scellée est
+  ordonnée ~5 min après son scellement), puis les anciennes : ~2,5 jours pour
+  30 jours de données à 3 connexions (la rétention de la prod : c'est le
+  rattrapage de la bascule), ~5 jours pour 60 jours. Pendant ce
+  temps, l'API sert `flags: ["unknownNotCovered"]` pour les heures pas encore
+  ordonnées ([API.md](API.md#ordre-on-chain)).
+- **Journaux** : une ligne JSON par heure ordonnée (`known`, `no_match`,
+  `chain_trades_unmatched`, octets) ; une heure en erreur est journalisée et
+  reprise à la passe suivante (60 s).
+
+Cohabitation, vérifiée dans le code :
+
+- `thp2-live` (scellement, réparation) supprime `order.t2` de l'heure qu'il
+  réécrit ; un `order.t2` calculé pendant ce temps porte l'ancienne
+  `order_revision` : les lecteurs l'ignorent et `order-hours` le refait à sa
+  passe suivante. Un fichier écrit après une suppression d'heure est retiré par
+  `order-hours` lui-même (revérification après le renommage).
+- La rétention de `thp2-live` supprime le répertoire de l'heure, `order.t2`
+  compris (testé). `order.t2.tmp` abandonné (arrêt pendant l'écriture) est
+  balayé avec les autres temporaires de plus d'une heure.
+- `upgrade-hours` (redécoupage, recompression) ne change ni les lignes ni
+  leur numéro : `order.t2` reste valable ; aucun fichier commun, aucun verrou
+  partagé nécessaire.
+- Un redéploiement du compose redémarre `thp2-order` : il reprend où il en
+  était (les heures sans `order.t2` courant).
+- **Ne pas lancer `history2 order-hours` à la main pendant que `thp2-order`
+  tourne** : la commande prend le même verrou (`order/order-hours.lock`) et
+  s'arrête aussitôt en erreur. Pour recalculer une heure (`--force`,
+  `--hours`), arrêter d'abord `thp2-order` dans Coolify, puis le redémarrer.
+
+### Ordre des déploiements
+
+**funrun avant rust**, à chaque déploiement qui change le format du magasin
+(cette bascule : index version 1, `wallets.t2` version 3, événements de pool
+dans la séquence de publication). Un funrun récent face à un magasin ancien
+répond `history_unavailable` et sait lire les pages sans `scannedSeq` ; un
+funrun ancien face au nouveau collecteur échoue sur ses fichiers (ou, pour les
+abonnements, voit les numéros des événements de pool comme des trous). La CI
+déploie donc funrun d'abord, et l'étape rust ne part pas si celle de funrun
+échoue (`.github/workflows/ci.yml`, job `deploy`). Si
+`COOLIFY_FUNRUN_UUID` n'est pas défini, le job `deploy` refuse de partir (rien
+n'est déployé) : un déploiement de funrun à la main pendant que la CI déploie
+rust juste après n'est pas possible à temps. Sans la variable, il faut soit la
+poser, soit passer `DEPLOY_ENABLED=false`, déployer funrun à la main, puis
+rust (`docs/RELEASE_GUIDE.md`, A9).
+
+### Noms des tokens (`tokens.t2`)
+
+Depuis cette version, `name`, `symbol` et `uri` restent dans le journal de
+l'heure ouverte (≈ +8 % de journal : +18 Mo par heure mesurés, quelques
+heures de journaux gardées) et le scellement les range dans
+`hours/<heure>/tokens.t2` (≈ 540 Ko par heure : ≈ 0,4 Go à 30 jours,
+0,8 Go à 60). Live, import d'archives et réparations passent tous par le
+scellement ; `upgrade-hours` ne touche pas ce fichier (il ne dépend pas de la
+découpe des blocs) ; la rétention le supprime avec son heure.
+
+**Les heures déjà en prod n'ont pas les noms** (ils étaient jetés à
+l'import). Pour les retrouver sans rien réécrire d'autre, après le
+déploiement : `run names-from-archives /data/thp2` (les heures les plus
+récentes d'abord ; `--hours`, `--max-hours`, `--force`). Elle télécharge
+l'archive PumpAPI de chaque heure (≈ 600 Mo, supprimée aussitôt, dans
+`tmp/names/`), en tire les noms et écrit le seul `tokens.t2` : moins de 2 min de calcul
+par heure mesurées ici, plus le téléchargement, ≈ 720 heures et ≈ 430 Go téléchargés pour 30 jours. Une
+heure sans archive publiée est sautée. Sans cette commande, les noms
+n'apparaissent qu'au fil des nouvelles heures (un token qui trade encore les
+retrouve dès sa prochaine heure scellée).
+
+### Heures construites depuis les archives PumpAPI
+
+En prod, 637 heures viennent des archives `replay.pumpapi.io` (du 11 octobre
+au 5 novembre, puis les heures réparées ; `source-report.json` de l'heure :
+`"source": "https://replay.pumpapi.io/…"`). **Aucune reconstruction n'est
+nécessaire** : l'import des archives et le direct passent par la même
+projection (filtre `pump`/`pump-amm`, `OMIT_V2`) et le même scellement, donc
+mêmes lignes (événements de pool et distributions de frais compris) et mêmes
+champs dans les blocs. L'étape 2 (`upgrade-hours`) leur construit leur
+`wallets.t2` version 3 comme aux autres heures. Mesuré le 10 novembre sur
+l'heure d'archive 2026-11-06 22 h comparée aux heures directes de 21 h et
+23 h, lues avec `with_events` : réserves, réserves virtuelles, frais,
+signataire, priority fee, `creatorFeeAddress`, cashback, mayhem et les cinq
+sortes d'événements ont la même couverture (à la variation d'une heure à
+l'autre près). Test : `an_archive_hour_keeps_the_market_fields_and_events_of_the_live_path`.
+
+Différences qui viennent des fichiers du fournisseur, qu'une reconstruction
+ne changerait pas :
+
+- avant le **29 octobre entre 18 h et 21 h UTC**, les archives n'ont ni
+  `solRouteFeeRate`, ni `priceSol`, ni `priceUsd`, ni `quotePriceUsd` :
+  `route_fee_bps`, `price_sol`, `price_usd` sont `NaN` sur ces heures (le
+  `price` brut et les autres champs de marché sont là) ;
+- une archive n'a pas d'heure de réception du collecteur (`_receivedMs`) :
+  `received_ms` est `NaN`. Le fournisseur donne `localTimestamp` (sa propre
+  réception), gardé dans les blocs mais lu par personne.
+
+`history2 order-hours` ordonne ces heures sans signature (`sigs.bin` est
+supprimé après 2 h) : mesuré sur 2026-11-06 22 h, 99,76 % des lignes jointes
+(975 932 sur 978 233 ; 2 296 sans clé : distributions de frais `creator`
+sans mint, que cette branche joint maintenant à leur événement on-chain), 99,9995 % des opérations achat/vente, 5 lignes sans
+correspondance, **5 min 33 par heure** (≈ 1 Go lu en flux depuis
+SQD, rien d'écrit à part `order.t2`, 1,2 Mo). Avec la rétention de 30 jours,
+le rattrapage complet couvrirait ~720 heures : ≈ 2,5 à 3 jours d'une seule
+commande `order-hours --source sqd` (`--fetchers 3`). Ce n'est plus fait à la
+bascule (mode finalité par défaut, ≈ 10 à 12 h en fond pour 30 jours).
 
 ### Sauvegarde et restauration
 

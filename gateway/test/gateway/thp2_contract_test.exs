@@ -67,6 +67,36 @@ defmodule Gateway.Thp2ContractTest do
     assert Plug.Conn.get_resp_header(conn, "cache-control") == ["no-store"]
   end
 
+  test "trade lists forward the chain order and market parameters, not unknown ones" do
+    Application.put_env(:gateway, :rust_req_options,
+      plug: fn conn ->
+        assert conn.query_params["order"] == "chain"
+        assert conn.query_params["market"] == "true"
+        refute Map.has_key?(conn.query_params, "other")
+
+        conn
+        |> Plug.Conn.put_resp_header("content-type", "application/json")
+        |> Plug.Conn.put_resp_header("x-contract-version", "3")
+        |> Plug.Conn.resp(200, Jason.encode!(%{items: [], sort: "chain_within_hour"}))
+      end
+    )
+
+    mint = "78oUjGKTgHiFGqsKE4BiVdK6CPqB6nm7kZvWdpd2ka7E"
+
+    conn =
+      Plug.Test.conn(:get, "/")
+      |> Plug.Conn.put_private(:phoenix_format, "json")
+      |> GatewayWeb.HistoryController.token_operations(%{
+        "mint" => mint,
+        "order" => "chain",
+        "market" => "true",
+        "other" => "x"
+      })
+
+    assert conn.status == 200
+    assert Jason.decode!(conn.resp_body)["sort"] == "chain_within_hour"
+  end
+
   test "a query work limit reaches the client as 429, not 502" do
     body = %{"error" => "query_work_limit", "detail" => %{"hint" => "narrow the window"}}
 

@@ -1036,7 +1036,7 @@ mod tests {
             let packed = zstd::stream::encode_all(raw.as_slice(), 1)?;
             fs::write(dir.join("blocks.t2"), &packed)?;
             db.execute(
-                "INSERT INTO hours VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?,?,?,?,?,?,?)",
                 params![hour, name, rows.len(), 1, packed.len(), 0, "{}"],
             )?;
             db.execute(

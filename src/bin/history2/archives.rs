@@ -26,7 +26,9 @@ impl Prepared {
         eprintln!(
             "{}",
             json!({"archive_prepared": prepared.result.name,
-            "rows": prepared.result.rows, "seconds": started.elapsed().as_secs_f64()})
+            "rows": prepared.result.rows, "seconds": started.elapsed().as_secs_f64(),
+            "wallet_file_seconds": prepared.result.wallet_file_seconds,
+            "wallet_file_bytes": prepared.result.wallet_file.bytes})
         );
         Ok(prepared)
     }
@@ -49,10 +51,16 @@ impl Prepared {
             if target.exists() {
                 fs::remove_dir_all(&target)?;
             }
-            fs::rename(self.stage.join("hours").join(name), target)?;
+            token_history::thp2::rename_durable(&self.stage.join("hours").join(name), &target)?;
             self.files_published = true;
         }
-        append_hour(dir, db, dict, persisted, &self.result)
+        let t = Instant::now();
+        append_hour(dir, db, dict, persisted, &self.result)?;
+        eprintln!(
+            "{}",
+            json!({"archive_published": name, "index_seconds": t.elapsed().as_secs_f64()})
+        );
+        Ok(())
     }
 }
 
@@ -159,6 +167,8 @@ pub(super) fn is_busy(error: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use funrun_proto::columns::{HistoryReader, HourBatch, ReadRequest, Scope, SideFilter};
+    use std::collections::BTreeSet;
     use std::sync::atomic::AtomicUsize;
 
     fn fixture(dir: &Path, hour: i64, dict: &Dict) -> Result<Prepared> {
@@ -167,7 +177,7 @@ mod tests {
             .join(hour_name(hour * HOUR_MS));
         let opts = Opts {
             block_rows: 512,
-            max_block_rows: 8192,
+            max_block_rows: MAX_BLOCK_ROWS,
             level: 1,
             sig_bytes: SIG,
             workers: 1,
@@ -250,8 +260,14 @@ mod tests {
                 bs58::encode([hour as u8; 32]).into_string()
             );
         }
-        let raw: Vec<u8> = db.query_row("SELECT curves FROM token_days", [], |r| r.get(0))?;
-        let curves = Curves::decode(&raw)?;
+        // A day's hour rows merged in hour order, as readers do.
+        let mut curves = Curves::default();
+        for raw in db
+            .prepare("SELECT curves FROM token_days ORDER BY day, hod")?
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+        {
+            curves.merge(Curves::decode(&raw?)?);
+        }
         let candle = curves
             .series
             .values()
@@ -443,6 +459,587 @@ mod tests {
         prepared.publish(dir.path(), &db, &dict, &mut persisted)?;
         let mut store = Store::open(dir.path())?;
         assert_eq!(store.block(499_992, 0)?.1.len(), 1);
+        Ok(())
+    }
+
+    /// Real provider lines of the archive 2026/11/06/22.jsonl.zst (one or two
+    /// of each row kind, with their line number): trades of both programs,
+    /// creations with and without initial buy, migrate, createPool, add,
+    /// remove, fee distributions, and a non-Pump row.
+    const ARCHIVE_SAMPLE: &str = include_str!("testdata/archive-2026-11-06-22.jsonl");
+    const SAMPLE_HOUR: i64 = 498_334;
+
+    fn sample() -> Vec<(u64, Value)> {
+        ARCHIVE_SAMPLE
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                (v["line"].as_u64().unwrap(), v["row"].clone())
+            })
+            .collect()
+    }
+
+    fn seal_rows(dir: &Path, hour: i64, rows: &[Value]) -> Result<()> {
+        let (db, dict, mut persisted) = open_rw(dir)?;
+        let opts = Opts {
+            block_rows: 4,
+            max_block_rows: MAX_BLOCK_ROWS,
+            level: 1,
+            sig_bytes: SIG,
+            workers: 1,
+            hours: usize::MAX,
+        };
+        let r = seal_hour(
+            dir,
+            &hour_name(hour * HOUR_MS),
+            json!({"key": "sample"}).to_string(),
+            Some(rows.len() as u64),
+            &opts,
+            &dict,
+            &mut |emit| {
+                for row in rows {
+                    emit(row.clone())?;
+                }
+                Ok(())
+            },
+        )?;
+        append_hour(dir, &db, &dict, &mut persisted, &r)?;
+        // Archive hours are old: their signatures go at once.
+        drop_old_sigs(dir, &db, 2, now_ms())?;
+        Ok(())
+    }
+
+    /// The rows the live collector would journal for the same events: same
+    /// pool filter and projection, provider line and reception time added.
+    fn as_live(rows: &[(u64, Value)]) -> Vec<Value> {
+        let mut line = 0u64;
+        rows.iter()
+            .filter(|(_, r)| matches!(r["pool"].as_str(), Some("pump" | "pump-amm")))
+            .map(|(_, r)| {
+                let mut r = r.clone();
+                let o = r.as_object_mut().unwrap();
+                token_history::pumpapi::project(o);
+                o.remove("localTimestamp");
+                let ts = o["timestamp"].as_i64().unwrap();
+                o.insert("_liveLine".into(), line.into());
+                o.insert("_receivedMs".into(), (ts + 40).into());
+                line += 1;
+                r
+            })
+            .collect()
+    }
+
+    fn stored_rows(dir: &Path, hour: i64) -> Result<Vec<Value>> {
+        let mut s = Store::open(dir)?;
+        let n: u32 =
+            s.db.query_row("SELECT blocks FROM hours WHERE hour=?1", [hour], |r| {
+                r.get(0)
+            })?;
+        let mut out = Vec::new();
+        for b in 0..n {
+            out.extend(s.block(hour, b)?.1.iter().cloned());
+        }
+        Ok(out)
+    }
+
+    /// Every row of a `with_events` read, addresses resolved, provenance
+    /// (line, reception time) left out.
+    /// The non-empty batches of a `with_events` read of the sample hour.
+    fn read_events(dir: &Path, scope: &Scope) -> Result<Vec<HourBatch>> {
+        let reader = history_columns::ColumnsReader::open(dir, history_columns::Live::Off)?;
+        let mut q = ReadRequest {
+            scope: scope.clone(),
+            since_ms: SAMPLE_HOUR * HOUR_MS,
+            until_ms: (SAMPLE_HOUR + 1) * HOUR_MS,
+            side: SideFilter::Any,
+            with_signatures: false,
+            allow_partial: true,
+            after_hour: None,
+            with_market: true,
+            with_events: true,
+            with_order: false,
+            with_tx: false,
+        };
+        let mut out = Vec::new();
+        while let Some(b) = reader.read_hour(&q).map_err(|e| anyhow::anyhow!("{e:?}"))? {
+            q.after_hour = Some(b.hour);
+            // Scopes with fee distributions only: empty batches.
+            if b.len > 0 {
+                assert_eq!(b.hour, SAMPLE_HOUR);
+                out.push(b);
+            }
+        }
+        Ok(out)
+    }
+
+    fn event_reads(dir: &Path, scopes: &[Scope]) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for scope in scopes {
+            for b in read_events(dir, scope)? {
+                let m = b.market.as_ref().context("market columns")?;
+                let a = |i: i32| (i >= 0).then(|| b.addresses[i as usize].clone());
+                for i in 0..b.len {
+                    out.push(format!(
+                    "{scope:?} {} {:?} op{} side{} proto{} {:?} {:?} {} {} {} {} {} {} {:?} {:?} {:?} {:?} {:?} {} {} {}",
+                    b.addresses[b.mint[i] as usize],
+                    a(b.trader[i]),
+                    b.op[i],
+                    b.side[i],
+                    b.protocol[i],
+                    a(b.pool[i]),
+                    b.time_ms[i],
+                    b.token_raw[i],
+                    b.quote_raw[i],
+                    m.token_reserve[i],
+                    m.quote_reserve[i],
+                    m.virtual_token_reserve[i],
+                    m.virtual_quote_reserve[i],
+                    m.pool_fee_bps[i].to_bits(),
+                    m.route_fee_bps[i].to_bits(),
+                    m.holder_rewards_bps[i].to_bits(),
+                    a(m.creator_fee_recipient[i]),
+                    a(m.signer[i]),
+                    m.priority_fee_raw[i],
+                    m.flags[i],
+                    m.event[i],
+                ));
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Names of every token of `hour` in `tokens.t2`: mint → (latest, creation).
+    fn names_of(dir: &Path, hour: i64) -> Result<BTreeMap<String, Value>> {
+        let hdir = dir.join("hours").join(hour_name(hour * HOUR_MS));
+        let f = token_history::token_meta::TokenFile::open(&hdir)?.context("tokens.t2")?;
+        Ok(f.all()?
+            .into_iter()
+            .map(|e| {
+                let n = |s: &token_history::token_meta::Seen| {
+                    json!([s.names.name, s.names.symbol, s.names.uri, s.time_ms, s.slot])
+                };
+                (
+                    e.mint.clone(),
+                    json!([n(&e.latest), e.creation.as_ref().map(n)]),
+                )
+            })
+            .collect())
+    }
+
+    #[test]
+    fn token_names_survive_the_archive_and_live_paths_and_upgrade_hours() -> Result<()> {
+        let rows = sample();
+        let archive: Vec<Value> = rows
+            .iter()
+            .filter_map(|(n, r)| project_archive(*n, r.clone()).unwrap())
+            .collect();
+        let live = as_live(&rows);
+        // The projections keep the names (the live journal serves them).
+        assert!(archive.iter().any(|r| r["name"] == "███"));
+        assert!(live.iter().any(|r| r["name"] == "LEMON "));
+        let (a, l) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        seal_rows(a.path(), SAMPLE_HOUR, &archive)?;
+        seal_rows(l.path(), SAMPLE_HOUR, &live)?;
+        // Blocks never hold them; `tokens.t2` does, the same for both paths.
+        for d in [a.path(), l.path()] {
+            for r in stored_rows(d, SAMPLE_HOUR)? {
+                for k in token_history::token_meta::FIELDS {
+                    assert!(r.get(k).is_none(), "{k} stored in {r}");
+                }
+            }
+        }
+        let names = names_of(a.path(), SAMPLE_HOUR)?;
+        assert_eq!(names, names_of(l.path(), SAMPLE_HOUR)?);
+        let with_names: BTreeSet<&str> = archive
+            .iter()
+            .filter(|r| r["name"].is_string())
+            .filter_map(|r| r["mint"].as_str())
+            .collect();
+        assert_eq!(
+            names.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            with_names
+        );
+        // Unicode and trailing spaces verbatim.
+        assert!(names.values().any(|v| v[0][0] == "███"));
+        assert!(names.values().any(|v| v[0][0] == "LEMON "));
+        // `upgrade-hours` re-cuts the blocks (3 rows each here): the file is untouched.
+        let path = a
+            .path()
+            .join("hours")
+            .join(hour_name(SAMPLE_HOUR * HOUR_MS));
+        let before = fs::read(path.join(token_history::token_meta::FILE))?;
+        maintenance::build_wallet_files(
+            a.path(),
+            &Args(
+                ["history2", "upgrade-hours", "x", "--max-block-rows", "3"]
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect(),
+            ),
+        )?;
+        let cut = Store::open(a.path())?.hour_files(SAMPLE_HOUR)?.unwrap();
+        assert!(
+            cut.blocks.len() > 4 && cut.blocks.iter().all(|b| b.rows <= 3),
+            "re-cut"
+        );
+        assert_eq!(
+            fs::read(path.join(token_history::token_meta::FILE))?,
+            before
+        );
+        // Read back by the HTTP totals: latest names, and the creation's.
+        let created = archive
+            .iter()
+            .find(|r| r["action"] == "create" && r["name"] == "███")
+            .unwrap();
+        let mint = created["mint"].as_str().unwrap();
+        let mut s = Store::open(a.path())?;
+        let t = token_history::serve::query::token_totals(&mut s, mint, &Default::default())?;
+        assert_eq!(t["metadata"]["name"], "███");
+        assert_eq!(t["metadata"]["symbol"], created["symbol"]);
+        assert_eq!(t["metadata"]["uri"], created["uri"]);
+        assert_eq!(t["metadata"]["namesTruncated"], false);
+        assert_eq!(t["metadata"]["source"], "sealed");
+        assert_eq!(t["creation"]["name"], "███");
+        Ok(())
+    }
+
+    #[test]
+    fn names_from_an_archive_file_equal_those_of_its_seal() -> Result<()> {
+        let rows = sample();
+        let d = tempfile::tempdir()?;
+        let archive: Vec<Value> = rows
+            .iter()
+            .filter_map(|(n, r)| project_archive(*n, r.clone()).unwrap())
+            .collect();
+        seal_rows(d.path(), SAMPLE_HOUR, &archive)?;
+        let sealed = names_of(d.path(), SAMPLE_HOUR)?;
+        // The same names rebuilt from the archive file alone (an hour
+        // sealed before names were kept): `names-from-archives`.
+        let part = d.path().join("hour.archive");
+        let mut text = Vec::new();
+        let mut next = 1;
+        for (n, r) in &rows {
+            while next < *n {
+                text.push(b'\n');
+                next += 1;
+            }
+            serde_json::to_writer(&mut text, r)?;
+            text.push(b'\n');
+            next += 1;
+        }
+        fs::write(&part, zstd::bulk::compress(&text, 3)?)?;
+        let hdir = d
+            .path()
+            .join("hours")
+            .join(hour_name(SAMPLE_HOUR * HOUR_MS));
+        fs::remove_file(hdir.join(token_history::token_meta::FILE))?;
+        let (tokens, bytes) = names_from_archive_file(&part, &hdir)?;
+        assert_eq!(tokens, sealed.len());
+        assert!(bytes > 0);
+        assert_eq!(names_of(d.path(), SAMPLE_HOUR)?, sealed);
+        Ok(())
+    }
+
+    #[test]
+    fn a_token_renamed_after_its_creation_reads_its_new_name() -> Result<()> {
+        let archive: Vec<Value> = sample()
+            .iter()
+            .filter_map(|(n, r)| project_archive(*n, r.clone()).unwrap())
+            .collect();
+        let created = archive
+            .iter()
+            .find(|r| r["action"] == "create" && r["name"] == "███")
+            .unwrap()
+            .clone();
+        let mint = created["mint"].as_str().unwrap().to_owned();
+        // An hour later, a row of the token under another name, and a
+        // name far beyond the limit.
+        let mut later = created.clone();
+        let o = later.as_object_mut().unwrap();
+        o.insert("action".into(), "buy".into());
+        o.insert("_archiveLine".into(), 1.into());
+        let ts = created["timestamp"].as_i64().unwrap() + HOUR_MS;
+        o.insert("timestamp".into(), ts.into());
+        o.insert("name".into(), "Renamed ✨".repeat(40).into());
+        o.insert("symbol".into(), "NEW".into());
+        token_history::token_meta::cap_row(o);
+        let d = tempfile::tempdir()?;
+        seal_rows(d.path(), SAMPLE_HOUR, &archive)?;
+        seal_rows(d.path(), SAMPLE_HOUR + 1, &[later])?;
+        let mut s = Store::open(d.path())?;
+        let t = token_history::serve::query::token_totals(&mut s, &mint, &Default::default())?;
+        let m = &t["metadata"];
+        let name = m["name"].as_str().unwrap();
+        assert!(name.starts_with("Renamed ✨"));
+        assert!(name.len() <= token_history::token_meta::NAME_MAX);
+        assert_eq!(m["symbol"], "NEW");
+        assert_eq!(m["namesTruncated"], true);
+        assert_eq!(m["namesAsOfMs"], ts);
+        // The creation keeps the name it was created with.
+        assert_eq!(t["creation"]["name"], "███");
+        assert_eq!(t["creation"]["symbol"], created["symbol"]);
+        Ok(())
+    }
+
+    #[test]
+    fn an_archive_hour_keeps_the_market_fields_and_events_of_the_live_path() -> Result<()> {
+        let rows = sample();
+        let archive: Vec<Value> = rows
+            .iter()
+            .filter_map(|(n, r)| project_archive(*n, r.clone()).unwrap())
+            .collect();
+        let live = as_live(&rows);
+        assert_eq!(archive.len(), rows.len() - 1, "only the non-Pump row goes");
+        let (a, l) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        seal_rows(a.path(), SAMPLE_HOUR, &archive)?;
+        seal_rows(l.path(), SAMPLE_HOUR, &live)?;
+
+        // Blocks: the same rows (fee distributions and events included) with
+        // the same fields, provenance and the provider's `localTimestamp` aside.
+        let (sa, sl) = (
+            stored_rows(a.path(), SAMPLE_HOUR)?,
+            stored_rows(l.path(), SAMPLE_HOUR)?,
+        );
+        assert_eq!(sa.len(), archive.len());
+        let keys = |v: &[Value]| -> Result<Vec<[u8; 32]>> {
+            let mut k: Vec<_> = v.iter().map(content_key).collect::<Result<_>>()?;
+            k.sort_unstable();
+            Ok(k)
+        };
+        assert_eq!(keys(&sa)?, keys(&sl)?);
+        let fees = sa
+            .iter()
+            .filter(|r| r["action"] == "distributeFees")
+            .count();
+        assert_eq!(fees, 4);
+        for r in &sa {
+            for f in [
+                "txSigner",
+                "priorityFee",
+                "block",
+                "_archiveLine",
+                "localTimestamp",
+            ] {
+                assert!(r.get(f).is_some(), "{f} missing in {r}");
+            }
+            assert!(r.get("signature").is_none(), "signatures dropped");
+        }
+
+        // Reads with events: token reads of every mint, wallet reads
+        // (wallets.t2) of every signer and trader, identical in both stores.
+        let mut scopes = BTreeSet::new();
+        for r in &archive {
+            // Creator fee distributions of the AMM name no mint.
+            if let Some(m) = r["mint"].as_str() {
+                scopes.insert(format!("t{m}"));
+            }
+            scopes.insert(format!("w{}", r["txSigner"].as_str().unwrap()));
+            for o in r["breakdown"].as_array().into_iter().flatten() {
+                scopes.insert(format!("w{}", o["trader"].as_str().unwrap()));
+            }
+        }
+        let scopes: Vec<Scope> = scopes
+            .into_iter()
+            .map(|s| match s.split_at(1) {
+                ("t", m) => Scope::Token(m.into()),
+                (_, w) => Scope::Wallet(w.into()),
+            })
+            .collect();
+        let (ra, rl) = (
+            event_reads(a.path(), &scopes)?,
+            event_reads(l.path(), &scopes)?,
+        );
+        assert_eq!(ra, rl);
+        // 18 trades and pool events, plus 2 fee distributions that name their mint.
+        assert_eq!(ra.len(), 20, "rows read by token and wallet scopes");
+        let store = Store::open(a.path())?;
+        let files = store.hour_files(SAMPLE_HOUR)?.unwrap();
+        assert!(wallet_file::current(&files, a.path())?.is_some());
+        // Every event kind and every market column is there.
+        let mut events = BTreeSet::new();
+        let mut set = [0usize; 8];
+        let tokens = scopes.iter().filter(|s| matches!(s, Scope::Token(_)));
+        let batches: Vec<HourBatch> = tokens
+            .map(|s| read_events(a.path(), s))
+            .collect::<Result<Vec<_>>>()?
+            .concat();
+        assert!(!batches.is_empty());
+        for b in &batches {
+            let m = b.market.as_ref().context("market columns")?;
+            for i in 0..b.len {
+                events.insert(m.event[i]);
+                assert!(b.received_ms[i].is_nan(), "no reception time in archives");
+                let f = m.flags[i];
+                for (k, s) in [
+                    f & 1 != 0,
+                    f & 2 != 0,
+                    !m.pool_fee_bps[i].is_nan(),
+                    !m.route_fee_bps[i].is_nan(),
+                    !m.holder_rewards_bps[i].is_nan(),
+                    m.creator_fee_recipient[i] >= 0,
+                    m.signer[i] >= 0,
+                    m.priority_fee_raw[i] != u64::MAX,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    set[k] += s as usize;
+                }
+            }
+        }
+        // Trades, the five pool events, holder and shareholder fee distributions.
+        assert_eq!(events, (0..=7).collect());
+        assert!(set.iter().all(|n| *n > 0), "{set:?}");
+        Ok(())
+    }
+
+    /// The chain of rows: each row its own transaction, numbered backwards
+    /// from its provider line, one event per buy/sell operation, or the row's
+    /// event.
+    struct Chain(Vec<token_history::order::ChainBlock>);
+    impl token_history::order::hour::BlockSource for Chain {
+        fn blocks(
+            &mut self,
+            from: u64,
+            to: u64,
+            f: &mut dyn FnMut(token_history::order::ChainBlock) -> Result<()>,
+        ) -> Result<()> {
+            for b in self.0.iter().filter(|b| (from..=to).contains(&b.slot)) {
+                f(b.clone())?;
+            }
+            Ok(())
+        }
+    }
+    fn chain(rows: &[Value]) -> Chain {
+        use token_history::order::{ChainBlock, ChainEvent, ChainTx, Kind, RowKeys, TradeKey};
+        let mut blocks: BTreeMap<u64, ChainBlock> = BTreeMap::new();
+        for r in rows {
+            let k = RowKeys::of(0, r);
+            let (Some(slot), Some(proto), Some(pool)) = (k.slot, k.proto, k.pool) else {
+                continue;
+            };
+            let tx = (3_000_000 - k.line) as u32;
+            let b = blocks.entry(slot).or_insert_with(|| ChainBlock {
+                slot,
+                time: 1_794_000_000 + slot as i64,
+                hash: String::new(),
+                parent_hash: String::new(),
+                txs: vec![],
+                events: vec![],
+            });
+            b.txs.push(ChainTx {
+                index: tx,
+                signature: None,
+                fee_payer: k.signer,
+            });
+            let mut event = |kind, user, trades| {
+                let ordinal = b.events.iter().filter(|e| e.tx == tx).count() as u16;
+                b.events.push(ChainEvent {
+                    tx,
+                    ordinal,
+                    kind,
+                    proto,
+                    pool,
+                    mint: k.mint,
+                    user,
+                    trades,
+                });
+            };
+            if k.ops.is_empty() {
+                event(k.kind.unwrap(), k.signer, vec![]);
+            }
+            for op in &k.ops {
+                event(
+                    Kind::Trade,
+                    op.trader,
+                    vec![TradeKey {
+                        side: op.side,
+                        tokens: vec![op.token],
+                        quotes: vec![op.quote],
+                    }],
+                );
+            }
+        }
+        Chain(blocks.into_values().collect())
+    }
+
+    #[test]
+    fn order_hours_orders_archive_hours_without_signatures_or_reception_times() -> Result<()> {
+        use funrun_proto::columns::order_flags;
+        use token_history::order::hour;
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let rows: Vec<Value> = sample()
+            .into_iter()
+            .filter_map(|(n, r)| project_archive(n, r).unwrap())
+            .collect();
+        // The previous archive hour ends in the first slot of this one: one
+        // trade of that slot, filed by the provider in the previous hour.
+        let mut prev = rows[0].clone();
+        assert_eq!(prev["block"], rows[1]["block"]);
+        prev["_archiveLine"] = 2_100_000.into();
+        prev["timestamp"] = (SAMPLE_HOUR * HOUR_MS - 1).into();
+        prev["breakdown"][0]["tokenAmount"] = 0.5.into();
+        prev["tokenAmount"] = 0.5.into();
+        seal_rows(d, SAMPLE_HOUR - 1, std::slice::from_ref(&prev))?;
+        seal_rows(d, SAMPLE_HOUR, &rows)?;
+        let store = Store::open(d)?;
+        for h in [SAMPLE_HOUR - 1, SAMPLE_HOUR] {
+            let row = token_history::thp2::hour_row(&store.db, h)?.unwrap();
+            assert_eq!(row.sig_bytes, 0, "no sigs.bin");
+            assert!(!hour::has_current_order(d, &row, true));
+        }
+        let mut all = rows.clone();
+        all.push(prev.clone());
+        let done = hour::order_hour(d, SAMPLE_HOUR, &mut chain(&all))?.unwrap();
+        let s = &done.stats;
+        let keyed = rows
+            .iter()
+            .filter(|r| token_history::order::RowKeys::of(0, r).pool.is_some())
+            .count() as u64;
+        assert_eq!(
+            (s.rows, s.known, s.by_signature),
+            (rows.len() as u64, keyed, 0)
+        );
+        assert_eq!(s.trade_ops_known, s.trade_ops);
+        let before = hour::order_hour(d, SAMPLE_HOUR - 1, &mut chain(&all))?.unwrap();
+        assert_eq!((before.stats.known, before.stats.trade_ops_known), (1, 1));
+        let store = Store::open(d)?;
+        let row = token_history::thp2::hour_row(&store.db, SAMPLE_HOUR)?.unwrap();
+        assert!(hour::has_current_order(d, &row, true));
+
+        // Reads in on-chain order: the boundary slot's trade of each hour
+        // gets its own transaction.
+        let reader = history_columns::ColumnsReader::open(d, history_columns::Live::Off)?;
+        let mint = rows[0]["mint"].as_str().unwrap().to_owned();
+        let mut q = ReadRequest {
+            scope: Scope::Token(mint),
+            since_ms: (SAMPLE_HOUR - 1) * HOUR_MS,
+            until_ms: (SAMPLE_HOUR + 1) * HOUR_MS,
+            side: SideFilter::Any,
+            with_signatures: false,
+            allow_partial: true,
+            after_hour: None,
+            with_market: false,
+            with_events: false,
+            with_order: true,
+            with_tx: false,
+        };
+        let mut seen = Vec::new();
+        while let Some(b) = reader.read_hour(&q).map_err(|e| anyhow::anyhow!("{e:?}"))? {
+            q.after_hour = Some(b.hour);
+            let o = b.order.unwrap();
+            for i in 0..b.len {
+                assert_eq!(o.flags[i], order_flags::KNOWN, "hour {}", b.hour);
+                assert!(b.received_ms[i].is_nan());
+                seen.push((b.hour, b.line[i], o.tx_index[i]));
+            }
+        }
+        let first = rows[0]["_archiveLine"].as_u64().unwrap() as u32;
+        assert!(seen.contains(&(SAMPLE_HOUR - 1, 2_100_000, 3_000_000 - 2_100_000u32)));
+        assert!(seen.contains(&(SAMPLE_HOUR, first, 3_000_000 - first)));
         Ok(())
     }
 

@@ -521,3 +521,68 @@ async fn a_slow_permission_lookup_for_one_account_does_not_stall_the_others() {
     }
     h.close().await;
 }
+/// Runs scheduling rounds until `ok` or the deadline.
+async fn rounds(h: &Harness, secs: u64, mut ok: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while !ok() {
+        assert!(tokio::time::Instant::now() < deadline, "not in {secs} s");
+        h.engine.tick().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn an_account_that_keeps_the_only_sandbox_busy_gives_it_up_to_another() {
+    let h = Harness::with_pool(
+        |o| o.exec.wall_ms = 20_000,
+        |p| {
+            p.max_processes = 1;
+            p.hold_ms = 300;
+        },
+    );
+    let code = program(json!({
+        "long": [{"sleep": 10_000}, ret(json!("late"))],
+        "quick": [ret(json!("ok"))],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    h.deploy_ok("bob", "p", &code).await;
+    let long = h.launch("alice", "p", "long", json!(null), "long");
+    rounds(&h, 5, || h.engine.running().contains(&long.id)).await;
+    let quick = h.launch("bob", "p", "quick", json!(null), "quick");
+    // Bob gets the process once Alice has kept it busy for hold_ms.
+    // (Not `settle`: it waits for every running attempt, Alice's too.)
+    let job = |a: &str, id: &str| h.db.read(|s| s.job(a, id)).unwrap().unwrap();
+    rounds(&h, 5, || !job("bob", &quick.id).status.is_active()).await;
+    let done = job("bob", &quick.id);
+    assert_eq!(done.status, JobStatus::Succeeded, "{done:?}");
+    // Alice's attempt was preempted (an infrastructure failure: retried).
+    let alice = job("alice", &long.id);
+    assert_ne!(alice.status, JobStatus::Succeeded, "{alice:?}");
+    let incidents = h.engine.monitor.incidents();
+    assert!(
+        incidents.iter().any(|e| e.kind == "sandbox_preempted"),
+        "{incidents:?}"
+    );
+    h.engine.cancel("alice", &long.id).unwrap();
+    h.close().await;
+}
+
+#[tokio::test]
+async fn the_operations_of_one_account_are_paced() {
+    let h = Harness::with(|o| o.ops_per_sec = 50);
+    let code = program(json!({
+        // 150 state reads: 50 at once (the burst), then 100 at 50 per second.
+        "many": [
+            {"repeat": 150, "steps": [op("StateGet", json!({"key": "k"}))]},
+            ret(json!("done")),
+        ],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    let started = std::time::Instant::now();
+    let job = h.launch("alice", "p", "many", json!(null), "many");
+    let done = h.settle("alice", &job.id).await;
+    assert_eq!(done.status, JobStatus::Succeeded, "{done:?}");
+    let took = started.elapsed();
+    assert!(took >= std::time::Duration::from_millis(1_600), "{took:?}");
+    h.close().await;
+}

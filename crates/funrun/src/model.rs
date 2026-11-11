@@ -141,6 +141,28 @@ pub struct Usage {
     /// New in SDK 0.2: hour batches read from history.
     #[serde(default)]
     pub read_calls: u64,
+    /// CPU time spent serving history reads (not in `cpu_ms`).
+    #[serde(default)]
+    pub read_ms: f64,
+    /// User storage (`ctx.storage`): bytes read and written, operations,
+    /// and the orchestrator's time serving them. Measured by the
+    /// orchestrator (trusted); absent from JSON while zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub storage_read_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub storage_write_bytes: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub storage_calls: u64,
+    #[serde(default, skip_serializing_if = "is_zero_f")]
+    pub storage_ms: f64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_f(v: &f64) -> bool {
+    *v == 0.0
 }
 
 fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
@@ -168,6 +190,16 @@ pub struct Job {
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscription: Option<String>,
+    /// The history replay this job belongs to (`crate::replay`): sandboxed
+    /// state, emits kept apart from the account stream. Inherited by
+    /// continuations, children and completions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<String>,
+    /// A replay delivery `batchSize` times larger than live's (and its
+    /// continuations): its argument, output and op limits are this many
+    /// times `ExecLimits`' (`replay.rs`); 1 otherwise.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub scale: u32,
     pub usage: Usage,
     pub logs: Vec<Value>,
     pub status: JobStatus,
@@ -191,6 +223,14 @@ pub struct Job {
     pub expires_at: Option<i64>,
 }
 
+fn one() -> u32 {
+    1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
 /// What a new job is built from (`queuedJob` in v1).
 #[derive(Clone, Debug, Default)]
 pub struct NewJob {
@@ -205,6 +245,7 @@ pub struct NewJob {
     pub parent: Option<String>,
     pub on_complete: Option<String>,
     pub subscription: Option<String>,
+    pub replay: Option<String>,
 }
 
 impl Job {
@@ -224,6 +265,8 @@ impl Job {
             on_complete: input.on_complete,
             parent: input.parent,
             subscription: input.subscription,
+            replay: input.replay,
+            scale: 1,
             usage: Usage::default(),
             logs: Vec::new(),
             status: JobStatus::Queued,
@@ -247,6 +290,7 @@ impl Job {
                 version: self.version.clone(),
                 workflow: Some(self.workflow.clone()),
                 parent: Some(self.id.clone()),
+                replay: input.replay.or_else(|| self.replay.clone()),
                 ..input
             },
             now,
@@ -329,6 +373,7 @@ impl Job {
             "attempt": self.attempt,
             "createdAt": self.created_at,
             "usage": self.usage,
+            "replay": self.replay,
         })
     }
 }
@@ -339,6 +384,66 @@ pub enum PriceMode {
     Rise,
     Fall,
     Both,
+}
+
+/// A `priceVariation` factor in ten-thousandths (`2` is 20 000, `1.25` is
+/// 12 500): exact, hashable, and integers keep their integer JSON, so stored
+/// subscriptions and lease ids written before decimal factors are unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PriceFactor(pub u32);
+
+impl PriceFactor {
+    pub const SCALE: u32 = 10_000;
+    /// 1.01 to 11, four decimals at most.
+    pub const MIN: PriceFactor = PriceFactor(10_100);
+    pub const MAX: PriceFactor = PriceFactor(110_000);
+
+    pub const fn whole(factor: u32) -> PriceFactor {
+        PriceFactor(factor * Self::SCALE)
+    }
+
+    /// Exact decimal text (`2`, `1.25`, `1.1112`); no sign, no exponent.
+    pub fn parse(text: &str) -> Option<PriceFactor> {
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        if whole.is_empty() || whole.len() > 6 || text.ends_with('.') {
+            return None;
+        }
+        let fraction = fraction.trim_end_matches('0');
+        if fraction.len() > 4
+            || !whole
+                .bytes()
+                .chain(fraction.bytes())
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let mut units = whole.parse::<u32>().ok()? * Self::SCALE;
+        let mut scale = Self::SCALE / 10;
+        for b in fraction.bytes() {
+            units += u32::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        Some(PriceFactor(units))
+    }
+}
+
+impl Serialize for PriceFactor {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.0.is_multiple_of(Self::SCALE) {
+            s.serialize_u32(self.0 / Self::SCALE)
+        } else {
+            s.serialize_f64(f64::from(self.0) / f64::from(Self::SCALE))
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PriceFactor {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let number = serde_json::Number::deserialize(d)?;
+        PriceFactor::parse(&number.to_string()).ok_or_else(|| {
+            serde::de::Error::custom("trigger.factor: expected 1.01..11, at most 4 decimals")
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,17 +463,30 @@ pub enum Trigger {
         mint: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         quote: Option<String>,
+        /// Sliding window: volume of the last `window_ms`, instead of since creation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_ms: Option<u64>,
     },
     #[serde(rename_all = "camelCase")]
     PriceVariation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mint: Option<String>,
         mode: PriceMode,
-        factor: u32,
+        factor: PriceFactor,
         duration_ms: u64,
     },
     #[serde(rename_all = "camelCase")]
     Interval { every_ms: u64 },
+    /// Pool events of the live publication (`market_flags::EVENTS` names):
+    /// of one token, or of every token without `mint`; every kind without
+    /// `events`.
+    #[serde(rename_all = "camelCase")]
+    PoolEvent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mint: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        events: Option<Vec<String>>,
+    },
 }
 
 impl Trigger {
@@ -413,9 +531,10 @@ pub fn decode_subscription(value: &Value) -> Result<Subscription, String> {
         .ok_or("trigger: expected an object")?;
     let allowed: &[&str] = match trigger.get("kind").and_then(Value::as_str) {
         Some("trade") => &["kind", "mint", "wallet"],
-        Some("volume") => &["kind", "thresholdRaw", "mint", "quote"],
+        Some("volume") => &["kind", "thresholdRaw", "mint", "quote", "windowMs"],
         Some("priceVariation") => &["kind", "mint", "mode", "factor", "durationMs"],
         Some("interval") => &["kind", "everyMs"],
+        Some("poolEvent") => &["kind", "mint", "events"],
         _ => return Err("trigger.kind: unknown trigger".into()),
     };
     for key in trigger.keys() {
@@ -443,7 +562,11 @@ pub fn decode_subscription(value: &Value) -> Result<Subscription, String> {
             threshold_raw,
             mint,
             quote,
+            window_ms,
         } => {
+            if window_ms.is_some_and(|w| !(1_000..=3_600_000).contains(&w)) {
+                return Err("trigger.windowMs: expected 1000..3600000".into());
+            }
             let digits = threshold_raw.as_bytes();
             if digits.is_empty()
                 || digits.len() > 20
@@ -462,8 +585,8 @@ pub fn decode_subscription(value: &Value) -> Result<Subscription, String> {
             ..
         } => {
             address("mint", mint)?;
-            if !(2..=11).contains(factor) {
-                return Err("trigger.factor: expected 2..11".into());
+            if !(PriceFactor::MIN..=PriceFactor::MAX).contains(factor) {
+                return Err("trigger.factor: expected 1.01..11, at most 4 decimals".into());
             }
             if !(15_000..=3_600_000).contains(duration_ms) {
                 return Err("trigger.durationMs: expected 15000..3600000".into());
@@ -472,6 +595,23 @@ pub fn decode_subscription(value: &Value) -> Result<Subscription, String> {
         Trigger::Interval { every_ms } => {
             if !(1_000..=86_400_000).contains(every_ms) {
                 return Err("trigger.everyMs: expected 1000..86400000".into());
+            }
+        }
+        Trigger::PoolEvent { mint, events } => {
+            address("mint", mint)?;
+            if let Some(events) = events {
+                let known = funrun_proto::columns::market_flags::EVENTS;
+                if events.is_empty() || events.len() > known.len() {
+                    return Err("trigger.events: expected 1 or more pool event kinds".into());
+                }
+                for (i, event) in events.iter().enumerate() {
+                    if !known.iter().any(|k| k.1 == event) {
+                        return Err(format!("trigger.events: unknown pool event {event}"));
+                    }
+                    if events[..i].contains(event) {
+                        return Err(format!("trigger.events: {event} listed twice"));
+                    }
+                }
             }
         }
     }
@@ -636,6 +776,16 @@ pub struct Options {
     /// `authorize_ms` it stays under the gateway's 30 s proxy timeout
     /// (`functions_controller.ex`, `receive_timeout: 30_000`).
     pub deploy_ms: u64,
+    /// User storage (`ctx.storage`); disabled while `storage.dir` is `None`.
+    pub storage: crate::storage::StorageOptions,
+    /// Outbound webhooks (`crate::webhooks`).
+    pub webhook: crate::webhooks::WebhookOptions,
+    /// History replays (`crate::replay`).
+    pub replay: crate::replay::ReplayLimits,
+    /// Host operations per second of one account that reach the store or
+    /// the disk (state, emits, jobs, storage, webhooks), all its executions
+    /// together; one second of burst. Over it, operations wait. 0: no limit.
+    pub ops_per_sec: u32,
 }
 
 impl Default for Options {
@@ -657,6 +807,10 @@ impl Default for Options {
             verdict_schedule_ms: 500,
             authorize_ms: 4_000,
             deploy_ms: 25_000,
+            storage: crate::storage::StorageOptions::default(),
+            webhook: crate::webhooks::WebhookOptions::default(),
+            replay: Default::default(),
+            ops_per_sec: 2_000,
         }
     }
 }
@@ -699,15 +853,81 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(ok.max_replay_events, 1000);
+        let pool = json!({
+            "function": "main",
+            "trigger": {"kind": "poolEvent", "mint": "So11111111111111111111111111111111111111112", "events": ["migrate", "remove"]},
+            "recovery": "replay"
+        });
+        let decoded = decode_subscription(&pool).unwrap();
+        assert_eq!(
+            decoded.trigger,
+            Trigger::PoolEvent {
+                mint: Some("So11111111111111111111111111111111111111112".into()),
+                events: Some(vec!["migrate".into(), "remove".into()]),
+            }
+        );
+        // Stored as declared, so it reloads unchanged.
+        assert_eq!(
+            serde_json::to_value(&decoded).unwrap()["trigger"],
+            pool["trigger"]
+        );
+        let all =
+            json!({"function": "main", "trigger": {"kind": "poolEvent"}, "recovery": "latest"});
+        assert_eq!(
+            decode_subscription(&all).unwrap().trigger,
+            Trigger::PoolEvent {
+                mint: None,
+                events: None
+            }
+        );
         for bad in [
             json!({"function": "main", "trigger": {"kind": "interval", "everyMs": 999}, "recovery": "latest"}),
             json!({"function": "main", "trigger": {"kind": "interval", "everyMs": 1000, "x": 1}, "recovery": "latest"}),
             json!({"function": "main", "trigger": {"kind": "trade"}, "recovery": "latest", "extra": 1}),
             json!({"function": "main", "trigger": {"kind": "volume", "thresholdRaw": "01"}, "recovery": "replay"}),
             json!({"function": "main", "trigger": {"kind": "priceVariation", "mode": "rise", "factor": 12, "durationMs": 15000}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "priceVariation", "mode": "rise", "factor": 1.009, "durationMs": 15000}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "priceVariation", "mode": "rise", "factor": 1.23456, "durationMs": 15000}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "priceVariation", "mode": "rise", "factor": "2", "durationMs": 15000}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "volume", "thresholdRaw": "1", "windowMs": 999}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "volume", "thresholdRaw": "1", "windowMs": 3600001}, "recovery": "replay"}),
             json!({"function": "main", "trigger": {"kind": "trade", "mint": "0OIl"}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "poolEvent", "events": []}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "poolEvent", "events": ["swap"]}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "poolEvent", "events": ["add", "add"]}, "recovery": "replay"}),
+            json!({"function": "main", "trigger": {"kind": "poolEvent", "wallet": "x"}, "recovery": "replay"}),
         ] {
             assert!(decode_subscription(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn decimal_factors_and_volume_windows_round_trip() {
+        let decimal = json!({"function": "main", "trigger": {"kind": "priceVariation", "mode": "fall", "factor": 1.1112, "durationMs": 60000}, "recovery": "latest", "maxReplayEvents": 1000});
+        let sub = decode_subscription(&decimal).unwrap();
+        assert!(matches!(
+            sub.trigger,
+            Trigger::PriceVariation {
+                factor: PriceFactor(11_112),
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&sub).unwrap(), decimal);
+        // Integer factors stored before decimals load and serialize unchanged.
+        let stored = json!({"function": "main", "trigger": {"kind": "priceVariation", "mode": "rise", "factor": 3, "durationMs": 15000}, "recovery": "replay", "maxReplayEvents": 1000});
+        let old: Subscription = serde_json::from_value(stored.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&old).unwrap(), stored);
+        let window = json!({"function": "main", "trigger": {"kind": "volume", "thresholdRaw": "5", "windowMs": 60000}, "recovery": "replay", "maxReplayEvents": 1000});
+        let sub = decode_subscription(&window).unwrap();
+        assert_eq!(serde_json::to_value(&sub).unwrap(), window);
+        let cumulative = json!({"function": "main", "trigger": {"kind": "volume", "thresholdRaw": "5"}, "recovery": "replay", "maxReplayEvents": 1000});
+        assert_eq!(
+            serde_json::to_value(decode_subscription(&cumulative).unwrap()).unwrap(),
+            cumulative
+        );
+        assert_eq!(PriceFactor::parse("1.25000"), Some(PriceFactor(12_500)));
+        for bad in ["", "1.", ".5", "-1", "1e1", "1.00001"] {
+            assert_eq!(PriceFactor::parse(bad), None, "{bad}");
         }
     }
 

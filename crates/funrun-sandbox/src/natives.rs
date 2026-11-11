@@ -10,7 +10,8 @@ use crate::engine::BufferBudget;
 use crate::worker::{ExecSlot, Mode, PendingOp};
 
 /// Largest JSON payload of one host operation (state values are 1 MiB).
-pub const MAX_OP_BYTES: usize = 2 * 1024 * 1024 + 4096;
+/// A `ctx.storage` chunk (4 MiB) is about 5.6 MiB of base64.
+pub const MAX_OP_BYTES: usize = 6 * 1024 * 1024 + 4096;
 /// `crypto.getRandomValues` quota, as in browsers.
 const RANDOM_QUOTA: usize = 65_536;
 /// Private (guest-invisible) fields of an SDK error: its kind, code and
@@ -31,15 +32,18 @@ fn state(scope: &mut v8::PinScope<'_, '_>) -> ExecSlot {
 /// The natives object passed to the bootstrap.
 pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Local<'s, v8::Object> {
     let natives = v8::Object::new(scope);
-    let functions: [(&str, v8::FunctionCallback); 8] = [
+    let functions: [(&str, v8::FunctionCallback); 11] = [
         ("fail", fail.map_fn_to()),
         ("op", op.map_fn_to()),
         ("read", read.map_fn_to()),
         ("totals", totals.map_fn_to()),
+        ("info", info.map_fn_to()),
         ("volume", volume.map_fn_to()),
         ("encode", encode.map_fn_to()),
         ("decode", decode.map_fn_to()),
         ("random", random.map_fn_to()),
+        ("b64encode", b64encode.map_fn_to()),
+        ("b64decodeInto", b64decode_into.map_fn_to()),
     ];
     for (name, callback) in functions {
         let function = v8::Function::builder_raw(callback).build(scope).unwrap();
@@ -177,7 +181,10 @@ fn rejected<'s>(
     code: &str,
     message: &str,
 ) -> v8::Local<'s, v8::Value> {
-    let resolver = v8::PromiseResolver::new(scope).unwrap();
+    // `None` only while the isolate is terminating: no promise to settle.
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return v8::undefined(scope).into();
+    };
     let error = sdk_error(scope, code, message, None);
     resolver.reject(scope, error);
     resolver.get_promise(scope).into()
@@ -255,11 +262,20 @@ fn op(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv)
             return;
         }
     };
+    // Made first: without a promise (the isolate is terminating) the op is
+    // not sent, so no answer can arrive for a call nobody waits for.
+    let resolver = if awaited {
+        let Some(resolver) = v8::PromiseResolver::new(scope) else {
+            return;
+        };
+        Some(resolver)
+    } else {
+        None
+    };
     s.host_ops += 1;
     let call = s.next_call;
     s.next_call += 1;
-    if awaited {
-        let resolver = v8::PromiseResolver::new(scope).unwrap();
+    if let Some(resolver) = resolver {
         s.pending.insert(
             call,
             PendingOp {
@@ -313,10 +329,14 @@ fn read_request(
         with_signatures: args.get(6).is_true(),
         allow_partial: args.get(5).is_true(),
         after_hour,
+        with_market: args.get(8).is_true() || args.get(9).is_true(),
+        with_events: args.get(9).is_true(),
+        with_order: args.get(10).is_true(),
+        with_tx: args.get(11).is_true(),
     })
 }
 
-/// `N.read(kind, key, since, until, side, allowPartial, withSignatures, after)`:
+/// `N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx)`:
 /// one hour of history, or `null` after the last one.
 fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
     let request = match read_request(scope, &args) {
@@ -326,28 +346,15 @@ fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: R
             return;
         }
     };
+    if !read_allowed(scope) {
+        return;
+    }
     let slot = state(scope);
     let mut s = slot.borrow_mut();
-    if s.mode == Mode::Load {
-        drop(s);
-        throw(
-            scope,
-            codes::INVALID_PROGRAM,
-            "History reads are not available at load",
-            None,
-        );
-        return;
-    }
-    if s.read_over || s.read_bytes >= s.limits.read_bytes {
-        s.read_over = true;
-        let message = format!("History reads went over {} bytes", s.limits.read_bytes);
-        drop(s);
-        throw(scope, codes::READ_LIMIT, &message, None);
-        return;
-    }
     let reader = s.reader.clone();
+    let reads = s.reads.clone();
     s.read_calls += 1;
-    let result = reader.read_hour(&request);
+    let result = reads.measure(|| reader.read_hour(&request));
     let batch = match result {
         Ok(None) => {
             rv.set_null();
@@ -401,7 +408,18 @@ pub fn batch_bytes(b: &HourBatch) -> u64 {
                 .map(|x| x.as_ref().map_or(0, String::len) + 16)
                 .sum()
         });
-    (b.len * per_row + strings) as u64
+    let market = b
+        .market
+        .as_ref()
+        .map_or(0, |_| funrun_proto::columns::MarketColumns::ROW_BYTES);
+    let order = b
+        .order
+        .as_ref()
+        .map_or(0, |_| funrun_proto::columns::OrderColumns::ROW_BYTES);
+    let tx =
+        b.tx.as_ref()
+            .map_or(0, |_| funrun_proto::columns::TxColumns::ROW_BYTES);
+    (b.len * (per_row + market + order + tx) + strings) as u64
 }
 
 /// Moves a Rust `Vec` into an `ArrayBuffer` without copying its contents,
@@ -495,6 +513,80 @@ fn batch_object<'s>(
         let v = strings(scope, signatures.iter().map(Option::as_deref));
         put(scope, "signatures", v.into());
     }
+    if let Some(m) = b.market {
+        let market = v8::Object::new(scope);
+        let mput = |scope: &mut v8::PinScope<'s, '_>,
+                    name: &str,
+                    value: v8::Local<'s, v8::Value>| {
+            let key =
+                v8::String::new_from_utf8(scope, name.as_bytes(), v8::NewStringType::Internalized)
+                    .unwrap();
+            market.set(scope, key.into(), value);
+        };
+        let v = column!(scope, budget, m.token_reserve, BigUint64Array)?;
+        mput(scope, "tokenReserve", v.into());
+        let v = column!(scope, budget, m.quote_reserve, BigUint64Array)?;
+        mput(scope, "quoteReserve", v.into());
+        let v = column!(scope, budget, m.virtual_token_reserve, BigUint64Array)?;
+        mput(scope, "virtualTokenReserve", v.into());
+        let v = column!(scope, budget, m.virtual_quote_reserve, BigUint64Array)?;
+        mput(scope, "virtualQuoteReserve", v.into());
+        let v = column!(scope, budget, m.pool_fee_bps, Float64Array)?;
+        mput(scope, "poolFeeBps", v.into());
+        let v = column!(scope, budget, m.route_fee_bps, Float64Array)?;
+        mput(scope, "routeFeeBps", v.into());
+        let v = column!(scope, budget, m.holder_rewards_bps, Float64Array)?;
+        mput(scope, "holderRewardsBps", v.into());
+        let v = column!(scope, budget, m.creator_fee_recipient, Int32Array)?;
+        mput(scope, "creatorFeeRecipient", v.into());
+        let v = column!(scope, budget, m.signer, Int32Array)?;
+        mput(scope, "signer", v.into());
+        let v = column!(scope, budget, m.priority_fee_raw, BigUint64Array)?;
+        mput(scope, "priorityFeeRaw", v.into());
+        let v = column!(scope, budget, m.flags, Uint16Array)?;
+        mput(scope, "flags", v.into());
+        let v = column!(scope, budget, m.event, Uint8Array)?;
+        mput(scope, "event", v.into());
+        put(scope, "market", market.into());
+    }
+    if let Some(o) = b.order {
+        let order = v8::Object::new(scope);
+        let oput = |scope: &mut v8::PinScope<'s, '_>,
+                    name: &str,
+                    value: v8::Local<'s, v8::Value>| {
+            let key =
+                v8::String::new_from_utf8(scope, name.as_bytes(), v8::NewStringType::Internalized)
+                    .unwrap();
+            order.set(scope, key.into(), value);
+        };
+        let v = column!(scope, budget, o.tx_index, Uint32Array)?;
+        oput(scope, "txIndex", v.into());
+        let v = column!(scope, budget, o.event_index, Uint16Array)?;
+        oput(scope, "eventIndex", v.into());
+        let v = column!(scope, budget, o.block_time_ms, Float64Array)?;
+        oput(scope, "blockTimeMs", v.into());
+        let v = column!(scope, budget, o.flags, Uint8Array)?;
+        oput(scope, "flags", v.into());
+        put(scope, "order", order.into());
+    }
+    if let Some(t) = b.tx {
+        let tx = v8::Object::new(scope);
+        let tput = |scope: &mut v8::PinScope<'s, '_>,
+                    name: &str,
+                    value: v8::Local<'s, v8::Value>| {
+            let key =
+                v8::String::new_from_utf8(scope, name.as_bytes(), v8::NewStringType::Internalized)
+                    .unwrap();
+            tx.set(scope, key.into(), value);
+        };
+        let v = column!(scope, budget, t.id, Uint32Array)?;
+        tput(scope, "id", v.into());
+        let v = column!(scope, budget, t.index, Uint16Array)?;
+        tput(scope, "index", v.into());
+        let v = column!(scope, budget, t.flags, Uint8Array)?;
+        tput(scope, "flags", v.into());
+        put(scope, "tx", tx.into());
+    }
     Some(object)
 }
 
@@ -520,16 +612,6 @@ fn json_result<'s>(
 ) -> Option<v8::Local<'s, v8::Value>> {
     let slot = state(scope);
     let mut s = slot.borrow_mut();
-    if s.mode == Mode::Load {
-        drop(s);
-        throw(
-            scope,
-            codes::INVALID_PROGRAM,
-            "History reads are not available at load",
-            None,
-        );
-        return None;
-    }
     s.read_calls += 1;
     let value = match result {
         Ok(value) => value,
@@ -553,14 +635,34 @@ fn json_result<'s>(
     v8::json::parse(scope, text)
 }
 
+/// Checked before every `HistoryReader` call: not at load, and under the
+/// read limits (bytes and read time). A read in progress always finishes:
+/// one call is bounded (one hour, one page).
 fn read_allowed(scope: &mut v8::PinScope<'_, '_>) -> bool {
     let slot = state(scope);
-    let s = slot.borrow();
+    let mut s = slot.borrow_mut();
+    if s.mode == Mode::Load {
+        drop(s);
+        throw(
+            scope,
+            codes::INVALID_PROGRAM,
+            "History reads are not available at load",
+            None,
+        );
+        return false;
+    }
     if s.read_over || s.read_bytes >= s.limits.read_bytes {
+        s.read_over = true;
         let message = format!("History reads went over {} bytes", s.limits.read_bytes);
         drop(s);
-        slot.borrow_mut().read_over = true;
         throw(scope, codes::READ_LIMIT, &message, None);
+        return false;
+    }
+    if s.reads.ns() > s.limits.read_ms.saturating_mul(1_000_000) {
+        // The watchdog stops the execution at its next tick.
+        let failure = crate::worker::read_time_failure(&s.limits);
+        drop(s);
+        throw(scope, &failure.code, &failure.message, None);
         return false;
     }
     true
@@ -588,8 +690,37 @@ fn totals(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
         );
         return;
     };
-    let reader = state(scope).borrow().reader.clone();
-    let result = reader.token_totals(&mint, quote.as_deref());
+    let (reader, reads) = {
+        let slot = state(scope);
+        let s = slot.borrow();
+        (s.reader.clone(), s.reads.clone())
+    };
+    let result = reads.measure(|| reader.token_totals(&mint, quote.as_deref()));
+    if let Some(v) = json_result(scope, result) {
+        rv.set(v);
+    }
+}
+
+/// `N.info(mint)`: `/v1/tokens/{mint}/info`.
+fn info(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    if !read_allowed(scope) {
+        return;
+    }
+    let Some(mint) = string_arg(scope, args.get(0)) else {
+        throw(
+            scope,
+            codes::INVALID_ARGUMENT,
+            "Expected a mint address",
+            None,
+        );
+        return;
+    };
+    let (reader, reads) = {
+        let slot = state(scope);
+        let s = slot.borrow();
+        (s.reader.clone(), s.reads.clone())
+    };
+    let result = reads.measure(|| reader.token_info(&mint));
     if let Some(v) = json_result(scope, result) {
         rv.set(v);
     }
@@ -610,8 +741,12 @@ fn volume(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
         );
         return;
     };
-    let reader = state(scope).borrow().reader.clone();
-    let result = reader.volume_search(&params);
+    let (reader, reads) = {
+        let slot = state(scope);
+        let s = slot.borrow();
+        (s.reader.clone(), s.reads.clone())
+    };
+    let result = reads.measure(|| reader.volume_search(&params));
     if let Some(v) = json_result(scope, result) {
         rv.set(v);
     }
@@ -672,6 +807,85 @@ fn decode(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
             scope.throw_exception(e);
         }
     }
+}
+
+/// Largest view `N.b64encode` accepts: one storage chunk.
+const B64_MAX_BYTES: usize = funrun_proto::ipc::STORAGE_CHUNK_BYTES as usize;
+
+/// `N.b64encode(view)`: base64 of the bytes of an `ArrayBufferView` (at most
+/// one storage chunk), for `ctx.storage` writes.
+fn b64encode(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(args.get(0)) else {
+        let message = v8::String::new(scope, "b64encode expects a Uint8Array").unwrap();
+        let e = v8::Exception::type_error(scope, message);
+        scope.throw_exception(e);
+        return;
+    };
+    if view.byte_length() > B64_MAX_BYTES {
+        let message = v8::String::new(scope, "b64encode is limited to 4 MiB").unwrap();
+        let e = v8::Exception::range_error(scope, message);
+        scope.throw_exception(e);
+        return;
+    }
+    let mut bytes = vec![0u8; view.byte_length()];
+    view.copy_contents(&mut bytes);
+    let text = funrun_proto::b64::encode(&bytes);
+    match v8::String::new_from_one_byte(scope, text.as_bytes(), v8::NewStringType::Normal) {
+        Some(s) => rv.set(s.into()),
+        None => throw(
+            scope,
+            codes::SANDBOX_ERROR,
+            "String allocation failed",
+            None,
+        ),
+    }
+}
+
+/// `N.b64decodeInto(string, uint8array, offset)`: decodes a chunk straight
+/// into `uint8array` at `offset` (no intermediate buffer: a large value read
+/// in chunks costs its own size once). Answers the bytes written, or -1 when
+/// the string is not canonical base64 or does not fit.
+fn b64decode_into(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    let text = v8::Local::<v8::String>::try_from(args.get(0))
+        .ok()
+        .filter(|s| s.length() <= funrun_proto::b64::encoded_len(B64_MAX_BYTES))
+        .map(|s| s.to_rust_string_lossy(scope));
+    let view = v8::Local::<v8::Uint8Array>::try_from(args.get(1)).ok();
+    let offset = number_arg(args.get(2)).filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0);
+    let (Some(text), Some(view), Some(offset)) = (text, view, offset) else {
+        let message =
+            v8::String::new(scope, "b64decodeInto expects (string, Uint8Array, offset)").unwrap();
+        let e = v8::Exception::type_error(scope, message);
+        scope.throw_exception(e);
+        return;
+    };
+    let offset = offset as usize;
+    let fail = |rv: &mut Rv| rv.set_int32(-1);
+    let Some(bytes) = funrun_proto::b64::decode(&text) else {
+        return fail(&mut rv);
+    };
+    if offset
+        .checked_add(bytes.len())
+        .is_none_or(|end| end > view.byte_length())
+    {
+        return fail(&mut rv);
+    }
+    let Some(buffer) = view.buffer(scope) else {
+        return fail(&mut rv);
+    };
+    let Some(data) = buffer.data() else {
+        return fail(&mut rv);
+    };
+    // SAFETY: `byte_offset + offset + len` is inside the buffer of this live
+    // view (checked above); no JavaScript runs (and detaches it) during the copy.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            bytes.as_ptr(),
+            (data.as_ptr() as *mut u8).add(view.byte_offset() + offset),
+            bytes.len(),
+        );
+    }
+    rv.set_uint32(bytes.len() as u32);
 }
 
 /// `N.random(integerTypedArray)`: fills it from the kernel CSPRNG.

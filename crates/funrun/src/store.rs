@@ -12,10 +12,99 @@ use crate::error::{Error, Kind, Result, fault};
 use crate::model::{
     Job, JobStatus, Manifest, Program, StoredSubscription, json_bytes, now_ms, random_id,
 };
+use crate::monitor::{
+    BUCKET_MS, Bucket, ENTRY_KINDS, Ending, EndingCounts, Entry, Pending, RECENT,
+};
 
 /// 1: initial. 2: `jobs.wseq` (stable order of a workflow) and `jobs.spawn`
-/// (hash of what started a child).
-const SCHEMA_VERSION: i64 = 2;
+/// (hash of what started a child). 3: `read_ms` (history read time) of
+/// workflows and measurements. 4: outcome counters of measurements (see
+/// [`Ending`]) and their `day` index. 5: user storage counters of
+/// measurements.
+const SCHEMA_VERSION: i64 = 5;
+/// Days summed in `measurement_recent` (today included).
+pub const RECENT_DAYS: i64 = 30;
+/// Daily measurements are kept this long (the API shows the last 31).
+const MEASUREMENT_RETENTION_DAYS: i64 = 400;
+/// The `measurements` columns added by schema 4, one per [`Ending`].
+const OUTCOME_COLUMNS: &str = "ok INTEGER NOT NULL DEFAULT 0, program INTEGER NOT NULL DEFAULT 0,
+  cpu_limit INTEGER NOT NULL DEFAULT 0, read_limit INTEGER NOT NULL DEFAULT 0,
+  wall_limit INTEGER NOT NULL DEFAULT 0, memory INTEGER NOT NULL DEFAULT 0,
+  sandbox INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0,
+  budget INTEGER NOT NULL DEFAULT 0, other_limit INTEGER NOT NULL DEFAULT 0,
+  infra INTEGER NOT NULL DEFAULT 0, refused INTEGER NOT NULL DEFAULT 0";
+
+/// The `measurements` columns added by schema 5 (user storage).
+const STORAGE_COLUMNS: &str = "storage_read INTEGER NOT NULL DEFAULT 0,
+  storage_written INTEGER NOT NULL DEFAULT 0, storage_calls INTEGER NOT NULL DEFAULT 0,
+  storage_ms REAL NOT NULL DEFAULT 0";
+
+/// Summed columns of `measurements` and `measurement_days`, in the order
+/// [`Store::day_usage_row`] reads them (usage, then [`Ending::ALL`]).
+const USAGE_COLUMNS: [&str; 18] = [
+    "attempts",
+    "cpu",
+    "wall",
+    "reads",
+    "outputs",
+    "read_ms",
+    "ok",
+    "program",
+    "cpu_limit",
+    "read_limit",
+    "wall_limit",
+    "memory",
+    "sandbox",
+    "cancelled",
+    "budget",
+    "other_limit",
+    "infra",
+    "refused",
+];
+
+/// The column counting an outcome (fixed names: never built from input).
+fn outcome_column(outcome: Ending) -> &'static str {
+    match outcome {
+        Ending::Ok => "ok",
+        Ending::Program => "program",
+        Ending::Cpu => "cpu_limit",
+        Ending::Read => "read_limit",
+        Ending::Wall => "wall_limit",
+        Ending::Memory => "memory",
+        Ending::Sandbox => "sandbox",
+        Ending::Cancelled => "cancelled",
+        Ending::Budget => "budget",
+        Ending::Limit => "other_limit",
+        Ending::Infra => "infra",
+        Ending::Refused => "refused",
+    }
+}
+
+/// Saved trend buckets, and entries with their kind (`Store::ops_load`).
+pub type SavedOps = (Vec<Bucket>, Vec<(String, Entry)>);
+
+/// One day of [`Store::admin_account_days`] or [`Store::admin_days`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DayUsage {
+    pub account: String,
+    pub day: String,
+    pub cpu_ms: f64,
+    pub wall_ms: f64,
+    pub read_bytes: u64,
+    pub output_bytes: u64,
+    pub read_ms: f64,
+    pub outcomes: EndingCounts,
+}
+
+/// Active jobs of one account ([`Store::admin_queues`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountQueue {
+    pub account: String,
+    pub queued: u64,
+    pub running: u64,
+    /// Distinct workflows with a queued or running job.
+    pub workflows: u64,
+}
 const DAY_MS: i64 = 86_400_000;
 /// Events stay replayable this long, and at most this many per account.
 const STREAM_RETENTION_MS: i64 = 15 * 60_000;
@@ -40,22 +129,60 @@ pub struct WorkflowUsage {
     pub cpu: f64,
     pub reads: u64,
     pub outputs: u64,
+    /// History read time (ms).
+    pub read_ms: f64,
+}
+
+impl WorkflowUsage {
+    /// [`Store::charge_workflow`] in memory.
+    pub fn add(&mut self, c: &Charge) {
+        self.attempts += c.attempts;
+        self.cpu += c.cpu_ms;
+        self.reads = (self.reads as i64 + c.read_bytes).max(0) as u64;
+        self.outputs += c.output_bytes;
+        self.read_ms += c.read_ms;
+    }
+}
+
+/// Added to a workflow's usage; negative `cpu_ms`, `read_bytes` and
+/// `read_ms` refund a reservation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Charge {
+    pub attempts: u64,
+    pub cpu_ms: f64,
+    pub read_bytes: i64,
+    pub read_ms: f64,
+    pub output_bytes: u64,
 }
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
+    /// Last run of the webhook expiry (`crate::webhooks`).
+    pub(crate) webhook_expired_at: std::cell::Cell<i64>,
 }
 
 /// The process-wide store behind a mutex: one connection, one writer.
 pub struct Db {
     store: Mutex<Store>,
+    path: std::path::PathBuf,
 }
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
         Ok(Db {
             store: Mutex::new(Store::open(path)?),
+            path: path.to_owned(),
         })
+    }
+
+    /// Size on disk of the database and its WAL (no lock, no query).
+    pub fn file_bytes(&self) -> u64 {
+        let size = |suffix: &str| {
+            let mut name = self.path.clone().into_os_string();
+            name.push(suffix);
+            std::fs::metadata(name).map(|m| m.len()).unwrap_or(0)
+        };
+        size("") + size("-wal")
     }
 
     fn lock(&self) -> MutexGuard<'_, Store> {
@@ -82,6 +209,12 @@ impl Db {
         self.lock().conn.execute_batch(sql)?;
         Ok(())
     }
+}
+
+/// A replay feed item: what a replay job's `ctx.emit` sends.
+pub fn replay_emit_body(job: &Job, kind: &str, data: Value, created: i64) -> Value {
+    json!({"kind": kind, "executionId": job.id, "function": job.function,
+        "attempt": job.attempt, "createdAt": created, "data": data})
 }
 
 /// `YYYY-MM-DD` (UTC) of a millisecond timestamp.
@@ -130,14 +263,15 @@ impl Store {
             CREATE INDEX IF NOT EXISTS jobs_subscription ON jobs(account, program, subscription, status);
             CREATE TABLE IF NOT EXISTS workflows(id TEXT PRIMARY KEY, account TEXT NOT NULL,
               attempts INTEGER NOT NULL DEFAULT 0, cpu REAL NOT NULL DEFAULT 0, reads INTEGER NOT NULL DEFAULT 0,
-              outputs INTEGER NOT NULL DEFAULT 0);
+              outputs INTEGER NOT NULL DEFAULT 0, read_ms REAL NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS subscriptions(account TEXT NOT NULL, program TEXT NOT NULL, name TEXT NOT NULL,
               body TEXT NOT NULL, PRIMARY KEY(account,program,name));
             CREATE TABLE IF NOT EXISTS idempotency(account TEXT NOT NULL, program TEXT NOT NULL, token TEXT NOT NULL,
               job TEXT NOT NULL, created INTEGER NOT NULL, PRIMARY KEY(account,program,token));
             CREATE TABLE IF NOT EXISTS measurements(account TEXT NOT NULL, day TEXT NOT NULL,
               attempts INTEGER NOT NULL DEFAULT 0, cpu REAL NOT NULL DEFAULT 0, wall REAL NOT NULL DEFAULT 0,
-              reads INTEGER NOT NULL DEFAULT 0, outputs INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(account,day));
+              reads INTEGER NOT NULL DEFAULT 0, outputs INTEGER NOT NULL DEFAULT 0,
+              read_ms REAL NOT NULL DEFAULT 0, PRIMARY KEY(account,day));
             CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
               execution TEXT NOT NULL, created INTEGER NOT NULL, body TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS events_account ON events(account, seq);
@@ -145,8 +279,46 @@ impl Store {
             CREATE INDEX IF NOT EXISTS events_created ON events(created);
             CREATE TABLE IF NOT EXISTS event_heads(account TEXT PRIMARY KEY, head INTEGER NOT NULL,
               pruned INTEGER NOT NULL DEFAULT 0);
-            CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);",
+            CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+            -- Sum of every account's measurements per day (schema 4).
+            CREATE TABLE IF NOT EXISTS measurement_days(day TEXT PRIMARY KEY,
+              attempts INTEGER NOT NULL DEFAULT 0, cpu REAL NOT NULL DEFAULT 0, wall REAL NOT NULL DEFAULT 0,
+              reads INTEGER NOT NULL DEFAULT 0, outputs INTEGER NOT NULL DEFAULT 0,
+              read_ms REAL NOT NULL DEFAULT 0, ok INTEGER NOT NULL DEFAULT 0, program INTEGER NOT NULL DEFAULT 0,
+              cpu_limit INTEGER NOT NULL DEFAULT 0, read_limit INTEGER NOT NULL DEFAULT 0,
+              wall_limit INTEGER NOT NULL DEFAULT 0, memory INTEGER NOT NULL DEFAULT 0,
+              sandbox INTEGER NOT NULL DEFAULT 0, cancelled INTEGER NOT NULL DEFAULT 0,
+              budget INTEGER NOT NULL DEFAULT 0, other_limit INTEGER NOT NULL DEFAULT 0,
+              infra INTEGER NOT NULL DEFAULT 0, refused INTEGER NOT NULL DEFAULT 0);
+            -- Per account: attempts and CPU of the last RECENT_DAYS days (the
+            -- admin snapshot's ranking and account count without scanning
+            -- every day of every account). Kept up by measure, shifted daily
+            -- by Store::roll_recent.
+            CREATE TABLE IF NOT EXISTS measurement_recent(account TEXT PRIMARY KEY,
+              last_day TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, cpu REAL NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS measurement_recent_rank ON measurement_recent(attempts DESC, cpu DESC);
+            CREATE TABLE IF NOT EXISTS measurement_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            -- Operator history (crate::monitor), bounded by Store::ops_save.
+            CREATE TABLE IF NOT EXISTS ops_buckets(t INTEGER PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS ops_entries(id TEXT PRIMARY KEY, kind TEXT NOT NULL,
+              updated INTEGER NOT NULL, body TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS ops_entries_kind ON ops_entries(kind, updated);
+            CREATE TABLE IF NOT EXISTS ops_starts(started INTEGER PRIMARY KEY, version TEXT NOT NULL,
+              last_seen INTEGER NOT NULL, stopped INTEGER);
+            CREATE TABLE IF NOT EXISTS export_usage(account TEXT NOT NULL, day TEXT NOT NULL,
+              requests INTEGER NOT NULL DEFAULT 0, bytes INTEGER NOT NULL DEFAULT 0,
+              read_ms REAL NOT NULL DEFAULT 0, PRIMARY KEY(account,day));
+            CREATE TABLE IF NOT EXISTS replays(id TEXT PRIMARY KEY, account TEXT NOT NULL, program TEXT NOT NULL,
+              status TEXT NOT NULL, created INTEGER NOT NULL, ended INTEGER, body TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS replays_account ON replays(account, status, created);
+            CREATE TABLE IF NOT EXISTS replay_emits(seq INTEGER PRIMARY KEY AUTOINCREMENT, account TEXT NOT NULL,
+              replay TEXT NOT NULL, created INTEGER NOT NULL, body TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS replay_emits_replay ON replay_emits(replay, seq);
+            CREATE INDEX IF NOT EXISTS jobs_replay ON jobs(json_extract(body,'$.replay'), status)
+              WHERE json_extract(body,'$.replay') IS NOT NULL;",
         )?;
+        conn.execute_batch(crate::webhooks::SCHEMA)?;
+        crate::webhooks::migrate(&conn)?;
         if version == 1 {
             // A workflow's order was MIN(rowid) of its jobs: keep it, stored.
             conn.execute_batch(
@@ -158,8 +330,75 @@ impl Store {
                 COMMIT;",
             )?;
         }
-        conn.execute_batch("PRAGMA user_version=2;")?;
-        Ok(Store { conn })
+        if (1..3).contains(&version) {
+            conn.execute_batch(
+                "BEGIN IMMEDIATE;
+                ALTER TABLE workflows ADD COLUMN read_ms REAL NOT NULL DEFAULT 0;
+                ALTER TABLE measurements ADD COLUMN read_ms REAL NOT NULL DEFAULT 0;
+                PRAGMA user_version=3;
+                COMMIT;",
+            )?;
+        }
+        if version < 4 {
+            // Also on a new database (created above in the schema 3 shape).
+            // Columns already there are kept: the step can be replayed.
+            let present: std::collections::HashSet<String> = conn
+                .prepare("SELECT name FROM pragma_table_info('measurements')")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut step = String::from("BEGIN IMMEDIATE;");
+            for column in OUTCOME_COLUMNS.split(',') {
+                let name = column.split_whitespace().next().unwrap_or_default();
+                if !present.contains(name) {
+                    step.push_str(&format!(
+                        "ALTER TABLE measurements ADD COLUMN {};",
+                        column.trim()
+                    ));
+                }
+            }
+            // Daily totals of every account (the admin snapshot's days and
+            // totals without scanning every account's rows), from what is there.
+            step.push_str(&format!(
+                "DROP INDEX IF EXISTS measurements_day;
+                 CREATE INDEX IF NOT EXISTS measurements_by_day ON measurements(day, account, attempts, cpu);
+                 DELETE FROM measurement_days;
+                 INSERT INTO measurement_days(day,{sums_cols})
+                   SELECT day,{sums} FROM measurements GROUP BY day;
+                 PRAGMA user_version=4; COMMIT;",
+                sums_cols = USAGE_COLUMNS.join(","),
+                sums = USAGE_COLUMNS
+                    .iter()
+                    .map(|c| format!("SUM({c})"))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ));
+            conn.execute_batch(&step)?;
+        }
+        if version < 5 {
+            // User storage counters (also on a new database). Columns already
+            // there are kept: the step can be replayed.
+            let present: std::collections::HashSet<String> = conn
+                .prepare("SELECT name FROM pragma_table_info('measurements')")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut step = String::from("BEGIN IMMEDIATE;");
+            for column in STORAGE_COLUMNS.split(',') {
+                let name = column.split_whitespace().next().unwrap_or_default();
+                if !present.contains(name) {
+                    step.push_str(&format!(
+                        "ALTER TABLE measurements ADD COLUMN {};",
+                        column.trim()
+                    ));
+                }
+            }
+            step.push_str("PRAGMA user_version=5; COMMIT;");
+            conn.execute_batch(&step)?;
+        }
+        conn.execute_batch("PRAGMA user_version=5;")?;
+        Ok(Store {
+            conn,
+            webhook_expired_at: std::cell::Cell::new(0),
+        })
     }
 
     fn transaction<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
@@ -638,14 +877,16 @@ impl Store {
         let previous: Option<(String, i64)> = self
             .conn
             .query_row(
-                "SELECT status, json_extract(body,'$.attempt') FROM jobs WHERE id=?",
-                params![job.id],
+                "SELECT status, json_extract(body,'$.attempt') FROM jobs WHERE id=? AND account=?",
+                params![job.id, job.account],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
         // A new job takes its workflow's `wseq`, or starts a workflow with
         // the rowid it is about to get (above every stored one).
-        self.conn.execute(
+        // An id is only ever updated by its own account: a row of another
+        // account with the same id is never overwritten (the write fails).
+        let written = self.conn.execute(
             "INSERT INTO jobs(id,account,program,version,workflow,status,created,available_at,
                expires_at,subscription,parent,body,wseq)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,
@@ -653,7 +894,8 @@ impl Store {
                         (SELECT COALESCE(MAX(rowid),0)+1 FROM jobs)))
              ON CONFLICT(id) DO UPDATE SET
                status=excluded.status, available_at=excluded.available_at,
-               expires_at=excluded.expires_at, body=excluded.body",
+               expires_at=excluded.expires_at, body=excluded.body
+             WHERE jobs.account=excluded.account",
             params![
                 job.id,
                 job.account,
@@ -669,6 +911,12 @@ impl Store {
                 serde_json::to_string(&job)?
             ],
         )?;
+        if written == 0 {
+            return Err(Error::Internal(format!(
+                "execution id {} belongs to another account",
+                job.id
+            )));
+        }
         let changed = match &previous {
             Some((status, attempt)) => {
                 status != job.status.as_str() || *attempt != i64::from(job.attempt)
@@ -685,12 +933,16 @@ impl Store {
                     params![job.account, job.id],
                 )?;
             }
-            let data = match job.status {
-                JobStatus::Succeeded => json!({"result": job.result, "logs": job.logs}),
-                JobStatus::Failed => json!({"error": job.error}),
-                _ => Value::Null,
-            };
-            self.emit(&job, job.status.as_str(), data)?;
+            // Replay jobs never reach the account stream: their records are
+            // read through the replay (`replay_jobs`).
+            if job.replay.is_none() {
+                let data = match job.status {
+                    JobStatus::Succeeded => json!({"result": job.result, "logs": job.logs}),
+                    JobStatus::Failed => json!({"error": job.error}),
+                    _ => Value::Null,
+                };
+                self.emit(&job, job.status.as_str(), data)?;
+            }
         }
         Ok(())
     }
@@ -708,9 +960,14 @@ impl Store {
         )? == 1)
     }
 
-    /// Appends an event to the account's private stream.
+    /// Appends an event to the account's private stream. A replay job's
+    /// never reach it: they go to the replay's feed (`crate::replay_feed`,
+    /// sent by the caller), never to the store.
     pub fn emit(&self, job: &Job, kind: &str, data: Value) -> Result<()> {
         let created = now_ms();
+        if job.replay.is_some() {
+            return Ok(());
+        }
         let event = json!({
             "kind": kind,
             "executionId": job.id,
@@ -785,7 +1042,7 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT attempts,cpu,reads,outputs FROM workflows WHERE id=?",
+                "SELECT attempts,cpu,reads,outputs,read_ms FROM workflows WHERE id=?",
                 params![id],
                 |r| {
                     Ok(WorkflowUsage {
@@ -793,6 +1050,7 @@ impl Store {
                         cpu: r.get(1)?,
                         reads: r.get::<_, i64>(2)? as u64,
                         outputs: r.get::<_, i64>(3)? as u64,
+                        read_ms: r.get(4)?,
                     })
                 },
             )
@@ -800,20 +1058,22 @@ impl Store {
             .unwrap_or_default())
     }
 
-    /// Adds to a workflow's usage (negative `cpu`/`reads` refund a reservation).
-    pub fn charge_workflow(
-        &self,
-        job: &Job,
-        attempts: u64,
-        cpu: f64,
-        reads: i64,
-        outputs: u64,
-    ) -> Result<()> {
+    /// Adds to a workflow's usage.
+    pub fn charge_workflow(&self, job: &Job, charge: &Charge) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO workflows(id,account,attempts,cpu,reads,outputs) VALUES(?,?,?,?,?,?)
+            "INSERT INTO workflows(id,account,attempts,cpu,reads,outputs,read_ms) VALUES(?,?,?,?,?,?,?)
              ON CONFLICT(id) DO UPDATE SET attempts=attempts+excluded.attempts, cpu=cpu+excluded.cpu,
-               reads=reads+excluded.reads, outputs=outputs+excluded.outputs",
-            params![job.workflow, job.account, attempts as i64, cpu, reads, outputs as i64],
+               reads=reads+excluded.reads, outputs=outputs+excluded.outputs,
+               read_ms=read_ms+excluded.read_ms",
+            params![
+                job.workflow,
+                job.account,
+                charge.attempts as i64,
+                charge.cpu_ms,
+                charge.read_bytes,
+                charge.output_bytes as i64,
+                charge.read_ms
+            ],
         )?;
         Ok(())
     }
@@ -914,46 +1174,464 @@ impl Store {
 
     // ---- measurements ---------------------------------------------------
 
-    /// Adds one attempt's usage to the account's daily counters.
+    /// Adds one attempt's usage and outcome to the account's daily counters.
     pub fn measure(
         &self,
         account: &str,
-        cpu_ms: f64,
-        wall_ms: f64,
-        read_bytes: u64,
+        usage: &crate::model::Usage,
         output_bytes: u64,
+        outcome: Ending,
     ) -> Result<()> {
+        let column = outcome_column(outcome);
+        let day = utc_day(now_ms());
+        for (table, key, key_value) in [
+            ("measurements", "account,day", Some(account)),
+            ("measurement_days", "day", None),
+        ] {
+            let (names, marks) = if key_value.is_some() {
+                ("account,day", "?1,?2")
+            } else {
+                ("day", "?2")
+            };
+            self.conn.execute(
+                &format!(
+                    "INSERT INTO {table}({names},attempts,cpu,wall,reads,outputs,read_ms,{column})
+                       VALUES({marks},1,?3,?4,?5,?6,?7,1) ON CONFLICT({key}) DO UPDATE SET
+                       attempts=attempts+1, cpu=cpu+excluded.cpu, wall=wall+excluded.wall,
+                       reads=reads+excluded.reads, outputs=outputs+excluded.outputs,
+                       read_ms=read_ms+excluded.read_ms, {column}={column}+1"
+                ),
+                params![
+                    account,
+                    day,
+                    usage.cpu_ms,
+                    usage.wall_ms,
+                    usage.read_bytes as i64,
+                    output_bytes as i64,
+                    usage.read_ms
+                ],
+            )?;
+        }
+        if usage.storage_calls > 0 {
+            self.conn.execute(
+                "UPDATE measurements SET storage_read=storage_read+?3,
+                   storage_written=storage_written+?4, storage_calls=storage_calls+?5,
+                   storage_ms=storage_ms+?6 WHERE account=?1 AND day=?2",
+                params![
+                    account,
+                    day,
+                    usage.storage_read_bytes as i64,
+                    usage.storage_write_bytes as i64,
+                    usage.storage_calls as i64,
+                    usage.storage_ms
+                ],
+            )?;
+        }
+        self.add_recent(account, &day, 1, usage.cpu_ms)
+    }
+
+    fn add_recent(&self, account: &str, day: &str, attempts: i64, cpu: f64) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO measurements VALUES(?,?,1,?,?,?,?) ON CONFLICT(account,day) DO UPDATE SET
-               attempts=attempts+1, cpu=cpu+excluded.cpu, wall=wall+excluded.wall,
-               reads=reads+excluded.reads, outputs=outputs+excluded.outputs",
-            params![
-                account,
-                utc_day(now_ms()),
-                cpu_ms,
-                wall_ms,
-                read_bytes as i64,
-                output_bytes as i64
-            ],
+            "INSERT INTO measurement_recent(account,last_day,attempts,cpu) VALUES(?,?,?,?)
+             ON CONFLICT(account) DO UPDATE SET last_day=MAX(last_day,excluded.last_day),
+               attempts=attempts+excluded.attempts, cpu=cpu+excluded.cpu",
+            params![account, day, attempts, cpu],
         )?;
         Ok(())
     }
 
+    /// Keeps `measurement_recent` on the last [`RECENT_DAYS`] days: when the
+    /// UTC day changed, subtracts each day that left the window (one indexed
+    /// pass over that day's rows) and drops accounts without a day left in
+    /// it. Rebuilt from `measurements` the first time, or after a gap longer
+    /// than the window. Called by [`Store::expire`] (every scheduler round).
+    pub fn roll_recent(&self, now: i64) -> Result<()> {
+        let today_ms = now - now.rem_euclid(DAY_MS);
+        let today = utc_day(today_ms);
+        let stored: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM measurement_meta WHERE key='recent_day'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if stored.as_deref() == Some(today.as_str()) {
+            return Ok(());
+        }
+        let first = utc_day(today_ms - (RECENT_DAYS - 1) * DAY_MS);
+        let gap = stored.as_deref().and_then(|stored| {
+            (1..=RECENT_DAYS).find(|k| utc_day(today_ms - k * DAY_MS) == stored)
+        });
+        match gap {
+            Some(gap) => {
+                for step in (0..gap).rev() {
+                    // Becoming `today - step`, the day 30 days before it leaves.
+                    let leaving = utc_day(today_ms - step * DAY_MS - RECENT_DAYS * DAY_MS);
+                    self.conn.execute(
+                        "UPDATE measurement_recent SET
+                           attempts=attempts-(SELECT attempts FROM measurements m
+                             WHERE m.account=measurement_recent.account AND m.day=?1),
+                           cpu=cpu-(SELECT cpu FROM measurements m
+                             WHERE m.account=measurement_recent.account AND m.day=?1)
+                         WHERE account IN
+                           (SELECT account FROM measurements INDEXED BY measurements_by_day WHERE day=?1)",
+                        params![leaving],
+                    )?;
+                }
+                self.conn.execute(
+                    "DELETE FROM measurement_recent WHERE last_day<?",
+                    params![first],
+                )?;
+            }
+            None => {
+                self.conn.execute("DELETE FROM measurement_recent", [])?;
+                self.conn.execute(
+                    "INSERT INTO measurement_recent(account,last_day,attempts,cpu)
+                     SELECT account, MAX(day), SUM(attempts), SUM(cpu) FROM measurements
+                     WHERE day>=? AND day<=? GROUP BY account",
+                    params![first, today],
+                )?;
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO measurement_meta VALUES('recent_day',?)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![today],
+        )?;
+        Ok(())
+    }
+
+    /// History read outside an execution (replay sources): reads only.
+    pub fn measure_reads(&self, account: &str, bytes: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO measurements(account,day,reads) VALUES(?,?,?) ON CONFLICT(account,day)
+               DO UPDATE SET reads=reads+excluded.reads",
+            params![account, utc_day(now_ms()), bytes as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Adds one HTTP storage request (functions count theirs in
+    /// [`Store::measure`]) to the account's daily counters: bytes actually
+    /// sent or stored, and the time it took.
+    pub fn measure_storage(&self, account: &str, read: u64, written: u64, ms: f64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO measurements(account,day,storage_read,storage_written,storage_calls,storage_ms)
+               VALUES(?,?,?,?,1,?)
+               ON CONFLICT(account,day) DO UPDATE SET storage_read=storage_read+excluded.storage_read,
+               storage_written=storage_written+excluded.storage_written,
+               storage_calls=storage_calls+1, storage_ms=storage_ms+excluded.storage_ms",
+            params![account, utc_day(now_ms()), read as i64, written as i64, ms],
+        )?;
+        Ok(())
+    }
+
+    /// One request of the history export (`crate::export`).
+    pub fn measure_export(&self, account: &str, now: i64, bytes: u64, read_ms: f64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO export_usage(account,day,requests,bytes,read_ms) VALUES(?,?,1,?,?)
+               ON CONFLICT(account,day) DO UPDATE SET requests=requests+1,
+               bytes=bytes+excluded.bytes, read_ms=read_ms+excluded.read_ms",
+            params![account, utc_day(now), bytes as i64, read_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Counts a launch refused because the account's queue is full (not an attempt).
+    pub fn measure_refused(&self, account: &str) -> Result<()> {
+        let day = utc_day(now_ms());
+        self.conn.execute(
+            "INSERT INTO measurements(account,day,refused) VALUES(?,?,1)
+             ON CONFLICT(account,day) DO UPDATE SET refused=refused+1",
+            params![account, day],
+        )?;
+        self.conn.execute(
+            "INSERT INTO measurement_days(day,refused) VALUES(?,1)
+             ON CONFLICT(day) DO UPDATE SET refused=refused+1",
+            params![day],
+        )?;
+        self.add_recent(account, &day, 0, 0.0)
+    }
+
+    /// Reads `account, day,` then [`USAGE_COLUMNS`] (`attempts` is derived).
+    fn day_usage_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<DayUsage> {
+        let mut outcomes = EndingCounts::default();
+        for (i, outcome) in Ending::ALL.iter().enumerate() {
+            outcomes.add(*outcome, r.get::<_, i64>(8 + i)?.max(0) as u64);
+        }
+        Ok(DayUsage {
+            account: r.get(0)?,
+            day: r.get(1)?,
+            cpu_ms: r.get(3)?,
+            wall_ms: r.get(4)?,
+            read_bytes: r.get::<_, i64>(5)?.max(0) as u64,
+            output_bytes: r.get::<_, i64>(6)?.max(0) as u64,
+            read_ms: r.get(7)?,
+            outcomes,
+        })
+    }
+
+    /// All accounts together, per day from `from_day` on (`measurement_days`:
+    /// at most one row a day; `account` is empty).
+    pub fn admin_days(&self, from_day: &str) -> Result<Vec<DayUsage>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT '',day,{} FROM measurement_days WHERE day>=? ORDER BY day",
+            USAGE_COLUMNS.join(",")
+        ))?;
+        let rows = stmt.query_map(params![from_day], Self::day_usage_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// One account's days from `from_day` on (primary key range).
+    pub fn admin_account_days(&self, account: &str, from_day: &str) -> Result<Vec<DayUsage>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT account,day,{} FROM measurements WHERE account=? AND day>=?",
+            USAGE_COLUMNS.join(",")
+        ))?;
+        let rows = stmt.query_map(params![account, from_day], Self::day_usage_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The `limit` accounts with the most attempts today (only today's rows
+    /// of the `measurements_by_day` index are read).
+    pub fn admin_top_today(&self, today: &str, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT account FROM measurements INDEXED BY measurements_by_day WHERE day=?
+             ORDER BY attempts DESC, cpu DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![today, limit as i64], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The `limit` accounts with the most attempts over the last
+    /// [`RECENT_DAYS`] days, and how many accounts have measurements in
+    /// them (`measurement_recent`: one row per such account, ranked by an
+    /// index).
+    pub fn admin_top_recent(&self, first_day: &str, limit: usize) -> Result<(Vec<String>, u64)> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT account FROM measurement_recent WHERE last_day>=?
+             ORDER BY attempts DESC, cpu DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![first_day, limit as i64], |r| r.get(0))?;
+        let top = rows.collect::<rusqlite::Result<_>>()?;
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM measurement_recent WHERE last_day>=?",
+            params![first_day],
+            |r| r.get(0),
+        )?;
+        Ok((top, count.max(0) as u64))
+    }
+
+    /// Whether the account has measurements from `first_day` on (within
+    /// the last [`RECENT_DAYS`] days).
+    pub fn measured_since(&self, account: &str, first_day: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT 1 FROM measurement_recent WHERE account=? AND last_day>=?",
+                params![account, first_day],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Queued and running jobs per account (`jobs_queue` index: only
+    /// active rows are read).
+    pub fn admin_queues(&self) -> Result<Vec<AccountQueue>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT account, SUM(status='queued'), SUM(status='running'), COUNT(DISTINCT workflow)
+             FROM jobs WHERE status IN ('queued','running') GROUP BY account",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(AccountQueue {
+                account: r.get(0)?,
+                queued: r.get::<_, i64>(1)? as u64,
+                running: r.get::<_, i64>(2)? as u64,
+                workflows: r.get::<_, i64>(3)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Export usage of `account` on the UTC day of `now`.
+    pub fn export_today(&self, account: &str, now: i64) -> Result<crate::export::ExportUsage> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT requests,bytes,read_ms FROM export_usage WHERE account=? AND day=?",
+                params![account, utc_day(now)],
+                |r| {
+                    Ok(crate::export::ExportUsage {
+                        requests: r.get::<_, i64>(0)? as u64,
+                        bytes: r.get::<_, i64>(1)? as u64,
+                        read_ms: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+
+    /// Daily usage, executions and history exports (`exportRequests`,
+    /// `exportBytes`, `exportReadMs`), newest day first, 31 days.
     pub fn measurements(&self, account: &str) -> Result<Value> {
+        let mut days: BTreeMap<String, Value> = BTreeMap::new();
         let mut stmt = self.conn.prepare(
-            "SELECT day,attempts,cpu,wall,reads,outputs FROM measurements WHERE account=? ORDER BY day DESC LIMIT 31",
+            "SELECT day,attempts,cpu,wall,reads,outputs,read_ms,storage_read,storage_written,
+                 storage_calls,storage_ms FROM measurements
+               WHERE account=? AND (attempts>0 OR storage_calls>0) ORDER BY day DESC LIMIT 31",
         )?;
         let rows = stmt.query_map(params![account], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                json!({
+                    "day": r.get::<_, String>(0)?,
+                    "attempts": r.get::<_, i64>(1)?,
+                    "cpuMs": r.get::<_, f64>(2)?,
+                    "wallMs": r.get::<_, f64>(3)?,
+                    "readBytes": r.get::<_, i64>(4)?,
+                    "outputBytes": r.get::<_, i64>(5)?,
+                    "readMs": r.get::<_, f64>(6)?,
+                    "storageReadBytes": r.get::<_, i64>(7)?,
+                    "storageWrittenBytes": r.get::<_, i64>(8)?,
+                    "storageCalls": r.get::<_, i64>(9)?,
+                    "storageMs": r.get::<_, f64>(10)?,
+                }),
+            ))
+        })?;
+        for row in rows {
+            let (day, v) = row?;
+            days.insert(day, v);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT day,requests,bytes,read_ms FROM export_usage WHERE account=? ORDER BY day DESC LIMIT 31",
+        )?;
+        let rows = stmt.query_map(params![account], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, f64>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (day, requests, bytes, ms) = row?;
+            let v = days.entry(day.clone()).or_insert_with(|| {
+                json!({"day": day, "attempts": 0, "cpuMs": 0.0, "wallMs": 0.0,
+                       "readBytes": 0, "outputBytes": 0, "readMs": 0.0,
+                       "storageReadBytes": 0, "storageWrittenBytes": 0, "storageCalls": 0,
+                       "storageMs": 0.0})
+            });
+            v["exportRequests"] = requests.into();
+            v["exportBytes"] = bytes.into();
+            v["exportReadMs"] = ms.into();
+        }
+        Ok(Value::Array(days.into_values().rev().take(31).collect()))
+    }
+
+    // ---- operator history (crate::monitor) -----------------------------
+
+    /// Writes what changed in the monitor, the process' heartbeat, and
+    /// prunes: two days of buckets, four times [`RECENT`] entries of each
+    /// kind, the last 100 starts.
+    pub fn ops_save(&self, pending: &Pending, started: i64, version: &str, now: i64) -> Result<()> {
+        for b in &pending.buckets {
+            self.conn.execute(
+                "INSERT INTO ops_buckets VALUES(?,?) ON CONFLICT(t) DO UPDATE SET body=excluded.body",
+                params![b.t, serde_json::to_string(b)?],
+            )?;
+        }
+        for (kind, e) in &pending.entries {
+            self.conn.execute(
+                "INSERT INTO ops_entries VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                   updated=excluded.updated, body=excluded.body",
+                params![e.id, kind, e.updated_at, serde_json::to_string(e)?],
+            )?;
+        }
+        self.conn.execute(
+            "INSERT INTO ops_starts(started,version,last_seen) VALUES(?,?,?)
+             ON CONFLICT(started) DO UPDATE SET last_seen=excluded.last_seen",
+            params![started, version, now],
+        )?;
+        self.conn.execute(
+            "DELETE FROM ops_buckets WHERE t<?",
+            params![now - 2 * DAY_MS - BUCKET_MS],
+        )?;
+        for kind in ENTRY_KINDS {
+            self.conn.execute(
+                "DELETE FROM ops_entries WHERE kind=?1 AND id NOT IN
+                   (SELECT id FROM ops_entries WHERE kind=?1 ORDER BY updated DESC LIMIT ?2)",
+                params![kind, (RECENT * 4) as i64],
+            )?;
+        }
+        self.conn.execute(
+            "DELETE FROM ops_starts WHERE started NOT IN
+               (SELECT started FROM ops_starts ORDER BY started DESC LIMIT 100)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Marks a clean stop of the process started at `started`.
+    pub fn ops_stopped(&self, started: i64, now: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE ops_starts SET stopped=?, last_seen=? WHERE started=?",
+            params![now, now, started],
+        )?;
+        Ok(())
+    }
+
+    /// Saved buckets from `since` on, and the newest [`RECENT`] entries of
+    /// each kind ([`ENTRY_KINDS`]), oldest first.
+    pub fn ops_load(&self, since: i64) -> Result<SavedOps> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT body FROM ops_buckets WHERE t>=? ORDER BY t")?;
+        let mut buckets = Vec::new();
+        for body in stmt.query_map(params![since], |r| r.get::<_, String>(0))? {
+            // A row this version cannot read is skipped, not fatal.
+            if let Ok(b) = serde_json::from_str(&body?) {
+                buckets.push(b);
+            }
+        }
+        let entries = |kind: &str| -> Result<Vec<Entry>> {
+            let mut stmt = self.conn.prepare(
+                "SELECT body FROM (SELECT body, updated FROM ops_entries WHERE kind=?
+                   ORDER BY updated DESC LIMIT ?) ORDER BY updated",
+            )?;
+            let mut out = Vec::new();
+            for body in stmt.query_map(params![kind, RECENT as i64], |r| r.get::<_, String>(0))? {
+                if let Ok(e) = serde_json::from_str(&body?) {
+                    out.push(e);
+                }
+            }
+            Ok(out)
+        };
+        let mut all = Vec::new();
+        for kind in ENTRY_KINDS {
+            all.extend(entries(kind)?.into_iter().map(|e| (kind.to_string(), e)));
+        }
+        Ok((buckets, all))
+    }
+
+    /// The last `count` process starts, newest first: version, last
+    /// heartbeat and clean stop (none: it died, was killed or the host went
+    /// down).
+    pub fn ops_starts(&self, count: u32) -> Result<Vec<Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT started,version,last_seen,stopped FROM ops_starts ORDER BY started DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![count], |r| {
             Ok(json!({
-                "day": r.get::<_, String>(0)?,
-                "attempts": r.get::<_, i64>(1)?,
-                "cpuMs": r.get::<_, f64>(2)?,
-                "wallMs": r.get::<_, f64>(3)?,
-                "readBytes": r.get::<_, i64>(4)?,
-                "outputBytes": r.get::<_, i64>(5)?,
+                "startedAt": r.get::<_, i64>(0)?,
+                "version": r.get::<_, String>(1)?,
+                "lastSeenAt": r.get::<_, i64>(2)?,
+                "stoppedAt": r.get::<_, Option<i64>>(3)?,
             }))
         })?;
-        Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     // ---- price leases ---------------------------------------------------
@@ -987,6 +1665,7 @@ impl Store {
 
     /// Expires results past their TTL and prunes old metadata and events.
     pub fn expire(&self, now: i64) -> Result<()> {
+        self.roll_recent(now)?;
         let expired = self.jobs_where(
             "WHERE status IN ('succeeded','failed') AND expires_at<=?",
             params![now],
@@ -1028,6 +1707,219 @@ impl Store {
             "DELETE FROM events WHERE created<?",
             params![now - STREAM_RETENTION_MS],
         )?;
+        let oldest = utc_day(now - MEASUREMENT_RETENTION_DAYS * DAY_MS);
+        self.conn
+            .execute("DELETE FROM measurements WHERE day<?", params![oldest])?;
+        self.conn
+            .execute("DELETE FROM measurement_days WHERE day<?", params![oldest])?;
+        self.purge_replays(now - DAY_MS)?;
+        Ok(())
+    }
+
+    // ---- replays ---------------------------------------------------------
+
+    pub fn put_replay(&self, account: &str, record: &Value) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO replays(id,account,program,status,created,ended,body) VALUES(?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(id) DO UPDATE SET status=excluded.status, ended=excluded.ended, body=excluded.body",
+            params![
+                record["id"].as_str(),
+                account,
+                record["program"].as_str(),
+                record["status"].as_str(),
+                record["createdAt"].as_i64(),
+                record["endedAt"].as_i64(),
+                record.to_string()
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn replay(&self, account: &str, id: &str) -> Result<Option<Value>> {
+        let body: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT body FROM replays WHERE account=? AND id=?",
+                params![account, id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(body.map(|b| serde_json::from_str(&b)).transpose()?)
+    }
+
+    /// Replays of an account (of one program), newest first.
+    pub fn replays(&self, account: &str, program: Option<&str>, limit: u32) -> Result<Vec<Value>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT body FROM replays WHERE account=?1 AND (?2 IS NULL OR program=?2)
+             ORDER BY created DESC LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![account, program, limit], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    /// Replays not finished yet, of every account.
+    pub fn unfinished_replays(&self) -> Result<Vec<(String, Value)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT account, body FROM replays WHERE status IN ('queued','running','cancelling')",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (a, b) = row?;
+            out.push((a, serde_json::from_str(&b)?));
+        }
+        Ok(out)
+    }
+
+    /// Unfinished replays of an account.
+    pub fn running_replays(&self, account: &str) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM replays
+             WHERE account=?1 AND status IN ('queued','running','cancelling')",
+            params![account],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Replays of every account for the admin snapshot: how many are
+    /// unfinished, how many started since `since`, and the `limit` accounts
+    /// with the most unfinished then started ones (`replays_account` index).
+    pub fn admin_replays(&self, since: i64, limit: usize) -> Result<Value> {
+        let (active, started): (i64, i64) = self.conn.query_row(
+            "SELECT COALESCE(SUM(status IN ('queued','running','cancelling')),0),
+                    COALESCE(SUM(created>=?1),0) FROM replays",
+            params![since],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT account, SUM(status IN ('queued','running','cancelling')) AS active,
+                    SUM(created>=?1) AS started, SUM(status='failed' AND created>=?1)
+             FROM replays GROUP BY account HAVING active>0 OR started>0
+             ORDER BY active DESC, started DESC, account LIMIT ?2",
+        )?;
+        let rows: Vec<Value> = stmt
+            .query_map(params![since, limit as i64], |r| {
+                Ok(json!({
+                    "account": r.get::<_, String>(0)?,
+                    "active": r.get::<_, i64>(1)?,
+                    "startedToday": r.get::<_, i64>(2)?,
+                    "failedToday": r.get::<_, i64>(3)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(json!({"active": active, "startedToday": started, "accounts": rows}))
+    }
+
+    /// History exports of `day` for the admin snapshot: totals and the
+    /// `limit` accounts that used the most bytes.
+    pub fn admin_exports(&self, day: &str, limit: usize) -> Result<Value> {
+        let (accounts, requests, bytes, read_ms): (i64, i64, i64, f64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(requests),0), COALESCE(SUM(bytes),0),
+                    COALESCE(SUM(read_ms),0) FROM export_usage WHERE day=?",
+            params![day],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT account, requests, bytes, read_ms FROM export_usage WHERE day=?
+             ORDER BY bytes DESC, account LIMIT ?",
+        )?;
+        let rows: Vec<Value> = stmt
+            .query_map(params![day, limit as i64], |r| {
+                Ok(json!({
+                    "account": r.get::<_, String>(0)?,
+                    "requests": r.get::<_, i64>(1)?,
+                    "bytes": r.get::<_, i64>(2)?,
+                    "readMs": r.get::<_, f64>(3)?,
+                }))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(
+            json!({"accounts": accounts, "requests": requests, "bytes": bytes,
+            "readMs": read_ms, "top": rows}),
+        )
+    }
+
+    /// Whether a job of the replay is queued or running (children included).
+    pub fn replay_busy(&self, replay: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE json_extract(body,'$.replay')=?
+               AND status IN ('queued','running'))",
+            params![replay],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Executions of a replay, oldest first, after the `after`th.
+    pub fn replay_jobs(
+        &self,
+        account: &str,
+        replay: &str,
+        after: u32,
+        limit: u32,
+    ) -> Result<Vec<Job>> {
+        self.jobs_where(
+            "WHERE account=? AND json_extract(body,'$.replay')=? ORDER BY rowid LIMIT ? OFFSET ?",
+            params![account, replay, limit, after],
+        )
+    }
+
+    /// Removes the final jobs of a replay (every status but queued and
+    /// running) and answers them, oldest first: their records go to the
+    /// replay's feed (`replay::forward_jobs`), the store keeps only work
+    /// that still runs.
+    pub fn take_replay_jobs(&self, account: &str, replay: &str) -> Result<Vec<Job>> {
+        let jobs = self.jobs_where(
+            "WHERE account=? AND json_extract(body,'$.replay')=? AND status NOT IN ('queued','running')
+             ORDER BY rowid",
+            params![account, replay],
+        )?;
+        for job in &jobs {
+            self.conn.execute(
+                "DELETE FROM jobs WHERE account=? AND id=?",
+                params![account, job.id],
+            )?;
+        }
+        Ok(jobs)
+    }
+
+    /// Adds an attempt's usage to its replay (`usage` of the record).
+    pub fn charge_replay(&self, replay: &str, usage: &crate::model::Usage) -> Result<()> {
+        self.conn.execute(
+            "UPDATE replays SET body=json_set(body,
+               '$.usage.cpuMs', COALESCE(json_extract(body,'$.usage.cpuMs'),0)+?2,
+               '$.usage.readBytes', COALESCE(json_extract(body,'$.usage.readBytes'),0)+?3,
+               '$.usage.readMs', COALESCE(json_extract(body,'$.usage.readMs'),0)+?4,
+               '$.usage.attempts', COALESCE(json_extract(body,'$.usage.attempts'),0)+1)
+             WHERE id=?1",
+            params![replay, usage.cpu_ms, usage.read_bytes as i64, usage.read_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Drops the replays ended before `before`, their sandboxed state, the
+    /// final jobs left of them and the emits older versions stored.
+    pub fn purge_replays(&self, before: i64) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT account, program, id FROM replays WHERE ended<?")?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map(params![before], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (account, program, id) in rows {
+            self.state_clear(&account, &crate::replay::state_owner(&program, &id))?;
+            self.conn
+                .execute("DELETE FROM replay_emits WHERE replay=?", params![id])?;
+            self.conn.execute(
+                "DELETE FROM jobs WHERE json_extract(body,'$.replay')=? AND status NOT IN ('queued','running')",
+                params![id],
+            )?;
+            self.conn
+                .execute("DELETE FROM replays WHERE id=?", params![id])?;
+        }
         Ok(())
     }
 
@@ -1060,6 +1952,20 @@ mod tests {
             },
             now_ms(),
         )
+    }
+
+    #[test]
+    fn a_job_id_of_another_account_is_never_overwritten() {
+        let (_dir, db) = db();
+        let alice = job("same-id");
+        db.tx(|s| s.put_job(&alice)).unwrap();
+        let mut bob = job("same-id");
+        bob.account = "bob".into();
+        bob.function = "other".into();
+        assert!(db.tx(|s| s.put_job(&bob)).is_err());
+        let kept = db.read(|s| s.job("alice", "same-id")).unwrap().unwrap();
+        assert_eq!(kept.function, "main");
+        assert!(db.read(|s| s.job("bob", "same-id")).unwrap().is_none());
     }
 
     #[test]
@@ -1154,6 +2060,8 @@ mod tests {
             .unwrap();
             db.exec_batch(
                 "ALTER TABLE jobs DROP COLUMN wseq; ALTER TABLE jobs DROP COLUMN spawn;
+                 ALTER TABLE workflows DROP COLUMN read_ms;
+                 ALTER TABLE measurements DROP COLUMN read_ms;
                  PRAGMA user_version=1;",
             )
             .unwrap();
@@ -1167,6 +2075,366 @@ mod tests {
         assert_eq!(version, SCHEMA_VERSION);
         assert_eq!(due_ids(&db), ["a1", "a2"]);
         assert_eq!(db.read(|s| s.job_spawn("alice", "a1")).unwrap(), Some(None));
+    }
+
+    #[test]
+    fn a_version_2_store_gets_read_time_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.sqlite");
+        let j = job("a1");
+        {
+            let db = Db::open(&path).unwrap();
+            db.exec_batch(
+                "ALTER TABLE workflows DROP COLUMN read_ms;
+                 ALTER TABLE measurements DROP COLUMN read_ms;
+                 PRAGMA user_version=2;",
+            )
+            .unwrap();
+            db.lock()
+                .conn
+                .execute(
+                    "INSERT INTO workflows(id,account,attempts,cpu,reads,outputs) VALUES(?,?,1,5.0,7,0)",
+                    params![j.workflow, j.account],
+                )
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .lock()
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let usage = db.read(|s| s.workflow_usage(&j.workflow)).unwrap();
+        assert_eq!((usage.cpu, usage.reads, usage.read_ms), (5.0, 7, 0.0));
+        db.tx(|s| {
+            s.charge_workflow(
+                &j,
+                &Charge {
+                    read_ms: 250.0,
+                    ..Charge::default()
+                },
+            )?;
+            let usage = crate::model::Usage {
+                cpu_ms: 10.0,
+                read_ms: 40.0,
+                ..Default::default()
+            };
+            s.measure(&j.account, &usage, 0, Ending::Ok)
+        })
+        .unwrap();
+        assert_eq!(
+            db.read(|s| s.workflow_usage(&j.workflow)).unwrap().read_ms,
+            250.0
+        );
+        let days = db.read(|s| s.measurements(&j.account)).unwrap();
+        assert_eq!(days[0]["readMs"], 40.0);
+        assert_eq!(days[0]["cpuMs"], 10.0);
+    }
+
+    /// A store created by the production schema (`testdata/schema-v2.sql`:
+    /// `main`) or by #34 (`schema-v3.sql`), with rows, upgraded to
+    /// [`SCHEMA_VERSION`] in one open: nothing lost, every later column and
+    /// table there, and a second open changes nothing.
+    fn upgrade_from(schema: &str, version: i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("funrun.sqlite");
+        let today = utc_day(now_ms());
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(schema).unwrap();
+            conn.execute_batch(&format!(
+                "INSERT INTO programs VALUES('alice','p','v1',1,0,3);
+                 INSERT INTO state VALUES('alice','p','k','{{\"n\":1}}',7);
+                 INSERT INTO workflows(id,account,attempts,cpu,reads,outputs) VALUES('w','alice',2,5.0,7,1);
+                 INSERT INTO measurements(account,day,attempts,cpu,wall,reads,outputs)
+                   VALUES('alice','2026-01-01',4,8.0,9.0,10,11),('alice','{today}',1,2.0,3.0,4,5);"
+            ))
+            .unwrap();
+            let v: i64 = conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, version);
+        }
+        for round in 0..2 {
+            let db = Db::open(&path).unwrap();
+            let v: i64 = db
+                .lock()
+                .conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, SCHEMA_VERSION, "round {round}");
+            let columns: Vec<String> = db
+                .lock()
+                .conn
+                .prepare("SELECT name FROM pragma_table_info('measurements')")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            for c in USAGE_COLUMNS.iter().copied().chain([
+                "storage_read",
+                "storage_written",
+                "storage_calls",
+                "storage_ms",
+            ]) {
+                assert!(
+                    columns.iter().any(|x| x == c),
+                    "measurements.{c} (round {round})"
+                );
+            }
+            for table in [
+                "measurement_days",
+                "measurement_recent",
+                "ops_buckets",
+                "export_usage",
+                "replays",
+                "replay_emits",
+                "webhooks",
+                "webhook_messages",
+            ] {
+                let n: i64 = db
+                    .lock()
+                    .conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+                        params![table],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(n, 1, "table {table}");
+            }
+            let usage = db.read(|s| s.workflow_usage("w")).unwrap();
+            assert_eq!((usage.cpu, usage.reads), (5.0, 7));
+            if round == 0 {
+                // The daily totals were rebuilt from the old rows.
+                let days = db.read(|s| s.admin_days("2025-12-31")).unwrap();
+                assert_eq!(days.len(), 2);
+                assert_eq!(days[0].cpu_ms, 8.0);
+                db.tx(|s| {
+                    let usage = crate::model::Usage {
+                        cpu_ms: 1.0,
+                        storage_read_bytes: 100,
+                        storage_write_bytes: 50,
+                        storage_calls: 2,
+                        storage_ms: 1.5,
+                        ..Default::default()
+                    };
+                    s.measure("alice", &usage, 0, Ending::Ok)?;
+                    s.measure_storage("bob", 10, 0, 0.5)
+                })
+                .unwrap();
+            }
+            let m = db.read(|s| s.measurements("alice")).unwrap();
+            assert_eq!(m[0]["day"], today.as_str());
+            assert_eq!(m[0]["attempts"], 2);
+            assert_eq!(m[0]["cpuMs"], 3.0);
+            assert_eq!(m[0]["storageReadBytes"], 100);
+            assert_eq!(m[0]["storageCalls"], 2);
+            assert_eq!(m[1]["day"], "2026-01-01");
+            assert_eq!(m[1]["attempts"], 4);
+            // HTTP storage only: listed although no execution ran.
+            assert_eq!(
+                db.read(|s| s.measurements("bob")).unwrap()[0]["storageCalls"],
+                1
+            );
+            let state: Option<String> = db
+                .lock()
+                .conn
+                .query_row("SELECT value FROM state WHERE account='alice'", [], |r| {
+                    r.get(0)
+                })
+                .optional()
+                .unwrap();
+            assert_eq!(state.as_deref(), Some("{\"n\":1}"));
+        }
+    }
+
+    #[test]
+    fn the_production_v2_store_upgrades_to_the_current_schema() {
+        upgrade_from(include_str!("testdata/schema-v2.sql"), 2);
+    }
+
+    #[test]
+    fn a_v3_store_upgrades_to_the_current_schema() {
+        upgrade_from(include_str!("testdata/schema-v3.sql"), 3);
+    }
+
+    #[test]
+    fn a_version_3_store_gets_outcome_counters_and_keeps_its_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f.sqlite");
+        {
+            let db = Db::open(&path).unwrap();
+            let mut drop = String::new();
+            for column in OUTCOME_COLUMNS.split(',') {
+                let name = column.split_whitespace().next().unwrap();
+                drop.push_str(&format!("ALTER TABLE measurements DROP COLUMN {name};"));
+            }
+            db.exec_batch(&format!(
+                "DROP INDEX measurements_by_day; DROP TABLE measurement_days; {drop}
+                 INSERT INTO measurements(account,day,attempts,cpu) VALUES('a','{}',3,9.0);
+                 PRAGMA user_version=3;",
+                utc_day(now_ms())
+            ))
+            .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let version: i64 = db
+            .lock()
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        let usage = crate::model::Usage {
+            cpu_ms: 1.0,
+            ..Default::default()
+        };
+        db.tx(|s| {
+            s.measure("a", &usage, 0, Ending::Cpu)?;
+            s.measure("a", &usage, 0, Ending::Ok)?;
+            s.measure("b", &usage, 0, Ending::Sandbox)?;
+            s.measure_refused("b")
+        })
+        .unwrap();
+        let today = utc_day(now_ms());
+        let (a, b) = db
+            .read(|s| {
+                Ok((
+                    s.admin_account_days("a", &today)?,
+                    s.admin_account_days("b", &today)?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(a[0].cpu_ms, 11.0);
+        assert_eq!(a[0].outcomes.get(Ending::Cpu), 1);
+        assert_eq!(a[0].outcomes.get(Ending::Ok), 1);
+        assert_eq!(b[0].outcomes.get(Ending::Sandbox), 1);
+        assert_eq!(b[0].outcomes.get(Ending::Refused), 1);
+        // The daily totals were rebuilt from the existing row, then kept up.
+        let total = db.read(|s| s.admin_days(&today)).unwrap();
+        assert_eq!(total.len(), 1);
+        assert_eq!(total[0].cpu_ms, 12.0);
+        assert_eq!(total[0].outcomes.get(Ending::Refused), 1);
+        assert_eq!(total[0].outcomes.get(Ending::Sandbox), 1);
+        // The first scheduler round builds the 30-day ranking from what is there.
+        db.tx(|s| s.roll_recent(now_ms())).unwrap();
+        let (top, count) = db.read(|s| s.admin_top_recent(&today, 1)).unwrap();
+        assert_eq!((top, count), (vec!["a".to_string()], 2));
+        assert_eq!(
+            db.read(|s| s.admin_top_today(&today, 5)).unwrap(),
+            ["a", "b"]
+        );
+        assert!(db.read(|s| s.measured_since("b", &today)).unwrap());
+        assert!(!db.read(|s| s.measured_since("c", &today)).unwrap());
+        // The public API keeps its shape: a refusal is not an attempt.
+        let public = db.read(|s| s.measurements("b")).unwrap();
+        assert_eq!(public[0]["attempts"], 1);
+        assert!(public[0].get("refused").is_none());
+    }
+
+    #[test]
+    fn old_measurements_are_pruned_and_queues_are_counted_per_account() {
+        let (_dir, db) = db();
+        let old = utc_day(now_ms() - (MEASUREMENT_RETENTION_DAYS + 1) * DAY_MS);
+        db.exec_batch(&format!(
+            "INSERT INTO measurements(account,day,attempts) VALUES('a','{old}',1);
+             INSERT INTO measurement_days(day,attempts) VALUES('{old}',1);"
+        ))
+        .unwrap();
+        db.tx(|s| {
+            s.put_job(&job("q1"))?;
+            s.put_job(&job("q2"))?;
+            s.expire(now_ms())
+        })
+        .unwrap();
+        assert!(db.read(|s| s.admin_days("0000-00-00")).unwrap().is_empty());
+        assert_eq!(
+            db.read(|s| s.admin_top_recent("0000-00-00", 5)).unwrap().1,
+            0
+        );
+        let queues = db.read(|s| s.admin_queues()).unwrap();
+        assert_eq!(queues.len(), 1);
+        assert_eq!((queues[0].queued, queues[0].running), (2, 0));
+        assert!(db.file_bytes() > 0);
+    }
+
+    /// `measurement_recent` always equals the last 30 days of
+    /// `measurements`, day after day, after a gap, and after a long gap.
+    #[test]
+    fn the_30_day_ranking_follows_the_days() {
+        let (_dir, db) = db();
+        let base = 1_800_000_000_000 - 1_800_000_000_000 % DAY_MS;
+        // One day of measurements, as `measure` writes them that day.
+        let measure_day = |d: i64| {
+            db.tx(|s| {
+                for (a, n) in [("a", 1i64), ("b", 2)] {
+                    // b stops measuring after day 45.
+                    if a == "b" && d > 45 {
+                        continue;
+                    }
+                    let day = utc_day(base + d * DAY_MS);
+                    s.conn.execute(
+                        "INSERT INTO measurements(account,day,attempts,cpu) VALUES(?,?,?,?)",
+                        params![a, day, n, n as f64 + 0.5],
+                    )?;
+                    s.add_recent(a, &day, n, n as f64 + 0.5)?;
+                }
+                Ok(())
+            })
+            .unwrap()
+        };
+        // History from before the table existed: days 0..=40.
+        for d in 0..=40 {
+            measure_day(d);
+        }
+        db.exec_batch("DELETE FROM measurement_recent").unwrap();
+        let expected = |today: i64| -> Vec<(String, i64, f64)> {
+            let first = utc_day(base + (today - RECENT_DAYS + 1) * DAY_MS);
+            let last = utc_day(base + today * DAY_MS);
+            let lock = db.lock();
+            let mut stmt = lock
+                .conn
+                .prepare(
+                    "SELECT account,SUM(attempts),SUM(cpu) FROM measurements
+                     WHERE day>=? AND day<=? GROUP BY account ORDER BY account",
+                )
+                .unwrap();
+            stmt.query_map(params![first, last], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        let actual = || -> Vec<(String, i64, f64)> {
+            let lock = db.lock();
+            let mut stmt = lock
+                .conn
+                .prepare("SELECT account,attempts,cpu FROM measurement_recent ORDER BY account")
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        // Built at day 40 (no window stored yet), then day by day, then a
+        // 5-day gap (service down), then a gap longer than the window
+        // (rebuilt). Each day: the first round rolls, then the day measures.
+        db.tx(|s| s.roll_recent(base + 40 * DAY_MS + 3_600_000))
+            .unwrap();
+        assert_eq!(actual(), expected(40), "day 40");
+        for today in (41..=60).chain([65, 79]) {
+            db.tx(|s| s.roll_recent(base + today * DAY_MS + 3_600_000))
+                .unwrap();
+            measure_day(today);
+            assert_eq!(actual(), expected(today), "day {today}");
+        }
+        // b has no day left in the window: gone from the ranking and count.
+        let first = utc_day(base + (79 - RECENT_DAYS + 1) * DAY_MS);
+        let (top, count) = db.read(|s| s.admin_top_recent(&first, 5)).unwrap();
+        assert_eq!((top, count), (vec!["a".to_string()], 1));
     }
 
     #[test]

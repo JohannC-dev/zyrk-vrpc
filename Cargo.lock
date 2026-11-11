@@ -617,10 +617,13 @@ dependencies = [
 name = "funrun"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "async-trait",
  "axum",
  "bs58",
  "funrun-proto",
+ "futures-util",
+ "history-columns",
  "hyper",
  "hyper-util",
  "libc",
@@ -633,6 +636,7 @@ dependencies = [
  "token-history",
  "tokio",
  "uuid",
+ "zstd",
 ]
 
 [[package]]
@@ -2226,6 +2230,9 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bs58",
+ "funrun-proto",
+ "history-columns",
+ "libc",
  "pump-decode",
  "rusqlite",
  "serde",

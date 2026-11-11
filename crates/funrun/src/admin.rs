@@ -1,0 +1,490 @@
+//! `GET /admin/snapshot`: the operator's view of the service. Fetched on
+//! demand only, while an admin has the dashboard page open (Convex action ->
+//! gateway `/internal/funrun/snapshot` -> here, every ~15 s); nothing is
+//! pushed or stored elsewhere. Never proxied to users (see `server.rs`).
+//!
+//! Cheap to build, whatever the number of accounts: in-memory state, the
+//! active jobs, the daily totals (`measurement_days`, one row a day), the
+//! top of today (today's index entries) and of the last 30 days
+//! (`measurement_recent`, one row per account, ranked by an index), the
+//! days of at most
+//! [`LIVE_CANDIDATES`] + 2 × [`TOP_ACCOUNTS`] accounts, the last process
+//! starts, and a few `/proc` and cgroup files. The [`TOP_ACCOUNTS`] busiest
+//! accounts are listed; `otherAccounts` is the daily totals minus them.
+//! The HTTP route also caches it for [`CACHE_MS`] (`server.rs`).
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use serde_json::{Value, json};
+
+use crate::engine::Engine;
+use crate::error::Result;
+use crate::model::now_ms;
+use crate::monitor::EndingCounts;
+use crate::sandbox::{SandboxInfo, rss_bytes};
+use crate::store::{DayUsage, Store, utc_day};
+
+/// Accounts listed one by one.
+pub const TOP_ACCOUNTS: usize = 25;
+/// Sandboxes listed (largest resident memory first).
+pub const TOP_SANDBOXES: usize = 64;
+const DAY_MS: i64 = 86_400_000;
+/// Process starts listed (restarts and downtime).
+pub const STARTS: u32 = 20;
+/// Accounts with live work (running, queued, waiting, a sandbox) considered
+/// for the list, busiest first.
+pub const LIVE_CANDIDATES: usize = 200;
+/// The route reuses a snapshot this long (several admin tabs, retries).
+pub const CACHE_MS: u64 = 10_000;
+/// Version of the snapshot's shape (the gateway passes it through).
+pub const SCHEMA: u32 = 1;
+
+#[derive(Clone, Debug, Default)]
+struct Usage {
+    cpu_ms: f64,
+    wall_ms: f64,
+    read_ms: f64,
+    read_bytes: u64,
+    output_bytes: u64,
+    outcomes: EndingCounts,
+}
+
+impl Usage {
+    fn add(&mut self, day: &DayUsage) {
+        self.cpu_ms += day.cpu_ms;
+        self.wall_ms += day.wall_ms;
+        self.read_ms += day.read_ms;
+        self.read_bytes += day.read_bytes;
+        self.output_bytes += day.output_bytes;
+        self.outcomes.merge(&day.outcomes);
+    }
+
+    /// `self - other`, never below zero (the "others" line: totals minus
+    /// the listed accounts).
+    fn minus(&self, other: &Usage) -> Usage {
+        let mut outcomes = self.outcomes;
+        for (a, b) in outcomes.0.iter_mut().zip(other.outcomes.0) {
+            *a = a.saturating_sub(b);
+        }
+        Usage {
+            cpu_ms: (self.cpu_ms - other.cpu_ms).max(0.0),
+            wall_ms: (self.wall_ms - other.wall_ms).max(0.0),
+            read_ms: (self.read_ms - other.read_ms).max(0.0),
+            read_bytes: self.read_bytes.saturating_sub(other.read_bytes),
+            output_bytes: self.output_bytes.saturating_sub(other.output_bytes),
+            outcomes,
+        }
+    }
+
+    fn merge(&mut self, other: &Usage) {
+        self.cpu_ms += other.cpu_ms;
+        self.wall_ms += other.wall_ms;
+        self.read_ms += other.read_ms;
+        self.read_bytes += other.read_bytes;
+        self.output_bytes += other.output_bytes;
+        self.outcomes.merge(&other.outcomes);
+    }
+
+    fn to_json(&self) -> Value {
+        let round = |v: f64| (v * 10.0).round() / 10.0;
+        json!({
+            "attempts": self.outcomes.attempts(),
+            "cpuMs": round(self.cpu_ms),
+            "wallMs": round(self.wall_ms),
+            "readMs": round(self.read_ms),
+            "readBytes": self.read_bytes,
+            "outputBytes": self.output_bytes,
+            "outcomes": self.outcomes.to_json(),
+        })
+    }
+}
+
+#[derive(Default)]
+struct Account {
+    running: u64,
+    waiting: u64,
+    queued: u64,
+    workflows: u64,
+    sandbox: Option<SandboxInfo>,
+    today: Usage,
+    month: Usage,
+}
+
+impl Account {
+    fn load(&self) -> (u64, bool) {
+        (
+            self.running + self.queued + self.waiting,
+            self.sandbox.is_some(),
+        )
+    }
+
+    fn rank(&self) -> (u64, bool, u64, u64, u64) {
+        (
+            self.running + self.queued + self.waiting,
+            self.sandbox.is_some(),
+            self.today.outcomes.attempts(),
+            self.month.outcomes.attempts(),
+            self.month.cpu_ms as u64,
+        )
+    }
+}
+
+/// The snapshot. `now` is passed for tests.
+pub fn snapshot(engine: &Engine) -> Result<Value> {
+    snapshot_at(engine, now_ms())
+}
+
+/// [`snapshot`] plus the history export's daily budgets (they live in the
+/// HTTP layer, not in the engine).
+pub fn snapshot_with(
+    engine: &Engine,
+    export: Option<&crate::export::ExportLimits>,
+) -> Result<Value> {
+    let mut v = snapshot_at(engine, now_ms())?;
+    if let Some(l) = export {
+        v["exports"]["limits"] = json!({
+            "dailyBytes": l.daily_bytes,
+            "dailyReadMs": l.daily_read_ms,
+        });
+        v["exports"]["enabled"] = true.into();
+    }
+    Ok(v)
+}
+
+/// Keeps the `limit` rows of `rows` with the largest `key` (then account),
+/// and the number of rows left out.
+fn top_by(rows: Vec<Value>, key: impl Fn(&Value) -> i64, limit: usize) -> (Vec<Value>, usize) {
+    let mut rows = rows;
+    rows.sort_by(|a, b| {
+        key(b)
+            .cmp(&key(a))
+            .then_with(|| a["account"].as_str().cmp(&b["account"].as_str()))
+    });
+    let others = rows.len().saturating_sub(limit);
+    rows.truncate(limit);
+    (rows, others)
+}
+
+/// User storage, webhook queues, replays and exports: the parts other
+/// features add to the snapshot. Each is bounded to [`TOP_ACCOUNTS`] accounts.
+fn features(engine: &Engine, now: i64, today: &str) -> Result<Value> {
+    let storage = match &engine.storage {
+        None => json!({"enabled": false}),
+        Some(st) => {
+            let all = st.usage_all()?;
+            // One row per (account, area): summed per account, areas kept.
+            let mut per: BTreeMap<String, Value> = BTreeMap::new();
+            for r in all["accounts"].as_array().into_iter().flatten() {
+                let id = r["account"].as_str().unwrap_or_default().to_string();
+                let e = per.entry(id.clone()).or_insert_with(
+                    || json!({"account": id, "committedBytes": 0, "objects": 0, "areas": {}}),
+                );
+                let bytes = r["committedBytes"].as_i64().unwrap_or(0);
+                e["committedBytes"] = (e["committedBytes"].as_i64().unwrap_or(0) + bytes).into();
+                e["objects"] = (e["objects"].as_i64().unwrap_or(0)
+                    + r["objects"].as_i64().unwrap_or(0))
+                .into();
+                let area = r["area"].as_str().unwrap_or("?").to_string();
+                e["areas"][area] = bytes.into();
+            }
+            let accounts = per.len();
+            let (top, others) = top_by(
+                per.into_values().collect(),
+                |v| v["committedBytes"].as_i64().unwrap_or(0),
+                TOP_ACCOUNTS,
+            );
+            json!({
+                "enabled": true,
+                "committedBytes": all["committedBytes"],
+                "ledgerBytes": all["ledgerBytes"],
+                "diskCapBytes": all["diskCapBytes"],
+                "durableReserveBytes": all["durableReserveBytes"],
+                "usedFraction": all["usedFraction"],
+                // Over 90 % of the cap (`storage_near_cap` is logged too).
+                "nearCap": all["nearCap"],
+                "accountCount": accounts,
+                "accounts": top,
+                "otherAccounts": others,
+            })
+        }
+    };
+    let (webhooks, replays, exports) = engine.db.read(|s: &Store| {
+        Ok((
+            s.webhook_summary(now)?,
+            s.admin_replays(now - now.rem_euclid(DAY_MS), TOP_ACCOUNTS)?,
+            s.admin_exports(today, TOP_ACCOUNTS)?,
+        ))
+    })?;
+    let hooks = webhooks.as_array().cloned().unwrap_or_default();
+    let sum = |k: &str| {
+        hooks
+            .iter()
+            .map(|h| h[k].as_i64().unwrap_or(0))
+            .sum::<i64>()
+    };
+    let (pending, failed, dropped) = (sum("pending"), sum("failed"), sum("dropped"));
+    let slow = hooks.iter().filter(|h| h["slow"] == true).count();
+    let oldest = hooks
+        .iter()
+        .filter_map(|h| h["oldestPendingAgeMs"].as_i64())
+        .max();
+    let configured = hooks.len();
+    let (top, others) = top_by(
+        hooks,
+        |h| h["pending"].as_i64().unwrap_or(0) * 1_000_000 + h["failed"].as_i64().unwrap_or(0),
+        TOP_ACCOUNTS,
+    );
+    let mut exports = exports;
+    exports["enabled"] = false.into();
+    exports["limits"] = Value::Null;
+    Ok(json!({
+        "storage": storage,
+        "webhooks": {
+            "configured": configured,
+            "pending": pending,
+            "failed": failed,
+            "dropped": dropped,
+            "slowAccounts": slow,
+            "oldestPendingAgeMs": oldest,
+            "accounts": top,
+            "otherAccounts": others,
+        },
+        "replays": {
+            "limits": {
+                "concurrent": engine.options.replay.concurrent,
+                "global": engine.options.replay.global,
+                "cpuMs": engine.options.replay.cpu_ms,
+                "readBytes": engine.options.replay.read_bytes,
+                "maxDeliveries": engine.options.replay.max_deliveries,
+                "maxEvents": engine.options.replay.max_events,
+            },
+            "active": replays["active"],
+            "startedToday": replays["startedToday"],
+            "accounts": replays["accounts"],
+        },
+        "exports": exports,
+    }))
+}
+
+pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
+    let today = utc_day(now);
+    let month_start = utc_day(now - 29 * DAY_MS);
+    let live = engine.live_counts();
+    let mut sandboxes = engine.pool.infos();
+    let pool = engine.pool.config();
+    let options = &engine.options;
+
+    let queues = engine.db.read(|s| s.admin_queues())?;
+    // Accounts with live work, from memory and the active jobs.
+    let mut accounts: HashMap<String, Account> = HashMap::new();
+    for q in &queues {
+        let a = accounts.entry(q.account.clone()).or_default();
+        a.queued = q.queued;
+        a.workflows = q.workflows;
+    }
+    for (account, n) in &live.running {
+        accounts.entry(account.clone()).or_default().running = *n as u64;
+    }
+    for (account, n) in &live.waiting {
+        if *n > 0 {
+            accounts.entry(account.clone()).or_default().waiting = u64::from(*n);
+        }
+    }
+    for sandbox in &sandboxes {
+        accounts.entry(sandbox.account.clone()).or_default().sandbox = Some(sandbox.clone());
+    }
+    let mut live_ranked: Vec<(&String, (u64, bool))> =
+        accounts.iter().map(|(id, a)| (id, a.load())).collect();
+    live_ranked.sort_by(|(x, a), (y, b)| b.cmp(a).then_with(|| x.cmp(y)));
+    let mut candidates: Vec<String> = live_ranked
+        .iter()
+        .take(LIVE_CANDIDATES)
+        .map(|(id, _)| (*id).clone())
+        .collect();
+    let live_ids: Vec<String> = accounts.keys().cloned().collect();
+
+    struct Read {
+        days: Vec<DayUsage>,
+        starts: Vec<Value>,
+        measured: u64,
+        unmeasured_live: u64,
+        usage: Vec<(String, Vec<DayUsage>)>,
+    }
+    let read = engine.db.read(|s: &Store| {
+        let days = s.admin_days(&utc_day(now - 30 * DAY_MS))?;
+        let top_today = s.admin_top_today(&today, TOP_ACCOUNTS)?;
+        let (top_month, measured) = s.admin_top_recent(&month_start, TOP_ACCOUNTS)?;
+        for id in top_today.into_iter().chain(top_month) {
+            if !candidates.contains(&id) {
+                candidates.push(id);
+            }
+        }
+        let mut unmeasured_live = 0;
+        for id in &live_ids {
+            if !s.measured_since(id, &month_start)? {
+                unmeasured_live += 1;
+            }
+        }
+        let mut usage = Vec::with_capacity(candidates.len());
+        for id in &candidates {
+            usage.push((id.clone(), s.admin_account_days(id, &month_start)?));
+        }
+        Ok(Read {
+            days,
+            starts: s.ops_starts(STARTS)?,
+            measured,
+            unmeasured_live,
+            usage,
+        })
+    })?;
+    let starts = read.starts;
+    for (id, days) in &read.usage {
+        let a = accounts.entry(id.clone()).or_default();
+        for day in days {
+            a.month.add(day);
+            if day.day == today {
+                a.today.add(day);
+            }
+        }
+    }
+    let mut total_today = Usage::default();
+    let mut total_month = Usage::default();
+    let mut per_day: BTreeMap<String, Usage> = BTreeMap::new();
+    for day in &read.days {
+        per_day.entry(day.day.clone()).or_default().add(day);
+        if day.day >= month_start {
+            total_month.add(day);
+        }
+        if day.day == today {
+            total_today.add(day);
+        }
+    }
+
+    let account_count = (read.measured + read.unmeasured_live) as usize;
+    let mut ranked: Vec<(String, Account)> = accounts.into_iter().collect();
+    ranked.sort_by(|(x, a), (y, b)| b.rank().cmp(&a.rank()).then_with(|| x.cmp(y)));
+    let others = ranked.split_off(ranked.len().min(TOP_ACCOUNTS));
+    let listed: Vec<Value> = ranked
+        .iter()
+        .map(|(id, a)| {
+            json!({
+                "account": id,
+                "running": a.running,
+                "waiting": a.waiting,
+                "queued": a.queued,
+                "workflows": a.workflows,
+                "sandbox": a.sandbox.as_ref().map(|s| json!({
+                    "rssBytes": s.rss_bytes,
+                    "idleMs": s.idle_ms,
+                    "active": s.active,
+                    "startedAt": s.started_at,
+                    "bundles": s.bundles,
+                })),
+                "today": a.today.to_json(),
+                "month": a.month.to_json(),
+            })
+        })
+        .collect();
+    let other_count = account_count.saturating_sub(ranked.len());
+    let other_accounts = if other_count == 0 {
+        Value::Null
+    } else {
+        let mut listed_today = Usage::default();
+        let mut listed_month = Usage::default();
+        for (_, a) in &ranked {
+            listed_today.merge(&a.today);
+            listed_month.merge(&a.month);
+        }
+        let (mut running, mut queued, mut waiting, mut sandboxes_n) = (0, 0, 0, 0);
+        for (_, a) in &others {
+            running += a.running;
+            queued += a.queued;
+            waiting += a.waiting;
+            sandboxes_n += u64::from(a.sandbox.is_some());
+        }
+        json!({
+            "accounts": other_count,
+            "running": running,
+            "waiting": waiting,
+            "queued": queued,
+            "sandboxes": sandboxes_n,
+            "today": total_today.minus(&listed_today).to_json(),
+            "month": total_month.minus(&listed_month).to_json(),
+        })
+    };
+
+    let sandbox_count = sandboxes.len();
+    let rss_total: u64 = sandboxes.iter().map(|s| s.rss_bytes).sum();
+    sandboxes.sort_by(|a, b| b.rss_bytes.cmp(&a.rss_bytes));
+    sandboxes.truncate(TOP_SANDBOXES);
+    let active_accounts: HashSet<&String> = live.running.keys().collect();
+    let queued: u64 = queues.iter().map(|q| q.queued).sum();
+    let workflows: u64 = queues.iter().map(|q| q.workflows).sum();
+    let running: usize = live.running.values().sum();
+    let waiting: u32 = live.waiting.values().sum();
+
+    let mut features = features(engine, now, &today)?;
+    let monitor = &engine.monitor;
+    let mut report = monitor.report();
+    let take = |key: &str, report: &mut Value| report.get_mut(key).map(Value::take);
+    Ok(json!({
+        "schema": SCHEMA,
+        "now": now,
+        "version": monitor.version,
+        "startedAt": monitor.started_ms,
+        "uptimeMs": now - monitor.started_ms,
+        "starts": starts,
+        "health": {
+            "stopping": live.stopping,
+            "probe": take("probe", &mut report),
+            "liveIndex": take("liveIndex", &mut report),
+        },
+        "config": {
+            "maxSandboxes": pool.max_processes,
+            "maxRunning": options.max_running,
+            "maxWaiting": (options.max_running / 2).max(1),
+            "sandboxRssBytes": pool.rss_bytes,
+            "sandboxIdleMs": pool.idle_ms,
+            "accountParallel": options.account.parallel_executions,
+            "accountQueued": options.account.queued_executions,
+            "execCpuMs": options.exec.cpu_ms,
+            "execWallMs": options.exec.wall_ms,
+            "execReadMs": options.exec.read_ms,
+            "execHeapBytes": options.exec.heap_bytes,
+            "workflowCpuMs": options.account.workflow_cpu_ms,
+            "workflowReadMs": options.account.workflow_read_ms,
+            "workflowReadBytes": options.account.workflow_read_bytes,
+        },
+        "capacity": {
+            "sandboxes": sandbox_count,
+            "sandboxesRssBytes": rss_total,
+            "running": running,
+            "runningAccounts": active_accounts.len(),
+            "waiting": waiting,
+            "queued": queued,
+            "workflows": workflows,
+            "deploying": live.deploying,
+            "dbBytes": engine.db.file_bytes(),
+            "processRssBytes": rss_bytes(std::process::id()),
+            "cgroup": monitor.cgroup(),
+        },
+        "sandboxes": sandboxes,
+        "accountCount": account_count,
+        "accounts": listed,
+        "otherAccounts": other_accounts,
+        "days": per_day.iter().map(|(day, u)| {
+            let mut v = u.to_json();
+            v["day"] = day.clone().into();
+            v
+        }).collect::<Vec<_>>(),
+        "totals": take("totals", &mut report),
+        "incidentCounts": take("incidentCounts", &mut report),
+        "trend": take("trend", &mut report),
+        "failures": take("failures", &mut report),
+        "serviceFailures": take("serviceFailures", &mut report),
+        "incidents": take("incidents", &mut report),
+        "storage": features["storage"].take(),
+        "webhooks": features["webhooks"].take(),
+        "replays": features["replays"].take(),
+        "exports": features["exports"].take(),
+    }))
+}

@@ -230,14 +230,14 @@ pub fn ingest(
             report.trades += block.trades.len() as u64;
             report.next_slot = next;
             report.scanned_through = Some(slot);
-            if report.blocks % 10 == 0 {
+            if report.blocks.is_multiple_of(10) {
                 eprintln!(
                     "{} blocks, {} trades; next slot {next}",
                     report.blocks, report.trades
                 );
             }
             let cutoff = (block.time - i64::from(retention_days) * 86400).max(0) / 60 * 60;
-            if report.blocks % 100 == 0 || report.blocks == max_blocks {
+            if report.blocks.is_multiple_of(100) || report.blocks == max_blocks {
                 store.prune(cutoff)?;
             }
             if report.blocks == max_blocks {

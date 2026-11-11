@@ -37,11 +37,13 @@ use token_history::{
         open::{LiveCoverage, LiveCurves, OpenHours, RowRef},
         query::{self, ApiError, MAX_WINDOW_MS},
     },
-    thp2::{Store, parse_entries, parse_postings},
-    wallet_trades,
+    thp2::{Store, parse_entries},
 };
 
 mod batch;
+pub mod export;
+#[doc(hidden)]
+pub mod profile;
 mod row;
 mod sealed;
 pub mod snapshot;
@@ -151,8 +153,13 @@ impl ColumnsReader {
     }
 
     fn conn(&self) -> Result<Conn> {
-        if let Some(c) = self.pool.lock().unwrap().pop() {
-            return Ok(c);
+        // A connection to an index replaced since (`history2 drop-wallet-tables`)
+        // would never see new hours.
+        let ino = Store::index_inode(&self.dir)?;
+        while let Some(c) = self.pool.lock().unwrap().pop() {
+            if c.store.index_ino == ino {
+                return Ok(c);
+            }
         }
         Ok(Conn {
             store: Store::open(&self.dir)?,
@@ -167,6 +174,29 @@ impl ColumnsReader {
     }
 
     fn read(&self, r: &ReadRequest) -> ReadResult {
+        self.read_bounded(r, None).map(|o| o.batch)
+    }
+
+    /// One request of an export (`export::hour_response`): the next hour
+    /// with data after `after_hour`, scanning at most `max_hours` hours and
+    /// stopping between hours once `deadline` is past. When it stops before
+    /// the end of the window, `resume_after` is the last hour scanned (the
+    /// next request's `after_hour`). Also gives the window's coverage, as
+    /// computed for the read, and the timestamps of the rejected operations.
+    pub fn read_export(
+        &self,
+        r: &ReadRequest,
+        max_hours: u32,
+        deadline: std::time::Instant,
+    ) -> Result<ExportRead, ReadError> {
+        self.read_bounded(r, Some((max_hours.max(1), deadline)))
+    }
+
+    fn read_bounded(
+        &self,
+        r: &ReadRequest,
+        stop: Option<(u32, std::time::Instant)>,
+    ) -> Result<ExportRead, ReadError> {
         let (key, wallet) = match &r.scope {
             Scope::Wallet(w) => (w.as_str(), true),
             Scope::Token(m) => (m.as_str(), false),
@@ -188,9 +218,13 @@ impl ColumnsReader {
             since,
             until,
             with_signatures: r.with_signatures,
+            market: r.with_market || r.with_events,
+            events: r.with_events,
+            order: r.with_order,
+            tx: r.with_tx,
         };
         let mut c = self.conn().map_err(read_error)?;
-        let out = self.read_with(&mut c, &t, r);
+        let out = self.read_with(&mut c, &t, r, stop);
         // A connection whose read failed for a storage reason is not reused.
         if out.as_ref().is_ok()
             || out
@@ -202,8 +236,22 @@ impl ColumnsReader {
         out
     }
 
-    fn read_with(&self, c: &mut Conn, t: &Target, r: &ReadRequest) -> ReadResult {
+    fn read_with(
+        &self,
+        c: &mut Conn,
+        t: &Target,
+        r: &ReadRequest,
+        stop: Option<(u32, std::time::Instant)>,
+    ) -> Result<ExportRead, ReadError> {
+        let t0 = std::time::Instant::now();
         let plan = self.plan(c, t).map_err(read_error)?;
+        let done = |batch, skipped_times, resume_after, coverage| ExportRead {
+            batch,
+            skipped_times,
+            resume_after,
+            coverage,
+        };
+        profile::add(0, t0);
         require(&plan.coverage, r.allow_partial)?;
         let (first, last) = (
             t.since.div_euclid(HOUR) - 1,
@@ -219,18 +267,23 @@ impl ColumnsReader {
         }
         let first = first.max(r.after_hour.map_or(i64::MIN, |a| a.saturating_add(1)));
         if first > last {
-            return Ok(None);
+            return Ok(done(None, Vec::new(), None, plan.coverage));
         }
         let mut ext = HashMap::new();
         // Hours that intersect the window: one without operations but with a
         // coverage gap is still returned, empty and incomplete.
         let window = t.since.div_euclid(HOUR)..=(t.until - 1).div_euclid(HOUR);
-        for hour in first..=last {
+        for (scanned, hour) in (first..=last).enumerate() {
+            if let Some((max, deadline)) = stop
+                && scanned > 0
+                && (scanned >= max as usize || std::time::Instant::now() >= deadline)
+            {
+                return Ok(done(None, Vec::new(), Some(hour - 1), plan.coverage));
+            }
             let source = sources.get(&hour).copied();
             let scan = match source {
                 Some(BatchSource::Sealed) => {
-                    sealed::hour(c, &self.dir, t, hour, plan.id, plan.table, &mut ext)
-                        .map_err(read_error)?
+                    sealed::hour(c, &self.dir, t, hour, plan.id, &mut ext).map_err(read_error)?
                 }
                 Some(BatchSource::Live) => Some(self.live_hour(t, hour).map_err(read_error)?),
                 // Removed since the plan, or nothing stored for the scope.
@@ -244,7 +297,8 @@ impl ColumnsReader {
                     } else {
                         BatchSource::Live
                     });
-                    return Ok(Some(HourBatch::empty(hour, source, t.with_signatures)));
+                    let batch = HourBatch::empty(hour, source, t.with_signatures);
+                    return Ok(done(Some(batch), Vec::new(), None, plan.coverage));
                 }
                 continue;
             };
@@ -260,9 +314,17 @@ impl ColumnsReader {
                 ));
             }
             let complete = skipped == 0 && hour_complete(&plan.coverage, hour, t.since, t.until);
-            return Ok(Some(scan.finish(hour, source, complete)));
+            let t0 = std::time::Instant::now();
+            let skipped_times = if stop.is_some() {
+                scan.skipped_times()
+            } else {
+                Vec::new()
+            };
+            let batch = scan.finish(hour, source, complete);
+            profile::add(9, t0);
+            return Ok(done(Some(batch), skipped_times, None, plan.coverage));
         }
-        Ok(None)
+        Ok(done(None, Vec::new(), None, plan.coverage))
     }
 
     /// One short read transaction: hour list, coverage, postings, table readiness.
@@ -284,7 +346,9 @@ impl ColumnsReader {
             .db
             .query_row("PRAGMA data_version", [], |r| r.get(0))?;
         if c.version != Some(version) {
+            let t0 = std::time::Instant::now();
             reload_hours(&mut c.store)?;
+            profile::add(1, t0);
             c.version = Some(version);
         }
         let s = &c.store;
@@ -296,46 +360,36 @@ impl ColumnsReader {
         let coverage = query::coverage_live(s, &live, t.since, t.until)?;
         let id = s.id(t.key)?;
         let mut sealed = BTreeSet::new();
+        // Same days around the window as `query::page`: a token's hours from
+        // its postings, a wallet's are every stored hour (probed in `wallets.t2`).
+        let (first_day, last_day) = (t.since / HOUR / 24 - 1, t.until / HOUR / 24 + 1);
         if let Some(id) = id {
-            let sql = if t.wallet {
-                "SELECT day,postings FROM wallet_days WHERE wallet=?1 AND day>=?2 AND day<=?3"
+            if t.wallet {
+                sealed.extend(
+                    s.hours
+                        .keys()
+                        .filter(|h| (first_day * 24..(last_day + 1) * 24).contains(*h)),
+                );
             } else {
-                "SELECT day,blocks FROM token_days WHERE mint=?1 AND day>=?2 AND day<=?3"
-            };
-            let mut st = s.db.prepare_cached(sql)?;
-            let mut q = st.query(rusqlite::params![
-                id,
-                t.since / HOUR / 24 - 1,
-                t.until / HOUR / 24 + 1
-            ])?;
-            while let Some(row) = q.next()? {
-                let (day, data): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
-                if t.wallet {
-                    for (h, _, roles) in parse_postings(&data)? {
-                        if roles & 3 != 0 {
-                            sealed.insert(day * 24 + h as i64);
-                        }
-                    }
-                } else {
+                let mut st = s.db.prepare_cached(
+                    "SELECT day,blocks FROM token_days WHERE mint=?1 AND day>=?2 AND day<=?3",
+                )?;
+                let mut q = st.query(rusqlite::params![id, first_day, last_day])?;
+                while let Some(row) = q.next()? {
+                    let (day, data): (i64, Vec<u8>) = (row.get(0)?, row.get(1)?);
                     for e in parse_entries(&data, 4)? {
                         sealed.insert(day * 24 + e[0] as i64);
                     }
                 }
+                // Rows written ahead of their hour's publication.
+                sealed.retain(|h| s.hours.contains_key(h));
             }
         }
-        // Same hour range and rule as `wallet_index::Index::new`.
-        let table = t.wallet
-            && wallet_trades::ready_range(
-                &s.db,
-                (t.since / HOUR / 24 - 1) * 24,
-                (t.until / HOUR / 24 + 2) * 24,
-            )?;
         Ok(Plan {
             live,
             coverage,
             id,
             sealed,
-            table,
         })
     }
 
@@ -381,6 +435,7 @@ impl ColumnsReader {
                 .ok_or_else(|| anyhow::anyhow!("journal row out of frame"))?;
             let row = row::from_json(line)?;
             // Journal rows always carry a line: (blk, pos) is never used.
+            scan.live_tx(r.tx);
             scan.row(t, hour, &row, (r.frame, 0), None)?;
         }
         Ok(())
@@ -391,10 +446,22 @@ struct Plan {
     live: LiveCoverage,
     coverage: Value,
     id: Option<u32>,
-    /// Stored hours with postings of the scope around the window.
+    /// Stored hours around the window: with postings of a token, every one
+    /// for a wallet.
     sealed: BTreeSet<i64>,
-    /// Sealed wallet hours read through `wallet_trades`.
-    table: bool,
+}
+
+/// What [`ColumnsReader::read_export`] answers.
+pub struct ExportRead {
+    /// The next hour with data, `None` when the scan stopped or ended.
+    pub batch: Option<HourBatch>,
+    /// Timestamp of each operation counted in `batch.skipped` (`None`:
+    /// unknown, always counted).
+    pub skipped_times: Vec<Option<i64>>,
+    /// Set when the scan stopped early: the last hour scanned.
+    pub resume_after: Option<i64>,
+    /// `query::coverage_live` of the window, the one the read checked.
+    pub coverage: Value,
 }
 
 /// What one read selects.
@@ -405,6 +472,14 @@ pub(crate) struct Target<'a> {
     pub since: i64,
     pub until: i64,
     pub with_signatures: bool,
+    /// `ReadRequest::with_market` (or `with_events`).
+    pub market: bool,
+    /// `ReadRequest::with_events`.
+    pub events: bool,
+    /// `ReadRequest::with_order`.
+    pub order: bool,
+    /// `ReadRequest::with_tx`.
+    pub tx: bool,
 }
 impl Target<'_> {
     /// Side code: 0 buy, 1 sell.
@@ -508,7 +583,7 @@ fn read_error(e: anyhow::Error) -> ReadError {
         let retry = a.detail["retryAfterSeconds"].as_u64().map(|s| s * 1000);
         return error(a.code, message, retry);
     }
-    if e.is::<sealed::Changed>() {
+    if e.is::<token_history::thp2::Changed>() {
         return error(
             "storage_busy",
             "History is being updated. Please retry shortly.".into(),
@@ -545,6 +620,15 @@ impl HistoryReader for ColumnsReader {
         match &self.open {
             Some(o) => query::token_totals_live(&mut s, o.curves(), mint, &p),
             None => query::token_totals(&mut s, mint, &p),
+        }
+        .map_err(read_error)
+    }
+
+    fn token_info(&self, mint: &str) -> Result<Value, ReadError> {
+        let mut s = Store::open(&self.dir).map_err(read_error)?;
+        match &self.open {
+            Some(o) => query::token_info_live(&mut s, o.curves(), mint),
+            None => query::token_info(&mut s, mint),
         }
         .map_err(read_error)
     }

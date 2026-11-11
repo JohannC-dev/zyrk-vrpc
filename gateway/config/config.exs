@@ -10,6 +10,11 @@ config :gateway, GatewayWeb.Endpoint,
 
 config :phoenix, :json_library, Jason
 
+# Never an API key (`api_key=` of the WebSocket URL, a query string) nor a
+# secret or token in the logs: Phoenix writes "[FILTERED]" for any parameter
+# whose name contains one of these.
+config :phoenix, :filter_parameters, ["password", "api_key", "secret", "token"]
+
 config :logger, :default_formatter,
   format: "$time $metadata[$level] $message\n",
   metadata: [:request_id]
@@ -24,6 +29,8 @@ config :gateway,
   # Version du client Convex annoncée dans l'URL de synchro (cf. dashboard/package.json).
   convex_client_version: "1.49.0",
   usage_flush_interval_ms: 3_600_000,
+  # Counters are written to disk in one batch at this interval: a crash loses at most this much counting.
+  usage_persist_interval_ms: 1_000,
   event_poll_interval_ms: 250
 
 import_config "#{config_env()}.exs"

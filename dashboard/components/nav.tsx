@@ -11,6 +11,7 @@ export function Nav() {
     <nav>
       <Link href="/dashboard">Clés et consommation</Link>
       {me?.role === "admin" && <Link href="/admin">Administration</Link>}
+      {me?.role === "admin" && <Link href="/admin/functions">Fonctions</Link>}
       <span className="muted">{me?.email}</span>
       <button onClick={() => void signOut()}>Déconnexion</button>
     </nav>

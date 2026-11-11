@@ -17,6 +17,10 @@ use std::{
 const MAX_EVENTS: usize = 10_000;
 const MAX_EVENT_BYTES: usize = 32 << 20;
 const MAX_TOTALS: usize = 100_000;
+/// Pool events (`query::pool_event`) are kept apart from trades, far longer:
+/// about 3 000 an hour (creations included), so several hours.
+const MAX_POOL_EVENTS: usize = 20_000;
+const MAX_POOL_EVENT_BYTES: usize = 32 << 20;
 const MAX_FRAME: usize = 8 << 20;
 const MAX_RAW: u64 = 64 << 20;
 
@@ -80,6 +84,11 @@ pub struct Stream {
     head: i64,
     items: VecDeque<(Value, usize, i64)>,
     bytes: usize,
+    /// Pool events, numbered in the same `publishSeq` sequence as trades.
+    pool: VecDeque<(Value, usize, i64)>,
+    pool_bytes: usize,
+    /// Every pool event after this sequence number is in `pool`.
+    pool_dropped: i64,
     positions: HashMap<String, (u64, u64)>,
     totals: HashMap<(String, String), Total>,
     started: i64,
@@ -88,6 +97,9 @@ pub struct Stream {
     pub losses: u64,
     pub prices: super::price_signals::service::PriceService,
     last_source_gap: i64,
+    /// Transaction ids of the newest hours, assigned in line order as the
+    /// sealer and the open-hour index do (`crate::tx`).
+    txs: std::collections::BTreeMap<i64, crate::tx::Assigner>,
 }
 impl Default for Stream {
     fn default() -> Self {
@@ -100,6 +112,9 @@ impl Stream {
             head: now * 1000,
             items: VecDeque::new(),
             bytes: 0,
+            pool: VecDeque::new(),
+            pool_bytes: 0,
+            pool_dropped: now * 1000,
             positions: HashMap::new(),
             totals: HashMap::new(),
             started: now,
@@ -108,6 +123,7 @@ impl Stream {
             losses: 0,
             prices: super::price_signals::service::PriceService::new(now),
             last_source_gap: now,
+            txs: std::collections::BTreeMap::new(),
         }
     }
     pub fn initialize(&mut self, dir: &Path) -> Result<()> {
@@ -137,6 +153,15 @@ impl Stream {
         let Some(line) = row["_liveLine"].as_u64() else {
             return Ok(());
         };
+        // Every row with a line, published or not, as the open-hour index.
+        let tx = self
+            .txs
+            .entry(hour)
+            .or_default()
+            .add(&crate::tx::TxKey::of(row));
+        while self.txs.len() > 2 {
+            self.txs.pop_first();
+        }
         let Some(rx) = row["_receivedMs"].as_i64() else {
             return Ok(());
         };
@@ -166,11 +191,26 @@ impl Stream {
         let mut ops = Vec::new();
         let outcome = ops::row_ops(row, &mut ops);
         if outcome.skipped_ops > 0 {
-            self.invalidate_totals();
+            // The liquidity operations of a pool event (`add`, `remove`) are
+            // not trades: they leave the volume totals complete.
+            let liquidity = row["action"]
+                .as_str()
+                .and_then(funrun_proto::columns::market_flags::event_kind)
+                .map_or(0, |_| {
+                    row["breakdown"].as_array().map_or(0, |b| {
+                        b.iter()
+                            .filter(|o| matches!(o["action"].as_str(), Some("add" | "remove")))
+                            .count() as u64
+                    })
+                });
+            if outcome.skipped_ops > liquidity {
+                self.invalidate_totals();
+            }
             self.prices.invalidate_row(row, now);
         }
         for op in ops {
             let mut item = query::operation(&op, hour, line, "live");
+            item["tx"] = crate::tx::op_json(&tx, line, Some(op.op_index as usize), None);
             let cumulative = if let Some(total) = self
                 .totals
                 .get_mut(&(op.mint.clone(), op.quote_mint.clone()))
@@ -199,6 +239,23 @@ impl Stream {
             self.items.push_back((item, bytes, (hour + 3) * HOUR));
             while self.items.len() > MAX_EVENTS || self.bytes > MAX_EVENT_BYTES {
                 self.bytes -= self.items.pop_front().unwrap().1;
+            }
+        }
+        // After the trades of its line (`op` 65535 sorts last), like history columns.
+        if let Some(mut item) = query::pool_event(row, hour, line, "live") {
+            item["tx"] = crate::tx::op_json(&tx, line, None, None);
+            self.head = self
+                .head
+                .checked_add(1)
+                .context("publication sequence overflow")?;
+            item["publishSeq"] = self.head.into();
+            let bytes = serde_json::to_vec(&item)?.len();
+            self.pool_bytes += bytes;
+            self.pool.push_back((item, bytes, (hour + 3) * HOUR));
+            while self.pool.len() > MAX_POOL_EVENTS || self.pool_bytes > MAX_POOL_EVENT_BYTES {
+                let (old, bytes, _) = self.pool.pop_front().unwrap();
+                self.pool_bytes -= bytes;
+                self.pool_dropped = old["publishSeq"].as_i64().unwrap_or(self.pool_dropped);
             }
         }
         Ok(())
@@ -315,22 +372,46 @@ impl Stream {
         }
         result
     }
+    /// Trades only: `page(.., None)`.
     pub fn events(&self, after: i64, limit: usize, now: i64) -> Value {
-        let oldest = self
-            .items
-            .front()
-            .and_then(|v| v.0["publishSeq"].as_i64())
-            .unwrap_or(self.head + 1);
-        let items: Vec<_> = self
-            .items
-            .iter()
-            .filter(|v| v.0["publishSeq"].as_i64().unwrap() > after)
-            .take(limit)
-            .map(|(v, _, signature_until)| {
-                let mut v = v.clone();
-                if now >= *signature_until {
-                    v["signature"] = Value::Null;
-                }
+        self.page(after, limit, now, None)
+    }
+
+    /// One page of the publication. `filter`: `None`, trades only (the
+    /// contract-2 shape, whose `publishSeq` skips pool events);
+    /// `Some(Filter::Pool)`, pool events only; `Some(Filter::All)`, both.
+    /// `scannedSeq`: every publication of the filter numbered in
+    /// `(after, scannedSeq]` is in `items`, so a reader of a filtered page
+    /// resumes there without a hole.
+    pub fn page(&self, after: i64, limit: usize, now: i64, filter: Option<Filter>) -> Value {
+        let seq = |v: &(Value, usize, i64)| v.0["publishSeq"].as_i64().unwrap();
+        let trade_oldest = self.items.front().map_or(self.head + 1, seq);
+        let pool_oldest = self.pool_dropped + 1;
+        let oldest = match filter {
+            None => trade_oldest,
+            Some(Filter::Pool) => pool_oldest,
+            Some(Filter::All) => trade_oldest.max(pool_oldest),
+        };
+        let trades = self.items.iter().filter(|_| filter != Some(Filter::Pool));
+        let pool = self.pool.iter().filter(|_| filter.is_some());
+        let mut trades = trades.filter(|v| seq(v) > after).peekable();
+        let mut pool = pool.filter(|v| seq(v) > after).peekable();
+        let mut items = Vec::new();
+        while items.len() < limit {
+            // Both rings are in sequence order: merge them.
+            let next = match (trades.peek(), pool.peek()) {
+                (Some(t), Some(p)) if seq(p) < seq(t) => pool.next(),
+                (Some(_), _) => trades.next(),
+                (None, _) => pool.next(),
+            };
+            let Some((v, _, signature_until)) = next else {
+                break;
+            };
+            let mut v = v.clone();
+            if now >= *signature_until {
+                v["signature"] = Value::Null;
+            }
+            if v.get("type").is_none() {
                 // Once coverage is lost, already buffered operations must not fire signals either.
                 let key = (
                     v["mint"].as_str().unwrap_or("").to_owned(),
@@ -339,9 +420,27 @@ impl Stream {
                 if !self.totals.get(&key).is_some_and(|t| t.complete) {
                     v["sinceCreationComplete"] = false.into();
                 }
-                v
-            })
-            .collect();
-        json!({"contract":2,"items":items,"headSeq":self.head,"oldestSeq":oldest,"gap":after<oldest-1,"streamLosses":self.losses,"durable":false})
+            }
+            items.push(v);
+        }
+        let scanned = if items.len() == limit {
+            items
+                .last()
+                .and_then(|v| v["publishSeq"].as_i64())
+                .unwrap_or(after)
+        } else {
+            self.head
+        };
+        json!({"contract":2,"items":items,"headSeq":self.head,"oldestSeq":oldest,"scannedSeq":scanned,
+            "gap":after<oldest-1,"streamLosses":self.losses,"durable":false})
     }
+}
+
+/// `type` of `/internal/v1/events`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    /// `type=poolEvent`.
+    Pool,
+    /// `type=all`: trades and pool events.
+    All,
 }

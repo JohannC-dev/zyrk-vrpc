@@ -11,19 +11,55 @@ const MIB = 1024 * KIB;
 
 /** Per execution, enforced by the sandbox. */
 export const execLimits = {
-  /** CPU time of the isolate thread (not instructions, not wall time). */
+  /**
+   * CPU time of the isolate thread (not instructions, not wall time), history
+   * reads excluded: they count in `readMs`.
+   */
   cpuMs: 10_000,
   /** Wall time, waits (`ctx.jobs.wait`, host operations) included. */
   wallMs: 60_000,
   heapBytes: 256 * MIB,
-  /** JSON arguments of one execution. */
+  /** JSON arguments of a direct call or a job. */
   inputBytes: 32 * KIB,
+  /**
+   * JSON arguments of an event delivery (live or replay): 32 real trade events
+   * are ~64 KB (~2 KB each). A replay `batchSize` multiplies it.
+   */
+  eventInputBytes: 128 * KIB,
   /** Result + logs + emits of one execution. */
   outputBytes: 64 * KIB,
   /** History bytes served to one execution (columns, totals, volume pages). */
   readBytes: 256 * MIB,
   /** Calls to `ctx.state`, `ctx.jobs`, `ctx.subscriptions`, `ctx.log`, `ctx.emit`. */
   hostOps: 10_000,
+  /**
+   * CPU time spent by the service serving history reads (`ctx.data.*`:
+   * decompression, filtering) for one execution. Over it: `read_time_limit`.
+   */
+  readMs: 30_000,
+  /** User storage bytes read plus written by one execution (`io_limit`). */
+  storageBytes: 1024 * MIB,
+} as const;
+
+/** User storage (`ctx.storage`), per account. Server defaults; operators may change them. */
+export const storageLimits = {
+  shortQuotaBytes: 1024 * MIB,
+  shortTtlMs: 24 * 3_600_000,
+  longQuotaBytes: 500 * MIB,
+  longTtlMs: 7 * 24 * 3_600_000,
+  /** Never expires. */
+  durableQuotaBytes: 50 * MIB,
+  /** Largest object (`too_large`). Reading one whole keeps it in memory (`heapBytes`). */
+  maxObjectBytes: 64 * MIB,
+  /** Bytes per host operation: larger values take several. */
+  chunkBytes: 4 * MIB,
+  maxKeyBytes: 512,
+  maxMetadataEntries: 16,
+  maxMetadataBytes: 4096,
+  /** Items per `list` page. */
+  maxList: 1000,
+  /** `writer()`s open at once in one execution. */
+  maxUploads: 4,
 } as const;
 
 /** Per account and per workflow, enforced by the orchestrator. */
@@ -43,6 +79,8 @@ export const accountLimits = {
   maxPriceSubscriptions: 8,
   workflowCpuMs: 60_000,
   workflowReadBytes: 1024 * MIB,
+  /** History read time (`execLimits.readMs`) of a workflow, children included. */
+  workflowReadMs: 180_000,
   workflowAttempts: 256,
   /** Results are kept this long, or until acknowledged. */
   resultTtlMs: 15 * 60_000,

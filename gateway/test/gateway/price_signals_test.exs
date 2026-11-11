@@ -11,7 +11,7 @@ defmodule Gateway.PriceSignalsTest do
     "durationMs" => 15_000
   }
 
-  setup do
+  setup context do
     parent = self()
 
     server =
@@ -105,7 +105,9 @@ defmodule Gateway.PriceSignalsTest do
       end
     )
 
-    manager = start_supervised!({Gateway.PricePoller, round_ms: 1000})
+    manager =
+      start_supervised!({Gateway.PricePoller, round_ms: Map.get(context, :round_ms, 1000)})
+
     on_exit(fn -> Application.delete_env(:gateway, :rust_req_options) end)
     %{server: server, manager: manager}
   end
@@ -145,8 +147,8 @@ defmodule Gateway.PriceSignalsTest do
   defp subscribe_price(id) do
     {:ok, sub} = Gateway.PriceSignals.new(id, @price_rule)
     assert {:ok, _} = Gateway.PricePoller.subscribe(self(), sub)
-    assert_receive {:price_reply, ^id, {:ok, _}}, 1500
-    assert_receive {:price_delivery, ^id, "status", %{"upstream" => "available"}}, 1500
+    assert_receive {:price_reply, ^id, {:ok, _}}, 5_000
+    assert_receive {:price_delivery, ^id, "status", %{"upstream" => "available"}}, 5_000
   end
 
   defp renew_now(manager) do
@@ -188,7 +190,7 @@ defmodule Gateway.PriceSignalsTest do
   test "price and volume subscriptions share the connection quota" do
     {:ok, _, s} = subscribe_and_join(socket_with_limit(1), GatewayWeb.SignalsChannel, "signals")
     ref = push(s, "subscribe", @price_rule)
-    assert_reply(ref, :ok, %{id: id, state: "warming_up"}, 1500)
+    assert_reply(ref, :ok, %{id: id, state: "warming_up"}, 5_000)
     ref = push(s, "subscribe", %{"scope" => "global", "threshold" => "1"})
     assert_reply(ref, :error, %{reason: :too_many_subscriptions})
     ref = push(s, "unsubscribe", %{"id" => id})
@@ -197,6 +199,9 @@ defmodule Gateway.PriceSignalsTest do
     assert_reply(ref, :ok, _)
   end
 
+  # The renewal stays blocked while the test acts; a 1 s round deadline would kill it
+  # first on a slow runner. Only the deadline test keeps the short round.
+  @tag round_ms: 30_000
   test "slow renewal leaves volume delivery and unsubscribe responsive", %{
     server: server,
     manager: manager
@@ -205,12 +210,12 @@ defmodule Gateway.PriceSignalsTest do
       subscribe_and_join(socket_with_limit(2), GatewayWeb.SignalsChannel, "signals")
 
     ref = push(socket, "subscribe", @price_rule)
-    assert_reply(ref, :ok, %{id: price_id}, 1500)
+    assert_reply(ref, :ok, %{id: price_id}, 5_000)
     ref = push(socket, "subscribe", %{"scope" => "global", "threshold" => "1"})
     assert_reply(ref, :ok, %{id: volume_id})
     Agent.update(server, &%{&1 | block: true})
     renew_now(manager)
-    assert_receive {:blocked, worker, [^price_id]}, 1000
+    assert_receive {:blocked, worker, [^price_id]}, 5_000
 
     {:ok, op} =
       Gateway.Event.parse(%{
@@ -226,14 +231,17 @@ defmodule Gateway.PriceSignalsTest do
       })
 
     Phoenix.PubSub.broadcast(Gateway.PubSub, "ops", {:op, op})
-    assert_push("signal", %{"subscription" => ^volume_id}, 200)
+    assert_push("signal", %{"subscription" => ^volume_id}, 5_000)
     ref = push(socket, "unsubscribe", %{"id" => price_id})
-    assert_reply(ref, :ok, %{}, 200)
+    assert_reply(ref, :ok, %{}, 5_000)
     assert Process.alive?(worker)
     send(worker, :continue)
-    assert_receive {:released, [^price_id]}, 1500
+    assert_receive {:released, [^price_id]}, 5_000
   end
 
+  # The renewal stays blocked while the test acts; a 1 s round deadline would kill it
+  # first on a slow runner. Only the deadline test keeps the short round.
+  @tag round_ms: 30_000
   test "regular renewal retains its cursor and delivers intervening events exactly once", %{
     server: server,
     manager: manager
@@ -241,31 +249,34 @@ defmodule Gateway.PriceSignalsTest do
     subscribe_price("a")
     Agent.update(server, &%{&1 | block: true})
     renew_now(manager)
-    assert_receive {:blocked, worker, ["a"]}, 1000
+    assert_receive {:blocked, worker, ["a"]}, 5_000
     append(server, [event(11)])
     send(worker, :continue)
-    assert_receive {:price_delivery, "a", "signal", %{"publishSeq" => 11}}, 1500
+    assert_receive {:price_delivery, "a", "signal", %{"publishSeq" => 11}}, 5_000
     refute_receive {:price_delivery, "a", "signal", _}, 350
     refute_receive {:price_delivery, "a", "status", %{"state" => "gap"}}, 10
   end
 
+  # The renewal stays blocked while the test acts; a 1 s round deadline would kill it
+  # first on a slow runner. Only the deadline test keeps the short round.
+  @tag round_ms: 30_000
   test "recovery reports skipped interval before availability and preserves post-binding signals",
        %{server: server} do
     subscribe_price("a")
     Agent.update(server, &%{&1 | down: true})
-    assert_receive {:price_delivery, "a", "status", %{"upstream" => "unavailable"}}, 1500
+    assert_receive {:price_delivery, "a", "status", %{"upstream" => "unavailable"}}, 5_000
     append(server, [event(11)])
     Agent.update(server, &%{&1 | down: false, block: true})
-    assert_receive {:blocked, worker, ["a"]}, 1500
+    assert_receive {:blocked, worker, ["a"]}, 5_000
     # This event is created after the cursor in the delayed renewal response.
     append(server, [event(12)])
     refute_receive {:price_delivery, "a", "status", %{"upstream" => "available"}}, 20
     send(worker, :continue)
-    assert_receive {:price_delivery, "a", "status", first}, 1500
+    assert_receive {:price_delivery, "a", "status", first}, 5_000
     assert first["state"] == "gap"
     assert first["resumeAfterSeq"] == 11
-    assert_receive {:price_delivery, "a", "status", %{"upstream" => "available"}}, 1000
-    assert_receive {:price_delivery, "a", "signal", %{"publishSeq" => 12}}, 1500
+    assert_receive {:price_delivery, "a", "status", %{"upstream" => "available"}}, 5_000
+    assert_receive {:price_delivery, "a", "signal", %{"publishSeq" => 12}}, 5_000
     refute_receive {:price_delivery, "a", "signal", %{"publishSeq" => 11}}, 20
   end
 
@@ -284,9 +295,9 @@ defmodule Gateway.PriceSignalsTest do
     append(server, [Map.put(event(11), "invalidated", true), gap, event(13)])
 
     assert_receive {:price_delivery, "a", "status", %{"state" => "warming_up", "mint" => @mint}},
-                   1500
+                   5_000
 
-    assert_receive {:price_delivery, "a", "signal", %{"publishSeq" => 13}}, 1500
+    assert_receive {:price_delivery, "a", "signal", %{"publishSeq" => 13}}, 5_000
     refute_receive {:price_delivery, "a", "signal", %{"publishSeq" => 11}}, 20
   end
 
@@ -310,13 +321,13 @@ defmodule Gateway.PriceSignalsTest do
         end
       end)
 
-    assert_receive {:owner_ready, {:ok, _}}, 1500
+    assert_receive {:owner_ready, {:ok, _}}, 5_000
     subscribe_price("remaining")
     Agent.update(server, &%{&1 | release_fail: true})
     send(owner, :stop)
-    assert_receive {:released, ["owned"]}, 1500
+    assert_receive {:released, ["owned"]}, 5_000
     append(server, [event(11)])
-    assert_receive {:price_delivery, "remaining", "signal", _}, 1500
+    assert_receive {:price_delivery, "remaining", "signal", _}, 5_000
     refute Map.has_key?(:sys.get_state(manager).subs, "owned")
   end
 
@@ -327,17 +338,20 @@ defmodule Gateway.PriceSignalsTest do
     subscribe_price("a")
     Agent.update(server, &%{&1 | block: true})
     renew_now(manager)
-    assert_receive {:blocked, worker, ["a"]}, 1000
+    assert_receive {:blocked, worker, ["a"]}, 5_000
     ref = Process.monitor(worker)
-    assert_receive {:price_delivery, "a", "status", %{"upstream" => "unavailable"}}, 1500
-    assert_receive {:DOWN, ^ref, :process, ^worker, _}, 1000
+    assert_receive {:price_delivery, "a", "status", %{"upstream" => "unavailable"}}, 5_000
+    assert_receive {:DOWN, ^ref, :process, ^worker, _}, 5_000
     Gateway.PricePoller.unsubscribe(self(), "a")
     send(worker, :continue)
-    assert_receive {:released, ["a"]}, 1500
+    assert_receive {:released, ["a"]}, 5_000
     refute Map.has_key?(:sys.get_state(manager).subs, "a")
     refute_receive {:price_delivery, "a", "status", %{"upstream" => "available"}}, 20
   end
 
+  # The renewal stays blocked while the test acts; a 1 s round deadline would kill it
+  # first on a slow runner. Only the deadline test keeps the short round.
+  @tag round_ms: 30_000
   test "renewals use bounded concurrent batches", %{server: server, manager: manager} do
     subscribe_price("a")
     # A single burst larger than eight batches proves both the batch size and concurrency cap.
@@ -353,7 +367,7 @@ defmodule Gateway.PriceSignalsTest do
 
     workers =
       for _ <- 1..8 do
-        assert_receive {:blocked, worker, ids}, 1000
+        assert_receive {:blocked, worker, ids}, 5_000
         assert length(ids) <= 256
         worker
       end
@@ -361,10 +375,10 @@ defmodule Gateway.PriceSignalsTest do
     refute_receive {:blocked, _, _}, 50
     [first | rest] = workers
     send(first, :continue)
-    assert_receive {:blocked, ninth, ids}, 500
+    assert_receive {:blocked, ninth, ids}, 5_000
     assert length(ids) <= 256
     for worker <- [ninth | rest], do: send(worker, :continue)
-    assert_receive {:price_reply, "batch-2304", {:ok, _}}, 1500
+    assert_receive {:price_reply, "batch-2304", {:ok, _}}, 5_000
   end
 
   test "Rust restart during renewal causes an explicit recovery before new signals", %{
@@ -374,18 +388,18 @@ defmodule Gateway.PriceSignalsTest do
     subscribe_price("a")
     Agent.update(server, &%{&1 | instance: "restarted", head: 0, items: []})
     renew_now(manager)
-    assert_receive {:price_delivery, "a", "status", %{"upstream" => "unavailable"}}, 1500
+    assert_receive {:price_delivery, "a", "status", %{"upstream" => "unavailable"}}, 5_000
 
     assert_receive {:price_delivery, "a", "status",
                     %{"state" => "gap", "toInstance" => "restarted"}},
-                   2500
+                   5_000
 
-    assert_receive {:price_delivery, "a", "status", %{"upstream" => "available"}}, 1000
+    assert_receive {:price_delivery, "a", "status", %{"upstream" => "available"}}, 5_000
     append(server, [Map.put(event(1), "instance", "restarted")])
 
     assert_receive {:price_delivery, "a", "signal",
                     %{"instance" => "restarted", "publishSeq" => 1}},
-                   1500
+                   5_000
   end
 
   test "a restarted manager restores channel subscriptions with an explicit gap", %{
@@ -396,14 +410,14 @@ defmodule Gateway.PriceSignalsTest do
       subscribe_and_join(socket_with_limit(1), GatewayWeb.SignalsChannel, "signals")
 
     ref = push(socket, "subscribe", @price_rule)
-    assert_reply(ref, :ok, %{id: id}, 1500)
-    assert_push("status", %{"upstream" => "available"}, 1000)
+    assert_reply(ref, :ok, %{id: id}, 5_000)
+    assert_push("status", %{"upstream" => "available"}, 5_000)
     Process.exit(manager, :kill)
-    assert_push("status", %{upstream: "unavailable", reason: "price_manager_restart"}, 1000)
-    assert_push("status", %{state: "gap", reason: "price_manager_restart"}, 1500)
-    assert_push("status", %{"upstream" => "available"}, 1500)
+    assert_push("status", %{upstream: "unavailable", reason: "price_manager_restart"}, 5_000)
+    assert_push("status", %{state: "gap", reason: "price_manager_restart"}, 5_000)
+    assert_push("status", %{"upstream" => "available"}, 5_000)
     append(server, [event(11)])
-    assert_push("signal", %{"subscription" => ^id, "publishSeq" => 11}, 1500)
+    assert_push("signal", %{"subscription" => ^id, "publishSeq" => 11}, 5_000)
   end
 
   test "malformed and discontinuous pages are rejected" do

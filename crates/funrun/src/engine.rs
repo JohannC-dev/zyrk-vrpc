@@ -13,11 +13,12 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 
 use crate::attempt;
-use crate::error::{Error, Fault, Kind, Result, fault, fault_msg, invalid, log_event};
+use crate::error::{Error, Fault, Kind, Result, fault, fault_msg, invalid};
 use crate::model::{
     Job, JobStatus, Manifest, NewJob, Options, Program, is_name, json_bytes, now_ms, random_id,
     sha256_hex,
 };
+use crate::monitor::{Ending, Monitor};
 use crate::policy;
 use crate::round_robin::RoundRobin;
 use crate::sandbox::{ExecEvent, Pool, failure_fault};
@@ -43,6 +44,62 @@ pub(crate) struct Active {
     pub done: watch::Receiver<bool>,
 }
 
+/// The slot of an inline replay attempt ([`Engine::enter_inline`]): freed,
+/// and the scheduler woken, when dropped.
+pub(crate) struct InlineSlot {
+    engine: Arc<Engine>,
+    id: String,
+    pub abort: watch::Receiver<Option<Fault>>,
+    done: watch::Sender<bool>,
+}
+
+impl InlineSlot {
+    /// Keeps the slot for the next attempt of the replay (`job`): the
+    /// scheduler's checks then follow that execution.
+    pub(crate) fn rebind(&mut self, job: &Job) {
+        let mut state = self.engine.lock();
+        if let Some(mut active) = state.active.remove(&self.id) {
+            active.job = identity(job);
+            state.active.insert(job.id.clone(), active);
+        }
+        self.id = job.id.clone();
+    }
+
+    /// Whether an abort reached this slot (it is then dropped).
+    pub(crate) fn aborted(&self) -> bool {
+        self.abort.borrow().is_some()
+    }
+}
+
+/// What the engine keeps of an inline attempt: the job without its
+/// arguments (a large delivery is not copied).
+fn identity(job: &Job) -> Job {
+    let mut kept = Job::queued(
+        crate::model::NewJob {
+            id: Some(job.id.clone()),
+            account: job.account.clone(),
+            program: job.program.clone(),
+            version: job.version.clone(),
+            function: job.function.clone(),
+            workflow: Some(job.workflow.clone()),
+            replay: job.replay.clone(),
+            ..Default::default()
+        },
+        job.created_at,
+    );
+    kept.status = job.status;
+    kept.attempt = job.attempt;
+    kept
+}
+
+impl Drop for InlineSlot {
+    fn drop(&mut self) {
+        self.engine.lock().active.remove(&self.id);
+        let _ = self.done.send(true);
+        self.engine.job_changed();
+    }
+}
+
 #[derive(Default)]
 struct EngineState {
     active: HashMap<String, Active>,
@@ -59,6 +116,15 @@ pub struct Engine {
     /// Cached `upstream.allowed` answers (see [`Verdicts`]).
     pub verdicts: Arc<Verdicts>,
     pub pool: Arc<Pool>,
+    /// Counters, incidents and trend of the admin snapshot.
+    pub monitor: Arc<Monitor>,
+    /// User storage, when `options.storage.dir` is set.
+    pub storage: Option<Arc<crate::storage::UserStorage>>,
+    /// What running replays send to their users (`crate::replay_feed`).
+    pub feeds: Arc<crate::replay_feed::Feeds>,
+    /// Per account: host operations left this second (may be negative) and
+    /// when they were refilled ([`Engine::op_delay`]).
+    ops: Mutex<HashMap<String, (f64, std::time::Instant)>>,
     /// Wakes the scheduler loop (new work, finished attempt).
     pub wake: Arc<Notify>,
     /// Bumped whenever a job changes status (`ctx.jobs.wait` listens to it).
@@ -67,6 +133,16 @@ pub struct Engine {
     /// Programs being deployed. Its own lock, never held while taking
     /// another: event delivery reads it inside database transactions.
     deploying: Mutex<HashSet<(String, String)>>,
+}
+
+/// Attempts running and blocked in `ctx.jobs.wait`, per account.
+#[derive(Clone, Debug, Default)]
+pub struct LiveCounts {
+    pub running: HashMap<String, usize>,
+    pub waiting: HashMap<String, u32>,
+    /// Deployments in progress.
+    pub deploying: usize,
+    pub stopping: bool,
 }
 
 /// A reserved `ctx.jobs.wait` slot (see [`Engine::enter_wait`]).
@@ -103,24 +179,73 @@ impl Engine {
         upstream: Arc<dyn Upstream>,
         pool: Arc<Pool>,
     ) -> Result<Arc<Engine>> {
+        Engine::with_monitor(db, options, upstream, pool, Arc::new(Monitor::default()))
+    }
+
+    /// [`Engine::new`] reporting to `monitor` (the service's, shared with
+    /// the live index).
+    pub fn with_monitor(
+        db: Arc<Db>,
+        options: Options,
+        upstream: Arc<dyn Upstream>,
+        pool: Arc<Pool>,
+        monitor: Arc<Monitor>,
+    ) -> Result<Arc<Engine>> {
+        pool.attach(monitor.clone());
         let verdicts = Verdicts::new(
             upstream.clone(),
             Duration::from_millis(options.verdict_ttl_ms),
             Duration::from_millis(options.verdict_error_ttl_ms),
         );
+        let storage = match options.storage.dir {
+            Some(_) => Some(crate::storage::UserStorage::open(options.storage.clone())?),
+            None => None,
+        };
+        let feeds = Arc::new(crate::replay_feed::Feeds::new(options.replay.feed.clone()));
         let engine = Arc::new(Engine {
+            storage,
+            feeds,
+            ops: Mutex::new(HashMap::new()),
             db,
             options: Arc::new(options),
             upstream,
             verdicts,
             pool,
+            monitor,
             wake: Arc::new(Notify::new()),
             changed: watch::channel(0).0,
             state: Mutex::new(EngineState::default()),
             deploying: Mutex::new(HashSet::new()),
         });
         engine.recover()?;
+        let since = now_ms() - (crate::monitor::BUCKETS as i64) * crate::monitor::BUCKET_MS;
+        let (buckets, entries) = engine.db.read(|s| s.ops_load(since))?;
+        engine.monitor.restore(buckets, entries);
+        engine.save_monitor();
+        crate::replay::recover(&engine)?;
         Ok(engine)
+    }
+
+    /// Writes the monitor's new history and this process' heartbeat (about
+    /// once a minute, and at stop).
+    pub fn save_monitor(&self) {
+        let pending = self.monitor.pending();
+        let saved = self.db.tx(|s| {
+            s.ops_save(
+                &pending,
+                self.monitor.started_ms,
+                &self.monitor.version,
+                now_ms(),
+            )
+        });
+        match saved {
+            // Marked saved only now: a failed write is retried next time.
+            Ok(()) => self.monitor.saved(&pending),
+            Err(error) => {
+                self.monitor
+                    .incident("store_error", None, &[("message", &error.to_string())])
+            }
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, EngineState> {
@@ -131,9 +256,19 @@ impl Engine {
     /// transaction. Their children stay: a retry finds them again.
     fn recover(&self) -> Result<()> {
         let now = now_ms();
+        let mut interrupted = Vec::new();
         self.db.tx(|s| {
+            s.release_webhook_leases()?;
             for job in s.active_jobs()? {
                 if job.status == JobStatus::Running {
+                    // The attempt's usage died with the previous process.
+                    s.measure(
+                        &job.account,
+                        &crate::model::Usage::default(),
+                        0,
+                        Ending::Infra,
+                    )?;
+                    interrupted.push(job.clone());
                     policy::fail_job(
                         s,
                         &self.options,
@@ -148,7 +283,124 @@ impl Engine {
                 }
             }
             Ok(())
-        })
+        })?;
+        for job in interrupted {
+            self.monitor.attempt(
+                &job.account,
+                &job.program,
+                &job.id,
+                Ending::Infra,
+                Some("service_restarted"),
+                0.0,
+                0.0,
+            );
+        }
+        Ok(())
+    }
+
+    /// Counts a launch or `ctx.jobs.start` refused for a full queue.
+    pub(crate) fn refused(&self, account: &str, program: &str, error: &Error) {
+        if !matches!(error, Error::Fault(f) if f.code() == "service_capacity") {
+            return;
+        }
+        self.monitor.attempt(
+            account,
+            program,
+            "",
+            Ending::Refused,
+            Some("service_capacity"),
+            0.0,
+            0.0,
+        );
+        if let Err(error) = self.db.tx(|s| s.measure_refused(account)) {
+            self.monitor
+                .incident("store_error", None, &[("message", &error.to_string())]);
+        }
+    }
+
+    /// Takes an execution slot for an attempt that the replay driver runs
+    /// itself (`replay.rs`, inline deliveries): the same bounds as
+    /// [`Engine::start_job`] (account slots, replay slots, deployment, pool),
+    /// and the same stops (cancel, revocation, forced deployment, service
+    /// stop) through the returned abort channel. `None`: no slot now; an
+    /// error when the service stops.
+    pub(crate) fn enter_inline(self: &Arc<Self>, job: &Job) -> Result<Option<InlineSlot>> {
+        let parallel = self.options.account.parallel_executions as usize;
+        let mut state = self.lock();
+        let busy = state
+            .active
+            .values()
+            .filter(|a| a.job.account == job.account)
+            .count();
+        let replaying = state
+            .active
+            .values()
+            .filter(|a| a.job.account == job.account && a.job.replay.is_some())
+            .count();
+        if state.stopping {
+            return Err(fault(Kind::Infrastructure, "service_stopping").into());
+        }
+        if busy >= parallel
+            || replaying >= self.options.replay.parallel as usize
+            || state.active.len() >= self.options.max_running
+            || self.is_deploying(&job.account, &job.program)
+            || !self.pool.can_host(&job.account)
+        {
+            return Ok(None);
+        }
+        let (abort_tx, abort_rx) = watch::channel(None);
+        let (done_tx, done_rx) = watch::channel(false);
+        state.active.insert(
+            job.id.clone(),
+            Active {
+                job: identity(job),
+                abort: abort_tx,
+                done: done_rx,
+            },
+        );
+        Ok(Some(InlineSlot {
+            engine: self.clone(),
+            id: job.id.clone(),
+            abort: abort_rx,
+            done: done_tx,
+        }))
+    }
+
+    /// Stops the inline attempts of a replay (its queued and running jobs
+    /// are cancelled in the store by `replay::cancel`).
+    pub(crate) fn abort_replay(&self, replay: &str) {
+        let ids: Vec<String> = self
+            .lock()
+            .active
+            .values()
+            .filter(|a| a.job.replay.as_deref() == Some(replay))
+            .map(|a| a.job.id.clone())
+            .collect();
+        for id in ids {
+            self.abort(&id, fault(Kind::Permission, "cancelled"));
+        }
+    }
+
+    /// How long a host operation of `account` waits for the account's
+    /// rate (`Options::ops_per_sec`, one second of burst, at most one second
+    /// of wait): the orchestrator's work for one account stays bounded,
+    /// whatever its executions ask.
+    pub(crate) fn op_delay(&self, account: &str) -> Duration {
+        let rate = f64::from(self.options.ops_per_sec);
+        if rate <= 0.0 {
+            return Duration::ZERO;
+        }
+        let mut ops = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if ops.len() > 10_000 {
+            ops.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(1));
+        }
+        let (left, at) = ops.entry(account.to_string()).or_insert((rate, now));
+        *left = (*left + now.duration_since(*at).as_secs_f64() * rate).min(rate);
+        *at = now;
+        // Never more than a second in debt: a flood waits, it does not queue.
+        *left = (*left - 1.0).max(-rate);
+        Duration::from_secs_f64((-*left).max(0.0) / rate)
     }
 
     pub(crate) fn job_changed(&self) {
@@ -174,6 +426,21 @@ impl Engine {
     /// Ids of the attempts running now.
     pub fn running(&self) -> Vec<String> {
         self.lock().active.keys().cloned().collect()
+    }
+
+    /// What runs now, from memory (the admin snapshot).
+    pub fn live_counts(&self) -> LiveCounts {
+        let state = self.lock();
+        let mut running: HashMap<String, usize> = HashMap::new();
+        for a in state.active.values() {
+            *running.entry(a.job.account.clone()).or_default() += 1;
+        }
+        LiveCounts {
+            running,
+            waiting: state.waiting.clone(),
+            deploying: self.deploying_set().len(),
+            stopping: state.stopping,
+        }
     }
 
     /// Fails unless the gateway lets the account use functions (cached
@@ -477,7 +744,7 @@ impl Engine {
         };
         let id = format!("deploy:{}", random_id());
         let mut events = sandbox
-            .start(RunRequest {
+            .start(&RunRequest {
                 execution: ExecutionMeta {
                     id: id.clone(),
                     workflow: id.clone(),
@@ -576,7 +843,8 @@ impl Engine {
             s.put_job(&job)?;
             s.remember(account, program, token, &job.id, now)?;
             Ok(job)
-        })?;
+        });
+        let job = job.inspect_err(|error| self.refused(account, program, error))?;
         self.job_changed();
         Ok(job)
     }
@@ -645,8 +913,10 @@ impl Engine {
             return;
         }
         if let Err(error) = self.db.tx(|s| s.expire(now_ms())) {
-            log_event("expire_error", &[("message", &error.to_string())]);
+            self.monitor
+                .incident("expire_error", None, &[("message", &error.to_string())]);
         }
+        self.feeds.purge(now_ms());
         let active: Vec<(String, String, String)> = self
             .lock()
             .active
@@ -662,7 +932,8 @@ impl Engine {
         let due = match self.db.read(|s| s.due_jobs(now_ms())) {
             Ok(due) => due,
             Err(error) => {
-                log_event("scheduler_error", &[("message", &error.to_string())]);
+                self.monitor
+                    .incident("scheduler_error", None, &[("message", &error.to_string())]);
                 Vec::new()
             }
         };
@@ -700,6 +971,7 @@ impl Engine {
                 self.abort(&id, fault(Kind::Permission, "cancelled"));
             }
         }
+        let ready = due.len();
         let mut queues: BTreeMap<String, Vec<Job>> = BTreeMap::new();
         for job in due {
             queues.entry(job.account.clone()).or_default().push(job);
@@ -712,13 +984,21 @@ impl Engine {
                     break;
                 }
                 let mut running: HashMap<String, usize> = HashMap::new();
+                let mut replaying: HashMap<String, usize> = HashMap::new();
                 for a in state.active.values() {
                     *running.entry(a.job.account.clone()).or_default() += 1;
+                    if a.job.replay.is_some() {
+                        *replaying.entry(a.job.account.clone()).or_default() += 1;
+                    }
                 }
                 let deploying = self.deploying_set().clone();
                 let pool = self.pool.clone();
+                let replay_parallel = self.options.replay.parallel as usize;
                 state.turns.next(&mut queues, |job: &Job| {
                     running.get(&job.account).copied().unwrap_or(0) < parallel
+                        // Replays (deliveries and children) share a few slots.
+                        && (job.replay.is_none()
+                            || replaying.get(&job.account).copied().unwrap_or(0) < replay_parallel)
                         && !deploying.contains(&(job.account.clone(), job.program.clone()))
                         && pool.can_host(&job.account)
                 })
@@ -730,6 +1010,9 @@ impl Engine {
             }
             self.start_job(&job);
         }
+        let running = self.lock().active.len();
+        self.monitor
+            .sample(running, ready, self.pool.process_count());
         self.pool.reap_idle().await;
     }
 
@@ -746,8 +1029,14 @@ impl Engine {
                 .values()
                 .filter(|a| a.job.account == job.account)
                 .count();
+            let replaying = state
+                .active
+                .values()
+                .filter(|a| a.job.account == job.account && a.job.replay.is_some())
+                .count();
             if state.stopping
                 || busy >= parallel
+                || (job.replay.is_some() && replaying >= self.options.replay.parallel as usize)
                 || state.active.len() >= self.options.max_running
                 || self.is_deploying(&job.account, &job.program)
             {
@@ -757,7 +1046,8 @@ impl Engine {
                 Ok(Some(claimed)) => claimed,
                 Ok(None) => return,
                 Err(error) => {
-                    log_event("claim_error", &[("message", &error.to_string())]);
+                    self.monitor
+                        .incident("claim_error", None, &[("message", &error.to_string())]);
                     return;
                 }
             };
@@ -807,16 +1097,27 @@ impl Engine {
         }
         self.drain().await;
         self.pool.shutdown_all().await;
+        self.save_monitor();
+        let started = self.monitor.started_ms;
+        if let Err(error) = self.db.tx(|s| s.ops_stopped(started, now_ms())) {
+            self.monitor
+                .incident("store_error", None, &[("message", &error.to_string())]);
+        }
     }
 
     /// The scheduler loop: a round on every wake-up, and at least every 250 ms.
     pub async fn run_loop(self: Arc<Self>, events: Arc<crate::events::Events>) {
+        let mut saved = tokio::time::Instant::now();
         loop {
             if self.lock().stopping {
                 return;
             }
             self.tick().await;
             events.tick(now_ms()).await;
+            if saved.elapsed() >= Duration::from_secs(60) {
+                saved = tokio::time::Instant::now();
+                self.save_monitor();
+            }
             let _ = tokio::time::timeout(Duration::from_millis(250), self.wake.notified()).await;
         }
     }

@@ -25,7 +25,7 @@ compose = ['docker', 'compose', '-f', str(root / 'deploy/rust.compose.yml'), 'co
 env = os.environ | {'GHCR_OWNER': 'johannc-dev', 'RUST_SHA': 'abc1234', 'INTERNAL_TOKEN': 'test'}
 config = json.loads(subprocess.check_output(compose + ['--format', 'json'], env=env, text=True))
 services = config['services']
-assert sorted(services) == ['thp2-live', 'token-api']
+assert sorted(services) == ['thp2-live', 'thp2-order', 'token-api']
 for name in services:
     assert services[name]['image'] == 'ghcr.io/johannc-dev/token-history-rust:abc1234'
 # Un seul écrivain : le collecteur monte le volume en écriture, l'API en lecture seule.
@@ -33,6 +33,18 @@ live = services['thp2-live']
 assert live['command'] == ['history2', 'live', '/data/thp2']
 live_mount = live['volumes'][0]
 assert live_mount['type'] == 'volume' and live_mount['source'] == 'thp2-data' and not live_mount.get('read_only')
+# Ordre on-chain : le magasin en lecture seule, seul thp2/order (order.t2)
+# en écriture ; priorité basse et plafonné pour ne pas affamer thp2-live.
+order = services['thp2-order']
+assert order['command'] == ['nice', '-n', '10', 'history2', 'order-hours', '/data/thp2', '--loop', '60']
+order_mount, order_rw = order['volumes']
+assert order_mount['type'] == 'volume' and order_mount['source'] == 'thp2-data' and order_mount['target'] == '/data'
+assert order_mount.get('read_only')
+assert order_rw['source'] == 'thp2-data' and order_rw['target'] == '/data/thp2/order'
+assert order_rw['volume']['subpath'] == 'thp2/order' and not order_rw.get('read_only')
+assert order['read_only'] and 'thp2-live' in order['depends_on']
+assert order['restart'] == 'unless-stopped' and order.get('stop_grace_period')
+assert order['mem_limit'] and order['cpus'] and 'healthcheck' not in order
 assert services['token-api']['read_only']
 mount = services['token-api']['volumes'][0]
 assert mount['type'] == 'volume' and mount['source'] == 'thp2-data' and mount['read_only']
@@ -57,7 +69,42 @@ assert required == {'FUNRUN_SHA', 'FUNCTIONS_TOKEN', 'INTERNAL_TOKEN'}, required
 tunables = set(re.findall(r'\$\{([A-Z_]+):-', compose_text))
 assert tunables == {'FUNRUN_MAX_SANDBOXES', 'FUNRUN_MAX_RUNNING', 'FUNRUN_SANDBOX_RSS_BYTES', 'FUNRUN_SANDBOX_IDLE_MS',
                     'FUNRUN_ACCOUNT_PARALLEL', 'FUNRUN_ACCOUNT_QUEUED', 'FUNRUN_WORKFLOW_CPU_MS', 'FUNRUN_EXEC_CPU_MS',
-                    'FUNRUN_EXEC_WALL_MS', 'FUNRUN_EXEC_HEAP_MB', 'FUNRUN_MEM_LIMIT', 'FUNRUN_CPUS'}, tunables
+                    'FUNRUN_WORKFLOW_READ_MS', 'FUNRUN_WORKFLOW_READ_MB', 'FUNRUN_EXEC_READ_MS',
+                    'FUNRUN_EXEC_WALL_MS', 'FUNRUN_EXEC_EVENT_INPUT_KB', 'FUNRUN_EXEC_HEAP_MB', 'FUNRUN_MEM_LIMIT', 'FUNRUN_CPUS',
+                    'FUNRUN_EXEC_STORAGE_MB', 'FUNRUN_STORAGE_DIR', 'FUNRUN_STORAGE_SHORT_QUOTA_MB',
+                    'FUNRUN_STORAGE_SHORT_TTL_HOURS', 'FUNRUN_STORAGE_LONG_QUOTA_MB', 'FUNRUN_STORAGE_LONG_TTL_HOURS',
+                    'FUNRUN_STORAGE_MAX_OBJECT_MB', 'FUNRUN_STORAGE_DURABLE_MB',
+                    'FUNRUN_STORAGE_MAX_OBJECTS', 'FUNRUN_STORAGE_MIN_OBJECT_BYTES', 'FUNRUN_STORAGE_DISK_CAP_GB', 'FUNRUN_STORAGE_MIN_FREE_GB',
+                    'FUNRUN_REPLAY_CONCURRENT', 'FUNRUN_REPLAY_GLOBAL', 'FUNRUN_REPLAY_PARALLEL',
+                    'FUNRUN_REPLAY_MAX_WINDOW_MS', 'FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS', 'FUNRUN_REPLAY_MAX_MINTS',
+                    'FUNRUN_REPLAY_CPU_MS', 'FUNRUN_REPLAY_READ_MB', 'FUNRUN_REPLAY_MAX_DELIVERIES', 'FUNRUN_REPLAY_MAX_EVENTS',
+                    'FUNRUN_REPLAY_SOURCE_WAIT_MS', 'FUNRUN_REPLAY_MAX_DURATION_MS', 'FUNRUN_REPLAY_FEED_MB',
+                    'FUNRUN_REPLAY_FEED_ACCOUNT_MB', 'FUNRUN_REPLAY_FEED_WAIT_MS', 'FUNRUN_SANDBOX_HOLD_MS',
+                    'FUNRUN_ACCOUNT_OPS_PER_SEC', 'FUNRUN_STORAGE_DURABLE_RESERVE_GB', 'FUNRUN_STORAGE_ACCOUNT_IO_MBPS',
+                    'FUNRUN_STORAGE_HTTP_PER_ACCOUNT', 'FUNRUN_STORAGE_HTTP_GLOBAL', 'FUNRUN_STORAGE_HTTP_MIN_KBPS',
+                    'FUNRUN_EXPORT_DAILY_MB', 'FUNRUN_EXPORT_DAILY_READ_S', 'FUNRUN_EXPORT_GLOBAL',
+                    'FUNRUN_EXPORT_MAX_HOURS', 'FUNRUN_EXPORT_MAX_MB', 'FUNRUN_EXPORT_READ_MS'}, tunables
+# Every tunable funrun reads (main.rs, export.rs) is in the compose, with the
+# code's default (so the compose never silently changes a limit).
+code = '\n'.join((root / f).read_text() for f in ['crates/funrun/src/main.rs', 'crates/funrun/src/export.rs'])
+read = set(re.findall(r'"(FUNRUN_(?:REPLAY|EXPORT|STORAGE|EXEC|WORKFLOW|ACCOUNT)_[A-Z_]+)"', code))
+assert read <= tunables, sorted(read - tunables)
+defaults = dict(re.findall(r'\$\{([A-Z_]+):-([^}]*)\}', compose_text))
+expected = {'FUNRUN_REPLAY_CONCURRENT': '2', 'FUNRUN_REPLAY_GLOBAL': '3',
+            'FUNRUN_REPLAY_PARALLEL': '2', 'FUNRUN_REPLAY_MAX_WINDOW_MS': '86400000',
+            'FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS': '3600000', 'FUNRUN_REPLAY_MAX_MINTS': '100',
+            'FUNRUN_REPLAY_CPU_MS': '600000', 'FUNRUN_REPLAY_READ_MB': '8192', 'FUNRUN_REPLAY_MAX_DELIVERIES': '250000',
+            'FUNRUN_REPLAY_MAX_EVENTS': '10000000',
+            'FUNRUN_REPLAY_SOURCE_WAIT_MS': '1800000', 'FUNRUN_EXPORT_DAILY_MB': '4096',
+            'FUNRUN_EXPORT_DAILY_READ_S': '1800', 'FUNRUN_EXPORT_GLOBAL': '4', 'FUNRUN_EXPORT_MAX_HOURS': '48',
+            'FUNRUN_EXPORT_MAX_MB': '64', 'FUNRUN_EXEC_EVENT_INPUT_KB': '128', 'FUNRUN_EXPORT_READ_MS': '8000',
+            'FUNRUN_REPLAY_MAX_DURATION_MS': '1800000', 'FUNRUN_REPLAY_FEED_MB': '16',
+            'FUNRUN_REPLAY_FEED_ACCOUNT_MB': '32', 'FUNRUN_REPLAY_FEED_WAIT_MS': '120000',
+            'FUNRUN_SANDBOX_HOLD_MS': '120000', 'FUNRUN_ACCOUNT_OPS_PER_SEC': '2000',
+            'FUNRUN_STORAGE_DISK_CAP_GB': '50', 'FUNRUN_STORAGE_DURABLE_RESERVE_GB': '5',
+            'FUNRUN_STORAGE_ACCOUNT_IO_MBPS': '64', 'FUNRUN_STORAGE_HTTP_PER_ACCOUNT': '4',
+            'FUNRUN_STORAGE_HTTP_GLOBAL': '32', 'FUNRUN_STORAGE_HTTP_MIN_KBPS': '64'}
+assert {k: defaults[k] for k in expected} == expected, defaults
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']
 assert 'no-new-privileges:true' in runtime['security_opt']
@@ -65,10 +112,71 @@ assert 'no-new-privileges:true' in runtime['security_opt']
 assert 'apparmor=funrun' in runtime['security_opt'] and 'apparmor=unconfined' not in runtime['security_opt']
 assert (root / 'deploy/apparmor/funrun').read_text().count('profile funrun ') == 1
 assert runtime['environment'].get('FUNRUN_ALLOW_WEAK_ISOLATION') in (None, '0')
+assert runtime['environment']['FUNRUN_VERSION'] == 'abc1234'
 assert runtime['networks'].keys() == {'backend'} and funrun_config['networks']['backend']['external']
 assert '127.0.0.1:8790/health/live' in ' '.join(runtime['healthcheck']['test'])
 # THP2 is the token-api volume, read-only here (thp2-live stays the only writer).
 thp2 = [mount for mount in runtime['volumes'] if mount['source'] == 'thp2-data']
 assert len(thp2) == 1 and thp2[0]['read_only']
 assert funrun_config['volumes']['thp2-data']['external']
+# User storage lives on the writable funrun data volume (the root fs is read-only).
+storage_dir = runtime['environment']['FUNRUN_STORAGE_DIR']
+data = [mount for mount in runtime['volumes'] if mount['source'] == 'funrun-data']
+assert len(data) == 1 and not data[0].get('read_only') and storage_dir.startswith(data[0]['target'] + '/')
+# --- Capacity rules of the funrun compose defaults (docs/DEPLOY.md, « Capacité »).
+def size_bytes(value):
+    units = {'k': 1 << 10, 'm': 1 << 20, 'g': 1 << 30}
+    value = value.strip().lower().removesuffix('b')
+    return int(float(value[:-1]) * units[value[-1]]) if value[-1] in units else int(value)
+sandboxes = int(defaults['FUNRUN_MAX_SANDBOXES'])
+sandbox_rss = int(defaults['FUNRUN_SANDBOX_RSS_BYTES'])
+mem_limit = size_bytes(defaults['FUNRUN_MEM_LIMIT'])
+assert int(runtime['mem_limit']) == mem_limit == int(runtime['memswap_limit']), runtime['mem_limit']
+# The live index tmpfs is charged to the container's memory cgroup.
+live_tmpfs = next(size_bytes(t.split('size=')[1].split(',')[0]) for t in runtime['tmpfs'] if t.startswith('/run/funrun-live:'))
+# Every tmpfs, plus what funrun keeps for itself (isolation::ORCHESTRATOR_MEMORY_BYTES):
+# the rule funrun checks at start against its cgroup's memory.max.
+tmpfs_total = sum(size_bytes(t.split('size=')[1].split(',')[0]) for t in runtime['tmpfs'])
+orchestrator = int(re.search(r'ORCHESTRATOR_MEMORY_BYTES: u64 = (\d+) << 20',
+                             (root / 'crates/funrun/src/isolation.rs').read_text()).group(1)) << 20
+assert sandboxes * sandbox_rss + tmpfs_total + orchestrator <= mem_limit, (
+    f'FUNRUN_MAX_SANDBOXES x FUNRUN_SANDBOX_RSS_BYTES + tmpfs + orchestrator ({sandboxes} x {sandbox_rss} + '
+    f'{tmpfs_total} + {orchestrator}) exceeds FUNRUN_MEM_LIMIT ({mem_limit})')
+assert live_tmpfs <= tmpfs_total
+# The orchestrator is the last the kernel kills (sandboxes raise theirs to 1000).
+assert int(runtime['oom_score_adj']) <= -500, runtime.get('oom_score_adj')
+# Storage requests never take every connection, durable keeps its reserve.
+assert int(defaults['FUNRUN_STORAGE_HTTP_GLOBAL']) < 64
+assert int(defaults['FUNRUN_STORAGE_DURABLE_RESERVE_GB']) < int(defaults['FUNRUN_STORAGE_DISK_CAP_GB'])
+assert int(defaults['FUNRUN_REPLAY_FEED_MB']) <= int(defaults['FUNRUN_REPLAY_FEED_ACCOUNT_MB'])
+heap = int(defaults['FUNRUN_EXEC_HEAP_MB']) << 20
+assert heap < sandbox_rss
+assert int(defaults['FUNRUN_REPLAY_PARALLEL']) < int(defaults['FUNRUN_ACCOUNT_PARALLEL'])
+assert int(runtime['pids_limit']) >= sandboxes * (int(defaults['FUNRUN_ACCOUNT_PARALLEL']) + 4)
+# Disk budget of the host (docs/RELEASE_GUIDE.md, « Budget disque ») : THP2 at its
+# worst (migration peak at 30 days, or 60 days with backups and a margin) plus the
+# user storage cap stay within 200 GB, so the cap is at most 85 GB.
+DISK_BUDGET_GB, THP2_MIGRATION_PEAK_GB, THP2_60_DAYS_GB = 200, 90, 115
+cap_gb = int(defaults['FUNRUN_STORAGE_DISK_CAP_GB'])
+assert max(THP2_MIGRATION_PEAK_GB, THP2_60_DAYS_GB) + cap_gb <= DISK_BUDGET_GB, cap_gb
+# The gateway's largest upload equals funrun's largest object.
+runtime_exs = (root / 'gateway/config/runtime.exs').read_text()
+gateway_max = re.search(r'"FUNCTIONS_STORAGE_MAX_MB",\s*"(\d+)"', runtime_exs).group(1)
+assert gateway_max == defaults['FUNRUN_STORAGE_MAX_OBJECT_MB'], (gateway_max, defaults['FUNRUN_STORAGE_MAX_OBJECT_MB'])
+
+# --- Every variable a service reads is documented for the operator: funrun and
+# rust composes, funrun's code, the gateway's runtime config and Convex.
+docs = '\n'.join((root / f).read_text() for f in ['docs/DEPLOY.md', 'docs/RELEASE_GUIDE.md', 'docs/FUNRUN_V2.md', 'deploy/contabo.env.example'])
+rust_text = (root / 'deploy/rust.compose.yml').read_text()
+variables = set(re.findall(r'\$\{([A-Z][A-Z0-9_]+)', compose_text + rust_text))
+variables |= set(re.findall(r'"(FUNRUN_[A-Z0-9_]+)"', code))
+variables |= set(re.findall(r'(?:fetch\.|get_env|fetch_env!?)\(\s*"([A-Z][A-Z0-9_]+)"', runtime_exs))
+for f in (root / 'dashboard/convex').rglob('*.ts'):
+    if '_generated' not in f.parts:
+        variables |= set(re.findall(r'process\.env\.([A-Z][A-Z0-9_]+)', f.read_text()))
+# Set by the image or the compose itself, never by the operator.
+internal = {'PORT', 'FUNRUN_VERSION', 'FUNRUN_DB', 'FUNRUN_RUN_DIR', 'FUNRUN_SANDBOX_BIN', 'FUNRUN_LIVE_INDEX_BIN',
+            'FUNRUN_THP2_DIR', 'FUNRUN_LIVE_INDEX_DIR', 'CONVEX_SITE_URL'}
+undocumented = sorted(v for v in variables - internal if not re.search(r'\b' + v + r'\b', docs))
+assert not undocumented, f'variables missing from docs/DEPLOY.md, docs/RELEASE_GUIDE.md and docs/FUNRUN_V2.md: {undocumented}'
 print('Deployment configuration checks passed')

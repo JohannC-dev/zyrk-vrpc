@@ -16,7 +16,6 @@ use token_history::{
         query::{self, ApiError},
     },
     thp2::{Store, hour_name},
-    wallet_trades,
 };
 
 const H: i64 = 3_600_000;
@@ -127,6 +126,46 @@ fn open_hour_is_merged_after_sealed_hours_in_provider_order() -> Result<()> {
     let default =
         query::token_operations_live(&mut s, &open, MINT, &parse_query("allow_partial=true"))?;
     assert_eq!(default["window"]["untilMs"], OPEN * H + 30_000);
+    Ok(())
+}
+
+/// The open hour has no `order.t2`: chain order is provider order there, its
+/// indices unknown, and chain cursors cross from sealed to open hours.
+#[test]
+fn chain_order_leaves_the_open_hour_unknown_in_provider_order() -> Result<()> {
+    let (dir, open) = setup()?;
+    let mut s = Store::snapshot(dir.path())?;
+    type PageFn = fn(&mut Store, &OpenHours, &str, &query::Params) -> Result<Value>;
+    let scopes: [(PageFn, &str); 2] = [
+        (query::token_operations_live, MINT),
+        (query::wallet_operations_live, WALLET),
+    ];
+    for (page_fn, key) in scopes {
+        let mut p = window(START, OPEN * H + 30_000, "&order=chain&limit=1");
+        let mut seen = Vec::new();
+        loop {
+            let page = page_fn(&mut s, &open, key, &p)?;
+            for i in page["items"].as_array().unwrap() {
+                let o = &i["order"];
+                assert!(o["txIndex"].is_null() && o["blockTimeMs"].is_null());
+                assert_eq!(o["flags"], json!(["unknownNotCovered"]));
+            }
+            seen.extend(ords(&page));
+            match page["nextCursor"].as_str() {
+                Some(c) => p.insert("cursor".into(), c.into()),
+                None => break,
+            };
+        }
+        assert_eq!(
+            seen,
+            [
+                format!("{HOUR}:1:0"),
+                format!("{OPEN}:0:0"),
+                format!("{OPEN}:1:0"),
+                format!("{OPEN}:2:0")
+            ]
+        );
+    }
     Ok(())
 }
 
@@ -485,8 +524,8 @@ fn only_the_newest_open_hours_are_indexed() -> Result<()> {
 }
 
 /// Every page of a wallet scope through the live routes, errors included,
-/// without `workCost` (the table decodes fewer blocks by design), and the
-/// number of sealed hours the table served over all pages.
+/// without `workCost` (the wallet file decodes fewer blocks by design), and
+/// the number of sealed hours `wallets.t2` served over all pages.
 fn wallet_pages_of(
     dir: &Path,
     open: &OpenHours,
@@ -495,7 +534,7 @@ fn wallet_pages_of(
     mut p: query::Params,
 ) -> Result<(Vec<Value>, u64)> {
     let mut pages = Vec::new();
-    let mut table_hours = 0;
+    let mut file_hours = 0;
     loop {
         let mut s = Store::snapshot(dir)?;
         let v = if buys {
@@ -508,16 +547,16 @@ fn wallet_pages_of(
             Err(e) => {
                 let e = e.downcast::<ApiError>()?;
                 pages.push(json!({"error":e.code,"status":e.status,"detail":e.detail}));
-                return Ok((pages, table_hours));
+                return Ok((pages, file_hours));
             }
         };
-        table_hours += v["workCost"]["tableHours"].as_u64().unwrap();
+        file_hours += v["workCost"]["walletFileHours"].as_u64().unwrap();
         v.as_object_mut().unwrap().remove("workCost");
         let next = v["nextCursor"].as_str().map(str::to_owned);
         pages.push(v);
         match next {
             Some(c) => p.insert("cursor".into(), c),
-            None => return Ok((pages, table_hours)),
+            None => return Ok((pages, file_hours)),
         };
     }
 }
@@ -531,7 +570,7 @@ fn wallet_pages(
 }
 
 #[test]
-fn wallet_table_and_block_scan_agree_across_sealed_and_open_hours() -> Result<()> {
+fn wallet_file_and_block_scan_agree_across_sealed_and_open_hours() -> Result<()> {
     let dir = fixture(&[row(1, true), row(2, false), row(3, true)])?;
     let live: Vec<Value> = (0..5).map(|l| live_row(OPEN, l, l % 2 == 0)).collect();
     append(dir.path(), OPEN, &live[..3])?;
@@ -552,23 +591,22 @@ fn wallet_table_and_block_scan_agree_across_sealed_and_open_hours() -> Result<()
         .collect();
     let mut scan = Vec::new();
     for (buys, p) in &variants {
-        let (pages, table_hours) = wallet_pages(dir.path(), &open, *buys, p.clone())?;
-        assert_eq!(table_hours, 0, "not migrated: block scan only");
+        let (pages, file_hours) = wallet_pages(dir.path(), &open, *buys, p.clone())?;
+        assert_eq!(file_hours, 0, "no wallet file: block scan only");
         scan.push(pages);
     }
-    // A cursor emitted by the block scan, to continue on the table.
+    // A cursor emitted by the block scan, to continue on the wallet file.
     let mut s = Store::snapshot(dir.path())?;
     let first = query::wallet_operations_live(&mut s, &open, WALLET, &variants[0].1)?;
     drop(s);
-    assert!(!wallet_trades::ready(&Store::snapshot(dir.path())?.db)?);
-    assert_eq!(wallet_trades::migrate(dir.path(), None)?["ready"], true);
+    with_wallet_files(dir.path())?;
     for ((buys, p), before) in variants.iter().zip(&scan) {
-        let (pages, table_hours) = wallet_pages(dir.path(), &open, *buys, p.clone())?;
+        let (pages, file_hours) = wallet_pages(dir.path(), &open, *buys, p.clone())?;
         assert_eq!(&pages, before);
-        // HOUR is sealed and read from the table on its page(s); OPEN never is.
-        assert!(table_hours >= 1, "the table served the sealed hour");
+        // HOUR is sealed and read from its wallet file; OPEN never is.
+        assert!(file_hours >= 1, "the wallet file served the sealed hour");
     }
-    // Sealed rows from the table, then the open hour from its journal.
+    // Sealed rows from the wallet file, then the open hour from its journal.
     let all: Vec<String> = scan[3].iter().flat_map(ords).collect();
     assert_eq!(all.len(), 8);
     assert!(all[..3].iter().all(|o| o.starts_with(&format!("{HOUR}:"))));
@@ -578,27 +616,28 @@ fn wallet_table_and_block_scan_agree_across_sealed_and_open_hours() -> Result<()
         "cursor".into(),
         first["nextCursor"].as_str().unwrap().into(),
     );
-    let (rest, table_hours) = wallet_pages(dir.path(), &open, false, q)?;
+    let (rest, file_hours) = wallet_pages(dir.path(), &open, false, q)?;
     assert_eq!(rest, scan[0][1..]);
     // Pages 2-3 read HOUR:2 and HOUR:3; page 4 revisits HOUR after its cursor.
-    assert_eq!(table_hours, 3, "every page touching HOUR used the table");
-    // The table path decodes only the blocks of the page rows.
+    assert_eq!(
+        file_hours, 3,
+        "every page touching HOUR used the wallet file"
+    );
+    // The postings path decodes only the blocks of the wallet's rows.
     let mut s = Store::snapshot(dir.path())?;
     query::wallet_operations_live(&mut s, &open, WALLET, &window(START, START + H, "&limit=1"))?;
-    assert_eq!(s.blocks_read, 1);
+    assert_eq!(s.blocks_read, 3);
     Ok(())
 }
 
 #[test]
-fn live_wallet_cursor_crosses_the_seal_onto_the_table() -> Result<()> {
+fn live_wallet_cursor_crosses_the_seal_onto_the_wallet_file() -> Result<()> {
     let (since, until) = (START, START + 30_000);
     let rows: Vec<Value> = (0..4).map(|l| live_row(HOUR, l, l % 2 == 0)).collect();
     // While HOUR is open: page one comes from its journal.
     let before = fixture(&[row(1, true)])?;
     let db = rusqlite::Connection::open(before.path().join("index.sqlite"))?;
-    db.execute_batch(
-        "DELETE FROM hours; DELETE FROM blocks; DELETE FROM wallet_days; DELETE FROM token_days;",
-    )?;
+    db.execute_batch("DELETE FROM hours; DELETE FROM blocks; DELETE FROM token_days;")?;
     fs::remove_dir_all(before.path().join("hours"))?;
     append(before.path(), HOUR, &rows)?;
     set_rx(before.path(), until)?;
@@ -627,9 +666,9 @@ fn live_wallet_cursor_crosses_the_seal_onto_the_table() -> Result<()> {
     let page = |q: &query::Params| -> Result<(Value, u64)> {
         let mut s = Store::snapshot(after.path())?;
         let mut v = query::wallet_operations_live(&mut s, &none, WALLET, q)?;
-        let table_hours = v["workCost"]["tableHours"].as_u64().unwrap();
+        let file_hours = v["workCost"]["walletFileHours"].as_u64().unwrap();
         v.as_object_mut().unwrap().remove("workCost");
-        Ok((v, table_hours))
+        Ok((v, file_hours))
     };
     for (kept, ok) in [(None, true), (Some(0), true), (Some(1), false)] {
         let mut receipt = json!({"identity":"(hour, _liveLine)","handoff_ms":HOUR * H});
@@ -638,24 +677,27 @@ fn live_wallet_cursor_crosses_the_seal_onto_the_table() -> Result<()> {
             None => receipt["handoff_ms"] = ((HOUR - 1) * H).into(),
         }
         db.execute("UPDATE hours SET receipt=?1", [receipt.to_string()])?;
-        // The receipt, `handoff_window_kept` included, is part of the hour revision.
-        assert!(!wallet_trades::ready(&db)?, "{receipt}");
+        // The receipt, `handoff_window_kept` included, is part of the hour
+        // revision: the wallet file built before is stale.
         let scan = page(&q);
-        assert_eq!(wallet_trades::migrate(after.path(), None)?["ready"], true);
+        with_wallet_files(after.path())?;
         let table = page(&q);
         if ok {
-            let ((table, by_table), (scan, by_scan)) = (table?, scan?);
+            let ((table, by_file), (scan, by_scan)) = (table?, scan?);
             assert_eq!(ords(&table), [format!("{HOUR}:2:0"), format!("{HOUR}:3:0")]);
             assert_eq!(table["nextCursor"], Value::Null);
             assert_eq!(table, scan);
             assert_eq!(
-                (by_scan, by_table),
+                (by_scan, by_file),
                 (0, 1),
-                "stale revision scans, ready reads the table"
+                "stale revision scans, a current file is read"
             );
             let mut s = Store::snapshot(after.path())?;
             query::wallet_operations_live(&mut s, &none, WALLET, &q)?;
-            assert_eq!(s.blocks_read, 2, "table path: one block per page row");
+            assert_eq!(
+                s.blocks_read, 3,
+                "postings: the wallet's rows from the cursor on"
+            );
         } else {
             assert_eq!(code(scan.unwrap_err()), "cursor_expired");
             assert_eq!(code(table.unwrap_err()), "cursor_expired");
@@ -667,7 +709,7 @@ fn live_wallet_cursor_crosses_the_seal_onto_the_table() -> Result<()> {
 /// A rejected operation of the wallet and one of another trader, in the same
 /// row (same block or frame), in a sealed hour and in the open hour.
 #[test]
-fn rejected_operations_count_the_same_on_table_block_scan_and_open_hours() -> Result<()> {
+fn rejected_operations_count_the_same_on_wallet_file_block_scan_and_open_hours() -> Result<()> {
     let other = bs58::encode([8u8; 32]).into_string();
     let rejected = |mut r: Value, other_too: bool| {
         let mut mine = r["breakdown"][0].clone();
@@ -705,22 +747,21 @@ fn rejected_operations_count_the_same_on_table_block_scan_and_open_hours() -> Re
             }
         }
     }
-    let run = |by_table: bool| -> Result<Vec<Vec<Value>>> {
+    let run = |by_file: bool| -> Result<Vec<Vec<Value>>> {
         let mut out = Vec::new();
         for (wallet, buys, p) in &variants {
-            let (pages, table_hours) =
-                wallet_pages_of(dir.path(), &open, wallet, *buys, p.clone())?;
-            if !by_table {
-                assert_eq!(table_hours, 0);
+            let (pages, file_hours) = wallet_pages_of(dir.path(), &open, wallet, *buys, p.clone())?;
+            if !by_file {
+                assert_eq!(file_hours, 0);
             } else if pages.iter().any(|v| v["error"].is_null()) {
-                assert!(table_hours >= 1, "table served HOUR for {wallet}");
+                assert!(file_hours >= 1, "wallet file served HOUR for {wallet}");
             }
             out.push(pages);
         }
         Ok(out)
     };
     let scan = run(false)?;
-    assert_eq!(wallet_trades::migrate(dir.path(), None)?["ready"], true);
+    with_wallet_files(dir.path())?;
     assert_eq!(run(true)?, scan);
     let skipped = |pages: &[Value]| -> Vec<(u64, bool)> {
         pages
@@ -763,5 +804,54 @@ fn rejected_operations_count_the_same_on_table_block_scan_and_open_hours() -> Re
         "HOUR:1:0 only, before its rejected op"
     );
     assert_eq!(per_page.iter().map(|p| p.0).sum::<u64>(), 2);
+    Ok(())
+}
+
+#[test]
+fn metadata_prefers_the_last_row_of_the_newest_open_hour() -> Result<()> {
+    let named = |mut r: Value, name: &str| {
+        r["name"] = name.into();
+        r["symbol"] = name.to_uppercase().into();
+        r
+    };
+    let dir = fixture(&[named(row(1, true), "sealed")])?;
+    // Sealed hours only: the names of the sealed rows.
+    let mut s = Store::snapshot(dir.path())?;
+    let sealed = query::token_totals(&mut s, MINT, &Default::default())?;
+    assert_eq!(sealed["metadata"]["name"], "sealed");
+    assert_eq!(sealed["metadata"]["source"], "sealed");
+    assert_eq!(sealed["metadata"]["decimals"], 6);
+    assert_eq!(sealed["metadata"]["uri"], Value::Null);
+    append(
+        dir.path(),
+        OPEN,
+        &[
+            named(live_row(OPEN, 0, true), "first"),
+            named(live_row(OPEN, 2, true), "last"),
+        ],
+    )?;
+    append(
+        dir.path(),
+        OPEN,
+        &[named(live_row(OPEN, 1, false), "middle")],
+    )?;
+    set_rx(dir.path(), OPEN * H + 30_000)?;
+    let open = OpenHours::new();
+    open.tick(dir.path(), query::now_ms())?;
+    let mut s = Store::snapshot(dir.path())?;
+    let t = query::token_totals_live(&mut s, &open, MINT, &Default::default())?;
+    assert_eq!(t["metadata"]["name"], "last");
+    assert_eq!(t["metadata"]["symbol"], "LAST");
+    assert_eq!(t["metadata"]["source"], "open");
+    assert_eq!(t["metadata"]["asOfMs"], OPEN * H + 2000);
+    assert_eq!(t["metadata"]["namesTruncated"], false);
+    let info = query::token_info_live(&mut s, &open, MINT)?;
+    assert_eq!(info["metadata"], t["metadata"]);
+    // Sealed hours only: the sealed row.
+    let sealed = query::token_info(&mut s, MINT)?;
+    assert_eq!(sealed["metadata"]["name"], "sealed");
+    assert_eq!(sealed["metadata"]["source"], "sealed");
+    assert_eq!(sealed["metadata"]["decimals"], 6);
+    assert_eq!(sealed["metadata"]["uri"], Value::Null);
     Ok(())
 }

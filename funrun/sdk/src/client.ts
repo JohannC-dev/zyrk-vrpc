@@ -32,6 +32,8 @@ import {
 
 export * from "./errors.js";
 export type { Job, JobResult, ProgramSummary } from "./contracts.js";
+import type { ReplayFeedItem, ReplayRecord, ReplayRequest } from "./sdk.js";
+export type { ReplayFeedItem, ReplayRecord, ReplayRequest } from "./sdk.js";
 
 export interface ClientConfig {
   /** Gateway URL, e.g. `https://api.example.com`. */
@@ -116,6 +118,35 @@ export interface ZyrkClientService {
   events(afterSeq?: number): Effect.Effect<Json, RequestError>;
   /** Daily usage of the account. */
   measurements(): Effect.Effect<Json, RequestError>;
+  /** The webhook configuration (secrets masked) and its queue counts. */
+  webhook(): Effect.Effect<Json, RequestError>;
+  /** Sets the webhook; the first call returns the secret in clear (keep it). */
+  setWebhook(config: WebhookConfig): Effect.Effect<Json, RequestError>;
+  deleteWebhook(): Effect.Effect<Json, RequestError>;
+  /** New secret (returned in clear); the previous one also signs for 24 h. */
+  /** Refused (`rotation_in_progress`) while the previous secret is valid, unless `force`. */
+  rotateWebhookSecret(
+    options?: RotateOptions,
+  ): Effect.Effect<Json, RequestError>;
+  /** Queues a `test` message. */
+  testWebhook(): Effect.Effect<Json, RequestError>;
+  /** Last delivery attempts, pending count, failed messages. */
+  webhookDeliveries(limit?: number): Effect.Effect<Json, RequestError>;
+}
+
+export interface RotateOptions {
+  /** How long the previous secret keeps signing (default and maximum 24 h). */
+  keepPreviousMs?: number;
+  /** Rotate even though the previous secret is still valid (it ends now). */
+  force?: boolean;
+}
+
+export interface WebhookConfig {
+  /** `https://` only. */
+  url: string;
+  /** Automatic alerts: `failed`, `limit` or failure codes like `cpu_limit`. */
+  events?: readonly string[];
+  enabled?: boolean;
 }
 
 const ServerError = Schema.Struct({
@@ -348,6 +379,19 @@ export const make = (config: ClientConfig): ZyrkClientService => {
         afterSeq === undefined ? "events" : `events?after_seq=${afterSeq}`,
       ),
     measurements: () => request("GET", "measurements"),
+    webhook: () => request("GET", "webhook"),
+    setWebhook: (config) => request("PUT", "webhook", config),
+    deleteWebhook: () => request("DELETE", "webhook"),
+    rotateWebhookSecret: (options = {}) =>
+      request("POST", "webhook/rotate", options),
+    testWebhook: () => request("POST", "webhook/test", {}),
+    webhookDeliveries: (limit) =>
+      request(
+        "GET",
+        limit === undefined
+          ? "webhook/deliveries"
+          : `webhook/deliveries?limit=${limit}`,
+      ),
   };
 };
 
@@ -398,8 +442,17 @@ const runPromise = async <A, E>(
  */
 export class FunctionsClient {
   private readonly client: ZyrkClientService;
+  private readonly config: ClientConfig;
   constructor(config: ClientConfig) {
     this.client = make(config);
+    this.config = config;
+  }
+  /**
+   * What functions stored in `ctx.storage.short` / `ctx.storage.long`, over
+   * HTTP (no WebSocket needed). Same shapes as in functions.
+   */
+  storage(area: "short" | "long" | "durable"): HttpStorageArea {
+    return httpStorageArea(this.config, area);
   }
   request(
     method: string,
@@ -472,4 +525,298 @@ export class FunctionsClient {
   measurements(signal?: AbortSignal): Promise<Json> {
     return runPromise(this.client.measurements(), signal);
   }
+  webhook(signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.webhook(), signal);
+  }
+  setWebhook(config: WebhookConfig, signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.setWebhook(config), signal);
+  }
+  deleteWebhook(signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.deleteWebhook(), signal);
+  }
+  rotateWebhookSecret(
+    options: RotateOptions = {},
+    signal?: AbortSignal,
+  ): Promise<Json> {
+    return runPromise(this.client.rotateWebhookSecret(options), signal);
+  }
+  testWebhook(signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.testWebhook(), signal);
+  }
+  webhookDeliveries(limit?: number, signal?: AbortSignal): Promise<Json> {
+    return runPromise(this.client.webhookDeliveries(limit), signal);
+  }
+  /** Starts a history replay of a subscription (`POST programs/{p}/replay`). */
+  replay(
+    program: string,
+    request: ReplayRequest,
+    signal?: AbortSignal,
+  ): Promise<ReplayRecord> {
+    return this.request(
+      "POST",
+      `programs/${encodeURIComponent(program)}/replay`,
+      request,
+      signal,
+    ) as unknown as Promise<ReplayRecord>;
+  }
+  /** Status and progress of a replay. */
+  replayStatus(id: string, signal?: AbortSignal): Promise<ReplayRecord> {
+    return this.request(
+      "GET",
+      `replays/${encodeURIComponent(id)}`,
+      undefined,
+      signal,
+    ) as unknown as Promise<ReplayRecord>;
+  }
+  cancelReplay(id: string, signal?: AbortSignal): Promise<ReplayRecord> {
+    return this.request(
+      "POST",
+      `replays/${encodeURIComponent(id)}/cancel`,
+      {},
+      signal,
+    ) as unknown as Promise<ReplayRecord>;
+  }
+  /** Executions of a replay still queued or running (`ctx.jobs` mode); finished ones are in {@link replayEmits}. */
+  replayExecutions(id: string, after = 0, signal?: AbortSignal): Promise<Json> {
+    return this.request(
+      "GET",
+      `replays/${encodeURIComponent(id)}/executions?after=${after}`,
+      undefined,
+      signal,
+    );
+  }
+  /**
+   * The replay's live feed (never on the account stream, never stored):
+   * its `ctx.emit` values and each execution's final record, in order,
+   * after `afterSeq` (200 at most). Reading frees everything up to
+   * `afterSeq`: pass the last `seq` received, while the replay runs (it
+   * pauses when 16 MiB wait, and fails after 2 min without a read).
+   */
+  replayEmits(
+    id: string,
+    afterSeq = 0,
+    signal?: AbortSignal,
+  ): Promise<ReplayFeedItem[]> {
+    return this.request(
+      "GET",
+      `replays/${encodeURIComponent(id)}/emits?after_seq=${afterSeq}`,
+      undefined,
+      signal,
+    ) as unknown as Promise<ReplayFeedItem[]>;
+  }
 }
+
+// ---------------------------------------------------------------- storage --
+
+/** Lakebed's `StorageObjectHead` as the HTTP headers describe it. */
+export interface HttpStorageHead {
+  readonly key: string;
+  readonly size: number;
+  readonly contentType: string;
+  readonly metadata: Readonly<Record<string, string>>;
+  readonly lastModified: string;
+  /** ISO 8601 (`x-expires-at`); `null` in `durable`. */
+  readonly expiresAt: string | null;
+  readonly etag: string;
+}
+
+export interface HttpStorageObject extends HttpStorageHead {
+  readonly body: Uint8Array;
+}
+
+/** `ctx.storage` of the account, seen from outside over HTTP. */
+export interface HttpStorageArea {
+  /** `null` when absent or expired; `range` sends `Range: bytes=…`. */
+  get(
+    key: string,
+    options?: { offset?: number; length?: number; signal?: AbortSignal },
+  ): Promise<HttpStorageObject | null>;
+  head(key: string, signal?: AbortSignal): Promise<HttpStorageHead | null>;
+  /** Uploads a dataset for functions to read (`ifAbsent`: `If-None-Match: *`). */
+  put(
+    key: string,
+    body: Uint8Array | ArrayBuffer | string | Blob,
+    options?: {
+      contentType?: string;
+      metadata?: Record<string, string>;
+      ifAbsent?: boolean;
+      /** `If-Match`: only if the object still has this etag (412 `precondition_failed`). */
+      ifMatch?: string;
+      signal?: AbortSignal;
+    },
+  ): Promise<Json>;
+  delete(
+    key: string,
+    options?: { ifMatch?: string; signal?: AbortSignal },
+  ): Promise<void>;
+  list(
+    prefix?: string,
+    options?: { cursor?: string | null; limit?: number; signal?: AbortSignal },
+  ): Promise<{ objects: Json[]; cursor: string | null }>;
+  usage(signal?: AbortSignal): Promise<Json>;
+}
+
+/**
+ * The path of a key: each `/`-separated part percent-encoded. Empty, `.`
+ * and `..` parts cannot travel in a URL, so such keys are refused here
+ * (they stay usable from functions).
+ */
+export const storageKeyPath = (key: string): string => {
+  const parts = key.split("/");
+  if (key === "" || parts.some((p) => p === "" || p === "." || p === ".."))
+    throw new ApiError({
+      status: 400,
+      code: "invalid_request",
+      message: "Over HTTP, a key cannot have empty, '.' or '..' parts",
+      body: null,
+    });
+  return parts.map(encodeURIComponent).join("/");
+};
+
+const httpStorageArea = (
+  config: ClientConfig,
+  area: "short" | "long" | "durable",
+): HttpStorageArea => {
+  const base = `${config.url.replace(/\/$/, "")}/v1/functions/storage/`;
+  const call = async (
+    method: string,
+    path: string,
+    init: {
+      headers?: Record<string, string>;
+      body?: BodyInit;
+      signal?: AbortSignal;
+    } = {},
+  ) => {
+    const url = base + path;
+    try {
+      return await fetch(url, {
+        method,
+        headers: { authorization: `Bearer ${config.apiKey}`, ...init.headers },
+        ...(init.body === undefined ? {} : { body: init.body }),
+        redirect: "error",
+        ...(init.signal ? { signal: init.signal } : {}),
+      });
+    } catch (cause) {
+      throw new NetworkError({
+        url,
+        message: `${method} ${url}: ${messageOf(cause)}`,
+        cause,
+      });
+    }
+  };
+  const fail = async (response: Response): Promise<never> => {
+    const text = await response.text();
+    throw apiError(
+      response.status,
+      Option.getOrElse(parseJson(text), () => text),
+    );
+  };
+  const json = async (response: Response): Promise<Json> => {
+    if (!response.ok) return fail(response);
+    return (await response.json()) as Json;
+  };
+  const headOf = (key: string, response: Response): HttpStorageHead => {
+    const h = response.headers;
+    const metadata: Record<string, string> = {};
+    h.forEach((value, name) => {
+      if (name.startsWith("x-meta-")) metadata[name.slice(7)] = value;
+    });
+    const range = h.get("content-range");
+    const total = range
+      ? Number(range.split("/")[1])
+      : Number(h.get("content-length") ?? 0);
+    return {
+      key,
+      size: total,
+      contentType: h.get("content-type") ?? "application/octet-stream",
+      metadata,
+      lastModified: h.get("last-modified") ?? "",
+      expiresAt: h.get("x-expires-at"),
+      etag: (h.get("etag") ?? "").replace(/^"|"$/g, ""),
+    };
+  };
+  const objectPath = (key: string) => `${area}/${storageKeyPath(key)}`;
+  return {
+    get: async (key, options = {}) => {
+      // `bytes=N-(N-1)` is no range: the server would send the whole
+      // object. Zero bytes are read without downloading anything (only the
+      // head, to answer null for a missing object).
+      if (options.length === 0) {
+        const response = await call("HEAD", objectPath(key), {
+          signal: options.signal,
+        });
+        if (response.status === 404) return null;
+        if (!response.ok) return fail(response);
+        return { ...headOf(key, response), body: new Uint8Array(0) };
+      }
+      const headers: Record<string, string> = {};
+      if (options.offset !== undefined || options.length !== undefined) {
+        const start = options.offset ?? 0;
+        headers.range =
+          options.length === undefined
+            ? `bytes=${start}-`
+            : `bytes=${start}-${start + options.length - 1}`;
+      }
+      const response = await call("GET", objectPath(key), {
+        headers,
+        signal: options.signal,
+      });
+      if (response.status === 404) return null;
+      if (!response.ok) return fail(response);
+      return {
+        ...headOf(key, response),
+        body: new Uint8Array(await response.arrayBuffer()),
+      };
+    },
+    head: async (key, signal) => {
+      const response = await call("HEAD", objectPath(key), { signal });
+      if (response.status === 404) return null;
+      if (!response.ok) return fail(response);
+      return headOf(key, response);
+    },
+    put: async (key, body, options = {}) => {
+      const headers: Record<string, string> = {
+        "content-type":
+          options.contentType ??
+          (typeof body === "string"
+            ? "text/plain; charset=utf-8"
+            : "application/octet-stream"),
+      };
+      for (const [name, value] of Object.entries(options.metadata ?? {}))
+        headers[`x-meta-${name}`] = value;
+      if (options.ifAbsent) headers["if-none-match"] = "*";
+      if (options.ifMatch !== undefined)
+        headers["if-match"] = `"${options.ifMatch}"`;
+      return json(
+        await call("PUT", objectPath(key), {
+          headers,
+          body: body as BodyInit,
+          signal: options.signal,
+        }),
+      );
+    },
+    delete: async (key, options = {}) => {
+      const headers: Record<string, string> = {};
+      if (options.ifMatch !== undefined)
+        headers["if-match"] = `"${options.ifMatch}"`;
+      const response = await call("DELETE", objectPath(key), {
+        headers,
+        signal: options.signal,
+      });
+      if (!response.ok) await fail(response);
+    },
+    list: async (prefix = "", options = {}) => {
+      const query = new URLSearchParams({ prefix });
+      if (options.cursor) query.set("cursor", options.cursor);
+      if (options.limit !== undefined)
+        query.set("limit", String(options.limit));
+      return (await json(
+        await call("GET", `${area}?${query}`, { signal: options.signal }),
+      )) as {
+        objects: Json[];
+        cursor: string | null;
+      };
+    },
+    usage: async (signal) => json(await call("GET", "usage", { signal })),
+  };
+};

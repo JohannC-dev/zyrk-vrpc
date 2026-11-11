@@ -1,6 +1,9 @@
 > Intégration live locale disponible : [contrat et limites](PRICE_SIGNALS_LIVE.md).
-> La première version utilise une grille de facteurs entiers, une fenêtre commune
-> et SOL uniquement. Les variantes plus générales ci-dessous restent une conception.
+> La première version utilisait une grille de facteurs entiers 2 à 11 ; le moteur
+> live accepte maintenant des facteurs de 1,01 à 11 au dix-millième, recherchés
+> une fois par couple (direction, facteur) distinct, avec des quotas séparés pour
+> les règles globales (128) et ciblées (4 096). Toujours une fenêtre commune et
+> SOL uniquement. Les variantes plus générales ci-dessous restent une conception.
 
 # Proposition : signaux de hausse et de chute
 

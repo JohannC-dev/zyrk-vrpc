@@ -32,7 +32,7 @@ fn one_live_connection_survives_materialization_and_duplicate_start_is_rejected(
     let db = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
     for h in (hour.div_euclid(24) * 24)..hour {
         db.execute(
-            "INSERT INTO hours VALUES(?1,?2,0,0,0,0,'{}')",
+            "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,0,0,0,0,'{}')",
             rusqlite::params![h, token_history::thp2::hour_name(h * 3_600_000)],
         )?;
     }

@@ -1,7 +1,8 @@
-// Convex : comptes, clés (hash uniquement), limites et consommation agrégée.
+// Convex : comptes, clés (hash + copie chiffrée), limites et consommation agrégée.
 // AUCUNE donnée de marché (transaction, token, trade, événement) ici.
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
+import { encryptedKey } from "./keycrypto";
 
 export const accountStatus = v.union(
   v.literal("pending"),
@@ -10,6 +11,9 @@ export const accountStatus = v.union(
   v.literal("suspended"),
 );
 
+// Per account (`users.limits`): `daily` is the account's quota over all its
+// keys, revoked ones included (convex/gateway.ts, accountUsageToday); `rpm`
+// is per key.
 export const limits = v.object({
   rpm: v.number(),
   daily: v.number(),
@@ -38,8 +42,11 @@ export default defineSchema({
   apiKeys: defineTable({
     userId: v.id("users"),
     keyId: v.string(),
-    // sha256 hex de la clé complète ; la clé brute n'est jamais stockée.
+    // sha256 hex de la clé complète ; la clé brute n'est jamais stockée en clair.
     hash: v.string(),
+    // Copie chiffrée (keycrypto.ts), absente pour les clés d'avant la copie ou
+    // si API_KEY_ENCRYPTION_KEY manquait. Ni elle ni le hash ne sortent vers le client.
+    encrypted: v.optional(encryptedKey),
     label: v.string(),
     status: v.union(v.literal("active"), v.literal("revoked")),
     createdAt: v.number(),

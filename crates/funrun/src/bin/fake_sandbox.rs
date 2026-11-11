@@ -185,6 +185,11 @@ impl<'a, H: Host> Interp<'a, H> {
                     ));
                 }
             },
+            // One field of the execution's limits (`{"$limits": "input_bytes"}`).
+            "$limits" => {
+                let field = text(&self.eval(arg)?);
+                serde_json::to_value(self.limits).unwrap_or(Value::Null)[field.as_str()].clone()
+            }
             "$add" | "$sub" | "$mul" | "$lt" => {
                 let (a, b) = self.pair(arg)?;
                 let (a, b) = (as_f64(&a)?, as_f64(&b)?);

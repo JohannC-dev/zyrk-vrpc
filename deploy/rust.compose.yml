@@ -8,9 +8,42 @@ services:
   thp2-live:
     image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
     # Un seul flux WSS ; conversion et rattrapage dans un processus enfant.
-    # Rétention : live/retention_days (30 jours par défaut).
+    # Rétention : live/retention_days (30 jours par défaut, 60 au plus).
     command: ["history2", "live", "/data/thp2"]
     volumes: ["thp2-data:/data"]
+    stop_grace_period: 30s
+    restart: unless-stopped
+
+  # Ordre on-chain (order.t2) de chaque heure scellée. Par défaut, finalité
+  # seule (ORDER_SOURCE vide = finality) : getBlocks sur des RPC publics
+  # gratuits (PublicNode puis api.mainnet-beta.solana.com, ORDER_RPC_URLS),
+  # les trades fantômes marqués notFinalized ; l'ordre complet depuis le
+  # portail SQD seulement avec ORDER_SOURCE=sqd. Le magasin est monté en
+  # lecture seule : le service n'écrit que le sous-dossier thp2/order
+  # (order/<heure>/order.t2, verrou order/order-hours.lock), monté par-dessus
+  # en écriture (subpath : Docker Engine >= 26, Compose >= 2.26). thp2-live
+  # crée ce dossier à son démarrage, d'où le depends_on.
+  # Priorité basse et plafonds : le rattrapage ne doit pas affamer la collecte.
+  thp2-order:
+    image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
+    command: ["nice", "-n", "10", "history2", "order-hours", "/data/thp2", "--loop", "60"]
+    environment:
+      ORDER_SOURCE: ${ORDER_SOURCE:-finality}
+      ORDER_RPC_URLS: ${ORDER_RPC_URLS:-}
+    depends_on: [thp2-live]
+    volumes:
+      - type: volume
+        source: thp2-data
+        target: /data
+        read_only: true
+      - type: volume
+        source: thp2-data
+        target: /data/thp2/order
+        volume:
+          subpath: thp2/order
+    read_only: true
+    mem_limit: 1g
+    cpus: 1.0
     stop_grace_period: 30s
     restart: unless-stopped
 

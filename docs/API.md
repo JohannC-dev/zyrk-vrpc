@@ -32,9 +32,9 @@ dernière seconde manque (`until` au plus 2 s après `liveUntilMs`), sinon 30
 
 ## Historique d'un token
 
-`GET /v1/tokens/{mint}/operations?since_ms&until_ms&limit&cursor&allow_partial`
+`GET /v1/tokens/{mint}/operations?since_ms&until_ms&limit&cursor&allow_partial&order`
 
-* Ordre fournisseur (`order.ord = heure:ligne:indexBreakdown`, composantes numériques) ; `limit` ≤ 1000, défaut 100.
+* Ordre fournisseur par défaut (`order.ord = heure:ligne:indexBreakdown`, composantes numériques) ; `order=chain` : ordre on-chain dans chaque heure (voir [Ordre on-chain](#ordre-on-chain)). `limit` ≤ 1000, défaut 100.
 * `until_ms` par défaut : ce qui est lisible maintenant (`liveUntilMs`, ou fin de la dernière heure scellée sans journal live) ; `since_ms` : sept jours avant.
 * Fenêtre ≤ 31 jours. Pages successives via `nextCursor`, `null` en fin. Le curseur porte sa fenêtre : `since_ms`/`until_ms` peuvent être omis sur les pages suivantes. Une page sur l'heure ouverte voit les lignes arrivées depuis la page précédente. Un curseur pris sur l'heure ouverte reste valide après son scellement depuis le journal. Après réparation par l'archive, rétention, ou disparition du journal de l'heure du curseur : `409 cursor_expired`, recommencer la pagination. Les anciens curseurs canoniques sont refusés.
 * Exemple, après un signal de volume : `GET /v1/tokens/{mint}/operations?since_ms=<création>&until_ms=<création+60000>` renvoie les trades de la première minute dès que `liveUntilMs` dépasse `until_ms`.
@@ -73,6 +73,36 @@ complète. La garantie est retirée après purge de cette création. Pour une
 devise autre que SOL/USDC, l'échelle est 18 et le cumul n'est pas déclaré
 complet pour les signaux.
 
+`metadata` : dernières valeurs connues du token (`name`, `symbol`, `uri`,
+`supply`, `decimals`, `tokenProgram`, `mintAuthority`, `freezeAuthority`,
+`quoteMint`, `quoteName`, `quoteSymbol`, `quoteUri`, `asOfMs`, `slot`,
+`signature`, `source` = `open` ou `sealed`, `namesAsOfMs`, `namesTruncated`),
+ou `null`. `creation` porte aussi `name`, `symbol`, `uri` de la création
+quand son heure les a. Les noms des heures scellées viennent de `tokens.t2`
+(un petit fichier par heure ; coupés à 128, 64 et 512 octets UTF-8).
+`totals` renvoie aussi `creation` et `metadata` (ci-dessous).
+
+## Métadonnées d'un token
+
+`GET /v1/tokens/{mint}/info` (privé : `/internal/v1/tokens/{mint}/info`)
+renvoie `{"mint","known","createdMs","creation","metadata"}`, sans volumes.
+`metadata` (aussi dans `totals`) porte les **dernières valeurs connues** :
+`name`, `symbol`, `uri`, `supply`, `decimals`, `tokenProgram`,
+`mintAuthority`, `freezeAuthority`, `quoteMint`, `quoteName`, `quoteSymbol`,
+`quoteUri` (copiés de la ligne fournisseur, `null` si absents), plus
+`asOfMs`, `slot`, `signature` de cette ligne et `source` (`open` : dernière
+ligne du token dans l'heure ouverte la plus récente ; `sealed` : dernière
+ligne de sa dernière heure scellée, retrouvée par ses postings ; à défaut la
+ligne `create`). `null` sans ligne. `name`, `symbol`, `uri` ne sont pas dans
+les blocs : pour une heure scellée ils viennent de `tokens.t2` (voir
+ci-dessus), avec `namesAsOfMs` et `namesTruncated`. `creation` de `/info`
+n'est cherchée que dans la première ligne du token des heures retenues ; ses
+noms viennent du `tokens.t2` de son heure.
+
+Coût mesuré (copie locale, 24 h réelles) : `/info` décode au plus deux lignes
+(1–16 ms) ; `metadata` ajoute une lecture partielle de bloc à `totals`
+(+1–10 ms), dont le coût reste dominé par la recherche de la création.
+
 ## Opération
 
 ```json
@@ -80,7 +110,8 @@ complet pour les signaux.
  "side":"buy|sell","token":{"raw":"…","amount":"…","decimals":6},
  "quote":{"mint":"So111…","raw":"…","amount":"…","decimals":9},
  "time":{"ms":…,"precision":"provider_timestamp_ms","receivedMs":…},
- "order":{"slot":…,"ord":"heure:ligne:op","basis":"provider_hour_line_operation"},
+ "order":{"slot":…,"ord":"heure:ligne:op","basis":"provider_hour_line_operation",
+          "txIndex":12|null,"eventIndex":0|null,"blockTimeMs":…|null,"flags":["known"]},
  "provenance":{"source":"pumpapi","collection":"live|catchup","providerOpIndex":0,"providerOpsInRow":2},
  "finality":{"status":"provider_reported","method":"provider_archive_policy","independentlyVerified":false},
  "prices":{"priceSol":{"value":"…","kind":"provider_reported_unvalidated"}|null, "...":"…"},
@@ -89,11 +120,151 @@ complet pour les signaux.
 
 Les prix fournisseur ne sont pas des prix d'exécution. Aucune simulation n'est fournie.
 
+**`market=true`** (listes d'un token, achats et opérations d'un wallet) ajoute
+à chaque opération `market` : réserves du pool après la ligne du fournisseur
+(entiers bruts en texte), taux de frais en points de base, signataire et frais
+de priorité. Absent par défaut (≈ 500 octets par opération) ; `market=false`
+ou absent : pas de champ ; toute autre valeur : `400 invalid_parameter`.
+
 `signature` devient `null` lorsque THP2 supprime le sidecar, normalement deux
 heures après la fin de l'heure. `id` ne dépend pas de la signature mais peut
-changer si une heure live est remplacée par une archive. Les champs `txIndex`
-et `eventIndex` sont retirés. Dans l'historique, `publishSeq` et
-`cumulativeQuoteRawAfter` sont `null`.
+changer si une heure live est remplacée par une archive. Dans l'historique,
+`publishSeq` et `cumulativeQuoteRawAfter` sont `null`.
+
+## Ordre on-chain
+
+PumpAPI ne donne que le slot : dans un même slot, son ordre est faux entre
+pools pour ~25 % des paires voisines ([ORDER.md](ORDER.md)). Quand l'heure
+scellée a un `order.t2` **courant** (calculé pour ses lignes actuelles par
+`history2 order-hours`, ~5 min après le scellement), chaque opération porte
+dans `order` :
+
+* `txIndex` : index de la transaction dans le bloc (votes compris, comme
+  `getBlock`) ; `null` si inconnu ;
+* `eventIndex` : rang de l'événement de l'opération parmi les événements
+  Pump.fun/PumpSwap de la transaction, dans l'ordre d'exécution ; `null` si
+  inconnu ;
+* `blockTimeMs` : heure du bloc (ms, précision seconde de la chaîne) ; `null`
+  quand le slot n'a pas de bloc finalisé ou sans `order.t2` ;
+* `flags` : liste parmi `known`, `bySignature`, `ambiguous`, `amountDiffers`,
+  `unknownNoMatch`, `unknownNotCovered`, `unknownNoKey`, `notFinalized` (mêmes
+  valeurs que `OrderFlag` des fonctions). `notFinalized` : le slot n'a pas de
+  bloc finalisé, trade publié par le fournisseur mais jamais exécuté, à écarter.
+
+Les champs sont **toujours présents**. Sans `order.t2` courant (heure ouverte,
+heure pas encore ordonnée, heure réparée depuis), `txIndex`, `eventIndex` et
+`blockTimeMs` valent `null` et `flags` vaut `["unknownNotCovered"]`. Même
+chose pour les événements WebSocket `trade`.
+
+**Tri `order=chain`** (`order=provider` par défaut, toute autre valeur :
+`400 invalid_parameter`). Les heures restent dans l'ordre croissant ; à
+l'intérieur d'une heure qui a un `order.t2` courant, les opérations sont
+triées par `(slot, txIndex, eventIndex)`, les inconnues en dernier dans leur
+slot, puis par `(ligne, op)`, comme `withOrder` des fonctions. Une heure sans
+`order.t2` courant, dont l'heure ouverte, reste dans l'ordre fournisseur. La
+réponse indique `sort: "chain_within_hour"` (sinon
+`"provider_hour_line_operation"`).
+
+Pourquoi par heure et pas un tri global : la pagination lit les heures une par
+une ; un tri global imposerait de relire toute la fenêtre à chaque page. Deux
+heures voisines se chevauchent de quelques slots (le fournisseur range une
+ligne à sa réception) : trier les pages concaténées par
+`(slot, txIndex, eventIndex)` côté client si ce bord compte.
+
+Pourquoi pas un tri de la seule page : l'ordre dépendrait de `limit` et une
+opération pourrait passer d'une page à l'autre. Ici l'ordre complet de l'heure
+est fixé, la page en prend la tranche suivante :
+
+* le curseur `order=chain` porte la position `(heure, slot, txIndex,
+  eventIndex, ligne, op)` et si l'heure du curseur était triée par la chaîne.
+  Une pagination ne saute ni ne répète aucune opération, quel que soit `limit` ;
+* une heure ordonnée **entre deux pages** garde l'ordre fournisseur pour le
+  reste de cette pagination (les champs d'ordre apparaissent, le tri ne change
+  pas) ; les heures suivantes sont triées par la chaîne ;
+* si l'`order.t2` de l'heure du curseur n'est plus courant (heure réparée ou
+  rescellée) : `409 cursor_expired`, comme pour toute réparation ;
+* un curseur fournisseur passé avec `order=chain` (ou l'inverse) :
+  `400 invalid_cursor`.
+
+Coût : dans une heure triée par la chaîne, une page lit toutes les lignes du
+token ou du wallet de cette heure (les pages fournisseur s'arrêtent dès que la
+page est pleine pour les wallets) ; les limites de travail (`429
+query_work_limit`) s'appliquent de la même façon.
+
+## Replays des fonctions hébergées (privé)
+
+Réservé à funrun (`docs/FUNCTIONS.md`, *Rejouer l'historique*).
+
+`GET /internal/v1/replay/events?since_ms&until_ms&mints&cursor&limit` : les
+opérations **et** les événements de pool des heures scellées, au JSON de la
+publication en direct (`publishSeq: null`), de 1 à 100 tokens (`mints=a,b`)
+ou de tous les tokens (sans `mints`), fusionnés : heure par heure, ordre
+on-chain dans l'heure si son `order.t2` est courant (sinon ordre
+fournisseur), événement de pool (`op` 65535) après les trades de sa ligne.
+Fenêtre de 7 jours au plus, `limit` ≤ 1000 (500 par défaut). Les trades d'une
+ligne `create` portent `replayCreate: true`. Réponse `200` : `items`,
+`nextCursor` (lié à la portée et à la fenêtre ; `409 cursor_expired` si
+l'heure a été réparée), `hours` (`ordered`, `operations` de tout le fichier
+d'heure, `normalizationSkipped`, `preparedBytes`), `coverage` (première
+page), `retentionHorizonMs`, `sealedUntilMs`, `workCost` (`hoursPrepared` et
+`prepareMs` : préparations servies pour la première fois par cette page).
+
+**Préparation, jamais dans la requête.** Une heure est préparée une fois par
+(heure, révision, ensemble de tokens), quelle que soit la fenêtre : toutes
+ses lignes, triées, dans des fichiers zstd temporaires
+(`$TOKEN_API_REPLAY_DIR`, défaut le répertoire temporaire,
+`token-api-replay-<pid>/`) ; la fenêtre `[since_ms, until_ms)` est filtrée à
+la fusion sur `time.ms`. Préparer une heure de tous les tokens prend des
+minutes : cela se fait uniquement sur un pool dédié, hors des threads HTTP.
+Une requête n'attend jamais :
+
+- heure prête : `200`, la page (fusion ≈ 50 ms, sur le thread HTTP, 2 à la
+  fois au plus) ;
+- heure absente : elle est mise en file (une seule fois même si plusieurs
+  requêtes la demandent) et la réponse est immédiate :
+  `503 {"error":"replay_preparing","detail":{"hour":H,"retryAfterMs":N,"retryAfterSeconds":S}}`
+  (en-tête `Retry-After: S` ; N ≈ 2000, plus quand la file est longue). Une
+  page qui a déjà des items s'arrête à l'heure non prête (`nextCursor` sur
+  elle) ; une page qui a déjà lu des heures sans item (tokens calmes)
+  aussi, sans item : son `nextCursor` garde ces heures lues (sinon plus
+  d'heures calmes que le cache n'en garde ne finiraient jamais) ;
+- file pleine, ou déjà 2 fusions en cours :
+  `429 {"error":"replay_busy","detail":{"retryAfterMs":N,"retryAfterSeconds":S}}` ;
+- préparation échouée : `502 {"error":"replay_prepare_failed","detail":{"message":...}}`,
+  une seule fois (la requête suivante relance la préparation).
+
+Le client redemande après `retryAfterMs`. Pendant qu'une page est lue,
+l'heure suivante est préparée si le pool est libre.
+
+`GET /internal/v1/replay/price-signals?since_ms&until_ms&mints&mode&factor&duration_ms` :
+le moteur de signaux de prix, neuf, nourri de ce même flux sur une horloge
+simulée : une règle par token listé. `mints` est **obligatoire** (1 à 100,
+sinon `400 invalid_parameter` `mints`), fenêtre de 6 h au plus. Même
+schéma : la première requête met le calcul en file (clé : tous les
+paramètres) et reçoit `503 replay_preparing` (ou `429 replay_busy`) ; la
+requête identique suivante reçoit `200` une fois le résultat prêt (`items`,
+`truncated`, `rules`, `window`, `simulatedUntilMs`, `coverage`, `workCost`),
+puis le résultat est oublié (gardé 10 min au plus, 4 résultats au plus).
+Mêmes signaux que `/internal/v1/price-signals/events`, `instance: "replay"`
+(déterministe), 10 000 au plus (`truncated`). Le calcul prépare lui-même les
+heures qu'il lit (même cache) et s'arrête au-delà de 10 min (`502
+replay_prepare_failed`).
+
+Réglages (variables d'environnement de token-api) :
+
+| Variable | Défaut | Rôle |
+| --- | --- | --- |
+| `TOKEN_API_REPLAY_THREADS` | 1 (max 2) | threads du pool de préparation |
+| `TOKEN_API_REPLAY_QUEUE` | 4 | travaux en attente au plus (au-delà : `429`) |
+| `TOKEN_API_REPLAY_CACHE_HOURS` | 12 | heures préparées gardées (fichiers supprimés à l'éviction, une fois plus lus) |
+| `TOKEN_API_REPLAY_DIR` | répertoire temporaire | fichiers des heures préparées |
+
+Les répertoires `token-api-replay-*` de processus terminés sont supprimés au
+démarrage de token-api ; les fichiers d'une préparation qui échoue sont
+supprimés aussitôt.
+
+Coût et mesures : `examples/replay_cost.rs` ; tenue en charge :
+`tests/replay_load.rs`.
 
 ## WebSocket
 

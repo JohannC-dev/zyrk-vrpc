@@ -16,7 +16,11 @@ path = "src/bin/fake_sandbox.rs"
 
 [dependencies]
 funrun-proto = { path = "../funrun-proto" }
+# `GET /v1/history/...`: hours exported for local runs, read as the sandbox reads them.
+history-columns = { path = "../history-columns" }
 async-trait = "0.1"
+# Streams of storage bodies (`storage_http.rs`).
+futures-util = { version = "0.3", default-features = false }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
 # The HTTP server loop (connection cap, header timeout, graceful shutdown).
 hyper = { version = "1", features = ["server", "http1"] }
@@ -33,6 +37,9 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3"
+# tests/export.rs: the synthetic stores of history-columns' tests.
+anyhow = "1"
+zstd = "0.13"
 # End-to-end tests (`tests/e2e.rs`): the synthetic store and its addresses.
 bs58 = "0.5"
 token-history = { path = "../.." }
