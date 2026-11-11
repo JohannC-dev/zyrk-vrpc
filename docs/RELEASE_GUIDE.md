@@ -324,12 +324,11 @@ elle, la CI refuse de déployer (job `deploy` en échec, rien de déployé) :
 funrun doit partir avant rust, dans le même job, trop vite pour le faire à la
 main entre les deux.
 
-**Mémoire de funrun** : le compose démarre maintenant **2 comptes actifs à la
-fois** (`FUNRUN_MAX_SANDBOXES`=2, 2 Gio chacun) dans 6 Go
+**Mémoire de funrun** : le compose démarre maintenant **4 comptes actifs à la
+fois** (`FUNRUN_MAX_SANDBOXES`=4, 2 Gio chacun) dans 9 Go
 (`FUNRUN_MEM_LIMIT`). Règle à garder si tu changes ces valeurs :
 `FUNRUN_MAX_SANDBOXES` × `FUNRUN_SANDBOX_RSS_BYTES` + 0,5 Go ≤
-`FUNRUN_MEM_LIMIT` (plus ≈ 0,3 Go pour `/tmp` et l'orchestrateur ; pour
-4 comptes : `FUNRUN_MEM_LIMIT=9g`). funrun la vérifie au démarrage et
+`FUNRUN_MEM_LIMIT` (plus ≈ 0,3 Go pour `/tmp` et l'orchestrateur ). funrun la vérifie au démarrage et
 **refuse de démarrer** si elle n'est pas tenue (journal `fatal`).
 
 - **Durée** : 10 min.

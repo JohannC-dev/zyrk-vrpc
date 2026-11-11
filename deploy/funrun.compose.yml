@@ -27,12 +27,11 @@ services:
       # --- Capacity of the service. Keep FUNRUN_MEM_LIMIT >=
       # FUNRUN_MAX_SANDBOXES x FUNRUN_SANDBOX_RSS_BYTES + 512 MiB (live index
       # tmpfs, charged to the container) + /tmp + 256 MiB for the orchestrator:
-      # 2 x 2 GiB + 0.5 GiB + 16 MiB + 256 MiB <= 6 GiB. funrun refuses to
+      # 4 x 2 GiB + 0.5 GiB + 16 MiB + 256 MiB <= 9 GiB. funrun refuses to
       # start otherwise (it reads its cgroup memory.max); scripts/test-deployment.py
       # checks the defaults.
-      # 4 sandboxes need FUNRUN_MEM_LIMIT=9g.
       # Account sandbox processes alive at once (one per active account).
-      FUNRUN_MAX_SANDBOXES: ${FUNRUN_MAX_SANDBOXES:-2}
+      FUNRUN_MAX_SANDBOXES: ${FUNRUN_MAX_SANDBOXES:-4}
       # Executions running at once, all accounts together.
       FUNRUN_MAX_RUNNING: ${FUNRUN_MAX_RUNNING:-16}
       # Memory cap of one account sandbox process (bytes, 2 GiB).
@@ -165,8 +164,8 @@ services:
     # The orchestrator and the live index are the last the kernel kills;
     # each sandbox raises its own score to 1000 (killed first).
     oom_score_adj: -900
-    mem_limit: ${FUNRUN_MEM_LIMIT:-6g}
-    memswap_limit: ${FUNRUN_MEM_LIMIT:-6g}
+    mem_limit: ${FUNRUN_MEM_LIMIT:-9g}
+    memswap_limit: ${FUNRUN_MEM_LIMIT:-9g}
     cpus: ${FUNRUN_CPUS:-4}
     restart: unless-stopped
     stop_grace_period: 40s

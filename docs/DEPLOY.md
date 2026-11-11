@@ -268,7 +268,7 @@ pour ne jamais déployer rust sans funrun).
 
    | Variable | Rôle |
    | --- | --- |
-   | `FUNRUN_MAX_SANDBOXES` (2) | comptes actifs en même temps (un processus chacun) |
+   | `FUNRUN_MAX_SANDBOXES` (4) | comptes actifs en même temps (un processus chacun) |
    | `FUNRUN_MAX_RUNNING` (16) | exécutions en même temps, tous comptes confondus |
    | `FUNRUN_SANDBOX_RSS_BYTES` (2147483648) | mémoire max d'un processus de compte |
    | `FUNRUN_SANDBOX_IDLE_MS` (300000) | arrêt d'un processus de compte inactif |
@@ -298,14 +298,14 @@ pour ne jamais déployer rust sans funrun).
    | `FUNRUN_STORAGE_HTTP_MIN_KBPS` (64) | débit minimal d'un envoi ou d'un téléchargement HTTP après 10 s : plus lent, il est coupé |
    | `FUNRUN_REPLAY_MAX_DURATION_MS` (1800000) | durée réelle maximale d'un replay, attentes comprises |
    | `FUNRUN_REPLAY_FEED_MB` (16), `FUNRUN_REPLAY_FEED_ACCOUNT_MB` (32), `FUNRUN_REPLAY_FEED_WAIT_MS` (120000) | emits et résultats d'un replay en attente de lecture, par replay et par compte ; sans lecture pendant ce délai, le replay échoue (`replay_feed_full`) |
-   | `FUNRUN_MEM_LIMIT` (6g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |
+   | `FUNRUN_MEM_LIMIT` (9g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |
 
    **Règle mémoire** : garder `FUNRUN_MEM_LIMIT` ≥ `FUNRUN_MAX_SANDBOXES` ×
    `FUNRUN_SANDBOX_RSS_BYTES` + les tmpfs (0,5 Gio d'index du direct + 16 Mio
    de `/tmp`, comptés dans la mémoire du conteneur) + 256 Mio pour
-   l'orchestrateur. Par défaut : 2 × 2 Gio + 0,53 Gio + 0,25 Gio ≤ 6 Go. Pour
-   4 comptes actifs à la fois : `FUNRUN_MAX_SANDBOXES=4` **et**
-   `FUNRUN_MEM_LIMIT=9g` (si l'hôte a cette mémoire libre). funrun vérifie
+   l'orchestrateur. Par défaut : 4 × 2 Gio + 0,53 Gio + 0,25 Gio ≤ 9 Go (le serveur a
+   23 Go). Pour 2 comptes seulement : `FUNRUN_MAX_SANDBOXES=2` et
+   `FUNRUN_MEM_LIMIT=6g`. funrun vérifie
    cette règle au démarrage (il lit `memory.max` de son cgroup) et **refuse de
    démarrer** si elle est fausse (journal `fatal` avec la valeur à changer).
    Le compose pose `oom_score_adj: -900` sur le conteneur et chaque sandbox
