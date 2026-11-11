@@ -491,18 +491,21 @@ fn shape<'a>(
     t: &Target,
     external: &mut Vec<u32>,
 ) -> Result<Shape<'a>> {
-    if crate::flat::enabled() {
+    let flat = crate::flat::enabled();
+    if flat {
         let t0 = std::time::Instant::now();
         let f = crate::flat::Flat::decode(raw, positions, t.market);
         crate::profile::add(6, t0);
-        crate::flat::counted(f.is_some());
         if let Some(f) = f {
+            crate::flat::counted(crate::flat::Decoded::Flat);
             crate::profile::bump(11, 1);
             f.external(external);
             return Ok(Shape::Flat(Box::new(f)));
         }
         crate::profile::bump(12, 1);
     }
+    use crate::flat::Decoded::{Fallback, Tree};
+    crate::flat::counted(if flat { Fallback } else { Tree });
     let t0 = std::time::Instant::now();
     let projected = packed2::project(raw, positions, row::row_spec(t.market));
     crate::profile::add(6, t0);

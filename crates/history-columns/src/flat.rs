@@ -1641,68 +1641,119 @@ pub(crate) fn select<'s>(
 
 // ---- Switch ------------------------------------------------------------------
 
-/// `HISTORY_COLUMNS_DECODER=tree` reads sealed frames as before
-/// (`packed2::project`, then `Row`s) in the whole process; unset or any
-/// other value, they are read here (frames of another layout still are
-/// projected). Read once, at the first sealed read.
+/// `HISTORY_COLUMNS_DECODER`: the decoder of sealed frames, for the whole
+/// process, read once at the first sealed read (see [`decoder_choice`]).
+/// `tree`, `old` or `off` (any case) reads them as before
+/// (`packed2::project`, then `Row`s); `flat`, `new`, `on`, empty or unset,
+/// here (frames of another layout still are projected). Any other value
+/// warns once on stderr and reads them as before: a typo made to turn this
+/// decoder off must not leave it on.
 pub const DECODER_ENV: &str = "HISTORY_COLUMNS_DECODER";
-const UNSET: u8 = 0;
-const FLAT: u8 = 1;
-const TREE: u8 = 2;
-static MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(UNSET);
+
+/// The decoder a value of [`DECODER_ENV`] selects (`None`: unset): `Ok(true)`
+/// for this one, `Ok(false)` for the old one, `Err(warning)` for a value
+/// not understood (the old decoder then).
+pub fn decoder_choice(value: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    let Some(value) = value else {
+        return Ok(true);
+    };
+    match value
+        .to_str()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("" | "flat" | "new" | "on") => Ok(true),
+        Some("tree" | "old" | "off") => Ok(false),
+        _ => Err(format!(
+            "{DECODER_ENV}={value:?} is not one of tree, old, off (old decoder) or flat, new, \
+             on (new decoder): reading sealed history with the OLD decoder"
+        )),
+    }
+}
+
+/// The process's choice ([`DECODER_ENV`]), made once.
+fn process_flat() -> bool {
+    static FLAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAT.get_or_init(
+        || match decoder_choice(std::env::var_os(DECODER_ENV).as_deref()) {
+            Ok(flat) => flat,
+            Err(warning) => {
+                eprintln!("warning: {warning}");
+                false
+            }
+        },
+    )
+}
+
 thread_local! {
-    static THREAD: std::cell::Cell<u8> = const { std::cell::Cell::new(UNSET) };
+    /// [`set_flat`] of the calling thread.
+    static THREAD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// True when sealed frames are read here (see [`DECODER_ENV`]).
 #[inline]
 pub(crate) fn enabled() -> bool {
-    use std::sync::atomic::Ordering;
-    let mode = match THREAD.with(|t| t.get()) {
-        UNSET => MODE.load(Ordering::Relaxed),
-        m => m,
-    };
-    match mode {
-        UNSET => {
-            let tree = std::env::var(DECODER_ENV).is_ok_and(|v| v.trim() == "tree");
-            MODE.store(if tree { TREE } else { FLAT }, Ordering::Relaxed);
-            !tree
-        }
-        m => m == FLAT,
+    THREAD.with(|t| t.get()).unwrap_or_else(process_flat)
+}
+
+/// Frames decoded by the calling thread since its last [`frame_counts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameCounts {
+    /// Read here.
+    pub flat: u64,
+    /// Left by this decoder to the projection (another layout).
+    pub fallback: u64,
+    /// Projected with this decoder off.
+    pub tree: u64,
+}
+impl FrameCounts {
+    /// Frames the old decoder read (`packed2::project`, then the full
+    /// decode of a sparse frame).
+    pub fn old(&self) -> u64 {
+        self.fallback + self.tree
     }
 }
 
-thread_local! {
-    static FRAMES: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+/// How `sealed::shape` decoded a frame.
+pub(crate) enum Decoded {
+    Flat,
+    Fallback,
+    Tree,
 }
 
-/// Counts a frame read by this module (`flat`) or projected.
+thread_local! {
+    static FRAMES: std::cell::Cell<FrameCounts> = const {
+        std::cell::Cell::new(FrameCounts { flat: 0, fallback: 0, tree: 0 })
+    };
+}
+
+/// Counts one frame (`sealed::shape`): on the calling thread, so that a
+/// comparison of the decoders on one thread proves which one it ran.
 #[inline]
-pub(crate) fn counted(flat: bool) {
+pub(crate) fn counted(how: Decoded) {
     FRAMES.with(|c| {
-        let (f, p) = c.get();
-        c.set(if flat { (f + 1, p) } else { (f, p + 1) });
+        let mut n = c.get();
+        match how {
+            Decoded::Flat => n.flat += 1,
+            Decoded::Fallback => n.fallback += 1,
+            Decoded::Tree => n.tree += 1,
+        }
+        c.set(n);
     });
 }
 
-/// Frames the calling thread read flat, and frames it projected (another
-/// layout) while this module was on, since its last call.
+/// The frames the calling thread decoded since its last call.
 #[doc(hidden)]
-pub fn frame_counts() -> (u64, u64) {
-    FRAMES.with(|c| c.replace((0, 0)))
+pub fn frame_counts() -> FrameCounts {
+    FRAMES.with(|c| c.replace(FrameCounts::default()))
 }
 
 /// Overrides [`DECODER_ENV`] for the reads of the calling thread (`None`:
-/// back to it). For tests and benchmarks that compare the two decoders.
+/// back to it). For tests and benchmarks that compare the two decoders:
+/// check with [`frame_counts`] that the reads decoded on this thread.
 #[doc(hidden)]
 pub fn set_flat(on: Option<bool>) {
-    THREAD.with(|t| {
-        t.set(match on {
-            None => UNSET,
-            Some(true) => FLAT,
-            Some(false) => TREE,
-        })
-    });
+    THREAD.with(|t| t.set(on));
 }
 
 /// The first difference between two batches, comparing every column bit for
@@ -2584,5 +2635,27 @@ mod tests {
             mul_micro(i128::MAX, 30, 1, 0),
             Some((i128::MAX.wrapping_add(d / 2) / d) as i64)
         );
+    }
+
+    #[test]
+    fn decoder_switch_values() {
+        use std::ffi::OsStr;
+        let choice = |v: &str| decoder_choice(Some(OsStr::new(v)));
+        assert_eq!(decoder_choice(None), Ok(true));
+        for v in ["", " ", "flat", "new", "on", "FLAT", "New", " On\n"] {
+            assert_eq!(choice(v), Ok(true), "{v:?}");
+        }
+        for v in ["tree", "old", "off", "TREE", "Tree", " off ", "OLD"] {
+            assert_eq!(choice(v), Ok(false), "{v:?}");
+        }
+        // A typo while turning it off: the old decoder, with a warning.
+        for v in [
+            "tre", "of", "0", "false", "no", "disable", "tree,", "flat2", "ön",
+        ] {
+            let w = choice(v).unwrap_err();
+            assert!(w.contains(DECODER_ENV) && w.contains("OLD"), "{w}");
+        }
+        use std::os::unix::ffi::OsStrExt;
+        assert!(decoder_choice(Some(OsStr::from_bytes(b"tree\xff"))).is_err());
     }
 }

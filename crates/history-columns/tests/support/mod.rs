@@ -445,6 +445,11 @@ pub fn every_flag(scope: &Scope, since: i64, until: i64) -> Vec<ReadRequest> {
 /// decoders (`HISTORY_COLUMNS_DECODER`) and checks the batches (or errors)
 /// are identical, bit for bit. Returns (batches, operations) compared and
 /// the frames the flat decoder read and left to the projection.
+///
+/// Not vacuous: each run must have decoded on this thread with its decoder
+/// (the frame counters are per thread, as `set_flat` is): the tree runs with
+/// the old decoder only, the flat runs with the new one (or its fallback),
+/// the same frames, and some frames at all.
 pub fn decoders_agree(
     reader: &history_columns::ColumnsReader,
     scopes: &[Scope],
@@ -470,12 +475,27 @@ pub fn decoders_agree(
             }
         }
         history_columns::set_flat(None);
-        out
+        (out, history_columns::frame_counts())
     };
     let (mut batches, mut ops) = (0, 0);
+    let (mut tree_frames, mut flat_frames) = (0, history_columns::FrameCounts::default());
     for scope in scopes {
         for r in every_flag(scope, since, until) {
-            let (tree, flat) = (all(&r, false), all(&r, true));
+            let ((tree, tn), (flat, fln)) = (all(&r, false), all(&r, true));
+            assert_eq!(
+                (tn.flat, tn.fallback),
+                (0, 0),
+                "{r:?}: tree run decoded flat"
+            );
+            assert_eq!(fln.tree, 0, "{r:?}: flat run decoded with the decoder off");
+            assert_eq!(
+                tn.tree,
+                fln.flat + fln.fallback,
+                "{r:?}: not the same frames"
+            );
+            tree_frames += tn.tree;
+            flat_frames.flat += fln.flat;
+            flat_frames.fallback += fln.fallback;
             assert_eq!(tree.len(), flat.len(), "{r:?}");
             for (x, y) in tree.iter().zip(&flat) {
                 match (x, y) {
@@ -497,5 +517,7 @@ pub fn decoders_agree(
             }
         }
     }
-    (batches, ops, history_columns::frame_counts())
+    assert!(tree_frames > 0, "the tree runs decoded no frame");
+    assert!(flat_frames.flat > 0, "the flat runs decoded no frame flat");
+    (batches, ops, (flat_frames.flat, flat_frames.fallback))
 }

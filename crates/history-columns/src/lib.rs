@@ -51,7 +51,9 @@ mod sealed;
 pub mod snapshot;
 
 pub use batch::batch_bytes;
-pub use flat::{DECODER_ENV, batch_difference, frame_counts, set_flat};
+pub use flat::{
+    DECODER_ENV, FrameCounts, batch_difference, decoder_choice, frame_counts, set_flat,
+};
 
 pub const HOUR: i64 = 3_600_000;
 

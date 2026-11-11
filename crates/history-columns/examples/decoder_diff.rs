@@ -13,11 +13,18 @@
 //! time, on their own thread (the decoder is chosen per thread). Prints one
 //! JSON line per difference and a summary (with the frames the flat decoder
 //! read and those it left to the projection); exits with 1 when any differs.
+//!
+//! Not vacuous: every read counts the frames each decoder decoded on its
+//! thread; a tree read that decoded a frame flat, a flat read that decoded
+//! one with the decoder off, or two reads that did not decode the same
+//! frames is a difference. A scope whose reads decoded no frame (a wallet
+//! absent from `keys`, a mint without postings) compares nothing: it is
+//! listed as empty, and the run fails when every scope is.
 //! `with_signatures` reads restore stored signatures on a store with
 //! `sigs.bin` (e.g. `coldbench/store-sigs`).
 use anyhow::Result;
 use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
-use history_columns::{ColumnsReader, Live, batch_difference, frame_counts, set_flat};
+use history_columns::{ColumnsReader, FrameCounts, Live, batch_difference, frame_counts, set_flat};
 use rusqlite::Connection;
 use serde_json::json;
 use std::{
@@ -88,7 +95,9 @@ fn requests(scope: &Scope, since: i64, until: i64, quick: bool) -> Vec<ReadReque
 /// Every batch of a window (or the error that ended it).
 type Batches = Vec<Result<funrun_proto::columns::HourBatch, funrun_proto::columns::ReadError>>;
 
-fn read_all(reader: &ColumnsReader, r: &ReadRequest, flat: bool) -> Batches {
+/// The batches of one read with one decoder, and the frames it decoded.
+fn read_all(reader: &ColumnsReader, r: &ReadRequest, flat: bool) -> (Batches, FrameCounts) {
+    frame_counts();
     set_flat(Some(flat));
     let mut r = r.clone();
     let mut out = Vec::new();
@@ -106,7 +115,7 @@ fn read_all(reader: &ColumnsReader, r: &ReadRequest, flat: bool) -> Batches {
         }
     }
     set_flat(None);
-    out
+    (out, frame_counts())
 }
 
 fn main() -> Result<()> {
@@ -139,9 +148,15 @@ fn main() -> Result<()> {
             scopes.push(Scope::Token(m.into()));
         }
     }
-    let tasks: Vec<ReadRequest> = scopes
+    // (scope index, request)
+    let tasks: Vec<(usize, ReadRequest)> = scopes
         .iter()
-        .flat_map(|s| requests(s, since, until, quick))
+        .enumerate()
+        .flat_map(|(k, s)| {
+            requests(s, since, until, quick)
+                .into_iter()
+                .map(move |r| (k, r))
+        })
         .collect();
     let threads: usize = std::env::var("THREADS")
         .ok()
@@ -162,6 +177,9 @@ fn main() -> Result<()> {
     );
     let (tree_ns, flat_ns) = (AtomicU64::new(0), AtomicU64::new(0));
     let (flat_frames, projected_frames) = (AtomicU64::new(0), AtomicU64::new(0));
+    let tree_frames = AtomicU64::new(0);
+    // Frames decoded by the reads of each scope (both decoders).
+    let scope_frames: Vec<AtomicU64> = scopes.iter().map(|_| AtomicU64::new(0)).collect();
     let out = Mutex::new(std::io::stdout());
     let t0 = Instant::now();
     std::thread::scope(|s| {
@@ -169,19 +187,22 @@ fn main() -> Result<()> {
             s.spawn(|| {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(r) = tasks.get(i) else { break };
+                    let Some((k, r)) = tasks.get(i) else { break };
                     let t = Instant::now();
-                    let tree = read_all(&reader, r, false);
+                    let (tree, tn) = read_all(&reader, r, false);
                     tree_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     let t = Instant::now();
-                    frame_counts();
-                    let flat = read_all(&reader, r, true);
+                    let (flat, fln) = read_all(&reader, r, true);
                     flat_ns.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                    let (f, p) = frame_counts();
-                    flat_frames.fetch_add(f, Ordering::Relaxed);
-                    projected_frames.fetch_add(p, Ordering::Relaxed);
+                    flat_frames.fetch_add(fln.flat, Ordering::Relaxed);
+                    projected_frames.fetch_add(fln.fallback, Ordering::Relaxed);
+                    tree_frames.fetch_add(tn.tree, Ordering::Relaxed);
+                    scope_frames[*k].fetch_add(tn.tree + fln.flat + fln.fallback, Ordering::Relaxed);
                     let mut diff = None;
-                    if tree.len() != flat.len() {
+                    // Each read decoded on this thread, with its decoder.
+                    if tn.flat + tn.fallback > 0 || fln.tree > 0 || tn.tree != fln.flat + fln.fallback {
+                        diff = Some(format!("frame counts: tree read {tn:?}, flat read {fln:?}"));
+                    } else if tree.len() != flat.len() {
                         diff = Some(format!("{} batches != {}", tree.len(), flat.len()));
                     }
                     for (k, (x, y)) in tree.iter().zip(&flat).enumerate() {
@@ -226,14 +247,29 @@ fn main() -> Result<()> {
             });
         }
     });
+    let empty: Vec<String> = scopes
+        .iter()
+        .zip(&scope_frames)
+        .filter(|(_, n)| n.load(Ordering::Relaxed) == 0)
+        .map(|(s, _)| format!("{s:?}"))
+        .collect();
     let summary = json!({"store": dir, "scopes": scopes.len(), "reads_per_decoder": tasks.len(),
-        "batches_compared": batches.load(Ordering::Relaxed), "ops_compared": ops.load(Ordering::Relaxed),
+        "scopes_empty": empty, "batches_compared": batches.load(Ordering::Relaxed), "ops_compared": ops.load(Ordering::Relaxed),
         "errors_compared": errors.load(Ordering::Relaxed), "reads_differing": differ.load(Ordering::Relaxed),
-        "frames_flat": flat_frames.load(Ordering::Relaxed), "frames_projected": projected_frames.load(Ordering::Relaxed),
+        "frames_tree_run_old_decoder": tree_frames.load(Ordering::Relaxed),
+        "frames_flat_run_new_decoder": flat_frames.load(Ordering::Relaxed),
+        "frames_flat_run_fallback": projected_frames.load(Ordering::Relaxed),
         "tree_thread_s": tree_ns.load(Ordering::Relaxed) as f64 / 1e9, "flat_thread_s": flat_ns.load(Ordering::Relaxed) as f64 / 1e9,
         "wall_s": t0.elapsed().as_secs_f64()});
     println!("{summary}");
+    for s in &empty {
+        eprintln!("empty scope (no frame decoded, nothing compared): {s}");
+    }
     if differ.load(Ordering::Relaxed) > 0 {
+        std::process::exit(1);
+    }
+    if empty.len() == scopes.len() {
+        eprintln!("every scope was empty: nothing compared");
         std::process::exit(1);
     }
     Ok(())
