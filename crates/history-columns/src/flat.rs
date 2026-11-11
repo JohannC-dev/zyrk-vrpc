@@ -685,8 +685,12 @@ impl<'a> Flat<'a> {
     /// (every row when `None`) asked for; `None` when it does not take this
     /// path (see the module contract).
     pub(crate) fn decode(data: &'a [u8], positions: Option<&[u32]>, market: bool) -> Option<Self> {
-        let layout = layout(row::row_spec(market))?;
-        Self::read(data, positions, &layout).ok()
+        static LAYOUTS: [std::sync::OnceLock<Option<Layout>>; 2] =
+            [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+        let layout = LAYOUTS[usize::from(market)]
+            .get_or_init(|| layout(row::row_spec(market)))
+            .as_ref()?;
+        Self::read(data, positions, layout).ok()
     }
 
     fn read(data: &'a [u8], positions: Option<&[u32]>, layout: &Layout) -> R<Self> {

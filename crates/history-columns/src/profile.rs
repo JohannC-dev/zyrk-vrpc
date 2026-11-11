@@ -124,3 +124,17 @@ pub fn flat_decode(raw: &[u8], market: bool) -> Option<usize> {
 pub fn flat_skip(raw: &[u8]) -> bool {
     crate::flat::skip_frame(raw)
 }
+/// The two decoders on one frame with rows `positions` asked for (`None`:
+/// every row), for tests of their memory: `packed2::project` (rows
+/// projected), the flat decoder (`None`: left to the projection).
+pub fn project_positions(
+    raw: &[u8],
+    positions: Option<&[u32]>,
+    market: bool,
+) -> anyhow::Result<usize> {
+    let p = token_history::packed2::project(raw, positions, crate::row::row_spec(market))?;
+    Ok(p.rows.iter().flatten().count())
+}
+pub fn flat_positions(raw: &[u8], positions: Option<&[u32]>, market: bool) -> Option<usize> {
+    crate::flat::Flat::decode(raw, positions, market).map(|f| f.used().len())
+}
