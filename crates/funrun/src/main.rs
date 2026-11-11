@@ -238,6 +238,12 @@ async fn main() {
         fatal("FUNRUN_REPLAY_FEED_ACCOUNT_MB must be >= FUNRUN_REPLAY_FEED_MB");
     }
     options.ops_per_sec = number("FUNRUN_ACCOUNT_OPS_PER_SEC", options.ops_per_sec);
+    // Held `GET /v1/executions/{id}?waitMs=` (beyond: answered at once).
+    options.wait.max_held = number("FUNRUN_WAIT_MAX_HELD", options.wait.max_held);
+    options.wait.max_held_per_account = number(
+        "FUNRUN_WAIT_MAX_HELD_PER_ACCOUNT",
+        options.wait.max_held_per_account,
+    );
     let account = &mut options.account;
     account.parallel_executions = number("FUNRUN_ACCOUNT_PARALLEL", account.parallel_executions);
     account.queued_executions = number("FUNRUN_ACCOUNT_QUEUED", account.queued_executions);
@@ -529,13 +535,16 @@ async fn main() {
         funrun::server::HttpLimits::default().request_timeout,
         history,
     );
-    let shutdown = async {
+    let watchers = engine.db.watchers().clone();
+    let shutdown = async move {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("SIGTERM handler");
         tokio::select! {
             _ = term.recv() => {}
             _ = tokio::signal::ctrl_c() => {}
         }
+        // Held reads answer now: they never delay the drain.
+        watchers.close();
     };
     funrun::server::serve_monitored(
         listener,
