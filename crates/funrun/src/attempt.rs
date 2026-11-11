@@ -970,7 +970,7 @@ impl Attempt {
         Ok(self
             .engine
             .db
-            .tx(|s| s.state_get(&self.job.account, &self.state_program(), key))?
+            .read(|s| s.state_get(&self.job.account, &self.state_program(), key))?
             .unwrap_or(Value::Null))
     }
 
@@ -992,7 +992,7 @@ impl Attempt {
         if self.committed_total.is_none() {
             self.committed_total = Some(match &memory {
                 Some(m) => m.state_bytes,
-                None => self.engine.db.tx(|s| s.state_bytes(&account, &program))?,
+                None => self.engine.db.read(|s| s.state_bytes(&account, &program))?,
             });
         }
         if !self.committed_keys.contains_key(&key) {
@@ -1001,7 +1001,7 @@ impl Attempt {
                 None => self
                     .engine
                     .db
-                    .tx(|s| s.state_value_bytes(&account, &program, &key))?,
+                    .read(|s| s.state_value_bytes(&account, &program, &key))?,
             };
             let bytes = if bytes > 0 {
                 bytes + key.len() as u64

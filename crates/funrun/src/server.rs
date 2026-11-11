@@ -236,7 +236,7 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
         return Ok(reply(200, json!({"status": "alive"})));
     }
     if path == ["health", "ready"] {
-        return Ok(match api.engine.db.tx(|s| s.programs(Some(""))) {
+        return Ok(match api.engine.db.read(|s| s.programs(Some(""))) {
             Ok(_) => reply(200, json!({"status": "ready"})),
             Err(_) => reply(503, json!({"status": "unavailable"})),
         });
@@ -296,7 +296,7 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
                     })?);
                 }
             }
-            let stream = engine.db.tx(|s| s.stream(&account, cursor, 50))?;
+            let stream = engine.db.read(|s| s.stream(&account, cursor, 50))?;
             return Ok(reply(200, stream));
         }
         (Some("history"), 4) if method == Method::GET => {
@@ -312,7 +312,7 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
                 .await);
         }
         (Some("measurements"), 2) if method == Method::GET => {
-            return Ok(reply(200, engine.db.tx(|s| s.measurements(&account))?));
+            return Ok(reply(200, engine.db.read(|s| s.measurements(&account))?));
         }
         (Some("storage"), _) => {
             let deadline = Instant::now() + Duration::from_millis(engine.options.storage.upload_ms);
@@ -487,7 +487,7 @@ async fn webhook(
     match (path.get(2).copied(), path.len(), method) {
         (None, 2, &Method::GET) => Ok(reply(
             200,
-            engine.db.tx(|s| s.webhook_config(account, now_ms()))?,
+            engine.db.read(|s| s.webhook_config(account, now_ms()))?,
         )),
         (None, 2, &Method::PUT) => {
             let payload: crate::webhooks::ConfigBody = body(api, request_body, deadline).await?;
@@ -550,7 +550,7 @@ async fn webhook(
             }
             Ok(reply(
                 200,
-                engine.db.tx(|s| s.webhook_deliveries(account, limit))?,
+                engine.db.read(|s| s.webhook_deliveries(account, limit))?,
             ))
         }
         _ => Ok(reply(404, json!({"error": "not_found"}))),
@@ -569,7 +569,7 @@ async fn programs(
     if path.len() == 2 && method == Method::GET {
         let list: Vec<Value> = engine
             .db
-            .tx(|s| s.programs(Some(account)))?
+            .read(|s| s.programs(Some(account)))?
             .into_iter()
             .map(|p| json!({"name": p.name, "version": p.version, "stateVersion": p.state_version, "paused": p.paused}))
             .collect();
@@ -603,12 +603,12 @@ async fn programs(
         .map_err(|_| Error::Fault(fault(Kind::Infrastructure, "deployment_timeout")))??;
         return Ok(reply(200, deployed));
     }
-    if engine.db.tx(|s| s.program(account, program))?.is_none() {
+    if engine.db.read(|s| s.program(account, program))?.is_none() {
         return Ok(reply(404, json!({"error": "program_not_found"})));
     }
     match (path.get(3).copied(), path.len(), method) {
         (None, 3, &Method::GET) => {
-            let detail = engine.db.tx(|s| {
+            let detail = engine.db.read(|s| {
                 let Some(current) = s.program(account, program)? else {
                     return Ok(None);
                 };
@@ -656,7 +656,7 @@ async fn programs(
         (Some("executions"), 4, &Method::GET) => {
             let jobs: Vec<Value> = engine
                 .db
-                .tx(|s| s.jobs(Some(account), Some(program), 100))?
+                .read(|s| s.jobs(Some(account), Some(program), 100))?
                 .iter()
                 .map(|j| j.summary())
                 .collect();

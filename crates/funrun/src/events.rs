@@ -350,7 +350,7 @@ impl Events {
         let mut active = Vec::new();
         // Errors propagate: a failed permission lookup aborts the round.
         let mut permitted: HashMap<String, bool> = HashMap::new();
-        for program in self.db.tx(|s| s.programs(None))? {
+        for program in self.db.read(|s| s.programs(None))? {
             if program.paused {
                 continue;
             }
@@ -372,7 +372,7 @@ impl Events {
             let deploying = (self.deploying)(&program.account, &program.name);
             let subs = self
                 .db
-                .tx(|s| s.subscriptions(&program.account, &program.name))?;
+                .read(|s| s.subscriptions(&program.account, &program.name))?;
             for sub in subs {
                 if !sub.paused {
                     active.push(Active {
@@ -438,7 +438,7 @@ impl Events {
                 }
                 continue;
             }
-            let backlogged = self.db.tx(|s| {
+            let backlogged = self.db.read(|s| {
                 s.has_active_subscription_job(&program.account, &program.name, &sub.name)
             })?;
             if backlogged {
@@ -486,7 +486,7 @@ impl Events {
             let (account, program) = (&a.program.account, &a.program.name);
             if self
                 .db
-                .tx(|s| s.has_active_subscription_job(account, program, &a.sub.name))?
+                .read(|s| s.has_active_subscription_job(account, program, &a.sub.name))?
             {
                 continue;
             }
