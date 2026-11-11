@@ -1191,6 +1191,19 @@ impl<'a> Flat<'a> {
 
 // ---- Reading a decoded frame ------------------------------------------------
 
+/// A dictionary word not resolved ([`Words::text`]): the error of
+/// `sealed::words`' lookup. Zero-sized, so that the accessors' results stay
+/// in registers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Unresolved;
+impl std::fmt::Display for Unresolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("dictionary word")
+    }
+}
+impl std::error::Error for Unresolved {}
+type W<T> = Result<T, Unresolved>;
+
 /// Text of the words a frame uses, by dictionary id: what `sealed::words`
 /// builds (global words from the cache), in a vector; `None` for a word the
 /// rows asked for do not use (not resolved).
@@ -1201,10 +1214,10 @@ impl Words<'_> {
     /// The text of word `id`; a word not resolved is the error of
     /// `sealed::words`' lookup, never a default text.
     #[inline]
-    pub(crate) fn text(&self, id: u32) -> anyhow::Result<&str> {
+    pub(crate) fn text(&self, id: u32) -> W<&str> {
         match self.text.get(id as usize) {
             Some(Some(s)) => Ok(s),
-            _ => Err(anyhow::anyhow!("dictionary word")),
+            _ => Err(Unresolved),
         }
     }
 }
@@ -1286,7 +1299,7 @@ impl<'a> Flat<'a> {
     }
 
     /// `row::scalar`: the [`V`] of a value.
-    pub(crate) fn v<'t>(&'t self, v: Val, w: &'t Words<'_>) -> anyhow::Result<Option<V<'t>>> {
+    pub(crate) fn v<'t>(&'t self, v: Val, w: &'t Words<'_>) -> W<Option<V<'t>>> {
         Ok(Some(match v {
             Val::Absent => return Ok(None),
             Val::Null => V::Null,
@@ -1377,7 +1390,7 @@ impl<'a> Flat<'a> {
     }
     /// `row::dec` (`Err` only for a word not resolved, see [`Words::text`]).
     #[inline]
-    pub(crate) fn dec(&self, v: Val, w: &Words) -> anyhow::Result<Option<(i128, u32)>> {
+    pub(crate) fn dec(&self, v: Val, w: &Words) -> W<Option<(i128, u32)>> {
         Ok(match v {
             Val::Dec(n, s) => (s <= 30).then_some((i128::from(n), u32::from(s))),
             Val::Big(i) => {
@@ -1391,7 +1404,7 @@ impl<'a> Flat<'a> {
     }
     /// `row::raw_units`, in `i64` when exact.
     #[inline]
-    pub(crate) fn raw_units(&self, v: Val, decimals: u8, w: &Words) -> anyhow::Result<Option<i64>> {
+    pub(crate) fn raw_units(&self, v: Val, decimals: u8, w: &Words) -> W<Option<i64>> {
         if let Val::Dec(n, s) = v
             && s <= 30
         {
@@ -1424,7 +1437,7 @@ impl<'a> Flat<'a> {
     /// `row::mul_micro`, with the rounding sum wrapped as release builds of
     /// `row::mul_micro` wrap it (a product near `i128::MAX`), instead of
     /// the overflow panic of debug builds.
-    pub(crate) fn mul_micro(&self, a: Val, b: Val, w: &Words) -> anyhow::Result<Option<i64>> {
+    pub(crate) fn mul_micro(&self, a: Val, b: Val, w: &Words) -> W<Option<i64>> {
         let (Some((x, sx)), Some((y, sy))) = (self.dec(a, w)?, self.dec(b, w)?) else {
             return Ok(None);
         };
@@ -1432,7 +1445,7 @@ impl<'a> Flat<'a> {
     }
     /// `row::price`: a number read as `f64`, `NaN` when absent or not one.
     #[inline]
-    pub(crate) fn price(&self, v: Val, w: &Words) -> anyhow::Result<f64> {
+    pub(crate) fn price(&self, v: Val, w: &Words) -> W<f64> {
         Ok(match v {
             Val::Dec(n, s) => decimal_f64(i128::from(n), u32::from(s)),
             Val::Big(i) => {
@@ -1452,7 +1465,7 @@ impl<'a> Flat<'a> {
     }
     /// `batch::bps`.
     #[inline]
-    pub(crate) fn bps(&self, v: Val, w: &Words) -> anyhow::Result<f64> {
+    pub(crate) fn bps(&self, v: Val, w: &Words) -> W<f64> {
         Ok(self
             .dec(v, w)?
             .map_or(f64::NAN, |(n, s)| decimal_f64(n, s) * 10_000.0))

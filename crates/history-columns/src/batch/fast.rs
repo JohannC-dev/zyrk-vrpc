@@ -9,7 +9,7 @@
 use super::{Entry, Market, Scan};
 use crate::{
     Target,
-    flat::{Flat, Val, Words},
+    flat::{Flat, Unresolved, Val, Words},
     row,
 };
 use anyhow::{Result, ensure};
@@ -298,7 +298,7 @@ impl Scan {
 
     /// The batch index of word `id` (`Scan::address` once per frame word).
     #[inline]
-    fn word_address(&mut self, id: u32, w: &Words, m: &mut Memo) -> Result<u32> {
+    fn word_address(&mut self, id: u32, w: &Words, m: &mut Memo) -> Result<u32, Unresolved> {
         let slot = &mut m.address[id as usize];
         if *slot == NONE {
             *slot = self.address(w.text(id)?);
@@ -409,7 +409,7 @@ impl Scan {
     /// [`Scan::market`].
     fn flat_market(&mut self, ctx: &FastCtx, f: &Flat, w: &Words, m: &mut Memo) -> Result<Market> {
         let x = |k: usize| f.get(row::FIELDS + 1 + k, ctx.j);
-        let pair = |a: Val, b: Val| -> Result<Option<(u64, u64)>> {
+        let pair = |a: Val, b: Val| -> Result<Option<(u64, u64)>, Unresolved> {
             // `batch::pair`: the second only after the first.
             let Some(a) = f.raw_units(a, ctx.decimals, w)? else {
                 return Ok(None);
