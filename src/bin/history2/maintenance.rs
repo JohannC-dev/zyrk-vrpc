@@ -5,10 +5,14 @@
 use super::*;
 use token_history::thp2::{BlockLoc, HourFiles, HourRow, OLD_WALLET_TABLES, hour_files, hour_row};
 
-/// Prefix of the blocks file of an hour compressed at [`COLD_LEVEL`].
-pub const COLD_PREFIX: &str = "blocks-z19";
+/// Prefix of the blocks file of an hour compressed at [`COLD_LEVEL`] with
+/// its addresses inline ("i": no global dictionary id in its frames).
+/// Hours of the older cold prefix `blocks-z19` name addresses by id into
+/// `addrs.bin`: the background recompression rewrites them like any hour
+/// not cold yet (oldest first), which is the whole migration.
+pub const COLD_PREFIX: &str = "blocks-i19";
 
-/// A new blocks file name for a rewrite of an hour (`blocks-z19-<n>.t2` or
+/// A new blocks file name for a rewrite of an hour (`blocks-i19-<n>.t2` or
 /// `blocks-z9-<n>.t2`): unique, so that two rewrites of the same hour (the
 /// collector's recompression and `upgrade-hours`) never write or rename onto
 /// the file the index names, whichever commits first.
@@ -228,14 +232,42 @@ impl Failures {
     }
 }
 
+/// Global dictionary ids of older frames, read from `addrs.bin` (cached:
+/// an hour names the same addresses again and again).
+pub struct Addrs {
+    file: File,
+    cache: std::cell::RefCell<HashMap<u32, String>>,
+}
+impl Addrs {
+    pub fn open(dir: &Path) -> Result<Addrs> {
+        Ok(Addrs {
+            file: File::open(dir.join("addrs.bin"))?,
+            cache: Default::default(),
+        })
+    }
+    pub fn get(&self, id: u32) -> Result<String> {
+        if let Some(s) = self.cache.borrow().get(&id) {
+            return Ok(s.clone());
+        }
+        let mut b = [0u8; 32];
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, &mut b, id as u64 * 32)
+            .context("address id beyond addrs.bin")?;
+        let s = bs58::encode(b).into_string();
+        self.cache.borrow_mut().insert(id, s.clone());
+        Ok(s)
+    }
+}
+
 /// CPU part of a recompression, outside any transaction: every block of the
-/// planned hour recompressed (checked to decompress to the same bytes) into a
-/// new file `name`, written through a durable rename. Returns the new locations.
+/// planned hour decoded, re-encoded with its addresses inline and recompressed
+/// (checked to decode to the same rows) into a new file `name`, written
+/// through a durable rename. Returns the new locations.
 fn recompress_blocks(
     dir: &Path,
     files: &HourFiles,
     name: &str,
     level: i32,
+    addrs: &Addrs,
 ) -> Result<(Vec<BlockLoc>, u64)> {
     let hdir = dir.join("hours").join(&files.name);
     let tmp = hdir.join(format!("{name}.tmp"));
@@ -245,9 +277,12 @@ fn recompress_blocks(
     let mut locs = Vec::with_capacity(files.blocks.len());
     for b in &files.blocks {
         let raw = files.raw_block(b)?;
-        let c = zc.compress(&raw)?;
+        let rows = packed2::decode_with(&raw, &|e| addrs.get(e))?;
+        ensure!(rows.len() == b.rows as usize, "block rows");
+        let frame = packed2::encode(&rows)?;
+        let c = zc.compress(&frame)?;
         ensure!(
-            zstd::bulk::decompress(&c, raw.len())? == raw,
+            packed2::decode(&zstd::bulk::decompress(&c, frame.len())?)? == rows,
             "recompressed block differs"
         );
         out.write_all(&c)?;
@@ -422,11 +457,15 @@ pub fn recompress_hour(
     let work = std::thread::scope(|s| {
         s.spawn(|| -> Result<_> {
             lower_priority();
-            let blocks = recompress_blocks(dir, &files, &name, level)?;
+            let addrs = Addrs::open(dir)?;
+            let blocks = recompress_blocks(dir, &files, &name, level, &addrs)?;
             let wf = match wallet_file::current(&files, dir)? {
-                Some(f) if f.level < level => {
-                    Some(wallet_file::recompress(&wallets, &wallets_new, level)?)
-                }
+                Some(f) if f.level < level || !f.inline => Some(wallet_file::recompress(
+                    &wallets,
+                    &wallets_new,
+                    level,
+                    &|e| addrs.get(e),
+                )?),
                 _ => None,
             };
             Ok((blocks, wf))
@@ -570,7 +609,6 @@ pub fn upgrade_hour_with(
         let mut builder = wallet_file::Builder::new(&hdir.join("wallets.upgrade.spill.tmp"), hour)?;
         let names: std::cell::RefCell<HashMap<u32, String>> = Default::default();
         let mut ids: HashMap<String, u32> = HashMap::new();
-        let mut keys: HashMap<[u8; 32], u32> = HashMap::new();
         let resolve = |e: u32| -> Result<String> {
             if let Some(s) = names.borrow().get(&e) {
                 return Ok(s.clone());
@@ -588,9 +626,6 @@ pub fn upgrade_hour_with(
             let rows = packed2::decode_with(&raw, &resolve)?;
             ensure!(rows.len() == blk.rows as usize, "block rows");
             for (id, name) in names.borrow_mut().drain() {
-                if let Ok(k) = <[u8; 32]>::try_from(address_key(&name).as_slice()) {
-                    keys.insert(k, id);
-                }
                 ids.insert(name, id);
             }
             let cut = rows.len() > max_rows;
@@ -607,16 +642,10 @@ pub fn upgrade_hour_with(
                     next_id += 1;
                     next_id - 1
                 };
-                let frame = if cut {
-                    let f = packed2::encode_with(piece, &mut |key| keys.get(key).copied())?;
-                    ensure!(
-                        packed2::decode_with(&f, &resolve)? == piece,
-                        "cut block differs"
-                    );
-                    f
-                } else {
-                    raw.clone()
-                };
+                // Every block re-encoded with its addresses inline (the new
+                // name marks the hour inline, see `COLD_PREFIX`).
+                let frame = packed2::encode(piece)?;
+                ensure!(packed2::decode(&frame)? == piece, "rewritten block differs");
                 let c = zc.compress(&frame)?;
                 out.write_all(&c)?;
                 locs.push(BlockLoc {
@@ -656,7 +685,7 @@ pub fn upgrade_hour_with(
             locs.len() as u64,
             &plan.row.receipt,
         );
-        let w = builder.finish(&wtmp, &revision, level, &mut |k| keys.get(k).copied())?;
+        let w = builder.finish(&wtmp, &revision, level)?;
         let new = NewBlocks {
             name: &name,
             locs: &locs,

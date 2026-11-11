@@ -292,7 +292,8 @@ fn seal_hour(
                     r.curves.entry(m.to_owned()).or_default().add_row(row);
                 }
             }
-            let encoded = packed2::encode_with(&reduced, &mut |k| Some(dict_id(dict, k.to_vec())))?;
+            // Addresses inline (32 raw bytes): a cold read needs no addrs.bin lookup.
+            let encoded = packed2::encode(&reduced)?;
             r.reduced_bytes += encoded.len() as u64;
             // One-shot frame: it records its size, so readers decode it without a window buffer.
             let compressed = zstd::bulk::compress(&encoded, o.level)?;
@@ -331,12 +332,7 @@ fn seal_hour(
     sigs.into_inner()?.sync_all()?;
     let revision = content_revision(name, r.rows, r.blocks.len() as u64, &r.receipt);
     let t = Instant::now();
-    r.wallet_file = wallets.finish(
-        &hdir.join(wallet_file::NAME),
-        &revision,
-        wallet_file::LEVEL,
-        &mut |k| Some(dict_id(dict, k.to_vec())),
-    )?;
+    r.wallet_file = wallets.finish(&hdir.join(wallet_file::NAME), &revision, wallet_file::LEVEL)?;
     r.wallet_file_seconds += t.elapsed().as_secs_f64();
     r.names_bytes = names.write(&hdir)?;
     // The hour's directory and files survive a power loss before its index
@@ -2658,6 +2654,154 @@ mod storage_v2_tests {
         add(d, &db, &dict, &mut persisted, base, &rows(base, 40, 0))?;
         assert_eq!(rows_of(base)?, before_rows.0);
         exact(d)?;
+        Ok(())
+    }
+
+    /// Rewrites a stored hour in the encoding of older binaries: frames of
+    /// its blocks and of its `wallets.t2` name every address of the key
+    /// table by its id in `addrs.bin`, under a `blocks-z19-` name (an hour
+    /// recompressed before inline frames). Same rows, same revision.
+    fn make_legacy(d: &Path, db: &Connection, hour: i64) -> Result<String> {
+        let ids: HashMap<Vec<u8>, u32> = db
+            .prepare("SELECT addr,id FROM keys")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut lookup = |k: &[u8; 32]| ids.get(k.as_slice()).copied();
+        let s = Store::open(d)?;
+        let plan = s.hour_files(hour)?.unwrap();
+        let hdir = d.join("hours").join(&plan.name);
+        let name = "blocks-z19-legacy.t2".to_owned();
+        let mut out = Vec::new();
+        let mut locs = Vec::new();
+        for b in &plan.blocks {
+            let rows = packed2::decode(&plan.raw_block(b)?)?;
+            let frame = packed2::encode_with(&rows, &mut lookup)?;
+            assert!(packed2::decode(&frame).is_err(), "frame names global ids");
+            let c = zstd::bulk::compress(&frame, maintenance::COLD_LEVEL)?;
+            locs.push((b.id, out.len() as u64, c.len() as u64));
+            out.extend(c);
+        }
+        fs::write(hdir.join(&name), &out)?;
+        let external = |e: u32| s.address(e);
+        let w = hdir.join(wallet_file::NAME);
+        let legacy = hdir.join("wallets.legacy.t2");
+        wallet_file::legacy_copy(&w, &legacy, &mut lookup, &external)?;
+        fs::rename(&legacy, &w)?;
+        let wf = wallet_file::WalletFile::open(&w)?;
+        assert!(!wf.inline);
+        assert!(packed2::decode(&wf.frame(0)?).is_err());
+        for (id, offset, length) in locs {
+            db.execute(
+                "UPDATE blocks SET offset=?3, length=?4 WHERE hour=?1 AND id=?2",
+                params![hour, id, offset, length],
+            )?;
+        }
+        db.execute(
+            "UPDATE hours SET blocks_file=?2, data_bytes=?3 WHERE hour=?1",
+            params![hour, name, out.len() as u64],
+        )?;
+        fs::remove_file(hdir.join(&plan.row.blocks_file))?;
+        Ok(name)
+    }
+
+    #[test]
+    fn inline_frames_read_like_external_ones_and_old_cold_hours_migrate_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        for (h, n) in [(base, 40), (base + 1, 25)] {
+            add(d, &db, &dict, &mut persisted, h, &rows(h, n, 0))?;
+        }
+        // A new seal writes every frame inline: readable without addrs.bin.
+        {
+            let s = Store::open(d)?;
+            for h in [base, base + 1] {
+                let plan = s.hour_files(h)?.unwrap();
+                for b in &plan.blocks {
+                    packed2::decode(&plan.raw_block(b)?)?;
+                }
+                let wf = wallet_file::current(&plan, d)?.unwrap();
+                assert!(wf.inline);
+                for i in 0..wf.frame_count() as u32 {
+                    packed2::decode(&wf.frame(i)?)?;
+                }
+            }
+        }
+        let since = base * HOUR_MS;
+        let rows_of = |hour: i64| -> Result<Vec<Value>> {
+            let mut s = Store::open(d)?;
+            let n: u32 =
+                s.db.query_row("SELECT blocks FROM hours WHERE hour=?1", [hour], |r| {
+                    r.get(0)
+                })?;
+            let mut v = Vec::new();
+            for b in 0..n {
+                v.extend(s.block(hour, b)?.1.iter().cloned());
+            }
+            Ok(v)
+        };
+        let pages = every_page(d, since)?;
+        let rows_before = rows_of(base)?;
+        let revision = Store::open(d)?.hour_revision(base)?;
+        // Hour `base` as an older binary left it (external ids, cold, z19):
+        // every read is the same.
+        let legacy = make_legacy(d, &db, base)?;
+        assert_eq!(rows_of(base)?, rows_before);
+        assert_eq!(every_page(d, since)?, pages);
+        assert_eq!(Store::open(d)?.hour_revision(base)?, revision);
+        exact(d)?;
+        // A migration that fails (addrs.bin unreadable, as for a crash before
+        // the commit) leaves the old hour in place, readable.
+        let addrs = fs::read(d.join("addrs.bin"))?;
+        fs::write(d.join("addrs.bin"), [])?;
+        let mut failures = maintenance::Failures::default();
+        assert!(maintenance::recompress_step(d, &db, &mut failures)?);
+        assert_eq!(blocks_file(&db, base)?, legacy);
+        let h0 = d.join("hours").join(hour_name(base * HOUR_MS));
+        let names = |dir: &Path| -> Result<Vec<String>> {
+            let mut v: Vec<String> = fs::read_dir(dir)?
+                .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<_>>()?;
+            v.sort();
+            Ok(v)
+        };
+        assert!(
+            !names(&h0)?
+                .iter()
+                .any(|n| n.ends_with(".tmp") || n.contains("recompress")),
+            "{:?}",
+            names(&h0)?
+        );
+        fs::write(d.join("addrs.bin"), &addrs)?;
+        assert_eq!(rows_of(base)?, rows_before);
+        // The background recompression migrates it (and the other hour),
+        // then has nothing left: done once.
+        let mut failures = maintenance::Failures::default();
+        while maintenance::recompress_step(d, &db, &mut failures)? {}
+        for h in [base, base + 1] {
+            let f = blocks_file(&db, h)?;
+            assert!(f.starts_with(maintenance::COLD_PREFIX), "{f}");
+        }
+        assert!(!h0.join(&legacy).exists());
+        let s = Store::open(d)?;
+        let plan = s.hour_files(base)?.unwrap();
+        for b in &plan.blocks {
+            packed2::decode(&plan.raw_block(b)?)?;
+        }
+        let wf = wallet_file::current(&plan, d)?.unwrap();
+        assert!(wf.inline && wf.level == maintenance::COLD_LEVEL);
+        for i in 0..wf.frame_count() as u32 {
+            packed2::decode(&wf.frame(i)?)?;
+        }
+        drop(s);
+        assert_eq!(rows_of(base)?, rows_before);
+        assert_eq!(every_page(d, since)?, pages);
+        assert_eq!(Store::open(d)?.hour_revision(base)?, revision);
+        exact(d)?;
+        let files = (names(&h0)?, wallet_files(d)?);
+        assert!(!maintenance::recompress_step(d, &db, &mut failures)?);
+        assert_eq!((names(&h0)?, wallet_files(d)?), files, "idempotent");
         Ok(())
     }
 
