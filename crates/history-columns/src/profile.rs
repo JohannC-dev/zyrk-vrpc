@@ -18,6 +18,16 @@ mod on {
     ];
     pub static NS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
     pub static ROWS: AtomicU64 = AtomicU64::new(0);
+    /// SQL statements run by the reader's connections (`trace`).
+    pub static SQL: AtomicU64 = AtomicU64::new(0);
+    /// Sealed hours read (`sealed::hour` calls).
+    pub static HOURS: AtomicU64 = AtomicU64::new(0);
+    pub fn sql(_: &str) {
+        SQL.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn hour() {
+        HOURS.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn add(i: usize, t: std::time::Instant) {
         NS[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -32,11 +42,13 @@ mod on {
             .map(|(n, a)| (*n, a.swap(0, Ordering::Relaxed)))
             .collect();
         v.push(("rows decoded(count)", ROWS.swap(0, Ordering::Relaxed)));
+        v.push(("sql statements(count)", SQL.swap(0, Ordering::Relaxed)));
+        v.push(("sealed hours(count)", HOURS.swap(0, Ordering::Relaxed)));
         v
     }
 }
 #[cfg(feature = "profile")]
-pub use on::{add, count, take};
+pub use on::{add, count, hour, sql, take};
 
 #[cfg(not(feature = "profile"))]
 #[inline(always)]
@@ -44,6 +56,9 @@ pub fn add(_: usize, _: std::time::Instant) {}
 #[cfg(not(feature = "profile"))]
 #[inline(always)]
 pub fn count(_: u64, _: u64) {}
+#[cfg(not(feature = "profile"))]
+#[inline(always)]
+pub fn hour() {}
 #[cfg(not(feature = "profile"))]
 pub fn take() -> Vec<(&'static str, u64)> {
     Vec::new()

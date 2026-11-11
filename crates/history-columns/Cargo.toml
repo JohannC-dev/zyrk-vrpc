@@ -16,7 +16,8 @@ token-history = { path = "../.." }
 zstd = "0.13"
 
 [features]
-profile = []
+# Timers and counters (SQL statements through `rusqlite/trace`).
+profile = ["rusqlite/trace"]
 
 [dev-dependencies]
 sha2 = "0.10"

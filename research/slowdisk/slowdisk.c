@@ -14,7 +14,8 @@
 //
 // At exit, to stderr (or SLOWDISK_OUT): blocking reads by file kind, and by
 // how many blocking reads were in flight in the process when each started
-// (1 = issued one at a time).
+// (1 = issued one at a time). SLOWDISK_TRACE=1 also prints each blocking
+// read (kind, offset, length, in flight) as it starts.
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
@@ -41,6 +42,7 @@ static atomic_long fadvise_calls;
 static atomic_int in_flight;
 static long delay_us = -1;
 static int fadvise_now;
+static int trace;
 
 typedef ssize_t (*pread_fn)(int, void *, size_t, off_t);
 typedef ssize_t (*preadv_fn)(int, const struct iovec *, int, off_t);
@@ -62,6 +64,8 @@ static void init(void) {
     const char *d = getenv("SLOWDISK_DELAY_US");
     const char *f = getenv("SLOWDISK_FADVISE_NOW");
     fadvise_now = f && *f == '1';
+    const char *t = getenv("SLOWDISK_TRACE");
+    trace = t && *t == '1';
     delay_us = d ? atol(d) : 0;
 }
 
@@ -113,10 +117,12 @@ static int miss(int fd, off_t off, ssize_t got, size_t want) {
     return 1;
 }
 
-static void blocking_begin(int fd, size_t bytes) {
+static void blocking_begin(int fd, off_t off, size_t bytes) {
     int level = atomic_fetch_add(&in_flight, 1) + 1;
     atomic_fetch_add(&by_level[level < LEVELS ? level : LEVELS - 1], 1);
-    atomic_fetch_add(&by_kind[kind_of(fd)], 1);
+    int kind = kind_of(fd);
+    atomic_fetch_add(&by_kind[kind], 1);
+    if (trace) fprintf(stderr, "SLOWDISK_TRACE %s %ld %zu %d\n", kind_names[kind], (long)off, bytes, level);
     atomic_fetch_add(&bytes_blocking, (long)bytes);
     sleep_us(delay_us);
 }
@@ -132,7 +138,7 @@ static ssize_t sim(int fd, const struct iovec *iov, int n, off_t off,
         return got;
     }
     if (!miss(fd, off, got, want)) return real(fd, iov, n, off, ctx);
-    blocking_begin(fd, want - got);
+    blocking_begin(fd, off + got, want - got);
     ssize_t r = real(fd, iov, n, off, ctx);
     blocking_end();
     return r;
