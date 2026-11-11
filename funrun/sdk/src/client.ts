@@ -48,7 +48,11 @@ export interface StartInput {
   readonly requestId?: string;
 }
 export interface WaitOptions {
-  /** Delay between two status checks, in milliseconds (default 1000). */
+  /**
+   * Delay between two status checks, in milliseconds. Without it, each check
+   * is held by the service until the execution ends (at most 10 s), and a
+   * service that cannot hold is checked once a second.
+   */
   readonly pollMs?: number;
   /** Give up after this many milliseconds (default: never). The execution keeps running. */
   readonly timeoutMs?: number;
@@ -195,15 +199,57 @@ interface Cursor {
   hops: number;
 }
 
+/**
+ * Held reads (no `pollMs` given): the server answers a status check as soon
+ * as the execution is final or `continued`, or after at most this long.
+ */
+const MAX_HOLD_MS = 10_000;
+/** The default delay between checks, as before (one a second). */
+const POLL_MS = 1_000;
+/** Ids in one `POST executions/wait`. */
+const MAX_WAIT_IDS = 100;
+/** The server says it honoured the wait (absent: an older server, or a cap). */
+const WAITED_HEADER = "x-functions-waited";
+
+/** A body and whether the server honoured a wait. */
+interface Reply {
+  readonly json: Json;
+  readonly waited: boolean;
+}
+
+/**
+ * Delay before the next check, after a non-final answer of a held read.
+ * Not waited (older server, cap reached): one second, exactly as before.
+ * Waited: at once if the server held the request at least a second, else
+ * what is left of that second (two checks never start less than a second
+ * apart); and a server that keeps answering waited checks at once is
+ * treated as one that does not wait.
+ */
+const spacing = () => {
+  let quick = 0;
+  return (waited: boolean, heldMs: number): number => {
+    if (!waited) {
+      quick = 0;
+      return POLL_MS;
+    }
+    if (heldMs >= POLL_MS) {
+      quick = 0;
+      return 0;
+    }
+    quick++;
+    return quick >= 3 ? POLL_MS : POLL_MS - heldMs;
+  };
+};
+
 /** Builds the client service for a gateway URL and API key. */
 export const make = (config: ClientConfig): ZyrkClientService => {
   const base = `${config.url.replace(/\/$/, "")}/v1/functions/`;
 
-  const request = Effect.fnUntraced(function* (
+  const send = Effect.fnUntraced(function* (
     method: string,
     path: string,
     body?: unknown,
-  ): Effect.fn.Return<Json, RequestError> {
+  ): Effect.fn.Return<Reply, RequestError> {
     const url = base + path;
     const response = yield* Effect.tryPromise({
       try: async (signal) => {
@@ -220,6 +266,7 @@ export const make = (config: ClientConfig): ZyrkClientService => {
         return {
           status: response.status,
           ok: response.ok,
+          waited: response.headers?.get?.(WAITED_HEADER) === "1",
           text: await response.text(),
         };
       },
@@ -241,36 +288,80 @@ export const make = (config: ClientConfig): ZyrkClientService => {
         what: `${method} ${path}`,
         message: "Response body is not JSON",
       });
-    return yield* decode(Json, `${method} ${path}`)(parsed.value);
+    const json = yield* decode(Json, `${method} ${path}`)(parsed.value);
+    return { json, waited: response.waited };
   });
+  const request = (method: string, path: string, body?: unknown) =>
+    send(method, path, body).pipe(Effect.map((r) => r.json));
 
-  const execution = (id: string) =>
-    request("GET", `executions/${segment(id)}`).pipe(
-      Effect.flatMap(decode(Job, "execution")),
+  /** `query`: `""` (a plain read) or `?waitMs=N`. */
+  const executionAt = (id: string, query = "") =>
+    send("GET", `executions/${segment(id)}${query}`).pipe(
+      Effect.flatMap((reply) =>
+        decode(
+          Job,
+          "execution",
+        )(reply.json).pipe(
+          Effect.map((job) => ({ job, waited: reply.waited })),
+        ),
+      ),
     );
+  const execution = (id: string) =>
+    executionAt(id).pipe(Effect.map((r) => r.job));
 
   /**
    * Follows `nextExecutionId` links from `cursor`, moving it to the last hop
    * reached (a `continued` record never changes), so the next poll resumes
-   * there; reports under the id asked for.
+   * there; reports under the id asked for. Each read carries `query()`;
+   * `waited` is that of the last one.
    */
-  const follow = (
+  const followWith = (
     id: string,
     cursor: Cursor,
-  ): Effect.Effect<JobResult, RequestError> =>
+    query: () => string,
+  ): Effect.Effect<{ result: JobResult; waited: boolean }, RequestError> =>
     Effect.suspend(() =>
-      execution(cursor.current).pipe(
-        Effect.flatMap((job) => {
+      executionAt(cursor.current, query()).pipe(
+        Effect.flatMap(({ job, waited }) => {
           if (job.status !== "continued" || cursor.hops >= 10_000)
-            return Effect.succeed({ ...toJobResult(job), id });
+            return Effect.succeed({
+              result: { ...toJobResult(job), id },
+              waited,
+            });
           cursor.current = job.nextExecutionId;
           cursor.hops++;
-          return follow(id, cursor);
+          return followWith(id, cursor, query);
         }),
       ),
     );
+  const follow = (id: string, cursor: Cursor) =>
+    followWith(id, cursor, () => "").pipe(Effect.map((r) => r.result));
   const cursorAt = (id: string): Cursor => ({ current: id, hops: 0 });
   const result = (id: string) => follow(id, cursorAt(id));
+
+  const deadlineOf = (options: WaitOptions) =>
+    options.timeoutMs === undefined ? Infinity : Date.now() + options.timeoutMs;
+  /**
+   * The wait asked of the server for a check starting now: never more than
+   * the time left; none in the last second (checked as before), `-1`.
+   */
+  const holdFor = (deadline: number) => {
+    const left = deadline - Date.now();
+    return left >= POLL_MS ? Math.min(MAX_HOLD_MS, left) : -1;
+  };
+  const waitQuery = (ms: number) => (ms >= 0 ? `?waitMs=${ms}` : "");
+  /**
+   * Runs a held check, interrupted (its request aborted) at the deadline:
+   * `None` then. A check that holds nothing is never cut, as before.
+   */
+  const guarded = <A, E>(
+    check: Effect.Effect<A, E>,
+    held: boolean,
+    deadline: number,
+  ): Effect.Effect<Option.Option<A>, E> =>
+    held && deadline !== Infinity
+      ? check.pipe(Effect.timeoutOption(Math.max(0, deadline - Date.now())))
+      : check.pipe(Effect.map(Option.some));
 
   /** Repeats `check` every `pollMs` until it returns `Some` or `timeoutMs` elapses. */
   const poll = <A, E>(
@@ -302,46 +393,102 @@ export const make = (config: ClientConfig): ZyrkClientService => {
   // The cursor belongs to one run of the effect: running it again starts
   // from the first id, as a new call does.
   const wait = (id: string, options: WaitOptions = {}) =>
-    Effect.suspend(() => waitFrom(id, cursorAt(id), options));
+    Effect.suspend(() =>
+      options.pollMs === undefined
+        ? waitHeld(id, cursorAt(id), options)
+        : waitFrom(id, cursorAt(id), options),
+    );
 
+  /** `Some(result)` once succeeded; fails once ended otherwise. */
+  const outcome = (
+    id: string,
+    r: JobResult,
+  ): Effect.Effect<Option.Option<Json>, WaitError> => {
+    switch (r.status) {
+      case "succeeded":
+        return Effect.succeed(Option.some(r.result));
+      case "failed":
+        return Effect.fail(
+          new ExecutionFailed({ executionId: id, failure: r.error }),
+        );
+      case "cancelled":
+      case "expired":
+      case "acknowledged":
+        return Effect.fail(
+          new ExecutionEnded({ executionId: id, status: r.status }),
+        );
+      case "queued":
+      case "running":
+        return Effect.succeed(Option.none());
+    }
+  };
+  const timedOut = (id: string, options: WaitOptions) =>
+    Effect.fail(
+      new WaitTimeout({ executionId: id, timeoutMs: options.timeoutMs ?? 0 }),
+    );
+
+  /** With an explicit `pollMs`: exactly the fixed-interval polling. */
   const waitFrom = (id: string, cursor: Cursor, options: WaitOptions) =>
     poll<Json, WaitError>(
-      follow(id, cursor).pipe(
-        Effect.flatMap((r): Effect.Effect<Option.Option<Json>, WaitError> => {
-          switch (r.status) {
-            case "succeeded":
-              return Effect.succeed(Option.some(r.result));
-            case "failed":
-              return Effect.fail(
-                new ExecutionFailed({ executionId: id, failure: r.error }),
-              );
-            case "cancelled":
-            case "expired":
-            case "acknowledged":
-              return Effect.fail(
-                new ExecutionEnded({ executionId: id, status: r.status }),
-              );
-            case "queued":
-            case "running":
-              return Effect.succeed(Option.none());
-          }
-        }),
-      ),
+      follow(id, cursor).pipe(Effect.flatMap((r) => outcome(id, r))),
       options,
-      () =>
-        Effect.fail(
-          new WaitTimeout({
-            executionId: id,
-            timeoutMs: options.timeoutMs ?? 0,
+      () => timedOut(id, options),
+    );
+
+  /**
+   * Without `pollMs`: each check asks the server to hold it until the
+   * execution is final or continued (`waitMs`). A server that does not
+   * say it waited is checked once a second, as before.
+   */
+  const waitHeld = (
+    id: string,
+    cursor: Cursor,
+    options: WaitOptions,
+  ): Effect.Effect<Json, WaitError> => {
+    const deadline = deadlineOf(options);
+    const next = spacing();
+    const step: Effect.Effect<Json, WaitError> = Effect.suspend(() => {
+      const sentAt = Date.now();
+      const held = holdFor(deadline) > 0;
+      const check = followWith(id, cursor, () => waitQuery(holdFor(deadline)));
+      return guarded(check, held, deadline).pipe(
+        Effect.flatMap(
+          Option.match({
+            onNone: () => timedOut(id, options),
+            onSome: ({ result, waited }) =>
+              outcome(id, result).pipe(
+                Effect.flatMap(
+                  Option.match({
+                    onSome: (value) => Effect.succeed(value),
+                    onNone: () => {
+                      const now = Date.now();
+                      const left = deadline - now;
+                      if (left <= 0) return timedOut(id, options);
+                      const delay = Math.min(next(waited, now - sentAt), left);
+                      return delay > 0
+                        ? Effect.sleep(delay).pipe(Effect.flatMap(() => step))
+                        : step;
+                    },
+                  }),
+                ),
+              ),
           }),
         ),
-    );
+      );
+    });
+    return step;
+  };
 
   // Every id is read again on every round, finished ones included: the
   // statuses returned are those of the last round (a result acknowledged
   // meanwhile is reported so). Only the chains are not walked again: each
   // entry keeps its own cursor, for one run of the effect.
   const waitAll = (ids: readonly string[], options: WaitOptions = {}) =>
+    options.pollMs === undefined
+      ? waitAllHeld(ids, options)
+      : waitAllPolled(ids, options);
+
+  const waitAllPolled = (ids: readonly string[], options: WaitOptions) =>
     Effect.suspend(() => {
       const latest = new Map<string, JobResult>();
       const entries = ids.map((id) => ({ id, cursor: cursorAt(id) }));
@@ -362,6 +509,213 @@ export const make = (config: ClientConfig): ZyrkClientService => {
       );
       return poll(check, options, () => Effect.sync(snapshot));
     });
+
+  /**
+   * Without `pollMs`. The statuses returned are still those of the last
+   * round, every id (finished ones included) read in it; a round is one of:
+   *
+   * - `probe` (first, and as long as the server does not support waiting):
+   *   today's round, each read carrying `waitMs=0` (holds nothing; a server
+   *   that supports waiting says so); then one a second, as before.
+   * - `multi`: `POST executions/wait` with the current hop of every entry
+   *   (at most 100 ids a request, chunks run together), held by the server
+   *   until one still running settles; at most until a second before the
+   *   deadline, the last read being a plain one at the deadline (as before).
+   *   A hop that continued is followed at once (as a round followed it).
+   * - `single` (one id): today's round, its read held as in `wait`.
+   * - `rounds`: today's round, if the multi-id route turned out missing.
+   */
+  const waitAllHeld = (
+    ids: readonly string[],
+    options: WaitOptions,
+  ): Effect.Effect<JobResult[], RequestError> =>
+    Effect.suspend(() => {
+      const deadline = deadlineOf(options);
+      const latest = new Map<string, JobResult>();
+      const entries = ids.map((id) => ({ id, cursor: cursorAt(id) }));
+      const snapshot = () => ids.map((id) => latest.get(id)!);
+      const allFinal = () => ids.every((id) => isFinal(latest.get(id)!));
+      let mode: "probe" | "multi" | "single" | "rounds" =
+        ids.length === 1 ? "single" : "probe";
+      const next = spacing();
+
+      type Round = { waited: boolean; advanced: boolean };
+      const round = (query: () => string): Effect.Effect<Round, RequestError> =>
+        Effect.forEach(
+          entries,
+          ({ id, cursor }) =>
+            followWith(id, cursor, query).pipe(
+              Effect.tap((r) => Effect.sync(() => latest.set(id, r.result))),
+              Effect.map((r) => r.waited),
+            ),
+          { concurrency: 8 },
+        ).pipe(
+          Effect.map((waited) => ({
+            waited: waited.some((w) => w),
+            advanced: false,
+          })),
+        );
+
+      const multi = (waitMs: number): Effect.Effect<Round, RequestError> => {
+        const distinct = [...new Set(entries.map((e) => e.cursor.current))];
+        const chunks: string[][] = [];
+        for (let i = 0; i < distinct.length; i += MAX_WAIT_IDS)
+          chunks.push(distinct.slice(i, i + MAX_WAIT_IDS));
+        return Effect.forEach(
+          chunks,
+          (chunk) =>
+            send("POST", "executions/wait", { ids: chunk, waitMs }).pipe(
+              Effect.flatMap((reply) => readMulti(chunk, reply)),
+            ),
+          { concurrency: 8 },
+        ).pipe(
+          // The route itself is missing (not an unknown id: that is a
+          // record of the answer): back to today's rounds.
+          Effect.catchIf(
+            (e): e is ApiError =>
+              e instanceof ApiError && [400, 404, 405].includes(e.status),
+            () => Effect.succeed(null),
+          ),
+          Effect.flatMap((answers) => {
+            if (answers === null) {
+              mode = "rounds";
+              return Effect.succeed({ waited: false, advanced: false });
+            }
+            const records = new Map<string, Job | ApiError>();
+            for (const answer of answers)
+              for (const [id, record] of answer.records)
+                records.set(id, record);
+            let advanced = false;
+            for (const { id, cursor } of entries) {
+              const record = records.get(cursor.current)!;
+              if (record instanceof ApiError) return Effect.fail(record);
+              if (record.status === "continued" && cursor.hops < 10_000) {
+                cursor.current = record.nextExecutionId;
+                cursor.hops++;
+                advanced = true;
+              } else latest.set(id, { ...toJobResult(record), id });
+            }
+            return Effect.succeed({
+              waited: answers.every((a) => a.waited),
+              advanced,
+            });
+          }),
+        );
+      };
+
+      const step: Effect.Effect<JobResult[], RequestError> = Effect.suspend(
+        () => {
+          const sentAt = Date.now();
+          const left = deadline - sentAt;
+          let held = false;
+          let check: Effect.Effect<Round, RequestError>;
+          switch (mode) {
+            case "multi": {
+              // Ends a second before the deadline: the last read is a plain
+              // one at the deadline, as the last round was.
+              const hold =
+                left === Infinity
+                  ? MAX_HOLD_MS
+                  : left - POLL_MS >= POLL_MS
+                    ? Math.min(MAX_HOLD_MS, left - POLL_MS)
+                    : 0;
+              held = hold > 0;
+              check = multi(hold);
+              break;
+            }
+            case "single":
+              held = holdFor(deadline) > 0;
+              check = round(() => waitQuery(holdFor(deadline)));
+              break;
+            case "probe":
+              check = round(() => "?waitMs=0");
+              break;
+            case "rounds":
+              check = round(() => "");
+              break;
+          }
+          return guarded(check, held, deadline).pipe(
+            Effect.flatMap(
+              Option.match({
+                // Cut at the deadline. Before any answer (one id, timeout
+                // under 10 s), one plain read, as the first round was.
+                onNone: () =>
+                  ids.every((id) => latest.has(id))
+                    ? Effect.sync(snapshot)
+                    : round(() => "").pipe(Effect.map(snapshot)),
+                onSome: (r): Effect.Effect<JobResult[], RequestError> => {
+                  if (!r.advanced && allFinal()) return Effect.sync(snapshot);
+                  const now = Date.now();
+                  if (deadline - now <= 0) return Effect.sync(snapshot);
+                  let delay: number;
+                  if (mode === "probe" && r.waited) {
+                    // At least two ids: the next round costs one request
+                    // instead of one per id, so going on at once costs no
+                    // more than before.
+                    mode = "multi";
+                    delay = 0;
+                  } else if (mode === "multi" || mode === "single")
+                    delay = r.advanced ? 0 : next(r.waited, now - sentAt);
+                  else delay = POLL_MS;
+                  delay = Math.min(delay, deadline - now);
+                  return delay > 0
+                    ? Effect.sleep(delay).pipe(Effect.flatMap(() => step))
+                    : step;
+                },
+              }),
+            ),
+          );
+        },
+      );
+      return step;
+    });
+
+  /** The records of a `POST executions/wait` answer, by id. */
+  const readMulti = (
+    chunk: readonly string[],
+    reply: Reply,
+  ): Effect.Effect<
+    { records: Map<string, Job | ApiError>; waited: boolean },
+    RequestError
+  > => {
+    const body = reply.json as {
+      executions?: unknown;
+      waited?: unknown;
+    } | null;
+    const list = body?.executions;
+    if (!Array.isArray(list) || list.length !== chunk.length)
+      return Effect.fail(
+        new DecodeError({
+          what: "POST executions/wait",
+          message: "expected one record per id",
+        }),
+      );
+    return Effect.forEach(
+      list as unknown[],
+      (
+        item,
+        i,
+      ): Effect.Effect<readonly [string, Job | ApiError], DecodeError> => {
+        const missing =
+          typeof item === "object" &&
+          item !== null &&
+          (item as { error?: unknown }).error !== undefined;
+        if (missing) {
+          const error = { error: (item as { error: unknown }).error };
+          return Effect.succeed([chunk[i]!, apiError(404, error)] as const);
+        }
+        return decode(
+          Job,
+          "execution",
+        )(item).pipe(Effect.map((job) => [chunk[i]!, job] as const));
+      },
+    ).pipe(
+      Effect.map((pairs) => ({
+        records: new Map<string, Job | ApiError>(pairs),
+        waited: reply.waited && body?.waited === true,
+      })),
+    );
+  };
 
   const start = (program: string, input: StartInput) =>
     request("POST", `programs/${segment(program)}/invoke`, {
