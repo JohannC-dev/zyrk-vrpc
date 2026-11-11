@@ -33,6 +33,9 @@ pub struct Events {
     round: tokio::sync::Mutex<PriceLeases>,
     /// Shared by every `volume` subscription with a `windowMs`.
     windows: std::sync::Mutex<VolumeWindows>,
+    /// The lease rows last read from or written to the store (`None`:
+    /// unknown): a round whose snapshot is the same writes nothing.
+    saved_leases: std::sync::Mutex<Option<Vec<(String, Value)>>>,
 }
 
 /// One page of a sequenced source, already classified for the subscription.
@@ -296,13 +299,17 @@ impl Events {
         deploying: Deploying,
         wake: Arc<tokio::sync::Notify>,
     ) -> Events {
-        let rows = db.tx(|s| s.price_leases()).unwrap_or_else(|error| {
-            log_event("price_lease_error", &[("message", &error.to_string())]);
-            Vec::new()
-        });
+        let (rows, saved) = match db.read(|s| s.price_leases()) {
+            Ok(rows) => (rows.clone(), Some(rows)),
+            Err(error) => {
+                log_event("price_lease_error", &[("message", &error.to_string())]);
+                (Vec::new(), None)
+            }
+        };
         Events {
             round: tokio::sync::Mutex::new(PriceLeases::load(upstream.clone(), rows)),
             windows: Default::default(),
+            saved_leases: std::sync::Mutex::new(saved),
             db,
             options,
             upstream,
@@ -321,10 +328,21 @@ impl Events {
         }
     }
 
+    /// Persists the leases, unless they are what the store already holds
+    /// (most rounds: an idle round writes nothing). A failed write is
+    /// retried by the next round.
     fn save_leases(&self, leases: &PriceLeases) {
         let rows = leases.snapshot();
-        if let Err(error) = self.db.tx(|s| s.save_price_leases(&rows)) {
-            log_event("price_lease_error", &[("message", &error.to_string())]);
+        let mut saved = self.saved_leases.lock().unwrap_or_else(|e| e.into_inner());
+        if saved.as_ref() == Some(&rows) {
+            return;
+        }
+        match self.db.tx(|s| s.save_price_leases(&rows)) {
+            Ok(()) => *saved = Some(rows),
+            Err(error) => {
+                *saved = None;
+                log_event("price_lease_error", &[("message", &error.to_string())]);
+            }
         }
     }
 
@@ -1469,6 +1487,61 @@ mod tests {
         );
         f.fake.signal(&token, json!({}));
         assert_eq!(f.deliver().await[0]["kind"], "priceVariation");
+    }
+
+    #[tokio::test]
+    async fn an_idle_round_with_unchanged_leases_writes_nothing() {
+        let f = fixture();
+        async fn idle(f: &Fixture) -> (u64, u64) {
+            let (commits, bytes) = (f.db.commits(), f.db.file_bytes());
+            for _ in 0..5 {
+                f.events.tick(now_ms()).await;
+            }
+            (f.db.commits() - commits, f.db.file_bytes() - bytes)
+        }
+        // No subscription: the lease table stays empty and untouched.
+        f.events.tick(now_ms()).await;
+        assert_eq!(idle(&f).await, (0, 0), "no subscription");
+        // A bound lease, unchanged from round to round.
+        f.deploy(
+            "prices",
+            "v1",
+            json!({"rise": price_sub(json!({"mode": "rise", "factor": 2, "durationMs": 15000}))}),
+            now_ms(),
+        );
+        let commits = f.db.commits();
+        f.deliver().await;
+        assert!(f.db.commits() > commits, "the new lease is saved");
+        let saved = f.db.read(|s| s.price_leases()).unwrap();
+        assert_eq!(saved.len(), 1);
+        // Every rewrite of the lease table inserts its rows again.
+        f.db.exec_batch(
+            "CREATE TABLE lease_writes(n INTEGER);
+             CREATE TRIGGER lease_written AFTER INSERT ON price_leases
+             BEGIN INSERT INTO lease_writes VALUES(1); END;",
+        )
+        .unwrap();
+        let lease_writes = |f: &Fixture| -> i64 {
+            f.db.read(|s| {
+                Ok(s.conn
+                    .query_row("SELECT COUNT(*) FROM lease_writes", [], |r| r.get(0))?)
+            })
+            .unwrap()
+        };
+        let commits = f.db.commits();
+        for _ in 0..5 {
+            f.events.tick(now_ms()).await;
+        }
+        assert_eq!(lease_writes(&f), 0);
+        // What is left of an idle round with one subscription: its poll's
+        // commit (the subscription's progress), not the leases.
+        assert_eq!(f.db.commits() - commits, 5);
+        assert_eq!(f.db.read(|s| s.price_leases()).unwrap(), saved);
+        // A change is still written: the lease goes with its subscription.
+        f.deploy("prices", "v2", json!({}), now_ms());
+        f.events.tick(now_ms()).await;
+        assert!(f.db.read(|s| s.price_leases()).unwrap().is_empty());
+        assert_eq!(idle(&f).await, (0, 0));
     }
 
     #[tokio::test]
