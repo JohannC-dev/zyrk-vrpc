@@ -3835,6 +3835,143 @@ mod storage_v2_tests {
         Ok(())
     }
 
+    /// Set by the busy handler of the step's connection: the step reached
+    /// its commit (it holds the `upgrade-hours` lock, its new blocks file
+    /// written) and waits for the index.
+    static STEP_BLOCKED: (std::sync::Mutex<bool>, std::sync::Condvar) =
+        (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+    fn step_busy(_: i32) -> bool {
+        let (m, c) = &STEP_BLOCKED;
+        *m.lock().unwrap() = true;
+        c.notify_all();
+        // Back-off between retries, not a synchronisation.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        true
+    }
+
+    #[test]
+    fn the_collector_step_and_upgrade_hours_on_threads_never_rewrite_one_hour_twice() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        let hours = [base, base + 1];
+        for (k, &h) in hours.iter().enumerate() {
+            add(
+                d,
+                &db,
+                &dict,
+                &mut persisted,
+                h,
+                &rows(h, 20 + 7 * k as u64, 0),
+            )?;
+        }
+        let since = base * HOUR_MS;
+        let (pages, all) = (every_page(d, since)?, all_rows(d)?);
+        let revisions: Vec<_> = hours
+            .iter()
+            .map(|&h| Store::open(d)?.hour_revision(h))
+            .collect::<Result<_>>()?;
+        let legacy: Vec<String> = hours
+            .iter()
+            .map(|&h| make_legacy(d, &db, h))
+            .collect::<Result<_>>()?;
+        let hdir = |h: i64| d.join("hours").join(hour_name(h * HOUR_MS));
+        let blocks_files = |h: i64| -> Result<Vec<String>> {
+            let mut v: Vec<String> = fs::read_dir(hdir(h))?
+                .map(|e| Ok(e?.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<Vec<_>>>()?
+                .into_iter()
+                .filter(|n| n.starts_with("blocks"))
+                .collect();
+            v.sort();
+            Ok(v)
+        };
+        // Another writer holds the index: the step, once it holds the lock
+        // and its new file is written, blocks on its commit (busy handler).
+        let blocker = Connection::open(d.join("index.sqlite"))?;
+        blocker.execute_batch("BEGIN IMMEDIATE")?;
+        *STEP_BLOCKED.0.lock().unwrap() = false;
+        std::thread::scope(|s| -> Result<()> {
+            let step = s.spawn(|| -> Result<bool> {
+                let c = Connection::open(d.join("index.sqlite"))?;
+                c.busy_handler(Some(step_busy))?;
+                let mut failures = maintenance::Failures::default();
+                maintenance::recompress_step(d, &c, &mut failures)
+            });
+            {
+                let (m, c) = &STEP_BLOCKED;
+                let mut blocked = m.lock().unwrap();
+                while !*blocked {
+                    blocked = c.wait(blocked).unwrap();
+                }
+            }
+            // The step is in flight on the oldest hour: its file is there,
+            // not committed.
+            let mine: Vec<String> = blocks_files(base)?
+                .into_iter()
+                .filter(|n| n.starts_with(maintenance::COLD_PREFIX))
+                .collect();
+            assert_eq!(mine.len(), 1, "{mine:?}");
+            assert_eq!(blocks_file(&db, base)?, legacy[0]);
+            assert!(maintenance::try_upgrade_lock(d)?.is_none(), "step holds it");
+            // --wait-lock-secs 0: refused at once; 1: refused after waiting.
+            let t = Instant::now();
+            let e =
+                maintenance::build_wallet_files(d, &args(&["--wait-lock-secs", "0"])).unwrap_err();
+            assert!(format!("{e:#}").contains("upgrade-hours"), "{e:#}");
+            assert!(t.elapsed() < std::time::Duration::from_secs(1));
+            let t = Instant::now();
+            assert!(maintenance::build_wallet_files(d, &args(&["--wait-lock-secs", "1"])).is_err());
+            assert!(t.elapsed() >= std::time::Duration::from_secs(1));
+            // Nothing was touched by the refused runs.
+            for (&h, l) in hours.iter().zip(&legacy) {
+                assert_eq!(&blocks_file(&db, h)?, l);
+            }
+            // A run that waits long enough: started while the step holds
+            // the lock, it proceeds once the step is done.
+            let upgrade = s.spawn(|| {
+                maintenance::build_wallet_files(
+                    d,
+                    &args(&["--wait-lock-secs", "60", "--workers", "3"]),
+                )
+            });
+            assert!(!upgrade.is_finished() && !step.is_finished());
+            blocker.execute_batch("COMMIT")?;
+            assert!(step.join().unwrap()?, "the step recompressed an hour");
+            upgrade.join().unwrap()?;
+            // The step's hour kept the step's file: upgrade-hours, which
+            // only got the lock after its commit, did not rewrite it.
+            assert_eq!(blocks_files(base)?, mine);
+            assert_eq!(blocks_file(&db, base)?, mine[0]);
+            Ok(())
+        })?;
+        let s = Store::open(d)?;
+        for (&h, rev) in hours.iter().zip(&revisions) {
+            let plan = s.hour_files(h)?.unwrap();
+            assert!(plan.row.blocks_file.starts_with(maintenance::COLD_PREFIX));
+            assert_eq!(
+                blocks_files(h)?,
+                std::slice::from_ref(&plan.row.blocks_file)
+            );
+            for b in &plan.blocks {
+                packed2::decode(&plan.raw_block(b)?)?;
+            }
+            let wf = wallet_file::current(&plan, d)?.unwrap();
+            assert!(wf.inline && wf.level == maintenance::COLD_LEVEL);
+            assert_eq!(&s.hour_revision(h)?, rev);
+        }
+        drop(s);
+        assert_eq!(all_rows(d)?, all);
+        assert_eq!(every_page(d, since)?, pages);
+        exact(d)?;
+        let mut failures = maintenance::Failures::default();
+        assert!(!maintenance::recompress_step(d, &db, &mut failures)?);
+        Ok(())
+    }
+
     fn blocks_file(db: &Connection, hour: i64) -> Result<String> {
         Ok(
             db.query_row("SELECT blocks_file FROM hours WHERE hour=?1", [hour], |r| {
