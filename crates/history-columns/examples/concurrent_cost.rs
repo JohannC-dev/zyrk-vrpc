@@ -1,0 +1,94 @@
+//! Several guests reading whole windows at once through one reader, as the
+//! isolate threads of a sandbox process do: one thread per scope, each
+//! reading its window hour by hour (`read_hour` + `after_hour`). Prints, per
+//! scope, the time, hours, operations and a SHA-256 of every batch returned
+//! (serialized), so two builds can be compared byte for byte.
+//!
+//!   cargo run --release -p history-columns --example concurrent_cost -- \
+//!       STORE_DIR SINCE_MS UNTIL_MS [wallet:ADDR|token:MINT]...
+//!
+//! `SIGS=1` reads with signatures. Pair with `research/slowdisk` to count
+//! (and slow down) the reads that miss the page cache.
+use anyhow::Result;
+use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
+use history_columns::{ColumnsReader, Live};
+use serde_json::json;
+use sha2::Digest;
+use std::{path::Path, sync::Barrier, time::Instant};
+
+fn main() -> Result<()> {
+    let a: Vec<String> = std::env::args().collect();
+    let dir = Path::new(&a[1]);
+    let (since, until): (i64, i64) = (a[2].parse()?, a[3].parse()?);
+    let sigs = std::env::var("SIGS").is_ok_and(|v| v == "1");
+    let scopes: Vec<Scope> = a[4..]
+        .iter()
+        .filter_map(|s| {
+            s.strip_prefix("wallet:")
+                .map(|w| Scope::Wallet(w.into()))
+                .or_else(|| s.strip_prefix("token:").map(|m| Scope::Token(m.into())))
+        })
+        .collect();
+    let reader = ColumnsReader::open(dir, Live::Off)?;
+    let start = Barrier::new(scopes.len());
+    let t = Instant::now();
+    let out: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = scopes
+            .iter()
+            .map(|scope| {
+                let (reader, start) = (&reader, &start);
+                s.spawn(move || {
+                    let mut r = ReadRequest {
+                        scope: scope.clone(),
+                        since_ms: since,
+                        until_ms: until,
+                        side: SideFilter::Any,
+                        with_signatures: sigs,
+                        allow_partial: true,
+                        after_hour: None,
+                        with_market: false,
+                        with_events: false,
+                        with_order: false,
+                        with_tx: false,
+                    };
+                    start.wait();
+                    let t = Instant::now();
+                    let (mut hours, mut ops) = (0, 0);
+                    let mut digest = sha2::Sha256::new();
+                    while let Some(b) = reader.read_hour(&r).unwrap() {
+                        digest.update(serde_json::to_vec(&b).unwrap());
+                        r.after_hour = Some(b.hour);
+                        hours += 1;
+                        ops += b.len;
+                    }
+                    let hash: String = digest
+                        .finalize()
+                        .iter()
+                        .take(12)
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    (
+                        format!("{scope:?}"),
+                        hours,
+                        ops,
+                        t.elapsed().as_secs_f64() * 1000.0,
+                        hash,
+                    )
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let total = t.elapsed().as_secs_f64() * 1000.0;
+    for (scope, hours, ops, ms, hash) in &out {
+        println!(
+            "{}",
+            json!({"scope": scope, "hours": hours, "ops": ops, "ms": (ms * 10.0).round() / 10.0, "sha": hash})
+        );
+    }
+    println!(
+        "{}",
+        json!({"readers": out.len(), "total_ms": (total * 10.0).round() / 10.0})
+    );
+    Ok(())
+}
