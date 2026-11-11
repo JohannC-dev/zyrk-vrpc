@@ -1,7 +1,8 @@
 //! Several guests reading whole windows at once through one reader, as the
 //! isolate threads of a sandbox process do: one thread per scope, each
 //! reading its window hour by hour (`read_hour` + `after_hour`). Prints, per
-//! scope, the time, hours, operations and a SHA-256 of every batch returned
+//! scope, the time, the CPU time of the reading thread (what `read_ms`
+//! charges), hours, operations and a SHA-256 of every batch returned
 //! (serialized), so two builds can be compared byte for byte.
 //!
 //!   cargo run --release -p history-columns --example concurrent_cost -- \
@@ -15,6 +16,17 @@ use history_columns::{ColumnsReader, Live};
 use serde_json::json;
 use sha2::Digest;
 use std::{path::Path, sync::Barrier, time::Instant};
+
+/// CPU time of the calling thread, ms.
+fn thread_cpu_ms() -> f64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: valid out pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1e6
+}
 
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
@@ -53,6 +65,7 @@ fn main() -> Result<()> {
                     };
                     start.wait();
                     let t = Instant::now();
+                    let cpu = thread_cpu_ms();
                     let (mut hours, mut ops) = (0, 0);
                     let mut digest = sha2::Sha256::new();
                     while let Some(b) = reader.read_hour(&r).unwrap() {
@@ -72,6 +85,7 @@ fn main() -> Result<()> {
                         hours,
                         ops,
                         t.elapsed().as_secs_f64() * 1000.0,
+                        thread_cpu_ms() - cpu,
                         hash,
                     )
                 })
@@ -80,10 +94,11 @@ fn main() -> Result<()> {
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
     let total = t.elapsed().as_secs_f64() * 1000.0;
-    for (scope, hours, ops, ms, hash) in &out {
+    for (scope, hours, ops, ms, cpu, hash) in &out {
         println!(
             "{}",
-            json!({"scope": scope, "hours": hours, "ops": ops, "ms": (ms * 10.0).round() / 10.0, "sha": hash})
+            json!({"scope": scope, "hours": hours, "ops": ops, "ms": (ms * 10.0).round() / 10.0,
+                "cpu_ms": (cpu * 10.0).round() / 10.0, "sha": hash})
         );
     }
     println!(

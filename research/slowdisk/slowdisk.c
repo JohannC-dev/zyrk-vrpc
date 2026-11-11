@@ -122,7 +122,13 @@ static void blocking_begin(int fd, off_t off, size_t bytes) {
     atomic_fetch_add(&by_level[level < LEVELS ? level : LEVELS - 1], 1);
     int kind = kind_of(fd);
     atomic_fetch_add(&by_kind[kind], 1);
-    if (trace) fprintf(stderr, "SLOWDISK_TRACE %s %ld %zu %d\n", kind_names[kind], (long)off, bytes, level);
+    if (trace) {
+        char link[64], path[512] = "?";
+        snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+        ssize_t n = readlink(link, path, sizeof path - 1);
+        if (n > 0) path[n] = 0;
+        fprintf(stderr, "SLOWDISK_TRACE %s %ld %zu %d %s\n", kind_names[kind], (long)off, bytes, level, path);
+    }
     atomic_fetch_add(&bytes_blocking, (long)bytes);
     sleep_us(delay_us);
 }
