@@ -5,8 +5,8 @@
 //! file is missing or stale) and on open live hours.
 mod support;
 use anyhow::Result;
-use funrun_proto::columns::{BatchSource, HistoryReader, Scope, SideFilter};
-use history_columns::{ColumnsReader, Live};
+use funrun_proto::columns::{BatchSource, HistoryReader, HourBatch, ReadError, Scope, SideFilter};
+use history_columns::{ColumnsReader, Live, ReadOptions};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 use support::*;
@@ -254,6 +254,60 @@ fn compare_all(
     Ok(with_trades)
 }
 
+/// Options that read each hour on its own, as before window plans.
+fn per_hour() -> ReadOptions {
+    ReadOptions {
+        window_plan: false,
+        index_prefetch: false,
+    }
+}
+
+/// Batches serialized (byte for byte; `HourBatch == HourBatch` is false on
+/// a NaN), or the error.
+fn exact(r: Result<Vec<HourBatch>, ReadError>) -> Result<Vec<String>, ReadError> {
+    r.map(|bs| {
+        bs.iter()
+            .map(|b| serde_json::to_string(b).unwrap())
+            .collect()
+    })
+}
+
+/// Every read (scope, side, window, partial mode, market fields) of a reader
+/// with the default options equals, batch for batch and error for error,
+/// the one of a reader planning each hour alone. Returns the reads compared
+/// that had batches.
+fn same_as_per_hour(
+    dir: &std::path::Path,
+    open: Option<&Arc<OpenHours>>,
+    signatures: bool,
+) -> Result<usize> {
+    let live = || match open {
+        Some(o) => Live::Shared(o.clone()),
+        None => Live::Off,
+    };
+    let planned = ColumnsReader::open(dir, live())?.with_options(ReadOptions::default());
+    let alone = ColumnsReader::open(dir, live())?.with_options(per_hour());
+    let mut with_batches = 0;
+    for scope in scopes() {
+        for side in [SideFilter::Any, SideFilter::Sell] {
+            for (since, until) in windows() {
+                for (partial, market) in [(false, false), (true, false), (true, true)] {
+                    let mut r = request(&scope, side, since, until, partial, signatures);
+                    r.with_market = market;
+                    let got = exact(batches(&planned, r.clone()));
+                    assert_eq!(
+                        got,
+                        exact(batches(&alone, r)),
+                        "{scope:?} {side:?} [{since}, {until}) partial={partial} market={market}"
+                    );
+                    with_batches += got.is_ok_and(|b| !b.is_empty()) as usize;
+                }
+            }
+        }
+    }
+    Ok(with_batches)
+}
+
 #[test]
 fn sealed_hours_through_the_wallet_file_and_the_block_scan() -> Result<()> {
     for (block_rows, width) in [(7, 64), (1, 64), (64, 0)] {
@@ -268,10 +322,12 @@ fn sealed_hours_through_the_wallet_file_and_the_block_scan() -> Result<()> {
         assert!(wf.lookup(alice)?.unwrap().copy.is_none());
         drop(s);
         assert!(compare_all(dir, None, width == 64)? > 50);
+        assert!(same_as_per_hour(dir, None, width == 64)? > 50);
         // No wallet file for one hour: wallets scan its blocks.
         let name = token_history::thp2::hour_name((H0 + 1) * H);
         std::fs::remove_file(dir.join("hours").join(name).join("wallets.t2"))?;
         assert!(compare_all(dir, None, width == 64)? > 50);
+        assert!(same_as_per_hour(dir, None, width == 64)? > 50);
     }
     Ok(())
 }
@@ -282,6 +338,7 @@ fn open_live_hour_after_sealed_hours() -> Result<()> {
     let dir = built.dir.path();
     let open = with_open_hour(dir)?;
     assert!(compare_all(dir, Some(&open), true)? > 50);
+    assert!(same_as_per_hour(dir, Some(&open), true)? > 50);
     let reader = ColumnsReader::open(dir, Live::Shared(open))?;
     let bs = batches(
         &reader,
@@ -582,5 +639,144 @@ fn sparse_row_layouts_fall_back_to_the_full_decode() -> Result<()> {
     )]);
     assert!(token_history::packed2::project(&raw, None, &ONE).is_err());
     assert!(compare_all(dir, None, true)? > 50);
+    Ok(())
+}
+
+/// `history2 recompress` of `hour` in place: a new blocks file (other
+/// offsets, other lengths, blocks in another order), its rows and the hour's
+/// `blocks_file` in one transaction, then the old file removed. With
+/// `receipt`, a repair: the hour's revision changes too (its `wallets.t2`
+/// is then stale).
+fn rewrite_hour(dir: &std::path::Path, hour: i64, receipt: Option<&str>) -> Result<()> {
+    let db = rusqlite::Connection::open(dir.join("index.sqlite"))?;
+    let (name, old): (String, String) = db.query_row(
+        "SELECT name,blocks_file FROM hours WHERE hour=?1",
+        [hour],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let hdir = dir.join("hours").join(&name);
+    let data = std::fs::read(hdir.join(&old))?;
+    let mut blocks: Vec<(u32, u64, u64)> = db
+        .prepare("SELECT id,offset,length FROM blocks WHERE hour=?1 ORDER BY id DESC")?
+        .query_map([hour], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut out = b"recompressed".to_vec();
+    let new = format!("blocks-z19-{}.t2", receipt.unwrap_or("r"));
+    let tx = db.unchecked_transaction()?;
+    for (id, offset, length) in blocks.drain(..) {
+        let raw = zstd::stream::decode_all(&data[offset as usize..(offset + length) as usize])?;
+        let c = zstd::bulk::compress(&raw, 19)?;
+        tx.execute(
+            "UPDATE blocks SET offset=?3,length=?4 WHERE hour=?1 AND id=?2",
+            rusqlite::params![hour, id, out.len(), c.len()],
+        )?;
+        out.extend(c);
+    }
+    std::fs::write(hdir.join(&new), out)?;
+    tx.execute(
+        "UPDATE hours SET blocks_file=?2, receipt=coalesce(?3, receipt) WHERE hour=?1",
+        rusqlite::params![hour, new, receipt],
+    )?;
+    tx.commit()?;
+    std::fs::remove_file(hdir.join(old))?;
+    Ok(())
+}
+
+/// A repair that drops block `block` of `hour` from the index (its rows,
+/// the postings that name it, a new receipt), the files left as they are:
+/// a plan made before still finds every file it names.
+fn drop_block(dir: &std::path::Path, hour: i64, block: u32) -> Result<()> {
+    let db = rusqlite::Connection::open(dir.join("index.sqlite"))?;
+    let tx = db.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM blocks WHERE hour=?1 AND id=?2",
+        rusqlite::params![hour, block],
+    )?;
+    tx.execute(
+        "UPDATE hours SET blocks=blocks-1, receipt='dropped' WHERE hour=?1",
+        [hour],
+    )?;
+    let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24));
+    let rows: Vec<(i64, Vec<u8>)> = tx
+        .prepare("SELECT mint,blocks FROM token_days WHERE day=?1 AND hod=?2")?
+        .query_map([day, hod], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (mint, blob) in rows {
+        let mut kept = Vec::new();
+        for e in token_history::thp2::parse_entries(&blob, 4)? {
+            if e[1] != block as u64 {
+                for x in e {
+                    token_history::packed2::uint(&mut kept, x as u128);
+                }
+            }
+        }
+        tx.execute(
+            "UPDATE token_days SET blocks=?4 WHERE mint=?1 AND day=?2 AND hod=?3",
+            rusqlite::params![mint, day, hod, kept],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Retention of `hour`: its rows removed in one transaction, then its files.
+fn remove_hour(dir: &std::path::Path, hour: i64) -> Result<()> {
+    let db = rusqlite::Connection::open(dir.join("index.sqlite"))?;
+    let name: String =
+        db.query_row("SELECT name FROM hours WHERE hour=?1", [hour], |r| r.get(0))?;
+    let tx = db.unchecked_transaction()?;
+    tx.execute("DELETE FROM hours WHERE hour=?1", [hour])?;
+    tx.execute("DELETE FROM blocks WHERE hour=?1", [hour])?;
+    tx.execute(
+        "DELETE FROM token_days WHERE day=?1 AND hod=?2",
+        [hour.div_euclid(24), hour.rem_euclid(24)],
+    )?;
+    tx.commit()?;
+    std::fs::remove_dir_all(dir.join("hours").join(name))?;
+    Ok(())
+}
+
+#[test]
+fn an_index_changed_between_two_calls_is_read_as_changed() -> Result<()> {
+    type Change = fn(&std::path::Path) -> Result<()>;
+    let changes: [(&str, Change); 6] = [
+        ("block 0 dropped", |d| drop_block(d, H0 + 2, 0)),
+        ("block 3 dropped", |d| drop_block(d, H0 + 2, 3)),
+        ("recompressed", |d| rewrite_hour(d, H0 + 2, None)),
+        ("repaired", |d| rewrite_hour(d, H0 + 2, Some("repaired"))),
+        ("removed", |d| remove_hour(d, H0 + 2)),
+        ("recompressed earlier hour", |d| rewrite_hour(d, H0, None)),
+    ];
+    let mut planned_reads = 0;
+    for (what, change) in changes {
+        for scope in scopes() {
+            let built = build(&sealed_hours(), 7, 64)?;
+            let dir = built.dir.path();
+            let reader = ColumnsReader::open(dir, Live::Off)?.with_options(ReadOptions::default());
+            let mut r = request(&scope, SideFilter::Any, H0 * H, (H0 + 3) * H, true, true);
+            // Two hours read: the plan of the second covers the third.
+            let mut first = Vec::new();
+            while first.len() < 2 {
+                let Some(b) = reader.read_hour(&r).unwrap() else {
+                    break;
+                };
+                r.after_hour = Some(b.hour);
+                first.push(b);
+            }
+            planned_reads += (first.len() == 2) as usize;
+            change(dir)?;
+            let rest = exact(batches(&reader, r.clone()));
+            let alone = ColumnsReader::open(dir, Live::Off)?.with_options(per_hour());
+            assert_eq!(rest, exact(batches(&alone, r.clone())), "{what}, {scope:?}");
+            // And a read of the whole window, by both, after the change.
+            r.after_hour = None;
+            assert_eq!(
+                exact(batches(&reader, r.clone())),
+                exact(batches(&alone, r)),
+                "{what}, {scope:?}, again"
+            );
+        }
+    }
+    assert!(planned_reads >= 16, "{planned_reads}");
     Ok(())
 }

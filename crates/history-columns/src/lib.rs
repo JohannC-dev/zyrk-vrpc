@@ -41,6 +41,7 @@ use token_history::{
 };
 
 mod batch;
+mod btree;
 pub mod export;
 #[doc(hidden)]
 pub mod profile;
@@ -106,12 +107,74 @@ struct Conn {
     /// A token's postings of the last plan, reused by the next `read_hour`
     /// calls (and their hours' plans) while the index did not change.
     postings: Option<sealed::TokenPostings>,
+    /// The block plan of the window last read ([`ReadOptions::window_plan`]).
+    window: Option<sealed::WindowPlan>,
+    /// `index.sqlite` (the file of `store.db`), read to prefetch index pages
+    /// ([`ReadOptions::index_prefetch`]).
+    index: Option<std::fs::File>,
+    /// Root page and page size of table `blocks`, as of the plan's version.
+    tree: Option<sealed::Tree>,
+    /// What the last plan read of the index for its window, reused by the
+    /// next `read_hour` calls while the index did not change
+    /// ([`ReadOptions::window_plan`]).
+    cached: Cached,
+}
+
+/// Index reads kept by a connection, each as of index version `.0`.
+#[derive(Default)]
+struct Cached {
+    /// Dictionary id of a key.
+    key: Option<(i64, String, Option<u32>)>,
+    /// `query::stored_gaps` of a window `(since, until)`.
+    gaps: Option<(i64, (i64, i64), Vec<Value>)>,
+}
+
+/// What a reader does beyond reading each hour on its own. Every part can
+/// be turned off; [`ReadOptions::from_env`] reads the switches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOptions {
+    /// Plan the sealed hours of a window once (their `hours` rows, a
+    /// token's block locations: one query per table) and reuse it, with the
+    /// key's id and the window's stored gaps, while `PRAGMA data_version`
+    /// does not change. Off: each hour planned by its own queries.
+    /// `TOKEN_HISTORY_WINDOW_PLAN=off`.
+    pub window_plan: bool,
+    /// Before the index lookups of a window's blocks (or of a wallet's
+    /// blocks in an hour), read the `blocks` B-tree pages they will visit,
+    /// overlapped, instead of letting SQLite wait on them one by one.
+    /// A hint only (SQLite still reads them). `TOKEN_HISTORY_INDEX_PREFETCH=off`.
+    pub index_prefetch: bool,
+}
+
+impl Default for ReadOptions {
+    fn default() -> Self {
+        ReadOptions {
+            window_plan: true,
+            index_prefetch: true,
+        }
+    }
+}
+
+/// Whether switch `name` is off (`off`, `0` or `false`).
+fn off(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false"))
+}
+
+impl ReadOptions {
+    /// The defaults, with the environment's switches applied.
+    pub fn from_env() -> Self {
+        ReadOptions {
+            window_plan: !off("TOKEN_HISTORY_WINDOW_PLAN"),
+            index_prefetch: !off("TOKEN_HISTORY_INDEX_PREFETCH"),
+        }
+    }
 }
 
 pub struct ColumnsReader {
     dir: PathBuf,
     open: Option<Index>,
     pool: Mutex<Vec<Conn>>,
+    options: ReadOptions,
     _ticker: Option<Ticker>,
 }
 
@@ -151,27 +214,64 @@ impl ColumnsReader {
             dir: dir.to_owned(),
             open,
             pool: Mutex::new(Vec::new()),
+            options: ReadOptions::from_env(),
             _ticker: ticker,
         };
         // Fail early on a directory that is not a THP2 store.
-        let c = reader.conn()?;
+        let c = reader.conn(None)?;
         reader.give(c);
         Ok(reader)
     }
 
-    fn conn(&self) -> Result<Conn> {
+    /// This reader with `options` instead of [`ReadOptions::from_env`].
+    pub fn with_options(mut self, options: ReadOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    pub fn options(&self) -> &ReadOptions {
+        &self.options
+    }
+
+    /// A pooled connection (a new one when none fits): preferably one whose
+    /// last read was of `key`, which keeps that read's plan.
+    fn conn(&self, key: Option<&str>) -> Result<Conn> {
         // A connection to an index replaced since (`history2 drop-wallet-tables`)
         // would never see new hours.
         let ino = Store::index_inode(&self.dir)?;
-        while let Some(c) = self.pool.lock().unwrap().pop() {
-            if c.store.index_ino == ino {
+        {
+            let mut pool = self.pool.lock().unwrap();
+            pool.retain(|c| c.store.index_ino == ino);
+            let same = key.and_then(|k| {
+                pool.iter()
+                    .rposition(|c| c.cached.key.as_ref().is_some_and(|(_, kk, _)| kk == k))
+            });
+            if let Some(i) = same {
+                return Ok(pool.remove(i));
+            }
+            if let Some(c) = pool.pop() {
                 return Ok(c);
             }
         }
+        #[allow(unused_mut)]
+        let mut store = Store::open(&self.dir)?;
+        #[cfg(feature = "profile")]
+        store.db.trace(Some(profile::sql));
+        // The same file as the connection's (the index can be replaced by a rename).
+        let index = std::fs::File::open(self.dir.join("index.sqlite"))
+            .ok()
+            .filter(|f| {
+                use std::os::unix::fs::MetadataExt;
+                f.metadata().is_ok_and(|m| m.ino() == store.index_ino)
+            });
         Ok(Conn {
-            store: Store::open(&self.dir)?,
+            store,
             version: None,
             postings: None,
+            window: None,
+            index,
+            tree: None,
+            cached: Cached::default(),
         })
     }
     fn give(&self, c: Conn) {
@@ -231,7 +331,7 @@ impl ColumnsReader {
             order: r.with_order,
             tx: r.with_tx,
         };
-        let mut c = self.conn().map_err(read_error)?;
+        let mut c = self.conn(Some(key)).map_err(read_error)?;
         let out = self.read_with(&mut c, &t, r, stop);
         // A connection whose read failed for a storage reason is not reused.
         if out.as_ref().is_ok()
@@ -252,7 +352,12 @@ impl ColumnsReader {
         stop: Option<(u32, std::time::Instant)>,
     ) -> Result<ExportRead, ReadError> {
         let t0 = std::time::Instant::now();
-        let plan = self.plan(c, t).map_err(read_error)?;
+        let (first, last) = (
+            t.since.div_euclid(HOUR) - 1,
+            (t.until - 1).div_euclid(HOUR) + 1,
+        );
+        let first = first.max(r.after_hour.map_or(i64::MIN, |a| a.saturating_add(1)));
+        let plan = self.plan(c, t, (first, last)).map_err(read_error)?;
         let done = |batch, skipped_times, resume_after, coverage| ExportRead {
             batch,
             skipped_times,
@@ -261,10 +366,6 @@ impl ColumnsReader {
         };
         profile::add(0, t0);
         require(&plan.coverage, r.allow_partial)?;
-        let (first, last) = (
-            t.since.div_euclid(HOUR) - 1,
-            (t.until - 1).div_euclid(HOUR) + 1,
-        );
         // Sealed hours win over a journal still lingering after its seal.
         let mut sources: BTreeMap<i64, BatchSource> = BTreeMap::new();
         for h in &plan.sealed {
@@ -273,7 +374,6 @@ impl ColumnsReader {
         for h in &plan.live.hours {
             sources.entry(*h).or_insert(BatchSource::Live);
         }
-        let first = first.max(r.after_hour.map_or(i64::MIN, |a| a.saturating_add(1)));
         if first > last {
             return Ok(done(None, Vec::new(), None, plan.coverage));
         }
@@ -335,10 +435,11 @@ impl ColumnsReader {
         Ok(done(None, Vec::new(), None, plan.coverage))
     }
 
-    /// One short read transaction: hour list, coverage, postings, table readiness.
-    fn plan(&self, c: &mut Conn, t: &Target) -> Result<Plan> {
+    /// One short read transaction: hour list, coverage, postings, table
+    /// readiness; and the window's block plan from hour `scan.0` to `scan.1`.
+    fn plan(&self, c: &mut Conn, t: &Target, scan: (i64, i64)) -> Result<Plan> {
         c.store.db.execute_batch("BEGIN")?;
-        let plan = self.plan_in(c, t);
+        let plan = self.plan_in(c, t, scan);
         let end = c
             .store
             .db
@@ -348,7 +449,7 @@ impl ColumnsReader {
         Ok(plan)
     }
 
-    fn plan_in(&self, c: &mut Conn, t: &Target) -> Result<Plan> {
+    fn plan_in(&self, c: &mut Conn, t: &Target, scan: (i64, i64)) -> Result<Plan> {
         let version: i64 = c
             .store
             .db
@@ -359,14 +460,39 @@ impl ColumnsReader {
             profile::add(1, t0);
             c.version = Some(version);
         }
+        let keep = self.options.window_plan;
+        if !keep {
+            c.cached = Cached::default();
+            c.window = None;
+        }
         let s = &c.store;
         let live = self
             .open
             .as_ref()
             .map(|o| o.curves().coverage(&s.hours))
             .unwrap_or_default();
-        let coverage = query::coverage_live(s, &live, t.since, t.until)?;
-        let id = s.id(t.key)?;
+        let window = (t.since, t.until);
+        let gaps = match &c.cached.gaps {
+            Some((v, w, g)) if (*v, *w) == (version, window) => g.clone(),
+            _ => {
+                let g = query::stored_gaps(s, t.since, t.until)?;
+                if keep {
+                    c.cached.gaps = Some((version, window, g.clone()));
+                }
+                g
+            }
+        };
+        let coverage = query::coverage_with_gaps(s, &live, t.since, t.until, gaps)?;
+        let id = match &c.cached.key {
+            Some((v, k, id)) if *v == version && k == t.key => *id,
+            _ => {
+                let id = s.id(t.key)?;
+                if keep {
+                    c.cached.key = Some((version, t.key.to_owned(), id));
+                }
+                id
+            }
+        };
         let mut sealed = BTreeSet::new();
         // Same days around the window as `query::page`: a token's hours from
         // its postings, a wallet's are every stored hour (probed in `wallets.t2`).
@@ -390,6 +516,48 @@ impl ColumnsReader {
                 sealed.extend(c.postings.as_ref().unwrap().hours.keys());
                 // Rows written ahead of their hour's publication.
                 sealed.retain(|h| s.hours.contains_key(h));
+            }
+            if self.options.index_prefetch {
+                if c.tree.as_ref().is_none_or(|tr| tr.version != version) {
+                    c.tree = sealed::Tree::read(&s.db, version)?;
+                }
+            } else {
+                c.tree = None;
+            }
+            // Nothing to scan (resumed after the window's end): nothing to plan.
+            if keep
+                && scan.0 <= scan.1
+                && !c
+                    .window
+                    .as_ref()
+                    .is_some_and(|w| w.covers(version, id, t.wallet, scan.0))
+            {
+                // A token's hours are planned a span at a time, doubling as the
+                // read goes on (a read of one hour plans one); a wallet's rows,
+                // one query whatever the span, at once.
+                let span = match &c.window {
+                    _ if t.wallet => usize::MAX,
+                    Some(w) if w.follows(version, id, t.wallet, scan.0) => w.span() * 2,
+                    _ => 1,
+                };
+                let all: Vec<i64> = sealed.range(scan.0..=scan.1).copied().collect();
+                let hours = &all[..all.len().min(span)];
+                // Up to the scan's end when every sealed hour of it is planned.
+                let end = match hours.last() {
+                    Some(&h) if hours.len() < all.len() => h,
+                    _ => scan.1,
+                };
+                let tree = c.index.as_ref().zip(c.tree.as_ref());
+                c.window = sealed::WindowPlan::read(
+                    &s.db,
+                    version,
+                    id,
+                    t.wallet,
+                    (scan.0, end),
+                    hours,
+                    c.postings.as_ref(),
+                    tree,
+                )?;
             }
         }
         Ok(Plan {
