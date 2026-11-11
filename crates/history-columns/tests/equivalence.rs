@@ -17,6 +17,7 @@ use token_history::{
         query::{self, now_ms},
     },
     thp2::Store,
+    wallet_day_index as wallet_days,
 };
 
 /// Far from now, so coverage does not depend on the clock (unmanaged store).
@@ -259,6 +260,7 @@ fn per_hour() -> ReadOptions {
     ReadOptions {
         window_plan: false,
         index_prefetch: false,
+        wallet_days: false,
         read_ahead: None,
     }
 }
@@ -779,5 +781,454 @@ fn an_index_changed_between_two_calls_is_read_as_changed() -> Result<()> {
         }
     }
     assert!(planned_reads >= 16, "{planned_reads}");
+    Ok(())
+}
+
+// ---------- per-day wallet indexes (`days/<day>/wallets.idx`) ----------
+
+/// A complete day: hours `DAY * 24 ..` (24), with hours of the day before
+/// and after (partial days).
+const DAY: i64 = H0 / 24 + 1;
+const FIRST: i64 = DAY * 24 - 4;
+const LAST: i64 = (DAY + 1) * 24 + 3;
+
+fn carol() -> String {
+    address("wallet", 3)
+}
+fn dave() -> String {
+    address("wallet", 4)
+}
+
+/// Rows of an hour around [`DAY`]: the bot trades every hour, alice every
+/// fifth hour of a day (with rejected operations), bob in two hours, carol
+/// only before [`DAY`], dave in every hour of [`DAY`] only.
+fn day_rows(h: i64) -> Vec<Value> {
+    let hod = h.rem_euclid(24);
+    let (bot, alice, bob, carol, dave) = (bot(), alice(), bob(), carol(), dave());
+    let mut rows = Vec::new();
+    for i in 0..10u64 {
+        let ts = h * H + i as i64 * 5 * MIN + 700;
+        let m = mint(i % 3);
+        let mut ops: Vec<(&str, &str, &str, &str)> = vec![("sell", &bot, "300", "0.125")];
+        if hod % 5 == 0 && i % 3 == 0 {
+            ops.push(("buy", &alice, "20", "0.5"));
+        }
+        if hod % 5 == 0 && i == 4 {
+            // Not exact at 6 decimals: rejected, counted for alice.
+            ops.push(("buy", &alice, "1.0000001", "0.1"));
+        }
+        if (h == DAY * 24 + 10 || h == (DAY + 1) * 24 + 2) && i == 7 {
+            ops.push(("buy", &bob, "5", "0.000000001"));
+        }
+        if h < DAY * 24 && i == 2 {
+            ops.push(("sell", &carol, "7.5", "0.2"));
+        }
+        if h.div_euclid(24) == DAY && i == 5 {
+            ops.push(("buy", &dave, "1000.5", "1.25"));
+        }
+        let mut r = trade(&m, ts, h as u64 * 100 + i, &ops);
+        if i % 2 == 1 {
+            r["txSigner"] = address("router", 0).into();
+        }
+        rows.push(r);
+    }
+    if h == DAY * 24 + 5 {
+        rows.extend(odd_rows(h));
+    }
+    rows
+}
+
+struct DayStore {
+    built: Built,
+}
+
+impl DayStore {
+    fn new() -> Result<DayStore> {
+        let hours: BTreeMap<i64, Vec<Value>> = (FIRST..=LAST).map(|h| (h, day_rows(h))).collect();
+        let built = build(&hours, 4, 64)?;
+        // An incomplete hour of DAY where alice is absent.
+        gap(
+            built.dir.path(),
+            (DAY * 24 + 7) * H + 10 * MIN,
+            (DAY * 24 + 7) * H + 20 * MIN,
+        )?;
+        let s = DayStore { built };
+        s.index()?;
+        Ok(s)
+    }
+    fn dir(&self) -> &std::path::Path {
+        self.built.dir.path()
+    }
+    /// Builds the indexes: DAY complete, the days around it partial.
+    fn index(&self) -> Result<()> {
+        let db = rusqlite::Connection::open(self.dir().join("index.sqlite"))?;
+        let full = wallet_days::build(self.dir(), &db, DAY, false)?.unwrap();
+        assert_eq!((full.hours, full.partial), (24, false));
+        for d in [DAY - 1, DAY + 1] {
+            assert!(matches!(
+                wallet_days::build(self.dir(), &db, d, false)?,
+                Err(wallet_days::Skipped::Incomplete(4))
+            ));
+            let b = wallet_days::build(self.dir(), &db, d, true)?.unwrap();
+            assert_eq!((b.hours, b.partial), (4, true));
+        }
+        Ok(())
+    }
+    fn index_path(&self, day: i64) -> std::path::PathBuf {
+        wallet_days::path(self.dir(), day)
+    }
+}
+
+fn day_scopes() -> Vec<Scope> {
+    vec![
+        Scope::Wallet(bot()),
+        Scope::Wallet(alice()),
+        Scope::Wallet(bob()),
+        Scope::Wallet(carol()),
+        Scope::Wallet(dave()),
+        Scope::Wallet(address("wallet", 99)),
+        Scope::Token(mint(0)),
+    ]
+}
+
+fn day_windows() -> Vec<(i64, i64)> {
+    vec![
+        (FIRST * H, (LAST + 1) * H),
+        ((DAY * 24 + 3) * H + 10 * MIN, (DAY * 24 + 16) * H),
+        // Across the end of DAY.
+        (
+            (DAY * 24 + 23) * H + 30 * MIN,
+            (DAY + 1) * 24 * H + 30 * MIN,
+        ),
+        // Across its start.
+        ((DAY * 24 - 1) * H, (DAY * 24 + 1) * H),
+        // The partial day after.
+        ((DAY + 1) * 24 * H, (LAST + 1) * H),
+        // The incomplete hour only.
+        ((DAY * 24 + 7) * H, (DAY * 24 + 8) * H),
+    ]
+}
+
+fn wallet_days_off() -> ReadOptions {
+    ReadOptions {
+        wallet_days: false,
+        ..ReadOptions::default()
+    }
+}
+
+/// Every read of [`day_scopes`] and [`day_windows`] equals, batch for batch
+/// and error for error, the one of a reader without day indexes, both
+/// with and without the window plan; read hour by hour (`after_hour`) and as
+/// an export (`resume_after`, skipped times). Returns the reads with batches.
+fn same_as_without_days(dir: &std::path::Path) -> Result<usize> {
+    let with = ColumnsReader::open(dir, Live::Off)?.with_options(ReadOptions::default());
+    let with_alone = ColumnsReader::open(dir, Live::Off)?.with_options(ReadOptions {
+        wallet_days: true,
+        ..per_hour()
+    });
+    let without = ColumnsReader::open(dir, Live::Off)?.with_options(per_hour());
+    let without_planned = ColumnsReader::open(dir, Live::Off)?.with_options(wallet_days_off());
+    let mut with_batches = 0;
+    for scope in day_scopes() {
+        for side in [SideFilter::Any, SideFilter::Sell] {
+            for (since, until) in day_windows() {
+                for (partial, market) in [(false, false), (true, false), (true, true)] {
+                    let mut r = request(&scope, side, since, until, partial, true);
+                    r.with_market = market;
+                    let want = exact(batches(&without, r.clone()));
+                    let what = format!("{scope:?} {side:?} [{since}, {until}) partial={partial}");
+                    assert_eq!(exact(batches(&with, r.clone())), want, "{what}");
+                    assert_eq!(exact(batches(&with_alone, r.clone())), want, "{what} alone");
+                    assert_eq!(
+                        exact(batches(&without_planned, r.clone())),
+                        want,
+                        "{what} planned"
+                    );
+                    with_batches += want.is_ok_and(|b| !b.is_empty()) as usize;
+                    for max in [1, 2, 5] {
+                        let mut r = r.clone();
+                        loop {
+                            let far =
+                                std::time::Instant::now() + std::time::Duration::from_secs(600);
+                            let a = with.read_export(&r, max, far);
+                            let b = without.read_export(&r, max, far);
+                            let key = |e: &Result<history_columns::ExportRead, ReadError>| {
+                                e.as_ref()
+                                    .map(|e| {
+                                        (
+                                            e.batch
+                                                .as_ref()
+                                                .map(|b| serde_json::to_string(b).unwrap()),
+                                            e.skipped_times.clone(),
+                                            e.resume_after,
+                                            e.coverage.to_string(),
+                                        )
+                                    })
+                                    .map_err(|e| e.code.clone())
+                            };
+                            assert_eq!(key(&a), key(&b), "{what} export max={max}");
+                            let Ok(e) = a else { break };
+                            match (e.batch, e.resume_after) {
+                                (Some(b), _) => r.after_hour = Some(b.hour),
+                                (None, Some(h)) => r.after_hour = Some(h),
+                                (None, None) => break,
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(with_batches)
+}
+
+/// Whether a read of `who` over DAY gets past an hour of DAY whose
+/// `wallets.t2` is replaced by garbage (the hour is then never opened):
+/// the original file is put back.
+fn skips_broken_hour(dir: &std::path::Path, who: &str, options: ReadOptions) -> Result<bool> {
+    let name = token_history::thp2::hour_name((DAY * 24 + 8) * H);
+    let p = dir
+        .join("hours")
+        .join(name)
+        .join(token_history::wallet_file::NAME);
+    let kept = std::fs::read(&p)?;
+    std::fs::write(&p, vec![7u8; 100])?;
+    let reader = ColumnsReader::open(dir, Live::Off)?.with_options(options);
+    let r = request(
+        &Scope::Wallet(who.to_owned()),
+        SideFilter::Any,
+        DAY * 24 * H,
+        (DAY + 1) * 24 * H,
+        true,
+        true,
+    );
+    let ok = batches(&reader, r).is_ok();
+    std::fs::write(&p, kept)?;
+    Ok(ok)
+}
+
+#[test]
+fn wallet_day_indexes_read_exactly_as_the_hours() -> Result<()> {
+    let s = DayStore::new()?;
+    let dir = s.dir();
+    // What the index holds: the hours of each wallet, nothing else.
+    let store = Store::open(dir)?;
+    let idx = wallet_days::DayIndex::open(dir, DAY)?.unwrap();
+    assert_eq!(idx.tables.covered, wallet_days::ALL_HOURS);
+    let id = |w: &str| store.id(w).unwrap().unwrap();
+    assert_eq!(idx.mask(id(&bot()))?, wallet_days::ALL_HOURS);
+    assert_eq!(idx.mask(id(&dave()))?, wallet_days::ALL_HOURS);
+    assert_eq!(idx.mask(id(&carol()))?, 0, "absent from the whole day");
+    assert_eq!(idx.mask(id(&bob()))?, 1 << 10);
+    assert_eq!(
+        idx.mask(id(&alice()))?,
+        (0..24).filter(|h| h % 5 == 0).map(|h| 1 << h).sum::<u32>()
+    );
+    let before = wallet_days::DayIndex::open(dir, DAY - 1)?.unwrap();
+    assert_eq!(before.tables.covered, 0xf << 20);
+    assert_eq!(before.mask(id(&carol()))?, 0xf << 20);
+    drop(store);
+    assert!(same_as_without_days(dir)? > 40);
+    // The hours where the index says a wallet is absent are not opened;
+    // without the index (or with it off) the broken hour fails the read.
+    assert!(skips_broken_hour(dir, &alice(), ReadOptions::default())?);
+    assert!(skips_broken_hour(dir, &carol(), ReadOptions::default())?);
+    assert!(skips_broken_hour(
+        dir,
+        &alice(),
+        ReadOptions {
+            wallet_days: true,
+            ..per_hour()
+        }
+    )?);
+    assert!(!skips_broken_hour(dir, &alice(), wallet_days_off())?);
+    assert!(!skips_broken_hour(dir, &bot(), ReadOptions::default())?);
+    assert!(!skips_broken_hour(dir, &dave(), ReadOptions::default())?);
+    Ok(())
+}
+
+/// Puts `bytes` at `at` (from the end when negative) of a file.
+fn patch(path: &std::path::Path, at: i64, bytes: &[u8]) -> Result<()> {
+    let mut d = std::fs::read(path)?;
+    let at = if at < 0 { d.len() as i64 + at } else { at } as usize;
+    d[at..at + bytes.len()].copy_from_slice(bytes);
+    std::fs::write(path, d)?;
+    Ok(())
+}
+
+#[test]
+fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
+    type Change = fn(&DayStore) -> Result<()>;
+    // (what, change, whether the index of DAY still serves hour 8)
+    let changes: [(&str, Change, bool); 12] = [
+        (
+            "missing",
+            |s| Ok(std::fs::remove_file(s.index_path(DAY))?),
+            false,
+        ),
+        (
+            "unknown version",
+            |s| patch(&s.index_path(DAY), -16, &9u32.to_le_bytes()),
+            false,
+        ),
+        (
+            "truncated",
+            |s| {
+                let p = s.index_path(DAY);
+                let len = std::fs::metadata(&p)?.len();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&p)?
+                    .set_len(len / 2)?;
+                Ok(())
+            },
+            false,
+        ),
+        (
+            "empty",
+            |s| Ok(std::fs::write(s.index_path(DAY), b"")?),
+            false,
+        ),
+        // A byte of the first chunk (zstd checksum).
+        (
+            "corrupt chunk",
+            |s| patch(&s.index_path(DAY), 20, &[0x5a, 0xa5]),
+            false,
+        ),
+        // A byte of the hour table (tables checksum).
+        (
+            "corrupt tables",
+            |s| {
+                patch(
+                    &s.index_path(DAY),
+                    -(wallet_days::FOOTER as i64) - 40,
+                    &[0xff],
+                )
+            },
+            false,
+        ),
+        (
+            "index of another day",
+            |s| Ok(std::fs::copy(s.index_path(DAY + 1), s.index_path(DAY)).map(|_| ())?),
+            false,
+        ),
+        // The repaired hour only goes the per-hour way.
+        (
+            "hour 8 repaired",
+            |s| rewrite_hour(s.dir(), DAY * 24 + 8, Some("repaired")),
+            false,
+        ),
+        (
+            "hour 3 repaired",
+            |s| rewrite_hour(s.dir(), DAY * 24 + 3, Some("repaired")),
+            true,
+        ),
+        (
+            "hour 9 removed",
+            |s| remove_hour(s.dir(), DAY * 24 + 9),
+            true,
+        ),
+        // Recompression keeps the hours' revisions: the index stays valid.
+        (
+            "hour 8 recompressed",
+            |s| rewrite_hour(s.dir(), DAY * 24 + 8, None),
+            true,
+        ),
+        (
+            "rebuilt after a repair",
+            |s| {
+                rewrite_hour(s.dir(), DAY * 24 + 8, Some("repaired"))?;
+                let db = rusqlite::Connection::open(s.dir().join("index.sqlite"))?;
+                token_history::wallet_file::build_from_blocks(
+                    &Store::open(s.dir())?,
+                    DAY * 24 + 8,
+                    1,
+                )?
+                .unwrap();
+                assert!(
+                    !s.index_path(DAY).exists(),
+                    "a rebuilt wallets.t2 drops the index"
+                );
+                wallet_days::build(s.dir(), &db, DAY, false)?.unwrap();
+                Ok(())
+            },
+            true,
+        ),
+    ];
+    for (what, change, serves) in changes {
+        let s = DayStore::new()?;
+        assert!(
+            skips_broken_hour(s.dir(), &alice(), ReadOptions::default())?,
+            "{what}"
+        );
+        change(&s)?;
+        assert!(same_as_without_days(s.dir())? > 30, "{what}");
+        assert_eq!(
+            skips_broken_hour(s.dir(), &alice(), ReadOptions::default())?,
+            serves,
+            "{what}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_day_index_changed_between_two_calls_is_checked_again() -> Result<()> {
+    type Change = fn(&DayStore) -> Result<()>;
+    let changes: [(&str, Change); 5] = [
+        ("index removed", |s| {
+            Ok(std::fs::remove_file(s.index_path(DAY))?)
+        }),
+        ("hour repaired", |s| {
+            rewrite_hour(s.dir(), DAY * 24 + 6, Some("repaired"))
+        }),
+        ("hour removed", |s| remove_hour(s.dir(), DAY * 24 + 6)),
+        ("index replaced", |s| {
+            std::fs::copy(s.index_path(DAY + 1), s.index_path(DAY))?;
+            Ok(())
+        }),
+        ("index rebuilt", |s| {
+            let db = rusqlite::Connection::open(s.dir().join("index.sqlite"))?;
+            rewrite_hour(s.dir(), DAY * 24 + 6, Some("repaired"))?;
+            token_history::wallet_file::build_from_blocks(&Store::open(s.dir())?, DAY * 24 + 6, 1)?;
+            wallet_days::build(s.dir(), &db, DAY, false)?.unwrap();
+            Ok(())
+        }),
+    ];
+    for (what, change) in changes {
+        for scope in day_scopes() {
+            let s = DayStore::new()?;
+            let dir = s.dir();
+            let reader = ColumnsReader::open(dir, Live::Off)?.with_options(ReadOptions::default());
+            let mut r = request(
+                &scope,
+                SideFilter::Any,
+                DAY * 24 * H,
+                (DAY + 1) * 24 * H,
+                true,
+                true,
+            );
+            // Two batches read, the day's index loaded.
+            for _ in 0..2 {
+                let Some(b) = reader.read_hour(&r).unwrap() else {
+                    break;
+                };
+                r.after_hour = Some(b.hour);
+            }
+            change(&s)?;
+            let alone = ColumnsReader::open(dir, Live::Off)?.with_options(per_hour());
+            assert_eq!(
+                exact(batches(&reader, r.clone())),
+                exact(batches(&alone, r.clone())),
+                "{what}, {scope:?}"
+            );
+            r.after_hour = None;
+            assert_eq!(
+                exact(batches(&reader, r.clone())),
+                exact(batches(&alone, r)),
+                "{what}, {scope:?}, again"
+            );
+        }
+    }
     Ok(())
 }

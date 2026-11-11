@@ -1,6 +1,6 @@
-# Chemin de lecture à froid : file de lecture, plan de fenêtre, lecture anticipée
+# Chemin de lecture à froid : file de lecture, plan de fenêtre, lecture anticipée, index des wallets par jour
 
-Trois optimisations du chemin `ColumnsReader::read_hour` (funrun) et de
+Quatre optimisations du chemin `ColumnsReader::read_hour` (funrun) et de
 `src/pread.rs`. Aucune ne change les données rendues (vérifié octet pour
 octet : `crates/history-columns/tests/equivalence.rs`, `tests/read_ahead.rs`,
 et l'empreinte SHA-256 des lots du banc `concurrent_cost` sur un vrai store).
@@ -17,6 +17,8 @@ Chacune a un interrupteur.
 | `TOKEN_HISTORY_READ_AHEAD` | on | `off` : pas de lecture anticipée des heures suivantes. |
 | `TOKEN_HISTORY_READ_AHEAD_HOURS` | 4 | Heures lues en avance au plus. |
 | `TOKEN_HISTORY_READ_AHEAD_MB` | 32 | Octets indiqués en avance au plus (Mo). |
+| `TOKEN_HISTORY_WALLET_DAYS` | on | `off` : un wallet ouvre chaque heure de la fenêtre, comme avant (l'index par jour n'est pas lu). |
+| `TOKEN_HISTORY_BUILD_WALLET_DAYS` | on | Collecteur (`history2 materialize`) : `off` : il ne construit plus les index par jour (ceux déjà là restent lus tant qu'ils sont à jour). |
 
 Les mêmes réglages existent en code : `ColumnsReader::with_options(ReadOptions { .. })`.
 
@@ -67,6 +69,71 @@ Les mêmes réglages existent en code : `ColumnsReader::with_options(ReadOptions
   connues qu'après décodage : pas lues en avance.
 - Seulement des `posix_fadvise(WILLNEED)` exécutés par les threads d'E/S :
   rien n'est décodé en avance ni compté dans `read_ms` à part le choix.
+
+## 4. Index des wallets par jour (`src/wallet_day_index.rs`, `days.rs`)
+
+Une lecture de wallet ouvrait chaque heure de la fenêtre (fin de
+`wallets.t2`, puis un morceau de répertoire : deux lectures disque qui
+s'attendent) pour apprendre, la plupart du temps, que le wallet n'y est pas.
+La lecture anticipée n'aide pas ces heures-là : elle ne part qu'après une
+heure rendue, et seulement pour les 4 suivantes.
+
+- Fichier `days/<AAAA-MM-JJ>/wallets.idx`, un par jour UTC : pour chaque
+  wallet du jour, les heures du jour où il a des entrées (masque de 24 bits),
+  par morceaux zstd de 4 096 wallets, une table des morceaux, puis, pour
+  chaque heure couverte, la `content_revision` de l'heure dont il a été tiré.
+  Pied de 64 octets : magie `THWD`, version, empreinte SHA-256 des tables.
+  Environ 0,8 Mo par jour (631 443 wallets sur un jour réel).
+- Lecture : la fin du fichier (tables, gardées par jour dans la connexion),
+  puis un morceau : deux lectures au plus. La première heure d'un jour lue par
+  un appel charge aussi les index des jours suivants de la fenêtre (32 au
+  plus) : leurs fins en un lot de lectures en parallèle, puis les morceaux du
+  wallet en un autre. Aucun fichier ne reste ouvert ; avant de répondre pour
+  une heure d'un jour, l'appel revérifie une fois le fichier de ce jour
+  (inode, taille, date).
+- Une heure est sautée, sans être ouverte, seulement si l'index couvre cette
+  heure à sa révision actuelle (la ligne `hours` du plan) et que le wallet n'y
+  a pas d'entrée. Elle rend alors exactement ce que rend la recherche dans
+  `wallets.t2` pour un wallet absent : un lot vide (même lot vide incomplet
+  sur un trou de collecte, même `after_hour`, `resume_after`, compteurs).
+- Tout autre cas repasse par le chemin par heure, pour l'heure ou pour le
+  jour, sans erreur : pas d'index, autre version, fichier tronqué ou abîmé,
+  heure non couverte, réparée, rescellée ou retirée depuis, erreur de lecture.
+- Lecture anticipée : les heures où l'index (déjà chargé) dit le wallet
+  absent ne sont plus indiquées ; les 4 heures lues en avance sont celles où
+  il est présent.
+- Ids : ceux de `wallets.t2` (positions dans `addrs.bin`, qui ne fait que
+  grandir ; l'élagage ne retire que les clés de mints et de pools). L'index
+  répond pour un id ce que répondent les répertoires dont il est tiré.
+
+Construction (lit les répertoires de `wallets.t2` seulement, jamais les
+blocs) :
+
+- Collecteur : après le scellement, quand rien n'attend (comme la
+  recompression), un fil à priorité basse (CPU et E/S), jamais attendu,
+  construit le jour complet (24 heures stockées, chacune avec un `wallets.t2`
+  à jour) le plus récent dont l'index manque ou n'est plus à jour. Un jour
+  vérifié n'est pas rouvert tant que les révisions de ses heures et le
+  fichier n'ont pas changé ; un essai sans résultat est retenté après 10 min.
+- À la main : `history2 build-wallet-days DIR [--workers N] [--force]
+  [--partial]`. `--partial` (mesures seulement) indexe aussi les heures d'un
+  jour incomplet, marqué partiel dans le fichier.
+- Écriture : fichier temporaire, `fsync`, renommage, `fsync` du dossier.
+- Coût mesuré : 1,7 s de CPU et ~167 Mo lus par jour (les 24 répertoires).
+
+Cycle de vie :
+
+- rétention (`prune_days`) : le dossier du jour part avec ses heures ;
+- `remove-hours`, et toute reconstruction d'un `wallets.t2` depuis les
+  blocs (`build-wallet-files`, `upgrade-hours`) : l'index du jour est retiré,
+  la maintenance le refait ;
+- réparation ou rescellement d'une heure : la révision change, l'index
+  n'est plus utilisé pour cette heure, la maintenance le refait ;
+- recompression : mêmes révisions, l'index reste valable.
+
+Sandbox : Landlock autorise déjà la lecture de tout le dossier THP2 (donc
+`days/`) ; aucun appel système nouveau (`openat`, `statx`, `pread64`,
+`preadv2(RWF_NOWAIT)` déjà permis).
 
 ## Mesures (store réel de 24 h, `research/slowdisk`)
 

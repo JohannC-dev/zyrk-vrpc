@@ -43,6 +43,7 @@ use token_history::{
 mod ahead;
 mod batch;
 mod btree;
+mod days;
 pub mod export;
 #[doc(hidden)]
 pub mod profile;
@@ -120,6 +121,8 @@ struct Conn {
     /// next `read_hour` calls while the index did not change
     /// ([`ReadOptions::window_plan`]).
     cached: Cached,
+    /// Per-day wallet indexes read so far ([`ReadOptions::wallet_days`]).
+    days: days::Days,
 }
 
 /// Index reads kept by a connection, each as of index version `.0`.
@@ -151,6 +154,11 @@ pub struct ReadOptions {
     /// read queue's I/O threads. `None`: off (`TOKEN_HISTORY_READ_AHEAD=off`).
     /// Needs `window_plan` for a token's blocks.
     pub read_ahead: Option<ReadAhead>,
+    /// A wallet read skips, without opening them, the hours where the day's
+    /// wallet index (`days/<day>/wallets.idx`, `token_history::wallet_day_index`)
+    /// says the wallet has no entry, when it is current for the hour; any
+    /// other hour is read the per-hour way. `TOKEN_HISTORY_WALLET_DAYS=off`.
+    pub wallet_days: bool,
 }
 
 impl Default for ReadOptions {
@@ -159,6 +167,7 @@ impl Default for ReadOptions {
             window_plan: true,
             index_prefetch: true,
             read_ahead: Some(ReadAhead::default()),
+            wallet_days: true,
         }
     }
 }
@@ -188,6 +197,7 @@ impl ReadOptions {
                 && read_ahead.hours > 0
                 && read_ahead.bytes > 0)
                 .then_some(read_ahead),
+            wallet_days: !off("TOKEN_HISTORY_WALLET_DAYS"),
         }
     }
 }
@@ -309,6 +319,7 @@ impl ColumnsReader {
             index,
             tree: None,
             cached: Cached::default(),
+            days: days::Days::default(),
         })
     }
     fn give(&self, c: Conn) {
@@ -404,6 +415,7 @@ impl ColumnsReader {
         mut ahead: Option<(&ReadAhead, &mut ahead::Streak)>,
     ) -> Result<ExportRead, ReadError> {
         let t0 = std::time::Instant::now();
+        c.days.next_call(t.wallet && self.options.wallet_days);
         let (first, last) = (
             t.since.div_euclid(HOUR) - 1,
             (t.until - 1).div_euclid(HOUR) + 1,

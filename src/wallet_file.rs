@@ -740,6 +740,23 @@ impl WalletFile {
         Ok(v)
     }
 
+    /// Every wallet of the hour, in id order: its directory chunks only
+    /// (postings skipped, no copy frame read). For `wallet_day_index`.
+    pub fn wallet_ids(&self) -> Result<Vec<u32>> {
+        let mut v = Vec::with_capacity(self.wallets.min(1 << 24) as usize);
+        for k in 0..self.chunks.len() {
+            self.walk(k, &mut |w, _| {
+                v.push(w);
+                Ok(false)
+            })?;
+        }
+        ensure!(
+            v.windows(2).all(|w| w[0] < w[1]) && v.len() as u64 == self.wallets,
+            "wallet file directory order"
+        );
+        Ok(v)
+    }
+
     /// The wallets of directory chunk `k` with their entries, in id order.
     fn chunk_postings(&self, k: usize) -> Result<Vec<(u32, Postings)>> {
         let mut v = Vec::new();
@@ -970,7 +987,13 @@ pub fn build_from_blocks(store: &Store, hour: i64, level: i32) -> Result<Option<
         let _ = fs::remove_file(&backup);
         let kept = fs::hard_link(&target, &backup).is_ok();
         let ours = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&tmp)?);
+        // A day index built from the file in place would no longer describe
+        // this one for certain (same revision, rebuilt directory): removed
+        // before the rename, and again after it (one built meanwhile from
+        // the old file).
+        crate::wallet_day_index::invalidate(store.directory(), hour);
         crate::thp2::rename_durable(&tmp, &target)?;
+        crate::wallet_day_index::invalidate(store.directory(), hour);
         if !current(store)? {
             // Replaced in between (a repair sealed it anew): put back what
             // was there, or at least never leave this stale file in place.
