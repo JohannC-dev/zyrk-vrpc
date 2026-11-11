@@ -263,7 +263,7 @@ mod tests {
         // A day's hour rows merged in hour order, as readers do.
         let mut curves = Curves::default();
         for raw in db
-            .prepare("SELECT curves FROM token_days ORDER BY day, hod")?
+            .prepare("SELECT curves FROM token_curves ORDER BY day, hod")?
             .query_map([], |r| r.get::<_, Vec<u8>>(0))?
         {
             curves.merge(Curves::decode(&raw?)?);

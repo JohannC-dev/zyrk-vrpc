@@ -373,10 +373,15 @@ fn volume_search_never_decodes_curves_of_tokens_inactive_around_the_window() -> 
     for x in [(HOUR % 24) as u128, 0, 0, 1] {
         token_history::packed2::uint(&mut blocks, x);
     }
-    rusqlite::Connection::open(dir.path().join("index.sqlite"))?.execute(
-        token_history::thp2::TOKEN_DAYS_INSERT,
-        rusqlite::params![999u32, HOUR / 24, HOUR % 24, blocks, vec![0xffu8; 16]],
+    let db = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
+    token_history::thp2::put_token_row(
+        &db,
+        token_history::thp2::TokenLayout::of(&db)?,
+        (999, HOUR / 24, HOUR % 24),
+        &blocks,
+        &[0xff; 16],
     )?;
+    drop(db);
     let s = Store::snapshot(dir.path())?;
     let window = |from: i64| {
         parse_query(&format!(
@@ -505,9 +510,12 @@ fn token_rows_written_ahead_of_their_hour_stay_invisible_until_published() -> Re
     for x in [((HOUR + 1) % 24) as u128, 0, 0, 1] {
         token_history::packed2::uint(&mut blocks, x);
     }
-    db.execute(
-        token_history::thp2::TOKEN_DAYS_INSERT,
-        rusqlite::params![mint, HOUR / 24, (HOUR + 1) % 24, blocks, vec![0xffu8; 16]],
+    token_history::thp2::put_token_row(
+        &db,
+        token_history::thp2::TokenLayout::of(&db)?,
+        (mint, HOUR / 24, (HOUR + 1) % 24),
+        &blocks,
+        &[0xff; 16],
     )?;
     let two_hours = parse_query(&format!(
         "since_ms={START}&until_ms={}&allow_partial=true",

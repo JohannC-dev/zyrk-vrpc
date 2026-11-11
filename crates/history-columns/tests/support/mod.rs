@@ -151,11 +151,9 @@ pub fn build(hours: &BTreeMap<i64, Vec<Value>>, block_rows: usize, width: usize)
             fs::write(hdir.join("sigs.bin"), sigs)?;
         }
     }
+    let layout = token_history::thp2::TokenLayout::of(&db)?;
     for ((mint, day, hod), (b, c)) in tokens {
-        db.execute(
-            token_history::thp2::TOKEN_DAYS_INSERT,
-            params![ids[&mint], day, hod, b, c.encode()?],
-        )?;
+        token_history::thp2::put_token_row(&db, layout, (ids[&mint], day, hod), &b, &c.encode()?)?;
     }
     // As `history2` seals them, then `build-wallet-files` would.
     let store = Store::open(root)?;
