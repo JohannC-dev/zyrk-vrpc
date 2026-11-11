@@ -111,9 +111,11 @@ pub fn build_wallet_files(dir: &Path, a: &Args) -> Result<()> {
     // A run killed before a commit left its new blocks file under its final
     // name: removed once stale (a recompression of the collector renames its
     // file just before committing, so a fresh one may be in flight).
+    // Temporary files too: the collector's startup sweep skips everything
+    // while this lock is held.
     let stale = remove_stale_blocks_files(&store)?;
     if stale > 0 {
-        eprintln!("{}", json!({"stale_blocks_files_removed": stale}));
+        eprintln!("{}", json!({"stale_files_removed": stale}));
     }
     let mut hours: Vec<i64> = store.hours.keys().copied().collect();
     hours.sort_unstable_by(|x, y| y.cmp(x));
@@ -999,9 +1001,17 @@ pub struct Swept {
     pub deferred: bool,
 }
 
-/// Removes, in every stored hour, the blocks files the index does not name
-/// and older than [`STALE_AFTER_MS`] (left by a rewrite killed before its
-/// commit), when the named one exists. Caller holds the `upgrade-hours` lock.
+/// Removes, in every stored hour, the leftovers of a killed run older than
+/// [`STALE_AFTER_MS`]: temporary files ([`is_temp`]), and the blocks files
+/// the index does not name (left by a rewrite killed before its commit) when
+/// the named one exists. Caller holds the `upgrade-hours` lock, so this also
+/// covers a collector startup sweep deferred by it ([`sweep_hours`]).
+///
+/// The age guard stays for both: `order-hours` and a sealing collector write
+/// temporary files without this lock, and only rewrites (recompression,
+/// `recompress`, `drop-wallet-tables`) are known to take it before writing a
+/// blocks file; a seal or repair of an hour is not shown to, so a fresh
+/// unnamed blocks file is not provably a leftover.
 fn remove_stale_blocks_files(store: &Store) -> Result<u64> {
     let mut removed = 0;
     let hours: Vec<(String, String)> = store
@@ -1010,25 +1020,32 @@ fn remove_stale_blocks_files(store: &Store) -> Result<u64> {
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (name, file) in hours {
-        let hdir = store.directory().join("hours").join(&name);
-        if !hdir.join(&file).exists() {
-            continue; // left to the collector's sweep (relocation)
-        }
-        let Ok(rd) = fs::read_dir(&hdir) else {
-            continue;
-        };
-        for e in rd.flatten() {
-            let n = e.file_name().to_string_lossy().into_owned();
-            if is_blocks_file(&n)
-                && n != file
-                && age_ms(&e.path()) >= STALE_AFTER_MS
-                && fs::remove_file(e.path()).is_ok()
-            {
-                removed += 1;
-            }
-        }
+        removed += remove_stale_in(&store.directory().join("hours").join(&name), &file);
     }
     Ok(removed)
+}
+
+/// [`remove_stale_blocks_files`] for one hour directory whose index row names
+/// `named`.
+fn remove_stale_in(hdir: &Path, named: &str) -> u64 {
+    let named_exists = hdir.join(named).exists();
+    let Ok(rd) = fs::read_dir(hdir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        let leftover = if is_temp(&n) {
+            e.file_type().is_ok_and(|t| t.is_file())
+        } else {
+            // Named one missing: left to the collector's sweep (relocation).
+            is_blocks_file(&n) && n != named && named_exists
+        };
+        if leftover && age_ms(&e.path()) >= STALE_AFTER_MS && fs::remove_file(e.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// The lock `upgrade-hours` holds for its whole run.
@@ -1512,5 +1529,48 @@ pub fn drop_wallet_tables_with(
             cleanup();
             Err(e)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_stale_in_takes_old_leftovers_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let h = dir.path();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+        let mk = |n: &str, aged: bool| -> Result<()> {
+            fs::write(h.join(n), b"x")?;
+            if aged {
+                File::options()
+                    .write(true)
+                    .open(h.join(n))?
+                    .set_modified(old)?;
+            }
+            Ok(())
+        };
+        mk("blocks.t2", true)?; // named by the index
+        mk("wallets.recompress.t2", true)?;
+        mk("order.t2.tmp", true)?;
+        mk("tx.t2.tmp", false)?; // fresh: may be in flight
+        mk("wallets.t2", true)?; // live
+        mk("blocks.cold.t2", true)?; // old rewrite, not named
+        mk("blocks.new.t2", false)?; // fresh, not named
+        assert_eq!(remove_stale_in(h, "blocks.t2"), 3);
+        let mut left: Vec<String> = fs::read_dir(h)?
+            .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        left.sort();
+        assert_eq!(
+            left,
+            ["blocks.new.t2", "blocks.t2", "tx.t2.tmp", "wallets.t2"]
+        );
+        // Named file missing: unnamed blocks files stay for relocation.
+        fs::remove_file(h.join("blocks.t2"))?;
+        mk("blocks.cold.t2", true)?;
+        assert_eq!(remove_stale_in(h, "blocks.t2"), 0);
+        Ok(())
     }
 }
