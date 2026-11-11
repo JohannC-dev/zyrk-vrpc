@@ -13,7 +13,8 @@
 //! Runs are written under `$TOKEN_API_REPLAY_DIR` (default the temporary
 //! directory) and deleted. `REPLAY_GROUP_BYTES=N` reads blocks N compressed
 //! bytes at a time instead of `thp2::BLOCK_GROUP_BYTES`; `REPLAY_ONLY=new`
-//! (or `old`) prepares one way only.
+//! (or `old`) prepares one way only. `REPLAY_PRINT_MINTS=1` prints the
+//! tokens `top:N` picks (to pass them by name to a cold run) and stops.
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{collections::HashMap, collections::HashSet, path::Path, time::Instant};
@@ -60,6 +61,12 @@ fn main() -> Result<()> {
             };
             let m = busiest(&mut s, hour, n)?;
             eprintln!("picked {} tokens in {:?}", m.len(), t0.elapsed());
+            if std::env::var_os("REPLAY_PRINT_MINTS").is_some() {
+                let mut v: Vec<&String> = m.iter().collect();
+                v.sort();
+                println!("{}", v.into_iter().cloned().collect::<Vec<_>>().join(","));
+                return Ok(());
+            }
             Some(m)
         }
         m => Some(m.split(',').map(str::to_owned).collect()),
