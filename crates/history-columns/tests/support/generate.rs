@@ -189,16 +189,10 @@ const LITERALS: &[&str] = &[
     "170141183460469231731687303715884105728",
     "123456789012345678901234567890.123456789",
     "0.1234567890123456789012345678901234567",
-    "",
-    " 5",
-    "+5",
-    "5.",
-    ".5",
-    "1_000",
-    "NaN",
-    "inf",
-    "0x10",
-    "abc",
+];
+/// Texts no JSON writer emits (the full decode of a frame rejects them).
+const NOT_JSON: &[&str] = &[
+    "", " 5", "+5", "5.", ".5", "1_000", "NaN", "inf", "0x10", "abc",
 ];
 
 thread_local! {
@@ -260,6 +254,7 @@ pub fn number(g: &mut Rng) -> G {
             ]),
             g.pick(&[0u8, 0, 1, 6, 9, 18, 19, 22, 23, 30, 31, 38]),
         ),
+        14 if noisy() => G::Lit(g.pick(NOT_JSON).into()),
         14 | 15 => G::Lit(g.pick(LITERALS).into()),
         16 => G::Str(g.pick(&["7.5", "0", "-1", "abc", "1e3", ""]).into()),
         17 => G::Null,
@@ -947,7 +942,7 @@ pub fn rows(g: &mut Rng, w: &World, hour: i64, n: usize, knobs: Knobs) -> Vec<G>
     EXTREME.with(|v| v.set(knobs.extreme));
     let rows = (0..n)
         .map(|_| {
-            if knobs.noisy && g.chance(3) {
+            if knobs.noisy && g.chance(1) {
                 anything(g, 1)
             } else {
                 row(g, w, hour, knobs)
