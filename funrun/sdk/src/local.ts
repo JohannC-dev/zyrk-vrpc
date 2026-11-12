@@ -318,6 +318,11 @@ interface Exec {
   pending: number;
   io: { bytes: number };
   startedAt: number;
+  /**
+   * Wall time spent in history reads (hours, totals, info, volume search),
+   * each call counted up to `readCallWaitMs`: given back to `wallMs`.
+   */
+  readWaitMs: number;
   done: Promise<void>;
   finish: () => void;
 }
@@ -531,6 +536,7 @@ export class LocalRunner {
       pending: 0,
       io: { bytes: 0 },
       startedAt: 0,
+      readWaitMs: 0,
       done,
       finish,
     };
@@ -870,6 +876,13 @@ export class LocalRunner {
       )
         throw readLimit();
     };
+    // The wall time of one read, given back to `wallMs` as the service does.
+    const waited = (t0: number) => {
+      e.readWaitMs += Math.min(
+        performance.now() - t0,
+        this.limits.exec.readCallWaitMs,
+      );
+    };
     const data = () => {
       if (!this.data)
         throw sdkError(
@@ -890,6 +903,7 @@ export class LocalRunner {
     ) => {
       let value: Json | undefined;
       let failed: ReadFailure | undefined;
+      const t0 = performance.now();
       try {
         value = answer();
         failed = value === undefined ? failure() : undefined;
@@ -897,6 +911,8 @@ export class LocalRunner {
         if (error instanceof ReadFailed)
           throw sdkError(fromRead(error.failure));
         throw error;
+      } finally {
+        waited(t0);
       }
       if (failed) throw sdkError(fromRead(failed));
       if (value === undefined)
@@ -990,6 +1006,7 @@ export class LocalRunner {
           throw error;
         } finally {
           e.usage.readMs += performance.now() - t0;
+          waited(t0);
           sample();
         }
         if (hour === null) return null;
@@ -1091,7 +1108,7 @@ export class LocalRunner {
     return (
       performance.now() -
       e.startedAt -
-      Math.min(e.usage.readMs, this.limits.exec.readWaitMs)
+      Math.min(e.readWaitMs, this.limits.exec.readWaitMs)
     );
   }
 

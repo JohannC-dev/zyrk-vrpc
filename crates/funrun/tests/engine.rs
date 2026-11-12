@@ -541,29 +541,48 @@ async fn an_account_that_keeps_the_only_sandbox_busy_gives_it_up_to_another() {
         },
     );
     let code = program(json!({
-        "long": [{"sleep": 10_000}, ret(json!("late"))],
+        "long": [{"sleep": 1_500}, ret(json!("long"))],
         "quick": [ret(json!("ok"))],
     }));
     h.deploy_ok("alice", "p", &code).await;
     h.deploy_ok("bob", "p", &code).await;
     let long = h.launch("alice", "p", "long", json!(null), "long");
     rounds(&h, 5, || h.engine.running().contains(&long.id)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     let quick = h.launch("bob", "p", "quick", json!(null), "quick");
-    // Bob gets the process once Alice has kept it busy for hold_ms.
-    // (Not `settle`: it waits for every running attempt, Alice's too.)
+    // Bob waits: Alice's process drains, starting nothing new of hers.
+    rounds(&h, 5, || {
+        h.engine
+            .monitor
+            .incidents()
+            .iter()
+            .any(|e| e.kind == "sandbox_draining")
+    })
+    .await;
+    let later = h.launch("alice", "p", "quick", json!(null), "later");
+    // (Not `settle`: it waits for every running attempt.)
     let job = |a: &str, id: &str| h.db.read(|s| s.job(a, id)).unwrap().unwrap();
-    rounds(&h, 5, || !job("bob", &quick.id).status.is_active()).await;
-    let done = job("bob", &quick.id);
-    assert_eq!(done.status, JobStatus::Succeeded, "{done:?}");
-    // Alice's attempt was preempted (an infrastructure failure: retried).
+    rounds(&h, 10, || !job("bob", &quick.id).status.is_active()).await;
+    let bob = job("bob", &quick.id);
+    assert_eq!(bob.status, JobStatus::Succeeded, "{bob:?}");
+    // Alice's execution was not stopped nor started again: it finished,
+    // before Bob got the process.
     let alice = job("alice", &long.id);
-    assert_ne!(alice.status, JobStatus::Succeeded, "{alice:?}");
-    let incidents = h.engine.monitor.incidents();
+    assert_eq!(alice.status, JobStatus::Succeeded, "{alice:?}");
+    assert_eq!((alice.attempt, &alice.result), (1, &Some(json!("long"))));
+    assert!(alice.ended_at <= bob.ended_at, "{alice:?} {bob:?}");
+    // Her next one waited for Bob's.
+    rounds(&h, 10, || !job("alice", &later.id).status.is_active()).await;
+    let later = job("alice", &later.id);
+    assert_eq!(later.status, JobStatus::Succeeded, "{later:?}");
+    assert!(bob.ended_at <= later.ended_at, "{bob:?} {later:?}");
     assert!(
-        incidents.iter().any(|e| e.kind == "sandbox_preempted"),
-        "{incidents:?}"
+        !h.engine
+            .monitor
+            .incidents()
+            .iter()
+            .any(|e| e.kind == "sandbox_preempted")
     );
-    h.engine.cancel("alice", &long.id).unwrap();
     h.close().await;
 }
 

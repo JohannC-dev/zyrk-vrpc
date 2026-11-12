@@ -38,8 +38,9 @@ services:
       FUNRUN_SANDBOX_RSS_BYTES: ${FUNRUN_SANDBOX_RSS_BYTES:-2147483648}
       # An idle account sandbox is stopped after this long (ms).
       FUNRUN_SANDBOX_IDLE_MS: ${FUNRUN_SANDBOX_IDLE_MS:-300000}
-      # A sandbox busy without a break for this long (ms) goes to another
-      # account that waits for one (its executions are retried).
+      # A sandbox busy without a break for this long (ms) is drained for
+      # another account that waits for one (no new execution of its account;
+      # the running ones finish, nothing is retried).
       FUNRUN_SANDBOX_HOLD_MS: ${FUNRUN_SANDBOX_HOLD_MS:-120000}
       # --- Per account.
       # Executions of one account at once (grids), 2..64.
@@ -72,6 +73,8 @@ services:
       # excluded up to FUNRUN_EXEC_READ_WAIT_MS (so 15 min at most).
       FUNRUN_EXEC_WALL_MS: ${FUNRUN_EXEC_WALL_MS:-60000}
       FUNRUN_EXEC_READ_WAIT_MS: ${FUNRUN_EXEC_READ_WAIT_MS:-840000}
+      # At most this much of one read call is given back (a hung read counts).
+      FUNRUN_EXEC_READ_CALL_WAIT_MS: ${FUNRUN_EXEC_READ_CALL_WAIT_MS:-120000}
       FUNRUN_EXEC_HEAP_MB: ${FUNRUN_EXEC_HEAP_MB:-256}
       # JSON arguments of one event delivery, live or replay (KiB; a replay
       # batchSize multiplies it). 32 real trade events are ~64 KB. Direct

@@ -16,14 +16,34 @@ lecture du compte) ne compte plus dans les 60 s de durée d'une exécution :
 - un thread du sandbox envoie ce total à l'orchestrateur
   (`FromSandbox::ReadWait`) par pas de 200 ms au moins ; le sandbox ne
   repousse sa propre limite que **après** l'envoi ; l'orchestrateur repousse
-  la sienne (limite + délai de grâce) du plus grand total reçu. Il ne peut
-  donc pas tuer une exécution que le sandbox laisse encore tourner. Si
-  l'envoi bloque (socket pleine), la limite cesse d'être repoussée : sûr ;
+  la sienne (limite + délai de grâce) du plus grand total reçu. Si l'envoi
+  bloque (socket pleine), la limite du sandbox cesse d'être repoussée : sûr ;
+- un total envoyé peut arriver en retard : toutes les exécutions d'un
+  processus partagent une socket lue dans l'ordre, et quand le canal d'une
+  exécution est plein (beaucoup d'appels `ctx` non attendus, servis
+  lentement), l'orchestrateur cesse de lire la socket ; les `ReadWait` des
+  autres attendent derrière. L'orchestrateur ajoute donc à chaque exécution
+  le temps pendant lequel la lecture de la socket a été bloquée par **une
+  autre** exécution depuis son début (`sandbox::ReadWait`, `Stalls`) ;
+  celle qui bloque n'en reçoit rien. Ainsi il ne tue pas une exécution que
+  le sandbox laisse encore tourner. Ce temps ne fait que reculer le filet
+  de sécurité de l'orchestrateur : la vraie limite reste celle du sandbox ;
+- un `ReadWait` porte le numéro de tentative : un total en retard d'une
+  tentative ne s'applique pas à la suivante ;
+- une seule lecture rend au plus `read_call_wait_ms` (2 min,
+  `FUNRUN_EXEC_READ_CALL_WAIT_MS`) : une lecture bloquée finit par compter
+  et l'exécution s'arrête à la limite de durée, sans attendre 15 min ;
 - garde-fou : au plus `read_wait_ms` (14 min, `FUNRUN_EXEC_READ_WAIT_MS`)
   est rendu, donc une exécution dure **15 min au plus** (plus la seconde de
   GC forcés déjà rendue avant, sous le délai de grâce). Le plafond est
   appliqué des deux côtés : l'orchestrateur ne croit pas un sandbox qui
-  enverrait davantage ;
+  enverrait davantage. À ce plafond, l'arrêt est `wall_limit` (posé par le
+  sandbox) ou `execution_timeout` (posé par l'orchestrateur quand le délai
+  de grâce passe aussi), tous deux de type `limit` ;
+- `ctx.jobs.wait` rend la main au plus tard à la limite connue **au moment
+  de l'appel** : des lectures faites pendant qu'il attend (par une autre
+  promesse) ne l'allongent pas ; les travaux pas encore finis sont alors
+  renvoyés `queued` ou `running`, comme avec `timeoutMs` ;
 - comptent toujours : le code, `ctx.jobs.wait`, les autres appels `ctx` et
   `ctx.storage`. Le stockage est servi par l'orchestrateur avec son propre
   budget (1 Gio lu + écrit par exécution) et son propre rythme par compte :
@@ -33,6 +53,35 @@ lecture du compte) ne compte plus dans les 60 s de durée d'une exécution :
   (`read_wait_ms: 0`) : ils restent sous le délai du proxy de la passerelle ;
 - mesures inchangées : `wallMs` reste la durée réelle, lectures comprises ;
   `readMs` le CPU des lectures.
+
+## Partage des processus et longues exécutions
+
+Avant, un processus de compte occupé sans pause depuis `FUNRUN_SANDBOX_HOLD_MS`
+(2 min) était tué pour un autre compte qui attendait une place
+(`sandbox_preempted`) et ses exécutions relancées de zéro. Avec des
+exécutions qui durent jusqu'à 15 min, une exécution longue aurait pu être
+relancée plusieurs fois sans jamais finir. Règle choisie (`Pool::can_host`,
+`drain_hog`, `crates/funrun/src/sandbox.rs`) :
+
+- le processus n'est plus tué : il est **vidé**. Il ne démarre plus de
+  nouvelle exécution de son compte ; celles en cours finissent normalement,
+  dans leurs limites (rien n'est arrêté ni relancé) ; dès qu'il est vide, la
+  place va au compte qui attend (un processus vidé passe avant les autres
+  processus inactifs) ;
+- un seul processus est vidé à la fois ; un processus vidé que personne ne
+  prend dans les 2 s qui suivent sa dernière exécution sert de nouveau son
+  compte (le compte qui attendait a eu une autre place ou est parti) ;
+- coût pour le compte qui attend : il attend la fin des exécutions en cours,
+  au plus leur limite (60 s sans lectures, 15 min avec), au lieu d'avoir la
+  place tout de suite. C'est le choix le moins surprenant pour les deux
+  côtés : aucune exécution ne recommence, et le compte qui occupe la place
+  ne peut pas la garder en enchaînant de nouvelles exécutions.
+
+Places de replay (3 replays à la fois en tout, 2 exécutions de replay par
+compte) : rien ne change. Un replay garde sa durée maximale de 30 min en
+tout, attentes de lecture comprises (`FUNRUN_REPLAY_MAX_DURATION_MS`) : des
+lectures longues ne lui font pas garder une place plus longtemps ; elles
+réduisent seulement ce qu'il fait dans ces 30 min.
 
 ## Où le travail se fait
 
@@ -101,9 +150,10 @@ Lecture de ces chiffres :
 - en `strict`, ce qui bloque un backtest de 30 jours sur un token actif est
   le **volume** (256 Mio, atteint vers 6 jours du token le plus actif, 4 avec
   `market`), pas le temps de lecture (30 s de CPU ≈ 110 jours du même token) ;
-- tous les tokens sur 30 jours ne tient pas dans une exécution, même sans
-  limite de lecture : à ~100 s de CPU par jour, les 15 min de durée maximale
-  couvrent ~9 jours.
+- tous les tokens sur 30 jours ne tient pas dans une exécution : à ~100 s
+  de CPU de lecture par jour, le plafond `meter` de 300 s de temps de
+  lecture couvre ~3 jours (les 30 s de `strict`, ~7 h). Les 15 min de durée
+  maximale ne sont pas ce qui limite (elles couvriraient ~9 jours).
 
 ## Mode `meter` (préparé, coupé par défaut)
 

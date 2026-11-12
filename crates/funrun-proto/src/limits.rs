@@ -42,6 +42,19 @@ pub struct ExecLimits {
     /// the orchestrator's kill grace). 0: reads count in `wall_ms`.
     #[serde(default = "default_read_wait_ms")]
     pub read_wait_ms: u64,
+    /// Of one history read call, at most this much wall time is given back
+    /// (the rest counts in `wall_ms`): a read that hangs is stopped by the
+    /// wall limit long before `read_wait_ms` is used up.
+    #[serde(default = "default_read_call_wait_ms")]
+    pub read_call_wait_ms: u64,
+}
+
+/// Default of [`ExecLimits::read_call_wait_ms`]: two minutes, well above a
+/// cold read of the largest wallet under load.
+pub const READ_CALL_WAIT_MS: u64 = 120_000;
+
+fn default_read_call_wait_ms() -> u64 {
+    READ_CALL_WAIT_MS
 }
 
 /// Default of [`ExecLimits::read_wait_ms`]: with the 60 s wall limit, an
@@ -82,6 +95,7 @@ impl Default for ExecLimits {
             read_ms: 30_000,
             storage_bytes: 1024 * MIB,
             read_wait_ms: READ_WAIT_MS,
+            read_call_wait_ms: READ_CALL_WAIT_MS,
         }
     }
 }

@@ -47,6 +47,11 @@ export const execLimits = {
    * `wallMs + readWaitMs` (15 minutes) at most.
    */
   readWaitMs: 14 * 60_000,
+  /**
+   * Of one history read call, at most this much is given back to `wallMs`:
+   * a read that hangs still ends at the wall limit.
+   */
+  readCallWaitMs: 120_000,
 } as const;
 
 /** User storage (`ctx.storage`), per account. Server defaults; operators may change them. */

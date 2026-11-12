@@ -42,6 +42,10 @@ use crate::monitor::Monitor;
 const EXEC_EVENTS: usize = 16;
 /// Frames waiting to be written to one sandbox.
 pub const WRITE_QUEUE: usize = 1024;
+/// A process drained for an account waiting ([`PoolConfig::hold_ms`]) and
+/// still not taken this long after its last execution serves its own
+/// account again (the account waiting got another place, or left).
+const DRAIN_UNCLAIMED: Duration = Duration::from_secs(2);
 
 /// Variables of the orchestrator passed on, as they are, to every sandbox
 /// (whose environment is otherwise cleared: [`PoolConfig::env`]), so that
@@ -101,10 +105,12 @@ pub struct PoolConfig {
     pub rss_bytes: u64,
     /// An idle process is stopped after this long.
     pub idle_ms: u64,
-    /// A process busy without a break for this long is taken from its
-    /// account when another account needs a process and none is free (its
-    /// executions fail with `sandbox_preempted` and are retried): a few
-    /// accounts never keep every process. 0: never.
+    /// A process busy without a break for this long is given up by its
+    /// account when another account needs a process and none is free: it
+    /// starts no new execution of its account, those running end as usual
+    /// (within their limits, nothing is stopped or retried), then the
+    /// process goes to the account waiting. A few accounts never keep
+    /// every process. 0: never.
     pub hold_ms: u64,
     pub start_timeout_ms: u64,
     pub rss_sample_ms: u64,
@@ -181,19 +187,111 @@ pub enum ExecEvent {
     Lost(Fault),
 }
 
-/// A started execution: its events, and the wall time it has waited for
-/// history reads so far as its sandbox reported it (`FromSandbox::ReadWait`,
-/// milliseconds, the largest value received; untrusted: the caller bounds
-/// it by `ExecLimits::read_wait_ms`). Updated by the reader directly, never
-/// held back by a full event channel.
+/// A started execution: its events, and the wall time to give back to its
+/// wall limit for history reads ([`ReadWait`]).
 pub struct Started {
     pub events: mpsc::Receiver<ExecEvent>,
-    pub read_wait: Arc<AtomicU64>,
+    pub read_wait: ReadWait,
+}
+
+/// The wall time an execution has waited for history reads, as the
+/// orchestrator can know it: the largest `FromSandbox::ReadWait` received,
+/// plus the time the reader of its process has been held up by *other*
+/// executions since it started ([`Stalls`]).
+///
+/// Frames of every execution of a process come through one socket, in
+/// order: while the reader waits for room in the full channel of one
+/// execution (a flood of ops answered slowly), the `ReadWait` frames of the
+/// others wait in the socket behind it. The sandbox pushes its own deadline
+/// back as soon as it has written a `ReadWait`, so without the stall time
+/// the orchestrator could stop an execution the sandbox still lets run.
+/// Stall time only pushes the orchestrator's deadline (a backstop) back: the
+/// sandbox still applies the real limit, and the caller caps the whole by
+/// `ExecLimits::read_wait_ms`. The execution that holds the reader up gets
+/// none of it. Untrusted, like everything a sandbox sends.
+pub struct ReadWait {
+    exec: ExecId,
+    reported_ms: Arc<AtomicU64>,
+    /// Stalls this execution caused (its own channel full), finished ones.
+    own_ns: Arc<AtomicU64>,
+    stalls: Arc<Stalls>,
+    stalled_at_start: Duration,
+}
+
+impl ReadWait {
+    /// Reported read wait plus stall time since the start (uncapped).
+    pub fn get(&self) -> Duration {
+        let others = self
+            .stalls
+            .total_except(&self.exec)
+            .saturating_sub(Duration::from_nanos(self.own_ns.load(Ordering::Relaxed)))
+            .saturating_sub(self.stalled_at_start);
+        Duration::from_millis(self.reported_ms.load(Ordering::Relaxed)) + others
+    }
+}
+
+/// Time the reader of one process spent waiting for room in an execution's
+/// channel (it reads nothing from the socket meanwhile).
+#[derive(Default)]
+pub struct Stalls {
+    state: Mutex<StallState>,
+}
+
+#[derive(Default)]
+struct StallState {
+    done: Duration,
+    /// The stall in progress, and the execution whose channel is full.
+    since: Option<(Instant, ExecId)>,
+}
+
+impl Stalls {
+    fn lock(&self) -> MutexGuard<'_, StallState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stalls so far, the one in progress included.
+    pub fn total(&self) -> Duration {
+        let state = self.lock();
+        state.done
+            + state
+                .since
+                .as_ref()
+                .map_or(Duration::ZERO, |(at, _)| at.elapsed())
+    }
+
+    /// [`Self::total`], but without the stall in progress if `exec` causes it.
+    fn total_except(&self, exec: &str) -> Duration {
+        let state = self.lock();
+        state.done
+            + match &state.since {
+                Some((at, by)) if by != exec => at.elapsed(),
+                _ => Duration::ZERO,
+            }
+    }
+
+    fn begin(&self, exec: &str) {
+        self.lock().since = Some((Instant::now(), exec.to_string()));
+    }
+
+    /// Ends the stall in progress; its length.
+    fn end(&self) -> Duration {
+        let mut state = self.lock();
+        let spent = state
+            .since
+            .take()
+            .map_or(Duration::ZERO, |(at, _)| at.elapsed());
+        state.done += spent;
+        spent
+    }
 }
 
 struct Route {
     events: mpsc::Sender<ExecEvent>,
+    /// The attempt routed: a `ReadWait` of another attempt is ignored.
+    attempt: u32,
     read_wait: Arc<AtomicU64>,
+    /// [`ReadWait::own_ns`].
+    own_stall_ns: Arc<AtomicU64>,
 }
 
 /// A failure reported by the sandbox, in the orchestrator's kinds. The code
@@ -222,9 +320,12 @@ enum LoadState {
 
 struct Shared {
     routes: HashMap<ExecId, Route>,
-    /// Holders of a [`Lease`]: a process handed out is never evicted
-    /// (except by preemption, [`PoolConfig::hold_ms`]).
+    /// Holders of a [`Lease`]: a process handed out is never evicted.
     leases: usize,
+    /// Since when another account waits for this process ([`PoolConfig::hold_ms`]):
+    /// no new execution of its account starts on it; once idle, it goes to
+    /// the account waiting.
+    draining: Option<Instant>,
     /// Since when it has had a lease without a break.
     busy_since: Option<Instant>,
     loads: HashMap<String, LoadState>,
@@ -260,6 +361,8 @@ pub struct Sandbox {
     writer: mpsc::Sender<Vec<u8>>,
     shared: Mutex<Shared>,
     kill: mpsc::Sender<()>,
+    /// Time the reader waited for room in an execution's channel.
+    stalls: Arc<Stalls>,
 }
 
 impl Sandbox {
@@ -269,6 +372,20 @@ impl Sandbox {
 
     pub fn is_alive(&self) -> bool {
         self.lock().dead.is_none()
+    }
+
+    /// Being given up for another account ([`PoolConfig::hold_ms`]). A
+    /// drained process nobody took within [`DRAIN_UNCLAIMED`] serves its
+    /// account again.
+    fn draining(&self) -> bool {
+        let mut shared = self.lock();
+        let unclaimed = shared.routes.is_empty()
+            && shared.leases == 0
+            && shared.last_used.elapsed() >= DRAIN_UNCLAIMED;
+        if unclaimed {
+            shared.draining = None;
+        }
+        shared.draining.is_some()
     }
 
     /// Executions currently routed to this process.
@@ -368,7 +485,9 @@ impl Sandbox {
     /// Starts an execution; its ops and outcome arrive on the receiver.
     pub async fn start(&self, run: &RunRequest) -> Result<Started, Fault> {
         let (tx, rx) = mpsc::channel(EXEC_EVENTS);
-        let read_wait = Arc::new(AtomicU64::new(0));
+        let reported_ms = Arc::new(AtomicU64::new(0));
+        let own_ns = Arc::new(AtomicU64::new(0));
+        let stalled_at_start = self.stalls.total();
         {
             let mut shared = self.lock();
             if let Some(reason) = &shared.dead {
@@ -378,7 +497,9 @@ impl Sandbox {
                 run.execution.id.clone(),
                 Route {
                     events: tx,
-                    read_wait: read_wait.clone(),
+                    attempt: run.execution.attempt,
+                    read_wait: reported_ms.clone(),
+                    own_stall_ns: own_ns.clone(),
                 },
             );
             shared.last_used = Instant::now();
@@ -390,7 +511,13 @@ impl Sandbox {
         }
         Ok(Started {
             events: rx,
-            read_wait,
+            read_wait: ReadWait {
+                exec,
+                reported_ms,
+                own_ns,
+                stalls: self.stalls.clone(),
+                stalled_at_start,
+            },
         })
     }
 
@@ -540,9 +667,14 @@ impl Sandbox {
                 }
             }
             FromSandbox::Op { exec, call, op } => {
-                let route = self.lock().routes.get(&exec).map(|r| r.events.clone());
-                if let Some(route) = route {
-                    let _ = route.send(ExecEvent::Op { call, op }).await;
+                let route = self
+                    .lock()
+                    .routes
+                    .get(&exec)
+                    .map(|r| (r.events.clone(), r.own_stall_ns.clone()));
+                if let Some((events, own)) = route {
+                    self.forward(&exec, &events, &own, ExecEvent::Op { call, op })
+                        .await;
                 }
             }
             FromSandbox::Done {
@@ -552,14 +684,42 @@ impl Sandbox {
             } => {
                 let route = self.lock().routes.remove(&exec);
                 if let Some(route) = route {
-                    let _ = route.events.send(ExecEvent::Done { outcome, usage }).await;
+                    let done = ExecEvent::Done { outcome, usage };
+                    self.forward(&exec, &route.events, &route.own_stall_ns, done)
+                        .await;
                 }
             }
-            // After `Done` (route gone): ignored.
-            FromSandbox::ReadWait { exec, wait_ms } => {
-                if let Some(route) = self.lock().routes.get(&exec) {
+            // After `Done` (route gone) or of an earlier attempt: ignored.
+            FromSandbox::ReadWait {
+                exec,
+                attempt,
+                wait_ms,
+            } => {
+                if let Some(route) = self.lock().routes.get(&exec)
+                    && attempt.is_none_or(|attempt| attempt == route.attempt)
+                {
                     route.read_wait.fetch_max(wait_ms, Ordering::Relaxed);
                 }
+            }
+        }
+    }
+
+    /// Hands an event to its execution, waiting while its channel is full;
+    /// that wait is a stall of the reader ([`ReadWait`]).
+    async fn forward(
+        &self,
+        exec: &str,
+        events: &mpsc::Sender<ExecEvent>,
+        own_stall_ns: &AtomicU64,
+        event: ExecEvent,
+    ) {
+        match events.try_send(event) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(event)) => {
+                self.stalls.begin(exec);
+                let _ = events.send(event).await;
+                let spent = self.stalls.end();
+                own_stall_ns.fetch_add(spent.as_nanos() as u64, Ordering::Relaxed);
             }
         }
     }
@@ -735,14 +895,33 @@ impl Pool {
         self.procs().get(account).filter(|s| s.is_alive()).cloned()
     }
 
-    /// Whether an execution of `account` could get a process right now
-    /// (its own, a free place, an idle process, or one to preempt).
+    /// Whether an execution of `account` could get a process right now:
+    /// its own (unless it is being given up), a free place or an idle
+    /// process. Otherwise, the process of another account busy for
+    /// `hold_ms` is asked to drain (see [`PoolConfig::hold_ms`]).
     pub fn can_host(&self, account: &str) -> bool {
         let procs = self.procs();
-        procs.contains_key(account)
-            || procs.len() < self.config.max_processes
-            || procs.values().any(|s| s.active() == 0)
-            || self.hogging(&procs, account).is_some()
+        if let Some(own) = procs.get(account) {
+            return !own.draining();
+        }
+        if procs.len() < self.config.max_processes || procs.values().any(|s| s.active() == 0) {
+            return true;
+        }
+        self.drain_hog(&procs, account);
+        false
+    }
+
+    /// Asks the longest-busy process over `hold_ms` of another account to
+    /// drain, unless one already drains (one at a time: the first idle one
+    /// serves the next waiting account).
+    fn drain_hog(&self, procs: &HashMap<String, Arc<Sandbox>>, account: &str) {
+        if procs.values().any(|s| s.draining()) {
+            return;
+        }
+        if let Some(hog) = self.hogging(procs, account) {
+            hog.lock().draining = Some(Instant::now());
+            self.incident("sandbox_draining", &hog.account, &[("for", account)]);
+        }
     }
 
     /// The process busy the longest without a break, if over `hold_ms`,
@@ -778,30 +957,25 @@ impl Pool {
             let mut procs = self.procs();
             procs.retain(|_, s| s.is_alive());
             if procs.len() >= self.config.max_processes {
+                // A drained process first (it was given up for an account
+                // waiting), then the least recently used.
                 let idle = procs
                     .values()
                     .filter(|s| s.active() == 0)
-                    .min_by_key(|s| s.lock().last_used)
+                    .min_by_key(|s| {
+                        let shared = s.lock();
+                        (shared.draining.is_none(), shared.last_used)
+                    })
                     .cloned();
                 match idle {
                     Some(idle) => {
                         procs.remove(&idle.account);
                         Some(idle)
                     }
-                    None => match self.hogging(&procs, account) {
-                        // Taken from an account that kept it too long.
-                        Some(hog) => {
-                            procs.remove(&hog.account);
-                            self.incident("sandbox_preempted", &hog.account, &[("for", account)]);
-                            hog.kill(fault_msg(
-                                Kind::Infrastructure,
-                                "sandbox_preempted",
-                                "This account kept its sandbox busy too long while others waited: retried",
-                            ));
-                            None
-                        }
-                        None => return Err(fault(Kind::Infrastructure, "sandbox_capacity")),
-                    },
+                    None => {
+                        self.drain_hog(&procs, account);
+                        return Err(fault(Kind::Infrastructure, "sandbox_capacity"));
+                    }
                 }
             } else {
                 None
@@ -959,8 +1133,10 @@ impl Pool {
                 last_used: Instant::now(),
                 dead: None,
                 kill_reason: None,
+                draining: None,
             }),
             kill: kill_tx,
+            stalls: Arc::default(),
         });
         // Writer: whole frames, in order; a failed write kills the process.
         let writing = Arc::downgrade(&sandbox);
@@ -1143,8 +1319,10 @@ mod tests {
                 last_used: Instant::now(),
                 dead: None,
                 kill_reason: None,
+                draining: None,
             }),
             kill,
+            stalls: Arc::default(),
         });
         (sandbox, frames, killed)
     }
@@ -1177,7 +1355,9 @@ mod tests {
             "x".into(),
             Route {
                 events: tx,
+                attempt: 1,
                 read_wait: Arc::default(),
+                own_stall_ns: Arc::default(),
             },
         );
         for call in 0..EXEC_EVENTS as u64 {
@@ -1199,5 +1379,88 @@ mod tests {
         // An execution that is gone releases the reader at once.
         drop(rx);
         sandbox.dispatch(op("x", 100)).await;
+    }
+
+    fn read_wait(exec: &str, attempt: Option<u32>, wait_ms: u64) -> FromSandbox {
+        FromSandbox::ReadWait {
+            exec: exec.into(),
+            attempt,
+            wait_ms,
+        }
+    }
+
+    fn started(
+        sandbox: &Sandbox,
+        exec: &str,
+        attempt: u32,
+    ) -> (mpsc::Receiver<ExecEvent>, ReadWait) {
+        let (tx, rx) = mpsc::channel(EXEC_EVENTS);
+        let reported_ms = Arc::new(AtomicU64::new(0));
+        let own_ns = Arc::new(AtomicU64::new(0));
+        sandbox.lock().routes.insert(
+            exec.into(),
+            Route {
+                events: tx,
+                attempt,
+                read_wait: reported_ms.clone(),
+                own_stall_ns: own_ns.clone(),
+            },
+        );
+        let wait = ReadWait {
+            exec: exec.into(),
+            own_ns,
+            reported_ms,
+            stalls: sandbox.stalls.clone(),
+            stalled_at_start: sandbox.stalls.total(),
+        };
+        (rx, wait)
+    }
+
+    #[tokio::test]
+    async fn the_time_the_reader_is_held_up_is_given_back_to_every_execution() {
+        let (sandbox, _frames, _killed) = sandbox();
+        let (mut flood, flooder) = started(&sandbox, "a", 1);
+        let (_events, wait) = started(&sandbox, "b", 1);
+        sandbox.dispatch(read_wait("b", Some(1), 200)).await;
+        assert_eq!(wait.get(), Duration::from_millis(200));
+        for call in 0..EXEC_EVENTS as u64 {
+            sandbox.dispatch(op("a", call)).await;
+        }
+        // "a" is full: the reader waits (and b's next ReadWait with it).
+        let reader = sandbox.clone();
+        let held = tokio::spawn(async move { reader.dispatch(op("a", 99)).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(flooder.get(), Duration::ZERO);
+        let during = wait.get();
+        assert!(during >= Duration::from_millis(480), "{during:?}");
+        assert!(flood.recv().await.is_some());
+        held.await.unwrap();
+        let after = wait.get();
+        assert!(
+            after >= during && after < Duration::from_millis(1_500),
+            "{after:?}"
+        );
+        // The execution that held the reader up gets none of it.
+        assert_eq!(flooder.get(), Duration::ZERO);
+        // Over, it stops growing.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(wait.get(), after);
+        // An execution started after the stall gets none of it.
+        let (_late, late) = started(&sandbox, "c", 1);
+        assert_eq!(late.get(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn a_read_wait_of_another_attempt_is_ignored() {
+        let (sandbox, _frames, _killed) = sandbox();
+        let (_events, wait) = started(&sandbox, "x", 2);
+        sandbox.dispatch(read_wait("x", Some(1), 5_000)).await;
+        assert_eq!(wait.get(), Duration::ZERO);
+        sandbox.dispatch(read_wait("x", Some(2), 400)).await;
+        // From an older sandbox (no attempt): applied.
+        sandbox.dispatch(read_wait("x", None, 600)).await;
+        assert_eq!(wait.get(), Duration::from_millis(600));
+        sandbox.dispatch(read_wait("x", Some(2), 500)).await;
+        assert_eq!(wait.get(), Duration::from_millis(600), "the largest");
     }
 }

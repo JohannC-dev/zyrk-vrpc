@@ -1544,12 +1544,26 @@ attend autre chose pendant 60 s s'arrête toujours en `wall_limit`. Ce qui
 compte toujours dans les 60 s : votre code, `ctx.jobs.wait`, les autres
 appels `ctx` (état, emits, webhooks) et **`ctx.storage`** (vos propres objets,
 lus et écrits par le service hors de l'historique, avec leur propre budget).
-Garde-fou : 14 minutes d'attente de lecture au plus sont rendues, donc une
-exécution dure **15 minutes au plus** en tout ; au-delà elle s'arrête en
-`wall_limit`. Le temps rendu l'est par pas d'environ 0,2 s. Rien ne change
+Garde-fous : un seul appel de lecture rend au plus 2 minutes (une lecture
+bloquée finit par compter), et 14 minutes d'attente de lecture au plus sont
+rendues en tout, donc une exécution dure **15 minutes au plus** ; au-delà
+elle s'arrête en `wall_limit`, ou en `execution_timeout` quand le service
+l'arrête lui-même (même type `limit`, pas réessayée). Le temps rendu l'est
+par pas d'environ 0,2 s. `ctx.jobs.wait` rend la main au plus tard à la
+limite connue au moment de l'appel : des lectures faites pendant qu'il
+attend ne l'allongent pas, et les travaux pas encore finis sont renvoyés
+`queued` ou `running`, comme avec `timeoutMs`. Rien ne change
 dans les mesures : `wallMs` reste la durée réelle (lectures comprises),
 `readMs` le CPU des lectures. Les limites de lecture (30 s de lecture, 256 MiB
 par exécution ; 180 s, 1 GiB par workflow) s'appliquent comme avant.
+
+**Partage entre comptes.** Quand toutes les places du service sont prises et
+qu'un autre compte attend, un compte qui occupe la sienne sans pause depuis
+2 minutes ne démarre plus de nouvelle exécution : celles en cours finissent
+normalement, dans leurs limites (elles ne sont ni arrêtées ni relancées),
+puis la place passe au compte qui attend ; ses exécutions suivantes partent
+ensuite, dès qu'une place se libère. Un replay garde sa durée maximale de
+30 minutes en tout : des lectures longues ne l'allongent pas.
 
 ## Webhooks
 

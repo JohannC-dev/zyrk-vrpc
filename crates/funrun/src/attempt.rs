@@ -12,7 +12,6 @@
 //! of starting them again. They are cancelled only when the parent ends for
 //! good (`policy::fail_job`, `Store::cancel_job`).
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -553,12 +552,14 @@ impl Attempt {
         };
         let grace = Duration::from_millis(self.engine.options.kill_grace_ms);
         // The wall limit, pushed back by the time spent waiting for history
-        // reads as the sandbox reports it (`FromSandbox::ReadWait`), at most
-        // `read_wait_ms`: the sandbox pushes its own deadline back only by
-        // what it has reported, so this one never comes first.
+        // reads as the sandbox reports it (`FromSandbox::ReadWait`), plus
+        // the time its reports could not be read (`sandbox::ReadWait`), at
+        // most `read_wait_ms`: the sandbox pushes its own deadline back only
+        // by what it has reported, so this one never comes first.
         let wall_start = Instant::now();
         let wall_end = || {
-            let wait = Duration::from_millis(read_wait.load(Ordering::Relaxed))
+            let wait = read_wait
+                .get()
                 .min(Duration::from_millis(limits.read_wait_ms));
             wall_start + Duration::from_millis(limits.wall_ms) + wait
         };

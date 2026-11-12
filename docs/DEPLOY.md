@@ -276,7 +276,7 @@ pour ne jamais déployer rust sans funrun).
    | `FUNRUN_SANDBOX_TRIM_PERCENT` (75) | au-dessus de ce pourcentage de `FUNRUN_SANDBOX_RSS_BYTES`, un moteur JavaScript qui vient de finir une exécution rend sa mémoire au système (hors du temps de l'exécution) ; 0 : jamais |
    | `FUNRUN_SANDBOX_SHED_PERCENT` (95) | au-dessus de ce pourcentage, le processus arrête l'exécution qui tient le plus de mémoire (`account_memory_limit`, réessayée une fois) au lieu d'être tué en entier, une à la fois et seulement si l'arrêt précédent a vraiment rendu de la mémoire ; 5 points plus bas, il fait d'abord le ménage dans tous ses moteurs ; 0 : jamais (le processus est alors tué en entier au-delà de la limite, comme avant) |
    | `FUNRUN_SANDBOX_IDLE_MS` (300000) | arrêt d'un processus de compte inactif |
-   | `FUNRUN_SANDBOX_HOLD_MS` (120000) | un processus occupé sans pause depuis ce temps est repris pour un autre compte qui attend (ses exécutions sont relancées, `sandbox_preempted`) |
+   | `FUNRUN_SANDBOX_HOLD_MS` (120000) | un processus occupé sans pause depuis ce temps est vidé pour un autre compte qui attend une place : il ne démarre plus de nouvelle exécution de son compte, celles en cours finissent (rien n'est arrêté ni relancé), puis la place passe au compte qui attend (incident `sandbox_draining`) ; 0 : jamais |
    | `FUNRUN_ACCOUNT_OPS_PER_SEC` (2000) | opérations `ctx` par seconde d'un compte qui touchent la base ou le disque (état, emit, jobs, stockage) ; au-delà, elles attendent |
    | `FUNRUN_WAIT_MAX_HELD` (16) / `FUNRUN_WAIT_MAX_HELD_PER_ACCOUNT` (4) | lectures d'exécution retenues (`waitMs`) en même temps, en tout / par compte ; au-delà, réponse immédiate comme avant (FUNCTIONS.md, « Attente longue ») ; `FUNRUN_WAIT_MAX_HELD` vaut au plus 4096 (au-delà, funrun refuse de démarrer). funrun accepte 64 connexions + `FUNRUN_WAIT_MAX_HELD` (80 par défaut) : les autres appels gardent leurs 64. Une lecture retenue ne prend aucun thread (`pids_limit` inchangé) ; le compose fixe `nofile` à 65536 |
    | `FUNRUN_ACCOUNT_PARALLEL` (8) | exécutions en même temps pour un compte (2 à 64) |
@@ -292,6 +292,7 @@ pour ne jamais déployer rust sans funrun).
    | `FUNRUN_METER_EXEC_READ_MB` (16384), `FUNRUN_METER_EXEC_READ_MS` (300000) | en `meter` : historique lu et temps de lecture (CPU) d'une exécution, au plus |
    | `FUNRUN_METER_WORKFLOW_READ_MB` (65536), `FUNRUN_METER_WORKFLOW_READ_MS` (1800000) | en `meter` : les mêmes pour un workflow, enfants compris |
    | `FUNRUN_EXEC_READ_WAIT_MS` (840000) | attente des lectures d'historique rendue à la durée d'une exécution, au plus : une exécution dure au plus `FUNRUN_EXEC_WALL_MS` + cette valeur (15 min par défaut). 0 : les lectures comptent dans la durée, comme avant |
+   | `FUNRUN_EXEC_READ_CALL_WAIT_MS` (120000) | attente rendue pour un seul appel de lecture, au plus : une lecture bloquée finit par compter dans la durée |
    | `FUNRUN_EXEC_HEAP_MB` (256) | mémoire JavaScript d'une exécution |
    | `FUNRUN_EXEC_STORAGE_MB` (1024) | stockage utilisateur lu + écrit par une exécution |
    | `FUNRUN_STORAGE_DIR` (`/data/funrun/storage`) | stockage utilisateur (`ctx.storage`) ; vide : désactivé |

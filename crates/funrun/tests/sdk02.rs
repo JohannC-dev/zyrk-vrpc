@@ -314,6 +314,39 @@ async fn time_spent_waiting_for_history_reads_does_not_count_in_the_wall_limit()
 }
 
 #[tokio::test]
+async fn a_flood_of_ops_from_one_execution_does_not_hold_back_the_read_waits_of_another() {
+    // One socket per process: while the orchestrator answers the flood of
+    // "flood" (paced ops), the reports of "reads" wait behind it.
+    let h = Harness::with(|o| {
+        o.exec.wall_ms = 1_000;
+        o.kill_grace_ms = 300;
+        o.ops_per_sec = 20;
+    });
+    let code = program(json!({
+        // Reads 3 s (reported), then 300 unawaited ops: ~14 s to answer.
+        "flood": [
+            {"readWait": 3_000},
+            {"repeat": 300, "steps": [{"fire": {"StateGet": {"key": "k"}}}]},
+            ret(json!("fired")),
+        ],
+        // 0.7 s that counts, then 6 s of reads: it must end by itself at
+        // 6.7 s, not be stopped at ≈ 3.6 s (1 s + the 2.3 s of reads known
+        // when the flood starts + grace) while the flood holds its reports
+        // back.
+        "reads": [{"sleep": 700}, {"readWait": 6_000}, ret(json!("read"))],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    let reads = h.launch("alice", "p", "reads", json!(null), "reads");
+    let flood = h.launch("alice", "p", "flood", json!(null), "flood");
+    let reads = h.settle("alice", &reads.id).await;
+    assert_eq!(reads.result, Some(json!("read")), "{reads:?}");
+    // The flooder gets no time for the stall it causes (stopped at ≈ 4.3 s).
+    let flood = h.settle("alice", &flood.id).await;
+    assert_eq!(flood.error.unwrap().code, "execution_timeout");
+    h.close().await;
+}
+
+#[tokio::test]
 async fn read_waits_given_back_to_the_wall_limit_are_capped() {
     let h = Harness::with(|o| {
         o.exec.wall_ms = 300;

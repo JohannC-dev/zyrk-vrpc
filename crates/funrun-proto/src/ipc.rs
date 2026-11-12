@@ -146,8 +146,15 @@ pub enum FromSandbox {
     /// orchestrator, which pushes its own deadline back by the largest value
     /// received, never stops an execution the sandbox still lets run. Sent
     /// in steps (`funrun_sandbox::watchdog::READ_WAIT_STEP`), possibly once
-    /// more after `Done` (ignored).
-    ReadWait { exec: ExecId, wait_ms: u64 },
+    /// more after `Done` (ignored). `attempt` is the one of the `Run`
+    /// (`ExecutionMeta::attempt`): a late report never applies to the next
+    /// attempt of the same execution. `None` (older sandboxes): any.
+    ReadWait {
+        exec: ExecId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
+        wait_ms: u64,
+    },
 }
 
 /// What the sandbox applied before running any guest code.

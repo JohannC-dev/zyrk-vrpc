@@ -164,7 +164,7 @@ impl Fake {
     pub fn recv(&mut self) -> Option<FromSandbox> {
         loop {
             match read_frame(&mut self.stream).unwrap() {
-                Some(FromSandbox::ReadWait { exec, wait_ms }) => {
+                Some(FromSandbox::ReadWait { exec, wait_ms, .. }) => {
                     self.read_waits.push((exec, wait_ms))
                 }
                 other => return other,

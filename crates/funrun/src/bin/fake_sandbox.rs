@@ -25,6 +25,10 @@ trait Host {
     /// Reports the time waited for history reads so far
     /// (`FromSandbox::ReadWait`).
     fn read_wait(&mut self, _total_ms: u64) {}
+    /// Sends an op without waiting for its answer (an unawaited ctx call).
+    fn fire(&mut self, op: HostOp) {
+        let _ = self.op(op);
+    }
 }
 
 /// Why a block stopped early.
@@ -298,6 +302,14 @@ impl<'a, H: Host> Interp<'a, H> {
             }
             let value = self.host.op(op)?;
             self.assign(s, value);
+        } else if let Some(op) = s.get("fire") {
+            let op: HostOp = serde_json::from_value(self.eval(op)?)
+                .map_err(|e| thrown("type_error", format!("invalid op: {e}")))?;
+            self.usage.host_ops += 1;
+            if self.usage.host_ops > self.limits.host_ops {
+                return Err(fail(FailureKind::Limit, "rpc_limit"));
+            }
+            self.host.fire(op);
         } else if let Some(v) = s.get("return") {
             return Err(Stop::Return(self.eval(v)?));
         } else if let Some(v) = s.get("throw") {
@@ -526,6 +538,7 @@ struct RunSlot {
 
 struct SocketHost {
     exec: ExecId,
+    attempt: u32,
     writer: Writer,
     next_call: CallId,
     cancelled: Arc<AtomicBool>,
@@ -567,11 +580,24 @@ impl Host for SocketHost {
     fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
     }
+    fn fire(&mut self, op: HostOp) {
+        let call = self.next_call;
+        self.next_call += 1;
+        send(
+            &self.writer,
+            &FromSandbox::Op {
+                exec: self.exec.clone(),
+                call,
+                op,
+            },
+        );
+    }
     fn read_wait(&mut self, total_ms: u64) {
         send(
             &self.writer,
             &FromSandbox::ReadWait {
                 exec: self.exec.clone(),
+                attempt: Some(self.attempt),
                 wait_ms: total_ms,
             },
         );
@@ -678,6 +704,7 @@ fn main() {
                 std::thread::spawn(move || {
                     let mut host = SocketHost {
                         exec: exec.clone(),
+                        attempt: run.execution.attempt,
                         writer: writer.clone(),
                         next_call: 0,
                         cancelled,

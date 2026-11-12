@@ -652,7 +652,7 @@ fn run_execution(
     .to_string();
 
     let engine_ref = Engine::ready(engine, limits.heap_bytes, slot, shared);
-    let reads = Arc::new(ReadClock::new());
+    let reads = Arc::new(ReadClock::with_call_wall_cap(limits.read_call_wait_ms));
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Run,
         exec: request.execution.id.clone(),
@@ -683,6 +683,7 @@ fn run_execution(
             engine_ref.isolate.thread_safe_handle(),
             tx.clone(),
         )
+        .with_attempt(request.execution.attempt)
         .with_squeeze(Squeeze {
             slot: slot.clone(),
             callback: squeeze_interrupt,
@@ -802,7 +803,7 @@ fn load_bundle(
     limits: &ExecLimits,
 ) -> Result<Manifest, Failure> {
     let engine_ref = Engine::ready(engine, limits.heap_bytes, slot, shared);
-    let reads = Arc::new(ReadClock::new());
+    let reads = Arc::new(ReadClock::with_call_wall_cap(limits.read_call_wait_ms));
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Load,
         exec: String::new(),
@@ -1093,6 +1094,11 @@ fn drive(
             match rx.recv_timeout(running.deadline().saturating_duration_since(Instant::now())) {
                 Ok(message) => message,
                 Err(RecvTimeoutError::Timeout) => {
+                    // The deadline may have moved meanwhile (read waits
+                    // reported by another thread, squeezes): wait again.
+                    if Instant::now() < running.deadline() {
+                        continue;
+                    }
                     running.stop(StopReason::Wall);
                     continue;
                 }

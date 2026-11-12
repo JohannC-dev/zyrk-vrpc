@@ -78,9 +78,11 @@ pub struct ReadClock {
     wall: Elapsed,
 }
 
-/// Time of finished spans plus the span in progress, on one clock.
+/// Time of finished spans plus the span in progress, on one clock, each
+/// span counted up to `span_cap_ns`.
 struct Elapsed {
     clock: libc::clockid_t,
+    span_cap_ns: u64,
     /// Spans already finished.
     done_ns: AtomicU64,
     /// Clock at the start of the span in progress, 0 when none.
@@ -88,9 +90,10 @@ struct Elapsed {
 }
 
 impl Elapsed {
-    fn new(clock: libc::clockid_t) -> Self {
+    fn new(clock: libc::clockid_t, span_cap_ns: u64) -> Self {
         Self {
             clock,
+            span_cap_ns,
             done_ns: AtomicU64::new(0),
             started_ns: AtomicU64::new(0),
         }
@@ -103,7 +106,9 @@ impl Elapsed {
     }
 
     fn end(&self, start: u64) {
-        let spent = clock_ns(self.clock).saturating_sub(start);
+        let spent = clock_ns(self.clock)
+            .saturating_sub(start)
+            .min(self.span_cap_ns);
         self.done_ns.fetch_add(spent, Ordering::SeqCst);
         self.started_ns.store(0, Ordering::SeqCst);
     }
@@ -118,16 +123,24 @@ impl Elapsed {
         if self.started_ns.load(Ordering::SeqCst) != started {
             return self.done_ns.load(Ordering::SeqCst);
         }
-        done + clock_ns(self.clock).saturating_sub(started)
+        done + clock_ns(self.clock)
+            .saturating_sub(started)
+            .min(self.span_cap_ns)
     }
 }
 
 impl ReadClock {
     /// For reads made on the calling thread.
     pub fn new() -> Self {
+        Self::with_call_wall_cap(u64::MAX)
+    }
+
+    /// Wall time of one read counted up to `cap_ms` (`read_call_wait_ms`);
+    /// CPU time is always counted whole.
+    pub fn with_call_wall_cap(cap_ms: u64) -> Self {
         Self {
-            cpu: Elapsed::new(current_thread_clock()),
-            wall: Elapsed::new(libc::CLOCK_MONOTONIC),
+            cpu: Elapsed::new(current_thread_clock(), u64::MAX),
+            wall: Elapsed::new(libc::CLOCK_MONOTONIC, cap_ms.saturating_mul(1_000_000)),
         }
     }
 
@@ -163,6 +176,8 @@ impl Default for ReadClock {
 /// One running execution, as seen by the watchdog.
 pub struct Running {
     pub exec: String,
+    /// `ExecutionMeta::attempt`, sent with the read waits.
+    attempt: Option<u32>,
     clock: libc::clockid_t,
     cpu_start_ns: u64,
     cpu_limit_ns: u64,
@@ -209,6 +224,7 @@ impl Running {
         let clock = current_thread_clock();
         Self {
             exec,
+            attempt: None,
             clock,
             cpu_start_ns: clock_ns(clock),
             cpu_limit_ns: limits.cpu_ms.saturating_mul(1_000_000),
@@ -233,6 +249,12 @@ impl Running {
         self.upkeep_start_ns = squeeze.slot.upkeep().ns();
         self.squeeze_wall_start_ns = squeeze.slot.squeeze_wall_ns();
         self.squeeze = Some(squeeze);
+        self
+    }
+
+    /// The attempt the read waits are reported for.
+    pub fn with_attempt(mut self, attempt: u32) -> Self {
+        self.attempt = Some(attempt);
         self
     }
 
@@ -461,6 +483,7 @@ impl Watchdog {
                         if let Some(wait) = r.read_wait_to_send() {
                             out.send(&FromSandbox::ReadWait {
                                 exec: r.exec.clone(),
+                                attempt: r.attempt,
                                 wait_ms: wait / 1_000_000,
                             });
                             // What was sent, in whole milliseconds: never

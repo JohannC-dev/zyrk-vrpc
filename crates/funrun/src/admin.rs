@@ -621,6 +621,7 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
             "execReadBytes": options.exec.read_bytes,
             "readLimitMode": options.read_limit_mode.as_str(),
             "execReadWaitMs": options.exec.read_wait_ms,
+            "execReadCallWaitMs": options.exec.read_call_wait_ms,
             "execHeapBytes": options.exec.heap_bytes,
             "workflowCpuMs": options.account.workflow_cpu_ms,
             "workflowReadMs": options.account.workflow_read_ms,

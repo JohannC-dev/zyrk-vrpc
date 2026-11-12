@@ -353,10 +353,21 @@ Limits (defaults; the service may tune them):
   `walletTrades`, `tokenTrades`, `tokenTotals`, `tokenInfo` and
   `volumeSearch` is given back to the 60 s wall limit (in steps of about
   0.2 s). Your code, `ctx.jobs.wait`, other `ctx` calls and `ctx.storage`
-  still count. At most 14 minutes of read waiting are given back: an
-  execution lasts 15 minutes at most in all, then `wall_limit`. Usage is
+  still count. One read call gives back at most 2 minutes (a read that
+  hangs ends up counting), and at most 14 minutes in all: an execution
+  lasts 15 minutes at most, then `wall_limit`, or `execution_timeout` when
+  the service stops it itself (also kind `limit`, not retried).
+  `ctx.jobs.wait` returns at the latest at the limit known when it was
+  called (reads made while it waits do not extend it); jobs not finished
+  yet come back `queued` or `running`, as with `timeoutMs`. Usage is
   unchanged: `wallMs` is the real duration, reads included. The read limits
   above (256 MiB, 30 s of read time; per workflow 1 GiB, 180 s) still apply.
+- Sharing: when every place of the service is taken and another account
+  waits, an account that has kept its place busy for 2 minutes without a
+  break starts no new execution; the ones running finish normally, within
+  their limits (never stopped or restarted), then the place goes to the
+  account waiting. A replay keeps its 30-minute maximum in all: long reads
+  do not extend it.
 - Per workflow (one invocation or delivery with all its `continue` hops,
   children and `onComplete` functions): 60 s CPU, 1 GiB of history reads,
   180 s of read time, 256 attempts; then `workflow_budget_exhausted`.

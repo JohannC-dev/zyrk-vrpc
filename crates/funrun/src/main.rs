@@ -265,6 +265,7 @@ async fn main() {
     exec.wall_ms = number("FUNRUN_EXEC_WALL_MS", exec.wall_ms);
     exec.read_ms = number("FUNRUN_EXEC_READ_MS", exec.read_ms);
     exec.read_wait_ms = number("FUNRUN_EXEC_READ_WAIT_MS", exec.read_wait_ms);
+    exec.read_call_wait_ms = number("FUNRUN_EXEC_READ_CALL_WAIT_MS", exec.read_call_wait_ms);
     exec.event_input_bytes =
         number("FUNRUN_EXEC_EVENT_INPUT_KB", exec.event_input_bytes >> 10) << 10;
     // A replay delivery multiplies it by up to ⌈1000 / 32⌉ = 32: it must
@@ -311,6 +312,10 @@ async fn main() {
                 &options.account.workflow_read_ms.to_string(),
             ),
             ("execReadWaitMs", &options.exec.read_wait_ms.to_string()),
+            (
+                "execReadCallWaitMs",
+                &options.exec.read_call_wait_ms.to_string(),
+            ),
         ],
     );
     // User storage (`ctx.storage`): one directory on the data volume, only

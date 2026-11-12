@@ -418,6 +418,24 @@ fn read_waits_given_back_are_capped() {
 }
 
 #[test]
+fn read_wait_given_back_per_call_is_capped() {
+    // 21 reads × 150 ms, but at most 50 ms of each given back: 100 ms a
+    // read counts, ≈ 2.1 s over the 1.2 s wall limit (a hung reader is
+    // stopped by the wall limit, not after the whole `read_wait_ms`).
+    let mut fake = waiting_sandbox(&reads_then(false), 150);
+    let limits = ExecLimits {
+        wall_ms: 1_200,
+        read_call_wait_ms: 50,
+        ..small_limits()
+    };
+    let ran = fake.run_limited("p", "read", json!({}), limits);
+    assert_limit(&ran, "wall_limit");
+    assert!(ran.usage.wall_ms < 2_200.0, "{:?}", ran.usage);
+    let given_back = fake.read_waits.last().map_or(0, |(_, w)| *w);
+    assert!(given_back <= 21 * 50, "{:?}", fake.read_waits);
+}
+
+#[test]
 fn host_operation_count_is_bounded() {
     let mut fake = sandbox(
         r#"many: async (ctx) => { let n = 0; try { for (;;) { await ctx.log(n); n++; } } catch (e) { return [n, e.code]; } },
