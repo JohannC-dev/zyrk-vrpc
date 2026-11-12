@@ -8,8 +8,10 @@
 //!   cargo run --release -p history-columns --example concurrent_cost -- \
 //!       STORE_DIR SINCE_MS UNTIL_MS [wallet:ADDR|token:MINT]...
 //!
-//! `SIGS=1` reads with signatures. Pair with `research/slowdisk` to count
-//! (and slow down) the reads that miss the page cache.
+//! `SIGS=1` reads with signatures. `SEQ=1` reads the scopes one after the
+//! other on the calling thread instead (one pooled connection: the second
+//! scope finds what the first left in it). Pair with `research/slowdisk` to
+//! count (and slow down) the reads that miss the page cache.
 use anyhow::Result;
 use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
 use history_columns::{ColumnsReader, Live};
@@ -42,14 +44,15 @@ fn main() -> Result<()> {
         })
         .collect();
     let reader = ColumnsReader::open(dir, Live::Off)?;
-    let start = Barrier::new(scopes.len());
+    let seq = std::env::var("SEQ").is_ok_and(|v| v == "1");
+    let start = Barrier::new(if seq { 1 } else { scopes.len() });
     let t = Instant::now();
     let out: Vec<_> = std::thread::scope(|s| {
         let handles: Vec<_> = scopes
             .iter()
             .map(|scope| {
                 let (reader, start) = (&reader, &start);
-                s.spawn(move || {
+                let read = move || {
                     let mut r = ReadRequest {
                         scope: scope.clone(),
                         since_ms: since,
@@ -88,10 +91,14 @@ fn main() -> Result<()> {
                         thread_cpu_ms() - cpu,
                         hash,
                     )
-                })
+                };
+                if seq { Ok(read()) } else { Err(s.spawn(read)) }
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+        handles
+            .into_iter()
+            .map(|h| h.unwrap_or_else(|h| h.join().unwrap()))
+            .collect()
     });
     let total = t.elapsed().as_secs_f64() * 1000.0;
     for (scope, hours, ops, ms, cpu, hash) in &out {

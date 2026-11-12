@@ -82,29 +82,57 @@ heure rendue, et seulement pour les 4 suivantes.
   wallet du jour, les heures du jour où il a des entrées (masque de 24 bits),
   par morceaux zstd de 4 096 wallets, une table des morceaux, puis, pour
   chaque heure couverte, la `content_revision` de l'heure dont il a été tiré.
-  Pied de 64 octets : magie `THWD`, version, empreinte SHA-256 des tables.
-  Environ 0,8 Mo par jour (631 443 wallets sur un jour réel).
-- Lecture : la fin du fichier (tables, gardées par jour dans la connexion),
-  puis un morceau : deux lectures au plus. La première heure d'un jour lue par
-  un appel charge aussi les index des jours suivants de la fenêtre (32 au
-  plus) : leurs fins en un lot de lectures en parallèle, puis les morceaux du
-  wallet en un autre. Aucun fichier ne reste ouvert ; avant de répondre pour
-  une heure d'un jour, l'appel revérifie une fois le fichier de ce jour
-  (inode, taille, date).
+  Pied de 80 octets (version 2) : magie `THWD`, version, identifiant du
+  store, empreinte SHA-256 des tables. Environ 0,8 Mo par jour (631 443
+  wallets sur un jour réel), dont 4 Ko de tables.
+- Lecture, sans jamais attendre le disque : l'index ne sert pour une heure
+  que si ce qu'il faut (les métadonnées du fichier, ses tables, le morceau
+  du wallet) est déjà dans le cache de pages, lu par `preadv2(RWF_NOWAIT)`.
+  Ce qui manque est demandé en avance (`posix_fadvise(WILLNEED)`, par les
+  threads d'E/S de la file de lecture, qui ouvrent aussi le fichier) et
+  l'heure passe par le chemin par heure en attendant. Dès que le wallet est
+  connu, tous les jours de la fenêtre (32 au plus) sont demandés d'un coup :
+  le fichier et sa fin quand ses tables ne sont pas connues, le morceau du
+  wallet quand elles le sont (deuxième wallet sur une connexion chaude).
+  Après une heure ou deux de lecture, l'index est en cache et les heures
+  absentes sont sautées. Résultat : l'index ne coûte jamais une lecture
+  bloquante, il ne fait qu'en éviter.
+- Gardé par connexion : les tables de chaque jour et le masque du dernier
+  wallet. Aucun fichier ne reste ouvert (un seul à la fois, le temps d'une
+  lecture en cache : le sandbox limite à 256 descripteurs) ; avant de
+  répondre pour une heure d'un jour, l'appel revérifie le fichier de ce
+  jour (`statx` : appareil, inode, taille, date).
 - Une heure est sautée, sans être ouverte, seulement si l'index couvre cette
   heure à sa révision actuelle (la ligne `hours` du plan) et que le wallet n'y
   a pas d'entrée. Elle rend alors exactement ce que rend la recherche dans
   `wallets.t2` pour un wallet absent : un lot vide (même lot vide incomplet
   sur un trou de collecte, même `after_hour`, `resume_after`, compteurs).
 - Tout autre cas repasse par le chemin par heure, pour l'heure ou pour le
-  jour, sans erreur : pas d'index, autre version, fichier tronqué ou abîmé,
-  heure non couverte, réparée, rescellée ou retirée depuis, erreur de lecture.
+  jour, sans erreur : pas d'index, autre version, autre store, fichier
+  tronqué ou abîmé, heure non couverte, réparée, rescellée ou retirée depuis,
+  octets pas encore en cache, erreur de lecture.
+- Changement de comportement (voulu) : un `wallets.t2` abîmé d'une heure
+  sautée grâce à l'index n'est plus signalé : la lecture réussit, avec un
+  résultat juste (le wallet n'a pas d'entrée dans cette heure). Sans index,
+  ou avec l'index coupé, la même lecture échoue comme avant.
 - Lecture anticipée : les heures où l'index (déjà chargé) dit le wallet
   absent ne sont plus indiquées ; les 4 heures lues en avance sont celles où
   il est présent.
 - Ids : ceux de `wallets.t2` (positions dans `addrs.bin`, qui ne fait que
   grandir ; l'élagage ne retire que les clés de mints et de pools). L'index
   répond pour un id ce que répondent les répertoires dont il est tiré.
+- Identifiant du store : les ids n'ont de sens que dans un store. Un store
+  refait depuis les mêmes archives a les mêmes révisions d'heures mais
+  d'autres ids : un dossier `days/` resté à côté répondrait faux. Chaque
+  store a donc un identifiant aléatoire (ligne `store_id` de la table
+  `meta`, 16 octets, créé avec le store ; un store plus ancien en reçoit un
+  à la prochaine ouverture en écriture, c'est-à-dire au redémarrage du
+  collecteur, ou par `build-wallet-days`). L'index l'enregistre ; un index
+  d'un autre identifiant, ou sans identifiant (version 1), est ignoré et
+  refait. Une copie du store garde son identifiant (ses ids aussi). Limite :
+  deux copies d'un même store qui collectent ensuite chacune de leur côté
+  gardent le même identifiant ; copier un `days/` de l'une vers l'autre
+  n'est pas détecté.
 
 Construction (lit les répertoires de `wallets.t2` seulement, jamais les
 blocs) :
@@ -118,18 +146,37 @@ blocs) :
 - À la main : `history2 build-wallet-days DIR [--workers N] [--force]
   [--partial]`. `--partial` (mesures seulement) indexe aussi les heures d'un
   jour incomplet, marqué partiel dans le fichier.
-- Écriture : fichier temporaire, `fsync`, renommage, `fsync` du dossier.
+- Écriture : fichier temporaire, `fsync` ; puis, verrou pris
+  (`days/wallets.lock`, `flock` exclusif), dernière vérification que chaque
+  `wallets.t2` lu est toujours le même fichier (appareil, inode, taille,
+  mtime et ctime à la nanoseconde ; la fin du fichier et les lignes `hours`
+  sont revérifiées juste avant, hors verrou), renommage, verrou rendu, puis
+  `fsync` du dossier. Le verrou n'est tenu que pour ces `statx` et le
+  renommage (quelques millisecondes), jamais pendant les lectures, la
+  compression ou les `fsync`.
 - Coût mesuré : 1,7 s de CPU et ~167 Mo lus par jour (les 24 répertoires).
 
-Cycle de vie :
+Jamais d'index périmé visible, même un instant : tout écrivain qui remplace
+ou retire le `wallets.t2` d'une heure publiée retire l'index du jour sous le
+même verrou, une fois ses nouveaux fichiers en place (ou avant de publier la
+ligne `hours`). Donc soit la dernière vérification du constructeur voit les
+nouveaux fichiers (rien n'est publié), soit l'écrivain retire l'index publié
+juste avant. Les lecteurs ne prennent jamais ce verrou (aucun appel système
+nouveau pour eux). Un constructeur arrêté net rend le verrou (le noyau le
+libère) ; son fichier temporaire est balayé après une heure ; deux
+constructeurs du même jour publient chacun un index vérifié.
 
-- rétention (`prune_days`) : le dossier du jour part avec ses heures ;
-- `remove-hours`, et toute reconstruction d'un `wallets.t2` depuis les
-  blocs (`build-wallet-files`, `upgrade-hours`) : l'index du jour est retiré,
-  la maintenance le refait ;
-- réparation ou rescellement d'une heure : la révision change, l'index
-  n'est plus utilisé pour cette heure, la maintenance le refait ;
-- recompression : mêmes révisions, l'index reste valable.
+Cycle de vie, écrivain par écrivain :
+
+| Écrivain | Ce qu'il change | Index |
+|---|---|---|
+| scellement (`append_hour`, collecteur, archive, réparation) | fichiers de l'heure, puis lignes | retiré après les fichiers, avant la ligne `hours` |
+| `remove-hours` (et réparation depuis l'archive) | lignes, puis dossier | retiré entre les deux ; le rescellement le retire encore |
+| `build-wallet-files`, `upgrade-hours` sans découpe (`build_from_blocks`) | `wallets.t2`, même révision | retiré et fichier renommé en un pas, sous le verrou |
+| `upgrade-hours` avec découpe | blocs, nombre de blocs, puis `wallets.t2` | non retiré : la révision change (plus de blocs), l'index ne sert plus pour l'heure ; la maintenance le refait |
+| recompression | blocs et `wallets.t2` recompressés | gardé : mêmes révisions, même répertoire |
+| rétention (`prune_days`) | lignes, puis dossiers des heures, puis `days/<jour>` | parti avec le jour (heures déjà absentes) |
+| `drop-sigs`, `tx.t2`, `order.t2`, `tokens.t2` | fichiers que l'index ne décrit pas | gardé |
 
 ### Mesures de l'index par jour
 
@@ -147,25 +194,43 @@ Les trois wallets du banc (FFWM…, haqq…, ARu4…) ont des entrées dans les
 24 heures : l'index ne leur évite rien.
 
 Lectures bloquantes à froid faites une à la fois, et temps avec 5 ms par
-lecture bloquante (`research/slowdisk`, sans signatures, médianes de 3 à 5,
-lectures de base et nouvelles en alternance ; résultats identiques octet
-pour octet, même empreinte SHA-256) :
+lecture bloquante (`research/slowdisk`, sans signatures, médianes de 5,
+index coupé (`TOKEN_HISTORY_WALLET_DAYS=off`) puis actif, même binaire ;
+résultats identiques octet pour octet, même empreinte SHA-256). « 1er » :
+premier wallet d'une connexion ; « 2e » : un autre wallet lu ensuite sur la
+même connexion (le premier est EgSK…, ou FFWM… pour EgSK…), ses lectures
+comptées à part. L'index lui-même : 0 lecture bloquante dans tous les cas.
 
-| Wallet (heures/jour) | 24 h réelles : avant → après | 7 jours : avant → après |
-|---|---|---|
-| 5TZm… (1) | 52 → 11 ; 266 → 46 ms | 313 → 24 ; 1 656 → 124 ms |
-| B5Hq… (1) | 58 → 16 ; 300 → 76 ms | 347 → 37 ; 1 839 → 279 ms |
-| 14FG… (2) | 59 → 19 ; 319 → 107 ms | 335 → 46 ; 1 868 → 415 ms |
-| x1zu… (3) | 59 → 25 ; 306 → 126 ms | 355 → 67 ; 1 898 → 484 ms |
-| 28xj… (6) | 57 → 31 ; 313 → 176 ms | 332 → 106 ; 1 828 → 738 ms |
-| CxGA… (7) | 61 → 35 ; 450 → 307 ms | 332 → 116 ; 2 189 → 1 038 ms |
-| 6fsi… (18) | 71 → 72 | 320 → 276 |
-| FFWM…, haqq…, ARu4… (24) | +1 à +4 | +3 à +9 (fichiers d'index) ; temps dans le bruit |
+| Wallet (heures/jour) | 24 h réelles, 1er | 24 h, 2e | 7 jours, 1er | 7 jours, 2e |
+|---|---|---|---|---|
+| 5TZm… (1) | 52 → 14 ; 254 → 58 ms | 24 → 6 ; 125 → 32 ms | 313 → 25 ; 1 602 → 118 ms | 150 → 14 ; 787 → 84 ms |
+| B5Hq… (1) | 59 → 16 ; 294 → 74 ms | 29 → 7 ; 157 → 43 ms | 348 → 40 ; 1 814 → 230 ms | 185 → 22 ; 1 008 → 166 ms |
+| 14FG… (2) | 60 → 20 ; 311 → 105 ms | 31 → 10 ; 177 → 70 ms | 336 → 48 ; 1 834 → 351 ms | 193 → 30 ; 1 133 → 283 ms |
+| x1zu… (3) | 59 → 26 ; 299 → 129 ms | 34 → 15 ; 185 → 87 ms | 359 → 70 ; 1 899 → 415 ms | 203 → 51 ; 1 123 → 337 ms |
+| 28xj… (6) | 59 → 32 ; 301 → 160 ms | 37 → 18 ; 203 → 105 ms | 334 → 107 ; 1 776 → 608 ms | 241 → 82 ; 1 331 → 505 ms |
+| CxGA… (7) | 63 → 36 ; 357 → 221 ms | 40 → 25 ; 250 → 174 ms | 340 → 116 ; 2 035 → 889 ms | 221 → 92 ; 1 492 → 824 ms |
+| 6fsi… (18) | 72 → 68 ; 396 → 378 ms | 59 → 57 ; 345 → 333 ms | 318 → 285 ; 1 932 → 1 716 ms | 257 → 229 ; 1 629 → 1 448 ms |
+| FFWM… (24) | 62 → 61 ; 425 → 409 ms | 52 → 52 ; 387 → 395 ms | 190 → 189 ; 1 871 → 1 823 ms | 246 → 246 ; 2 230 → 2 234 ms |
+| EgSK… (24) | 88 → 87 ; 469 → 465 ms | 60 → 60 ; 338 → 343 ms | 378 → 376 ; 2 187 → 2 185 ms | 199 → 199 ; 1 284 → 1 253 ms |
 
-À chaud (cache plein, médianes de 9 à 18, temps CPU du thread lecteur) :
-pas d'écart mesurable pour les wallets de 24 heures (haqq… sur 7 jours :
-555 ms index actif, 553 ms index coupé ; FFWM… sur 24 h : 128 ms contre
-136 ms coupé) ; les wallets rares gagnent (5TZm… sur 7 jours : 20 → 12 ms).
+Aucune forme de wallet ne fait plus de lectures bloquantes avec l'index ;
+les temps des wallets de 24 heures sont dans le bruit (machine chargée ;
+FFWM… et EgSK… sur 7 jours : 6 essais, ordre coupé/actif alterné).
+
+Prix de la règle « ne jamais attendre l'index » : les premières heures
+d'une lecture passent par le chemin par heure le temps que l'index arrive
+en cache. Mesuré contre un index déjà en cache (heures froides) : 5TZm…
+sur 24 h, 14 → 12 lectures une à la fois, 58 → 48 ms ; sur 7 jours, 25 → 23,
+118 → 109 ms ; 14FG… sur 7 jours 48 → 46, 351 → 343 ms. La version qui
+attendait l'index mesurait 11 lectures et 46 ms (24 h) et 24 lectures et
+124 ms (7 jours) pour 5TZm… : l'essentiel du gain reste.
+
+À chaud (cache plein ; mesuré sur la version précédente, médianes de 9 à
+18, temps CPU du thread lecteur ; à chaud la lecture actuelle trouve tout en
+cache et sert l'index dès la première heure, comme elle) : pas d'écart
+mesurable pour les wallets de 24 heures (haqq… sur 7 jours : 555 ms index
+actif, 553 ms index coupé ; FFWM… sur 24 h : 128 ms contre 136 ms coupé) ;
+les wallets rares gagnent (5TZm… sur 7 jours : 20 → 12 ms).
 
 « 7 jours » : un store synthétique (7 jours complets faits de copies
 reflink des 24 heures réelles, chaque heure HH copie de l'heure réelle HH),
@@ -176,8 +241,10 @@ cas où le gain est plus grand encore. Sur 24 h réelles, l'index est
 partiel (8 + 16 heures, `--partial`) : aucun jour UTC complet dans le store.
 
 Sandbox : Landlock autorise déjà la lecture de tout le dossier THP2 (donc
-`days/`) ; aucun appel système nouveau (`openat`, `statx`, `pread64`,
-`preadv2(RWF_NOWAIT)` déjà permis).
+`days/`) ; aucun appel système nouveau (`openat`, `statx`,
+`preadv2(RWF_NOWAIT)`, `fadvise(WILLNEED)` déjà permis). Le verrou
+(`flock`) n'est pris que par le collecteur et la ligne de commande, hors
+sandbox.
 
 ## Mesures (store réel de 24 h, `research/slowdisk`)
 

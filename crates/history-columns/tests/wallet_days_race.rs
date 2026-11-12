@@ -297,7 +297,7 @@ fn stress_builds_against_same_revision_reseals() -> Result<()> {
         s.spawn(|| {
             let mut k = 0usize;
             while !stop.load(SeqCst) {
-                std::thread::sleep(Duration::from_millis(3 + (k % 7) as u64));
+                std::thread::sleep(Duration::from_millis(20 + (k % 9) as u64 * 15));
                 epoch.fetch_add(1, SeqCst);
                 let t0 = Instant::now();
                 if k % 3 == 2 {
@@ -317,6 +317,27 @@ fn stress_builds_against_same_revision_reseals() -> Result<()> {
                 mutations.fetch_add(1, SeqCst);
                 k += 1;
             }
+        });
+        // What a seal waits for the days lock: `invalidate` of a day with
+        // no index (the lock only), timed, beside the builders.
+        s.spawn(|| {
+            let mut waits = Vec::new();
+            while !stop.load(SeqCst) {
+                let t0 = Instant::now();
+                wallet_days::invalidate(&dir, (DAY + 5) * 24);
+                waits.push(t0.elapsed());
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            waits.sort();
+            let q = |f: f64| waits[((waits.len() - 1) as f64 * f) as usize];
+            eprintln!(
+                "invalidate (lock) waits: {} calls, median {:?}, p99 {:?}, p99.9 {:?}, max {:?}",
+                waits.len(),
+                q(0.5),
+                q(0.99),
+                q(0.999),
+                waits.last().unwrap()
+            );
         });
         // Readers: pooled connections kept across reads (cached tables).
         for t in 0..3usize {
