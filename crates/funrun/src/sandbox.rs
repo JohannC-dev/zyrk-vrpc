@@ -181,6 +181,21 @@ pub enum ExecEvent {
     Lost(Fault),
 }
 
+/// A started execution: its events, and the wall time it has waited for
+/// history reads so far as its sandbox reported it (`FromSandbox::ReadWait`,
+/// milliseconds, the largest value received; untrusted: the caller bounds
+/// it by `ExecLimits::read_wait_ms`). Updated by the reader directly, never
+/// held back by a full event channel.
+pub struct Started {
+    pub events: mpsc::Receiver<ExecEvent>,
+    pub read_wait: Arc<AtomicU64>,
+}
+
+struct Route {
+    events: mpsc::Sender<ExecEvent>,
+    read_wait: Arc<AtomicU64>,
+}
+
 /// A failure reported by the sandbox, in the orchestrator's kinds. The code
 /// is untrusted: anything but a short `[a-z0-9_]` word becomes
 /// `sandbox_error` (the message is truncated by [`fault_msg`]).
@@ -206,7 +221,7 @@ enum LoadState {
 }
 
 struct Shared {
-    routes: HashMap<ExecId, mpsc::Sender<ExecEvent>>,
+    routes: HashMap<ExecId, Route>,
     /// Holders of a [`Lease`]: a process handed out is never evicted
     /// (except by preemption, [`PoolConfig::hold_ms`]).
     leases: usize,
@@ -351,14 +366,21 @@ impl Sandbox {
     }
 
     /// Starts an execution; its ops and outcome arrive on the receiver.
-    pub async fn start(&self, run: &RunRequest) -> Result<mpsc::Receiver<ExecEvent>, Fault> {
+    pub async fn start(&self, run: &RunRequest) -> Result<Started, Fault> {
         let (tx, rx) = mpsc::channel(EXEC_EVENTS);
+        let read_wait = Arc::new(AtomicU64::new(0));
         {
             let mut shared = self.lock();
             if let Some(reason) = &shared.dead {
                 return Err(reason.clone());
             }
-            shared.routes.insert(run.execution.id.clone(), tx);
+            shared.routes.insert(
+                run.execution.id.clone(),
+                Route {
+                    events: tx,
+                    read_wait: read_wait.clone(),
+                },
+            );
             shared.last_used = Instant::now();
         }
         let exec = run.execution.id.clone();
@@ -366,7 +388,10 @@ impl Sandbox {
             self.finish(&exec);
             return Err(error);
         }
-        Ok(rx)
+        Ok(Started {
+            events: rx,
+            read_wait,
+        })
     }
 
     /// Forgets a bundle in this process (old or refused version).
@@ -459,7 +484,7 @@ impl Sandbox {
             (
                 std::mem::take(&mut shared.routes)
                     .into_values()
-                    .map(|tx| (tx, reason.clone()))
+                    .map(|route| (route.events, reason.clone()))
                     .collect::<Vec<_>>(),
                 std::mem::take(&mut shared.loads)
                     .into_values()
@@ -515,7 +540,7 @@ impl Sandbox {
                 }
             }
             FromSandbox::Op { exec, call, op } => {
-                let route = self.lock().routes.get(&exec).cloned();
+                let route = self.lock().routes.get(&exec).map(|r| r.events.clone());
                 if let Some(route) = route {
                     let _ = route.send(ExecEvent::Op { call, op }).await;
                 }
@@ -527,7 +552,13 @@ impl Sandbox {
             } => {
                 let route = self.lock().routes.remove(&exec);
                 if let Some(route) = route {
-                    let _ = route.send(ExecEvent::Done { outcome, usage }).await;
+                    let _ = route.events.send(ExecEvent::Done { outcome, usage }).await;
+                }
+            }
+            // After `Done` (route gone): ignored.
+            FromSandbox::ReadWait { exec, wait_ms } => {
+                if let Some(route) = self.lock().routes.get(&exec) {
+                    route.read_wait.fetch_max(wait_ms, Ordering::Relaxed);
                 }
             }
         }
@@ -1142,7 +1173,13 @@ mod tests {
     async fn a_flood_of_ops_waits_for_the_execution_instead_of_piling_up() {
         let (sandbox, _frames, _killed) = sandbox();
         let (tx, mut rx) = mpsc::channel(EXEC_EVENTS);
-        sandbox.lock().routes.insert("x".into(), tx);
+        sandbox.lock().routes.insert(
+            "x".into(),
+            Route {
+                events: tx,
+                read_wait: Arc::default(),
+            },
+        );
         for call in 0..EXEC_EVENTS as u64 {
             sandbox.dispatch(op("x", call)).await;
         }

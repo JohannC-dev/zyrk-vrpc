@@ -580,8 +580,9 @@ pub struct ExecState {
     pub read_bytes: u64,
     pub read_calls: u64,
     pub read_over: bool,
-    /// CPU time spent inside `HistoryReader` calls (shared with the
-    /// watchdog): it counts in `read_ms`, not in `cpu_ms`.
+    /// CPU and wall time spent inside `HistoryReader` calls (shared with
+    /// the watchdog): the CPU counts in `read_ms`, not in `cpu_ms`; the wall
+    /// time is given back to `wall_ms` (up to `read_wait_ms`).
     pub reads: Arc<ReadClock>,
     /// Array buffer budget of the isolate: natives charge the buffers they
     /// hand to the guest (history columns, `TextEncoder`) to it.
@@ -676,6 +677,7 @@ fn run_execution(
                 cpu_ms: limits.cpu_ms,
                 read_ms: limits.read_ms,
                 wall_ms: limits.wall_ms,
+                read_wait_ms: limits.read_wait_ms,
             },
             reads,
             engine_ref.isolate.thread_safe_handle(),
@@ -825,6 +827,7 @@ fn load_bundle(
             // Reads are refused at load.
             read_ms: 0,
             wall_ms: limits.wall_ms.min(LOAD_CPU_MS * 4),
+            read_wait_ms: 0,
         },
         reads,
         engine_ref.isolate.thread_safe_handle(),

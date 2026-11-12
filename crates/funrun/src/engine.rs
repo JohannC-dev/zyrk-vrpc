@@ -767,6 +767,8 @@ impl Engine {
         let state_room = self.options.account.state_bytes_per_program + 1024 * 1024;
         let limits = ExecLimits {
             wall_ms: self.options.validation_ms,
+            // Deployment checks stay under the gateway's proxy timeout.
+            read_wait_ms: 0,
             input_bytes: state_room,
             output_bytes: state_room,
             ..self.options.exec.clone()
@@ -786,7 +788,8 @@ impl Engine {
                 args,
                 limits: limits.clone(),
             })
-            .await?;
+            .await?
+            .events;
         let grace = Duration::from_millis(self.options.kill_grace_ms);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(limits.wall_ms) + grace;
         let outcome = {

@@ -272,6 +272,70 @@ async fn a_crashed_sandbox_is_restarted_and_its_execution_retried() {
 }
 
 #[tokio::test]
+async fn time_spent_waiting_for_history_reads_does_not_count_in_the_wall_limit() {
+    let h = Harness::with(|o| {
+        o.exec.wall_ms = 300;
+        o.kill_grace_ms = 200;
+        o.account.retry_backoff_ms = 10;
+    });
+    let code = program(json!({
+        // 1.5 s of reads under a 300 ms wall limit (+ 200 ms of grace).
+        "reads": [{"readWait": 1_500}, ret(json!("read"))],
+        // Reads, then a wait that counts: stopped ≈ 300 ms after the reads.
+        "readsThenHang": [{"readWait": 1_000}, {"hang": true}],
+        "sleeps": [{"sleep": 1_500}, ret(json!("late"))],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    let started = std::time::Instant::now();
+    let reads = h.launch("alice", "p", "reads", json!(null), "reads");
+    let reads = h.settle("alice", &reads.id).await;
+    assert_eq!(reads.result, Some(json!("read")), "{reads:?}");
+    assert!(started.elapsed() >= Duration::from_millis(1_500));
+
+    let started = std::time::Instant::now();
+    let hang = h.launch("alice", "p", "readsThenHang", json!(null), "hang");
+    let hang = h.settle("alice", &hang.id).await;
+    assert_eq!(hang.error.unwrap().code, "execution_timeout");
+    // Killed after 1 s of reads + 300 ms + 200 ms of grace (one attempt:
+    // a limit is not retried), not at 500 ms.
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(1_400) && took < Duration::from_secs(4),
+        "{took:?}"
+    );
+
+    // Any other wait counts, as before (the sandbox stops it itself).
+    let started = std::time::Instant::now();
+    let sleeps = h.launch("alice", "p", "sleeps", json!(null), "sleeps");
+    let sleeps = h.settle("alice", &sleeps.id).await;
+    assert_eq!(sleeps.error.unwrap().code, "wall_limit");
+    assert!(started.elapsed() < Duration::from_millis(1_200));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn read_waits_given_back_to_the_wall_limit_are_capped() {
+    let h = Harness::with(|o| {
+        o.exec.wall_ms = 300;
+        o.exec.read_wait_ms = 400;
+        o.kill_grace_ms = 200;
+    });
+    let code = program(json!({ "reads": [{"readWait": 3_000}, ret(json!("read"))] }));
+    h.deploy_ok("alice", "p", &code).await;
+    let started = std::time::Instant::now();
+    let reads = h.launch("alice", "p", "reads", json!(null), "reads");
+    let reads = h.settle("alice", &reads.id).await;
+    assert_eq!(reads.error.unwrap().code, "execution_timeout");
+    // 300 + 400 + 200 ms, then the cancel's grace.
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(850) && took < Duration::from_millis(2_500),
+        "{took:?}"
+    );
+    h.close().await;
+}
+
+#[tokio::test]
 async fn an_unresponsive_sandbox_is_killed_past_the_wall_time() {
     let h = Harness::with(|o| {
         o.exec.wall_ms = 300;

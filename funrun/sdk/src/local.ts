@@ -704,7 +704,7 @@ export class LocalRunner {
       e.usage.outputBytes += size;
       // Checked before anything is committed, as the service ends an
       // execution at 60 s (here it is only measured: nothing is preempted).
-      if (performance.now() - e.startedAt > this.limits.exec.wallMs)
+      if (this.#wallUsed(e) > this.limits.exec.wallMs)
         throw limit(
           "wall_limit",
           `The execution ran over ${this.limits.exec.wallMs} ms (measured locally, not preempted)`,
@@ -1086,8 +1086,17 @@ export class LocalRunner {
     };
   }
 
+  /** Wall time counted against `wallMs`: history reads left out, as hosted. */
+  #wallUsed(e: Exec): number {
+    return (
+      performance.now() -
+      e.startedAt -
+      Math.min(e.usage.readMs, this.limits.exec.readWaitMs)
+    );
+  }
+
   #checkWall(e: Exec) {
-    if (performance.now() - e.startedAt > this.limits.exec.wallMs) {
+    if (this.#wallUsed(e) > this.limits.exec.wallMs) {
       e.fatal ??= limit(
         "wall_limit",
         `The execution ran over ${this.limits.exec.wallMs} ms`,
@@ -1361,8 +1370,7 @@ export class LocalRunner {
             "job_wait_limit",
             `At most ${account.parallelExecutions - 1} executions wait at once`,
           );
-        const left =
-          this.limits.exec.wallMs - (performance.now() - e.startedAt);
+        const left = this.limits.exec.wallMs - this.#wallUsed(e);
         const timeout = Math.max(
           0,
           Math.min(

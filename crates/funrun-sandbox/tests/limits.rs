@@ -277,6 +277,146 @@ fn read_time_limit_stops_the_execution() {
     assert_eq!(ran.ok(), &json!(1));
 }
 
+/// A reader that waits `wait` per call without spending CPU, like a cold
+/// read of a busy disk (or the read queue).
+struct WaitingHistory {
+    inner: MemoryHistory,
+    wait: Duration,
+}
+
+impl HistoryReader for WaitingHistory {
+    fn read_hour(&self, request: &ReadRequest) -> ReadResult {
+        std::thread::sleep(self.wait);
+        self.inner.read_hour(request)
+    }
+    fn token_totals(
+        &self,
+        mint: &str,
+        quote: Option<&str>,
+    ) -> Result<serde_json::Value, ReadError> {
+        std::thread::sleep(self.wait);
+        self.inner.token_totals(mint, quote)
+    }
+    fn volume_search(&self, params: &[(String, String)]) -> Result<serde_json::Value, ReadError> {
+        std::thread::sleep(self.wait);
+        self.inner.volume_search(params)
+    }
+}
+
+fn waiting_sandbox(functions: &str, wait_ms: u64) -> Fake {
+    let mut inner = MemoryHistory::default();
+    for h in 0..20 {
+        inner.add_wallet(WALLET, sample_batch(H0 + h, 100, WALLET, "Mint"));
+    }
+    let history = WaitingHistory {
+        inner,
+        wait: Duration::from_millis(wait_ms),
+    };
+    let mut fake = Fake::with_reader(Arc::new(history), 1);
+    fake.load("p", &program(functions)).unwrap();
+    fake
+}
+
+/// Reads 20 hours (+ the final `null`), then waits for `ctx.state.get` if
+/// asked to (an op the test answers late, or never).
+fn reads_then(wait_after: bool) -> String {
+    let since = H0 * 3_600_000;
+    let w = format!(
+        "{{ sinceMs: {since}, untilMs: {} }}",
+        since + 20 * 3_600_000
+    );
+    format!(
+        r#"read: async (ctx) => {{
+            let hours = 0;
+            for await (const b of ctx.data.walletTrades("{WALLET}", {w})) hours++;
+            {}
+            return hours;
+        }}"#,
+        if wait_after {
+            r#"await ctx.state.get("late");"#
+        } else {
+            ""
+        }
+    )
+}
+
+#[test]
+fn history_read_waits_do_not_count_in_the_wall_limit() {
+    // 21 reads × 150 ms of waiting (≈ 3.2 s) under a 1.2 s wall limit.
+    let mut fake = waiting_sandbox(&reads_then(false), 150);
+    let limits = ExecLimits {
+        wall_ms: 1_200,
+        ..small_limits()
+    };
+    let started = Instant::now();
+    let ran = fake.run_limited("p", "read", json!({}), limits.clone());
+    assert_eq!(ran.ok(), &json!(20), "{:?}", ran.usage);
+    // Measured as before: the whole wall time, and the reads' CPU only.
+    assert!(ran.usage.wall_ms >= 3_000.0, "{:?}", ran.usage);
+    assert!(started.elapsed() >= Duration::from_millis(3_000));
+    assert!(ran.usage.read_ms < 500.0, "{:?}", ran.usage);
+    // The orchestrator was told before the deadline moved: increasing
+    // totals, the last one close to the whole wait.
+    let waits: Vec<u64> = fake.read_waits.iter().map(|(_, w)| *w).collect();
+    assert!(waits.windows(2).all(|w| w[0] < w[1]), "{waits:?}");
+    assert!(*waits.last().unwrap() >= 2_500, "{waits:?}");
+    assert!(fake.read_waits.iter().all(|(e, _)| e == "exec-1"));
+
+    // With `read_wait_ms: 0` reads count, as before.
+    let ran = fake.run_limited(
+        "p",
+        "read",
+        json!({}),
+        ExecLimits {
+            read_wait_ms: 0,
+            ..limits
+        },
+    );
+    assert_limit(&ran, "wall_limit");
+    assert!(ran.usage.wall_ms < 1_600.0, "{:?}", ran.usage);
+}
+
+#[test]
+fn waits_other_than_reads_still_count_in_the_wall_limit() {
+    // ≈ 3.2 s of reads, then an op answered never: stopped about 1.2 s of
+    // wall time after the start, not counting the reads.
+    let mut fake = waiting_sandbox(&reads_then(true), 150);
+    let limits = ExecLimits {
+        wall_ms: 1_200,
+        ..small_limits()
+    };
+    let request = fake.request("p", "read", json!({}), limits);
+    let exec = fake.start(request);
+    let started = Instant::now();
+    let ran = fake.finish_with(&exec, |_| None);
+    assert_limit(&ran, "wall_limit");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(3_500) && elapsed < Duration::from_millis(5_500),
+        "{elapsed:?}"
+    );
+    assert!(ran.usage.cpu_ms < 150.0, "{:?}", ran.usage);
+}
+
+#[test]
+fn read_waits_given_back_are_capped() {
+    // 3.2 s of reads, at most 1 s of it given back: stopped at ≈ 1.2 + 1 s.
+    let mut fake = waiting_sandbox(&reads_then(false), 150);
+    let limits = ExecLimits {
+        wall_ms: 1_200,
+        read_wait_ms: 1_000,
+        ..small_limits()
+    };
+    let ran = fake.run_limited("p", "read", json!({}), limits);
+    assert_limit(&ran, "wall_limit");
+    assert!(
+        ran.usage.wall_ms >= 2_100.0 && ran.usage.wall_ms < 2_800.0,
+        "{:?}",
+        ran.usage
+    );
+    assert_eq!(fake.read_waits.last().unwrap().1, 1_000);
+}
+
 #[test]
 fn host_operation_count_is_bounded() {
     let mut fake = sandbox(

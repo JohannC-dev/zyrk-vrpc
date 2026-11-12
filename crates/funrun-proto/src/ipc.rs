@@ -140,6 +140,14 @@ pub enum FromSandbox {
         outcome: Outcome,
         usage: Usage,
     },
+    /// Wall time `exec` has spent waiting for history reads so far, in
+    /// total, at most `ExecLimits::read_wait_ms`. The sandbox pushes its
+    /// wall deadline back by a read wait only once it has sent it, so the
+    /// orchestrator, which pushes its own deadline back by the largest value
+    /// received, never stops an execution the sandbox still lets run. Sent
+    /// in steps (`funrun_sandbox::watchdog::READ_WAIT_STEP`), possibly once
+    /// more after `Done` (ignored).
+    ReadWait { exec: ExecId, wait_ms: u64 },
 }
 
 /// What the sandbox applied before running any guest code.

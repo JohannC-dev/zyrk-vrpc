@@ -287,7 +287,11 @@ pour ne jamais déployer rust sans funrun).
    | `FUNRUN_WORKFLOW_READ_MB` (1024) | volume d'historique lu par un workflow, enfants compris |
    | `FUNRUN_EXEC_CPU_MS` (10000) | CPU d'une exécution, lectures d'historique non comprises |
    | `FUNRUN_EXEC_READ_MS` (30000) | temps de lecture d'historique d'une exécution |
-   | `FUNRUN_EXEC_WALL_MS` (60000) | durée d'une exécution (≥ CPU) |
+   | `FUNRUN_EXEC_WALL_MS` (60000) | durée d'une exécution (≥ CPU), attente des lectures d'historique non comprise (jusqu'à `FUNRUN_EXEC_READ_WAIT_MS`) |
+   | `FUNRUN_READ_LIMIT_MODE` (`strict`) | `strict` : limites de lecture ci-dessus (256 Mio et 30 s par exécution, 1 Gio et 180 s par workflow). `meter` : les lectures sont seulement mesurées (`readBytes`, `readMs`), sous les plafonds de sécurité `FUNRUN_METER_*` ; jamais plus strict que `strict`. Mesures et choix : [READ_BUDGETS.md](READ_BUDGETS.md) |
+   | `FUNRUN_METER_EXEC_READ_MB` (16384), `FUNRUN_METER_EXEC_READ_MS` (300000) | en `meter` : historique lu et temps de lecture (CPU) d'une exécution, au plus |
+   | `FUNRUN_METER_WORKFLOW_READ_MB` (65536), `FUNRUN_METER_WORKFLOW_READ_MS` (1800000) | en `meter` : les mêmes pour un workflow, enfants compris |
+   | `FUNRUN_EXEC_READ_WAIT_MS` (840000) | attente des lectures d'historique rendue à la durée d'une exécution, au plus : une exécution dure au plus `FUNRUN_EXEC_WALL_MS` + cette valeur (15 min par défaut). 0 : les lectures comptent dans la durée, comme avant |
    | `FUNRUN_EXEC_HEAP_MB` (256) | mémoire JavaScript d'une exécution |
    | `FUNRUN_EXEC_STORAGE_MB` (1024) | stockage utilisateur lu + écrit par une exécution |
    | `FUNRUN_STORAGE_DIR` (`/data/funrun/storage`) | stockage utilisateur (`ctx.storage`) ; vide : désactivé |

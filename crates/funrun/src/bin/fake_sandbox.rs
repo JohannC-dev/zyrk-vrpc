@@ -22,6 +22,9 @@ use serde_json::{Map, Value, json};
 trait Host {
     fn op(&mut self, op: HostOp) -> Result<Value, Stop>;
     fn cancelled(&self) -> bool;
+    /// Reports the time waited for history reads so far
+    /// (`FromSandbox::ReadWait`).
+    fn read_wait(&mut self, _total_ms: u64) {}
 }
 
 /// Why a block stopped early.
@@ -122,6 +125,8 @@ struct Interp<'a, H: Host> {
     vars: HashMap<String, Value>,
     usage: Usage,
     started: Instant,
+    /// `readWait` steps so far, reported.
+    read_wait_ms: u64,
 }
 
 impl<'a, H: Host> Interp<'a, H> {
@@ -244,7 +249,10 @@ impl<'a, H: Host> Interp<'a, H> {
         if self.host.cancelled() {
             return Err(fail(FailureKind::User, "cancelled"));
         }
-        if self.started.elapsed().as_millis() as u64 > self.limits.wall_ms {
+        // Reported read waits are given back, without the `read_wait_ms`
+        // cap: the orchestrator's own cap is what tests check.
+        let counted = (self.started.elapsed().as_millis() as u64).saturating_sub(self.read_wait_ms);
+        if counted > self.limits.wall_ms {
             return Err(fail(FailureKind::Limit, "wall_limit"));
         }
         Ok(())
@@ -336,6 +344,20 @@ impl<'a, H: Host> Interp<'a, H> {
         } else if let Some(ms) = s.get("sleep") {
             let ms = as_f64(&self.eval(ms)?)?.max(0.0) as u64;
             self.wait(Some(Instant::now() + Duration::from_millis(ms)))?;
+        } else if let Some(ms) = s.get("readWait") {
+            // Waits as for a history read, reported every 100 ms like the
+            // real sandbox reports its read waits.
+            let ms = as_f64(&self.eval(ms)?)?.max(0.0) as u64;
+            let (begun, before) = (Instant::now(), self.read_wait_ms);
+            let end = begun + Duration::from_millis(ms);
+            loop {
+                self.wait(Some((Instant::now() + Duration::from_millis(100)).min(end)))?;
+                self.read_wait_ms = before + (begun.elapsed().as_millis() as u64).min(ms);
+                self.host.read_wait(self.read_wait_ms);
+                if Instant::now() >= end {
+                    break;
+                }
+            }
         } else if s.contains_key("crash") {
             std::process::exit(1);
         } else if let Some(n) = s.get("crashIfAttempt") {
@@ -438,6 +460,7 @@ fn execute<H: Host>(host: &mut H, program: &Value, run: &RunRequest) -> (Outcome
         vars: HashMap::new(),
         usage: Usage::default(),
         started,
+        read_wait_ms: 0,
     };
     let failed = |kind, code: &str, message: &str| {
         Outcome::Failed(Failure {
@@ -543,6 +566,15 @@ impl Host for SocketHost {
     }
     fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+    fn read_wait(&mut self, total_ms: u64) {
+        send(
+            &self.writer,
+            &FromSandbox::ReadWait {
+                exec: self.exec.clone(),
+                wait_ms: total_ms,
+            },
+        );
     }
 }
 

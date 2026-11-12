@@ -12,6 +12,9 @@ pub struct ExecLimits {
     /// CPU time of the isolate thread (not instructions), history reads
     /// excluded: they count in `read_ms`.
     pub cpu_ms: u64,
+    /// Wall-clock time, waits (`ctx.jobs.wait`, host operations, timers)
+    /// included and time spent waiting for history reads excluded, up to
+    /// `read_wait_ms`.
     pub wall_ms: u64,
     pub heap_bytes: u64,
     /// JSON arguments of a direct call or a job (`ctx.jobs.start`, launches).
@@ -32,6 +35,21 @@ pub struct ExecLimits {
     /// the orchestrator, which serves storage).
     #[serde(default = "default_storage_bytes")]
     pub storage_bytes: u64,
+    /// Wall time spent waiting for history reads (`HistoryReader` calls:
+    /// `ctx.data.*`, totals, info, volume search) given back to `wall_ms`,
+    /// at most: an execution never runs longer than `wall_ms +
+    /// read_wait_ms` (plus the forced-GC extension of the sandbox, under
+    /// the orchestrator's kill grace). 0: reads count in `wall_ms`.
+    #[serde(default = "default_read_wait_ms")]
+    pub read_wait_ms: u64,
+}
+
+/// Default of [`ExecLimits::read_wait_ms`]: with the 60 s wall limit, an
+/// execution lasts 15 minutes at most.
+pub const READ_WAIT_MS: u64 = 14 * 60_000;
+
+fn default_read_wait_ms() -> u64 {
+    ExecLimits::default().read_wait_ms
 }
 
 fn default_storage_bytes() -> u64 {
@@ -63,6 +81,7 @@ impl Default for ExecLimits {
             host_ops: 10_000,
             read_ms: 30_000,
             storage_bytes: 1024 * MIB,
+            read_wait_ms: READ_WAIT_MS,
         }
     }
 }

@@ -12,6 +12,7 @@
 //! of starting them again. They are cancelled only when the parent ends for
 //! good (`policy::fail_job`, `Store::cancel_job`).
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -546,13 +547,22 @@ impl Attempt {
         };
         let started = sandbox.start(&run).await;
         self.job.args = run.args;
-        let mut events = match started {
-            Ok(events) => events,
+        let (mut events, read_wait) = match started {
+            Ok(started) => (started.events, started.read_wait),
             Err(reason) => return End::Failed(reason, None),
         };
         let grace = Duration::from_millis(self.engine.options.kill_grace_ms);
-        let mut deadline = Instant::now() + Duration::from_millis(limits.wall_ms) + grace;
-        let wait_deadline = Instant::now() + Duration::from_millis(limits.wall_ms);
+        // The wall limit, pushed back by the time spent waiting for history
+        // reads as the sandbox reports it (`FromSandbox::ReadWait`), at most
+        // `read_wait_ms`: the sandbox pushes its own deadline back only by
+        // what it has reported, so this one never comes first.
+        let wall_start = Instant::now();
+        let wall_end = || {
+            let wait = Duration::from_millis(read_wait.load(Ordering::Relaxed))
+                .min(Duration::from_millis(limits.read_wait_ms));
+            wall_start + Duration::from_millis(limits.wall_ms) + wait
+        };
+        let mut deadline = wall_end() + grace;
         let mut aborting: Option<Fault> = None;
         let mut killed = false;
         let mut waits: JoinSet<()> = JoinSet::new();
@@ -563,7 +573,9 @@ impl Attempt {
                         if aborting.is_some() {
                             continue;
                         }
-                        if let Err(reason) = self.handle(sandbox, &exec, call, op, wait_deadline, &mut waits).await {
+                        // A `ctx.jobs.wait` ends by the deadline known now
+                        // (reads made while it waits only push it back later).
+                        if let Err(reason) = self.handle(sandbox, &exec, call, op, wall_end(), &mut waits).await {
                             aborting = Some(reason);
                             sandbox.cancel(&exec).await;
                             deadline = Instant::now() + grace;
@@ -588,7 +600,11 @@ impl Attempt {
                     }
                 }
                 _ = tokio::time::sleep_until(deadline) => {
-                    if aborting.is_none() {
+                    let pushed = wall_end() + grace;
+                    if aborting.is_none() && pushed > Instant::now() {
+                        // Reads were reported since: not over yet.
+                        deadline = pushed;
+                    } else if aborting.is_none() {
                         aborting = Some(fault_msg(Kind::Limit, "execution_timeout", "The execution exceeded its wall-clock limit"));
                         sandbox.cancel(&exec).await;
                         deadline = Instant::now() + grace;

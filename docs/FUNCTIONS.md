@@ -651,7 +651,8 @@ Un `JobResult` vaut :
   d'erreur si un travail échoue : regardez `status`.
 - À `timeoutMs`, `wait` rend la main avec les statuts du moment. Attendre ne
   consomme pas de CPU mais compte dans les **60 s de durée** de l'exécution qui
-  attend.
+  attend (seule l'attente des lectures d'historique n'y compte pas, voir
+  [Limites](#limites)).
 - Les reprises (`ctx.jobs.continue`) sont suivies : `id` reste celui que vous
   avez reçu, le statut est celui de la dernière exécution de la chaîne.
 - 32 travaux au plus par exécution, profondeur 16. Les travaux partagent le
@@ -1499,7 +1500,7 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | -------------------------- | ----------------------------------------------------- |
 | CPU d'une exécution        | 10 s de temps CPU réel (pas un compte d'instructions), lectures d'historique non comprises |
 | Temps de lecture           | 30 s par exécution, 180 s par workflow (CPU passé par le service à servir `ctx.data.*`) |
-| Durée d'une exécution      | 60 s, attentes comprises (`jobs.wait`, appels `ctx`)  |
+| Durée d'une exécution      | 60 s, attentes comprises (`jobs.wait`, appels `ctx`, stockage), **attente des lectures d'historique non comprise** ; 15 min au plus en tout (voir plus bas) |
 | Mémoire JavaScript         | 256 MiB                                               |
 | Arguments                  | 32 KiB (appel direct, travail) ; 128 KiB par livraison d'événements, direct ou replay (32 vrais trades ≈ 64 Ko ; × ⌈`batchSize`/32⌉ en replay) |
 | Résultat + logs + emits    | 64 KiB par exécution                                  |
@@ -1532,7 +1533,23 @@ compté dans le CPU de l'exécution (`cpuMs`, limite de 10 s) mais à part, dans
 d'un wallet actif ne fait plus échouer une fonction dont le code ne prend que
 quelques centaines de millisecondes. Au-delà de 30 s, l'exécution s'arrête
 avec `read_time_limit` (`limit`) ; une lecture déjà commencée se termine
-d'abord. La durée (60 s) borne toujours le tout.
+d'abord.
+
+**Durée et lectures.** Le temps passé à **attendre** l'historique
+(`walletTrades`, `tokenTrades`, `tokenTotals`, `tokenInfo`, `volumeSearch` :
+décompression, disque, file de lecture du compte) ne compte pas non plus dans
+les 60 s de durée : la limite est repoussée d'autant. Une exécution qui lit
+pendant 3 minutes et calcule 10 s se termine ; une exécution qui calcule ou
+attend autre chose pendant 60 s s'arrête toujours en `wall_limit`. Ce qui
+compte toujours dans les 60 s : votre code, `ctx.jobs.wait`, les autres
+appels `ctx` (état, emits, webhooks) et **`ctx.storage`** (vos propres objets,
+lus et écrits par le service hors de l'historique, avec leur propre budget).
+Garde-fou : 14 minutes d'attente de lecture au plus sont rendues, donc une
+exécution dure **15 minutes au plus** en tout ; au-delà elle s'arrête en
+`wall_limit`. Le temps rendu l'est par pas d'environ 0,2 s. Rien ne change
+dans les mesures : `wallMs` reste la durée réelle (lectures comprises),
+`readMs` le CPU des lectures. Les limites de lecture (30 s de lecture, 256 MiB
+par exécution ; 180 s, 1 GiB par workflow) s'appliquent comme avant.
 
 ## Webhooks
 

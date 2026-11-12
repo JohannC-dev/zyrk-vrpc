@@ -30,6 +30,8 @@ pub struct Fake {
     thread: Option<JoinHandle<std::io::Result<()>>>,
     child: Option<Child>,
     next: u64,
+    /// `ReadWait` frames received, in order (skipped by [`Self::recv`]).
+    pub read_waits: Vec<(String, u64)>,
 }
 
 pub struct Ran {
@@ -142,6 +144,7 @@ impl Fake {
             thread,
             child,
             next: 0,
+            read_waits: Vec::new(),
         };
         match fake.recv() {
             Some(FromSandbox::Ready { pid, isolation }) => {
@@ -157,8 +160,16 @@ impl Fake {
         write_frame(&mut self.stream, message).unwrap();
     }
 
+    /// The next frame but `ReadWait`s (kept in `read_waits`).
     pub fn recv(&mut self) -> Option<FromSandbox> {
-        read_frame(&mut self.stream).unwrap()
+        loop {
+            match read_frame(&mut self.stream).unwrap() {
+                Some(FromSandbox::ReadWait { exec, wait_ms }) => {
+                    self.read_waits.push((exec, wait_ms))
+                }
+                other => return other,
+            }
+        }
     }
 
     pub fn load(&mut self, hash: &str, code: &str) -> Result<Manifest, Failure> {
