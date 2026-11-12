@@ -15,11 +15,12 @@
 //! Needs a THP2 store with the hours of 2026-11-07 12:00 to 15:59 UTC
 //! (`ZYRK_PARITY_THP2`, default `/home/johann/wrc-data/thp2`, only read: the
 //! four hours and the index are copied to a temporary directory) and a built
-//! SDK (`cd funrun/sdk && npm run build`). Skipped, with a message, without
-//! them.
+//! SDK (`cd funrun/sdk && npm ci && npm run build`). Without them the test
+//! prints `SKIP`; `FUNRUN_E2E=1` (CI, which builds the SDK first) turns a
+//! missing SDK into a failure, and `ZYRK_PARITY_THP2` set a missing store.
 mod common;
 use common::*;
-use funrun_proto::columns::HistoryReader;
+use funrun_proto::columns::{HistoryReader, ReadError};
 use funrun_proto::ipc::Outcome;
 use history_columns::{ColumnsReader, Live, export};
 use serde_json::{Value, json};
@@ -102,7 +103,7 @@ const BUNDLE_TEMPLATE: &str = r#"var __app = (() => {
   };
   // ctx.data.tokenTotals, tokenInfo, volumeSearch: each result hashed over
   // its JSON text (ingestion ages, measured at each call, set aside), the
-  // info in clear, errors as code and message.
+  // info in clear, errors as all a program sees of them.
   functions.data = async (ctx, a) => {
     const out = {};
     const steady = (v) => {
@@ -110,14 +111,22 @@ const BUNDLE_TEMPLATE: &str = r#"var __app = (() => {
       return text(JSON.stringify(v));
     };
     const take = async (k, f) => {
-      try { out[k] = await f(); } catch (e) { out[k] = { code: e.code, message: e.message, retryAfterMs: e.retryAfterMs ?? null }; }
+      try { out[k] = await f(); } catch (e) {
+        out[k] = { error: e instanceof Error, name: e.name, code: e.code, message: e.message,
+          retryAfterMs: e.retryAfterMs ?? null, own: Object.keys(e).sort() };
+      }
     };
     await take("totals", async () => steady(await ctx.data.tokenTotals(a.mint)));
     await take("totalsQuoted", async () => steady(await ctx.data.tokenTotals(a.mint, { quote: a.quote })));
     await take("info", () => ctx.data.tokenInfo(a.mint));
     await take("pages", async () => { const pages = []; for await (const p of ctx.data.volumeSearch(a.search)) pages.push(steady(p)); return pages; });
-    if (a.bad) await take("bad", async () => { for await (const p of ctx.data.volumeSearch(a.bad)) return p; });
+    for (const [i, bad] of (a.bad ?? []).entries())
+      await take("bad" + i, async () => { const pages = []; for await (const p of ctx.data.volumeSearch(bad)) pages.push(steady(p)); return pages; });
     return out;
+  };
+  // An error of a call, not caught: the execution fails with it.
+  functions.dataUncaught = async (ctx, a) => {
+    for await (const p of ctx.data.volumeSearch(a.bad[0])) return p;
   };
   // Replay parity: what a handler sees of each delivery.
   functions.onEvents = async (ctx, d) => {
@@ -143,6 +152,87 @@ const BUNDLE_TEMPLATE: &str = r#"var __app = (() => {
   };
   return { default: { __zyrkSdk: "0.2", functions, subscriptions } };
 })();"#;
+
+/// A prerequisite is missing: a `SKIP` line, or a failure when `required`.
+fn skip(why: &str, required: bool) {
+    assert!(!required, "local parity prerequisites missing: {why}");
+    eprintln!("SKIP local parity: {why}");
+}
+
+/// A call of the reader stops after 5 s of work (`query_work_limit`): a
+/// search on these hours takes 1 to 5 s in a debug build on a loaded
+/// machine. That answer measures the machine, not the data: the call is made
+/// again, at most this many times, and never taken for a result.
+const WORK_ATTEMPTS: usize = 6;
+
+/// `f()`, made again while it answers `query_work_limit`.
+fn retry_work<T>(what: &str, f: impl Fn() -> Result<T, ReadError>) -> Result<T, ReadError> {
+    for attempt in 1.. {
+        match f() {
+            Err(e) if e.code == "query_work_limit" && attempt < WORK_ATTEMPTS => {
+                eprintln!("{what}: query_work_limit (attempt {attempt}), again")
+            }
+            other => return other,
+        }
+    }
+    unreachable!()
+}
+
+/// Whether a result of the `data` function holds a `query_work_limit`.
+fn hit_work_limit(v: &Value) -> bool {
+    match v {
+        Value::Object(o) => {
+            o.get("code") == Some(&json!("query_work_limit")) || o.values().any(hit_work_limit)
+        }
+        Value::Array(a) => a.iter().any(hit_work_limit),
+        _ => false,
+    }
+}
+
+/// `[key, String(value)]`, as the sandbox passes search parameters.
+fn flat(p: &Value) -> Vec<(String, String)> {
+    p.as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+            )
+        })
+        .collect()
+}
+
+/// Every page of a search, following the cursor as `ctx.data.volumeSearch`
+/// does.
+fn search_pages(reader: &ColumnsReader, search: &Value) -> Vec<(Vec<(String, String)>, Value)> {
+    let mut p = search.clone();
+    let mut pages = Vec::new();
+    loop {
+        let page = retry_work("search page", || reader.volume_search(&flat(&p))).unwrap();
+        pages.push((flat(&p), page.clone()));
+        let Some(next) = page["nextCursor"].as_str() else {
+            return pages;
+        };
+        p["since"] = page["window"]["since"].clone();
+        p["until"] = page["window"]["until"].clone();
+        p["cursor"] = json!(next);
+    }
+}
+
+/// The JSON a data route answers for a reader error (`funrun::export`):
+/// 503 for outages, else 400, with the kind the sandbox gives the code.
+fn refused(e: &ReadError) -> (u16, String) {
+    let (status, kind) = match e.code.as_str() {
+        "storage_busy" | "history_preparing" | "history_unavailable" => (503, "infrastructure"),
+        "query_work_limit" => (400, "limit"),
+        _ => (400, "program"),
+    };
+    let body = json!({"error": {"kind": kind, "code": e.code, "message": e.message},
+        "retryAfterMs": e.retry_after_ms});
+    (status, body.to_string())
+}
 
 fn source() -> Option<PathBuf> {
     let dir = std::env::var("ZYRK_PARITY_THP2")
@@ -255,16 +345,21 @@ fn rows(
 
 #[test]
 fn local_runs_match_the_sandbox_on_real_hours() {
-    let Some(src) = source() else {
-        eprintln!(
-            "skipped: no THP2 store with the hours of 2026-11-07 12:00-15:59 (ZYRK_PARITY_THP2)"
+    if !["dist/local.js", "dist/export.js", "node_modules"]
+        .iter()
+        .all(|f| sdk().join(f).exists())
+    {
+        return skip(
+            "the SDK is not built (cd funrun/sdk && npm ci && npm run build)",
+            std::env::var("FUNRUN_E2E").as_deref() == Ok("1"),
         );
-        return;
-    };
-    if !sdk().join("dist/local.js").exists() {
-        eprintln!("skipped: build the SDK first (cd funrun/sdk && npm run build)");
-        return;
     }
+    let Some(src) = source() else {
+        return skip(
+            "no THP2 store with the hours of 2026-11-07 12:00-15:59 (ZYRK_PARITY_THP2)",
+            std::env::var_os("ZYRK_PARITY_THP2").is_some(),
+        );
+    };
     let work = tempfile::tempdir().unwrap();
     let store = work.path().join("thp2");
     std::fs::create_dir_all(&store).unwrap();
@@ -402,47 +497,22 @@ fn local_runs_match_the_sandbox_on_real_hours() {
     // reader's JSON text (`funrun::export::HistoryExport::data`), recorded
     // here for the calls `zyrk export --totals/--volume-search` makes.
     let so = "So11111111111111111111111111111111111111112";
-    let search = json!({"since": since / 1000, "until": until / 1000, "limit": 100, "min": "20"});
-    let flat = |p: &Value| -> Vec<(String, String)> {
-        p.as_object()
-            .unwrap()
-            .iter()
-            .filter(|(_, v)| !v.is_null())
-            .map(|(k, v)| {
-                (
-                    k.clone(),
-                    v.as_str().map_or_else(|| v.to_string(), str::to_owned),
-                )
-            })
-            .collect()
-    };
-    // Every page, following the cursor as `ctx.data.volumeSearch` does.
-    let mut p = search.clone();
-    let mut pages = 0;
-    let mut page_answers = Vec::new();
-    let mut searched = Vec::new();
-    loop {
-        let page = reader.volume_search(&flat(&p)).unwrap();
-        for item in page["items"].as_array().unwrap() {
-            searched.push(item["mint"].as_str().unwrap().to_string());
-        }
-        page_answers.push((
-            "/v1/functions/volume/search".into(),
-            flat(&p),
-            Ok(page.clone()),
-        ));
-        pages += 1;
-        let Some(next) = page["nextCursor"].as_str() else {
-            break;
-        };
-        p["since"] = page["window"]["since"].clone();
-        p["until"] = page["window"]["until"].clone();
-        p["cursor"] = json!(next);
-    }
-    assert!(pages > 1, "the search spans several pages");
+    // Half an hour: a few pages, each one a whole search of the hours (the
+    // sandbox makes them again).
+    let search = json!({"since": since / 1000, "until": since / 1000 + 1800,
+        "limit": 50, "min": "20"});
+    let pages = search_pages(&reader, &search);
+    assert!(pages.len() > 1, "the search spans several pages");
+    let searched: Vec<String> = pages
+        .iter()
+        .flat_map(|(_, page)| page["items"].as_array().unwrap().clone())
+        .map(|item| item["mint"].as_str().unwrap().to_string())
+        .collect();
+    let page_count = pages.len();
     // A token created in the copied hours (its info has a creation time),
-    // whose reads stay under the work limit of one call (5 s, tight in a
-    // debug build): `query_work_limit` is a result too, but not one to compare.
+    // whose totals fit in one call (a busy token's may read too many blocks:
+    // that limit holds whatever the machine). Only a choice: its answers
+    // are read again below.
     let mint: &str = searched
         .iter()
         .find(|m| {
@@ -453,17 +523,20 @@ fn local_runs_match_the_sandbox_on_real_hours() {
                 && reader.token_totals(m, Some(so)).is_ok()
         })
         .expect("a token created in the window, whose totals fit in one call");
-    eprintln!("ctx.data on {mint}");
+    eprintln!(
+        "ctx.data on {mint}, a search over {} s",
+        search["until"].as_i64().unwrap() - search["since"].as_i64().unwrap()
+    );
     let mut data_answers = vec![
         (
             format!("/v1/functions/totals/{mint}"),
             vec![],
-            reader.token_totals(mint, None),
+            retry_work("totals", || reader.token_totals(mint, None)),
         ),
         (
             format!("/v1/functions/totals/{mint}"),
             vec![("quote".to_string(), so.to_string())],
-            reader.token_totals(mint, Some(so)),
+            retry_work("totals", || reader.token_totals(mint, Some(so))),
         ),
         (
             format!("/v1/functions/info/{mint}"),
@@ -471,13 +544,34 @@ fn local_runs_match_the_sandbox_on_real_hours() {
             reader.token_info(mint),
         ),
     ];
-    data_answers.extend(page_answers);
-    let data_args = json!({"mint": mint, "quote": so, "search": search,
-        "bad": {"since": 7, "until": 60}});
-    let bad = reader.volume_search(&flat(&data_args["bad"])).unwrap_err();
+    for (query, page) in pages {
+        data_answers.push(("/v1/functions/volume/search".into(), query, Ok(page)));
+    }
+    // Searches the reader refuses for their arguments: exported as errors,
+    // thrown by the same calls in local runs.
+    let (s0, s1) = (search["since"].clone(), search["until"].clone());
+    let bad = vec![
+        json!({"since": 7, "until": 60}),
+        json!({"since": s0, "until": s1, "limit": 1001}),
+        json!({"since": s0, "until": s1, "currency": "usd"}),
+        json!({"since": s0, "until": s1, "cursor": "zzz"}),
+        json!({"since": "x", "until": s1}),
+    ];
+    for b in &bad {
+        let e = retry_work("refused search", || reader.volume_search(&flat(b))).unwrap_err();
+        assert_ne!(refused(&e).0, 503, "{b}: {e:?}");
+        data_answers.push(("/v1/functions/volume/search".into(), flat(b), Err(e)));
+    }
+    let data_args = json!({"mint": mint, "quote": so, "search": search, "bad": bad});
     let answers_json: Vec<Value> = data_answers
         .iter()
-        .map(|(path, query, r)| json!({"path": path, "query": query, "body": r.as_ref().unwrap().to_string()}))
+        .map(|(path, query, r)| {
+            let (status, body) = match r {
+                Ok(v) => (200, v.to_string()),
+                Err(e) => refused(e),
+            };
+            json!({"path": path, "query": query, "status": status, "body": body})
+        })
         .collect();
     // Read time raised for a debug build (the limit changes no result).
     let slow = funrun_proto::limits::ExecLimits {
@@ -486,14 +580,40 @@ fn local_runs_match_the_sandbox_on_real_hours() {
         cpu_ms: 600_000,
         ..Default::default()
     };
-    let hosted_data = fake.run_limited("p", "data", data_args.clone(), slow);
-    let hosted_data = hosted_data.ok().clone();
+    // The same calls in the sandbox: made again while one hit the work
+    // limit (the recorded answers never do).
+    let mut hosted_data = Value::Null;
+    for attempt in 1..=WORK_ATTEMPTS {
+        hosted_data = fake
+            .run_limited("p", "data", data_args.clone(), slow.clone())
+            .ok()
+            .clone();
+        if !hit_work_limit(&hosted_data) {
+            break;
+        }
+        eprintln!("sandbox data run: query_work_limit (attempt {attempt}), again");
+    }
+    assert!(
+        !hit_work_limit(&hosted_data),
+        "the sandbox's calls hit the work limit {WORK_ATTEMPTS} times: machine too loaded"
+    );
+    let hosted_uncaught = fake.run_limited("p", "dataUncaught", data_args.clone(), slow);
+    let Outcome::Failed(f) = &hosted_uncaught.outcome else {
+        panic!("dataUncaught: {:?}", hosted_uncaught.outcome);
+    };
+    let kind = match f.kind {
+        funrun_proto::ipc::FailureKind::User => "program",
+        funrun_proto::ipc::FailureKind::Limit => "limit",
+        funrun_proto::ipc::FailureKind::Infrastructure => "infrastructure",
+        funrun_proto::ipc::FailureKind::Cancelled => "permission",
+    };
+    let hosted_uncaught = json!({"kind": kind, "code": f.code, "message": f.message});
     std::fs::write(work.path().join("program.js"), &bundle).unwrap();
     std::fs::write(
         work.path().join("cases.json"),
         json!({"bundle": "program.js", "cases": spec, "replays": replays,
             "data": {"answers": answers_json, "search": search, "mint": mint, "quote": so,
-                     "args": data_args}})
+                     "bad": bad, "args": data_args}})
         .to_string(),
     )
     .unwrap();
@@ -546,49 +666,37 @@ fn local_runs_match_the_sandbox_on_real_hours() {
         "the trade replay spans several deliveries"
     );
 
-    // ctx.data: the local results equal the sandbox's, once the ingestion
-    // status (ages measured at each call) is set aside.
-    // `bad` is never exported: only the sandbox's error is compared, with the reader's.
-    let steady = |mut v: Value| {
-        v["bad"] = Value::Null;
-        v
-    };
+    // ctx.data: the local results equal the sandbox's, errors included,
+    // once the ingestion status (ages measured at each call) is set aside.
     let local_data: Value = serde_json::from_str(
         printed["data"]["resultText"]
             .as_str()
             .expect("local data run"),
     )
     .unwrap();
+    assert_eq!(local_data, hosted_data, "ctx.data results");
+    let refusals = &data_answers[data_answers.len() - bad.len()..];
+    for (i, (_, _, r)) in refusals.iter().enumerate() {
+        let e = r.as_ref().unwrap_err();
+        let thrown = &hosted_data[format!("bad{i}")];
+        assert_eq!(thrown["error"], true, "bad{i}: {thrown}");
+        assert_eq!(thrown["code"], json!(e.code), "bad{i}");
+        assert_eq!(thrown["message"], json!(e.message), "bad{i}");
+        assert_eq!(thrown["retryAfterMs"], json!(e.retry_after_ms), "bad{i}");
+    }
     assert_eq!(
-        steady(local_data.clone()),
-        steady(hosted_data.clone()),
-        "ctx.data results"
+        printed["data"]["uncaught"], hosted_uncaught,
+        "uncaught error"
     );
-    assert_eq!(hosted_data["bad"]["code"], json!(bad.code));
-    assert_eq!(hosted_data["bad"]["message"], json!(bad.message));
-    assert!(
-        hosted_data["info"]["createdMs"].is_i64() || hosted_data["info"]["createdMs"].is_null()
-    );
-    // An older export (totals only): tokenInfo is derived from the totals,
-    // with the creation time the service gives.
-    let derived: Value =
-        serde_json::from_str(printed["data"]["derivedInfoText"].as_str().unwrap()).unwrap();
-    assert_eq!(
-        derived["createdMs"], hosted_data["info"]["createdMs"],
-        "derived info"
-    );
-    assert_eq!(
-        derived["creation"], hosted_data["info"]["creation"],
-        "derived info"
-    );
+    assert!(hosted_data["info"]["createdMs"].is_i64());
+    // An older export (totals only): tokenInfo fails, never derived from
+    // the totals (the service's info is not).
+    let older = &printed["data"]["olderInfo"];
+    assert_eq!(older["code"], "local_data_missing", "{older}");
     eprintln!(
-        "same  ctx.data (totals, quoted totals, info, {pages} volume pages, an invalid window); info.createdMs {}; derived info {}",
+        "same  ctx.data (totals, quoted totals, info, {page_count} volume pages, {} refused searches, an uncaught error); info.createdMs {}",
+        bad.len(),
         hosted_data["info"]["createdMs"],
-        if derived == hosted_data["info"] {
-            "identical"
-        } else {
-            "same creation, other fields differ"
-        }
     );
 
     let mut report = Vec::new();

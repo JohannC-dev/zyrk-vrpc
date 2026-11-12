@@ -3,7 +3,8 @@
 //
 // <work>/cases.json: { bundle, cases: [{ name, read, responses, runs: [{ fn, args }] }],
 //                      replays: [{ subscription, sinceMs, untilMs }],
-//                      data: { answers: [{ path, query, body }], mint, quote, search, args } }
+//                      data: { answers: [{ path, query, status, body }], mint, quote,
+//                              search, bad, args } }
 // For each case: `exportHistory` writes <work>/data from the recorded answers
 // of the export route (u32 LE length + frame, served in order, as the real
 // route answers the same `after_hour` sequence), then `runLocal` runs the
@@ -85,9 +86,10 @@ for (const r of spec.replays ?? []) {
   });
 }
 // ctx.data: `exportTotals` and `exportVolumeSearch` write <work>/data from
-// the recorded answers of the JSON routes (any other request fails), then
-// the `data` function runs on it; then again without the info file, as an
-// older export left it.
+// the recorded answers of the JSON routes (any other request fails; refused
+// searches are saved as their errors), then the `data` function runs on it,
+// and `dataUncaught`; then `data` again without the info file, as an older
+// export left it.
 let dataRun = null;
 if (spec.data) {
   const d = spec.data;
@@ -96,27 +98,39 @@ if (spec.data) {
       .map(([k, v]) => `${k}=${v}`)
       .sort()
       .join("&")}`;
-  const bodies = new Map(d.answers.map((a) => [key(a.path, a.query), a.body]));
+  const answers = new Map(d.answers.map((a) => [key(a.path, a.query), a]));
   const fetch = async (url) => {
     const u = new URL(url);
-    const body = bodies.get(key(u.pathname, [...u.searchParams]));
-    if (body === undefined) throw new Error(`unexpected request ${u}`);
-    return new Response(body, {
+    const a = answers.get(key(u.pathname, [...u.searchParams]));
+    if (a === undefined) throw new Error(`unexpected request ${u}`);
+    return new Response(a.body, {
+      status: a.status,
       headers: { "content-type": "application/json" },
     });
   };
-  const connection = { url: "http://parity.local", apiKey: "parity", fetch };
+  const warnings = [];
+  const connection = {
+    url: "http://parity.local",
+    apiKey: "parity",
+    fetch,
+    onWarning: (m) => warnings.push(m),
+  };
   await exportTotals(connection, data, d.mint);
   await exportTotals(connection, data, d.mint, d.quote);
   await exportVolumeSearch(connection, data, d.search);
+  for (const bad of d.bad) await exportVolumeSearch(connection, data, bad);
+  if (warnings.length !== d.bad.length)
+    throw new Error(`warnings: ${JSON.stringify(warnings)}`);
   const run = await runLocal({ code }, "data", d.args, { data });
   if (run.status !== "succeeded")
     throw new Error(`data: ${JSON.stringify(run.error)}`);
+  const uncaught = await runLocal({ code }, "dataUncaught", d.args, { data });
   rmSync(join(data, "info"), { recursive: true });
   const older = await runLocal({ code }, "data", d.args, { data });
   dataRun = {
     resultText: run.resultText,
-    derivedInfoText: JSON.stringify(JSON.parse(older.resultText).info),
+    uncaught: uncaught.error,
+    olderInfo: JSON.parse(older.resultText).info,
   };
 }
 process.stdout.write(JSON.stringify({ runs, replays, data: dataRun }));
