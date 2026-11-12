@@ -223,8 +223,7 @@ impl ReadWait {
     pub fn get(&self) -> Duration {
         let others = self
             .stalls
-            .total_except(&self.exec)
-            .saturating_sub(Duration::from_nanos(self.own_ns.load(Ordering::Relaxed)))
+            .caused_by_others(&self.exec, &self.own_ns)
             .saturating_sub(self.stalled_at_start);
         Duration::from_millis(self.reported_ms.load(Ordering::Relaxed)) + others
     }
@@ -259,29 +258,32 @@ impl Stalls {
                 .map_or(Duration::ZERO, |(at, _)| at.elapsed())
     }
 
-    /// [`Self::total`], but without the stall in progress if `exec` causes it.
-    fn total_except(&self, exec: &str) -> Duration {
+    /// [`Self::total`] without the stalls `exec` caused (`own_ns`, and the
+    /// one in progress if it is its). Under the lock [`Self::end`] holds
+    /// while it counts a stall in both.
+    fn caused_by_others(&self, exec: &str, own_ns: &AtomicU64) -> Duration {
         let state = self.lock();
-        state.done
-            + match &state.since {
-                Some((at, by)) if by != exec => at.elapsed(),
-                _ => Duration::ZERO,
-            }
+        let current = match &state.since {
+            Some((at, by)) if by != exec => at.elapsed(),
+            _ => Duration::ZERO,
+        };
+        (state.done + current).saturating_sub(Duration::from_nanos(own_ns.load(Ordering::Relaxed)))
     }
 
     fn begin(&self, exec: &str) {
         self.lock().since = Some((Instant::now(), exec.to_string()));
     }
 
-    /// Ends the stall in progress; its length.
-    fn end(&self) -> Duration {
+    /// Ends the stall in progress, counted in the total and in `own_ns`
+    /// (of the execution that caused it) at once.
+    fn end(&self, own_ns: &AtomicU64) {
         let mut state = self.lock();
         let spent = state
             .since
             .take()
             .map_or(Duration::ZERO, |(at, _)| at.elapsed());
         state.done += spent;
-        spent
+        own_ns.fetch_add(spent.as_nanos() as u64, Ordering::Relaxed);
     }
 }
 
@@ -718,8 +720,7 @@ impl Sandbox {
             Err(mpsc::error::TrySendError::Full(event)) => {
                 self.stalls.begin(exec);
                 let _ = events.send(event).await;
-                let spent = self.stalls.end();
-                own_stall_ns.fetch_add(spent.as_nanos() as u64, Ordering::Relaxed);
+                self.stalls.end(own_stall_ns);
             }
         }
     }
