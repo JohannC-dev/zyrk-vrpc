@@ -572,6 +572,53 @@ le processus de conversion. Ne jamais lancer deux `thp2-live` sur le même
 volume ou deux connexions WSS PumpAPI depuis la même IP. `materialize` est une
 commande interne supervisée ; ne pas la lancer indépendamment du collecteur.
 
+### Cache des replays de token-api (`TOKEN_API_REPLAY_DIR`)
+
+`token-api` tourne avec une racine en lecture seule (`read_only: true`) et le
+magasin monté en lecture seule. Il écrit à un seul endroit : les heures
+préparées des replays (`/internal/v1/replay/events` et `price-signals`, utilisés
+par les replays de funrun) et les fichiers temporaires de SQLite. Le compose lui
+donne pour cela un volume nommé à lui, `token-api-cache`, monté sur
+`/var/cache/token-api` (le dossier existe dans l'image, propriétaire `app`,
+uid 10001 : le volume hérite de ce propriétaire à sa création), avec
+`TOKEN_API_REPLAY_DIR=/var/cache/token-api/replay` et
+`TMPDIR=/var/cache/token-api`. Sans lui, chaque replay échouait avant la
+première livraison (`replay_prepare_failed`, « Read-only file system (os
+error 30) » : le défaut était `/tmp`, en lecture seule dans le conteneur).
+
+| Variable (token-api) | Défaut | Rôle |
+| --- | --- | --- |
+| `TOKEN_API_REPLAY_DIR` | `/var/cache/token-api/replay` dans le compose (hors compose : le répertoire temporaire) | où les heures préparées sont écrites (`token-api-replay-<pid>/`) |
+| `TOKEN_API_REPLAY_CACHE_HOURS` | 12 | heures préparées gardées (les plus anciennes sont supprimées au-delà) |
+
+**Taille.** Mesuré sur le magasin local (heures du 11 novembre) : une heure
+préparée de **tous les tokens** ≈ **125 Mo** (374 Mo pour une fenêtre d'une
+heure, qui prépare aussi l'heure d'avant et celle d'après, 830 000 événements),
+une heure d'**un token** très actif ≈ 1,8 Mo (14 000 événements). Avec 12
+heures gardées, plus celle en préparation et celles encore lues après leur
+éviction : ≈ 15 × 125 Mo ≈ 1,9 Go ; **prévoir 4 Go** sur le disque (marge ×2
+pour les heures chargées). Le volume n'a pas de taille fixe : c'est
+`TOKEN_API_REPLAY_CACHE_HOURS` qui la borne.
+
+**Volume disque plutôt que tmpfs.** Un tmpfs serait compté en RAM (jusqu'à
+4 Go) sur un hôte de 23 Go où funrun prend jusqu'à 9 Go et où le cache de pages
+du noyau sert les lectures froides de l'index THP2 (≈ 16,5 Go) : chaque Go pris
+au cache de pages ralentit les lectures historiques. Les fichiers du cache sont
+écrits une fois puis lus en séquence : le disque convient, et il reste de la
+place (200 Go, THP2 ≈ 55 Go à 30 jours). Le contenu est jetable : au démarrage,
+token-api supprime ce qu'ont laissé les processus précédents.
+
+**Vérification au déploiement.** Au démarrage, token-api crée le répertoire et y
+écrit un fichier d'essai. S'il échoue, il journalise une seule ligne
+`{"error":"replay_dir_unwritable","dir":...,"detail":...}` ; `/health/ready`
+montre `"replay":{"available":false,"error":"replay_dir_unwritable"}` (sans
+changer `ready` : les autres lectures n'en dépendent pas) ; et chaque requête
+de replay répond aussitôt `503 replay_unavailable`
+(`detail.reason = "replay_dir_unwritable"`, message explicite), que funrun
+transmet tel quel sans réessayer. Après correction, redémarrer token-api (la
+vérification est faite une fois par processus). Contrôle après un déploiement :
+`/health/ready` doit montrer `"replay":{"available":true}`.
+
 ### Procédure de bascule vers le contrat 2
 
 Cette procédure est à effectuer séparément ; la PR n’exécute aucune de ces

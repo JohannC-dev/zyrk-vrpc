@@ -446,6 +446,9 @@ const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Fault code of a replay source that asks to come back later; the message
 /// is the wait in milliseconds.
 pub const REPLAY_WAIT: &str = "replay_wait";
+/// Fault code of a replay source that token-api cannot serve at all
+/// (`503 replay_unavailable`): not retried.
+pub const REPLAY_UNAVAILABLE: &str = "replay_unavailable";
 
 #[derive(Clone, Debug)]
 pub struct UpstreamConfig {
@@ -561,6 +564,13 @@ impl HttpUpstream {
             502 if body["error"] == "replay_prepare_failed" => Err(fault_msg(
                 Kind::Infrastructure,
                 "replay_prepare_failed",
+                &body.to_string(),
+            )),
+            // token-api cannot write its replay directory (a deployment
+            // setting): retrying does not help.
+            503 if body["error"] == "replay_unavailable" => Err(fault_msg(
+                Kind::Infrastructure,
+                REPLAY_UNAVAILABLE,
                 &body.to_string(),
             )),
             s if s >= 500 => Err(fault(Kind::Infrastructure, "history_unavailable")),

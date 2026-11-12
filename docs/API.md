@@ -245,6 +245,11 @@ Une requête n'attend jamais :
   `429 {"error":"replay_busy","detail":{"retryAfterMs":N,"retryAfterSeconds":S}}` ;
 - préparation échouée : `502 {"error":"replay_prepare_failed","detail":{"message":...}}`,
   une seule fois (la requête suivante relance la préparation).
+- répertoire de replay non inscriptible (réglage de déploiement,
+  `TOKEN_API_REPLAY_DIR`, vérifié au démarrage) : chaque requête de replay
+  répond aussitôt `503 {"error":"replay_unavailable","detail":{"reason":"replay_dir_unwritable","message":...}}` ;
+  réessayer n'y change rien tant que l'opérateur ne l'a pas corrigé
+  (voir docs/DEPLOY.md, « Cache des replays de token-api »).
 
 Le client redemande après `retryAfterMs`. Pendant qu'une page est lue,
 l'heure suivante est préparée si le pool est libre.

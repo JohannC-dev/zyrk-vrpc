@@ -22,7 +22,10 @@
 //! [`queue_capacity`] jobs): an HTTP request never waits for one. It gets its
 //! page if the hours it needs are ready, else `503 replay_preparing` (the job
 //! is queued, once), `429 replay_busy` (queue full, or [`MERGES`] pages
-//! already merging) or `502 replay_prepare_failed` (reported once).
+//! already merging) or `502 replay_prepare_failed` (reported once). When the
+//! replay directory ([`root`]) cannot be written, checked once at startup
+//! ([`check_dir`]), every replay request fails at once with `503
+//! replay_unavailable` (a deployment setting, not a transient failure).
 //!
 //! `GET /internal/v1/replay/price-signals`: the live price engine, fresh and
 //! private to the job, fed with the same stream on a simulated clock.
@@ -102,6 +105,57 @@ fn root() -> PathBuf {
     std::env::var_os("TOKEN_API_REPLAY_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Whether the replay directory can be written: created if missing, then a
+/// probe file written and deleted. The error is the system's.
+#[doc(hidden)]
+pub fn probe_dir(dir: &Path) -> std::result::Result<(), String> {
+    let probe = dir.join(format!(".token-api-replay-probe-{}", std::process::id()));
+    std::fs::create_dir_all(dir)
+        .and_then(|_| std::fs::write(&probe, b"probe"))
+        .and_then(|_| std::fs::remove_file(&probe))
+        .map_err(|e| e.to_string())
+}
+
+/// [`probe_dir`] of the replay directory, once per process: at startup
+/// ([`super::http::serve`]), which logs one error when it fails, or on the
+/// first replay request. Preparations need the directory: without it
+/// replay requests fail at once ([`unavailable`]).
+pub fn check_dir() -> std::result::Result<(), String> {
+    static DIR: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = root();
+        let r = probe_dir(&dir);
+        if let Err(e) = &r {
+            eprintln!(
+                "{}",
+                json!({"error": "replay_dir_unwritable", "dir": dir.to_string_lossy(), "detail": e,
+                    "hint": "replays are unavailable: set TOKEN_API_REPLAY_DIR to a writable directory (docs/DEPLOY.md)"})
+            );
+        }
+        r
+    })
+    .clone()
+}
+
+/// What `/health/ready` says of replays (not part of `ready`: the other
+/// reads do not need the directory).
+pub fn dir_status() -> Value {
+    match check_dir() {
+        Ok(()) => json!({"available": true}),
+        Err(_) => json!({"available": false, "error": "replay_dir_unwritable"}),
+    }
+}
+
+/// `503 replay_unavailable`: the replay directory cannot be written.
+fn unavailable() -> anyhow::Error {
+    api_err(
+        503,
+        "replay_unavailable",
+        json!({"reason": "replay_dir_unwritable",
+            "message": "History replays are unavailable on this server: its replay directory cannot be written (a deployment setting, TOKEN_API_REPLAY_DIR). Other history reads are not affected; retrying does not help until the operator fixes it."}),
+    )
 }
 
 /// Deletes the run directories of processes that ended (a crash, a restart)
@@ -1001,6 +1055,7 @@ pub fn prepare_stats(
 pub fn events(s: &mut Store, p: &Params) -> Result<Value> {
     let start = Instant::now();
     let w = window(p, MAX_WINDOW_MS)?;
+    check_dir().map_err(|_| unavailable())?;
     let mints = mints_of(p)?.map(Arc::new);
     let scope = scope_id(mints.as_deref());
     let limit: usize = match p.get("limit").map(|l| l.parse()) {
@@ -1194,6 +1249,7 @@ fn op_of(item: &Value) -> Option<Op> {
 /// result once (asking again starts a new job).
 pub fn price_signals(s: &mut Store, p: &Params) -> Result<Value> {
     let w = window(p, MAX_PRICE_WINDOW_MS)?;
+    check_dir().map_err(|_| unavailable())?;
     let Some(mints) = mints_of(p)? else {
         bail!(api_err(
             400,
