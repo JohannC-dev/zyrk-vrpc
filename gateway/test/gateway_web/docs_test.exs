@@ -147,12 +147,17 @@ defmodule GatewayWeb.DocsTest do
 
     for text <- [
           "**4401**",
-          "**4403**",
           ~s("invalid_key"),
-          ~s("key_suspended"),
-          ~s("account_changed")
+          ~s("unauthorized"),
+          "`keyRefusalWindowMs` (default 360000, 6 min)",
+          ~s("account_changed"),
+          "a moved key is not\n  detected"
         ],
         do: assert(@doc_md =~ text, text)
+
+    # Never sent: a suspended account's key is absent from the key table.
+    refute @doc_md =~ "4403"
+    refute @doc_md =~ "key_suspended\""
   end
 
   test "le stockage utilisateur et ses limites sont documentés" do
