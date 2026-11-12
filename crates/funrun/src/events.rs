@@ -1406,26 +1406,41 @@ mod tests {
         assert_eq!(deliveries.len(), 1);
         assert!(deliveries[0].iter().all(|e| e["kind"] == "trade"));
         assert_eq!(deliveries[0][0]["operation"]["publishSeq"], 101);
-        // Too far behind to read again in one round: one gap.
+        // Behind by thousands, as far back as token-api keeps: read again
+        // (over a few rounds), no `retention`; only its own backlog beyond
+        // `maxReplayEvents` is skipped.
         set_paused(true);
         round(&f, now_ms()).await;
         f.fake.state().market.extend(busy(801, 4000, &[]));
         round(&f, now_ms()).await;
         set_paused(false);
-        let (deliveries, _) = round(&f, now_ms()).await;
+        let mut deliveries = Vec::new();
+        for _ in 0..4 {
+            let (d, _) = round(&f, now_ms()).await;
+            if !d.is_empty() {
+                deliveries = d;
+                break;
+            }
+        }
         let cursor = |p: &str| f.subs(p)[0].cursor;
         assert_eq!(cursor("a"), 4000);
-        // What the feed still keeps (after 800) counts: 3 200 trades, the
-        // last 1 000 (`maxReplayEvents`) are delivered.
         assert_eq!(
-            deliveries[0][..2],
-            [
-                json!({"kind": "gap", "reason": "retention", "after": 132, "resumeAfter": 800}),
-                json!({"kind": "gap", "reason": "replay_limit", "after": 800, "resumeAfter": 3000}),
-            ]
+            deliveries[0][0],
+            json!({"kind": "gap", "reason": "replay_limit", "after": 132, "resumeAfter": 3000})
         );
-        assert_eq!(deliveries[0][2]["operation"]["publishSeq"], 3001);
+        assert_eq!(deliveries[0][1]["operation"]["publishSeq"], 3001);
         assert_eq!(cursor("b"), 3032);
+        // Beyond what a few rounds read again: one `retention` gap.
+        set_paused(true);
+        round(&f, now_ms()).await;
+        f.fake.state().market.extend(busy(4001, 20_000, &[]));
+        for _ in 0..6 {
+            round(&f, now_ms()).await;
+        }
+        set_paused(false);
+        let (deliveries, _) = round(&f, now_ms()).await;
+        assert_eq!(deliveries[0][0]["reason"], "retention");
+        assert_eq!(deliveries[0][0]["after"], 3032);
     }
 
     #[tokio::test]

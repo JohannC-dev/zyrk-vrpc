@@ -6,8 +6,10 @@
 //! subscription classifies those after its own cursor.
 //!
 //! A publication is kept as its JSON text plus the few fields triggers look
-//! at (a parsed trade takes about 8 times its text): only the delivered ones
-//! are parsed again.
+//! at (measured: about 4.5 kB kept per publication, against about 13 kB
+//! parsed): only the delivered ones are parsed again. [`MAX_KEPT`] then
+//! bounds the feed near 60-70 MB with real trades (~2.4 kB of text with
+//! `market`), up to `MAX_PAGES * PAGE` more within a round.
 //!
 //! `maxReplayEvents` and the delivery batch count the subscription's own
 //! events, not the publications it scanned: a subscription whose trigger
@@ -18,7 +20,7 @@ use std::sync::Mutex;
 
 use serde_json::{Value, json};
 
-use crate::error::Fault;
+use crate::error::{Fault, Kind, fault};
 use crate::events::{Publication, classify_page, owns};
 use crate::model::{Options, Recovery, StoredSubscription, Trigger};
 use crate::pool_events::scanned;
@@ -176,8 +178,10 @@ impl MarketFeed {
             self.trim(floor);
             let target = floor.max(self.oldest - 1);
             let budget = MAX_PAGES as i64 * i64::from(PAGE);
-            // Never from further back: the subscriptions at the head would wait.
-            if target < self.start && self.head - target <= budget / 2 {
+            // As far back as token-api keeps (about MAX_KEPT): a subscription
+            // resumed after a few seconds gets its events, and the ones at
+            // the head wait the few rounds of that read at most.
+            if target < self.start && self.head - target <= 3 * budget {
                 self.restart(target);
             }
         }
@@ -204,6 +208,15 @@ impl MarketFeed {
                 after = self.scanned;
             }
             let next = scanned(&page, after, PAGE).min(page.head_seq);
+            // A cursor taken from out-of-order numbers could go back and
+            // deliver twice: refuse the page, as the per-subscription drain did.
+            let mut previous = self.events.back().map_or(after, Kept::seq).max(after);
+            for e in page.items.iter().filter(|e| e.publish_seq > after) {
+                if e.publish_seq <= previous {
+                    return Err(fault(Kind::Infrastructure, "non_monotonic_feed"));
+                }
+                previous = e.publish_seq;
+            }
             self.events.extend(
                 page.items
                     .into_iter()
@@ -243,15 +256,7 @@ impl MarketFeed {
         if self.head < cursor {
             gap(&mut events, &mut cursor, "source_reset", self.head, "head");
         }
-        if cursor < self.start {
-            gap(
-                &mut events,
-                &mut cursor,
-                "retention",
-                self.start,
-                "resumeAfter",
-            );
-        }
+        // Before `retention`: one gap only.
         // nextAt records the last successful poll, including across restarts.
         if sub.spec.recovery == Recovery::Latest
             && sub.next_at < now - options.recovery_stale_ms
@@ -262,6 +267,15 @@ impl MarketFeed {
                 &mut cursor,
                 "recovery_disabled",
                 self.head,
+                "resumeAfter",
+            );
+        }
+        if cursor < self.start {
+            gap(
+                &mut events,
+                &mut cursor,
+                "retention",
+                self.start,
                 "resumeAfter",
             );
         }

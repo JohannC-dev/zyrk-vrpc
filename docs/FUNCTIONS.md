@@ -730,10 +730,11 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
   au plus 32 événements de l'abonnement ; s'il en a davantage en attente, la
   suivante reprend juste après. Il ne reçoit `replay_limit` que si plus de
   `maxReplayEvents` de ses événements attendent : les plus anciens sont
-  sautés, en un seul `gap`. Les trades sont gardés une trentaine de secondes
-  (par token-api, et par funrun pour les abonnements en retard) : un
-  abonnement arrêté plus longtemps reçoit un seul `gap` `retention` pour tout
-  le trou. Avec `recovery: "latest"`, un abonnement neuf part du présent, et
+  sautés, en un seul `gap`. Les trades sont gardés environ 10 000 publications
+  (une trentaine de secondes, moins aux pointes du marché) : un abonnement
+  arrêté plus longtemps reçoit un `gap` `retention` pour tout le trou, puis
+  au besoin un `replay_limit` si ce qui reste de ses événements dépasse
+  `maxReplayEvents`. Avec `recovery: "latest"`, un abonnement neuf part du présent, et
   un abonnement qui n'a pas été servi depuis plus de 5 s (coupure, longue
   livraison) saute au présent avec un seul `gap` `recovery_disabled`.
 - `volume` **sans** `windowMs` : le volume cumulé depuis la création du token
