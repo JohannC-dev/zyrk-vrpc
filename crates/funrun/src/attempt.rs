@@ -210,6 +210,7 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
                 Some("cancelled"),
                 0.0,
                 0.0,
+                0.0,
             );
             return engine.job_changed();
         }
@@ -389,6 +390,7 @@ fn observe_failure(
         Some(code),
         usage.cpu_ms,
         usage.read_ms,
+        usage.wall_ms,
     );
 }
 
@@ -1381,6 +1383,7 @@ impl Attempt {
                     (outcome == Ending::Cancelled).then_some("cancelled"),
                     self.usage.cpu_ms,
                     self.usage.read_ms,
+                    self.usage.wall_ms,
                 );
                 self.engine.job_changed()
             }
@@ -1563,6 +1566,7 @@ impl Attempt {
                     None,
                     self.usage.cpu_ms,
                     self.usage.read_ms,
+                    self.usage.wall_ms,
                 );
                 InlineEnd::Done(next)
             }

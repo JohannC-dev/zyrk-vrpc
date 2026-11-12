@@ -90,6 +90,19 @@ impl Verdicts {
         verdict
     }
 
+    /// The cached answer, if any and not being looked up right now (the
+    /// admin snapshot: never calls the gateway, never waits).
+    pub fn peek(&self, account: &str) -> Option<Verdict> {
+        let slot = self
+            .slots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(account)?
+            .clone();
+        let cached = slot.try_lock().ok()?;
+        cached.as_ref().map(|c| c.verdict.clone())
+    }
+
     /// Like [`Verdicts::get`], answered `authorization_unavailable` after
     /// `limit`. The lookup goes on in the background and fills the cache.
     pub async fn within(self: &Arc<Self>, account: &str, limit: Duration) -> Verdict {

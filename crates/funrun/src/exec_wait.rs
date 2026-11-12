@@ -69,6 +69,8 @@ type Key = (String, String);
 struct Inner {
     closed: bool,
     held: usize,
+    /// Most requests held at once since start (admin snapshot).
+    peak: usize,
     per_account: HashMap<String, usize>,
     /// Waiters by job: `(token, notify)`.
     by_job: HashMap<Key, Vec<(u64, Arc<Notify>)>>,
@@ -85,6 +87,10 @@ pub struct Watchers {
     notified: AtomicU64,
     /// Re-reads of the store by woken waiters (tests).
     rereads: AtomicU64,
+    /// Holds granted, and refused because a cap was reached (answered at
+    /// once instead), since start (admin snapshot).
+    granted: AtomicU64,
+    refused: AtomicU64,
     /// See [`Watchers::pause_after_first_read`].
     #[cfg(feature = "test-hooks")]
     pause: Mutex<Option<Arc<Pause>>>,
@@ -123,10 +129,16 @@ impl Watchers {
     pub fn hold(self: &Arc<Self>, account: &str, ids: &[&str], limits: WaitLimits) -> Option<Hold> {
         let mut inner = self.lock();
         let mine = inner.per_account.get(account).copied().unwrap_or(0);
-        if inner.closed || inner.held >= limits.max_held || mine >= limits.max_held_per_account {
+        if inner.closed {
             return None;
         }
+        if inner.held >= limits.max_held || mine >= limits.max_held_per_account {
+            self.refused.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        self.granted.fetch_add(1, Ordering::Relaxed);
         inner.held += 1;
+        inner.peak = inner.peak.max(inner.held);
         *inner.per_account.entry(account.to_string()).or_insert(0) += 1;
         inner.next += 1;
         let token = inner.next;
@@ -190,6 +202,19 @@ impl Watchers {
     /// Requests held now.
     pub fn held(&self) -> usize {
         self.lock().held
+    }
+
+    /// What the admin snapshot shows: held now, the peak, the accounts
+    /// holding, and holds granted or refused (cap reached) since start.
+    pub fn admin(&self) -> serde_json::Value {
+        let inner = self.lock();
+        serde_json::json!({
+            "held": inner.held,
+            "peak": inner.peak,
+            "accounts": inner.per_account.values().filter(|n| **n > 0).count(),
+            "granted": self.granted.load(Ordering::Relaxed),
+            "refused": self.refused.load(Ordering::Relaxed),
+        })
     }
 
     pub fn notified(&self) -> u64 {
@@ -307,8 +332,19 @@ mod tests {
         drop(a1);
         assert_eq!(w.held(), 2);
         let a3 = w.hold("a", &["z"], limits(3, 2)).unwrap();
+        let admin = w.admin();
+        assert_eq!(
+            (admin["held"].as_u64(), admin["peak"].as_u64()),
+            (Some(3), Some(3))
+        );
+        assert_eq!(admin["accounts"], 2);
+        assert_eq!(
+            (admin["granted"].as_u64(), admin["refused"].as_u64()),
+            (Some(4), Some(2))
+        );
         drop((a2, a3, b1));
         assert_eq!(w.held(), 0);
+        assert_eq!(w.admin()["accounts"], 0);
         assert!(w.lock().by_job.is_empty() && w.lock().all.is_empty());
         w.close();
         assert!(w.hold("a", &["x"], limits(3, 2)).is_none(), "closed");

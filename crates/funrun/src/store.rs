@@ -107,6 +107,23 @@ pub struct AccountQueue {
     pub running: u64,
     /// Distinct workflows with a queued or running job.
     pub workflows: u64,
+    /// `available_at` of the oldest queued job that may run now (not a
+    /// retry or child that waits for later): how long the queue makes
+    /// work wait. `None`: nothing ready.
+    pub oldest_ready_at: Option<i64>,
+}
+
+/// Queued jobs whose time has come and whose subscription batch is not
+/// behind another one (what [`Store::due_jobs`] offers the scheduler), per
+/// account, program and kind ([`Store::admin_ready`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadyGroup {
+    pub account: String,
+    pub program: String,
+    /// Replay jobs (they also need one of the account's replay slots).
+    pub replay: bool,
+    pub jobs: u64,
+    pub oldest_ready_at: i64,
 }
 const DAY_MS: i64 = 86_400_000;
 /// Events stay replayable this long, and at most this many per account.
@@ -1670,18 +1687,45 @@ impl Store {
     }
 
     /// Queued and running jobs per account (`jobs_queue` index: only
-    /// active rows are read).
-    pub fn admin_queues(&self) -> Result<Vec<AccountQueue>> {
+    /// active rows are read; the oldest ready job comes from the same rows).
+    pub fn admin_queues(&self, now: i64) -> Result<Vec<AccountQueue>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT account, SUM(status='queued'), SUM(status='running'), COUNT(DISTINCT workflow)
+            "SELECT account, SUM(status='queued'), SUM(status='running'), COUNT(DISTINCT workflow),
+                    MIN(CASE WHEN status='queued' AND available_at<=?1 THEN available_at END)
              FROM jobs WHERE status IN ('queued','running') GROUP BY account",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map([now], |r| {
             Ok(AccountQueue {
                 account: r.get(0)?,
                 queued: r.get::<_, i64>(1)? as u64,
                 running: r.get::<_, i64>(2)? as u64,
                 workflows: r.get::<_, i64>(3)? as u64,
+                oldest_ready_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The due jobs grouped by (account, program, replay or not): the admin
+    /// snapshot tells, from memory, which of them could start now (the
+    /// scheduler leaves the others queued on purpose). Same rows and index
+    /// as [`Store::due_jobs`]; the replay flag comes from the queued job's
+    /// body.
+    pub fn admin_ready(&self, now: i64) -> Result<Vec<ReadyGroup>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT j.account, j.program, json_extract(j.body,'$.replay') IS NOT NULL,
+                    COUNT(*), MIN(j.available_at)
+             FROM jobs j WHERE j.status='queued' AND j.available_at<=?1
+               AND NOT ({SUBSCRIPTION_WAITS})
+             GROUP BY 1, 2, 3"
+        ))?;
+        let rows = stmt.query_map([now], |r| {
+            Ok(ReadyGroup {
+                account: r.get(0)?,
+                program: r.get(1)?,
+                replay: r.get(2)?,
+                jobs: r.get::<_, i64>(3)? as u64,
+                oldest_ready_at: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -2586,9 +2630,17 @@ mod tests {
             db.read(|s| s.admin_top_recent("0000-00-00", 5)).unwrap().1,
             0
         );
-        let queues = db.read(|s| s.admin_queues()).unwrap();
+        let queues = db.read(|s| s.admin_queues(now_ms())).unwrap();
         assert_eq!(queues.len(), 1);
         assert_eq!((queues[0].queued, queues[0].running), (2, 0));
+        // Both are ready now: the oldest's time is reported.
+        assert!(queues[0].oldest_ready_at.is_some_and(|t| t <= now_ms()));
+        let earlier = db.read(|s| s.admin_queues(0)).unwrap();
+        assert_eq!(earlier[0].oldest_ready_at, None, "not ready yet at t=0");
+        let ready = db.read(|s| s.admin_ready(now_ms())).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!((ready[0].jobs, ready[0].replay), (2, false));
+        assert!(db.read(|s| s.admin_ready(0)).unwrap().is_empty());
         assert!(db.file_bytes() > 0);
     }
 

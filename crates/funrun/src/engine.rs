@@ -139,6 +139,10 @@ pub struct Engine {
 #[derive(Clone, Debug, Default)]
 pub struct LiveCounts {
     pub running: HashMap<String, usize>,
+    /// Of which replay attempts (they share `replay.parallel` slots).
+    pub replaying: HashMap<String, usize>,
+    /// (account, program) being deployed.
+    pub deploying_programs: HashSet<(String, String)>,
     pub waiting: HashMap<String, u32>,
     /// Deployments in progress.
     pub deploying: usize,
@@ -295,6 +299,7 @@ impl Engine {
                 Some("service_restarted"),
                 0.0,
                 0.0,
+                0.0,
             );
         }
         Ok(())
@@ -311,6 +316,7 @@ impl Engine {
             "",
             Ending::Refused,
             Some("service_capacity"),
+            0.0,
             0.0,
             0.0,
         );
@@ -434,13 +440,20 @@ impl Engine {
     pub fn live_counts(&self) -> LiveCounts {
         let state = self.lock();
         let mut running: HashMap<String, usize> = HashMap::new();
+        let mut replaying: HashMap<String, usize> = HashMap::new();
         for a in state.active.values() {
             *running.entry(a.job.account.clone()).or_default() += 1;
+            if a.job.replay.is_some() {
+                *replaying.entry(a.job.account.clone()).or_default() += 1;
+            }
         }
+        let deploying_programs = self.deploying_set().clone();
         LiveCounts {
             running,
+            replaying,
             waiting: state.waiting.clone(),
-            deploying: self.deploying_set().len(),
+            deploying: deploying_programs.len(),
+            deploying_programs,
             stopping: state.stopping,
         }
     }
