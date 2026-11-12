@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use funrun_proto::columns::HistoryReader;
+use funrun_proto::columns::{HistoryReader, ReadRequest};
 use funrun_proto::ipc::{
     CallId, ExecId, Failure, FailureKind, FromSandbox, Manifest, OpError, Outcome, RunRequest,
     SDK_VERSION, Usage,
@@ -75,6 +75,8 @@ pub struct Shared {
     pub out: Arc<Outbox>,
     pub watchdog: Arc<Watchdog>,
     pub events: Sender<crate::server::Event>,
+    /// [`crate::SandboxConfig::batch_reads`].
+    pub batch_reads: bool,
 }
 
 /// Runs a worker until `Stop` or until its channel closes.
@@ -242,6 +244,10 @@ pub struct ExecState {
     /// Array buffer budget of the isolate: natives charge the buffers they
     /// hand to the guest (history columns, `TextEncoder`) to it.
     pub budget: Arc<BufferBudget>,
+    /// [`crate::SandboxConfig::batch_reads`]: the bootstrap batches reads.
+    pub batch_reads: bool,
+    /// Reads of the batch being handed to the reader (`N.hint`), bounded.
+    pub hints: Vec<ReadRequest>,
 }
 
 pub type ExecSlot = Rc<RefCell<ExecState>>;
@@ -313,6 +319,8 @@ fn run_execution(
         read_over: false,
         reads: reads.clone(),
         budget: engine_ref.budget.clone(),
+        batch_reads: shared.batch_reads,
+        hints: Vec::new(),
     }));
     let running = Arc::new(Running::new(
         request.execution.id.clone(),
@@ -442,6 +450,8 @@ fn load_bundle(
         read_over: false,
         reads: reads.clone(),
         budget: engine_ref.budget.clone(),
+        batch_reads: shared.batch_reads,
+        hints: Vec::new(),
     }));
     let running = Arc::new(Running::new(
         format!("load:{}", bundle.hash),

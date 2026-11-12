@@ -576,6 +576,11 @@ pub struct ReadError {
 /// Implemented by `history-columns`; the sandbox calls it in-process.
 pub trait HistoryReader: Send + Sync {
     fn read_hour(&self, request: &ReadRequest) -> ReadResult;
+    /// A hint only: the calling thread will read `requests` next, one by
+    /// one with [`Self::read_hour`], in this order. A reader may start the
+    /// disk work of all of them now (nothing decoded, nothing kept for the
+    /// reads, no result changed); the default does nothing.
+    fn hint_reads(&self, _requests: &[ReadRequest]) {}
     /// Small results keep their current JSON shape (`/v1/tokens/{mint}/totals`).
     fn token_totals(&self, mint: &str, quote: Option<&str>)
     -> Result<serde_json::Value, ReadError>;

@@ -47,6 +47,7 @@ mod btree;
 mod days;
 pub mod export;
 mod flat;
+mod hint;
 #[doc(hidden)]
 pub mod profile;
 mod row;
@@ -304,9 +305,14 @@ pub struct ColumnsReader {
     options: ReadOptions,
     /// Each caller's read in progress ([`ReadOptions::read_ahead`]).
     ahead: ahead::Callers,
+    /// Hint streams of the last batch of each caller ([`HistoryReader::hint_reads`]).
+    batches: hint::Batches,
     /// Blocks planned per window at most (`sealed::PLANNED_BLOCKS`; lowered
     /// by tests).
     planned_blocks: usize,
+    /// CPU time a batch hint plans at most (`hint::CPU_BUDGET_NS`; changed
+    /// by tests).
+    hint_budget_ns: u64,
     /// Window plans made so far (tests, measurements).
     window_plans: std::sync::atomic::AtomicU64,
     _ticker: Option<Ticker>,
@@ -350,7 +356,9 @@ impl ColumnsReader {
             pool: Mutex::new(Vec::new()),
             options: ReadOptions::from_env(),
             ahead: ahead::Callers::default(),
+            batches: hint::Batches::default(),
             planned_blocks: sealed::PLANNED_BLOCKS,
+            hint_budget_ns: hint::CPU_BUDGET_NS,
             window_plans: Default::default(),
             _ticker: ticker,
         };
@@ -375,6 +383,21 @@ impl ColumnsReader {
     pub fn with_planned_blocks(mut self, n: usize) -> Self {
         self.planned_blocks = n.max(1);
         self
+    }
+
+    /// This reader with batch hints planning `ns` of CPU time at most
+    /// (tests, measurements).
+    #[doc(hidden)]
+    pub fn with_hint_budget_ns(mut self, ns: u64) -> Self {
+        self.hint_budget_ns = ns;
+        self
+    }
+
+    /// Hint streams the calling thread's last batch hint opened and its
+    /// reads have not closed yet (tests).
+    #[doc(hidden)]
+    pub fn open_hint_streams(&self) -> usize {
+        self.batches.open_here()
     }
 
     /// Window plans made so far (tests, measurements).
@@ -455,6 +478,16 @@ impl ColumnsReader {
     }
 
     fn read(&self, r: &ReadRequest) -> ReadResult {
+        // Hinted by the caller's last batch: done once read, whatever the outcome.
+        let hinted = self.batches.take(r);
+        let out = self.read_unhinted(r);
+        if let Some(stream) = hinted {
+            hint::end(stream);
+        }
+        out
+    }
+
+    fn read_unhinted(&self, r: &ReadRequest) -> ReadResult {
         let Some(limits) = &self.options.read_ahead else {
             return self.read_bounded(r, None, None).map(|o| o.batch);
         };
@@ -1001,6 +1034,10 @@ fn read_error(e: anyhow::Error) -> ReadError {
 impl HistoryReader for ColumnsReader {
     fn read_hour(&self, request: &ReadRequest) -> ReadResult {
         self.read(request)
+    }
+
+    fn hint_reads(&self, requests: &[ReadRequest]) {
+        self.hint_batch(requests)
     }
 
     fn token_totals(&self, mint: &str, quote: Option<&str>) -> Result<Value, ReadError> {

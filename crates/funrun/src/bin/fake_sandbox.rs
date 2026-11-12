@@ -573,6 +573,13 @@ fn load(code: &str) -> Result<(Value, Manifest), Failure> {
 }
 
 fn main() {
+    // Tests: the environment this process was given, one `key=value` a line.
+    if let Ok(dump) = std::env::var("FAKE_ENV_DUMP") {
+        let text: String = std::env::vars()
+            .map(|(k, v)| format!("{k}={v}\n"))
+            .collect();
+        std::fs::write(dump, text).expect("FAKE_ENV_DUMP");
+    }
     let path = std::env::var(funrun_proto::ipc::env::SOCKET).expect("FUNRUN_SOCKET");
     let mut reader = UnixStream::connect(&path).expect("connect to orchestrator");
     let writer: Writer = Arc::new(Mutex::new(reader.try_clone().expect("clone socket")));

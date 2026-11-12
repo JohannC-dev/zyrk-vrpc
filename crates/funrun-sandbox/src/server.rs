@@ -24,6 +24,15 @@ pub struct SandboxConfig {
     pub workers: usize,
     /// Limits used to validate bundles at `Load`.
     pub load_limits: ExecLimits,
+    /// History reads a guest issues before yielding are read as one batch,
+    /// their disk work overlapped (`docs/READ_PATH.md`, "Lectures en lot").
+    /// Default: `FUNRUN_BATCH_READS` (`on`, `1` or `true`), off when unset.
+    pub batch_reads: bool,
+}
+
+/// `FUNRUN_BATCH_READS`: `on`, `1` or `true` turns the batched reads on.
+pub fn batch_reads_from_env() -> bool {
+    std::env::var("FUNRUN_BATCH_READS").is_ok_and(|v| matches!(v.trim(), "on" | "1" | "true"))
 }
 
 impl Default for SandboxConfig {
@@ -31,6 +40,7 @@ impl Default for SandboxConfig {
         Self {
             workers: 8,
             load_limits: ExecLimits::default(),
+            batch_reads: batch_reads_from_env(),
         }
     }
 }
@@ -70,6 +80,7 @@ impl Workers {
             out: Arc::new(Outbox::new(stream.try_clone()?)),
             watchdog: Watchdog::start(),
             events: events_tx,
+            batch_reads: config.batch_reads,
         });
         let mut senders = Vec::new();
         let mut handles = Vec::new();

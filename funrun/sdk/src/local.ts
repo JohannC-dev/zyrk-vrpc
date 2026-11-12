@@ -56,6 +56,28 @@ import {
 } from "./sdk.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
+let batchReadsSaid = false;
+/**
+ * Batched history reads (`FUNRUN_BATCH_READS`, docs/READ_PATH.md section 5),
+ * one rule for both sides: the hosted sandboxes follow the variable of the
+ * funrun service, this runner the variable of its own process, read the same
+ * way (`on`, `1` or `true`: on; unset or anything else: off, the default of
+ * both). Set it the same way on both sides; when it is set here, the state
+ * used is said once per process on stderr.
+ */
+function batchReadsFromEnv(): boolean {
+  const raw = process.env.FUNRUN_BATCH_READS;
+  const v = (raw ?? "").trim();
+  const on = v === "on" || v === "1" || v === "true";
+  if (raw !== undefined && !batchReadsSaid) {
+    batchReadsSaid = true;
+    process.stderr.write(
+      `zyrk local runner: FUNRUN_BATCH_READS=${JSON.stringify(raw)}: batched history reads ${on ? "on" : "off"} (hosted functions batch only when the service has the same setting; off there by default)\n`,
+    );
+  }
+  return on;
+}
+
 let bootstrapText: string | undefined;
 /** The sandbox bootstrap shipped with the package (see scripts/build.mjs). */
 export function sandboxBootstrap(): string {
@@ -888,6 +910,11 @@ export class LocalRunner {
     };
     return {
       maxDepth: this.limits.account.maxDepth,
+      // Batched history reads, as the sandbox's switch (`FUNRUN_BATCH_READS`,
+      // off by default): same order of calls and settlements as there; the
+      // hint has nothing to do here (no cold disk).
+      batchReads: batchReadsFromEnv(),
+      hint: () => undefined,
       fail: (code: unknown, message: unknown) =>
         sdkError(
           new HostError(

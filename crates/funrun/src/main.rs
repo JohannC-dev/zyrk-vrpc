@@ -398,15 +398,27 @@ async fn main() {
     {
         log_event("warning", &[("message", &warning)]);
     }
-    for key in [
-        "RUST_BACKTRACE",
-        "FUNRUN_SANDBOX_LOG",
-        history_columns::DECODER_ENV,
-    ] {
-        if let Ok(value) = std::env::var(key) {
-            sandbox_env.push((key.to_string(), value));
-        }
-    }
+    // Passed on to every sandbox (whose environment is cleared): the
+    // decoder, batched reads, the read path switches (docs/READ_PATH.md).
+    let forwarded = funrun::sandbox::forwarded_env(|key| std::env::var(key).ok());
+    let switches: Vec<String> = forwarded
+        .iter()
+        .filter(|(k, _)| k.starts_with("TOKEN_HISTORY_") || k == "FUNRUN_BATCH_READS")
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    let batch = forwarded
+        .iter()
+        .any(|(k, v)| k == "FUNRUN_BATCH_READS" && matches!(v.trim(), "on" | "1" | "true"));
+    // Said once: the state the sandboxes run in. The SDK's local runner
+    // follows the same variable of its own process (docs/READ_PATH.md).
+    log_event(
+        "sandbox_read_switches",
+        &[
+            ("batch_reads", if batch { "on" } else { "off" }),
+            ("set", &switches.join(" ")),
+        ],
+    );
+    sandbox_env.extend(forwarded);
     // One publisher of the open live hours for every sandbox (instead of
     // ~200 MB and ~16 s of catch-up per account process); kept alive with
     // the service.

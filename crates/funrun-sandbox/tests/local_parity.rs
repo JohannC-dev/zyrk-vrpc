@@ -101,6 +101,25 @@ const BUNDLE_TEMPLATE: &str = r#"var __app = (() => {
       return { n, buys, sells, events, vol: vol.toString(), pnl, pos, vwap, traders: traders.size, first, last };
     },
   };
+  // Several iterators of one read at once, mixed with other microtasks:
+  // the order a program sees (the same locally, with FUNRUN_BATCH_READS on
+  // or off: docs/READ_PATH.md, "Lectures en lot").
+  functions.orders = async (ctx, a) => {
+    const out = [];
+    const iterable = { [Symbol.asyncIterator]: () => read(ctx, a)[Symbol.asyncIterator]() };
+    const tasks = [0, 1, 2].map(async (k) => {
+      let n = 0;
+      for await (const b of iterable) {
+        out.push(k + ":" + b.hour + ":" + b.length);
+        if (++n === 2) break;
+      }
+    });
+    const other = (async () => { await null; out.push("other"); })();
+    Promise.resolve().then(() => out.push("micro"));
+    const won = await Promise.race([iterable[Symbol.asyncIterator]().next().then(() => "read"), Promise.resolve("resolved")]);
+    await Promise.all([...tasks, other]);
+    return { out, won };
+  };
   // ctx.data.tokenTotals, tokenInfo, volumeSearch: each result hashed over
   // its JSON text (ingestion ages, measured at each call, set aside), the
   // info in clear, errors as all a program sees of them.
@@ -468,6 +487,7 @@ fn local_runs_match_the_sandbox_on_real_hours() {
         let mut runs = Vec::new();
         for (f, s, u, partial) in [
             ("digest", since, until, true),
+            ("orders", since, until, true),
             ("digest", since, until, false),
             ("backtest", since, until, true),
             ("digest", sub_since, sub_until, true),

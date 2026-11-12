@@ -72,10 +72,29 @@ fn int(b: &[u8], at: &mut usize, t: u64) -> Option<i64> {
     Some(v)
 }
 
+/// The first column of a record, when it is a blob (or text).
+fn first_blob(record: &[u8]) -> Option<Vec<u8>> {
+    let mut at = 0;
+    let header = usize::try_from(varint(record, &mut at)?).ok()?;
+    let t = varint(record, &mut at)?;
+    if at > header || t < 12 {
+        return None;
+    }
+    let n = usize::try_from((t - 12) / 2).ok()?;
+    record
+        .get(header..header.checked_add(n)?)
+        .map(<[u8]>::to_vec)
+}
+
 /// Child pages of interior index page `page` (number `no`) that a lookup of
 /// each of `keys` (sorted) descends to; `None` when not an interior index
-/// page, `Some(empty)` for a leaf.
-fn children(page: &[u8], no: u32, keys: &[(i64, i64)]) -> Option<Vec<u32>> {
+/// page, `Some(empty)` for a leaf. `key` reads a cell's key from its record.
+fn children<K: Ord>(
+    page: &[u8],
+    no: u32,
+    keys: &[K],
+    key: impl Fn(&[u8]) -> Option<K>,
+) -> Option<Vec<u32>> {
     let h = if no == 1 { 100 } else { 0 };
     let kind = *page.get(h)?;
     match kind {
@@ -104,8 +123,11 @@ fn children(page: &[u8], no: u32, keys: &[(i64, i64)]) -> Option<Vec<u32>> {
         let mut at = off.checked_add(4)?;
         let len = usize::try_from(varint(page, &mut at)?).unwrap_or(usize::MAX);
         // The record's start is always local (overflow only cuts its end).
+        // A key that does not fit in its local part (a blob separator of
+        // table `keys` longer than the page keeps) gives `None`: the whole
+        // walk stops there, a lost prefetch only (SQLite reads the pages).
         let record = page.get(at..at.saturating_add(len).min(page.len()))?;
-        seps.push((first_two_ints(record)?, left));
+        seps.push((key(record)?, left));
     }
     // A lookup by `(hour, id)` seeks a prefix of the cells' records, which
     // sorts before every record it starts: it descends left of the first cell
@@ -113,8 +135,8 @@ fn children(page: &[u8], no: u32, keys: &[(i64, i64)]) -> Option<Vec<u32>> {
     // on its way back up).
     let mut out = Vec::new();
     let mut s = 0;
-    for &k in keys {
-        while s < seps.len() && seps[s].0 < k {
+    for k in keys {
+        while s < seps.len() && seps[s].0 < *k {
             s += 1;
         }
         out.push(seps.get(s).map_or(right, |&(_, left)| left));
@@ -128,6 +150,54 @@ fn children(page: &[u8], no: u32, keys: &[(i64, i64)]) -> Option<Vec<u32>> {
 /// `keys` visits, keys compared on the first two (integer) columns. Returns
 /// the pages read; stops early on anything unexpected, or at [`MAX_PAGES`].
 pub fn prefetch(index: &File, page_size: u64, root: u32, keys: &[(i64, i64)]) -> Result<usize> {
+    walk(
+        index,
+        page_size,
+        root,
+        keys,
+        first_two_ints,
+        &|| false,
+        usize::MAX,
+    )
+}
+
+/// [`prefetch`], a level read [`CHUNK`] pages at a time, stopped as soon
+/// as `over()` (asked before each).
+pub fn prefetch_within(
+    index: &File,
+    page_size: u64,
+    root: u32,
+    keys: &[(i64, i64)],
+    over: &dyn Fn() -> bool,
+) -> Result<usize> {
+    walk(index, page_size, root, keys, first_two_ints, over, CHUNK)
+}
+
+/// [`prefetch_within`] of an index B-tree whose first column is a blob
+/// (table `keys`), keys compared as SQLite compares blobs (bytes, then
+/// length).
+pub fn prefetch_blobs_within(
+    index: &File,
+    page_size: u64,
+    root: u32,
+    keys: &[Vec<u8>],
+    over: &dyn Fn() -> bool,
+) -> Result<usize> {
+    walk(index, page_size, root, keys, first_blob, over, CHUNK)
+}
+
+/// Pages read together at most, between two questions to `over`.
+pub const CHUNK: usize = 64;
+
+fn walk<K: Ord + Clone>(
+    index: &File,
+    page_size: u64,
+    root: u32,
+    keys: &[K],
+    key: fn(&[u8]) -> Option<K>,
+    over: &dyn Fn() -> bool,
+    chunk: usize,
+) -> Result<usize> {
     if keys.is_empty() || !(512..=65536).contains(&page_size) {
         return Ok(0);
     }
@@ -144,17 +214,22 @@ pub fn prefetch(index: &File, page_size: u64, root: u32, keys: &[(i64, i64)]) ->
         if level.is_empty() || read.saturating_add(level.len()) > MAX_PAGES {
             break;
         }
-        let ranges: Vec<(u64, u64)> = level
-            .iter()
-            .map(|&p| ((p as u64 - 1) * page_size, page_size))
-            .collect();
-        let pages = token_history::pread::read_slices(index, &ranges, 0)?;
-        read += level.len();
         let mut next = Vec::new();
-        for (k, &no) in level.iter().enumerate() {
-            match children(pages.get(k), no, &keys) {
-                Some(c) => next.extend(c),
-                None => return Ok(read),
+        for part in level.chunks(chunk) {
+            if over() {
+                return Ok(read);
+            }
+            let ranges: Vec<(u64, u64)> = part
+                .iter()
+                .map(|&p| ((p as u64 - 1) * page_size, page_size))
+                .collect();
+            let pages = token_history::pread::read_slices(index, &ranges, 0)?;
+            read += part.len();
+            for (k, &no) in part.iter().enumerate() {
+                match children(pages.get(k), no, &keys, key) {
+                    Some(c) => next.extend(c),
+                    None => return Ok(read),
+                }
             }
         }
         level = next;
@@ -303,6 +378,88 @@ mod tests {
         Ok(())
     }
 
+    /// The `keys` table (blob primary key): every page the id lookups of
+    /// some addresses read is one the walk read.
+    #[test]
+    fn walks_a_blob_keyed_tree() -> Result<()> {
+        // On the build's file system (a tmpfs `TMPDIR` does not evict).
+        let target = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target");
+        std::fs::create_dir_all(target)?;
+        let dir = tempfile::tempdir_in(target)?;
+        let path = dir.path().join("index.sqlite");
+        let addr = |i: u64| -> Vec<u8> {
+            let mut x = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            (0..32)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        };
+        {
+            let db = Connection::open(&path)?;
+            db.execute_batch(
+                "PRAGMA page_size=4096; CREATE TABLE keys(addr BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;",
+            )?;
+            let tx = db.unchecked_transaction()?;
+            for i in 0..30_000u64 {
+                tx.execute(
+                    "INSERT INTO keys VALUES(?1,?2)",
+                    rusqlite::params![addr(i), i as i64],
+                )?;
+            }
+            tx.commit()?;
+        }
+        let db = Connection::open(&path)?;
+        let root: u32 = db.query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name='keys'",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut st = db.prepare("SELECT id FROM keys WHERE addr=?1")?;
+        let _: i64 = st.query_row([addr(0)], |r| r.get(0))?;
+        // Present keys, and absent ones (a lookup of an unknown address).
+        let keys: Vec<Vec<u8>> = (0..40u64)
+            .map(|i| addr(i * 701))
+            .chain((0..10).map(|i| addr(1_000_000 + i)))
+            .collect();
+        let f = File::open(&path)?;
+        f.sync_all()?;
+        use std::os::fd::AsRawFd;
+        // SAFETY: plain syscall on a valid descriptor.
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        if cached_pages(&f).iter().any(|c| *c) {
+            return Ok(());
+        }
+        // Over its budget from the start: reads nothing.
+        assert_eq!(prefetch_blobs_within(&f, 4096, root, &keys, &|| true)?, 0);
+        let n = prefetch_blobs_within(&f, 4096, root, &keys, &|| false)?;
+        assert!(n > 10 && n < keys.len() + 20, "{n} pages");
+        token_history::pread::read_ranges(&f, &[(0, 4096)])?;
+        let walked = cached_pages(&f);
+        for (i, k) in keys.iter().enumerate() {
+            let id: Option<i64> = st.query_row([k], |r| r.get(0)).ok();
+            assert_eq!(id.is_some(), i < 40);
+        }
+        let after = cached_pages(&f);
+        let missed: Vec<usize> = (0..after.len())
+            .filter(|&p| after[p] && !walked[p])
+            .collect();
+        assert!(
+            missed.is_empty(),
+            "pages SQLite read that the walk did not: {missed:?}"
+        );
+        assert_eq!(
+            first_blob(&[3, 76, 1, 0xaa]),
+            None,
+            "record shorter than its blob"
+        );
+        assert!(!missed.is_empty() || walked.iter().any(|c| *c));
+        Ok(())
+    }
+
     /// An interior index page of one cell whose payload length is the
     /// varint of nine 0xff bytes (u64::MAX): no overflow, no record.
     #[test]
@@ -315,10 +472,10 @@ mod tests {
         page[12..14].copy_from_slice(&100u16.to_be_bytes());
         page[100..104].copy_from_slice(&5u32.to_be_bytes());
         page[104..113].fill(0xff);
-        assert_eq!(children(&page, 2, &[(1, 1)]), None);
+        assert_eq!(children(&page, 2, &[(1, 1)], first_two_ints), None);
         // Cell pointers past the page, integers past the record.
         page[12..14].copy_from_slice(&u16::MAX.to_be_bytes());
-        assert_eq!(children(&page, 2, &[(1, 1)]), None);
+        assert_eq!(children(&page, 2, &[(1, 1)], first_two_ints), None);
         let mut at = usize::MAX;
         assert_eq!(int(&[1, 2], &mut at, 6), None);
         assert_eq!(first_two_ints(&[0xff; 12]), None);
@@ -353,7 +510,8 @@ mod tests {
             let keys: Vec<(i64, i64)> = (0..rng.below(5))
                 .map(|_| (rng.next() as i64, rng.next() as i64))
                 .collect();
-            let _ = children(&page, 1 + rng.below(3) as u32, &keys);
+            let _ = children(&page, 1 + rng.below(3) as u32, &keys, first_two_ints);
+            let _ = first_blob(&page);
             let mut at = rng.below(len as u64 + 2) as usize;
             let _ = varint(&page, &mut at);
             let _ = first_two_ints(&page);

@@ -485,7 +485,7 @@
         version: execution.version,
         attempt: execution.attempt,
       }),
-      data: freeze({
+      data: batching ? batchedData() : freeze({
         walletTrades: trades("wallet"),
         tokenTrades: trades("token"),
         tokenTotals: async (mint, o) => {
@@ -554,6 +554,203 @@
       return text === undefined ? "null" : text;
     })();
   };
+
+  // Batched history reads (`FUNRUN_BATCH_READS`, docs/READ_PATH.md, section 5).
+  // Off: nothing below is called; the code above is the code from before batched
+  // reads, line for line (`data:` in `start` picks the side): same API
+  // surface, same stack lines (tests/api_surface.rs, against a snapshot).
+  // On: a history call made while no batch is open is made in the call, as
+  // when off, and a `next()` that reads opens a batch that a microtask (the
+  // checkpoint, queued by that read) closes. Every history call made while
+  // the batch is open (`next`, `return`, `tokenTotals`, `tokenInfo`, a
+  // `volumeSearch` page) waits in the batch, in call order: at the
+  // checkpoint the reads are handed to the sandbox as a hint, 64 at a time
+  // (their disk work overlaps), and the calls are made one by one in call
+  // order, each settling its promise before the next starts. A call made
+  // while the checkpoint makes them (by guest code a settlement runs, e.g. a
+  // `then` getter on Object.prototype) goes to the next batch: a checkpoint
+  // only makes the calls it found. "Together" = made in the same synchronous
+  // run as the read that opened the batch, or in a microtask queued before
+  // that read. Sequential code (each call made after the previous one
+  // settled) never waits: its batch holds nothing.
+  const batching = N.batchReads === true;
+  const BATCH = 64;
+  // Checkpoints in a row, each started for calls made during the one before:
+  // past this, such calls are made at once, as when off (and recurse as they
+  // would there, to the stack limit, instead of queueing microtasks forever).
+  const MAX_REENTRY = 1000;
+  const reflectApply = Reflect.apply;
+  const promiseThen = PromiseCtor.prototype.then;
+  // `then` of this promise looks up no guest-reachable species.
+  const ready = PromiseCtor.resolve();
+  Object.defineProperty(ready, "constructor", { value: undefined });
+  let open = false;
+  // Calls are made at once (see MAX_REENTRY).
+  let direct = false;
+  let reentry = 0;
+  // Calls waiting in the open batch: a list of { run, hint, next, resolve, reject }.
+  let first = null;
+  let last = null;
+  let epoch = 0;
+  const wait = (run, hint) =>
+    new PromiseCtor((resolve, reject) => {
+      const q = { run, hint, next: null, resolve, reject };
+      if (last === null) first = q;
+      else last.next = q;
+      last = q;
+    });
+  const checkpoint = () => {
+    // The calls found now; later ones wait for the next checkpoint.
+    let q = first;
+    first = null;
+    last = null;
+    direct = reentry >= MAX_REENTRY;
+    while (q !== null) {
+      // Up to BATCH calls: their reads hinted at once, then made in order.
+      epoch++;
+      let n = 0;
+      let hinted = 0;
+      for (let r = q; r !== null && n < BATCH; r = r.next) {
+        n++;
+        if (r.hint !== null && r.hint(epoch)) hinted++;
+      }
+      if (hinted > 0) N.hint();
+      for (; n > 0; n--) {
+        const c = q;
+        q = c.next;
+        let value;
+        try {
+          value = c.run();
+        } catch (e) {
+          c.reject(e);
+          continue;
+        }
+        c.resolve(value);
+      }
+    }
+    direct = false;
+    if (first === null) {
+      reentry = 0;
+      open = false;
+    } else {
+      reentry++;
+      reflectApply(promiseThen, ready, [checkpoint]);
+    }
+  };
+  const openBatch = () => {
+    open = true;
+    reflectApply(promiseThen, ready, [checkpoint]);
+  };
+  const waiting = () => open && !direct;
+  const tradesBatched = (kind) => (key, w) => {
+    if (typeof key !== "string") throw fail("invalid_argument", "Expected an address string");
+    const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx } = checkWindow(w);
+    return freeze({
+      [asyncIterator]() {
+        let after = null;
+        // `done`: the read ended (made or waiting in the batch); `closed`: `return()` called.
+        let done = false;
+        let closed = false;
+        let mark = 0;
+        const end = () => ({ done: true, value: undefined });
+        const read = () => {
+          if (done) return end();
+          const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);
+          if (batch === null) {
+            done = true;
+            return end();
+          }
+          after = batch.hour;
+          return { done: false, value: batch };
+        };
+        // One hint per iterator and batch: a later read of it depends on this one.
+        const hint = (e) => {
+          if (done || mark === e) return false;
+          mark = e;
+          N.hint(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);
+          return true;
+        };
+        const nextNow = async () => {
+          if (done || closed) return end();
+          if (!direct) openBatch();
+          return read();
+        };
+        const returnNow = async (value) => {
+          closed = true;
+          return { done: true, value };
+        };
+        return {
+          next() {
+            if (!waiting()) return nextNow();
+            if (closed) return wait(end, null);
+            return wait(read, hint);
+          },
+          return(value) {
+            if (!waiting()) return returnNow(value);
+            closed = true;
+            return wait(() => ({ done: true, value }), null);
+          },
+          [asyncIterator]() {
+            return this;
+          },
+        };
+      },
+    });
+  };
+  const totalsNow = async (mint, o) => {
+    if (typeof mint !== "string") throw fail("invalid_argument", "Expected a mint address");
+    const rawQuote = o ? o.quote : undefined;
+    const quote = rawQuote !== undefined ? StringCtor(rawQuote) : null;
+    return N.totals(mint, quote);
+  };
+  const infoNow = async (mint) => {
+    if (typeof mint !== "string") throw fail("invalid_argument", "Expected a mint address");
+    return N.info(mint);
+  };
+  // `ctx.data` with the switch on: the same properties, names and lengths
+  // (each function defined as its property, so it gets its name). While a
+  // batch is open, `tokenTotals` and `tokenInfo` check their arguments at
+  // the call (a rejection then, as when off) and are made at their turn.
+  const batchedData = () =>
+    freeze({
+      walletTrades: tradesBatched("wallet"),
+      tokenTrades: tradesBatched("token"),
+      tokenTotals: (mint, o) => {
+        if (!waiting()) return totalsNow(mint, o);
+        let quote;
+        try {
+          if (typeof mint !== "string") throw fail("invalid_argument", "Expected a mint address");
+          const rawQuote = o ? o.quote : undefined;
+          quote = rawQuote !== undefined ? StringCtor(rawQuote) : null;
+        } catch (e) {
+          return PromiseCtor.reject(e);
+        }
+        return wait(() => N.totals(mint, quote), null);
+      },
+      tokenInfo: (mint) => {
+        if (!waiting()) return infoNow(mint);
+        if (typeof mint !== "string") return PromiseCtor.reject(fail("invalid_argument", "Expected a mint address"));
+        return wait(() => N.info(mint), null);
+      },
+      volumeSearch: async function* (params) {
+        let p = { ...params };
+        for (;;) {
+          let page;
+          if (waiting()) {
+            const text = flatParams(p);
+            page = await wait(() => N.volume(text), null);
+          } else page = N.volume(flatParams(p));
+          yield page;
+          const next = page === null || typeof page !== "object" ? null : page.nextCursor;
+          if (next === null || next === undefined) return;
+          if (typeof next !== "string" || next === p.cursor)
+            throw fail("history_unavailable", "Invalid next cursor");
+          const w = page.window;
+          if (w && typeof w === "object" && "since" in w) p = { ...p, since: w.since, until: w.until };
+          p = { ...p, cursor: next };
+        }
+      },
+    });
 
   return freeze({ start, describe });
 });
