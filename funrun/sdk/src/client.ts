@@ -218,28 +218,37 @@ interface Reply {
 }
 
 /**
- * Delay before the next check, after a non-final answer of a held read.
- * Not waited (older server, cap reached): one second, exactly as before.
- * Waited: at once if the server held the request at least a second, else
- * what is left of that second (two checks never start less than a second
- * apart); and a server that keeps answering waited checks at once is
- * treated as one that does not wait.
+ * Delay before the next check, after a non-final answer of a held read
+ * (`heldMs`: from sending it to its answer, as the client measures it,
+ * network included; `askedMs`: the `waitMs` it asked).
+ *
+ * - Not waited (older server, cap reached): a second, exactly as before.
+ * - Waited and held about as long as asked: at once. An honest server only
+ *   answers "waited, still running" once `waitMs` has elapsed, so this
+ *   never starts checks faster than one a second (`askedMs` >= 1 s).
+ * - Otherwise (a server or proxy that says it waited but answers early,
+ *   whatever the round trip): a second after the answer, as before.
+ *   (`waitAll` re-asks sooner after an early answer that reports an
+ *   execution ended, see `waitAllHeld`.)
  */
-const spacing = () => {
-  let quick = 0;
-  return (waited: boolean, heldMs: number): number => {
-    if (!waited) {
-      quick = 0;
-      return POLL_MS;
-    }
-    if (heldMs >= POLL_MS) {
-      quick = 0;
-      return 0;
-    }
-    quick++;
-    return quick >= 3 ? POLL_MS : POLL_MS - heldMs;
-  };
+const nextDelay = (
+  waited: boolean,
+  heldMs: number,
+  askedMs: number,
+): number => {
+  if (!waited) return POLL_MS;
+  if (askedMs > 0 && heldMs >= Math.max(POLL_MS, 0.9 * askedMs)) return 0;
+  return POLL_MS;
 };
+
+/**
+ * What a crash-restart of the service (or a gateway losing it) answers:
+ * a held check that fails so gets one plain check before the wait fails.
+ * Quotas (429) and every other 4xx are never retried.
+ */
+const transient = (error: RequestError): boolean =>
+  error instanceof NetworkError ||
+  (error instanceof ApiError && [502, 503, 504].includes(error.status));
 
 /** Builds the client service for a gateway URL and API key. */
 export const make = (config: ClientConfig): ZyrkClientService => {
@@ -362,6 +371,39 @@ export const make = (config: ClientConfig): ZyrkClientService => {
     held && deadline !== Infinity
       ? check.pipe(Effect.timeoutOption(Math.max(0, deadline - Date.now())))
       : check.pipe(Effect.map(Option.some));
+  /**
+   * A held check (open most of the time, unlike a poll) that fails as a
+   * restart of the service makes it fail does not fail the wait yet: once
+   * the second since it started is over, `plain` runs once, exactly as the
+   * next poll would have; its failure is the wait's. No request after the
+   * deadline: `None` if it is reached first. `failed` counts these in the
+   * wait: from the second on, the wait polls (held reads failing while
+   * plain ones work, as when the service refuses new connections).
+   */
+  const survive = <A>(
+    check: Effect.Effect<Option.Option<A>, RequestError>,
+    held: boolean,
+    sentAt: number,
+    deadline: number,
+    plain: Effect.Effect<A, RequestError>,
+    failed: () => void,
+  ): Effect.Effect<Option.Option<A>, RequestError> =>
+    held
+      ? check.pipe(
+          Effect.catchIf(transient, () =>
+            Effect.suspend(() => {
+              failed();
+              const now = Date.now();
+              if (now >= deadline) return Effect.succeed(Option.none<A>());
+              const at = Math.min(sentAt + POLL_MS, deadline);
+              return Effect.sleep(Math.max(0, at - now)).pipe(
+                Effect.flatMap(() => plain),
+                Effect.map(Option.some),
+              );
+            }),
+          ),
+        )
+      : check;
 
   /** Repeats `check` every `pollMs` until it returns `Some` or `timeoutMs` elapses. */
   const poll = <A, E>(
@@ -446,12 +488,25 @@ export const make = (config: ClientConfig): ZyrkClientService => {
     options: WaitOptions,
   ): Effect.Effect<Json, WaitError> => {
     const deadline = deadlineOf(options);
-    const next = spacing();
+    // Held checks that failed (`survive`); from the second on, polling.
+    let failures = 0;
     const step: Effect.Effect<Json, WaitError> = Effect.suspend(() => {
       const sentAt = Date.now();
-      const held = holdFor(deadline) > 0;
-      const check = followWith(id, cursor, () => waitQuery(holdFor(deadline)));
-      return guarded(check, held, deadline).pipe(
+      const polling = failures >= 2;
+      const asked = polling ? 0 : Math.max(0, holdFor(deadline));
+      const held = asked > 0;
+      const check = followWith(id, cursor, () =>
+        polling ? "" : waitQuery(holdFor(deadline)),
+      );
+      const plain = followWith(id, cursor, () => "");
+      return survive(
+        guarded(check, held, deadline),
+        held,
+        sentAt,
+        deadline,
+        plain,
+        () => failures++,
+      ).pipe(
         Effect.flatMap(
           Option.match({
             onNone: () => timedOut(id, options),
@@ -464,7 +519,10 @@ export const make = (config: ClientConfig): ZyrkClientService => {
                       const now = Date.now();
                       const left = deadline - now;
                       if (left <= 0) return timedOut(id, options);
-                      const delay = Math.min(next(waited, now - sentAt), left);
+                      const delay = Math.min(
+                        nextDelay(waited, now - sentAt, asked),
+                        left,
+                      );
                       return delay > 0
                         ? Effect.sleep(delay).pipe(Effect.flatMap(() => step))
                         : step;
@@ -516,14 +574,20 @@ export const make = (config: ClientConfig): ZyrkClientService => {
    *
    * - `probe` (first, and as long as the server does not support waiting):
    *   today's round, each read carrying `waitMs=0` (holds nothing; a server
-   *   that supports waiting says so); then one a second, as before.
+   *   that supports waiting says so); then one a second after it, as before.
    * - `multi`: `POST executions/wait` with the current hop of every entry
    *   (at most 100 ids a request, chunks run together), held by the server
    *   until one still running settles; at most until a second before the
    *   deadline, the last read being a plain one at the deadline (as before).
-   *   A hop that continued is followed at once (as a round followed it).
+   *   The first goes out when today's second round would have (one request
+   *   instead of one per id). A hop that continued is followed at once (as
+   *   a round followed it), and before returning (deadline, all final).
    * - `single` (one id): today's round, its read held as in `wait`.
-   * - `rounds`: today's round, if the multi-id route turned out missing.
+   * - `rounds`: today's round, if the multi-id route turned out missing,
+   *   or after a second held round failed (`survive`).
+   *
+   * A held round that fails as a restart of the service makes it fail gets
+   * one plain round, as `wait` does (`survive`).
    */
   const waitAllHeld = (
     ids: readonly string[],
@@ -531,21 +595,37 @@ export const make = (config: ClientConfig): ZyrkClientService => {
   ): Effect.Effect<JobResult[], RequestError> =>
     Effect.suspend(() => {
       const deadline = deadlineOf(options);
+      const startedAt = Date.now();
+      /** To the next whole second since the first round started. */
+      const untilTick = (now: number) =>
+        (POLL_MS - ((now - startedAt) % POLL_MS)) % POLL_MS;
       const latest = new Map<string, JobResult>();
-      const entries = ids.map((id) => ({ id, cursor: cursorAt(id) }));
+      // `readAt`: the hop whose record `latest` holds for this entry; a
+      // cursor moved past it (a continued hop of a multi-id answer, a
+      // follow cut at the deadline) means that record is stale.
+      type Entry = { id: string; cursor: Cursor; readAt?: string };
+      const entries: Entry[] = ids.map((id) => ({ id, cursor: cursorAt(id) }));
       const snapshot = () => ids.map((id) => latest.get(id)!);
       const allFinal = () => ids.every((id) => isFinal(latest.get(id)!));
+      const seen = (entry: Entry, r: JobResult) => {
+        latest.set(entry.id, r);
+        entry.readAt = entry.cursor.current;
+      };
       let mode: "probe" | "multi" | "single" | "rounds" =
         ids.length === 1 ? "single" : "probe";
-      const next = spacing();
+      // Held rounds that failed (`survive`); from the second on, `rounds`.
+      let failures = 0;
 
-      type Round = { waited: boolean; advanced: boolean };
-      const round = (query: () => string): Effect.Effect<Round, RequestError> =>
+      type Round = { waited: boolean; advanced: boolean; progressed: boolean };
+      const round = (
+        list: readonly Entry[],
+        query: () => string,
+      ): Effect.Effect<Round, RequestError> =>
         Effect.forEach(
-          entries,
-          ({ id, cursor }) =>
-            followWith(id, cursor, query).pipe(
-              Effect.tap((r) => Effect.sync(() => latest.set(id, r.result))),
+          list,
+          (entry) =>
+            followWith(entry.id, entry.cursor, query).pipe(
+              Effect.tap((r) => Effect.sync(() => seen(entry, r.result))),
               Effect.map((r) => r.waited),
             ),
           { concurrency: 8 },
@@ -553,8 +633,20 @@ export const make = (config: ClientConfig): ZyrkClientService => {
           Effect.map((waited) => ({
             waited: waited.some((w) => w),
             advanced: false,
+            progressed: false,
           })),
         );
+      const plainRound = () => round(entries, () => "");
+      /**
+       * The statuses to return: entries whose record is stale are read at
+       * their current hop first, plainly, as today's last round read them.
+       */
+      const fresh = Effect.suspend(() => {
+        const stale = entries.filter((e) => e.readAt !== e.cursor.current);
+        return stale.length === 0
+          ? Effect.sync(snapshot)
+          : round(stale, () => "").pipe(Effect.map(snapshot));
+      });
 
       const multi = (waitMs: number): Effect.Effect<Round, RequestError> => {
         const distinct = [...new Set(entries.map((e) => e.cursor.current))];
@@ -570,7 +662,7 @@ export const make = (config: ClientConfig): ZyrkClientService => {
           { concurrency: 8 },
         ).pipe(
           // The route itself is missing (not an unknown id: that is a
-          // record of the answer): back to today's rounds.
+          // record of the answer): today's round, now and from then on.
           Effect.catchIf(
             (e): e is ApiError =>
               e instanceof ApiError && [400, 404, 405].includes(e.status),
@@ -579,25 +671,34 @@ export const make = (config: ClientConfig): ZyrkClientService => {
           Effect.flatMap((answers) => {
             if (answers === null) {
               mode = "rounds";
-              return Effect.succeed({ waited: false, advanced: false });
+              return plainRound();
             }
             const records = new Map<string, Job | ApiError>();
             for (const answer of answers)
               for (const [id, record] of answer.records)
                 records.set(id, record);
             let advanced = false;
-            for (const { id, cursor } of entries) {
+            let progressed = false;
+            for (const entry of entries) {
+              const { cursor } = entry;
               const record = records.get(cursor.current)!;
               if (record instanceof ApiError) return Effect.fail(record);
               if (record.status === "continued" && cursor.hops < 10_000) {
                 cursor.current = record.nextExecutionId;
                 cursor.hops++;
                 advanced = true;
-              } else latest.set(id, { ...toJobResult(record), id });
+              } else {
+                const r = { ...toJobResult(record), id: entry.id };
+                const before = latest.get(entry.id);
+                if (before !== undefined && !isFinal(before) && isFinal(r))
+                  progressed = true;
+                seen(entry, r);
+              }
             }
             return Effect.succeed({
               waited: answers.every((a) => a.waited),
               advanced,
+              progressed,
             });
           }),
         );
@@ -607,56 +708,69 @@ export const make = (config: ClientConfig): ZyrkClientService => {
         () => {
           const sentAt = Date.now();
           const left = deadline - sentAt;
-          let held = false;
+          let asked = 0;
           let check: Effect.Effect<Round, RequestError>;
           switch (mode) {
             case "multi": {
               // Ends a second before the deadline: the last read is a plain
               // one at the deadline, as the last round was.
-              const hold =
+              asked =
                 left === Infinity
                   ? MAX_HOLD_MS
                   : left - POLL_MS >= POLL_MS
                     ? Math.min(MAX_HOLD_MS, left - POLL_MS)
                     : 0;
-              held = hold > 0;
-              check = multi(hold);
+              check = multi(asked);
               break;
             }
             case "single":
-              held = holdFor(deadline) > 0;
-              check = round(() => waitQuery(holdFor(deadline)));
+              asked = Math.max(0, holdFor(deadline));
+              check = round(entries, () => waitQuery(holdFor(deadline)));
               break;
             case "probe":
-              check = round(() => "?waitMs=0");
+              check = round(entries, () => "?waitMs=0");
               break;
             case "rounds":
-              check = round(() => "");
+              check = plainRound();
               break;
           }
-          return guarded(check, held, deadline).pipe(
+          const held = asked > 0;
+          return survive(
+            guarded(check, held, deadline),
+            held,
+            sentAt,
+            deadline,
+            plainRound(),
+            () => {
+              if (++failures >= 2) mode = "rounds";
+            },
+          ).pipe(
             Effect.flatMap(
               Option.match({
-                // Cut at the deadline. Before any answer (one id, timeout
-                // under 10 s), one plain read, as the first round was.
-                onNone: () =>
-                  ids.every((id) => latest.has(id))
-                    ? Effect.sync(snapshot)
-                    : round(() => "").pipe(Effect.map(snapshot)),
+                // Cut at the deadline: entries not read at their current
+                // hop (none read yet: one id, timeout under 10 s) get one
+                // plain read, as the last round was.
+                onNone: () => fresh,
                 onSome: (r): Effect.Effect<JobResult[], RequestError> => {
-                  if (!r.advanced && allFinal()) return Effect.sync(snapshot);
+                  if (!r.advanced && allFinal()) return fresh;
                   const now = Date.now();
-                  if (deadline - now <= 0) return Effect.sync(snapshot);
+                  if (deadline - now <= 0) return fresh;
                   let delay: number;
-                  if (mode === "probe" && r.waited) {
-                    // At least two ids: the next round costs one request
-                    // instead of one per id, so going on at once costs no
-                    // more than before.
-                    mode = "multi";
-                    delay = 0;
-                  } else if (mode === "multi" || mode === "single")
-                    delay = r.advanced ? 0 : next(r.waited, now - sentAt);
-                  else delay = POLL_MS;
+                  if (mode === "probe") {
+                    // A second after the first round, as the second round
+                    // went out: then one request instead of one per id.
+                    if (r.waited) mode = "multi";
+                    delay = POLL_MS;
+                  } else if (r.advanced) delay = 0;
+                  else if (mode === "multi" || mode === "single") {
+                    delay = nextDelay(r.waited, now - sentAt, asked);
+                    // Answered early because an execution ended: the next
+                    // check goes out at the next second of the first
+                    // round's rhythm, when a round would have read the
+                    // others (never later, at most one a second).
+                    if (r.waited && r.progressed)
+                      delay = Math.min(delay, untilTick(now));
+                  } else delay = POLL_MS;
                   delay = Math.min(delay, deadline - now);
                   return delay > 0
                     ? Effect.sleep(delay).pipe(Effect.flatMap(() => step))

@@ -11,7 +11,12 @@
  */
 import { test, mock, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { ApiError, FunctionsClient, WaitTimeout } from "../dist/client.js";
+import {
+  ApiError,
+  FunctionsClient,
+  NetworkError,
+  WaitTimeout,
+} from "../dist/client.js";
 
 const realImmediate = setImmediate;
 const realFetch = globalThis.fetch;
@@ -20,8 +25,25 @@ const realFetch = globalThis.fetch;
 const jobs = new Map<string, (elapsed: number) => unknown>();
 let requests = 0;
 let t0 = 0;
-/** `misbehaving`: says it waited, answers at once. `nomulti`: no `POST executions/wait`. */
-let server: "old" | "new" | "misbehaving" | "nomulti" = "old";
+/**
+ * `misbehaving`: says it waited, answers at once. `liar`: says it waited,
+ * answers after `liarMs` (shorter than `waitMs`). `nomulti`: no
+ * `POST executions/wait`.
+ */
+let server: "old" | "new" | "misbehaving" | "liar" | "nomulti" = "old";
+let liarMs = 500;
+/** Round trip of every request (half before the server reads, half after). */
+let latency = 0;
+/**
+ * Failures to inject, in order: the first whose `match` accepts a request
+ * consumes it, which then fails after `after` ms (a crash while it is held)
+ * with a network error or that status.
+ */
+let faults: {
+  match: (asked: string) => boolean;
+  after: number;
+  kind: "network" | number;
+}[] = [];
 /** Paths and queries asked, in order. */
 let asked: string[] = [];
 /** When each request was sent (ms since t0). */
@@ -51,6 +73,7 @@ const statusOf = (r: unknown) => (r as { status: string }).status;
 const pending = (r: unknown) =>
   statusOf(r) === "queued" || statusOf(r) === "running";
 const tick = () => new Promise((r) => setTimeout(r, 10));
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 /** Holds until `done()` or `ms` (at most 10 s) elapse; rejects on abort. */
 const hold = async (
@@ -90,7 +113,9 @@ const held = async (
       first.every(
         (r) => !("error" in (r as object)) && statusOf(r) !== "continued",
       ) && first.some(pending);
-    if (holds && waitMs > 0 && server !== "misbehaving")
+    if (holds && waitMs > 0 && server === "liar") {
+      if (liarMs > 0) await sleep(Math.min(liarMs, waitMs));
+    } else if (holds && waitMs > 0 && server !== "misbehaving")
       await hold(
         waitMs,
         () => read().some((r, i) => pending(first[i]) && !pending(r)),
@@ -104,7 +129,10 @@ const held = async (
       return reply(404, { error: "execution_not_found" });
     const wait = url.searchParams.get("waitMs");
     if (wait === null) return reply(200, make(now()));
-    if (server !== "misbehaving")
+    if (server === "liar") {
+      if (pending(make(now())) && liarMs > 0)
+        await sleep(Math.min(liarMs, Number(wait)));
+    } else if (server !== "misbehaving")
       await hold(Number(wait), () => !pending(make(now())), init?.signal);
     return reply(200, make(now()), true);
   }
@@ -151,29 +179,56 @@ beforeEach(() => {
   server = "old";
   asked = [];
   sentAt = [];
+  latency = 0;
+  liarMs = 500;
+  faults = [];
   mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
   t0 = Date.now();
-  globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
-    requests++;
-    const url = new URL(String(input));
-    const path = url.pathname;
-    asked.push(`${init?.method ?? "GET"} ${path}${url.search}`);
-    sentAt.push(Date.now() - t0);
-    if (server !== "old") return held(path, url, init);
-    const exec = /\/v1\/functions\/executions\/([^/]+)$/.exec(path);
-    if (exec) {
-      const make = jobs.get(decodeURIComponent(exec[1]!));
-      return make
-        ? reply(200, make(Date.now() - t0))
-        : reply(404, { error: "execution_not_found" });
-    }
-    if (path.endsWith("/limited"))
-      return reply(429, {
-        error: { kind: "limit", code: "rate_limited", message: "slow down" },
-      });
-    return reply(404, { error: "not_found" });
-  }) as typeof fetch;
+  globalThis.fetch = stub;
 });
+
+const stub = (async (input: string | URL, init?: RequestInit) => {
+  requests++;
+  const url = new URL(String(input));
+  const path = url.pathname;
+  const line = `${init?.method ?? "GET"} ${path}${url.search}`;
+  asked.push(line);
+  sentAt.push(Date.now() - t0);
+  const fault = faults.findIndex((f) => f.match(line));
+  if (fault >= 0) {
+    const [{ after, kind }] = faults.splice(fault, 1) as [(typeof faults)[0]];
+    await sleep(after);
+    if (kind === "network") throw new TypeError("fetch failed");
+    return reply(kind, {
+      error: kind === 429 ? "rate_limited" : "functions_unavailable",
+    });
+  }
+  if (latency > 0) await sleep(latency / 2);
+  const response = await answer(path, url, init);
+  if (latency > 0) await sleep(latency / 2);
+  return response;
+}) as typeof fetch;
+
+const answer = async (
+  path: string,
+  url: URL,
+  init: RequestInit | undefined,
+): Promise<Response> => {
+  if (path.endsWith("/invoke")) return reply(200, { id: "run" });
+  if (server !== "old") return held(path, url, init);
+  const exec = /\/v1\/functions\/executions\/([^/]+)$/.exec(path);
+  if (exec) {
+    const make = jobs.get(decodeURIComponent(exec[1]!));
+    return make
+      ? reply(200, make(Date.now() - t0))
+      : reply(404, { error: "execution_not_found" });
+  }
+  if (path.endsWith("/limited"))
+    return reply(429, {
+      error: { kind: "limit", code: "rate_limited", message: "slow down" },
+    });
+  return reply(404, { error: "not_found" });
+};
 afterEach(() => {
   globalThis.fetch = realFetch;
   mock.timers.reset();
@@ -421,7 +476,7 @@ const HELD = {
   chain3: 4,
   chain10: 11,
   bunched: 3,
-  waitAll20: 37,
+  waitAll20: 34,
 } as const;
 const heldReport: Record<string, { requests: number; ms: number }> = {};
 const checkHeld = (
@@ -690,6 +745,476 @@ test("held: without the multi-id route, waitAll falls back to rounds", async () 
   assert.equal(run.requests, 9);
 });
 
+/** Starts a new scenario on the same fake clock (jobs keep their setup). */
+const restart = () => {
+  requests = 0;
+  t0 = Date.now();
+  asked = [];
+  sentAt = [];
+  faults = [];
+};
+const isStatus = (e: unknown, status: number) =>
+  e instanceof ApiError && e.status === status;
+const heldRead = (a: string) => a.includes("waitMs=");
+const plainRead = (a: string) => a.startsWith("GET") && !a.includes("waitMs=");
+
+// ---- a held check that fails (the service restarting) --------------------
+
+test("held: one failure of a held read is survived with the next poll's request", async () => {
+  server = "new";
+  single("ten", 10_000, "done");
+  // funrun killed 4 s into the held read, back at once.
+  faults = [{ match: heldRead, after: 4_000, kind: 503 }];
+  const run = await drive(() => client.wait("ten"));
+  assert.deepEqual(run.ok && run.value, "done");
+  assert.ok(run.elapsed >= 10_000 && run.elapsed <= 10_020, `${run.elapsed}`);
+  assert.deepEqual(asked, [
+    "GET /v1/functions/executions/ten?waitMs=10000",
+    "GET /v1/functions/executions/ten",
+    "GET /v1/functions/executions/ten?waitMs=10000",
+  ]);
+  // The plain check at once (the second since the held one started is
+  // over), held reads again a second later.
+  assert.deepEqual(sentAt, [0, 4_000, 5_000]);
+  // A network error as the request leaves: the plain check when the next
+  // poll would have gone out.
+  restart();
+  faults = [{ match: heldRead, after: 0, kind: "network" }];
+  const lost = await drive(() => client.wait("ten"));
+  assert.deepEqual(lost.ok && lost.value, "done");
+  assert.deepEqual(sentAt, [0, 1_000, 2_000]);
+  // Held reads that always fail (funrun refusing new connections: the
+  // gateway's held pool needs some, its main pool reuses its own), plain
+  // reads fine: after a second failure, polling for the rest of the wait,
+  // never more than a check a second, the result when polling gets it.
+  restart();
+  faults = Array.from({ length: 50 }, () => ({
+    match: heldRead,
+    after: 0,
+    kind: 502,
+  }));
+  const broken = await drive(() => client.wait("ten"));
+  assert.deepEqual(broken.ok && broken.value, "done");
+  assert.equal(broken.elapsed, 10_000);
+  assert.deepEqual(
+    sentAt,
+    Array.from({ length: 11 }, (_, k) => k * 1_000),
+  );
+  assert.equal(asked.filter(heldRead).length, 2);
+});
+
+test("held: two failures in a row fail the wait with the second, as a poll would", async () => {
+  server = "new";
+  single("ten", 10_000);
+  faults = [
+    { match: heldRead, after: 3_000, kind: 503 },
+    { match: plainRead, after: 0, kind: 502 },
+  ];
+  const run = await drive(() => client.wait("ten"));
+  assert.ok(!run.ok && isStatus(run.error, 502), `${!run.ok && run.error}`);
+  assert.equal(run.requests, 2);
+  assert.deepEqual(sentAt, [0, 3_000]);
+  restart();
+  faults = [
+    { match: heldRead, after: 0, kind: 504 },
+    { match: plainRead, after: 0, kind: "network" },
+  ];
+  const lost = await drive(() => client.wait("ten"));
+  assert.ok(!lost.ok && lost.error instanceof NetworkError);
+  assert.equal(lost.requests, 2);
+  assert.deepEqual(sentAt, [0, 1_000]);
+  // run: the same (its start is not a held read, it is never retried).
+  restart();
+  faults = [
+    { match: heldRead, after: 2_000, kind: 503 },
+    { match: plainRead, after: 0, kind: 503 },
+  ];
+  single("run", 10_000);
+  const ran = await drive(() => client.run("p", { function: "f", args: null }));
+  assert.ok(!ran.ok && isStatus(ran.error, 503));
+  assert.equal(ran.requests, 3);
+});
+
+test("held: a failure close to the deadline: no request after it", async () => {
+  server = "new";
+  single("slow", 60_000);
+  // 700 ms left when it fails: the plain check when the second is over,
+  // then the last one at the deadline, as polling (0, 1000, 1500).
+  faults = [{ match: heldRead, after: 800, kind: 503 }];
+  const run = await drive(() => client.wait("slow", { timeoutMs: 1_500 }));
+  assert.ok(!run.ok && run.error instanceof WaitTimeout);
+  assert.equal(run.elapsed, 1_500);
+  assert.deepEqual(asked, [
+    "GET /v1/functions/executions/slow?waitMs=1500",
+    "GET /v1/functions/executions/slow",
+    "GET /v1/functions/executions/slow",
+  ]);
+  assert.deepEqual(sentAt, [0, 1_000, 1_500]);
+  // 100 ms left: the plain check at once, the last one at the deadline.
+  restart();
+  faults = [{ match: heldRead, after: 1_400, kind: 503 }];
+  const late = await drive(() => client.wait("slow", { timeoutMs: 1_500 }));
+  assert.ok(!late.ok && late.error instanceof WaitTimeout);
+  assert.deepEqual(sentAt, [0, 1_400, 1_500]);
+  // The second ends at the deadline: the plain check is the one at it.
+  restart();
+  faults = [{ match: heldRead, after: 200, kind: 503 }];
+  const edge = await drive(() => client.wait("slow", { timeoutMs: 1_000 }));
+  assert.ok(!edge.ok && edge.error instanceof WaitTimeout);
+  assert.equal(edge.elapsed, 1_000);
+  assert.deepEqual(sentAt, [0, 1_000]);
+  // The job ends meanwhile: the plain check reports it.
+  restart();
+  single("soon", 700, "ok");
+  faults = [{ match: heldRead, after: 300, kind: 503 }];
+  const soon = await drive(() => client.wait("soon", { timeoutMs: 1_500 }));
+  assert.deepEqual(soon.ok && soon.value, "ok");
+  assert.deepEqual(sentAt, [0, 1_000]);
+  // Aborted while waiting out the second: nothing more is sent.
+  restart();
+  faults = [{ match: heldRead, after: 300, kind: 503 }];
+  const controller = new AbortController();
+  setTimeout(() => controller.abort(new Error("stop")), 600);
+  const aborted = await drive(() =>
+    client.wait("slow", { signal: controller.signal }),
+  );
+  assert.ok(!aborted.ok && (aborted.error as Error).message === "stop");
+  assert.equal(aborted.elapsed, 600);
+  assert.equal(aborted.requests, 1);
+});
+
+test("held: waitAll survives one failure of its held request, not two", async () => {
+  server = "new";
+  single("p1", 8_000, 1);
+  single("p2", 8_000, 2);
+  faults = [{ match: (a) => a.startsWith("POST"), after: 2_000, kind: 503 }];
+  const run = await drive(() => client.waitAll(["p1", "p2"]));
+  assert.deepEqual(run.ok && run.value.map((r) => r.status), [
+    "succeeded",
+    "succeeded",
+  ]);
+  assert.ok(run.elapsed >= 8_000 && run.elapsed <= 8_020, `${run.elapsed}`);
+  // One plain round (as the next round would have read them), then held.
+  assert.deepEqual(asked, [
+    "GET /v1/functions/executions/p1?waitMs=0",
+    "GET /v1/functions/executions/p2?waitMs=0",
+    "POST /v1/functions/executions/wait",
+    "GET /v1/functions/executions/p1",
+    "GET /v1/functions/executions/p2",
+    "POST /v1/functions/executions/wait",
+  ]);
+  assert.deepEqual(sentAt, [0, 0, 1_000, 3_000, 3_000, 4_000]);
+  // The plain round fails too: that error.
+  restart();
+  faults = [
+    { match: (a) => a.startsWith("POST"), after: 500, kind: 504 },
+    { match: plainRead, after: 0, kind: "network" },
+  ];
+  const lost = await drive(() => client.waitAll(["p1", "p2"]));
+  assert.ok(!lost.ok && lost.error instanceof NetworkError);
+  assert.equal(lost.elapsed, 2_000);
+  assert.equal(lost.requests, 5);
+  // One id: its held read, as in wait.
+  restart();
+  faults = [
+    { match: heldRead, after: 2_000, kind: 503 },
+    { match: plainRead, after: 0, kind: 503 },
+  ];
+  const one = await drive(() => client.waitAll(["p1"]));
+  assert.ok(!one.ok && isStatus(one.error, 503));
+  assert.equal(one.requests, 2);
+  restart();
+  faults = [{ match: heldRead, after: 2_000, kind: 503 }];
+  const survived = await drive(() => client.waitAll(["p1"]));
+  assert.deepEqual(survived.ok && survived.value.map((r) => r.status), [
+    "succeeded",
+  ]);
+  assert.deepEqual(sentAt, [0, 2_000, 3_000]);
+});
+
+test("held: a 429 or another 4xx is never retried; pollMs is untouched", async () => {
+  server = "new";
+  single("ten", 10_000);
+  for (const status of [429, 400, 401, 404]) {
+    restart();
+    faults = [{ match: heldRead, after: 2_000, kind: status }];
+    const run = await drive(() => client.wait("ten"));
+    assert.ok(!run.ok && isStatus(run.error, status), `${status}`);
+    assert.equal(run.requests, 1);
+  }
+  restart();
+  single("p1", 8_000);
+  single("p2", 8_000);
+  faults = [{ match: (a) => a.startsWith("POST"), after: 1_000, kind: 429 }];
+  const all = await drive(() => client.waitAll(["p1", "p2"]));
+  assert.ok(!all.ok && isStatus(all.error, 429));
+  assert.equal(all.requests, 3);
+  // An explicit pollMs fails at the first failure, as before.
+  restart();
+  faults = [{ match: () => true, after: 0, kind: 503 }];
+  const polled = await drive(() => client.wait("ten", { pollMs: 1_000 }));
+  assert.ok(!polled.ok && isStatus(polled.error, 503));
+  assert.equal(polled.requests, 1);
+});
+
+test("an older server: a failed check gets the plain check at the next poll's time", async () => {
+  // The client asks a wait the server ignores; a failure then costs the
+  // request the next poll would have sent anyway, at the same time.
+  server = "old";
+  single("ten", 10_000);
+  let n = 0;
+  faults = [{ match: () => ++n === 3, after: 0, kind: 503 }];
+  const run = await drive(() => client.wait("ten"));
+  assert.equal(run.ok, true);
+  assert.equal(run.requests, 11);
+  assert.deepEqual(
+    sentAt,
+    Array.from({ length: 11 }, (_, k) => k * 1_000),
+  );
+});
+
+// ---- waitAll at its deadline ---------------------------------------------
+
+/** `id` runs until `at`, then continues into `${id}.1`, which is `next`. */
+const continues = (id: string, at: number, next: "succeeded" | "running") => {
+  jobs.set(id, (elapsed) =>
+    elapsed < at
+      ? record(id, { status: "running" })
+      : record(id, { status: "continued", nextExecutionId: `${id}.1` }),
+  );
+  jobs.set(`${id}.1`, () =>
+    next === "succeeded"
+      ? record(`${id}.1`, { status: "succeeded", result: `${id}!` })
+      : record(`${id}.1`, { status: "running" }),
+  );
+};
+
+test("waitAll at its deadline reports the hop a chain continued into, as before", async () => {
+  const cases: [string, string[], number, () => void][] = [
+    [
+      "into a hop already succeeded",
+      ["a", "b"],
+      5_000,
+      () => {
+        continues("a", 4_950, "succeeded");
+        single("b", 60_000);
+      },
+    ],
+    [
+      "several chains in the last round",
+      ["a", "b", "c", "d"],
+      5_000,
+      () => {
+        continues("a", 4_950, "succeeded");
+        single("b", 60_000);
+        continues("c", 4_960, "running");
+        continues("d", 4_990, "succeeded");
+      },
+    ],
+    [
+      "into a running hop",
+      ["a", "b"],
+      5_000,
+      () => {
+        continues("a", 4_950, "running");
+        single("b", 60_000);
+      },
+    ],
+    [
+      "one id, its held follow cut at the deadline",
+      ["a"],
+      5_000,
+      () => continues("a", 3_000, "running"),
+    ],
+    [
+      "one id, into a hop already succeeded",
+      ["a"],
+      5_000,
+      () => continues("a", 4_950, "succeeded"),
+    ],
+  ];
+  for (const [name, ids, timeoutMs, setup] of cases) {
+    jobs.clear();
+    setup();
+    server = "old";
+    restart();
+    const before = await drive(() =>
+      client.waitAll(ids, { timeoutMs, pollMs: 1_000 }),
+    );
+    for (const kind of ["new", "old"] as const) {
+      server = kind;
+      restart();
+      const now = await drive(() => client.waitAll(ids, { timeoutMs }));
+      assert.ok(before.ok && now.ok, name);
+      assert.deepEqual(now.value, before.value, `${name}, ${kind}`);
+      assert.ok(now.elapsed <= 5_020, `${name}: ${now.elapsed}`);
+      assert.ok(now.requests <= before.requests, `${name}: ${now.requests}`);
+    }
+  }
+});
+
+// ---- requests per calendar minute ----------------------------------------
+
+/** Requests in each calendar minute, for a call started `offset` ms into one. */
+const perMinute = (times: readonly number[], offset: number) => {
+  const counts = new Map<number, number>();
+  for (const t of times) {
+    const minute = Math.floor((offset + t) / 60_000);
+    counts.set(minute, (counts.get(minute) ?? 0) + 1);
+  }
+  return counts;
+};
+/**
+ * The worst `held - polled` over every calendar minute and every start
+ * offset in a minute (10 ms steps): <= 0 means never more requests in any
+ * calendar minute than polling.
+ */
+const worstMinute = (held: readonly number[], polled: readonly number[]) => {
+  let worst = -Infinity;
+  for (let offset = 0; offset < 60_000; offset += 10) {
+    const mine = perMinute(held, offset);
+    const theirs = perMinute(polled, offset);
+    for (const [minute, n] of mine)
+      worst = Math.max(worst, n - (theirs.get(minute) ?? 0));
+  }
+  return worst;
+};
+
+const mixedIds = (n: number) => Array.from({ length: n }, (_, k) => `m${k}`);
+/** `n` executions ending over 75 s, one in three a chain of 2 hops. */
+const mixed = (n: number) =>
+  mixedIds(n).forEach((id, k) => {
+    const ms = Math.round((75_000 * (k + 1)) / n);
+    if (k % 3 === 0) chain(id, 2, ms);
+    else single(id, ms, k);
+  });
+type Options = { pollMs?: number; timeoutMs?: number };
+type Scenario = readonly [string, () => void, (o: Options) => Promise<unknown>];
+const SWEEP: Scenario[] = [
+  ["wait 75 s", () => single("w", 75_000), (o) => client.wait("w", o)],
+  ["wait chain", () => chain("wc", 4, 75_000), (o) => client.wait("wc", o)],
+  [
+    "wait timeout",
+    () => single("wt", 120_000),
+    (o) => client.wait("wt", { ...o, timeoutMs: 30_500 }),
+  ],
+  [
+    "run 75 s",
+    () => single("run", 75_000, "r"),
+    (o) => client.run("p", { function: "f", args: null }, o),
+  ],
+  ...[2, 8, 20].map(
+    (n) =>
+      [
+        `waitAll ${n}`,
+        () => mixed(n),
+        (o: Options) => client.waitAll(mixedIds(n), o),
+      ] as const,
+  ),
+  [
+    "waitAll 8 timeout",
+    () => mixed(8),
+    (o) => client.waitAll(mixedIds(8), { ...o, timeoutMs: 40_000 }),
+  ],
+];
+const sweepReport: string[] = [];
+
+/** One call's request times (ms since its start) and outcome. */
+const timeline = async (
+  setup: () => void,
+  call: () => Promise<unknown>,
+  kind: typeof server,
+) => {
+  jobs.clear();
+  setup();
+  server = kind;
+  restart();
+  const run = await drive(call);
+  return { run, times: [...sentAt] };
+};
+const outcomeOf = (run: { ok: boolean; value?: unknown; error?: unknown }) =>
+  run.ok ? run.value : (run.error as Error).constructor.name;
+
+test("no calendar minute gets more requests than polling, whatever the start", async () => {
+  for (const [name, setup, call] of SWEEP) {
+    const polled = await timeline(setup, () => call({ pollMs: 1_000 }), "old");
+    const line = [name.padEnd(18), String(polled.times.length).padStart(6)];
+    for (const kind of ["old", "new"] as const) {
+      const held = await timeline(setup, () => call({}), kind);
+      assert.deepEqual(outcomeOf(held.run), outcomeOf(polled.run), name);
+      const worst = worstMinute(held.times, polled.times);
+      assert.ok(worst <= 0, `${name}, ${kind} server: +${worst} in a minute`);
+      if (kind === "old")
+        assert.deepEqual(held.times, polled.times, `${name}: as before`);
+      line.push(
+        String(held.times.length).padStart(6),
+        String(worst).padStart(4),
+      );
+    }
+    sweepReport.push(line.join(" "));
+  }
+  // The timing never depends on where in the minute the call starts.
+  const [, setup, call] = SWEEP.find(([name]) => name === "waitAll 8")!;
+  const first = await timeline(setup, () => call({}), "new");
+  mock.timers.reset();
+  mock.timers.enable({ apis: ["setTimeout", "Date"], now: 3_600_059_990 });
+  const shifted = await timeline(setup, () => call({}), "new");
+  assert.deepEqual(shifted.times, first.times);
+});
+
+test("a server that says it waited but answers early never costs more than polling, whatever the latency", async () => {
+  const cases: Scenario[] = [
+    ["wait 30 s", () => single("w", 30_000), (o) => client.wait("w", o)],
+    [
+      "waitAll 2",
+      () => {
+        single("p1", 20_000);
+        single("p2", 30_000);
+      },
+      (o) => client.waitAll(["p1", "p2"], o),
+    ],
+  ];
+  for (const ms of [0, 300, 1_500])
+    for (const [name, setup, call] of cases) {
+      latency = ms;
+      const polled = await timeline(
+        setup,
+        () => call({ pollMs: 1_000 }),
+        "old",
+      );
+      for (const [kind, lie] of [
+        ["liar", 0],
+        ["liar", 500],
+        ["liar", 5_000],
+        ["liar", 9_500],
+        ["new", 0],
+      ] as const) {
+        liarMs = lie;
+        const held = await timeline(setup, () => call({}), kind);
+        const what = `${name}, ${kind} ${lie} ms, latency ${ms} ms`;
+        assert.deepEqual(outcomeOf(held.run), outcomeOf(polled.run), what);
+        assert.ok(
+          held.times.length <= polled.times.length,
+          `${what}: ${held.times.length} > ${polled.times.length}`,
+        );
+        // Never ahead of polling: its k-th request never goes out before
+        // polling's k-th, so no stretch from the start costs more.
+        held.times.forEach((t, k) =>
+          assert.ok(t >= polled.times[k]!, `${what}: request ${k} at ${t}`),
+        );
+        // An honest server: no calendar minute either. (A liar makes the
+        // wait slower, by its delay at each check: its last request can
+        // fall in a minute polling had already left.)
+        if (kind === "new")
+          assert.ok(worstMinute(held.times, polled.times) <= 0, what);
+        if (kind === "liar")
+          sweepReport.push(
+            `${what.padEnd(40)} polling ${polled.times.length}, held ${held.times.length}`,
+          );
+      }
+    }
+});
+
 test("request counts before / after", () => {
   console.log("\nold server (no wait): requests, reported at (ms)");
   console.log("scenario       before  after  reported at (ms)");
@@ -703,4 +1228,10 @@ test("request counts before / after", () => {
     console.log(
       `${name.padEnd(14)} ${String(r.requests).padStart(8)}  ${r.ms}`,
     );
+  console.log(
+    "\nper calendar minute, every start offset: total requests and worst",
+  );
+  console.log("(held - polling) in a minute, old server then new server");
+  console.log("scenario           polled    old    Δ    new    Δ");
+  for (const line of sweepReport) console.log(line);
 });
