@@ -18,7 +18,7 @@ never parse them as floats when precision matters.
 `@johannc-dev/zyrk` only work for accounts on which an administrator has
 enabled "hosted functions". Other accounts get `403 {"error":"functions_disabled"}`
 on `/v1/functions/*`, and the `functions` channel refuses their join
-(`functions_unavailable`). Do not assume access: check with a cheap call
+(`functions_disabled`). Do not assume access: check with a cheap call
 (e.g. `GET /v1/functions/programs`, where `403 functions_disabled` means no
 access).
 
@@ -39,6 +39,10 @@ access).
   and the client must reconnect. If Functions access is removed, the
   `functions` channel receives `status` `{available: false, reason:
   "functions_disabled"}` and is closed, while other channels stay open.
+  An HTTP request whose key changes while it runs gets the refusal a new
+  request would get, or `409 {"error":"key_changed"}` if the key moved to
+  another account; a transfer already started is cut (connection reset,
+  never a short file that looks complete).
 - Errors are JSON: `{"error":"<code>"}` (sometimes with `message`) or
   `{"error":{"kind","code","message"}}`; test the code, not the message.
   `kind` gives the status: `program` 400, `limit` 429, `infrastructure` 503,
@@ -435,6 +439,20 @@ token; `trades` is its token subscription.)
   `local_data_missing`. `tokenTotals`/`tokenInfo` need `--totals <mint>`
   (`--quote` for another quote); `volumeSearch` needs `--volume-search` with
   exactly the same parameters. `--rpm N` paces the export.
+- Local `ctx.data.tokenInfo` needs the info file that `zyrk export --totals
+  <mint>` writes: a data folder exported by an earlier version has only the
+  totals, and `tokenInfo` then fails with `local_data_missing` until you run
+  `zyrk export --totals <mint>` again.
+- When the service refuses a call for its arguments (for example
+  `invalid_window`, `invalid_limit`, `invalid_cursor` or `query_work_limit`),
+  `zyrk export` saves that error, prints a warning and exits with code 0; in
+  a local run the same call throws the same error (`code`, `message`,
+  `retryAfterMs`) as a deployed function.
+- Totals or search pages exported while an hour was still open produce a
+  warning in local runs: export them again for a fresh copy.
+- When the server is busy (429), `zyrk export` waits and retries for at most
+  12 attempts or 5 minutes in a row, then stops: run the same command again
+  later, it resumes.
 - In tests: `import { runLocal, LocalRunner } from "@johannc-dev/zyrk/local"`;
   `await runLocal("prog.ts", "fn", args, { data: "data/", state: {}, storage: "memory" })`
   → `{status, result, resultText, error, logs, emits, executions, warnings}`;
@@ -590,10 +608,12 @@ wss://zss.nathanc.dev/v1/stream/websocket?api_key=thk_…&vsn=2.0.0
 
 Phoenix Channels v2: each frame is `[join_ref, ref, topic, event, payload]`.
 Join the topic `functions` with `phx_join`, optionally `{"after_seq": N}` to
-resume after event N. The join is refused (`{"reason":
-"functions_unavailable"}`) without Functions access, when `after_seq` is
-not a non-negative integer, or when the connection's 50 subscriptions are
-taken.
+resume after event N. The join is refused with `{"reason":
+"functions_disabled"}` when the key has no Functions access, `{"reason":
+"unauthorized"}` when the key is no longer valid (revoked, moved to another
+account), and `{"reason": "functions_unavailable"}` for a temporary or
+technical problem (`after_seq` is not a non-negative integer, the
+connection's 50 subscriptions are taken, the service cannot be reached).
 
 | Receive | Payload |
 | --- | --- |

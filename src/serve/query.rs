@@ -1205,7 +1205,7 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
         bail!(api_err(
             400,
             "usd_volume_unavailable",
-            json!({"reason":"THP2 candles do not contain USD valuations"})
+            json!({"reason":"Candles do not contain USD valuations"})
         ));
     }
     let quote = p.get("quote").map(String::as_str).unwrap_or(SOL_MINT);

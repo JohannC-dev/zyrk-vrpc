@@ -358,7 +358,7 @@ pub fn hour_response(
         return failure(ReadError {
             code: "export_too_large".into(),
             message: format!(
-                "hour {} of this read is {} bytes, over the {} bytes an export answer holds: export without --with-signatures, or ask the operator to raise FUNRUN_EXPORT_MAX_MB",
+                "hour {} of this read is {} bytes, over the {} bytes an export answer holds: export without --with-signatures, or ask the operator to raise the export size limit",
                 b.hour,
                 raw.len(),
                 bounds.max_bytes
