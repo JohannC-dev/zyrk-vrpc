@@ -346,7 +346,7 @@ impl Days {
                 Tables::Cached(t) if t.day == day && Some(t.store) == self.store => {
                     *state = State::Loaded {
                         ident: *ident,
-                        tables: Box::new(t),
+                        tables: t,
                         mask: None,
                         misses: 0,
                     };
@@ -373,7 +373,7 @@ impl Days {
 }
 
 enum Tables {
-    Cached(DayTables),
+    Cached(Box<DayTables>),
     /// Not a usable index.
     Bad,
     /// `(offset, len)` not all in the page cache.
@@ -387,12 +387,12 @@ fn tables_from_cache(file: &File, len: u64) -> Tables {
         return Tables::Missing(len - n, n);
     };
     match DayTables::parse(&tail, len) {
-        Ok(Ok(t)) => Tables::Cached(t),
+        Ok(Ok(t)) => Tables::Cached(Box::new(t)),
         // Tables larger than the tail (bounded by the parser): from the
         // cache too.
         Ok(Err(needed)) => match cached(file, len - needed, needed) {
             Some(all) => match DayTables::parse(&all, len) {
-                Ok(Ok(t)) => Tables::Cached(t),
+                Ok(Ok(t)) => Tables::Cached(Box::new(t)),
                 _ => Tables::Bad,
             },
             None => Tables::Missing(len - needed, needed),
