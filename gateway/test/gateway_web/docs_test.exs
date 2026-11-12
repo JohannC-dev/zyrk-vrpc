@@ -44,4 +44,12 @@ defmodule GatewayWeb.DocsTest do
     assert @doc_md =~ "waitMs"
     assert @doc_md =~ "POST executions/wait"
   end
+
+  test "les lectures ctx.data pour les tests locaux sont documentées" do
+    for route <- ["GET totals/{mint}", "GET info/{mint}", "GET volume/search"],
+        do: assert(@doc_md =~ route, route)
+
+    assert @doc_md =~ "GET /v1/functions/totals/{mint}"
+    assert @doc_md =~ "GET /v1/functions/volume/search"
+  end
 end

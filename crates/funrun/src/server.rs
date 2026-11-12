@@ -311,6 +311,22 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
                 .handle(engine, &account, path[2], path[3], query, deadline)
                 .await);
         }
+        // `ctx.data.tokenTotals`, `tokenInfo`, `volumeSearch` for local runs.
+        (Some(kind @ ("totals" | "info" | "volume")), 3) if method == Method::GET => {
+            if let Some(call) = crate::export::DataCall::from_route(kind, path[2], query) {
+                let Some(export) = api.history.clone() else {
+                    return Ok(reply(
+                        503,
+                        json!({"error": {"kind": "infrastructure", "code": "history_unavailable",
+                            "message": "History export is not enabled on this server"}, "retryAfterMs": 5000}),
+                    ));
+                };
+                return Ok(match call {
+                    Ok(call) => export.data(engine, &account, call, deadline).await,
+                    Err(refused) => *refused,
+                });
+            }
+        }
         (Some("measurements"), 2) if method == Method::GET => {
             return Ok(reply(200, engine.db.tx(|s| s.measurements(&account))?));
         }

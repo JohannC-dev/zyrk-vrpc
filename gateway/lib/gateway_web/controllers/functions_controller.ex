@@ -36,7 +36,7 @@ defmodule GatewayWeb.FunctionsController do
       Enum.any?(segments, &(not Regex.match?(~r/^[A-Za-z0-9_:-]{1,128}$/, &1))) ->
         conn |> put_status(400) |> json(%{error: "invalid_path"})
 
-      conn.method == "GET" and match?(["history" | _], segments) ->
+      conn.method == "GET" and export_read?(segments) ->
         export(conn, key, segments, base, secret)
 
       held_read?(conn, segments) ->
@@ -244,6 +244,18 @@ defmodule GatewayWeb.FunctionsController do
   # up on an answer funrun has already charged to the account's budget.
   @export_timeout 20_000
   @export_response ~w(content-type content-length x-zyrk-export-usage retry-after)
+
+  # Reads for local runs: exported hours (`history/...`), and the JSON of
+  # `ctx.data.tokenTotals`, `tokenInfo` and `volumeSearch` (`totals/{mint}`,
+  # `info/{mint}`, `volume/search`), relayed byte for byte: the JSON is the
+  # text a hosted call parses, never decoded and encoded again here. Only
+  # hours are charged by size (`charge_export/3`): a JSON answer is one
+  # request, under a MiB anyway (a search page holds at most 1000 items).
+  defp export_read?(["history" | _]), do: true
+  defp export_read?(["totals", _]), do: true
+  defp export_read?(["info", _]), do: true
+  defp export_read?(["volume", "search"]), do: true
+  defp export_read?(_), do: false
 
   # `GET /v1/functions/history/*`: streamed to the client as funrun sends it
   # (an hour may weigh 64 MiB: never held whole in memory), then charged by

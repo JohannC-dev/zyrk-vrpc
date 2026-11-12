@@ -346,3 +346,228 @@ async fn an_hour_over_the_size_cap_is_refused() {
     assert_eq!(a.meta["error"]["code"], "export_too_large");
     h.close().await;
 }
+
+/// Same JSON once `coverage.ingestion` (ages measured at each call) is set aside.
+fn steady(mut v: Value) -> Value {
+    if v["coverage"].is_object() {
+        v["coverage"]["ingestion"] = Value::Null;
+    }
+    v
+}
+
+impl Server {
+    /// `(status, JSON, raw body, usage header)` of a JSON route.
+    async fn json(&self, path: &str, account: &str) -> (u16, Value, String, Option<String>) {
+        let response = self
+            .client
+            .get(format!("{}{path}", self.url))
+            .header("x-functions-account", account)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        assert_eq!(
+            response.headers()["content-type"],
+            "application/json",
+            "{path}"
+        );
+        let usage = response
+            .headers()
+            .get("x-zyrk-export-usage")
+            .map(|v| v.to_str().unwrap().to_string());
+        let text = response.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap(), text, usage)
+    }
+}
+
+/// The calls of `ctx.data.tokenTotals`, `tokenInfo` and `volumeSearch`, as
+/// the sandbox makes them (`HistoryReader` on the same reader), and the
+/// query of the route that answers each for local runs.
+fn data_calls(
+    built: &Built,
+    mint: &str,
+) -> Vec<(String, Result<Value, funrun_proto::columns::ReadError>)> {
+    use funrun_proto::columns::HistoryReader;
+    let reader = ColumnsReader::open(built.dir.path(), Live::Off).unwrap();
+    let (since, until) = (
+        (H0 * H / 1000).to_string(),
+        ((H0 + 6) * H / 1000).to_string(),
+    );
+    let v = |p: &[(&str, &str)]| -> Vec<(String, String)> {
+        p.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    };
+    let search = |p: Vec<(String, String)>| {
+        let q: Vec<String> = p
+            .iter()
+            .map(|(k, v)| format!("{k}={}", v.replace('+', "%2B").replace(' ', "+")))
+            .collect();
+        (
+            format!("/v1/volume/search?{}", q.join("&")),
+            reader.volume_search(&p),
+        )
+    };
+    let so = "So11111111111111111111111111111111111111112";
+    vec![
+        (
+            format!("/v1/totals/{mint}"),
+            reader.token_totals(mint, None),
+        ),
+        (
+            format!("/v1/totals/{mint}?quote={so}"),
+            reader.token_totals(mint, Some(so)),
+        ),
+        (
+            format!("/v1/totals/{}", address("mint", 9)),
+            reader.token_totals(&address("mint", 9), None),
+        ),
+        (format!("/v1/info/{mint}"), reader.token_info(mint)),
+        search(v(&[("since", &since), ("until", &until)])),
+        search(v(&[("since", &since), ("until", &until), ("limit", "1")])),
+        // Limits and parameter errors: the reader's, word for word.
+        search(v(&[
+            ("since", &since),
+            ("until", &until),
+            ("limit", "1001"),
+        ])),
+        search(v(&[("since", "7"), ("until", "60")])),
+        search(v(&[("since", "0"), ("until", "3000000")])),
+        search(v(&[
+            ("since", &since),
+            ("until", &until),
+            ("currency", "usd"),
+        ])),
+        search(v(&[
+            ("since", &since),
+            ("until", &until),
+            ("cursor", "a b+c"),
+        ])),
+        search(v(&[
+            ("since", &since),
+            ("until", &until),
+            ("minVolume", "-1"),
+        ])),
+    ]
+}
+
+#[tokio::test]
+async fn data_routes_answer_what_the_sandbox_reads() {
+    let built = store();
+    let h = Harness::new();
+    let s = serve(&h, Some(export(&built, ExportLimits::default()))).await;
+    let mint = address("mint", 0);
+    let calls = data_calls(&built, &mint);
+    assert_eq!(calls[0].1.as_ref().unwrap()["known"], true);
+    assert_eq!(calls[3].1.as_ref().unwrap()["known"], true);
+    let (mut errors, mut same_text) = (0, 0);
+    for (path, expected) in &calls {
+        let (status, body, text, usage) = s.json(path, "acct").await;
+        match expected {
+            Ok(v) => {
+                assert_eq!(status, 200, "{path}: {body}");
+                assert_eq!(steady(body.clone()), steady(v.clone()), "{path}");
+                // The text the sandbox parses (keys and numbers as written).
+                if v["coverage"].is_null() || v["coverage"]["ingestion"].is_null() {
+                    assert_eq!(text, v.to_string(), "{path}");
+                    same_text += 1;
+                }
+                assert!(
+                    usage
+                        .unwrap()
+                        .starts_with(&format!("bytes={};", text.len()))
+                );
+            }
+            Err(e) => {
+                errors += 1;
+                assert_eq!(status, 400, "{path}: {body}");
+                assert_eq!(body["error"]["code"], json!(e.code), "{path}");
+                assert_eq!(body["error"]["message"], json!(e.message), "{path}");
+                assert_eq!(body["error"]["kind"], "program", "{path}");
+                assert_eq!(body["retryAfterMs"], json!(e.retry_after_ms), "{path}");
+            }
+        }
+    }
+    assert!(errors >= 5, "the error cases fail in the reader too");
+    eprintln!("{errors} errors, {same_text} answers byte-identical");
+    // A page with items, followed by its cursor as `ctx.data.volumeSearch` does.
+    let (_, first, _, _) = s
+        .json(
+            &format!(
+                "/v1/volume/search?since={}&until={}&limit=1",
+                H0 * H / 1000,
+                (H0 + 6) * H / 1000
+            ),
+            "acct",
+        )
+        .await;
+    assert_eq!(first["items"][0]["mint"], json!(mint), "{first}");
+    // Each call counts in the account's export measurements.
+    let m = h.engine.db.read(|st| st.measurements("acct")).unwrap();
+    assert_eq!(
+        m[0]["exportRequests"].as_u64().unwrap(),
+        calls.len() as u64 + 1,
+        "{m}"
+    );
+    assert!(m[0]["exportBytes"].as_u64().unwrap() > 0, "{m}");
+    // Not a route: funrun's 404, as before.
+    let (status, body, _, _) = s.json("/v1/volume/other", "acct").await;
+    assert_eq!((status, body), (404, json!({"error": "not_found"})));
+    h.close().await;
+}
+
+#[tokio::test]
+async fn data_routes_have_the_guards_of_the_export() {
+    let built = store();
+    let h = Harness::new();
+    let mint = address("mint", 0);
+    let totals = format!("/v1/totals/{mint}");
+    // Not enabled on this server.
+    let off = serve(&h, None).await;
+    for p in [
+        &totals,
+        &format!("/v1/info/{mint}"),
+        &"/v1/volume/search".to_string(),
+    ] {
+        let (status, body, _, _) = off.json(p, "acct").await;
+        assert_eq!(status, 503, "{p}");
+        assert_eq!(body["error"]["code"], "history_unavailable");
+    }
+    // The funrun token.
+    let limits = ExportLimits {
+        daily_bytes: 1,
+        global: 2,
+        ..ExportLimits::default()
+    };
+    let e = export(&built, limits);
+    let s = serve(&h, Some(e.clone())).await;
+    assert_eq!(s.get(&totals, "acct", None).await.status, 401);
+    // One read at a time per account, shared with the hours.
+    let held = e.try_slot("acct").unwrap();
+    let (status, body, _, _) = s.json(&totals, "acct").await;
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (429, json!("export_busy"))
+    );
+    drop(held);
+    // The daily budget, in the bytes of the answers: spent by the first.
+    assert_eq!(s.json(&totals, "acct").await.0, 200);
+    let (status, body, _, _) = s.json(&format!("/v1/info/{mint}"), "acct").await;
+    assert_eq!(status, 429);
+    assert_eq!(body["error"]["code"], "export_budget_exhausted");
+    assert!(body["retryAfterMs"].as_i64().unwrap() > 0);
+    let (status, body, _, _) = s.json(&path("token", &mint, None), "acct").await;
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (429, json!("export_budget_exhausted"))
+    );
+    assert_eq!(s.json(&totals, "other").await.0, 200);
+    // Not URL-encoded UTF-8.
+    let (status, body, _, _) = s.json("/v1/volume/search?since=%ff", "other").await;
+    assert_eq!(
+        (status, body["error"]["code"].clone()),
+        (400, json!("invalid_argument"))
+    );
+    h.close().await;
+}

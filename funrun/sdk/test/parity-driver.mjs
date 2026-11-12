@@ -2,16 +2,21 @@
 // file). Usage: node parity-driver.mjs <work dir>
 //
 // <work>/cases.json: { bundle, cases: [{ name, read, responses, runs: [{ fn, args }] }],
-//                      replays: [{ subscription, sinceMs, untilMs }] }
+//                      replays: [{ subscription, sinceMs, untilMs }],
+//                      data: { answers: [{ path, query, body }], mint, quote, search, args } }
 // For each case: `exportHistory` writes <work>/data from the recorded answers
 // of the export route (u32 LE length + frame, served in order, as the real
 // route answers the same `after_hour` sequence), then `runLocal` runs the
 // bundle on it. Then each replay runs on the whole data directory.
 // Prints { runs: [{ case, fn, resultText | error }], replays: [{ subscription,
 // progress, deliveries: [{ args, resultText }] }] } on stdout.
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { exportHistory } from "../dist/export.js";
+import {
+  exportHistory,
+  exportTotals,
+  exportVolumeSearch,
+} from "../dist/export.js";
 import { LocalRunner, runLocal } from "../dist/local.js";
 
 const work = process.argv[2];
@@ -79,4 +84,39 @@ for (const r of spec.replays ?? []) {
     })),
   });
 }
-process.stdout.write(JSON.stringify({ runs, replays }));
+// ctx.data: `exportTotals` and `exportVolumeSearch` write <work>/data from
+// the recorded answers of the JSON routes (any other request fails), then
+// the `data` function runs on it; then again without the info file, as an
+// older export left it.
+let dataRun = null;
+if (spec.data) {
+  const d = spec.data;
+  const key = (path, query) =>
+    `${path}?${query
+      .map(([k, v]) => `${k}=${v}`)
+      .sort()
+      .join("&")}`;
+  const bodies = new Map(d.answers.map((a) => [key(a.path, a.query), a.body]));
+  const fetch = async (url) => {
+    const u = new URL(url);
+    const body = bodies.get(key(u.pathname, [...u.searchParams]));
+    if (body === undefined) throw new Error(`unexpected request ${u}`);
+    return new Response(body, {
+      headers: { "content-type": "application/json" },
+    });
+  };
+  const connection = { url: "http://parity.local", apiKey: "parity", fetch };
+  await exportTotals(connection, data, d.mint);
+  await exportTotals(connection, data, d.mint, d.quote);
+  await exportVolumeSearch(connection, data, d.search);
+  const run = await runLocal({ code }, "data", d.args, { data });
+  if (run.status !== "succeeded")
+    throw new Error(`data: ${JSON.stringify(run.error)}`);
+  rmSync(join(data, "info"), { recursive: true });
+  const older = await runLocal({ code }, "data", d.args, { data });
+  dataRun = {
+    resultText: run.resultText,
+    derivedInfoText: JSON.stringify(JSON.parse(older.resultText).info),
+  };
+}
+process.stdout.write(JSON.stringify({ runs, replays, data: dataRun }));

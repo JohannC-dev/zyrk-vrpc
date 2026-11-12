@@ -10,6 +10,8 @@
  *                        coverage, progress (afterHour, done), hours written
  * reads/<id>/<hour>.zhb  one exported hour (see hourfile.ts)
  * totals/<mint>[~<quote>].json   totals of a mint (ctx.data.tokenTotals)
+ * info/<mint>.json       info of a mint (ctx.data.tokenInfo); older exports
+ *                        lack it: then derived from the totals
  * volume/<sha256>.json   one volume search page and its parameters
  * ```
  */
@@ -559,6 +561,14 @@ export class LocalData {
     ) as Json | undefined;
   }
 
+  /** Info of a mint saved by the export (`--totals`), or `undefined`. */
+  info(mint: string): Json | undefined {
+    return this.#json(
+      join(this.dir, "info", infoName(mint)),
+      `zyrk export --totals ${mint}`,
+    ) as Json | undefined;
+  }
+
   /** A volume search page saved by the export for exactly these parameters. */
   volumePage(params: readonly (readonly [string, string])[]): Json | undefined {
     const saved = this.#json(
@@ -571,6 +581,8 @@ export class LocalData {
 
 export const totalsName = (mint: string, quote: string | null) =>
   quote ? `${mint}~${quote}.json` : `${mint}.json`;
+
+export const infoName = (mint: string) => `${mint}.json`;
 
 /** Parameters as the sandbox passes them (`[key, string value]`), sorted. */
 export function volumeName(params: readonly (readonly [string, string])[]) {

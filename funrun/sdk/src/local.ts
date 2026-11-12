@@ -960,9 +960,20 @@ export class LocalRunner {
           throw sdkError(
             program("invalid_argument", "Expected a mint address"),
           );
-        // `/info` is `totals` without volumes: derived from the exported totals.
+        // Saved as the service answered it; an older export has only the
+        // totals: derived from them.
+        const saved = data().info(mint);
+        if (saved !== undefined) {
+          charge(jsonBytes(saved));
+          return guestJson(saved);
+        }
         const t = data().totals(mint, null) as
-          | { creation?: Json; metadata?: Json; createdMs?: Json }
+          | {
+              known?: Json;
+              sinceCreation?: { createdMs?: Json } | null;
+              creation?: Json;
+              metadata?: Json;
+            }
           | undefined;
         if (t === undefined)
           throw sdkError(
@@ -971,21 +982,13 @@ export class LocalRunner {
               `No exported totals for ${mint}: zyrk export --totals ${mint}`,
             ),
           );
-        const creation = (t.creation ?? null) as Json;
-        const metadata = (t.metadata ?? null) as Json;
-        const created =
-          creation !== null &&
-          typeof creation === "object" &&
-          !Array.isArray(creation) &&
-          typeof (creation as { timestamp?: unknown }).timestamp === "number"
-            ? ((creation as { timestamp: number }).timestamp as Json)
-            : ((t.createdMs ?? null) as Json);
+        // The fields of the service's own fallback (`token_info` from `token_totals`).
         const value: Json = {
           mint,
-          known: creation !== null || metadata !== null || created !== null,
-          createdMs: created,
-          creation,
-          metadata,
+          known: t.known === true,
+          createdMs: (t.sinceCreation?.createdMs ?? null) as Json,
+          creation: (t.creation ?? null) as Json,
+          metadata: (t.metadata ?? null) as Json,
         };
         charge(jsonBytes(value));
         return guestJson(value);

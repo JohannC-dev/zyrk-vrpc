@@ -100,6 +100,25 @@ const BUNDLE_TEMPLATE: &str = r#"var __app = (() => {
       return { n, buys, sells, events, vol: vol.toString(), pnl, pos, vwap, traders: traders.size, first, last };
     },
   };
+  // ctx.data.tokenTotals, tokenInfo, volumeSearch: each result hashed over
+  // its JSON text (ingestion ages, measured at each call, set aside), the
+  // info in clear, errors as code and message.
+  functions.data = async (ctx, a) => {
+    const out = {};
+    const steady = (v) => {
+      if (v && v.coverage && typeof v.coverage === "object") v.coverage.ingestion = null;
+      return text(JSON.stringify(v));
+    };
+    const take = async (k, f) => {
+      try { out[k] = await f(); } catch (e) { out[k] = { code: e.code, message: e.message, retryAfterMs: e.retryAfterMs ?? null }; }
+    };
+    await take("totals", async () => steady(await ctx.data.tokenTotals(a.mint)));
+    await take("totalsQuoted", async () => steady(await ctx.data.tokenTotals(a.mint, { quote: a.quote })));
+    await take("info", () => ctx.data.tokenInfo(a.mint));
+    await take("pages", async () => { const pages = []; for await (const p of ctx.data.volumeSearch(a.search)) pages.push(steady(p)); return pages; });
+    if (a.bad) await take("bad", async () => { for await (const p of ctx.data.volumeSearch(a.bad)) return p; });
+    return out;
+  };
   // Replay parity: what a handler sees of each delivery.
   functions.onEvents = async (ctx, d) => {
     const kinds = {};
@@ -254,6 +273,14 @@ fn local_runs_match_the_sandbox_on_real_hours() {
     // collector does at start.
     let db = rusqlite::Connection::open(store.join("index.sqlite")).unwrap();
     token_history::thp2::migrate_index(&db).unwrap();
+    // Only the copied hours are retained in the copy: whole-retention reads
+    // (tokenTotals, tokenInfo) see a store without missing files.
+    let names = HOURS.map(|h| format!("'{h}'")).join(",");
+    db.execute_batch(&format!(
+        "DELETE FROM hours WHERE name NOT IN ({names});
+         DELETE FROM blocks WHERE hour NOT IN (SELECT hour FROM hours);"
+    ))
+    .unwrap();
     drop(db);
     let reader = Arc::new(ColumnsReader::open(&store, Live::Off).unwrap());
     let (since, until) = (H13 * H, (H13 + 2) * H);
@@ -371,10 +398,103 @@ fn local_runs_match_the_sandbox_on_real_hours() {
         .iter()
         .map(|s| json!({"subscription": s, "sinceMs": replay_since, "untilMs": replay_until}))
         .collect();
+    // ctx.data calls: the answers of the JSON routes for local runs are the
+    // reader's JSON text (`funrun::export::HistoryExport::data`), recorded
+    // here for the calls `zyrk export --totals/--volume-search` makes.
+    let so = "So11111111111111111111111111111111111111112";
+    let search = json!({"since": since / 1000, "until": until / 1000, "limit": 100, "min": "20"});
+    let flat = |p: &Value| -> Vec<(String, String)> {
+        p.as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, v)| !v.is_null())
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                )
+            })
+            .collect()
+    };
+    // Every page, following the cursor as `ctx.data.volumeSearch` does.
+    let mut p = search.clone();
+    let mut pages = 0;
+    let mut page_answers = Vec::new();
+    let mut searched = Vec::new();
+    loop {
+        let page = reader.volume_search(&flat(&p)).unwrap();
+        for item in page["items"].as_array().unwrap() {
+            searched.push(item["mint"].as_str().unwrap().to_string());
+        }
+        page_answers.push((
+            "/v1/functions/volume/search".into(),
+            flat(&p),
+            Ok(page.clone()),
+        ));
+        pages += 1;
+        let Some(next) = page["nextCursor"].as_str() else {
+            break;
+        };
+        p["since"] = page["window"]["since"].clone();
+        p["until"] = page["window"]["until"].clone();
+        p["cursor"] = json!(next);
+    }
+    assert!(pages > 1, "the search spans several pages");
+    // A token created in the copied hours (its info has a creation time),
+    // whose reads stay under the work limit of one call (5 s, tight in a
+    // debug build): `query_work_limit` is a result too, but not one to compare.
+    let mint: &str = searched
+        .iter()
+        .find(|m| {
+            reader
+                .token_info(m)
+                .is_ok_and(|i| i["createdMs"].is_i64() && i["creation"].is_object())
+                && reader.token_totals(m, None).is_ok()
+                && reader.token_totals(m, Some(so)).is_ok()
+        })
+        .expect("a token created in the window, whose totals fit in one call");
+    eprintln!("ctx.data on {mint}");
+    let mut data_answers = vec![
+        (
+            format!("/v1/functions/totals/{mint}"),
+            vec![],
+            reader.token_totals(mint, None),
+        ),
+        (
+            format!("/v1/functions/totals/{mint}"),
+            vec![("quote".to_string(), so.to_string())],
+            reader.token_totals(mint, Some(so)),
+        ),
+        (
+            format!("/v1/functions/info/{mint}"),
+            vec![],
+            reader.token_info(mint),
+        ),
+    ];
+    data_answers.extend(page_answers);
+    let data_args = json!({"mint": mint, "quote": so, "search": search,
+        "bad": {"since": 7, "until": 60}});
+    let bad = reader.volume_search(&flat(&data_args["bad"])).unwrap_err();
+    let answers_json: Vec<Value> = data_answers
+        .iter()
+        .map(|(path, query, r)| json!({"path": path, "query": query, "body": r.as_ref().unwrap().to_string()}))
+        .collect();
+    // Read time raised for a debug build (the limit changes no result).
+    let slow = funrun_proto::limits::ExecLimits {
+        read_ms: 600_000,
+        wall_ms: 600_000,
+        cpu_ms: 600_000,
+        ..Default::default()
+    };
+    let hosted_data = fake.run_limited("p", "data", data_args.clone(), slow);
+    let hosted_data = hosted_data.ok().clone();
     std::fs::write(work.path().join("program.js"), &bundle).unwrap();
     std::fs::write(
         work.path().join("cases.json"),
-        json!({"bundle": "program.js", "cases": spec, "replays": replays}).to_string(),
+        json!({"bundle": "program.js", "cases": spec, "replays": replays,
+            "data": {"answers": answers_json, "search": search, "mint": mint, "quote": so,
+                     "args": data_args}})
+        .to_string(),
     )
     .unwrap();
 
@@ -424,6 +544,51 @@ fn local_runs_match_the_sandbox_on_real_hours() {
             .len()
             > 1,
         "the trade replay spans several deliveries"
+    );
+
+    // ctx.data: the local results equal the sandbox's, once the ingestion
+    // status (ages measured at each call) is set aside.
+    // `bad` is never exported: only the sandbox's error is compared, with the reader's.
+    let steady = |mut v: Value| {
+        v["bad"] = Value::Null;
+        v
+    };
+    let local_data: Value = serde_json::from_str(
+        printed["data"]["resultText"]
+            .as_str()
+            .expect("local data run"),
+    )
+    .unwrap();
+    assert_eq!(
+        steady(local_data.clone()),
+        steady(hosted_data.clone()),
+        "ctx.data results"
+    );
+    assert_eq!(hosted_data["bad"]["code"], json!(bad.code));
+    assert_eq!(hosted_data["bad"]["message"], json!(bad.message));
+    assert!(
+        hosted_data["info"]["createdMs"].is_i64() || hosted_data["info"]["createdMs"].is_null()
+    );
+    // An older export (totals only): tokenInfo is derived from the totals,
+    // with the creation time the service gives.
+    let derived: Value =
+        serde_json::from_str(printed["data"]["derivedInfoText"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        derived["createdMs"], hosted_data["info"]["createdMs"],
+        "derived info"
+    );
+    assert_eq!(
+        derived["creation"], hosted_data["info"]["creation"],
+        "derived info"
+    );
+    eprintln!(
+        "same  ctx.data (totals, quoted totals, info, {pages} volume pages, an invalid window); info.createdMs {}; derived info {}",
+        hosted_data["info"]["createdMs"],
+        if derived == hosted_data["info"] {
+            "identical"
+        } else {
+            "same creation, other fields differ"
+        }
     );
 
     let mut report = Vec::new();

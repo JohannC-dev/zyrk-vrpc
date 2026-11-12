@@ -298,6 +298,11 @@ connection (never a short body that looks complete); per-account daily export bu
 `export_busy`), 64 MiB per hour (413 `export_too_large`); usage in
 `measurements` (`exportBytes`, `exportReadMs`, `exportRequests`). Reruns
 resume, and re-download hours that were open or not sealed (`--refresh`: all).
+`--totals` and `--volume-search` read `GET /v1/functions/totals/{mint}[?quote=]`,
+`GET /v1/functions/info/{mint}` and `GET /v1/functions/volume/search?…` (the
+parameters of `volumeSearch`, one page per request): the JSON a deployed
+function's call returns, with the same checks and errors; 1 request each,
+same daily export budget and one read at a time per account.
 
 ```sh
 npx zyrk export --token <mint> --since 2026-11-01 --until 2026-11-08 --with-market --with-order -o data/
@@ -417,6 +422,7 @@ for you):
 | `GET measurements` | daily usage of the account |
 | `POST programs/{prog}/replay`, `GET programs/{prog}/replays`, `GET replays`, `GET replays/{id}[/emits\|/executions]`, `POST replays/{id}/cancel` | replays (below) |
 | `GET history/{token\|wallet}/{key}` | history export for local runs (above) |
+| `GET totals/{mint}[?quote=]`, `GET info/{mint}`, `GET volume/search?…` | `tokenTotals`, `tokenInfo`, one `volumeSearch` page for local runs (above) |
 | `/storage/…`, `/webhook…` | storage and webhook (above) |
 
 - `requestId` (1–128 characters) makes invocations idempotent: the same id

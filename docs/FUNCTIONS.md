@@ -1714,9 +1714,40 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   qui finissent à minuit UTC : une lecture d'un jour tombe toujours dans une
   seule partie.
 - `--totals <mint> [--quote]` et `--volume-search '<params JSON>'` gardent
-  les réponses de `tokenTotals` et de chaque page de `volumeSearch` (mêmes
-  paramètres attendus en local). Ces deux réponses sont celles du moment de
-  l'export.
+  les réponses de `tokenTotals`, de `tokenInfo` et de chaque page de
+  `volumeSearch` (mêmes paramètres attendus en local). Ces réponses sont
+  celles du moment de l'export. Elles viennent de routes des fonctions, pas
+  de l'API de données :
+
+  | Route (gateway) | Réponse |
+  | --- | --- |
+  | `GET /v1/functions/totals/{mint}[?quote=]` | `ctx.data.tokenTotals(mint, { quote })` |
+  | `GET /v1/functions/info/{mint}` | `ctx.data.tokenInfo(mint)` |
+  | `GET /v1/functions/volume/search?…` | une page de `ctx.data.volumeSearch(params)` (paramètres tels quels, le CLI suit `nextCursor` comme le sandbox) |
+
+  funrun (`/v1/totals/…`, `/v1/info/…`, `/v1/volume/search`) appelle le même
+  `HistoryReader` que les natives du sandbox, sur le lecteur de l'export
+  (même dossier THP2, même index des heures ouvertes), et renvoie son JSON
+  tel que le sandbox le donne à V8 ; la passerelle le relaie octet pour octet
+  (jamais décodé puis réencodé). Mêmes contrôles (fenêtre, `limit` ≤ 1000,
+  curseur, montants : ceux du lecteur), même borne de travail par appel
+  (`query_work_limit`), mêmes codes, messages et `retryAfterMs` d'erreur
+  (`{ error: { kind, code, message }, retryAfterMs }`, 503 pour
+  `history_preparing`/`storage_busy`/`history_unavailable`, 400 sinon,
+  `query_work_limit` avec `kind: "limit"`). Accès et quotas : ceux des
+  autres routes des fonctions (clé avec fonctions activées, sinon 403
+  `functions_disabled` ; une requête dans la limite par minute et le quota du
+  jour, sans supplément par Mio : une page fait au plus quelques centaines de
+  Kio). Côté funrun, comme une heure exportée : budget d'export du jour
+  (octets JSON et temps de lecture), une lecture à la fois par compte
+  (`export_busy`), mesures `exportRequests`/`exportBytes`/`exportReadMs`.
+  Un serveur qui n'a pas encore ces routes répond 404 : le CLI s'arrête avec
+  « This server does not export … yet (it answered 404): it must be upgraded
+  first », sans essayer d'autre route.
+- `data/info/<mint>.json` (écrit par `--totals`) est ce que `tokenInfo` rend
+  en local. Un export plus ancien n'a que `data/totals/` : `tokenInfo` en est
+  alors tiré comme le fait le service par défaut (`known`,
+  `sinceCreation.createdMs`, `creation`, `metadata`).
 
 **Format.** `data/reads/<lecture>/<heure>.zhb` : un fichier par heure, en
 colonnes, compressé avec zstd (comme les fichiers THP2). Après un en-tête JSON
