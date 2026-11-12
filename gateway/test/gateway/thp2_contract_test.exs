@@ -130,6 +130,7 @@ defmodule Gateway.Thp2ContractTest do
 
   test "live trades are polled with their market and reach trades: subscribers with it" do
     mint = "78oUjGKTgHiFGqsKE4BiVdK6CPqB6nm7kZvWdpd2ka7E"
+
     market = %{
       "quoteReserveRaw" => "85000000000",
       "virtualQuoteReserveRaw" => "17582772950",
