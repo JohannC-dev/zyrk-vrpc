@@ -683,7 +683,7 @@ impl ColumnsReader {
     }
 
     /// One token over the call's window, read as `ctx.data` reads it: one
-    /// piece per hour.
+    /// piece per hour (plain reads), or its creations (reads with events).
     fn load_token(
         &self,
         mint: &str,
@@ -706,8 +706,11 @@ impl ColumnsReader {
                 with_signatures: false,
                 allow_partial: true,
                 after_hour: after,
-                with_market: true,
-                with_events: true,
+                // Trades are a plain read's (a read with events makes the
+                // operations of some event rows, a migration's buy, events);
+                // creations come from a read with events.
+                with_market: creations_only,
+                with_events: creations_only,
                 with_order: false,
                 with_tx: false,
             };
