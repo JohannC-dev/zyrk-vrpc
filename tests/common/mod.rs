@@ -112,63 +112,7 @@ fn write_store_with(
     }
     fs::write(dir.path().join("addrs.bin"), addrs)?;
     for (hour, rows) in by_hour {
-        let name = token_history::thp2::hour_name(hour * 3_600_000);
-        let hdir = dir.path().join("hours").join(&name);
-        fs::create_dir_all(&hdir)?;
-        let mut blocks = Vec::new();
-        let mut sigs = Vec::new();
-        // Per token: its postings, curves, and blocks posted.
-        let mut tokens: BTreeMap<String, (Vec<u8>, Curves, Vec<usize>)> = BTreeMap::new();
-        let (mut start, mut id) = (0usize, 0usize);
-        while start < rows.len() {
-            let end = (start + sizes[id % sizes.len()].max(1)).min(rows.len());
-            let mut reduced = Vec::new();
-            for row in &rows[start..end] {
-                let (r, sig) = history::reduce((*row).clone())?;
-                reduced.push(r);
-                sigs.extend(sig);
-                let entry = tokens
-                    .entry(row["mint"].as_str().unwrap().into())
-                    .or_default();
-                let posted = entry.2.last() == Some(&id);
-                if !posted {
-                    entry.2.push(id);
-                    for x in [hour.rem_euclid(24) as u128, id as u128, 0, 1] {
-                        packed2::uint(&mut entry.0, x);
-                    }
-                }
-                entry.1.add_row(row);
-            }
-            let compressed = zstd::stream::encode_all(packed2::encode(&reduced)?.as_slice(), 3)?;
-            db.execute(
-                "INSERT INTO blocks VALUES(?1,?2,?3,?4,?5,?6)",
-                params![
-                    hour,
-                    id as u32,
-                    blocks.len(),
-                    compressed.len(),
-                    end - start,
-                    start
-                ],
-            )?;
-            blocks.extend(compressed);
-            (start, id) = (end, id + 1);
-        }
-        db.execute(
-            "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,?3,?4,?5,?6,'fixture')",
-            params![hour, name, rows.len(), id, blocks.len(), sigs.len()],
-        )?;
-        for (mint, (b, c, _)) in tokens {
-            token_history::thp2::put_token_row(
-                &db,
-                token_history::thp2::TokenLayout::of(&db)?,
-                (ids[&mint], hour.div_euclid(24), hour.rem_euclid(24)),
-                &b,
-                &c.encode()?,
-            )?;
-        }
-        fs::write(hdir.join("blocks.t2"), blocks)?;
-        fs::write(hdir.join("sigs.bin"), sigs)?;
+        write_hour(dir.path(), &db, &ids, hour, &rows, sizes, "fixture")?;
     }
     Ok(dir)
 }
@@ -186,6 +130,126 @@ pub fn with_wallet_files(dir: &std::path::Path) -> Result<()> {
     let s = token_history::thp2::Store::open(dir)?;
     for &h in s.hours.keys() {
         token_history::wallet_file::build_from_blocks(&s, h, 1)?;
+    }
+    Ok(())
+}
+
+/// Writes one hour of a fixture store: blocks of `sizes` rows, signatures,
+/// token rows, and its `hours` row (as a writer that does not know the row
+/// stats columns: they stay NULL), with `receipt`.
+fn write_hour(
+    dir: &std::path::Path,
+    db: &Connection,
+    ids: &BTreeMap<String, u32>,
+    hour: i64,
+    rows: &[&Value],
+    sizes: &[usize],
+    receipt: &str,
+) -> Result<()> {
+    let name = token_history::thp2::hour_name(hour * 3_600_000);
+    let hdir = dir.join("hours").join(&name);
+    fs::create_dir_all(&hdir)?;
+    let mut blocks = Vec::new();
+    let mut sigs = Vec::new();
+    // Per token: its postings, curves, and blocks posted.
+    let mut tokens: BTreeMap<String, (Vec<u8>, Curves, Vec<usize>)> = BTreeMap::new();
+    let (mut start, mut id) = (0usize, 0usize);
+    while start < rows.len() {
+        let end = (start + sizes[id % sizes.len()].max(1)).min(rows.len());
+        let mut reduced = Vec::new();
+        for row in &rows[start..end] {
+            let (r, sig) = history::reduce((*row).clone())?;
+            reduced.push(r);
+            sigs.extend(sig);
+            let entry = tokens
+                .entry(row["mint"].as_str().unwrap().into())
+                .or_default();
+            let posted = entry.2.last() == Some(&id);
+            if !posted {
+                entry.2.push(id);
+                for x in [hour.rem_euclid(24) as u128, id as u128, 0, 1] {
+                    packed2::uint(&mut entry.0, x);
+                }
+            }
+            entry.1.add_row(row);
+        }
+        let compressed = zstd::stream::encode_all(packed2::encode(&reduced)?.as_slice(), 3)?;
+        db.execute(
+            "INSERT INTO blocks VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                hour,
+                id as u32,
+                blocks.len(),
+                compressed.len(),
+                end - start,
+                start
+            ],
+        )?;
+        blocks.extend(compressed);
+        (start, id) = (end, id + 1);
+    }
+    db.execute(
+        "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+        params![hour, name, rows.len(), id, blocks.len(), sigs.len(), receipt],
+    )?;
+    for (mint, (b, c, _)) in tokens {
+        token_history::thp2::put_token_row(
+            db,
+            token_history::thp2::TokenLayout::of(db)?,
+            (ids[&mint], hour.div_euclid(24), hour.rem_euclid(24)),
+            &b,
+            &c.encode()?,
+        )?;
+    }
+    fs::write(hdir.join("blocks.t2"), blocks)?;
+    fs::write(hdir.join("sigs.bin"), sigs)?;
+    Ok(())
+}
+
+/// Replaces one stored hour of a fixture store by `rows` (addresses already
+/// in the store), as a repair does: its rows go, the new ones come in one
+/// `hours` row of receipt `receipt` (row stats NULL, as an older writer
+/// leaves them).
+#[allow(dead_code)]
+pub fn reseal_hour(dir: &std::path::Path, hour: i64, rows: &[Value], receipt: &str) -> Result<()> {
+    let db = Connection::open(dir.join("index.sqlite"))?;
+    let mut ids = BTreeMap::new();
+    {
+        let mut st = db.prepare("SELECT addr,id FROM keys")?;
+        let mut q = st.query([])?;
+        while let Some(r) = q.next()? {
+            let (k, id): (Vec<u8>, u32) = (r.get(0)?, r.get(1)?);
+            ids.insert(bs58::encode(k).into_string(), id);
+        }
+    }
+    db.execute("DELETE FROM hours WHERE hour=?1", [hour])?;
+    db.execute("DELETE FROM blocks WHERE hour=?1", [hour])?;
+    token_history::thp2::delete_token_rows(
+        &db,
+        "day=?1 AND hod=?2",
+        params![hour.div_euclid(24), hour.rem_euclid(24)],
+        usize::MAX,
+    )?;
+    let rows: Vec<&Value> = rows.iter().collect();
+    write_hour(dir, &db, &ids, hour, &rows, &[1], receipt)
+}
+
+/// Fills the row stats of every stored hour (or of `only`), as
+/// `history2 fill-hour-bounds` does.
+#[allow(dead_code)]
+pub fn fill_bounds(dir: &std::path::Path, only: Option<&[i64]>) -> Result<()> {
+    let mut s = token_history::thp2::Store::open(dir)?;
+    let db = Connection::open(dir.join("index.sqlite"))?;
+    let hours: Vec<i64> = match only {
+        Some(h) => h.to_vec(),
+        None => s.hours.keys().copied().collect(),
+    };
+    for h in hours {
+        let f = token_history::hour_bounds::fill_hour(&mut s, &db, h)?;
+        assert!(
+            matches!(f, token_history::hour_bounds::Fill::Written(_)),
+            "hour {h}: {f:?}"
+        );
     }
     Ok(())
 }

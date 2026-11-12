@@ -26,14 +26,16 @@ pub const WALLET_ROWS_STEP: usize = 256;
 /// that planning never walks pages filled with curves (see [`TokenLayout`]).
 /// `migrate_index` upgrades a version 0 or 1 index in place; the old wallet
 /// tables are then dead weight until `history2 drop-wallet-tables` copies the
-/// index without them.
+/// index without them. The row stats of `hours` (`ts_min`, `ts_max`,
+/// `norm_skips`, [`crate::hour_bounds`]) are additive nullable columns of
+/// any version, not a version of their own.
 pub const INDEX_VERSION: i64 = 2;
 /// Oldest index version readers accept: a version 1 index until the
 /// collector starts its split (readers are deployed first).
 pub const MIN_READ_VERSION: i64 = 1;
 pub const SCHEMA: &str = "PRAGMA journal_mode=DELETE; PRAGMA page_size=4096; PRAGMA user_version=2;
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE hours(hour INTEGER PRIMARY KEY, name TEXT NOT NULL, rows INTEGER NOT NULL, blocks INTEGER NOT NULL, data_bytes INTEGER NOT NULL, sig_bytes INTEGER NOT NULL, receipt TEXT NOT NULL, blocks_file TEXT NOT NULL DEFAULT 'blocks.t2');
+CREATE TABLE hours(hour INTEGER PRIMARY KEY, name TEXT NOT NULL, rows INTEGER NOT NULL, blocks INTEGER NOT NULL, data_bytes INTEGER NOT NULL, sig_bytes INTEGER NOT NULL, receipt TEXT NOT NULL, blocks_file TEXT NOT NULL DEFAULT 'blocks.t2', ts_min INTEGER, ts_max INTEGER, norm_skips INTEGER);
 CREATE TABLE blocks(hour INTEGER NOT NULL, id INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, rows INTEGER NOT NULL, row_start INTEGER NOT NULL, PRIMARY KEY(hour,id)) WITHOUT ROWID;
 CREATE TABLE keys(addr BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE token_blocks(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
@@ -43,8 +45,11 @@ CREATE INDEX token_blocks_day ON token_blocks(day);";
 const SPLIT_TABLES: &str = "CREATE TABLE token_blocks(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
 CREATE TABLE token_curves(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
 CREATE INDEX token_blocks_day ON token_blocks(day);";
-/// Columns of an `hours` row as the writers insert it.
-pub const HOURS_INSERT: &str = "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,?3,?4,?5,?6,?7)";
+/// Columns of an `hours` row as the writers insert it, its row stats
+/// ([`crate::hour_bounds`]: `ts_min`, `ts_max`, `norm_skips`, NULL when
+/// unknown) in the same statement. Writers of an older version name only
+/// the first seven columns: their rows get NULL stats.
+pub const HOURS_INSERT: &str = "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt,ts_min,ts_max,norm_skips) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)";
 /// Tables of index version 0 that `wallets.t2` replaces.
 pub const OLD_WALLET_TABLES: [&str; 4] = [
     "wallet_trades",
@@ -288,7 +293,14 @@ pub fn delete_token_rows(
 /// left in place. Version 1 becomes version 2 by one short transaction that
 /// only renames `token_days` to `token_days_v1` and creates the empty split
 /// tables ([`TokenLayout::Splitting`]); [`split_step`] then moves the rows.
+/// Any version gains the row stats columns of `hours`
+/// ([`crate::hour_bounds::ensure_columns`], NULL until sealed or filled).
 pub fn migrate_index(db: &Connection) -> Result<()> {
+    migrate_version(db)?;
+    crate::hour_bounds::ensure_columns(db)
+}
+
+fn migrate_version(db: &Connection) -> Result<()> {
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if version == INDEX_VERSION {
         return Ok(());
@@ -544,6 +556,12 @@ pub struct HourBlocks {
     at: HashMap<u32, usize>,
     sigs: Option<File>,
     width: usize,
+}
+impl HourBlocks {
+    /// The plan: the hour's row, its blocks, the blocks file opened.
+    pub fn files(&self) -> &HourFiles {
+        &self.files
+    }
 }
 
 /// Plans a stored hour (its row and blocks) in a short read transaction,
@@ -1353,8 +1371,9 @@ CREATE INDEX token_days_day ON token_days(day);";
         let db = Connection::open(dir.path().join("index.sqlite"))?;
         db.execute_batch(schema)?;
         for h in (DAY * 24..(DAY + 2) * 24).filter(|h| *h != (DAY + 1) * 24 + 5) {
+            // As writers of these versions insert (no row stats).
             db.execute(
-                HOURS_INSERT,
+                "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,?3,?4,?5,?6,?7)",
                 params![h, hour_name(h * 3_600_000), 0, 0, 0, 0, "r"],
             )?;
         }

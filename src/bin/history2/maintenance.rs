@@ -1346,8 +1346,170 @@ pub fn relocate_blocks(dir: &Path, db: &Connection, hour: i64, file: &str) -> Re
         "UPDATE hours SET data_bytes=?2, blocks_file=?3 WHERE hour=?1",
         params![hour, data.len() as u64, file],
     )?;
+    // The file found has the hour's block sizes, which does not prove it
+    // has its rows: the row stats are unknown again (`fill-hour-bounds`
+    // reads them from this file).
+    if token_history::hour_bounds::has_columns(&t)? {
+        t.execute(
+            "UPDATE hours SET ts_min=NULL, ts_max=NULL, norm_skips=NULL WHERE hour=?1",
+            [hour],
+        )?;
+    }
     t.commit()?;
     Ok(true)
+}
+
+/// `history2 fill-hour-bounds OUT [--workers N] [--max-hours N]`: the row
+/// stats (`ts_min`, `ts_max`, `norm_skips`) of the hours that lack them
+/// (sealed before they existed, or by an older writer), newest first, as the
+/// collector's background thread does ([`BoundsFill`]). Beside the collector
+/// and readers: blocks read outside any transaction, at lowered CPU and I/O
+/// priority, one short write per hour (written only if the hour did not
+/// change while read), a pause after each. Reports the longest transaction.
+pub fn fill_hour_bounds(dir: &Path, a: &Args) -> Result<()> {
+    use token_history::hour_bounds::{self, Fill};
+    let started = Instant::now();
+    let workers: usize = a.num("--workers", 1)?;
+    ensure!((1..=16).contains(&workers), "--workers must be in 1..=16");
+    let max: usize = a.num("--max-hours", usize::MAX)?;
+    let db = Connection::open(dir.join("index.sqlite"))?;
+    db.busy_timeout(std::time::Duration::from_secs(60))?;
+    hour_bounds::ensure_columns(&db)?;
+    let mut todo = hour_bounds::pending(&db)?;
+    drop(db);
+    todo.truncate(max);
+    let next_i = AtomicUsize::new(0);
+    let next = || todo.get(next_i.fetch_add(1, Ordering::SeqCst)).copied();
+    let log = |h: i64, r: &Result<Fill>, s: f64, commit: f64| match r {
+        Ok(Fill::Written(st)) => eprintln!(
+            "{}",
+            json!({"hour_bounds": hour_name(h * HOUR_MS), "ts_min": st.bounds.map(|b| b.0),
+            "ts_max": st.bounds.map(|b| b.1), "norm_skips": st.norm_skips, "seconds": s,
+            "transaction_seconds": commit})
+        ),
+        Ok(other) => eprintln!(
+            "{}",
+            json!({"hour_bounds": hour_name(h * HOUR_MS), "skipped": format!("{other:?}")})
+        ),
+        Err(e) => eprintln!(
+            "{}",
+            json!({"hour_bounds_error": hour_name(h * HOUR_MS), "error": format!("{e:#}")})
+        ),
+    };
+    let runs = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    lower_priority();
+                    hour_bounds::fill_hours(dir, &next, &log)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().map_err(|_| anyhow::anyhow!("worker panicked"))?)
+            .collect::<Result<Vec<_>>>()
+    })?;
+    let mut total = hour_bounds::FillRun::default();
+    for r in runs {
+        total.written += r.written;
+        total.known += r.known;
+        total.changed += r.changed;
+        total.without_bounds += r.without_bounds;
+        total.failed.extend(r.failed);
+        total.longest_commit_s = total.longest_commit_s.max(r.longest_commit_s);
+    }
+    let db = Connection::open(dir.join("index.sqlite"))?;
+    println!(
+        "{}",
+        json!({"hours": todo.len(), "written": total.written, "already_known": total.known,
+        "changed_during_read": total.changed, "without_bounds": total.without_bounds,
+        "failed": total.failed, "longest_transaction_seconds": total.longest_commit_s,
+        "hours_remaining": hour_bounds::pending(&db)?.len(),
+        "seconds": started.elapsed().as_secs_f64()})
+    );
+    Ok(())
+}
+
+/// The collector's fill of the hours' row stats ([`fill_hour_bounds`]), on a
+/// thread of its own (lowered priority, own connections), started by the
+/// sealing loop when it has nothing to seal and never waited for. Off with
+/// `HISTORY2_FILL_HOUR_BOUNDS=0`. An hour that fails waits as a failed
+/// recompression does ([`Failures`]).
+#[derive(Default)]
+pub struct BoundsFill {
+    running: Option<std::thread::JoinHandle<Failures>>,
+    failures: Failures,
+}
+impl BoundsFill {
+    pub fn enabled() -> bool {
+        std::env::var("HISTORY2_FILL_HOUR_BOUNDS").map_or(true, |v| v != "0")
+    }
+    /// Starts a pass over the hours without stats unless one still runs;
+    /// returns whether it did.
+    pub fn start(&mut self, dir: &Path) -> bool {
+        if let Some(h) = self.running.take() {
+            if !h.is_finished() {
+                self.running = Some(h);
+                return false;
+            }
+            self.failures = h.join().unwrap_or_default();
+        }
+        let mut failures = std::mem::take(&mut self.failures);
+        let dir = dir.to_owned();
+        self.running = Some(std::thread::spawn(move || {
+            lower_priority();
+            let pass = (|| -> Result<()> {
+                let db = Connection::open(dir.join("index.sqlite"))?;
+                db.busy_timeout(std::time::Duration::from_secs(60))?;
+                let now = now_ms();
+                let todo: Vec<i64> = token_history::hour_bounds::pending(&db)?
+                    .into_iter()
+                    .filter(|h| !failures.skip(*h, now))
+                    .collect();
+                drop(db);
+                if todo.is_empty() {
+                    return Ok(());
+                }
+                let i = AtomicUsize::new(0);
+                let failed = Mutex::new(Vec::new());
+                let run = token_history::hour_bounds::fill_hours(
+                    &dir,
+                    &|| todo.get(i.fetch_add(1, Ordering::SeqCst)).copied(),
+                    &|h, r, s, _| {
+                        if let Err(e) = r {
+                            failed.lock().unwrap().push(h);
+                            eprintln!(
+                                "{}",
+                                json!({"hour_bounds_error": hour_name(h * HOUR_MS), "error": format!("{e:#}"), "seconds": s})
+                            );
+                        }
+                    },
+                )?;
+                for h in failed.into_inner().unwrap() {
+                    failures.record(h, now_ms());
+                }
+                eprintln!(
+                    "{}",
+                    json!({"hour_bounds_filled": run.written, "changed_during_read": run.changed,
+                    "failed": run.failed.len(), "longest_transaction_seconds": run.longest_commit_s})
+                );
+                Ok(())
+            })();
+            if let Err(error) = pass {
+                eprintln!("{}", json!({"hour_bounds_error": format!("{error:#}")}));
+            }
+            failures
+        }));
+        true
+    }
+    /// Waits for the running pass, if any (tests).
+    #[cfg(test)]
+    pub fn wait(&mut self) {
+        if let Some(h) = self.running.take() {
+            self.failures = h.join().unwrap_or_default();
+        }
+    }
 }
 
 /// Work directory of `names-from-archives` under `tmp/` (its default).

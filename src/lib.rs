@@ -1,5 +1,6 @@
 pub mod decode;
 pub mod history;
+pub mod hour_bounds;
 pub mod ingestion;
 pub mod lines;
 pub mod model;

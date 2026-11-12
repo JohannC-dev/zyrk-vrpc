@@ -83,6 +83,9 @@ struct HourResult {
     sig_bytes: u64,
     receipt: String,
     reduced_bytes: u64,
+    /// Row stats of the hour (`hours.ts_min`, `ts_max`, `norm_skips`),
+    /// computed in pass 1 from the rows as stored.
+    stats: token_history::hour_bounds::HourStats,
 }
 
 /// A mint and its blocks of the hour `(block, first row, rows)`.
@@ -192,6 +195,7 @@ fn seal_hour(
         .collect::<Result<Vec<_>>>()?;
     let mut source_hashes = Vec::with_capacity(expected.unwrap_or(0) as usize);
     let mut names = token_history::token_meta::Builder::default();
+    let mut stats = token_history::hour_bounds::Acc::default();
     feed(&mut |mut row| {
         ensure!(
             row.is_object() && line_of(&row).is_some(),
@@ -200,7 +204,12 @@ fn seal_hour(
         // Token names go to `tokens.t2`, never into the blocks.
         let line = line_of(&row).unwrap_or_default();
         names.take(&mut row, line);
-        source_hashes.push(row_hash(&as_stored(&row, o.sig_bytes)?)?);
+        // The row as readers will decode it: its hash is checked against
+        // the blocks written below (same multiset), and its stats are the
+        // hour's.
+        let stored = as_stored(&row, o.sig_bytes)?;
+        stats.add(&stored);
+        source_hashes.push(row_hash(&stored)?);
         let w = &mut spills[bucket(mint_key(&row))];
         serde_json::to_writer(&mut *w, &row)?;
         w.write_all(b"\n")?;
@@ -219,6 +228,7 @@ fn seal_hour(
     let mut r = HourResult {
         name: name.to_owned(),
         receipt,
+        stats: stats.finish(),
         ..Default::default()
     };
     let mut out_hashes = Vec::with_capacity(expected as usize);
@@ -440,6 +450,7 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
                 let d = hour.div_euclid(24);
                 let hod = hour.rem_euclid(24) as u64;
                 let t = db.unchecked_transaction()?;
+                let (ts_min, ts_max, norm_skips) = r.stats.columns();
                 t.execute(
                     HOURS_INSERT,
                     params![
@@ -449,7 +460,10 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
                         r.blocks.len(),
                         r.data_bytes,
                         r.sig_bytes,
-                        r.receipt
+                        r.receipt,
+                        ts_min,
+                        ts_max,
+                        norm_skips
                     ],
                 )?;
                 {
@@ -1066,7 +1080,9 @@ fn append_hour(
         }
         commit(t, "token rows")?;
     }
+    // The hour's row stats in the row that publishes it.
     let t = db.unchecked_transaction()?;
+    let (ts_min, ts_max, norm_skips) = r.stats.columns();
     t.execute(
         HOURS_INSERT,
         params![
@@ -1076,7 +1092,10 @@ fn append_hour(
             r.blocks.len(),
             r.data_bytes,
             r.sig_bytes,
-            r.receipt
+            r.receipt,
+            ts_min,
+            ts_max,
+            norm_skips
         ],
     )?;
     {
@@ -2485,6 +2504,9 @@ fn main() -> Result<()> {
             maintenance::split_token_rows(Path::new(&v[2]), &a)
         }
         Some("recompress") if v.len() >= 3 => maintenance::recompress(Path::new(&v[2]), &a),
+        Some("fill-hour-bounds") if v.len() >= 3 => {
+            maintenance::fill_hour_bounds(Path::new(&v[2]), &a)
+        }
         Some("drop-wallet-tables") if v.len() >= 3 => {
             maintenance::drop_wallet_tables(Path::new(&v[2]), &a)
         }
@@ -2498,6 +2520,7 @@ fn main() -> Result<()> {
              | verify OUT [THP1_DATASET]\n\
              | upgrade-hours OUT [--workers N] [--max-hours N] [--force]   (alias build-wallet-files)\n\
              | recompress OUT [--max-hours N]\n\
+             | fill-hour-bounds OUT [--workers N] [--max-hours N]\n\
              | names-from-archives OUT [--hours NAMES] [--max-hours N] [--force] [--work DIR]\n\
              | tx-hours OUT [--hours NAMES] [--force]\n\
              | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--fetchers N] [--portal URL | --saved FILES]\n\
@@ -3277,7 +3300,10 @@ mod storage_v2_tests {
                 0,
                 0,
                 0,
-                "{}"
+                "{}",
+                None::<i64>,
+                None::<i64>,
+                None::<i64>
             ],
         )?;
         let t = Instant::now();
@@ -4723,6 +4749,216 @@ mod storage_v2_tests {
             &rows(base + 1, 5, 0),
         )?;
         exact(d)?;
+        Ok(())
+    }
+
+    /// Row stats of an hour (`ts_min`, `ts_max`, `norm_skips`) in the index.
+    fn stats_of(d: &Path, hour: i64) -> Result<token_history::hour_bounds::HourStats> {
+        let db = Connection::open(d.join("index.sqlite"))?;
+        let (lo, hi, n): (Option<i64>, Option<i64>, Option<i64>) = db.query_row(
+            "SELECT ts_min,ts_max,norm_skips FROM hours WHERE hour=?1",
+            [hour],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        Ok(token_history::hour_bounds::HourStats {
+            bounds: lo.zip(hi),
+            norm_skips: n.map(|n| n as u64),
+        })
+    }
+    /// The same, recomputed from the hour's stored blocks as readers decode
+    /// them, and checked against what a replay of every token reports.
+    fn read_back(d: &Path, hour: i64) -> Result<token_history::hour_bounds::HourStats> {
+        let mut s = Store::open(d)?;
+        let n: u32 =
+            s.db.query_row("SELECT blocks FROM hours WHERE hour=?1", [hour], |r| {
+                r.get(0)
+            })?;
+        let mut acc = token_history::hour_bounds::Acc::default();
+        for b in 0..n {
+            for row in s.block(hour, b)?.1 {
+                acc.add(row);
+            }
+        }
+        let st = acc.finish();
+        // `normalizationSkipped` of the hour's replay preparation.
+        let prepared = token_history::serve::replay::prepare_stats(d, hour, None, (0, 1), false)?;
+        assert_eq!(
+            Some(prepared["normalizationSkipped"].as_u64().unwrap()),
+            st.norm_skips
+        );
+        Ok(st)
+    }
+
+    /// Every path that publishes or rewrites an hour leaves its row stats
+    /// those of its stored rows: a seal and a re-seal write them, rewrites
+    /// that keep the rows (recompression, block cuts, dropped signatures)
+    /// keep them, a writer without them (older version) and a relocation
+    /// leave them unknown, the fill writes them back.
+    #[test]
+    fn every_path_that_writes_an_hour_keeps_its_row_stats_exact() -> Result<()> {
+        use token_history::hour_bounds::{Fill, fill_hour};
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        // Old enough to be cold.
+        let base = (now_ms() / HOUR_MS / 24 - 5) * 24;
+        for (h, n) in [(base, 23), (base + 1, 40)] {
+            add(d, &db, &dict, &mut persisted, h, &rows(h, n, 0))?;
+        }
+        for h in [base, base + 1] {
+            let st = stats_of(d, h)?;
+            assert_eq!(st, read_back(d, h)?);
+            assert!(st.bounds.is_some() && st.norm_skips.unwrap() > 0, "{st:?}");
+        }
+        assert_eq!(
+            stats_of(d, base)?.bounds,
+            Some((base * HOUR_MS, base * HOUR_MS + 22_000))
+        );
+        // Re-seal (a repair): other rows, the stats of the new ones.
+        remove_hours(d, &[hour_name(base * HOUR_MS)])?;
+        let mut new = rows(base, 9, 1);
+        for (i, r) in new.iter_mut().enumerate() {
+            r["timestamp"] = (base * HOUR_MS - 16 + i as i64 * 400_000).into();
+        }
+        add(d, &db, &dict, &mut persisted, base, &new)?;
+        let st = stats_of(d, base)?;
+        assert_eq!(st, read_back(d, base)?);
+        assert_eq!(
+            st.bounds,
+            Some((base * HOUR_MS - 16, base * HOUR_MS - 16 + 8 * 400_000))
+        );
+        // Recompression (inline, cold level): same rows, same stats.
+        let before = stats_of(d, base + 1)?;
+        maintenance::recompress_hour(d, &db, base + 1, maintenance::COLD_LEVEL)?.unwrap();
+        assert_eq!(stats_of(d, base + 1)?, before);
+        assert_eq!(read_back(d, base + 1)?, before);
+        // Blocks cut to 3 rows (`upgrade-hours`): same rows, same stats.
+        let blocks = |h: i64| -> Result<i64> {
+            Ok(db.query_row("SELECT blocks FROM hours WHERE hour=?1", [h], |r| r.get(0))?)
+        };
+        let n = blocks(base + 1)?;
+        let store = Store::open(d)?;
+        maintenance::upgrade_hour(&store, &db, base + 1, 3, 1)?.unwrap();
+        drop(store);
+        assert!(blocks(base + 1)? > n);
+        assert_eq!(stats_of(d, base + 1)?, before);
+        assert_eq!(read_back(d, base + 1)?, before);
+        // Signatures dropped: same stats.
+        drop_old_sigs(d, &db, 0, now_ms())?;
+        assert_eq!(stats_of(d, base + 1)?, before);
+        assert_eq!(read_back(d, base + 1)?, before);
+        // Relocated to another blocks file: unknown, then filled again.
+        let name = hour_name((base + 1) * HOUR_MS);
+        let file: String = db.query_row(
+            "SELECT blocks_file FROM hours WHERE hour=?1",
+            [base + 1],
+            |r| r.get(0),
+        )?;
+        let hdir = d.join("hours").join(&name);
+        fs::copy(hdir.join(&file), hdir.join("blocks-z9-relocated.t2"))?;
+        assert!(maintenance::relocate_blocks(
+            d,
+            &db,
+            base + 1,
+            "blocks-z9-relocated.t2"
+        )?);
+        assert_eq!(stats_of(d, base + 1)?, Default::default());
+        let mut s = Store::open(d)?;
+        assert_eq!(fill_hour(&mut s, &db, base + 1)?, Fill::Written(before));
+        assert_eq!(fill_hour(&mut s, &db, base + 1)?, Fill::Known);
+        drop(s);
+        // A writer that does not know the columns (older version) re-seals:
+        // its row has no stats.
+        let row: (String, i64, i64, i64, i64, String) = db.query_row(
+            "SELECT name,rows,blocks,data_bytes,sig_bytes,receipt FROM hours WHERE hour=?1",
+            [base],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )?;
+        db.execute("DELETE FROM hours WHERE hour=?1", [base])?;
+        db.execute(
+            "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![base, row.0, row.1, row.2, row.3, row.4, row.5],
+        )?;
+        assert_eq!(stats_of(d, base)?, Default::default());
+        assert_eq!(token_history::hour_bounds::pending(&db)?, vec![base]);
+        // `fill-hour-bounds`.
+        maintenance::fill_hour_bounds(d, &args(&["history2", "fill-hour-bounds", "x"]))?;
+        assert_eq!(stats_of(d, base)?, read_back(d, base)?);
+        assert!(token_history::hour_bounds::pending(&db)?.is_empty());
+        Ok(())
+    }
+
+    /// The fill writes nothing for an hour that changed while it was read:
+    /// re-sealed (new row), its blocks file rewritten in place, its stats
+    /// written meanwhile.
+    #[test]
+    fn the_fill_of_an_hour_changed_while_read_writes_nothing() -> Result<()> {
+        use token_history::hour_bounds::{Fill, fill_hour_with};
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        add(d, &db, &dict, &mut persisted, base, &rows(base, 12, 0))?;
+        let clear = || -> Result<()> {
+            db.execute(
+                "UPDATE hours SET ts_min=NULL, ts_max=NULL, norm_skips=NULL",
+                [],
+            )?;
+            Ok(())
+        };
+        let hdir = d.join("hours").join(hour_name(base * HOUR_MS));
+        let changes: [(&str, &dyn Fn() -> Result<()>); 3] = [
+            ("re-sealed", &|| {
+                db.execute("UPDATE hours SET receipt='repaired' WHERE hour=?1", [base])?;
+                Ok(())
+            }),
+            ("rewritten in place", &|| {
+                let path = hdir.join("blocks.t2");
+                let bytes = fs::read(&path)?;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                fs::write(&path, bytes)?;
+                Ok(())
+            }),
+            ("filled meanwhile", &|| {
+                db.execute(
+                    "UPDATE hours SET ts_min=1, ts_max=2, norm_skips=3 WHERE hour=?1",
+                    [base],
+                )?;
+                Ok(())
+            }),
+        ];
+        for (what, change) in changes {
+            clear()?;
+            let mut s = Store::open(d)?;
+            let (f, _) = fill_hour_with(&mut s, &db, base, Some(change))?;
+            let expected = if what == "filled meanwhile" {
+                Fill::Known
+            } else {
+                Fill::Changed
+            };
+            assert_eq!(f, expected, "{what}");
+            let st = stats_of(d, base)?;
+            if what == "filled meanwhile" {
+                assert_eq!(st.norm_skips, Some(3));
+            } else {
+                assert_eq!(st, Default::default(), "{what}");
+            }
+        }
+        // The collector's background fill.
+        clear()?;
+        let mut fill = maintenance::BoundsFill::default();
+        assert!(fill.start(d));
+        fill.wait();
+        assert_eq!(stats_of(d, base)?, read_back(d, base)?);
         Ok(())
     }
 }
