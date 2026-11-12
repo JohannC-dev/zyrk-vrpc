@@ -9,14 +9,16 @@
 mod reference;
 mod support;
 use anyhow::Result;
-use funrun_proto::compute::{self as pc, Budget, Column, ComputeResult, Control, GroupKey, Kind, Plan};
+use funrun_proto::compute::{
+    self as pc, Budget, Column, ComputeResult, Control, GroupKey, Kind, Plan,
+};
 use history_columns::derived::{Builder, Built, Verified};
 use history_columns::{ColumnsReader, Live};
+use reference::*;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use reference::*;
 use support::*;
 use token_history::serve::{
     open::OpenHours,
@@ -118,6 +120,9 @@ fn rows(hour: i64, journal: bool) -> Vec<Value> {
             _ => vec![("buy", &b, &tok, &q)],
         };
         let mut r = row(&m, ts, 0, quote, &ops);
+        if m == mint(7) {
+            r["mayhemMode"] = true.into();
+        }
         if i % 13 == 4 {
             r["pool"] = "pump".into();
             r.as_object_mut().unwrap().remove("poolId");
@@ -142,7 +147,13 @@ fn rows(hour: i64, journal: bool) -> Vec<Value> {
     }
     // A migration whose row carries a buy: a trade for a plain read (an
     // event, not a trade, for a read with events).
-    let mut r = row(&mint(6), hour * H + 33 * MIN, 0, SOL_MINT, &[("buy", &wallet(4), "11457801.717386", "4.982561036")]);
+    let mut r = row(
+        &mint(6),
+        hour * H + 33 * MIN,
+        0,
+        SOL_MINT,
+        &[("buy", &wallet(4), "11457801.717386", "4.982561036")],
+    );
     r["action"] = "migrate".into();
     push(&mut v, r);
     // Filed here, timestamped in the neighbouring hours.
@@ -193,6 +204,7 @@ fn fixture() -> Result<Fixture> {
     let dir = built.dir.path().to_owned();
     append(&dir, OPEN, &rows(OPEN, true))?;
     set_rx(&dir, OPEN * H + 50 * MIN)?;
+    order_file(&dir, H0 + 1)?;
     let open = Arc::new(OpenHours::new());
     open.tick(&dir, token_history::serve::query::now_ms())?;
     Ok(Fixture {
@@ -200,6 +212,41 @@ fn fixture() -> Result<Fixture> {
         dir,
         open,
     })
+}
+
+/// An on-chain order for `hour`: transactions in an order unlike the
+/// provider's, some rows of abandoned blocks (`notFinalized`).
+fn order_file(dir: &std::path::Path, hour: i64) -> Result<()> {
+    use token_history::order::{RowOrder, flags, order_hour_dir, order_revision, write_order_file};
+    let name = token_history::thp2::hour_name(hour * H);
+    let rows = token_history::thp2::Store::open(dir)?
+        .hour_files(hour)?
+        .unwrap()
+        .row
+        .rows as u32;
+    let orders: Vec<RowOrder> = (0..rows)
+        .map(|r| RowOrder {
+            flags: if r % 11 == 3 {
+                flags::NOT_FINALIZED
+            } else {
+                flags::KNOWN | flags::BY_SIGNATURE
+            },
+            // Reversed within each group of 7 rows.
+            tx: (r / 7) * 7 + (6 - r % 7),
+            events: vec![1, 0],
+        })
+        .collect();
+    let hdir = order_hour_dir(dir, &name);
+    std::fs::create_dir_all(&hdir)?;
+    write_order_file(
+        &hdir,
+        order_revision(&name, rows as u64, "fixture"),
+        &orders,
+        &[],
+        &[],
+        &json!({}),
+    )?;
+    Ok(())
 }
 
 fn every_mint() -> Vec<String> {
@@ -713,5 +760,188 @@ fn errors_and_limits() -> Result<()> {
         panic!()
     };
     assert!(v[0].unwrap() > 1 << 53, "{v:?}");
+    Ok(())
+}
+
+fn random_anchored(g: &mut Rng) -> Value {
+    let start = H0 * H + g.below(3) as i64 * H + g.below(60) as i64 * MIN - H / 2;
+    let len = [H, 3 * H, 6 * H][g.below(3) as usize];
+    let range =
+        json!({"since": start.max(H0 * H - H), "until": (start + len).min(OPEN * H + 50 * MIN)});
+    let by = match g.below(3) {
+        0 => json!(["trader", "token"]),
+        1 => json!(["token"]),
+        _ => json!(["token", "side"]),
+    };
+    let mut anchors = json!({"by": by});
+    if g.below(2) == 0 {
+        anchors["where"] = random_filter(g, 1, false);
+    }
+    let quote = *g.pick(&["SOL", "SOL", USDC_MINT]);
+    let mut measures = serde_json::Map::new();
+    measures.insert("t".into(), json!({"anchor": "timeMs"}));
+    measures.insert(
+        "q".into(),
+        json!({"anchor": g.pick(&["quoteAmount", "tokenRaw", "execPrice", "ageMs"])}),
+    );
+    let offs: Vec<i64> = (0..1 + g.below(3))
+        .map(|_| [3_000, 10_000, 30_000, 60_000, 120_000, -30_000, -90_000][g.below(7) as usize])
+        .collect();
+    let mut p = json!({"asOf": g.pick(&["execPrice", "quoteRaw", "timeMs"]), "offsetMs": offs});
+    if g.below(3) == 0 {
+        p["direction"] = json!("after");
+    }
+    if g.below(3) == 0 {
+        p["withinMs"] = json!([20_000, 60_000, 600_000][g.below(3) as usize]);
+    }
+    if g.below(4) == 0 {
+        p["where"] = random_filter(g, 0, false);
+    }
+    measures.insert("p".into(), p);
+    let (a, b) = [
+        (0, 10_000),
+        (0, 60_000),
+        (-60_000, 60_000),
+        (30_000, 120_000),
+        (-120_000, 0),
+    ][g.below(5) as usize];
+    let mut w = match g.below(5) {
+        0 => json!({"count": true}),
+        1 => json!({"sum": "quoteAmount"}),
+        2 => json!({"countDistinct": "trader"}),
+        3 => json!({"last": "execPrice"}),
+        _ => json!({"max": "tokenRaw"}),
+    };
+    w["window"] = json!([a, b]);
+    if g.below(3) == 0 {
+        w["where"] = random_filter(g, 0, false);
+    }
+    measures.insert("w".into(), w);
+    measures.insert("n".into(), json!({"count": true, "window": [0, 3_600_000]}));
+    let mut plan = json!({"range": range, "allowPartial": true, "quote": quote, "anchors": anchors, "measures": measures});
+    if g.below(2) == 0 {
+        plan["where"] = json!({"orderFlags": {"hasNone": 128}, "marketFlags": {"hasNone": 128}});
+    }
+    if g.below(3) == 0 {
+        plan["orderBy"] = json!([{"by": "n", "desc": true}]);
+        plan["limit"] = json!(1 + g.below(20));
+    }
+    if g.below(5) == 0 {
+        plan["tokens"] = json!([mint(g.below(8)), mint(0)]);
+    }
+    plan
+}
+
+/// Anchored plans equal their definition computed over token reads, with
+/// and without derived files.
+#[test]
+fn anchored_plans_equal_their_definition() -> Result<()> {
+    let f = fixture()?;
+    let reader = ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?;
+    let all = every_mint();
+    let mut g = Rng(0x0dd_ba11_cafe_f00d);
+    let plans: Vec<(Value, Vec<Plan>)> = (0..120)
+        .map(|_| {
+            let v = random_anchored(&mut g);
+            let p = pc::parse(&v, OPEN * H + 50 * MIN).unwrap_or_else(|e| panic!("{e}: {v}"));
+            (v, p)
+        })
+        .collect();
+    let mut before = Vec::new();
+    for (i, (v, p)) in plans.iter().enumerate() {
+        let want = reference(&reader, &p[0], &all, 2)?;
+        let got = run(&reader, p, 1 + i % 3).unwrap_or_else(|e| panic!("anchored {i}: {e:?}: {v}"));
+        same(&p[0], &got[0], &want, &format!("anchored {i}: {v}"));
+        before.push(got);
+    }
+    // The plans do find anchors and values around them.
+    let with_rows = before.iter().filter(|r| r[0].length > 0).count();
+    let mut known = (0usize, 0usize);
+    for r in &before {
+        for (n, c) in &r[0].columns {
+            if n.starts_with('p') {
+                match c {
+                    Column::F64(v) => {
+                        known.0 += v.iter().filter(|x| !x.is_nan()).count();
+                        known.1 += v.len();
+                    }
+                    Column::Int(v) => {
+                        known.0 += v.iter().filter(|x| x.is_some()).count();
+                        known.1 += v.len();
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(with_rows > 50, "{with_rows} of 120 plans with rows");
+    assert!(
+        known.0 > known.1 / 4 && known.0 < known.1,
+        "as-of values known: {known:?}"
+    );
+    let mut b = Builder::open(&f.dir)?;
+    for h in H0..OPEN {
+        b.build(h, false)?;
+    }
+    for ((v, p), want) in plans.iter().zip(&before) {
+        let got = run(&reader, p, 2).unwrap();
+        assert!(bits(&got[0].columns, &want[0].columns), "derived: {v}");
+    }
+    Ok(())
+}
+
+/// Copy trading: each wallet's first buy of a token, the price 3 s and
+/// 10 s later and the volume of the next 10 s, without trades of abandoned
+/// blocks nor mayhem tokens, SOL only; and the same first buy as plain
+/// first measures of (trader, token) groups (the same trade).
+#[test]
+fn copy_trading() -> Result<()> {
+    let f = fixture()?;
+    let reader = ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?;
+    let all = every_mint();
+    let now = OPEN * H + 50 * MIN;
+    let range = json!({"since": H0 * H, "until": now});
+    let clean = json!({"orderFlags": {"hasNone": 128}, "marketFlags": {"hasNone": 128}});
+    let anchored = json!({"range": range, "quote": "SOL", "allowPartial": true, "where": clean,
+        "anchors": {"by": ["trader", "token"], "where": {"side": "buy"}},
+        "measures": {"buyTime": {"anchor": "timeMs"}, "buyQuote": {"anchor": "quoteAmount"},
+                     "buyTokens": {"anchor": "tokenAmount"}, "buyPrice": {"anchor": "execPrice"},
+                     "price": {"asOf": "execPrice", "offsetMs": [3000, 10000]},
+                     "volume10s": {"sum": "quoteAmount", "window": [0, 10000]}}});
+    let plain = json!({"range": range, "quote": "SOL", "allowPartial": true, "where": clean,
+        "groupBy": ["trader", "token"],
+        "measures": {"buyTime": {"first": "timeMs", "where": {"side": "buy"}},
+                     "buyQuote": {"first": "quoteAmount", "where": {"side": "buy"}},
+                     "buyTokens": {"first": "tokenAmount", "where": {"side": "buy"}},
+                     "buys": {"count": true, "where": {"side": "buy"}}},
+        "having": {"buys": {"gte": 1}}});
+    let plans = pc::parse(&json!([anchored, plain]), now).unwrap();
+    let got = run(&reader, &plans, 3).unwrap();
+    for (p, r) in plans.iter().zip(&got) {
+        same(p, r, &reference(&reader, p, &all, 2)?, "copy trading");
+        assert!(r.length > 0);
+    }
+    // One row per (trader, token) with a buy, in both; the same first buy.
+    assert_eq!(got[0].length, got[1].length);
+    let col = |r: &ComputeResult, n: &str| r.columns.iter().find(|c| c.0 == n).unwrap().1.clone();
+    for n in ["trader", "token", "buyTime", "buyQuote", "buyTokens"] {
+        assert_eq!(col(&got[0], n), col(&got[1], n), "{n}");
+    }
+    // The filters drop something: abandoned blocks (hour H0 + 1), mayhem (mint 7).
+    let count = |w: Value| -> f64 {
+        let p = pc::parse(&json!({"range": range, "quote": "any", "allowPartial": true, "where": w, "measures": {"n": {"count": true}}}), now).unwrap();
+        let r = run(&reader, &p, 2).unwrap();
+        let Column::F64(v) = &r[0].columns[0].1 else {
+            panic!()
+        };
+        v[0]
+    };
+    let total = count(json!({"timeMs": {"gte": 0}}));
+    assert!(count(json!({"orderFlags": {"hasNone": 128}})) < total);
+    assert!(count(json!({"marketFlags": {"hasNone": 128}})) < total);
+    assert!(
+        count(json!({"orderFlags": {"hasAny": 32}})) < total,
+        "hours without order: unknownNotCovered"
+    );
     Ok(())
 }

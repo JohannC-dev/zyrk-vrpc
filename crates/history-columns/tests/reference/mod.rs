@@ -31,6 +31,22 @@ pub struct T {
     token_raw: u64,
     quote_amount: f64,
     token_amount: f64,
+    slot: u64,
+    /// `order.txIndex`, `order.eventIndex`, `order.flags` (`withOrder`).
+    tx: u32,
+    event: u16,
+    order_flags: u8,
+    /// `market.flags` without the batch-dependent bits.
+    market_flags: u16,
+}
+impl T {
+    /// Its place in its token's sequence (`withOrder`), then a
+    /// deterministic order across tokens.
+    pub fn seq(&self) -> (i64, u64, u32, u16, u32, u16) {
+        (
+            self.hour, self.slot, self.tx, self.event, self.line, self.op,
+        )
+    }
 }
 
 /// The trades of `mint` in `[since, until)` and its rejected operations
@@ -64,9 +80,11 @@ fn read_once(
             with_signatures: false,
             allow_partial: true,
             after_hour: after,
-            with_market: events,
+            // Trades: a plain read with its market and order columns (the
+            // order of `withOrder` is each token's sequence).
+            with_market: true,
             with_events: events,
-            with_order: false,
+            with_order: !events,
             with_tx: false,
         };
         let Some(b) = reader.read_hour(&r).unwrap() else {
@@ -108,6 +126,11 @@ fn read_once(
                 token_raw: b.token_raw[i],
                 quote_amount: b.quote_amount[i],
                 token_amount: b.token_amount[i],
+                slot: b.slot[i] as u64,
+                tx: b.order.as_ref().unwrap().tx_index[i],
+                event: b.order.as_ref().unwrap().event_index[i],
+                order_flags: b.order.as_ref().unwrap().flags[i],
+                market_flags: b.market.as_ref().unwrap().flags[i] & pc::MARKET_FLAG_BITS as u16,
             });
         }
     }
@@ -173,6 +196,8 @@ fn field(t: &T, tok: &Tok, f: Field) -> Option<FV> {
         Field::TokenAmount => FV::F(t.token_amount),
         Field::ExecPrice => FV::F(t.quote_amount / t.token_amount),
         Field::IsCreator => FV::Bool(t.trader.is_some() && t.trader == tok.creator),
+        Field::MarketFlags => FV::Int(t.market_flags as u64),
+        Field::OrderFlags => FV::Int(t.order_flags as u64),
         Field::Stage(s, m) => FV::Stage(tok.stages.get(s)?.as_ref()?[m]),
     })
 }
@@ -267,6 +292,17 @@ fn trade_filter(f: &Filter, t: &T, tok: &Tok) -> bool {
             Some(FV::F(x)) if x.is_nan() => false,
             Some(v) => holds(compare(&v, l), *c),
         },
+        Filter::Bits(fl, op, mask) => {
+            let Some(FV::Int(v)) = field(t, tok, *fl) else {
+                return false;
+            };
+            let v = v & mask;
+            match op {
+                pc::Bits::All => v == *mask,
+                pc::Bits::Any => v != 0,
+                pc::Bits::None => v == 0,
+            }
+        }
         Filter::In(Subject::Trade(fl), ls, neg) => match field(t, tok, *fl) {
             None => false,
             Some(FV::F(x)) if x.is_nan() => false,
@@ -509,7 +545,7 @@ fn groups(
     }
     by.into_iter()
         .map(|(k, mut ts)| {
-            ts.sort_by_key(|(t, _)| (t.hour, t.line, t.op));
+            ts.sort_by_key(|(t, _)| t.seq());
             let v = measure(ms, &ts);
             (k, v)
         })
@@ -594,13 +630,16 @@ pub fn reference(
         tok.stages = stage_vals.iter().map(|s| s.get(m).cloned()).collect();
     }
     let skipped: u64 = data.values().map(|d| d.2).sum();
-    let mut rows = groups(
-        plan,
-        &plan.group_by,
-        &plan.measures,
-        plan.filter.as_ref(),
-        &data,
-    );
+    let mut rows = match &plan.anchors {
+        Some(a) => anchored(plan, a, &data),
+        None => groups(
+            plan,
+            &plan.group_by,
+            &plan.measures,
+            plan.filter.as_ref(),
+            &data,
+        ),
+    };
     if let Some(h) = &plan.having {
         rows.retain(|(k, v)| having(h, k, v, &plan.group_by));
     }
@@ -651,3 +690,133 @@ pub fn reference(
     Ok((rows, skipped))
 }
 
+/// A plan with anchors, written from its definition (`docs/FUNCTIONS.md`):
+/// per token, its kept trades in sequence (`withOrder`), sequence time the
+/// running largest `timeMs`; an anchor at the first candidate of each key.
+fn anchored(
+    plan: &Plan,
+    a: &pc::Anchors,
+    data: &HashMap<String, (Vec<T>, Tok, u64)>,
+) -> Vec<(Vec<KV>, Vec<V>)> {
+    let mut out = Vec::new();
+    let pass =
+        |f: &Option<Filter>, t: &T, tok: &Tok| f.as_ref().is_none_or(|f| trade_filter(f, t, tok));
+    for (trades, tok, _) in data.values() {
+        let mut s: Vec<&T> = trades
+            .iter()
+            .filter(|t| plan.range.contains(t.time))
+            .filter(|t| match &plan.quote {
+                Quote::Mint(q) => &t.quote == q,
+                _ => true,
+            })
+            .filter(|t| pass(&plan.filter, t, tok))
+            .collect();
+        s.sort_by_key(|t| t.seq());
+        let mut eff = Vec::with_capacity(s.len());
+        let mut m = i64::MIN;
+        for t in &s {
+            m = m.max(t.time);
+            eff.push(m);
+        }
+        let mut seen = HashSet::new();
+        for (ai, at) in s.iter().enumerate() {
+            if !pass(&a.filter, at, tok) {
+                continue;
+            }
+            let Some(k) = a
+                .keys
+                .iter()
+                .map(|g| key(at, tok, *g))
+                .collect::<Option<Vec<KV>>>()
+            else {
+                continue;
+            };
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            let t0 = eff[ai];
+            let value = |t: &T, f: Field| -> V {
+                match field(t, tok, f) {
+                    Some(FV::Int(i)) => V::Int(Some(i as u128)),
+                    Some(FV::F(x)) => V::F(x),
+                    _ => {
+                        if f.integer() {
+                            V::Int(None)
+                        } else {
+                            V::F(f64::NAN)
+                        }
+                    }
+                }
+            };
+            let mut vals: Vec<V> = plan
+                .measures
+                .iter()
+                .map(|ms| {
+                    let ok = |j: usize| {
+                        ms.filter
+                            .as_ref()
+                            .is_none_or(|f| trade_filter(f, s[j], tok))
+                    };
+                    match (ms.agg, ms.window) {
+                        (Agg::Anchor(f), _) => value(at, f),
+                        (
+                            Agg::AsOf {
+                                field: f,
+                                offset_ms,
+                                after,
+                                within_ms,
+                            },
+                            _,
+                        ) => {
+                            let p = t0 + offset_ms;
+                            let none = if f.integer() {
+                                V::Int(None)
+                            } else {
+                                V::F(f64::NAN)
+                            };
+                            let found = if after {
+                                // The first in sequence at or after p (before the
+                                // anchor only for a negative offset).
+                                (0..s.len())
+                                    .filter(|&j| j >= ai || offset_ms < 0)
+                                    .find(|&j| eff[j] >= p && eff[j] < p + within_ms && ok(j))
+                            } else {
+                                (0..s.len())
+                                    .filter(|&j| if offset_ms >= 0 { j >= ai } else { j < ai })
+                                    .filter(|&j| eff[j] <= p && eff[j] >= p - within_ms && ok(j))
+                                    .last()
+                            };
+                            found.map_or(none, |j| value(s[j], f))
+                        }
+                        (_, Some((from, to))) => {
+                            let ts: Vec<(&T, &Tok)> = (0..s.len())
+                                .filter(|&j| {
+                                    (j >= ai || from < 0)
+                                        && eff[j] >= t0 + from
+                                        && eff[j] < t0 + to
+                                        && ok(j)
+                                })
+                                .map(|j| (s[j], tok))
+                                .collect();
+                            let one = pc::Measure {
+                                name: ms.name.clone(),
+                                agg: ms.agg,
+                                filter: None,
+                                window: None,
+                            };
+                            measure(std::slice::from_ref(&one), &ts)[0]
+                        }
+                        _ => V::F(f64::NAN),
+                    }
+                })
+                .collect();
+            for (i, ms) in plan.measures.iter().enumerate() {
+                if let Agg::Ratio(x, y) = ms.agg {
+                    vals[i] = V::F(vals[x].f() / vals[y].f());
+                }
+            }
+            out.push((k, vals));
+        }
+    }
+    out
+}

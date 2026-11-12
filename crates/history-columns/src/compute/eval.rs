@@ -9,7 +9,7 @@
 //! distinct counts by address. Float sums add a group's trades of an hour in
 //! the order of its pieces, then the hours in increasing order: the same
 //! bits whatever the threads, within rounding of a loop over the trades.
-use super::hour::{FxMap, FxSet, Key, Keys, NONE, Piece};
+use super::hour::{FxMap, FxSet, Key, Keys, NONE, ORDER_UNKNOWN, Piece, Seq, seq};
 use crate::flat::decimal_f64;
 use anyhow::{Result, bail};
 use funrun_proto::compute::{
@@ -23,9 +23,10 @@ use std::sync::Arc;
 pub(crate) type GK = [u64; 5];
 const QUOTE_PART: usize = 4;
 
-/// A trade's order: file hour, provider line, operation.
+/// A creation's order: file hour, provider line, operation (the first
+/// `create` event a read meets).
 #[inline]
-fn order(hour: i64, line: u32, op: u16) -> u128 {
+fn creation_order(hour: i64, line: u32, op: u16) -> u128 {
     ((hour as u64 as u128) << 64) | ((line as u128) << 16) | op as u128
 }
 
@@ -37,6 +38,9 @@ pub(crate) enum Val {
     F(f64),
 }
 impl Val {
+    pub fn as_f64(self) -> f64 {
+        self.f64()
+    }
     fn f64(self) -> f64 {
         match self {
             Val::Count(n) => n as f64,
@@ -114,6 +118,8 @@ enum CF {
     Creator(bool),
     Stage(usize, usize, Cmp, Lit),
     StageIn(usize, usize, Arc<Vec<Lit>>, bool),
+    /// Bits of `marketFlags` or `orderFlags`.
+    Bits(Field, pc::Bits, u64),
 }
 
 struct Compile<'a> {
@@ -135,6 +141,7 @@ impl Compile<'_> {
             Filter::Not(f) => CF::Not(Box::new(self.filter(f))),
             Filter::Cmp(Subject::Trade(field), cmp, lit) => self.cmp(*field, *cmp, lit),
             Filter::In(Subject::Trade(field), lits, negate) => self.in_(*field, lits, *negate),
+            Filter::Bits(field, op, mask) => CF::Bits(*field, *op, *mask),
             // `having` subjects never reach a trade filter (parse checks).
             Filter::Cmp(..) | Filter::In(..) => CF::And(Vec::new()),
         }
@@ -158,7 +165,8 @@ impl Compile<'_> {
                     _ => CF::Creator(*b),
                 }
             }
-            Field::QuoteRaw | Field::TokenRaw => match lit {
+            Field::QuoteRaw | Field::TokenRaw | Field::MarketFlags | Field::OrderFlags => match lit
+            {
                 Lit::Int(i) => CF::Int(field, cmp, *i),
                 Lit::Num(f) => CF::IntF(field, cmp, *f),
                 _ => unreachable!(),
@@ -203,7 +211,7 @@ impl Compile<'_> {
                     (false, false) => CF::Or(Vec::new()),
                 }
             }
-            Field::QuoteRaw | Field::TokenRaw => {
+            Field::QuoteRaw | Field::TokenRaw | Field::MarketFlags | Field::OrderFlags => {
                 // An integer field equals only integer values.
                 let set: FxSet<u128> = lits
                     .iter()
@@ -235,11 +243,13 @@ impl Compile<'_> {
 // ---- compiled plans --------------------------------------------------------------
 
 #[derive(Clone, Debug)]
-struct CMeasure {
-    agg: Agg,
+pub(crate) struct CMeasure {
+    pub agg: Agg,
     filter: Option<CF>,
     /// Index of its distinct set among the group's sets.
     set: usize,
+    /// Plans with anchors: its window around the anchor.
+    pub window: Option<(i64, i64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +282,9 @@ pub(crate) struct CPlan {
     pub plan: Arc<Plan>,
     /// A stage: its `having`.
     stage_having: Option<Filter>,
+    /// The plan has anchors (`anchor.rs`), and their `where`.
+    pub anchored: bool,
+    anchor_filter: Option<CF>,
 }
 
 impl CPlan {
@@ -311,9 +324,19 @@ impl CPlan {
                     agg: m.agg,
                     filter: m.filter.as_ref().map(|f| c.filter(f)),
                     set,
+                    window: m.window,
                 }
             })
             .collect();
+        let anchored = stage.is_none() && plan.anchors.is_some();
+        let anchor_filter = if anchored {
+            plan.anchors
+                .as_ref()
+                .and_then(|a| a.filter.as_ref())
+                .map(|f| c.filter(f))
+        } else {
+            None
+        };
         let (quote, quote_key) = match &plan.quote {
             Quote::Mint(m) => (QuoteRule::Mint, Some(Key::of(m))),
             Quote::Auto => (QuoteRule::Auto, None),
@@ -342,7 +365,16 @@ impl CPlan {
             memos,
             plan: plan.clone(),
             stage_having: having,
+            anchored,
+            anchor_filter,
         }
+    }
+
+    pub fn measures(&self) -> &[CMeasure] {
+        &self.measures
+    }
+    pub fn keys(&self) -> &[GroupKey] {
+        &self.keys
     }
 
     fn stride(&self) -> usize {
@@ -376,7 +408,7 @@ pub(crate) struct Creation {
 impl Creation {
     pub fn new(hour: i64, line: u32, time: i64, creator: Option<Key>) -> Creation {
         Creation {
-            order: order(hour, line, funrun_proto::columns::EVENT_OP),
+            order: creation_order(hour, line, funrun_proto::columns::EVENT_OP),
             time,
             creator,
         }
@@ -426,7 +458,7 @@ struct Tok {
 // ---- accumulators ----------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
-enum Acc {
+pub(crate) enum Acc {
     None,
     Count(u64),
     SumI(u128),
@@ -437,15 +469,15 @@ enum Acc {
     MaxF(f64),
     AvgI(u128, u64),
     AvgF(f64, u64),
-    FirstI(u128, Option<u64>),
-    FirstF(u128, f64),
-    LastI(u128, Option<u64>),
-    LastF(u128, f64),
+    FirstI(Seq, Option<u64>),
+    FirstF(Seq, f64),
+    LastI(Seq, Option<u64>),
+    LastF(Seq, f64),
     /// Its values are in the group's distinct sets.
     Distinct,
 }
 
-fn acc_new(m: &CMeasure) -> Acc {
+pub(crate) fn acc_new(m: &CMeasure) -> Acc {
     let int = m.agg.field().is_some_and(Field::integer);
     match m.agg {
         Agg::Count => Acc::Count(0),
@@ -458,15 +490,16 @@ fn acc_new(m: &CMeasure) -> Acc {
         Agg::Max(_) => Acc::MaxF(f64::NAN),
         Agg::Avg(_) if int => Acc::AvgI(0, 0),
         Agg::Avg(_) => Acc::AvgF(0.0, 0),
-        Agg::First(_) if int => Acc::FirstI(u128::MAX, None),
-        Agg::First(_) => Acc::FirstF(u128::MAX, f64::NAN),
-        Agg::Last(_) if int => Acc::LastI(0, None),
-        Agg::Last(_) => Acc::LastF(0, f64::NAN),
-        Agg::Ratio(..) => Acc::None,
+        Agg::First(_) if int => Acc::FirstI((u128::MAX, u64::MAX), None),
+        Agg::First(_) => Acc::FirstF((u128::MAX, u64::MAX), f64::NAN),
+        Agg::Last(_) if int => Acc::LastI((0, 0), None),
+        Agg::Last(_) => Acc::LastF((0, 0), f64::NAN),
+        // Anchored measures are not accumulated per group (`anchor.rs`).
+        Agg::Ratio(..) | Agg::Anchor(_) | Agg::AsOf { .. } => Acc::None,
     }
 }
 
-fn acc_merge(a: &mut Acc, b: Acc) {
+pub(crate) fn acc_merge(a: &mut Acc, b: Acc) {
     match (a, b) {
         (Acc::Count(x), Acc::Count(y)) => *x += y,
         (Acc::SumI(x), Acc::SumI(y)) => *x += y,
@@ -528,6 +561,10 @@ pub(crate) struct Groups {
     sets: usize,
     /// Bytes held, estimated.
     pub mem: u64,
+    /// Anchored plans: a job's kept trades (`anchor.rs`).
+    pub items: Vec<super::anchor::Item>,
+    /// Anchored plans, once run: their rows.
+    pub anchor_rows: Option<Vec<Row>>,
 }
 
 const GROUP_BYTES: u64 = 48 + 8;
@@ -547,6 +584,8 @@ impl Groups {
             stride: p.stride(),
             sets: p.sets,
             mem: 0,
+            items: Vec::new(),
+            anchor_rows: None,
         }
     }
     pub fn len(&self) -> usize {
@@ -670,6 +709,38 @@ impl<'a> HourPlan<'a> {
                 {
                     continue;
                 }
+                if p.anchored {
+                    let mut mask = 0u32;
+                    for (mi, m) in p.measures.iter().enumerate() {
+                        if m.filter.as_ref().is_none_or(|f| self.eval(f, &r, keys)) {
+                            mask |= 1 << mi;
+                        }
+                    }
+                    let candidate = p
+                        .anchor_filter
+                        .as_ref()
+                        .is_none_or(|f| self.eval(f, &r, keys));
+                    g.trades += 1;
+                    g.mem += 104;
+                    g.items.push(super::anchor::Item {
+                        seq: r.seq(self.hour),
+                        time: t,
+                        eff: t,
+                        quote_raw: piece.quote_raw[i],
+                        token_raw: piece.token_raw[i],
+                        created: tok.created.unwrap_or(i64::MIN),
+                        mint: run.mint,
+                        trader: piece.trader[i],
+                        quote: q,
+                        mask,
+                        side: piece.side[i],
+                        protocol: piece.protocol[i],
+                        quote_decimals: piece.quote_decimals[i],
+                        token_decimals: piece.token_decimals[i],
+                        candidate,
+                    });
+                    continue;
+                }
                 let Some(k) = self.key(&r) else { continue };
                 g.trades += 1;
                 let slot = g.slot(k, p);
@@ -731,7 +802,7 @@ impl<'a> HourPlan<'a> {
             Agg::Ratio(..) => {}
             agg => {
                 let f = agg.field().unwrap();
-                let ord = order(self.hour, r.piece.line[r.i], r.piece.op[r.i]);
+                let ord = r.seq(self.hour);
                 if f.integer() {
                     let v = r.int(f);
                     let acc = &mut g.accs[a];
@@ -829,6 +900,14 @@ impl<'a> HourPlan<'a> {
             CF::Stage(s, m, cmp, lit) => r
                 .stage(*s, *m)
                 .is_some_and(|v| holds(val_cmp(v, lit), *cmp)),
+            CF::Bits(field, op, mask) => {
+                let v = r.int(*field) & mask;
+                match op {
+                    pc::Bits::All => v == *mask,
+                    pc::Bits::Any => v != 0,
+                    pc::Bits::None => v == 0,
+                }
+            }
             CF::StageIn(s, m, lits, negate) => r.stage(*s, *m).is_some_and(|v| {
                 lits.iter().any(|l| val_cmp(v, l) == Some(Ordering::Equal)) != *negate
             }),
@@ -848,8 +927,29 @@ impl R<'_> {
     fn int(&self, f: Field) -> u64 {
         match f {
             Field::QuoteRaw => self.piece.quote_raw[self.i],
+            Field::MarketFlags => self.piece.market_flags[self.i] as u64,
+            Field::OrderFlags => self
+                .piece
+                .order_flags
+                .get(self.i)
+                .copied()
+                .unwrap_or(ORDER_UNKNOWN) as u64,
             _ => self.piece.token_raw[self.i],
         }
+    }
+    /// The trade's place in its token's sequence.
+    #[inline]
+    fn seq(&self, hour: i64) -> Seq {
+        let p = self.piece;
+        let i = self.i;
+        seq(
+            hour,
+            p.slot[i],
+            p.order_tx.get(i).copied().unwrap_or(u32::MAX),
+            p.order_event.get(i).copied().unwrap_or(u16::MAX),
+            p.line[i],
+            p.op[i],
+        )
     }
     #[inline]
     fn quote_amount(&self) -> f64 {
@@ -944,7 +1044,7 @@ impl Groups {
 
 // ---- finishing -------------------------------------------------------------------
 
-fn finish_acc(a: &Acc, set: Option<&FxSet<u32>>) -> Val {
+pub(crate) fn finish_acc(a: &Acc, set: Option<&FxSet<u32>>) -> Val {
     match a {
         Acc::Count(n) => Val::Count(*n),
         Acc::Distinct => Val::Count(set.map_or(0, |s| s.len() as u64)),
@@ -965,9 +1065,9 @@ fn finish_acc(a: &Acc, set: Option<&FxSet<u32>>) -> Val {
 }
 
 /// A group, finished.
-struct Row {
-    key: GK,
-    vals: Vec<Val>,
+pub(crate) struct Row {
+    pub key: GK,
+    pub vals: Vec<Val>,
 }
 
 /// The order of two values of a measure: larger first when `desc`, an
@@ -1097,7 +1197,9 @@ fn having(f: &Filter, keys_of: &[GroupKey], r: &Row, keys: &Keys) -> bool {
                     .any(|l| key_cmp(keys_of[*k], v, l, keys) == Some(Ordering::Equal))
                     != *neg
         }
-        Filter::Cmp(Subject::Trade(_), ..) | Filter::In(Subject::Trade(_), ..) => true,
+        Filter::Cmp(Subject::Trade(_), ..)
+        | Filter::In(Subject::Trade(_), ..)
+        | Filter::Bits(..) => true,
     }
 }
 
@@ -1129,9 +1231,14 @@ pub(crate) fn finish(
     keys: &mut Keys,
     max_rows: usize,
 ) -> Result<(Vec<(String, Column)>, usize)> {
-    g.auto_quote(p, keys);
+    let mut rows = match g.anchor_rows.take() {
+        Some(rows) => rows,
+        None => {
+            g.auto_quote(p, keys);
+            g.rows(p)
+        }
+    };
     let plan = &p.plan;
-    let mut rows = g.rows(p);
     if let Some(h) = &plan.having {
         rows.retain(|r| having(h, &plan.group_by, r, keys));
     }

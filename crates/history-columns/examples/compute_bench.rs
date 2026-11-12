@@ -79,7 +79,12 @@ fn plans_of(text: &str, now: i64) -> Result<Vec<Plan>> {
     pc::parse(&v, now).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
-fn call(reader: &ColumnsReader, plans: &[Plan], threads: usize, now: i64) -> Result<(Vec<pc::ComputeResult>, u64)> {
+fn call(
+    reader: &ColumnsReader,
+    plans: &[Plan],
+    threads: usize,
+    now: i64,
+) -> Result<(Vec<pc::ComputeResult>, u64)> {
     let (cpu, trades) = (AtomicU64::new(0), AtomicU64::new(0));
     let never = || false;
     let control = Control {
@@ -108,9 +113,10 @@ fn mints(dir: &Path, since: i64, until: i64) -> Result<Vec<String>> {
     let (d0, d1) = (since / 86_400_000 - 1, until / 86_400_000 + 1);
     let mut ids = std::collections::BTreeSet::new();
     for p in layout.places() {
-        let mut st = s
-            .db
-            .prepare(&format!("SELECT DISTINCT mint FROM {} WHERE day BETWEEN ?1 AND ?2", p.blocks))?;
+        let mut st = s.db.prepare(&format!(
+            "SELECT DISTINCT mint FROM {} WHERE day BETWEEN ?1 AND ?2",
+            p.blocks
+        ))?;
         for id in st.query_map([d0, d1], |r| r.get::<_, u32>(0))? {
             ids.insert(id?);
         }
@@ -170,7 +176,8 @@ fn check(dir: &Path, a: &[String]) -> Result<()> {
         let (got, cpu) = call(&reader, std::slice::from_ref(p), threads, until)?;
         let ct = t.elapsed().as_secs_f64();
         let t = Instant::now();
-        let (want, skipped) = reference::reference(&reader as &(dyn HistoryReader + Sync), p, &all, threads)?;
+        let (want, skipped) =
+            reference::reference(&reader as &(dyn HistoryReader + Sync), p, &all, threads)?;
         let rt = t.elapsed().as_secs_f64();
         let r = &got[0];
         let mut diffs = Vec::new();
@@ -186,7 +193,11 @@ fn check(dir: &Path, a: &[String]) -> Result<()> {
                 let ok = match (&r.columns[j].1, k) {
                     (Column::Text(v), reference::KV::Text(t)) => &v[row] == t,
                     (Column::F64(v), reference::KV::Num(n)) => v[row] == *n as f64,
-                    (Column::Text(v), reference::KV::Code(c)) => v[row].is_some() && (v[row].as_deref() == Some(["buy", "sell"][*c as usize]) || v[row].as_deref() == Some(["pumpfun", "pumpswap"][*c as usize])),
+                    (Column::Text(v), reference::KV::Code(c)) => {
+                        v[row].is_some()
+                            && (v[row].as_deref() == Some(["buy", "sell"][*c as usize])
+                                || v[row].as_deref() == Some(["pumpfun", "pumpswap"][*c as usize]))
+                    }
                     _ => false,
                 };
                 if !ok {
@@ -206,7 +217,10 @@ fn check(dir: &Path, a: &[String]) -> Result<()> {
                         Column::Int(c) => format!("{:?}", c[row]),
                         Column::Text(c) => format!("{:?}", c[row]),
                     };
-                    diffs.push(format!("row {row} keys {keys:?} measure {}: compute {got}, reference {v:?}", p.measures[m].name));
+                    diffs.push(format!(
+                        "row {row} keys {keys:?} measure {}: compute {got}, reference {v:?}",
+                        p.measures[m].name
+                    ));
                 }
             }
             if diffs.len() > 10 {
@@ -241,7 +255,8 @@ fn run(dir: &Path, a: &[String], reference_way: bool) -> Result<()> {
     let out = if reference_way {
         let p = &plans[0];
         let all = mints(dir, p.hull().since, p.hull().until)?;
-        let (rows, skipped) = reference::reference(&reader as &(dyn HistoryReader + Sync), p, &all, threads)?;
+        let (rows, skipped) =
+            reference::reference(&reader as &(dyn HistoryReader + Sync), p, &all, threads)?;
         json!({"way": "token_reads", "rows": rows.len(), "skipped": skipped, "mints": all.len()})
     } else {
         let (r, cpu) = call(&reader, &plans, threads, now)?;

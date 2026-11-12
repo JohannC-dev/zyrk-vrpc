@@ -180,7 +180,41 @@ pub(crate) struct Piece {
     pub op: Vec<u16>,
     /// [`NONE`] when the trade has none.
     pub trader: Vec<u32>,
+    /// `market.flags` but the bits that depend on a read's batch
+    /// (`funrun_proto::compute::MARKET_FLAG_BITS`).
+    pub market_flags: Vec<u16>,
+    /// Row of the trade in its block (its row in the hour is the block's
+    /// first row plus it): joins `order.t2`. [`NONE`] outside sealed hours.
+    pub pos: Vec<u32>,
+    /// Slot of the trade (`slot` of `ctx.data`).
+    pub slot: Vec<u64>,
+    /// `order.flags`, `order.txIndex` and `order.eventIndex`, filled when a
+    /// plan reads them or the token sequence (empty otherwise).
+    pub order_flags: Vec<u8>,
+    pub order_tx: Vec<u32>,
+    pub order_event: Vec<u16>,
 }
+
+/// A trade's place in its token's sequence: the order of
+/// `ctx.data.tokenTrades(mint, { withOrder: true })`, hour files in
+/// increasing order, each sorted by `(slot, txIndex, eventIndex, line,
+/// op)` (an unknown transaction last in its slot). Within one token it is
+/// exact; across tokens it is only a deterministic order.
+pub(crate) type Seq = (u128, u64);
+#[inline]
+pub(crate) fn seq(hour: i64, slot: u64, tx: u32, event: u16, line: u32, op: u16) -> Seq {
+    (
+        ((hour as u64 as u128 & 0xF_FFFF) << 108)
+            | ((slot as u128 & 0xFFF_FFFF_FFFF) << 64)
+            | ((tx as u128) << 16)
+            | event as u128,
+        ((line as u64) << 16) | op as u64,
+    )
+}
+
+/// `order.flags` of a trade whose order is not known (open hour, hour not
+/// ordered yet).
+pub(crate) const ORDER_UNKNOWN: u8 = token_history::order::flags::UNKNOWN_NOT_COVERED;
 
 impl Piece {
     pub fn new(block: u32) -> Piece {
@@ -196,13 +230,16 @@ impl Piece {
     /// Appends the trades (sides 0 and 1) of a token read's batch as one
     /// run of `mint` (its id), addresses interned in `keys`. Pool events
     /// (side 2) are not trades: the caller takes the creations from them.
+    /// `pos`: the row of a provider line in its block, when known.
     pub fn push_batch(
         &mut self,
         keys: &mut Keys,
         mint: u32,
         b: &HourBatch,
         skipped: Vec<Option<i64>>,
+        pos: &dyn Fn(u32) -> Option<u32>,
     ) -> anyhow::Result<()> {
+        let bits = funrun_proto::compute::MARKET_FLAG_BITS as u16;
         let mut quote_ids = vec![NONE; b.addresses.len()];
         let ids = |a: usize, keys: &mut Keys, memo: &mut Vec<u32>| -> u32 {
             if memo[a] == NONE {
@@ -238,6 +275,20 @@ impl Piece {
             } else {
                 ids(tr as usize, keys, &mut trader_ids)
             });
+            self.market_flags
+                .push(b.market.as_ref().map_or(0, |m| m.flags[i] & bits));
+            self.pos.push(pos(b.line[i]).unwrap_or(NONE));
+            let slot = b.slot[i];
+            self.slot.push(if slot.is_finite() && slot >= 0.0 {
+                slot as u64
+            } else {
+                0
+            });
+            if let Some(o) = &b.order {
+                self.order_flags.push(o.flags[i]);
+                self.order_tx.push(o.tx_index[i]);
+                self.order_event.push(o.event_index[i]);
+            }
             n += 1;
         }
         if n > 0 || !skipped.is_empty() {
@@ -333,6 +384,14 @@ pub(crate) fn dedup_blocks(pieces: &mut [Piece]) -> u64 {
                 piece.line.push(old.line[i]);
                 piece.op.push(old.op[i]);
                 piece.trader.push(old.trader[i]);
+                piece.market_flags.push(old.market_flags[i]);
+                piece.pos.push(old.pos[i]);
+                piece.slot.push(old.slot[i]);
+                if !old.order_flags.is_empty() {
+                    piece.order_flags.push(old.order_flags[i]);
+                    piece.order_tx.push(old.order_tx[i]);
+                    piece.order_event.push(old.order_event[i]);
+                }
                 n += 1;
             }
             at += r.n as usize;
@@ -381,6 +440,9 @@ mod tests {
                 p.line.push(l);
                 p.op.push(0);
                 p.trader.push(NONE);
+                p.market_flags.push(0);
+                p.pos.push(l);
+                p.slot.push(l as u64);
             }
             p.runs.push(Run {
                 mint: 7,

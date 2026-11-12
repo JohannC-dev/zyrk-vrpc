@@ -58,7 +58,8 @@ pub(crate) struct AllHours {
     external: HashMap<u32, String>,
 }
 
-/// A token read's target for `key`: every side, every time, trades only.
+/// A token read's target for `key`: every side, every time, trades only,
+/// with their market columns (`market.flags`).
 fn target(key: &str) -> Target<'_> {
     Target {
         key,
@@ -67,7 +68,7 @@ fn target(key: &str) -> Target<'_> {
         since: i64::MIN,
         until: i64::MAX,
         with_signatures: false,
-        market: false,
+        market: true,
         events: false,
         order: false,
         tx: false,
@@ -137,7 +138,7 @@ impl AllHours {
             let flats: Vec<Option<Flat>> = raws
                 .iter()
                 .map(|raw| {
-                    let f = Flat::decode(raw, None, false);
+                    let f = Flat::decode(raw, None, true);
                     if let Some(f) = &f {
                         f.external(&mut ids);
                     }
@@ -197,7 +198,24 @@ impl AllHours {
             let skipped = scan.skipped_times();
             let batch = scan.finish(hour, BatchSource::Sealed, true);
             let mint = out.keys.text_id(key);
-            piece.push_batch(&mut out.keys, mint, &batch, skipped)?;
+            // Rows of the mint by provider line (a line held twice: the
+            // last, as the read keeps it).
+            let mut rows: HashMap<u32, u32> = HashMap::with_capacity(positions.len());
+            for &pos in positions {
+                let j = f.object(pos)?;
+                let archive = f.get(row::ARCHIVE_LINE, j);
+                let line = f.as_u64(if matches!(archive, Val::Absent) {
+                    f.get(row::LIVE_LINE, j)
+                } else {
+                    archive
+                });
+                if let Some(l) = line.and_then(|l| u32::try_from(l).ok()) {
+                    rows.insert(l, pos);
+                }
+            }
+            piece.push_batch(&mut out.keys, mint, &batch, skipped, &|l| {
+                rows.get(&l).copied()
+            })?;
         }
         for pos in creates {
             let j = f.object(pos)?;
@@ -243,7 +261,16 @@ impl AllHours {
             let skipped = scan.skipped_times();
             let batch = scan.finish(hour, BatchSource::Sealed, true);
             let id = out.keys.text_id(mint);
-            piece.push_batch(&mut out.keys, id, &batch, skipped)?;
+            let mut rows: HashMap<u32, u32> = HashMap::with_capacity(ps.len());
+            for &pos in ps {
+                let r = row::from_value(&values[pos])?;
+                if let Some(l) = r.provider_line().and_then(|l| u32::try_from(l).ok()) {
+                    rows.insert(l, pos as u32);
+                }
+            }
+            piece.push_batch(&mut out.keys, id, &batch, skipped, &|l| {
+                rows.get(&l).copied()
+            })?;
             for &pos in ps {
                 let r = row::from_value(&values[pos])?;
                 self.push_create(&r, out)?;

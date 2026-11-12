@@ -16,6 +16,7 @@
 //! Bounded: CPU time of every thread and trades read (from the caller's
 //! budget, checked between pieces), memory of the groups (estimated), rows
 //! of a result; cancellation checked between pieces.
+pub(crate) mod anchor;
 pub(crate) mod eval;
 pub(crate) mod hour;
 
@@ -116,6 +117,53 @@ struct Input {
     keys: Keys,
     creates: Vec<(i64, Create)>,
     trades: Loaded,
+    /// A sealed hour's on-chain order, when a plan reads `orderFlags`.
+    order: Option<Order>,
+}
+
+/// `order.t2` of a sealed hour joined to its trades by row.
+struct Order {
+    /// `None`: no current file (every trade `unknownNotCovered`).
+    reader: Option<token_history::order::OrderReader>,
+    /// First row of each block.
+    starts: hour::FxMap<u32, u32>,
+}
+impl Order {
+    fn open(dir: &std::path::Path, files: &token_history::thp2::HourFiles) -> Result<Order> {
+        use token_history::order::{OrderFile, OrderReader, order_revision};
+        let row = &files.row;
+        let rev = order_revision(&row.name, row.rows, &row.receipt);
+        let reader = OrderFile::open_hour(dir, &row.name)?
+            .filter(|f| f.revision == rev && u64::from(f.rows) == row.rows)
+            .map(OrderReader::new);
+        Ok(Order {
+            reader,
+            starts: files.blocks.iter().map(|b| (b.id, b.row_start)).collect(),
+        })
+    }
+    /// Fills the order columns of a piece of a sealed hour as a read with
+    /// `withOrder` gives them: the flags and transaction of the trade's
+    /// row, the rank of its operation's event.
+    fn fill(&mut self, p: &mut Piece) -> Result<()> {
+        use token_history::order::{NO_EVENT, NO_TX};
+        p.order_flags.clear();
+        p.order_tx.clear();
+        p.order_event.clear();
+        let start = self.starts.get(&p.block).copied();
+        for (i, &pos) in p.pos.iter().enumerate() {
+            let (f, tx, ev) = match (&mut self.reader, start) {
+                (Some(r), Some(s)) if pos != hour::NONE => {
+                    let o = r.get(s + pos)?;
+                    (o.flags, o.tx, o.event_of(p.op[i] as usize))
+                }
+                _ => (hour::ORDER_UNKNOWN, NO_TX, NO_EVENT),
+            };
+            p.order_flags.push(f);
+            p.order_tx.push(tx);
+            p.order_event.push(ev);
+        }
+        Ok(())
+    }
 }
 
 /// Hours read by a call, by source.
@@ -130,6 +178,8 @@ struct Count {
 /// The state every thread of a call shares.
 struct Run<'a> {
     control: &'a Control<'a>,
+    /// A plan reads `orderFlags`.
+    order: bool,
     abort: AtomicBool,
     error: Mutex<Option<anyhow::Error>>,
     count: Mutex<Count>,
@@ -297,6 +347,9 @@ impl ColumnsReader {
         };
         let run = Run {
             control,
+            order: plans
+                .iter()
+                .any(|p| p.needs(pc::Field::OrderFlags) || p.needs_sequence()),
             abort: AtomicBool::new(false),
             error: Mutex::new(None),
             count: Mutex::new(Count::default()),
@@ -399,17 +452,45 @@ impl ColumnsReader {
     ) -> Result<(Vec<Groups>, Keys)> {
         let work = PlansWork { plans, shared };
         let mut groups: Vec<Groups> = plans.iter().map(Groups::new).collect();
+        let mut streams: Vec<Option<anchor::Stream>> = plans
+            .iter()
+            .map(|p| p.anchored.then(|| anchor::Stream::new(p)))
+            .collect();
         let mut keys = Keys::default();
-        self.run_pass(&jobs, hull, &work, run, &mut |(hg, hk): (
+        self.run_pass(jobs, hull, &work, run, &mut |(hg, hk): (
             Vec<Groups>,
             Keys,
         )| {
-            for ((p, g), h) in plans.iter().zip(groups.iter_mut()).zip(hg) {
-                g.merge(p, h, &hk, &mut keys);
+            for (((p, g), st), mut h) in plans
+                .iter()
+                .zip(groups.iter_mut())
+                .zip(streams.iter_mut())
+                .zip(hg)
+            {
+                match st {
+                    Some(st) => {
+                        let before = st.work;
+                        st.feed(p, std::mem::take(&mut h.items), &hk, &mut keys);
+                        run.control
+                            .trades
+                            .fetch_add(st.work - before, Ordering::Relaxed);
+                        g.skipped += h.skipped;
+                        g.trades += h.trades;
+                    }
+                    None => g.merge(p, h, &hk, &mut keys),
+                }
             }
-            let mem = groups.iter().map(|g| g.mem).sum::<u64>() + keys.len() as u64 * 96;
+            let mem = groups.iter().map(|g| g.mem).sum::<u64>()
+                + streams.iter().flatten().map(|s| s.mem).sum::<u64>()
+                + keys.len() as u64 * 96;
             run.memory(mem)
         })?;
+        for ((p, g), st) in plans.iter().zip(groups.iter_mut()).zip(streams) {
+            if let Some(mut st) = st {
+                st.finish(p);
+                g.anchor_rows = Some(st.rows);
+            }
+        }
         Ok((groups, keys))
     }
 
@@ -564,6 +645,7 @@ impl ColumnsReader {
                     keys,
                     creates: with_hour(creates),
                     trades: Loaded::Mem(Vec::new()),
+                    order: None,
                 }));
             }
         } else if let Ok(d) = derived::DerivedHour::open(&self.dir, &files.name)
@@ -577,6 +659,11 @@ impl ColumnsReader {
                 keys,
                 creates: with_hour(creates),
                 trades: Loaded::Derived(hour, Box::new(d)),
+                order: if run.order {
+                    Some(Order::open(&self.dir, &files)?)
+                } else {
+                    None
+                },
             }));
         }
         let stop = || run.stopped();
@@ -595,6 +682,11 @@ impl ColumnsReader {
             } else {
                 h.pieces.into_iter().map(|p| (hour, p)).collect()
             }),
+            order: if run.order && !creations_only {
+                Some(Order::open(&self.dir, &files)?)
+            } else {
+                None
+            },
         }))
     }
 
@@ -656,7 +748,7 @@ impl ColumnsReader {
             let batch = scan.finish(hour, BatchSource::Live, true);
             let id = keys.text_id(mint);
             let last = pieces.last_mut().unwrap();
-            last.push_batch(&mut keys, id, &batch, skipped)?;
+            last.push_batch(&mut keys, id, &batch, skipped, &|_| None)?;
             if last.len() >= OPEN_PIECE {
                 pieces.push(Piece::new(u32::MAX));
             }
@@ -679,6 +771,8 @@ impl ColumnsReader {
             keys,
             creates,
             trades: Loaded::Mem(pieces.into_iter().map(|p| (hour, p)).collect()),
+            // No on-chain order for an open hour: `unknownNotCovered`.
+            order: None,
         })
     }
 
@@ -709,9 +803,9 @@ impl ColumnsReader {
                 // Trades are a plain read's (a read with events makes the
                 // operations of some event rows, a migration's buy, events);
                 // creations come from a read with events.
-                with_market: creations_only,
+                with_market: true,
                 with_events: creations_only,
-                with_order: false,
+                with_order: run.order && !creations_only,
                 with_tx: false,
             };
             let got = self.read_export(&r, u32::MAX, far).map_err(ReadErrorBox)?;
@@ -738,7 +832,7 @@ impl ColumnsReader {
             }
             if !creations_only {
                 let mut p = Piece::new(u32::MAX);
-                p.push_batch(&mut keys, id, &b, got.skipped_times)?;
+                p.push_batch(&mut keys, id, &b, got.skipped_times, &|_| None)?;
                 run.trades(p.len() as u64);
                 pieces.push((b.hour, p));
             }
@@ -747,6 +841,7 @@ impl ColumnsReader {
             keys,
             creates,
             trades: Loaded::Mem(pieces),
+            order: None,
         })
     }
 }
@@ -760,7 +855,7 @@ fn all_target(key: &str) -> Target<'_> {
         since: i64::MIN,
         until: i64::MAX,
         with_signatures: false,
-        market: false,
+        market: true,
         events: false,
         order: false,
         tx: false,
@@ -808,8 +903,10 @@ struct PlansWork<'a> {
 
 impl Work for PlansWork<'_> {
     type Out = (Vec<Groups>, Keys);
-    fn work(&self, input: Input, run: &Run) -> Result<Self::Out> {
+    fn work(&self, mut input: Input, run: &Run) -> Result<Self::Out> {
         let mut groups: Vec<Groups> = self.plans.iter().map(Groups::new).collect();
+        let mut order = input.order.take();
+        let want_order = run.order;
         let mut hp: Vec<HourPlan> = Vec::new();
         let mut current = i64::MIN;
         let keys = &input.keys;
@@ -824,12 +921,28 @@ impl Work for PlansWork<'_> {
             }
             run.memory(groups.iter().map(|g| g.mem).sum::<u64>())
         };
-        match &input.trades {
+        let mut flags = |p: &mut Piece| -> Result<()> {
+            match order.as_mut() {
+                Some(o) => o.fill(p),
+                None if want_order => {
+                    // Open hours and token reads carry theirs (or none).
+                    if p.order_flags.len() != p.len() {
+                        p.order_flags = vec![hour::ORDER_UNKNOWN; p.len()];
+                        p.order_tx = vec![token_history::order::NO_TX; p.len()];
+                        p.order_event = vec![token_history::order::NO_EVENT; p.len()];
+                    }
+                    Ok(())
+                }
+                None => Ok(()),
+            }
+        };
+        match &mut input.trades {
             Loaded::Mem(pieces) => {
-                for (h, p) in pieces {
+                for (h, p) in pieces.iter_mut() {
                     if run.stopped() {
                         break;
                     }
+                    flags(p)?;
                     each(*h, p, &mut groups)?;
                 }
             }
@@ -838,9 +951,15 @@ impl Work for PlansWork<'_> {
                     if run.stopped() {
                         break;
                     }
-                    let p = d.piece(i, keys)?;
+                    let mut p = d.piece(i, keys)?;
+                    flags(&mut p)?;
                     each(*h, &p, &mut groups)?;
                 }
+            }
+        }
+        for (p, g) in self.plans.iter().zip(groups.iter_mut()) {
+            if p.anchored {
+                anchor::finish_items(&mut g.items);
             }
         }
         Ok((groups, input.keys))

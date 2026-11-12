@@ -50,6 +50,10 @@ use std::path::{Path, PathBuf};
 use token_history::thp2::{BlockLoc, HourFiles, hour_row, rename_durable};
 
 pub const FILE: &str = "cols.t2";
+/// Column streams of a chunk: time, side and protocol, quote, quote raw,
+/// token raw, token decimals, quote decimals, line, op, trader, market
+/// flags, row in the block, slot.
+const STREAMS: usize = 13;
 /// Name of a file being written (removed by the collector's sweeps).
 pub const BUILDING: &str = "cols.build.t2";
 const MAGIC: &[u8; 4] = b"THDC";
@@ -237,11 +241,11 @@ fn encode_piece(p: &Piece, ids: &[u32], base: i64) -> Result<(Vec<u8>, i64, i64)
         }
     }
     let n = p.len();
-    let mut s: [Vec<u8>; 10] = Default::default();
+    let mut s: [Vec<u8>; STREAMS] = Default::default();
     let (mut t_min, mut t_max) = (i64::MAX, i64::MIN);
     let mut at = 0usize;
     for r in &p.runs {
-        let (mut pt, mut pl) = (base, 0i64);
+        let (mut pt, mut pl, mut pp, mut ps) = (base, 0i64, 0i64, 0i64);
         for i in at..at + r.n as usize {
             let t = p.time[i];
             t_min = t_min.min(t - base);
@@ -268,6 +272,18 @@ fn encode_piece(p: &Piece, ids: &[u32], base: i64) -> Result<(Vec<u8>, i64, i64)
                     ids[tr as usize] as u64 + 1
                 },
             );
+            put(&mut s[10], p.market_flags[i] as u64);
+            // Rows of a run mostly follow its lines: deltas.
+            let pos = if p.pos[i] == crate::compute::hour::NONE {
+                -1
+            } else {
+                p.pos[i] as i64
+            };
+            put(&mut s[11], zz(pos - pp));
+            pp = pos;
+            let sl = p.slot[i] as i64;
+            put(&mut s[12], zz(sl - ps));
+            ps = sl;
         }
         at += r.n as usize;
     }
@@ -780,7 +796,7 @@ fn decode_piece(raw: &[u8], c: &ChunkLoc, base: i64, nkeys: u64) -> Result<Piece
         });
     }
     ensure!(total == c.trades as usize, "trades");
-    let mut s: Vec<Cur> = (0..10).map(|_| cur.stream()).collect::<Result<_>>()?;
+    let mut s: Vec<Cur> = (0..STREAMS).map(|_| cur.stream()).collect::<Result<_>>()?;
     ensure!(cur.done(), "chunk trailing bytes");
     let n = total;
     p.time.reserve_exact(n);
@@ -801,13 +817,25 @@ fn decode_piece(raw: &[u8], c: &ChunkLoc, base: i64, nkeys: u64) -> Result<Piece
     }
     p.token_decimals.extend_from_slice(tdec);
     p.quote_decimals.extend_from_slice(qdec);
+    p.market_flags.reserve_exact(n);
+    p.pos.reserve_exact(n);
+    p.slot.reserve_exact(n);
     for r in &p.runs {
-        let (mut pt, mut pl) = (base, 0i64);
+        let (mut pt, mut pl, mut pp, mut ps) = (base, 0i64, 0i64, 0i64);
         for _ in 0..r.n {
             pt += unzz(s[0].uint()?);
             p.time.push(pt);
             pl += unzz(s[7].uint()?);
             p.line.push(u32::try_from(pl)?);
+            pp += unzz(s[11].uint()?);
+            p.pos.push(if pp < 0 {
+                crate::compute::hour::NONE
+            } else {
+                u32::try_from(pp)?
+            });
+            p.market_flags.push(u16::try_from(s[10].uint()?)?);
+            ps += unzz(s[12].uint()?);
+            p.slot.push(u64::try_from(ps)?);
         }
     }
     for _ in 0..n {
@@ -968,7 +996,10 @@ fn compare(
                 && a.quote_decimals[j] == b.quote_decimals[j]
                 && a.line[j] == b.line[j]
                 && a.op[j] == b.op[j]
-                && key(ka, a.trader[j]) == key(kb, b.trader[j]);
+                && key(ka, a.trader[j]) == key(kb, b.trader[j])
+                && a.market_flags[j] == b.market_flags[j]
+                && a.pos[j] == b.pos[j]
+                && a.slot[j] == b.slot[j];
             if !same {
                 return Some(format!("piece {i}: trade {j}"));
             }

@@ -103,9 +103,20 @@ pub enum Field {
     ExecPrice,
     /// The trader signed the creation of the token.
     IsCreator,
+    /// `market.flags` of `ctx.data` (`marketFlags` of the SDK) but the bits
+    /// that depend on a read's batch (`chainBreak`, `chainUnchecked`).
+    MarketFlags,
+    /// `order.flags` (`orderFlags`): `unknownNotCovered` for an open hour or
+    /// an hour whose on-chain order is not known yet.
+    OrderFlags,
     /// A measure of a stage (`with`), by the trade's token: `(stage, measure)`.
     Stage(usize, usize),
 }
+
+/// Bits of [`Field::MarketFlags`] a plan can test: every `market.flags` bit
+/// but `chainBreak` (8) and `chainUnchecked` (16), which depend on the
+/// trades a read returns together.
+pub const MARKET_FLAG_BITS: u64 = 0xffff & !(8 | 16);
 
 impl Field {
     pub fn name(self) -> &'static str {
@@ -123,10 +134,12 @@ impl Field {
             Field::TokenAmount => "tokenAmount",
             Field::ExecPrice => "execPrice",
             Field::IsCreator => "isCreator",
+            Field::MarketFlags => "marketFlags",
+            Field::OrderFlags => "orderFlags",
             Field::Stage(..) => "stage",
         }
     }
-    const TRADE: [Field; 13] = [
+    const TRADE: [Field; 15] = [
         Field::Side,
         Field::Protocol,
         Field::Token,
@@ -140,6 +153,8 @@ impl Field {
         Field::TokenAmount,
         Field::ExecPrice,
         Field::IsCreator,
+        Field::MarketFlags,
+        Field::OrderFlags,
     ];
     fn of(name: &str) -> Option<Field> {
         Field::TRADE.into_iter().find(|f| f.name() == name)
@@ -162,6 +177,9 @@ impl Field {
     }
     pub fn address(self) -> bool {
         matches!(self, Field::Token | Field::Trader | Field::QuoteMint)
+    }
+    pub fn flags(self) -> bool {
+        matches!(self, Field::MarketFlags | Field::OrderFlags)
     }
     /// Amounts in the trade's quote: they add up only within one quote.
     pub fn in_quote(self) -> bool {
@@ -210,6 +228,15 @@ pub enum Filter {
     Not(Box<Filter>),
     Cmp(Subject, Cmp, Lit),
     In(Subject, Vec<Lit>, bool),
+    /// Bits of a flags field: all of the mask set, any, or none.
+    Bits(Field, Bits, u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bits {
+    All,
+    Any,
+    None,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -252,6 +279,19 @@ pub enum Agg {
     /// `a / b` of two other measures of the plan, as JavaScript divides
     /// `Number(a) / Number(b)`.
     Ratio(usize, usize),
+    /// A field of the group's anchor trade (plans with `anchors`).
+    Anchor(Field),
+    /// The value of `field` for the token's trade as of `anchor + offset`
+    /// (plans with `anchors`): the last trade at or before that time, back to
+    /// `within` ms before it; or (`after`) the first at or after it, up to
+    /// `within` ms after it. Ties at one time: the last (first) in trade
+    /// order. Unknown when there is none.
+    AsOf {
+        field: Field,
+        offset_ms: i64,
+        after: bool,
+        within_ms: i64,
+    },
 }
 
 /// How a measure is answered.
@@ -275,6 +315,7 @@ impl Agg {
             {
                 Kind::Int
             }
+            Agg::Anchor(f) | Agg::AsOf { field: f, .. } if f.integer() => Kind::Int,
             _ => Kind::Float,
         }
     }
@@ -287,7 +328,9 @@ impl Agg {
             | Agg::Max(f)
             | Agg::Avg(f)
             | Agg::First(f)
-            | Agg::Last(f) => Some(f),
+            | Agg::Last(f)
+            | Agg::Anchor(f)
+            | Agg::AsOf { field: f, .. } => Some(f),
         }
     }
 }
@@ -298,7 +341,25 @@ pub struct Measure {
     pub agg: Agg,
     /// Only the trades of the group that pass this filter.
     pub filter: Option<Filter>,
+    /// Plans with `anchors`: the token's trades with time in
+    /// `[anchor + from, anchor + to)`.
+    pub window: Option<(i64, i64)>,
 }
+
+/// `anchors` of a plan: one trade per group of `keys` (the first, or the
+/// last, by trade time) among the trades that pass the plan's quote rule
+/// and `where`, and this `where`. The plan's measures then read that trade
+/// (`anchor`) and the trades of its token around it (`asOf`, `window`),
+/// one result row per anchor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Anchors {
+    pub keys: Vec<GroupKey>,
+    pub filter: Option<Filter>,
+    pub last: bool,
+}
+
+/// Farthest an anchored window or as-of lookup reaches from its anchor.
+pub const MAX_ANCHOR_REACH_MS: i64 = HOUR_MS;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Top {
@@ -342,6 +403,7 @@ pub struct Plan {
     pub limit: Option<usize>,
     pub allow_partial: bool,
     pub stages: Vec<Stage>,
+    pub anchors: Option<Anchors>,
 }
 
 impl Plan {
@@ -368,6 +430,34 @@ impl Plan {
                         .iter()
                         .any(|m| uses(&m.filter) || m.agg.field().is_some_and(creation_field))
             })
+            || self.anchors.as_ref().is_some_and(|a| uses(&a.filter))
+    }
+    /// The plan reads its tokens' trade sequence: `first`, `last`, anchors.
+    pub fn needs_sequence(&self) -> bool {
+        let seq = |ms: &[Measure]| {
+            ms.iter()
+                .any(|m| matches!(m.agg, Agg::First(_) | Agg::Last(_)))
+        };
+        self.anchors.is_some()
+            || seq(&self.measures)
+            || self.stages.iter().any(|s| seq(&s.measures))
+    }
+    /// The plan reads `market.flags` or `order.flags`.
+    pub fn needs(&self, f: Field) -> bool {
+        let uses =
+            |x: &Option<Filter>| x.as_ref().is_some_and(|x| x.trade_fields().any(|g| g == f));
+        uses(&self.filter)
+            || self
+                .measures
+                .iter()
+                .any(|m| uses(&m.filter) || m.agg.field() == Some(f))
+            || self.stages.iter().any(|s| {
+                uses(&s.filter)
+                    || s.measures
+                        .iter()
+                        .any(|m| uses(&m.filter) || m.agg.field() == Some(f))
+            })
+            || self.anchors.as_ref().is_some_and(|a| uses(&a.filter))
     }
     /// The window whose hours this plan reads: its range, and the creation
     /// window.
@@ -392,9 +482,9 @@ impl Filter {
         match self {
             Filter::And(v) | Filter::Or(v) => Box::new(v.iter().flat_map(|f| f.trade_fields())),
             Filter::Not(f) => f.trade_fields(),
-            Filter::Cmp(Subject::Trade(f), ..) | Filter::In(Subject::Trade(f), ..) => {
-                Box::new(std::iter::once(*f))
-            }
+            Filter::Cmp(Subject::Trade(f), ..)
+            | Filter::In(Subject::Trade(f), ..)
+            | Filter::Bits(f, ..) => Box::new(std::iter::once(*f)),
             _ => Box::new(std::iter::empty()),
         }
     }
@@ -560,7 +650,14 @@ fn lit(subject: Subject, scope: &Scope, v: &Value, path: &str) -> R<Lit> {
                 Some("pumpswap") => Ok(Lit::Code(1)),
                 _ => Err(bad(path, "protocol is \"pumpfun\" or \"pumpswap\"")),
             },
+            // `"SOL"` names the SOL mint, as `quote` does.
+            Field::QuoteMint if v.as_str() == Some("SOL") => Ok(Lit::Text(SOL_MINT.into())),
             Field::Token | Field::Trader | Field::QuoteMint => Ok(Lit::Text(address(v, path)?)),
+            Field::MarketFlags | Field::OrderFlags => v
+                .as_u64()
+                .filter(|n| *n <= 0xffff)
+                .map(|n| Lit::Int(n as u128))
+                .ok_or_else(|| bad(path, "expected an integer of flag bits")),
             Field::IsCreator => v
                 .as_bool()
                 .map(Lit::Bool)
@@ -686,10 +783,43 @@ fn filter(v: &Value, scope: &Scope, path: &str, nodes: &mut usize) -> R<Filter> 
                                 "lt" => Some(Cmp::Lt),
                                 "lte" => Some(Cmp::Lte),
                                 "in" | "notIn" => None,
+                                "hasAll" | "hasAny" | "hasNone" => {
+                                    let Subject::Trade(f) = s else {
+                                        return Err(bad(
+                                            &q,
+                                            "bit tests apply to marketFlags and orderFlags",
+                                        ));
+                                    };
+                                    if !f.flags() {
+                                        return Err(bad(
+                                            &q,
+                                            "bit tests apply to marketFlags and orderFlags",
+                                        ));
+                                    }
+                                    let mask = val
+                                        .as_u64()
+                                        .filter(|m| *m > 0 && *m <= 0xffff)
+                                        .ok_or_else(|| {
+                                            bad(&q, "expected a mask of flag bits (an integer)")
+                                        })?;
+                                    if f == Field::MarketFlags && mask & !MARKET_FLAG_BITS != 0 {
+                                        return Err(bad(
+                                            &q,
+                                            "chainBreak (8) and chainUnchecked (16) depend on a read's batch: not available to plans",
+                                        ));
+                                    }
+                                    let op = match op.as_str() {
+                                        "hasAll" => Bits::All,
+                                        "hasAny" => Bits::Any,
+                                        _ => Bits::None,
+                                    };
+                                    all.push(Filter::Bits(f, op, mask));
+                                    continue;
+                                }
                                 _ => {
                                     return Err(bad(
                                         &q,
-                                        "unknown comparison (eq, ne, gt, gte, lt, lte, in, notIn)",
+                                        "unknown comparison (eq, ne, gt, gte, lt, lte, in, notIn, hasAll, hasAny, hasNone)",
                                     ));
                                 }
                             };
@@ -753,7 +883,7 @@ fn measure_field(v: &Value, path: &str, distinct: bool) -> R<Field> {
     Ok(f)
 }
 
-const AGGS: [&str; 9] = [
+const AGGS: [&str; 11] = [
     "count",
     "countDistinct",
     "sum",
@@ -763,7 +893,11 @@ const AGGS: [&str; 9] = [
     "first",
     "last",
     "ratio",
+    "anchor",
+    "asOf",
 ];
+/// Keys of a measure besides its aggregate.
+const MEASURE_OPTS: [&str; 5] = ["where", "window", "offsetMs", "direction", "withinMs"];
 
 fn measures(v: &Value, path: &str, scope_stages: &[Stage], nodes: &mut usize) -> R<Vec<Measure>> {
     let o = v
@@ -798,7 +932,8 @@ fn measures(v: &Value, path: &str, scope_stages: &[Stage], nodes: &mut usize) ->
             ));
         }
     }
-    let mut out = Vec::new();
+    // Built with ratio names, then sorted by name, then ratios resolved.
+    let mut out: Vec<(Measure, Option<[String; 2]>)> = Vec::new();
     for (name, m) in o {
         let p = format!("{path}.{name}");
         let mo = m.as_object().ok_or_else(|| {
@@ -814,13 +949,14 @@ fn measures(v: &Value, path: &str, scope_stages: &[Stage], nodes: &mut usize) ->
             .collect();
         if let Some(k) = mo
             .keys()
-            .find(|k| !AGGS.contains(&k.as_str()) && *k != "where")
+            .find(|k| !AGGS.contains(&k.as_str()) && !MEASURE_OPTS.contains(&k.as_str()))
         {
             return Err(bad(
                 &p,
                 format!(
-                    "unknown field \"{k}\" (one of {}, and where)",
-                    AGGS.join(", ")
+                    "unknown field \"{k}\" (one of {}, and {})",
+                    AGGS.join(", "),
+                    MEASURE_OPTS.join(", ")
                 ),
             ));
         }
@@ -829,43 +965,108 @@ fn measures(v: &Value, path: &str, scope_stages: &[Stage], nodes: &mut usize) ->
         };
         let q = format!("{p}.{op}");
         let arg = &mo[*op];
-        let agg = match *op {
+        let as_of = *op == "asOf";
+        if !as_of
+            && let Some(k) = ["offsetMs", "direction", "withinMs"]
+                .iter()
+                .find(|k| mo.contains_key(**k))
+        {
+            return Err(bad(&p, format!("{k} belongs to an asOf measure")));
+        }
+        let mut ratio = None;
+        let mut aggs: Vec<(String, Agg)> = Vec::new();
+        match *op {
             "count" => {
                 if arg != &Value::Bool(true) {
                     return Err(bad(&q, "write {\"count\": true}"));
                 }
-                Agg::Count
+                aggs.push((name.clone(), Agg::Count));
             }
-            "countDistinct" => Agg::CountDistinct(measure_field(arg, &q, true)?),
-            "sum" => Agg::Sum(measure_field(arg, &q, false)?),
-            "min" => Agg::Min(measure_field(arg, &q, false)?),
-            "max" => Agg::Max(measure_field(arg, &q, false)?),
-            "avg" => Agg::Avg(measure_field(arg, &q, false)?),
-            "first" => Agg::First(measure_field(arg, &q, false)?),
-            "last" => Agg::Last(measure_field(arg, &q, false)?),
+            "countDistinct" => aggs.push((
+                name.clone(),
+                Agg::CountDistinct(measure_field(arg, &q, true)?),
+            )),
+            "sum" => aggs.push((name.clone(), Agg::Sum(measure_field(arg, &q, false)?))),
+            "min" => aggs.push((name.clone(), Agg::Min(measure_field(arg, &q, false)?))),
+            "max" => aggs.push((name.clone(), Agg::Max(measure_field(arg, &q, false)?))),
+            "avg" => aggs.push((name.clone(), Agg::Avg(measure_field(arg, &q, false)?))),
+            "first" => aggs.push((name.clone(), Agg::First(measure_field(arg, &q, false)?))),
+            "last" => aggs.push((name.clone(), Agg::Last(measure_field(arg, &q, false)?))),
+            "anchor" => aggs.push((name.clone(), Agg::Anchor(measure_field(arg, &q, false)?))),
+            "asOf" => {
+                let field = measure_field(arg, &q, false)?;
+                let after = match mo.get("direction").map(|d| d.as_str()) {
+                    None | Some(Some("before")) => false,
+                    Some(Some("after")) => true,
+                    _ => {
+                        return Err(bad(
+                            &format!("{p}.direction"),
+                            "\"before\" (default) or \"after\"",
+                        ));
+                    }
+                };
+                let within_ms = match mo.get("withinMs") {
+                    None => MAX_ANCHOR_REACH_MS,
+                    Some(w) => w
+                        .as_i64()
+                        .filter(|w| (1..=MAX_ANCHOR_REACH_MS).contains(w))
+                        .ok_or_else(|| bad(&format!("{p}.withinMs"), "1 to 3 600 000 ms"))?,
+                };
+                let offset = |v: &Value| {
+                    v.as_i64()
+                        .filter(|o| o.abs() <= MAX_ANCHOR_REACH_MS)
+                        .ok_or_else(|| bad(&format!("{p}.offsetMs"), "an offset in ms from the anchor, within an hour each way, or an array of them"))
+                };
+                match mo.get("offsetMs") {
+                    None => return Err(bad(&p, "an asOf measure needs offsetMs")),
+                    Some(Value::Array(a)) => {
+                        if a.is_empty() || a.len() > 8 {
+                            return Err(bad(&format!("{p}.offsetMs"), "1 to 8 offsets"));
+                        }
+                        for x in a {
+                            let o = offset(x)?;
+                            aggs.push((
+                                format!("{name}@{o}"),
+                                Agg::AsOf {
+                                    field,
+                                    offset_ms: o,
+                                    after,
+                                    within_ms,
+                                },
+                            ));
+                        }
+                    }
+                    Some(x) => {
+                        let o = offset(x)?;
+                        aggs.push((
+                            name.clone(),
+                            Agg::AsOf {
+                                field,
+                                offset_ms: o,
+                                after,
+                                within_ms,
+                            },
+                        ));
+                    }
+                }
+            }
             "ratio" => {
                 let pair = arg
                     .as_array()
                     .filter(|a| a.len() == 2)
                     .ok_or_else(|| bad(&q, "expected [numerator, denominator] measure names"))?;
-                let mut idx = [0usize; 2];
+                let mut names2 = [String::new(), String::new()];
                 for (i, x) in pair.iter().enumerate() {
-                    let n = x
+                    names2[i] = x
                         .as_str()
-                        .ok_or_else(|| bad(&q, "expected measure names"))?;
-                    let j = names
-                        .iter()
-                        .position(|m| *m == n)
-                        .ok_or_else(|| bad(&q, format!("no measure named \"{n}\"")))?;
-                    if o[n].get("ratio").is_some() {
-                        return Err(bad(&q, "a ratio divides measures that are not ratios"));
-                    }
-                    idx[i] = j;
+                        .ok_or_else(|| bad(&q, "expected measure names"))?
+                        .to_owned();
                 }
-                if mo.contains_key("where") {
-                    return Err(bad(&p, "a ratio has no where (its measures do)"));
+                if mo.contains_key("where") || mo.contains_key("window") {
+                    return Err(bad(&p, "a ratio has no where nor window (its measures do)"));
                 }
-                Agg::Ratio(idx[0], idx[1])
+                ratio = Some(names2);
+                aggs.push((name.clone(), Agg::Ratio(0, 0)));
             }
             _ => unreachable!(),
         };
@@ -879,16 +1080,71 @@ fn measures(v: &Value, path: &str, scope_stages: &[Stage], nodes: &mut usize) ->
             .get("where")
             .map(|w| filter(w, &scope, &format!("{p}.where"), nodes))
             .transpose()?;
-        out.push(Measure {
-            name: name.clone(),
-            agg,
-            filter,
-        });
+        let window = match mo.get("window") {
+            None => None,
+            Some(w) => {
+                let wp = format!("{p}.window");
+                let pair = w
+                    .as_array()
+                    .filter(|a| a.len() == 2)
+                    .and_then(|a| Some((a[0].as_i64()?, a[1].as_i64()?)))
+                    .ok_or_else(|| bad(&wp, "expected [fromMs, toMs] around the anchor"))?;
+                if pair.0 >= pair.1 || pair.0 < -MAX_ANCHOR_REACH_MS || pair.1 > MAX_ANCHOR_REACH_MS
+                {
+                    return Err(bad(&wp, "fromMs < toMs, both within an hour of the anchor"));
+                }
+                if matches!(aggs[0].1, Agg::Anchor(_) | Agg::AsOf { .. }) {
+                    return Err(bad(&wp, "anchor and asOf measures take no window"));
+                }
+                Some(pair)
+            }
+        };
+        if matches!(aggs[0].1, Agg::Anchor(_)) && filter.is_some() {
+            return Err(bad(&p, "an anchor measure has no where (the anchors have)"));
+        }
+        for (n, agg) in aggs {
+            out.push((
+                Measure {
+                    name: n,
+                    agg,
+                    filter: filter.clone(),
+                    window,
+                },
+                ratio.clone(),
+            ));
+        }
     }
-    Ok(out)
+    if out.len() > MAX_MEASURES {
+        return Err(bad(
+            path,
+            format!("1 to {MAX_MEASURES} measures (offsets lists count each)"),
+        ));
+    }
+    out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    let names: Vec<String> = out.iter().map(|m| m.0.name.clone()).collect();
+    let mut done = Vec::with_capacity(out.len());
+    for (mut m, r) in out.clone() {
+        if let Some([a, b]) = r {
+            let q = format!("{path}.{}.ratio", m.name);
+            let mut idx = [0usize; 2];
+            for (i, n) in [a, b].iter().enumerate() {
+                let j = names
+                    .iter()
+                    .position(|x| x == n)
+                    .ok_or_else(|| bad(&q, format!("no measure named \"{n}\"")))?;
+                if out[j].1.is_some() {
+                    return Err(bad(&q, "a ratio divides measures that are not ratios"));
+                }
+                idx[i] = j;
+            }
+            m.agg = Agg::Ratio(idx[0], idx[1]);
+        }
+        done.push(m);
+    }
+    Ok(done)
 }
 
-fn group_by(v: &Value, path: &str, range: Window) -> R<Vec<GroupKey>> {
+fn parse_keys(v: &Value, path: &str, range: Window) -> R<Vec<GroupKey>> {
     let a = v
         .as_array()
         .ok_or_else(|| bad(path, "expected an array of keys"))?;
@@ -948,7 +1204,7 @@ fn group_by(v: &Value, path: &str, range: Window) -> R<Vec<GroupKey>> {
     Ok(keys)
 }
 
-const PLAN_FIELDS: [&str; 13] = [
+const PLAN_FIELDS: [&str; 14] = [
     "range",
     "tokens",
     "created",
@@ -962,6 +1218,7 @@ const PLAN_FIELDS: [&str; 13] = [
     "limit",
     "allowPartial",
     "with",
+    "anchors",
 ];
 
 fn plan(v: &Value, path: &str, now: i64) -> R<Plan> {
@@ -1087,11 +1344,58 @@ fn plan(v: &Value, path: &str, now: i64) -> R<Plan> {
         .get("where")
         .map(|f| filter(f, &scope, &p("where"), &mut nodes))
         .transpose()?;
-    let group_by = o
+    let mut group_by = o
         .get("groupBy")
-        .map(|g| group_by(g, &p("groupBy"), range))
+        .map(|g| parse_keys(g, &p("groupBy"), range))
         .transpose()?
         .unwrap_or_default();
+    let anchors = o
+        .get("anchors")
+        .map(|a| -> R<Anchors> {
+            let ap = p("anchors");
+            let ao = object(a, &ap, &["by", "where", "pick"])?;
+            let keys = parse_keys(
+                ao.get("by")
+                    .ok_or_else(|| bad(&ap, "by is required (keys of one anchor, with token)"))?,
+                &format!("{ap}.by"),
+                range,
+            )?;
+            if !keys.contains(&GroupKey::Token)
+                || keys
+                    .iter()
+                    .any(|k| matches!(k, GroupKey::Time(_) | GroupKey::Age(_)))
+            {
+                return Err(bad(
+                    &format!("{ap}.by"),
+                    "anchor keys include token, and no time or age bucket",
+                ));
+            }
+            let last = match ao.get("pick").map(Value::as_str) {
+                None | Some(Some("first")) => false,
+                Some(Some("last")) => true,
+                _ => {
+                    return Err(bad(
+                        &format!("{ap}.pick"),
+                        "\"first\" (default) or \"last\" trade by time",
+                    ));
+                }
+            };
+            let filter = ao
+                .get("where")
+                .map(|f| filter(f, &scope, &format!("{ap}.where"), &mut nodes))
+                .transpose()?;
+            Ok(Anchors { keys, filter, last })
+        })
+        .transpose()?;
+    if let Some(a) = &anchors {
+        if o.contains_key("groupBy") && group_by != a.keys {
+            return Err(bad(
+                &p("groupBy"),
+                "a plan with anchors has one row per anchor: groupBy is anchors.by (or left out)",
+            ));
+        }
+        group_by = a.keys.clone();
+    }
     let measures = measures(
         o.get("measures")
             .ok_or_else(|| bad(path, "measures is required"))?,
@@ -1217,6 +1521,40 @@ fn plan(v: &Value, path: &str, now: i64) -> R<Plan> {
         Some(Value::Bool(b)) => *b,
         _ => return Err(bad(&p("allowPartial"), "expected true or false")),
     };
+    // Measures fit the plan: with anchors, each reads the anchor, an as-of
+    // trade or a window around it; without, none does.
+    for m in &measures {
+        let mp = format!("{}.{}", p("measures"), m.name);
+        let around = matches!(m.agg, Agg::Anchor(_) | Agg::AsOf { .. }) || m.window.is_some();
+        match (&anchors, around, m.agg) {
+            (_, _, Agg::Ratio(..)) => {}
+            (None, true, _) => {
+                return Err(bad(
+                    &mp,
+                    "anchor, asOf and window measures need anchors in the plan",
+                ));
+            }
+            (Some(_), false, _) => {
+                return Err(bad(
+                    &mp,
+                    "in a plan with anchors, a measure reads the anchor ({\"anchor\": field}), the token's trade as of a time ({\"asOf\": field, \"offsetMs\": n}), or its trades in a window ({\"sum\": field, \"window\": [fromMs, toMs]}); measure the groups themselves in another plan of the call",
+                ));
+            }
+            _ => {}
+        }
+    }
+    if anchors.is_some() && quote == Quote::Auto {
+        return Err(bad(
+            &p("quote"),
+            "quote \"auto\" chooses a quote per token once every trade is read: with anchors, pick a quote (SOL by default) or \"any\"",
+        ));
+    }
+    if anchors.is_some() && !stages.is_empty() {
+        return Err(bad(
+            path,
+            "a plan with anchors has no with stages (run them in another plan of the call)",
+        ));
+    }
     let plan = Plan {
         range,
         tokens,
@@ -1231,6 +1569,7 @@ fn plan(v: &Value, path: &str, now: i64) -> R<Plan> {
         limit,
         allow_partial,
         stages,
+        anchors,
     };
     check_quote(&plan, path)?;
     Ok(plan)

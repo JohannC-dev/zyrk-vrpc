@@ -84,7 +84,8 @@ pub mod testing {
                             p.side[i],
                             p.quote_raw[i],
                             p.token_raw[i],
-                            (t != crate::compute::hour::NONE).then(|| h.keys.list[t as usize].text()),
+                            (t != crate::compute::hour::NONE)
+                                .then(|| h.keys.list[t as usize].text()),
                         ));
                     }
                 }

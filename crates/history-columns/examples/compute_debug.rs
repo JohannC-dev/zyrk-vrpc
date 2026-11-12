@@ -21,13 +21,36 @@ fn main() -> anyhow::Result<()> {
     let mut tok = Vec::new();
     let mut after = None;
     loop {
-        let r = ReadRequest { scope: Scope::Token(mint.clone()), since_ms: minute, until_ms: minute + 60_000, side: SideFilter::Any,
-            with_signatures: false, allow_partial: true, after_hour: after, with_market: true, with_events: true, with_order: false, with_tx: false };
-        let Some(b) = reader.read_hour(&r).unwrap() else { break };
+        let r = ReadRequest {
+            scope: Scope::Token(mint.clone()),
+            since_ms: minute,
+            until_ms: minute + 60_000,
+            side: SideFilter::Any,
+            with_signatures: false,
+            allow_partial: true,
+            after_hour: after,
+            with_market: true,
+            with_events: true,
+            with_order: false,
+            with_tx: false,
+        };
+        let Some(b) = reader.read_hour(&r).unwrap() else {
+            break;
+        };
         after = Some(b.hour);
         for i in 0..b.len {
             if b.side[i] < 2 {
-                tok.push((b.hour, (b.line[i], b.op[i], b.time_ms[i] as i64, b.side[i], b.quote_raw[i], b.token_raw[i])));
+                tok.push((
+                    b.hour,
+                    (
+                        b.line[i],
+                        b.op[i],
+                        b.time_ms[i] as i64,
+                        b.side[i],
+                        b.quote_raw[i],
+                        b.token_raw[i],
+                    ),
+                ));
             }
         }
     }
