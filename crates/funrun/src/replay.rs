@@ -54,7 +54,7 @@ use crate::model::{
     is_address, now_ms, random_id,
 };
 use crate::policy;
-use crate::upstream::{EventPage, MarketEvent, REPLAY_WAIT, ReplayQuery};
+use crate::upstream::{EventPage, MarketEvent, REPLAY_UNAVAILABLE, REPLAY_WAIT, ReplayQuery};
 use crate::windows::VolumeWindows;
 use funrun_proto::ipc::StorageArea;
 
@@ -963,6 +963,12 @@ impl Run {
                     self.plan_gaps(&page);
                 }
                 for h in page["hours"].as_array().into_iter().flatten() {
+                    // An hour listed `prepared: false` was left out because
+                    // it holds no row of the window: its rejections are not
+                    // the window's.
+                    if h["prepared"] == Value::Bool(false) {
+                        continue;
+                    }
                     if h["normalizationSkipped"].as_u64().unwrap_or(0) > 0 {
                         for t in self.totals.values_mut() {
                             t.1 = false;
@@ -1253,7 +1259,11 @@ where
                 waited += ms;
                 tokio::time::sleep(Duration::from_millis(ms)).await;
             }
-            Err(f) if f.kind() == Kind::Infrastructure && attempt < 4 => {
+            Err(f)
+                if f.kind() == Kind::Infrastructure
+                    && f.0.code != REPLAY_UNAVAILABLE
+                    && attempt < 4 =>
+            {
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
             }

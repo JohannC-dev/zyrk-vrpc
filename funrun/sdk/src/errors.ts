@@ -26,10 +26,22 @@ export class ConfigError extends Schema.TaggedError<ConfigError>()(
   { message: Schema.String },
 ) {}
 
-/** The service could not be reached (DNS, TLS, connection reset, abort). */
+/**
+ * The service could not be reached (DNS, TLS, connection reset, abort), or
+ * it ended a live stream. `reason` is set by the stream:
+ * - `functions_disabled`: Functions access was removed from the account;
+ * - `channel_closed`: the server closed the stream (subscribe again with
+ *   `afterSeq`);
+ * - the server's reason of a refused join (e.g. `functions_unavailable`).
+ */
 export class NetworkError extends Schema.TaggedError<NetworkError>()(
   "NetworkError",
-  { url: Schema.String, message: Schema.String, cause: Schema.Unknown },
+  {
+    url: Schema.String,
+    message: Schema.String,
+    cause: Schema.Unknown,
+    reason: Schema.optional(Schema.String),
+  },
 ) {}
 
 /** The service answered with a non-2xx status. */

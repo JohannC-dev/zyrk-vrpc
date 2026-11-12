@@ -9,10 +9,11 @@ use std::{
     str::FromStr,
 };
 
-const MAGIC: &[u8; 4] = b"THP2";
-const MAX_ITEMS: usize = 4_000_000;
-const MAX_BYTES: usize = 128 * 1024 * 1024;
-const MAX_DEPTH: usize = 64;
+// Public for decoders of the same format (`history-columns::flat`).
+pub const MAGIC: &[u8; 4] = b"THP2";
+pub const MAX_ITEMS: usize = 4_000_000;
+pub const MAX_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_DEPTH: usize = 64;
 
 pub fn uint(out: &mut Vec<u8>, mut n: u128) {
     while n >= 128 {

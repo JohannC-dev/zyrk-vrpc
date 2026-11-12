@@ -5,8 +5,10 @@
 //!   cargo run --release -p history-columns --features profile --example wallet_cost -- \
 //!       STORE_DIR SINCE_MS UNTIL_MS RUNS [wallet:ADDR|token:MINT|auto-tokens]...
 //!
-//! `auto-tokens` picks, from `token_days` of the window: the busiest mint, the
-//! mints at the 99th, 90th and 50th percentile of rows.
+//! `auto-tokens` picks, from the token rows of the window: the busiest mint, the
+//! mints at the 99th, 90th and 50th percentile of rows. `SIGS=1` reads with
+//! signatures (a store with `sigs.bin`); `HISTORY_COLUMNS_DECODER=tree` with
+//! the sealed-frame decoder of before.
 use anyhow::Result;
 use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
 use history_columns::{ColumnsReader, Live, profile};
@@ -19,7 +21,10 @@ fn auto_tokens(dir: &Path, since: i64, until: i64) -> Result<Vec<(String, u64)>>
     let db = Connection::open(dir.join("index.sqlite"))?;
     let (h0, h1) = (since / 3_600_000, until / 3_600_000);
     let mut rows: HashMap<u32, u64> = HashMap::new();
-    let mut st = db.prepare("SELECT mint,day,blocks FROM token_days")?;
+    let mut st = db.prepare(&format!(
+        "SELECT mint,day,blocks FROM {}",
+        token_history::thp2::TokenLayout::of(&db)?.blocks()
+    ))?;
     let mut q = st.query([])?;
     while let Some(r) = q.next()? {
         let (mint, day, blob): (u32, i64, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?);
@@ -49,7 +54,7 @@ fn run(reader: &ColumnsReader, scope: &Scope, since: i64, until: i64) -> (usize,
         since_ms: since,
         until_ms: until,
         side: SideFilter::Any,
-        with_signatures: false,
+        with_signatures: std::env::var("SIGS").is_ok_and(|v| v == "1"),
         allow_partial: true,
         after_hour: None,
         with_market: false,

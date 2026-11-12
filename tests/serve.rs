@@ -373,10 +373,15 @@ fn volume_search_never_decodes_curves_of_tokens_inactive_around_the_window() -> 
     for x in [(HOUR % 24) as u128, 0, 0, 1] {
         token_history::packed2::uint(&mut blocks, x);
     }
-    rusqlite::Connection::open(dir.path().join("index.sqlite"))?.execute(
-        token_history::thp2::TOKEN_DAYS_INSERT,
-        rusqlite::params![999u32, HOUR / 24, HOUR % 24, blocks, vec![0xffu8; 16]],
+    let db = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
+    token_history::thp2::put_token_row(
+        &db,
+        token_history::thp2::TokenLayout::of(&db)?,
+        (999, HOUR / 24, HOUR % 24),
+        &blocks,
+        &[0xff; 16],
     )?;
+    drop(db);
     let s = Store::snapshot(dir.path())?;
     let window = |from: i64| {
         parse_query(&format!(
@@ -505,9 +510,12 @@ fn token_rows_written_ahead_of_their_hour_stay_invisible_until_published() -> Re
     for x in [((HOUR + 1) % 24) as u128, 0, 0, 1] {
         token_history::packed2::uint(&mut blocks, x);
     }
-    db.execute(
-        token_history::thp2::TOKEN_DAYS_INSERT,
-        rusqlite::params![mint, HOUR / 24, (HOUR + 1) % 24, blocks, vec![0xffu8; 16]],
+    token_history::thp2::put_token_row(
+        &db,
+        token_history::thp2::TokenLayout::of(&db)?,
+        (mint, HOUR / 24, (HOUR + 1) % 24),
+        &blocks,
+        &[0xff; 16],
     )?;
     let two_hours = parse_query(&format!(
         "since_ms={START}&until_ms={}&allow_partial=true",
@@ -527,7 +535,18 @@ fn token_rows_written_ahead_of_their_hour_stay_invisible_until_published() -> Re
     // Published: now read (and its corrupt curves surface).
     db.execute(
         token_history::thp2::HOURS_INSERT,
-        rusqlite::params![HOUR + 1, "2027-01-15-09", 0, 0, 0, 0, "r"],
+        rusqlite::params![
+            HOUR + 1,
+            "2027-01-15-09",
+            0,
+            0,
+            0,
+            0,
+            "r",
+            None::<i64>,
+            None::<i64>,
+            None::<i64>
+        ],
     )?;
     let s = Store::snapshot(dir.path())?;
     assert!(query::volume_search(&s, &volume).is_err());
@@ -618,5 +637,168 @@ fn metadata_is_the_latest_row_of_the_last_block_and_info_reads_two_blocks() -> R
         query::token_totals(&mut s, MINT, &Default::default())?["metadata"],
         Value::Null
     );
+    Ok(())
+}
+
+/// Adds token `mint` (a new address) to the store `dir` with a row of
+/// `(day, hod)`: block entries in hours `hods` of the day, the curves of
+/// `rows` (`None`: an undecodable blob), its hour published.
+fn add_token(
+    dir: &std::path::Path,
+    mint: &str,
+    (day, hod): (i64, i64),
+    hods: &[i64],
+    rows: Option<&[Value]>,
+) -> Result<()> {
+    use std::io::Write;
+    let addrs = dir.join("addrs.bin");
+    let id = (std::fs::metadata(&addrs)?.len() / 32) as u32;
+    let key = token_history::history::address_key(mint);
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(&addrs)?
+        .write_all(&key)?;
+    let db = rusqlite::Connection::open(dir.join("index.sqlite"))?;
+    db.execute("INSERT INTO keys VALUES(?1,?2)", rusqlite::params![key, id])?;
+    let mut blocks = Vec::new();
+    for &h in hods {
+        for x in [h as u128, 0, 0, 1] {
+            token_history::packed2::uint(&mut blocks, x);
+        }
+    }
+    let curves = match rows {
+        Some(rows) => {
+            let mut c = token_history::history::Curves::default();
+            for r in rows {
+                c.add_row(r);
+            }
+            c.encode()?
+        }
+        None => vec![0xff; 16],
+    };
+    token_history::thp2::put_token_row(
+        &db,
+        token_history::thp2::TokenLayout::of(&db)?,
+        (id, day, hod),
+        &blocks,
+        &curves,
+    )?;
+    for h in if hod >= 0 { vec![hod] } else { hods.to_vec() } {
+        let hour = day * 24 + h;
+        db.execute(
+            "INSERT OR IGNORE INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,0,0,0,0,'fixture')",
+            rusqlite::params![hour, token_history::thp2::hour_name(hour * 3_600_000)],
+        )?;
+    }
+    Ok(())
+}
+
+/// A trade of `mint` at `ms`.
+fn trade(mint: &str, ms: i64) -> Value {
+    let mut r = row(1, true);
+    r["mint"] = mint.into();
+    r["poolId"] = mint.into();
+    r["timestamp"] = ms.into();
+    r
+}
+
+fn volume_mints(s: &Store, since_h: i64, until_h: i64) -> Result<Vec<String>> {
+    let v = query::volume_search(
+        s,
+        &parse_query(&format!(
+            "since={}&until={}&allow_partial=true&limit=1000",
+            since_h * 3600,
+            until_h * 3600
+        )),
+    )?;
+    let mut m: Vec<String> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["mint"].as_str().unwrap().to_owned())
+        .collect();
+    m.sort();
+    Ok(m)
+}
+
+/// The rows read for a window shorter than a day are those of its hours and
+/// of the hour on each side, within its days, plus whole-day rows (`hod =
+/// -1`); a row of another hour is never decoded (an undecodable one would
+/// fail the search), across a day boundary too.
+#[test]
+fn volume_search_reads_the_hours_around_the_window_and_whole_days_only() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    let d = HOUR / 24 + 1;
+    let h0 = d * 24; // 00:00 of day `d`
+    let name = |n: u8| bs58::encode([n; 32]).into_string();
+    let (a, b, c, e, f, g) = (name(11), name(12), name(13), name(14), name(15), name(16));
+    let ms = |h: i64, min: i64| h * 3_600_000 + min * 60_000;
+    // `a` at 00:10 of day `d`; `b` at 23:30 of the day before.
+    add_token(dir.path(), &a, (d, 0), &[0], Some(&[trade(&a, ms(h0, 10))]))?;
+    add_token(
+        dir.path(),
+        &b,
+        (d - 1, 23),
+        &[23],
+        Some(&[trade(&b, ms(h0 - 1, 30))]),
+    )?;
+    // `c` at 02:00 of day `d`, undecodable: two hours after the window.
+    add_token(dir.path(), &c, (d, 2), &[2], None)?;
+    // `e` traded at 00:59 but stored in the 01:00 hour (the margin hour).
+    add_token(dir.path(), &e, (d, 1), &[1], Some(&[trade(&e, ms(h0, 59))]))?;
+    // Whole days: `f` active at 00:00 (00:20), `g` at 05:00 only, undecodable.
+    add_token(
+        dir.path(),
+        &f,
+        (d, -1),
+        &[0],
+        Some(&[trade(&f, ms(h0, 20))]),
+    )?;
+    add_token(dir.path(), &g, (d, -1), &[5], None)?;
+    let s = Store::snapshot(dir.path())?;
+    let mut want = vec![a.clone(), e.clone(), f.clone()];
+    want.sort();
+    assert_eq!(volume_mints(&s, h0, h0 + 1)?, want);
+    // The last hour of the day before: `b` only (`a`..`g` are in day `d`).
+    assert_eq!(volume_mints(&s, h0 - 1, h0)?, vec![b.clone()]);
+    // Not aligned (00:00 to 00:59): the same hours. The hour that ends at
+    // 02:00 reads 02:00 (`c`) as its margin: decoded.
+    assert!(volume_search_err(&s, h0, h0 + 1, 60).is_ok());
+    assert!(volume_search_err(&s, h0 + 1, h0 + 2, 0).is_err());
+    // `g`'s hour: its whole-day row is decoded.
+    assert!(volume_search_err(&s, h0 + 5, h0 + 6, 0).is_err());
+    Ok(())
+}
+
+/// `volume_search` of `[since_h, until_h)` hours, `until` moved back by
+/// `early` seconds.
+fn volume_search_err(s: &Store, since_h: i64, until_h: i64, early: i64) -> Result<Value> {
+    query::volume_search(
+        s,
+        &parse_query(&format!(
+            "since={}&until={}&allow_partial=true",
+            since_h * 3600,
+            until_h * 3600 - early
+        )),
+    )
+}
+
+/// A window of a day or more reads every row of its days: operations
+/// skipped in an hour outside the window still mark it incomplete.
+#[test]
+fn a_day_window_counts_skipped_operations_of_every_row_of_its_days() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    let d = HOUR / 24 + 1;
+    let h0 = d * 24;
+    let m = bs58::encode([21u8; 32]).into_string();
+    let mut bad = trade(&m, h0 * 3_600_000 + 60_000);
+    bad["breakdown"][0]["tokenAmount"] = "invalid".into();
+    add_token(dir.path(), &m, (d, 0), &[0], Some(&[bad]))?;
+    let s = Store::snapshot(dir.path())?;
+    let v = volume_search_err(&s, h0 + 12, h0 + 36, 0)?;
+    assert_eq!(v["coverage"]["normalizationSkipped"], 1);
+    // Shorter than a day: rows of other hours are not read.
+    let v = volume_search_err(&s, h0 + 12, h0 + 35, 0)?;
+    assert_eq!(v["coverage"]["normalizationSkipped"], 0);
     Ok(())
 }

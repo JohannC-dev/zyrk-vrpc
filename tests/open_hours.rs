@@ -637,7 +637,7 @@ fn live_wallet_cursor_crosses_the_seal_onto_the_wallet_file() -> Result<()> {
     // While HOUR is open: page one comes from its journal.
     let before = fixture(&[row(1, true)])?;
     let db = rusqlite::Connection::open(before.path().join("index.sqlite"))?;
-    db.execute_batch("DELETE FROM hours; DELETE FROM blocks; DELETE FROM token_days;")?;
+    db.execute_batch("DELETE FROM hours; DELETE FROM blocks; DELETE FROM token_blocks; DELETE FROM token_curves;")?;
     fs::remove_dir_all(before.path().join("hours"))?;
     append(before.path(), HOUR, &rows)?;
     set_rx(before.path(), until)?;

@@ -2,7 +2,7 @@
 //!
 //! 1. A short read transaction takes everything the hour needs from the
 //!    index: its `hours` row and the blocks to read (a token's postings in
-//!    `token_days`, or every block of the hour for a wallet) with their offsets.
+//!    `token_blocks`, or every block of the hour for a wallet) with their offsets.
 //! 2. The block files are opened, then the `hours` row is read again: the
 //!    files opened belong to the planned revision when it did not change
 //!    (`history2` writes an hour's files before committing its row, and
@@ -20,7 +20,7 @@ use crate::{
     row::{self, Row},
 };
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use std::{
     borrow::Cow,
@@ -32,7 +32,10 @@ use token_history::{
     history::{SIG, expand_stored},
     packed2::{self, WordRef},
     pread::{self, Batch, GAP},
-    thp2::{BlockLoc, Changed, HourRow, decompress_frame, hour_row, parse_entries},
+    thp2::{
+        BlockLoc, Changed, HourRow, TokenLayout, decompress_frame, hour_row, in_read_tx,
+        parse_entries,
+    },
     wallet_file::{self, Postings, WalletFile},
 };
 
@@ -50,7 +53,7 @@ struct BlockPlan {
     positions: Option<Vec<u32>>,
 }
 
-/// A token's blocks by hour over days `days` (`token_days`), as of index
+/// A token's blocks by hour over days `days` (its token rows), as of index
 /// version `version` (`PRAGMA data_version`).
 pub(crate) struct TokenPostings {
     version: i64,
@@ -67,21 +70,25 @@ impl TokenPostings {
         days: (i64, i64),
     ) -> Result<TokenPostings> {
         let mut hours: BTreeMap<i64, BTreeSet<u32>> = BTreeMap::new();
-        let mut st = db.prepare_cached(
-            "SELECT day,hod,blocks FROM token_days WHERE mint=?1 AND day>=?2 AND day<=?3",
-        )?;
-        let mut q = st.query(params![id, days.0, days.1])?;
-        while let Some(row) = q.next()? {
-            let (day, hod, data): (i64, i64, Vec<u8>) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            for e in parse_entries(&data, 4)? {
-                // Every hour with postings; its blocks from the hour's row,
-                // or the whole day of an older index (what `token_plan` reads).
-                let blocks = hours.entry(day * 24 + e[0] as i64).or_default();
-                if e[0] < 24 && (hod == -1 || hod as u64 == e[0]) {
-                    blocks.insert(u32::try_from(e[1])?);
+        in_read_tx(db, || {
+            let mut st = db.prepare_cached(&format!(
+                "SELECT day,hod,blocks FROM {} WHERE mint=?1 AND day>=?2 AND day<=?3",
+                TokenLayout::of(db)?.blocks()
+            ))?;
+            let mut q = st.query(params![id, days.0, days.1])?;
+            while let Some(row) = q.next()? {
+                let (day, hod, data): (i64, i64, Vec<u8>) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                for e in parse_entries(&data, 4)? {
+                    // Every hour with postings; its blocks from the hour's row,
+                    // or the whole day of an older index (what `token_plan` reads).
+                    let blocks = hours.entry(day * 24 + e[0] as i64).or_default();
+                    if e[0] < 24 && (hod == -1 || hod as u64 == e[0]) {
+                        blocks.insert(u32::try_from(e[1])?);
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(TokenPostings {
             version,
             id,
@@ -102,6 +109,328 @@ impl TokenPostings {
     }
 }
 
+/// Blocks planned per window at most (the rest of a longer window is planned
+/// when the read gets there): bounds the memory of a plan (~40 bytes a block).
+pub(crate) const PLANNED_BLOCKS: usize = 1 << 16;
+
+/// The index rows a read of a window needs for its sealed hours, read once
+/// (in the plan's transaction, as of index version `version`) instead of
+/// per hour: each hour's `hours` row and, for a token, the location of its
+/// blocks. Used only while `PRAGMA data_version` still equals `version`, so
+/// it gives exactly what the per-hour queries would; any change of the index
+/// sends the read back to them.
+/// Where table `blocks` is in the index file, as of index version `version`.
+pub(crate) struct Tree {
+    pub(crate) version: i64,
+    root: u32,
+    page_size: u64,
+}
+
+impl Tree {
+    pub(crate) fn read(db: &Connection, version: i64) -> Result<Option<Tree>> {
+        let root: Option<u32> = db
+            .prepare_cached(
+                "SELECT rootpage FROM sqlite_schema WHERE name='blocks' AND type='table'",
+            )?
+            .query_row([], |r| r.get(0))
+            .optional()?;
+        let page_size: u64 = db
+            .prepare_cached("PRAGMA page_size")?
+            .query_row([], |r| r.get(0))?;
+        Ok(root.map(|root| Tree {
+            version,
+            root,
+            page_size,
+        }))
+    }
+
+    /// Reads the `blocks` pages that lookups of `(hour, id)` keys visit (a
+    /// hint: errors ignored).
+    fn prefetch(&self, index: &File, keys: &[(i64, i64)]) {
+        let _ = token_history::btree::prefetch(index, self.page_size, self.root, keys);
+    }
+}
+
+pub(crate) struct WindowPlan {
+    version: i64,
+    id: u32,
+    wallet: bool,
+    /// Sealed hours planned (the next plan of the read plans twice as many).
+    span: usize,
+    /// Hours planned: `first..=last`.
+    first: i64,
+    last: i64,
+    /// `hours` row of each planned hour (absent: not stored).
+    rows: BTreeMap<i64, HourRow>,
+    /// A token's blocks of each planned hour, by id. An hour missing here
+    /// (a block without its row) is read the per-hour way.
+    blocks: HashMap<i64, Vec<BlockLoc>>,
+    /// A token's block ids of each planned hour whose locations are still to
+    /// be read ([`WindowPlan::locate`]).
+    pending: Vec<(i64, BTreeSet<u32>)>,
+    /// When the block cap ended this plan before its hours: the first
+    /// planned hour (a plan from it or later is cut the same way or sooner).
+    capped: Option<i64>,
+}
+
+impl WindowPlan {
+    /// Whether this plan is the one of `(version, id, wallet)` and covers `hour`.
+    pub(crate) fn covers(&self, version: i64, id: u32, wallet: bool, hour: i64) -> bool {
+        (self.version, self.id, self.wallet) == (version, id, wallet)
+            && (self.first..=self.last).contains(&hour)
+    }
+
+    /// Whether a read of `(version, id, wallet)` from `hour` goes on with
+    /// this plan's read (the next plan of it plans more hours).
+    pub(crate) fn continued(&self, version: i64, id: u32, wallet: bool, hour: i64) -> bool {
+        (self.version, self.id, self.wallet) == (version, id, wallet) && hour >= self.first
+    }
+
+    /// Whether this plan holds, from `hour`, `hours` planned hours or every
+    /// hour up to `end`, or as many as its block cap let it hold (a plan of
+    /// the same read from `hour` would hold no more).
+    pub(crate) fn reaches(&self, hour: i64, hours: usize, end: i64) -> bool {
+        self.last >= end
+            || self.capped.is_some_and(|from| from <= hour)
+            || if self.wallet {
+                self.rows.range(hour..).count() >= hours
+            } else {
+                self.blocks.keys().filter(|&&h| h >= hour).count() >= hours
+            }
+    }
+
+    pub(crate) fn span(&self) -> usize {
+        self.span
+    }
+
+    /// Plans hours `scan.0..=scan.1`, whose sealed hours are `hours`
+    /// (ascending), as of `version`: for a token, the ids of its blocks of
+    /// each hour (its postings, already read), up to [`PLANNED_BLOCKS`]
+    /// blocks. Inside the caller's read transaction; the hours' rows and the
+    /// blocks' locations are read after it, by [`WindowPlan::locate`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn read(
+        version: i64,
+        id: u32,
+        wallet: bool,
+        scan: (i64, i64),
+        hours: &[i64],
+        postings: Option<&TokenPostings>,
+        cap: usize,
+    ) -> Result<Option<WindowPlan>> {
+        if hours.is_empty() {
+            return Ok(None);
+        }
+        let (first, end) = scan;
+        let mut last = end;
+        // A token's block ids of each planned hour (its postings).
+        let mut per_hour: Vec<(i64, BTreeSet<u32>)> = Vec::new();
+        let mut planned = 0;
+        let mut capped = None;
+        if !wallet {
+            let postings = postings.context("token postings")?;
+            for &h in hours {
+                let Some(ids) = postings.of(version, id, h) else {
+                    // Not covered by these postings: the per-hour way.
+                    last = h - 1;
+                    break;
+                };
+                if planned > 0 && planned + ids.len() > cap {
+                    last = h - 1;
+                    capped = per_hour.first().map(|p| p.0);
+                    break;
+                }
+                planned += ids.len();
+                per_hour.push((h, ids));
+            }
+        }
+        Ok(Some(WindowPlan {
+            version,
+            id,
+            wallet,
+            span: hours.len(),
+            first,
+            last,
+            rows: BTreeMap::new(),
+            blocks: HashMap::new(),
+            pending: per_hour,
+            capped,
+        }))
+    }
+
+    /// Reads what [`WindowPlan::read`] planned: first the `blocks` B-tree
+    /// pages the lookups of a token's blocks visit (`tree`, a hint, outside
+    /// any transaction: a cold walk does not hold the index's read lock),
+    /// then, in a short read transaction of its own, the hours' rows (one
+    /// query) and the blocks' locations (one query), used only if the index
+    /// is still at the plan's version (`false` otherwise: the plan is stale
+    /// and must be dropped).
+    pub(crate) fn locate(&mut self, db: &Connection, tree: Option<(&File, &Tree)>) -> Result<bool> {
+        let per_hour = std::mem::take(&mut self.pending);
+        let planned: usize = per_hour.iter().map(|(_, ids)| ids.len()).sum();
+        if planned > 0
+            && let Some((index, tree)) = tree
+        {
+            let keys: Vec<(i64, i64)> = per_hour
+                .iter()
+                .flat_map(|(h, ids)| ids.iter().map(move |&b| (*h, b as i64)))
+                .collect();
+            tree.prefetch(index, &keys);
+        }
+        let t0 = std::time::Instant::now();
+        let tx = db.unchecked_transaction()?;
+        if data_version(&tx)? != self.version {
+            return Ok(false);
+        }
+        let (first, end) = (self.first, self.last.max(self.first));
+        let rows = &mut self.rows;
+        {
+            let mut st = tx.prepare_cached(
+                "SELECT hour,name,rows,blocks,data_bytes,sig_bytes,receipt,blocks_file FROM hours WHERE hour>=?1 AND hour<=?2",
+            )?;
+            let mut q = st.query(params![first, end])?;
+            while let Some(r) = q.next()? {
+                rows.insert(
+                    r.get::<_, i64>(0)?,
+                    HourRow {
+                        name: r.get(1)?,
+                        rows: r.get(2)?,
+                        blocks: r.get(3)?,
+                        data_bytes: r.get(4)?,
+                        sig_bytes: r.get(5)?,
+                        receipt: r.get(6)?,
+                        blocks_file: r.get(7)?,
+                    },
+                );
+            }
+        }
+        let keys = format!(
+            "[{}]",
+            per_hour
+                .iter()
+                .flat_map(|(h, ids)| ids.iter().map(move |&b| ((h << 32) | b as i64).to_string()))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        let mut found: HashMap<(i64, u32), BlockLoc> = HashMap::with_capacity(planned);
+        if planned > 0 {
+            let mut st = tx.prepare_cached(
+                "SELECT j.value,b.offset,b.length,b.rows,b.row_start FROM json_each(?1) AS j \
+                 CROSS JOIN blocks AS b ON b.hour=(j.value>>32) AND b.id=(j.value&4294967295)",
+            )?;
+            let mut q = st.query([keys])?;
+            while let Some(r) = q.next()? {
+                let key: i64 = r.get(0)?;
+                let (h, b) = (key >> 32, (key & 0xffff_ffff) as u32);
+                found.insert(
+                    (h, b),
+                    BlockLoc {
+                        id: b,
+                        offset: r.get(1)?,
+                        length: r.get(2)?,
+                        rows: r.get(3)?,
+                        row_start: r.get(4)?,
+                    },
+                );
+            }
+        }
+        tx.commit()?;
+        crate::profile::tx(t0);
+        // An hour without its row is not stored: read as such, not planned.
+        for (h, ids) in per_hour
+            .into_iter()
+            .filter(|(h, _)| self.rows.contains_key(h))
+        {
+            // In id order, as `token_plan` reads them.
+            let locs: Option<Vec<BlockLoc>> = ids.iter().map(|&b| found.remove(&(h, b))).collect();
+            if let Some(locs) = locs {
+                self.blocks.insert(h, locs);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The planned row and blocks of a token's `hour`, as [`token_plan`] would
+    /// read them as of the plan's version (`Some(None)`: not stored); `None`
+    /// when this plan cannot tell (another version, scope or hour).
+    fn token_hour(
+        &self,
+        version: Option<i64>,
+        id: u32,
+        hour: i64,
+    ) -> Option<Option<(HourRow, Vec<BlockPlan>)>> {
+        if version.is_none_or(|v| !self.covers(v, id, false, hour)) {
+            return None;
+        }
+        let Some(row) = self.rows.get(&hour) else {
+            return Some(None);
+        };
+        let blocks = self.blocks.get(&hour)?;
+        let plans = blocks
+            .iter()
+            .map(|loc| BlockPlan {
+                loc: loc.clone(),
+                positions: None,
+            })
+            .collect();
+        Some(Some((row.clone(), plans)))
+    }
+
+    /// The planned row of a wallet's `hour` (`Some(None)`: not stored).
+    fn wallet_hour(&self, version: Option<i64>, id: u32, hour: i64) -> Option<Option<HourRow>> {
+        if version.is_none_or(|v| !self.covers(v, id, true, hour)) {
+            return None;
+        }
+        Some(self.rows.get(&hour).cloned())
+    }
+
+    /// The planned hours of a token after `after` up to `end`, in order,
+    /// with their row, blocks and signature width (read-ahead).
+    pub(crate) fn token_hours_after(
+        &self,
+        version: Option<i64>,
+        id: u32,
+        after: i64,
+        end: i64,
+    ) -> impl Iterator<Item = (i64, &HourRow, &[BlockLoc], usize)> {
+        let from = after.saturating_add(1);
+        let ok = version == Some(self.version) && self.id == id && !self.wallet && from <= end;
+        // An empty range when there is nothing after `after` (no inverted range).
+        self.rows
+            .range(from..=end.max(from))
+            .filter(move |_| ok)
+            .filter_map(|(&h, row)| {
+                let blocks = self.blocks.get(&h)?;
+                Some((h, row, blocks.as_slice(), width(row.rows, row.sig_bytes)?))
+            })
+    }
+
+    /// The planned row of a wallet's `hour` (read-ahead).
+    pub(crate) fn wallet_row(
+        &self,
+        version: Option<i64>,
+        id: u32,
+        hour: i64,
+    ) -> Option<Option<&HourRow>> {
+        (version == Some(self.version)
+            && self.id == id
+            && self.wallet
+            && (self.first..=self.last).contains(&hour))
+        .then(|| self.rows.get(&hour))
+    }
+
+    /// Whether the index is still at the plan's version (no commit since).
+    fn current(&self, db: &Connection) -> Result<bool> {
+        Ok(data_version(db)? == self.version)
+    }
+}
+
+fn data_version(db: &Connection) -> Result<i64> {
+    Ok(db
+        .prepare_cached("PRAGMA data_version")?
+        .query_row([], |r| r.get(0))?)
+}
+
 /// A token's blocks of one hour, planned in one short read transaction; the
 /// postings come from `cached` when the index did not change since.
 fn token_plan(
@@ -110,6 +439,7 @@ fn token_plan(
     id: u32,
     cached: Option<&TokenPostings>,
 ) -> Result<Option<(HourRow, Vec<BlockPlan>)>> {
+    let _timer = crate::profile::TxTimer::start();
     let tx = db.unchecked_transaction()?;
     let Some(row) = hour_row(&tx, hour)? else {
         return Ok(None);
@@ -121,9 +451,10 @@ fn token_plan(
         ids = known;
     } else {
         // The hour's row, or the whole day of an older index.
-        let mut st = tx.prepare_cached(
-            "SELECT blocks FROM token_days WHERE mint=?1 AND day=?2 AND hod IN (-1, ?3)",
-        )?;
+        let mut st = tx.prepare_cached(&format!(
+            "SELECT blocks FROM {} WHERE mint=?1 AND day=?2 AND hod IN (-1, ?3)",
+            TokenLayout::of(&tx)?.blocks()
+        ))?;
         let mut q = st.query(params![id, day, hod as i64])?;
         while let Some(r) = q.next()? {
             for e in parse_entries(&r.get::<_, Vec<u8>>(0)?, 4)? {
@@ -170,20 +501,50 @@ pub(crate) fn hour(
     let Some(id) = id else {
         return Ok(Some(Scan::new(t)));
     };
+    crate::profile::hour();
     if t.wallet {
         return wallet_hour(c, dir, t, hour, id, external);
     }
-    for _ in 0..ATTEMPTS {
+    // Attempt 0 takes the window's plan, valid while the index is at its
+    // version; the others (or when it cannot tell) plan the hour alone.
+    for attempt in 0..=ATTEMPTS {
         let t0 = std::time::Instant::now();
-        let Some((row, blocks)) = token_plan(&c.store.db, hour, id, c.postings.as_ref())? else {
+        let window = if attempt == 0 {
+            match c.window.as_ref() {
+                Some(w) => Some(w),
+                None => continue,
+            }
+        } else {
+            None
+        };
+        let planned = match window {
+            Some(w) => match w.token_hour(c.version, id, hour) {
+                Some(p) => p,
+                None => continue,
+            },
+            None => token_plan(&c.store.db, hour, id, c.postings.as_ref())?,
+        };
+        let Some((row, blocks)) = planned else {
+            if let Some(w) = window
+                && !w.current(&c.store.db)?
+            {
+                continue;
+            }
             return Ok(None);
         };
         crate::profile::add(2, t0);
         let t0 = std::time::Instant::now();
+        crate::test_hooks::before_open(dir, hour);
         let Some(files) = open_files(dir, t, &row)? else {
             continue;
         };
-        if hour_row(&c.store.db, hour)?.as_ref() != Some(&row) {
+        // The files opened are the planned revision's when the index did not
+        // change since the plan, or the hour's row did not.
+        let same = match window {
+            Some(w) => w.current(&c.store.db)?,
+            None => hour_row(&c.store.db, hour)?.as_ref() == Some(&row),
+        };
+        if !same {
             continue;
         }
         crate::profile::add(3, t0);
@@ -225,8 +586,11 @@ fn open_files(dir: &Path, t: &Target, row: &HourRow) -> Result<Option<(File, Opt
     Ok(open("sigs.bin")?.map(|s| (blocks, Some(s))))
 }
 
-/// Locations of blocks `ids` of an hour, in one read transaction.
-fn block_locs(db: &Connection, hour: i64, ids: &[u32]) -> Result<Vec<BlockLoc>> {
+/// Locations of blocks `ids` of an hour, in one read transaction. `None`
+/// when a block has no row: the hour row was read in another transaction,
+/// and the hour was removed (or sealed again) since; the caller reads the
+/// hour again (an error here was a `history_unavailable` under a repair).
+fn block_locs(db: &Connection, hour: i64, ids: &[u32]) -> Result<Option<Vec<BlockLoc>>> {
     let tx = db.unchecked_transaction()?;
     let mut out = Vec::with_capacity(ids.len());
     {
@@ -234,19 +598,61 @@ fn block_locs(db: &Connection, hour: i64, ids: &[u32]) -> Result<Vec<BlockLoc>> 
             "SELECT offset,length,rows,row_start FROM blocks WHERE hour=?1 AND id=?2",
         )?;
         for &id in ids {
-            out.push(st.query_row(params![hour, id], |r| {
-                Ok(BlockLoc {
-                    id,
-                    offset: r.get(0)?,
-                    length: r.get(1)?,
-                    rows: r.get(2)?,
-                    row_start: r.get(3)?,
+            let loc = st
+                .query_row(params![hour, id], |r| {
+                    Ok(BlockLoc {
+                        id,
+                        offset: r.get(0)?,
+                        length: r.get(1)?,
+                        rows: r.get(2)?,
+                        row_start: r.get(3)?,
+                    })
                 })
-            })?);
+                .optional()?;
+            let Some(loc) = loc else {
+                return Ok(None);
+            };
+            out.push(loc);
         }
     }
     tx.commit()?;
-    Ok(out)
+    Ok(Some(out))
+}
+
+/// [`block_locs`] in one statement (`ids` sorted): `None` when a block has
+/// no row (the per-hour way then fails as before).
+fn block_locs_one(c: &crate::Conn, hour: i64, ids: &[u32]) -> Result<Option<Vec<BlockLoc>>> {
+    let db = &c.store.db;
+    if let (Some(index), Some(tree)) = (&c.index, &c.tree)
+        && Some(tree.version) == c.version
+    {
+        let keys: Vec<(i64, i64)> = ids.iter().map(|&b| (hour, b as i64)).collect();
+        tree.prefetch(index, &keys);
+    }
+    let keys = format!(
+        "[{}]",
+        ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+    );
+    let mut st = db.prepare_cached(
+        "SELECT j.value,b.offset,b.length,b.rows,b.row_start FROM json_each(?2) AS j \
+         CROSS JOIN blocks AS b ON b.hour=?1 AND b.id=j.value",
+    )?;
+    let mut found: HashMap<u32, BlockLoc> = HashMap::with_capacity(ids.len());
+    let mut q = st.query(params![hour, keys])?;
+    while let Some(r) = q.next()? {
+        let id: u32 = r.get(0)?;
+        found.insert(
+            id,
+            BlockLoc {
+                id,
+                offset: r.get(1)?,
+                length: r.get(2)?,
+                rows: r.get(3)?,
+                row_start: r.get(4)?,
+            },
+        );
+    }
+    Ok(ids.iter().map(|id| found.remove(id)).collect())
 }
 
 /// The current `wallets.t2` of an hour row: `None` when missing or stale.
@@ -270,12 +676,49 @@ fn wallet_hour(
     id: u32,
     external: &mut HashMap<u32, String>,
 ) -> Result<Option<Scan>> {
-    for _ in 0..ATTEMPTS {
+    // Attempt 0 takes the window's plan (see `hour`).
+    for attempt in 0..=ATTEMPTS {
         let t0 = std::time::Instant::now();
-        let Some(row) = hour_row(&c.store.db, hour)? else {
+        let window = if attempt == 0 {
+            match c.window.as_ref() {
+                Some(w) => Some(w),
+                None => continue,
+            }
+        } else {
+            None
+        };
+        // The planned row stands for a fresh read of it while the index is
+        // at the plan's version: checked now, as the per-hour way reads it now
+        // (an hour where the wallet did not trade returns before any recheck).
+        // With the plan, the `PRAGMA data_version` read after it (the
+        // planned row is current as of it): the day index's epoch check
+        // reuses it instead of reading it again.
+        let (planned, version) = match window {
+            Some(w) => {
+                let Some(p) = w.wallet_hour(c.version, id, hour) else {
+                    continue;
+                };
+                let v = data_version(&c.store.db)?;
+                if v != w.version {
+                    continue;
+                }
+                (p, Some(v))
+            }
+            None => (hour_row(&c.store.db, hour)?, None),
+        };
+        let Some(row) = planned else {
             return Ok(None);
         };
         let w = width(row.rows, row.sig_bytes).context("signature width")?;
+        // The day's wallet index, current for this revision of the hour,
+        // says the wallet has no entry: what the lookup below would find.
+        let last_hour = (t.until - 1).div_euclid(crate::HOUR) + 1;
+        if c.days
+            .absent(&c.store.db, dir, hour, last_hour, id, &row, version)
+        {
+            crate::profile::day_skip();
+            return Ok(Some(Scan::new(t)));
+        }
         crate::profile::add(2, t0);
         let t0 = std::time::Instant::now();
         let Some(wf) = wallet_file_of(dir, &row)? else {
@@ -302,15 +745,31 @@ fn wallet_hour(
         let copy = p.copy.is_some();
         // Row numbers of the copies (`with_order`, `with_tx`) come from the blocks too.
         let need_blocks = !copy || (t.with_signatures && w > 0) || t.order || t.tx;
-        let locs = if need_blocks {
-            block_locs(&c.store.db, hour, &ids)?
-        } else {
-            Vec::new()
+        if need_blocks && window.is_none() {
+            crate::test_hooks::before_blocks(dir, hour);
+        }
+        let locs = match (need_blocks, window) {
+            (false, _) => Vec::new(),
+            // One statement; a block without its row is left to the per-hour way.
+            (true, Some(_)) => match block_locs_one(c, hour, &ids)? {
+                Some(locs) => locs,
+                None => continue,
+            },
+            // Read in another transaction than the row: changed since, read again.
+            (true, None) => match block_locs(&c.store.db, hour, &ids)? {
+                Some(locs) => locs,
+                None => continue,
+            },
         };
+        crate::test_hooks::before_open(dir, hour);
         let Some((blocks_file, sigs)) = open_files(dir, t, &row)? else {
             continue;
         };
-        if hour_row(&c.store.db, hour)?.as_ref() != Some(&row) {
+        let same = match window {
+            Some(w) => w.current(&c.store.db)?,
+            None => hour_row(&c.store.db, hour)?.as_ref() == Some(&row),
+        };
+        if !same {
             continue;
         }
         crate::profile::add(3, t0);
@@ -434,6 +893,9 @@ fn resolve(
     ids: &mut Vec<u32>,
     external: &mut HashMap<u32, String>,
 ) -> Result<()> {
+    if crate::flat::enabled() {
+        return crate::flat::resolve(store, ids, external);
+    }
     ids.retain(|e| !external.contains_key(e));
     if !ids.is_empty() {
         external.extend(store.addresses(ids)?);
@@ -477,6 +939,8 @@ fn cached<'a>(
 enum Shape<'a> {
     Projected(packed2::Projection<'a>, Vec<u32>),
     Sparse,
+    /// Read into columns (`crate::flat`), when it takes that path.
+    Flat(Box<crate::flat::Flat<'a>>),
 }
 
 /// Projects `raw`, adding the global ids it needs to `external`.
@@ -486,6 +950,21 @@ fn shape<'a>(
     t: &Target,
     external: &mut Vec<u32>,
 ) -> Result<Shape<'a>> {
+    let flat = crate::flat::enabled();
+    if flat {
+        let t0 = std::time::Instant::now();
+        let f = crate::flat::Flat::decode(raw, positions, t.market);
+        crate::profile::add(6, t0);
+        if let Some(f) = f {
+            crate::flat::counted(crate::flat::Decoded::Flat);
+            crate::profile::bump(11, 1);
+            f.external(external);
+            return Ok(Shape::Flat(Box::new(f)));
+        }
+        crate::profile::bump(12, 1);
+    }
+    use crate::flat::Decoded::{Fallback, Tree};
+    crate::flat::counted(if flat { Fallback } else { Tree });
     let t0 = std::time::Instant::now();
     let projected = packed2::project(raw, positions, row::row_spec(t.market));
     crate::profile::add(6, t0);
@@ -635,6 +1114,15 @@ fn read(
                         .collect::<Result<Vec<Value>>>()?;
                     let rows = |pos: u32| row::from_value(&values[pos as usize]);
                     select(t, hour, b, &rows, &|_| None, scan)?;
+                }
+                Shape::Flat(f) => {
+                    let t0 = std::time::Instant::now();
+                    let w = f.words(external)?;
+                    crate::profile::add(7, t0);
+                    let t0 = std::time::Instant::now();
+                    let (at, positions) = ((loc.id, loc.rows), b.positions.as_deref());
+                    crate::flat::select(t, hour, at, positions, &f, &w, &sig, scan)?;
+                    crate::profile::add(8, t0);
                 }
             }
         }
@@ -795,6 +1283,21 @@ fn copied(
                         scan.row(t, hour, &r, e, sig_of.as_ref().map(|s| s.get(i)))?;
                         i += 1;
                     }
+                }
+                Shape::Flat(f) => {
+                    let t0 = std::time::Instant::now();
+                    let w = f.words(external)?;
+                    crate::profile::add(7, t0);
+                    let t0 = std::time::Instant::now();
+                    let mut memo = crate::batch::Memo::new(&f, &w, t.key)?;
+                    for &(_, pos) in *group {
+                        let j = f.object(pos)?;
+                        ensure!(memo.trades_of(&f, j), "wallets.t2 copy of another wallet");
+                        let (e, s) = (p.entries[keep[i]], sig_of.as_ref().map(|s| s.get(i)));
+                        scan.flat_row(t, hour, &f, &w, &mut memo, j, e, s)?;
+                        i += 1;
+                    }
+                    crate::profile::add(8, t0);
                 }
             }
         }

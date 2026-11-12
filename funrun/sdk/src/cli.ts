@@ -31,7 +31,7 @@ import {
   type ClientError,
 } from "./errors.js";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 
 const print = (value: unknown) => Console.log(JSON.stringify(value, null, 2));
 
@@ -184,11 +184,11 @@ const exportCommand = Command.make(
     ),
     refresh: flag(
       "refresh",
-      "Download every hour again (a finished export only re-downloads the hours that were open or not sealed)",
+      "Download every hour again (a finished export only re-downloads the hours that were open or not sealed, or exported by an older version)",
     ),
     totals: optionalString(
       "totals",
-      "Also save /v1/tokens/{mint}/totals of this mint",
+      "Also save the totals of this mint (ctx.data.tokenTotals, tokenInfo)",
     ),
     quote: optionalString("quote", "Quote mint of --totals"),
     "volume-search": optionalString(
@@ -306,7 +306,9 @@ const devCommand = Command.make(
     since: optionalString("since", "Replay start"),
     until: optionalString("until", "Replay end"),
     "events-per-delivery": Flag.Int("events-per-delivery").pipe(
-      Flag.withDescription("Events per replayed delivery (1 to 32, default 1)"),
+      Flag.withDescription(
+        "Events per replayed delivery (1 to 32, default 32; interval triggers: 1)",
+      ),
       Flag.optional,
     ),
     quiet: flag("quiet", "Do not print logs and emits as they happen"),

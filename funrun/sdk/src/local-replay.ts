@@ -1,8 +1,6 @@
 /**
  * Subscription replays from exported history, with the rules of the
- * service's replays (feat/functions-replay: `crates/funrun/src/replay.rs`,
- * `events::classify_market`, `windows::VolumeWindows`; docs/FUNCTIONS.md,
- * "Rejouer l'historique"), so that a local replay and a hosted one deliver
+ * service's replays, so that a local replay and a hosted one deliver
  * the same events:
  *
  * - order: hour file by hour file; within an hour, chain order
@@ -18,10 +16,10 @@
  *   only once observed entirely, from 30 s after the start or a gap);
  *   `signalEligible` is always `true`, as in replays; trades a window
  *   cannot judge yet give one `window_not_observed` gap per run, as
- *   `events::classify_page` (a run ends at a fire, a quiet trade, a gap or
+ *   the service (a run ends at a fire, a quiet trade, a gap or
  *   the end of a source page of {@link SOURCE_PAGE} items).
  *
- * The rules are reproduced, not shared: the service's are in Rust. What a
+ * The rules are reproduced, not shared with the service. What a
  * history column cannot give is listed in {@link MISSING_OPERATION_FIELDS}.
  */
 import { readFileSync } from "node:fs";
@@ -46,17 +44,17 @@ import {
   type Subscription,
 } from "./sdk.js";
 
-/** `windows::LAG_MS`: the first 30 s after coverage starts are not trusted. */
+/** The first 30 s after coverage starts are not trusted (as the service). */
 export const LAG_MS = 30_000;
 /** Events per delivery, as `delivery_batch` of the service. */
 export const DELIVERY_BATCH = 32;
-/** Largest `batchSize` of a replay (`replay::MAX_BATCH` of the service). */
+/** Largest `batchSize` of a replay of the service. */
 export const REPLAY_MAX_BATCH = 1000;
-/** History items per source page of the service (`ReplayLimits::page`). */
+/** History items per source page of the service's replays. */
 export const SOURCE_PAGE = 500;
 
 /**
- * Fields of the live operation JSON (`query::operation`) that exported
+ * Fields of the live operation JSON that exported
  * columns do not hold: absent from replayed operations.
  */
 export const MISSING_OPERATION_FIELDS = [
@@ -89,7 +87,7 @@ const POOL_KINDS = new Map<number, string>(
     .map(([k, v]) => [v as number, k]),
 );
 
-/** Decimal string of a raw amount (`query::dec_text`). */
+/** Decimal string of a raw amount, as the live JSON writes it. */
 export function formatRaw(raw: bigint, decimals: number): string {
   if (decimals === 0) return raw.toString();
   const s = raw.toString().padStart(decimals + 1, "0");
@@ -158,7 +156,7 @@ export function operationOf(b: HourBatch, i: number): Record<string, unknown> {
   };
 }
 
-/** A `withEvents` row as the live pool event (`query::pool_event`). */
+/** A `withEvents` row as the live pool event. */
 function poolEventOf(
   b: HourBatch,
   i: number,
@@ -167,7 +165,10 @@ function poolEventOf(
   const m = b.market!;
   const flags = m.flags[i]!;
   const reserves = (flags & MarketFlag.reserves) !== 0;
-  const virtual = (flags & MarketFlag.virtualReserves) !== 0;
+  // Each side alone, as the hosted pool events (`batchOf` gives the one-side
+  // bits to older files).
+  const vToken = (flags & MarketFlag.virtualTokenReserve) !== 0;
+  const vQuote = (flags & MarketFlag.virtualQuoteReserve) !== 0;
   const op = operationOf(b, i);
   return {
     ...op,
@@ -178,10 +179,10 @@ function poolEventOf(
     market: {
       tokenReserveRaw: reserves ? m.tokenReserve[i]!.toString() : null,
       quoteReserveRaw: reserves ? m.quoteReserve[i]!.toString() : null,
-      virtualTokenReserveRaw: virtual
+      virtualTokenReserveRaw: vToken
         ? m.virtualTokenReserve[i]!.toString()
         : null,
-      virtualQuoteReserveRaw: virtual
+      virtualQuoteReserveRaw: vQuote
         ? m.virtualQuoteReserve[i]!.toString()
         : null,
       signer: addressAt(b, m.signer[i]),
@@ -225,7 +226,7 @@ function hourRows(b: HourBatch, since: number, until: number): number[] {
   });
 }
 
-/** `windows::VolumeWindows` for one replay (no pruning: a replay is bounded). */
+/** The service's volume windows, for one replay (no pruning: a replay is bounded). */
 class Windows {
   #covered: number | null = null;
   #series = new Map<
@@ -302,7 +303,7 @@ export function replayEvents(
   const windows =
     t.kind === "volume" && t.windowMs !== undefined ? new Windows() : null;
   // The last item read (seq, time) and the run of trades whose window was
-  // not observed (`events::classify_page`, `close_run`).
+  // not observed, as the service tracks them.
   let lastItem: { seq: number; time: number } | null = null;
   let run: { first: number; missed: number } | null = null;
   const closeRun = () => {

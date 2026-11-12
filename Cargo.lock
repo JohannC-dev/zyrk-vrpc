@@ -621,6 +621,7 @@ dependencies = [
  "async-trait",
  "axum",
  "bs58",
+ "funrun",
  "funrun-proto",
  "futures-util",
  "history-columns",

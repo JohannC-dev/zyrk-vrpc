@@ -323,7 +323,9 @@ pub fn sample_batch(hour: i64, rows: usize, trader: &str, mint: &str) -> HourBat
             creator_fee_recipient: vec![-1; rows],
             signer: vec![1; rows],
             priority_fee_raw: vec![21_004; rows],
-            flags: (0..rows).map(|i| 3 | if i == 0 { 32 } else { 0 }).collect(),
+            flags: (0..rows)
+                .map(|i| 3 | 1024 | 2048 | if i == 0 { 32 } else { 0 })
+                .collect(),
             event: vec![0; rows],
         }),
         // One trade per slot; the last one's order is not known.

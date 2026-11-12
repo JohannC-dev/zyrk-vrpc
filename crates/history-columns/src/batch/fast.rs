@@ -1,0 +1,589 @@
+//! [`Scan::row`] of a row of a flat frame (`crate::flat`), straight from its
+//! columns: no [`Row`](crate::row::Row), strings compared and looked up in
+//! the batch dictionary once per frame word, numbers converted without
+//! allocating. Same steps, in the same order, as `Scan::row` (token and
+//! wallet scopes), `Row::rejected_of`, `Row::ops`, `Row::ctx`, `Scan::push`
+//! and `Scan::market`; the rows it does not cover (a create, a fee
+//! distribution, an event read `with_events`) take `Scan::row` of their
+//! `Row`.
+use super::{Entry, Market, Scan, virtual_flags};
+use crate::{
+    Target,
+    flat::{Flat, Unresolved, Val, Words},
+    row,
+};
+use anyhow::{Result, ensure};
+use funrun_proto::columns::{NO_TX_ID, market_flags as mf, tx_flags};
+use token_history::{
+    order as chain,
+    serve::ops::{SOL_MINT, USDC_MINT},
+    tx::{self as txs, RowTx},
+};
+
+const PUMP: u16 = 1;
+const PUMP_AMM: u16 = 1 << 1;
+const BUY: u16 = 1 << 2;
+const SELL: u16 = 1 << 3;
+const CREATE: u16 = 1 << 4;
+const FEES: u16 = 1 << 5;
+const EVENT: u16 = 1 << 6;
+const KEY: u16 = 1 << 7;
+const SOL: u16 = 1 << 8;
+const USDC: u16 = 1 << 9;
+const NONE: u32 = u32::MAX;
+
+/// What the rows of one frame need of its words: what each text is, and its
+/// index in the batch dictionary once looked up.
+pub(crate) struct Memo {
+    class: Vec<u16>,
+    address: Vec<u32>,
+    ops: Vec<FastOp>,
+}
+
+impl Memo {
+    pub(crate) fn new(f: &Flat, w: &Words, key: &str) -> Result<Memo> {
+        let mut class = vec![0u16; f.word_count()];
+        for &id in f.used() {
+            let s = w.text(id)?;
+            let mut c = match s {
+                "pump" => PUMP,
+                "pump-amm" => PUMP_AMM,
+                "buy" => BUY,
+                "sell" => SELL,
+                "create" => CREATE,
+                "distributeFees" => FEES,
+                SOL_MINT => SOL,
+                USDC_MINT => USDC,
+                _ => 0,
+            };
+            if mf::event_kind(s).is_some() {
+                c |= EVENT;
+            }
+            if s == key {
+                c |= KEY;
+            }
+            class[id as usize] = c;
+        }
+        Ok(Memo {
+            address: vec![NONE; class.len()],
+            class,
+            ops: Vec::new(),
+        })
+    }
+    #[inline]
+    fn class(&self, v: Val) -> u16 {
+        match v {
+            Val::Word(id) => self.class[id as usize],
+            _ => 0,
+        }
+    }
+
+    /// The key is the trader of `op`.
+    #[inline]
+    fn mine(&self, op: &FastOp) -> bool {
+        op.trader
+            .is_some_and(|id| self.class[id as usize] & KEY != 0)
+    }
+
+    /// `Row::trades_of` the key: a create it signed, or one of its buy or
+    /// sell operations.
+    pub(crate) fn trades_of(&self, f: &Flat, j: usize) -> bool {
+        if self.class(f.get(row::ACTION, j)) & CREATE != 0
+            && self.class(f.get(row::TX_SIGNER, j)) & KEY != 0
+        {
+            return true;
+        }
+        f.breakdown(j).is_some_and(|mut e| {
+            e.any(|e| match f.element(e) {
+                Val::Obj(k) => {
+                    self.class(f.op(k, 1)) & KEY != 0 && self.class(f.op(k, 0)) & (BUY | SELL) != 0
+                }
+                _ => false,
+            })
+        })
+    }
+}
+
+/// `NormOp`, with the trader as a word.
+#[derive(Clone, Copy)]
+struct FastOp {
+    op_index: u32,
+    side: u8,
+    trader: Option<u32>,
+    token_raw: i64,
+    quote_raw: i64,
+    usd_micro: Option<i64>,
+}
+
+/// `pool_id` of a row: its word, or the protocol's name.
+#[derive(Clone, Copy)]
+enum PoolId {
+    Word(u32),
+    Name(&'static str),
+}
+
+/// `RowCtx` of a trade row (not a fee distribution), strings as words.
+struct FastCtx {
+    j: usize,
+    mint: u32,
+    pool_id: PoolId,
+    protocol: u8,
+    quote: u32,
+    decimals: u8,
+    quote_decimals: u8,
+    ts: i64,
+    slot: i64,
+    received: Option<i64>,
+    /// `price_sol`, `price_usd`, `quote_price_usd`, `price`: computed for
+    /// the first operation pushed.
+    prices: Option<[f64; 4]>,
+    signature: Option<u32>,
+    signer: Option<u32>,
+    ops_in_row: usize,
+}
+
+impl Scan {
+    /// [`Scan::row`] of object `j` of `f`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn flat_row(
+        &mut self,
+        t: &Target,
+        hour: i64,
+        f: &Flat,
+        w: &Words,
+        m: &mut Memo,
+        j: usize,
+        at: (u32, u32),
+        sidecar: Option<&[u8]>,
+    ) -> Result<()> {
+        let action = m.class(f.get(row::ACTION, j));
+        if action & (CREATE | FEES) != 0 || (t.events && action & EVENT != 0) {
+            crate::profile::bump(13, 1);
+            return self.row(t, hour, &f.row(j, w)?, at, sidecar);
+        }
+        let mut ops = std::mem::take(&mut m.ops);
+        let r = self.flat_trade_row(t, f, w, m, j, at, sidecar, &mut ops);
+        m.ops = ops;
+        r
+    }
+
+    /// [`Scan::row`] of a row that is neither a create nor a fee
+    /// distribution, nor an event read `with_events`.
+    #[allow(clippy::too_many_arguments)]
+    fn flat_trade_row(
+        &mut self,
+        t: &Target,
+        f: &Flat,
+        w: &Words,
+        m: &mut Memo,
+        j: usize,
+        at: (u32, u32),
+        sidecar: Option<&[u8]>,
+        ops: &mut Vec<FastOp>,
+    ) -> Result<()> {
+        let token = !t.wallet;
+        let ts = f.as_i64(f.get(row::TIMESTAMP, j));
+        // `Row::provider_line`: `_archiveLine` when present, even null.
+        let archive = f.get(row::ARCHIVE_LINE, j);
+        let line = f.as_u64(if matches!(archive, Val::Absent) {
+            f.get(row::LIVE_LINE, j)
+        } else {
+            archive
+        });
+        let elements = f.breakdown(j);
+        // `Row::ops` (pure), computed once: the context and the count of
+        // rejected operations, the normalized ones in `ops`.
+        let mut normalized = None;
+        if t.wallet
+            && let Some(elements) = elements.clone()
+        {
+            // `Row::rejected_of`: the wallet's buy/sell operations that
+            // normalization rejects.
+            ops.clear();
+            if let (Some(ts), Some(_)) = (ts, line) {
+                normalized = Some(normalize(f, w, m, j, ts, elements.clone(), ops)?);
+            }
+            for (i, e) in elements.enumerate() {
+                let Val::Obj(k) = f.element(e) else {
+                    continue;
+                };
+                if m.class(f.op(k, 1)) & KEY == 0
+                    || m.class(f.op(k, 0)) & (BUY | SELL) == 0
+                    || ops.iter().any(|o| o.op_index == i as u32)
+                {
+                    continue;
+                }
+                // `wallet_rejected(t, hour, ts - hour * HOUR)` as release
+                // builds compute it: the offset wraps and `hour * HOUR +
+                // offset` is `ts` again (no overflow panic in debug builds).
+                if ts.is_none_or(|ts| t.in_window(ts)) {
+                    self.wallet_skipped += 1;
+                    self.skipped_times.push(ts);
+                }
+            }
+        }
+        let rtx = if t.tx {
+            self.row_tx(at)?
+        } else {
+            self.live_tx = None;
+            RowTx::UNKNOWN
+        };
+        let Some(ts) = ts else {
+            if token {
+                self.token_skipped += 1;
+                self.skipped_times.push(None);
+            }
+            return Ok(());
+        };
+        if !t.in_window(ts) || (token && m.class(f.get(row::MINT, j)) & KEY == 0) {
+            return Ok(());
+        }
+        let Some(line) = line else {
+            if token {
+                self.token_skipped += 1;
+                self.skipped_times.push(Some(ts));
+            }
+            return Ok(());
+        };
+        // No breakdown array: no operation (not a create: no initial buy).
+        let Some(elements) = elements else {
+            return Ok(());
+        };
+        let (ctx, skipped) = match normalized {
+            Some(n) => n,
+            None => normalize(f, w, m, j, ts, elements, ops)?,
+        };
+        if token {
+            self.token_skipped += skipped as u64;
+            self.skipped_times
+                .extend(std::iter::repeat_n(Some(ts), skipped));
+        }
+        let Some(mut ctx) = ctx else {
+            return Ok(());
+        };
+        let wants_ops = ops.iter().any(|op| token || m.mine(op));
+        let order = if (t.order || t.tx) && wants_ops {
+            Some(self.row_order(at, ctx.slot)?)
+        } else {
+            None
+        };
+        for op in ops.iter() {
+            if t.wallet && !m.mine(op) {
+                continue;
+            }
+            let o = order.as_ref().map(|(o, time)| {
+                let e = o.event_of(op.op_index as usize);
+                (o.tx, e, *time, o.flags)
+            });
+            self.flat_push(t, line, &mut ctx, op, sidecar, f, w, m)?;
+            if let Some(last) = self.entries.last_mut()
+                && last.line == line
+                && last.op == op.op_index
+            {
+                if let Some(o) = o {
+                    last.order = o;
+                }
+                if t.tx {
+                    last.tx = txs::op_tx(
+                        &rtx,
+                        line,
+                        Some(op.op_index as usize),
+                        order.as_ref().map(|o| &o.0),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The batch index of word `id` (`Scan::address` once per frame word).
+    #[inline]
+    fn word_address(&mut self, id: u32, w: &Words, m: &mut Memo) -> Result<u32, Unresolved> {
+        let slot = &mut m.address[id as usize];
+        if *slot == NONE {
+            *slot = self.address(w.text(id)?);
+        }
+        Ok(*slot)
+    }
+
+    /// [`Scan::push`].
+    #[allow(clippy::too_many_arguments)]
+    fn flat_push(
+        &mut self,
+        t: &Target,
+        line: u64,
+        ctx: &mut FastCtx,
+        op: &FastOp,
+        sidecar: Option<&[u8]>,
+        f: &Flat,
+        w: &Words,
+        m: &mut Memo,
+    ) -> Result<()> {
+        if !t.accepts(op.side) {
+            return Ok(());
+        }
+        let signature = if self.with_signatures {
+            match sidecar
+                .filter(|s| s.len() == token_history::history::SIG && s.iter().any(|b| *b != 0))
+            {
+                Some(s) => {
+                    ensure!(ctx.signature.is_none(), "duplicate signature");
+                    Some(crate::b58::encode(s))
+                }
+                None => match ctx.signature {
+                    Some(id) => Some(w.text(id)?.to_owned()),
+                    None => None,
+                },
+            }
+        } else {
+            None
+        };
+        let [price_sol, price_usd, quote_price_usd, price] = match ctx.prices {
+            Some(p) => p,
+            None => {
+                let j = ctx.j;
+                let sol = f.get(row::PRICE_SOL, j);
+                let price_sol = f.price(sol, w)?;
+                let p = f.get(row::PRICE, j);
+                // The same value (often): the same number.
+                let price = if p == sol { price_sol } else { f.price(p, w)? };
+                *ctx.prices.insert([
+                    price_sol,
+                    f.price(f.get(row::PRICE_USD, j), w)?,
+                    f.price(f.get(row::QUOTE_PRICE_USD, j), w)?,
+                    price,
+                ])
+            }
+        };
+        // The batch dictionary in `Scan::push`'s order: mint, pool, trader,
+        // quote, then the market's addresses.
+        let mint = self.word_address(ctx.mint, w, m)?;
+        let pool = match ctx.pool_id {
+            PoolId::Word(id) => self.word_address(id, w, m)?,
+            PoolId::Name(s) => self.address(s),
+        };
+        let trader = match op.trader {
+            Some(id) => self.word_address(id, w, m)? as i32,
+            None => -1,
+        };
+        let quote = self.word_address(ctx.quote, w, m)?;
+        let market = match t.market {
+            true => Some(Box::new(self.flat_market(ctx, f, w, m)?)),
+            false => None,
+        };
+        let entry = Entry {
+            line,
+            op: op.op_index,
+            side: op.side,
+            protocol: ctx.protocol,
+            mint,
+            pool,
+            trader,
+            quote,
+            token_raw: op.token_raw as u64,
+            decimals: ctx.decimals,
+            quote_raw: op.quote_raw as u64,
+            quote_decimals: ctx.quote_decimals,
+            ts: ctx.ts,
+            slot: ctx.slot,
+            received: ctx.received,
+            price_sol,
+            price_usd,
+            quote_price_usd,
+            price,
+            usd_micro: op.usd_micro,
+            signature,
+            market,
+            order: (
+                chain::NO_TX,
+                chain::NO_EVENT,
+                f64::NAN,
+                chain::flags::UNKNOWN_NOT_COVERED,
+            ),
+            tx: (NO_TX_ID, u16::MAX, tx_flags::UNKNOWN),
+        };
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// [`Scan::market`].
+    fn flat_market(&mut self, ctx: &FastCtx, f: &Flat, w: &Words, m: &mut Memo) -> Result<Market> {
+        let x = |k: usize| f.get(row::FIELDS + 1 + k, ctx.j);
+        let pair = |a: Val, b: Val| -> Result<Option<(u64, u64)>, Unresolved> {
+            // `batch::pair`: the second only after the first.
+            let Some(a) = f.raw_units(a, ctx.decimals, w)? else {
+                return Ok(None);
+            };
+            Ok(f.raw_units(b, ctx.quote_decimals, w)?
+                .map(|b| (a as u64, b as u64)))
+        };
+        let reserves = pair(x(row::X_TOKENS), x(row::X_QUOTE))?;
+        let (vt, vq) = if ctx.protocol == 0 {
+            (row::X_V_TOKENS_CURVE, row::X_V_QUOTE_CURVE)
+        } else {
+            (row::X_V_TOKENS_POOL, row::X_V_QUOTE_POOL)
+        };
+        let virtual_token = f.raw_units(x(vt), ctx.decimals, w)?.map(|r| r as u64);
+        let virtual_quote = f.raw_units(x(vq), ctx.quote_decimals, w)?.map(|r| r as u64);
+        let mut flags = virtual_flags(virtual_token.is_some(), virtual_quote.is_some());
+        if reserves.is_some() {
+            flags |= mf::RESERVES;
+        }
+        if ctx.ops_in_row > 1 {
+            flags |= mf::MULTI_OP_ROW;
+        }
+        // Not a create (`CREATOR_INITIAL_BUY`): those take `Scan::row`.
+        if matches!(x(row::X_CASHBACK), Val::Bool(true)) {
+            flags |= mf::CASHBACK;
+        }
+        if matches!(x(row::X_MAYHEM), Val::Bool(true)) {
+            flags |= mf::MAYHEM;
+        }
+        let inverted = ctx.protocol == 1
+            && !matches!(x(row::X_V_TOKENS_POOL), Val::Absent)
+            && matches!(x(row::X_V_QUOTE_POOL), Val::Absent);
+        if inverted {
+            flags |= mf::INVERTED_POOL;
+        }
+        if w.text(ctx.mint)?.is_empty() {
+            flags |= mf::FEE_WITHOUT_TOKEN;
+        }
+        Ok(Market {
+            reserves,
+            virtual_token,
+            virtual_quote,
+            pool_fee_bps: f.bps(x(row::X_POOL_FEE), w)?,
+            route_fee_bps: f.bps(x(row::X_ROUTE_FEE), w)?,
+            holder_rewards_bps: f.bps(x(row::X_HOLDER_REWARDS), w)?,
+            creator_fee_recipient: match x(row::X_CREATOR_FEE) {
+                Val::Word(id) => self.word_address(id, w, m)? as i32,
+                _ => -1,
+            },
+            signer: match ctx.signer {
+                Some(id) => self.word_address(id, w, m)? as i32,
+                None => -1,
+            },
+            priority_fee_raw: f
+                .raw_units(x(row::X_PRIORITY_FEE), 9, w)?
+                .map_or(u64::MAX, |r| r as u64),
+            flags,
+            event: mf::EVENT_NONE,
+            inverted,
+        })
+    }
+}
+
+/// `Row::ops` of a row that is not a create (no rejected initial buy) nor a
+/// fee distribution: its context and count of rejected operations, the
+/// normalized ones in `ops`.
+#[allow(clippy::too_many_arguments)]
+fn normalize(
+    f: &Flat,
+    w: &Words,
+    m: &Memo,
+    j: usize,
+    ts: i64,
+    elements: std::ops::Range<u32>,
+    ops: &mut Vec<FastOp>,
+) -> Result<(Option<FastCtx>, usize)> {
+    ops.clear();
+    let n = elements.len();
+    let Some(ctx) = ctx(f, m, j, ts, n) else {
+        return Ok((None, n));
+    };
+    let qpu = f.get(row::QUOTE_PRICE_USD, j);
+    let qpu = f.dec(qpu, w)?.is_some_and(|x| x.0 > 0).then_some(qpu);
+    let mut skipped = 0usize;
+    for (i, e) in elements.enumerate() {
+        let Val::Obj(k) = f.element(e) else {
+            skipped += 1;
+            continue;
+        };
+        let side = match m.class(f.op(k, 0)) & (BUY | SELL) {
+            BUY => 0,
+            SELL => 1,
+            _ => {
+                skipped += 1;
+                continue;
+            }
+        };
+        let quote = f.op(k, 3);
+        let (Some(token_raw), Some(quote_raw)) = (
+            f.raw_units(f.op(k, 2), ctx.decimals, w)?,
+            f.raw_units(quote, ctx.quote_decimals, w)?,
+        ) else {
+            skipped += 1;
+            continue;
+        };
+        let usd_micro = match qpu {
+            Some(p) if !matches!(quote, Val::Absent) => f.mul_micro(quote, p, w)?,
+            _ => None,
+        };
+        ops.push(FastOp {
+            op_index: i as u32,
+            side,
+            trader: match f.op(k, 1) {
+                Val::Word(id) => Some(id),
+                _ => None,
+            },
+            token_raw,
+            quote_raw,
+            usd_micro,
+        });
+    }
+    Ok((Some(ctx), skipped))
+}
+
+/// `Row::ctx` of a trade row (`Row::fee_ctx` rows take `Scan::row`).
+fn ctx(f: &Flat, m: &Memo, j: usize, ts: i64, ops_in_row: usize) -> Option<FastCtx> {
+    let word = |s: usize| match f.get(s, j) {
+        Val::Word(id) => Some(id),
+        _ => None,
+    };
+    let protocol = match m.class(f.get(row::POOL, j)) & (PUMP | PUMP_AMM) {
+        PUMP => 0u8,
+        PUMP_AMM => 1,
+        _ => return None,
+    };
+    let (Some(mint), Some(slot), Some(quote)) = (
+        word(row::MINT),
+        f.as_i64(f.get(row::BLOCK, j)),
+        word(row::QUOTE_MINT),
+    ) else {
+        return None;
+    };
+    let quote_decimals = match f.as_u64(f.get(row::QUOTE_DECIMALS, j)) {
+        Some(d) => u8::try_from(d).ok(),
+        None => match m.class(Val::Word(quote)) & (SOL | USDC) {
+            SOL => Some(9),
+            USDC => Some(6),
+            _ => None,
+        },
+    };
+    let (Some(decimals), Some(quote_decimals)) = (
+        f.as_u64(f.get(row::DECIMALS, j))
+            .and_then(|d| u8::try_from(d).ok()),
+        quote_decimals,
+    ) else {
+        return None;
+    };
+    Some(FastCtx {
+        j,
+        mint,
+        pool_id: match word(row::POOL_ID) {
+            Some(id) => PoolId::Word(id),
+            None => PoolId::Name(if protocol == 0 { "pump" } else { "pump-amm" }),
+        },
+        protocol,
+        quote,
+        decimals,
+        quote_decimals,
+        ts,
+        slot,
+        received: f.as_i64(f.get(row::RECEIVED, j)),
+        prices: None,
+        signature: word(row::SIGNATURE),
+        signer: word(row::TX_SIGNER),
+        ops_in_row,
+    })
+}

@@ -505,13 +505,31 @@ impl WalletFile {
     }
 
     pub fn from_file(file: File) -> Result<WalletFile> {
+        Self::from_file_with(file, |f, b, o| Ok(crate::pread::read_exact_at(f, b, o)?))
+    }
+
+    /// Opens a wallet file from what the page cache holds of its tail (footer
+    /// and tables), without waiting on the disk: `None` when they are not all
+    /// cached (or the file is unreadable). For readahead.
+    fn from_cache(file: File) -> Option<WalletFile> {
+        Self::from_file_with(file, |f, b, o| {
+            ensure!(crate::pread::read_cached(f, b, o) == b.len(), "not cached");
+            Ok(())
+        })
+        .ok()
+    }
+
+    fn from_file_with(
+        file: File,
+        read_at: impl Fn(&File, &mut [u8], u64) -> Result<()>,
+    ) -> Result<WalletFile> {
         let len = file.metadata()?.len();
         ensure!(len >= (FOOTER + 32) as u64, "wallet file too short");
         // Footer and tables in one pread from the end when they fit `TAIL`
         // (a cold open waits on the disk once, not twice).
         let tail_len = len.min(TAIL);
         let mut tail = vec![0u8; tail_len as usize];
-        file.read_exact_at(&mut tail, len - tail_len)?;
+        read_at(&file, &mut tail, len - tail_len)?;
         let f: [u8; FOOTER] = tail[tail.len() - FOOTER..].try_into().unwrap();
         ensure!(&f[48..52] == MAGIC, "not a wallet file");
         let u32_at = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().unwrap());
@@ -534,7 +552,7 @@ impl WalletFile {
             tail[at..at + size].to_vec()
         } else {
             let mut t = vec![0u8; size];
-            file.read_exact_at(&mut t, table)?;
+            read_at(&file, &mut t, table)?;
             t
         };
         let rd32 = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
@@ -586,6 +604,35 @@ impl WalletFile {
         &self.revision
     }
 
+    /// Readahead of what a [`WalletFile::lookup`] of `wallet` in the file at
+    /// `path` waits on: its tail (footer and tables), and its directory
+    /// chunk once the tail is in the page cache (found from the cached
+    /// tail). Only `posix_fadvise(WILLNEED)` and cache-only reads: nothing is
+    /// waited for or decoded. `chunk`: look for the chunk too. Returns
+    /// whether the chunk was looked for, and the bytes hinted (one
+    /// [`crate::pread::HINT_STEP`] at most).
+    pub fn will_need_lookup(path: &Path, wallet: u32, chunk: bool) -> (bool, u64) {
+        let Ok(file) = File::open(path) else {
+            return (false, 0);
+        };
+        let Ok(len) = file.metadata().map(|m| m.len()) else {
+            return (false, 0);
+        };
+        if chunk
+            && let Ok(dup) = file.try_clone()
+            && let Some(wf) = Self::from_cache(dup)
+        {
+            let k = wf.chunks.partition_point(|c| c.0 <= wallet);
+            let sent = match k.checked_sub(1).and_then(|k| wf.chunks.get(k)) {
+                Some(&(_, _, off, l)) => crate::pread::will_need_step(&wf.file, off, l as u64),
+                None => 0,
+            };
+            return (true, sent);
+        }
+        let tail = len.min(TAIL);
+        (false, crate::pread::will_need_step(&file, len - tail, tail))
+    }
+
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }
@@ -593,7 +640,7 @@ impl WalletFile {
     fn chunk(&self, k: usize) -> Result<Vec<u8>> {
         let (_, _, off, len) = self.chunks[k];
         let mut c = vec![0u8; len as usize];
-        self.file.read_exact_at(&mut c, off)?;
+        crate::pread::read_exact_at(&self.file, &mut c, off)?;
         crate::thp2::decompress_within(&c, PART_LIMIT as u64)
     }
 
@@ -691,6 +738,23 @@ impl WalletFile {
         for k in 0..self.chunks.len() {
             v.extend(self.chunk_postings(k)?);
         }
+        Ok(v)
+    }
+
+    /// Every wallet of the hour, in id order: its directory chunks only
+    /// (postings skipped, no copy frame read). For `wallet_day_index`.
+    pub fn wallet_ids(&self) -> Result<Vec<u32>> {
+        let mut v = Vec::with_capacity(self.wallets.min(1 << 24) as usize);
+        for k in 0..self.chunks.len() {
+            self.walk(k, &mut |w, _| {
+                v.push(w);
+                Ok(false)
+            })?;
+        }
+        ensure!(
+            v.windows(2).all(|w| w[0] < w[1]) && v.len() as u64 == self.wallets,
+            "wallet file directory order"
+        );
         Ok(v)
     }
 
@@ -924,12 +988,21 @@ pub fn build_from_blocks(store: &Store, hour: i64, level: i32) -> Result<Option<
         let _ = fs::remove_file(&backup);
         let kept = fs::hard_link(&target, &backup).is_ok();
         let ours = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&tmp)?);
-        crate::thp2::rename_durable(&tmp, &target)?;
+        // A day index built from the file in place would no longer describe
+        // this one for certain (same revision, rebuilt directory): removed
+        // with the rename, under the days lock (no builder publishes one
+        // from the old file once this one is in place).
+        crate::wallet_day_index::replace_hour_file(store.directory(), hour, &tmp, &target)?;
         if !current(store)? {
             // Replaced in between (a repair sealed it anew): put back what
             // was there, or at least never leave this stale file in place.
             if kept {
-                crate::thp2::rename_durable(&backup, &target)?;
+                crate::wallet_day_index::replace_hour_file(
+                    store.directory(),
+                    hour,
+                    &backup,
+                    &target,
+                )?;
             } else if fs::metadata(&target)
                 .is_ok_and(|m| std::os::unix::fs::MetadataExt::ino(&m) == ours)
             {
@@ -1130,6 +1203,35 @@ mod tests {
         let missing = dir.path().join("missing.t2");
         assert!(recompress(&legacy, &missing, 3, &|e| bail!("global id {e}")).is_err());
         assert!(!missing.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn a_lookup_is_read_ahead_from_a_cached_tail_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("w.t2");
+        synthetic(&path, 150, 3 * FRAME_ROWS as u32)?;
+        let wf = WalletFile::open(&path)?;
+        assert!(wf.chunks.len() > 1);
+        // The tail is cached (just read): the chunk of any wallet is hinted,
+        // where the file system reads from the cache alone (not tmpfs).
+        let nowait = crate::pread::read_cached(&File::open(&path)?, &mut [0; 1], 0) == 1;
+        for wallet in [0, 75, 149, 10_000] {
+            assert_eq!(WalletFile::will_need_lookup(&path, wallet, true).0, nowait);
+        }
+        // Tail only, or no file: nothing more.
+        let len = std::fs::metadata(&path)?.len();
+        assert_eq!(
+            WalletFile::will_need_lookup(&path, 3, false),
+            (false, len.min(TAIL))
+        );
+        assert_eq!(
+            WalletFile::will_need_lookup(&dir.path().join("none"), 3, true),
+            (false, 0)
+        );
+        // A file that is not a wallet file: its tail hinted, nothing parsed.
+        std::fs::write(dir.path().join("x"), vec![0u8; 100_000])?;
+        assert!(!WalletFile::will_need_lookup(&dir.path().join("x"), 3, true).0);
         Ok(())
     }
 

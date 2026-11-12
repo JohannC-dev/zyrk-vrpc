@@ -16,9 +16,15 @@ defmodule GatewayWeb.SignalsChannel do
 
   @impl true
   def join("signals", _p, socket) do
-    Phoenix.PubSub.subscribe(Gateway.PubSub, "system")
-    Phoenix.PubSub.subscribe(Gateway.PubSub, "ops")
-    {:ok, %{replay: false}, assign(socket, subs: %{}, price_subs: %{}, price_manager: nil)}
+    case GatewayWeb.StreamSocket.current_key(socket) do
+      {:ok, _} ->
+        Phoenix.PubSub.subscribe(Gateway.PubSub, "system")
+        Phoenix.PubSub.subscribe(Gateway.PubSub, "ops")
+        {:ok, %{replay: false}, assign(socket, subs: %{}, price_subs: %{}, price_manager: nil)}
+
+      :error ->
+        {:error, %{reason: "unauthorized"}}
+    end
   end
 
   @impl true
@@ -26,12 +32,7 @@ defmodule GatewayWeb.SignalsChannel do
     id = Base.url_encode64(:crypto.strong_rand_bytes(18), padding: false)
 
     with {:ok, sub} <- Gateway.PriceSignals.new(id, p),
-         :ok <-
-           Gateway.Connections.subscribe(
-             socket.transport_pid,
-             self(),
-             Gateway.RateLimit.limit(socket.assigns.key, "subs")
-           ) do
+         :ok <- admit(socket) do
       case Gateway.PricePoller.subscribe(self(), sub) do
         {:ok, manager} ->
           socket = monitor_prices(socket, manager)
@@ -48,16 +49,10 @@ defmodule GatewayWeb.SignalsChannel do
   end
 
   def handle_in("subscribe", p, socket) do
-    key = socket.assigns.key
     id = Base.url_encode64(:crypto.strong_rand_bytes(9), padding: false)
 
     with {:ok, sub} <- Signals.new(id, p),
-         :ok <-
-           Gateway.Connections.subscribe(
-             socket.transport_pid,
-             self(),
-             Gateway.RateLimit.limit(key, "subs")
-           ) do
+         :ok <- admit(socket) do
       subscribe(sub, socket)
     else
       {:error, r} -> {:reply, {:error, %{reason: r}}, socket}
@@ -253,6 +248,23 @@ defmodule GatewayWeb.SignalsChannel do
       socket
     else
       assign(socket, :price_manager, Process.monitor(manager))
+    end
+  end
+
+  # A subscription is admitted under the key's current `subs` limit, as a
+  # trades or functions join (a raised limit applies without a reconnect).
+  # A key that no longer grants the socket has it closed (`current_key/1`).
+  defp admit(socket) do
+    case GatewayWeb.StreamSocket.current_key(socket) do
+      {:ok, key} ->
+        Gateway.Connections.subscribe(
+          socket.transport_pid,
+          self(),
+          Gateway.RateLimit.limit(key, "subs")
+        )
+
+      :error ->
+        {:error, :unauthorized}
     end
   end
 

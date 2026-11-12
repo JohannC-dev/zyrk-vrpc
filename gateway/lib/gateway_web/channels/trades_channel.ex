@@ -4,6 +4,13 @@ defmodule GatewayWeb.TradesChannel do
 
   @impl true
   def join("trades:" <> mint, _params, socket) do
+    case GatewayWeb.StreamSocket.current_key(socket) do
+      {:ok, key} -> join_token(mint, key, socket)
+      :error -> {:error, %{reason: "unauthorized"}}
+    end
+  end
+
+  defp join_token(mint, key, socket) do
     cond do
       not Gateway.Address.valid?(mint) ->
         {:error, %{reason: "invalid_mint"}}
@@ -11,7 +18,7 @@ defmodule GatewayWeb.TradesChannel do
       Gateway.Connections.subscribe(
         socket.transport_pid,
         self(),
-        Gateway.RateLimit.limit(socket.assigns.key, "subs")
+        Gateway.RateLimit.limit(key, "subs")
       ) != :ok ->
         {:error, %{reason: "too_many_subscriptions"}}
 

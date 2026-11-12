@@ -31,9 +31,10 @@ fn busiest(dir: &Path, n: usize) -> Result<Vec<String>> {
         dir.join("index.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    let mut st = db.prepare(
-        "SELECT k.addr FROM token_days t JOIN keys k ON k.id=t.mint GROUP BY t.mint ORDER BY sum(length(t.blocks)) DESC LIMIT ?1",
-    )?;
+    let mut st = db.prepare(&format!(
+        "SELECT k.addr FROM {} t JOIN keys k ON k.id=t.mint GROUP BY t.mint ORDER BY sum(length(t.blocks)) DESC LIMIT ?1",
+        token_history::thp2::TokenLayout::of(&db)?.blocks()
+    ))?;
     let addrs = st.query_map([n], |r| r.get::<_, Vec<u8>>(0))?;
     addrs.map(|a| Ok(bs58::encode(a?).into_string())).collect()
 }

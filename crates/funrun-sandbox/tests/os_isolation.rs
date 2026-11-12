@@ -54,6 +54,8 @@ fn isolation_probe_refuses_everything_but_reading_history() {
     // the other variants (other flags, page eviction) stay refused.
     assert_eq!(p["preadv2_nowait"], "ok");
     assert_eq!(p["fadvise_willneed"], "ok");
+    // The read queue's I/O threads start under seccomp and read.
+    assert_eq!(p["read_queue"], "ok");
     for denied in [
         "preadv2_other_flags",
         "fadvise_dontneed",

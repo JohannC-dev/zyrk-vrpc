@@ -26,7 +26,7 @@ Transport HTTP privé, `Authorization: Bearer <INTERNAL_TOKEN>` d'au moins
 ## Historique
 
 Chaque requête ouvre une connexion THP2 en lecture seule et un instantané de
-l'index. Les lectures utilisent `token_days`, `blocks`, `addrs.bin` et les
+l'index. Les lectures utilisent `token_blocks`, `token_curves`, `blocks`, `addrs.bin` et les
 bougies existantes. Les listes wallet lisent en plus, pour chaque heure scellée,
 `hours/<heure>/wallets.t2` : les positions des lignes du wallet et, pour un
 wallet actif, une copie de ses lignes, écrits par le collecteur au scellement

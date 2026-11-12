@@ -134,6 +134,11 @@ pub fn encode_hour_with(b: &HourBatch, skipped_times: Option<&[Option<i64>]>) ->
         "tx": b.tx.is_some(),
         "columns": Value::Null,
     });
+    if b.market.is_some() {
+        // Market flags carry one bit per virtual side: files without this
+        // mark lost the one-side reserves and are downloaded again.
+        header["virtualSides"] = json!(true);
+    }
     if let Some(s) = &b.signatures {
         header["signatures"] = json!(s);
     }
@@ -358,7 +363,7 @@ pub fn hour_response(
         return failure(ReadError {
             code: "export_too_large".into(),
             message: format!(
-                "hour {} of this read is {} bytes, over the {} bytes an export answer holds: export without --with-signatures, or ask the operator to raise FUNRUN_EXPORT_MAX_MB",
+                "hour {} of this read is {} bytes, over the {} bytes an export answer holds: export without --with-signatures, or ask the operator to raise the export size limit",
                 b.hour,
                 raw.len(),
                 bounds.max_bytes

@@ -336,7 +336,7 @@ envoyés : une lecture normale ne coûte rien de plus.
 | Champ                                         | Type             | Sens                                                                     |
 | --------------------------------------------- | ---------------- | ------------------------------------------------------------------------ |
 | `tokenReserve`, `quoteReserve`                | `BigUint64Array` | réserves réelles du pool, entiers bruts, **après la ligne** du trade     |
-| `virtualTokenReserve`, `virtualQuoteReserve`  | `BigUint64Array` | pumpfun : réserves virtuelles de la courbe (celles du produit constant)  |
+| `virtualTokenReserve`, `virtualQuoteReserve`  | `BigUint64Array` | pumpfun : réserves virtuelles totales de la courbe (celles du produit constant) ; pumpswap : montant **ajouté** à la réserve réelle (quote effective = `quoteReserve + virtualQuoteReserve`), souvent un seul côté ; chaque côté vaut 0 si son bit est absent |
 | `poolFeeBps`, `routeFeeBps`, `holderRewardsBps` | `Float64Array` | `poolFeeRate`, `solRouteFeeRate`, `holderRewardsRate` × 10 000           |
 | `creatorFeeRecipient`, `signer`               | `Int32Array`     | index dans `addresses` (créateur payé par la courbe, signataire), `-1`   |
 | `priorityFeeRaw`                              | `BigUint64Array` | frais de priorité en lamports (`2n**64n-1n` si absent)                   |
@@ -375,7 +375,7 @@ colonne ; à l'intérieur d'une colonne, aucun bit n'est partagé.
 | Colonne        | Bit                 | Valeur | Sens                                                                                       |
 | -------------- | ------------------- | -----: | ------------------------------------------------------------------------------------------ |
 | `market.flags` | `reserves`          |      1 | `tokenReserve`/`quoteReserve` présents                                                     |
-| `market.flags` | `virtualReserves`   |      2 | réserves virtuelles présentes                                                              |
+| `market.flags` | `virtualReserves`   |      2 | les **deux** réserves virtuelles présentes (les fichiers exportés avant les bits 1024/2048 n'ont que celui-ci ; le SDK leur ajoute les deux bits, mais un pool à un seul côté n'y a aucun bit : `zyrk export` télécharge à nouveau ces heures, et un test local qui les lit avertit) |
 | `market.flags` | `multiOpRow`        |      4 | ligne à plusieurs opérations (achat + vente…) : réserves après **toute** la ligne          |
 | `market.flags` | `chainBreak`        |      8 | lecture de token : la ligne précédente du pool, plus ce trade, ne donne pas cette réserve  |
 | `market.flags` | `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, lecture de wallet, événement, ligne après une ligne de pool inversé sans `poolFeeRate`) |
@@ -383,6 +383,8 @@ colonne ; à l'intérieur d'une colonne, aucun bit n'est partagé.
 | `market.flags` | `cashback`, `mayhem`| 64, 128 | `cashbackEnabled`, `mayhemMode` de la ligne                                               |
 | `market.flags` | `feeWithoutToken`   |    256 | distribution de frais **sans token** (frais créateur du coffre, `mint` vide) ; aucune lecture ne rend ces lignes aujourd'hui : bit réservé à une lecture des destinataires de frais |
 | `market.flags` | `invertedPool`      |    512 | pool pumpswap inversé on-chain (token en quote) : frais pris en tokens, achat reçu −0,30 % |
+| `market.flags` | `virtualTokenReserve` |  1024 | `virtualTokenReserve` présent (même sans l'autre côté)                                   |
+| `market.flags` | `virtualQuoteReserve` |  2048 | `virtualQuoteReserve` présent (même sans l'autre côté ; pumpswap des pools créés par pump.fun) |
 | `order.flags`  | `known`             |      1 | `txIndex` et `eventIndex` connus                                                           |
 | `order.flags`  | `bySignature`       |      2 | joint par la signature (heure récente)                                                     |
 | `order.flags`  | `ambiguous`         |      4 | une ligne identique est dans une autre transaction du slot                                 |
@@ -719,6 +721,22 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
   tentatives et `continue` compris. Des abonnements différents, les travaux
   lancés à la main et les grilles tournent, eux, en parallèle (8 exécutions
   par compte).
+- `trade` et `volume` : funrun lit le flux de trades une seule fois par tour
+  (toutes les 250 ms environ) pour tous les abonnements, et chacun y prend ses
+  propres événements. `maxReplayEvents` compte **les événements de
+  l'abonnement** (pas tous les trades du marché) : un abonnement filtré
+  (`mint`, `wallet`, un `volume`) suit le marché quel que soit son débit, et
+  ne reçoit aucune livraison tant que rien ne correspond. Une livraison porte
+  au plus 32 événements de l'abonnement ; s'il en a davantage en attente, la
+  suivante reprend juste après. Il ne reçoit `replay_limit` que si plus de
+  `maxReplayEvents` de ses événements attendent : les plus anciens sont
+  sautés, en un seul `gap`. Les trades sont gardés environ 10 000 publications
+  (une trentaine de secondes, moins aux pointes du marché) : un abonnement
+  arrêté plus longtemps reçoit un `gap` `retention` pour tout le trou, puis
+  au besoin un `replay_limit` si ce qui reste de ses événements dépasse
+  `maxReplayEvents`. Avec `recovery: "latest"`, un abonnement neuf part du présent, et
+  un abonnement qui n'a pas été servi depuis plus de 5 s (coupure, longue
+  livraison) saute au présent avec un seul `gap` `recovery_disabled`.
 - `volume` **sans** `windowMs` : le volume cumulé depuis la création du token
   franchit le seuil ; une seule fois par token.
 - `volume` **avec** `windowMs` (fenêtre glissante) : l'abonnement se déclenche
@@ -1201,9 +1219,12 @@ arguments envoyés au bac à sable, `JSON.parse` dans la fonction) et, par
 livraison, un contexte neuf (~1 ms). Sur une heure jamais préparée, la
 lecture côté token-api (tableau précédent, préparation comprise) devient la
 limite pour 100 tokens et tous les tokens. Préparer une
-heure de tous les tokens lit ~1 400 blocs (l'heure et ses deux voisines, qui
-peuvent contenir des lignes de la fenêtre) en ~200 s sur un cœur, écrit
+heure de tous les tokens lit ~1 400 blocs en ~200 s sur un cœur, écrit
 ~140 Mo de fichiers temporaires compressés et tient sous ~300 Mo de mémoire.
+Une fenêtre lit ses heures et, de chaque côté, l'heure voisine seulement
+si elle peut contenir des lignes de la fenêtre (ses bornes de lignes le
+disent ; inconnues, elle est lue) : en pratique une fenêtre d'une heure de
+tous les tokens prépare une heure au lieu de trois.
 Une heure préparée sert à toutes les fenêtres et pages qui la lisent (12
 heures gardées par défaut). token-api prépare **à part**, sur ses propres
 threads de replay (1 par défaut), jamais sur ceux qui servent les lectures :
@@ -1592,6 +1613,11 @@ await client.acknowledge(id); // après avoir sauvegardé le résultat
 - `wait` suit les reprises et lève `ExecutionFailed`, `ExecutionEnded` ou
   `WaitTimeout`. Abandonner l'attente n'annule pas le calcul.
 - `waitAll(ids, { timeoutMs })` a le même contrat que `ctx.jobs.wait`.
+- Sans `pollMs`, `wait`, `run` et `waitAll` demandent au service de garder
+  la requête jusqu'à la fin de l'exécution ([attente longue](#attente-longue-waitms)) :
+  le résultat arrive dès que l'exécution se termine, avec moins de requêtes
+  (une exécution d'une minute : 6 au lieu de 61). Rien à changer côté code.
+  Avec `pollMs`, une vérification toutes les `pollMs` ms, comme avant.
 - Chaque méthode accepte un `AbortSignal`.
 
 ### Flux des exécutions
@@ -1694,11 +1720,16 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   | taille d'une heure exportée | 64 Mio | `FUNRUN_EXPORT_MAX_MB` |
   | durée d'une lecture avant curseur | 8 s | `FUNRUN_EXPORT_READ_MS` |
 
-- **Reprises.** Un `429` est attendu (`Retry-After`) ; un quota du jour ou le
-  budget d'export arrête l'export avec un message clair (relancez plus tard :
-  il reprend), et `--rpm` limite le rythme. Un `503` est réessayé quelques
+- **Reprises.** Un `429` est attendu (`Retry-After`), un peu plus longtemps à
+  chaque `429` de suite (1 s, 2 s, 4 s… 30 s) : au plus 12 essais et
+  `maxWaitMs` (5 min) d'attente pour une même requête, puis le CLI s'arrête
+  (« The server answered 429 N times in a row… ») ; chaque essai compte une
+  requête. Un quota du jour ou le budget d'export arrête l'export avec un
+  message clair (relancez plus tard : il reprend), et `--rpm` limite le
+  rythme. Un `502`/`503`/`504` ou une erreur réseau est réessayé jusqu'à 8
   fois, sauf `history_timeout` (une heure a pris toute une requête : le CLI
-  s'arrête au lieu de répéter). Chaque heure est vérifiée (somme de contrôle
+  s'arrête au lieu de répéter) ; un autre `5xx` (`500` : erreur du serveur
+  pour cette requête, qui se répéterait) une fois seulement. Chaque heure est vérifiée (somme de contrôle
   zstd), écrite, puis notée dans `read.json` avec son SHA-256 : une coupure ne
   perd rien et ne duplique rien ; les fichiers temporaires d'un arrêt brutal
   sont supprimés au lancement suivant.
@@ -1709,9 +1740,88 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   qui finissent à minuit UTC : une lecture d'un jour tombe toujours dans une
   seule partie.
 - `--totals <mint> [--quote]` et `--volume-search '<params JSON>'` gardent
-  les réponses de `tokenTotals` et de chaque page de `volumeSearch` (mêmes
-  paramètres attendus en local). Ces deux réponses sont celles du moment de
-  l'export.
+  les réponses de `tokenTotals`, de `tokenInfo` et de chaque page de
+  `volumeSearch` (mêmes paramètres attendus en local). Ces réponses sont
+  celles du moment de l'export. Elles viennent de routes des fonctions, pas
+  de l'API de données :
+
+  | Route (gateway) | Réponse |
+  | --- | --- |
+  | `GET /v1/functions/totals/{mint}[?quote=]` | `ctx.data.tokenTotals(mint, { quote })` |
+  | `GET /v1/functions/info/{mint}` | `ctx.data.tokenInfo(mint)` |
+  | `GET /v1/functions/volume/search?…` | une page de `ctx.data.volumeSearch(params)` (paramètres tels quels, le CLI suit `nextCursor` comme le sandbox) |
+
+  La passerelle transmet la requête telle que le client l'a envoyée
+  (`conn.query_string`, comme pour le stockage), sur ces routes comme sur
+  `history/…`, les lectures d'exécutions (`waitMs` retiré seul quand la
+  lecture n'est pas tenue) et toutes les autres routes des fonctions : jamais
+  décodée puis réencodée (Phoenix décode `a[b]=1` en table et `x[]=1` en
+  liste, que le client HTTP ne savait pas réencoder : 500, funrun jamais
+  appelé, requête comptée). Seuls les octets qu'une URL ne peut pas porter et
+  un `%` qui n'ouvre pas d'échappement sont encodés (`%7B`, `%25`).
+
+  funrun (`/v1/totals/…`, `/v1/info/…`, `/v1/volume/search`) appelle le même
+  `HistoryReader` que les natives du sandbox, sur le lecteur de l'export
+  (même dossier THP2, même index des heures ouvertes), et renvoie son JSON
+  tel que le sandbox le donne à V8 ; la passerelle le relaie octet pour octet
+  (jamais décodé puis réencodé). Mêmes contrôles (fenêtre, `limit` ≤ 1000,
+  curseur, montants : ceux du lecteur), même borne de travail par appel
+  (`query_work_limit`), mêmes codes, messages et `retryAfterMs` d'erreur
+  (`{ error: { kind, code, message }, retryAfterMs }`, 503 pour
+  `history_preparing`/`storage_busy`/`history_unavailable`, 400 sinon,
+  `query_work_limit` avec `kind: "limit"`). Accès et quotas : ceux des
+  autres routes des fonctions (clé avec fonctions activées, sinon 403
+  `functions_disabled` ; une requête dans la limite par minute et le quota du
+  jour, sans supplément par Mio : une page fait au plus quelques centaines de
+  Kio). Côté funrun, comme une heure exportée : budget d'export du jour
+  (octets JSON et temps de lecture), une lecture à la fois par compte
+  (`export_busy`), mesures `exportRequests`/`exportBytes`/`exportReadMs`.
+  La mesure est notée par la lecture elle-même, à sa fin : une lecture que la
+  requête a abandonnée (`history_timeout`, 15 s) est comptée quand même (avant
+  ce correctif, ni elle ni une heure exportée ne l'étaient). Une recherche
+  ne lit l'adresse que des mints qui peuvent entrer dans la page (ceux du
+  montant du curseur, puis ceux d'un montant au moins égal au `limit + 1`-ième),
+  en un lot recouvert : la réponse est la même qu'en les lisant tous. Sans `FUNRUN_LIVE_INDEX_DIR`,
+  funrun l'écrit au démarrage : les exports et ces routes n'ont alors pas les
+  heures ouvertes que les fonctions lisent.
+  Un serveur qui n'a pas encore ces routes répond 404 : le CLI s'arrête avec
+  « This server does not export … yet (it answered 404): it must be upgraded
+  first », sans essayer d'autre route.
+- **Erreurs enregistrées.** Une erreur que le lecteur répond pour les
+  arguments de l'appel (400 : `invalid_window`, `invalid_parameter`,
+  `invalid_limit`, `invalid_amount`, `invalid_cursor`,
+  `usd_volume_unavailable`, `partial_coverage`, `query_work_limit`) est la
+  réponse de l'appel à ce moment : elle est enregistrée dans
+  `data/errors/totals/…`, `data/errors/info/…` ou `data/errors/volume/<sha>.json`
+  (`{ error: { kind, code, message }, retryAfterMs? }`, et `params` pour une
+  page ; une page en erreur termine la recherche, comme dans le sandbox). Le
+  même appel en local lève alors la même erreur que le sandbox (`Error` avec
+  `code`, même message, `retryAfterMs` s'il y en a un ; non rattrapée,
+  l'exécution échoue avec ce code et le même `kind`). Le CLI l'écrit
+  (`warning: tokenTotals answered query_work_limit: saved as its answer…`)
+  et sort avec le code 0 : le dossier contient ce que la fonction déployée
+  aurait reçu. `query_work_limit` dépend aussi de la charge du serveur près
+  de sa limite : relancer l'export peut donner une réponse. Ne sont jamais
+  enregistrés : les pannes (503 `history_preparing`, `storage_busy`,
+  `history_unavailable`, `history_timeout`, réessayées ou signalées), les
+  limites de l'export (429) et les refus (401, 403, 404, un autre 400 :
+  le CLI sort avec le code 1, rien n'est écrit). Une réponse réussie
+  remplace l'erreur enregistrée, et inversement. Les fichiers des réponses
+  réussies ne changent pas : une version plus ancienne du SDK les lit
+  toujours, et ne lit pas `errors/` (pour elle, l'appel n'a pas été
+  exporté).
+- `data/info/<mint>.json` (écrit par `--totals`) est ce que `tokenInfo` rend
+  en local. Un export plus ancien n'a que `data/totals/` : `tokenInfo` échoue
+  alors en local (`local_data_missing`, « No exported info for <mint>
+  (exports by older versions saved only its totals): zyrk export --totals
+  <mint> »). Il n'est pas tiré des totaux : le service calcule `known`,
+  `createdMs` et `creation` autrement (sa propre fonction `info`, pas les
+  totaux). Avant cette version, ce `tokenInfo`
+  local répondait avec `createdMs: null` et un `known` différent du service.
+- **Heures ouvertes.** Des totaux ou une page de recherche exportés pendant
+  qu'une heure était encore ouverte (`coverage.unsealed`, ou
+  `coverage.liveUntilMs`) donnent en local un avertissement, comme les heures
+  exportées : le service répond peut-être autrement maintenant.
 
 **Format.** `data/reads/<lecture>/<heure>.zhb` : un fichier par heure, en
 colonnes, compressé avec zstd (comme les fichiers THP2). Après un en-tête JSON
@@ -1922,10 +2032,140 @@ de mémoire du processus).
 Côté gateway rien ne change : mêmes routes, même jeton superviseur
 `FUNCTIONS_TOKEN`, même en-tête `x-functions-account`, mêmes statuts HTTP ;
 seule `FUNCTIONS_URL` pointe vers le service `funrun`. Le service coupe une
-requête au bout de 15 s et accepte 64 connexions à la fois, comme la 0.1.
-Aucune route n'est ajoutée pour les travaux : `ctx.jobs.wait` est une
-opération du sandbox, et `waitAll` côté client interroge
-`GET /executions/{id}`.
+requête au bout de 15 s et accepte 64 connexions à la fois, comme la 0.1,
+plus une par lecture retenue (`FUNRUN_WAIT_MAX_HELD`, 80 en tout par
+défaut) : les lectures retenues ne prennent rien aux autres appels.
+`ctx.jobs.wait` est une opération du sandbox ; côté client, `wait` et
+`waitAll` utilisent l'attente longue ci-dessous.
+
+### Attente longue (`waitMs`)
+
+Une lecture d'exécution peut attendre côté service au lieu de répondre tout
+de suite. Rien ne change sans le paramètre : même réponse, octet pour octet.
+
+| Route (gateway, `/v1/functions/…`) | Rôle |
+| --- | --- |
+| `GET executions/{id}?waitMs=N` | répond dès que l'exécution est **réglée** (`succeeded`, `failed`, `cancelled`, `expired`, `acknowledged`, ou `continued` : suivre `nextExecutionId`), sinon au bout de `N` ms (au plus 10 000) avec l'enregistrement courant ; même corps que sans le paramètre |
+| `POST executions/wait` `{ids, waitMs}` | 1 à 100 ids ; `{executions: [enregistrement ou {id, error: "execution_not_found"}…], waited}` dans l'ordre des ids, doublons compris ; répond dès qu'une des exécutions encore `queued`/`running` se règle, ou au bout de `waitMs`. Répond tout de suite si l'une est déjà `continued` ou inconnue, ou si aucune ne tourne |
+
+- **Signal** : l'en-tête `x-functions-waited: 1` (et `waited: true` pour la
+  route multiple) dit que l'attente a été honorée. Absent, la réponse est
+  celle d'avant (service ou gateway plus ancien, plafond atteint, arrêt du
+  service). `waitMs=0` ne retient rien : il sert seulement à savoir si le
+  service sait attendre. Une valeur qui n'est pas un entier ≥ 0 est ignorée.
+- **Quota** : une requête retenue compte pour **une** requête, comme toute
+  autre.
+- **Plafonds** (au-delà, la requête est traitée comme avant et répond tout
+  de suite, jamais d'erreur) : gateway `FUNCTIONS_WAIT_MAX_HELD` (16, aussi
+  la taille de son pool de connexions dédié) et
+  `FUNCTIONS_WAIT_MAX_HELD_PER_ACCOUNT` (4) ; funrun `FUNRUN_WAIT_MAX_HELD`
+  (16, au plus 4096 : au-delà funrun refuse de démarrer) et
+  `FUNRUN_WAIT_MAX_HELD_PER_ACCOUNT` (4).
+- **Côté funrun** : il n'attend que si la gateway envoie `x-functions-wait: 1`
+  (une gateway plus ancienne transmet tous les paramètres sur son pool
+  partagé : sans cet en-tête, `waitMs` est ignoré). Une requête retenue ne
+  tient ni le verrou de la base ni une transaction. L'écriture qui règle une
+  exécution réveille, après son commit, les seules requêtes qui attendent
+  cette exécution ; chacune relit ses enregistrements par clé (pas de relecture
+  de toute la base, ni pour les autres). Arrêt du service, client parti :
+  libérées aussitôt.
+- **Côté gateway** : les requêtes retenues passent par leur propre pool
+  (16 connexions, délai de réponse 15 s) et ne prennent jamais les connexions
+  des autres appels ; si le client se déconnecte, la requête vers funrun est
+  coupée dans les 200 ms. Limite : derrière HTTP/2 (un client ou un proxy qui
+  parle HTTP/2 à la gateway), la gateway ne voit pas le client partir ; la
+  place reste prise jusqu'à la fin de l'attente (10 s au plus). Rien n'est
+  perdu que le gain : au-delà du plafond, les autres requêtes répondent tout
+  de suite, comme avant. Garder `FUNCTIONS_WAIT_MAX_HELD` (gateway) ≤
+  `FUNRUN_WAIT_MAX_HELD` : chaque connexion du pool dédié compte dans la
+  place que funrun réserve aux lectures retenues.
+- **Délais sur le chemin** : 10 s d'attente au plus, sous le délai de 15 s de
+  la gateway pour ces requêtes et sous le délai de 15 s de funrun (qui ne
+  borne que la réception du corps) ; le proxy HTTPS de Coolify (Traefik) ne
+  coupe pas une réponse avant 60 s par défaut (sa configuration n'est pas
+  dans ce dépôt : à vérifier si elle a été changée).
+- **Client SDK** (sans `pollMs`) : le client suit le rythme qu'aurait la
+  vérification d'avant (la première au départ, puis chacune 1 s après la
+  réponse de la précédente, soit toutes les 1 s + un aller-retour, qu'il
+  mesure) et n'envoie ses requêtes qu'à ces instants, jamais deux pour le
+  même. Chaque requête retenue demande au service d'attendre jusqu'à l'un de
+  ces instants (10 s au plus, réponse due avant l'échéance) ; tenue jusqu'au
+  bout (au moins 90 % du `waitMs` demandé et au moins 1 s, mesuré côté
+  client), la suivante part aussitôt, à cet instant. Réponse sans le signal
+  (service ancien, plafond atteint) : la suivante 1 s après, comme avant ; un
+  service ancien voit donc exactement les mêmes requêtes, aux mêmes instants.
+  Signal mais réponse plus tôt (un service ou un proxy qui ne retient pas) :
+  1 s après la réponse, comme avant. Une reprise (`continued`) survenue
+  pendant l'attente est lue quand la vérification d'avant l'aurait lue (son
+  instant, plus un aller-retour) ; survenue avant, tout de suite (pour
+  `waitAll` de plus de 8 ids : tout de suite, le tour d'avant étant estimé).
+  Vérifié par simulation (aller-retour constant de 0, 300 ms et 1,5 s ;
+  `wait`, `run`, `waitAll` de 2, 8, 20 et 150 ids ; service sans attente,
+  avec attente, au plafond dès le départ ou à partir de 0 à 50 s) : face à un
+  service honnête, le client ne voit jamais une fin plus tard qu'avant et
+  n'envoie jamais plus de requêtes qu'avant dans une minute calendaire,
+  quelle que soit l'heure de départ, sauf dans un cas : `waitAll` de plus de
+  8 ids dont des chaînes continuent, quand le plafond est atteint en cours
+  d'attente (jusqu'à 1,8 s plus tard et 2 requêtes de plus dans une minute
+  mesurés : chaque reprise allonge le tour d'avant d'une durée que le client
+  ne peut qu'estimer). Un service ou un proxy qui ment (signal, réponse
+  anticipée) : jusqu'à 1 requête de plus dans une minute et 0,8 s plus tard
+  mesurés. `waitAll` fait un premier tour comme avant
+  (chaque id lu, avec `waitMs=0`), puis, si le service sait attendre, une
+  seule requête `POST executions/wait` pour tous les ids (ceux déjà finis
+  compris : les statuts rendus restent ceux du dernier tour), au tour suivant.
+  Au plafond, elle part quand le tour d'avant envoyait ses dernières
+  lectures, pour voir ce qu'il voyait. Après une réponse anticipée parce
+  qu'une exécution a fini, la suivante part tout de suite, sauf si cela
+  faisait plus de requêtes qu'avant depuis le départ (alors au tour
+  suivant). Une reprise vue dans la dernière réponse est lue avant de rendre
+  les statuts, comme le dernier tour la lisait. Avec un seul id, `waitAll`
+  attend comme `wait`.
+- **Redémarrage du service** : une requête retenue est ouverte presque tout
+  le temps (une vérification par seconde ne l'était que quelques ms). Si elle
+  échoue par une erreur réseau ou un 502/503/504, l'attente n'échoue pas
+  encore : le client fait une vérification simple (pour `waitAll`, une
+  `POST executions/wait` qui ne retient rien : une requête par 100 ids) à la
+  place de la vérification d'avant qui atteint le service la première après
+  la panne : à son instant, ou tout de suite s'il est déjà passé ; tant que
+  l'aller-retour n'est pas connu (ni réponse simple ni attente tenue jusqu'au
+  bout), 1 s après l'échec. Si elle échoue aussi alors qu'1 s n'est pas
+  passée depuis l'échec, une dernière 1 s après l'échec ; l'attente échoue
+  alors, avec cette erreur. Un service vraiment arrêté est donc signalé
+  environ 1 s plus un aller-retour après l'échec de la requête retenue (pour
+  `waitAll` de plus de 8 ids, plus le temps d'un tour d'avant). Vérifié par
+  simulation (pannes de 55 ms à 10 s, toutes les 100 ms d'une attente de
+  30 s) : le client n'échoue jamais là où la vérification d'avant aurait
+  survécu (il survit par exemple à toutes les pannes de 55 ms). Quand les
+  deux survivent, il ne voit jamais la fin plus tard ni n'envoie plus de
+  requêtes dans une minute, sauf si la vérification d'avant atteint le
+  service dans l'aller-retour qui suit la panne, que le client ne peut pas
+  encore connaître : alors il voit la fin au plus un aller-retour plus tard
+  (moins la durée de la panne) si elle tombe juste là, et sa dernière
+  requête peut tomber dans la minute suivante. Jamais à aller-retour nul.
+  Une attente tenue jusqu'au bout remet le compte des pannes à zéro : deux
+  redéploiements dans la même attente ne changent rien. Deux échecs de suite
+  sans attente réussie entre eux (requêtes retenues qui échouent toujours
+  alors que les simples passent, ou un proxy qui coupe toute requête longue)
+  : une vérification simple à chaque instant du rythme d'avant jusqu'à la
+  fin, comme avant (simulé sur 30 min, aller-retour nul : 1 786 requêtes
+  derrière un proxy qui coupe à 8 s, contre 1 801 avant ; 180 sans panne,
+  183 avec deux pannes à 1 min d'écart, 186 avec une panne toutes les
+  5 min). Un 429 ou une autre erreur 4xx
+  n'est jamais retenté, `pollMs` ne change rien, et aucune requête ne part
+  après l'échéance de `timeoutMs`.
+- **Échéance** : la dernière attente demandée finit avant l'échéance et la
+  dernière vérification est simple, à l'échéance, comme avant. Si une
+  requête retenue est encore ouverte à l'échéance (aller-retour plus long que
+  mesuré), elle est coupée à l'échéance et remplacée par cette vérification
+  simple. Jamais de requête après.
+- **Ordre de déploiement** : indifférent. funrun seul (gateway ancienne) :
+  sans `x-functions-wait` rien n'est retenu, rien ne change. Gateway seule
+  (funrun ancien) : funrun ignore `waitMs` et répond tout de suite, sans
+  `x-functions-waited` ; le client attend 1 s comme avant. SDK seul :
+  aucune réponse ne porte le signal, le client se comporte comme avant
+  (`waitAll` n'appelle la route multiple qu'une fois le signal reçu ; le
+  signal et la route arrivent ensemble dans funrun).
 
 ## Isolation
 

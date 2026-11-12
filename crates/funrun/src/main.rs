@@ -238,6 +238,18 @@ async fn main() {
         fatal("FUNRUN_REPLAY_FEED_ACCOUNT_MB must be >= FUNRUN_REPLAY_FEED_MB");
     }
     options.ops_per_sec = number("FUNRUN_ACCOUNT_OPS_PER_SEC", options.ops_per_sec);
+    // Held `GET /v1/executions/{id}?waitMs=` (beyond: answered at once).
+    options.wait.max_held = number("FUNRUN_WAIT_MAX_HELD", options.wait.max_held);
+    options.wait.max_held_per_account = number(
+        "FUNRUN_WAIT_MAX_HELD_PER_ACCOUNT",
+        options.wait.max_held_per_account,
+    );
+    if options.wait.max_held > funrun::exec_wait::MAX_HELD_LIMIT {
+        fatal(&format!(
+            "FUNRUN_WAIT_MAX_HELD must be at most {} (each held read keeps a connection)",
+            funrun::exec_wait::MAX_HELD_LIMIT
+        ));
+    }
     let account = &mut options.account;
     account.parallel_executions = number("FUNRUN_ACCOUNT_PARALLEL", account.parallel_executions);
     account.queued_executions = number("FUNRUN_ACCOUNT_QUEUED", account.queued_executions);
@@ -378,11 +390,35 @@ async fn main() {
         "FUNRUN_THP2_DIR".to_string(),
         thp2_dir.to_string_lossy().into_owned(),
     )];
-    for key in ["RUST_BACKTRACE", "FUNRUN_SANDBOX_LOG"] {
-        if let Ok(value) = std::env::var(key) {
-            sandbox_env.push((key.to_string(), value));
-        }
+    // `HISTORY_COLUMNS_DECODER`: the sealed-frame decoder of the sandboxes'
+    // history reads, as of this process (a value not understood selects the
+    // old decoder, in every sandbox: said here once).
+    if let Err(warning) =
+        history_columns::decoder_choice(std::env::var_os(history_columns::DECODER_ENV).as_deref())
+    {
+        log_event("warning", &[("message", &warning)]);
     }
+    // Passed on to every sandbox (whose environment is cleared): the
+    // decoder, batched reads, the read path switches (docs/READ_PATH.md).
+    let forwarded = funrun::sandbox::forwarded_env(|key| std::env::var(key).ok());
+    let switches: Vec<String> = forwarded
+        .iter()
+        .filter(|(k, _)| k.starts_with("TOKEN_HISTORY_") || k == "FUNRUN_BATCH_READS")
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    let batch = forwarded
+        .iter()
+        .any(|(k, v)| k == "FUNRUN_BATCH_READS" && matches!(v.trim(), "on" | "1" | "true"));
+    // Said once: the state the sandboxes run in. The SDK's local runner
+    // follows the same variable of its own process (docs/READ_PATH.md).
+    log_event(
+        "sandbox_read_switches",
+        &[
+            ("batch_reads", if batch { "on" } else { "off" }),
+            ("set", &switches.join(" ")),
+        ],
+    );
+    sandbox_env.extend(forwarded);
     // One publisher of the open live hours for every sandbox (instead of
     // ~200 MB and ~16 s of catch-up per account process); kept alive with
     // the service.
@@ -505,10 +541,14 @@ async fn main() {
     let scheduler = tokio::spawn(engine.clone().run_loop(events));
     // Hours served to `zyrk export` (local runs), read like a sandbox reads them.
     let history = {
-        let live = match &live_index {
-            Some(index) => history_columns::Live::Snapshot(index.sandbox_env().1.into()),
-            None => history_columns::Live::Off,
-        };
+        let (live, warning) = funrun::export::reader_live(
+            live_index
+                .as_ref()
+                .map(|index| index.sandbox_env().1.into()),
+        );
+        if let Some(message) = warning {
+            log_event("warning", &[("message", message)]);
+        }
         match history_columns::ColumnsReader::open(&thp2_dir, live) {
             Ok(reader) => Some(funrun::export::HistoryExport::new(
                 std::sync::Arc::new(reader),
@@ -529,22 +569,20 @@ async fn main() {
         funrun::server::HttpLimits::default().request_timeout,
         history,
     );
-    let shutdown = async {
+    let watchers = engine.db.watchers().clone();
+    let shutdown = async move {
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
             .expect("SIGTERM handler");
         tokio::select! {
             _ = term.recv() => {}
             _ = tokio::signal::ctrl_c() => {}
         }
+        // Held reads answer now: they never delay the drain.
+        watchers.close();
     };
-    funrun::server::serve_monitored(
-        listener,
-        app,
-        HttpLimits::default(),
-        shutdown,
-        Some(monitor),
-    )
-    .await;
+    // Held reads have their own room: the other calls keep their 64.
+    let limits = HttpLimits::default().with_held_reads(engine.options.wait);
+    funrun::server::serve_monitored(listener, app, limits, shutdown, Some(monitor)).await;
     // Running attempts are aborted and recorded (and retried after restart).
     engine.stop().await;
     drop(live_index);

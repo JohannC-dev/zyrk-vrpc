@@ -139,9 +139,8 @@ defmodule Gateway.PriceSignalsTest do
   end
 
   defp socket_with_limit(limit) do
-    socket(GatewayWeb.StreamSocket, "key:price-test", %{
-      key: %{"keyId" => "price-test", "limits" => %{"subs" => limit}}
-    })
+    key = Gateway.TestKeys.key("dddddddddddddddd", %{"subs" => limit})
+    socket(GatewayWeb.StreamSocket, "key:" <> key.key_id, %{key: key})
   end
 
   defp subscribe_price(id) do

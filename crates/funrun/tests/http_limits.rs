@@ -164,3 +164,88 @@ async fn a_body_that_does_not_arrive_in_time_is_answered_408() {
     assert!(rest.contains("request_timeout"), "{rest}");
     h.close().await;
 }
+
+/// A queued job written straight to the store (nothing runs it).
+fn queued(h: &Harness, account: &str, id: &str) {
+    let job = funrun::model::Job::queued(
+        funrun::model::NewJob {
+            account: account.into(),
+            program: "p".into(),
+            version: "v".into(),
+            workflow: None,
+            function: "main".into(),
+            args: serde_json::json!(null),
+            depth: 0,
+            id: Some(id.into()),
+            parent: None,
+            on_complete: None,
+            subscription: None,
+            replay: None,
+        },
+        funrun::model::now_ms(),
+    );
+    h.db.tx(|s| s.put_job(&job)).unwrap();
+}
+
+#[tokio::test]
+async fn held_reads_leave_the_other_calls_their_64_connections() {
+    use funrun::exec_wait::{OPT_IN_HEADER, WaitLimits};
+    let h = Harness::new();
+    let wait = h.engine.options.wait;
+    assert_eq!(wait, WaitLimits::default());
+    // What `main` serves with: derived from the setting.
+    let limits = HttpLimits::default().with_held_reads(wait);
+    assert_eq!(limits.max_connections, 64 + wait.max_held);
+    let address = start(&h, limits).await;
+    // Every held slot in use (4 accounts x 4), each on its own connection.
+    let mut held = Vec::new();
+    for a in 0..wait.max_held / wait.max_held_per_account {
+        let account = format!("acct{a}");
+        for k in 0..wait.max_held_per_account {
+            let id = format!("j{a}-{k}");
+            queued(&h, &account, &id);
+            let mut stream = TcpStream::connect(&address).await.unwrap();
+            stream
+                .write_all(
+                    format!(
+                        "GET /v1/executions/{id}?waitMs=10000 HTTP/1.1\r\nhost: x\r\n\
+                         authorization: Bearer {TOKEN}\r\nx-functions-account: {account}\r\n\
+                         {OPT_IN_HEADER}: 1\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            held.push(stream);
+        }
+    }
+    for _ in 0..500 {
+        if h.db.watchers().held() == wait.max_held {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(h.db.watchers().held(), wait.max_held);
+    // 64 ordinary connections, all open at once, each served.
+    let mut ordinary = Vec::new();
+    for k in 0..64 {
+        let mut stream = TcpStream::connect(&address).await.unwrap();
+        assert!(
+            health(&mut stream).await.contains(" 200 "),
+            "connection {k}"
+        );
+        ordinary.push(stream);
+    }
+    // And not one more: the room of the held reads is exactly theirs.
+    let mut extra = TcpStream::connect(&address).await.unwrap();
+    let _ = extra
+        .write_all(b"GET /health/live HTTP/1.1\r\nhost: x\r\n\r\n")
+        .await;
+    assert!(closed(&mut extra, Duration::from_secs(2)).await);
+    for stream in &mut ordinary {
+        assert!(health(stream).await.contains(" 200 "));
+    }
+    assert_eq!(h.db.watchers().held(), wait.max_held, "still held");
+    drop(held);
+    h.close().await;
+}

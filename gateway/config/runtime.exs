@@ -32,6 +32,11 @@ if config_env() == :prod do
       # before reaching funrun; keep it equal to FUNRUN_STORAGE_MAX_OBJECT_MB.
       functions_storage_max_bytes:
         String.to_integer(System.get_env("FUNCTIONS_STORAGE_MAX_MB", "64")) * 1_048_576,
+      # Held reads of executions (`waitMs`): requests held at once, in all
+      # and per account, on their own pool; beyond, answered at once.
+      functions_wait_max_held: String.to_integer(System.get_env("FUNCTIONS_WAIT_MAX_HELD", "16")),
+      functions_wait_max_held_per_account:
+        String.to_integer(System.get_env("FUNCTIONS_WAIT_MAX_HELD_PER_ACCOUNT", "4")),
       # Ranges webhooks may never reach beyond the built-in private ones:
       # our own public addresses (Contabo host, Coolify proxy), comma
       # separated, `1.2.3.4` or `1.2.3.0/24` (Gateway.Webhooks.Guard.cidrs!/1).

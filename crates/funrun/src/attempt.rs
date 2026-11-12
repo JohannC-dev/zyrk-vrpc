@@ -210,6 +210,7 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
                 Some("cancelled"),
                 0.0,
                 0.0,
+                0.0,
             );
             return engine.job_changed();
         }
@@ -389,6 +390,7 @@ fn observe_failure(
         Some(code),
         usage.cpu_ms,
         usage.read_ms,
+        usage.wall_ms,
     );
 }
 
@@ -405,6 +407,7 @@ fn fail_running(
 ) -> Result<Ending> {
     let now = now_ms();
     let output = usage.output_bytes.saturating_sub(output_before);
+    s.release_output_hold(job)?;
     if s.job(&job.account, &job.id)?.map(|j| j.status) != Some(JobStatus::Running) {
         s.measure(&job.account, &usage, output, Ending::Cancelled)?;
         return Ok(Ending::Cancelled);
@@ -969,7 +972,7 @@ impl Attempt {
         Ok(self
             .engine
             .db
-            .tx(|s| s.state_get(&self.job.account, &self.state_program(), key))?
+            .read(|s| s.state_get(&self.job.account, &self.state_program(), key))?
             .unwrap_or(Value::Null))
     }
 
@@ -991,7 +994,7 @@ impl Attempt {
         if self.committed_total.is_none() {
             self.committed_total = Some(match &memory {
                 Some(m) => m.state_bytes,
-                None => self.engine.db.tx(|s| s.state_bytes(&account, &program))?,
+                None => self.engine.db.read(|s| s.state_bytes(&account, &program))?,
             });
         }
         if !self.committed_keys.contains_key(&key) {
@@ -1000,7 +1003,7 @@ impl Attempt {
                 None => self
                     .engine
                     .db
-                    .tx(|s| s.state_value_bytes(&account, &program, &key))?,
+                    .read(|s| s.state_value_bytes(&account, &program, &key))?,
             };
             let bytes = if bytes > 0 {
                 bytes + key.len() as u64
@@ -1029,25 +1032,31 @@ impl Attempt {
         total
     }
 
-    /// Charges output bytes (kept when over the limit) against the attempt and workflow.
+    /// Charges output bytes (kept when over the limit) against the attempt
+    /// and workflow: from the attempt's reservation on the workflow when it
+    /// covers them (no commit), else in a transaction that may reserve the
+    /// next block (`policy::charge_output`).
     fn charge_output(&mut self, size: u64) -> Result<()> {
         self.usage.output_bytes += size;
         let options = self.engine.options.clone();
+        let limit = options.exec.output_bytes.saturating_mul(self.scale);
         let over_workflow = match &self.inline {
             Some(memory) => {
                 let mut m = ReplayMemory::lock(memory);
                 let workflow = m.workflows.entry(self.job.workflow.clone()).or_default();
                 workflow.outputs += size;
-                workflow.outputs > options.exec.output_bytes.saturating_mul(self.scale)
+                workflow.outputs > limit
             }
-            None => self
-                .engine
-                .db
-                .tx(|s| policy::charge_output(s, &options, &self.job, size))?,
+            None => policy::charge_attempt_output(
+                &self.engine.db,
+                &options,
+                &self.job,
+                size,
+                self.usage.output_bytes,
+                limit,
+            )?,
         };
-        if self.usage.output_bytes > options.exec.output_bytes.saturating_mul(self.scale)
-            || over_workflow
-        {
+        if self.usage.output_bytes > limit || over_workflow {
             return Err(fault(Kind::Limit, "output_limit").into());
         }
         Ok(())
@@ -1374,6 +1383,7 @@ impl Attempt {
                     (outcome == Ending::Cancelled).then_some("cancelled"),
                     self.usage.cpu_ms,
                     self.usage.read_ms,
+                    self.usage.wall_ms,
                 );
                 self.engine.job_changed()
             }
@@ -1433,6 +1443,7 @@ impl Attempt {
         let options = self.engine.options.clone();
         let job = self.job.clone();
         self.settle(s)?;
+        s.release_output_hold(&job)?;
         if s.job(&job.account, &job.id)?.map(|j| j.status) != Some(JobStatus::Running) {
             // Cancelled meanwhile (its children went with it).
             self.usage.wall_ms = (now_ms() - self.started_ms) as f64;
@@ -1555,6 +1566,7 @@ impl Attempt {
                     None,
                     self.usage.cpu_ms,
                     self.usage.read_ms,
+                    self.usage.wall_ms,
                 );
                 InlineEnd::Done(next)
             }

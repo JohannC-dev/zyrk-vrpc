@@ -3,8 +3,7 @@
  * `ctx` as the service, on exported history (`zyrk export`).
  *
  * Each execution gets a fresh V8 context (`node:vm`) in which the sandbox's
- * own bootstrap (`crates/funrun-sandbox/src/bootstrap.js`, copied into the
- * package at build) builds `ctx`, `console`, `TextEncoder`... before the
+ * own bootstrap (shipped in the package) builds `ctx`, `console`, `TextEncoder`... before the
  * bundle runs: the guest code paths are the production ones. This module
  * answers what the sandbox's natives and the orchestrator answer there:
  * history reads from the exported hours, state, jobs, subscriptions, logs,
@@ -35,7 +34,12 @@ import {
   type PendingEvent,
   type ReplayProgress,
 } from "./local-replay.js";
-import { LocalData, ReadFailed, spec as readSpec } from "./local-data.js";
+import {
+  LocalData,
+  ReadFailed,
+  spec as readSpec,
+  type ReadFailure,
+} from "./local-data.js";
 import {
   LocalStorage,
   StorageOpError,
@@ -52,6 +56,28 @@ import {
 } from "./sdk.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
+let batchReadsSaid = false;
+/**
+ * Batched history reads (`FUNRUN_BATCH_READS`, docs/READ_PATH.md section 5),
+ * one rule for both sides: the hosted sandboxes follow the variable of the
+ * funrun service, this runner the variable of its own process, read the same
+ * way (`on`, `1` or `true`: on; unset or anything else: off, the default of
+ * both). Set it the same way on both sides; when it is set here, the state
+ * used is said once per process on stderr.
+ */
+function batchReadsFromEnv(): boolean {
+  const raw = process.env.FUNRUN_BATCH_READS;
+  const v = (raw ?? "").trim();
+  const on = v === "on" || v === "1" || v === "true";
+  if (raw !== undefined && !batchReadsSaid) {
+    batchReadsSaid = true;
+    process.stderr.write(
+      `zyrk local runner: FUNRUN_BATCH_READS=${JSON.stringify(raw)}: batched history reads ${on ? "on" : "off"} (hosted functions batch only when the service has the same setting; off there by default)\n`,
+    );
+  }
+  return on;
+}
+
 let bootstrapText: string | undefined;
 /** The sandbox bootstrap shipped with the package (see scripts/build.mjs). */
 export function sandboxBootstrap(): string {
@@ -210,7 +236,7 @@ const INFRA_CODES = new Set([
   "storage_busy",
   "history_unavailable",
 ]);
-/** `funrun_sandbox::codes::kind_of_sdk_code`. */
+/** The kind of an execution ending on an uncaught SDK error, as the service decides it. */
 const kindOfSdkCode = (code: string): Kind =>
   LIMIT_CODES.has(code)
     ? "limit"
@@ -221,17 +247,30 @@ const kindOfSdkCode = (code: string): Kind =>
         : "program";
 
 const NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
-/** `natives::MAX_OP_BYTES`: 2 MiB here, 6 MiB with user storage (4 MiB chunks in base64). */
+/** Largest host operation: 2 MiB, 6 MiB with user storage (4 MiB chunks in base64). */
 const MAX_OP_BYTES = 2 * 1024 * 1024 + 4096;
 const MAX_STORAGE_OP_BYTES = 6 * 1024 * 1024 + 4096;
 const EMIT_OVERHEAD_BYTES = 768;
-/** `WebhookOptions` defaults: per-execution sends, payload and output charge. */
+/** Webhook defaults of the service: per-execution sends, payload and output charge. */
 const WEBHOOK_MAX_PER_EXECUTION = 32;
 const WEBHOOK_PAYLOAD_BYTES = 16 * 1024;
 const WEBHOOK_OVERHEAD_BYTES = 256;
-/** `WebhookOptions::queue_per_account` of the service. */
+/** Messages waiting per account in the service's webhook queue. */
 const WEBHOOK_QUEUE_LIMIT = 1000;
 const MAX_MESSAGE_BYTES = 2048;
+/**
+ * A saved answer whose coverage still had an open hour (`unsealed`, or open
+ * hours indexed up to `liveUntilMs`): the service may now answer otherwise.
+ */
+const openWhenExported = (v: Json) => {
+  const c = (v as { coverage?: Record<string, unknown> } | null)?.coverage;
+  return (
+    typeof c === "object" &&
+    c !== null &&
+    (c.unsealed === true ||
+      (c.liveUntilMs !== null && c.liveUntilMs !== undefined))
+  );
+};
 const jsonBytes = (v: unknown) =>
   Buffer.byteLength(JSON.stringify(v) ?? "null");
 const truncate = (m: string) =>
@@ -719,7 +758,7 @@ export class LocalRunner {
       );
     }
     if (e.error?.code === "cancelled") e.status = "cancelled";
-    // As `policy::fail_job`: a parent that fails for good (there are no
+    // As the service: a parent that fails for good (there are no
     // retries locally) cancels the jobs it started that are not over.
     if (e.status === "failed" || e.status === "cancelled")
       this.#cancelChildren(e);
@@ -841,8 +880,41 @@ export class LocalRunner {
         );
       return this.data;
     };
+    // A `ctx.data` call answered from the export: the answer saved, or the
+    // error saved instead (thrown as the sandbox throws the reader's), or
+    // `local_data_missing`.
+    const saved = (
+      answer: () => Json | undefined,
+      failure: () => ReadFailure | undefined,
+      missing: string,
+    ) => {
+      let value: Json | undefined;
+      let failed: ReadFailure | undefined;
+      try {
+        value = answer();
+        failed = value === undefined ? failure() : undefined;
+      } catch (error) {
+        if (error instanceof ReadFailed)
+          throw sdkError(fromRead(error.failure));
+        throw error;
+      }
+      if (failed) throw sdkError(fromRead(failed));
+      if (value === undefined)
+        throw sdkError(program("local_data_missing", missing));
+      if (openWhenExported(value))
+        this.#warn(
+          "Totals or volume search pages were exported while an hour was still open: the service may now answer otherwise. Run zyrk export again (--totals, --volume-search) to download them again.",
+        );
+      charge(jsonBytes(value));
+      return guestJson(value);
+    };
     return {
       maxDepth: this.limits.account.maxDepth,
+      // Batched history reads, as the sandbox's switch (`FUNRUN_BATCH_READS`,
+      // off by default): same order of calls and settlements as there; the
+      // hint has nothing to do here (no cold disk).
+      batchReads: batchReadsFromEnv(),
+      hint: () => undefined,
       fail: (code: unknown, message: unknown) =>
         sdkError(
           new HostError(
@@ -923,7 +995,7 @@ export class LocalRunner {
         if (hour === null) return null;
         if (hour.stale)
           this.#warn(
-            "Some hours were open or not sealed when they were exported: the service may now answer otherwise. Run zyrk export again to download them again.",
+            "Some hours were open or not sealed when they were exported, or were exported by an older version: the service may now answer otherwise. Run zyrk export again to download them again.",
           );
         if (hour.recut)
           this.#warn(
@@ -942,16 +1014,11 @@ export class LocalRunner {
           throw sdkError(
             program("invalid_argument", "Expected a mint address"),
           );
-        const value = data().totals(mint, quote);
-        if (value === undefined)
-          throw sdkError(
-            program(
-              "local_data_missing",
-              `No exported totals for ${mint}: zyrk export --totals ${mint}${quote ? ` --quote ${quote}` : ""}`,
-            ),
-          );
-        charge(jsonBytes(value));
-        return guestJson(value);
+        return saved(
+          () => data().totals(mint, quote),
+          () => data().totalsFailure(mint, quote),
+          `No exported totals for ${mint}: zyrk export --totals ${mint}${quote ? ` --quote ${quote}` : ""}`,
+        );
       },
       info: (mint: unknown) => {
         readAllowed();
@@ -960,50 +1027,24 @@ export class LocalRunner {
           throw sdkError(
             program("invalid_argument", "Expected a mint address"),
           );
-        // `/info` is `totals` without volumes: derived from the exported totals.
-        const t = data().totals(mint, null) as
-          | { creation?: Json; metadata?: Json; createdMs?: Json }
-          | undefined;
-        if (t === undefined)
-          throw sdkError(
-            program(
-              "local_data_missing",
-              `No exported totals for ${mint}: zyrk export --totals ${mint}`,
-            ),
-          );
-        const creation = (t.creation ?? null) as Json;
-        const metadata = (t.metadata ?? null) as Json;
-        const created =
-          creation !== null &&
-          typeof creation === "object" &&
-          !Array.isArray(creation) &&
-          typeof (creation as { timestamp?: unknown }).timestamp === "number"
-            ? ((creation as { timestamp: number }).timestamp as Json)
-            : ((t.createdMs ?? null) as Json);
-        const value: Json = {
-          mint,
-          known: creation !== null || metadata !== null || created !== null,
-          createdMs: created,
-          creation,
-          metadata,
-        };
-        charge(jsonBytes(value));
-        return guestJson(value);
+        // Only as the service answered it: an older export saved the totals
+        // alone, and the service's info is not derived from them (`known`,
+        // `createdMs` and `creation` differ).
+        return saved(
+          () => data().info(mint),
+          () => data().infoFailure(mint),
+          `No exported info for ${mint} (exports by older versions saved only its totals): zyrk export --totals ${mint}`,
+        );
       },
       volume: (text: unknown) => {
         readAllowed();
         e.usage.readCalls++;
         const params = JSON.parse(String(text)) as [string, string][];
-        const page = data().volumePage(params);
-        if (page === undefined)
-          throw sdkError(
-            program(
-              "local_data_missing",
-              `No exported volume page for these parameters: zyrk export --volume-search '${JSON.stringify(Object.fromEntries(params.filter(([k]) => k !== "cursor")))}'`,
-            ),
-          );
-        charge(jsonBytes(page));
-        return guestJson(page);
+        return saved(
+          () => data().volumePage(params),
+          () => data().volumeFailure(params),
+          `No exported volume page for these parameters: zyrk export --volume-search '${JSON.stringify(Object.fromEntries(params.filter(([k]) => k !== "cursor")))}'`,
+        );
       },
       encode: (text: unknown) => {
         const bytes = Buffer.from(String(text), "utf8");
@@ -1745,9 +1786,9 @@ export interface KeepStorage {
   readonly keys?: readonly string[];
 }
 
-/** The service's `ReplayLimits::max_duration_ms` (30 min). */
+/** Longest replay of the service (30 min). */
 export const REPLAY_MAX_DURATION_MS = 30 * 60_000;
-/** The service's `FeedLimits::replay_bytes` (16 MiB). */
+/** Unread feed of one replay on the service (16 MiB). */
 export const REPLAY_FEED_BYTES = 16 * 1024 * 1024;
 
 const checkKeep = (k: KeepStorage): KeepStorage => {

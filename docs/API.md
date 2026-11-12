@@ -59,6 +59,19 @@ le wallet est `trader`, sans déduplication par token.
   recommencée si l'heure source a été réparée entre deux pages.
 * `min`, `max` : décimaux dans l'unité choisie. Tri volume décroissant puis mint.
 * Champs : `volume`, `buyVolume`, `sellVolume`, `buys`, `sells`.
+* Coût : une fenêtre de moins d'un jour lit, dans les jours qu'elle touche,
+  les lignes des heures de la fenêtre et de l'heure de chaque côté (plus les
+  lignes « journée entière » d'avant l'index version 1) ; une fenêtre d'un jour
+  ou plus lit toutes les lignes de ses jours. Les clés viennent de l'index par
+  jour, les lignes sont lues par lots de 2048 dans l'ordre des clés, leurs
+  pages lues à l'avance en parallèle (un lot pendant que le précédent est
+  traité). `429 query_work_limit` au-delà de 5 s de travail du serveur, sans
+  compter l'attente de ces lectures anticipées (bornées à 1 Gio par requête),
+  ou de 6 s en tout (l'index est en `journal_mode=DELETE` : une lecture
+  longue retarde le commit du collecteur) : la même fenêtre répond à froid
+  comme à chaud. Mesuré
+  (disque simulé à 0,7 ms par lecture, données de 2,2 fois la production par
+  jour) : 1 h ≈ 1 s, une journée ≈ 3–4 s à froid.
 
 ## Cumul depuis création
 
@@ -209,12 +222,25 @@ d'heure, `normalizationSkipped`, `preparedBytes`), `coverage` (première
 page), `retentionHorizonMs`, `sealedUntilMs`, `workCost` (`hoursPrepared` et
 `prepareMs` : préparations servies pour la première fois par cette page).
 
+Une fenêtre lit ses heures et une voisine de chaque côté (une ligne peut être
+rangée dans le fichier de l'heure voisine), sauf une voisine dont les bornes
+de lignes (`hours.ts_min`, `ts_max`, docs/DESIGN.md) prouvent qu'elle n'a
+aucune ligne dans `[since_ms, until_ms)` : ni préparée ni fusionnée. Elle
+figure alors dans `hours` sous la forme `{"hour": H, "prepared": false,
+"normalizationSkipped": N}` quand N est connu sans la préparer (sinon elle
+n'y figure pas, ce qui n'arrive qu'avant la fenêtre). Items, ordre,
+curseurs et couverture ne changent pas ; seuls `hours` (moins d'entrées
+complètes) et `workCost` (moins d'heures préparées) changent.
+`TOKEN_API_REPLAY_HOUR_BOUNDS=0` lit toutes les voisines comme avant.
+
 **Préparation, jamais dans la requête.** Une heure est préparée une fois par
 (heure, révision, ensemble de tokens), quelle que soit la fenêtre : toutes
 ses lignes, triées, dans des fichiers zstd temporaires
 (`$TOKEN_API_REPLAY_DIR`, défaut le répertoire temporaire,
 `token-api-replay-<pid>/`) ; la fenêtre `[since_ms, until_ms)` est filtrée à
-la fusion sur `time.ms`. Préparer une heure de tous les tokens prend des
+la fusion sur `time.ms`. Les blocs d'une heure sont localisés en une requête
+et lus par groupes de 2 Mo ; l'instantané de l'index est relâché une fois
+la lecture planifiée. Préparer une heure de tous les tokens prend des
 minutes : cela se fait uniquement sur un pool dédié, hors des threads HTTP.
 Une requête n'attend jamais :
 
@@ -232,6 +258,11 @@ Une requête n'attend jamais :
   `429 {"error":"replay_busy","detail":{"retryAfterMs":N,"retryAfterSeconds":S}}` ;
 - préparation échouée : `502 {"error":"replay_prepare_failed","detail":{"message":...}}`,
   une seule fois (la requête suivante relance la préparation).
+- répertoire de replay non inscriptible (réglage de déploiement,
+  `TOKEN_API_REPLAY_DIR`, vérifié au démarrage) : chaque requête de replay
+  répond aussitôt `503 {"error":"replay_unavailable","detail":{"reason":"replay_dir_unwritable","message":...}}` ;
+  réessayer n'y change rien tant que l'opérateur ne l'a pas corrigé
+  (voir docs/DEPLOY.md, « Cache des replays de token-api »).
 
 Le client redemande après `retryAfterMs`. Pendant qu'une page est lue,
 l'heure suivante est préparée si le pool est libre.
@@ -258,6 +289,7 @@ Réglages (variables d'environnement de token-api) :
 | `TOKEN_API_REPLAY_QUEUE` | 4 | travaux en attente au plus (au-delà : `429`) |
 | `TOKEN_API_REPLAY_CACHE_HOURS` | 12 | heures préparées gardées (fichiers supprimés à l'éviction, une fois plus lus) |
 | `TOKEN_API_REPLAY_DIR` | répertoire temporaire | fichiers des heures préparées |
+| `TOKEN_API_REPLAY_HOUR_BOUNDS` | activé | `0` : lit toutes les voisines d'une fenêtre, sans regarder leurs bornes de lignes |
 
 Les répertoires `token-api-replay-*` de processus terminés sont supprimés au
 démarrage de token-api ; les fichiers d'une préparation qui échoue sont
@@ -271,7 +303,7 @@ Coût et mesures : `examples/replay_cost.rs` ; tenue en charge :
 `wss://<PHX_HOST>/v1/stream/websocket?api_key=thk_…&vsn=2.0.0` (Phoenix Channels v2,
 clients officiels `phoenix` JS ou équivalents).
 
-* `trades:<mint>` : événements `trade` (format opération) du token demandé.
+* `trades:<mint>` : événements `trade` (format opération, avec `market`) du token demandé.
   Pas de canal de tous les trades du marché.
 * `signals` : `subscribe {"scope":"token","mint":"…","threshold":"100"}` ou
   `{"scope":"global","threshold":"500"}` → réponse `{id, state}` :
