@@ -11,9 +11,11 @@ defmodule GatewayWeb.StreamSocket do
   Une révocation synchronisée ferme les connexions concernées (code 1000), de
   même qu'une clé passée à un autre compte (le client se reconnecte avec ses
   droits actuels ; la réponse au join `functions` nomme le compte). Avec
-  `on_refusal=close`, une clé invalide est refusée par une fermeture 4401
-  (`key_suspended` : 4403) au lieu d'un 403 illisible pour un client
-  WebSocket. Une limite `ws`/`subs` abaissée ne ferme que ce qui la dépasse :
+  `on_refusal=close`, une clé refusée par la table à jour est fermée avec
+  le code 4401 au lieu d'un 403 illisible pour un client WebSocket. Une
+  table « à jour » peut ne pas encore connaître une clé toute neuve (ou
+  avoir perdu une clé le temps d'une synchronisation) : 4401 est un indice,
+  pas une preuve ; le client ne s'arrête que si le refus dure (cf. le SDK). Une limite `ws`/`subs` abaissée ne ferme que ce qui la dépasse :
   les connexions les plus récentes au-delà de `ws`, celles qui tiennent plus
   de `subs` abonnements. Si la dernière synchronisation devient trop
   ancienne, toutes les connexions sont fermées.
@@ -35,11 +37,19 @@ defmodule GatewayWeb.StreamSocket do
   #
   # A refused connect is an HTTP 403 on the upgrade, which a WebSocket client
   # cannot read (to it, a 403 is a network failure). With `on_refusal=close`
-  # a key known to be invalid (`invalid_key`, `key_suspended`, from an
-  # up-to-date key table only) is instead accepted and closed at once by
-  # `init/1` with close code 4401 or 4403, holding no slot and joining
-  # nothing. Every other refusal stays a 403: a stale or not yet loaded key
-  # table (`auth_unavailable`, a starting gateway), the `ws` limit.
+  # a key the key table refuses (`invalid_key`, `key_suspended`, from a
+  # fresh table only) is instead accepted and closed at once by `init/1`
+  # with close code 4401, holding no slot and joining nothing. Every other
+  # refusal stays a 403: a stale or not yet loaded key table
+  # (`auth_unavailable`, a starting gateway), the `ws` limit.
+  #
+  # 4401 is a suspicion, not a proof: a fresh table is one synced less than
+  # `key_max_staleness_ms` ago, so it may not hold a key created since its
+  # last successful sync (up to that bound plus the 10 s fetch timeout
+  # while Convex cannot be reached), or may briefly miss one. The SDK ends a
+  # stream only after refusals persisting longer than that. A single code
+  # for both reasons: the snapshot holds active accounts' keys only, so a
+  # suspended or pending account's key is absent, i.e. `invalid_key`.
   @impl true
   def connect(%{"api_key" => raw} = params, socket, _info) do
     case admit(raw) do
@@ -83,15 +93,13 @@ defmodule GatewayWeb.StreamSocket do
     end
   end
 
-  @close_codes %{invalid_key: 4401, key_suspended: 4403}
-
   # A socket accepted only to be refused (`on_refusal=close`): closed before
   # any frame of the client is read.
   defoverridable init: 1
 
   @impl true
-  def init({_, %Phoenix.Socket{assigns: %{refused: code}}} = state),
-    do: {:stop, :normal, Map.fetch!(@close_codes, code), state}
+  def init({_, %Phoenix.Socket{assigns: %{refused: _}}} = state),
+    do: {:stop, :normal, 4401, state}
 
   def init(state), do: super(state)
 

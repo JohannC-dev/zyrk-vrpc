@@ -71,7 +71,11 @@ defmodule GatewayWeb.StreamSocketTest do
 
     if status == 101 do
       {:ok, conn, ws} = Mint.WebSocket.new(conn, ref, status, headers)
-      {:open, %{conn: conn, ref: ref, ws: ws}}
+      # Frames that came with the upgrade's answer (a socket closed at once
+      # by the server sends its close frame in the same packet as the 101).
+      data = for {:data, ^ref, d} <- responses, into: "", do: d
+      {:ok, ws, early} = Mint.WebSocket.decode(ws, data)
+      {:open, %{conn: conn, ref: ref, ws: ws, early: early}}
     else
       Mint.HTTP.close(conn)
       {:refused, status}
@@ -90,6 +94,10 @@ defmodule GatewayWeb.StreamSocketTest do
               do: {conn, acc},
               else: until_done(conn, ref, acc)
 
+          # Answered, then the TCP connection closed in the same read.
+          {:error, conn, _, responses} ->
+            {conn, acc ++ responses}
+
           :unknown ->
             until_done(conn, ref, acc)
         end
@@ -99,6 +107,8 @@ defmodule GatewayWeb.StreamSocketTest do
   end
 
   # The next frames the server sends (at least one).
+  defp frames(%{early: [_ | _] = early} = c), do: {early, %{c | early: []}}
+
   defp frames(%{conn: conn, ref: ref, ws: ws} = c) do
     receive do
       message ->
@@ -109,8 +119,12 @@ defmodule GatewayWeb.StreamSocketTest do
             c = %{c | conn: conn, ws: ws}
             if frames == [], do: frames(c), else: {frames, c}
 
-          {:error, conn, _, _} ->
-            {[:closed], %{c | conn: conn}}
+          # The server closed the TCP connection right after its last frames
+          # (a fast close): `responses` still holds them (the close frame).
+          {:error, conn, _, responses} ->
+            data = for {:data, ^ref, d} <- responses, into: "", do: d
+            {:ok, ws, frames} = Mint.WebSocket.decode(ws, data)
+            {frames ++ [:closed], %{c | conn: conn, ws: ws}}
 
           :unknown ->
             frames(c)
@@ -118,6 +132,13 @@ defmodule GatewayWeb.StreamSocketTest do
     after
       5_000 -> flunk("no frame from the server")
     end
+  end
+
+  # Frames until the server's close frame (included).
+  defp until_close(c, acc) do
+    {frames, c} = frames(c)
+    acc = acc ++ frames
+    if Enum.any?(acc, &match?({:close, _, _}, &1)), do: acc, else: until_close(c, acc)
   end
 
   defp send_text(%{conn: conn, ref: ref, ws: ws} = c, frame) do
@@ -151,14 +172,17 @@ defmodule GatewayWeb.StreamSocketTest do
       assert {:open, c} = upgrade(port, %{"api_key" => raw, "on_refusal" => "close"}),
              "#{change}"
 
-      assert {[{:close, 4401, _}], _} = frames(c), "#{change}"
+      assert {[{:close, 4401, _} | _], _} = frames(c), "#{change}"
     end
   end
 
-  test "with on_refusal=close a suspended account is closed with 4403", %{port: port} do
+  # The snapshot holds active accounts' keys only (a suspended or pending
+  # account's key is absent: `unknown` above); a row that says `suspended`
+  # gets the same 4401, the one refusal close a client has to handle.
+  test "with on_refusal=close a suspended account is closed with the same 4401", %{port: port} do
     Keys.put_all([row(%{"accountStatus" => "suspended"})])
     assert {:open, c} = upgrade(port, %{"api_key" => @raw, "on_refusal" => "close"})
-    assert {[{:close, 4403, _}], _} = frames(c)
+    assert {[{:close, 4401, _} | _], _} = frames(c)
   end
 
   # What a gateway answers while it starts (no key table yet) or when its
@@ -192,7 +216,7 @@ defmodule GatewayWeb.StreamSocketTest do
     Process.sleep(100)
     Keys.put_all([row(%{"status" => "revoked"})])
     assert {:open, c} = upgrade(port, params)
-    assert {[{:close, 4401, _}], _} = frames(c)
+    assert {[{:close, 4401, _} | _], _} = frames(c)
     Keys.put_all([row(%{"limits" => %{"rpm" => 100, "daily" => 1000, "ws" => 1, "subs" => 4}})])
     assert {:open, _} = upgrade(port, params)
   end
@@ -209,6 +233,23 @@ defmodule GatewayWeb.StreamSocketTest do
              "phx_reply",
              %{"status" => "ok", "response" => %{"replay" => true, "account" => "acct-socket"}}
            ]
+  end
+
+  # The key table goes stale between the connect and the join: the join is
+  # refused `unauthorized` and the socket closed (1000), the same answer as a
+  # revoked key's; the SDK takes both as a suspicion, never as final.
+  test "a key table stale between connect and join: join refused unauthorized, socket closed 1000",
+       %{port: port} do
+    assert {:open, c} = upgrade(port, %{"api_key" => @raw, "on_refusal" => "close"})
+    :ets.insert(:gateway_keys, {:synced_at, System.system_time(:millisecond) - 3_600_000})
+    c = send_text(c, ["1", "1", "functions", "phx_join", %{}])
+    assert [{:text, reply} | rest] = until_close(c, [])
+
+    assert ["1", "1", "functions", "phx_reply", %{"status" => "error", "response" => response}] =
+             Jason.decode!(reply)
+
+    assert response == %{"reason" => "unauthorized"}
+    assert Enum.any?(rest, &match?({:close, 1000, _}, &1)), inspect(rest)
   end
 
   # What the SDK sees when the key moves: the socket closed (1000), then a new
