@@ -566,18 +566,28 @@
   // `volumeSearch` page) waits in the batch, in call order: at the
   // checkpoint the reads are handed to the sandbox as a hint, 64 at a time
   // (their disk work overlaps), and the calls are made one by one in call
-  // order, each settling its promise before the next starts. "Together" = made in the same synchronous
+  // order, each settling its promise before the next starts. A call made
+  // while the checkpoint makes them (by guest code a settlement runs, e.g. a
+  // `then` getter on Object.prototype) goes to the next batch: a checkpoint
+  // only makes the calls it found. "Together" = made in the same synchronous
   // run as the read that opened the batch, or in a microtask queued before
   // that read. Sequential code (each call made after the previous one
   // settled) never waits: its batch holds nothing.
   const batching = N.batchReads === true;
   const BATCH = 64;
+  // Checkpoints in a row, each started for calls made during the one before:
+  // past this, such calls are made at once, as when off (and recurse as they
+  // would there, to the stack limit, instead of queueing microtasks forever).
+  const MAX_REENTRY = 1000;
   const reflectApply = Reflect.apply;
   const promiseThen = PromiseCtor.prototype.then;
   // `then` of this promise looks up no guest-reachable species.
   const ready = PromiseCtor.resolve();
   Object.defineProperty(ready, "constructor", { value: undefined });
   let open = false;
+  // Calls are made at once (see MAX_REENTRY).
+  let direct = false;
+  let reentry = 0;
   // Calls waiting in the open batch: a list of { run, hint, next, resolve, reject }.
   let first = null;
   let last = null;
@@ -590,37 +600,48 @@
       last = q;
     });
   const checkpoint = () => {
-    while (first !== null) {
+    // The calls found now; later ones wait for the next checkpoint.
+    let q = first;
+    first = null;
+    last = null;
+    direct = reentry >= MAX_REENTRY;
+    while (q !== null) {
       // Up to BATCH calls: their reads hinted at once, then made in order.
       epoch++;
       let n = 0;
       let hinted = 0;
-      for (let q = first; q !== null && n < BATCH; q = q.next) {
+      for (let r = q; r !== null && n < BATCH; r = r.next) {
         n++;
-        if (q.hint !== null && q.hint(epoch)) hinted++;
+        if (r.hint !== null && r.hint(epoch)) hinted++;
       }
       if (hinted > 0) N.hint();
-      for (let i = 0; i < n && first !== null; i++) {
-        const q = first;
-        first = q.next;
-        if (first === null) last = null;
+      for (; n > 0; n--) {
+        const c = q;
+        q = c.next;
         let value;
         try {
-          value = q.run();
+          value = c.run();
         } catch (e) {
-          q.reject(e);
+          c.reject(e);
           continue;
         }
-        q.resolve(value);
+        c.resolve(value);
       }
     }
-    open = false;
+    direct = false;
+    if (first === null) {
+      reentry = 0;
+      open = false;
+    } else {
+      reentry++;
+      reflectApply(promiseThen, ready, [checkpoint]);
+    }
   };
   const openBatch = () => {
     open = true;
     reflectApply(promiseThen, ready, [checkpoint]);
   };
-  const waiting = () => open;
+  const waiting = () => open && !direct;
   const tradesBatched = (kind) => (key, w) => {
     if (typeof key !== "string") throw fail("invalid_argument", "Expected an address string");
     const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx } = checkWindow(w);
@@ -651,7 +672,7 @@
         };
         const nextNow = async () => {
           if (done || closed) return end();
-          openBatch();
+          if (!direct) openBatch();
           return read();
         };
         const returnNow = async (value) => {

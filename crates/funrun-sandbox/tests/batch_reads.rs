@@ -115,6 +115,8 @@ fn program_text() -> String {
         raceFirst: async (ctx) => {{ const w = await Promise.race([{it_b}.next(), Promise.resolve("resolved")]); return typeof w === "string" ? w : "read"; }},
         pushOrder: async (ctx) => {{ const out = []; const cached = async (k) => k; await Promise.all([(async () => out.push((await {it_a}.next()).value.length))(), (async () => out.push((await {it_b}.next()).value.length))(), (async () => out.push(await cached("cached")))()]); return out; }},
         microtask: async (ctx) => {{ {it_a}.next(); const order = []; const p = {it_b}.next(); p.then(() => order.push("read")); Promise.resolve().then(() => order.push("other")); await p; return order; }},
+        thenGetter: async (ctx) => {{ const c = {it_c}; let n = 0; Object.defineProperty(Object.prototype, "then", {{ configurable: true, get() {{ n++; c.next(); return undefined; }} }}); {it_a}.next(); try {{ await {it_b}.next(); }} catch (e) {{}} delete Object.prototype.then; return n > 0; }},
+        thenGetterKept: async (ctx) => {{ const c = {it_c}; let n = 0; Object.defineProperty(Object.prototype, "then", {{ configurable: true, get() {{ n++; c.next(); return undefined; }} }}); {it_a}.next(); try {{ await {it_b}.next(); }} catch (e) {{}} return n > 0; }},
         resolvedAwait: async (ctx) => {{ const order = []; await Promise.all([(async () => {{ await {it_a}.next(); order.push("a"); }})(), (async () => {{ await {it_b}.next(); order.push("b"); }})(), (async () => {{ await 1; order.push("one"); }})()]); return order; }},
         "#,
         it_m = it("m"),
@@ -388,5 +390,25 @@ fn cancel_stops_a_batch() {
             "batch {batch}"
         );
         assert!(started.elapsed() < Duration::from_millis(1_000));
+    }
+}
+
+/// A `then` getter on Object.prototype that reads at each call: every
+/// settlement of a read runs it. Off, the reads recurse until the stack
+/// overflows (a rejection the program ignores) and the function ends; on, a
+/// call made during a checkpoint goes to the next one, and past
+/// `MAX_REENTRY` checkpoints in a row such calls are made at once, as off.
+#[test]
+fn reads_made_by_settlements_go_to_the_next_batch() {
+    let limits = ExecLimits {
+        cpu_ms: 3_000,
+        wall_ms: 10_000,
+        ..ExecLimits::default()
+    };
+    for function in ["thenGetter", "thenGetterKept"] {
+        let off = run(false, reader(0, 0), function, json!({}), limits.clone());
+        let on = run(true, reader(0, 0), function, json!({}), limits.clone());
+        assert_eq!(off.outcome, json!(true), "{function} off");
+        assert_eq!(on.outcome, json!(true), "{function} on");
     }
 }
