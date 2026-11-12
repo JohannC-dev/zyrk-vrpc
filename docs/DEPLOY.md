@@ -900,9 +900,13 @@ version 2 en cours continue tel quel).
   ancien binaire (`drop-wallet-tables` les copie telles quelles).
 
 Coût du remplissage (24 h réelles, 1 worker, priorité basse, machine
-chargée) : FILL_COST. Les heures scellées par le nouveau collecteur ne
+chargée) : 475 à 1 035 s pour 24 heures (≈ 20 à 43 s par heure, surtout le
+décodage des blocs) ; transaction d'écriture médiane 4 ms, 90 % sous 26 ms,
+la plus longue 0,2 s (3,4 s une fois, pendant des compilations qui
+saturaient le disque). Les heures scellées par le nouveau collecteur ne
 coûtent rien de plus à remplir : le calcul se fait pendant le scellement
-(SEAL_COST).
+(≈ 1,5 s de CPU sur une heure d'environ 1 M de lignes, ≈ 0,7 % d'un
+scellement).
 
 À la main, collecteur en marche ou non :
 `history2 fill-hour-bounds /data/thp2 [--workers N] [--max-hours N]`
