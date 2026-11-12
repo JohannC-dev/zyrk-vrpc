@@ -23,6 +23,21 @@ Chacune a un interrupteur.
 
 Les mêmes réglages existent en code : `ColumnsReader::with_options(ReadOptions { .. })`.
 
+Hébergé, ces variables se posent sur le service funrun : il vide
+l'environnement de chaque sandbox et lui passe toutes celles de ce tableau
+(`funrun::sandbox::FORWARDED_ENV`, avec `RUST_BACKTRACE`,
+`FUNRUN_SANDBOX_LOG`, `HISTORY_COLUMNS_DECODER` ; vérifié par
+`crates/funrun/tests/sandbox_env.rs`, qui relit ce tableau). Au démarrage,
+funrun écrit l'état que reçoivent ses sandboxes
+(`"event":"sandbox_read_switches"`). `FUNRUN_BATCH_READS` suit une seule
+règle des deux côtés : chaque côté lit la variable de son propre processus,
+de la même façon (`on`, `1`, `true` : allumé ; absente ou autre valeur :
+coupé, le défaut des deux). Pour que hébergé et local soient d'accord, la
+poser de la même façon sur le service funrun et dans le shell qui lance le
+SDK ; dès qu'elle est posée, le lanceur local écrit une fois sur sa sortie
+d'erreur l'état qu'il utilise. Si le défaut hébergé change un jour, celui du
+SDK change dans la même version.
+
 ## 1. Une file de lecture par processus (`src/read_queue.rs`)
 
 - Les lectures de `token_history::pread` (blocs, signatures, `addrs.bin`,
@@ -287,9 +302,15 @@ d'index puis ses propres blocs. La lecture anticipée (section 3) ne couvre
 ni les deux premières heures d'une portée, ni « une heure de chacune de N
 portées ».
 
-Coupé (défaut) : le bootstrap prend exactement le code d'avant
-(`tradesNow`, `totalsNow`, `infoNow`, `volumeSearch` inchangés), aucun appel
-de `N.hint`, aucune microtâche en plus.
+Coupé (défaut) : le bootstrap est celui d'avant, ligne pour ligne (le code
+en lot est ajouté à la fin, seule la ligne `data:` de `start` choisit) :
+aucun appel de `N.hint`, aucune microtâche en plus, et la même surface pour
+le code invité — noms, `length`, `constructor`, texte source des fonctions,
+ordre et descripteurs des propriétés de `ctx`, de `ctx.data`, des
+itérateurs et de leurs résultats, lignes du bootstrap dans les piles
+d'appels, nombre de microtâches avant chaque règlement
+(`crates/funrun-sandbox/tests/api_surface.rs`, contre un instantané pris
+avec le bootstrap d'`opt/integration`).
 
 ### Mécanisme (allumé)
 
@@ -314,7 +335,18 @@ de `N.hint`, aucune microtâche en plus.
   appels sont faits un par un, sur le thread de l'isolat, dans l'ordre des
   appels, chacun réglant sa promesse avant que le suivant commence. Le
   décodage reste sur le thread de l'isolat, compté dans `read_ms` comme
-  avant.
+  avant. Toutes les tranches sont faites (testé de 63 à 200 lectures
+  ensemble, `more_reads_than_one_slice_all_settle`).
+- **Un point de contrôle ne fait que les appels qu'il trouve en
+  commençant.** Un appel fait pendant qu'il les fait (du code invité lancé
+  par un règlement, p. ex. un getter `then` sur `Object.prototype` qui lit à
+  chaque appel) attend le point de contrôle suivant, mis en file après les
+  réactions déjà en file : le travail d'un point de contrôle est borné, et
+  le code invité reprend entre deux. Au-delà de 1 000 points de contrôle de
+  suite relancés ainsi, ces appels sont faits tout de suite, comme coupé (où
+  ils s'appellent l'un l'autre jusqu'à la limite de pile) : un tel getter
+  jamais retiré ne met pas de microtâches en file sans fin
+  (`reads_made_by_settlements_go_to_the_next_batch`, les deux états).
 - **L'indication** (`crates/history-columns/src/hint.rs`) : les pages du
   B-tree `keys` que les recherches d'id de toutes ces portées visitent, lues
   niveau par niveau, chaque niveau en un lot recouvert (`btree.rs`, par la
@@ -343,36 +375,89 @@ de `N.hint`, aucune microtâche en plus.
   pendant le passage synchrone.
 - Comptes : `read_calls`, `read_bytes`, `host_ops` inchangés (l'indication
   n'est pas un appel de lecture) ; le temps CPU de l'indication compte dans
-  `read_ms` (≈ 35-40 µs par portée à chaud, mesuré : 1,1 ms pour 29 tokens
-  rares, 2,2 ms pour 59) ; ses attentes disque (le parcours des pages
-  d'index) comptent dans le temps réel, à la place de celles que les
-  lectures auraient faites.
+  `read_ms`, **5 ms au plus par tranche de 64** (`hint::CPU_BUDGET_NS`,
+  temps CPU du thread de l'isolat, demandé avant chaque étape : chaque
+  paquet de 64 pages d'un parcours de B-tree, les postings de chaque token
+  — le plan s'arrête aux trois quarts —, les emplacements, les indications
+  de chaque requête ; ce qui est planifié quand il est épuisé est indiqué,
+  rien d'autre ; au plus 5,3 ms mesuré). Mesuré (64 tokens actifs, une
+  tranche, médiane de 9, `batch_cost`) : à chaud, index v2 1,6-2,1 ms
+  (26-33 µs par portée), index v1 2,9-4,3 ms (47-68 µs) ; avant la borne et
+  la lecture des postings arrêtée tôt, v2 2,2-2,7 ms (34-43 µs), v1
+  3,7-5,4 ms (60-86 µs, jusqu'à 6-15 ms), fenêtre de 31 jours comprise. À
+  froid, l'indication charge les pages d'index (temps système compté à
+  l'isolat) : v2 ≈ 3,3-4 ms, v1 ≈ 33 ms sans borne, du travail que les
+  lectures ne font alors plus (CPU total de l'exécution égal ou plus bas que
+  coupé) ; la borne coupe donc une partie du gain à froid sur v1 (voir les
+  mesures). Ses attentes disque (le parcours des pages d'index) comptent
+  dans le temps réel, à la place de celles que les lectures auraient
+  faites.
 - Isolation : aucun nouvel appel système (`pread`, `preadv2`,
   `posix_fadvise`, `open`, `fstat`, déjà utilisés par la file et le
   préchargement des pages du B-tree) ; vérifié sous seccomp + Landlock +
   netns (`batch_bench` avec `ISOLATION=1`) et
   `FUNRUN_REQUIRE_ISOLATION=1 cargo test -p funrun-sandbox`, dans les deux
   états de l'interrupteur.
-- Lanceur local du SDK : même bootstrap, même interrupteur (lit
-  `FUNRUN_BATCH_READS`, coupé par défaut ; à basculer avec le défaut
-  hébergé) ; son `N.hint` ne fait rien (pas de disque froid), mais l'ordre
-  des appels et des règlements est le même qu'hébergé
+- Lanceur local du SDK : même bootstrap, même règle (la variable
+  `FUNRUN_BATCH_READS` de son processus, coupé par défaut, son état écrit
+  une fois sur la sortie d'erreur dès qu'elle est posée ; voir les
+  interrupteurs) ; son `N.hint` ne fait rien (pas de disque froid), mais
+  l'ordre des appels et des règlements est le même qu'hébergé
   (`tests/local_parity.rs`, fonction `orders`, passe dans les deux états).
 
 ### Ce qui change pour le code invité (allumé)
 
-Ne change pas (tests `crates/funrun-sandbox/tests/batch_reads.rs`, sonde
-`research/auto-batch/batch-order.mjs`) : les valeurs rendues ; l'ordre des
-appels d'historique entre eux, `tokenTotals`/`tokenInfo`/`volumeSearch`
-compris ; l'ordre de règlement de leurs promesses (ordre des appels) ; un
-même itérateur (deux `next()` avant le premier règlement : heures 1 puis 2 ;
-`next()` après la fin : `done` ; `return()` entre deux `next()` : le `next()`
-d'avant lit, celui d'après rend `done`) ; chaque erreur sur sa promesse, dans
-l'ordre ; les erreurs d'arguments au moment de l'appel ; la limite
-`read_bytes` atteinte par la même lecture ; `read_ms`, temps réel et
-annulation arrêtant le lot à la même lecture (à celle en cours près) ; tout
-code séquentiel (chaque appel fait après le règlement du précédent) : rien
-n'attend, aucune indication (la microtâche ajoutée est vide, invisible).
+**Garanti** (le test de propriété `crates/funrun-sandbox/tests/batch_prop.rs`
+le vérifie sur 300 programmes tirés au hasard par mode, graine fixe, et sur
+3 600 en mode long ; et `tests/batch_reads.rs`) :
+
+- les résultats et les erreurs : chaque tâche rend la même valeur ou la
+  même erreur ; les échecs de l'exécution sont les mêmes ; chaque erreur
+  arrive sur sa propre promesse ; les erreurs d'arguments au moment de
+  l'appel ;
+- pour un itérateur utilisé par une seule tâche : les mêmes lectures, dans
+  le même ordre, avec les mêmes valeurs (deux `next()` avant le premier
+  règlement : heures 1 puis 2 ; `next()` après la fin : `done` ; `return()`
+  entre deux `next()` : le `next()` d'avant lit, celui d'après rend
+  `done`) ; et, quand chaque itérateur n'est utilisé que par une tâche,
+  `read_calls`, `host_ops` et ce que chaque tâche voit ;
+- dans un même lot, les appels sont faits dans l'ordre où ils ont été faits
+  (`tokenTotals`, `tokenInfo`, `volumeSearch` compris) et leurs promesses
+  réglées dans cet ordre ;
+- la limite `read_bytes` atteinte par la même lecture ; `read_ms`, temps
+  réel et annulation arrêtant le lot à la même lecture (à celle en cours
+  près) ;
+- tout code séquentiel (chaque appel fait après le règlement du
+  précédent) : rien n'attend, aucune indication (la microtâche ajoutée est
+  vide, invisible).
+
+**Pas garanti** :
+
+- **l'ordre des lectures entre tâches.** Un appel fait pendant un lot passe
+  au point de contrôle, donc après des appels d'autres tâches faits plus
+  tard dans le même tour. Ex. : `o.next(); await Promise.all([(async () => {
+  await b.next(); await y.next(); })(), (async () => { await 1; await
+  z.next(); })()])` lit `o, b, y, z` coupé et `o, b, z, y` allumé
+  (`order_of_reads_across_tasks_can_change`). Mesuré : l'ordre global des
+  lectures change dans 7,6 % des programmes (273 sur 3 600) quand chaque
+  itérateur n'a qu'une tâche, 6,9 % quand des tâches en partagent ; l'ordre
+  propre à chaque itérateur, jamais (une tâche par itérateur) ;
+- **dans du code qui fait la course sur un même itérateur** (une tâche
+  appelle `return()` sur un itérateur qu'une autre lit, des tâches
+  s'arrêtent sur un drapeau commun) : le nombre de lectures et les valeurs
+  que voit la tâche qui court peuvent changer — p. ex. un `next()` qui rend
+  `done` au lieu de l'heure 0, ou deux lectures de plus avant un `return()`.
+  Mesuré : 0,6 % des programmes pour le nombre de lectures, 0,8 % pour les
+  valeurs vues par un itérateur, 1,75 % pour ce que voit une tâche (sur
+  3 600 programmes à itérateurs partagés) ; les valeurs rendues par les
+  tâches et les échecs, jamais ;
+- l'ordre relatif de tâches parallèles et des microtâches, dans les cas du
+  tableau ci-dessous.
+
+Ces écarts viennent de ce qu'un appel attend le point de contrôle ; ils ne
+sont pas retirés (ce serait retirer le lot). Du code qui veut un ordre entre
+deux lectures de deux tâches doit l'imposer (attendre l'une avant de faire
+l'autre), allumé comme coupé.
 
 Change — un appel d'historique fait pendant qu'un lot est ouvert se règle au
 point de contrôle, plus au moment de l'appel. Ce que du code invité peut en
@@ -386,8 +471,8 @@ voir, chacun testé (`changed_orders_with_the_switch_on`) :
 | `await` d'une valeur déjà résolue dans une autre tâche | reprend après les lectures | reprend avant la lecture en lot | Oui, même raison. |
 | Code synchrone après un `next()` en lot | la lecture est faite | elle ne l'est pas encore (compteurs et journaux du service plus tard) | Oui : invisible au code sauf par le temps ; `ctx.log`/`console`/opérations d'état ou de stockage faites entre-temps partent vers l'orchestrateur avant cette lecture (même contenu ; leurs réponses arrivent après le vidage des microtâches, donc après le lot, comme avant). |
 | Page de `volumeSearch` demandée pendant un lot | lue dans l'appel | le générateur l'attend (quelques ticks de plus) | Oui. |
-| `read_ms` à la limite | — | l'indication (≈ 40 µs par portée) compte, la limite peut être atteinte jusqu'à ~2,5 ms plus tôt sur un lot de 64 | Oui (temps de lecture réel), marginal. |
-| Réflexion : `it.next.constructor`, `tokenTotals.constructor` | `AsyncFunction` | `Function` | Sans importance. |
+| `read_ms` à la limite | — | l'indication compte (5 ms au plus par tranche de 64), la limite peut être atteinte jusqu'à 5 ms plus tôt par tranche | Oui (temps de lecture réel, en bonne part repris aux lectures qui suivent), marginal devant 30 s. |
+| Réflexion : `constructor` (et prototype) de `it.next`, `it.return`, `tokenTotals`, `tokenInfo` ; texte source des fonctions ; lignes du bootstrap dans les piles | `AsyncFunction` ; ceux d'avant | `Function` ; ceux du code en lot | Sans importance (noms, `length`, propriétés inchangés : `api_surface.rs`). |
 
 ### Mesures (store réel de 24 h, `research/slowdisk`, 5 ms par lecture bloquante)
 
@@ -426,6 +511,17 @@ heures 3 et suivantes ; le lot ne gagne que sur les deux premiers tours.
 
 À chaud (cache plein, médiane de 9) : dans le bruit de la machine (±10 %),
 sauf P1 sur 30 tokens rares seuls, 11 → 13 ms (le plan de l'indication).
+
+Les mesures ci-dessus sont d'avant la borne de 5 ms. Avec elle (`batch_cost`,
+P1 sur 64 tokens actifs, une tranche, 5 ms par lecture bloquante, médiane de
+5, coupé / avant la borne / avec) : index v2 1 992 / 940 / 951 ms (rangs 1
+à 64) et 2 674 / 1 516 / 1 532 ms (64 tokens espacés) : rien de perdu ;
+index v1 6 011 / 4 780 / 5 124 ms et 4 407 / 2 768 / 3 210 ms : sur v1, la
+borne coupe le plan à froid (≈ 33 ms de CPU de l'isolat sans elle, du temps
+de chargement de pages que les lectures reprennent ensuite) et garde
+environ 70 % du gain. Empreintes des lots identiques dans tous les cas. À
+mesurer encore sur le disque de production avant d'allumer
+l'interrupteur.
 
 Sur le NVMe réel de cette machine, sans simulateur : P1 60 tokens 441 →
 412 ms, P3 2 936 → 2 882 ms : le gain est faible quand une lecture bloquante

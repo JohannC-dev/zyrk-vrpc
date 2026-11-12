@@ -1,7 +1,9 @@
 //! Batched history reads (`SandboxConfig::batch_reads`, `FUNRUN_BATCH_READS`):
-//! the same reads, in the same order, with the same results and errors on
-//! the same promises as with the switch off; and, one test each, the
-//! orders user code can see change (docs/READ_PATH.md, "Lectures en lot").
+//! in these programs, the same reads in the same order, with the same
+//! results and errors on the same promises as with the switch off; and, one
+//! test each, what user code can see change, the global order of reads
+//! across tasks included (docs/READ_PATH.md section 4, "Garanti" / "Pas
+//! garanti"; random programs: tests/batch_prop.rs).
 mod common;
 use common::*;
 use funrun_proto::columns::{HistoryReader, ReadError, ReadRequest, ReadResult, Scope};

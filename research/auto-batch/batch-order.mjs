@@ -3,7 +3,8 @@
 // Runs each scenario with the switch off and on, with fake natives (each
 // read returns the next hour of its scope; three hours per scope), and
 // prints what the guest saw. "DIFFERS" lines are the changes user code can
-// observe; the reads made (log `R`) must be the same in both.
+// observe; the reads made (log `R`) are the same in both in these scenarios
+// (across tasks their global order may differ: docs/READ_PATH.md section 4).
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
