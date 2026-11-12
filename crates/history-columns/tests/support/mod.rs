@@ -325,7 +325,11 @@ pub fn reseal_from(
             row.2,
             row.3,
             row.4,
-            receipt.unwrap_or(&row.5)
+            receipt.unwrap_or(&row.5),
+            // Row stats unknown for a re-sealed copy: NULL, as an old writer.
+            None::<i64>,
+            None::<i64>,
+            None::<i64>
         ],
     )?;
     for b in blocks {
