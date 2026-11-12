@@ -333,6 +333,17 @@ Limits (defaults; the service may tune them):
   "latest"|"replay", maxReplayEvents?}` (`replay` catches up after an
   interruption, `latest` skips to now). 64 subscriptions per program.
   Deliveries of one subscription run one at a time, in order.
+- `maxReplayEvents` (default and maximum 1000) counts the subscription's own
+  events, not every trade of the market: a filtered `trade` or a `volume`
+  subscription keeps up with the market whatever its rate, and gets no
+  delivery while nothing matches. Only when more of its own events than
+  that are waiting does it get one `replay_limit` gap (its oldest events
+  are skipped). Trades are kept for about 10 000 publications (around 30 s,
+  less at market peaks): a subscription stopped longer gets one `retention`
+  gap for the whole hole (then a `replay_limit` one if what is left of its
+  own events is still more than `maxReplayEvents`). A new subscription starts
+  now; with `recovery:"latest"`, one not served for over 5 s skips to now
+  with one `recovery_disabled` gap.
 - A delivery that fails for good with any error that is not an
   infrastructure one (an uncaught exception, but also a limit such as
   `cpu_limit` or `read_limit`) pauses its subscription (`zyrk inspect` shows

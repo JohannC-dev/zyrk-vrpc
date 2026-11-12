@@ -11,6 +11,7 @@ pub mod exec_wait;
 pub mod export;
 pub mod isolation;
 pub mod live_index;
+pub mod market_feed;
 pub mod model;
 pub mod monitor;
 pub mod policy;
