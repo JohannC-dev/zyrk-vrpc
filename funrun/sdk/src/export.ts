@@ -9,9 +9,12 @@
  * on UTC day boundaries. Totals, token info and volume search pages come
  * from `GET /v1/functions/totals/{mint}`, `/v1/functions/info/{mint}` and
  * `/v1/functions/volume/search`: the JSON a hosted program's call returns.
- * Every hour is written before the progress file, so an interrupted export
- * resumes where it stopped. 429 (rate limit) and 503 are retried after
- * `Retry-After`; a daily quota stops the export, to be resumed the next day.
+ * An error these calls throw for their arguments (an invalid window, a
+ * search too large for one call...) is saved too, in `errors/`: the same
+ * call in a local run throws it. Every hour is written before the progress
+ * file, so an interrupted export resumes where it stopped. 429 (rate limit,
+ * busy) and 503 are retried after `Retry-After`, for a few minutes at most;
+ * a daily quota stops the export, to be resumed the next day.
  */
 import {
   existsSync,
@@ -22,7 +25,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { decompressHour } from "./hourfile.js";
 import {
   HOUR_MS,
@@ -50,14 +53,17 @@ export interface ExportConnection {
   readonly apiKey: string;
   /** At most this many requests per minute (default: as fast as the server allows). */
   readonly rpm?: number;
-  /** Network or 5xx failures tolerated in a row before giving up (default 8). */
+  /** Network failures, 502, 503 and 504 tolerated in a row before giving up (default 8); another 5xx is retried once. */
   readonly maxRetries?: number;
-  /** Longest wait accepted on a 429 before stopping (default 5 minutes): a daily quota stops the export. */
+  /** Longest wait accepted on 429s in a row before stopping (default 5 minutes): a daily quota stops the export. */
   readonly maxWaitMs?: number;
   readonly fetch?: typeof fetch;
   readonly signal?: AbortSignal;
   readonly onProgress?: (progress: ExportProgress) => void;
-  /** Hours that may still change (open, not sealed), files downloaded again. */
+  /**
+   * Hours that may still change (open, not sealed), files downloaded again,
+   * errors saved as the answer of a call.
+   */
   readonly onWarning?: (message: string) => void;
 }
 
@@ -141,23 +147,37 @@ interface Answer {
   readonly bytes: Uint8Array;
 }
 
+/** 429s in a row on one request: at most this many attempts (each one is a request). */
+const MAX_BUSY_ATTEMPTS = 12;
+/** 500s (an error of the server, not an outage) in a row: retried once only. */
+const MAX_SERVER_ERRORS = 1;
+
 /**
- * GETs with the API key. 429 waits `Retry-After` (or `retryAfterMs`) and
- * tries again, unless the wait is a daily quota; 5xx and network failures
- * are retried with backoff, except `history_timeout`: the server already
- * spent a whole request on one hour, trying again at once would only repeat
- * it.
+ * GETs with the API key. 429 waits `Retry-After` (or `retryAfterMs`), longer
+ * at each 429 in a row, and tries again, unless the wait is a daily quota or
+ * the 429s in a row went over `maxWaitMs` or {@link MAX_BUSY_ATTEMPTS}; 502,
+ * 503, 504 and network failures are retried with backoff, except
+ * `history_timeout`: the server already spent a whole request on one hour,
+ * trying again at once would only repeat it. Another 5xx is retried once.
+ * `keep(status, body)`: an answer that is not an error of the request.
  */
 class Http {
   requests = 0;
   #last = 0;
   constructor(readonly c: ExportConnection) {}
 
-  async raw(path: string, query: Record<string, string>): Promise<Answer> {
+  async raw(
+    path: string,
+    query: Record<string, string>,
+    keep?: (status: number, body: Json) => boolean,
+  ): Promise<Answer> {
     const f = this.c.fetch ?? fetch;
     const url = new URL(this.c.url.replace(/\/+$/, "") + path);
     for (const [k, v] of Object.entries(query)) url.searchParams.set(k, v);
     let failures = 0;
+    let serverErrors = 0;
+    let busy = 0;
+    let waited = 0;
     for (;;) {
       if (this.c.rpm) {
         const gap = 60_000 / this.c.rpm - (Date.now() - this.#last);
@@ -191,6 +211,8 @@ class Http {
       } catch {
         body = null;
       }
+      if (keep?.(response.status, body))
+        return { status: response.status, contentType, bytes };
       const err = (body as { error?: unknown } | null)?.error;
       const code =
         typeof err === "string"
@@ -211,14 +233,40 @@ class Http {
             ? header * 1000
             : undefined;
       if (response.status === 429) {
-        const wait = retryMs ?? 60_000;
-        if (wait > (this.c.maxWaitMs ?? 300_000))
+        const maxWait = this.c.maxWaitMs ?? 300_000;
+        const asked = retryMs ?? 60_000;
+        if (asked > maxWait)
           throw new ExportError(
-            `${code}: ${message} Retry after ${Math.round(wait / 1000)} s: run the same command again then, the export resumes where it stopped.`,
+            `${code}: ${message} Retry after ${Math.round(asked / 1000)} s: run the same command again then, the export resumes where it stopped.`,
             code,
             429,
           );
+        // Longer at each 429 in a row: a busy server is asked less often.
+        const wait = Math.max(asked, Math.min(30_000, 1000 * 2 ** busy));
+        if (++busy >= MAX_BUSY_ATTEMPTS || waited + wait > maxWait)
+          throw new ExportError(
+            `${code}: ${message} The server answered 429 ${busy} times in a row (${Math.round(waited / 1000)} s): run the same command again later, the export resumes where it stopped.`,
+            code,
+            429,
+          );
+        waited += wait;
         await sleep(wait, this.c.signal);
+        continue;
+      }
+      if (
+        response.status >= 500 &&
+        response.status !== 502 &&
+        response.status !== 503 &&
+        response.status !== 504
+      ) {
+        // An error of the server for this request: asking again rarely helps.
+        if (++serverErrors > MAX_SERVER_ERRORS)
+          throw new ExportError(
+            `${response.status} ${code}: ${message}`,
+            code,
+            response.status,
+          );
+        await sleep(Math.min(30_000, 500 * 2 ** serverErrors), this.c.signal);
         continue;
       }
       if (response.status >= 500 && code !== "history_timeout") {
@@ -242,11 +290,19 @@ class Http {
     }
   }
 
-  async get(path: string, query: Record<string, string>): Promise<Json> {
-    const answer = await this.raw(path, query);
+  /** The JSON of an answer: 2xx, or one that `keep` accepts. */
+  async get(
+    path: string,
+    query: Record<string, string>,
+    keep?: (status: number, body: Json) => boolean,
+  ): Promise<{ status: number; body: Json }> {
+    const answer = await this.raw(path, query, keep);
     const text = new TextDecoder().decode(answer.bytes);
     try {
-      return text ? (JSON.parse(text) as Json) : null;
+      return {
+        status: answer.status,
+        body: text ? (JSON.parse(text) as Json) : null,
+      };
     } catch {
       throw new ExportError(`${path}: the answer is not JSON`, "decode");
     }
@@ -496,6 +552,46 @@ export async function exportHistory(
 }
 
 /**
+ * Errors the service's reader answers for the arguments of a call, whatever
+ * the moment (answered 400 by the data routes): saved
+ * as the answer, a local run throws them as a hosted call does. Outages
+ * (503: `history_preparing`, `storage_busy`, `history_unavailable`,
+ * `history_timeout`), limits of the export (429) and refusals (401, 403,
+ * 404) are never saved: retried or reported, as for hours.
+ * `query_work_limit` depends on the size of the call (a window, a busy
+ * token) and, near its limit, on the load of the server: saved too, as the
+ * error a hosted call made at that moment throws.
+ */
+const RECORDED = new Set([
+  "invalid_window",
+  "invalid_parameter",
+  "invalid_limit",
+  "invalid_amount",
+  "invalid_cursor",
+  "usd_volume_unavailable",
+  "partial_coverage",
+  "query_work_limit",
+]);
+
+/** `{ error: { kind, code, message }, retryAfterMs }` of a data route. */
+type Answered =
+  | { readonly ok: Json }
+  | { readonly error: Json; readonly code: string };
+
+const recordable = (status: number, body: Json) => {
+  const e = (body as { error?: Record<string, unknown> } | null)?.error;
+  return (
+    status === 400 &&
+    typeof e === "object" &&
+    e !== null &&
+    typeof e.kind === "string" &&
+    typeof e.code === "string" &&
+    typeof e.message === "string" &&
+    RECORDED.has(e.code)
+  );
+};
+
+/**
  * GET on a route added for local runs: an older server answers 404 there.
  * Stops with a clear error then (no other route serves this data).
  */
@@ -504,9 +600,21 @@ async function getNew(
   path: string,
   query: Record<string, string>,
   what: string,
-): Promise<Json> {
+): Promise<Answered> {
   try {
-    return await http.get(path, query);
+    const { status, body } = await http.get(path, query, recordable);
+    if (status !== 400) return { ok: body };
+    const e = (
+      body as { error: { kind: string; code: string; message: string } }
+    ).error;
+    const retry = (body as { retryAfterMs?: unknown }).retryAfterMs;
+    return {
+      code: e.code,
+      error: {
+        error: { kind: e.kind, code: e.code, message: e.message },
+        ...(typeof retry === "number" ? { retryAfterMs: retry } : {}),
+      },
+    };
   } catch (error) {
     if (error instanceof ExportError && error.status === 404)
       throw new ExportError(
@@ -519,8 +627,35 @@ async function getNew(
 }
 
 /**
+ * Writes the answer of one call: `<dir>/<name>` when it succeeded, else
+ * `errors/<dir>/<name>` (older versions of the SDK never read it: to them
+ * the call was not exported). The other one is removed, so that the folder
+ * holds only the latest answer.
+ */
+function save(
+  connection: ExportConnection,
+  out: string,
+  [dir, name]: [string, string],
+  answer: Answered,
+  content: Json,
+  call: string,
+) {
+  const ok = join(out, dir, name);
+  const failed = join(out, "errors", dir, name);
+  const [file, other] = "ok" in answer ? [ok, failed] : [failed, ok];
+  mkdirSync(dirname(file), { recursive: true });
+  writeAtomic(file, JSON.stringify(content));
+  rmSync(other, { force: true });
+  if (!("ok" in answer))
+    connection.onWarning?.(
+      `${call} answered ${answer.code}: saved as its answer; the same call in a local run throws this error, as a hosted call does now`,
+    );
+}
+
+/**
  * Saves the totals of a mint for `ctx.data.tokenTotals`, and its info for
- * `ctx.data.tokenInfo`, as hosted programs receive them.
+ * `ctx.data.tokenInfo`, as hosted programs receive them. Returns the totals,
+ * or the error answer saved for them (`{ error: { kind, code, message } }`).
  */
 export async function exportTotals(
   connection: ExportConnection,
@@ -542,20 +677,33 @@ export async function exportTotals(
     {},
     "totals (--totals)",
   );
-  mkdirSync(join(out, "totals"), { recursive: true });
-  mkdirSync(join(out, "info"), { recursive: true });
-  writeAtomic(
-    join(out, "totals", totalsName(mint, quote)),
-    JSON.stringify(body),
+  const content = (a: Answered) => ("ok" in a ? a.ok : a.error);
+  const totals = content(body);
+  save(
+    connection,
+    out,
+    ["totals", totalsName(mint, quote)],
+    body,
+    totals,
+    "tokenTotals",
   );
-  writeAtomic(join(out, "info", infoName(mint)), JSON.stringify(info));
-  return body;
+  save(
+    connection,
+    out,
+    ["info", infoName(mint)],
+    info,
+    content(info),
+    "tokenInfo",
+  );
+  return totals;
 }
 
 /**
  * Saves every page of a volume search for `params`, following the
  * cursor exactly as `ctx.data.volumeSearch` does, so that the same call in
- * a local run finds each page.
+ * a local run finds each page. A page answered by an error (an invalid
+ * parameter...) is saved as that error, and ends the search, as it does in a
+ * hosted call.
  */
 export async function exportVolumeSearch(
   connection: ExportConnection,
@@ -569,16 +717,24 @@ export async function exportVolumeSearch(
     const flat: [string, string][] = Object.entries(p)
       .filter(([, v]) => v !== undefined && v !== null)
       .map(([k, v]) => [k, String(v)]);
-    const page = await getNew(
+    const answer = await getNew(
       http,
       "/v1/functions/volume/search",
       Object.fromEntries(flat),
       "volume searches (--volume-search)",
     );
-    writeAtomic(
-      join(out, "volume", `${volumeName(flat)}.json`),
-      JSON.stringify({ params: flat, page }),
+    save(
+      connection,
+      out,
+      ["volume", `${volumeName(flat)}.json`],
+      answer,
+      "ok" in answer
+        ? { params: flat, page: answer.ok }
+        : { params: flat, ...(answer.error as Record<string, Json>) },
+      `volumeSearch (page ${pages})`,
     );
+    if (!("ok" in answer)) return pages;
+    const page = answer.ok;
     const next = (page as { nextCursor?: unknown } | null)?.nextCursor;
     if (next === null || next === undefined) return pages;
     if (typeof next !== "string" || next === p.cursor)

@@ -35,7 +35,12 @@ import {
   type PendingEvent,
   type ReplayProgress,
 } from "./local-replay.js";
-import { LocalData, ReadFailed, spec as readSpec } from "./local-data.js";
+import {
+  LocalData,
+  ReadFailed,
+  spec as readSpec,
+  type ReadFailure,
+} from "./local-data.js";
 import {
   LocalStorage,
   StorageOpError,
@@ -232,6 +237,19 @@ const WEBHOOK_OVERHEAD_BYTES = 256;
 /** `WebhookOptions::queue_per_account` of the service. */
 const WEBHOOK_QUEUE_LIMIT = 1000;
 const MAX_MESSAGE_BYTES = 2048;
+/**
+ * A saved answer whose coverage still had an open hour (`unsealed`, or open
+ * hours indexed up to `liveUntilMs`): the service may now answer otherwise.
+ */
+const openWhenExported = (v: Json) => {
+  const c = (v as { coverage?: Record<string, unknown> } | null)?.coverage;
+  return (
+    typeof c === "object" &&
+    c !== null &&
+    (c.unsealed === true ||
+      (c.liveUntilMs !== null && c.liveUntilMs !== undefined))
+  );
+};
 const jsonBytes = (v: unknown) =>
   Buffer.byteLength(JSON.stringify(v) ?? "null");
 const truncate = (m: string) =>
@@ -841,6 +859,34 @@ export class LocalRunner {
         );
       return this.data;
     };
+    // A `ctx.data` call answered from the export: the answer saved, or the
+    // error saved instead (thrown as the sandbox throws the reader's), or
+    // `local_data_missing`.
+    const saved = (
+      answer: () => Json | undefined,
+      failure: () => ReadFailure | undefined,
+      missing: string,
+    ) => {
+      let value: Json | undefined;
+      let failed: ReadFailure | undefined;
+      try {
+        value = answer();
+        failed = value === undefined ? failure() : undefined;
+      } catch (error) {
+        if (error instanceof ReadFailed)
+          throw sdkError(fromRead(error.failure));
+        throw error;
+      }
+      if (failed) throw sdkError(fromRead(failed));
+      if (value === undefined)
+        throw sdkError(program("local_data_missing", missing));
+      if (openWhenExported(value))
+        this.#warn(
+          "Totals or volume search pages were exported while an hour was still open: the service may now answer otherwise. Run zyrk export again (--totals, --volume-search) to download them again.",
+        );
+      charge(jsonBytes(value));
+      return guestJson(value);
+    };
     return {
       maxDepth: this.limits.account.maxDepth,
       fail: (code: unknown, message: unknown) =>
@@ -942,16 +988,11 @@ export class LocalRunner {
           throw sdkError(
             program("invalid_argument", "Expected a mint address"),
           );
-        const value = data().totals(mint, quote);
-        if (value === undefined)
-          throw sdkError(
-            program(
-              "local_data_missing",
-              `No exported totals for ${mint}: zyrk export --totals ${mint}${quote ? ` --quote ${quote}` : ""}`,
-            ),
-          );
-        charge(jsonBytes(value));
-        return guestJson(value);
+        return saved(
+          () => data().totals(mint, quote),
+          () => data().totalsFailure(mint, quote),
+          `No exported totals for ${mint}: zyrk export --totals ${mint}${quote ? ` --quote ${quote}` : ""}`,
+        );
       },
       info: (mint: unknown) => {
         readAllowed();
@@ -960,53 +1001,24 @@ export class LocalRunner {
           throw sdkError(
             program("invalid_argument", "Expected a mint address"),
           );
-        // Saved as the service answered it; an older export has only the
-        // totals: derived from them.
-        const saved = data().info(mint);
-        if (saved !== undefined) {
-          charge(jsonBytes(saved));
-          return guestJson(saved);
-        }
-        const t = data().totals(mint, null) as
-          | {
-              known?: Json;
-              sinceCreation?: { createdMs?: Json } | null;
-              creation?: Json;
-              metadata?: Json;
-            }
-          | undefined;
-        if (t === undefined)
-          throw sdkError(
-            program(
-              "local_data_missing",
-              `No exported totals for ${mint}: zyrk export --totals ${mint}`,
-            ),
-          );
-        // The fields of the service's own fallback (`token_info` from `token_totals`).
-        const value: Json = {
-          mint,
-          known: t.known === true,
-          createdMs: (t.sinceCreation?.createdMs ?? null) as Json,
-          creation: (t.creation ?? null) as Json,
-          metadata: (t.metadata ?? null) as Json,
-        };
-        charge(jsonBytes(value));
-        return guestJson(value);
+        // Only as the service answered it: an older export saved the totals
+        // alone, and the service's info is not derived from them (`known`,
+        // `createdMs` and `creation` differ).
+        return saved(
+          () => data().info(mint),
+          () => data().infoFailure(mint),
+          `No exported info for ${mint} (exports by older versions saved only its totals): zyrk export --totals ${mint}`,
+        );
       },
       volume: (text: unknown) => {
         readAllowed();
         e.usage.readCalls++;
         const params = JSON.parse(String(text)) as [string, string][];
-        const page = data().volumePage(params);
-        if (page === undefined)
-          throw sdkError(
-            program(
-              "local_data_missing",
-              `No exported volume page for these parameters: zyrk export --volume-search '${JSON.stringify(Object.fromEntries(params.filter(([k]) => k !== "cursor")))}'`,
-            ),
-          );
-        charge(jsonBytes(page));
-        return guestJson(page);
+        return saved(
+          () => data().volumePage(params),
+          () => data().volumeFailure(params),
+          `No exported volume page for these parameters: zyrk export --volume-search '${JSON.stringify(Object.fromEntries(params.filter(([k]) => k !== "cursor")))}'`,
+        );
       },
       encode: (text: unknown) => {
         const bytes = Buffer.from(String(text), "utf8");
