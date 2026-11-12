@@ -72,6 +72,32 @@ defmodule GatewayWeb.FunctionsWaitE2ETest do
     end
   end
 
+  @other "abcd000000000002"
+
+  defp rows(changes \\ %{}) do
+    row = %{
+      "keyId" => @id,
+      "hash" => Keys.hash(@raw),
+      "status" => "active",
+      "accountStatus" => "active",
+      "accountId" => "account-wait",
+      "functionsEnabled" => true,
+      "limits" => %{"rpm" => 1000, "daily" => 10_000, "ws" => 1, "subs" => 5}
+    }
+
+    other = %{row | "keyId" => @other, "accountId" => "account-other"}
+    [Map.merge(row, changes), other]
+  end
+
+  @changes [
+    moved: {%{"accountId" => "account-b"}, 409, "key_changed"},
+    revoked: {:removed, 401, "invalid_key"},
+    functions_off: {%{"functionsEnabled" => false}, 403, "functions_disabled"}
+  ]
+
+  defp change(:removed), do: Keys.put_all(tl(rows()))
+  defp change(changes), do: Keys.put_all(rows(changes))
+
   defp port(server) do
     {:ok, {_ip, port}} = ThousandIsland.listener_info(server)
     port
@@ -80,17 +106,7 @@ defmodule GatewayWeb.FunctionsWaitE2ETest do
   setup do
     :persistent_term.put({FakeFunrun, :test}, self())
 
-    Keys.put_all([
-      %{
-        "keyId" => @id,
-        "hash" => Keys.hash(@raw),
-        "status" => "active",
-        "accountStatus" => "active",
-        "accountId" => "account-wait",
-        "functionsEnabled" => true,
-        "limits" => %{"rpm" => 1000, "daily" => 10_000, "ws" => 1, "subs" => 5}
-      }
-    ])
+    Keys.put_all(rows())
 
     Gateway.RateLimit.forget(@id)
 
@@ -254,5 +270,69 @@ defmodule GatewayWeb.FunctionsWaitE2ETest do
     assert_receive :upstream_closed, 1_500
     assert System.monotonic_time(:millisecond) - left < 1_000
     until_held(0)
+  end
+
+  test "a held read whose key changes ends within a check, refused, its upstream closed",
+       %{base: base} do
+    for {change, {changes, status, code}} <- @changes do
+      Keys.put_all(rows())
+      held = async_call(:get, base <> "/executions/e1?waitMs=5000")
+      assert_receive {:held, _}
+      changed = System.monotonic_time(:millisecond)
+      change(changes)
+      response = Task.await(held)
+      # One client check (200 ms) after the change, not the 5 s wait.
+      assert System.monotonic_time(:millisecond) - changed < 1_000, "#{change}"
+      assert response.status == status, "#{change}"
+      assert response.body == %{"error" => code}
+      assert Req.Response.get_header(response, "x-functions-waited") == []
+      assert_receive :upstream_closed, 1_500
+      until_held(0)
+    end
+  end
+
+  test "an answer that arrives after the key changed is refused", %{base: base} do
+    for {change, {changes, status, code}} <- @changes do
+      Keys.put_all(rows())
+      held = async_call(:post, base <> "/executions/wait", %{ids: ["e1"], waitMs: 5000})
+      assert_receive {:held, pid}
+      change(changes)
+      # Before the next client check: only the check of the answer sees it.
+      send(pid, {:release, ~s({"executions":[{"id":"e1","status":"succeeded"}]})})
+      response = Task.await(held)
+      assert response.status == status, "#{change}"
+      assert response.body == %{"error" => code}
+      until_held(0)
+    end
+
+    # A plain (not held) call too.
+    Keys.put_all(rows())
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn conn ->
+        Keys.put_all(rows(%{"accountId" => "account-b"}))
+        conn |> Plug.Conn.put_resp_content_type("application/json") |> Plug.Conn.resp(200, "{}")
+      end
+    )
+
+    response = call(:get, base <> "/executions/e1")
+    assert response.status == 409
+    assert response.body == %{"error" => "key_changed"}
+  end
+
+  test "a sync that changes nothing for the key leaves its held read alone", %{base: base} do
+    held = async_call(:get, base <> "/executions/e1?waitMs=5000")
+    assert_receive {:held, pid}
+    Keys.put_all(rows())
+    Keys.put_all(rows(%{"usageDay" => "2026-11-12", "usageToday" => 4}))
+    # Another key revoked.
+    Keys.put_all([hd(rows())])
+    # Two client checks go by.
+    Process.sleep(450)
+    send(pid, {:release, ~s({"id":"e1","status":"succeeded"})})
+    response = Task.await(held)
+    assert response.status == 200
+    assert response.body["status"] == "succeeded"
+    refute_received :upstream_closed
   end
 end

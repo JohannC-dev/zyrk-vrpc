@@ -1,6 +1,16 @@
 defmodule GatewayWeb.FunctionsController do
   use Phoenix.Controller, formats: [:json]
   import Plug.Conn
+  alias GatewayWeb.Plugs.ApiKey
+
+  # Every answer of these routes is decided against the key table as it is
+  # when it goes out (`GatewayWeb.Plugs.ApiKey.recheck/1`): before its head
+  # (all routes), before each chunk of a streamed body (exports, storage
+  # downloads), after each chunk read from an upload, and every
+  # @client_check_ms while a read is held. A request whose key was revoked,
+  # moved to another account or lost Functions meanwhile gets the refusal a
+  # new request would get (see `ApiKey.refuse/2`) if nothing was sent yet;
+  # a body already started is cut (the connection is reset, see `cut/3`).
 
   def account(conn, %{"account" => account}) do
     secret = Application.get_env(:gateway, :functions_token)
@@ -21,7 +31,7 @@ defmodule GatewayWeb.FunctionsController do
   end
 
   def proxy(conn, %{"path" => segments}) do
-    conn = fetch_query_params(conn)
+    conn = conn |> fetch_query_params() |> ApiKey.functions_route()
     key = conn.assigns.api_key
     base = Application.get_env(:gateway, :functions_url)
     secret = Application.get_env(:gateway, :functions_token)
@@ -132,6 +142,7 @@ defmodule GatewayWeb.FunctionsController do
 
           case await_held(conn, Task.async(fn -> Req.request(request) end)) do
             {conn, :client_gone} -> client_gone(conn)
+            {conn, {:refused, code}} -> conn |> ApiKey.refuse(code) |> send_resp()
             {conn, result} -> answer(result, conn, key, segments, true)
           end
         after
@@ -154,9 +165,15 @@ defmodule GatewayWeb.FunctionsController do
     Keyword.update!(request, :headers, &(&1 ++ headers))
   end
 
-  # Waits for the held request while watching the client: when it leaves,
-  # the request is killed, which closes its connection to funrun (funrun
-  # then drops its waiter).
+  # Waits for the held request while watching the client and the key: when
+  # the client leaves, or the key no longer grants the request, the request
+  # is killed, which closes its connection to funrun (funrun then drops its
+  # waiter). The key is read from the table at each check (a lookup every
+  # @client_check_ms) rather than told by the key's `disconnect` broadcast:
+  # a request process serves many requests of a keep-alive connection, and
+  # a subscription would have to be undone after each, while the check
+  # costs nothing next to the wait. Nothing reaches the client during the
+  # wait; the answer itself is checked again before it goes out.
   defp await_held(conn, task) do
     case Task.yield(task, @client_check_ms) do
       {:ok, result} ->
@@ -166,13 +183,17 @@ defmodule GatewayWeb.FunctionsController do
         {conn, {:error, :held_request_failed}}
 
       nil ->
-        case client(conn) do
+        with :ok <- ApiKey.recheck(conn),
+             {:open, conn} <- client(conn) do
+          await_held(conn, task)
+        else
+          {:refused, _} = refused ->
+            Task.shutdown(task, :brutal_kill)
+            {conn, refused}
+
           :gone ->
             Task.shutdown(task, :brutal_kill)
             {conn, :client_gone}
-
-          {:open, conn} ->
-            await_held(conn, task)
         end
     end
   end
@@ -263,6 +284,10 @@ defmodule GatewayWeb.FunctionsController do
         charge_export(key, segments, bytes)
         conn
 
+      {:cut, conn, %{relayed: bytes}, code, started} ->
+        charge_export(key, segments, bytes)
+        cut(conn, code, started)
+
       {:not_started, conn, {:ok, response}} ->
         conn |> copy_headers(response, @export_response) |> send_resp(response.status, "")
 
@@ -298,8 +323,11 @@ defmodule GatewayWeb.FunctionsController do
   @relayed_key {__MODULE__, :storage_relayed}
   @forwarded_key {__MODULE__, :storage_forwarded}
   @client_gone_key {__MODULE__, :client_gone}
+  @uploaded_key {__MODULE__, :storage_uploaded}
+  @cut_key {__MODULE__, :key_cut}
 
   def storage(conn, %{"path" => segments}) do
+    conn = ApiKey.functions_route(conn)
     key = conn.assigns.api_key
     base = Application.get_env(:gateway, :functions_url)
     secret = Application.get_env(:gateway, :functions_token)
@@ -387,6 +415,13 @@ defmodule GatewayWeb.FunctionsController do
         charge_bytes(key, uploaded + bytes)
         conn
 
+      {:cut, conn, %{relayed: bytes, uploaded: sent}, code, started} ->
+        # What crossed the gateway before the cut: the bytes funrun was
+        # sent (an upload cut midway is never committed: funrun sees its
+        # body interrupted) and the bytes relayed to the client.
+        charge_bytes(key, sent + bytes)
+        cut(conn, code, started)
+
       {:not_started, conn, {:ok, response}} ->
         if response.status in 200..299, do: charge_bytes(key, uploaded)
         conn |> copy_headers(response, @forwarded_response) |> send_resp(response.status, "")
@@ -405,8 +440,9 @@ defmodule GatewayWeb.FunctionsController do
 
   # Runs `request` with funrun's body relayed to the client as it arrives.
   # `{:done, conn, bytes}` once relayed whole; `{:not_started, conn, result}`
-  # when no body came (the caller answers); raises `UpstreamCut` when the
-  # body broke off midway.
+  # when no body came (the caller answers); `{:cut, conn, %{relayed:,
+  # uploaded:}, code, started}` when the key stopped granting the request
+  # (`cut/3` answers); raises `UpstreamCut` when the body broke off midway.
   defp stream(conn, request, forwarded) do
     request =
       [
@@ -426,15 +462,33 @@ defmodule GatewayWeb.FunctionsController do
 
     Process.put(@conn_key, conn)
     Process.put(@relayed_key, 0)
+    Process.put(@uploaded_key, 0)
     Process.put(@forwarded_key, forwarded)
     Process.delete(@started_key)
-    result = Req.request(request)
+    Process.delete(@cut_key)
+
+    # An upload cut midway throws out of its body stream: Finch then drops
+    # (closes) the connection to funrun, which sees the body interrupted and
+    # commits nothing.
+    result =
+      try do
+        Req.request(request)
+      catch
+        :throw, @cut_key -> {:error, :key_cut}
+      end
+
     conn = Process.delete(@conn_key)
     started = Process.delete(@started_key)
     bytes = Process.delete(@relayed_key)
+    uploaded = Process.delete(@uploaded_key)
+    cut = Process.delete(@cut_key)
     Process.delete(@forwarded_key)
 
     case {result, started} do
+      _ when cut != nil ->
+        Process.delete(@client_gone_key)
+        {:cut, conn, %{relayed: bytes, uploaded: uploaded}, cut, started == true}
+
       {{:ok, _}, true} ->
         # Relayed whole, or the client left (then nothing is left to tell it).
         Process.delete(@client_gone_key)
@@ -450,7 +504,9 @@ defmodule GatewayWeb.FunctionsController do
 
   # The client's body, read in chunks as funrun takes it (the conn read so
   # far lives in the process dictionary: Req consumes the stream in this
-  # process).
+  # process). Each chunk is passed on only if the key still grants the
+  # request, checked once the chunk is in hand (a client that pauses never
+  # sends anything to funrun while paused).
   defp upload_stream do
     Stream.resource(
       fn -> :more end,
@@ -463,12 +519,10 @@ defmodule GatewayWeb.FunctionsController do
 
           case read_body(conn, length: @chunk, read_length: @chunk, read_timeout: 60_000) do
             {:ok, data, conn} ->
-              Process.put(@conn_key, conn)
-              {[data], :done}
+              {[pass_on(conn, data)], :done}
 
             {:more, data, conn} ->
-              Process.put(@conn_key, conn)
-              {[data], :more}
+              {[pass_on(conn, data)], :more}
 
             {:error, _} ->
               {:halt, :done}
@@ -478,11 +532,38 @@ defmodule GatewayWeb.FunctionsController do
     )
   end
 
+  defp pass_on(conn, data) do
+    Process.put(@conn_key, conn)
+
+    case ApiKey.recheck(conn) do
+      :ok ->
+        Process.put(@uploaded_key, Process.get(@uploaded_key, 0) + byte_size(data))
+        data
+
+      {:refused, code} ->
+        Process.put(@cut_key, code)
+        throw(@cut_key)
+    end
+  end
+
   # funrun's answer, relayed to the client as it arrives (same process as
-  # the request: see `connect_options` in `forward_storage/5`).
+  # the request: see `connect_options` in `forward_storage/5`), each chunk
+  # only if the key still grants the request (one table lookup per chunk).
   defp relay({:data, data}, {req, response}) do
     conn = Process.get(@conn_key)
 
+    case ApiKey.recheck(conn) do
+      :ok ->
+        relay_chunk(conn, data, req, response)
+
+      {:refused, code} ->
+        # Finch drops the connection to funrun: nothing more is read.
+        Process.put(@cut_key, code)
+        {:halt, {req, response}}
+    end
+  end
+
+  defp relay_chunk(conn, data, req, response) do
     conn =
       if Process.get(@started_key) do
         conn
@@ -514,6 +595,36 @@ defmodule GatewayWeb.FunctionsController do
         {:halt, {req, response}}
     end
   end
+
+  # The key stopped granting a streamed request. Nothing sent yet: the
+  # refusal, and the connection closed after it (an upload's unread rest is
+  # not drained). A body already started: the connection is reset, with
+  # neither the final chunk nor the bytes still in this side's send buffer
+  # (SO_LINGER 0): the client sees a broken transfer, never a complete-
+  # looking short file, and gets at most what had already left this
+  # machine (nothing is written after the cut).
+  defp cut(conn, code, false) do
+    conn
+    |> ApiKey.refuse(code)
+    |> put_resp_header("connection", "close")
+    |> send_resp()
+  end
+
+  defp cut(
+         %Plug.Conn{adapter: {Bandit.Adapter, %{transport: %Bandit.HTTP1.Socket{} = t} = a}} =
+           conn,
+         _code,
+         true
+       ) do
+    _ = ThousandIsland.Socket.setopts(t.socket, linger: {true, 0})
+    _ = ThousandIsland.Socket.close(t.socket)
+    transport = %{t | keepalive: false}
+    %{conn | state: :sent, adapter: {Bandit.Adapter, %{a | transport: transport}}}
+  end
+
+  # Another adapter (HTTP/2, tests): an exception after the head resets the
+  # stream.
+  defp cut(_conn, _code, true), do: raise(UpstreamCut, "the key changed while relayed")
 
   defp copy_headers(conn, response, forwarded) do
     Enum.reduce(response.headers, conn, fn {name, values}, conn ->
