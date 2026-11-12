@@ -7,6 +7,7 @@
 pub mod codes;
 pub mod engine;
 pub mod frame;
+pub mod headroom;
 pub mod isolation;
 pub mod memory;
 mod natives;

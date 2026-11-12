@@ -54,6 +54,22 @@ pub mod kinds {
         kind == Kind::Infrastructure
     }
 
+    /// `account_memory_limit` (`limit`): the account's sandbox was nearly
+    /// full and this execution held the most, so it was stopped while the
+    /// others went on. Unlike an execution over its own heap limit
+    /// (`memory_limit`), it may well pass on a calmer account: retried
+    /// once, on its first attempt only.
+    pub const ACCOUNT_MEMORY_LIMIT: &str = "account_memory_limit";
+
+    /// Whether a failure on attempt `attempt` (1 for the first run) is
+    /// retried, with `max` attempts in all.
+    pub fn retried_failure(kind: Kind, code: &str, attempt: u32, max: u32) -> bool {
+        if retried(kind) {
+            return attempt < max;
+        }
+        kind == Kind::Limit && code == ACCOUNT_MEMORY_LIMIT && attempt <= 1 && attempt < max
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -71,6 +87,27 @@ pub mod kinds {
             assert_eq!(http_status(from_sandbox(FailureKind::Cancelled)), 403);
             assert!(retried(from_sandbox(FailureKind::Infrastructure)));
             assert!(!retried(from_sandbox(FailureKind::Limit)));
+        }
+
+        #[test]
+        fn a_full_account_sandbox_is_retried_once_an_own_heap_limit_never() {
+            assert!(retried_failure(Kind::Limit, ACCOUNT_MEMORY_LIMIT, 1, 3));
+            assert!(!retried_failure(Kind::Limit, ACCOUNT_MEMORY_LIMIT, 2, 3));
+            assert!(!retried_failure(Kind::Limit, ACCOUNT_MEMORY_LIMIT, 1, 1));
+            assert!(!retried_failure(Kind::Limit, "memory_limit", 1, 3));
+            assert!(!retried_failure(Kind::Program, ACCOUNT_MEMORY_LIMIT, 1, 3));
+            assert!(retried_failure(
+                Kind::Infrastructure,
+                "sandbox_crashed",
+                2,
+                3
+            ));
+            assert!(!retried_failure(
+                Kind::Infrastructure,
+                "sandbox_crashed",
+                3,
+                3
+            ));
         }
     }
 }

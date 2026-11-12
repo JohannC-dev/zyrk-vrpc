@@ -825,7 +825,8 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
 - Livraisons groupées par 32 événements au plus, une seule en attente par
   abonnement (contre-pression). Un `gap` dit explicitement ce qui a été perdu.
 - 64 abonnements par programme, dont 8 abonnements de prix par compte au plus.
-- Une erreur non rattrapée met l'abonnement en pause ; `inspect` l'affiche,
+- Une erreur non rattrapée met l'abonnement en pause (sauf une panne de notre
+  côté, réessayée, et `account_memory_limit`) ; `inspect` l'affiche,
   redéployer ou remplacer l'abonnement le réactive.
 - Les baux des abonnements de prix sont enregistrés : après un redémarrage du
   service, un bail encore valide ne produit pas de `gap` `lease_recovery`.
@@ -1410,7 +1411,7 @@ Une exécution échouée porte `error: { kind, code, message }` :
 | `kind`           | Sens                                               | Réessayée ?                |
 | ---------------- | -------------------------------------------------- | -------------------------- |
 | `program`        | erreur levée par votre code, programme invalide    | non                        |
-| `limit`          | une limite atteinte (`cpu_limit`, `memory_limit`…) | non                        |
+| `limit`          | une limite atteinte (`cpu_limit`, `memory_limit`…) | non, sauf `account_memory_limit` (une fois) |
 | `infrastructure` | notre faute (crash, stockage)                      | oui, 3 tentatives au total |
 | `permission`     | annulation, compte désactivé, clé révoquée         | non                        |
 
@@ -1419,16 +1420,65 @@ lancés sont retrouvés, voir [Travaux parallèles](#travaux-parallèles)).
 
 Codes posés par le service : `cpu_limit`, `read_time_limit`, `wall_limit`,
 `execution_timeout`, `workflow_budget_exhausted`,
-`memory_limit`, `stack_limit`, `input_limit`, `output_limit` (limit) ;
+`memory_limit`, `account_memory_limit`, `stack_limit`, `input_limit`,
+`output_limit` (limit) ;
 `program_error`, `invalid_program`, `invalid_manifest`,
 `sdk_version_unsupported`, `unknown_function`, `unawaited_operation`,
 `program_stalled`, `invalid_result` (program) ; `cancelled` (permission) ;
 `sandbox_crashed`, `sandbox_killed`, `sandbox_start_failed`,
 `sandbox_capacity`, `sandbox_isolation`, `process_memory_limit`,
 `history_unavailable`, `storage_busy`, `history_preparing`, `runtime_failure`
-(infrastructure). `process_memory_limit` : le processus du compte a dépassé
-2 GiB de mémoire résidente ; il est arrêté et toutes ses exécutions en cours
-sont réessayées.
+(infrastructure). Deux codes pour la mémoire :
+
+- `memory_limit` : le tas JavaScript de **cette** exécution a atteint
+  256 MiB. Elle n'est pas réessayée (elle l'atteindrait encore) : gardez
+  moins de données en vie à la fois (traitez l'historique par morceaux).
+- `account_memory_limit` : les exécutions du compte, **ensemble**, ont
+  presque rempli les 2 GiB de leur processus, et celle-ci tenait le plus de
+  mémoire (le message dit combien) ; seule celle-ci est arrêtée, les autres
+  continuent. Elle est **réessayée une fois** (si c'était sa première
+  tentative), car elle passe souvent quand le compte est plus calme, et elle
+  ne met pas son abonnement en pause. Si elle échoue encore, faites tenir
+  moins de données à la fois à vos exécutions parallèles.
+
+`process_memory_limit` :
+le processus du compte a quand même dépassé 2 GiB de mémoire résidente
+(dernier recours, par exemple une seule allocation très grosse et très
+rapide) ; il est arrêté et toutes ses exécutions en cours sont réessayées.
+
+#### Mémoire du compte
+
+Les exécutions d'un compte partagent un processus de 2 GiB ; chacune a son
+moteur JavaScript (un par place parallèle, 8 au plus), limité à 256 MiB de
+tas. Rien ne survit d'une exécution à l'autre, sauf le code compilé de votre
+programme. Tant que le processus du compte reste sous la moitié des 2 GiB,
+rien d'autre ne se passe. Au-dessus :
+
+- **50 %** : un moteur qui garde plus de 32 MiB après une exécution (ou qui
+  en a fait 20 au-dessus de ce seuil) est remplacé par un moteur neuf, après
+  l'envoi du résultat. Le moteur neuf est prêt, votre programme déjà
+  compilé, avant l'exécution suivante ; ce travail (2 à 8 ms) n'est compté
+  ni dans le CPU ni dans la durée d'aucune exécution. L'exécution qui suit
+  un remplacement peut coûter un peu plus : mesuré +0,5 ms de CPU sur un
+  petit handler (une fois toutes les 20 exécutions au plus), rien de
+  mesurable sur un job de 60 ms. Avec 8 places occupées par des exécutions
+  gourmandes, la mémoire reste vers 1 Go au lieu de monter à 1,9 Go.
+- **75 %** : un moteur qui vient de finir rend sa mémoire au système, lui
+  aussi hors du CPU et de la durée de l'exécution. L'exécution suivante sur
+  ce moteur repart d'un tas vide : elle peut coûter un peu plus de CPU (le
+  tas regrandit, une partie du code est recompilée).
+- **90 %** : tous les moteurs font le ménage, y compris pendant une
+  exécution. Ce temps n'est pas compté dans le CPU, et la limite de 60 s est
+  repoussée d'autant, d'une seconde au plus : l'exécution finit plus tard,
+  et une exécution très proche de ses 60 s peut tout de même s'arrêter en
+  `wall_limit`.
+- **95 %** : seule l'exécution qui tient le plus de mémoire est arrêtée
+  (`account_memory_limit`, réessayée une fois, voir plus haut) au lieu du
+  processus entier ; une à la fois, et seulement si l'arrêt précédent a
+  vraiment rendu de la mémoire.
+
+Rien à changer de votre côté. Une exécution qui garde beaucoup de données en
+vie pendant que d'autres tournent est celle qui risque d'être arrêtée.
 
 ### Côté client et CLI
 
@@ -1457,7 +1507,7 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | Appels `ctx` hors lectures | 10 000 par exécution                                  |
 | Fenêtre de lecture         | 31 jours                                              |
 | Exécutions en parallèle    | **8 par compte**, dont 7 au plus dans `jobs.wait`     |
-| Mémoire du processus       | 2 GiB résidents pour le processus du compte           |
+| Mémoire du processus       | 2 GiB résidents pour le processus du compte (voir [Mémoire du compte](#mémoire-du-compte)) |
 | File                       | 1 000 travaux actifs par compte                       |
 | Travaux lancés             | 32 par exécution, profondeur 16                       |
 | Budget d'un workflow       | 60 s de CPU, 1 GiB lu, 180 s de lecture, 256 tentatives (chaque exécution en réserve une part, voir [Travaux parallèles](#travaux-parallèles)) |

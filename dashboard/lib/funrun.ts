@@ -30,6 +30,7 @@ export const CODE_LABELS: Record<string, string> = {
   wall_limit: "exécution trop longue",
   execution_timeout: "exécution trop longue",
   memory_limit: "le programme a dépassé sa mémoire",
+  account_memory_limit: "mémoire du compte presque pleine : cette exécution, la plus grosse, a été arrêtée",
   process_memory_limit: "le processus du compte a dépassé sa mémoire",
   sandbox_crashed: "le processus du compte s'est arrêté brutalement",
   sandbox_killed: "le processus du compte a été tué",

@@ -351,6 +351,15 @@ Limits (defaults; the service may tune them):
 - Per workflow (one invocation or delivery with all its `continue` hops,
   children and `onComplete` functions): 60 s CPU, 1 GiB of history reads,
   180 s of read time, 256 attempts; then `workflow_budget_exhausted`.
+- Per account: the executions share 2 GiB of memory. Near that, the one
+  holding the most memory fails with `account_memory_limit` (kind `limit`,
+  its message says how much it held; retried once, on its first attempt,
+  and it does not pause its subscription) and the others go on; past it,
+  every running execution of the account fails with `process_memory_limit`
+  (retried). An execution over its own 256 MiB heap fails with
+  `memory_limit` (not retried: it would reach it again). Keep less data
+  alive at once in parallel executions. Nothing to configure: the service
+  reclaims memory between executions by itself.
 - Per account: 8 executions running at once, 1000 queued
   (`service_capacity` beyond); 32 programs (`program_count_limit`; delete
   one to free a slot), 32 MiB
@@ -384,8 +393,8 @@ Limits (defaults; the service may tune them):
   with one `recovery_disabled` gap.
 - A delivery that fails for good with any error that is not an
   infrastructure one (an uncaught exception, but also a limit such as
-  `cpu_limit` or `read_limit`) pauses its subscription (`zyrk inspect` shows
-  it). Infrastructure errors are retried (up to 3 attempts in all) and do
+  `cpu_limit` or `read_limit`; not `account_memory_limit`) pauses its
+  subscription (`zyrk inspect` shows it). Infrastructure errors are retried (up to 3 attempts in all) and do
   not pause it. Redeploying resumes the subscriptions the program declares;
   `ctx.subscriptions.set` of the same name resumes one it added.
 - The function receives a delivery (`isDelivery(args)`): `{kind: "events",
