@@ -257,16 +257,23 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
     };
     let end = attempt.run_sandbox(&code, &mut abort).await;
     // An abort that raced with `Done` (cancel, forced deploy) wins: nothing
-    // commits. It also wins over a failure: an op refused because of the
-    // abort fails the run as `cancelled`, but the abort's own reason (a
-    // service stop requeues) is what the run ended for.
+    // commits. A failure the abort caused (an op or a start refused as
+    // `cancelled`) ends for the abort's own reason (a service stop
+    // requeues); a failure of its own (a limit, a lost sandbox) keeps it.
     let aborted = abort.borrow().clone();
     match (end, aborted) {
         (End::Done(_, reported), Some(reason)) => attempt.fail(reason, Some(&reported)),
-        (End::Failed(_, reported), Some(reason)) => attempt.fail(reason, reported.as_ref()),
+        (End::Failed(failed, reported), Some(reason)) if caused_by_abort(&failed) => {
+            attempt.fail(reason, reported.as_ref())
+        }
         (End::Done(outcome, reported), None) => attempt.finish(outcome, reported).await,
-        (End::Failed(reason, reported), None) => attempt.fail(reason, reported.as_ref()),
+        (End::Failed(reason, reported), _) => attempt.fail(reason, reported.as_ref()),
     }
+}
+
+/// The failure an abort makes of the run itself: the refused op or start.
+fn caused_by_abort(f: &Fault) -> bool {
+    f.kind() == Kind::Permission && f.code() == "cancelled"
 }
 
 /// Runs one inline attempt of a replay delivery (`replay.rs`): the same
@@ -335,9 +342,11 @@ pub async fn run_inline(
     let aborted = abort.borrow().clone();
     match (end, aborted) {
         (End::Done(_, reported), Some(reason)) => attempt.fail_inline(reason, Some(&reported)),
-        (End::Failed(_, reported), Some(reason)) => attempt.fail_inline(reason, reported.as_ref()),
+        (End::Failed(failed, reported), Some(reason)) if caused_by_abort(&failed) => {
+            attempt.fail_inline(reason, reported.as_ref())
+        }
         (End::Done(outcome, reported), None) => attempt.finish_inline(outcome, reported).await,
-        (End::Failed(reason, reported), None) => attempt.fail_inline(reason, reported.as_ref()),
+        (End::Failed(reason, reported), _) => attempt.fail_inline(reason, reported.as_ref()),
     }
 }
 
@@ -463,7 +472,8 @@ impl Attempt {
     /// Leases the account's sandbox, loads the bundle and runs the attempt.
     async fn run_sandbox(&mut self, code: &str, abort: &mut watch::Receiver<Option<Fault>>) -> End {
         let options = self.engine.options.clone();
-        // Cancellation before the sandbox starts is always a plain cancellation.
+        // Aborted before the sandbox starts: `cancelled` here; the run then
+        // ends for the abort's own reason (`run`, `caused_by_abort`).
         if abort.borrow().is_some() {
             return End::Failed(fault(Kind::Permission, "cancelled"), None);
         }
