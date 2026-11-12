@@ -186,7 +186,11 @@ pub fn new_stream() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-type Job = Box<dyn FnOnce() + Send + 'static>;
+/// A job of [`Queue::run_all`]: it gives its read slot back by calling the
+/// function it is passed (once, before it tells its caller it is done, so
+/// that a caller that wakes up finds the slot free); a job that does not
+/// (it panicked) has it given back by the I/O thread after it.
+type Job = Box<dyn FnOnce(&dyn Fn()) + Send + 'static>;
 
 enum Item {
     Job(Job),
@@ -492,9 +496,15 @@ impl Queue {
                     g.cv.notify_one();
                 }
                 Item::Job(job) => {
+                    let released = std::cell::Cell::new(false);
+                    let release = || {
+                        if !released.replace(true) {
+                            self.lock().in_flight -= 1;
+                        }
+                    };
                     // A panic is reported to the waiting caller by the job itself.
-                    let _ = catch_unwind(AssertUnwindSafe(job));
-                    self.lock().in_flight -= 1;
+                    let _ = catch_unwind(AssertUnwindSafe(|| job(&release)));
+                    release();
                 }
             }
         }
@@ -562,7 +572,7 @@ impl Queue {
                 // Counted before it can run (the queue is locked meanwhile).
                 batch.lock().1 += 1;
                 let (batch, f) = (batch.clone(), &f);
-                let job: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
+                let job: Box<dyn FnOnce(&dyn Fn()) + Send + '_> = Box::new(move |release| {
                     let failed = batch.lock().2;
                     let out = if failed {
                         // Skipped after an error; dropped while borrows hold.
@@ -574,6 +584,9 @@ impl Queue {
                                 .unwrap_or_else(|_| Err(anyhow::anyhow!("read job panicked"))),
                         )
                     };
+                    // The slot first (the queue's lock is never taken under
+                    // the batch's): a caller woken below finds it free.
+                    release();
                     let mut b = batch.lock();
                     if out.as_ref().is_some_and(|o| o.is_err()) {
                         b.2 = true;
@@ -1375,7 +1388,8 @@ mod tests {
         });
         assert!(g.max.load(SeqCst) <= 4, "{}", g.max.load(SeqCst));
         assert!(q.peak() <= 4);
-        wait_for(|| q.lock().in_flight == 0);
+        // Every slot given back before its caller woke up (job or permit).
+        assert_eq!(q.lock().in_flight, 0);
     }
 
     fn waiting_reads(q: &Queue) -> usize {
@@ -1478,8 +1492,8 @@ mod tests {
         assert_eq!(r.unwrap_err().to_string(), "read job panicked");
         // The pool survives both.
         assert_eq!(q.run_all(vec![1, 2], |i| Ok(i + 1)).unwrap(), vec![2, 3]);
-        // The last job's slot is given back just after its caller woke up.
-        wait_for(|| q.lock().in_flight == 0);
+        // Every job's slot is given back before its caller wakes up.
+        assert_eq!(q.lock().in_flight, 0);
     }
 
     /// A queue whose `depth` slots are taken by reads held until `open` (or
