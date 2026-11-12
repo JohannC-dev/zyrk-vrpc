@@ -79,6 +79,10 @@ fn stale(dir: &Path) -> Result<Vec<String>> {
         return Ok(Vec::new());
     };
     let db = Connection::open(dir.join("index.sqlite"))?;
+    if Some(idx.tables.epoch) != wallet_days::epoch(&db) {
+        // Untrusted by every reader: not visible.
+        return Ok(Vec::new());
+    }
     let masks: BTreeMap<u32, u32> = idx.all()?.into_iter().collect();
     let mut out = Vec::new();
     for hod in 0..24usize {
@@ -195,6 +199,7 @@ fn race_once(swap: impl Fn(&Path) -> Result<()> + Send + Sync + 'static) -> Resu
         &wallet_days::BuildHooks {
             before_rename: Some(&before),
             after_publish: Some(&after),
+            ..Default::default()
         },
     )?;
     if let Some(h) = running.lock().unwrap().take() {
@@ -242,6 +247,9 @@ fn an_hour_removed_and_sealed_again_before_the_rename_never_leaves_a_stale_index
 /// and B in turn, the writers' real order) and same-set replacements of
 /// another hour's `wallets.t2`, while readers compare each read with the
 /// index and without. A read pair during which no mutation ran must match.
+/// One mutation in four runs with the day's index directory read-only (the
+/// index cannot be removed: seals bump the store's epoch, replacements of
+/// a `wallets.t2` are refused, builders fail to write).
 #[test]
 #[ignore]
 fn stress_builds_against_same_revision_reseals() -> Result<()> {
@@ -267,6 +275,12 @@ fn stress_builds_against_same_revision_reseals() -> Result<()> {
         AtomicUsize::new(0),
         AtomicUsize::new(0),
     );
+    let (read_only, refused, quiet_read_only) = (
+        AtomicBool::new(false),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    );
+    let ro_mutations = AtomicUsize::new(0);
     let worst_invalidate = Mutex::new(Duration::ZERO);
     let bad: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -287,8 +301,13 @@ fn stress_builds_against_same_revision_reseals() -> Result<()> {
                         continue;
                     }
                     builds.fetch_add(1, SeqCst);
-                    if let Ok(Ok(_)) = wallet_days::build(&dir, &db, DAY, false) {
-                        published.fetch_add(1, SeqCst);
+                    match wallet_days::build(&dir, &db, DAY, false) {
+                        Ok(Ok(_)) => {
+                            published.fetch_add(1, SeqCst);
+                        }
+                        // A read-only day directory.
+                        Err(_) => std::thread::sleep(Duration::from_millis(2)),
+                        Ok(Err(_)) => {}
                     }
                 }
             });
@@ -299,13 +318,26 @@ fn stress_builds_against_same_revision_reseals() -> Result<()> {
             while !stop.load(SeqCst) {
                 std::thread::sleep(Duration::from_millis(20 + (k % 9) as u64 * 15));
                 epoch.fetch_add(1, SeqCst);
+                // Mutations 18..24 of every 24: the day's directory read-only.
+                let ro = k % 24 >= 18;
+                if ro != read_only.load(SeqCst) {
+                    // Missing before the first build: nothing to protect.
+                    let _ = day_dir_mode(&dir, if ro { 0o555 } else { 0o755 });
+                    read_only.store(ro, SeqCst);
+                }
+                ro_mutations.fetch_add(ro as usize, SeqCst);
                 let t0 = Instant::now();
                 if k % 3 == 2 {
                     // Same set, new inode (a rebuild from the blocks).
                     let h = DAY * 24 + 3;
                     let staged = hour_dir(&dir, h).join("wallets.build.t2");
                     std::fs::copy(hour_dir(&dir, h).join(wallet_file::NAME), &staged).unwrap();
-                    install_wallet_file(&dir, h, &staged).unwrap();
+                    if let Err(e) = install_wallet_file(&dir, h, &staged) {
+                        // Refused before its rename: the old file stays.
+                        assert!(ro && format!("{e:#}").contains("wallet day index"), "{e:#}");
+                        refused.fetch_add(1, SeqCst);
+                        std::fs::remove_file(&staged).unwrap();
+                    }
                 } else {
                     reseal_from(&dir, srcs[k % 2].dir.path(), SWAPPED, true, None).unwrap();
                 }
@@ -324,7 +356,7 @@ fn stress_builds_against_same_revision_reseals() -> Result<()> {
             let mut waits = Vec::new();
             while !stop.load(SeqCst) {
                 let t0 = Instant::now();
-                wallet_days::invalidate(&dir, (DAY + 5) * 24);
+                let _ = wallet_days::invalidate(&dir, (DAY + 5) * 24);
                 waits.push(t0.elapsed());
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -344,6 +376,7 @@ fn stress_builds_against_same_revision_reseals() -> Result<()> {
             let (stop, epoch, dir) = (&stop, &epoch, &dir);
             let (quiet, quiet_bad, busy, busy_bad, with_index, bad) =
                 (&quiet, &quiet_bad, &busy, &busy_bad, &with_index, &bad);
+            let (read_only, quiet_read_only) = (&read_only, &quiet_read_only);
             s.spawn(move || {
                 let with = ColumnsReader::open(dir, Live::Off).unwrap();
                 let without = ColumnsReader::open(dir, Live::Off)
@@ -371,6 +404,7 @@ fn stress_builds_against_same_revision_reseals() -> Result<()> {
                     let calm = e0 == e1 && e0 % 2 == 0;
                     if calm {
                         quiet.fetch_add(1, SeqCst);
+                        quiet_read_only.fetch_add(read_only.load(SeqCst) as usize, SeqCst);
                         with_index.fetch_add(indexed as usize, SeqCst);
                         if x != y {
                             quiet_bad.fetch_add(1, SeqCst);
@@ -394,6 +428,8 @@ fn stress_builds_against_same_revision_reseals() -> Result<()> {
         stop.store(true, SeqCst);
         Ok(())
     })?;
+    let _ = day_dir_mode(&dir, 0o755);
+    let db = Connection::open(dir.join("index.sqlite"))?;
     eprintln!(
         "stress {secs} s: quiet reads {} (index present at start {}), mismatches {}; \
          reads overlapping a mutation {}, differing {}; builds {} published {}; \
@@ -408,6 +444,13 @@ fn stress_builds_against_same_revision_reseals() -> Result<()> {
         mutations.load(SeqCst),
         worst_invalidate.lock().unwrap()
     );
+    eprintln!(
+        "read-only day directory: {} mutations, {} replacements refused, {} quiet reads, epoch now {:?}",
+        ro_mutations.load(SeqCst),
+        refused.load(SeqCst),
+        quiet_read_only.load(SeqCst),
+        wallet_days::epoch(&db)
+    );
     let bad = bad.into_inner().unwrap();
     assert!(
         bad.is_empty(),
@@ -417,5 +460,360 @@ fn stress_builds_against_same_revision_reseals() -> Result<()> {
     );
     assert!(stale(&dir)?.is_empty());
     let _ = Store::open(&dir)?;
+    Ok(())
+}
+
+/// Sets the mode of the directory of [`DAY`]'s index.
+fn day_dir_mode(dir: &Path, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let d = wallet_days::path(dir, DAY);
+    std::fs::set_permissions(d.parent().unwrap(), std::fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+/// Whether this process ignores directory permissions (root).
+fn permissions_ignored(dir: &Path) -> Result<bool> {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join("perm-probe");
+    std::fs::create_dir(&p)?;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o555))?;
+    let ignored = std::fs::write(p.join("x"), b"").is_ok();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+    std::fs::remove_dir_all(&p)?;
+    Ok(ignored)
+}
+
+/// The review's case: `days/<day>/` left read-only for the collector (a
+/// `build-wallet-days` of another user), then an hour removed and sealed
+/// again at the same revision with another wallet set. The index cannot be
+/// removed: the seal bumps the store's epoch in its commit instead, and no
+/// reader trusts the index left (alice's trades of the hour are read).
+#[test]
+fn an_index_that_cannot_be_removed_is_never_trusted_after_the_seal() -> Result<()> {
+    let a = variant(false)?;
+    let b = variant(true)?;
+    let dir = a.dir.path();
+    if permissions_ignored(dir)? {
+        eprintln!("SKIP: permissions are not enforced for this user (root?)");
+        return Ok(());
+    }
+    let db = Connection::open(dir.join("index.sqlite"))?;
+    wallet_days::build(dir, &db, DAY, false)?.unwrap();
+    assert_eq!(wallet_days::epoch(&db), Some(0));
+    // A reader that loaded the index before (its tables cached).
+    let with = ColumnsReader::open(dir, Live::Off)?;
+    let without = ColumnsReader::open(dir, Live::Off)?.with_options(days_off());
+    let r = day_request(&alice());
+    assert_eq!(
+        exact(batches(&with, r.clone())),
+        exact(batches(&without, r.clone()))
+    );
+    day_dir_mode(dir, 0o555)?;
+    let sealed = reseal_from(dir, b.dir.path(), SWAPPED, true, None);
+    day_dir_mode(dir, 0o755)?;
+    sealed?;
+    assert!(
+        wallet_days::path(dir, DAY).exists(),
+        "the index could not be removed"
+    );
+    assert_eq!(
+        wallet_days::epoch(&db),
+        Some(2),
+        "both invalidations bumped it"
+    );
+    let rows = wallet_days::day_rows(&db, DAY)?;
+    assert!(!wallet_days::is_current(dir, &db, DAY, &rows));
+    let fresh = ColumnsReader::open(dir, Live::Off)?;
+    let want = exact(batches(&without, r.clone()));
+    assert!(
+        want.as_ref()
+            .unwrap()
+            .iter()
+            .any(|b| b.contains(&format!("\"hour\":{SWAPPED}"))),
+        "alice trades in the resealed hour"
+    );
+    assert_eq!(
+        exact(batches(&with, r.clone())),
+        want,
+        "reader with cached tables"
+    );
+    assert_eq!(exact(batches(&fresh, r.clone())), want, "new reader");
+    assert!(stale(dir)?.is_empty());
+    // Rebuilt at the new epoch: current and right again.
+    wallet_days::build(dir, &db, DAY, false)?.unwrap();
+    assert!(wallet_days::is_current(dir, &db, DAY, &rows));
+    assert_eq!(exact(batches(&with, r.clone())), want);
+    Ok(())
+}
+
+/// The builder's last check (under the lock) compares the whole identity
+/// of each file read: a `wallets.t2` rewritten in place (same device and
+/// inode: a remove and reseal that got the inode back looks the same) after
+/// the checks outside the lock is refused, whether its bytes changed (the
+/// other variant's wallet set) or not (same size too).
+#[test]
+fn a_wallet_file_rewritten_in_place_before_the_lock_is_refused() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let b = variant(true)?;
+    let other = std::fs::read(hour_dir(b.dir.path(), SWAPPED).join(wallet_file::NAME))?;
+    for same_bytes in [false, true] {
+        let a = variant(false)?;
+        let dir = a.dir.path();
+        let target = hour_dir(dir, SWAPPED).join(wallet_file::NAME);
+        let ino = std::fs::metadata(&target)?.ino();
+        let bytes = if same_bytes {
+            std::fs::read(&target)?
+        } else {
+            other.clone()
+        };
+        let rewrite = || {
+            // A distinct ctime even on a coarse clock.
+            std::thread::sleep(Duration::from_millis(20));
+            std::fs::write(&target, &bytes).unwrap();
+        };
+        let db = Connection::open(dir.join("index.sqlite"))?;
+        let built = wallet_days::build_with(
+            dir,
+            &db,
+            DAY,
+            false,
+            &wallet_days::BuildHooks {
+                before_lock: Some(&rewrite),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(std::fs::metadata(&target)?.ino(), ino, "same inode");
+        assert_eq!(
+            built,
+            Err(wallet_days::Skipped::Changed),
+            "same bytes: {same_bytes}"
+        );
+        assert!(!wallet_days::path(dir, DAY).exists());
+    }
+    Ok(())
+}
+
+/// Whether reads on the filesystem of `dir` can tell what the page cache
+/// holds (`preadv2(RWF_NOWAIT)`): `Err(why)` otherwise (tmpfs, overlayfs).
+fn nowait_reads(dir: &Path) -> Result<(), String> {
+    let p = dir.join("nowait-probe");
+    std::fs::write(&p, vec![1u8; 64 << 10]).map_err(|e| e.to_string())?;
+    let _ = std::fs::read(&p);
+    let f = std::fs::File::open(&p).map_err(|e| e.to_string())?;
+    let mut b = vec![0u8; 64 << 10];
+    let n = token_history::pread::read_cached(&f, &mut b, 0);
+    let _ = std::fs::remove_file(&p);
+    if n == b.len() {
+        Ok(())
+    } else {
+        Err(format!(
+            "preadv2(RWF_NOWAIT) read {n} of {} cached bytes",
+            b.len()
+        ))
+    }
+}
+
+/// Bytes of `p` the page cache holds, by `mincore` (which, unlike a
+/// `RWF_NOWAIT` read that misses, never starts a read).
+fn resident(p: &Path) -> Result<usize> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::open(p)?;
+    let len = f.metadata()?.len() as usize;
+    if len == 0 {
+        return Ok(0);
+    }
+    let page = 4096usize;
+    let mut v = vec![0u8; len.div_ceil(page)];
+    // SAFETY: a read-only shared mapping of `len` bytes of a valid
+    // descriptor, never touched, unmapped before returning; `v` holds one
+    // byte per page.
+    unsafe {
+        let m = libc::mmap(
+            std::ptr::null_mut(),
+            len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            f.as_raw_fd(),
+            0,
+        );
+        anyhow::ensure!(m != libc::MAP_FAILED, "mmap");
+        let r = libc::mincore(m, len, v.as_mut_ptr());
+        libc::munmap(m, len);
+        anyhow::ensure!(r == 0, "mincore");
+    }
+    Ok(v.iter().filter(|b| **b & 1 != 0).count() * page)
+}
+
+/// Drops the page cache of `p` (clean pages: synced first); whether none
+/// of it is left.
+fn evict(p: &Path) -> Result<bool> {
+    use std::os::fd::AsRawFd;
+    let f = std::fs::File::open(p)?;
+    f.sync_all()?;
+    // SAFETY: plain syscall on a valid descriptor.
+    unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    Ok(resident(p)? == 0)
+}
+
+/// The reader never reads a day index blocking. With the index out of the
+/// page cache and hints that read nothing ahead (served on the reading
+/// thread: a hint that reads ahead could bring the bytes in before the
+/// read looks, legitimately), the first hour a read asks the index about
+/// cannot be answered by it (the kernel starts reading what a
+/// `RWF_NOWAIT` read missed, so a later hour may be). A read of hour 7
+/// looks at hours 6 and 7, where alice is absent: their `wallets.t2`
+/// broken, the per-hour path fails the read, after hints were sent. A
+/// blocking read of the index would have skipped both hours. Once the
+/// index is cached (by anyone), the same read skips them (bounded wait).
+#[test]
+fn a_cold_day_index_is_never_read_blocking() -> Result<()> {
+    let a = variant(false)?;
+    let dir = a.dir.path();
+    if let Err(why) = nowait_reads(dir) {
+        eprintln!("SKIP a_cold_day_index_is_never_read_blocking: {why}");
+        return Ok(());
+    }
+    let db = Connection::open(dir.join("index.sqlite"))?;
+    wallet_days::build(dir, &db, DAY, false)?.unwrap();
+    let idx = wallet_days::path(dir, DAY);
+    // Alice is absent from hours 6 and 7: their `wallets.t2` broken, read
+    // only by the per-hour path.
+    let broken: Vec<_> = [6, 7]
+        .map(|h| hour_dir(dir, DAY * 24 + h).join(wallet_file::NAME))
+        .into();
+    let kept = broken
+        .iter()
+        .map(std::fs::read)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    for b in &broken {
+        std::fs::write(b, vec![7u8; 100])?;
+    }
+    let mut r = day_request(&alice());
+    r.since_ms = (DAY * 24 + 7) * H;
+    r.until_ms = (DAY * 24 + 8) * H;
+    let mut cold_reads = 0;
+    history_columns::testing::day_hints_without_read_ahead(true);
+    for attempt in 0..3 {
+        if !evict(&idx)? {
+            eprintln!(
+                "SKIP a_cold_day_index_is_never_read_blocking ({attempt}): the page cache keeps the index"
+            );
+            continue;
+        }
+        let (jobs0, _) = history_columns::testing::day_hints();
+        let reader = ColumnsReader::open(dir, Live::Off)?;
+        let cold = batches(&reader, r.clone());
+        let (jobs, bytes) = history_columns::testing::day_hints();
+        assert!(
+            cold.is_err(),
+            "{attempt}: the cold index answered (read blocking?)"
+        );
+        assert!(jobs > jobs0 && bytes > 0, "{attempt}: hints sent");
+        cold_reads += 1;
+    }
+    history_columns::testing::day_hints_without_read_ahead(false);
+    // Positive control: cached, the index is used (bounded retry).
+    let used = (0..50).any(|_| {
+        let _ = std::fs::read(&idx);
+        let fresh = ColumnsReader::open(dir, Live::Off).unwrap();
+        let ok = batches(&fresh, r.clone()).is_ok();
+        if !ok {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        ok
+    });
+    for (b, k) in broken.iter().zip(kept) {
+        std::fs::write(b, k)?;
+    }
+    assert!(used, "a cached index was never used");
+    eprintln!("cold reads checked: {cold_reads} of 3");
+    Ok(())
+}
+
+/// Lowers the CPU and I/O priority of the calling thread as the collector's
+/// builder does (`maintenance::lower_priority`).
+fn lower_priority() {
+    // SAFETY: plain syscalls on the calling thread, no memory passed.
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, tid, 19);
+        libc::syscall(libc::SYS_ioprio_set, 1, tid, 3 << 13);
+    }
+}
+
+/// What a seal waits for the days lock while a builder at the collector's
+/// lowered priority (nice 19, idle I/O class) builds the day over and over
+/// beside `TOKEN_HISTORY_DAY_INDEX_LOCK_BUSY` (default 12) busy threads,
+/// `TOKEN_HISTORY_DAY_INDEX_LOCK_SECS` (default 20) seconds per mode: the
+/// locked step on the lowered thread itself, then on a
+/// [`wallet_days::Publisher`] spawned before lowering.
+#[test]
+#[ignore]
+fn lock_wait_under_cpu_load() -> Result<()> {
+    let env = |k: &str, d: u64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(d)
+    };
+    let secs = env("TOKEN_HISTORY_DAY_INDEX_LOCK_SECS", 20);
+    let busy = env("TOKEN_HISTORY_DAY_INDEX_LOCK_BUSY", 12) as usize;
+    let a = variant(false)?;
+    let dir = a.dir.path().to_owned();
+    for publisher in [false, true] {
+        let stop = AtomicBool::new(false);
+        let builds = AtomicUsize::new(0);
+        let mut waits = Vec::new();
+        std::thread::scope(|s| {
+            for _ in 0..busy {
+                s.spawn(|| {
+                    let mut x = 0u64;
+                    while !stop.load(SeqCst) {
+                        for i in 0..100_000u64 {
+                            x = x.wrapping_mul(6364136223846793005).wrapping_add(i);
+                        }
+                        std::hint::black_box(x);
+                    }
+                });
+            }
+            s.spawn(|| {
+                let p = wallet_days::Publisher::spawn().unwrap();
+                lower_priority();
+                let db = Connection::open(dir.join("index.sqlite")).unwrap();
+                while !stop.load(SeqCst) {
+                    let _ = std::fs::remove_file(wallet_days::path(&dir, DAY));
+                    let hooks = wallet_days::BuildHooks {
+                        publisher: publisher.then_some(&p),
+                        ..Default::default()
+                    };
+                    if let Ok(Ok(_)) = wallet_days::build_with(&dir, &db, DAY, false, &hooks) {
+                        builds.fetch_add(1, SeqCst);
+                    }
+                }
+            });
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(secs) {
+                waits.push(wallet_days::time_lock(&dir).unwrap());
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            stop.store(true, SeqCst);
+        });
+        waits.sort();
+        let q = |f: f64| waits[((waits.len() - 1) as f64 * f) as usize];
+        eprintln!(
+            "locked step on {}: {} builds, {} lock waits: median {:?}, p99 {:?}, p99.9 {:?}, max {:?}",
+            if publisher {
+                "the publisher (normal priority)"
+            } else {
+                "the builder (nice 19, idle I/O)"
+            },
+            builds.load(SeqCst),
+            waits.len(),
+            q(0.5),
+            q(0.99),
+            q(0.999),
+            waits.last().unwrap()
+        );
+    }
     Ok(())
 }

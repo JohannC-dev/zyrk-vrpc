@@ -1038,6 +1038,82 @@ fn skips_broken_hour(dir: &std::path::Path, who: &str, options: ReadOptions) -> 
     Ok(ok)
 }
 
+/// Whether this test can see an index used: reads on the store's
+/// filesystem tell what the page cache holds (`preadv2(RWF_NOWAIT)`; not on
+/// tmpfs or overlayfs). Otherwise a SKIP line, and only the equivalence
+/// checks run (an index never used reads exactly as the hours too).
+fn index_use_checkable(dir: &std::path::Path, test: &str) -> bool {
+    let p = dir.join("nowait-probe");
+    std::fs::write(&p, vec![1u8; 64 << 10]).unwrap();
+    let _ = std::fs::read(&p);
+    let f = std::fs::File::open(&p).unwrap();
+    let mut b = vec![0u8; 64 << 10];
+    let n = token_history::pread::read_cached(&f, &mut b, 0);
+    std::fs::remove_file(&p).unwrap();
+    if n != b.len() {
+        eprintln!(
+            "SKIP {test}: index use not checked, preadv2(RWF_NOWAIT) read {n} of {} cached bytes",
+            b.len()
+        );
+    }
+    n == b.len()
+}
+
+/// Reads every day index of `dir` (bringing them into the page cache).
+fn warm_indexes(dir: &std::path::Path) {
+    for e in std::fs::read_dir(dir.join(wallet_days::DIR))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let _ = std::fs::read(e.path().join(wallet_days::NAME));
+    }
+}
+
+/// [`skips_broken_hour`] once the indexes are cached: tried again (up to
+/// a second) while it does not skip, as the page cache may drop what was
+/// just read (memory pressure).
+fn used(dir: &std::path::Path, who: &str, options: ReadOptions) -> Result<bool> {
+    for _ in 0..50 {
+        warm_indexes(dir);
+        if skips_broken_hour(dir, who, options.clone())? {
+            return Ok(true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Ok(false)
+}
+
+/// [`skips_broken_hour`] with the indexes cached: never skips (one try).
+fn unused(dir: &std::path::Path, who: &str, options: ReadOptions) -> Result<bool> {
+    warm_indexes(dir);
+    Ok(!skips_broken_hour(dir, who, options)?)
+}
+
+/// `f` of each item, on up to 4 threads (each serving its day index hints
+/// inline, as [`DayStore::new`] sets).
+fn each_parallel<T: Sync>(items: &[T], f: impl Fn(&T) -> Result<()> + Sync) -> Result<()> {
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let hs: Vec<_> = (0..4)
+            .map(|_| {
+                s.spawn(|| -> Result<()> {
+                    history_columns::testing::inline_day_hints(true);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let Some(item) = items.get(i) else {
+                            return Ok(());
+                        };
+                        f(item)?;
+                    }
+                })
+            })
+            .collect();
+        hs.into_iter()
+            .try_for_each(|h| h.join().expect("a test thread panicked"))
+    })
+}
+
 #[test]
 fn wallet_day_indexes_read_exactly_as_the_hours() -> Result<()> {
     let s = DayStore::new()?;
@@ -1062,19 +1138,21 @@ fn wallet_day_indexes_read_exactly_as_the_hours() -> Result<()> {
     assert!(same_as_without_days(dir)? > 40);
     // The hours where the index says a wallet is absent are not opened;
     // without the index (or with it off) the broken hour fails the read.
-    assert!(skips_broken_hour(dir, &alice(), ReadOptions::default())?);
-    assert!(skips_broken_hour(dir, &carol(), ReadOptions::default())?);
-    assert!(skips_broken_hour(
-        dir,
-        &alice(),
-        ReadOptions {
-            wallet_days: true,
-            ..per_hour()
-        }
-    )?);
-    assert!(!skips_broken_hour(dir, &alice(), wallet_days_off())?);
-    assert!(!skips_broken_hour(dir, &bot(), ReadOptions::default())?);
-    assert!(!skips_broken_hour(dir, &dave(), ReadOptions::default())?);
+    if index_use_checkable(dir, "wallet_day_indexes_read_exactly_as_the_hours") {
+        assert!(used(dir, &alice(), ReadOptions::default())?);
+        assert!(used(dir, &carol(), ReadOptions::default())?);
+        assert!(used(
+            dir,
+            &alice(),
+            ReadOptions {
+                wallet_days: true,
+                ..per_hour()
+            }
+        )?);
+    }
+    assert!(unused(dir, &alice(), wallet_days_off())?);
+    assert!(unused(dir, &bot(), ReadOptions::default())?);
+    assert!(unused(dir, &dave(), ReadOptions::default())?);
     Ok(())
 }
 
@@ -1089,11 +1167,11 @@ fn patch(path: &std::path::Path, at: i64, bytes: &[u8]) -> Result<()> {
 
 #[test]
 fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
-    type Change<'a> = &'a dyn Fn(&DayStore) -> Result<()>;
+    type Change<'a> = &'a (dyn Fn(&DayStore) -> Result<()> + Sync);
     let other = day_variant(&[ALICE_LATER])?;
     let other = other.dir.path();
     // (what, change, whether the index of DAY still serves hour 8)
-    let changes: [(&str, Change, bool); 15] = [
+    let changes: [(&str, Change, bool); 16] = [
         (
             "missing",
             &|s| Ok(std::fs::remove_file(s.index_path(DAY))?),
@@ -1107,6 +1185,28 @@ fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
                     "UPDATE meta SET value='00112233445566778899aabbccddeeff' WHERE key='store_id'",
                     [],
                 )?;
+                Ok(())
+            },
+            false,
+        ),
+        // Sealed again at the same revision (alice now trades in it) while
+        // the day's directory is read-only (a `build-wallet-days` of
+        // another user): the index stays, the seal bumped the epoch.
+        (
+            "hour 6 resealed, same revision, index not removable",
+            &|s| {
+                use std::os::unix::fs::PermissionsExt;
+                let d = s.index_path(DAY).parent().unwrap().to_owned();
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o555))?;
+                let sealed = reseal_from(s.dir(), other, ALICE_LATER, true, None);
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755))?;
+                sealed?;
+                // Unless permissions are not enforced (root): then removed.
+                let db = rusqlite::Connection::open(s.dir().join("index.sqlite"))?;
+                assert!(
+                    !s.index_path(DAY).exists() || wallet_days::epoch(&db) == Some(2),
+                    "removed, or untrusted"
+                );
                 Ok(())
             },
             false,
@@ -1225,26 +1325,30 @@ fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
         ),
     ];
     let template = DayStore::new()?;
-    for (what, change, serves) in changes {
+    let checkable = index_use_checkable(
+        template.dir(),
+        "a_day_index_missing_stale_or_corrupt_is_not_used",
+    );
+    // Each change on its own copy: in parallel.
+    each_parallel(&changes, |(what, change, serves)| {
         let s = template.copy()?;
-        assert!(
-            skips_broken_hour(s.dir(), &alice(), ReadOptions::default())?,
-            "{what}"
-        );
+        if checkable {
+            assert!(used(s.dir(), &alice(), ReadOptions::default())?, "{what}");
+        }
         change(&s)?;
         assert!(same_as_without_days(s.dir())? > 30, "{what}");
-        assert_eq!(
-            skips_broken_hour(s.dir(), &alice(), ReadOptions::default())?,
-            serves,
-            "{what}"
-        );
-    }
-    Ok(())
+        if !serves {
+            assert!(unused(s.dir(), &alice(), ReadOptions::default())?, "{what}");
+        } else if checkable {
+            assert!(used(s.dir(), &alice(), ReadOptions::default())?, "{what}");
+        }
+        Ok(())
+    })
 }
 
 #[test]
 fn a_day_index_changed_between_two_calls_is_checked_again() -> Result<()> {
-    type Change<'a> = &'a dyn Fn(&DayStore) -> Result<()>;
+    type Change<'a> = &'a (dyn Fn(&DayStore) -> Result<()> + Sync);
     let other = day_variant(&[ALICE_LATER])?;
     let other = other.dir.path();
     let changes: [(&str, Change); 6] = [
@@ -1278,8 +1382,14 @@ fn a_day_index_changed_between_two_calls_is_checked_again() -> Result<()> {
         }),
     ];
     let template = DayStore::new()?;
-    for (what, change) in changes {
-        for scope in day_scopes() {
+    let cases: Vec<_> = changes
+        .iter()
+        .flat_map(|c| day_scopes().into_iter().map(move |scope| (c, scope)))
+        .collect();
+    // Each case on its own copy: in parallel.
+    each_parallel(&cases, |((what, change), scope)| {
+        let (what, scope) = (*what, scope.clone());
+        {
             let s = template.copy()?;
             let dir = s.dir();
             let reader = ColumnsReader::open(dir, Live::Off)?.with_options(ReadOptions::default());
@@ -1322,8 +1432,8 @@ fn a_day_index_changed_between_two_calls_is_checked_again() -> Result<()> {
                 "{what}, {scope:?}, again"
             );
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 const SAME_REVISION: &str = "same revision, another wallet set, index rebuilt";
@@ -1333,6 +1443,12 @@ const SAME_REVISION: &str = "same revision, another wallet set, index rebuilt";
 #[test]
 fn a_day_index_is_used_once_the_read_queue_served_its_hints() -> Result<()> {
     let s = DayStore::new()?;
+    if !index_use_checkable(
+        s.dir(),
+        "a_day_index_is_used_once_the_read_queue_served_its_hints",
+    ) {
+        return Ok(());
+    }
     history_columns::testing::inline_day_hints(false);
     let used = (0..100).any(|_| {
         let used = skips_broken_hour(s.dir(), &alice(), ReadOptions::default()).unwrap();
