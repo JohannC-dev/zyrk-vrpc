@@ -127,9 +127,12 @@ fn store(g: &mut Rng) -> Result<Case> {
                 packed2::uint(&mut blob, x);
             }
         }
-        db.execute(
-            token_history::thp2::TOKEN_DAYS_INSERT,
-            params![mint, day, hod, blob, Curves::default().encode()?],
+        token_history::thp2::put_token_row(
+            &db,
+            token_history::thp2::TokenLayout::of(&db)?,
+            (mint, day, hod),
+            &blob,
+            &Curves::default().encode()?,
         )?;
     }
     drop(db);
