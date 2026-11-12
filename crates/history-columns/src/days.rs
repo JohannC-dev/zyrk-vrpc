@@ -298,7 +298,10 @@ impl Days {
     /// day's index says, from what the page cache holds; hints what is
     /// missing for the days from `hour`'s to `last_hour`'s. `false` whenever
     /// the index cannot tell now.
-    /// `row` was read from `db` (or checked current) before this call.
+    /// `row` was read from `db` (or checked current) before this call;
+    /// `version`: the `PRAGMA data_version` the caller read after `row`
+    /// (`None`: read here).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn absent(
         &mut self,
         db: &rusqlite::Connection,
@@ -307,12 +310,14 @@ impl Days {
         last_hour: i64,
         wallet: u32,
         row: &HourRow,
+        version: Option<i64>,
     ) -> bool {
         if !self.enabled {
             return false;
         }
-        // The epoch as of now, hence as of `row` or later.
-        if !self.refresh_epoch(db) {
+        // The epoch as of `version` (read after `row`), hence as of `row` or
+        // later.
+        if !self.refresh_epoch(db, version) {
             return false;
         }
         let day = hour.div_euclid(24);
@@ -337,13 +342,17 @@ impl Days {
         self.known_absent(hour, wallet, row)
     }
 
-    /// The store's epoch, read again when `PRAGMA data_version` changed
-    /// since it was read (another connection committed). `false`: it
-    /// cannot be read now (no index is trusted).
-    fn refresh_epoch(&mut self, db: &rusqlite::Connection) -> bool {
-        let version = db
-            .prepare_cached("PRAGMA data_version")
-            .and_then(|mut st| st.query_row([], |r| r.get::<_, i64>(0)));
+    /// The store's epoch, read again when `PRAGMA data_version` (`version`,
+    /// or read now when `None`) changed since it was read (another
+    /// connection committed). `false`: it cannot be read now (no index is
+    /// trusted).
+    fn refresh_epoch(&mut self, db: &rusqlite::Connection, version: Option<i64>) -> bool {
+        let version = match version {
+            Some(v) => Ok(v),
+            None => db
+                .prepare_cached("PRAGMA data_version")
+                .and_then(|mut st| st.query_row([], |r| r.get::<_, i64>(0))),
+        };
         let Ok(version) = version else {
             self.epoch = None;
             return false;

@@ -681,12 +681,21 @@ fn wallet_hour(
         // The planned row stands for a fresh read of it while the index is
         // at the plan's version: checked now, as the per-hour way reads it now
         // (an hour where the wallet did not trade returns before any recheck).
-        let planned = match window {
-            Some(w) => match w.wallet_hour(c.version, id, hour) {
-                Some(p) if w.current(&c.store.db)? => p,
-                _ => continue,
-            },
-            None => hour_row(&c.store.db, hour)?,
+        // With the plan, the `PRAGMA data_version` read after it (the
+        // planned row is current as of it): the day index's epoch check
+        // reuses it instead of reading it again.
+        let (planned, version) = match window {
+            Some(w) => {
+                let Some(p) = w.wallet_hour(c.version, id, hour) else {
+                    continue;
+                };
+                let v = data_version(&c.store.db)?;
+                if v != w.version {
+                    continue;
+                }
+                (p, Some(v))
+            }
+            None => (hour_row(&c.store.db, hour)?, None),
         };
         let Some(row) = planned else {
             return Ok(None);
@@ -695,7 +704,9 @@ fn wallet_hour(
         // The day's wallet index, current for this revision of the hour,
         // says the wallet has no entry: what the lookup below would find.
         let last_hour = (t.until - 1).div_euclid(crate::HOUR) + 1;
-        if c.days.absent(&c.store.db, dir, hour, last_hour, id, &row) {
+        if c.days
+            .absent(&c.store.db, dir, hour, last_hour, id, &row, version)
+        {
             crate::profile::day_skip();
             return Ok(Some(Scan::new(t)));
         }
