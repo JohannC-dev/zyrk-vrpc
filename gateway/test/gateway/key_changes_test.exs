@@ -325,6 +325,40 @@ defmodule Gateway.KeyChangesTest do
     assert Registry.keys(Gateway.PubSub, self()) == []
   end
 
+  defmodule SeeTable do
+    @moduledoc """
+    A fastlane serializer: Phoenix calls `fastlane!/1` in the broadcasting
+    process, at the broadcast, so it sees the key table as it is at that
+    moment.
+    """
+    def fastlane!(%Phoenix.Socket.Broadcast{topic: "key:" <> id}) do
+      {:table_at_cut, :ets.lookup(:gateway_keys, {:key, id})}
+    end
+  end
+
+  test "the key table is written before the cut messages go out" do
+    for {change, rows, expected} <- [
+          {:moved, [row(@a, %{"accountId" => "acct-2"}), row(@b)], "acct-2"},
+          {:removed, [row(@b)], nil}
+        ] do
+      Keys.put_all([row(@a), row(@b)])
+
+      :ok =
+        Phoenix.PubSub.subscribe(Gateway.PubSub, "key:" <> @a,
+          metadata: {:fastlane, self(), SeeTable, []}
+        )
+
+      Keys.put_all(rows)
+      assert_receive {:table_at_cut, seen}, 1_000, "#{change}"
+      Phoenix.PubSub.unsubscribe(Gateway.PubSub, "key:" <> @a)
+
+      case expected do
+        nil -> assert seen == [], "#{change}"
+        account -> assert [{_, %{account_id: ^account}}] = seen
+      end
+    end
+  end
+
   test "signals subscriptions use the key's current limit" do
     Keys.put_all([row(@a, limits(%{"subs" => 1})), row(@b)])
     {:ok, key} = Keys.verify(raw(@a))
