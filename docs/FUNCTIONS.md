@@ -1979,43 +1979,81 @@ de suite. Rien ne change sans le paramètre : même réponse, octet pour octet.
   borne que la réception du corps) ; le proxy HTTPS de Coolify (Traefik) ne
   coupe pas une réponse avant 60 s par défaut (sa configuration n'est pas
   dans ce dépôt : à vérifier si elle a été changée).
-- **Client SDK** (sans `pollMs`) : après une réponse non finale, il ne relance
-  tout de suite que si le service a signalé l'attente et l'a tenue au moins
-  90 % du `waitMs` demandé (et au moins 1 s), mesuré côté client ; sinon il
-  attend 1 s après la réponse, comme avant. Un service honnête ne répond
-  « attendu, pas fini » qu'au bout de `waitMs` ; un service ou un proxy qui
-  envoie le signal mais répond plus tôt coûte donc au plus les requêtes
-  d'avant, quel que soit le temps d'aller-retour. Un service ancien coûte
-  exactement les mêmes requêtes qu'avant. Le délai demandé ne dépasse jamais
-  le temps restant de `timeoutMs` et la requête est coupée à l'échéance.
-  `waitAll` fait un premier tour comme avant (chaque id lu, avec `waitMs=0`),
-  puis, si le service sait attendre, une seule requête `POST executions/wait`
-  pour tous les ids (ceux déjà finis compris : les statuts rendus restent ceux
-  du dernier tour), envoyée quand le deuxième tour serait parti (1 s après le
-  premier) : jamais plus de requêtes qu'avant dans une minute calendaire,
-  quelle que soit l'heure de départ. Après une réponse anticipée parce qu'une
-  exécution a fini, la suivante part à la seconde suivante de ce rythme. Une
-  reprise (`continued`) vue dans la dernière réponse est lue avant de rendre
+- **Client SDK** (sans `pollMs`) : le client suit le rythme qu'aurait la
+  vérification d'avant (la première au départ, puis chacune 1 s après la
+  réponse de la précédente, soit toutes les 1 s + un aller-retour, qu'il
+  mesure) et n'envoie ses requêtes qu'à ces instants, jamais deux pour le
+  même. Chaque requête retenue demande au service d'attendre jusqu'à l'un de
+  ces instants (10 s au plus, réponse due avant l'échéance) ; tenue jusqu'au
+  bout (au moins 90 % du `waitMs` demandé et au moins 1 s, mesuré côté
+  client), la suivante part aussitôt, à cet instant. Réponse sans le signal
+  (service ancien, plafond atteint) : la suivante 1 s après, comme avant ; un
+  service ancien voit donc exactement les mêmes requêtes, aux mêmes instants.
+  Signal mais réponse plus tôt (un service ou un proxy qui ne retient pas) :
+  1 s après la réponse, comme avant. Une reprise (`continued`) survenue
+  pendant l'attente est lue quand la vérification d'avant l'aurait lue (son
+  instant, plus un aller-retour) ; survenue avant, tout de suite (pour
+  `waitAll` de plus de 8 ids : tout de suite, le tour d'avant étant estimé).
+  Vérifié par simulation (aller-retour constant de 0, 300 ms et 1,5 s ;
+  `wait`, `run`, `waitAll` de 2, 8, 20 et 150 ids ; service sans attente,
+  avec attente, au plafond dès le départ ou à partir de 0 à 50 s) : face à un
+  service honnête, le client ne voit jamais une fin plus tard qu'avant et
+  n'envoie jamais plus de requêtes qu'avant dans une minute calendaire,
+  quelle que soit l'heure de départ, sauf dans un cas : `waitAll` de plus de
+  8 ids dont des chaînes continuent, quand le plafond est atteint en cours
+  d'attente (jusqu'à 1,8 s plus tard et 2 requêtes de plus dans une minute
+  mesurés : chaque reprise allonge le tour d'avant d'une durée que le client
+  ne peut qu'estimer). Un service ou un proxy qui ment (signal, réponse
+  anticipée) : jusqu'à 1 requête de plus dans une minute et 0,8 s plus tard
+  mesurés. `waitAll` fait un premier tour comme avant
+  (chaque id lu, avec `waitMs=0`), puis, si le service sait attendre, une
+  seule requête `POST executions/wait` pour tous les ids (ceux déjà finis
+  compris : les statuts rendus restent ceux du dernier tour), au tour suivant.
+  Au plafond, elle part quand le tour d'avant envoyait ses dernières
+  lectures, pour voir ce qu'il voyait. Après une réponse anticipée parce
+  qu'une exécution a fini, la suivante part tout de suite, sauf si cela
+  faisait plus de requêtes qu'avant depuis le départ (alors au tour
+  suivant). Une reprise vue dans la dernière réponse est lue avant de rendre
   les statuts, comme le dernier tour la lisait. Avec un seul id, `waitAll`
   attend comme `wait`.
 - **Redémarrage du service** : une requête retenue est ouverte presque tout
   le temps (une vérification par seconde ne l'était que quelques ms). Si elle
   échoue par une erreur réseau ou un 502/503/504, l'attente n'échoue pas
-  encore : une seconde après l'échec (comme une vérification suivait une
-  réponse avant ; au plus tard à l'échéance), le client fait **une**
-  vérification simple (un tour simple pour `waitAll`) ; il échoue seulement
-  si celle-ci échoue aussi (avec cette deuxième erreur). Mesuré : funrun tué
-  (SIGKILL) et relancé en ~75 ms pendant une attente de 10 s, le client
-  survit à chaque fois, avec 4 requêtes. Ensuite il reprend
-  normalement ; à la deuxième panne de ce genre dans la même attente, il
-  revient à une vérification par seconde jusqu'à la fin. Un 429 ou une
-  autre erreur 4xx n'est jamais retenté, `pollMs` ne change rien, et aucune
-  requête ne part après l'échéance de `timeoutMs`.
-- **Échéance** : la requête retenue est coupée exactement à l'échéance de
-  `timeoutMs`, jamais après. Une exécution qui finit dans la dernière
-  demi-durée d'aller-retour avant l'échéance est donc signalée par
-  `WaitTimeout` (avant, la dernière vérification, partie à l'échéance, pouvait
-  encore la voir).
+  encore : le client fait une vérification simple (pour `waitAll`, une
+  `POST executions/wait` qui ne retient rien : une requête par 100 ids) à la
+  place de la vérification d'avant qui atteint le service la première après
+  la panne : à son instant, ou tout de suite s'il est déjà passé ; tant que
+  l'aller-retour n'est pas connu (ni réponse simple ni attente tenue jusqu'au
+  bout), 1 s après l'échec. Si elle échoue aussi alors qu'1 s n'est pas
+  passée depuis l'échec, une dernière 1 s après l'échec ; l'attente échoue
+  alors, avec cette erreur. Un service vraiment arrêté est donc signalé
+  environ 1 s plus un aller-retour après l'échec de la requête retenue (pour
+  `waitAll` de plus de 8 ids, plus le temps d'un tour d'avant). Vérifié par
+  simulation (pannes de 55 ms à 10 s, toutes les 100 ms d'une attente de
+  30 s) : le client n'échoue jamais là où la vérification d'avant aurait
+  survécu (il survit par exemple à toutes les pannes de 55 ms). Quand les
+  deux survivent, il ne voit jamais la fin plus tard ni n'envoie plus de
+  requêtes dans une minute, sauf si la vérification d'avant atteint le
+  service dans l'aller-retour qui suit la panne, que le client ne peut pas
+  encore connaître : alors il voit la fin au plus un aller-retour plus tard
+  (moins la durée de la panne) si elle tombe juste là, et sa dernière
+  requête peut tomber dans la minute suivante. Jamais à aller-retour nul.
+  Une attente tenue jusqu'au bout remet le compte des pannes à zéro : deux
+  redéploiements dans la même attente ne changent rien. Deux échecs de suite
+  sans attente réussie entre eux (requêtes retenues qui échouent toujours
+  alors que les simples passent, ou un proxy qui coupe toute requête longue)
+  : une vérification simple à chaque instant du rythme d'avant jusqu'à la
+  fin, comme avant (simulé sur 30 min, aller-retour nul : 1 786 requêtes
+  derrière un proxy qui coupe à 8 s, contre 1 801 avant ; 180 sans panne,
+  183 avec deux pannes à 1 min d'écart, 186 avec une panne toutes les
+  5 min). Un 429 ou une autre erreur 4xx
+  n'est jamais retenté, `pollMs` ne change rien, et aucune requête ne part
+  après l'échéance de `timeoutMs`.
+- **Échéance** : la dernière attente demandée finit avant l'échéance et la
+  dernière vérification est simple, à l'échéance, comme avant. Si une
+  requête retenue est encore ouverte à l'échéance (aller-retour plus long que
+  mesuré), elle est coupée à l'échéance et remplacée par cette vérification
+  simple. Jamais de requête après.
 - **Ordre de déploiement** : indifférent. funrun seul (gateway ancienne) :
   sans `x-functions-wait` rien n'est retenu, rien ne change. Gateway seule
   (funrun ancien) : funrun ignore `waitMs` et répond tout de suite, sans
