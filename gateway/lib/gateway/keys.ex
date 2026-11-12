@@ -54,25 +54,27 @@ defmodule Gateway.Keys do
   defp parse_keys(_), do: {:error, :invalid_snapshot}
 
   defp replace(keys, now_ms) do
-    for key <- keys,
-        [{_, old}] <- [:ets.lookup(@table, {:key, key.key_id})],
-        old.hash != key.hash or key.status != "active" or key.account_status != "active" do
-      GatewayWeb.Endpoint.broadcast("key:" <> key.key_id, "disconnect", %{})
-    end
+    # One keyed lookup per key of the snapshot: keys whose open sockets were
+    # authorised for more than the new entry allows.
+    changed =
+      for key <- keys,
+          [{_, old}] <- [:ets.lookup(@table, {:key, key.key_id})],
+          not covers?(key, old),
+          do: key.key_id
 
-    entries = for k <- keys, do: {{:key, k.key_id}, k}
     ids = MapSet.new(keys, & &1.key_id)
 
-    for {{:key, id}, _} <- :ets.match_object(@table, {{:key, :_}, :_}),
-        not MapSet.member?(ids, id),
-        do:
-          (
-            :ets.delete(@table, {:key, id})
-            Gateway.RateLimit.forget(id)
-            GatewayWeb.Endpoint.broadcast("key:" <> id, "disconnect", %{})
-          )
+    removed =
+      for id <- :ets.select(@table, [{{{:key, :"$1"}, :_}, [], [:"$1"]}]),
+          not MapSet.member?(ids, id),
+          do: id
 
-    :ets.insert(@table, entries)
+    :ets.insert(@table, for(k <- keys, do: {{:key, k.key_id}, k}))
+
+    for id <- removed do
+      :ets.delete(@table, {:key, id})
+      Gateway.RateLimit.forget(id)
+    end
 
     # Accounts with Functions: `functions_enabled/2` is a lookup, not a scan.
     enabled =
@@ -90,8 +92,44 @@ defmodule Gateway.Keys do
         do: :ets.delete(@table, {:functions, account})
 
     :ets.insert(@table, {:synced_at, now_ms})
+
+    # After the table is written: a socket subscribes to its `key:` topic
+    # after it verified its key, and every channel join checks `current/2`
+    # after that, so a change is either broadcast to the socket or seen by
+    # the join.
+    for id <- changed ++ removed,
+        do: GatewayWeb.Endpoint.broadcast("key:" <> id, "disconnect", %{})
+
     if pid = Process.whereis(__MODULE__), do: send(pid, {:snapshot, now_ms})
     :ok
+  end
+
+  # Whether `new` still allows everything a socket authorised with `old` was
+  # given: the same key (hash) of the same account, active, limits on
+  # connections and subscriptions not lowered. Usage counters and raised
+  # limits change nothing. Functions access is checked by the functions
+  # channel on every page (`current/2`), so losing it ends that stream only.
+  defp covers?(new, old) do
+    new.hash == old.hash and new.account_id == old.account_id and new.status == "active" and
+      new.account_status == "active" and new.limits["ws"] >= old.limits["ws"] and
+      new.limits["subs"] >= old.limits["subs"]
+  end
+
+  @doc """
+  The current entry of a key verified earlier (a socket's key), if it still
+  covers what that key was authorised for (see `covers?/2`) and the table is
+  fresh; `:error` otherwise. A keyed lookup.
+  """
+  def current(key, now_ms \\ System.system_time(:millisecond)) do
+    max = Application.get_env(:gateway, :key_max_staleness_ms, 300_000)
+
+    with true <- fresh?(now_ms, max),
+         [{_, current}] <- :ets.lookup(@table, {:key, key.key_id}),
+         true <- covers?(current, key) do
+      {:ok, current}
+    else
+      _ -> :error
+    end
   end
 
   @doc """

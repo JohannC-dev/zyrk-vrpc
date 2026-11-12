@@ -6,9 +6,8 @@ defmodule Gateway.ChannelsTest do
   @sol "So11111111111111111111111111111111111111112"
 
   defp socket_with_limit(limit) do
-    socket(GatewayWeb.StreamSocket, "key:test", %{
-      key: %{"keyId" => "channel-test", "limits" => %{"subs" => limit}}
-    })
+    key = Gateway.TestKeys.key("cccccccccccccccc", %{"subs" => limit})
+    socket(GatewayWeb.StreamSocket, "key:" <> key.key_id, %{key: key})
   end
 
   test "trade joins respect zero and share the transport limit with signals" do

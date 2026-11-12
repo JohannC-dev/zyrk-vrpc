@@ -16,9 +16,15 @@ defmodule GatewayWeb.SignalsChannel do
 
   @impl true
   def join("signals", _p, socket) do
-    Phoenix.PubSub.subscribe(Gateway.PubSub, "system")
-    Phoenix.PubSub.subscribe(Gateway.PubSub, "ops")
-    {:ok, %{replay: false}, assign(socket, subs: %{}, price_subs: %{}, price_manager: nil)}
+    case GatewayWeb.StreamSocket.current_key(socket) do
+      {:ok, _} ->
+        Phoenix.PubSub.subscribe(Gateway.PubSub, "system")
+        Phoenix.PubSub.subscribe(Gateway.PubSub, "ops")
+        {:ok, %{replay: false}, assign(socket, subs: %{}, price_subs: %{}, price_manager: nil)}
+
+      :error ->
+        {:error, %{reason: "unauthorized"}}
+    end
   end
 
   @impl true

@@ -8,7 +8,9 @@ defmodule GatewayWeb.StreamSocket do
     connexion ; à la reconnexion le client doit les recréer, sans replay.
   * Message `status` `{upstream: available|unavailable}` sur chaque canal.
 
-  Une révocation synchronisée ferme les connexions concernées. Si la dernière
+  Une révocation synchronisée ferme les connexions concernées, de même qu'une
+  clé passée à un autre compte ou dont les limites `ws`/`subs` baissent (le
+  client se reconnecte avec ses droits actuels). Si la dernière
   synchronisation devient trop ancienne, toutes les connexions sont fermées.
   """
   # No connect log: its parameters are the API key (`api_key=thk_…`).
@@ -32,4 +34,29 @@ defmodule GatewayWeb.StreamSocket do
 
   @impl true
   def id(socket), do: "key:" <> socket.assigns.key["keyId"]
+
+  @doc """
+  The socket's key as the key table has it now (`Gateway.Keys.current/2`),
+  for channel joins and the functions stream. A socket whose key no longer
+  covers what it was opened with is closed, as a key sync would close it.
+  """
+  def current_key(socket) do
+    case Gateway.Keys.current(socket.assigns.key) do
+      {:ok, key} ->
+        {:ok, key}
+
+      :error ->
+        close(socket)
+        :error
+    end
+  end
+
+  @doc "Closes the client connection of `socket` (the same close as a revocation)."
+  def close(socket),
+    do:
+      send(socket.transport_pid, %Phoenix.Socket.Broadcast{
+        topic: id(socket),
+        event: "disconnect",
+        payload: %{}
+      })
 end
