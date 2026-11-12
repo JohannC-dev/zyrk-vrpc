@@ -24,6 +24,11 @@
 //! an hour without rows in the window) is a wasted read, never a different
 //! result. Requests whose hour the read-ahead of their read already hinted
 //! (`ahead.rs`) are left out; at most [`MAX_HINTED`] per call.
+//!
+//! Its CPU time is charged to the guest's `read_ms`: a call stops planning
+//! once it has spent [`CPU_BUDGET_NS`] of CPU time of the calling thread
+//! (asked between steps: before each [`btree::CHUNK`] pages of a walk, each
+//! token's postings, each step's queries), and hints what it planned so far.
 use crate::{ColumnsReader, Conn, HOUR, btree, sealed};
 use funrun_proto::columns::{ReadRequest, Scope};
 use rusqlite::OptionalExtension;
@@ -43,6 +48,20 @@ pub const MAX_HINTED: usize = 64;
 const SCOPE_BYTES: u64 = 1 << 20;
 /// Bytes counted for a wallet's first hour (as `ahead.rs` counts it).
 const WALLET_HOUR_BYTES: u64 = 64 << 10;
+/// CPU time a call spends planning at most (then the step in progress ends:
+/// up to [`btree::CHUNK`] page reads, or one token's postings).
+pub const CPU_BUDGET_NS: u64 = 5_000_000;
+
+/// CPU time of the calling thread (what the sandbox charges to `read_ms`).
+fn thread_cpu_ns() -> u64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: valid out pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    (t.tv_sec as u64).saturating_mul(1_000_000_000) + t.tv_nsec as u64
+}
 
 /// An hour of a token and the ids of its blocks.
 type HourBlocks = (i64, Vec<u32>);
@@ -90,6 +109,12 @@ impl Batches {
         for (_, s) in old.into_iter().flatten() {
             end(s);
         }
+    }
+
+    /// Hint streams of the calling thread's last batch still open (tests).
+    pub(crate) fn open_here(&self) -> usize {
+        let me = std::thread::current().id();
+        self.lock().get(&me).map_or(0, Vec::len)
     }
 
     /// The hint stream of the calling thread's last batch for `r`, removed.
@@ -159,6 +184,10 @@ impl ColumnsReader {
     }
 
     fn hint_with(&self, c: &mut Conn, todo: &[&ReadRequest]) -> anyhow::Result<Vec<(Ident, u64)>> {
+        let start = thread_cpu_ns();
+        let budget = self.hint_budget_ns;
+        let spent = || thread_cpu_ns().saturating_sub(start);
+        let over = || spent() > budget;
         let db = &c.store.db;
         let version: i64 = db.query_row("PRAGMA data_version", [], |r| r.get(0))?;
         if c.version != Some(version) {
@@ -181,7 +210,7 @@ impl ColumnsReader {
         let index = c.index.as_ref();
         let walk = |table: &str, keys: &[(i64, i64)]| {
             if let (Some(f), Some(&root)) = (index, roots.get(table)) {
-                let _ = btree::prefetch(f, page_size, root, keys);
+                let _ = btree::prefetch_within(f, page_size, root, keys, &over);
             }
         };
         let key = |r: &ReadRequest| match &r.scope {
@@ -194,7 +223,10 @@ impl ColumnsReader {
                 .iter()
                 .map(|r| token_history::history::address_key(&key(r)))
                 .collect();
-            let _ = btree::prefetch_blobs(f, page_size, root, &addrs);
+            let _ = btree::prefetch_blobs_within(f, page_size, root, &addrs, &over);
+        }
+        if over() {
+            return Ok(Vec::new());
         }
         // Each step's queries find their pages in the cache (walked just
         // before, outside any transaction): one short read transaction each.
@@ -231,23 +263,31 @@ impl ColumnsReader {
         // when they were stored late).
         let mut planned: Vec<(usize, Vec<HourBlocks>)> = Vec::new();
         let tx = db.unchecked_transaction()?;
-        for &(k, id) in &tokens {
-            let r = todo[k];
-            let p = sealed::TokenPostings::read(&tx, version, id, days(r))?;
-            let (first, last) = scan(r);
-            let since_hour = r.since_ms.div_euclid(HOUR);
-            let mut hours = Vec::new();
-            for (&h, blocks) in p.hours.range(first..=last) {
-                if blocks.is_empty() || !c.store.hours.contains_key(&h) {
-                    continue;
-                }
-                hours.push((h, blocks.iter().copied().collect()));
-                if h >= since_hour || hours.len() == 2 {
+        {
+            // The rows of a token in key order, read only until its first
+            // hours are known (as `sealed::TokenPostings::read` reads them).
+            let mut st = tx.prepare(&format!(
+                "SELECT day,hod,blocks FROM {} WHERE mint=?1 AND day>=?2 AND day<=?3 ORDER BY day,hod",
+                token_history::thp2::TokenLayout::of(&tx)?.blocks()
+            ))?;
+            for &(k, id) in &tokens {
+                // A quarter of the budget left for the locations of the
+                // hours planned so far, and the hints.
+                if spent() > budget / 4 * 3 {
                     break;
                 }
-            }
-            if !hours.is_empty() {
-                planned.push((k, hours));
+                let r = todo[k];
+                let hours = first_hours(
+                    &mut st,
+                    id,
+                    days(r),
+                    scan(r),
+                    r.since_ms.div_euclid(HOUR),
+                    |h| c.store.hours.contains_key(&h),
+                )?;
+                if !hours.is_empty() {
+                    planned.push((k, hours));
+                }
             }
         }
         tx.commit()?;
@@ -258,6 +298,9 @@ impl ColumnsReader {
             .flat_map(|(h, ids)| ids.iter().map(move |&b| (*h, b as i64)))
             .collect();
         walk("blocks", &block_keys);
+        if over() {
+            return Ok(Vec::new());
+        }
         let tx = db.unchecked_transaction()?;
         let mut locs: HashMap<(i64, u32), (u64, u64, u64, u64)> = HashMap::new();
         if !block_keys.is_empty() {
@@ -315,6 +358,9 @@ impl ColumnsReader {
         let mut token_hours: HashMap<usize, &Vec<HourBlocks>> =
             planned.iter().map(|(k, hs)| (*k, hs)).collect();
         for (k, r) in todo.iter().enumerate() {
+            if over() {
+                break;
+            }
             let stream = token_history::read_queue::new_stream();
             let mut sent = false;
             match (&r.scope, ids[k]) {
@@ -394,5 +440,149 @@ impl ColumnsReader {
             }
         }
         Ok(streams)
+    }
+}
+
+/// The first hours a read of a token reads (`scan`, among the hours `known`
+/// to the store, with blocks), from its postings rows `st` reads (`day,hod,
+/// blocks`, in key order): up to its first hour inside the window (from
+/// `since_hour`), two at most. The same hours as from
+/// `sealed::TokenPostings::read` of `days`, without reading the rows of the
+/// days after the ones that decide.
+fn first_hours(
+    st: &mut rusqlite::Statement<'_>,
+    id: u32,
+    days: (i64, i64),
+    (first, last): (i64, i64),
+    since_hour: i64,
+    known: impl Fn(i64) -> bool,
+) -> anyhow::Result<Vec<HourBlocks>> {
+    let mut hours: BTreeMap<i64, std::collections::BTreeSet<u32>> = BTreeMap::new();
+    // The choice made from the hours of days before `day` (all read).
+    let choose = |hours: &BTreeMap<i64, std::collections::BTreeSet<u32>>| {
+        let mut out: Vec<HourBlocks> = Vec::new();
+        let mut done = false;
+        for (&h, blocks) in hours.range(first..=last) {
+            if blocks.is_empty() || !known(h) {
+                continue;
+            }
+            out.push((h, blocks.iter().copied().collect()));
+            if h >= since_hour || out.len() == 2 {
+                done = true;
+                break;
+            }
+        }
+        (out, done)
+    };
+    let mut q = st.query(rusqlite::params![id, days.0, days.1])?;
+    let mut day_seen: Option<i64> = None;
+    while let Some(row) = q.next()? {
+        let (day, hod): (i64, i64) = (row.get(0)?, row.get(1)?);
+        // Rows of a later day only add hours from that day on.
+        if day_seen.is_some_and(|d| d < day) && choose(&hours).1 {
+            break;
+        }
+        day_seen = Some(day);
+        let data: Vec<u8> = row.get(2)?;
+        for e in token_history::thp2::parse_entries(&data, 4)? {
+            let blocks = hours.entry(day * 24 + e[0] as i64).or_default();
+            if e[0] < 24 && (hod == -1 || hod as u64 == e[0]) {
+                blocks.insert(u32::try_from(e[1])?);
+            }
+        }
+    }
+    Ok(choose(&hours).0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    /// `first_hours` chooses what the choice over every row of the days
+    /// (`sealed::TokenPostings::read`) chooses, on random postings (whole
+    /// day rows, hour rows, empty hours, hours unknown to the store).
+    #[test]
+    fn first_hours_reads_until_the_choice_is_made() -> anyhow::Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE token_blocks(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;",
+        )?;
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        // Entries of 4 LEB128 integers (hour of the day, block, two others).
+        let entries = |v: &[(u64, u64)]| {
+            let mut out = Vec::new();
+            for &(a, b) in v {
+                for mut n in [a, b, 0, 0] {
+                    while n >= 128 {
+                        out.push(n as u8 | 128);
+                        n >>= 7;
+                    }
+                    out.push(n as u8);
+                }
+            }
+            out
+        };
+        for mint in 0..300u32 {
+            for day in 100..106i64 {
+                if rnd(3) == 0 {
+                    continue;
+                }
+                if rnd(2) == 0 {
+                    // A whole day row (index v1).
+                    let v: Vec<(u64, u64)> = (0..rnd(6)).map(|_| (rnd(26), rnd(50))).collect();
+                    db.execute(
+                        "INSERT INTO token_blocks VALUES(?1,?2,-1,?3)",
+                        rusqlite::params![mint, day, entries(&v)],
+                    )?;
+                } else {
+                    for hod in 0..24u64 {
+                        if rnd(4) != 0 {
+                            continue;
+                        }
+                        let v: Vec<(u64, u64)> = (0..rnd(3))
+                            .map(|_| (if rnd(5) == 0 { rnd(24) } else { hod }, rnd(50)))
+                            .collect();
+                        db.execute(
+                            "INSERT INTO token_blocks VALUES(?1,?2,?3,?4)",
+                            rusqlite::params![mint, day, hod as i64, entries(&v)],
+                        )?;
+                    }
+                }
+            }
+        }
+        let known = |h: i64| h % 7 != 3;
+        let mut st = db.prepare(
+            "SELECT day,hod,blocks FROM token_blocks WHERE mint=?1 AND day>=?2 AND day<=?3 ORDER BY day,hod",
+        )?;
+        let mut chosen = 0;
+        for mint in 0..300u32 {
+            let since_hour = 101 * 24 + rnd(48) as i64;
+            let first = since_hour - 1 + rnd(3) as i64;
+            let last = since_hour + rnd(72) as i64;
+            let days = (since_hour / 24 - 1, last / 24 + 1);
+            let p = sealed::TokenPostings::read(&db, 1, mint, days)?;
+            let mut expected: Vec<HourBlocks> = Vec::new();
+            for (&h, blocks) in p.hours.range(first..=last) {
+                if blocks.is_empty() || !known(h) {
+                    continue;
+                }
+                expected.push((h, blocks.iter().copied().collect()));
+                if h >= since_hour || expected.len() == 2 {
+                    break;
+                }
+            }
+            let got = first_hours(&mut st, mint, days, (first, last), since_hour, known)?;
+            assert_eq!(got, expected, "mint {mint}");
+            chosen += got.len();
+        }
+        assert!(chosen > 100, "{chosen}");
+        Ok(())
     }
 }

@@ -248,6 +248,9 @@ pub struct ColumnsReader {
     /// Blocks planned per window at most (`sealed::PLANNED_BLOCKS`; lowered
     /// by tests).
     planned_blocks: usize,
+    /// CPU time a batch hint plans at most (`hint::CPU_BUDGET_NS`; changed
+    /// by tests).
+    hint_budget_ns: u64,
     /// Window plans made so far (tests, measurements).
     window_plans: std::sync::atomic::AtomicU64,
     _ticker: Option<Ticker>,
@@ -293,6 +296,7 @@ impl ColumnsReader {
             ahead: ahead::Callers::default(),
             batches: hint::Batches::default(),
             planned_blocks: sealed::PLANNED_BLOCKS,
+            hint_budget_ns: hint::CPU_BUDGET_NS,
             window_plans: Default::default(),
             _ticker: ticker,
         };
@@ -317,6 +321,21 @@ impl ColumnsReader {
     pub fn with_planned_blocks(mut self, n: usize) -> Self {
         self.planned_blocks = n.max(1);
         self
+    }
+
+    /// This reader with batch hints planning `ns` of CPU time at most
+    /// (tests, measurements).
+    #[doc(hidden)]
+    pub fn with_hint_budget_ns(mut self, ns: u64) -> Self {
+        self.hint_budget_ns = ns;
+        self
+    }
+
+    /// Hint streams the calling thread's last batch hint opened and its
+    /// reads have not closed yet (tests).
+    #[doc(hidden)]
+    pub fn open_hint_streams(&self) -> usize {
+        self.batches.open_here()
     }
 
     /// Window plans made so far (tests, measurements).

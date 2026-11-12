@@ -456,6 +456,25 @@ fn batch_hint_changes_no_read() -> Result<()> {
             }
         }
     }
+    // The CPU budget: none left, nothing hinted (and the reads unchanged).
+    let reqs: Vec<ReadRequest> = scopes
+        .iter()
+        .map(|sc| request(sc, SideFilter::Any, H0 * H, (H0 + HOURS) * H, false, true))
+        .collect();
+    let plain = reader(s.dir.path(), None)?;
+    for (budget, hinted) in [(u64::MAX, true), (0, false)] {
+        let r = reader(s.dir.path(), None)?.with_hint_budget_ns(budget);
+        evict_all(s.dir.path());
+        r.hint_reads(&reqs);
+        assert_eq!(r.open_hint_streams() > 0, hinted, "budget {budget}");
+        for q in &reqs {
+            assert_eq!(
+                format!("{:?}", plain.read_hour(q)),
+                format!("{:?}", r.read_hour(q))
+            );
+        }
+        assert_eq!(r.open_hint_streams(), 0, "each read closes its stream");
+    }
     // An empty batch, invalid windows: nothing happens.
     let r = reader(s.dir.path(), None)?;
     r.hint_reads(&[]);

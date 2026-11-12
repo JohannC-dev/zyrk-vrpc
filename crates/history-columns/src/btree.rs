@@ -123,6 +123,9 @@ fn children<K: Ord>(
         let mut at = off.checked_add(4)?;
         let len = usize::try_from(varint(page, &mut at)?).unwrap_or(usize::MAX);
         // The record's start is always local (overflow only cuts its end).
+        // A key that does not fit in its local part (a blob separator of
+        // table `keys` longer than the page keeps) gives `None`: the whole
+        // walk stops there, a lost prefetch only (SQLite reads the pages).
         let record = page.get(at..at.saturating_add(len).min(page.len()))?;
         seps.push((key(record)?, left));
     }
@@ -147,14 +150,44 @@ fn children<K: Ord>(
 /// `keys` visits, keys compared on the first two (integer) columns. Returns
 /// the pages read; stops early on anything unexpected, or at [`MAX_PAGES`].
 pub fn prefetch(index: &File, page_size: u64, root: u32, keys: &[(i64, i64)]) -> Result<usize> {
-    walk(index, page_size, root, keys, first_two_ints)
+    walk(
+        index,
+        page_size,
+        root,
+        keys,
+        first_two_ints,
+        &|| false,
+        usize::MAX,
+    )
 }
 
-/// [`prefetch`] of an index B-tree whose first column is a blob (table
-/// `keys`), keys compared as SQLite compares blobs (bytes, then length).
-pub fn prefetch_blobs(index: &File, page_size: u64, root: u32, keys: &[Vec<u8>]) -> Result<usize> {
-    walk(index, page_size, root, keys, first_blob)
+/// [`prefetch`], a level read [`CHUNK`] pages at a time, stopped as soon
+/// as `over()` (asked before each).
+pub fn prefetch_within(
+    index: &File,
+    page_size: u64,
+    root: u32,
+    keys: &[(i64, i64)],
+    over: &dyn Fn() -> bool,
+) -> Result<usize> {
+    walk(index, page_size, root, keys, first_two_ints, over, CHUNK)
 }
+
+/// [`prefetch_within`] of an index B-tree whose first column is a blob
+/// (table `keys`), keys compared as SQLite compares blobs (bytes, then
+/// length).
+pub fn prefetch_blobs_within(
+    index: &File,
+    page_size: u64,
+    root: u32,
+    keys: &[Vec<u8>],
+    over: &dyn Fn() -> bool,
+) -> Result<usize> {
+    walk(index, page_size, root, keys, first_blob, over, CHUNK)
+}
+
+/// Pages read together at most, between two questions to `over`.
+pub const CHUNK: usize = 64;
 
 fn walk<K: Ord + Clone>(
     index: &File,
@@ -162,6 +195,8 @@ fn walk<K: Ord + Clone>(
     root: u32,
     keys: &[K],
     key: fn(&[u8]) -> Option<K>,
+    over: &dyn Fn() -> bool,
+    chunk: usize,
 ) -> Result<usize> {
     if keys.is_empty() || !(512..=65536).contains(&page_size) {
         return Ok(0);
@@ -179,17 +214,22 @@ fn walk<K: Ord + Clone>(
         if level.is_empty() || read.saturating_add(level.len()) > MAX_PAGES {
             break;
         }
-        let ranges: Vec<(u64, u64)> = level
-            .iter()
-            .map(|&p| ((p as u64 - 1) * page_size, page_size))
-            .collect();
-        let pages = token_history::pread::read_slices(index, &ranges, 0)?;
-        read += level.len();
         let mut next = Vec::new();
-        for (k, &no) in level.iter().enumerate() {
-            match children(pages.get(k), no, &keys, key) {
-                Some(c) => next.extend(c),
-                None => return Ok(read),
+        for part in level.chunks(chunk) {
+            if over() {
+                return Ok(read);
+            }
+            let ranges: Vec<(u64, u64)> = part
+                .iter()
+                .map(|&p| ((p as u64 - 1) * page_size, page_size))
+                .collect();
+            let pages = token_history::pread::read_slices(index, &ranges, 0)?;
+            read += part.len();
+            for (k, &no) in part.iter().enumerate() {
+                match children(pages.get(k), no, &keys, key) {
+                    Some(c) => next.extend(c),
+                    None => return Ok(read),
+                }
             }
         }
         level = next;
@@ -393,7 +433,9 @@ mod tests {
         if cached_pages(&f).iter().any(|c| *c) {
             return Ok(());
         }
-        let n = prefetch_blobs(&f, 4096, root, &keys)?;
+        // Over its budget from the start: reads nothing.
+        assert_eq!(prefetch_blobs_within(&f, 4096, root, &keys, &|| true)?, 0);
+        let n = prefetch_blobs_within(&f, 4096, root, &keys, &|| false)?;
         assert!(n > 10 && n < keys.len() + 20, "{n} pages");
         token_history::pread::read_ranges(&f, &[(0, 4096)])?;
         let walked = cached_pages(&f);

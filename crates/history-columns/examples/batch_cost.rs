@@ -19,7 +19,8 @@
 //! Prints one JSON line: time, CPU time of the thread (what `read_ms`
 //! charges), CPU time of the hint call alone, hours, operations and a
 //! SHA-256 of every batch returned (serialized, in order). `PRINT_HOURS=1`
-//! prints each hour read (stderr).
+//! prints each hour read (stderr); `HINT_BUDGET_US` sets the hint's CPU
+//! budget (default 5,000 µs; `18446744073709551` for none).
 use anyhow::Result;
 use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
 use history_columns::{ColumnsReader, Live};
@@ -53,7 +54,14 @@ fn main() -> Result<()> {
                 .or_else(|| s.strip_prefix("token:").map(|m| Scope::Token(m.into())))
         })
         .collect();
-    let reader = ColumnsReader::open(dir, Live::Off)?;
+    let mut reader = ColumnsReader::open(dir, Live::Off)?;
+    // `HINT_BUDGET_US`: the hint's CPU budget (default `hint::CPU_BUDGET_NS`).
+    if let Some(us) = std::env::var("HINT_BUDGET_US")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        reader = reader.with_hint_budget_ns(us.saturating_mul(1000));
+    }
     let request = |scope: &Scope| ReadRequest {
         scope: scope.clone(),
         since_ms: since,
