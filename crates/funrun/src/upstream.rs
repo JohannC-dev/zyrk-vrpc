@@ -596,6 +596,10 @@ impl HttpUpstream {
                     ("after_seq", after.to_string()),
                     ("limit", limit.to_string()),
                     ("type", kind.to_string()),
+                    // Trades carry `market` (reserves, fees, signer) only on
+                    // request since the feed made it opt-in; deliveries
+                    // promise it (`Operation.market`).
+                    ("market", "true".to_string()),
                 ],
             )
             .await?;
@@ -791,6 +795,44 @@ mod tests {
             MarketEvent::decode(json!({"publishSeq": 4, "type": "poolEvent", "kind": "add"}))
                 .is_err()
         );
+    }
+
+    /// Live deliveries promise `Operation.market`: the feed only sends it to
+    /// a request that asks (`market=true`), for trades and pool events alike.
+    #[tokio::test]
+    async fn the_publication_feed_is_asked_for_market() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = tokio::spawn(async move {
+            let mut lines = Vec::new();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = socket.read(&mut buf).await.unwrap();
+                let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                lines.push(request.lines().next().unwrap_or_default().to_string());
+                let body = r#"{"headSeq":0,"oldestSeq":0,"items":[]}"#;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+            lines
+        });
+        let up = HttpUpstream::new(UpstreamConfig {
+            rust_url: format!("http://{addr}"),
+            rust_token: "t".into(),
+            gateway_url: "http://127.0.0.1:9".into(),
+            service_token: "s".into(),
+        });
+        up.events(0, 32).await.unwrap();
+        up.pool_events(0, 32).await.unwrap();
+        for line in seen.await.unwrap() {
+            assert!(line.starts_with("GET /internal/v1/events?"), "{line}");
+            assert!(line.contains("market=true"), "{line}");
+        }
     }
 
     #[test]
