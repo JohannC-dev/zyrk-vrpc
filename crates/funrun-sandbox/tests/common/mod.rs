@@ -78,11 +78,17 @@ impl Fake {
     }
 
     pub fn with_reader(history: Arc<dyn HistoryReader>, workers: usize) -> Self {
+        Self::with_config(
+            history,
+            SandboxConfig {
+                workers,
+                ..SandboxConfig::default()
+            },
+        )
+    }
+
+    pub fn with_config(history: Arc<dyn HistoryReader>, config: SandboxConfig) -> Self {
         let (ours, theirs) = UnixStream::pair().unwrap();
-        let config = SandboxConfig {
-            workers,
-            ..SandboxConfig::default()
-        };
         let thread = std::thread::spawn(move || funrun_sandbox::serve(theirs, history, config));
         Self::ready(ours, Some(thread), None)
     }

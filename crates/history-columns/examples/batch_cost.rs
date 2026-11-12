@@ -18,7 +18,8 @@
 //!
 //! Prints one JSON line: time, CPU time of the thread (what `read_ms`
 //! charges), CPU time of the hint call alone, hours, operations and a
-//! SHA-256 of every batch returned (serialized, in order).
+//! SHA-256 of every batch returned (serialized, in order). `PRINT_HOURS=1`
+//! prints each hour read (stderr).
 use anyhow::Result;
 use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
 use history_columns::{ColumnsReader, Live};

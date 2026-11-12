@@ -81,7 +81,9 @@ fn first_blob(record: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let n = usize::try_from((t - 12) / 2).ok()?;
-    record.get(header..header.checked_add(n)?).map(<[u8]>::to_vec)
+    record
+        .get(header..header.checked_add(n)?)
+        .map(<[u8]>::to_vec)
 }
 
 /// Child pages of interior index page `page` (number `no`) that a lookup of
@@ -333,6 +335,86 @@ mod tests {
             missed.is_empty(),
             "pages the batched lookup read that the walk did not: {missed:?}"
         );
+        Ok(())
+    }
+
+    /// The `keys` table (blob primary key): every page the id lookups of
+    /// some addresses read is one the walk read.
+    #[test]
+    fn walks_a_blob_keyed_tree() -> Result<()> {
+        // On the build's file system (a tmpfs `TMPDIR` does not evict).
+        let target = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target");
+        std::fs::create_dir_all(target)?;
+        let dir = tempfile::tempdir_in(target)?;
+        let path = dir.path().join("index.sqlite");
+        let addr = |i: u64| -> Vec<u8> {
+            let mut x = i.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            (0..32)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        };
+        {
+            let db = Connection::open(&path)?;
+            db.execute_batch(
+                "PRAGMA page_size=4096; CREATE TABLE keys(addr BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;",
+            )?;
+            let tx = db.unchecked_transaction()?;
+            for i in 0..30_000u64 {
+                tx.execute(
+                    "INSERT INTO keys VALUES(?1,?2)",
+                    rusqlite::params![addr(i), i as i64],
+                )?;
+            }
+            tx.commit()?;
+        }
+        let db = Connection::open(&path)?;
+        let root: u32 = db.query_row(
+            "SELECT rootpage FROM sqlite_schema WHERE name='keys'",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut st = db.prepare("SELECT id FROM keys WHERE addr=?1")?;
+        let _: i64 = st.query_row([addr(0)], |r| r.get(0))?;
+        // Present keys, and absent ones (a lookup of an unknown address).
+        let keys: Vec<Vec<u8>> = (0..40u64)
+            .map(|i| addr(i * 701))
+            .chain((0..10).map(|i| addr(1_000_000 + i)))
+            .collect();
+        let f = File::open(&path)?;
+        f.sync_all()?;
+        use std::os::fd::AsRawFd;
+        // SAFETY: plain syscall on a valid descriptor.
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        if cached_pages(&f).iter().any(|c| *c) {
+            return Ok(());
+        }
+        let n = prefetch_blobs(&f, 4096, root, &keys)?;
+        assert!(n > 10 && n < keys.len() + 20, "{n} pages");
+        token_history::pread::read_ranges(&f, &[(0, 4096)])?;
+        let walked = cached_pages(&f);
+        for (i, k) in keys.iter().enumerate() {
+            let id: Option<i64> = st.query_row([k], |r| r.get(0)).ok();
+            assert_eq!(id.is_some(), i < 40);
+        }
+        let after = cached_pages(&f);
+        let missed: Vec<usize> = (0..after.len())
+            .filter(|&p| after[p] && !walked[p])
+            .collect();
+        assert!(
+            missed.is_empty(),
+            "pages SQLite read that the walk did not: {missed:?}"
+        );
+        assert_eq!(
+            first_blob(&[3, 76, 1, 0xaa]),
+            None,
+            "record shorter than its blob"
+        );
+        assert!(!missed.is_empty() || walked.iter().any(|c| *c));
         Ok(())
     }
 

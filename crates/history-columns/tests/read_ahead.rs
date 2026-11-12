@@ -386,3 +386,97 @@ fn a_plan_cut_by_its_block_cap_is_kept_until_the_read_passes_it() -> Result<()> 
     }
     Ok(())
 }
+
+/// Several mints and the bot over `HOURS` hours, on disk (evictable).
+fn many() -> Result<Built> {
+    let mut hours = BTreeMap::new();
+    for h in H0..H0 + HOURS {
+        let mut rows = Vec::new();
+        for m in 0..6u64 {
+            // Mint m trades in every hour from H0 + m.
+            if h < H0 + m as i64 {
+                continue;
+            }
+            for i in 0..10u64 {
+                let ts = h * H + (m * 10 + i) as i64 * 50_000 + 500;
+                rows.push(trade(
+                    &address("mint", m),
+                    ts,
+                    m * 100 + i,
+                    &[("buy", &bot(), "10", "0.5")],
+                ));
+            }
+        }
+        hours.insert(h, rows);
+    }
+    build_in(on_disk()?, &hours, 4, 64)
+}
+
+/// The batch hint (`HistoryReader::hint_reads`, what the sandbox calls
+/// with `FUNRUN_BATCH_READS`): the reads that follow it return exactly
+/// what they return without it, in every case it plans (tokens with and
+/// without signatures, a wallet, an unknown key, a token whose first hour
+/// is later than the window's, reads from `after_hour`), cold or warm.
+#[test]
+fn batch_hint_changes_no_read() -> Result<()> {
+    let s = many()?;
+    let scopes: Vec<Scope> = (0..6)
+        .map(|m| Scope::Token(address("mint", m)))
+        .chain([Scope::Wallet(bot()), Scope::Token(address("mint", 99))])
+        .collect();
+    for sigs in [false, true] {
+        let mut reqs: Vec<ReadRequest> = scopes
+            .iter()
+            .map(|sc| request(sc, SideFilter::Any, H0 * H, (H0 + HOURS) * H, sigs, true))
+            .collect();
+        let plain = reader(s.dir.path(), Some(ReadAhead::default()))?;
+        let hinted = reader(s.dir.path(), Some(ReadAhead::default()))?;
+        // Round by round, as a guest iterating every scope at once.
+        for round in 0..4 {
+            for cold in [true, false] {
+                if cold {
+                    evict_all(s.dir.path());
+                }
+                hinted.hint_reads(&reqs);
+                for r in &reqs {
+                    let a = plain.read_hour(r);
+                    let b = hinted.read_hour(r);
+                    assert_eq!(
+                        format!("{a:?}"),
+                        format!("{b:?}"),
+                        "round {round}, sigs {sigs}, {:?}",
+                        r.scope
+                    );
+                }
+            }
+            for r in reqs.iter_mut() {
+                if let Ok(Some(b)) = plain.read_hour(r) {
+                    r.after_hour = Some(b.hour);
+                }
+            }
+        }
+    }
+    // An empty batch, invalid windows: nothing happens.
+    let r = reader(s.dir.path(), None)?;
+    r.hint_reads(&[]);
+    let mut bad = request(&scopes[0], SideFilter::Any, H0 * H, H0 * H, false, true);
+    r.hint_reads(std::slice::from_ref(&bad));
+    bad.since_ms = -5;
+    r.hint_reads(&[bad]);
+    Ok(())
+}
+
+/// Every file under `dir` dropped from the page cache.
+fn evict_all(dir: &std::path::Path) {
+    use std::os::fd::AsRawFd;
+    for e in std::fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            evict_all(&p);
+        } else if let Ok(f) = std::fs::File::open(&p) {
+            let _ = f.sync_all();
+            // SAFETY: plain syscall on a valid descriptor.
+            unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        }
+    }
+}

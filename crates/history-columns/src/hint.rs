@@ -26,6 +26,7 @@
 //! (`ahead.rs`) are left out; at most [`MAX_HINTED`] per call.
 use crate::{ColumnsReader, Conn, HOUR, btree, sealed};
 use funrun_proto::columns::{ReadRequest, Scope};
+use rusqlite::OptionalExtension;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
     sync::{
@@ -42,6 +43,9 @@ pub const MAX_HINTED: usize = 64;
 const SCOPE_BYTES: u64 = 1 << 20;
 /// Bytes counted for a wallet's first hour (as `ahead.rs` counts it).
 const WALLET_HOUR_BYTES: u64 = 64 << 10;
+
+/// An hour of a token and the ids of its blocks.
+type HourBlocks = (i64, Vec<u32>);
 
 /// A request, as the hint and its read tell it apart.
 type Ident = (bool, String, (i64, i64), Option<i64>, bool);
@@ -192,10 +196,21 @@ impl ColumnsReader {
                 .collect();
             let _ = btree::prefetch_blobs(f, page_size, root, &addrs);
         }
+        // Each step's queries find their pages in the cache (walked just
+        // before, outside any transaction): one short read transaction each.
+        let tx = db.unchecked_transaction()?;
         let mut ids = Vec::with_capacity(todo.len());
-        for r in todo {
-            ids.push(c.store.id(&key(r))?);
+        {
+            let mut st = tx.prepare_cached("SELECT id FROM keys WHERE addr=?1")?;
+            for r in todo {
+                let addr = token_history::history::address_key(&key(r));
+                ids.push(
+                    st.query_row([addr], |row| row.get::<_, u32>(0))
+                        .optional()?,
+                );
+            }
         }
+        tx.commit()?;
         // 2. Postings of the tokens.
         let days = |r: &ReadRequest| (r.since_ms / HOUR / 24 - 1, r.until_ms / HOUR / 24 + 1);
         let tokens: Vec<(usize, u32)> = todo
@@ -214,10 +229,11 @@ impl ColumnsReader {
         // The blocks of each token's first hours: up to its first hour inside
         // the window (the hour before it holds the window's first rows only
         // when they were stored late).
-        let mut planned: Vec<(usize, Vec<(i64, Vec<u32>)>)> = Vec::new();
+        let mut planned: Vec<(usize, Vec<HourBlocks>)> = Vec::new();
+        let tx = db.unchecked_transaction()?;
         for &(k, id) in &tokens {
             let r = todo[k];
-            let p = sealed::TokenPostings::read(db, version, id, days(r))?;
+            let p = sealed::TokenPostings::read(&tx, version, id, days(r))?;
             let (first, last) = scan(r);
             let since_hour = r.since_ms.div_euclid(HOUR);
             let mut hours = Vec::new();
@@ -234,6 +250,7 @@ impl ColumnsReader {
                 planned.push((k, hours));
             }
         }
+        tx.commit()?;
         // 3. Their locations.
         let block_keys: Vec<(i64, i64)> = planned
             .iter()
@@ -241,6 +258,7 @@ impl ColumnsReader {
             .flat_map(|(h, ids)| ids.iter().map(move |&b| (*h, b as i64)))
             .collect();
         walk("blocks", &block_keys);
+        let tx = db.unchecked_transaction()?;
         let mut locs: HashMap<(i64, u32), (u64, u64, u64, u64)> = HashMap::new();
         if !block_keys.is_empty() {
             let json = format!(
@@ -251,7 +269,7 @@ impl ColumnsReader {
                     .collect::<Vec<_>>()
                     .join(",")
             );
-            let mut st = db.prepare_cached(
+            let mut st = tx.prepare_cached(
                 "SELECT j.value,b.offset,b.length,b.rows,b.row_start FROM json_each(?1) AS j \
                  CROSS JOIN blocks AS b ON b.hour=(j.value>>32) AND b.id=(j.value&4294967295)",
             )?;
@@ -266,8 +284,9 @@ impl ColumnsReader {
         }
         let mut rows: BTreeMap<i64, (String, String, Option<usize>)> = BTreeMap::new();
         {
-            let mut st =
-                db.prepare_cached("SELECT name,rows,sig_bytes,blocks_file FROM hours WHERE hour=?1")?;
+            let mut st = tx.prepare_cached(
+                "SELECT name,rows,sig_bytes,blocks_file FROM hours WHERE hour=?1",
+            )?;
             for (_, hs) in &planned {
                 for (h, _) in hs {
                     if rows.contains_key(h) {
@@ -289,10 +308,11 @@ impl ColumnsReader {
                 }
             }
         }
+        tx.commit()?;
         // 4. The hints, in call order.
         let hdir = |name: &str| self.dir.join("hours").join(name);
         let mut streams = Vec::new();
-        let mut token_hours: HashMap<usize, &Vec<(i64, Vec<u32>)>> =
+        let mut token_hours: HashMap<usize, &Vec<HourBlocks>> =
             planned.iter().map(|(k, hs)| (*k, hs)).collect();
         for (k, r) in todo.iter().enumerate() {
             let stream = token_history::read_queue::new_stream();
@@ -346,14 +366,23 @@ impl ColumnsReader {
                 }
                 (Scope::Wallet(_), Some(id)) => {
                     let (first, last) = scan(r);
-                    let Some((&h, name)) = c.store.hours.iter().filter(|(h, _)| (first..=last).contains(*h)).min_by_key(|(h, _)| **h) else {
+                    let Some((&h, name)) = c
+                        .store
+                        .hours
+                        .iter()
+                        .filter(|(h, _)| (first..=last).contains(*h))
+                        .min_by_key(|(h, _)| **h)
+                    else {
                         continue;
                     };
                     let path = hdir(name).join(token_history::wallet_file::NAME);
                     let work = HintWork::Once {
                         bytes: WALLET_HOUR_BYTES,
                         run: Box::new(move || {
-                            token_history::wallet_file::WalletFile::will_need_lookup(&path, id, true).1
+                            token_history::wallet_file::WalletFile::will_need_lookup(
+                                &path, id, true,
+                            )
+                            .1
                         }),
                     };
                     sent = token_history::pread::will_need_later(stream, h, work);
