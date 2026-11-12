@@ -117,6 +117,7 @@ fn program_text() -> String {
         microtask: async (ctx) => {{ {it_a}.next(); const order = []; const p = {it_b}.next(); p.then(() => order.push("read")); Promise.resolve().then(() => order.push("other")); await p; return order; }},
         thenGetter: async (ctx) => {{ const c = {it_c}; let n = 0; Object.defineProperty(Object.prototype, "then", {{ configurable: true, get() {{ n++; c.next(); return undefined; }} }}); {it_a}.next(); try {{ await {it_b}.next(); }} catch (e) {{}} delete Object.prototype.then; return n > 0; }},
         thenGetterKept: async (ctx) => {{ const c = {it_c}; let n = 0; Object.defineProperty(Object.prototype, "then", {{ configurable: true, get() {{ n++; c.next(); return undefined; }} }}); {it_a}.next(); try {{ await {it_b}.next(); }} catch (e) {{}} return n > 0; }},
+        acrossTasks: async (ctx) => {{ const o = {it_a}; const b = {it_b}; const y = {it_c}; const z = ctx.data.tokenTrades("MintD", {W})[Symbol.asyncIterator](); o.next(); await Promise.all([(async () => {{ await b.next(); await y.next(); }})(), (async () => {{ await 1; await z.next(); }})()]); return 1; }},
         resolvedAwait: async (ctx) => {{ const order = []; await Promise.all([(async () => {{ await {it_a}.next(); order.push("a"); }})(), (async () => {{ await {it_b}.next(); order.push("b"); }})(), (async () => {{ await 1; order.push("one"); }})()]); return order; }},
         "#,
         it_m = it("m"),
@@ -393,6 +394,30 @@ fn cancel_stops_a_batch() {
     }
 }
 
+#[test]
+fn more_reads_than_one_slice_all_settle() {
+    // The checkpoint makes every call it found, slice after slice of 64.
+    for n in [63, 64, 65, 66, 130, 200] {
+        let ms: Vec<&str> = (0..n).map(|i| MINTS[i % MINTS.len()]).collect();
+        let (off, on) = same("all", json!({ "mints": ms }));
+        assert_eq!(off.outcome.as_array().map(Vec::len), Some(n), "{n}");
+        assert_eq!(reads(&on.log).len(), n, "{n}");
+        // The first read is made in the call; the n - 1 others wait, hinted
+        // 64 at a time (a slice of one read is not hinted).
+        let sizes: Vec<usize> = hints(&on.log)
+            .iter()
+            .map(|h| h.split(',').count())
+            .collect();
+        let expected: Vec<usize> = (0..n - 1)
+            .collect::<Vec<_>>()
+            .chunks(64)
+            .map(<[usize]>::len)
+            .filter(|&k| k >= 2)
+            .collect();
+        assert_eq!(sizes, expected, "{n}");
+    }
+}
+
 /// A `then` getter on Object.prototype that reads at each call: every
 /// settlement of a read runs it. Off, the reads recurse until the stack
 /// overflows (a rejection the program ignores) and the function ends; on, a
@@ -411,4 +436,18 @@ fn reads_made_by_settlements_go_to_the_next_batch() {
         assert_eq!(off.outcome, json!(true), "{function} off");
         assert_eq!(on.outcome, json!(true), "{function} on");
     }
+}
+
+/// What is not kept across tasks: the global order of the reads (each
+/// iterator keeps its own).
+#[test]
+fn order_of_reads_across_tasks_can_change() {
+    let (off, on) = both("acrossTasks", json!({}));
+    assert_eq!(off.outcome, on.outcome);
+    let order = ["read MintA@-", "read MintB@-", "read MintC@-", "read MintD@-"];
+    assert_eq!(reads(&off.log), order);
+    assert_eq!(
+        reads(&on.log),
+        ["read MintA@-", "read MintB@-", "read MintD@-", "read MintC@-"]
+    );
 }
