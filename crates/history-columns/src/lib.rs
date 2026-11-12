@@ -51,6 +51,18 @@ mod row;
 mod sealed;
 pub mod snapshot;
 
+/// Test knobs.
+#[doc(hidden)]
+pub mod testing {
+    /// Serves the per-day wallet indexes' hints (file probes, read-ahead of
+    /// their tables and chunks) on the reading thread instead of the read
+    /// queue's I/O threads: a read then uses an index whose bytes are cached
+    /// from its first hour, deterministically. For the calling thread.
+    pub fn inline_day_hints(on: bool) {
+        crate::days::inline_hints(on);
+    }
+}
+
 pub use ahead::ReadAhead;
 pub use batch::batch_bytes;
 /// The process-wide read queue (`funrun-sandbox --probe` checks it starts
@@ -415,7 +427,8 @@ impl ColumnsReader {
         mut ahead: Option<(&ReadAhead, &mut ahead::Streak)>,
     ) -> Result<ExportRead, ReadError> {
         let t0 = std::time::Instant::now();
-        c.days.next_call(t.wallet && self.options.wallet_days);
+        c.days
+            .next_call(t.wallet && self.options.wallet_days, &self.dir, &c.store.db);
         let (first, last) = (
             t.since.div_euclid(HOUR) - 1,
             (t.until - 1).div_euclid(HOUR) + 1,

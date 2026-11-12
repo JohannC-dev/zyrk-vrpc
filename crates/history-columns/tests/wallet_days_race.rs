@@ -9,11 +9,11 @@ mod support;
 use anyhow::Result;
 use funrun_proto::columns::{HourBatch, ReadError, Scope, SideFilter};
 use history_columns::{ColumnsReader, Live, ReadOptions};
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
@@ -22,7 +22,7 @@ use std::{
 };
 use support::*;
 use token_history::{
-    thp2::{Store, hour_name, hour_row},
+    thp2::{Store, hour_row},
     wallet_day_index as wallet_days,
     wallet_file::{self, WalletFile},
 };
@@ -63,14 +63,11 @@ fn rows(h: i64, b: bool) -> Vec<Value> {
 }
 
 fn variant(b: bool) -> Result<Built> {
+    history_columns::testing::inline_day_hints(true);
     let hours: BTreeMap<i64, Vec<Value>> = (DAY * 24..(DAY + 1) * 24)
         .map(|h| (h, rows(h, b)))
         .collect();
     build_on_disk(&hours, 4, 64)
-}
-
-fn hdir(dir: &Path, hour: i64) -> PathBuf {
-    dir.join("hours").join(hour_name(hour * H))
 }
 
 /// What a published index says that the files in place contradict: for
@@ -92,7 +89,7 @@ fn stale(dir: &Path) -> Result<Vec<String>> {
         if !idx.tables.covers(hod, &row.revision()) {
             continue;
         }
-        let Ok(wf) = WalletFile::open(&hdir(dir, hour).join(wallet_file::NAME)) else {
+        let Ok(wf) = WalletFile::open(&hour_dir(dir, hour).join(wallet_file::NAME)) else {
             continue;
         };
         if wf.revision() != &row.revision() {
@@ -113,76 +110,8 @@ fn stale(dir: &Path) -> Result<Vec<String>> {
 /// A writer that installs `from` as `hour`'s `wallets.t2` while the hour
 /// stays published (as `build_from_blocks` does), in its real order.
 fn install_wallet_file(dir: &Path, hour: i64, from: &Path) -> Result<()> {
-    let to = hdir(dir, hour).join(wallet_file::NAME);
+    let to = hour_dir(dir, hour).join(wallet_file::NAME);
     wallet_days::replace_hour_file(dir, hour, from, &to)
-}
-
-/// `remove-hours` of `hour`, then a new seal of it from the same hour of
-/// `src` (same revision), in the writers' real order: rows, invalidation,
-/// files; then files, invalidation, rows.
-fn reseal_from(dir: &Path, src: &Path, hour: i64) -> Result<()> {
-    let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24));
-    let db = Connection::open(dir.join("index.sqlite"))?;
-    db.busy_timeout(Duration::from_secs(60))?;
-    let t = db.unchecked_transaction()?;
-    t.execute("DELETE FROM blocks WHERE hour=?1", [hour])?;
-    t.execute("DELETE FROM hours WHERE hour=?1", [hour])?;
-    t.commit()?;
-    db.execute("DELETE FROM token_days WHERE day=?1 AND hod=?2", [day, hod])?;
-    wallet_days::invalidate(dir, hour);
-    std::fs::remove_dir_all(hdir(dir, hour))?;
-    // The seal: files first (new inodes), in place before the rows.
-    let to = hdir(dir, hour);
-    std::fs::create_dir_all(&to)?;
-    for e in std::fs::read_dir(hdir(src, hour))? {
-        let e = e?;
-        std::fs::copy(e.path(), to.join(e.file_name()))?;
-    }
-    let s = Connection::open(src.join("index.sqlite"))?;
-    let tokens: Vec<(i64, Vec<u8>, Vec<u8>)> = s
-        .prepare("SELECT mint,blocks,curves FROM token_days WHERE day=?1 AND hod=?2")?
-        .query_map([day, hod], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-        .collect::<Result<_, _>>()?;
-    for (mint, b, c) in tokens {
-        db.execute(
-            token_history::thp2::TOKEN_DAYS_INSERT,
-            params![mint, day, hod, b, c],
-        )?;
-    }
-    wallet_days::invalidate(dir, hour);
-    let row: (String, i64, i64, i64, i64, String) = s.query_row(
-        "SELECT name,rows,blocks,data_bytes,sig_bytes,receipt FROM hours WHERE hour=?1",
-        [hour],
-        |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-            ))
-        },
-    )?;
-    let blocks: Vec<(i64, i64, i64, i64, i64)> = s
-        .prepare("SELECT id,offset,length,rows,row_start FROM blocks WHERE hour=?1")?
-        .query_map([hour], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-        })?
-        .collect::<Result<_, _>>()?;
-    let t = db.unchecked_transaction()?;
-    t.execute(
-        token_history::thp2::HOURS_INSERT,
-        params![hour, row.0, row.1, row.2, row.3, row.4, row.5],
-    )?;
-    for b in blocks {
-        t.execute(
-            "INSERT INTO blocks VALUES(?1,?2,?3,?4,?5,?6)",
-            params![hour, b.0, b.1, b.2, b.3, b.4],
-        )?;
-    }
-    t.commit()?;
-    Ok(())
 }
 
 fn exact(r: Result<Vec<HourBatch>, ReadError>) -> Result<Vec<String>, String> {
@@ -286,9 +215,12 @@ fn a_wallet_file_replaced_before_the_rename_never_leaves_a_stale_index() -> Resu
     // The variant B's `wallets.t2` of the hour (alice present), same revision.
     let b = variant(true)?;
     let from = b.dir.path().join("swapped.t2");
-    std::fs::copy(hdir(b.dir.path(), SWAPPED).join(wallet_file::NAME), &from)?;
+    std::fs::copy(
+        hour_dir(b.dir.path(), SWAPPED).join(wallet_file::NAME),
+        &from,
+    )?;
     race_once(move |d| {
-        let staged = hdir(d, SWAPPED).join("wallets.build.t2");
+        let staged = hour_dir(d, SWAPPED).join("wallets.build.t2");
         std::fs::copy(&from, &staged)?;
         install_wallet_file(d, SWAPPED, &staged)
     })
@@ -301,7 +233,7 @@ fn an_hour_removed_and_sealed_again_before_the_rename_never_leaves_a_stale_index
     let keep = Arc::new(b);
     race_once(move |d| {
         let _ = &keep;
-        reseal_from(d, &src, SWAPPED)
+        reseal_from(d, &src, SWAPPED, true, None)
     })
 }
 
@@ -371,11 +303,11 @@ fn stress_builds_against_same_revision_reseals() -> Result<()> {
                 if k % 3 == 2 {
                     // Same set, new inode (a rebuild from the blocks).
                     let h = DAY * 24 + 3;
-                    let staged = hdir(&dir, h).join("wallets.build.t2");
-                    std::fs::copy(hdir(&dir, h).join(wallet_file::NAME), &staged).unwrap();
+                    let staged = hour_dir(&dir, h).join("wallets.build.t2");
+                    std::fs::copy(hour_dir(&dir, h).join(wallet_file::NAME), &staged).unwrap();
                     install_wallet_file(&dir, h, &staged).unwrap();
                 } else {
-                    reseal_from(&dir, srcs[k % 2].dir.path(), SWAPPED).unwrap();
+                    reseal_from(&dir, srcs[k % 2].dir.path(), SWAPPED, true, None).unwrap();
                 }
                 let took = t0.elapsed();
                 let mut w = worst_invalidate.lock().unwrap();

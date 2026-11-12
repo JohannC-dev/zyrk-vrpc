@@ -803,6 +803,12 @@ fn dave() -> String {
 /// fifth hour of a day (with rejected operations), bob in two hours, carol
 /// only before [`DAY`], dave in every hour of [`DAY`] only.
 fn day_rows(h: i64) -> Vec<Value> {
+    day_rows_with(h, &[])
+}
+
+/// [`day_rows`], alice also trading (one more operation in an existing row:
+/// same rows, same blocks, so the same revision) in `alice_also`.
+fn day_rows_with(h: i64, alice_also: &[i64]) -> Vec<Value> {
     let hod = h.rem_euclid(24);
     let (bot, alice, bob, carol, dave) = (bot(), alice(), bob(), carol(), dave());
     let mut rows = Vec::new();
@@ -810,7 +816,7 @@ fn day_rows(h: i64) -> Vec<Value> {
         let ts = h * H + i as i64 * 5 * MIN + 700;
         let m = mint(i % 3);
         let mut ops: Vec<(&str, &str, &str, &str)> = vec![("sell", &bot, "300", "0.125")];
-        if hod % 5 == 0 && i % 3 == 0 {
+        if (hod % 5 == 0 || alice_also.contains(&h)) && i % 3 == 0 {
             ops.push(("buy", &alice, "20", "0.5"));
         }
         if hod % 5 == 0 && i == 4 {
@@ -844,8 +850,11 @@ struct DayStore {
 
 impl DayStore {
     fn new() -> Result<DayStore> {
+        // Hints served on the reading thread: an index is used from a read's
+        // first hour (its bytes are cached: just written, on disk, not tmpfs).
+        history_columns::testing::inline_day_hints(true);
         let hours: BTreeMap<i64, Vec<Value>> = (FIRST..=LAST).map(|h| (h, day_rows(h))).collect();
-        let built = build(&hours, 4, 64)?;
+        let built = build_on_disk(&hours, 4, 64)?;
         // An incomplete hour of DAY where alice is absent.
         gap(
             built.dir.path(),
@@ -855,6 +864,15 @@ impl DayStore {
         let s = DayStore { built };
         s.index()?;
         Ok(s)
+    }
+    /// A copy of the store (files and index, nothing synced): a fresh
+    /// store at the cost of a copy.
+    fn copy(&self) -> Result<DayStore> {
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+        copy_tree(self.dir(), dir.path())?;
+        Ok(DayStore {
+            built: Built { dir },
+        })
     }
     fn dir(&self) -> &std::path::Path {
         self.built.dir.path()
@@ -878,6 +896,19 @@ impl DayStore {
         wallet_days::path(self.dir(), day)
     }
 }
+
+/// The hours of a [`DayStore`] (same ids) where alice also trades in
+/// `alice_also`, sealed apart: the source of same-revision reseals.
+fn day_variant(alice_also: &[i64]) -> Result<Built> {
+    let hours: BTreeMap<i64, Vec<Value>> = (FIRST..=LAST)
+        .map(|h| (h, day_rows_with(h, alice_also)))
+        .collect();
+    build_on_disk(&hours, 4, 64)
+}
+
+/// An hour of DAY where alice does not trade in a [`DayStore`] (and does
+/// in its [`day_variant`]).
+const ALICE_LATER: i64 = DAY * 24 + 6;
 
 fn day_scopes() -> Vec<Scope> {
     vec![
@@ -1058,22 +1089,60 @@ fn patch(path: &std::path::Path, at: i64, bytes: &[u8]) -> Result<()> {
 
 #[test]
 fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
-    type Change = fn(&DayStore) -> Result<()>;
+    type Change<'a> = &'a dyn Fn(&DayStore) -> Result<()>;
+    let other = day_variant(&[ALICE_LATER])?;
+    let other = other.dir.path();
     // (what, change, whether the index of DAY still serves hour 8)
-    let changes: [(&str, Change, bool); 12] = [
+    let changes: [(&str, Change, bool); 15] = [
         (
             "missing",
-            |s| Ok(std::fs::remove_file(s.index_path(DAY))?),
+            &|s| Ok(std::fs::remove_file(s.index_path(DAY))?),
             false,
+        ),
+        // A store rebuilt (another id, same revisions), `days/` left over.
+        (
+            "index of another store",
+            &|s| {
+                rusqlite::Connection::open(s.dir().join("index.sqlite"))?.execute(
+                    "UPDATE meta SET value='00112233445566778899aabbccddeeff' WHERE key='store_id'",
+                    [],
+                )?;
+                Ok(())
+            },
+            false,
+        ),
+        // Sealed again with another revision (alice now trades in it) by a
+        // writer that left the index: its revision no longer matches.
+        (
+            "hour 6 resealed, new revision, index left",
+            &|s| reseal_from(s.dir(), other, ALICE_LATER, false, Some("repaired")),
+            true,
+        ),
+        // A partial index built while hour 10 (alice trades in it) had no
+        // wallets.t2: the hour is not covered once its file is back.
+        (
+            "partial index, hour 10 not covered",
+            &|s| {
+                let w = hour_dir(s.dir(), DAY * 24 + 10).join(token_history::wallet_file::NAME);
+                let kept = std::fs::read(&w)?;
+                std::fs::remove_file(&w)?;
+                std::fs::remove_file(s.index_path(DAY))?;
+                let db = rusqlite::Connection::open(s.dir().join("index.sqlite"))?;
+                let b = wallet_days::build(s.dir(), &db, DAY, true)?.unwrap();
+                assert_eq!((b.hours, b.uncovered, b.partial), (23, 1, true));
+                std::fs::write(&w, kept)?;
+                Ok(())
+            },
+            true,
         ),
         (
             "unknown version",
-            |s| patch(&s.index_path(DAY), -16, &9u32.to_le_bytes()),
+            &|s| patch(&s.index_path(DAY), -16, &9u32.to_le_bytes()),
             false,
         ),
         (
             "truncated",
-            |s| {
+            &|s| {
                 let p = s.index_path(DAY);
                 let len = std::fs::metadata(&p)?.len();
                 std::fs::OpenOptions::new()
@@ -1086,19 +1155,19 @@ fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
         ),
         (
             "empty",
-            |s| Ok(std::fs::write(s.index_path(DAY), b"")?),
+            &|s| Ok(std::fs::write(s.index_path(DAY), b"")?),
             false,
         ),
         // A byte of the first chunk (zstd checksum).
         (
             "corrupt chunk",
-            |s| patch(&s.index_path(DAY), 20, &[0x5a, 0xa5]),
+            &|s| patch(&s.index_path(DAY), 20, &[0x5a, 0xa5]),
             false,
         ),
         // A byte of the hour table (tables checksum).
         (
             "corrupt tables",
-            |s| {
+            &|s| {
                 patch(
                     &s.index_path(DAY),
                     -(wallet_days::FOOTER as i64) - 40,
@@ -1109,34 +1178,34 @@ fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
         ),
         (
             "index of another day",
-            |s| Ok(std::fs::copy(s.index_path(DAY + 1), s.index_path(DAY)).map(|_| ())?),
+            &|s| Ok(std::fs::copy(s.index_path(DAY + 1), s.index_path(DAY)).map(|_| ())?),
             false,
         ),
         // The repaired hour only goes the per-hour way.
         (
             "hour 8 repaired",
-            |s| rewrite_hour(s.dir(), DAY * 24 + 8, Some("repaired")),
+            &|s| rewrite_hour(s.dir(), DAY * 24 + 8, Some("repaired")),
             false,
         ),
         (
             "hour 3 repaired",
-            |s| rewrite_hour(s.dir(), DAY * 24 + 3, Some("repaired")),
+            &|s| rewrite_hour(s.dir(), DAY * 24 + 3, Some("repaired")),
             true,
         ),
         (
             "hour 9 removed",
-            |s| remove_hour(s.dir(), DAY * 24 + 9),
+            &|s| remove_hour(s.dir(), DAY * 24 + 9),
             true,
         ),
         // Recompression keeps the hours' revisions: the index stays valid.
         (
             "hour 8 recompressed",
-            |s| rewrite_hour(s.dir(), DAY * 24 + 8, None),
+            &|s| rewrite_hour(s.dir(), DAY * 24 + 8, None),
             true,
         ),
         (
             "rebuilt after a repair",
-            |s| {
+            &|s| {
                 rewrite_hour(s.dir(), DAY * 24 + 8, Some("repaired"))?;
                 let db = rusqlite::Connection::open(s.dir().join("index.sqlite"))?;
                 token_history::wallet_file::build_from_blocks(
@@ -1155,8 +1224,9 @@ fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
             true,
         ),
     ];
+    let template = DayStore::new()?;
     for (what, change, serves) in changes {
-        let s = DayStore::new()?;
+        let s = template.copy()?;
         assert!(
             skips_broken_hour(s.dir(), &alice(), ReadOptions::default())?,
             "{what}"
@@ -1174,20 +1244,32 @@ fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
 
 #[test]
 fn a_day_index_changed_between_two_calls_is_checked_again() -> Result<()> {
-    type Change = fn(&DayStore) -> Result<()>;
-    let changes: [(&str, Change); 5] = [
-        ("index removed", |s| {
+    type Change<'a> = &'a dyn Fn(&DayStore) -> Result<()>;
+    let other = day_variant(&[ALICE_LATER])?;
+    let other = other.dir.path();
+    let changes: [(&str, Change); 6] = [
+        // Same revision, another wallet set (alice now trades in hour 6,
+        // where the index the reader has cached says she does not), the
+        // index rebuilt: the read sees the hour.
+        (SAME_REVISION, &|s| {
+            reseal_from(s.dir(), other, ALICE_LATER, true, None)?;
+            assert!(!s.index_path(DAY).exists());
+            let db = rusqlite::Connection::open(s.dir().join("index.sqlite"))?;
+            wallet_days::build(s.dir(), &db, DAY, false)?.unwrap();
+            Ok(())
+        }),
+        ("index removed", &|s| {
             Ok(std::fs::remove_file(s.index_path(DAY))?)
         }),
-        ("hour repaired", |s| {
+        ("hour repaired", &|s| {
             rewrite_hour(s.dir(), DAY * 24 + 6, Some("repaired"))
         }),
-        ("hour removed", |s| remove_hour(s.dir(), DAY * 24 + 6)),
-        ("index replaced", |s| {
+        ("hour removed", &|s| remove_hour(s.dir(), DAY * 24 + 6)),
+        ("index replaced", &|s| {
             std::fs::copy(s.index_path(DAY + 1), s.index_path(DAY))?;
             Ok(())
         }),
-        ("index rebuilt", |s| {
+        ("index rebuilt", &|s| {
             let db = rusqlite::Connection::open(s.dir().join("index.sqlite"))?;
             rewrite_hour(s.dir(), DAY * 24 + 6, Some("repaired"))?;
             token_history::wallet_file::build_from_blocks(&Store::open(s.dir())?, DAY * 24 + 6, 1)?;
@@ -1195,9 +1277,10 @@ fn a_day_index_changed_between_two_calls_is_checked_again() -> Result<()> {
             Ok(())
         }),
     ];
+    let template = DayStore::new()?;
     for (what, change) in changes {
         for scope in day_scopes() {
-            let s = DayStore::new()?;
+            let s = template.copy()?;
             let dir = s.dir();
             let reader = ColumnsReader::open(dir, Live::Off)?.with_options(ReadOptions::default());
             let mut r = request(
@@ -1223,12 +1306,43 @@ fn a_day_index_changed_between_two_calls_is_checked_again() -> Result<()> {
                 "{what}, {scope:?}"
             );
             r.after_hour = None;
+            let again = batches(&reader, r.clone());
+            if what == SAME_REVISION && scope == Scope::Wallet(alice()) {
+                // The hour the cached index said alice was absent from.
+                let b = again.as_ref().unwrap();
+                assert!(
+                    b.iter()
+                        .any(|b| b.hour == ALICE_LATER && !from_batch(b).is_empty()),
+                    "alice's trades of hour 6"
+                );
+            }
             assert_eq!(
-                exact(batches(&reader, r.clone())),
+                exact(again),
                 exact(batches(&alone, r)),
                 "{what}, {scope:?}, again"
             );
         }
     }
+    Ok(())
+}
+
+const SAME_REVISION: &str = "same revision, another wallet set, index rebuilt";
+
+/// Without the test knob, hints go through the read queue's I/O threads: a
+/// read uses the index once they served them (a fresh index is cached).
+#[test]
+fn a_day_index_is_used_once_the_read_queue_served_its_hints() -> Result<()> {
+    let s = DayStore::new()?;
+    history_columns::testing::inline_day_hints(false);
+    let used = (0..100).any(|_| {
+        let used = skips_broken_hour(s.dir(), &alice(), ReadOptions::default()).unwrap();
+        if !used {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        used
+    });
+    assert!(used, "the index was never used");
+    assert!(same_as_without_days(s.dir())? > 40);
+    history_columns::testing::inline_day_hints(true);
     Ok(())
 }

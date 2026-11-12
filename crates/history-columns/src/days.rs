@@ -3,31 +3,55 @@
 //! answered without opening the hour, exactly as the per-hour path answers
 //! an hour whose `wallets.t2` does not list the wallet (an empty scan).
 //!
+//! Never waited for: the index is used for an hour only when what it needs
+//! (the file's metadata, its tables, the wallet's chunk) is already in the
+//! page cache, read without waiting (`preadv2(RWF_NOWAIT)`,
+//! [`pread::read_cached`]). Whatever is missing is hinted (the read queue's
+//! I/O threads open the file and `posix_fadvise(WILLNEED)` the bytes) and
+//! the hour goes the per-hour way meanwhile: an index never costs a read a
+//! blocking read, it only saves some once warm. As soon as a wallet is
+//! known, every day of the window (32 at a time at most) is hinted in one
+//! batch: the file (opened, its tail read ahead) when its tables are not
+//! known, the wallet's chunk when they are. After an hour or two of the
+//! read the indexes are warm and the absent hours are skipped.
+//!
 //! Kept per connection: the tables (tail) of each day's index and the mask
-//! of the last wallet looked up in it. No file stays open (a sandbox has
-//! few descriptors): before the index of a day answers for one of its
-//! hours, the file is checked (one `statx`: same inode, size and mtime as
-//! the one loaded), reopened when it changed. The first hour of a day a read
-//! gets to loads the indexes of that day and of the next days of the window
-//! not seen yet: their tails in one overlapped batch, then the wallet's
-//! chunks in another.
+//! of the last wallet looked up in it. No file stays open (a sandbox has few
+//! descriptors; one is open at a time, for a cached read): before the index
+//! of a day answers for one of its hours, the file is checked (one `statx`:
+//! same device, inode, size and mtime as the one loaded) and read again when
+//! it changed. An index of another store (`meta` row `store_id`) is never
+//! used.
 //!
 //! An hour is skipped only when the day's index covers it as of the hour's
 //! current revision (the `hours` row the read planned) and the wallet's
-//! mask has no bit for it. Anything else (no index, another version, a
-//! corrupt or truncated file, an hour not covered or of another revision,
-//! a read error) leaves the hour to the per-hour path: never an error.
-use std::{collections::HashMap, fs::File, os::unix::fs::MetadataExt, path::Path};
+//! mask has no bit for it. Anything else (no index, another version or
+//! store, a corrupt or truncated file, an hour not covered or of another
+//! revision, bytes not cached yet) leaves the hour to the per-hour path:
+//! never an error.
+use std::{
+    collections::HashMap,
+    fs::File,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 use token_history::{
-    pread::{self, Batch},
+    pread,
     thp2::HourRow,
     wallet_day_index::{self as wallet_days, DayTables},
 };
 
-/// Days loaded together at most (the rest of a longer window on a later hour).
+/// Days looked at together at most (the rest of a longer window later).
 const AHEAD_DAYS: i64 = 32;
 /// Days kept per connection at most.
 const KEPT: usize = 64;
+/// A cached read that keeps missing is hinted again every this many misses
+/// (pages read ahead, then evicted before use).
+const HINT_AGAIN: u32 = 8;
+/// A probe the I/O threads have not served after this long is sent again.
+const PROBE_LOST: Duration = Duration::from_secs(5);
 
 /// What identifies the file a day's tables were read from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,46 +62,133 @@ struct Ident {
     mtime: (i64, i64),
 }
 
-fn ident(f: &File) -> Option<Ident> {
-    ident_of(&f.metadata().ok()?)
-}
-
-fn ident_of(m: &std::fs::Metadata) -> Option<Ident> {
-    Some(Ident {
+fn ident_of(m: &std::fs::Metadata) -> Ident {
+    Ident {
         dev: m.dev(),
         ino: m.ino(),
         len: m.len(),
         mtime: (m.mtime(), m.mtime_nsec()),
-    })
+    }
 }
 
+/// What a probe found: the index file's identity, or `None` (no file).
+type Probe = Arc<OnceLock<Option<Ident>>>;
+
 enum State {
-    /// No usable index: none, or the file `.0` could not be used.
-    Unusable(Option<Ident>),
+    /// The I/O threads were asked (at `.1`) to open the file and read its
+    /// tail ahead; the file is not touched here until they did.
+    Probing(Probe, Instant),
+    /// No index file, as of the last look.
+    Missing,
+    /// The file `.0` cannot be used (corrupt, another version, day or store).
+    Unusable(Ident),
+    /// The file `ident`, its tables not all cached yet (`misses` so far).
+    Cold { ident: Ident, misses: u32 },
     Loaded {
         ident: Ident,
         tables: Box<DayTables>,
         /// Mask of the last wallet looked up (`None`: not yet).
         mask: Option<(u32, u32)>,
+        /// Misses of the cached read of the current wallet's chunk (its
+        /// hint counts as one).
+        misses: u32,
     },
+}
+
+/// A hint for the I/O threads.
+enum Hint {
+    /// Open the file, record what it is, read its last [`wallet_days::TAIL`]
+    /// bytes ahead.
+    Probe(PathBuf, Probe),
+    /// Read `(offset, len)` of the file ahead.
+    Range(PathBuf, u64, u64),
+}
+
+fn serve(hints: Vec<Hint>) {
+    for h in hints {
+        match h {
+            Hint::Probe(path, probe) => {
+                let found = File::open(&path).ok().and_then(|f| {
+                    let m = f.metadata().ok()?;
+                    let n = m.len().min(wallet_days::TAIL);
+                    pread::will_need(&f, m.len() - n, n);
+                    Some(ident_of(&m))
+                });
+                let _ = probe.set(found);
+            }
+            Hint::Range(path, off, len) => {
+                if let Ok(f) = File::open(&path) {
+                    pread::will_need(&f, off, len);
+                }
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// Hints served on the calling thread (tests: deterministic, an index
+    /// is used from a read's first hour when its bytes are cached).
+    static INLINE_HINTS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// See [`crate::testing::inline_day_hints`].
+pub(crate) fn inline_hints(on: bool) {
+    INLINE_HINTS.with(|c| c.set(on));
+}
+
+/// Sends `hints` to the I/O threads (served on this thread without the read
+/// queue). `false`: not sent (this caller's hints at their bound).
+fn send(hints: Vec<Hint>) -> bool {
+    if hints.is_empty() {
+        return true;
+    }
+    if INLINE_HINTS.with(|c| c.get()) || token_history::read_queue::Queue::global().is_none() {
+        serve(hints);
+        return true;
+    }
+    pread::will_need_later(move || serve(hints))
+}
+
+/// `len` bytes at `off` of `file` if the page cache holds them all.
+fn cached(file: &File, off: u64, len: u64) -> Option<Vec<u8>> {
+    let mut b = vec![0u8; usize::try_from(len).ok()?];
+    (pread::read_cached(file, &mut b, off) == b.len()).then_some(b)
+}
+
+/// The file at `path` and what it is now.
+fn open_now(path: &Path) -> Option<(File, Ident)> {
+    let f = File::open(path).ok()?;
+    let i = ident_of(&f.metadata().ok()?);
+    Some((f, i))
 }
 
 /// A connection's day indexes.
 #[derive(Default)]
 pub(crate) struct Days {
     enabled: bool,
+    /// The store's id (`meta`), once read.
+    store: Option<[u8; 16]>,
+    /// The wallet the masks and hints are for.
+    wallet: Option<u32>,
     days: HashMap<i64, State>,
 }
 
 impl Days {
     /// A new read call, of a wallet with the indexes on (`enabled`) or not.
-    pub(crate) fn next_call(&mut self, enabled: bool) {
-        self.enabled = enabled;
+    /// Off as well when the store has no `days/` directory (nothing else is
+    /// then touched) or no id.
+    pub(crate) fn next_call(&mut self, enabled: bool, dir: &Path, db: &rusqlite::Connection) {
+        self.enabled = enabled && dir.join(wallet_days::DIR).is_dir();
+        if self.enabled && self.store.is_none() {
+            self.store = token_history::thp2::store_id(db);
+        }
+        self.enabled &= self.store.is_some();
     }
 
     /// Whether `wallet` has no entry in `hour` (planned row `row`), as the
-    /// day's index says; loads, when needed, the indexes of the days from
-    /// `hour`'s to `last_hour`'s. `false` whenever the index cannot tell.
+    /// day's index says, from what the page cache holds; hints what is
+    /// missing for the days from `hour`'s to `last_hour`'s. `false` whenever
+    /// the index cannot tell now.
     pub(crate) fn absent(
         &mut self,
         dir: &Path,
@@ -91,7 +202,23 @@ impl Days {
         }
         let day = hour.div_euclid(24);
         let last = last_hour.div_euclid(24).clamp(day, day + AHEAD_DAYS - 1);
-        self.load(dir, day, last, wallet);
+        if self.wallet != Some(wallet) {
+            self.wallet = Some(wallet);
+            for s in self.days.values_mut() {
+                if let State::Loaded { mask, misses, .. } = s {
+                    *mask = None;
+                    *misses = 0;
+                }
+            }
+        }
+        self.hint_window(dir, day, last, wallet);
+        self.refresh(dir, day, wallet, true);
+        for d in day + 1..=last {
+            self.refresh(dir, d, wallet, false);
+        }
+        if self.days.len() > KEPT {
+            self.days.retain(|d, _| (day..=last).contains(d));
+        }
         self.known_absent(hour, wallet, row)
     }
 
@@ -112,153 +239,201 @@ impl Days {
         *w == wallet && tables.covers(hod, &row.revision()) && mask & (1 << hod) == 0
     }
 
-    /// Checks the index of day `first` and loads the indexes of days
-    /// `first..=last` not seen yet, with `wallet`'s mask in each.
-    fn load(&mut self, dir: &Path, first: i64, last: i64, wallet: u32) {
-        let mut tails: Vec<(i64, File, Ident)> = Vec::new();
-        let mut chunks: Vec<(i64, File)> = Vec::new();
-        for day in first..=last {
-            let path = wallet_days::path(dir, day);
-            let known = self.days.get(&day);
-            if day != first && known.is_some() {
-                // Checked when the read gets to it.
-                continue;
-            }
-            // The file now, compared with the one the tables came from.
-            let now = std::fs::metadata(&path).ok().as_ref().and_then(ident_of);
-            match (known, now) {
-                (_, None) => {
-                    self.days.insert(day, State::Unusable(None));
-                    continue;
-                }
-                (Some(State::Unusable(Some(i))), Some(n)) if *i == n => continue,
-                (
-                    Some(State::Loaded {
-                        ident: had, mask, ..
-                    }),
-                    Some(n),
-                ) if *had == n => {
-                    if mask.is_some_and(|m| m.0 == wallet) {
-                        continue;
+    /// One batch of hints for the days `first..=last`: a probe for each day
+    /// not seen yet, `wallet`'s chunk for each day whose tables are known
+    /// and whose chunk was not hinted for it.
+    fn hint_window(&mut self, dir: &Path, first: i64, last: i64, wallet: u32) {
+        let mut hints = Vec::new();
+        let mut probes = Vec::new();
+        let mut chunks = Vec::new();
+        for d in first..=last {
+            match self.days.get(&d) {
+                None => probes.push(d),
+                Some(State::Probing(_, at)) if at.elapsed() > PROBE_LOST => probes.push(d),
+                Some(State::Loaded {
+                    tables,
+                    mask: None,
+                    misses: 0,
+                    ..
+                }) => {
+                    if let Some((_, off, len)) = tables.chunk_of(wallet) {
+                        hints.push(Hint::Range(wallet_days::path(dir, d), off, len as u64));
+                        chunks.push(d);
                     }
-                    match File::open(&path) {
-                        Ok(f) if ident(&f) == Some(n) => chunks.push((day, f)),
-                        _ => {
-                            self.days.insert(day, State::Unusable(None));
-                        }
-                    }
-                    continue;
                 }
                 _ => {}
             }
-            let file = File::open(&path).ok();
-            let id = file.as_ref().and_then(ident);
-            let (Some(file), Some(id)) = (file, id) else {
-                self.days.insert(day, State::Unusable(None));
-                continue;
+        }
+        let probes: Vec<(i64, Probe)> = probes.into_iter().map(|d| (d, Probe::default())).collect();
+        for (d, p) in &probes {
+            hints.push(Hint::Probe(wallet_days::path(dir, *d), p.clone()));
+        }
+        if !send(hints) {
+            // Sent again at the next hour.
+            return;
+        }
+        let now = Instant::now();
+        for (d, p) in probes {
+            self.days.insert(d, State::Probing(p, now));
+        }
+        for d in chunks {
+            if let Some(State::Loaded { misses, .. }) = self.days.get_mut(&d) {
+                *misses = 1;
+            }
+        }
+    }
+
+    /// Moves day `day` on as far as the page cache allows: its probe's
+    /// result, its tables, `wallet`'s mask. `current`: the day of the hour
+    /// being read, whose file is checked (`statx`) before it answers.
+    fn refresh(&mut self, dir: &Path, day: i64, wallet: u32, current: bool) {
+        let Some(state) = self.days.get_mut(&day) else {
+            return;
+        };
+        if let State::Probing(p, _) = state {
+            match p.get() {
+                // Not served yet: the file is not touched here meanwhile.
+                None => return,
+                Some(None) => *state = State::Missing,
+                // Its tail hinted by the probe already.
+                Some(Some(ident)) => {
+                    *state = State::Cold {
+                        ident: *ident,
+                        misses: 1,
+                    }
+                }
+            }
+        }
+        let path = wallet_days::path(dir, day);
+        let had = match state {
+            State::Missing | State::Probing(..) => None,
+            State::Unusable(i) | State::Cold { ident: i, .. } | State::Loaded { ident: i, .. } => {
+                Some(*i)
+            }
+        };
+        if current {
+            // The file now, compared with the one the state is about.
+            let now = std::fs::metadata(&path).ok().map(|m| ident_of(&m));
+            if now != had {
+                *state = match now {
+                    None => State::Missing,
+                    Some(ident) => State::Cold { ident, misses: 0 },
+                };
+            }
+        }
+        let resolved = match state {
+            State::Missing | State::Unusable(_) | State::Probing(..) => true,
+            State::Loaded { mask, .. } => mask.is_some_and(|m| m.0 == wallet),
+            State::Cold { .. } => false,
+        };
+        if resolved {
+            return;
+        }
+        let Some((file, now)) = open_now(&path) else {
+            *state = State::Missing;
+            return;
+        };
+        if Some(now) != had {
+            // Replaced since (a day not checked by `statx` yet).
+            *state = State::Cold {
+                ident: now,
+                misses: 0,
             };
-            tails.push((day, file, id));
         }
-        if !tails.is_empty() {
-            let ranges: Vec<[(u64, u64); 1]> = tails
-                .iter()
-                .map(|(_, _, id)| {
-                    let n = id.len.min(wallet_days::TAIL);
-                    [(id.len - n, n)]
-                })
-                .collect();
-            let batches: Vec<Batch> = tails
-                .iter()
-                .zip(&ranges)
-                .map(|((_, f, _), r)| Batch {
-                    file: f,
-                    ranges: r,
-                    gap: 0,
-                })
-                .collect();
-            let read = pread::read_batches(&batches).ok();
-            drop(batches);
-            for (i, (day, file, id)) in tails.into_iter().enumerate() {
-                let tables = read.as_ref().and_then(|r| {
-                    match DayTables::parse(r[i].get(0), id.len).ok()? {
-                        Ok(t) => Some(t),
-                        // Tables larger than the tail (not written today).
-                        Err(_) => DayTables::read(&file).ok(),
-                    }
-                });
-                if read.is_none() {
-                    // A read error: tried again at the next hour.
-                    self.days.insert(day, State::Unusable(None));
-                    continue;
+        let mut hints = Vec::new();
+        if let State::Cold { ident, misses } = state {
+            match tables_from_cache(&file, ident.len) {
+                Tables::Cached(t) if t.day == day && Some(t.store) == self.store => {
+                    *state = State::Loaded {
+                        ident: *ident,
+                        tables: Box::new(t),
+                        mask: None,
+                        misses: 0,
+                    };
                 }
-                match tables.filter(|t| t.day == day) {
-                    Some(tables) => {
-                        self.days.insert(
-                            day,
-                            State::Loaded {
-                                ident: id,
-                                tables: Box::new(tables),
-                                mask: None,
-                            },
-                        );
-                        chunks.push((day, file));
+                Tables::Cached(_) | Tables::Bad => {
+                    *state = State::Unusable(*ident);
+                    return;
+                }
+                Tables::Missing(off, len) => {
+                    if *misses % HINT_AGAIN == 0 {
+                        hints.push(Hint::Range(path.clone(), off, len));
                     }
-                    None => {
-                        self.days.insert(day, State::Unusable(Some(id)));
-                    }
+                    *misses += 1;
                 }
             }
         }
-        if !chunks.is_empty() {
-            // The chunk of `wallet` in each day, or its mask when none holds it.
-            // (day, file, chunk, its range)
-            type Want = (i64, File, usize, [(u64, u64); 1]);
-            let mut want: Vec<Want> = Vec::new();
-            for (day, file) in chunks {
-                let Some(State::Loaded { tables, mask, .. }) = self.days.get_mut(&day) else {
-                    continue;
-                };
-                match tables.chunk_of(wallet) {
-                    Some((k, off, len)) => want.push((day, file, k, [(off, len as u64)])),
-                    None => *mask = Some((wallet, 0)),
-                }
-            }
-            let batches: Vec<Batch> = want
-                .iter()
-                .map(|(_, f, _, r)| Batch {
-                    file: f,
-                    ranges: r,
-                    gap: 0,
-                })
-                .collect();
-            let read = pread::read_batches(&batches).ok();
-            drop(batches);
-            for (i, (day, _, k, _)) in want.into_iter().enumerate() {
-                let Some(state) = self.days.get_mut(&day) else {
-                    continue;
-                };
-                let State::Loaded {
-                    ident,
-                    tables,
-                    mask,
-                } = state
-                else {
-                    continue;
-                };
-                let Some(r) = read.as_ref() else {
-                    // A read error: tried again at the next hour.
-                    *state = State::Unusable(None);
-                    continue;
-                };
-                match tables.mask_in(k, r[i].get(0), wallet) {
-                    Ok(m) => *mask = Some((wallet, m)),
-                    // A corrupt chunk: the whole day goes the per-hour way.
-                    Err(_) => *state = State::Unusable(Some(*ident)),
-                }
-            }
+        if let State::Loaded { .. } = state {
+            mask_from_cache(state, &file, &path, wallet, &mut hints);
         }
-        if self.days.len() > KEPT {
-            self.days.retain(|d, _| (first..=last).contains(d));
+        drop(file);
+        // Not sent: hinted again at a later miss.
+        let _ = send(hints);
+    }
+}
+
+enum Tables {
+    Cached(DayTables),
+    /// Not a usable index.
+    Bad,
+    /// `(offset, len)` not all in the page cache.
+    Missing(u64, u64),
+}
+
+/// The tables of an index file of `len` bytes, from the page cache only.
+fn tables_from_cache(file: &File, len: u64) -> Tables {
+    let n = len.min(wallet_days::TAIL);
+    let Some(tail) = cached(file, len - n, n) else {
+        return Tables::Missing(len - n, n);
+    };
+    match DayTables::parse(&tail, len) {
+        Ok(Ok(t)) => Tables::Cached(t),
+        // Tables larger than the tail (bounded by the parser): from the
+        // cache too.
+        Ok(Err(needed)) => match cached(file, len - needed, needed) {
+            Some(all) => match DayTables::parse(&all, len) {
+                Ok(Ok(t)) => Tables::Cached(t),
+                _ => Tables::Bad,
+            },
+            None => Tables::Missing(len - needed, needed),
+        },
+        Err(_) => Tables::Bad,
+    }
+}
+
+/// `wallet`'s mask in the loaded day `state` of `file`, from the page cache
+/// only; its chunk hinted when missing.
+fn mask_from_cache(
+    state: &mut State,
+    file: &File,
+    path: &Path,
+    wallet: u32,
+    hints: &mut Vec<Hint>,
+) {
+    let State::Loaded {
+        ident,
+        tables,
+        mask,
+        misses,
+    } = state
+    else {
+        return;
+    };
+    let Some((k, off, len)) = tables.chunk_of(wallet) else {
+        *mask = Some((wallet, 0));
+        return;
+    };
+    match cached(file, off, len as u64) {
+        Some(c) => match tables.mask_in(k, &c, wallet) {
+            Ok(m) => *mask = Some((wallet, m)),
+            // A corrupt chunk: the whole day goes the per-hour way.
+            Err(_) => *state = State::Unusable(*ident),
+        },
+        None => {
+            if *misses % HINT_AGAIN == 0 {
+                hints.push(Hint::Range(path.to_owned(), off, len as u64));
+            }
+            *misses += 1;
         }
     }
 }
