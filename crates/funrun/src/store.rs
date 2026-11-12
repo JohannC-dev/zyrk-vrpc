@@ -112,6 +112,19 @@ pub struct AccountQueue {
     /// work wait. `None`: nothing ready.
     pub oldest_ready_at: Option<i64>,
 }
+
+/// Queued jobs whose time has come and whose subscription batch is not
+/// behind another one (what [`Store::due_jobs`] offers the scheduler), per
+/// account, program and kind ([`Store::admin_ready`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReadyGroup {
+    pub account: String,
+    pub program: String,
+    /// Replay jobs (they also need one of the account's replay slots).
+    pub replay: bool,
+    pub jobs: u64,
+    pub oldest_ready_at: i64,
+}
 const DAY_MS: i64 = 86_400_000;
 /// Events stay replayable this long, and at most this many per account.
 const STREAM_RETENTION_MS: i64 = 15 * 60_000;
@@ -1693,6 +1706,31 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The due jobs grouped by (account, program, replay or not): the admin
+    /// snapshot tells, from memory, which of them could start now (the
+    /// scheduler leaves the others queued on purpose). Same rows and index
+    /// as [`Store::due_jobs`]; the replay flag comes from the queued job's
+    /// body.
+    pub fn admin_ready(&self, now: i64) -> Result<Vec<ReadyGroup>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT j.account, j.program, json_extract(j.body,'$.replay') IS NOT NULL,
+                    COUNT(*), MIN(j.available_at)
+             FROM jobs j WHERE j.status='queued' AND j.available_at<=?1
+               AND NOT ({SUBSCRIPTION_WAITS})
+             GROUP BY 1, 2, 3"
+        ))?;
+        let rows = stmt.query_map([now], |r| {
+            Ok(ReadyGroup {
+                account: r.get(0)?,
+                program: r.get(1)?,
+                replay: r.get(2)?,
+                jobs: r.get::<_, i64>(3)? as u64,
+                oldest_ready_at: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Export usage of `account` on the UTC day of `now`.
     pub fn export_today(&self, account: &str, now: i64) -> Result<crate::export::ExportUsage> {
         Ok(self
@@ -2599,6 +2637,10 @@ mod tests {
         assert!(queues[0].oldest_ready_at.is_some_and(|t| t <= now_ms()));
         let earlier = db.read(|s| s.admin_queues(0)).unwrap();
         assert_eq!(earlier[0].oldest_ready_at, None, "not ready yet at t=0");
+        let ready = db.read(|s| s.admin_ready(now_ms())).unwrap();
+        assert_eq!(ready.len(), 1);
+        assert_eq!((ready[0].jobs, ready[0].replay), (2, false));
+        assert!(db.read(|s| s.admin_ready(0)).unwrap().is_empty());
         assert!(db.file_bytes() > 0);
     }
 

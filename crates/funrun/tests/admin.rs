@@ -382,3 +382,41 @@ async fn the_snapshot_counts_storage_webhooks_replays_and_exports() {
     assert_eq!(plain["exports"]["enabled"], false);
     h.close().await;
 }
+
+#[tokio::test]
+async fn jobs_held_back_by_their_account_are_not_runnable() {
+    // One account runs its single slot and queues more: the service has
+    // free slots, so nothing waits because of the service.
+    let h = Harness::with(|o| o.account.parallel_executions = 1);
+    h.deploy_ok(
+        "alice",
+        "analysis",
+        &program(json!({"main": [{"spin": true}]})),
+    )
+    .await;
+    let running = h.launch("alice", "analysis", "main", json!(null), "spin");
+    h.until_running("alice", &running.id).await;
+    for i in 0..5 {
+        h.launch("alice", "analysis", "main", json!(null), &format!("q{i}"));
+    }
+    let snapshot = funrun::admin::snapshot(&h.engine).unwrap();
+    let capacity = &snapshot["capacity"];
+    assert_eq!(capacity["queued"], 5, "{capacity}");
+    // The old signal sees them; the runnable one does not.
+    assert!(capacity["oldestReadyAt"].is_i64());
+    assert_eq!(capacity["runnable"]["jobs"], 0, "{capacity}");
+    assert!(capacity["runnable"]["oldestAt"].is_null());
+    assert_eq!(capacity["heldBack"]["accountParallel"], 5);
+    let alice = snapshot["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["account"] == "alice")
+        .unwrap();
+    assert_eq!(
+        (alice["ready"].as_u64(), alice["heldBy"].as_str()),
+        (Some(5), Some("accountParallel"))
+    );
+    assert!(alice["oldestReadyAt"].is_i64());
+    h.close().await;
+}
