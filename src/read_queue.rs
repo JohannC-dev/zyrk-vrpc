@@ -190,7 +190,9 @@ pub fn new_stream() -> u64 {
 /// function it is passed (once, before it tells its caller it is done, so
 /// that a caller that wakes up finds the slot free); a job that does not
 /// (it panicked) has it given back by the I/O thread after it.
-type Job = Box<dyn FnOnce(&dyn Fn()) + Send + 'static>;
+type Job = BorrowedJob<'static>;
+/// A [`Job`] that may borrow (as built by [`Queue::run_all`]).
+type BorrowedJob<'a> = Box<dyn FnOnce(&dyn Fn()) + Send + 'a>;
 
 enum Item {
     Job(Job),
@@ -572,7 +574,7 @@ impl Queue {
                 // Counted before it can run (the queue is locked meanwhile).
                 batch.lock().1 += 1;
                 let (batch, f) = (batch.clone(), &f);
-                let job: Box<dyn FnOnce(&dyn Fn()) + Send + '_> = Box::new(move |release| {
+                let job: BorrowedJob<'_> = Box::new(move |release| {
                     let failed = batch.lock().2;
                     let out = if failed {
                         // Skipped after an error; dropped while borrows hold.

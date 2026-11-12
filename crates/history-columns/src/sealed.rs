@@ -745,6 +745,9 @@ fn wallet_hour(
         let copy = p.copy.is_some();
         // Row numbers of the copies (`with_order`, `with_tx`) come from the blocks too.
         let need_blocks = !copy || (t.with_signatures && w > 0) || t.order || t.tx;
+        if need_blocks && window.is_none() {
+            crate::test_hooks::before_blocks(dir, hour);
+        }
         let locs = match (need_blocks, window) {
             (false, _) => Vec::new(),
             // One statement; a block without its row is left to the per-hour way.
@@ -753,10 +756,7 @@ fn wallet_hour(
                 None => continue,
             },
             // Read in another transaction than the row: changed since, read again.
-            (true, None) => match {
-                crate::test_hooks::before_blocks(dir, hour);
-                block_locs(&c.store.db, hour, &ids)?
-            } {
+            (true, None) => match block_locs(&c.store.db, hour, &ids)? {
                 Some(locs) => locs,
                 None => continue,
             },
