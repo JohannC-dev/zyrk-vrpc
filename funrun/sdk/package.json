@@ -1,6 +1,6 @@
 {
   "name": "@johannc-dev/zyrk",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "SDK and CLI for Zyrk hosted functions",
   "license": "UNLICENSED",
   "publishConfig": {
