@@ -44,10 +44,21 @@ let faults: {
   after: number;
   kind: "network" | number;
 }[] = [];
+/**
+ * The service down from `at` for `dur` ms (a restart): a request reaching
+ * it then fails with a 503; a held read open at `at` fails then.
+ */
+let outages: { at: number; dur: number }[] = [];
+/** From this time on (ms since t0) the server is at its cap: nothing held. */
+let capFrom = Infinity;
+/** A proxy that cuts a request open this long (network error). */
+let cutAfter = Infinity;
 /** Paths and queries asked, in order. */
 let asked: string[] = [];
 /** When each request was sent (ms since t0). */
 let sentAt: number[] = [];
+/** The `waitMs` of each `POST executions/wait`, in order. */
+let postWaits: number[] = [];
 
 const record = (id: string, extra: object) => ({
   id,
@@ -75,19 +86,35 @@ const pending = (r: unknown) =>
 const tick = () => new Promise((r) => setTimeout(r, 10));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Holds until `done()` or `ms` (at most 10 s) elapse; rejects on abort. */
+/** A held read cut by a restart or by the proxy. */
+class Cut extends Error {
+  readonly kind: "network" | number;
+  constructor(kind: "network" | number) {
+    super("cut");
+    this.kind = kind;
+  }
+}
+/**
+ * Holds until `done()` or `ms` (at most 10 s) elapse; rejects on abort,
+ * and with `Cut` if the service restarts or the proxy cuts meanwhile.
+ */
 const hold = async (
   ms: number,
   done: () => boolean,
   signal?: AbortSignal | null,
 ) => {
+  const arrived = Date.now() - t0;
   const until = Date.now() + Math.min(ms, 10_000);
   while (!done() && Date.now() < until) {
     if (signal?.aborted) throw new DOMException("aborted", "AbortError");
     await tick();
+    const now = Date.now() - t0;
+    if (outages.some((o) => o.at > arrived && o.at <= now)) throw new Cut(503);
+    if (now - arrived >= cutAfter) throw new Cut("network");
   }
   if (signal?.aborted) throw new DOMException("aborted", "AbortError");
 };
+const capped = () => Date.now() - t0 >= capFrom;
 
 /** The `new` server's answers (funrun behind the gateway that opts in). */
 const held = async (
@@ -109,6 +136,7 @@ const held = async (
         return jobs.get(id)?.(now()) ?? { id, error: "execution_not_found" };
       });
     const first = read();
+    if (capped()) return reply(200, { executions: first, waited: false });
     const holds =
       first.every(
         (r) => !("error" in (r as object)) && statusOf(r) !== "continued",
@@ -128,7 +156,7 @@ const held = async (
     if (!make || make(now()) === undefined)
       return reply(404, { error: "execution_not_found" });
     const wait = url.searchParams.get("waitMs");
-    if (wait === null) return reply(200, make(now()));
+    if (wait === null || capped()) return reply(200, make(now()));
     if (server === "liar") {
       if (pending(make(now())) && liarMs > 0)
         await sleep(Math.min(liarMs, Number(wait)));
@@ -179,9 +207,13 @@ beforeEach(() => {
   server = "old";
   asked = [];
   sentAt = [];
+  postWaits = [];
   latency = 0;
   liarMs = 500;
   faults = [];
+  outages = [];
+  capFrom = Infinity;
+  cutAfter = Infinity;
   mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
   t0 = Date.now();
   globalThis.fetch = stub;
@@ -194,6 +226,10 @@ const stub = (async (input: string | URL, init?: RequestInit) => {
   const line = `${init?.method ?? "GET"} ${path}${url.search}`;
   asked.push(line);
   sentAt.push(Date.now() - t0);
+  if (init?.method === "POST" && path.endsWith("/executions/wait"))
+    postWaits.push(
+      (JSON.parse(String(init.body)) as { waitMs: number }).waitMs,
+    );
   const fault = faults.findIndex((f) => f.match(line));
   if (fault >= 0) {
     const [{ after, kind }] = faults.splice(fault, 1) as [(typeof faults)[0]];
@@ -204,7 +240,19 @@ const stub = (async (input: string | URL, init?: RequestInit) => {
     });
   }
   if (latency > 0) await sleep(latency / 2);
-  const response = await answer(path, url, init);
+  const arrived = Date.now() - t0;
+  let response: Response;
+  if (outages.some((o) => arrived >= o.at && arrived < o.at + o.dur))
+    response = reply(503, { error: "functions_unavailable" });
+  else
+    try {
+      response = await answer(path, url, init);
+    } catch (error) {
+      if (!(error instanceof Cut)) throw error;
+      if (latency > 0) await sleep(latency / 2);
+      if (error.kind === "network") throw new TypeError("fetch failed");
+      return reply(error.kind, { error: "functions_unavailable" });
+    }
   if (latency > 0) await sleep(latency / 2);
   return response;
 }) as typeof fetch;
@@ -476,7 +524,7 @@ const HELD = {
   chain3: 4,
   chain10: 11,
   bunched: 3,
-  waitAll20: 34,
+  waitAll20: 41,
 } as const;
 const heldReport: Record<string, { requests: number; ms: number }> = {};
 const checkHeld = (
@@ -546,7 +594,9 @@ test("held: a chain whose hops all end close together", async () => {
   );
   const run = await drive(() => client.wait("b"));
   assert.deepEqual(run.ok && run.value, "B");
-  assert.ok(run.elapsed >= 1_900 && run.elapsed <= 1_920);
+  // The first hop continued while held: the next ones are read when
+  // polling's check at 2 s reads them (polling reports then too).
+  assert.equal(run.elapsed, 2_000);
   checkHeld("bunched", run);
 });
 
@@ -660,8 +710,25 @@ test("held: the timeout fires at the deadline, the held request aborted", async 
   const timedOut = await drive(() => client.wait("slow", { timeoutMs: 3_500 }));
   assert.ok(!timedOut.ok && timedOut.error instanceof WaitTimeout);
   assert.equal(timedOut.elapsed, 3_500);
-  assert.deepEqual(asked, ["GET /v1/functions/executions/slow?waitMs=3500"]);
-  assert.ok(signals[0]!.aborted);
+  // Held until polling's check at 3 s, then its checks at 3 s and at the
+  // deadline (polling: 0, 1000, 2000, 3000, 3500).
+  assert.deepEqual(asked, [
+    "GET /v1/functions/executions/slow?waitMs=3000",
+    "GET /v1/functions/executions/slow",
+    "GET /v1/functions/executions/slow",
+  ]);
+  assert.deepEqual(sentAt, [0, 3_000, 3_500]);
+  // A round trip not known yet (1 s): the hold, due at 4 s, is cut at the
+  // deadline, its request aborted; polling's last check, at the deadline.
+  restart();
+  latency = 1_000;
+  const cut = await drive(() => client.wait("slow", { timeoutMs: 3_500 }));
+  assert.ok(!cut.ok && cut.error instanceof WaitTimeout);
+  assert.ok(signals.at(-2)!.aborted);
+  assert.deepEqual(sentAt, [0, 3_500]);
+  // Polling (0, 2000, 3500) reports it as late: its last answer.
+  assert.equal(cut.elapsed, 4_500);
+  latency = 0;
   // Never asks more than the time left, and the last second is checked
   // as before (no wait asked).
   requests = 0;
@@ -751,6 +818,7 @@ const restart = () => {
   t0 = Date.now();
   asked = [];
   sentAt = [];
+  postWaits = [];
   faults = [];
 };
 const isStatus = (e: unknown, status: number) =>
@@ -844,7 +912,7 @@ test("held: a failure close to the deadline: no request after it", async () => {
   assert.ok(!run.ok && run.error instanceof WaitTimeout);
   assert.equal(run.elapsed, 1_500);
   assert.deepEqual(asked, [
-    "GET /v1/functions/executions/slow?waitMs=1500",
+    "GET /v1/functions/executions/slow?waitMs=1000",
     "GET /v1/functions/executions/slow",
   ]);
   assert.deepEqual(sentAt, [0, 1_500]);
@@ -901,26 +969,31 @@ test("held: waitAll survives one failure of its held request, not two", async ()
     "succeeded",
   ]);
   assert.ok(run.elapsed >= 8_000 && run.elapsed <= 8_020, `${run.elapsed}`);
-  // One plain round (as the next round would have read them), then held.
+  // One plain check of both (a POST holding nothing), then held.
   assert.deepEqual(asked, [
     "GET /v1/functions/executions/p1?waitMs=0",
     "GET /v1/functions/executions/p2?waitMs=0",
     "POST /v1/functions/executions/wait",
-    "GET /v1/functions/executions/p1",
-    "GET /v1/functions/executions/p2",
+    "POST /v1/functions/executions/wait",
     "POST /v1/functions/executions/wait",
   ]);
-  assert.deepEqual(sentAt, [0, 0, 1_000, 4_000, 4_000, 5_000]);
-  // The plain round fails too: that error.
+  assert.deepEqual(postWaits.slice(1, 2), [0]);
+  // In place of polling's round of 3 s: the first to reach the server
+  // after the failure (at 3 s); held again on polling's next tick.
+  assert.deepEqual(sentAt, [0, 0, 1_000, 3_000, 4_000]);
+  // The plain round fails too, on polling's tick (2 s) before a second has
+  // passed since the failure: once more a second after the failure; that
+  // failure is the wait's.
   restart();
   faults = [
     { match: (a) => a.startsWith("POST"), after: 500, kind: 504 },
-    { match: plainRead, after: 0, kind: "network" },
+    { match: (a) => a.startsWith("POST"), after: 0, kind: "network" },
+    { match: (a) => a.startsWith("POST"), after: 0, kind: "network" },
   ];
   const lost = await drive(() => client.waitAll(["p1", "p2"]));
   assert.ok(!lost.ok && lost.error instanceof NetworkError);
   assert.equal(lost.elapsed, 2_500);
-  assert.equal(lost.requests, 5);
+  assert.deepEqual(sentAt, [0, 0, 1_000, 2_000, 2_500]);
   // One id: its held read, as in wait.
   restart();
   faults = [
@@ -1220,6 +1293,162 @@ test("a server that says it waited but answers early never costs more than polli
           );
       }
     }
+});
+
+// ---- restarts, caps and proxies against polling --------------------------
+
+/** Polling and the held wait in the same conditions (`conf`), compared. */
+const versus = async (
+  setup: () => void,
+  call: (o: Options) => Promise<unknown>,
+  conf: () => void,
+) => {
+  conf();
+  const polled = await timeline(setup, () => call({ pollMs: 1_000 }), "old");
+  conf();
+  const held = await timeline(setup, () => call({}), "new");
+  return { polled, held };
+};
+const restartCases: Scenario[] = [
+  ["wait 30 s", () => single("w", 30_000, "ok"), (o) => client.wait("w", o)],
+  ["wait chain", () => chain("wc", 2, 37_000), (o) => client.wait("wc", o)],
+  [
+    "waitAll 2",
+    () => {
+      single("p1", 20_000);
+      single("p2", 30_000);
+    },
+    (o) => client.waitAll(["p1", "p2"], o),
+  ],
+];
+
+test("after a restart: never later than polling, never more in a minute", async () => {
+  // A held read open when the service restarts fails; its plain check
+  // goes for polling's first check to reach the service after it.
+  for (const [name, setup, call] of restartCases)
+    for (const dur of [55, 500])
+      for (let at = 27_000; at < 30_000; at += 100) {
+        const what = `${name}, down ${dur} ms at ${at}`;
+        const { polled, held } = await versus(setup, call, () => {
+          outages = [{ at, dur }];
+        });
+        if (!polled.run.ok) continue;
+        assert.ok(held.run.ok, `${what}: failed where polling survived`);
+        assert.ok(
+          held.run.elapsed <= polled.run.elapsed,
+          `${what}: ${held.run.elapsed} > ${polled.run.elapsed}`,
+        );
+        assert.ok(worstMinute(held.times, polled.times) <= 0, what);
+      }
+  // The reviewer's case: down 55 ms at 28.9 s, the job ends at 30 s: the
+  // plain check on polling's tick (29 s), held again on the next (30 s).
+  const [, setup, call] = restartCases[0]!;
+  outages = [{ at: 28_900, dur: 55 }];
+  const late = await timeline(setup, () => call({}), "new");
+  assert.equal(late.run.elapsed, 30_000);
+  assert.deepEqual(late.times, [0, 10_000, 20_000, 29_000, 30_000]);
+});
+
+test("held reads work again after a failure: no polling for the rest of the wait", async () => {
+  // Two restarts a minute apart in a 10-minute wait (off polling's ticks:
+  // it survives them too).
+  const { polled, held } = await versus(
+    () => single("long", 600_000, "ok"),
+    (o) => client.wait("long", o),
+    () => {
+      outages = [
+        { at: 60_500, dur: 55 },
+        { at: 120_500, dur: 55 },
+      ];
+    },
+  );
+  assert.ok(polled.run.ok && held.run.ok);
+  assert.equal(held.run.elapsed, polled.run.elapsed);
+  // 60 held reads plus a plain check per restart (polling: 601).
+  assert.ok(held.times.length <= 64, `${held.times.length}`);
+  assert.ok(worstMinute(held.times, polled.times) <= 0);
+  // A proxy cutting every held read at 8 s: two failures in a row with
+  // none held to its end in between, then polling's checks: never more.
+  const cut = await versus(
+    () => single("cut", 60_000, "ok"),
+    (o) => client.wait("cut", o),
+    () => {
+      cutAfter = 8_000;
+    },
+  );
+  assert.ok(cut.polled.run.ok && cut.held.run.ok);
+  assert.ok(cut.held.run.elapsed <= cut.polled.run.elapsed);
+  assert.ok(cut.held.times.length <= cut.polled.times.length);
+  assert.ok(worstMinute(cut.held.times, cut.polled.times) <= 0);
+});
+
+test("held: waitAll polls in rounds after two failures in a row", async () => {
+  server = "new";
+  single("p1", 20_000, 1);
+  single("p2", 20_000, 2);
+  const heldPost = (a: string) => a.startsWith("POST") && postWaits.at(-1)! > 0;
+  faults = [
+    { match: heldPost, after: 2_000, kind: 503 },
+    { match: heldPost, after: 2_000, kind: 503 },
+  ];
+  const run = await drive(() => client.waitAll(["p1", "p2"]));
+  assert.deepEqual(run.ok && run.value.map((r) => r.status), [
+    "succeeded",
+    "succeeded",
+  ]);
+  // Probe, held POST (fails), plain check, held POST (fails), plain
+  // check: from then on polling's rounds, nothing held.
+  assert.deepEqual(
+    postWaits.map((w) => w > 0),
+    [true, false, true, false],
+  );
+  const last = asked.findLastIndex((a) => a.startsWith("POST"));
+  // Polling's rounds from 7 s to 20 s, 2 reads each.
+  assert.equal(asked.slice(last + 1).length, 28);
+  assert.deepEqual(
+    [...new Set(sentAt.slice(last + 1))],
+    Array.from({ length: 14 }, (_, k) => 7_000 + k * 1_000),
+  );
+  assert.ok(asked.slice(last + 1).every(plainRead), asked.join());
+  assert.equal(run.elapsed, 20_000);
+});
+
+test("a server reaching its cap mid-wait: as polling, whatever the latency", async () => {
+  const cases: Scenario[] = [
+    ["wait", () => single("w", 40_000), (o) => client.wait("w", o)],
+    ["wait chain", () => chain("wc", 2, 40_000), (o) => client.wait("wc", o)],
+    [
+      "waitAll 2",
+      () => {
+        chain("a", 2, 20_000);
+        single("b", 40_000, 2);
+      },
+      (o) => client.waitAll(["a", "b"], o),
+    ],
+    [
+      "waitAll 8",
+      () => mixedIds(8).forEach((id, k) => single(id, 5_000 * (k + 1), k)),
+      (o) => client.waitAll(mixedIds(8), o),
+    ],
+  ];
+  for (const ms of [0, 300, 1_500])
+    for (const [name, setup, call] of cases)
+      for (const from of [0, 5_000, 12_345, 25_000]) {
+        const what = `${name}, latency ${ms}, cap from ${from}`;
+        const { polled, held } = await versus(setup, call, () => {
+          latency = ms;
+          capFrom = from;
+        });
+        assert.deepEqual(outcomeOf(held.run), outcomeOf(polled.run), what);
+        assert.ok(
+          held.run.elapsed <= polled.run.elapsed,
+          `${what}: ${held.run.elapsed} > ${polled.run.elapsed}`,
+        );
+        held.times.forEach((t, k) =>
+          assert.ok(t >= polled.times[k]!, `${what}: request ${k} at ${t}`),
+        );
+        assert.ok(worstMinute(held.times, polled.times) <= 0, what);
+      }
 });
 
 test("request counts before / after", () => {

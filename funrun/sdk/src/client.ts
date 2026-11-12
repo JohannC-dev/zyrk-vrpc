@@ -7,6 +7,7 @@ import {
   Layer,
   Option,
   Redacted,
+  Result,
   Schema,
 } from "effect";
 import {
@@ -206,6 +207,11 @@ interface Cursor {
 const MAX_HOLD_MS = 10_000;
 /** The default delay between checks, as before (one a second). */
 const POLL_MS = 1_000;
+/**
+ * A held read answered `continued` within this much of its round trip:
+ * the hop had continued before the read reached the server.
+ */
+const FOLLOW_SLACK_MS = 25;
 /** Ids in one `POST executions/wait`. */
 const MAX_WAIT_IDS = 100;
 /** The server says it honoured the wait (absent: an older server, or a cap). */
@@ -218,37 +224,100 @@ interface Reply {
 }
 
 /**
- * Delay before the next check, after a non-final answer of a held read
- * (`heldMs`: from sending it to its answer, as the client measures it,
- * network included; `askedMs`: the `waitMs` it asked).
+ * Where polling (a check, then the next one a second after its answer)
+ * would send its checks: its "ticks". A wait without `pollMs` sends each
+ * of its checks on one of these ticks, never two on the same one, and
+ * asks the server to hold a check until a later tick: it then never sends
+ * more requests than polling in any stretch of time, and is never later
+ * to see a change (a held check sees it as it happens; the next one goes
+ * out with polling's next check).
  *
- * - Not waited (older server, cap reached): a second, exactly as before.
- * - Waited and held about as long as asked: at once. An honest server only
- *   answers "waited, still running" once `waitMs` has elapsed, so this
- *   never starts checks faster than one a second (`askedMs` >= 1 s).
- * - Otherwise (a server or proxy that says it waited but answers early,
- *   whatever the round trip): a second after the answer, as before.
- *   (`waitAll` re-asks sooner after an early answer that reports an
- *   execution ended, see `waitAllHeld`.)
+ * The ticks are `anchor + k * (1 s + rtt)`: `anchor`, the start of the
+ * call (polling's first check) or a second after a plain answer (each
+ * answer moves polling's rhythm); `rtt`, the round trip of a plain check
+ * (of a whole round in `waitAll`), unknown until one is measured.
  */
-const nextDelay = (
-  waited: boolean,
-  heldMs: number,
-  askedMs: number,
-): number => {
-  if (!waited) return POLL_MS;
-  if (askedMs > 0 && heldMs >= Math.max(POLL_MS, 0.9 * askedMs)) return 0;
-  return POLL_MS;
+interface Rhythm {
+  anchor: number;
+  /** The last tick a check went out for (none twice). */
+  last: number;
+  rtt: number | undefined;
+}
+const rhythmFrom = (start: number): Rhythm => ({
+  anchor: start,
+  last: start,
+  rtt: undefined,
+});
+const periodOf = (rhythm: Rhythm) => POLL_MS + (rhythm.rtt ?? 0);
+/** The first tick at or after `t` that no check went out for. */
+const tickFrom = (rhythm: Rhythm, t: number) => {
+  const period = periodOf(rhythm);
+  const from = Math.max(t, rhythm.last + 1);
+  const k = Math.max(0, Math.ceil((from - rhythm.anchor) / period));
+  return rhythm.anchor + k * period;
+};
+/** The last tick at or before `t`, `-Infinity` if none. */
+const tickBefore = (rhythm: Rhythm, t: number) =>
+  t < rhythm.anchor
+    ? -Infinity
+    : rhythm.anchor +
+      Math.floor((t - rhythm.anchor) / periodOf(rhythm)) * periodOf(rhythm);
+/**
+ * A plain answer at `now` to a check sent at `sentAt` for the tick `tick`
+ * (sent on it, or late for it): polling's check of that tick is answered
+ * a round trip after it, and polling sends its next a second after that.
+ */
+const answered = (
+  rhythm: Rhythm,
+  sentAt: number,
+  now: number,
+  tick = sentAt,
+) => {
+  rhythm.rtt = now - sentAt;
+  rhythm.anchor = tick + rhythm.rtt + POLL_MS;
+};
+
+/** The wait asked of the server, and the tick its answer is due on. */
+interface Plan {
+  readonly waitMs: number;
+  readonly tick: number | undefined;
+}
+/**
+ * The wait for a check sent at `sentAt` whose answer takes `rtt` to come
+ * back, at most `cap` (10 s, and the answer due by the deadline): the
+ * longest that ends `offset` after a tick (`tick`), if it is at least a
+ * second, else `cap` (no tick). `undefined`: under a second, a plain check.
+ */
+const planFor = (
+  rhythm: Rhythm,
+  sentAt: number,
+  rtt: number,
+  offset: number,
+  cap: number,
+): Plan | undefined => {
+  if (!(cap >= POLL_MS)) return undefined;
+  const cappedAt = Math.min(cap, MAX_HOLD_MS);
+  const tick = tickBefore(rhythm, sentAt + rtt + cappedAt - offset);
+  const waitMs = tick + offset - sentAt - rtt;
+  return tick > rhythm.last && waitMs >= POLL_MS
+    ? { waitMs, tick }
+    : { waitMs: cappedAt, tick: undefined };
 };
 
 /**
  * What a crash-restart of the service (or a gateway losing it) answers:
- * a held check that fails so gets one plain check before the wait fails.
- * Quotas (429) and every other 4xx are never retried.
+ * a held check that fails so gets one plain check before the wait fails
+ * (`recover`). Quotas (429) and every other 4xx are never retried.
  */
 const transient = (error: RequestError): boolean =>
   error instanceof NetworkError ||
   (error instanceof ApiError && [502, 503, 504].includes(error.status));
+
+const sleepUntil = (t: number) =>
+  Effect.suspend(() => {
+    const ms = t - Date.now();
+    return ms > 0 ? Effect.sleep(ms) : Effect.void;
+  });
 
 /** Builds the client service for a gateway URL and API key. */
 export const make = (config: ClientConfig): ZyrkClientService => {
@@ -350,15 +419,8 @@ export const make = (config: ClientConfig): ZyrkClientService => {
 
   const deadlineOf = (options: WaitOptions) =>
     options.timeoutMs === undefined ? Infinity : Date.now() + options.timeoutMs;
-  /**
-   * The wait asked of the server for a check starting now: never more than
-   * the time left; none in the last second (checked as before), `-1`.
-   */
-  const holdFor = (deadline: number) => {
-    const left = deadline - Date.now();
-    return left >= POLL_MS ? Math.min(MAX_HOLD_MS, left) : -1;
-  };
-  const waitQuery = (ms: number) => (ms >= 0 ? `?waitMs=${ms}` : "");
+  const waitQuery = (plan: Plan | undefined) =>
+    plan === undefined ? "" : `?waitMs=${plan.waitMs}`;
   /**
    * Runs a held check, interrupted (its request aborted) at the deadline:
    * `None` then. A check that holds nothing is never cut, as before.
@@ -372,37 +434,56 @@ export const make = (config: ClientConfig): ZyrkClientService => {
       ? check.pipe(Effect.timeoutOption(Math.max(0, deadline - Date.now())))
       : check.pipe(Effect.map(Option.some));
   /**
-   * A held check (open most of the time, unlike a poll) that fails as a
-   * restart of the service makes it fail does not fail the wait yet: a
-   * second after the failure (when a poll would have followed an answer,
-   * and the service had time to come back), `plain` runs once, at the
-   * deadline at the latest; its failure is the wait's. No request after
-   * the deadline: `None` if it is reached first. `failed` counts these in the
-   * wait: from the second on, the wait polls (held reads failing while
-   * plain ones work, as when the service refuses new connections).
+   * A held check (open most of the time, unlike a poll) that failed at
+   * `failedAt` as a restart of the service makes it fail does not fail the
+   * wait yet: `check` (a plain one) runs for polling's first check to reach
+   * the service after the failure (half a round trip `one` before
+   * `failedAt`; `offset` after its tick for polling's last reads of a
+   * round): then, or at once if that time has passed (polling's check got
+   * there before the client could know); the service had as long to come
+   * back as before polling's check, which it replaces. While the round
+   * trip is unknown, a second after the failure. If it fails too before a
+   * second has passed since the failure, once more a second after it;
+   * then its failure is the wait's. At the deadline at the latest, never
+   * after it: `None` if it is already reached. `tick`: the tick it was for.
    */
-  const survive = <A>(
-    check: Effect.Effect<Option.Option<A>, RequestError>,
-    held: boolean,
+  const recover = <A>(
+    rhythm: Rhythm,
+    failedAt: number,
     deadline: number,
-    plain: Effect.Effect<A, RequestError>,
-    failed: () => void,
-  ): Effect.Effect<Option.Option<A>, RequestError> =>
-    held
-      ? check.pipe(
-          Effect.catchIf(transient, () =>
-            Effect.suspend(() => {
-              failed();
-              const now = Date.now();
-              if (now >= deadline) return Effect.succeed(Option.none<A>());
-              return Effect.sleep(Math.min(POLL_MS, deadline - now)).pipe(
-                Effect.flatMap(() => plain),
-                Effect.map(Option.some),
-              );
-            }),
-          ),
-        )
-      : check;
+    check: Effect.Effect<A, RequestError>,
+    one: number | undefined = rhythm.rtt,
+    offset = 0,
+  ): Effect.Effect<
+    Option.Option<{ value: A; sentAt: number; tick: number | undefined }>,
+    RequestError
+  > =>
+    Effect.gen(function* () {
+      if (failedAt >= deadline) return Option.none();
+      const safe = failedAt + POLL_MS;
+      const due =
+        one === undefined
+          ? undefined
+          : tickFrom(rhythm, failedAt - one - offset);
+      const at = Math.min(
+        due === undefined ? safe : Math.max(due + offset, failedAt),
+        deadline,
+      );
+      const tick = due !== undefined && due < deadline ? due : undefined;
+      yield* sleepUntil(at);
+      rhythm.last = Math.max(rhythm.last, tick ?? at);
+      const sentAt = Date.now();
+      const first = yield* Effect.result(check);
+      if (Result.isSuccess(first))
+        return Option.some({ value: first.success, sentAt, tick });
+      if (!transient(first.failure) || sentAt >= safe || Date.now() >= deadline)
+        return yield* Effect.fail(first.failure);
+      yield* sleepUntil(Math.min(safe, deadline));
+      const again = Date.now();
+      rhythm.last = Math.max(rhythm.last, again);
+      const value = yield* check;
+      return Option.some({ value, sentAt: again, tick: undefined });
+    });
 
   /** Repeats `check` every `pollMs` until it returns `Some` or `timeoutMs` elapses. */
   const poll = <A, E>(
@@ -477,63 +558,168 @@ export const make = (config: ClientConfig): ZyrkClientService => {
     );
 
   /**
-   * Without `pollMs`: each check asks the server to hold it until the
-   * execution is final or continued (`waitMs`). A server that does not
-   * say it waited is checked once a second, as before.
+   * Without `pollMs`: each check goes out on a tick of polling's rhythm
+   * (`Rhythm`) and asks the server to hold it until the execution is final
+   * or continued, at most until a later tick (`waitMs`, at most 10 s, the
+   * answer due by the deadline; under a second left, a plain check):
+   *
+   * - held to its end: the next check goes out on that tick, at once;
+   * - answered without the wait (older server, cap reached): on polling's
+   *   next tick, a second after the answer, exactly as polling;
+   * - answered early but said held (a server or proxy that does not hold):
+   *   a second after the answer, as polling;
+   * - continued: the next hop is read at once if the hop had continued
+   *   before the read reached the server (polling's check would have
+   *   followed it as well); if it continued while held, when polling's
+   *   first check to reach the server after that reads it (that check's
+   *   tick, plus a round trip): polling's checks and these then read the
+   *   same hops, as long as each other;
+   * - failed as a restart makes it fail: `recover`. Two such failures with
+   *   no held check answered in between (held reads failing while plain
+   *   ones work): plain checks on polling's ticks for the rest of the wait.
+   *
+   * The deadline gets one plain check, as polling's last. `latest`: the
+   * last record read (none: the deadline passed before any answer).
    */
+  const holdOne = (
+    id: string,
+    cursor: Cursor,
+    options: WaitOptions,
+  ): Effect.Effect<{ latest: JobResult | undefined }, RequestError> =>
+    Effect.gen(function* () {
+      const start = Date.now();
+      const deadline = deadlineOf(options);
+      const rhythm = rhythmFrom(start);
+      const plain = followWith(id, cursor, () => "");
+      let failures = 0;
+      let polling = false;
+      let at = start;
+      // The tick this read belongs to (none: off polling's rhythm).
+      let tick: number | undefined = start;
+      // The read sent last: when, and the wait it asked.
+      let sentAt = start;
+      let plan: Plan | undefined;
+      const planNow = () => {
+        sentAt = Date.now();
+        const rtt = rhythm.rtt ?? 0;
+        plan = polling
+          ? undefined
+          : planFor(rhythm, sentAt, rtt, 0, deadline - sentAt - rtt);
+      };
+      for (;;) {
+        yield* sleepUntil(at);
+        if (tick !== undefined) rhythm.last = Math.max(rhythm.last, tick);
+        planNow();
+        const held = plan !== undefined;
+        const read = Effect.suspend(() =>
+          executionAt(cursor.current, waitQuery(plan)),
+        );
+        const tried = yield* Effect.result(guarded(read, held, deadline));
+        let result: JobResult;
+        let now: number;
+        if (Result.isFailure(tried)) {
+          if (!held || !transient(tried.failure))
+            return yield* Effect.fail(tried.failure);
+          if (++failures >= 2) polling = true;
+          const recovered = yield* recover(rhythm, Date.now(), deadline, plain);
+          if (Option.isNone(recovered)) return { latest: undefined };
+          const { value, sentAt: s, tick: due } = recovered.value;
+          now = Date.now();
+          result = value.result;
+          if (due !== undefined) answered(rhythm, s, now, due);
+          else if (rhythm.rtt === undefined) rhythm.rtt = now - s;
+          // Sent late for its tick: the next may go as late for its own.
+          const lag = due === undefined ? 0 : s - due;
+          tick = tickFrom(rhythm, now - lag);
+          at = Math.max(tick, now);
+        } else if (Option.isNone(tried.success)) {
+          // Cut at the deadline (answered later than due): polling's last
+          // check, at the deadline.
+          const { result: last } = yield* plain;
+          return { latest: last };
+        } else {
+          const { job, waited } = tried.success.value;
+          now = Date.now();
+          const asked = plan?.waitMs ?? 0;
+          const heldMs = now - sentAt;
+          const full = asked > 0 && heldMs >= Math.max(POLL_MS, 0.9 * asked);
+          if (job.status === "continued" && cursor.hops < 10_000) {
+            cursor.current = job.nextExecutionId;
+            cursor.hops++;
+            if (!waited || heldMs <= (rhythm.rtt ?? 0) + FOLLOW_SLACK_MS) {
+              // Continued before the read arrived: followed at once, as
+              // polling's check follows it (its next goes a second after
+              // that read's answer).
+              if (tick !== undefined) {
+                if (!waited) rhythm.rtt = heldMs;
+                rhythm.anchor = now + (rhythm.rtt ?? 0) + POLL_MS;
+              }
+              at = now;
+            } else {
+              // Polling's first check to reach the server after it (half a
+              // round trip ago) reads it, and the next hop a round trip
+              // after that check left.
+              failures = 0;
+              const rtt = rhythm.rtt ?? 0;
+              tick = tickFrom(rhythm, now - rtt);
+              at = tick + rtt;
+              rhythm.anchor = at + rtt + POLL_MS;
+            }
+            if (at >= deadline) {
+              at = deadline;
+              tick = undefined;
+            }
+            continue;
+          }
+          result = { ...toJobResult(job), id };
+          if (!waited) {
+            if (tick !== undefined) answered(rhythm, sentAt, now);
+            else if (rhythm.rtt === undefined) rhythm.rtt = heldMs;
+            tick = at = tickFrom(rhythm, now);
+          } else if (!full) {
+            // Said held, answered early (a server or proxy that does not
+            // hold): polling's next check would go a second after it.
+            rhythm.anchor = now + POLL_MS;
+            tick = at = rhythm.anchor;
+          } else {
+            failures = 0;
+            if (rhythm.rtt === undefined) {
+              rhythm.rtt = Math.max(0, heldMs - asked);
+              tick = at = tickFrom(rhythm, now);
+            } else if (plan?.tick !== undefined) {
+              tick = plan.tick;
+              at = Math.max(now, plan.tick);
+            } else tick = at = tickFrom(rhythm, now);
+          }
+        }
+        if (isFinal(result) || now >= deadline) return { latest: result };
+        if (at >= deadline) {
+          at = deadline;
+          tick = undefined;
+        }
+      }
+    });
+
+  /** Without `pollMs`: `holdOne`, then the outcome. */
   const waitHeld = (
     id: string,
     cursor: Cursor,
     options: WaitOptions,
-  ): Effect.Effect<Json, WaitError> => {
-    const deadline = deadlineOf(options);
-    // Held checks that failed (`survive`); from the second on, polling.
-    let failures = 0;
-    const step: Effect.Effect<Json, WaitError> = Effect.suspend(() => {
-      const sentAt = Date.now();
-      const polling = failures >= 2;
-      const asked = polling ? 0 : Math.max(0, holdFor(deadline));
-      const held = asked > 0;
-      const check = followWith(id, cursor, () =>
-        polling ? "" : waitQuery(holdFor(deadline)),
-      );
-      const plain = followWith(id, cursor, () => "");
-      return survive(
-        guarded(check, held, deadline),
-        held,
-        deadline,
-        plain,
-        () => failures++,
-      ).pipe(
-        Effect.flatMap(
-          Option.match({
-            onNone: () => timedOut(id, options),
-            onSome: ({ result, waited }) =>
-              outcome(id, result).pipe(
-                Effect.flatMap(
-                  Option.match({
-                    onSome: (value) => Effect.succeed(value),
-                    onNone: () => {
-                      const now = Date.now();
-                      const left = deadline - now;
-                      if (left <= 0) return timedOut(id, options);
-                      const delay = Math.min(
-                        nextDelay(waited, now - sentAt, asked),
-                        left,
-                      );
-                      return delay > 0
-                        ? Effect.sleep(delay).pipe(Effect.flatMap(() => step))
-                        : step;
-                    },
-                  }),
-                ),
+  ): Effect.Effect<Json, WaitError> =>
+    holdOne(id, cursor, options).pipe(
+      Effect.flatMap(({ latest }) =>
+        latest === undefined
+          ? timedOut(id, options)
+          : outcome(id, latest).pipe(
+              Effect.flatMap(
+                Option.match({
+                  onSome: Effect.succeed,
+                  onNone: () => timedOut(id, options),
+                }),
               ),
-          }),
-        ),
-      );
-    });
-    return step;
-  };
+            ),
+      ),
+    );
 
   // Every id is read again on every round, finished ones included: the
   // statuses returned are those of the last round (a result acknowledged
@@ -568,35 +754,57 @@ export const make = (config: ClientConfig): ZyrkClientService => {
 
   /**
    * Without `pollMs`. The statuses returned are still those of the last
-   * round, every id (finished ones included) read in it; a round is one of:
+   * round, every id (finished ones included) read in it. One id: as `wait`
+   * (`holdOne`). Otherwise each check goes out on a tick of polling's
+   * rhythm of rounds (`Rhythm`, its round trip that of a whole round):
    *
    * - `probe` (first, and as long as the server does not support waiting):
-   *   today's round, each read carrying `waitMs=0` (holds nothing; a server
-   *   that supports waiting says so); then one a second after it, as before.
+   *   polling's round, each read carrying `waitMs=0` (holds nothing; a
+   *   server that supports waiting says so).
    * - `multi`: `POST executions/wait` with the current hop of every entry
    *   (at most 100 ids a request, chunks run together), held by the server
-   *   until one still running settles; at most until a second before the
-   *   deadline, the last read being a plain one at the deadline (as before).
-   *   The first goes out when today's second round would have (one request
-   *   instead of one per id). A hop that continued is followed at once (as
-   *   a round followed it), and before returning (deadline, all final).
-   * - `single` (one id): today's round, its read held as in `wait`.
-   * - `rounds`: today's round, if the multi-id route turned out missing,
-   *   or after a second held round failed (`survive`).
+   *   until one still running settles, at most until a later tick (answer
+   *   due by the deadline). It goes out when polling's round sends its last
+   *   reads (`offset` after the tick), so it sees what that round sees.
+   *   Held to its end: the next goes out at once; answered without the
+   *   wait (cap): on the next tick; early, an execution ended or a hop
+   *   continued: at once (a continued hop is followed, as a round follows
+   *   it) unless that would be more requests than polling's so far, else
+   *   on the next tick. The deadline gets one more read.
+   * - `rounds`: polling's round, if the multi-id route turned out missing,
+   *   or after two held checks failed with none answered in between.
    *
-   * A held round that fails as a restart of the service makes it fail gets
-   * one plain round, as `wait` does (`survive`).
+   * A held check that fails as a restart makes it fail: `recover`, with a
+   * plain round. Before returning, entries whose record predates their
+   * current hop are read at it (`fresh`), as polling's last round read
+   * them.
    */
   const waitAllHeld = (
     ids: readonly string[],
     options: WaitOptions,
   ): Effect.Effect<JobResult[], RequestError> =>
     Effect.suspend(() => {
+      if (ids.length === 1) {
+        const id = ids[0]!;
+        const cursor = cursorAt(id);
+        return holdOne(id, cursor, options).pipe(
+          Effect.flatMap(({ latest }) =>
+            latest === undefined ? follow(id, cursor) : Effect.succeed(latest),
+          ),
+          Effect.map((r) => [r]),
+        );
+      }
+      return waitMany(ids, options);
+    });
+
+  const waitMany = (
+    ids: readonly string[],
+    options: WaitOptions,
+  ): Effect.Effect<JobResult[], RequestError> =>
+    Effect.gen(function* () {
+      const start = Date.now();
       const deadline = deadlineOf(options);
-      const startedAt = Date.now();
-      /** To the next whole second since the first round started. */
-      const untilTick = (now: number) =>
-        (POLL_MS - ((now - startedAt) % POLL_MS)) % POLL_MS;
+      const rhythm = rhythmFrom(start);
       const latest = new Map<string, JobResult>();
       // `readAt`: the hop whose record `latest` holds for this entry; a
       // cursor moved past it (a continued hop of a multi-id answer, a
@@ -609,35 +817,68 @@ export const make = (config: ClientConfig): ZyrkClientService => {
         latest.set(entry.id, r);
         entry.readAt = entry.cursor.current;
       };
-      let mode: "probe" | "multi" | "single" | "rounds" =
-        ids.length === 1 ? "single" : "probe";
-      // Held rounds that failed (`survive`); from the second on, `rounds`.
-      let failures = 0;
+      // Requests sent (hops not counted), and polling's by `t` at least:
+      // its first reads, then `ids.length` a round, spread over it (its
+      // reads go out early in the round).
+      let sent = 0;
+      const pollingSent = (t: number) =>
+        Math.max(
+          Math.min(ids.length, 8),
+          (ids.length * (t - start)) / periodOf(rhythm),
+        );
+      // One read's round trip (the quickest of a round).
+      let rtt1: number | undefined;
+      /**
+       * How long polling's round lasts: its reads, 8 at a time in order,
+       * each entry `1 + walks[j]` reads in a row (the hops it follows).
+       */
+      const pool = (walks?: readonly number[]) => {
+        const slots: number[] = Array(Math.min(8, entries.length)).fill(0);
+        const starts = entries.map((_, j) => {
+          const i = slots.indexOf(Math.min(...slots));
+          const startsAt = slots[i]!;
+          slots[i] = startsAt + (1 + (walks?.[j] ?? 0)) * (rtt1 ?? 0);
+          return startsAt;
+        });
+        return { starts, length: Math.max(0, ...slots) };
+      };
+      const roundTime = (walks?: readonly number[]) => pool(walks).length;
+      /** A round read every entry: polling's next a second after its end. */
+      const roundEnded = (sentAt: number, now: number, tick = sentAt) => {
+        answered(rhythm, sentAt, now, tick);
+        rhythm.rtt = roundTime();
+      };
+      // Polling's last reads of a round go out this long after it starts.
+      const offsetOf = () => Math.max(0, (rhythm.rtt ?? 0) - (rtt1 ?? 0));
 
-      type Round = { waited: boolean; advanced: boolean; progressed: boolean };
-      const round = (
-        list: readonly Entry[],
-        query: () => string,
-      ): Effect.Effect<Round, RequestError> =>
-        Effect.forEach(
-          list,
-          (entry) =>
-            followWith(entry.id, entry.cursor, query).pipe(
-              Effect.tap((r) => Effect.sync(() => seen(entry, r.result))),
-              Effect.map((r) => r.waited),
-            ),
-          { concurrency: 8 },
-        ).pipe(
-          Effect.map((waited) => ({
-            waited: waited.some((w) => w),
-            advanced: false,
-            progressed: false,
-          })),
+      const round = (list: readonly Entry[], query: () => string) =>
+        Effect.suspend(() => {
+          sent += list.length;
+          return Effect.forEach(
+            list,
+            (entry) =>
+              Effect.suspend(() => {
+                const t = Date.now();
+                return followWith(entry.id, entry.cursor, query).pipe(
+                  Effect.tap((r) => Effect.sync(() => seen(entry, r.result))),
+                  Effect.map((r) => ({
+                    waited: r.waited,
+                    took: Date.now() - t,
+                  })),
+                );
+              }),
+            { concurrency: 8 },
+          );
+        }).pipe(
+          Effect.map((reads) => {
+            for (const r of reads) rtt1 = Math.min(rtt1 ?? Infinity, r.took);
+            return reads.some((r) => r.waited);
+          }),
         );
       const plainRound = () => round(entries, () => "");
       /**
        * The statuses to return: entries whose record is stale are read at
-       * their current hop first, plainly, as today's last round read them.
+       * their current hop first, plainly, as polling's last round read them.
        */
       const fresh = Effect.suspend(() => {
         const stale = entries.filter((e) => e.readAt !== e.cursor.current);
@@ -646,11 +887,22 @@ export const make = (config: ClientConfig): ZyrkClientService => {
           : round(stale, () => "").pipe(Effect.map(snapshot));
       });
 
-      const multi = (waitMs: number): Effect.Effect<Round, RequestError> => {
+      type Multi = {
+        waited: boolean;
+        advanced: boolean;
+        progressed: boolean;
+        /** Per entry: 1 if its hop continued (followed). */
+        walks: number[];
+      };
+      /** `null`: the route itself is missing (an older server). */
+      const multi = (
+        waitMs: number,
+      ): Effect.Effect<Multi | null, RequestError> => {
         const distinct = [...new Set(entries.map((e) => e.cursor.current))];
         const chunks: string[][] = [];
         for (let i = 0; i < distinct.length; i += MAX_WAIT_IDS)
           chunks.push(distinct.slice(i, i + MAX_WAIT_IDS));
+        sent += chunks.length;
         return Effect.forEach(
           chunks,
           (chunk) =>
@@ -659,25 +911,22 @@ export const make = (config: ClientConfig): ZyrkClientService => {
             ),
           { concurrency: 8 },
         ).pipe(
-          // The route itself is missing (not an unknown id: that is a
-          // record of the answer): today's round, now and from then on.
+          // Not an unknown id: that is a record of the answer.
           Effect.catchIf(
             (e): e is ApiError =>
               e instanceof ApiError && [400, 404, 405].includes(e.status),
             () => Effect.succeed(null),
           ),
           Effect.flatMap((answers) => {
-            if (answers === null) {
-              mode = "rounds";
-              return plainRound();
-            }
+            if (answers === null) return Effect.succeed(null);
             const records = new Map<string, Job | ApiError>();
             for (const answer of answers)
               for (const [id, record] of answer.records)
                 records.set(id, record);
             let advanced = false;
             let progressed = false;
-            for (const entry of entries) {
+            const walks = entries.map(() => 0);
+            for (const [j, entry] of entries.entries()) {
               const { cursor } = entry;
               const record = records.get(cursor.current)!;
               if (record instanceof ApiError) return Effect.fail(record);
@@ -685,6 +934,7 @@ export const make = (config: ClientConfig): ZyrkClientService => {
                 cursor.current = record.nextExecutionId;
                 cursor.hops++;
                 advanced = true;
+                walks[j] = 1;
               } else {
                 const r = { ...toJobResult(record), id: entry.id };
                 const before = latest.get(entry.id);
@@ -697,88 +947,204 @@ export const make = (config: ClientConfig): ZyrkClientService => {
               waited: answers.every((a) => a.waited),
               advanced,
               progressed,
+              walks,
             });
           }),
         );
       };
 
-      const step: Effect.Effect<JobResult[], RequestError> = Effect.suspend(
-        () => {
-          const sentAt = Date.now();
-          const left = deadline - sentAt;
-          let asked = 0;
-          let check: Effect.Effect<Round, RequestError>;
-          switch (mode) {
-            case "multi": {
-              // Ends a second before the deadline: the last read is a plain
-              // one at the deadline, as the last round was.
-              asked =
-                left === Infinity
-                  ? MAX_HOLD_MS
-                  : left - POLL_MS >= POLL_MS
-                    ? Math.min(MAX_HOLD_MS, left - POLL_MS)
-                    : 0;
-              check = multi(asked);
-              break;
-            }
-            case "single":
-              asked = Math.max(0, holdFor(deadline));
-              check = round(entries, () => waitQuery(holdFor(deadline)));
-              break;
-            case "probe":
-              check = round(entries, () => "?waitMs=0");
-              break;
-            case "rounds":
-              check = plainRound();
-              break;
-          }
-          const held = asked > 0;
-          return survive(
-            guarded(check, held, deadline),
-            held,
-            deadline,
-            plainRound(),
-            () => {
-              if (++failures >= 2) mode = "rounds";
-            },
-          ).pipe(
-            Effect.flatMap(
-              Option.match({
-                // Cut at the deadline: entries not read at their current
-                // hop (none read yet: one id, timeout under 10 s) get one
-                // plain read, as the last round was.
-                onNone: () => fresh,
-                onSome: (r): Effect.Effect<JobResult[], RequestError> => {
-                  if (!r.advanced && allFinal()) return fresh;
-                  const now = Date.now();
-                  if (deadline - now <= 0) return fresh;
-                  let delay: number;
-                  if (mode === "probe") {
-                    // A second after the first round, as the second round
-                    // went out: then one request instead of one per id.
-                    if (r.waited) mode = "multi";
-                    delay = POLL_MS;
-                  } else if (r.advanced) delay = 0;
-                  else if (mode === "multi" || mode === "single") {
-                    delay = nextDelay(r.waited, now - sentAt, asked);
-                    // Answered early because an execution ended: the next
-                    // check goes out at the next second of the first
-                    // round's rhythm, when a round would have read the
-                    // others (never later, at most one a second).
-                    if (r.waited && r.progressed)
-                      delay = Math.min(delay, untilTick(now));
-                  } else delay = POLL_MS;
-                  delay = Math.min(delay, deadline - now);
-                  return delay > 0
-                    ? Effect.sleep(delay).pipe(Effect.flatMap(() => step))
-                    : step;
-                },
-              }),
-            ),
+      if (ids.length === 0) return [];
+      let mode: "probe" | "multi" | "rounds" = "probe";
+      // Held checks failed with none answered since; from the second on,
+      // `rounds`.
+      let failures = 0;
+      let at = start;
+      let tick: number | undefined = start;
+      // The last held check was answered without the wait (cap reached):
+      // the next goes out `offsetOf()` after its tick.
+      let capped = false;
+      // The tick the last check went out for; whether this check is for
+      // it (sent on it, or following the hops its answer continued into).
+      let current = start;
+      let onRound = true;
+      let following = false;
+      // The hops polling's round of `current` follows, per entry (those
+      // seen continued for it), and those of the next round.
+      let roundWalks: number[] = entries.map(() => 0);
+      let nextWalks: number[] | undefined;
+      for (;;) {
+        yield* sleepUntil(at);
+        if (tick !== undefined) {
+          rhythm.last = current = tick;
+          roundWalks = nextWalks ?? entries.map(() => 0);
+          nextWalks = undefined;
+        }
+        onRound = tick !== undefined || (following && onRound);
+        following = false;
+        const checkAt = Date.now();
+        const offset = capped ? offsetOf() : 0;
+        let now: number;
+        if (mode !== "multi") {
+          const waited = yield* round(
+            entries,
+            mode === "probe" ? () => "?waitMs=0" : () => "",
           );
-        },
-      );
-      return step;
+          now = Date.now();
+          if (tick !== undefined) roundEnded(checkAt, now);
+          if (mode === "probe" && waited) mode = "multi";
+          if (allFinal() || now >= deadline) return yield* fresh;
+          tick = tickFrom(rhythm, now);
+          at = tick;
+        } else {
+          const one = rtt1 ?? 0;
+          const plan = planFor(
+            rhythm,
+            checkAt,
+            one,
+            offset,
+            deadline - checkAt - one,
+          );
+          const tried = yield* Effect.result(
+            guarded(multi(plan?.waitMs ?? 0), plan !== undefined, deadline),
+          );
+          now = Date.now();
+          if (Result.isFailure(tried)) {
+            if (plan === undefined || !transient(tried.failure))
+              return yield* Effect.fail(tried.failure);
+            if (++failures >= 2) mode = "rounds";
+            // The plain check: one `POST` that holds nothing (an ordinary
+            // request, as a plain read is), sent when polling's round sends
+            // its last reads.
+            const late = offsetOf();
+            const recovered = yield* recover(
+              rhythm,
+              now,
+              deadline,
+              multi(0),
+              one,
+              late,
+            );
+            if (Option.isNone(recovered)) return yield* fresh;
+            now = Date.now();
+            const { value: r, sentAt, tick: due } = recovered.value;
+            if (r === null) {
+              // The route is gone (a rollback): polling's rounds.
+              mode = "rounds";
+              yield* plainRound();
+              now = Date.now();
+            }
+            if (due !== undefined) rhythm.anchor = due + roundTime() + POLL_MS;
+            if ((r === null || !r.advanced) && allFinal()) return yield* fresh;
+            if (now >= deadline) return yield* fresh;
+            if (r !== null && r.advanced) {
+              // Followed at once, as polling's round follows them.
+              tick = undefined;
+              at = now;
+              following = due !== undefined;
+            } else {
+              // Sent late for its tick: the next may go as late.
+              const lag = due === undefined ? 0 : sentAt - (due + late);
+              tick = tickFrom(rhythm, now - lag);
+              at = Math.max(tick, now);
+            }
+          } else if (Option.isNone(tried.success)) {
+            // Cut at the deadline (answered later than due): one more read.
+            yield* multi(0);
+            return yield* fresh;
+          } else if (tried.success.value === null) {
+            // The route is missing: polling's rounds, now and from then on.
+            mode = "rounds";
+            yield* plainRound();
+            const end = Date.now();
+            roundEnded(now, end);
+            if (allFinal() || end >= deadline) return yield* fresh;
+            tick = tickFrom(rhythm, end);
+            at = tick;
+          } else {
+            const r = tried.success.value;
+            if (!r.advanced && allFinal()) return yield* fresh;
+            if (now >= deadline) return yield* fresh;
+            const asked = plan?.waitMs ?? 0;
+            const heldMs = now - checkAt;
+            const full =
+              r.waited && asked > 0 && heldMs >= Math.max(POLL_MS, 0.9 * asked);
+            if (full || (r.waited && (r.progressed || r.advanced)))
+              failures = 0;
+            capped = !r.waited;
+            const after = capped ? offsetOf() : 0;
+            // A hop that continued while held (not before the check
+            // reached the server).
+            const walked =
+              r.advanced && r.waited && heldMs > one + FOLLOW_SLACK_MS;
+            if (onRound && !walked)
+              r.walks.forEach((w, j) => (roundWalks[j]! += w));
+            // Capped before polling's round sent its last reads: once more
+            // for that round, then.
+            const last = current + Math.max(0, roundTime(roundWalks) - one);
+            const again: boolean =
+              capped && onRound && !r.advanced && last > now;
+            // Capped, the hops followed: this was polling's round, whose
+            // next goes a second after its end.
+            if (capped && onRound && !r.advanced && !again)
+              rhythm.anchor = now + POLL_MS;
+            const next: number = again ? current : tickFrom(rhythm, now);
+            const nextAt = again ? last : next + after;
+            // Up to 8 ids, a hop that continued while held is followed
+            // when polling's first round to reach the server after it does
+            // (its last reads, those hops included, `roundTime` after its
+            // start). Beyond, at once, polling's rounds modelled.
+            if (walked && entries.length > 8) {
+              // Followed at once; polling follows them in the round whose
+              // read of the entry reaches the server after it continued.
+              const { starts } = pool(roundWalks);
+              r.walks.forEach((w, j) => {
+                if (w === 0) return;
+                if (current + starts[j]! + one >= now) roundWalks[j]! += w;
+                else (nextWalks ??= entries.map(() => 0))[j]! += w;
+              });
+              rhythm.anchor = current + roundTime(roundWalks) + POLL_MS;
+            }
+            if (walked && entries.length <= 8) {
+              const length = roundTime(r.walks);
+              tick = tickFrom(rhythm, now - one);
+              at = tick + Math.max(0, length - one);
+              rhythm.anchor = tick + length + POLL_MS;
+              nextWalks = r.walks;
+            } else if (
+              // A hop that had continued before the check reached the
+              // server or an execution ended (followed at once, as a
+              // round would), or held to its end before polling's next
+              // round (rounds longer than 10 s): at once, unless more
+              // requests than polling's so far.
+              r.advanced ||
+              (r.waited && r.progressed) ||
+              (full && plan?.tick === undefined)
+            ) {
+              if (r.advanced && onRound && r.waited && !walked)
+                rhythm.anchor = now + one + POLL_MS;
+              const chunks = Math.ceil(entries.length / MAX_WAIT_IDS);
+              if (sent + chunks <= pollingSent(now)) {
+                tick = undefined;
+                at = now;
+                following = r.advanced;
+              } else {
+                tick = next;
+                at = nextAt;
+              }
+            } else if (full && plan?.tick !== undefined) {
+              tick = plan.tick;
+              at = Math.max(now, plan.tick + offset);
+            } else {
+              tick = next;
+              at = nextAt;
+            }
+          }
+        }
+        if (at >= deadline) {
+          at = deadline;
+          tick = undefined;
+        }
+      }
     });
 
   /** The records of a `POST executions/wait` answer, by id. */
