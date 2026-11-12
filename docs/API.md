@@ -214,7 +214,9 @@ page), `retentionHorizonMs`, `sealedUntilMs`, `workCost` (`hoursPrepared` et
 ses lignes, triées, dans des fichiers zstd temporaires
 (`$TOKEN_API_REPLAY_DIR`, défaut le répertoire temporaire,
 `token-api-replay-<pid>/`) ; la fenêtre `[since_ms, until_ms)` est filtrée à
-la fusion sur `time.ms`. Préparer une heure de tous les tokens prend des
+la fusion sur `time.ms`. Les blocs d'une heure sont localisés en une requête
+et lus par groupes de 2 Mo ; l'instantané de l'index est relâché une fois
+la lecture planifiée. Préparer une heure de tous les tokens prend des
 minutes : cela se fait uniquement sur un pool dédié, hors des threads HTTP.
 Une requête n'attend jamais :
 

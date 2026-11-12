@@ -989,19 +989,10 @@ fn page(
         "workCost":{"blocksRead":s.blocks_read,"journalFramesDecoded":frames_read,"walletFileHours":s.wallet_file_hours,"walletFramesRead":s.wallet_frames_read}}),
     )
 }
-/// Every operation and pool event of one sealed hour file for a replay, of
-/// the listed tokens (`None`: every token), whatever its timestamp (the
-/// replay filters its window when merging), handed to `sink` with its page
-/// key, block by block (unsorted). Returns whether the hour has a current
-/// `order.t2` (keys in chain order; provider order otherwise) and the
-/// operations rejected by normalization.
-pub(super) fn replay_hour(
-    s: &mut Store,
-    hour: i64,
-    mints: Option<&HashSet<String>>,
-    sink: &mut dyn FnMut(PageKey, Value) -> Result<()>,
-) -> Result<(bool, u64)> {
-    let blocks: BTreeSet<u32> = match mints {
+/// Blocks of one sealed hour a replay reads: the postings of the listed
+/// tokens (`None`: every block).
+fn replay_blocks(s: &Store, hour: i64, mints: Option<&HashSet<String>>) -> Result<BTreeSet<u32>> {
+    Ok(match mints {
         Some(set) => {
             // The postings of this hour (its own day range).
             let mut b = BTreeSet::new();
@@ -1021,16 +1012,18 @@ pub(super) fn replay_hour(
                 })?;
             (0..n).collect()
         }
-    };
-    let (since, until) = (i64::MIN, i64::MAX);
+    })
+}
+
+fn replay_scan<'a>(s: &Store, hour: i64, mints: Option<&'a HashSet<String>>) -> Result<Scan<'a>> {
     let order = HourOrder::open(s, hour)?;
     let ordered = order.is_some();
-    let mut scan = Scan {
+    Ok(Scan {
         key: "",
         wallet: false,
         buys: false,
-        since,
-        until,
+        since: i64::MIN,
+        until: i64::MAX,
         after: None,
         order,
         tx: HourTx::open(s, hour)?,
@@ -1041,7 +1034,61 @@ pub(super) fn replay_hour(
         trades: Vec::new(),
         replay: true,
         mints,
+    })
+}
+
+/// Every operation and pool event of one sealed hour file for a replay, of
+/// the listed tokens (`None`: every token), whatever its timestamp (the
+/// replay filters its window when merging), handed to `sink` with its page
+/// key, block by block (unsorted). Returns whether the hour has a current
+/// `order.t2` (keys in chain order; provider order otherwise) and the
+/// operations rejected by normalization.
+///
+/// The hour is planned first (postings, `order.t2`, `tx.t2`, block
+/// locations in one query, files opened), then `s`'s read snapshot ends:
+/// what is read after is the planned files, whatever the index becomes.
+/// Blocks are read in bounded groups ([`Store::read_blocks`]).
+pub(super) fn replay_hour(
+    s: &mut Store,
+    hour: i64,
+    mints: Option<&HashSet<String>>,
+    sink: &mut dyn FnMut(PageKey, Value) -> Result<()>,
+) -> Result<(bool, u64)> {
+    let blocks: Vec<u32> = replay_blocks(s, hour, mints)?.into_iter().collect();
+    let files = match blocks.is_empty() {
+        true => None,
+        false => Some(s.hour_blocks(hour)?),
     };
+    let mut scan = replay_scan(s, hour, mints)?;
+    s.end_snapshot()?;
+    let ordered = scan.order.is_some();
+    let mut selected = BTreeMap::new();
+    if let Some(files) = &files {
+        s.read_blocks(files, &blocks, &mut |block, rows| {
+            for (pos, row) in rows.iter().enumerate() {
+                scan.row(row, hour, (block, pos as u32), &mut selected)?;
+            }
+            for (k, v) in std::mem::take(&mut selected) {
+                sink(k, v)?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok((ordered, scan.skipped))
+}
+
+/// [`replay_hour`] reading as before: one query and one read per block, the
+/// snapshot held. Kept to check the grouped reads against (tests,
+/// `replay_prep` and `replay_cost` examples).
+pub(super) fn replay_hour_legacy(
+    s: &mut Store,
+    hour: i64,
+    mints: Option<&HashSet<String>>,
+    sink: &mut dyn FnMut(PageKey, Value) -> Result<()>,
+) -> Result<(bool, u64)> {
+    let blocks = replay_blocks(s, hour, mints)?;
+    let mut scan = replay_scan(s, hour, mints)?;
+    let ordered = scan.order.is_some();
     let mut selected = BTreeMap::new();
     for block in blocks {
         for (pos, row) in s.block(hour, block)?.1.iter().enumerate() {

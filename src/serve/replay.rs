@@ -10,8 +10,10 @@
 //! window: one pass over its blocks (every block for every token, the
 //! postings otherwise) writes sorted runs of items (`key\ttime\tjson` lines)
 //! to compressed temporary files; pages then merge the runs from a cursor,
-//! reading a few frames each and keeping the window by item time. Memory
-//! stays bounded by one run under construction ([`RUN_ITEMS`] items);
+//! reading a few frames each and keeping the window by item time. Blocks are
+//! located in one query and read in bounded groups, after which the
+//! preparation no longer holds the index snapshot. Memory stays bounded by
+//! one run under construction ([`RUN_ITEMS`] items) and one group of blocks;
 //! [`cache_hours`] prepared hours are kept (files deleted once evicted and no
 //! longer read).
 //!
@@ -69,6 +71,12 @@ pub static PREPARE_DELAY_MS: AtomicU64 = AtomicU64::new(0);
 /// Test hook: items per run instead of [`RUN_ITEMS`] (0: default).
 #[doc(hidden)]
 pub static TEST_RUN_ITEMS: AtomicUsize = AtomicUsize::new(0);
+/// Test hook: hours are read as before grouped reads (one query and one
+/// read per block, the index snapshot held), under keys of their own: the
+/// pages of both ways can be compared in one process. The items prepared
+/// are the same; only the reads differ.
+#[doc(hidden)]
+pub static LEGACY_PREPARE: AtomicBool = AtomicBool::new(false);
 
 fn env_usize(name: &str, default: usize) -> usize {
     std::env::var(name)
@@ -126,6 +134,22 @@ pub fn prepare_count(store: &Path) -> u64 {
     pool().lock().prepares.get(store).copied().unwrap_or(0)
 }
 
+/// Cache keys of a store's hours, queued, building, ready or failed, sorted
+/// (test visible).
+#[doc(hidden)]
+pub fn hour_ids(store: &Path) -> Vec<String> {
+    let prefix = format!("{}|", store.display());
+    let mut v: Vec<String> = pool()
+        .lock()
+        .hours
+        .keys()
+        .filter(|k| k.starts_with(&prefix))
+        .cloned()
+        .collect();
+    v.sort();
+    v
+}
+
 struct Frame {
     first: PageKey,
     offset: u64,
@@ -147,6 +171,8 @@ pub struct Prepared {
     pub bytes: u64,
     pub build_ms: f64,
     pub blocks_read: u64,
+    /// Block and signature reads issued.
+    pub block_preads: u64,
     runs: Vec<Run>,
     paths: Vec<PathBuf>,
     /// A page already reported its preparation cost.
@@ -179,6 +205,8 @@ struct HourJob {
     hour: i64,
     generation: String,
     mints: Option<Arc<HashSet<String>>>,
+    /// [`LEGACY_PREPARE`] when queued.
+    legacy: bool,
 }
 
 struct PriceJob {
@@ -496,7 +524,7 @@ impl Pool {
             std::thread::sleep(Duration::from_millis(delay));
         }
         let start = Instant::now();
-        let blocks_before = s.blocks_read;
+        let (blocks_before, preads_before) = (s.blocks_read, s.block_preads);
         let dir = runs_dir(&job.dir);
         std::fs::create_dir_all(&dir)?;
         let per_run = match TEST_RUN_ITEMS.load(Ordering::Relaxed) {
@@ -519,20 +547,25 @@ impl Pool {
                 Ok(())
             };
         let mut failed = None;
-        let (ordered, skipped) =
-            query::replay_hour(&mut s, job.hour, job.mints.as_deref(), &mut |k, v| {
-                items += 1;
-                let time = v["time"]["ms"].as_i64().unwrap_or(i64::MIN);
-                chunk.push((k, time, serde_json::to_vec(&v)?));
-                if chunk.len() >= per_run
-                    && let Err(e) = flush(&mut chunk, &mut partial)
-                {
-                    failed = Some(e);
-                    bail!("replay run write failed");
-                }
-                Ok(())
-            })
-            .map_err(|e| failed.take().unwrap_or(e))?;
+        let mut sink = |k, v: Value| {
+            items += 1;
+            let time = v["time"]["ms"].as_i64().unwrap_or(i64::MIN);
+            chunk.push((k, time, serde_json::to_vec(&v)?));
+            if chunk.len() >= per_run
+                && let Err(e) = flush(&mut chunk, &mut partial)
+            {
+                failed = Some(e);
+                bail!("replay run write failed");
+            }
+            Ok(())
+        };
+        let mints = job.mints.as_deref();
+        let (ordered, skipped) = if job.legacy {
+            query::replay_hour_legacy(&mut s, job.hour, mints, &mut sink)
+        } else {
+            query::replay_hour(&mut s, job.hour, mints, &mut sink)
+        }
+        .map_err(|e| failed.take().unwrap_or(e))?;
         flush(&mut chunk, &mut partial)?;
         Ok(Prepared {
             hour: job.hour,
@@ -542,6 +575,7 @@ impl Pool {
             bytes,
             build_ms: start.elapsed().as_secs_f64() * 1000.0,
             blocks_read: s.blocks_read - blocks_before,
+            block_preads: s.block_preads - preads_before,
             runs,
             paths: std::mem::take(&mut partial.0),
             reported: AtomicBool::new(false),
@@ -716,12 +750,18 @@ fn hour_job(
         query::sidecars(s, hour)?
     );
     let dir = s.directory().to_path_buf();
+    let id = format!("{}|{hour}|{generation}|{scope}", dir.display());
+    let legacy = LEGACY_PREPARE.load(Ordering::Relaxed);
     Ok(HourJob {
-        id: format!("{}|{hour}|{generation}|{scope}", dir.display()),
+        id: match legacy {
+            true => format!("legacy|{id}"),
+            false => id,
+        },
         dir,
         hour,
         generation,
         mints: mints.cloned(),
+        legacy,
     })
 }
 
@@ -895,6 +935,65 @@ fn hours_of(s: &Store, (since, until): (i64, i64)) -> Vec<i64> {
         .collect();
     v.sort();
     v
+}
+
+/// CPU time of this process so far, user and system, in ms.
+fn cpu_ms() -> f64 {
+    // SAFETY: `getrusage` fills the zeroed struct it is given.
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+    let ms = |t: libc::timeval| t.tv_sec as f64 * 1000.0 + t.tv_usec as f64 / 1000.0;
+    ms(u.ru_utime) + ms(u.ru_stime)
+}
+
+/// Read syscalls and bytes of this process so far (`/proc/self/io`).
+fn proc_io() -> (u64, u64) {
+    let text = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name)?.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    (field("syscr:"), field("rchar:"))
+}
+
+/// Prepares hour `hour` for `window` now, on this thread (the
+/// `replay_prep` example): its counts, and a digest of the items the
+/// window merges (key and JSON of each, in page order). `legacy`: read as
+/// before grouped reads. Not cached.
+#[doc(hidden)]
+pub fn prepare_stats(
+    dir: &Path,
+    hour: i64,
+    mints: Option<HashSet<String>>,
+    window: (i64, i64),
+    legacy: bool,
+) -> Result<Value> {
+    let s = Store::snapshot(dir)?;
+    let mints = mints.map(Arc::new);
+    let scope = scope_id(mints.as_deref());
+    let mut job = hour_job(&s, hour, mints.as_ref(), &scope)?;
+    drop(s);
+    job.legacy = legacy;
+    let (io, cpu) = (proc_io(), cpu_ms());
+    let p = pool().build(&job)?;
+    let (after, cpu) = (proc_io(), cpu_ms() - cpu);
+    let (mut merged, mut digest) = (0u64, Sha256::new());
+    merge(&p, None, window, &mut |k, v| {
+        merged += 1;
+        digest.update(key_text(&k));
+        digest.update(b"\t");
+        digest.update(v.as_bytes());
+        digest.update(b"\n");
+        Ok(true)
+    })?;
+    Ok(json!({"hour": hour, "legacy": legacy,
+        "operations": p.items, "itemsInWindow": merged,
+        "normalizationSkipped": p.skipped, "ordered": p.ordered,
+        "blocksRead": p.blocks_read, "blockPreads": p.block_preads,
+        "readSyscalls": after.0 - io.0, "readBytes": after.1 - io.1,
+        "preparedBytes": p.bytes, "ms": p.build_ms, "cpuMs": cpu,
+        "digest": format!("{:x}", digest.finalize())}))
 }
 
 /// `GET /internal/v1/replay/events?since_ms&until_ms&mints&cursor&limit`.

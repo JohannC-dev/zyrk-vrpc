@@ -175,6 +175,23 @@ impl HourFiles {
     }
 }
 
+/// Compressed bytes of blocks [`Store::read_blocks`] reads together at most
+/// (a larger block alone).
+pub const BLOCK_GROUP_BYTES: u64 = 2 << 20;
+/// Test hook: [`BLOCK_GROUP_BYTES`] instead (0: default).
+#[doc(hidden)]
+pub static TEST_BLOCK_GROUP_BYTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// A stored hour's blocks located, its files opened ([`Store::hour_blocks`]).
+pub struct HourBlocks {
+    files: HourFiles,
+    /// Index in `files.blocks` of each block id.
+    at: HashMap<u32, usize>,
+    sigs: Option<File>,
+    width: usize,
+}
+
 /// Plans a stored hour (its row and blocks) in a short read transaction,
 /// then opens its blocks file and checks the row did not change meanwhile:
 /// the file read is the one of the plan (writers write an hour's files
@@ -312,6 +329,9 @@ pub struct Store {
     /// Sealed hours whose wallet rows came from `wallets.t2`.
     pub wallet_file_hours: u64,
     pub compressed_read: u64,
+    /// Reads of blocks and signatures issued (a coalesced run counts once;
+    /// dictionary words of `addrs.bin` not counted).
+    pub block_preads: u64,
 }
 impl Store {
     pub fn directory(&self) -> &Path {
@@ -413,6 +433,7 @@ impl Store {
             wallet_frames_read: 0,
             wallet_file_hours: 0,
             compressed_read: 0,
+            block_preads: 0,
         })
     }
 
@@ -431,6 +452,144 @@ impl Store {
         hour_files(&self.db, &self.dir, hour)
     }
 
+    /// The blocks of a stored hour, located in one query ([`hour_files`]),
+    /// with its blocks and signatures files opened: what [`Store::read_blocks`]
+    /// reads, whatever the index becomes after.
+    pub fn hour_blocks(&self, hour: i64) -> Result<HourBlocks> {
+        let files = self.hour_files(hour)?.context("hour")?;
+        let width = *self.widths.get(&hour).context("hour")?;
+        let sigs = match width {
+            0 => None,
+            _ => Some(File::open(
+                self.dir.join("hours").join(&files.name).join("sigs.bin"),
+            )?),
+        };
+        let at = files
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.id, i))
+            .collect();
+        Ok(HourBlocks {
+            files,
+            at,
+            sigs,
+            width,
+        })
+    }
+
+    /// Ends the read snapshot of [`Store::snapshot`] (a no-op without one):
+    /// a long job that planned its reads (files opened, locations known)
+    /// stops holding the index's shared lock. Queries after it see the
+    /// index as it is then.
+    pub fn end_snapshot(&self) -> Result<()> {
+        if !self.db.is_autocommit() {
+            self.db.execute_batch("COMMIT")?;
+        }
+        Ok(())
+    }
+
+    /// `each(id, rows)` of blocks `ids` of `h`, in that order, the rows as
+    /// [`Store::block`] gives them. No query: the blocks (and their
+    /// signatures) are read [`BLOCK_GROUP_BYTES`] at a time, adjacent ones
+    /// with one pread ([`crate::pread::read_batches`]), the next group hinted
+    /// to the kernel while one is decoded; the dictionary words of a group in
+    /// one batch. Memory: one group, compressed and decompressed.
+    pub fn read_blocks(
+        &mut self,
+        h: &HourBlocks,
+        ids: &[u32],
+        each: &mut dyn FnMut(u32, &[Value]) -> Result<()>,
+    ) -> Result<()> {
+        use crate::pread::{Batch, GAP, read_batches, will_need};
+        let locs = ids
+            .iter()
+            .map(|id| {
+                let b = h.at.get(id).map(|&i| &h.files.blocks[i]);
+                let b = b.with_context(|| format!("block {id} of hour {}", h.files.hour))?;
+                ensure!(b.length <= FRAME_LIMIT, "block length");
+                Ok(b)
+            })
+            .collect::<Result<Vec<&BlockLoc>>>()?;
+        let w = h.width as u64;
+        let limit = match TEST_BLOCK_GROUP_BYTES.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => BLOCK_GROUP_BYTES,
+            n => n,
+        };
+        let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+        let (mut start, mut bytes) = (0, 0u64);
+        for (i, b) in locs.iter().enumerate() {
+            if i > start && bytes + b.length > limit {
+                groups.push(start..i);
+                (start, bytes) = (i, 0);
+            }
+            bytes += b.length;
+        }
+        if start < locs.len() {
+            groups.push(start..locs.len());
+        }
+        let hint = |group: &[&BlockLoc]| {
+            for b in group {
+                will_need(&h.files.file, b.offset, b.length);
+                if let Some(sigs) = &h.sigs {
+                    will_need(sigs, u64::from(b.row_start) * w, u64::from(b.rows) * w);
+                }
+            }
+        };
+        for (g, range) in groups.iter().enumerate() {
+            let group = &locs[range.clone()];
+            let blocks: Vec<(u64, u64)> = group.iter().map(|b| (b.offset, b.length)).collect();
+            let sig_ranges: Vec<(u64, u64)> = group
+                .iter()
+                .map(|b| (u64::from(b.row_start) * w, u64::from(b.rows) * w))
+                .collect();
+            let mut batches = vec![Batch {
+                file: &h.files.file,
+                ranges: &blocks,
+                gap: GAP,
+            }];
+            if let Some(sigs) = &h.sigs {
+                batches.push(Batch {
+                    file: sigs,
+                    ranges: &sig_ranges,
+                    gap: GAP,
+                });
+            }
+            let read = read_batches(&batches)?;
+            self.block_preads += read.iter().map(|r| r.runs() as u64).sum::<u64>();
+            if let Some(next) = groups.get(g + 1) {
+                hint(&locs[next.clone()]);
+            }
+            let raws = (0..group.len())
+                .map(|k| decompress_frame(read[0].get(k)))
+                .collect::<Result<Vec<_>>>()?;
+            let ids: Vec<u32> = raws
+                .iter()
+                .filter_map(|raw| packed2::external_ids(raw).ok())
+                .flatten()
+                .collect();
+            let resolve = Self::resolver(&self.addrs, &ids);
+            for (k, b) in group.iter().enumerate() {
+                let s: &[u8] = match read.get(1) {
+                    Some(sigs) => sigs.get(k),
+                    None => &[],
+                };
+                let decoded = packed2::decode_with(&raws[k], &resolve)?;
+                ensure!(decoded.len() == b.rows as usize, "block rows");
+                let w = h.width;
+                let v = decoded
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, r)| expand_stored(r, &s[i * w..(i + 1) * w]))
+                    .collect::<Result<Vec<_>>>()?;
+                self.blocks_read += 1;
+                self.compressed_read += b.length + s.len() as u64;
+                each(b.id, &v)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Compressed frame of a block, decompressed: (rows, row_start, raw, compressed length).
     fn frame(&mut self, hour: i64, id: u32) -> Result<(u32, u32, Vec<u8>, u64)> {
         let (offset, length, rows, row_start, file): (u64, u64, u32, u32, String) = self.db.query_row(
@@ -440,6 +599,7 @@ impl Store {
         )?;
         ensure!(length <= FRAME_LIMIT, "block length");
         self.open_files(hour, file)?;
+        self.block_preads += 1;
         let mut c = vec![0; length as usize];
         self.files
             .as_ref()
@@ -472,22 +632,28 @@ impl Store {
     /// the resolver of `decode_with`. A word the batch could not read (bad
     /// frame, id past `addrs.bin`) is read alone when asked for, as before.
     fn external<'f>(addrs: &'f File, raw: &[u8]) -> Result<impl Fn(u32) -> Result<String> + 'f> {
-        let known: HashMap<u32, String> = packed2::external_ids(raw)
-            .and_then(|ids| crate::pread::records::<32>(addrs, &ids))
+        let ids = packed2::external_ids(raw).unwrap_or_default();
+        Ok(Self::resolver(addrs, &ids))
+    }
+    /// Words `ids` fetched in one overlapped batch, as the resolver of
+    /// `decode_with`; a word the batch could not read (id past `addrs.bin`)
+    /// is read alone when asked for.
+    fn resolver<'f>(addrs: &'f File, ids: &[u32]) -> impl Fn(u32) -> Result<String> + use<'f> {
+        let known: HashMap<u32, String> = crate::pread::records::<32>(addrs, ids)
             .map(|v| {
                 v.into_iter()
                     .map(|(id, k)| (id, bs58::encode(k).into_string()))
                     .collect()
             })
             .unwrap_or_default();
-        Ok(move |id| match known.get(&id) {
+        move |id| match known.get(&id) {
             Some(s) => Ok(s.clone()),
             None => {
                 let mut k = [0u8; 32];
                 addrs.read_exact_at(&mut k, id as u64 * 32)?;
                 Ok(bs58::encode(k).into_string())
             }
-        })
+        }
     }
     /// Expanded rows of one block (row_start of the block returned too).
     pub fn block(&mut self, hour: i64, id: u32) -> Result<(u32, &[Value])> {
@@ -497,6 +663,7 @@ impl Store {
             let mut s = vec![0; rows as usize * w];
             if let Some(sigs) = self.sigs() {
                 sigs.read_exact_at(&mut s, row_start as u64 * w as u64)?;
+                self.block_preads += 1;
             }
             let decoded = packed2::decode_with(&raw, &Self::external(&self.addrs, &raw)?)?;
             ensure!(decoded.len() == rows as usize, "block rows");
