@@ -1195,6 +1195,28 @@ fn scaled(s: &str) -> Result<i128> {
     }
     v.checked_mul(10i128.pow(AGG_SCALE - scale)).ok_or_else(bad)
 }
+/// Work of the last volume search of the calling thread (measurement only).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SearchWork {
+    /// Token rows the scan returned (before the visibility check).
+    pub rows_scanned: u64,
+    /// Curves decoded.
+    pub rows_decoded: u64,
+}
+thread_local! {
+    static SEARCH_WORK: std::cell::Cell<SearchWork> = const { std::cell::Cell::new(SearchWork { rows_scanned: 0, rows_decoded: 0 }) };
+}
+/// [`SearchWork`] of this thread's last [`volume_search`] (or `_live`).
+pub fn last_search_work() -> SearchWork {
+    SEARCH_WORK.with(|w| w.get())
+}
+fn count_work(f: impl FnOnce(&mut SearchWork)) {
+    SEARCH_WORK.with(|w| {
+        let mut v = w.get();
+        f(&mut v);
+        w.set(v);
+    });
+}
 pub fn volume_search(s: &Store, p: &Params) -> Result<Value> {
     search(s, None, p)
 }
@@ -1203,6 +1225,7 @@ pub fn volume_search_live(s: &Store, o: &dyn LiveCurves, p: &Params) -> Result<V
 }
 fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value> {
     let start = Instant::now();
+    SEARCH_WORK.with(|w| w.set(SearchWork::default()));
     let live = open.map(|o| o.coverage(&s.hours)).unwrap_or_default();
     let since = integer(p, "since", -1)?;
     let until = integer(p, "until", -1)?;
@@ -1237,6 +1260,7 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
     let mut by_mint: HashMap<u32, Volume> = HashMap::new();
     let days = [since / 86400, (until - 1) / 86400];
     let mut add = |mint: u32, data: &[u8]| -> Result<()> {
+        count_work(|w| w.rows_decoded += 1);
         by_mint.entry(mint).or_default().add(
             &Curves::decode(data)?,
             quote,
@@ -1256,6 +1280,7 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
             let mut rows = st.query(days)?;
             while let Some(row) = rows.next()? {
                 check_work(start, 0)?;
+                count_work(|w| w.rows_scanned += 1);
                 if s.published(row.get(1)?, row.get(2)?) {
                     add(row.get(0)?, &row.get::<_, Vec<u8>>(3)?)?;
                 }
@@ -1277,6 +1302,7 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
             let mut rows = st.query(days)?;
             while let Some(row) = rows.next()? {
                 check_work(start, 0)?;
+                count_work(|w| w.rows_scanned += 1);
                 let (mint, day, hod): (u32, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
                 if !s.published(day, hod) {
                     continue;
