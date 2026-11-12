@@ -869,6 +869,38 @@ plus son journal ; les pages libérées sont réutilisées. Retour arrière : pa
 d'ancienne image face à un index version 2 (restaurer une sauvegarde
 version 1).
 
+### Index des wallets par jour (`days/`)
+
+`days/<AAAA-MM-JJ>/wallets.idx` dit, pour chaque wallet d'un jour UTC, les
+heures où il a des entrées : une lecture de wallet saute les autres sans les
+ouvrir (voir `docs/READ_PATH.md`, section 4). Facultatif : sans lui, ou s'il
+n'est pas à jour, les lectures prennent le chemin heure par heure, avec le
+même résultat.
+
+- **Lecteurs d'abord**, comme pour l'index version 2 : funrun, `token-api`,
+  puis `thp2-live`. Un ancien lecteur ignore `days/`.
+- Construit par `thp2-live` (un fil à basse priorité, quand rien n'attend),
+  un jour complet à la fois : 1,7 s de CPU et ~167 Mo lus par jour, ~0,8 Mo
+  écrits. À la main : `docker exec <conteneur> history2 build-wallet-days
+  /data/thp2` (sans `-u` : `days/` doit appartenir à l'utilisateur du
+  collecteur, uid 10001). Coupé par `TOKEN_HISTORY_BUILD_WALLET_DAYS=off`
+  (collecteur) ; lecture coupée par `TOKEN_HISTORY_WALLET_DAYS=off`.
+- Époque : `index.sqlite` garde une valeur aléatoire (ligne
+  `wallet_days_epoch` de `meta`) que chaque index recopie ; un index n'est
+  cru que si les deux sont égales. Elle change quand un écrivain n'a pas pu
+  retirer un index (droits, disque en lecture seule) : tous les index sont
+  alors ignorés et refaits. Au premier démarrage de cette version, la ligne
+  est créée : un index construit par une version de test antérieure est
+  refait une fois (1,7 s de CPU par jour présent).
+- **Après avoir restauré `index.sqlite` depuis une sauvegarde** (seul ou
+  avec le magasin), **supprimer `days/`** avant de relancer le collecteur
+  (`rm -rf /data/thp2/days`, collecteur arrêté). Un index resté là a pu être
+  construit, avant la sauvegarde, depuis des fichiers qui ont changé depuis ;
+  avec l'époque de la sauvegarde, il serait cru à nouveau. Le collecteur
+  refait les jours (un par moment de calme) ; en attendant, les lectures
+  prennent le chemin heure par heure. Ne jamais copier un `days/` d'un
+  magasin à un autre.
+
 ### Noms des tokens (`tokens.t2`)
 
 Depuis cette version, `name`, `symbol` et `uri` restent dans le journal de
@@ -935,6 +967,8 @@ complet, **collecteur arrêté**, pour obtenir un ensemble cohérent :
 Ne pas copier uniquement l’index pendant une réparation ou une purge.
 Restaurer cet ensemble collecteur et API arrêtés, puis reprendre le collecteur
 avant l’API. `history2 verify MAGASIN` contrôle le magasin restauré.
+Après toute restauration d’`index.sqlite`, supprimer `days/` (index des
+wallets par jour, refaits par le collecteur ; voir plus haut).
 
 La publication et les cumuls live résident en mémoire. Un redémarrage ou une
 restauration les perd ; Phoenix se recale à la nouvelle tête sans replay et

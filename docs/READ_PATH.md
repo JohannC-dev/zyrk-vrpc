@@ -225,9 +225,10 @@ heure rendue, et seulement pour les 4 suivantes.
 - Lecture, sans jamais attendre le disque : l'index ne sert pour une heure
   que si ce qu'il faut (les métadonnées du fichier, ses tables, le morceau
   du wallet) est déjà dans le cache de pages, lu par `preadv2(RWF_NOWAIT)`.
-  Ce qui manque est demandé en avance (`posix_fadvise(WILLNEED)`, par les
-  threads d'E/S de la file de lecture, qui ouvrent aussi le fichier) et
-  l'heure passe par le chemin par heure en attendant. Dès que le wallet est
+  Ce qui manque est demandé en avance (`posix_fadvise(WILLNEED)`, par le
+  thread d'indications de la file de lecture, qui ouvre aussi le fichier ;
+  voir « Indications de l'index » plus bas) et l'heure passe par le chemin
+  par heure en attendant. Dès que le wallet est
   connu, tous les jours de la fenêtre (32 au plus) sont demandés d'un coup :
   le fichier et sa fin quand ses tables ne sont pas connues, le morceau du
   wallet quand elles le sont (deuxième wallet sur une connexion chaude).
@@ -325,15 +326,28 @@ libère) ; son fichier temporaire est balayé après une heure ; deux
 constructeurs du même jour publient chacun un index vérifié.
 
 Quand l'index ne peut pas être retiré (droits, montage en lecture seule,
-erreur d'E/S, verrou impossible à prendre) : l'époque du store. C'est un
-compteur (ligne `wallet_days_epoch` de la table `meta`, 0 sans ligne) que
-chaque index inscrit. Un lecteur ne se sert d'un index que si son époque
-est celle du store au moment de répondre : il la relit chaque fois que
-`PRAGMA data_version` a changé (un autre écrivain a validé), donc elle est
-au moins aussi récente que la ligne `hours` qu'il vient de lire. Un
-écrivain qui n'a pas pu retirer l'index écrit l'erreur (chemin, cause et
-remède) et augmente l'époque dans la transaction même qui publie sa ligne
-`hours` (ou la retire). Pourquoi un index périmé ne peut plus être cru :
+erreur d'E/S, verrou impossible à prendre, ou dossier qui ne peut pas être
+synchronisé après la suppression : sans `fsync` du dossier, une coupure de
+courant ferait revenir le fichier) : l'époque du store. C'est une valeur
+aléatoire de 64 bits (ligne `wallet_days_epoch` de la table `meta`, créée
+avec le store, ou à la première ouverture en écriture d'un store plus
+ancien) que chaque index inscrit. Un lecteur ne se sert d'un index que si
+son époque est ÉGALE à celle du store au moment de répondre (aucun ordre
+entre époques) : il la relit chaque fois que `PRAGMA data_version` a changé
+(un autre écrivain a validé), donc elle est au moins aussi récente que la
+ligne `hours` qu'il vient de lire. Sans ligne, ou une valeur illisible :
+aucun index n'est cru ni construit. Un écrivain qui n'a pas pu retirer
+l'index écrit l'erreur (chemin, cause et remède) et remplace l'époque par
+une nouvelle valeur aléatoire (jamais celle qu'elle remplace) dans la
+transaction même qui publie sa ligne `hours` (ou la retire). Une valeur
+aléatoire ne revient pas par hasard : avec un compteur, un `index.sqlite`
+restauré d'une sauvegarde (époque plus basse) remontait, au fil des
+suppressions manquées, jusqu'à l'époque d'index restés dans `days/`, qui
+redevenaient crus ; de même une ligne retirée à la main (qui valait 0).
+Reste une règle d'exploitation : après avoir restauré `index.sqlite` d'une
+sauvegarde, supprimer `days/` (un index de l'époque de la sauvegarde a pu
+devenir faux depuis ; voir `docs/DEPLOY.md`). Pourquoi un index périmé ne
+peut plus être cru :
 
 - un lecteur qui voit la nouvelle ligne voit aussi la nouvelle époque
   (même validation) ; tous les index plus anciens sont ignorés, sans
@@ -361,12 +375,20 @@ Cycle de vie, écrivain par écrivain (ordre des étapes) :
 |---|---|---|
 | scellement (`append_hour`, collecteur, archive, réparation) | fichiers de l'heure ; index retiré (verrou) ; transaction : ligne `hours` et blocs, validée | époque augmentée dans cette transaction (erreur notée) |
 | `remove-hours` (et réparation depuis l'archive) | transaction : lignes retirées, index retiré (verrou) avant la validation ; index retiré encore ; dossier retiré | époque augmentée dans la transaction ; le rescellement la ré-augmente si besoin |
-| `build-wallet-files`, `upgrade-hours` sans découpe (`build_from_blocks`) | verrou (`days/` créé s'il manque : l'étape est toujours sous verrou) ; index retiré ; `wallets.t2` renommé ; verrou rendu | erreur avant le renommage : rien ne change, l'heure garde son fichier |
+| `build-wallet-files`, `upgrade-hours` sans découpe (`build_from_blocks`) | verrou (`days/` créé s'il manque : l'étape est toujours sous verrou) ; index retiré, dossier du jour synchronisé (seulement s'il y avait un index) ; `wallets.t2` renommé ; verrou rendu | erreur avant le renommage (suppression ou synchronisation) : rien ne change, l'heure garde son fichier |
 | constructeur | époque, lignes, fichiers lus ; index écrit, `fsync` ; vérifications hors verrou ; verrou ; identité des fichiers ; renommage ; verrou rendu | (lui-même : échec d'écriture, erreur notée) |
 | `upgrade-hours` avec découpe | blocs, nombre de blocs, puis `wallets.t2` | non retiré : la révision change (plus de blocs), l'index ne sert plus pour l'heure ; la maintenance le refait |
 | recompression | blocs et `wallets.t2` recompressés | gardé : mêmes révisions, même répertoire |
 | rétention (`prune_days`) | lignes, puis dossiers des heures, puis `days/<jour>` | parti avec le jour (heures déjà absentes) |
-| `drop-sigs`, `tx.t2`, `order.t2`, `tokens.t2` | fichiers que l'index ne décrit pas | gardé |
+| `drop-sigs`, `tx.t2`, `order.t2`, `tokens.t2` | fichiers que l'index ne décrit pas (`sig_bytes` n'entre pas dans la révision) | gardé |
+| découpe des lignes de tokens (index version 2, `split_step`) | lignes `token_days_v1` → `token_blocks` + `token_curves`, par petites transactions | gardé : aucune heure, aucun `wallets.t2` touché ; chaque lot change `PRAGMA data_version` (coût lecteur plus bas) |
+| copie compacte (`drop-wallet-tables`) | toutes les tables gardées copiées, `meta` comprise | gardé : même `store_id`, même époque |
+
+Vérifié sur la branche d'intégration (après la découpe de l'index, la
+nouvelle file de lecture et le nouveau décodeur) : tout scellement passe par
+`append_hour`, tout retrait par `remove_hours` ou `prune_days`, et l'ordre
+ci-dessus y est inchangé ; les seuls écrivains ajoutés (`split_step`,
+`split-token-rows`) ne touchent que les lignes de tokens.
 
 ### Mesures de l'index par jour
 
@@ -436,9 +458,15 @@ Sandbox : Landlock autorise déjà la lecture de tout le dossier THP2 (donc
 par SQLite, comme le reste de `meta`). Le verrou (`flock`) n'est pris que
 par le collecteur et la ligne de commande, hors sandbox.
 
-Coût de l'époque pour un lecteur : un `PRAGMA data_version` par heure
-(sans E/S), et une requête sur `meta` après chaque validation d'un autre
-écrivain (page déjà lue pour l'identifiant du store, en général en cache).
+Coût de l'époque pour un lecteur : aucun `PRAGMA data_version` de plus
+avec le plan de fenêtre (celui que la lecture vient de lire après la ligne
+de l'heure est réutilisé ; avant : un de plus par heure, ~4,7 µs, ~3,4 ms
+pour 30 jours d'un wallet) ; un par heure sans le plan
+(`TOKEN_HISTORY_WINDOW_PLAN=off`), lu après la ligne. Et une requête sur
+`meta` après chaque validation d'un autre écrivain (page déjà lue pour
+l'identifiant du store, en général en cache). Pendant la découpe des lignes
+de tokens, chaque lot valide : au plus une requête sur `meta` par heure lue,
+le temps de la découpe (le plan de fenêtre, lui, est refait à chaque lot).
 
 Avec `TOKEN_HISTORY_READ_QUEUE=off`, il n'y a pas de threads d'E/S : les
 sondes des index (ouverture du fichier, `fstat`, indication de lecture
@@ -450,9 +478,92 @@ au moins 48 par jour pour le chemin par heure (fin de `wallets.t2` et
 morceau de répertoire, pour chacune des 24 heures). Estimation, non
 mesurée.
 
-Indications : tout ce que `days.rs` envoie à la file de lecture passe par
-une seule fonction, `hint_day` (une tâche par jour, marquée de l'heure lue
-et du nombre d'octets indiqués).
+### Indications de l'index
+
+Tout ce que `days.rs` envoie à la file de lecture passe par une seule
+fonction, `hint_day`, et par l'API publique
+(`pread::will_need_later(flux, heure, HintWork)`) :
+
+- une tâche par jour, petite et « une fois » : la sonde d'un jour
+  (`HintWork::Once` : ouvre le fichier, `fstat`, indication de sa fin
+  — 8 Kio au plus —, le ferme ; comptée pour ces 8 Kio) ; la fin ou le
+  morceau d'un wallet dont la place est connue (`HintWork::range`, son vrai
+  nombre d'octets, 64 Kio au plus pour un morceau) ;
+- marquée de l'heure lue ; sur un flux propre à l'appelant (le thread),
+  quelles que soient ses connexions et ses fenêtres (pas celui de la
+  lecture anticipée du wallet : une heure rendue n'y retire rien) ;
+- en attente, aucune ne garde de descripteur (un chemin) ; le thread
+  d'indications ouvre au plus un fichier pour une sonde, un pour un pas de
+  plage : dans les 8 de `read_queue::HINT_FILES` ;
+- comptées dans la limite des octets en vol (128 Kio pour le processus) et
+  dans les bornes d'attente : 16 par flux, donc 16 au plus pour l'index,
+  des 256 de l'appelant (les 240 autres restent à sa lecture anticipée) et
+  des 1 024 du processus ;
+- refusée (bornes atteintes, ou pas de thread d'indications) : rien n'est
+  noté, le jour passe par le chemin par heure, et l'appel suivant la
+  redemande ; jamais d'erreur. Une sonde abandonnée par la file sans avoir
+  tourné (lecture finie, trop vieille, cédée à un autre appelant) le dit
+  (elle marque le jour) : elle est redemandée à l'appel suivant, sans
+  attendre les 5 s d'une sonde perdue.
+
+Une fenêtre de 31 jours demande 31 sondes au premier appel : 16 sont
+prises, 15 refusées et redemandées aux appels suivants (mesures plus bas).
+
+Descripteurs (tableau de la section 3) : le thread qui lit ouvre au plus un
+index à la fois, le temps d'une lecture en cache, et le ferme avant
+d'ouvrir les fichiers de l'heure : le pire cas par lecture (5) ne change
+pas ; le thread d'indications reste à 8 au plus. Total inchangé :
+W × 11 + 9 = 97 pour W = 8.
+
+### Mesures après l'intégration (nouvelle file, nouveau décodeur, index version 2)
+
+Même binaire, index coupé (`TOKEN_HISTORY_WALLET_DAYS=off`) puis actif,
+ordre alterné d'un essai à l'autre, à froid (store évincé), 5 ms par
+lecture bloquante (`research/slowdisk`), sans signatures, médianes ; copie
+reflink du store de 24 h, index version 1 découpé d'abord
+(`history2 split-token-rows` : 292 lots, 90 s, comme le fera le collecteur),
+puis index par jour `--partial` (8 + 16 heures). Empreintes SHA-256
+identiques partout. Machine chargée par d'autres processus.
+
+| Wallet (heures/jour) | 1er wallet : lectures bloquantes ; ms | 2e wallet : ms |
+|---|---|---|
+| 5TZm… (1) | 54 → 16 ; 258 → 59 | 125 → 32 |
+| B5Hq… (1) | 68 → 23 ; 295 → 68 | 148 → 35 |
+| 14FG… (2) | 81 → 40 ; 305 → 98 | 171 → 63 |
+| x1zu… (3) | 76 → 42 ; 303 → 126 | 184 → 83 |
+| 28xj… (6) | 62 → 34 ; 303 → 155 | 185 → 87 |
+| CxGA… (7) | 114 → 88 ; 347 → 205 | 222 → 139 |
+| 6fsi… (18) | 98 → 94 ; 386 → 365 | 301 → 292 |
+| HrXw… (22) | 202 → 199 ; 457 → 425 | 394 → 379 |
+| EgSK… (24) | 190 → 189 ; 463 → 453 | 328 → 327 |
+| 2k2G… (24) | 79 → 77 ; 327 → 317 | 260 → 256 |
+
+5 essais par mode, 11 pour 6fsi…, EgSK… et 2k2G… ; « 2e wallet » : lu
+après FFWM… sur la même connexion (`SEQ=1`). Aucune forme de wallet n'est
+plus lente ni ne fait plus de lectures bloquantes avec l'index.
+
+Fenêtre de 31 jours (la plus longue permise), store synthétique de 31 jours
+complets (2026-10-06 au 2026-11-05, chaque heure HH copie reflink de
+l'heure réelle HH, 31 index complets, 41 s de CPU pour les construire) ;
+mêmes conditions, 3 essais (8 pour 18 et 24 h) :
+
+| Wallet (heures/jour) | lectures bloquantes | ms | indications de l'index : envoyées / refusées |
+|---|---|---|---|
+| 5TZm… (1) | 1 279 → 50 | 6 771 → 268 | 53 / 25 |
+| x1zu… (3) | 1 782 → 558 | 8 367 → 1 399 | 54 / 23 |
+| CxGA… (7) | 1 882 → 893 | 7 651 → 2 264 | 55 / 22 |
+| 6fsi… (18) | 1 671 → 1 521 | 7 493 → 6 598 (plus rapide aux 8 essais) | 54 / 23 |
+| EgSK… (24) | 2 618 → 2 616 | 6 445 → 6 319 (minimums 6 187 et 6 181) | 54 / 23 |
+
+Refus : 22 à 30 indications de l'index refusées par lecture (la borne de
+16 par flux : les sondes des jours lointains, redemandées à l'appel
+suivant, bien avant que la lecture n'atteigne ces jours). Ce sont les
+seuls refus de la file : 0 indication de la lecture anticipée refusée,
+0 cédée, 0 périmée, index actif comme coupé ; elle garde donc tout son
+budget. Leur coût ne se voit pas : le gain reste celui du tableau.
+Pendant ces mesures la machine était très chargée (autres processus,
+attente d'E/S 20 %) : des essais isolés prennent 3 à 10 fois plus de temps
+dans les deux modes, d'où les médianes sur essais alternés.
 
 ## Mesures (store réel de 24 h, `research/slowdisk`)
 
