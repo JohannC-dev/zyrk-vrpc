@@ -108,3 +108,50 @@ test("missing configuration is a ConfigError", async () => {
   assert.equal(out.code, 1);
   assert.match(out.stderr, /error\[ConfigError\]/);
 });
+
+test("delete asks first: refused without a terminal, sent with --yes", async () => {
+  const requests: { method: string; url: string }[] = [];
+  const server = createServer((req, res) => {
+    requests.push({ method: req.method!, url: req.url! });
+    res.setHeader("content-type", "application/json");
+    res.end(
+      JSON.stringify({
+        deleted: true,
+        program: "w",
+        removed: {
+          versions: 1,
+          stateKeys: 0,
+          subscriptions: 0,
+          executions: 0,
+          cancelledExecutions: 0,
+          replays: 0,
+          cancelledReplays: 0,
+          streamEvents: 0,
+        },
+      }),
+    );
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const env = {
+    TH_API_URL: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    TH_API_KEY: "thk_cli",
+  };
+  try {
+    const cwd = project({});
+    const refused = await zyrk(["delete", "w"], cwd, env);
+    assert.equal(refused.code, 1);
+    assert.match(refused.stderr, /error\[NotConfirmed\].*--yes/);
+    assert.equal(requests.length, 0, "nothing sent");
+    const missing = await zyrk(["delete", "--yes"], cwd, env);
+    assert.equal(missing.code, 1);
+    assert.equal(requests.length, 0);
+    const deleted = await zyrk(["delete", "w", "--yes"], cwd, env);
+    assert.equal(deleted.code, 0, deleted.stderr);
+    assert.equal(JSON.parse(deleted.stdout).program, "w");
+    assert.deepEqual(requests, [
+      { method: "DELETE", url: "/v1/functions/programs/w" },
+    ]);
+  } finally {
+    server.close();
+  }
+});

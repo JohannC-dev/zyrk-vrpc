@@ -366,12 +366,26 @@ impl Engine {
                 done: done_rx,
             },
         );
-        Ok(Some(InlineSlot {
+        drop(state);
+        let slot = InlineSlot {
             engine: self.clone(),
             id: job.id.clone(),
             abort: abort_rx,
             done: done_tx,
-        }))
+        };
+        // Read once the slot is visible: a deletion of the program that
+        // commits before this read is seen here (the slot is given back);
+        // one that commits after finds the slot in `active` and stops it.
+        if let Some(replay) = &job.replay {
+            let live = self
+                .db
+                .read(|s| s.replay(&job.account, replay))?
+                .is_some_and(|r| r["status"] == "running");
+            if !live {
+                return Ok(None);
+            }
+        }
+        Ok(Some(slot))
     }
 
     /// Stops the inline attempts of a replay (its queued and running jobs
@@ -886,6 +900,14 @@ impl Engine {
         }
     }
 
+    /// Whether the running attempt `id` was asked to stop.
+    pub(crate) fn is_aborted(&self, id: &str) -> bool {
+        self.lock()
+            .active
+            .get(id)
+            .is_some_and(|a| a.abort.borrow().is_some())
+    }
+
     pub fn acknowledge(&self, account: &str, id: &str) -> Result<()> {
         self.db.tx(|s| {
             let mut id = id.to_string();
@@ -911,6 +933,73 @@ impl Engine {
         })?;
         self.job_changed();
         Ok(())
+    }
+
+    /// Deletes a program and everything bound to it in one transaction
+    /// ([`crate::store::Store::delete_program`]), then stops what still runs
+    /// of it and waits (at most `deploy_ms`) for those attempts to end. The
+    /// program is held as "deploying" meanwhile: no launch, deployment,
+    /// event delivery, replay slot or pause reaches it, and its name is free
+    /// once this returns. `None`: no such program.
+    pub async fn delete_program(&self, account: &str, program: &str) -> Result<Option<Value>> {
+        let key = (account.to_string(), program.to_string());
+        {
+            if self.lock().stopping {
+                return Err(fault(Kind::Infrastructure, "service_stopping").into());
+            }
+            if !self.deploying_set().insert(key.clone()) {
+                return Err(fault(Kind::Program, "deployment_in_progress").into());
+            }
+        }
+        let _guard = DeployGuard { engine: self, key };
+        let Some(deleted) = self.db.tx(|s| s.delete_program(account, program))? else {
+            return Ok(None);
+        };
+        // Collected after the commit: an inline replay slot taken before it
+        // is in `active` now; one asked for later finds its replay gone.
+        for replay in &deleted.running_replays {
+            self.abort_replay(replay);
+        }
+        let running: Vec<watch::Receiver<bool>> = {
+            let state = self.lock();
+            state
+                .active
+                .values()
+                .filter(|a| a.job.account == account && a.job.program == program)
+                .map(|a| {
+                    a.abort.send_if_modified(|r| {
+                        r.is_none() && {
+                            *r = Some(fault(Kind::Permission, "cancelled"));
+                            true
+                        }
+                    });
+                    a.done.clone()
+                })
+                .collect()
+        };
+        self.job_changed();
+        let ended = async {
+            for mut done in running {
+                let _ = done.wait_for(|d| *d).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_millis(self.options.deploy_ms), ended)
+            .await
+            .is_err()
+        {
+            // Deleted all the same: what they still write is refused.
+            self.monitor.incident(
+                "delete_wait_timeout",
+                Some(account),
+                &[("program", program)],
+            );
+        }
+        if let Err(error) = self.db.tx(|s| s.sweep_deleted_program(account, &deleted)) {
+            self.monitor
+                .incident("store_error", None, &[("message", &error.to_string())]);
+        }
+        self.unload_stale(account).await;
+        Ok(Some(deleted.to_json(program)))
     }
 
     pub fn set_paused(&self, account: &str, program: &str, paused: bool) -> Result<bool> {

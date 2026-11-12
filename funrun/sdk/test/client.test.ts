@@ -82,6 +82,23 @@ before(async () => {
       return send(200, [
         { name: "p", version: "v", stateVersion: 0, paused: false },
       ]);
+    if (req.method === "DELETE" && path === "programs/p")
+      return send(200, {
+        deleted: true,
+        program: "p",
+        removed: {
+          versions: 2,
+          stateKeys: 3,
+          subscriptions: 1,
+          executions: 4,
+          cancelledExecutions: 1,
+          replays: 0,
+          cancelledReplays: 0,
+          streamEvents: 9,
+        },
+      });
+    if (req.method === "DELETE" && path === "programs/gone")
+      return send(404, { error: "program_not_found" });
     if (req.method === "GET" && path === "events")
       return send(200, { items: [] });
     if (req.method === "GET" && path === "measurements")
@@ -272,4 +289,21 @@ test("an aborted call rejects with the abort reason", async () => {
   });
   setTimeout(() => controller.abort(new Error("stop")), 20);
   await assert.rejects(pending, /stop/);
+});
+
+test("delete removes a program and reports what went", async () => {
+  const removed = await client.delete("p");
+  assert.equal(removed.program, "p");
+  assert.equal(removed.removed.executions, 4);
+  assert.equal(removed.removed.cancelledExecutions, 1);
+  const last = seen.at(-1)!;
+  assert.equal(last.method, "DELETE");
+  assert.equal(last.path, "/v1/functions/programs/p");
+  assert.equal(last.body, undefined);
+  await assert.rejects(client.delete("gone"), (e: unknown) => {
+    assert.ok(e instanceof ApiError);
+    assert.equal(e.status, 404);
+    assert.equal(e.code, "program_not_found");
+    return true;
+  });
 });

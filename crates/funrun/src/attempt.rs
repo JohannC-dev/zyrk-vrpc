@@ -654,6 +654,11 @@ impl Attempt {
     }
 
     async fn op(&mut self, op: HostOp) -> Result<Value> {
+        // Stopped (cancel, deleted program, forced deployment): an op that
+        // arrives after the abort writes nothing, user storage included.
+        if self.engine.is_aborted(&self.job.id) {
+            return Err(fault(Kind::Permission, "cancelled").into());
+        }
         match op {
             HostOp::StateGet { key } => self.state_get(&key),
             HostOp::StateSet { key, value } => self.state_set(key, value),

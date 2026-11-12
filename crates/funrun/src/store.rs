@@ -86,6 +86,46 @@ fn outcome_column(outcome: Ending) -> &'static str {
 /// Saved trend buckets, and entries with their kind (`Store::ops_load`).
 pub type SavedOps = (Vec<Bucket>, Vec<(String, Entry)>);
 
+/// What [`Store::delete_program`] removed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeletedProgram {
+    pub versions: u64,
+    pub state_keys: u64,
+    pub subscriptions: u64,
+    /// Execution records (every status).
+    pub executions: u64,
+    /// Of which queued or running ones.
+    pub cancelled_executions: u64,
+    /// Ids of the running ones (their attempts are stopped by the caller).
+    pub running_executions: Vec<String>,
+    /// Every replay of the program, and the unfinished ones.
+    pub replays: Vec<String>,
+    pub running_replays: Vec<String>,
+    pub workflows: Vec<String>,
+    /// Events of the account stream about its executions.
+    pub events: u64,
+}
+
+impl DeletedProgram {
+    /// The answer of `DELETE /v1/programs/{name}`.
+    pub fn to_json(&self, program: &str) -> Value {
+        json!({
+            "deleted": true,
+            "program": program,
+            "removed": {
+                "versions": self.versions,
+                "stateKeys": self.state_keys,
+                "subscriptions": self.subscriptions,
+                "executions": self.executions,
+                "cancelledExecutions": self.cancelled_executions,
+                "replays": self.replays.len(),
+                "cancelledReplays": self.running_replays.len(),
+                "streamEvents": self.events,
+            },
+        })
+    }
+}
+
 /// One day of [`Store::admin_account_days`] or [`Store::admin_days`].
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DayUsage {
@@ -928,6 +968,99 @@ impl Store {
             "DELETE FROM state WHERE account=? AND program=?",
             params![account, program],
         )?;
+        Ok(())
+    }
+
+    // ---- program deletion -------------------------------------------------
+
+    /// Transaction body of `DELETE /v1/programs/{name}`: removes the program
+    /// and everything bound to it (versions, state, the state of its
+    /// replays, subscriptions, executions and their workflows, replays and
+    /// their emits, request ids, its events on the account stream). `None`
+    /// when it does not exist. Kept: the account's measurements, user
+    /// storage and webhook messages already queued. Running attempts are
+    /// stopped by the caller; their writes are refused from now on (their
+    /// job rows are gone: every write checks that the job still runs).
+    pub fn delete_program(&self, account: &str, program: &str) -> Result<Option<DeletedProgram>> {
+        if self.program(account, program)?.is_none() {
+            return Ok(None);
+        }
+        let mut deleted = DeletedProgram::default();
+        let active = self.program_active_jobs(account, program)?;
+        deleted.cancelled_executions = active.len() as u64;
+        deleted.running_executions = active
+            .iter()
+            .filter(|j| j.status == JobStatus::Running)
+            .map(|j| j.id.clone())
+            .collect();
+        // Held reads of these executions answer at once (not found).
+        for job in &active {
+            self.note_settled(job);
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, status FROM replays WHERE account=? AND program=? ORDER BY created",
+            )?;
+            let rows = stmt.query_map(params![account, program], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, status) = row?;
+                if matches!(status.as_str(), "queued" | "running" | "cancelling") {
+                    deleted.running_replays.push(id.clone());
+                }
+                deleted.replays.push(id);
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT workflow FROM jobs WHERE account=? AND program=?")?;
+            let rows = stmt.query_map(params![account, program], |r| r.get::<_, String>(0))?;
+            deleted.workflows = rows.collect::<rusqlite::Result<_>>()?;
+        }
+        let count = |sql: &str| -> Result<u64> {
+            Ok(self.conn.execute(sql, params![account, program])? as u64)
+        };
+        deleted.events =
+            count("DELETE FROM events WHERE account=?1 AND json_extract(body,'$.program')=?2")?;
+        for workflow in &deleted.workflows {
+            self.conn.execute(
+                "DELETE FROM workflows WHERE id=?1 AND account=?2
+                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE workflow=?1 AND program<>?3)",
+                params![workflow, account, program],
+            )?;
+        }
+        deleted.executions = count("DELETE FROM jobs WHERE account=?1 AND program=?2")?;
+        for id in &deleted.replays {
+            self.conn
+                .execute("DELETE FROM replay_emits WHERE replay=?", params![id])?;
+        }
+        count("DELETE FROM replays WHERE account=?1 AND program=?2")?;
+        // The program's state and its replays' (`replay::state_owner`:
+        // "{program}#replay:{id}"; ';' follows ':').
+        deleted.state_keys = count(
+            "DELETE FROM state WHERE account=?1 AND (program=?2
+               OR (program>=?2||'#replay:' AND program<?2||'#replay;'))",
+        )?;
+        deleted.subscriptions = count("DELETE FROM subscriptions WHERE account=?1 AND program=?2")?;
+        count("DELETE FROM idempotency WHERE account=?1 AND program=?2")?;
+        deleted.versions = count("DELETE FROM versions WHERE account=?1 AND program=?2")?;
+        count("DELETE FROM programs WHERE account=?1 AND name=?2")?;
+        Ok(Some(deleted))
+    }
+
+    /// After the attempts of a deleted program stopped: the workflow rows
+    /// they charged before seeing their job gone (a settlement, an output
+    /// charge) go too. Their output reservations went with their records.
+    pub fn sweep_deleted_program(&self, account: &str, deleted: &DeletedProgram) -> Result<()> {
+        for workflow in &deleted.workflows {
+            self.conn.execute(
+                "DELETE FROM workflows WHERE id=?1 AND account=?2
+                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE workflow=?1)",
+                params![workflow, account],
+            )?;
+        }
         Ok(())
     }
 
@@ -2242,6 +2375,60 @@ mod tests {
         let kept = db.read(|s| s.job("alice", "same-id")).unwrap().unwrap();
         assert_eq!(kept.function, "main");
         assert!(db.read(|s| s.job("bob", "same-id")).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_writes_of_an_attempt_of_a_deleted_program_are_refused() {
+        let (_dir, db) = db();
+        let program = Program {
+            account: "alice".into(),
+            name: "p".into(),
+            version: "v".into(),
+            state_version: 0,
+            paused: false,
+            state_rev: 0,
+        };
+        let mut running = job("running");
+        running.status = JobStatus::Running;
+        db.tx(|s| {
+            s.put_program(&program)?;
+            s.put_program(&Program {
+                name: "pp".into(),
+                ..program.clone()
+            })?;
+            s.put_job(&running)?;
+            s.state_apply(
+                "alice",
+                "p",
+                &BTreeMap::from([("k".into(), Some(json!(1)))]),
+            )?;
+            s.state_apply(
+                "alice",
+                "p#replay:r1",
+                &BTreeMap::from([("k".into(), Some(json!(1)))]),
+            )?;
+            // A program whose name starts the same keeps its state.
+            s.state_apply(
+                "alice",
+                "pp",
+                &BTreeMap::from([("k".into(), Some(json!(2)))]),
+            )?;
+            s.remember("alice", "p", "token", "running", now_ms())
+        })
+        .unwrap();
+        let deleted = db.tx(|s| s.delete_program("alice", "p")).unwrap().unwrap();
+        assert_eq!(deleted.running_executions, vec!["running".to_string()]);
+        assert_eq!(deleted.state_keys, 2);
+        db.tx(|s| {
+            // Every write path of an attempt checks that its job still runs.
+            assert!(!s.update_running_usage("alice", "running", &Default::default())?);
+            assert!(s.job("alice", "running")?.is_none());
+            assert!(s.request("alice", "p", "token")?.is_none());
+            assert_eq!(s.state_get("alice", "pp", "k")?, Some(json!(2)));
+            assert!(s.delete_program("alice", "p")?.is_none());
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

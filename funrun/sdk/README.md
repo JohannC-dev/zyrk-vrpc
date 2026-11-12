@@ -53,6 +53,13 @@ npx zyrk run wallet countBuys '{"wallet":"…","sinceMs":0,"untilMs":3600000}'
 autres API réseau dans votre code, et l'ancienne API 0.1 (`ctx.data.query`,
 `ctx.data.pages`) avec un guide de migration.
 
+Supprimer un programme : `npx zyrk delete wallet` (demande confirmation ;
+`--yes` dans un script) ou `client.delete("wallet")`. Partent ses versions,
+son état, ses abonnements, ses exécutions (celles en cours sont annulées) et
+ses replays ; `ctx.storage` reste (il appartient au compte). La place est
+libérée tout de suite et le même nom redéployé repart de zéro. Un programme
+absent répond `404 program_not_found`.
+
 Modules :
 
 | Import                        | Contenu                                               |

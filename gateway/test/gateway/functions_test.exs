@@ -113,6 +113,56 @@ defmodule Gateway.FunctionsTest do
     assert denied.status == 403
   end
 
+  test "DELETE of a program is proxied with the key's account, and its 404 passes" do
+    parent = self()
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn req ->
+        send(
+          parent,
+          {:seen, req.method, req.request_path, get_req_header(req, "x-functions-account")}
+        )
+
+        case req.request_path do
+          "/v1/programs/old" ->
+            req
+            |> put_resp_content_type("application/json")
+            |> resp(200, ~s({"deleted":true,"program":"old","removed":{"executions":3}}))
+
+          _ ->
+            req
+            |> put_resp_content_type("application/json")
+            |> resp(404, ~s({"error":"program_not_found"}))
+        end
+      end
+    )
+
+    delete = fn path ->
+      conn(:delete, path)
+      |> put_req_header("authorization", "Bearer " <> @raw)
+      |> put_req_header("x-functions-account", "someone-else")
+      |> GatewayWeb.Router.call(GatewayWeb.Router.init([]))
+    end
+
+    deleted = delete.("/v1/functions/programs/old")
+    assert deleted.status == 200
+
+    assert %{"deleted" => true, "removed" => %{"executions" => 3}} =
+             Jason.decode!(deleted.resp_body)
+
+    assert_received {:seen, "DELETE", "/v1/programs/old", ["account1"]}
+
+    missing = delete.("/v1/functions/programs/gone")
+    assert missing.status == 404
+    assert Jason.decode!(missing.resp_body) == %{"error" => "program_not_found"}
+    assert_received {:seen, "DELETE", "/v1/programs/gone", ["account1"]}
+
+    # Without the functions flag it never reaches the service.
+    Keys.put_all(snapshot(false))
+    assert delete.("/v1/functions/programs/old").status == 403
+    refute_received {:seen, _, _, _}
+  end
+
   test "the user proxy cannot reach funrun's admin snapshot" do
     parent = self()
 
