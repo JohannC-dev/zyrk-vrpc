@@ -142,6 +142,22 @@ defmodule GatewayWeb.DocsTest do
     assert @doc_md =~ "wss://zss.nathanc.dev/v1/stream/websocket?api_key=thk_…&vsn=2.0.0"
     assert @doc_md =~ ~s(["1","1","functions","phx_join")
     assert @doc_md =~ ~s({available: false, reason: "functions_disabled"})
+    assert @doc_md =~ ~s({"replay":true,"account":"…"})
+    assert @doc_md =~ "`on_refusal=close`"
+
+    for text <- [
+          "**4401**",
+          ~s("invalid_key"),
+          ~s("unauthorized"),
+          "`keyRefusalWindowMs` (default 360000, 6 min)",
+          ~s("account_changed"),
+          "a moved key is not\n  detected"
+        ],
+        do: assert(@doc_md =~ text, text)
+
+    # Never sent: a suspended account's key is absent from the key table.
+    refute @doc_md =~ "4403"
+    refute @doc_md =~ "key_suspended\""
   end
 
   test "le stockage utilisateur et ses limites sont documentés" do

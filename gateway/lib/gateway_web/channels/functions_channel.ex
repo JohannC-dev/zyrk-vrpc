@@ -16,7 +16,9 @@ defmodule GatewayWeb.FunctionsChannel do
     reason: "functions_disabled"}`, then the channel closes (`phx_close`);
   * the key no longer covers the socket (revoked, moved to another account,
     limits lowered): nothing more is pushed and the socket is closed, as a
-    key sync closes it; the client reconnects with its current rights.
+    key sync closes it; the client reconnects with its current rights. The
+    join's reply names the account (`account`), so that a client tells a
+    reconnection that joined another account.
   """
   use Phoenix.Channel
   alias Gateway.FunctionsPoller
@@ -41,7 +43,9 @@ defmodule GatewayWeb.FunctionsChannel do
            ),
          {:ok, poller} <-
            FunctionsPoller.subscribe(key.account_id, socket.transport_pid, cursor) do
-      {:ok, %{replay: true},
+      # `account`: the key's own account, so that a client can tell that a
+      # reconnection joined another account (its key moved meanwhile).
+      {:ok, %{replay: true, account: key.account_id},
        assign(socket,
          cursor: cursor,
          failures: 0,

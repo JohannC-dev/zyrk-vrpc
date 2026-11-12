@@ -39,7 +39,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.test.json",
-    "test": "npm run build && npm run typecheck && node --test test/*.test.ts",
+    "test": "npm run build && npm run typecheck && node --test --test-timeout=60000 --test-force-exit test/*.test.ts",
     "format": "prettier --write src types scripts test examples package.json tsconfig.json tsconfig.test.json README.md",
     "format:check": "prettier --check src types scripts test examples package.json tsconfig.json tsconfig.test.json README.md",
     "prepack": "npm run build"
