@@ -378,7 +378,19 @@ async fn main() {
         "FUNRUN_THP2_DIR".to_string(),
         thp2_dir.to_string_lossy().into_owned(),
     )];
-    for key in ["RUST_BACKTRACE", "FUNRUN_SANDBOX_LOG"] {
+    // `HISTORY_COLUMNS_DECODER`: the sealed-frame decoder of the sandboxes'
+    // history reads, as of this process (a value not understood selects the
+    // old decoder, in every sandbox: said here once).
+    if let Err(warning) =
+        history_columns::decoder_choice(std::env::var_os(history_columns::DECODER_ENV).as_deref())
+    {
+        log_event("warning", &[("message", &warning)]);
+    }
+    for key in [
+        "RUST_BACKTRACE",
+        "FUNRUN_SANDBOX_LOG",
+        history_columns::DECODER_ENV,
+    ] {
         if let Ok(value) = std::env::var(key) {
             sandbox_env.push((key.to_string(), value));
         }

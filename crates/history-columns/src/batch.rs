@@ -12,6 +12,9 @@ use std::collections::HashMap;
 use token_history::order::{self as chain, OrderFile, OrderReader, RowOrder};
 use token_history::tx::{self as txs, RowTx, TxFile, TxReader};
 
+mod fast;
+pub(crate) use fast::Memo;
+
 /// One selected operation, its addresses already in the batch dictionary.
 struct Entry {
     line: u64,

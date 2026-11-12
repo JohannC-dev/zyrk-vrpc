@@ -47,7 +47,7 @@ pub(crate) const QUOTE_PRICE_USD: usize = 18;
 pub(crate) const SIGNATURE: usize = 19;
 /// Raw provider price (quote per token).
 pub(crate) const PRICE: usize = 20;
-const FIELDS: usize = 21;
+pub(crate) const FIELDS: usize = 21;
 
 const OP_ACTION: usize = 0;
 const OP_TRADER: usize = 1;
@@ -305,7 +305,7 @@ pub(crate) fn raw_units(v: Option<&V<'_>>, decimals: u8) -> Option<i64> {
 }
 
 /// `ops::mul_micro`.
-fn mul_micro(a: Option<&V<'_>>, b: Option<&V<'_>>) -> Option<i64> {
+pub(crate) fn mul_micro(a: Option<&V<'_>>, b: Option<&V<'_>>) -> Option<i64> {
     let (x, sx) = dec(a)?;
     let (y, sy) = dec(b)?;
     let p = x.checked_mul(y)?;
@@ -320,11 +320,11 @@ fn mul_micro(a: Option<&V<'_>>, b: Option<&V<'_>>) -> Option<i64> {
 }
 
 /// Exact powers of ten representable as f64.
-const POW10: [f64; 23] = [
+pub(crate) const POW10: [f64; 23] = [
     1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
     1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
 ];
-const EXACT: i128 = 1 << 53;
+pub(crate) const EXACT: i128 = 1 << 53;
 /// `n / 10^scale` rounded once, as parsing its decimal text would.
 pub(crate) fn decimal_f64(n: i128, scale: u32) -> f64 {
     if n.abs() < EXACT && (scale as usize) < POW10.len() {
@@ -337,7 +337,7 @@ pub(crate) fn decimal_f64(n: i128, scale: u32) -> f64 {
 }
 
 /// `ops::num_text` read as a number; `NaN` when absent.
-fn price(v: Option<&V<'_>>) -> f64 {
+pub(crate) fn price(v: Option<&V<'_>>) -> f64 {
     match v {
         Some(V::Dec(n, s)) => decimal_f64(*n, u32::from(*s)),
         Some(V::Num(t)) => t.parse().unwrap_or(f64::NAN),

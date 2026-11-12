@@ -421,3 +421,101 @@ pub fn columns(reader: &dyn HistoryReader, r: ReadRequest) -> Outcome {
         Err(e) => Outcome::Error(e.code),
     }
 }
+
+/// Every request flag combination: side × with_signatures × with_market ×
+/// with_events × with_order × with_tx.
+pub fn every_flag(scope: &Scope, since: i64, until: i64) -> Vec<ReadRequest> {
+    let mut out = Vec::new();
+    for side in [SideFilter::Any, SideFilter::Buy, SideFilter::Sell] {
+        for bits in 0..32u32 {
+            let mut r = request(scope, side, since, until, true, bits & 1 != 0);
+            r.with_market = bits & 2 != 0;
+            r.with_events = bits & 4 != 0;
+            r.with_order = bits & 8 != 0;
+            r.with_tx = bits & 16 != 0;
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// Reads every scope with every flag combination with both sealed-frame
+/// decoders (`HISTORY_COLUMNS_DECODER`) and checks the batches (or errors)
+/// are identical, bit for bit. Returns (batches, operations) compared and
+/// the frames the flat decoder read and left to the projection.
+///
+/// Not vacuous: each run must have decoded on this thread with its decoder
+/// (the frame counters are per thread, as `set_flat` is): the tree runs with
+/// the old decoder only, the flat runs with the new one (or its fallback),
+/// the same frames, and some frames at all.
+pub fn decoders_agree(
+    reader: &history_columns::ColumnsReader,
+    scopes: &[Scope],
+    since: i64,
+    until: i64,
+) -> (usize, usize, (u64, u64)) {
+    history_columns::frame_counts();
+    let all = |r: &ReadRequest, flat: bool| {
+        history_columns::set_flat(Some(flat));
+        let mut r = r.clone();
+        let mut out = Vec::new();
+        loop {
+            match reader.read_hour(&r) {
+                Ok(Some(b)) => {
+                    r.after_hour = Some(b.hour);
+                    out.push(Ok(b));
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    out.push(Err((e.code, e.message, e.retry_after_ms)));
+                    break;
+                }
+            }
+        }
+        history_columns::set_flat(None);
+        (out, history_columns::frame_counts())
+    };
+    let (mut batches, mut ops) = (0, 0);
+    let (mut tree_frames, mut flat_frames) = (0, history_columns::FrameCounts::default());
+    for scope in scopes {
+        for r in every_flag(scope, since, until) {
+            let ((tree, tn), (flat, fln)) = (all(&r, false), all(&r, true));
+            assert_eq!(
+                (tn.flat, tn.fallback),
+                (0, 0),
+                "{r:?}: tree run decoded flat"
+            );
+            assert_eq!(fln.tree, 0, "{r:?}: flat run decoded with the decoder off");
+            assert_eq!(
+                tn.tree,
+                fln.flat + fln.fallback,
+                "{r:?}: not the same frames"
+            );
+            tree_frames += tn.tree;
+            flat_frames.flat += fln.flat;
+            flat_frames.fallback += fln.fallback;
+            assert_eq!(tree.len(), flat.len(), "{r:?}");
+            for (x, y) in tree.iter().zip(&flat) {
+                match (x, y) {
+                    (Ok(x), Ok(y)) => {
+                        if let Some(d) = history_columns::batch_difference(x, y) {
+                            panic!("{r:?}: hour {}: {d}", x.hour);
+                        }
+                        batches += 1;
+                        ops += x.len;
+                    }
+                    (x, y) => assert_eq!(
+                        x.as_ref().err(),
+                        y.as_ref().err(),
+                        "{r:?}: {:?} vs {:?}",
+                        x.as_ref().map(|b| b.hour),
+                        y.as_ref().map(|b| b.hour)
+                    ),
+                }
+            }
+        }
+    }
+    assert!(tree_frames > 0, "the tree runs decoded no frame");
+    assert!(flat_frames.flat > 0, "the flat runs decoded no frame flat");
+    (batches, ops, (flat_frames.flat, flat_frames.fallback))
+}

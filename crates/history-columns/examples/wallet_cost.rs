@@ -6,7 +6,9 @@
 //!       STORE_DIR SINCE_MS UNTIL_MS RUNS [wallet:ADDR|token:MINT|auto-tokens]...
 //!
 //! `auto-tokens` picks, from the token rows of the window: the busiest mint, the
-//! mints at the 99th, 90th and 50th percentile of rows.
+//! mints at the 99th, 90th and 50th percentile of rows. `SIGS=1` reads with
+//! signatures (a store with `sigs.bin`); `HISTORY_COLUMNS_DECODER=tree` with
+//! the sealed-frame decoder of before.
 use anyhow::Result;
 use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
 use history_columns::{ColumnsReader, Live, profile};
@@ -52,7 +54,7 @@ fn run(reader: &ColumnsReader, scope: &Scope, since: i64, until: i64) -> (usize,
         since_ms: since,
         until_ms: until,
         side: SideFilter::Any,
-        with_signatures: false,
+        with_signatures: std::env::var("SIGS").is_ok_and(|v| v == "1"),
         allow_partial: true,
         after_hour: None,
         with_market: false,

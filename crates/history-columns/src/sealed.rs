@@ -442,6 +442,9 @@ fn resolve(
     ids: &mut Vec<u32>,
     external: &mut HashMap<u32, String>,
 ) -> Result<()> {
+    if crate::flat::enabled() {
+        return crate::flat::resolve(store, ids, external);
+    }
     ids.retain(|e| !external.contains_key(e));
     if !ids.is_empty() {
         external.extend(store.addresses(ids)?);
@@ -485,6 +488,8 @@ fn cached<'a>(
 enum Shape<'a> {
     Projected(packed2::Projection<'a>, Vec<u32>),
     Sparse,
+    /// Read into columns (`crate::flat`), when it takes that path.
+    Flat(Box<crate::flat::Flat<'a>>),
 }
 
 /// Projects `raw`, adding the global ids it needs to `external`.
@@ -494,6 +499,21 @@ fn shape<'a>(
     t: &Target,
     external: &mut Vec<u32>,
 ) -> Result<Shape<'a>> {
+    let flat = crate::flat::enabled();
+    if flat {
+        let t0 = std::time::Instant::now();
+        let f = crate::flat::Flat::decode(raw, positions, t.market);
+        crate::profile::add(6, t0);
+        if let Some(f) = f {
+            crate::flat::counted(crate::flat::Decoded::Flat);
+            crate::profile::bump(11, 1);
+            f.external(external);
+            return Ok(Shape::Flat(Box::new(f)));
+        }
+        crate::profile::bump(12, 1);
+    }
+    use crate::flat::Decoded::{Fallback, Tree};
+    crate::flat::counted(if flat { Fallback } else { Tree });
     let t0 = std::time::Instant::now();
     let projected = packed2::project(raw, positions, row::row_spec(t.market));
     crate::profile::add(6, t0);
@@ -643,6 +663,15 @@ fn read(
                         .collect::<Result<Vec<Value>>>()?;
                     let rows = |pos: u32| row::from_value(&values[pos as usize]);
                     select(t, hour, b, &rows, &|_| None, scan)?;
+                }
+                Shape::Flat(f) => {
+                    let t0 = std::time::Instant::now();
+                    let w = f.words(external)?;
+                    crate::profile::add(7, t0);
+                    let t0 = std::time::Instant::now();
+                    let (at, positions) = ((loc.id, loc.rows), b.positions.as_deref());
+                    crate::flat::select(t, hour, at, positions, &f, &w, &sig, scan)?;
+                    crate::profile::add(8, t0);
                 }
             }
         }
@@ -803,6 +832,21 @@ fn copied(
                         scan.row(t, hour, &r, e, sig_of.as_ref().map(|s| s.get(i)))?;
                         i += 1;
                     }
+                }
+                Shape::Flat(f) => {
+                    let t0 = std::time::Instant::now();
+                    let w = f.words(external)?;
+                    crate::profile::add(7, t0);
+                    let t0 = std::time::Instant::now();
+                    let mut memo = crate::batch::Memo::new(&f, &w, t.key)?;
+                    for &(_, pos) in *group {
+                        let j = f.object(pos)?;
+                        ensure!(memo.trades_of(&f, j), "wallets.t2 copy of another wallet");
+                        let (e, s) = (p.entries[keep[i]], sig_of.as_ref().map(|s| s.get(i)));
+                        scan.flat_row(t, hour, &f, &w, &mut memo, j, e, s)?;
+                        i += 1;
+                    }
+                    crate::profile::add(8, t0);
                 }
             }
         }

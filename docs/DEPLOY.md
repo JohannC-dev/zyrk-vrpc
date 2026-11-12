@@ -325,6 +325,20 @@ pour ne jamais déployer rust sans funrun).
    (`off` retire la limite mémoire par sandbox), `FUNRUN_SANDBOX_LOG`
    (journaux de débogage des sandboxes, relayé tel quel).
 
+   Repli de lecture de l'historique : `HISTORY_COLUMNS_DECODER` (relayée aux
+   sandboxes) choisit le décodeur des heures scellées. `tree`, `old` ou `off`
+   (majuscules ou minuscules, espaces ignorés) : l'ancien décodeur
+   (`packed2::project`, puis une ligne `Row` par ligne). `flat`, `new`, `on`,
+   vide ou absente : le décodeur par colonnes (`history-columns/src/flat.rs`,
+   par défaut). **Toute autre valeur** (faute de frappe) : l'ancien décodeur,
+   avec un avertissement dans le journal de funrun au démarrage
+   (`"event":"warning"`, message `HISTORY_COLUMNS_DECODER=... reading sealed
+   history with the OLD decoder`) et sur la sortie d'erreur de chaque
+   sandbox ; on ne reste donc jamais par erreur sur le nouveau décodeur en
+   voulant le couper. Résultats identiques au bit près, environ 4 fois plus
+   lent ; un redémarrage du service suffit, sans redéploiement. À laisser
+   vide sauf soupçon d'écart.
+
    **Stockage utilisateur** (`ctx.storage`) : même volume, dossier
    `/data/funrun/storage` (créé au démarrage, mode 0700, lisible par
    l'orchestrateur seul ; les sandboxes n'y ont jamais accès). Il contient un
