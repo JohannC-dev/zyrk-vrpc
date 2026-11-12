@@ -34,13 +34,32 @@ access).
   (joining `functions` takes one). Exports and storage transfers cost extra
   requests by size (see below). Webhook deliveries and the executions of
   your functions do not count as requests.
+- If an API key is revoked, moved to another account, or has its connection
+  or subscription limits lowered, its open WebSocket connections are closed
+  and the client must reconnect. If Functions access is removed, the
+  `functions` channel receives `status` `{available: false, reason:
+  "functions_disabled"}` and is closed, while other channels stay open.
 - Errors are JSON: `{"error":"<code>"}` (sometimes with `message`) or
-  `{"error":{"kind","code","message"}}` (`kind`: `program`, `limit`,
-  `infrastructure`, `permission`); test the code, not the message. `429` and
-  `503` carry a `Retry-After` header (or `retryAfterMs` in the body): wait
-  that long, then retry. `401`: invalid or revoked key. `429 rate_limited`:
-  over the per-minute limit; `429 daily_quota`: over the day's quota.
-  `503 functions_unavailable`: the service could not be reached, retry.
+  `{"error":{"kind","code","message"}}`; test the code, not the message.
+  `kind` gives the status: `program` 400, `limit` 429, `infrastructure` 503,
+  `permission` 403.
+  - `401 invalid_key` (unknown, revoked or malformed key, or an account not
+    approved yet), `401 key_suspended` (key or account suspended).
+  - `429 rate_limited` (over the per-minute limit) and `429 daily_quota`
+    (over the day's quota) carry a `Retry-After` header in seconds (until
+    the next minute, the next UTC day). `503 auth_unavailable` (keys cannot
+    be checked right now) carries `Retry-After: 15`. Wait that long, then
+    retry.
+  - Exports and the local-data reads (`history/…`, `totals/…`, `info/…`,
+    `volume/search`) put `retryAfterMs` in the body (`null` when retrying
+    will not help, e.g. `export_too_large`).
+  - Nothing else carries a delay: `503 functions_unavailable` (the service
+    could not be reached), any `503` of kind `infrastructure`, `429
+    storage_busy`, `service_capacity` (1000 executions queued) and
+    `webhook_queue_full`: retry with exponential backoff (1 s, 2 s, 4 s … 30
+    s, with jitter). Other `429` of kind `limit` (`program_count_limit`,
+    `subscription_limit`, `price_rule_limit`…) are limits, not rate limits:
+    the same request fails again.
 - The request quotas are shown in the dashboard only. Usage of your functions
   (CPU, reads, exports, storage) is in `GET /v1/functions/measurements`
   (`zyrk measurements`).
@@ -61,11 +80,13 @@ npx zyrk run myprog solBought '{"wallet":"<address>","sinceMs":0,"untilMs":36000
 
 ```ts
 import { defineProgram, SOL_MINT, addressIndex, Side } from "@johannc-dev/zyrk";
+const MINT = "<mint>"; // a token address (deploy refuses an invalid one)
 export default defineProgram({
   stateVersion: 0,
   subscriptions: {
     big: { function: "onEvents", recovery: "replay", maxReplayEvents: 1000,
            trigger: { kind: "volume", thresholdRaw: "100000000000", quote: SOL_MINT } },
+    trades: { function: "onEvents", recovery: "latest", trigger: { kind: "trade", mint: MINT } },
   },
   functions: {
     async onEvents(ctx, args) { await ctx.emit(args); },
@@ -84,6 +105,8 @@ export default defineProgram({
 });
 ```
 
+`big` watches every token (no `mint`); `trades` follows one token.
+
 CLI: `zyrk build | deploy [--force] | run | start | wait | result | execution |
 ack | cancel | programs | inspect | executions | pause | resume | export | dev |
 measurements | webhook …` (`zyrk <command> --help`). Client in code:
@@ -100,8 +123,9 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   `source` (`"sealed"|"live"`), `complete`, `skipped`, `length`, `addresses`
   (dictionary of this batch) and one typed array per field: `line`, `op`,
   `slot`, `timeMs`, `receivedMs`, `side` (0 buy, 1 sell), `protocol` (0
-  pumpfun, 1 pumpswap), `mint`/`quoteMint`/`pool`/`trader` (indexes into
-  `addresses`, `-1` = absent), `tokenRaw`/`quoteRaw` (BigUint64, exact),
+  pumpfun, 1 pumpswap), `mint`/`quoteMint` (`Uint32Array` indexes into
+  `addresses`, always set), `pool`/`trader` (indexes into `addresses`, `-1`
+  = absent), `tokenRaw`/`quoteRaw` (BigUint64, exact),
   `tokenDecimals`/`quoteDecimals`, `tokenAmount`/`quoteAmount`, `price`,
   `priceSol`, `priceUsd`, `quotePriceUsd`, `usdValue` (provider prices,
   unvalidated; absent = `NaN`), `signatures?`, with `withTx: true` `tx` =
@@ -119,6 +143,22 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   not ordered yet; `compareChainOrder` sorts across batches). Without `allowPartial`, an
   incomplete hour fails with `partial_coverage`. Trade id = `"hour:line:op"`
   (`tradeId(batch, i)`), the same id as trades delivered by subscriptions.
+- **Sealed and open hours.** Trades are filed by hour. The current hour is
+  open (`source: "live"`): readable within seconds, but its rows may still
+  change when it is sealed. A few minutes after an hour ends it is sealed
+  (`source: "sealed"`): its rows are final. A trade is therefore in a sealed
+  hour between a few minutes and about an hour after it happened.
+  `coverage.sealedUntilMs` says up to where hours are sealed.
+- **On-chain order.** By default the service only checks finality: most
+  hours stay in provider order, their trades flagged `unknownNotCovered`
+  even with `withOrder`; full chain order (`known`, `txIndex`,
+  `eventIndex`) is optional and only present where enabled. `notFinalized`
+  (phantom trade) is set about a minute after the hour is sealed: never on
+  live deliveries, never on the open hour.
+- **Determinism.** Identical reads (and replays) give identical bytes. The
+  only change an hour can still get: on-chain order added to it later (its
+  trades then switch from provider to chain order, visible in
+  `order.flags` and `orderFallback`).
 - `withMarket: true` adds `batch.market`: `tokenReserve`/`quoteReserve`
   (BigUint64, raw, pool state **after** the provider row), `virtualTokenReserve`/
   `virtualQuoteReserve` (pumpfun curve), `poolFeeBps`/`routeFeeBps`/
@@ -146,7 +186,8 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   amounts are decimal strings). The sum covers retained history only: it is
   a volume since creation only when `sinceCreation.complete` is true.
   `creation` has `timeMs`, `slot`, `signer`, `creator`, `pool`,
-  `initialBuyRaw`, and its `name`/`symbol`/`uri`, or is `null`.
+  `initialBuyRaw`, and its `name`/`symbol`/`uri`, or is `null`. A call that
+  needs too much work fails with `query_work_limit`.
 - `ctx.data.tokenInfo(mint)`: `{mint, known, createdMs, creation, metadata}`,
   no volumes, at most two rows decoded (a few ms); prefer it to `tokenTotals`
   when volumes are not needed. `metadata` (also in `tokenTotals`) holds the
@@ -164,10 +205,22 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   then by mint), an async iterator of pages (the SDK follows the cursor).
   `since`/`until` are Unix **seconds aligned to the minute**, range
   `[since, until)`, ≤ 31 days. `min`/`max` are decimal amounts of the quote
-  (default SOL; `quote: <mint>` for another). A page is `{items, nextCursor,
-  unit, scale, partial, coverage, window}`, each item `{mint, volume,
-  buyVolume, sellVolume, buys, sells, volumeRaw}` (decimal strings). USD
-  volumes are not available.
+  (default SOL; `quote: <mint>` for another). `limit`: items per page, 1 to
+  1000 (default 100). `allow_partial` is `false` by default: a window with a
+  coverage gap (or before the retained history) fails with
+  `partial_coverage`; pass `allow_partial: true` to rank what is there
+  (`partial: true` on the page). A page is `{items, nextCursor, unit, scale,
+  partial, coverage, window}`, each item `{mint, volume, buyVolume,
+  sellVolume, buys, sells, volumeRaw}` (decimal strings). A page that needs
+  more than 5 s of work (or 4096 stored blocks) fails with
+  `query_work_limit`: narrow the window. USD volumes are not available.
+- **Coverage and retention.** `coverage` says what history a read could
+  use: `complete`, `gaps` (`[{fromMs, toMs, reason}]`), `retentionHorizonMs`
+  (history before it is no longer kept; it moves forward with time),
+  `beforeRetention`, `availableFromMs`, `sealedUntilMs`, `liveUntilMs`,
+  `preparing`. You find it in each answer of `tokenTotals`, in each page of
+  `volumeSearch`, and, after `zyrk export`, in `data/reads/<id>/read.json`.
+  The service does not publish a fixed retention: read `retentionHorizonMs`.
 - Helpers: `compareChainOrder`, `OrderFlag`, `tradeId`, `tradeAt`, `addressAt`, `addressIndex`, `mintOf`,
   `traderOf`, `sideOf`, `operationTradeId`, `isDelivery`, `isFinal`, `Side`,
   `MarketFlag`, `MarketEvent`, `priceFactor`, `deliveryNow`,
@@ -184,8 +237,9 @@ export default defineProgram({
   functions: {
     async topTokens(ctx, args) {          // {"since": <unix s, minute>, "until": …}
       const { since, until } = args as { since: number; until: number };
-      for await (const page of ctx.data.volumeSearch({ since, until, min: "100", limit: 20 }))
-        return page;                      // first page: {items: [{mint, volume, …}], …}
+      const search = { since, until, min: "100", limit: 20, allow_partial: true };
+      for await (const page of ctx.data.volumeSearch(search))
+        return page;                      // first page: {items: [{mint, volume, …}], partial, …}
       return null;
     },
     async traders(ctx, args) {            // {"mint": …, "sinceMs": …, "untilMs": …}
@@ -202,8 +256,7 @@ export default defineProgram({
 `npx zyrk deploy explore explore.ts && npx zyrk run explore topTokens '{"since":1794024000,"until":1794027600}'`.
 A token's name and latest values: `ctx.data.tokenInfo(mint)`; its last price:
 `priceSol` of its last row in `tokenTrades` (the open hour is included).
-Which hours exist: the `coverage` of an export answer (`retentionHorizonMs`,
-`sealedUntilMs`, `liveUntilMs`, `gaps`).
+Which hours exist: `coverage` (above).
 
 ## Jobs, state, limits
 
@@ -211,11 +264,48 @@ Which hours exist: the `coverage` of an export answer (`retentionHorizonMs`,
   `ctx.jobs.wait(ids, {timeoutMs?})` → `[{id, status, result | error}]` in id
   order (up to 8 executions at once per account). `ctx.jobs.result(id)`,
   `ctx.jobs.continue(args)`. A retried parent gets the same children back.
-- `ctx.state.get/set/delete` (32 MiB per program), `ctx.subscriptions.set/remove`,
-  `ctx.invoke`, `ctx.emit`, `ctx.log`. Limits per execution: 10 s CPU, 60 s
-  wall, 256 MiB heap, 64 KiB output, bundle ≤ 1 MiB; arguments 32 KiB for
-  direct calls and jobs, 128 KiB for an event delivery (live or replay; 32
-  real trades are ~64 KB).
+- `ctx.state.get/set/delete`, `ctx.subscriptions.set/remove`, `ctx.invoke`,
+  `ctx.emit`, `ctx.log`.
+- An execution that fails on an infrastructure error (kind
+  `infrastructure`) is run again with backoff, up to 3 attempts in all.
+  Other failures are final.
+- **State migration.** `stateVersion` (default 0) names the shape of the
+  program's state. Deploying a different `stateVersion` needs `migration:
+  "<function>"` in `defineProgram`, else `migration_required`. At deploy,
+  that function receives `{from, to, state}` (the whole state, key → value)
+  and returns the new state object; it has no `ctx` access
+  (`migration_must_be_pure`), and the result obeys the state limits. While
+  executions of the program are queued or running the deploy is refused
+  (`migration_requires_idle_program`) unless `force: true` (`zyrk deploy
+  --force`), which cancels them; `state_changed_during_migration` if the
+  state changed meanwhile (deploy again). An execution or replay started
+  under the old `stateVersion` fails with `state_version_changed` when it
+  ends. Two deploys of one program at once: `deployment_in_progress` (also
+  for a replay started during a deploy).
+
+Limits (defaults; the service may tune them):
+
+- Per execution: 10 s CPU (`cpu_limit`), 60 s wall (`wall_limit`), 256 MiB
+  heap (`memory_limit`); history reads 256 MiB (`read_limit`) and 30 s of
+  read time (`read_time_limit`); 10 000 host operations (`op_limit`: calls
+  of `ctx.state`, `ctx.jobs`, `ctx.subscriptions`, `ctx.storage`,
+  `ctx.webhook`, `ctx.log`, `ctx.emit`, `console`; a storage value over
+  4 MiB takes several); 64 KiB output (result + logs + emits,
+  `output_limit`); arguments 32 KiB for direct calls and jobs, 128 KiB for
+  an event delivery (live or replay; 32 real trades are ~64 KB); 32
+  children (`ctx.jobs.start`) and a nesting depth of 16
+  (`child_execution_limit`); 1 GiB of storage read + written (`io_limit`).
+  `read_limit`, `op_limit` and `query_work_limit` can be caught.
+- Per workflow (one invocation or delivery with all its `continue` hops,
+  children and `onComplete` functions): 60 s CPU, 1 GiB of history reads,
+  180 s of read time, 256 attempts; then `workflow_budget_exhausted`.
+- Per account: 8 executions running at once, 1000 queued
+  (`service_capacity` beyond); 32 programs (`program_count_limit`), 32 MiB
+  of stored code (`stored_code_limit`), bundle ≤ 1 MiB (`bundle_too_large`);
+  64 subscriptions per program (`subscription_limit`), 8 price
+  subscriptions; state 32 MiB per program (`state_too_large`), 1 MiB per
+  value (`state_value_too_large`). Finished results are kept 15 min; the
+  last 1000 execution events of the account are kept.
 
 ## Triggers and deliveries
 
@@ -227,9 +317,13 @@ Which hours exist: the `coverage` of an export answer (`retentionHorizonMs`,
   to **any** token. A subscription is `{function, trigger, recovery:
   "latest"|"replay", maxReplayEvents?}` (`replay` catches up after an
   interruption, `latest` skips to now). 64 subscriptions per program.
-  Deliveries of one subscription run one at a time, in order. An uncaught
-  error pauses the subscription (`zyrk inspect` shows it); redeploying or
-  replacing the subscription resumes it.
+  Deliveries of one subscription run one at a time, in order.
+- A delivery that fails for good with any error that is not an
+  infrastructure one (an uncaught exception, but also a limit such as
+  `cpu_limit` or `read_limit`) pauses its subscription (`zyrk inspect` shows
+  it). Infrastructure errors are retried (up to 3 attempts in all) and do
+  not pause it. Redeploying resumes the subscriptions the program declares;
+  `ctx.subscriptions.set` of the same name resumes one it added.
 - The function receives a delivery (`isDelivery(args)`): `{kind: "events",
   subscription, events: [...], replay?}`, at most 32 events. Events:
   `{kind:"trade", operation}`, `{kind:"volume", operation, windowMs?,
@@ -246,7 +340,7 @@ Which hours exist: the `coverage` of an export answer (`retentionHorizonMs`,
    "quote":{"mint":"So11111111111111111111111111111111111111112","raw":"…","amount":"…","decimals":9},
    "time":{"ms":0,"receivedMs":0},"order":{"slot":0,"ord":"hour:line:op"},"tx":{"id":0,"index":0,"flags":["bySignature"]},
    "prices":{"priceSol":{"value":"…","kind":"provider_reported_unvalidated"}},"usdValue":{"amount":"…","validated":false},
-   "publishSeq":0,"cumulativeQuoteRawAfter":"…|null","signalEligible":true}
+   "publishSeq":0,"cumulativeQuoteRawAfter":"…|null","sinceCreationComplete":true,"signalEligible":true}
   ```
 
   `id` is the trade id of history columns (`operationTradeId(op)`): a trade
@@ -256,15 +350,32 @@ Which hours exist: the `coverage` of an export answer (`retentionHorizonMs`,
   `add`/`remove`), `token.raw`/`quote.raw` (amounts added or removed),
   `market.tokenReserveRaw`/`quoteReserveRaw` (reserves **after** the event),
   `id` = `"hour:line:65535"` (its `withEvents` row in history).
-- `volume` without `windowMs`: volume since creation crosses `thresholdRaw`
-  (fires once). With `windowMs` (1000..3600000): the token's volume over the
+- `volume` without `windowMs`: fires once, on the trade that brings the
+  token's volume since creation (in that trade's quote; `quote` to watch
+  one) to at least `thresholdRaw`. Only when the service knows that volume
+  for sure and the trade is on time, i.e. both flags of the operation are
+  true:
+  - `sinceCreationComplete`: the service saw the token's creation live and
+    every trade of it since. A token created before the service's live
+    stream last started, or before an interruption of that stream (restart,
+    outage, lost rows), never fires: its total is not known for sure
+    (`cumulativeQuoteRawAfter` may then be `null`). Older tokens: check
+    their volume with `tokenTotals` instead.
+  - `signalEligible`: the trade reached the service shortly after it was
+    received (30 s by default). Trades that arrive late, e.g. caught up
+    after an outage, never fire.
+  These trades are skipped without any `gap` event: a function can stay
+  silent for these reasons alone.
+- `volume` with `windowMs` (1000..3600000): the token's volume over the
   last `windowMs` (provider time) goes from below the threshold to at least it
   on a trade; the event adds `windowMs` and `windowQuoteRaw`. It fires again
-  only after the window volume fell back below the threshold. Needs one full
-  window (+30 s) observed after a service restart or a stream loss; trades it
-  could not judge (that time, or a subscription lagging more than the largest
-  window + 10 min) come as `{kind:"gap", reason:"window_not_observed", after,
-  resumeAfter, missed}`, never silently.
+  only after the window volume fell back below the threshold. Trades that
+  are not `signalEligible` (late) are ignored, without a `gap`. It needs one
+  full window (+30 s) observed after a service restart or a stream loss;
+  trades it could not judge (that time, or a subscription lagging more than
+  the largest window + 10 min) come as `{kind:"gap",
+  reason:"window_not_observed", after, resumeAfter, missed}`, never
+  silently.
 - `priceVariation`: a token's price rises (`rise`), falls (`fall`) or both
   (`both`: the rise and the fall within the same window, in any order) by
   `factor` within `durationMs` (15000..3600000). `factor`: 1.01 to 11, at
@@ -288,16 +399,19 @@ Which hours exist: the `coverage` of an export answer (`retentionHorizonMs`,
 Same `ctx`, on exported history: export once, then iterate without the
 service. Export reads at most one hour per request from
 `GET /v1/functions/history/{token|wallet}/{key}?since_ms&until_ms&side&with_signatures&with_market&with_events&with_order&with_tx&allow_partial&after_hour`
-(binary `application/vnd.zyrk.hour`: `"ZXH1"`, u32 meta length, meta JSON
+(binary `application/vnd.zyrk.hour`: `"ZXH1"`, meta length as a
+little-endian u32, meta JSON
 `{format:"zyrk-hour/2", coverage, batch: null|{hour, zstdBytes}, resumeAfterHour, done}`,
 then the hour file, zstd with checksum). A request scans at most 48 hours
 and answers a cursor (`resumeAfterHour`) when it stops early. Costs 1 + 1
 per whole MiB (rounded down) in the key quota; a cut transfer closes the
-connection (never a short body that looks complete); per-account daily export budget (429
-`export_budget_exhausted`), one read at a time per account (429
-`export_busy`), 64 MiB per hour (413 `export_too_large`); usage in
-`measurements` (`exportBytes`, `exportReadMs`, `exportRequests`). Reruns
-resume, and re-download hours that were open or not sealed (`--refresh`: all).
+connection (never a short body that looks complete). Per account and UTC
+day, exports may send 4 GiB and use 30 min of read time (429
+`export_budget_exhausted`, `retryAfterMs` = until 00:00 UTC); one read at a
+time per account (429 `export_busy`); 64 MiB per hour (413
+`export_too_large`); usage in `measurements` (`exportBytes`,
+`exportReadMs`, `exportRequests`). Reruns resume, and re-download hours
+that were open or not sealed (`--refresh`: all).
 `--totals` and `--volume-search` read `GET /v1/functions/totals/{mint}[?quote=]`,
 `GET /v1/functions/info/{mint}` and `GET /v1/functions/volume/search?…` (the
 parameters of `volumeSearch`, one page per request): the JSON a deployed
@@ -305,13 +419,16 @@ function's call returns, with the same checks and errors; 1 request each,
 same daily export budget and one read at a time per account.
 
 ```sh
-npx zyrk export --token <mint> --since 2026-11-01 --until 2026-11-08 --with-market --with-order -o data/
-npx zyrk export --wallet <address> --since 2026-11-01 --until 2026-11-02 -o data/
+npx zyrk export --token <mint> --since 2026-11-01 --until 2026-11-08 --with-market --with-order --with-tx -o data/
+npx zyrk export --wallet <address> --side buy --since 2026-11-01 --until 2026-11-02 -o data/
 npx zyrk export --totals <mint> -o data/                     # for ctx.data.tokenTotals / tokenInfo
 npx zyrk export --volume-search '{"since":1793491200,"until":1793577600,"min":"100"}' -o data/
-npx zyrk dev prog.ts backtest '{"mint":"<mint>","sinceMs":1793491200000,"untilMs":1794096000000}' --data data/
-npx zyrk dev prog.ts - --data data/ --replay big --since 2026-11-01 --until 2026-11-02
+npx zyrk dev prog.ts solBought '{"wallet":"<address>","sinceMs":1793491200000,"untilMs":1793577600000}' --data data/
+npx zyrk dev prog.ts - --data data/ --replay trades --since 2026-11-01 --until 2026-11-02
 ```
+
+(`prog.ts` is the quick-start program, its `MINT` set to the exported
+token; `trades` is its token subscription.)
 
 - A local read needs an export of the same scope (`--token`/`--wallet`),
   options (`--side`, `--with-*`) and a window that contains it, else
@@ -328,12 +445,16 @@ npx zyrk dev prog.ts - --data data/ --replay big --since 2026-11-01 --until 2026
   deliveries as the service's replays (32 events or `batchSize`, `replay` field, gaps,
   `orderFallback`, isolated state that starts empty). A local replay needs a
   trigger with a `mint` (or a `wallet` for `trade`) whose history was
-  exported; replay market-wide triggers on the service.
+  exported (side any); replay market-wide triggers on the service.
 - Identical to the service: the sandbox bootstrap, batches byte for byte when
   the read uses the exported window and options, read errors,
   state/jobs/subscriptions/output/op limits, `ctx.storage`,
   `ctx.webhook.send` (`webhook_not_configured` unless
-  `{ webhook: { configured: true } }`; never sent). Different: CPU and memory
+  `{ webhook: { configured: true } }`; never sent). `tokenTotals`,
+  `tokenInfo` and `volumeSearch` answer the JSON the service returned at
+  export time; with an export made before `--totals` also saved the token
+  info, `tokenInfo` is derived from the totals (`createdMs` =
+  `sinceCreation.createdMs`). Different: CPU and memory
   only measured roughly (warnings, nothing preempted), narrower windows
   re-cut edge hours (dictionary indexes may differ), data frozen at export,
   no retries, no `priceVariation` replay; replayed operations lack `prices`,
@@ -376,21 +497,27 @@ queue, the delivery log stays readable. Errors: `webhook_not_configured`,
 - Files of the account: `ctx.storage.short` (1 GiB, each object expires 24 h
   after its last write), `ctx.storage.long` (500 MiB, 7 days) and
   `ctx.storage.durable` (50 MiB, never expires: `expiresAt` is `null`); reads
-  do not extend expiry. Lakebed-style: `put(key, body, {contentType, metadata,
+  do not extend expiry. `put(key, body, {contentType, metadata,
   ifAbsent})`, `get(key, {offset?, length?})` → `{body, contentType,
   metadata, size, expiresAt, etag} | null`, `head`, `delete`,
   `list(prefix, {maxObjects, after})` → `[{key, size, contentType,
   lastModified}]` with `.cursor` / `.truncated`, `usage()`; helpers `getJSON`/`putJSON`, `getText`,
   `writer(key)`. Keys 1–512 bytes UTF-8; objects ≤ 64 MiB, each counting at least
-  4 KiB + key + metadata, ≤ 100 000 per area; 1 GiB read +
-  written per execution. Errors: `quota_exceeded`, `too_large`,
-  `invalid_request`, `blocked_type` (executables, HTML, scripts),
-  `already_exists`, `precondition_failed`, `unavailable`, `storage_rate_limited`
-  (an account reads + writes its storage at 64 MiB/s, functions and HTTP
-  together; beyond, calls wait up to 5 s). `get(key, {length: 0})` reads
+  4 KiB + key + metadata, ≤ 100 000 per area. `get(key, {length: 0})` reads
   nothing (head only). `ifMatch: etag` on
   `put`/`delete` writes only if the object did not change (atomic). Writes are immediate and kept even if the
   execution fails.
+- Errors (`e.code`): `quota_exceeded` (area full), `too_large`,
+  `invalid_request`, `blocked_type` (executables, HTML, scripts),
+  `already_exists` (`ifAbsent`), `precondition_failed` (`ifMatch`),
+  `value_changed` (the object was rewritten while a large `get` read it:
+  read it again), `io_limit` (the execution read + wrote 1 GiB),
+  `upload_limit` (more than 4 `writer`s open at once in one execution),
+  `unavailable`, `storage_rate_limited` (an account reads + writes its
+  storage at 64 MiB/s, functions and HTTP together; beyond, calls wait up
+  to 5 s); over HTTP also `not_found` (404, no object with that key) and
+  `storage_busy`. The error type also lists `forbidden`, which the service
+  does not return today.
 - The same objects over HTTP with the API key (no WebSocket needed):
   `GET|HEAD|PUT|DELETE /v1/functions/storage/{short|long|durable}/{key}`
   (`If-Match` → 412 if changed, `Range`,
@@ -409,7 +536,7 @@ for you):
 
 | Route | Purpose |
 | --- | --- |
-| `PUT programs/{prog}` `{code, force?}` | deploy a built bundle (`force`: cancel incompatible executions in flight) |
+| `PUT programs/{prog}` `{code, force?}` | deploy a built bundle (`force`: cancel executions in flight) |
 | `GET programs` | programs of the account (`name`, `version`, `stateVersion`, `paused`) |
 | `GET programs/{prog}` | one program: manifest, subscriptions, `stateBytes` |
 | `POST programs/{prog}/pause` `{paused}` | suspend or resume its deliveries (`zyrk pause`/`resume`) |
@@ -417,25 +544,41 @@ for you):
 | `GET programs/{prog}/executions` | its recent executions (summaries) |
 | `GET executions/{id}[?waitMs=N]` | full record: `status`, `result`, `error`, `logs`, usage |
 | `POST executions/wait` `{ids, waitMs}` | several records, held until one settles |
-| `POST executions/{id}/ack`, `POST executions/{id}/cancel` | acknowledge, cancel |
+| `POST executions/{id}/ack` | acknowledge (frees the result) |
+| `POST executions/{id}/cancel` | cancel |
 | `GET events?after_seq=N` | execution events of the account (the WebSocket's, polled) |
 | `GET measurements` | daily usage of the account |
-| `POST programs/{prog}/replay`, `GET programs/{prog}/replays`, `GET replays`, `GET replays/{id}[/emits\|/executions]`, `POST replays/{id}/cancel` | replays (below) |
+| `POST programs/{prog}/replay` | start a replay (below) |
+| `GET programs/{prog}/replays` | replays of a program |
+| `GET replays` | replays of the account |
+| `GET replays/{id}` | one replay: status, progress, usage |
+| `GET replays/{id}/emits?after_seq=N` | its live feed |
+| `GET replays/{id}/executions?after=N` | its executions still queued or running |
+| `POST replays/{id}/cancel` | cancel a replay |
 | `GET history/{token\|wallet}/{key}` | history export for local runs (above) |
-| `GET totals/{mint}[?quote=]`, `GET info/{mint}`, `GET volume/search?…` | `tokenTotals`, `tokenInfo`, one `volumeSearch` page for local runs (above) |
-| `/storage/…`, `/webhook…` | storage and webhook (above) |
+| `GET totals/{mint}[?quote=]` | `tokenTotals` JSON for local runs (above) |
+| `GET info/{mint}` | `tokenInfo` JSON for local runs (above) |
+| `GET volume/search?…` | one `volumeSearch` page for local runs (above) |
+| `GET\|HEAD\|PUT\|DELETE storage/{area}/{key}`, `GET storage/{area}`, `GET storage/usage` | storage (above) |
+| `PUT webhook`, `GET webhook`, `DELETE webhook`, `POST webhook/rotate`, `POST webhook/test`, `GET webhook/deliveries` | webhook (above) |
 
-- `requestId` (1–128 characters) makes invocations idempotent: the same id
+- `requestId` (1–128 bytes) makes invocations idempotent: the same id
   returns the same execution (`request_expired` once that record is gone). Execution status: `queued`, `running`,
   `succeeded`, `failed`, `cancelled`, `expired`, `acknowledged`, or
   `continued` (follow `nextExecutionId`; the SDK's `result`/`wait` do).
   Finished results are kept 15 min; `ack` frees them earlier.
-- `GET executions/{id}?waitMs=N` (N ≤ 10000) answers as soon as the
-  execution is final or `continued`, else after N ms (header
-  `x-functions-waited: 1` when the wait was honoured; one request of the
-  quota). `POST executions/wait` `{ids (1-100), waitMs}` → `{executions,
-  waited}`: answers when any of them still running ends. The SDK's
-  `wait`/`waitAll`/`run` use these on their own (without `pollMs`).
+- Held reads: `GET executions/{id}?waitMs=N` answers as soon as the
+  execution is final or `continued`, else after N ms (N above 10000 is
+  treated as 10000; a value that is not a number gives an ordinary read,
+  answered at once). The header `x-functions-waited: 1` says the wait was
+  honoured; `waitMs=0` holds nothing and only asks for that header. When
+  too many reads are already held, the request is answered at once,
+  without the header. `POST executions/wait` `{ids (1-100), waitMs}` →
+  `{executions, waited}`: answers when any of them still queued or running
+  settles (unknown ids come as `{id, error: "execution_not_found"}`). One
+  request of the quota each. The SDK's `wait`/`waitAll`/`run` use held
+  reads automatically when the server supports them; with `pollMs` they
+  poll.
 - Logs (`ctx.log`) are in the execution record (`zyrk execution <id>`); emits
   (`ctx.emit`) and status changes are execution events.
 
@@ -447,7 +590,10 @@ wss://zss.nathanc.dev/v1/stream/websocket?api_key=thk_…&vsn=2.0.0
 
 Phoenix Channels v2: each frame is `[join_ref, ref, topic, event, payload]`.
 Join the topic `functions` with `phx_join`, optionally `{"after_seq": N}` to
-resume after event N.
+resume after event N. The join is refused (`{"reason":
+"functions_unavailable"}`) without Functions access, when `after_seq` is
+not a non-negative integer, or when the connection's 50 subscriptions are
+taken.
 
 | Receive | Payload |
 | --- | --- |
@@ -465,10 +611,14 @@ resume after event N.
 - **Heartbeat** at least every 30 s; the server closes after 90 s of silence.
 - **Reconnect** with exponential backoff (1 s, 2 s, 4 s … 30 s, with jitter)
   and join again with `after_seq` = the last `seq` you processed: nothing
-  is lost unless a `gap` says so.
+  is lost unless a `gap` says so. The account keeps its last 1000 events.
 - SDK: `executionEvents({url, apiKey, afterSeq})` (Effect stream) or
   `subscribeFunctions({url, apiKey, afterSeq, onEvent, onGap, onError})`
-  from `@johannc-dev/zyrk/stream`. Without a WebSocket, poll
+  from `@johannc-dev/zyrk/stream`. The stream fails with a `NetworkError`
+  whose `reason` is `"functions_disabled"` when Functions access is
+  removed, or `"channel_closed"` when the server closes the channel
+  (resume with `afterSeq`); a transient `{available: false}` does not end
+  it. Without a WebSocket, poll
   `GET /v1/functions/events?after_seq=N` → `{items, headSeq, resumeAfter, gap}`
   (50 at a time).
 

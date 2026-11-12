@@ -1,6 +1,6 @@
 # @johannc-dev/zyrk 0.2
 
-SDK et CLI des fonctions hébergées Zyrk (runtime funrun v2, V8). Node.js 24
+SDK et CLI des fonctions hébergées Zyrk (V8). Node.js 24
 minimum. Ce package contient les types du programme, quelques aides de
 lecture, le compilateur `zyrk build`, le client HTTP et le flux d'événements.
 Le moteur, le stockage et le sandbox restent sur le serveur.

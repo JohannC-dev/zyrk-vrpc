@@ -1463,7 +1463,7 @@ export class FunctionsClient {
 
 // ---------------------------------------------------------------- storage --
 
-/** Lakebed's `StorageObjectHead` as the HTTP headers describe it. */
+/** The head of a stored object as the HTTP headers describe it. */
 export interface HttpStorageHead {
   readonly key: string;
   readonly size: number;

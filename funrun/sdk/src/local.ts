@@ -214,7 +214,7 @@ const INFRA_CODES = new Set([
   "storage_busy",
   "history_unavailable",
 ]);
-/** `funrun_sandbox::codes::kind_of_sdk_code`. */
+/** The kind of an execution ending on an uncaught SDK error, as the service decides it. */
 const kindOfSdkCode = (code: string): Kind =>
   LIMIT_CODES.has(code)
     ? "limit"
@@ -225,15 +225,15 @@ const kindOfSdkCode = (code: string): Kind =>
         : "program";
 
 const NAME = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
-/** `natives::MAX_OP_BYTES`: 2 MiB here, 6 MiB with user storage (4 MiB chunks in base64). */
+/** Largest host operation: 2 MiB, 6 MiB with user storage (4 MiB chunks in base64). */
 const MAX_OP_BYTES = 2 * 1024 * 1024 + 4096;
 const MAX_STORAGE_OP_BYTES = 6 * 1024 * 1024 + 4096;
 const EMIT_OVERHEAD_BYTES = 768;
-/** `WebhookOptions` defaults: per-execution sends, payload and output charge. */
+/** Webhook defaults of the service: per-execution sends, payload and output charge. */
 const WEBHOOK_MAX_PER_EXECUTION = 32;
 const WEBHOOK_PAYLOAD_BYTES = 16 * 1024;
 const WEBHOOK_OVERHEAD_BYTES = 256;
-/** `WebhookOptions::queue_per_account` of the service. */
+/** Messages waiting per account in the service's webhook queue. */
 const WEBHOOK_QUEUE_LIMIT = 1000;
 const MAX_MESSAGE_BYTES = 2048;
 /**
@@ -736,7 +736,7 @@ export class LocalRunner {
       );
     }
     if (e.error?.code === "cancelled") e.status = "cancelled";
-    // As `policy::fail_job`: a parent that fails for good (there are no
+    // As the service: a parent that fails for good (there are no
     // retries locally) cancels the jobs it started that are not over.
     if (e.status === "failed" || e.status === "cancelled")
       this.#cancelChildren(e);
@@ -1759,9 +1759,9 @@ export interface KeepStorage {
   readonly keys?: readonly string[];
 }
 
-/** The service's `ReplayLimits::max_duration_ms` (30 min). */
+/** Longest replay of the service (30 min). */
 export const REPLAY_MAX_DURATION_MS = 30 * 60_000;
-/** The service's `FeedLimits::replay_bytes` (16 MiB). */
+/** Unread feed of one replay on the service (16 MiB). */
 export const REPLAY_FEED_BYTES = 16 * 1024 * 1024;
 
 const checkKeep = (k: KeepStorage): KeepStorage => {

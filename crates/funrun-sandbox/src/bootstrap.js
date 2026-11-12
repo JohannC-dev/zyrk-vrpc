@@ -1,4 +1,4 @@
-// Guest bootstrap of funrun v2 (SDK 0.2). Runs first in every fresh context,
+// Guest bootstrap of hosted functions (SDK 0.2). Runs first in every fresh context,
 // before the program bundle. `N` holds the native functions of the sandbox;
 // it is only reachable from this closure, never from the global object.
 //
@@ -275,7 +275,7 @@
     });
   };
 
-  // User storage, shaped like Lakebed's StorageProvider: put(key, body,
+  // User storage: put(key, body,
   // { contentType, metadata, ifAbsent }), get, head, delete, list(prefix,
   // { maxObjects }), plus range reads, a chunked writer and text/JSON
   // helpers. Bodies move in 4 MiB chunks (one host op each), so an object
@@ -432,7 +432,7 @@
         if (max !== null && (!Number.isSafeInteger(max) || max < 1))
           throw bad("maxObjects must be a positive integer");
         const r = await call({ StorageList: { area, prefix: p, after, max_objects: max } });
-        // Lakebed's array, plus where the next page starts (`after: cursor`).
+        // An array of summaries, plus where the next page starts (`after: cursor`).
         const page = r.objects.map(summary);
         page.cursor = r.cursor;
         page.truncated = r.cursor !== null;

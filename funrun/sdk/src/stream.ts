@@ -69,20 +69,53 @@ function connect(options: StreamOptions, handlers: Handlers) {
     cursor = result.success.resumeAfter;
     handlers.message({ _tag: "Gap", gap: result.success });
   });
+  // The server ends the channel for good (access removed, or closed by the
+  // server): phoenix never rejoins a closed channel, so the stream fails
+  // once, with the reason, and the socket is closed (no reconnection).
+  let closed = false;
+  const end = (reason: string, message: string, cause: unknown) => {
+    if (closed) return;
+    closed = true;
+    socket.disconnect();
+    handlers.fail(
+      new NetworkError({ url: endpoint.toString(), message, cause, reason }),
+    );
+  };
+  // `{available: false}` alone is transient (the service is briefly
+  // unreachable, `{available: true}` follows): nothing to do.
+  channel.on("status", (raw: unknown) => {
+    const status = raw as { available?: unknown; reason?: unknown } | null;
+    if (status?.available === false && status.reason === "functions_disabled")
+      end(
+        "functions_disabled",
+        "Functions access was removed from this account: the server closed the stream",
+        raw,
+      );
+  });
+  channel.onClose((cause: unknown) =>
+    end(
+      "channel_closed",
+      `The server closed the stream: subscribe again with afterSeq ${cursor ?? "(unset)"}`,
+      cause,
+    ),
+  );
   socket.onError((error) => handlers.transient(error));
   channel.onError((error) => handlers.transient(error));
   socket.connect();
-  channel.join().receive("error", (reason: unknown) =>
+  channel.join().receive("error", (reason: unknown) => {
+    const code = (reason as { reason?: unknown } | null)?.reason;
     handlers.fail(
       new NetworkError({
         url: endpoint.toString(),
         message: `Stream join refused: ${JSON.stringify(reason)}`,
         cause: reason,
+        ...(typeof code === "string" ? { reason: code } : {}),
       }),
-    ),
-  );
+    );
+  });
   return {
     close() {
+      closed = true;
       channel.leave();
       socket.disconnect();
     },
@@ -94,8 +127,12 @@ function connect(options: StreamOptions, handlers: Handlers) {
 
 /**
  * Live execution events of the account. Gaps are emitted as values; the
- * stream fails on undecodable payloads or when the server refuses the join.
- * The socket is closed when the stream is interrupted or ends.
+ * stream fails on undecodable payloads, when the server refuses the join,
+ * and with a {@link NetworkError} whose `reason` is `functions_disabled`
+ * (Functions access removed) or `channel_closed` (the server closed the
+ * channel: subscribe again with `afterSeq`). A transient `status`
+ * `{available: false}` does not end it. The socket is closed when the
+ * stream is interrupted or ends.
  */
 export const executionEvents = (
   options: StreamOptions,
@@ -113,7 +150,12 @@ export const executionEvents = (
     ),
   );
 
-/** Callback API kept for existing users; errors are tagged `StreamError`s or raw socket errors. */
+/**
+ * Callback API kept for existing users; errors are tagged `StreamError`s or
+ * raw socket errors. After a `NetworkError` with `reason`
+ * `functions_disabled` or `channel_closed` the socket is closed and nothing
+ * more arrives.
+ */
 export function subscribeFunctions(options: {
   url: string;
   apiKey: string;
