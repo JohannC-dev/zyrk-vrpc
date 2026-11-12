@@ -529,10 +529,14 @@ async fn main() {
     let scheduler = tokio::spawn(engine.clone().run_loop(events));
     // Hours served to `zyrk export` (local runs), read like a sandbox reads them.
     let history = {
-        let live = match &live_index {
-            Some(index) => history_columns::Live::Snapshot(index.sandbox_env().1.into()),
-            None => history_columns::Live::Off,
-        };
+        let (live, warning) = funrun::export::reader_live(
+            live_index
+                .as_ref()
+                .map(|index| index.sandbox_env().1.into()),
+        );
+        if let Some(message) = warning {
+            log_event("warning", &[("message", message)]);
+        }
         match history_columns::ColumnsReader::open(&thp2_dir, live) {
             Ok(reader) => Some(funrun::export::HistoryExport::new(
                 std::sync::Arc::new(reader),

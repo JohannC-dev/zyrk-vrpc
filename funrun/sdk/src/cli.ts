@@ -188,7 +188,7 @@ const exportCommand = Command.make(
     ),
     totals: optionalString(
       "totals",
-      "Also save /v1/tokens/{mint}/totals of this mint",
+      "Also save the totals of this mint (ctx.data.tokenTotals, tokenInfo)",
     ),
     quote: optionalString("quote", "Quote mint of --totals"),
     "volume-search": optionalString(
@@ -306,7 +306,9 @@ const devCommand = Command.make(
     since: optionalString("since", "Replay start"),
     until: optionalString("until", "Replay end"),
     "events-per-delivery": Flag.Int("events-per-delivery").pipe(
-      Flag.withDescription("Events per replayed delivery (1 to 32, default 1)"),
+      Flag.withDescription(
+        "Events per replayed delivery (1 to 32, default 32; interval triggers: 1)",
+      ),
       Flag.optional,
     ),
     quiet: flag("quiet", "Do not print logs and emits as they happen"),

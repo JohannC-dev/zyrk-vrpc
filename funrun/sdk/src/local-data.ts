@@ -9,8 +9,14 @@
  * reads/<id>/read.json   what was read (scope, key, side, with*), window,
  *                        coverage, progress (afterHour, done), hours written
  * reads/<id>/<hour>.zhb  one exported hour (see hourfile.ts)
- * totals/<mint>[~<quote>].json   /v1/tokens/{mint}/totals
- * volume/<sha256>.json   one /v1/volume/search page and its parameters
+ * totals/<mint>[~<quote>].json   totals of a mint (ctx.data.tokenTotals)
+ * info/<mint>.json       info of a mint (ctx.data.tokenInfo); older exports
+ *                        lack it: tokenInfo then fails (local_data_missing)
+ * volume/<sha256>.json   one volume search page and its parameters
+ * errors/totals/..., errors/info/..., errors/volume/...
+ *                        the error a call answered instead (same names:
+ *                        `{ error: { kind, code, message }, retryAfterMs }`,
+ *                        and `params` for a page), thrown by the same call
  * ```
  */
 import { createHash } from "node:crypto";
@@ -551,7 +557,31 @@ export class LocalData {
     }
   }
 
-  /** `/v1/tokens/{mint}/totals` saved by the export, or `undefined`. */
+  /** The error answer saved for a call (`errors/...`), or `undefined`. */
+  #failure(file: string, again: string): ReadFailure | undefined {
+    const saved = this.#json(join(this.dir, "errors", file), again) as
+      | {
+          error?: { code?: unknown; message?: unknown };
+          retryAfterMs?: unknown;
+        }
+      | undefined;
+    if (saved === undefined) return undefined;
+    const { code, message } = saved?.error ?? {};
+    if (typeof code !== "string" || typeof message !== "string")
+      throw corrupt(
+        join(this.dir, "errors", file),
+        new Error("not an error answer"),
+        again,
+      );
+    const retry = saved.retryAfterMs;
+    return {
+      code,
+      message,
+      ...(typeof retry === "number" ? { retryAfterMs: retry } : {}),
+    };
+  }
+
+  /** Totals of a mint saved by the export, or `undefined`. */
   totals(mint: string, quote: string | null): Json | undefined {
     return this.#json(
       join(this.dir, "totals", totalsName(mint, quote)),
@@ -559,7 +589,41 @@ export class LocalData {
     ) as Json | undefined;
   }
 
-  /** A `/v1/volume/search` page saved by the export for exactly these parameters. */
+  /** Info of a mint saved by the export (`--totals`), or `undefined`. */
+  info(mint: string): Json | undefined {
+    return this.#json(
+      join(this.dir, "info", infoName(mint)),
+      `zyrk export --totals ${mint}`,
+    ) as Json | undefined;
+  }
+
+  /** The error `tokenTotals` answered at export, or `undefined`. */
+  totalsFailure(mint: string, quote: string | null): ReadFailure | undefined {
+    return this.#failure(
+      join("totals", totalsName(mint, quote)),
+      `zyrk export --totals ${mint}${quote ? ` --quote ${quote}` : ""}`,
+    );
+  }
+
+  /** The error `tokenInfo` answered at export, or `undefined`. */
+  infoFailure(mint: string): ReadFailure | undefined {
+    return this.#failure(
+      join("info", infoName(mint)),
+      `zyrk export --totals ${mint}`,
+    );
+  }
+
+  /** The error a volume search page answered at export, or `undefined`. */
+  volumeFailure(
+    params: readonly (readonly [string, string])[],
+  ): ReadFailure | undefined {
+    return this.#failure(
+      join("volume", `${volumeName(params)}.json`),
+      "zyrk export --volume-search '<params>'",
+    );
+  }
+
+  /** A volume search page saved by the export for exactly these parameters. */
   volumePage(params: readonly (readonly [string, string])[]): Json | undefined {
     const saved = this.#json(
       join(this.dir, "volume", `${volumeName(params)}.json`),
@@ -571,6 +635,8 @@ export class LocalData {
 
 export const totalsName = (mint: string, quote: string | null) =>
   quote ? `${mint}~${quote}.json` : `${mint}.json`;
+
+export const infoName = (mint: string) => `${mint}.json`;
 
 /** Parameters as the sandbox passes them (`[key, string value]`), sorted. */
 export function volumeName(params: readonly (readonly [string, string])[]) {

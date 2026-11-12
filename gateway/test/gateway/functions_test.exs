@@ -406,6 +406,120 @@ defmodule Gateway.FunctionsTest do
     assert GatewayWeb.FunctionsController.export_cost(2 * 1_048_576) == 2
   end
 
+  @mint "3pc8Smp5Cg6xbAPe4NfBhQgE6dJe77DTFBJEJPiRpump"
+
+  defp get_data(path) do
+    conn(:get, path)
+    |> put_req_header("authorization", "Bearer " <> @raw)
+    |> GatewayWeb.Router.call(GatewayWeb.Router.init([]))
+  end
+
+  test "ctx.data reads for local runs pass through byte for byte, one request each" do
+    parent = self()
+    # What a decode and encode would change: key order, number spellings.
+    body =
+      ~s({"z":1,"a":0.1000000000000000055511151231257827,"big":123456789012345678901234567890,"e":1e-7})
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn req ->
+        req = fetch_query_params(req)
+
+        send(
+          parent,
+          {:forwarded, req.request_path, req.query_params,
+           get_req_header(req, "x-functions-account")}
+        )
+
+        req
+        |> put_resp_header("content-type", "application/json")
+        |> put_resp_header("x-zyrk-export-usage", "bytes=9")
+        |> resp(200, body)
+      end
+    )
+
+    before = Gateway.Usage.today(@id, :requests)
+
+    for {path, upstream, query} <- [
+          {"/v1/functions/totals/#{@mint}?quote=So11", "/v1/totals/#{@mint}",
+           %{"quote" => "So11"}},
+          {"/v1/functions/info/#{@mint}", "/v1/info/#{@mint}", %{}},
+          {"/v1/functions/volume/search?since=60&until=120&cursor=a+b%2Bc%26d",
+           "/v1/volume/search", %{"since" => "60", "until" => "120", "cursor" => "a b+c&d"}}
+        ] do
+      result = get_data(path)
+      assert result.status == 200, path
+      assert result.resp_body == body, path
+      assert get_resp_header(result, "content-type") == ["application/json"]
+      assert get_resp_header(result, "x-zyrk-export-usage") == ["bytes=9"]
+      assert get_resp_header(result, "cache-control") == ["no-store"]
+      assert_receive {:forwarded, ^upstream, ^query, ["account1"]}
+    end
+
+    # One request each, no size surcharge.
+    assert Gateway.Usage.today(@id, :requests) == before + 3
+  end
+
+  test "ctx.data reads: functions access required, errors and an older funrun's 404 relayed" do
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn req ->
+        case req.request_path do
+          "/v1/info/" <> _ ->
+            req
+            |> put_resp_content_type("application/json")
+            |> resp(404, ~s({"error":"not_found"}))
+
+          _ ->
+            req
+            |> put_resp_content_type("application/json")
+            |> resp(
+              400,
+              ~s({"error":{"kind":"program","code":"invalid_limit","message":"invalid_limit"},"retryAfterMs":null})
+            )
+        end
+      end
+    )
+
+    old = get_data("/v1/functions/info/#{@mint}")
+    assert old.status == 404
+    assert Jason.decode!(old.resp_body) == %{"error" => "not_found"}
+    bad = get_data("/v1/functions/volume/search?since=60&until=120&limit=1001")
+    assert bad.status == 400
+    assert Jason.decode!(bad.resp_body)["error"]["code"] == "invalid_limit"
+    # Not a mint: refused before funrun.
+    assert get_data("/v1/functions/totals/a%2Fb").status == 400
+
+    Keys.put_all(snapshot(false))
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn _req -> flunk("funrun must not be called") end
+    )
+
+    for path <- [
+          "/v1/functions/totals/#{@mint}",
+          "/v1/functions/info/#{@mint}",
+          "/v1/functions/volume/search?since=60&until=120"
+        ] do
+      denied = get_data(path)
+      assert denied.status == 403, path
+      assert Jason.decode!(denied.resp_body) == %{"error" => "functions_disabled"}
+    end
+  end
+
+  test "ctx.data reads count against the key's rate limit" do
+    [key] = snapshot(true)
+    Keys.put_all([put_in(key, ["limits", "rpm"], 2)])
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn req -> req |> put_resp_content_type("application/json") |> resp(200, "{}") end
+    )
+
+    assert get_data("/v1/functions/totals/#{@mint}").status == 200
+    assert get_data("/v1/functions/volume/search?since=60&until=120").status == 200
+    limited = get_data("/v1/functions/info/#{@mint}")
+    assert limited.status == 429
+    assert get_resp_header(limited, "retry-after") != []
+  end
+
   test "funrun unreachable: 503, and the request is not counted" do
     Application.put_env(:gateway, :functions_req_options,
       plug: fn conn -> Req.Test.transport_error(conn, :econnrefused) end
@@ -416,6 +530,8 @@ defmodule Gateway.FunctionsTest do
     for path <- [
           "/v1/functions/programs",
           "/v1/functions/history/token/3pc8Smp5Cg6xbAPe4NfBhQgE6dJe77DTFBJEJPiRpump",
+          "/v1/functions/totals/3pc8Smp5Cg6xbAPe4NfBhQgE6dJe77DTFBJEJPiRpump",
+          "/v1/functions/volume/search",
           "/v1/functions/storage/short/k"
         ] do
       result =

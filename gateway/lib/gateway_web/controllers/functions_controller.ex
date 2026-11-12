@@ -46,7 +46,7 @@ defmodule GatewayWeb.FunctionsController do
       Enum.any?(segments, &(not Regex.match?(~r/^[A-Za-z0-9_:-]{1,128}$/, &1))) ->
         conn |> put_status(400) |> json(%{error: "invalid_path"})
 
-      conn.method == "GET" and match?(["history" | _], segments) ->
+      conn.method == "GET" and export_read?(segments) ->
         export(conn, key, segments, base, secret)
 
       held_read?(conn, segments) ->
@@ -54,19 +54,39 @@ defmodule GatewayWeb.FunctionsController do
 
       true ->
         conn
-        |> request_options(key, segments, base, secret, conn.query_params)
+        |> request_options(key, segments, base, secret, conn.query_string)
         |> Req.request()
         |> answer(conn, key, segments, false)
     end
   end
 
-  defp request_options(conn, key, segments, base, secret, params) do
+  # The query is passed on as the client sent it (`conn.query_string`), never
+  # decoded and encoded again: Phoenix decodes `a[b]=1` to a map and `x[]=1`
+  # to a list, which the HTTP client cannot encode (it raised: a 500, funrun
+  # never called), and repeated keys or empty values would not survive the
+  # trip. Funrun decodes it (the data routes' parameters are
+  # `ctx.data.volumeSearch`'s, any key). Only bytes no URL may hold are
+  # percent-encoded, and a `%` that starts no escape (`%zz`: the HTTP client
+  # refuses it), so that funrun decodes the text Plug read.
+  defp upstream_url(base, segments, query) do
+    path = base <> "/v1/" <> Enum.join(segments, "/")
+
+    if query == "" do
+      path
+    else
+      escaped = Regex.replace(~r/%(?![0-9A-Fa-f]{2})/, query, "%25")
+      path <> "?" <> URI.encode(escaped, &url_char?/1)
+    end
+  end
+
+  defp url_char?(c), do: URI.char_unreserved?(c) or URI.char_reserved?(c) or c == ?%
+
+  defp request_options(conn, key, segments, base, secret, query) do
     request = [
       method: conn.method,
-      url: base <> "/v1/" <> Enum.join(segments, "/"),
+      url: upstream_url(base, segments, query),
       auth: {:bearer, secret},
       headers: [{"x-functions-account", key.account_id}],
-      params: params,
       receive_timeout: 30_000,
       retry: false,
       redirect: false
@@ -126,7 +146,7 @@ defmodule GatewayWeb.FunctionsController do
       wait == 0 ->
         # Nothing held: the ordinary pool, funrun only signals support.
         conn
-        |> held_options(key, segments, base, secret, conn.query_params, [opt_in])
+        |> held_options(key, segments, base, secret, conn.query_string, [opt_in])
         |> Req.request()
         |> answer(conn, key, segments, true)
 
@@ -134,7 +154,7 @@ defmodule GatewayWeb.FunctionsController do
         try do
           request =
             conn
-            |> held_options(key, segments, base, secret, conn.query_params, [opt_in])
+            |> held_options(key, segments, base, secret, conn.query_string, [opt_in])
             |> Keyword.merge(
               receive_timeout: @held_timeout,
               finch: [name: Gateway.FunctionsWait.finch()]
@@ -151,18 +171,33 @@ defmodule GatewayWeb.FunctionsController do
 
       true ->
         # Over a cap (or a wait that is no number): today's request.
-        params = Map.delete(conn.query_params, "waitMs")
-
         conn
-        |> held_options(key, segments, base, secret, params, [])
+        |> held_options(key, segments, base, secret, without_wait(conn.query_string), [])
         |> Req.request()
         |> answer(conn, key, segments, false)
     end
   end
 
-  defp held_options(conn, key, segments, base, secret, params, headers) do
-    request = request_options(conn, key, segments, base, secret, params)
+  defp held_options(conn, key, segments, base, secret, query, headers) do
+    request = request_options(conn, key, segments, base, secret, query)
     Keyword.update!(request, :headers, &(&1 ++ headers))
+  end
+
+  # The raw query without its `waitMs` pairs (keys read as Plug reads them),
+  # the other pairs as they were sent.
+  defp without_wait(query) do
+    query
+    |> String.split("&")
+    |> Enum.reject(fn pair ->
+      [name | _] = String.split(pair, "=", parts: 2)
+
+      try do
+        URI.decode_www_form(name) == "waitMs"
+      rescue
+        ArgumentError -> false
+      end
+    end)
+    |> Enum.join("&")
   end
 
   # Waits for the held request while watching the client and the key: when
@@ -266,16 +301,27 @@ defmodule GatewayWeb.FunctionsController do
   @export_timeout 20_000
   @export_response ~w(content-type content-length x-zyrk-export-usage retry-after)
 
+  # Reads for local runs: exported hours (`history/...`), and the JSON of
+  # `ctx.data.tokenTotals`, `tokenInfo` and `volumeSearch` (`totals/{mint}`,
+  # `info/{mint}`, `volume/search`), relayed byte for byte: the JSON is the
+  # text a hosted call parses, never decoded and encoded again here. Only
+  # hours are charged by size (`charge_export/3`): a JSON answer is one
+  # request, under a MiB anyway (a search page holds at most 1000 items).
+  defp export_read?(["history" | _]), do: true
+  defp export_read?(["totals", _]), do: true
+  defp export_read?(["info", _]), do: true
+  defp export_read?(["volume", "search"]), do: true
+  defp export_read?(_), do: false
+
   # `GET /v1/functions/history/*`: streamed to the client as funrun sends it
   # (an hour may weigh 64 MiB: never held whole in memory), then charged by
   # size on top of the request.
   defp export(conn, key, segments, base, secret) do
     request = [
       method: :get,
-      url: base <> "/v1/" <> Enum.join(segments, "/"),
+      url: upstream_url(base, segments, conn.query_string),
       auth: {:bearer, secret},
       headers: [{"x-functions-account", key.account_id}],
-      params: conn.query_params,
       receive_timeout: @export_timeout
     ]
 
