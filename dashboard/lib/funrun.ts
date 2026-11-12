@@ -30,7 +30,9 @@ export type Account = {
   today: Usage; month: Usage;
 };
 export type Entry = { id: string; at: number; updatedAt: number; kind: string; code: string; account?: string; program?: string; execution?: string; message?: string; count: number };
-export type Bucket = { t: number; attempts: number; ok: number; failed: number; serviceFailed: number; cancelled: number; refused: number; cpuMs: number; readMs: number; maxRunning: number; maxReady: number; maxSandboxes: number };
+export type Bucket = { t: number; attempts: number; ok: number; failed: number; serviceFailed: number; cancelled: number; refused: number; cpuMs: number; readMs: number; maxRunning: number; maxReady: number; maxSandboxes: number;
+  /** Absent d'un funrun plus ancien. */
+  wallMs?: number };
 export type Start = { startedAt: number; version: string; lastSeenAt: number; stoppedAt: number | null };
 export type Cgroup = { memoryBytes: number | null; memoryMaxBytes: number | null; memoryPeakBytes: number | null; oomKills: number | null; pids: number | null; pidsMax: number | null; cpuUsageUs: number | null; cpuThrottledUs: number | null } | null;
 
@@ -41,9 +43,16 @@ export type Snapshot = {
     stopping: boolean;
     probe: { ok: boolean; at: number; message: string } | null;
     liveIndex: { enabled: boolean; running: boolean; startedAt: number | null; restarts: number; lastExitAt: number | null; lastExit: string };
+    /** Appels de funrun au service de données ; absent (funrun ancien) ou null (non suivi). */
+    upstream?: Upstream | null;
   };
-  config: { maxSandboxes: number; maxRunning: number; maxWaiting: number; sandboxRssBytes: number; sandboxIdleMs: number; accountParallel: number; accountQueued: number; execCpuMs: number; execWallMs: number; execReadMs: number; execHeapBytes: number; workflowCpuMs: number; workflowReadMs: number; workflowReadBytes: number };
-  capacity: { sandboxes: number; sandboxesRssBytes: number; running: number; runningAccounts: number; waiting: number; queued: number; workflows: number; deploying: number; dbBytes: number; processRssBytes: number; cgroup: Cgroup };
+  config: { maxSandboxes: number; maxRunning: number; maxWaiting: number; sandboxRssBytes: number; sandboxIdleMs: number; accountParallel: number; accountQueued: number; execCpuMs: number; execWallMs: number; execReadMs: number; execHeapBytes: number; workflowCpuMs: number; workflowReadMs: number; workflowReadBytes: number;
+    heldReadsMax?: number; heldReadsPerAccount?: number;
+    /** Variables de lecture, décodeur et lots transmises aux sandboxes (absentes : réglage par défaut). */
+    sandboxSwitches?: Record<string, string> };
+  capacity: { sandboxes: number; sandboxesRssBytes: number; running: number; runningAccounts: number; waiting: number; queued: number; workflows: number; deploying: number; dbBytes: number; processRssBytes: number; cgroup: Cgroup;
+    /** Heure de disponibilité du plus ancien job prêt à tourner (null : aucun). */
+    oldestReadyAt?: number | null; sandboxesStarted?: number };
   sandboxes: { account: string; pid: number; startedAt: number; rssBytes: number; active: number; idleMs: number; bundles: number }[];
   accountCount: number;
   accounts: Account[];
@@ -56,17 +65,30 @@ export type Snapshot = {
   /** Échecs dus au service (mémoire, sandbox, panne interne) : liste séparée. */
   serviceFailures: Entry[];
   incidents: Entry[];
-  /** Absents d'un funrun plus ancien que ces fonctions. */
+  /** Absents d'un funrun plus ancien que ces champs. */
+  latency?: Latency[];
+  heldReads?: HeldReads;
+  programs?: Programs;
   storage?: StorageSummary;
   webhooks?: WebhookSummary;
   replays?: ReplaySummary;
   exports?: ExportSummary;
 };
 
+export type Upstream = {
+  ok: number; failed: number; consecutiveFailures: number;
+  lastOkAt: number | null; lastFailureAt: number | null; lastFailureCode: string | null;
+  newestEventMs: number | null; newestEventSeenAt: number | null; headSeq: number | null; streamLosses: number | null;
+};
+export type Latency = { windowMs: number; coveredMs: number; samples: number; wallP50Ms: number | null; wallP95Ms: number | null; readP50Ms: number | null; readP95Ms: number | null };
+export type HeldReads = { held: number; peak: number; accounts: number; granted: number; refused: number };
+export type ProgramRow = { account: string; program: string; attempts: number; failed: number; serviceFailed: number; refused: number; cpuMs: number; readMs: number; wallMs: number; lastCode: string | null };
+export type Programs = { since: number; programCount: number; untracked: number; top: ProgramRow[] };
+
 export type StorageSummary =
   | { enabled: false }
   | {
-      enabled: true; committedBytes: number; ledgerBytes: number; diskCapBytes: number;
+      enabled: true; committedBytes: number; ledgerBytes: number; diskCapBytes: number; nearCap?: boolean; usedFraction?: number;
       accountCount: number; otherAccounts: number;
       accounts: { account: string; committedBytes: number; objects: number; areas: Record<string, number> }[];
     };
@@ -112,6 +134,31 @@ export const fmtDuration = (ms: number) => {
   if (h < 48) return `${h} h ${m % 60 ? `${m % 60} min` : ""}`.trim();
   return `${Math.floor(h / 24)} j`;
 };
+
+/** Heure seule (même jour) ou date et heure. */
+export const fmtClock = (ms: number, now: number) => {
+  const d = new Date(ms);
+  const same = new Date(now).toDateString() === d.toDateString();
+  return d.toLocaleString("fr-FR", same ? { hour: "2-digit", minute: "2-digit" } : { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+};
+
+/** « il y a 3 min », « dans 2 s » ; « à l'instant » sous 5 s. */
+export const fmtAgo = (ms: number, now: number) => {
+  const d = now - ms;
+  if (Math.abs(d) < 5_000) return "à l'instant";
+  return d > 0 ? `il y a ${fmtDuration(d)}` : `dans ${fmtDuration(-d)}`;
+};
+
+/** Durée courte d'une exécution : « 850 ms », « 2,4 s », « 3 min ». */
+export const fmtMs = (ms: number | null | undefined) => {
+  if (ms == null || !Number.isFinite(ms)) return "—";
+  if (ms < 1000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1000).toLocaleString("fr-FR", { maximumFractionDigits: ms < 10_000 ? 1 : 0 })} s`;
+  return fmtDuration(ms);
+};
+
+export const fmtPct = (x: number | null | undefined, digits = 1) =>
+  x == null || !Number.isFinite(x) ? "—" : `${(x * 100).toLocaleString("fr-FR", { maximumFractionDigits: x > 0 && x < 0.1 ? digits : 0 })} %`;
 
 export const fmtTime = (ms: number) => new Date(ms).toLocaleString("fr-FR", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
@@ -188,6 +235,6 @@ export function displayedAccounts(s: Snapshot | null, max = 300): string[] {
   for (const e of [...s.failures, ...(s.serviceFailures ?? []), ...s.incidents]) if (e.account) ids.add(e.account);
   // Comptes des tableaux stockage, webhooks, replays et exports : leur e-mail aussi.
   const storage = s.storage && "accounts" in s.storage ? s.storage.accounts : [];
-  for (const a of [...storage, ...(s.webhooks?.accounts ?? []), ...(s.replays?.accounts ?? []), ...(s.exports?.top ?? [])]) ids.add(a.account);
+  for (const a of [...storage, ...(s.webhooks?.accounts ?? []), ...(s.replays?.accounts ?? []), ...(s.exports?.top ?? []), ...(s.programs?.top ?? [])]) ids.add(a.account);
   return [...ids].sort().slice(0, max);
 }

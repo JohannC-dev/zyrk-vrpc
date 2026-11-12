@@ -473,12 +473,38 @@ funrun garde lui-même l'historique, borné : compteurs par compte et par jour
 (400 jours, table `measurements`, dont les issues : réussies, erreur du
 programme, CPU, lecture, durée, mémoire, sandbox, annulées, budget, autres
 limites, panne interne, refus pour file pleine), tendance par tranches de
-5 min (48 h), 200 derniers échecs des programmes, échecs dus au service et
-incidents (trois listes séparées), 100 derniers
+5 min (24 h), 50 derniers échecs des programmes, échecs dus au service et
+incidents (trois listes séparées), 20 derniers
 démarrages (avec arrêt propre ou non). Écrits environ chaque minute et à
 l'arrêt. Chaque incident est aussi dans les journaux (`execution_failed`,
 `sandbox_crashed`, `sandbox_memory_limit`, `sandbox_killed`,
 `live_index_restart`, `store_error`…, une répétition au plus par minute).
+La page se lit de haut en bas : **santé** (un statut vert / orange / rouge,
+les raisons et depuis quand, calculés par la page à partir de l'instantané ;
+seuils listés en bas de page), **indicateurs clés** (chaque valeur face à sa
+limite, avec une phrase d'explication), **courbes 24 h et 30 jours** (unité,
+fenêtre, tranche et limite indiquées), **qui consomme** (comptes du jour ou
+des 30 jours, programmes de la dernière heure environ, stockage, webhooks,
+exports, sandboxes), **événements** (incidents, échecs dus au service,
+redémarrages, et sur demande les échecs des programmes) et **réglages** en
+vigueur, dont les variables de lecture transmises aux sandboxes.
+
+Champs de l'instantané ajoutés pour cette page, tous tirés de la mémoire ou
+de lignes déjà lues (aucune écriture, aucune requête lourde ; un dashboard
+plus ancien les ignore, la page affiche « non disponible » face à un funrun
+plus ancien) : `latency` (médiane et p95 de la durée des exécutions et du
+temps de lecture, 15 min et 1 h, sur les 4 096 dernières exécutions),
+`programs` (programmes les plus gourmands et les plus en échec, heure en
+cours et précédente, en mémoire, perdu au redémarrage), `heldReads` (lectures
+d'exécution en attente : en cours, pic, accordées, refusées),
+`health.upstream` (appels au service de données : réussis, échoués, échecs
+de suite, dernière publication vue), `capacity.oldestReadyAt` (plus ancien
+job prêt, même requête que les files), `capacity.sandboxesStarted`,
+`config.heldReadsMax`, `config.heldReadsPerAccount`,
+`config.sandboxSwitches` (variables `FUNRUN_BATCH_READS`,
+`HISTORY_COLUMNS_DECODER`, `TOKEN_HISTORY_*` passées aux sandboxes) et
+`wallMs` dans chaque tranche de la tendance.
+
 **Aucune alerte automatique** : un funrun ou une gateway arrêté s'affiche en
 rouge sur la page (« funrun injoignable » / « gateway injoignable », avec
 l'heure de la dernière réponse), les coupures passées dans « Redémarrages » et

@@ -25,3 +25,58 @@ h2 { margin-top: 32px; }
 .notice.warn { border-left-color: var(--warn); } .notice.bad { border-left-color: var(--bad); }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .nowrap { white-space: nowrap; flex-wrap: nowrap; }
+/* Page admin « Fonctions » (components/funrun) */
+.fr-main { max-width: 1280px; }
+.fr-head h1 { margin-bottom: 4px; }
+.fr-refresh { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 14px; }
+.fr-refresh button { padding: 2px 10px; }
+.fr-stale { opacity: 0.55; }
+.fr-small { font-size: 13px; }
+.fr-toc { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 12px 0 0; font-size: 14px; position: sticky; top: 0; background: var(--bg); padding: 6px 0; z-index: 1; border-bottom: 1px solid var(--line); }
+.fr-toc a { color: var(--accent); text-decoration: none; }
+.fr-dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; background: var(--muted); vertical-align: baseline; flex: none; }
+.fr-dot-good { background: var(--good); } .fr-dot-warn { background: var(--warn); } .fr-dot-bad { background: var(--bad); }
+.fr-health { border: 1px solid var(--line); border-left: 6px solid var(--good); border-radius: 8px; padding: 14px 16px; margin-top: 16px; }
+.fr-health-warn { border-left-color: var(--warn); } .fr-health-bad { border-left-color: var(--bad); }
+.fr-health-top { display: flex; gap: 10px; align-items: flex-start; }
+.fr-health-top .fr-dot { width: 18px; height: 18px; margin-top: 6px; }
+.fr-health h2 { margin: 0; font-size: 24px; }
+.fr-reasons { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 8px; }
+.fr-reasons li { display: flex; gap: 4px; align-items: baseline; }
+.fr-reasons a { color: inherit; }
+.fr-health-parts { display: flex; flex-wrap: wrap; gap: 4px 18px; font-size: 14px; margin: 12px 0 4px; }
+.fr-kpis { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+.fr-kpi { border: 1px solid var(--line); border-top: 3px solid var(--line); border-radius: 6px; padding: 8px 12px; display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.fr-kpi.fr-good { border-top-color: var(--good); } .fr-kpi.fr-warn { border-top-color: var(--warn); } .fr-kpi.fr-bad { border-top-color: var(--bad); }
+.fr-kpi-label { font-size: 13px; font-weight: 600; }
+.fr-kpi strong { font-size: 20px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.fr-limit-of { font-size: 14px; font-weight: 400; color: var(--muted); }
+.fr-kpi-sub { font-size: 13px; }
+.fr-kpi-help { font-size: 12px; line-height: 1.35; }
+h3 { margin: 18px 0 8px; font-size: 16px; }
+.fr-charts { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 14px; margin-top: 10px; }
+@media (max-width: 520px) { .fr-charts { grid-template-columns: 1fr; } }
+.fr-chart { margin: 0; border: 1px solid var(--line); border-radius: 6px; padding: 8px 10px; min-width: 0; }
+.fr-chart figcaption { font-size: 14px; }
+.fr-what { display: block; font-size: 12px; }
+.fr-chart svg { width: 100%; height: auto; display: block; margin-top: 4px; }
+.fr-empty { margin: 24px 0; text-align: center; }
+.fr-grid { stroke: var(--line); stroke-width: 1; }
+.fr-axis { fill: var(--muted); font-size: 11px; font-family: system-ui, sans-serif; }
+.fr-line { fill: none; stroke-width: 1.6; stroke-linejoin: round; stroke-linecap: round; }
+.fr-limit { stroke: var(--bad); stroke-width: 1; stroke-dasharray: 5 4; }
+.fr-limit-text { fill: var(--bad); }
+.fr-off { fill: var(--line); opacity: 0.6; }
+.fr-legend { display: flex; flex-wrap: wrap; gap: 2px 14px; font-size: 12px; margin-top: 4px; }
+.fr-legend i { display: inline-block; width: 12px; height: 3px; margin-right: 5px; vertical-align: middle; }
+.fr-limit-key { border-top: 2px dashed var(--bad); height: 0 !important; }
+.fr-off-key { background: var(--line); height: 10px !important; }
+.fr-scroll { overflow-x: auto; }
+.fr-table { font-size: 14px; } .fr-table td, .fr-table th { vertical-align: top; }
+.fr-table th { font-weight: 600; font-size: 13px; }
+.fr-settings th { width: 1%; white-space: nowrap; }
+.fr-account { overflow-wrap: anywhere; }
+.fr-id { font-size: 11px; }
+.fr-more { margin-top: 6px; font-size: 13px; padding: 2px 10px; }
+details { margin-top: 12px; } summary { cursor: pointer; font-weight: 600; }
+.fr-scroll > .fr-table { min-width: 720px; }
