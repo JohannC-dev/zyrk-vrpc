@@ -121,6 +121,17 @@ pub enum TokenLayout {
     Split,
 }
 
+/// Tables of one place of the token rows ([`TokenLayout::places`]): the
+/// table of `mint,day,hod,blocks` and its index on `day` (which also holds
+/// `mint` and `hod`, the rest of the primary key), the table of
+/// `mint,day,hod,curves` (the same table when inline).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenPlace {
+    pub blocks: &'static str,
+    pub curves: &'static str,
+    pub day_index: &'static str,
+}
+
 /// Key of a token row: `(mint, day, hod)`.
 pub type TokenKey = (u32, i64, i64);
 
@@ -195,6 +206,32 @@ impl TokenLayout {
             TokenLayout::Split => {
                 "(SELECT b.mint AS mint,b.day AS day,b.hod AS hod,b.blocks AS blocks,c.curves AS curves FROM token_blocks b CROSS JOIN token_curves c ON c.mint=b.mint AND c.day=b.day AND c.hod=b.hod)"
             }
+        }
+    }
+
+    /// Where the rows are: one place, two while splitting (each key is in
+    /// exactly one of them). For readers that look rows up by key, place by
+    /// place, instead of through the `UNION ALL` of [`TokenLayout::blocks`].
+    pub fn places(self) -> &'static [TokenPlace] {
+        const INLINE: TokenPlace = TokenPlace {
+            blocks: "token_days",
+            curves: "token_days",
+            day_index: "token_days_day",
+        };
+        const SPLIT: TokenPlace = TokenPlace {
+            blocks: "token_blocks",
+            curves: "token_curves",
+            day_index: "token_blocks_day",
+        };
+        const V1: TokenPlace = TokenPlace {
+            blocks: "token_days_v1",
+            curves: "token_days_v1",
+            day_index: "token_days_day",
+        };
+        match self {
+            TokenLayout::Inline => &[INLINE],
+            TokenLayout::Splitting => &[SPLIT, V1],
+            TokenLayout::Split => &[SPLIT],
         }
     }
 

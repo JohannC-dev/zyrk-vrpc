@@ -17,7 +17,8 @@ FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d
 # tini relaie SIGTERM ; ca-certificates pour les commandes history2.
 RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates wget \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --uid 10001 --create-home --home-dir /data app
+    && useradd --uid 10001 --create-home --home-dir /data app \
+    && install -d -o app -g app -m 0700 /var/cache/token-api
 COPY --from=build /out/ /usr/local/bin/
 USER app
 ENTRYPOINT ["/usr/bin/tini", "--"]

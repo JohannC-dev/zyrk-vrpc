@@ -1760,11 +1760,10 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   (`export_busy`), mesures `exportRequests`/`exportBytes`/`exportReadMs`.
   La mesure est notée par la lecture elle-même, à sa fin : une lecture que la
   requête a abandonnée (`history_timeout`, 15 s) est comptée quand même (avant
-  ce correctif, ni elle ni une heure exportée ne l'étaient). La boucle qui
-  résout l'adresse de chaque mint d'une recherche, après la borne de travail
-  (`query_work_limit`), n'est pas bornée : la borner changerait les réponses
-  du sandbox et de l'API (une recherche qui réussit en un peu plus de 5 s
-  échouerait), elle reste donc telle quelle. Sans `FUNRUN_LIVE_INDEX_DIR`,
+  ce correctif, ni elle ni une heure exportée ne l'étaient). Une recherche
+  ne lit l'adresse que des mints qui peuvent entrer dans la page (ceux du
+  montant du curseur, puis ceux d'un montant au moins égal au `limit + 1`-ième),
+  en un lot recouvert : la réponse est la même qu'en les lisant tous. Sans `FUNRUN_LIVE_INDEX_DIR`,
   funrun l'écrit au démarrage : les exports et ces routes n'ont alors pas les
   heures ouvertes que les fonctions lisent.
   Un serveur qui n'a pas encore ces routes répond 404 : le CLI s'arrête avec

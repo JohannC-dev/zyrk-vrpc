@@ -54,7 +54,7 @@ use crate::model::{
     is_address, now_ms, random_id,
 };
 use crate::policy;
-use crate::upstream::{EventPage, MarketEvent, REPLAY_WAIT, ReplayQuery};
+use crate::upstream::{EventPage, MarketEvent, REPLAY_UNAVAILABLE, REPLAY_WAIT, ReplayQuery};
 use crate::windows::VolumeWindows;
 use funrun_proto::ipc::StorageArea;
 
@@ -1259,7 +1259,11 @@ where
                 waited += ms;
                 tokio::time::sleep(Duration::from_millis(ms)).await;
             }
-            Err(f) if f.kind() == Kind::Infrastructure && attempt < 4 => {
+            Err(f)
+                if f.kind() == Kind::Infrastructure
+                    && f.0.code != REPLAY_UNAVAILABLE
+                    && attempt < 4 =>
+            {
                 attempt += 1;
                 tokio::time::sleep(Duration::from_millis(500 << attempt)).await;
             }

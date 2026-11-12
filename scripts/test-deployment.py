@@ -46,8 +46,16 @@ assert order['read_only'] and 'thp2-live' in order['depends_on']
 assert order['restart'] == 'unless-stopped' and order.get('stop_grace_period')
 assert order['mem_limit'] and order['cpus'] and 'healthcheck' not in order
 assert services['token-api']['read_only']
-mount = services['token-api']['volumes'][0]
+mount, cache = services['token-api']['volumes']
 assert mount['type'] == 'volume' and mount['source'] == 'thp2-data' and mount['read_only']
+# The only place token-api writes (its root is read-only): replay runs and
+# SQLite's temporary files, on a volume of its own the image's `app` owns.
+assert cache['type'] == 'volume' and cache['source'] == 'token-api-cache' and not cache.get('read_only')
+assert cache['target'] == '/var/cache/token-api'
+api_env = services['token-api']['environment']
+assert api_env['TOKEN_API_REPLAY_DIR'].startswith(cache['target'] + '/')
+assert api_env['TMPDIR'] == cache['target'] and api_env['TOKEN_API_REPLAY_CACHE_HOURS'] == '12'
+assert 'install -d -o app -g app -m 0700 /var/cache/token-api' in (root / 'Dockerfile').read_text()
 assert mount['target'] == '/data' and '/data/thp2' in services['token-api']['command']
 assert 'TOKEN_HISTORY_RPC' not in services['token-api']['environment']
 assert '--data' not in services['token-api']['command']

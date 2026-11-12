@@ -43,7 +43,6 @@ use token_history::{
 mod ahead;
 mod b58;
 mod batch;
-mod btree;
 mod days;
 pub mod export;
 mod flat;

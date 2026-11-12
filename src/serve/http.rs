@@ -340,7 +340,8 @@ fn readiness(cfg: &HttpConfig, draining: bool) -> (u16, Value) {
         if ready { 200 } else { 503 },
         json!({"ready":ready,"draining":draining,"collectorReceivedMs":rx,
         "collectorFresh":fresh,"publisherFresh":publisher,"publisherError":stream.error,
-        "streamLosses":stream.losses,"contract":CONTRACT_VERSION}),
+        "streamLosses":stream.losses,"contract":CONTRACT_VERSION,
+        "replay":super::replay::dir_status()}),
     )
 }
 
@@ -352,7 +353,10 @@ pub fn serve(
     draining: Arc<AtomicBool>,
 ) -> Result<()> {
     // Replay runs left by an earlier process (preparations run on their own
-    // pool, never on these threads: see `replay`).
+    // pool, never on these threads: see `replay`). A replay directory that
+    // cannot be written is logged now, at deploy time, not on the first
+    // replay request.
+    let _ = super::replay::check_dir();
     super::replay::cleanup_stale();
     let server = Arc::new(Server::http(addr).map_err(|e| anyhow::anyhow!("bind {addr}: {e}"))?);
     eprintln!(

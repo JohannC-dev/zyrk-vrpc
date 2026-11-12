@@ -52,11 +52,24 @@ services:
     command: ["token-api", "run", "--thp2", "/data/thp2", "--listen", "0.0.0.0:8787"]
     environment:
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?}
+      # Seul endroit où token-api écrit (racine en lecture seule) : les heures
+      # préparées des replays (≈ 125 Mo par heure de tous les tokens,
+      # TOKEN_API_REPLAY_CACHE_HOURS heures gardées) et les fichiers
+      # temporaires de SQLite (TMPDIR). Un volume à lui, sur disque, vidé de
+      # ce qu'a laissé le processus précédent au démarrage (docs/DEPLOY.md).
+      TOKEN_API_REPLAY_DIR: /var/cache/token-api/replay
+      TOKEN_API_REPLAY_CACHE_HOURS: ${TOKEN_API_REPLAY_CACHE_HOURS:-12}
+      TMPDIR: /var/cache/token-api
     volumes:
       - type: volume
         source: thp2-data
         target: /data
         read_only: true
+      # Créé vide au premier démarrage, propriétaire `app` (le dossier de
+      # l'image, voir Dockerfile).
+      - type: volume
+        source: token-api-cache
+        target: /var/cache/token-api
     read_only: true
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8787/health/live || exit 1"]
@@ -69,3 +82,4 @@ services:
 
 volumes:
   thp2-data: {}
+  token-api-cache: {}
