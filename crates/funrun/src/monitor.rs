@@ -15,7 +15,7 @@
 //! (scrubbed of quoted fragments, see [`scrub`]).
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -186,8 +186,13 @@ pub struct Bucket {
     pub cpu_ms: f64,
     pub read_ms: f64,
     /// Wall-clock time of the attempts that ran (average duration:
-    /// `wallMs / attempts`). Absent from buckets saved before it existed.
+    /// `wallMs / ranAttempts`). Absent from buckets saved before it existed.
     pub wall_ms: f64,
+    /// Attempts that really ran (a duration above zero: not a refusal nor
+    /// a cancellation before the start). `None` in buckets saved before it
+    /// existed: their average duration is unknown, not zero.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ran_attempts: Option<u64>,
     /// Highest values sampled by the scheduler during the bucket.
     pub max_running: u64,
     pub max_ready: u64,
@@ -404,6 +409,7 @@ impl Monitor {
         if inner.trend.back().is_none_or(|b| b.t < t) {
             inner.trend.push_back(Bucket {
                 t,
+                ran_attempts: Some(0),
                 ..Bucket::default()
             });
             while inner.trend.len() > BUCKETS {
@@ -481,6 +487,9 @@ impl Monitor {
         bucket.cpu_ms += finite(cpu_ms);
         bucket.read_ms += read_ms;
         bucket.wall_ms += wall_ms;
+        if wall_ms > 0.0 {
+            *bucket.ran_attempts.get_or_insert(0) += 1;
+        }
         match outcome {
             Ending::Refused => bucket.refused += 1,
             Ending::Ok => {
@@ -734,6 +743,13 @@ impl Monitor {
                     b.cpu_ms += own.cpu_ms;
                     b.read_ms += own.read_ms;
                     b.wall_ms += own.wall_ms;
+                    // A bucket saved before `ranAttempts` measured no
+                    // duration (its `wallMs` is 0): the sum covers what this
+                    // process ran.
+                    b.ran_attempts = match (b.ran_attempts, own.ran_attempts) {
+                        (None, None) => None,
+                        (x, y) => Some(x.unwrap_or(0) + y.unwrap_or(0)),
+                    };
                     b.max_running = b.max_running.max(own.max_running);
                     b.max_ready = b.max_ready.max(own.max_ready);
                     b.max_sandboxes = b.max_sandboxes.max(own.max_sandboxes);
@@ -772,21 +788,46 @@ impl Monitor {
         self.report_at(now_ms())
     }
 
-    fn report_at(&self, now: i64) -> Value {
+    /// What [`Monitor::report_at`] copies under the lock (benchmark).
+    #[cfg(test)]
+    fn report_hold_at(&self, now: i64) -> Raw {
+        self.raw(now)
+    }
+
+    /// The raw state, copied under the lock (every attempt end takes it):
+    /// flat copies only, with shared ids ([`Programs`]); merging, sorting
+    /// and JSON come after it is released.
+    fn raw(&self, now: i64) -> Raw {
         let mut guard = self.lock();
-        let programs = guard.programs.report(now);
+        guard.programs.roll(now);
         let inner = &*guard;
+        Raw {
+            programs: inner.programs.copy(),
+            timings: inner.timings.iter().copied().collect(),
+            probe: inner.probe.clone(),
+            live: inner.live.clone(),
+            totals: inner.totals,
+            incident_counts: inner.incident_counts.clone(),
+            trend: inner.trend.iter().cloned().collect(),
+            failures: inner.failures.iter().rev().cloned().collect(),
+            service_failures: inner.service_failures.iter().rev().cloned().collect(),
+            incidents: inner.incidents.iter().rev().cloned().collect(),
+        }
+    }
+
+    fn report_at(&self, now: i64) -> Value {
+        let raw = self.raw(now);
         json!({
-            "latency": latency(&inner.timings, now),
-            "programs": programs,
-            "probe": inner.probe,
-            "liveIndex": inner.live,
-            "totals": inner.totals.to_json(),
-            "incidentCounts": inner.incident_counts,
-            "trend": inner.trend,
-            "failures": inner.failures.iter().rev().collect::<Vec<_>>(),
-            "serviceFailures": inner.service_failures.iter().rev().collect::<Vec<_>>(),
-            "incidents": inner.incidents.iter().rev().collect::<Vec<_>>(),
+            "latency": latency(&raw.timings, now),
+            "programs": raw.programs.report(),
+            "probe": raw.probe,
+            "liveIndex": raw.live,
+            "totals": raw.totals.to_json(),
+            "incidentCounts": raw.incident_counts,
+            "trend": raw.trend,
+            "failures": raw.failures,
+            "serviceFailures": raw.service_failures,
+            "incidents": raw.incidents,
         })
     }
 
@@ -799,6 +840,24 @@ impl Monitor {
     }
 }
 
+/// [`Monitor::raw`]: the monitor's state, copied under its lock.
+struct Raw {
+    programs: ProgramsCopy,
+    timings: Vec<(i64, f32, f32)>,
+    probe: Option<Probe>,
+    live: LiveIndexState,
+    totals: EndingCounts,
+    incident_counts: std::collections::BTreeMap<String, u64>,
+    trend: Vec<Bucket>,
+    failures: Vec<Entry>,
+    service_failures: Vec<Entry>,
+    incidents: Vec<Entry>,
+}
+
+/// Per account, per program (ids shared, so copying is cheap and an
+/// attempt end of a program already tracked allocates nothing).
+type ProgramMap = HashMap<Arc<str>, HashMap<Arc<str>, ProgramUsage>>;
+
 /// Usage per program over the current and the previous UTC hour (so 1 to 2
 /// hours), in memory only: what the snapshot's "who is consuming" lists.
 /// Lost on restart (the per-account daily counters are not).
@@ -806,8 +865,11 @@ impl Monitor {
 struct Programs {
     /// Start of the current hour slot.
     slot: i64,
-    current: HashMap<(String, String), ProgramUsage>,
-    previous: HashMap<(String, String), ProgramUsage>,
+    current: ProgramMap,
+    /// Frozen once its hour is over: shared with snapshots, not copied.
+    previous: Arc<ProgramMap>,
+    /// (account, program) pairs in `current`.
+    tracked: usize,
     /// Attempts of programs not tracked (more than [`PROGRAMS_TRACKED`]).
     untracked: u64,
     untracked_previous: u64,
@@ -822,7 +884,16 @@ struct ProgramUsage {
     cpu_ms: f64,
     read_ms: f64,
     wall_ms: f64,
-    last_code: Option<String>,
+    last_code: Option<Arc<str>>,
+}
+
+/// [`Programs`] under the lock: the previous hour shared, the current one
+/// flattened to `(account, program, usage)`.
+struct ProgramsCopy {
+    since: i64,
+    untracked: u64,
+    previous: Arc<ProgramMap>,
+    rows: Vec<(Arc<str>, Arc<str>, ProgramUsage)>,
 }
 
 impl ProgramUsage {
@@ -847,11 +918,13 @@ impl Programs {
             return;
         }
         if slot == self.slot + HOUR_MS {
-            self.previous = std::mem::take(&mut self.current);
+            self.previous = Arc::new(std::mem::take(&mut self.current));
             self.untracked_previous = std::mem::take(&mut self.untracked);
+            self.tracked = 0;
         } else if slot > self.slot {
-            self.previous.clear();
+            self.previous = Arc::default();
             self.current.clear();
+            self.tracked = 0;
             self.untracked_previous = 0;
             self.untracked = 0;
         } else {
@@ -874,15 +947,26 @@ impl Programs {
         wall_ms: f64,
     ) {
         self.roll(now);
-        let key = (account.to_string(), program.to_string());
-        let full = self.current.len() >= PROGRAMS_TRACKED;
-        let usage = match self.current.get_mut(&key) {
+        let full = self.tracked >= PROGRAMS_TRACKED;
+        // Looked up by reference: ids are allocated only for a new program.
+        let usage = match self
+            .current
+            .get_mut(account)
+            .and_then(|programs| programs.get_mut(program))
+        {
             Some(u) => u,
             None if full => {
                 self.untracked += 1;
                 return;
             }
-            None => self.current.entry(key).or_default(),
+            None => {
+                self.tracked += 1;
+                let programs = match self.current.get_mut(account) {
+                    Some(p) => p,
+                    None => self.current.entry(Arc::from(account)).or_default(),
+                };
+                programs.entry(Arc::from(program)).or_default()
+            }
         };
         usage.cpu_ms += cpu_ms;
         usage.read_ms += read_ms;
@@ -896,28 +980,63 @@ impl Programs {
                 if other.is_service() {
                     usage.service_failed += 1;
                 }
-                usage.last_code = Some(code.unwrap_or(other.name()).chars().take(64).collect());
+                let code = code.unwrap_or(other.name());
+                let code = &code[..code.char_indices().nth(64).map_or(code.len(), |(i, _)| i)];
+                if usage.last_code.as_deref() != Some(code) {
+                    usage.last_code = Some(Arc::from(code));
+                }
             }
         }
     }
 
+    /// Flat copy (call [`Programs::roll`] first).
+    fn copy(&self) -> ProgramsCopy {
+        let mut rows = Vec::with_capacity(self.tracked);
+        for (account, programs) in &self.current {
+            for (program, u) in programs {
+                rows.push((account.clone(), program.clone(), u.clone()));
+            }
+        }
+        ProgramsCopy {
+            since: if self.previous.is_empty() && self.untracked_previous == 0 {
+                self.slot
+            } else {
+                self.slot - HOUR_MS
+            },
+            untracked: self.untracked + self.untracked_previous,
+            previous: self.previous.clone(),
+            rows,
+        }
+    }
+}
+
+impl ProgramsCopy {
     /// The [`TOP_PROGRAMS`] programs using the most CPU, then those failing
-    /// most (each once), with the window they cover.
-    fn report(&mut self, now: i64) -> Value {
-        self.roll(now);
-        let mut all: HashMap<&(String, String), ProgramUsage> = HashMap::new();
-        for (k, u) in self.previous.iter().chain(self.current.iter()) {
-            all.entry(k).or_default().merge(u);
+    /// most (each once), with the window they cover. `programCount`:
+    /// distinct (account, program) pairs.
+    fn report(&self) -> Value {
+        let mut all: HashMap<(&str, &str), ProgramUsage> = HashMap::new();
+        for (account, programs) in self.previous.iter() {
+            for (program, u) in programs {
+                all.entry((account, program)).or_default().merge(u);
+            }
+        }
+        for (account, program, u) in &self.rows {
+            all.entry((account, program)).or_default().merge(u);
         }
         let count = all.len();
-        let mut rows: Vec<(&(String, String), ProgramUsage)> = all.into_iter().collect();
-        rows.sort_by(|a, b| b.1.cpu_ms.total_cmp(&a.1.cpu_ms).then_with(|| a.0.cmp(b.0)));
-        let mut listed: Vec<(&(String, String), ProgramUsage)> =
+        let mut rows: Vec<((&str, &str), ProgramUsage)> = all.into_iter().collect();
+        rows.sort_by(|a, b| {
+            b.1.cpu_ms
+                .total_cmp(&a.1.cpu_ms)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let mut listed: Vec<((&str, &str), ProgramUsage)> =
             rows.iter().take(TOP_PROGRAMS).cloned().collect();
         rows.sort_by(|a, b| {
             (b.1.failed + b.1.refused)
                 .cmp(&(a.1.failed + a.1.refused))
-                .then_with(|| a.0.cmp(b.0))
+                .then_with(|| a.0.cmp(&b.0))
         });
         for row in rows
             .iter()
@@ -930,9 +1049,9 @@ impl Programs {
         }
         let round = |v: f64| (v * 10.0).round() / 10.0;
         json!({
-            "since": if self.previous.is_empty() && self.untracked_previous == 0 { self.slot } else { self.slot - HOUR_MS },
+            "since": self.since,
             "programCount": count,
-            "untracked": self.untracked + self.untracked_previous,
+            "untracked": self.untracked,
             "top": listed.iter().map(|((account, program), u)| json!({
                 "account": account,
                 "program": program,
@@ -943,7 +1062,7 @@ impl Programs {
                 "cpuMs": round(u.cpu_ms),
                 "readMs": round(u.read_ms),
                 "wallMs": round(u.wall_ms),
-                "lastCode": u.last_code,
+                "lastCode": u.last_code.as_deref(),
             })).collect::<Vec<_>>(),
         })
     }
@@ -953,7 +1072,7 @@ impl Programs {
 /// [`LATENCY_WINDOWS_MS`] (at most [`TIMINGS`] values sorted per window).
 /// `coveredMs`: the time the kept samples reach back (shorter than the
 /// window when more attempts ended than are kept).
-fn latency(timings: &VecDeque<(i64, f32, f32)>, now: i64) -> Value {
+fn latency(timings: &[(i64, f32, f32)], now: i64) -> Value {
     let pct = |sorted: &[f32], p: f64| -> Value {
         if sorted.is_empty() {
             return Value::Null;
@@ -962,7 +1081,7 @@ fn latency(timings: &VecDeque<(i64, f32, f32)>, now: i64) -> Value {
         json!((f64::from(sorted[i]) * 10.0).round() / 10.0)
     };
     let full = timings.len() >= TIMINGS;
-    let oldest = timings.front().map(|t| t.0);
+    let oldest = timings.first().map(|t| t.0);
     let windows: Vec<Value> = LATENCY_WINDOWS_MS
         .iter()
         .map(|&window| {
@@ -1005,7 +1124,10 @@ fn read_keyed(path: &Path, key: &str) -> Option<u64> {
 }
 
 /// Memory, pids and CPU throttling of a cgroup v2 directory (`max` files
-/// holding `max` are reported as null).
+/// holding `max` are reported as null). `memory.current` includes the page
+/// cache, which the kernel reclaims by itself before any OOM kill:
+/// `memoryInactiveFileBytes` (`memory.stat`) is the part it frees first,
+/// and `memoryCurrent - inactive_file` the usual "working set".
 pub fn cgroup_report(root: &Path) -> Value {
     let file = |name: &str| root.join(name);
     if !file("memory.current").exists() {
@@ -1015,6 +1137,8 @@ pub fn cgroup_report(root: &Path) -> Value {
         "memoryBytes": read_number(&file("memory.current")),
         "memoryMaxBytes": read_number(&file("memory.max")),
         "memoryPeakBytes": read_number(&file("memory.peak")),
+        "memoryAnonBytes": read_keyed(&file("memory.stat"), "anon"),
+        "memoryInactiveFileBytes": read_keyed(&file("memory.stat"), "inactive_file"),
         "oomKills": read_keyed(&file("memory.events"), "oom_kill"),
         "pids": read_number(&file("pids.current")),
         "pidsMax": read_number(&file("pids.max")),
@@ -1385,6 +1509,64 @@ mod tests {
     }
 
     #[test]
+    fn average_durations_count_only_attempts_that_ran() {
+        let m = Monitor::default();
+        let now = 2_000_000_000_000 - 2_000_000_000_000 % BUCKET_MS + 10;
+        m.attempt_at(now, "a", "p", "e", Ending::Ok, None, 1.0, 0.0, 1000.0);
+        m.attempt_at(now, "a", "p", "e", Ending::Ok, None, 1.0, 0.0, 3000.0);
+        // Cancelled before starting, and refused: no duration.
+        m.attempt_at(now, "a", "p", "e", Ending::Cancelled, None, 0.0, 0.0, 0.0);
+        m.attempt_at(now, "a", "p", "", Ending::Refused, None, 0.0, 0.0, 0.0);
+        let trend = m.report_at(now)["trend"].clone();
+        assert_eq!(trend[0]["attempts"], 3);
+        assert_eq!(trend[0]["ranAttempts"], 2);
+        assert_eq!(trend[0]["wallMs"], 4000.0);
+        // Saved before `ranAttempts` existed: unknown, and kept unknown.
+        let old: Bucket =
+            serde_json::from_value(json!({"t": now - BUCKET_MS, "attempts": 4})).unwrap();
+        assert_eq!(old.ran_attempts, None);
+        assert!(
+            serde_json::to_value(&old)
+                .unwrap()
+                .get("ranAttempts")
+                .is_none()
+        );
+        // An old bucket summed with this process' one counts what this
+        // process ran.
+        let same = Bucket {
+            t: now - now.rem_euclid(BUCKET_MS),
+            attempts: 9,
+            ..Bucket::default()
+        };
+        m.restore(vec![old, same], Vec::new());
+        let trend = m.report_at(now)["trend"].clone();
+        assert!(trend[0].get("ranAttempts").is_none());
+        assert_eq!(trend[1]["ranAttempts"], 2);
+        assert_eq!(trend[1]["attempts"], 12);
+    }
+
+    #[test]
+    fn a_program_already_tracked_is_found_by_reference() {
+        let mut p = Programs::default();
+        let now = 2_000_000_000_000;
+        for _ in 0..3 {
+            p.add(now, "a", "x", Ending::Program, Some("boom"), 1.0, 0.0, 1.0);
+        }
+        p.add(now, "a", "y", Ending::Ok, None, 1.0, 0.0, 1.0);
+        p.add(now, "b", "x", Ending::Ok, None, 1.0, 0.0, 1.0);
+        assert_eq!(p.tracked, 3);
+        assert_eq!(p.current.len(), 2);
+        let code = p.current["a"]["x"].last_code.clone().unwrap();
+        p.add(now, "a", "x", Ending::Program, Some("boom"), 1.0, 0.0, 1.0);
+        // Same code: the shared one is kept, nothing allocated.
+        assert!(Arc::ptr_eq(
+            &code,
+            p.current["a"]["x"].last_code.as_ref().unwrap()
+        ));
+        assert_eq!(p.current["a"]["x"].attempts, 4);
+    }
+
+    #[test]
     fn messages_lose_quoted_data_and_length() {
         assert_eq!(
             scrub(r#"json: invalid type: string "secret", expected u64"#),
@@ -1402,6 +1584,11 @@ mod tests {
         std::fs::write(dir.path().join("memory.current"), "1000\n").unwrap();
         std::fs::write(dir.path().join("memory.max"), "max\n").unwrap();
         std::fs::write(
+            dir.path().join("memory.stat"),
+            "anon 600\nfile 400\nactive_file 150\ninactive_file 250\n",
+        )
+        .unwrap();
+        std::fs::write(
             dir.path().join("memory.events"),
             "low 0\nhigh 0\nmax 3\noom 1\noom_kill 2\n",
         )
@@ -1414,8 +1601,90 @@ mod tests {
         let report = cgroup_report(dir.path());
         assert_eq!(report["memoryBytes"], 1000);
         assert_eq!(report["memoryMaxBytes"], Value::Null);
+        assert_eq!(report["memoryAnonBytes"], 600);
+        assert_eq!(report["memoryInactiveFileBytes"], 250);
         assert_eq!(report["oomKills"], 2);
         assert_eq!(report["cpuUsageUs"], 77);
         assert_eq!(report["cpuThrottledUs"], 5);
+    }
+}
+
+#[cfg(test)]
+mod lock_bench {
+    use super::*;
+
+    /// Synthetic worst case: 2 × PROGRAMS_TRACKED programs over two hours,
+    /// TIMINGS durations, full trend and rings. Prints the median time the
+    /// snapshot holds the monitor's lock, and of one attempt end.
+    #[test]
+    #[ignore]
+    fn lock_hold_worst_case() {
+        let m = Monitor::default();
+        let hour = 2_000_000_000_000 - 2_000_000_000_000 % HOUR_MS;
+        for (slot, base) in [(hour - HOUR_MS, 0), (hour, PROGRAMS_TRACKED)] {
+            for i in 0..PROGRAMS_TRACKED {
+                let n = base + i;
+                m.attempt_at(
+                    slot + 1 + (i as i64 % 1000),
+                    &format!("account-{:06}", n / 4),
+                    &format!("program-{n:06}"),
+                    "exec",
+                    if n % 7 == 0 {
+                        Ending::Program
+                    } else {
+                        Ending::Ok
+                    },
+                    Some("program_error"),
+                    (n % 977) as f64,
+                    3.0,
+                    40.0 + (n % 1000) as f64,
+                );
+            }
+        }
+        let now = hour + 30 * 60_000;
+        for i in 0..TIMINGS {
+            m.attempt_at(
+                now - 1000 - i as i64,
+                "account-000001",
+                "program-000004",
+                "e",
+                Ending::Ok,
+                None,
+                1.0,
+                (i % 13) as f64,
+                (i * 7919 % 10_007) as f64,
+            );
+        }
+        let mut hold = Vec::new();
+        for _ in 0..31 {
+            let t = std::time::Instant::now();
+            let v = m.report_hold_at(now);
+            hold.push(t.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(v);
+        }
+        hold.sort_by(f64::total_cmp);
+        let mut add = Vec::new();
+        for _ in 0..31 {
+            let t = std::time::Instant::now();
+            for _ in 0..1000 {
+                m.attempt_at(
+                    now,
+                    "account-000001",
+                    "program-000004",
+                    "e",
+                    Ending::Ok,
+                    None,
+                    1.0,
+                    1.0,
+                    5.0,
+                );
+            }
+            add.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        add.sort_by(f64::total_cmp);
+        eprintln!(
+            "LOCKBENCH snapshot lock hold median {:.3} ms (min {:.3}, max {:.3}); 1000 attempt ends median {:.3} ms",
+            hold[15], hold[0], hold[30], add[15]
+        );
     }
 }

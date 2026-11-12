@@ -502,8 +502,28 @@ de suite, dernière publication vue), `capacity.oldestReadyAt` (plus ancien
 job prêt, même requête que les files), `capacity.sandboxesStarted`,
 `config.heldReadsMax`, `config.heldReadsPerAccount`,
 `config.sandboxSwitches` (variables `FUNRUN_BATCH_READS`,
-`HISTORY_COLUMNS_DECODER`, `TOKEN_HISTORY_*` passées aux sandboxes) et
-`wallMs` dans chaque tranche de la tendance.
+`HISTORY_COLUMNS_DECODER`, `TOKEN_HISTORY_*` passées aux sandboxes),
+`wallMs` et `ranAttempts` (exécutions qui ont vraiment tourné : la durée
+moyenne est `wallMs / ranAttempts` ; une tranche sans ce champ, enregistrée
+avant, est « non mesurée ») dans chaque tranche de la tendance,
+`capacity.runnable` (jobs prêts qui **pourraient** démarrer : leur compte a
+une place libre, leur programme n'est pas en déploiement, le compte n'est
+pas refusé — seul ce signal colore la santé), `capacity.heldBack` (jobs
+retenus exprès par les limites de leur compte : exécutions parallèles,
+places de replay, déploiement, compte refusé), par compte `ready`,
+`oldestReadyAt` et `heldBy`, `health.upstream.gateway` (appels à la gateway
+pour vérifier les comptes, comptés à part du service de données),
+`health.upstream.lastEventsReadAt` et `eventsReadingSince` (dernière lecture
+du flux de marché et début de la série de lectures : funrun ne lit le flux
+que si un abonnement ou une fenêtre de volume en a besoin) et, dans
+`capacity.cgroup`, `memoryAnonBytes` et `memoryInactiveFileBytes`
+(`memory.stat` : la mémoire du conteneur sans le cache que le noyau libère
+seul).
+
+Règles de santé de la page, et pourquoi : voir l'en-tête de
+`dashboard/lib/funrunHealth.ts`. En bref, seule une gêne du **service**
+colore la page ; ce qu'un compte s'inflige à lui-même (sa file pleine, ses
+exécutions parallèles prises, un gros replay) va dans « Qui consomme ».
 
 **Aucune alerte automatique** : un funrun ou une gateway arrêté s'affiche en
 rouge sur la page (« funrun injoignable » / « gateway injoignable », avec
