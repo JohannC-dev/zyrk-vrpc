@@ -44,7 +44,10 @@ fn tokens(dir: &Path, since: i64, until: i64) -> Result<Vec<(String, u64)>> {
     let db = Connection::open(dir.join("index.sqlite"))?;
     let (h0, h1) = (since / 3_600_000, until / 3_600_000);
     let mut rows: HashMap<u32, u64> = HashMap::new();
-    let mut st = db.prepare("SELECT mint,day,blocks FROM token_days")?;
+    let mut st = db.prepare(&format!(
+        "SELECT mint,day,blocks FROM {}",
+        token_history::thp2::TokenLayout::of(&db)?.blocks()
+    ))?;
     let mut q = st.query([])?;
     while let Some(r) = q.next()? {
         let (mint, day, blob): (u32, i64, Vec<u8>) = (r.get(0)?, r.get(1)?, r.get(2)?);
