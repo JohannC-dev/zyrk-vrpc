@@ -409,6 +409,11 @@ pub trait Upstream: Send + Sync {
     async fn replay_prices(&self, _query: &ReplayQuery, _rule: &Value) -> Result<Value, Fault> {
         Err(fault(Kind::Infrastructure, "replay_unavailable"))
     }
+    /// What the admin snapshot shows of the calls to the data service
+    /// (`null`: not tracked, e.g. a test double).
+    fn health(&self) -> Value {
+        Value::Null
+    }
 }
 
 /// What a replay reads: a window, its tokens (`None`: every token), a cursor.
@@ -458,6 +463,26 @@ pub struct UpstreamConfig {
 pub struct HttpUpstream {
     config: UpstreamConfig,
     client: reqwest::Client,
+    calls: std::sync::Mutex<Calls>,
+}
+
+/// In-memory counters of the calls made (admin snapshot, [`Upstream::health`]):
+/// nothing is written anywhere.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Calls {
+    ok: u64,
+    /// No answer, an unreadable one, or a 5xx.
+    failed: u64,
+    consecutive_failures: u64,
+    last_ok_at: Option<i64>,
+    last_failure_at: Option<i64>,
+    last_failure_code: Option<String>,
+    /// Newest publication seen (its provider time, `time.ms`), and when.
+    newest_event_ms: Option<i64>,
+    newest_event_seen_at: Option<i64>,
+    head_seq: Option<i64>,
+    stream_losses: Option<i64>,
 }
 
 fn unavailable() -> Fault {
@@ -479,7 +504,37 @@ impl HttpUpstream {
             .timeout(Duration::from_secs(15))
             .build()
             .expect("HTTP client");
-        HttpUpstream { config, client }
+        HttpUpstream {
+            config,
+            client,
+            calls: Default::default(),
+        }
+    }
+
+    fn calls(&self) -> std::sync::MutexGuard<'_, Calls> {
+        self.calls.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Counts an answer (`Ok(status)`) or a failure to get one.
+    fn note(&self, result: Result<u16, &Fault>) {
+        let now = crate::model::now_ms();
+        let mut c = self.calls();
+        match result {
+            Ok(status) if status < 500 => {
+                c.ok += 1;
+                c.consecutive_failures = 0;
+                c.last_ok_at = Some(now);
+            }
+            other => {
+                c.failed += 1;
+                c.consecutive_failures += 1;
+                c.last_failure_at = Some(now);
+                c.last_failure_code = Some(match other {
+                    Ok(status) => format!("http_{status}"),
+                    Err(f) => f.code().to_string(),
+                });
+            }
+        }
     }
 
     fn url(base: &str, path: &str) -> String {
@@ -491,6 +546,21 @@ impl HttpUpstream {
     }
 
     async fn send_within(
+        &self,
+        request: reqwest::RequestBuilder,
+        max: usize,
+    ) -> Result<(u16, Value), Fault> {
+        let result = self.receive(request, max).await;
+        match &result {
+            Ok((status, _)) => self.note(Ok(*status)),
+            // An answer too large is the caller's page, not an outage.
+            Err(f) if f.code() == "upstream_page_too_large" => self.note(Ok(200)),
+            Err(f) => self.note(Err(f)),
+        }
+        result
+    }
+
+    async fn receive(
         &self,
         request: reqwest::RequestBuilder,
         max: usize,
@@ -599,7 +669,21 @@ impl HttpUpstream {
                 ],
             )
             .await?;
-        EventPage::decode(body).map_err(|e| invalid_response("events", &e))
+        let page = EventPage::decode(body).map_err(|e| invalid_response("events", &e))?;
+        let newest = page.items.iter().filter_map(MarketEvent::time_ms).max();
+        let mut c = self.calls();
+        c.head_seq = Some(page.head_seq);
+        if page.stream_losses.is_some() {
+            c.stream_losses = page.stream_losses;
+        }
+        if let Some(t) = newest
+            && c.newest_event_ms.is_none_or(|old| t > old)
+        {
+            c.newest_event_ms = Some(t);
+            c.newest_event_seen_at = Some(crate::model::now_ms());
+        }
+        drop(c);
+        Ok(page)
     }
 }
 
@@ -617,6 +701,10 @@ fn percent_encode(text: &str) -> String {
 
 #[async_trait]
 impl Upstream for HttpUpstream {
+    fn health(&self) -> Value {
+        serde_json::to_value(&*self.calls()).unwrap_or(Value::Null)
+    }
+
     async fn replay_events(&self, query: &ReplayQuery) -> Result<Value, Fault> {
         self.replay_read("/internal/v1/replay/events", &query.params())
             .await
@@ -743,6 +831,34 @@ impl Upstream for HttpUpstream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn calls_to_the_data_service_are_counted_in_memory() {
+        let upstream = HttpUpstream::new(UpstreamConfig {
+            // Nothing listens on port 9 of localhost: no answer.
+            rust_url: "http://127.0.0.1:9".into(),
+            rust_token: "t".into(),
+            gateway_url: "http://127.0.0.1:9".into(),
+            service_token: "t".into(),
+        });
+        assert_eq!(upstream.health()["ok"], 0);
+        assert!(upstream.events(0, 1).await.is_err());
+        let health = upstream.health();
+        assert_eq!(health["failed"], 1);
+        assert_eq!(health["consecutiveFailures"], 1);
+        assert_eq!(health["lastFailureCode"], "upstream_unavailable");
+        upstream.note(Ok(200));
+        let health = upstream.health();
+        assert_eq!(
+            (
+                health["ok"].as_u64(),
+                health["consecutiveFailures"].as_u64()
+            ),
+            (Some(1), Some(0))
+        );
+        upstream.note(Ok(503));
+        assert_eq!(upstream.health()["lastFailureCode"], "http_503");
+    }
 
     #[test]
     fn market_events_keep_unknown_fields() {

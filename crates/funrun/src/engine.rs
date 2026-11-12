@@ -295,6 +295,7 @@ impl Engine {
                 Some("service_restarted"),
                 0.0,
                 0.0,
+                0.0,
             );
         }
         Ok(())
@@ -311,6 +312,7 @@ impl Engine {
             "",
             Ending::Refused,
             Some("service_capacity"),
+            0.0,
             0.0,
             0.0,
         );

@@ -12,6 +12,18 @@
 //! starts, and a few `/proc` and cgroup files. The [`TOP_ACCOUNTS`] busiest
 //! accounts are listed; `otherAccounts` is the daily totals minus them.
 //! The HTTP route also caches it for [`CACHE_MS`] (`server.rs`).
+//!
+//! Added later, all from memory or from rows already read (an older
+//! dashboard ignores them, a newer one shows "not available" without them):
+//! `latency` (p50/p95 of execution and read durations, [`crate::monitor`]),
+//! `programs` (the busiest and most failing programs of the last 1 to 2
+//! hours, in memory),
+//! `heldReads` (held execution reads, [`crate::exec_wait`]), `upstream`
+//! (calls to the data service, [`crate::upstream::Upstream::health`]),
+//! `capacity.oldestReadyAt` (oldest job waiting to run, same query as the
+//! queues), `capacity.sandboxesStarted`, `config.sandboxSwitches` (the read
+//! path, decoder and batching variables the sandboxes run with) and the
+//! held-read caps in `config`. See docs/FUNCTIONS.md, "Admin snapshot".
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde_json::{Value, json};
@@ -273,7 +285,7 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
     let pool = engine.pool.config();
     let options = &engine.options;
 
-    let queues = engine.db.read(|s| s.admin_queues())?;
+    let queues = engine.db.read(|s| s.admin_queues(now))?;
     // Accounts with live work, from memory and the active jobs.
     let mut accounts: HashMap<String, Account> = HashMap::new();
     for q in &queues {
@@ -419,6 +431,21 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
     let active_accounts: HashSet<&String> = live.running.keys().collect();
     let queued: u64 = queues.iter().map(|q| q.queued).sum();
     let workflows: u64 = queues.iter().map(|q| q.workflows).sum();
+    let oldest_ready_at = queues.iter().filter_map(|q| q.oldest_ready_at).min();
+    // The sandboxes' environment holds paths and switches only (no secret:
+    // it is cleared and rebuilt by `main.rs`); only the forwarded switches
+    // are shown.
+    let switches: serde_json::Map<String, Value> = pool
+        .env
+        .iter()
+        .filter(|(k, _)| crate::sandbox::FORWARDED_ENV.contains(&k.as_str()))
+        .map(|(k, v)| {
+            (
+                k.clone(),
+                Value::from(v.chars().take(64).collect::<String>()),
+            )
+        })
+        .collect();
     let running: usize = live.running.values().sum();
     let waiting: u32 = live.waiting.values().sum();
 
@@ -436,6 +463,7 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
         "health": {
             "stopping": live.stopping,
             "probe": take("probe", &mut report),
+            "upstream": engine.upstream.health(),
             "liveIndex": take("liveIndex", &mut report),
         },
         "config": {
@@ -453,6 +481,9 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
             "workflowCpuMs": options.account.workflow_cpu_ms,
             "workflowReadMs": options.account.workflow_read_ms,
             "workflowReadBytes": options.account.workflow_read_bytes,
+            "heldReadsMax": options.wait.max_held,
+            "heldReadsPerAccount": options.wait.max_held_per_account,
+            "sandboxSwitches": switches,
         },
         "capacity": {
             "sandboxes": sandbox_count,
@@ -463,6 +494,8 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
             "queued": queued,
             "workflows": workflows,
             "deploying": live.deploying,
+            "oldestReadyAt": oldest_ready_at,
+            "sandboxesStarted": engine.pool.spawned.load(std::sync::atomic::Ordering::Relaxed),
             "dbBytes": engine.db.file_bytes(),
             "processRssBytes": rss_bytes(std::process::id()),
             "cgroup": monitor.cgroup(),
@@ -476,6 +509,9 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
             v["day"] = day.clone().into();
             v
         }).collect::<Vec<_>>(),
+        "latency": take("latency", &mut report),
+        "programs": take("programs", &mut report),
+        "heldReads": engine.db.watchers().admin(),
         "totals": take("totals", &mut report),
         "incidentCounts": take("incidentCounts", &mut report),
         "trend": take("trend", &mut report),

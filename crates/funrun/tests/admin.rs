@@ -37,6 +37,15 @@ async fn only_the_service_token_without_an_account_reads_the_snapshot() {
     assert_eq!(status, 200);
     assert_eq!(snapshot["schema"], 1);
     assert_eq!(snapshot["config"]["maxSandboxes"], 8);
+    // The fields added for the reworked admin page, always present.
+    assert_eq!(snapshot["config"]["heldReadsMax"], 16);
+    assert!(snapshot["config"]["sandboxSwitches"].is_object());
+    assert_eq!(snapshot["heldReads"]["held"], 0);
+    assert_eq!(snapshot["latency"].as_array().map(Vec::len), Some(2));
+    assert!(snapshot["capacity"]["sandboxesStarted"].is_u64());
+    assert!(snapshot["capacity"].get("oldestReadyAt").is_some());
+    // A test double of the data service tracks nothing.
+    assert!(snapshot["health"]["upstream"].is_null());
     // What the gateway's user proxy can send: always an account, always /v1/.
     for path in [
         "/admin/snapshot",
@@ -128,6 +137,11 @@ async fn outcomes_refusals_and_incidents_are_counted_without_guest_content() {
     let last = trend.last().unwrap();
     assert!(last["attempts"].as_u64().unwrap() >= 5, "{last}");
     assert!(last["serviceFailed"].as_u64().unwrap() >= 3, "{last}");
+    // Attempts that ran have a duration: the 15-minute latency window sees them.
+    let window = &snapshot["latency"][0];
+    assert_eq!(window["windowMs"], 15 * 60_000);
+    assert!(window["samples"].as_u64().unwrap() >= 1, "{window}");
+    assert!(window["wallP95Ms"].as_f64().unwrap() >= window["wallP50Ms"].as_f64().unwrap());
     // The public API keeps its shape.
     let public = h.db.read(|s| s.measurements("alice")).unwrap();
     assert_eq!(public[0]["attempts"], 5);

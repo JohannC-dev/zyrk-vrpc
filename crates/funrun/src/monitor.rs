@@ -13,7 +13,7 @@
 //! container logs carry the same story. Nothing kept or returned holds guest
 //! data: ids, names, error codes and the orchestrator's own messages only
 //! (scrubbed of quoted fragments, see [`scrub`]).
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
@@ -34,6 +34,18 @@ pub const BUCKETS: usize = 288;
 /// entry (and logged once) instead of pushing the others out.
 const COLLAPSE_MS: i64 = 10 * 60_000;
 const MESSAGE_CHARS: usize = 200;
+/// Durations of the last attempts kept for the latency percentiles of the
+/// snapshot (memory only, ~50 KB): under heavy load the windows cover less
+/// than their nominal length, which the report says (`coveredMs`).
+pub const TIMINGS: usize = 4096;
+/// Programs tracked per hour slot for "who is consuming" ([`Programs`]);
+/// beyond, new programs of that hour are only counted in `untracked`.
+pub const PROGRAMS_TRACKED: usize = 10_000;
+/// Programs listed in the snapshot, by CPU and by failures.
+pub const TOP_PROGRAMS: usize = 25;
+const HOUR_MS: i64 = 3_600_000;
+/// The latency windows of the snapshot.
+pub const LATENCY_WINDOWS_MS: [i64; 2] = [15 * 60_000, 60 * 60_000];
 
 /// How an attempt ended, as counted per account and day
 /// (`measurements` columns) and in the trend.
@@ -173,6 +185,9 @@ pub struct Bucket {
     pub refused: u64,
     pub cpu_ms: f64,
     pub read_ms: f64,
+    /// Wall-clock time of the attempts that ran (average duration:
+    /// `wallMs / attempts`). Absent from buckets saved before it existed.
+    pub wall_ms: f64,
     /// Highest values sampled by the scheduler during the bucket.
     pub max_running: u64,
     pub max_ready: u64,
@@ -247,6 +262,9 @@ struct Inner {
     incident_counts: std::collections::BTreeMap<String, u64>,
     probe: Option<Probe>,
     live: LiveIndexState,
+    /// `(ended at, wall ms, read ms)` of the last [`TIMINGS`] attempts that ran.
+    timings: VecDeque<(i64, f32, f32)>,
+    programs: Programs,
     /// When the last successful save was prepared ([`Monitor::saved`]).
     saved_at: i64,
     /// Entries with a higher [`Entry::rev`] are not saved yet.
@@ -407,6 +425,7 @@ impl Monitor {
         code: Option<&str>,
         cpu_ms: f64,
         read_ms: f64,
+        wall_ms: f64,
     ) {
         self.attempt_at(
             now_ms(),
@@ -417,6 +436,7 @@ impl Monitor {
             code,
             cpu_ms,
             read_ms,
+            wall_ms,
         )
     }
 
@@ -431,13 +451,36 @@ impl Monitor {
         code: Option<&str>,
         cpu_ms: f64,
         read_ms: f64,
+        wall_ms: f64,
     ) {
         let mut inner = self.lock();
         inner.totals.add(outcome, 1);
-        let bucket = Self::bucket(&mut inner, now);
         let finite = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        let (wall_ms, read_ms) = (finite(wall_ms), finite(read_ms));
+        // Only attempts that ran (a refusal or a cancellation before the
+        // start has no duration).
+        if wall_ms > 0.0 {
+            inner
+                .timings
+                .push_back((now, wall_ms as f32, read_ms as f32));
+            while inner.timings.len() > TIMINGS {
+                inner.timings.pop_front();
+            }
+        }
+        inner.programs.add(
+            now,
+            account,
+            program,
+            outcome,
+            code,
+            finite(cpu_ms),
+            read_ms,
+            wall_ms,
+        );
+        let bucket = Self::bucket(&mut inner, now);
         bucket.cpu_ms += finite(cpu_ms);
-        bucket.read_ms += finite(read_ms);
+        bucket.read_ms += read_ms;
+        bucket.wall_ms += wall_ms;
         match outcome {
             Ending::Refused => bucket.refused += 1,
             Ending::Ok => {
@@ -690,6 +733,7 @@ impl Monitor {
                     b.refused += own.refused;
                     b.cpu_ms += own.cpu_ms;
                     b.read_ms += own.read_ms;
+                    b.wall_ms += own.wall_ms;
                     b.max_running = b.max_running.max(own.max_running);
                     b.max_ready = b.max_ready.max(own.max_ready);
                     b.max_sandboxes = b.max_sandboxes.max(own.max_sandboxes);
@@ -725,8 +769,16 @@ impl Monitor {
 
     /// Health, trend and recent problems (the in-memory part of the snapshot).
     pub fn report(&self) -> Value {
-        let inner = self.lock();
+        self.report_at(now_ms())
+    }
+
+    fn report_at(&self, now: i64) -> Value {
+        let mut guard = self.lock();
+        let programs = guard.programs.report(now);
+        let inner = &*guard;
         json!({
+            "latency": latency(&inner.timings, now),
+            "programs": programs,
             "probe": inner.probe,
             "liveIndex": inner.live,
             "totals": inner.totals.to_json(),
@@ -745,6 +797,199 @@ impl Monitor {
             None => Value::Null,
         }
     }
+}
+
+/// Usage per program over the current and the previous UTC hour (so 1 to 2
+/// hours), in memory only: what the snapshot's "who is consuming" lists.
+/// Lost on restart (the per-account daily counters are not).
+#[derive(Default)]
+struct Programs {
+    /// Start of the current hour slot.
+    slot: i64,
+    current: HashMap<(String, String), ProgramUsage>,
+    previous: HashMap<(String, String), ProgramUsage>,
+    /// Attempts of programs not tracked (more than [`PROGRAMS_TRACKED`]).
+    untracked: u64,
+    untracked_previous: u64,
+}
+
+#[derive(Clone, Default)]
+struct ProgramUsage {
+    attempts: u64,
+    failed: u64,
+    service_failed: u64,
+    refused: u64,
+    cpu_ms: f64,
+    read_ms: f64,
+    wall_ms: f64,
+    last_code: Option<String>,
+}
+
+impl ProgramUsage {
+    fn merge(&mut self, o: &ProgramUsage) {
+        self.attempts += o.attempts;
+        self.failed += o.failed;
+        self.service_failed += o.service_failed;
+        self.refused += o.refused;
+        self.cpu_ms += o.cpu_ms;
+        self.read_ms += o.read_ms;
+        self.wall_ms += o.wall_ms;
+        if o.last_code.is_some() {
+            self.last_code.clone_from(&o.last_code);
+        }
+    }
+}
+
+impl Programs {
+    fn roll(&mut self, now: i64) {
+        let slot = now - now.rem_euclid(HOUR_MS);
+        if slot == self.slot {
+            return;
+        }
+        if slot == self.slot + HOUR_MS {
+            self.previous = std::mem::take(&mut self.current);
+            self.untracked_previous = std::mem::take(&mut self.untracked);
+        } else if slot > self.slot {
+            self.previous.clear();
+            self.current.clear();
+            self.untracked_previous = 0;
+            self.untracked = 0;
+        } else {
+            // A clock step back: count in the current slot.
+            return;
+        }
+        self.slot = slot;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        now: i64,
+        account: &str,
+        program: &str,
+        outcome: Ending,
+        code: Option<&str>,
+        cpu_ms: f64,
+        read_ms: f64,
+        wall_ms: f64,
+    ) {
+        self.roll(now);
+        let key = (account.to_string(), program.to_string());
+        let full = self.current.len() >= PROGRAMS_TRACKED;
+        let usage = match self.current.get_mut(&key) {
+            Some(u) => u,
+            None if full => {
+                self.untracked += 1;
+                return;
+            }
+            None => self.current.entry(key).or_default(),
+        };
+        usage.cpu_ms += cpu_ms;
+        usage.read_ms += read_ms;
+        usage.wall_ms += wall_ms;
+        match outcome {
+            Ending::Refused => usage.refused += 1,
+            Ending::Ok | Ending::Cancelled => usage.attempts += 1,
+            other => {
+                usage.attempts += 1;
+                usage.failed += 1;
+                if other.is_service() {
+                    usage.service_failed += 1;
+                }
+                usage.last_code = Some(code.unwrap_or(other.name()).chars().take(64).collect());
+            }
+        }
+    }
+
+    /// The [`TOP_PROGRAMS`] programs using the most CPU, then those failing
+    /// most (each once), with the window they cover.
+    fn report(&mut self, now: i64) -> Value {
+        self.roll(now);
+        let mut all: HashMap<&(String, String), ProgramUsage> = HashMap::new();
+        for (k, u) in self.previous.iter().chain(self.current.iter()) {
+            all.entry(k).or_default().merge(u);
+        }
+        let count = all.len();
+        let mut rows: Vec<(&(String, String), ProgramUsage)> = all.into_iter().collect();
+        rows.sort_by(|a, b| b.1.cpu_ms.total_cmp(&a.1.cpu_ms).then_with(|| a.0.cmp(b.0)));
+        let mut listed: Vec<(&(String, String), ProgramUsage)> =
+            rows.iter().take(TOP_PROGRAMS).cloned().collect();
+        rows.sort_by(|a, b| {
+            (b.1.failed + b.1.refused)
+                .cmp(&(a.1.failed + a.1.refused))
+                .then_with(|| a.0.cmp(b.0))
+        });
+        for row in rows
+            .iter()
+            .take(TOP_PROGRAMS)
+            .filter(|r| r.1.failed + r.1.refused > 0)
+        {
+            if !listed.iter().any(|l| l.0 == row.0) {
+                listed.push(row.clone());
+            }
+        }
+        let round = |v: f64| (v * 10.0).round() / 10.0;
+        json!({
+            "since": if self.previous.is_empty() && self.untracked_previous == 0 { self.slot } else { self.slot - HOUR_MS },
+            "programCount": count,
+            "untracked": self.untracked + self.untracked_previous,
+            "top": listed.iter().map(|((account, program), u)| json!({
+                "account": account,
+                "program": program,
+                "attempts": u.attempts,
+                "failed": u.failed,
+                "serviceFailed": u.service_failed,
+                "refused": u.refused,
+                "cpuMs": round(u.cpu_ms),
+                "readMs": round(u.read_ms),
+                "wallMs": round(u.wall_ms),
+                "lastCode": u.last_code,
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+/// p50 and p95 of execution and read durations over each of
+/// [`LATENCY_WINDOWS_MS`] (at most [`TIMINGS`] values sorted per window).
+/// `coveredMs`: the time the kept samples reach back (shorter than the
+/// window when more attempts ended than are kept).
+fn latency(timings: &VecDeque<(i64, f32, f32)>, now: i64) -> Value {
+    let pct = |sorted: &[f32], p: f64| -> Value {
+        if sorted.is_empty() {
+            return Value::Null;
+        }
+        let i = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+        json!((f64::from(sorted[i]) * 10.0).round() / 10.0)
+    };
+    let full = timings.len() >= TIMINGS;
+    let oldest = timings.front().map(|t| t.0);
+    let windows: Vec<Value> = LATENCY_WINDOWS_MS
+        .iter()
+        .map(|&window| {
+            let since = now - window;
+            let (mut wall, mut read): (Vec<f32>, Vec<f32>) = timings
+                .iter()
+                .filter(|t| t.0 > since)
+                .map(|t| (t.1, t.2))
+                .unzip();
+            wall.sort_by(f32::total_cmp);
+            read.sort_by(f32::total_cmp);
+            let covered = match oldest {
+                Some(o) if full && o > since => now - o,
+                _ => window,
+            };
+            json!({
+                "windowMs": window,
+                "coveredMs": covered,
+                "samples": wall.len(),
+                "wallP50Ms": pct(&wall, 0.5),
+                "wallP95Ms": pct(&wall, 0.95),
+                "readP50Ms": pct(&read, 0.5),
+                "readP95Ms": pct(&read, 0.95),
+            })
+        })
+        .collect();
+    json!(windows)
 }
 
 fn read_number(path: &Path) -> Option<u64> {
@@ -823,6 +1068,7 @@ mod tests {
                 Some("cpu_limit"),
                 10.0,
                 0.0,
+                0.0,
             );
         }
         let failures = m.failures();
@@ -839,6 +1085,7 @@ mod tests {
             Some("cpu_limit"),
             0.0,
             0.0,
+            0.0,
         );
         assert_eq!(m.failures().len(), 2);
         for i in 0..(RECENT as i64 * 3) {
@@ -849,6 +1096,7 @@ mod tests {
                 "",
                 Ending::Sandbox,
                 Some("sandbox_crashed"),
+                0.0,
                 0.0,
                 0.0,
             );
@@ -871,9 +1119,9 @@ mod tests {
         let t0 = 1_000_000_000_000 - 1_000_000_000_000 % BUCKET_MS;
         for i in 0..(BUCKETS as i64 + 10) {
             let at = t0 + i * BUCKET_MS;
-            m.attempt_at(at, "a", "p", "e", Ending::Ok, None, 5.0, 1.0);
-            m.attempt_at(at + 1, "a", "p", "e", Ending::Memory, None, 1.0, 0.0);
-            m.attempt_at(at + 2, "a", "p", "", Ending::Refused, None, 0.0, 0.0);
+            m.attempt_at(at, "a", "p", "e", Ending::Ok, None, 5.0, 1.0, 0.0);
+            m.attempt_at(at + 1, "a", "p", "e", Ending::Memory, None, 1.0, 0.0, 0.0);
+            m.attempt_at(at + 2, "a", "p", "", Ending::Refused, None, 0.0, 0.0, 0.0);
         }
         let report = m.report();
         let trend = report["trend"].as_array().unwrap();
@@ -891,8 +1139,17 @@ mod tests {
     #[test]
     fn saved_history_is_restored_under_what_was_recorded_since() {
         let before = Monitor::default();
-        before.attempt("a", "p", "e1", Ending::Ok, None, 1.0, 0.0);
-        before.attempt("a", "p", "e2", Ending::Wall, Some("wall_limit"), 1.0, 0.0);
+        before.attempt("a", "p", "e1", Ending::Ok, None, 1.0, 0.0, 0.0);
+        before.attempt(
+            "a",
+            "p",
+            "e2",
+            Ending::Wall,
+            Some("wall_limit"),
+            1.0,
+            0.0,
+            0.0,
+        );
         before.incident("sandbox_crashed", Some("a"), &[("status", "signal 9")]);
         let saved = before.pending();
         assert_eq!(saved.buckets.len(), 1);
@@ -904,7 +1161,7 @@ mod tests {
         assert!(again.buckets.len() <= 1);
 
         let after = Monitor::default();
-        after.attempt("a", "p", "e3", Ending::Ok, None, 1.0, 0.0);
+        after.attempt("a", "p", "e3", Ending::Ok, None, 1.0, 0.0, 0.0);
         // Recorded before the restore (start-up probe, live index,
         // `service_restarted`): must still be written afterwards.
         after.incident("sandbox_probe_failed", None, &[("message", "no netns")]);
@@ -962,6 +1219,7 @@ mod tests {
             Some("process_memory_limit"),
             0.0,
             0.0,
+            0.0,
         );
         for i in 0..(RECENT * 3) {
             m.attempt(
@@ -970,6 +1228,7 @@ mod tests {
                 "e",
                 Ending::Program,
                 None,
+                0.0,
                 0.0,
                 0.0,
             );
@@ -989,6 +1248,140 @@ mod tests {
                 .iter()
                 .any(|(k, e)| *k == "service_failure" && e.code == "process_memory_limit")
         );
+    }
+
+    #[test]
+    fn latency_percentiles_cover_the_attempts_that_ran() {
+        let m = Monitor::default();
+        let now = 2_000_000_000_000;
+        assert!(m.report_at(now)["latency"][0]["wallP50Ms"].is_null());
+        for i in 1..=100 {
+            m.attempt_at(
+                now - 1000,
+                "a",
+                "p",
+                "e",
+                Ending::Ok,
+                None,
+                1.0,
+                i as f64,
+                i as f64 * 10.0,
+            );
+        }
+        // Refused and not started: no duration, not counted.
+        m.attempt_at(
+            now - 1000,
+            "a",
+            "p",
+            "",
+            Ending::Refused,
+            None,
+            0.0,
+            0.0,
+            0.0,
+        );
+        // Older than 15 minutes, inside the hour.
+        m.attempt_at(
+            now - 30 * 60_000,
+            "a",
+            "p",
+            "e",
+            Ending::Ok,
+            None,
+            1.0,
+            0.0,
+            99_999.0,
+        );
+        let latency = m.report_at(now)["latency"].clone();
+        let short = &latency[0];
+        assert_eq!(short["samples"], 100);
+        assert_eq!(short["wallP50Ms"], 510.0);
+        assert_eq!(short["wallP95Ms"], 950.0);
+        assert_eq!(short["readP95Ms"], 95.0);
+        assert_eq!(short["coveredMs"], 15 * 60_000);
+        assert_eq!(latency[1]["samples"], 101);
+        assert_eq!(latency[1]["wallP95Ms"], 960.0);
+        // Bounded: beyond TIMINGS the oldest go, and the window says how far back it reaches.
+        for _ in 0..TIMINGS {
+            m.attempt_at(now - 500, "a", "p", "e", Ending::Ok, None, 1.0, 0.0, 1.0);
+        }
+        let latency = m.report_at(now)["latency"].clone();
+        assert_eq!(latency[1]["samples"], TIMINGS);
+        assert_eq!(latency[1]["coveredMs"], 500);
+        let trend = m.report_at(now)["trend"].clone();
+        assert!(trend[0]["wallMs"].as_f64().unwrap() > 0.0);
+    }
+
+    #[test]
+    fn programs_are_ranked_over_one_to_two_hours() {
+        let m = Monitor::default();
+        let hour = 2_000_000_000_000 - 2_000_000_000_000 % HOUR_MS;
+        m.attempt_at(hour - 10, "a", "old", "e", Ending::Ok, None, 5.0, 0.0, 1.0);
+        m.attempt_at(
+            hour + 10,
+            "a",
+            "busy",
+            "e",
+            Ending::Ok,
+            None,
+            900.0,
+            3.0,
+            1.0,
+        );
+        m.attempt_at(
+            hour + 11,
+            "a",
+            "busy",
+            "e",
+            Ending::Ok,
+            None,
+            100.0,
+            0.0,
+            1.0,
+        );
+        m.attempt_at(
+            hour + 12,
+            "b",
+            "bad",
+            "e",
+            Ending::Sandbox,
+            Some("sandbox_crashed"),
+            1.0,
+            0.0,
+            1.0,
+        );
+        m.attempt_at(
+            hour + 13,
+            "b",
+            "full",
+            "",
+            Ending::Refused,
+            None,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let p = m.report_at(hour + 20)["programs"].clone();
+        assert_eq!(p["since"], hour - HOUR_MS);
+        assert_eq!(p["programCount"], 4);
+        let top = p["top"].as_array().unwrap();
+        assert_eq!(top[0]["program"], "busy");
+        assert_eq!(top[0]["cpuMs"], 1000.0);
+        let bad = top.iter().find(|r| r["program"] == "bad").unwrap();
+        assert_eq!(
+            (bad["serviceFailed"].as_u64(), bad["lastCode"].as_str()),
+            (Some(1), Some("sandbox_crashed"))
+        );
+        assert!(
+            top.iter()
+                .any(|r| r["program"] == "full" && r["refused"] == 1)
+        );
+        // Two hours later the old hour is gone, the last one stays.
+        let later = m.report_at(hour + HOUR_MS + 5)["programs"].clone();
+        assert_eq!(later["programCount"], 4 - 1);
+        let gone = m.report_at(hour + 3 * HOUR_MS)["programs"].clone();
+        assert_eq!(gone["programCount"], 0);
+        assert_eq!(gone["since"], hour + 3 * HOUR_MS);
     }
 
     #[test]
