@@ -32,10 +32,11 @@ fn state(scope: &mut v8::PinScope<'_, '_>) -> ExecSlot {
 /// The natives object passed to the bootstrap.
 pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Local<'s, v8::Object> {
     let natives = v8::Object::new(scope);
-    let functions: [(&str, v8::FunctionCallback); 11] = [
+    let functions: [(&str, v8::FunctionCallback); 12] = [
         ("fail", fail.map_fn_to()),
         ("op", op.map_fn_to()),
         ("read", read.map_fn_to()),
+        ("hint", hint.map_fn_to()),
         ("totals", totals.map_fn_to()),
         ("info", info.map_fn_to()),
         ("volume", volume.map_fn_to()),
@@ -53,6 +54,13 @@ pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Loca
     let key = v8::String::new(scope, "maxDepth").unwrap();
     let depth = v8::Integer::new_from_unsigned(scope, max_depth);
     natives.set(scope, key.into(), depth.into());
+    // Read once per context, before guest code: the bootstrap keeps it.
+    let batch = scope
+        .get_slot::<ExecSlot>()
+        .is_some_and(|s| s.borrow().batch_reads);
+    let key = v8::String::new(scope, "batchReads").unwrap();
+    let value = v8::Boolean::new(scope, batch);
+    natives.set(scope, key.into(), value.into());
     natives
 }
 
@@ -291,7 +299,7 @@ fn op(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv)
     });
 }
 
-/// The request of `N.read`, from primitives only (see [`string_arg`]).
+/// The request of `N.read` (and `N.hint`), from primitives only (see [`string_arg`]).
 fn read_request(
     scope: &mut v8::PinScope<'_, '_>,
     args: &v8::FunctionCallbackArguments,
@@ -396,6 +404,50 @@ fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: R
             None,
         ),
     }
+}
+
+/// Requests of one batch handed to the reader at most (the bootstrap cuts
+/// its batches there too).
+pub const MAX_HINTED: usize = 64;
+
+/// `N.hint(kind, key, since, until, side, allowPartial, withSignatures,
+/// after, withMarket, withEvents, withOrder, withTx)`: adds a read of the
+/// batch about to be read (`FUNRUN_BATCH_READS`); `N.hint()` (no argument)
+/// hands the batch to [`HistoryReader::hint_reads`] (two reads or more). A hint only: never
+/// throws, reads nothing for the guest, not a read call; its CPU time is
+/// read time (`read_ms`), as the reads'. Invalid requests are left out
+/// (their read throws at its turn), and so is everything once the reads
+/// are over their limits (they throw too).
+fn hint(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: Rv) {
+    let last = args.length() == 0;
+    let request = if last {
+        None
+    } else {
+        read_request(scope, &args).ok()
+    };
+    let slot = state(scope);
+    let mut s = slot.borrow_mut();
+    if s.mode == Mode::Load {
+        return;
+    }
+    if let Some(r) = request
+        && s.hints.len() < MAX_HINTED
+    {
+        s.hints.push(r);
+    }
+    if !last {
+        return;
+    }
+    let requests = std::mem::take(&mut s.hints);
+    let over = s.read_over
+        || s.read_bytes >= s.limits.read_bytes
+        || s.reads.ns() > s.limits.read_ms.saturating_mul(1_000_000);
+    if requests.len() < 2 || over {
+        return;
+    }
+    let (reader, reads) = (s.reader.clone(), s.reads.clone());
+    // No guest code runs while the state is borrowed.
+    reads.measure(|| reader.hint_reads(&requests));
 }
 
 /// Bytes a batch costs against `ExecLimits::read_bytes`.

@@ -56,6 +56,12 @@ import {
 } from "./sdk.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
+/** The sandbox's `FUNRUN_BATCH_READS` switch (`on`, `1` or `true`). */
+function batchReadsFromEnv(): boolean {
+  const v = (process.env.FUNRUN_BATCH_READS ?? "").trim();
+  return v === "on" || v === "1" || v === "true";
+}
+
 let bootstrapText: string | undefined;
 /** The sandbox bootstrap shipped with the package (see scripts/build.mjs). */
 export function sandboxBootstrap(): string {
@@ -888,6 +894,11 @@ export class LocalRunner {
     };
     return {
       maxDepth: this.limits.account.maxDepth,
+      // Batched history reads, as the sandbox's switch (`FUNRUN_BATCH_READS`,
+      // off by default): same order of calls and settlements as there; the
+      // hint has nothing to do here (no cold disk).
+      batchReads: batchReadsFromEnv(),
+      hint: () => undefined,
       fail: (code: unknown, message: unknown) =>
         sdkError(
           new HostError(

@@ -72,10 +72,27 @@ fn int(b: &[u8], at: &mut usize, t: u64) -> Option<i64> {
     Some(v)
 }
 
+/// The first column of a record, when it is a blob (or text).
+fn first_blob(record: &[u8]) -> Option<Vec<u8>> {
+    let mut at = 0;
+    let header = usize::try_from(varint(record, &mut at)?).ok()?;
+    let t = varint(record, &mut at)?;
+    if at > header || t < 12 {
+        return None;
+    }
+    let n = usize::try_from((t - 12) / 2).ok()?;
+    record.get(header..header.checked_add(n)?).map(<[u8]>::to_vec)
+}
+
 /// Child pages of interior index page `page` (number `no`) that a lookup of
 /// each of `keys` (sorted) descends to; `None` when not an interior index
-/// page, `Some(empty)` for a leaf.
-fn children(page: &[u8], no: u32, keys: &[(i64, i64)]) -> Option<Vec<u32>> {
+/// page, `Some(empty)` for a leaf. `key` reads a cell's key from its record.
+fn children<K: Ord>(
+    page: &[u8],
+    no: u32,
+    keys: &[K],
+    key: impl Fn(&[u8]) -> Option<K>,
+) -> Option<Vec<u32>> {
     let h = if no == 1 { 100 } else { 0 };
     let kind = *page.get(h)?;
     match kind {
@@ -105,7 +122,7 @@ fn children(page: &[u8], no: u32, keys: &[(i64, i64)]) -> Option<Vec<u32>> {
         let len = usize::try_from(varint(page, &mut at)?).unwrap_or(usize::MAX);
         // The record's start is always local (overflow only cuts its end).
         let record = page.get(at..at.saturating_add(len).min(page.len()))?;
-        seps.push((first_two_ints(record)?, left));
+        seps.push((key(record)?, left));
     }
     // A lookup by `(hour, id)` seeks a prefix of the cells' records, which
     // sorts before every record it starts: it descends left of the first cell
@@ -113,8 +130,8 @@ fn children(page: &[u8], no: u32, keys: &[(i64, i64)]) -> Option<Vec<u32>> {
     // on its way back up).
     let mut out = Vec::new();
     let mut s = 0;
-    for &k in keys {
-        while s < seps.len() && seps[s].0 < k {
+    for k in keys {
+        while s < seps.len() && seps[s].0 < *k {
             s += 1;
         }
         out.push(seps.get(s).map_or(right, |&(_, left)| left));
@@ -128,6 +145,22 @@ fn children(page: &[u8], no: u32, keys: &[(i64, i64)]) -> Option<Vec<u32>> {
 /// `keys` visits, keys compared on the first two (integer) columns. Returns
 /// the pages read; stops early on anything unexpected, or at [`MAX_PAGES`].
 pub fn prefetch(index: &File, page_size: u64, root: u32, keys: &[(i64, i64)]) -> Result<usize> {
+    walk(index, page_size, root, keys, first_two_ints)
+}
+
+/// [`prefetch`] of an index B-tree whose first column is a blob (table
+/// `keys`), keys compared as SQLite compares blobs (bytes, then length).
+pub fn prefetch_blobs(index: &File, page_size: u64, root: u32, keys: &[Vec<u8>]) -> Result<usize> {
+    walk(index, page_size, root, keys, first_blob)
+}
+
+fn walk<K: Ord + Clone>(
+    index: &File,
+    page_size: u64,
+    root: u32,
+    keys: &[K],
+    key: fn(&[u8]) -> Option<K>,
+) -> Result<usize> {
     if keys.is_empty() || !(512..=65536).contains(&page_size) {
         return Ok(0);
     }
@@ -152,7 +185,7 @@ pub fn prefetch(index: &File, page_size: u64, root: u32, keys: &[(i64, i64)]) ->
         read += level.len();
         let mut next = Vec::new();
         for (k, &no) in level.iter().enumerate() {
-            match children(pages.get(k), no, &keys) {
+            match children(pages.get(k), no, &keys, key) {
                 Some(c) => next.extend(c),
                 None => return Ok(read),
             }
@@ -315,10 +348,10 @@ mod tests {
         page[12..14].copy_from_slice(&100u16.to_be_bytes());
         page[100..104].copy_from_slice(&5u32.to_be_bytes());
         page[104..113].fill(0xff);
-        assert_eq!(children(&page, 2, &[(1, 1)]), None);
+        assert_eq!(children(&page, 2, &[(1, 1)], first_two_ints), None);
         // Cell pointers past the page, integers past the record.
         page[12..14].copy_from_slice(&u16::MAX.to_be_bytes());
-        assert_eq!(children(&page, 2, &[(1, 1)]), None);
+        assert_eq!(children(&page, 2, &[(1, 1)], first_two_ints), None);
         let mut at = usize::MAX;
         assert_eq!(int(&[1, 2], &mut at, 6), None);
         assert_eq!(first_two_ints(&[0xff; 12]), None);
@@ -353,7 +386,8 @@ mod tests {
             let keys: Vec<(i64, i64)> = (0..rng.below(5))
                 .map(|_| (rng.next() as i64, rng.next() as i64))
                 .collect();
-            let _ = children(&page, 1 + rng.below(3) as u32, &keys);
+            let _ = children(&page, 1 + rng.below(3) as u32, &keys, first_two_ints);
+            let _ = first_blob(&page);
             let mut at = rng.below(len as u64 + 2) as usize;
             let _ = varint(&page, &mut at);
             let _ = first_two_ints(&page);

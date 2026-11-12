@@ -262,6 +262,22 @@ impl Callers {
         }
     }
 
+    /// Whether the calling thread's read of `r` continues a streak that
+    /// already sent read-ahead (the hour `r` reads is hinted, or past it).
+    pub(crate) fn reads_ahead(&self, r: &ReadRequest) -> bool {
+        let me = std::thread::current().id();
+        let (key, _) = scope(r);
+        let t = self.lock();
+        t.by_caller
+            .get(&me)
+            .and_then(|scopes| scopes.get(key))
+            .is_some_and(|reads| {
+                reads
+                    .iter()
+                    .any(|s| s.continued_by(r) && !s.sent.is_empty())
+            })
+    }
+
     /// Records that `r` returned `hour` (`None`: the read ended or failed,
     /// the streak with it).
     pub(crate) fn put(&self, r: &ReadRequest, streak: Option<Streak>, hour: Option<i64>) {
@@ -458,7 +474,7 @@ pub(crate) fn send(
 }
 
 /// The first `left` bytes of `ranges` (in order), `left` lowered by them.
-fn keep_first(ranges: &mut Vec<(u64, u64)>, left: &mut u64) {
+pub(crate) fn keep_first(ranges: &mut Vec<(u64, u64)>, left: &mut u64) {
     let mut out = Vec::new();
     for &(o, l) in ranges.iter() {
         if *left == 0 {
@@ -472,7 +488,7 @@ fn keep_first(ranges: &mut Vec<(u64, u64)>, left: &mut u64) {
 }
 
 /// Sorted, adjacent ranges merged.
-fn merge(ranges: &mut Vec<(u64, u64)>) {
+pub(crate) fn merge(ranges: &mut Vec<(u64, u64)>) {
     ranges.sort_unstable();
     let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
     for &(o, l) in ranges.iter() {
