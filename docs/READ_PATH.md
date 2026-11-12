@@ -121,19 +121,74 @@ indications sont donc bornées là où elles coûtent, au disque :
   1. l'appelant a lu son heure (sa lecture l'a trouvé en cache, ou l'a
      attendu) ;
   2. la dernière page du pas est en cache et lue (`preadv2(RWF_NOWAIT)`
-     d'un octet, regardé toutes les 0,5 ms par le thread d'indications) :
-     un disque lent ou chargé par d'autres processus garde le pas en vol ;
+     d'un octet, regardé par le thread d'indications 0,5 ms après le pas
+     quand un autre pas l'attend, puis deux fois plus tard à chaque fois,
+     2 ms d'écart au plus) : un disque lent ou chargé par d'autres processus
+     garde le pas en vol ;
   3. si le système de fichiers ne peut pas le dire (pas de `RWF_NOWAIT`), ou
      pour un pas dont les pages ne sont pas connues (wallet), le temps que
      `TOKEN_HISTORY_READ_AHEAD_ASSUMED_MBPS` met à le lire ;
   4. 250 ms dans tous les cas (pages lues puis aussitôt évincées).
-- En attente : 16 par portée, 256 par appelant, 1 024 en tout ; au-delà,
-  refusé (renvoyé à l'appel suivant, ou jamais). Une lecture terminée ou
-  abandonnée retire ses indications en attente.
+- Au plus 6 pas en vol gardent leur fichier ouvert (pour regarder leur
+  dernière page) ; aucun pas ne part tant que 6 le gardent.
+- En attente : 16 par portée, 256 par appelant, 1 024 en tout. Quand les
+  1 024 sont pris, une indication d'un appelant qui en a moins que sa part
+  (1 024 / appelants qui en ont) prend la place de la plus récente de
+  l'appelant qui en a le plus ; sinon refusée (renvoyée à l'appel suivant,
+  ou jamais). Quatre exécutions ne gardent donc plus toutes les places.
+- Une lecture terminée, remplacée ou retirée de la table des lectures
+  suivies retire ses indications en attente. Une lecture abandonnée en
+  cours de fenêtre (le guest s'arrête de lire) les garde jusqu'à ce qu'elle
+  sorte de la table, ou au plus 10 s sans nouvelle lecture ni nouvelle
+  indication de sa part : elles sont alors retirées.
+- Le thread d'indications ne se réveille pas pour rien : sans pas en vol,
+  il dort jusqu'à ce qu'on le réveille (indication ajoutée ou lue, ou la
+  dernière lecture en file prise par un thread d'E/S) ; avec un pas en vol,
+  il regarde selon le recul ci-dessus ; sinon il dort jusqu'à la fin du
+  temps d'un pas en vol.
 
-Ce qu'une lecture sans rapport attend en plus à cause des indications est
-donc borné par ce que le disque met à lire 128 Kio (≈ 0,07 ms ici, ≈ 0,65 ms
-à 200 Mo/s), quel que soit le nombre de lectures anticipées.
+Ce qu'une lecture sans rapport attend en plus à cause des indications d'un
+processus est donc borné par ce que le disque met à lire 128 Kio
+(≈ 0,07 ms ici, ≈ 0,65 ms à 200 Mo/s), quel que soit le nombre de lectures
+anticipées de ce processus. La borne est par processus, pas pour la
+machine : chaque sandbox (un processus par compte) a la sienne. Au pire,
+16 sandboxes qui lisent en avance en même temps gardent 16 × 128 Kio = 2 Mio
+d'indications en file au disque ; une lecture sans rapport peut alors
+attendre ce que le disque met à lire 2 Mio, comme mesuré plus bas pour un
+motif de 2 Mo (4,3 ms ici, au lieu de 0,24 ms au repos ; ≈ 10 ms à
+200 Mo/s). La première version, sans limite, envoyait jusqu’à 32 Mo par lecture.
+
+### Descripteurs de fichiers (sandbox : 256 au plus par processus)
+
+Une indication en attente ne garde aucun descripteur : elle garde le chemin.
+Chaque pas ouvre le fichier, vérifie que c'est encore celui de son premier
+pas (sinon, fichier supprimé ou remplacé par un renommage : l'indication est
+abandonnée sans bruit), envoie l'indication, puis le ferme, ou le garde
+tant que le pas est en vol (6 au plus). Une indication « une fois »
+(`HintWork::Once`, wallet) ouvre ses fichiers pendant son exécution, 2 à la
+fois au plus, et les ferme avant de rendre la main. Le thread d'indications
+tient donc 8 descripteurs au plus (`read_queue::HINT_FILES`), quel que soit
+le nombre d'indications en attente (avant : un par portée en attente d'une
+indication de plus de 128 Kio, jusqu'à 1 024, donc des `EMFILE` dans le
+sandbox).
+
+Pire cas du chemin de lecture, par processus sandbox, avec W exécutions qui
+lisent en même temps (W = `--workers`, 8 par défaut) :
+
+| Qui | Gardés entre deux appels | Pendant un appel |
+|---|---|---|
+| Connexion du pool (W au plus : une par lecture simultanée) | `index.sqlite` par SQLite, `addrs.bin`, `index.sqlite` pour le préchargement des pages du B-tree (nouveau), les fichiers de la dernière heure de `thp2::Store` (2) : 5 | + le journal SQLite s'il existe (1) |
+| Lecture d'une heure en cours (W au plus) | 0 | blocs, signatures, `wallets.t2`, ordre, transactions : 5 |
+| Thread d'indications | 6 | 8 |
+| Index des heures ouvertes | 0 (segments `mmap`, descripteur fermé) | 1 |
+
+Soit au plus W × 11 + 9 = 97 pour W = 8 (`main` : W × 10 + 1 = 81), sous les
+256 du sandbox ; le reste est au guest et au processus (socket, stdio).
+Le plan de fenêtre et les caches de clés et de trous ne gardent aucun
+fichier. Vérifié : `crates/history-columns/tests/descriptors.rs` (le vrai
+lecteur, beaucoup de portées lues à tour de rôle à froid, sous
+`RLIMIT_NOFILE` = 64 : aucune lecture ne manque, au plus 11 fichiers du
+store ouverts pour 2 appelants) et les tests de `src/read_queue.rs`.
 
 ### token-api et history2
 
@@ -189,3 +244,34 @@ de 5, `main` → première version → actuelle) : token actif 25,8 (bruité) �
 22,5 ms. Les empreintes SHA-256 des lots sont identiques partout.
 Limite du simulateur : il ne borne pas le parallélisme du disque, ce qui
 avantage l'ancien code (jusqu'à 16+ lectures en vol).
+
+### Après la deuxième revue (descripteurs, équité, recul)
+
+Mêmes conditions (store de 24 h, à froid, 5 ms par lecture bloquante,
+médiane de 5, machine chargée par d'autres processus ; `main` → version
+d'avant cette correction → actuelle ; `research/slowdisk`,
+`concurrent_cost`). Le cycle de 60 tokens (`CYCLE=1`, un seul thread) prend
+60 tokens actifs sur les 2 jours du store (rangs 41 à 100 par taille de
+blocs), le cycle de 5 wallets les 3 wallets de `bench.sh` et 2 autres :
+
+| Cas | temps total (ms) | lectures une à la fois |
+|---|---|---|
+| 1 lecteur | 1 923 → 1 773 → 1 534 | 127 → 65 → 65 |
+| 3 lecteurs | 1 928 → 1 570 → 1 497 | 129 → 79 → 76 |
+| 7 lecteurs | 1 818 → 1 837 → 1 486 | 86 → 71 → 67 |
+| 60 tokens, un thread | 20 246 → 13 899 → 13 508 | 3 128 → 1 880 → 1 884 |
+| 5 wallets, un thread | 2 897 → 2 406 → 2 354 | 290 → 193 → 192 |
+
+Le recul de l'examen des pas (0,5 ms, puis 1, puis 2 ms) ne réduit pas le
+gain de la lecture anticipée. Les empreintes SHA-256 sont identiques dans
+les trois versions. À chaud, temps CPU du thread lecteur (médiane de 15) :
+token actif 1 038 → 1 029 → 1 027 ms, wallet actif 732 → 735 → 741 ms
+(dans le bruit : ±25 % d'un tour à l'autre sur cette machine chargée).
+
+Temps CPU du thread d'indications (banc direct de la file, 256 indications
+en attente sur 64 fichiers froids, médiane de 5) : lectures en file tout le
+temps, 6,5 ms par seconde → 0 (il dort jusqu'à ce que la dernière lecture
+soit prise) ; en envoyant des pas aussi vite que la limite le permet,
+≈ 60 à 70 µs par pas avant comme après (surtout le travail du noyau pour
+`posix_fadvise`), soit 70 à 85 ms par seconde à ≈ 1 200 pas par seconde.
+Dans `concurrent_cost`, 2 à 7 ms par seconde de lecture.

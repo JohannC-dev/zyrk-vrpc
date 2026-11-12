@@ -30,6 +30,28 @@ fn thread_cpu_ms() -> f64 {
     t.tv_sec as f64 * 1000.0 + t.tv_nsec as f64 / 1e6
 }
 
+/// CPU time of the read queue's hint thread so far, ms (0 without one):
+/// `/proc/self/task/*/schedstat`, nanoseconds on the CPU.
+fn hint_thread_cpu_ms() -> f64 {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return 0.0;
+    };
+    for t in tasks.flatten() {
+        let comm = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
+        // `read-queue-hints`, cut to 15 bytes.
+        if comm.trim() == "read-queue-hint" {
+            let s = std::fs::read_to_string(t.path().join("schedstat")).unwrap_or_default();
+            let ns: f64 = s
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0);
+            return ns / 1e6;
+        }
+    }
+    0.0
+}
+
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let dir = Path::new(&a[1]);
@@ -91,7 +113,8 @@ fn main() -> Result<()> {
             "{}",
             json!({"cycle": scopes.len(), "hours": hours, "ops": ops,
                 "ms": (t.elapsed().as_secs_f64() * 10000.0).round() / 10.0,
-                "cpu_ms": ((thread_cpu_ms() - cpu) * 10.0).round() / 10.0, "sha": hash})
+                "cpu_ms": ((thread_cpu_ms() - cpu) * 10.0).round() / 10.0, "sha": hash,
+                "hint_cpu_ms": (hint_thread_cpu_ms() * 10.0).round() / 10.0})
         );
         return Ok(());
     }
@@ -145,7 +168,8 @@ fn main() -> Result<()> {
     }
     println!(
         "{}",
-        json!({"readers": out.len(), "total_ms": (total * 10.0).round() / 10.0})
+        json!({"readers": out.len(), "total_ms": (total * 10.0).round() / 10.0,
+            "hint_cpu_ms": (hint_thread_cpu_ms() * 10.0).round() / 10.0})
     );
     Ok(())
 }
