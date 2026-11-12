@@ -209,6 +209,17 @@ d'heure, `normalizationSkipped`, `preparedBytes`), `coverage` (première
 page), `retentionHorizonMs`, `sealedUntilMs`, `workCost` (`hoursPrepared` et
 `prepareMs` : préparations servies pour la première fois par cette page).
 
+Une fenêtre lit ses heures et une voisine de chaque côté (une ligne peut être
+rangée dans le fichier de l'heure voisine), sauf une voisine dont les bornes
+de lignes (`hours.ts_min`, `ts_max`, docs/DESIGN.md) prouvent qu'elle n'a
+aucune ligne dans `[since_ms, until_ms)` : ni préparée ni fusionnée. Elle
+figure alors dans `hours` sous la forme `{"hour": H, "prepared": false,
+"normalizationSkipped": N}` quand N est connu sans la préparer (sinon elle
+n'y figure pas, ce qui n'arrive qu'avant la fenêtre). Items, ordre,
+curseurs et couverture ne changent pas ; seuls `hours` (moins d'entrées
+complètes) et `workCost` (moins d'heures préparées) changent.
+`TOKEN_API_REPLAY_HOUR_BOUNDS=0` lit toutes les voisines comme avant.
+
 **Préparation, jamais dans la requête.** Une heure est préparée une fois par
 (heure, révision, ensemble de tokens), quelle que soit la fenêtre : toutes
 ses lignes, triées, dans des fichiers zstd temporaires
@@ -260,6 +271,7 @@ Réglages (variables d'environnement de token-api) :
 | `TOKEN_API_REPLAY_QUEUE` | 4 | travaux en attente au plus (au-delà : `429`) |
 | `TOKEN_API_REPLAY_CACHE_HOURS` | 12 | heures préparées gardées (fichiers supprimés à l'éviction, une fois plus lus) |
 | `TOKEN_API_REPLAY_DIR` | répertoire temporaire | fichiers des heures préparées |
+| `TOKEN_API_REPLAY_HOUR_BOUNDS` | activé | `0` : lit toutes les voisines d'une fenêtre, sans regarder leurs bornes de lignes |
 
 Les répertoires `token-api-replay-*` de processus terminés sont supprimés au
 démarrage de token-api ; les fichiers d'une préparation qui échoue sont

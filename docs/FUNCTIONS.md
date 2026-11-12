@@ -1201,9 +1201,12 @@ arguments envoyés au bac à sable, `JSON.parse` dans la fonction) et, par
 livraison, un contexte neuf (~1 ms). Sur une heure jamais préparée, la
 lecture côté token-api (tableau précédent, préparation comprise) devient la
 limite pour 100 tokens et tous les tokens. Préparer une
-heure de tous les tokens lit ~1 400 blocs (l'heure et ses deux voisines, qui
-peuvent contenir des lignes de la fenêtre) en ~200 s sur un cœur, écrit
+heure de tous les tokens lit ~1 400 blocs en ~200 s sur un cœur, écrit
 ~140 Mo de fichiers temporaires compressés et tient sous ~300 Mo de mémoire.
+Une fenêtre lit ses heures et, de chaque côté, l'heure voisine seulement
+si elle peut contenir des lignes de la fenêtre (ses bornes de lignes le
+disent ; inconnues, elle est lue) : en pratique une fenêtre d'une heure de
+tous les tokens prépare une heure au lieu de trois.
 Une heure préparée sert à toutes les fenêtres et pages qui la lisent (12
 heures gardées par défaut). token-api prépare **à part**, sur ses propres
 threads de replay (1 par défaut), jamais sur ceux qui servent les lectures :

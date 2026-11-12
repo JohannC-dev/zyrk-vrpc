@@ -963,6 +963,12 @@ impl Run {
                     self.plan_gaps(&page);
                 }
                 for h in page["hours"].as_array().into_iter().flatten() {
+                    // An hour listed `prepared: false` was left out because
+                    // it holds no row of the window: its rejections are not
+                    // the window's.
+                    if h["prepared"] == Value::Bool(false) {
+                        continue;
+                    }
                     if h["normalizationSkipped"].as_u64().unwrap_or(0) > 0 {
                         for t in self.totals.values_mut() {
                             t.1 = false;

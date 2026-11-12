@@ -535,7 +535,18 @@ fn token_rows_written_ahead_of_their_hour_stay_invisible_until_published() -> Re
     // Published: now read (and its corrupt curves surface).
     db.execute(
         token_history::thp2::HOURS_INSERT,
-        rusqlite::params![HOUR + 1, "2027-01-15-09", 0, 0, 0, 0, "r"],
+        rusqlite::params![
+            HOUR + 1,
+            "2027-01-15-09",
+            0,
+            0,
+            0,
+            0,
+            "r",
+            None::<i64>,
+            None::<i64>,
+            None::<i64>
+        ],
     )?;
     let s = Store::snapshot(dir.path())?;
     assert!(query::volume_search(&s, &volume).is_err());
