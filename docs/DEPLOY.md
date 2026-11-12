@@ -275,7 +275,7 @@ pour ne jamais déployer rust sans funrun).
    | `FUNRUN_SANDBOX_IDLE_MS` (300000) | arrêt d'un processus de compte inactif |
    | `FUNRUN_SANDBOX_HOLD_MS` (120000) | un processus occupé sans pause depuis ce temps est repris pour un autre compte qui attend (ses exécutions sont relancées, `sandbox_preempted`) |
    | `FUNRUN_ACCOUNT_OPS_PER_SEC` (2000) | opérations `ctx` par seconde d'un compte qui touchent la base ou le disque (état, emit, jobs, stockage) ; au-delà, elles attendent |
-   | `FUNRUN_WAIT_MAX_HELD` (16) / `FUNRUN_WAIT_MAX_HELD_PER_ACCOUNT` (4) | lectures d'exécution retenues (`waitMs`) en même temps, en tout / par compte ; au-delà, réponse immédiate comme avant (FUNCTIONS.md, « Attente longue »). funrun accepte 64 connexions + `FUNRUN_WAIT_MAX_HELD` (80 par défaut) : les autres appels gardent leurs 64. Une lecture retenue ne prend aucun thread (`pids_limit` inchangé) ; le compose fixe `nofile` à 65536 |
+   | `FUNRUN_WAIT_MAX_HELD` (16) / `FUNRUN_WAIT_MAX_HELD_PER_ACCOUNT` (4) | lectures d'exécution retenues (`waitMs`) en même temps, en tout / par compte ; au-delà, réponse immédiate comme avant (FUNCTIONS.md, « Attente longue ») ; `FUNRUN_WAIT_MAX_HELD` vaut au plus 4096 (au-delà, funrun refuse de démarrer). funrun accepte 64 connexions + `FUNRUN_WAIT_MAX_HELD` (80 par défaut) : les autres appels gardent leurs 64. Une lecture retenue ne prend aucun thread (`pids_limit` inchangé) ; le compose fixe `nofile` à 65536 |
    | `FUNRUN_ACCOUNT_PARALLEL` (8) | exécutions en même temps pour un compte (2 à 64) |
    | `FUNRUN_ACCOUNT_QUEUED` (1000) | exécutions en file pour un compte |
    | `FUNRUN_WORKFLOW_CPU_MS` (60000) | CPU total d'un workflow, enfants compris |

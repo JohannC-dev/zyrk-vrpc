@@ -1954,7 +1954,8 @@ de suite. Rien ne change sans le paramètre : même réponse, octet pour octet.
   de suite, jamais d'erreur) : gateway `FUNCTIONS_WAIT_MAX_HELD` (16, aussi
   la taille de son pool de connexions dédié) et
   `FUNCTIONS_WAIT_MAX_HELD_PER_ACCOUNT` (4) ; funrun `FUNRUN_WAIT_MAX_HELD`
-  (16) et `FUNRUN_WAIT_MAX_HELD_PER_ACCOUNT` (4).
+  (16, au plus 4096 : au-delà funrun refuse de démarrer) et
+  `FUNRUN_WAIT_MAX_HELD_PER_ACCOUNT` (4).
 - **Côté funrun** : il n'attend que si la gateway envoie `x-functions-wait: 1`
   (une gateway plus ancienne transmet tous les paramètres sur son pool
   partagé : sans cet en-tête, `waitMs` est ignoré). Une requête retenue ne

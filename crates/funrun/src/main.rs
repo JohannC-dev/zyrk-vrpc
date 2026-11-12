@@ -244,6 +244,12 @@ async fn main() {
         "FUNRUN_WAIT_MAX_HELD_PER_ACCOUNT",
         options.wait.max_held_per_account,
     );
+    if options.wait.max_held > funrun::exec_wait::MAX_HELD_LIMIT {
+        fatal(&format!(
+            "FUNRUN_WAIT_MAX_HELD must be at most {} (each held read keeps a connection)",
+            funrun::exec_wait::MAX_HELD_LIMIT
+        ));
+    }
     let account = &mut options.account;
     account.parallel_executions = number("FUNRUN_ACCOUNT_PARALLEL", account.parallel_executions);
     account.queued_executions = number("FUNRUN_ACCOUNT_QUEUED", account.queued_executions);

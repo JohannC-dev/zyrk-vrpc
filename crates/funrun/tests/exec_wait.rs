@@ -741,3 +741,31 @@ async fn a_change_right_after_the_first_read_is_not_missed() {
     h.db.watchers().pause_after_first_read(None);
     assert_eq!(h.db.watchers().held(), 0);
 }
+
+/// `FUNRUN_WAIT_MAX_HELD` above [`funrun::exec_wait::MAX_HELD_LIMIT`] stops
+/// the service at startup with a clear message (it used to panic in the
+/// semaphore, or exceed the descriptors of the compose file).
+#[test]
+fn a_huge_max_held_is_refused_at_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |value: &str| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_funrun"))
+            .env_clear()
+            .env("FUNCTIONS_TOKEN", "t".repeat(32))
+            .env("INTERNAL_TOKEN", "i".repeat(16))
+            .env("FUNRUN_DB", dir.path().join("funrun.sqlite"))
+            .env("FUNRUN_WAIT_MAX_HELD", value)
+            .output()
+            .unwrap()
+    };
+    for value in ["4097", "18446744073709551615"] {
+        let out = run(value);
+        let text = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{value}: {text}");
+        assert!(
+            text.contains("FUNRUN_WAIT_MAX_HELD must be at most 4096"),
+            "{value}: {text}"
+        );
+    }
+}
