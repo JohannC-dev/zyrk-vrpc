@@ -272,6 +272,8 @@ pour ne jamais déployer rust sans funrun).
    | `FUNRUN_MAX_SANDBOXES` (4) | comptes actifs en même temps (un processus chacun) |
    | `FUNRUN_MAX_RUNNING` (16) | exécutions en même temps, tous comptes confondus |
    | `FUNRUN_SANDBOX_RSS_BYTES` (2147483648) | mémoire max d'un processus de compte |
+   | `FUNRUN_SANDBOX_TRIM_PERCENT` (75) | au-dessus de ce pourcentage de `FUNRUN_SANDBOX_RSS_BYTES`, un moteur JavaScript qui vient de finir une exécution rend sa mémoire au système (hors du temps de l'exécution) ; 0 : jamais |
+   | `FUNRUN_SANDBOX_SHED_PERCENT` (95) | au-dessus de ce pourcentage, le processus arrête l'exécution qui tient le plus de mémoire (`memory_limit`) au lieu d'être tué en entier ; 5 points plus bas, il fait d'abord le ménage dans tous ses moteurs ; 0 : jamais (le processus est alors tué en entier au-delà de la limite, comme avant) |
    | `FUNRUN_SANDBOX_IDLE_MS` (300000) | arrêt d'un processus de compte inactif |
    | `FUNRUN_SANDBOX_HOLD_MS` (120000) | un processus occupé sans pause depuis ce temps est repris pour un autre compte qui attend (ses exécutions sont relancées, `sandbox_preempted`) |
    | `FUNRUN_ACCOUNT_OPS_PER_SEC` (2000) | opérations `ctx` par seconde d'un compte qui touchent la base ou le disque (état, emit, jobs, stockage) ; au-delà, elles attendent |
@@ -345,7 +347,8 @@ pour ne jamais déployer rust sans funrun).
    Interrupteurs du chemin de lecture (`docs/READ_PATH.md`) : funrun vide
    l'environnement de chaque sandbox et ne lui passe que la liste
    `funrun::sandbox::FORWARDED_ENV` : `RUST_BACKTRACE`, `FUNRUN_SANDBOX_LOG`,
-   `HISTORY_COLUMNS_DECODER`, `FUNRUN_BATCH_READS` et les neuf
+   `HISTORY_COLUMNS_DECODER`, `FUNRUN_BATCH_READS`,
+   `FUNRUN_SANDBOX_TRIM_PERCENT`, `FUNRUN_SANDBOX_SHED_PERCENT` et les neuf
    `TOKEN_HISTORY_*` (`READ_QUEUE`, `READ_DEPTH`, `WINDOW_PLAN`,
    `INDEX_PREFETCH`, `READ_AHEAD`, `READ_AHEAD_HOURS`, `READ_AHEAD_MB`,
    `READ_AHEAD_INFLIGHT_KB`, `READ_AHEAD_ASSUMED_MBPS`). Les poser sur le

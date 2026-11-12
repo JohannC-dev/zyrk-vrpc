@@ -351,6 +351,11 @@ Limits (defaults; the service may tune them):
 - Per workflow (one invocation or delivery with all its `continue` hops,
   children and `onComplete` functions): 60 s CPU, 1 GiB of history reads,
   180 s of read time, 256 attempts; then `workflow_budget_exhausted`.
+- Per account: the executions share 2 GiB of memory. Near that, the one
+  holding the most memory fails with `memory_limit` (its message says so;
+  not retried, like every limit) and the others go on; past it, every
+  running execution of the account fails with `process_memory_limit`
+  (retried). Keep less data alive at once in parallel executions.
 - Per account: 8 executions running at once, 1000 queued
   (`service_capacity` beyond); 32 programs (`program_count_limit`; delete
   one to free a slot), 32 MiB

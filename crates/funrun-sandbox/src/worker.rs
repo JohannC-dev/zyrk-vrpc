@@ -21,9 +21,10 @@ use serde_json::Value;
 use crate::codes;
 use crate::engine::{BufferBudget, buffer_allocator};
 use crate::frame::Outbox;
+use crate::headroom::{Headroom, Slot, TrimBackoff, process_rss};
 use crate::natives;
 use crate::watchdog::{
-    Limits, ReadClock, Running, StopReason, Watchdog, clock_ns, current_thread_clock,
+    Limits, ReadClock, Running, Squeeze, StopReason, Watchdog, clock_ns, current_thread_clock,
 };
 
 /// `ctx.invoke` nesting, as in v1.
@@ -77,6 +78,8 @@ pub struct Shared {
     pub events: Sender<crate::server::Event>,
     /// [`crate::SandboxConfig::batch_reads`].
     pub batch_reads: bool,
+    /// One slot per worker (`crate::headroom`).
+    pub headroom: Arc<Headroom>,
 }
 
 /// Runs a worker until `Stop` or until its channel closes.
@@ -86,18 +89,26 @@ pub fn worker_loop(
     rx: Receiver<WorkerMsg>,
     tx: Sender<WorkerMsg>,
 ) {
+    let slot = shared.headroom.slot(index).expect("one slot per worker");
+    // The clock of squeezes is this thread's.
+    slot.upkeep();
     let mut engine: Option<Engine> = None;
+    let mut backoff = TrimBackoff::default();
     while let Ok(message) = rx.recv() {
         match message {
             WorkerMsg::Run(request, bundle) => {
                 let exec = request.execution.id.clone();
-                let (outcome, usage) =
-                    run_execution(&mut engine, &shared, &rx, &tx, &request, &bundle);
+                let (outcome, usage, after) =
+                    run_execution(&mut engine, &shared, &slot, &rx, &tx, &request, &bundle);
                 shared.out.send(&FromSandbox::Done {
                     exec,
                     outcome,
                     usage,
                 });
+                // After the reply and outside the execution's usage; before
+                // `Finished`, so the dispatcher hands queued work to another
+                // idle worker meanwhile.
+                after_run(&mut engine, &shared, &slot, &mut backoff, after);
                 let _ = shared
                     .events
                     .send(crate::server::Event::Worker(WorkerEvent::Finished {
@@ -105,7 +116,7 @@ pub fn worker_loop(
                     }));
             }
             WorkerMsg::Load(bundle, limits) => {
-                let result = load_bundle(&mut engine, &shared, &tx, &bundle, &limits);
+                let result = load_bundle(&mut engine, &shared, &slot, &tx, &bundle, &limits);
                 let _ = shared
                     .events
                     .send(crate::server::Event::Worker(WorkerEvent::Loaded {
@@ -113,10 +124,63 @@ pub fn worker_loop(
                         result,
                     }));
             }
+            // A squeeze of an idle isolate: a full cleanup.
+            WorkerMsg::Wake => {
+                if slot.take_squeeze()
+                    && let Some(engine) = engine.as_mut()
+                {
+                    engine.clean();
+                }
+            }
             WorkerMsg::Stop => break,
-            WorkerMsg::OpResult { .. } | WorkerMsg::Wake => {}
+            WorkerMsg::OpResult { .. } => {}
         }
     }
+}
+
+/// What the isolate needs once its execution has replied.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum After {
+    /// A cleanup if the process is over the trim threshold.
+    Keep,
+    /// Shed by the headroom: cleaned up at once, then reused.
+    Clean,
+    /// Reached its heap limit: cleaned up (a dropped isolate keeps its
+    /// pages), then dropped.
+    Drop,
+}
+
+fn after_run(
+    engine: &mut Option<Engine>,
+    shared: &Shared,
+    slot: &Slot,
+    backoff: &mut TrimBackoff,
+    after: After,
+) {
+    let asked = slot.take_squeeze();
+    if let Some(e) = engine.as_mut() {
+        match after {
+            After::Drop => {
+                e.clean();
+                *engine = None;
+                slot.reset(0);
+            }
+            After::Clean => e.clean(),
+            After::Keep => {
+                if asked {
+                    e.clean();
+                } else if backoff.ready()
+                    && let Some(before) = shared.headroom.should_trim(slot)
+                {
+                    e.clean();
+                    let freed = process_rss().map_or(0, |after| before.saturating_sub(after));
+                    backoff.record(freed);
+                }
+            }
+        }
+    }
+    // The memory of a shed execution is back: the headroom may choose again.
+    slot.take_shed();
 }
 
 /// Shared with the heap callbacks of one isolate.
@@ -127,6 +191,62 @@ struct HeapGuard {
     /// Largest heap still in use after a GC since the last reset: the live
     /// size of the running execution (garbage of earlier contexts is gone).
     live_peak: AtomicU64,
+    /// The worker's slot: [`Slot::held`] and [`Slot::churn`] follow the heap.
+    slot: Arc<Slot>,
+    budget: Arc<BufferBudget>,
+    /// `total_allocated_bytes` at the last cleanup or squeeze.
+    allocated_mark: AtomicU64,
+}
+
+impl HeapGuard {
+    /// Records the heap in the slot (high-water and churn).
+    fn observe(&self, stats: &v8::HeapStatistics) {
+        self.slot.held.fetch_max(
+            (stats.total_heap_size() + self.budget.used()) as u64,
+            Ordering::Relaxed,
+        );
+        let churn = stats
+            .total_allocated_bytes()
+            .saturating_sub(self.allocated_mark.load(Ordering::Relaxed));
+        self.slot.churn.store(churn, Ordering::Relaxed);
+    }
+
+    /// After a cleanup or squeeze: what is left is the new base.
+    fn reset(&self, isolate: &mut v8::Isolate) -> u64 {
+        let stats = isolate.get_heap_statistics();
+        let committed = (stats.total_heap_size() + self.budget.used()) as u64;
+        self.allocated_mark
+            .store(stats.total_allocated_bytes(), Ordering::Relaxed);
+        self.slot.reset(committed);
+        committed
+    }
+}
+
+/// A squeeze on the isolate thread: a critical memory-pressure GC (cheaper
+/// than a full cleanup with live data, and it gives back the freed pages
+/// too). Its CPU time is the worker's upkeep, not the execution's.
+fn squeeze(isolate: &mut v8::Isolate, guard: &HeapGuard) {
+    guard
+        .slot
+        .upkeep()
+        .measure(|| isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical));
+    guard.reset(isolate);
+}
+
+/// Interrupt asked by the headroom while JavaScript runs.
+unsafe extern "C" fn squeeze_interrupt(mut isolate: v8::UnsafeRawIsolatePtr, data: *mut c_void) {
+    // SAFETY: called by V8 on the isolate thread with this isolate; `data`
+    // is the `HeapGuard` that outlives the isolate (pending interrupts are
+    // dropped with it).
+    let (isolate, guard) = unsafe {
+        (
+            v8::Isolate::ref_from_raw_isolate_ptr_mut(&mut isolate),
+            &*(data as *const HeapGuard),
+        )
+    };
+    if guard.slot.take_squeeze() {
+        squeeze(isolate, guard);
+    }
 }
 
 unsafe extern "C" fn after_gc(
@@ -143,8 +263,11 @@ unsafe extern "C" fn after_gc(
             &*(data as *const HeapGuard),
         )
     };
-    let used = isolate.get_heap_statistics().used_heap_size() as u64;
-    guard.live_peak.fetch_max(used, Ordering::Relaxed);
+    let stats = isolate.get_heap_statistics();
+    guard
+        .live_peak
+        .fetch_max(stats.used_heap_size() as u64, Ordering::Relaxed);
+    guard.observe(&stats);
 }
 
 unsafe extern "C" fn near_heap_limit(data: *mut c_void, current: usize, initial: usize) -> usize {
@@ -172,7 +295,7 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(heap_bytes: u64) -> Self {
+    fn new(heap_bytes: u64, slot: &Arc<Slot>) -> Self {
         let (allocator, budget) = buffer_allocator(heap_bytes as usize);
         let params = v8::CreateParams::default()
             .heap_limits(0, heap_bytes as usize)
@@ -185,27 +308,43 @@ impl Engine {
             hit: AtomicBool::new(false),
             isolate: isolate.thread_safe_handle(),
             live_peak: AtomicU64::new(0),
+            slot: slot.clone(),
+            budget: budget.clone(),
+            allocated_mark: AtomicU64::new(0),
         });
         let data = &*guard as *const HeapGuard as *mut c_void;
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
         isolate.add_gc_epilogue_callback(after_gc, data, v8::GCType::kGCTypeAll);
-        Self {
+        let mut engine = Self {
             scripts: HashMap::new(),
             bootstrap: None,
             isolate,
             guard,
             budget,
             heap_bytes,
-        }
+        };
+        engine.guard.reset(&mut engine.isolate);
+        engine
     }
 
     /// The isolate to use for this heap limit (the limit is fixed at creation).
-    fn ready(engine: &mut Option<Engine>, heap_bytes: u64) -> &mut Engine {
+    fn ready<'e>(
+        engine: &'e mut Option<Engine>,
+        heap_bytes: u64,
+        slot: &Arc<Slot>,
+    ) -> &'e mut Engine {
         if engine.as_ref().is_none_or(|e| e.heap_bytes != heap_bytes) {
             *engine = None;
-            *engine = Some(Engine::new(heap_bytes));
+            *engine = Some(Engine::new(heap_bytes, slot));
         }
         engine.as_mut().unwrap()
+    }
+
+    /// Between executions: a full GC that gives the freed pages back to the
+    /// OS (no context is alive: only compiled code survives).
+    fn clean(&mut self) {
+        self.isolate.low_memory_notification();
+        self.guard.reset(&mut self.isolate);
     }
 
     /// Heap in use plus array buffers, garbage included.
@@ -255,18 +394,22 @@ pub type ExecSlot = Rc<RefCell<ExecState>>;
 fn run_execution(
     engine: &mut Option<Engine>,
     shared: &Shared,
+    slot: &Arc<Slot>,
     rx: &Receiver<WorkerMsg>,
     tx: &Sender<WorkerMsg>,
     request: &RunRequest,
     bundle: &Bundle,
-) -> (Outcome, Usage) {
+) -> (Outcome, Usage, After) {
     let started = Instant::now();
     let clock = current_thread_clock();
     let cpu0 = clock_ns(clock);
     let limits = &request.limits;
-    let usage = |state: Option<&ExecState>, peak: u64, output_bytes: u64| {
+    let usage = |state: Option<&ExecState>, peak: u64, output_bytes: u64, upkeep_ns: u64| {
         let read_ns = state.map_or(0, |s| s.reads.ns());
-        let cpu_ns = clock_ns(clock).saturating_sub(cpu0).saturating_sub(read_ns);
+        let cpu_ns = clock_ns(clock)
+            .saturating_sub(cpu0)
+            .saturating_sub(read_ns)
+            .saturating_sub(upkeep_ns);
         Usage {
             cpu_ms: cpu_ns as f64 / 1e6,
             read_ms: read_ns as f64 / 1e6,
@@ -283,7 +426,8 @@ fn run_execution(
         Err(e) => {
             return (
                 Outcome::Failed(codes::user(codes::INVALID_ARGUMENT, e.to_string())),
-                usage(None, 0, 0),
+                usage(None, 0, 0, 0),
+                After::Keep,
             );
         }
     };
@@ -292,7 +436,7 @@ fn run_execution(
             codes::INPUT_LIMIT,
             format!("Arguments are larger than {} bytes", limits.input_bytes),
         );
-        return (Outcome::Failed(failure), usage(None, 0, 0));
+        return (Outcome::Failed(failure), usage(None, 0, 0, 0), After::Keep);
     }
     let execution_text = serde_json::json!({
         "id": request.execution.id,
@@ -303,7 +447,7 @@ fn run_execution(
     })
     .to_string();
 
-    let engine_ref = Engine::ready(engine, limits.heap_bytes);
+    let engine_ref = Engine::ready(engine, limits.heap_bytes, slot);
     let reads = Arc::new(ReadClock::new());
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Run,
@@ -322,17 +466,24 @@ fn run_execution(
         batch_reads: shared.batch_reads,
         hints: Vec::new(),
     }));
-    let running = Arc::new(Running::new(
-        request.execution.id.clone(),
-        Limits {
-            cpu_ms: limits.cpu_ms,
-            read_ms: limits.read_ms,
-            wall_ms: limits.wall_ms,
-        },
-        reads,
-        engine_ref.isolate.thread_safe_handle(),
-        tx.clone(),
-    ));
+    let running = Arc::new(
+        Running::new(
+            request.execution.id.clone(),
+            Limits {
+                cpu_ms: limits.cpu_ms,
+                read_ms: limits.read_ms,
+                wall_ms: limits.wall_ms,
+            },
+            reads,
+            engine_ref.isolate.thread_safe_handle(),
+            tx.clone(),
+        )
+        .with_squeeze(Squeeze {
+            slot: slot.clone(),
+            callback: squeeze_interrupt,
+            data: &*engine_ref.guard as *const HeapGuard as usize,
+        }),
+    );
     shared.watchdog.register(running.clone());
     engine_ref.isolate.set_slot(state.clone());
 
@@ -370,10 +521,15 @@ fn run_execution(
         s.pending.clear();
         n
     };
-    if memory_hit {
+    let after = if memory_hit {
         // An isolate that reached its heap limit is not reused.
-        *engine = None;
-    }
+        After::Drop
+    } else if running.reason() == Some(StopReason::SandboxMemory) {
+        // Even when it finished first: its memory is what the process needs.
+        After::Clean
+    } else {
+        After::Keep
+    };
 
     let output_bytes = result.as_ref().map_or(0, |text| text.len() as u64);
     let outcome = match result {
@@ -404,8 +560,13 @@ fn run_execution(
         }
         other => other,
     };
-    let usage = usage(Some(&state.borrow()), peak, output_bytes);
-    (outcome, usage)
+    let usage = usage(
+        Some(&state.borrow()),
+        peak,
+        output_bytes,
+        running.upkeep_ns(),
+    );
+    (outcome, usage, after)
 }
 
 pub fn read_time_failure(limits: &ExecLimits) -> Failure {
@@ -430,11 +591,12 @@ fn memory_failure(limits: &ExecLimits) -> Failure {
 fn load_bundle(
     engine: &mut Option<Engine>,
     shared: &Shared,
+    slot: &Arc<Slot>,
     tx: &Sender<WorkerMsg>,
     bundle: &Bundle,
     limits: &ExecLimits,
 ) -> Result<Manifest, Failure> {
-    let engine_ref = Engine::ready(engine, limits.heap_bytes);
+    let engine_ref = Engine::ready(engine, limits.heap_bytes, slot);
     let reads = Arc::new(ReadClock::new());
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Load,
@@ -485,7 +647,10 @@ fn load_bundle(
     state.borrow_mut().pending.clear();
     let memory_hit = engine_ref.guard.hit.load(Ordering::SeqCst);
     if memory_hit {
+        // A dropped isolate keeps its pages: give them back first.
+        engine_ref.clean();
         *engine = None;
+        slot.reset(0);
         return Err(codes::user(
             codes::INVALID_PROGRAM,
             "The bundle reached the heap limit while loading",
@@ -549,7 +714,6 @@ fn run_in_context(
         bootstrap,
         isolate,
         guard,
-        budget,
         ..
     } = engine;
     let guard: &HeapGuard = guard;
@@ -560,9 +724,10 @@ fn run_in_context(
                 "The JavaScript heap reached its limit",
             ));
         }
-        running
-            .reason()
-            .map(|r| stop_failure(r, &state.borrow().limits))
+        running.reason().map(|r| match (r, running.note()) {
+            (StopReason::SandboxMemory, Some(note)) => codes::limit(codes::MEMORY_LIMIT, note),
+            _ => stop_failure(r, &state.borrow().limits),
+        })
     };
 
     v8::scope!(let scope, isolate);
@@ -681,7 +846,7 @@ fn run_in_context(
                 return Err(stopped(running).unwrap_or_else(|| classify_exception(tc)));
             };
             drive(
-                tc, &queue, promise, state, running, rx, peak, budget, &stopped,
+                tc, &queue, promise, state, running, rx, peak, guard, &stopped,
             )
         }
     }
@@ -697,9 +862,10 @@ fn drive(
     running: &Arc<Running>,
     rx: &Receiver<WorkerMsg>,
     peak: &mut u64,
-    budget: &BufferBudget,
+    guard: &HeapGuard,
     stopped: &dyn Fn(&Running) -> Option<Failure>,
 ) -> Result<String, Failure> {
+    let budget = &guard.budget;
     let exec = state.borrow().exec.clone();
     loop {
         queue.perform_checkpoint(tc);
@@ -726,6 +892,7 @@ fn drive(
         }
         let stats = tc.get_heap_statistics();
         *peak = (*peak).max((stats.used_heap_size() + budget.used()) as u64);
+        guard.observe(&stats);
         let message =
             match rx.recv_timeout(running.deadline().saturating_duration_since(Instant::now())) {
                 Ok(message) => message,
@@ -738,6 +905,10 @@ fn drive(
                     continue;
                 }
             };
+        // A squeeze asked while waiting (the wake-up came with it).
+        if guard.slot.take_squeeze() {
+            squeeze(tc, guard);
+        }
         match message {
             WorkerMsg::OpResult {
                 exec: target,
@@ -800,6 +971,10 @@ pub fn stop_failure(reason: StopReason, limits: &ExecLimits) -> Failure {
             format!("Wall time limit of {} ms exceeded", limits.wall_ms),
         ),
         StopReason::Memory => memory_failure(limits),
+        StopReason::SandboxMemory => codes::limit(
+            codes::MEMORY_LIMIT,
+            "The executions of this account together came close to the memory of their sandbox; this one held the most and was stopped",
+        ),
         StopReason::Cancelled => codes::cancelled("The execution was cancelled"),
         StopReason::Shutdown => codes::infrastructure(
             codes::SANDBOX_SHUTDOWN,

@@ -15,6 +15,7 @@ use funrun_proto::limits::ExecLimits;
 
 use crate::codes;
 use crate::frame::{Outbox, read_frame};
+use crate::headroom::{Headroom, MemoryConfig};
 use crate::watchdog::{StopReason, Watchdog};
 use crate::worker::{Bundle, Shared, WorkerEvent, WorkerMsg, worker_loop};
 
@@ -28,6 +29,9 @@ pub struct SandboxConfig {
     /// their disk work overlapped (`docs/READ_PATH.md`, "Lectures en lot").
     /// Default: `FUNRUN_BATCH_READS` (`on`, `1` or `true`), off when unset.
     pub batch_reads: bool,
+    /// Memory cap of the process and what is done near it
+    /// (`crate::headroom`). Default: from the environment.
+    pub memory: MemoryConfig,
 }
 
 /// `FUNRUN_BATCH_READS`: `on`, `1` or `true` turns the batched reads on.
@@ -41,6 +45,7 @@ impl Default for SandboxConfig {
             workers: 8,
             load_limits: ExecLimits::default(),
             batch_reads: batch_reads_from_env(),
+            memory: MemoryConfig::from_env(),
         }
     }
 }
@@ -75,25 +80,26 @@ impl Workers {
     ) -> io::Result<Self> {
         crate::engine::init_v8();
         let (events_tx, events) = mpsc::channel();
+        // Workers 0..n run executions; the last one only validates bundles.
+        let (senders, receivers): (Vec<_>, Vec<_>) =
+            (0..=config.workers.max(1)).map(|_| mpsc::channel()).unzip();
+        let headroom = Headroom::new(config.memory.clone(), senders.clone());
         let shared = Arc::new(Shared {
             reader,
             out: Arc::new(Outbox::new(stream.try_clone()?)),
-            watchdog: Watchdog::start(),
+            watchdog: Watchdog::start(Some(headroom.clone())),
             events: events_tx,
             batch_reads: config.batch_reads,
+            headroom,
         });
-        let mut senders = Vec::new();
         let mut handles = Vec::new();
-        // Workers 0..n run executions; the last one only validates bundles.
-        for index in 0..=config.workers.max(1) {
-            let (tx, rx) = mpsc::channel();
+        for (index, rx) in receivers.into_iter().enumerate() {
             let shared = shared.clone();
-            let own = tx.clone();
+            let own = senders[index].clone();
             let handle = std::thread::Builder::new()
                 .name(format!("worker-{index}"))
                 .stack_size(WORKER_STACK)
                 .spawn(move || worker_loop(index, shared, rx, own))?;
-            senders.push(tx);
             handles.push(handle);
         }
         let events_tx = shared.events.clone();

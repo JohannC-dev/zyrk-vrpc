@@ -1426,9 +1426,31 @@ Codes posés par le service : `cpu_limit`, `read_time_limit`, `wall_limit`,
 `sandbox_crashed`, `sandbox_killed`, `sandbox_start_failed`,
 `sandbox_capacity`, `sandbox_isolation`, `process_memory_limit`,
 `history_unavailable`, `storage_busy`, `history_preparing`, `runtime_failure`
-(infrastructure). `process_memory_limit` : le processus du compte a dépassé
-2 GiB de mémoire résidente ; il est arrêté et toutes ses exécutions en cours
-sont réessayées.
+(infrastructure). `memory_limit` a deux causes : le tas JavaScript de
+l'exécution a atteint 256 MiB, ou les exécutions du compte, ensemble, ont
+presque rempli les 2 GiB de leur processus et celle-ci tenait le plus de
+mémoire (le message le dit) ; seule celle-ci échoue, les autres continuent.
+Comme toute limite, elle n'est pas réessayée : relancez-la, ou faites tenir
+moins de données à la fois à vos exécutions parallèles. `process_memory_limit` :
+le processus du compte a quand même dépassé 2 GiB de mémoire résidente
+(dernier recours, par exemple une seule allocation très grosse et très
+rapide) ; il est arrêté et toutes ses exécutions en cours sont réessayées.
+
+#### Mémoire du compte
+
+Les exécutions d'un compte partagent un processus de 2 GiB ; chacune a son
+moteur JavaScript (un par place parallèle, 8 au plus), limité à 256 MiB de
+tas. Un moteur garde la mémoire qu'il a atteinte d'une exécution à l'autre.
+Au-dessus de 75 % des 2 GiB, un moteur qui vient de finir rend sa mémoire au
+système : c'est fait après l'envoi du résultat et n'est compté ni dans le CPU
+ni dans la durée de l'exécution (de l'ordre de 10 à 100 ms pour 50 à 250 MiB
+gardés ; l'exécution suivante sur ce moteur repart d'un tas vide). Vers 90 %,
+tous les moteurs font le ménage, y compris pendant une exécution (ce temps CPU
+n'est pas compté non plus, mais il allonge un peu la durée). Vers 95 %, seule
+l'exécution qui tient le plus de mémoire est arrêtée (`memory_limit`, voir
+plus haut) au lieu du processus entier. Rien à changer de votre côté ; une
+exécution qui garde beaucoup de données en vie pendant que d'autres tournent
+est celle qui risque d'être arrêtée.
 
 ### Côté client et CLI
 
@@ -1457,7 +1479,7 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | Appels `ctx` hors lectures | 10 000 par exécution                                  |
 | Fenêtre de lecture         | 31 jours                                              |
 | Exécutions en parallèle    | **8 par compte**, dont 7 au plus dans `jobs.wait`     |
-| Mémoire du processus       | 2 GiB résidents pour le processus du compte           |
+| Mémoire du processus       | 2 GiB résidents pour le processus du compte (voir [Mémoire du compte](#mémoire-du-compte)) |
 | File                       | 1 000 travaux actifs par compte                       |
 | Travaux lancés             | 32 par exécution, profondeur 16                       |
 | Budget d'un workflow       | 60 s de CPU, 1 GiB lu, 180 s de lecture, 256 tentatives (chaque exécution en réserve une part, voir [Travaux parallèles](#travaux-parallèles)) |

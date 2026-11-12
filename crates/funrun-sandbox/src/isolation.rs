@@ -495,6 +495,15 @@ pub fn probe(
         "read_proc_self",
         result(std::fs::read("/proc/self/status").map(|_| ())),
     );
+    // Opened before Landlock: the memory headroom reads it under seccomp.
+    out.insert(
+        "read_own_memory",
+        result(
+            crate::headroom::process_rss()
+                .map(|_| ())
+                .ok_or_else(|| io::Error::other("unavailable")),
+        ),
+    );
     out.insert(
         "write_tmp",
         result(std::fs::write("/tmp/funrun-probe", b"x")),

@@ -38,6 +38,7 @@ for a busy hour, see `docs/FUNRUN_V2.md`). Without
 | CPU / wall watchdog, cancellation | `src/watchdog.rs` |
 | V8 flags, array buffer budget | `src/engine.rs` |
 | OS isolation and the probe | `src/isolation.rs` |
+| Memory headroom of the process: cleanup, squeeze, shed | `src/headroom.rs` |
 | In-memory `HistoryReader` | `src/memory.rs` |
 | Stable failure codes | `src/codes.rs` |
 
@@ -111,6 +112,7 @@ All in `ExecLimits`; codes are stable (`src/codes.rs`).
 | `read_ms` | thread CPU clock inside `HistoryReader` calls (`ReadClock`), watchdog every 2 ms (read in progress counted, it finishes) and before each read | `read_time_limit` | Limit |
 | `wall_ms` | watchdog, and a deadline while waiting for ops | `wall_limit` | Limit |
 | `heap_bytes` | isolate heap limit + near-heap-limit callback; array buffers capped by a counting allocator, history columns and `TextEncoder` output charged to the same budget | `memory_limit` | Limit |
+| process (`FUNRUN_RSS_BYTES`) | `src/headroom.rs`: its own `VmRSS` every 10 ms; above 95 % the running execution whose isolate holds the most is stopped (its isolate cleaned up, the others go on); cleanups between executions above 75 %, squeezes above 90 % | `memory_limit` | Limit |
 | stack | V8 stack limit (8 MiB threads) | `stack_limit` (uncaught) | Limit |
 | `input_bytes` | JSON of `args` | `input_limit` | Limit |
 | `output_bytes` | JSON of the result | `output_limit` | Limit |
@@ -216,9 +218,43 @@ in `rust:1.91-bookworm` and run as uid 1000 in `node:24-bookworm-slim`:
 - Memory: leave `--address-space` unset (V8 reserves large virtual ranges)
   and enforce `AccountLimits::sandbox_rss_bytes` in the orchestrator, from
   `/proc/<pid>/status` (`VmRSS`, readable although the sandbox is not
-  dumpable) or a cgroup v2 `memory.max` per sandbox.
+  dumpable) or a cgroup v2 `memory.max` per sandbox. The sandbox keeps
+  under it itself (`src/headroom.rs`, `FUNRUN_SANDBOX_TRIM_PERCENT`,
+  `FUNRUN_SANDBOX_SHED_PERCENT`); the kill stays the last resort. Its
+  `/proc/self/statm` is opened before Landlock (`read_own_memory` in the
+  probe).
 
 ## Measures
+
+### Memory headroom
+
+`examples/headroom_bench.rs`, release binary, this machine under load from
+other jobs (medians of 5 runs; 2026-11-12):
+
+- One cleanup (`low_memory_notification`, the context gone, as between
+  executions) of an isolate that held 50 / 150 / 250 MiB: 8.6 / 50 / 94 ms
+  of CPU, resident memory 108 → 17, 213 → 19, 371 → 28 MiB. A squeeze
+  (critical memory pressure, the data still live, as during an execution):
+  67 / 136 / 230 ms, giving back the garbage only (109 → 63, 213 → 154,
+  371 → 253 MiB).
+- Dropping and recreating an isolate gives back almost nothing (a 150 MiB
+  isolate: 154 → 150 MiB after the drop; V8 keeps the pages of a disposed
+  isolate in the process): a cleanup, not a recycle. `--no-memory-pool`
+  changed nothing measurable (3 runs).
+- 8 busy workers, cap 2 GiB, 20 s, `steady` mix (each execution keeps
+  ~60–170 MiB alive, then makes garbage): resident memory median 1654 →
+  1557 MiB, p95 1731 → 1668, max 1768 → 1694, no failure, throughput and
+  `cpu_ms` within the noise (2.0 → 2.2 executions/s, 1032 → 994 ms).
+  `spiky` mix (one large execution in 8): median 1418 MiB both ways (never
+  above 75 %: nothing done); with `FUNRUN_SANDBOX_TRIM_PERCENT=50`, 1310 MiB
+  and `cpu_ms` 355 → 413 (likely the next execution paying the page faults
+  of the pages given back; the noise here is about ±30 ms).
+- `tests/memory_headroom.rs`: eight executions growing to 128 MiB each, the
+  cap between seven and eight of them: without the headroom the process
+  goes over its cap (the orchestrator kills it, all eight fail); with it one
+  fails with `memory_limit`, seven succeed, the process stays under.
+
+### walletBacktest
 
 `examples/zyrk_bench.rs` + `bench/` (walletBacktest of zyrk, one wallet over 7
 days, 3,000 + 18,327 trades, 213 hourly batches, 3.4 MB of columns), release

@@ -9,6 +9,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::headroom::{Headroom, Slot};
 use crate::worker::WorkerMsg;
 
 /// Why an execution was stopped from outside.
@@ -19,6 +20,9 @@ pub enum StopReason {
     ReadTime,
     Wall,
     Memory,
+    /// The sandbox process was near its memory cap and this execution held
+    /// the most (`crate::headroom`).
+    SandboxMemory,
     Cancelled,
     Shutdown,
 }
@@ -109,6 +113,22 @@ pub struct Running {
     isolate: v8::IsolateHandle,
     wake: Sender<WorkerMsg>,
     reason: OnceLock<StopReason>,
+    /// Worker of an execution (not of a bundle load), for the headroom.
+    squeeze: Option<Squeeze>,
+    /// Upkeep CPU time of the worker when the execution started.
+    upkeep_start_ns: u64,
+    /// Failure message set along with the stop reason.
+    note: OnceLock<String>,
+}
+
+/// How the headroom reaches the isolate of a running execution.
+pub struct Squeeze {
+    pub slot: Arc<Slot>,
+    /// Runs a pending squeeze on the isolate thread (`request_interrupt`).
+    pub callback: unsafe extern "C" fn(v8::UnsafeRawIsolatePtr, *mut std::ffi::c_void),
+    /// Its data: valid as long as the isolate (V8 drops pending interrupts
+    /// with the isolate).
+    pub data: usize,
 }
 
 impl Running {
@@ -132,7 +152,47 @@ impl Running {
             isolate,
             wake,
             reason: OnceLock::new(),
+            squeeze: None,
+            upkeep_start_ns: 0,
+            note: OnceLock::new(),
         }
+    }
+
+    /// An execution on the worker of `squeeze.slot` (squeezed and possibly
+    /// shed by the headroom). Call on the worker thread.
+    pub fn with_squeeze(mut self, squeeze: Squeeze) -> Self {
+        self.upkeep_start_ns = squeeze.slot.upkeep().ns();
+        self.squeeze = Some(squeeze);
+        self
+    }
+
+    pub fn slot_index(&self) -> Option<usize> {
+        self.squeeze.as_ref().map(|s| s.slot.index)
+    }
+
+    /// Asks the isolate for a squeeze: through an interrupt while
+    /// JavaScript runs, through a wake-up while it waits for an operation.
+    pub fn request_squeeze(&self) {
+        if let Some(squeeze) = &self.squeeze {
+            self.isolate
+                .request_interrupt(squeeze.callback, squeeze.data as *mut std::ffi::c_void);
+            let _ = self.wake.send(WorkerMsg::Wake);
+        }
+    }
+
+    /// CPU time of the worker spent in squeezes since the start.
+    pub fn upkeep_ns(&self) -> u64 {
+        self.squeeze.as_ref().map_or(0, |s| {
+            s.slot.upkeep_ns().saturating_sub(self.upkeep_start_ns)
+        })
+    }
+
+    pub fn set_note(&self, note: String) {
+        let _ = self.note.set(note);
+    }
+
+    pub fn note(&self) -> Option<&str> {
+        self.note.get().map(String::as_str)
     }
 
     /// First reason wins. Terminates JavaScript and wakes the worker if it
@@ -158,10 +218,11 @@ impl Running {
         self.reads.ns()
     }
 
-    /// CPU time of guest code (and the runtime): thread CPU minus reads.
+    /// CPU time of guest code (and the runtime): thread CPU minus reads
+    /// and squeezes.
     pub fn guest_cpu_ns(&self) -> u64 {
         // Read time first: a read ending in between only lowers guest CPU.
-        let read = self.read_ns();
+        let read = self.read_ns() + self.upkeep_ns();
         self.cpu_ns().saturating_sub(read)
     }
 
@@ -210,20 +271,30 @@ struct Registry {
 #[derive(Default)]
 pub struct Watchdog {
     registry: Mutex<Registry>,
+    headroom: Option<Arc<Headroom>>,
 }
+
+/// The headroom samples the process memory every this many ticks.
+const MEMORY_TICKS: u32 = 5;
 
 /// CPU limits overshoot by at most about one tick.
 pub const TICK: Duration = Duration::from_millis(2);
 
 impl Watchdog {
-    pub fn start() -> Arc<Self> {
-        let watchdog = Arc::new(Self::default());
+    pub fn start(headroom: Option<Arc<Headroom>>) -> Arc<Self> {
+        let headroom = headroom.filter(|h| h.watching());
+        let watchdog = Arc::new(Self {
+            headroom,
+            ..Self::default()
+        });
         let weak = Arc::downgrade(&watchdog);
         std::thread::Builder::new()
             .name("watchdog".into())
             .spawn(move || {
+                let mut ticks = 0u32;
                 while let Some(watchdog) = weak.upgrade() {
-                    watchdog.tick();
+                    ticks = ticks.wrapping_add(1);
+                    watchdog.tick(ticks.is_multiple_of(MEMORY_TICKS));
                     drop(watchdog);
                     std::thread::sleep(TICK);
                 }
@@ -271,10 +342,14 @@ impl Watchdog {
         }
     }
 
-    fn tick(&self) {
+    fn tick(&self, memory: bool) {
         let now = Instant::now();
-        for r in &self.lock().running {
+        let registry = self.lock();
+        for r in &registry.running {
             r.check(now);
+        }
+        if memory && let Some(headroom) = &self.headroom {
+            headroom.check(&registry.running);
         }
     }
 
