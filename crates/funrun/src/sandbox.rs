@@ -49,8 +49,9 @@ pub const WRITE_QUEUE: usize = 1024;
 /// - `RUST_BACKTRACE`, `FUNRUN_SANDBOX_LOG`;
 /// - `HISTORY_COLUMNS_DECODER` (the sealed-frame decoder, docs/DEPLOY.md);
 /// - `FUNRUN_BATCH_READS` (batched history reads, docs/READ_PATH.md section 5);
-/// - `FUNRUN_SANDBOX_TRIM_PERCENT`, `FUNRUN_SANDBOX_SHED_PERCENT` (memory
-///   headroom of a sandbox, `funrun_sandbox::headroom`, docs/DEPLOY.md);
+/// - `FUNRUN_SANDBOX_TRIM_PERCENT`, `FUNRUN_SANDBOX_SHED_PERCENT`,
+///   `FUNRUN_SANDBOX_RECYCLE_PERCENT` (memory headroom of a sandbox,
+///   `funrun_sandbox::headroom`, docs/DEPLOY.md);
 /// - the read path switches of docs/READ_PATH.md (read queue, window plan,
 ///   index prefetch, read-ahead), read by `history-columns` and the read
 ///   queue in each sandbox process.
@@ -61,6 +62,7 @@ pub const FORWARDED_ENV: &[&str] = &[
     "FUNRUN_BATCH_READS",
     "FUNRUN_SANDBOX_TRIM_PERCENT",
     "FUNRUN_SANDBOX_SHED_PERCENT",
+    "FUNRUN_SANDBOX_RECYCLE_PERCENT",
     "TOKEN_HISTORY_READ_QUEUE",
     "TOKEN_HISTORY_READ_DEPTH",
     "TOKEN_HISTORY_WINDOW_PLAN",
@@ -573,7 +575,7 @@ async fn read_frame(reader: &mut OwnedReadHalf) -> std::io::Result<FromSandbox> 
 /// Every execution of a process killed for memory fails with this and is
 /// retried: the one that used the memory cannot be told apart. The last
 /// resort: near its cap the sandbox stops its largest execution itself
-/// (`memory_limit`, `funrun_sandbox::headroom`).
+/// (`account_memory_limit`, `funrun_sandbox::headroom`).
 fn memory_limit() -> Fault {
     fault_msg(
         Kind::Infrastructure,

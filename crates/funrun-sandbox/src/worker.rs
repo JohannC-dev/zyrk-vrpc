@@ -1,13 +1,15 @@
 //! One worker thread = one V8 isolate. Each execution gets a fresh context
 //! (and its own microtask queue) that is dropped when it ends; only compiled
-//! code is kept between executions.
+//! code is kept between executions. Near the memory cap an isolate that
+//! retains much is replaced after its execution (`crate::headroom`), its
+//! bootstrap and bundle compiled at once from the bundle's code cache.
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use funrun_proto::columns::{HistoryReader, ReadRequest};
@@ -21,7 +23,7 @@ use serde_json::Value;
 use crate::codes;
 use crate::engine::{BufferBudget, buffer_allocator};
 use crate::frame::Outbox;
-use crate::headroom::{Headroom, Slot, TrimBackoff, process_rss};
+use crate::headroom::{Headroom, SandboxStats, Slot, TrimBackoff, process_rss};
 use crate::natives;
 use crate::watchdog::{
     Limits, ReadClock, Running, Squeeze, StopReason, Watchdog, clock_ns, current_thread_clock,
@@ -39,12 +41,93 @@ pub const LOAD_CPU_MS: u64 = 1_500;
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
 
+/// Code caches kept by this process at most, all bundles together (a
+/// bundle is at most 1 MiB, its code cache about as large): over it a
+/// bundle is compiled without one.
+pub const CODE_CACHE_MAX_BYTES: usize = 64 << 20;
+static CODE_CACHE_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Bytes of code cache this process keeps now.
+pub fn code_cache_bytes() -> usize {
+    CODE_CACHE_BYTES.load(Ordering::Relaxed)
+}
+
 /// A bundle sent with `Load`, shared by every worker.
 pub struct Bundle {
     pub hash: String,
     pub code: String,
-    /// V8 code cache produced at `Load`, so workers skip most parsing.
-    pub cache: OnceLock<Vec<u8>>,
+    /// V8 code cache of the bundle, produced by a plain isolate (no
+    /// snapshot here, so every isolate of the process accepts it): at
+    /// `Load` first, then once more from an isolate that ran executions
+    /// ([`Self::refreshed`]), which also holds the functions compiled
+    /// lazily by them. New isolates compile the bundle from it.
+    cache: Mutex<Option<Arc<[u8]>>>,
+    /// The cache was produced after executions.
+    refreshed: AtomicBool,
+}
+
+impl Bundle {
+    pub fn new(hash: String, code: String) -> Self {
+        Self {
+            hash,
+            code,
+            cache: Mutex::new(None),
+            refreshed: AtomicBool::new(false),
+        }
+    }
+
+    pub fn cache(&self) -> Option<Arc<[u8]>> {
+        self.cache.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn has_cache(&self) -> bool {
+        self.cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Replaces the cache; `false` (the old one kept) over
+    /// [`CODE_CACHE_MAX_BYTES`].
+    fn store_cache(&self, bytes: &[u8]) -> bool {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let old = cache.as_ref().map_or(0, |c| c.len());
+        let mut total = CODE_CACHE_BYTES.load(Ordering::Relaxed);
+        loop {
+            let next = total - old + bytes.len();
+            if next > CODE_CACHE_MAX_BYTES {
+                return false;
+            }
+            match CODE_CACHE_BYTES.compare_exchange_weak(
+                total,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(now) => total = now,
+            }
+        }
+        *cache = Some(Arc::from(bytes));
+        true
+    }
+
+    /// V8 rejected the cache: dropped, a later one replaces it.
+    fn drop_cache(&self) {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = cache.take() {
+            CODE_CACHE_BYTES.fetch_sub(old.len(), Ordering::Relaxed);
+        }
+        self.refreshed.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Drop for Bundle {
+    fn drop(&mut self) {
+        if let Some(old) = self.cache.get_mut().ok().and_then(|c| c.take()) {
+            CODE_CACHE_BYTES.fetch_sub(old.len(), Ordering::Relaxed);
+        }
+    }
 }
 
 pub enum WorkerMsg {
@@ -80,6 +163,8 @@ pub struct Shared {
     pub batch_reads: bool,
     /// One slot per worker (`crate::headroom`).
     pub headroom: Arc<Headroom>,
+    /// [`crate::SandboxConfig::code_cache`].
+    pub code_cache: bool,
 }
 
 /// Runs a worker until `Stop` or until its channel closes.
@@ -107,8 +192,9 @@ pub fn worker_loop(
                 });
                 // After the reply and outside the execution's usage; before
                 // `Finished`, so the dispatcher hands queued work to another
-                // idle worker meanwhile.
-                after_run(&mut engine, &shared, &slot, &mut backoff, after);
+                // idle worker meanwhile, and the next execution on this one
+                // finds its isolate ready (a recycle included).
+                after_run(&mut engine, &shared, &slot, &mut backoff, after, &bundle);
                 let _ = shared
                     .events
                     .send(crate::server::Event::Worker(WorkerEvent::Finished {
@@ -126,10 +212,11 @@ pub fn worker_loop(
             }
             // A squeeze of an idle isolate: a full cleanup.
             WorkerMsg::Wake => {
-                if slot.take_squeeze()
-                    && let Some(engine) = engine.as_mut()
-                {
-                    engine.clean();
+                if slot.take_squeeze() {
+                    if let Some(engine) = engine.as_mut() {
+                        engine.clean();
+                    }
+                    slot.squeeze_done();
                 }
             }
             WorkerMsg::Stop => break,
@@ -153,34 +240,79 @@ enum After {
 fn after_run(
     engine: &mut Option<Engine>,
     shared: &Shared,
-    slot: &Slot,
+    slot: &Arc<Slot>,
     backoff: &mut TrimBackoff,
     after: After,
+    bundle: &Bundle,
 ) {
     let asked = slot.take_squeeze();
+    let mut recycle = false;
     if let Some(e) = engine.as_mut() {
         match after {
             After::Drop => {
                 e.clean();
                 *engine = None;
-                slot.reset(0);
+                slot.reset(0, 0);
             }
             After::Clean => e.clean(),
             After::Keep => {
-                if asked {
+                let retained = e.used_bytes();
+                if shared.headroom.should_recycle(retained, &mut e.runs_above) {
+                    recycle = true;
+                } else if asked {
                     e.clean();
                 } else if backoff.ready()
                     && let Some(before) = shared.headroom.should_trim(slot)
                 {
                     e.clean();
+                    shared.headroom.stats.trims.fetch_add(1, Ordering::Relaxed);
                     let freed = process_rss().map_or(0, |after| before.saturating_sub(after));
                     backoff.record(freed);
                 }
             }
         }
     }
+    if recycle {
+        recycle_engine(engine, shared, slot, bundle);
+    }
+    if asked {
+        slot.squeeze_done();
+    }
     // The memory of a shed execution is back: the headroom may choose again.
     slot.take_shed();
+}
+
+/// Replaces the isolate of this worker by a new one, ready for the next
+/// execution: the bundle's code cache refreshed from the old isolate (once
+/// per bundle), the old one dropped (its pages given back to the OS first
+/// above the trim threshold; otherwise V8 hands them to the next isolate),
+/// the new one with its bootstrap and the bundle compiled. Runs after the
+/// result, before the worker is free again: unbilled, and an execution
+/// queued meanwhile goes to another free worker or waits for it.
+fn recycle_engine(engine: &mut Option<Engine>, shared: &Shared, slot: &Arc<Slot>, bundle: &Bundle) {
+    let Some(mut old) = engine.take() else { return };
+    let started = Instant::now();
+    let clock = current_thread_clock();
+    let cpu0 = clock_ns(clock);
+    let stats = &shared.headroom.stats;
+    if shared.code_cache {
+        old.refresh_cache(bundle, stats);
+    }
+    if shared.headroom.above_trim() {
+        old.isolate.low_memory_notification();
+    }
+    let heap_bytes = old.heap_bytes;
+    drop(old);
+    let mut fresh = Engine::new(heap_bytes, slot, shared);
+    fresh.prewarm(bundle);
+    *engine = Some(fresh);
+    stats.recycles.fetch_add(1, Ordering::Relaxed);
+    stats
+        .recycle_cpu_ns
+        .fetch_add(clock_ns(clock).saturating_sub(cpu0), Ordering::Relaxed);
+    stats
+        .recycle_wall_ns
+        .fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 /// Shared with the heap callbacks of one isolate.
@@ -201,6 +333,9 @@ struct HeapGuard {
 impl HeapGuard {
     /// Records the heap in the slot (high-water and churn).
     fn observe(&self, stats: &v8::HeapStatistics) {
+        self.slot
+            .heap_now
+            .store(stats.total_heap_size() as u64, Ordering::Relaxed);
         self.slot.held.fetch_max(
             (stats.total_heap_size() + self.budget.used()) as u64,
             Ordering::Relaxed,
@@ -214,23 +349,29 @@ impl HeapGuard {
     /// After a cleanup or squeeze: what is left is the new base.
     fn reset(&self, isolate: &mut v8::Isolate) -> u64 {
         let stats = isolate.get_heap_statistics();
-        let committed = (stats.total_heap_size() + self.budget.used()) as u64;
+        let heap = stats.total_heap_size() as u64;
+        let committed = heap + self.budget.used() as u64;
         self.allocated_mark
             .store(stats.total_allocated_bytes(), Ordering::Relaxed);
-        self.slot.reset(committed);
+        self.slot.reset(committed, heap);
         committed
     }
 }
 
-/// A squeeze on the isolate thread: a critical memory-pressure GC (cheaper
-/// than a full cleanup with live data, and it gives back the freed pages
-/// too). Its CPU time is the worker's upkeep, not the execution's.
+/// A squeeze taken by the isolate thread during an execution: a critical
+/// memory-pressure GC (cheaper than a full cleanup with live data, and it
+/// gives back the freed pages too). Its CPU time is the worker's upkeep,
+/// not the execution's; its wall time extends the execution's deadline.
+/// The headroom sees it over once the counters are reset.
 fn squeeze(isolate: &mut v8::Isolate, guard: &HeapGuard) {
+    let started = Instant::now();
     guard
         .slot
         .upkeep()
         .measure(|| isolate.memory_pressure_notification(v8::MemoryPressureLevel::Critical));
     guard.reset(isolate);
+    guard.slot.add_squeeze_wall(started.elapsed());
+    guard.slot.squeeze_done();
 }
 
 /// Interrupt asked by the headroom while JavaScript runs.
@@ -292,10 +433,21 @@ struct Engine {
     guard: Box<HeapGuard>,
     budget: Arc<BufferBudget>,
     heap_bytes: u64,
+    /// Executions that ended with the process above the recycle threshold.
+    runs_above: u32,
+    /// Compile bundles from their code cache.
+    code_cache: bool,
+    stats: Arc<SandboxStats>,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.guard.slot.set_budget(None);
+    }
 }
 
 impl Engine {
-    fn new(heap_bytes: u64, slot: &Arc<Slot>) -> Self {
+    fn new(heap_bytes: u64, slot: &Arc<Slot>, shared: &Shared) -> Self {
         let (allocator, budget) = buffer_allocator(heap_bytes as usize);
         let params = v8::CreateParams::default()
             .heap_limits(0, heap_bytes as usize)
@@ -315,6 +467,7 @@ impl Engine {
         let data = &*guard as *const HeapGuard as *mut c_void;
         isolate.add_near_heap_limit_callback(near_heap_limit, data);
         isolate.add_gc_epilogue_callback(after_gc, data, v8::GCType::kGCTypeAll);
+        slot.set_budget(Some(budget.clone()));
         let mut engine = Self {
             scripts: HashMap::new(),
             bootstrap: None,
@@ -322,6 +475,9 @@ impl Engine {
             guard,
             budget,
             heap_bytes,
+            runs_above: 0,
+            code_cache: shared.code_cache,
+            stats: shared.headroom.stats.clone(),
         };
         engine.guard.reset(&mut engine.isolate);
         engine
@@ -332,12 +488,59 @@ impl Engine {
         engine: &'e mut Option<Engine>,
         heap_bytes: u64,
         slot: &Arc<Slot>,
+        shared: &Shared,
     ) -> &'e mut Engine {
         if engine.as_ref().is_none_or(|e| e.heap_bytes != heap_bytes) {
             *engine = None;
-            *engine = Some(Engine::new(heap_bytes, slot));
+            *engine = Some(Engine::new(heap_bytes, slot, shared));
         }
         engine.as_mut().unwrap()
+    }
+
+    /// A new isolate, before its first execution: the bootstrap and
+    /// `bundle` compiled (the bundle from its code cache) in a scratch
+    /// context, so the next execution starts as on a kept isolate.
+    fn prewarm(&mut self, bundle: &Bundle) {
+        let Engine {
+            scripts,
+            bootstrap,
+            isolate,
+            code_cache,
+            stats,
+            ..
+        } = self;
+        v8::scope!(let scope, isolate);
+        let context = v8::Context::new(scope, Default::default());
+        let scope = &mut v8::ContextScope::new(scope, context);
+        if bootstrap.is_none()
+            && let Some(script) = compile(scope, BOOTSTRAP, "funrun:bootstrap", None)
+        {
+            *bootstrap = Some(v8::Global::new(scope, script));
+        }
+        if !scripts.contains_key(&bundle.hash) {
+            compile_bundle(scope, scripts, bundle, *code_cache, stats);
+        }
+    }
+
+    /// Before this isolate is dropped: a code cache of `bundle` produced
+    /// from it, once per bundle. It holds the functions the executions
+    /// compiled lazily too (the cache of `Load` only has what `describe`
+    /// ran), so the next isolates compile less.
+    fn refresh_cache(&mut self, bundle: &Bundle, stats: &SandboxStats) {
+        if bundle.refreshed.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(global) = self.scripts.get(&bundle.hash) else {
+            return;
+        };
+        v8::scope!(let scope, &mut self.isolate);
+        let script = v8::Local::new(scope, global);
+        if let Some(cache) = script.create_code_cache()
+            && bundle.store_cache(&cache)
+        {
+            bundle.refreshed.store(true, Ordering::Relaxed);
+            stats.cache_refreshed.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Between executions: a full GC that gives the freed pages back to the
@@ -447,7 +650,7 @@ fn run_execution(
     })
     .to_string();
 
-    let engine_ref = Engine::ready(engine, limits.heap_bytes, slot);
+    let engine_ref = Engine::ready(engine, limits.heap_bytes, slot, shared);
     let reads = Arc::new(ReadClock::new());
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Run,
@@ -596,7 +799,7 @@ fn load_bundle(
     bundle: &Bundle,
     limits: &ExecLimits,
 ) -> Result<Manifest, Failure> {
-    let engine_ref = Engine::ready(engine, limits.heap_bytes, slot);
+    let engine_ref = Engine::ready(engine, limits.heap_bytes, slot, shared);
     let reads = Arc::new(ReadClock::new());
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Load,
@@ -650,7 +853,7 @@ fn load_bundle(
         // A dropped isolate keeps its pages: give them back first.
         engine_ref.clean();
         *engine = None;
-        slot.reset(0);
+        slot.reset(0, 0);
         return Err(codes::user(
             codes::INVALID_PROGRAM,
             "The bundle reached the heap limit while loading",
@@ -714,6 +917,8 @@ fn run_in_context(
         bootstrap,
         isolate,
         guard,
+        code_cache,
+        stats,
         ..
     } = engine;
     let guard: &HeapGuard = guard;
@@ -725,7 +930,9 @@ fn run_in_context(
             ));
         }
         running.reason().map(|r| match (r, running.note()) {
-            (StopReason::SandboxMemory, Some(note)) => codes::limit(codes::MEMORY_LIMIT, note),
+            (StopReason::SandboxMemory, Some(note)) => {
+                codes::limit(codes::ACCOUNT_MEMORY_LIMIT, note)
+            }
             _ => stop_failure(r, &state.borrow().limits),
         })
     };
@@ -772,24 +979,10 @@ fn run_in_context(
         }));
     };
 
-    // Program bundle: compiled once per isolate (with the code cache of Load).
+    // Program bundle: compiled once per isolate (from its code cache).
     let program = match scripts.get(&bundle.hash) {
         Some(script) => Some(v8::Local::new(tc, script)),
-        None => {
-            let compiled = compile(
-                tc,
-                &bundle.code,
-                "program.js",
-                bundle.cache.get().map(|c| &c[..]),
-            );
-            if let Some(script) = compiled {
-                if scripts.len() >= MAX_SCRIPTS {
-                    scripts.clear();
-                }
-                scripts.insert(bundle.hash.clone(), v8::Global::new(tc, script));
-            }
-            compiled
-        }
+        None => compile_bundle(tc, scripts, bundle, *code_cache, stats),
     };
     let evaluated = program.and_then(|p| p.bind_to_current_context(tc).run(tc));
     if evaluated.is_none() {
@@ -809,12 +1002,12 @@ fn run_in_context(
                 .and_then(|f| f.call(tc, undefined, &[]));
             match text {
                 Some(text) => {
-                    if bundle.cache.get().is_none()
+                    if !bundle.has_cache()
                         && let Some(script) = scripts.get(&bundle.hash)
                     {
                         let script = v8::Local::new(tc, script);
                         if let Some(cache) = script.create_code_cache() {
-                            let _ = bundle.cache.set(cache.to_vec());
+                            bundle.store_cache(&cache);
                         }
                     }
                     Ok(text.to_rust_string_lossy(tc))
@@ -972,7 +1165,7 @@ pub fn stop_failure(reason: StopReason, limits: &ExecLimits) -> Failure {
         ),
         StopReason::Memory => memory_failure(limits),
         StopReason::SandboxMemory => codes::limit(
-            codes::MEMORY_LIMIT,
+            codes::ACCOUNT_MEMORY_LIMIT,
             "The executions of this account together came close to the memory of their sandbox; this one held the most and was stopped",
         ),
         StopReason::Cancelled => codes::cancelled("The execution was cancelled"),
@@ -989,14 +1182,57 @@ fn js_str<'s>(scope: &mut v8::PinScope<'s, '_>, text: &str) -> v8::Local<'s, v8:
         .into()
 }
 
+/// Compiles `bundle` into this isolate's cache of scripts, from the
+/// bundle's code cache when `use_cache` and it has one (a rejected cache is
+/// dropped: the next one produced replaces it).
+fn compile_bundle<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    scripts: &mut HashMap<String, v8::Global<v8::UnboundScript>>,
+    bundle: &Bundle,
+    use_cache: bool,
+    stats: &SandboxStats,
+) -> Option<v8::Local<'s, v8::UnboundScript>> {
+    let cache = if use_cache { bundle.cache() } else { None };
+    let (compiled, rejected) = compile_checked(scope, &bundle.code, "program.js", cache.as_deref());
+    let counter = match (&cache, rejected) {
+        (None, _) => &stats.cache_misses,
+        (Some(_), false) => &stats.cache_hits,
+        (Some(_), true) => {
+            bundle.drop_cache();
+            &stats.cache_rejected
+        }
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
+    if let Some(script) = compiled {
+        if scripts.len() >= MAX_SCRIPTS {
+            scripts.clear();
+        }
+        scripts.insert(bundle.hash.clone(), v8::Global::new(scope, script));
+    }
+    compiled
+}
+
 fn compile<'s>(
     scope: &mut v8::PinScope<'s, '_>,
     code: &str,
     name: &str,
     cache: Option<&[u8]>,
 ) -> Option<v8::Local<'s, v8::UnboundScript>> {
-    let source = v8::String::new(scope, code)?;
-    let name = v8::String::new(scope, name)?;
+    compile_checked(scope, code, name, cache).0
+}
+
+/// Also says whether V8 rejected `cache` (another V8 version or flags, a
+/// different source).
+fn compile_checked<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    code: &str,
+    name: &str,
+    cache: Option<&[u8]>,
+) -> (Option<v8::Local<'s, v8::UnboundScript>>, bool) {
+    let (Some(source), Some(name)) = (v8::String::new(scope, code), v8::String::new(scope, name))
+    else {
+        return (None, false);
+    };
     let origin = v8::ScriptOrigin::new(
         scope,
         name.into(),
@@ -1017,21 +1253,24 @@ fn compile<'s>(
                 Some(&origin),
                 v8::CachedData::new(bytes),
             );
-            v8::script_compiler::compile_unbound_script(
+            let script = v8::script_compiler::compile_unbound_script(
                 scope,
                 &mut source,
                 v8::script_compiler::CompileOptions::ConsumeCodeCache,
                 v8::script_compiler::NoCacheReason::NoReason,
-            )
+            );
+            let rejected = source.get_cached_data().is_some_and(|c| c.rejected());
+            (script, rejected)
         }
         None => {
             let mut source = v8::script_compiler::Source::new(source, Some(&origin));
-            v8::script_compiler::compile_unbound_script(
+            let script = v8::script_compiler::compile_unbound_script(
                 scope,
                 &mut source,
                 v8::script_compiler::CompileOptions::NoCompileOptions,
                 v8::script_compiler::NoCacheReason::NoReason,
-            )
+            );
+            (script, false)
         }
     }
 }

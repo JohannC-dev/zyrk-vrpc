@@ -50,6 +50,8 @@ fn rss(pid: u32) -> u64 {
     pages * 4096
 }
 
+/// The real binary with these thresholds (recycling off: its own tests
+/// are `tests/recycling.rs`).
 fn sandbox(cap: u64, trim: u8, shed: u8) -> Fake {
     let cap = cap.to_string();
     let (trim, shed) = (trim.to_string(), shed.to_string());
@@ -59,6 +61,7 @@ fn sandbox(cap: u64, trim: u8, shed: u8) -> Fake {
             ("FUNRUN_RSS_BYTES", &cap),
             ("FUNRUN_SANDBOX_TRIM_PERCENT", &trim),
             ("FUNRUN_SANDBOX_SHED_PERCENT", &shed),
+            ("FUNRUN_SANDBOX_RECYCLE_PERCENT", "0"),
         ],
     );
     fake.load("p", &program(FUNCTIONS)).unwrap();
@@ -242,7 +245,7 @@ fn near_its_cap_the_sandbox_stops_the_largest_execution_not_all_of_them() {
         after.steps.iter().map(|b| b / MIB).collect::<Vec<_>>(),
         cap / MIB
     );
-    assert_eq!(failed[0].code, "memory_limit");
+    assert_eq!(failed[0].code, "account_memory_limit");
     assert_eq!(failed[0].kind, funrun_proto::ipc::FailureKind::Limit);
     assert!(
         failed[0].message.contains("held the most"),
@@ -258,6 +261,33 @@ fn near_its_cap_the_sandbox_stops_the_largest_execution_not_all_of_them() {
     // The sandbox goes on: its isolates (the stopped one included) still run.
     let ran = fake.run("p", "garbage", json!({ "rounds": 1000 }));
     assert_eq!(ran.ok(), &json!(1000));
+    fake.shutdown();
+}
+
+#[test]
+fn memory_outside_the_isolates_over_the_threshold_stops_at_most_one_execution() {
+    // The idle sandbox alone is over the shed threshold: stopping
+    // executions cannot bring it under, they must all go on.
+    let probe = sandbox(0, 0, 0);
+    let idle = rss(probe.pid);
+    probe.shutdown();
+    let mut fake = sandbox(idle * 9 / 10, 0, 95);
+    let after = hogs(&mut fake, 64);
+    let failed: Vec<_> = after
+        .outcomes
+        .values()
+        .filter_map(|o| match o {
+            Outcome::Failed(f) => Some(f.clone()),
+            Outcome::Ok(_) => None,
+        })
+        .collect();
+    assert!(
+        failed.len() <= 1,
+        "{} stopped: {failed:?} (idle {} MiB, steps {:?} MiB)",
+        failed.len(),
+        idle / MIB,
+        after.steps.iter().map(|b| b / MIB).collect::<Vec<_>>()
+    );
     fake.shutdown();
 }
 

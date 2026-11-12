@@ -194,6 +194,7 @@ fn rss_bench(seconds: u64, runs: usize, spiky: bool) {
     let binary = binary.to_str().unwrap();
     let cap = (2048u64 << 20).to_string();
     let trim = std::env::var("FUNRUN_SANDBOX_TRIM_PERCENT").ok();
+    let recycle = std::env::var("FUNRUN_SANDBOX_RECYCLE_PERCENT").ok();
     for (name, env) in [
         (
             "off",
@@ -201,13 +202,18 @@ fn rss_bench(seconds: u64, runs: usize, spiky: bool) {
                 ("FUNRUN_RSS_BYTES", cap.as_str()),
                 ("FUNRUN_SANDBOX_TRIM_PERCENT", "0"),
                 ("FUNRUN_SANDBOX_SHED_PERCENT", "0"),
+                ("FUNRUN_SANDBOX_RECYCLE_PERCENT", "0"),
             ],
         ),
-        // `FUNRUN_SANDBOX_TRIM_PERCENT` of the bench applies to `on`.
+        // `FUNRUN_SANDBOX_TRIM_PERCENT` and `FUNRUN_SANDBOX_RECYCLE_PERCENT`
+        // of the bench apply to `on` (recycling at its default otherwise).
         ("on", {
             let mut env = vec![("FUNRUN_RSS_BYTES", cap.as_str())];
             if let Some(trim) = trim.as_deref() {
                 env.push(("FUNRUN_SANDBOX_TRIM_PERCENT", trim));
+            }
+            if let Some(recycle) = recycle.as_deref() {
+                env.push(("FUNRUN_SANDBOX_RECYCLE_PERCENT", recycle));
             }
             env
         }),

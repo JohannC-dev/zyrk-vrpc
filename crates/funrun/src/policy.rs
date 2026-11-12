@@ -31,7 +31,8 @@ pub fn check_function(
     Ok(())
 }
 
-/// Retries infrastructure failures with exponential backoff (the job keeps
+/// Retries infrastructure failures (and once `account_memory_limit`,
+/// [`crate::error::kinds::retried_failure`]) with exponential backoff (the job keeps
 /// its id, its children and its place in its subscription's queue);
 /// otherwise records the failure, cancels its unfinished children, pauses
 /// its subscription on a deterministic error and queues its completion.
@@ -42,7 +43,12 @@ pub fn fail_job(
     error: Failure,
     now: i64,
 ) -> Result<()> {
-    if crate::error::kinds::retried(error.kind) && job.attempt < options.account.retry_attempts {
+    if crate::error::kinds::retried_failure(
+        error.kind,
+        &error.code,
+        job.attempt,
+        options.account.retry_attempts,
+    ) {
         let mut retry = job.clone();
         retry.status = JobStatus::Queued;
         retry.available_at =
@@ -60,8 +66,11 @@ pub fn fail_job(
     store.put_job(&failed)?;
     store.webhook_on_failure(&failed, &options.webhook)?;
     store.cancel_children(&job.account, &job.id, now)?;
+    // A full account sandbox is not the program's fault: its subscription
+    // goes on.
     if let Some(name) = &job.subscription
         && error.kind != Kind::Infrastructure
+        && error.code != crate::error::kinds::ACCOUNT_MEMORY_LIMIT
         && let Some(mut sub) = store
             .subscriptions(&job.account, &job.program)?
             .into_iter()

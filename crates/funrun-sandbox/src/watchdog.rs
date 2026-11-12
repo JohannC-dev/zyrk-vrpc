@@ -117,6 +117,8 @@ pub struct Running {
     squeeze: Option<Squeeze>,
     /// Upkeep CPU time of the worker when the execution started.
     upkeep_start_ns: u64,
+    /// Wall time of the worker's squeezes when the execution started.
+    squeeze_wall_start_ns: u64,
     /// Failure message set along with the stop reason.
     note: OnceLock<String>,
 }
@@ -154,6 +156,7 @@ impl Running {
             reason: OnceLock::new(),
             squeeze: None,
             upkeep_start_ns: 0,
+            squeeze_wall_start_ns: 0,
             note: OnceLock::new(),
         }
     }
@@ -162,6 +165,7 @@ impl Running {
     /// shed by the headroom). Call on the worker thread.
     pub fn with_squeeze(mut self, squeeze: Squeeze) -> Self {
         self.upkeep_start_ns = squeeze.slot.upkeep().ns();
+        self.squeeze_wall_start_ns = squeeze.slot.squeeze_wall_ns();
         self.squeeze = Some(squeeze);
         self
     }
@@ -231,8 +235,16 @@ impl Running {
         self.read_ns() > self.read_limit_ns
     }
 
+    /// The wall-clock deadline, pushed back by the time the worker spent
+    /// in squeezes (forced GCs of the headroom) during the execution: the
+    /// guest does not lose wall time to them.
     pub fn deadline(&self) -> Instant {
-        self.deadline
+        let squeezed = self.squeeze.as_ref().map_or(0, |s| {
+            s.slot
+                .squeeze_wall_ns()
+                .saturating_sub(self.squeeze_wall_start_ns)
+        });
+        self.deadline + Duration::from_nanos(squeezed)
     }
 
     fn check(&self, now: Instant) {
@@ -243,7 +255,7 @@ impl Running {
             self.stop(StopReason::Cpu);
         } else if self.read_over() {
             self.stop(StopReason::ReadTime);
-        } else if now >= self.deadline {
+        } else if now >= self.deadline() {
             self.stop(StopReason::Wall);
         }
     }

@@ -3,8 +3,8 @@
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::os::unix::net::UnixStream;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 
 use funrun_proto::columns::HistoryReader;
@@ -15,7 +15,7 @@ use funrun_proto::limits::ExecLimits;
 
 use crate::codes;
 use crate::frame::{Outbox, read_frame};
-use crate::headroom::{Headroom, MemoryConfig};
+use crate::headroom::{Headroom, MemoryConfig, SandboxStats};
 use crate::watchdog::{StopReason, Watchdog};
 use crate::worker::{Bundle, Shared, WorkerEvent, WorkerMsg, worker_loop};
 
@@ -32,6 +32,12 @@ pub struct SandboxConfig {
     /// Memory cap of the process and what is done near it
     /// (`crate::headroom`). Default: from the environment.
     pub memory: MemoryConfig,
+    /// New isolates compile bundles from a V8 code cache (default on; off
+    /// only to measure it).
+    pub code_cache: bool,
+    /// Counters of this sandbox (recycles, code cache), for tests and
+    /// benches.
+    pub stats: Arc<SandboxStats>,
 }
 
 /// `FUNRUN_BATCH_READS`: `on`, `1` or `true` turns the batched reads on.
@@ -46,6 +52,8 @@ impl Default for SandboxConfig {
             load_limits: ExecLimits::default(),
             batch_reads: batch_reads_from_env(),
             memory: MemoryConfig::from_env(),
+            code_cache: true,
+            stats: Arc::default(),
         }
     }
 }
@@ -83,7 +91,7 @@ impl Workers {
         // Workers 0..n run executions; the last one only validates bundles.
         let (senders, receivers): (Vec<_>, Vec<_>) =
             (0..=config.workers.max(1)).map(|_| mpsc::channel()).unzip();
-        let headroom = Headroom::new(config.memory.clone(), senders.clone());
+        let headroom = Headroom::new(config.memory.clone(), senders.clone(), config.stats.clone());
         let shared = Arc::new(Shared {
             reader,
             out: Arc::new(Outbox::new(stream.try_clone()?)),
@@ -91,6 +99,7 @@ impl Workers {
             events: events_tx,
             batch_reads: config.batch_reads,
             headroom,
+            code_cache: config.code_cache,
         });
         let mut handles = Vec::new();
         for (index, rx) in receivers.into_iter().enumerate() {
@@ -214,11 +223,7 @@ impl Dispatcher<'_> {
                     Some(BundleState::Loading(_)) => return false,
                     Some(BundleState::Failed(_)) | None => {}
                 }
-                let bundle = Arc::new(Bundle {
-                    hash: code_hash.clone(),
-                    code,
-                    cache: OnceLock::new(),
-                });
+                let bundle = Arc::new(Bundle::new(code_hash.clone(), code));
                 self.bundles
                     .insert(code_hash, BundleState::Loading(bundle.clone()));
                 let _ = self.workers.senders[self.workers.loader]

@@ -96,7 +96,7 @@ impl Ending {
             "cpu_limit" => Ending::Cpu,
             "read_limit" | "read_time_limit" | "query_work_limit" => Ending::Read,
             "wall_limit" | "execution_timeout" => Ending::Wall,
-            "memory_limit" | "process_memory_limit" => Ending::Memory,
+            "memory_limit" | "account_memory_limit" | "process_memory_limit" => Ending::Memory,
             "workflow_budget_exhausted" => Ending::Budget,
             code if code.starts_with("sandbox_") => Ending::Sandbox,
             _ => match failure.kind {
@@ -1168,6 +1168,7 @@ mod tests {
             (Kind::Limit, "read_time_limit", Ending::Read),
             (Kind::Limit, "execution_timeout", Ending::Wall),
             (Kind::Limit, "memory_limit", Ending::Memory),
+            (Kind::Limit, "account_memory_limit", Ending::Memory),
             (Kind::Infrastructure, "process_memory_limit", Ending::Memory),
             (Kind::Infrastructure, "sandbox_crashed", Ending::Sandbox),
             (Kind::Limit, "workflow_budget_exhausted", Ending::Budget),

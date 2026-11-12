@@ -38,7 +38,7 @@ for a busy hour, see `docs/FUNRUN_V2.md`). Without
 | CPU / wall watchdog, cancellation | `src/watchdog.rs` |
 | V8 flags, array buffer budget | `src/engine.rs` |
 | OS isolation and the probe | `src/isolation.rs` |
-| Memory headroom of the process: cleanup, squeeze, shed | `src/headroom.rs` |
+| Memory headroom of the process: recycle, cleanup, squeeze, shed | `src/headroom.rs` (thresholds), `src/worker.rs` (recycle, code cache) |
 | In-memory `HistoryReader` | `src/memory.rs` |
 | Stable failure codes | `src/codes.rs` |
 
@@ -112,7 +112,7 @@ All in `ExecLimits`; codes are stable (`src/codes.rs`).
 | `read_ms` | thread CPU clock inside `HistoryReader` calls (`ReadClock`), watchdog every 2 ms (read in progress counted, it finishes) and before each read | `read_time_limit` | Limit |
 | `wall_ms` | watchdog, and a deadline while waiting for ops | `wall_limit` | Limit |
 | `heap_bytes` | isolate heap limit + near-heap-limit callback; array buffers capped by a counting allocator, history columns and `TextEncoder` output charged to the same budget | `memory_limit` | Limit |
-| process (`FUNRUN_RSS_BYTES`) | `src/headroom.rs`: its own `VmRSS` every 10 ms; above 95 % the running execution whose isolate holds the most is stopped (its isolate cleaned up, the others go on); cleanups between executions above 75 %, squeezes above 90 % | `memory_limit` | Limit |
+| process (`FUNRUN_RSS_BYTES`) | `src/headroom.rs`: its own `VmRSS` every 10 ms; above 50 % isolates retaining > 32 MiB (or after 20 executions) are replaced after their result; cleanups between executions above 75 %; squeezes above 90 % (their wall time extends the deadline); above 95 %, once the squeezes are over, the running execution whose isolate holds the most is stopped (its isolate cleaned up, the others go on), the next only if that freed about what it held, none if the memory outside the isolates alone is over | `account_memory_limit` (retried once by funrun) | Limit |
 | stack | V8 stack limit (8 MiB threads) | `stack_limit` (uncaught) | Limit |
 | `input_bytes` | JSON of `args` | `input_limit` | Limit |
 | `output_bytes` | JSON of the result | `output_limit` | Limit |
@@ -219,8 +219,9 @@ in `rust:1.91-bookworm` and run as uid 1000 in `node:24-bookworm-slim`:
   and enforce `AccountLimits::sandbox_rss_bytes` in the orchestrator, from
   `/proc/<pid>/status` (`VmRSS`, readable although the sandbox is not
   dumpable) or a cgroup v2 `memory.max` per sandbox. The sandbox keeps
-  under it itself (`src/headroom.rs`, `FUNRUN_SANDBOX_TRIM_PERCENT`,
-  `FUNRUN_SANDBOX_SHED_PERCENT`); the kill stays the last resort. Its
+  under it itself (`src/headroom.rs`, `FUNRUN_SANDBOX_RECYCLE_PERCENT`,
+  `FUNRUN_SANDBOX_TRIM_PERCENT`, `FUNRUN_SANDBOX_SHED_PERCENT`); the kill
+  stays the last resort. Its
   `/proc/self/statm` is opened before Landlock (`read_own_memory` in the
   probe).
 
@@ -237,10 +238,11 @@ other jobs (medians of 5 runs; 2026-11-12):
   (critical memory pressure, the data still live, as during an execution):
   67 / 136 / 230 ms, giving back the garbage only (109 → 63, 213 → 154,
   371 → 253 MiB).
-- Dropping and recreating an isolate gives back almost nothing (a 150 MiB
-  isolate: 154 → 150 MiB after the drop; V8 keeps the pages of a disposed
-  isolate in the process): a cleanup, not a recycle. `--no-memory-pool`
-  changed nothing measurable (3 runs).
+- Dropping and recreating an isolate gives back almost nothing to the OS (a
+  150 MiB isolate: 154 → 150 MiB after the drop; V8 keeps the pages of a
+  disposed isolate in the process), but the next isolate reuses them: the
+  memory stays bounded by what running executions use (see "Recycling"
+  below). `--no-memory-pool` changed nothing measurable (3 runs).
 - 8 busy workers, cap 2 GiB, 20 s, `steady` mix (each execution keeps
   ~60–170 MiB alive, then makes garbage): resident memory median 1654 →
   1557 MiB, p95 1731 → 1668, max 1768 → 1694, no failure, throughput and
@@ -253,6 +255,59 @@ other jobs (medians of 5 runs; 2026-11-12):
   cap between seven and eight of them: without the headroom the process
   goes over its cap (the orchestrator kills it, all eight fail); with it one
   fails with `memory_limit`, seven succeed, the process stays under.
+
+### Recycling
+
+`examples/recycle_bench.rs` (bundles of `bench/build-fresh.mjs`), release,
+in-process sandbox with 8 workers, `taskset -c 2-5`, 5 rounds alternated,
+medians; 2026-11-12. CPU = the execution's `cpu_ms + read_ms`. Modes:
+`today` (no cap), `headroom` (75/90/95 %, no recycling), `recycle` (cap
+2 GiB, defaults), `always` (a 1 MiB cap: recycled as often as the guards
+allow, to measure the execution right after a recycle), `+nocache`.
+
+| Workload (CPU pressure `some avg10`) | today | `recycle`, cap 2 GiB (0 recycle) | `always`: kept / right after a recycle | same, no code cache |
+| --- | --- | --- | --- | --- |
+| noop start, 6.6 KB bundle (< 1 %) | 0.58 ms | 0.58 ms | 0.47 / 0.91 ms | 0.46 / 0.98 ms |
+| noop start, 235 KB bundle (< 1 %) | 1.56 ms | 1.58 ms | 1.42 / **2.32** ms | 1.41 / **4.26** ms |
+| `onTrade` handler (0 %) | 0.66 ms | 0.66 ms | 0.54 / 1.03 ms | 0.54 / 1.17 ms |
+| medium job, 150k rows (< 1 %) | 60.2 ms | 60.0 ms | 58.3 / **57.7** ms | 58.4 / **83.9** ms |
+| workflow driver, children (3 of 5 rounds > 20 %, unreliable) | 28.4 ms | 29.6 ms | 28.1 ms | 27.8 ms |
+
+- The recycle itself (refresh of the code cache once per bundle, drop, new
+  isolate, bootstrap and bundle compiled): 2.0 ms CPU (6.6 KB bundle),
+  3.0 ms (235 KB; 7.2 ms without code cache), 3.6 ms CPU / 7.4 ms wall for
+  the 8-slot mix below; after the result, before the worker is free again.
+  An execution arriving meanwhile goes to another free worker or waits that
+  long in the dispatcher queue.
+- The code cache is accepted every time (0 rejection over all series). The
+  one refreshed from an isolate that ran executions holds the functions
+  they compiled lazily: with it the medium job right after a recycle costs
+  what it costs on a kept isolate; without any code cache +44 %. It is
+  refreshed once per bundle, from the first isolate recycled: functions
+  only later executions use are compiled lazily again by each new isolate.
+  Sizes: 3.9 KB at `Load` → 4.1–8.2 KB refreshed (6.6 KB bundle, depending
+  on what ran), 205 KB (235 KB bundle); at most 64 MiB per process
+  (`CODE_CACHE_MAX_BYTES`).
+- Isolates far from the cap: `recycle` with a 2 GiB cap never recycles on
+  these workloads (0 recycle, CPU as `today`). A recycled isolate is also a
+  little faster afterwards (smaller heap: 0.54 against 0.66 ms per handler).
+
+8 busy workers for 20 s (a 1–3 h scan keeping row objects, then 5
+handlers, on 8 streams), resident memory beyond the in-memory history
+(~50 MiB), peak (median of 5) and during the run:
+
+| | peak | steady | recycles / cleanups / stops |
+| --- | --- | --- | --- |
+| today | 1 945 MiB | 1 940–1 990 MiB | 0 / 0 / 0 |
+| headroom only | 1 504 MiB | 1 320–1 530 MiB | 0 / 76 / 0 |
+| headroom + recycling | 985 MiB | 970–1 030 MiB | 244 / 0 / 0 |
+| same, no code cache | 984 MiB | 975–1 030 MiB | 239 / 0 / 0 |
+
+With recycling the process stays around its 50 % threshold and never
+reaches 75 %: the cleanups, squeezes and stops stay safety nets. CPU
+pressure during these runs was 42–51 %, mostly the run itself (8 busy
+threads on 4 cores; 2.6 % right after): memory is reliable, their CPU
+numbers are not.
 
 ### walletBacktest
 

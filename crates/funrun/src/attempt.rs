@@ -1710,9 +1710,12 @@ impl Attempt {
         m.usages.push((self.usage.clone(), output, outcome));
         drop(m);
         observe_failure(&self.engine, job, &self.usage, &reason, Ok(outcome));
-        if crate::error::kinds::retried(failure.kind)
-            && job.attempt < options.account.retry_attempts
-        {
+        if crate::error::kinds::retried_failure(
+            failure.kind,
+            &failure.code,
+            job.attempt,
+            options.account.retry_attempts,
+        ) {
             let after = options.account.retry_backoff_ms * (1u64 << job.attempt.min(20));
             return InlineEnd::Retry(after, Box::new(self.job));
         }
