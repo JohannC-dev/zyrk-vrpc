@@ -41,6 +41,7 @@ use std::{
 };
 use token_history::{
     pread,
+    read_queue::{self, HintWork},
     thp2::HourRow,
     wallet_day_index::{self as wallet_days, DayTables},
 };
@@ -73,8 +74,55 @@ fn ident_of(m: &std::fs::Metadata) -> Ident {
     }
 }
 
-/// What a probe found: the index file's identity, or `None` (no file).
-type Probe = Arc<OnceLock<Option<Ident>>>;
+/// What a probe found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probed {
+    /// The index file, its identity.
+    Found(Ident),
+    /// No index file.
+    Missing,
+    /// Dropped by the read queue without running (stale, evicted for
+    /// another caller): sent again at once.
+    Dropped,
+}
+
+type Probe = Arc<OnceLock<Probed>>;
+
+/// The work of a probe: open the file, record what it is, hint its tail
+/// ([`wallet_days::TAIL`] bytes at most), close it. Holds no descriptor
+/// until it runs; dropped without running, it records [`Probed::Dropped`].
+struct ProbeJob {
+    path: PathBuf,
+    probe: Probe,
+    ahead: bool,
+}
+
+impl ProbeJob {
+    /// The bytes hinted.
+    fn run(self) -> u64 {
+        let mut hinted = 0;
+        let found = File::open(&self.path).ok().and_then(|f| {
+            let m = f.metadata().ok()?;
+            let n = m.len().min(wallet_days::TAIL);
+            if self.ahead {
+                pread::will_need(&f, m.len() - n, n);
+                hinted = n;
+            }
+            Some(ident_of(&m))
+        });
+        let _ = self
+            .probe
+            .set(found.map_or(Probed::Missing, Probed::Found));
+        hinted
+    }
+}
+
+impl Drop for ProbeJob {
+    fn drop(&mut self) {
+        // After `run`: already set, nothing changes.
+        let _ = self.probe.set(Probed::Dropped);
+    }
+}
 
 enum State {
     /// The I/O threads were asked (at `.1`) to open the file and read its
@@ -124,8 +172,13 @@ thread_local! {
     /// Hints served on the calling thread without reading anything ahead
     /// (tests: probes record the file, nothing is ever cached by a hint).
     static NO_READ_AHEAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// `(jobs, bytes)` hinted by the calling thread (tests).
-    static HINTED: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+    /// The read queue stream of the calling thread's day index hints: one
+    /// per caller (the queue's callers are threads too), whatever the
+    /// connections it reads through.
+    static STREAM: u64 = read_queue::new_stream();
+    /// `(jobs, bytes, refused)` hinted by the calling thread (tests,
+    /// measurements): jobs and bytes submitted, jobs the read queue refused.
+    static HINTED: std::cell::Cell<(u64, u64, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// See [`crate::testing::inline_day_hints`].
@@ -139,50 +192,67 @@ pub(crate) fn no_read_ahead(on: bool) {
 }
 
 /// See [`crate::testing::day_hints`].
-pub(crate) fn hinted() -> (u64, u64) {
+pub(crate) fn hinted() -> (u64, u64, u64) {
     HINTED.with(|c| c.get())
 }
 
 /// The only place this module reaches the read queue and the page cache
-/// hints (`read_queue::Queue::global`, `pread::will_need_later`,
-/// `pread::will_need`): one job per day's index, tagged with `hour` (the
-/// hour being read when it was asked for) and the bytes it reads ahead
-/// (today's API takes neither). Served on this thread when the read queue
-/// is off. `false`: not sent (this caller's hints at their bound).
+/// hints: one small one-shot job per day's index, through
+/// [`pread::will_need_later`] on the calling thread's own stream
+/// ([`STREAM`]: whatever the connections and windows it reads, a caller's
+/// day hints take at most [`read_queue::HINTS_PER_STREAM`] of its waiting
+/// hints; the rest of the caller's bound is left to its read-ahead),
+/// tagged with `hour` (the hour being read when it was asked for; nothing
+/// releases the stream by hour, its jobs are released by the queue's own
+/// rules) and counted with its real byte count: a range as
+/// [`HintWork::range`], a probe as [`HintWork::Once`] of the tail it hints
+/// (it opens one file while it runs, nothing while it waits).
+///
+/// Served on this thread when the read queue is off (as without the queue:
+/// metadata reads only, never the index's bytes). `false`: refused (this
+/// stream's, this caller's or the process's waiting hints at their bounds,
+/// or no hint thread): the caller goes the per-hour way and asks again at
+/// a later call; a refused probe records nothing.
 fn hint_day(hour: i64, hint: Hint) -> bool {
+    let stream = STREAM.with(|s| *s);
     let bytes = hint.bytes();
-    let _ = hour;
-    HINTED.with(|c| {
-        let (j, b) = c.get();
-        c.set((j + 1, b + bytes));
-    });
     let ahead = !NO_READ_AHEAD.with(|c| c.get());
-    let serve = move || match hint {
+    let inline = !ahead
+        || INLINE_HINTS.with(|c| c.get())
+        || token_history::read_queue::Queue::global().is_none();
+    let sent = match hint {
         Hint::Probe(path, probe) => {
-            let found = File::open(&path).ok().and_then(|f| {
-                let m = f.metadata().ok()?;
-                let n = m.len().min(wallet_days::TAIL);
-                if ahead {
-                    pread::will_need(&f, m.len() - n, n);
-                }
-                Some(ident_of(&m))
-            });
-            let _ = probe.set(found);
+            let job = ProbeJob { path, probe, ahead };
+            if inline {
+                job.run();
+                true
+            } else {
+                pread::will_need_later(
+                    stream,
+                    hour,
+                    HintWork::Once {
+                        bytes,
+                        run: Box::new(move || job.run()),
+                    },
+                )
+            }
         }
         Hint::Range(path, off, len) => {
-            if ahead && let Ok(f) = File::open(&path) {
-                pread::will_need(&f, off, len);
+            if inline {
+                if ahead && let Ok(f) = File::open(&path) {
+                    pread::will_need(&f, off, len);
+                }
+                true
+            } else {
+                pread::will_need_later(stream, hour, HintWork::range(path, off, len))
             }
         }
     };
-    if !ahead
-        || INLINE_HINTS.with(|c| c.get())
-        || token_history::read_queue::Queue::global().is_none()
-    {
-        serve();
-        return true;
-    }
-    pread::will_need_later(serve)
+    HINTED.with(|c| {
+        let (j, b, r) = c.get();
+        c.set(if sent { (j + 1, b + bytes, r) } else { (j, b, r + 1) });
+    });
+    sent
 }
 
 /// `len` bytes at `off` of `file` if the page cache holds them all.
@@ -354,16 +424,23 @@ impl Days {
     /// being read, whose file is checked (`statx`) before it answers;
     /// `hour`: the hour being read (the hints' tag).
     fn refresh(&mut self, dir: &Path, hour: i64, day: i64, wallet: u32, current: bool) {
+        if let Some(State::Probing(p, _)) = self.days.get(&day)
+            && p.get() == Some(&Probed::Dropped)
+        {
+            // Dropped by the queue: probed again at the next call.
+            self.days.remove(&day);
+            return;
+        }
         let Some(state) = self.days.get_mut(&day) else {
             return;
         };
         if let State::Probing(p, _) = state {
             match p.get() {
                 // Not served yet: the file is not touched here meanwhile.
-                None => return,
-                Some(None) => *state = State::Missing,
+                None | Some(Probed::Dropped) => return,
+                Some(Probed::Missing) => *state = State::Missing,
                 // Its tail hinted by the probe already.
-                Some(Some(ident)) => {
+                Some(Probed::Found(ident)) => {
                     *state = State::Cold {
                         ident: *ident,
                         misses: 1,

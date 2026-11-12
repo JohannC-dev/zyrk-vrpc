@@ -73,9 +73,10 @@ pub mod testing {
         crate::days::no_read_ahead(on);
     }
 
-    /// `(jobs, bytes)` of the per-day wallet index hints the calling thread
-    /// sent so far (one job per day's index).
-    pub fn day_hints() -> (u64, u64) {
+    /// `(jobs, bytes, refused)` of the per-day wallet index hints of the
+    /// calling thread so far: jobs taken by the read queue (or served
+    /// inline) and their bytes, one job per day's index; jobs refused.
+    pub fn day_hints() -> (u64, u64, u64) {
         crate::days::hinted()
     }
 }

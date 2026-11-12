@@ -319,6 +319,7 @@ fn interleaved_token_reads_are_each_read_ahead_from_their_second_hour() -> Resul
         window_plan: false,
         index_prefetch: false,
         read_ahead: None,
+        wallet_days: false,
     });
     for round in 0..5 {
         for (k, r) in reqs.iter_mut().enumerate() {
@@ -370,6 +371,7 @@ fn a_plan_cut_by_its_block_cap_is_kept_until_the_read_passes_it() -> Result<()> 
         window_plan: false,
         index_prefetch: false,
         read_ahead: None,
+        wallet_days: false,
     });
     for ahead in [Some(ReadAhead::default()), None] {
         let capped = reader(dir, ahead)?.with_planned_blocks(3 * blocks_per_hour);

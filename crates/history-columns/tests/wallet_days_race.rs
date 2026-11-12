@@ -700,10 +700,10 @@ fn a_cold_day_index_is_never_read_blocking() -> Result<()> {
             );
             continue;
         }
-        let (jobs0, _) = history_columns::testing::day_hints();
+        let (jobs0, _, _) = history_columns::testing::day_hints();
         let reader = ColumnsReader::open(dir, Live::Off)?;
         let cold = batches(&reader, r.clone());
-        let (jobs, bytes) = history_columns::testing::day_hints();
+        let (jobs, bytes, _) = history_columns::testing::day_hints();
         assert!(
             cold.is_err(),
             "{attempt}: the cold index answered (read blocking?)"

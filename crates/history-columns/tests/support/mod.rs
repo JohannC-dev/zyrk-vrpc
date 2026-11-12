@@ -271,7 +271,7 @@ pub fn reseal_from(
     t.execute("DELETE FROM hours WHERE hour=?1", [hour])?;
     wallet_days_invalidate(dir, hour).commit_with(&t)?;
     t.commit()?;
-    db.execute("DELETE FROM token_days WHERE day=?1 AND hod=?2", [day, hod])?;
+    token_history::thp2::delete_token_rows(&db, "day=?1 AND hod=?2", [day, hod], usize::MAX)?;
     let _ = wallet_days_invalidate(dir, hour);
     std::fs::remove_dir_all(hour_dir(dir, hour))?;
     // The seal: files first (new inodes), in place before the rows.
@@ -282,15 +282,16 @@ pub fn reseal_from(
         std::fs::copy(e.path(), to.join(e.file_name()))?;
     }
     let s = Connection::open(src.join("index.sqlite"))?;
-    let tokens: Vec<(i64, Vec<u8>, Vec<u8>)> = s
-        .prepare("SELECT mint,blocks,curves FROM token_days WHERE day=?1 AND hod=?2")?
+    let tokens: Vec<(u32, Vec<u8>, Vec<u8>)> = s
+        .prepare(&format!(
+            "SELECT mint,blocks,curves FROM {} WHERE day=?1 AND hod=?2",
+            token_history::thp2::TokenLayout::of(&s)?.rows()
+        ))?
         .query_map([day, hod], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
+    let layout = token_history::thp2::TokenLayout::of(&db)?;
     for (mint, b, c) in tokens {
-        db.execute(
-            token_history::thp2::TOKEN_DAYS_INSERT,
-            params![mint, day, hod, b, c],
-        )?;
+        token_history::thp2::put_token_row(&db, layout, (mint, day, hod), &b, &c)?;
     }
     let days = wallet_days_invalidate(dir, hour);
     let row: (String, i64, i64, i64, i64, String) = s.query_row(

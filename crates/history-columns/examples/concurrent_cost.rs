@@ -134,6 +134,7 @@ fn main() -> Result<()> {
                     start.wait();
                     let t = Instant::now();
                     let cpu = thread_cpu_ms();
+                    let d0 = history_columns::testing::day_hints();
                     let (mut hours, mut ops) = (0, 0);
                     let mut digest = sha2::Sha256::new();
                     while let Some(b) = reader.read_hour(&r).unwrap() {
@@ -148,6 +149,7 @@ fn main() -> Result<()> {
                         .take(12)
                         .map(|b| format!("{b:02x}"))
                         .collect();
+                    let d1 = history_columns::testing::day_hints();
                     (
                         format!("{scope:?}"),
                         hours,
@@ -155,6 +157,7 @@ fn main() -> Result<()> {
                         t.elapsed().as_secs_f64() * 1000.0,
                         thread_cpu_ms() - cpu,
                         hash,
+                        [d1.0 - d0.0, d1.1 - d0.1, d1.2 - d0.2],
                     )
                 };
                 if seq { Ok(read()) } else { Err(s.spawn(read)) }
@@ -166,11 +169,20 @@ fn main() -> Result<()> {
             .collect()
     });
     let total = t.elapsed().as_secs_f64() * 1000.0;
-    for (scope, hours, ops, ms, cpu, hash) in &out {
+    for (scope, hours, ops, ms, cpu, hash, days) in &out {
         println!(
             "{}",
             json!({"scope": scope, "hours": hours, "ops": ops, "ms": (ms * 10.0).round() / 10.0,
-                "cpu_ms": (cpu * 10.0).round() / 10.0, "sha": hash})
+                "cpu_ms": (cpu * 10.0).round() / 10.0, "sha": hash,
+                "day_hints": {"sent": days[0], "bytes": days[1], "refused": days[2]}})
+        );
+    }
+    if let Some(q) = token_history::read_queue::Queue::global() {
+        let st = q.hint_stats();
+        println!(
+            "{}",
+            json!({"hint_queue": {"steps": st.steps, "bytes": st.bytes, "refused": st.refused,
+                "evicted": st.evicted, "stale": st.stale, "peak_files": st.peak_files}})
         );
     }
     println!(
