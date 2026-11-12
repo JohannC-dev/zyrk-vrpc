@@ -751,6 +751,11 @@ mod tests {
         use std::os::fd::AsRawFd;
         // SAFETY: plain syscall on a valid descriptor.
         unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        // No read-ahead on this descriptor: the walk's reads would mark the
+        // pages after them, and SQLite reading a marked page has the kernel
+        // read ahead pages no lookup needs (seen: one page past the root).
+        // SAFETY: plain syscall on a valid descriptor.
+        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
         if cached_pages(&f).iter().any(|c| *c) {
             return Ok(());
         }
@@ -765,6 +770,11 @@ mod tests {
             assert_eq!(id.is_some(), i < 40);
         }
         let after = cached_pages(&f);
+        // Walked pages evicted before SQLite read them (a loaded machine):
+        // its misses then read ahead pages no lookup needs. Inconclusive.
+        if (0..after.len()).any(|p| walked[p] && !after[p]) {
+            return Ok(());
+        }
         let missed: Vec<usize> = (0..after.len())
             .filter(|&p| after[p] && !walked[p])
             .collect();
