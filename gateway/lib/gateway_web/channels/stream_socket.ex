@@ -8,9 +8,12 @@ defmodule GatewayWeb.StreamSocket do
     connexion ; à la reconnexion le client doit les recréer, sans replay.
   * Message `status` `{upstream: available|unavailable}` sur chaque canal.
 
-  Une révocation synchronisée ferme les connexions concernées, de même qu'une
-  clé passée à un autre compte (le client se reconnecte avec ses droits
-  actuels). Une limite `ws`/`subs` abaissée ne ferme que ce qui la dépasse :
+  Une révocation synchronisée ferme les connexions concernées (code 1000), de
+  même qu'une clé passée à un autre compte (le client se reconnecte avec ses
+  droits actuels ; la réponse au join `functions` nomme le compte). Avec
+  `on_refusal=close`, une clé invalide est refusée par une fermeture 4401
+  (`key_suspended` : 4403) au lieu d'un 403 illisible pour un client
+  WebSocket. Une limite `ws`/`subs` abaissée ne ferme que ce qui la dépasse :
   les connexions les plus récentes au-delà de `ws`, celles qui tiennent plus
   de `subs` abonnements. Si la dernière synchronisation devient trop
   ancienne, toutes les connexions sont fermées.
@@ -29,26 +32,68 @@ defmodule GatewayWeb.StreamSocket do
   # and the socket would hold one of the key's `ws` slots until it joins.
   # `id/1` is nil so that Phoenix does not subscribe a second time; a
   # refused connect unsubscribes (the process goes on serving HTTP).
+  #
+  # A refused connect is an HTTP 403 on the upgrade, which a WebSocket client
+  # cannot read (to it, a 403 is a network failure). With `on_refusal=close`
+  # a key known to be invalid (`invalid_key`, `key_suspended`, from an
+  # up-to-date key table only) is instead accepted and closed at once by
+  # `init/1` with close code 4401 or 4403, holding no slot and joining
+  # nothing. Every other refusal stays a 403: a stale or not yet loaded key
+  # table (`auth_unavailable`, a starting gateway), the `ws` limit.
   @impl true
-  def connect(%{"api_key" => raw}, socket, _info) do
-    with {:ok, id} <- Gateway.Keys.key_id(raw) do
+  def connect(%{"api_key" => raw} = params, socket, _info) do
+    case admit(raw) do
+      {:ok, key} ->
+        {:ok, assign(socket, key: key)}
+
+      {:error, code} when code in [:invalid_key, :key_suspended] ->
+        if params["on_refusal"] == "close", do: {:ok, assign(socket, refused: code)}, else: :error
+
+      _ ->
+        :error
+    end
+  end
+
+  def connect(_, _, _), do: :error
+
+  defp admit(raw) do
+    with {:ok, id} <- key_id(raw) do
       topic = topic(id)
       :ok = GatewayWeb.Endpoint.subscribe(topic)
 
       with {:ok, key} <- Gateway.Keys.verify(raw),
            :ok <-
              Gateway.Connections.open(key["keyId"], self(), Gateway.RateLimit.limit(key, "ws")) do
-        {:ok, assign(socket, key: key)}
+        {:ok, key}
       else
-        _ ->
+        refused ->
           GatewayWeb.Endpoint.unsubscribe(topic)
           flush(topic)
-          :error
+          refused
       end
     end
   end
 
-  def connect(_, _, _), do: :error
+  # A malformed key: `verify/1` refuses it, `auth_unavailable` first while
+  # the table is not fresh (no invalid-key close from a starting gateway).
+  defp key_id(raw) do
+    case Gateway.Keys.key_id(raw) do
+      {:ok, id} -> {:ok, id}
+      :error -> Gateway.Keys.verify(raw)
+    end
+  end
+
+  @close_codes %{invalid_key: 4401, key_suspended: 4403}
+
+  # A socket accepted only to be refused (`on_refusal=close`): closed before
+  # any frame of the client is read.
+  defoverridable init: 1
+
+  @impl true
+  def init({_, %Phoenix.Socket{assigns: %{refused: code}}} = state),
+    do: {:stop, :normal, Map.fetch!(@close_codes, code), state}
+
+  def init(state), do: super(state)
 
   defp topic(id), do: "key:" <> id
 

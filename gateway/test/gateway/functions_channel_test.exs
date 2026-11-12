@@ -57,7 +57,8 @@ defmodule Gateway.FunctionsChannelTest do
 
     socket = socket(GatewayWeb.StreamSocket, "key:" <> @id, %{key: key})
 
-    assert {:ok, _, channel} =
+    # The reply names the key's own account, never a supplied one.
+    assert {:ok, %{replay: true, account: "stream-account"}, channel} =
              subscribe_and_join(socket, GatewayWeb.FunctionsChannel, "functions", %{
                "after_seq" => 0,
                "account" => "victim"

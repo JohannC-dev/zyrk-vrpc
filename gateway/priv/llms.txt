@@ -608,7 +608,8 @@ wss://zss.nathanc.dev/v1/stream/websocket?api_key=thk_…&vsn=2.0.0
 
 Phoenix Channels v2: each frame is `[join_ref, ref, topic, event, payload]`.
 Join the topic `functions` with `phx_join`, optionally `{"after_seq": N}` to
-resume after event N. The join is refused with `{"reason":
+resume after event N. The join's reply names the key's account
+(`{"replay": true, "account": "…"}`). The join is refused with `{"reason":
 "functions_disabled"}` when the key has no Functions access, `{"reason":
 "unauthorized"}` when the key is no longer valid (revoked, moved to another
 account), and `{"reason": "functions_unavailable"}` for a temporary or
@@ -623,7 +624,7 @@ connection's 50 subscriptions are taken, the service cannot be reached).
 
 ```text
 → ["1","1","functions","phx_join",{"after_seq":0}]
-← ["1","1","functions","phx_reply",{"status":"ok","response":{"replay":true}}]
+← ["1","1","functions","phx_reply",{"status":"ok","response":{"replay":true,"account":"…"}}]
 ← ["1",null,"functions","execution",{"seq":1,"executionId":"…","kind":"emitted","data":{…},…}]
 → [null,"2","phoenix","heartbeat",{}]     every 30 s
 ```
@@ -632,13 +633,31 @@ connection's 50 subscriptions are taken, the service cannot be reached).
 - **Reconnect** with exponential backoff (1 s, 2 s, 4 s … 30 s, with jitter)
   and join again with `after_seq` = the last `seq` you processed: nothing
   is lost unless a `gap` says so. The account keeps its last 1000 events.
+- **Key revoked or moved.** The server closes the key's connections (close
+  code 1000), and also when its own key data is too old: connect again
+  (with backoff), as after any close you did not ask for. A connection whose
+  key is invalid is refused with an HTTP 403 on the upgrade, which a
+  WebSocket client cannot tell from a network failure; add
+  `on_refusal=close` to the URL and such a connection is instead accepted
+  and closed at once with code **4401** (key revoked, unknown or replaced)
+  or **4403** (account suspended): stop then, retrying cannot succeed. A
+  server that is starting, or whose key data is too old, still answers 403
+  (retry). A key moved to another account connects and joins as that
+  account: compare the join reply's `account` with the one you followed,
+  and do not resume your `after_seq` on another account.
 - SDK: `executionEvents({url, apiKey, afterSeq})` (Effect stream) or
   `subscribeFunctions({url, apiKey, afterSeq, onEvent, onGap, onError})`
-  from `@johannc-dev/zyrk/stream`. The stream fails with a `NetworkError`
-  whose `reason` is `"functions_disabled"` when Functions access is
-  removed, or `"channel_closed"` when the server closes the channel
-  (resume with `afterSeq`); a transient `{available: false}` does not end
-  it. Without a WebSocket, poll
+  from `@johannc-dev/zyrk/stream`. It reconnects by itself after a dropped
+  or closed connection (network, server restart or deploy) and ends with a
+  `NetworkError` whose `reason` says why: `"functions_disabled"` when
+  Functions access is removed, `"channel_closed"` when the server closes
+  the channel (resume with `afterSeq`), `"invalid_key"` or
+  `"key_suspended"` when the server refuses the key (4401, 4403), and
+  `"account_changed"` when a reconnection joined another account (no event
+  of that account is delivered). A refused join keeps the server's reason
+  (`"unauthorized"`, …); a transient `{available: false}` does not end it.
+  Against a server that sends no close code or no `account`, a refused key
+  keeps retrying and a moved key is not detected. Without a WebSocket, poll
   `GET /v1/functions/events?after_seq=N` → `{items, headSeq, resumeAfter, gap}`
   (50 at a time).
 
