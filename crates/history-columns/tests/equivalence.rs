@@ -701,7 +701,7 @@ fn drop_block(dir: &std::path::Path, hour: i64, block: u32) -> Result<()> {
     )?;
     let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24));
     let rows: Vec<(i64, Vec<u8>)> = tx
-        .prepare("SELECT mint,blocks FROM token_days WHERE day=?1 AND hod=?2")?
+        .prepare("SELECT mint,blocks FROM token_blocks WHERE day=?1 AND hod=?2")?
         .query_map([day, hod], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     for (mint, blob) in rows {
@@ -714,7 +714,7 @@ fn drop_block(dir: &std::path::Path, hour: i64, block: u32) -> Result<()> {
             }
         }
         tx.execute(
-            "UPDATE token_days SET blocks=?4 WHERE mint=?1 AND day=?2 AND hod=?3",
+            "UPDATE token_blocks SET blocks=?4 WHERE mint=?1 AND day=?2 AND hod=?3",
             rusqlite::params![mint, day, hod, kept],
         )?;
     }
@@ -730,10 +730,12 @@ fn remove_hour(dir: &std::path::Path, hour: i64) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     tx.execute("DELETE FROM hours WHERE hour=?1", [hour])?;
     tx.execute("DELETE FROM blocks WHERE hour=?1", [hour])?;
-    tx.execute(
-        "DELETE FROM token_days WHERE day=?1 AND hod=?2",
-        [hour.div_euclid(24), hour.rem_euclid(24)],
-    )?;
+    for table in ["token_blocks", "token_curves"] {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE day=?1 AND hod=?2"),
+            [hour.div_euclid(24), hour.rem_euclid(24)],
+        )?;
+    }
     tx.commit()?;
     std::fs::remove_dir_all(dir.join("hours").join(name))?;
     Ok(())

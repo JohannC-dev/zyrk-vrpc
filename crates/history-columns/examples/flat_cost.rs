@@ -58,7 +58,10 @@ fn main() -> Result<()> {
     let store = Store::open(dir)?;
     let id = store.id(&a[2])?.expect("mint");
     let db = Connection::open(dir.join("index.sqlite"))?;
-    let mut st = db.prepare("SELECT day,hod,blocks FROM token_days WHERE mint=?1")?;
+    let mut st = db.prepare(&format!(
+        "SELECT day,hod,blocks FROM {} WHERE mint=?1",
+        token_history::thp2::TokenLayout::of(&db)?.blocks()
+    ))?;
     let mut q = st.query(params![id])?;
     let mut want: std::collections::BTreeSet<(i64, u32)> = Default::default();
     while let Some(r) = q.next()? {
