@@ -88,6 +88,23 @@ impl ExportLimits {
     }
 }
 
+/// Logged at start when the export's reader has no open-hours index
+/// (`FUNRUN_LIVE_INDEX_DIR` unset): sandboxes then index the open hours
+/// themselves, while exports and the JSON routes answer without them.
+pub const WITHOUT_OPEN_HOURS: &str = "FUNRUN_LIVE_INDEX_DIR unset: history exports and the totals, info and volume search routes for local runs exclude the open hours, which functions read: their answers differ from a function's while an hour is open";
+
+/// The open hours the export's reader sees: those of the shared index
+/// (`FUNRUN_LIVE_INDEX_DIR`, the sandboxes' own), or none, then with the
+/// line to log ([`WITHOUT_OPEN_HOURS`]).
+pub fn reader_live(
+    index: Option<std::path::PathBuf>,
+) -> (history_columns::Live, Option<&'static str>) {
+    match index {
+        Some(dir) => (history_columns::Live::Snapshot(dir), None),
+        None => (history_columns::Live::Off, Some(WITHOUT_OPEN_HOURS)),
+    }
+}
+
 /// The reader and the reads in progress.
 pub struct HistoryExport {
     reader: Arc<ColumnsReader>,
@@ -218,6 +235,7 @@ impl HistoryExport {
             Err(refused) => return *refused,
         };
         let export = self.clone();
+        let charge = Charge::new(engine, account, now);
         let work = tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let t0 = Instant::now();
@@ -227,10 +245,10 @@ impl HistoryExport {
                 DataCall::Info { mint } => r.token_info(mint),
                 DataCall::Volume { params } => r.volume_search(params),
             };
-            (
-                result.map(|v| v.to_string()),
-                t0.elapsed().as_secs_f64() * 1000.0,
-            )
+            let result = result.map(|v| v.to_string());
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            charge.record(result.as_ref().map_or(0, |text| text.len() as u64), ms);
+            (result, ms)
         });
         let (result, ms) = match tokio::time::timeout_at(deadline.into(), work).await {
             Ok(Ok(done)) => done,
@@ -254,9 +272,6 @@ impl HistoryExport {
             }
         };
         let bytes = result.as_ref().map_or(0, |text| text.len() as u64);
-        if let Err(e) = engine.db.tx(|s| s.measure_export(account, now, bytes, ms)) {
-            crate::error::log_event("export_measure_failed", &[("message", &e.to_string())]);
-        }
         let text = match result {
             Ok(text) => text,
             Err(e) => {
@@ -324,11 +339,14 @@ impl HistoryExport {
             max_bytes: l.max_bytes,
             deadline: read_deadline.min(deadline),
         };
+        let charge = Charge::new(engine, account, now);
         let work = tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let t0 = Instant::now();
             let answer = export::hour_response(&export.reader, &request, bounds);
-            (answer, t0.elapsed().as_secs_f64() * 1000.0)
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            charge.record(answer.raw_bytes, ms);
+            (answer, ms)
         });
         let (answer, ms) = match tokio::time::timeout_at(deadline.into(), work).await {
             Ok(Ok(done)) => done,
@@ -353,12 +371,6 @@ impl HistoryExport {
                 );
             }
         };
-        if let Err(e) = engine
-            .db
-            .tx(|s| s.measure_export(account, now, answer.raw_bytes, ms))
-        {
-            crate::error::log_event("export_measure_failed", &[("message", &e.to_string())]);
-        }
         let Some(body) = answer.body else {
             return reply(answer.status, answer.meta);
         };
@@ -386,6 +398,34 @@ impl HistoryExport {
             h.insert("x-zyrk-export-usage", v);
         }
         response
+    }
+}
+
+/// The measurement of one read, recorded by the read itself when it ends:
+/// charged to the day's budget even when the request gave up on it first
+/// (`history_timeout`), its work done all the same.
+struct Charge {
+    db: Arc<crate::store::Db>,
+    account: String,
+    now: i64,
+}
+
+impl Charge {
+    fn new(engine: &Engine, account: &str, now: i64) -> Charge {
+        Charge {
+            db: engine.db.clone(),
+            account: account.to_string(),
+            now,
+        }
+    }
+
+    fn record(&self, bytes: u64, ms: f64) {
+        if let Err(e) = self
+            .db
+            .tx(|s| s.measure_export(&self.account, self.now, bytes, ms))
+        {
+            crate::error::log_event("export_measure_failed", &[("message", &e.to_string())]);
+        }
     }
 }
 

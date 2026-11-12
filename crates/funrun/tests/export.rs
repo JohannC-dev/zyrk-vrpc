@@ -571,3 +571,79 @@ async fn data_routes_have_the_guards_of_the_export() {
     );
     h.close().await;
 }
+
+/// A read the request gave up on (its deadline passed: `history_timeout`)
+/// still does its work on its blocking thread: it is charged to the day's
+/// budget when it ends, as any other read.
+#[tokio::test]
+async fn a_read_the_request_gave_up_on_is_charged_all_the_same() {
+    use funrun::export::DataCall;
+    use std::time::Instant;
+    let built = store();
+    let h = Harness::new();
+    let e = export(&built, ExportLimits::default());
+    let mint = address("mint", 0);
+    let today = || {
+        h.engine
+            .db
+            .read(|st| st.export_today("acct", funrun::model::now_ms()))
+            .unwrap()
+    };
+    // The slot is given back once the read (and its measurement) ended.
+    let ended = || async {
+        loop {
+            if let Some(slot) = e.try_slot("acct") {
+                drop(slot);
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let (mut calls, mut timeouts) = (0u64, 0);
+    for i in 0..40 {
+        // A deadline already past: the handler answers without waiting.
+        let r = if i % 2 == 0 {
+            let call = DataCall::Volume {
+                params: vec![
+                    ("since".into(), (H0 * H / 1000).to_string()),
+                    ("until".into(), ((H0 + 6) * H / 1000).to_string()),
+                ],
+            };
+            e.data(&h.engine, "acct", call, Instant::now()).await
+        } else {
+            let query = format!("since_ms={}&until_ms={}", H0 * H, (H0 + 6) * H);
+            e.handle(&h.engine, "acct", "token", &mint, &query, Instant::now())
+                .await
+        };
+        calls += 1;
+        if r.status() == 503 {
+            timeouts += 1;
+        }
+        ended().await;
+        assert_eq!(
+            today().requests,
+            calls,
+            "call {i} ({} timeouts)",
+            r.status()
+        );
+        if timeouts >= 4 {
+            break;
+        }
+    }
+    assert!(timeouts >= 4, "only {timeouts} of {calls} calls timed out");
+    assert!(today().read_ms > 0.0);
+    h.close().await;
+}
+
+#[test]
+fn without_the_open_hours_index_the_start_says_so() {
+    let (live, warning) = funrun::export::reader_live(None);
+    assert!(matches!(live, Live::Off));
+    assert!(
+        warning.unwrap().contains("exclude the open hours"),
+        "{warning:?}"
+    );
+    let (live, warning) = funrun::export::reader_live(Some("/run/live".into()));
+    assert!(matches!(live, Live::Snapshot(_)));
+    assert_eq!(warning, None);
+}
