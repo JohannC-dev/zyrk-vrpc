@@ -37,6 +37,11 @@ pub const MAX_IDS: usize = 100;
 pub const OPT_IN_HEADER: &str = "x-functions-wait";
 /// In the answer when the wait was honoured.
 pub const WAITED_HEADER: &str = "x-functions-waited";
+/// The largest [`WaitLimits::max_held`] accepted (`FUNRUN_WAIT_MAX_HELD`):
+/// each held read keeps a connection (one file descriptor) on top of the
+/// 64 of the other calls, far under the 65,536 descriptors of the compose
+/// file, and under the largest semaphore tokio accepts.
+pub const MAX_HELD_LIMIT: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WaitLimits {
@@ -81,12 +86,14 @@ pub struct Watchers {
     /// Re-reads of the store by woken waiters (tests).
     rereads: AtomicU64,
     /// See [`Watchers::pause_after_first_read`].
+    #[cfg(feature = "test-hooks")]
     pause: Mutex<Option<Arc<Pause>>>,
 }
 
 /// Tests: holds a held read right after its first read of the store
-/// ([`Watchers::pause_after_first_read`]).
-#[doc(hidden)]
+/// ([`Watchers::pause_after_first_read`]). Only with the `test-hooks`
+/// feature, which only this crate's tests enable.
+#[cfg(feature = "test-hooks")]
 #[derive(Default)]
 pub struct Pause {
     /// Notified when a held read reaches the pause.
@@ -202,12 +209,13 @@ impl Watchers {
     /// committed during the pause must still wake it: it does because the
     /// waiter registers before that read; registered after it, the change
     /// would be missed and the read held to the end of its wait.
-    #[doc(hidden)]
+    #[cfg(feature = "test-hooks")]
     pub fn pause_after_first_read(&self, pause: Option<Arc<Pause>>) {
         *self.pause.lock().unwrap_or_else(|e| e.into_inner()) = pause;
     }
 
     /// The pause of [`Watchers::pause_after_first_read`], if set.
+    #[cfg(feature = "test-hooks")]
     pub(crate) async fn after_first_read(&self) {
         let pause = self.pause.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some(pause) = pause {

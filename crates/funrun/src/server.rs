@@ -436,6 +436,7 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
                 s.job(&account, id)
             })?;
             // Tests only (`Watchers::pause_after_first_read`).
+            #[cfg(feature = "test-hooks")]
             if wait.is_some_and(|w| !w.is_zero()) {
                 engine.db.watchers().after_first_read().await;
             }
@@ -589,6 +590,7 @@ async fn wait_many(
         read_all(s)
     })?;
     // Tests only (`Watchers::pause_after_first_read`).
+    #[cfg(feature = "test-hooks")]
     if opted_in && !wait.is_zero() {
         engine.db.watchers().after_first_read().await;
     }
