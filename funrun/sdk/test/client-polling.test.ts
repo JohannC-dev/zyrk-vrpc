@@ -34,6 +34,8 @@ let server: "old" | "new" | "misbehaving" | "liar" | "nomulti" = "old";
 let liarMs = 500;
 /** Round trip of every request (half before the server reads, half after). */
 let latency = 0;
+/** Added to `latency` for the n-th request of a call (a varying round trip). */
+let jitter: (n: number) => number = () => 0;
 /**
  * Failures to inject, in order: the first whose `match` accepts a request
  * consumes it, which then fails after `after` ms (a crash while it is held)
@@ -209,6 +211,7 @@ beforeEach(() => {
   sentAt = [];
   postWaits = [];
   latency = 0;
+  jitter = () => 0;
   liarMs = 500;
   faults = [];
   outages = [];
@@ -246,7 +249,8 @@ const stub = (async (input: string | URL, init?: RequestInit) => {
       error: kind === 429 ? "rate_limited" : "functions_unavailable",
     });
   }
-  if (latency > 0) await sleep(latency / 2);
+  const trip = latency + jitter(requests);
+  if (trip > 0) await sleep(trip / 2);
   const arrived = Date.now() - t0;
   let response: Response;
   if (outages.some((o) => arrived >= o.at && arrived < o.at + o.dur))
@@ -256,11 +260,11 @@ const stub = (async (input: string | URL, init?: RequestInit) => {
       response = await answer(path, url, init);
     } catch (error) {
       if (!(error instanceof Cut)) throw error;
-      if (latency > 0) await sleep(latency / 2);
+      if (trip > 0) await sleep(trip / 2);
       if (error.kind === "network") throw new TypeError("fetch failed");
       return reply(error.kind, { error: "functions_unavailable" });
     }
-  if (latency > 0) await sleep(latency / 2);
+  if (trip > 0) await sleep(trip / 2);
   return response;
 }) as typeof fetch;
 
@@ -739,6 +743,18 @@ test("held: the timeout fires at the deadline, the held request aborted", async 
   assert.deepEqual(sentAt, [0, 3_500]);
   // Polling (0, 2000, 3500) reports it as late: its last answer.
   assert.equal(cut.elapsed, 4_500);
+  // The round trip known (300 ms, from the first hold), the last hold is
+  // due before the deadline: nothing cut, the deadline checked plainly.
+  restart();
+  latency = 300;
+  const known = signals.length;
+  // (Polling's tick of 26 s falls within a round trip after it.)
+  const due = await drive(() => client.wait("slow", { timeoutMs: 25_900 }));
+  assert.ok(!due.ok && due.error instanceof WaitTimeout);
+  assert.ok(signals.slice(known).every((s) => !s.aborted));
+  // Polling: 24.7 s (19 × 1.3 s), then 25.9 s, the deadline.
+  assert.equal(asked.at(-1), "GET /v1/functions/executions/slow");
+  assert.equal(sentAt.at(-1), 25_900);
   latency = 0;
   // Never asks more than the time left, and the last second is checked
   // as before (no wait asked).
@@ -1306,6 +1322,21 @@ test("a server that says it waited but answers early never costs more than polli
     }
 });
 
+test("an older server with a varying round trip: polling's request times", async () => {
+  // Each answer moves polling's rhythm: the wait follows it, not a model.
+  for (const [name, setup, call] of SWEEP.slice(0, 5)) {
+    const conf = () => {
+      latency = 200;
+      jitter = (n) => [0, 600, 100, 1_400, 40][n % 5]!;
+    };
+    conf();
+    const polled = await timeline(setup, () => call({ pollMs: 1_000 }), "old");
+    conf();
+    const held = await timeline(setup, () => call({}), "old");
+    assert.deepEqual(held.times, polled.times, name);
+  }
+});
+
 // ---- restarts, caps and proxies against polling --------------------------
 
 /** Polling and the held wait in the same conditions (`conf`), compared. */
@@ -1351,6 +1382,24 @@ test("after a restart: never later than polling, never more in a minute", async 
         );
         assert.ok(worstMinute(held.times, polled.times) <= 0, what);
       }
+  // A round trip of 1.5 s: polling's check may reach the service in the
+  // round trip after the failure, before the client can know; then at
+  // most that round trip (less the outage) later, never a tick later.
+  latency = 1_500;
+  const [, one, wait] = restartCases[0]!;
+  for (let at = 26_000; at < 30_000; at += 100) {
+    const { polled, held } = await versus(one, wait, () => {
+      latency = 1_500;
+      outages = [{ at, dur: 55 }];
+    });
+    if (!polled.run.ok) continue;
+    assert.ok(held.run.ok, `1.5 s, down at ${at}`);
+    assert.ok(
+      held.run.elapsed - polled.run.elapsed <= 1_500 - 55,
+      `1.5 s, down at ${at}: ${held.run.elapsed} vs ${polled.run.elapsed}`,
+    );
+  }
+  latency = 0;
   // The reviewer's case: down 55 ms at 28.9 s, the job ends at 30 s: the
   // plain check on polling's tick (29 s), held again on the next (30 s).
   const [, setup, call] = restartCases[0]!;
@@ -1440,6 +1489,11 @@ test("a server reaching its cap mid-wait: as polling, whatever the latency", asy
       "waitAll 8",
       () => mixedIds(8).forEach((id, k) => single(id, 5_000 * (k + 1), k)),
       (o) => client.waitAll(mixedIds(8), o),
+    ],
+    [
+      "waitAll 20",
+      () => mixedIds(20).forEach((id, k) => single(id, 2_000 * (k + 1), k)),
+      (o) => client.waitAll(mixedIds(20), o),
     ],
   ];
   for (const ms of [0, 300, 1_500])
