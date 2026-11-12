@@ -142,7 +142,10 @@ pub mod test_hooks {
 
     pub(crate) fn before_blocks(dir: &Path, hour: i64) {
         if BLOCKS_SET.load(Relaxed) {
-            let hook = BLOCKS_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let hook = BLOCKS_HOOK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
             if let Some(hook) = hook {
                 hook(dir, hour);
             }

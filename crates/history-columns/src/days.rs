@@ -110,9 +110,7 @@ impl ProbeJob {
             }
             Some(ident_of(&m))
         });
-        let _ = self
-            .probe
-            .set(found.map_or(Probed::Missing, Probed::Found));
+        let _ = self.probe.set(found.map_or(Probed::Missing, Probed::Found));
         hinted
     }
 }
@@ -250,7 +248,11 @@ fn hint_day(hour: i64, hint: Hint) -> bool {
     };
     HINTED.with(|c| {
         let (j, b, r) = c.get();
-        c.set(if sent { (j + 1, b + bytes, r) } else { (j, b, r + 1) });
+        c.set(if sent {
+            (j + 1, b + bytes, r)
+        } else {
+            (j, b, r + 1)
+        });
     });
     sent
 }
@@ -499,9 +501,7 @@ impl Days {
         if let State::Cold { ident, misses } = state {
             match tables_from_cache(&file, ident.len) {
                 Tables::Cached(t)
-                    if t.day == day
-                        && Some(t.store) == self.store
-                        && epoch == Some(t.epoch) =>
+                    if t.day == day && Some(t.store) == self.store && epoch == Some(t.epoch) =>
                 {
                     *state = State::Loaded {
                         ident: *ident,

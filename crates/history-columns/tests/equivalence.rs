@@ -868,8 +868,10 @@ fn an_hour_removed_between_its_row_and_its_blocks_is_read_again() -> Result<()> 
     history_columns::test_hooks::set_before_blocks(Some(Arc::new(move |at, hour| {
         if at == d && hour == H0 + 1 && f.fetch_add(1, SeqCst) == 0 {
             let db = rusqlite::Connection::open(at.join("index.sqlite")).unwrap();
-            db.execute("DELETE FROM blocks WHERE hour=?1", [hour]).unwrap();
-            db.execute("DELETE FROM hours WHERE hour=?1", [hour]).unwrap();
+            db.execute("DELETE FROM blocks WHERE hour=?1", [hour])
+                .unwrap();
+            db.execute("DELETE FROM hours WHERE hour=?1", [hour])
+                .unwrap();
         }
     })));
     let raced = exact(batches(
@@ -1425,7 +1427,10 @@ fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
         (
             "store epoch below the index's (index.sqlite restored)",
             &|s| {
-                let e = wallet_days::DayIndex::open(s.dir(), DAY)?.unwrap().tables.epoch;
+                let e = wallet_days::DayIndex::open(s.dir(), DAY)?
+                    .unwrap()
+                    .tables
+                    .epoch;
                 set_epoch(s, Some(&(e as i64).wrapping_sub(1).to_string()))
             },
             false,
@@ -1433,7 +1438,10 @@ fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
         (
             "store epoch above the index's",
             &|s| {
-                let e = wallet_days::DayIndex::open(s.dir(), DAY)?.unwrap().tables.epoch;
+                let e = wallet_days::DayIndex::open(s.dir(), DAY)?
+                    .unwrap()
+                    .tables
+                    .epoch;
                 set_epoch(s, Some(&(e as i64).wrapping_add(1).to_string()))
             },
             false,
@@ -1443,7 +1451,10 @@ fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
         (
             "store epoch below the index's, then bumped",
             &|s| {
-                let e = wallet_days::DayIndex::open(s.dir(), DAY)?.unwrap().tables.epoch;
+                let e = wallet_days::DayIndex::open(s.dir(), DAY)?
+                    .unwrap()
+                    .tables
+                    .epoch;
                 set_epoch(s, Some(&(e as i64).wrapping_sub(1).to_string()))?;
                 let db = rusqlite::Connection::open(s.dir().join("index.sqlite"))?;
                 wallet_days::bump_epoch(&db)
