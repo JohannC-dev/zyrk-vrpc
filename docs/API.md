@@ -67,7 +67,9 @@ le wallet est `trader`, sans déduplication par token.
   pages lues à l'avance en parallèle (un lot pendant que le précédent est
   traité). `429 query_work_limit` au-delà de 5 s de travail du serveur, sans
   compter l'attente de ces lectures anticipées (bornées à 1 Gio par requête),
-  ou de 10 s en tout : la même fenêtre répond à froid comme à chaud. Mesuré
+  ou de 6 s en tout (l'index est en `journal_mode=DELETE` : une lecture
+  longue retarde le commit du collecteur) : la même fenêtre répond à froid
+  comme à chaud. Mesuré
   (disque simulé à 0,7 ms par lecture, données de 2,2 fois la production par
   jour) : 1 h ≈ 1 s, une journée ≈ 3–4 s à froid.
 

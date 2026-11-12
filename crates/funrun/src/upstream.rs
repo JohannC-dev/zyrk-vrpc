@@ -449,6 +449,9 @@ pub const REPLAY_WAIT: &str = "replay_wait";
 /// Fault code of a replay source that token-api cannot serve at all
 /// (`503 replay_unavailable`): not retried.
 pub const REPLAY_UNAVAILABLE: &str = "replay_unavailable";
+/// What the user reads of a [`REPLAY_UNAVAILABLE`] fault.
+pub const REPLAY_UNAVAILABLE_MESSAGE: &str = "History replays are unavailable on this server for now; \
+     retrying does not help until the operator fixes it. Other history reads are not affected.";
 
 #[derive(Clone, Debug)]
 pub struct UpstreamConfig {
@@ -568,10 +571,12 @@ impl HttpUpstream {
             )),
             // token-api cannot write its replay directory (a deployment
             // setting): retrying does not help.
+            // The answer names the deployment setting: a fixed message for
+            // the user instead.
             503 if body["error"] == "replay_unavailable" => Err(fault_msg(
                 Kind::Infrastructure,
                 REPLAY_UNAVAILABLE,
-                &body.to_string(),
+                REPLAY_UNAVAILABLE_MESSAGE,
             )),
             s if s >= 500 => Err(fault(Kind::Infrastructure, "history_unavailable")),
             _ => Err(fault_msg(
@@ -816,5 +821,42 @@ mod tests {
             serde_json::to_value(&rule).unwrap(),
             json!({"scope": "global", "mode": "rise", "factor": 2, "durationMs": 15000})
         );
+    }
+
+    /// `503 replay_unavailable` comes back as a fixed message: the answer of
+    /// token-api names a deployment setting the user must not see.
+    #[tokio::test]
+    async fn an_unavailable_replay_source_reads_as_a_fixed_message() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 8192];
+            let _ = socket.read(&mut buf).await.unwrap();
+            let body = r#"{"error":"replay_unavailable","detail":{"reason":"replay_dir_unwritable","message":"SECRET_SETTING_NAME"}}"#;
+            let reply = format!(
+                "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        });
+        let up = HttpUpstream::new(UpstreamConfig {
+            rust_url: format!("http://{addr}"),
+            rust_token: "t".into(),
+            gateway_url: "http://127.0.0.1:9".into(),
+            service_token: "s".into(),
+        });
+        let query = ReplayQuery {
+            since_ms: 0,
+            until_ms: 3_600_000,
+            mints: None,
+            cursor: None,
+            limit: 10,
+        };
+        let f = up.replay_events(&query).await.unwrap_err();
+        assert_eq!(f.0.code, REPLAY_UNAVAILABLE);
+        assert_eq!(f.0.message, REPLAY_UNAVAILABLE_MESSAGE);
+        assert!(!format!("{f:?}").contains("SECRET_SETTING_NAME"));
     }
 }

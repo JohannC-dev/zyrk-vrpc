@@ -154,7 +154,7 @@ fn unavailable() -> anyhow::Error {
         503,
         "replay_unavailable",
         json!({"reason": "replay_dir_unwritable",
-            "message": "History replays are unavailable on this server: its replay directory cannot be written (a deployment setting, TOKEN_API_REPLAY_DIR). Other history reads are not affected; retrying does not help until the operator fixes it."}),
+            "message": "History replays are unavailable on this server: its replay directory cannot be written. Other history reads are not affected; retrying does not help until the operator fixes it."}),
     )
 }
 

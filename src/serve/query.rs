@@ -79,7 +79,10 @@ pub(super) fn check_work(start: Instant, blocks: u64) -> Result<()> {
 /// Read-ahead a volume search may do at most (pages of 4 KiB: 1 GiB).
 const SEARCH_AHEAD_PAGES: usize = 262_144;
 /// Wall time a volume search may take at most, read-ahead waits included.
-const SEARCH_WALL_TIME: Duration = Duration::from_secs(10);
+/// Kept near [`WORK_TIME`]: the index is in `journal_mode=DELETE`, so the
+/// read transaction held this long stalls the collector's commit, and new
+/// readers behind it.
+const SEARCH_WALL_TIME: Duration = Duration::from_secs(6);
 
 /// The work limit of a volume search. The [`WORK_TIME`] of [`check_work`]
 /// counts the search's own work (SQLite, decoding, summing; cache misses

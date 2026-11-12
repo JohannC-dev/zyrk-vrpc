@@ -43,8 +43,10 @@ fn an_unwritable_replay_dir_fails_replays_at_once_with_a_clear_error() -> Result
             e.detail["message"]
                 .as_str()
                 .unwrap()
-                .contains("TOKEN_API_REPLAY_DIR")
+                .contains("cannot be written")
         );
+        // The deployment setting stays in the log and the docs.
+        assert!(!e.detail.to_string().contains("TOKEN_API_REPLAY_DIR"));
     }
     let e = replay::price_signals(
         &mut s,
