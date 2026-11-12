@@ -599,6 +599,10 @@ async fn a_read_the_request_gave_up_on_is_charged_all_the_same() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
+    // Well in the past: tokio's timer rounds a deadline up to its next
+    // millisecond, so `Instant::now()` would leave an optimized build that
+    // long to finish the read (the CI's opt-level 1 did, on every call).
+    let past = || Instant::now() - Duration::from_secs(1);
     let (mut calls, mut timeouts) = (0u64, 0);
     for i in 0..40 {
         // A deadline already past: the handler answers without waiting.
@@ -609,10 +613,10 @@ async fn a_read_the_request_gave_up_on_is_charged_all_the_same() {
                     ("until".into(), ((H0 + 6) * H / 1000).to_string()),
                 ],
             };
-            e.data(&h.engine, "acct", call, Instant::now()).await
+            e.data(&h.engine, "acct", call, past()).await
         } else {
             let query = format!("since_ms={}&until_ms={}", H0 * H, (H0 + 6) * H);
-            e.handle(&h.engine, "acct", "token", &mint, &query, Instant::now())
+            e.handle(&h.engine, "acct", "token", &mint, &query, past())
                 .await
         };
         calls += 1;
