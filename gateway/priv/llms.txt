@@ -244,7 +244,8 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   (`partial: true` on the page). A page is `{items, nextCursor, quoteMint,
   quoteDecimals, unit, scale, partial, coverage, window}` (`quoteMint`: the
   quote counted, as in `tokenTotals`; `quoteDecimals`: 9 for SOL, 6 for USDC,
-  else `null`; `unit`/`scale` say the same), each item `{mint, volume, buyVolume,
+  else `null`, amounts then at 18 decimals; `unit` is `quoteMint` and
+  `scale` the decimals of `volumeRaw`), each item `{mint, volume, buyVolume,
   sellVolume, buys, sells, volumeRaw}` (decimal strings; `volumeRaw` at
   `scale` decimals: 9 for SOL, 6 for USDC, 18 for another quote). A page that needs
   more than 5 s of work (or 4096 stored blocks) fails with

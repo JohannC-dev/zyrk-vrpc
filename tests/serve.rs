@@ -578,6 +578,12 @@ fn totals_default_to_sol_when_the_token_trades_in_sol() -> Result<()> {
     let dir = fixture(&[row(1, true), usdc, usdc2])?;
     let mut s = Store::snapshot(dir.path())?;
     let t = query::token_totals(&mut s, MINT, &Default::default())?;
+    // `auto` too: the token has SOL trades, even if fewer than in USDC.
+    let mut auto = query::Params::new();
+    auto.insert("quote".into(), "auto".into());
+    let a = query::token_totals(&mut s, MINT, &auto)?;
+    assert_eq!(a["quoteMint"], QUOTE, "{a}");
+    assert_eq!(a["cumulativeRaw"], t["cumulativeRaw"]);
     assert_eq!(t["quoteMint"], QUOTE);
     assert_eq!(t["quoteDecimals"], 9);
     assert_eq!(t["cumulativeRaw"], "1250000000");
