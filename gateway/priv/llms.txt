@@ -194,12 +194,28 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   prices from the reserves and `poolFeeBps`.
 - Provider prices are reported, not validated execution prices. Signatures
   may become unavailable a few hours after the trade.
+- **A wallet's creations.** Read the wallet with `withEvents: true` and no
+  `side`: each token it created (signed) is a row with `side` 2 and
+  `market.event` 5 (create), its `trader` -1 and `market.signer` the wallet,
+  with or without an initial buy. The initial buy is the buy row of the same
+  `line` (flag `creatorInitialBuy`). Without `withEvents` only that buy is
+  there (about 15 % of tokens are created without one), and `side: "buy"`
+  leaves the creation rows out.
+- **Any quote.** Tokens quoted in USDC or in another token (about a fifth of
+  the tokens traded in an hour) read like SOL-quoted ones: their trades
+  carry `quoteMint` and `quoteDecimals` (the quote's decimals).
 - `ctx.data.tokenTotals(mint, {quote?})`: the token's volume since creation
-  in the quote (default SOL): `{mint, quoteMint, cumulativeRaw, buyRaw,
-  sellRaw, buys, sells, known, asOfMs, scope, coverage, partial,
+  in the quote: `{mint, quoteMint, quoteDecimals, quotes, cumulativeRaw,
+  buyRaw, sellRaw, buys, sells, known, asOfMs, scope, coverage, partial,
   sinceCreation: {complete, createdMs, reason}, creation, metadata}` (raw
-  amounts are decimal strings). The sum covers retained history only: it is
-  a volume since creation only when `sinceCreation.complete` is true.
+  amounts are decimal strings, in units of `quoteDecimals`). Without
+  `quote`: SOL, unless the token has trades in other quotes only (then its
+  quote with the most trades). `quotes` lists every quote the token traded
+  in, `{quoteMint, buys, sells}`, most trades first. `quoteDecimals` is
+  known for SOL, USDC and any quote the token's rows give (else `null`:
+  amounts are then at 18 decimals and never complete). The sum covers
+  retained history only: it is a volume since creation only when
+  `sinceCreation.complete` is true.
   `creation` has `timeMs`, `slot`, `signer`, `creator`, `pool`,
   `initialBuyRaw`, and its `name`/`symbol`/`uri`, or is `null`. A call that
   needs too much work fails with `query_work_limit`.
@@ -210,8 +226,8 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   without a scan (last row of the newest open hour, else of its last sealed
   hour, else its `create`): `name`, `symbol`, `uri`, `supply` (token units,
   may be fractional), `decimals`, `tokenProgram`, `mintAuthority`,
-  `freezeAuthority`, `quoteMint`, `quoteName`, `quoteSymbol`, `quoteUri`
-  (`null` when the row lacks them; names cut at 128/64/512 UTF-8 bytes, with
+  `freezeAuthority`, `quoteMint`, `quoteName`, `quoteSymbol`, `quoteUri`,
+  `quoteDecimals` (`null` when the row lacks them; names cut at 128/64/512 UTF-8 bytes, with
   `namesAsOfMs`/`namesTruncated`), plus `asOfMs`, `slot`, `signature` of
   that row and `source` (`"open"` or `"sealed"`). `null` without any row.
   `creation` is only looked for in the token's first retained row.
@@ -226,7 +242,8 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   `partial_coverage`; pass `allow_partial: true` to rank what is there
   (`partial: true` on the page). A page is `{items, nextCursor, unit, scale,
   partial, coverage, window}`, each item `{mint, volume, buyVolume,
-  sellVolume, buys, sells, volumeRaw}` (decimal strings). A page that needs
+  sellVolume, buys, sells, volumeRaw}` (decimal strings; `volumeRaw` at
+  `scale` decimals: 9 for SOL, 6 for USDC, 18 for another quote). A page that needs
   more than 5 s of work (or 4096 stored blocks) fails with
   `query_work_limit`: narrow the window. USD volumes are not available.
 - **Coverage and retention.** `coverage` says what history a read could
