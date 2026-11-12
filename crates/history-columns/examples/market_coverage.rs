@@ -11,10 +11,12 @@ use serde_json::json;
 use std::{collections::BTreeMap, collections::BTreeSet, os::unix::fs::FileExt, path::Path};
 use token_history::{packed2, thp2::Store};
 
-const COLS: [&str; 12] = [
+const COLS: [&str; 14] = [
     "rows",
     "reserves",
     "virtual_reserves",
+    "virtual_token_reserve",
+    "virtual_quote_reserve",
     "pool_fee",
     "route_fee",
     "holder_rewards",
@@ -62,7 +64,7 @@ fn main() -> Result<()> {
     let reader = ColumnsReader::open(dir, Live::Off)?;
     for h in &a[2..] {
         let hour: i64 = h.parse()?;
-        let mut count: BTreeMap<String, [u64; 12]> = BTreeMap::new();
+        let mut count: BTreeMap<String, [u64; COLS.len()]> = BTreeMap::new();
         let ms = mints(dir, hour)?;
         for m in &ms {
             let q = ReadRequest {
@@ -101,6 +103,8 @@ fn main() -> Result<()> {
                     true,
                     f & mf::RESERVES != 0,
                     f & mf::VIRTUAL_RESERVES != 0,
+                    f & mf::VIRTUAL_TOKEN_RESERVE != 0,
+                    f & mf::VIRTUAL_QUOTE_RESERVE != 0,
                     !mk.pool_fee_bps[i].is_nan(),
                     !mk.route_fee_bps[i].is_nan(),
                     !mk.holder_rewards_bps[i].is_nan(),

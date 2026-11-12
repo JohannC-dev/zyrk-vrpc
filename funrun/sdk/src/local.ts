@@ -995,7 +995,7 @@ export class LocalRunner {
         if (hour === null) return null;
         if (hour.stale)
           this.#warn(
-            "Some hours were open or not sealed when they were exported: the service may now answer otherwise. Run zyrk export again to download them again.",
+            "Some hours were open or not sealed when they were exported, or were exported by an older version: the service may now answer otherwise. Run zyrk export again to download them again.",
           );
         if (hour.recut)
           this.#warn(

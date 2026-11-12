@@ -452,7 +452,7 @@ fn market_columns_only_when_asked() {
     assert_eq!(out[3]["fee"], 125.0);
     assert_eq!(out[3]["signer"], WALLET);
     assert_eq!(out[3]["priority"], "21004");
-    assert_eq!(out[3]["flags"], 35);
+    assert_eq!(out[3]["flags"], 35 | 1024 | 2048);
     assert_eq!(out[3]["event"], 0);
     assert_eq!(out[3]["len"], true);
     assert_eq!(

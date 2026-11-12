@@ -293,6 +293,8 @@ fn market_columns_give_the_pool_state_after_each_row() -> Result<()> {
             f,
             mf::RESERVES
                 | mf::VIRTUAL_RESERVES
+                | mf::VIRTUAL_TOKEN_RESERVE
+                | mf::VIRTUAL_QUOTE_RESERVE
                 | mf::CREATOR_INITIAL_BUY
                 | mf::MAYHEM
                 | mf::CHAIN_UNCHECKED
@@ -325,6 +327,16 @@ fn market_columns_give_the_pool_state_after_each_row() -> Result<()> {
         );
         assert_eq!(migrate["pool"], amm());
         assert_eq!(migrate["tokenReserve"], 206_900_000_000_000u64);
+        // A pool created by pump.fun: the virtual quote side only, kept.
+        for r in [migrate, of(hour, l(52))] {
+            let f = r["flags"].as_u64().unwrap() as u16;
+            let v = mf::VIRTUAL_RESERVES | mf::VIRTUAL_TOKEN_RESERVE | mf::VIRTUAL_QUOTE_RESERVE;
+            assert_eq!(f & v, mf::VIRTUAL_QUOTE_RESERVE, "{r}");
+            assert_eq!(
+                (r["vToken"].as_u64(), r["vQuote"].as_u64()),
+                (Some(0), Some(17_500_000_000))
+            );
+        }
         let add = of(hour, l(51));
         assert_eq!(add["event"], mf::EVENT_ADD);
         assert_eq!(add["trader"], lp());
@@ -687,5 +699,98 @@ fn inverted_pools_chain_with_their_token_fees_and_fee_rows_are_events() -> Resul
     assert!(rows.iter().all(|r| r["line"] != 66));
     let none = read(&reader, req(Scope::Token(String::new()), true, true));
     assert!(market_rows(&none).is_empty());
+    Ok(())
+}
+
+/// PumpSwap rows carry one virtual side, both or none: each side is kept on
+/// its own, as the live and HTTP operations give it (`ops::row_market`), a
+/// negative one absent.
+#[test]
+fn pumpswap_virtual_reserves_keep_each_side() -> Result<()> {
+    let b = bot();
+    let pool = address("amm", 10);
+    let m = address("mint", 10);
+    let cases: [(u64, Value, Option<u64>, Option<u64>); 5] = [
+        (
+            70,
+            json!({"virtualQuoteInPool": n("17.58277295")}),
+            None,
+            Some(17_582_772_950),
+        ),
+        (
+            71,
+            json!({"virtualTokensInPool": n("12.5"), "virtualQuoteInPool": n("3.0")}),
+            Some(12_500_000),
+            Some(3_000_000_000),
+        ),
+        (72, json!({}), None, None),
+        (
+            73,
+            json!({"virtualTokensInPool": n("-5.0"), "virtualQuoteInPool": n("1.0")}),
+            None,
+            Some(1_000_000_000),
+        ),
+        (74, json!({"virtualTokensInPool": 0}), Some(0), None),
+    ];
+    let rows: Vec<Value> = cases
+        .iter()
+        .map(|(line, extra, _, _)| {
+            let mut e = json!({"mint": m, "poolCreatedBy": "pump"});
+            for (k, v) in extra.as_object().unwrap() {
+                e[k] = v.clone();
+            }
+            row(
+                H0,
+                *line,
+                "buy",
+                "pump-amm",
+                &pool,
+                &[("buy", &b, "1000.0", "0.4")],
+                ("206899500.0", "85.59"),
+                e,
+            )
+        })
+        .collect();
+    let hours: BTreeMap<i64, Vec<Value>> = [(H0, rows.clone())].into();
+    let built = build(&hours, 7, 64)?;
+    let reader = ColumnsReader::open(built.dir.path(), Live::Off)?;
+    let got = market_rows(&read(&reader, req(Scope::Token(m), true, false)));
+    let v = mf::VIRTUAL_RESERVES | mf::VIRTUAL_TOKEN_RESERVE | mf::VIRTUAL_QUOTE_RESERVE;
+    for ((line, _, token, quote), provider) in cases.iter().zip(&rows) {
+        let r = got.iter().find(|r| r["line"] == *line).unwrap();
+        let f = r["flags"].as_u64().unwrap() as u16;
+        let mut want = 0;
+        if token.is_some() {
+            want |= mf::VIRTUAL_TOKEN_RESERVE;
+        }
+        if quote.is_some() {
+            want |= mf::VIRTUAL_QUOTE_RESERVE;
+        }
+        if token.is_some() && quote.is_some() {
+            want |= mf::VIRTUAL_RESERVES;
+        }
+        assert_eq!(f & v, want, "line {line}");
+        assert_eq!(r["vToken"], token.unwrap_or(0), "line {line}");
+        assert_eq!(r["vQuote"], quote.unwrap_or(0), "line {line}");
+        // The live and HTTP operations give the same sides.
+        let live = token_history::serve::ops::row_market(provider, "pump-amm", 6, 9);
+        let side = |bit: u16, col: &str| -> Value {
+            if f & bit != 0 {
+                r[col].as_u64().unwrap().to_string().into()
+            } else {
+                Value::Null
+            }
+        };
+        assert_eq!(
+            live["virtualTokenReserveRaw"],
+            side(mf::VIRTUAL_TOKEN_RESERVE, "vToken"),
+            "line {line}"
+        );
+        assert_eq!(
+            live["virtualQuoteReserveRaw"],
+            side(mf::VIRTUAL_QUOTE_RESERVE, "vQuote"),
+            "line {line}"
+        );
+    }
     Ok(())
 }

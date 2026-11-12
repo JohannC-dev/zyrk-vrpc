@@ -49,7 +49,9 @@ struct Entry {
 /// [`MarketColumns`] of one entry.
 struct Market {
     reserves: Option<(u64, u64)>,
-    virtual_reserves: Option<(u64, u64)>,
+    /// Each side on its own: PumpSwap rows often carry only one of them.
+    virtual_token: Option<u64>,
+    virtual_quote: Option<u64>,
     pool_fee_bps: f64,
     route_fee_bps: f64,
     holder_rewards_bps: f64,
@@ -72,6 +74,22 @@ fn pair(t: Option<&row::V<'_>>, q: Option<&row::V<'_>>, ctx: &RowCtx) -> Option<
         row::raw_units(t, ctx.decimals)? as u64,
         row::raw_units(q, ctx.quote_decimals)? as u64,
     ))
+}
+
+/// The virtual reserve bits of a row: one per side present, and
+/// [`mf::VIRTUAL_RESERVES`] when both are (as before the per-side bits).
+fn virtual_flags(token: bool, quote: bool) -> u16 {
+    let mut f = 0;
+    if token {
+        f |= mf::VIRTUAL_TOKEN_RESERVE;
+    }
+    if quote {
+        f |= mf::VIRTUAL_QUOTE_RESERVE;
+    }
+    if token && quote {
+        f |= mf::VIRTUAL_RESERVES;
+    }
+    f
 }
 
 fn is_true(v: Option<&row::V<'_>>) -> bool {
@@ -422,17 +440,17 @@ impl Scan {
     fn market(&mut self, ctx: &RowCtx) -> Market {
         let x = |k: usize| ctx.x[k].as_ref();
         let reserves = pair(x(row::X_TOKENS), x(row::X_QUOTE), ctx);
-        let virtual_reserves = if ctx.protocol == 0 {
-            pair(x(row::X_V_TOKENS_CURVE), x(row::X_V_QUOTE_CURVE), ctx)
+        let (vt, vq) = if ctx.protocol == 0 {
+            (row::X_V_TOKENS_CURVE, row::X_V_QUOTE_CURVE)
         } else {
-            pair(x(row::X_V_TOKENS_POOL), x(row::X_V_QUOTE_POOL), ctx)
+            (row::X_V_TOKENS_POOL, row::X_V_QUOTE_POOL)
         };
-        let mut flags = 0;
+        // As `ops::row_market`: each side alone, a negative one absent.
+        let virtual_token = row::raw_units(x(vt), ctx.decimals).map(|r| r as u64);
+        let virtual_quote = row::raw_units(x(vq), ctx.quote_decimals).map(|r| r as u64);
+        let mut flags = virtual_flags(virtual_token.is_some(), virtual_quote.is_some());
         if reserves.is_some() {
             flags |= mf::RESERVES;
-        }
-        if virtual_reserves.is_some() {
-            flags |= mf::VIRTUAL_RESERVES;
         }
         if ctx.ops_in_row > 1 {
             flags |= mf::MULTI_OP_ROW;
@@ -459,7 +477,8 @@ impl Scan {
         }
         Market {
             reserves,
-            virtual_reserves,
+            virtual_token,
+            virtual_quote,
             pool_fee_bps: bps(x(row::X_POOL_FEE)),
             route_fee_bps: bps(x(row::X_ROUTE_FEE)),
             holder_rewards_bps: bps(x(row::X_HOLDER_REWARDS)),
@@ -561,9 +580,8 @@ impl Scan {
                 let (t, q) = x.reserves.unwrap_or_default();
                 m.token_reserve.push(t);
                 m.quote_reserve.push(q);
-                let (t, q) = x.virtual_reserves.unwrap_or_default();
-                m.virtual_token_reserve.push(t);
-                m.virtual_quote_reserve.push(q);
+                m.virtual_token_reserve.push(x.virtual_token.unwrap_or(0));
+                m.virtual_quote_reserve.push(x.virtual_quote.unwrap_or(0));
                 m.pool_fee_bps.push(x.pool_fee_bps);
                 m.route_fee_bps.push(x.route_fee_bps);
                 m.holder_rewards_bps.push(x.holder_rewards_bps);

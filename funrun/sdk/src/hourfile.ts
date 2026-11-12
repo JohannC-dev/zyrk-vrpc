@@ -14,7 +14,7 @@
  * typed array, no parsing. Runs on your machine only (uses `node:zlib`).
  */
 import { constants, zstdCompressSync, zstdDecompressSync } from "node:zlib";
-import type { HourBatch } from "./sdk.js";
+import { type HourBatch, MarketFlag } from "./sdk.js";
 
 export const HOUR_MAGIC = "ZHB1";
 
@@ -31,6 +31,8 @@ export interface HourHeader {
   /** Exports: timestamp of each operation counted in `skipped` (`null`: unknown). */
   readonly skippedTimes?: readonly (number | null)[];
   readonly market: boolean;
+  /** Market flags with one bit per virtual side; absent from older files. */
+  readonly virtualSides?: boolean;
   readonly order: boolean;
   /** Absent from files written before transaction ids. */
   readonly tx?: boolean;
@@ -317,6 +319,14 @@ export function batchOf(raw: RawHour, realm: Realm = nodeRealm): HourBatch {
     const m = new realm.Object() as Record<string, unknown>;
     for (const [name, type] of MARKET_COLUMNS)
       m[name] = column(`market.${name}`, type);
+    // Files written before the one-side bits have only `virtualReserves`
+    // (both sides): give them the one-side bits too.
+    const flags = m.flags as Uint16Array;
+    if (!header.virtualSides)
+      for (let i = 0; i < flags.length; i++)
+        if ((flags[i]! & MarketFlag.virtualReserves) !== 0)
+          flags[i]! |=
+            MarketFlag.virtualTokenReserve | MarketFlag.virtualQuoteReserve;
     batch.market = m;
   }
   if (header.order) {

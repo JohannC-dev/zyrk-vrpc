@@ -377,9 +377,11 @@ export function staleFrom(meta: ReadMeta, dir: string): number | null {
     if (from !== null && hour >= from) break;
     let live = false;
     try {
+      const { header } = decompressHour(readFileSync(join(dir, `${hour}.zhb`)));
+      // Written before the one-side virtual reserve bits: a pool with one
+      // virtual side has none in it.
       live =
-        decompressHour(readFileSync(join(dir, `${hour}.zhb`))).header.source ===
-        "live";
+        header.source === "live" || (header.market && !header.virtualSides);
     } catch {
       live = true; // unreadable: download it again
     }
@@ -424,7 +426,7 @@ async function exportPart(
     const from = staleFrom(meta, dir);
     if (from !== null) {
       onWarning?.(
-        `${id}: hours from ${new Date(from * HOUR_MS).toISOString()} were open or not sealed when exported; downloading them again`,
+        `${id}: hours from ${new Date(from * HOUR_MS).toISOString()} were open or not sealed when exported, or exported by an older version; downloading them again`,
       );
       const hours = meta.hours.filter((h) => h < from);
       meta = {

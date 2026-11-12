@@ -146,7 +146,9 @@ pub struct HourBatch {
 pub mod market_flags {
     /// `token_reserve` and `quote_reserve` are set.
     pub const RESERVES: u16 = 1;
-    /// `virtual_token_reserve` and `virtual_quote_reserve` are set.
+    /// `virtual_token_reserve` and `virtual_quote_reserve` are both set.
+    /// Since [`VIRTUAL_TOKEN_RESERVE`] and [`VIRTUAL_QUOTE_RESERVE`], always
+    /// with both of them; data exported before has only this bit.
     pub const VIRTUAL_RESERVES: u16 = 2;
     /// The provider row holds several operations on this pool: the reserves
     /// are the state after the whole row, not after this operation.
@@ -175,6 +177,12 @@ pub mod market_flags {
     /// `ceil(X × 25 / 10 000)` more tokens in the pool (LP fee) and the trader
     /// gets 0.30 % less than `token_raw`. The chain check accounts for it.
     pub const INVERTED_POOL: u16 = 512;
+    /// `virtual_token_reserve` is set, whether or not the quote side is.
+    /// PumpSwap rows often carry one side only (pools created by pump.fun:
+    /// the quote side alone).
+    pub const VIRTUAL_TOKEN_RESERVE: u16 = 1024;
+    /// `virtual_quote_reserve` is set, whether or not the token side is.
+    pub const VIRTUAL_QUOTE_RESERVE: u16 = 2048;
 
     /// [`super::MarketColumns::event`] values: a trade, or a pool event.
     pub const EVENT_NONE: u8 = 0;
@@ -256,7 +264,11 @@ pub struct MarketColumns {
     /// Pumpfun: the virtual reserves of the bonding curve
     /// (`vTokensInBondingCurve`, `vQuoteInBondingCurve`), the ones its
     /// constant product uses. Pumpswap: `virtualTokensInPool`,
-    /// `virtualQuoteInPool` when the provider gives them.
+    /// `virtualQuoteInPool`, each when the provider gives it (usually one
+    /// side only); it adds to the real reserve: the price is
+    /// `(quote_reserve + virtual_quote_reserve) / token_reserve`. A side is
+    /// set when its flag bit is ([`market_flags::VIRTUAL_TOKEN_RESERVE`],
+    /// [`market_flags::VIRTUAL_QUOTE_RESERVE`]), `0` otherwise.
     pub virtual_token_reserve: Vec<u64>,
     pub virtual_quote_reserve: Vec<u64>,
     /// `poolFeeRate`, `solRouteFeeRate`, `holderRewardsRate`, × 10 000.

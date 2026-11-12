@@ -128,6 +128,47 @@ defmodule Gateway.Thp2ContractTest do
     assert Gateway.EventPoller.status()["upstream"] == "unavailable"
   end
 
+  test "live trades are polled with their market and reach trades: subscribers with it" do
+    mint = "78oUjGKTgHiFGqsKE4BiVdK6CPqB6nm7kZvWdpd2ka7E"
+    market = %{
+      "quoteReserveRaw" => "85000000000",
+      "virtualQuoteReserveRaw" => "17582772950",
+      "virtualTokenReserveRaw" => nil
+    }
+
+    item = %{
+      "mint" => mint,
+      "quote" => %{"mint" => "So11111111111111111111111111111111111111112", "raw" => "1"},
+      "publishSeq" => 11,
+      "cumulativeQuoteRawAfter" => nil,
+      "signalEligible" => true,
+      "sinceCreationComplete" => false,
+      "market" => market
+    }
+
+    Application.put_env(:gateway, :rust_req_options,
+      plug: fn conn ->
+        # Without it the internal feed strips `market` from trades.
+        assert conn.query_params["market"] == "true"
+
+        conn
+        |> Plug.Conn.put_resp_header("content-type", "application/json")
+        |> Plug.Conn.put_resp_header("x-contract-version", "2")
+        |> Plug.Conn.resp(200, Jason.encode!(%{headSeq: 11, items: [item]}))
+      end
+    )
+
+    Phoenix.PubSub.subscribe(Gateway.PubSub, "token:" <> mint)
+
+    assert {:noreply, %{after: 11, failures: 0}} =
+             Gateway.EventPoller.handle_info(:poll, %{after: 10, failures: 0})
+
+    assert_receive {:op, %Gateway.Event{raw: %{"market" => ^market}}}
+
+    assert {:noreply, %{after: 11}} =
+             Gateway.EventPoller.handle_info(:poll, %{after: nil, failures: 0})
+  end
+
   test "nullable signatures and unknown lifetime totals still deliver trades" do
     raw = %{
       "mint" => "78oUjGKTgHiFGqsKE4BiVdK6CPqB6nm7kZvWdpd2ka7E",

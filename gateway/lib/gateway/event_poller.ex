@@ -27,7 +27,7 @@ defmodule Gateway.EventPoller do
 
   @impl true
   def handle_info(:poll, %{after: nil} = s) do
-    case Gateway.Rust.get("/internal/v1/events", %{after_seq: 0, limit: 1}) do
+    case events(0, 1) do
       {:ok, 200, %{"headSeq" => head}} when is_integer(head) and head >= 0 ->
         up()
         poll_soon(%{s | after: head, failures: 0}, 0)
@@ -39,7 +39,7 @@ defmodule Gateway.EventPoller do
   end
 
   def handle_info(:poll, s) do
-    case Gateway.Rust.get("/internal/v1/events", %{after_seq: s.after, limit: 1000}) do
+    case events(s.after, 1000) do
       # Volatile THP2 publication: a restart or an exhausted ring requires resync.
       {:ok, 200, %{"gap" => true, "headSeq" => head}}
       when is_integer(head) and head >= 0 ->
@@ -80,6 +80,12 @@ defmodule Gateway.EventPoller do
     end
   end
 
+  # `market: true`: without it the feed leaves out the pool state of trades,
+  # which `trades:` subscribers receive.
+  defp events(after_seq, limit) do
+    Gateway.Rust.get("/internal/v1/events", %{after_seq: after_seq, limit: limit, market: true})
+  end
+
   defp parse_events(items, after_seq) do
     Enum.reduce_while(items, {:ok, [], after_seq}, fn item, {:ok, acc, previous} ->
       case Gateway.Event.parse(item) do
@@ -98,7 +104,9 @@ defmodule Gateway.EventPoller do
 
   defp broadcast(ev) do
     Phoenix.PubSub.broadcast(Gateway.PubSub, "token:" <> ev.mint, {:op, ev})
-    Phoenix.PubSub.broadcast(Gateway.PubSub, "ops", {:op, ev})
+    # Global signal subscribers never read `raw`: no copy of it (and of its
+    # market block) into each of them.
+    Phoenix.PubSub.broadcast(Gateway.PubSub, "ops", {:op, %{ev | raw: nil}})
   end
 
   defp backoff(n), do: min(30_000, 250 * Integer.pow(2, min(n, 7)))
