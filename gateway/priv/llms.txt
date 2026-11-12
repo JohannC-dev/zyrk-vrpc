@@ -344,6 +344,8 @@ Limits (defaults; the service may tune them):
    "quote":{"mint":"So11111111111111111111111111111111111111112","raw":"…","amount":"…","decimals":9},
    "time":{"ms":0,"receivedMs":0},"order":{"slot":0,"ord":"hour:line:op"},"tx":{"id":0,"index":0,"flags":["bySignature"]},
    "prices":{"priceSol":{"value":"…","kind":"provider_reported_unvalidated"}},"usdValue":{"amount":"…","validated":false},
+   "market":{"tokenReserveRaw":"…|null","quoteReserveRaw":"…|null","virtualTokenReserveRaw":"…|null","virtualQuoteReserveRaw":"…|null",
+     "reserveConvention":"after_row","poolFeeBps":"…","routeFeeBps":"…","signer":"…"},
    "publishSeq":0,"cumulativeQuoteRawAfter":"…|null","sinceCreationComplete":true,"signalEligible":true}
   ```
 
