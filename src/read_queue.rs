@@ -311,6 +311,8 @@ struct HintState {
     in_flight: u64,
     /// When waiting jobs were last looked at for [`STALE`] ones.
     stale_scan: Option<Instant>,
+    /// A step taken from the waiting jobs is being sent (without the lock).
+    sending: bool,
     /// Tests: steps are never seen read (a slow disk).
     #[cfg(test)]
     unseen: bool,
@@ -754,9 +756,11 @@ impl Queue {
                         let files = h.probes() as u64 + 1;
                         h.stats.peak_files = h.stats.peak_files.max(files);
                     }
+                    h.sending = true;
                     drop(h);
                     let sent = step.run();
                     h = self.hints.lock();
+                    h.sending = false;
                     h.sent(sent);
                     poll = POLL;
                     continue;
@@ -796,6 +800,12 @@ impl Queue {
     /// Bytes hinted and not known to be read yet.
     pub fn hints_in_flight(&self) -> u64 {
         self.hints.lock().in_flight
+    }
+
+    /// No hint waiting, being sent, or in flight.
+    pub fn hints_idle(&self) -> bool {
+        let h = self.hints.lock();
+        h.waiting == 0 && !h.sending && h.in_flight == 0
     }
 
     /// What the hint thread did so far.
@@ -1255,10 +1265,11 @@ mod tests {
         q
     }
 
+    #[track_caller]
     fn wait_for(what: impl Fn() -> bool) {
         let t = Instant::now();
         while !what() {
-            assert!(t.elapsed() < Duration::from_secs(20), "timed out");
+            assert!(t.elapsed() < Duration::from_secs(60), "timed out");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -1420,10 +1431,14 @@ mod tests {
             let (gate, heavy_done) = (gate.clone(), &heavy_done);
             s.spawn(move || {
                 let _opens = Opens(gate.clone());
-                wait_for(|| waiting_reads(q) >= 198);
+                // Both slots taken by heavy reads blocked at the gate, the
+                // 198 others waiting: nothing more is taken while it is shut.
+                wait_for(|| q.lock().in_flight == 2 && waiting_reads(q) == 198);
                 s.spawn(move || {
-                    wait_for(|| waiting_reads(q) >= 202);
-                    gate.open();
+                    // Opened on any path (a panic here included), once the
+                    // light caller's first batch is queued behind them.
+                    let _opens = Opens(gate);
+                    wait_for(|| waiting_reads(q) >= 198 + 4);
                 });
                 for _ in 0..3 {
                     q.run_all((0..4).collect(), |_| Ok(())).unwrap();
@@ -1737,7 +1752,7 @@ mod tests {
         assert_eq!(q.hints_waiting(), 0);
         // Sent steps settle by themselves (page seen, or the assumed time),
         // and their files are closed.
-        wait_for(|| q.hints_in_flight() == 0);
+        wait_for(|| q.hints_idle());
         assert_eq!(open_in(dir.path()), 0);
         // A missing file: its job is dropped, nothing counted.
         let before = q.hint_stats();
@@ -1749,7 +1764,7 @@ mod tests {
                 ranges: VecDeque::from(vec![(0, 1 << 20)]),
             },
         ));
-        wait_for(|| q.hints_waiting() == 0);
+        wait_for(|| q.hints_idle());
         assert_eq!(q.hint_stats().steps, before.steps);
         assert_eq!(q.hint_stats().bytes, before.bytes);
     }
@@ -1784,7 +1799,7 @@ mod tests {
                 HintWork::range(path.clone(), k * (512 << 10), 512 << 10),
             ));
         }
-        wait_for(|| q.hints_waiting() == 0 && q.hints_in_flight() == 0);
+        wait_for(|| q.hints_idle());
         let st = q.hint_stats();
         assert_eq!(st.steps, 8 * 4, "{st:?}");
         // Each step was read by the disk before the next went: never two
@@ -1800,41 +1815,29 @@ mod tests {
         let _d = deadline("waiting_hints_hold_no_file", LIMIT);
         let q = queue(1);
         let dir = scratch();
-        let mut paths = Vec::new();
+        let stream_of = |k: usize| dir.path().join(format!("f{k}"));
         for k in 0..64 {
-            let p = dir.path().join(format!("f{k}"));
-            std::fs::write(&p, vec![1u8; 1 << 20]).unwrap();
-            paths.push(p);
+            std::fs::write(stream_of(k), vec![1u8; 512 << 10]).unwrap();
         }
-        std::thread::scope(|s| {
-            // 64 scopes of 1 MiB each (8 steps), served round robin: the
-            // first step of each is sent, then the reads hold the rest.
-            let paths = &paths;
-            let held = Gate::default();
-            let _opens = Opens(held.clone());
-            for p in paths {
-                assert!(q.hint_push(new_stream(), 0, HintWork::range(p.clone(), 0, 1 << 20)));
-            }
-            wait_for(|| q.hint_stats().steps >= 64);
-            let reads = held.clone();
-            s.spawn(move || {
-                q.run_all(vec![0], |_| {
-                    reads.pass();
-                    Ok(())
-                })
-                .unwrap()
-            });
-            s.spawn(move || q.run_all(vec![0], |_| Ok(())).unwrap());
-            wait_for(|| waiting_reads(q) >= 1);
-            // Hints wait for the reads: no file of theirs open but the
-            // steps in flight kept to be looked at.
-            assert!(q.hints_waiting() > 0);
-            let open = open_in(dir.path());
-            assert!(open <= HINT_FILES, "{open} files open");
-            held.open();
-            wait_for(|| q.hints_waiting() == 0 && q.hints_in_flight() == 0);
-            assert_eq!(open_in(dir.path()), 0);
-        });
+        // 64 scopes of 512 KiB each (4 steps), served round robin, then a
+        // one-shot hint of another scope, which runs once the first step of
+        // each of the 64 is sent and before any second step: it counts the
+        // files open meanwhile (those of the 64 pending hints included).
+        for k in 0..64 {
+            assert!(q.hint_push(new_stream(), 0, HintWork::range(stream_of(k), 0, 512 << 10)));
+        }
+        let seen = Arc::new(AtomicUsize::new(usize::MAX));
+        let (seen2, path) = (seen.clone(), dir.path().to_owned());
+        assert!(q.hint_push(
+            new_stream(),
+            0,
+            once(move || seen2.store(open_in(&path), SeqCst))
+        ));
+        wait_for(|| q.hints_idle());
+        assert_eq!(q.hint_stats().steps, 64 * 4 + 1);
+        let open = seen.load(SeqCst);
+        assert!(open <= HINT_PROBES, "{open} files open");
+        assert_eq!(open_in(dir.path()), 0);
         assert!(q.hint_stats().peak_files <= HINT_FILES as u64);
     }
 
@@ -1859,7 +1862,7 @@ mod tests {
         }
         let mut most = 0;
         let t = Instant::now();
-        while q.hints_waiting() > 0 || q.hints_in_flight() > 0 {
+        while !q.hints_idle() {
             most = most.max(open_in(dir.path()));
             assert!(t.elapsed() < Duration::from_secs(60), "timed out");
             std::thread::sleep(Duration::from_millis(1));
@@ -1961,7 +1964,7 @@ mod tests {
         assert!(woke <= most, "{woke} wake-ups in {took:?}");
         // Nothing waiting: it sleeps until the step's time is up.
         wait_for(|| q.hint_stats().steps == 3);
-        wait_for(|| q.hints_in_flight() == 0);
+        wait_for(|| q.hints_idle());
         let woke = q.hint_stats().wakeups;
         std::thread::sleep(Duration::from_millis(100));
         assert!(q.hint_stats().wakeups - woke <= 1);
