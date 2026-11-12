@@ -48,8 +48,9 @@ pub struct WaitLimits {
 
 impl Default for WaitLimits {
     fn default() -> Self {
-        // Well under the 64 connections of `HttpLimits::max_connections`:
-        // live event polls, invokes and storage keep their room.
+        // Each held read keeps a connection: the service accepts this many
+        // more (`HttpLimits::with_held_reads`), so live event polls,
+        // invokes and storage keep their 64.
         WaitLimits {
             max_held: 16,
             max_held_per_account: 4,

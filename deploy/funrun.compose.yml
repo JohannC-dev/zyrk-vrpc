@@ -161,6 +161,13 @@ services:
     cgroup: private
     # ~ FUNRUN_MAX_SANDBOXES x (FUNRUN_ACCOUNT_PARALLEL + 4) threads: raise it with them.
     pids_limit: 512
+    # Descriptors of the orchestrator: 64 + FUNRUN_WAIT_MAX_HELD (80) HTTP
+    # connections, storage files, the database, the live index. Explicit, so
+    # it never depends on the Docker version's default soft limit (1024 on
+    # recent ones). Held reads add no thread (pids_limit unchanged); each
+    # sandbox sets its own, lower limit.
+    ulimits:
+      nofile: { soft: 65536, hard: 65536 }
     # The orchestrator and the live index are the last the kernel kills;
     # each sandbox raises its own score to 1000 (killed first).
     oom_score_adj: -900

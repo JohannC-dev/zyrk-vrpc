@@ -546,14 +546,9 @@ async fn main() {
         // Held reads answer now: they never delay the drain.
         watchers.close();
     };
-    funrun::server::serve_monitored(
-        listener,
-        app,
-        HttpLimits::default(),
-        shutdown,
-        Some(monitor),
-    )
-    .await;
+    // Held reads have their own room: the other calls keep their 64.
+    let limits = HttpLimits::default().with_held_reads(engine.options.wait);
+    funrun::server::serve_monitored(listener, app, limits, shutdown, Some(monitor)).await;
     // Running attempts are aborted and recorded (and retried after restart).
     engine.stop().await;
     drop(live_index);

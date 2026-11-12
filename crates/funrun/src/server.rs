@@ -84,6 +84,19 @@ pub struct HttpLimits {
     pub send_stall: Duration,
 }
 
+impl HttpLimits {
+    /// These limits with room for the held reads of executions: each
+    /// keeps a connection for up to 10 s, so the cap grows by
+    /// [`crate::exec_wait::WaitLimits::max_held`] and the other calls keep
+    /// their `max_connections` (64 by default, 80 in all with 16 held).
+    pub fn with_held_reads(self, wait: crate::exec_wait::WaitLimits) -> HttpLimits {
+        HttpLimits {
+            max_connections: self.max_connections.saturating_add(wait.max_held),
+            ..self
+        }
+    }
+}
+
 impl Default for HttpLimits {
     fn default() -> Self {
         HttpLimits {
