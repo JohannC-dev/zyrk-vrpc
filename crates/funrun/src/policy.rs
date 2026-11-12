@@ -683,4 +683,39 @@ mod tests {
         assert!(cpu <= options.account.workflow_cpu_ms);
         assert!(n >= 8, "{n}");
     }
+
+    /// A full account sandbox is not the program's fault: a delivery that
+    /// fails for good with `account_memory_limit` leaves its subscription
+    /// running; a limit of its own (`cpu_limit`) pauses it.
+    #[test]
+    fn a_full_account_sandbox_does_not_pause_the_subscription() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("f.sqlite")).unwrap();
+        let options = Options::default();
+        let sub: crate::model::StoredSubscription = serde_json::from_value(serde_json::json!({
+            "function": "main", "trigger": {"kind": "trade"}, "recovery": "latest",
+            "name": "s", "cursor": 0, "nextAt": 0, "paused": false
+        }))
+        .unwrap();
+        db.tx(|s| s.put_subscription("alice", "p", &sub)).unwrap();
+        let paused = |code: &str, id: &str| {
+            let mut j = job(id);
+            j.subscription = Some("s".into());
+            // Past its retries: this failure is final.
+            j.attempt = options.account.retry_attempts;
+            let error = Failure {
+                kind: Kind::Limit,
+                code: code.into(),
+                message: "m".into(),
+            };
+            db.tx(|s| {
+                s.put_job(&j)?;
+                fail_job(s, &options, &j, error.clone(), now_ms())
+            })
+            .unwrap();
+            db.read(|s| s.subscriptions("alice", "p")).unwrap()[0].paused
+        };
+        assert!(!paused(crate::error::kinds::ACCOUNT_MEMORY_LIMIT, "a"));
+        assert!(paused("cpu_limit", "b"));
+    }
 }

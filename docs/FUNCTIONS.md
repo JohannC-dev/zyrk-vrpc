@@ -1468,8 +1468,10 @@ rien d'autre ne se passe. Au-dessus :
   ce moteur repart d'un tas vide : elle peut coûter un peu plus de CPU (le
   tas regrandit, une partie du code est recompilée).
 - **90 %** : tous les moteurs font le ménage, y compris pendant une
-  exécution. Ce temps n'est pas compté dans le CPU et la limite de 60 s est
-  repoussée d'autant, mais l'exécution finit plus tard.
+  exécution. Ce temps n'est pas compté dans le CPU, et la limite de 60 s est
+  repoussée d'autant, d'une seconde au plus : l'exécution finit plus tard,
+  et une exécution très proche de ses 60 s peut tout de même s'arrêter en
+  `wall_limit`.
 - **95 %** : seule l'exécution qui tient le plus de mémoire est arrêtée
   (`account_memory_limit`, réessayée une fois, voir plus haut) au lieu du
   processus entier ; une à la fois, et seulement si l'arrêt précédent a

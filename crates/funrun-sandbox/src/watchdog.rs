@@ -12,6 +12,11 @@ use std::time::{Duration, Instant};
 use crate::headroom::{Headroom, Slot};
 use crate::worker::WorkerMsg;
 
+/// At most this much wall time is given back for forced GCs: under the
+/// orchestrator's kill grace (`kill_grace_ms`, 2 s), with room for the
+/// sandbox to stop the execution itself.
+pub const MAX_SQUEEZE_EXTENSION: Duration = Duration::from_secs(1);
+
 /// Why an execution was stopped from outside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopReason {
@@ -236,15 +241,17 @@ impl Running {
     }
 
     /// The wall-clock deadline, pushed back by the time the worker spent
-    /// in squeezes (forced GCs of the headroom) during the execution: the
-    /// guest does not lose wall time to them.
+    /// in squeezes (forced GCs of the headroom) during the execution, at
+    /// most [`MAX_SQUEEZE_EXTENSION`]: the orchestrator's own deadline is
+    /// the wall limit plus its kill grace (2 s by default) and is not pushed
+    /// back, so the sandbox must still end the execution itself before it.
     pub fn deadline(&self) -> Instant {
         let squeezed = self.squeeze.as_ref().map_or(0, |s| {
             s.slot
                 .squeeze_wall_ns()
                 .saturating_sub(self.squeeze_wall_start_ns)
         });
-        self.deadline + Duration::from_nanos(squeezed)
+        self.deadline + Duration::from_nanos(squeezed).min(MAX_SQUEEZE_EXTENSION)
     }
 
     fn check(&self, now: Instant) {
