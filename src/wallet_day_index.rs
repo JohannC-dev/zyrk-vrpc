@@ -28,12 +28,23 @@
 //!   per chunk;
 //! - hour table: 24 revisions of 32 bytes (zeros for an hour not covered);
 //! - footer ([`FOOTER`] bytes): day i64, covered hours u32 (bit `h`),
-//!   chunks u32, wallets u64, chunk table offset u64, SHA-256 of the tables
-//!   and the footer fields before it (first 16 bytes), version u32, flags u32
-//!   ([`PARTIAL`]), magic `THWD`, reserved u32.
+//!   chunks u32, wallets u64, chunk table offset u64, store id (16 bytes,
+//!   [`crate::thp2::store_id`]), SHA-256 of the tables and the footer fields
+//!   before it (first 16 bytes), version u32, flags u32 ([`PARTIAL`]), magic
+//!   `THWD`, reserved u32. The last 16 bytes sit where they did in version 1
+//!   (a reader of version 1 sees another version and ignores the file).
+//!
+//! An index answers only for the store it was built for: wallet ids are
+//! offsets in that store's `addrs.bin`, and a store rebuilt from the same
+//! archives has the same hour revisions but other ids. A reader ignores an
+//! index whose store id is not the one in its `meta` table.
 //!
 //! A lookup reads the tail once (footer and tables, cached by the reader per
 //! day), then one chunk: two dependent reads at most.
+//!
+//! Untrusted content: every size taken from the file is bounded (chunks,
+//! chunk lengths, decoded bytes) and every id computed with checked
+//! arithmetic; a file that does not parse is an error, never a panic.
 //!
 //! Written to a temporary name in the day's directory, synced, then renamed
 //! (and the directory synced): a reader sees the old file or the new one.
@@ -59,14 +70,22 @@ pub const NAME: &str = "wallets.idx";
 const MAGIC: &[u8; 4] = b"THWD";
 /// A file of another version is never read (the per-hour path is used) and
 /// is rebuilt by the collector's maintenance.
-pub const VERSION: u32 = 1;
-pub const FOOTER: usize = 64;
+/// Version 2: the store id in the footer.
+pub const VERSION: u32 = 2;
+pub const FOOTER: usize = 80;
 const CHUNK_ENTRY: usize = 20;
 const HOUR_TABLE: usize = 24 * 32;
 /// Wallets per chunk at most (about 9 KB compressed on real days).
 pub const CHUNK_WALLETS: usize = 4096;
-/// Bytes read from the end of a file at open (footer and tables).
-pub const TAIL: u64 = 64 << 10;
+/// Bytes read from the end of a file at open (footer and tables): the tables
+/// of up to 357 chunks (1.4 million wallets a day; a real day has 155
+/// chunks, 4 KB of tables). Larger tables are read in a second step.
+pub const TAIL: u64 = 8 << 10;
+/// Chunks at most: ids are u32.
+pub const MAX_CHUNKS: usize = (1 << 32) / CHUNK_WALLETS;
+/// Compressed bytes of a chunk at most (4 096 records of 8 bytes at most,
+/// compressed: 33 KB at worst).
+pub const MAX_CHUNK_BYTES: u32 = 64 << 10;
 /// Footer flag: built by `build-wallet-days --partial` from a day that does
 /// not have its 24 hours (measurements). Read like any other: every hour is
 /// checked on its own.
@@ -107,6 +126,8 @@ pub struct DayTables {
     pub chunks: Vec<(u32, u32, u64, u32)>,
     pub wallets: u64,
     pub flags: u32,
+    /// Id of the store the index was built for ([`crate::thp2::store_id`]).
+    pub store: [u8; 16],
     /// Offset of the chunk table (chunks end there).
     table: u64,
 }
@@ -132,11 +153,13 @@ impl DayTables {
     pub fn mask_in(&self, k: usize, c: &[u8], wallet: u32) -> Result<u32> {
         let (first, n, _, len) = *self.chunks.get(k).context("chunk index")?;
         ensure!(c.len() == len as usize, "wallet day chunk length");
-        let d = crate::thp2::decompress_within(c, n as u64 * RECORD_MAX)?;
+        let d = decompress_chunk(c, n)?;
         let mut r = &d[..];
         let mut id = first as u64;
         for i in 0..n {
-            id += uint(&mut r)?;
+            id = id
+                .checked_add(uint(&mut r)?)
+                .context("wallet day id overflow")?;
             ensure!(i > 0 || id == first as u64, "wallet day chunk start");
             ensure!(id <= u32::MAX as u64, "wallet day id");
             ensure!(r.len() >= 3, "truncated wallet day chunk");
@@ -162,19 +185,21 @@ impl DayTables {
             "wallet day index too short"
         );
         let f: [u8; FOOTER] = tail[tail.len() - FOOTER..].try_into().unwrap();
-        ensure!(&f[56..60] == MAGIC, "not a wallet day index");
+        ensure!(&f[72..76] == MAGIC, "not a wallet day index");
         let u32_at = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().unwrap());
         let u64_at = |i: usize| u64::from_le_bytes(f[i..i + 8].try_into().unwrap());
-        if u32_at(48) != VERSION {
-            return Err(OtherVersion(u32_at(48)).into());
+        if u32_at(64) != VERSION {
+            return Err(OtherVersion(u32_at(64)).into());
         }
         let day = u64_at(0) as i64;
         let covered = u32_at(8);
         let nc = u32_at(12) as usize;
         let wallets = u64_at(16);
         let table = u64_at(24);
-        let flags = u32_at(52);
+        let store: [u8; 16] = f[32..48].try_into().unwrap();
+        let flags = u32_at(68);
         ensure!(covered & !ALL_HOURS == 0, "wallet day hours");
+        ensure!(nc <= MAX_CHUNKS, "wallet day chunk count");
         let size = (nc as u64)
             .checked_mul(CHUNK_ENTRY as u64)
             .and_then(|s| s.checked_add((HOUR_TABLE + FOOTER) as u64))
@@ -184,8 +209,8 @@ impl DayTables {
             return Ok(Err(size));
         }
         let t = &tail[tail.len() - size as usize..];
-        let hash = tables_hash(&t[..t.len() - FOOTER], &f[..32]);
-        ensure!(hash == f[32..48], "wallet day index checksum");
+        let hash = tables_hash(&t[..t.len() - FOOTER], &f[..48]);
+        ensure!(hash == f[48..64], "wallet day index checksum");
         let rd32 = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
         let rd64 = |b: &[u8]| u64::from_le_bytes(b[..8].try_into().unwrap());
         let chunks: Vec<(u32, u32, u64, u32)> = (0..nc)
@@ -202,6 +227,7 @@ impl DayTables {
         ensure!(
             chunks.iter().all(|c| c.1 > 0
                 && c.1 as usize <= CHUNK_WALLETS
+                && c.3 <= MAX_CHUNK_BYTES
                 && c.2.saturating_add(c.3 as u64) <= table)
                 && chunks.windows(2).all(|w| w[0].0 < w[1].0)
                 && chunks.iter().map(|c| c.1 as u64).sum::<u64>() == wallets,
@@ -214,6 +240,7 @@ impl DayTables {
             chunks,
             wallets,
             flags,
+            store,
             table,
         }))
     }
@@ -233,6 +260,21 @@ impl DayTables {
             }
         }
     }
+}
+
+/// A chunk of `n` records, decompressed. Only a frame that records its size,
+/// within what `n` records can take (as [`write`] makes them): a forged
+/// frame never makes the decoder allocate more (no streaming window).
+fn decompress_chunk(c: &[u8], n: u32) -> Result<Vec<u8>> {
+    let limit = n as u64 * RECORD_MAX;
+    let size = zstd::zstd_safe::get_frame_content_size(c)
+        .ok()
+        .flatten()
+        .filter(|&s| s <= limit)
+        .context("wallet day chunk size")?;
+    let d = zstd::bulk::decompress(c, size as usize)?;
+    ensure!(d.len() as u64 == size, "wallet day chunk size");
+    Ok(d)
 }
 
 fn tables_hash(tables: &[u8], footer_head: &[u8]) -> [u8; 16] {
@@ -295,15 +337,19 @@ impl DayIndex {
 
     /// Every `(wallet, mask)` of the index, in id order (tests, `verify`).
     pub fn all(&self) -> Result<Vec<(u32, u32)>> {
-        let mut v = Vec::with_capacity(self.tables.wallets as usize);
+        // The count comes from the file: reserved within a bound.
+        let mut v = Vec::with_capacity(self.tables.wallets.min(1 << 20) as usize);
         for &(first, n, off, len) in &self.tables.chunks {
             let mut c = vec![0u8; len as usize];
             crate::pread::read_exact_at(&self.file, &mut c, off)?;
-            let d = crate::thp2::decompress_within(&c, n as u64 * RECORD_MAX)?;
+            let d = decompress_chunk(&c, n)?;
             let mut r = &d[..];
             let mut id = first as u64;
             for _ in 0..n {
-                id += uint(&mut r)?;
+                id = id
+                    .checked_add(uint(&mut r)?)
+                    .filter(|&i| i <= u32::MAX as u64)
+                    .context("wallet day id")?;
                 ensure!(r.len() >= 3, "truncated wallet day chunk");
                 v.push((id as u32, u32::from_le_bytes([r[0], r[1], r[2], 0])));
                 r = &r[3..];
@@ -327,10 +373,14 @@ pub fn day_rows(db: &Connection, day: i64) -> Result<Vec<(usize, HourRow)>> {
 /// Whether the index of `day` covers every hour stored for the day (`rows`,
 /// [`day_rows`]), each as of its current revision: nothing to rebuild. A
 /// missing, unreadable or older index is not current.
-pub fn is_current(dir: &Path, day: i64, rows: &[(usize, HourRow)]) -> bool {
+pub fn is_current(dir: &Path, db: &Connection, day: i64, rows: &[(usize, HourRow)]) -> bool {
+    let Some(store) = crate::thp2::store_id(db) else {
+        return false;
+    };
     match DayIndex::open(dir, day) {
         Ok(Some(i)) => {
-            rows.iter().all(|(h, r)| i.tables.covers(*h, &r.revision()))
+            i.tables.store == store
+                && rows.iter().all(|(h, r)| i.tables.covers(*h, &r.revision()))
                 && i.tables.covered.count_ones() as usize == rows.len()
         }
         _ => false,
@@ -361,6 +411,9 @@ pub enum Skipped {
     Empty,
     /// An hour of the day changed while the index was built.
     Changed,
+    /// The store has no id yet (`meta` row `store_id`: given by the next
+    /// read-write open, `history2` writers or `build-wallet-days`).
+    NoStoreId,
 }
 
 /// Builds the index of `day` from the `wallets.t2` directories of its hours.
@@ -465,6 +518,9 @@ pub fn build_with(
     if !partial && rows.len() < 24 {
         return Ok(Err(Skipped::Incomplete(rows.len())));
     }
+    let Some(store) = crate::thp2::store_id(db) else {
+        return Ok(Err(Skipped::NoStoreId));
+    };
     // (id << 5 | hour of the day) of every wallet of every covered hour.
     let mut keys: Vec<u64> = Vec::new();
     let mut covered = 0u32;
@@ -539,7 +595,7 @@ pub fn build_with(
     ));
     let written = (|| -> Result<Option<(u64, u32)>> {
         let mut f = BufWriter::new(File::create(&tmp)?);
-        let (bytes, chunks) = write(&mut f, day, covered, &revisions, &records, flags)?;
+        let (bytes, chunks) = write(&mut f, day, covered, &revisions, &records, flags, &store)?;
         f.into_inner()?.sync_all()?;
         // Checked again now that the slow part is done, outside the lock.
         if !unchanged()? {
@@ -595,6 +651,7 @@ fn write(
     revisions: &[[u8; 32]; 24],
     records: &[(u32, u32)],
     flags: u32,
+    store: &[u8; 16],
 ) -> Result<(u64, u32)> {
     let mut zc = zstd::bulk::Compressor::new(19)?;
     zc.include_checksum(true)?;
@@ -622,12 +679,13 @@ fn write(
     for r in revisions {
         table.extend_from_slice(r);
     }
-    let mut head = Vec::with_capacity(32);
+    let mut head = Vec::with_capacity(48);
     head.extend_from_slice(&day.to_le_bytes());
     head.extend_from_slice(&covered.to_le_bytes());
     head.extend_from_slice(&n.to_le_bytes());
     head.extend_from_slice(&(records.len() as u64).to_le_bytes());
     head.extend_from_slice(&offset.to_le_bytes());
+    head.extend_from_slice(store);
     let hash = tables_hash(&table, &head);
     out.write_all(&table)?;
     out.write_all(&head)?;
@@ -762,6 +820,7 @@ pub fn prune_before(dir: &Path, first_day: i64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     /// An index written by [`write`] for `records`, its tables parsed back.
     fn written(records: &[(u32, u32)], covered: u32) -> Result<(Vec<u8>, DayTables)> {
@@ -772,7 +831,7 @@ mod tests {
             }
         }
         let mut out = Vec::new();
-        let (bytes, chunks) = write(&mut out, 20_000, covered, &revisions, records, 0)?;
+        let (bytes, chunks) = write(&mut out, 20_000, covered, &revisions, records, 0, &[9; 16])?;
         assert_eq!(bytes as usize, out.len());
         let t = DayTables::parse(&out, out.len() as u64)?.unwrap();
         assert_eq!(t.chunks.len(), chunks as usize);
@@ -854,12 +913,14 @@ mod tests {
             bad[at] ^= 0x40;
             assert!(DayTables::parse(&bad, len).is_err(), "byte {at}");
         }
-        // Another version.
-        let mut v = out.clone();
-        let at = out.len() - 16;
-        v[at..at + 4].copy_from_slice(&2u32.to_le_bytes());
-        let e = DayTables::parse(&v, len).unwrap_err();
-        assert!(e.is::<OtherVersion>(), "{e:#}");
+        // Another version (1: before store ids).
+        for other in [1u32, 9] {
+            let mut v = out.clone();
+            let at = out.len() - 16;
+            v[at..at + 4].copy_from_slice(&other.to_le_bytes());
+            let e = DayTables::parse(&v, len).unwrap_err();
+            assert!(e.is::<OtherVersion>(), "{e:#}");
+        }
         // A chunk byte changed: its lookup fails (zstd checksum), never a wrong mask.
         let mut bad = out.clone();
         bad[30] ^= 0x01;
@@ -874,6 +935,270 @@ mod tests {
             DayTables::parse(tail, len)?.unwrap_err(),
             (t.chunks.len() * CHUNK_ENTRY + HOUR_TABLE + FOOTER) as u64
         );
+        Ok(())
+    }
+
+    /// `out` with its tables and footer head replaced by `tables` and
+    /// `head` (48 bytes) and the hash recomputed: a forged file that passes
+    /// the checksum.
+    fn forge(out: &[u8], t: &DayTables, tables: &[u8], head: &[u8]) -> Vec<u8> {
+        let mut f = out[..t.table as usize].to_vec();
+        f.extend_from_slice(tables);
+        f.extend_from_slice(head);
+        f.extend_from_slice(&tables_hash(tables, head));
+        f.extend_from_slice(&out[out.len() - 16..]);
+        f
+    }
+
+    fn head(day: i64, covered: u32, nc: u32, wallets: u64, table: u64) -> Vec<u8> {
+        let mut h = Vec::new();
+        h.extend_from_slice(&day.to_le_bytes());
+        h.extend_from_slice(&covered.to_le_bytes());
+        h.extend_from_slice(&nc.to_le_bytes());
+        h.extend_from_slice(&wallets.to_le_bytes());
+        h.extend_from_slice(&table.to_le_bytes());
+        h.extend_from_slice(&[9; 16]);
+        h
+    }
+
+    #[test]
+    fn forged_sizes_and_ids_are_errors_never_panics_or_huge_allocations() -> Result<()> {
+        let records: Vec<(u32, u32)> = (0..100).map(|i| (i * 3, 1)).collect();
+        let (out, t) = written(&records, ALL_HOURS)?;
+        let hours = &out[out.len() - FOOTER - HOUR_TABLE..out.len() - FOOTER];
+        // More chunks than ids allow: refused before any allocation.
+        let mut f = out.clone();
+        let at = f.len() - FOOTER + 12;
+        f[at..at + 4].copy_from_slice(&(MAX_CHUNKS as u32 + 1).to_le_bytes());
+        let e = DayTables::parse(&f, f.len() as u64).unwrap_err();
+        assert!(format!("{e:#}").contains("chunk count"), "{e:#}");
+        // A chunk claimed longer than any chunk can be, hash recomputed.
+        let mut table = Vec::new();
+        table.extend_from_slice(&0u32.to_le_bytes());
+        table.extend_from_slice(&100u32.to_le_bytes());
+        table.extend_from_slice(&0u64.to_le_bytes());
+        table.extend_from_slice(&(MAX_CHUNK_BYTES + 1).to_le_bytes());
+        table.extend_from_slice(hours);
+        let mut big = vec![0u8; MAX_CHUNK_BYTES as usize + 1];
+        big.extend_from_slice(&table);
+        let h = head(20_000, ALL_HOURS, 1, 100, MAX_CHUNK_BYTES as u64 + 1);
+        big.extend_from_slice(&h);
+        big.extend_from_slice(&tables_hash(&table, &h));
+        big.extend_from_slice(&out[out.len() - 16..]);
+        let e = DayTables::parse(&big, big.len() as u64).unwrap_err();
+        assert!(format!("{e:#}").contains("chunk table"), "{e:#}");
+        // Ids past u32 (`first` u32::MAX - 1, then +2) and past u64 (a delta
+        // of u64::MAX; the chunk claims 3 records so that its 17 bytes fit
+        // the decoded size allowed): errors, never an overflow.
+        let chunk = |deltas: &[u64]| {
+            let mut raw = Vec::new();
+            for d in deltas {
+                put_uint(&mut raw, *d);
+                raw.extend_from_slice(&[1, 0, 0]);
+            }
+            raw
+        };
+        for (deltas, n) in [(vec![0, 2], 2u32), (vec![0, u64::MAX], 3)] {
+            let z = zstd::bulk::compress(&chunk(&deltas), 3)?;
+            let mut table = Vec::new();
+            table.extend_from_slice(&(u32::MAX - 1).to_le_bytes());
+            table.extend_from_slice(&n.to_le_bytes());
+            table.extend_from_slice(&0u64.to_le_bytes());
+            table.extend_from_slice(&(z.len() as u32).to_le_bytes());
+            table.extend_from_slice(hours);
+            let mut f = z.clone();
+            f.extend_from_slice(&table);
+            let h = head(20_000, ALL_HOURS, 1, n as u64, z.len() as u64);
+            f.extend_from_slice(&h);
+            f.extend_from_slice(&tables_hash(&table, &h));
+            f.extend_from_slice(&out[out.len() - 16..]);
+            let t = DayTables::parse(&f, f.len() as u64)?.unwrap();
+            assert_eq!(t.mask_in(0, &z, u32::MAX - 1)?, 1);
+            assert!(t.mask_in(0, &z, u32::MAX).is_err(), "{deltas:?}");
+        }
+        let raw = chunk(&[0, 1]);
+        // A chunk frame without its size (streaming): refused, never decoded
+        // with a window buffer of its choosing.
+        let mut e = zstd::stream::Encoder::new(Vec::new(), 3)?;
+        e.include_contentsize(false)?;
+        std::io::Write::write_all(&mut e, &raw)?;
+        let z = e.finish()?;
+        let mut t2 = t.clone();
+        t2.chunks = vec![(0, 2, 0, z.len() as u32)];
+        assert!(t2.mask_in(0, &z, 0).is_err());
+        Ok(())
+    }
+
+    /// xorshift64*: deterministic noise without a dependency.
+    struct Noise(u64);
+    impl Noise {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n.max(1) as u64) as usize
+        }
+    }
+
+    /// Every lookup a reader makes on `file` (`len` bytes, maybe a tail of
+    /// it): never a panic; an error, or the tables and masks of a file.
+    fn lookups(file: &[u8], len: u64, wallets: &[u32]) -> Option<(DayTables, Vec<Result<u32>>)> {
+        let t = match DayTables::parse(file, len) {
+            Ok(Ok(t)) => t,
+            Ok(Err(needed)) => {
+                assert!(
+                    needed <= len
+                        && needed <= (MAX_CHUNKS * CHUNK_ENTRY + HOUR_TABLE + FOOTER) as u64
+                );
+                return None;
+            }
+            Err(_) => return None,
+        };
+        assert!(t.chunks.len() <= MAX_CHUNKS);
+        assert!(t.chunks.iter().all(|c| c.3 <= MAX_CHUNK_BYTES));
+        let base = len - file.len() as u64;
+        let masks = wallets
+            .iter()
+            .map(|&w| {
+                let Some((k, off, l)) = t.chunk_of(w) else {
+                    return Ok(0);
+                };
+                let (a, b) = (off.checked_sub(base), (off + l as u64).checked_sub(base));
+                let (Some(a), Some(b)) = (a, b) else {
+                    bail!("chunk before the tail");
+                };
+                t.mask_in(k, &file[a as usize..b as usize], w)
+            })
+            .collect();
+        Some((t, masks))
+    }
+
+    #[test]
+    fn fuzzed_files_never_panic_and_unforged_ones_never_give_a_wrong_mask() -> Result<()> {
+        let mut rng = Noise(0x9e37_79b9_7f4a_7c15);
+        let records: Vec<(u32, u32)> = (0..5000u32)
+            .map(|i| {
+                (
+                    i * 5 + (i / 700) * 9000,
+                    (i.wrapping_mul(2_654_435_761) & ALL_HOURS) | 1,
+                )
+            })
+            .collect();
+        let (out, t) = written(&records, ALL_HOURS)?;
+        let len = out.len() as u64;
+        let truth: BTreeMap<u32, u32> = records.iter().copied().collect();
+        let probe: Vec<u32> = (0..12)
+            .map(|i| {
+                if i % 2 == 0 {
+                    records[rng.below(records.len())].0
+                } else {
+                    rng.next() as u32 % 60_000
+                }
+            })
+            .collect();
+        let right = |w: &u32, m: &Result<u32>| {
+            m.as_ref()
+                .map_or(true, |m| *m == truth.get(w).copied().unwrap_or(0))
+        };
+        // Truncated files and every tail size.
+        // Every cut within the tables, one in 13 in the chunks.
+        let cuts = (0..out.len()).filter(|&c| c as u64 >= t.table || c % 13 == 0);
+        for cut in cuts {
+            lookups(&out[..cut], cut as u64, &probe);
+            if let Some((_, masks)) = lookups(&out[cut..], len, &probe) {
+                assert!(
+                    probe.iter().zip(&masks).all(|(w, m)| right(w, m)),
+                    "tail from {cut}"
+                );
+            }
+        }
+        // Single bit flips anywhere: an error or the right mask.
+        for _ in 0..1500 {
+            let mut f = out.clone();
+            let at = rng.below(f.len());
+            f[at] ^= 1 << rng.below(8);
+            if let Some((_, masks)) = lookups(&f, len, &probe) {
+                assert!(
+                    probe.iter().zip(&masks).all(|(w, m)| right(w, m)),
+                    "bit flip at {at}"
+                );
+            }
+        }
+        // Forged tables (random entries, hash recomputed): no panic.
+        let nc = t.chunks.len();
+        let table = out[t.table as usize..out.len() - FOOTER].to_vec();
+        for _ in 0..1500 {
+            let mut tb = table.clone();
+            for _ in 0..1 + rng.below(4) {
+                let at = rng.below(tb.len());
+                tb[at] = rng.next() as u8;
+            }
+            let mut h = out[out.len() - FOOTER..out.len() - 32].to_vec();
+            if rng.below(4) == 0 {
+                let at = rng.below(32);
+                h[at] = rng.next() as u8;
+            }
+            let f = forge(&out, &t, &tb, &h);
+            lookups(&f, f.len() as u64, &probe);
+            let _ = nc;
+        }
+        // Random files, half of them ending like an index.
+        for _ in 0..1500 {
+            let mut f: Vec<u8> = (0..rng.below(3000)).map(|_| rng.next() as u8).collect();
+            if rng.below(2) == 0 && f.len() >= FOOTER {
+                let n = f.len();
+                f[n - 16..n - 12].copy_from_slice(&VERSION.to_le_bytes());
+                f[n - 8..n - 4].copy_from_slice(MAGIC);
+            }
+            lookups(&f, f.len() as u64, &probe);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_days_lock_waits_for_its_holder_and_is_released_when_it_goes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        // No `days/`: no index, nothing to lock, nothing created.
+        assert!(lock_days(d)?.is_none());
+        invalidate(d, 480_000);
+        assert!(!d.join(DIR).exists());
+        let p = path(d, 20_000);
+        fs::create_dir_all(p.parent().unwrap())?;
+        fs::write(&p, b"index")?;
+        let held = lock_days(d)?.unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                invalidate(d, 20_000 * 24 + 5);
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(
+                !done.load(std::sync::atomic::Ordering::SeqCst),
+                "waits for the holder"
+            );
+            assert!(p.exists());
+            // A holder that goes (or dies: the kernel closes its file).
+            drop(held);
+        });
+        assert!(done.into_inner() && !p.exists());
+        // Leftovers of an interrupted build (older than an hour) are swept.
+        let ddir = p.parent().unwrap();
+        let old = ddir.join("wallets.idx.1-2.tmp");
+        fs::write(&old, b"partial")?;
+        File::options()
+            .write(true)
+            .open(&old)?
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(7200))?;
+        let fresh = ddir.join("wallets.idx.3-4.tmp");
+        fs::write(&fresh, b"in flight")?;
+        sweep_temps(ddir);
+        assert!(!old.exists() && fresh.exists());
+        assert!(d.join(DIR).join(LOCK).exists(), "the lock file stays");
         Ok(())
     }
 

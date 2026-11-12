@@ -919,6 +919,9 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
         db.execute_batch(SCHEMA)?;
     }
     migrate_index(&db)?;
+    // Stores made before store ids get one (the per-day wallet indexes
+    // record it).
+    db.execute_batch(token_history::thp2::STORE_ID)?;
     db.execute_batch(LIVE_SCHEMA)?;
     db.execute_batch(TOKEN_DAYS_DAY_INDEX)?;
     // Rollback journal: a write that spills its cache takes the exclusive lock
@@ -2757,7 +2760,7 @@ mod storage_v2_tests {
         assert!(!step(&mut seen)?, "current");
         assert!(!step(&mut seen)?, "checked once for these revisions");
         assert!(!step(&mut seen)?);
-        let current = || days::is_current(d, day, &days::day_rows(&db, day).unwrap());
+        let current = || days::is_current(d, &db, day, &days::day_rows(&db, day).unwrap());
         assert!(current());
         // Its content: the wallets of each hour's `wallets.t2`.
         let s = Store::open(d)?;

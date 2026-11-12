@@ -350,7 +350,7 @@ fn stress_builds_against_same_revision_reseals() -> Result<()> {
                 db.busy_timeout(Duration::from_secs(60)).unwrap();
                 while !stop.load(SeqCst) {
                     let rows = wallet_days::day_rows(&db, DAY).unwrap();
-                    if wallet_days::is_current(&dir, DAY, &rows) {
+                    if wallet_days::is_current(&dir, &db, DAY, &rows) {
                         std::thread::sleep(Duration::from_millis(1));
                         continue;
                     }

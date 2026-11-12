@@ -31,7 +31,39 @@ CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE hours(hour INTEGER PRIMARY KEY, name TEXT NOT NULL, rows INTEGER NOT NULL, blocks INTEGER NOT NULL, data_bytes INTEGER NOT NULL, sig_bytes INTEGER NOT NULL, receipt TEXT NOT NULL, blocks_file TEXT NOT NULL DEFAULT 'blocks.t2');
 CREATE TABLE blocks(hour INTEGER NOT NULL, id INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, rows INTEGER NOT NULL, row_start INTEGER NOT NULL, PRIMARY KEY(hour,id)) WITHOUT ROWID;
 CREATE TABLE keys(addr BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;
-CREATE TABLE token_days(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;";
+CREATE TABLE token_days(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
+INSERT OR IGNORE INTO meta(key,value) VALUES('store_id', lower(hex(randomblob(16))));";
+/// Gives the store its id ([`store_id`]) unless it has one. Part of
+/// [`SCHEMA`] (a new store gets one with its index); applied again by every
+/// read-write open (`history2`), so that a store made before the id existed
+/// gets one at the collector's next start.
+pub const STORE_ID: &str =
+    "INSERT OR IGNORE INTO meta(key,value) VALUES('store_id', lower(hex(randomblob(16))))";
+
+/// The id of the store (`meta` row `store_id`: 16 random bytes, made once
+/// with the store, kept by copies of `index.sqlite`; a store rebuilt from
+/// the same archives gets another). Wallet ids are offsets in the store's
+/// `addrs.bin`, which only grows: they keep their meaning exactly as long as
+/// the store keeps its id. Derived files that hold wallet ids (the per-day
+/// wallet indexes) record it, and are ignored by a store of another id.
+/// `None`: no id yet (or unreadable).
+pub fn store_id(db: &Connection) -> Option<[u8; 16]> {
+    let hex: String = db
+        .query_row("SELECT value FROM meta WHERE key='store_id'", [], |r| {
+            r.get(0)
+        })
+        .ok()?;
+    let b = hex.as_bytes();
+    if b.len() != 32 {
+        return None;
+    }
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut id = [0u8; 16];
+    for (i, v) in id.iter_mut().enumerate() {
+        *v = digit(b[2 * i])? << 4 | digit(b[2 * i + 1])?;
+    }
+    Some(id)
+}
 /// `token_days` rows: one per (mint, day, hour of day) since index version 1,
 /// so that sealing an hour inserts its rows instead of rewriting the day's.
 /// `hod = -1`: a whole day written by index version 0. Readers merge a day's

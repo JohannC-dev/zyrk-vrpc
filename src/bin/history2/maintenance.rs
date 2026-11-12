@@ -918,7 +918,7 @@ pub fn wallet_days_step(dir: &Path, db: &Connection, seen: &mut DaysSeen) -> Res
         {
             continue;
         }
-        if wallet_days::is_current(dir, day, &rows) {
+        if wallet_days::is_current(dir, db, day, &rows) {
             seen.0.insert(day, (key, ino, now));
             continue;
         }
@@ -1025,6 +1025,12 @@ pub fn build_wallet_days(dir: &Path, a: &Args) -> Result<()> {
     let partial = a.0.iter().any(|x| x == "--partial");
     let db =
         Connection::open_with_flags(dir.join("index.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if token_history::thp2::store_id(&db).is_none() {
+        // A store made before store ids: given one (one short write).
+        let rw = Connection::open(dir.join("index.sqlite"))?;
+        rw.busy_timeout(std::time::Duration::from_secs(60))?;
+        rw.execute_batch(token_history::thp2::STORE_ID)?;
+    }
     let mut days: Vec<i64> = db
         .prepare("SELECT DISTINCT hour/24 FROM hours WHERE hour >= 0 ORDER BY 1 DESC")?
         .query_map([], |r| r.get(0))?
@@ -1054,7 +1060,7 @@ pub fn build_wallet_days(dir: &Path, a: &Args) -> Result<()> {
                     let r = (|| -> Result<Option<std::result::Result<wallet_days::Built, wallet_days::Skipped>>> {
                         if !force {
                             let rows = wallet_days::day_rows(&db, day)?;
-                            if wallet_days::is_current(dir, day, &rows) {
+                            if wallet_days::is_current(dir, &db, day, &rows) {
                                 return Ok(None);
                             }
                         }
