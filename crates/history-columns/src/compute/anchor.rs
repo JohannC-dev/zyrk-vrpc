@@ -158,7 +158,10 @@ fn reach(p: &CPlan) -> (i64, i64) {
                     back = back.max(-offset_ms);
                     ahead = ahead.max(offset_ms + within_ms);
                 } else {
-                    back = back.max(within_ms - offset_ms);
+                    // A positive offset looks from the anchor on: no history.
+                    if offset_ms < 0 {
+                        back = back.max(within_ms - offset_ms);
+                    }
                     ahead = ahead.max(offset_ms + 1);
                 }
             }
