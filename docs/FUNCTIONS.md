@@ -1699,11 +1699,16 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   | taille d'une heure exportée | 64 Mio | `FUNRUN_EXPORT_MAX_MB` |
   | durée d'une lecture avant curseur | 8 s | `FUNRUN_EXPORT_READ_MS` |
 
-- **Reprises.** Un `429` est attendu (`Retry-After`) ; un quota du jour ou le
-  budget d'export arrête l'export avec un message clair (relancez plus tard :
-  il reprend), et `--rpm` limite le rythme. Un `503` est réessayé quelques
+- **Reprises.** Un `429` est attendu (`Retry-After`), un peu plus longtemps à
+  chaque `429` de suite (1 s, 2 s, 4 s… 30 s) : au plus 12 essais et
+  `maxWaitMs` (5 min) d'attente pour une même requête, puis le CLI s'arrête
+  (« The server answered 429 N times in a row… ») ; chaque essai compte une
+  requête. Un quota du jour ou le budget d'export arrête l'export avec un
+  message clair (relancez plus tard : il reprend), et `--rpm` limite le
+  rythme. Un `502`/`503`/`504` ou une erreur réseau est réessayé jusqu'à 8
   fois, sauf `history_timeout` (une heure a pris toute une requête : le CLI
-  s'arrête au lieu de répéter). Chaque heure est vérifiée (somme de contrôle
+  s'arrête au lieu de répéter) ; un autre `5xx` (`500` : erreur du serveur
+  pour cette requête, qui se répéterait) une fois seulement. Chaque heure est vérifiée (somme de contrôle
   zstd), écrite, puis notée dans `read.json` avec son SHA-256 : une coupure ne
   perd rien et ne duplique rien ; les fichiers temporaires d'un arrêt brutal
   sont supprimés au lancement suivant.
@@ -1725,6 +1730,15 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   | `GET /v1/functions/info/{mint}` | `ctx.data.tokenInfo(mint)` |
   | `GET /v1/functions/volume/search?…` | une page de `ctx.data.volumeSearch(params)` (paramètres tels quels, le CLI suit `nextCursor` comme le sandbox) |
 
+  La passerelle transmet la requête telle que le client l'a envoyée
+  (`conn.query_string`, comme pour le stockage), sur ces routes comme sur
+  `history/…`, les lectures d'exécutions (`waitMs` retiré seul quand la
+  lecture n'est pas tenue) et toutes les autres routes des fonctions : jamais
+  décodée puis réencodée (Phoenix décode `a[b]=1` en table et `x[]=1` en
+  liste, que le client HTTP ne savait pas réencoder : 500, funrun jamais
+  appelé, requête comptée). Seuls les octets qu'une URL ne peut pas porter et
+  un `%` qui n'ouvre pas d'échappement sont encodés (`%7B`, `%25`).
+
   funrun (`/v1/totals/…`, `/v1/info/…`, `/v1/volume/search`) appelle le même
   `HistoryReader` que les natives du sandbox, sur le lecteur de l'export
   (même dossier THP2, même index des heures ouvertes), et renvoie son JSON
@@ -1741,13 +1755,53 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   Kio). Côté funrun, comme une heure exportée : budget d'export du jour
   (octets JSON et temps de lecture), une lecture à la fois par compte
   (`export_busy`), mesures `exportRequests`/`exportBytes`/`exportReadMs`.
+  La mesure est notée par la lecture elle-même, à sa fin : une lecture que la
+  requête a abandonnée (`history_timeout`, 15 s) est comptée quand même (avant
+  ce correctif, ni elle ni une heure exportée ne l'étaient). La boucle qui
+  résout l'adresse de chaque mint d'une recherche, après la borne de travail
+  (`query_work_limit`), n'est pas bornée : la borner changerait les réponses
+  du sandbox et de l'API (une recherche qui réussit en un peu plus de 5 s
+  échouerait), elle reste donc telle quelle. Sans `FUNRUN_LIVE_INDEX_DIR`,
+  funrun l'écrit au démarrage : les exports et ces routes n'ont alors pas les
+  heures ouvertes que les fonctions lisent.
   Un serveur qui n'a pas encore ces routes répond 404 : le CLI s'arrête avec
   « This server does not export … yet (it answered 404): it must be upgraded
   first », sans essayer d'autre route.
+- **Erreurs enregistrées.** Une erreur que le lecteur répond pour les
+  arguments de l'appel (400 : `invalid_window`, `invalid_parameter`,
+  `invalid_limit`, `invalid_amount`, `invalid_cursor`,
+  `usd_volume_unavailable`, `partial_coverage`, `query_work_limit`) est la
+  réponse de l'appel à ce moment : elle est enregistrée dans
+  `data/errors/totals/…`, `data/errors/info/…` ou `data/errors/volume/<sha>.json`
+  (`{ error: { kind, code, message }, retryAfterMs? }`, et `params` pour une
+  page ; une page en erreur termine la recherche, comme dans le sandbox). Le
+  même appel en local lève alors la même erreur que le sandbox (`Error` avec
+  `code`, même message, `retryAfterMs` s'il y en a un ; non rattrapée,
+  l'exécution échoue avec ce code et le même `kind`). Le CLI l'écrit
+  (`warning: tokenTotals answered query_work_limit: saved as its answer…`)
+  et sort avec le code 0 : le dossier contient ce que la fonction déployée
+  aurait reçu. `query_work_limit` dépend aussi de la charge du serveur près
+  de sa limite : relancer l'export peut donner une réponse. Ne sont jamais
+  enregistrés : les pannes (503 `history_preparing`, `storage_busy`,
+  `history_unavailable`, `history_timeout`, réessayées ou signalées), les
+  limites de l'export (429) et les refus (401, 403, 404, un autre 400 :
+  le CLI sort avec le code 1, rien n'est écrit). Une réponse réussie
+  remplace l'erreur enregistrée, et inversement. Les fichiers des réponses
+  réussies ne changent pas : une version plus ancienne du SDK les lit
+  toujours, et ne lit pas `errors/` (pour elle, l'appel n'a pas été
+  exporté).
 - `data/info/<mint>.json` (écrit par `--totals`) est ce que `tokenInfo` rend
-  en local. Un export plus ancien n'a que `data/totals/` : `tokenInfo` en est
-  alors tiré comme le fait le service par défaut (`known`,
-  `sinceCreation.createdMs`, `creation`, `metadata`).
+  en local. Un export plus ancien n'a que `data/totals/` : `tokenInfo` échoue
+  alors en local (`local_data_missing`, « No exported info for <mint>
+  (exports by older versions saved only its totals): zyrk export --totals
+  <mint> »). Il n'est pas tiré des totaux : le service calcule `known`,
+  `createdMs` et `creation` autrement (sa propre fonction `info`, pas les
+  totaux). Avant cette version, ce `tokenInfo`
+  local répondait avec `createdMs: null` et un `known` différent du service.
+- **Heures ouvertes.** Des totaux ou une page de recherche exportés pendant
+  qu'une heure était encore ouverte (`coverage.unsealed`, ou
+  `coverage.liveUntilMs`) donnent en local un avertissement, comme les heures
+  exportées : le service répond peut-être autrement maintenant.
 
 **Format.** `data/reads/<lecture>/<heure>.zhb` : un fichier par heure, en
 colonnes, compressé avec zstd (comme les fichiers THP2). Après un en-tête JSON
