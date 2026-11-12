@@ -127,6 +127,27 @@ pub mod test_hooks {
             }
         }
     }
+
+    static BLOCKS_SET: AtomicBool = AtomicBool::new(false);
+    static BLOCKS_HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+
+    /// Like [`set_before_open`], called on a wallet hour read the per-hour
+    /// way, between its `hours` row and its block locations (two read
+    /// transactions).
+    pub fn set_before_blocks(hook: Option<Hook>) {
+        let mut h = BLOCKS_HOOK.lock().unwrap_or_else(|e| e.into_inner());
+        BLOCKS_SET.store(hook.is_some(), Relaxed);
+        *h = hook;
+    }
+
+    pub(crate) fn before_blocks(dir: &Path, hour: i64) {
+        if BLOCKS_SET.load(Relaxed) {
+            let hook = BLOCKS_HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(hook) = hook {
+                hook(dir, hour);
+            }
+        }
+    }
 }
 
 /// Where the open live hours come from.

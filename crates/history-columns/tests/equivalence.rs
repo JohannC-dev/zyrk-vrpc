@@ -840,6 +840,53 @@ fn an_index_changed_between_the_plan_and_the_opened_files_is_read_as_changed() -
     Ok(())
 }
 
+/// A wallet hour read the per-hour way whose hour is removed (`remove-hours`
+/// of a repair: rows gone, files left) between its `hours` row and its
+/// block locations (two read transactions): read again, as gone; never an
+/// error (it was `history_unavailable`: "Query returned no rows").
+#[test]
+fn an_hour_removed_between_its_row_and_its_blocks_is_read_again() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let built = build(&sealed_hours(), 7, 64)?;
+    let dir = built.dir.path().to_owned();
+    let r = request(
+        &Scope::Wallet(alice()),
+        SideFilter::Any,
+        H0 * H,
+        (H0 + 3) * H,
+        true,
+        true,
+    );
+    let before = batches(
+        &ColumnsReader::open(&dir, Live::Off)?.with_options(per_hour()),
+        r.clone(),
+    )
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    assert!(before.iter().any(|b| b.hour == H0 + 1 && b.len > 0));
+    let fired = Arc::new(AtomicUsize::new(0));
+    let (d, f) = (dir.clone(), fired.clone());
+    history_columns::test_hooks::set_before_blocks(Some(Arc::new(move |at, hour| {
+        if at == d && hour == H0 + 1 && f.fetch_add(1, SeqCst) == 0 {
+            let db = rusqlite::Connection::open(at.join("index.sqlite")).unwrap();
+            db.execute("DELETE FROM blocks WHERE hour=?1", [hour]).unwrap();
+            db.execute("DELETE FROM hours WHERE hour=?1", [hour]).unwrap();
+        }
+    })));
+    let raced = exact(batches(
+        &ColumnsReader::open(&dir, Live::Off)?.with_options(per_hour()),
+        r.clone(),
+    ));
+    history_columns::test_hooks::set_before_blocks(None);
+    assert_eq!(fired.load(SeqCst), 1, "the hour was removed mid-read");
+    assert!(raced.is_ok(), "{:?}", raced.err());
+    // The read planned the hour while stored: it is read as no longer stored
+    // (as `sealed::hour` reads an hour removed since the plan), the others
+    // byte for byte as before.
+    let want: Vec<HourBatch> = before.into_iter().filter(|b| b.hour != H0 + 1).collect();
+    assert_eq!(raced, exact(Ok(want)));
+    Ok(())
+}
+
 // ---------- per-day wallet indexes (`days/<day>/wallets.idx`) ----------
 
 /// A complete day: hours `DAY * 24 ..` (24), with hours of the day before

@@ -586,8 +586,11 @@ fn open_files(dir: &Path, t: &Target, row: &HourRow) -> Result<Option<(File, Opt
     Ok(open("sigs.bin")?.map(|s| (blocks, Some(s))))
 }
 
-/// Locations of blocks `ids` of an hour, in one read transaction.
-fn block_locs(db: &Connection, hour: i64, ids: &[u32]) -> Result<Vec<BlockLoc>> {
+/// Locations of blocks `ids` of an hour, in one read transaction. `None`
+/// when a block has no row: the hour row was read in another transaction,
+/// and the hour was removed (or sealed again) since; the caller reads the
+/// hour again (an error here was a `history_unavailable` under a repair).
+fn block_locs(db: &Connection, hour: i64, ids: &[u32]) -> Result<Option<Vec<BlockLoc>>> {
     let tx = db.unchecked_transaction()?;
     let mut out = Vec::with_capacity(ids.len());
     {
@@ -595,19 +598,25 @@ fn block_locs(db: &Connection, hour: i64, ids: &[u32]) -> Result<Vec<BlockLoc>> 
             "SELECT offset,length,rows,row_start FROM blocks WHERE hour=?1 AND id=?2",
         )?;
         for &id in ids {
-            out.push(st.query_row(params![hour, id], |r| {
-                Ok(BlockLoc {
-                    id,
-                    offset: r.get(0)?,
-                    length: r.get(1)?,
-                    rows: r.get(2)?,
-                    row_start: r.get(3)?,
+            let loc = st
+                .query_row(params![hour, id], |r| {
+                    Ok(BlockLoc {
+                        id,
+                        offset: r.get(0)?,
+                        length: r.get(1)?,
+                        rows: r.get(2)?,
+                        row_start: r.get(3)?,
+                    })
                 })
-            })?);
+                .optional()?;
+            let Some(loc) = loc else {
+                return Ok(None);
+            };
+            out.push(loc);
         }
     }
     tx.commit()?;
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// [`block_locs`] in one statement (`ids` sorted): `None` when a block has
@@ -743,7 +752,14 @@ fn wallet_hour(
                 Some(locs) => locs,
                 None => continue,
             },
-            (true, None) => block_locs(&c.store.db, hour, &ids)?,
+            // Read in another transaction than the row: changed since, read again.
+            (true, None) => match {
+                crate::test_hooks::before_blocks(dir, hour);
+                block_locs(&c.store.db, hour, &ids)?
+            } {
+                Some(locs) => locs,
+                None => continue,
+            },
         };
         crate::test_hooks::before_open(dir, hour);
         let Some((blocks_file, sigs)) = open_files(dir, t, &row)? else {
