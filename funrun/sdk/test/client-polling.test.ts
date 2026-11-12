@@ -219,8 +219,15 @@ beforeEach(() => {
   globalThis.fetch = stub;
 });
 
+/**
+ * A client that keeps asking (a regression: "any answer is progress") is
+ * stopped here, its wait failed, instead of the suite running on.
+ */
+const MAX_REQUESTS = 20_000;
 const stub = (async (input: string | URL, init?: RequestInit) => {
   requests++;
+  if (requests > MAX_REQUESTS)
+    throw new Error(`more than ${MAX_REQUESTS} requests in one test call`);
   const url = new URL(String(input));
   const path = url.pathname;
   const line = `${init?.method ?? "GET"} ${path}${url.search}`;
@@ -286,6 +293,8 @@ const flush = async () => {
   for (let i = 0; i < 8; i++) await new Promise((r) => realImmediate(r));
 };
 
+/** No scenario lasts longer (fake time): beyond, the test fails. */
+const MAX_VIRTUAL_MS = 2 * 3_600_000;
 /** Runs `call` to the end, moving the fake clock 10 ms at a time. */
 const drive = async <T>(call: () => Promise<T>) => {
   let settled: { ok: true; value: T } | { ok: false; error: unknown } | null =
@@ -296,6 +305,8 @@ const drive = async <T>(call: () => Promise<T>) => {
   );
   await flush();
   while (settled === null) {
+    if (Date.now() - t0 > MAX_VIRTUAL_MS)
+      throw new Error(`still waiting after ${MAX_VIRTUAL_MS} ms (fake time)`);
     mock.timers.tick(10);
     await flush();
   }
