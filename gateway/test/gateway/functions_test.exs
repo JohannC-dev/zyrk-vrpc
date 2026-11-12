@@ -58,6 +58,34 @@ defmodule Gateway.FunctionsTest do
     assert Jason.decode!(allowed.resp_body) == %{"enabled" => true}
   end
 
+  test "the account endpoint follows the account's keys" do
+    other = "0123012301230123"
+
+    second = %{
+      hd(snapshot(false))
+      | "keyId" => other,
+        "hash" => Keys.hash(other),
+        "functionsEnabled" => true
+    }
+
+    opts = GatewayWeb.Router.init([])
+
+    enabled = fn account ->
+      conn(:get, "/internal/functions/accounts/" <> account)
+      |> put_req_header("authorization", "Bearer " <> @token)
+      |> GatewayWeb.Router.call(opts)
+      |> Map.fetch!(:resp_body)
+      |> Jason.decode!()
+    end
+
+    # Enabled through its second key only, then not at all.
+    Keys.put_all(snapshot(false) ++ [second])
+    assert enabled.("account1") == %{"enabled" => true}
+    assert enabled.("another") == %{"enabled" => false}
+    Keys.put_all(snapshot(false))
+    assert enabled.("account1") == %{"enabled" => false}
+  end
+
   test "public proxy replaces caller account and authorization headers" do
     Application.put_env(:gateway, :functions_req_options,
       plug: fn req ->

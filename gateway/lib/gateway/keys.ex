@@ -73,6 +73,22 @@ defmodule Gateway.Keys do
           )
 
     :ets.insert(@table, entries)
+
+    # Accounts with Functions: `functions_enabled/2` is a lookup, not a scan.
+    enabled =
+      MapSet.new(
+        for k <- keys,
+            k.functions_enabled == true and k.status == "active" and
+              k.account_status == "active",
+            do: k.account_id
+      )
+
+    :ets.insert(@table, for(account <- enabled, do: {{:functions, account}, true}))
+
+    for {{:functions, account}, _} <- :ets.match_object(@table, {{:functions, :_}, :_}),
+        not MapSet.member?(enabled, account),
+        do: :ets.delete(@table, {:functions, account})
+
     :ets.insert(@table, {:synced_at, now_ms})
     if pid = Process.whereis(__MODULE__), do: send(pid, {:snapshot, now_ms})
     :ok
@@ -119,13 +135,7 @@ defmodule Gateway.Keys do
     max = Application.get_env(:gateway, :key_max_staleness_ms, 300_000)
 
     if fresh?(now_ms, max) do
-      enabled =
-        Enum.any?(:ets.match_object(@table, {{:key, :_}, :_}), fn {_, key} ->
-          key.account_id == account_id and key.functions_enabled == true and
-            key.status == "active" and key.account_status == "active"
-        end)
-
-      {:ok, enabled}
+      {:ok, :ets.member(@table, {:functions, account_id})}
     else
       {:error, :auth_unavailable}
     end
