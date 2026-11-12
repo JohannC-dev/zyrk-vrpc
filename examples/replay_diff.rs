@@ -83,13 +83,14 @@ fn page(dir: &Path, p: &token_history::serve::query::Params) -> Result<Value> {
     }
 }
 
-/// Mints of `hour` with the most postings, from the token rows.
+/// Mints with the most postings in `hour`'s token rows (or its day's, for a
+/// whole-day row).
 fn busiest(s: &Store, hour: i64, n: usize) -> Result<Vec<String>> {
     let layout = TokenLayout::of(&s.db)?;
     let ids: Vec<u32> = s
         .db
         .prepare(&format!(
-            "SELECT mint FROM {} WHERE day=?1 AND hod=?2 ORDER BY length(blocks) DESC, mint LIMIT ?3",
+            "SELECT mint FROM {} WHERE day=?1 AND hod IN (-1, ?2) ORDER BY length(blocks) DESC, mint LIMIT ?3",
             layout.blocks()
         ))?
         .query_map(
@@ -155,6 +156,7 @@ fn generate(dir: &Path, n: usize, seed: u64) -> Result<()> {
             };
             set.insert(pool[i as usize].clone());
         }
+        anyhow::ensure!(set.len() == k, "{} tokens found for hour {h}", set.len());
         Ok(set.into_iter().collect::<Vec<_>>().join(","))
     };
     let limit = |rng: &mut Rng| match rng.below(3) {
@@ -162,7 +164,9 @@ fn generate(dir: &Path, n: usize, seed: u64) -> Result<()> {
         1 => 1 + rng.below(100),
         _ => 1 + rng.below(1000),
     };
-    let hundred = busiest(&s, (heavy.0 + heavy.1) / 2, 100)?.join(",");
+    let hundred = busiest(&s, (heavy.0 + heavy.1) / 2, 100)?;
+    anyhow::ensure!(hundred.len() == 100, "100 tokens");
+    let hundred = hundred.join(",");
     let mut out = Vec::new();
     // Every token, and the tokens of the rows outside their hour, at the
     // edges of those rows' hours.
