@@ -41,9 +41,12 @@ use token_history::{
 };
 
 mod ahead;
+mod allhours;
 mod b58;
 mod batch;
+pub mod compute;
 mod days;
+pub mod derived;
 pub mod export;
 mod flat;
 mod hint;
@@ -1060,6 +1063,14 @@ impl HistoryReader for ColumnsReader {
             None => query::token_info(&mut s, mint),
         }
         .map_err(read_error)
+    }
+
+    fn compute(
+        &self,
+        plans: &[funrun_proto::compute::Plan],
+        control: &funrun_proto::compute::Control<'_>,
+    ) -> Result<Vec<funrun_proto::compute::ComputeResult>, ReadError> {
+        self.compute_plans(plans, control)
     }
 
     fn volume_search(&self, params: &[(String, String)]) -> Result<Value, ReadError> {

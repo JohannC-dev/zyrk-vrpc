@@ -1,0 +1,235 @@
+//! `thp2-derived`: the pre-decoded columns of sealed hours
+//! (`history_columns::derived`, `hours/<name>/cols.t2`), read by
+//! `ctx.compute` instead of the hours' blocks.
+//!
+//! ```text
+//! thp2-derived fill DIR [--max-hours N] [--oldest-first] [--loop SECS]
+//! thp2-derived build DIR --hours NAME,... [--force]
+//! thp2-derived status DIR [--verbose]
+//! thp2-derived verify DIR [--hours NAME,...] [--sample N]
+//! ```
+//!
+//! - `fill`: writes the file of every sealed hour without a current one,
+//!   newest first (the hour the collector just sealed, then the backlog),
+//!   at most `--max-hours` per pass; with `--loop`, a pass every SECS. The
+//!   collector (`history2 live`) starts `fill DIR --max-hours 6` when it has
+//!   nothing to seal: new hours get their file within a minute of their
+//!   seal, existing ones are backfilled a few at a time. Low CPU and I/O
+//!   priority (nice 19, idle I/O class), one thread, about 150 MB.
+//! - `build`: those hours (`--force`: even when current).
+//! - `status`: files current, missing, stale or corrupt, and their bytes
+//!   (JSON on stdout). Like `fill`, it reads only each file's footer: a
+//!   file whose chunks went bad after it was written is seen by `verify`
+//!   and `build` (every CRC), and by readers, which read that hour from
+//!   its blocks.
+//! - `verify`: reads hours from their blocks and compares with their files
+//!   (all, or `--sample N` hours drawn evenly); exit status 1 on a
+//!   difference.
+//!
+//! Safe beside the collector and readers: reads the index in short
+//! transactions, writes `cols.build.t2` then renames it only if the hour
+//! still has the revision and seal id it was read at (checked before and
+//! after). A file that went stale meanwhile is never used: readers check
+//! the same things.
+use anyhow::{Context, Result, bail};
+use history_columns::derived::{Builder, Built, Unusable, Verified};
+use serde_json::json;
+use std::path::Path;
+use std::time::Instant;
+use token_history::thp2::{hour_id, hour_name};
+
+const HOUR_MS: i64 = 3_600_000;
+
+fn lower_priority() {
+    // SAFETY: plain syscalls on the calling thread, no memory passed.
+    unsafe {
+        let tid = libc::syscall(libc::SYS_gettid) as libc::id_t;
+        libc::setpriority(libc::PRIO_PROCESS, tid, 19);
+        // IOPRIO_WHO_PROCESS = 1, IOPRIO_CLASS_IDLE = 3 << 13.
+        libc::syscall(libc::SYS_ioprio_set, 1, tid, 3 << 13);
+    }
+}
+
+fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter()
+        .position(|a| a == name)
+        .and_then(|i| args.get(i + 1))
+        .map(String::as_str)
+}
+fn num(args: &[String], name: &str, default: u64) -> Result<u64> {
+    opt(args, name).map_or(Ok(default), |v| {
+        v.parse().with_context(|| format!("{name} {v}"))
+    })
+}
+fn flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|a| a == name)
+}
+fn hours_of(args: &[String]) -> Result<Option<Vec<i64>>> {
+    opt(args, "--hours")
+        .map(|v| v.split(',').map(hour_id).collect::<Result<Vec<_>>>())
+        .transpose()
+}
+
+fn fill(dir: &Path, args: &[String]) -> Result<()> {
+    lower_priority();
+    let max = num(args, "--max-hours", u64::MAX)?;
+    let oldest = flag(args, "--oldest-first");
+    let every = opt(args, "--loop").map(str::parse::<u64>).transpose()?;
+    loop {
+        let t = Instant::now();
+        let mut b = Builder::open(dir)?;
+        let mut hours = b.hours()?;
+        if oldest {
+            hours.reverse();
+        }
+        let (mut built, mut current, mut failed, mut bytes) = (0u64, 0u64, 0u64, 0u64);
+        for h in hours {
+            if built >= max {
+                break;
+            }
+            if matches!(b.status(h)?, Some(Ok(()))) {
+                current += 1;
+                continue;
+            }
+            let t0 = Instant::now();
+            match b.build(h, false) {
+                Ok(Built::Written(st)) => {
+                    built += 1;
+                    bytes += st.bytes;
+                    eprintln!(
+                        "{}",
+                        json!({"derived": hour_name(h * HOUR_MS), "trades": st.trades, "bytes": st.bytes,
+                            "duplicates": st.duplicates, "seconds": t0.elapsed().as_secs_f64()})
+                    );
+                }
+                Ok(Built::Current) => current += 1,
+                Ok(Built::Skipped(why)) => {
+                    eprintln!(
+                        "{}",
+                        json!({"derived_skipped": hour_name(h * HOUR_MS), "why": why})
+                    )
+                }
+                Err(e) => {
+                    failed += 1;
+                    eprintln!(
+                        "{}",
+                        json!({"derived_error": hour_name(h * HOUR_MS), "error": format!("{e:#}")})
+                    );
+                }
+            }
+        }
+        println!(
+            "{}",
+            json!({"derived_fill": {"built": built, "current": current, "failed": failed,
+                "bytes": bytes, "seconds": t.elapsed().as_secs_f64()}})
+        );
+        match every {
+            Some(s) => std::thread::sleep(std::time::Duration::from_secs(s.max(1))),
+            None => return Ok(()),
+        }
+    }
+}
+
+fn build(dir: &Path, args: &[String]) -> Result<()> {
+    let hours = hours_of(args)?.context("--hours NAME,... is required")?;
+    let force = flag(args, "--force");
+    let mut b = Builder::open(dir)?;
+    for h in hours {
+        let t = Instant::now();
+        let r = b.build(h, force)?;
+        println!(
+            "{}",
+            json!({"hour": hour_name(h * HOUR_MS), "result": r, "seconds": t.elapsed().as_secs_f64()})
+        );
+    }
+    Ok(())
+}
+
+fn status(dir: &Path, args: &[String]) -> Result<()> {
+    let verbose = flag(args, "--verbose");
+    let b = Builder::open(dir)?;
+    let (mut current, mut missing, mut stale, mut corrupt, mut bytes) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
+    let hours = b.hours()?;
+    for &h in &hours {
+        let Some(st) = b.status(h)? else { continue };
+        let name = b.name(h)?.unwrap_or_default();
+        let state = match &st {
+            Ok(()) => {
+                current += 1;
+                bytes += b.bytes(&name);
+                "current".to_string()
+            }
+            Err(Unusable::Missing) => {
+                missing += 1;
+                "missing".into()
+            }
+            Err(u @ Unusable::Stale(_)) => {
+                stale += 1;
+                u.to_string()
+            }
+            Err(u @ Unusable::Corrupt(_)) => {
+                corrupt += 1;
+                u.to_string()
+            }
+        };
+        if verbose {
+            println!("{}", json!({"hour": name, "state": state}));
+        }
+    }
+    println!(
+        "{}",
+        json!({"hours": hours.len(), "current": current, "missing": missing, "stale": stale,
+            "corrupt": corrupt, "bytes": bytes,
+            "bytes_per_current_hour": if current > 0 { bytes / current } else { 0 }})
+    );
+    Ok(())
+}
+
+fn verify(dir: &Path, args: &[String]) -> Result<()> {
+    let mut b = Builder::open(dir)?;
+    let mut hours = match hours_of(args)? {
+        Some(h) => h,
+        None => b.hours()?,
+    };
+    if let Some(n) = opt(args, "--sample") {
+        let n: usize = n.parse()?;
+        if n > 0 && n < hours.len() {
+            let step = hours.len() as f64 / n as f64;
+            hours = (0..n).map(|i| hours[(i as f64 * step) as usize]).collect();
+        }
+    }
+    let mut bad = 0;
+    for h in hours {
+        let t = Instant::now();
+        let v = b.verify(h)?;
+        if matches!(v, Verified::Differs(_)) {
+            bad += 1;
+        }
+        println!(
+            "{}",
+            json!({"hour": hour_name(h * HOUR_MS), "verified": v, "seconds": t.elapsed().as_secs_f64()})
+        );
+    }
+    if bad > 0 {
+        bail!("{bad} hour(s) differ from their blocks");
+    }
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let dir = args.get(2).map(Path::new);
+    match (args.get(1).map(String::as_str), dir) {
+        (Some("fill"), Some(d)) => fill(d, &args[3..]),
+        (Some("build"), Some(d)) => build(d, &args[3..]),
+        (Some("status"), Some(d)) => status(d, &args[3..]),
+        (Some("verify"), Some(d)) => verify(d, &args[3..]),
+        _ => bail!(
+            "usage: thp2-derived fill DIR [--max-hours N] [--oldest-first] [--loop SECS]\n\
+             | build DIR --hours NAME,... [--force]\n\
+             | status DIR [--verbose]\n\
+             | verify DIR [--hours NAME,...] [--sample N]"
+        ),
+    }
+}

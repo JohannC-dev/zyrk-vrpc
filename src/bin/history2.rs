@@ -183,6 +183,11 @@ fn seal_hour(
     // the new one once the hour is committed).
     token_history::order::remove_order(out, name);
     fs::remove_file(hdir.join(token_history::tx::TX_FILE)).ok();
+    // The pre-decoded columns of the rows being replaced (`thp2-derived`
+    // writes the new ones; readers already refuse these: new seal id).
+    for f in token_history::thp2::DERIVED_FILES {
+        fs::remove_file(hdir.join(f)).ok();
+    }
     fs::create_dir_all(&tmp)?;
     // Pass 1: spill compact JSON lines into hash buckets (zstd level 1).
     let mut spills = (0..BUCKETS)

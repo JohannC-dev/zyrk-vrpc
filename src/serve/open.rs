@@ -414,6 +414,18 @@ impl OpenHours {
         }
     }
 
+    /// The mints with postings in an open hour, in text order.
+    pub fn mints(&self, hour: i64) -> Vec<String> {
+        let st = self.state.read().unwrap();
+        let mut v: Vec<String> = st
+            .hours
+            .get(&hour)
+            .map(|h| h.mints.keys().cloned().collect())
+            .unwrap_or_default();
+        v.sort_unstable();
+        v
+    }
+
     pub fn postings(&self, hour: i64, key: &str, wallet: bool) -> Option<Postings> {
         let st = self.state.read().unwrap();
         let h = st.hours.get(&hour)?;

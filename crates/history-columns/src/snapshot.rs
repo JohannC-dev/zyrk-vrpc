@@ -844,6 +844,26 @@ impl Reader {
         Ok(())
     }
 
+    /// The mints with postings in an open hour, in text order.
+    pub fn mints(&self, hour: i64) -> Vec<String> {
+        let v = self.current();
+        let Some(h) = v.hours.get(&hour) else {
+            return Vec::new();
+        };
+        let mut all: HashSet<&[u8]> = HashSet::new();
+        for s in &h.segments {
+            for i in 0..s.mints as usize {
+                all.insert(s.key(s.off_mints + i * MINT));
+            }
+        }
+        let mut out: Vec<String> = all
+            .into_iter()
+            .filter_map(|k| std::str::from_utf8(k).ok().map(str::to_owned))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
     pub fn postings(&self, hour: i64, key: &str, wallet: bool) -> Option<Postings> {
         let v = self.current();
         let h = v.hours.get(&hour)?;

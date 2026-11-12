@@ -8,9 +8,10 @@ COPY src src
 # the crates that changed are rebuilt. The binaries leave the mount through /out.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin token-api --bin history2 \
+    cargo build --release --locked -p token-history -p history-columns \
+      --bin token-api --bin history2 --bin thp2-derived \
     && mkdir -p /out \
-    && cp target/release/token-api target/release/history2 /out/ \
+    && cp target/release/token-api target/release/history2 target/release/thp2-derived /out/ \
     && strip /out/*
 
 FROM debian:bookworm-slim@sha256:734a72b3d6142a71993b4bc580ca01d8ca687f77a2c422d96a961d3376b179bc

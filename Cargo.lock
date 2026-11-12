@@ -793,6 +793,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bs58",
+ "crc32fast",
  "funrun-proto",
  "libc",
  "rusqlite",
