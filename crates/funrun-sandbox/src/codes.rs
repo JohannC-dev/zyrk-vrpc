@@ -35,6 +35,13 @@ pub const CANCELLED: &str = "cancelled";
 pub const SDK_VERSION_UNSUPPORTED: &str = "sdk_version_unsupported";
 /// A `volumeSearch`/`tokenTotals` request needed too much work. Catchable.
 pub const QUERY_WORK_LIMIT: &str = "query_work_limit";
+/// `ctx.compute` limits (`funrun_proto::compute::codes`). Catchable.
+pub const COMPUTE_LIMIT: &str = "compute_limit";
+pub const COMPUTE_RESULT_LIMIT: &str = "compute_result_limit";
+pub const COMPUTE_MEMORY_LIMIT: &str = "compute_memory_limit";
+pub const COMPUTE_OVERFLOW: &str = "compute_overflow";
+/// A `ctx.compute` plan the reader refuses (the message names the field).
+pub const INVALID_PLAN: &str = "invalid_plan";
 
 /// Uncaught exception thrown by guest code.
 pub const PROGRAM_ERROR: &str = "program_error";
@@ -73,7 +80,8 @@ pub const HISTORY_UNAVAILABLE: &str = "history_unavailable";
 pub fn kind_of_sdk_code(code: &str) -> FailureKind {
     match code {
         READ_LIMIT | READ_TIME_LIMIT | OP_LIMIT | MEMORY_LIMIT | ACCOUNT_MEMORY_LIMIT
-        | CPU_LIMIT | WALL_LIMIT | OUTPUT_LIMIT | INPUT_LIMIT | STACK_LIMIT | QUERY_WORK_LIMIT => {
+        | CPU_LIMIT | WALL_LIMIT | OUTPUT_LIMIT | INPUT_LIMIT | STACK_LIMIT | QUERY_WORK_LIMIT
+        | COMPUTE_LIMIT | COMPUTE_RESULT_LIMIT | COMPUTE_MEMORY_LIMIT | COMPUTE_OVERFLOW => {
             FailureKind::Limit
         }
         CANCELLED => FailureKind::Cancelled,

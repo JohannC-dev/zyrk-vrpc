@@ -461,6 +461,14 @@ pub struct Usage {
     /// CPU time spent serving history reads (not in `cpu_ms`).
     #[serde(default)]
     pub read_ms: f64,
+    /// Server CPU time of the `ctx.compute` calls (every thread).
+    #[serde(default)]
+    pub compute_ms: f64,
+    #[serde(default)]
+    pub compute_calls: u64,
+    /// Trades read by the `ctx.compute` calls.
+    #[serde(default)]
+    pub compute_trades: u64,
 }
 
 /// Where a job stands, as `ctx.jobs.wait` and `ctx.jobs.result` answer it

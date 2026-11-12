@@ -36,6 +36,10 @@ pub const MIN_BUCKET_MS: i64 = 1_000;
 pub const MAX_RESULT_ROWS: usize = 100_000;
 /// Groups kept by a `top`, per partition, at most.
 pub const MAX_TOP: usize = 10_000;
+/// Rows of a result written to storage (`output`), at most.
+pub const MAX_OUTPUT_ROWS: usize = 2_000_000;
+/// Media type of a result written to storage: JSON lines.
+pub const OUTPUT_CONTENT_TYPE: &str = "application/x-ndjson";
 
 /// Error codes of `ctx.compute` (besides the read errors of `ctx.data`:
 /// `invalid_window`, `partial_coverage`, `history_preparing`,
@@ -1776,6 +1780,36 @@ impl ComputeResult {
             "stats": self.stats,
         })
     }
+    /// Rows `from..` as JSON lines (one object per row, keys then measures
+    /// by name; exact integers as decimal text; `null` for none, NaN and
+    /// infinities), until `out` holds `max_bytes` or more. Answers the next
+    /// row.
+    pub fn jsonl(&self, from: usize, max_bytes: usize, out: &mut Vec<u8>) -> usize {
+        let mut row = from;
+        while row < self.length && out.len() < max_bytes {
+            out.push(b'{');
+            for (k, (name, col)) in self.columns.iter().enumerate() {
+                if k > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(Value::String(name.clone()).to_string().as_bytes());
+                out.push(b':');
+                let v = match col {
+                    Column::Text(v) => v[row].clone().map_or(Value::Null, Value::String),
+                    Column::F64(v) => {
+                        let x = v[row];
+                        if x.is_finite() { json!(x) } else { Value::Null }
+                    }
+                    Column::Int(v) => v[row].map_or(Value::Null, |n| Value::String(n.to_string())),
+                };
+                out.extend_from_slice(v.to_string().as_bytes());
+            }
+            out.extend_from_slice(b"}\n");
+            row += 1;
+        }
+        row
+    }
+
     pub fn from_json(v: &Value) -> Option<ComputeResult> {
         let keys: Vec<String> = serde_json::from_value(v["keys"].clone()).ok()?;
         let measures: Vec<String> = serde_json::from_value(v["measures"].clone()).ok()?;

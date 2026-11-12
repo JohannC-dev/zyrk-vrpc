@@ -463,6 +463,60 @@
     durable: storageArea("durable"),
   });
 
+  // `ctx.compute(plan, { output })`: the plan (or an array of plans, one
+  // read of their hours) runs natively; the result comes back as columns,
+  // or, with `output`, is written to the account's storage as JSON lines
+  // (one object per row) through a storage writer: same quotas, sizes and
+  // pacing as `ctx.storage`.
+  const computeAreas = ["short", "long", "durable"];
+  const compute = async (plan, options) => {
+    if (plan === null || typeof plan !== "object")
+      throw fail("invalid_plan", "Expected a plan object (or an array of plans)");
+    let output;
+    if (options !== undefined && options !== null) {
+      if (typeOf(options) !== "object") throw fail("invalid_argument", "Expected options { output }");
+      for (const k of keys(options))
+        if (k !== "output") throw fail("invalid_argument", "Unknown compute option: " + k);
+      output = options.output;
+      if (
+        output !== undefined &&
+        (typeOf(output) !== "object" ||
+          !computeAreas.includes(output.area) ||
+          typeof output.key !== "string")
+      )
+        throw fail("invalid_argument", 'output is { area: "short" | "long" | "durable", key }');
+    }
+    let text;
+    try {
+      text = stringify(plan);
+    } catch {
+      throw fail("invalid_plan", "The plan is not JSON (write integers beyond 2^53 as decimal strings)");
+    }
+    if (output === undefined) return N.compute(text, false);
+    const r = N.compute(text, true);
+    let w;
+    try {
+      w = await storage[output.area].writer(output.key, { contentType: "application/x-ndjson" });
+      let bytes = 0;
+      for (;;) {
+        const chunk = N.computeChunk(r.handle);
+        if (chunk === null) break;
+        bytes += chunk.length;
+        await w.write(chunk);
+      }
+      const head = await w.close();
+      return freeze({
+        ...r.summary,
+        output: freeze({ area: output.area, key: output.key, rows: r.summary.length, bytes, etag: head.etag }),
+      });
+    } catch (e) {
+      if (w) await w.abort().catch(() => {});
+      throw e;
+    } finally {
+      N.computeDrop(r.handle);
+    }
+  };
+
   const start = (functionName, argsText, executionText) => {
     const p = program();
     let depth = 0;
@@ -525,6 +579,7 @@
         continue: (args) => call({ Continue: { args } }),
       }),
       storage,
+      compute,
       subscriptions: freeze({
         set: (name, subscription) => call({ Subscribe: { name, subscription } }),
         remove: (name) => call({ Unsubscribe: { name } }),

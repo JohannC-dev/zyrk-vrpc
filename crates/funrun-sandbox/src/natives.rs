@@ -32,7 +32,7 @@ fn state(scope: &mut v8::PinScope<'_, '_>) -> ExecSlot {
 /// The natives object passed to the bootstrap.
 pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Local<'s, v8::Object> {
     let natives = v8::Object::new(scope);
-    let functions: [(&str, v8::FunctionCallback); 12] = [
+    let functions: [(&str, v8::FunctionCallback); 15] = [
         ("fail", fail.map_fn_to()),
         ("op", op.map_fn_to()),
         ("read", read.map_fn_to()),
@@ -40,6 +40,9 @@ pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Loca
         ("totals", totals.map_fn_to()),
         ("info", info.map_fn_to()),
         ("volume", volume.map_fn_to()),
+        ("compute", compute.map_fn_to()),
+        ("computeChunk", compute_chunk.map_fn_to()),
+        ("computeDrop", compute_drop.map_fn_to()),
         ("encode", encode.map_fn_to()),
         ("decode", decode.map_fn_to()),
         ("random", random.map_fn_to()),
@@ -801,6 +804,275 @@ fn volume(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv:
     let result = reads.measure(|| reader.volume_search(&params));
     if let Some(v) = json_result(scope, result) {
         rv.set(v);
+    }
+}
+
+// ---- ctx.compute -----------------------------------------------------------------
+
+/// A result to write to storage, streamed by the bootstrap in chunks.
+pub struct Output {
+    result: funrun_proto::compute::ComputeResult,
+    row: usize,
+}
+
+/// One compute call at a time per sandbox process (an account): its worker
+/// threads are the account's share of the cores. Others wait their turn
+/// (wall time, as a read waits).
+static COMPUTE_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Worker threads of a compute call (`FUNRUN_COMPUTE_THREADS`, default 2).
+pub fn compute_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("FUNRUN_COMPUTE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map_or(2, |n| n.clamp(1, 16))
+    })
+}
+
+/// Memory a compute call may hold for its groups (estimated).
+const COMPUTE_MEMORY: u64 = 512 << 20;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// `N.compute(planJson, toStorage)`: runs the plan (or plans) natively over
+/// the history; answers the result(s), or with `toStorage` a handle and a
+/// summary for `N.computeChunk`.
+fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    use funrun_proto::compute::{self as pc, Budget, Control};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let Some(text) = string_arg(scope, args.get(0)) else {
+        throw(scope, codes::INVALID_ARGUMENT, "Expected a plan", None);
+        return;
+    };
+    let to_storage = args.get(1).is_true();
+    if !read_allowed(scope) {
+        return;
+    }
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            throw(scope, codes::INVALID_PLAN, &format!("The plan is not JSON: {e}"), None);
+            return;
+        }
+    };
+    let many = value.is_array();
+    let plans = match pc::parse(&value, now_ms()) {
+        Ok(p) => p,
+        Err(e) => {
+            throw(scope, e.code, &e.message, None);
+            return;
+        }
+    };
+    if to_storage && plans.len() != 1 {
+        throw(scope, codes::INVALID_PLAN, "output writes the result of one plan", None);
+        return;
+    }
+    let (reader, reads, running, cpu_left, trades_left) = {
+        let slot = state(scope);
+        let s = slot.borrow();
+        (
+            s.reader.clone(),
+            s.reads.clone(),
+            s.running.clone(),
+            s.limits.compute_ms.saturating_mul(1_000_000).saturating_sub(s.compute_ns),
+            s.limits.compute_trades.saturating_sub(s.compute_trades),
+        )
+    };
+    if cpu_left == 0 || trades_left == 0 {
+        throw(
+            scope,
+            codes::COMPUTE_LIMIT,
+            "This execution used its ctx.compute budget (server time or trades): continue in another execution (ctx.jobs.continue)",
+            None,
+        );
+        return;
+    }
+    let (cpu, trades) = (AtomicU64::new(0), AtomicU64::new(0));
+    let cancelled = || running.as_ref().is_some_and(|r| r.reason().is_some());
+    let control = Control {
+        budget: Budget {
+            cpu_ns: cpu_left,
+            trades: trades_left,
+            memory_bytes: COMPUTE_MEMORY,
+            result_rows: if to_storage {
+                pc::MAX_OUTPUT_ROWS
+            } else {
+                pc::MAX_RESULT_ROWS
+            },
+            threads: compute_threads(),
+        },
+        cancelled: &cancelled,
+        cpu_ns: &cpu,
+        trades: &trades,
+        now_ms: now_ms(),
+    };
+    // No guest code runs while the state is not borrowed either: the call
+    // blocks this isolate's thread, its workers do the work.
+    let result = reads.measure(|| {
+        let _turn = COMPUTE_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        reader.compute(&plans, &control)
+    });
+    let slot = state(scope);
+    let mut s = slot.borrow_mut();
+    s.compute_ns += cpu.load(Ordering::Relaxed);
+    s.compute_trades += trades.load(Ordering::Relaxed);
+    s.compute_calls += 1;
+    s.read_calls += 1;
+    let mut results = match result {
+        Ok(r) => r,
+        Err(e) => {
+            drop(s);
+            let code = if e.code == "cancelled" && running.as_ref().is_some_and(|r| r.reason().is_some()) {
+                // The watchdog stops the execution with its own reason.
+                codes::CANCELLED.to_string()
+            } else {
+                e.code
+            };
+            throw(scope, &code, &e.message, e.retry_after_ms);
+            return;
+        }
+    };
+    if to_storage {
+        let handle = s.next_output;
+        s.next_output += 1;
+        let r = results.pop().expect("one plan");
+        let summary = summary_json(&r);
+        s.outputs.insert(handle, Output { result: r, row: 0 });
+        drop(s);
+        let text = serde_json::json!({"handle": handle, "summary": summary}).to_string();
+        if let Some(t) = v8::String::new(scope, &text)
+            && let Some(v) = v8::json::parse(scope, t)
+        {
+            rv.set(v);
+        }
+        return;
+    }
+    let bytes: u64 = results.iter().map(|r| r.bytes()).sum();
+    s.read_bytes += bytes;
+    if s.read_bytes > s.limits.read_bytes {
+        s.read_over = true;
+        let message = format!(
+            "History reads went over {} bytes (write a large compute result to storage with {{ output }})",
+            s.limits.read_bytes
+        );
+        drop(s);
+        throw(scope, codes::READ_LIMIT, &message, None);
+        return;
+    }
+    let budget = s.budget.clone();
+    drop(s);
+    let mut objects = Vec::with_capacity(results.len());
+    for r in results {
+        match compute_object(scope, &budget, r) {
+            Some(o) => objects.push(v8::Local::<v8::Value>::from(o)),
+            None => {
+                throw(
+                    scope,
+                    codes::MEMORY_LIMIT,
+                    "The compute result went over the array buffer budget (heap_bytes)",
+                    None,
+                );
+                return;
+            }
+        }
+    }
+    if many {
+        let a = v8::Array::new_with_elements(scope, &objects);
+        rv.set(a.into());
+    } else {
+        rv.set(objects[0]);
+    }
+}
+
+/// What a call answers besides its columns.
+fn summary_json(r: &funrun_proto::compute::ComputeResult) -> serde_json::Value {
+    serde_json::json!({
+        "length": r.length,
+        "keys": r.keys,
+        "measures": r.measures,
+        "coverage": r.coverage,
+        "complete": r.complete,
+        "skipped": r.skipped,
+        "stats": r.stats,
+    })
+}
+
+fn compute_object<'s>(
+    scope: &mut v8::PinScope<'s, '_>,
+    budget: &Arc<BufferBudget>,
+    r: funrun_proto::compute::ComputeResult,
+) -> Option<v8::Local<'s, v8::Object>> {
+    use funrun_proto::compute::Column;
+    let text = summary_json(&r).to_string();
+    let t = v8::String::new(scope, &text)?;
+    let object = v8::Local::<v8::Object>::try_from(v8::json::parse(scope, t)?).ok()?;
+    let columns = v8::Object::new(scope);
+    for (name, col) in r.columns {
+        let value: v8::Local<v8::Value> = match col {
+            Column::Text(v) => strings(scope, v.iter().map(Option::as_deref)).into(),
+            Column::F64(v) => column!(scope, budget, v, Float64Array)?.into(),
+            Column::Int(v) => {
+                let elements: Vec<v8::Local<v8::Value>> = v
+                    .iter()
+                    .map(|x| match x {
+                        Some(n) => v8::BigInt::new_from_u64(scope, *n).into(),
+                        None => v8::null(scope).into(),
+                    })
+                    .collect();
+                v8::Array::new_with_elements(scope, &elements).into()
+            }
+        };
+        let key = v8::String::new(scope, &name)?;
+        columns.set(scope, key.into(), value);
+    }
+    let key = v8::String::new(scope, "columns")?;
+    object.set(scope, key.into(), columns.into());
+    Some(object)
+}
+
+/// `N.computeChunk(handle)`: the next JSON lines of a result written to
+/// storage (about one storage chunk), or `null` after the last row.
+fn compute_chunk(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    let handle = number_arg(args.get(0)).map(|n| n as u32);
+    let slot = state(scope);
+    let mut s = slot.borrow_mut();
+    let Some(o) = handle.and_then(|h| s.outputs.get_mut(&h)) else {
+        drop(s);
+        throw(scope, codes::INVALID_ARGUMENT, "Unknown compute output", None);
+        return;
+    };
+    if o.row >= o.result.length {
+        rv.set_null();
+        return;
+    }
+    let mut bytes = Vec::with_capacity(B64_MAX_BYTES);
+    // Stops once past the chunk size, never in a row: a little over it.
+    o.row = o.result.jsonl(o.row, B64_MAX_BYTES - 64 * 1024, &mut bytes);
+    let budget = s.budget.clone();
+    drop(s);
+    bytes.shrink_to_fit();
+    match column!(scope, &budget, bytes, Uint8Array) {
+        Some(a) => rv.set(a.into()),
+        None => throw(
+            scope,
+            codes::MEMORY_LIMIT,
+            "The compute output went over the array buffer budget (heap_bytes)",
+            None,
+        ),
+    }
+}
+
+/// `N.computeDrop(handle)`: frees a result written to storage.
+fn compute_drop(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: Rv) {
+    if let Some(h) = number_arg(args.get(0)) {
+        let slot = state(scope);
+        slot.borrow_mut().outputs.remove(&(h as u32));
     }
 }
 

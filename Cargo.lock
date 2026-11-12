@@ -652,6 +652,8 @@ dependencies = [
 name = "funrun-sandbox"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "bs58",
  "funrun-proto",
  "history-columns",
  "landlock",
@@ -660,6 +662,7 @@ dependencies = [
  "seccompiler",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "token-history",
  "v8",

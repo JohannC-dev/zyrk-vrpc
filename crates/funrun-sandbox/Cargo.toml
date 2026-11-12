@@ -17,6 +17,10 @@ seccompiler = "0.5"
 
 [dev-dependencies]
 tempfile = "3"
+# tests/compute.rs: the synthetic stores of history-columns' tests.
+anyhow = "1"
+bs58 = "0.5"
+sha2 = "0.10"
 # A THP2 store with an open live hour (tests/os_isolation.rs).
 rusqlite = { version = "0.32", features = ["bundled"] }
 token-history = { path = "../.." }

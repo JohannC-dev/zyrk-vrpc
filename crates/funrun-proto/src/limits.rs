@@ -32,6 +32,22 @@ pub struct ExecLimits {
     /// the orchestrator, which serves storage).
     #[serde(default = "default_storage_bytes")]
     pub storage_bytes: u64,
+    /// Server CPU time (every thread) of the `ctx.compute` calls of one
+    /// execution: the history reading done for the guest, not its own
+    /// computation (not in `cpu_ms` nor `read_ms`). The orchestrator passes
+    /// the smaller of this and what is left of the account's daily budget.
+    #[serde(default = "default_compute_ms")]
+    pub compute_ms: u64,
+    /// Trades the `ctx.compute` calls of one execution read, every pass.
+    #[serde(default = "default_compute_trades")]
+    pub compute_trades: u64,
+}
+
+fn default_compute_ms() -> u64 {
+    ExecLimits::default().compute_ms
+}
+fn default_compute_trades() -> u64 {
+    ExecLimits::default().compute_trades
 }
 
 fn default_storage_bytes() -> u64 {
@@ -63,6 +79,10 @@ impl Default for ExecLimits {
             host_ops: 10_000,
             read_ms: 30_000,
             storage_bytes: 1024 * MIB,
+            // 5 minutes of server time: 30 days of every token in one call
+            // takes about 1.5 minutes with pre-decoded columns.
+            compute_ms: 300_000,
+            compute_trades: 4_000_000_000,
         }
     }
 }

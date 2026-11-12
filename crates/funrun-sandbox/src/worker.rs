@@ -590,6 +590,17 @@ pub struct ExecState {
     pub batch_reads: bool,
     /// Reads of the batch being handed to the reader (`N.hint`), bounded.
     pub hints: Vec<ReadRequest>,
+    /// `ctx.compute`: server CPU (every thread) and trades of its calls so
+    /// far, against `ExecLimits::compute_ms` and `compute_trades`.
+    pub compute_ns: u64,
+    pub compute_trades: u64,
+    pub compute_calls: u64,
+    /// Results written to storage, streamed by the bootstrap (`N.computeChunk`).
+    pub outputs: HashMap<u32, crate::natives::Output>,
+    pub next_output: u32,
+    /// The execution as the watchdog sees it: a compute call stops when it
+    /// is stopped (cancelled, out of time, shutdown).
+    pub running: Option<Arc<Running>>,
 }
 
 pub type ExecSlot = Rc<RefCell<ExecState>>;
@@ -622,6 +633,9 @@ fn run_execution(
             host_ops: state.map_or(0, |s| s.host_ops),
             peak_heap_bytes: peak,
             output_bytes,
+            compute_ms: state.map_or(0.0, |s| s.compute_ns as f64 / 1e6),
+            compute_calls: state.map_or(0, |s| s.compute_calls),
+            compute_trades: state.map_or(0, |s| s.compute_trades),
         }
     };
     let args_text = match serde_json::to_string(&request.args) {
@@ -668,6 +682,12 @@ fn run_execution(
         budget: engine_ref.budget.clone(),
         batch_reads: shared.batch_reads,
         hints: Vec::new(),
+        compute_ns: 0,
+        compute_trades: 0,
+        compute_calls: 0,
+        outputs: HashMap::new(),
+        next_output: 0,
+        running: None,
     }));
     let running = Arc::new(
         Running::new(
@@ -688,6 +708,7 @@ fn run_execution(
         }),
     );
     shared.watchdog.register(running.clone());
+    state.borrow_mut().running = Some(running.clone());
     engine_ref.isolate.set_slot(state.clone());
 
     // Peak = the larger of the live heap after each GC and the growth since
@@ -817,6 +838,12 @@ fn load_bundle(
         budget: engine_ref.budget.clone(),
         batch_reads: shared.batch_reads,
         hints: Vec::new(),
+        compute_ns: 0,
+        compute_trades: 0,
+        compute_calls: 0,
+        outputs: HashMap::new(),
+        next_output: 0,
+        running: None,
     }));
     let running = Arc::new(Running::new(
         format!("load:{}", bundle.hash),
