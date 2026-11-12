@@ -56,7 +56,22 @@ pub struct Built {
 /// Seals `hours` (storage hour → rows) into a new store. `block_rows` rows per
 /// block after clustering by mint; `width` signature bytes kept per row.
 pub fn build(hours: &BTreeMap<i64, Vec<Value>>, block_rows: usize, width: usize) -> Result<Built> {
-    let dir = tempfile::tempdir()?;
+    build_in(tempfile::tempdir()?, hours, block_rows, width)
+}
+
+/// A directory under `target/` (the build's file system): unlike a tmpfs
+/// `TMPDIR`, it evicts from the page cache and reads ahead.
+pub fn on_disk() -> Result<tempfile::TempDir> {
+    Ok(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?)
+}
+
+/// [`build`] in `dir`.
+pub fn build_in(
+    dir: tempfile::TempDir,
+    hours: &BTreeMap<i64, Vec<Value>>,
+    block_rows: usize,
+    width: usize,
+) -> Result<Built> {
     let root = dir.path();
     fs::create_dir_all(root.join("live/sealed"))?;
     fs::write(root.join("report.json"), r#"{"format":"THP2"}"#)?;

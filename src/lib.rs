@@ -9,6 +9,7 @@ pub mod packed;
 pub mod packed2;
 pub mod pread;
 pub mod pumpapi;
+pub mod read_queue;
 pub mod rpc;
 pub mod serve;
 pub mod store;
