@@ -193,6 +193,7 @@ defmodule Gateway.FunctionsChannelTest do
           receive do
             {:socket, socket} ->
               if opts[:id_topic], do: GatewayWeb.Endpoint.subscribe("key:" <> key.key_id)
+              if opts[:open], do: :ok = Gateway.Connections.open(key.key_id, self(), 10)
 
               {:ok, _, channel} =
                 subscribe_and_join(socket, GatewayWeb.FunctionsChannel, "functions", params)
@@ -427,13 +428,14 @@ defmodule Gateway.FunctionsChannelTest do
           other,
           %{row3 | "accountStatus" => "suspended"}
         ],
-        subs_lowered: [%{row | "limits" => %{row["limits"] | "subs" => 3}}, other, row3]
+        # Below the one subscription the socket holds.
+        subs_lowered: [%{row | "limits" => %{row["limits"] | "subs" => 0}}, other, row3]
       ]
 
       for {change, rows} <- changes, id_topic <- [true, false] do
         Gateway.Keys.put_all([row, other, row3])
         head = %{"after_seq" => :ets.lookup_element(table, :seq, 2)}
-        {name, pid} = s = open(key, head, id_topic: id_topic)
+        {name, pid} = s = open(key, head, id_topic: id_topic, open: true)
         {tname, _} = t = open(key3, head, id_topic: true)
         ref = Process.monitor(pid)
         seqs = add_events(table, "stream-account", 1)

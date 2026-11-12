@@ -87,14 +87,12 @@ defmodule Gateway.KeyChangesTest do
     for pid <- sockets, do: Process.exit(pid, :kill)
   end
 
-  test "every change that would refuse or narrow a new connection closes the key's sockets only" do
+  test "every change that would refuse a new connection closes the key's sockets only" do
     changes = [
       moved: row(@a, %{"accountId" => "acct-2"}),
       revoked: row(@a, %{"status" => "revoked"}),
       new_secret: row(@a, %{"hash" => String.duplicate("0", 64)}),
       account_suspended: row(@a, %{"accountStatus" => "suspended"}),
-      ws_lowered: row(@a, limits(%{"ws" => 2})),
-      subs_lowered: row(@a, limits(%{"subs" => 4})),
       # Convex leaves out revoked keys and the keys of disabled or deleted accounts.
       removed: nil
     ]
@@ -170,5 +168,96 @@ defmodule Gateway.KeyChangesTest do
       Process.unlink(channel.channel_pid)
       close(channel)
     end
+  end
+
+  # Holds `n` subscriptions on the connection `transport` (as `n` joins).
+  defp hold(transport, n) do
+    for _ <- 1..n//1 do
+      owner = spawn(fn -> Process.sleep(:infinity) end)
+      assert :ok = Gateway.Connections.subscribe(transport, owner, 100)
+      owner
+    end
+  end
+
+  test "a lowered ws limit closes only the newest connections beyond it" do
+    Keys.put_all([row(@a, limits(%{"ws" => 5})), row(@b)])
+    single = connect(@a)
+    # 5 -> 4 with one connection: nothing to close.
+    Keys.put_all([row(@a, limits(%{"ws" => 4})), row(@b)])
+    refute_receive {:closed, ^single, _}, 200
+
+    second = connect(@a)
+    third = connect(@a)
+    other = connect(@b)
+    # 4 -> 1: the two newest go, the oldest stays and the other key is untouched.
+    Keys.put_all([row(@a, limits(%{"ws" => 1})), row(@b)])
+    assert_receive {:closed, ^third, {:shutdown, :disconnected}}, 1_000
+    assert_receive {:closed, ^second, {:shutdown, :disconnected}}, 1_000
+    refute_receive {:closed, _, _}, 200
+    gone(second)
+    gone(third)
+
+    # The one left counts against the new limit: a new connection is refused
+    # until it is gone.
+    assert :error == try_connect(@a)
+    Process.exit(single, :kill)
+    gone(single)
+    pid = connect(@a)
+    for p <- [pid, other], do: Process.exit(p, :kill)
+  end
+
+  test "a lowered subs limit closes only the connections holding more than it" do
+    within = connect(@a)
+    hold(within, 5)
+    # 5 -> 9: a connection takes 6; back to 5: the one opened under 5 and
+    # holding 5 stays, the one holding 6 goes.
+    Keys.put_all([row(@a, limits(%{"subs" => 9})), row(@b)])
+    beyond = connect(@a)
+    hold(beyond, 6)
+    Keys.put_all([row(@a, limits(%{"subs" => 5})), row(@b)])
+    assert_receive {:closed, ^beyond, {:shutdown, :disconnected}}, 1_000
+    refute_receive {:closed, ^within, _}, 200
+
+    # It goes on under the new limit: at 5, its next subscription is refused.
+    assert {:error, :too_many_subscriptions} =
+             Gateway.Connections.subscribe(within, spawn(fn -> :ok end), 100)
+
+    # Lowered to what it holds: still within.
+    Keys.put_all([row(@a, limits(%{"subs" => 5, "ws" => 2})), row(@b)])
+    refute_receive {:closed, ^within, _}, 200
+    Process.exit(within, :kill)
+  end
+
+  test "the limits of an admission are the key's current ones, even if the caller's are older" do
+    pid = connect(@a)
+    Keys.put_all([row(@a, limits(%{"subs" => 1})), row(@b)])
+    # The caller read 100 (an older entry): the table's 1 applies.
+    hold(pid, 1)
+
+    assert {:error, :too_many_subscriptions} =
+             Gateway.Connections.subscribe(pid, spawn(fn -> :ok end), 100)
+
+    Process.exit(pid, :kill)
+  end
+
+  defp try_connect(id) do
+    GatewayWeb.StreamSocket.connect(%{
+      endpoint: GatewayWeb.Endpoint,
+      transport: :websocket,
+      options: [serializer: [{Phoenix.Socket.V2.JSONSerializer, "~> 2.0.0"}]],
+      params: %{"api_key" => raw(id), "vsn" => "2.0.0"},
+      connect_info: %{}
+    })
+    |> case do
+      {:ok, _} -> :ok
+      :error -> :error
+    end
+  end
+
+  defp gone(pid) do
+    ref = Process.monitor(pid)
+    assert_receive {:DOWN, ^ref, _, _, _}
+    # Gateway.Connections saw the same exit before this call.
+    :sys.get_state(Gateway.Connections)
   end
 end

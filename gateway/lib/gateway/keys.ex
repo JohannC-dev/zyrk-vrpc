@@ -54,13 +54,24 @@ defmodule Gateway.Keys do
   defp parse_keys(_), do: {:error, :invalid_snapshot}
 
   defp replace(keys, now_ms) do
-    # One keyed lookup per key of the snapshot: keys whose open sockets were
-    # authorised for more than the new entry allows.
-    changed =
-      for key <- keys,
-          [{_, old}] <- [:ets.lookup(@table, {:key, key.key_id})],
-          not covers?(key, old),
-          do: key.key_id
+    # One keyed lookup per key of the snapshot. `cut`: keys whose open
+    # sockets were opened under a grant the new entry no longer gives (all
+    # of their sockets close). `trimmed`: keys whose `ws` or `subs` limit
+    # went down: only their sockets beyond the new limits close.
+    {cut, trimmed} =
+      Enum.reduce(keys, {[], []}, fn key, {cut, trimmed} ->
+        case :ets.lookup(@table, {:key, key.key_id}) do
+          [{_, old}] ->
+            cond do
+              not same_grant?(key, old) -> {[key.key_id | cut], trimmed}
+              lowered?(key, old) -> {cut, [key | trimmed]}
+              true -> {cut, trimmed}
+            end
+
+          [] ->
+            {cut, trimmed}
+        end
+      end)
 
     ids = MapSet.new(keys, & &1.key_id)
 
@@ -97,38 +108,55 @@ defmodule Gateway.Keys do
     # after it verified its key, and every channel join checks `current/2`
     # after that, so a change is either broadcast to the socket or seen by
     # the join.
-    for id <- changed ++ removed,
+    for id <- cut ++ removed,
         do: GatewayWeb.Endpoint.broadcast("key:" <> id, "disconnect", %{})
+
+    # The sockets beyond a lowered limit (counted by Gateway.Connections,
+    # which reads the limits from this table when it admits a socket or a
+    # subscription, so an admission racing this sync is counted here).
+    for key <- trimmed,
+        do: Gateway.Connections.trim(key.key_id, key.limits["ws"], key.limits["subs"])
 
     if pid = Process.whereis(__MODULE__), do: send(pid, {:snapshot, now_ms})
     :ok
   end
 
-  # Whether `new` still allows everything a socket authorised with `old` was
-  # given: the same key (hash) of the same account, active, limits on
-  # connections and subscriptions not lowered. Usage counters and raised
-  # limits change nothing. Functions access is checked by the functions
-  # channel on every page (`current/2`), so losing it ends that stream only.
-  defp covers?(new, old) do
+  # Whether `new` still grants what a request or socket admitted with `old`
+  # was given: the same key (hash) of the same account, both active. Usage
+  # counters and limits change nothing here: a raised limit applies at the
+  # next admission, a lowered one closes only what exceeds it
+  # (`Gateway.Connections.trim/3`). Functions access is a rule of each
+  # route and channel, checked against the current entry.
+  defp same_grant?(new, old) do
     new.hash == old.hash and new.account_id == old.account_id and new.status == "active" and
-      new.account_status == "active" and new.limits["ws"] >= old.limits["ws"] and
-      new.limits["subs"] >= old.limits["subs"]
+      new.account_status == "active"
   end
+
+  defp lowered?(new, old),
+    do: new.limits["ws"] < old.limits["ws"] or new.limits["subs"] < old.limits["subs"]
 
   @doc """
   The current entry of a key verified earlier (a socket's key), if it still
-  covers what that key was authorised for (see `covers?/2`) and the table is
-  fresh; `:error` otherwise. A keyed lookup.
+  grants what that key was opened with (same secret, same account, active)
+  and the table is fresh; `:error` otherwise. A keyed lookup (about 2 µs).
   """
   def current(key, now_ms \\ System.system_time(:millisecond)) do
     max = Application.get_env(:gateway, :key_max_staleness_ms, 300_000)
 
     with true <- fresh?(now_ms, max),
          [{_, current}] <- :ets.lookup(@table, {:key, key.key_id}),
-         true <- covers?(current, key) do
+         true <- same_grant?(current, key) do
       {:ok, current}
     else
       _ -> :error
+    end
+  end
+
+  @doc "The current `name` limit (`ws`, `subs`) of key `id`, `nil` for an unknown key."
+  def limit(id, name) do
+    case :ets.lookup(@table, {:key, id}) do
+      [{_, key}] -> key.limits[name]
+      [] -> nil
     end
   end
 

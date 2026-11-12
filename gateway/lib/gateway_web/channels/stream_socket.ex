@@ -9,9 +9,11 @@ defmodule GatewayWeb.StreamSocket do
   * Message `status` `{upstream: available|unavailable}` sur chaque canal.
 
   Une révocation synchronisée ferme les connexions concernées, de même qu'une
-  clé passée à un autre compte ou dont les limites `ws`/`subs` baissent (le
-  client se reconnecte avec ses droits actuels). Si la dernière
-  synchronisation devient trop ancienne, toutes les connexions sont fermées.
+  clé passée à un autre compte (le client se reconnecte avec ses droits
+  actuels). Une limite `ws`/`subs` abaissée ne ferme que ce qui la dépasse :
+  les connexions les plus récentes au-delà de `ws`, celles qui tiennent plus
+  de `subs` abonnements. Si la dernière synchronisation devient trop
+  ancienne, toutes les connexions sont fermées.
   """
   # No connect log: its parameters are the API key (`api_key=thk_…`).
   use Phoenix.Socket, log: false
