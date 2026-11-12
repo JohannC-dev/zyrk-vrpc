@@ -260,7 +260,13 @@ defmodule Gateway.KeyChangesTest do
   test "a key changed during a socket's connect closes it, freeing the key's slot" do
     Keys.put_all([row(@a, limits(%{"ws" => 1})), row(@b)])
     parent = self()
-    :sys.suspend(Gateway.Connections)
+    # No socket of the key left from an earlier test (its one slot).
+    wait_until(fn -> :sys.get_state(Gateway.Connections).by_key[@a] == nil end)
+    tracker = Process.whereis(Gateway.Connections)
+    :sys.suspend(tracker)
+    # Whatever happens below, the tracker is not left suspended for the
+    # tests that follow.
+    on_exit(fn -> :sys.resume(tracker) end)
 
     pid =
       spawn(fn ->
@@ -279,10 +285,13 @@ defmodule Gateway.KeyChangesTest do
       end)
 
     # The connect waits on its registration, after its key check.
-    tracker = Process.whereis(Gateway.Connections)
-    wait_until(fn -> Process.info(tracker, :message_queue_len) == {:message_queue_len, 1} end)
+    wait_until(fn ->
+      {:messages, messages} = Process.info(tracker, :messages)
+      Enum.any?(messages, &match?({:"$gen_call", {^pid, _}, {:open, @a, ^pid, _}}, &1))
+    end)
+
     Keys.put_all([row(@a, Map.put(limits(%{"ws" => 1}), "accountId", "acct-2")), row(@b)])
-    :sys.resume(Gateway.Connections)
+    :sys.resume(tracker)
     assert_receive {:connected, ^pid}
     assert_receive {:closed, ^pid, {:shutdown, :disconnected}}, 1_000
 
