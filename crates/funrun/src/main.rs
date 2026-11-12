@@ -253,6 +253,8 @@ async fn main() {
     let account = &mut options.account;
     account.parallel_executions = number("FUNRUN_ACCOUNT_PARALLEL", account.parallel_executions);
     account.queued_executions = number("FUNRUN_ACCOUNT_QUEUED", account.queued_executions);
+    // Programs per account (deployment answers `program_count_limit` beyond).
+    account.max_programs = number("FUNRUN_MAX_PROGRAMS", account.max_programs);
     account.workflow_cpu_ms = number("FUNRUN_WORKFLOW_CPU_MS", account.workflow_cpu_ms);
     account.workflow_read_ms = number("FUNRUN_WORKFLOW_READ_MS", account.workflow_read_ms);
     account.workflow_read_bytes =

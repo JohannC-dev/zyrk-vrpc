@@ -325,3 +325,57 @@ async fn a_slow_gateway_cannot_hold_a_request_beyond_its_deadlines() {
     assert!(h.db.tx(|s| s.program("alice", "demo")).unwrap().is_none());
     h.close().await;
 }
+
+#[tokio::test]
+async fn http_delete_removes_a_program_and_answers_404_after() {
+    let h = Harness::new();
+    let server = Server::start(&h).await;
+    let code = program(json!({"main": [{"spin": true}]}));
+    let (status, _) = server
+        .call(
+            "PUT",
+            "/v1/programs/demo",
+            Some(json!({"code": code})),
+            "alice",
+        )
+        .await;
+    assert_eq!(status, 200);
+    let (_, launched) = server
+        .call(
+            "POST",
+            "/v1/programs/demo/invoke",
+            Some(json!({"function": "main", "args": null, "requestId": "one"})),
+            "alice",
+        )
+        .await;
+    let id = launched["id"].as_str().unwrap().to_string();
+    h.until_running("alice", &id).await;
+    // Another account cannot delete it.
+    let (status, body) = server
+        .call("DELETE", "/v1/programs/demo", None, "bob")
+        .await;
+    assert_eq!((status, body), (404, json!({"error": "program_not_found"})));
+    let (status, body) = server
+        .call("DELETE", "/v1/programs/demo", None, "alice")
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["deleted"], true);
+    assert_eq!(body["removed"]["executions"], 1);
+    assert_eq!(body["removed"]["cancelledExecutions"], 1);
+    assert!(h.engine.running().is_empty());
+    let (status, body) = server
+        .call("DELETE", "/v1/programs/demo", None, "alice")
+        .await;
+    assert_eq!((status, body), (404, json!({"error": "program_not_found"})));
+    let (status, _) = server.call("GET", "/v1/programs/demo", None, "alice").await;
+    assert_eq!(status, 404);
+    let (status, _) = server
+        .call("GET", &format!("/v1/executions/{id}"), None, "alice")
+        .await;
+    assert_eq!(status, 404);
+    let (status, _) = server
+        .call("DELETE", "/v1/programs/bad name", None, "alice")
+        .await;
+    assert_eq!(status, 400);
+    h.close().await;
+}

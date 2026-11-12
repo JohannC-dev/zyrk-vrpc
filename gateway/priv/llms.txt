@@ -297,6 +297,22 @@ Which hours exist: `coverage` (above).
   under the old `stateVersion` fails with `state_version_changed` when it
   ends. Two deploys of one program at once: `deployment_in_progress` (also
   for a replay started during a deploy).
+- Deleting a program (`zyrk delete <prog>`, asks first, `--yes` in scripts;
+  `client.delete(prog)`; `DELETE programs/{prog}`) removes, at once: every
+  version, its `ctx.state` (and its replays' state), its subscriptions, its
+  executions (queued and running ones are cancelled, and the call returns
+  once they have stopped; nothing they would still write is kept), its
+  replays (running ones stop), the `requestId`s of its launches and its
+  events on the account stream. Kept: `ctx.storage` (it belongs to the
+  account), the account's usage (`GET measurements`) and webhook messages
+  already queued by `ctx.webhook.send` (delivered as usual). Answer: `200
+  {deleted: true, program, removed: {versions, stateKeys, subscriptions,
+  executions, cancelledExecutions, replays, cancelledReplays,
+  streamEvents}}`; `404 program_not_found` when there is no such program,
+  also on a retry after it succeeded (treat it as done). The program slot is
+  free at once, and deploying the same name again starts fresh (empty state,
+  no executions, subscriptions from now). There is no rename: deploy under
+  the new name, then delete the old one (its state does not follow).
 
 Limits (defaults; the service may tune them):
 
@@ -315,7 +331,8 @@ Limits (defaults; the service may tune them):
   children and `onComplete` functions): 60 s CPU, 1 GiB of history reads,
   180 s of read time, 256 attempts; then `workflow_budget_exhausted`.
 - Per account: 8 executions running at once, 1000 queued
-  (`service_capacity` beyond); 32 programs (`program_count_limit`), 32 MiB
+  (`service_capacity` beyond); 32 programs (`program_count_limit`; delete
+  one to free a slot), 32 MiB
   of stored code (`stored_code_limit`), bundle ≤ 1 MiB (`bundle_too_large`);
   64 subscriptions per program (`subscription_limit`), 8 price
   subscriptions; state 32 MiB per program (`state_too_large`), 1 MiB per
@@ -582,6 +599,7 @@ for you):
 | `GET programs` | programs of the account (`name`, `version`, `stateVersion`, `paused`) |
 | `GET programs/{prog}` | one program: manifest, subscriptions, `stateBytes` |
 | `POST programs/{prog}/pause` `{paused}` | suspend or resume its deliveries (`zyrk pause`/`resume`) |
+| `DELETE programs/{prog}` | delete it and everything bound to it (`zyrk delete`, see above) → `200 {deleted, program, removed}` |
 | `POST programs/{prog}/invoke` `{function, args, requestId, onComplete?}` | start an execution → `202 {id, …}` |
 | `GET programs/{prog}/executions` | its recent executions (summaries) |
 | `GET executions/{id}[?waitMs=N]` | full record: `status`, `result`, `error`, `logs`, usage |

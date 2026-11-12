@@ -1273,6 +1273,37 @@ sert de référence de format).
   migration incompatible attend un programme sans travaux en cours, ou
   `--force` (qui annule les travaux en cours).
 
+### Supprimer un programme
+
+`zyrk delete <program>` (demande confirmation ; `--yes` pour un script, sans
+terminal la commande refuse sans `--yes`), `client.delete(program)` ou
+`DELETE /v1/functions/programs/{program}`. En une seule fois :
+
+- **supprimés** : toutes les versions du bundle, `ctx.state` (et l'état de
+  ses replays), ses abonnements, ses exécutions (terminées, en file ou en
+  cours : celles en cours sont annulées et le service attend qu'elles
+  s'arrêtent avant de répondre ; rien de ce qu'elles écriraient encore n'est
+  gardé), ses workflows et travaux enfants, ses replays (ceux en cours sont
+  arrêtés), les `requestId` de ses lancements et ses événements dans le flux
+  des exécutions du compte ;
+- **gardés** : `ctx.storage` (il appartient au compte, pas au programme), la
+  consommation du compte (`zyrk measurements` compte aussi ce qui a tourné
+  avant la suppression) et les messages webhook déjà mis en file par
+  `ctx.webhook.send` (ils partent normalement, dans l'ordre du compte).
+
+La réponse dit ce qui est parti : `200 { deleted: true, program, removed: {
+versions, stateKeys, subscriptions, executions, cancelledExecutions, replays,
+cancelledReplays, streamEvents } }`. Un programme absent (ou déjà supprimé,
+par exemple si vous relancez la commande) répond `404 program_not_found` :
+traitez-le comme « c'est fait ». Pendant la suppression, un déploiement du
+même nom répond `400 deployment_in_progress` (réessayez une fois la
+suppression finie).
+
+La place est libérée tout de suite (limite de 32 programmes par compte), et
+redéployer le même nom repart de zéro : état vide, aucune exécution, les
+abonnements partent de maintenant. Il n'existe pas de renommage : déployez le
+bundle sous le nouveau nom, puis supprimez l'ancien (son état ne suit pas).
+
 ## Erreurs
 
 ### Dans un programme
@@ -1578,6 +1609,7 @@ admin).
 | `zyrk ack` / `cancel <execution>`                              | acquitter / annuler                                |
 | `zyrk programs` / `inspect <program>` / `executions <program>` | lister, détailler                                  |
 | `zyrk pause` / `resume <program>`                              | suspendre / reprendre les livraisons               |
+| `zyrk delete <program> [--yes]`                                | supprimer ([détails](#supprimer-un-programme))     |
 | `zyrk measurements`                                            | consommation du compte                             |
 | `zyrk export --token\|--wallet <clé> --since --until [-o dir]` | exporter l'historique pour `zyrk dev`              |
 | `zyrk dev <entry> <function> [json] --data dir`                | lancer en local ([Tester en local](#tester-en-local)) |
@@ -1587,8 +1619,8 @@ admin).
 
 `@johannc-dev/zyrk/client` expose `FunctionsClient` (Promise) et `ZyrkClient`
 (service [Effect](https://effect.website) 4, mêmes méthodes, erreurs typées) :
-`deploy`, `programs`, `inspect`, `pause`, `executions`, `start`, `execution`,
-`result`, `wait`, `waitAll`, `run`, `acknowledge`, `cancel`, `events`,
+`deploy`, `programs`, `inspect`, `pause`, `delete`, `executions`, `start`,
+`execution`, `result`, `wait`, `waitAll`, `run`, `acknowledge`, `cancel`, `events`,
 `measurements`, `webhook`, `setWebhook`, `deleteWebhook`,
 `rotateWebhookSecret`, `testWebhook`, `webhookDeliveries`.
 

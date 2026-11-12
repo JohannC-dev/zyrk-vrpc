@@ -845,6 +845,12 @@ async fn programs(
         .map_err(|_| Error::Fault(fault(Kind::Infrastructure, "deployment_timeout")))??;
         return Ok(reply(200, deployed));
     }
+    if path.len() == 3 && method == Method::DELETE {
+        return Ok(match engine.delete_program(account, program).await? {
+            Some(removed) => reply(200, removed),
+            None => reply(404, json!({"error": "program_not_found"})),
+        });
+    }
     if engine.db.read(|s| s.program(account, program))?.is_none() {
         return Ok(reply(404, json!({"error": "program_not_found"})));
     }

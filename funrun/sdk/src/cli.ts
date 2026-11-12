@@ -31,7 +31,7 @@ import {
   type ClientError,
 } from "./errors.js";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.2.1";
 
 const print = (value: unknown) => Console.log(JSON.stringify(value, null, 2));
 
@@ -134,6 +134,37 @@ export function timeOf(text: string): number {
   const ms = /^\d+$/.test(text) ? Number(text) : Date.parse(text);
   if (!Number.isFinite(ms)) throw new Error(`Not a date: ${text}`);
   return ms;
+}
+
+/**
+ * Whether `zyrk delete` may go on: `--yes`, or a `y` typed at the prompt.
+ * Without a terminal (a script, CI) and without `--yes` it refuses.
+ */
+export async function confirmDeletion(
+  name: string,
+  yes: boolean,
+  interactive: boolean = process.stdin.isTTY === true,
+): Promise<boolean> {
+  if (yes) return true;
+  if (!interactive) {
+    process.stderr.write(
+      `error[NotConfirmed]: zyrk delete ${name} deletes the program, its state, subscriptions, executions and replays: add --yes to confirm without a terminal\n`,
+    );
+    return false;
+  }
+  const { createInterface } = await import("node:readline/promises");
+  const prompt = createInterface({
+    input: process.stdin,
+    output: process.stderr,
+  });
+  try {
+    const answer = await prompt.question(
+      `Delete program ${name} with its state, subscriptions, executions and replays (ctx.storage stays)? [y/N] `,
+    );
+    return /^y(es)?$/i.test(answer.trim());
+  } finally {
+    prompt.close();
+  }
 }
 
 /** Runs a local command; failures become one `error[...]` line and exit code 1. */
@@ -562,6 +593,25 @@ const zyrk = Command.make("zyrk").pipe(
       "Recent executions of a program",
       program,
       (c, p) => c.executions(p),
+    ),
+    Command.make(
+      "delete",
+      {
+        program,
+        yes: flag("yes", "Do not ask for confirmation"),
+      },
+      (input) =>
+        Effect.promise(() => confirmDeletion(input.program, input.yes)).pipe(
+          Effect.flatMap((confirmed) => {
+            if (confirmed) return withClient((c) => c.delete(input.program));
+            process.exitCode = 1;
+            return Effect.void;
+          }),
+        ),
+    ).pipe(
+      Command.withDescription(
+        "Delete a program and everything bound to it (state, subscriptions, executions, replays); ctx.storage stays. Asks first unless --yes",
+      ),
     ),
     onArgument("pause", "Pause a program", program, (c, p) => c.pause(p, true)),
     onArgument("resume", "Resume a program", program, (c, p) =>
