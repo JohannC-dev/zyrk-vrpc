@@ -184,7 +184,7 @@ const exportCommand = Command.make(
     ),
     refresh: flag(
       "refresh",
-      "Download every hour again (a finished export only re-downloads the hours that were open or not sealed)",
+      "Download every hour again (a finished export only re-downloads the hours that were open or not sealed, or exported by an older version)",
     ),
     totals: optionalString(
       "totals",

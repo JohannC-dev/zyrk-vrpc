@@ -542,7 +542,9 @@ export class LocalData {
         batch: batchOf(raw, realm),
         bytes: batchBytes(raw.header),
         recut: recuts,
-        stale: stale(raw.header.source, hour),
+        stale:
+          stale(raw.header.source, hour) ||
+          (raw.header.market && !raw.header.virtualSides),
       };
     }
     return null;

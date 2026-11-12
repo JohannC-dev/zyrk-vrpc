@@ -375,7 +375,7 @@ colonne ; à l'intérieur d'une colonne, aucun bit n'est partagé.
 | Colonne        | Bit                 | Valeur | Sens                                                                                       |
 | -------------- | ------------------- | -----: | ------------------------------------------------------------------------------------------ |
 | `market.flags` | `reserves`          |      1 | `tokenReserve`/`quoteReserve` présents                                                     |
-| `market.flags` | `virtualReserves`   |      2 | les **deux** réserves virtuelles présentes (les fichiers exportés avant les bits 1024/2048 n'ont que celui-ci ; le SDK leur ajoute les deux bits) |
+| `market.flags` | `virtualReserves`   |      2 | les **deux** réserves virtuelles présentes (les fichiers exportés avant les bits 1024/2048 n'ont que celui-ci ; le SDK leur ajoute les deux bits, mais un pool à un seul côté n'y a aucun bit : `zyrk export` télécharge à nouveau ces heures, et un test local qui les lit avertit) |
 | `market.flags` | `multiOpRow`        |      4 | ligne à plusieurs opérations (achat + vente…) : réserves après **toute** la ligne          |
 | `market.flags` | `chainBreak`        |      8 | lecture de token : la ligne précédente du pool, plus ce trade, ne donne pas cette réserve  |
 | `market.flags` | `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, lecture de wallet, événement, ligne après une ligne de pool inversé sans `poolFeeRate`) |

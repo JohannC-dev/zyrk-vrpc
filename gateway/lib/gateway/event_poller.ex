@@ -104,7 +104,9 @@ defmodule Gateway.EventPoller do
 
   defp broadcast(ev) do
     Phoenix.PubSub.broadcast(Gateway.PubSub, "token:" <> ev.mint, {:op, ev})
-    Phoenix.PubSub.broadcast(Gateway.PubSub, "ops", {:op, ev})
+    # Global signal subscribers never read `raw`: no copy of it (and of its
+    # market block) into each of them.
+    Phoenix.PubSub.broadcast(Gateway.PubSub, "ops", {:op, %{ev | raw: nil}})
   end
 
   defp backoff(n), do: min(30_000, 250 * Integer.pow(2, min(n, 7)))
