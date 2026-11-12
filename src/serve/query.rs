@@ -213,6 +213,11 @@ pub(super) fn generation(s: &Store, hour: i64) -> Result<String> {
     let raw = s.hour_revision(hour)?;
     Ok(format!("{:x}", Sha256::digest(raw))[..16].into())
 }
+/// [`generation`] of a content revision (`thp2::content_revision`).
+pub(super) fn generation_of(revision: &[u8; 32]) -> String {
+    let raw: String = revision.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{:x}", Sha256::digest(raw))[..16].into()
+}
 /// What else than its rows a prepared replay hour depends on: its current
 /// `order.t2` (chain or provider order) and `tx.t2`, each as its size and
 /// modification time, `-` when absent or stale. Computing the order of an
