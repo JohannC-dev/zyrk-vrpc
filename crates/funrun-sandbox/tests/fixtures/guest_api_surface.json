@@ -1,0 +1,1081 @@
+{
+  "afterReturn": {
+    "done": true,
+    "keys": [
+      "done",
+      "value"
+    ],
+    "value": "undefined"
+  },
+  "ctx": {
+    "extensible": false,
+    "frozen": true,
+    "props": [
+      [
+        "execution",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "object",
+          "writable": false
+        }
+      ],
+      [
+        "data",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "object",
+          "writable": false
+        }
+      ],
+      [
+        "state",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "object",
+          "writable": false
+        }
+      ],
+      [
+        "jobs",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "object",
+          "writable": false
+        }
+      ],
+      [
+        "storage",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "object",
+          "writable": false
+        }
+      ],
+      [
+        "subscriptions",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "object",
+          "writable": false
+        }
+      ],
+      [
+        "invoke",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 2,
+            "name": "invoke",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async (name, args) => {\n      if (typeof name !== \"string\" || !hasOwn.call(p.functions, name))\n        throw fail(\"unknown_function\", \"Unknown function: \" + StringCtor(name));\n      if (++depth > N.maxDepth) throw fail(\"invocation_depth\", \"Invocation depth exceeded\");\n      try {\n        return await p.functions[name](ctx, args);\n      } finally {\n        depth--;\n      }\n    }"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "log",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 1,
+            "name": "log",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(value) => call({ Log: { value: value === undefined ? null : value } })"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "emit",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 1,
+            "name": "emit",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(value) => call({ Emit: { value: value === undefined ? null : value } })"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "webhook",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "object",
+          "writable": false
+        }
+      ]
+    ],
+    "proto": "Object.prototype",
+    "tag": "[object Object]"
+  },
+  "data": {
+    "extensible": false,
+    "frozen": true,
+    "props": [
+      [
+        "walletTrades",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 2,
+            "name": "",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(key, w) => {\n    if (typeof key !== \"string\") throw fail(\"invalid_argument\", \"Expected an address string\");\n    const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx } = checkWindow(w);\n    return freeze({\n      [asyncIterator]() {\n        let after = null;\n        let done = false;\n        return {\n          async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          },\n          async return(value) {\n            done = true;\n            return { done: true, value };\n          },\n          [asyncIterator]() {\n            return this;\n          },\n        };\n      },\n    });\n  }"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "tokenTrades",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 2,
+            "name": "",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(key, w) => {\n    if (typeof key !== \"string\") throw fail(\"invalid_argument\", \"Expected an address string\");\n    const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx } = checkWindow(w);\n    return freeze({\n      [asyncIterator]() {\n        let after = null;\n        let done = false;\n        return {\n          async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          },\n          async return(value) {\n            done = true;\n            return { done: true, value };\n          },\n          [asyncIterator]() {\n            return this;\n          },\n        };\n      },\n    });\n  }"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "tokenTotals",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 2,
+            "name": "tokenTotals",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async (mint, o) => {\n          if (typeof mint !== \"string\") throw fail(\"invalid_argument\", \"Expected a mint address\");\n          const rawQuote = o ? o.quote : undefined;\n          const quote = rawQuote !== undefined ? StringCtor(rawQuote) : null;\n          return N.totals(mint, quote);\n        }"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "tokenInfo",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 1,
+            "name": "tokenInfo",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async (mint) => {\n          if (typeof mint !== \"string\") throw fail(\"invalid_argument\", \"Expected a mint address\");\n          return N.info(mint);\n        }"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "volumeSearch",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncGeneratorFunction",
+            "length": 1,
+            "name": "volumeSearch",
+            "own": [
+              "length",
+              "name",
+              "prototype"
+            ],
+            "proto": "[object AsyncGeneratorFunction]:prototype,constructor,Symbol(Symbol.toStringTag)",
+            "src": "async function* volumeSearch(params) {\n    let p = { ...params };\n    for (;;) {\n      const page = N.volume(flatParams(p));\n      yield page;\n      const next = page === null || typeof page !== \"object\" ? null : page.nextCursor;\n      if (next === null || next === undefined) return;\n      if (typeof next !== \"string\" || next === p.cursor)\n        throw fail(\"history_unavailable\", \"Invalid next cursor\");\n      const w = page.window;\n      if (w && typeof w === \"object\" && \"since\" in w) p = { ...p, since: w.since, until: w.until };\n      p = { ...p, cursor: next };\n    }\n  }"
+          },
+          "writable": false
+        }
+      ]
+    ],
+    "proto": "Object.prototype",
+    "tag": "[object Object]"
+  },
+  "errors": {
+    "guest": {
+      "ctor": "TypeError",
+      "message": "guest",
+      "name": "TypeError",
+      "own": [
+        "stack",
+        "message"
+      ],
+      "stack": "TypeError: guest\n    at program.js:121:36\n    at Object.surface (program.js:121:62)\n    at async invoke (funrun:bootstrap:474:16)\n    at async funrun:bootstrap:547:21"
+    },
+    "guestInLoop": {
+      "ctor": "Error",
+      "message": "inside 498192",
+      "name": "Error",
+      "own": [
+        "stack",
+        "message"
+      ],
+      "stack": "Error: inside 498192\n    at Object.surface (program.js:119:67)\n    at async invoke (funrun:bootstrap:474:16)\n    at async funrun:bootstrap:547:21"
+    },
+    "info": {
+      "code": "invalid_argument",
+      "ctor": "Error",
+      "message": "Expected a mint address",
+      "name": "Error",
+      "own": [
+        "stack",
+        "message",
+        "code"
+      ],
+      "stack": "Error: Expected a mint address\n    at Object.tokenInfo (funrun:bootstrap:498:47)\n    at Object.surface (program.js:116:36)\n    at async invoke (funrun:bootstrap:474:16)\n    at async funrun:bootstrap:547:21"
+    },
+    "side": {
+      "code": "invalid_argument",
+      "ctor": "Error",
+      "message": "side must be \"buy\" or \"sell\"",
+      "name": "Error",
+      "own": [
+        "stack",
+        "message",
+        "code"
+      ],
+      "stack": "Error: side must be \"buy\" or \"sell\"\n    at checkWindow (funrun:bootstrap:202:13)\n    at Object.walletTrades (funrun:bootstrap:207:109)\n    at Object.surface (program.js:114:18)\n    at async invoke (funrun:bootstrap:474:16)\n    at async funrun:bootstrap:547:21"
+    },
+    "totals": {
+      "code": "invalid_argument",
+      "ctor": "Error",
+      "message": "Expected a mint address",
+      "name": "Error",
+      "own": [
+        "stack",
+        "message",
+        "code"
+      ],
+      "stack": "Error: Expected a mint address\n    at Object.tokenTotals (funrun:bootstrap:492:47)\n    at Object.surface (program.js:115:38)\n    at async invoke (funrun:bootstrap:474:16)\n    at async funrun:bootstrap:547:21"
+    },
+    "tradesKey": {
+      "code": "invalid_argument",
+      "ctor": "Error",
+      "message": "Expected an address string",
+      "name": "Error",
+      "own": [
+        "stack",
+        "message",
+        "code"
+      ],
+      "stack": "Error: Expected an address string\n    at Object.tokenTrades (funrun:bootstrap:206:40)\n    at Object.surface (program.js:112:18)\n    at async invoke (funrun:bootstrap:474:16)\n    at async funrun:bootstrap:547:21"
+    },
+    "tradesWindow": {
+      "code": "invalid_argument",
+      "ctor": "Error",
+      "message": "sinceMs and untilMs must be numbers (ms since epoch)",
+      "name": "Error",
+      "own": [
+        "stack",
+        "message",
+        "code"
+      ],
+      "stack": "Error: sinceMs and untilMs must be numbers (ms since epoch)\n    at checkWindow (funrun:bootstrap:199:13)\n    at Object.tokenTrades (funrun:bootstrap:207:109)\n    at Object.surface (program.js:113:18)\n    at async invoke (funrun:bootstrap:474:16)\n    at async funrun:bootstrap:547:21"
+    },
+    "volume": {
+      "done": false,
+      "value": {
+        "items": [],
+        "nextCursor": null
+      }
+    }
+  },
+  "execution": {
+    "extensible": false,
+    "frozen": true,
+    "props": [
+      [
+        "id",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "string",
+          "writable": false
+        }
+      ],
+      [
+        "workflow",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "string",
+          "writable": false
+        }
+      ],
+      [
+        "program",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "string",
+          "writable": false
+        }
+      ],
+      [
+        "version",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "string",
+          "writable": false
+        }
+      ],
+      [
+        "attempt",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "number",
+          "writable": false
+        }
+      ]
+    ],
+    "proto": "Object.prototype",
+    "tag": "[object Object]"
+  },
+  "generator": {
+    "own": [],
+    "proto": "[object AsyncGenerator]:constructor,next,return,throw,Symbol(Symbol.toStringTag)",
+    "tag": "[object AsyncGenerator]"
+  },
+  "generatorPromise": {
+    "isPromise": true,
+    "own": [],
+    "sameCtor": true,
+    "tag": "[object Promise]"
+  },
+  "generatorResult": {
+    "done": false,
+    "keys": [
+      "value",
+      "done"
+    ]
+  },
+  "info": "object",
+  "infoPromise": {
+    "isPromise": true,
+    "own": [],
+    "sameCtor": true,
+    "tag": "[object Promise]"
+  },
+  "iterable": {
+    "extensible": false,
+    "frozen": true,
+    "props": [
+      [
+        "Symbol(Symbol.asyncIterator)",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 0,
+            "name": "[Symbol.asyncIterator]",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "[asyncIterator]() {\n        let after = null;\n        let done = false;\n        return {\n          async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          },\n          async return(value) {\n            done = true;\n            return { done: true, value };\n          },\n          [asyncIterator]() {\n            return this;\n          },\n        };\n      }"
+          },
+          "writable": false
+        }
+      ]
+    ],
+    "proto": "Object.prototype",
+    "tag": "[object Object]"
+  },
+  "iterator": {
+    "extensible": true,
+    "frozen": false,
+    "props": [
+      [
+        "next",
+        {
+          "configurable": true,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 0,
+            "name": "next",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          }"
+          },
+          "writable": true
+        }
+      ],
+      [
+        "return",
+        {
+          "configurable": true,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 1,
+            "name": "return",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async return(value) {\n            done = true;\n            return { done: true, value };\n          }"
+          },
+          "writable": true
+        }
+      ],
+      [
+        "Symbol(Symbol.asyncIterator)",
+        {
+          "configurable": true,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 0,
+            "name": "[Symbol.asyncIterator]",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "[asyncIterator]() {\n            return this;\n          }"
+          },
+          "writable": true
+        }
+      ]
+    ],
+    "proto": "Object.prototype",
+    "tag": "[object Object]"
+  },
+  "iteratorSelf": true,
+  "jobs": {
+    "extensible": false,
+    "frozen": true,
+    "props": [
+      [
+        "start",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 1,
+            "name": "start",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(i) =>\n          call({\n            JobStart: {\n              function: i && i.function,\n              args: i && i.args,\n              on_complete: (i && i.onComplete) ?? null,\n            },\n          })"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "wait",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 2,
+            "name": "wait",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(ids, o) =>\n          call({\n            JobWait: {\n              ids: isArray(ids) ? ids : [ids],\n              timeout_ms: (o && o.timeoutMs) ?? null,\n            },\n          })"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "result",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 1,
+            "name": "result",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(id) => call({ JobResult: { id } })"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "continue",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 1,
+            "name": "continue",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(args) => call({ Continue: { args } })"
+          },
+          "writable": false
+        }
+      ]
+    ],
+    "proto": "Object.prototype",
+    "tag": "[object Object]"
+  },
+  "nextPromise": {
+    "isPromise": true,
+    "own": [],
+    "sameCtor": true,
+    "tag": "[object Promise]"
+  },
+  "result": {
+    "done": false,
+    "frozen": false,
+    "keys": [
+      "done",
+      "value"
+    ],
+    "proto": "Object.prototype",
+    "valueKeys": [
+      "hour",
+      "source",
+      "complete",
+      "skipped",
+      "length",
+      "addresses",
+      "line",
+      "op",
+      "slot",
+      "timeMs",
+      "receivedMs",
+      "side",
+      "protocol",
+      "mint",
+      "pool",
+      "trader",
+      "quoteMint",
+      "tokenRaw",
+      "tokenDecimals",
+      "quoteRaw",
+      "quoteDecimals",
+      "tokenAmount",
+      "quoteAmount",
+      "price",
+      "priceSol",
+      "priceUsd",
+      "quotePriceUsd",
+      "usdValue"
+    ],
+    "valueTag": "[object Object]"
+  },
+  "returnPromise": {
+    "isPromise": true,
+    "own": [],
+    "sameCtor": true,
+    "tag": "[object Promise]"
+  },
+  "returnResult": {
+    "done": true,
+    "keys": [
+      "done",
+      "value"
+    ],
+    "proto": "Object.prototype",
+    "value": 5
+  },
+  "state": {
+    "extensible": false,
+    "frozen": true,
+    "props": [
+      [
+        "get",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 1,
+            "name": "get",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(key) => call({ StateGet: { key } })"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "set",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 2,
+            "name": "set",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(key, value) => call({ StateSet: { key, value } })"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "delete",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 1,
+            "name": "delete",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(key) => call({ StateDelete: { key } })"
+          },
+          "writable": false
+        }
+      ]
+    ],
+    "proto": "Object.prototype",
+    "tag": "[object Object]"
+  },
+  "storage": {
+    "extensible": false,
+    "frozen": true,
+    "props": [
+      [
+        "short",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "object",
+          "writable": false
+        }
+      ],
+      [
+        "long",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "object",
+          "writable": false
+        }
+      ],
+      [
+        "durable",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": "object",
+          "writable": false
+        }
+      ]
+    ],
+    "proto": "Object.prototype",
+    "tag": "[object Object]"
+  },
+  "storageShort": {
+    "extensible": false,
+    "frozen": true,
+    "props": [
+      [
+        "put",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 3,
+            "name": "put",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async (key, value, options) => {\n      keyOf(key);\n      const o = putOptions(options, value);\n      const bytes = bytesOf(value);\n      if (bytes.length <= CHUNK)\n        return head(await call({ StoragePut: { area, key, data: N.b64encode(bytes), options: o } }));\n      const w = await openWriter(key, o);\n      try {\n        await w.write(bytes);\n      } catch (e) {\n        await w.abort().catch(() => {});\n        throw e;\n      }\n      return w.close();\n    }"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "get",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 2,
+            "name": "get",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async (key, range) => {\n      keyOf(key);\n      const offset = range && range.offset !== undefined ? range.offset : 0;\n      const length = range && range.length !== undefined ? range.length : Number.MAX_SAFE_INTEGER;\n      if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0)\n        throw bad(\"offset and length must be non-negative integers\");\n      const r = await read(key, offset, length);\n      if (r === null) return null;\n      return freeze({ ...head(r.first), body: r.body });\n    }"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "head",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 1,
+            "name": "head",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async (key) => {\n        const r = await call({ StorageHead: { area, key: keyOf(key) } });\n        return r === null ? null : head(r);\n      }"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "delete",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 2,
+            "name": "delete",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async (key, o) => {\n        const rawMatch = o ? o.ifMatch : undefined;\n        if (rawMatch !== undefined && rawMatch !== null && typeof rawMatch !== \"string\")\n          throw bad(\"ifMatch must be an etag string\");\n        await call({ StorageDelete: { area, key: keyOf(key), if_match: rawMatch === undefined ? null : rawMatch } });\n      }"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "list",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 2,
+            "name": "list",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async (prefix, o) => {\n        const p = prefix === undefined || prefix === null ? \"\" : prefix;\n        if (typeof p !== \"string\") throw bad(\"prefix must be a string\");\n        const max = o && o.maxObjects !== undefined ? o.maxObjects : null;\n        const after = o && o.after !== undefined && o.after !== null ? keyOf(o.after) : null;\n        if (max !== null && (!Number.isSafeInteger(max) || max < 1))\n          throw bad(\"maxObjects must be a positive integer\");\n        const r = await call({ StorageList: { area, prefix: p, after, max_objects: max } });\n        // An array of summaries, plus where the next page starts (`after: cursor`).\n        const page = r.objects.map(summary);\n        page.cursor = r.cursor;\n        page.truncated = r.cursor !== null;\n        return freeze(page);\n      }"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "usage",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 0,
+            "name": "usage",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async () => freeze(await call({ StorageUsage: { area } }))"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "getText",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 1,
+            "name": "getText",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async (key) => {\n      const r = await get(key);\n      return r === null ? null : textDecoder.decode(r.body);\n    }"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "getJSON",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 1,
+            "name": "getJSON",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async (key) => {\n        const text = await getText(key);\n        return text === null ? null : parse(text);\n      }"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "putJSON",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 3,
+            "name": "putJSON",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async (key, value, options) => {\n        let text;\n        try {\n          text = stringify(value);\n        } catch (e) {\n          throw bad(\"Not JSON: \" + StringCtor(e && e.message));\n        }\n        if (text === undefined) throw bad(\"Not JSON\");\n        return put(key, text, { ...(options || {}), contentType: \"application/json\" });\n      }"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "writer",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "AsyncFunction",
+            "length": 2,
+            "name": "writer",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
+            "src": "async (key, options) => openWriter(keyOf(key), putOptions(options, undefined))"
+          },
+          "writable": false
+        }
+      ]
+    ],
+    "proto": "Object.prototype",
+    "tag": "[object Object]"
+  },
+  "subscriptions": {
+    "extensible": false,
+    "frozen": true,
+    "props": [
+      [
+        "set",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 2,
+            "name": "set",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(name, subscription) => call({ Subscribe: { name, subscription } })"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "remove",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 1,
+            "name": "remove",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(name) => call({ Unsubscribe: { name } })"
+          },
+          "writable": false
+        }
+      ],
+      [
+        "replay",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 1,
+            "name": "replay",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(request) => call({ Replay: { request } })"
+          },
+          "writable": false
+        }
+      ]
+    ],
+    "proto": "Object.prototype",
+    "tag": "[object Object]"
+  },
+  "ticks": {
+    "badTotals": 1,
+    "info": 1,
+    "next": 1,
+    "nextEmpty": 1,
+    "totals": 1,
+    "volume": 2
+  },
+  "totals": {
+    "trades": 1
+  },
+  "totalsPromise": {
+    "isPromise": true,
+    "own": [],
+    "sameCtor": true,
+    "tag": "[object Promise]"
+  },
+  "walletIterable": {
+    "extensible": false,
+    "frozen": true,
+    "props": [
+      [
+        "Symbol(Symbol.asyncIterator)",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 0,
+            "name": "[Symbol.asyncIterator]",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "[asyncIterator]() {\n        let after = null;\n        let done = false;\n        return {\n          async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          },\n          async return(value) {\n            done = true;\n            return { done: true, value };\n          },\n          [asyncIterator]() {\n            return this;\n          },\n        };\n      }"
+          },
+          "writable": false
+        }
+      ]
+    ],
+    "proto": "Object.prototype",
+    "tag": "[object Object]"
+  },
+  "webhook": {
+    "extensible": false,
+    "frozen": true,
+    "props": [
+      [
+        "send",
+        {
+          "configurable": false,
+          "enumerable": true,
+          "value": {
+            "ctor": "Function",
+            "length": 2,
+            "name": "send",
+            "own": [
+              "length",
+              "name"
+            ],
+            "proto": "Function.prototype",
+            "src": "(payload, o) =>\n          call({\n            WebhookSend: {\n              payload: payload === undefined ? null : payload,\n              drop_if_full: !!o && o.onFull === \"drop\",\n            },\n          })"
+          },
+          "writable": false
+        }
+      ]
+    ],
+    "proto": "Object.prototype",
+    "tag": "[object Object]"
+  }
+}
