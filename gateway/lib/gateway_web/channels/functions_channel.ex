@@ -25,9 +25,13 @@ defmodule GatewayWeb.FunctionsChannel do
   def join("functions", params, socket) do
     cursor = params["after_seq"]
 
-    # `current_key` keeps the account the socket was opened with.
-    with {:ok, key} <- GatewayWeb.StreamSocket.current_key(socket),
-         true <- key.functions_enabled == true and is_binary(key.account_id),
+    # `current_key` keeps the account the socket was opened with. Refusals:
+    # `unauthorized` when the key no longer grants the socket (as the trades
+    # and signals joins), `functions_disabled` when the key lost Functions
+    # (as HTTP's 403 and the stream's `status`), `functions_unavailable` for
+    # the rest (cursor, subscription limit, poller).
+    with {:key, {:ok, key}} <- {:key, GatewayWeb.StreamSocket.current_key(socket)},
+         {:functions, true} <- {:functions, functions?(key)},
          true <- is_nil(cursor) or (is_integer(cursor) and cursor >= 0),
          :ok <-
            Gateway.Connections.subscribe(
@@ -46,9 +50,13 @@ defmodule GatewayWeb.FunctionsChannel do
          restarts: 0
        )}
     else
+      {:key, :error} -> {:error, %{reason: "unauthorized"}}
+      {:functions, false} -> {:error, %{reason: "functions_disabled"}}
       _ -> {:error, %{reason: "functions_unavailable"}}
     end
   end
+
+  defp functions?(key), do: key.functions_enabled == true and is_binary(key.account_id)
 
   @impl true
   def handle_info({:functions_page, account, cursor, page}, socket)
@@ -139,8 +147,7 @@ defmodule GatewayWeb.FunctionsChannel do
   # nothing is pushed until the channel goes down with it.
   defp allowed(socket) do
     case GatewayWeb.StreamSocket.current_key(socket) do
-      {:ok, %{functions_enabled: true}} -> :ok
-      {:ok, _} -> disabled(socket)
+      {:ok, key} -> if functions?(key), do: :ok, else: disabled(socket)
       :error -> {:noreply, socket}
     end
   end

@@ -123,7 +123,7 @@ defmodule Gateway.KeyChangesTest do
       assert {:error, %{reason: "unauthorized"}} =
                subscribe_and_join(socket, GatewayWeb.SignalsChannel, "signals")
 
-      assert {:error, %{reason: "functions_unavailable"}} =
+      assert {:error, %{reason: "unauthorized"}} =
                subscribe_and_join(socket, GatewayWeb.FunctionsChannel, "functions")
 
       for _ <- 1..3,
@@ -145,7 +145,7 @@ defmodule Gateway.KeyChangesTest do
     Keys.put_all([row(@a, %{"functionsEnabled" => false}), row(@b)])
     assert Keys.functions_enabled("acct-1") == {:ok, true}
 
-    assert {:error, %{reason: "functions_unavailable"}} =
+    assert {:error, %{reason: "functions_disabled"}} =
              subscribe_and_join(socket, GatewayWeb.FunctionsChannel, "functions")
 
     # Raised limits apply to joins without a reconnect.

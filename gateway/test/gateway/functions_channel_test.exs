@@ -82,7 +82,7 @@ defmodule Gateway.FunctionsChannelTest do
     Gateway.Keys.put_all([Map.put(row, "functionsEnabled", false)])
     assert_receive {:DOWN, ^ref, :process, _, :normal}, 5_000
 
-    assert {:error, %{reason: "functions_unavailable"}} =
+    assert {:error, %{reason: "functions_disabled"}} =
              subscribe_and_join(socket, GatewayWeb.FunctionsChannel, "functions")
   end
 
@@ -91,7 +91,7 @@ defmodule Gateway.FunctionsChannelTest do
     {:ok, key} = Gateway.Keys.verify(@raw)
     socket = socket(GatewayWeb.StreamSocket, "key:" <> @id, %{key: key})
 
-    assert {:error, %{reason: "functions_unavailable"}} =
+    assert {:error, %{reason: "functions_disabled"}} =
              subscribe_and_join(socket, GatewayWeb.FunctionsChannel, "functions")
 
     Gateway.Keys.put_all([row])
@@ -407,7 +407,7 @@ defmodule Gateway.FunctionsChannelTest do
 
       socket = socket(GatewayWeb.StreamSocket, "key:" <> @id, %{key: verify!(@raw)})
 
-      assert {:error, %{reason: "functions_unavailable"}} =
+      assert {:error, %{reason: "functions_disabled"}} =
                subscribe_and_join(socket, GatewayWeb.FunctionsChannel, "functions")
     end
 
