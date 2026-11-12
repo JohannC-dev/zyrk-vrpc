@@ -1,7 +1,7 @@
 /**
  * Exported hours (`zyrk export`): one {@link HourBatch} per file, columnar,
- * zstd-compressed. Same layout as `crates/history-columns/src/export.rs`,
- * which writes them on the server:
+ * zstd-compressed. Same layout as the files the server
+ * writes:
  *
  * ```text
  * "ZHB1" | u32 LE header length | header JSON | zero padding to 8 |

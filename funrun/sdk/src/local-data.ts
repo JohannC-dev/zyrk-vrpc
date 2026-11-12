@@ -1,6 +1,6 @@
 /**
  * Exported history on disk (`zyrk export`) and the reads of `ctx.data` over
- * it, with the rules of `history_columns::ColumnsReader` (window check,
+ * it, with the rules of the service's history reader (window check,
  * coverage, `partial_coverage`, empty incomplete hours, one hour per batch).
  *
  * Layout of a data directory:
@@ -180,8 +180,8 @@ export const sha256 = (bytes: Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex");
 
 // ---------------------------------------------------------------- coverage --
-// `history_columns::{require, hour_complete}` and `query::coverage_live`'s
-// `complete`, over the coverage of the export window. A narrower window has
+// The service's coverage rules (`complete` of the window, complete hours),
+// over the coverage of the export window. A narrower window has
 // a subset of its gaps, so the answer is the server's.
 
 const served = (c: Coverage) => {
@@ -317,7 +317,7 @@ const withComplete = (raw: RawHour, complete: boolean): RawHour =>
 
 // ------------------------------------------------------------- read bytes --
 
-/** `funrun_sandbox::natives::batch_bytes`: what a batch costs against `readBytes`. */
+/** What a batch costs against `readBytes`, as the service counts it. */
 export function batchBytes(h: HourHeader): number {
   const perRow =
     4 +
@@ -416,7 +416,7 @@ export class LocalData {
 
   /**
    * The next batch of a read after `afterHour` (`null`: none left), as
-   * `ColumnsReader::read_hour` answers it. Throws {@link ReadFailed}.
+   * the service's reader answers it. Throws {@link ReadFailed}.
    */
   readHour(
     s: ReadSpec,

@@ -347,7 +347,7 @@ export const MarketFlag = {
  * trade `i`. Reserves are raw integers (token at `tokenDecimals`, quote at
  * `quoteDecimals`): the state of the pool **after** the provider row of the
  * trade. `0` when absent (see `flags`). Rates in basis points, `NaN` when
- * absent. See docs/FUNCTIONS.md, "Pool state".
+ * absent.
  */
 export interface MarketColumns {
   /** Real reserves (provider `tokensInPool`, `quoteInPool`). */
@@ -382,8 +382,8 @@ export interface MarketColumns {
  * Latest known token metadata (`ctx.data.tokenInfo`, also `metadata` of
  * `tokenTotals`): provider values copied verbatim from the newest row of the
  * mint that is cheap to reach, `null` when the row lacks them. `name`,
- * `symbol` and `uri` of stored hours come from the hour's `tokens.t2` (the
- * newest hour that has them), cut at 128, 64 and 512 UTF-8 bytes.
+ * `symbol` and `uri` of sealed hours come from the token index of the newest
+ * sealed hour that has them, cut at 128, 64 and 512 UTF-8 bytes.
  */
 export type TokenMetadata = {
   readonly name: string | null;
@@ -876,10 +876,9 @@ export interface ExecutionInfo {
 }
 
 // ---------------------------------------------------------------- storage --
-// Shaped like Lakebed's storage (`StorageProvider`, `StorageErrorCode`,
-// `StorageLedgerUsage`), with TTL areas and a few helpers on top.
+// A small object store per account, with TTL areas and a few helpers on top.
 
-/** Lakebed's `StoragePutOptions` (every field optional here). */
+/** Options of `put` (every field optional). */
 export interface StoragePutOptions {
   /** `type/subtype`; parameters are dropped. Default: `text/plain` for a string, else `application/octet-stream`. */
   readonly contentType?: string;
@@ -894,7 +893,7 @@ export interface StoragePutOptions {
   readonly ifMatch?: string;
 }
 
-/** Lakebed's `StorageObjectHead`, plus where the object stands in time. */
+/** The head of a stored object, with where it stands in time. */
 export interface StorageObjectHead {
   readonly key: string;
   readonly size: number;
@@ -910,12 +909,12 @@ export interface StorageObjectHead {
   readonly etag: string;
 }
 
-/** Lakebed's `StorageReadResult`. With a range, `body` is that range and `size` the whole object's. */
+/** What `get` answers. With a range, `body` is that range and `size` the whole object's. */
 export interface StorageReadResult extends StorageObjectHead {
   readonly body: Uint8Array;
 }
 
-/** Lakebed's `StorageObjectSummary` (what `list` answers), plus expiry. */
+/** One object of a `list` answer, with its expiry. */
 export interface StorageObjectSummary {
   readonly key: string;
   readonly size: number;
@@ -925,7 +924,7 @@ export interface StorageObjectSummary {
 }
 
 /**
- * What `list` answers: Lakebed's array of summaries, plus `cursor` (pass it
+ * What `list` answers: an array of summaries, plus `cursor` (pass it
  * as `after` for the next page, `null` at the end) and `truncated`.
  */
 export type StorageListPage = StorageObjectSummary[] & {
@@ -933,7 +932,7 @@ export type StorageListPage = StorageObjectSummary[] & {
   readonly truncated: boolean;
 };
 
-/** Lakebed's `StorageLedgerUsage` for one area of the account, with its limits. */
+/** Usage of one storage area of the account, with its limits. */
 export interface StorageUsage {
   readonly area: "short" | "long" | "durable";
   readonly initialized: boolean;
@@ -978,13 +977,13 @@ export interface StorageWriter {
  * execution fails afterwards.
  */
 export interface StorageArea {
-  /** Lakebed's `put`. Answers the new head. */
+  /** Writes an object. Answers the new head. */
   put(
     key: string,
     body: StorageBody,
     options?: StoragePutOptions,
   ): Promise<StorageObjectHead>;
-  /** Lakebed's `get`; `range` reads part of a large object. `null` when absent or expired. */
+  /** Reads an object; `range` reads part of a large object. `null` when absent or expired. */
   get(
     key: string,
     range?: { offset?: number; length?: number },
@@ -993,7 +992,7 @@ export interface StorageArea {
   /** Idempotent. With `ifMatch`, only if the object still has that etag (`precondition_failed`). */
   delete(key: string, options?: { ifMatch?: string }): Promise<void>;
   /**
-   * Lakebed's `list`: keys starting with `prefix`, in byte order, at most
+   * Lists keys starting with `prefix`, in byte order, at most
    * `maxObjects` (1000). For the next page, pass the last key as `after`.
    */
   list(
@@ -1083,7 +1082,7 @@ export interface Context {
     remove(name: string): Promise<void>;
     /**
      * Replays history to a function of this program, in the live delivery
-     * format (see `docs/FUNCTIONS.md`, Replay). Refused inside a replay.
+     * format. Refused inside a replay.
      */
     replay(request: ReplayRequest): Promise<ReplayRecord>;
   };
@@ -1182,7 +1181,7 @@ export function compareTradeIds(a: string, b: string): number {
 
 /**
  * Id of a live-feed operation, in the {@link tradeId} format (`operation.id`
- * as delivered by funrun, else `order.ord`); `null` without order.
+ * as delivered to subscriptions, else `order.ord`); `null` without order.
  */
 export function operationTradeId(operation: MarketOperation): string | null {
   const id = (operation as { readonly id?: unknown }).id;
@@ -1368,12 +1367,12 @@ export type SdkErrorCode =
   | "subscription_limit"
   | "price_subscription_limit"
   | "output_limit"
-  // User storage (ctx.storage), Lakebed's codes then ours.
+  // User storage (ctx.storage).
   | StorageErrorCode
   // Anything newer: always compare to a string.
   | (string & {});
 
-/** Lakebed's `StorageErrorCode`, plus `already_exists`, `value_changed`, `io_limit`, `upload_limit`, `precondition_failed`. */
+/** Error codes of user storage (`ctx.storage` and the HTTP storage routes). */
 export type StorageErrorCode =
   | "quota_exceeded"
   | "too_large"
@@ -1388,7 +1387,7 @@ export type StorageErrorCode =
   | "upload_limit"
   | "precondition_failed";
 
-/** HTTP status of each storage code (Lakebed's for its seven). */
+/** HTTP status of each storage code. */
 export const STORAGE_STATUS_BY_CODE: Readonly<
   Record<StorageErrorCode, number>
 > = {

@@ -253,7 +253,7 @@ class Http {
   }
 }
 
-/** Meta of an export answer (`history_columns::export::hour_response`). */
+/** Meta of an export answer. */
 interface HourMeta {
   readonly format?: string;
   readonly coverage?: ReadMeta["coverage"];

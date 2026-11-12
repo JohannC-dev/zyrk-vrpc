@@ -248,8 +248,7 @@ export const V1_MIGRATION = `The 0.1 data API was removed in @johannc-dev/zyrk 0
   kind "volumeSearch"     -> for await (const page of ctx.data.volumeSearch({ since, until, ... }))
 
 No cursor, no page of 1000: each batch is one hour (batch.length trades, one typed array per field).
-"allow_partial" becomes "allowPartial"; trade ids are "hour:line:op" (tradeId(batch, i)).
-Guide: docs/FUNCTIONS.md, section "Migration depuis 0.1".`;
+"allow_partial" becomes "allowPartial"; trade ids are "hour:line:op" (tradeId(batch, i)).`;
 
 // --------------------------------------------------------------- typecheck --
 
