@@ -436,6 +436,20 @@ fn volume_cursor_preserves_mint_ties_and_usd_is_explicitly_unavailable() -> Resu
     assert!(first["items"][0]["mint"].as_str() < second["items"][0]["mint"].as_str());
     assert_eq!(first["items"][0]["volume"], second["items"][0]["volume"]);
     assert!(second["nextCursor"].is_null());
+    // The quote counted is named, as in `/totals`.
+    assert_eq!(first["quoteMint"], QUOTE);
+    assert_eq!(first["quoteDecimals"], 9);
+    // A ranking needs one quote: `auto` (per token) is refused.
+    let mut auto = p.clone();
+    auto.insert("quote".into(), "auto".into());
+    assert_eq!(
+        query::volume_search(&s, &auto)
+            .unwrap_err()
+            .downcast::<query::ApiError>()
+            .unwrap()
+            .code,
+        "invalid_quote"
+    );
     p.insert("currency".into(), "USD".into());
     assert_eq!(
         query::volume_search(&s, &p)
@@ -484,10 +498,11 @@ fn malformed_cursor_and_skipped_amounts_do_not_claim_complete_history() -> Resul
     Ok(())
 }
 
-/// A token quoted in another token (not SOL, not USDC): its totals default to
-/// that quote, at the quote's decimals (`quoteDecimals` of its rows), and
-/// are complete since its creation. Before: SOL by default (no trade), and
-/// with `quote` a volume at 18 decimals never declared complete.
+/// A token quoted in another token (not SOL, not USDC): with `quote=auto` or
+/// that quote, its totals count in it, at the quote's decimals
+/// (`quoteDecimals` of its rows), complete since its creation. Without
+/// `quote` they stay in SOL (no trade), its quote listed in `quotes`.
+/// Before: a volume at 18 decimals never declared complete, no `quotes`.
 #[test]
 fn totals_of_a_token_quoted_in_another_token_use_its_quote_and_decimals() -> Result<()> {
     const OTHER: &str = "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh";
@@ -507,10 +522,24 @@ fn totals_of_a_token_quoted_in_another_token_use_its_quote_and_decimals() -> Res
     ])?;
     let mut s = Store::snapshot(dir.path())?;
     let by_default = query::token_totals(&mut s, MINT, &Default::default())?;
+    assert_eq!(
+        (
+            by_default["quoteMint"].as_str(),
+            by_default["buys"].as_u64()
+        ),
+        (Some(QUOTE), Some(0))
+    );
+    assert_eq!(
+        by_default["quotes"],
+        json!([{"quoteMint": OTHER, "buys": 2, "sells": 1}])
+    );
+    let mut auto = query::Params::new();
+    auto.insert("quote".into(), "auto".into());
+    let auto = query::token_totals(&mut s, MINT, &auto)?;
     let mut p = query::Params::new();
     p.insert("quote".into(), OTHER.into());
     let asked = query::token_totals(&mut s, MINT, &p)?;
-    for t in [&by_default, &asked] {
+    for t in [&auto, &asked] {
         assert_eq!(t["quoteMint"], OTHER, "{t}");
         assert_eq!(t["quoteDecimals"], 8);
         assert_eq!(

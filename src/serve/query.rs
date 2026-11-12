@@ -1251,6 +1251,10 @@ fn quote_trades(
         for ((_, q), series) in &c.series {
             let e = by.entry(q.as_str()).or_default();
             for (&m, k) in &series.minutes {
+                // Minutes `Volume::add` rejects are not counted here either.
+                if k.buy_quote < 0 || k.sell_quote < 0 {
+                    continue;
+                }
                 if (since..until).contains(&((m as i64) * 60_000)) {
                     e.0 += k.buys;
                     e.1 += k.sells;
@@ -1267,9 +1271,9 @@ fn quote_trades(
     v
 }
 
-/// `quote` of `/totals` when none is asked: SOL when the token has SOL
-/// trades (or none at all), else its quote with the most trades.
-fn default_quote(quotes: &[(String, u64, u64)]) -> String {
+/// `quote=auto` of `/totals`: SOL when the token has SOL trades (or none at
+/// all), else its quote with the most trades.
+fn auto_quote(quotes: &[(String, u64, u64)]) -> String {
     match quotes.first() {
         Some((q, _, _)) if !quotes.iter().any(|x| x.0 == SOL_MINT) => q.clone(),
         _ => SOL_MINT.to_owned(),
@@ -1567,8 +1571,19 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
             json!({"reason":"Candles do not contain USD valuations"})
         ));
     }
+    // Same convention as `/totals`: SOL without `quote`, the response names
+    // the quote counted (`quoteMint`, `quoteDecimals`). A ranking compares
+    // tokens in one quote: `auto` (each token its own quote) has no meaning.
     let quote = p.get("quote").map(String::as_str).unwrap_or(SOL_MINT);
-    let scale = ops::known_quote_decimals(quote).unwrap_or(18) as u32;
+    if quote == "auto" {
+        bail!(api_err(
+            400,
+            "invalid_quote",
+            json!({"reason":"quote=auto chooses a quote per token; a volume ranking needs one quote: pass quote=<mint> (SOL by default)"})
+        ));
+    }
+    let quote_decimals = ops::known_quote_decimals(quote);
+    let scale = quote_decimals.unwrap_or(18) as u32;
     let min = p.get("min").map(|v| scaled(v)).transpose()?.unwrap_or(0);
     let max = p
         .get("max")
@@ -1728,7 +1743,7 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
     };
     let items:Vec<_>=sorted.into_iter().map(|(a,m,v)|json!({"mint":m,"volume":dec_text(a,18),"buyVolume":dec_text(v.buy,18),"sellVolume":dec_text(v.sell,18),"buys":v.buys,"sells":v.sells,"volumeRaw":(a/10i128.pow(18-scale)).to_string()})).collect();
     Ok(
-        json!({"items":items,"nextCursor":next,"unit":quote,"scale":scale,"partial":partial,"coverage":cov,"window":{"since":since,"until":until},"definition":"sum of buy and sell quote amounts across pools"}),
+        json!({"items":items,"nextCursor":next,"quoteMint":quote,"quoteDecimals":quote_decimals,"unit":quote,"scale":scale,"partial":partial,"coverage":cov,"window":{"since":since,"until":until},"definition":"sum of buy and sell quote amounts across pools"}),
     )
 }
 
@@ -2063,11 +2078,13 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
         .map(|o| o.summary(&live.hours, mint));
     let open_curves = summary.as_ref().map_or(&[][..], |s| &s.curves[..]);
     let quotes = quote_trades(&sealed, open_curves, since, until);
-    // Without `quote`: SOL, unless the token has trades in other quotes only
-    // (then the one with the most trades).
-    let quote = match p.get("quote") {
-        Some(q) => q.clone(),
-        None => default_quote(&quotes),
+    // Without `quote`: SOL, as always (a caller's SOL amounts never change
+    // currency); `quote=auto`: SOL, unless the token has trades in other
+    // quotes only (then the one with the most trades). `quotes` lists them.
+    let quote = match p.get("quote").map(String::as_str) {
+        Some("auto") => auto_quote(&quotes),
+        Some(q) => q.to_owned(),
+        None => SOL_MINT.to_owned(),
     };
     let quote = quote.as_str();
     for c in &sealed {

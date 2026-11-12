@@ -485,8 +485,6 @@ fn market_columns_give_the_pool_state_after_each_row() -> Result<()> {
     Ok(())
 }
 
-/// The event rows of the open hour (journal, read through the shared index
-/// and through a published snapshot) are those of the same rows sealed:
 /// The creations of a wallet in the open hour: the same through the shared
 /// open-hour index and the sandboxes' published snapshot.
 #[test]
@@ -516,6 +514,8 @@ fn a_wallet_read_gets_its_open_hour_creations_through_the_snapshot_too() -> Resu
     Ok(())
 }
 
+/// The event rows of the open hour (journal, read through the shared index
+/// and through a published snapshot) are those of the same rows sealed:
 /// every kind, every column but the line numbering.
 #[test]
 fn open_hour_events_equal_sealed_hour_events() -> Result<()> {

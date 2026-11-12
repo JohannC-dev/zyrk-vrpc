@@ -190,7 +190,7 @@ const exportCommand = Command.make(
       "totals",
       "Also save the totals of this mint (ctx.data.tokenTotals, tokenInfo)",
     ),
-    quote: optionalString("quote", "Quote mint of --totals"),
+    quote: optionalString("quote", "Quote mint of --totals, or auto"),
     "volume-search": optionalString(
       "volume-search",
       "Also save every page of ctx.data.volumeSearch(<json params>)",

@@ -487,9 +487,10 @@ Pensez
 à sauter ces lignes (`side[i] === Side.event`) quand vous additionnez des
 trades ; `sideOf` refuse une ligne d'événement.
 
-**Devise de `tokenTotals`.** Sans `quote` : SOL, sauf si le token n'a de
-trades que dans d'autres devises (alors celle qui a le plus de trades ;
-égalité : la plus petite adresse). `quoteMint` dit laquelle, `quotes` liste
+**Devise de `tokenTotals`.** Sans `quote` : SOL, toujours (des montants lus
+en SOL ne changent jamais de devise). `quote: "auto"` : SOL, sauf si le token
+n'a de trades que dans d'autres devises (alors celle qui a le plus de trades ;
+égalité : l'ordre alphabétique de l'adresse). `quoteMint` dit laquelle, `quotes` liste
 toutes celles du token (`[{quoteMint, buys, sells}]`, sur les heures retenues
 et ouvertes, le plus de trades d'abord) et `quoteDecimals` les décimales de
 `cumulativeRaw`, `buyRaw` et `sellRaw` : 9 pour SOL, 6 pour USDC, sinon
@@ -497,7 +498,10 @@ et ouvertes, le plus de trades d'abord) et `quoteDecimals` les décimales de
 elles sont dans cette devise. Sans elles (`null`), les montants restent à 18
 décimales et `sinceCreation.complete` est `false`. Avant cette version, une
 devise autre que SOL/USDC était toujours à 18 décimales et jamais complète, et
-un token coté hors SOL lu sans `quote` rendait 0 trade.
+un token coté hors SOL lu sans `quote` rendait 0 trade sans dire dans quelle
+devise il s'échange (`quotes` le dit maintenant). Un export local fait avant
+(`zyrk export --totals`) garde l'ancienne réponse, sans `quotes` ni
+`quoteDecimals` : le refaire.
 
 `tokenTotals` renvoie aussi `creation` : `timeMs`, `slot`, `signature`,
 `signer`, `creator`, `pool`, `initialBuyRaw`, et les `name`, `symbol`, `uri`
@@ -1345,7 +1349,7 @@ code, jamais le message (qui peut changer). Codes actuels :
 | `read_time_limit`                                                                                  | plus de 30 s passées à servir les lectures          | lire moins, ou `continue`                     |
 | `op_limit` / `rpc_limit`                                                                           | plus de 10 000 appels `ctx`                         | regrouper                                     |
 | `query_work_limit`                                                                                 | `volumeSearch`/`tokenTotals` trop coûteux           | fenêtre plus courte                           |
-| `invalid_parameter`, `invalid_limit`, `invalid_amount`, `invalid_cursor`, `usd_volume_unavailable` | paramètre refusé par `volumeSearch`                 | corriger les paramètres                       |
+| `invalid_parameter`, `invalid_limit`, `invalid_amount`, `invalid_cursor`, `usd_volume_unavailable`, `invalid_quote` | paramètre refusé par `volumeSearch`                 | corriger les paramètres                       |
 
 ```ts
 import { isSdkError } from "@johannc-dev/zyrk";

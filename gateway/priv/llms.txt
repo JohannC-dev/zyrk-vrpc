@@ -209,8 +209,8 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   buyRaw, sellRaw, buys, sells, known, asOfMs, scope, coverage, partial,
   sinceCreation: {complete, createdMs, reason}, creation, metadata}` (raw
   amounts are decimal strings, in units of `quoteDecimals`). Without
-  `quote`: SOL, unless the token has trades in other quotes only (then its
-  quote with the most trades). `quotes` lists every quote the token traded
+  `quote`: SOL, always. `quote: "auto"`: SOL, unless the token has trades in
+  other quotes only (then its quote with the most trades). `quotes` lists every quote the token traded
   in, `{quoteMint, buys, sells}`, most trades first. `quoteDecimals` is
   known for SOL, USDC and any quote the token's rows give (else `null`:
   amounts are then at 18 decimals and never complete). The sum covers
@@ -236,12 +236,15 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   then by mint), an async iterator of pages (the SDK follows the cursor).
   `since`/`until` are Unix **seconds aligned to the minute**, range
   `[since, until)`, ≤ 31 days. `min`/`max` are decimal amounts of the quote
-  (default SOL; `quote: <mint>` for another). `limit`: items per page, 1 to
+  (default SOL; `quote: <mint>` for another; `quote: "auto"` is refused with
+  `invalid_quote`: a ranking compares tokens in one quote). `limit`: items per page, 1 to
   1000 (default 100). `allow_partial` is `false` by default: a window with a
   coverage gap (or before the retained history) fails with
   `partial_coverage`; pass `allow_partial: true` to rank what is there
-  (`partial: true` on the page). A page is `{items, nextCursor, unit, scale,
-  partial, coverage, window}`, each item `{mint, volume, buyVolume,
+  (`partial: true` on the page). A page is `{items, nextCursor, quoteMint,
+  quoteDecimals, unit, scale, partial, coverage, window}` (`quoteMint`: the
+  quote counted, as in `tokenTotals`; `quoteDecimals`: 9 for SOL, 6 for USDC,
+  else `null`; `unit`/`scale` say the same), each item `{mint, volume, buyVolume,
   sellVolume, buys, sells, volumeRaw}` (decimal strings; `volumeRaw` at
   `scale` decimals: 9 for SOL, 6 for USDC, 18 for another quote). A page that needs
   more than 5 s of work (or 4096 stored blocks) fails with

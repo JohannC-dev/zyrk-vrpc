@@ -1047,10 +1047,14 @@ export interface Context {
      * Volume of a token since its creation (`cumulativeRaw`, `buyRaw`,
      * `sellRaw`, `buys`, `sells`, `sinceCreation.complete`, `coverage`), its
      * `creation` and `metadata`, as JSON. Amounts are in `quoteMint` at
-     * `quoteDecimals`; without `quote`: SOL, unless the token trades in other
-     * quotes only (then its most traded one; `quotes` lists them all).
+     * `quoteDecimals`; without `quote`: SOL; `quote: "auto"`: SOL unless the
+     * token trades in other quotes only (then its most traded one; `quotes`
+     * lists them all).
      */
-    tokenTotals(mint: Address, options?: { quote?: Address }): Promise<Json>;
+    tokenTotals(
+      mint: Address,
+      options?: { quote?: Address | "auto" },
+    ): Promise<Json>;
     /**
      * Latest known metadata and the creation, at most two blocks read (no
      * volumes).
