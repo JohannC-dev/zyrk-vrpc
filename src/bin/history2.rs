@@ -939,6 +939,9 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
     // A version 1 index starts its split here (one short transaction); the
     // materializer moves its rows between seals (`split_for`).
     migrate_index(&db)?;
+    // Stores made before store ids get one (the per-day wallet indexes
+    // record it).
+    db.execute_batch(token_history::thp2::STORE_ID)?;
     db.execute_batch(LIVE_SCHEMA)?;
     // Rollback journal: a write that spills its cache takes the exclusive lock
     // early and blocks readers until its commit. An hour's index rows fit in
@@ -1066,7 +1069,14 @@ fn append_hour(
         }
         commit(t, "token rows")?;
     }
+    // The hour's files are in place: a day index built before them no longer
+    // describes this hour for certain (its revision may not change). One
+    // `unlink` of a file that exists only for a complete day; when it fails,
+    // every day index is made untrusted by this very commit (the store's
+    // day index epoch), the error logged.
+    let days = token_history::wallet_day_index::invalidate(dir, hour);
     let t = db.unchecked_transaction()?;
+    days.commit_with(&t)?;
     t.execute(
         HOURS_INSERT,
         params![
@@ -1690,6 +1700,8 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
         "DELETE FROM gaps WHERE to_ms <= ?1",
         [first_day * 24 * HOUR_MS],
     )?;
+    // Their per-day wallet indexes (each of these days lost its hours).
+    token_history::wallet_day_index::prune_before(dir, first_day);
     eprintln!(
         "{}",
         json!({"pruned_hours": old.len(), "token_keys_removed": drop_keys.len(), "before_day": hour_name(first_day * 24 * HOUR_MS)})
@@ -2400,11 +2412,18 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
         }
         t.execute("DELETE FROM blocks WHERE hour=?1", [hour])?;
         t.execute("DELETE FROM hours WHERE hour=?1", [hour])?;
+        // The day's index removed before the rows go, or, when it cannot
+        // be, every index made untrusted by this commit.
+        token_history::wallet_day_index::invalidate(dir, hour).commit_with(&t)?;
     }
     t.commit()?;
     for name in names {
         let hour = hour_id(name)?;
         delete_token_hour(&db, hour.div_euclid(24), hour.rem_euclid(24))?;
+        // Again once the rows are gone (an index a builder published in
+        // between covers an hour no longer stored: harmless, tidied). The
+        // hour's next seal removes the index or bumps the epoch itself.
+        let _ = token_history::wallet_day_index::invalidate(dir, hour);
         remove_hour_dir(&dir.join("hours").join(name))?;
         token_history::order::remove_order(dir, name);
     }
@@ -2485,6 +2504,9 @@ fn main() -> Result<()> {
             maintenance::split_token_rows(Path::new(&v[2]), &a)
         }
         Some("recompress") if v.len() >= 3 => maintenance::recompress(Path::new(&v[2]), &a),
+        Some("build-wallet-days") if v.len() >= 3 => {
+            maintenance::build_wallet_days(Path::new(&v[2]), &a)
+        }
         Some("drop-wallet-tables") if v.len() >= 3 => {
             maintenance::drop_wallet_tables(Path::new(&v[2]), &a)
         }
@@ -2498,6 +2520,7 @@ fn main() -> Result<()> {
              | verify OUT [THP1_DATASET]\n\
              | upgrade-hours OUT [--workers N] [--max-hours N] [--force]   (alias build-wallet-files)\n\
              | recompress OUT [--max-hours N]\n\
+             | build-wallet-days OUT [--workers N] [--force] [--partial]\n\
              | names-from-archives OUT [--hours NAMES] [--max-hours N] [--force] [--work DIR]\n\
              | tx-hours OUT [--hours NAMES] [--force]\n\
              | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--fetchers N] [--portal URL | --saved FILES]\n\
@@ -2739,6 +2762,113 @@ mod storage_v2_tests {
         assert!(odir(base + 24).join(order).exists());
         fs::remove_dir_all(odir(base + 24))?;
         exact(d)?;
+        Ok(())
+    }
+
+    #[test]
+    fn wallet_day_indexes_follow_seals_repairs_recompression_and_retention() -> Result<()> {
+        use token_history::wallet_day_index::{self as days, DayIndex};
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24; // day start
+        let day = base / 24;
+        for h in (base..base + 24).chain([base + 24, base + 25]) {
+            add(
+                d,
+                &db,
+                &dict,
+                &mut persisted,
+                h,
+                &rows(h, 3 + (h % 4) as u64, 0),
+            )?;
+        }
+        let mut seen = maintenance::DaysSeen::default();
+        let publisher = days::Publisher::spawn()?;
+        let step = |seen: &mut maintenance::DaysSeen| {
+            maintenance::wallet_days_step(d, &db, seen, &publisher)
+        };
+        // The collector's thread builds the complete day only; then nothing to do.
+        let mut background = maintenance::WalletDays::default();
+        assert!(background.start(d));
+        background.wait();
+        assert!(days::path(d, day).exists() && !days::path(d, day + 1).exists());
+        assert!(!step(&mut seen)?, "current");
+        assert!(!step(&mut seen)?, "checked once for these revisions");
+        assert!(!step(&mut seen)?);
+        let current = || days::is_current(d, &db, day, &days::day_rows(&db, day).unwrap());
+        assert!(current());
+        // Its content: the wallets of each hour's `wallets.t2`.
+        let s = Store::open(d)?;
+        let mut want: std::collections::BTreeMap<u32, u32> = Default::default();
+        for h in base..base + 24 {
+            let f = s.hour_files(h)?.unwrap();
+            for w in wallet_file::current(&f, d)?.unwrap().wallet_ids()? {
+                *want.entry(w).or_default() |= 1 << (h - base);
+            }
+        }
+        let idx = DayIndex::open(d, day)?.unwrap();
+        assert_eq!(idx.all()?, want.into_iter().collect::<Vec<_>>());
+        assert_eq!(idx.tables.covered, days::ALL_HOURS);
+        // Recompression keeps the hours' revisions: still current.
+        maintenance::recompress_hour(d, &db, base + 3, maintenance::COLD_LEVEL)?.unwrap();
+        assert!(current());
+        assert!(!step(&mut seen)?);
+        // A `wallets.t2` rebuilt from the blocks drops the index; rebuilt.
+        wallet_file::build_from_blocks(&s, base + 4, wallet_file::LEVEL)?.unwrap();
+        assert!(!days::path(d, day).exists());
+        assert!(step(&mut seen)?);
+        assert!(current());
+        // A repair: the removal drops the index, the day is incomplete
+        // (nothing built), then sealed anew with other rows: rebuilt.
+        remove_hours(d, &[hour_name((base + 5) * HOUR_MS)])?;
+        assert!(!days::path(d, day).exists());
+        assert!(!step(&mut seen)?);
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base + 5,
+            &rows(base + 5, 9, 1),
+        )?;
+        assert!(!current());
+        assert!(step(&mut seen)?);
+        assert!(current());
+        // An hour whose revision changed (re-sealed in place): stale, rebuilt.
+        db.execute("UPDATE hours SET receipt='other' WHERE hour=?1", [base + 6])?;
+        assert!(!current());
+        wallet_file::build_from_blocks(&s, base + 6, wallet_file::LEVEL)?.unwrap();
+        assert!(step(&mut seen)?);
+        assert!(current());
+        drop(s);
+        // By hand: the complete day is current, the other one incomplete
+        // unless `--partial`.
+        let a = |extra: &[&str]| {
+            let mut v = vec![
+                "history2".to_owned(),
+                "build-wallet-days".into(),
+                d.display().to_string(),
+            ];
+            v.extend(extra.iter().map(|x| x.to_string()));
+            Args(v)
+        };
+        let before = fs::metadata(days::path(d, day))?.modified()?;
+        maintenance::build_wallet_days(d, &a(&[]))?;
+        assert!(!days::path(d, day + 1).exists());
+        assert_eq!(fs::metadata(days::path(d, day))?.modified()?, before);
+        maintenance::build_wallet_days(d, &a(&["--partial", "--workers", "2"]))?;
+        let partial = DayIndex::open(d, day + 1)?.unwrap();
+        assert_eq!(
+            (partial.tables.covered, partial.tables.flags),
+            (0b11, days::PARTIAL)
+        );
+        maintenance::build_wallet_days(d, &a(&["--force"]))?;
+        assert!(current());
+        // Retention drops the first day's index with its hours.
+        prune_days(d, &db, &dict, day + 1)?;
+        assert!(!d.join(days::DIR).join(days::day_name(day)).exists());
+        assert!(days::path(d, day + 1).exists());
         Ok(())
     }
 

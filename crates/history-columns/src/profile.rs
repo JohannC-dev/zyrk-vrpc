@@ -42,6 +42,11 @@ mod on {
         TX_NS.fetch_add(ns, Ordering::Relaxed);
         TX_MAX_NS.fetch_max(ns, Ordering::Relaxed);
     }
+    /// Wallet hours skipped through the day's wallet index.
+    pub static DAY_SKIPS: AtomicU64 = AtomicU64::new(0);
+    pub fn day_skip() {
+        DAY_SKIPS.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn add(i: usize, t: std::time::Instant) {
         NS[i].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
@@ -65,11 +70,15 @@ mod on {
         v.push(("plan txs(count)", TXS.swap(0, Ordering::Relaxed)));
         v.push(("plan txs(ns)", TX_NS.swap(0, Ordering::Relaxed)));
         v.push(("longest plan tx(ns)", TX_MAX_NS.swap(0, Ordering::Relaxed)));
+        v.push((
+            "hours skipped by day index(count)",
+            DAY_SKIPS.swap(0, Ordering::Relaxed),
+        ));
         v
     }
 }
 #[cfg(feature = "profile")]
-pub use on::{add, bump, count, hour, sql, take, tx};
+pub use on::{add, bump, count, day_skip, hour, sql, take, tx};
 
 #[cfg(not(feature = "profile"))]
 #[inline(always)]
@@ -83,6 +92,9 @@ pub fn count(_: u64, _: u64) {}
 #[cfg(not(feature = "profile"))]
 #[inline(always)]
 pub fn hour() {}
+#[cfg(not(feature = "profile"))]
+#[inline(always)]
+pub fn day_skip() {}
 #[cfg(not(feature = "profile"))]
 #[inline(always)]
 pub fn tx(_: std::time::Instant) {}

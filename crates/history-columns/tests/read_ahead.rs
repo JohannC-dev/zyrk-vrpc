@@ -154,6 +154,7 @@ fn reads_are_the_same_with_and_without_read_ahead() -> Result<()> {
     let off = ColumnsReader::open(dir, Live::Off)?.with_options(ReadOptions {
         window_plan: false,
         index_prefetch: false,
+        wallet_days: false,
         read_ahead: None,
     });
     for scope in [

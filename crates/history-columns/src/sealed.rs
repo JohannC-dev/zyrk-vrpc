@@ -692,6 +692,13 @@ fn wallet_hour(
             return Ok(None);
         };
         let w = width(row.rows, row.sig_bytes).context("signature width")?;
+        // The day's wallet index, current for this revision of the hour,
+        // says the wallet has no entry: what the lookup below would find.
+        let last_hour = (t.until - 1).div_euclid(crate::HOUR) + 1;
+        if c.days.absent(&c.store.db, dir, hour, last_hour, id, &row) {
+            crate::profile::day_skip();
+            return Ok(Some(Scan::new(t)));
+        }
         crate::profile::add(2, t0);
         let t0 = std::time::Instant::now();
         let Some(wf) = wallet_file_of(dir, &row)? else {

@@ -44,6 +44,7 @@ mod ahead;
 mod b58;
 mod batch;
 mod btree;
+mod days;
 pub mod export;
 mod flat;
 #[doc(hidden)]
@@ -51,6 +52,33 @@ pub mod profile;
 mod row;
 mod sealed;
 pub mod snapshot;
+
+/// Test knobs.
+#[doc(hidden)]
+pub mod testing {
+    /// Serves the per-day wallet indexes' hints (file probes, read-ahead of
+    /// their tables and chunks) on the reading thread instead of the read
+    /// queue's I/O threads: a read then uses an index whose bytes are cached
+    /// from its first hour, deterministically. For the calling thread.
+    pub fn inline_day_hints(on: bool) {
+        crate::days::inline_hints(on);
+    }
+
+    /// The per-day wallet indexes' hints served on the reading thread
+    /// without reading anything ahead: a probe still records the file, but
+    /// no hint ever brings its bytes into the page cache. A read then uses
+    /// an index only if its bytes were cached otherwise (never by a
+    /// blocking read of its own). For the calling thread.
+    pub fn day_hints_without_read_ahead(on: bool) {
+        crate::days::no_read_ahead(on);
+    }
+
+    /// `(jobs, bytes)` of the per-day wallet index hints the calling thread
+    /// sent so far (one job per day's index).
+    pub fn day_hints() -> (u64, u64) {
+        crate::days::hinted()
+    }
+}
 
 pub use ahead::ReadAhead;
 pub use batch::batch_bytes;
@@ -163,6 +191,8 @@ struct Conn {
     /// next `read_hour` calls while the index did not change
     /// ([`ReadOptions::window_plan`]).
     cached: Cached,
+    /// Per-day wallet indexes read so far ([`ReadOptions::wallet_days`]).
+    days: days::Days,
 }
 
 /// Index reads kept by a connection, each as of index version `.0`.
@@ -194,6 +224,11 @@ pub struct ReadOptions {
     /// read queue's I/O threads. `None`: off (`TOKEN_HISTORY_READ_AHEAD=off`).
     /// Needs `window_plan` for a token's blocks.
     pub read_ahead: Option<ReadAhead>,
+    /// A wallet read skips, without opening them, the hours where the day's
+    /// wallet index (`days/<day>/wallets.idx`, `token_history::wallet_day_index`)
+    /// says the wallet has no entry, when it is current for the hour; any
+    /// other hour is read the per-hour way. `TOKEN_HISTORY_WALLET_DAYS=off`.
+    pub wallet_days: bool,
 }
 
 impl Default for ReadOptions {
@@ -202,6 +237,7 @@ impl Default for ReadOptions {
             window_plan: true,
             index_prefetch: true,
             read_ahead: Some(ReadAhead::default()),
+            wallet_days: true,
         }
     }
 }
@@ -231,6 +267,7 @@ impl ReadOptions {
                 && read_ahead.hours > 0
                 && read_ahead.bytes > 0)
                 .then_some(read_ahead),
+            wallet_days: !off("TOKEN_HISTORY_WALLET_DAYS"),
         }
     }
 }
@@ -382,6 +419,7 @@ impl ColumnsReader {
             index,
             tree: None,
             cached: Cached::default(),
+            days: days::Days::default(),
         })
     }
     fn give(&self, c: Conn) {
@@ -477,6 +515,8 @@ impl ColumnsReader {
         mut ahead: Option<(&ReadAhead, &mut ahead::Streak)>,
     ) -> Result<ExportRead, ReadError> {
         let t0 = std::time::Instant::now();
+        c.days
+            .next_call(t.wallet && self.options.wallet_days, &self.dir, &c.store.db);
         let (first, last) = (
             t.since.div_euclid(HOUR) - 1,
             (t.until - 1).div_euclid(HOUR) + 1,

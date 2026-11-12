@@ -6,6 +6,7 @@ use super::*;
 use token_history::thp2::{
     BlockLoc, HourFiles, HourRow, OLD_WALLET_TABLES, hour_files, hour_row, set_token_blocks,
 };
+use token_history::wallet_day_index as wallet_days;
 
 /// Prefix of the blocks file of an hour compressed at [`COLD_LEVEL`] with
 /// its addresses inline ("i": no global dictionary id in its frames).
@@ -854,6 +855,297 @@ impl Background {
             self.failures = h.join().unwrap_or_default();
         }
     }
+}
+
+/// Whether the collector builds the per-day wallet indexes in the background
+/// (`TOKEN_HISTORY_BUILD_WALLET_DAYS=off` turns it off; readers then use
+/// the indexes already there while they stay current, the per-hour path
+/// otherwise).
+pub fn wallet_days_enabled() -> bool {
+    !std::env::var("TOKEN_HISTORY_BUILD_WALLET_DAYS")
+        .is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false"))
+}
+
+/// Days whose 24 hours are stored, newest first.
+fn complete_days(db: &Connection) -> Result<Vec<i64>> {
+    let mut st = db.prepare(
+        "SELECT hour/24 AS d FROM hours WHERE hour >= 0 GROUP BY d HAVING count(*) = 24 ORDER BY d DESC",
+    )?;
+    let days = st
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<Vec<i64>, _>>()?;
+    Ok(days)
+}
+
+/// What [`wallet_days_step`] last saw of each day: the revisions of its
+/// hours, the inode of its index then (`None`: none written), and when.
+#[derive(Default)]
+pub struct DaysSeen(HashMap<i64, ([u8; 32], Option<u64>, i64)>);
+
+/// A build that wrote nothing is tried again after this long (a
+/// `wallets.t2` rebuilt meanwhile does not change the hours' revisions).
+const DAY_RETRY_MS: i64 = 10 * 60_000;
+
+fn revisions_key(rows: &[(usize, HourRow)]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for (hod, r) in rows {
+        h.update([*hod as u8]);
+        h.update(r.revision());
+    }
+    h.finalize().into()
+}
+
+fn index_ino(dir: &Path, day: i64) -> Option<u64> {
+    fs::metadata(wallet_days::path(dir, day))
+        .ok()
+        .map(|m| std::os::unix::fs::MetadataExt::ino(&m))
+}
+
+/// One step of the per-day wallet indexes (materializer, when caught up):
+/// the newest complete day (24 hours stored) whose index is missing or not
+/// current is built, from its hours' `wallets.t2` directories. Returns
+/// whether one was built or tried. A day already checked for the same
+/// revisions, with the same index file, is not opened again.
+///
+/// The locked step of a build (last check and rename, under the days lock a
+/// seal may wait for) runs on `publisher`, at normal priority.
+pub fn wallet_days_step(
+    dir: &Path,
+    db: &Connection,
+    seen: &mut DaysSeen,
+    publisher: &wallet_days::Publisher,
+) -> Result<bool> {
+    let now = now_ms();
+    for day in complete_days(db)? {
+        let rows = wallet_days::day_rows(db, day)?;
+        if rows.len() < 24 {
+            continue;
+        }
+        let key = revisions_key(&rows);
+        let ino = index_ino(dir, day);
+        if let Some((k, i, at)) = seen.0.get(&day)
+            && *k == key
+            && (ino.is_some() && *i == ino || i.is_none() && now < at + DAY_RETRY_MS)
+        {
+            continue;
+        }
+        if wallet_days::is_current(dir, db, day, &rows) {
+            seen.0.insert(day, (key, ino, now));
+            continue;
+        }
+        let t0 = Instant::now();
+        let built = wallet_days::build_on(dir, db, day, false, publisher);
+        let ino = index_ino(dir, day);
+        match built {
+            Ok(Ok(b)) => {
+                seen.0.insert(day, (key, ino, now));
+                eprintln!(
+                    "{}",
+                    json!({"wallet_day_built": wallet_days::day_name(day), "wallets": b.wallets,
+                    "bytes": b.bytes, "seconds": t0.elapsed().as_secs_f64()})
+                );
+            }
+            Ok(Err(why)) => {
+                seen.0.insert(day, (key, None, now));
+                eprintln!(
+                    "{}",
+                    json!({"wallet_day_skipped": wallet_days::day_name(day), "why": format!("{why:?}")})
+                );
+            }
+            Err(error) => {
+                seen.0.insert(day, (key, None, now));
+                eprintln!(
+                    "{}",
+                    json!({"wallet_day_error": wallet_days::day_name(day), "error": format!("{error:#}")})
+                );
+            }
+        }
+        return Ok(true);
+    }
+    // Days gone from the store.
+    let first = db
+        .query_row("SELECT min(hour) FROM hours", [], |r| {
+            r.get::<_, Option<i64>>(0)
+        })?
+        .map(|h| h.div_euclid(24));
+    seen.0.retain(|d, _| first.is_some_and(|f| *d >= f));
+    Ok(false)
+}
+
+/// The collector's per-day wallet indexes, one [`wallet_days_step`] at a
+/// time on a thread of its own (lowered CPU and I/O priority, own index
+/// connection), like [`Background`]: started when none runs, never waited for.
+/// The lowered thread never holds the days lock: its locked step runs on a
+/// [`wallet_days::Publisher`] spawned before the priority is lowered
+/// (an unprivileged thread cannot raise its priority back).
+#[derive(Default)]
+pub struct WalletDays {
+    running: Option<std::thread::JoinHandle<DaysSeen>>,
+    seen: DaysSeen,
+}
+impl WalletDays {
+    /// Starts the next step unless one still runs or building is off.
+    pub fn start(&mut self, dir: &Path) -> bool {
+        if !wallet_days_enabled() {
+            return false;
+        }
+        if let Some(h) = self.running.take() {
+            if !h.is_finished() {
+                self.running = Some(h);
+                return false;
+            }
+            self.seen = h.join().unwrap_or_default();
+        }
+        let mut seen = std::mem::take(&mut self.seen);
+        let dir = dir.to_owned();
+        self.running = Some(std::thread::spawn(move || {
+            // At the collector's priority, before this thread lowers its own.
+            let publisher = wallet_days::Publisher::spawn();
+            lower_priority();
+            let step = (|| -> Result<bool> {
+                let publisher = publisher?;
+                let db = Connection::open_with_flags(
+                    dir.join("index.sqlite"),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                )?;
+                db.busy_timeout(std::time::Duration::from_secs(60))?;
+                wallet_days_step(&dir, &db, &mut seen, &publisher)
+            })();
+            if let Err(error) = step {
+                eprintln!("{}", json!({"wallet_days_error":format!("{error:#}")}));
+            }
+            seen
+        }));
+        true
+    }
+    /// Waits for the running step, if any (tests).
+    #[cfg(test)]
+    pub fn wait(&mut self) {
+        if let Some(h) = self.running.take() {
+            self.seen = h.join().unwrap_or_default();
+        }
+    }
+}
+
+/// `history2 build-wallet-days OUT [--workers N] [--force] [--partial]`: the
+/// per-day wallet indexes of the stored days, beside the collector or not
+/// (index read only, lowered CPU and I/O priority). Newest day first. A day
+/// with a current index is skipped unless `--force`. Without `--partial`,
+/// only days whose 24 hours are stored, each with a current `wallets.t2`;
+/// `--partial` (measurements only) also indexes the hours of an incomplete
+/// day, flagged as partial in the file.
+///
+/// Run as the store's owner (the collector's user) or as root (what it
+/// creates under `days/` is then given to that owner); any other user is
+/// refused ([`wallet_days::check_user`]): the collector must be able to
+/// remove and replace every index.
+pub fn build_wallet_days(dir: &Path, a: &Args) -> Result<()> {
+    let started = Instant::now();
+    wallet_days::check_user(dir)?;
+    let workers: usize = a.num("--workers", 2)?;
+    ensure!((1..=16).contains(&workers), "--workers must be in 1..=16");
+    let force = a.0.iter().any(|x| x == "--force");
+    let partial = a.0.iter().any(|x| x == "--partial");
+    let db =
+        Connection::open_with_flags(dir.join("index.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if token_history::thp2::store_id(&db).is_none() {
+        // A store made before store ids: given one (one short write).
+        let rw = Connection::open(dir.join("index.sqlite"))?;
+        rw.busy_timeout(std::time::Duration::from_secs(60))?;
+        rw.execute_batch(token_history::thp2::STORE_ID)?;
+    }
+    let mut days: Vec<i64> = db
+        .prepare("SELECT DISTINCT hour/24 FROM hours WHERE hour >= 0 ORDER BY 1 DESC")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    drop(db);
+    days.reverse();
+    let queue = std::sync::Mutex::new(days);
+    let results = std::sync::Mutex::new(Vec::new());
+    let cpu0 = cpu_seconds();
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let publisher = match wallet_days::Publisher::spawn() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        results.lock().unwrap().push((0, Err(anyhow::Error::from(e))));
+                        return;
+                    }
+                };
+                lower_priority();
+                let db = match Connection::open_with_flags(
+                    dir.join("index.sqlite"),
+                    OpenFlags::SQLITE_OPEN_READ_ONLY,
+                ) {
+                    Ok(db) => db,
+                    Err(e) => {
+                        results.lock().unwrap().push((0, Err(anyhow::Error::from(e))));
+                        return;
+                    }
+                };
+                let _ = db.busy_timeout(std::time::Duration::from_secs(60));
+                while let Some(day) = queue.lock().unwrap().pop() {
+                    let t0 = Instant::now();
+                    let r = (|| -> Result<Option<std::result::Result<wallet_days::Built, wallet_days::Skipped>>> {
+                        if !force {
+                            let rows = wallet_days::day_rows(&db, day)?;
+                            if wallet_days::is_current(dir, &db, day, &rows) {
+                                return Ok(None);
+                            }
+                        }
+                        Ok(Some(wallet_days::build_on(dir, &db, day, partial, &publisher)?))
+                    })();
+                    if let Ok(Some(Ok(b))) = &r {
+                        eprintln!(
+                            "{}",
+                            json!({"wallet_day_built": wallet_days::day_name(day), "hours": b.hours,
+                            "partial": b.partial, "uncovered_hours": b.uncovered, "wallets": b.wallets,
+                            "chunks": b.chunks, "bytes": b.bytes, "seconds": t0.elapsed().as_secs_f64()})
+                        );
+                    }
+                    results.lock().unwrap().push((day, r));
+                }
+            });
+        }
+    });
+    let (mut built, mut bytes, mut current, mut skipped, mut failed) =
+        (0, 0u64, 0, Vec::new(), Vec::new());
+    for (day, r) in results.into_inner().unwrap() {
+        match r {
+            Ok(None) => current += 1,
+            Ok(Some(Ok(b))) => {
+                built += 1;
+                bytes += b.bytes;
+            }
+            Ok(Some(Err(why))) => {
+                skipped.push(json!([wallet_days::day_name(day), format!("{why:?}")]))
+            }
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    json!({"wallet_day_error": wallet_days::day_name(day), "error": format!("{e:#}")})
+                );
+                failed.push(wallet_days::day_name(day));
+            }
+        }
+    }
+    println!(
+        "{}",
+        json!({"built": built, "bytes": bytes, "already_current": current, "skipped": skipped,
+        "failed": failed, "seconds": started.elapsed().as_secs_f64(), "cpu_seconds": cpu_seconds() - cpu0})
+    );
+    ensure!(failed.is_empty(), "{} day(s) failed", failed.len());
+    Ok(())
+}
+
+/// CPU time of the process (user + system), seconds.
+fn cpu_seconds() -> f64 {
+    // SAFETY: valid out pointer.
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+    let t = |v: libc::timeval| v.tv_sec as f64 + v.tv_usec as f64 / 1e6;
+    t(u.ru_utime) + t(u.ru_stime)
 }
 
 /// One step of the background recompression (materializer, when caught up):

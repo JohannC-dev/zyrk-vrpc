@@ -112,6 +112,7 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
         "hour_incidents": swept.incidents})
     );
     let mut recompression = maintenance::Background::default();
+    let mut wallet_days = maintenance::WalletDays::default();
     let handoff = fs::read_to_string(dir.join("live/handoff_ms"))?
         .trim()
         .parse()?;
@@ -260,6 +261,8 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
         }
         if pending.is_empty() {
             recompression.start(dir);
+            // Per-day wallet indexes of complete days, on their own thread.
+            wallet_days.start(dir);
         }
         // A version 1 index is split by short transactions, a slice at a
         // time between seals: readers read both places meanwhile.

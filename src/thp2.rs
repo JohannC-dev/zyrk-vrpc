@@ -38,11 +38,43 @@ CREATE TABLE blocks(hour INTEGER NOT NULL, id INTEGER NOT NULL, offset INTEGER N
 CREATE TABLE keys(addr BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE token_blocks(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
 CREATE TABLE token_curves(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
-CREATE INDEX token_blocks_day ON token_blocks(day);";
+CREATE INDEX token_blocks_day ON token_blocks(day);
+INSERT OR IGNORE INTO meta(key,value) VALUES('store_id', lower(hex(randomblob(16))));";
 /// The tables and index of index version 2 that version 1 lacks.
 const SPLIT_TABLES: &str = "CREATE TABLE token_blocks(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
 CREATE TABLE token_curves(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
 CREATE INDEX token_blocks_day ON token_blocks(day);";
+/// Gives the store its id ([`store_id`]) unless it has one. Part of
+/// [`SCHEMA`] (a new store gets one with its index); applied again by every
+/// read-write open (`history2`), so that a store made before the id existed
+/// gets one at the collector's next start.
+pub const STORE_ID: &str =
+    "INSERT OR IGNORE INTO meta(key,value) VALUES('store_id', lower(hex(randomblob(16))))";
+
+/// The id of the store (`meta` row `store_id`: 16 random bytes, made once
+/// with the store, kept by copies of `index.sqlite`; a store rebuilt from
+/// the same archives gets another). Wallet ids are offsets in the store's
+/// `addrs.bin`, which only grows: they keep their meaning exactly as long as
+/// the store keeps its id. Derived files that hold wallet ids (the per-day
+/// wallet indexes) record it, and are ignored by a store of another id.
+/// `None`: no id yet (or unreadable).
+pub fn store_id(db: &Connection) -> Option<[u8; 16]> {
+    let hex: String = db
+        .query_row("SELECT value FROM meta WHERE key='store_id'", [], |r| {
+            r.get(0)
+        })
+        .ok()?;
+    let b = hex.as_bytes();
+    if b.len() != 32 {
+        return None;
+    }
+    let digit = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut id = [0u8; 16];
+    for (i, v) in id.iter_mut().enumerate() {
+        *v = digit(b[2 * i])? << 4 | digit(b[2 * i + 1])?;
+    }
+    Some(id)
+}
 /// Columns of an `hours` row as the writers insert it.
 pub const HOURS_INSERT: &str = "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt) VALUES(?1,?2,?3,?4,?5,?6,?7)";
 /// Tables of index version 0 that `wallets.t2` replaces.

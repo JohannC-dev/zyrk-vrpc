@@ -10,7 +10,9 @@
 //!
 //! `SIGS=1` reads with signatures. `CYCLE=1`: one thread reads every scope
 //! in turn, one hour of each (a guest iterating many scopes at once), and
-//! prints one line for all. Pair with `research/slowdisk` to count (and
+//! prints one line for all. `SEQ=1` reads the scopes one after the other on
+//! the calling thread instead (one pooled connection: the second scope finds
+//! what the first left in it). Pair with `research/slowdisk` to count (and
 //! slow down) the reads that miss the page cache.
 use anyhow::Result;
 use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
@@ -118,7 +120,8 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
-    let start = Barrier::new(scopes.len());
+    let seq = std::env::var("SEQ").is_ok_and(|v| v == "1");
+    let start = Barrier::new(if seq { 1 } else { scopes.len() });
     let t = Instant::now();
     let out: Vec<_> = std::thread::scope(|s| {
         let handles: Vec<_> = scopes
@@ -126,7 +129,7 @@ fn main() -> Result<()> {
             .map(|scope| {
                 let (reader, start) = (&reader, &start);
                 let request = &request;
-                s.spawn(move || {
+                let read = move || {
                     let mut r = request(scope);
                     start.wait();
                     let t = Instant::now();
@@ -153,10 +156,14 @@ fn main() -> Result<()> {
                         thread_cpu_ms() - cpu,
                         hash,
                     )
-                })
+                };
+                if seq { Ok(read()) } else { Err(s.spawn(read)) }
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+        handles
+            .into_iter()
+            .map(|h| h.unwrap_or_else(|h| h.join().unwrap()))
+            .collect()
     });
     let total = t.elapsed().as_secs_f64() * 1000.0;
     for (scope, hours, ops, ms, cpu, hash) in &out {

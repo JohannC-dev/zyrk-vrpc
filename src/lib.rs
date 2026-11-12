@@ -16,5 +16,6 @@ pub mod store;
 pub mod thp2;
 pub mod token_meta;
 pub mod tx;
+pub mod wallet_day_index;
 pub mod wallet_file;
 pub mod wallet_trades;

@@ -65,6 +65,17 @@ pub fn on_disk() -> Result<tempfile::TempDir> {
     Ok(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?)
 }
 
+/// [`build`] in a directory on disk ([`on_disk`]), not `/tmp`: tmpfs refuses
+/// `preadv2(RWF_NOWAIT)`, so a reader never finds there what the page cache
+/// holds (the per-day wallet indexes are read only from it).
+pub fn build_on_disk(
+    hours: &BTreeMap<i64, Vec<Value>>,
+    block_rows: usize,
+    width: usize,
+) -> Result<Built> {
+    build_in(on_disk()?, hours, block_rows, width)
+}
+
 /// [`build`] in `dir`.
 pub fn build_in(
     dir: tempfile::TempDir,
@@ -206,6 +217,123 @@ pub fn append(dir: &Path, hour: i64, rows: &[Value]) -> Result<()> {
 }
 pub fn set_rx(dir: &Path, rx: i64) -> Result<()> {
     fs::write(dir.join("live/last_rx"), rx.to_string())?;
+    Ok(())
+}
+
+/// Copies the tree `from` into `to` (an existing directory).
+pub fn copy_tree(from: &Path, to: &Path) -> Result<()> {
+    for e in fs::read_dir(from)? {
+        let e = e?;
+        let t = to.join(e.file_name());
+        if e.file_type()?.is_dir() {
+            fs::create_dir_all(&t)?;
+            copy_tree(&e.path(), &t)?;
+        } else {
+            fs::copy(e.path(), t)?;
+        }
+    }
+    Ok(())
+}
+
+/// `history2` storage hour directory of `hour`.
+pub fn hour_dir(dir: &Path, hour: i64) -> std::path::PathBuf {
+    dir.join("hours").join(hour_name(hour * H))
+}
+
+/// `remove-hours` of `hour`, then a new seal of it from the same hour of
+/// store `src` (same ids), in the writers' real order: rows removed with
+/// the invalidation of the day's wallet index (the epoch bumped in that
+/// commit when it could not be removed), invalidation again, files; then
+/// files, invalidation, rows (epoch bumped with them if needed). With
+/// `receipt`, the new `hours` row gets it (another revision); without
+/// `invalidate`, the day's index is left alone (a writer that forgot it:
+/// only the revision check of the readers then protects them).
+pub fn reseal_from(
+    dir: &Path,
+    src: &Path,
+    hour: i64,
+    invalidate: bool,
+    receipt: Option<&str>,
+) -> Result<()> {
+    use token_history::wallet_day_index::{Invalidation, invalidate as wallet_days_remove};
+    let wallet_days_invalidate = |d: &Path, h: i64| {
+        if invalidate {
+            wallet_days_remove(d, h)
+        } else {
+            Invalidation::Removed
+        }
+    };
+    let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24));
+    let db = Connection::open(dir.join("index.sqlite"))?;
+    db.busy_timeout(std::time::Duration::from_secs(60))?;
+    let t = db.unchecked_transaction()?;
+    t.execute("DELETE FROM blocks WHERE hour=?1", [hour])?;
+    t.execute("DELETE FROM hours WHERE hour=?1", [hour])?;
+    wallet_days_invalidate(dir, hour).commit_with(&t)?;
+    t.commit()?;
+    db.execute("DELETE FROM token_days WHERE day=?1 AND hod=?2", [day, hod])?;
+    let _ = wallet_days_invalidate(dir, hour);
+    std::fs::remove_dir_all(hour_dir(dir, hour))?;
+    // The seal: files first (new inodes), in place before the rows.
+    let to = hour_dir(dir, hour);
+    std::fs::create_dir_all(&to)?;
+    for e in std::fs::read_dir(hour_dir(src, hour))? {
+        let e = e?;
+        std::fs::copy(e.path(), to.join(e.file_name()))?;
+    }
+    let s = Connection::open(src.join("index.sqlite"))?;
+    let tokens: Vec<(i64, Vec<u8>, Vec<u8>)> = s
+        .prepare("SELECT mint,blocks,curves FROM token_days WHERE day=?1 AND hod=?2")?
+        .query_map([day, hod], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<Result<_, _>>()?;
+    for (mint, b, c) in tokens {
+        db.execute(
+            token_history::thp2::TOKEN_DAYS_INSERT,
+            params![mint, day, hod, b, c],
+        )?;
+    }
+    let days = wallet_days_invalidate(dir, hour);
+    let row: (String, i64, i64, i64, i64, String) = s.query_row(
+        "SELECT name,rows,blocks,data_bytes,sig_bytes,receipt FROM hours WHERE hour=?1",
+        [hour],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
+    )?;
+    let blocks: Vec<(i64, i64, i64, i64, i64)> = s
+        .prepare("SELECT id,offset,length,rows,row_start FROM blocks WHERE hour=?1")?
+        .query_map([hour], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let t = db.unchecked_transaction()?;
+    days.commit_with(&t)?;
+    t.execute(
+        token_history::thp2::HOURS_INSERT,
+        params![
+            hour,
+            row.0,
+            row.1,
+            row.2,
+            row.3,
+            row.4,
+            receipt.unwrap_or(&row.5)
+        ],
+    )?;
+    for b in blocks {
+        t.execute(
+            "INSERT INTO blocks VALUES(?1,?2,?3,?4,?5,?6)",
+            params![hour, b.0, b.1, b.2, b.3, b.4],
+        )?;
+    }
+    t.commit()?;
     Ok(())
 }
 

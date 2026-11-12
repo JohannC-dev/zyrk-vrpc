@@ -403,7 +403,18 @@ pub(crate) fn send(
             .filter(|&h| h > hour && h <= end)
             .collect();
         hours.sort_unstable();
-        for h in hours.into_iter().take(limits.hours) {
+        // Hours the day's wallet index (already loaded) says the wallet is
+        // absent from are not read: not read ahead either.
+        let row = |h: i64| {
+            c.window
+                .as_ref()
+                .and_then(|w| w.wallet_row(c.version, id, h))
+                .flatten()
+        };
+        let hours = hours
+            .into_iter()
+            .filter(|&h| row(h).is_none_or(|r| !c.days.known_absent(h, id, r)));
+        for h in hours.take(limits.hours) {
             if bytes + WALLET_HOUR_BYTES > limits.bytes {
                 break;
             }
