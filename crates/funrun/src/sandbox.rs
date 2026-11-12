@@ -43,6 +43,40 @@ const EXEC_EVENTS: usize = 16;
 /// Frames waiting to be written to one sandbox.
 pub const WRITE_QUEUE: usize = 1024;
 
+/// Variables of the orchestrator passed on, as they are, to every sandbox
+/// (whose environment is otherwise cleared: [`PoolConfig::env`]), so that
+/// setting one on the funrun service sets it in its sandboxes:
+/// - `RUST_BACKTRACE`, `FUNRUN_SANDBOX_LOG`;
+/// - `HISTORY_COLUMNS_DECODER` (the sealed-frame decoder, docs/DEPLOY.md);
+/// - `FUNRUN_BATCH_READS` (batched history reads, docs/READ_PATH.md section 4);
+/// - the read path switches of docs/READ_PATH.md (read queue, window plan,
+///   index prefetch, read-ahead), read by `history-columns` and the read
+///   queue in each sandbox process.
+pub const FORWARDED_ENV: &[&str] = &[
+    "RUST_BACKTRACE",
+    "FUNRUN_SANDBOX_LOG",
+    history_columns::DECODER_ENV,
+    "FUNRUN_BATCH_READS",
+    "TOKEN_HISTORY_READ_QUEUE",
+    "TOKEN_HISTORY_READ_DEPTH",
+    "TOKEN_HISTORY_WINDOW_PLAN",
+    "TOKEN_HISTORY_INDEX_PREFETCH",
+    "TOKEN_HISTORY_READ_AHEAD",
+    "TOKEN_HISTORY_READ_AHEAD_HOURS",
+    "TOKEN_HISTORY_READ_AHEAD_MB",
+    "TOKEN_HISTORY_READ_AHEAD_INFLIGHT_KB",
+    "TOKEN_HISTORY_READ_AHEAD_ASSUMED_MBPS",
+];
+
+/// The [`FORWARDED_ENV`] variables that `get` (the process environment in
+/// the service) has, with their values, in that order.
+pub fn forwarded_env(get: impl Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    FORWARDED_ENV
+        .iter()
+        .filter_map(|&key| Some((key.to_string(), get(key)?)))
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct PoolConfig {
     /// The sandbox binary (`funrun-sandbox`, or the fake in tests).

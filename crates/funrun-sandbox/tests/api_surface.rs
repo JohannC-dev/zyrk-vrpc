@@ -193,7 +193,10 @@ fn differences(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
     match (a, b) {
         (Value::Object(x), Value::Object(y)) => {
             for k in x.keys().chain(y.keys().filter(|k| !x.contains_key(*k))) {
-                let (u, w) = (x.get(k).unwrap_or(&Value::Null), y.get(k).unwrap_or(&Value::Null));
+                let (u, w) = (
+                    x.get(k).unwrap_or(&Value::Null),
+                    y.get(k).unwrap_or(&Value::Null),
+                );
                 differences(u, w, &format!("{path}.{k}"), out);
             }
         }
@@ -215,10 +218,15 @@ fn switch_off_surface_is_the_one_before_batched_reads() {
         std::fs::write(SNAPSHOT, text).unwrap();
         return;
     }
-    let snapshot: Value = serde_json::from_str(&std::fs::read_to_string(SNAPSHOT).unwrap()).unwrap();
+    let snapshot: Value =
+        serde_json::from_str(&std::fs::read_to_string(SNAPSHOT).unwrap()).unwrap();
     let mut diff = Vec::new();
     differences(&snapshot, &off, "", &mut diff);
-    assert!(diff.is_empty(), "switch off, surface changed:\n{}", diff.join("\n"));
+    assert!(
+        diff.is_empty(),
+        "switch off, surface changed:\n{}",
+        diff.join("\n")
+    );
 }
 
 /// Switch on: same names, lengths, property order and descriptors, same
@@ -227,11 +235,17 @@ fn switch_off_surface_is_the_one_before_batched_reads() {
 /// the batched functions, their source text, stack lines, microtask ticks.
 #[test]
 fn switch_on_surface_differs_only_where_documented() {
-    let snapshot: Value = serde_json::from_str(&std::fs::read_to_string(SNAPSHOT).unwrap()).unwrap();
+    let snapshot: Value =
+        serde_json::from_str(&std::fs::read_to_string(SNAPSHOT).unwrap()).unwrap();
     let on = surface(true);
     let drop = ["src", "stack", "ticks"];
     let mut diff = Vec::new();
-    differences(&without(&snapshot, &drop), &without(&on, &drop), "", &mut diff);
+    differences(
+        &without(&snapshot, &drop),
+        &without(&on, &drop),
+        "",
+        &mut diff,
+    );
     // next/return/tokenTotals/tokenInfo: plain functions (`constructor`
     // Function and prototype Function.prototype), not async functions.
     let allowed = |d: &String| {

@@ -341,6 +341,20 @@ pour ne jamais déployer rust sans funrun).
    lent ; un redémarrage du service suffit, sans redéploiement. À laisser
    vide sauf soupçon d'écart.
 
+   Interrupteurs du chemin de lecture (`docs/READ_PATH.md`) : funrun vide
+   l'environnement de chaque sandbox et ne lui passe que la liste
+   `funrun::sandbox::FORWARDED_ENV` : `RUST_BACKTRACE`, `FUNRUN_SANDBOX_LOG`,
+   `HISTORY_COLUMNS_DECODER`, `FUNRUN_BATCH_READS` et les neuf
+   `TOKEN_HISTORY_*` (`READ_QUEUE`, `READ_DEPTH`, `WINDOW_PLAN`,
+   `INDEX_PREFETCH`, `READ_AHEAD`, `READ_AHEAD_HOURS`, `READ_AHEAD_MB`,
+   `READ_AHEAD_INFLIGHT_KB`, `READ_AHEAD_ASSUMED_MBPS`). Les poser sur le
+   service funrun suffit ; au démarrage, funrun écrit l'état reçu par les
+   sandboxes (`"event":"sandbox_read_switches"`, `batch_reads` `on`/`off`,
+   et les interrupteurs posés). `FUNRUN_BATCH_READS` reste **vide** en
+   production tant que la mesure sur le disque de production n'est pas
+   faite ; le lanceur local du SDK suit la même variable de son propre
+   processus : la poser de la même façon des deux côtés.
+
    **Stockage utilisateur** (`ctx.storage`) : même volume, dossier
    `/data/funrun/storage` (créé au démarrage, mode 0700, lisible par
    l'orchestrateur seul ; les sandboxes n'y ont jamais accès). Il contient un

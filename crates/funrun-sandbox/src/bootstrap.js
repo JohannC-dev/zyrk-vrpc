@@ -708,13 +708,13 @@
     return N.info(mint);
   };
   // `ctx.data` with the switch on: the same properties, names and lengths
-  // (each function defined as its property, so it gets its name).
+  // (each function defined as its property, so it gets its name). While a
+  // batch is open, `tokenTotals` and `tokenInfo` check their arguments at
+  // the call (a rejection then, as when off) and are made at their turn.
   const batchedData = () =>
     freeze({
       walletTrades: tradesBatched("wallet"),
       tokenTrades: tradesBatched("token"),
-      // While a batch is open: checked at the call (a rejection then, as
-      // when off), made at its turn.
       tokenTotals: (mint, o) => {
         if (!waiting()) return totalsNow(mint, o);
         let quote;

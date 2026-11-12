@@ -95,11 +95,24 @@ impl Fake {
 
     /// Spawns the real binary on one end of a socket pair (fd 3).
     pub fn process(args: &[&str]) -> Self {
+        Self::process_with(args, None)
+    }
+
+    /// [`Self::process`] with only `env` for environment (as funrun spawns
+    /// its sandboxes: cleared, then its forwarded variables).
+    pub fn process_env(args: &[&str], env: &[(&str, &str)]) -> Self {
+        Self::process_with(args, Some(env))
+    }
+
+    fn process_with(args: &[&str], env: Option<&[(&str, &str)]>) -> Self {
         use std::os::unix::process::CommandExt;
         let (ours, theirs) = UnixStream::pair().unwrap();
         let fd = std::os::fd::AsRawFd::as_raw_fd(&theirs);
         let mut command = Command::new(env!("CARGO_BIN_EXE_funrun-sandbox"));
         command.arg("--fd").arg("3").args(args);
+        if let Some(env) = env {
+            command.env_clear().envs(env.iter().copied());
+        }
         // SAFETY: dup2 is async-signal-safe.
         unsafe {
             command.pre_exec(move || {

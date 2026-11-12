@@ -444,10 +444,40 @@ fn reads_made_by_settlements_go_to_the_next_batch() {
 fn order_of_reads_across_tasks_can_change() {
     let (off, on) = both("acrossTasks", json!({}));
     assert_eq!(off.outcome, on.outcome);
-    let order = ["read MintA@-", "read MintB@-", "read MintC@-", "read MintD@-"];
+    let order = [
+        "read MintA@-",
+        "read MintB@-",
+        "read MintC@-",
+        "read MintD@-",
+    ];
     assert_eq!(reads(&off.log), order);
     assert_eq!(
         reads(&on.log),
-        ["read MintA@-", "read MintB@-", "read MintD@-", "read MintC@-"]
+        [
+            "read MintA@-",
+            "read MintB@-",
+            "read MintD@-",
+            "read MintC@-"
+        ]
     );
+}
+
+/// The process reads the switch from its environment (funrun clears it and
+/// passes `FUNRUN_BATCH_READS` on: crates/funrun/tests/sandbox_env.rs).
+#[test]
+fn the_sandbox_process_follows_its_environment() {
+    let probe = program("probe: async (ctx) => ctx.data.tokenTotals.constructor.name,");
+    for (env, expected) in [
+        (vec![], "AsyncFunction"),
+        (vec![("FUNRUN_BATCH_READS", "off")], "AsyncFunction"),
+        (vec![("FUNRUN_BATCH_READS", "yes")], "AsyncFunction"),
+        (vec![("FUNRUN_BATCH_READS", "on")], "Function"),
+        (vec![("FUNRUN_BATCH_READS", "1")], "Function"),
+        (vec![("FUNRUN_BATCH_READS", " true ")], "Function"),
+    ] {
+        let mut fake = Fake::process_env(&[], &env);
+        fake.load("p", &probe).unwrap();
+        let ran = fake.run("p", "probe", json!({}));
+        assert_eq!(outcome(&ran.outcome), json!(expected), "{env:?}");
+    }
 }
