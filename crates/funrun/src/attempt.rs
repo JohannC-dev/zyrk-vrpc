@@ -256,12 +256,16 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         scale,
     };
     let end = attempt.run_sandbox(&code, &mut abort).await;
-    // An abort that raced with `Done` (cancel, forced deploy) wins: nothing commits.
+    // An abort that raced with `Done` (cancel, forced deploy) wins: nothing
+    // commits. It also wins over a failure: an op refused because of the
+    // abort fails the run as `cancelled`, but the abort's own reason (a
+    // service stop requeues) is what the run ended for.
     let aborted = abort.borrow().clone();
     match (end, aborted) {
         (End::Done(_, reported), Some(reason)) => attempt.fail(reason, Some(&reported)),
+        (End::Failed(_, reported), Some(reason)) => attempt.fail(reason, reported.as_ref()),
         (End::Done(outcome, reported), None) => attempt.finish(outcome, reported).await,
-        (End::Failed(reason, reported), _) => attempt.fail(reason, reported.as_ref()),
+        (End::Failed(reason, reported), None) => attempt.fail(reason, reported.as_ref()),
     }
 }
 
@@ -331,8 +335,9 @@ pub async fn run_inline(
     let aborted = abort.borrow().clone();
     match (end, aborted) {
         (End::Done(_, reported), Some(reason)) => attempt.fail_inline(reason, Some(&reported)),
+        (End::Failed(_, reported), Some(reason)) => attempt.fail_inline(reason, reported.as_ref()),
         (End::Done(outcome, reported), None) => attempt.finish_inline(outcome, reported).await,
-        (End::Failed(reason, reported), _) => attempt.fail_inline(reason, reported.as_ref()),
+        (End::Failed(reason, reported), None) => attempt.fail_inline(reason, reported.as_ref()),
     }
 }
 

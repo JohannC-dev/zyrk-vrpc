@@ -391,3 +391,25 @@ async fn two_deletions_at_once_do_not_interleave() {
     assert!(h.job("alice", &queued.id).is_none());
     h.close().await;
 }
+
+/// The guard that refuses the ops of a stopped attempt must not turn a
+/// service stop into a cancellation: an execution waiting for its turn to
+/// run an op when the service stops is requeued, not failed.
+#[tokio::test]
+async fn a_service_stop_during_a_paced_op_requeues_the_execution() {
+    let h = Harness::with(|o| o.ops_per_sec = 1);
+    let code = program(json!({
+        "paced": [
+            {"repeat": 5, "steps": [op("StateGet", json!({"key": "k"}))]},
+            ret(json!(null)),
+        ],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    let job = h.launch("alice", "p", "paced", json!(null), "paced");
+    h.until_running("alice", &job.id).await;
+    // The second op waits for its turn (one per second) when the stop lands.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    h.engine.stop().await;
+    let after = h.job("alice", &job.id).unwrap();
+    assert_eq!(after.status, JobStatus::Queued, "{after:?}");
+}

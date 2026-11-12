@@ -1052,7 +1052,8 @@ impl Store {
 
     /// After the attempts of a deleted program stopped: the workflow rows
     /// they charged before seeing their job gone (a settlement, an output
-    /// charge) go too. Their output reservations went with their records.
+    /// charge) go too. Their output reservations (`output_holds`) are given back
+    /// when each attempt ends (`release_output_hold`), or at the next start.
     pub fn sweep_deleted_program(&self, account: &str, deleted: &DeletedProgram) -> Result<()> {
         for workflow in &deleted.workflows {
             self.conn.execute(
