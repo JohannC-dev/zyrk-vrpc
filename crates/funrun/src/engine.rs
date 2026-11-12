@@ -259,6 +259,8 @@ impl Engine {
         let mut interrupted = Vec::new();
         self.db.tx(|s| {
             s.release_webhook_leases()?;
+            // Output the interrupted attempts reserved and did not use.
+            s.refund_output_holds()?;
             for job in s.active_jobs()? {
                 if job.status == JobStatus::Running {
                     // The attempt's usage died with the previous process.

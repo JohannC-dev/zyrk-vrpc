@@ -1,8 +1,10 @@
 //! SQLite persistence (WAL). The orchestrator is the only writer. Every method
 //! is synchronous and runs inside [`Db::tx`]: a transaction never spans an
 //! `.await`, so nothing can slip between its checks and its writes.
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -159,12 +161,21 @@ pub struct Store {
     pub(crate) conn: Connection,
     /// Last run of the webhook expiry (`crate::webhooks`).
     pub(crate) webhook_expired_at: std::cell::Cell<i64>,
+    /// Output bytes running attempts reserved on their workflow and did not
+    /// use yet (`policy::charge_output`), per job: (workflow, bytes). Part
+    /// of `workflows.outputs` until the attempt's record gives them back.
+    output_holds: RefCell<HashMap<String, (String, u64)>>,
+    /// Changes of `output_holds` made by the open transaction: applied when
+    /// it commits, dropped when it rolls back.
+    pending_holds: RefCell<Vec<(String, String, u64)>>,
 }
 
 /// The process-wide store behind a mutex: one connection, one writer.
 pub struct Db {
     store: Mutex<Store>,
     path: std::path::PathBuf,
+    /// [`Db::tx`] transactions committed (tests count them).
+    commits: AtomicU64,
 }
 
 impl Db {
@@ -172,7 +183,13 @@ impl Db {
         Ok(Db {
             store: Mutex::new(Store::open(path)?),
             path: path.to_owned(),
+            commits: AtomicU64::new(0),
         })
+    }
+
+    /// Number of [`Db::tx`] transactions committed so far.
+    pub fn commits(&self) -> u64 {
+        self.commits.load(Ordering::Relaxed)
     }
 
     /// Size on disk of the database and its WAL (no lock, no query).
@@ -192,7 +209,18 @@ impl Db {
     /// Runs `run` as one `BEGIN IMMEDIATE` transaction; any error rolls it back.
     pub fn tx<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         let store = self.lock();
-        store.transaction(run)
+        let done = store.transaction(run);
+        if done.is_ok() {
+            self.commits.fetch_add(1, Ordering::Relaxed);
+        }
+        done
+    }
+
+    /// Runs `run` under the store's lock, outside any transaction: for
+    /// bookkeeping in memory and single reads (each statement is its own
+    /// snapshot). Never write here.
+    pub fn with<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        run(&self.lock())
     }
 
     /// Runs `run` in a deferred (`BEGIN`) transaction: one consistent
@@ -280,6 +308,12 @@ impl Store {
             CREATE TABLE IF NOT EXISTS event_heads(account TEXT PRIMARY KEY, head INTEGER NOT NULL,
               pruned INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS price_leases(id TEXT PRIMARY KEY, body TEXT NOT NULL);
+            -- Output bytes a running attempt reserved on its workflow and had
+            -- not used at its last commit (`policy::charge_output`); given
+            -- back by its record, or at restart (Store::refund_output_holds).
+            CREATE TABLE IF NOT EXISTS output_holds(job TEXT PRIMARY KEY, account TEXT NOT NULL,
+              workflow TEXT NOT NULL, bytes INTEGER NOT NULL, at_output INTEGER NOT NULL,
+              attempt INTEGER NOT NULL DEFAULT 0);
             -- Sum of every account's measurements per day (schema 4).
             CREATE TABLE IF NOT EXISTS measurement_days(day TEXT PRIMARY KEY,
               attempts INTEGER NOT NULL DEFAULT 0, cpu REAL NOT NULL DEFAULT 0, wall REAL NOT NULL DEFAULT 0,
@@ -398,6 +432,8 @@ impl Store {
         Ok(Store {
             conn,
             webhook_expired_at: std::cell::Cell::new(0),
+            output_holds: RefCell::new(HashMap::new()),
+            pending_holds: RefCell::new(Vec::new()),
         })
     }
 
@@ -410,7 +446,7 @@ impl Store {
             return run(self);
         }
         self.conn.execute_batch(begin)?;
-        match run(self) {
+        let done = match run(self) {
             Ok(value) => match self.conn.execute_batch("COMMIT") {
                 Ok(()) => Ok(value),
                 Err(error) => {
@@ -422,7 +458,155 @@ impl Store {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 Err(error)
             }
+        };
+        let pending = std::mem::take(&mut *self.pending_holds.borrow_mut());
+        if done.is_ok() {
+            let mut holds = self.output_holds.borrow_mut();
+            for (job, workflow, bytes) in pending {
+                if bytes == 0 {
+                    holds.remove(&job);
+                } else {
+                    holds.insert(job, (workflow, bytes));
+                }
+            }
         }
+        done
+    }
+
+    // ---- output reservations (policy::charge_output) --------------------
+
+    /// What `job` holds of its workflow's output, as this transaction sees it.
+    pub fn output_hold(&self, job: &str) -> u64 {
+        if let Some((_, _, bytes)) = self
+            .pending_holds
+            .borrow()
+            .iter()
+            .rev()
+            .find(|p| p.0 == job)
+        {
+            return *bytes;
+        }
+        self.output_holds.borrow().get(job).map_or(0, |h| h.1)
+    }
+
+    /// Sum of what running attempts hold of a workflow's output.
+    pub fn workflow_holds(&self, workflow: &str) -> u64 {
+        let mut holds: HashMap<String, u64> = self
+            .output_holds
+            .borrow()
+            .iter()
+            .filter(|(_, (w, _))| w == workflow)
+            .map(|(job, (_, bytes))| (job.clone(), *bytes))
+            .collect();
+        for (job, w, bytes) in self.pending_holds.borrow().iter() {
+            if w == workflow {
+                holds.insert(job.clone(), *bytes);
+            }
+        }
+        holds.values().sum()
+    }
+
+    /// Sets what `job` holds, in memory only: with the open transaction, or
+    /// at once outside of one (nothing in the database changes: the bytes
+    /// stay in `workflows.outputs`, used instead of unused; the entry stays,
+    /// even at 0, as long as the job's `output_holds` row does).
+    pub fn stage_output_hold(&self, job: &str, workflow: &str, bytes: u64) {
+        if self.conn.is_autocommit() {
+            self.output_holds
+                .borrow_mut()
+                .insert(job.to_owned(), (workflow.to_owned(), bytes));
+        } else {
+            self.pending_holds
+                .borrow_mut()
+                .push((job.to_owned(), workflow.to_owned(), bytes));
+        }
+    }
+
+    /// Records what `job` holds after this transaction's charge, in memory
+    /// and in `output_holds` (`at_output`: the attempt's output bytes then,
+    /// see [`Store::refund_output_holds`]).
+    pub fn put_output_hold(&self, job: &Job, bytes: u64, at_output: u64) -> Result<()> {
+        if bytes == 0 {
+            self.conn
+                .execute("DELETE FROM output_holds WHERE job=?", params![job.id])?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO output_holds(job,account,workflow,bytes,at_output,attempt) VALUES(?,?,?,?,?,?)
+                 ON CONFLICT(job) DO UPDATE SET workflow=excluded.workflow, bytes=excluded.bytes,
+                   at_output=excluded.at_output, attempt=excluded.attempt",
+                params![
+                    job.id,
+                    job.account,
+                    job.workflow,
+                    bytes as i64,
+                    at_output as i64,
+                    job.attempt
+                ],
+            )?;
+        }
+        self.stage_output_hold(&job.id, &job.workflow, bytes);
+        Ok(())
+    }
+
+    /// Gives back to the workflow what `job` holds and did not use (the
+    /// attempt's record): `workflows.outputs` is then exact.
+    pub fn release_output_hold(&self, job: &Job) -> Result<()> {
+        let held = self.output_hold(&job.id);
+        if held > 0 {
+            self.conn.execute(
+                "UPDATE workflows SET outputs=outputs-? WHERE id=?",
+                params![held as i64, job.workflow],
+            )?;
+        }
+        self.put_output_hold(job, 0, 0)
+    }
+
+    /// At restart: gives back what the interrupted attempts held. A row is
+    /// what the attempt held at its last reservation; output it charged
+    /// since then and saved with its usage (`ctx.emit`, webhooks) is kept.
+    /// Logs since then died with the process, and so is their charge.
+    /// Reservations of this process' own running attempts stay.
+    ///
+    /// The saved usage only tells what the attempt that reserved used: when
+    /// the job has moved on to another attempt since (a binary that does not
+    /// know this table ran in between and retried it), its usage is the
+    /// retry's, already charged in full, and the whole reservation goes back.
+    pub fn refund_output_holds(&self) -> Result<()> {
+        let rows: Vec<(String, String, String, i64, i64, u32)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT job,account,workflow,bytes,at_output,attempt FROM output_holds")?;
+            stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        };
+        for (id, account, workflow, bytes, at_output, attempt) in rows {
+            if self.output_holds.borrow().contains_key(&id) {
+                continue;
+            }
+            let used = match self.job(&account, &id)? {
+                Some(job) if job.attempt == attempt => {
+                    job.usage.output_bytes.saturating_sub(at_output as u64)
+                }
+                _ => 0,
+            };
+            let refund = (bytes as u64).saturating_sub(used);
+            self.conn.execute(
+                "UPDATE workflows SET outputs=MAX(outputs-?,0) WHERE id=?",
+                params![refund as i64, workflow],
+            )?;
+            self.conn
+                .execute("DELETE FROM output_holds WHERE job=?", params![id])?;
+        }
+        Ok(())
     }
 
     // ---- programs and versions ------------------------------------------
