@@ -721,6 +721,21 @@ La fonction reçoit une **livraison** (`isDelivery(args)`) :
   tentatives et `continue` compris. Des abonnements différents, les travaux
   lancés à la main et les grilles tournent, eux, en parallèle (8 exécutions
   par compte).
+- `trade` et `volume` : funrun lit le flux de trades une seule fois par tour
+  (toutes les 250 ms environ) pour tous les abonnements, et chacun y prend ses
+  propres événements. `maxReplayEvents` compte **les événements de
+  l'abonnement** (pas tous les trades du marché) : un abonnement filtré
+  (`mint`, `wallet`, un `volume`) suit le marché quel que soit son débit, et
+  ne reçoit aucune livraison tant que rien ne correspond. Une livraison porte
+  au plus 32 événements de l'abonnement ; s'il en a davantage en attente, la
+  suivante reprend juste après. Il ne reçoit `replay_limit` que si plus de
+  `maxReplayEvents` de ses événements attendent : les plus anciens sont
+  sautés, en un seul `gap`. Les trades sont gardés une trentaine de secondes
+  (par token-api, et par funrun pour les abonnements en retard) : un
+  abonnement arrêté plus longtemps reçoit un seul `gap` `retention` pour tout
+  le trou. Avec `recovery: "latest"`, un abonnement neuf part du présent, et
+  un abonnement qui n'a pas été servi depuis plus de 5 s (coupure, longue
+  livraison) saute au présent avec un seul `gap` `recovery_disabled`.
 - `volume` **sans** `windowMs` : le volume cumulé depuis la création du token
   franchit le seuil ; une seule fois par token.
 - `volume` **avec** `windowMs` (fenêtre glissante) : l'abonnement se déclenche

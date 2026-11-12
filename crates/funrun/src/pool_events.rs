@@ -43,7 +43,7 @@ fn gap(events: &mut Vec<Value>, cursor: &mut i64, reason: &str, to: i64, field: 
 
 /// Where a filtered page lets the next one resume. A token-api without
 /// `scannedSeq` (no filter either) gives every publication: same rule.
-fn scanned(page: &EventPage, after: i64, limit: u32) -> i64 {
+pub(crate) fn scanned(page: &EventPage, after: i64, limit: u32) -> i64 {
     page.scanned_seq.unwrap_or_else(|| {
         if page.items.len() < limit as usize {
             page.head_seq
@@ -102,7 +102,7 @@ impl PoolFeed {
     }
 
     /// The delivery of one `poolEvent` subscription: the gaps of its cursor
-    /// (as `events::drain` reports them), then up to `delivery_batch` of its
+    /// (as `MarketFeed::poll` reports them), then up to `delivery_batch` of its
     /// events. `maxReplayEvents` counts the subscription's own events.
     pub fn poll(&self, sub: &StoredSubscription, options: &Options, now: i64) -> Option<Polled> {
         let Trigger::PoolEvent {
