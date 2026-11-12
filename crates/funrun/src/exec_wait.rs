@@ -80,6 +80,19 @@ pub struct Watchers {
     notified: AtomicU64,
     /// Re-reads of the store by woken waiters (tests).
     rereads: AtomicU64,
+    /// See [`Watchers::pause_after_first_read`].
+    pause: Mutex<Option<Arc<Pause>>>,
+}
+
+/// Tests: holds a held read right after its first read of the store
+/// ([`Watchers::pause_after_first_read`]).
+#[doc(hidden)]
+#[derive(Default)]
+pub struct Pause {
+    /// Notified when a held read reaches the pause.
+    pub reached: Notify,
+    /// Notify to let it go on.
+    pub release: Notify,
 }
 
 /// A registered waiter; dropping it unregisters it.
@@ -182,6 +195,25 @@ impl Watchers {
 
     pub(crate) fn count_reread(&self) {
         self.rereads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Tests: from now on, each held read stops right after its first read
+    /// of the store until `pause.release` (`None`: no pause). A change
+    /// committed during the pause must still wake it: it does because the
+    /// waiter registers before that read; registered after it, the change
+    /// would be missed and the read held to the end of its wait.
+    #[doc(hidden)]
+    pub fn pause_after_first_read(&self, pause: Option<Arc<Pause>>) {
+        *self.pause.lock().unwrap_or_else(|e| e.into_inner()) = pause;
+    }
+
+    /// The pause of [`Watchers::pause_after_first_read`], if set.
+    pub(crate) async fn after_first_read(&self) {
+        let pause = self.pause.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(pause) = pause {
+            pause.reached.notify_one();
+            pause.release.notified().await;
+        }
     }
 }
 

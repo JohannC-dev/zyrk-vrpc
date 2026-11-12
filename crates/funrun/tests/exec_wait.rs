@@ -695,3 +695,49 @@ async fn measure_report_latency() {
     eprintln!("60 s execution: Poll {poll:?}, Held {held:?} (requests, late ms)");
     scheduler.abort();
 }
+
+/// A change committed between a held read's first read of the store and
+/// its wait still wakes it: the waiter registers before that read. (Moved
+/// after it, the change is missed and the read held for its whole wait.)
+#[tokio::test]
+async fn a_change_right_after_the_first_read_is_not_missed() {
+    use funrun::exec_wait::Pause;
+    let h = Harness::new();
+    let server = Arc::new(start(&h).await);
+    let pause = Arc::new(Pause::default());
+    h.db.watchers().pause_after_first_read(Some(pause.clone()));
+    // Single id.
+    queued(&h, "alice", "one");
+    let s = server.clone();
+    let single = tokio::spawn(async move { s.get("one", "?waitMs=3000").await });
+    pause.reached.notified().await;
+    set(&h, "alice", "one", |j| j.status = JobStatus::Succeeded);
+    pause.release.notify_one();
+    let answer = single.await.unwrap();
+    assert_eq!(answer.body["status"], "succeeded");
+    assert!(answer.waited);
+    assert!(answer.took < Duration::from_secs(1), "{:?}", answer.took);
+    // Several ids.
+    queued(&h, "alice", "m1");
+    queued(&h, "alice", "m2");
+    let s = server.clone();
+    let many = tokio::spawn(async move {
+        s.call(
+            "POST",
+            "/v1/executions/wait",
+            Some(json!({"ids": ["m1", "m2"], "waitMs": 3000})),
+            "alice",
+            true,
+        )
+        .await
+    });
+    pause.reached.notified().await;
+    set(&h, "alice", "m2", |j| j.status = JobStatus::Failed);
+    pause.release.notify_one();
+    let answer = many.await.unwrap();
+    assert_eq!(answer.body["waited"], true);
+    assert_eq!(answer.body["executions"][1]["status"], "failed");
+    assert!(answer.took < Duration::from_secs(1), "{:?}", answer.took);
+    h.db.watchers().pause_after_first_read(None);
+    assert_eq!(h.db.watchers().held(), 0);
+}

@@ -435,6 +435,10 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
                 s.expire(now_ms())?;
                 s.job(&account, id)
             })?;
+            // Tests only (`Watchers::pause_after_first_read`).
+            if wait.is_some_and(|w| !w.is_zero()) {
+                engine.db.watchers().after_first_read().await;
+            }
             let Some(job) = job else {
                 return Ok(reply(404, json!({"error": "execution_not_found"})));
             };
@@ -584,6 +588,10 @@ async fn wait_many(
         s.expire(now_ms())?;
         read_all(s)
     })?;
+    // Tests only (`Watchers::pause_after_first_read`).
+    if opted_in && !wait.is_zero() {
+        engine.db.watchers().after_first_read().await;
+    }
     let holds = |jobs: &[Option<Job>]| {
         jobs.iter().all(|j| {
             j.as_ref()
