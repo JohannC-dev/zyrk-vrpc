@@ -516,9 +516,9 @@ pour vérifier les comptes, comptés à part du service de données),
 `health.upstream.lastEventsReadAt` et `eventsReadingSince` (dernière lecture
 du flux de marché et début de la série de lectures : funrun ne lit le flux
 que si un abonnement ou une fenêtre de volume en a besoin) et, dans
-`capacity.cgroup`, `memoryAnonBytes` et `memoryInactiveFileBytes`
-(`memory.stat` : la mémoire du conteneur sans le cache que le noyau libère
-seul).
+`capacity.cgroup`, `memoryAnonBytes`, `memoryInactiveFileBytes`, `cpuPeriods` et `cpuThrottledPeriods`
+(`memory.stat` et `cpu.stat` : la mémoire du conteneur sans le cache que le noyau libère
+seul, et la part des périodes où le CPU a été freiné par sa limite).
 
 Règles de santé de la page, et pourquoi : voir l'en-tête de
 `dashboard/lib/funrunHealth.ts`. En bref, seule une gêne du **service**

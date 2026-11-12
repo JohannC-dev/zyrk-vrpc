@@ -1144,6 +1144,12 @@ pub fn cgroup_report(root: &Path) -> Value {
         "pidsMax": read_number(&file("pids.max")),
         "cpuUsageUs": read_keyed(&file("cpu.stat"), "usage_usec"),
         "cpuThrottledUs": read_keyed(&file("cpu.stat"), "throttled_usec"),
+        // Scheduling periods, and those in which the container hit its CPU
+        // limit: their ratio is the share of time it was held back
+        // (`throttled_usec / usage_usec` compares wall time with CPU time
+        // summed over every core).
+        "cpuPeriods": read_keyed(&file("cpu.stat"), "nr_periods"),
+        "cpuThrottledPeriods": read_keyed(&file("cpu.stat"), "nr_throttled"),
     })
 }
 
@@ -1595,7 +1601,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.path().join("cpu.stat"),
-            "usage_usec 77\nthrottled_usec 5\n",
+            "usage_usec 77\nnr_periods 40\nnr_throttled 4\nthrottled_usec 5\n",
         )
         .unwrap();
         let report = cgroup_report(dir.path());
@@ -1606,6 +1612,13 @@ mod tests {
         assert_eq!(report["oomKills"], 2);
         assert_eq!(report["cpuUsageUs"], 77);
         assert_eq!(report["cpuThrottledUs"], 5);
+        assert_eq!(
+            (
+                report["cpuPeriods"].as_u64(),
+                report["cpuThrottledPeriods"].as_u64()
+            ),
+            (Some(40), Some(4))
+        );
     }
 }
 
