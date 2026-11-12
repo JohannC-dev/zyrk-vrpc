@@ -22,20 +22,47 @@ defmodule GatewayWeb.StreamSocket do
   channel("signals", GatewayWeb.SignalsChannel)
   channel("functions", GatewayWeb.FunctionsChannel)
 
+  # The socket subscribes to its key's topic *before* it verifies the key:
+  # a sync that changes the key after the check broadcasts to this process,
+  # whose message waits in its mailbox and closes the socket as soon as it
+  # runs. Subscribed after the check, a change in between would reach nobody
+  # and the socket would hold one of the key's `ws` slots until it joins.
+  # `id/1` is nil so that Phoenix does not subscribe a second time; a
+  # refused connect unsubscribes (the process goes on serving HTTP).
   @impl true
   def connect(%{"api_key" => raw}, socket, _info) do
-    with {:ok, key} <- Gateway.Keys.verify(raw),
-         :ok <- Gateway.Connections.open(key["keyId"], self(), Gateway.RateLimit.limit(key, "ws")) do
-      {:ok, assign(socket, key: key)}
-    else
-      _ -> :error
+    with {:ok, id} <- Gateway.Keys.key_id(raw) do
+      topic = topic(id)
+      :ok = GatewayWeb.Endpoint.subscribe(topic)
+
+      with {:ok, key} <- Gateway.Keys.verify(raw),
+           :ok <-
+             Gateway.Connections.open(key["keyId"], self(), Gateway.RateLimit.limit(key, "ws")) do
+        {:ok, assign(socket, key: key)}
+      else
+        _ ->
+          GatewayWeb.Endpoint.unsubscribe(topic)
+          flush(topic)
+          :error
+      end
     end
   end
 
   def connect(_, _, _), do: :error
 
+  defp topic(id), do: "key:" <> id
+
+  defp flush(topic) do
+    receive do
+      %Phoenix.Socket.Broadcast{topic: ^topic} -> flush(topic)
+    after
+      0 -> :ok
+    end
+  end
+
+  # nil: the key's topic is subscribed by `connect/3` (see above).
   @impl true
-  def id(socket), do: "key:" <> socket.assigns.key["keyId"]
+  def id(_socket), do: nil
 
   @doc """
   The socket's key as the key table has it now (`Gateway.Keys.current/2`),
@@ -57,7 +84,7 @@ defmodule GatewayWeb.StreamSocket do
   def close(socket),
     do:
       send(socket.transport_pid, %Phoenix.Socket.Broadcast{
-        topic: id(socket),
+        topic: topic(socket.assigns.key["keyId"]),
         event: "disconnect",
         payload: %{}
       })

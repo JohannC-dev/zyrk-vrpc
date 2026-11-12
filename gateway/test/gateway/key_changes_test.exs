@@ -254,10 +254,74 @@ defmodule Gateway.KeyChangesTest do
     end
   end
 
+  # The race: the socket checked its key, then a sync moved the key before
+  # the socket was registered. Gateway.Connections is held so that the
+  # connect stops right after its key check.
+  test "a key changed during a socket's connect closes it, freeing the key's slot" do
+    Keys.put_all([row(@a, limits(%{"ws" => 1})), row(@b)])
+    parent = self()
+    :sys.suspend(Gateway.Connections)
+
+    pid =
+      spawn(fn ->
+        {:ok, state} =
+          GatewayWeb.StreamSocket.connect(%{
+            endpoint: GatewayWeb.Endpoint,
+            transport: :websocket,
+            options: [serializer: [{Phoenix.Socket.V2.JSONSerializer, "~> 2.0.0"}]],
+            params: %{"api_key" => raw(@a), "vsn" => "2.0.0"},
+            connect_info: %{}
+          })
+
+        {:ok, state} = GatewayWeb.StreamSocket.init(state)
+        send(parent, {:connected, self()})
+        loop(parent, state)
+      end)
+
+    # The connect waits on its registration, after its key check.
+    tracker = Process.whereis(Gateway.Connections)
+    wait_until(fn -> Process.info(tracker, :message_queue_len) == {:message_queue_len, 1} end)
+    Keys.put_all([row(@a, Map.put(limits(%{"ws" => 1}), "accountId", "acct-2")), row(@b)])
+    :sys.resume(Gateway.Connections)
+    assert_receive {:connected, ^pid}
+    assert_receive {:closed, ^pid, {:shutdown, :disconnected}}, 1_000
+
+    # Its slot is free: the key's own reconnection (ws = 1) gets in.
+    gone(pid)
+    other = connect(@a)
+    Process.exit(other, :kill)
+  end
+
   defp gone(pid) do
     ref = Process.monitor(pid)
     assert_receive {:DOWN, ^ref, _, _, _}
     # Gateway.Connections saw the same exit before this call.
     :sys.get_state(Gateway.Connections)
+  end
+
+  defp wait_until(fun, attempts \\ 400) do
+    cond do
+      fun.() -> :ok
+      attempts == 0 -> flunk("condition not reached")
+      true -> Process.sleep(5) && wait_until(fun, attempts - 1)
+    end
+  end
+
+  test "a refused connect leaves no subscription and no registration" do
+    for {change, rows} <- [
+          revoked: [row(@a, %{"status" => "revoked"}), row(@b)],
+          ws_full: [row(@a, limits(%{"ws" => 0})), row(@b)]
+        ] do
+      Keys.put_all(rows)
+      assert :error == try_connect(@a), "#{change}"
+      assert Registry.keys(Gateway.PubSub, self()) == [], "#{change}"
+      refute Map.has_key?(:sys.get_state(Gateway.Connections).connections, self())
+      # A broadcast between the subscription and the refusal is not left behind.
+      Keys.put_all([row(@a), row(@b)])
+      refute_received %Phoenix.Socket.Broadcast{}
+    end
+
+    assert :error == try_connect("not-a-key")
+    assert Registry.keys(Gateway.PubSub, self()) == []
   end
 end

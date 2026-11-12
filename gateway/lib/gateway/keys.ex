@@ -104,10 +104,10 @@ defmodule Gateway.Keys do
 
     :ets.insert(@table, {:synced_at, now_ms})
 
-    # After the table is written: a socket subscribes to its `key:` topic
-    # after it verified its key, and every channel join checks `current/2`
-    # after that, so a change is either broadcast to the socket or seen by
-    # the join.
+    # Only after the table is written. A socket subscribes to its `key:`
+    # topic before it verifies its key (`GatewayWeb.StreamSocket.connect/3`),
+    # and its joins and pushes read the table: a change is either broadcast
+    # to the socket or seen by its next read.
     for id <- cut ++ removed,
         do: GatewayWeb.Endpoint.broadcast("key:" <> id, "disconnect", %{})
 
@@ -159,6 +159,16 @@ defmodule Gateway.Keys do
       [] -> nil
     end
   end
+
+  @doc "The key id of a raw key (`thk_<id>_<secret>`), without verifying it."
+  def key_id(raw) when is_binary(raw) do
+    case Regex.run(~r/^thk_([0-9a-f]{16})_[0-9a-f]{64}$/, raw) do
+      [_, id] -> {:ok, id}
+      _ -> :error
+    end
+  end
+
+  def key_id(_), do: :error
 
   @doc """
   Prolonge la fraîcheur de l'instantané courant sans le modifier (preuve de
