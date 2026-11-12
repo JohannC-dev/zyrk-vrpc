@@ -142,8 +142,8 @@ fn generate(dir: &Path, n: usize, seed: u64) -> Result<()> {
     let mut rng = Rng(seed | 1);
     let mut picked: std::collections::HashMap<i64, Vec<String>> = Default::default();
     let mut tokens = |h: i64, k: usize, rng: &mut Rng| -> Result<String> {
-        if !picked.contains_key(&h) {
-            picked.insert(h, busiest(&s, h, 300)?);
+        if let std::collections::hash_map::Entry::Vacant(e) = picked.entry(h) {
+            e.insert(busiest(&s, h, 300)?);
         }
         let pool = &picked[&h];
         let mut set = BTreeSet::new();

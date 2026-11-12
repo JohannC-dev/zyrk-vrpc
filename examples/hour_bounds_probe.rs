@@ -3,6 +3,11 @@
 //! and the operations a replay of every token rejects (`normalizationSkipped`).
 //!
 //!   cargo run --release --example hour_bounds_probe -- STORE
+//!   cargo run --release --example hour_bounds_probe -- STORE --time HOUR
+//!
+//! `--time HOUR`: the CPU time of the seal's added work on that hour's rows
+//! (`hour_bounds::Acc::add` on each, as stored), best of 5 passes, and the
+//! rows where `ops::rejected_ops` and `ops::row_ops` count differently.
 use anyhow::Result;
 use serde_json::json;
 use std::path::Path;
@@ -14,6 +19,40 @@ fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let dir = Path::new(&a[1]);
     let mut s = Store::open(dir)?;
+    if a.get(2).map(String::as_str) == Some("--time") {
+        let h: i64 = a[3].parse()?;
+        let files = s.hour_blocks(h)?;
+        let ids: Vec<u32> = files.files().blocks.iter().map(|b| b.id).collect();
+        let mut rows = Vec::new();
+        s.read_blocks(&files, &ids, &mut |_, b| {
+            rows.extend(b.iter().cloned());
+            Ok(())
+        })?;
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            let t = std::time::Instant::now();
+            let mut acc = token_history::hour_bounds::Acc::default();
+            for r in &rows {
+                acc.add(r);
+            }
+            std::hint::black_box(acc.finish());
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        // The count of the seal (`rejected_ops`) against the replay's (`row_ops`).
+        let (mut out, mut mismatches, mut rejected) = (Vec::new(), 0u64, 0u64);
+        for r in &rows {
+            out.clear();
+            let n = ops::rejected_ops(r);
+            rejected += n;
+            mismatches += u64::from(n != ops::row_ops(r, &mut out).skipped_ops);
+        }
+        println!(
+            "{}",
+            json!({"hour": h, "rows": rows.len(), "accSeconds": best,
+            "rejectedOps": rejected, "rowsWhereCountsDiffer": mismatches})
+        );
+        return Ok(());
+    }
     let mut hours: Vec<i64> = s.hours.keys().copied().collect();
     hours.sort();
     for h in hours {

@@ -17,7 +17,7 @@
 //! seal), takes that same field, and leaves the bounds NULL if any row lacks
 //! it. `norm_skips` is counted by the same rule as the replay's scan
 //! (`Scan::row`: a row without timestamp or provider line counts 1, else its
-//! operations rejected by `ops::row_ops`).
+//! operations rejected by `ops::row_ops`, counted by `ops::rejected_ops`).
 //!
 //! Who writes them. Every writer that inserts an `hours` row (a seal, a
 //! re-seal after `remove-hours`, a repair, an archive import) writes them in
@@ -110,7 +110,6 @@ pub struct Acc {
     bounds: Option<(i64, i64)>,
     untimed: u64,
     skips: u64,
-    ops: Vec<ops::Op>,
 }
 
 impl Acc {
@@ -129,8 +128,7 @@ impl Acc {
             self.skips += 1;
             return;
         }
-        self.ops.clear();
-        self.skips += ops::row_ops(row, &mut self.ops).skipped_ops;
+        self.skips += ops::rejected_ops(row);
     }
 
     pub fn finish(&self) -> HourStats {
@@ -309,6 +307,10 @@ pub fn fill_hour_with(
     Ok((Fill::Written(stats), t.elapsed()))
 }
 
+/// What [`fill_hours`] logs of an hour: its outcome, the seconds it took
+/// (read and commit), those of its write transaction.
+pub type FillLog<'a> = dyn Fn(i64, &Result<Fill>, f64, f64) + 'a;
+
 /// Summary of a [`fill_hours`] run.
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct FillRun {
@@ -328,11 +330,7 @@ pub struct FillRun {
 /// ([`crate::thp2::split_pause`]) so that readers and the collector get the
 /// index between two. `log` sees each outcome, its duration (read and
 /// commit) and that of its write transaction, in seconds.
-pub fn fill_hours(
-    dir: &Path,
-    next: &dyn Fn() -> Option<i64>,
-    log: &dyn Fn(i64, &Result<Fill>, f64, f64),
-) -> Result<FillRun> {
+pub fn fill_hours(dir: &Path, next: &dyn Fn() -> Option<i64>, log: &FillLog) -> Result<FillRun> {
     let mut store = Store::open(dir)?;
     let db = Connection::open(dir.join("index.sqlite"))?;
     db.busy_timeout(std::time::Duration::from_secs(60))?;
