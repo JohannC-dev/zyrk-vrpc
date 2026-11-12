@@ -2000,10 +2000,12 @@ de suite. Rien ne change sans le paramètre : même réponse, octet pour octet.
 - **Redémarrage du service** : une requête retenue est ouverte presque tout
   le temps (une vérification par seconde ne l'était que quelques ms). Si elle
   échoue par une erreur réseau ou un 502/503/504, l'attente n'échoue pas
-  encore : une fois écoulée la seconde depuis son envoi, le client fait **une**
-  vérification simple (un tour simple pour `waitAll`), au moment où la
-  vérification suivante serait partie avant ; il échoue seulement si
-  celle-ci échoue aussi (avec cette deuxième erreur). Ensuite il reprend
+  encore : une seconde après l'échec (comme une vérification suivait une
+  réponse avant ; au plus tard à l'échéance), le client fait **une**
+  vérification simple (un tour simple pour `waitAll`) ; il échoue seulement
+  si celle-ci échoue aussi (avec cette deuxième erreur). Mesuré : funrun tué
+  (SIGKILL) et relancé en ~75 ms pendant une attente de 10 s, le client
+  survit à chaque fois, avec 4 requêtes. Ensuite il reprend
   normalement ; à la deuxième panne de ce genre dans la même attente, il
   revient à une vérification par seconde jusqu'à la fin. Un 429 ou une
   autre erreur 4xx n'est jamais retenté, `pollMs` ne change rien, et aucune

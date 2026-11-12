@@ -197,7 +197,7 @@ const stub = (async (input: string | URL, init?: RequestInit) => {
   const fault = faults.findIndex((f) => f.match(line));
   if (fault >= 0) {
     const [{ after, kind }] = faults.splice(fault, 1) as [(typeof faults)[0]];
-    await sleep(after);
+    if (after > 0) await sleep(after);
     if (kind === "network") throw new TypeError("fetch failed");
     return reply(kind, {
       error: kind === 429 ? "rate_limited" : "functions_unavailable",
@@ -773,11 +773,10 @@ test("held: one failure of a held read is survived with the next poll's request"
     "GET /v1/functions/executions/ten",
     "GET /v1/functions/executions/ten?waitMs=10000",
   ]);
-  // The plain check at once (the second since the held one started is
-  // over), held reads again a second later.
-  assert.deepEqual(sentAt, [0, 4_000, 5_000]);
-  // A network error as the request leaves: the plain check when the next
-  // poll would have gone out.
+  // The plain check a second after the failure (as a poll follows an
+  // answer: the restart had that long), held reads again a second later.
+  assert.deepEqual(sentAt, [0, 5_000, 6_000]);
+  // A network error as the request leaves: the same.
   restart();
   faults = [{ match: heldRead, after: 0, kind: "network" }];
   const lost = await drive(() => client.wait("ten"));
@@ -813,7 +812,7 @@ test("held: two failures in a row fail the wait with the second, as a poll would
   const run = await drive(() => client.wait("ten"));
   assert.ok(!run.ok && isStatus(run.error, 502), `${!run.ok && run.error}`);
   assert.equal(run.requests, 2);
-  assert.deepEqual(sentAt, [0, 3_000]);
+  assert.deepEqual(sentAt, [0, 4_000]);
   restart();
   faults = [
     { match: heldRead, after: 0, kind: 504 },
@@ -838,8 +837,8 @@ test("held: two failures in a row fail the wait with the second, as a poll would
 test("held: a failure close to the deadline: no request after it", async () => {
   server = "new";
   single("slow", 60_000);
-  // 700 ms left when it fails: the plain check when the second is over,
-  // then the last one at the deadline, as polling (0, 1000, 1500).
+  // 700 ms left when it fails: the plain check at the deadline (polling:
+  // 0, 1000, 1500), then WaitTimeout.
   faults = [{ match: heldRead, after: 800, kind: 503 }];
   const run = await drive(() => client.wait("slow", { timeoutMs: 1_500 }));
   assert.ok(!run.ok && run.error instanceof WaitTimeout);
@@ -847,16 +846,24 @@ test("held: a failure close to the deadline: no request after it", async () => {
   assert.deepEqual(asked, [
     "GET /v1/functions/executions/slow?waitMs=1500",
     "GET /v1/functions/executions/slow",
-    "GET /v1/functions/executions/slow",
   ]);
-  assert.deepEqual(sentAt, [0, 1_000, 1_500]);
-  // 100 ms left: the plain check at once, the last one at the deadline.
+  assert.deepEqual(sentAt, [0, 1_500]);
+  // 100 ms left: the same.
   restart();
   faults = [{ match: heldRead, after: 1_400, kind: 503 }];
   const late = await drive(() => client.wait("slow", { timeoutMs: 1_500 }));
   assert.ok(!late.ok && late.error instanceof WaitTimeout);
-  assert.deepEqual(sentAt, [0, 1_400, 1_500]);
-  // The second ends at the deadline: the plain check is the one at it.
+  assert.deepEqual(sentAt, [0, 1_500]);
+  // A plain check that fails at the deadline: that error, as a poll's.
+  restart();
+  faults = [
+    { match: heldRead, after: 1_200, kind: 503 },
+    { match: plainRead, after: 0, kind: 503 },
+  ];
+  const twice = await drive(() => client.wait("slow", { timeoutMs: 1_500 }));
+  assert.ok(!twice.ok && isStatus(twice.error, 503));
+  assert.deepEqual(sentAt, [0, 1_500]);
+  // Failing 200 ms in, a second before the deadline: the plain check at it.
   restart();
   faults = [{ match: heldRead, after: 200, kind: 503 }];
   const edge = await drive(() => client.wait("slow", { timeoutMs: 1_000 }));
@@ -869,7 +876,7 @@ test("held: a failure close to the deadline: no request after it", async () => {
   faults = [{ match: heldRead, after: 300, kind: 503 }];
   const soon = await drive(() => client.wait("soon", { timeoutMs: 1_500 }));
   assert.deepEqual(soon.ok && soon.value, "ok");
-  assert.deepEqual(sentAt, [0, 1_000]);
+  assert.deepEqual(sentAt, [0, 1_300]);
   // Aborted while waiting out the second: nothing more is sent.
   restart();
   faults = [{ match: heldRead, after: 300, kind: 503 }];
@@ -903,7 +910,7 @@ test("held: waitAll survives one failure of its held request, not two", async ()
     "GET /v1/functions/executions/p2",
     "POST /v1/functions/executions/wait",
   ]);
-  assert.deepEqual(sentAt, [0, 0, 1_000, 3_000, 3_000, 4_000]);
+  assert.deepEqual(sentAt, [0, 0, 1_000, 4_000, 4_000, 5_000]);
   // The plain round fails too: that error.
   restart();
   faults = [
@@ -912,7 +919,7 @@ test("held: waitAll survives one failure of its held request, not two", async ()
   ];
   const lost = await drive(() => client.waitAll(["p1", "p2"]));
   assert.ok(!lost.ok && lost.error instanceof NetworkError);
-  assert.equal(lost.elapsed, 2_000);
+  assert.equal(lost.elapsed, 2_500);
   assert.equal(lost.requests, 5);
   // One id: its held read, as in wait.
   restart();
@@ -929,7 +936,7 @@ test("held: waitAll survives one failure of its held request, not two", async ()
   assert.deepEqual(survived.ok && survived.value.map((r) => r.status), [
     "succeeded",
   ]);
-  assert.deepEqual(sentAt, [0, 2_000, 3_000]);
+  assert.deepEqual(sentAt, [0, 3_000, 4_000]);
 });
 
 test("held: a 429 or another 4xx is never retried; pollMs is untouched", async () => {

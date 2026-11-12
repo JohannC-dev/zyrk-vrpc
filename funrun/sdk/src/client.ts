@@ -373,17 +373,17 @@ export const make = (config: ClientConfig): ZyrkClientService => {
       : check.pipe(Effect.map(Option.some));
   /**
    * A held check (open most of the time, unlike a poll) that fails as a
-   * restart of the service makes it fail does not fail the wait yet: once
-   * the second since it started is over, `plain` runs once, exactly as the
-   * next poll would have; its failure is the wait's. No request after the
-   * deadline: `None` if it is reached first. `failed` counts these in the
+   * restart of the service makes it fail does not fail the wait yet: a
+   * second after the failure (when a poll would have followed an answer,
+   * and the service had time to come back), `plain` runs once, at the
+   * deadline at the latest; its failure is the wait's. No request after
+   * the deadline: `None` if it is reached first. `failed` counts these in the
    * wait: from the second on, the wait polls (held reads failing while
    * plain ones work, as when the service refuses new connections).
    */
   const survive = <A>(
     check: Effect.Effect<Option.Option<A>, RequestError>,
     held: boolean,
-    sentAt: number,
     deadline: number,
     plain: Effect.Effect<A, RequestError>,
     failed: () => void,
@@ -395,8 +395,7 @@ export const make = (config: ClientConfig): ZyrkClientService => {
               failed();
               const now = Date.now();
               if (now >= deadline) return Effect.succeed(Option.none<A>());
-              const at = Math.min(sentAt + POLL_MS, deadline);
-              return Effect.sleep(Math.max(0, at - now)).pipe(
+              return Effect.sleep(Math.min(POLL_MS, deadline - now)).pipe(
                 Effect.flatMap(() => plain),
                 Effect.map(Option.some),
               );
@@ -502,7 +501,6 @@ export const make = (config: ClientConfig): ZyrkClientService => {
       return survive(
         guarded(check, held, deadline),
         held,
-        sentAt,
         deadline,
         plain,
         () => failures++,
@@ -738,7 +736,6 @@ export const make = (config: ClientConfig): ZyrkClientService => {
           return survive(
             guarded(check, held, deadline),
             held,
-            sentAt,
             deadline,
             plainRound(),
             () => {
