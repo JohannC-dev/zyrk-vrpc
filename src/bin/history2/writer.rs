@@ -138,6 +138,7 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
         .recv()
         .context("collector closed before initialization")??;
     let mut failed_until = BTreeMap::new();
+    let mut splitting = TokenLayout::of(&db)? == TokenLayout::Splitting;
     loop {
         loop {
             match rx.try_recv() {
@@ -260,7 +261,22 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
         if pending.is_empty() {
             recompression.start(dir);
         }
-        match rx.recv_timeout(Duration::from_secs(10)) {
+        // A version 1 index is split by short transactions, a slice at a
+        // time between seals: readers read both places meanwhile.
+        if splitting {
+            match token_history::thp2::split_for(&db, Duration::from_secs(5)) {
+                Ok(done) => {
+                    if done {
+                        eprintln!("{}", json!({"token_rows_split": "done"}));
+                    }
+                    splitting = !done;
+                }
+                Err(error) => {
+                    eprintln!("{}", json!({"split_error":format!("{error:#}")}));
+                }
+            }
+        }
+        match rx.recv_timeout(Duration::from_secs(if splitting { 1 } else { 10 })) {
             Ok(value) => open = value?,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
@@ -320,7 +336,7 @@ mod tests {
             // A day's hour rows merged in hour order, as readers do.
             let mut curves = Curves::default();
             for raw in db
-                .prepare("SELECT curves FROM token_days ORDER BY day, hod")?
+                .prepare("SELECT curves FROM token_curves ORDER BY day, hod")?
                 .query_map([], |r| r.get::<_, Vec<u8>>(0))?
             {
                 curves.merge(Curves::decode(&raw?)?);

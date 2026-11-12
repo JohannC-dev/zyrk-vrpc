@@ -837,6 +837,22 @@ rust juste après n'est pas possible à temps. Sans la variable, il faut soit la
 poser, soit passer `DEPLOY_ENABLED=false`, déployer funrun à la main, puis
 rust (`docs/RELEASE_GUIDE.md`, A9).
 
+### Index version 2 (blocs et bougies séparés)
+
+**Lecteurs d'abord** : funrun, puis `token-api`, puis `thp2-live`. Les
+nouveaux lecteurs lisent les versions 1 et 2, et l'état intermédiaire. Au
+démarrage, `thp2-live` passe l'index en version 2 par une transaction courte,
+puis le matérialiseur déplace les lignes par petits lots entre deux
+scellements, jusqu'au journal `{"token_rows_split":"done"}`. Un ancien lecteur
+face à un index version 2 refuse de l'ouvrir (`unsupported THP2 index version
+2`). Une connexion d'un ancien lecteur déjà ouverte échoue (`no such table:
+token_days`) : elle ne renvoie jamais une partie des lignes. Pour faire
+le déplacement à la main, collecteur en marche ou non :
+`history2 split-token-rows /data/thp2`. Espace : environ un lot (quelques Mo)
+plus son journal ; les pages libérées sont réutilisées. Retour arrière : pas
+d'ancienne image face à un index version 2 (restaurer une sauvegarde
+version 1).
+
 ### Noms des tokens (`tokens.t2`)
 
 Depuis cette version, `name`, `symbol` et `uri` restent dans le journal de

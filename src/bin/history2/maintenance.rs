@@ -3,7 +3,9 @@
 //! wallet tables, and leftovers in `tmp/`. None of it holds a SQLite write
 //! lock for more than one short transaction.
 use super::*;
-use token_history::thp2::{BlockLoc, HourFiles, HourRow, OLD_WALLET_TABLES, hour_files, hour_row};
+use token_history::thp2::{
+    BlockLoc, HourFiles, HourRow, OLD_WALLET_TABLES, hour_files, hour_row, set_token_blocks,
+};
 
 /// Prefix of the blocks file of an hour compressed at [`COLD_LEVEL`] with
 /// its addresses inline ("i": no global dictionary id in its frames).
@@ -366,7 +368,7 @@ fn recompress_blocks(
     Ok((locs, offset))
 }
 
-/// A hour's new blocks: file, locations (any id order), `token_days`
+/// A hour's new blocks: file, locations (any id order), token row
 /// entries to rewrite (`old block → [(new block, first row in the old
 /// block, rows)]`, cut blocks only).
 struct NewBlocks<'a> {
@@ -413,7 +415,7 @@ fn cut_ranges(rows: &[Value], max_rows: usize) -> Vec<(usize, usize)> {
 
 /// Points the hour at its new blocks in one short transaction, if its row is
 /// still `before`: `blocks` rows, `hours` (blocks, data_bytes, blocks_file)
-/// and the `token_days` entries of cut blocks. The old file is deleted by
+/// and the token row entries of cut blocks. The old file is deleted by
 /// the caller afterwards. A reader that planned the old row either opened
 /// the old file already (it keeps reading it) or fails to open it and plans
 /// again.
@@ -435,8 +437,12 @@ fn commit_blocks(db: &Connection, hour: i64, before: &HourRow, new: &NewBlocks) 
     )?;
     if !new.splits.is_empty() {
         let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24));
+        let layout = TokenLayout::of(&t)?;
         let rows: Vec<(u32, i64, Vec<u8>)> = t
-            .prepare("SELECT mint,hod,blocks FROM token_days WHERE day=?1 AND hod IN (-1, ?2)")?
+            .prepare(&format!(
+                "SELECT mint,hod,blocks FROM {} WHERE day=?1 AND hod IN (-1, ?2)",
+                layout.blocks()
+            ))?
             .query_map(params![day, hod], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         let mut seen = 0usize;
@@ -480,10 +486,7 @@ fn commit_blocks(db: &Connection, hour: i64, before: &HourRow, new: &NewBlocks) 
                     }
                 }
             }
-            t.execute(
-                "UPDATE token_days SET blocks=?4 WHERE mint=?1 AND day=?2 AND hod=?3",
-                params![mint, day, h, out],
-            )?;
+            set_token_blocks(&t, layout, (mint, day, h), &out)?;
         }
         ensure!(
             seen >= new.splits.len(),
@@ -614,7 +617,7 @@ pub fn needs_cut(db: &Connection, hour: i64, max_rows: usize) -> Result<bool> {
 /// - its `wallets.t2`, for the new positions.
 ///
 /// One short commit swaps the hour's `blocks` rows, `hours` (blocks,
-/// data_bytes, a new blocks file name) and the `token_days` entries of the
+/// data_bytes, a new blocks file name) and the token row entries of the
 /// cut blocks. The new blocks file is durable before it; `wallets.t2`
 /// (revision of the new layout) is installed right after, then the old
 /// blocks file is deleted. An hour already cut only gets its wallet file,
@@ -925,6 +928,84 @@ fn writer_locks(dir: &Path) -> Result<Vec<File>> {
         locks.push(f);
     }
     Ok(locks)
+}
+
+/// `history2 split-token-rows OUT [--max-rows N] [--max-bytes B] [--max-batches N]`:
+/// the token rows split of a version 1 index
+/// ([`token_history::thp2::split_step`]), run by hand (to its end, or for
+/// `--max-batches` transactions); the materializer otherwise runs it between
+/// seals.
+/// Safe beside the collector and readers (short transactions, each a
+/// readable state). Reports the batches and the longest transaction.
+pub fn split_token_rows(dir: &Path, a: &Args) -> Result<()> {
+    let started = Instant::now();
+    let (max_rows, max_bytes, max_batches) = (
+        a.num("--max-rows", token_history::thp2::SPLIT_ROWS_PER_COMMIT)?,
+        a.num("--max-bytes", token_history::thp2::SPLIT_BYTES_PER_COMMIT)?,
+        a.num("--max-batches", u64::MAX)?,
+    );
+    let db = Connection::open(dir.join("index.sqlite"))?;
+    db.busy_timeout(std::time::Duration::from_secs(60))?;
+    db.execute_batch("PRAGMA cache_size=-262144")?;
+    let pages = |db: &Connection| -> Result<(i64, i64)> {
+        Ok((
+            db.query_row("PRAGMA page_count", [], |r| r.get(0))?,
+            db.query_row("PRAGMA freelist_count", [], |r| r.get(0))?,
+        ))
+    };
+    let before = pages(&db)?;
+    let t = Instant::now();
+    migrate_index(&db)?;
+    let migrate_seconds = t.elapsed().as_secs_f64();
+    let (mut batches, mut rows, mut bytes, mut longest, mut peak) =
+        (0u64, 0u64, 0u64, 0f64, before.0);
+    // (seconds, rows, bytes, bytes written, last) of the longest transactions.
+    let mut slowest: Vec<(f64, usize, u64, u64, bool)> = Vec::new();
+    // Bytes this process wrote (index and journal): a measure of a
+    // transaction's length that does not depend on the disk's load.
+    let written = || -> u64 {
+        fs::read_to_string("/proc/self/io")
+            .ok()
+            .and_then(|s| {
+                s.lines().find_map(|l| {
+                    l.strip_prefix("wchar: ")
+                        .and_then(|v| v.trim().parse().ok())
+                })
+            })
+            .unwrap_or(0)
+    };
+    let (mut most_written, mut total_written) = (0u64, 0u64);
+    while batches < max_batches {
+        let (t, w) = (Instant::now(), written());
+        let b = token_history::thp2::split_step(&db, max_rows, max_bytes)?;
+        let took = t.elapsed().as_secs_f64();
+        let wrote = written() - w;
+        longest = longest.max(took);
+        most_written = most_written.max(wrote);
+        total_written += wrote;
+        slowest.push((took, b.rows, b.bytes, wrote, b.done));
+        slowest.sort_by(|x, y| y.0.total_cmp(&x.0));
+        slowest.truncate(5);
+        if b.done {
+            break;
+        }
+        batches += 1;
+        rows += b.rows as u64;
+        bytes += b.bytes;
+        peak = peak.max(pages(&db)?.0);
+        // Leaves the index to the readers and the collector between two
+        // transactions (see `split_pause`).
+        std::thread::sleep(token_history::thp2::split_pause(t.elapsed()));
+    }
+    let after = pages(&db)?;
+    println!(
+        "{}",
+        json!({"batches": batches, "rows": rows, "bytes": bytes, "migrate_index_seconds": migrate_seconds,
+        "longest_transaction_seconds": longest, "most_bytes_written_by_a_transaction": most_written, "bytes_written": total_written, "pages_before": before.0, "free_pages_before": before.1,
+        "peak_pages": peak, "pages_after": after.0, "free_pages_after": after.1, "slowest": slowest,
+        "seconds": started.elapsed().as_secs_f64()})
+    );
+    Ok(())
 }
 
 /// `history2 recompress OUT [--max-hours N]`: the background recompression

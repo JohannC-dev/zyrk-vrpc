@@ -2,7 +2,7 @@
 //!
 //! 1. A short read transaction takes everything the hour needs from the
 //!    index: its `hours` row and the blocks to read (a token's postings in
-//!    `token_days`, or every block of the hour for a wallet) with their offsets.
+//!    `token_blocks`, or every block of the hour for a wallet) with their offsets.
 //! 2. The block files are opened, then the `hours` row is read again: the
 //!    files opened belong to the planned revision when it did not change
 //!    (`history2` writes an hour's files before committing its row, and
@@ -32,7 +32,10 @@ use token_history::{
     history::{SIG, expand_stored},
     packed2::{self, WordRef},
     pread::{self, Batch, GAP},
-    thp2::{BlockLoc, Changed, HourRow, decompress_frame, hour_row, parse_entries},
+    thp2::{
+        BlockLoc, Changed, HourRow, TokenLayout, decompress_frame, hour_row, in_read_tx,
+        parse_entries,
+    },
     wallet_file::{self, Postings, WalletFile},
 };
 
@@ -50,7 +53,7 @@ struct BlockPlan {
     positions: Option<Vec<u32>>,
 }
 
-/// A token's blocks by hour over days `days` (`token_days`), as of index
+/// A token's blocks by hour over days `days` (its token rows), as of index
 /// version `version` (`PRAGMA data_version`).
 pub(crate) struct TokenPostings {
     version: i64,
@@ -67,21 +70,25 @@ impl TokenPostings {
         days: (i64, i64),
     ) -> Result<TokenPostings> {
         let mut hours: BTreeMap<i64, BTreeSet<u32>> = BTreeMap::new();
-        let mut st = db.prepare_cached(
-            "SELECT day,hod,blocks FROM token_days WHERE mint=?1 AND day>=?2 AND day<=?3",
-        )?;
-        let mut q = st.query(params![id, days.0, days.1])?;
-        while let Some(row) = q.next()? {
-            let (day, hod, data): (i64, i64, Vec<u8>) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            for e in parse_entries(&data, 4)? {
-                // Every hour with postings; its blocks from the hour's row,
-                // or the whole day of an older index (what `token_plan` reads).
-                let blocks = hours.entry(day * 24 + e[0] as i64).or_default();
-                if e[0] < 24 && (hod == -1 || hod as u64 == e[0]) {
-                    blocks.insert(u32::try_from(e[1])?);
+        in_read_tx(db, || {
+            let mut st = db.prepare_cached(&format!(
+                "SELECT day,hod,blocks FROM {} WHERE mint=?1 AND day>=?2 AND day<=?3",
+                TokenLayout::of(db)?.blocks()
+            ))?;
+            let mut q = st.query(params![id, days.0, days.1])?;
+            while let Some(row) = q.next()? {
+                let (day, hod, data): (i64, i64, Vec<u8>) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                for e in parse_entries(&data, 4)? {
+                    // Every hour with postings; its blocks from the hour's row,
+                    // or the whole day of an older index (what `token_plan` reads).
+                    let blocks = hours.entry(day * 24 + e[0] as i64).or_default();
+                    if e[0] < 24 && (hod == -1 || hod as u64 == e[0]) {
+                        blocks.insert(u32::try_from(e[1])?);
+                    }
                 }
             }
-        }
+            Ok(())
+        })?;
         Ok(TokenPostings {
             version,
             id,
@@ -121,9 +128,10 @@ fn token_plan(
         ids = known;
     } else {
         // The hour's row, or the whole day of an older index.
-        let mut st = tx.prepare_cached(
-            "SELECT blocks FROM token_days WHERE mint=?1 AND day=?2 AND hod IN (-1, ?3)",
-        )?;
+        let mut st = tx.prepare_cached(&format!(
+            "SELECT blocks FROM {} WHERE mint=?1 AND day=?2 AND hod IN (-1, ?3)",
+            TokenLayout::of(&tx)?.blocks()
+        ))?;
         let mut q = st.query(params![id, day, hod as i64])?;
         while let Some(r) = q.next()? {
             for e in parse_entries(&r.get::<_, Vec<u8>>(0)?, 4)? {

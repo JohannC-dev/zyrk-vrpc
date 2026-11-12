@@ -159,15 +159,12 @@ fn write_store_with(
             params![hour, name, rows.len(), id, blocks.len(), sigs.len()],
         )?;
         for (mint, (b, c, _)) in tokens {
-            db.execute(
-                token_history::thp2::TOKEN_DAYS_INSERT,
-                params![
-                    ids[&mint],
-                    hour.div_euclid(24),
-                    hour.rem_euclid(24),
-                    b,
-                    c.encode()?
-                ],
+            token_history::thp2::put_token_row(
+                &db,
+                token_history::thp2::TokenLayout::of(&db)?,
+                (ids[&mint], hour.div_euclid(24), hour.rem_euclid(24)),
+                &b,
+                &c.encode()?,
             )?;
         }
         fs::write(hdir.join("blocks.t2"), blocks)?;

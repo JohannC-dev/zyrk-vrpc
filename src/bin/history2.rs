@@ -22,8 +22,8 @@ use token_history::{
     history::*,
     packed, packed2,
     thp2::{
-        HOURS_INSERT, SCHEMA, Store, TOKEN_DAYS_DAY_INDEX, TOKEN_DAYS_INSERT, content_revision,
-        hour_id, hour_name, migrate_index, parse_entries,
+        HOURS_INSERT, SCHEMA, Store, TokenCol, TokenLayout, content_revision, delete_token_rows,
+        hour_id, hour_name, in_read_tx, migrate_index, parse_entries, put_token_row,
     },
     wallet_file,
 };
@@ -391,7 +391,6 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
     fs::create_dir_all(out)?;
     let db = Connection::open(out.join("index.sqlite"))?;
     db.execute_batch(SCHEMA)?;
-    db.execute_batch(TOKEN_DAYS_DAY_INDEX)?;
     let next = AtomicUsize::new(0);
     let (tx, rx) = mpsc::channel::<(usize, Result<HourResult>)>();
     let names_ref = &names;
@@ -458,7 +457,6 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
                     for (id, b) in r.blocks.iter().enumerate() {
                         st.execute(params![hour, id, b.offset, b.length, b.rows, b.row_start])?;
                     }
-                    let mut put = t.prepare(TOKEN_DAYS_INSERT)?;
                     for (mint, parts) in &r.mints {
                         let id = dict_id(&dict, address_key(mint));
                         mint_set.insert(id);
@@ -469,7 +467,13 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
                             }
                         }
                         let curves = r.curves.get(mint).cloned().unwrap_or_default();
-                        put.execute(params![id, d, hod as i64, e, curves.encode()?])?;
+                        put_token_row(
+                            &t,
+                            TokenLayout::Split,
+                            (id, d, hod as i64),
+                            &e,
+                            &curves.encode()?,
+                        )?;
                     }
                 }
                 t.commit()?;
@@ -584,7 +588,7 @@ fn token(dir: &Path, mint: &str, a: &Args) -> Result<()> {
     let mut out = BufWriter::new(std::io::stdout().lock());
     let mut n = 0usize;
     if let Some(id) = s.id(mint)? {
-        'outer: for (day, blob) in s.token_days(id, "blocks", sd, ud)? {
+        'outer: for (day, blob) in s.token_days(id, TokenCol::Blocks, sd, ud)? {
             let mut es = parse_entries(&blob, 4)?;
             es.sort_unstable();
             for e in es {
@@ -629,7 +633,7 @@ fn curve(dir: &Path, mint: &str, a: &Args) -> Result<()> {
     let mut all = Curves::default();
     let mut bytes = 0usize;
     if let Some(id) = s.id(mint)? {
-        for (_, blob) in s.token_days(id, "curves", sd, ud)? {
+        for (_, blob) in s.token_days(id, TokenCol::Curves, sd, ud)? {
             bytes += blob.len();
             all.merge(Curves::decode(&blob)?);
         }
@@ -725,13 +729,19 @@ fn top(dir: &Path, a: &Args) -> Result<()> {
         })
     };
     let mut mints: HashMap<u32, u64> = HashMap::new();
-    for row in
-        s.db.prepare("SELECT mint,blocks FROM token_days")?
+    in_read_tx(&s.db, || {
+        for row in
+            s.db.prepare(&format!(
+                "SELECT mint,blocks FROM {}",
+                TokenLayout::of(&s.db)?.blocks()
+            ))?
             .query_map([], |r| Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?)))?
-    {
-        let (m, b) = row?;
-        *mints.entry(m).or_default() += parse_entries(&b, 4)?.iter().map(|e| e[3]).sum::<u64>();
-    }
+        {
+            let (m, b) = row?;
+            *mints.entry(m).or_default() += parse_entries(&b, 4)?.iter().map(|e| e[3]).sum::<u64>();
+        }
+        Ok(())
+    })?;
     // Rows traded per wallet, from the wallet files of the stored hours.
     let mut buys: HashMap<u32, u64> = HashMap::new();
     let mut hours: Vec<i64> = s.hours.keys().copied().collect();
@@ -785,10 +795,15 @@ fn verify(dir: &Path, src: Option<&Path>) -> Result<()> {
     for (day, hs) in days {
         let mut expect_curves: HashMap<u32, Curves> = HashMap::new();
         // token index -> rows covered exactly once and pointing at the right mint
-        let tok: Vec<(u32, Vec<u8>)> =
-            s.db.prepare("SELECT mint,blocks FROM token_days WHERE day=?1")?
+        let tok: Vec<(u32, Vec<u8>)> = in_read_tx(&s.db, || {
+            Ok(s.db
+                .prepare(&format!(
+                    "SELECT mint,blocks FROM {} WHERE day=?1",
+                    TokenLayout::of(&s.db)?.blocks()
+                ))?
                 .query_map([day], |r| Ok((r.get(0)?, r.get(1)?)))?
-                .collect::<Result<_, _>>()?;
+                .collect::<Result<_, _>>()?)
+        })?;
         for (hour, name, rows, nblocks) in &hs {
             let mut cov = vec![0u8; *rows as usize];
             let mut out_hashes = Vec::with_capacity(*rows as usize);
@@ -874,13 +889,16 @@ fn verify(dir: &Path, src: Option<&Path>) -> Result<()> {
         }
         // A day's rows merged in hour order, as readers do.
         let mut got: BTreeMap<u32, Curves> = BTreeMap::new();
-        for row in
-            s.db.prepare("SELECT mint,curves FROM token_days WHERE day=?1 ORDER BY mint, hod")?
-                .query_map([day], |r| {
-                    Ok((r.get::<_, u32>(0)?, r.get::<_, Vec<u8>>(1)?))
-                })?
-        {
-            let (mid, blob) = row?;
+        let day_curves: Vec<(u32, Vec<u8>)> = in_read_tx(&s.db, || {
+            Ok(s.db
+                .prepare(&format!(
+                    "SELECT mint,curves FROM {} WHERE day=?1 ORDER BY mint, hod",
+                    TokenLayout::of(&s.db)?.rows()
+                ))?
+                .query_map([day], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?)
+        })?;
+        for (mid, blob) in day_curves {
             got.entry(mid).or_default().merge(Curves::decode(&blob)?);
         }
         for (mid, c) in got {
@@ -918,9 +936,10 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
     if fresh {
         db.execute_batch(SCHEMA)?;
     }
+    // A version 1 index starts its split here (one short transaction); the
+    // materializer moves its rows between seals (`split_for`).
     migrate_index(&db)?;
     db.execute_batch(LIVE_SCHEMA)?;
-    db.execute_batch(TOKEN_DAYS_DAY_INDEX)?;
     // Rollback journal: a write that spills its cache takes the exclusive lock
     // early and blocks readers until its commit. An hour's index rows fit in
     // memory, so readers wait only for the commit itself.
@@ -972,7 +991,7 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
 
 /// Adds one sealed hour to the store. Its files, `wallets.t2` included, are
 /// already written. Short transactions only: the new dictionary keys (after
-/// `addrs.bin`), the hour's `token_days` rows (one per mint, inserted, never a
+/// `addrs.bin`), the hour's token rows (one per mint, inserted, never a
 /// day rewritten) by [`TOKEN_ROWS_PER_COMMIT`], then `hours` and `blocks`,
 /// which publish the hour.
 fn append_hour(
@@ -1040,12 +1059,10 @@ fn append_hour(
     // this hour go first.
     delete_token_hour(db, day, hod as i64)?;
     for chunk in tokens.chunks(TOKEN_ROWS_PER_COMMIT) {
-        let t = db.unchecked_transaction()?;
-        {
-            let mut put = t.prepare_cached(TOKEN_DAYS_INSERT)?;
-            for (id, entries, curves) in chunk {
-                put.execute(params![id, day, hod as i64, entries, curves])?;
-            }
+        let t = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
+        let layout = TokenLayout::of(&t)?;
+        for (id, entries, curves) in chunk {
+            put_token_row(&t, layout, (*id, day, hod as i64), entries, curves)?;
         }
         commit(t, "token rows")?;
     }
@@ -1086,23 +1103,21 @@ fn commit(t: rusqlite::Transaction, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// `token_days` rows a commit writes or deletes at most: one page each
+/// Token rows a commit writes or deletes at most: one page each
 /// (rows of a mint are clustered), so a commit stays short.
 const TOKEN_ROWS_PER_COMMIT: usize = 500;
 
 /// Deletes the token rows of one hour (`hod >= 0`), by short transactions.
 /// Callers make the hour invisible first (no `hours` row).
 fn delete_token_hour(db: &Connection, day: i64, hod: i64) -> Result<()> {
-    loop {
-        let n = db.execute(
-            "DELETE FROM token_days WHERE (mint,day,hod) IN
-             (SELECT mint,day,hod FROM token_days WHERE day=?1 AND hod=?2 LIMIT ?3)",
-            params![day, hod, TOKEN_ROWS_PER_COMMIT as i64],
-        )?;
-        if n == 0 {
-            return Ok(());
-        }
-    }
+    while delete_token_rows(
+        db,
+        "day=?1 AND hod=?2",
+        params![day, hod],
+        TOKEN_ROWS_PER_COMMIT,
+    )? > 0
+    {}
+    Ok(())
 }
 
 fn drop_old_sigs(
@@ -1620,10 +1635,17 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
     // Tokens leaving the window entirely: their mint and pool addresses leave
     // the lookup table (wallets stay). The 32 bytes in addrs.bin are kept: ids
     // are offsets, and an address seen again simply gets a new id.
-    let gone: Vec<(u32, Vec<u8>)> = db
-        .prepare("SELECT mint, curves FROM token_days WHERE day < ?1 AND mint NOT IN (SELECT mint FROM token_days WHERE day >= ?1)")?
-        .query_map([first_day], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
+    let gone: Vec<(u32, Vec<u8>)> = in_read_tx(db, || {
+        let layout = TokenLayout::of(db)?;
+        Ok(db
+            .prepare(&format!(
+                "SELECT mint, curves FROM {} WHERE day < ?1 AND mint NOT IN (SELECT mint FROM {} WHERE day >= ?1)",
+                layout.rows(),
+                layout.blocks()
+            ))?
+            .query_map([first_day], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?)
+    })?;
     let mut drop_keys = std::collections::BTreeSet::new();
     let addrs = File::open(dir.join("addrs.bin"))?;
     for (mint, curves) in &gone {
@@ -1650,12 +1672,7 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
         token_history::order::remove_order(dir, name);
     }
     // Whole days of an index version 0 (outside the window by now).
-    while db.execute(
-        "DELETE FROM token_days WHERE (mint,day,hod) IN
-         (SELECT mint,day,hod FROM token_days WHERE day < ?1 LIMIT ?2)",
-        params![first_day, TOKEN_ROWS_PER_COMMIT as i64],
-    )? > 0
-    {}
+    while delete_token_rows(db, "day < ?1", [first_day], TOKEN_ROWS_PER_COMMIT)? > 0 {}
     let keys: Vec<&Vec<u8>> = drop_keys.iter().collect();
     for chunk in keys.chunks(TOKEN_ROWS_PER_COMMIT) {
         let t = db.unchecked_transaction()?;
@@ -2307,11 +2324,16 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
     let mut skipped: HashMap<(i64, u32), u64> = HashMap::new();
     for name in names {
         let hour = hour_id(name)?;
-        let whole_day: bool = s.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM token_days WHERE day=?1 AND hod=-1)",
-            [hour.div_euclid(24)],
-            |r| r.get(0),
-        )?;
+        let whole_day: bool = in_read_tx(&s.db, || {
+            Ok(s.db.query_row(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM {} WHERE day=?1 AND hod=-1)",
+                    TokenLayout::of(&s.db)?.blocks()
+                ),
+                [hour.div_euclid(24)],
+                |r| r.get(0),
+            )?)
+        })?;
         if !whole_day {
             continue;
         }
@@ -2336,7 +2358,8 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
     }
     drop(s);
     let db = Connection::open(dir.join("index.sqlite"))?;
-    let t = db.unchecked_transaction()?;
+    let t = rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
+    let layout = TokenLayout::of(&t)?;
     for name in names {
         let hour = hour_id(name)?;
         let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24) as u64);
@@ -2344,7 +2367,10 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
         // The hour's own rows go after the commit, once it is hidden.
         let (m0, m1) = ((hour * 60) as u32, (hour * 60 + 60) as u32);
         let toks: Vec<(u32, Vec<u8>, Vec<u8>)> = t
-            .prepare("SELECT mint,blocks,curves FROM token_days WHERE day=?1 AND hod=-1")?
+            .prepare(&format!(
+                "SELECT mint,blocks,curves FROM {} WHERE day=?1 AND hod=-1",
+                layout.rows()
+            ))?
             .query_map([day], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<Result<_, _>>()?;
         for (mint, blob, curves) in toks {
@@ -2367,15 +2393,9 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
                 .skipped_ops
                 .saturating_sub(skipped.get(&(hour, mint)).copied().unwrap_or(0));
             if nb.is_empty() {
-                t.execute(
-                    "DELETE FROM token_days WHERE mint=?1 AND day=?2 AND hod=-1",
-                    params![mint, day],
-                )?;
+                token_history::thp2::delete_token_row(&t, layout, (mint, day, -1))?;
             } else {
-                t.execute(
-                    "UPDATE token_days SET blocks=?3, curves=?4 WHERE mint=?1 AND day=?2 AND hod=-1",
-                    params![mint, day, nb, c.encode()?],
-                )?;
+                put_token_row(&t, layout, (mint, day, -1), &nb, &c.encode()?)?;
             }
         }
         t.execute("DELETE FROM blocks WHERE hour=?1", [hour])?;
@@ -2461,6 +2481,9 @@ fn main() -> Result<()> {
         }
         Some("order-hours") if v.len() >= 3 => order::order_hours(Path::new(&v[2]), &a),
         Some("tx-hours") if v.len() >= 3 => tx_hours(Path::new(&v[2]), &a),
+        Some("split-token-rows") if v.len() >= 3 => {
+            maintenance::split_token_rows(Path::new(&v[2]), &a)
+        }
         Some("recompress") if v.len() >= 3 => maintenance::recompress(Path::new(&v[2]), &a),
         Some("drop-wallet-tables") if v.len() >= 3 => {
             maintenance::drop_wallet_tables(Path::new(&v[2]), &a)
@@ -2478,6 +2501,7 @@ fn main() -> Result<()> {
              | names-from-archives OUT [--hours NAMES] [--max-hours N] [--force] [--work DIR]\n\
              | tx-hours OUT [--hours NAMES] [--force]\n\
              | order-hours OUT [--hours NAMES] [--max-hours N] [--loop SECS] [--oldest-first] [--force] [--fetchers N] [--portal URL | --saved FILES]\n\
+             | split-token-rows OUT [--max-rows N] [--max-bytes B] [--max-batches N]\n\
              | drop-wallet-tables OUT [--force]"
         ),
     }
@@ -3137,7 +3161,11 @@ mod storage_v2_tests {
         let open_seconds = t.elapsed().as_secs_f64();
         // Hours of a day the index does not hold: the first one inserts the
         // day's token rows, the second updates them (the case of most hours).
-        let last: i64 = db.query_row("SELECT max(day) FROM token_days", [], |r| r.get(0))?;
+        let last: i64 = db.query_row(
+            &format!("SELECT max(day) FROM {}", TokenLayout::of(&db)?.blocks()),
+            [],
+            |r| r.get(0),
+        )?;
         let opts = Opts {
             block_rows: 512,
             max_block_rows: MAX_BLOCK_ROWS,
@@ -3163,7 +3191,7 @@ mod storage_v2_tests {
                     let _: i64 = c.query_row("SELECT count(*) FROM hours", [], |r| r.get(0))?;
                     let _: Option<Vec<u8>> = c
                         .query_row(
-                            "SELECT blocks FROM token_days WHERE mint=?1 AND day=?2",
+                            "SELECT blocks FROM token_blocks WHERE mint=?1 AND day=?2",
                             params![i.wrapping_mul(2_654_435_761) % 20_000_000, last],
                             |r| r.get(0),
                         )
@@ -3234,7 +3262,11 @@ mod storage_v2_tests {
                 "append_seconds": t.elapsed().as_secs_f64()}),
             );
         }
-        let first: i64 = db.query_row("SELECT min(day) FROM token_days", [], |r| r.get(0))?;
+        let first: i64 = db.query_row(
+            &format!("SELECT min(day) FROM {}", TokenLayout::of(&db)?.blocks()),
+            [],
+            |r| r.get(0),
+        )?;
         // An hour of the oldest day, so that retention has a day to drop.
         db.execute(
             HOURS_INSERT,
@@ -3278,26 +3310,64 @@ mod storage_v2_tests {
         Ok(())
     }
 
+    /// Every token row of an index, in key order, and the statements
+    /// dropping its token tables.
+    fn take_token_rows(db: &Connection) -> Result<(Vec<TokenRow>, &'static str)> {
+        let layout = TokenLayout::of(db)?;
+        let rows = db
+            .prepare(&format!(
+                "SELECT mint,day,hod,blocks,curves FROM {} ORDER BY mint,day,hod",
+                layout.rows()
+            ))?
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok((
+            rows,
+            match layout {
+                TokenLayout::Inline => "DROP TABLE token_days;",
+                TokenLayout::Splitting => {
+                    "DROP TABLE token_blocks; DROP TABLE token_curves; DROP TABLE token_days_v1;"
+                }
+                TokenLayout::Split => "DROP TABLE token_blocks; DROP TABLE token_curves;",
+            },
+        ))
+    }
+
+    /// Rewrites an index as version 1 had it: token rows inline in
+    /// `token_days`.
+    fn downgrade_to_v1(db: &Connection) -> Result<()> {
+        let (rows, drop) = take_token_rows(db)?;
+        db.execute_batch(&format!(
+            "{drop}
+             CREATE TABLE token_days(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
+             CREATE INDEX token_days_day ON token_days(day);
+             PRAGMA user_version=1;"
+        ))?;
+        for (mint, day, hod, blocks, curves) in rows {
+            put_token_row(db, TokenLayout::Inline, (mint, day, hod), &blocks, &curves)?;
+        }
+        Ok(())
+    }
+
     /// Rewrites an index as version 0 had it: whole-day `token_days`, no
     /// `hours.blocks_file`.
     fn downgrade_to_v0(db: &Connection) -> Result<()> {
         let mut days: BTreeMap<(u32, i64), (Vec<u8>, Curves)> = BTreeMap::new();
-        let rows: Vec<(u32, i64, Vec<u8>, Vec<u8>)> = db
-            .prepare("SELECT mint,day,blocks,curves FROM token_days ORDER BY mint,day,hod")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<Result<_, _>>()?;
-        for (mint, day, blocks, curves) in rows {
+        let (rows, drop) = take_token_rows(db)?;
+        for (mint, day, _, blocks, curves) in rows {
             let e = days.entry((mint, day)).or_default();
             e.0.extend(blocks);
             e.1.merge(Curves::decode(&curves)?);
         }
-        db.execute_batch(
-            "DROP TABLE token_days;
+        db.execute_batch(&format!(
+            "{drop}
              CREATE TABLE token_days(mint INTEGER NOT NULL, day INTEGER NOT NULL, blocks BLOB NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day)) WITHOUT ROWID;
              CREATE INDEX token_days_day ON token_days(day);
              ALTER TABLE hours DROP COLUMN blocks_file;
-             PRAGMA user_version=0;",
-        )?;
+             PRAGMA user_version=0;"
+        ))?;
         for ((mint, day), (blocks, curves)) in days {
             db.execute(
                 "INSERT INTO token_days VALUES(?1,?2,?3,?4)",
@@ -3343,12 +3413,15 @@ mod storage_v2_tests {
     fn token_reads(d: &Path, since: i64) -> Result<Vec<Value>> {
         let s = Store::open(d)?;
         let mints: Vec<String> =
-            s.db.prepare("SELECT DISTINCT mint FROM token_days")?
-                .query_map([], |r| r.get::<_, u32>(0))?
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .map(|m| s.address(m))
-                .collect::<Result<_>>()?;
+            s.db.prepare(&format!(
+                "SELECT DISTINCT mint FROM {}",
+                TokenLayout::of(&s.db)?.blocks()
+            ))?
+            .query_map([], |r| r.get::<_, u32>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|m| s.address(m))
+            .collect::<Result<_>>()?;
         drop(s);
         let mut out = Vec::new();
         for m in mints {
@@ -3596,12 +3669,15 @@ mod storage_v2_tests {
         use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter};
         let s = Store::open(d)?;
         let mints: Vec<String> =
-            s.db.prepare("SELECT DISTINCT mint FROM token_days")?
-                .query_map([], |r| r.get::<_, u32>(0))?
-                .collect::<Result<Vec<_>, _>>()?
-                .into_iter()
-                .map(|m| s.address(m))
-                .collect::<Result<_>>()?;
+            s.db.prepare(&format!(
+                "SELECT DISTINCT mint FROM {}",
+                TokenLayout::of(&s.db)?.blocks()
+            ))?
+            .query_map([], |r| r.get::<_, u32>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|m| s.address(m))
+            .collect::<Result<_>>()?;
         drop(s);
         let reader = history_columns::ColumnsReader::open(d, history_columns::Live::Off)?;
         let scopes = wallets
@@ -4014,13 +4090,23 @@ mod storage_v2_tests {
         }
         let mut got_rows: BTreeMap<(u32, i64), u64> = BTreeMap::new();
         let mut got_curves: BTreeMap<(u32, i64), Curves> = BTreeMap::new();
-        let rows: Vec<TokenRow> = s
-            .db
-            .prepare("SELECT mint,day,hod,blocks,curves FROM token_days ORDER BY mint,day,hod")?
-            .query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })?
-            .collect::<Result<_, _>>()?;
+        let rows: Vec<TokenRow> = take_token_rows(&s.db)?.0;
+        // Every key holds blocks and curves, in one place.
+        let layout = TokenLayout::of(&s.db)?;
+        let keys = |src: &str| -> Result<Vec<(u32, i64, i64)>> {
+            Ok(s.db
+                .prepare(&format!(
+                    "SELECT mint,day,hod FROM {src} ORDER BY mint,day,hod"
+                ))?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?)
+        };
+        let all = keys(layout.blocks())?;
+        assert_eq!(all, keys(layout.curves())?);
+        assert_eq!(
+            all,
+            rows.iter().map(|r| (r.0, r.1, r.2)).collect::<Vec<_>>()
+        );
         // Rows of a mint seen through its entries, exactly once each.
         let mut seen: std::collections::HashSet<(i64, u32, u64)> = Default::default();
         for (mint, day, hod, blocks, curves) in rows {
@@ -4073,7 +4159,10 @@ mod storage_v2_tests {
         assert!(Store::open(d).is_err(), "readers wait for the upgrade");
         let (db, dict, mut persisted) = open_rw(d)?;
         let hods: Vec<i64> = db
-            .prepare("SELECT DISTINCT hod FROM token_days")?
+            .prepare(&format!(
+                "SELECT DISTINCT hod FROM {}",
+                TokenLayout::of(&db)?.blocks()
+            ))?
             .query_map([], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         assert_eq!(hods, [-1]);
@@ -4115,12 +4204,141 @@ mod storage_v2_tests {
         // Retention drops whole days and hour rows alike.
         prune_days(d, &db, &dict, base / 24 + 1)?;
         token_index_exact(d)?;
-        let left: i64 = db.query_row(
-            "SELECT count(*) FROM token_days WHERE day < ?1",
-            [base / 24 + 1],
-            |r| r.get(0),
+        for src in [
+            TokenLayout::of(&db)?.blocks(),
+            TokenLayout::of(&db)?.curves(),
+        ] {
+            let left: i64 = db.query_row(
+                &format!("SELECT count(*) FROM {src} WHERE day < ?1"),
+                [base / 24 + 1],
+                |r| r.get(0),
+            )?;
+            assert_eq!(left, 0);
+        }
+        Ok(())
+    }
+
+    /// Everything readers serve from the token rows: token pages, totals and
+    /// info, volume searches (a day, and short windows), funrun's reads, and
+    /// wallet pages.
+    fn split_reads(d: &Path, since: i64) -> Result<Vec<Value>> {
+        let mut out = token_reads(d, since)?;
+        let s = Store::open(d)?;
+        let mints: Vec<String> =
+            s.db.prepare(&format!(
+                "SELECT DISTINCT mint FROM {}",
+                TokenLayout::of(&s.db)?.blocks()
+            ))?
+            .query_map([], |r| r.get::<_, u32>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .map(|m| s.address(m))
+            .collect::<Result<_>>()?;
+        drop(s);
+        let strip = |mut v: Value| {
+            if let Some(o) = v.as_object_mut() {
+                o.remove("workCost");
+            }
+            v
+        };
+        for m in &mints {
+            out.push(strip(query::token_info(&mut Store::snapshot(d)?, m)?));
+        }
+        for (from, hours) in [(0, 48), (0, 1), (1, 2), (24, 1), (25, 3)] {
+            let p = parse_query(&format!(
+                "since={}&until={}&allow_partial=true",
+                since / 1000 + from * 3600,
+                since / 1000 + (from + hours) * 3600
+            ));
+            out.push(strip(query::volume_search(&Store::snapshot(d)?, &p)?));
+        }
+        let wallets = [wallet(1), wallet(2), wallet(3)];
+        out.extend(funrun_reads(d, &wallets, since)?);
+        out.push(json!(every_page(d, since)?));
+        Ok(out)
+    }
+
+    #[test]
+    fn a_version_1_index_reads_the_same_while_the_materializer_splits_it() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let base = 500_000 * 24;
+        let since = base * HOUR_MS;
+        {
+            let (db, dict, mut persisted) = open_rw(d)?;
+            for (h, n) in [(base, 23), (base + 1, 17), (base + 2, 12), (base + 24, 9)] {
+                add(d, &db, &dict, &mut persisted, h, &rows(h, n, 0))?;
+            }
+            downgrade_to_v1(&db)?;
+        }
+        // New readers serve the version 1 index (they are deployed first).
+        let want = split_reads(d, since)?;
+        token_index_exact(d)?;
+        let (db, dict, mut persisted) = open_rw(d)?;
+        assert_eq!(TokenLayout::of(&db)?, TokenLayout::Splitting);
+        assert_eq!(split_reads(d, since)?, want);
+        let step = |db: &Connection| -> Result<bool> {
+            let done = token_history::thp2::split_step(db, 3, u64::MAX)?.done;
+            token_index_exact(d)?;
+            Ok(done)
+        };
+        for _ in 0..3 {
+            assert!(!step(&db)?);
+            assert_eq!(split_reads(d, since)?, want);
+        }
+        // Mid-split: a repair of an hour whose rows are partly moved, with
+        // the same content, reads the same.
+        remove_hours(d, &[hour_name((base + 1) * HOUR_MS)])?;
+        token_index_exact(d)?;
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base + 1,
+            &rows(base + 1, 17, 0),
         )?;
-        assert_eq!(left, 0);
+        token_index_exact(d)?;
+        assert_eq!(split_reads(d, since)?, want);
+        // A new hour sealed, then retention of the first day, mid-split: its
+        // rows leave both places, blocks and curves.
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base + 25,
+            &rows(base + 25, 14, 1),
+        )?;
+        assert!(!step(&db)?);
+        prune_days(d, &db, &dict, base / 24 + 1)?;
+        assert_eq!(TokenLayout::of(&db)?, TokenLayout::Splitting);
+        for src in ["token_blocks", "token_curves", "token_days_v1"] {
+            let left: i64 = db.query_row(
+                &format!("SELECT count(*) FROM {src} WHERE day < ?1"),
+                [base / 24 + 1],
+                |r| r.get(0),
+            )?;
+            assert_eq!(left, 0, "{src}");
+        }
+        token_index_exact(d)?;
+        exact(d)?;
+        let want = split_reads(d, since)?;
+        let mut steps = 0;
+        while !step(&db)? {
+            steps += 1;
+            assert_eq!(split_reads(d, since)?, want, "after step {steps}");
+        }
+        assert!(steps >= 1);
+        assert_eq!(TokenLayout::of(&db)?, TokenLayout::Split);
+        assert_eq!(split_reads(d, since)?, want);
+        // The materializer's slices end the split once, then do nothing.
+        assert!(token_history::thp2::split_for(
+            &db,
+            std::time::Duration::ZERO
+        )?);
+        let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        assert_eq!(v, token_history::thp2::INDEX_VERSION);
         Ok(())
     }
 

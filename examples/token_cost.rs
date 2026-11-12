@@ -1,18 +1,17 @@
 //! Token reads on a real store (best of N, ms): every page of the token's
 //! operations, its totals, and the market volume search over the window and
-//! over its first hour. With `--split-hours`, first rewrites `token_days` as
+//! over its first hour. With `--split-hours`, first rewrites the token rows as
 //! one row per (mint, day, hour), from the blocks, as THP2 storage v2 seals
 //! them (to compare with whole-day rows of index version 0).
 //!
 //!   cargo run --release --example token_cost -- STORE SINCE_MS UNTIL_MS RUNS MINT... [--split-hours]
 use anyhow::Result;
-use rusqlite::params;
 use serde_json::json;
 use std::{collections::BTreeMap, path::Path, time::Instant};
 use token_history::{
     history::{Curves, mint_key},
     serve::{http::parse_query, query},
-    thp2::{Store, TOKEN_DAYS_INSERT},
+    thp2::{Store, TokenLayout, delete_token_rows, put_token_row},
 };
 
 type TokenRow = (u32, i64, i64, Vec<u8>, Vec<u8>);
@@ -68,10 +67,11 @@ fn split_hours(dir: &Path) -> Result<()> {
     }
     drop(s);
     let db = rusqlite::Connection::open(dir.join("index.sqlite"))?;
+    while delete_token_rows(&db, "1", rusqlite::params![], 500)? > 0 {}
     let t = db.unchecked_transaction()?;
-    t.execute_batch("DELETE FROM token_days")?;
+    let layout = TokenLayout::of(&t)?;
     for r in out {
-        t.execute(TOKEN_DAYS_INSERT, params![r.0, r.1, r.2, r.3, r.4])?;
+        put_token_row(&t, layout, (r.0, r.1, r.2), &r.3, &r.4)?;
     }
     t.commit()?;
     Ok(())

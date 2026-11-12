@@ -170,7 +170,7 @@ fn postings_kept_between_hours_follow_the_index() -> Result<()> {
     assert_eq!(from_batch(&first), from_batch(&all[0]));
     // The token's postings go between two hours of the same read.
     let id = Store::open(dir)?.id(&mint)?.unwrap();
-    writer(dir)?.execute("DELETE FROM token_days WHERE mint=?1", [id])?;
+    token_history::thp2::delete_token_rows(&writer(dir)?, "mint=?1", [id], usize::MAX)?;
     r.after_hour = Some(first.hour);
     assert!(reader.read_hour(&r).unwrap().is_none());
     Ok(())

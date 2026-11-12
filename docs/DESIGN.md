@@ -94,6 +94,27 @@ les logs et les sauvegardes restent à ajouter. Le total réel sur Contabo n’a
 pas été mesuré dans cette PR. Une ancienne base gardée pour rollback conserve
 son coût disque tant qu’un opérateur ne la supprime pas.
 
+## Index version 2 : blocs et bougies séparés
+
+Les lignes de token, clé `(mint, day, hod)`, sont dans deux tables de même
+clé : `token_blocks` (où sont les lignes du token : ce que lit la
+planification d'une lecture) et `token_curves` (les bougies). En version 1,
+une seule table `token_days` portait les deux, et la planification parcourait
+des pages remplies de bougies : 2 717 pages lues à froid pour les 60 plus gros
+tokens d'un magasin de 24 h, 71 après la séparation (`thp2.rs`,
+`TokenLayout`).
+
+Le collecteur passe un index version 1 en version 2 sans bloquer les
+lecteurs : une transaction courte renomme `token_days` en `token_days_v1` et
+crée les tables vides ; le matérialiseur déplace ensuite les lignes par lots
+de 500 lignes ou 1 Mio, entre deux scellements (`split_step`), puis supprime
+`token_days_v1` une fois vide. Après chaque commit, chaque clé est à un seul
+endroit, et les lecteurs lisent les deux (union). Une ligne réécrite pendant
+ce temps va dans les nouvelles tables. Les pages libérées sont réutilisées
+par les lots suivants : le fichier ne grossit que d'environ un lot. Le
+fichier ne rétrécit pas tout seul ; une copie compacte
+(`drop-wallet-tables`) le fait.
+
 ## Stockage v2 : `wallets.t2` par heure
 
 Les tables `wallet_trades`, `wallet_trades_hours`, `wallet_trades_wallets` et

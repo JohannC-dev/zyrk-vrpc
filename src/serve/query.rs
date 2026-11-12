@@ -7,7 +7,7 @@ use super::{
 use crate::{
     history::{AGG_SCALE, Curves, dec, dec_text},
     order::{self, OrderFile, RowOrder},
-    thp2::{Store, parse_entries},
+    thp2::{Store, TokenCol, TokenLayout, in_read_tx, parse_entries},
     token_meta, wallet_trades,
 };
 use anyhow::{Context, Result, bail};
@@ -392,7 +392,7 @@ enum Source {
 }
 
 /// Sealed hours a page reads, around the window (rows can sit in a provider
-/// hour file next to their timestamp's hour): a token's from `token_days`,
+/// hour file next to their timestamp's hour): a token's from its token rows,
 /// a wallet's are every stored hour of those days, probed in `wallets.t2`.
 fn sealed_sources(
     s: &Store,
@@ -412,7 +412,7 @@ fn sealed_sources(
         return Ok(out);
     }
     if let Some(id) = s.id(key)? {
-        for (day, data) in s.token_days(id, "blocks", first_day, last_day)? {
+        for (day, data) in s.token_days(id, TokenCol::Blocks, first_day, last_day)? {
             for e in parse_entries(&data, 4)? {
                 // Only stored hours (a whole-day row lists every hour of it).
                 if !s.hours.contains_key(&(day * 24 + e[0] as i64)) {
@@ -1228,43 +1228,54 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
             until * 1000,
         )
     };
-    if until - since >= 86400 {
-        // Nearly every token of the day is active: one scan beats a second lookup per token.
-        let mut st =
-            s.db.prepare("SELECT mint,day,hod,curves FROM token_days WHERE day>=?1 AND day<=?2")?;
-        let mut rows = st.query(days)?;
-        while let Some(row) = rows.next()? {
-            check_work(start, 0)?;
-            if s.published(row.get(1)?, row.get(2)?) {
-                add(row.get(0)?, &row.get::<_, Vec<u8>>(3)?)?;
+    in_read_tx(&s.db, || {
+        let layout = TokenLayout::of(&s.db)?;
+        if until - since >= 86400 {
+            // Nearly every token of the day is active: one pass over the day's
+            // rows, each with its curves.
+            let mut st = s.db.prepare(&format!(
+                "SELECT mint,day,hod,curves FROM {} WHERE day>=?1 AND day<=?2",
+                layout.rows()
+            ))?;
+            let mut rows = st.query(days)?;
+            while let Some(row) = rows.next()? {
+                check_work(start, 0)?;
+                if s.published(row.get(1)?, row.get(2)?) {
+                    add(row.get(0)?, &row.get::<_, Vec<u8>>(3)?)?;
+                }
+            }
+        } else {
+            // Curves hold a whole day; decode only those of tokens with rows in an hour around the
+            // window. One hour of margin each side: the live handoff and hour merges can store an
+            // event in a neighbouring hour's file.
+            let first_hour = since / 3600 - 1;
+            let end_hour = (until / 3600).saturating_add(i64::from(until % 3600 != 0)) + 1;
+            let mut st = s.db.prepare(&format!(
+                "SELECT mint,day,hod,blocks FROM {} WHERE day>=?1 AND day<=?2",
+                layout.blocks()
+            ))?;
+            let mut curves = s.db.prepare(&format!(
+                "SELECT curves FROM {} WHERE mint=?1 AND day=?2 AND hod=?3",
+                layout.curves()
+            ))?;
+            let mut rows = st.query(days)?;
+            while let Some(row) = rows.next()? {
+                check_work(start, 0)?;
+                let (mint, day, hod): (u32, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
+                if !s.published(day, hod) {
+                    continue;
+                }
+                let active = parse_entries(&row.get::<_, Vec<u8>>(3)?, 4)?
+                    .iter()
+                    .any(|e| (first_hour..end_hour).contains(&(day * 24 + e[0] as i64)));
+                if active {
+                    let data: Vec<u8> = curves.query_row(params![mint, day, hod], |r| r.get(0))?;
+                    add(mint, &data)?;
+                }
             }
         }
-    } else {
-        // Curves hold a whole day; decode only those of tokens with rows in an hour around the
-        // window. One hour of margin each side: the live handoff and hour merges can store an
-        // event in a neighbouring hour's file.
-        let first_hour = since / 3600 - 1;
-        let end_hour = (until / 3600).saturating_add(i64::from(until % 3600 != 0)) + 1;
-        let mut st =
-            s.db.prepare("SELECT mint,day,hod,blocks FROM token_days WHERE day>=?1 AND day<=?2")?;
-        let mut curves =
-            s.db.prepare("SELECT curves FROM token_days WHERE mint=?1 AND day=?2 AND hod=?3")?;
-        let mut rows = st.query(days)?;
-        while let Some(row) = rows.next()? {
-            check_work(start, 0)?;
-            let (mint, day, hod): (u32, i64, i64) = (row.get(0)?, row.get(1)?, row.get(2)?);
-            if !s.published(day, hod) {
-                continue;
-            }
-            let active = parse_entries(&row.get::<_, Vec<u8>>(3)?, 4)?
-                .iter()
-                .any(|e| (first_hour..end_hour).contains(&(day * 24 + e[0] as i64)));
-            if active {
-                let data: Vec<u8> = curves.query_row(params![mint, day, hod], |r| r.get(0))?;
-                add(mint, &data)?;
-            }
-        }
-    }
+        Ok(())
+    })?;
     // Open hours add in-memory curves (no SQLite work). Mints active there are
     // merged by address; sealed ids are resolved only when an open hour applies.
     let mut by_address: HashMap<String, Volume> = HashMap::new();
@@ -1429,7 +1440,12 @@ fn token_postings(
     let mut out = Vec::new();
     let mut row_start =
         s.db.prepare_cached("SELECT row_start FROM blocks WHERE hour=?1 AND id=?2")?;
-    for (day, data) in s.token_days(id, "blocks", since / HOUR / 24 - 1, until / HOUR / 24 + 1)? {
+    for (day, data) in s.token_days(
+        id,
+        TokenCol::Blocks,
+        since / HOUR / 24 - 1,
+        until / HOUR / 24 + 1,
+    )? {
         for e in parse_entries(&data, 4)? {
             let hour = day * 24 + e[0] as i64;
             if s.hours.contains_key(&hour) {
@@ -1628,7 +1644,7 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     let mut create_hour = None;
     let id = s.id(mint)?;
     if let Some(id) = id {
-        for (_, data) in s.token_days(id, "curves", since / HOUR / 24, until / HOUR / 24)? {
+        for (_, data) in s.token_days(id, TokenCol::Curves, since / HOUR / 24, until / HOUR / 24)? {
             check_work(start, s.blocks_read)?;
             v.add(&Curves::decode(&data)?, quote, since, until)?;
         }
