@@ -571,6 +571,7 @@ const RECORDED = new Set([
   "invalid_amount",
   "invalid_cursor",
   "usd_volume_unavailable",
+  "invalid_quote",
   "partial_coverage",
   "query_work_limit",
 ]);

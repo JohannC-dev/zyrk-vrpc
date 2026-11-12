@@ -485,6 +485,35 @@ fn market_columns_give_the_pool_state_after_each_row() -> Result<()> {
     Ok(())
 }
 
+/// The creations of a wallet in the open hour: the same through the shared
+/// open-hour index and the sandboxes' published snapshot.
+#[test]
+fn a_wallet_read_gets_its_open_hour_creations_through_the_snapshot_too() -> Result<()> {
+    let hours: BTreeMap<i64, Vec<Value>> = [(H0, hour_rows(H0))].into();
+    let built = build(&hours, 7, 64)?;
+    let dir = built.dir.path();
+    let open = open_hour(dir)?;
+    let snap = tempfile::tempdir()?;
+    let mut publisher = history_columns::snapshot::Publisher::new(dir, snap.path())?;
+    publisher.tick(now_ms())?;
+    let creations = |reader: &dyn HistoryReader| -> Vec<Value> {
+        market_rows(&read(reader, req(Scope::Wallet(dev()), true, true)))
+            .into_iter()
+            .filter(|r| r["event"] == mf::EVENT_CREATE)
+            .collect()
+    };
+    let shared = creations(&ColumnsReader::open(dir, Live::Shared(open))?);
+    assert_eq!(shared.len(), 4, "two sealed, two open");
+    assert_eq!(
+        creations(&ColumnsReader::open(
+            dir,
+            Live::Snapshot(snap.path().into())
+        )?),
+        shared
+    );
+    Ok(())
+}
+
 /// The event rows of the open hour (journal, read through the shared index
 /// and through a published snapshot) are those of the same rows sealed:
 /// every kind, every column but the line numbering.

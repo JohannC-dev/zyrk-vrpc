@@ -436,6 +436,20 @@ fn volume_cursor_preserves_mint_ties_and_usd_is_explicitly_unavailable() -> Resu
     assert!(first["items"][0]["mint"].as_str() < second["items"][0]["mint"].as_str());
     assert_eq!(first["items"][0]["volume"], second["items"][0]["volume"]);
     assert!(second["nextCursor"].is_null());
+    // The quote counted is named, as in `/totals`.
+    assert_eq!(first["quoteMint"], QUOTE);
+    assert_eq!(first["quoteDecimals"], 9);
+    // A ranking needs one quote: `auto` (per token) is refused.
+    let mut auto = p.clone();
+    auto.insert("quote".into(), "auto".into());
+    assert_eq!(
+        query::volume_search(&s, &auto)
+            .unwrap_err()
+            .downcast::<query::ApiError>()
+            .unwrap()
+            .code,
+        "invalid_quote"
+    );
     p.insert("currency".into(), "USD".into());
     assert_eq!(
         query::volume_search(&s, &p)
@@ -481,6 +495,105 @@ fn malformed_cursor_and_skipped_amounts_do_not_claim_complete_history() -> Resul
         400
     );
     assert!(s.db.execute("DELETE FROM hours", []).is_err());
+    Ok(())
+}
+
+/// A token quoted in another token (not SOL, not USDC): with `quote=auto` or
+/// that quote, its totals count in it, at the quote's decimals
+/// (`quoteDecimals` of its rows), complete since its creation. Without
+/// `quote` they stay in SOL (no trade), its quote listed in `quotes`.
+/// Before: a volume at 18 decimals never declared complete, no `quotes`.
+#[test]
+fn totals_of_a_token_quoted_in_another_token_use_its_quote_and_decimals() -> Result<()> {
+    const OTHER: &str = "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh";
+    let quoted = |mut r: Value| {
+        r["quoteMint"] = OTHER.into();
+        r["quoteDecimals"] = 8.into();
+        r
+    };
+    let mut create = quoted(row(0, true));
+    create["action"] = "create".into();
+    create["breakdown"] = json!([]);
+    let dir = fixture(&[
+        create,
+        quoted(row(1, true)),
+        quoted(row(2, false)),
+        quoted(row(3, true)),
+    ])?;
+    let mut s = Store::snapshot(dir.path())?;
+    let by_default = query::token_totals(&mut s, MINT, &Default::default())?;
+    assert_eq!(
+        (
+            by_default["quoteMint"].as_str(),
+            by_default["buys"].as_u64()
+        ),
+        (Some(QUOTE), Some(0))
+    );
+    assert_eq!(
+        by_default["quotes"],
+        json!([{"quoteMint": OTHER, "buys": 2, "sells": 1}])
+    );
+    let mut auto = query::Params::new();
+    auto.insert("quote".into(), "auto".into());
+    let auto = query::token_totals(&mut s, MINT, &auto)?;
+    let mut p = query::Params::new();
+    p.insert("quote".into(), OTHER.into());
+    let asked = query::token_totals(&mut s, MINT, &p)?;
+    for t in [&auto, &asked] {
+        assert_eq!(t["quoteMint"], OTHER, "{t}");
+        assert_eq!(t["quoteDecimals"], 8);
+        assert_eq!(
+            (t["buys"].as_u64(), t["sells"].as_u64()),
+            (Some(2), Some(1))
+        );
+        // 3 × 1.25 at 8 decimals.
+        assert_eq!(t["cumulativeRaw"], "375000000");
+        assert_eq!(t["buyRaw"], "250000000");
+        assert_eq!(t["sinceCreation"]["complete"], true);
+        assert_eq!(
+            t["quotes"],
+            json!([{"quoteMint": OTHER, "buys": 2, "sells": 1}])
+        );
+        assert_eq!(t["metadata"]["quoteDecimals"], 8);
+    }
+    // SOL asked explicitly: no trade in it.
+    p.insert("quote".into(), QUOTE.into());
+    let sol = query::token_totals(&mut s, MINT, &p)?;
+    assert_eq!(
+        (sol["quoteMint"].as_str(), sol["buys"].as_u64()),
+        (Some(QUOTE), Some(0))
+    );
+    assert_eq!(sol["quoteDecimals"], 9);
+    Ok(())
+}
+
+/// A token with SOL trades keeps SOL by default, its other quotes listed.
+#[test]
+fn totals_default_to_sol_when_the_token_trades_in_sol() -> Result<()> {
+    let mut usdc = row(2, true);
+    usdc["quoteMint"] = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v".into();
+    usdc["quoteDecimals"] = 6.into();
+    let mut usdc2 = usdc.clone();
+    usdc2["_archiveLine"] = 3.into();
+    let dir = fixture(&[row(1, true), usdc, usdc2])?;
+    let mut s = Store::snapshot(dir.path())?;
+    let t = query::token_totals(&mut s, MINT, &Default::default())?;
+    // `auto` too: the token has SOL trades, even if fewer than in USDC.
+    let mut auto = query::Params::new();
+    auto.insert("quote".into(), "auto".into());
+    let a = query::token_totals(&mut s, MINT, &auto)?;
+    assert_eq!(a["quoteMint"], QUOTE, "{a}");
+    assert_eq!(a["cumulativeRaw"], t["cumulativeRaw"]);
+    assert_eq!(t["quoteMint"], QUOTE);
+    assert_eq!(t["quoteDecimals"], 9);
+    assert_eq!(t["cumulativeRaw"], "1250000000");
+    assert_eq!(
+        t["quotes"],
+        json!([
+            {"quoteMint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "buys": 2, "sells": 0},
+            {"quoteMint": QUOTE, "buys": 1, "sells": 0}
+        ])
+    );
     Ok(())
 }
 

@@ -418,6 +418,32 @@ est le créateur nommé par la courbe ; ils diffèrent pour 17 % des créations)
 Une lecture de token donne tous les événements du mint ; une lecture de wallet
 donne **les tokens que ce wallet a créés**, avec ou sans achat initial.
 
+**Les créations d'un wallet.** Lisez le wallet avec `withEvents: true` et sans
+`side` : chaque token qu'il a créé (il a signé la création) est une ligne
+`side === Side.event`, `market.event === MarketEvent.create`, `trader` à `-1`
+et `market.signer` le wallet. L'achat initial est la ligne d'achat de la même
+`line` (bit `creatorInitialBuy`). Sans `withEvents`, seul cet achat est là, et
+15 % des tokens sont créés sans achat initial (45 359 créations sur 24 heures
+locales, 6 842 sans achat) : ils n'apparaissent alors pas du tout ; avec
+`side: "buy"`, les lignes de création sont écartées. Vérifié sur une copie
+locale de 24 heures réelles (index des jours construit) : pour 220 créateurs
+(dont ceux qui ont le plus de créations, jusqu'à 717), la lecture de wallet
+rend exactement les créations signées présentes dans les blocs, avec et sans
+`withOrder`/`withTx`. Le créateur nommé par la courbe
+(`market.creatorFeeRecipient`) diffère du signataire dans 10 % des créations
+de l'heure 12 h du 7 novembre (127 sur 1 224), mais c'est presque toujours une
+adresse de programme (126 sur 127 hors de la courbe ed25519), pas un wallet :
+la lecture de ce compte ne rend pas la création.
+
+**Tokens cotés hors SOL.** Un token dont le pool est coté en USDC ou dans un
+autre token se lit comme les autres : ses trades portent `quoteMint` et
+`quoteDecimals` (celles du fournisseur, présentes sur toutes ces lignes).
+Mesuré sur trois heures locales : 22 à 23 % des tokens échangés dans l'heure
+n'ont aucun trade en SOL (1 111 sur 5 053, 1 879 sur 8 318, 1 331 sur 6 433),
+et au moins 7,8 % des lignes de trade sur 24 heures (1,65 million sur 21,1
+millions, comptées sur les 25 devises les plus actives de chaque heure) sont
+cotées hors SOL ; leurs opérations rejetées : 37 sur 1,69 million.
+
 **Distributions de frais** (lignes `distributeFees` du fournisseur, 12 500 à
 26 000 par heure sur les 24 heures locales) : `feeHolders` (6, frais versés
 aux détenteurs du token, jusqu'à 8 destinataires par ligne ; 11 000 à 22 600
@@ -461,6 +487,22 @@ Pensez
 à sauter ces lignes (`side[i] === Side.event`) quand vous additionnez des
 trades ; `sideOf` refuse une ligne d'événement.
 
+**Devise de `tokenTotals`.** Sans `quote` : SOL, toujours (des montants lus
+en SOL ne changent jamais de devise). `quote: "auto"` : SOL, sauf si le token
+n'a de trades que dans d'autres devises (alors celle qui a le plus de trades ;
+égalité : l'ordre alphabétique de l'adresse). `quoteMint` dit laquelle, `quotes` liste
+toutes celles du token (`[{quoteMint, buys, sells}]`, sur les heures retenues
+et ouvertes, le plus de trades d'abord) et `quoteDecimals` les décimales de
+`cumulativeRaw`, `buyRaw` et `sellRaw` : 9 pour SOL, 6 pour USDC, sinon
+`quoteDecimals` de la ligne `create` du token ou de sa dernière ligne quand
+elles sont dans cette devise. Sans elles (`null`), les montants restent à 18
+décimales et `sinceCreation.complete` est `false`. Avant cette version, une
+devise autre que SOL/USDC était toujours à 18 décimales et jamais complète, et
+un token coté hors SOL lu sans `quote` rendait 0 trade sans dire dans quelle
+devise il s'échange (`quotes` le dit maintenant). Un export local fait avant
+(`zyrk export --totals`) garde l'ancienne réponse, sans `quotes` ni
+`quoteDecimals` : le refaire.
+
 `tokenTotals` renvoie aussi `creation` : `timeMs`, `slot`, `signature`,
 `signer`, `creator`, `pool`, `initialBuyRaw`, et les `name`, `symbol`, `uri`
 de la création (lu dans l'heure scellée de la
@@ -492,7 +534,7 @@ récente qu'on atteint sans parcours (`null` si aucune) :
 ```json
 {"name":"Example","symbol":"EX","uri":"https://…","supply":995525164.373672,"decimals":6,
  "tokenProgram":"spl-token-2022","mintAuthority":null,"freezeAuthority":null,
- "quoteMint":"So11111111111111111111111111111111111111112","quoteName":null,"quoteSymbol":null,"quoteUri":null,
+ "quoteMint":"So11111111111111111111111111111111111111112","quoteName":null,"quoteSymbol":null,"quoteUri":null,"quoteDecimals":9,
  "asOfMs":1794067199925,"slot":466571584,"signature":"…","source":"sealed"}
 ```
 
@@ -504,7 +546,9 @@ récente qu'on atteint sans parcours (`null` si aucune) :
   dernière connue, pas un historique.
 - `name`, `symbol`, `uri` : les blocs ne les gardent pas ; pour une heure
   scellée ils viennent de `tokens.t2` (voir « Noms des tokens » plus haut),
-  avec `namesAsOfMs` et `namesTruncated`. `quoteName/Symbol/Uri` n'existent
+  avec `namesAsOfMs` et `namesTruncated`. `quoteDecimals` : celles de la
+  ligne (le fournisseur les donne pour toute devise sauf SOL), sinon 9 pour
+  SOL et 6 pour USDC, sinon `null`. `quoteName/Symbol/Uri` n'existent
   que pour certaines devises.
 - `supply` : valeur du fournisseur en unités du token (peut être décimale).
 
@@ -1336,7 +1380,7 @@ code, jamais le message (qui peut changer). Codes actuels :
 | `read_time_limit`                                                                                  | plus de 30 s passées à servir les lectures          | lire moins, ou `continue`                     |
 | `op_limit` / `rpc_limit`                                                                           | plus de 10 000 appels `ctx`                         | regrouper                                     |
 | `query_work_limit`                                                                                 | `volumeSearch`/`tokenTotals` trop coûteux           | fenêtre plus courte                           |
-| `invalid_parameter`, `invalid_limit`, `invalid_amount`, `invalid_cursor`, `usd_volume_unavailable` | paramètre refusé par `volumeSearch`                 | corriger les paramètres                       |
+| `invalid_parameter`, `invalid_limit`, `invalid_amount`, `invalid_cursor`, `usd_volume_unavailable`, `invalid_quote` | paramètre refusé par `volumeSearch`                 | corriger les paramètres                       |
 
 ```ts
 import { isSdkError } from "@johannc-dev/zyrk";

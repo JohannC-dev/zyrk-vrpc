@@ -415,6 +415,11 @@ export type TokenMetadata = {
   readonly quoteName: string | null;
   readonly quoteSymbol: string | null;
   readonly quoteUri: string | null;
+  /**
+   * Decimals of `quoteMint`: the row's, else 9 for SOL and 6 for USDC, else
+   * `null` (absent from metadata saved by older exports).
+   */
+  readonly quoteDecimals?: number | null;
   /** Time, slot and signature of the row the values come from. */
   readonly asOfMs: number | null;
   readonly slot: number | null;
@@ -1041,9 +1046,15 @@ export interface Context {
     /**
      * Volume of a token since its creation (`cumulativeRaw`, `buyRaw`,
      * `sellRaw`, `buys`, `sells`, `sinceCreation.complete`, `coverage`), its
-     * `creation` and `metadata`, as JSON.
+     * `creation` and `metadata`, as JSON. Amounts are in `quoteMint` at
+     * `quoteDecimals`; without `quote`: SOL; `quote: "auto"`: SOL unless the
+     * token trades in other quotes only (then its most traded one; `quotes`
+     * lists them all).
      */
-    tokenTotals(mint: Address, options?: { quote?: Address }): Promise<Json>;
+    tokenTotals(
+      mint: Address,
+      options?: { quote?: Address | "auto" },
+    ): Promise<Json>;
     /**
      * Latest known metadata and the creation, at most two blocks read (no
      * volumes).

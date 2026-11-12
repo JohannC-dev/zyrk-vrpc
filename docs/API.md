@@ -44,13 +44,23 @@ dernière seconde manque (`until` au plus 2 s après `liveUntilMs`), sinon 30
 `GET /v1/wallets/{wallet}/buys?…` — mêmes paramètres ; chaque opération d'achat où
 le wallet est `trader`, sans déduplication par token.
 
+Les créations de tokens ne sont pas des opérations : l'API HTTP ne les rend
+pas (l'achat initial du créateur, lui, est un achat). Les fonctions les lisent
+avec `walletTrades(wallet, { withEvents: true })` (voir
+[FUNCTIONS.md](FUNCTIONS.md)). Les opérations d'un token coté hors SOL (USDC
+ou un autre token) sont rendues comme les autres, à `quote.decimals`.
+
 ## Recherche de tokens par volume
 
 `GET /v1/volume/search?since&until&min&max&currency&quote&limit&cursor&allow_partial`
 
 * `since`, `until` : secondes Unix **alignées sur la minute**, `[since, until)`, ≤ 31 jours.
 * Volume = achats + ventes, chaque opération une fois, tous pools du mint agrégés.
-* Devise : quote native, SOL par défaut ; `quote=<mint>` pour une autre.
+* Devise : quote native, SOL par défaut ; `quote=<mint>` pour une autre. La
+  page la nomme comme `/totals` : `quoteMint` (la devise comptée) et
+  `quoteDecimals` (9 pour SOL, 6 pour USDC, sinon `null`, montants alors à 18
+  décimales) ; `unit`/`scale` disent la même chose. `quote=auto` répond
+  `400 invalid_quote` : un classement compare les tokens dans une seule devise.
   `currency=USD` répond `400 usd_volume_unavailable` : les bougies THP2 ne
   conservent pas les valorisations USD. Les valorisations des opérations
   individuelles restent disponibles quand la source contient `quotePriceUsd`.
@@ -82,13 +92,22 @@ comptage, jamais antérieur à une ligne comptée), sinon
 `retained_sealed_hours`. La somme couvre seulement les bougies retenues et les
 heures ouvertes indexées. Elle vaut un cumul depuis
 création uniquement si la création est encore observable et la couverture
-complète. La garantie est retirée après purge de cette création. Pour une
-devise autre que SOL/USDC, l'échelle est 18 et le cumul n'est pas déclaré
-complet pour les signaux.
+complète. La garantie est retirée après purge de cette création.
+
+Devise : `quote=<mint>`, sinon SOL. `quote=auto` : SOL, sauf pour un token
+qui n'a de trades que dans d'autres devises (alors celle qui en a le plus ;
+égalité : l'ordre alphabétique de l'adresse). La réponse donne `quoteMint` (la devise comptée), `quoteDecimals`
+(décimales des montants bruts : 9 pour SOL, 6 pour USDC, sinon celles de la
+ligne `create` ou de la dernière ligne du token dans cette devise) et `quotes`
+(`[{quoteMint, buys, sells}]`, toutes les devises du token, le plus de trades
+d'abord). Sans décimales connues (`quoteDecimals: null`), l'échelle est 18 et
+le cumul n'est pas déclaré complet. `metadata.quoteDecimals` : décimales de
+la devise de la ligne lue (même règle). Un export local fait avant ces champs
+ne les a pas : refaire l'export.
 
 `metadata` : dernières valeurs connues du token (`name`, `symbol`, `uri`,
 `supply`, `decimals`, `tokenProgram`, `mintAuthority`, `freezeAuthority`,
-`quoteMint`, `quoteName`, `quoteSymbol`, `quoteUri`, `asOfMs`, `slot`,
+`quoteMint`, `quoteName`, `quoteSymbol`, `quoteUri`, `quoteDecimals`, `asOfMs`, `slot`,
 `signature`, `source` = `open` ou `sealed`, `namesAsOfMs`, `namesTruncated`),
 ou `null`. `creation` porte aussi `name`, `symbol`, `uri` de la création
 quand son heure les a. Les noms des heures scellées viennent de `tokens.t2`

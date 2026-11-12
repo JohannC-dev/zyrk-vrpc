@@ -576,8 +576,8 @@ pub struct ReadError {
     ///   `invalid_window` (program);
     /// - `read_hour`: also nothing else;
     /// - `volume_search`: also `invalid_parameter`, `invalid_limit`,
-    ///   `invalid_amount`, `invalid_cursor`, `usd_volume_unavailable`
-    ///   (program) and `query_work_limit` (limit);
+    ///   `invalid_amount`, `invalid_cursor`, `usd_volume_unavailable`,
+    ///   `invalid_quote` (program) and `query_work_limit` (limit);
     /// - `token_totals`: also `query_work_limit` (limit);
     /// - `token_info`: nothing else.
     pub code: String,
