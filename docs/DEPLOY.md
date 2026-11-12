@@ -869,6 +869,54 @@ plus son journal ; les pages libérées sont réutilisées. Retour arrière : pa
 d'ancienne image face à un index version 2 (restaurer une sauvegarde
 version 1).
 
+### Bornes des lignes des heures (replays)
+
+Colonnes ajoutées à `hours` : `ts_min`, `ts_max`, `norm_skips`
+(docs/DESIGN.md, *Bornes des lignes d'une heure*). Elles laissent token-api
+ignorer une heure voisine d'une fenêtre de replay qui n'a aucune ligne dans
+la fenêtre : une fenêtre d'une heure de tous les tokens prépare 1 heure au
+lieu de 3 (2 quand l'heure suivante a des lignes de la fenêtre).
+
+**Ordre : indifférent.** Aucune version d'index nouvelle (le découpage
+version 2 en cours continue tel quel).
+
+- Nouveau `token-api` face à un ancien collecteur (colonnes absentes, ou
+  NULL) : lit toutes les voisines, comme avant.
+- Nouveau `thp2-live` : au démarrage `migrate_index` ajoute les colonnes
+  (une transaction courte, `ALTER TABLE ADD COLUMN`, NULL) ; chaque heure
+  scellée ensuite les porte ; le matérialiseur remplit en fond celles qui ne
+  les ont pas (thread de priorité basse, CPU et I/O, lancé quand il n'y a
+  rien à sceller, une transaction courte par heure suivie d'une pause comme
+  le découpage des lignes de token). Journal :
+  `{"hour_bounds_filled":N,...}`, erreurs `hour_bounds_error`.
+- Ancien `token-api` : ne lit pas ces colonnes.
+- Ancien `thp2-live` après un nouveau (retour arrière) : il insère ses lignes
+  `hours` sans ces colonnes, donc NULL : une heure qu'il scelle ou rescelle
+  n'a pas de bornes (lue comme avant), jamais des bornes périmées. Ses
+  recompressions et découpes gardent les bornes (mêmes lignes). Seule
+  différence : sa relocalisation d'un fichier de blocs (incident au
+  démarrage) ne les remet pas à NULL. Au retour du nouveau binaire, le fil de
+  fond remplit les heures NULL. Les colonnes restent, sans effet sur un
+  ancien binaire (`drop-wallet-tables` les copie telles quelles).
+
+Coût du remplissage (24 h réelles, 1 worker, priorité basse, machine
+chargée) : FILL_COST. Les heures scellées par le nouveau collecteur ne
+coûtent rien de plus à remplir : le calcul se fait pendant le scellement
+(SEAL_COST).
+
+À la main, collecteur en marche ou non :
+`history2 fill-hour-bounds /data/thp2 [--workers N] [--max-hours N]`
+(résumé JSON : heures écrites, changées pendant la lecture, sans bornes,
+plus longue transaction). Une heure modifiée pendant sa lecture (rescellée,
+recompressée, fichier réécrit) n'est pas écrite : elle sera reprise.
+
+Interrupteurs :
+
+| Variable | Où | Effet |
+| --- | --- | --- |
+| `TOKEN_API_REPLAY_HOUR_BOUNDS=0` | token-api | lit toutes les voisines, sans regarder les bornes |
+| `HISTORY2_FILL_HOUR_BOUNDS=0` | thp2-live (hérité par le matérialiseur) | pas de remplissage en fond (les scellements écrivent toujours les bornes) |
+
 ### Noms des tokens (`tokens.t2`)
 
 Depuis cette version, `name`, `symbol` et `uri` restent dans le journal de

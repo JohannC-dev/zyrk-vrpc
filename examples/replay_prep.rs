@@ -15,6 +15,11 @@
 //! bytes at a time instead of `thp2::BLOCK_GROUP_BYTES`; `REPLAY_ONLY=new`
 //! (or `old`) prepares one way only. `REPLAY_PRINT_MINTS=1` prints the
 //! tokens `top:N` picks (to pass them by name to a cold run) and stops.
+//! The hours are those `replay/events` reads: a neighbour whose row bounds
+//! prove it holds no row of the window is left out (and listed as such);
+//! `REPLAY_BOUNDS=off` reads every neighbour, as before the bounds. A last
+//! line sums the hours prepared, CPU, bytes read, bytes read from storage
+//! (cold: evict the store's pages first) of the way prepared last.
 use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{collections::HashMap, collections::HashSet, path::Path, time::Instant};
@@ -71,16 +76,17 @@ fn main() -> Result<()> {
         }
         m => Some(m.split(',').map(str::to_owned).collect()),
     };
-    let (first, last) = (since.div_euclid(HOUR) - 1, (until - 1).div_euclid(HOUR) + 1);
-    let mut hours: Vec<i64> = s
-        .hours
-        .keys()
-        .copied()
-        .filter(|h| (first..=last).contains(h))
-        .collect();
-    hours.sort();
     drop(s);
-    for hour in hours {
+    if std::env::var("REPLAY_BOUNDS").is_ok_and(|v| v == "off") {
+        replay::HOUR_BOUNDS_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let plan = replay::window_hours(dir, (since, until), mints.is_none())?;
+    let mut total = (0u64, 0.0f64, 0u64, 0u64, 0u64);
+    for &(hour, read) in &plan {
+        if !read {
+            println!("hour {hour} left out: no row of the window (row bounds)");
+            continue;
+        }
         let mut best: [Option<Value>; 2] = [None, None];
         for _ in 0..runs {
             for (i, legacy) in [true, false].into_iter().enumerate() {
@@ -116,9 +122,15 @@ fn main() -> Result<()> {
                 new[k]
             );
         }
+        let last = if new.is_null() { &old } else { &new };
+        total.0 += 1;
+        total.1 += last["cpuMs"].as_f64().unwrap_or(0.0);
+        total.2 += last["readBytes"].as_u64().unwrap_or(0);
+        total.3 += last["storageReadBytes"].as_u64().unwrap_or(0);
+        total.4 += last["itemsInWindow"].as_u64().unwrap_or(0);
         for r in [&old, &new].into_iter().filter(|r| !r.is_null()) {
             println!(
-                "hour {hour} {:6} | items {:>7} in window {:>7} | blocks {:>4} preads {:>4} read syscalls {:>6} | cpu {:>9.1} ms wall {:>9.1} ms | {:>9} bytes",
+                "hour {hour} {:6} | items {:>7} in window {:>7} | blocks {:>4} preads {:>4} read syscalls {:>6} | storage read {:>10} bytes | cpu {:>9.1} ms wall {:>9.1} ms | {:>9} bytes",
                 if r["legacy"] == true {
                     "before"
                 } else {
@@ -129,11 +141,17 @@ fn main() -> Result<()> {
                 r["blocksRead"],
                 r["blockPreads"],
                 r["readSyscalls"],
+                r["storageReadBytes"],
                 r["cpuMs"].as_f64().unwrap_or(0.0),
                 r["ms"].as_f64().unwrap_or(0.0),
                 r["preparedBytes"],
             );
         }
     }
+    println!(
+        "{}",
+        serde_json::json!({"hoursPrepared": total.0, "hoursListed": plan.len(), "cpuMs": total.1,
+            "readBytes": total.2, "storageReadBytes": total.3, "itemsInWindow": total.4})
+    );
     Ok(())
 }

@@ -115,6 +115,79 @@ par les lots suivants : le fichier ne grossit que d'environ un lot. Le
 fichier ne rétrécit pas tout seul ; une copie compacte
 (`drop-wallet-tables`) le fait.
 
+## Bornes des lignes d'une heure (replays)
+
+Une fenêtre de replay (`/internal/v1/replay/events`, replays de prix) lit ses
+heures et une voisine de chaque côté, parce qu'une ligne peut être rangée
+dans le fichier de l'heure voisine (gigue des archives du fournisseur,
+lignes tardives du direct rangées dans la plus ancienne heure ouverte). Une
+heure de tous les tokens se prépare en minutes : la fenêtre d'une heure en
+préparait trois. Mesuré sur 24 h réelles : 9 lignes sur 21 656 216 sont hors
+de l'heure de leur fichier, toutes dans `2026-11-07-14`, 15 à 16 ms avant.
+
+La ligne `hours` porte donc, pour son fichier :
+
+- `ts_min`, `ts_max` : le plus petit et le plus grand `timestamp` (entier,
+  ms) des lignes, bornes comprises. C'est exactement le temps que filtre le
+  replay : un item est gardé si `time.ms` est dans `[since, until)`, et
+  `time.ms` est le `timestamp` de la ligne pour les opérations comme pour les
+  événements de pool (`query::operation`, `query::pool_event`) ; une ligne
+  sans `timestamp` entier ne donne aucun item. Bornes NULL s'il n'y a aucune
+  ligne ou si une ligne n'a pas de `timestamp` entier.
+- `norm_skips` : les opérations rejetées par un replay de tous les tokens
+  (le `normalizationSkipped` de cette préparation, même règle que
+  `Scan::row` : 1 par ligne sans `timestamp` ni ligne fournisseur, sinon les
+  rejets de `ops::row_ops`).
+
+NULL veut dire « inconnu » : l'heure est lue comme avant. Calcul : pendant
+la passe 1 du scellement (`seal_hour`), sur la ligne telle qu'elle sera
+stockée (`as_stored`, celle dont le hash est vérifié contre les blocs
+écrits : les lecteurs décodent exactement ces lignes), écrites par la même
+instruction que la ligne `hours` (`HOURS_INSERT`), donc dans la même
+transaction.
+
+| Chemin qui publie ou réécrit une heure | Bornes | Pourquoi c'est sûr |
+| --- | --- | --- |
+| scellement direct, archives (rattrapage, `Prepared::publish`), réparation de trou, `remove-hours` + nouveau scellement, `build` | écrites (même `INSERT`) | calculées sur les lignes stockées de ce scellement |
+| ancien binaire qui scelle ou rescelle | NULL | il nomme 7 colonnes ; les colonnes n'ont pas de valeur par défaut |
+| recompression (collecteur, `recompress`, conversion froide d'`upgrade-hours`), découpe des blocs (`upgrade-hours`) | inchangées | mêmes lignes (chaque bloc réécrit est vérifié égal avant le commit), le commit vérifie que la ligne `hours` n'a pas changé |
+| signatures supprimées (`drop_old_sigs`, `drop-sigs`) | inchangées | ni `timestamp` ni rejets ne dépendent de la signature |
+| copie compacte (`drop-wallet-tables`) | copiées | `SELECT *` du schéma tel quel |
+| relocalisation d'un fichier de blocs (balayage au démarrage) | NULL | les tailles des blocs ne prouvent pas que ce sont les mêmes lignes |
+| rétention, `remove-hours` | supprimées avec la ligne | |
+| remplissage (`fill-hour-bounds`, fil du collecteur) | écrites si NULL | relit tous les blocs (décodage des lecteurs) ; n'écrit que si la ligne `hours`, les blocs et le fichier (inode, taille, date) sont ceux lus |
+
+Index : colonnes ajoutées (`ALTER TABLE ADD COLUMN`, NULL) par
+`migrate_index` à toute version ; pas de nouvelle version (le découpage
+version 2 en cours continue). Les anciens lecteurs ne les lisent pas ; les
+nouveaux acceptent un index sans elles (bornes inconnues).
+
+**Ce que token-api en fait** (`replay::plan_hours`). Les heures de la
+fenêtre sont toujours lues. Une voisine est laissée de côté (ni préparée ni
+fusionnée) si ses bornes prouvent qu'elle n'a aucune ligne dans
+`[since, until)` : `ts_max < since` ou `ts_min >= until`. Après la fenêtre,
+il faut aussi son `normalizationSkipped` (funrun marque les totaux depuis la
+création incomplets quand une heure listée en a un) : elle n'est laissée de
+côté que s'il est connu sans préparer (tous les tokens : `norm_skips` ;
+une liste de tokens : seulement si `norm_skips = 0`), et elle reste listée
+dans `hours` (`{"hour", "prepared": false, "normalizationSkipped"}`). Avant
+la fenêtre, ce nombre n'a pas de lecteur : cette voisine est toujours dans la
+première page d'un replay, avant tout item, quand funrun n'a encore aucun
+total. Bornes et révision viennent d'une seule lecture de la ligne `hours`,
+et ne servent que si cette révision est celle de la clé de cache de l'heure :
+une heure rescellée n'est jamais jugée avec les bornes de son contenu
+précédent.
+
+Laisser de côté ne fait que retirer des heures de la liste d'une fenêtre :
+une heure laissée de côté est préparée plus tard, entière, sous la même clé,
+par une fenêtre qui en a besoin. Une heure prête laissée de côté est marquée
+utilisée dans le cache (comme si elle avait été lue) : l'ordre d'éviction
+reste celui qu'il aurait été, et aucune suite de requêtes ne prépare plus
+d'heures qu'avant (vérifié préfixe par préfixe sur des suites aléatoires qui
+débordent le cache, `tests/replay_prepare_cache.rs`). Items, ordre, curseurs,
+couverture : identiques (`tests/replay_hour_bounds.rs`).
+
+## Stockage v2 : `wallets.t2` par heure
 ## Stockage v2 : `wallets.t2` par heure
 
 Les tables `wallet_trades`, `wallet_trades_hours`, `wallet_trades_wallets` et
