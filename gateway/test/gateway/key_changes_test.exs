@@ -324,4 +324,28 @@ defmodule Gateway.KeyChangesTest do
     assert :error == try_connect("not-a-key")
     assert Registry.keys(Gateway.PubSub, self()) == []
   end
+
+  test "signals subscriptions use the key's current limit" do
+    Keys.put_all([row(@a, limits(%{"subs" => 1})), row(@b)])
+    {:ok, key} = Keys.verify(raw(@a))
+    socket = socket(GatewayWeb.StreamSocket, "key:" <> @a, %{key: key})
+    {:ok, _, signals} = subscribe_and_join(socket, GatewayWeb.SignalsChannel, "signals")
+    ref = push(signals, "subscribe", %{"scope" => "global", "threshold" => "1"})
+    assert_reply(ref, :ok, %{id: _})
+    ref = push(signals, "subscribe", %{"scope" => "global", "threshold" => "1"})
+    assert_reply(ref, :error, %{reason: :too_many_subscriptions})
+
+    # Raised: applies without a reconnect.
+    Keys.put_all([row(@a, limits(%{"subs" => 2})), row(@b)])
+    ref = push(signals, "subscribe", %{"scope" => "global", "threshold" => "1"})
+    assert_reply(ref, :ok, %{id: _})
+
+    # A key moved meanwhile: refused, and the socket is closed.
+    Keys.put_all([row(@a, %{"accountId" => "acct-2"}), row(@b)])
+    ref = push(signals, "subscribe", %{"scope" => "global", "threshold" => "1"})
+    assert_reply(ref, :error, %{reason: :unauthorized})
+    assert_receive %Phoenix.Socket.Broadcast{event: "disconnect"}
+    Process.unlink(signals.channel_pid)
+    close(signals)
+  end
 end
