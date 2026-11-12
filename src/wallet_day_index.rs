@@ -388,36 +388,59 @@ pub fn day_rows(db: &Connection, day: i64) -> Result<Vec<(usize, HourRow)>> {
     Ok(v)
 }
 
-/// `meta` row of the store's day index epoch: a counter (decimal; no row:
-/// 0) that every index records ([`DayTables::epoch`]). An index is trusted
-/// only while its epoch is the store's. A writer that could not remove an
-/// index it had to remove bumps it in the transaction that publishes its
-/// change ([`Invalidation::commit_with`]): every index then built is
-/// ignored, atomically with that commit, without touching their files.
+/// `meta` row of the store's day index epoch: a random 64-bit value
+/// (decimal, signed) that every index records ([`DayTables::epoch`]). An
+/// index is trusted only while its epoch EQUALS the store's: there is no
+/// order between epochs. A writer that could not remove an index it had to
+/// remove replaces the value with a fresh random one in the transaction
+/// that publishes its change ([`Invalidation::commit_with`]): every index
+/// built so far is ignored, atomically with that commit, without touching
+/// their files. Being random, a value is never reached again by accident:
+/// not by later bumps after `index.sqlite` was restored from a backup (a
+/// counter would climb back to the stamp of indexes left in `days/`), nor
+/// by a row deleted and made again. No row, or a value that does not parse:
+/// no index is trusted (and none is built) until a read-write open gives
+/// the store a fresh value ([`EPOCH_INIT`]).
 pub const EPOCH_KEY: &str = "wallet_days_epoch";
 
-/// The store's day index epoch ([`EPOCH_KEY`]); `None` when unreadable (no
-/// index is then trusted).
+/// Gives the store a day index epoch unless it has one (a fresh random
+/// value). Part of [`crate::thp2::SCHEMA`]; applied again by every
+/// read-write open (`history2`) and by `build-wallet-days`, like
+/// [`crate::thp2::STORE_ID`].
+pub const EPOCH_INIT: &str =
+    "INSERT OR IGNORE INTO meta(key,value) VALUES('wallet_days_epoch', CAST(random() AS TEXT))";
+
+/// The store's day index epoch ([`EPOCH_KEY`]); `None` when it cannot be
+/// read, has no row or does not parse (no index is then trusted).
 pub fn epoch(db: &Connection) -> Option<u64> {
-    let v = db
+    let v: String = db
         .prepare_cached("SELECT value FROM meta WHERE key=?1")
-        .and_then(|mut st| st.query_row([EPOCH_KEY], |r| r.get::<_, String>(0)));
-    match v {
-        Ok(v) => v.parse().ok(),
-        Err(rusqlite::Error::QueryReturnedNoRows) => Some(0),
-        Err(_) => None,
-    }
+        .and_then(|mut st| st.query_row([EPOCH_KEY], |r| r.get(0)))
+        .ok()?;
+    // The bits of SQLite's signed `random()`.
+    v.parse::<i64>().ok().map(|e| e as u64)
 }
 
-/// Bumps the store's day index epoch: every index built so far is ignored
-/// from the commit of the caller's transaction on.
+/// Gives the store's day index epoch a fresh random value: every index
+/// built so far is ignored from the commit of the caller's transaction on.
 pub fn bump_epoch(db: &Connection) -> Result<()> {
-    db.execute(
-        "INSERT INTO meta(key,value) VALUES(?1,'1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)",
-        [EPOCH_KEY],
-    )
-    .context("bump the wallet day index epoch")?;
-    Ok(())
+    let before = epoch(db);
+    loop {
+        let fresh: i64 = db
+            .query_row("SELECT random()", [], |r| r.get(0))
+            .context("draw a wallet day index epoch")?;
+        // Never the value it replaces (nor 0, the epoch of indexes made
+        // before epochs were random), whatever the draw.
+        if fresh == 0 || before == Some(fresh as u64) {
+            continue;
+        }
+        db.execute(
+            "INSERT INTO meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            rusqlite::params![EPOCH_KEY, fresh.to_string()],
+        )
+        .context("bump the wallet day index epoch")?;
+        return Ok(());
+    }
 }
 
 /// Whether the index of `day` covers every hour stored for the day (`rows`,
@@ -1521,13 +1544,21 @@ mod tests {
         Ok(())
     }
 
-    /// A store's `meta` (id `[9; 16]`, no epoch row) and an index of day
+    /// Epoch of the stores of these tests.
+    const E0: u64 = 0x5eed_0000_0000_0001;
+
+    /// A store's `meta` (id `[9; 16]`, epoch [`E0`]) and an index of day
     /// 20 000 covering hour 0 at `row`'s revision, epoch `epoch`.
     fn store_with_index(d: &Path, epoch: u64) -> Result<(Connection, HourRow)> {
+        fs::create_dir_all(d)?;
         let db = Connection::open(d.join("index.sqlite"))?;
         db.execute_batch(
             "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
              INSERT INTO meta VALUES('store_id', '09090909090909090909090909090909');",
+        )?;
+        db.execute(
+            "INSERT INTO meta VALUES(?1, ?2)",
+            rusqlite::params![EPOCH_KEY, (E0 as i64).to_string()],
         )?;
         let row = store_with_index_row();
         let mut revisions = [[0u8; 32]; 24];
@@ -1553,9 +1584,9 @@ mod tests {
     fn an_index_is_current_only_for_its_store_and_epoch() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let d = dir.path();
-        let (db, row) = store_with_index(d, 0)?;
+        let (db, row) = store_with_index(d, E0)?;
         let rows = vec![(0usize, row.clone())];
-        assert_eq!(epoch(&db), Some(0), "no row: epoch 0");
+        assert_eq!(epoch(&db), Some(E0));
         assert!(is_current(d, &db, 20_000, &rows));
         // Another hour revision, or another hour stored: not current.
         let mut other = row.clone();
@@ -1578,15 +1609,44 @@ mod tests {
             [],
         )?;
         assert!(is_current(d, &db, 20_000, &rows));
-        // The epoch bumped (a writer that could not remove an index).
-        bump_epoch(&db)?;
-        assert_eq!(epoch(&db), Some(1));
-        assert!(!is_current(d, &db, 20_000, &rows), "older epoch");
-        bump_epoch(&db)?;
-        assert_eq!(epoch(&db), Some(2));
+        // The epoch bumped (a writer that could not remove an index): a
+        // fresh random value, another one at each bump, never one seen
+        // before (a restored `index.sqlite` whose later bumps climbed back to
+        // the stamp of indexes left in `days/` was the failure of a counter).
+        let mut seen = std::collections::HashSet::from([E0, 0]);
+        for _ in 0..1000 {
+            bump_epoch(&db)?;
+            let e = epoch(&db).expect("an epoch");
+            assert!(seen.insert(e), "epoch {e} drawn again");
+            assert!(!is_current(d, &db, 20_000, &rows), "another epoch");
+        }
+        // Equality only: an index stamped with a higher value than the
+        // store's is not current either.
+        let now = epoch(&db).unwrap();
+        db.execute(
+            "UPDATE meta SET value=?2 WHERE key=?1",
+            rusqlite::params![EPOCH_KEY, (E0 as i64 - 1).to_string()],
+        )?;
+        assert!(!is_current(d, &db, 20_000, &rows), "a lower store epoch");
         // An unreadable epoch: nothing is current.
         db.execute("UPDATE meta SET value='x' WHERE key=?1", [EPOCH_KEY])?;
         assert_eq!(epoch(&db), None);
+        assert!(!is_current(d, &db, 20_000, &rows));
+        // No row (removed by hand): nothing is current, not even an index of
+        // epoch 0 (what indexes recorded for "no row" before epochs were
+        // random).
+        db.execute("DELETE FROM meta WHERE key=?1", [EPOCH_KEY])?;
+        assert_eq!(epoch(&db), None);
+        let (db0, row0) = store_with_index(&d.join("zero"), 0)?;
+        db0.execute("DELETE FROM meta WHERE key=?1", [EPOCH_KEY])?;
+        assert!(!is_current(&d.join("zero"), &db0, 20_000, &[(0, row0)]));
+        // The next read-write open makes a fresh value; an existing one is
+        // kept.
+        db.execute_batch(EPOCH_INIT)?;
+        let made = epoch(&db).expect("made");
+        assert!(!seen.contains(&made) && made != now);
+        db.execute_batch(EPOCH_INIT)?;
+        assert_eq!(epoch(&db), Some(made));
         assert!(!is_current(d, &db, 20_000, &rows));
         Ok(())
     }
@@ -1613,7 +1673,7 @@ mod tests {
             eprintln!("SKIP: permissions are not enforced for this user (root?)");
             return Ok(());
         }
-        let (db, _) = store_with_index(d, 0)?;
+        let (db, _) = store_with_index(d, E0)?;
         let p = path(d, 20_000);
         let ddir = p.parent().unwrap().to_owned();
         // The lock file exists, then the day directory is read-only (a
@@ -1628,7 +1688,7 @@ mod tests {
         let t = db.unchecked_transaction()?;
         inv.commit_with(&t)?;
         t.commit()?;
-        assert_eq!(epoch(&db), Some(1));
+        assert!(epoch(&db).is_some_and(|e| e != E0));
         assert!(!is_current(d, &db, 20_000, &rows));
         // A day without an index in a read-only directory: nothing to remove.
         assert_eq!(invalidate(d, 20_001 * 24), Invalidation::Removed);

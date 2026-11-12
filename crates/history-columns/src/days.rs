@@ -485,14 +485,14 @@ impl Days {
             };
         }
         let mut hint = None;
-        // Epochs only grow: an index of an older one never serves again.
+        // Epochs are random: only an index of the current one serves.
         let epoch = self.epoch.map(|(_, e)| e);
         if let State::Cold { ident, misses } = state {
             match tables_from_cache(&file, ident.len) {
                 Tables::Cached(t)
                     if t.day == day
                         && Some(t.store) == self.store
-                        && epoch.is_some_and(|e| t.epoch >= e) =>
+                        && epoch == Some(t.epoch) =>
                 {
                     *state = State::Loaded {
                         ident: *ident,

@@ -942,6 +942,8 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
     // Stores made before store ids get one (the per-day wallet indexes
     // record it).
     db.execute_batch(token_history::thp2::STORE_ID)?;
+    // And a day index epoch (no index is trusted without one).
+    db.execute_batch(token_history::wallet_day_index::EPOCH_INIT)?;
     db.execute_batch(LIVE_SCHEMA)?;
     // Rollback journal: a write that spills its cache takes the exclusive lock
     // early and blocks readers until its commit. An hour's index rows fit in

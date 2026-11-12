@@ -1048,11 +1048,13 @@ pub fn build_wallet_days(dir: &Path, a: &Args) -> Result<()> {
     let partial = a.0.iter().any(|x| x == "--partial");
     let db =
         Connection::open_with_flags(dir.join("index.sqlite"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    if token_history::thp2::store_id(&db).is_none() {
-        // A store made before store ids: given one (one short write).
+    if token_history::thp2::store_id(&db).is_none() || wallet_days::epoch(&db).is_none() {
+        // A store made before store ids or day index epochs (or whose epoch
+        // row was removed): given them (one short write).
         let rw = Connection::open(dir.join("index.sqlite"))?;
         rw.busy_timeout(std::time::Duration::from_secs(60))?;
         rw.execute_batch(token_history::thp2::STORE_ID)?;
+        rw.execute_batch(wallet_days::EPOCH_INIT)?;
     }
     let mut days: Vec<i64> = db
         .prepare("SELECT DISTINCT hour/24 FROM hours WHERE hour >= 0 ORDER BY 1 DESC")?

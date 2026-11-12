@@ -39,7 +39,8 @@ CREATE TABLE keys(addr BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE token_blocks(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
 CREATE TABLE token_curves(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
 CREATE INDEX token_blocks_day ON token_blocks(day);
-INSERT OR IGNORE INTO meta(key,value) VALUES('store_id', lower(hex(randomblob(16))));";
+INSERT OR IGNORE INTO meta(key,value) VALUES('store_id', lower(hex(randomblob(16))));
+INSERT OR IGNORE INTO meta(key,value) VALUES('wallet_days_epoch', CAST(random() AS TEXT));";
 /// The tables and index of index version 2 that version 1 lacks.
 const SPLIT_TABLES: &str = "CREATE TABLE token_blocks(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
 CREATE TABLE token_curves(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, curves BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;

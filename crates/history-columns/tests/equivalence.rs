@@ -1227,7 +1227,19 @@ fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
     let other = day_variant(&[ALICE_LATER])?;
     let other = other.dir.path();
     // (what, change, whether the index of DAY still serves hour 8)
-    let changes: [(&str, Change, bool); 16] = [
+    // `index.sqlite`'s day index epoch row set to `value` (`None`: removed).
+    fn set_epoch(s: &DayStore, value: Option<&str>) -> Result<()> {
+        let db = rusqlite::Connection::open(s.dir().join("index.sqlite"))?;
+        match value {
+            Some(v) => db.execute(
+                "UPDATE meta SET value=?2 WHERE key=?1",
+                [wallet_days::EPOCH_KEY, v],
+            )?,
+            None => db.execute("DELETE FROM meta WHERE key=?1", [wallet_days::EPOCH_KEY])?,
+        };
+        Ok(())
+    }
+    let changes: [(&str, Change, bool); 21] = [
         (
             "missing",
             &|s| Ok(std::fs::remove_file(s.index_path(DAY))?),
@@ -1259,8 +1271,9 @@ fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
                 sealed?;
                 // Unless permissions are not enforced (root): then removed.
                 let db = rusqlite::Connection::open(s.dir().join("index.sqlite"))?;
+                let stamp = wallet_days::DayIndex::open(s.dir(), DAY)?.map(|i| i.tables.epoch);
                 assert!(
-                    !s.index_path(DAY).exists() || wallet_days::epoch(&db) == Some(2),
+                    stamp.is_none_or(|e| wallet_days::epoch(&db).is_some_and(|now| now != e)),
                     "removed, or untrusted"
                 );
                 Ok(())
@@ -1358,6 +1371,43 @@ fn a_day_index_missing_stale_or_corrupt_is_not_used() -> Result<()> {
             "hour 8 recompressed",
             &|s| rewrite_hour(s.dir(), DAY * 24 + 8, None),
             true,
+        ),
+        // `index.sqlite` restored from a backup: another epoch than the
+        // index's, lower or higher (equality only), or one a counter would
+        // reach again by bumping (the index's minus one).
+        (
+            "store epoch below the index's (index.sqlite restored)",
+            &|s| {
+                let e = wallet_days::DayIndex::open(s.dir(), DAY)?.unwrap().tables.epoch;
+                set_epoch(s, Some(&(e as i64).wrapping_sub(1).to_string()))
+            },
+            false,
+        ),
+        (
+            "store epoch above the index's",
+            &|s| {
+                let e = wallet_days::DayIndex::open(s.dir(), DAY)?.unwrap().tables.epoch;
+                set_epoch(s, Some(&(e as i64).wrapping_add(1).to_string()))
+            },
+            false,
+        ),
+        // Then a failed deletion bumps it: a counter would climb back to
+        // the index's stamp; a fresh random value never does.
+        (
+            "store epoch below the index's, then bumped",
+            &|s| {
+                let e = wallet_days::DayIndex::open(s.dir(), DAY)?.unwrap().tables.epoch;
+                set_epoch(s, Some(&(e as i64).wrapping_sub(1).to_string()))?;
+                let db = rusqlite::Connection::open(s.dir().join("index.sqlite"))?;
+                wallet_days::bump_epoch(&db)
+            },
+            false,
+        ),
+        ("epoch row removed", &|s| set_epoch(s, None), false),
+        (
+            "epoch row not a number",
+            &|s| set_epoch(s, Some("not a number")),
+            false,
         ),
         (
             "rebuilt after a repair",
