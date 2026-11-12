@@ -29,15 +29,17 @@
 //! - hour table: 24 revisions of 32 bytes (zeros for an hour not covered);
 //! - footer ([`FOOTER`] bytes): day i64, covered hours u32 (bit `h`),
 //!   chunks u32, wallets u64, chunk table offset u64, store id (16 bytes,
-//!   [`crate::thp2::store_id`]), SHA-256 of the tables and the footer fields
-//!   before it (first 16 bytes), version u32, flags u32 ([`PARTIAL`]), magic
-//!   `THWD`, reserved u32. The last 16 bytes sit where they did in version 1
-//!   (a reader of version 1 sees another version and ignores the file).
+//!   [`crate::thp2::store_id`]), epoch u64 ([`epoch`]), SHA-256 of the
+//!   tables and the footer fields before it (first 16 bytes), version u32,
+//!   flags u32 ([`PARTIAL`]), magic `THWD`, reserved u32. The last 16 bytes
+//!   sit where they did in versions 1 and 2 (a reader of an older version
+//!   sees another version and ignores the file, and so does this one).
 //!
 //! An index answers only for the store it was built for: wallet ids are
 //! offsets in that store's `addrs.bin`, and a store rebuilt from the same
 //! archives has the same hour revisions but other ids. A reader ignores an
-//! index whose store id is not the one in its `meta` table.
+//! index whose store id is not the one in its `meta` table, and one whose
+//! epoch is not the store's current [`epoch`] (`meta` row [`EPOCH_KEY`]).
 //!
 //! A lookup reads the tail once (footer and tables, cached by the reader per
 //! day), then one chunk: two dependent reads at most.
@@ -51,7 +53,10 @@
 //! The rename is done under the days lock ([`LOCK`]), right after a last
 //! check that every `wallets.t2` read is still the file read; writers remove
 //! the index under the same lock once their new files are in place, so a
-//! stale index is never visible (see [`build`]).
+//! stale index is never visible (see [`build`]). A writer that cannot remove
+//! it (permissions, read-only mount, I/O error, no lock) makes every index
+//! untrusted instead, in the very transaction that publishes its change: it
+//! bumps the store's [`epoch`], which every index records ([`Invalidation`]).
 use crate::{
     thp2::{HourRow, hour_name, hour_row},
     wallet_file::{self, WalletFile},
@@ -70,9 +75,11 @@ pub const NAME: &str = "wallets.idx";
 const MAGIC: &[u8; 4] = b"THWD";
 /// A file of another version is never read (the per-hour path is used) and
 /// is rebuilt by the collector's maintenance.
-/// Version 2: the store id in the footer.
-pub const VERSION: u32 = 2;
-pub const FOOTER: usize = 80;
+/// Version 2: the store id in the footer. Version 3: the epoch too.
+pub const VERSION: u32 = 3;
+pub const FOOTER: usize = 88;
+/// Bytes of the footer covered by its hash (the fields before it).
+const FOOTER_HEAD: usize = 56;
 const CHUNK_ENTRY: usize = 20;
 const HOUR_TABLE: usize = 24 * 32;
 /// Wallets per chunk at most (about 9 KB compressed on real days).
@@ -128,6 +135,9 @@ pub struct DayTables {
     pub flags: u32,
     /// Id of the store the index was built for ([`crate::thp2::store_id`]).
     pub store: [u8; 16],
+    /// The store's [`epoch`] the index was built at: trusted only while it
+    /// is still the store's.
+    pub epoch: u64,
     /// Offset of the chunk table (chunks end there).
     table: u64,
 }
@@ -185,11 +195,14 @@ impl DayTables {
             "wallet day index too short"
         );
         let f: [u8; FOOTER] = tail[tail.len() - FOOTER..].try_into().unwrap();
-        ensure!(&f[72..76] == MAGIC, "not a wallet day index");
+        ensure!(
+            &f[FOOTER - 8..FOOTER - 4] == MAGIC,
+            "not a wallet day index"
+        );
         let u32_at = |i: usize| u32::from_le_bytes(f[i..i + 4].try_into().unwrap());
         let u64_at = |i: usize| u64::from_le_bytes(f[i..i + 8].try_into().unwrap());
-        if u32_at(64) != VERSION {
-            return Err(OtherVersion(u32_at(64)).into());
+        if u32_at(FOOTER - 16) != VERSION {
+            return Err(OtherVersion(u32_at(FOOTER - 16)).into());
         }
         let day = u64_at(0) as i64;
         let covered = u32_at(8);
@@ -197,7 +210,8 @@ impl DayTables {
         let wallets = u64_at(16);
         let table = u64_at(24);
         let store: [u8; 16] = f[32..48].try_into().unwrap();
-        let flags = u32_at(68);
+        let epoch = u64_at(48);
+        let flags = u32_at(FOOTER - 12);
         ensure!(covered & !ALL_HOURS == 0, "wallet day hours");
         ensure!(nc <= MAX_CHUNKS, "wallet day chunk count");
         let size = (nc as u64)
@@ -209,8 +223,11 @@ impl DayTables {
             return Ok(Err(size));
         }
         let t = &tail[tail.len() - size as usize..];
-        let hash = tables_hash(&t[..t.len() - FOOTER], &f[..48]);
-        ensure!(hash == f[48..64], "wallet day index checksum");
+        let hash = tables_hash(&t[..t.len() - FOOTER], &f[..FOOTER_HEAD]);
+        ensure!(
+            hash == f[FOOTER_HEAD..FOOTER_HEAD + 16],
+            "wallet day index checksum"
+        );
         let rd32 = |b: &[u8]| u32::from_le_bytes(b[..4].try_into().unwrap());
         let rd64 = |b: &[u8]| u64::from_le_bytes(b[..8].try_into().unwrap());
         let chunks: Vec<(u32, u32, u64, u32)> = (0..nc)
@@ -241,6 +258,7 @@ impl DayTables {
             wallets,
             flags,
             store,
+            epoch,
             table,
         }))
     }
@@ -370,16 +388,53 @@ pub fn day_rows(db: &Connection, day: i64) -> Result<Vec<(usize, HourRow)>> {
     Ok(v)
 }
 
+/// `meta` row of the store's day index epoch: a counter (decimal; no row:
+/// 0) that every index records ([`DayTables::epoch`]). An index is trusted
+/// only while its epoch is the store's. A writer that could not remove an
+/// index it had to remove bumps it in the transaction that publishes its
+/// change ([`Invalidation::commit_with`]): every index then built is
+/// ignored, atomically with that commit, without touching their files.
+pub const EPOCH_KEY: &str = "wallet_days_epoch";
+
+/// The store's day index epoch ([`EPOCH_KEY`]); `None` when unreadable (no
+/// index is then trusted).
+pub fn epoch(db: &Connection) -> Option<u64> {
+    let v = db
+        .prepare_cached("SELECT value FROM meta WHERE key=?1")
+        .and_then(|mut st| st.query_row([EPOCH_KEY], |r| r.get::<_, String>(0)));
+    match v {
+        Ok(v) => v.parse().ok(),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Some(0),
+        Err(_) => None,
+    }
+}
+
+/// Bumps the store's day index epoch: every index built so far is ignored
+/// from the commit of the caller's transaction on.
+pub fn bump_epoch(db: &Connection) -> Result<()> {
+    db.execute(
+        "INSERT INTO meta(key,value) VALUES(?1,'1') ON CONFLICT(key) DO UPDATE SET value=CAST(CAST(value AS INTEGER)+1 AS TEXT)",
+        [EPOCH_KEY],
+    )
+    .context("bump the wallet day index epoch")?;
+    Ok(())
+}
+
 /// Whether the index of `day` covers every hour stored for the day (`rows`,
-/// [`day_rows`]), each as of its current revision: nothing to rebuild. A
-/// missing, unreadable or older index is not current.
+/// [`day_rows`]), each as of its current revision, for this store at its
+/// current epoch: nothing to rebuild. A missing, unreadable or older index
+/// is not current.
 pub fn is_current(dir: &Path, db: &Connection, day: i64, rows: &[(usize, HourRow)]) -> bool {
     let Some(store) = crate::thp2::store_id(db) else {
+        return false;
+    };
+    let Some(epoch) = epoch(db) else {
         return false;
     };
     match DayIndex::open(dir, day) {
         Ok(Some(i)) => {
             i.tables.store == store
+                && i.tables.epoch == epoch
                 && rows.iter().all(|(h, r)| i.tables.covers(*h, &r.revision()))
                 && i.tables.covered.count_ones() as usize == rows.len()
         }
@@ -409,7 +464,8 @@ pub enum Skipped {
     NoWalletFile(usize),
     /// No hour at all could be covered.
     Empty,
-    /// An hour of the day changed while the index was built.
+    /// An hour of the day (or the store's epoch) changed while the index
+    /// was built.
     Changed,
     /// The store has no id yet (`meta` row `store_id`: given by the next
     /// read-write open, `history2` writers or `build-wallet-days`).
@@ -430,6 +486,11 @@ pub enum Skipped {
 /// either this last check sees them, or the writer removes this index. The
 /// lock is held for that check (one `statx` per hour) and the rename only:
 /// the reads, the compression and the fsyncs are done outside it.
+///
+/// The index records the store's [`epoch`], read before anything else: a
+/// writer that could not remove an index bumps it when it commits, so an
+/// index built from what was there before that commit is never trusted
+/// after it (and one built after it read the writer's files).
 pub fn build(
     dir: &Path,
     db: &Connection,
@@ -439,15 +500,73 @@ pub fn build(
     build_with(dir, db, day, partial, &BuildHooks::default())
 }
 
-/// Called by [`build_with`] at its worst moments (tests only).
+/// [`build`], its locked step (check and rename) run by `publisher`: a
+/// builder at lowered priority never holds the days lock (which a seal may
+/// wait for) at that priority.
+pub fn build_on(
+    dir: &Path,
+    db: &Connection,
+    day: i64,
+    partial: bool,
+    publisher: &Publisher,
+) -> Result<std::result::Result<Built, Skipped>> {
+    build_with(
+        dir,
+        db,
+        day,
+        partial,
+        &BuildHooks {
+            publisher: Some(publisher),
+            ..BuildHooks::default()
+        },
+    )
+}
+
+/// A thread that runs the locked step of [`build_on`] (the last check and
+/// the rename, under the days lock) at the priority of the thread that
+/// spawned it: spawned before a builder lowers its own priority. It ends
+/// when the `Publisher` is dropped.
+pub struct Publisher(std::sync::mpsc::Sender<Box<dyn FnOnce() + Send>>);
+
+impl Publisher {
+    pub fn spawn() -> std::io::Result<Publisher> {
+        let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send>>();
+        std::thread::Builder::new()
+            .name("wallet-days-publish".into())
+            .spawn(move || {
+                for job in rx {
+                    job();
+                }
+            })?;
+        Ok(Publisher(tx))
+    }
+
+    /// `f` on the publisher's thread; `None` if the thread is gone.
+    fn run<T: Send + 'static>(&self, f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.0
+            .send(Box::new(move || {
+                let _ = tx.send(f());
+            }))
+            .ok()?;
+        rx.recv().ok()
+    }
+}
+
+/// Called by [`build_with`] at its worst moments (tests only), and the
+/// [`Publisher`] of [`build_on`].
 #[doc(hidden)]
 #[derive(Default)]
 pub struct BuildHooks<'a> {
+    /// After the last check outside the lock, before the lock is taken.
+    pub before_lock: Option<&'a dyn Fn()>,
     /// After the last check of the files read (under the days lock), just
     /// before the rename.
     pub before_rename: Option<&'a dyn Fn()>,
     /// Once the index is in place (the lock released).
     pub after_publish: Option<&'a dyn Fn()>,
+    /// Runs the locked step (not with `before_rename`).
+    pub publisher: Option<&'a Publisher>,
 }
 
 /// What identifies a file read by the builder: a file replaced since (even
@@ -490,12 +609,13 @@ fn footer_of(f: &File, len: u64) -> Result<Vec<u8>> {
     Ok(b)
 }
 
+/// The file at `path` is still the one identified by `id`.
+fn in_place(path: &Path, id: &FileId) -> bool {
+    fs::metadata(path).is_ok_and(|m| file_id(&m) == *id)
+}
+
 impl Source {
-    /// The same file is still in place.
-    fn in_place(&self) -> bool {
-        fs::metadata(&self.path).is_ok_and(|m| file_id(&m) == self.id)
-    }
-    /// [`Source::in_place`], and its footer reads the same.
+    /// [`in_place`], and its footer reads the same.
     fn unchanged(&self) -> bool {
         let Ok(f) = File::open(&self.path) else {
             return false;
@@ -503,6 +623,30 @@ impl Source {
         f.metadata().is_ok_and(|m| file_id(&m) == self.id)
             && footer_of(&f, self.id.len).is_ok_and(|b| b == self.footer)
     }
+}
+
+/// The locked step of a build: under the days lock, every file read still
+/// in place, then `tmp` renamed to `out`. `false`: not published (`days/`
+/// gone, or a file replaced).
+fn publish_locked(
+    dir: &Path,
+    read: &[(PathBuf, FileId)],
+    tmp: &Path,
+    out: &Path,
+    before_rename: Option<&dyn Fn()>,
+) -> std::io::Result<bool> {
+    // `None`: `days/` removed meanwhile (retention).
+    let Some(_lock) = lock_days(dir, false)? else {
+        return Ok(false);
+    };
+    if !read.iter().all(|(p, id)| in_place(p, id)) {
+        return Ok(false);
+    }
+    if let Some(h) = before_rename {
+        h();
+    }
+    fs::rename(tmp, out)?;
+    Ok(true)
 }
 
 /// [`build`] with [`BuildHooks`].
@@ -514,6 +658,9 @@ pub fn build_with(
     partial: bool,
     hooks: &BuildHooks,
 ) -> Result<std::result::Result<Built, Skipped>> {
+    // Before the rows and the files: an index never records an epoch newer
+    // than what it was built from.
+    let epoch = epoch(db).context("wallet day index epoch")?;
     let rows = day_rows(db, day)?;
     if !partial && rows.len() < 24 {
         return Ok(Err(Skipped::Incomplete(rows.len())));
@@ -566,9 +713,13 @@ pub fn build_with(
     if covered == 0 {
         return Ok(Err(Skipped::Empty));
     }
-    // The hours read are still the ones planned, their files the ones read.
-    let unchanged =
-        || -> Result<bool> { Ok(day_rows(db, day)? == rows && read.iter().all(Source::unchanged)) };
+    // The hours read are still the ones planned, their files the ones read,
+    // the epoch the one recorded.
+    let unchanged = || -> Result<bool> {
+        Ok(day_rows(db, day)? == rows
+            && read.iter().all(Source::unchanged)
+            && self::epoch(db) == Some(epoch))
+    };
     if !unchanged()? {
         return Ok(Err(Skipped::Changed));
     }
@@ -584,7 +735,8 @@ pub fn build_with(
     let flags = if covered == ALL_HOURS { 0 } else { PARTIAL };
     let out = path(dir, day);
     let ddir = out.parent().context("day directory")?;
-    fs::create_dir_all(ddir)?;
+    make_dir(&dir.join(DIR))?;
+    make_dir(ddir)?;
     sweep_temps(ddir);
     let tmp = ddir.join(format!(
         "{NAME}.{}-{:x}.tmp",
@@ -595,24 +747,31 @@ pub fn build_with(
     ));
     let written = (|| -> Result<Option<(u64, u32)>> {
         let mut f = BufWriter::new(File::create(&tmp)?);
-        let (bytes, chunks) = write(&mut f, day, covered, &revisions, &records, flags, &store)?;
+        let (bytes, chunks) = write(
+            &mut f, day, covered, &revisions, &records, flags, &store, epoch,
+        )?;
         f.into_inner()?.sync_all()?;
+        adopt(&tmp)?;
         // Checked again now that the slow part is done, outside the lock.
         if !unchanged()? {
             return Ok(None);
         }
-        {
-            // `None`: `days/` removed meanwhile (retention).
-            let Some(_lock) = lock_days(dir)? else {
-                return Ok(None);
-            };
-            if !read.iter().all(Source::in_place) {
-                return Ok(None);
+        if let Some(h) = hooks.before_lock {
+            h();
+        }
+        let ids: Vec<(PathBuf, FileId)> = read.iter().map(|s| (s.path.clone(), s.id)).collect();
+        let published = match (hooks.publisher, hooks.before_rename) {
+            (Some(p), None) => {
+                let (d, t, o) = (dir.to_owned(), tmp.clone(), out.clone());
+                match p.run(move || publish_locked(&d, &ids, &t, &o, None)) {
+                    Some(r) => r?,
+                    None => publish_locked(dir, &read_ids(&read), &tmp, &out, None)?,
+                }
             }
-            if let Some(h) = hooks.before_rename {
-                h();
-            }
-            fs::rename(&tmp, &out)?;
+            (_, h) => publish_locked(dir, &ids, &tmp, &out, h)?,
+        };
+        if !published {
+            return Ok(None);
         }
         // Durable after the unlock: a writer never waits for this fsync.
         crate::thp2::sync_dir(ddir)?;
@@ -643,7 +802,12 @@ pub fn build_with(
     }))
 }
 
+fn read_ids(read: &[Source]) -> Vec<(PathBuf, FileId)> {
+    read.iter().map(|s| (s.path.clone(), s.id)).collect()
+}
+
 /// Writes a whole index; returns (bytes, chunks).
+#[allow(clippy::too_many_arguments)]
 fn write(
     out: &mut impl Write,
     day: i64,
@@ -652,6 +816,7 @@ fn write(
     records: &[(u32, u32)],
     flags: u32,
     store: &[u8; 16],
+    epoch: u64,
 ) -> Result<(u64, u32)> {
     let mut zc = zstd::bulk::Compressor::new(19)?;
     zc.include_checksum(true)?;
@@ -679,13 +844,15 @@ fn write(
     for r in revisions {
         table.extend_from_slice(r);
     }
-    let mut head = Vec::with_capacity(48);
+    let mut head = Vec::with_capacity(FOOTER_HEAD);
     head.extend_from_slice(&day.to_le_bytes());
     head.extend_from_slice(&covered.to_le_bytes());
     head.extend_from_slice(&n.to_le_bytes());
     head.extend_from_slice(&(records.len() as u64).to_le_bytes());
     head.extend_from_slice(&offset.to_le_bytes());
     head.extend_from_slice(store);
+    head.extend_from_slice(&epoch.to_le_bytes());
+    debug_assert_eq!(head.len(), FOOTER_HEAD);
     let hash = tables_hash(&table, &head);
     out.write_all(&table)?;
     out.write_all(&head)?;
@@ -715,6 +882,69 @@ fn sweep_temps(ddir: &Path) {
     }
 }
 
+/// Owner (uid, gid) given to what this process creates under `days/`
+/// ([`adopt_owner`]); unset: the process's own.
+static OWNER: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+
+/// Everything this process creates under `days/` from now on (directories,
+/// lock file, indexes) is given to `uid:gid` (a `build-wallet-days` run as
+/// root on a store the collector owns: the collector must be able to remove
+/// and replace it). Set once.
+pub fn adopt_owner(uid: u32, gid: u32) {
+    let _ = OWNER.set((uid, gid));
+}
+
+fn adopt(p: &Path) -> std::io::Result<()> {
+    match OWNER.get() {
+        Some(&(uid, gid)) => std::os::unix::fs::chown(p, Some(uid), Some(gid)),
+        None => Ok(()),
+    }
+}
+
+/// `p` as a directory (its parent exists), given to the [`adopt_owner`]
+/// owner when one is set.
+fn make_dir(p: &Path) -> std::io::Result<()> {
+    match fs::create_dir(p) {
+        Ok(()) => adopt(p),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && p.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Checks that this process may write under `dir`'s `days/` so that the
+/// collector can still manage it: the user that owns the store
+/// (`index.sqlite`), or root, whose files are then given to that owner
+/// ([`adopt_owner`], with a warning on stderr). Any other user is refused:
+/// the collector could not remove the indexes it made (its seals would
+/// then distrust every index, see [`Invalidation`]).
+pub fn check_user(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let index = dir.join("index.sqlite");
+    let m = fs::metadata(&index).with_context(|| format!("{}", index.display()))?;
+    let (uid, gid) = (m.uid(), m.gid());
+    // SAFETY: no arguments, cannot fail.
+    let me = unsafe { libc::geteuid() };
+    if me == uid {
+        return Ok(());
+    }
+    if me == 0 {
+        adopt_owner(uid, gid);
+        eprintln!(
+            "{}",
+            serde_json::json!({"wallet_day_owner": format!("{uid}:{gid}"),
+            "warning": "run as root: days/ and what this run writes in it are given to the store's owner"})
+        );
+        return Ok(());
+    }
+    bail!(
+        "the store {} belongs to uid {uid}, this run is uid {me}: the collector could not remove \
+         the indexes it would write. Run it as the store's owner (in the container: \
+         `docker exec <container> history2 build-wallet-days ...`, without `-u`; on the host: \
+         `sudo -u '#{uid}' ...`)",
+        dir.display()
+    )
+}
+
 /// File of the days lock (in `days/`): an exclusive `flock` held by a
 /// builder from its last check of the files it read to its rename, and by
 /// [`invalidate`] and [`replace_hour_file`] around their change. One lock
@@ -724,21 +954,87 @@ fn sweep_temps(ddir: &Path) {
 pub const LOCK: &str = "wallets.lock";
 
 /// The days lock, held until the file is dropped (or the process dies).
-/// `Ok(None)`: there is no `days/` directory, hence no index at all (a
-/// builder creates it before its checks).
-fn lock_days(dir: &Path) -> std::io::Result<Option<File>> {
-    let f = match fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(DIR).join(LOCK))
-    {
+/// Opened read-only when it exists (`flock` needs no write access: a lock
+/// file made by another user still locks). `Ok(None)`: there is no `days/`
+/// directory, hence no index at all (a builder creates it before its
+/// checks); with `create`, `days/` is made instead.
+fn lock_days(dir: &Path, create: bool) -> std::io::Result<Option<File>> {
+    let days = dir.join(DIR);
+    let p = days.join(LOCK);
+    let f = match File::open(&p) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if create {
+                make_dir(&days)?;
+            }
+            match fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(&p)
+            {
+                Ok(f) => {
+                    adopt(&p)?;
+                    f
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
         Err(e) => return Err(e),
     };
     f.lock()?;
     Ok(Some(f))
+}
+
+/// How long the days lock took to get (measurements: what a seal waits).
+#[doc(hidden)]
+pub fn time_lock(dir: &Path) -> std::io::Result<std::time::Duration> {
+    let t0 = std::time::Instant::now();
+    let l = lock_days(dir, false)?;
+    let took = t0.elapsed();
+    drop(l);
+    Ok(took)
+}
+
+/// What to tell an operator whose day index could not be removed.
+const REMEDY: &str = "the collector's user must own days/ and everything in it (chown -R \
+    <collector uid>:<gid> <store>/days; typically left by a build-wallet-days run as another \
+    user). Meanwhile the seal bumped the store's day index epoch: every day index is ignored \
+    (wallet reads take the per-hour path, same results) until rebuilt";
+
+/// What [`invalidate`] did. [`Invalidation::Untrusted`]: the index could
+/// not be removed; the caller must bump the store's [`epoch`] in the
+/// transaction that publishes its change, before its commit
+/// ([`Invalidation::commit_with`]), or not commit at all.
+#[must_use = "an index that could not be removed must be made untrusted in the commit (Invalidation::commit_with)"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Invalidation {
+    /// No index of the day is left (removed, or there was none).
+    Removed,
+    /// An index may be left (an error was logged).
+    Untrusted,
+}
+
+impl Invalidation {
+    /// In the transaction that publishes the writer's change: nothing when
+    /// the index was removed; else every index is made untrusted (the
+    /// store's [`epoch`] bumped) with the commit. An error here must fail
+    /// the commit.
+    pub fn commit_with(self, tx: &Connection) -> Result<()> {
+        if self == Invalidation::Untrusted {
+            bump_epoch(tx)?;
+        }
+        Ok(())
+    }
+}
+
+fn log_invalidate_error(path: &Path, what: &str, e: &dyn std::fmt::Display) {
+    eprintln!(
+        "{}",
+        serde_json::json!({"wallet_day_index_error": path.display().to_string(),
+        "failed": what, "error": e.to_string(), "remedy": REMEDY})
+    );
 }
 
 /// Removes the index of the day of `hour`: one of its hours was rewritten or
@@ -747,50 +1043,70 @@ fn lock_days(dir: &Path) -> std::io::Result<Option<File>> {
 /// the collector's maintenance builds it again. Under the days lock: a
 /// builder that checked the old files before has renamed its index by now
 /// (removed here), one that checks after sees the new files.
-pub fn invalidate(dir: &Path, hour: i64) {
+///
+/// When the index cannot be removed (any error but "not found", or the lock
+/// cannot be taken), the error is logged and [`Invalidation::Untrusted`] is
+/// returned: the writer then bumps the store's epoch in its commit, which
+/// makes every index untrusted without touching any file (a seal is never
+/// held up by this optional index).
+pub fn invalidate(dir: &Path, hour: i64) -> Invalidation {
     let p = path(dir, hour.div_euclid(24));
-    let lock = match lock_days(dir) {
-        Ok(Some(l)) => Some(l),
-        Ok(None) => return,
+    let lock = match lock_days(dir, false) {
+        Ok(Some(l)) => l,
+        Ok(None) => return Invalidation::Removed,
         Err(e) => {
-            eprintln!(
-                "{}",
-                serde_json::json!({"wallet_day_lock_error": format!("{e}")})
-            );
-            None
+            log_invalidate_error(&dir.join(DIR).join(LOCK), "lock", &e);
+            return Invalidation::Untrusted;
         }
     };
-    let removed = fs::remove_file(&p).is_ok();
+    let removed = fs::remove_file(&p);
     drop(lock);
-    if removed && let Some(d) = p.parent() {
-        crate::thp2::sync_dir(d).ok();
+    match removed {
+        Ok(()) => {
+            if let Some(d) = p.parent() {
+                crate::thp2::sync_dir(d).ok();
+            }
+            Invalidation::Removed
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Invalidation::Removed,
+        Err(e) => {
+            log_invalidate_error(&p, "remove", &e);
+            Invalidation::Untrusted
+        }
     }
 }
 
 /// Installs `from` as `to` (a file of a published `hour`, `wallets.t2`),
-/// removing the day's index in the same step, under the days lock: no
-/// index built from the file replaced is visible once `to` is the new
-/// file. Both directories are synced after the unlock.
+/// removing the day's index in the same step, under the days lock (`days/`
+/// made first when missing, so that the step is always locked): no index
+/// built from the file replaced is visible once `to` is the new file. Both
+/// directories are synced after the unlock. When the index cannot be
+/// removed (or the lock taken), nothing is renamed: an error naming the
+/// path and the remedy (the hour keeps its file).
 pub fn replace_hour_file(dir: &Path, hour: i64, from: &Path, to: &Path) -> Result<()> {
     let p = path(dir, hour.div_euclid(24));
-    let removed = match lock_days(dir) {
-        Ok(lock) => {
-            let removed = fs::remove_file(&p).is_ok();
-            fs::rename(from, to)?;
-            drop(lock);
-            removed
-        }
+    let lock = lock_days(dir, true)
+        .with_context(|| {
+            format!(
+                "wallet day index lock {}: {REMEDY}",
+                dir.join(DIR).join(LOCK).display()
+            )
+        })?
+        .context("days/ removed while being locked")?;
+    let removed = match fs::remove_file(&p) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
         Err(e) => {
-            // No lock (should not happen): removed before and after.
-            eprintln!(
-                "{}",
-                serde_json::json!({"wallet_day_lock_error": format!("{e}")})
-            );
-            let a = fs::remove_file(&p).is_ok();
-            fs::rename(from, to)?;
-            a | fs::remove_file(&p).is_ok()
+            return Err(anyhow::Error::from(e).context(format!(
+                "cannot remove the wallet day index {} before replacing {}: {}",
+                p.display(),
+                to.display(),
+                REMEDY.split(". Meanwhile").next().unwrap_or(REMEDY)
+            )));
         }
     };
+    fs::rename(from, to)?;
+    drop(lock);
     crate::thp2::sync_dir(to.parent().context("rename target without directory")?)?;
     if removed && let Some(d) = p.parent() {
         crate::thp2::sync_dir(d).ok();
@@ -831,7 +1147,9 @@ mod tests {
             }
         }
         let mut out = Vec::new();
-        let (bytes, chunks) = write(&mut out, 20_000, covered, &revisions, records, 0, &[9; 16])?;
+        let (bytes, chunks) = write(
+            &mut out, 20_000, covered, &revisions, records, 0, &[9; 16], 7,
+        )?;
         assert_eq!(bytes as usize, out.len());
         let t = DayTables::parse(&out, out.len() as u64)?.unwrap();
         assert_eq!(t.chunks.len(), chunks as usize);
@@ -913,8 +1231,8 @@ mod tests {
             bad[at] ^= 0x40;
             assert!(DayTables::parse(&bad, len).is_err(), "byte {at}");
         }
-        // Another version (1: before store ids).
-        for other in [1u32, 9] {
+        // Another version (1: before store ids, 2: before epochs).
+        for other in [1u32, 2, 9] {
             let mut v = out.clone();
             let at = out.len() - 16;
             v[at..at + 4].copy_from_slice(&other.to_le_bytes());
@@ -958,6 +1276,7 @@ mod tests {
         h.extend_from_slice(&wallets.to_le_bytes());
         h.extend_from_slice(&table.to_le_bytes());
         h.extend_from_slice(&[9; 16]);
+        h.extend_from_slice(&7u64.to_le_bytes());
         h
     }
 
@@ -1163,17 +1482,17 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let d = dir.path();
         // No `days/`: no index, nothing to lock, nothing created.
-        assert!(lock_days(d)?.is_none());
-        invalidate(d, 480_000);
+        assert!(lock_days(d, false)?.is_none());
+        assert_eq!(invalidate(d, 480_000), Invalidation::Removed);
         assert!(!d.join(DIR).exists());
         let p = path(d, 20_000);
         fs::create_dir_all(p.parent().unwrap())?;
         fs::write(&p, b"index")?;
-        let held = lock_days(d)?.unwrap();
+        let held = lock_days(d, false)?.unwrap();
         let done = std::sync::atomic::AtomicBool::new(false);
         std::thread::scope(|s| {
             s.spawn(|| {
-                invalidate(d, 20_000 * 24 + 5);
+                assert_eq!(invalidate(d, 20_000 * 24 + 5), Invalidation::Removed);
                 done.store(true, std::sync::atomic::Ordering::SeqCst);
             });
             std::thread::sleep(std::time::Duration::from_millis(200));
@@ -1199,6 +1518,174 @@ mod tests {
         sweep_temps(ddir);
         assert!(!old.exists() && fresh.exists());
         assert!(d.join(DIR).join(LOCK).exists(), "the lock file stays");
+        Ok(())
+    }
+
+    /// A store's `meta` (id `[9; 16]`, no epoch row) and an index of day
+    /// 20 000 covering hour 0 at `row`'s revision, epoch `epoch`.
+    fn store_with_index(d: &Path, epoch: u64) -> Result<(Connection, HourRow)> {
+        let db = Connection::open(d.join("index.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO meta VALUES('store_id', '09090909090909090909090909090909');",
+        )?;
+        let row = store_with_index_row();
+        let mut revisions = [[0u8; 32]; 24];
+        revisions[0] = row.revision();
+        let p = path(d, 20_000);
+        fs::create_dir_all(p.parent().unwrap())?;
+        let mut out = Vec::new();
+        write(
+            &mut out,
+            20_000,
+            1,
+            &revisions,
+            &[(5, 1)],
+            0,
+            &[9; 16],
+            epoch,
+        )?;
+        fs::write(&p, out)?;
+        Ok((db, row))
+    }
+
+    #[test]
+    fn an_index_is_current_only_for_its_store_and_epoch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, row) = store_with_index(d, 0)?;
+        let rows = vec![(0usize, row.clone())];
+        assert_eq!(epoch(&db), Some(0), "no row: epoch 0");
+        assert!(is_current(d, &db, 20_000, &rows));
+        // Another hour revision, or another hour stored: not current.
+        let mut other = row.clone();
+        other.receipt = "repaired".into();
+        assert!(!is_current(d, &db, 20_000, &[(0, other)]));
+        assert!(!is_current(
+            d,
+            &db,
+            20_000,
+            &[(0, row.clone()), (1, row.clone())]
+        ));
+        // Another store id (a store rebuilt from the same archives).
+        db.execute(
+            "UPDATE meta SET value='00112233445566778899aabbccddeeff' WHERE key='store_id'",
+            [],
+        )?;
+        assert!(!is_current(d, &db, 20_000, &rows), "another store");
+        db.execute(
+            "UPDATE meta SET value='09090909090909090909090909090909' WHERE key='store_id'",
+            [],
+        )?;
+        assert!(is_current(d, &db, 20_000, &rows));
+        // The epoch bumped (a writer that could not remove an index).
+        bump_epoch(&db)?;
+        assert_eq!(epoch(&db), Some(1));
+        assert!(!is_current(d, &db, 20_000, &rows), "older epoch");
+        bump_epoch(&db)?;
+        assert_eq!(epoch(&db), Some(2));
+        // An unreadable epoch: nothing is current.
+        db.execute("UPDATE meta SET value='x' WHERE key=?1", [EPOCH_KEY])?;
+        assert_eq!(epoch(&db), None);
+        assert!(!is_current(d, &db, 20_000, &rows));
+        Ok(())
+    }
+
+    /// Whether this process ignores permissions (root): the failure cases
+    /// below cannot be made then.
+    fn ignores_permissions(d: &Path) -> bool {
+        let probe = d.join("perm-probe");
+        fs::create_dir(&probe).unwrap();
+        fs::set_permissions(&probe, std::os::unix::fs::PermissionsExt::from_mode(0o555)).unwrap();
+        let ignored = fs::write(probe.join("x"), b"").is_ok();
+        fs::set_permissions(&probe, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(&probe).unwrap();
+        ignored
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_removed_is_reported_untrusted_and_never_replaced_around()
+    -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        if ignores_permissions(d) {
+            eprintln!("SKIP: permissions are not enforced for this user (root?)");
+            return Ok(());
+        }
+        let (db, _) = store_with_index(d, 0)?;
+        let p = path(d, 20_000);
+        let ddir = p.parent().unwrap().to_owned();
+        // The lock file exists, then the day directory is read-only (a
+        // `build-wallet-days` of another user).
+        drop(lock_days(d, false)?.unwrap());
+        fs::set_permissions(&ddir, fs::Permissions::from_mode(0o555))?;
+        let inv = invalidate(d, 20_000 * 24 + 3);
+        assert_eq!(inv, Invalidation::Untrusted);
+        assert!(p.exists(), "still there");
+        // The writer's commit bumps the epoch: the index is no longer current.
+        let rows = vec![(0usize, store_with_index_row())];
+        let t = db.unchecked_transaction()?;
+        inv.commit_with(&t)?;
+        t.commit()?;
+        assert_eq!(epoch(&db), Some(1));
+        assert!(!is_current(d, &db, 20_000, &rows));
+        // A day without an index in a read-only directory: nothing to remove.
+        assert_eq!(invalidate(d, 20_001 * 24), Invalidation::Removed);
+        // `replace_hour_file` refuses before its rename.
+        let hdir = d.join("hours").join("h");
+        fs::create_dir_all(&hdir)?;
+        let (from, to) = (hdir.join("new.t2"), hdir.join("wallets.t2"));
+        fs::write(&from, b"new")?;
+        fs::write(&to, b"old")?;
+        let e = replace_hour_file(d, 20_000 * 24 + 3, &from, &to).unwrap_err();
+        assert!(
+            format!("{e:#}").contains("cannot remove the wallet day index"),
+            "{e:#}"
+        );
+        assert_eq!(fs::read(&to)?, b"old");
+        assert!(from.exists());
+        fs::set_permissions(&ddir, fs::Permissions::from_mode(0o755))?;
+        // A lock that cannot be taken (no `days/` access at all): untrusted too.
+        fs::set_permissions(d.join(DIR), fs::Permissions::from_mode(0o000))?;
+        assert_eq!(invalidate(d, 20_000 * 24 + 3), Invalidation::Untrusted);
+        assert!(replace_hour_file(d, 20_000 * 24 + 3, &from, &to).is_err());
+        assert_eq!(fs::read(&to)?, b"old");
+        fs::set_permissions(d.join(DIR), fs::Permissions::from_mode(0o755))?;
+        // Writable again: removed, and the file installed.
+        replace_hour_file(d, 20_000 * 24 + 3, &from, &to)?;
+        assert!(!p.exists() && fs::read(&to)? == b"new");
+        Ok(())
+    }
+
+    fn store_with_index_row() -> HourRow {
+        HourRow {
+            name: hour_name(20_000 * 24 * 3_600_000),
+            rows: 10,
+            blocks: 2,
+            data_bytes: 1,
+            sig_bytes: 0,
+            receipt: "r".into(),
+            blocks_file: "blocks.t2".into(),
+        }
+    }
+
+    #[test]
+    fn replace_hour_file_makes_days_so_that_it_is_always_locked() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let hdir = d.join("hours").join("h");
+        fs::create_dir_all(&hdir)?;
+        let (from, to) = (hdir.join("new.t2"), hdir.join("wallets.t2"));
+        fs::write(&from, b"new")?;
+        assert!(!d.join(DIR).exists());
+        replace_hour_file(d, 20_000 * 24, &from, &to)?;
+        assert!(d.join(DIR).join(LOCK).exists(), "days/ and its lock made");
+        assert_eq!(fs::read(&to)?, b"new");
+        // A lock file this user cannot write still locks (opened read-only).
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(d.join(DIR).join(LOCK), fs::Permissions::from_mode(0o444))?;
+        assert!(lock_days(d, false)?.is_some());
         Ok(())
     }
 

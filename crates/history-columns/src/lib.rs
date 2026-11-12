@@ -61,6 +61,21 @@ pub mod testing {
     pub fn inline_day_hints(on: bool) {
         crate::days::inline_hints(on);
     }
+
+    /// The per-day wallet indexes' hints served on the reading thread
+    /// without reading anything ahead: a probe still records the file, but
+    /// no hint ever brings its bytes into the page cache. A read then uses
+    /// an index only if its bytes were cached otherwise (never by a
+    /// blocking read of its own). For the calling thread.
+    pub fn day_hints_without_read_ahead(on: bool) {
+        crate::days::no_read_ahead(on);
+    }
+
+    /// `(jobs, bytes)` of the per-day wallet index hints the calling thread
+    /// sent so far (one job per day's index).
+    pub fn day_hints() -> (u64, u64) {
+        crate::days::hinted()
+    }
 }
 
 pub use ahead::ReadAhead;

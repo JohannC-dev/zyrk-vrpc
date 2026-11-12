@@ -1054,9 +1054,12 @@ fn append_hour(
     }
     // The hour's files are in place: a day index built before them no longer
     // describes this hour for certain (its revision may not change). One
-    // `unlink` of a file that exists only for a complete day.
-    token_history::wallet_day_index::invalidate(dir, hour);
+    // `unlink` of a file that exists only for a complete day; when it fails,
+    // every day index is made untrusted by this very commit (the store's
+    // day index epoch), the error logged.
+    let days = token_history::wallet_day_index::invalidate(dir, hour);
     let t = db.unchecked_transaction()?;
+    days.commit_with(&t)?;
     t.execute(
         HOURS_INSERT,
         params![
@@ -2389,12 +2392,18 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
         }
         t.execute("DELETE FROM blocks WHERE hour=?1", [hour])?;
         t.execute("DELETE FROM hours WHERE hour=?1", [hour])?;
+        // The day's index removed before the rows go, or, when it cannot
+        // be, every index made untrusted by this commit.
+        token_history::wallet_day_index::invalidate(dir, hour).commit_with(&t)?;
     }
     t.commit()?;
     for name in names {
         let hour = hour_id(name)?;
         delete_token_hour(&db, hour.div_euclid(24), hour.rem_euclid(24))?;
-        token_history::wallet_day_index::invalidate(dir, hour);
+        // Again once the rows are gone (an index a builder published in
+        // between covers an hour no longer stored: harmless, tidied). The
+        // hour's next seal removes the index or bumps the epoch itself.
+        let _ = token_history::wallet_day_index::invalidate(dir, hour);
         remove_hour_dir(&dir.join("hours").join(name))?;
         token_history::order::remove_order(dir, name);
     }
@@ -2751,7 +2760,10 @@ mod storage_v2_tests {
             )?;
         }
         let mut seen = maintenance::DaysSeen::default();
-        let step = |seen: &mut maintenance::DaysSeen| maintenance::wallet_days_step(d, &db, seen);
+        let publisher = days::Publisher::spawn()?;
+        let step = |seen: &mut maintenance::DaysSeen| {
+            maintenance::wallet_days_step(d, &db, seen, &publisher)
+        };
         // The collector's thread builds the complete day only; then nothing to do.
         let mut background = maintenance::WalletDays::default();
         assert!(background.start(d));

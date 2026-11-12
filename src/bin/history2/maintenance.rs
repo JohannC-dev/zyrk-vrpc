@@ -903,7 +903,15 @@ fn index_ino(dir: &Path, day: i64) -> Option<u64> {
 /// current is built, from its hours' `wallets.t2` directories. Returns
 /// whether one was built or tried. A day already checked for the same
 /// revisions, with the same index file, is not opened again.
-pub fn wallet_days_step(dir: &Path, db: &Connection, seen: &mut DaysSeen) -> Result<bool> {
+///
+/// The locked step of a build (last check and rename, under the days lock a
+/// seal may wait for) runs on `publisher`, at normal priority.
+pub fn wallet_days_step(
+    dir: &Path,
+    db: &Connection,
+    seen: &mut DaysSeen,
+    publisher: &wallet_days::Publisher,
+) -> Result<bool> {
     let now = now_ms();
     for day in complete_days(db)? {
         let rows = wallet_days::day_rows(db, day)?;
@@ -923,7 +931,7 @@ pub fn wallet_days_step(dir: &Path, db: &Connection, seen: &mut DaysSeen) -> Res
             continue;
         }
         let t0 = Instant::now();
-        let built = wallet_days::build(dir, db, day, false);
+        let built = wallet_days::build_on(dir, db, day, false, publisher);
         let ino = index_ino(dir, day);
         match built {
             Ok(Ok(b)) => {
@@ -964,6 +972,9 @@ pub fn wallet_days_step(dir: &Path, db: &Connection, seen: &mut DaysSeen) -> Res
 /// The collector's per-day wallet indexes, one [`wallet_days_step`] at a
 /// time on a thread of its own (lowered CPU and I/O priority, own index
 /// connection), like [`Background`]: started when none runs, never waited for.
+/// The lowered thread never holds the days lock: its locked step runs on a
+/// [`wallet_days::Publisher`] spawned before the priority is lowered
+/// (an unprivileged thread cannot raise its priority back).
 #[derive(Default)]
 pub struct WalletDays {
     running: Option<std::thread::JoinHandle<DaysSeen>>,
@@ -985,14 +996,17 @@ impl WalletDays {
         let mut seen = std::mem::take(&mut self.seen);
         let dir = dir.to_owned();
         self.running = Some(std::thread::spawn(move || {
+            // At the collector's priority, before this thread lowers its own.
+            let publisher = wallet_days::Publisher::spawn();
             lower_priority();
             let step = (|| -> Result<bool> {
+                let publisher = publisher?;
                 let db = Connection::open_with_flags(
                     dir.join("index.sqlite"),
                     OpenFlags::SQLITE_OPEN_READ_ONLY,
                 )?;
                 db.busy_timeout(std::time::Duration::from_secs(60))?;
-                wallet_days_step(&dir, &db, &mut seen)
+                wallet_days_step(&dir, &db, &mut seen, &publisher)
             })();
             if let Err(error) = step {
                 eprintln!("{}", json!({"wallet_days_error":format!("{error:#}")}));
@@ -1017,8 +1031,14 @@ impl WalletDays {
 /// only days whose 24 hours are stored, each with a current `wallets.t2`;
 /// `--partial` (measurements only) also indexes the hours of an incomplete
 /// day, flagged as partial in the file.
+///
+/// Run as the store's owner (the collector's user) or as root (what it
+/// creates under `days/` is then given to that owner); any other user is
+/// refused ([`wallet_days::check_user`]): the collector must be able to
+/// remove and replace every index.
 pub fn build_wallet_days(dir: &Path, a: &Args) -> Result<()> {
     let started = Instant::now();
+    wallet_days::check_user(dir)?;
     let workers: usize = a.num("--workers", 2)?;
     ensure!((1..=16).contains(&workers), "--workers must be in 1..=16");
     let force = a.0.iter().any(|x| x == "--force");
@@ -1043,6 +1063,13 @@ pub fn build_wallet_days(dir: &Path, a: &Args) -> Result<()> {
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
+                let publisher = match wallet_days::Publisher::spawn() {
+                    Ok(p) => p,
+                    Err(e) => {
+                        results.lock().unwrap().push((0, Err(anyhow::Error::from(e))));
+                        return;
+                    }
+                };
                 lower_priority();
                 let db = match Connection::open_with_flags(
                     dir.join("index.sqlite"),
@@ -1064,7 +1091,7 @@ pub fn build_wallet_days(dir: &Path, a: &Args) -> Result<()> {
                                 return Ok(None);
                             }
                         }
-                        Ok(Some(wallet_days::build(dir, &db, day, partial)?))
+                        Ok(Some(wallet_days::build_on(dir, &db, day, partial, &publisher)?))
                     })();
                     if let Ok(Some(Ok(b))) = &r {
                         eprintln!(

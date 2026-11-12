@@ -241,8 +241,10 @@ pub fn hour_dir(dir: &Path, hour: i64) -> std::path::PathBuf {
 }
 
 /// `remove-hours` of `hour`, then a new seal of it from the same hour of
-/// store `src` (same ids), in the writers' real order: rows, invalidation
-/// of the day's wallet index, files; then files, invalidation, rows. With
+/// store `src` (same ids), in the writers' real order: rows removed with
+/// the invalidation of the day's wallet index (the epoch bumped in that
+/// commit when it could not be removed), invalidation again, files; then
+/// files, invalidation, rows (epoch bumped with them if needed). With
 /// `receipt`, the new `hours` row gets it (another revision); without
 /// `invalidate`, the day's index is left alone (a writer that forgot it:
 /// only the revision check of the readers then protects them).
@@ -253,9 +255,12 @@ pub fn reseal_from(
     invalidate: bool,
     receipt: Option<&str>,
 ) -> Result<()> {
+    use token_history::wallet_day_index::{Invalidation, invalidate as wallet_days_remove};
     let wallet_days_invalidate = |d: &Path, h: i64| {
         if invalidate {
-            token_history::wallet_day_index::invalidate(d, h);
+            wallet_days_remove(d, h)
+        } else {
+            Invalidation::Removed
         }
     };
     let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24));
@@ -264,9 +269,10 @@ pub fn reseal_from(
     let t = db.unchecked_transaction()?;
     t.execute("DELETE FROM blocks WHERE hour=?1", [hour])?;
     t.execute("DELETE FROM hours WHERE hour=?1", [hour])?;
+    wallet_days_invalidate(dir, hour).commit_with(&t)?;
     t.commit()?;
     db.execute("DELETE FROM token_days WHERE day=?1 AND hod=?2", [day, hod])?;
-    wallet_days_invalidate(dir, hour);
+    let _ = wallet_days_invalidate(dir, hour);
     std::fs::remove_dir_all(hour_dir(dir, hour))?;
     // The seal: files first (new inodes), in place before the rows.
     let to = hour_dir(dir, hour);
@@ -286,7 +292,7 @@ pub fn reseal_from(
             params![mint, day, hod, b, c],
         )?;
     }
-    wallet_days_invalidate(dir, hour);
+    let days = wallet_days_invalidate(dir, hour);
     let row: (String, i64, i64, i64, i64, String) = s.query_row(
         "SELECT name,rows,blocks,data_bytes,sig_bytes,receipt FROM hours WHERE hour=?1",
         [hour],
@@ -308,6 +314,7 @@ pub fn reseal_from(
         })?
         .collect::<Result<_, _>>()?;
     let t = db.unchecked_transaction()?;
+    days.commit_with(&t)?;
     t.execute(
         token_history::thp2::HOURS_INSERT,
         params![
