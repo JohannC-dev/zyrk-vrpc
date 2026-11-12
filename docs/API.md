@@ -59,6 +59,17 @@ le wallet est `trader`, sans déduplication par token.
   recommencée si l'heure source a été réparée entre deux pages.
 * `min`, `max` : décimaux dans l'unité choisie. Tri volume décroissant puis mint.
 * Champs : `volume`, `buyVolume`, `sellVolume`, `buys`, `sells`.
+* Coût : une fenêtre de moins d'un jour lit, dans les jours qu'elle touche,
+  les lignes des heures de la fenêtre et de l'heure de chaque côté (plus les
+  lignes « journée entière » d'avant l'index version 1) ; une fenêtre d'un jour
+  ou plus lit toutes les lignes de ses jours. Les clés viennent de l'index par
+  jour, les lignes sont lues par lots de 2048 dans l'ordre des clés, leurs
+  pages lues à l'avance en parallèle (un lot pendant que le précédent est
+  traité). `429 query_work_limit` au-delà de 5 s de travail du serveur, sans
+  compter l'attente de ces lectures anticipées (bornées à 1 Gio par requête),
+  ou de 10 s en tout : la même fenêtre répond à froid comme à chaud. Mesuré
+  (disque simulé à 0,7 ms par lecture, données de 2,2 fois la production par
+  jour) : 1 h ≈ 1 s, une journée ≈ 3–4 s à froid.
 
 ## Cumul depuis création
 

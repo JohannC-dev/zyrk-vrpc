@@ -6,8 +6,9 @@
 //! their first hours overlaps, without decoding or keeping anything:
 //!
 //! 1. the `keys` B-tree pages that the id lookups of all of them visit, read
-//!    level by level, each level in one overlapped batch (`btree.rs`, through
-//!    the read queue: its depth and fairness apply);
+//!    level by level, each level in one overlapped batch
+//!    (`token_history::btree`, through the read queue: its depth and
+//!    fairness apply);
 //! 2. then (ids now found in the page cache) the pages of the tokens'
 //!    postings rows, the same way;
 //! 3. then (postings now cached) the `blocks` B-tree pages of the blocks of
@@ -29,7 +30,7 @@
 //! once it has spent [`CPU_BUDGET_NS`] of CPU time of the calling thread
 //! (asked between steps: before each [`btree::CHUNK`] pages of a walk, each
 //! token's postings, each step's queries), and hints what it planned so far.
-use crate::{ColumnsReader, Conn, HOUR, btree, sealed};
+use crate::{ColumnsReader, Conn, HOUR, sealed};
 use funrun_proto::columns::{ReadRequest, Scope};
 use rusqlite::OptionalExtension;
 use std::{
@@ -40,6 +41,7 @@ use std::{
     },
     thread::ThreadId,
 };
+use token_history::btree;
 use token_history::read_queue::{HintWork, Queue};
 
 /// Requests hinted at most by one call (the sandbox cuts its batches there too).

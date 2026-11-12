@@ -1,3 +1,4 @@
+pub mod btree;
 pub mod decode;
 pub mod history;
 pub mod ingestion;

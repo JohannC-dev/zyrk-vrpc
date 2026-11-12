@@ -147,7 +147,7 @@ impl Tree {
     /// Reads the `blocks` pages that lookups of `(hour, id)` keys visit (a
     /// hint: errors ignored).
     fn prefetch(&self, index: &File, keys: &[(i64, i64)]) {
-        let _ = crate::btree::prefetch(index, self.page_size, self.root, keys);
+        let _ = token_history::btree::prefetch(index, self.page_size, self.root, keys);
     }
 }
 

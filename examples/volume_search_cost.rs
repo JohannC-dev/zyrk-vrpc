@@ -13,10 +13,12 @@
 //!   ... -- bench DIR SINCE UNTIL [k=v...]
 //!     One search (a fresh snapshot): status, ms, work counters, SQLite
 //!     page reads (cache misses of the connection), items; JSON line.
-//!   ... -- diff DIR SEED WINDOWS
+//!   ... -- diff DIR SEED WINDOWS [SMALL_PAGES]
 //!     Random windows (1 minute to 24 h, aligned or not, min/max, quotes,
-//!     limits 1/2/100/1000), every page by its cursor: one JSON line per
+//!     limits 1/2/100/1000), pages followed by their cursor (every page at
+//!     limit 1000, SMALL_PAGES (25) at most otherwise): one JSON line per
 //!     page (request and full response). Run with two builds and compare.
+//!     `DIFF_SINCE`, `DIFF_UNTIL` (seconds) narrow where windows are drawn.
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -33,14 +35,22 @@ use token_history::{
 };
 
 type HourRows = BTreeMap<i64, Vec<(u32, Vec<u8>, Vec<u8>)>>;
+/// Rows of one copy, by hour: (mint, hod, blocks, curves).
+type CopyRows<'a> = BTreeMap<i64, Vec<(u32, i64, &'a [u8], &'a [u8])>>;
 
 fn put(out: &mut Vec<u8>, n: u64) {
     packed2::uint(out, n as u128)
 }
 
 /// Each whole-day row of `db` cut by hour: hour → (mint, blocks, curves).
+/// Entries of hours absent from `hours` are left out (and minutes more than
+/// an hour away from the hours kept).
 fn cut_by_hour(db: &Connection, legacy: &HashSet<i64>) -> Result<(HourRows, HourRows)> {
     let (mut hourly, mut whole) = (HourRows::new(), HourRows::new());
+    let published: HashSet<i64> = db
+        .prepare("SELECT hour FROM hours")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
     let mut st = db.prepare("SELECT mint,day,hod,blocks,curves FROM token_days ORDER BY mint")?;
     let mut q = st.query([])?;
     while let Some(r) = q.next()? {
@@ -48,21 +58,29 @@ fn cut_by_hour(db: &Connection, legacy: &HashSet<i64>) -> Result<(HourRows, Hour
         let (blocks, curves): (Vec<u8>, Vec<u8>) = (r.get(3)?, r.get(4)?);
         if hod >= 0 || legacy.contains(&day) {
             // Kept as is, inserted with the day's last hour.
-            let at = if hod >= 0 { day * 24 + hod } else { day * 24 + 23 };
+            let at = if hod >= 0 {
+                day * 24 + hod
+            } else {
+                day * 24 + 23
+            };
             let rows = if hod >= 0 { &mut hourly } else { &mut whole };
-            rows.entry(at)
-                .or_default()
-                .push((mint, blocks, curves));
+            rows.entry(at).or_default().push((mint, blocks, curves));
             continue;
         }
         let mut by_hod: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
         for e in parse_entries(&blocks, 4)? {
+            if !published.contains(&(day * 24 + e[0] as i64)) {
+                continue;
+            }
             let b = by_hod.entry(e[0]).or_default();
             for x in &e {
                 put(b, *x);
             }
         }
         let hods: Vec<u64> = by_hod.keys().copied().collect();
+        if hods.is_empty() {
+            continue;
+        }
         let c = Curves::decode(&curves)?;
         let mut parts: BTreeMap<u64, Curves> = BTreeMap::new();
         for (k, s) in &c.series {
@@ -73,6 +91,9 @@ fn cut_by_hour(db: &Connection, legacy: &HashSet<i64>) -> Result<(HourRows, Hour
                     .iter()
                     .min_by_key(|&&h| (h as i64 - want as i64).abs())
                     .context("row without blocks")?;
+                if (m as i64 / 60 - (day * 24 + h as i64)).abs() > 1 {
+                    continue;
+                }
                 let p = parts.entry(h).or_default();
                 let ser = p.series.entry(k.clone()).or_insert_with(|| {
                     let mut x = s.clone();
@@ -111,7 +132,10 @@ fn hourly(src: &Path, dst: &Path, filler: i64, legacy: &[i64]) -> Result<()> {
     anyhow::ensure!(status.success(), "cp");
     let db = Connection::open(&index)?;
     db.execute_batch("PRAGMA cache_size=-524288; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF")?;
-    anyhow::ensure!(TokenLayout::of(&db)? == TokenLayout::Inline, "a version 1 index");
+    anyhow::ensure!(
+        TokenLayout::of(&db)? == TokenLayout::Inline,
+        "a version 1 index"
+    );
     let legacy: HashSet<i64> = legacy.iter().copied().collect();
     let t = Instant::now();
     let (hourly, whole) = cut_by_hour(&db, &legacy)?;
@@ -149,20 +173,25 @@ fn hourly(src: &Path, dst: &Path, filler: i64, legacy: &[i64]) -> Result<()> {
                 let hour = h.0 - shift;
                 tx.execute(
                     thp2::HOURS_INSERT,
-                    params![hour, thp2::hour_name(hour * 3_600_000), h.2, h.3, h.4, h.5, h.6],
+                    params![
+                        hour,
+                        thp2::hour_name(hour * 3_600_000),
+                        h.2,
+                        h.3,
+                        h.4,
+                        h.5,
+                        h.6
+                    ],
                 )?;
             }
         }
-        let mut st = tx.prepare(
-            "INSERT INTO token_days(mint,day,hod,blocks,curves) VALUES(?1,?2,?3,?4,?5)",
-        )?;
-        let mut all: BTreeMap<i64, Vec<(u32, i64, &[u8], &[u8])>> = BTreeMap::new();
+        let mut st = tx
+            .prepare("INSERT INTO token_days(mint,day,hod,blocks,curves) VALUES(?1,?2,?3,?4,?5)")?;
+        let mut all: CopyRows<'_> = BTreeMap::new();
         for (&hour, rows) in &hourly {
             let h = hour - shift;
             for (m, b, c) in rows {
-                all.entry(h)
-                    .or_default()
-                    .push((*m, h.rem_euclid(24), b, c));
+                all.entry(h).or_default().push((*m, h.rem_euclid(24), b, c));
             }
         }
         for (&hour, rows) in &whole {
@@ -289,17 +318,24 @@ impl Rng {
     }
 }
 
-fn diff(dir: &Path, seed: u64, windows: usize) -> Result<()> {
+fn diff(dir: &Path, seed: u64, windows: usize, small_pages: usize) -> Result<()> {
     let s = Store::snapshot(dir)?;
     let (lo, hi) = query::bounds(&s);
-    let (lo, hi) = (lo / 1000, hi / 1000);
+    // `DIFF_SINCE` / `DIFF_UNTIL` (seconds): windows drawn there instead.
+    let env = |k: &str, d: i64| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let (lo, hi) = (env("DIFF_SINCE", lo / 1000), env("DIFF_UNTIL", hi / 1000));
     let mut rng = Rng(seed.max(1));
     let quotes = [
         None,
         Some("So11111111111111111111111111111111111111112"),
         Some("EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"),
     ];
-    let mut pages = 0;
+    let (mut pages, mut capped) = (0, 0);
     for w in 0..windows {
         let len = match rng.below(6) {
             0 => 60 * (1 + rng.below(59)),
@@ -326,9 +362,12 @@ fn diff(dir: &Path, seed: u64, windows: usize) -> Result<()> {
         if let Some(q) = quotes[rng.below(3) as usize] {
             p.insert("quote".into(), q.into());
         }
-        match rng.below(4) {
+        match rng.below(5) {
             0 => {
-                p.insert("min".into(), ["0.5", "10", "0.000001"][rng.below(3) as usize].into());
+                p.insert(
+                    "min".into(),
+                    ["0.5", "10", "0.000001", "100"][rng.below(4) as usize].into(),
+                );
             }
             1 => {
                 p.insert("max".into(), ["1", "100"][rng.below(2) as usize].into());
@@ -336,6 +375,12 @@ fn diff(dir: &Path, seed: u64, windows: usize) -> Result<()> {
             2 => {
                 p.insert("min".into(), "0.01".into());
                 p.insert("max".into(), "50".into());
+            }
+            3 => {
+                p.insert(
+                    "min".into(),
+                    ["25", "200", "1000"][rng.below(3) as usize].into(),
+                );
             }
             _ => {}
         }
@@ -347,18 +392,71 @@ fn diff(dir: &Path, seed: u64, windows: usize) -> Result<()> {
             let out = run(&s, &p);
             pages += 1;
             let req: BTreeMap<_, _> = p.iter().collect();
-            println!("{}", json!({"window":w,"page":page,"request":req,"response":out}));
+            println!(
+                "{}",
+                json!({"window":w,"page":page,"request":req,"response":out})
+            );
             match out["body"]["nextCursor"].as_str() {
-                Some(c) if page < 10_000 => {
+                // Every page at limit 1000; at most `small_pages` otherwise.
+                Some(c) if lim == 1000 || page + 1 < small_pages => {
                     p.insert("cursor".into(), c.into());
                     page += 1;
                 }
-                Some(_) => bail!("too many pages"),
+                Some(_) => {
+                    capped += 1;
+                    break;
+                }
                 None => break,
             }
         }
     }
-    eprintln!("{windows} windows, {pages} pages");
+    eprintln!("{windows} windows, {pages} pages, {capped} windows stopped at {small_pages} pages");
+    Ok(())
+}
+
+/// CPU of decoding the curves of a day: whole decode, zstd alone, zstd with
+/// one reused context.
+fn decode_cost(dir: &Path, day: i64) -> Result<()> {
+    let db = Connection::open_with_flags(
+        dir.join("index.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let layout = TokenLayout::of(&db)?;
+    let blobs: Vec<Vec<u8>> = db
+        .prepare(&format!(
+            "SELECT curves FROM {} WHERE day=?1",
+            layout.rows()
+        ))?
+        .query_map([day], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let t = Instant::now();
+    let mut n = 0usize;
+    for b in &blobs {
+        n += Curves::decode(b)?.series.len();
+    }
+    let full = t.elapsed();
+    let t = Instant::now();
+    for b in &blobs {
+        n += zstd::stream::decode_all(b.as_slice())?.len();
+    }
+    let z = t.elapsed();
+    let t = Instant::now();
+    let mut ctx = zstd::zstd_safe::DCtx::create();
+    let mut out = Vec::new();
+    for b in &blobs {
+        out.clear();
+        let mut d = zstd::stream::read::Decoder::with_context(b.as_slice(), &mut ctx);
+        std::io::Read::read_to_end(&mut d, &mut out)?;
+        n += out.len();
+    }
+    let zc = t.elapsed();
+    println!(
+        "{} blobs: decode {:?}, zstd {:?}, zstd+ctx {:?} ({n})",
+        blobs.len(),
+        full,
+        z,
+        zc
+    );
     Ok(())
 }
 
@@ -371,12 +469,21 @@ fn main() -> Result<()> {
             path(2)?,
             path(3)?,
             num(4)?,
-            &a[5..].iter().map(|d| d.parse()).collect::<Result<Vec<i64>, _>>()?,
+            &a[5..]
+                .iter()
+                .map(|d| d.parse())
+                .collect::<Result<Vec<i64>, _>>()?,
         ),
         Some("split") => split(path(2)?, a.get(3).map_or(Ok(u64::MAX), |v| v.parse())?),
         Some("stats") => stats(path(2)?),
+        Some("decode") => decode_cost(path(2)?, num(3)?),
         Some("bench") => bench(path(2)?, num(3)?, num(4)?, &a[5..]),
-        Some("diff") => diff(path(2)?, num(3)? as u64, num(4)? as usize),
+        Some("diff") => diff(
+            path(2)?,
+            num(3)? as u64,
+            num(4)? as usize,
+            a.get(5).map_or(Ok(25), |v| v.parse())?,
+        ),
         _ => bail!("usage: see the file's header"),
     }
 }
