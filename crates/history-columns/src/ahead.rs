@@ -343,14 +343,8 @@ pub(crate) fn send(
             .token_hours_after(c.version, id, hour, end)
             .take(limits.hours)
         {
-            let mut ranges: Vec<(u64, u64)> = blocks.iter().map(|b| (b.offset, b.length)).collect();
-            let w = if t.with_signatures { width } else { 0 };
-            let sigs: Vec<(u64, u64)> = blocks
-                .iter()
-                .filter(|_| w > 0)
-                .map(|b| (b.row_start as u64 * w as u64, b.rows as u64 * w as u64))
-                .collect();
-            let size: u64 = ranges.iter().chain(&sigs).map(|r| r.1).sum();
+            let w = (if t.with_signatures { width } else { 0 }) as u64;
+            let size: u64 = blocks.iter().map(|b| b.length + b.rows as u64 * w).sum();
             // An hour larger than the bytes allowed alone, the next one: its
             // first bytes (what its read waits on first).
             let cut = bytes == 0 && size > limits.bytes;
@@ -364,8 +358,14 @@ pub(crate) fn send(
                 }
                 continue;
             }
+            // Ranges only of an hour not sent yet.
+            let mut ranges: Vec<(u64, u64)> = blocks.iter().map(|b| (b.offset, b.length)).collect();
+            let mut sigs: Vec<(u64, u64)> = blocks
+                .iter()
+                .filter(|_| w > 0)
+                .map(|b| (b.row_start as u64 * w, b.rows as u64 * w))
+                .collect();
             merge(&mut ranges);
-            let mut sigs = sigs;
             merge(&mut sigs);
             if cut {
                 let mut left = limits.bytes;
