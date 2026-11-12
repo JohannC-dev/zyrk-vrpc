@@ -1086,10 +1086,15 @@ pub fn invalidate(dir: &Path, hour: i64) -> Invalidation {
     drop(lock);
     match removed {
         Ok(()) => {
-            if let Some(d) = p.parent() {
-                crate::thp2::sync_dir(d).ok();
+            // Not durable until its directory is synced: after a power loss
+            // the index could come back, stamped with the current epoch.
+            match sync_removed(&p) {
+                Ok(()) => Invalidation::Removed,
+                Err(e) => {
+                    log_invalidate_error(&p, "sync the directory after removing", &e);
+                    Invalidation::Untrusted
+                }
             }
-            Invalidation::Removed
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Invalidation::Removed,
         Err(e) => {
@@ -1097,6 +1102,21 @@ pub fn invalidate(dir: &Path, hour: i64) -> Invalidation {
             Invalidation::Untrusted
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the sync of a removed index's directory fails.
+    static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Syncs the directory of the removed index `p`: its removal durable.
+fn sync_removed(p: &Path) -> Result<()> {
+    #[cfg(test)]
+    if FAIL_SYNC.with(|c| c.get()) {
+        bail!("sync {} failed (test)", p.display());
+    }
+    crate::thp2::sync_dir(p.parent().context("index without directory")?)
 }
 
 /// Installs `from` as `to` (a file of a published `hour`, `wallets.t2`),
@@ -1116,24 +1136,26 @@ pub fn replace_hour_file(dir: &Path, hour: i64, from: &Path, to: &Path) -> Resul
             )
         })?
         .context("days/ removed while being locked")?;
-    let removed = match fs::remove_file(&p) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => {
-            return Err(anyhow::Error::from(e).context(format!(
-                "cannot remove the wallet day index {} before replacing {}: {}",
-                p.display(),
-                to.display(),
-                REMEDY.split(". Meanwhile").next().unwrap_or(REMEDY)
-            )));
-        }
+    let cannot = |e: anyhow::Error, what: &str| {
+        e.context(format!(
+            "cannot {what} the wallet day index {} before replacing {}: {}",
+            p.display(),
+            to.display(),
+            REMEDY.split(". Meanwhile").next().unwrap_or(REMEDY)
+        ))
     };
+    match fs::remove_file(&p) {
+        // The removal durable before the new file is in place (no epoch to
+        // bump here: after a power loss the index must not come back beside
+        // the new file). Only when an index was there: one fsync under the
+        // lock, for a maintenance rewrite of an indexed day.
+        Ok(()) => sync_removed(&p).map_err(|e| cannot(e, "make durable the removal of"))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(cannot(e.into(), "remove")),
+    }
     fs::rename(from, to)?;
     drop(lock);
     crate::thp2::sync_dir(to.parent().context("rename target without directory")?)?;
-    if removed && let Some(d) = p.parent() {
-        crate::thp2::sync_dir(d).ok();
-    }
     Ok(())
 }
 
@@ -1648,6 +1670,49 @@ mod tests {
         db.execute_batch(EPOCH_INIT)?;
         assert_eq!(epoch(&db), Some(made));
         assert!(!is_current(d, &db, 20_000, &rows));
+        Ok(())
+    }
+
+    #[test]
+    fn a_removal_not_made_durable_is_untrusted_and_replaces_nothing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, _) = store_with_index(d, E0)?;
+        let p = path(d, 20_000);
+        let bytes = fs::read(&p)?;
+        drop(lock_days(d, false)?.unwrap());
+        // The index is unlinked, but its directory cannot be synced: after
+        // a power loss it could come back with the current epoch.
+        FAIL_SYNC.with(|c| c.set(true));
+        let inv = invalidate(d, 20_000 * 24 + 3);
+        FAIL_SYNC.with(|c| c.set(false));
+        assert_eq!(inv, Invalidation::Untrusted);
+        assert!(!p.exists());
+        let t = db.unchecked_transaction()?;
+        inv.commit_with(&t)?;
+        t.commit()?;
+        assert!(epoch(&db).is_some_and(|e| e != E0));
+        // No index left: nothing to sync, removed.
+        FAIL_SYNC.with(|c| c.set(true));
+        assert_eq!(invalidate(d, 20_000 * 24 + 3), Invalidation::Removed);
+        FAIL_SYNC.with(|c| c.set(false));
+        // `replace_hour_file`: the removal made durable before the rename,
+        // else nothing renamed (the hour keeps its file).
+        fs::write(&p, &bytes)?;
+        let hdir = d.join("hours").join("h");
+        fs::create_dir_all(&hdir)?;
+        let (from, to) = (hdir.join("new.t2"), hdir.join("wallets.t2"));
+        fs::write(&from, b"new")?;
+        fs::write(&to, b"old")?;
+        FAIL_SYNC.with(|c| c.set(true));
+        let e = replace_hour_file(d, 20_000 * 24 + 3, &from, &to);
+        FAIL_SYNC.with(|c| c.set(false));
+        assert!(e.is_err());
+        assert_eq!(fs::read(&to)?, b"old");
+        assert!(from.exists());
+        replace_hour_file(d, 20_000 * 24 + 3, &from, &to)?;
+        assert_eq!(fs::read(&to)?, b"new");
+        assert!(!p.exists());
         Ok(())
     }
 
