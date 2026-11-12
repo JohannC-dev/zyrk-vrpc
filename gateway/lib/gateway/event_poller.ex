@@ -27,7 +27,7 @@ defmodule Gateway.EventPoller do
 
   @impl true
   def handle_info(:poll, %{after: nil} = s) do
-    case Gateway.Rust.get("/internal/v1/events", %{after_seq: 0, limit: 1}) do
+    case events(0, 1) do
       {:ok, 200, %{"headSeq" => head}} when is_integer(head) and head >= 0 ->
         up()
         poll_soon(%{s | after: head, failures: 0}, 0)
@@ -39,7 +39,7 @@ defmodule Gateway.EventPoller do
   end
 
   def handle_info(:poll, s) do
-    case Gateway.Rust.get("/internal/v1/events", %{after_seq: s.after, limit: 1000}) do
+    case events(s.after, 1000) do
       # Volatile THP2 publication: a restart or an exhausted ring requires resync.
       {:ok, 200, %{"gap" => true, "headSeq" => head}}
       when is_integer(head) and head >= 0 ->
@@ -78,6 +78,12 @@ defmodule Gateway.EventPoller do
         down(other)
         poll_soon(%{s | failures: s.failures + 1}, backoff(s.failures))
     end
+  end
+
+  # `market: true`: without it the feed leaves out the pool state of trades,
+  # which `trades:` subscribers receive.
+  defp events(after_seq, limit) do
+    Gateway.Rust.get("/internal/v1/events", %{after_seq: after_seq, limit: limit, market: true})
   end
 
   defp parse_events(items, after_seq) do

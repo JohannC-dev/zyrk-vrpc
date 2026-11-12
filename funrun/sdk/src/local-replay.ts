@@ -165,7 +165,10 @@ function poolEventOf(
   const m = b.market!;
   const flags = m.flags[i]!;
   const reserves = (flags & MarketFlag.reserves) !== 0;
-  const virtual = (flags & MarketFlag.virtualReserves) !== 0;
+  // Each side alone, as the hosted pool events (`batchOf` gives the one-side
+  // bits to older files).
+  const vToken = (flags & MarketFlag.virtualTokenReserve) !== 0;
+  const vQuote = (flags & MarketFlag.virtualQuoteReserve) !== 0;
   const op = operationOf(b, i);
   return {
     ...op,
@@ -176,10 +179,10 @@ function poolEventOf(
     market: {
       tokenReserveRaw: reserves ? m.tokenReserve[i]!.toString() : null,
       quoteReserveRaw: reserves ? m.quoteReserve[i]!.toString() : null,
-      virtualTokenReserveRaw: virtual
+      virtualTokenReserveRaw: vToken
         ? m.virtualTokenReserve[i]!.toString()
         : null,
-      virtualQuoteReserveRaw: virtual
+      virtualQuoteReserveRaw: vQuote
         ? m.virtualQuoteReserve[i]!.toString()
         : null,
       signer: addressAt(b, m.signer[i]),

@@ -165,11 +165,22 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   `order.flags` and `orderFallback`).
 - `withMarket: true` adds `batch.market`: `tokenReserve`/`quoteReserve`
   (BigUint64, raw, pool state **after** the provider row), `virtualTokenReserve`/
-  `virtualQuoteReserve` (pumpfun curve), `poolFeeBps`/`routeFeeBps`/
+  `virtualQuoteReserve`, `poolFeeBps`/`routeFeeBps`/
   `holderRewardsBps`, `creatorFeeRecipient`/`signer` (indexes into `addresses`),
   `priorityFeeRaw` (lamports), `flags` (`MarketFlag`: reserves 1, virtualReserves
-  2, multiOpRow 4, chainBreak 8, chainUnchecked 16, creatorInitialBuy 32,
-  cashback 64, mayhem 128, feeWithoutToken 256, invertedPool 512: PumpSwap pool inverted on-chain, fees in tokens, a buy receives 0.30 % less than tokenRaw), `event` (`MarketEvent`).
+  2 (both virtual sides), multiOpRow 4, chainBreak 8, chainUnchecked 16, creatorInitialBuy 32,
+  cashback 64, mayhem 128, feeWithoutToken 256, invertedPool 512: PumpSwap pool inverted on-chain, fees in tokens, a buy receives 0.30 % less than tokenRaw,
+  virtualTokenReserve 1024, virtualQuoteReserve 2048), `event` (`MarketEvent`).
+  Virtual reserves mean two different things. On pump.fun (bonding curve)
+  they are the curve's total virtual reserves, the ones its constant
+  product uses (they already include the real ones). On PumpSwap they are
+  an amount added to the real reserve: effective quote reserve =
+  `quoteReserve + virtualQuoteReserve` (in operations: `quoteReserveRaw +
+  virtualQuoteReserveRaw`). A PumpSwap trade
+  usually has one side only (pools created by pump.fun: the quote side);
+  each side is set when its own flag is (`virtualTokenReserve`,
+  `virtualQuoteReserve`), else it is 0 (in operations: `null`). Test the side
+  you need, not `virtualReserves`.
   `withEvents: true` (implies `withMarket`) adds pool events as rows with
   `side` 2 (`Side.event`) and `op` 65535: migrate 1 (new pool in `pool`),
   createPool 2, add 3, remove 4, create 5, and fee distributions of the
@@ -178,9 +189,9 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   `tokenRaw` 0, `trader` = the recipient if only one, else -1); wallet reads
   get the tokens the wallet created (not the fees it received). Creator
   fees collected from a creator vault name no token (`feeWithoutToken`) and
-  are in no token read. Pumpfun
-  `quoteAmount` excludes fees; compute execution prices from reserves and
-  `poolFeeBps`.
+  are in no token read. On pump.fun `quoteRaw`/`quoteAmount` excludes fees.
+  On PumpSwap it may or may not include the pool fees: compute execution
+  prices from the reserves and `poolFeeBps`.
 - Provider prices are reported, not validated execution prices. Signatures
   may become unavailable a few hours after the trade.
 - `ctx.data.tokenTotals(mint, {quote?})`: the token's volume since creation

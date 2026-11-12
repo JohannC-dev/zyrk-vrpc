@@ -303,7 +303,12 @@ export const MarketEvent = {
 export const MarketFlag = {
   /** `tokenReserve` and `quoteReserve` are set. */
   reserves: 1,
-  /** `virtualTokenReserve` and `virtualQuoteReserve` are set. */
+  /**
+   * `virtualTokenReserve` and `virtualQuoteReserve` are both set (always
+   * with {@link MarketFlag.virtualTokenReserve} and
+   * {@link MarketFlag.virtualQuoteReserve}). PumpSwap trades usually carry
+   * one side only: test the side you need instead.
+   */
   virtualReserves: 2,
   /**
    * The provider row holds several operations on this pool (e.g. a buy and
@@ -340,6 +345,14 @@ export const MarketFlag = {
    * trader receives 0.30 % less than `tokenRaw`. `chainBreak` accounts for it.
    */
   invertedPool: 512,
+  /** `virtualTokenReserve` is set. */
+  virtualTokenReserve: 1024,
+  /**
+   * `virtualQuoteReserve` is set. On PumpSwap (pools created by pump.fun)
+   * it is added to the real reserve: the effective quote reserve is
+   * `quoteReserve + virtualQuoteReserve`.
+   */
+  virtualQuoteReserve: 2048,
 } as const;
 
 /**
@@ -354,9 +367,12 @@ export interface MarketColumns {
   readonly tokenReserve: BigUint64Array;
   readonly quoteReserve: BigUint64Array;
   /**
-   * Pumpfun: the virtual reserves of the bonding curve, the ones its
-   * constant product uses. Pumpswap: the provider's virtual reserves, when
-   * it gives them.
+   * Pumpfun: the total virtual reserves of the bonding curve, the ones its
+   * constant product uses. Pumpswap: a virtual amount added to the real
+   * reserve (effective quote reserve = `quoteReserve + virtualQuoteReserve`),
+   * usually on one side only. Each side is set when its flag is
+   * ({@link MarketFlag.virtualTokenReserve},
+   * {@link MarketFlag.virtualQuoteReserve}), `0` otherwise.
    */
   readonly virtualTokenReserve: BigUint64Array;
   readonly virtualQuoteReserve: BigUint64Array;

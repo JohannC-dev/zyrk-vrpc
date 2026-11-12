@@ -285,7 +285,7 @@ Coût et mesures : `examples/replay_cost.rs` ; tenue en charge :
 `wss://<PHX_HOST>/v1/stream/websocket?api_key=thk_…&vsn=2.0.0` (Phoenix Channels v2,
 clients officiels `phoenix` JS ou équivalents).
 
-* `trades:<mint>` : événements `trade` (format opération) du token demandé.
+* `trades:<mint>` : événements `trade` (format opération, avec `market`) du token demandé.
   Pas de canal de tous les trades du marché.
 * `signals` : `subscribe {"scope":"token","mint":"…","threshold":"100"}` ou
   `{"scope":"global","threshold":"500"}` → réponse `{id, state}` :

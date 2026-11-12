@@ -6,7 +6,7 @@
 //! and `Scan::market`; the rows it does not cover (a create, a fee
 //! distribution, an event read `with_events`) take `Scan::row` of their
 //! `Row`.
-use super::{Entry, Market, Scan};
+use super::{Entry, Market, Scan, virtual_flags};
 use crate::{
     Target,
     flat::{Flat, Unresolved, Val, Words},
@@ -418,17 +418,16 @@ impl Scan {
                 .map(|b| (a as u64, b as u64)))
         };
         let reserves = pair(x(row::X_TOKENS), x(row::X_QUOTE))?;
-        let virtual_reserves = if ctx.protocol == 0 {
-            pair(x(row::X_V_TOKENS_CURVE), x(row::X_V_QUOTE_CURVE))?
+        let (vt, vq) = if ctx.protocol == 0 {
+            (row::X_V_TOKENS_CURVE, row::X_V_QUOTE_CURVE)
         } else {
-            pair(x(row::X_V_TOKENS_POOL), x(row::X_V_QUOTE_POOL))?
+            (row::X_V_TOKENS_POOL, row::X_V_QUOTE_POOL)
         };
-        let mut flags = 0;
+        let virtual_token = f.raw_units(x(vt), ctx.decimals, w)?.map(|r| r as u64);
+        let virtual_quote = f.raw_units(x(vq), ctx.quote_decimals, w)?.map(|r| r as u64);
+        let mut flags = virtual_flags(virtual_token.is_some(), virtual_quote.is_some());
         if reserves.is_some() {
             flags |= mf::RESERVES;
-        }
-        if virtual_reserves.is_some() {
-            flags |= mf::VIRTUAL_RESERVES;
         }
         if ctx.ops_in_row > 1 {
             flags |= mf::MULTI_OP_ROW;
@@ -451,7 +450,8 @@ impl Scan {
         }
         Ok(Market {
             reserves,
-            virtual_reserves,
+            virtual_token,
+            virtual_quote,
             pool_fee_bps: f.bps(x(row::X_POOL_FEE), w)?,
             route_fee_bps: f.bps(x(row::X_ROUTE_FEE), w)?,
             holder_rewards_bps: f.bps(x(row::X_HOLDER_REWARDS), w)?,
