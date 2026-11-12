@@ -68,6 +68,7 @@ clés sont refusées : retirer `GATEWAY_JWT_PRIVATE_KEY` rebascule en HTTP.
 | `CONVEX_SITE_URL` | gateway | `https://<deployment>.convex.site` |
 | `GATEWAY_JWT_PRIVATE_KEY` | gateway | clé RSA PEM signant les JWT de la gateway (active l'abonnement aux clés) |
 | `GATEWAY_JWKS` | Convex | clé publique correspondante (data URI, `mix gateway.jwks`) |
+| `FUNCTIONS_WAIT_MAX_HELD` (16) / `FUNCTIONS_WAIT_MAX_HELD_PER_ACCOUNT` (4) | gateway (optionnel) | lectures d'exécution retenues (`waitMs`) en même temps, en tout (taille du pool dédié vers funrun) / par compte ; au-delà, la requête part sans attente, comme avant. À garder ≤ `FUNRUN_WAIT_MAX_HELD` (la place que funrun réserve à ce pool) |
 | `WEBHOOK_BLOCKED_CIDRS` | gateway (recommandé) | nos propres adresses publiques (IP de Contabo, proxy Coolify), en plus des plages privées : `1.2.3.4, 2a02:…/64`. Une valeur invalide empêche la gateway de démarrer. `WEBHOOK_RATE_PER_SEC` (20) et `WEBHOOK_HOST_RATE_PER_SEC` (50) règlent les débits par compte et par hôte de destination |
 | `CONVEX_URL` | gateway (optionnel) | `https://<deployment>.convex.cloud` ; déduit de `CONVEX_SITE_URL` par défaut |
 | `API_KEY_ENCRYPTION_KEY` | Convex (`npx convex env set --prod`) | secret de 32 octets en base64 (`openssl rand -base64 32`) qui chiffre la copie des clés API (AES-256-GCM) pour le bouton « Copier ». Absente ou invalide : la création marche, sans copie, et le dashboard l'indique. À garder : la changer rend les copies existantes illisibles (il faut alors régénérer les clés) ; jamais dans le dépôt |
@@ -274,6 +275,7 @@ pour ne jamais déployer rust sans funrun).
    | `FUNRUN_SANDBOX_IDLE_MS` (300000) | arrêt d'un processus de compte inactif |
    | `FUNRUN_SANDBOX_HOLD_MS` (120000) | un processus occupé sans pause depuis ce temps est repris pour un autre compte qui attend (ses exécutions sont relancées, `sandbox_preempted`) |
    | `FUNRUN_ACCOUNT_OPS_PER_SEC` (2000) | opérations `ctx` par seconde d'un compte qui touchent la base ou le disque (état, emit, jobs, stockage) ; au-delà, elles attendent |
+   | `FUNRUN_WAIT_MAX_HELD` (16) / `FUNRUN_WAIT_MAX_HELD_PER_ACCOUNT` (4) | lectures d'exécution retenues (`waitMs`) en même temps, en tout / par compte ; au-delà, réponse immédiate comme avant (FUNCTIONS.md, « Attente longue ») ; `FUNRUN_WAIT_MAX_HELD` vaut au plus 4096 (au-delà, funrun refuse de démarrer). funrun accepte 64 connexions + `FUNRUN_WAIT_MAX_HELD` (80 par défaut) : les autres appels gardent leurs 64. Une lecture retenue ne prend aucun thread (`pids_limit` inchangé) ; le compose fixe `nofile` à 65536 |
    | `FUNRUN_ACCOUNT_PARALLEL` (8) | exécutions en même temps pour un compte (2 à 64) |
    | `FUNRUN_ACCOUNT_QUEUED` (1000) | exécutions en file pour un compte |
    | `FUNRUN_WORKFLOW_CPU_MS` (60000) | CPU total d'un workflow, enfants compris |

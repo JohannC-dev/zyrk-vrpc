@@ -7,6 +7,7 @@ pub mod attempt;
 pub mod engine;
 pub mod error;
 pub mod events;
+pub mod exec_wait;
 pub mod export;
 pub mod isolation;
 pub mod live_index;

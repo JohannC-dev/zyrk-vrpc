@@ -1094,6 +1094,7 @@ impl Engine {
             state.stopping = true;
             state.active.keys().cloned().collect()
         };
+        self.db.watchers().close();
         for id in ids {
             self.abort(&id, fault(Kind::Infrastructure, "service_stopping"));
         }

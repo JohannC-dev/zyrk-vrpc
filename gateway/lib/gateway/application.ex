@@ -39,6 +39,7 @@ defmodule Gateway.Application do
         {Task.Supervisor, name: Gateway.FunctionsTasks},
         {DynamicSupervisor, name: Gateway.FunctionsPollerSupervisor, strategy: :one_for_one}
       ] ++
+        Gateway.FunctionsWait.children() ++
         workers ++ [GatewayWeb.Endpoint]
 
     Supervisor.start_link(children, strategy: :one_for_one, name: Gateway.Supervisor)

@@ -423,7 +423,12 @@ export default defineProgram({
 - HTTP without SDK, under `/v1/functions/`: `PUT programs/{prog}` `{code, force}`,
   `POST programs/{prog}/invoke` `{function, args, requestId}` → `{id}`,
   `GET executions/{id}`, `POST executions/{id}/ack`, `POST executions/{id}/cancel`.
-  `requestId` makes invocations idempotent.
+  `requestId` makes invocations idempotent. `GET executions/{id}?waitMs=N`
+  (N ≤ 10000) answers as soon as the execution is final or `continued`, else
+  after N ms (header `x-functions-waited: 1` when the wait was honoured; one
+  request of the quota). `POST executions/wait` `{ids (1-100), waitMs}` →
+  `{executions, waited}`: answers when any of them still running ends. The
+  SDK's `wait`/`waitAll`/`run` use these on their own (without `pollMs`).
 
 ### Replaying history to a function
 

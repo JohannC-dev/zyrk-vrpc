@@ -14,6 +14,12 @@ path = "src/main.rs"
 name = "funrun-fake-sandbox"
 path = "src/bin/fake_sandbox.rs"
 
+[features]
+# Test-only hooks (`Watchers::pause_after_first_read`): enabled for this
+# crate's own tests by the dev-dependency on itself below, never in a
+# `cargo build`.
+test-hooks = []
+
 [dependencies]
 funrun-proto = { path = "../funrun-proto" }
 # `GET /v1/history/...`: hours exported for local runs, read as the sandbox reads them.
@@ -36,6 +42,7 @@ tokio = { version = "1", features = ["full"] }
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+funrun = { path = ".", features = ["test-hooks"] }
 tempfile = "3"
 # tests/export.rs: the synthetic stores of history-columns' tests.
 anyhow = "1"
