@@ -136,19 +136,44 @@ defmodule Gateway.Keys do
     do: new.limits["ws"] < old.limits["ws"] or new.limits["subs"] < old.limits["subs"]
 
   @doc """
-  The current entry of a key verified earlier (a socket's key), if it still
-  grants what that key was opened with (same secret, same account, active)
-  and the table is fresh; `:error` otherwise. A keyed lookup (about 2 µs).
+  The current entry of a key verified earlier (a socket's or a request's
+  key), if it still grants what that key was admitted with (same secret,
+  same account, active) and the table is fresh; `:error` otherwise. A keyed
+  lookup (about 2 µs).
   """
   def current(key, now_ms \\ System.system_time(:millisecond)) do
+    case check(key, now_ms) do
+      {:ok, current} -> {:ok, current}
+      {:error, _} -> :error
+    end
+  end
+
+  @doc """
+  `current/2` with the reason of a refusal, the code a new request with the
+  same key would get, except `:key_changed` (the key now belongs to another
+  account: a new request would be served for that account):
+  `:auth_unavailable`, `:invalid_key`, `:key_suspended` or `:key_changed`.
+  """
+  def check(key, now_ms \\ System.system_time(:millisecond)) do
     max = Application.get_env(:gateway, :key_max_staleness_ms, 300_000)
 
-    with true <- fresh?(now_ms, max),
-         [{_, current}] <- :ets.lookup(@table, {:key, key.key_id}),
-         true <- same_grant?(current, key) do
-      {:ok, current}
+    with {:fresh, true} <- {:fresh, fresh?(now_ms, max)},
+         [{_, current}] <- :ets.lookup(@table, {:key, key.key_id}) do
+      if same_grant?(current, key),
+        do: {:ok, current},
+        else: {:error, refusal(current, key)}
     else
-      _ -> :error
+      {:fresh, false} -> {:error, :auth_unavailable}
+      [] -> {:error, :invalid_key}
+    end
+  end
+
+  defp refusal(current, key) do
+    cond do
+      current.hash != key.hash or current.status != "active" -> :invalid_key
+      current.account_status == "suspended" -> :key_suspended
+      current.account_status != "active" -> :invalid_key
+      true -> :key_changed
     end
   end
 
