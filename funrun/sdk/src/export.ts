@@ -36,6 +36,7 @@ import {
   spec as readSpec,
   totalsName,
   volumeName,
+  computeName,
   type ReadMeta,
   type ReadSpec,
 } from "./local-data.js";
@@ -170,6 +171,8 @@ class Http {
     path: string,
     query: Record<string, string>,
     keep?: (status: number, body: Json) => boolean,
+    /** A JSON body: the request is a POST. */
+    post?: string,
   ): Promise<Answer> {
     const f = this.c.fetch ?? fetch;
     const url = new URL(this.c.url.replace(/\/+$/, "") + path);
@@ -189,7 +192,11 @@ class Http {
       let bytes: Uint8Array;
       try {
         response = await f(url, {
-          headers: { authorization: `Bearer ${this.c.apiKey}` },
+          headers: {
+            authorization: `Bearer ${this.c.apiKey}`,
+            ...(post !== undefined ? { "content-type": "application/json" } : {}),
+          },
+          ...(post !== undefined ? { method: "POST", body: post } : {}),
           ...(this.c.signal ? { signal: this.c.signal } : {}),
         });
         bytes = new Uint8Array(await response.arrayBuffer());
@@ -295,8 +302,9 @@ class Http {
     path: string,
     query: Record<string, string>,
     keep?: (status: number, body: Json) => boolean,
+    post?: string,
   ): Promise<{ status: number; body: Json }> {
-    const answer = await this.raw(path, query, keep);
+    const answer = await this.raw(path, query, keep, post);
     const text = new TextDecoder().decode(answer.bytes);
     try {
       return {
@@ -699,6 +707,65 @@ export async function exportTotals(
     "tokenInfo",
   );
   return totals;
+}
+
+/**
+ * Saves the answer of `ctx.compute(plan)` (a plan or an array of plans), as
+ * the service computes it for a function (`POST /v1/functions/compute`, the
+ * same engine), so that the same call in a local run finds it. Relative
+ * windows (`last`, an `until` left out) are resolved now, at export. An
+ * error answer (an invalid plan, a limit) is saved as that error.
+ */
+export async function exportCompute(
+  connection: ExportConnection,
+  out: string,
+  plan: Json,
+): Promise<{ rows: number | null }> {
+  const http = new Http(connection);
+  mkdirSync(join(out, "compute"), { recursive: true });
+  let answer: Answered;
+  try {
+    const { status, body } = await http.get(
+      "/v1/functions/compute",
+      {},
+      recordable,
+      JSON.stringify({ plan }),
+    );
+    if (status === 200) answer = { ok: body };
+    else {
+      const e = (body as { error: { kind: string; code: string; message: string } }).error;
+      const retry = (body as { retryAfterMs?: unknown }).retryAfterMs;
+      answer = {
+        code: e.code,
+        error: {
+          error: { kind: e.kind, code: e.code, message: e.message },
+          ...(typeof retry === "number" ? { retryAfterMs: retry } : {}),
+        },
+      };
+    }
+  } catch (error) {
+    if (error instanceof ExportError && error.status === 404)
+      throw new ExportError(
+        "This server does not run ctx.compute for local runs yet (it answered 404): it must be upgraded first.",
+        "unsupported_server",
+        404,
+      );
+    throw error;
+  }
+  save(
+    connection,
+    out,
+    ["compute", `${computeName(plan)}.json`],
+    answer,
+    "ok" in answer
+      ? { plan, result: answer.ok }
+      : { plan, ...(answer.error as Record<string, Json>) },
+    "compute",
+  );
+  const ok = "ok" in answer ? (answer.ok as { length?: unknown } | Json[]) : null;
+  return {
+    rows: ok === null ? null : Array.isArray(ok) ? ok.length : typeof ok.length === "number" ? ok.length : null,
+  };
 }
 
 /**

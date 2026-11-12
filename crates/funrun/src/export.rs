@@ -306,6 +306,114 @@ impl HistoryExport {
         response
     }
 
+    /// `POST /v1/compute` (`{"plan": plan or [plans]}`): what
+    /// `ctx.compute(plan)` answers in a function, as JSON
+    /// (`ComputeResult::to_json`, an array for an array of plans), from the
+    /// same reader and engine, for local runs (`zyrk export --compute`).
+    /// Charged to the account's daily `ctx.compute` budget (server time) and
+    /// to its export budget (bytes); stopped at the request's deadline
+    /// (`history_timeout`: split the plan, or run it hosted).
+    pub async fn compute(
+        self: &Arc<Self>,
+        engine: &Engine,
+        account: &str,
+        plan: Value,
+        deadline: Instant,
+    ) -> Response {
+        use funrun_proto::compute::{self as pc, Budget, ComputeResult, Control};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let (now, _used, slot) = match self.admit(engine, account) {
+            Ok(admitted) => admitted,
+            Err(refused) => return *refused,
+        };
+        let options = &engine.options;
+        let used = engine.db.read(|s| s.compute_ms_today(account)).unwrap_or(0.0);
+        let left = (options.account.compute_daily_ms as f64 - used).max(0.0) as u64;
+        let cpu_ms = options.exec.compute_ms.min(left);
+        if cpu_ms == 0 {
+            let midnight = (now.div_euclid(DAY_MS) + 1) * DAY_MS;
+            return error(
+                429,
+                "limit",
+                "compute_limit",
+                "This account used its daily ctx.compute budget: it resumes after 00:00 UTC",
+                Some(midnight - now),
+            );
+        }
+        let plans = match pc::parse(&plan, now) {
+            Ok(p) => p,
+            Err(e) => return error(400, "program", e.code, &e.message, None),
+        };
+        let many = plan.is_array();
+        let export = self.clone();
+        let charge = Charge::new(engine, account, now);
+        let db = engine.db.clone();
+        let account = account.to_string();
+        let trades_cap = options.exec.compute_trades;
+        let work = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let t0 = Instant::now();
+            let (cpu, trades) = (AtomicU64::new(0), AtomicU64::new(0));
+            let stop = move || Instant::now() >= deadline;
+            let control = Control {
+                budget: Budget {
+                    cpu_ns: cpu_ms.saturating_mul(1_000_000),
+                    trades: trades_cap,
+                    ..Budget::default()
+                },
+                cancelled: &stop,
+                cpu_ns: &cpu,
+                trades: &trades,
+                now_ms: now,
+            };
+            let result = export.reader.compute(&plans, &control);
+            let ms = cpu.load(Ordering::Relaxed) as f64 / 1e6;
+            if let Err(e) = db.tx(|s| s.measure_compute(&account, now, ms, trades.load(Ordering::Relaxed))) {
+                crate::error::log_event("compute_measure_failed", &[("message", &e.to_string())]);
+            }
+            let text = result.map(|r: Vec<ComputeResult>| {
+                let mut v: Vec<Value> = r.iter().map(ComputeResult::to_json).collect();
+                if many {
+                    Value::Array(v).to_string()
+                } else {
+                    v.remove(0).to_string()
+                }
+            });
+            charge.record(
+                text.as_ref().map_or(0, |t| t.len() as u64),
+                t0.elapsed().as_secs_f64() * 1000.0,
+            );
+            text
+        });
+        let text = match work.await {
+            Ok(Ok(text)) => text,
+            Ok(Err(e)) if e.code == "cancelled" => {
+                return error(
+                    503,
+                    "infrastructure",
+                    "history_timeout",
+                    "This plan took longer than a request: split its range, or run it in a function",
+                    Some(30_000),
+                );
+            }
+            Ok(Err(e)) => {
+                let (status, kind) = match e.code.as_str() {
+                    "compute_limit" | "compute_result_limit" | "compute_memory_limit" | "compute_overflow" => (400, "limit"),
+                    c => data_failure(c),
+                };
+                return error(status, kind, &e.code, &e.message, e.retry_after_ms.map(|ms| ms as i64));
+            }
+            Err(_) => {
+                return error(503, "infrastructure", "history_unavailable", "History read failed", Some(5000));
+            }
+        };
+        let mut response = (StatusCode::OK, text).into_response();
+        let h = response.headers_mut();
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+    }
+
     pub async fn handle(
         self: &Arc<Self>,
         engine: &Engine,

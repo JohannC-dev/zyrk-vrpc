@@ -42,6 +42,10 @@ const STORAGE_COLUMNS: &str = "storage_read INTEGER NOT NULL DEFAULT 0,
   storage_written INTEGER NOT NULL DEFAULT 0, storage_calls INTEGER NOT NULL DEFAULT 0,
   storage_ms REAL NOT NULL DEFAULT 0";
 
+/// The `measurements` columns added by schema 6 (`ctx.compute`).
+const COMPUTE_COLUMNS: &str = "compute_ms REAL NOT NULL DEFAULT 0,
+  compute_calls INTEGER NOT NULL DEFAULT 0, compute_trades INTEGER NOT NULL DEFAULT 0";
+
 /// Summed columns of `measurements` and `measurement_days`, in the order
 /// [`Store::day_usage_row`] reads them (usage, then [`Ending::ALL`]).
 const USAGE_COLUMNS: [&str; 18] = [
@@ -510,7 +514,26 @@ impl Store {
             step.push_str("PRAGMA user_version=5; COMMIT;");
             conn.execute_batch(&step)?;
         }
-        conn.execute_batch("PRAGMA user_version=5;")?;
+        if version < 6 {
+            // ctx.compute counters (also on a new database), idempotent as above.
+            let present: std::collections::HashSet<String> = conn
+                .prepare("SELECT name FROM pragma_table_info('measurements')")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut step = String::from("BEGIN IMMEDIATE;");
+            for column in COMPUTE_COLUMNS.split(',') {
+                let name = column.split_whitespace().next().unwrap_or_default();
+                if !present.contains(name) {
+                    step.push_str(&format!(
+                        "ALTER TABLE measurements ADD COLUMN {};",
+                        column.trim()
+                    ));
+                }
+            }
+            step.push_str("PRAGMA user_version=6; COMMIT;");
+            conn.execute_batch(&step)?;
+        }
+        conn.execute_batch("PRAGMA user_version=6;")?;
         Ok(Store {
             conn,
             webhook_expired_at: std::cell::Cell::new(0),
@@ -1610,7 +1633,46 @@ impl Store {
                 ],
             )?;
         }
+        if usage.compute_calls > 0 {
+            self.conn.execute(
+                "UPDATE measurements SET compute_ms=compute_ms+?3,
+                   compute_calls=compute_calls+?4, compute_trades=compute_trades+?5
+                 WHERE account=?1 AND day=?2",
+                params![
+                    account,
+                    day,
+                    usage.compute_ms,
+                    usage.compute_calls as i64,
+                    usage.compute_trades as i64
+                ],
+            )?;
+        }
         self.add_recent(account, &day, 1, usage.cpu_ms)
+    }
+
+    /// A `ctx.compute` call made outside an execution (`POST /v1/compute`).
+    pub fn measure_compute(&self, account: &str, now: i64, ms: f64, trades: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO measurements(account,day,compute_ms,compute_calls,compute_trades)
+               VALUES(?1,?2,?3,1,?4) ON CONFLICT(account,day) DO UPDATE SET
+               compute_ms=compute_ms+excluded.compute_ms, compute_calls=compute_calls+1,
+               compute_trades=compute_trades+excluded.compute_trades",
+            params![account, utc_day(now), ms, trades as i64],
+        )?;
+        Ok(())
+    }
+
+    /// `ctx.compute` server time of the account today (UTC), ms.
+    pub fn compute_ms_today(&self, account: &str) -> Result<f64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT compute_ms FROM measurements WHERE account=?1 AND day=?2",
+                params![account, utc_day(now_ms())],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0.0))
     }
 
     fn add_recent(&self, account: &str, day: &str, attempts: i64, cpu: f64) -> Result<()> {
@@ -1890,7 +1952,7 @@ impl Store {
         let mut days: BTreeMap<String, Value> = BTreeMap::new();
         let mut stmt = self.conn.prepare(
             "SELECT day,attempts,cpu,wall,reads,outputs,read_ms,storage_read,storage_written,
-                 storage_calls,storage_ms FROM measurements
+                 storage_calls,storage_ms,compute_ms,compute_calls FROM measurements
                WHERE account=? AND (attempts>0 OR storage_calls>0) ORDER BY day DESC LIMIT 31",
         )?;
         let rows = stmt.query_map(params![account], |r| {
@@ -1908,6 +1970,8 @@ impl Store {
                     "storageWrittenBytes": r.get::<_, i64>(8)?,
                     "storageCalls": r.get::<_, i64>(9)?,
                     "storageMs": r.get::<_, f64>(10)?,
+                    "computeMs": r.get::<_, f64>(11)?,
+                    "computeCalls": r.get::<_, i64>(12)?,
                 }),
             ))
         })?;

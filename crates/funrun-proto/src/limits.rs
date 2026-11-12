@@ -114,6 +114,15 @@ pub struct AccountLimits {
     pub retry_backoff_ms: u64,
     /// Resident memory of one account sandbox process.
     pub sandbox_rss_bytes: u64,
+    /// Server CPU time of the `ctx.compute` calls of one account per UTC
+    /// day (every execution): an attempt gets the smaller of
+    /// `ExecLimits::compute_ms` and what is left of it.
+    #[serde(default = "default_compute_daily_ms")]
+    pub compute_daily_ms: u64,
+}
+
+fn default_compute_daily_ms() -> u64 {
+    AccountLimits::default().compute_daily_ms
 }
 
 impl Default for AccountLimits {
@@ -138,6 +147,9 @@ impl Default for AccountLimits {
             retry_attempts: 3,
             retry_backoff_ms: 250,
             sandbox_rss_bytes: 2048 * MIB,
+            // One hour of server time a day: about 40 calls over 30 days of
+            // every token with pre-decoded columns.
+            compute_daily_ms: 3_600_000,
         }
     }
 }

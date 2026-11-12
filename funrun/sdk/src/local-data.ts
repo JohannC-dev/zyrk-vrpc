@@ -13,6 +13,9 @@
  * info/<mint>.json       info of a mint (ctx.data.tokenInfo); older exports
  *                        lack it: tokenInfo then fails (local_data_missing)
  * volume/<sha256>.json   one volume search page and its parameters
+ * compute/<sha256>.json  the answer of ctx.compute(plan) and its plan
+ *                        (`zyrk export --compute`; the hash of the plan's
+ *                        canonical JSON)
  * errors/totals/..., errors/info/..., errors/volume/...
  *                        the error a call answered instead (same names:
  *                        `{ error: { kind, code, message }, retryAfterMs }`,
@@ -625,6 +628,23 @@ export class LocalData {
     );
   }
 
+  /** The answer `ctx.compute(plan)` gave at export (`zyrk export --compute`). */
+  computeResult(plan: unknown): Json | undefined {
+    const saved = this.#json(
+      join(this.dir, "compute", `${computeName(plan)}.json`),
+      "zyrk export --compute '<plan>'",
+    ) as { result: Json } | undefined;
+    return saved?.result;
+  }
+
+  /** The error `ctx.compute(plan)` answered at export, or `undefined`. */
+  computeFailure(plan: unknown): ReadFailure | undefined {
+    return this.#failure(
+      join("compute", `${computeName(plan)}.json`),
+      "zyrk export --compute '<plan>'",
+    );
+  }
+
   /** A volume search page saved by the export for exactly these parameters. */
   volumePage(params: readonly (readonly [string, string])[]): Json | undefined {
     const saved = this.#json(
@@ -633,6 +653,22 @@ export class LocalData {
     ) as { page: Json } | undefined;
     return saved?.page;
   }
+}
+
+/** JSON with object keys sorted at every level (the name of a plan). */
+export function canonical(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
+  if (v !== null && typeof v === "object")
+    return `{${Object.keys(v as object)
+      .sort()
+      .map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`)
+      .join(",")}}`;
+  return JSON.stringify(v) ?? "null";
+}
+
+/** File name of a saved compute answer. */
+export function computeName(plan: unknown) {
+  return createHash("sha256").update(canonical(plan)).digest("hex").slice(0, 32);
 }
 
 export const totalsName = (mint: string, quote: string | null) =>

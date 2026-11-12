@@ -218,6 +218,12 @@ struct InvokeBody {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct ComputeBody {
+    plan: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct PauseBody {
     paused: bool,
 }
@@ -340,6 +346,18 @@ async fn route(api: &Api, request: Request, deadline: Instant) -> Result<Respons
                     Err(refused) => *refused,
                 });
             }
+        }
+        // `ctx.compute` for local runs.
+        (Some("compute"), 2) if method == Method::POST => {
+            let Some(export) = api.history.clone() else {
+                return Ok(reply(
+                    503,
+                    json!({"error": {"kind": "infrastructure", "code": "history_unavailable",
+                        "message": "History export is not enabled on this server"}, "retryAfterMs": 5000}),
+                ));
+            };
+            let b: ComputeBody = body(api, request_body, deadline).await?;
+            return Ok(export.compute(engine, &account, b.plan, deadline).await);
         }
         (Some("measurements"), 2) if method == Method::GET => {
             return Ok(reply(200, engine.db.read(|s| s.measurements(&account))?));

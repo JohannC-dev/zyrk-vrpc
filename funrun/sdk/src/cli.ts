@@ -20,6 +20,7 @@ import {
   exportHistory,
   exportTotals,
   exportVolumeSearch,
+  exportCompute,
   type ExportConnection,
 } from "./export.js";
 import { LocalRunner } from "./local.js";
@@ -222,6 +223,10 @@ const exportCommand = Command.make(
       "Also save the totals of this mint (ctx.data.tokenTotals, tokenInfo)",
     ),
     quote: optionalString("quote", "Quote mint of --totals, or auto"),
+    compute: optionalString(
+      "compute",
+      "Also save the answer of ctx.compute(<json plan or array of plans>), computed by the service",
+    ),
     "volume-search": optionalString(
       "volume-search",
       "Also save every page of ctx.data.volumeSearch(<json params>)",
@@ -293,6 +298,18 @@ const exportCommand = Command.make(
         );
         work = true;
       }
+      const computeText = value(input.compute);
+      if (computeText) {
+        const r = await exportCompute(
+          connection,
+          input.out,
+          JSON.parse(computeText) as JsonValue,
+        );
+        process.stderr.write(
+          `compute: ${r.rows === null ? "an error answer (saved: the local run throws it)" : `${r.rows} row(s)`}\n`,
+        );
+        work = true;
+      }
       const volume = value(input["volume-search"]);
       if (volume) {
         const pages = await exportVolumeSearch(
@@ -305,7 +322,7 @@ const exportCommand = Command.make(
       }
       if (!work)
         throw new Error(
-          "Nothing to export: --token/--wallet, --totals or --volume-search",
+          "Nothing to export: --token/--wallet, --totals, --volume-search or --compute",
         );
     }),
 ).pipe(

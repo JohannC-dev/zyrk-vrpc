@@ -1697,6 +1697,29 @@ impl Column {
     }
 }
 
+/// A number as JavaScript's `JSON.stringify` writes it: the shortest text
+/// that reads back to it, in decimal from 1e-6 to 1e21, else with an
+/// exponent (`1e+21`, `1.5e-7`); `null` for NaN and infinities.
+pub fn js_number(x: f64) -> String {
+    if !x.is_finite() {
+        return "null".into();
+    }
+    if x == 0.0 {
+        return "0".into();
+    }
+    let a = x.abs();
+    if (1e-6..1e21).contains(&a) {
+        // Rust's `Display` of an f64 is the shortest round-trip text, in
+        // decimal: JavaScript's within this range.
+        return format!("{x}");
+    }
+    let e = format!("{x:e}");
+    match e.split_once('e') {
+        Some((m, exp)) if !exp.starts_with('-') => format!("{m}e+{exp}"),
+        _ => e,
+    }
+}
+
 /// JSON has no NaN or infinities: they travel as text.
 fn f64_json(x: f64) -> Value {
     if x.is_nan() {
@@ -1797,8 +1820,10 @@ impl ComputeResult {
                 let v = match col {
                     Column::Text(v) => v[row].clone().map_or(Value::Null, Value::String),
                     Column::F64(v) => {
-                        let x = v[row];
-                        if x.is_finite() { json!(x) } else { Value::Null }
+                        // As `JSON.stringify` writes a number (a local run
+                        // writes the same bytes).
+                        out.extend_from_slice(js_number(v[row]).as_bytes());
+                        continue;
                     }
                     Column::Int(v) => v[row].map_or(Value::Null, |n| Value::String(n.to_string())),
                 };
@@ -1880,6 +1905,24 @@ mod tests {
 
     fn err(v: Value) -> String {
         parse(&v, NOW).unwrap_err().message
+    }
+
+    #[test]
+    fn numbers_as_javascript_writes_them() {
+        for (x, t) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (1.0, "1"),
+            (0.1 + 0.2, "0.30000000000000004"),
+            (1e21, "1e+21"),
+            (1.5e-7, "1.5e-7"),
+            (1e-6, "0.000001"),
+            (123456789.125, "123456789.125"),
+            (-2.5e22, "-2.5e+22"),
+            (f64::NAN, "null"),
+        ] {
+            assert_eq!(js_number(x), t, "{x}");
+        }
     }
 
     #[test]

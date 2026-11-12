@@ -294,6 +294,216 @@ A token's name and latest values: `ctx.data.tokenInfo(mint)`; its last price:
 `priceSol` of its last row in `tokenTrades` (the open hour is included).
 Which hours exist: `coverage` (above).
 
+## Computing over history (`ctx.compute`)
+
+`ctx.compute(plan)` runs an aggregate over the trades of **every token** (or
+of a list of tokens) in a window, described as data and run by the service
+next to the history: each hour is read once for all tokens and all the plans
+of the call, instead of one token at a time. Nothing you write runs there:
+a plan only combines the operators below. The answer is the same as the same
+computation written in JavaScript over `ctx.data.tokenTrades` (same trades,
+amounts, quote rules, rejected operations and window `[since, until)`),
+including the open hour.
+
+```ts
+import { defineProgram, computeRows } from "@johannc-dev/zyrk";
+export default defineProgram({
+  functions: {
+    async hot(ctx) {
+      // Top 20 tokens by SOL volume of the last 15 minutes, with at least 30 distinct buyers.
+      const r = await ctx.compute({
+        range: { last: "15m" },
+        groupBy: ["token"],
+        measures: {
+          volume: { sum: "quoteAmount" },
+          buyers: { countDistinct: "trader", where: { side: "buy" } },
+        },
+        having: { buyers: { gte: 30 } },
+        top: { by: "volume", n: 20 },
+        allowPartial: true,
+      });
+      return computeRows(r); // [{token, buyers, volume}, …], largest volume first
+    },
+  },
+});
+```
+
+**A plan** (JSON; unknown fields are refused, `invalid_plan` names the field):
+
+- `range`: `{since, until?}` (ms) or `{last: "15m", until?}`; `until`
+  defaults to now; 31 days at most.
+- `tokens`: only these mints (up to 10 000; a few of them are read token by
+  token, as `ctx.data` reads them).
+- `created`: `{since, until}` or `{last}`: only the tokens created in that
+  window (their `create` seen in its hours). Range and `created` together
+  span 31 days at most.
+- `quote`: which trades count, by quote mint: `"SOL"` (default), a mint,
+  `"auto"` (per token: SOL when it has a SOL trade in the range, else its
+  quote with the most trades, as `tokenTotals`; needs `token` in `groupBy`)
+  or `"any"` (then quote amounts are measured only with `quoteMint` in
+  `groupBy`).
+- `where`: a filter on trade fields: `side` (`"buy"`, `"sell"`), `protocol`
+  (`"pumpfun"`, `"pumpswap"`), `token`, `trader`, `quoteMint` (`"SOL"` names
+  the SOL mint), `timeMs`, `ageMs` (time since the token's creation),
+  `quoteRaw`, `tokenRaw` (exact integers; write values beyond 2^53 as decimal
+  strings), `quoteAmount`, `tokenAmount`, `execPrice` (`quoteAmount /
+  tokenAmount`), `isCreator` (the trader signed the token's creation),
+  `marketFlags`, `orderFlags` (bits, see below). A field takes a value
+  (equality) or operators `eq`, `ne`, `gt`, `gte`, `lt`, `lte`, `in`, `notIn`,
+  and for flags `hasAll`, `hasAny`, `hasNone` (a mask); several fields or
+  operators all must hold; combine with `and`, `or`, `not`. A comparison with
+  an unknown value (no trader, a creation not seen) is false, `ne` included.
+- `groupBy`: up to 4 of `"token"`, `"trader"`, `"quoteMint"`, `"side"`,
+  `"protocol"`, `{time: "1m"}` (UTC buckets), `{age: "1m"}` (buckets since
+  creation). No `groupBy`: one row.
+- `measures` (1 to 16, named; results list them in name order):
+  `{count: true}`, `{countDistinct: "trader" | "token" | "quoteMint"}`,
+  `{sum | min | max | avg | first | last: field}`, `{ratio: [a, b]}`
+  (`Number(a) / Number(b)` of two other measures). Each may take its own
+  `where`. Exact integer sums and min/max/first/last of `quoteRaw`/`tokenRaw`
+  are `bigint` (`compute_overflow` beyond 64 bits); NaN values (an
+  `execPrice` of no amounts) are left out.
+- `having`: a filter on measures and keys of a group. `top: {by, n, per?}`:
+  the `n` groups with the largest `by` (per partition of the `per` keys).
+  `orderBy`: `["time", {by: "volume", desc: true}]`. `limit`.
+- `allowPartial`: accept a window not fully covered, or operations that
+  normalization rejects (counted in `skipped`); without it, the call fails
+  with `partial_coverage` or `history_preparing` as a read does.
+- `with`: stages, measures per token readable from the plan's `where` as
+  `"<stage>.<measure>"` (a join by token; one more pass over the hours).
+- `anchors`: windows around a trade (below).
+
+**An array of plans** (up to 8) is one read for all: `ctx.compute([p1, p2])`
+answers `[r1, r2]` (a parameter grid costs about one plan).
+
+**The answer**: `{length, keys, measures, columns, coverage, complete,
+skipped, stats}`. `columns[name]` holds `length` values: addresses and names
+as strings (`null`: a trade without trader), numbers as a `Float64Array`
+(time buckets: the bucket's first ms), exact integers as `bigint` (or
+`null`). `computeRows(r)` gives the rows as objects. `stats`: hours read,
+trades read, groups, the service's time (`cpuMs`, every thread: history
+reading done for you, not your CPU).
+
+**Order of a token's trades.** `first`, `last` and anchors follow each
+token's own sequence: the order `ctx.data.tokenTrades(mint, { withOrder: true
+})` returns (hours in order, each by `slot`, `txIndex`, `eventIndex`, then
+the provider's order; a trade whose transaction is not known yet comes last
+in its slot). Within one token this is exact; between tokens it is only a
+fixed, deterministic order.
+
+### Windows around a trade (`anchors`)
+
+```ts
+// Copy trading: each wallet's first buy of a token, the price 3 s and 10 s
+// later, the volume of the next 10 s; without trades of abandoned blocks nor
+// mayhem tokens; SOL only.
+import { OrderFlag, MarketFlag } from "@johannc-dev/zyrk";
+const r = await ctx.compute({
+  range: { since, until },
+  quote: "SOL",
+  where: { orderFlags: { hasNone: OrderFlag.notFinalized }, marketFlags: { hasNone: MarketFlag.mayhem } },
+  anchors: { by: ["trader", "token"], where: { side: "buy" } },
+  measures: {
+    buyTime: { anchor: "timeMs" },
+    buyQuote: { anchor: "quoteAmount" },
+    buyTokens: { anchor: "tokenAmount" },
+    buyPrice: { anchor: "execPrice" },
+    price: { asOf: "execPrice", offsetMs: [3000, 10000] }, // columns "price@3000", "price@10000"
+    volume10s: { sum: "quoteAmount", window: [0, 10000] },
+  },
+}, { output: { area: "short", key: "copy/2026-11-07.jsonl" } }); // large: written to storage
+```
+
+- One row per **anchor**: the first trade, in its token's sequence, of each
+  group of `anchors.by` (which includes `token`) among the trades kept by the
+  plan (`quote`, `where`) and `anchors.where`.
+- **Time along a token's sequence**: each trade's `timeMs` (provider time,
+  ms), raised to the largest `timeMs` before it in the sequence, so that time
+  never goes back. Offsets and windows use this time `t` of the anchor; the
+  on-chain block time (1 s) is not used.
+- `{anchor: field}`: a field of the anchor trade.
+- `{asOf: field, offsetMs: n}`: `field` of the **last** trade of the token
+  whose time is at or before `t + n`; for `n >= 0`, among the trades at or
+  after the anchor in the sequence (so the answer is never a trade before
+  your buy: with no trade in between, it is the anchor itself); for `n < 0`,
+  among those before it. `direction: "after"`: the **first** trade at or
+  after `t + n`. `withinMs` (default and at most 1 h) bounds how far from
+  `t + n` it looks; none found: `NaN` / `null`. `offsetMs` may be an array:
+  one column per offset, `"<name>@<offset>"`.
+- `{sum | count | … : field, window: [a, b]}`: over the token's trades
+  whose time is in `[t + a, t + b)` (`a >= 0`: from the anchor on), within an
+  hour of the anchor.
+- Groups of `(trader, token)` with plain measures also work: `{first:
+  "timeMs", where: {side: "buy"}}`, `{first: "quoteAmount", where: {side:
+  "buy"}}`… with the same `where` describe the same trade (the first buy).
+
+**Flags.** `marketFlags` is `market.flags` of a read (`MarketFlag`) but
+`chainBreak` and `chainUnchecked`, which depend on what a read returns
+together. `orderFlags` is `order.flags` (`OrderFlag`): `notFinalized`
+(128) marks a trade of an abandoned block; for the open hour and hours whose
+on-chain order is not known yet, every trade has `unknownNotCovered` (32),
+so `hasNone: OrderFlag.notFinalized` keeps them (require
+`hasAny: OrderFlag.known` to keep only checked ones).
+
+**Writing to storage.** `ctx.compute(plan, { output: { area, key } })` writes
+the rows to `ctx.storage[area]` as JSON lines (`application/x-ndjson`): one
+object per row, keys then measures by name, exact integers as decimal text,
+NaN and infinities as `null`. Same quotas, object sizes and pacing as
+`ctx.storage`; up to 2 000 000 rows; one plan per call. Answer: the summary
+(`length`, `keys`, `measures`, `coverage`, `complete`, `skipped`, `stats`)
+and `output: {area, key, rows, bytes, etag}`.
+
+**More use cases.**
+
+```ts
+const day = 86_400_000, now = Date.now();
+// 30-day "strong start" backtest: SOL volume in the first 5 minutes vs the next hour.
+await ctx.compute({ range: { since: now - 30 * day, until: now }, created: { since: now - 30 * day, until: now - 2 * 3_600_000 },
+  groupBy: ["token"], allowPartial: true,
+  measures: { early: { sum: "quoteAmount", where: { ageMs: { lt: 300_000 } } },
+              next: { sum: "quoteAmount", where: { ageMs: { gte: 300_000, lt: 3_900_000 } } } },
+  having: { early: { gt: 0 } } }, { output: { area: "short", key: "strong-start.jsonl" } });
+// Snipers: buys within 30 s of creation, and how many of those tokens did over 100 SOL in their first hour.
+await ctx.compute({ range: { since: now - 7 * day, until: now }, created: { since: now - 7 * day, until: now - 3_600_000 },
+  with: { outcome: { measures: { vol1h: { sum: "quoteAmount", where: { ageMs: { lt: 3_600_000 } } } } } },
+  where: { side: "buy", ageMs: { lt: 30_000 } }, groupBy: ["trader"],
+  measures: { sniped: { countDistinct: "token" }, winners: { countDistinct: "token", where: { "outcome.vol1h": { gt: 100 } } } },
+  having: { sniped: { gte: 5 } }, orderBy: [{ by: "winners", desc: true }], limit: 1000, allowPartial: true });
+// One-minute candles of a token since its creation.
+const info = await ctx.data.tokenInfo(mint);
+await ctx.compute({ range: { since: info.createdMs, until: now }, tokens: [mint], groupBy: [{ time: "1m" }],
+  measures: { open: { first: "execPrice" }, high: { max: "execPrice" }, low: { min: "execPrice" },
+              close: { last: "execPrice" }, volume: { sum: "quoteAmount" } }, orderBy: ["time"], allowPartial: true });
+// Rugs: the creator sold 80 % or more of what it bought within 10 minutes.
+await ctx.compute({ range: { since: now - day, until: now }, created: { since: now - day, until: now - 600_000 },
+  where: { isCreator: true, ageMs: { lt: 600_000 } }, groupBy: ["token"],
+  measures: { bought: { sum: "tokenRaw", where: { side: "buy" } }, sold: { sum: "tokenRaw", where: { side: "sell" } },
+              soldShare: { ratio: ["sold", "bought"] } },
+  having: { soldShare: { gte: 0.8 } }, allowPartial: true });
+// A parameter grid: one read, several thresholds.
+await ctx.compute([5, 10, 50].map((t) => ({ range: { since: now - day, until: now }, groupBy: ["token"], allowPartial: true,
+  measures: { n: { count: true, where: { quoteAmount: { gte: t } } } }, having: { n: { gte: 1 } } })));
+```
+
+**Limits.** The service's time for `ctx.compute` is not your CPU (`cpuMs`)
+nor your read time: it is counted apart (`computeMs` in `GET measurements`).
+Per execution: 5 minutes of the service's time and 4 billion trades read
+(`compute_limit`); per account: 1 hour a day (`compute_limit`, resumes at
+00:00 UTC). One call: 100 000 result rows (2 000 000 with `output`,
+`compute_result_limit`), about 512 MiB for its groups and distinct values
+(`compute_memory_limit`: group less finely, narrow the range, or filter
+more). An account's calls run one at a time, on a few cores. The result's
+size counts in the history read limit (256 MiB) unless written to storage.
+A call is stopped with its execution (wall time, cancellation). All these
+can be caught. About 3 s of the service's time per day of every token (a
+whole day of trades); 30 days in about a minute and a half.
+
+**Locally.** `zyrk export --compute '<plan or [plans]>' --out data` saves
+the service's answer for that plan (`POST /v1/functions/compute`
+`{plan}`, within one request: split long ranges; relative windows are
+resolved then); `zyrk dev` answers `ctx.compute` with it (the same plan,
+same JSON) and throws `local_data_missing` with the command otherwise.
+
 ## Jobs, state, limits
 
 - Parallel work: `ctx.jobs.start({function, args, onComplete?})` → id, then
@@ -649,6 +859,7 @@ for you):
 | `GET totals/{mint}[?quote=]` | `tokenTotals` JSON for local runs (above) |
 | `GET info/{mint}` | `tokenInfo` JSON for local runs (above) |
 | `GET volume/search?…` | one `volumeSearch` page for local runs (above) |
+| `POST compute` `{plan}` | the answer of `ctx.compute(plan)` for local runs (above) |
 | `GET\|HEAD\|PUT\|DELETE storage/{area}/{key}`, `GET storage/{area}`, `GET storage/usage` | storage (above) |
 | `PUT webhook`, `GET webhook`, `DELETE webhook`, `POST webhook/rotate`, `POST webhook/test`, `GET webhook/deliveries` | webhook (above) |
 

@@ -259,11 +259,15 @@ async fn main() {
     account.workflow_read_ms = number("FUNRUN_WORKFLOW_READ_MS", account.workflow_read_ms);
     account.workflow_read_bytes =
         number("FUNRUN_WORKFLOW_READ_MB", account.workflow_read_bytes >> 20) << 20;
+    // ctx.compute: server time per account and UTC day, and per execution.
+    account.compute_daily_ms =
+        number("FUNRUN_COMPUTE_DAILY_S", account.compute_daily_ms / 1000) * 1000;
     let live_batch = options.delivery_batch;
     let exec = &mut options.exec;
     exec.cpu_ms = number("FUNRUN_EXEC_CPU_MS", exec.cpu_ms);
     exec.wall_ms = number("FUNRUN_EXEC_WALL_MS", exec.wall_ms);
     exec.read_ms = number("FUNRUN_EXEC_READ_MS", exec.read_ms);
+    exec.compute_ms = number("FUNRUN_EXEC_COMPUTE_MS", exec.compute_ms);
     exec.event_input_bytes =
         number("FUNRUN_EXEC_EVENT_INPUT_KB", exec.event_input_bytes >> 10) << 10;
     // A replay delivery multiplies it by up to ⌈1000 / 32⌉ = 32: it must

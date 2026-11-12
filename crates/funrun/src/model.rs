@@ -155,6 +155,14 @@ pub struct Usage {
     pub storage_calls: u64,
     #[serde(default, skip_serializing_if = "is_zero_f")]
     pub storage_ms: f64,
+    /// `ctx.compute`: server CPU time (every thread), calls, trades read.
+    /// Reported by the sandbox, clamped (`attempt::clamp_usage`).
+    #[serde(default, skip_serializing_if = "is_zero_f")]
+    pub compute_ms: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub compute_calls: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub compute_trades: u64,
 }
 
 fn is_zero(v: &u64) -> bool {

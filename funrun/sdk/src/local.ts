@@ -36,6 +36,7 @@ import {
 } from "./local-replay.js";
 import {
   LocalData,
+  canonical,
   ReadFailed,
   spec as readSpec,
   type ReadFailure,
@@ -76,6 +77,18 @@ function batchReadsFromEnv(): boolean {
     );
   }
   return on;
+}
+
+/** A saved `ctx.compute` answer (`ComputeResult::to_json`). */
+interface SavedCompute {
+  length: number;
+  keys: string[];
+  measures: string[];
+  columns: Record<string, { type: "text" | "f64" | "int"; values: (string | number | null)[] }>;
+  coverage: Json;
+  complete: boolean;
+  skipped: number;
+  stats: Json;
 }
 
 let bootstrapText: string | undefined;
@@ -831,6 +844,40 @@ export class LocalRunner {
       new HostError(kindOfSdkCode(f.code), f.code, f.message, f.retryAfterMs);
     const guestJson = (v: unknown) =>
       realm.JSON.parse(JSON.stringify(v) ?? "null") as unknown;
+    // ctx.compute: answers saved by `zyrk export --compute`
+    // (`ComputeResult::to_json` of the service), as the sandbox hands them
+    // to the guest: text columns as arrays, numbers as Float64Array, exact
+    // integers as bigint (or null).
+    const computeOutputs = new Map<number, { result: SavedCompute; row: number }>();
+    let computeNext = 0;
+    const computeSummary = (r: SavedCompute) => ({
+      length: r.length,
+      keys: r.keys,
+      measures: r.measures,
+      coverage: r.coverage,
+      complete: r.complete,
+      skipped: r.skipped,
+      stats: r.stats,
+    });
+    const computeObject = (r: SavedCompute) => {
+      const o = guestJson(computeSummary(r)) as Record<string, unknown>;
+      const columns = new realm.Object() as Record<string, unknown>;
+      for (const n of [...r.keys, ...r.measures]) {
+        const c = r.columns[n]!;
+        columns[n] =
+          c.type === "f64"
+            ? realm.Float64Array.from(
+                c.values.map((v) =>
+                  v === "NaN" ? NaN : v === "Infinity" ? Infinity : v === "-Infinity" ? -Infinity : Number(v),
+                ),
+              )
+            : c.type === "int"
+              ? realm.Array.from(c.values.map((v) => (v === null ? null : BigInt(String(v)))))
+              : realm.Array.from(c.values);
+      }
+      o.columns = columns;
+      return o;
+    };
     const ms = (v: unknown) =>
       typeof v === "number" && Number.isFinite(v) && Math.abs(v) < 9e15
         ? Math.trunc(v)
@@ -1035,6 +1082,61 @@ export class LocalRunner {
           () => data().infoFailure(mint),
           `No exported info for ${mint} (exports by older versions saved only its totals): zyrk export --totals ${mint}`,
         );
+      },
+      compute: (text: unknown, toStorage: unknown) => {
+        readAllowed();
+        e.usage.readCalls++;
+        let plan: unknown;
+        try {
+          plan = JSON.parse(String(text));
+        } catch {
+          throw sdkError(program("invalid_plan", "The plan is not JSON"));
+        }
+        // The answer the service gave at export (same engine): local runs
+        // and hosted ones see the same result.
+        const answer = saved(
+          () => data().computeResult(plan),
+          () => data().computeFailure(plan),
+          `No exported result for this plan: zyrk export --compute '${canonical(plan)}'`,
+        );
+        if (toStorage === true) {
+          if (Array.isArray(answer))
+            throw sdkError(program("invalid_plan", "output writes the result of one plan"));
+          const handle = computeOutputs.size + computeNext++;
+          computeOutputs.set(handle, { result: answer as SavedCompute, row: 0 });
+          return guestJson({ handle, summary: computeSummary(answer as SavedCompute) });
+        }
+        return Array.isArray(answer)
+          ? realm.Array.from(answer.map((a) => computeObject(a as SavedCompute)))
+          : computeObject(answer as SavedCompute);
+      },
+      computeChunk: (handle: unknown) => {
+        const o = computeOutputs.get(Number(handle));
+        if (!o) throw sdkError(program("invalid_argument", "Unknown compute output"));
+        const r = o.result;
+        if (o.row >= r.length) return null;
+        let text = "";
+        const names = [...r.keys, ...r.measures];
+        while (o.row < r.length && text.length < 4 * 1024 * 1024 - 64 * 1024) {
+          const parts = names.map((n) => {
+            const c = r.columns[n]!;
+            const v = c.values[o.row];
+            const value =
+              c.type === "f64"
+                ? typeof v === "number" && Number.isFinite(v) ? v : null
+                : v;
+            return `${JSON.stringify(n)}:${JSON.stringify(value)}`;
+          });
+          text += `{${parts.join(",")}}\n`;
+          o.row++;
+        }
+        const bytes = Buffer.from(text, "utf8");
+        const out = new realm.Uint8Array(bytes.length);
+        out.set(bytes);
+        return out;
+      },
+      computeDrop: (handle: unknown) => {
+        computeOutputs.delete(Number(handle));
       },
       volume: (text: unknown) => {
         readAllowed();

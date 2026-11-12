@@ -79,6 +79,16 @@ fn clamp_usage(
         host_ops: r.host_ops.min(limits.host_ops),
         peak_heap_bytes: r.peak_heap_bytes.min(limits.heap_bytes.saturating_mul(2)),
         output_bytes: r.output_bytes.min(limits.output_bytes),
+        // Every thread of the calls: at most 16 threads over our wall clock,
+        // and the execution's budget plus a second.
+        compute_ms: finite(
+            r.compute_ms,
+            (wall * 16.0).min(limits.compute_ms as f64 + 1_000.0),
+        ),
+        compute_calls: r.compute_calls.min(1 << 32),
+        compute_trades: r
+            .compute_trades
+            .min(limits.compute_trades.saturating_add(100_000_000)),
     }
 }
 
@@ -512,6 +522,16 @@ impl Attempt {
             },
             output_bytes: options.exec.output_bytes.saturating_mul(self.scale),
             host_ops: options.exec.host_ops.saturating_mul(self.scale),
+            // What is left of the account's daily ctx.compute budget.
+            compute_ms: {
+                let used = self
+                    .engine
+                    .db
+                    .read(|s| s.compute_ms_today(&self.job.account))
+                    .unwrap_or(0.0);
+                let left = (options.account.compute_daily_ms as f64 - used).max(0.0) as u64;
+                options.exec.compute_ms.min(left)
+            },
             ..options.exec.clone()
         };
         let end = self.execute(&sandbox, limits, abort).await;
@@ -1423,6 +1443,9 @@ impl Attempt {
         self.usage.read_ms = self.usage.read_ms.max(reported.read_ms);
         self.usage.read_bytes = reported.read_bytes;
         self.usage.read_calls = reported.read_calls;
+        self.usage.compute_ms = self.usage.compute_ms.max(reported.compute_ms);
+        self.usage.compute_calls = self.usage.compute_calls.max(reported.compute_calls);
+        self.usage.compute_trades = self.usage.compute_trades.max(reported.compute_trades);
         self.usage.peak_memory_bytes = self.usage.peak_memory_bytes.max(reported.peak_heap_bytes);
         self.unsettled = Some(Unsettled {
             cpu_ms: reported.cpu_ms,
