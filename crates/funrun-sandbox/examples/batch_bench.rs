@@ -111,7 +111,15 @@ fn main() {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let fd = std::os::fd::AsRawFd::as_raw_fd(&theirs);
     let mut command = Command::new(&binary);
-    command.args(["--fd", "3", "--workers", "8", "--no-live", "--history-dir", store]);
+    command.args([
+        "--fd",
+        "3",
+        "--workers",
+        "8",
+        "--no-live",
+        "--history-dir",
+        store,
+    ]);
     // `ISOLATION=1`: the sandbox's full isolation (seccomp, Landlock, netns).
     if std::env::var("ISOLATION").is_ok_and(|v| v == "1") {
         command.args(["--netns", "best-effort"]);
