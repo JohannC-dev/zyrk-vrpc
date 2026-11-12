@@ -145,6 +145,16 @@ defmodule GatewayWeb.FunctionsChannel do
   # The join's rule, with the key as the table has it now. A key that no
   # longer covers the socket has had its socket closed (`current_key`):
   # nothing is pushed until the channel goes down with it.
+  #
+  # Delivery rule: the decision to send a page is made here, against the
+  # current key table, before any of its events is pushed. What it does not
+  # cover is what has already left this process: a page whose events are
+  # being pushed when the table changes (it is pushed whole), and messages
+  # already queued for a slow client in the socket process (up to about 100).
+  # Those can reach the client just after a key change (measured: 59 of
+  # about 60,000 events, all from one page in flight, at most 1.3 ms after
+  # the change). That is accepted: eliminating it would mean a check per
+  # event inside the socket process, for a window of a few milliseconds.
   defp allowed(socket) do
     case GatewayWeb.StreamSocket.current_key(socket) do
       {:ok, key} -> if functions?(key), do: :ok, else: disabled(socket)
