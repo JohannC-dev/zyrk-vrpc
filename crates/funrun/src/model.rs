@@ -786,6 +786,8 @@ pub struct Options {
     /// the disk (state, emits, jobs, storage, webhooks), all its executions
     /// together; one second of burst. Over it, operations wait. 0: no limit.
     pub ops_per_sec: u32,
+    /// Held reads of executions (`waitMs`, [`crate::exec_wait`]).
+    pub wait: crate::exec_wait::WaitLimits,
 }
 
 impl Default for Options {
@@ -811,6 +813,7 @@ impl Default for Options {
             webhook: crate::webhooks::WebhookOptions::default(),
             replay: Default::default(),
             ops_per_sec: 2_000,
+            wait: Default::default(),
         }
     }
 }

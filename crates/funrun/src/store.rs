@@ -3,12 +3,13 @@
 //! `.await`, so nothing can slip between its checks and its writes.
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::error::{Error, Kind, Result, fault};
+use crate::exec_wait::Watchers;
 use crate::model::{
     Job, JobStatus, Manifest, Program, StoredSubscription, json_bytes, now_ms, random_id,
 };
@@ -159,20 +160,34 @@ pub struct Store {
     pub(crate) conn: Connection,
     /// Last run of the webhook expiry (`crate::webhooks`).
     pub(crate) webhook_expired_at: std::cell::Cell<i64>,
+    /// Held reads of executions ([`crate::exec_wait`]).
+    pub(crate) watchers: Arc<Watchers>,
+    /// Jobs that became settled in the open transaction: their waiters are
+    /// woken once it commits (forgotten if it rolls back).
+    settled: std::cell::RefCell<Vec<(String, String)>>,
 }
 
 /// The process-wide store behind a mutex: one connection, one writer.
 pub struct Db {
     store: Mutex<Store>,
     path: std::path::PathBuf,
+    watchers: Arc<Watchers>,
 }
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
+        let store = Store::open(path)?;
+        let watchers = store.watchers.clone();
         Ok(Db {
-            store: Mutex::new(Store::open(path)?),
+            store: Mutex::new(store),
             path: path.to_owned(),
+            watchers,
         })
+    }
+
+    /// The held reads of executions waiting on this store (no lock taken).
+    pub fn watchers(&self) -> &Arc<Watchers> {
+        &self.watchers
     }
 
     /// Size on disk of the database and its WAL (no lock, no query).
@@ -191,8 +206,14 @@ impl Db {
 
     /// Runs `run` as one `BEGIN IMMEDIATE` transaction; any error rolls it back.
     pub fn tx<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
-        let store = self.lock();
-        store.transaction(run)
+        let (result, settled) = {
+            let store = self.lock();
+            let result = store.transaction(run);
+            (result, store.take_settled())
+        };
+        // Outside the lock: a woken waiter's read does not queue behind it.
+        self.watchers.wake(&settled);
+        result
     }
 
     /// Runs `run` in a deferred (`BEGIN`) transaction: one consistent
@@ -200,8 +221,13 @@ impl Db {
     /// such as `ctx.jobs.wait`); a write inside fails nothing but would
     /// take the lock late.
     pub fn read<T>(&self, run: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
-        let store = self.lock();
-        store.begin_with("BEGIN DEFERRED", run)
+        let (result, settled) = {
+            let store = self.lock();
+            let result = store.begin_with("BEGIN DEFERRED", run);
+            (result, store.take_settled())
+        };
+        self.watchers.wake(&settled);
+        result
     }
 
     /// Raw SQL for tests (triggers that simulate storage failures).
@@ -398,6 +424,8 @@ impl Store {
         Ok(Store {
             conn,
             webhook_expired_at: std::cell::Cell::new(0),
+            watchers: Arc::new(Watchers::default()),
+            settled: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -410,7 +438,7 @@ impl Store {
             return run(self);
         }
         self.conn.execute_batch(begin)?;
-        match run(self) {
+        let result = match run(self) {
             Ok(value) => match self.conn.execute_batch("COMMIT") {
                 Ok(()) => Ok(value),
                 Err(error) => {
@@ -422,6 +450,26 @@ impl Store {
                 let _ = self.conn.execute_batch("ROLLBACK");
                 Err(error)
             }
+        };
+        if result.is_err() {
+            self.settled.borrow_mut().clear();
+        }
+        result
+    }
+
+    /// The jobs settled by the transaction that just committed.
+    fn take_settled(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.settled.borrow_mut())
+    }
+
+    /// A job became settled (final or `continued`): its held reads are
+    /// woken when the write commits, at once outside a transaction.
+    fn note_settled(&self, job: &Job) {
+        let key = (job.account.clone(), job.id.clone());
+        if self.conn.is_autocommit() {
+            self.watchers.wake(&[key]);
+        } else {
+            self.settled.borrow_mut().push(key);
         }
     }
 
@@ -924,6 +972,9 @@ impl Store {
             None => true,
         };
         if changed {
+            if job.status.is_final() || job.status == JobStatus::Continued {
+                self.note_settled(&job);
+            }
             if matches!(
                 job.status,
                 JobStatus::Acknowledged | JobStatus::Expired | JobStatus::Cancelled

@@ -39,47 +39,202 @@ defmodule GatewayWeb.FunctionsController do
       conn.method == "GET" and match?(["history" | _], segments) ->
         export(conn, key, segments, base, secret)
 
+      held_read?(conn, segments) ->
+        held_read(conn, key, segments, base, secret)
+
       true ->
-        request = [
-          method: conn.method,
-          url: base <> "/v1/" <> Enum.join(segments, "/"),
-          auth: {:bearer, secret},
-          headers: [{"x-functions-account", key.account_id}],
-          params: conn.query_params,
-          receive_timeout: 30_000,
-          retry: false,
-          redirect: false
-        ]
+        conn
+        |> request_options(key, segments, base, secret, conn.query_params)
+        |> Req.request()
+        |> answer(conn, key, segments, false)
+    end
+  end
 
-        request =
-          if conn.method in ["POST", "PUT", "PATCH"],
-            do: Keyword.put(request, :json, conn.body_params),
-            else: request
+  defp request_options(conn, key, segments, base, secret, params) do
+    request = [
+      method: conn.method,
+      url: base <> "/v1/" <> Enum.join(segments, "/"),
+      auth: {:bearer, secret},
+      headers: [{"x-functions-account", key.account_id}],
+      params: params,
+      receive_timeout: 30_000,
+      retry: false,
+      redirect: false
+    ]
 
-        case Req.request(
-               Keyword.merge(request, Application.get_env(:gateway, :functions_req_options, []))
-             ) do
-          {:ok, %{status: status, body: body} = response} when is_binary(body) ->
-            if binary_type?(response) do
-              # History exports (`/functions/history/...`): passed through
-              # undecoded, and charged by size on top of the request.
-              charge_export(key, segments, byte_size(body))
+    request =
+      if conn.method in ["POST", "PUT", "PATCH"],
+        do: Keyword.put(request, :json, conn.body_params),
+        else: request
 
-              conn
-              |> put_resp_header("cache-control", "no-store")
-              |> pass_header(response, "x-zyrk-export-usage")
-              |> put_resp_content_type(content_type(response), nil)
-              |> send_resp(status, body)
-            else
-              conn |> put_status(status) |> json(decode(body))
-            end
+    Keyword.merge(request, Application.get_env(:gateway, :functions_req_options, []))
+  end
 
-          {:ok, %{status: status, body: body}} ->
-            conn |> put_status(status) |> json(body)
+  # ---- held reads of executions ----------------------------------------------
+  #
+  # `GET executions/{id}?waitMs=N` and `POST executions/wait`: funrun holds
+  # them until an execution settles (at most 10 s), only when this gateway
+  # sends `x-functions-wait` (an older gateway never does, so funrun never
+  # holds a request on the shared pool). With a slot (Gateway.FunctionsWait)
+  # they run on their own pool, so they never take the connections of the
+  # other calls; without one, the wait is dropped and the call is an
+  # ordinary one, answered at once. `waitMs=0` holds nothing: it only asks
+  # funrun to say it supports waiting (`x-functions-waited`). One request
+  # against the quota, like any other.
 
-          {:error, _} ->
-            unavailable(conn, key)
+  @wait_header "x-functions-wait"
+  @waited_header "x-functions-waited"
+  # Above funrun's longest hold (10 s), under its 15 s request limit.
+  @held_timeout 15_000
+  # How often a held request checks that its client is still there.
+  @client_check_ms 200
+
+  defp held_read?(conn, segments) do
+    (conn.method == "GET" and match?(["executions", _], segments) and
+       Map.has_key?(conn.query_params, "waitMs")) or
+      (conn.method == "POST" and segments == ["executions", "wait"])
+  end
+
+  defp requested_wait(%{method: "GET", query_params: params}), do: parse_wait(params["waitMs"])
+  defp requested_wait(%{body_params: %{"waitMs" => ms}}) when is_integer(ms) and ms >= 0, do: ms
+  defp requested_wait(_), do: nil
+
+  defp parse_wait(text) when is_binary(text) do
+    case Integer.parse(text) do
+      {ms, ""} when ms >= 0 -> ms
+      _ -> nil
+    end
+  end
+
+  defp parse_wait(_), do: nil
+
+  defp held_read(conn, key, segments, base, secret) do
+    wait = requested_wait(conn)
+    opt_in = {@wait_header, "1"}
+
+    cond do
+      wait == 0 ->
+        # Nothing held: the ordinary pool, funrun only signals support.
+        conn
+        |> held_options(key, segments, base, secret, conn.query_params, [opt_in])
+        |> Req.request()
+        |> answer(conn, key, segments, true)
+
+      is_integer(wait) and Gateway.FunctionsWait.acquire(key.account_id) == :ok ->
+        try do
+          request =
+            conn
+            |> held_options(key, segments, base, secret, conn.query_params, [opt_in])
+            |> Keyword.merge(
+              receive_timeout: @held_timeout,
+              finch: [name: Gateway.FunctionsWait.finch()]
+            )
+
+          case await_held(conn, Task.async(fn -> Req.request(request) end)) do
+            {conn, :client_gone} -> client_gone(conn)
+            {conn, result} -> answer(result, conn, key, segments, true)
+          end
+        after
+          Gateway.FunctionsWait.release()
         end
+
+      true ->
+        # Over a cap (or a wait that is no number): today's request.
+        params = Map.delete(conn.query_params, "waitMs")
+
+        conn
+        |> held_options(key, segments, base, secret, params, [])
+        |> Req.request()
+        |> answer(conn, key, segments, false)
+    end
+  end
+
+  defp held_options(conn, key, segments, base, secret, params, headers) do
+    request = request_options(conn, key, segments, base, secret, params)
+    Keyword.update!(request, :headers, &(&1 ++ headers))
+  end
+
+  # Waits for the held request while watching the client: when it leaves,
+  # the request is killed, which closes its connection to funrun (funrun
+  # then drops its waiter).
+  defp await_held(conn, task) do
+    case Task.yield(task, @client_check_ms) do
+      {:ok, result} ->
+        {conn, result}
+
+      {:exit, _} ->
+        {conn, {:error, :held_request_failed}}
+
+      nil ->
+        case client(conn) do
+          :gone ->
+            Task.shutdown(task, :brutal_kill)
+            {conn, :client_gone}
+
+          {:open, conn} ->
+            await_held(conn, task)
+        end
+    end
+  end
+
+  # Bandit (HTTP/1): a non-blocking read of the client's socket. Bytes the
+  # client already sent (a pipelined request) are kept for Bandit to read.
+  defp client(
+         %Plug.Conn{adapter: {Bandit.Adapter, %{transport: %Bandit.HTTP1.Socket{} = t} = a}} =
+           conn
+       ) do
+    case ThousandIsland.Socket.recv(t.socket, 0, 0) do
+      {:error, :timeout} ->
+        {:open, conn}
+
+      {:ok, data} ->
+        buffered = IO.iodata_to_binary([t.buffer, data])
+        {:open, %{conn | adapter: {Bandit.Adapter, %{a | transport: %{t | buffer: buffered}}}}}
+
+      {:error, _} ->
+        :gone
+    end
+  end
+
+  defp client(conn), do: {:open, conn}
+
+  # Nothing can reach a client that left: its connection is closed without
+  # an answer (a write would only fail, and be logged as an error).
+  defp client_gone(%Plug.Conn{adapter: {Bandit.Adapter, %{transport: t} = a}} = conn) do
+    transport = %{t | keepalive: false}
+    %{conn | state: :sent, status: 499, adapter: {Bandit.Adapter, %{a | transport: transport}}}
+  end
+
+  defp client_gone(conn), do: send_resp(conn, 499, "")
+
+  defp answer(result, conn, key, segments, opted_in) do
+    case result do
+      {:ok, %{status: status, body: body} = response} when is_binary(body) ->
+        if binary_type?(response) do
+          # History exports (`/functions/history/...`): passed through
+          # undecoded, and charged by size on top of the request.
+          charge_export(key, segments, byte_size(body))
+
+          conn
+          |> put_resp_header("cache-control", "no-store")
+          |> pass_header(response, "x-zyrk-export-usage")
+          |> put_resp_content_type(content_type(response), nil)
+          |> send_resp(status, body)
+        else
+          conn
+          |> then(&if(opted_in, do: pass_header(&1, response, @waited_header), else: &1))
+          |> put_status(status)
+          |> json(decode(body))
+        end
+
+      {:ok, %{status: status, body: body} = response} ->
+        conn
+        |> then(&if(opted_in, do: pass_header(&1, response, @waited_header), else: &1))
+        |> put_status(status)
+        |> json(body)
+
+      {:error, _} ->
+        unavailable(conn, key)
     end
   end
 

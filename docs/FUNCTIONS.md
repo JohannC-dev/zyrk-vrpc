@@ -1592,6 +1592,11 @@ await client.acknowledge(id); // après avoir sauvegardé le résultat
 - `wait` suit les reprises et lève `ExecutionFailed`, `ExecutionEnded` ou
   `WaitTimeout`. Abandonner l'attente n'annule pas le calcul.
 - `waitAll(ids, { timeoutMs })` a le même contrat que `ctx.jobs.wait`.
+- Sans `pollMs`, `wait`, `run` et `waitAll` demandent au service de garder
+  la requête jusqu'à la fin de l'exécution ([attente longue](#attente-longue-waitms)) :
+  le résultat arrive dès que l'exécution se termine, avec moins de requêtes
+  (une exécution d'une minute : 6 au lieu de 61). Rien à changer côté code.
+  Avec `pollMs`, une vérification toutes les `pollMs` ms, comme avant.
 - Chaque méthode accepte un `AbortSignal`.
 
 ### Flux des exécutions
@@ -1922,10 +1927,101 @@ de mémoire du processus).
 Côté gateway rien ne change : mêmes routes, même jeton superviseur
 `FUNCTIONS_TOKEN`, même en-tête `x-functions-account`, mêmes statuts HTTP ;
 seule `FUNCTIONS_URL` pointe vers le service `funrun`. Le service coupe une
-requête au bout de 15 s et accepte 64 connexions à la fois, comme la 0.1.
-Aucune route n'est ajoutée pour les travaux : `ctx.jobs.wait` est une
-opération du sandbox, et `waitAll` côté client interroge
-`GET /executions/{id}`.
+requête au bout de 15 s et accepte 64 connexions à la fois, comme la 0.1,
+plus une par lecture retenue (`FUNRUN_WAIT_MAX_HELD`, 80 en tout par
+défaut) : les lectures retenues ne prennent rien aux autres appels.
+`ctx.jobs.wait` est une opération du sandbox ; côté client, `wait` et
+`waitAll` utilisent l'attente longue ci-dessous.
+
+### Attente longue (`waitMs`)
+
+Une lecture d'exécution peut attendre côté service au lieu de répondre tout
+de suite. Rien ne change sans le paramètre : même réponse, octet pour octet.
+
+| Route (gateway, `/v1/functions/…`) | Rôle |
+| --- | --- |
+| `GET executions/{id}?waitMs=N` | répond dès que l'exécution est **réglée** (`succeeded`, `failed`, `cancelled`, `expired`, `acknowledged`, ou `continued` : suivre `nextExecutionId`), sinon au bout de `N` ms (au plus 10 000) avec l'enregistrement courant ; même corps que sans le paramètre |
+| `POST executions/wait` `{ids, waitMs}` | 1 à 100 ids ; `{executions: [enregistrement ou {id, error: "execution_not_found"}…], waited}` dans l'ordre des ids, doublons compris ; répond dès qu'une des exécutions encore `queued`/`running` se règle, ou au bout de `waitMs`. Répond tout de suite si l'une est déjà `continued` ou inconnue, ou si aucune ne tourne |
+
+- **Signal** : l'en-tête `x-functions-waited: 1` (et `waited: true` pour la
+  route multiple) dit que l'attente a été honorée. Absent, la réponse est
+  celle d'avant (service ou gateway plus ancien, plafond atteint, arrêt du
+  service). `waitMs=0` ne retient rien : il sert seulement à savoir si le
+  service sait attendre. Une valeur qui n'est pas un entier ≥ 0 est ignorée.
+- **Quota** : une requête retenue compte pour **une** requête, comme toute
+  autre.
+- **Plafonds** (au-delà, la requête est traitée comme avant et répond tout
+  de suite, jamais d'erreur) : gateway `FUNCTIONS_WAIT_MAX_HELD` (16, aussi
+  la taille de son pool de connexions dédié) et
+  `FUNCTIONS_WAIT_MAX_HELD_PER_ACCOUNT` (4) ; funrun `FUNRUN_WAIT_MAX_HELD`
+  (16) et `FUNRUN_WAIT_MAX_HELD_PER_ACCOUNT` (4).
+- **Côté funrun** : il n'attend que si la gateway envoie `x-functions-wait: 1`
+  (une gateway plus ancienne transmet tous les paramètres sur son pool
+  partagé : sans cet en-tête, `waitMs` est ignoré). Une requête retenue ne
+  tient ni le verrou de la base ni une transaction. L'écriture qui règle une
+  exécution réveille, après son commit, les seules requêtes qui attendent
+  cette exécution ; chacune relit ses enregistrements par clé (pas de relecture
+  de toute la base, ni pour les autres). Arrêt du service, client parti :
+  libérées aussitôt.
+- **Côté gateway** : les requêtes retenues passent par leur propre pool
+  (16 connexions, délai de réponse 15 s) et ne prennent jamais les connexions
+  des autres appels ; si le client se déconnecte, la requête vers funrun est
+  coupée dans les 200 ms. Limite : derrière HTTP/2 (un client ou un proxy qui
+  parle HTTP/2 à la gateway), la gateway ne voit pas le client partir ; la
+  place reste prise jusqu'à la fin de l'attente (10 s au plus). Rien n'est
+  perdu que le gain : au-delà du plafond, les autres requêtes répondent tout
+  de suite, comme avant. Garder `FUNCTIONS_WAIT_MAX_HELD` (gateway) ≤
+  `FUNRUN_WAIT_MAX_HELD` : chaque connexion du pool dédié compte dans la
+  place que funrun réserve aux lectures retenues.
+- **Délais sur le chemin** : 10 s d'attente au plus, sous le délai de 15 s de
+  la gateway pour ces requêtes et sous le délai de 15 s de funrun (qui ne
+  borne que la réception du corps) ; le proxy HTTPS de Coolify (Traefik) ne
+  coupe pas une réponse avant 60 s par défaut (sa configuration n'est pas
+  dans ce dépôt : à vérifier si elle a été changée).
+- **Client SDK** (sans `pollMs`) : après une réponse non finale, il ne relance
+  tout de suite que si le service a signalé l'attente et l'a tenue au moins
+  90 % du `waitMs` demandé (et au moins 1 s), mesuré côté client ; sinon il
+  attend 1 s après la réponse, comme avant. Un service honnête ne répond
+  « attendu, pas fini » qu'au bout de `waitMs` ; un service ou un proxy qui
+  envoie le signal mais répond plus tôt coûte donc au plus les requêtes
+  d'avant, quel que soit le temps d'aller-retour. Un service ancien coûte
+  exactement les mêmes requêtes qu'avant. Le délai demandé ne dépasse jamais
+  le temps restant de `timeoutMs` et la requête est coupée à l'échéance.
+  `waitAll` fait un premier tour comme avant (chaque id lu, avec `waitMs=0`),
+  puis, si le service sait attendre, une seule requête `POST executions/wait`
+  pour tous les ids (ceux déjà finis compris : les statuts rendus restent ceux
+  du dernier tour), envoyée quand le deuxième tour serait parti (1 s après le
+  premier) : jamais plus de requêtes qu'avant dans une minute calendaire,
+  quelle que soit l'heure de départ. Après une réponse anticipée parce qu'une
+  exécution a fini, la suivante part à la seconde suivante de ce rythme. Une
+  reprise (`continued`) vue dans la dernière réponse est lue avant de rendre
+  les statuts, comme le dernier tour la lisait. Avec un seul id, `waitAll`
+  attend comme `wait`.
+- **Redémarrage du service** : une requête retenue est ouverte presque tout
+  le temps (une vérification par seconde ne l'était que quelques ms). Si elle
+  échoue par une erreur réseau ou un 502/503/504, l'attente n'échoue pas
+  encore : une seconde après l'échec (comme une vérification suivait une
+  réponse avant ; au plus tard à l'échéance), le client fait **une**
+  vérification simple (un tour simple pour `waitAll`) ; il échoue seulement
+  si celle-ci échoue aussi (avec cette deuxième erreur). Mesuré : funrun tué
+  (SIGKILL) et relancé en ~75 ms pendant une attente de 10 s, le client
+  survit à chaque fois, avec 4 requêtes. Ensuite il reprend
+  normalement ; à la deuxième panne de ce genre dans la même attente, il
+  revient à une vérification par seconde jusqu'à la fin. Un 429 ou une
+  autre erreur 4xx n'est jamais retenté, `pollMs` ne change rien, et aucune
+  requête ne part après l'échéance de `timeoutMs`.
+- **Échéance** : la requête retenue est coupée exactement à l'échéance de
+  `timeoutMs`, jamais après. Une exécution qui finit dans la dernière
+  demi-durée d'aller-retour avant l'échéance est donc signalée par
+  `WaitTimeout` (avant, la dernière vérification, partie à l'échéance, pouvait
+  encore la voir).
+- **Ordre de déploiement** : indifférent. funrun seul (gateway ancienne) :
+  sans `x-functions-wait` rien n'est retenu, rien ne change. Gateway seule
+  (funrun ancien) : funrun ignore `waitMs` et répond tout de suite, sans
+  `x-functions-waited` ; le client attend 1 s comme avant. SDK seul :
+  aucune réponse ne porte le signal, le client se comporte comme avant
+  (`waitAll` n'appelle la route multiple qu'une fois le signal reçu ; le
+  signal et la route arrivent ensemble dans funrun).
 
 ## Isolation
 
