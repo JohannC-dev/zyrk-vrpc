@@ -14,7 +14,7 @@ function niceMax(v: number) {
   return 10 * p;
 }
 
-export function Series({ title, what, unit, window, bucket, starts, lines, limit, format, empty, xLabels }: {
+export function Series({ title, what, unit, window, bucket, starts, lines, limit, format, empty, xLabels, scaleToData }: {
   title: string;
   /** Une phrase : ce que montre la courbe et à quoi elle sert. */
   what: string;
@@ -29,11 +29,15 @@ export function Series({ title, what, unit, window, bucket, starts, lines, limit
   /** Phrase affichée quand aucune valeur n'est au-dessus de zéro. */
   empty: string;
   xLabels: { at: number; text: string }[];
+  /** Échelle sur les données : une limite bien au-dessus (plus de 3 fois le maximum) n'écrase pas la courbe, elle est dite en texte. */
+  scaleToData?: boolean;
 }) {
   const n = starts.length;
   const all = lines.flatMap((l) => l.values.filter((v): v is number => v != null));
   const hasData = all.some((v) => v > 0);
-  const top = niceMax(Math.max(...all, limit?.value ?? 0, 0) * 1.05);
+  const dataMax = Math.max(...all, 0);
+  const offScale = !!(scaleToData && limit && limit.value > dataMax * 3);
+  const top = niceMax(Math.max(dataMax, offScale ? 0 : limit?.value ?? 0, 0) * 1.05);
   const x = (i: number) => L + ((W - L - R) * (i + 0.5)) / n;
   const y = (v: number) => TOP + (H - TOP - B) * (1 - Math.min(v, top) / top);
   const band = (W - L - R) / n;
@@ -67,7 +71,7 @@ export function Series({ title, what, unit, window, bucket, starts, lines, limit
               const last = [...l.values].reverse().find((v) => v != null);
               return <span key={l.label}><i style={{ background: l.color }} />{l.label}{last != null && <span className="muted"> (dernière : {format(last)})</span>}</span>;
             })}
-            {limit && <span><i className="fr-limit-key" />{limit.label}</span>}
+            {limit && (offScale ? <span className="muted">{limit.label}, hors échelle (bien au-dessus des valeurs)</span> : <span><i className="fr-limit-key" />{limit.label}</span>)}
             {starts.some((t) => t == null) && <span><i className="fr-off-key" />funrun arrêté</span>}
           </div>
         </>

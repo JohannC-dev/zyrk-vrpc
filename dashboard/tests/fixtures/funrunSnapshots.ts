@@ -1,5 +1,7 @@
 // Instantanés fictifs de funrun (aucune donnée réelle) : service sain, service
-// dégradé avec plusieurs problèmes à la fois, déploiement neuf et vide, et un
+// dégradé avec plusieurs problèmes à la fois (cause : mémoire pleine),
+// déploiement neuf et vide (compteurs remis à zéro au démarrage), service
+// chargé mais sain (un compte avec 500 jobs en file et un gros replay), et un
 // funrun plus ancien sans les champs récents. Servent aux tests et au rendu
 // local de la page admin « Fonctions ».
 import { BUCKET_MS, OUTCOMES, type Account, type Bucket, type Entry, type Outcomes, type Snapshot, type Usage } from "../../lib/funrun.ts";
@@ -32,13 +34,13 @@ const add = (a: Usage, b: Usage): Usage => {
 const id = (i: number) => `k17${(i * 7919).toString(36).padStart(6, "0")}q2m4x8z${i.toString(36)}`;
 export const EMAILS: Record<string, string> = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [id(i), `utilisateur${i + 1}@exemple.test`]));
 
-type Kind = "healthy" | "degraded" | "empty";
+type Kind = "healthy" | "degraded" | "empty" | "busy";
 
 function trend(kind: Kind, r: () => number): Bucket[] {
   if (kind === "empty") {
     // Démarré il y a 6 minutes : deux tranches, presque rien.
     const end = NOW - (NOW % BUCKET_MS);
-    return [end - BUCKET_MS, end].map((t) => ({ t, attempts: 0, ok: 0, failed: 0, serviceFailed: 0, cancelled: 0, refused: 0, cpuMs: 0, readMs: 0, wallMs: 0, maxRunning: 0, maxReady: 0, maxSandboxes: 0 }));
+    return [end - BUCKET_MS, end].map((t) => ({ t, attempts: 0, ok: 0, failed: 0, serviceFailed: 0, cancelled: 0, refused: 0, cpuMs: 0, readMs: 0, wallMs: 0, ranAttempts: 0, maxRunning: 0, maxReady: 0, maxSandboxes: 0 }));
   }
   const end = NOW - (NOW % BUCKET_MS);
   const out: Bucket[] = [];
@@ -52,11 +54,16 @@ function trend(kind: Kind, r: () => number): Bucket[] {
     const attempts = Math.round(load * (incident ? 1.6 : 1));
     const serviceFailed = incident ? Math.round(attempts * (0.06 + 0.04 * r())) : r() < 0.03 ? 1 : 0;
     const failed = serviceFailed + Math.round(attempts * (0.02 + 0.02 * r()));
-    const refused = incident ? Math.round(5 + 10 * r()) : 0;
+    // Chargé : un compte bute sur sa file (refus) depuis 20 min et garde des centaines de jobs prêts.
+    const busy = kind === "busy" && i < 48;
+    const refused = incident ? Math.round(5 + 10 * r()) : busy && i < 4 ? Math.round(20 + 10 * r()) : 0;
+    // Une annulation avant le départ par période : pas de durée, pas dans la moyenne.
+    const ran = attempts - 1;
     out.push({
       t, attempts, ok: attempts - failed - 1, failed, serviceFailed, cancelled: 1, refused,
-      cpuMs: attempts * 180, readMs: attempts * 90, wallMs: attempts * (incident ? 4200 : 850 + 300 * r()),
-      maxRunning: Math.min(32, Math.round(load / 6 + (incident ? 22 : 0))), maxReady: incident ? Math.round(40 + 30 * r()) : r() < 0.1 ? Math.round(3 * r()) : 0,
+      // Période enregistrée avant la mise à jour (il y a plus de 20 h) : sans `ranAttempts` et `wallMs` à 0, durée non mesurée.
+      cpuMs: attempts * 180, readMs: attempts * 90, ...(kind === "healthy" && i > 240 ? { wallMs: 0 } : { wallMs: ran * (incident ? 4200 : 850 + 300 * r()), ranAttempts: ran }),
+      maxRunning: Math.min(32, Math.round(load / 6 + (incident ? 22 : busy ? 3 : 0))), maxReady: incident ? Math.round(40 + 30 * r()) : busy ? Math.round(420 + 80 * r()) : r() < 0.1 ? Math.round(3 * r()) : 0,
       maxSandboxes: Math.min(16, Math.round(load / 12 + (incident ? 9 : 0))),
     });
   }
@@ -68,14 +75,21 @@ function entry(i: number, at: number, kind: string, code: string, extra: Partial
 }
 
 export function snapshot(kind: Kind): Snapshot {
-  const r = rng(kind === "healthy" ? 7 : kind === "degraded" ? 11 : 3);
+  const r = rng(kind === "healthy" || kind === "busy" ? 7 : kind === "degraded" ? 11 : 3);
+  const busy = kind === "busy";
   const n = kind === "empty" ? 0 : kind === "healthy" ? 25 : 25;
   const accounts: Account[] = Array.from({ length: n }, (_, i) => {
     const scale = 2000 / (i + 1);
     const hot = kind === "degraded" && i === 2;
+    // Chargé : le compte n° 1 a 500 jobs en file, ses 4 exécutions parallèles prises et 2 replays.
+    const greedy = busy && i === 0;
+    const running = hot ? 4 : greedy ? 4 : i < 6 ? Math.round(3 * r()) : 0;
+    const queued = hot ? 64 : greedy ? 500 : i < 4 ? Math.round(5 * r()) : 0;
     return {
       account: id(i),
-      running: hot ? 12 : i < 6 ? Math.round(3 * r()) : 0, waiting: hot ? 4 : 0, queued: hot ? 64 : i < 4 ? Math.round(5 * r()) : 0, workflows: i < 5 ? 1 : 0,
+      running, waiting: hot ? 4 : 0, queued, workflows: i < 5 ? 1 : 0,
+      ready: queued, oldestReadyAt: queued ? NOW - (greedy ? 40 * 60_000 : hot ? 7 * 60_000 + 12_000 : 2_000) : null,
+      heldBy: greedy || hot ? "accountParallel" : null,
       sandbox: i < (kind === "degraded" ? 15 : 7) ? { rssBytes: Math.round((hot ? 0.93 : 0.2 + 0.4 * r()) * 512 * 2 ** 20), idleMs: i < 3 ? 0 : Math.round(60_000 * r()), active: i < 3 ? 2 : 0, startedAt: NOW - Math.round(5 * HOUR * r()), bundles: 1 + Math.round(3 * r()) } : null,
       today: usage(r, scale / 4, hot ? 0.3 : 0.03, hot ? 0.12 : 0), month: usage(r, scale * 20),
     };
@@ -95,6 +109,7 @@ export function snapshot(kind: Kind): Snapshot {
   const t = trend(kind, r);
   const degraded = kind === "degraded";
   const started = kind === "empty" ? NOW - 6 * 60_000 : degraded ? NOW - 18 * HOUR : NOW - 3 * DAY - 5 * HOUR;
+  const empty = kind === "empty";
   const failures: Entry[] = kind === "empty" ? [] : [
     entry(1, NOW - 4 * 60_000, "program", "program_error", { account: id(2), program: "scan-wallets", execution: "ex_8f2a", count: degraded ? 37 : 3, at: NOW - 9 * 60_000 }),
     entry(2, NOW - 22 * 60_000, "cpu", "cpu_limit", { account: id(5), program: "backtest-ema", execution: "ex_77c1", count: 4 }),
@@ -122,27 +137,41 @@ export function snapshot(kind: Kind): Snapshot {
       stopping: false,
       probe: { ok: true, at: started + 2000, message: "" },
       liveIndex: { enabled: true, running: true, startedAt: started + 3000, restarts: degraded ? 1 : 0, lastExitAt: degraded ? NOW - 18 * HOUR + 30_000 : null, lastExit: degraded ? "exited with status 1" : "" },
-      upstream: {
-        ok: kind === "empty" ? 14 : 482_113, failed: degraded ? 57 : 3, consecutiveFailures: degraded ? 4 : 0,
-        lastOkAt: degraded ? NOW - 2 * 60_000 : NOW - 1_000, lastFailureAt: degraded ? NOW - 20_000 : NOW - 9 * HOUR, lastFailureCode: degraded ? "history_unavailable" : "upstream_unavailable",
-        newestEventMs: NOW - (degraded ? 41 * 60_000 : 3_000), newestEventSeenAt: NOW - (degraded ? 40 * 60_000 : 2_000), headSeq: 91_552_310, streamLosses: 0,
-      },
+      // Compteurs en mémoire : remis à zéro au démarrage (un service démarré il y a 6 min n'a pas d'échec d'il y a 9 h).
+      upstream: empty
+        ? { ok: 14, failed: 0, consecutiveFailures: 0, lastOkAt: NOW - 20_000, lastFailureAt: null, lastFailureCode: null, newestEventMs: null, newestEventSeenAt: null, headSeq: null, streamLosses: null,
+            gateway: { ok: 3, failed: 0, consecutiveFailures: 0, lastOkAt: NOW - 30_000, lastFailureAt: null, lastFailureCode: null }, lastEventsReadAt: null, eventsReadingSince: null }
+        : {
+          ok: 482_113, failed: degraded ? 57 : 3, consecutiveFailures: degraded ? 4 : 0,
+          lastOkAt: degraded ? NOW - 2 * 60_000 : NOW - 1_000, lastFailureAt: degraded ? NOW - 20_000 : NOW - 9 * HOUR, lastFailureCode: degraded ? "history_unavailable" : "upstream_unavailable",
+          // Chargé : aucun abonnement, funrun ne lit plus le flux depuis 3 h ; sa dernière publication vue est vieille, sans que ce soit une panne.
+          newestEventMs: NOW - (degraded ? 41 * 60_000 : busy ? 3 * HOUR : 3_000), newestEventSeenAt: NOW - (degraded ? 40 * 60_000 : busy ? 3 * HOUR : 2_000), headSeq: 91_552_310, streamLosses: 0,
+          gateway: { ok: 9_420, failed: 1, consecutiveFailures: 0, lastOkAt: NOW - 4_000, lastFailureAt: NOW - 30 * HOUR, lastFailureCode: "authorization_unavailable" },
+          lastEventsReadAt: busy ? NOW - 3 * HOUR : NOW - 1_000, eventsReadingSince: busy ? NOW - 9 * HOUR : NOW - 2 * DAY,
+        },
     },
     config: {
       maxSandboxes: 16, maxRunning: 32, maxWaiting: 16, sandboxRssBytes: 512 * 2 ** 20, sandboxIdleMs: 5 * 60_000, accountParallel: 4, accountQueued: 64,
       execCpuMs: 30_000, execWallMs: 60_000, execReadMs: 20_000, execHeapBytes: 128 * 2 ** 20, workflowCpuMs: 600_000, workflowReadMs: 300_000, workflowReadBytes: 4 * 2 ** 30,
-      heldReadsMax: 16, heldReadsPerAccount: 4,
+      heldReadsMax: 16, heldReadsPerAccount: 4, ...(busy ? { accountQueued: 500 } : {}),
       sandboxSwitches: kind === "healthy" ? { FUNRUN_BATCH_READS: "on", HISTORY_COLUMNS_DECODER: "v2", TOKEN_HISTORY_READ_AHEAD: "1" } : degraded ? { FUNRUN_BATCH_READS: "on" } : {},
     },
     capacity: {
-      sandboxes: kind === "empty" ? 0 : degraded ? 15 : 7, sandboxesRssBytes: (degraded ? 15 : 7) * 210 * 2 ** 20, running: kind === "empty" ? 0 : degraded ? 31 : 9,
-      runningAccounts: kind === "empty" ? 0 : degraded ? 6 : 4, waiting: degraded ? 6 : 0, queued: kind === "empty" ? 0 : degraded ? 142 : 3, workflows: degraded ? 9 : 2, deploying: 0,
-      dbBytes: kind === "empty" ? 180_000 : 412 * 2 ** 20, processRssBytes: 96 * 2 ** 20,
-      cgroup: { memoryBytes: (degraded ? 7.6 : 3.1) * 2 ** 30, memoryMaxBytes: 8 * 2 ** 30, memoryPeakBytes: 7.8 * 2 ** 30, oomKills: degraded ? 2 : 0, pids: degraded ? 410 : 120, pidsMax: 4096, cpuUsageUs: 9e10, cpuThrottledUs: degraded ? 8.1e9 : 4e8 },
-      oldestReadyAt: kind === "empty" ? null : degraded ? NOW - 7 * 60_000 - 12_000 : NOW - 2_000, sandboxesStarted: kind === "empty" ? 0 : degraded ? 388 : 112,
+      sandboxes: empty ? 0 : degraded ? 15 : 7, sandboxesRssBytes: (degraded ? 15 : 7) * 210 * 2 ** 20, running: empty ? 0 : degraded ? 31 : busy ? 12 : 9,
+      runningAccounts: empty ? 0 : degraded ? 6 : 4, waiting: degraded ? 6 : 0, queued: empty ? 0 : degraded ? 142 : busy ? 503 : 3, workflows: degraded ? 9 : 2, deploying: 0,
+      dbBytes: empty ? 180_000 : 412 * 2 ** 20, processRssBytes: 96 * 2 ** 20,
+      // Dégradé : 7,9 Go sur 8 Go dont presque pas de cache, la mémoire est vraiment pleine. Sain : 3,1 Go dont 1,2 Go de cache.
+      cgroup: { memoryBytes: (degraded ? 7.9 : empty ? 0.4 : 3.1) * 2 ** 30, memoryMaxBytes: 8 * 2 ** 30, memoryPeakBytes: (empty ? 0.5 : 7.95) * 2 ** 30, oomKills: degraded ? 2 : 0, pids: degraded ? 410 : empty ? 12 : 120, pidsMax: 4096,
+        cpuUsageUs: empty ? 2e8 : 9e10, cpuThrottledUs: degraded ? 8.1e9 : empty ? 0 : 4e8,
+        memoryAnonBytes: (degraded ? 7.7 : empty ? 0.2 : 1.8) * 2 ** 30, memoryInactiveFileBytes: (degraded ? 0.05 : empty ? 0.1 : 1.2) * 2 ** 30,
+        cpuPeriods: empty ? 3_600 : 2_600_000, cpuThrottledPeriods: degraded ? 210_000 : empty ? 0 : 9_000 },
+      oldestReadyAt: empty ? null : degraded ? NOW - 7 * 60_000 - 12_000 : busy ? NOW - 40 * 60_000 : NOW - 2_000, sandboxesStarted: empty ? 0 : degraded ? 388 : 112,
+      // Dégradé : jobs qui pourraient tourner mais attendent (le service est plein). Chargé : tout ce qui attend est retenu par son compte.
+      runnable: empty ? { jobs: 0, accounts: 0, oldestAt: null } : degraded ? { jobs: 78, accounts: 5, oldestAt: NOW - 7 * 60_000 - 12_000 } : { jobs: 3, accounts: 2, oldestAt: NOW - 2_000 },
+      heldBack: { accountParallel: degraded ? 64 : busy ? 380 : 0, replaySlots: busy ? 120 : 0, deploying: 0, refused: 0 },
     },
     sandboxes: accounts.filter((a) => a.sandbox).map((a, i) => ({ account: a.account, pid: 4000 + i, ...a.sandbox! })).sort((a, b) => b.rssBytes - a.rssBytes),
-    accountCount: kind === "empty" ? 0 : degraded ? 2_340 : 1_870,
+    accountCount: empty ? 0 : degraded ? 2_340 : 1_870,
     accounts,
     otherAccounts: kind === "empty" ? null : { accounts: (degraded ? 2_340 : 1_870) - 25, running: 2, waiting: 0, queued: 5, sandboxes: 0, today: minus(totalToday, listedToday), month: minus(days.reduce((u, d) => add(u, d), usage(() => 0, 0)), listedMonth) },
     days, totals: totalToday.outcomes, incidentCounts: degraded ? { sandbox_crashed: 41, store_error: 3, live_index_restart: 1 } : kind === "healthy" ? { sandbox_preempted: 1 } : {},
@@ -155,6 +184,7 @@ export function snapshot(kind: Kind): Snapshot {
     programs: {
       since: NOW - (NOW % HOUR) - (kind === "empty" ? 0 : HOUR), programCount: kind === "empty" ? 0 : degraded ? 212 : 180, untracked: 0,
       top: kind === "empty" ? [] : [
+        ...(busy ? [{ account: id(0), program: "bulk-backfill", attempts: 1_900, failed: 4, serviceFailed: 0, refused: 140, cpuMs: 3_100_000, readMs: 1_900_000, wallMs: 2_300_000, lastCode: "program_error" }] : []),
         { account: id(2), program: "scan-wallets", attempts: degraded ? 2_410 : 400, failed: degraded ? 690 : 3, serviceFailed: degraded ? 412 : 0, refused: degraded ? 133 : 0, cpuMs: degraded ? 5_900_000 : 400_000, readMs: degraded ? 3_100_000 : 90_000, wallMs: degraded ? 9_800_000 : 380_000, lastCode: degraded ? "sandbox_crashed" : "program_error" },
         { account: id(0), program: "copy-trader", attempts: 1_820, failed: 12, serviceFailed: 0, refused: 0, cpuMs: 2_400_000, readMs: 800_000, wallMs: 1_500_000, lastCode: "program_error" },
         { account: id(1), program: "daily-report", attempts: 24, failed: 1, serviceFailed: 0, refused: 0, cpuMs: 1_100_000, readMs: 2_200_000, wallMs: 900_000, lastCode: "read_limit" },
@@ -167,14 +197,15 @@ export function snapshot(kind: Kind): Snapshot {
       accounts: accounts.slice(0, 8).map((a, i) => ({ account: a.account, committedBytes: Math.round((degraded && i === 2 ? 22 : 3 / (i + 1)) * 2 ** 30), objects: 12_000 / (i + 1) | 0, areas: { short: 2 ** 29 / (i + 1), long: 2 ** 28 / (i + 1), durable: 2 ** 24 } })),
     },
     webhooks: {
-      configured: kind === "empty" ? 0 : 140, pending: degraded ? 2_310 : kind === "empty" ? 0 : 4, failed: degraded ? 83 : 0, dropped: degraded ? 12 : 0, slowAccounts: degraded ? 2 : 0,
+      configured: empty ? 0 : 140, pending: degraded ? 2_310 : empty ? 0 : 4, failed: degraded ? 83 : 0, dropped: degraded ? 12 : 0, slowAccounts: degraded ? 1 : 0,
       oldestPendingAgeMs: degraded ? 34 * 60_000 : kind === "empty" ? null : 4_000, otherAccounts: 0,
       accounts: !degraded ? [] : [
         { account: id(6), enabled: true, pending: 2_200, failed: 80, oldestPendingAgeMs: 34 * 60_000, dropped: 12, failedTotal: 400, slow: true },
-        { account: id(7), enabled: true, pending: 110, failed: 3, oldestPendingAgeMs: 6 * 60_000, dropped: 0, failedTotal: 9, slow: true },
+        { account: id(7), enabled: true, pending: 110, failed: 3, oldestPendingAgeMs: 6 * 60_000, dropped: 0, failedTotal: 9, slow: false },
       ],
     },
-    replays: { limits: { concurrent: 2, global: 8, cpuMs: 1_800_000, readBytes: 8 * 2 ** 30, maxDeliveries: 100_000 }, active: degraded ? 8 : kind === "empty" ? 0 : 1, startedToday: degraded ? 31 : kind === "empty" ? 0 : 6, accounts: [] },
+    replays: { limits: { concurrent: 2, global: 8, cpuMs: 1_800_000, readBytes: 8 * 2 ** 30, maxDeliveries: 100_000 }, active: degraded ? 8 : empty ? 0 : busy ? 3 : 1, startedToday: degraded ? 31 : empty ? 0 : 6,
+      accounts: busy ? [{ account: id(0), active: 2, startedToday: 4, failedToday: 0 }] : [] },
     exports: { enabled: true, limits: { dailyBytes: 2 * 2 ** 30, dailyReadMs: 600_000 }, accounts: kind === "empty" ? 0 : 9, requests: kind === "empty" ? 0 : 212, bytes: kind === "empty" ? 0 : (degraded ? 5.1 : 1.3) * 2 ** 30,
       readMs: 200_000, top: kind === "empty" ? [] : [{ account: id(8), requests: 90, bytes: (degraded ? 1.9 : 0.6) * 2 ** 30, readMs: 120_000 }, { account: id(9), requests: 20, bytes: 0.2 * 2 ** 30, readMs: 30_000 }] },
   };
@@ -188,7 +219,10 @@ export function oldSnapshot(): Snapshot {
   for (const k of ["latency", "heldReads", "programs"]) delete copy[k];
   delete copy.health.upstream;
   for (const k of ["heldReadsMax", "heldReadsPerAccount", "sandboxSwitches"]) delete copy.config[k];
-  for (const k of ["oldestReadyAt", "sandboxesStarted"]) delete copy.capacity[k];
-  for (const b of copy.trend) delete b.wallMs;
+  for (const k of ["oldestReadyAt", "sandboxesStarted", "runnable", "heldBack"]) delete copy.capacity[k];
+  for (const k of ["memoryAnonBytes", "memoryInactiveFileBytes", "cpuPeriods", "cpuThrottledPeriods"]) delete copy.capacity.cgroup[k];
+  for (const b of copy.trend) { delete b.wallMs; delete b.ranAttempts; }
+  for (const a of copy.accounts) { delete a.ready; delete a.oldestReadyAt; delete a.heldBy; }
+  for (const k of ["nearCap", "usedFraction"]) delete copy.storage[k];
   return copy as Snapshot;
 }

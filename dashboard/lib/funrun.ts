@@ -17,24 +17,75 @@ export const OUTCOME_LABELS: Record<OutcomeName, string> = {
   budget: "budget du workflow épuisé",
   limit: "autre limite",
   infra: "panne interne",
-  refused: "refusées (file pleine)",
+  refused: "refusées (file du compte pleine)",
 };
+
+/** Explication courte des codes affichés (le code reste affiché, pour les journaux). */
+export const CODE_LABELS: Record<string, string> = {
+  program_error: "erreur dans le code du programme",
+  cpu_limit: "le programme a dépassé son temps de calcul",
+  read_limit: "le programme a lu trop de données",
+  read_time_limit: "le programme a passé trop de temps à lire",
+  query_work_limit: "requête trop lourde",
+  wall_limit: "exécution trop longue",
+  execution_timeout: "exécution trop longue",
+  memory_limit: "le programme a dépassé sa mémoire",
+  process_memory_limit: "le processus du compte a dépassé sa mémoire",
+  sandbox_crashed: "le processus du compte s'est arrêté brutalement",
+  sandbox_killed: "le processus du compte a été tué",
+  sandbox_memory_limit: "le processus du compte a dépassé sa mémoire",
+  sandbox_preempted: "processus arrêté pour laisser la place à un autre compte",
+  sandbox_probe_failed: "le contrôle d'isolation au démarrage a échoué",
+  history_unavailable: "le service de données n'a pas répondu",
+  history_request_failed: "requête refusée par le service de données",
+  upstream_unavailable: "service de données injoignable",
+  invalid_upstream_response: "réponse illisible du service de données",
+  authorization_unavailable: "la gateway n'a pas répondu (vérification du compte)",
+  service_restarted: "exécution interrompue par un redémarrage",
+  service_capacity: "file du compte pleine",
+  store_error: "erreur de la base SQLite de funrun",
+  claim_error: "erreur de la base au lancement d'un job",
+  scheduler_error: "erreur du planificateur",
+  live_index_restart: "l'index des heures en cours a redémarré",
+  execution_failed: "exécution en échec",
+  workflow_budget_exhausted: "budget du workflow épuisé",
+  cancelled: "annulée",
+  functions_disabled: "fonctions désactivées pour ce compte",
+  program_not_found: "programme introuvable",
+  output_limit: "sortie trop grosse",
+  webhook_queue_full: "file des webhooks du compte pleine",
+};
+export const codeLabel = (code: string | null | undefined) => (code ? CODE_LABELS[code] ?? (code.startsWith("http_") ? `réponse HTTP ${code.slice(5)}` : null) : null);
 
 /** Causes qui viennent du service plutôt que du code des utilisateurs. */
 export const SERVICE_OUTCOMES: OutcomeName[] = ["memory", "sandbox", "infra"];
 
 export type Usage = { attempts: number; cpuMs: number; wallMs: number; readMs: number; readBytes: number; outputBytes: number; outcomes: Outcomes };
+/** Limite propre au compte qui retient ses jobs prêts (funrun les laisse en file exprès). */
+export type HeldBy = "accountParallel" | "replaySlots" | "deploying" | "refused";
+export const HELD_BY_LABELS: Record<HeldBy, string> = {
+  accountParallel: "ses exécutions en parallèle sont toutes prises",
+  replaySlots: "ses places de replay sont prises",
+  deploying: "programme en cours de déploiement",
+  refused: "compte refusé par la gateway",
+};
 export type Account = {
   account: string; running: number; waiting: number; queued: number; workflows: number;
+  /** Absents d'un funrun plus ancien : jobs prêts, le plus ancien, et ce qui les retient. */
+  ready?: number; oldestReadyAt?: number | null; heldBy?: HeldBy | null;
   sandbox: { rssBytes: number; idleMs: number; active: number; startedAt: number; bundles: number } | null;
   today: Usage; month: Usage;
 };
 export type Entry = { id: string; at: number; updatedAt: number; kind: string; code: string; account?: string; program?: string; execution?: string; message?: string; count: number };
 export type Bucket = { t: number; attempts: number; ok: number; failed: number; serviceFailed: number; cancelled: number; refused: number; cpuMs: number; readMs: number; maxRunning: number; maxReady: number; maxSandboxes: number;
   /** Absent d'un funrun plus ancien. */
-  wallMs?: number };
+  wallMs?: number;
+  /** Exécutions qui ont vraiment tourné (durée moyenne = wallMs / ranAttempts). Absent : durée non mesurée. */
+  ranAttempts?: number };
 export type Start = { startedAt: number; version: string; lastSeenAt: number; stoppedAt: number | null };
-export type Cgroup = { memoryBytes: number | null; memoryMaxBytes: number | null; memoryPeakBytes: number | null; oomKills: number | null; pids: number | null; pidsMax: number | null; cpuUsageUs: number | null; cpuThrottledUs: number | null } | null;
+export type Cgroup = { memoryBytes: number | null; memoryMaxBytes: number | null; memoryPeakBytes: number | null; oomKills: number | null; pids: number | null; pidsMax: number | null; cpuUsageUs: number | null; cpuThrottledUs: number | null;
+  /** Absents d'un funrun plus ancien (memory.stat, cpu.stat). */
+  memoryAnonBytes?: number | null; memoryInactiveFileBytes?: number | null; cpuPeriods?: number | null; cpuThrottledPeriods?: number | null } | null;
 
 export type Snapshot = {
   schema: 1; now: number; version: string; startedAt: number; uptimeMs: number;
@@ -52,7 +103,11 @@ export type Snapshot = {
     sandboxSwitches?: Record<string, string> };
   capacity: { sandboxes: number; sandboxesRssBytes: number; running: number; runningAccounts: number; waiting: number; queued: number; workflows: number; deploying: number; dbBytes: number; processRssBytes: number; cgroup: Cgroup;
     /** Heure de disponibilité du plus ancien job prêt à tourner (null : aucun). */
-    oldestReadyAt?: number | null; sandboxesStarted?: number };
+    oldestReadyAt?: number | null; sandboxesStarted?: number;
+    /** Jobs prêts qui pourraient démarrer maintenant (seule la capacité du service les retient). Absent : funrun plus ancien. */
+    runnable?: { jobs: number; accounts: number; oldestAt: number | null };
+    /** Jobs prêts retenus exprès par les limites de leur compte. */
+    heldBack?: Record<HeldBy, number> };
   sandboxes: { account: string; pid: number; startedAt: number; rssBytes: number; active: number; idleMs: number; bundles: number }[];
   accountCount: number;
   accounts: Account[];
@@ -75,10 +130,16 @@ export type Snapshot = {
   exports?: ExportSummary;
 };
 
-export type Upstream = {
+export type CallStats = {
   ok: number; failed: number; consecutiveFailures: number;
   lastOkAt: number | null; lastFailureAt: number | null; lastFailureCode: string | null;
+};
+/** Appels au service de données (token-api) ; `gateway` à part (absent d'un funrun plus ancien, où les deux étaient mêlés). */
+export type Upstream = CallStats & {
   newestEventMs: number | null; newestEventSeenAt: number | null; headSeq: number | null; streamLosses: number | null;
+  gateway?: CallStats;
+  /** Dernière lecture réussie du flux de marché et début de la série de lectures (null : pas lu depuis le démarrage). */
+  lastEventsReadAt?: number | null; eventsReadingSince?: number | null;
 };
 export type Latency = { windowMs: number; coveredMs: number; samples: number; wallP50Ms: number | null; wallP95Ms: number | null; readP50Ms: number | null; readP95Ms: number | null };
 export type HeldReads = { held: number; peak: number; accounts: number; granted: number; refused: number };
