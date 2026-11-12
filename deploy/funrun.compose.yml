@@ -159,7 +159,11 @@ services:
       # Ubuntu 26.04 refuses user namespaces to profiles without it.
       - apparmor=funrun
     cgroup: private
-    # ~ FUNRUN_MAX_SANDBOXES x (FUNRUN_ACCOUNT_PARALLEL + 4) threads: raise it with them.
+    # ~ FUNRUN_MAX_SANDBOXES x (FUNRUN_ACCOUNT_PARALLEL + 4 + TOKEN_HISTORY_READ_DEPTH + 1)
+    # threads: each sandbox's history reader starts, only as cold reads need
+    # them, up to TOKEN_HISTORY_READ_DEPTH (8) I/O threads and one read-ahead
+    # thread (docs/READ_PATH.md). Worst case with the defaults 4 x 21 = 84; with
+    # TOKEN_HISTORY_READ_DEPTH=64, 4 x 77 = 308. Raise it with them.
     pids_limit: 512
     # Descriptors of the orchestrator: 64 + FUNRUN_WAIT_MAX_HELD (80) HTTP
     # connections, storage files, the database, the live index. Explicit, so

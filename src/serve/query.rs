@@ -112,6 +112,31 @@ pub fn coverage(s: &Store, since: i64, until: i64) -> Result<Value> {
 /// Sealed hours plus the indexed open hours. `sealedUntilMs` keeps its meaning;
 /// `liveUntilMs` is the reception time up to which open hours are indexed.
 pub fn coverage_live(s: &Store, live: &LiveCoverage, since: i64, until: i64) -> Result<Value> {
+    coverage_with_gaps(s, live, since, until, stored_gaps(s, since, until)?)
+}
+/// The collection gaps of the index that intersect `[since, until)` (table
+/// `gaps`, when it exists), as `coverage_live` reports them: a function of
+/// the index alone, which a reader may keep while the index does not change.
+pub fn stored_gaps(s: &Store, since: i64, until: i64) -> Result<Vec<Value>> {
+    let has: bool = s.db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='gaps')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has {
+        return Ok(Vec::new());
+    }
+    Ok(s.db.prepare("SELECT from_ms,to_ms,reason FROM gaps WHERE from_ms<?2 AND to_ms>?1 ORDER BY from_ms")?
+        .query_map([since,until],|r|Ok(json!({"fromMs":r.get::<_,i64>(0)?,"toMs":r.get::<_,i64>(1)?,"reason":r.get::<_,String>(2)?})))?.collect::<Result<Vec<_>,_>>()?)
+}
+/// [`coverage_live`] with the window's [`stored_gaps`] already read.
+pub fn coverage_with_gaps(
+    s: &Store,
+    live: &LiveCoverage,
+    since: i64,
+    until: i64,
+    stored: Vec<Value>,
+) -> Result<Value> {
     let (mut available_from, end) = bounds(s);
     if s.hours.is_empty()
         && let Some(h) = live.hours.first()
@@ -126,16 +151,7 @@ pub fn coverage_live(s: &Store, live: &LiveCoverage, since: i64, until: i64) -> 
     } else {
         available_from
     };
-    let mut gaps = Vec::new();
-    let has: bool = s.db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='gaps')",
-        [],
-        |r| r.get(0),
-    )?;
-    if has {
-        gaps=s.db.prepare("SELECT from_ms,to_ms,reason FROM gaps WHERE from_ms<?2 AND to_ms>?1 ORDER BY from_ms")?
-            .query_map([since,until],|r|Ok(json!({"fromMs":r.get::<_,i64>(0)?,"toMs":r.get::<_,i64>(1)?,"reason":r.get::<_,String>(2)?})))?.collect::<Result<Vec<_>,_>>()?;
-    }
+    let mut gaps = stored;
     // Absence of an hour is not evidence of zero trades.
     let mut h = since.max(horizon).div_euclid(HOUR);
     let expected_end = if managed { now_ms() } else { end };
