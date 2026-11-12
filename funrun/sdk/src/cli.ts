@@ -31,7 +31,7 @@ import {
   type ClientError,
 } from "./errors.js";
 
-export const VERSION = "0.2.1";
+export const VERSION = "0.2.2";
 
 const print = (value: unknown) => Console.log(JSON.stringify(value, null, 2));
 
