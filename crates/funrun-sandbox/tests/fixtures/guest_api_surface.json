@@ -70,7 +70,7 @@
               "name"
             ],
             "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
-            "src": "async (plan, options) => {\n    if (plan === null || typeof plan !== \"object\")\n      throw fail(\"invalid_plan\", \"Expected a plan object (or an array of plans)\");\n    let output;\n    if (options !== undefined && options !== null) {\n      if (typeOf(options) !== \"object\") throw fail(\"invalid_argument\", \"Expected options { output }\");\n      for (const k of keys(options))\n        if (k !== \"output\") throw fail(\"invalid_argument\", \"Unknown compute option: \" + k);\n      output = options.output;\n      if (\n        output !== undefined &&\n        (typeOf(output) !== \"object\" ||\n          !computeAreas.includes(output.area) ||\n          typeof output.key !== \"string\")\n      )\n        throw fail(\"invalid_argument\", 'output is { area: \"short\" | \"long\" | \"durable\", key }');\n    }\n    let text;\n    try {\n      text = stringify(plan);\n    } catch {\n      throw fail(\"invalid_plan\", \"The plan is not JSON (write integers beyond 2^53 as decimal strings)\");\n    }\n    // The execution's share of the account's daily budget, reserved at its\n    // first call (not at its start).\n    await N.computeAsk(text);\n    if (output === undefined) return N.compute(text, false);\n    const r = N.compute(text, true);\n    let w;\n    try {\n      w = await storage[output.area].writer(output.key, { contentType: \"application/x-ndjson\" });\n      let bytes = 0;\n      for (;;) {\n        const chunk = N.computeChunk(r.handle);\n        if (chunk === null) break;\n        bytes += chunk.length;\n        await w.write(chunk);\n      }\n      const head = await w.close();\n      return freeze({\n        ...r.summary,\n        output: freeze({ area: output.area, key: output.key, rows: r.summary.length, bytes, etag: head.etag }),\n      });\n    } catch (e) {\n      if (w) await w.abort().catch(() => {});\n      throw e;\n    } finally {\n      N.computeDrop(r.handle);\n    }\n  }"
+            "src": "async (plan, options) => {\n    if (plan === null || typeof plan !== \"object\")\n      throw fail(\"invalid_plan\", \"Expected a plan object (or an array of plans)\");\n    let output;\n    if (options !== undefined && options !== null) {\n      if (typeOf(options) !== \"object\") throw fail(\"invalid_argument\", \"Expected options { output }\");\n      for (const k of keys(options))\n        if (k !== \"output\") throw fail(\"invalid_argument\", \"Unknown compute option: \" + k);\n      output = options.output;\n      if (\n        output !== undefined &&\n        (typeOf(output) !== \"object\" ||\n          !computeAreas.includes(output.area) ||\n          typeof output.key !== \"string\")\n      )\n        throw fail(\"invalid_argument\", 'output is { area: \"short\" | \"long\" | \"durable\", key }');\n    }\n    let text;\n    try {\n      text = stringify(plan);\n    } catch {\n      throw fail(\"invalid_plan\", \"The plan is not JSON (write integers beyond 2^53 as decimal strings)\");\n    }\n    // The execution's share of the account's daily budget, reserved at its\n    // first call (not at its start).\n    await N.computeAsk(text);\n    if (output === undefined) return N.compute(text, false);\n    const before = outputTurn;\n    let release;\n    outputTurn = new PromiseCtor((resolve) => {\n      release = resolve;\n    });\n    try {\n      await before;\n      return await computeOutput(text, output);\n    } finally {\n      release();\n    }\n  }"
           },
           "writable": false
         }
@@ -267,7 +267,7 @@
         "stack",
         "message"
       ],
-      "stack": "TypeError: guest\n    at program.js:121:36\n    at Object.surface (program.js:121:62)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "TypeError: guest\n    at program.js:121:36\n    at Object.surface (program.js:121:62)\n    at async invoke (funrun:bootstrap:548:16)\n    at async funrun:bootstrap:622:21"
     },
     "guestInLoop": {
       "ctor": "Error",
@@ -277,7 +277,7 @@
         "stack",
         "message"
       ],
-      "stack": "Error: inside 498192\n    at Object.surface (program.js:119:67)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "Error: inside 498192\n    at Object.surface (program.js:119:67)\n    at async invoke (funrun:bootstrap:548:16)\n    at async funrun:bootstrap:622:21"
     },
     "info": {
       "code": "invalid_argument",
@@ -289,7 +289,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: Expected a mint address\n    at Object.tokenInfo (funrun:bootstrap:555:47)\n    at Object.surface (program.js:116:36)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "Error: Expected a mint address\n    at Object.tokenInfo (funrun:bootstrap:572:47)\n    at Object.surface (program.js:116:36)\n    at async invoke (funrun:bootstrap:548:16)\n    at async funrun:bootstrap:622:21"
     },
     "side": {
       "code": "invalid_argument",
@@ -301,7 +301,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: side must be \"buy\" or \"sell\"\n    at checkWindow (funrun:bootstrap:202:13)\n    at Object.walletTrades (funrun:bootstrap:207:109)\n    at Object.surface (program.js:114:18)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "Error: side must be \"buy\" or \"sell\"\n    at checkWindow (funrun:bootstrap:202:13)\n    at Object.walletTrades (funrun:bootstrap:207:109)\n    at Object.surface (program.js:114:18)\n    at async invoke (funrun:bootstrap:548:16)\n    at async funrun:bootstrap:622:21"
     },
     "totals": {
       "code": "invalid_argument",
@@ -313,7 +313,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: Expected a mint address\n    at Object.tokenTotals (funrun:bootstrap:549:47)\n    at Object.surface (program.js:115:38)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "Error: Expected a mint address\n    at Object.tokenTotals (funrun:bootstrap:566:47)\n    at Object.surface (program.js:115:38)\n    at async invoke (funrun:bootstrap:548:16)\n    at async funrun:bootstrap:622:21"
     },
     "tradesKey": {
       "code": "invalid_argument",
@@ -325,7 +325,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: Expected an address string\n    at Object.tokenTrades (funrun:bootstrap:206:40)\n    at Object.surface (program.js:112:18)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "Error: Expected an address string\n    at Object.tokenTrades (funrun:bootstrap:206:40)\n    at Object.surface (program.js:112:18)\n    at async invoke (funrun:bootstrap:548:16)\n    at async funrun:bootstrap:622:21"
     },
     "tradesWindow": {
       "code": "invalid_argument",
@@ -337,7 +337,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: sinceMs and untilMs must be numbers (ms since epoch)\n    at checkWindow (funrun:bootstrap:199:13)\n    at Object.tokenTrades (funrun:bootstrap:207:109)\n    at Object.surface (program.js:113:18)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "Error: sinceMs and untilMs must be numbers (ms since epoch)\n    at checkWindow (funrun:bootstrap:199:13)\n    at Object.tokenTrades (funrun:bootstrap:207:109)\n    at Object.surface (program.js:113:18)\n    at async invoke (funrun:bootstrap:548:16)\n    at async funrun:bootstrap:622:21"
     },
     "volume": {
       "done": false,
