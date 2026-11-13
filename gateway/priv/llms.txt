@@ -328,7 +328,10 @@ Usage is unchanged: `wallMs` is the real duration, reads included.
 
 **Per workflow** (one invocation or delivery with all its `continue` hops,
 children and `onComplete` functions): 60 s CPU, 1 GiB of history reads,
-180 s of read time, 256 attempts; then `workflow_budget_exhausted`.
+180 s of read time, 256 attempts; then `workflow_budget_exhausted`. An
+execution alone in its workflow always has its own limits above; executions
+of one workflow running at once share what is left of its budget (each at
+least a quarter of its own limits while some is left).
 
 **Per account**
 

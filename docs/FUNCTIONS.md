@@ -1225,11 +1225,13 @@ Un `JobResult` vaut :
   **budget du workflow** de leur parent (60 s de CPU, 1 GiB lu, 180 s de
   lecture d'historique, 256 tentatives au total). Chaque exécution réserve en
   démarrant une **part** de ce qui reste du budget : sa limite normale (10 s
-  de CPU, 256 MiB, 30 s de lecture) quand il en reste beaucoup, sinon le reste
-  divisé par 8 (les exécutions parallèles d'un compte), jamais moins d'un
-  quart de sa limite normale tant qu'il en reste. Un parent et 7 enfants
-  peuvent donc tourner en même temps ; leurs limites sont alors un peu plus
-  basses. À la fin de chaque exécution, la part non consommée est rendue au
+  de CPU, 256 MiB, 30 s de lecture) quand ce qui reste le permet, sinon ce qui
+  reste divisé entre elle et les autres exécutions du workflow **en cours**,
+  jamais moins d'un quart de sa limite normale tant qu'il en reste. Une
+  exécution seule a donc toujours sa limite entière (avant le 13/11, le reste
+  était toujours divisé par 8 : 128 MiB, 7,5 s et 22,5 s au lieu de 256 MiB,
+  10 s et 30 s). Un parent et 7 enfants peuvent tourner en même temps ; leurs
+  limites sont alors un peu plus basses. À la fin de chaque exécution, la part non consommée est rendue au
   workflow. Une exécution n'est refusée (`workflow_budget_exhausted`) que
   quand un des budgets est épuisé.
 - Un travail **démarre tout de suite**, sans attendre la fin de son parent.

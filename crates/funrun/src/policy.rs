@@ -117,11 +117,13 @@ pub struct Reservation {
 }
 
 /// Share of a workflow budget reserved by one attempt: the per-execution
-/// limit when the budget is large, else a share of what remains so that
-/// `parallel_executions` attempts (a parent and its children) can run at
-/// once, but never less than a quarter of the limit (or what remains).
-fn share(exec_limit: u64, remaining: u64, parallel: u32) -> u64 {
-    let fair = remaining / u64::from(parallel.max(1));
+/// limit when what remains allows it, else an even share of what remains
+/// between this attempt and the `running` others of its workflow, but never
+/// less than a quarter of the limit (or what remains). An attempt alone in
+/// its workflow gets its whole limit (256 MiB of reads with the default
+/// 1 GiB budget, not an eighth of it).
+fn share(exec_limit: u64, remaining: u64, running: u32) -> u64 {
+    let fair = remaining / (u64::from(running) + 1);
     exec_limit.min(fair.max(exec_limit / 4)).min(remaining)
 }
 
@@ -131,14 +133,20 @@ fn share(exec_limit: u64, remaining: u64, parallel: u32) -> u64 {
 /// attempts of one workflow cannot each spend the whole remainder. Refused
 /// only when a budget is exhausted.
 pub fn admit(store: &Store, options: &Options, job: &Job) -> Result<Reservation> {
-    let reservation = reserve(&store.workflow_usage(&job.workflow)?, options)?;
+    let running = store.running_in_workflow(&job.workflow, &job.id)?;
+    let reservation = reserve(&store.workflow_usage(&job.workflow)?, options, running)?;
     store.charge_workflow(job, &reservation.charge())?;
     Ok(reservation)
 }
 
-/// The reservation [`admit`] makes for a workflow that used `prior` (the
-/// inline attempts of a replay keep their workflows in memory).
-pub fn reserve(prior: &crate::store::WorkflowUsage, options: &Options) -> Result<Reservation> {
+/// The reservation [`admit`] makes for a workflow that used `prior`, with
+/// `running` other attempts of it running now (the inline attempts of a
+/// replay keep their workflows in memory).
+pub fn reserve(
+    prior: &crate::store::WorkflowUsage,
+    options: &Options,
+    running: u32,
+) -> Result<Reservation> {
     let limits = &options.account;
     let remaining = |limit: u64, used: f64| (limit as f64 - used).max(0.0) as u64;
     let cpu_left = remaining(limits.workflow_cpu_ms, prior.cpu);
@@ -151,11 +159,10 @@ pub fn reserve(prior: &crate::store::WorkflowUsage, options: &Options) -> Result
     {
         return Err(fault(Kind::Limit, "workflow_budget_exhausted").into());
     }
-    let parallel = limits.parallel_executions;
     Ok(Reservation {
-        cpu_ms: share(options.exec.cpu_ms, cpu_left, parallel),
-        read_bytes: share(options.exec.read_bytes, reads_left, parallel),
-        read_ms: share(options.exec.read_ms, read_ms_left, parallel),
+        cpu_ms: share(options.exec.cpu_ms, cpu_left, running),
+        read_bytes: share(options.exec.read_bytes, reads_left, running),
+        read_ms: share(options.exec.read_ms, read_ms_left, running),
     })
 }
 
@@ -309,6 +316,31 @@ mod tests {
         );
         job.workflow = "wf".into();
         job
+    }
+
+    /// [`admit`], the job then stored as running (a sibling of the next).
+    fn admit_running(db: &Db, options: &Options, id: &str) -> Result<Reservation> {
+        db.tx(|s| {
+            let r = admit(s, options, &job(id))?;
+            let mut running = job(id);
+            running.status = crate::model::JobStatus::Running;
+            s.put_job(&running)?;
+            Ok(r)
+        })
+    }
+
+    #[test]
+    fn an_attempt_alone_in_its_workflow_gets_its_whole_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("f.sqlite")).unwrap();
+        let options = Options::default();
+        let r = db.tx(|s| admit(s, &options, &job("j0"))).unwrap();
+        let exec = &options.exec;
+        assert_eq!(
+            (r.cpu_ms, r.read_bytes, r.read_ms),
+            (exec.cpu_ms, exec.read_bytes, exec.read_ms)
+        );
+        assert_eq!(r.read_bytes, 256 << 20);
     }
 
     /// Settles a finished attempt like `Attempt::settle`.
@@ -584,9 +616,7 @@ mod tests {
         assert_eq!(parallel, 8);
         let mut reserved = Vec::new();
         for i in 0..parallel {
-            let r = db
-                .tx(|s| admit(s, &options, &job(&format!("j{i}"))))
-                .unwrap();
+            let r = admit_running(&db, &options, &format!("j{i}")).unwrap();
             // A share, never less than a quarter of the per-execution limit.
             assert!(
                 r.cpu_ms <= exec.cpu_ms && r.cpu_ms >= exec.cpu_ms / 4,
@@ -596,13 +626,15 @@ mod tests {
             assert!(r.read_ms <= exec.read_ms && r.read_ms >= exec.read_ms / 4);
             reserved.push(r);
         }
-        // The first one gets an even share of the whole budget.
-        assert_eq!(reserved[0].cpu_ms, options.account.workflow_cpu_ms / 8);
-        assert_eq!(
-            reserved[0].read_bytes,
-            options.account.workflow_read_bytes / 8
-        );
-        assert_eq!(reserved[0].read_ms, options.account.workflow_read_ms / 8);
+        // The first one, alone then, gets its whole limits; together they
+        // stay within the workflow's budget.
+        assert_eq!(reserved[0].cpu_ms, exec.cpu_ms);
+        assert_eq!(reserved[0].read_bytes, exec.read_bytes);
+        assert_eq!(reserved[0].read_ms, exec.read_ms);
+        let sum = |f: fn(&Reservation) -> u64| reserved.iter().map(f).sum::<u64>();
+        assert!(sum(|r| r.cpu_ms) <= options.account.workflow_cpu_ms);
+        assert!(sum(|r| r.read_bytes) <= options.account.workflow_read_bytes);
+        assert!(sum(|r| r.read_ms) <= options.account.workflow_read_ms);
         // Unused reservations are returned when attempts end.
         let used = Reservation {
             cpu_ms: 150,
@@ -617,9 +649,10 @@ mod tests {
         assert_eq!(usage.cpu, 8.0 * 150.0);
         assert_eq!(usage.reads, 8 * (20 << 20));
         assert_eq!(usage.read_ms, 8_000.0);
-        // With the budget back, the next attempt gets a full limit again.
+        // With the budget back and its siblings still marked running, the
+        // next attempt gets an even share of what remains.
         let next = db.tx(|s| admit(s, &options, &job("j8"))).unwrap();
-        assert_eq!(next.cpu_ms, exec.cpu_ms.min((60_000 - 1_200) / 8));
+        assert_eq!(next.cpu_ms, exec.cpu_ms.min((60_000 - 1_200) / 9));
     }
 
     #[test]
@@ -661,9 +694,9 @@ mod tests {
                 "read_bytes" => assert_eq!(usage.reads, limits.workflow_read_bytes),
                 _ => assert_eq!(usage.read_ms, limits.workflow_read_ms as f64),
             }
-            // Running attempts' reservations also count: none is admitted
-            // past the budget while siblings hold all of it.
-            assert!(admitted >= 6, "{budget}: {admitted}");
+            // One after another, each spending its whole limit: the budget
+            // over the per-execution limit (1 GiB / 256 MiB of reads).
+            assert!(admitted >= 4, "{budget}: {admitted}");
         }
     }
 
@@ -674,7 +707,7 @@ mod tests {
         let options = Options::default();
         let mut cpu = 0;
         let mut n = 0;
-        while let Ok(r) = db.tx(|s| admit(s, &options, &job(&format!("j{n}")))) {
+        while let Ok(r) = admit_running(&db, &options, &format!("j{n}")) {
             cpu += r.cpu_ms;
             n += 1;
             assert!(n < 100);
