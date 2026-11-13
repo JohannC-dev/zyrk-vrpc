@@ -1019,6 +1019,7 @@ export class LocalRunner {
         withEvents: unknown,
         withOrder: unknown,
         withTx: unknown,
+        columns: unknown,
       ) => {
         if (typeof key !== "string")
           throw sdkError(
@@ -1058,6 +1059,12 @@ export class LocalRunner {
               withEvents: withEvents === true,
               withOrder: withOrder === true,
               withTx: withTx === true,
+              columns:
+                typeof columns === "string"
+                  ? columns === ""
+                    ? []
+                    : columns.split(",")
+                  : null,
             }),
             sinceMs,
             untilMs,

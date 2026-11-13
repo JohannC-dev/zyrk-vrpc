@@ -195,16 +195,31 @@
     const withEvents = !!w.withEvents;
     const withOrder = !!w.withOrder;
     const withTx = !!w.withTx;
+    const rawColumns = w.columns;
+    // One string of names (checked by the reader); `null`: every column.
+    let columns = null;
+    if (rawColumns !== undefined && rawColumns !== null) {
+      if (!isArray(rawColumns)) throw fail("invalid_argument", "columns must be an array of column names");
+      const n = rawColumns.length;
+      let text = "";
+      for (let i = 0; i < n; i++) {
+        const c = rawColumns[i];
+        if (typeof c !== "string") throw fail("invalid_argument", "columns must be an array of column names");
+        text = i === 0 ? c : text + "," + c;
+      }
+      columns = text;
+    }
     if (typeof since !== "number" || typeof until !== "number")
       throw fail("invalid_argument", "sinceMs and untilMs must be numbers (ms since epoch)");
     const side = rawSide === undefined ? "any" : rawSide;
     if (side !== "any" && side !== "buy" && side !== "sell")
       throw fail("invalid_argument", 'side must be "buy" or "sell"');
-    return { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx };
+    return { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx, columns };
   };
   const trades = (kind) => (key, w) => {
     if (typeof key !== "string") throw fail("invalid_argument", "Expected an address string");
-    const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx } = checkWindow(w);
+    const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx, columns } =
+      checkWindow(w);
     return freeze({
       [asyncIterator]() {
         let after = null;
@@ -212,7 +227,7 @@
         return {
           async next() {
             if (done) return { done: true, value: undefined };
-            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);
+            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx, columns);
             if (batch === null) {
               done = true;
               return { done: true, value: undefined };
@@ -702,7 +717,8 @@
   const waiting = () => open && !direct;
   const tradesBatched = (kind) => (key, w) => {
     if (typeof key !== "string") throw fail("invalid_argument", "Expected an address string");
-    const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx } = checkWindow(w);
+    const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx, columns } =
+      checkWindow(w);
     return freeze({
       [asyncIterator]() {
         let after = null;
@@ -713,7 +729,7 @@
         const end = () => ({ done: true, value: undefined });
         const read = () => {
           if (done) return end();
-          const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);
+          const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx, columns);
           if (batch === null) {
             done = true;
             return end();
@@ -725,7 +741,7 @@
         const hint = (e) => {
           if (done || mark === e) return false;
           mark = e;
-          N.hint(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);
+          N.hint(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx, columns);
           return true;
         };
         const nextNow = async () => {

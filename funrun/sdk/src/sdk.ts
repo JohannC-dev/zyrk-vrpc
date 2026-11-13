@@ -78,7 +78,64 @@ export interface Window {
 export interface TradeQuery extends Window {
   /** Only buys or only sells. Default: both. */
   readonly side?: "buy" | "sell";
+  /**
+   * Only these columns of each {@link HourBatch} (the others are
+   * `undefined`; `hour`, `source`, `complete`, `skipped`, `length` and
+   * `addresses` are always there, and the groups `withMarket`, `withOrder`,
+   * `withTx`, `withSignatures` ask for come whole). Same values as without
+   * `columns`, but `addresses` holds only the addresses these columns name,
+   * so their indexes differ. Token reads of {@link FastColumn}s only (no
+   * `with*` option) are served from pre-decoded columns: several times
+   * faster for backtests over many tokens. Fewer columns also count less
+   * against the read limit.
+   */
+  readonly columns?: readonly Column[];
 }
+
+/** A column of {@link HourBatch} a read can ask for (`columns`). */
+export type Column =
+  | FastColumn
+  | "receivedMs"
+  | "pool"
+  | "price"
+  | "priceSol"
+  | "priceUsd"
+  | "quotePriceUsd"
+  | "usdValue"
+  | "market.tokenReserve"
+  | "market.quoteReserve"
+  | "market.virtualTokenReserve"
+  | "market.virtualQuoteReserve"
+  | "market.poolFeeBps"
+  | "market.routeFeeBps"
+  | "market.holderRewardsBps"
+  | "market.creatorFeeRecipient"
+  | "market.signer"
+  | "market.priorityFeeRaw"
+  | "market.event";
+
+/**
+ * Columns kept pre-decoded: a token read asking for these only is served
+ * from them. The execution price is `quoteAmount[i] / tokenAmount[i]` (or
+ * exactly, from `quoteRaw` and `tokenRaw`).
+ */
+export type FastColumn =
+  | "line"
+  | "op"
+  | "slot"
+  | "timeMs"
+  | "side"
+  | "protocol"
+  | "mint"
+  | "trader"
+  | "quoteMint"
+  | "tokenRaw"
+  | "tokenDecimals"
+  | "quoteRaw"
+  | "quoteDecimals"
+  | "tokenAmount"
+  | "quoteAmount"
+  | "market.flags";
 
 /** `HourBatch.side` values. */
 export const Side = { buy: 0, sell: 1, event: 2 } as const;
