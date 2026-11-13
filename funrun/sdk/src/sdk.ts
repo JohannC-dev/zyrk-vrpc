@@ -417,7 +417,8 @@ export type TokenMetadata = {
   readonly quoteUri: string | null;
   /**
    * Decimals of `quoteMint`: the row's, else 9 for SOL and 6 for USDC, else
-   * `null` (absent from metadata saved by older exports).
+   * those of the quote table (rows sent before 2026-10-29 18:15 UTC lack
+   * them), else `null` (absent from metadata saved by older exports).
    */
   readonly quoteDecimals?: number | null;
   /** Time, slot and signature of the row the values come from. */

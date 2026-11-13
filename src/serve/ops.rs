@@ -140,11 +140,46 @@ pub fn mul_micro(a: &Value, b: &Value) -> Option<i64> {
     i64::try_from(r).ok()
 }
 
+/// Decimals of the quote of a provider row: its `quoteDecimals`, else SOL's
+/// and USDC's, else [`archived_quote_decimals`].
 pub fn quote_decimals(row: &Value, quote_mint: &str) -> Option<u8> {
     if let Some(d) = row.get("quoteDecimals").and_then(Value::as_u64) {
         return u8::try_from(d).ok();
     }
-    known_quote_decimals(quote_mint)
+    known_quote_decimals(quote_mint).or_else(|| archived_quote_decimals(quote_mint))
+}
+
+/// Start of the provider rows with `quoteDecimals` (2026-10-29 18:15:31.896
+/// UTC, archives and live alike): before it, the provider sent no
+/// `quoteDecimals` for any quote, so rows quoted outside SOL/USDC need
+/// [`archived_quote_decimals`].
+pub const QUOTE_DECIMALS_SINCE_MS: i64 = 1_793_297_731_896;
+
+/// Decimals of a quote mint other than SOL/USDC, for the rows sent before
+/// [`QUOTE_DECIMALS_SINCE_MS`] (they lack `quoteDecimals`); `None` for a
+/// mint not in the table (its trades stay rejected). The table
+/// (`quote_decimals.txt`, 2 012 mints) comes from provider data only, every
+/// source agreeing: `quoteDecimals` of the rows of 2026-11-06 16h to 11-07
+/// 15h, and `decimals` of the quote's own rows (that hour range and the
+/// archives of 2026-10-18 15h, 10-24 12h, 10-28 06h). A mint's decimals never
+/// change, so a row carrying `quoteDecimals` always agrees with it. Used only
+/// when a row has no `quoteDecimals`, for trades and pool events; fee rows
+/// keep [`known_quote_decimals`] (`fee_ctx`).
+pub fn archived_quote_decimals(quote_mint: &str) -> Option<u8> {
+    static TABLE: std::sync::OnceLock<std::collections::HashMap<&'static str, u8>> =
+        std::sync::OnceLock::new();
+    TABLE
+        .get_or_init(|| {
+            include_str!("quote_decimals.txt")
+                .lines()
+                .filter_map(|l| {
+                    let (mint, d) = l.split_once(' ')?;
+                    Some((mint, d.parse().ok()?))
+                })
+                .collect()
+        })
+        .get(quote_mint)
+        .copied()
 }
 
 pub fn known_quote_decimals(quote_mint: &str) -> Option<u8> {
@@ -305,6 +340,55 @@ pub fn row_ops(row: &Value, out: &mut Vec<Op>) -> RowOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The quote table: the quotes of the customer reads of October (ZEC
+    /// `A7bdi…` 8, SPCX and TTWO 6, PUMP 6), the two `…pump` mints with 9
+    /// decimals (a mint's suffix does not give them), no SOL/USDC, every
+    /// entry at most 18; a row's own `quoteDecimals` comes first.
+    #[test]
+    fn archived_quote_decimals_fill_rows_without_quote_decimals() {
+        use serde_json::json;
+        for (mint, d) in [
+            ("A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS", 8),
+            ("SPCXxcqXj6e5dJDVNovHN8744zkbhM2bYudU45BimGb", 6),
+            ("TTWofwAge91oFhZs7kpQdyrVRkmevgM88xijGvQFbKo", 6),
+            ("pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn", 6),
+            ("2tAnnadRwufRnXY56LgJmNQbojoa37TNLY8EPjNwpump", 9),
+        ] {
+            assert_eq!(archived_quote_decimals(mint), Some(d), "{mint}");
+        }
+        let lines: Vec<&str> = include_str!("quote_decimals.txt").lines().collect();
+        assert_eq!(lines.len(), 2012);
+        for l in &lines {
+            let (m, d) = l.split_once(' ').unwrap();
+            assert!(
+                d.parse::<u8>().unwrap() <= 18 && m != SOL_MINT && m != USDC_MINT,
+                "{l}"
+            );
+            assert_eq!(archived_quote_decimals(m), d.parse().ok());
+        }
+        assert_eq!(
+            archived_quote_decimals("Unknownquote11111111111111111111111111111111"),
+            None
+        );
+        // `known_quote_decimals` (volume search, fee rows) is unchanged.
+        assert_eq!(
+            known_quote_decimals("A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS"),
+            None
+        );
+        let zec = "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS";
+        let mut row = json!({"pool":"pump","mint":"M","timestamp":5,"block":1,
+            "quoteMint":zec,"decimals":6,"action":"buy",
+            "breakdown":[{"action":"buy","tokenAmount":"1.5","quoteAmount":"0.9037633"}]});
+        let mut out = Vec::new();
+        assert_eq!(row_ops(&row, &mut out).skipped_ops, 0);
+        assert_eq!((out[0].quote_decimals, out[0].quote_raw), (8, 90_376_330));
+        assert_eq!(rejected_ops(&row), 0);
+        row["quoteDecimals"] = 7.into();
+        out.clear();
+        row_ops(&row, &mut out);
+        assert_eq!((out[0].quote_decimals, out[0].quote_raw), (7, 9_037_633));
+    }
 
     /// `rejected_ops` counts what `row_ops` rejects, on every way a row or an
     /// operation is rejected.

@@ -443,12 +443,31 @@ la lecture de ce compte ne rend pas la création.
 
 **Tokens cotés hors SOL.** Un token dont le pool est coté en USDC ou dans un
 autre token se lit comme les autres : ses trades portent `quoteMint` et
-`quoteDecimals` (celles du fournisseur, présentes sur toutes ces lignes).
+`quoteDecimals` (celles du fournisseur, présentes sur ces lignes depuis le
+29 octobre 2026 à 18 h 15 UTC).
 Mesuré sur trois heures locales : 22 à 23 % des tokens échangés dans l'heure
 n'ont aucun trade en SOL (1 111 sur 5 053, 1 879 sur 8 318, 1 331 sur 6 433),
 et au moins 7,8 % des lignes de trade sur 24 heures (1,65 million sur 21,1
 millions, comptées sur les 25 devises les plus actives de chaque heure) sont
 cotées hors SOL ; leurs opérations rejetées : 37 sur 1,69 million.
+
+**Heures d'avant le 29 octobre 18 h 15 UTC.** Le fournisseur n'envoyait pas
+`quoteDecimals` avant cet instant (archives et direct, aucune ligne cotée
+hors SOL/USDC n'en a : 0 sur 39 583 dans l'heure du 18 octobre 15 h ; la
+première ligne qui en a est de 1793297731896). Ces lignes sont lues aux
+décimales d'une table de 2 012 devises tirée des données du fournisseur
+(`quoteDecimals` des lignes récentes et `decimals` des lignes de la devise
+elle-même, toutes concordantes ; ZEC `A7bdi…` 8, SPCX et TTWO 6, PUMP 6) :
+le résultat est celui des mêmes lignes avec `quoteDecimals`, partout (lectures
+hébergées, HTTP, totaux, replays, export local). Une ligne qui porte
+`quoteDecimals` garde les siennes. Une devise absente de la table garde ses
+trades rejetés (`skipped`, `normalizationSkipped`) : mesuré sur trois heures
+d'archive (18, 24 et 28 octobre), 96 opérations rejetées sur 108 111 au lieu
+de toutes (les autres rejets sont des ajouts et retraits de liquidité, comme
+en SOL). Les décimales ne se déduisent ni de la fin du mint (deux mints
+`…pump` ont 9 décimales) ni des chiffres écrits dans les montants. Avant
+cette version, tous ces trades étaient rejetés : seules les lignes de frais
+restaient, et sans `allowPartial` la lecture échouait (`partial_coverage`).
 
 **Lire une devise.** Une lecture de token (`tokenTrades`, totaux, HTTP) rend
 les lignes de ce mint seulement : ses propres trades, dans ses propres pools
@@ -521,7 +540,8 @@ toutes celles du token (`[{quoteMint, buys, sells}]`, sur les heures retenues
 et ouvertes, le plus de trades d'abord) et `quoteDecimals` les décimales de
 `cumulativeRaw`, `buyRaw` et `sellRaw` : 9 pour SOL, 6 pour USDC, sinon
 `quoteDecimals` de la ligne `create` du token ou de sa dernière ligne quand
-elles sont dans cette devise. Sans elles (`null`), les montants restent à 18
+elles sont dans cette devise, sinon celles de la table des devises (lignes
+d'avant le 29 octobre, voir « Tokens cotés hors SOL »). Sans elles (`null`), les montants restent à 18
 décimales et `sinceCreation.complete` est `false`. Avant cette version, une
 devise autre que SOL/USDC était toujours à 18 décimales et jamais complète, et
 un token coté hors SOL lu sans `quote` rendait 0 trade sans dire dans quelle
@@ -573,8 +593,9 @@ récente qu'on atteint sans parcours (`null` si aucune) :
 - `name`, `symbol`, `uri` : les blocs ne les gardent pas ; pour une heure
   scellée ils viennent de `tokens.t2` (voir « Noms des tokens » plus haut),
   avec `namesAsOfMs` et `namesTruncated`. `quoteDecimals` : celles de la
-  ligne (le fournisseur les donne pour toute devise sauf SOL), sinon 9 pour
-  SOL et 6 pour USDC, sinon `null`. `quoteName/Symbol/Uri` n'existent
+  ligne (le fournisseur les donne pour toute devise sauf SOL depuis le 29
+  octobre 2026), sinon 9 pour SOL et 6 pour USDC, sinon celles de la table
+  des devises, sinon `null`. `quoteName/Symbol/Uri` n'existent
   que pour certaines devises.
 - `supply` : valeur du fournisseur en unités du token (peut être décimale).
 

@@ -369,3 +369,58 @@ fn bounds_count_only_for_the_revision_they_were_read_with() -> Result<()> {
     );
     Ok(())
 }
+
+/// An hour of rows sent before 2026-10-29 18:15 UTC (no `quoteDecimals`)
+/// may have been sealed when its trades quoted outside SOL/USDC were all
+/// rejected: its stored count (`hours.norm_skips`) then overstates what a
+/// read rejects now (`ops::archived_quote_decimals`). Such an hour, left out
+/// after the window, is read instead (its count recomputed); a count of 0
+/// stays trusted. Before: the stale count was reported.
+#[test]
+fn a_stale_normalization_count_of_an_october_hour_is_recomputed() -> Result<()> {
+    let _g = serial();
+    // 2026-10-24 00h UTC.
+    const OLD: i64 = 498_000;
+    let w = (OLD * H, (OLD + 1) * H);
+    let mut rows = Vec::new();
+    for (i, h) in [OLD - 1, OLD, OLD + 1].into_iter().enumerate() {
+        for k in 0..3 {
+            rows.push((
+                h,
+                at(
+                    i as u64 * 10 + k + 1,
+                    MINT,
+                    h * H + 1000 + k as i64 * 60_000,
+                ),
+            ));
+        }
+    }
+    // Hour OLD+1: a trade without amounts (rejected) and one quoted in ZEC
+    // without `quoteDecimals` (read now, rejected by the seal of then).
+    rows[7].1["breakdown"][0]["quoteAmount"] = "x".into();
+    rows[8].1["quoteMint"] = "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS".into();
+    let dir = fixture_blocks(&rows, &[1])?;
+    fill_bounds(dir.path(), None)?;
+    let db = rusqlite::Connection::open(dir.path().join("index.sqlite"))?;
+    let stored = |h: i64| -> Result<i64> {
+        Ok(
+            db.query_row("SELECT norm_skips FROM hours WHERE hour=?1", [h], |r| {
+                r.get(0)
+            })?,
+        )
+    };
+    assert_eq!(stored(OLD + 1)?, 1);
+    db.execute("UPDATE hours SET norm_skips=2 WHERE hour=?1", [OLD + 1])?;
+    let (on, hours) = pages(dir.path(), w, "", 1000, false)?;
+    let (off, _) = pages(dir.path(), w, "", 1000, true)?;
+    assert_eq!(on, off);
+    let of = |h: i64| hours.iter().find(|x| x["hour"] == h).cloned().unwrap();
+    assert_eq!(of(OLD + 1)["normalizationSkipped"], 1, "{hours:?}");
+    assert!(of(OLD + 1).get("prepared").is_none(), "{hours:?}");
+    // The hour before (count 0) is still left out.
+    assert_eq!(
+        of(OLD - 1),
+        json!({"hour": OLD - 1, "prepared": false, "normalizationSkipped": 0})
+    );
+    Ok(())
+}
