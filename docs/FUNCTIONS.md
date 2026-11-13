@@ -711,10 +711,12 @@ const r = await ctx.compute({
 }, { output: { area: "short", key: "copy/2026-11-07.jsonl" } });
 ```
 
-Mesuré sur 3 vraies heures (5 fichiers d'heure, 4,9 M trades, 100 000
-premières lignes vérifiées contre la référence) : 4 s de temps service.
-L'évaluation des ancres se fait dans un seul fil (le fil de fusion) : c'est
-le poste le plus cher de ces plans.
+Mesuré sur une vraie journée (22 M trades, colonnes pré-décodées, 100 000
+lignes identiques à la référence) : 24 s de temps service, 19 s de durée
+murale ; 3,7 s sur 3 heures. L'évaluation des ancres se fait dans un seul
+fil (le fil de fusion) : c'est le poste le plus cher de ces plans, et ce qui
+borne leur fenêtre en pratique (la durée murale compte dans les 60 s de
+l'exécution).
 
 **Drapeaux.** `marketFlags` = `market.flags` d'une lecture (`MarketFlag`),
 `chainBreak` et `chainUnchecked` compris, tels qu'une lecture sans
