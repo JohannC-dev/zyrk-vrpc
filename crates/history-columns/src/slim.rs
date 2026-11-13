@@ -93,7 +93,12 @@ impl HourScan {
 /// Token `t.key`'s trades of the hour of `p` in blocks `blocks` (the read's
 /// plan), for a read of columns `mask` (within [`column::FAST`]). `None`:
 /// the file cannot answer this read exactly (read the blocks).
-pub(crate) fn token_hour(p: &Partial, t: &Target, mask: u64, blocks: &[u32]) -> Result<Option<Slim>> {
+pub(crate) fn token_hour(
+    p: &Partial,
+    t: &Target,
+    mask: u64,
+    blocks: &[u32],
+) -> Result<Option<Slim>> {
     debug_assert!(!t.wallet && mask & !column::FAST == 0);
     let me = Key::of(t.key);
     let mut mine: Option<u32> = None;
@@ -177,7 +182,8 @@ pub(crate) fn token_hour(p: &Partial, t: &Target, mask: u64, blocks: &[u32]) -> 
         } else {
             // A read of one side checks no chain (`batch::chain`).
             for x in &mut trades {
-                x.flags = (x.flags & !(mf::CHAIN_BREAK | mf::CHAIN_UNCHECKED)) | mf::CHAIN_UNCHECKED;
+                x.flags =
+                    (x.flags & !(mf::CHAIN_BREAK | mf::CHAIN_UNCHECKED)) | mf::CHAIN_UNCHECKED;
             }
         }
     }
@@ -186,7 +192,10 @@ pub(crate) fn token_hour(p: &Partial, t: &Target, mask: u64, blocks: &[u32]) -> 
     trades.sort_by_key(|x| (x.line, x.op));
     let mut kept: Vec<Trade> = Vec::with_capacity(trades.len());
     for x in trades {
-        if kept.last().is_some_and(|l| (l.line, l.op) == (x.line, x.op)) {
+        if kept
+            .last()
+            .is_some_and(|l| (l.line, l.op) == (x.line, x.op))
+        {
             kept.pop();
         }
         kept.push(x);
@@ -194,7 +203,12 @@ pub(crate) fn token_hour(p: &Partial, t: &Target, mask: u64, blocks: &[u32]) -> 
     let (traders, quotes) = (mask & column::TRADER != 0, mask & column::QUOTE_MINT != 0);
     let mut ids: Vec<u32> = kept
         .iter()
-        .flat_map(|x| [if traders { x.trader } else { NONE }, if quotes { x.quote } else { NONE }])
+        .flat_map(|x| {
+            [
+                if traders { x.trader } else { NONE },
+                if quotes { x.quote } else { NONE },
+            ]
+        })
         .filter(|&i| i != NONE)
         .collect();
     ids.sort_unstable();

@@ -748,12 +748,10 @@ impl ColumnsReader {
                                 ids: &[u32]|
              -> Option<slim::Slim> {
                 let mask = r.columns.unwrap_or(0);
-                let read = self
-                    .derived_hour(db, hour, row)
-                    .and_then(|p| {
-                        slim::token_hour(&p, t, mask, ids)
-                            .map_err(|e| derived::Unusable::Corrupt(format!("{e:#}")))
-                    });
+                let read = self.derived_hour(db, hour, row).and_then(|p| {
+                    slim::token_hour(&p, t, mask, ids)
+                        .map_err(|e| derived::Unusable::Corrupt(format!("{e:#}")))
+                });
                 match read {
                     Ok(Some(s)) => {
                         self.derived_hours.fetch_add(1, Ordering::Relaxed);

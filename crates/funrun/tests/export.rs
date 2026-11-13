@@ -876,7 +876,11 @@ async fn an_export_with_columns_holds_those_columns() {
     let all = hour_header(&full.file);
     assert!(all.get("columnSet").is_none());
     let some = s
-        .get(&format!("{base}&columns=timeMs,trader,market.flags"), "acct", Some(TOKEN))
+        .get(
+            &format!("{base}&columns=timeMs,trader,market.flags"),
+            "acct",
+            Some(TOKEN),
+        )
         .await;
     assert_eq!(some.status, 200, "{}", some.meta);
     let head = hour_header(&some.file);
@@ -888,7 +892,11 @@ async fn an_export_with_columns_holds_those_columns() {
         .map(|c| c[0].as_str().unwrap())
         .collect();
     assert_eq!(&names[..2], ["timeMs", "trader"]);
-    assert!(names.iter().all(|n| *n == "timeMs" || *n == "trader" || n.starts_with("market.")));
+    assert!(
+        names
+            .iter()
+            .all(|n| *n == "timeMs" || *n == "trader" || n.starts_with("market."))
+    );
     assert_eq!(head["columnSet"].as_array().unwrap().len(), 2 + 12);
     assert_eq!(head["length"], all["length"]);
     assert!(some.file.len() < full.file.len());
@@ -899,8 +907,13 @@ async fn an_export_with_columns_holds_those_columns() {
             Some(TOKEN),
         )
         .await;
-    assert_eq!(hour_header(&without_market.file)["columnSet"], json!(["timeMs"]));
-    let bad = s.get(&format!("{base}&columns=nope"), "acct", Some(TOKEN)).await;
+    assert_eq!(
+        hour_header(&without_market.file)["columnSet"],
+        json!(["timeMs"])
+    );
+    let bad = s
+        .get(&format!("{base}&columns=nope"), "acct", Some(TOKEN))
+        .await;
     assert_eq!(bad.status, 400, "{}", bad.meta);
     h.close().await;
 }

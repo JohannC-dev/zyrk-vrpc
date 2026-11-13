@@ -122,7 +122,7 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
 
 - **History in columns, one hour per batch**: `ctx.data.walletTrades(wallet, q)`
   and `ctx.data.tokenTrades(mint, q)` are async iterators of `HourBatch`, with
-  `q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?, withTx?}` (window ≤ 31
+  `q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?, withTx?, columns?}` (window ≤ 31
   days, includes the open live hour, `source: "live"`). A batch has `hour`,
   `source` (`"sealed"|"live"`), `complete`, `skipped`, `length`, `addresses`
   (dictionary of this batch) and one typed array per field: `line`, `op`,
@@ -147,6 +147,49 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   not ordered yet; `compareChainOrder` sorts across batches). Without `allowPartial`, an
   incomplete hour fails with `partial_coverage`. Trade id = `"hour:line:op"`
   (`tradeId(batch, i)`), the same id as trades delivered by subscriptions.
+- **Only some columns (`columns`).** `q.columns` lists the batch columns your
+  code uses, by name (`"timeMs"`, `"quoteRaw"`, `"trader"`, `"market.flags"`…):
+  the batch then holds only those (others `undefined`) plus always `hour`,
+  `source`, `complete`, `skipped`, `length`, `addresses`. Same values, order,
+  `skipped` and `complete` as without `columns`; `addresses` keeps only the
+  addresses those columns name (in order of first use, trade by trade: `mint`,
+  `pool`, `trader`, `quoteMint`, `market.creatorFeeRecipient`, `market.signer`),
+  so indexes differ but `addressAt(batch, batch.trader[i])` is the same
+  address. `columns: []` reads lengths only. Unknown name or not an array of
+  strings: `invalid_argument`. **Fast columns**: `line`, `op`, `slot`,
+  `timeMs`, `side`, `protocol`, `mint`, `trader`, `quoteMint`, `tokenRaw`,
+  `tokenDecimals`, `quoteRaw`, `quoteDecimals`, `tokenAmount`, `quoteAmount`,
+  `market.flags`: a `tokenTrades` read of these only, with no `with*` option,
+  is served from pre-decoded data (measured, 500 busiest tokens over 24 h:
+  about 2.5x less service CPU, 2x faster); other columns and `with*` options
+  read as without `columns`. Execution price = `quoteRaw / tokenRaw` (`price`
+  is the provider's). `market.flags` alone gives `batch.market.flags` only;
+  its chain bits depend on the batch, so an hour whose trades of the token the
+  window cuts is read the slow way (same result). `walletTrades` accepts
+  `columns` (smaller batch) but is not served fast. Read limit: a batch counts
+  the bytes of its columns only (`readBytes`). Local runs: `zyrk export
+  --columns timeMs,side,quoteRaw` exports those columns only; it serves local
+  reads of those columns or fewer; an export without `--columns` serves every
+  read (market columns only with `--with-market`).
+  Multi-token backtest:
+  ```js
+  const COLS = ["timeMs", "side", "tokenRaw", "quoteRaw", "quoteMint"];
+  const SOL = "So11111111111111111111111111111111111111112";
+  const mints = [];
+  for await (const page of ctx.data.volumeSearch({ since: sinceMs / 1000, until: untilMs / 1000, limit: 200 })) {
+    for (const item of page.items) mints.push(item.mint);
+    break;
+  }
+  for (const mint of mints) {
+    for await (const b of ctx.data.tokenTrades(mint, { sinceMs, untilMs, allowPartial: true, columns: COLS })) {
+      const sol = b.addresses.indexOf(SOL);
+      for (let i = 0; i < b.length; i++) {
+        if (b.quoteMint[i] !== sol) continue;
+        // b.side[i], b.timeMs[i], execution price b.quoteRaw[i] / b.tokenRaw[i] ...
+      }
+    }
+  }
+  ```
 - **Sealed and open hours.** Trades are filed by hour. The current hour is
   open (`source: "live"`): readable within seconds, but its rows may still
   change when it is sealed. A few minutes after an hour ends it is sealed

@@ -1498,7 +1498,11 @@ type Name = Result<String, Unnamed>;
 
 /// Reads, in one overlapped batch, the addresses of the tokens of `kept`
 /// whose amount passes `which`.
-fn resolve(s: &Store, kept: &mut [(i128, Name, Volume)], which: impl Fn(i128) -> bool) -> Result<()> {
+fn resolve(
+    s: &Store,
+    kept: &mut [(i128, Name, Volume)],
+    which: impl Fn(i128) -> bool,
+) -> Result<()> {
     let ids: Vec<u32> = kept
         .iter()
         .filter(|k| which(k.0))
@@ -1716,7 +1720,10 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
                 summarized.insert(h);
             }
         }
-        SUMMARY_HOURS.fetch_add(summarized.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        SUMMARY_HOURS.fetch_add(
+            summarized.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let mut reader = RowReader::new(s, &budget)?;
         for place in layout.places() {
             for day in days[0]..=days[1] {

@@ -31,7 +31,7 @@
 //! delta, buys, sells, buy and sell quote amounts at the scale. Keys are 32
 //! bytes for base58 addresses, else their text (`history::address_key`),
 //! length-prefixed.
-use crate::history::{AGG_SCALE, Curves, Cursor, address_key};
+use crate::history::{AGG_SCALE, Cursor, Curves, address_key};
 use crate::packed2::uint;
 use crate::thp2::{DERIVED_DIR, HourRow, Store, TokenLayout, hour_row, rename_durable};
 use anyhow::{Context, Result, bail, ensure};
@@ -209,10 +209,7 @@ impl Summary {
                 let mut prev = 0u32;
                 for m in minutes {
                     ensure!(m.minute >= prev, "minutes in order");
-                    ensure!(
-                        m.buy_quote >= 0 && m.sell_quote >= 0,
-                        "negative volume"
-                    );
+                    ensure!(m.buy_quote >= 0 && m.sell_quote >= 0, "negative volume");
                     uint(&mut b, (m.minute - prev) as u128);
                     prev = m.minute;
                     uint(&mut b, m.buys as u128);
@@ -246,10 +243,7 @@ impl Summary {
 
     pub fn decode(data: &[u8]) -> Result<Summary> {
         let h = head(data)?;
-        ensure!(
-            data.len() == HEAD + h.creates + h.tokens + 4,
-            "length"
-        );
+        ensure!(data.len() == HEAD + h.creates + h.tokens + 4, "length");
         let (body, crc) = data.split_at(data.len() - 4);
         ensure!(crc32fast::hash(body).to_le_bytes() == crc, "CRC");
         let creates = creates_of(&body[HEAD..HEAD + h.creates])?;
@@ -283,9 +277,7 @@ impl Summary {
                 let mut minutes = Vec::new();
                 let mut m = 0u32;
                 for _ in 0..c.uint()? {
-                    m = m
-                        .checked_add(u32::try_from(c.uint()?)?)
-                        .context("minute")?;
+                    m = m.checked_add(u32::try_from(c.uint()?)?).context("minute")?;
                     let buys = u64::try_from(c.uint()?)?;
                     let sells = u64::try_from(c.uint()?)?;
                     let mut amount = || -> Result<i128> {
@@ -359,8 +351,7 @@ pub fn read_creates(
         Err(e) => return Err(Unusable::Corrupt(e.to_string())),
     };
     let mut b = vec![0u8; HEAD];
-    f.read_exact_at(&mut b, 0)
-        .map_err(|e| corrupt(e.into()))?;
+    f.read_exact_at(&mut b, 0).map_err(|e| corrupt(e.into()))?;
     let h = head(&b).map_err(corrupt)?;
     check(&h, db, hour, row)?;
     if h.creates > 64 << 20 {
@@ -438,9 +429,8 @@ pub fn of_index(s: &Store, hour: i64, creates: BTreeSet<Vec<u8>>) -> Result<Opti
         let seal = content_hash(&s.db, hour)?;
         let layout = TokenLayout::of(&s.db)?;
         let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24));
-        let rows: Vec<(u32, Vec<u8>)> = s
-            .db
-            .prepare(&format!(
+        let rows: Vec<(u32, Vec<u8>)> =
+            s.db.prepare(&format!(
                 "SELECT mint,curves FROM {} WHERE day=?1 AND hod=?2 ORDER BY mint",
                 layout.curves()
             ))?

@@ -686,7 +686,11 @@ impl DerivedHour {
         ensure!(checks.end as u64 == f.texts.0, "keys, checks then texts");
         ensure!(
             data[checks.clone()]
-                == checks_of(&data[dict.clone()], &data[range(f.texts)?], &data[range(f.table)?])[..],
+                == checks_of(
+                    &data[dict.clone()],
+                    &data[range(f.texts)?],
+                    &data[range(f.table)?]
+                )[..],
             "checks"
         );
         let (texts, table, creates) = (range(f.texts)?, range(f.table)?, range(f.creates)?);
@@ -971,7 +975,11 @@ impl Partial {
                 return Err(Unusable::Stale("layout"));
             }
         }
-        let by_block = table.iter().enumerate().map(|(i, c)| (c.block, i)).collect();
+        let by_block = table
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.block, i))
+            .collect();
         Ok(Partial {
             file,
             revision: f.revision,

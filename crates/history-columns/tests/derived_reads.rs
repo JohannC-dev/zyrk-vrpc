@@ -7,9 +7,7 @@
 //! migrations, trades filed in a neighbouring hour, an open hour.
 mod support;
 use anyhow::Result;
-use funrun_proto::columns::{
-    HourBatch, ReadError, Scope, SideFilter, column,
-};
+use funrun_proto::columns::{HourBatch, ReadError, Scope, SideFilter, column};
 use history_columns::derived::{Builder, Built, Verified};
 use history_columns::{ColumnsReader, Live, ReadOptions};
 use serde_json::{Value, json};
@@ -328,12 +326,11 @@ fn same_reads(with: &ColumnsReader, without: &ColumnsReader) -> usize {
 
 fn readers(f: &Fixture) -> Result<(ColumnsReader, ColumnsReader)> {
     let with = ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?;
-    let without = ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?.with_options(
-        ReadOptions {
+    let without =
+        ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?.with_options(ReadOptions {
             derived_reads: false,
             ..ReadOptions::default()
-        },
-    );
+        });
     Ok((with, without))
 }
 
@@ -369,7 +366,10 @@ fn columns_reads_from_derived_files_equal_reads_from_blocks() -> Result<()> {
     r.columns = Some(column::FAST);
     let before = with.derived_hours();
     let got = batches(&with, r.clone()).unwrap();
-    assert!(got.iter().all(|b| b.columns == Some(column::FAST) && b.market.is_some()));
+    assert!(
+        got.iter()
+            .all(|b| b.columns == Some(column::FAST) && b.market.is_some())
+    );
     // `market.flags`: hour H0 holds a trade of the token timestamped before
     // the window, so its chain bits come from the blocks.
     assert_eq!(with.derived_hours() - before, HOURS.count() as u64 - 1);
@@ -445,7 +445,10 @@ fn columns_reads_hold_the_columns_asked_for() -> Result<()> {
         false,
     );
     let full = batches(&with, r.clone()).unwrap();
-    assert!(full.iter().all(|b| b.columns.is_none() && b.price.len() == b.len));
+    assert!(
+        full.iter()
+            .all(|b| b.columns.is_none() && b.price.len() == b.len)
+    );
     r.columns = Some(column::TIME_MS | column::QUOTE_RAW | column::TRADER);
     let some = batches(&with, r).unwrap();
     assert_eq!(full.len(), some.len());
@@ -537,15 +540,17 @@ fn search_and_totals(f: &Fixture) -> Vec<String> {
             if let Some(q) = quote {
                 p.insert("quote".into(), q.into());
             }
-            out.push(match query::token_totals_live(&mut s, f.open.as_ref(), m, &p) {
-                Ok(mut v) => {
-                    // Times of the open hour's edge move with the clock.
-                    v["asOfMs"] = Value::Null;
-                    v["coverage"] = Value::Null;
-                    v.to_string()
-                }
-                Err(e) => format!("error {e:#}"),
-            });
+            out.push(
+                match query::token_totals_live(&mut s, f.open.as_ref(), m, &p) {
+                    Ok(mut v) => {
+                        // Times of the open hour's edge move with the clock.
+                        v["asOfMs"] = Value::Null;
+                        v["coverage"] = Value::Null;
+                        v.to_string()
+                    }
+                    Err(e) => format!("error {e:#}"),
+                },
+            );
         }
     }
     out

@@ -338,7 +338,8 @@ fn read_request(
     let columns = if names.is_null_or_undefined() {
         None
     } else {
-        let text = string_arg(scope, names).ok_or(invalid("columns must be an array of column names"))?;
+        let text =
+            string_arg(scope, names).ok_or(invalid("columns must be an array of column names"))?;
         Some(column_mask(&text).ok_or(invalid(
             "Unknown column in columns (names of HourBatch columns, e.g. \"timeMs\", \"market.flags\")",
         ))?)
@@ -364,8 +365,9 @@ fn column_mask(text: &str) -> Option<u64> {
     if text.is_empty() {
         return Some(0);
     }
-    text.split(',')
-        .try_fold(0u64, |m, name| Some(m | funrun_proto::columns::column::of(name)?))
+    text.split(',').try_fold(0u64, |m, name| {
+        Some(m | funrun_proto::columns::column::of(name)?)
+    })
 }
 
 /// `N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx, columns)`:
@@ -480,7 +482,9 @@ pub fn batch_bytes(b: &HourBatch) -> u64 {
     // 4 × 4-byte addresses (unchanged); with: the columns it holds.
     let per_row = match b.columns {
         None => 4 + 2 + 14 * 8 + 4 + 4 * 4,
-        Some(mask) => funrun_proto::columns::column::row_bytes(mask & funrun_proto::columns::column::BASE),
+        Some(mask) => {
+            funrun_proto::columns::column::row_bytes(mask & funrun_proto::columns::column::BASE)
+        }
     };
     let strings: usize = b.addresses.iter().map(|a| a.len() + 16).sum::<usize>()
         + b.signatures.as_ref().map_or(0, |s| {

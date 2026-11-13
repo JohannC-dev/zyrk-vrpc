@@ -88,7 +88,15 @@ fn set_mode(mode: &str) {
     }
 }
 
-fn search(dir: &Path, since: i64, until: i64, mode: &str, runs: usize, cold: bool, extra: &[String]) -> Result<()> {
+fn search(
+    dir: &Path,
+    since: i64,
+    until: i64,
+    mode: &str,
+    runs: usize,
+    cold: bool,
+    extra: &[String],
+) -> Result<()> {
     use token_history::serve::query;
     set_mode(mode);
     for run in 0..runs {
@@ -148,7 +156,16 @@ fn totals(dir: &Path, mode: &str, runs: usize, cold: bool, mints: &[String]) -> 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reads(dir: &Path, since: i64, until: i64, tokens: usize, threads: usize, mode: &str, runs: usize, cold: bool) -> Result<()> {
+fn reads(
+    dir: &Path,
+    since: i64,
+    until: i64,
+    tokens: usize,
+    threads: usize,
+    mode: &str,
+    runs: usize,
+    cold: bool,
+) -> Result<()> {
     use token_history::serve::query;
     // The tokens with the most SOL volume of the window (read before any
     // switch: the same list for both modes).
@@ -168,7 +185,8 @@ fn reads(dir: &Path, since: i64, until: i64, tokens: usize, threads: usize, mode
         .collect();
     drop(s);
     set_mode(mode);
-    let lite = column::TIME_MS | column::SIDE | column::TOKEN_RAW | column::QUOTE_RAW | column::QUOTE_MINT;
+    let lite =
+        column::TIME_MS | column::SIDE | column::TOKEN_RAW | column::QUOTE_RAW | column::QUOTE_MINT;
     let columns = match mode {
         // Without traders (a price and volume backtest).
         "lite" => Some(lite),
@@ -216,7 +234,8 @@ fn reads(dir: &Path, since: i64, until: i64, tokens: usize, threads: usize, mode
                                 // (`NOHASH=1`: only a sum, the read's cost alone).
                                 h.update(m.as_bytes());
                                 if nohash {
-                                    let v: u64 = b.quote_raw.iter().fold(0u64, |a, x| a.wrapping_add(*x));
+                                    let v: u64 =
+                                        b.quote_raw.iter().fold(0u64, |a, x| a.wrapping_add(*x));
                                     h.update(v.to_le_bytes());
                                     continue;
                                 }
@@ -271,7 +290,13 @@ fn diff(dir: &Path, since: i64, until: i64, tokens: usize) -> Result<()> {
             p.insert("cursor".into(), c.clone());
         }
         let v = query::volume_search(&s, &p)?;
-        all.extend(v["items"].as_array().context("items")?.iter().filter_map(|i| i["mint"].as_str().map(String::from)));
+        all.extend(
+            v["items"]
+                .as_array()
+                .context("items")?
+                .iter()
+                .filter_map(|i| i["mint"].as_str().map(String::from)),
+        );
         match v["nextCursor"].as_str() {
             Some(c) => cursor = Some(c.into()),
             None => break,
@@ -290,10 +315,19 @@ fn diff(dir: &Path, since: i64, until: i64, tokens: usize) -> Result<()> {
     let masks = [
         column::FAST,
         column::FAST & !column::M_FLAGS,
-        column::TIME_MS | column::SIDE | column::TRADER | column::TOKEN_RAW | column::QUOTE_RAW | column::QUOTE_MINT,
+        column::TIME_MS
+            | column::SIDE
+            | column::TRADER
+            | column::TOKEN_RAW
+            | column::QUOTE_RAW
+            | column::QUOTE_MINT,
     ];
     let h = 3_600_000;
-    let windows = [(since, until), (since + 17 * 60_000, since + 5 * h + 41 * 60_000), (since + 9 * h, since + 9 * h + 60_000)];
+    let windows = [
+        (since, until),
+        (since + 17 * 60_000, since + 5 * h + 41 * 60_000),
+        (since + 9 * h, since + 9 * h + 60_000),
+    ];
     let (mut reads, mut batches, mut trades, mut differ) = (0u64, 0u64, 0u64, 0u64);
     let used = with.derived_hours();
     let read = |reader: &ColumnsReader, mut r: ReadRequest| -> Result<Vec<String>, String> {
@@ -338,7 +372,9 @@ fn diff(dir: &Path, since: i64, until: i64, tokens: usize) -> Result<()> {
                     let mut z = Vec::new();
                     {
                         let mut f = full.clone();
-                        while let Some(bt) = without.read_hour(&f).map_err(|e| anyhow::anyhow!(e.code))? {
+                        while let Some(bt) =
+                            without.read_hour(&f).map_err(|e| anyhow::anyhow!(e.code))?
+                        {
                             f.after_hour = Some(bt.hour);
                             z.push(serde_json::to_string(&bt.select(mask)).unwrap());
                         }
@@ -346,7 +382,10 @@ fn diff(dir: &Path, since: i64, until: i64, tokens: usize) -> Result<()> {
                     reads += 1;
                     if let Ok(v) = &x {
                         batches += v.len() as u64;
-                        trades += v.iter().map(|b| b.matches("\"line\"").count() as u64).sum::<u64>();
+                        trades += v
+                            .iter()
+                            .map(|b| b.matches("\"line\"").count() as u64)
+                            .sum::<u64>();
                     }
                     if x != y || x.as_ref().ok() != Some(&z) {
                         differ += 1;
@@ -372,7 +411,15 @@ fn main() -> Result<()> {
     let num = |i: usize| -> Result<i64> { Ok(a.get(i).context("argument")?.parse()?) };
     let dir = Path::new(a.get(2).context("DIR")?);
     match a.get(1).map(String::as_str) {
-        Some("search") => search(dir, num(3)?, num(4)?, &a[5], num(6)? as usize, a[7] == "cold", &a[8..]),
+        Some("search") => search(
+            dir,
+            num(3)?,
+            num(4)?,
+            &a[5],
+            num(6)? as usize,
+            a[7] == "cold",
+            &a[8..],
+        ),
         Some("totals") => totals(dir, &a[3], num(4)? as usize, a[5] == "cold", &a[6..]),
         Some("loop") => reads(
             dir,

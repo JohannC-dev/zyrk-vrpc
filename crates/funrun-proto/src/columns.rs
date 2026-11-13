@@ -910,7 +910,9 @@ mod tests {
         let mut b = HourBatch {
             hour: 1,
             len: n,
-            addresses: ["pool", "mint", "w1", "sol", "w2"].map(String::from).to_vec(),
+            addresses: ["pool", "mint", "w1", "sol", "w2"]
+                .map(String::from)
+                .to_vec(),
             line: vec![1, 2, 3],
             op: vec![0; n],
             slot: vec![1.0; n],
@@ -958,9 +960,14 @@ mod tests {
     fn select_keeps_the_columns_and_rebuilds_the_dictionary() {
         let b = batch();
         assert!(b.consistent());
-        let s = b.clone().select(column::TRADER | column::TIME_MS | column::M_FLAGS);
+        let s = b
+            .clone()
+            .select(column::TRADER | column::TIME_MS | column::M_FLAGS);
         assert!(s.consistent());
-        assert_eq!(s.columns, Some(column::TRADER | column::TIME_MS | column::M_FLAGS));
+        assert_eq!(
+            s.columns,
+            Some(column::TRADER | column::TIME_MS | column::M_FLAGS)
+        );
         // Traders only, in order of first use: w2, w1.
         assert_eq!(s.addresses, ["w2", "w1"]);
         assert_eq!(s.trader, [0, -1, 1]);

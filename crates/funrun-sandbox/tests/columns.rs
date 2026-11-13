@@ -95,12 +95,24 @@ fn run(r: Arc<Seen>, batch: bool, function: &str, args: Value) -> (Value, u64) {
     (v, ran.usage.read_bytes)
 }
 
-const SCALARS: [&str; 6] = ["hour", "source", "complete", "skipped", "length", "addresses"];
+const SCALARS: [&str; 6] = [
+    "hour",
+    "source",
+    "complete",
+    "skipped",
+    "length",
+    "addresses",
+];
 
 #[test]
 fn a_read_with_columns_gets_those_columns_only() {
     let r = reader();
-    let (all, all_bytes) = run(r.clone(), false, "read", json!({ "mint": "MintA", "columns": null }));
+    let (all, all_bytes) = run(
+        r.clone(),
+        false,
+        "read",
+        json!({ "mint": "MintA", "columns": null }),
+    );
     assert_eq!(r.requests.lock().unwrap()[0], None);
     let (some, some_bytes) = run(
         r.clone(),
@@ -118,7 +130,12 @@ fn a_read_with_columns_gets_those_columns_only() {
     for (a, s) in all.iter().zip(some) {
         let mut want: Vec<&str> = SCALARS.to_vec();
         want.extend(["timeMs", "trader", "market"]);
-        let keys: Vec<&str> = s["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect();
+        let keys: Vec<&str> = s["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|k| k.as_str().unwrap())
+            .collect();
         assert_eq!(keys, want);
         assert_eq!(s["market"], json!(["flags"]));
         assert_eq!(s["time"], a["time"]);
@@ -145,7 +162,12 @@ fn a_read_with_columns_gets_those_columns_only() {
 
 #[test]
 fn unknown_columns_and_non_arrays_are_refused() {
-    for bad in [json!(["timeMs", "nope"]), json!("timeMs"), json!([1]), json!({ "0": "line" })] {
+    for bad in [
+        json!(["timeMs", "nope"]),
+        json!("timeMs"),
+        json!([1]),
+        json!({ "0": "line" }),
+    ] {
         let (v, _) = run(reader(), false, "bad", json!({ "columns": bad }));
         assert_eq!(v, json!("invalid_argument"), "{bad}");
     }
@@ -156,7 +178,12 @@ fn batched_reads_and_their_hints_carry_the_columns() {
     let mask = column::LINE | column::OP;
     for batch in [false, true] {
         let r = reader();
-        let (v, _) = run(r.clone(), batch, "both", json!({ "columns": ["line", "op"] }));
+        let (v, _) = run(
+            r.clone(),
+            batch,
+            "both",
+            json!({ "columns": ["line", "op"] }),
+        );
         assert_eq!(v, json!(vec![SCALARS.len() + 2; 3]));
         assert!(r.requests.lock().unwrap().iter().all(|c| *c == Some(mask)));
         let hinted = r.hinted.lock().unwrap();
