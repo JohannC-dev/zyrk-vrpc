@@ -133,6 +133,33 @@ pub struct Engine {
     /// Programs being deployed. Its own lock, never held while taking
     /// another: event delivery reads it inside database transactions.
     deploying: Mutex<HashSet<(String, String)>>,
+    /// `ctx.compute` server time reserved by the executions (and
+    /// `POST /v1/compute` calls) running, per account ([`Engine::reserve_compute`]).
+    compute_reserved: Mutex<HashMap<String, u64>>,
+}
+
+/// Server time of an account's daily `ctx.compute` budget held by one
+/// execution until it ends (its usage recorded first): concurrent
+/// executions share what is left instead of each getting all of it.
+pub struct ComputeReservation {
+    engine: Arc<Engine>,
+    account: String,
+    pub ms: u64,
+}
+
+impl Drop for ComputeReservation {
+    fn drop(&mut self) {
+        if self.ms == 0 {
+            return;
+        }
+        let mut r = self.engine.compute_reserved.lock().unwrap();
+        if let Some(held) = r.get_mut(&self.account) {
+            *held = held.saturating_sub(self.ms);
+            if *held == 0 {
+                r.remove(&self.account);
+            }
+        }
+    }
 }
 
 /// Attempts running and blocked in `ctx.jobs.wait`, per account.
@@ -220,6 +247,7 @@ impl Engine {
             changed: watch::channel(0).0,
             state: Mutex::new(EngineState::default()),
             deploying: Mutex::new(HashSet::new()),
+            compute_reserved: Mutex::new(HashMap::new()),
         });
         engine.recover()?;
         let since = now_ms() - (crate::monitor::BUCKETS as i64) * crate::monitor::BUCKET_MS;
@@ -228,6 +256,27 @@ impl Engine {
         engine.save_monitor();
         crate::replay::recover(&engine)?;
         Ok(engine)
+    }
+
+    /// Reserves for one execution of `account` (or one `POST /v1/compute`
+    /// call) at most `cap_ms` of what is left of the account's daily
+    /// `ctx.compute` budget: the day's measured usage and what the
+    /// executions running hold are taken out. Released when the guard drops,
+    /// after the execution's usage is recorded.
+    pub fn reserve_compute(self: &Arc<Self>, account: &str, cap_ms: u64) -> ComputeReservation {
+        let used = self.db.read(|s| s.compute_ms_today(account)).unwrap_or(0.0);
+        let mut r = self.compute_reserved.lock().unwrap();
+        let held = r.get(account).copied().unwrap_or(0) as f64;
+        let left = (self.options.account.compute_daily_ms as f64 - used - held).max(0.0) as u64;
+        let ms = cap_ms.min(left);
+        if ms > 0 {
+            *r.entry(account.to_string()).or_default() += ms;
+        }
+        ComputeReservation {
+            engine: self.clone(),
+            account: account.to_string(),
+            ms,
+        }
     }
 
     /// Writes the monitor's new history and this process' heartbeat (about
@@ -789,8 +838,9 @@ impl Engine {
             .await?;
         let grace = Duration::from_millis(self.options.kill_grace_ms);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(limits.wall_ms) + grace;
-        let outcome = {
-            match tokio::time::timeout_at(deadline, events.recv()).await {
+        let outcome = loop {
+            break match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Some(ExecEvent::Progress { .. })) => continue,
                 Ok(Some(ExecEvent::Op { .. })) => {
                     sandbox.cancel(&id).await;
                     sandbox.finish(&id);
@@ -807,7 +857,7 @@ impl Engine {
                     sandbox.finish(&id);
                     return Err(fault(Kind::Limit, "execution_timeout").into());
                 }
-            }
+            };
         };
         sandbox.finish(&id);
         match outcome {

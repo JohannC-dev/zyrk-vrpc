@@ -38,6 +38,10 @@ pub const MAX_RESULT_ROWS: usize = 100_000;
 pub const MAX_TOP: usize = 10_000;
 /// Rows of a result written to storage (`output`), at most.
 pub const MAX_OUTPUT_ROWS: usize = 2_000_000;
+/// Bytes of JSON lines a result written to storage may have: one storage
+/// object (`max_object_bytes` of the orchestrator's storage, 64 MiB), about
+/// 250 000 rows of a copy-trading plan. Checked before anything is written.
+pub const MAX_OUTPUT_BYTES: u64 = 64 << 20;
 /// Media type of a result written to storage: JSON lines.
 pub const OUTPUT_CONTENT_TYPE: &str = "application/x-ndjson";
 
@@ -351,16 +355,15 @@ pub struct Measure {
     pub window: Option<(i64, i64)>,
 }
 
-/// `anchors` of a plan: one trade per group of `keys` (the first, or the
-/// last, by trade time) among the trades that pass the plan's quote rule
-/// and `where`, and this `where`. The plan's measures then read that trade
+/// `anchors` of a plan: one trade per group of `keys` (the first in its
+/// token's sequence) among the trades that pass the plan's quote rule and
+/// `where`, and this `where`. The plan's measures then read that trade
 /// (`anchor`) and the trades of its token around it (`asOf`, `window`),
 /// one result row per anchor.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Anchors {
     pub keys: Vec<GroupKey>,
     pub filter: Option<Filter>,
-    pub last: bool,
 }
 
 /// Farthest an anchored window or as-of lookup reaches from its anchor.
@@ -911,6 +914,7 @@ fn measures(v: &Value, path: &str, scope_stages: &[Stage], nodes: &mut usize) ->
         if n.is_empty()
             || n.len() > 64
             || n.contains('.')
+            || n.contains('@')
             || matches!(
                 n.as_str(),
                 "token"
@@ -927,7 +931,7 @@ fn measures(v: &Value, path: &str, scope_stages: &[Stage], nodes: &mut usize) ->
         {
             return Err(bad(
                 &format!("{path}.{n}"),
-                "a measure name has 1 to 64 characters, no dot, and is not a key name (token, trader, quoteMint, side, protocol, time, age) or and/or/not",
+                "a measure name has 1 to 64 characters, no dot nor @ (asOf offsets name their columns name@offset), and is not a key name (token, trader, quoteMint, side, protocol, time, age) or and/or/not",
             ));
         }
     }
@@ -1121,6 +1125,16 @@ fn measures(v: &Value, path: &str, scope_stages: &[Stage], nodes: &mut usize) ->
     }
     out.sort_by(|a, b| a.0.name.cmp(&b.0.name));
     let names: Vec<String> = out.iter().map(|m| m.0.name.clone()).collect();
+    // Column names are unique (an offset listed twice names one column twice).
+    if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+        return Err(bad(
+            path,
+            format!(
+                "column \"{}\" is named twice: list each asOf offset once",
+                w[0]
+            ),
+        ));
+    }
     let mut done = Vec::with_capacity(out.len());
     for (mut m, r) in out.clone() {
         if let Some([a, b]) = r {
@@ -1314,6 +1328,17 @@ fn plan(v: &Value, path: &str, now: i64) -> R<Plan> {
                 &none,
                 &mut nodes,
             )?;
+            // A stage measures each token over the plan's range: nothing
+            // around an anchor.
+            if let Some(m) = ms
+                .iter()
+                .find(|m| matches!(m.agg, Agg::Anchor(_) | Agg::AsOf { .. }) || m.window.is_some())
+            {
+                return Err(bad(
+                    &format!("{sp}.measures.{}", m.name.split('@').next().unwrap_or("")),
+                    "a with stage measures each token over the range: anchor, asOf and window measures belong to a plan with anchors",
+                ));
+            }
             let keys = [GroupKey::Token];
             let hscope = Scope {
                 trade: false,
@@ -1369,21 +1394,28 @@ fn plan(v: &Value, path: &str, now: i64) -> R<Plan> {
                     "anchor keys include token, and no time or age bucket",
                 ));
             }
-            let last = match ao.get("pick").map(Value::as_str) {
-                None | Some(Some("first")) => false,
-                Some(Some("last")) => true,
+            // Only the first: the last of a group is known once every trade
+            // is read, while its measures look up to an hour past it.
+            match ao.get("pick").map(Value::as_str) {
+                None | Some(Some("first")) => {}
+                Some(Some("last")) => {
+                    return Err(bad(
+                        &format!("{ap}.pick"),
+                        "pick \"last\" is not supported: anchors are the first trade of each group in its token's sequence (\"first\", the default)",
+                    ));
+                }
                 _ => {
                     return Err(bad(
                         &format!("{ap}.pick"),
-                        "\"first\" (default) or \"last\" trade by time",
+                        "\"first\" (the default): the first trade of each group in its token's sequence",
                     ));
                 }
-            };
+            }
             let filter = ao
                 .get("where")
                 .map(|f| filter(f, &scope, &format!("{ap}.where"), &mut nodes))
                 .transpose()?;
-            Ok(Anchors { keys, filter, last })
+            Ok(Anchors { keys, filter })
         })
         .transpose()?;
     if let Some(a) = &anchors {
@@ -1608,10 +1640,21 @@ pub fn parse(v: &Value, now: i64) -> Result<Vec<Plan>, PlanError> {
             if a.is_empty() || a.len() > MAX_PLANS {
                 return Err(bad("", format!("1 to {MAX_PLANS} plans")));
             }
-            a.iter()
+            let plans = a
+                .iter()
                 .enumerate()
                 .map(|(i, p)| plan(p, &format!("[{i}]"), now))
-                .collect()
+                .collect::<Result<Vec<_>, _>>()?;
+            // One read covers every plan's hours: their hull is bounded too.
+            let since = plans.iter().map(|p| p.hull().since).min().unwrap_or(0);
+            let until = plans.iter().map(|p| p.hull().until).max().unwrap_or(0);
+            if until - since > MAX_WINDOW_MS {
+                return Err(PlanError {
+                    code: "invalid_window",
+                    message: "the plans of one call read their hours once: together they span at most 31 days (split them into several calls)".into(),
+                });
+            }
+            Ok(plans)
         }
         _ => Ok(vec![plan(v, "", now)?]),
     }
@@ -1830,6 +1873,19 @@ impl ComputeResult {
         row
     }
 
+    /// Bytes of every row as JSON lines ([`ComputeResult::jsonl`]), without
+    /// holding them.
+    pub fn jsonl_bytes(&self) -> u64 {
+        let (mut row, mut total) = (0usize, 0u64);
+        let mut buf = Vec::with_capacity(1 << 20);
+        while row < self.length {
+            buf.clear();
+            row = self.jsonl(row, 1 << 20, &mut buf);
+            total += buf.len() as u64;
+        }
+        total
+    }
+
     pub fn from_json(v: &Value) -> Option<ComputeResult> {
         let keys: Vec<String> = serde_json::from_value(v["keys"].clone()).ok()?;
         let measures: Vec<String> = serde_json::from_value(v["measures"].clone()).ok()?;
@@ -1852,6 +1908,12 @@ impl ComputeResult {
     }
 }
 
+/// Memory a call may hold, estimated (reads in progress, groups, distinct
+/// values, rows and texts of the results), in the sandbox and for
+/// `POST /v1/compute` alike. The estimate is within about 20 % of the
+/// resident memory it causes, above it (`docs/research/compute-memory.md`).
+pub const COMPUTE_MEMORY_BYTES: u64 = 768 << 20;
+
 /// What a call may spend, set by the sandbox from `ExecLimits`.
 #[derive(Clone, Debug)]
 pub struct Budget {
@@ -1859,7 +1921,7 @@ pub struct Budget {
     pub cpu_ns: u64,
     /// Trades read, every pass.
     pub trades: u64,
-    /// Bytes the groups may hold (estimated).
+    /// Bytes the call may hold (estimated: [`COMPUTE_MEMORY_BYTES`]).
     pub memory_bytes: u64,
     /// Rows of each result.
     pub result_rows: usize,
@@ -1871,7 +1933,7 @@ impl Default for Budget {
         Budget {
             cpu_ns: 300 * 1_000_000_000,
             trades: 2_000_000_000,
-            memory_bytes: 512 << 20,
+            memory_bytes: COMPUTE_MEMORY_BYTES,
             result_rows: MAX_RESULT_ROWS,
             threads: 2,
         }
@@ -1918,6 +1980,75 @@ mod tests {
         ] {
             assert_eq!(js_number(x), t, "{x}");
         }
+    }
+
+    #[test]
+    fn review_refusals() {
+        let anchored = |extra: Value| {
+            let mut p = json!({"range": {"last": "1h"}, "anchors": {"by": ["token"]},
+                "measures": {"p": {"anchor": "execPrice"}}});
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            p
+        };
+        // pick "last" was accepted and ignored.
+        assert!(
+            err(anchored(
+                json!({"anchors": {"by": ["token"], "pick": "last"}})
+            ))
+            .contains("not supported")
+        );
+        assert!(
+            parse(
+                &anchored(json!({"anchors": {"by": ["token"], "pick": "first"}})),
+                NOW
+            )
+            .is_ok()
+        );
+        // Measures around an anchor inside a stage were let through.
+        for m in [
+            json!({"sum": "quoteAmount", "window": [0, 1000]}),
+            json!({"asOf": "execPrice", "offsetMs": 1000}),
+            json!({"anchor": "execPrice"}),
+        ] {
+            let e = err(
+                json!({"range": {"last": "1h"}, "with": {"s": {"measures": {"m": m}}},
+                "measures": {"n": {"count": true}}}),
+            );
+            assert!(
+                e.contains("with.s.measures.m") && e.contains("anchors"),
+                "{e}"
+            );
+        }
+        // Two columns with one name.
+        let e = err(anchored(
+            json!({"measures": {"p": {"asOf": "execPrice", "offsetMs": [1000, 1000]}}}),
+        ));
+        assert!(e.contains("named twice"), "{e}");
+        let e = err(anchored(
+            json!({"measures": {"p": {"asOf": "execPrice", "offsetMs": [1000]}, "p@1000": {"anchor": "execPrice"}}}),
+        ));
+        assert!(e.contains("nor @"), "{e}");
+        // The plans of a call read one hull: 31 days at most.
+        let day = DAY_MS;
+        let e = parse(
+            &json!([
+                {"range": {"since": NOW - 40 * day, "until": NOW - 39 * day}, "measures": {"n": {"count": true}}},
+                {"range": {"since": NOW - day, "until": NOW}, "measures": {"n": {"count": true}}}
+            ]),
+            NOW,
+        )
+        .unwrap_err();
+        assert_eq!(e.code, "invalid_window");
+        assert!(parse(
+            &json!([
+                {"range": {"since": NOW - 30 * day, "until": NOW - 29 * day}, "measures": {"n": {"count": true}}},
+                {"range": {"since": NOW - day, "until": NOW}, "measures": {"n": {"count": true}}}
+            ]),
+            NOW,
+        )
+        .is_ok());
     }
 
     #[test]

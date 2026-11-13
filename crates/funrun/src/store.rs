@@ -1953,7 +1953,8 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT day,attempts,cpu,wall,reads,outputs,read_ms,storage_read,storage_written,
                  storage_calls,storage_ms,compute_ms,compute_calls FROM measurements
-               WHERE account=? AND (attempts>0 OR storage_calls>0) ORDER BY day DESC LIMIT 31",
+               WHERE account=? AND (attempts>0 OR storage_calls>0 OR compute_calls>0)
+               ORDER BY day DESC LIMIT 31",
         )?;
         let rows = stmt.query_map(params![account], |r| {
             Ok((

@@ -53,6 +53,11 @@ pub struct ExportLimits {
     /// A read stops between hours after this long (`FUNRUN_EXPORT_READ_MS`),
     /// under the 15 s request timeout of the server.
     pub read_ms: u64,
+    /// `POST /v1/compute` calls in progress for every account
+    /// (`FUNRUN_EXPORT_COMPUTE_GLOBAL`): each may hold
+    /// `funrun_proto::compute::COMPUTE_MEMORY_BYTES` and its worker threads
+    /// in the orchestrator's own process.
+    pub compute_global: usize,
 }
 
 impl Default for ExportLimits {
@@ -64,6 +69,7 @@ impl Default for ExportLimits {
             max_hours: 48,
             max_bytes: 64 * MIB,
             read_ms: 8_000,
+            compute_global: 1,
         }
     }
 }
@@ -84,6 +90,8 @@ impl ExportLimits {
             max_hours: get("FUNRUN_EXPORT_MAX_HOURS", d.max_hours as u64).clamp(1, 744) as u32,
             max_bytes: get("FUNRUN_EXPORT_MAX_MB", d.max_bytes / MIB).max(1) * MIB,
             read_ms: get("FUNRUN_EXPORT_READ_MS", d.read_ms).clamp(100, 14_000),
+            compute_global: get("FUNRUN_EXPORT_COMPUTE_GLOBAL", d.compute_global as u64)
+                .clamp(1, 16) as usize,
         }
     }
 }
@@ -110,6 +118,16 @@ pub struct HistoryExport {
     reader: Arc<ColumnsReader>,
     pub limits: ExportLimits,
     busy: Mutex<HashSet<String>>,
+    /// `POST /v1/compute` calls in progress ([`ExportLimits::compute_global`]).
+    computing: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// A `POST /v1/compute` call's place, released when its work ends.
+struct ComputeSlot(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for ComputeSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// A read's place, released when the read ends (on its blocking thread).
@@ -151,6 +169,7 @@ impl HistoryExport {
             reader,
             limits,
             busy: Mutex::new(HashSet::new()),
+            computing: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -315,7 +334,7 @@ impl HistoryExport {
     /// (`history_timeout`: split the plan, or run it hosted).
     pub async fn compute(
         self: &Arc<Self>,
-        engine: &Engine,
+        engine: &Arc<Engine>,
         account: &str,
         plan: Value,
         deadline: Instant,
@@ -327,12 +346,9 @@ impl HistoryExport {
             Err(refused) => return *refused,
         };
         let options = &engine.options;
-        let used = engine
-            .db
-            .read(|s| s.compute_ms_today(account))
-            .unwrap_or(0.0);
-        let left = (options.account.compute_daily_ms as f64 - used).max(0.0) as u64;
-        let cpu_ms = options.exec.compute_ms.min(left);
+        // What is left of the day, less what the account's executions hold.
+        let reservation = engine.reserve_compute(account, options.exec.compute_ms);
+        let cpu_ms = reservation.ms;
         if cpu_ms == 0 {
             let midnight = (now.div_euclid(DAY_MS) + 1) * DAY_MS;
             return error(
@@ -347,6 +363,19 @@ impl HistoryExport {
             Ok(p) => p,
             Err(e) => return error(400, "program", e.code, &e.message, None),
         };
+        // A few calls at once in this process (memory, cores).
+        let computing = self.computing.clone();
+        if computing.fetch_add(1, Ordering::SeqCst) >= self.limits.compute_global {
+            computing.fetch_sub(1, Ordering::SeqCst);
+            return error(
+                429,
+                "limit",
+                "export_busy",
+                "Too many compute calls on this server: retry shortly",
+                Some(1000),
+            );
+        }
+        let compute_slot = ComputeSlot(computing);
         let many = plan.is_array();
         let export = self.clone();
         let charge = Charge::new(engine, account, now);
@@ -355,6 +384,9 @@ impl HistoryExport {
         let trades_cap = options.exec.compute_trades;
         let work = tokio::task::spawn_blocking(move || {
             let _slot = slot;
+            let _compute_slot = compute_slot;
+            // Released after the usage below is recorded.
+            let _reservation = reservation;
             let t0 = Instant::now();
             let (cpu, trades) = (AtomicU64::new(0), AtomicU64::new(0));
             let stop = move || Instant::now() >= deadline;

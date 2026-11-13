@@ -133,6 +133,16 @@ impl Keys {
     pub fn len(&self) -> usize {
         self.list.len()
     }
+    /// Bytes held (allocations by capacity; a text address's own bytes
+    /// counted at its usual length).
+    pub fn bytes(&self) -> u64 {
+        use super::eval::{table_bytes, vec_bytes};
+        use std::mem::size_of;
+        vec_bytes(&self.list)
+            + table_bytes(self.map.capacity(), size_of::<(Key, u32)>())
+            + table_bytes(self.text.capacity(), size_of::<(Box<str>, u32)>())
+            + self.text.len() as u64 * 64
+    }
     /// Keys appended in order without a lookup (the dictionary of a derived
     /// file, already unique): `get` then answers only after [`Keys::index`].
     pub fn push_unique(&mut self, k: Key) -> u32 {
@@ -225,6 +235,29 @@ impl Piece {
     }
     pub fn len(&self) -> usize {
         self.time.len()
+    }
+    /// Bytes held by the columns (by capacity) and the runs.
+    pub fn bytes(&self) -> u64 {
+        use super::eval::vec_bytes;
+        vec_bytes(&self.runs)
+            + self.runs.iter().map(|r| vec_bytes(&r.skipped)).sum::<u64>()
+            + vec_bytes(&self.time)
+            + vec_bytes(&self.side)
+            + vec_bytes(&self.protocol)
+            + vec_bytes(&self.quote)
+            + vec_bytes(&self.quote_raw)
+            + vec_bytes(&self.token_raw)
+            + vec_bytes(&self.token_decimals)
+            + vec_bytes(&self.quote_decimals)
+            + vec_bytes(&self.line)
+            + vec_bytes(&self.op)
+            + vec_bytes(&self.trader)
+            + vec_bytes(&self.market_flags)
+            + vec_bytes(&self.pos)
+            + vec_bytes(&self.slot)
+            + vec_bytes(&self.order_flags)
+            + vec_bytes(&self.order_tx)
+            + vec_bytes(&self.order_event)
     }
 
     /// Appends the trades (sides 0 and 1) of a token read's batch as one

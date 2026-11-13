@@ -26,7 +26,14 @@
 //! the anchors as a stream: an anchor opens at its trade, reads the trades
 //! before it it needs from a short history, then each next trade of its
 //! token until its last measure is settled.
-use super::eval::{Acc, CPlan, Row, Val, acc_merge, acc_new, finish_acc};
+//!
+//! Memory: the short history of each token (trades within the reach before
+//! an anchor) and the open anchors are also dropped by the hour of the job
+//! merged: a trade of a later hour file has a time at most an hour before
+//! that file's hour, so what lies before `hour - 1h - reach` is never read
+//! again, and an anchor whose window ended before `hour - 1h` is settled.
+//! Without it, a token that stops trading kept its history to the end.
+use super::eval::{Acc, CPlan, Row, Val, acc_merge, acc_new, finish_acc, table_bytes, vec_bytes};
 use super::hour::{FxMap, FxSet, Keys, NONE, Seq};
 use crate::flat::decimal_f64;
 use funrun_proto::compute::{Agg, Field, GroupKey};
@@ -56,7 +63,8 @@ pub(crate) struct Item {
     pub candidate: bool,
 }
 
-const ITEM_BYTES: u64 = 104;
+const ITEM_BYTES: u64 = std::mem::size_of::<Item>() as u64;
+const HOUR_MS: i64 = 3_600_000;
 
 /// Sorts a job's items by token and sequence and fills their sequence time
 /// within the job.
@@ -124,6 +132,20 @@ struct Open {
     settled: Vec<bool>,
     /// Sequence time past which nothing changes.
     until: i64,
+    /// Bytes of its distinct sets' tables.
+    set_bytes: u64,
+}
+
+/// Bytes of an open anchor but its sets' tables.
+fn open_bytes(measures: usize) -> u64 {
+    use std::mem::size_of;
+    (size_of::<Open>()
+        + measures * (size_of::<Acc>() + size_of::<FxSet<u32>>() + size_of::<Option<Val>>() + 1)
+        + 4 * 16) as u64
+}
+/// Bytes of a settled row.
+fn row_bytes(measures: usize) -> u64 {
+    (std::mem::size_of::<Row>() + measures * std::mem::size_of::<Val>() + 16) as u64
 }
 
 /// The anchors of one plan, run over the merged jobs.
@@ -136,7 +158,9 @@ pub(crate) struct Stream {
     pub rows: Vec<Row>,
     /// How far back an anchor reads before its trade.
     back: i64,
-    pub mem: u64,
+    /// Bytes of the histories' trades, open anchors and rows (the tables
+    /// themselves: [`Stream::mem`]).
+    held: u64,
     /// Trades read by the anchors (work).
     pub work: u64,
 }
@@ -184,13 +208,69 @@ impl Stream {
             open: FxMap::default(),
             rows: Vec::new(),
             back: reach(p).0,
-            mem: 0,
+            held: 0,
             work: 0,
         }
     }
 
-    /// The items of one job (its dictionary `hk`), in job order.
-    pub fn feed(&mut self, p: &CPlan, items: Vec<Item>, hk: &Keys, keys: &mut Keys) {
+    /// Bytes held, estimated from sizes and capacities.
+    pub fn mem(&self) -> u64 {
+        use std::mem::size_of;
+        self.held
+            + table_bytes(self.carry.capacity(), size_of::<(u32, i64)>())
+            + table_bytes(self.seen.capacity(), size_of::<super::eval::GK>())
+            + table_bytes(self.recent.capacity(), size_of::<(u32, VecDeque<Item>)>())
+            + table_bytes(self.open.capacity(), size_of::<(u32, Vec<Open>)>())
+            + vec_bytes(&self.rows)
+    }
+
+    /// After the job of `hour`: drops what no later trade can read (see the
+    /// module's comment).
+    fn evict(&mut self, p: &CPlan, hour: i64) {
+        let horizon = (hour - 1).saturating_mul(HOUR_MS);
+        let back = self.back;
+        let mut dropped = 0u64;
+        self.recent.retain(|_, r| {
+            while r
+                .front()
+                .is_some_and(|f| f.eff < horizon.saturating_sub(back))
+            {
+                r.pop_front();
+                dropped += ITEM_BYTES;
+            }
+            !r.is_empty()
+        });
+        let m = p.measures().len();
+        let mut settled = Vec::new();
+        self.open.retain(|_, os| {
+            let mut i = 0;
+            while i < os.len() {
+                if os[i].until <= horizon {
+                    settled.push(os.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            !os.is_empty()
+        });
+        for o in settled {
+            dropped += open_bytes(m) + o.set_bytes;
+            self.rows.push(settle(p, o));
+            self.held += row_bytes(m);
+        }
+        self.held = self.held.saturating_sub(dropped);
+    }
+
+    /// The items of one job (its dictionary `hk`), in job order; `hour`:
+    /// the job's hour file (`None`: a token read, every hour of one token).
+    pub fn feed(
+        &mut self,
+        p: &CPlan,
+        items: Vec<Item>,
+        hk: &Keys,
+        keys: &mut Keys,
+        hour: Option<i64>,
+    ) {
         let mut remap = vec![NONE; hk.len()];
         let mut map = |id: u32, keys: &mut Keys| -> u32 {
             if id == NONE {
@@ -219,7 +299,6 @@ impl Stream {
             let opened = if it.candidate {
                 let key = anchor_key(p, &it);
                 if self.seen.insert(key) {
-                    self.mem += 64;
                     let mut o = Open {
                         key,
                         t: it.eff,
@@ -229,6 +308,7 @@ impl Stream {
                         settled: vec![false; p.measures().len()],
                         until: it.eff.saturating_add(ahead),
                         anchor: it.clone(),
+                        set_bytes: 0,
                     };
                     // The trades before it it reads.
                     if let Some(r) = self.recent.get(&it.mint) {
@@ -245,22 +325,21 @@ impl Stream {
                 None
             };
             let open = self.open.entry(it.mint).or_default();
+            let m = p.measures().len();
             if let Some(o) = opened {
-                self.mem += 256 + 48 * p.measures().len() as u64;
+                self.held += open_bytes(m) + o.set_bytes;
                 open.push(o);
             }
             // This trade, for every anchor of its token not settled.
             let mut i = 0;
             while i < open.len() {
                 self.work += 1;
-                step(p, &mut open[i], &it, true);
+                self.held += step(p, &mut open[i], &it, true);
                 if it.eff >= open[i].until || open[i].settled.iter().all(|s| *s) {
                     let o = open.swap_remove(i);
-                    self.mem = self
-                        .mem
-                        .saturating_sub(256 + 48 * p.measures().len() as u64);
+                    self.held = self.held.saturating_sub(open_bytes(m) + o.set_bytes);
                     self.rows.push(settle(p, o));
-                    self.mem += 64 + 16 * p.measures().len() as u64;
+                    self.held += row_bytes(m);
                 } else {
                     i += 1;
                 }
@@ -268,12 +347,15 @@ impl Stream {
             if self.back > 0 {
                 let r = self.recent.entry(it.mint).or_default();
                 r.push_back(it.clone());
-                self.mem += ITEM_BYTES;
+                self.held += ITEM_BYTES;
                 while r.front().is_some_and(|f| f.eff < it.eff - self.back) {
                     r.pop_front();
-                    self.mem = self.mem.saturating_sub(ITEM_BYTES);
+                    self.held = self.held.saturating_sub(ITEM_BYTES);
                 }
             }
+        }
+        if let Some(h) = hour {
+            self.evict(p, h);
         }
     }
 
@@ -308,9 +390,10 @@ fn anchor_key(p: &CPlan, it: &Item) -> super::eval::GK {
 }
 
 /// Trade `b` for anchor `o`: `after` it is at or after the anchor in the
-/// sequence (else before it).
-fn step(p: &CPlan, o: &mut Open, b: &Item, after: bool) {
+/// sequence (else before it). Answers the bytes its distinct sets grew by.
+fn step(p: &CPlan, o: &mut Open, b: &Item, after: bool) -> u64 {
     let t = o.t;
+    let before = o.set_bytes;
     for (mi, m) in p.measures().iter().enumerate() {
         if o.settled[mi] {
             continue;
@@ -356,11 +439,17 @@ fn step(p: &CPlan, o: &mut Open, b: &Item, after: bool) {
                 if !inside || !pass {
                     continue;
                 }
+                let cap = o.sets[mi].capacity();
                 update(&mut o.accs[mi], &mut o.sets[mi], agg, b);
+                let now = o.sets[mi].capacity();
+                if now != cap {
+                    o.set_bytes += table_bytes(now, 4) - table_bytes(cap, 4);
+                }
             }
             _ => o.settled[mi] = true,
         }
     }
+    o.set_bytes - before
 }
 
 fn update(acc: &mut Acc, set: &mut FxSet<u32>, agg: Agg, b: &Item) {
@@ -429,4 +518,87 @@ fn settle(p: &CPlan, o: Open) -> Row {
         }
     }
     Row { key: o.key, vals }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::compute::hour::Key;
+    use std::sync::Arc;
+
+    fn item(mint: u32, time: i64, candidate: bool) -> Item {
+        Item {
+            seq: (time as u128, 0),
+            time,
+            eff: time,
+            quote_raw: 1,
+            token_raw: 1,
+            created: i64::MIN,
+            mint,
+            trader: NONE,
+            quote: NONE,
+            mask: u32::MAX,
+            side: 0,
+            protocol: 0,
+            quote_decimals: 9,
+            token_decimals: 6,
+            candidate,
+        }
+    }
+
+    /// A token that stops trading no longer keeps its history (and its open
+    /// anchors) to the end of the range: an asOf before the anchor read a
+    /// day of tokens trading once each into `compute_memory_limit`.
+    #[test]
+    fn histories_and_anchors_are_dropped_by_the_hour() {
+        let h0 = 500_000i64;
+        let v = serde_json::json!({
+            "range": {"since": h0 * HOUR_MS, "until": (h0 + 24) * HOUR_MS},
+            "quote": "any",
+            "anchors": {"by": ["token", "quoteMint"], "where": {"side": "sell"}},
+            "measures": {"p": {"asOf": "execPrice", "offsetMs": -90_000},
+                "n": {"count": true, "window": [0, 600_000]}}
+        });
+        let plan = Arc::new(
+            funrun_proto::compute::parse(&v, (h0 + 30) * HOUR_MS)
+                .unwrap()
+                .remove(0),
+        );
+        let p = CPlan::new(&plan, None, Vec::new());
+        let mut s = Stream::new(&p);
+        let mut keys = Keys::default();
+        let mut peak = 0u64;
+        for h in 0..24i64 {
+            // 5 000 new tokens an hour, each one buy (history) and no anchor.
+            let mut hk = Keys::default();
+            let items: Vec<Item> = (0..5_000u32)
+                .map(|i| {
+                    let mut b = [0u8; 32];
+                    b[..8].copy_from_slice(&((h as u64) << 32 | i as u64).to_le_bytes());
+                    let id = hk.take(Key::Bin(b));
+                    item(id, (h0 + h) * HOUR_MS + i as i64, false)
+                })
+                .collect();
+            s.feed(&p, items, &hk, &mut keys, Some(h0 + h));
+            peak = peak.max(s.recent.values().map(|r| r.len()).sum::<usize>() as u64);
+        }
+        // At most the hours within the reach (and the hour of slack) stay.
+        assert!(peak <= 3 * 5_000, "{peak}");
+        let kept: usize = s.recent.values().map(|r| r.len()).sum();
+        assert!(kept <= 3 * 5_000, "{kept}");
+        // An anchor whose window ended an hour ago is settled, not kept.
+        let mut hk = Keys::default();
+        let id = hk.take(Key::Bin([7; 32]));
+        s.feed(
+            &p,
+            vec![item(id, (h0 + 24) * HOUR_MS, true)],
+            &hk,
+            &mut keys,
+            Some(h0 + 24),
+        );
+        assert_eq!(s.open.values().map(Vec::len).sum::<usize>(), 1);
+        s.feed(&p, Vec::new(), &Keys::default(), &mut keys, Some(h0 + 26));
+        assert!(s.open.is_empty());
+        assert_eq!(s.rows.len(), 1);
+    }
 }

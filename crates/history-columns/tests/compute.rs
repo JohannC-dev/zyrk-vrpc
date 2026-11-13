@@ -779,9 +779,17 @@ fn random_anchored(g: &mut Rng) -> Value {
         "q".into(),
         json!({"anchor": g.pick(&["quoteAmount", "tokenRaw", "execPrice", "ageMs"])}),
     );
-    let offs: Vec<i64> = (0..1 + g.below(3))
+    let mut offs: Vec<i64> = (0..1 + g.below(3))
         .map(|_| [3_000, 10_000, 30_000, 60_000, 120_000, -30_000, -90_000][g.below(7) as usize])
         .collect();
+    // Each offset once: two would name one column twice (refused).
+    let mut seen = Vec::new();
+    offs.retain(|o| {
+        !seen.contains(o) && {
+            seen.push(*o);
+            true
+        }
+    });
     let mut p = json!({"asOf": g.pick(&["execPrice", "quoteRaw", "timeMs"]), "offsetMs": offs});
     if g.below(3) == 0 {
         p["direction"] = json!("after");

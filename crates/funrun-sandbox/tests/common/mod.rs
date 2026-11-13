@@ -236,6 +236,8 @@ impl Fake {
                         ops,
                     };
                 }
+                // A long ctx.compute call reports its usage as it goes.
+                Some(FromSandbox::Progress { exec: e, .. }) => assert_eq!(e, exec),
                 other => panic!("unexpected frame {other:?}"),
             }
         }

@@ -181,6 +181,11 @@ pub enum ExecEvent {
     },
     /// The process died or was killed before `Done`.
     Lost(Fault),
+    /// [`FromSandbox::Progress`]: the execution's `ctx.compute` usage so far.
+    Progress {
+        compute_ms: f64,
+        compute_trades: u64,
+    },
 }
 
 /// A failure reported by the sandbox, in the orchestrator's kinds. The code
@@ -520,6 +525,20 @@ impl Sandbox {
                 let route = self.lock().routes.get(&exec).cloned();
                 if let Some(route) = route {
                     let _ = route.send(ExecEvent::Op { call, op }).await;
+                }
+            }
+            FromSandbox::Progress {
+                exec,
+                compute_ms,
+                compute_trades,
+            } => {
+                // Never waits: a later report carries as much.
+                let route = self.lock().routes.get(&exec).cloned();
+                if let Some(route) = route {
+                    let _ = route.try_send(ExecEvent::Progress {
+                        compute_ms,
+                        compute_trades,
+                    });
                 }
             }
             FromSandbox::Done {

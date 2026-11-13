@@ -14,8 +14,8 @@
 //! 3. the plans.
 //!
 //! Bounded: CPU time of every thread and trades read (from the caller's
-//! budget, checked between pieces), memory of the groups (estimated), rows
-//! of a result; cancellation checked between pieces.
+//! budget, checked between pieces), memory (estimated: see [`Run::memory`]),
+//! rows of a result; cancellation checked between pieces.
 pub(crate) mod anchor;
 pub(crate) mod eval;
 pub(crate) mod hour;
@@ -27,7 +27,7 @@ use funrun_proto::columns::{BatchSource, ReadError, ReadRequest, Scope, SideFilt
 use funrun_proto::compute::{self as pc, ComputeResult, Control, Plan, Stats, Window};
 use hour::{Create, Key, Keys, Piece};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use token_history::serve::{
@@ -114,6 +114,11 @@ enum Loaded {
 
 /// One job's input: its dictionary, creations (with their hours), trades.
 struct Input {
+    /// The job's hour file (`None`: a token read).
+    hour: Option<i64>,
+    /// Bytes the read left held besides the pieces ([`SEALED_READ_BYTES`]
+    /// for an hour read from its blocks).
+    read_bytes: u64,
     keys: Keys,
     creates: Vec<(i64, Create)>,
     trades: Loaded,
@@ -175,6 +180,22 @@ struct Count {
     trades: u64,
 }
 
+/// Estimated bytes are multiplied by this (in 1/16) before they are
+/// compared with the budget: what the allocator keeps around the tables
+/// and vectors (headers, freed pages not returned, a table and its copy
+/// while it grows). Measured on a real day (`docs/research/compute-memory.md`).
+const GROWTH_16THS: u64 = 20;
+/// Bytes a worker holds while it reads a sealed hour from its blocks (no
+/// current derived file): its blocks decompressed, rows, the hour's pieces
+/// and dictionary, what the allocator keeps of them. Measured on a real
+/// day (about 0.9 M trades an hour): 210 to 250 MiB per worker, with the
+/// growth factor applied to this as to the rest.
+const SEALED_READ_BYTES: u64 = 160 << 20;
+
+/// Largest estimate a call of this process reached (tests, benches).
+#[doc(hidden)]
+pub static PEAK_ESTIMATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The state every thread of a call shares.
 struct Run<'a> {
     control: &'a Control<'a>,
@@ -183,6 +204,14 @@ struct Run<'a> {
     abort: AtomicBool,
     error: Mutex<Option<anyhow::Error>>,
     count: Mutex<Count>,
+    /// Bytes held by the call between passes (creations, stage values).
+    kept: AtomicU64,
+    /// Bytes of the pass's merged state (the call's groups, anchors, keys).
+    merged: AtomicU64,
+    /// Bytes of the jobs' outputs waiting to be merged.
+    pending: AtomicU64,
+    /// Bytes of each worker's job in progress (its input and groups).
+    working: Vec<AtomicU64>,
 }
 
 impl Run<'_> {
@@ -230,12 +259,31 @@ impl Run<'_> {
         }
         Ok(())
     }
-    fn memory(&self, bytes: u64) -> Result<()> {
+    /// Every byte the call holds, estimated: what was kept from earlier
+    /// passes, the merged state, the outputs waiting, the jobs in progress,
+    /// and `extra` (what the caller is about to allocate).
+    fn held(&self, extra: u64) -> u64 {
+        self.kept.load(Ordering::Relaxed)
+            + self.merged.load(Ordering::Relaxed)
+            + self.pending.load(Ordering::Relaxed)
+            + self
+                .working
+                .iter()
+                .map(|w| w.load(Ordering::Relaxed))
+                .sum::<u64>()
+            + extra
+    }
+    /// Checks [`Run::held`] (the tables times the allocator's growth, plus
+    /// `extra`: rows and texts about to be built, sized as allocated)
+    /// against the budget.
+    fn memory(&self, extra: u64) -> Result<()> {
+        let bytes = (self.held(0).saturating_mul(GROWTH_16THS) / 16).saturating_add(extra);
+        PEAK_ESTIMATE.fetch_max(bytes, Ordering::Relaxed);
         if bytes > self.control.budget.memory_bytes {
             anyhow::bail!(ComputeError::new(
                 pc::codes::MEMORY_LIMIT,
                 format!(
-                    "the groups and distinct values of the plans need more than {} MiB: group less finely, narrow the range, or filter more",
+                    "the call needs more than {} MiB (groups, distinct values, rows of the result): group less finely, narrow the range, or filter more",
                     self.control.budget.memory_bytes >> 20
                 ),
             ));
@@ -251,7 +299,12 @@ impl Run<'_> {
 /// What a pass does with each job, on the workers.
 trait Work: Sync {
     type Out: Send;
-    fn work(&self, input: Input, run: &Run) -> Result<Self::Out>;
+    /// `slot`: where the job publishes the bytes it holds as it goes.
+    fn work(&self, input: Input, run: &Run, slot: &AtomicU64) -> Result<Self::Out>;
+    /// Bytes an output holds until it is merged.
+    fn out_bytes(&self, _out: &Self::Out) -> u64 {
+        0
+    }
     /// The pass reads only creations.
     fn creations_only(&self) -> bool {
         false
@@ -353,6 +406,10 @@ impl ColumnsReader {
             abort: AtomicBool::new(false),
             error: Mutex::new(None),
             count: Mutex::new(Count::default()),
+            kept: AtomicU64::new(0),
+            merged: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
+            working: (0..64).map(|_| AtomicU64::new(0)).collect(),
         };
         let mut passes = 0u64;
         // 1. Creations.
@@ -370,7 +427,8 @@ impl ColumnsReader {
             })?;
             creations.finish();
             passes += 1;
-            run.memory(creations.by_mint.len() as u64 * 120)?;
+            run.kept.store(creations.bytes(), Ordering::Relaxed);
+            run.memory(0)?;
             // Hours read again by the next pass: counted once.
             *run.count.lock().unwrap() = Count::default();
         }
@@ -383,9 +441,22 @@ impl ColumnsReader {
             };
             let (groups, mut keys) = self.run_plans(&jobs, hull, &stages, &shared, &run)?;
             passes += 1;
+            let mut left: u64 = groups.iter().map(Groups::mem).sum();
             for (p, g) in stages.iter().zip(groups) {
-                stage_values.push(eval::finish_stage(p, g, &mut keys));
+                left = left.saturating_sub(g.mem());
+                let done: u64 = stage_values.iter().map(eval::stage_bytes).sum();
+                run.merged
+                    .store(left + keys.bytes() + done, Ordering::Relaxed);
+                stage_values.push(eval::finish_stage(p, g, &mut keys, &|extra| {
+                    run.memory(extra)
+                })?);
             }
+            run.merged.store(0, Ordering::Relaxed);
+            run.kept.fetch_add(
+                stage_values.iter().map(eval::stage_bytes).sum::<u64>(),
+                Ordering::Relaxed,
+            );
+            run.memory(0)?;
             *run.count.lock().unwrap() = Count::default();
         }
         // 3. The plans.
@@ -397,6 +468,11 @@ impl ColumnsReader {
         passes += 1;
         let count = *run.count.lock().unwrap();
         let mut out = Vec::with_capacity(plans.len());
+        // Finishing: the groups of the plans not finished yet, the call's
+        // keys and the results so far are held; each plan's rows and texts
+        // are checked before they are built (`eval::finish`).
+        let mut left: u64 = groups.iter().map(Groups::mem).sum();
+        let mut results = 0u64;
         for ((p, g), cov) in mains.iter().zip(groups).zip(coverages) {
             let skipped = g.skipped;
             let ngroups = g.len() as u64;
@@ -409,7 +485,17 @@ impl ColumnsReader {
                     retry_after_ms: None,
                 }));
             }
-            let (columns, length) = eval::finish(p, g, &mut keys, control.budget.result_rows)?;
+            left = left.saturating_sub(g.mem());
+            run.merged
+                .store(left + keys.bytes() + results, Ordering::Relaxed);
+            let (columns, length) =
+                eval::finish(p, g, &mut keys, control.budget.result_rows, &|extra| {
+                    run.memory(extra)
+                })?;
+            results += columns
+                .iter()
+                .map(|(n, c)| n.len() as u64 + c.bytes() + 24)
+                .sum::<u64>();
             let complete = cov["complete"] == true && skipped == 0;
             out.push(ComputeResult {
                 length,
@@ -457,9 +543,10 @@ impl ColumnsReader {
             .map(|p| p.anchored.then(|| anchor::Stream::new(p)))
             .collect();
         let mut keys = Keys::default();
-        self.run_pass(jobs, hull, &work, run, &mut |(hg, hk): (
+        self.run_pass(jobs, hull, &work, run, &mut |(hg, hk, hour): (
             Vec<Groups>,
             Keys,
+            Option<i64>,
         )| {
             for (((p, g), st), mut h) in plans
                 .iter()
@@ -470,7 +557,7 @@ impl ColumnsReader {
                 match st {
                     Some(st) => {
                         let before = st.work;
-                        st.feed(p, std::mem::take(&mut h.items), &hk, &mut keys);
+                        st.feed(p, std::mem::take(&mut h.items), &hk, &mut keys, hour);
                         run.control
                             .trades
                             .fetch_add(st.work - before, Ordering::Relaxed);
@@ -480,10 +567,15 @@ impl ColumnsReader {
                     None => g.merge(p, h, &hk, &mut keys),
                 }
             }
-            let mem = groups.iter().map(|g| g.mem).sum::<u64>()
-                + streams.iter().flatten().map(|s| s.mem).sum::<u64>()
-                + keys.len() as u64 * 96;
-            run.memory(mem)
+            let mem = groups.iter().map(Groups::mem).sum::<u64>()
+                + streams
+                    .iter()
+                    .flatten()
+                    .map(anchor::Stream::mem)
+                    .sum::<u64>()
+                + keys.bytes();
+            run.merged.store(mem, Ordering::Relaxed);
+            run.memory(0)
         })?;
         for ((p, g), st) in plans.iter().zip(groups.iter_mut()).zip(streams) {
             if let Some(mut st) = st {
@@ -513,14 +605,18 @@ impl ColumnsReader {
         let next = AtomicUsize::new(0);
         // Outputs waiting for their turn (`None`: nothing to merge), and the
         // next job to merge.
-        type Waiting<O> = (BTreeMap<usize, Option<O>>, usize);
+        type Waiting<O> = (BTreeMap<usize, (Option<O>, u64)>, usize);
         let state: Mutex<Waiting<W::Out>> = Mutex::new((BTreeMap::new(), 0));
         let turn = Condvar::new();
         let ahead = threads * 2;
         let creations_only = work.creations_only();
         std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
+            for w in 0..threads {
+                let next = &next;
+                let state = &state;
+                let turn = &turn;
+                s.spawn(move || {
+                    let slot = &run.working[w];
                     let mut cpu = thread_cpu_ns();
                     let mut all = match allhours::AllHours::open(&self.dir) {
                         Ok(a) => a,
@@ -540,13 +636,28 @@ impl ColumnsReader {
                                 g = turn.wait_timeout(g, Duration::from_millis(20)).unwrap().0;
                             }
                         }
+                        // Until the job publishes what it holds: a sealed
+                        // hour may be read from its blocks.
+                        slot.store(
+                            if matches!(job, Job::Sealed(_)) {
+                                SEALED_READ_BYTES
+                            } else {
+                                0
+                            },
+                            Ordering::Relaxed,
+                        );
                         let out = self
                             .load(&mut all, job, hull, creations_only, run)
-                            .and_then(|input| input.map(|i| work.work(i, run)).transpose())
+                            .and_then(|input| input.map(|i| work.work(i, run, slot)).transpose())
                             .and_then(|o| run.charge(&mut cpu).map(|_| o));
                         match out {
                             Ok(o) => {
-                                state.lock().unwrap().0.insert(k, o);
+                                let bytes = o.as_ref().map_or(0, |o| work.out_bytes(o));
+                                let mut g = state.lock().unwrap();
+                                run.pending.fetch_add(bytes, Ordering::Relaxed);
+                                slot.store(0, Ordering::Relaxed);
+                                g.0.insert(k, (o, bytes));
+                                drop(g);
                                 turn.notify_all();
                             }
                             Err(e) => {
@@ -569,18 +680,18 @@ impl ColumnsReader {
                                 break None;
                             }
                             let at = g.1;
-                            if let Some(o) = g.0.remove(&at) {
+                            if let Some((o, bytes)) = g.0.remove(&at) {
                                 g.1 += 1;
                                 turn.notify_all();
-                                break Some(o);
+                                break Some((o, bytes));
                             }
                             g = turn.wait_timeout(g, Duration::from_millis(20)).unwrap().0;
                         }
                     };
-                    let Some(o) = item else { break };
-                    if let Some(o) = o
-                        && let Err(e) = merge(o)
-                    {
+                    let Some((o, bytes)) = item else { break };
+                    let merged = o.map_or(Ok(()), &mut *merge);
+                    run.pending.fetch_sub(bytes, Ordering::Relaxed);
+                    if let Err(e) = merged {
                         run.fail(e);
                         turn.notify_all();
                         break;
@@ -595,6 +706,10 @@ impl ColumnsReader {
             });
             let _ = merger.join();
         });
+        run.pending.store(0, Ordering::Relaxed);
+        for w in &run.working {
+            w.store(0, Ordering::Relaxed);
+        }
         if let Some(e) = run.error.lock().unwrap().take() {
             return Err(e);
         }
@@ -642,6 +757,8 @@ impl ColumnsReader {
             {
                 run.count.lock().unwrap().derived += 1;
                 return Ok(Some(Input {
+                    hour: Some(hour),
+                    read_bytes: 0,
                     keys,
                     creates: with_hour(creates),
                     trades: Loaded::Mem(Vec::new()),
@@ -656,6 +773,8 @@ impl ColumnsReader {
             run.count.lock().unwrap().derived += 1;
             run.trades(d.trades());
             return Ok(Some(Input {
+                hour: Some(hour),
+                read_bytes: 0,
                 keys,
                 creates: with_hour(creates),
                 trades: Loaded::Derived(hour, Box::new(d)),
@@ -675,6 +794,8 @@ impl ColumnsReader {
             run.trades(h.pieces.iter().map(|p| p.len() as u64).sum());
         }
         Ok(Some(Input {
+            hour: Some(hour),
+            read_bytes: SEALED_READ_BYTES,
             keys: h.keys,
             creates: with_hour(h.creates),
             trades: Loaded::Mem(if creations_only {
@@ -768,6 +889,8 @@ impl ColumnsReader {
         run.count.lock().unwrap().open += 1;
         run.trades(pieces.iter().map(|p| p.len() as u64).sum());
         Ok(Input {
+            hour: Some(hour),
+            read_bytes: 0,
             keys,
             creates,
             trades: Loaded::Mem(pieces.into_iter().map(|p| (hour, p)).collect()),
@@ -838,6 +961,8 @@ impl ColumnsReader {
             }
         }
         Ok(Input {
+            hour: None,
+            read_bytes: 0,
             keys,
             creates,
             trades: Loaded::Mem(pieces),
@@ -874,7 +999,10 @@ impl Work for CreationsWork {
     fn creations_only(&self) -> bool {
         true
     }
-    fn work(&self, input: Input, _run: &Run) -> Result<Self::Out> {
+    fn out_bytes(&self, out: &Self::Out) -> u64 {
+        eval::vec_bytes(out) + out.len() as u64 * 32
+    }
+    fn work(&self, input: Input, _run: &Run, _slot: &AtomicU64) -> Result<Self::Out> {
         let mut out = Vec::new();
         for (h, c) in &input.creates {
             if !self.window.contains(c.time) {
@@ -902,14 +1030,26 @@ struct PlansWork<'a> {
 }
 
 impl Work for PlansWork<'_> {
-    type Out = (Vec<Groups>, Keys);
-    fn work(&self, mut input: Input, run: &Run) -> Result<Self::Out> {
+    type Out = (Vec<Groups>, Keys, Option<i64>);
+    fn out_bytes(&self, out: &Self::Out) -> u64 {
+        out.0.iter().map(Groups::mem).sum::<u64>() + out.1.bytes()
+    }
+    fn work(&self, mut input: Input, run: &Run, slot: &AtomicU64) -> Result<Self::Out> {
         let mut groups: Vec<Groups> = self.plans.iter().map(Groups::new).collect();
+        // The input: the hour's pieces in memory, or its derived file.
+        let base = input.keys.bytes()
+            + input.read_bytes
+            + match &input.trades {
+                Loaded::Mem(pieces) => pieces.iter().map(|(_, p)| p.bytes()).sum::<u64>(),
+                Loaded::Derived(_, d) => d.bytes() as u64,
+            };
         let mut order = input.order.take();
         let want_order = run.order;
         let mut hp: Vec<HourPlan> = Vec::new();
         let mut current = i64::MIN;
         let keys = &input.keys;
+        // A derived file's chunk is decoded into a piece of its own.
+        let decoded = matches!(input.trades, Loaded::Derived(..));
         let mut each = |h: i64, p: &Piece, groups: &mut Vec<Groups>| -> Result<()> {
             if h != current || hp.is_empty() {
                 hp.clear();
@@ -919,7 +1059,12 @@ impl Work for PlansWork<'_> {
             for (k, g) in hp.iter_mut().zip(groups.iter_mut()) {
                 k.consume(p, keys, self.shared, g);
             }
-            run.memory(groups.iter().map(|g| g.mem).sum::<u64>())
+            slot.store(
+                base + if decoded { p.bytes() } else { 0 }
+                    + groups.iter().map(Groups::mem).sum::<u64>(),
+                Ordering::Relaxed,
+            );
+            run.memory(0)
         };
         let mut flags = |p: &mut Piece| -> Result<()> {
             match order.as_mut() {
@@ -962,6 +1107,6 @@ impl Work for PlansWork<'_> {
                 anchor::finish_items(&mut g.items);
             }
         }
-        Ok((groups, input.keys))
+        Ok((groups, input.keys, input.hour))
     }
 }

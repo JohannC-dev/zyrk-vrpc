@@ -102,7 +102,7 @@ pub fn oversized(message: &FromSandbox) -> Option<FromSandbox> {
             }),
             usage: usage.clone(),
         }),
-        FromSandbox::Ready { .. } | FromSandbox::Op { .. } => None,
+        FromSandbox::Ready { .. } | FromSandbox::Op { .. } | FromSandbox::Progress { .. } => None,
     }
 }
 

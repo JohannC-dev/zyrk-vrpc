@@ -817,8 +817,30 @@ pub struct Output {
 
 /// One compute call at a time per sandbox process (an account): its worker
 /// threads are the account's share of the cores. Others wait their turn
-/// (wall time, as a read waits).
+/// (wall time, as a read waits), checking every few milliseconds whether
+/// their execution was stopped (cancelled, out of time): a waiting
+/// execution then ends at once instead of holding its isolate until the
+/// orchestrator kills the whole process.
 static COMPUTE_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The compute turn, or `None` once `stopped` says so.
+fn compute_turn(stopped: &dyn Fn() -> bool) -> Option<std::sync::MutexGuard<'static, ()>> {
+    use std::sync::TryLockError;
+    loop {
+        match COMPUTE_TURN.try_lock() {
+            Ok(g) => return Some(g),
+            Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if stopped() {
+            return None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// How often a running compute call reports its usage (`FromSandbox::Progress`).
+const COMPUTE_PROGRESS: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Worker threads of a compute call (`FUNRUN_COMPUTE_THREADS`, default 2).
 pub fn compute_threads() -> usize {
@@ -830,9 +852,6 @@ pub fn compute_threads() -> usize {
             .map_or(2, |n| n.clamp(1, 16))
     })
 }
-
-/// Memory a compute call may hold for its groups (estimated).
-const COMPUTE_MEMORY: u64 = 512 << 20;
 
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
@@ -883,7 +902,7 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
         );
         return;
     }
-    let (reader, reads, running, cpu_left, trades_left) = {
+    let (reader, reads, running, cpu_left, trades_left, out, exec, ns_before, trades_before) = {
         let slot = state(scope);
         let s = slot.borrow();
         (
@@ -895,6 +914,10 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
                 .saturating_mul(1_000_000)
                 .saturating_sub(s.compute_ns),
             s.limits.compute_trades.saturating_sub(s.compute_trades),
+            s.out.clone(),
+            s.exec.clone(),
+            s.compute_ns,
+            s.compute_trades,
         )
     };
     if cpu_left == 0 || trades_left == 0 {
@@ -912,7 +935,7 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
         budget: Budget {
             cpu_ns: cpu_left,
             trades: trades_left,
-            memory_bytes: COMPUTE_MEMORY,
+            memory_bytes: pc::COMPUTE_MEMORY_BYTES,
             result_rows: if to_storage {
                 pc::MAX_OUTPUT_ROWS
             } else {
@@ -927,10 +950,47 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
     };
     // No guest code runs while the state is not borrowed either: the call
     // blocks this isolate's thread, its workers do the work.
-    let result = reads.measure(|| {
-        let _turn = COMPUTE_TURN.lock().unwrap_or_else(|e| e.into_inner());
-        reader.compute(&plans, &control)
+    let Some(turn) = compute_turn(&cancelled) else {
+        throw(
+            scope,
+            codes::CANCELLED,
+            "The execution was stopped while its ctx.compute call waited for its turn",
+            None,
+        );
+        return;
+    };
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let result = std::thread::scope(|threads| {
+        // The usage so far, about every second: charged even if the process
+        // dies in the call.
+        threads.spawn(|| {
+            let mut sent = 0u64;
+            let tick = std::time::Duration::from_millis(20);
+            let mut waited = std::time::Duration::ZERO;
+            while !done.load(Ordering::Relaxed) {
+                std::thread::sleep(tick);
+                waited += tick;
+                if waited < COMPUTE_PROGRESS {
+                    continue;
+                }
+                waited = std::time::Duration::ZERO;
+                let ns = cpu.load(Ordering::Relaxed);
+                if ns != sent {
+                    sent = ns;
+                    out.send(&funrun_proto::ipc::FromSandbox::Progress {
+                        exec: exec.clone(),
+                        compute_ms: ns_before.saturating_add(ns) as f64 / 1e6,
+                        compute_trades: trades_before
+                            .saturating_add(trades.load(Ordering::Relaxed)),
+                    });
+                }
+            }
+        });
+        let r = reads.measure(|| reader.compute(&plans, &control));
+        done.store(true, Ordering::Relaxed);
+        r
     });
+    drop(turn);
     let slot = state(scope);
     let mut s = slot.borrow_mut();
     s.compute_ns += cpu.load(Ordering::Relaxed);
@@ -954,9 +1014,26 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
         }
     };
     if to_storage {
+        let r = results.pop().expect("one plan");
+        // One storage object holds it all: refused before anything is written.
+        let bytes = r.jsonl_bytes();
+        if bytes > pc::MAX_OUTPUT_BYTES {
+            drop(s);
+            throw(
+                scope,
+                pc::codes::RESULT_LIMIT,
+                &format!(
+                    "the result is {} MiB of JSON lines ({} rows), more than the {} MiB of one storage object: add a limit, a top or a having, group less finely, or split the range into several calls",
+                    bytes.div_ceil(1 << 20),
+                    r.length,
+                    pc::MAX_OUTPUT_BYTES >> 20
+                ),
+                None,
+            );
+            return;
+        }
         let handle = s.next_output;
         s.next_output += 1;
-        let r = results.pop().expect("one plan");
         let summary = summary_json(&r);
         s.outputs.insert(handle, Output { result: r, row: 0 });
         drop(s);

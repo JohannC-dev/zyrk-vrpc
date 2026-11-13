@@ -94,6 +94,26 @@ interface SavedCompute {
   stats: Json;
 }
 
+/** Bytes of JSON lines a result written to storage may have (hosted:
+ * `funrun_proto::compute::MAX_OUTPUT_BYTES`, one storage object). */
+const COMPUTE_OUTPUT_BYTES = 64 * 2 ** 20;
+
+/** One row of a result as a JSON line, as the sandbox writes it. */
+const computeLine = (r: SavedCompute, row: number): string => {
+  const parts = [...r.keys, ...r.measures].map((n) => {
+    const c = r.columns[n]!;
+    const v = c.values[row];
+    const value =
+      c.type === "f64"
+        ? typeof v === "number" && Number.isFinite(v)
+          ? v
+          : null
+        : v;
+    return `${JSON.stringify(n)}:${JSON.stringify(value)}`;
+  });
+  return `{${parts.join(",")}}\n`;
+};
+
 let bootstrapText: string | undefined;
 /** The sandbox bootstrap shipped with the package (see scripts/build.mjs). */
 export function sandboxBootstrap(): string {
@@ -1118,6 +1138,19 @@ export class LocalRunner {
             throw sdkError(
               program("invalid_plan", "output writes the result of one plan"),
             );
+          // One storage object holds it all, as hosted: refused before any
+          // write.
+          const result = answer as SavedCompute;
+          let bytes = 0;
+          for (let row = 0; row < result.length; row++)
+            bytes += Buffer.byteLength(computeLine(result, row), "utf8");
+          if (bytes > COMPUTE_OUTPUT_BYTES)
+            throw sdkError(
+              limit(
+                "compute_result_limit",
+                `the result is ${Math.ceil(bytes / 2 ** 20)} MiB of JSON lines (${result.length} rows), more than the ${COMPUTE_OUTPUT_BYTES / 2 ** 20} MiB of one storage object: add a limit, a top or a having, group less finely, or split the range into several calls`,
+              ),
+            );
           const handle = computeOutputs.size + computeNext++;
           computeOutputs.set(handle, {
             result: answer as SavedCompute,
@@ -1141,20 +1174,8 @@ export class LocalRunner {
         const r = o.result;
         if (o.row >= r.length) return null;
         let text = "";
-        const names = [...r.keys, ...r.measures];
         while (o.row < r.length && text.length < 4 * 1024 * 1024 - 64 * 1024) {
-          const parts = names.map((n) => {
-            const c = r.columns[n]!;
-            const v = c.values[o.row];
-            const value =
-              c.type === "f64"
-                ? typeof v === "number" && Number.isFinite(v)
-                  ? v
-                  : null
-                : v;
-            return `${JSON.stringify(n)}:${JSON.stringify(value)}`;
-          });
-          text += `{${parts.join(",")}}\n`;
+          text += computeLine(r, o.row);
           o.row++;
         }
         const bytes = Buffer.from(text, "utf8");

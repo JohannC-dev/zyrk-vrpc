@@ -430,6 +430,17 @@ impl Creations {
             v.dedup();
         }
     }
+    /// Bytes held.
+    pub fn bytes(&self) -> u64 {
+        table_bytes(
+            self.by_mint.capacity(),
+            std::mem::size_of::<(Key, Vec<Creation>)>(),
+        ) + self
+            .by_mint
+            .values()
+            .map(|v| vec_bytes(v) + 16)
+            .sum::<u64>()
+    }
     /// The first creation of `mint` in window `w`.
     fn first_in(&self, mint: &Key, w: Window) -> Option<&Creation> {
         self.by_mint.get(mint)?.iter().find(|c| w.contains(c.time))
@@ -438,6 +449,15 @@ impl Creations {
 
 /// A stage's values by token (tokens failing its `having` left out).
 pub(crate) type StageValues = FxMap<Key, Arc<[Val]>>;
+
+/// Bytes a stage's values hold.
+pub(crate) fn stage_bytes(v: &StageValues) -> u64 {
+    use std::mem::size_of;
+    table_bytes(v.capacity(), size_of::<(Key, Arc<[Val]>)>())
+        + v.values()
+            .map(|x| (16 + 16 + x.len() * size_of::<Val>()) as u64)
+            .sum::<u64>()
+}
 
 /// What the plans of a pass read besides the trades.
 pub(crate) struct Shared<'a> {
@@ -559,17 +579,33 @@ pub(crate) struct Groups {
     pub trades: u64,
     stride: usize,
     sets: usize,
-    /// Bytes held, estimated.
-    pub mem: u64,
+    /// Bytes of the distinct sets' tables (the rest: [`Groups::mem`]).
+    sets_bytes: u64,
     /// Anchored plans: a job's kept trades (`anchor.rs`).
     pub items: Vec<super::anchor::Item>,
     /// Anchored plans, once run: their rows.
     pub anchor_rows: Option<Vec<Row>>,
 }
 
-const GROUP_BYTES: u64 = 48 + 8;
-const ACC_BYTES: u64 = 32;
-const SET_ENTRY_BYTES: u64 = 10;
+/// Bytes a hash table of `cap` (its `capacity()`) entries of `elem` bytes
+/// allocates (hashbrown: power-of-two buckets, 7/8 full at most, one control
+/// byte each plus a group), and the allocator's header.
+pub(crate) fn table_bytes(cap: usize, elem: usize) -> u64 {
+    if cap == 0 {
+        return 0;
+    }
+    let buckets = if cap < 8 {
+        cap + 1
+    } else {
+        (cap * 8 / 7).next_power_of_two()
+    };
+    (buckets * elem + buckets + 16 + 16) as u64
+}
+
+/// Bytes of a vector's allocation.
+pub(crate) fn vec_bytes<T>(v: &Vec<T>) -> u64 {
+    (v.capacity() * std::mem::size_of::<T>()) as u64
+}
 
 impl Groups {
     pub fn new(p: &CPlan) -> Groups {
@@ -583,13 +619,28 @@ impl Groups {
             trades: 0,
             stride: p.stride(),
             sets: p.sets,
-            mem: 0,
+            sets_bytes: 0,
             items: Vec::new(),
             anchor_rows: None,
         }
     }
     pub fn len(&self) -> usize {
         self.keys.len()
+    }
+    /// Bytes held: every table and vector by its capacity (what is
+    /// allocated, not what is used).
+    pub fn mem(&self) -> u64 {
+        use std::mem::size_of;
+        table_bytes(self.map.capacity(), size_of::<(GK, u32)>())
+            + vec_bytes(&self.keys)
+            + vec_bytes(&self.accs)
+            + vec_bytes(&self.distinct)
+            + table_bytes(self.quotes.capacity(), size_of::<((u32, u32), u64)>())
+            + vec_bytes(&self.items)
+            + self.sets_bytes
+            + self.anchor_rows.as_ref().map_or(0, |r| {
+                vec_bytes(r) + r.len() as u64 * (self.stride * size_of::<Val>()) as u64
+            })
     }
     #[inline]
     fn slot(&mut self, k: GK, p: &CPlan) -> usize {
@@ -603,13 +654,14 @@ impl Groups {
         for _ in 0..self.sets {
             self.distinct.push(FxSet::default());
         }
-        self.mem += GROUP_BYTES + ACC_BYTES * self.stride as u64 + 48 * self.sets as u64;
         s
     }
     #[inline]
     fn insert_distinct(&mut self, slot: usize, set: usize, v: u32) {
-        if self.distinct[slot * self.sets + set].insert(v) {
-            self.mem += SET_ENTRY_BYTES;
+        let s = &mut self.distinct[slot * self.sets + set];
+        let before = s.capacity();
+        if s.insert(v) && s.capacity() != before {
+            self.sets_bytes += table_bytes(s.capacity(), 4) - table_bytes(before, 4);
         }
     }
 }
@@ -721,7 +773,6 @@ impl<'a> HourPlan<'a> {
                         .as_ref()
                         .is_none_or(|f| self.eval(f, &r, keys));
                     g.trades += 1;
-                    g.mem += 104;
                     g.items.push(super::anchor::Item {
                         seq: r.seq(self.hour),
                         time: t,
@@ -1145,10 +1196,23 @@ impl Groups {
         }
     }
 
-    fn rows(&self, p: &CPlan) -> Vec<Row> {
+    /// The finished groups that pass `having` (all without one), their
+    /// bytes checked by `memory` as they are built.
+    fn rows(
+        &self,
+        p: &CPlan,
+        having_: Option<&Filter>,
+        keys: &Keys,
+        memory: &dyn Fn(u64) -> Result<()>,
+    ) -> Result<Vec<Row>> {
         let stride = self.stride;
-        let mut out = Vec::with_capacity(self.keys.len());
+        let held = self.mem();
+        let row = row_bytes(stride);
+        let mut out = Vec::new();
         for (slot, k) in self.keys.iter().enumerate() {
+            if slot % 65_536 == 0 {
+                memory(held + vec_bytes(&out) + out.len() as u64 * row)?;
+            }
             if k[QUOTE_PART] == u64::MAX {
                 continue;
             }
@@ -1167,10 +1231,40 @@ impl Groups {
                     vals[mi] = Val::F(vals[a].f64() / vals[b].f64());
                 }
             }
-            out.push(Row { key: *k, vals });
+            let r = Row { key: *k, vals };
+            if having_.is_some_and(|h| !having(h, &p.keys, &r, keys)) {
+                continue;
+            }
+            out.push(r);
         }
-        out
+        memory(held + vec_bytes(&out) + out.len() as u64 * row)?;
+        Ok(out)
     }
+}
+
+/// Bytes of a finished row's values (the row itself is in its vector).
+fn row_bytes(measures: usize) -> u64 {
+    (measures * std::mem::size_of::<Val>() + 16) as u64
+}
+
+/// Rows a plan answers from `rows` (after `having`): its `top` and `limit`,
+/// counted from the key ids alone (equal ids, equal texts).
+fn final_count(plan: &Plan, rows: &[Row]) -> usize {
+    let n = match &plan.top {
+        Some(t) => {
+            let mut parts: FxMap<[u64; 4], usize> = FxMap::default();
+            for r in rows {
+                let mut k = [0u64; 4];
+                for (i, &j) in t.per.iter().enumerate() {
+                    k[i] = r.key[j];
+                }
+                *parts.entry(k).or_default() += 1;
+            }
+            parts.values().map(|&c| c.min(t.n)).sum()
+        }
+        None => rows.len(),
+    };
+    plan.limit.map_or(n, |l| n.min(l))
 }
 
 /// `having` on a finished group.
@@ -1225,25 +1319,54 @@ fn key_cmp(gk: GroupKey, v: u64, lit: &Lit, keys: &Keys) -> Option<Ordering> {
 }
 
 /// The finished result of a plan: its columns and rows.
+/// `memory(extra)`: checks the call's memory with `extra` bytes more (the
+/// rows and texts about to be built); `max_rows` is checked before any text.
 pub(crate) fn finish(
     p: &CPlan,
     mut g: Groups,
     keys: &mut Keys,
     max_rows: usize,
+    memory: &dyn Fn(u64) -> Result<()>,
 ) -> Result<(Vec<(String, Column)>, usize)> {
+    let plan = &p.plan;
     let mut rows = match g.anchor_rows.take() {
-        Some(rows) => rows,
+        Some(mut rows) => {
+            if let Some(h) = &plan.having {
+                rows.retain(|r| having(h, &plan.group_by, r, keys));
+            }
+            rows
+        }
         None => {
             g.auto_quote(p, keys);
-            g.rows(p)
+            g.rows(p, plan.having.as_ref(), keys, memory)?
         }
     };
-    let plan = &p.plan;
-    if let Some(h) = &plan.having {
-        rows.retain(|r| having(h, &plan.group_by, r, keys));
+    drop(g);
+    let final_rows = final_count(plan, &rows);
+    if final_rows > max_rows {
+        bail!(super::ComputeError::new(
+            pc::codes::RESULT_LIMIT,
+            format!(
+                "the result has {final_rows} rows, more than {max_rows}: add a limit, a top or a having, or group less finely",
+            ),
+        ));
     }
+    rows.shrink_to_fit();
+    // The texts of every row (sorting needs them), the order, the columns.
+    let text_keys = plan
+        .group_by
+        .iter()
+        .filter(|k| !matches!(k, GroupKey::Time(_) | GroupKey::Age(_)))
+        .count() as u64;
+    let n = rows.len() as u64;
+    memory(
+        vec_bytes(&rows)
+            + n * row_bytes(p.measures.len())
+            + n * (24 + 16 + text_keys * (24 + 64) + 8)
+            + final_rows as u64 * plan.measures.len() as u64 * 16,
+    )?;
     // Key texts once per remaining group (address order is text order).
-    let texts: Vec<Vec<Option<String>>> = rows
+    let mut texts: Vec<Vec<Option<String>>> = rows
         .iter()
         .map(|r| {
             plan.group_by
@@ -1327,22 +1450,15 @@ pub(crate) fn finish(
     if let Some(l) = plan.limit {
         idx.truncate(l);
     }
-    if idx.len() > max_rows {
-        bail!(super::ComputeError::new(
-            pc::codes::RESULT_LIMIT,
-            format!(
-                "the result has {} rows, more than {max_rows}: add a limit, a top or a having, or group less finely",
-                idx.len()
-            ),
-        ));
-    }
+    debug_assert_eq!(idx.len(), final_rows);
     let mut cols = Vec::new();
     for (j, k) in plan.group_by.iter().enumerate() {
         let col = match k {
             GroupKey::Time(_) | GroupKey::Age(_) => {
                 Column::F64(idx.iter().map(|&i| rows[i].key[j] as i64 as f64).collect())
             }
-            _ => Column::Text(idx.iter().map(|&i| texts[i][j].clone()).collect()),
+            // Each row once: its texts move into the column.
+            _ => Column::Text(idx.iter().map(|&i| texts[i][j].take()).collect()),
         };
         cols.push((k.name().to_string(), col));
     }
@@ -1374,20 +1490,21 @@ pub(crate) fn finish(
 }
 
 /// A stage's values by token, after its `having`.
-pub(crate) fn finish_stage(p: &CPlan, mut g: Groups, keys: &mut Keys) -> StageValues {
+pub(crate) fn finish_stage(
+    p: &CPlan,
+    mut g: Groups,
+    keys: &mut Keys,
+    memory: &dyn Fn(u64) -> Result<()>,
+) -> Result<StageValues> {
     g.auto_quote(p, keys);
-    let rows = g.rows(p);
-    let gb = [GroupKey::Token];
+    // A stage's keys are its tokens: `having` reads them as the plan's.
+    let rows = g.rows(p, p.stage_having.as_ref(), keys, memory)?;
+    drop(g);
     let mut out = StageValues::default();
     for r in rows {
-        if let Some(h) = &p.stage_having
-            && !having(h, &gb, &r, keys)
-        {
-            continue;
-        }
         out.insert(keys.list[r.key[0] as usize].clone(), r.vals.into());
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]

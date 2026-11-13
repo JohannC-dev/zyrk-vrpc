@@ -129,6 +129,9 @@ struct Attempt {
     /// times `ExecLimits`' (a replay delivery `scale` times larger than
     /// live's); 1 otherwise.
     scale: u64,
+    /// Its share of the account's daily `ctx.compute` budget, held until
+    /// the attempt (and its recorded usage) is done.
+    compute: Option<crate::engine::ComputeReservation>,
 }
 
 /// What the inline attempts of one replay (`replay.rs`) keep in memory
@@ -264,6 +267,7 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         workflow_before: None,
         inline: None,
         scale,
+        compute: None,
     };
     let end = attempt.run_sandbox(&code, &mut abort).await;
     // An abort that raced with `Done` (cancel, forced deploy) wins: nothing
@@ -340,6 +344,7 @@ pub async fn run_inline(
         workflow_before: None,
         inline: Some(memory),
         scale: scale.max(1),
+        compute: None,
     };
     match admitted {
         Ok((reserved, before)) => {
@@ -522,15 +527,15 @@ impl Attempt {
             },
             output_bytes: options.exec.output_bytes.saturating_mul(self.scale),
             host_ops: options.exec.host_ops.saturating_mul(self.scale),
-            // What is left of the account's daily ctx.compute budget.
+            // What is left of the account's daily ctx.compute budget, less
+            // what the account's other executions running hold.
             compute_ms: {
-                let used = self
+                let r = self
                     .engine
-                    .db
-                    .read(|s| s.compute_ms_today(&self.job.account))
-                    .unwrap_or(0.0);
-                let left = (options.account.compute_daily_ms as f64 - used).max(0.0) as u64;
-                options.exec.compute_ms.min(left)
+                    .reserve_compute(&self.job.account, options.exec.compute_ms);
+                let ms = r.ms;
+                self.compute = Some(r);
+                ms
             },
             ..options.exec.clone()
         };
@@ -594,6 +599,7 @@ impl Attempt {
                         None => End::Done(outcome, usage),
                     },
                     Some(ExecEvent::Lost(lost)) => break End::Failed(aborting.take().unwrap_or(lost), None),
+                    Some(ExecEvent::Progress { compute_ms, compute_trades }) => self.compute_progress(compute_ms, compute_trades),
                     None => break End::Failed(aborting.take().unwrap_or_else(|| fault(Kind::Infrastructure, "sandbox_crashed")), None),
                 },
                 changed = abort.changed(), if aborting.is_none() => {
@@ -1452,6 +1458,21 @@ impl Attempt {
             read_bytes: reported.read_bytes,
             read_ms: reported.read_ms,
         });
+    }
+
+    /// What the execution's `ctx.compute` calls used so far, reported while
+    /// one runs: kept (clamped like the final usage), so that a process
+    /// killed in a call still charges it to the day (`fail` records it).
+    fn compute_progress(&mut self, compute_ms: f64, compute_trades: u64) {
+        let reported = self.clamp(&SandboxUsage {
+            compute_ms,
+            compute_trades,
+            compute_calls: 1,
+            ..SandboxUsage::default()
+        });
+        self.usage.compute_ms = self.usage.compute_ms.max(reported.compute_ms);
+        self.usage.compute_trades = self.usage.compute_trades.max(reported.compute_trades);
+        self.usage.compute_calls = self.usage.compute_calls.max(1);
     }
 
     fn clamp(&self, r: &SandboxUsage) -> SandboxUsage {

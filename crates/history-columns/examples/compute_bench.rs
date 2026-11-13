@@ -79,6 +79,18 @@ fn plans_of(text: &str, now: i64) -> Result<Vec<Plan>> {
     pc::parse(&v, now).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name).ok().and_then(|v| v.parse().ok())
+}
+
+/// Largest resident set of the process so far, MiB.
+fn max_rss_mib() -> f64 {
+    let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: plain call into a local.
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut u) };
+    u.ru_maxrss as f64 / 1024.0
+}
+
 fn call(
     reader: &ColumnsReader,
     plans: &[Plan],
@@ -92,7 +104,10 @@ fn call(
             threads,
             cpu_ns: 3600 * 1_000_000_000,
             trades: 10_000_000_000,
-            memory_bytes: 4 << 30,
+            // `COMPUTE_BENCH_MEMORY_MB`, `COMPUTE_BENCH_ROWS`: the budget
+            // of a call (estimate against RSS: `peak_estimate_mib`).
+            memory_bytes: env_u64("COMPUTE_BENCH_MEMORY_MB").map_or(4 << 30, |m| m << 20),
+            result_rows: env_u64("COMPUTE_BENCH_ROWS").map_or(pc::MAX_RESULT_ROWS, |r| r as usize),
             ..Budget::default()
         },
         cancelled: &never,
@@ -259,7 +274,18 @@ fn run(dir: &Path, a: &[String], reference_way: bool) -> Result<()> {
             reference::reference(&reader as &(dyn HistoryReader + Sync), p, &all, threads)?;
         json!({"way": "token_reads", "rows": rows.len(), "skipped": skipped, "mints": all.len()})
     } else {
-        let (r, cpu) = call(&reader, &plans, threads, now)?;
+        let (r, cpu) = match call(&reader, &plans, threads, now) {
+            Ok(x) => x,
+            Err(e) => {
+                println!(
+                    "{}",
+                    json!({"error": e.to_string(), "wall_s": t0.elapsed().as_secs_f64(),
+                        "peak_estimate_mib": history_columns::compute::PEAK_ESTIMATE.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1048576.0,
+                        "max_rss_mib": max_rss_mib()})
+                );
+                return Ok(());
+            }
+        };
         let shown: usize = opt(a, "--print").map_or(Ok(0), str::parse)?;
         let mut first = Vec::new();
         r[0].jsonl(0, usize::MAX, &mut first);
@@ -274,7 +300,9 @@ fn run(dir: &Path, a: &[String], reference_way: bool) -> Result<()> {
     println!(
         "{}",
         json!({"result": out, "process_cpu_s": (process_cpu_ms() - p0) / 1e3, "wall_s": t0.elapsed().as_secs_f64(),
-            "threads": threads, "cpu_pressure_avg10_before": before, "cpu_pressure_avg10_after": pressure()})
+            "threads": threads, "cpu_pressure_avg10_before": before, "cpu_pressure_avg10_after": pressure(),
+            "peak_estimate_mib": history_columns::compute::PEAK_ESTIMATE.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1048576.0,
+            "max_rss_mib": max_rss_mib()})
     );
     Ok(())
 }

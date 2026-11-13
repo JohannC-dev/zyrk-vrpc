@@ -140,6 +140,15 @@ pub enum FromSandbox {
         outcome: Outcome,
         usage: Usage,
     },
+    /// While a `ctx.compute` call runs, about every second: what the
+    /// execution's calls used so far (server time of every thread, trades),
+    /// charged to the account's daily budget even when the process dies
+    /// before `Done`. Untrusted, clamped like [`Usage`].
+    Progress {
+        exec: ExecId,
+        compute_ms: f64,
+        compute_trades: u64,
+    },
 }
 
 /// What the sandbox applied before running any guest code.
