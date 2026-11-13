@@ -507,11 +507,13 @@ pub(crate) fn hour(
     derived: Option<FromDerived<'_>>,
 ) -> Result<Option<HourScan>> {
     let Some(id) = id else {
-        return Ok(Some(HourScan::Blocks(Scan::new(t))));
+        return Ok(Some(HourScan::Blocks(Box::new(Scan::new(t)))));
     };
     crate::profile::hour();
     if t.wallet {
-        return Ok(wallet_hour(c, dir, t, hour, id, external)?.map(HourScan::Blocks));
+        return Ok(
+            wallet_hour(c, dir, t, hour, id, external)?.map(|s| HourScan::Blocks(Box::new(s)))
+        );
     }
     // Attempt 0 takes the window's plan, valid while the index is at its
     // version; the others (or when it cannot tell) plan the hour alone.
@@ -587,7 +589,7 @@ pub(crate) fn hour(
             external,
             &mut scan,
         )?;
-        return Ok(Some(HourScan::Blocks(scan)));
+        return Ok(Some(HourScan::Blocks(Box::new(scan))));
     }
     Err(Changed.into())
 }

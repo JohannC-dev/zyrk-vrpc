@@ -59,7 +59,7 @@ pub(crate) struct Slim {
 
 /// What one hour of a read gives, from its blocks or its derived file.
 pub(crate) enum HourScan {
-    Blocks(Scan),
+    Blocks(Box<Scan>),
     Derived(Slim),
 }
 

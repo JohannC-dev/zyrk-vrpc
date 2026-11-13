@@ -574,7 +574,7 @@ impl ColumnsReader {
     }
 
     /// Whether `r` is read from derived files when they are current.
-    pub(crate) fn from_derived(&self, r: &ReadRequest) -> bool {
+    pub(crate) fn reads_derived(&self, r: &ReadRequest) -> bool {
         self.options.derived_reads && r.fast() && matches!(r.scope, Scope::Token(_))
     }
 
@@ -612,7 +612,7 @@ impl ColumnsReader {
 
     fn read_unhinted(&self, r: &ReadRequest) -> ReadResult {
         // Read-ahead reads blocks: not for reads of derived files.
-        if self.from_derived(r) {
+        if self.reads_derived(r) {
             return self.read_bounded(r, None, None).map(|o| o.batch);
         }
         let Some(limits) = &self.options.read_ahead else {
@@ -765,15 +765,15 @@ impl ColumnsReader {
                 }
             };
             let derived: Option<sealed::FromDerived> =
-                self.from_derived(r).then_some(&from_derived);
+                self.reads_derived(r).then_some(&from_derived);
             let scan = match source {
                 Some(BatchSource::Sealed) => {
                     sealed::hour(c, &self.dir, t, hour, plan.id, &mut ext, derived)
                         .map_err(read_error)?
                 }
-                Some(BatchSource::Live) => Some(slim::HourScan::Blocks(
+                Some(BatchSource::Live) => Some(slim::HourScan::Blocks(Box::new(
                     self.live_hour(t, hour).map_err(read_error)?,
-                )),
+                ))),
                 // Removed since the plan, or nothing stored for the scope.
                 None => None,
             };

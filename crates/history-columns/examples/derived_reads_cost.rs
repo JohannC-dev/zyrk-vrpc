@@ -202,7 +202,8 @@ fn reads(
         let p0 = psi();
         let (t, c) = (Instant::now(), process_cpu_ms());
         let next = std::sync::atomic::AtomicUsize::new(0);
-        let outs: Vec<(u64, u64, Vec<(String, Vec<u8>)>)> = std::thread::scope(|sc| {
+        type Out = (u64, u64, Vec<(String, Vec<u8>)>);
+        let outs: Vec<Out> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..threads)
                 .map(|_| {
                     sc.spawn(|| {

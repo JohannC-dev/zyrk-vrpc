@@ -415,8 +415,9 @@ export function selectColumns(raw: RawHour, names: readonly string[]): RawHour {
     const r = remapped.get(name);
     if (!r) return v;
     // The column's own type (Uint32Array or Int32Array).
-    const Ctor = (v as unknown as { constructor: new (x: Int32Array) => unknown })
-      .constructor;
+    const Ctor = (
+      v as unknown as { constructor: new (x: Int32Array) => unknown }
+    ).constructor;
     return new Ctor(r);
   };
   for (const [name] of COLUMNS)

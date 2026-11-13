@@ -183,9 +183,6 @@ test("a columns hour file: its set in the header, the columns it lists, the byte
   // 8 + 4 bytes per trade, and the addresses.
   assert.equal(batchBytes(raw.header), 2 * 12 + 2 * (44 + 16));
   const again = batchOf(parseHour(encodeHour(batchOf(raw))));
-  assert.equal(
-    (again as unknown as Record<string, unknown>).price,
-    undefined,
-  );
+  assert.equal((again as unknown as Record<string, unknown>).price, undefined);
   assert.deepEqual(Array.from(again.timeMs), [T0 + 10, T0 + 20]);
 });
