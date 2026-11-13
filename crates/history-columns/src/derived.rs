@@ -82,7 +82,9 @@ const PAGE: usize = 4096;
 /// `Scan`, `allhours`), so that every file derived before is stale.
 /// `tests/derived_rules.rs` pins what the reader gives on a test store to
 /// each value of this: it fails when the output changes without it.
-pub const RULES: u32 = 1;
+/// 2: rows without `quoteDecimals` in a quote of the decimals table are
+/// read at the table's decimals (they were rejected before).
+pub const RULES: u32 = 2;
 const HOUR_MS: i64 = 3_600_000;
 const FOOTER: usize =
     4 + 4 + 4 + 4 + 8 + 32 + 32 + 32 + 8 + 8 + 8 + 4 + 4 + 8 + (8 + 4) * 3 + 4 + 4;
