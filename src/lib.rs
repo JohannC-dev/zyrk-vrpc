@@ -1,5 +1,6 @@
 pub mod btree;
 pub mod decode;
+pub mod derived_summary;
 pub mod history;
 pub mod hour_bounds;
 pub mod ingestion;

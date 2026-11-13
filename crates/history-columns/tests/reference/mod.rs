@@ -112,6 +112,7 @@ fn read_raw(
             with_events: events,
             with_order: order,
             with_tx: false,
+            columns: None,
         };
         let Some(b) = reader.read_hour(&r).unwrap() else {
             break;

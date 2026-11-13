@@ -4025,6 +4025,7 @@ mod storage_v2_tests {
                     with_events: false,
                     with_order: false,
                     with_tx: false,
+                    columns: None,
                 };
                 while let Some(b) = reader.read_hour(&r).map_err(|e| anyhow::anyhow!("{e:?}"))? {
                     r.after_hour = Some(b.hour);

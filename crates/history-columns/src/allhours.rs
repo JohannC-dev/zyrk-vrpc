@@ -49,6 +49,9 @@ pub(crate) struct Hour {
     pub bytes: u64,
     /// Trades removed as duplicates across blocks.
     pub duplicates: u64,
+    /// Keys (`history::address_key`) of the mints with a `create` row,
+    /// whatever else the row holds (`derived_summary`).
+    pub create_rows: std::collections::BTreeSet<Vec<u8>>,
 }
 
 /// A store read hour by hour, all tokens at once. One per thread.
@@ -118,6 +121,7 @@ impl AllHours {
             rows: 0,
             bytes: 0,
             duplicates: 0,
+            create_rows: Default::default(),
         };
         let multi = self.multi_block_mints(hour)?;
         let mut open: HashMap<String, Carry> = HashMap::new();
@@ -239,6 +243,10 @@ impl AllHours {
                     && w.text(a).is_ok_and(|s| s == "create")
                 {
                     creates.push(pos);
+                    if let Ok(m) = w.text(id) {
+                        out.create_rows
+                            .insert(token_history::history::address_key(m));
+                    }
                 }
             }
         }
@@ -306,6 +314,10 @@ impl AllHours {
         for (pos, v) in values.iter().enumerate() {
             let r = row::from_value(v)?;
             if let Some(mint) = row::as_str(r.get(row::MINT)) {
+                if row::as_str(r.get(row::ACTION)) == Some("create") {
+                    out.create_rows
+                        .insert(token_history::history::address_key(mint));
+                }
                 let i = *index.entry(mint.to_owned()).or_insert_with(|| {
                     order.push(mint.to_owned());
                     positions.push(Vec::new());

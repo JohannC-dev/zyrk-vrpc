@@ -37,6 +37,11 @@ export interface HourHeader {
   /** Absent from files written before transaction ids. */
   readonly tx?: boolean;
   readonly columns: readonly (readonly [string, ColumnType, number])[];
+  /**
+   * A read with `columns`: the columns the file holds (names as
+   * {@link COLUMN_NAMES}); absent: every column.
+   */
+  readonly columnSet?: readonly string[];
 }
 
 /** Typed array constructors of the realm the batch is built for (a `vm` context, or Node's own). */
@@ -111,6 +116,38 @@ export const TX_COLUMNS: readonly (readonly [string, ColumnType])[] = [
   ["index", "u16"],
   ["flags", "u8"],
 ];
+
+/** Every column a read can ask for (`columns`), in the server's order. */
+export const COLUMN_NAMES: readonly string[] = [
+  ...COLUMNS.map(([n]) => n),
+  ...MARKET_COLUMNS.map(([n]) => `market.${n}`),
+];
+/** Columns of the pre-decoded files: a read of these only is served from them. */
+export const FAST_COLUMNS: readonly string[] = [
+  "line",
+  "op",
+  "slot",
+  "timeMs",
+  "side",
+  "protocol",
+  "mint",
+  "trader",
+  "quoteMint",
+  "tokenRaw",
+  "tokenDecimals",
+  "quoteRaw",
+  "quoteDecimals",
+  "tokenAmount",
+  "quoteAmount",
+  "market.flags",
+];
+/** Bytes per trade of each column (what the service counts against `readBytes`). */
+export function columnBytes(name: string): number {
+  const base = COLUMNS.find(([n]) => n === name);
+  const market = MARKET_COLUMNS.find(([n]) => `market.${n}` === name);
+  const t = (base ?? market)?.[1];
+  return t === undefined ? 0 : SIZE[t];
+}
 
 const SIZE: Record<ColumnType, number> = {
   u8: 1,
@@ -214,10 +251,22 @@ export function parseHour(bytes: Uint8Array): RawHour {
   )
     fail("skippedTimes");
   if (!Array.isArray(h.columns)) fail("columns");
+  if (
+    h.columnSet !== undefined &&
+    (!Array.isArray(h.columnSet) ||
+      !h.columnSet.every(
+        (c) => typeof c === "string" && COLUMN_NAMES.includes(c),
+      ))
+  )
+    fail("columnSet");
+  const holds = (name: string) =>
+    header.columnSet === undefined || header.columnSet.includes(name);
   const expected = [
-    ...COLUMNS,
+    ...COLUMNS.filter(([k]) => holds(k)),
     ...(header.market
-      ? MARKET_COLUMNS.map(([k, t]) => [`market.${k}`, t] as const)
+      ? MARKET_COLUMNS.map(([k, t]) => [`market.${k}`, t] as const).filter(
+          ([k]) => holds(k),
+        )
       : []),
     ...(header.order
       ? ORDER_COLUMNS.map(([k, t]) => [`order.${k}`, t] as const)
@@ -313,16 +362,19 @@ export function batchOf(raw: RawHour, realm: Realm = nodeRealm): HourBatch {
   batch.skipped = header.skipped;
   batch.length = header.length;
   batch.addresses = strings(header.addresses);
-  for (const [name, type] of COLUMNS) batch[name] = column(name, type);
+  const holds = (name: string) =>
+    header.columnSet === undefined || header.columnSet.includes(name);
+  for (const [name, type] of COLUMNS)
+    if (holds(name)) batch[name] = column(name, type);
   if (header.signatures) batch.signatures = strings(header.signatures);
   if (header.market) {
     const m = new realm.Object() as Record<string, unknown>;
     for (const [name, type] of MARKET_COLUMNS)
-      m[name] = column(`market.${name}`, type);
+      if (holds(`market.${name}`)) m[name] = column(`market.${name}`, type);
     // Files written before the one-side bits have only `virtualReserves`
     // (both sides): give them the one-side bits too.
-    const flags = m.flags as Uint16Array;
-    if (!header.virtualSides)
+    const flags = m.flags as Uint16Array | undefined;
+    if (flags && !header.virtualSides)
       for (let i = 0; i < flags.length; i++)
         if ((flags[i]! & MarketFlag.virtualReserves) !== 0)
           flags[i]! |=
@@ -343,7 +395,11 @@ export function batchOf(raw: RawHour, realm: Realm = nodeRealm): HourBatch {
   return batch as unknown as HourBatch;
 }
 
-/** The `ZHB1` buffer of a batch (what the server writes; used by tests and local re-cuts). */
+/**
+ * The `ZHB1` buffer of a batch (what the server writes; used by tests and
+ * local re-cuts). A column the batch does not have (a read with `columns`)
+ * is not written, and the header then lists those it has (`columnSet`).
+ */
 export function encodeHour(batch: HourBatch): Uint8Array {
   const parts: { name: string; type: ColumnType; data: Uint8Array }[] = [];
   const add = (name: string, type: ColumnType, values: ArrayBufferView) =>
@@ -356,12 +412,24 @@ export function encodeHour(batch: HourBatch): Uint8Array {
         batch.length * SIZE[type],
       ),
     });
-  const b = batch as unknown as Record<string, ArrayBufferView>;
-  for (const [name, type] of COLUMNS) add(name, type, b[name]!);
-  const m = batch.market as unknown as Record<string, ArrayBufferView>;
+  const b = batch as unknown as Record<string, ArrayBufferView | undefined>;
+  const set: string[] = [];
+  let partial = false;
+  for (const [name, type] of COLUMNS)
+    if (b[name] !== undefined) {
+      add(name, type, b[name]);
+      set.push(name);
+    } else partial = true;
+  const m = batch.market as unknown as Record<
+    string,
+    ArrayBufferView | undefined
+  >;
   if (m)
     for (const [name, type] of MARKET_COLUMNS)
-      add(`market.${name}`, type, m[name]!);
+      if (m[name] !== undefined) {
+        add(`market.${name}`, type, m[name]);
+        set.push(`market.${name}`);
+      } else partial = true;
   const o = batch.order as unknown as Record<string, ArrayBufferView>;
   if (o)
     for (const [name, type] of ORDER_COLUMNS)
@@ -388,6 +456,7 @@ export function encodeHour(batch: HourBatch): Uint8Array {
       order: !!batch.order,
       ...(batch.tx ? { tx: true } : {}),
       columns,
+      ...(partial ? { columnSet: set } : {}),
       ...(batch.signatures ? { signatures: batch.signatures } : {}),
       ...((batch as { skippedTimes?: unknown }).skippedTimes
         ? { skippedTimes: (batch as { skippedTimes?: unknown }).skippedTimes }

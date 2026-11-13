@@ -262,6 +262,7 @@ fn per_hour() -> ReadOptions {
         index_prefetch: false,
         wallet_days: false,
         read_ahead: None,
+        derived_reads: true,
     }
 }
 

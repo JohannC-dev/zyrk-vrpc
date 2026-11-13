@@ -54,6 +54,7 @@ mod hint;
 pub mod profile;
 mod row;
 mod sealed;
+mod slim;
 pub mod snapshot;
 
 /// Test knobs.
@@ -321,6 +322,10 @@ pub struct ReadOptions {
     /// says the wallet has no entry, when it is current for the hour; any
     /// other hour is read the per-hour way. `TOKEN_HISTORY_WALLET_DAYS=off`.
     pub wallet_days: bool,
+    /// A token read with only pre-decoded columns (`ReadRequest::fast`)
+    /// reads each sealed hour from its derived file when current
+    /// (`crate::slim`), else from its blocks. `TOKEN_HISTORY_DERIVED_READS=off`.
+    pub derived_reads: bool,
 }
 
 impl Default for ReadOptions {
@@ -330,6 +335,7 @@ impl Default for ReadOptions {
             index_prefetch: true,
             read_ahead: Some(ReadAhead::default()),
             wallet_days: true,
+            derived_reads: true,
         }
     }
 }
@@ -360,6 +366,7 @@ impl ReadOptions {
                 && read_ahead.bytes > 0)
                 .then_some(read_ahead),
             wallet_days: !off("TOKEN_HISTORY_WALLET_DAYS"),
+            derived_reads: !off("TOKEN_HISTORY_DERIVED_READS"),
         }
     }
 }
@@ -381,10 +388,17 @@ pub struct ColumnsReader {
     hint_budget_ns: u64,
     /// Window plans made so far (tests, measurements).
     window_plans: std::sync::atomic::AtomicU64,
+    /// Derived files opened for reads of a few chunks, by hour.
+    derived: Mutex<HashMap<i64, Arc<derived::Partial>>>,
+    /// Hours read from derived files so far (tests, measurements).
+    derived_hours: std::sync::atomic::AtomicU64,
     _ticker: Option<Ticker>,
 }
 
 const POOL: usize = 16;
+/// Derived files a reader keeps open for reads of a few chunks: well under
+/// a sandbox's open-file limit (256), whatever the window read.
+const DERIVED_OPEN: usize = 32;
 
 impl ColumnsReader {
     pub fn open(dir: &Path, live: Live) -> Result<Self> {
@@ -426,6 +440,8 @@ impl ColumnsReader {
             planned_blocks: sealed::PLANNED_BLOCKS,
             hint_budget_ns: hint::CPU_BUDGET_NS,
             window_plans: Default::default(),
+            derived: Mutex::new(HashMap::new()),
+            derived_hours: Default::default(),
             _ticker: ticker,
         };
         // Fail early on a directory that is not a THP2 store.
@@ -553,7 +569,56 @@ impl ColumnsReader {
         out
     }
 
+    /// Hours read from derived files so far.
+    pub fn derived_hours(&self) -> u64 {
+        self.derived_hours.load(Ordering::Relaxed)
+    }
+
+    /// Whether `r` is read from derived files when they are current.
+    pub(crate) fn reads_derived(&self, r: &ReadRequest) -> bool {
+        self.options.derived_reads && r.fast() && matches!(r.scope, Scope::Token(_))
+    }
+
+    /// The derived file of sealed `hour` (planned as `row`), current for it.
+    fn derived_hour(
+        &self,
+        db: &rusqlite::Connection,
+        hour: i64,
+        row: &token_history::thp2::HourRow,
+    ) -> Result<Arc<derived::Partial>, derived::Unusable> {
+        let corrupt = |e: anyhow::Error| derived::Unusable::Corrupt(format!("{e:#}"));
+        let seal = derived::content_hash(db, hour).map_err(corrupt)?;
+        let revision = row.revision();
+        if let Some(p) = self.derived.lock().unwrap().get(&hour)
+            && p.revision == revision
+            && p.seal == seal
+        {
+            return Ok(p.clone());
+        }
+        // The footer first: a missing or stale file costs no hour plan.
+        derived::Partial::probe(&self.dir, row, hour, seal)?;
+        let files = token_history::thp2::hour_files(db, &self.dir, hour)
+            .map_err(corrupt)?
+            .filter(|f| f.revision == revision)
+            .ok_or(derived::Unusable::Stale("revision"))?;
+        let p = Arc::new(derived::Partial::open(&self.dir, &files, seal)?);
+        let mut cache = self.derived.lock().unwrap();
+        // Bounded (each holds a file open): the oldest hour goes first.
+        while cache.len() >= DERIVED_OPEN {
+            let Some(&oldest) = cache.keys().min() else {
+                break;
+            };
+            cache.remove(&oldest);
+        }
+        cache.insert(hour, p.clone());
+        Ok(p)
+    }
+
     fn read_unhinted(&self, r: &ReadRequest) -> ReadResult {
+        // Read-ahead reads blocks: not for reads of derived files.
+        if self.reads_derived(r) {
+            return self.read_bounded(r, None, None).map(|o| o.batch);
+        }
         let Some(limits) = &self.options.read_ahead else {
             return self.read_bounded(r, None, None).map(|o| o.batch);
         };
@@ -612,7 +677,7 @@ impl ColumnsReader {
             since,
             until,
             with_signatures: r.with_signatures,
-            market: r.with_market || r.with_events,
+            market: r.reads_market(),
             events: r.with_events,
             order: r.with_order,
             tx: r.with_tx,
@@ -682,11 +747,37 @@ impl ColumnsReader {
                 return Ok(done(None, Vec::new(), Some(hour - 1), plan.coverage));
             }
             let source = sources.get(&hour).copied();
+            let from_derived = |db: &rusqlite::Connection,
+                                row: &token_history::thp2::HourRow,
+                                ids: &[u32]|
+             -> Option<slim::Slim> {
+                let mask = r.columns.unwrap_or(0);
+                let read = self.derived_hour(db, hour, row).and_then(|p| {
+                    slim::token_hour(&p, t, mask, ids)
+                        .map_err(|e| derived::Unusable::Corrupt(format!("{e:#}")))
+                });
+                match read {
+                    Ok(Some(s)) => {
+                        self.derived_hours.fetch_add(1, Ordering::Relaxed);
+                        Some(s)
+                    }
+                    Ok(None) => None,
+                    Err(u) => {
+                        derived::report(&row.name, &u);
+                        None
+                    }
+                }
+            };
+            let derived: Option<sealed::FromDerived> =
+                self.reads_derived(r).then_some(&from_derived);
             let scan = match source {
                 Some(BatchSource::Sealed) => {
-                    sealed::hour(c, &self.dir, t, hour, plan.id, &mut ext).map_err(read_error)?
+                    sealed::hour(c, &self.dir, t, hour, plan.id, &mut ext, derived)
+                        .map_err(read_error)?
                 }
-                Some(BatchSource::Live) => Some(self.live_hour(t, hour).map_err(read_error)?),
+                Some(BatchSource::Live) => Some(slim::HourScan::Blocks(Box::new(
+                    self.live_hour(t, hour).map_err(read_error)?,
+                ))),
                 // Removed since the plan, or nothing stored for the scope.
                 None => None,
             };
@@ -698,7 +789,10 @@ impl ColumnsReader {
                     } else {
                         BatchSource::Live
                     });
-                    let batch = HourBatch::empty(hour, source, t.with_signatures);
+                    let mut batch = HourBatch::empty(hour, source, t.with_signatures);
+                    if let Some(mask) = r.batch_columns() {
+                        batch = batch.select(mask);
+                    }
                     if let Some((limits, streak)) = ahead.as_mut() {
                         ahead::send(&self.ahead, limits, &self.dir, c, t, plan.id, hour, streak);
                     }
@@ -724,7 +818,10 @@ impl ColumnsReader {
             } else {
                 Vec::new()
             };
-            let batch = scan.finish(hour, source, complete);
+            let mut batch = scan.finish(hour, source, complete);
+            if let Some(mask) = r.batch_columns() {
+                batch = batch.select(mask);
+            }
             profile::add(9, t0);
             if let Some((limits, streak)) = ahead.as_mut() {
                 ahead::send(&self.ahead, limits, &self.dir, c, t, plan.id, hour, streak);

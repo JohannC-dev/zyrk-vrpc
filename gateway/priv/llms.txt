@@ -230,6 +230,10 @@ and remember that history before `coverage.retentionHorizonMs` is gone
 - **Tokens ranked by volume in a window.** `ctx.data.volumeSearch({since,
   until, min?, quote?})` (seconds, minute-aligned). One quote per ranking:
   SOL by default, `quote: "<mint>"` for another; `quote: "auto"` is refused.
+- **Read many tokens fast.** `tokenTrades(mint, {sinceMs, untilMs, columns: [...]})`
+  with only the columns you use ("Only some columns", section 6): about
+  2.5x less service time, and about 4x more trades under the same read
+  limit. To aggregate over every token at once, `ctx.compute` (section 7).
 - **Tokens traded against a given quote** (e.g. tokens priced in USDC):
   `volumeSearch({since, until, quote: "<quote mint>"})`. A read of the quote
   mint itself does not return them.
@@ -383,7 +387,7 @@ long reads do not extend it.
 `ctx.data.walletTrades(wallet, q)` and `ctx.data.tokenTrades(mint, q)` are
 async iterators of `HourBatch`, one hour per batch, oldest first (break out
 of the loop to stop reading), with
-`q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?, withTx?}`.
+`q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?, withTx?, columns?}`.
 
 | Option | Default | Effect |
 | --- | --- | --- |
@@ -395,6 +399,7 @@ of the loop to stop reading), with
 | `withEvents` | false | event rows (`side` 2); implies `withMarket` |
 | `withOrder` | false | `batch.order` and on-chain sort |
 | `withTx` | false | `batch.tx` (transaction of each trade); order unchanged |
+| `columns` | all | only these batch columns, by name; see "Only some columns" below |
 
 **What a read contains.**
 
@@ -443,6 +448,61 @@ hour between a few minutes and about an hour after it happened.
 only change an hour can still get: on-chain order added to it later (its
 trades then switch from provider to chain order, visible in `order.flags`
 and `orderFallback`).
+
+### Only some columns (`columns`)
+
+`q.columns` lists the batch columns your code uses, by name (`"timeMs"`,
+`"quoteRaw"`, `"trader"`, `"market.flags"`…). The batch then holds only
+those (the others are `undefined`), plus always `hour`, `source`,
+`complete`, `skipped`, `length` and `addresses`. Without `columns` nothing
+changes.
+
+- **Same values** as a read without `columns`: same trades, same order,
+  same `skipped` and `complete`. One difference: `addresses` keeps only the
+  addresses your columns name (in order of first use, trade by trade:
+  `mint`, `pool`, `trader`, `quoteMint`, `market.creatorFeeRecipient`,
+  `market.signer`), so indexes differ but `addressAt(batch,
+  batch.trader[i])` is the same address. `columns: []` reads lengths only.
+- **Fast columns**: `line`, `op`, `slot`, `timeMs`, `side`, `protocol`,
+  `mint`, `trader`, `quoteMint`, `tokenRaw`, `tokenDecimals`, `quoteRaw`,
+  `quoteDecimals`, `tokenAmount`, `quoteAmount`, `market.flags`. A
+  `tokenTrades` read of these only, with no `with*` option, is served from
+  pre-decoded data (measured, the 500 busiest tokens over 24 h: about 2.5x
+  less service CPU, 2x faster). Other columns and `with*` options read as
+  without `columns`. Execution price = `quoteRaw / tokenRaw` (`price` is the
+  provider's).
+- `market.flags` alone gives `batch.market.flags` only. Its chain bits
+  depend on the batch: an hour whose trades of the token the window cuts is
+  read the slow way (same result). Whole-hour windows are always fast.
+- `walletTrades` accepts `columns` (smaller batch) but is not served fast.
+- **Read limit**: a batch counts the bytes of its columns only
+  (`readBytes`), so the same limit reads about 4x more trades with 4
+  columns.
+- An unknown name, or `columns` that is not an array of strings:
+  `invalid_argument`.
+- Local runs: `zyrk export --columns timeMs,side,quoteRaw` exports those
+  columns only and serves local reads of those columns or fewer; an export
+  without `--columns` serves every read (market columns only with
+  `--with-market`).
+
+```js
+// Backtest over the 200 busiest SOL tokens of a window.
+const COLS = ["timeMs", "side", "tokenRaw", "quoteRaw", "quoteMint"];
+const mints = [];
+for await (const page of ctx.data.volumeSearch({ since: sinceMs / 1000, until: untilMs / 1000, limit: 200 })) {
+  for (const item of page.items) mints.push(item.mint);
+  break;
+}
+for (const mint of mints) {
+  for await (const b of ctx.data.tokenTrades(mint, { sinceMs, untilMs, allowPartial: true, columns: COLS })) {
+    const sol = b.addresses.indexOf(SOL_MINT);
+    for (let i = 0; i < b.length; i++) {
+      if (b.quoteMint[i] !== sol) continue;
+      // b.side[i], b.timeMs[i], execution price b.quoteRaw[i] / b.tokenRaw[i] ...
+    }
+  }
+}
+```
 
 ### Market fields (`withMarket`)
 
