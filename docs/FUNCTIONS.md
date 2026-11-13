@@ -1562,7 +1562,12 @@ qu'un autre compte attend, un compte qui occupe la sienne sans pause depuis
 2 minutes ne démarre plus de nouvelle exécution : celles en cours finissent
 normalement, dans leurs limites (elles ne sont ni arrêtées ni relancées),
 puis la place passe au compte qui attend ; ses exécutions suivantes partent
-ensuite, dès qu'une place se libère. Un replay garde sa durée maximale de
+ensuite, dès qu'une place se libère. Les jobs qu'une de ses exécutions en
+cours attend avec `ctx.jobs.wait` (ses enfants et leurs `continue`)
+démarrent quand même : un parent qui attend ses enfants les reçoit. Si
+plusieurs comptes attendent, ils sont servis l'un après l'autre ; si le compte
+qui attendait a eu une autre place ou n'a plus rien à lancer, le compte qui
+occupait la place repart normalement. Un replay garde sa durée maximale de
 30 minutes en tout : des lectures longues ne l'allongent pas.
 
 ## Webhooks

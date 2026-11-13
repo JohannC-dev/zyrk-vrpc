@@ -366,7 +366,11 @@ Limits (defaults; the service may tune them):
   waits, an account that has kept its place busy for 2 minutes without a
   break starts no new execution; the ones running finish normally, within
   their limits (never stopped or restarted), then the place goes to the
-  account waiting. A replay keeps its 30-minute maximum in all: long reads
+  account waiting. Jobs that one of its running executions waits for with
+  `ctx.jobs.wait` (its children and their `continue` hops) still start, so
+  a parent waiting for its children gets them. Several accounts waiting are
+  served one after another; if the account waiting got another place or has
+  nothing left to run, the busy account carries on as before. A replay keeps its 30-minute maximum in all: long reads
   do not extend it.
 - Per workflow (one invocation or delivery with all its `continue` hops,
   children and `onComplete` functions): 60 s CPU, 1 GiB of history reads,

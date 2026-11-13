@@ -68,9 +68,25 @@ relancée plusieurs fois sans jamais finir. Règle choisie (`Pool::can_host`,
   dans leurs limites (rien n'est arrêté ni relancé) ; dès qu'il est vide, la
   place va au compte qui attend (un processus vidé passe avant les autres
   processus inactifs) ;
-- un seul processus est vidé à la fois ; un processus vidé que personne ne
-  prend dans les 2 s qui suivent sa dernière exécution sert de nouveau son
-  compte (le compte qui attendait a eu une autre place ou est parti) ;
+- les jobs qu'une exécution en cours de ce processus attend dans
+  `ctx.jobs.wait` (ses enfants, et leurs `continue`, du même workflow)
+  démarrent quand même sur ce processus vidé : sinon le parent garde la
+  place jusqu'à sa limite en attendant un enfant qui ne peut pas partir, et
+  le compte qui attend n'y gagne rien. Seul ce qui est attendu par une
+  exécution déjà lancée passe ; les autres jobs du compte (y compris les
+  `onComplete`) attendent. L'exception dure au plus jusqu'à la limite du
+  parent, et la profondeur des enfants est bornée (`max_depth`) ;
+- on vide le processus dont les exécutions en cours finissent le plus tôt
+  (limite de durée, repoussée par les attentes de lecture), à égalité celui
+  occupé depuis le plus longtemps : la place se libère plus vite ;
+- un seul processus est vidé à la fois, pour un compte précis : plusieurs
+  comptes qui attendent sont servis un vidage après l'autre. Le vidage est
+  annulé dès que ce compte a eu une place ailleurs, ou n'a plus rien en
+  file depuis 1 s (une ronde du planificateur passe au moins toutes les
+  250 ms) : le processus sert de nouveau son compte, et un autre compte qui
+  attend peut faire vider un processus aussitôt. Un processus vidé que
+  personne ne prend dans les 2 s qui suivent sa dernière exécution sert aussi
+  de nouveau son compte ;
 - coût pour le compte qui attend : il attend la fin des exécutions en cours,
   au plus leur limite (60 s sans lectures, 15 min avec), au lieu d'avoir la
   place tout de suite. C'est le choix le moins surprenant pour les deux

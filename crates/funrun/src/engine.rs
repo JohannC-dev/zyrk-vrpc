@@ -100,11 +100,34 @@ impl Drop for InlineSlot {
     }
 }
 
+impl EngineState {
+    fn is_awaited(&self, job: &Job) -> bool {
+        self.awaited
+            .contains_key(&(job.account.clone(), job.id.clone()))
+    }
+
+    fn unawait(&mut self, account: &str, ids: &[String]) {
+        for id in ids {
+            let key = (account.to_string(), id.clone());
+            if let Some(count) = self.awaited.get_mut(&key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.awaited.remove(&key);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct EngineState {
     active: HashMap<String, Active>,
     /// Executions blocked in `ctx.jobs.wait`, per account.
     waiting: HashMap<String, u32>,
+    /// (account, job id) that those executions wait for (of their own
+    /// workflow, see [`WaitSlot::track`]), and how many wait for each: they
+    /// may start on a draining process ([`Pool::can_host`]).
+    awaited: HashMap<(String, String), u32>,
     stopping: bool,
     turns: RoundRobin,
 }
@@ -153,6 +176,35 @@ pub struct LiveCounts {
 pub(crate) struct WaitSlot {
     engine: Arc<Engine>,
     account: String,
+    /// The waiting execution's workflow: only jobs of it count as awaited
+    /// (its children and their continuations, not other work of the account).
+    workflow: String,
+    /// Jobs registered in [`EngineState::awaited`].
+    awaited: Vec<String>,
+}
+
+impl WaitSlot {
+    /// The jobs the execution waits for now: `(id, workflow)` of each one
+    /// not ended (the last of its continuations).
+    pub(crate) fn track(&mut self, pending: &[(String, String)]) {
+        let ids: Vec<String> = pending
+            .iter()
+            .filter(|(_, workflow)| *workflow == self.workflow)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids == self.awaited {
+            return;
+        }
+        let mut state = self.engine.lock();
+        state.unawait(&self.account, &self.awaited);
+        for id in &ids {
+            *state
+                .awaited
+                .entry((self.account.clone(), id.clone()))
+                .or_default() += 1;
+        }
+        self.awaited = ids;
+    }
 }
 
 impl Drop for WaitSlot {
@@ -161,6 +213,7 @@ impl Drop for WaitSlot {
         if let Some(count) = state.waiting.get_mut(&self.account) {
             *count = count.saturating_sub(1);
         }
+        state.unawait(&self.account, &self.awaited);
     }
 }
 
@@ -352,7 +405,7 @@ impl Engine {
             || replaying >= self.options.replay.parallel as usize
             || state.active.len() >= self.options.max_running
             || self.is_deploying(&job.account, &job.program)
-            || !self.pool.can_host(&job.account)
+            || !self.pool.can_host(&job.account, state.is_awaited(job))
         {
             return Ok(None);
         }
@@ -487,7 +540,11 @@ impl Engine {
     /// and fewer than half of `max_running` overall, may block in
     /// `ctx.jobs.wait`, so the jobs they wait for can always run. The slot is
     /// released when the returned guard drops (also when the wait is aborted).
-    pub(crate) fn enter_wait(engine: &Arc<Engine>, account: &str) -> Option<WaitSlot> {
+    pub(crate) fn enter_wait(
+        engine: &Arc<Engine>,
+        account: &str,
+        workflow: &str,
+    ) -> Option<WaitSlot> {
         let limit = engine.options.account.max_job_waits();
         let global = (engine.options.max_running / 2).max(1) as u32;
         let mut state = engine.lock();
@@ -500,6 +557,8 @@ impl Engine {
         Some(WaitSlot {
             engine: engine.clone(),
             account: account.to_string(),
+            workflow: workflow.to_string(),
+            awaited: Vec::new(),
         })
     }
 
@@ -1079,6 +1138,8 @@ impl Engine {
             }
         }
         let ready = due.len();
+        self.pool
+            .settle_drains(due.iter().map(|job| job.account.as_str()));
         let mut queues: BTreeMap<String, Vec<Job>> = BTreeMap::new();
         for job in due {
             queues.entry(job.account.clone()).or_default().push(job);
@@ -1099,22 +1160,25 @@ impl Engine {
                     }
                 }
                 let deploying = self.deploying_set().clone();
+                let awaited: HashSet<(String, String)> = state.awaited.keys().cloned().collect();
                 let pool = self.pool.clone();
                 let replay_parallel = self.options.replay.parallel as usize;
                 state.turns.next(&mut queues, |job: &Job| {
-                    running.get(&job.account).copied().unwrap_or(0) < parallel
+                    // A failed or pending lookup counts as "not allowed" (this
+                    // round), before the pool: no drain for an account refused.
+                    matches!(verdict(&job.account), Some(Ok(true)))
+                        && running.get(&job.account).copied().unwrap_or(0) < parallel
                         // Replays (deliveries and children) share a few slots.
                         && (job.replay.is_none()
                             || replaying.get(&job.account).copied().unwrap_or(0) < replay_parallel)
                         && !deploying.contains(&(job.account.clone(), job.program.clone()))
-                        && pool.can_host(&job.account)
+                        && pool.can_host(
+                            &job.account,
+                            awaited.contains(&(job.account.clone(), job.id.clone())),
+                        )
                 })
             };
-            let Some((account, job)) = picked else { break };
-            // A failed or pending lookup counts as "not allowed" (this round).
-            if !matches!(verdict(&account), Some(Ok(true))) {
-                continue;
-            }
+            let Some((_, job)) = picked else { break };
             self.start_job(&job);
         }
         let running = self.lock().active.len();
