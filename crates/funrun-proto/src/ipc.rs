@@ -107,7 +107,7 @@ pub enum ToSandbox {
     Unload {
         code_hash: String,
     },
-    Run(RunRequest),
+    Run(Box<RunRequest>),
     OpResult {
         exec: ExecId,
         call: CallId,

@@ -372,8 +372,12 @@ impl Engine {
         cap_ms: u64,
     ) -> std::result::Result<ComputeReservation, ComputeRefusal> {
         let now = now_ms();
-        let used = self.db.read(|s| s.compute_ms_today(account)).unwrap_or(0.0);
+        // The day's usage is read under the reservations' lock: an
+        // execution records its usage, then drops its reservation (which
+        // takes this lock), so a usage read before the lock could miss what
+        // a reservation released in between had used, and grant it twice.
         let mut r = self.compute_reserved.lock().unwrap();
+        let used = self.db.read(|s| s.compute_ms_today(account)).unwrap_or(0.0);
         let held = r.get(account).copied().unwrap_or(0);
         let day_left = (self.options.account.compute_daily_ms as f64 - used).max(0.0) as u64;
         let ms = cap_ms.min(day_left.saturating_sub(held));

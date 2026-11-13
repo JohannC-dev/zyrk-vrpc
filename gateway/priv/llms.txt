@@ -504,19 +504,25 @@ that never call it reserve nothing. When what is left of the day is only
 reserved by the account's other executions computing now, the error is
 still `compute_limit` but its message says so and `retryAfterMs` is 5000:
 retry after a few seconds (the share comes back as soon as one of them
-ends). `POST /v1/functions/compute` answers the same (HTTP 429). One
+ends; calls made before `retryAfterMs` get the same error at once, and each
+ask after the first counts as a context operation). `POST /v1/functions/compute` answers the same (HTTP 429). One
 call: 100 000 result rows (2 000 000 with `output`, `compute_result_limit`,
 checked before the rows are built), about 768 MiB of memory (estimated:
 hours being read, groups, distinct values, rows of the result;
 `compute_memory_limit`: group less finely, narrow the range, or filter
 more): a day grouped by `[trader, token]` (4 M groups) does not fit. The
 calls of one sandbox process (your account's executions there) run one at a
-time, on a few cores; an execution waiting its turn is stopped at its wall
-time like any other. The result's
+time, on a few cores. The wall time of a call, and the time it waits for
+its turn behind another call, are given back to the 60 s wall limit like
+history read waits: at most 2 minutes each, at most 14 minutes in all with
+the read waits (an execution lasts 15 minutes at most). The result's
 size counts in the history read limit (256 MiB) unless written to storage.
 A call is stopped with its execution (wall time, cancellation). All these
 can be caught. About 3 s of the service's time per day of every token (a
-whole day of trades); 30 days in about a minute and a half.
+whole day of trades): 30 days take about a minute and a half of it, within
+the 5 minutes of one execution. One `output` is written at a time per
+execution: with several at once (`Promise.all`), the next one starts when
+the previous one is written.
 
 **Locally.** `zyrk export --compute '<plan or [plans]>' --out data` saves
 the service's answer for that plan (`POST /v1/functions/compute`
@@ -580,10 +586,11 @@ Limits (defaults; the service may tune them):
   (`child_execution_limit`); 1 GiB of storage read + written (`io_limit`).
   `read_limit`, `op_limit` and `query_work_limit` can be caught.
 - Wall time and history reads: the time an execution waits for
-  `walletTrades`, `tokenTrades`, `tokenTotals`, `tokenInfo` and
-  `volumeSearch` is given back to the 60 s wall limit (in steps of about
-  0.2 s). Your code, `ctx.jobs.wait`, other `ctx` calls and `ctx.storage`
-  still count. One read call gives back at most 2 minutes (a read that
+  `walletTrades`, `tokenTrades`, `tokenTotals`, `tokenInfo`,
+  `volumeSearch` and `ctx.compute` (its call and its wait for its turn) is
+  given back to the 60 s wall limit (in steps of about 0.2 s). Your code,
+  `ctx.jobs.wait`, the other `ctx` calls (not `ctx.compute`) and
+  `ctx.storage` still count. One read call gives back at most 2 minutes (a read that
   hangs ends up counting), and at most 14 minutes in all: an execution
   lasts 15 minutes at most, then `wall_limit`, or `execution_timeout` when
   the service stops it itself (also kind `limit`, not retried).

@@ -97,6 +97,32 @@ test("output to storage writes the same JSON lines as the service", async () => 
   }
 });
 
+test("several outputs at once are written one after another, each to its key", async () => {
+  const dir = data();
+  try {
+    const run = await runLocal(
+      bundle(`w: async (ctx) => {
+        const out = (k) => ctx.compute(${PLAN}, { output: { area: "short", key: k } });
+        const first = await Promise.all(["a", "b", "c"].map(out));
+        const later = [await out("d"), await out("e")];
+        const keys = [...first, ...later].map((r) => r.output.key);
+        const texts = [];
+        for (const k of keys) texts.push(await ctx.storage.short.getText(k));
+        return { keys, texts };
+      }`),
+      "w",
+      {},
+      { data: dir },
+    );
+    assert.equal(run.status, "succeeded", JSON.stringify(run.error));
+    const result = run.result as { keys: string[]; texts: string[] };
+    assert.deepEqual(result.keys, ["a", "b", "c", "d", "e"]);
+    for (const t of result.texts) assert.equal(t, fixture.jsonl);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a plan without an exported answer says how to export it", async () => {
   const dir = data();
   try {

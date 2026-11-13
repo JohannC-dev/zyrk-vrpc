@@ -469,6 +469,10 @@
   // (one object per row) through a storage writer: same quotas, sizes and
   // pacing as `ctx.storage`.
   const computeAreas = ["short", "long", "durable"];
+  // One output at a time per execution: its result waits in the sandbox
+  // (outside the heap budget) until written. Later calls with an output
+  // wait their turn: Promise.all of several runs them one after another.
+  let outputTurn = PromiseCtor.resolve();
   const compute = async (plan, options) => {
     if (plan === null || typeof plan !== "object")
       throw fail("invalid_plan", "Expected a plan object (or an array of plans)");
@@ -496,6 +500,19 @@
     // first call (not at its start).
     await N.computeAsk(text);
     if (output === undefined) return N.compute(text, false);
+    const before = outputTurn;
+    let release;
+    outputTurn = new PromiseCtor((resolve) => {
+      release = resolve;
+    });
+    try {
+      await before;
+      return await computeOutput(text, output);
+    } finally {
+      release();
+    }
+  };
+  const computeOutput = async (text, output) => {
     const r = N.compute(text, true);
     let w;
     try {

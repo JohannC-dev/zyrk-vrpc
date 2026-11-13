@@ -81,6 +81,12 @@ fn bundle() -> String {
             }}
             return {{ got, want, stats: r.stats, hours: r.stats.hours }};
         }},
+        outs: async (ctx, a) => {{
+            const plan = {{ range: {{ since: a.since, until: a.until }}, allowPartial: true, groupBy: ["token", "trader"],
+              measures: {{ n: {{ count: true }} }} }};
+            const rs = await Promise.all([0, 1, 2].map((i) => ctx.compute(plan, {{ output: {{ area: "short", key: "r" + i + ".jsonl" }} }})));
+            return rs.map((r) => r.output.rows);
+        }},
         out: async (ctx, a) => {{
             const r = await ctx.compute({{ range: {{ since: a.since, until: a.until }}, allowPartial: true, groupBy: ["token", "trader"],
               measures: {{ n: {{ count: true }}, raw: {{ sum: "quoteRaw" }} }} }}, {{ output: {{ area: "short", key: "r.jsonl" }} }});
@@ -181,6 +187,14 @@ fn compute_time_is_asked_for_at_the_first_call() {
                   try { const r = await ctx.compute(plan); out.push(r.columns.n[0]); }
                   catch (e) { out.push([e.code, e.message, e.retryAfterMs]); }
                 return out;
+            },
+            spin: async (ctx, a) => {
+                const plan = { range: { since: a.since, until: a.until }, allowPartial: true, measures: { n: { count: true } } };
+                let last;
+                for (let i = 0; i < 10000; i++)
+                  try { await ctx.compute(plan); return "granted"; }
+                  catch (e) { last = e.code; if (e.code !== "compute_limit") return [i, e.code]; }
+                return last;
             }"#,
         ),
     )
@@ -205,8 +219,31 @@ fn compute_time_is_asked_for_at_the_first_call() {
     assert!(v.iter().all(|n| n.as_u64().unwrap() > 0), "{v:?}");
     assert_eq!(asks(&r), 1, "asked once per execution");
     assert_eq!(r.usage.host_ops, 0, "not a context operation");
-    // Refused (held by the account's other executions), then granted.
-    let request = fake.request("p", "twice", args, ExecLimits::default());
+    // Refused with a retry delay: the calls before it are refused in the
+    // sandbox, without asking again.
+    let request = fake.request("p", "twice", args.clone(), ExecLimits::default());
+    let exec = fake.start(request);
+    let r = fake.finish_with(&exec, |op| {
+        Some(match op {
+            HostOp::ComputeAllowance => Ok(
+                json!({"ms": 0, "refused": {"code": "compute_limit", "message": "held by others", "retry_after_ms": 5000}}),
+            ),
+            other => default_answer(other),
+        })
+    });
+    let v = r.ok().as_array().unwrap().clone();
+    assert_eq!(v[0], json!(["compute_limit", "held by others", 5000]));
+    for later in &v[1..] {
+        assert_eq!(later[0], "compute_limit", "{v:?}");
+        assert_eq!(later[1], "held by others", "{v:?}");
+        let retry = later[2].as_u64().unwrap();
+        assert!(retry > 0 && retry <= 5000, "{v:?}");
+    }
+    assert_eq!(asks(&r), 1, "a refusal is kept until its retry delay");
+    assert_eq!(r.usage.host_ops, 0);
+    // Refused without a delay (held by the account's other executions),
+    // then granted: the second ask counts as a context operation.
+    let request = fake.request("p", "twice", args.clone(), ExecLimits::default());
     let exec = fake.start(request);
     let mut n = 0;
     let r = fake.finish_with(&exec, |op| {
@@ -214,7 +251,7 @@ fn compute_time_is_asked_for_at_the_first_call() {
             HostOp::ComputeAllowance => {
                 n += 1;
                 Ok(if n == 1 {
-                    json!({"ms": 0, "refused": {"code": "compute_limit", "message": "held by others", "retry_after_ms": 5000}})
+                    json!({"ms": 0, "refused": {"code": "compute_limit", "message": "held by others"}})
                 } else {
                     json!({"ms": 60_000})
                 })
@@ -225,7 +262,7 @@ fn compute_time_is_asked_for_at_the_first_call() {
     let v = r.ok().as_array().unwrap().clone();
     assert_eq!(
         v[0],
-        json!(["compute_limit", "held by others", 5000]),
+        json!(["compute_limit", "held by others", null]),
         "{v:?}"
     );
     assert!(
@@ -233,6 +270,25 @@ fn compute_time_is_asked_for_at_the_first_call() {
         "{v:?}"
     );
     assert_eq!(asks(&r), 2);
+    assert_eq!(r.usage.host_ops, 1, "the ask after a refusal counts");
+    // Refused again and again without a delay: asks stop at the context
+    // operation limit (before, about 10 000 a second without end).
+    let limits = ExecLimits {
+        host_ops: 5,
+        ..ExecLimits::default()
+    };
+    let request = fake.request("p", "spin", args, limits);
+    let exec = fake.start(request);
+    let r = fake.finish_with(&exec, |op| {
+        Some(match op {
+            HostOp::ComputeAllowance => Ok(
+                json!({"ms": 0, "refused": {"code": "compute_limit", "message": "held by others"}}),
+            ),
+            other => default_answer(other),
+        })
+    });
+    assert_eq!(r.ok(), &json!([6, "op_limit"]));
+    assert_eq!(asks(&r), 6, "the first ask, then 5 counted ones");
     fake.shutdown();
 }
 
@@ -325,5 +381,188 @@ fn the_isolated_binary_runs_compute() {
     ]);
     fake.load("p", &bundle()).unwrap();
     check_both(&mut fake, H0 * H, (H0 + 2) * H + 50 * 60_000);
+    fake.shutdown();
+}
+
+/// A reader whose compute calls wait `wait` first (a long computation of
+/// another execution, without spending the test's CPU).
+struct SlowCompute {
+    inner: ColumnsReader,
+    wait: std::time::Duration,
+}
+
+impl HistoryReader for SlowCompute {
+    fn read_hour(
+        &self,
+        request: &funrun_proto::columns::ReadRequest,
+    ) -> funrun_proto::columns::ReadResult {
+        self.inner.read_hour(request)
+    }
+    fn token_totals(
+        &self,
+        mint: &str,
+        quote: Option<&str>,
+    ) -> Result<Value, funrun_proto::columns::ReadError> {
+        self.inner.token_totals(mint, quote)
+    }
+    fn volume_search(
+        &self,
+        params: &[(String, String)],
+    ) -> Result<Value, funrun_proto::columns::ReadError> {
+        self.inner.volume_search(params)
+    }
+    fn compute(
+        &self,
+        plans: &[funrun_proto::compute::Plan],
+        control: &funrun_proto::compute::Control<'_>,
+    ) -> Result<Vec<funrun_proto::compute::ComputeResult>, funrun_proto::columns::ReadError> {
+        std::thread::sleep(self.wait);
+        self.inner.compute(plans, control)
+    }
+}
+
+/// Answers the ops of several executions until each is done.
+fn finish_all(fake: &mut Fake, execs: &[String]) -> BTreeMap<String, Ran> {
+    use funrun_proto::ipc::{FromSandbox, ToSandbox};
+    let mut done = BTreeMap::new();
+    let mut ops: BTreeMap<String, Vec<HostOp>> = BTreeMap::new();
+    while done.len() < execs.len() {
+        match fake.recv() {
+            Some(FromSandbox::Op { exec, call, op }) => {
+                let result = default_answer(&op);
+                fake.send(&ToSandbox::OpResult {
+                    exec: exec.clone(),
+                    call,
+                    result,
+                });
+                ops.entry(exec).or_default().push(op);
+            }
+            Some(FromSandbox::Done {
+                exec,
+                outcome,
+                usage,
+            }) => {
+                let ops = ops.remove(&exec).unwrap_or_default();
+                done.insert(
+                    exec,
+                    Ran {
+                        outcome,
+                        usage,
+                        ops,
+                    },
+                );
+            }
+            Some(FromSandbox::Progress { .. }) => {}
+            other => panic!("unexpected frame {other:?}"),
+        }
+    }
+    done
+}
+
+/// Waiting for the compute turn behind another execution's long call is
+/// given back to the wall limit, as the call's own time is (and told to
+/// the orchestrator by the same read waits): with a 1.5 s wall limit and
+/// 2.5 s compute calls, the second execution waits about 2.5 s, then
+/// computes 2.5 s, and both succeed. Before, the second one ended in
+/// `wall_limit` while it waited.
+#[test]
+fn waiting_for_the_compute_turn_does_not_count_in_the_wall_limit() {
+    let (built, index) = store();
+    let inner =
+        ColumnsReader::open(built.dir.path(), Live::Snapshot(index.path().to_owned())).unwrap();
+    let reader: Arc<dyn HistoryReader> = Arc::new(SlowCompute {
+        inner,
+        wait: std::time::Duration::from_millis(2_500),
+    });
+    let mut fake = Fake::with_reader(reader, 2);
+    fake.load(
+        "p",
+        &program(
+            r#"one: async (ctx, a) => {
+                const r = await ctx.compute({ range: { since: a.since, until: a.until }, allowPartial: true, measures: { n: { count: true } } });
+                return r.columns.n[0];
+            }"#,
+        ),
+    )
+    .unwrap();
+    let limits = ExecLimits {
+        wall_ms: 1_500,
+        ..ExecLimits::default()
+    };
+    let args = json!({"since": H0 * H, "until": (H0 + 2) * H});
+    let a = fake.request("p", "one", args.clone(), limits.clone());
+    let b = fake.request("p", "one", args, limits);
+    let started = std::time::Instant::now();
+    let execs = [fake.start(a), fake.start(b)];
+    let ran = finish_all(&mut fake, &execs);
+    for exec in &execs {
+        let r = &ran[exec];
+        assert!(r.ok().as_u64().unwrap() > 0, "{exec}: {:?}", r.outcome);
+    }
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(5_000),
+        "the calls took turns"
+    );
+    // The waiting one reported more than its own call's wait.
+    let most = |e: &str| {
+        fake.read_waits
+            .iter()
+            .filter(|(x, _)| x == e)
+            .map(|(_, w)| *w)
+            .max()
+            .unwrap_or(0)
+    };
+    let (wa, wb) = (most(&execs[0]), most(&execs[1]));
+    assert!(wa.max(wb) >= 4_000, "{:?}", fake.read_waits);
+    fake.shutdown();
+}
+
+/// Several outputs at once (`Promise.all`): written one after another, so
+/// at most one result waits in the sandbox's memory for its writer. Before,
+/// every call computed at once and kept its result until written.
+#[test]
+fn outputs_are_written_one_at_a_time() {
+    let (built, index) = store();
+    let dir = built.dir.path();
+    let reader: Arc<dyn HistoryReader> =
+        Arc::new(ColumnsReader::open(dir, Live::Snapshot(index.path().to_owned())).unwrap());
+    let mut fake = Fake::with_reader(reader, 2);
+    fake.load("p", &bundle()).unwrap();
+    let request = fake.request(
+        "p",
+        "outs",
+        json!({"since": H0 * H, "until": (H0 + 2) * H}),
+        ExecLimits::default(),
+    );
+    let exec = fake.start(request);
+    let mut open = 0;
+    let mut most_open = 0;
+    let mut uploads = 0;
+    let r = fake.finish_with(&exec, |op| {
+        Some(match op {
+            HostOp::StorageUploadStart { .. } => {
+                open += 1;
+                uploads += 1;
+                most_open = most_open.max(open);
+                Ok(json!(format!("u{uploads}")))
+            }
+            HostOp::StorageUploadChunk { .. } => Ok(Value::Null),
+            HostOp::StorageUploadCommit { .. } => {
+                open -= 1;
+                Ok(json!({"key": "r.jsonl", "size": 1, "contentType": "application/x-ndjson",
+                    "metadata": {}, "lastModified": "x", "writtenAt": 1, "expiresAt": 2, "etag": "e1"}))
+            }
+            other => default_answer(other),
+        })
+    });
+    let rows = r.ok().as_array().unwrap().clone();
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.iter()
+            .all(|n| n == &rows[0] && n.as_u64().unwrap() > 10),
+        "{rows:?}"
+    );
+    assert_eq!(uploads, 3);
+    assert_eq!(most_open, 1, "one output written at a time");
     fake.shutdown();
 }

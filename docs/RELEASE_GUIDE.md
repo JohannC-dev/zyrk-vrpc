@@ -499,8 +499,12 @@ seuls chemins de retour arrière.
   recommencer depuis l'étape 1. Ne pas fusionner sans cette copie.
 
 **b) La base funrun (SQLite).** La nouvelle version passe la base de la
-version 2 à la version 5 ; l'ancienne image refuse ensuite de l'ouvrir
-(« schema is newer »). Sans cette copie, pas de retour arrière de funrun.
+version 2 à la version 6 (la 6 ajoute le budget de calcul `ctx.compute` par
+compte et par jour) ; l'ancienne image refuse ensuite de l'ouvrir
+(« schema is newer »). **Faire cette copie avant de déployer** : sans elle, pas
+de retour arrière de funrun une fois la nouvelle version démarrée, et même avec
+elle, revenir en arrière veut dire remettre la copie (on perd ce qui a été écrit
+depuis).
 
 ```sh
 shf 'apk add -q sqlite >/dev/null && sqlite3 /data/funrun/funrun.sqlite ".backup /data/funrun/funrun-v2-backup.sqlite" && ls -l /data/funrun/'
@@ -547,7 +551,7 @@ Cliquer *Merge* sur la PR. La CI fait, dans cet ordre :
    Coolify) redémarre bien le conteneur entier ; **ne jamais** relancer à la
    main un seul processus (`docker exec … kill`, redémarrage d'un enfant).
    Au démarrage le publieur efface les segments de l'ancien format. Au
-   démarrage, la base funrun passe en version 5 (moins d'une seconde). Tant
+   démarrage, la base funrun passe en version 6 (moins d'une seconde). Tant
    que l'index THP2 n'est pas mis à niveau par rust (étape 2 ci-dessous), les
    lectures d'historique des fonctions répondent `history_unavailable` :
    **de la fin du déploiement funrun à la fin de la mise à niveau rust**, en

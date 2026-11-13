@@ -357,7 +357,7 @@ fn duplicate_execution_ids_are_refused() {
     let r = fake.request("p", "wait", json!({}), ExecLimits::default());
     let exec = fake.start(r.clone());
     assert!(matches!(fake.recv(), Some(FromSandbox::Op { .. })));
-    fake.send(&ToSandbox::Run(r));
+    fake.send(&ToSandbox::Run(Box::new(r)));
     match fake.recv() {
         Some(FromSandbox::Done {
             exec: e,

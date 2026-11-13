@@ -213,7 +213,7 @@ impl Fake {
 
     pub fn start(&mut self, request: RunRequest) -> String {
         let id = request.execution.id.clone();
-        self.send(&ToSandbox::Run(request));
+        self.send(&ToSandbox::Run(Box::new(request)));
         id
     }
 

@@ -723,8 +723,9 @@ Mesuré sur une vraie journée (22 M trades, colonnes pré-décodées, 100 000
 lignes identiques à la référence) : 24 s de temps service, 19 s de durée
 murale ; 3,7 s sur 3 heures. L'évaluation des ancres se fait dans un seul
 fil (le fil de fusion) : c'est le poste le plus cher de ces plans, et ce qui
-borne leur fenêtre en pratique (la durée murale compte dans les 60 s de
-l'exécution).
+borne leur fenêtre en pratique (la durée murale d'un appel est rendue aux
+60 s de l'exécution, au plus 2 min par appel ; le temps service compte dans
+les 5 min d'une exécution).
 
 **Drapeaux.** `marketFlags` = `market.flags` d'une lecture (`MarketFlag`),
 `chainBreak` et `chainUnchecked` compris, tels qu'une lecture sans
@@ -840,11 +841,25 @@ elle s'arrête alors aussitôt, sans attendre la fin de l'autre appel. Le temps
 service d'un appel est envoyé à l'orchestrateur chaque seconde : il est
 compté dans la journée même si le processus meurt pendant l'appel.
 
+**Durée murale.** La durée d'un appel et son attente du tour sont rendues aux
+60 s de l'exécution, comme les attentes de lecture : au plus 2 min chacune, au
+plus 14 min en tout avec les lectures (une exécution dure 15 min au plus). Une
+exécution qui attend derrière le long calcul d'une autre ne s'arrête donc pas
+en `wall_limit` pendant qu'elle attend.
+
+**Demandes de temps refusées.** Refusée (budget du jour pris ou réservé par les
+autres exécutions du compte), la part n'est pas redemandée avant
+`retryAfterMs` : les appels de l'intervalle reçoivent la même erreur, avec le
+temps qui reste. Après la première, chaque nouvelle demande compte comme une
+opération de contexte (`op_limit`).
+
+**Une sortie à la fois.** Une exécution écrit une seule sortie (`output`) à la
+fois : avec plusieurs appels en même temps (`Promise.all`), le suivant calcule
+quand le précédent est écrit (un résultat attend son écriture hors du tas).
+
 Le résultat compte dans les octets lus (256 MiB) sauf s'il va au stockage.
 Un appel s'arrête avec son exécution (durée, annulation, arrêt) entre deux
-morceaux de travail. La durée murale d'un appel compte dans les 60 s de
-l'exécution, comme une lecture (rendue avec le reste des attentes de lecture
-quand le service le fait). Tous ces codes peuvent être attrapés.
+morceaux de travail. Tous ces codes peuvent être attrapés.
 
 ### Colonnes pré-décodées
 

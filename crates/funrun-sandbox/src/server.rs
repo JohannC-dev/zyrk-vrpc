@@ -254,7 +254,7 @@ impl Dispatcher<'_> {
                         ),
                     );
                 } else {
-                    self.admit(request);
+                    self.admit(*request);
                 }
             }
             Event::Frame(ToSandbox::OpResult { exec, call, result }) => {

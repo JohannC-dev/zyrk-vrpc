@@ -1497,7 +1497,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_vec(&RunFrame::Run(&run)).unwrap(),
-            serde_json::to_vec(&ToSandbox::Run(run.clone())).unwrap()
+            serde_json::to_vec(&ToSandbox::Run(Box::new(run.clone()))).unwrap()
         );
     }
 

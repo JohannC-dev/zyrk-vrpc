@@ -1154,6 +1154,14 @@ export class LocalRunner {
           `No exported result for this plan: zyrk export --compute '${canonical(plan)}'`,
         );
         if (toStorage === true) {
+          // The bootstrap writes one output at a time, as hosted.
+          if (computeOutputs.size > 0)
+            throw sdkError(
+              program(
+                "invalid_argument",
+                "One ctx.compute output at a time per execution: await the one being written first",
+              ),
+            );
           if (Array.isArray(answer))
             throw sdkError(
               program("invalid_plan", "output writes the result of one plan"),
@@ -1171,7 +1179,7 @@ export class LocalRunner {
                 `the result is ${Math.ceil(bytes / 2 ** 20)} MiB of JSON lines (${result.length} rows), more than the ${COMPUTE_OUTPUT_BYTES / 2 ** 20} MiB of one storage object: add a limit, a top or a having, group less finely, or split the range into several calls`,
               ),
             );
-          const handle = computeOutputs.size + computeNext++;
+          const handle = computeNext++;
           computeOutputs.set(handle, {
             result: answer as SavedCompute,
             row: 0,

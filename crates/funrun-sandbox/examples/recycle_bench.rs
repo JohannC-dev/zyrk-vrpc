@@ -310,7 +310,7 @@ impl Orchestrator {
             limits: ExecLimits::default(),
         };
         self.started.insert(id.clone(), Instant::now());
-        self.send(&ToSandbox::Run(request));
+        self.send(&ToSandbox::Run(Box::new(request)));
         id
     }
 

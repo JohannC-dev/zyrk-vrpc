@@ -131,7 +131,7 @@ fn busy(binary: &str, env: &[(&str, &str)], seconds: u64, spiky: bool) -> Run {
             args: json!({ "live": live, "rounds": 2_000_000 }),
             limits: ExecLimits::default(),
         };
-        write_frame(stream, &ToSandbox::Run(request)).unwrap();
+        write_frame(stream, &ToSandbox::Run(Box::new(request))).unwrap();
     };
     for _ in 0..8 {
         start(&mut ours);

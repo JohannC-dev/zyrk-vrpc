@@ -602,6 +602,12 @@ pub struct ExecState {
     /// The orchestrator granted this execution its `ctx.compute` time
     /// (`limits.compute_ms` is then the grant, at most the execution's cap).
     pub compute_granted: bool,
+    /// The orchestrator's last refusal, kept until its `retryAfterMs`: the
+    /// calls in between are refused here, without asking again.
+    pub compute_refused: Option<(Instant, funrun_proto::ipc::ComputeRefused)>,
+    /// `HostOp::ComputeAllowance` sent: those after the first count as
+    /// context operations (`host_ops`), so refused asks stay bounded.
+    pub compute_asks: u64,
     /// Results written to storage, streamed by the bootstrap (`N.computeChunk`).
     pub outputs: HashMap<u32, crate::natives::Output>,
     pub next_output: u32,
@@ -693,6 +699,8 @@ fn run_execution(
         compute_trades: 0,
         compute_calls: 0,
         compute_granted: false,
+        compute_refused: None,
+        compute_asks: 0,
         outputs: HashMap::new(),
         next_output: 0,
         running: None,
@@ -852,6 +860,8 @@ fn load_bundle(
         compute_trades: 0,
         compute_calls: 0,
         compute_granted: false,
+        compute_refused: None,
+        compute_asks: 0,
         outputs: HashMap::new(),
         next_output: 0,
         running: None,
@@ -1229,7 +1239,12 @@ fn settle_allowance(
                     message: "No ctx.compute time is left for this execution".into(),
                     retry_after_ms: None,
                 });
-                natives::sdk_error(scope, &r.code, &r.message, r.retry_after_ms)
+                let error = natives::sdk_error(scope, &r.code, &r.message, r.retry_after_ms);
+                if let Some(ms) = r.retry_after_ms.filter(|ms| *ms > 0) {
+                    state.borrow_mut().compute_refused =
+                        Some((Instant::now() + std::time::Duration::from_millis(ms), r));
+                }
+                error
             }
             Err(_) => natives::sdk_error(
                 scope,

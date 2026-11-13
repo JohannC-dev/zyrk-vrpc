@@ -819,7 +819,7 @@ pub struct Output {
 
 /// One compute call at a time per sandbox process (an account): its worker
 /// threads are the account's share of the cores. Others wait their turn
-/// (wall time, as a read waits), checking every few milliseconds whether
+/// (wall time given back as a read wait), checking every few milliseconds whether
 /// their execution was stopped (cancelled, out of time): a waiting
 /// execution then ends at once instead of holding its isolate until the
 /// orchestrator kills the whole process.
@@ -865,7 +865,9 @@ fn now_ms() -> i64 {
 /// the execution has its share of the account's daily budget (at once when
 /// granted already). The orchestrator reserves it only now
 /// (`HostOp::ComputeAllowance`), so executions that never compute hold
-/// none. Not counted as a context operation.
+/// none. The first ask is not counted as a context operation; after a
+/// refusal, calls before its `retryAfterMs` are refused here and later asks
+/// count.
 fn compute_ask(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
     // The plan is checked before any share is asked: an invalid plan
     // reserves nothing (and says `invalid_plan`, not `compute_limit`).
@@ -905,6 +907,33 @@ fn compute_ask(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mu
         resolver.resolve(scope, undefined.into());
         return;
     }
+    // Refused a moment ago: the same answer until its `retryAfterMs`,
+    // without asking the orchestrator again.
+    if let Some((until, r)) = &s.compute_refused {
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if !left.is_zero() {
+            let (code, message) = (r.code.clone(), r.message.clone());
+            let retry = (left.as_millis() as u64).max(1);
+            drop(s);
+            let error = sdk_error(scope, &code, &message, Some(retry));
+            resolver.reject(scope, error);
+            return;
+        }
+        s.compute_refused = None;
+    }
+    // The first ask is free; asking again (after a refusal) is a context
+    // operation, under the same limit.
+    if s.compute_asks > 0 {
+        if s.host_ops >= s.limits.host_ops {
+            let message = format!("More than {} context operations", s.limits.host_ops);
+            drop(s);
+            let error = sdk_error(scope, codes::OP_LIMIT, &message, None);
+            resolver.reject(scope, error);
+            return;
+        }
+        s.host_ops += 1;
+    }
+    s.compute_asks += 1;
     let call = s.next_call;
     s.next_call += 1;
     s.pending.insert(
@@ -994,6 +1023,17 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
             s.compute_trades,
         )
     };
+    if to_storage && !state(scope).borrow().outputs.is_empty() {
+        // The bootstrap writes one output at a time: its result waits here,
+        // outside the heap budget, until written.
+        throw(
+            scope,
+            codes::INVALID_ARGUMENT,
+            "One ctx.compute output at a time per execution: await the one being written first",
+            None,
+        );
+        return;
+    }
     if !granted {
         // The bootstrap always asks first (`N.computeAsk`).
         throw(
@@ -1033,8 +1073,12 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
         now_ms: now_ms(),
     };
     // No guest code runs while the state is not borrowed either: the call
-    // blocks this isolate's thread, its workers do the work.
-    let Some(turn) = compute_turn(&cancelled) else {
+    // blocks this isolate's thread, its workers do the work. The wait for
+    // the turn is time spent serving another execution: given back to the
+    // wall limit like a read wait (its own call, `read_call_wait_ms` at
+    // most, within `read_wait_ms`), reported to the orchestrator by the
+    // same `ReadWait` frames so that both deadlines move together.
+    let Some(turn) = reads.measure(|| compute_turn(&cancelled)) else {
         throw(
             scope,
             codes::CANCELLED,

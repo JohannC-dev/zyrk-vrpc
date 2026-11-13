@@ -175,7 +175,7 @@ impl Sandbox {
             limits: ExecLimits::default(),
         };
         let started = Instant::now();
-        write_frame(&mut self.stream, &ToSandbox::Run(request)).unwrap();
+        write_frame(&mut self.stream, &ToSandbox::Run(Box::new(request))).unwrap();
         loop {
             match read_frame::<FromSandbox>(&mut self.stream).unwrap() {
                 Some(FromSandbox::Done { outcome, usage, .. }) => {
@@ -337,7 +337,7 @@ fn main() {
             args: input.clone(),
             limits: ExecLimits::default(),
         };
-        write_frame(&mut sandbox.stream, &ToSandbox::Run(request)).unwrap();
+        write_frame(&mut sandbox.stream, &ToSandbox::Run(Box::new(request))).unwrap();
     }
     let mut parallel_cpu = Vec::new();
     while parallel_cpu.len() < 8 {

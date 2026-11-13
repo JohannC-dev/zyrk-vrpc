@@ -855,3 +855,36 @@ async fn compute_route_answers_charges_and_refuses() {
     );
     h.close().await;
 }
+
+/// Reservations taken while others end (usage recorded, then released) never
+/// give out more than the day's budget: the usage is read under the
+/// reservations' lock (the window it closes is too short to hit reliably
+/// from here: this checks the sum, not the old race).
+#[test]
+fn compute_reservations_racing_with_releases_stay_within_the_day() {
+    const DAY_MS: u64 = 2_000;
+    let h = Harness::with(|o| o.account.compute_daily_ms = DAY_MS);
+    let granted = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|threads| {
+        for _ in 0..6 {
+            threads.spawn(|| {
+                for _ in 0..3_000 {
+                    if let Ok(r) = h.engine.reserve_compute("acct", 3) {
+                        granted.fetch_add(r.ms, std::sync::atomic::Ordering::Relaxed);
+                        // The whole share used, recorded, then released.
+                        h.engine
+                            .db
+                            .tx(|st| {
+                                st.measure_compute("acct", funrun::model::now_ms(), r.ms as f64, 0)
+                            })
+                            .unwrap();
+                        drop(r);
+                    }
+                }
+            });
+        }
+    });
+    let granted = granted.into_inner();
+    assert!(granted <= DAY_MS, "{granted} ms granted out of {DAY_MS}");
+    assert!(granted >= DAY_MS - 3, "{granted}");
+}
