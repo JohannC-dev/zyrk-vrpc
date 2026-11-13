@@ -50,7 +50,7 @@ avec `walletTrades(wallet, { withEvents: true })` (voir
 [FUNCTIONS.md](FUNCTIONS.md)). Les opérations d'un token coté hors SOL (USDC
 ou un autre token) sont rendues comme les autres, à `quote.decimals` (pour
 les lignes d'avant le 29 octobre 2026 18 h 15 UTC, qui n'ont pas
-`quoteDecimals`, celles d'une table de 2 012 devises ; une devise absente
+`quoteDecimals`, celles d'une table de 2 156 devises ; une devise absente
 garde ses opérations rejetées, `normalizationSkipped`). Les
 opérations d'un token sont celles de ce mint seulement (ses propres pools) :
 les trades des tokens cotés dans ce token sont dans leurs propres lectures,

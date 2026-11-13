@@ -158,10 +158,11 @@ pub const QUOTE_DECIMALS_SINCE_MS: i64 = 1_793_297_731_896;
 /// Decimals of a quote mint other than SOL/USDC, for the rows sent before
 /// [`QUOTE_DECIMALS_SINCE_MS`] (they lack `quoteDecimals`); `None` for a
 /// mint not in the table (its trades stay rejected). The table
-/// (`quote_decimals.txt`, 2 012 mints) comes from provider data only, every
+/// (`quote_decimals.txt`, 2 156 mints) comes from provider data only, every
 /// source agreeing: `quoteDecimals` of the rows of 2026-11-06 16h to 11-07
 /// 15h, and `decimals` of the quote's own rows (that hour range and the
-/// archives of 2026-10-18 15h, 10-24 12h, 10-28 06h). A mint's decimals never
+/// archives of 2026-10-15 12h, 10-18 15h, 10-21 09h, 10-24 12h, 10-26 20h,
+/// 10-28 06h); `examples/quote_table_audit.rs` measures and extends it. A mint's decimals never
 /// change, so a row carrying `quoteDecimals` always agrees with it. Used only
 /// when a row has no `quoteDecimals`, for trades and pool events; fee rows
 /// keep [`known_quote_decimals`] (`fee_ctx`).
@@ -358,7 +359,7 @@ mod tests {
             assert_eq!(archived_quote_decimals(mint), Some(d), "{mint}");
         }
         let lines: Vec<&str> = include_str!("quote_decimals.txt").lines().collect();
-        assert_eq!(lines.len(), 2012);
+        assert_eq!(lines.len(), 2156);
         for l in &lines {
             let (m, d) = l.split_once(' ').unwrap();
             assert!(

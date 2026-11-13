@@ -455,17 +455,19 @@ cotées hors SOL ; leurs opérations rejetées : 37 sur 1,69 million.
 `quoteDecimals` avant cet instant (archives et direct, aucune ligne cotée
 hors SOL/USDC n'en a : 0 sur 39 583 dans l'heure du 18 octobre 15 h ; la
 première ligne qui en a est de 1793297731896). Ces lignes sont lues aux
-décimales d'une table de 2 012 devises tirée des données du fournisseur
+décimales d'une table de 2 156 devises tirée des données du fournisseur
 (`quoteDecimals` des lignes récentes et `decimals` des lignes de la devise
 elle-même, toutes concordantes ; ZEC `A7bdi…` 8, SPCX et TTWO 6, PUMP 6) :
 le résultat est celui des mêmes lignes avec `quoteDecimals`, partout (lectures
 hébergées, HTTP, totaux, replays, export local ; un export local fait avant
 cette version garde ses trades rejetés tant qu'il n'est pas refait). Une ligne qui porte
 `quoteDecimals` garde les siennes. Une devise absente de la table garde ses
-trades rejetés (`skipped`, `normalizationSkipped`) : mesuré sur trois heures
-d'archive (18, 24 et 28 octobre), 96 opérations rejetées sur 108 111 au lieu
-de toutes (les autres rejets sont des ajouts et retraits de liquidité, comme
-en SOL). Les décimales ne se déduisent ni de la fin du mint (deux mints
+trades rejetés (`skipped`, `normalizationSkipped`) ; de nouvelles devises
+apparaissent chaque heure, donc il en reste : mesuré sur deux heures
+d'archive qui n'ont pas servi à faire la table (12 octobre 18 h, 23 octobre
+3 h), 3 021 opérations rejetées sur 118 431 cotées hors SOL/USDC (2,6 %) au
+lieu de toutes, dont 2 977 dans une devise absente de la table et 44 ajouts
+ou retraits de liquidité (rejetés comme en SOL). Les décimales ne se déduisent ni de la fin du mint (deux mints
 `…pump` ont 9 décimales) ni des chiffres écrits dans les montants. Avant
 cette version, tous ces trades étaient rejetés : seules les lignes de frais
 restaient, et sans `allowPartial` la lecture échouait (`partial_coverage`).
