@@ -658,7 +658,8 @@ fn token_rows_written_ahead_of_their_hour_stay_invisible_until_published() -> Re
             "r",
             None::<i64>,
             None::<i64>,
-            None::<i64>
+            None::<i64>,
+            None::<Vec<u8>>
         ],
     )?;
     let s = Store::snapshot(dir.path())?;

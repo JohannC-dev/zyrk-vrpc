@@ -84,7 +84,10 @@ interface SavedCompute {
   length: number;
   keys: string[];
   measures: string[];
-  columns: Record<string, { type: "text" | "f64" | "int"; values: (string | number | null)[] }>;
+  columns: Record<
+    string,
+    { type: "text" | "f64" | "int"; values: (string | number | null)[] }
+  >;
   coverage: Json;
   complete: boolean;
   skipped: number;
@@ -848,7 +851,10 @@ export class LocalRunner {
     // (`ComputeResult::to_json` of the service), as the sandbox hands them
     // to the guest: text columns as arrays, numbers as Float64Array, exact
     // integers as bigint (or null).
-    const computeOutputs = new Map<number, { result: SavedCompute; row: number }>();
+    const computeOutputs = new Map<
+      number,
+      { result: SavedCompute; row: number }
+    >();
     let computeNext = 0;
     const computeSummary = (r: SavedCompute) => ({
       length: r.length,
@@ -868,11 +874,19 @@ export class LocalRunner {
           c.type === "f64"
             ? realm.Float64Array.from(
                 c.values.map((v) =>
-                  v === "NaN" ? NaN : v === "Infinity" ? Infinity : v === "-Infinity" ? -Infinity : Number(v),
+                  v === "NaN"
+                    ? NaN
+                    : v === "Infinity"
+                      ? Infinity
+                      : v === "-Infinity"
+                        ? -Infinity
+                        : Number(v),
                 ),
               )
             : c.type === "int"
-              ? realm.Array.from(c.values.map((v) => (v === null ? null : BigInt(String(v)))))
+              ? realm.Array.from(
+                  c.values.map((v) => (v === null ? null : BigInt(String(v)))),
+                )
               : realm.Array.from(c.values);
       }
       o.columns = columns;
@@ -1101,18 +1115,29 @@ export class LocalRunner {
         );
         if (toStorage === true) {
           if (Array.isArray(answer))
-            throw sdkError(program("invalid_plan", "output writes the result of one plan"));
+            throw sdkError(
+              program("invalid_plan", "output writes the result of one plan"),
+            );
           const handle = computeOutputs.size + computeNext++;
-          computeOutputs.set(handle, { result: answer as SavedCompute, row: 0 });
-          return guestJson({ handle, summary: computeSummary(answer as SavedCompute) });
+          computeOutputs.set(handle, {
+            result: answer as SavedCompute,
+            row: 0,
+          });
+          return guestJson({
+            handle,
+            summary: computeSummary(answer as SavedCompute),
+          });
         }
         return Array.isArray(answer)
-          ? realm.Array.from(answer.map((a) => computeObject(a as SavedCompute)))
+          ? realm.Array.from(
+              answer.map((a) => computeObject(a as SavedCompute)),
+            )
           : computeObject(answer as SavedCompute);
       },
       computeChunk: (handle: unknown) => {
         const o = computeOutputs.get(Number(handle));
-        if (!o) throw sdkError(program("invalid_argument", "Unknown compute output"));
+        if (!o)
+          throw sdkError(program("invalid_argument", "Unknown compute output"));
         const r = o.result;
         if (o.row >= r.length) return null;
         let text = "";
@@ -1123,7 +1148,9 @@ export class LocalRunner {
             const v = c.values[o.row];
             const value =
               c.type === "f64"
-                ? typeof v === "number" && Number.isFinite(v) ? v : null
+                ? typeof v === "number" && Number.isFinite(v)
+                  ? v
+                  : null
                 : v;
             return `${JSON.stringify(n)}:${JSON.stringify(value)}`;
           });

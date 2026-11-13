@@ -295,12 +295,7 @@ fn close(a: f64, b: f64) -> bool {
 }
 
 /// The engine's result equals the reference's.
-fn same(
-    plan: &Plan,
-    r: &ComputeResult,
-    (want, skipped): &(Vec<(Vec<KV>, Vec<V>)>, u64),
-    what: &str,
-) {
+fn same(plan: &Plan, r: &ComputeResult, (want, skipped): &(Vec<reference::Row>, u64), what: &str) {
     assert_eq!(r.length, want.len(), "{what}: rows; plan {plan:?}");
     assert_eq!(r.skipped, *skipped, "{what}: skipped; plan {plan:?}");
     for (j, k) in plan.group_by.iter().enumerate() {

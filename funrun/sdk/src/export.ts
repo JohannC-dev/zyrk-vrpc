@@ -194,7 +194,9 @@ class Http {
         response = await f(url, {
           headers: {
             authorization: `Bearer ${this.c.apiKey}`,
-            ...(post !== undefined ? { "content-type": "application/json" } : {}),
+            ...(post !== undefined
+              ? { "content-type": "application/json" }
+              : {}),
           },
           ...(post !== undefined ? { method: "POST", body: post } : {}),
           ...(this.c.signal ? { signal: this.c.signal } : {}),
@@ -733,7 +735,9 @@ export async function exportCompute(
     );
     if (status === 200) answer = { ok: body };
     else {
-      const e = (body as { error: { kind: string; code: string; message: string } }).error;
+      const e = (
+        body as { error: { kind: string; code: string; message: string } }
+      ).error;
       const retry = (body as { retryAfterMs?: unknown }).retryAfterMs;
       answer = {
         code: e.code,
@@ -762,9 +766,17 @@ export async function exportCompute(
       : { plan, ...(answer.error as Record<string, Json>) },
     "compute",
   );
-  const ok = "ok" in answer ? (answer.ok as { length?: unknown } | Json[]) : null;
+  const ok =
+    "ok" in answer ? (answer.ok as { length?: unknown } | Json[]) : null;
   return {
-    rows: ok === null ? null : Array.isArray(ok) ? ok.length : typeof ok.length === "number" ? ok.length : null,
+    rows:
+      ok === null
+        ? null
+        : Array.isArray(ok)
+          ? ok.length
+          : typeof ok.length === "number"
+            ? ok.length
+            : null,
   };
 }
 

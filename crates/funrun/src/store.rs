@@ -23,8 +23,8 @@ use crate::monitor::{
 /// (hash of what started a child). 3: `read_ms` (history read time) of
 /// workflows and measurements. 4: outcome counters of measurements (see
 /// [`Ending`]) and their `day` index. 5: user storage counters of
-/// measurements.
-const SCHEMA_VERSION: i64 = 5;
+/// measurements. 6: `ctx.compute` counters of measurements.
+const SCHEMA_VERSION: i64 = 6;
 /// Days summed in `measurement_recent` (today included).
 pub const RECENT_DAYS: i64 = 30;
 /// Daily measurements are kept this long (the API shows the last 31).
@@ -533,7 +533,7 @@ impl Store {
             step.push_str("PRAGMA user_version=6; COMMIT;");
             conn.execute_batch(&step)?;
         }
-        conn.execute_batch("PRAGMA user_version=6;")?;
+        conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
         Ok(Store {
             conn,
             webhook_expired_at: std::cell::Cell::new(0),

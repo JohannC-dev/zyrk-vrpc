@@ -123,44 +123,6 @@ pub mod testing {
         Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
-    /// The trades of `mint` in sealed `hour` as the all-tokens reading
-    /// (`allhours`) gives them: `(line, op, time, side, quote raw, token
-    /// raw, trader)` (debugging).
-    pub fn all_tokens_trades(
-        dir: &std::path::Path,
-        hour: i64,
-        mint: &str,
-    ) -> anyhow::Result<Vec<(u32, u16, i64, u8, u64, u64, Option<String>, u16, u32)>> {
-        let mut a = crate::allhours::AllHours::open(dir)?;
-        let files = a.files(hour)?.ok_or_else(|| anyhow::anyhow!("no hour"))?;
-        let h = a.read(&files, &|| false)?.unwrap();
-        let mut out = Vec::new();
-        for p in &h.pieces {
-            let mut at = 0usize;
-            for r in &p.runs {
-                if h.keys.list[r.mint as usize].text() == mint {
-                    for i in at..at + r.n as usize {
-                        let t = p.trader[i];
-                        out.push((
-                            p.line[i],
-                            p.op[i],
-                            p.time[i],
-                            p.side[i],
-                            p.quote_raw[i],
-                            p.token_raw[i],
-                            (t != crate::compute::hour::NONE)
-                                .then(|| h.keys.list[t as usize].text()),
-                            p.market_flags[i],
-                            p.block,
-                        ));
-                    }
-                }
-                at += r.n as usize;
-            }
-        }
-        Ok(out)
-    }
-
     /// Serves the per-day wallet indexes' hints (file probes, read-ahead of
     /// their tables and chunks) on the reading thread instead of the read
     /// queue's I/O threads: a read then uses an index whose bytes are cached

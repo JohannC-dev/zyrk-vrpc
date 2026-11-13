@@ -1041,7 +1041,9 @@ export interface StorageArea {
 // `ctx.data.tokenTrades` (see the docs: "ctx.compute").
 
 /** Milliseconds, or text such as `"500ms"`, `"30s"`, `"15m"`, `"6h"`, `"30d"`. */
-export type ComputeDuration = number | `${number}${"ms" | "s" | "m" | "h" | "d"}`;
+export type ComputeDuration =
+  | number
+  | `${number}${"ms" | "s" | "m" | "h" | "d"}`;
 
 /** `[since, until)` in ms; `until` defaults to the call's time. */
 export type ComputeWindow =
@@ -1134,7 +1136,9 @@ type MeasureOptions = {
 
 export type ComputeMeasure =
   | ({ readonly count: true } & MeasureOptions)
-  | ({ readonly countDistinct: "token" | "trader" | "quoteMint" } & MeasureOptions)
+  | ({
+      readonly countDistinct: "token" | "trader" | "quoteMint";
+    } & MeasureOptions)
   | ({ readonly sum: ComputeNumericField } & MeasureOptions)
   | ({ readonly min: ComputeNumericField } & MeasureOptions)
   | ({ readonly max: ComputeNumericField } & MeasureOptions)
@@ -1173,8 +1177,15 @@ export interface ComputePlan {
   readonly measures: Readonly<Record<string, ComputeMeasure>>;
   readonly having?: ComputeFilter;
   /** The `n` groups with the largest `by`, per partition of the `per` keys. */
-  readonly top?: { readonly by: string; readonly n: number; readonly per?: readonly string[] };
-  readonly orderBy?: readonly (string | { readonly by: string; readonly desc?: boolean })[];
+  readonly top?: {
+    readonly by: string;
+    readonly n: number;
+    readonly per?: readonly string[];
+  };
+  readonly orderBy?: readonly (
+    | string
+    | { readonly by: string; readonly desc?: boolean }
+  )[];
   readonly limit?: number;
   /** Accept a window not fully covered, or rejected operations. */
   readonly allowPartial?: boolean;
@@ -1258,7 +1269,9 @@ export function computeRows(
   const out: Record<string, string | number | bigint | null>[] = [];
   for (let i = 0; i < r.length; i++) {
     const row: Record<string, string | number | bigint | null> = {};
-    for (const n of names) row[n] = (r.columns[n] as ArrayLike<string | number | bigint | null>)[i] ?? null;
+    for (const n of names)
+      row[n] =
+        (r.columns[n] as ArrayLike<string | number | bigint | null>)[i] ?? null;
     out.push(row);
   }
   return out;
@@ -1342,7 +1355,10 @@ export interface Context {
   compute(
     plan: ComputePlan,
     options: {
-      readonly output: { readonly area: "short" | "long" | "durable"; readonly key: string };
+      readonly output: {
+        readonly area: "short" | "long" | "durable";
+        readonly key: string;
+      };
     },
   ): Promise<ComputeOutput>;
   readonly storage: {

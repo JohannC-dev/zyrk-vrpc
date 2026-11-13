@@ -49,15 +49,17 @@ impl T {
     }
 }
 
+/// Creations of a token: `(hour, line, time, creator)`.
+pub type Creates = Vec<(i64, u32, i64, Option<String>)>;
+/// A result row: its keys, then its measures.
+pub type Row = (Vec<KV>, Vec<V>);
+type TokData = (Vec<T>, Tok, u64);
+
 /// The trades of `mint` in `[since, until)` and its rejected operations
 /// there, read as `ctx.data.tokenTrades(mint, {sinceMs, untilMs})`; and its
 /// creations, from `tokenTrades(mint, {sinceMs, untilMs, withEvents: true})`
 /// (with events, the operations of some event rows are events, not trades).
-pub fn read_token(
-    reader: &dyn HistoryReader,
-    m: &str,
-    w: Window,
-) -> (Vec<T>, Vec<(i64, u32, i64, Option<String>)>, u64) {
+pub fn read_token(reader: &dyn HistoryReader, m: &str, w: Window) -> (Vec<T>, Creates, u64) {
     let (trades, _, skipped) = read_once(reader, m, w, false);
     let (_, creates, _) = read_once(reader, m, w, true);
     (trades, creates, skipped)
@@ -68,7 +70,7 @@ fn read_once(
     m: &str,
     w: Window,
     events: bool,
-) -> (Vec<T>, Vec<(i64, u32, i64, Option<String>)>, u64) {
+) -> (Vec<T>, Creates, u64) {
     if events {
         return read_raw(reader, m, w, true, false);
     }
@@ -92,7 +94,7 @@ fn read_raw(
     w: Window,
     events: bool,
     order: bool,
-) -> (Vec<T>, Vec<(i64, u32, i64, Option<String>)>, u64) {
+) -> (Vec<T>, Creates, u64) {
     let (mut trades, mut creates, mut skipped) = (Vec::new(), Vec::new(), 0u64);
     let mut after = None;
     loop {
@@ -582,12 +584,12 @@ pub fn reference(
     plan: &Plan,
     all: &[String],
     threads: usize,
-) -> Result<(Vec<(Vec<KV>, Vec<V>)>, u64)> {
+) -> Result<(Vec<Row>, u64)> {
     let tokens: Vec<String> = plan.tokens.clone().unwrap_or_else(|| all.to_vec());
     let cw = plan.creation_window();
-    let mut data: HashMap<String, (Vec<T>, Tok, u64)> = HashMap::new();
+    let mut data: HashMap<String, TokData> = HashMap::new();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let parts: Vec<Vec<(String, (Vec<T>, Tok, u64))>> = std::thread::scope(|s| {
+    let parts: Vec<Vec<(String, TokData)>> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads.max(1))
             .map(|_| {
                 s.spawn(|| {
@@ -686,7 +688,7 @@ pub fn reference(
     if let Some(t) = &plan.top {
         let part =
             |r: &(Vec<KV>, Vec<V>)| t.per.iter().map(|&j| r.0[j].clone()).collect::<Vec<_>>();
-        let mut parts: BTreeMap<Vec<KV>, Vec<(Vec<KV>, Vec<V>)>> = BTreeMap::new();
+        let mut parts: BTreeMap<Vec<KV>, Vec<Row>> = BTreeMap::new();
         for r in rows {
             parts.entry(part(&r)).or_default().push(r);
         }
@@ -817,7 +819,7 @@ fn anchored(
                                 (0..s.len())
                                     .filter(|&j| if offset_ms >= 0 { j >= ai } else { j < ai })
                                     .filter(|&j| eff[j] <= p && eff[j] >= p - within_ms && ok(j))
-                                    .last()
+                                    .next_back()
                             };
                             found.map_or(none, |j| value(s[j], f))
                         }

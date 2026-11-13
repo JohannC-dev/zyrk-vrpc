@@ -4,7 +4,8 @@
 //! with the bootstrap of `opt/integration` (names, `length`, `constructor`,
 //! source text, property order and descriptors of `ctx` and of what it hands
 //! out, error stacks with their bootstrap lines, microtask ticks before each
-//! kind of call settles).
+//! kind of call settles). Retaken when `ctx.compute` was added: one more
+//! property of `ctx` (after `storage`) and the bootstrap lines after it.
 //!
 //! To retake it (only when the surface is meant to change):
 //! `FUNRUN_API_SNAPSHOT=write cargo test -p funrun-sandbox --test api_surface`.

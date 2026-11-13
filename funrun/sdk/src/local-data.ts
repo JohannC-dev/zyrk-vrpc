@@ -661,14 +661,20 @@ export function canonical(v: unknown): string {
   if (v !== null && typeof v === "object")
     return `{${Object.keys(v as object)
       .sort()
-      .map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`)
+      .map(
+        (k) =>
+          `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`,
+      )
       .join(",")}}`;
   return JSON.stringify(v) ?? "null";
 }
 
 /** File name of a saved compute answer. */
 export function computeName(plan: unknown) {
-  return createHash("sha256").update(canonical(plan)).digest("hex").slice(0, 32);
+  return createHash("sha256")
+    .update(canonical(plan))
+    .digest("hex")
+    .slice(0, 32);
 }
 
 export const totalsName = (mint: string, quote: string | null) =>

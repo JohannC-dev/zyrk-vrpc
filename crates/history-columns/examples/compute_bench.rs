@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! compute_bench check STORE SINCE UNTIL [--threads T] [--plans FILE]
-//! compute_bench run STORE PLAN.json [--threads T] [--cold] [--now MS]
+//! compute_bench run STORE PLAN.json [--threads T] [--cold] [--now MS] [--print N]
 //! compute_bench reference STORE PLAN.json [--threads T] [--cold] [--now MS]
 //! ```
 //!
@@ -260,8 +260,16 @@ fn run(dir: &Path, a: &[String], reference_way: bool) -> Result<()> {
         json!({"way": "token_reads", "rows": rows.len(), "skipped": skipped, "mints": all.len()})
     } else {
         let (r, cpu) = call(&reader, &plans, threads, now)?;
+        let shown: usize = opt(a, "--print").map_or(Ok(0), str::parse)?;
+        let mut first = Vec::new();
+        r[0].jsonl(0, usize::MAX, &mut first);
+        let first: Vec<Value> = String::from_utf8(first)?
+            .lines()
+            .take(shown)
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
         json!({"way": "compute", "rows": r.iter().map(|r| r.length).collect::<Vec<_>>(), "stats": r[0].stats,
-            "call_cpu_s": cpu as f64 / 1e9})
+            "call_cpu_s": cpu as f64 / 1e9, "first_rows": first})
     };
     println!(
         "{}",

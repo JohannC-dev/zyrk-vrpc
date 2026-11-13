@@ -1,7 +1,13 @@
 /** ctx.compute in local runs: the answer the service saved (`zyrk export --compute`) read back as a function sees it hosted. */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { computeName } from "../dist/local-data.js";
@@ -11,7 +17,10 @@ import { bundle } from "./local-helpers.ts";
 // Written by the Rust side (`cargo test -p funrun-proto local_runs`): the
 // service's JSON of a result and the JSON lines it writes to storage.
 const fixture = JSON.parse(
-  readFileSync(new URL("./fixtures/compute-answer.json", import.meta.url), "utf8"),
+  readFileSync(
+    new URL("./fixtures/compute-answer.json", import.meta.url),
+    "utf8",
+  ),
 ) as { plan: unknown; result: unknown; jsonl: string };
 
 const data = () => {
@@ -74,7 +83,11 @@ test("output to storage writes the same JSON lines as the service", async () => 
       { data: dir },
     );
     assert.equal(run.status, "succeeded", JSON.stringify(run.error));
-    const result = run.result as { output: { rows: number; bytes: number }; got: string; type: string };
+    const result = run.result as {
+      output: { rows: number; bytes: number };
+      got: string;
+      type: string;
+    };
     assert.equal(result.got, fixture.jsonl);
     assert.equal(result.output.rows, 3);
     assert.equal(result.output.bytes, Buffer.byteLength(fixture.jsonl));
@@ -88,13 +101,18 @@ test("a plan without an exported answer says how to export it", async () => {
   const dir = data();
   try {
     const run = await runLocal(
-      bundle(`m: async (ctx) => { try { await ctx.compute({ range: { since: 0, until: 1 }, measures: { n: { count: true } } }); } catch (e) { return e.code + " " + e.message; } }`),
+      bundle(
+        `m: async (ctx) => { try { await ctx.compute({ range: { since: 0, until: 1 }, measures: { n: { count: true } } }); } catch (e) { return e.code + " " + e.message; } }`,
+      ),
       "m",
       {},
       { data: dir },
     );
     assert.equal(run.status, "succeeded", JSON.stringify(run.error));
-    assert.match(String(run.result), /^local_data_missing .*zyrk export --compute/);
+    assert.match(
+      String(run.result),
+      /^local_data_missing .*zyrk export --compute/,
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
