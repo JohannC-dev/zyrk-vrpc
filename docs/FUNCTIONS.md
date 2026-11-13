@@ -16,14 +16,28 @@ Ce document décrit le SDK `@johannc-dev/zyrk` **0.2** et le runtime funrun v2
 (V8, en Rust). La 0.2 est une coupure nette avec la 0.1 : voir
 [Migration depuis 0.1](#migration-depuis-01).
 
-Sommaire : [Démarrer](#démarrer) · [Programme](#programme) ·
+Sommaire : [Démarrer](#démarrer) · [Comment faire…](#comment-faire) ·
+[Programme](#programme) ·
 [Contexte](#le-contexte-ctx) · [Colonnes](#lhistorique-en-colonnes) ·
 [Aides](#aides-de-lecture) · [Travaux parallèles](#travaux-parallèles) ·
 [Abonnements](#abonnements) · [État](#état-versions-et-migrations) ·
-[Erreurs](#erreurs) · [Limites](#limites) · [Client, CLI, flux](#client-cli-et-flux) ·
+[Erreurs](#erreurs) · [Limites de l'API HTTP](#limites-de-lapi-http) ·
+[Limites des fonctions](#limites-des-fonctions-hébergées) ·
+[Client, CLI, flux](#client-cli-et-flux) ·
 [Tester en local](#tester-en-local) ·
 [Migration](#migration-depuis-01) · [Contrat HTTP](#changements-du-contrat-http) ·
 [Isolation](#isolation) · [Vérifications](#vérifications)
+
+**Deux familles de limites, indépendantes.** L'**API HTTP** (les requêtes
+envoyées à la passerelle) a une seule limite de débit : 30 requêtes/s par
+compte, sans quota journalier (voir [Limites de l'API
+HTTP](#limites-de-lapi-http)). Les **fonctions hébergées** ont leurs propres
+limites (CPU, durée, mémoire, lectures, `ctx.compute`, stockage, replays :
+voir [Limites des fonctions](#limites-des-fonctions-hébergées)). Une limite
+de fonction ne refuse jamais une requête HTTP, et la limite de débit n'arrête
+jamais une exécution : exécutions, livraisons et webhooks ne sont pas des
+requêtes. La doc publique (`gateway/priv/llms.txt`, servie à `/llms.txt`)
+suit le même découpage.
 
 ## Démarrer
 
@@ -90,6 +104,51 @@ Pour l'éditeur, un `tsconfig.json` proche de ce que vérifie le build :
 
 et, dans un fichier du programme, `/// <reference types="@johannc-dev/zyrk/globals" />`.
 
+## Comment faire…
+
+Chaque recette donne la lecture et les paramètres qui font apparaître la
+donnée. Une lecture couvre 31 jours au plus : bouclez sur des fenêtres, et ce
+qui est avant `coverage.retentionHorizonMs` n'existe plus (voir [Couverture et
+rétention](#couverture-et-rétention)).
+
+- **Tokens créés par un wallet.** `walletTrades(wallet, { sinceMs, untilMs,
+  withEvents: true })`, **sans `side`** (`side: "buy"` écarte les lignes de
+  création ; sans `withEvents` il n'y en a aucune). Chaque création est une
+  ligne `side === Side.event`, `market.event === MarketEvent.create`,
+  `trader` à `-1` et **`market.signer`** le wallet ; le token est
+  `mintOf(batch, i)`. Ne cherchez pas le wallet dans `creation.creator` de
+  `tokenTotals`/`tokenInfo` ni dans `market.creatorFeeRecipient` : c'est le
+  destinataire des frais créateur (`creatorFeeAddress` du fournisseur),
+  souvent une adresse de programme ; `creation.signer` est le wallet qui a
+  signé. Détails : [Les créations d'un
+  wallet](#état-du-pool-frais-et-événements-withmarket-withevents).
+- **Trades d'un wallet.** `walletTrades(wallet, { sinceMs, untilMs })` : les
+  trades où il est `trader`, dans toutes les devises (testez `quoteMint`) ;
+  `side` pour un seul sens, `withMarket`, `withSignatures`, `withOrder` au
+  besoin.
+- **Trades d'un token.** `tokenTrades(mint, …)` : les lignes de ce mint
+  seulement ; `withEvents` ajoute création, migration, liquidité et frais.
+- **Volume d'un token hors SOL.** `tokenTotals(mint)` ne compte que SOL ;
+  `{ quote: "auto" }` prend SOL, ou la devise du token s'il n'a jamais
+  échangé en SOL ; `{ quote: <mint> }` en nomme une ; `quotes` liste toutes
+  ses devises. Sur une fenêtre : `ctx.compute({ range, tokens: [mint], quote:
+  "auto", groupBy: ["token"], measures: { volume: { sum: "quoteAmount" } } })`.
+- **Tokens classés par volume.** `volumeSearch({ since, until, min?, quote? })`
+  (secondes alignées sur la minute) : une seule devise par classement, SOL
+  par défaut ou un mint ; `quote: "auto"` est refusé (`invalid_quote`).
+- **Tokens cotés dans une devise** (par exemple en USDC) :
+  `volumeSearch({ since, until, quote: <mint de la devise> })` ; la lecture
+  du mint de la devise ne les rend pas.
+- **Premiers acheteurs d'un token.** `ctx.compute({ range: { since:
+  createdMs, until }, tokens: [mint], quote: "auto", where: { side: "buy" },
+  groupBy: ["token", "trader"], measures: { firstBuy: { first: "timeMs" } },
+  orderBy: ["firstBuy"], limit: 50 })` (`createdMs` de `tokenInfo`), ou
+  `tokenTrades(mint, { …, withOrder: true })` et les premiers `trader`
+  distincts des achats.
+- **Nom, offre, création d'un token** : `tokenInfo(mint)` (quelques ms).
+- **Réagir en direct** aux trades d'un wallet ou d'un token : abonnement
+  `{ kind: "trade", wallet }` ou `{ kind: "trade", mint }`.
+
 ## Programme
 
 ```ts
@@ -134,7 +193,7 @@ aucune API réseau, pas de timers (`setTimeout`), pas d'API Node, pas de DOM.
 | `ctx.data.tokenInfo(mint)`                        | même JSON que `/v1/tokens/{mint}/info` : métadonnées et création, sans volumes             |
 | `ctx.data.volumeSearch(params)`                   | pages JSON de `/v1/volume/search`, parcourues pour vous                                    |
 | `ctx.state.get/set/delete(key)`                   | petit état JSON privé du programme, conservé entre exécutions                              |
-| `ctx.storage.short` / `ctx.storage.long`          | fichiers du compte (octets, texte ou JSON), voir [Stockage](#stockage)                     |
+| `ctx.storage.short` / `.long` / `.durable`        | fichiers du compte (octets, texte ou JSON), voir [Stockage](#stockage)                     |
 | `ctx.jobs.start({ function, args, onComplete? })` | lance une fonction du programme en parallèle ; renvoie son id                              |
 | `ctx.jobs.wait(ids, { timeoutMs? })`              | attend que les travaux soient finis ; renvoie leurs [`JobResult`](#travaux-parallèles)     |
 | `ctx.jobs.result(id)`                             | où en est un travail, sans attendre                                                        |
@@ -217,6 +276,20 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 | `signatures?`                                       | `(string \| null)[]`         | seulement avec `withSignatures: true` ; `null` si non conservée            |
 | `order?`                                            | `OrderColumns`               | seulement avec `withOrder: true` : ordre réel dans la chaîne (ci-dessous)  |
 | `tx?`                                               | `TxColumns`                  | seulement avec `withTx: true` : transaction du trade et rang dans celle-ci (ci-dessous) |
+
+### Couverture et rétention
+
+`coverage` (dans chaque réponse de `tokenTotals`, chaque page de
+`volumeSearch`, chaque réponse de `ctx.compute`, et dans `read.json` d'un
+export) dit ce que la lecture a pu utiliser : `complete`, `gaps`
+(`[{fromMs, toMs, reason}]`), `retentionHorizonMs`, `beforeRetention`,
+`availableFromMs`, `sealedUntilMs`, `liveUntilMs`, `preparing`.
+L'historique est gardé un nombre entier de jours UTC : 30 par défaut
+(`live/retention_days`, plafonné à 60, `src/ingestion.rs`) ;
+`retentionHorizonMs` est un minuit UTC qui avance d'un jour chaque jour. Une
+heure avant l'horizon n'est pas complète : sans `allowPartial`, une fenêtre
+qui commence avant échoue en `partial_coverage`. La doc publique ne promet
+pas de durée fixe : lire `retentionHorizonMs`.
 
 ### Ordre réel on-chain (`withOrder`)
 
@@ -956,7 +1029,8 @@ même JSON ; sinon `local_data_missing` avec la commande). La requête compte
 dans le budget quotidien de `ctx.compute` du compte (moins ce que ses
 exécutions en cours réservent : `compute_limit` avec `retryAfterMs` de 5 s
 si ce n'est que réservé, jusqu'à minuit UTC si la journée est utilisée) et
-dans celui de l'export ; une à la fois par
+compte 1 dans la limite de débit de l'API HTTP (plus de budget
+d'export journalier) ; une à la fois par
 compte (`export_busy`), et une seule à la fois dans tout l'orchestrateur par
 défaut (`FUNRUN_EXPORT_COMPUTE_GLOBAL`, 768 MiB estimés chacune) ; à son
 échéance : `history_timeout`, le travail fait étant compté quand même.
@@ -1014,7 +1088,7 @@ Un `JobResult` vaut :
 - À `timeoutMs`, `wait` rend la main avec les statuts du moment. Attendre ne
   consomme pas de CPU mais compte dans les **60 s de durée** de l'exécution qui
   attend (seule l'attente des lectures d'historique n'y compte pas, voir
-  [Limites](#limites)).
+  [Limites](#limites-des-fonctions-hébergées)).
 - Les reprises (`ctx.jobs.continue`) sont suivies : `id` reste celui que vous
   avez reçu, le statut est celui de la dernière exécution de la chaîne.
 - 32 travaux au plus par exécution, profondeur 16. Les travaux partagent le
@@ -1290,10 +1364,10 @@ const u = await area.usage(); // usedBytes, committedBytes, reservedBytes, uncer
 
 Les mêmes objets se lisent et s'écrivent avec la clé d'API, sans WebSocket :
 une fonction range ses résultats, vous les récupérez quand vous voulez. Mêmes
-quotas et même compte que `/v1/functions/*` (il faut les fonctions activées).
-Chaque requête compte 1 dans le quota de la clé, **plus 1 par Mio entier**
-transféré (envoyé par `PUT` et reçu par `GET`, arrondi vers le bas) : un
-objet de 10 Kio coûte 1 requête, un de 5,5 Mio en coûte 6.
+espaces et même compte que `/v1/functions/*` (il faut les fonctions activées).
+Chaque requête compte **1** dans la limite de débit de l'API HTTP (voir
+[Limites de l'API HTTP](#limites-de-lapi-http)), quelle que soit sa taille
+(le supplément « 1 par Mio » n'existe plus).
 
 | Requête                                                     | Effet                                                      |
 | ----------------------------------------------------------- | ---------------------------------------------------------- |
@@ -1853,7 +1927,37 @@ manquants), `NetworkError`, `ApiError` (`status`, `code` stable, `failure`
 `error[ApiError 404 program_not_found]: program_not_found`, et sort avec le
 code 1.
 
-## Limites
+## Limites de l'API HTTP
+
+Indépendantes des limites des fonctions (section suivante). Valeurs par
+défaut, ajustables par un admin pour un compte.
+
+- **Une seule limite de débit : 30 requêtes par seconde par compte**, toutes
+  ses clés ensemble (clés révoquées ou régénérées comprises), rafale d'une
+  seconde permise ; au-delà `429 rate_limited` avec `Retry-After` en
+  secondes.
+- **Chaque requête compte 1**, y compris un export (plus de « 1 + 1 par
+  Mio »), un transfert de stockage, une attente longue (`waitMs`) ou
+  `POST executions/wait`.
+- **Aucun quota journalier** : ni de requêtes (`429 daily_quota` n'existe
+  plus), ni budget d'export journalier (`export_budget_exhausted` n'existe
+  plus).
+- Exécutions, livraisons, lectures faites par les fonctions et webhooks ne
+  sont pas des requêtes.
+- **Limites par requête**, qui restent : export d'une heure au plus par
+  réponse, heure de plus de 64 Mio refusée (`413 export_too_large`), 48 heures
+  parcourues et environ 8 s de lecture par requête avec curseur
+  (`resumeAfterHour`), une lecture d'export à la fois par compte (`429
+  export_busy`, aussi pour `totals`, `info`, `volume/search` et `compute`) ;
+  `query_work_limit` pour une page ou un appel trop coûteux ; `waitMs` ≤
+  10 000 ms et 1 à 100 ids pour `POST executions/wait` ; stockage : objet
+  ≤ 64 Mio, 4 requêtes de stockage d'un compte à la fois (`429
+  storage_busy`), transfert coupé sous 64 Kio/s après 10 s.
+  `POST compute` consomme le temps `ctx.compute` du compte (limite de
+  fonction, 1 h par jour).
+- **WebSocket** : 2 connexions par clé, 50 abonnements par connexion.
+
+## Limites des fonctions hébergées
 
 Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 `@johannc-dev/zyrk/limits` (`execLimits`, `accountLimits`, `storageLimits`).
@@ -1943,7 +2047,7 @@ replay garde sa durée maximale de
 ## Webhooks
 
 Un programme peut pousser une décision vers votre bot **tout de suite**, sans
-que le bot interroge l'API (et sans consommer ses 60 requêtes/minute) :
+que le bot interroge l'API (et hors de la limite de débit de l'API HTTP) :
 
 ```ts
 async onTrade(ctx, args) {
@@ -2228,15 +2332,14 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   telle quelle par la passerelle. Une requête parcourt au plus 48 heures
   (vides comprises) et s'arrête entre deux heures après 8 s : elle rend alors
   un curseur (`resumeAfterHour`) et le CLI continue de là.
-- **Quotas.** Une requête d'export compte dans le quota de la clé pour
-  **1 + une requête par Mio entier** de réponse (arrondi vers le bas : une
-  réponse de moins de 1 Mio coûte 1 requête, une de 3,2 Mio en coûte 4). La
+- **Limites.** Une requête d'export compte **1** dans la limite de débit de
+  l'API HTTP (30 requêtes/s par compte), quelle que soit sa taille : plus de
+  supplément par Mio, plus de quota du jour ni de budget d'export journalier
+  (`export_budget_exhausted` n'existe plus). La
   réponse est relayée au fil de l'eau ; si funrun la coupe, la connexion est
   coupée aussi (jamais un fichier tronqué qui aurait l'air complet). Une
   requête qui n'atteint pas funrun (`503 functions_unavailable`) n'est pas
-  comptée. funrun tient en plus, par compte et
-  par jour UTC, un budget d'export en octets et en temps de lecture
-  (`export_budget_exhausted`, 429, reprise après minuit UTC), une lecture à
+  comptée. Restent des limites par requête : une lecture à
   la fois par compte et quelques-unes pour tout le service (`export_busy`,
   429, le CLI réessaie). Une heure de plus de 64 Mio est refusée
   (`export_too_large`, 413 : exportez sans `--with-signatures`). La
@@ -2245,8 +2348,6 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
 
   | Réglage (funrun) | Défaut | Variable |
   | --- | --- | --- |
-  | octets exportés par compte et par jour | 4 Gio | `FUNRUN_EXPORT_DAILY_MB` |
-  | temps de lecture par compte et par jour | 30 min | `FUNRUN_EXPORT_DAILY_READ_S` |
   | lectures d'export en même temps (tous comptes) | 4 | `FUNRUN_EXPORT_GLOBAL` |
   | heures parcourues par requête | 48 | `FUNRUN_EXPORT_MAX_HOURS` |
   | taille d'une heure exportée | 64 Mio | `FUNRUN_EXPORT_MAX_MB` |
@@ -2256,9 +2357,7 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   chaque `429` de suite (1 s, 2 s, 4 s… 30 s) : au plus 12 essais et
   `maxWaitMs` (5 min) d'attente pour une même requête, puis le CLI s'arrête
   (« The server answered 429 N times in a row… ») ; chaque essai compte une
-  requête. Un quota du jour ou le budget d'export arrête l'export avec un
-  message clair (relancez plus tard : il reprend), et `--rpm` limite le
-  rythme. Un `502`/`503`/`504` ou une erreur réseau est réessayé jusqu'à 8
+  requête. `--rpm` limite le rythme. Un `502`/`503`/`504` ou une erreur réseau est réessayé jusqu'à 8
   fois, sauf `history_timeout` (une heure a pris toute une requête : le CLI
   s'arrête au lieu de répéter) ; un autre `5xx` (`500` : erreur du serveur
   pour cette requête, qui se répéterait) une fois seulement. Chaque heure est vérifiée (somme de contrôle
@@ -2301,12 +2400,10 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   (`query_work_limit`), mêmes codes, messages et `retryAfterMs` d'erreur
   (`{ error: { kind, code, message }, retryAfterMs }`, 503 pour
   `history_preparing`/`storage_busy`/`history_unavailable`, 400 sinon,
-  `query_work_limit` avec `kind: "limit"`). Accès et quotas : ceux des
+  `query_work_limit` avec `kind: "limit"`). Accès et limites : ceux des
   autres routes des fonctions (clé avec fonctions activées, sinon 403
-  `functions_disabled` ; une requête dans la limite par minute et le quota du
-  jour, sans supplément par Mio : une page fait au plus quelques centaines de
-  Kio). Côté funrun, comme une heure exportée : budget d'export du jour
-  (octets JSON et temps de lecture), une lecture à la fois par compte
+  `functions_disabled` ; une requête dans la limite de débit). Côté funrun,
+  comme une heure exportée : une lecture à la fois par compte
   (`export_busy`), mesures `exportRequests`/`exportBytes`/`exportReadMs`.
   La mesure est notée par la lecture elle-même, à sa fin : une lecture que la
   requête a abandonnée (`history_timeout`, 15 s) est comptée quand même (avant
@@ -2585,8 +2682,8 @@ de suite. Rien ne change sans le paramètre : même réponse, octet pour octet.
   celle d'avant (service ou gateway plus ancien, plafond atteint, arrêt du
   service). `waitMs=0` ne retient rien : il sert seulement à savoir si le
   service sait attendre. Une valeur qui n'est pas un entier ≥ 0 est ignorée.
-- **Quota** : une requête retenue compte pour **une** requête, comme toute
-  autre.
+- **Limite de débit** : une requête retenue compte pour **une** requête,
+  comme toute autre.
 - **Plafonds** (au-delà, la requête est traitée comme avant et répond tout
   de suite, jamais d'erreur) : gateway `FUNCTIONS_WAIT_MAX_HELD` (16, aussi
   la taille de son pool de connexions dédié) et

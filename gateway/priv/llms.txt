@@ -8,11 +8,39 @@
 > on exported history. This page is written for AI agents and developers: it
 > lists everything a client can do with hosted functions on this host.
 
-Base URL: this host (e.g. `https://zss.nathanc.dev`). Every route below is
-under `/v1/functions/`. All amounts in JSON are exact decimal **strings**;
+Base URL: this host (e.g. `https://zss.nathanc.dev`). Every HTTP route below
+is under `/v1/functions/`. All amounts in JSON are exact decimal **strings**;
 never parse them as floats when precision matters.
 
-## Access, authentication and limits
+## Contents
+
+Two separate things have limits here, and they do not depend on each other:
+
+- **The HTTP API** (your requests to this host): keys, errors and the
+  request rate limit. See sections 1 and 2.
+- **Hosted functions** (code that runs on the service): CPU, wall time,
+  memory, reads, `ctx.compute`, storage, replays. See section 5. A function
+  limit never refuses an HTTP request, and the HTTP rate limit never stops a
+  running function: executions, deliveries and webhooks are not requests.
+
+1. Access, keys and errors
+2. HTTP API limits
+3. Quick start
+4. How to… (recipes)
+5. Hosted function limits
+6. Reading history (`ctx.data`): what each read returns, and when
+7. Computing over history (`ctx.compute`)
+8. Jobs, state and programs
+9. Triggers and deliveries
+10. Replaying history to a function
+11. Storage
+12. Webhooks
+13. Run and test locally
+14. HTTP routes
+15. Live execution events (WebSocket)
+16. Health
+
+## 1. Access, keys and errors
 
 **Not every account has access today.** Hosted functions and the SDK
 `@johannc-dev/zyrk` only work for accounts on which an administrator has
@@ -27,13 +55,6 @@ access).
   On the WebSocket, pass `api_key=thk_…` as a query parameter. The SDK and
   CLI read `TH_API_URL` (this host) and `TH_API_KEY`.
 - New accounts must be approved by an administrator before keys work.
-- Default limits (an admin may change them): 60 requests/min per key;
-  10 000 requests/day **per account**, all its keys together (revoked or
-  regenerated keys included: a new key does not reset the day's count; UTC
-  day); 2 WebSocket connections per key, 50 subscriptions per connection
-  (joining `functions` takes one). Exports and storage transfers cost extra
-  requests by size (see below). Webhook deliveries and the executions of
-  your functions do not count as requests.
 - If an API key is revoked, moved to another account, or has its connection
   or subscription limits lowered, its open WebSocket connections are closed
   and the client must reconnect. If Functions access is removed, the
@@ -43,32 +64,71 @@ access).
   request would get, or `409 {"error":"key_changed"}` if the key moved to
   another account; a transfer already started is cut (connection reset,
   never a short file that looks complete).
-- Errors are JSON: `{"error":"<code>"}` (sometimes with `message`) or
-  `{"error":{"kind","code","message"}}`; test the code, not the message.
-  `kind` gives the status: `program` 400, `limit` 429, `infrastructure` 503,
-  `permission` 403.
-  - `401 invalid_key` (unknown, revoked or malformed key, or an account not
-    approved yet), `401 key_suspended` (key or account suspended).
-  - `429 rate_limited` (over the per-minute limit) and `429 daily_quota`
-    (over the day's quota) carry a `Retry-After` header in seconds (until
-    the next minute, the next UTC day). `503 auth_unavailable` (keys cannot
-    be checked right now) carries `Retry-After: 15`. Wait that long, then
-    retry.
-  - Exports and the local-data reads (`history/…`, `totals/…`, `info/…`,
-    `volume/search`) put `retryAfterMs` in the body (`null` when retrying
-    will not help, e.g. `export_too_large`).
-  - Nothing else carries a delay: `503 functions_unavailable` (the service
-    could not be reached), any `503` of kind `infrastructure`, `429
-    storage_busy`, `service_capacity` (1000 executions queued) and
-    `webhook_queue_full`: retry with exponential backoff (1 s, 2 s, 4 s … 30
-    s, with jitter). Other `429` of kind `limit` (`program_count_limit`,
-    `subscription_limit`, `price_rule_limit`…) are limits, not rate limits:
-    the same request fails again.
-- The request quotas are shown in the dashboard only. Usage of your functions
-  (CPU, reads, exports, storage) is in `GET /v1/functions/measurements`
+
+**Errors** are JSON: `{"error":"<code>"}` (sometimes with `message`) or
+`{"error":{"kind","code","message"}}`; test the code, not the message.
+`kind` gives the status: `program` 400, `limit` 429, `infrastructure` 503,
+`permission` 403.
+
+- `401 invalid_key` (unknown, revoked or malformed key, or an account not
+  approved yet), `401 key_suspended` (key or account suspended),
+  `403 functions_disabled` (no Functions access).
+- `429 rate_limited`: over the HTTP rate limit (section 2). It carries a
+  `Retry-After` header in seconds: wait that long, then retry.
+- `503 auth_unavailable` (keys cannot be checked right now) carries
+  `Retry-After: 15`: wait that long, then retry.
+- Exports and the local-data reads (`history/…`, `totals/…`, `info/…`,
+  `volume/search`, `compute`) put `retryAfterMs` in the body (`null` when
+  retrying will not help, e.g. `export_too_large`).
+- Nothing else carries a delay: `503 functions_unavailable` (the service
+  could not be reached), any `503` of kind `infrastructure`, `429
+  storage_busy`, `service_capacity` (1000 executions queued) and
+  `webhook_queue_full`: retry with exponential backoff (1 s, 2 s, 4 s … 30
+  s, with jitter). Other `429` of kind `limit` (`program_count_limit`,
+  `subscription_limit`, `price_rule_limit`…) are limits, not rate limits:
+  the same request fails again.
+
+## 2. HTTP API limits
+
+These limits apply to requests sent to this host, and only to them. They
+are independent of the hosted function limits (section 5). Defaults; an
+administrator may change them for an account.
+
+- **One rate limit: 30 requests per second per account**, all its keys
+  together (revoked or regenerated keys included: a new key does not get a
+  fresh allowance). A burst of up to one second's worth is accepted. Beyond
+  it: `429 rate_limited` with `Retry-After` (seconds).
+- **Every request counts 1**, whatever it does or weighs: an export of a
+  large hour, a storage transfer, a held read (`waitMs`) or a `POST
+  executions/wait` all count 1.
+- **No daily quota.** There is no daily request count and no daily export
+  budget.
+- Webhook deliveries, executions of your functions and their reads are not
+  requests: they never count here.
+- **Per-request limits** remain (they bound one request, not a day):
+  - exports (`history/…`): one hour per answer, an hour over 64 MiB is
+    refused (`413 export_too_large`); a request scans at most 48 hours and
+    stops after about 8 s of reading, answering a cursor (`resumeAfterHour`);
+    one export read at a time per account (`429 export_busy`, also when the
+    whole service is busy; retry after `retryAfterMs`). The same one-at-a-time
+    rule covers `totals/…`, `info/…`, `volume/search` and `compute`;
+  - `volume/search` and `totals/…`: a page or call that needs too much work
+    fails with `query_work_limit`;
+  - `POST compute` runs within one request (split long ranges) and uses the
+    account's `ctx.compute` time (section 7): that is a function limit;
+  - held reads: `waitMs` at most 10000 ms; `POST executions/wait` takes
+    1 to 100 ids;
+  - storage over HTTP: objects ≤ 64 MiB, at most 4 storage requests of an
+    account at once (`429 storage_busy`), a transfer slower than 64 KiB/s
+    after its first 10 s is cut (section 11).
+- **WebSocket**: 2 connections per key, 50 subscriptions per connection
+  (joining `functions` takes one). Messages on an open socket are not
+  requests.
+- Request limits are shown in the dashboard. Usage of your functions (CPU,
+  reads, exports, storage) is in `GET /v1/functions/measurements`
   (`zyrk measurements`).
 
-## Quick start
+## 3. Quick start
 
 A TypeScript program (SDK **0.2**) runs on the server in a V8 sandbox: no
 Node APIs, no filesystem, no network (`fetch` does not exist), no timers. It
@@ -111,179 +171,79 @@ export default defineProgram({
 
 `big` watches every token (no `mint`); `trades` follows one token.
 
-CLI: `zyrk build | deploy [--force] | run | start | wait | result | execution |
-ack | cancel | programs | inspect | executions | pause | resume | export | dev |
-measurements | webhook …` (`zyrk <command> --help`). Client in code:
-`FunctionsClient` (Promise) or `ZyrkClient` (Effect) from
+CLI: `zyrk build | deploy [--force] | delete | run | start | wait | result |
+execution | ack | cancel | programs | inspect | executions | pause | resume |
+export | dev | measurements | webhook …` (`zyrk <command> --help`). Client in
+code: `FunctionsClient` (Promise) or `ZyrkClient` (Effect) from
 `@johannc-dev/zyrk/client`, with the same operations (`deploy`, `start`,
 `run`, `wait`, `waitAll`, `result`, `replay`, `replayEmits`, storage, webhook…).
 
-## Reading history inside a function
+## 4. How to… (recipes)
 
-- **History in columns, one hour per batch**: `ctx.data.walletTrades(wallet, q)`
-  and `ctx.data.tokenTrades(mint, q)` are async iterators of `HourBatch`, with
-  `q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?, withTx?}` (window ≤ 31
-  days, includes the open live hour, `source: "live"`). A batch has `hour`,
-  `source` (`"sealed"|"live"`), `complete`, `skipped`, `length`, `addresses`
-  (dictionary of this batch) and one typed array per field: `line`, `op`,
-  `slot`, `timeMs`, `receivedMs`, `side` (0 buy, 1 sell), `protocol` (0
-  pumpfun, 1 pumpswap), `mint`/`quoteMint` (`Uint32Array` indexes into
-  `addresses`, always set), `pool`/`trader` (indexes into `addresses`, `-1`
-  = absent), `tokenRaw`/`quoteRaw` (BigUint64, exact),
-  `tokenDecimals`/`quoteDecimals`, `tokenAmount`/`quoteAmount`, `price`,
-  `priceSol`, `priceUsd`, `quotePriceUsd`, `usdValue` (provider prices,
-  unvalidated; absent = `NaN`), `signatures?`, with `withTx: true` `tx` =
-  `{id (Uint32, 0xffffffff unknown), index (Uint16), flags (TxFlag:
-  bySignature 1, byChain 2, chainIndex 4, providerIndex 8, unknown 16)}`
-  (same `id` = same transaction), and with `withOrder: true`
-  `order` = `{txIndex (Uint32, 0xffffffff unknown), eventIndex (Uint16, rank
-  of the trade's event in its transaction, 0xffff unknown), blockTimeMs
-  (chain block time, NaN unknown), flags (OrderFlag: known 1, bySignature 2,
-  ambiguous 4, amountDiffers 8, unknownNoMatch 16, unknownNotCovered 32,
-  unknownNoKey 64, notFinalized 128 = the slot has no finalized block: a phantom trade, drop it, set whether or not full order exists)}`; the batch is then sorted by
-  `(slot, txIndex, eventIndex, line, op)`: exact inside one token; between
-  tokens of a slot, on-chain only where full chain order (optional) exists,
-  else provider order, stable and deterministic (unknown last in its slot; the open hour is
-  not ordered yet; `compareChainOrder` sorts across batches). Without `allowPartial`, an
-  incomplete hour fails with `partial_coverage`. Trade id = `"hour:line:op"`
-  (`tradeId(batch, i)`), the same id as trades delivered by subscriptions.
-- **Sealed and open hours.** Trades are filed by hour. The current hour is
-  open (`source: "live"`): readable within seconds, but its rows may still
-  change when it is sealed. A few minutes after an hour ends it is sealed
-  (`source: "sealed"`): its rows are final. A trade is therefore in a sealed
-  hour between a few minutes and about an hour after it happened.
-  `coverage.sealedUntilMs` says up to where hours are sealed.
-- **On-chain order.** By default the service only checks finality: most
-  hours stay in provider order, their trades flagged `unknownNotCovered`
-  even with `withOrder`; full chain order (`known`, `txIndex`,
-  `eventIndex`) is optional and only present where enabled. `notFinalized`
-  (phantom trade) is set about a minute after the hour is sealed: never on
-  live deliveries, never on the open hour.
-- **Determinism.** Identical reads (and replays) give identical bytes. The
-  only change an hour can still get: on-chain order added to it later (its
-  trades then switch from provider to chain order, visible in
-  `order.flags` and `orderFallback`).
-- `withMarket: true` adds `batch.market`: `tokenReserve`/`quoteReserve`
-  (BigUint64, raw, pool state **after** the provider row), `virtualTokenReserve`/
-  `virtualQuoteReserve`, `poolFeeBps`/`routeFeeBps`/
-  `holderRewardsBps`, `creatorFeeRecipient`/`signer` (indexes into `addresses`),
-  `priorityFeeRaw` (lamports), `flags` (`MarketFlag`: reserves 1, virtualReserves
-  2 (both virtual sides), multiOpRow 4, chainBreak 8, chainUnchecked 16, creatorInitialBuy 32,
-  cashback 64, mayhem 128, feeWithoutToken 256, invertedPool 512: PumpSwap pool inverted on-chain, fees in tokens, a buy receives 0.30 % less than tokenRaw,
-  virtualTokenReserve 1024, virtualQuoteReserve 2048), `event` (`MarketEvent`).
-  Virtual reserves mean two different things. On pump.fun (bonding curve)
-  they are the curve's total virtual reserves, the ones its constant
-  product uses (they already include the real ones). On PumpSwap they are
-  an amount added to the real reserve: effective quote reserve =
-  `quoteReserve + virtualQuoteReserve` (in operations: `quoteReserveRaw +
-  virtualQuoteReserveRaw`). A PumpSwap trade
-  usually has one side only (pools created by pump.fun: the quote side);
-  each side is set when its own flag is (`virtualTokenReserve`,
-  `virtualQuoteReserve`), else it is 0 (in operations: `null`). Test the side
-  you need, not `virtualReserves`.
-  `withEvents: true` (implies `withMarket`) adds pool events as rows with
-  `side` 2 (`Side.event`) and `op` 65535: migrate 1 (new pool in `pool`),
-  createPool 2, add 3, remove 4, create 5, and fee distributions of the
-  token: feeHolders 6, feeShareholders 7, feeCreator 8, feeSocial 9,
-  feeOther 10 (`quoteMint` = mint paid, `quoteRaw` = total paid by the row,
-  `tokenRaw` 0, `trader` = the recipient if only one, else -1); wallet reads
-  get the tokens the wallet created (not the fees it received). Creator
-  fees collected from a creator vault name no token (`feeWithoutToken`) and
-  are in no token read. On pump.fun `quoteRaw`/`quoteAmount` excludes fees.
-  On PumpSwap it may or may not include the pool fees: compute execution
-  prices from the reserves and `poolFeeBps`.
-- Provider prices are reported, not validated execution prices. Signatures
-  may become unavailable a few hours after the trade.
-- **A wallet's creations.** Read the wallet with `withEvents: true` and no
-  `side`: each token it created (signed) is a row with `side` 2 and
-  `market.event` 5 (create), its `trader` -1 and `market.signer` the wallet,
-  with or without an initial buy. The initial buy is the buy row of the same
-  `line` (flag `creatorInitialBuy`). Without `withEvents` only that buy is
-  there (about 15 % of tokens are created without one, and most tokens
-  quoted in another token: 58 %), and `side: "buy"` leaves the creation rows
-  out.
-- **Any quote.** Tokens quoted in USDC or in another token (about a fifth of
-  the tokens traded in an hour) read like SOL-quoted ones: their trades
-  carry `quoteMint` and `quoteDecimals` (the quote's decimals). Rows sent
-  before 2026-10-29 18:15 UTC have no `quoteDecimals` from the provider:
-  they read at the decimals of a table of 2 156 quotes (same result as rows
-  carrying them); trades in a quote missing from it stay `skipped`, like
-  liquidity adds and removals: new quotes appear every hour, so about 2.6 %
-  of the operations quoted outside SOL/USDC in those hours stay skipped
-  (two October hours sampled).
-  A local export made before this version keeps them skipped until it is
-  made again.
-- **Reading a quote.** A token read returns the rows of that mint only: its
-  own trades (in its own pools and their quote) and its events. Trades of
-  tokens priced in it are in the reads of those tokens;
-  `ctx.data.volumeSearch({since, until, quote: mint})` lists them with their
-  volume in that quote. Only pump.fun and PumpSwap are covered: a quote that
-  trades on neither (tokenized stocks, most tokens launched elsewhere: a
-  quarter to 40 % of the quotes seen in an hour) has no rows, its read is
-  empty.
-- `ctx.data.tokenTotals(mint, {quote?})`: the token's volume since creation
-  in the quote: `{mint, quoteMint, quoteDecimals, quotes, cumulativeRaw,
-  buyRaw, sellRaw, buys, sells, known, asOfMs, scope, coverage, partial,
-  sinceCreation: {complete, createdMs, reason}, creation, metadata}` (raw
-  amounts are decimal strings, in units of `quoteDecimals`). Without
-  `quote`: SOL, always. `quote: "auto"`: SOL, unless the token has trades in
-  other quotes only (then its quote with the most trades). `quotes` lists every quote the token traded
-  in, `{quoteMint, buys, sells}`, most trades first. `quoteDecimals` is
-  known for SOL, USDC, any quote the token's rows give and the quote table
-  (else `null`:
-  amounts are then at 18 decimals and never complete). The sum covers
-  retained history only: it is a volume since creation only when
-  `sinceCreation.complete` is true.
-  `creation` has `timeMs`, `slot`, `signer`, `creator`, `pool`,
-  `initialBuyRaw`, and its `name`/`symbol`/`uri`, or is `null`. A call that
-  needs too much work fails with `query_work_limit`.
-- `ctx.data.tokenInfo(mint)`: `{mint, known, createdMs, creation, metadata}`,
-  no volumes, at most two rows decoded (a few ms); prefer it to `tokenTotals`
-  when volumes are not needed. `metadata` (also in `tokenTotals`) holds the
-  **latest known values**, copied from the newest row of the token reachable
-  without a scan (last row of the newest open hour, else of its last sealed
-  hour, else its `create`): `name`, `symbol`, `uri`, `supply` (token units,
-  may be fractional), `decimals`, `tokenProgram`, `mintAuthority`,
-  `freezeAuthority`, `quoteMint`, `quoteName`, `quoteSymbol`, `quoteUri`,
-  `quoteDecimals` (`null` when the row lacks them; names cut at 128/64/512 UTF-8 bytes, with
-  `namesAsOfMs`/`namesTruncated`), plus `asOfMs`, `slot`, `signature` of
-  that row and `source` (`"open"` or `"sealed"`). `null` without any row.
-  `creation` is only looked for in the token's first retained row.
-- `ctx.data.volumeSearch({since, until, min?, max?, quote?, limit?, allow_partial?})`:
-  tokens ranked by volume (buys + sells, all pools of the mint, descending,
-  then by mint), an async iterator of pages (the SDK follows the cursor).
-  `since`/`until` are Unix **seconds aligned to the minute**, range
-  `[since, until)`, ≤ 31 days. `min`/`max` are decimal amounts of the quote
-  (default SOL; `quote: <mint>` for another; `quote: "auto"` is refused with
-  `invalid_quote`: a ranking compares tokens in one quote). `limit`: items per page, 1 to
-  1000 (default 100). `allow_partial` is `false` by default: a window with a
-  coverage gap (or before the retained history) fails with
-  `partial_coverage`; pass `allow_partial: true` to rank what is there
-  (`partial: true` on the page). A page is `{items, nextCursor, quoteMint,
-  quoteDecimals, unit, scale, partial, coverage, window}` (`quoteMint`: the
-  quote counted, as in `tokenTotals`; `quoteDecimals`: 9 for SOL, 6 for USDC,
-  else `null`, amounts then at 18 decimals; `unit` is `quoteMint` and
-  `scale` the decimals of `volumeRaw`), each item `{mint, volume, buyVolume,
-  sellVolume, buys, sells, volumeRaw}` (decimal strings; `volumeRaw` at
-  `scale` decimals: 9 for SOL, 6 for USDC, 18 for another quote). A page that needs
-  more than 5 s of work (or 4096 stored blocks) fails with
-  `query_work_limit`: narrow the window. USD volumes are not available.
-- **Coverage and retention.** `coverage` says what history a read could
-  use: `complete`, `gaps` (`[{fromMs, toMs, reason}]`), `retentionHorizonMs`
-  (history before it is no longer kept; it moves forward with time),
-  `beforeRetention`, `availableFromMs`, `sealedUntilMs`, `liveUntilMs`,
-  `preparing`. You find it in each answer of `tokenTotals`, in each page of
-  `volumeSearch`, and, after `zyrk export`, in `data/reads/<id>/read.json`.
-  The service does not publish a fixed retention: read `retentionHorizonMs`.
-- Helpers: `compareChainOrder`, `OrderFlag`, `tradeId`, `tradeAt`, `addressAt`, `addressIndex`, `mintOf`,
-  `traderOf`, `sideOf`, `operationTradeId`, `isDelivery`, `isFinal`, `Side`,
-  `MarketFlag`, `MarketEvent`, `priceFactor`, `deliveryNow`,
-  `SOL_MINT`, `HOUR_MS`.
+Each recipe names the read and the parameters that make the data appear.
+Reads cover at most 31 days per call: loop over windows for longer spans,
+and remember that history before `coverage.retentionHorizonMs` is gone
+(section 6, "Coverage and retention").
 
-### Finding tokens and wallets to test with
+- **Tokens created by a wallet.** `ctx.data.walletTrades(wallet, {sinceMs,
+  untilMs, withEvents: true})`, **without `side`** (`side: "buy"` or
+  `"sell"` leaves creation rows out, and without `withEvents` there are no
+  creation rows at all). Each creation is a row with `side` 2
+  (`Side.event`) and `market.event` 5 (`MarketEvent.create`); its `trader`
+  is -1 and **`market.signer`** is the wallet. The token is `mintOf(b, i)`.
+  Do not look for the wallet in `creation.creator` of `tokenTotals` /
+  `tokenInfo`, nor in `market.creatorFeeRecipient`: those name the creator
+  fee recipient, which differs from the signer for about 17 % of
+  creations and is then almost always a program address, not a wallet;
+  `creation.signer` is the wallet that signed.
 
-Everything is reachable from a function: rank tokens with `volumeSearch`,
-read a token's traders with `tokenTrades`, then export those for local runs.
+  ```ts
+  for await (const b of ctx.data.walletTrades(wallet, { sinceMs, untilMs, withEvents: true }))
+    for (let i = 0; i < b.length; i++)
+      if (b.side[i] === Side.event && b.market!.event[i] === MarketEvent.create)
+        created.push({ mint: mintOf(b, i), timeMs: b.timeMs[i] });
+  ```
+
+  The creator's initial buy, if any, is the buy row of the same `line`
+  (flag `MarketFlag.creatorInitialBuy`). About 15 % of tokens are created
+  without one, and most tokens quoted in another token (58 %): reading only
+  buys misses them.
+- **Trades of a wallet.** `walletTrades(wallet, {sinceMs, untilMs})`: the
+  trades where the wallet is the trader, in every quote (test `quoteMint`).
+  `side: "buy"` / `"sell"` keeps one side. Add `withMarket` for reserves and
+  fees, `withSignatures` for signatures (they may be gone a few hours after
+  the trade), `withOrder` for on-chain order.
+- **Trades of a token.** `tokenTrades(mint, {sinceMs, untilMs})`: the rows of
+  that mint only (all its pools). `withEvents: true` adds its creation,
+  migration, pool creation, liquidity and fee rows.
+- **Volume of a token, in SOL or another quote.** `ctx.data.tokenTotals(mint)`
+  counts SOL trades only. `{quote: "auto"}` picks SOL, or the token's own
+  quote when it never traded in SOL; `{quote: "<mint>"}` names one. `quotes`
+  in the answer lists every quote the token traded in. For a window rather
+  than "since creation": `ctx.compute({range, tokens: [mint], quote: "auto",
+  groupBy: ["token"], measures: {volume: {sum: "quoteAmount"}}})`.
+- **Tokens ranked by volume in a window.** `ctx.data.volumeSearch({since,
+  until, min?, quote?})` (seconds, minute-aligned). One quote per ranking:
+  SOL by default, `quote: "<mint>"` for another; `quote: "auto"` is refused.
+- **Tokens traded against a given quote** (e.g. tokens priced in USDC):
+  `volumeSearch({since, until, quote: "<quote mint>"})`. A read of the quote
+  mint itself does not return them.
+- **First buyers of a token.** `ctx.compute({range: {since: createdMs, until},
+  tokens: [mint], quote: "auto", where: {side: "buy"}, groupBy: ["token", "trader"],
+  measures: {firstBuy: {first: "timeMs"}}, orderBy: ["firstBuy"],
+  limit: 50})`, with `createdMs` from `tokenInfo(mint)`; or read
+  `tokenTrades(mint, {sinceMs: createdMs, untilMs, withOrder: true})` and
+  keep the first distinct traders of buy rows (`withOrder` sorts each hour
+  in on-chain order where it is known).
+- **A token's name, supply and creation.** `ctx.data.tokenInfo(mint)` (a few
+  ms, no volumes). Its last price: `priceSol` of its last row in
+  `tokenTrades` (the open hour is included).
+- **React live to a wallet's trades or a token's trades.** A subscription
+  `{kind: "trade", wallet}` or `{kind: "trade", mint}` (section 9).
+- **Results outside a function.** `ctx.storage` objects over HTTP (section
+  11), `ctx.emit` on the WebSocket (section 15) or `ctx.webhook.send`
+  (section 12).
+- **Finding tokens and wallets to test with**:
 
 ```ts
 import { defineProgram, traderOf } from "@johannc-dev/zyrk";
@@ -308,11 +268,350 @@ export default defineProgram({
 ```
 
 `npx zyrk deploy explore explore.ts && npx zyrk run explore topTokens '{"since":1794024000,"until":1794027600}'`.
-A token's name and latest values: `ctx.data.tokenInfo(mint)`; its last price:
-`priceSol` of its last row in `tokenTrades` (the open hour is included).
-Which hours exist: `coverage` (above).
 
-## Computing over history (`ctx.compute`)
+## 5. Hosted function limits
+
+These bound what your code does on the service. They are not HTTP limits
+(section 2) and do not change with your request rate. Defaults; the service
+may tune them. The values are exported by `@johannc-dev/zyrk/limits`.
+
+**Per execution**
+
+- 10 s CPU (`cpu_limit`), history reads not included.
+- 60 s wall (`wall_limit`); time spent waiting for history reads does not
+  count (below); an execution lasts 15 minutes at most.
+- 256 MiB heap (`memory_limit`, not retried: it would reach it again).
+- History reads: 256 MiB (`read_limit`) and 30 s of read time
+  (`read_time_limit`; a read already started finishes first).
+- 10 000 host operations (`op_limit`: calls of `ctx.state`, `ctx.jobs`,
+  `ctx.subscriptions`, `ctx.storage`, `ctx.webhook`, `ctx.log`, `ctx.emit`,
+  `console`; a storage value over 4 MiB takes several).
+- 64 KiB output (result + logs + emits, `output_limit`).
+- Arguments: 32 KiB for direct calls and jobs, 128 KiB for an event delivery
+  (live or replay; 32 real trades are ~64 KB).
+- 32 children (`ctx.jobs.start`) and a nesting depth of 16
+  (`child_execution_limit`).
+- 1 GiB of storage read + written (`io_limit`), 4 `writer`s open at once
+  (`upload_limit`).
+- 32 webhook messages (section 12).
+- `ctx.compute`: 5 minutes of the service's time and 4 billion trades read
+  (`compute_limit`), per call 100 000 result rows (2 000 000 with `output`)
+  and about 768 MiB of memory (section 7).
+- `read_limit`, `op_limit`, `query_work_limit` and the `ctx.compute` errors
+  can be caught.
+
+**Wall time and history reads.** The time an execution waits for
+`walletTrades`, `tokenTrades`, `tokenTotals`, `tokenInfo`, `volumeSearch`
+and `ctx.compute` (its call and its wait for its turn) is given back to the
+60 s wall limit (in steps of about 0.2 s). Your code, `ctx.jobs.wait`, the
+other `ctx` calls (not `ctx.compute`) and `ctx.storage` still count. One
+read call gives back at most 2 minutes (a read that hangs ends up counting),
+and at most 14 minutes in all: an execution lasts 15 minutes at most, then
+`wall_limit`, or `execution_timeout` when the service stops it itself (also
+kind `limit`, not retried). `ctx.jobs.wait` returns at the latest at the
+limit known when it was called (reads made while it waits do not extend it);
+jobs not finished yet come back `queued` or `running`, as with `timeoutMs`.
+Usage is unchanged: `wallMs` is the real duration, reads included.
+
+**Per workflow** (one invocation or delivery with all its `continue` hops,
+children and `onComplete` functions): 60 s CPU, 1 GiB of history reads,
+180 s of read time, 256 attempts; then `workflow_budget_exhausted`.
+
+**Per account**
+
+- 8 executions running at once (replays use 2 of them), 1000 queued
+  (`service_capacity` beyond).
+- 2 GiB of memory shared by its executions. Near that, the one holding the
+  most memory fails with `account_memory_limit` (kind `limit`, its message
+  says how much it held; retried once, on its first attempt, and it does not
+  pause its subscription) and the others go on; past it, every running
+  execution of the account fails with `process_memory_limit` (retried). Keep
+  less data alive at once in parallel executions. Nothing to configure: the
+  service reclaims memory between executions by itself.
+- `ctx.compute`: 1 hour of the service's time a day (`compute_limit`,
+  resumes at 00:00 UTC), shared with `POST compute` (section 7).
+- 32 programs (`program_count_limit`; delete one to free a slot), 32 MiB of
+  stored code (`stored_code_limit`), bundle ≤ 1 MiB (`bundle_too_large`).
+- 64 subscriptions per program (`subscription_limit`), 8 price
+  subscriptions.
+- State: 32 MiB per program (`state_too_large`), 1 MiB per value
+  (`state_value_too_large`).
+- Storage: `short` 1 GiB (24 h), `long` 500 MiB (7 days), `durable` 50 MiB
+  (never expires); 64 MiB/s read + written, functions and HTTP together
+  (section 11).
+- Replays: 2 running at once, no daily limit; per replay 10 min of CPU,
+  8 GiB of reads, 250 000 deliveries, 10 million events, 30 minutes
+  (section 10).
+- Webhooks: 1000 messages pending, 20 deliveries/s (section 12).
+- Finished results are kept 15 min; the last 1000 execution events of the
+  account are kept.
+
+**Retries.** An execution that fails on an infrastructure error (kind
+`infrastructure`) is run again with backoff, up to 3 attempts in all. Other
+failures are final.
+
+**Sharing between accounts.** When every place of the service is taken and
+another account waits, an account that has kept its place busy for 2
+minutes without a break starts no new execution; the ones running finish
+normally, within their limits (never stopped or restarted), then the place
+goes to the account waiting. One exception, so that a parent waiting for its
+children gets them: jobs of the same workflow (its children and their
+`continue` hops) that one of its executions waits for with `ctx.jobs.wait`
+still start, but only while one of the executions already running when the
+sharing began still runs: at most one execution wall limit (pushed back by
+its read waits). After that nothing new starts until the place is given up.
+Other jobs of the account (other workflows, `onComplete`) wait. Several
+accounts waiting are served one after another; if the account waiting got
+another place or has nothing left to run, the busy account carries on as
+before. A place freed this way is kept 2 s for the account waiting:
+meanwhile a deploy or quote of another account may answer
+`sandbox_capacity` (retry). A replay keeps its 30-minute maximum in all:
+long reads do not extend it.
+
+## 6. Reading history (`ctx.data`): what each read returns, and when
+
+### Trades in columns: `walletTrades` and `tokenTrades`
+
+`ctx.data.walletTrades(wallet, q)` and `ctx.data.tokenTrades(mint, q)` are
+async iterators of `HourBatch`, one hour per batch, oldest first (break out
+of the loop to stop reading), with
+`q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?, withTx?}`.
+
+| Option | Default | Effect |
+| --- | --- | --- |
+| `sinceMs`, `untilMs` | required | window `[sinceMs, untilMs)`, ≤ 31 days, includes the open hour |
+| `side` | both | `"buy"` or `"sell"` only; also removes event rows |
+| `allowPartial` | false | accept incomplete hours (`complete: false`) instead of `partial_coverage` |
+| `withSignatures` | false | `signatures` (88 characters per trade) |
+| `withMarket` | false | `batch.market` (reserves, fees, signer, flags) |
+| `withEvents` | false | event rows (`side` 2); implies `withMarket` |
+| `withOrder` | false | `batch.order` and on-chain sort |
+| `withTx` | false | `batch.tx` (transaction of each trade); order unchanged |
+
+**What a read contains.**
+
+- A **wallet** read: the trades where the wallet is the trader, in every
+  quote; with `withEvents` and no `side`, also the tokens the wallet created
+  (signed), not the fees it received.
+- A **token** read: the rows of that mint only: its own trades (in its own
+  pools and their quote) and, with `withEvents` and no `side`, its events.
+  Trades of tokens priced in it are in the reads of those tokens;
+  `volumeSearch({…, quote: mint})` lists them with their volume in that
+  quote. Only pump.fun and PumpSwap are covered: a quote that trades on
+  neither (tokenized stocks, most tokens launched elsewhere: a quarter to
+  40 % of the quotes seen in an hour) has no rows, its read is empty.
+- Rows in **any quote** (SOL, USDC or another token: about a fifth of the
+  tokens traded in an hour are not quoted in SOL) read alike: each trade
+  carries `quoteMint` and `quoteDecimals`. Reads never filter by quote: test
+  `quoteMint` yourself.
+
+**A batch** has `hour`, `source` (`"sealed"|"live"`), `complete`, `skipped`,
+`length`, `addresses` (dictionary of this batch) and one typed array per
+field: `line`, `op`, `slot`, `timeMs`, `receivedMs`, `side` (0 buy, 1 sell,
+2 event), `protocol` (0 pumpfun, 1 pumpswap), `mint`/`quoteMint`
+(`Uint32Array` indexes into `addresses`, always set), `pool`/`trader`
+(indexes into `addresses`, `-1` = absent), `tokenRaw`/`quoteRaw`
+(BigUint64, exact), `tokenDecimals`/`quoteDecimals`,
+`tokenAmount`/`quoteAmount`, `price`, `priceSol`, `priceUsd`,
+`quotePriceUsd`, `usdValue` (provider prices, unvalidated; absent = `NaN`),
+`signatures?`. Trade id = `"hour:line:op"` (`tradeId(batch, i)`), the same
+id as trades delivered by subscriptions. Without `allowPartial`, an
+incomplete hour fails with `partial_coverage`.
+
+- Provider prices are reported, not validated execution prices. Signatures
+  may become unavailable a few hours after the trade.
+- On pump.fun `quoteRaw`/`quoteAmount` excludes fees. On PumpSwap it may or
+  may not include the pool fees: compute execution prices from the reserves
+  and `poolFeeBps`.
+
+**Sealed and open hours.** Trades are filed by hour. The current hour is
+open (`source: "live"`): readable within seconds, but its rows may still
+change when it is sealed. A few minutes after an hour ends it is sealed
+(`source: "sealed"`): its rows are final. A trade is therefore in a sealed
+hour between a few minutes and about an hour after it happened.
+`coverage.sealedUntilMs` says up to where hours are sealed.
+
+**Determinism.** Identical reads (and replays) give identical bytes. The
+only change an hour can still get: on-chain order added to it later (its
+trades then switch from provider to chain order, visible in `order.flags`
+and `orderFallback`).
+
+### Market fields (`withMarket`)
+
+`batch.market`: `tokenReserve`/`quoteReserve` (BigUint64, raw, pool state
+**after** the provider row), `virtualTokenReserve`/`virtualQuoteReserve`,
+`poolFeeBps`/`routeFeeBps`/`holderRewardsBps`, `creatorFeeRecipient`/`signer`
+(indexes into `addresses`, `-1` when absent; `signer` is the transaction
+signer), `priorityFeeRaw` (lamports), `flags` (`MarketFlag`: reserves 1,
+virtualReserves 2 (both virtual sides), multiOpRow 4, chainBreak 8,
+chainUnchecked 16, creatorInitialBuy 32, cashback 64, mayhem 128,
+feeWithoutToken 256, invertedPool 512: PumpSwap pool inverted on-chain, fees
+in tokens, a buy receives 0.30 % less than tokenRaw, virtualTokenReserve
+1024, virtualQuoteReserve 2048), `event` (`MarketEvent`, 0 for a trade).
+Without `withMarket` none of these is read or sent.
+
+Virtual reserves mean two different things. On pump.fun (bonding curve)
+they are the curve's total virtual reserves, the ones its constant product
+uses (they already include the real ones). On PumpSwap they are an amount
+added to the real reserve: effective quote reserve = `quoteReserve +
+virtualQuoteReserve` (in operations: `quoteReserveRaw +
+virtualQuoteReserveRaw`). A PumpSwap trade usually has one side only (pools
+created by pump.fun: the quote side); each side is set when its own flag is
+(`virtualTokenReserve`, `virtualQuoteReserve`), else it is 0 (in operations:
+`null`). Test the side you need, not `virtualReserves`.
+
+### Event rows (`withEvents`)
+
+`withEvents: true` (implies `withMarket`; needs no `side`) adds pool events
+as rows with `side` 2 (`Side.event`) and `op` 65535, their kind in
+`market.event`: migrate 1 (new pool in `pool`), createPool 2, add 3, remove
+4, create 5, and fee distributions of the token: feeHolders 6,
+feeShareholders 7, feeCreator 8, feeSocial 9, feeOther 10 (`quoteMint` =
+mint paid, `quoteRaw` = total paid by the row, `tokenRaw` 0, `trader` = the
+recipient if only one, else -1). Skip them (`side[i] === Side.event`) when
+you sum trades; `sideOf` throws on them.
+
+- Token reads get every event of the mint.
+- Wallet reads get the tokens the wallet created: a `create` row, `trader`
+  -1, `market.signer` the wallet, with or without an initial buy (the buy
+  row of the same `line`, flag `creatorInitialBuy`). Not the fees it
+  received.
+- Creator fees collected from a creator vault name no token
+  (`feeWithoutToken`) and are in no token read.
+- A token created in the open hour has its `create` row there, while
+  `creation` of `tokenTotals` stays `null` until that hour is sealed.
+
+### On-chain order (`withOrder`, `withTx`)
+
+`withTx: true` adds `tx` = `{id (Uint32, 0xffffffff unknown), index
+(Uint16), flags (TxFlag: bySignature 1, byChain 2, chainIndex 4,
+providerIndex 8, unknown 16)}` (same `id` = same transaction); the batch
+order does not change.
+
+`withOrder: true` adds `order` = `{txIndex (Uint32, 0xffffffff unknown),
+eventIndex (Uint16, rank of the trade's event in its transaction, 0xffff
+unknown), blockTimeMs (chain block time, NaN unknown), flags (OrderFlag:
+known 1, bySignature 2, ambiguous 4, amountDiffers 8, unknownNoMatch 16,
+unknownNotCovered 32, unknownNoKey 64, notFinalized 128)}`; the batch is then
+sorted by `(slot, txIndex, eventIndex, line, op)`: exact inside one token;
+between tokens of a slot, on-chain only where full chain order exists, else
+provider order, stable and deterministic (unknown last in its slot; the open
+hour is not ordered yet; `compareChainOrder` sorts across batches).
+
+- By default the service only checks finality: most hours stay in provider
+  order, their trades flagged `unknownNotCovered` even with `withOrder`;
+  full chain order (`known`, `txIndex`, `eventIndex`) is optional and only
+  present where enabled.
+- `notFinalized` = the slot has no finalized block: a phantom trade, drop
+  it. It is set whether or not full order exists, about a minute after the
+  hour is sealed: never on live deliveries, never on the open hour.
+
+### Quotes and old hours
+
+- Every trade has its `quoteMint` and `quoteDecimals` (the quote's
+  decimals), whatever the quote.
+- Rows sent before **2026-10-29 18:15 UTC** have no `quoteDecimals` from the
+  provider: they read at the decimals of a table of 2 156 quotes (same
+  result as rows carrying them). Still rejected (counted in `skipped`, the
+  hour `complete: false`): trades in a quote missing from that table, and
+  liquidity adds and removals of those hours. New quotes appear every hour,
+  so about 2.6 % of the operations quoted outside SOL/USDC in those hours
+  stay skipped (two October hours sampled). A local export made before this
+  rule keeps them skipped until it is made again.
+- Which quote a read counts: `walletTrades`/`tokenTrades` return every
+  quote. `tokenTotals`: SOL by default, `quote: "auto"` or a mint.
+  `volumeSearch`: SOL by default or a mint, never `"auto"`. `ctx.compute`:
+  `"SOL"` by default, a mint, `"auto"` or `"any"`.
+
+### Coverage and retention
+
+`coverage` says what history a read could use: `complete`, `gaps`
+(`[{fromMs, toMs, reason}]`), `retentionHorizonMs` (history before it is no
+longer kept), `beforeRetention`, `availableFromMs`, `sealedUntilMs`,
+`liveUntilMs`, `preparing`. You find it in each answer of `tokenTotals`, in
+each page of `volumeSearch`, in each `ctx.compute` answer and, after
+`zyrk export`, in `data/reads/<id>/read.json`.
+
+History is kept for a whole number of UTC days (30 by default, never more
+than 60): `retentionHorizonMs` is a UTC midnight that moves forward one day
+each day. Read it rather than assuming a value. A window that starts before
+it fails with `partial_coverage` unless partial results are allowed.
+
+### `tokenTotals`
+
+`ctx.data.tokenTotals(mint, {quote?})`: the token's volume since creation in
+one quote: `{mint, quoteMint, quoteDecimals, quotes, cumulativeRaw, buyRaw,
+sellRaw, buys, sells, known, asOfMs, scope, coverage, partial,
+sinceCreation: {complete, createdMs, reason}, creation, metadata}` (raw
+amounts are decimal strings, in units of `quoteDecimals`).
+
+- Quote: without `quote`, SOL, always (a token traded only in USDC then
+  shows zero). `quote: "auto"`: SOL, unless the token has trades in other
+  quotes only (then its quote with the most trades). `quote: "<mint>"`: that
+  quote. `quotes` lists every quote the token traded in, `{quoteMint, buys,
+  sells}`, most trades first.
+- `quoteDecimals` is known for SOL, USDC, any quote the token's rows give
+  and the quote table (else `null`: amounts are then at 18 decimals and
+  never complete).
+- The sum covers retained history only: it is a volume since creation only
+  when `sinceCreation.complete` is true.
+- `creation` has `timeMs`, `slot`, `signature`, `signer` (the wallet that
+  signed the creation), `creator` (the creator fee recipient, not always the
+  signer), `pool`, `initialBuyRaw`, and its `name`/`symbol`/`uri`, or is
+  `null` (creation before retention, or in the open hour).
+- A call that needs too much work fails with `query_work_limit`.
+
+### `tokenInfo`
+
+`ctx.data.tokenInfo(mint)`: `{mint, known, createdMs, creation, metadata}`,
+no volumes, at most two rows decoded (a few ms); prefer it to `tokenTotals`
+when volumes are not needed. `metadata` (also in `tokenTotals`) holds the
+**latest known values**, copied from the newest row of the token reachable
+without a scan (last row of the newest open hour, else of its last sealed
+hour, else its `create`): `name`, `symbol`, `uri`, `supply` (token units,
+may be fractional), `decimals`, `tokenProgram`, `mintAuthority`,
+`freezeAuthority`, `quoteMint`, `quoteName`, `quoteSymbol`, `quoteUri`,
+`quoteDecimals` (`null` when the row lacks them; names cut at 128/64/512
+UTF-8 bytes, with `namesAsOfMs`/`namesTruncated`), plus `asOfMs`, `slot`,
+`signature` of that row and `source` (`"open"` or `"sealed"`). `null`
+without any row. `creation` (and `createdMs`) is only looked for in the
+token's first retained row: `null` for a token created before retention.
+
+### `volumeSearch`
+
+`ctx.data.volumeSearch({since, until, min?, max?, quote?, limit?, allow_partial?})`:
+tokens ranked by volume (buys + sells, all pools of the mint, descending,
+then by mint), an async iterator of pages (the SDK follows the cursor).
+
+- `since`/`until` are Unix **seconds aligned to the minute**, range
+  `[since, until)`, ≤ 31 days.
+- `min`/`max` are decimal amounts of the quote.
+- Quote: SOL by default; `quote: <mint>` for another; `quote: "auto"` is
+  refused with `invalid_quote` (a ranking compares tokens in one quote).
+  USD volumes are not available.
+- `limit`: items per page, 1 to 1000 (default 100).
+- `allow_partial` is `false` by default: a window with a coverage gap (or
+  before the retained history) fails with `partial_coverage`; pass
+  `allow_partial: true` to rank what is there (`partial: true` on the page).
+- A page is `{items, nextCursor, quoteMint, quoteDecimals, unit, scale,
+  partial, coverage, window}` (`quoteMint`: the quote counted, as in
+  `tokenTotals`; `quoteDecimals`: 9 for SOL, 6 for USDC, else `null`, amounts
+  then at 18 decimals; `unit` is `quoteMint` and `scale` the decimals of
+  `volumeRaw`), each item `{mint, volume, buyVolume, sellVolume, buys,
+  sells, volumeRaw}` (decimal strings; `volumeRaw` at `scale` decimals: 9
+  for SOL, 6 for USDC, 18 for another quote).
+- A page that needs more than 5 s of work (or 4096 stored blocks) fails with
+  `query_work_limit`: narrow the window.
+
+### Helpers
+
+`compareChainOrder`, `OrderFlag`, `tradeId`, `tradeAt`, `addressAt`,
+`addressIndex`, `mintOf`, `traderOf`, `poolOf`, `quoteMintOf`, `sideOf`,
+`operationTradeId`, `isDelivery`, `isFinal`, `Side`, `MarketFlag`,
+`MarketEvent`, `priceFactor`, `deliveryNow`, `computeRows`, `SOL_MINT`,
+`HOUR_MS`.
+
+## 7. Computing over history (`ctx.compute`)
 
 `ctx.compute(plan)` runs an aggregate over the trades of **every token** (or
 of a list of tokens) in a window, described as data and run by the service
@@ -478,7 +777,9 @@ storage object: up to 64 MiB of JSON lines (about 250 000 rows of the copy
 trading plan above) and 2 000 000 rows, checked before anything is written
 (`compute_result_limit`: split the range); one plan per call. Answer: the summary
 (`length`, `keys`, `measures`, `coverage`, `complete`, `skipped`, `stats`)
-and `output: {area, key, rows, bytes, etag}`.
+and `output: {area, key, rows, bytes, etag}`. One `output` is written at a
+time per execution: with several at once (`Promise.all`), the next one
+starts when the previous one is written.
 
 **More use cases.**
 
@@ -512,37 +813,41 @@ await ctx.compute([5, 10, 50].map((t) => ({ range: { since: now - day, until: no
   measures: { n: { count: true, where: { quoteAmount: { gte: t } } } }, having: { n: { gte: 1 } } })));
 ```
 
-**Limits.** The service's time for `ctx.compute` is not your CPU (`cpuMs`)
-nor your read time: it is counted apart (`computeMs` in `GET measurements`).
-Per execution: 5 minutes of the service's time and 4 billion trades read
-(`compute_limit`); per account: 1 hour a day (`compute_limit`, resumes at
-00:00 UTC, `retryAfterMs` until then). An execution reserves its share (at
-most 5 minutes) at its first `ctx.compute` call, until it ends; executions
-that never call it reserve nothing. When what is left of the day is only
-reserved by the account's other executions computing now, the error is
-still `compute_limit` but its message says so and `retryAfterMs` is 5000:
-retry after a few seconds (the share comes back as soon as one of them
-ends; calls made before `retryAfterMs` get the same error at once, and each
-ask after a refusal counts as a context operation). `POST /v1/functions/compute` answers the same (HTTP 429). One
-call: 100 000 result rows (2 000 000 with `output`, `compute_result_limit`,
-checked before the rows are built), about 768 MiB of memory (estimated:
-hours being read, groups, distinct values, rows of the result;
-`compute_memory_limit`: group less finely, narrow the range, or filter
-more): a day grouped by `[trader, token]` (4 M groups) does not fit. The
-calls of one sandbox process (your account's executions there) run one at a
-time, on a few cores. The wall time of a call, and the time it waits for
-its turn behind another call, are given back to the 60 s wall limit like
-history read waits: at most 2 minutes each, at most 14 minutes in all with
-the read waits (an execution lasts 15 minutes at most). So one call longer
-than about 3 minutes (2 given back plus the 60 s) stops in `wall_limit`
-even with service time left: split the range into several calls. The result's
-size counts in the history read limit (256 MiB) unless written to storage.
-A call is stopped with its execution (wall time, cancellation). All these
-can be caught. About 3 s of the service's time per day of every token (a
-whole day of trades): 30 days take about a minute and a half of it, within
-the 5 minutes of one execution. One `output` is written at a time per
-execution: with several at once (`Promise.all`), the next one starts when
-the previous one is written.
+**Limits of `ctx.compute`** (function limits, section 5). The service's time
+for `ctx.compute` is not your CPU (`cpuMs`) nor your read time: it is
+counted apart (`computeMs` in `GET measurements`).
+
+- Per execution: 5 minutes of the service's time and 4 billion trades read
+  (`compute_limit`). Per account: 1 hour a day (`compute_limit`, resumes at
+  00:00 UTC, `retryAfterMs` until then).
+- An execution reserves its share (at most 5 minutes) at its first
+  `ctx.compute` call, until it ends; executions that never call it reserve
+  nothing. When what is left of the day is only reserved by the account's
+  other executions computing now, the error is still `compute_limit` but
+  its message says so and `retryAfterMs` is 5000: retry after a few seconds
+  (the share comes back as soon as one of them ends; calls made before
+  `retryAfterMs` get the same error at once, and each ask after a refusal
+  counts as a context operation). `POST /v1/functions/compute` answers the
+  same (HTTP 429).
+- One call: 100 000 result rows (2 000 000 with `output`,
+  `compute_result_limit`, checked before the rows are built), about 768 MiB
+  of memory (estimated: hours being read, groups, distinct values, rows of
+  the result; `compute_memory_limit`: group less finely, narrow the range,
+  or filter more): a day grouped by `[trader, token]` (4 M groups) does not
+  fit. The result's size counts in the history read limit (256 MiB) unless
+  written to storage.
+- The calls of one sandbox process (your account's executions there) run one
+  at a time, on a few cores. The wall time of a call, and the time it waits
+  for its turn behind another call, are given back to the 60 s wall limit
+  like history read waits: at most 2 minutes each, at most 14 minutes in all
+  with the read waits. So one call longer than about 3 minutes (2 given back
+  plus the 60 s) stops in `wall_limit` even with service time left: split
+  the range into several calls.
+- A call is stopped with its execution (wall time, cancellation). All these
+  can be caught.
+- About 3 s of the service's time per day of every token (a whole day of
+  trades): 30 days take about a minute and a half of it, within the 5
+  minutes of one execution.
 
 **Locally.** `zyrk export --compute '<plan or [plans]>' --out data` saves
 the service's answer for that plan (`POST /v1/functions/compute`
@@ -550,7 +855,7 @@ the service's answer for that plan (`POST /v1/functions/compute`
 resolved then); `zyrk dev` answers `ctx.compute` with it (the same plan,
 same JSON) and throws `local_data_missing` with the command otherwise.
 
-## Jobs, state, limits
+## 8. Jobs, state and programs
 
 - Parallel work: `ctx.jobs.start({function, args, onComplete?})` → id, then
   `ctx.jobs.wait(ids, {timeoutMs?})` → `[{id, status, result | error}]` in id
@@ -558,9 +863,6 @@ same JSON) and throws `local_data_missing` with the command otherwise.
   `ctx.jobs.continue(args)`. A retried parent gets the same children back.
 - `ctx.state.get/set/delete`, `ctx.subscriptions.set/remove`, `ctx.invoke`,
   `ctx.emit`, `ctx.log`.
-- An execution that fails on an infrastructure error (kind
-  `infrastructure`) is run again with backoff, up to 3 attempts in all.
-  Other failures are final.
 - **State migration.** `stateVersion` (default 0) names the shape of the
   program's state. Deploying a different `stateVersion` needs `migration:
   "<function>"` in `defineProgram`, else `migration_required`. At deploy,
@@ -574,90 +876,24 @@ same JSON) and throws `local_data_missing` with the command otherwise.
   under the old `stateVersion` fails with `state_version_changed` when it
   ends. Two deploys of one program at once: `deployment_in_progress` (also
   for a replay started during a deploy).
-- Deleting a program (`zyrk delete <prog>`, asks first, `--yes` in scripts;
-  `client.delete(prog)`; `DELETE programs/{prog}`) removes, at once: every
-  version, its `ctx.state` (and its replays' state), its subscriptions, its
-  executions (queued and running ones are cancelled, and the call returns
-  once they have stopped; nothing they would still write is kept), its
-  replays (running ones stop), the `requestId`s of its launches and its
-  events on the account stream. Kept: `ctx.storage` (it belongs to the
-  account), the account's usage (`GET measurements`) and webhook messages
-  already queued by `ctx.webhook.send` (delivered as usual). Answer: `200
-  {deleted: true, program, removed: {versions, stateKeys, subscriptions,
-  executions, cancelledExecutions, replays, cancelledReplays,
+- **Deleting a program** (`zyrk delete <prog>`, asks first, `--yes` in
+  scripts; `client.delete(prog)`; `DELETE programs/{prog}`) removes, at once:
+  every version, its `ctx.state` (and its replays' state), its
+  subscriptions, its executions (queued and running ones are cancelled, and
+  the call returns once they have stopped; nothing they would still write is
+  kept), its replays (running ones stop), the `requestId`s of its launches
+  and its events on the account stream. Kept: `ctx.storage` (it belongs to
+  the account), the account's usage (`GET measurements`) and webhook
+  messages already queued by `ctx.webhook.send` (delivered as usual).
+  Answer: `200 {deleted: true, program, removed: {versions, stateKeys,
+  subscriptions, executions, cancelledExecutions, replays, cancelledReplays,
   streamEvents}}`; `404 program_not_found` when there is no such program,
   also on a retry after it succeeded (treat it as done). The program slot is
   free at once, and deploying the same name again starts fresh (empty state,
   no executions, subscriptions from now). There is no rename: deploy under
   the new name, then delete the old one (its state does not follow).
 
-Limits (defaults; the service may tune them):
-
-- Per execution: 10 s CPU (`cpu_limit`), 60 s wall (`wall_limit`; time
-  spent waiting for history reads, `ctx.data.*`, does not count, see below),
-  256 MiB heap (`memory_limit`); history reads 256 MiB (`read_limit`) and 30 s of
-  read time (`read_time_limit`); 10 000 host operations (`op_limit`: calls
-  of `ctx.state`, `ctx.jobs`, `ctx.subscriptions`, `ctx.storage`,
-  `ctx.webhook`, `ctx.log`, `ctx.emit`, `console`; a storage value over
-  4 MiB takes several); 64 KiB output (result + logs + emits,
-  `output_limit`); arguments 32 KiB for direct calls and jobs, 128 KiB for
-  an event delivery (live or replay; 32 real trades are ~64 KB); 32
-  children (`ctx.jobs.start`) and a nesting depth of 16
-  (`child_execution_limit`); 1 GiB of storage read + written (`io_limit`).
-  `read_limit`, `op_limit` and `query_work_limit` can be caught.
-- Wall time and history reads: the time an execution waits for
-  `walletTrades`, `tokenTrades`, `tokenTotals`, `tokenInfo`,
-  `volumeSearch` and `ctx.compute` (its call and its wait for its turn) is
-  given back to the 60 s wall limit (in steps of about 0.2 s). Your code,
-  `ctx.jobs.wait`, the other `ctx` calls (not `ctx.compute`) and
-  `ctx.storage` still count. One read call gives back at most 2 minutes (a read that
-  hangs ends up counting), and at most 14 minutes in all: an execution
-  lasts 15 minutes at most, then `wall_limit`, or `execution_timeout` when
-  the service stops it itself (also kind `limit`, not retried).
-  `ctx.jobs.wait` returns at the latest at the limit known when it was
-  called (reads made while it waits do not extend it); jobs not finished
-  yet come back `queued` or `running`, as with `timeoutMs`. Usage is
-  unchanged: `wallMs` is the real duration, reads included. The read limits
-  above (256 MiB, 30 s of read time; per workflow 1 GiB, 180 s) still apply.
-- Sharing: when every place of the service is taken and another account
-  waits, an account that has kept its place busy for 2 minutes without a
-  break starts no new execution; the ones running finish normally, within
-  their limits (never stopped or restarted), then the place goes to the
-  account waiting. One exception, so that a parent waiting for its children
-  gets them: jobs of the same workflow (its children and their `continue`
-  hops) that one of its executions waits for with `ctx.jobs.wait` still
-  start, but only while one of the executions already running when the
-  sharing began still runs: at most one execution wall limit (pushed back
-  by its read waits). After that nothing new starts until the place is
-  given up. Other jobs of the account (other workflows, `onComplete`) wait.
-  Several accounts waiting are served one after another; if the account
-  waiting got another place or has nothing left to run, the busy account
-  carries on as before. A place freed this way is kept 2 s for the account
-  waiting: meanwhile a deploy or quote of another account may answer
-  `sandbox_capacity` (retry). A replay keeps its 30-minute maximum in all: long
-  reads do not extend it.
-- Per workflow (one invocation or delivery with all its `continue` hops,
-  children and `onComplete` functions): 60 s CPU, 1 GiB of history reads,
-  180 s of read time, 256 attempts; then `workflow_budget_exhausted`.
-- Per account: the executions share 2 GiB of memory. Near that, the one
-  holding the most memory fails with `account_memory_limit` (kind `limit`,
-  its message says how much it held; retried once, on its first attempt,
-  and it does not pause its subscription) and the others go on; past it,
-  every running execution of the account fails with `process_memory_limit`
-  (retried). An execution over its own 256 MiB heap fails with
-  `memory_limit` (not retried: it would reach it again). Keep less data
-  alive at once in parallel executions. Nothing to configure: the service
-  reclaims memory between executions by itself.
-- Per account: 8 executions running at once, 1000 queued
-  (`service_capacity` beyond); 32 programs (`program_count_limit`; delete
-  one to free a slot), 32 MiB
-  of stored code (`stored_code_limit`), bundle ≤ 1 MiB (`bundle_too_large`);
-  64 subscriptions per program (`subscription_limit`), 8 price
-  subscriptions; state 32 MiB per program (`state_too_large`), 1 MiB per
-  value (`state_value_too_large`). Finished results are kept 15 min; the
-  last 1000 execution events of the account are kept.
-
-## Triggers and deliveries
+## 9. Triggers and deliveries
 
 - Triggers: `{kind:"trade", mint?, wallet?}`, `{kind:"volume", thresholdRaw, mint?, quote?, windowMs?}`,
   `{kind:"priceVariation", mode, factor, durationMs, mint?}`,
@@ -682,9 +918,10 @@ Limits (defaults; the service may tune them):
 - A delivery that fails for good with any error that is not an
   infrastructure one (an uncaught exception, but also a limit such as
   `cpu_limit` or `read_limit`; not `account_memory_limit`) pauses its
-  subscription (`zyrk inspect` shows it). Infrastructure errors are retried (up to 3 attempts in all) and do
-  not pause it. Redeploying resumes the subscriptions the program declares;
-  `ctx.subscriptions.set` of the same name resumes one it added.
+  subscription (`zyrk inspect` shows it). Infrastructure errors are retried
+  (up to 3 attempts in all) and do not pause it. Redeploying resumes the
+  subscriptions the program declares; `ctx.subscriptions.set` of the same
+  name resumes one it added.
 - The function receives a delivery (`isDelivery(args)`): `{kind: "events",
   subscription, events: [...], replay?}`, at most 32 events. Events:
   `{kind:"trade", operation}`, `{kind:"volume", operation, windowMs?,
@@ -757,29 +994,174 @@ Limits (defaults; the service may tune them):
 - Time inside a handler: `deliveryNow(delivery)` (the simulated clock in a
   replay, else now).
 
-## Run and test locally
+## 10. Replaying history to a function
+
+Send past events to a function **in exactly the live delivery format**, so the
+same code runs in tests and live:
+
+```text
+POST /v1/functions/programs/{p}/replay
+{"subscription":{"function":"onTrades","trigger":{"kind":"trade","mint":"<MINT>"}},
+ "sinceMs":1794024000000,"untilMs":1794027600000,"speed":"max"}
+→ 202 {"id":"…","status":"running","progress":{…},…}
+GET  /v1/functions/replays/{id}              status, progress (fraction, simulatedMs), usage
+GET  /v1/functions/replays/{id}/emits        live feed: emits and results (?after_seq=N, frees ≤ N)
+GET  /v1/functions/replays/{id}/executions   executions still queued or running (ctx.jobs mode)
+POST /v1/functions/replays/{id}/cancel
+```
+
+In code: `ctx.subscriptions.replay({subscription, sinceMs, untilMs, mints?, batchSize?, keepStorage?})`;
+from the client: `client.replay(program, request)`, `client.replayEmits(id, afterSeq)`.
+
+- Results come live, nothing is stored for 24 h: read `/emits?after_seq=N`
+  while the replay runs, passing the last `seq` you got. Items, in order:
+  `{seq, kind: "emitted", executionId, data, …}` (a `ctx.emit`) and
+  `{seq, kind: "execution", execution: {id, status, result, error, logs, …}}`
+  (each delivery's final record, after its emits). Reading after N frees
+  1..N. What waits is bounded (16 MiB per replay, 32 MiB per account): the
+  replay then pauses, and fails with `replay_feed_full` if nothing is read
+  for 2 min. A finished replay's unread items stay 15 min. Only the replay
+  record (status, progress, usage, error) is kept (24 h).
+- A replay runs 30 minutes at most, waits included (`replay_duration_limit`):
+  split long windows.
+- Scope: the trigger's `mint`; or `mints` (1..100 tokens, merged in one
+  order); or neither = every token (window ≤ 1 h). Window ≤ 24 h, in the past,
+  sealed hours only. `priceVariation` ≤ 6 h and named tokens only; `interval`
+  ticks on the simulated clock.
+- Order: hour by hour, real on-chain order inside an hour; pool events after
+  the trades of their line. Unknown chain position: provider order and
+  `orderFallback: true` on the event.
+- Deliveries as live: ≤ 32 events (`interval`: one tick each), one at a time,
+  replay-local `publishSeq`, or up to `batchSize` events (optional, 1..1000,
+  not for `interval`; argument, output and op limits × ⌈batchSize/32⌉,
+  CPU/wall/memory unchanged; live never sends more than 32; event arguments
+  128 KiB × ⌈batchSize/32⌉), `gap` events (`history_gap`, `retention`,
+  `not_sealed`, with `fromMs`/`toMs`), plus `replay: {id, delivery, clockMs,
+  sinceMs, untilMs, simulated: true}`. Use `deliveryNow(delivery)` for the
+  time (simulated clock, never goes back); `Date.now()` stays real.
+  `ctx.data.*` reads today's history, not the state at the simulated time:
+  bound reads with `untilMs: replay.clockMs`. `signalEligible` is always
+  true; since-creation volume is known only for tokens created inside the
+  window.
+- Isolation: no webhook, no execution events (WebSocket or
+  `/v1/functions/events`); `ctx.state` is a private copy that starts empty;
+  `ctx.storage` (all areas) is the replay's own space, empty at start, never
+  the account's objects, counted in the account's `short` quota (1 GiB)
+  while it runs and deleted at the end. To keep it: `keepStorage: {to:
+  "long"|"durable", from?: area (default: to), keys?: [≤1000 keys]}` copies
+  it at the end of a successful replay, within the target area's quota
+  (refused as a whole: record `keptStorage: {copied: false, error}`; else
+  `{copied: true, objects, bytes}`). `ctx.subscriptions.*` fails with
+  `replay_isolated`. A delivery that fails for good stops the replay
+  (`delivery_failed`).
+- Each delivery is still a normal execution (fresh context, same limits,
+  retries), run by the replay itself: state, emits and results are kept in
+  memory and handed over in batches (at most 1 s late on `/emits` and
+  `progress`). Execution ids are derived from the replay. A delivery that
+  calls `ctx.jobs.start`/`wait`/`result` restarts as a queued job (its emits
+  dropped, `ctx.storage` writes before the call happen twice) and the replay
+  goes on that way, slower.
+- Replay jobs (and their children) see only that replay's executions and
+  share 2 of the account's 8 execution slots. `cancel` → `cancelling` (slot
+  kept) until the replay really stops, then `cancelled`.
+- Limits per account: 2 running at once, no daily limit; per replay 10 min
+  of CPU, 8 GiB of reads, 250 000 deliveries, 10 million events; 3 replays at
+  once on the service; CPU and reads count in `/v1/functions/measurements`.
+- Speed (measured on real hours, history already prepared): ~15 000 events/s
+  with live's 32-event batches (an hour of every token in ~1 min with an empty
+  function, ~2 min with a copy-trading bot), ~22 000/s with `batchSize: 1000`.
+  An hour never replayed before first waits for the service to prepare it
+  (~2 min for every token).
+- When to use `batchSize`: long replays or many tokens where speed matters,
+  with a function that handles each event quickly and independently. Up to
+  ~2× faster than default batches (every token × 1 h, copy-trading function:
+  108 s → 53 s with `batchSize: 1000`). Trade-off: CPU (10 s), wall (60 s)
+  and memory per delivery stay live's, so a heavy function keeps smaller
+  batches. Decisions are identical whatever the batch size (same events,
+  order and state; only the split into deliveries changes).
+
+## 11. Storage
+
+- Files of the account, shared by all its programs, in three areas:
+  `ctx.storage.short` (1 GiB, each object expires 24 h
+  after its last write), `ctx.storage.long` (500 MiB, 7 days) and
+  `ctx.storage.durable` (50 MiB, never expires: `expiresAt` is `null`); reads
+  do not extend expiry: rewrite an object to keep it.
+- API: `put(key, body, {contentType, metadata, ifAbsent, ifMatch})`,
+  `get(key, {offset?, length?})` → `{body, contentType, metadata, size,
+  expiresAt, etag} | null`, `head`, `delete`, `list(prefix, {maxObjects,
+  after})` → `[{key, size, contentType, lastModified}]` with `.cursor` /
+  `.truncated`, `usage()`; helpers `getJSON`/`putJSON`, `getText`,
+  `writer(key)`. `get(key, {length: 0})` reads nothing (head only).
+  `ifMatch: etag` on `put`/`delete` writes only if the object did not change
+  (atomic). Writes are immediate and kept even if the execution fails.
+- Sizes: keys 1–512 bytes UTF-8; objects ≤ 64 MiB, each counting at least
+  4 KiB + key + metadata, ≤ 100 000 per area.
+- Limits: per execution 1 GiB of storage read + written (`io_limit`) and 4
+  `writer`s open at once (`upload_limit`); per account 64 MiB/s read +
+  written, functions and HTTP together (beyond, calls wait up to 5 s, then
+  `storage_rate_limited`).
+- Errors (`e.code`): `quota_exceeded` (area full), `too_large`,
+  `invalid_request`, `blocked_type` (executables, HTML, scripts),
+  `already_exists` (`ifAbsent`), `precondition_failed` (`ifMatch`),
+  `value_changed` (the object was rewritten while a large `get` read it:
+  read it again), `io_limit` (the execution read + wrote 1 GiB),
+  `upload_limit` (more than 4 `writer`s open at once in one execution),
+  `unavailable`, `storage_rate_limited`; over HTTP also `not_found` (404, no
+  object with that key) and `storage_busy`. The error type also lists
+  `forbidden`, which the service does not return today.
+- The same objects over HTTP with the API key (no WebSocket needed):
+  `GET|HEAD|PUT|DELETE /v1/functions/storage/{short|long|durable}/{key}`
+  (`If-Match` → 412 if changed, `Range`, `If-None-Match`, `x-meta-*`
+  headers, `x-expires-at`; `PUT` needs `content-length` ≤ 64 MiB),
+  `GET /v1/functions/storage/{area}?prefix=&cursor=&limit=` → `{objects,
+  cursor}`, `GET /v1/functions/storage/usage`. Each storage request counts
+  1 in the HTTP rate limit, whatever its size. At most 4 storage requests of
+  an account at once (429 `storage_busy`), and a transfer slower than
+  64 KiB/s after its first 10 s is cut; key segments `.`, `..` or empty are
+  refused (400).
+
+## 12. Webhooks
+
+Push to your bot, no polling, outside the HTTP rate limit:
+`await ctx.webhook.send(payload)` (JSON ≤ 16 KiB, counted in the 64 KiB
+output, 32 per execution) queues it at once → `{id, seq}`.
+
+- Configure with `PUT /v1/functions/webhook {url: "https://…", events?:
+  ["failed","limit","cpu_limit"…]}` (first call returns the secret),
+  `GET`/`DELETE /v1/functions/webhook`, `POST /v1/functions/webhook/rotate`
+  (old secret valid 24 h more; a second rotation within that time needs
+  `{"force": true}`), `POST /v1/functions/webhook/test`,
+  `GET /v1/functions/webhook/deliveries?limit=` (1–100, default 50) (CLI:
+  `zyrk webhook set|get|test|deliveries|rotate|delete`). URL: https, a host
+  name (no IP literal), port 443 (default) or 8443 only; private/internal
+  addresses are refused.
+- Each POST has `x-zyrk-signature: t=<unix>,v1=<hex>` = HMAC-SHA256(secret,
+  t + "." + raw body), `x-zyrk-id`, `x-zyrk-seq`; body `{id, seq, type,
+  createdAt, executionId, attempt, index, data}`. Verify with
+  `verifyWebhook(secret, headers, rawBody, {toleranceSec: 300})` from
+  `@johannc-dev/zyrk/webhook`.
+- Dedup on `id` (at least once); `seq` +1 per account, never restarts (a gap
+  = a message given up); messages never queued (full queue) take no `seq`
+  and count in `dropped`; ordered per account (next waits for 2xx or
+  give-up); retries on timeout (5 s), 408, 429, 5xx with backoff for 24 h
+  counted from when the message heads its queue; 3xx/4xx fail at once.
+  `send(payload, {onFull: "drop"})` drops instead of failing when the queue
+  is full (`{dropped: true}`).
+- Limits: 20 deliveries/s per account and 50/s per destination host; 5 s for
+  DNS + connect + send + answer; 1000 messages pending.
+- Delivery errors: `timeout`, `connect_error`, `dns_error`,
+  `blocked_address`, `invalid_url`, `redirect`, `rate_limited`. A disabled
+  webhook keeps its queue (nothing is given up meanwhile; the 24 h restart
+  when it is enabled again). `DELETE` removes the configuration and the
+  queue, the delivery log stays readable. Errors: `webhook_not_configured`,
+  `webhook_queue_full` (1000 pending), `webhook_limit`,
+  `webhook_payload_too_large`.
+
+## 13. Run and test locally
 
 Same `ctx`, on exported history: export once, then iterate without the
-service. Export reads at most one hour per request from
-`GET /v1/functions/history/{token|wallet}/{key}?since_ms&until_ms&side&with_signatures&with_market&with_events&with_order&with_tx&allow_partial&after_hour`
-(binary `application/vnd.zyrk.hour`: `"ZXH1"`, meta length as a
-little-endian u32, meta JSON
-`{format:"zyrk-hour/2", coverage, batch: null|{hour, zstdBytes}, resumeAfterHour, done}`,
-then the hour file, zstd with checksum). A request scans at most 48 hours
-and answers a cursor (`resumeAfterHour`) when it stops early. Costs 1 + 1
-per whole MiB (rounded down) in the key quota; a cut transfer closes the
-connection (never a short body that looks complete). Per account and UTC
-day, exports may send 4 GiB and use 30 min of read time (429
-`export_budget_exhausted`, `retryAfterMs` = until 00:00 UTC); one read at a
-time per account (429 `export_busy`); 64 MiB per hour (413
-`export_too_large`); usage in `measurements` (`exportBytes`,
-`exportReadMs`, `exportRequests`). Reruns resume, and re-download hours
-that were open or not sealed (`--refresh`: all).
-`--totals` and `--volume-search` read `GET /v1/functions/totals/{mint}[?quote=]`,
-`GET /v1/functions/info/{mint}` and `GET /v1/functions/volume/search?…` (the
-parameters of `volumeSearch`, one page per request): the JSON a deployed
-function's call returns, with the same checks and errors; 1 request each,
-same daily export budget and one read at a time per account.
+service.
 
 ```sh
 npx zyrk export --token <mint> --since 2026-11-01 --until 2026-11-08 --with-market --with-order --with-tx -o data/
@@ -793,6 +1175,24 @@ npx zyrk dev prog.ts - --data data/ --replay trades --since 2026-11-01 --until 2
 (`prog.ts` is the quick-start program, its `MINT` set to the exported
 token; `trades` is its token subscription.)
 
+**The export routes.** History comes one hour per request from
+`GET /v1/functions/history/{token|wallet}/{key}?since_ms&until_ms&side&with_signatures&with_market&with_events&with_order&with_tx&allow_partial&after_hour`
+(binary `application/vnd.zyrk.hour`: `"ZXH1"`, meta length as a
+little-endian u32, meta JSON
+`{format:"zyrk-hour/2", coverage, batch: null|{hour, zstdBytes}, resumeAfterHour, done}`,
+then the hour file, zstd with checksum). A request scans at most 48 hours
+and answers a cursor (`resumeAfterHour`) when it stops early. A cut transfer
+closes the connection (never a short body that looks complete). `--totals`
+and `--volume-search` read `GET /v1/functions/totals/{mint}[?quote=]`,
+`GET /v1/functions/info/{mint}` and `GET /v1/functions/volume/search?…` (the
+parameters of `volumeSearch`, one page per request): the JSON a deployed
+function's call returns, with the same checks and errors. Each request
+counts 1 in the HTTP rate limit; per-request limits (64 MiB per hour, one
+read at a time per account) are in section 2. Usage is in `measurements`
+(`exportBytes`, `exportReadMs`, `exportRequests`).
+
+- Reruns resume, and re-download hours that were open or not sealed
+  (`--refresh`: all).
 - A local read needs an export of the same scope (`--token`/`--wallet`),
   options (`--side`, `--with-*`) and a window that contains it, else
   `local_data_missing`. `tokenTotals`/`tokenInfo` need `--totals <mint>`
@@ -819,10 +1219,11 @@ token; `trades` is its token subscription.)
   → `{runs, state, emits, progress, keptStorage?}` (with `onFeed(item)` the
   service's feed items arrive as they come and nothing is kept; without it,
   over 16 MiB → `replay_feed_full`; own storage space as the service's),
-  deliveries as the service's replays (32 events or `batchSize`, `replay` field, gaps,
-  `orderFallback`, isolated state that starts empty). A local replay needs a
-  trigger with a `mint` (or a `wallet` for `trade`) whose history was
-  exported (side any); replay market-wide triggers on the service.
+  deliveries as the service's replays (32 events or `batchSize`, `replay`
+  field, gaps, `orderFallback`, isolated state that starts empty). A local
+  replay needs a trigger with a `mint` (or a `wallet` for `trade`) whose
+  history was exported (side any); replay market-wide triggers on the
+  service.
 - Identical to the service: the sandbox bootstrap, batches byte for byte when
   the read uses the exported window and options, read errors,
   state/jobs/subscriptions/output/op limits, `ctx.storage`,
@@ -831,85 +1232,17 @@ token; `trades` is its token subscription.)
   `tokenInfo` and `volumeSearch` answer the JSON the service returned at
   export time; with an export made before `--totals` also saved the token
   info, `tokenInfo` is derived from the totals (`createdMs` =
-  `sinceCreation.createdMs`). Different: CPU and memory
-  only measured roughly (warnings, nothing preempted), narrower windows
-  re-cut edge hours (dictionary indexes may differ), data frozen at export,
-  no retries, no `priceVariation` replay; replayed operations lack `prices`,
-  `usdValue`, `finality`, `provenance`, `market`. Corrupt files:
-  `local_data_corrupt`.
+  `sinceCreation.createdMs`).
+- Different: CPU and memory only measured roughly (warnings, nothing
+  preempted), narrower windows re-cut edge hours (dictionary indexes may
+  differ), data frozen at export, no retries, no `priceVariation` replay;
+  replayed operations lack `prices`, `usdValue`, `finality`, `provenance`,
+  `market`. Corrupt files: `local_data_corrupt`.
 
-## Webhooks
-
-Push to your bot, no polling, outside the 60 req/min:
-`await ctx.webhook.send(payload)` (JSON ≤ 16 KiB, counted in the 64 KiB
-output, 32 per execution) queues it at once → `{id, seq}`. Configure with
-`PUT /v1/functions/webhook {url: "https://…", events?: ["failed","limit","cpu_limit"…]}`
-(first call returns the secret), `GET`/`DELETE /v1/functions/webhook`,
-`POST /v1/functions/webhook/rotate` (old secret valid 24 h more; a second
-rotation within that time needs `{"force": true}`), https URL with a host
-name (no IP literal) on port 443 (default) or 8443 only,
-`POST /v1/functions/webhook/test`, `GET /v1/functions/webhook/deliveries?limit=`
-(1–100, default 50) (CLI: `zyrk webhook set|get|test|deliveries|rotate|delete`). Each POST has
-`x-zyrk-signature: t=<unix>,v1=<hex>` = HMAC-SHA256(secret, t + "." + raw body),
-`x-zyrk-id`, `x-zyrk-seq`; body `{id, seq, type, createdAt, executionId,
-attempt, index, data}`. Verify with `verifyWebhook(secret, headers, rawBody,
-{toleranceSec: 300})` from `@johannc-dev/zyrk/webhook`. Dedup on `id`
-(at least once); `seq` +1 per account, never restarts (a gap = a message
-given up); messages never queued (full queue) take no `seq` and count in
-`dropped`; ordered per account (next waits for 2xx or give-up); retries on
-timeout (5 s), 408, 429, 5xx with backoff for 24 h counted from when the
-message heads its queue; 3xx/4xx fail at once. `send(payload, {onFull:
-"drop"})` drops instead of failing when the queue is full (`{dropped: true}`). Private/internal
-addresses are refused; https on port 443 or 8443 only; 20 deliveries/s per
-account and 50/s per destination host; 5 s for DNS + connect + send +
-answer. Delivery errors: `timeout`, `connect_error`, `dns_error`,
-`blocked_address`, `invalid_url`, `redirect`, `rate_limited`. A disabled
-webhook keeps its queue (nothing is given up meanwhile; the 24 h restart
-when it is enabled again). `DELETE` removes the configuration and the
-queue, the delivery log stays readable. Errors: `webhook_not_configured`,
-`webhook_queue_full` (1000 pending), `webhook_limit`, `webhook_payload_too_large`.
-
-## Storage
-
-- Files of the account: `ctx.storage.short` (1 GiB, each object expires 24 h
-  after its last write), `ctx.storage.long` (500 MiB, 7 days) and
-  `ctx.storage.durable` (50 MiB, never expires: `expiresAt` is `null`); reads
-  do not extend expiry. `put(key, body, {contentType, metadata,
-  ifAbsent})`, `get(key, {offset?, length?})` → `{body, contentType,
-  metadata, size, expiresAt, etag} | null`, `head`, `delete`,
-  `list(prefix, {maxObjects, after})` → `[{key, size, contentType,
-  lastModified}]` with `.cursor` / `.truncated`, `usage()`; helpers `getJSON`/`putJSON`, `getText`,
-  `writer(key)`. Keys 1–512 bytes UTF-8; objects ≤ 64 MiB, each counting at least
-  4 KiB + key + metadata, ≤ 100 000 per area. `get(key, {length: 0})` reads
-  nothing (head only). `ifMatch: etag` on
-  `put`/`delete` writes only if the object did not change (atomic). Writes are immediate and kept even if the
-  execution fails.
-- Errors (`e.code`): `quota_exceeded` (area full), `too_large`,
-  `invalid_request`, `blocked_type` (executables, HTML, scripts),
-  `already_exists` (`ifAbsent`), `precondition_failed` (`ifMatch`),
-  `value_changed` (the object was rewritten while a large `get` read it:
-  read it again), `io_limit` (the execution read + wrote 1 GiB),
-  `upload_limit` (more than 4 `writer`s open at once in one execution),
-  `unavailable`, `storage_rate_limited` (an account reads + writes its
-  storage at 64 MiB/s, functions and HTTP together; beyond, calls wait up
-  to 5 s); over HTTP also `not_found` (404, no object with that key) and
-  `storage_busy`. The error type also lists `forbidden`, which the service
-  does not return today.
-- The same objects over HTTP with the API key (no WebSocket needed):
-  `GET|HEAD|PUT|DELETE /v1/functions/storage/{short|long|durable}/{key}`
-  (`If-Match` → 412 if changed, `Range`,
-  `If-None-Match`, `x-meta-*` headers, `x-expires-at`; `PUT` needs
-  `content-length` ≤ 64 MiB), `GET /v1/functions/storage/{area}?prefix=&cursor=&limit=`
-  → `{objects, cursor}`, `GET /v1/functions/storage/usage`. At most 4 storage
-  requests of an account at once (429 `storage_busy`), and a transfer slower
-  than 64 KiB/s after its first 10 s is cut. Each storage request costs 1 + 1
-  per whole MiB sent or received (rounded down); key segments `.`, `..` or
-  empty are refused (400).
-
-## HTTP routes
+## 14. HTTP routes
 
 All under `/v1/functions/`, JSON in and out (the SDK client and CLI call them
-for you):
+for you). Every request counts 1 in the HTTP rate limit (section 2).
 
 | Route | Purpose |
 | --- | --- |
@@ -917,7 +1250,7 @@ for you):
 | `GET programs` | programs of the account (`name`, `version`, `stateVersion`, `paused`) |
 | `GET programs/{prog}` | one program: manifest, subscriptions, `stateBytes` |
 | `POST programs/{prog}/pause` `{paused}` | suspend or resume its deliveries (`zyrk pause`/`resume`) |
-| `DELETE programs/{prog}` | delete it and everything bound to it (`zyrk delete`, see above) → `200 {deleted, program, removed}` |
+| `DELETE programs/{prog}` | delete it and everything bound to it (`zyrk delete`, section 8) → `200 {deleted, program, removed}` |
 | `POST programs/{prog}/invoke` `{function, args, requestId, onComplete?}` | start an execution → `202 {id, …}` |
 | `GET programs/{prog}/executions` | its recent executions (summaries) |
 | `GET executions/{id}[?waitMs=N]` | full record: `status`, `result`, `error`, `logs`, usage |
@@ -926,26 +1259,27 @@ for you):
 | `POST executions/{id}/cancel` | cancel |
 | `GET events?after_seq=N` | execution events of the account (the WebSocket's, polled) |
 | `GET measurements` | daily usage of the account |
-| `POST programs/{prog}/replay` | start a replay (below) |
+| `POST programs/{prog}/replay` | start a replay (section 10) |
 | `GET programs/{prog}/replays` | replays of a program |
 | `GET replays` | replays of the account |
 | `GET replays/{id}` | one replay: status, progress, usage |
 | `GET replays/{id}/emits?after_seq=N` | its live feed |
 | `GET replays/{id}/executions?after=N` | its executions still queued or running |
 | `POST replays/{id}/cancel` | cancel a replay |
-| `GET history/{token\|wallet}/{key}` | history export for local runs (above) |
-| `GET totals/{mint}[?quote=]` | `tokenTotals` JSON for local runs (above) |
-| `GET info/{mint}` | `tokenInfo` JSON for local runs (above) |
-| `GET volume/search?…` | one `volumeSearch` page for local runs (above) |
-| `POST compute` `{plan}` | the answer of `ctx.compute(plan)` for local runs (above) |
-| `GET\|HEAD\|PUT\|DELETE storage/{area}/{key}`, `GET storage/{area}`, `GET storage/usage` | storage (above) |
-| `PUT webhook`, `GET webhook`, `DELETE webhook`, `POST webhook/rotate`, `POST webhook/test`, `GET webhook/deliveries` | webhook (above) |
+| `GET history/{token\|wallet}/{key}` | history export for local runs (section 13) |
+| `GET totals/{mint}[?quote=]` | `tokenTotals` JSON for local runs (section 13) |
+| `GET info/{mint}` | `tokenInfo` JSON for local runs (section 13) |
+| `GET volume/search?…` | one `volumeSearch` page for local runs (section 13) |
+| `POST compute` `{plan}` | the answer of `ctx.compute(plan)` for local runs (section 7) |
+| `GET\|HEAD\|PUT\|DELETE storage/{area}/{key}`, `GET storage/{area}`, `GET storage/usage` | storage (section 11) |
+| `PUT webhook`, `GET webhook`, `DELETE webhook`, `POST webhook/rotate`, `POST webhook/test`, `GET webhook/deliveries` | webhook (section 12) |
 
 - `requestId` (1–128 bytes) makes invocations idempotent: the same id
-  returns the same execution (`request_expired` once that record is gone). Execution status: `queued`, `running`,
-  `succeeded`, `failed`, `cancelled`, `expired`, `acknowledged`, or
-  `continued` (follow `nextExecutionId`; the SDK's `result`/`wait` do).
-  Finished results are kept 15 min; `ack` frees them earlier.
+  returns the same execution (`request_expired` once that record is gone).
+  Execution status: `queued`, `running`, `succeeded`, `failed`, `cancelled`,
+  `expired`, `acknowledged`, or `continued` (follow `nextExecutionId`; the
+  SDK's `result`/`wait` do). Finished results are kept 15 min; `ack` frees
+  them earlier.
 - Held reads: `GET executions/{id}?waitMs=N` answers as soon as the
   execution is final or `continued`, else after N ms (N above 10000 is
   treated as 10000; a value that is not a number gives an ordinary read,
@@ -955,13 +1289,13 @@ for you):
   without the header. `POST executions/wait` `{ids (1-100), waitMs}` →
   `{executions, waited}`: answers when any of them still queued or running
   settles (unknown ids come as `{id, error: "execution_not_found"}`). One
-  request of the quota each. The SDK's `wait`/`waitAll`/`run` use held
+  request of the rate limit each. The SDK's `wait`/`waitAll`/`run` use held
   reads automatically when the server supports them; with `pollMs` they
   poll.
 - Logs (`ctx.log`) are in the execution record (`zyrk execution <id>`); emits
   (`ctx.emit`) and status changes are execution events.
 
-## Live execution events (WebSocket)
+## 15. Live execution events (WebSocket)
 
 ```
 wss://zss.nathanc.dev/v1/stream/websocket?api_key=thk_…&vsn=2.0.0
@@ -976,6 +1310,7 @@ resume after event N. The join's reply names the key's account
 account), and `{"reason": "functions_unavailable"}` for a temporary or
 technical problem (`after_seq` is not a non-negative integer, the
 connection's 50 subscriptions are taken, the service cannot be reached).
+Limits: 2 connections per key, 50 subscriptions per connection.
 
 | Receive | Payload |
 | --- | --- |
@@ -1032,88 +1367,6 @@ connection's 50 subscriptions are taken, the service cannot be reached).
   `GET /v1/functions/events?after_seq=N` → `{items, headSeq, resumeAfter, gap}`
   (50 at a time).
 
-## Replaying history to a function
-
-Send past events to a function **in exactly the live delivery format**, so the
-same code runs in tests and live:
-
-```text
-POST /v1/functions/programs/{p}/replay
-{"subscription":{"function":"onTrades","trigger":{"kind":"trade","mint":"<MINT>"}},
- "sinceMs":1794024000000,"untilMs":1794027600000,"speed":"max"}
-→ 202 {"id":"…","status":"running","progress":{…},…}
-GET  /v1/functions/replays/{id}              status, progress (fraction, simulatedMs), usage
-GET  /v1/functions/replays/{id}/emits        live feed: emits and results (?after_seq=N, frees ≤ N)
-GET  /v1/functions/replays/{id}/executions   executions still queued or running (ctx.jobs mode)
-POST /v1/functions/replays/{id}/cancel
-```
-
-In code: `ctx.subscriptions.replay({subscription, sinceMs, untilMs, mints?, batchSize?, keepStorage?})`;
-from the client: `client.replay(program, request)`, `client.replayEmits(id, afterSeq)`.
-- Results come live, nothing is stored for 24 h: read `/emits?after_seq=N`
-  while the replay runs, passing the last `seq` you got. Items, in order:
-  `{seq, kind: "emitted", executionId, data, …}` (a `ctx.emit`) and
-  `{seq, kind: "execution", execution: {id, status, result, error, logs, …}}`
-  (each delivery's final record, after its emits). Reading after N frees
-  1..N. What waits is bounded (16 MiB per replay, 32 MiB per account): the
-  replay then pauses, and fails with `replay_feed_full` if nothing is read
-  for 2 min. A finished replay's unread items stay 15 min. Only the replay
-  record (status, progress, usage, error) is kept (24 h).
-- A replay runs 30 minutes at most, waits included (`replay_duration_limit`):
-  split long windows.
-- Scope: the trigger's `mint`; or `mints` (1..100 tokens, merged in one
-  order); or neither = every token (window ≤ 1 h). Window ≤ 24 h, in the past,
-  sealed hours only. `priceVariation` ≤ 6 h and named tokens only; `interval` ticks on the
-  simulated clock.
-- Order: hour by hour, real on-chain order inside an hour; pool events after
-  the trades of their line. Unknown chain position: provider order and
-  `orderFallback: true` on the event.
-- Deliveries as live: ≤ 32 events (`interval`: one tick each), one at a time, replay-local `publishSeq`,
-  or up to `batchSize` events (optional, 1..1000, not for `interval`; argument,
-  output and op limits × ⌈batchSize/32⌉, CPU/wall/memory unchanged; live never
-  sends more than 32; event arguments 128 KiB × ⌈batchSize/32⌉),
-  `gap` events (`history_gap`, `retention`, `not_sealed`, with `fromMs`/`toMs`),
-  plus `replay: {id, delivery, clockMs, sinceMs, untilMs, simulated: true}`.
-  Use `deliveryNow(delivery)` for the time (simulated clock, never goes
-  back); `Date.now()` stays real. `ctx.data.*` reads today's history, not the
-  state at the simulated time: bound reads with `untilMs: replay.clockMs`. `signalEligible` is always true; since-creation volume is known
-  only for tokens created inside the window.
-- Isolation: no webhook, no execution events (WebSocket or `/v1/functions/events`); `ctx.state` is a
-  private copy that starts empty; `ctx.storage` (all areas) is the replay's
-  own space, empty at start, never the account's objects, counted in the
-  account's `short` quota (1 GiB) while it runs and deleted at the end. To
-  keep it: `keepStorage: {to: "long"|"durable", from?: area (default: to),
-  keys?: [≤1000 keys]}` copies it at the end of a successful replay, within
-  the target area's quota (refused as a whole: record `keptStorage:
-  {copied: false, error}`; else `{copied: true, objects, bytes}`).
-  `ctx.subscriptions.*` fails with `replay_isolated`. A delivery that fails for good stops the replay
-  (`delivery_failed`).
-- Each delivery is still a normal execution (fresh context, same limits,
-  retries), run by the replay itself: state, emits and results are kept in
-  memory and handed over in batches (at most 1 s late on `/emits` and
-  `progress`). Execution ids are derived from the replay. A delivery that calls
-  `ctx.jobs.start`/`wait`/`result` restarts as a queued job (its emits dropped,
-  `ctx.storage` writes before the call happen twice) and the replay goes on
-  that way, slower.
-- Replay jobs (and their children) see only that replay's executions and
-  share 2 of the account's 8 execution slots. `cancel` → `cancelling` (slot
-  kept) until the replay really stops, then `cancelled`.
-- Quotas per account: 2 running at once, no daily limit; per replay 10 min of
-  CPU, 8 GiB of reads, 250 000 deliveries, 10 million events; 3 replays at
-  once on the service; CPU and reads count in `/v1/functions/measurements`.
-- Speed (measured on real hours, history already prepared): ~15 000 events/s
-  with live's 32-event batches (an hour of every token in ~1 min with an empty
-  function, ~2 min with a copy-trading bot), ~22 000/s with `batchSize: 1000`.
-  An hour never replayed before first waits for the service to prepare it
-  (~2 min for every token).
-- When to use `batchSize`: long replays or many tokens where speed matters,
-  with a function that handles each event quickly and independently. Up to
-  ~2× faster than default batches (every token × 1 h, copy-trading function:
-  108 s → 53 s with `batchSize: 1000`). Trade-off: CPU (10 s), wall (60 s)
-  and memory per delivery stay live's, so a heavy function keeps smaller
-  batches. Decisions are identical whatever the batch size (same events,
-  order and state; only the split into deliveries changes).
-
-## Health
+## 16. Health
 
 `GET /health/live`, `GET /health/ready` (no key needed).

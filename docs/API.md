@@ -3,6 +3,16 @@
 Base : `https://<PHX_HOST>`. Authentification : `Authorization: Bearer thk_…` (ou
 `x-api-key`). Erreurs JSON `{"error": code}`. `429` et `503` portent `Retry-After` côté gateway.
 
+**Limites de l'API HTTP** (toutes les routes `/v1/…`, données et fonctions,
+indépendantes des limites des fonctions hébergées) : une seule limite de
+débit, **30 requêtes par seconde par compte** (toutes ses clés), rafale
+d'une seconde permise, au-delà `429 rate_limited` avec `Retry-After` en
+secondes ; chaque requête compte 1 ; **aucun quota journalier** (plus de
+`429 daily_quota`). Restent les limites par requête décrites ci-dessous
+(`limit` ≤ 1000, fenêtre ≤ 31 jours, `query_work_limit`…) et celles du
+WebSocket (2 connexions par clé, 50 abonnements par connexion). Détails :
+[GUIDE.md](GUIDE.md#limites-de-lapi-http).
+
 Les données proviennent de THP2 et de PumpAPI. L'API ne vérifie plus chaque
 opération par RPC et ne promet plus un ordre canonique de chaîne. Les archives
 PumpAPI sont retenues comme source après leur publication ; les événements
@@ -45,9 +55,12 @@ dernière seconde manque (`until` au plus 2 s après `liveUntilMs`), sinon 30
 le wallet est `trader`, sans déduplication par token.
 
 Les créations de tokens ne sont pas des opérations : l'API HTTP ne les rend
-pas (l'achat initial du créateur, lui, est un achat). Les fonctions les lisent
-avec `walletTrades(wallet, { withEvents: true })` (voir
-[FUNCTIONS.md](FUNCTIONS.md)). Les opérations d'un token coté hors SOL (USDC
+pas (l'achat initial du créateur, lui, est un achat, et 15 % des tokens n'en
+ont pas). Les fonctions les lisent avec `walletTrades(wallet, { withEvents:
+true })` **sans `side`** : une ligne `side` 2, `market.event` 5 (`create`),
+`market.signer` = le wallet (voir [FUNCTIONS.md](FUNCTIONS.md#comment-faire)).
+Dans `creation` de `/totals` et `/info`, `signer` est ce wallet et `creator`
+le destinataire des frais créateur (`creatorFeeAddress`), qui peut différer. Les opérations d'un token coté hors SOL (USDC
 ou un autre token) sont rendues comme les autres, à `quote.decimals` (pour
 les lignes d'avant le 29 octobre 2026 18 h 15 UTC, qui n'ont pas
 `quoteDecimals`, celles d'une table de 2 156 devises ; une devise absente
