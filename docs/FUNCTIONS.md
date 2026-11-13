@@ -520,7 +520,13 @@ donne **les tokens que ce wallet a créés**, avec ou sans achat initial.
 et `market.signer` le wallet. L'achat initial est la ligne d'achat de la même
 `line` (bit `creatorInitialBuy`). Sans `withEvents`, seul cet achat est là, et
 15 % des tokens sont créés sans achat initial (45 359 créations sur 24 heures
-locales, 6 842 sans achat) : ils n'apparaissent alors pas du tout ; avec
+locales, 6 842 sans achat) : ils n'apparaissent alors pas du tout. C'est la
+majorité des tokens cotés dans un autre token : 118 de leurs 203 créations de
+l'heure 12 h du 7 novembre sont sans achat initial (58 %, contre 25 sur 300
+en SOL), toutes signées par le créateur (qui fait aussi l'achat initial
+quand il y en a un) ; avec `withEvents`, la lecture du créateur les rend
+toutes (150 sur 150 vérifiées scellées, 100 sur 100 dans l'heure ouverte,
+index partagé et instantané). Avec
 `side: "buy"`, les lignes de création sont écartées. Vérifié sur une copie
 locale de 24 heures réelles (index des jours construit) : pour 220 créateurs
 (dont ceux qui ont le plus de créations, jusqu'à 717), la lecture de wallet
@@ -533,12 +539,52 @@ la lecture de ce compte ne rend pas la création.
 
 **Tokens cotés hors SOL.** Un token dont le pool est coté en USDC ou dans un
 autre token se lit comme les autres : ses trades portent `quoteMint` et
-`quoteDecimals` (celles du fournisseur, présentes sur toutes ces lignes).
+`quoteDecimals` (celles du fournisseur, présentes sur ces lignes depuis le
+29 octobre 2026 à 18 h 15 UTC).
 Mesuré sur trois heures locales : 22 à 23 % des tokens échangés dans l'heure
 n'ont aucun trade en SOL (1 111 sur 5 053, 1 879 sur 8 318, 1 331 sur 6 433),
 et au moins 7,8 % des lignes de trade sur 24 heures (1,65 million sur 21,1
 millions, comptées sur les 25 devises les plus actives de chaque heure) sont
 cotées hors SOL ; leurs opérations rejetées : 37 sur 1,69 million.
+
+**Heures d'avant le 29 octobre 18 h 15 UTC.** Le fournisseur n'envoyait pas
+`quoteDecimals` avant cet instant (archives et direct, aucune ligne cotée
+hors SOL/USDC n'en a : 0 sur 39 583 dans l'heure du 18 octobre 15 h ; la
+première ligne qui en a est de 1793297731896). Ces lignes sont lues aux
+décimales d'une table de 2 012 devises tirée des données du fournisseur
+(`quoteDecimals` des lignes récentes et `decimals` des lignes de la devise
+elle-même, toutes concordantes ; ZEC `A7bdi…` 8, SPCX et TTWO 6, PUMP 6) :
+le résultat est celui des mêmes lignes avec `quoteDecimals`, partout (lectures
+hébergées, HTTP, totaux, replays, export local ; un export local fait avant
+cette version garde ses trades rejetés tant qu'il n'est pas refait). Une ligne qui porte
+`quoteDecimals` garde les siennes. Une devise absente de la table garde ses
+trades rejetés (`skipped`, `normalizationSkipped`) : mesuré sur trois heures
+d'archive (18, 24 et 28 octobre), 96 opérations rejetées sur 108 111 au lieu
+de toutes (les autres rejets sont des ajouts et retraits de liquidité, comme
+en SOL). Les décimales ne se déduisent ni de la fin du mint (deux mints
+`…pump` ont 9 décimales) ni des chiffres écrits dans les montants. Avant
+cette version, tous ces trades étaient rejetés : seules les lignes de frais
+restaient, et sans `allowPartial` la lecture échouait (`partial_coverage`).
+
+**Lire une devise.** Une lecture de token (`tokenTrades`, totaux, HTTP) rend
+les lignes de ce mint seulement : ses propres trades, dans ses propres pools
+et dans leur devise, et ses événements (frais versés à ses détenteurs
+compris). Les trades des tokens cotés dans ce token n'y sont jamais : ils sont
+dans la lecture de chacun de ces tokens (`quoteMint` = cette devise), et
+`volumeSearch({since, until, quote: <mint>})` les liste avec leur volume dans
+cette devise. Seuls pump.fun et PumpSwap sont collectés : une devise qui ne
+s'échange sur aucun des deux (actions tokenisées `Xs…`, la plupart des tokens
+créés ailleurs) n'a aucune ligne, sa lecture est vide (ni trade ni frais).
+Mesuré sur les 24 heures locales (6–7 novembre) : 614 des 1 516 devises hors
+SOL/USDC des 12 premières heures (40 %) et 220 des 960 des 12 dernières (23 %)
+sont dans ce cas ; leurs tokens portent la moitié des lignes cotées hors SOL
+(227 806 sur 456 980, 12 dernières heures). Pour les autres devises, la
+lecture rend leurs trades : comparées aux blocs, les lectures de 6 560
+tokens cotés hors SOL (4 heures, index v1 ; 1 200 en index v2) rendent
+exactement leurs trades et leurs événements ; les 1 677 371 lignes cotées
+hors SOL/USDC des 24 heures portent toutes `quoteDecimals`, et sur les 12
+premières heures aucun de leurs trades n'est rejeté (seuls 86 ajouts et
+retraits de liquidité le sont, comme en SOL).
 
 **Distributions de frais** (lignes `distributeFees` du fournisseur, 12 500 à
 26 000 par heure sur les 24 heures locales) : `feeHolders` (6, frais versés
@@ -591,7 +637,8 @@ toutes celles du token (`[{quoteMint, buys, sells}]`, sur les heures retenues
 et ouvertes, le plus de trades d'abord) et `quoteDecimals` les décimales de
 `cumulativeRaw`, `buyRaw` et `sellRaw` : 9 pour SOL, 6 pour USDC, sinon
 `quoteDecimals` de la ligne `create` du token ou de sa dernière ligne quand
-elles sont dans cette devise. Sans elles (`null`), les montants restent à 18
+elles sont dans cette devise, sinon celles de la table des devises (lignes
+d'avant le 29 octobre, voir « Tokens cotés hors SOL »). Sans elles (`null`), les montants restent à 18
 décimales et `sinceCreation.complete` est `false`. Avant cette version, une
 devise autre que SOL/USDC était toujours à 18 décimales et jamais complète, et
 un token coté hors SOL lu sans `quote` rendait 0 trade sans dire dans quelle
@@ -643,8 +690,9 @@ récente qu'on atteint sans parcours (`null` si aucune) :
 - `name`, `symbol`, `uri` : les blocs ne les gardent pas ; pour une heure
   scellée ils viennent de `tokens.t2` (voir « Noms des tokens » plus haut),
   avec `namesAsOfMs` et `namesTruncated`. `quoteDecimals` : celles de la
-  ligne (le fournisseur les donne pour toute devise sauf SOL), sinon 9 pour
-  SOL et 6 pour USDC, sinon `null`. `quoteName/Symbol/Uri` n'existent
+  ligne (le fournisseur les donne pour toute devise sauf SOL depuis le 29
+  octobre 2026), sinon 9 pour SOL et 6 pour USDC, sinon celles de la table
+  des devises, sinon `null`. `quoteName/Symbol/Uri` n'existent
   que pour certaines devises.
 - `supply` : valeur du fournisseur en unités du token (peut être décimale).
 

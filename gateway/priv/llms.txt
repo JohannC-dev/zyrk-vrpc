@@ -242,11 +242,26 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   `market.event` 5 (create), its `trader` -1 and `market.signer` the wallet,
   with or without an initial buy. The initial buy is the buy row of the same
   `line` (flag `creatorInitialBuy`). Without `withEvents` only that buy is
-  there (about 15 % of tokens are created without one), and `side: "buy"`
-  leaves the creation rows out.
+  there (about 15 % of tokens are created without one, and most tokens
+  quoted in another token: 58 %), and `side: "buy"` leaves the creation rows
+  out.
 - **Any quote.** Tokens quoted in USDC or in another token (about a fifth of
   the tokens traded in an hour) read like SOL-quoted ones: their trades
-  carry `quoteMint` and `quoteDecimals` (the quote's decimals).
+  carry `quoteMint` and `quoteDecimals` (the quote's decimals). Rows sent
+  before 2026-10-29 18:15 UTC have no `quoteDecimals` from the provider:
+  they read at the decimals of a table of 2 012 quotes (same result as rows
+  carrying them); trades in a quote missing from it stay `skipped`, like
+  liquidity adds and removals (a few dozen operations per hour sampled).
+  A local export made before this version keeps them skipped until it is
+  made again.
+- **Reading a quote.** A token read returns the rows of that mint only: its
+  own trades (in its own pools and their quote) and its events. Trades of
+  tokens priced in it are in the reads of those tokens;
+  `ctx.data.volumeSearch({since, until, quote: mint})` lists them with their
+  volume in that quote. Only pump.fun and PumpSwap are covered: a quote that
+  trades on neither (tokenized stocks, most tokens launched elsewhere: a
+  quarter to 40 % of the quotes seen in an hour) has no rows, its read is
+  empty.
 - `ctx.data.tokenTotals(mint, {quote?})`: the token's volume since creation
   in the quote: `{mint, quoteMint, quoteDecimals, quotes, cumulativeRaw,
   buyRaw, sellRaw, buys, sells, known, asOfMs, scope, coverage, partial,
@@ -255,7 +270,8 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   `quote`: SOL, always. `quote: "auto"`: SOL, unless the token has trades in
   other quotes only (then its quote with the most trades). `quotes` lists every quote the token traded
   in, `{quoteMint, buys, sells}`, most trades first. `quoteDecimals` is
-  known for SOL, USDC and any quote the token's rows give (else `null`:
+  known for SOL, USDC, any quote the token's rows give and the quote table
+  (else `null`:
   amounts are then at 18 decimals and never complete). The sum covers
   retained history only: it is a volume since creation only when
   `sinceCreation.complete` is true.

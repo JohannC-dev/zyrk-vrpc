@@ -1092,7 +1092,19 @@ fn plan_hours(s: &Store, (since, until): (i64, i64), reader: Reader) -> Result<V
                     if !p.stats.none_in((since, until)) {
                         return None;
                     }
-                    let listed = match (reader, p.stats.norm_skips) {
+                    // An hour sealed with rows sent before
+                    // `QUOTE_DECIMALS_SINCE_MS` may have counted trades that
+                    // `ops::archived_quote_decimals` now reads: its count is
+                    // trusted only when 0 (reads reject no more than then).
+                    let norm_skips = p
+                        .stats
+                        .norm_skips
+                        // One hour of margin: an hour's file can hold late
+                        // rows stamped before its start.
+                        .filter(|n| {
+                            *n == 0 || (hour - 1) * HOUR > super::ops::QUOTE_DECIMALS_SINCE_MS
+                        });
+                    let listed = match (reader, norm_skips) {
                         (Reader::Events { all: true }, n) => n,
                         (_, Some(0)) => Some(0),
                         _ => None,

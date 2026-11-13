@@ -823,3 +823,412 @@ fn pumpswap_virtual_reserves_keep_each_side() -> Result<()> {
     }
     Ok(())
 }
+
+/// Rows of tokens quoted in a memecoin, shaped like the provider's (pump.fun
+/// curves quoted in a token, 2026-11-07): `child` quoted in `quote` (itself a
+/// token traded on PumpSwap in `pump_token`), created without an initial buy
+/// as most such tokens are; a second token of the dev created with one;
+/// fees to the holders of `child` paid in `quote`, and to those of `quote`.
+fn memecoin_rows(hour: i64) -> Vec<Value> {
+    let (b, d) = (bot(), dev());
+    let (child, child2, quote, pump_token) = (
+        address("mint", 20),
+        address("mint", 21),
+        address("quote", 1),
+        address("quote", 2),
+    );
+    let in_quote = |mint: &str, q: &str| json!({"mint": mint, "quoteMint": q, "quoteDecimals": 6, "quoteSymbol": "Q", "quoteSupply": n("955610763.700864")});
+    let with = |mut r: Value, extra: Value| {
+        for (k, v) in extra.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        r
+    };
+    let fee = |line: u64, mint: &str, fee_mint: &str| {
+        json!({"_archiveLine": line, "action": "distributeFees", "type": "holders", "pool": "pump",
+            "mint": mint, "feeMint": fee_mint, "block": 400_000_000 + line,
+            "timestamp": hour * H + line as i64 * 1000, "txSigner": address("keeper", 0),
+            "recipients": {address("holder", 1): {"amount": n("280.379237")}, address("holder", 2): {"amount": n("3.963575")}}})
+    };
+    vec![
+        with(
+            row(
+                hour,
+                1,
+                "create",
+                "pump",
+                &address("curve", 20),
+                &[],
+                ("1000000000.0", "0.0"),
+                json!({"initialBuy": n("0.0")}),
+            ),
+            in_quote(&child, &quote),
+        ),
+        with(
+            row(
+                hour,
+                2,
+                "buy",
+                "pump",
+                &address("curve", 20),
+                &[("buy", &b, "42571483.582006", "99331.399805")],
+                ("957428516.417994", "99331.399805"),
+                json!({}),
+            ),
+            in_quote(&child, &quote),
+        ),
+        with(
+            row(
+                hour,
+                3,
+                "create",
+                "pump",
+                &address("curve", 21),
+                &[("buy", &d, "91940820.090286", "187631.177946")],
+                ("701159179.909714", "187631.177946"),
+                json!({"initialBuy": n("91940820.090286")}),
+            ),
+            in_quote(&child2, &quote),
+        ),
+        with(
+            row(
+                hour,
+                4,
+                "sell",
+                "pump-amm",
+                &address("amm", 1),
+                &[("sell", &b, "5000.0", "12.5")],
+                ("206899500.0", "85.59"),
+                json!({}),
+            ),
+            in_quote(&quote, &pump_token),
+        ),
+        fee(5, &child, &quote),
+        fee(6, &quote, &pump_token),
+    ]
+}
+
+/// A token quoted in a memecoin, the memecoin itself and the creations of
+/// their dev read like SOL-quoted ones, sealed and in the open hour (shared
+/// index and snapshot): trades and fee rows, creation rows with and without
+/// initial buy. A token read gives the rows of its own mint only: the trades
+/// of `child` (quoted in `quote`) are not in the read of `quote`.
+#[test]
+fn memecoin_quoted_tokens_and_their_creations_read_in_every_hour() -> Result<()> {
+    let hours: BTreeMap<i64, Vec<Value>> = [(H0, memecoin_rows(H0))].into();
+    let built = build(&hours, 4, 64)?;
+    let dir = built.dir.path();
+    let rows: Vec<Value> = memecoin_rows(OPEN)
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| live(r, i as u64 + 1))
+        .collect();
+    append(dir, OPEN, &rows)?;
+    set_rx(dir, OPEN * H + 3_000_000)?;
+    let open = Arc::new(OpenHours::new());
+    open.tick(dir, now_ms())?;
+    let snap = tempfile::tempdir()?;
+    let mut publisher = history_columns::snapshot::Publisher::new(dir, snap.path())?;
+    publisher.tick(now_ms())?;
+    let (child, child2, quote) = (
+        address("mint", 20),
+        address("mint", 21),
+        address("quote", 1),
+    );
+    let readers: [(&str, Box<dyn HistoryReader>); 2] = [
+        (
+            "shared",
+            Box::new(ColumnsReader::open(dir, Live::Shared(open))?),
+        ),
+        (
+            "snapshot",
+            Box::new(ColumnsReader::open(
+                dir,
+                Live::Snapshot(snap.path().into()),
+            )?),
+        ),
+    ];
+    // (side, event, mint, quote mint, quote decimals, flags) of each row.
+    let shape = |bs: &[HourBatch]| -> Vec<(u8, u8, String, String, u8, u16)> {
+        let mut v = Vec::new();
+        for b in bs {
+            for i in 0..b.len {
+                let m = b.market.as_ref();
+                v.push((
+                    b.side[i],
+                    m.map_or(0, |m| m.event[i]),
+                    b.addresses[b.mint[i] as usize].clone(),
+                    b.addresses[b.quote_mint[i] as usize].clone(),
+                    b.quote_decimals[i],
+                    m.map_or(0, |m| m.flags[i]),
+                ));
+            }
+        }
+        v
+    };
+    for (name, reader) in &readers {
+        let r = &**reader;
+        for (hour, open_hour) in [(H0, false), (OPEN, true)] {
+            let of_hour = |bs: Vec<HourBatch>| -> Vec<HourBatch> {
+                bs.into_iter().filter(|b| b.hour == hour).collect()
+            };
+            let at = format!("{name}, hour {hour} (open: {open_hour})");
+            // The child token: its trade, then with events its creation and fees.
+            let plain = shape(&of_hour(read(
+                r,
+                req(Scope::Token(child.clone()), false, false),
+            )));
+            assert_eq!(plain.len(), 1, "{at}: child trades {plain:?}");
+            assert_eq!(
+                (plain[0].0, &plain[0].3, plain[0].4),
+                (0, &quote, 6),
+                "{at}"
+            );
+            let ev = shape(&of_hour(read(
+                r,
+                req(Scope::Token(child.clone()), true, true),
+            )));
+            let kinds: Vec<(u8, u8)> = ev.iter().map(|x| (x.0, x.1)).collect();
+            assert_eq!(
+                kinds,
+                [
+                    (SIDE_EVENT, mf::EVENT_CREATE),
+                    (0, 0),
+                    (SIDE_EVENT, mf::EVENT_FEE_HOLDERS)
+                ],
+                "{at}: child with events"
+            );
+            assert_eq!(ev[2].3, quote, "{at}: fees paid in the quote");
+            // The memecoin: its own trade and fees, not the child's trades.
+            let q = shape(&of_hour(read(
+                r,
+                req(Scope::Token(quote.clone()), true, true),
+            )));
+            let kinds: Vec<(u8, u8, &str)> = q.iter().map(|x| (x.0, x.1, x.2.as_str())).collect();
+            assert_eq!(
+                kinds,
+                [
+                    (1, 0, quote.as_str()),
+                    (SIDE_EVENT, mf::EVENT_FEE_HOLDERS, quote.as_str())
+                ],
+                "{at}: quote token"
+            );
+            // The dev: both creations with events, the initial buy in both reads.
+            let w = shape(&of_hour(read(r, req(Scope::Wallet(dev()), true, true))));
+            let creations: Vec<&str> = w
+                .iter()
+                .filter(|x| x.0 == SIDE_EVENT && x.1 == mf::EVENT_CREATE)
+                .map(|x| x.2.as_str())
+                .collect();
+            assert_eq!(
+                creations,
+                [child.as_str(), child2.as_str()],
+                "{at}: creations"
+            );
+            let buys: Vec<&(u8, u8, String, String, u8, u16)> =
+                w.iter().filter(|x| x.0 == 0).collect();
+            assert_eq!(buys.len(), 1, "{at}: initial buy");
+            assert_eq!(
+                (&buys[0].2, buys[0].5 & mf::CREATOR_INITIAL_BUY),
+                (&child2, mf::CREATOR_INITIAL_BUY),
+                "{at}"
+            );
+            let plain = shape(&of_hour(read(r, req(Scope::Wallet(dev()), false, false))));
+            assert_eq!(plain.len(), 1, "{at}: without events, only the initial buy");
+            assert_eq!(plain[0].2, child2, "{at}");
+        }
+    }
+    Ok(())
+}
+
+/// Rows shaped like the provider's before 2026-10-29 18:15 UTC (archive of
+/// 2026-10-18 15h, "Zcash ATM" quoted in ZEC `A7bdi…`): no `quoteDecimals`,
+/// `quoteSymbol` nor quote prices. A creation with the dev's initial buy, a
+/// buy, and a buy of another token quoted in a mint missing from the quote
+/// table.
+fn old_quote_rows(hour: i64) -> Vec<Value> {
+    let (b, d) = (bot(), dev());
+    let zec = |mut r: Value, mint: &str, q: &str| {
+        r["mint"] = mint.into();
+        r["quoteMint"] = q.into();
+        r
+    };
+    let (child, other) = (address("mint", 30), address("mint", 31));
+    vec![
+        zec(
+            row(
+                hour,
+                1,
+                "create",
+                "pump",
+                &address("curve", 30),
+                &[("buy", &d, "11127761.48879", "0.031713")],
+                ("781972238.51121", "0.031713"),
+                json!({"initialBuy": n("11127761.48879"), "quoteSupply": n("101656.66956216"),
+                    "vTokensInBondingCurve": n("1061872238.51121"), "vQuoteInBondingCurve": n("3.05794198")}),
+            ),
+            &child,
+            ZEC,
+        ),
+        zec(
+            row(
+                hour,
+                2,
+                "buy",
+                "pump",
+                &address("curve", 30),
+                &[("buy", &b, "242239410.161007", "0.9037633")],
+                ("539732828.350203", "0.9354763"),
+                json!({"vTokensInBondingCurve": n("819632828.350203"), "vQuoteInBondingCurve": n("3.96170528")}),
+            ),
+            &child,
+            ZEC,
+        ),
+        zec(
+            row(
+                hour,
+                3,
+                "buy",
+                "pump",
+                &address("curve", 31),
+                &[("buy", &b, "1000.0", "0.5")],
+                ("1000.0", "1.0"),
+                json!({}),
+            ),
+            &other,
+            "Unknownquote11111111111111111111111111111111",
+        ),
+    ]
+}
+
+const ZEC: &str = "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS";
+
+/// Rows without `quoteDecimals` (sent before 2026-10-29 18:15 UTC) read at
+/// the decimals of the quote table, sealed and in the open hour (shared
+/// index and snapshot), in token and wallet reads, with and without events;
+/// the same rows with `quoteDecimals` read the same. A quote missing from the
+/// table stays rejected (`skipped`). Before: every trade of `child` was
+/// rejected (the customer's "1 328 rows, all fee rows, skipped 7 509").
+#[test]
+fn rows_without_quote_decimals_read_at_the_quote_table_decimals() -> Result<()> {
+    fn with_decimals(hour: i64) -> Vec<Value> {
+        old_quote_rows(hour)
+            .into_iter()
+            .map(|mut r| {
+                if r["quoteMint"] == ZEC {
+                    r["quoteDecimals"] = 8.into();
+                }
+                r
+            })
+            .collect()
+    }
+    let (child, other) = (address("mint", 30), address("mint", 31));
+    // (side, event, mint, quote mint, quote decimals, token raw, quote raw, flags).
+    type Shape = (u8, u8, String, String, u8, u64, u64, u16);
+    let shape = |bs: &[HourBatch]| -> (Vec<Shape>, u32) {
+        let mut v = Vec::new();
+        for b in bs {
+            for i in 0..b.len {
+                let m = b.market.as_ref();
+                v.push((
+                    b.side[i],
+                    m.map_or(0, |m| m.event[i]),
+                    b.addresses[b.mint[i] as usize].clone(),
+                    b.addresses[b.quote_mint[i] as usize].clone(),
+                    b.quote_decimals[i],
+                    b.token_raw[i],
+                    b.quote_raw[i],
+                    m.map_or(0, |m| m.flags[i]),
+                ));
+            }
+        }
+        (v, bs.iter().map(|b| b.skipped).sum())
+    };
+    let mut reads = Vec::new();
+    for rows_of in [old_quote_rows as fn(i64) -> Vec<Value>, with_decimals] {
+        let hours: BTreeMap<i64, Vec<Value>> = [(H0, rows_of(H0))].into();
+        let built = build(&hours, 2, 64)?;
+        let dir = built.dir.path();
+        let live_rows: Vec<Value> = rows_of(OPEN)
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| live(r, i as u64 + 1))
+            .collect();
+        append(dir, OPEN, &live_rows)?;
+        set_rx(dir, OPEN * H + 3_000_000)?;
+        let open = Arc::new(OpenHours::new());
+        open.tick(dir, now_ms())?;
+        let snap = tempfile::tempdir()?;
+        let mut publisher = history_columns::snapshot::Publisher::new(dir, snap.path())?;
+        publisher.tick(now_ms())?;
+        let readers: [Box<dyn HistoryReader>; 2] = [
+            Box::new(ColumnsReader::open(dir, Live::Shared(open))?),
+            Box::new(ColumnsReader::open(
+                dir,
+                Live::Snapshot(snap.path().into()),
+            )?),
+        ];
+        let mut got = Vec::new();
+        for reader in &readers {
+            let r = &**reader;
+            for (scope, market, events) in [
+                (Scope::Token(child.clone()), false, false),
+                (Scope::Token(child.clone()), true, true),
+                (Scope::Token(other.clone()), false, false),
+                (Scope::Wallet(dev()), true, true),
+                (Scope::Wallet(bot()), false, false),
+            ] {
+                for hour in [H0, OPEN] {
+                    let bs: Vec<HourBatch> = read(r, req(scope.clone(), market, events))
+                        .into_iter()
+                        .filter(|b| b.hour == hour)
+                        .collect();
+                    got.push((format!("{scope:?} {market} {events} {hour}"), shape(&bs)));
+                }
+            }
+        }
+        reads.push(got);
+    }
+    assert_eq!(reads[0], reads[1], "without and with quoteDecimals");
+    // The open hour reads like the sealed one (same rows).
+    for pair in reads[0].chunks(2) {
+        assert_eq!(pair[0].1, pair[1].1, "{} / {}", pair[0].0, pair[1].0);
+    }
+    let at = |k: &str| {
+        reads[0]
+            .iter()
+            .find(|r| r.0.starts_with(k))
+            .unwrap()
+            .1
+            .clone()
+    };
+    let (plain, skipped) = at(&format!("Token({child:?}) false false"));
+    assert_eq!(skipped, 0);
+    let trades: Vec<(u8, &str, u8, u64, u64)> = plain
+        .iter()
+        .map(|x| (x.0, x.3.as_str(), x.4, x.5, x.6))
+        .collect();
+    assert_eq!(
+        trades,
+        [
+            (0, ZEC, 8, 11_127_761_488_790, 3_171_300),
+            (0, ZEC, 8, 242_239_410_161_007, 90_376_330)
+        ]
+    );
+    let (ev, _) = at(&format!("Token({child:?}) true true"));
+    let kinds: Vec<(u8, u8)> = ev.iter().map(|x| (x.0, x.1)).collect();
+    // The initial buy, then the creation of the same row, then the buy.
+    assert_eq!(kinds, [(0, 0), (SIDE_EVENT, mf::EVENT_CREATE), (0, 0)]);
+    assert_eq!(ev[0].7 & mf::CREATOR_INITIAL_BUY, mf::CREATOR_INITIAL_BUY);
+    let (dev_rows, _) = at("Wallet(");
+    assert!(
+        dev_rows
+            .iter()
+            .any(|x| x.0 == SIDE_EVENT && x.1 == mf::EVENT_CREATE && x.2 == child),
+        "{dev_rows:?}"
+    );
+    // The quote missing from the table: rejected, as before.
+    let (o, skipped) = at(&format!("Token({other:?}) false false"));
+    assert_eq!((o.len(), skipped), (0, 1));
+    Ok(())
+}
