@@ -459,7 +459,8 @@ décimales d'une table de 2 012 devises tirée des données du fournisseur
 (`quoteDecimals` des lignes récentes et `decimals` des lignes de la devise
 elle-même, toutes concordantes ; ZEC `A7bdi…` 8, SPCX et TTWO 6, PUMP 6) :
 le résultat est celui des mêmes lignes avec `quoteDecimals`, partout (lectures
-hébergées, HTTP, totaux, replays, export local). Une ligne qui porte
+hébergées, HTTP, totaux, replays, export local ; un export local fait avant
+cette version garde ses trades rejetés tant qu'il n'est pas refait). Une ligne qui porte
 `quoteDecimals` garde les siennes. Une devise absente de la table garde ses
 trades rejetés (`skipped`, `normalizationSkipped`) : mesuré sur trois heures
 d'archive (18, 24 et 28 octobre), 96 opérations rejetées sur 108 111 au lieu

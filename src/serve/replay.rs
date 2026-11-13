@@ -1099,7 +1099,11 @@ fn plan_hours(s: &Store, (since, until): (i64, i64), reader: Reader) -> Result<V
                     let norm_skips = p
                         .stats
                         .norm_skips
-                        .filter(|n| *n == 0 || hour * HOUR > super::ops::QUOTE_DECIMALS_SINCE_MS);
+                        // One hour of margin: an hour's file can hold late
+                        // rows stamped before its start.
+                        .filter(|n| {
+                            *n == 0 || (hour - 1) * HOUR > super::ops::QUOTE_DECIMALS_SINCE_MS
+                        });
                     let listed = match (reader, norm_skips) {
                         (Reader::Events { all: true }, n) => n,
                         (_, Some(0)) => Some(0),
