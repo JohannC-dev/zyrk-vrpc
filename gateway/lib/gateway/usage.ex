@@ -35,16 +35,11 @@ defmodule Gateway.Usage do
   end
 
   @doc """
-  `n` requests of `key` (a `Gateway.Key` or a map with `"keyId"`,
-  `"accountId"`): counted on the key (shown per key, reported to Convex) and
-  on its account (`{:account, id}`, the daily quota; kept on disk, never
-  reported).
+  `n` requests of `key` (a `Gateway.Key` or a map with `"keyId"`): counted
+  on the key (shown per key, reported to Convex). Display only: no limit
+  reads it (`Gateway.RateLimit`).
   """
-  def incr_request(key, n \\ 1, d \\ day()) do
-    count = incr(key["keyId"], :requests, n, d)
-    if is_binary(key["accountId"]), do: incr({:account, key["accountId"]}, :requests, n, d)
-    count
-  end
+  def incr_request(key, n \\ 1, d \\ day()), do: incr(key["keyId"], :requests, n, d)
 
   @doc "Writes the changed counters to disk now (tests, drain)."
   def persist, do: GenServer.call(__MODULE__, :persist, :infinity)
@@ -282,7 +277,8 @@ defmodule Gateway.Usage do
         end
       end)
 
-    # Account rows (quota only, never reported) of old days.
+    # Account rows of old days (written by older versions for the daily
+    # quota, which is gone; never reported).
     persisted =
       Enum.reduce(persisted, persisted, fn
         {{{:account, _}, d, _} = k, n}, acc when d < oldest ->

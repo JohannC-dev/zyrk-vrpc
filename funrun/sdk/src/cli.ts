@@ -20,6 +20,7 @@ import {
   exportHistory,
   exportTotals,
   exportVolumeSearch,
+  exportCompute,
   type ExportConnection,
 } from "./export.js";
 import { LocalRunner } from "./local.js";
@@ -31,7 +32,7 @@ import {
   type ClientError,
 } from "./errors.js";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.2.2";
 
 const print = (value: unknown) => Console.log(JSON.stringify(value, null, 2));
 
@@ -136,6 +137,37 @@ export function timeOf(text: string): number {
   return ms;
 }
 
+/**
+ * Whether `zyrk delete` may go on: `--yes`, or a `y` typed at the prompt.
+ * Without a terminal (a script, CI) and without `--yes` it refuses.
+ */
+export async function confirmDeletion(
+  name: string,
+  yes: boolean,
+  interactive: boolean = process.stdin.isTTY === true,
+): Promise<boolean> {
+  if (yes) return true;
+  if (!interactive) {
+    process.stderr.write(
+      `error[NotConfirmed]: zyrk delete ${name} deletes the program, its state, subscriptions, executions and replays: add --yes to confirm without a terminal\n`,
+    );
+    return false;
+  }
+  const { createInterface } = await import("node:readline/promises");
+  const prompt = createInterface({
+    input: process.stdin,
+    output: process.stderr,
+  });
+  try {
+    const answer = await prompt.question(
+      `Delete program ${name} with its state, subscriptions, executions and replays (ctx.storage stays)? [y/N] `,
+    );
+    return /^y(es)?$/i.test(answer.trim());
+  } finally {
+    prompt.close();
+  }
+}
+
 /** Runs a local command; failures become one `error[...]` line and exit code 1. */
 const local = (name: string, body: () => Promise<void>) =>
   Effect.promise(() =>
@@ -190,13 +222,19 @@ const exportCommand = Command.make(
       "totals",
       "Also save the totals of this mint (ctx.data.tokenTotals, tokenInfo)",
     ),
-    quote: optionalString("quote", "Quote mint of --totals"),
+    quote: optionalString("quote", "Quote mint of --totals, or auto"),
+    compute: optionalString(
+      "compute",
+      "Also save the answer of ctx.compute(<json plan or array of plans>), computed by the service",
+    ),
     "volume-search": optionalString(
       "volume-search",
       "Also save every page of ctx.data.volumeSearch(<json params>)",
     ),
     rpm: Flag.Int("rpm").pipe(
-      Flag.withDescription("At most this many requests per minute"),
+      Flag.withDescription(
+        "At most this many requests per minute (optional: the server allows 30 a second per account)",
+      ),
       Flag.optional,
     ),
     out: Flag.String("out").pipe(
@@ -262,6 +300,18 @@ const exportCommand = Command.make(
         );
         work = true;
       }
+      const computeText = value(input.compute);
+      if (computeText) {
+        const r = await exportCompute(
+          connection,
+          input.out,
+          JSON.parse(computeText) as JsonValue,
+        );
+        process.stderr.write(
+          `compute: ${r.rows === null ? "an error answer (saved: the local run throws it)" : `${r.rows} row(s)`}\n`,
+        );
+        work = true;
+      }
       const volume = value(input["volume-search"]);
       if (volume) {
         const pages = await exportVolumeSearch(
@@ -274,7 +324,7 @@ const exportCommand = Command.make(
       }
       if (!work)
         throw new Error(
-          "Nothing to export: --token/--wallet, --totals or --volume-search",
+          "Nothing to export: --token/--wallet, --totals, --volume-search or --compute",
         );
     }),
 ).pipe(
@@ -562,6 +612,25 @@ const zyrk = Command.make("zyrk").pipe(
       "Recent executions of a program",
       program,
       (c, p) => c.executions(p),
+    ),
+    Command.make(
+      "delete",
+      {
+        program,
+        yes: flag("yes", "Do not ask for confirmation"),
+      },
+      (input) =>
+        Effect.promise(() => confirmDeletion(input.program, input.yes)).pipe(
+          Effect.flatMap((confirmed) => {
+            if (confirmed) return withClient((c) => c.delete(input.program));
+            process.exitCode = 1;
+            return Effect.void;
+          }),
+        ),
+    ).pipe(
+      Command.withDescription(
+        "Delete a program and everything bound to it (state, subscriptions, executions, replays); ctx.storage stays. Asks first unless --yes",
+      ),
     ),
     onArgument("pause", "Pause a program", program, (c, p) => c.pause(p, true)),
     onArgument("resume", "Resume a program", program, (c, p) =>

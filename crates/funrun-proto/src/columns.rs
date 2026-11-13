@@ -576,10 +576,13 @@ pub struct ReadError {
     ///   `invalid_window` (program);
     /// - `read_hour`: also nothing else;
     /// - `volume_search`: also `invalid_parameter`, `invalid_limit`,
-    ///   `invalid_amount`, `invalid_cursor`, `usd_volume_unavailable`
-    ///   (program) and `query_work_limit` (limit);
+    ///   `invalid_amount`, `invalid_cursor`, `usd_volume_unavailable`,
+    ///   `invalid_quote` (program) and `query_work_limit` (limit);
     /// - `token_totals`: also `query_work_limit` (limit);
-    /// - `token_info`: nothing else.
+    /// - `token_info`: nothing else;
+    /// - `compute`: also `invalid_plan` (program), `compute_result_limit`,
+    ///   `compute_memory_limit`, `compute_limit`, `compute_overflow` (limit),
+    ///   `cancelled`.
     pub code: String,
     pub message: String,
     pub retry_after_ms: Option<u64>,
@@ -611,4 +614,17 @@ pub trait HistoryReader: Send + Sync {
     }
     /// Same params and page shape as `/v1/volume/search`.
     fn volume_search(&self, params: &[(String, String)]) -> Result<serde_json::Value, ReadError>;
+    /// `ctx.compute`: runs validated plans over one read of their hours.
+    /// One result per plan, in order.
+    fn compute(
+        &self,
+        _plans: &[crate::compute::Plan],
+        _control: &crate::compute::Control<'_>,
+    ) -> Result<Vec<crate::compute::ComputeResult>, ReadError> {
+        Err(ReadError {
+            code: crate::compute::codes::UNSUPPORTED.into(),
+            message: "This history reader does not run compute plans".into(),
+            retry_after_ms: None,
+        })
+    }
 }

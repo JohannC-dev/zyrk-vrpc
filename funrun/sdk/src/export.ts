@@ -12,9 +12,12 @@
  * An error these calls throw for their arguments (an invalid window, a
  * search too large for one call...) is saved too, in `errors/`: the same
  * call in a local run throws it. Every hour is written before the progress
- * file, so an interrupted export resumes where it stopped. 429 (rate limit,
- * busy) and 503 are retried after `Retry-After`, for a few minutes at most;
- * a daily quota stops the export, to be resumed the next day.
+ * file, so an interrupted export resumes where it stopped. 429 (the
+ * gateway's rate limit, 30 requests a second per account, or `export_busy`)
+ * and 503 are retried after `Retry-After`, for a few minutes at most. There
+ * is no daily quota nor daily export budget; a 429 asking for a longer wait
+ * than `maxWaitMs` (an older server's daily quota, `daily_quota` or
+ * `export_budget_exhausted`) stops the export, to be resumed later.
  */
 import {
   existsSync,
@@ -36,6 +39,7 @@ import {
   spec as readSpec,
   totalsName,
   volumeName,
+  computeName,
   type ReadMeta,
   type ReadSpec,
 } from "./local-data.js";
@@ -51,11 +55,11 @@ export interface ExportConnection {
   readonly url: string;
   /** API key (`TH_API_KEY`) of an account with hosted functions. */
   readonly apiKey: string;
-  /** At most this many requests per minute (default: as fast as the server allows). */
+  /** At most this many requests per minute (default: as fast as the server allows, 30 a second per account). Optional pacing only. */
   readonly rpm?: number;
   /** Network failures, 502, 503 and 504 tolerated in a row before giving up (default 8); another 5xx is retried once. */
   readonly maxRetries?: number;
-  /** Longest wait accepted on 429s in a row before stopping (default 5 minutes): a daily quota stops the export. */
+  /** Longest wait accepted on 429s in a row before stopping (default 5 minutes): a longer one (an older server's daily quota) stops the export. */
   readonly maxWaitMs?: number;
   readonly fetch?: typeof fetch;
   readonly signal?: AbortSignal;
@@ -154,7 +158,8 @@ const MAX_SERVER_ERRORS = 1;
 
 /**
  * GETs with the API key. 429 waits `Retry-After` (or `retryAfterMs`), longer
- * at each 429 in a row, and tries again, unless the wait is a daily quota or
+ * at each 429 in a row, and tries again, unless the wait asked is longer than
+ * `maxWaitMs` (an older server's daily quota or daily export budget) or
  * the 429s in a row went over `maxWaitMs` or {@link MAX_BUSY_ATTEMPTS}; 502,
  * 503, 504 and network failures are retried with backoff, except
  * `history_timeout`: the server already spent a whole request on one hour,
@@ -170,6 +175,8 @@ class Http {
     path: string,
     query: Record<string, string>,
     keep?: (status: number, body: Json) => boolean,
+    /** A JSON body: the request is a POST. */
+    post?: string,
   ): Promise<Answer> {
     const f = this.c.fetch ?? fetch;
     const url = new URL(this.c.url.replace(/\/+$/, "") + path);
@@ -189,7 +196,13 @@ class Http {
       let bytes: Uint8Array;
       try {
         response = await f(url, {
-          headers: { authorization: `Bearer ${this.c.apiKey}` },
+          headers: {
+            authorization: `Bearer ${this.c.apiKey}`,
+            ...(post !== undefined
+              ? { "content-type": "application/json" }
+              : {}),
+          },
+          ...(post !== undefined ? { method: "POST", body: post } : {}),
           ...(this.c.signal ? { signal: this.c.signal } : {}),
         });
         bytes = new Uint8Array(await response.arrayBuffer());
@@ -295,8 +308,9 @@ class Http {
     path: string,
     query: Record<string, string>,
     keep?: (status: number, body: Json) => boolean,
+    post?: string,
   ): Promise<{ status: number; body: Json }> {
-    const answer = await this.raw(path, query, keep);
+    const answer = await this.raw(path, query, keep, post);
     const text = new TextDecoder().decode(answer.bytes);
     try {
       return {
@@ -571,6 +585,7 @@ const RECORDED = new Set([
   "invalid_amount",
   "invalid_cursor",
   "usd_volume_unavailable",
+  "invalid_quote",
   "partial_coverage",
   "query_work_limit",
 ]);
@@ -698,6 +713,75 @@ export async function exportTotals(
     "tokenInfo",
   );
   return totals;
+}
+
+/**
+ * Saves the answer of `ctx.compute(plan)` (a plan or an array of plans), as
+ * the service computes it for a function (`POST /v1/functions/compute`, the
+ * same engine), so that the same call in a local run finds it. Relative
+ * windows (`last`, an `until` left out) are resolved now, at export. An
+ * error answer (an invalid plan, a limit) is saved as that error.
+ */
+export async function exportCompute(
+  connection: ExportConnection,
+  out: string,
+  plan: Json,
+): Promise<{ rows: number | null }> {
+  const http = new Http(connection);
+  mkdirSync(join(out, "compute"), { recursive: true });
+  let answer: Answered;
+  try {
+    const { status, body } = await http.get(
+      "/v1/functions/compute",
+      {},
+      recordable,
+      JSON.stringify({ plan }),
+    );
+    if (status === 200) answer = { ok: body };
+    else {
+      const e = (
+        body as { error: { kind: string; code: string; message: string } }
+      ).error;
+      const retry = (body as { retryAfterMs?: unknown }).retryAfterMs;
+      answer = {
+        code: e.code,
+        error: {
+          error: { kind: e.kind, code: e.code, message: e.message },
+          ...(typeof retry === "number" ? { retryAfterMs: retry } : {}),
+        },
+      };
+    }
+  } catch (error) {
+    if (error instanceof ExportError && error.status === 404)
+      throw new ExportError(
+        "This server does not run ctx.compute for local runs yet (it answered 404): it must be upgraded first.",
+        "unsupported_server",
+        404,
+      );
+    throw error;
+  }
+  save(
+    connection,
+    out,
+    ["compute", `${computeName(plan)}.json`],
+    answer,
+    "ok" in answer
+      ? { plan, result: answer.ok }
+      : { plan, ...(answer.error as Record<string, Json>) },
+    "compute",
+  );
+  const ok =
+    "ok" in answer ? (answer.ok as { length?: unknown } | Json[]) : null;
+  return {
+    rows:
+      ok === null
+        ? null
+        : Array.isArray(ok)
+          ? ok.length
+          : typeof ok.length === "number"
+            ? ok.length
+            : null,
+  };
 }
 
 /**

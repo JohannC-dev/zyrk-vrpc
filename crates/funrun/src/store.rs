@@ -23,8 +23,8 @@ use crate::monitor::{
 /// (hash of what started a child). 3: `read_ms` (history read time) of
 /// workflows and measurements. 4: outcome counters of measurements (see
 /// [`Ending`]) and their `day` index. 5: user storage counters of
-/// measurements.
-const SCHEMA_VERSION: i64 = 5;
+/// measurements. 6: `ctx.compute` counters of measurements.
+const SCHEMA_VERSION: i64 = 6;
 /// Days summed in `measurement_recent` (today included).
 pub const RECENT_DAYS: i64 = 30;
 /// Daily measurements are kept this long (the API shows the last 31).
@@ -41,6 +41,10 @@ const OUTCOME_COLUMNS: &str = "ok INTEGER NOT NULL DEFAULT 0, program INTEGER NO
 const STORAGE_COLUMNS: &str = "storage_read INTEGER NOT NULL DEFAULT 0,
   storage_written INTEGER NOT NULL DEFAULT 0, storage_calls INTEGER NOT NULL DEFAULT 0,
   storage_ms REAL NOT NULL DEFAULT 0";
+
+/// The `measurements` columns added by schema 6 (`ctx.compute`).
+const COMPUTE_COLUMNS: &str = "compute_ms REAL NOT NULL DEFAULT 0,
+  compute_calls INTEGER NOT NULL DEFAULT 0, compute_trades INTEGER NOT NULL DEFAULT 0";
 
 /// Summed columns of `measurements` and `measurement_days`, in the order
 /// [`Store::day_usage_row`] reads them (usage, then [`Ending::ALL`]).
@@ -85,6 +89,46 @@ fn outcome_column(outcome: Ending) -> &'static str {
 
 /// Saved trend buckets, and entries with their kind (`Store::ops_load`).
 pub type SavedOps = (Vec<Bucket>, Vec<(String, Entry)>);
+
+/// What [`Store::delete_program`] removed.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DeletedProgram {
+    pub versions: u64,
+    pub state_keys: u64,
+    pub subscriptions: u64,
+    /// Execution records (every status).
+    pub executions: u64,
+    /// Of which queued or running ones.
+    pub cancelled_executions: u64,
+    /// Ids of the running ones (their attempts are stopped by the caller).
+    pub running_executions: Vec<String>,
+    /// Every replay of the program, and the unfinished ones.
+    pub replays: Vec<String>,
+    pub running_replays: Vec<String>,
+    pub workflows: Vec<String>,
+    /// Events of the account stream about its executions.
+    pub events: u64,
+}
+
+impl DeletedProgram {
+    /// The answer of `DELETE /v1/programs/{name}`.
+    pub fn to_json(&self, program: &str) -> Value {
+        json!({
+            "deleted": true,
+            "program": program,
+            "removed": {
+                "versions": self.versions,
+                "stateKeys": self.state_keys,
+                "subscriptions": self.subscriptions,
+                "executions": self.executions,
+                "cancelledExecutions": self.cancelled_executions,
+                "replays": self.replays.len(),
+                "cancelledReplays": self.running_replays.len(),
+                "streamEvents": self.events,
+            },
+        })
+    }
+}
 
 /// One day of [`Store::admin_account_days`] or [`Store::admin_days`].
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -470,7 +514,26 @@ impl Store {
             step.push_str("PRAGMA user_version=5; COMMIT;");
             conn.execute_batch(&step)?;
         }
-        conn.execute_batch("PRAGMA user_version=5;")?;
+        if version < 6 {
+            // ctx.compute counters (also on a new database), idempotent as above.
+            let present: std::collections::HashSet<String> = conn
+                .prepare("SELECT name FROM pragma_table_info('measurements')")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut step = String::from("BEGIN IMMEDIATE;");
+            for column in COMPUTE_COLUMNS.split(',') {
+                let name = column.split_whitespace().next().unwrap_or_default();
+                if !present.contains(name) {
+                    step.push_str(&format!(
+                        "ALTER TABLE measurements ADD COLUMN {};",
+                        column.trim()
+                    ));
+                }
+            }
+            step.push_str("PRAGMA user_version=6; COMMIT;");
+            conn.execute_batch(&step)?;
+        }
+        conn.execute_batch(&format!("PRAGMA user_version={SCHEMA_VERSION};"))?;
         Ok(Store {
             conn,
             webhook_expired_at: std::cell::Cell::new(0),
@@ -928,6 +991,100 @@ impl Store {
             "DELETE FROM state WHERE account=? AND program=?",
             params![account, program],
         )?;
+        Ok(())
+    }
+
+    // ---- program deletion -------------------------------------------------
+
+    /// Transaction body of `DELETE /v1/programs/{name}`: removes the program
+    /// and everything bound to it (versions, state, the state of its
+    /// replays, subscriptions, executions and their workflows, replays and
+    /// their emits, request ids, its events on the account stream). `None`
+    /// when it does not exist. Kept: the account's measurements, user
+    /// storage and webhook messages already queued. Running attempts are
+    /// stopped by the caller; their writes are refused from now on (their
+    /// job rows are gone: every write checks that the job still runs).
+    pub fn delete_program(&self, account: &str, program: &str) -> Result<Option<DeletedProgram>> {
+        if self.program(account, program)?.is_none() {
+            return Ok(None);
+        }
+        let mut deleted = DeletedProgram::default();
+        let active = self.program_active_jobs(account, program)?;
+        deleted.cancelled_executions = active.len() as u64;
+        deleted.running_executions = active
+            .iter()
+            .filter(|j| j.status == JobStatus::Running)
+            .map(|j| j.id.clone())
+            .collect();
+        // Held reads of these executions answer at once (not found).
+        for job in &active {
+            self.note_settled(job);
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, status FROM replays WHERE account=? AND program=? ORDER BY created",
+            )?;
+            let rows = stmt.query_map(params![account, program], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (id, status) = row?;
+                if matches!(status.as_str(), "queued" | "running" | "cancelling") {
+                    deleted.running_replays.push(id.clone());
+                }
+                deleted.replays.push(id);
+            }
+        }
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT DISTINCT workflow FROM jobs WHERE account=? AND program=?")?;
+            let rows = stmt.query_map(params![account, program], |r| r.get::<_, String>(0))?;
+            deleted.workflows = rows.collect::<rusqlite::Result<_>>()?;
+        }
+        let count = |sql: &str| -> Result<u64> {
+            Ok(self.conn.execute(sql, params![account, program])? as u64)
+        };
+        deleted.events =
+            count("DELETE FROM events WHERE account=?1 AND json_extract(body,'$.program')=?2")?;
+        for workflow in &deleted.workflows {
+            self.conn.execute(
+                "DELETE FROM workflows WHERE id=?1 AND account=?2
+                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE workflow=?1 AND program<>?3)",
+                params![workflow, account, program],
+            )?;
+        }
+        deleted.executions = count("DELETE FROM jobs WHERE account=?1 AND program=?2")?;
+        for id in &deleted.replays {
+            self.conn
+                .execute("DELETE FROM replay_emits WHERE replay=?", params![id])?;
+        }
+        count("DELETE FROM replays WHERE account=?1 AND program=?2")?;
+        // The program's state and its replays' (`replay::state_owner`:
+        // "{program}#replay:{id}"; ';' follows ':').
+        deleted.state_keys = count(
+            "DELETE FROM state WHERE account=?1 AND (program=?2
+               OR (program>=?2||'#replay:' AND program<?2||'#replay;'))",
+        )?;
+        deleted.subscriptions = count("DELETE FROM subscriptions WHERE account=?1 AND program=?2")?;
+        count("DELETE FROM idempotency WHERE account=?1 AND program=?2")?;
+        deleted.versions = count("DELETE FROM versions WHERE account=?1 AND program=?2")?;
+        count("DELETE FROM programs WHERE account=?1 AND name=?2")?;
+        Ok(Some(deleted))
+    }
+
+    /// After the attempts of a deleted program stopped: the workflow rows
+    /// they charged before seeing their job gone (a settlement, an output
+    /// charge) go too. Their output reservations (`output_holds`) are given back
+    /// when each attempt ends (`release_output_hold`), or at the next start.
+    pub fn sweep_deleted_program(&self, account: &str, deleted: &DeletedProgram) -> Result<()> {
+        for workflow in &deleted.workflows {
+            self.conn.execute(
+                "DELETE FROM workflows WHERE id=?1 AND account=?2
+                 AND NOT EXISTS(SELECT 1 FROM jobs WHERE workflow=?1)",
+                params![workflow, account],
+            )?;
+        }
         Ok(())
     }
 
@@ -1476,7 +1633,46 @@ impl Store {
                 ],
             )?;
         }
+        if usage.compute_calls > 0 {
+            self.conn.execute(
+                "UPDATE measurements SET compute_ms=compute_ms+?3,
+                   compute_calls=compute_calls+?4, compute_trades=compute_trades+?5
+                 WHERE account=?1 AND day=?2",
+                params![
+                    account,
+                    day,
+                    usage.compute_ms,
+                    usage.compute_calls as i64,
+                    usage.compute_trades as i64
+                ],
+            )?;
+        }
         self.add_recent(account, &day, 1, usage.cpu_ms)
+    }
+
+    /// A `ctx.compute` call made outside an execution (`POST /v1/compute`).
+    pub fn measure_compute(&self, account: &str, now: i64, ms: f64, trades: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO measurements(account,day,compute_ms,compute_calls,compute_trades)
+               VALUES(?1,?2,?3,1,?4) ON CONFLICT(account,day) DO UPDATE SET
+               compute_ms=compute_ms+excluded.compute_ms, compute_calls=compute_calls+1,
+               compute_trades=compute_trades+excluded.compute_trades",
+            params![account, utc_day(now), ms, trades as i64],
+        )?;
+        Ok(())
+    }
+
+    /// `ctx.compute` server time of the account today (UTC), ms.
+    pub fn compute_ms_today(&self, account: &str) -> Result<f64> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT compute_ms FROM measurements WHERE account=?1 AND day=?2",
+                params![account, utc_day(now_ms())],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0.0))
     }
 
     fn add_recent(&self, account: &str, day: &str, attempts: i64, cpu: f64) -> Result<()> {
@@ -1756,8 +1952,9 @@ impl Store {
         let mut days: BTreeMap<String, Value> = BTreeMap::new();
         let mut stmt = self.conn.prepare(
             "SELECT day,attempts,cpu,wall,reads,outputs,read_ms,storage_read,storage_written,
-                 storage_calls,storage_ms FROM measurements
-               WHERE account=? AND (attempts>0 OR storage_calls>0) ORDER BY day DESC LIMIT 31",
+                 storage_calls,storage_ms,compute_ms,compute_calls FROM measurements
+               WHERE account=? AND (attempts>0 OR storage_calls>0 OR compute_calls>0)
+               ORDER BY day DESC LIMIT 31",
         )?;
         let rows = stmt.query_map(params![account], |r| {
             Ok((
@@ -1774,6 +1971,8 @@ impl Store {
                     "storageWrittenBytes": r.get::<_, i64>(8)?,
                     "storageCalls": r.get::<_, i64>(9)?,
                     "storageMs": r.get::<_, f64>(10)?,
+                    "computeMs": r.get::<_, f64>(11)?,
+                    "computeCalls": r.get::<_, i64>(12)?,
                 }),
             ))
         })?;
@@ -2242,6 +2441,60 @@ mod tests {
         let kept = db.read(|s| s.job("alice", "same-id")).unwrap().unwrap();
         assert_eq!(kept.function, "main");
         assert!(db.read(|s| s.job("bob", "same-id")).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_writes_of_an_attempt_of_a_deleted_program_are_refused() {
+        let (_dir, db) = db();
+        let program = Program {
+            account: "alice".into(),
+            name: "p".into(),
+            version: "v".into(),
+            state_version: 0,
+            paused: false,
+            state_rev: 0,
+        };
+        let mut running = job("running");
+        running.status = JobStatus::Running;
+        db.tx(|s| {
+            s.put_program(&program)?;
+            s.put_program(&Program {
+                name: "pp".into(),
+                ..program.clone()
+            })?;
+            s.put_job(&running)?;
+            s.state_apply(
+                "alice",
+                "p",
+                &BTreeMap::from([("k".into(), Some(json!(1)))]),
+            )?;
+            s.state_apply(
+                "alice",
+                "p#replay:r1",
+                &BTreeMap::from([("k".into(), Some(json!(1)))]),
+            )?;
+            // A program whose name starts the same keeps its state.
+            s.state_apply(
+                "alice",
+                "pp",
+                &BTreeMap::from([("k".into(), Some(json!(2)))]),
+            )?;
+            s.remember("alice", "p", "token", "running", now_ms())
+        })
+        .unwrap();
+        let deleted = db.tx(|s| s.delete_program("alice", "p")).unwrap().unwrap();
+        assert_eq!(deleted.running_executions, vec!["running".to_string()]);
+        assert_eq!(deleted.state_keys, 2);
+        db.tx(|s| {
+            // Every write path of an attempt checks that its job still runs.
+            assert!(!s.update_running_usage("alice", "running", &Default::default())?);
+            assert!(s.job("alice", "running")?.is_none());
+            assert!(s.request("alice", "p", "token")?.is_none());
+            assert_eq!(s.state_get("alice", "pp", "k")?, Some(json!(2)));
+            assert!(s.delete_program("alice", "p")?.is_none());
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

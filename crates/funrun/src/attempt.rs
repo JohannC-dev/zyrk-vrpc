@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::engine::Engine;
+use crate::engine::{Engine, WaitSlot};
 use crate::error::{Error, Failure, Fault, Kind, Result, fault, fault_msg, invalid, kinds};
 use crate::model::{
     Job, JobStatus, NewJob, Program, StoredSubscription, Usage, decode_subscription, derived_id,
@@ -79,6 +79,16 @@ fn clamp_usage(
         host_ops: r.host_ops.min(limits.host_ops),
         peak_heap_bytes: r.peak_heap_bytes.min(limits.heap_bytes.saturating_mul(2)),
         output_bytes: r.output_bytes.min(limits.output_bytes),
+        // Every thread of the calls: at most 16 threads over our wall clock,
+        // and the execution's budget plus a second.
+        compute_ms: finite(
+            r.compute_ms,
+            (wall * 16.0).min(limits.compute_ms as f64 + 1_000.0),
+        ),
+        compute_calls: r.compute_calls.min(1 << 32),
+        compute_trades: r
+            .compute_trades
+            .min(limits.compute_trades.saturating_add(100_000_000)),
     }
 }
 
@@ -119,6 +129,10 @@ struct Attempt {
     /// times `ExecLimits`' (a replay delivery `scale` times larger than
     /// live's); 1 otherwise.
     scale: u64,
+    /// Its share of the account's daily `ctx.compute` budget, reserved at
+    /// its first `ctx.compute` call and held until the attempt (and its
+    /// recorded usage) is done: dropped with the attempt, however it ends.
+    compute: Option<crate::engine::ComputeReservation>,
 }
 
 /// What the inline attempts of one replay (`replay.rs`) keep in memory
@@ -254,15 +268,27 @@ pub async fn run(engine: Arc<Engine>, job: Job, mut abort: watch::Receiver<Optio
         workflow_before: None,
         inline: None,
         scale,
+        compute: None,
     };
     let end = attempt.run_sandbox(&code, &mut abort).await;
-    // An abort that raced with `Done` (cancel, forced deploy) wins: nothing commits.
+    // An abort that raced with `Done` (cancel, forced deploy) wins: nothing
+    // commits. A failure the abort caused (an op or a start refused as
+    // `cancelled`) ends for the abort's own reason (a service stop
+    // requeues); a failure of its own (a limit, a lost sandbox) keeps it.
     let aborted = abort.borrow().clone();
     match (end, aborted) {
         (End::Done(_, reported), Some(reason)) => attempt.fail(reason, Some(&reported)),
+        (End::Failed(failed, reported), Some(reason)) if caused_by_abort(&failed) => {
+            attempt.fail(reason, reported.as_ref())
+        }
         (End::Done(outcome, reported), None) => attempt.finish(outcome, reported).await,
         (End::Failed(reason, reported), _) => attempt.fail(reason, reported.as_ref()),
     }
+}
+
+/// The failure an abort makes of the run itself: the refused op or start.
+fn caused_by_abort(f: &Fault) -> bool {
+    f.kind() == Kind::Permission && f.code() == "cancelled"
 }
 
 /// Runs one inline attempt of a replay delivery (`replay.rs`): the same
@@ -319,6 +345,7 @@ pub async fn run_inline(
         workflow_before: None,
         inline: Some(memory),
         scale: scale.max(1),
+        compute: None,
     };
     match admitted {
         Ok((reserved, before)) => {
@@ -331,6 +358,9 @@ pub async fn run_inline(
     let aborted = abort.borrow().clone();
     match (end, aborted) {
         (End::Done(_, reported), Some(reason)) => attempt.fail_inline(reason, Some(&reported)),
+        (End::Failed(failed, reported), Some(reason)) if caused_by_abort(&failed) => {
+            attempt.fail_inline(reason, reported.as_ref())
+        }
         (End::Done(outcome, reported), None) => attempt.finish_inline(outcome, reported).await,
         (End::Failed(reason, reported), _) => attempt.fail_inline(reason, reported.as_ref()),
     }
@@ -458,7 +488,8 @@ impl Attempt {
     /// Leases the account's sandbox, loads the bundle and runs the attempt.
     async fn run_sandbox(&mut self, code: &str, abort: &mut watch::Receiver<Option<Fault>>) -> End {
         let options = self.engine.options.clone();
-        // Cancellation before the sandbox starts is always a plain cancellation.
+        // Aborted before the sandbox starts: `cancelled` here; the run then
+        // ends for the abort's own reason (`run`, `caused_by_abort`).
         if abort.borrow().is_some() {
             return End::Failed(fault(Kind::Permission, "cancelled"), None);
         }
@@ -497,6 +528,10 @@ impl Attempt {
             },
             output_bytes: options.exec.output_bytes.saturating_mul(self.scale),
             host_ops: options.exec.host_ops.saturating_mul(self.scale),
+            // The execution's cap: its share of the account's daily budget
+            // is reserved at its first ctx.compute call
+            // (`HostOp::ComputeAllowance`), not now.
+            compute_ms: options.exec.compute_ms,
             ..options.exec.clone()
         };
         let end = self.execute(&sandbox, limits, abort).await;
@@ -531,13 +566,24 @@ impl Attempt {
         };
         let started = sandbox.start(&run).await;
         self.job.args = run.args;
-        let mut events = match started {
-            Ok(events) => events,
+        let (mut events, read_wait) = match started {
+            Ok(started) => (started.events, started.read_wait),
             Err(reason) => return End::Failed(reason, None),
         };
         let grace = Duration::from_millis(self.engine.options.kill_grace_ms);
-        let mut deadline = Instant::now() + Duration::from_millis(limits.wall_ms) + grace;
-        let wait_deadline = Instant::now() + Duration::from_millis(limits.wall_ms);
+        // The wall limit, pushed back by the time spent waiting for history
+        // reads as the sandbox reports it (`FromSandbox::ReadWait`), plus
+        // the time its reports could not be read (`sandbox::ReadWait`), at
+        // most `read_wait_ms`: the sandbox pushes its own deadline back only
+        // by what it has reported, so this one never comes first.
+        let wall_start = Instant::now();
+        let wall_end = || {
+            let wait = read_wait
+                .get()
+                .min(Duration::from_millis(limits.read_wait_ms));
+            wall_start + Duration::from_millis(limits.wall_ms) + wait
+        };
+        let mut deadline = wall_end() + grace;
         let mut aborting: Option<Fault> = None;
         let mut killed = false;
         let mut waits: JoinSet<()> = JoinSet::new();
@@ -548,7 +594,9 @@ impl Attempt {
                         if aborting.is_some() {
                             continue;
                         }
-                        if let Err(reason) = self.handle(sandbox, &exec, call, op, wait_deadline, &mut waits).await {
+                        // A `ctx.jobs.wait` ends by the deadline known now
+                        // (reads made while it waits only push it back later).
+                        if let Err(reason) = self.handle(sandbox, &exec, call, op, wall_end(), &mut waits).await {
                             aborting = Some(reason);
                             sandbox.cancel(&exec).await;
                             deadline = Instant::now() + grace;
@@ -559,6 +607,7 @@ impl Attempt {
                         None => End::Done(outcome, usage),
                     },
                     Some(ExecEvent::Lost(lost)) => break End::Failed(aborting.take().unwrap_or(lost), None),
+                    Some(ExecEvent::Progress { compute_ms, compute_trades }) => self.compute_progress(compute_ms, compute_trades),
                     None => break End::Failed(aborting.take().unwrap_or_else(|| fault(Kind::Infrastructure, "sandbox_crashed")), None),
                 },
                 changed = abort.changed(), if aborting.is_none() => {
@@ -573,7 +622,11 @@ impl Attempt {
                     }
                 }
                 _ = tokio::time::sleep_until(deadline) => {
-                    if aborting.is_none() {
+                    let pushed = wall_end() + grace;
+                    if aborting.is_none() && pushed > Instant::now() {
+                        // Reads were reported since: not over yet.
+                        deadline = pushed;
+                    } else if aborting.is_none() {
                         aborting = Some(fault_msg(Kind::Limit, "execution_timeout", "The execution exceeded its wall-clock limit"));
                         sandbox.cancel(&exec).await;
                         deadline = Instant::now() + grace;
@@ -603,6 +656,17 @@ impl Attempt {
         wait_deadline: Instant,
         waits: &mut JoinSet<()>,
     ) -> std::result::Result<(), Fault> {
+        // Asked by the sandbox, not guest code: no context operation.
+        if matches!(op, HostOp::ComputeAllowance) {
+            let result = match self.compute_allowance() {
+                Ok(grant) => Ok(serde_json::to_value(grant).map_err(|e| {
+                    fault_msg(Kind::Infrastructure, "internal_error", &e.to_string())
+                })?),
+                Err(error) => Err(op_reply(error)?),
+            };
+            sandbox.op_result(exec, call, result).await;
+            return Ok(());
+        }
         self.usage.rpc_calls += 1;
         if self.usage.rpc_calls > self.engine.options.exec.host_ops.saturating_mul(self.scale) {
             return Err(fault(Kind::Limit, "rpc_limit"));
@@ -653,7 +717,38 @@ impl Attempt {
         Ok(())
     }
 
+    /// `HostOp::ComputeAllowance`: reserves the execution's share of the
+    /// account's daily `ctx.compute` budget at its first call; asked again,
+    /// the same grant (a refusal is not kept: a later call may get one).
+    fn compute_allowance(&mut self) -> Result<funrun_proto::ipc::ComputeGrant> {
+        if self.engine.is_aborted(&self.job.id) {
+            return Err(fault(Kind::Permission, "cancelled").into());
+        }
+        if let Some(r) = &self.compute {
+            return Ok(funrun_proto::ipc::ComputeGrant {
+                ms: r.ms,
+                refused: None,
+            });
+        }
+        match self
+            .engine
+            .reserve_compute(&self.job.account, self.engine.options.exec.compute_ms)
+        {
+            Ok(r) => {
+                let ms = r.ms;
+                self.compute = Some(r);
+                Ok(funrun_proto::ipc::ComputeGrant { ms, refused: None })
+            }
+            Err(refused) => Ok(refused.grant()),
+        }
+    }
+
     async fn op(&mut self, op: HostOp) -> Result<Value> {
+        // Stopped (cancel, deleted program, forced deployment): an op that
+        // arrives after the abort writes nothing, user storage included.
+        if self.engine.is_aborted(&self.job.id) {
+            return Err(fault(Kind::Permission, "cancelled").into());
+        }
         match op {
             HostOp::StateGet { key } => self.state_get(&key),
             HostOp::StateSet { key, value } => self.state_set(key, value),
@@ -682,7 +777,7 @@ impl Attempt {
                 if !is_execution_id(&id) {
                     return Err(invalid("id", "invalid execution id"));
                 }
-                let (_, records) = snapshot(
+                let (_, records, _) = snapshot(
                     &self.engine,
                     &self.job.account,
                     self.job.replay.as_deref(),
@@ -718,6 +813,7 @@ impl Attempt {
                 Ok(Value::Null)
             }
             HostOp::JobWait { .. } => unreachable!("handled by start_wait"),
+            HostOp::ComputeAllowance => unreachable!("handled by handle"),
             storage => {
                 let started = Instant::now();
                 self.io_waited_ms = 0.0;
@@ -1322,7 +1418,9 @@ impl Attempt {
         if let Some(bad) = ids.iter().find(|id| !is_execution_id(id)) {
             return Err(invalid("ids", format!("invalid execution id {bad}")));
         }
-        let Some(slot) = Engine::enter_wait(&self.engine, &self.job.account) else {
+        let Some(mut slot) =
+            Engine::enter_wait(&self.engine, &self.job.account, &self.job.workflow)
+        else {
             return Err(fault_msg(
                 Kind::Program,
                 "job_wait_limit",
@@ -1340,7 +1438,15 @@ impl Attempt {
         let account = self.job.account.clone();
         let replay = self.job.replay.clone();
         waits.spawn(async move {
-            let answer = wait_for_jobs(&engine, &account, replay.as_deref(), &ids, deadline).await;
+            let answer = wait_for_jobs(
+                &engine,
+                &account,
+                replay.as_deref(),
+                &ids,
+                deadline,
+                Some(&mut slot),
+            )
+            .await;
             drop(slot);
             let reply = answer.map_err(|error| match op_reply(error) {
                 Ok(reply) => reply,
@@ -1403,12 +1509,30 @@ impl Attempt {
         self.usage.read_ms = self.usage.read_ms.max(reported.read_ms);
         self.usage.read_bytes = reported.read_bytes;
         self.usage.read_calls = reported.read_calls;
+        self.usage.compute_ms = self.usage.compute_ms.max(reported.compute_ms);
+        self.usage.compute_calls = self.usage.compute_calls.max(reported.compute_calls);
+        self.usage.compute_trades = self.usage.compute_trades.max(reported.compute_trades);
         self.usage.peak_memory_bytes = self.usage.peak_memory_bytes.max(reported.peak_heap_bytes);
         self.unsettled = Some(Unsettled {
             cpu_ms: reported.cpu_ms,
             read_bytes: reported.read_bytes,
             read_ms: reported.read_ms,
         });
+    }
+
+    /// What the execution's `ctx.compute` calls used so far, reported while
+    /// one runs: kept (clamped like the final usage), so that a process
+    /// killed in a call still charges it to the day (`fail` records it).
+    fn compute_progress(&mut self, compute_ms: f64, compute_trades: u64) {
+        let reported = self.clamp(&SandboxUsage {
+            compute_ms,
+            compute_trades,
+            compute_calls: 1,
+            ..SandboxUsage::default()
+        });
+        self.usage.compute_ms = self.usage.compute_ms.max(reported.compute_ms);
+        self.usage.compute_trades = self.usage.compute_trades.max(reported.compute_trades);
+        self.usage.compute_calls = self.usage.compute_calls.max(1);
     }
 
     fn clamp(&self, r: &SandboxUsage) -> SandboxUsage {
@@ -1690,9 +1814,12 @@ impl Attempt {
         m.usages.push((self.usage.clone(), output, outcome));
         drop(m);
         observe_failure(&self.engine, job, &self.usage, &reason, Ok(outcome));
-        if crate::error::kinds::retried(failure.kind)
-            && job.attempt < options.account.retry_attempts
-        {
+        if crate::error::kinds::retried_failure(
+            failure.kind,
+            &failure.code,
+            job.attempt,
+            options.account.retry_attempts,
+        ) {
             let after = options.account.retry_backoff_ms * (1u64 << job.attempt.min(20));
             return InlineEnd::Retry(after, Box::new(self.job));
         }
@@ -1741,8 +1868,6 @@ impl Attempt {
     }
 }
 
-/// Records of the listed jobs (`JobRecord`), each followed through its
-/// continuations, and whether they are all final.
 fn io_limit() -> Error {
     crate::storage::storage_error(
         crate::storage::StorageCode::IoLimit,
@@ -1750,19 +1875,26 @@ fn io_limit() -> Error {
     )
 }
 
-/// Only the jobs of the same context are visible: a replay's from that
-/// replay, live work's from live work (`replay`: the caller's).
+/// `(id, workflow)` of jobs not ended yet.
+type Pending = Vec<(String, String)>;
+
+/// The records of `ids` (`JobRecord`, each one followed to its last
+/// continuation), whether they are all final, and `(id, workflow)` of those
+/// last continuations still to end. Only the jobs of the same context are
+/// visible: a replay's from that replay, live work's from live work
+/// (`replay`: the caller's).
 fn snapshot(
     engine: &Engine,
     account: &str,
     replay: Option<&str>,
     ids: &[String],
-) -> Result<(bool, Vec<JobRecord>)> {
+) -> Result<(bool, Vec<JobRecord>, Pending)> {
     #[cfg(test)]
     tests::SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     engine.db.read(|s| {
         let mut all_final = true;
         let mut out = Vec::with_capacity(ids.len());
+        let mut pending = Vec::new();
         for id in ids {
             let mut job = s
                 .job(account, id)?
@@ -1780,9 +1912,12 @@ fn snapshot(
             }
             let record = job.record(id);
             all_final &= record.status.is_final();
+            if !record.status.is_final() {
+                pending.push((job.id.clone(), job.workflow.clone()));
+            }
             out.push(record);
         }
-        Ok((all_final, out))
+        Ok((all_final, out, pending))
     })
 }
 
@@ -1817,11 +1952,16 @@ async fn wait_for_jobs(
     replay: Option<&str>,
     ids: &[String],
     deadline: Instant,
+    mut slot: Option<&mut WaitSlot>,
 ) -> Result<Value> {
     let mut changes = engine.subscribe_changes();
     loop {
         changes.borrow_and_update();
-        let (all_final, jobs) = snapshot(engine, account, replay, ids)?;
+        let (all_final, jobs, pending) = snapshot(engine, account, replay, ids)?;
+        // What it waits for may start on a draining process (and only that).
+        if let Some(slot) = slot.as_deref_mut() {
+            slot.track(&pending);
+        }
         if all_final || Instant::now() >= deadline {
             return Ok(serde_json::to_value(&jobs)?);
         }
@@ -1916,6 +2056,7 @@ pub(crate) mod tests {
             None,
             std::slice::from_ref(&job.id),
             deadline,
+            None,
         )
         .await
         .unwrap();
@@ -1928,7 +2069,7 @@ pub(crate) mod tests {
         let id = job.id.clone();
         let waiting = tokio::spawn(async move {
             let deadline = Instant::now() + Duration::from_secs(10);
-            wait_for_jobs(&engine2, "alice", None, &[id], deadline).await
+            wait_for_jobs(&engine2, "alice", None, &[id], deadline, None).await
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         engine.cancel("alice", &job.id).unwrap();

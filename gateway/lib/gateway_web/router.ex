@@ -26,7 +26,7 @@ defmodule GatewayWeb.Router do
   end
 
   # User storage: any content type in and out (no `accepts`), same API key
-  # and quotas as the other functions routes.
+  # and rate limit as the other functions routes.
   pipeline :storage do
     plug(GatewayWeb.Plugs.ApiKey)
   end

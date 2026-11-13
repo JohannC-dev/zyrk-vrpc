@@ -3,7 +3,7 @@ mod common;
 
 use common::*;
 use funrun::model::{JobStatus, completion_id};
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[tokio::test]
 async fn deployment_reads_composition_and_persistent_state_work_across_calls() {
@@ -541,29 +541,334 @@ async fn an_account_that_keeps_the_only_sandbox_busy_gives_it_up_to_another() {
         },
     );
     let code = program(json!({
-        "long": [{"sleep": 10_000}, ret(json!("late"))],
+        "long": [{"sleep": 1_500}, ret(json!("long"))],
         "quick": [ret(json!("ok"))],
     }));
     h.deploy_ok("alice", "p", &code).await;
     h.deploy_ok("bob", "p", &code).await;
     let long = h.launch("alice", "p", "long", json!(null), "long");
     rounds(&h, 5, || h.engine.running().contains(&long.id)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
     let quick = h.launch("bob", "p", "quick", json!(null), "quick");
-    // Bob gets the process once Alice has kept it busy for hold_ms.
-    // (Not `settle`: it waits for every running attempt, Alice's too.)
+    // Bob waits: Alice's process drains, starting nothing new of hers.
+    rounds(&h, 5, || {
+        h.engine
+            .monitor
+            .incidents()
+            .iter()
+            .any(|e| e.kind == "sandbox_draining")
+    })
+    .await;
+    let later = h.launch("alice", "p", "quick", json!(null), "later");
+    // (Not `settle`: it waits for every running attempt.)
     let job = |a: &str, id: &str| h.db.read(|s| s.job(a, id)).unwrap().unwrap();
-    rounds(&h, 5, || !job("bob", &quick.id).status.is_active()).await;
-    let done = job("bob", &quick.id);
-    assert_eq!(done.status, JobStatus::Succeeded, "{done:?}");
-    // Alice's attempt was preempted (an infrastructure failure: retried).
+    rounds(&h, 10, || !job("bob", &quick.id).status.is_active()).await;
+    let bob = job("bob", &quick.id);
+    assert_eq!(bob.status, JobStatus::Succeeded, "{bob:?}");
+    // Alice's execution was not stopped nor started again: it finished,
+    // before Bob got the process.
     let alice = job("alice", &long.id);
-    assert_ne!(alice.status, JobStatus::Succeeded, "{alice:?}");
-    let incidents = h.engine.monitor.incidents();
+    assert_eq!(alice.status, JobStatus::Succeeded, "{alice:?}");
+    assert_eq!((alice.attempt, &alice.result), (1, &Some(json!("long"))));
+    assert!(alice.ended_at <= bob.ended_at, "{alice:?} {bob:?}");
+    // Her next one waited for Bob's.
+    rounds(&h, 10, || !job("alice", &later.id).status.is_active()).await;
+    let later = job("alice", &later.id);
+    assert_eq!(later.status, JobStatus::Succeeded, "{later:?}");
+    assert!(bob.ended_at <= later.ended_at, "{bob:?} {later:?}");
     assert!(
-        incidents.iter().any(|e| e.kind == "sandbox_preempted"),
-        "{incidents:?}"
+        !h.engine
+            .monitor
+            .incidents()
+            .iter()
+            .any(|e| e.kind == "sandbox_preempted")
     );
-    h.engine.cancel("alice", &long.id).unwrap();
+    h.close().await;
+}
+
+fn drains_of(h: &Harness, account: &str) -> usize {
+    h.engine
+        .monitor
+        .incidents()
+        .iter()
+        .filter(|e| e.kind == "sandbox_draining" && e.account.as_deref() == Some(account))
+        .count()
+}
+
+#[tokio::test]
+async fn a_parent_waiting_on_a_draining_process_still_gets_its_child() {
+    // A child that returns at once, then one that continues twice (its
+    // continuations are what the parent waits for).
+    for child in ["child", "chained"] {
+        let h = Harness::with_pool(
+            |o| o.exec.wall_ms = 4_000,
+            |p| {
+                p.max_processes = 1;
+                p.hold_ms = 300;
+            },
+        );
+        let code = program(json!({
+            // Starts and waits for its child once the drain has begun.
+            "parent": [
+                {"sleep": 1_000},
+                op_as("JobStart", json!({"function": child, "args": {"cursor": 0}}), "id"),
+                op_as("JobWait", json!({"ids": [var("id")]}), "r"),
+                ret(var("r")),
+            ],
+            "child": [ret(json!("child"))],
+            "chained": [
+                {"if": {"$eq": [arg("cursor"), 2]}, "then": [ret(json!("child"))]},
+                op_as("Continue", json!({"args": {"cursor": {"$add": [arg("cursor"), 1]}}}), "next"),
+                ret(var("next")),
+            ],
+            "quick": [ret(json!("ok"))],
+        }));
+        h.deploy_ok("alice", "p", &code).await;
+        h.deploy_ok("bob", "p", &code).await;
+        let parent = h.launch("alice", "p", "parent", json!(null), "parent");
+        rounds(&h, 5, || h.engine.running().contains(&parent.id)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let quick = h.launch("bob", "p", "quick", json!(null), "quick");
+        rounds(&h, 5, || drains_of(&h, "alice") > 0).await;
+        let later = h.launch("alice", "p", "quick", json!(null), "later");
+        let job = |a: &str, id: &str| h.db.read(|s| s.job(a, id)).unwrap().unwrap();
+        rounds(&h, 10, || !job("alice", &parent.id).status.is_active()).await;
+        let parent = job("alice", &parent.id);
+        assert_eq!(parent.status, JobStatus::Succeeded, "{child}: {parent:?}");
+        // The child ran (it used to stay queued to the parent's deadline).
+        let waited = parent.result.clone().unwrap();
+        assert_eq!(waited[0]["status"], "succeeded", "{child}: {parent:?}");
+        assert_eq!(waited[0]["result"], "child", "{child}: {parent:?}");
+        rounds(&h, 10, || !job("bob", &quick.id).status.is_active()).await;
+        rounds(&h, 10, || !job("alice", &later.id).status.is_active()).await;
+        let (bob, later) = (job("bob", &quick.id), job("alice", &later.id));
+        assert_eq!(bob.status, JobStatus::Succeeded, "{child}: {bob:?}");
+        // Other work of the account still waits for the account waiting.
+        assert!(bob.ended_at <= later.ended_at, "{child}: {bob:?} {later:?}");
+        h.close().await;
+    }
+}
+
+#[tokio::test]
+async fn executions_waiting_for_each_other_cannot_keep_a_process_from_draining() {
+    // A starts B and C; each one waits 300 ms for the next in the ring (A
+    // for C, C for B, B for A), then continues: the continuation of one is
+    // what another waits for. While the drain let every awaited job start,
+    // the process never drained. (B and C start 100 and 200 ms late: one
+    // of the three always runs, the process is never idle.)
+    let h = Harness::with_pool(
+        |o| o.exec.wall_ms = 1_500,
+        |p| {
+            p.max_processes = 1;
+            p.hold_ms = 300;
+        },
+    );
+    let step = |name: &str| {
+        json!([
+            {"if": {"$eq": [arg("round"), 0]}, "then": [{"sleep": arg("delay")}]},
+            op_as("JobWait", json!({"ids": [arg("peer")], "timeout_ms": 300}), "r"),
+            {"if": {"$eq": [arg("round"), 30]}, "then": [
+                op("StateSet", json!({"key": name, "value": true})),
+                ret(json!("done")),
+            ]},
+            op_as("Continue", json!({"args": {"peer": arg("peer"), "round": {"$add": [arg("round"), 1]}}}), "next"),
+            ret(var("next")),
+        ])
+    };
+    let start = |function: &str, peer: Value, delay: u64, var: &str| {
+        op_as(
+            "JobStart",
+            json!({"function": function, "args": {"peer": peer, "round": 0, "delay": delay}}),
+            var,
+        )
+    };
+    let code = program(json!({
+        "a": [
+            {"if": {"$eq": [arg("peer"), null]}, "then": [
+                start("b", json!({"$exec": "id"}), 100, "b"),
+                start("c", var("b"), 200, "c"),
+                op_as("Continue", json!({"args": {"peer": var("c"), "round": 0, "delay": 0}}), "next"),
+                ret(var("next")),
+            ]},
+            {"invoke": "a_step", "args": {"peer": arg("peer"), "round": arg("round"), "delay": 0}, "as": "x"},
+            ret(var("x")),
+        ],
+        "a_step": step("a_done"),
+        "b": step("b_done"),
+        "c": step("c_done"),
+        "quick": [ret(json!("ok"))],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    h.deploy_ok("bob", "p", &code).await;
+    h.launch("alice", "p", "a", json!({}), "a");
+    rounds(&h, 5, || h.engine.running().len() == 3).await;
+    // (Rounds, not a sleep: the continuations start in them.)
+    let busy = std::time::Instant::now();
+    rounds(&h, 5, || {
+        busy.elapsed() >= std::time::Duration::from_millis(500)
+    })
+    .await;
+    let quick = h.launch("bob", "p", "quick", json!(null), "quick");
+    rounds(&h, 5, || drains_of(&h, "alice") > 0).await;
+    let job = |a: &str, id: &str| h.db.read(|s| s.job(a, id)).unwrap().unwrap();
+    rounds(&h, 30, || !job("bob", &quick.id).status.is_active()).await;
+    assert_eq!(job("bob", &quick.id).status, JobStatus::Succeeded);
+    // Bob got the process long before the ring (30 rounds of 300 ms) ended.
+    let done = |key: &str| h.db.read(|s| s.state_get("alice", "p", key)).unwrap();
+    assert_eq!(
+        (done("a_done"), done("b_done"), done("c_done")),
+        (None, None, None)
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn only_the_jobs_of_the_waiting_execution_s_workflow_start_on_a_draining_process() {
+    let h = Harness::with_pool(
+        |o| o.exec.wall_ms = 5_000,
+        |p| {
+            p.max_processes = 1;
+            p.hold_ms = 300;
+        },
+    );
+    let code = program(json!({
+        // Waits for a job of another workflow of the account, whose id it
+        // finds in its state once the drain has begun.
+        "parent": [
+            {"sleep": 1_500},
+            op_as("StateGet", json!({"key": "other"}), "id"),
+            op_as("JobWait", json!({"ids": [var("id")], "timeout_ms": 1_000}), "r"),
+            ret(var("r")),
+        ],
+        "other": [ret(json!("other"))],
+        "quick": [ret(json!("ok"))],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    h.deploy_ok("bob", "p", &code).await;
+    let parent = h.launch("alice", "p", "parent", json!(null), "parent");
+    rounds(&h, 5, || h.engine.running().contains(&parent.id)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let quick = h.launch("bob", "p", "quick", json!(null), "quick");
+    rounds(&h, 5, || drains_of(&h, "alice") > 0).await;
+    let other = h.launch("alice", "p", "other", json!(null), "other");
+    let delta = std::collections::BTreeMap::from([("other".to_string(), Some(json!(other.id)))]);
+    h.db.tx(|s| s.state_apply("alice", "p", &delta)).unwrap();
+    let job = |a: &str, id: &str| h.db.read(|s| s.job(a, id)).unwrap().unwrap();
+    rounds(&h, 10, || !job("alice", &parent.id).status.is_active()).await;
+    let parent = job("alice", &parent.id);
+    assert_eq!(parent.status, JobStatus::Succeeded, "{parent:?}");
+    // The other workflow's job did not start on the draining process.
+    let waited = parent.result.clone().unwrap();
+    assert_eq!(waited[0]["status"], "queued", "{parent:?}");
+    rounds(&h, 10, || !job("bob", &quick.id).status.is_active()).await;
+    rounds(&h, 10, || !job("alice", &other.id).status.is_active()).await;
+    let (bob, other) = (job("bob", &quick.id), job("alice", &other.id));
+    assert_eq!(other.status, JobStatus::Succeeded, "{other:?}");
+    assert!(bob.ended_at <= other.ended_at, "{bob:?} {other:?}");
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_drain_is_called_off_when_its_account_has_nothing_queued_any_more() {
+    let h = Harness::with_pool(
+        |o| o.exec.wall_ms = 8_000,
+        |p| {
+            p.max_processes = 1;
+            p.hold_ms = 300;
+        },
+    );
+    let code = program(json!({
+        "long": [{"sleep": 4_000}, ret(json!("long"))],
+        "quick": [ret(json!("ok"))],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    h.deploy_ok("bob", "p", &code).await;
+    let long = h.launch("alice", "p", "long", json!(null), "long");
+    rounds(&h, 5, || h.engine.running().contains(&long.id)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let quick = h.launch("bob", "p", "quick", json!(null), "quick");
+    rounds(&h, 5, || drains_of(&h, "alice") > 0).await;
+    // Bob gives up: Alice's process serves her again.
+    h.engine.cancel("bob", &quick.id).unwrap();
+    let later = h.launch("alice", "p", "quick", json!(null), "later");
+    let job = |a: &str, id: &str| h.db.read(|s| s.job(a, id)).unwrap().unwrap();
+    rounds(&h, 10, || !job("alice", &later.id).status.is_active()).await;
+    let later = job("alice", &later.id);
+    assert_eq!(later.status, JobStatus::Succeeded, "{later:?}");
+    assert!(
+        h.engine.running().contains(&long.id),
+        "{later:?} waited for the long one"
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn a_drain_is_called_off_when_its_account_got_another_place() {
+    let h = Harness::with_pool(
+        |o| o.exec.wall_ms = 8_000,
+        |p| {
+            p.max_processes = 2;
+            p.hold_ms = 300;
+        },
+    );
+    let code = program(json!({
+        "long": [{"sleep": 4_000}, ret(json!("long"))],
+        "medium": [{"sleep": 1_000}, ret(json!("medium"))],
+        "quick": [ret(json!("ok"))],
+    }));
+    for account in ["alice", "bob", "dave"] {
+        h.deploy_ok(account, "p", &code).await;
+    }
+    let long = h.launch("alice", "p", "long", json!(null), "long");
+    rounds(&h, 5, || h.engine.running().contains(&long.id)).await;
+    let medium = h.launch("dave", "p", "medium", json!(null), "medium");
+    rounds(&h, 5, || h.engine.running().contains(&medium.id)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    let quick = h.launch("bob", "p", "quick", json!(null), "quick");
+    // Alice's executions end first (both have the same limit; hers started
+    // first): her process is the one drained.
+    rounds(&h, 5, || drains_of(&h, "alice") > 0).await;
+    assert_eq!(drains_of(&h, "dave"), 0);
+    let job = |a: &str, id: &str| h.db.read(|s| s.job(a, id)).unwrap().unwrap();
+    // Dave's process frees first: Bob gets it.
+    rounds(&h, 10, || !job("bob", &quick.id).status.is_active()).await;
+    assert_eq!(job("bob", &quick.id).status, JobStatus::Succeeded);
+    let later = h.launch("alice", "p", "quick", json!(null), "later");
+    rounds(&h, 10, || !job("alice", &later.id).status.is_active()).await;
+    let later = job("alice", &later.id);
+    assert_eq!(later.status, JobStatus::Succeeded, "{later:?}");
+    assert!(
+        h.engine.running().contains(&long.id),
+        "{later:?} waited for the long one"
+    );
+    h.close().await;
+}
+
+#[tokio::test]
+async fn an_account_refused_does_not_make_another_drain() {
+    let h = Harness::with_pool(
+        |o| o.exec.wall_ms = 8_000,
+        |p| {
+            p.max_processes = 1;
+            p.hold_ms = 300;
+        },
+    );
+    let code = program(json!({
+        "long": [{"sleep": 1_500}, ret(json!("long"))],
+        "quick": [ret(json!("ok"))],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    h.deploy_ok("bob", "p", &code).await;
+    let long = h.launch("alice", "p", "long", json!(null), "long");
+    rounds(&h, 5, || h.engine.running().contains(&long.id)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    h.launch("bob", "p", "quick", json!(null), "quick");
+    h.upstream.state().disabled.insert("bob".into());
+    for _ in 0..10 {
+        h.engine.tick().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(drains_of(&h, "alice"), 0);
     h.close().await;
 }
 

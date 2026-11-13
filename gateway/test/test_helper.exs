@@ -20,8 +20,7 @@ defmodule Gateway.TestKeys do
           "hash" => Gateway.Keys.hash(raw),
           "status" => "active",
           "accountStatus" => "active",
-          "limits" =>
-            Map.merge(%{"rpm" => 100, "daily" => 1000, "ws" => 10, "subs" => 10}, limits)
+          "limits" => Map.merge(%{"ws" => 10, "subs" => 10}, limits)
         }
       ])
 

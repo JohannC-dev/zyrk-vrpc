@@ -66,7 +66,7 @@ defmodule Gateway.ConvexSyncTest do
     %{pem: pem}
   end
 
-  defp snapshot(rpm) do
+  defp snapshot(ws) do
     %{
       type: "Transition",
       startVersion: %{querySet: 0, ts: "AAAAAAAAAAA=", identity: 0},
@@ -86,10 +86,7 @@ defmodule Gateway.ConvexSyncTest do
                 "hash" => Keys.hash(@raw),
                 "status" => "active",
                 "accountStatus" => "active",
-                "limits" => %{"rpm" => rpm, "daily" => 1000.0, "ws" => 1.0, "subs" => 5.0},
-                "usageDay" => Gateway.Usage.day(),
-                "usageToday" => 0.0,
-                "usageSessionToday" => 0.0
+                "limits" => %{"ws" => ws, "subs" => 5.0}
               }
             ]
           }
@@ -141,9 +138,9 @@ defmodule Gateway.ConvexSyncTest do
                     }}
 
     assert {:error, :auth_unavailable} = Keys.verify(@raw)
-    send(server, {:push, snapshot(60.0)})
+    send(server, {:push, snapshot(1.0)})
     wait(fn -> match?({:ok, _}, Keys.verify(@raw)) end)
-    assert {:ok, %{limits: %{"rpm" => 60}}} = Keys.verify(@raw)
+    assert {:ok, %{limits: %{"ws" => 1}}} = Keys.verify(@raw)
     assert %{live: true, connected: true} = ConvexSync.status()
 
     # Les pings serveur prolongent la fraîcheur.
@@ -161,7 +158,7 @@ defmodule Gateway.ConvexSyncTest do
       server,
       {:push,
        %{
-         snapshot(60.0)
+         snapshot(1.0)
          | modifications: [
              %{type: "QueryFailed", queryId: 0, errorMessage: "unauthorized", logLines: []}
            ]
@@ -220,7 +217,7 @@ defmodule Gateway.ConvexSyncTest do
                     }},
                    2_000
 
-    send(server, {:push, snapshot(60.0)})
+    send(server, {:push, snapshot(1.0)})
     wait(fn -> ConvexSync.status().live end)
     timers = :sys.get_state(pid).timers
 
@@ -248,9 +245,9 @@ defmodule Gateway.ConvexSyncTest do
     send(next_server, {:push, %{type: "Ping"}})
     refute ConvexSync.status().live
     assert ConvexSync.status().connections == 2
-    send(next_server, {:push, snapshot(120.0)})
+    send(next_server, {:push, snapshot(2.0)})
     wait(fn -> ConvexSync.status().live end)
-    assert {:ok, %{limits: %{"rpm" => 120}}} = Keys.verify(@raw)
+    assert {:ok, %{limits: %{"ws" => 2}}} = Keys.verify(@raw)
   end
 
   defp wait(fun, tries \\ 1_000) do

@@ -14,7 +14,7 @@ defmodule Gateway.FunctionsChannelTest do
       "accountStatus" => "active",
       "accountId" => "stream-account",
       "functionsEnabled" => true,
-      "limits" => %{"rpm" => 100, "daily" => 1000, "ws" => 2, "subs" => 4}
+      "limits" => %{"ws" => 2, "subs" => 4}
     }
 
     Gateway.Keys.put_all([row])

@@ -223,7 +223,12 @@ async fn frames_cursors_and_measurements() {
             assert_eq!(a.file.len() as u64, b["zstdBytes"].as_u64().unwrap());
             let raw = zstd::stream::decode_all(&a.file[..]).unwrap();
             assert_eq!(&raw[..4], b"ZHB1");
-            assert!(a.usage.as_deref().unwrap().contains("dayBytes="));
+            let usage = a.usage.as_deref().unwrap();
+            assert!(
+                usage.starts_with("bytes=") && usage.contains(";readMs="),
+                "{usage}"
+            );
+            assert!(!usage.contains("dayBytes"), "no daily budget: {usage}");
             hours.push(hour);
             after = Some(hour);
         } else if let Some(c) = a.meta["resumeAfterHour"].as_i64() {
@@ -267,31 +272,27 @@ async fn a_read_stops_between_hours_at_its_deadline() {
     h.close().await;
 }
 
+/// No daily budget: an account that already exported a lot today (far more
+/// than the old 4 GiB / 30 min budget, in its measurements) still exports.
 #[tokio::test]
-async fn the_daily_budget_is_enforced_and_clear() {
+async fn there_is_no_daily_budget() {
     let built = store();
     let h = Harness::new();
-    let limits = ExportLimits {
-        daily_bytes: 1,
-        ..ExportLimits::default()
-    };
-    let s = serve(&h, Some(export(&built, limits))).await;
+    let s = serve(&h, Some(export(&built, ExportLimits::default()))).await;
+    let now = funrun::model::now_ms();
+    h.engine
+        .db
+        .tx(|st| st.measure_export("acct", now, 1 << 40, 86_400_000.0))
+        .unwrap();
     let mint = address("mint", 0);
-    let first = s
-        .get(&path("token", &mint, None), "acct", Some(TOKEN))
-        .await;
-    assert_eq!(first.status, 200);
-    let over = s
-        .get(&path("token", &mint, Some(H0)), "acct", Some(TOKEN))
-        .await;
-    assert_eq!(over.status, 429);
-    assert_eq!(over.meta["error"]["code"], "export_budget_exhausted");
-    assert!(over.meta["retryAfterMs"].as_i64().unwrap() > 0);
-    // Another account has its own budget.
-    let other = s
-        .get(&path("token", &mint, None), "other", Some(TOKEN))
-        .await;
-    assert_eq!(other.status, 200);
+    for after in [None, Some(H0)] {
+        let r = s
+            .get(&path("token", &mint, after), "acct", Some(TOKEN))
+            .await;
+        assert_eq!(r.status, 200, "{}", r.meta);
+    }
+    let (status, _, _, _) = s.json(&format!("/v1/info/{mint}"), "acct").await;
+    assert_eq!(status, 200);
     h.close().await;
 }
 
@@ -536,7 +537,6 @@ async fn data_routes_have_the_guards_of_the_export() {
     }
     // The funrun token.
     let limits = ExportLimits {
-        daily_bytes: 1,
         global: 2,
         ..ExportLimits::default()
     };
@@ -551,17 +551,14 @@ async fn data_routes_have_the_guards_of_the_export() {
         (429, json!("export_busy"))
     );
     drop(held);
-    // The daily budget, in the bytes of the answers: spent by the first.
+    // No daily budget: the reads that follow all pass.
     assert_eq!(s.json(&totals, "acct").await.0, 200);
-    let (status, body, _, _) = s.json(&format!("/v1/info/{mint}"), "acct").await;
-    assert_eq!(status, 429);
-    assert_eq!(body["error"]["code"], "export_budget_exhausted");
-    assert!(body["retryAfterMs"].as_i64().unwrap() > 0);
-    let (status, body, _, _) = s.json(&path("token", &mint, None), "acct").await;
-    assert_eq!(
-        (status, body["error"]["code"].clone()),
-        (429, json!("export_budget_exhausted"))
-    );
+    let (status, _, _, _) = s.json(&format!("/v1/info/{mint}"), "acct").await;
+    assert_eq!(status, 200);
+    let hour = s
+        .get(&path("token", &mint, None), "acct", Some(TOKEN))
+        .await;
+    assert_eq!(hour.status, 200, "{}", hour.meta);
     assert_eq!(s.json(&totals, "other").await.0, 200);
     // Not URL-encoded UTF-8.
     let (status, body, _, _) = s.json("/v1/volume/search?since=%ff", "other").await;
@@ -573,8 +570,8 @@ async fn data_routes_have_the_guards_of_the_export() {
 }
 
 /// A read the request gave up on (its deadline passed: `history_timeout`)
-/// still does its work on its blocking thread: it is charged to the day's
-/// budget when it ends, as any other read.
+/// still does its work on its blocking thread: it is counted in the day's
+/// measurements when it ends, as any other read.
 #[tokio::test]
 async fn a_read_the_request_gave_up_on_is_charged_all_the_same() {
     use funrun::export::DataCall;
@@ -650,4 +647,241 @@ fn without_the_open_hours_index_the_start_says_so() {
     let (live, warning) = funrun::export::reader_live(Some("/run/live".into()));
     assert!(matches!(live, Live::Snapshot(_)));
     assert_eq!(warning, None);
+}
+
+impl Server {
+    async fn post(&self, path: &str, account: &str, body: Value) -> (u16, Value) {
+        let response = self
+            .client
+            .post(format!("{}{path}", self.url))
+            .header("x-functions-account", account)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+}
+
+fn compute_plan() -> Value {
+    json!({"range": {"since": H0 * H, "until": (H0 + 6) * H}, "groupBy": ["token"], "allowPartial": true,
+        "measures": {"n": {"count": true}, "v": {"sum": "quoteAmount"}, "buyers": {"countDistinct": "trader"}}})
+}
+
+/// Without the timings of a run.
+fn timeless(mut v: Value) -> Value {
+    if let Some(a) = v.as_array_mut() {
+        return Value::Array(a.drain(..).map(timeless).collect());
+    }
+    v["stats"]["cpuMs"] = Value::Null;
+    v["stats"]["wallMs"] = Value::Null;
+    v
+}
+
+/// `POST /v1/compute`: what `ctx.compute` answers (same reader and engine),
+/// its errors with their codes and kinds, the account's daily budget (less
+/// what its running executions hold), the request's deadline, and the
+/// measurements of a day with only compute calls.
+#[tokio::test]
+async fn compute_route_answers_charges_and_refuses() {
+    use funrun_proto::columns::HistoryReader;
+    use funrun_proto::compute::{self as pc, Budget, Control};
+    use std::sync::atomic::AtomicU64;
+    let built = store();
+    let h = Harness::with(|o| o.account.compute_daily_ms = 60_000);
+    let e = export(&built, ExportLimits::default());
+    let s = serve(&h, Some(e.clone())).await;
+    // The answer, as the engine gives it to a function.
+    let now = (H0 + 7) * H;
+    let reader = ColumnsReader::open(built.dir.path(), Live::Off).unwrap();
+    let want = {
+        let (cpu, trades) = (AtomicU64::new(0), AtomicU64::new(0));
+        let never = || false;
+        let plans = pc::parse(&compute_plan(), now).unwrap();
+        let control = Control {
+            budget: Budget::default(),
+            cancelled: &never,
+            cpu_ns: &cpu,
+            trades: &trades,
+            now_ms: now,
+        };
+        reader.compute(&plans, &control).unwrap()[0].to_json()
+    };
+    let (status, got) = s
+        .post("/v1/compute", "acct", json!({"plan": compute_plan()}))
+        .await;
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(timeless(got.clone()), timeless(want), "{got}");
+    assert_eq!(got["length"], 1);
+    // An array of plans answers an array.
+    let (status, got) = s
+        .post(
+            "/v1/compute",
+            "acct",
+            json!({"plan": [compute_plan(), compute_plan()]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(got.as_array().unwrap().len(), 2);
+    // Errors: a plan the parser refuses, plans spanning more than 31 days.
+    let (status, got) = s
+        .post(
+            "/v1/compute",
+            "acct",
+            json!({"plan": {"range": {"last": "1h"}}}),
+        )
+        .await;
+    assert_eq!(
+        (
+            status,
+            got["error"]["code"].clone(),
+            got["error"]["kind"].clone()
+        ),
+        (400, json!("invalid_plan"), json!("program")),
+        "{got}"
+    );
+    let far = json!({"range": {"since": H0 * H - 40 * 24 * H, "until": H0 * H - 39 * 24 * H},
+        "measures": {"n": {"count": true}}});
+    let (status, got) = s
+        .post(
+            "/v1/compute",
+            "acct",
+            json!({"plan": [far, compute_plan()]}),
+        )
+        .await;
+    assert_eq!(
+        (status, got["error"]["code"].clone()),
+        (400, json!("invalid_window")),
+        "{got}"
+    );
+    // Not a JSON body of {plan}.
+    let (status, _) = s.post("/v1/compute", "acct", json!({"plans": 1})).await;
+    assert_eq!(status, 400);
+    // A day with only compute calls shows in the measurements (the calls
+    // that ran: refused plans are not charged).
+    let m = h.engine.db.read(|st| st.measurements("acct")).unwrap();
+    assert_eq!(m[0]["attempts"], 0, "{m}");
+    assert_eq!(m[0]["computeCalls"], 2, "{m}");
+    // The request's deadline: answered history_timeout, charged all the same.
+    let past = std::time::Instant::now() - Duration::from_secs(1);
+    let r = e.compute(&h.engine, "acct", compute_plan(), past).await;
+    assert_eq!(r.status(), 503);
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap())
+            .unwrap();
+    assert_eq!(body["error"]["code"], "history_timeout", "{body}");
+    let m = h.engine.db.read(|st| st.measurements("acct")).unwrap();
+    assert_eq!(m[0]["computeCalls"], 3, "{m}");
+    // One read at a time per account (shared with exports).
+    let held = e.try_slot("acct").unwrap();
+    let (status, got) = s
+        .post("/v1/compute", "acct", json!({"plan": compute_plan()}))
+        .await;
+    assert_eq!(
+        (status, got["error"]["code"].clone()),
+        (429, json!("export_busy"))
+    );
+    drop(held);
+    // What the account's running executions hold is not given again.
+    let all = h.engine.reserve_compute("acct", u64::MAX).unwrap();
+    assert!(all.ms > 0 && all.ms <= 60_000);
+    let (status, got) = s
+        .post("/v1/compute", "acct", json!({"plan": compute_plan()}))
+        .await;
+    assert_eq!(
+        (status, got["error"]["code"].clone()),
+        (429, json!("compute_limit")),
+        "{got}"
+    );
+    // Only held, not used: a retry in seconds, not at midnight.
+    assert_eq!(got["retryAfterMs"], 5000, "{got}");
+    let message = got["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("reserved by its other executions") && !message.contains("00:00"),
+        "{got}"
+    );
+    // Another account is not affected; released, the account computes again.
+    assert_eq!(
+        s.post("/v1/compute", "other", json!({"plan": compute_plan()}))
+            .await
+            .0,
+        200
+    );
+    drop(all);
+    assert_eq!(
+        s.post("/v1/compute", "acct", json!({"plan": compute_plan()}))
+            .await
+            .0,
+        200
+    );
+    // The day's budget used up: refused until midnight.
+    h.engine
+        .db
+        .tx(|st| st.measure_compute("acct", funrun::model::now_ms(), 60_000.0, 0))
+        .unwrap();
+    let (status, got) = s
+        .post("/v1/compute", "acct", json!({"plan": compute_plan()}))
+        .await;
+    assert_eq!(
+        (
+            status,
+            got["error"]["code"].clone(),
+            got["error"]["kind"].clone()
+        ),
+        (429, json!("compute_limit"), json!("limit"))
+    );
+    assert!(
+        got["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("00:00 UTC")
+            && got["retryAfterMs"].as_i64().unwrap() > 5000,
+        "{got}"
+    );
+    // Without an export on this server.
+    let off = serve(&h, None).await;
+    let (status, got) = off
+        .post("/v1/compute", "acct", json!({"plan": compute_plan()}))
+        .await;
+    assert_eq!(
+        (status, got["error"]["code"].clone()),
+        (503, json!("history_unavailable"))
+    );
+    h.close().await;
+}
+
+/// Reservations taken while others end (usage recorded, then released) never
+/// give out more than the day's budget: the usage is read under the
+/// reservations' lock (the window it closes is too short to hit reliably
+/// from here: this checks the sum, not the old race).
+#[test]
+fn compute_reservations_racing_with_releases_stay_within_the_day() {
+    const DAY_MS: u64 = 2_000;
+    let h = Harness::with(|o| o.account.compute_daily_ms = DAY_MS);
+    let granted = std::sync::atomic::AtomicU64::new(0);
+    std::thread::scope(|threads| {
+        for _ in 0..6 {
+            threads.spawn(|| {
+                for _ in 0..3_000 {
+                    if let Ok(r) = h.engine.reserve_compute("acct", 3) {
+                        granted.fetch_add(r.ms, std::sync::atomic::Ordering::Relaxed);
+                        // The whole share used, recorded, then released.
+                        h.engine
+                            .db
+                            .tx(|st| {
+                                st.measure_compute("acct", funrun::model::now_ms(), r.ms as f64, 0)
+                            })
+                            .unwrap();
+                        drop(r);
+                    }
+                }
+            });
+        }
+    });
+    let granted = granted.into_inner();
+    assert!(granted <= DAY_MS, "{granted} ms granted out of {DAY_MS}");
+    assert!(granted >= DAY_MS - 3, "{granted}");
 }

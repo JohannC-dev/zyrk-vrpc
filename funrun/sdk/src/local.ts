@@ -36,6 +36,7 @@ import {
 } from "./local-replay.js";
 import {
   LocalData,
+  canonical,
   ReadFailed,
   spec as readSpec,
   type ReadFailure,
@@ -77,6 +78,41 @@ function batchReadsFromEnv(): boolean {
   }
   return on;
 }
+
+/** A saved `ctx.compute` answer (`ComputeResult::to_json`). */
+interface SavedCompute {
+  length: number;
+  keys: string[];
+  measures: string[];
+  columns: Record<
+    string,
+    { type: "text" | "f64" | "int"; values: (string | number | null)[] }
+  >;
+  coverage: Json;
+  complete: boolean;
+  skipped: number;
+  stats: Json;
+}
+
+/** Bytes of JSON lines a result written to storage may have (hosted:
+ * `funrun_proto::compute::MAX_OUTPUT_BYTES`, one storage object). */
+const COMPUTE_OUTPUT_BYTES = 64 * 2 ** 20;
+
+/** One row of a result as a JSON line, as the sandbox writes it. */
+const computeLine = (r: SavedCompute, row: number): string => {
+  const parts = [...r.keys, ...r.measures].map((n) => {
+    const c = r.columns[n]!;
+    const v = c.values[row];
+    const value =
+      c.type === "f64"
+        ? typeof v === "number" && Number.isFinite(v)
+          ? v
+          : null
+        : v;
+    return `${JSON.stringify(n)}:${JSON.stringify(value)}`;
+  });
+  return `{${parts.join(",")}}\n`;
+};
 
 let bootstrapText: string | undefined;
 /** The sandbox bootstrap shipped with the package (see scripts/build.mjs). */
@@ -318,6 +354,11 @@ interface Exec {
   pending: number;
   io: { bytes: number };
   startedAt: number;
+  /**
+   * Wall time spent in history reads (hours, totals, info, volume search),
+   * each call counted up to `readCallWaitMs`: given back to `wallMs`.
+   */
+  readWaitMs: number;
   done: Promise<void>;
   finish: () => void;
 }
@@ -531,6 +572,7 @@ export class LocalRunner {
       pending: 0,
       io: { bytes: 0 },
       startedAt: 0,
+      readWaitMs: 0,
       done,
       finish,
     };
@@ -704,7 +746,7 @@ export class LocalRunner {
       e.usage.outputBytes += size;
       // Checked before anything is committed, as the service ends an
       // execution at 60 s (here it is only measured: nothing is preempted).
-      if (performance.now() - e.startedAt > this.limits.exec.wallMs)
+      if (this.#wallUsed(e) > this.limits.exec.wallMs)
         throw limit(
           "wall_limit",
           `The execution ran over ${this.limits.exec.wallMs} ms (measured locally, not preempted)`,
@@ -831,6 +873,51 @@ export class LocalRunner {
       new HostError(kindOfSdkCode(f.code), f.code, f.message, f.retryAfterMs);
     const guestJson = (v: unknown) =>
       realm.JSON.parse(JSON.stringify(v) ?? "null") as unknown;
+    // ctx.compute: answers saved by `zyrk export --compute`
+    // (`ComputeResult::to_json` of the service), as the sandbox hands them
+    // to the guest: text columns as arrays, numbers as Float64Array, exact
+    // integers as bigint (or null).
+    const computeOutputs = new Map<
+      number,
+      { result: SavedCompute; row: number }
+    >();
+    let computeNext = 0;
+    const computeSummary = (r: SavedCompute) => ({
+      length: r.length,
+      keys: r.keys,
+      measures: r.measures,
+      coverage: r.coverage,
+      complete: r.complete,
+      skipped: r.skipped,
+      stats: r.stats,
+    });
+    const computeObject = (r: SavedCompute) => {
+      const o = guestJson(computeSummary(r)) as Record<string, unknown>;
+      const columns = new realm.Object() as Record<string, unknown>;
+      for (const n of [...r.keys, ...r.measures]) {
+        const c = r.columns[n]!;
+        columns[n] =
+          c.type === "f64"
+            ? realm.Float64Array.from(
+                c.values.map((v) =>
+                  v === "NaN"
+                    ? NaN
+                    : v === "Infinity"
+                      ? Infinity
+                      : v === "-Infinity"
+                        ? -Infinity
+                        : Number(v),
+                ),
+              )
+            : c.type === "int"
+              ? realm.Array.from(
+                  c.values.map((v) => (v === null ? null : BigInt(String(v)))),
+                )
+              : realm.Array.from(c.values);
+      }
+      o.columns = columns;
+      return o;
+    };
     const ms = (v: unknown) =>
       typeof v === "number" && Number.isFinite(v) && Math.abs(v) < 9e15
         ? Math.trunc(v)
@@ -870,6 +957,13 @@ export class LocalRunner {
       )
         throw readLimit();
     };
+    // The wall time of one read, given back to `wallMs` as the service does.
+    const waited = (t0: number) => {
+      e.readWaitMs += Math.min(
+        performance.now() - t0,
+        this.limits.exec.readCallWaitMs,
+      );
+    };
     const data = () => {
       if (!this.data)
         throw sdkError(
@@ -890,6 +984,7 @@ export class LocalRunner {
     ) => {
       let value: Json | undefined;
       let failed: ReadFailure | undefined;
+      const t0 = performance.now();
       try {
         value = answer();
         failed = value === undefined ? failure() : undefined;
@@ -897,6 +992,8 @@ export class LocalRunner {
         if (error instanceof ReadFailed)
           throw sdkError(fromRead(error.failure));
         throw error;
+      } finally {
+        waited(t0);
       }
       if (failed) throw sdkError(fromRead(failed));
       if (value === undefined)
@@ -990,6 +1087,7 @@ export class LocalRunner {
           throw error;
         } finally {
           e.usage.readMs += performance.now() - t0;
+          waited(t0);
           sample();
         }
         if (hour === null) return null;
@@ -1035,6 +1133,86 @@ export class LocalRunner {
           () => data().infoFailure(mint),
           `No exported info for ${mint} (exports by older versions saved only its totals): zyrk export --totals ${mint}`,
         );
+      },
+      // The service reserves the execution's share of the daily budget at
+      // the first ctx.compute; local runs have no daily budget.
+      computeAsk: () => realm.Promise.resolve(),
+      compute: (text: unknown, toStorage: unknown) => {
+        readAllowed();
+        e.usage.readCalls++;
+        let plan: unknown;
+        try {
+          plan = JSON.parse(String(text));
+        } catch {
+          throw sdkError(program("invalid_plan", "The plan is not JSON"));
+        }
+        // The answer the service gave at export (same engine): local runs
+        // and hosted ones see the same result.
+        const answer = saved(
+          () => data().computeResult(plan),
+          () => data().computeFailure(plan),
+          `No exported result for this plan: zyrk export --compute '${canonical(plan)}'`,
+        );
+        if (toStorage === true) {
+          // The bootstrap writes one output at a time, as hosted.
+          if (computeOutputs.size > 0)
+            throw sdkError(
+              program(
+                "invalid_argument",
+                "One ctx.compute output at a time per execution: await the one being written first",
+              ),
+            );
+          if (Array.isArray(answer))
+            throw sdkError(
+              program("invalid_plan", "output writes the result of one plan"),
+            );
+          // One storage object holds it all, as hosted: refused before any
+          // write.
+          const result = answer as SavedCompute;
+          let bytes = 0;
+          for (let row = 0; row < result.length; row++)
+            bytes += Buffer.byteLength(computeLine(result, row), "utf8");
+          if (bytes > COMPUTE_OUTPUT_BYTES)
+            throw sdkError(
+              limit(
+                "compute_result_limit",
+                `the result is ${Math.ceil(bytes / 2 ** 20)} MiB of JSON lines (${result.length} rows), more than the ${COMPUTE_OUTPUT_BYTES / 2 ** 20} MiB of one storage object: add a limit, a top or a having, group less finely, or split the range into several calls`,
+              ),
+            );
+          const handle = computeNext++;
+          computeOutputs.set(handle, {
+            result: answer as SavedCompute,
+            row: 0,
+          });
+          return guestJson({
+            handle,
+            summary: computeSummary(answer as SavedCompute),
+          });
+        }
+        return Array.isArray(answer)
+          ? realm.Array.from(
+              answer.map((a) => computeObject(a as SavedCompute)),
+            )
+          : computeObject(answer as SavedCompute);
+      },
+      computeChunk: (handle: unknown) => {
+        const o = computeOutputs.get(Number(handle));
+        if (!o)
+          throw sdkError(program("invalid_argument", "Unknown compute output"));
+        const r = o.result;
+        if (o.row >= r.length) return null;
+        let text = "";
+        while (o.row < r.length && text.length < 4 * 1024 * 1024 - 64 * 1024) {
+          text += computeLine(r, o.row);
+          o.row++;
+        }
+        const bytes = Buffer.from(text, "utf8");
+        const out = new realm.Uint8Array(bytes.length);
+        out.set(bytes);
+        return out;
+      },
+      computeDrop: (handle: unknown) => {
+        computeOutputs.delete(Number(handle));
       },
       volume: (text: unknown) => {
         readAllowed();
@@ -1086,8 +1264,17 @@ export class LocalRunner {
     };
   }
 
+  /** Wall time counted against `wallMs`: history reads left out, as hosted. */
+  #wallUsed(e: Exec): number {
+    return (
+      performance.now() -
+      e.startedAt -
+      Math.min(e.readWaitMs, this.limits.exec.readWaitMs)
+    );
+  }
+
   #checkWall(e: Exec) {
-    if (performance.now() - e.startedAt > this.limits.exec.wallMs) {
+    if (this.#wallUsed(e) > this.limits.exec.wallMs) {
       e.fatal ??= limit(
         "wall_limit",
         `The execution ran over ${this.limits.exec.wallMs} ms`,
@@ -1361,8 +1548,7 @@ export class LocalRunner {
             "job_wait_limit",
             `At most ${account.parallelExecutions - 1} executions wait at once`,
           );
-        const left =
-          this.limits.exec.wallMs - (performance.now() - e.startedAt);
+        const left = this.limits.exec.wallMs - this.#wallUsed(e);
         const timeout = Math.max(
           0,
           Math.min(

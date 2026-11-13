@@ -20,7 +20,7 @@ defmodule Gateway.KeyChangesTest do
         "accountStatus" => "active",
         "accountId" => "acct-1",
         "functionsEnabled" => true,
-        "limits" => %{"rpm" => 100, "daily" => 1000, "ws" => 3, "subs" => 5},
+        "limits" => %{"ws" => 3, "subs" => 5},
         "usageDay" => "2026-11-12",
         "usageToday" => 0,
         "accountUsageToday" => 0
@@ -78,7 +78,7 @@ defmodule Gateway.KeyChangesTest do
     # none of them refuses or narrows a new connection.
     Keys.put_all([row(@a), row(@b)])
     Keys.put_all([row(@a, %{"usageToday" => 7, "accountUsageToday" => 9}), row(@b)])
-    raised = limits(%{"ws" => 9, "subs" => 9, "rpm" => 1, "daily" => 1})
+    raised = limits(%{"ws" => 9, "subs" => 9})
     Keys.put_all([row(@a, raised), row(@b)])
     Keys.put_all([row(@a, Map.put(raised, "functionsEnabled", false)), row(@b)])
     Keys.put_all([row(@a, raised), row(@b)])

@@ -1,6 +1,6 @@
 import { v } from "convex/values";
 import { query } from "./_generated/server";
-import { DEFAULT_LIMITS, requireActive, requireAdmin } from "./lib";
+import { RATE_LIMIT_PER_SECOND, accountLimits, requireActive, requireAdmin } from "./lib";
 
 export const mine = query({
   args: { days: v.optional(v.number()) },
@@ -11,7 +11,7 @@ export const mine = query({
       .query("usageDaily")
       .withIndex("user_day", (q) => q.eq("userId", u._id).gte("day", since))
       .collect();
-    return { limits: u.limits ?? DEFAULT_LIMITS, rows: rows.map(({ keyId, day, requests, wsMessages, rejected }) => ({ keyId, day, requests, wsMessages, rejected })) };
+    return { limits: accountLimits(u), ratePerSecond: RATE_LIMIT_PER_SECOND, rows: rows.map(({ keyId, day, requests, wsMessages, rejected }) => ({ keyId, day, requests, wsMessages, rejected })) };
   },
 });
 

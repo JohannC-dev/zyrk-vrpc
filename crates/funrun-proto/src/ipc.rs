@@ -107,7 +107,7 @@ pub enum ToSandbox {
     Unload {
         code_hash: String,
     },
-    Run(RunRequest),
+    Run(Box<RunRequest>),
     OpResult {
         exec: ExecId,
         call: CallId,
@@ -139,6 +139,30 @@ pub enum FromSandbox {
         exec: ExecId,
         outcome: Outcome,
         usage: Usage,
+    },
+    /// While a `ctx.compute` call runs, about every second: what the
+    /// execution's calls used so far (server time of every thread, trades),
+    /// charged to the account's daily budget even when the process dies
+    /// before `Done`. Untrusted, clamped like [`Usage`].
+    Progress {
+        exec: ExecId,
+        compute_ms: f64,
+        compute_trades: u64,
+    },
+    /// Wall time `exec` has spent waiting for history reads so far, in
+    /// total, at most `ExecLimits::read_wait_ms`. The sandbox pushes its
+    /// wall deadline back by a read wait only once it has sent it, so the
+    /// orchestrator, which pushes its own deadline back by the largest value
+    /// received, never stops an execution the sandbox still lets run. Sent
+    /// in steps (`funrun_sandbox::watchdog::READ_WAIT_STEP`), possibly once
+    /// more after `Done` (ignored). `attempt` is the one of the `Run`
+    /// (`ExecutionMeta::attempt`): a late report never applies to the next
+    /// attempt of the same execution. `None` (older sandboxes): any.
+    ReadWait {
+        exec: ExecId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
+        wait_ms: u64,
     },
 }
 
@@ -353,6 +377,31 @@ pub enum HostOp {
         #[serde(default)]
         drop_if_full: bool,
     },
+    /// Sent by the sandbox itself (never by guest code) before the first
+    /// `ctx.compute` call of an execution: the orchestrator reserves then,
+    /// not at the start, at most `ExecLimits::compute_ms` of what is left of
+    /// the account's daily `ctx.compute` budget, held until the execution
+    /// ends. Answered with a [`ComputeGrant`]; asked again, the same grant.
+    /// Not counted as a context operation.
+    ComputeAllowance,
+}
+
+/// The answer to [`HostOp::ComputeAllowance`]: `ms` of server time this
+/// execution may use, or (`ms` 0) why none is left.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ComputeGrant {
+    pub ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<ComputeRefused>,
+}
+
+/// Why no `ctx.compute` time is left: thrown to the guest as is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ComputeRefused {
+    pub code: String,
+    pub message: String,
+    #[serde(default)]
+    pub retry_after_ms: Option<u64>,
 }
 
 /// Lakebed's `StoragePutOptions`.
@@ -461,6 +510,14 @@ pub struct Usage {
     /// CPU time spent serving history reads (not in `cpu_ms`).
     #[serde(default)]
     pub read_ms: f64,
+    /// Server CPU time of the `ctx.compute` calls (every thread).
+    #[serde(default)]
+    pub compute_ms: f64,
+    #[serde(default)]
+    pub compute_calls: u64,
+    /// Trades read by the `ctx.compute` calls.
+    #[serde(default)]
+    pub compute_trades: u64,
 }
 
 /// Where a job stands, as `ctx.jobs.wait` and `ctx.jobs.result` answer it

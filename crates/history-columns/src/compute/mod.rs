@@ -1,0 +1,1153 @@
+//! `ctx.compute`: plans run over one read of their hours, natively.
+//!
+//! A call reads each hour of its window once for all its plans (and all
+//! tokens): from the hour's pre-decoded columns when they are current
+//! (`crate::derived`), else from its blocks (`crate::allhours`, same
+//! pieces), or from the live index for an open hour. When every plan names
+//! its tokens (a few), each token is read as `ctx.data` reads it instead.
+//!
+//! Passes over the hours, each on `budget.threads` workers, outputs merged
+//! in increasing hour (or token) order whatever the threads (deterministic):
+//! 1. creations, when a plan needs them (`ageMs`, `isCreator`, an age key,
+//!    `created`): from the tail of derived files (a few KB an hour);
+//! 2. stages (`with`), when a plan has some: their measures per token;
+//! 3. the plans.
+//!
+//! Bounded: CPU time of every thread and trades read (from the caller's
+//! budget, checked between pieces), memory (estimated: see [`Run::memory`]),
+//! rows of a result; cancellation checked between pieces.
+pub(crate) mod anchor;
+pub(crate) mod eval;
+pub(crate) mod hour;
+
+use crate::{ColumnsReader, HOUR, Index, Target, allhours, batch::Scan, derived, row};
+use anyhow::{Context, Result};
+use eval::{CPlan, Creation, Creations, Groups, HourPlan, Shared, StageValues};
+use funrun_proto::columns::{BatchSource, ReadError, ReadRequest, Scope, SideFilter};
+use funrun_proto::compute::{self as pc, ComputeResult, Control, Plan, Stats, Window};
+use hour::{Create, Key, Keys, Piece};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+use token_history::serve::{
+    open::{LiveCoverage, RowRef},
+    query,
+};
+
+/// A call's error with its stable code (`funrun_proto::compute::codes`).
+#[derive(Debug, Clone)]
+pub struct ComputeError {
+    pub code: &'static str,
+    pub message: String,
+}
+impl ComputeError {
+    pub fn new(code: &'static str, message: String) -> ComputeError {
+        ComputeError { code, message }
+    }
+}
+impl std::fmt::Display for ComputeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for ComputeError {}
+
+/// A read error carried through `anyhow`.
+#[derive(Debug)]
+struct ReadErrorBox(ReadError);
+impl std::fmt::Display for ReadErrorBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.0.code, self.0.message)
+    }
+}
+impl std::error::Error for ReadErrorBox {}
+
+/// `ReadError` of a call's error.
+pub(crate) fn call_error(e: anyhow::Error) -> ReadError {
+    if let Some(c) = e.downcast_ref::<ComputeError>() {
+        return ReadError {
+            code: c.code.into(),
+            message: c.message.clone(),
+            retry_after_ms: None,
+        };
+    }
+    if let Some(r) = e.downcast_ref::<ReadErrorBox>() {
+        return r.0.clone();
+    }
+    crate::read_error(e)
+}
+
+/// Plans whose tokens are all named, at most this many in all, are run
+/// over token reads (`ctx.data`'s reads) instead of whole hours.
+pub const TOKEN_READS_MAX: usize = 64;
+/// Trades of an open hour per piece.
+const OPEN_PIECE: usize = 1 << 16;
+
+/// CPU time of the calling thread, ns.
+pub fn thread_cpu_ns() -> u64 {
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: plain clock read into a local.
+    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+}
+
+/// What a call reads: an hour of the store or of the live index, or one
+/// token (token reads).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Job {
+    Sealed(i64),
+    Open(i64),
+    Token(String),
+}
+
+/// Where a job's trades come from, loaded.
+enum Loaded {
+    /// A derived file of an hour: its chunks decoded one at a time.
+    Derived(i64, Box<derived::DerivedHour>),
+    /// Pieces in memory, each with the hour of its file.
+    Mem(Vec<(i64, Piece)>),
+}
+
+/// One job's input: its dictionary, creations (with their hours), trades.
+struct Input {
+    /// The job's hour file (`None`: a token read).
+    hour: Option<i64>,
+    /// Bytes the read left held besides the pieces ([`SEALED_READ_BYTES`]
+    /// for an hour read from its blocks).
+    read_bytes: u64,
+    keys: Keys,
+    creates: Vec<(i64, Create)>,
+    trades: Loaded,
+    /// A sealed hour's on-chain order, when a plan reads `orderFlags`.
+    order: Option<Order>,
+}
+
+/// `order.t2` of a sealed hour joined to its trades by row.
+struct Order {
+    /// `None`: no current file (every trade `unknownNotCovered`).
+    reader: Option<token_history::order::OrderReader>,
+    /// First row of each block.
+    starts: hour::FxMap<u32, u32>,
+}
+impl Order {
+    fn open(dir: &std::path::Path, files: &token_history::thp2::HourFiles) -> Result<Order> {
+        use token_history::order::{OrderFile, OrderReader, order_revision};
+        let row = &files.row;
+        let rev = order_revision(&row.name, row.rows, &row.receipt);
+        let reader = OrderFile::open_hour(dir, &row.name)?
+            .filter(|f| f.revision == rev && u64::from(f.rows) == row.rows)
+            .map(OrderReader::new);
+        Ok(Order {
+            reader,
+            starts: files.blocks.iter().map(|b| (b.id, b.row_start)).collect(),
+        })
+    }
+    /// Fills the order columns of a piece of a sealed hour as a read with
+    /// `withOrder` gives them: the flags and transaction of the trade's
+    /// row, the rank of its operation's event.
+    fn fill(&mut self, p: &mut Piece) -> Result<()> {
+        use token_history::order::{NO_EVENT, NO_TX};
+        p.order_flags.clear();
+        p.order_tx.clear();
+        p.order_event.clear();
+        let start = self.starts.get(&p.block).copied();
+        for (i, &pos) in p.pos.iter().enumerate() {
+            let (f, tx, ev) = match (&mut self.reader, start) {
+                (Some(r), Some(s)) if pos != hour::NONE => {
+                    let o = r.get(s + pos)?;
+                    (o.flags, o.tx, o.event_of(p.op[i] as usize))
+                }
+                _ => (hour::ORDER_UNKNOWN, NO_TX, NO_EVENT),
+            };
+            p.order_flags.push(f);
+            p.order_tx.push(tx);
+            p.order_event.push(ev);
+        }
+        Ok(())
+    }
+}
+
+/// Hours read by a call, by source.
+#[derive(Default, Clone, Copy)]
+struct Count {
+    derived: u64,
+    sealed: u64,
+    open: u64,
+    trades: u64,
+}
+
+/// Estimated bytes are multiplied by this (in 1/16) before they are
+/// compared with the budget: what the allocator keeps around the tables
+/// and vectors (headers, freed pages not returned, a table and its copy
+/// while it grows). Measured on a real day (`docs/research/compute-memory.md`).
+const GROWTH_16THS: u64 = 20;
+/// Bytes a worker holds while it reads a sealed hour from its blocks (no
+/// current derived file): its blocks decompressed, rows, the hour's pieces
+/// and dictionary, what the allocator keeps of them. Measured on a real
+/// day (about 0.9 M trades an hour): 210 to 250 MiB per worker, with the
+/// growth factor applied to this as to the rest.
+const SEALED_READ_BYTES: u64 = 160 << 20;
+
+/// Tokens of an open hour read between two memory checks of its load.
+const LOAD_CHECK_MINTS: usize = 256;
+/// Bytes of one creation held by a load (hour, mint, time, line, creator).
+const CREATE_BYTES: u64 = std::mem::size_of::<(i64, Create)>() as u64;
+
+/// What a load holds so far: its dictionary, pieces and creations.
+fn loading_bytes(keys: &Keys, pieces: &[Piece], creates: usize) -> u64 {
+    keys.bytes() + pieces.iter().map(Piece::bytes).sum::<u64>() + creates as u64 * CREATE_BYTES
+}
+
+/// Largest estimate a call of this process reached (tests, benches).
+#[doc(hidden)]
+pub static PEAK_ESTIMATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The state every thread of a call shares.
+struct Run<'a> {
+    control: &'a Control<'a>,
+    /// A plan reads `orderFlags`.
+    order: bool,
+    abort: AtomicBool,
+    error: Mutex<Option<anyhow::Error>>,
+    count: Mutex<Count>,
+    /// Bytes held by the call between passes (creations, stage values).
+    kept: AtomicU64,
+    /// Bytes of the pass's merged state (the call's groups, anchors, keys).
+    merged: AtomicU64,
+    /// Bytes of the jobs' outputs waiting to be merged.
+    pending: AtomicU64,
+    /// Bytes of each worker's job in progress (its input and groups).
+    working: Vec<AtomicU64>,
+}
+
+impl Run<'_> {
+    fn stopped(&self) -> bool {
+        self.abort.load(Ordering::Relaxed) || (self.control.cancelled)()
+    }
+    fn fail(&self, e: anyhow::Error) {
+        let mut g = self.error.lock().unwrap();
+        if g.is_none() {
+            *g = Some(e);
+        }
+        self.abort.store(true, Ordering::Relaxed);
+    }
+    /// Charges the CPU the calling thread used since `last`, and checks the
+    /// budgets and cancellation.
+    fn charge(&self, last: &mut u64) -> Result<()> {
+        let now = thread_cpu_ns();
+        let c = self.control;
+        let spent = now.saturating_sub(*last);
+        *last = now;
+        let used = c.cpu_ns.fetch_add(spent, Ordering::Relaxed) + spent;
+        if (c.cancelled)() {
+            anyhow::bail!(ComputeError::new(
+                "cancelled",
+                "the execution was stopped".into()
+            ));
+        }
+        if used > c.budget.cpu_ns {
+            anyhow::bail!(ComputeError::new(
+                pc::codes::LIMIT,
+                format!(
+                    "the call used its {} s of server time: narrow the range or the tokens, or split the work into several calls",
+                    c.budget.cpu_ns / 1_000_000_000
+                ),
+            ));
+        }
+        if c.trades.load(Ordering::Relaxed) > c.budget.trades {
+            anyhow::bail!(ComputeError::new(
+                pc::codes::LIMIT,
+                format!(
+                    "the call read more than {} trades: narrow the range or the tokens",
+                    c.budget.trades
+                ),
+            ));
+        }
+        Ok(())
+    }
+    /// Every byte the call holds, estimated: what was kept from earlier
+    /// passes, the merged state, the outputs waiting, the jobs in progress,
+    /// and `extra` (what the caller is about to allocate).
+    fn held(&self, extra: u64) -> u64 {
+        self.kept.load(Ordering::Relaxed)
+            + self.merged.load(Ordering::Relaxed)
+            + self.pending.load(Ordering::Relaxed)
+            + self
+                .working
+                .iter()
+                .map(|w| w.load(Ordering::Relaxed))
+                .sum::<u64>()
+            + extra
+    }
+    /// Checks [`Run::held`] (the tables times the allocator's growth, plus
+    /// `extra`: rows and texts about to be built, sized as allocated)
+    /// against the budget.
+    fn memory(&self, extra: u64) -> Result<()> {
+        let bytes = (self.held(0).saturating_mul(GROWTH_16THS) / 16).saturating_add(extra);
+        PEAK_ESTIMATE.fetch_max(bytes, Ordering::Relaxed);
+        if bytes > self.control.budget.memory_bytes {
+            anyhow::bail!(ComputeError::new(
+                pc::codes::MEMORY_LIMIT,
+                format!(
+                    "the call needs more than {} MiB (groups, distinct values, rows of the result): group less finely, narrow the range, or filter more",
+                    self.control.budget.memory_bytes >> 20
+                ),
+            ));
+        }
+        Ok(())
+    }
+    fn trades(&self, n: u64) {
+        self.control.trades.fetch_add(n, Ordering::Relaxed);
+        self.count.lock().unwrap().trades += n;
+    }
+}
+
+/// What a pass does with each job, on the workers.
+trait Work: Sync {
+    type Out: Send;
+    /// `slot`: where the job publishes the bytes it holds as it goes.
+    fn work(&self, input: Input, run: &Run, slot: &AtomicU64) -> Result<Self::Out>;
+    /// Bytes an output holds until it is merged.
+    fn out_bytes(&self, _out: &Self::Out) -> u64 {
+        0
+    }
+    /// The pass reads only creations.
+    fn creations_only(&self) -> bool {
+        false
+    }
+}
+
+impl ColumnsReader {
+    /// `HistoryReader::compute`.
+    pub fn compute_plans(
+        &self,
+        plans: &[Plan],
+        control: &Control,
+    ) -> Result<Vec<ComputeResult>, ReadError> {
+        let started = Instant::now();
+        let mut cpu = thread_cpu_ns();
+        let out = self.compute_inner(plans, control);
+        let spent = thread_cpu_ns().saturating_sub(cpu);
+        cpu = control.cpu_ns.fetch_add(spent, Ordering::Relaxed) + spent;
+        let mut out = out.map_err(call_error)?;
+        let wall = started.elapsed().as_secs_f64() * 1e3;
+        for r in &mut out {
+            r.stats.cpu_ms = cpu as f64 / 1e6;
+            r.stats.wall_ms = wall;
+        }
+        Ok(out)
+    }
+
+    fn compute_inner(&self, plans: &[Plan], control: &Control) -> Result<Vec<ComputeResult>> {
+        anyhow::ensure!(!plans.is_empty(), "no plan");
+        // Coverage of each plan's window, checked before any work.
+        let mut c = self.conn(None)?;
+        crate::reload_hours(&mut c.store)?;
+        let mut sealed: Vec<i64> = c.store.hours.keys().copied().collect();
+        sealed.sort_unstable();
+        let live: LiveCoverage = self
+            .open
+            .as_ref()
+            .map(|o| o.curves().coverage(&c.store.hours))
+            .unwrap_or_default();
+        let mut coverages = Vec::with_capacity(plans.len());
+        for p in plans {
+            let w = p.hull();
+            let cov = query::coverage_live(&c.store, &live, w.since, w.until)?;
+            crate::require(&cov, p.allow_partial).map_err(ReadErrorBox)?;
+            coverages.push(cov);
+        }
+        self.give(c);
+        // Plans and their stages.
+        let arcs: Vec<Arc<Plan>> = plans.iter().map(|p| Arc::new(p.clone())).collect();
+        let mut stages: Vec<CPlan> = Vec::new();
+        let mut mains: Vec<CPlan> = Vec::new();
+        for p in &arcs {
+            let ids: Vec<usize> = (0..p.stages.len()).map(|s| stages.len() + s).collect();
+            for s in 0..p.stages.len() {
+                stages.push(CPlan::new(p, Some(s), Vec::new()));
+            }
+            mains.push(CPlan::new(p, None, ids));
+        }
+        let hull = Window {
+            since: plans.iter().map(|p| p.hull().since).min().unwrap(),
+            until: plans.iter().map(|p| p.hull().until).max().unwrap(),
+        };
+        // Token reads when every plan names a few tokens, else hours.
+        let tokens: Option<Vec<String>> = {
+            let mut all: Vec<String> = Vec::new();
+            let mut every = true;
+            for p in plans {
+                match &p.tokens {
+                    Some(t) => all.extend(t.iter().cloned()),
+                    None => every = false,
+                }
+            }
+            all.sort();
+            all.dedup();
+            (every && all.len() <= TOKEN_READS_MAX).then_some(all)
+        };
+        let jobs: Vec<Job> = match &tokens {
+            Some(t) => t.iter().cloned().map(Job::Token).collect(),
+            None => {
+                let (first, last) = (
+                    hull.since.div_euclid(HOUR) - 1,
+                    (hull.until - 1).div_euclid(HOUR) + 1,
+                );
+                let mut v: BTreeMap<i64, Job> = BTreeMap::new();
+                for h in sealed.iter().filter(|h| (first..=last).contains(*h)) {
+                    v.insert(*h, Job::Sealed(*h));
+                }
+                for h in live.hours.iter().filter(|h| (first..=last).contains(*h)) {
+                    v.entry(*h).or_insert(Job::Open(*h));
+                }
+                v.into_values().collect()
+            }
+        };
+        let run = Run {
+            control,
+            order: plans
+                .iter()
+                .any(|p| p.needs(pc::Field::OrderFlags) || p.needs_sequence()),
+            abort: AtomicBool::new(false),
+            error: Mutex::new(None),
+            count: Mutex::new(Count::default()),
+            kept: AtomicU64::new(0),
+            merged: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
+            working: (0..64).map(|_| AtomicU64::new(0)).collect(),
+        };
+        let mut passes = 0u64;
+        // 1. Creations.
+        let mut creations = Creations::default();
+        if mains.iter().chain(&stages).any(|p| p.needs_creations) {
+            let work = CreationsWork { window: hull };
+            self.run_pass(&jobs, hull, &work, &run, &mut |out: Vec<(
+                Key,
+                Creation,
+            )>| {
+                for (k, c) in out {
+                    creations.add(k, c);
+                }
+                Ok(())
+            })?;
+            creations.finish();
+            passes += 1;
+            run.kept.store(creations.bytes(), Ordering::Relaxed);
+            run.memory(0)?;
+            // Hours read again by the next pass: counted once.
+            *run.count.lock().unwrap() = Count::default();
+        }
+        // 2. Stages.
+        let mut stage_values: Vec<StageValues> = Vec::new();
+        if !stages.is_empty() {
+            let shared = Shared {
+                creations: &creations,
+                stages: &[],
+            };
+            let (groups, mut keys) = self.run_plans(&jobs, hull, &stages, &shared, &run)?;
+            passes += 1;
+            let mut left: u64 = groups.iter().map(Groups::mem).sum();
+            for (p, g) in stages.iter().zip(groups) {
+                left = left.saturating_sub(g.mem());
+                let done: u64 = stage_values.iter().map(eval::stage_bytes).sum();
+                run.merged
+                    .store(left + keys.bytes() + done, Ordering::Relaxed);
+                stage_values.push(eval::finish_stage(p, g, &mut keys, &|extra| {
+                    run.memory(extra)
+                })?);
+            }
+            run.merged.store(0, Ordering::Relaxed);
+            run.kept.fetch_add(
+                stage_values.iter().map(eval::stage_bytes).sum::<u64>(),
+                Ordering::Relaxed,
+            );
+            run.memory(0)?;
+            *run.count.lock().unwrap() = Count::default();
+        }
+        // 3. The plans.
+        let shared = Shared {
+            creations: &creations,
+            stages: &stage_values,
+        };
+        let (groups, mut keys) = self.run_plans(&jobs, hull, &mains, &shared, &run)?;
+        passes += 1;
+        let count = *run.count.lock().unwrap();
+        let mut out = Vec::with_capacity(plans.len());
+        // Finishing: the groups of the plans not finished yet, the call's
+        // keys and the results so far are held; each plan's rows and texts
+        // are checked before they are built (`eval::finish`).
+        let mut left: u64 = groups.iter().map(Groups::mem).sum();
+        let mut results = 0u64;
+        for ((p, g), cov) in mains.iter().zip(groups).zip(coverages) {
+            let skipped = g.skipped;
+            let ngroups = g.len() as u64;
+            if skipped > 0 && !p.plan.allow_partial {
+                anyhow::bail!(ReadErrorBox(ReadError {
+                    code: "partial_coverage".into(),
+                    message: format!(
+                        "the range holds {skipped} operation(s) of the tokens read that normalization rejects; retry with allowPartial"
+                    ),
+                    retry_after_ms: None,
+                }));
+            }
+            left = left.saturating_sub(g.mem());
+            run.merged
+                .store(left + keys.bytes() + results, Ordering::Relaxed);
+            let (columns, length) =
+                eval::finish(p, g, &mut keys, control.budget.result_rows, &|extra| {
+                    run.memory(extra)
+                })?;
+            results += columns
+                .iter()
+                .map(|(n, c)| n.len() as u64 + c.bytes() + 24)
+                .sum::<u64>();
+            let complete = cov["complete"] == true && skipped == 0;
+            out.push(ComputeResult {
+                length,
+                keys: p
+                    .plan
+                    .group_by
+                    .iter()
+                    .map(|k| k.name().to_string())
+                    .collect(),
+                measures: p.plan.measures.iter().map(|m| m.name.clone()).collect(),
+                columns,
+                coverage: cov,
+                complete,
+                skipped,
+                stats: Stats {
+                    hours: count.derived + count.sealed + count.open,
+                    derived_hours: count.derived,
+                    sealed_hours: count.sealed,
+                    open_hours: count.open,
+                    passes,
+                    trades: count.trades,
+                    groups: ngroups,
+                    cpu_ms: 0.0,
+                    wall_ms: 0.0,
+                },
+            });
+        }
+        Ok(out)
+    }
+
+    /// Runs compiled plans over the jobs: their groups, ids of the
+    /// returned dictionary.
+    fn run_plans(
+        &self,
+        jobs: &[Job],
+        hull: Window,
+        plans: &[CPlan],
+        shared: &Shared,
+        run: &Run,
+    ) -> Result<(Vec<Groups>, Keys)> {
+        let work = PlansWork { plans, shared };
+        let mut groups: Vec<Groups> = plans.iter().map(Groups::new).collect();
+        let mut streams: Vec<Option<anchor::Stream>> = plans
+            .iter()
+            .map(|p| p.anchored.then(|| anchor::Stream::new(p)))
+            .collect();
+        let mut keys = Keys::default();
+        self.run_pass(jobs, hull, &work, run, &mut |(hg, hk, hour): (
+            Vec<Groups>,
+            Keys,
+            Option<i64>,
+        )| {
+            for (((p, g), st), mut h) in plans
+                .iter()
+                .zip(groups.iter_mut())
+                .zip(streams.iter_mut())
+                .zip(hg)
+            {
+                match st {
+                    Some(st) => {
+                        let before = st.work;
+                        st.feed(p, std::mem::take(&mut h.items), &hk, &mut keys, hour);
+                        run.control
+                            .trades
+                            .fetch_add(st.work - before, Ordering::Relaxed);
+                        g.skipped += h.skipped;
+                        g.trades += h.trades;
+                    }
+                    None => g.merge(p, h, &hk, &mut keys),
+                }
+            }
+            let mem = groups.iter().map(Groups::mem).sum::<u64>()
+                + streams
+                    .iter()
+                    .flatten()
+                    .map(anchor::Stream::mem)
+                    .sum::<u64>()
+                + keys.bytes();
+            run.merged.store(mem, Ordering::Relaxed);
+            run.memory(0)
+        })?;
+        for ((p, g), st) in plans.iter().zip(groups.iter_mut()).zip(streams) {
+            if let Some(mut st) = st {
+                st.finish(p);
+                g.anchor_rows = Some(st.rows);
+            }
+        }
+        Ok((groups, keys))
+    }
+
+    /// Runs `work` over `jobs` on the call's workers; `merge` takes the
+    /// outputs in job order, on a thread of its own.
+    fn run_pass<W: Work>(
+        &self,
+        jobs: &[Job],
+        hull: Window,
+        work: &W,
+        run: &Run,
+        merge: &mut (dyn FnMut(W::Out) -> Result<()> + Send),
+    ) -> Result<()> {
+        let threads = run
+            .control
+            .budget
+            .threads
+            .clamp(1, 64)
+            .min(jobs.len().max(1));
+        let next = AtomicUsize::new(0);
+        // Outputs waiting for their turn (`None`: nothing to merge), and the
+        // next job to merge.
+        type Waiting<O> = (BTreeMap<usize, (Option<O>, u64)>, usize);
+        let state: Mutex<Waiting<W::Out>> = Mutex::new((BTreeMap::new(), 0));
+        let turn = Condvar::new();
+        let ahead = threads * 2;
+        let creations_only = work.creations_only();
+        std::thread::scope(|s| {
+            for w in 0..threads {
+                let next = &next;
+                let state = &state;
+                let turn = &turn;
+                s.spawn(move || {
+                    let slot = &run.working[w];
+                    let mut cpu = thread_cpu_ns();
+                    let mut all = match allhours::AllHours::open(&self.dir) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            run.fail(e);
+                            turn.notify_all();
+                            return;
+                        }
+                    };
+                    while !run.stopped() {
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(job) = jobs.get(k) else { break };
+                        {
+                            // Not too far ahead of the merge (memory).
+                            let mut g = state.lock().unwrap();
+                            while k >= g.1 + ahead && !run.stopped() {
+                                g = turn.wait_timeout(g, Duration::from_millis(20)).unwrap().0;
+                            }
+                        }
+                        // Until the job publishes what it holds: a sealed
+                        // hour may be read from its blocks.
+                        slot.store(
+                            if matches!(job, Job::Sealed(_)) {
+                                SEALED_READ_BYTES
+                            } else {
+                                0
+                            },
+                            Ordering::Relaxed,
+                        );
+                        let out = self
+                            .load(&mut all, job, hull, creations_only, run, slot)
+                            .and_then(|input| input.map(|i| work.work(i, run, slot)).transpose())
+                            .and_then(|o| run.charge(&mut cpu).map(|_| o));
+                        match out {
+                            Ok(o) => {
+                                let bytes = o.as_ref().map_or(0, |o| work.out_bytes(o));
+                                let mut g = state.lock().unwrap();
+                                run.pending.fetch_add(bytes, Ordering::Relaxed);
+                                slot.store(0, Ordering::Relaxed);
+                                g.0.insert(k, (o, bytes));
+                                drop(g);
+                                turn.notify_all();
+                            }
+                            Err(e) => {
+                                run.fail(e);
+                                turn.notify_all();
+                                break;
+                            }
+                        }
+                    }
+                    let _ = run.charge(&mut cpu);
+                });
+            }
+            let merger = s.spawn(|| {
+                let mut cpu = thread_cpu_ns();
+                loop {
+                    let item = {
+                        let mut g = state.lock().unwrap();
+                        loop {
+                            if run.stopped() || g.1 >= jobs.len() {
+                                break None;
+                            }
+                            let at = g.1;
+                            if let Some((o, bytes)) = g.0.remove(&at) {
+                                g.1 += 1;
+                                turn.notify_all();
+                                break Some((o, bytes));
+                            }
+                            g = turn.wait_timeout(g, Duration::from_millis(20)).unwrap().0;
+                        }
+                    };
+                    let Some((o, bytes)) = item else { break };
+                    let merged = o.map_or(Ok(()), &mut *merge);
+                    run.pending.fetch_sub(bytes, Ordering::Relaxed);
+                    if let Err(e) = merged {
+                        run.fail(e);
+                        turn.notify_all();
+                        break;
+                    }
+                    if let Err(e) = run.charge(&mut cpu) {
+                        run.fail(e);
+                        turn.notify_all();
+                        break;
+                    }
+                }
+                let _ = run.charge(&mut cpu);
+            });
+            let _ = merger.join();
+        });
+        run.pending.store(0, Ordering::Relaxed);
+        for w in &run.working {
+            w.store(0, Ordering::Relaxed);
+        }
+        if let Some(e) = run.error.lock().unwrap().take() {
+            return Err(e);
+        }
+        if run.stopped() {
+            anyhow::bail!(ComputeError::new(
+                "cancelled",
+                "the execution was stopped".into()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Loads one job's input (`None`: nothing there).
+    fn load(
+        &self,
+        all: &mut allhours::AllHours,
+        job: &Job,
+        hull: Window,
+        creations_only: bool,
+        run: &Run,
+        slot: &AtomicU64,
+    ) -> Result<Option<Input>> {
+        match job {
+            Job::Sealed(h) => self.load_sealed(all, *h, creations_only, run),
+            Job::Open(h) => self.load_open(*h, run, slot).map(Some),
+            Job::Token(m) => self
+                .load_token(m, hull, creations_only, run, slot)
+                .map(Some),
+        }
+    }
+
+    fn load_sealed(
+        &self,
+        all: &mut allhours::AllHours,
+        hour: i64,
+        creations_only: bool,
+        run: &Run,
+    ) -> Result<Option<Input>> {
+        let Some((files, seal)) = derived::files_and_seal(all, hour)? else {
+            return Ok(None);
+        };
+        let with_hour = |v: Vec<Create>| v.into_iter().map(|c| (hour, c)).collect();
+        if creations_only {
+            let mut keys = Keys::default();
+            let read = derived::read_creates(&self.dir, &files.name, &files, seal, &mut keys);
+            if let Err(u) = &read {
+                derived::report(&files.name, u);
+            }
+            if let Ok(creates) = read {
+                run.count.lock().unwrap().derived += 1;
+                return Ok(Some(Input {
+                    hour: Some(hour),
+                    read_bytes: 0,
+                    keys,
+                    creates: with_hour(creates),
+                    trades: Loaded::Mem(Vec::new()),
+                    order: None,
+                }));
+            }
+        } else if let Ok(d) = derived::DerivedHour::open(&self.dir, &files.name)
+            .and_then(|d| d.check(&files, seal).map(|_| d))
+            .inspect_err(|u| derived::report(&files.name, u))
+            && let Ok(mut keys) = d.keys().inspect_err(|e| {
+                derived::report(&files.name, &derived::Unusable::Corrupt(format!("{e:#}")))
+            })
+            && let Ok(creates) = d.creates(&mut keys).inspect_err(|e| {
+                derived::report(&files.name, &derived::Unusable::Corrupt(format!("{e:#}")))
+            })
+        {
+            run.count.lock().unwrap().derived += 1;
+            run.trades(d.trades());
+            return Ok(Some(Input {
+                hour: Some(hour),
+                read_bytes: 0,
+                keys,
+                creates: with_hour(creates),
+                trades: Loaded::Derived(hour, Box::new(d)),
+                order: if run.order {
+                    Some(Order::open(&self.dir, &files)?)
+                } else {
+                    None
+                },
+            }));
+        }
+        let stop = || run.stopped();
+        let Some(h) = all.read(&files, &stop)? else {
+            return Ok(None);
+        };
+        run.count.lock().unwrap().sealed += 1;
+        if !creations_only {
+            run.trades(h.pieces.iter().map(|p| p.len() as u64).sum());
+        }
+        Ok(Some(Input {
+            hour: Some(hour),
+            read_bytes: SEALED_READ_BYTES,
+            keys: h.keys,
+            creates: with_hour(h.creates),
+            trades: Loaded::Mem(if creations_only {
+                Vec::new()
+            } else {
+                h.pieces.into_iter().map(|p| (hour, p)).collect()
+            }),
+            order: if run.order && !creations_only {
+                Some(Order::open(&self.dir, &files)?)
+            } else {
+                None
+            },
+        }))
+    }
+
+    /// Every token of an open hour, as `live_hour` reads each one. What it
+    /// holds so far is published in `slot` as it grows (every
+    /// [`LOAD_CHECK_MINTS`] tokens), so the memory limit stops it before it
+    /// has read everything.
+    fn load_open(&self, hour: i64, run: &Run, slot: &AtomicU64) -> Result<Input> {
+        let mut keys = Keys::default();
+        let mut creates = Vec::new();
+        let mut pieces = vec![Piece::new(u32::MAX)];
+        let mints = match &self.open {
+            Some(Index::Open(o)) => o.mints(hour),
+            Some(Index::Snapshot(s)) => s.mints(hour),
+            None => Vec::new(),
+        };
+        for (n, mint) in mints.iter().enumerate() {
+            if n % LOAD_CHECK_MINTS == 0 {
+                if run.stopped() {
+                    break;
+                }
+                if n > 0 {
+                    slot.store(
+                        loading_bytes(&keys, &pieces, creates.len()),
+                        Ordering::Relaxed,
+                    );
+                    run.memory(0)?;
+                }
+            }
+            let t = all_target(mint);
+            let mut scan = Scan::new(&t);
+            let mut found: Vec<(i64, u64, Option<String>)> = Vec::new();
+            let mut each =
+                |refs: &[RowRef], get: &dyn Fn(u32) -> Result<Arc<Vec<u8>>>| -> Result<()> {
+                    let mut frame: Option<(u32, Arc<Vec<u8>>)> = None;
+                    for r in refs {
+                        if frame.as_ref().is_none_or(|f| f.0 != r.frame) {
+                            frame = Some((r.frame, get(r.frame)?));
+                        }
+                        let raw = &frame.as_ref().unwrap().1;
+                        // Refs come from mapped segments: a corrupt one errors.
+                        let line = r
+                            .start
+                            .checked_add(r.len)
+                            .and_then(|end| raw.get(r.start as usize..end as usize))
+                            .context("journal row out of frame")?;
+                        let row = row::from_json(line)?;
+                        scan.row(&t, hour, &row, (r.frame, 0), None)?;
+                        if row::as_str(row.get(row::MINT)) == Some(mint.as_str())
+                            && let Some((time, l, signer)) = allhours::create_of(&row)
+                        {
+                            found.push((time, l, signer.map(str::to_owned)));
+                        }
+                    }
+                    Ok(())
+                };
+            match &self.open {
+                Some(Index::Open(o)) => {
+                    if let Some(p) = o.postings(hour, mint, false) {
+                        each(&p.refs, &|f| Ok(o.frame(&p, f)?.0))?;
+                    }
+                }
+                Some(Index::Snapshot(s)) => {
+                    if let Some(p) = s.postings(hour, mint, false) {
+                        each(&p.refs, &|f| s.frame(&p, f))?;
+                    }
+                }
+                None => {}
+            }
+            let skipped = scan.skipped_times();
+            let batch = scan.finish(hour, BatchSource::Live, true);
+            let id = keys.text_id(mint);
+            let last = pieces.last_mut().unwrap();
+            last.push_batch(&mut keys, id, &batch, skipped, &|_| None)?;
+            if last.len() >= OPEN_PIECE {
+                pieces.push(Piece::new(u32::MAX));
+            }
+            for (time, l, signer) in found {
+                let creator = signer.map(|s| keys.text_id(&s));
+                creates.push((
+                    hour,
+                    Create {
+                        mint: id,
+                        time,
+                        line: u32::try_from(l).context("provider line")?,
+                        creator,
+                    },
+                ));
+            }
+        }
+        run.count.lock().unwrap().open += 1;
+        run.trades(pieces.iter().map(|p| p.len() as u64).sum());
+        Ok(Input {
+            hour: Some(hour),
+            read_bytes: 0,
+            keys,
+            creates,
+            trades: Loaded::Mem(pieces.into_iter().map(|p| (hour, p)).collect()),
+            // No on-chain order for an open hour: `unknownNotCovered`.
+            order: None,
+        })
+    }
+
+    /// One token over the call's window, read as `ctx.data` reads it: one
+    /// piece per hour (plain reads), or its creations (reads with events).
+    /// What it holds so far is published in `slot` after every hour read,
+    /// so the memory limit stops a long window before it is all in memory.
+    fn load_token(
+        &self,
+        mint: &str,
+        hull: Window,
+        creations_only: bool,
+        run: &Run,
+        slot: &AtomicU64,
+    ) -> Result<Input> {
+        let mut keys = Keys::default();
+        let mut creates = Vec::new();
+        let mut pieces = Vec::new();
+        let id = keys.text_id(mint);
+        let mut after = None;
+        let mut held = 0u64;
+        let far = Instant::now() + Duration::from_secs(365 * 86_400);
+        while !run.stopped() {
+            let r = ReadRequest {
+                scope: Scope::Token(mint.to_owned()),
+                since_ms: hull.since,
+                until_ms: hull.until,
+                side: SideFilter::Any,
+                with_signatures: false,
+                allow_partial: true,
+                after_hour: after,
+                // Trades are a plain read's (a read with events makes the
+                // operations of some event rows, a migration's buy, events);
+                // creations come from a read with events.
+                with_market: true,
+                with_events: creations_only,
+                with_order: run.order && !creations_only,
+                with_tx: false,
+            };
+            let got = self.read_export(&r, u32::MAX, far).map_err(ReadErrorBox)?;
+            let Some(b) = got.batch else { break };
+            after = Some(b.hour);
+            if let Some(m) = &b.market {
+                for i in 0..b.len {
+                    if b.side[i] == funrun_proto::columns::SIDE_EVENT
+                        && m.event[i] == funrun_proto::columns::market_flags::EVENT_CREATE
+                    {
+                        let creator = (m.signer[i] >= 0)
+                            .then(|| keys.text_id(&b.addresses[m.signer[i] as usize]));
+                        creates.push((
+                            b.hour,
+                            Create {
+                                mint: id,
+                                time: b.time_ms[i] as i64,
+                                line: b.line[i],
+                                creator,
+                            },
+                        ));
+                    }
+                }
+            }
+            if !creations_only {
+                let mut p = Piece::new(u32::MAX);
+                p.push_batch(&mut keys, id, &b, got.skipped_times, &|_| None)?;
+                run.trades(p.len() as u64);
+                held += p.bytes();
+                pieces.push((b.hour, p));
+            }
+            slot.store(
+                held + keys.bytes() + creates.len() as u64 * CREATE_BYTES,
+                Ordering::Relaxed,
+            );
+            run.memory(0)?;
+        }
+        Ok(Input {
+            hour: None,
+            read_bytes: 0,
+            keys,
+            creates,
+            trades: Loaded::Mem(pieces),
+            order: None,
+        })
+    }
+}
+
+/// A token read's target for every trade of `key`.
+fn all_target(key: &str) -> Target<'_> {
+    Target {
+        key,
+        wallet: false,
+        side: SideFilter::Any,
+        since: i64::MIN,
+        until: i64::MAX,
+        with_signatures: false,
+        market: true,
+        events: false,
+        order: false,
+        tx: false,
+    }
+}
+
+// ---- passes ----------------------------------------------------------------------
+
+/// The creations of each job in a window.
+struct CreationsWork {
+    window: Window,
+}
+
+impl Work for CreationsWork {
+    type Out = Vec<(Key, Creation)>;
+    fn creations_only(&self) -> bool {
+        true
+    }
+    fn out_bytes(&self, out: &Self::Out) -> u64 {
+        eval::vec_bytes(out) + out.len() as u64 * 32
+    }
+    fn work(&self, input: Input, _run: &Run, _slot: &AtomicU64) -> Result<Self::Out> {
+        let mut out = Vec::new();
+        for (h, c) in &input.creates {
+            if !self.window.contains(c.time) {
+                continue;
+            }
+            out.push((
+                input.keys.list[c.mint as usize].clone(),
+                Creation::new(
+                    *h,
+                    c.line,
+                    c.time,
+                    c.creator.map(|k| input.keys.list[k as usize].clone()),
+                ),
+            ));
+        }
+        Ok(out)
+    }
+}
+
+/// Runs plans (or stages) over a job: per plan its groups, ids of the job's
+/// dictionary.
+struct PlansWork<'a> {
+    plans: &'a [CPlan],
+    shared: &'a Shared<'a>,
+}
+
+impl Work for PlansWork<'_> {
+    type Out = (Vec<Groups>, Keys, Option<i64>);
+    fn out_bytes(&self, out: &Self::Out) -> u64 {
+        out.0.iter().map(Groups::mem).sum::<u64>() + out.1.bytes()
+    }
+    fn work(&self, mut input: Input, run: &Run, slot: &AtomicU64) -> Result<Self::Out> {
+        let mut groups: Vec<Groups> = self.plans.iter().map(Groups::new).collect();
+        // The input: the hour's pieces in memory, or its derived file.
+        let base = input.keys.bytes()
+            + input.read_bytes
+            + match &input.trades {
+                Loaded::Mem(pieces) => pieces.iter().map(|(_, p)| p.bytes()).sum::<u64>(),
+                Loaded::Derived(_, d) => d.bytes() as u64,
+            };
+        let mut order = input.order.take();
+        let want_order = run.order;
+        let mut hp: Vec<HourPlan> = Vec::new();
+        let mut current = i64::MIN;
+        let keys = &input.keys;
+        // A derived file's chunk is decoded into a piece of its own.
+        let decoded = matches!(input.trades, Loaded::Derived(..));
+        let mut each = |h: i64, p: &Piece, groups: &mut Vec<Groups>| -> Result<()> {
+            if h != current || hp.is_empty() {
+                hp.clear();
+                hp.extend(self.plans.iter().map(|c| HourPlan::new(c, h, keys)));
+                current = h;
+            }
+            for (k, g) in hp.iter_mut().zip(groups.iter_mut()) {
+                k.consume(p, keys, self.shared, g);
+            }
+            slot.store(
+                base + if decoded { p.bytes() } else { 0 }
+                    + groups.iter().map(Groups::mem).sum::<u64>(),
+                Ordering::Relaxed,
+            );
+            run.memory(0)
+        };
+        let mut flags = |p: &mut Piece| -> Result<()> {
+            match order.as_mut() {
+                Some(o) => o.fill(p),
+                None if want_order => {
+                    // Open hours and token reads carry theirs (or none).
+                    if p.order_flags.len() != p.len() {
+                        p.order_flags = vec![hour::ORDER_UNKNOWN; p.len()];
+                        p.order_tx = vec![token_history::order::NO_TX; p.len()];
+                        p.order_event = vec![token_history::order::NO_EVENT; p.len()];
+                    }
+                    Ok(())
+                }
+                None => Ok(()),
+            }
+        };
+        match &mut input.trades {
+            Loaded::Mem(pieces) => {
+                for (h, p) in pieces.iter_mut() {
+                    if run.stopped() {
+                        break;
+                    }
+                    flags(p)?;
+                    each(*h, p, &mut groups)?;
+                }
+            }
+            Loaded::Derived(h, d) => {
+                for i in 0..d.chunks() {
+                    if run.stopped() {
+                        break;
+                    }
+                    let mut p = d.piece(i, keys)?;
+                    flags(&mut p)?;
+                    each(*h, &p, &mut groups)?;
+                }
+            }
+        }
+        for (p, g) in self.plans.iter().zip(groups.iter_mut()) {
+            if p.anchored {
+                anchor::finish_items(&mut g.items);
+            }
+        }
+        Ok((groups, input.keys, input.hour))
+    }
+}

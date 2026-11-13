@@ -31,7 +31,8 @@ pub fn check_function(
     Ok(())
 }
 
-/// Retries infrastructure failures with exponential backoff (the job keeps
+/// Retries infrastructure failures (and once `account_memory_limit`,
+/// [`crate::error::kinds::retried_failure`]) with exponential backoff (the job keeps
 /// its id, its children and its place in its subscription's queue);
 /// otherwise records the failure, cancels its unfinished children, pauses
 /// its subscription on a deterministic error and queues its completion.
@@ -42,7 +43,12 @@ pub fn fail_job(
     error: Failure,
     now: i64,
 ) -> Result<()> {
-    if crate::error::kinds::retried(error.kind) && job.attempt < options.account.retry_attempts {
+    if crate::error::kinds::retried_failure(
+        error.kind,
+        &error.code,
+        job.attempt,
+        options.account.retry_attempts,
+    ) {
         let mut retry = job.clone();
         retry.status = JobStatus::Queued;
         retry.available_at =
@@ -60,8 +66,11 @@ pub fn fail_job(
     store.put_job(&failed)?;
     store.webhook_on_failure(&failed, &options.webhook)?;
     store.cancel_children(&job.account, &job.id, now)?;
+    // A full account sandbox is not the program's fault: its subscription
+    // goes on.
     if let Some(name) = &job.subscription
         && error.kind != Kind::Infrastructure
+        && error.code != crate::error::kinds::ACCOUNT_MEMORY_LIMIT
         && let Some(mut sub) = store
             .subscriptions(&job.account, &job.program)?
             .into_iter()
@@ -673,5 +682,40 @@ mod tests {
         // Without any settlement, reservations never exceed the budget.
         assert!(cpu <= options.account.workflow_cpu_ms);
         assert!(n >= 8, "{n}");
+    }
+
+    /// A full account sandbox is not the program's fault: a delivery that
+    /// fails for good with `account_memory_limit` leaves its subscription
+    /// running; a limit of its own (`cpu_limit`) pauses it.
+    #[test]
+    fn a_full_account_sandbox_does_not_pause_the_subscription() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(&dir.path().join("f.sqlite")).unwrap();
+        let options = Options::default();
+        let sub: crate::model::StoredSubscription = serde_json::from_value(serde_json::json!({
+            "function": "main", "trigger": {"kind": "trade"}, "recovery": "latest",
+            "name": "s", "cursor": 0, "nextAt": 0, "paused": false
+        }))
+        .unwrap();
+        db.tx(|s| s.put_subscription("alice", "p", &sub)).unwrap();
+        let paused = |code: &str, id: &str| {
+            let mut j = job(id);
+            j.subscription = Some("s".into());
+            // Past its retries: this failure is final.
+            j.attempt = options.account.retry_attempts;
+            let error = Failure {
+                kind: Kind::Limit,
+                code: code.into(),
+                message: "m".into(),
+            };
+            db.tx(|s| {
+                s.put_job(&j)?;
+                fail_job(s, &options, &j, error.clone(), now_ms())
+            })
+            .unwrap();
+            db.read(|s| s.subscriptions("alice", "p")).unwrap()[0].paused
+        };
+        assert!(!paused(crate::error::kinds::ACCOUNT_MEMORY_LIMIT, "a"));
+        assert!(paused("cpu_limit", "b"));
     }
 }

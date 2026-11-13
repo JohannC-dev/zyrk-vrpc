@@ -86,6 +86,8 @@ struct HourResult {
     /// Row stats of the hour (`hours.ts_min`, `ts_max`, `norm_skips`),
     /// computed in pass 1 from the rows as stored.
     stats: token_history::hour_bounds::HourStats,
+    /// `hours.content_hash`: the rows as stored, in stored order.
+    content_hash: [u8; 32],
 }
 
 /// A mint and its blocks of the hour `(block, first row, rows)`.
@@ -183,6 +185,9 @@ fn seal_hour(
     // the new one once the hour is committed).
     token_history::order::remove_order(out, name);
     fs::remove_file(hdir.join(token_history::tx::TX_FILE)).ok();
+    // The pre-decoded columns of the rows being replaced (`thp2-derived`
+    // writes the new ones; readers refuse these anyway: another content hash).
+    token_history::thp2::remove_derived(out, name);
     fs::create_dir_all(&tmp)?;
     // Pass 1: spill compact JSON lines into hash buckets (zstd level 1).
     let mut spills = (0..BUCKETS)
@@ -232,6 +237,7 @@ fn seal_hour(
         ..Default::default()
     };
     let mut out_hashes = Vec::with_capacity(expected as usize);
+    let mut content = token_history::thp2::ContentHash::default();
     let mut roles = Vec::new();
     let mut wallets = wallet_file::Builder::new(&tmp.join("wallets.spill"), hour_id(name)?)?;
     let mut wallet_id = |w: &str| Ok(dict_id(dict, address_key(w)));
@@ -329,7 +335,9 @@ fn seal_hour(
                     e == as_stored(orig, w)?,
                     "block roundtrip mismatch in {name}"
                 );
-                out_hashes.push(row_hash(&e)?);
+                let h = row_hash(&e)?;
+                content.row(&h.1);
+                out_hashes.push(h);
             }
             data.write_all(&compressed)?;
             sigs.write_all(&block_sigs)?;
@@ -368,6 +376,7 @@ fn seal_hour(
     token_history::thp2::sync_dir(&out.join("hours"))?;
     fs::remove_dir(&tmp)?;
     source_hashes.sort_unstable();
+    r.content_hash = content.finish(r.rows);
     out_hashes.sort_unstable();
     ensure!(
         source_hashes == out_hashes,
@@ -463,7 +472,8 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
                         r.receipt,
                         ts_min,
                         ts_max,
-                        norm_skips
+                        norm_skips,
+                        r.content_hash.as_slice()
                     ],
                 )?;
                 {
@@ -1107,7 +1117,8 @@ fn append_hour(
             r.receipt,
             ts_min,
             ts_max,
-            norm_skips
+            norm_skips,
+            r.content_hash.as_slice()
         ],
     )?;
     {
@@ -1701,6 +1712,7 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
         delete_token_hour(db, hour.div_euclid(24), hour.rem_euclid(24))?;
         let _ = fs::remove_dir_all(dir.join("hours").join(name));
         token_history::order::remove_order(dir, name);
+        token_history::thp2::remove_derived(dir, name);
     }
     // Whole days of an index version 0 (outside the window by now).
     while delete_token_rows(db, "day < ?1", [first_day], TOKEN_ROWS_PER_COMMIT)? > 0 {}
@@ -2447,6 +2459,7 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
         let _ = token_history::wallet_day_index::invalidate(dir, hour);
         remove_hour_dir(&dir.join("hours").join(name))?;
         token_history::order::remove_order(dir, name);
+        token_history::thp2::remove_derived(dir, name);
     }
     println!("{}", json!({"removed_hours": names}));
     Ok(())
@@ -2664,6 +2677,160 @@ mod storage_v2_tests {
         let s = Store::open(dir)?;
         for &h in s.hours.keys() {
             assert!(wallet_file::matches_blocks(&s, h)?, "hour {h}");
+        }
+        Ok(())
+    }
+
+    /// `derived/<hour>/` (thp2-derived's pre-decoded columns) goes with the
+    /// hour's rows: seal and repair, `remove-hours`, retention, a blocks
+    /// file relocated, and the start sweep (an orphan, a build left over).
+    /// The content hash a derived file records is the same for the same
+    /// rows whatever the seal, another for other rows.
+    #[test]
+    fn derived_dirs_follow_the_hours_and_content_hashes_their_rows() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        let (db, dict, mut persisted) = open_rw(d)?;
+        let base = 500_000 * 24;
+        let derived = |h: i64| {
+            d.join(token_history::thp2::DERIVED_DIR)
+                .join(hour_name(h * HOUR_MS))
+        };
+        let put = |h: i64| -> Result<()> {
+            fs::create_dir_all(derived(h))?;
+            fs::write(derived(h).join("cols.t2"), b"columns")?;
+            Ok(())
+        };
+        let hash = |h: i64| -> Option<Vec<u8>> {
+            db.query_row("SELECT content_hash FROM hours WHERE hour=?1", [h], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        for (h, n) in [(base, 23), (base + 1, 17), (base + 24, 9)] {
+            add(d, &db, &dict, &mut persisted, h, &rows(h, n, 0))?;
+            put(h)?;
+        }
+        let first = hash(base + 1).expect("sealed with a content hash");
+        assert_eq!(first.len(), 32);
+        // A new seal of the hour (a repair writes one) removes it first, and
+        // hashes the same rows the same.
+        let again = rows(base + 1, 17, 0);
+        let r = seal_hour(
+            d,
+            &hour_name((base + 1) * HOUR_MS),
+            "{}".into(),
+            Some(again.len() as u64),
+            &opts(),
+            &dict,
+            &mut |emit| {
+                for r in &again {
+                    emit(r.clone())?;
+                }
+                Ok(())
+            },
+        )?;
+        assert!(!derived(base + 1).exists());
+        assert_eq!(r.content_hash.as_slice(), first.as_slice());
+        put(base + 1)?;
+        // remove-hours, then the same rows (same hash), then other rows.
+        remove_hours(d, &[hour_name((base + 1) * HOUR_MS)])?;
+        assert!(!derived(base + 1).exists());
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base + 1,
+            &rows(base + 1, 17, 0),
+        )?;
+        assert_eq!(hash(base + 1).as_ref(), Some(&first));
+        remove_hours(d, &[hour_name((base + 1) * HOUR_MS)])?;
+        add(
+            d,
+            &db,
+            &dict,
+            &mut persisted,
+            base + 1,
+            &rows(base + 1, 17, 1),
+        )?;
+        assert_ne!(hash(base + 1).as_ref(), Some(&first));
+        put(base + 1)?;
+        // A blocks file found again (relocation): derived again.
+        let h1 = d.join("hours").join(hour_name((base + 1) * HOUR_MS));
+        let file: String = db.query_row(
+            "SELECT blocks_file FROM hours WHERE hour=?1",
+            [base + 1],
+            |r| r.get(0),
+        )?;
+        fs::copy(h1.join(&file), h1.join("blocks.moved.t2"))?;
+        assert!(maintenance::relocate_blocks(
+            d,
+            &db,
+            base + 1,
+            "blocks.moved.t2"
+        )?);
+        assert!(!derived(base + 1).exists());
+        put(base + 1)?;
+        // Retention drops the first day, its derived files with it.
+        prune_days(d, &db, &dict, base / 24 + 1)?;
+        assert!(!derived(base).exists() && !derived(base + 1).exists());
+        assert!(derived(base + 24).join("cols.t2").exists());
+        // The start sweep: an orphan and a stale build (only once stale).
+        let orphan = derived(base + 48);
+        fs::create_dir_all(&orphan)?;
+        let building = derived(base + 24).join(token_history::thp2::DERIVED_BUILDING);
+        fs::write(&building, b"partial")?;
+        maintenance::sweep_hours(d, &db)?;
+        assert!(orphan.exists() && building.exists());
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 3600);
+        for p in [&orphan, &building] {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .or_else(|_| fs::File::open(p))?
+                .set_modified(old)?;
+        }
+        maintenance::sweep_hours(d, &db)?;
+        assert!(!orphan.exists() && !building.exists());
+        assert!(derived(base + 24).join("cols.t2").exists());
+        Ok(())
+    }
+
+    /// `hours.content_hash` is added to an index without it, of version 1
+    /// or 2, in place: rows kept, NULL for the hours sealed before (derived
+    /// files then record none), idempotent.
+    #[test]
+    fn content_hash_is_added_to_older_indexes() -> Result<()> {
+        for version in [1, 2] {
+            let dir = tempfile::tempdir()?;
+            let d = dir.path();
+            let (db, dict, mut persisted) = open_rw(d)?;
+            let base = 500_000 * 24;
+            add(d, &db, &dict, &mut persisted, base, &rows(base, 5, 0))?;
+            db.execute_batch(&format!(
+                "ALTER TABLE hours DROP COLUMN content_hash; PRAGMA user_version={version}"
+            ))?;
+            let col = |db: &Connection| -> bool {
+                db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hours') WHERE name='content_hash')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap()
+            };
+            assert!(!col(&db));
+            token_history::thp2::ensure_content_hash(&db)?;
+            token_history::thp2::ensure_content_hash(&db)?;
+            assert!(col(&db));
+            let (rows_, hash): (i64, Option<Vec<u8>>) = db.query_row(
+                "SELECT rows, content_hash FROM hours WHERE hour=?1",
+                [base],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!((rows_, hash), (5, None), "version {version}");
+            let v: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            assert_eq!(v, version);
         }
         Ok(())
     }
@@ -3435,7 +3602,8 @@ mod storage_v2_tests {
                 "{}",
                 None::<i64>,
                 None::<i64>,
-                None::<i64>
+                None::<i64>,
+                None::<Vec<u8>>
             ],
         )?;
         let t = Instant::now();

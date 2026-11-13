@@ -148,7 +148,7 @@ defmodule GatewayWeb.StorageE2ETest do
         "accountStatus" => "active",
         "accountId" => account,
         "functionsEnabled" => true,
-        "limits" => %{"rpm" => 1000, "daily" => 10_000, "ws" => 1, "subs" => 5}
+        "limits" => %{"ws" => 1, "subs" => 5}
       },
       changes
     )
@@ -182,8 +182,7 @@ defmodule GatewayWeb.StorageE2ETest do
     :ets.delete_all_objects(:fake_funrun_store)
 
     Keys.put_all(rows())
-    Gateway.RateLimit.forget(@id)
-    Gateway.RateLimit.forget(@other)
+    Gateway.RateLimit.reset()
 
     funrun =
       start_supervised!(
@@ -343,8 +342,8 @@ defmodule GatewayWeb.StorageE2ETest do
         assert System.monotonic_time(:millisecond) - cut_at < 1_000
         refute_received {:got, @raw, _}
 
-        # What was relayed is charged as before: the request and its MiB.
-        assert Gateway.Usage.today(@id, :requests) == before + 2, "#{change}"
+        # One request, whatever was relayed.
+        assert Gateway.Usage.today(@id, :requests) == before + 1, "#{change}"
 
         # The other key's transfer goes on to its end, whole.
         assert received(@other_raw, 16) == 16
@@ -370,9 +369,7 @@ defmodule GatewayWeb.StorageE2ETest do
           Keys.put_all(rows(%{"usageDay" => "2026-11-12", "usageToday" => n}))
 
         2 ->
-          Keys.put_all(
-            rows(%{"limits" => %{"rpm" => 2000, "daily" => 1, "ws" => 9, "subs" => 9}})
-          )
+          Keys.put_all(rows(%{"limits" => %{"ws" => 9, "subs" => 9}}))
 
         3 ->
           Keys.put_all([hd(rows())])
@@ -447,8 +444,8 @@ defmodule GatewayWeb.StorageE2ETest do
       refute_received {:stored, _, _}
       assert :ets.tab2list(:fake_funrun_store) == []
 
-      # Charged what crossed: the request and the one MiB sent to funrun.
-      assert Gateway.Usage.today(@id, :requests) == before + 2, "#{change}"
+      # One request, whatever crossed.
+      assert Gateway.Usage.today(@id, :requests) == before + 1, "#{change}"
     end
 
     # A key whose rights did not change: a sync in the middle (another key

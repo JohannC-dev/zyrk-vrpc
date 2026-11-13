@@ -1234,6 +1234,52 @@ pub fn wallet_operations_live(
     page(s, Some(o), OperationScope::WalletOperations(wallet), p)
 }
 
+/// `(quote mint, buys, sells)` of a token's curves (sealed ones in
+/// `[since, until)`, open ones whole), most trades first, then by mint.
+fn quote_trades(
+    sealed: &[Curves],
+    open: &[Curves],
+    since: i64,
+    until: i64,
+) -> Vec<(String, u64, u64)> {
+    let mut by: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+    let windows = sealed
+        .iter()
+        .map(|c| (c, since, until))
+        .chain(open.iter().map(|c| (c, i64::MIN, i64::MAX)));
+    for (c, since, until) in windows {
+        for ((_, q), series) in &c.series {
+            let e = by.entry(q.as_str()).or_default();
+            for (&m, k) in &series.minutes {
+                // Minutes `Volume::add` rejects are not counted here either.
+                if k.buy_quote < 0 || k.sell_quote < 0 {
+                    continue;
+                }
+                if (since..until).contains(&((m as i64) * 60_000)) {
+                    e.0 += k.buys;
+                    e.1 += k.sells;
+                }
+            }
+        }
+    }
+    let mut v: Vec<(String, u64, u64)> = by
+        .into_iter()
+        .filter(|(_, (b, s))| b + s > 0)
+        .map(|(q, (b, s))| (q.to_owned(), b, s))
+        .collect();
+    v.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then_with(|| a.0.cmp(&b.0)));
+    v
+}
+
+/// `quote=auto` of `/totals`: SOL when the token has SOL trades (or none at
+/// all), else its quote with the most trades.
+fn auto_quote(quotes: &[(String, u64, u64)]) -> String {
+    match quotes.first() {
+        Some((q, _, _)) if !quotes.iter().any(|x| x.0 == SOL_MINT) => q.clone(),
+        _ => SOL_MINT.to_owned(),
+    }
+}
+
 #[derive(Default)]
 struct Volume {
     buy: i128,
@@ -1525,8 +1571,19 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
             json!({"reason":"Candles do not contain USD valuations"})
         ));
     }
+    // Same convention as `/totals`: SOL without `quote`, the response names
+    // the quote counted (`quoteMint`, `quoteDecimals`). A ranking compares
+    // tokens in one quote: `auto` (each token its own quote) has no meaning.
     let quote = p.get("quote").map(String::as_str).unwrap_or(SOL_MINT);
-    let scale = ops::known_quote_decimals(quote).unwrap_or(18) as u32;
+    if quote == "auto" {
+        bail!(api_err(
+            400,
+            "invalid_quote",
+            json!({"reason":"quote=auto chooses a quote per token; a volume ranking needs one quote: pass quote=<mint> (SOL by default)"})
+        ));
+    }
+    let quote_decimals = ops::known_quote_decimals(quote);
+    let scale = quote_decimals.unwrap_or(18) as u32;
     let min = p.get("min").map(|v| scaled(v)).transpose()?.unwrap_or(0);
     let max = p
         .get("max")
@@ -1686,7 +1743,7 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
     };
     let items:Vec<_>=sorted.into_iter().map(|(a,m,v)|json!({"mint":m,"volume":dec_text(a,18),"buyVolume":dec_text(v.buy,18),"sellVolume":dec_text(v.sell,18),"buys":v.buys,"sells":v.sells,"volumeRaw":(a/10i128.pow(18-scale)).to_string()})).collect();
     Ok(
-        json!({"items":items,"nextCursor":next,"unit":quote,"scale":scale,"partial":partial,"coverage":cov,"window":{"since":since,"until":until},"definition":"sum of buy and sell quote amounts across pools"}),
+        json!({"items":items,"nextCursor":next,"quoteMint":quote,"quoteDecimals":quote_decimals,"unit":quote,"scale":scale,"partial":partial,"coverage":cov,"window":{"since":since,"until":until},"definition":"sum of buy and sell quote amounts across pools"}),
     )
 }
 
@@ -1742,6 +1799,12 @@ fn metadata_of(row: &Value, source: &str) -> Option<Value> {
         .iter()
         .map(|k| (k.to_string(), row.get(*k).cloned().unwrap_or(Value::Null)))
         .collect();
+    // The quote's decimals: the row's (sent for every quote but SOL), else
+    // the known ones (SOL, USDC).
+    let quote_decimals = row["quoteMint"]
+        .as_str()
+        .and_then(|q| ops::quote_decimals(row, q));
+    m.insert("quoteDecimals".into(), quote_decimals.into());
     m.insert("asOfMs".into(), row["timestamp"].as_i64().into());
     m.insert("slot".into(), row["block"].as_i64().into());
     m.insert("signature".into(), row["signature"].as_str().into());
@@ -1843,6 +1906,7 @@ fn latest_metadata(
             .iter()
             .map(|k| (k.to_string(), Value::Null))
             .collect();
+        m.insert("quoteDecimals".into(), Value::Null);
         m.insert("asOfMs".into(), e.latest.time_ms.into());
         m.insert("slot".into(), e.latest.slot.into());
         m.insert("signature".into(), Value::Null);
@@ -1948,8 +2012,6 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     let start = Instant::now();
     let live = open.map(|o| o.coverage(&s.hours)).unwrap_or_default();
     let live_until = live.until.filter(|_| !live.hours.is_empty());
-    let quote = p.get("quote").map(String::as_str).unwrap_or(SOL_MINT);
-    let scale = ops::known_quote_decimals(quote).unwrap_or(18) as u32;
     let (since, until) = bounds(s);
     let requested_since = if s.directory().join("live/handoff_ms").exists() {
         crate::ingestion::retention_start(s.directory(), now_ms())
@@ -1968,11 +2030,14 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     let mut creation = Value::Null;
     let mut creation_complete = false;
     let mut create_hour = None;
+    // The quote mint and its decimals of the `create` row.
+    let mut create_quote: Option<(String, Option<u8>)> = None;
+    let mut sealed = Vec::new();
     let id = s.id(mint)?;
     if let Some(id) = id {
         for (_, data) in s.token_days(id, TokenCol::Curves, since / HOUR / 24, until / HOUR / 24)? {
             check_work(start, s.blocks_read)?;
-            v.add(&Curves::decode(&data)?, quote, since, until)?;
+            sealed.push(Curves::decode(&data)?);
         }
         'find: for (hour, source) in sealed_sources(s, mint, false, since, until)? {
             let Source::Blocks(blocks) = source else {
@@ -1986,6 +2051,9 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
                         creation = creation_of(row);
                         creation_complete = ops::row_ops(row, &mut Vec::new()).skipped_ops == 0;
                         create_hour = Some(hour);
+                        create_quote = row["quoteMint"]
+                            .as_str()
+                            .map(|q| (q.to_owned(), ops::quote_decimals(row, q)));
                         break 'find;
                     }
                 }
@@ -2005,17 +2073,53 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     let postings = token_postings(s, mint, since, until)?;
     let metadata = latest_metadata(s, open, &live, mint, &postings)?;
     // Open hours follow the sealed ones; their rows are counted once, by journal hour.
-    if let Some(o) = open.filter(|_| !live.hours.is_empty()) {
-        let summary = o.summary(&live.hours, mint);
-        for c in &summary.curves {
-            v.add(c, quote, i64::MIN, i64::MAX)?;
-        }
-        if created.is_none()
-            && let Some((ts, complete)) = summary.created
-        {
-            created = Some(ts);
-            creation_complete = complete;
-        }
+    let summary = open
+        .filter(|_| !live.hours.is_empty())
+        .map(|o| o.summary(&live.hours, mint));
+    let open_curves = summary.as_ref().map_or(&[][..], |s| &s.curves[..]);
+    let quotes = quote_trades(&sealed, open_curves, since, until);
+    // Without `quote`: SOL, as always (a caller's SOL amounts never change
+    // currency); `quote=auto`: SOL, unless the token has trades in other
+    // quotes only (then the one with the most trades). `quotes` lists them.
+    let quote = match p.get("quote").map(String::as_str) {
+        Some("auto") => auto_quote(&quotes),
+        Some(q) => q.to_owned(),
+        None => SOL_MINT.to_owned(),
+    };
+    let quote = quote.as_str();
+    for c in &sealed {
+        v.add(c, quote, since, until)?;
+    }
+    for c in open_curves {
+        v.add(c, quote, i64::MIN, i64::MAX)?;
+    }
+    // Decimals of the quote: SOL and USDC are known; another quote's come
+    // from a stored row of the token in that quote (its creation, else its
+    // latest row: the provider sends `quoteDecimals` for every quote but SOL).
+    let quote_decimals = ops::known_quote_decimals(quote)
+        .or_else(|| {
+            create_quote
+                .as_ref()
+                .filter(|c| c.0 == quote)
+                .and_then(|c| c.1)
+        })
+        .or_else(|| {
+            metadata
+                .as_ref()
+                .filter(|m| m["quoteMint"] == quote)
+                .and_then(|m| m["quoteDecimals"].as_u64())
+                .and_then(|d| u8::try_from(d).ok())
+        })
+        // Rows sent before `ops::QUOTE_DECIMALS_SINCE_MS` lack them.
+        .or_else(|| ops::archived_quote_decimals(quote))
+        .filter(|d| *d <= 18);
+    let scale = quote_decimals.unwrap_or(18) as u32;
+    if let Some(summary) = &summary
+        && created.is_none()
+        && let Some((ts, complete)) = summary.created
+    {
+        created = Some(ts);
+        creation_complete = complete;
     }
     // Open-hour rows may have arrived after `live` was read: take the edge again
     // so `asOfMs` is never older than a counted row.
@@ -2036,7 +2140,7 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     let complete = if let Some(c) = created {
         coverage_live(s, &live, c, as_of)?["complete"] == true
             && v.skipped == 0
-            && ops::known_quote_decimals(quote).is_some()
+            && quote_decimals.is_some()
             && creation_complete
             && v.buy % 10i128.pow(18 - scale) == 0
             && v.sell % 10i128.pow(18 - scale) == 0
@@ -2045,7 +2149,8 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
     };
     let raw = |x: i128| (x / 10i128.pow(18 - scale)).to_string();
     Ok(
-        json!({"mint":mint,"quoteMint":quote,"cumulativeRaw":raw(v.total()?),"buyRaw":raw(v.buy),"sellRaw":raw(v.sell),"buys":v.buys,"sells":v.sells,
+        json!({"mint":mint,"quoteMint":quote,"quoteDecimals":quote_decimals,"quotes":quotes.iter().map(|(q, b, s)| json!({"quoteMint":q,"buys":b,"sells":s})).collect::<Vec<_>>(),
+        "cumulativeRaw":raw(v.total()?),"buyRaw":raw(v.buy),"sellRaw":raw(v.sell),"buys":v.buys,"sells":v.sells,
         "known":id.is_some() || created.is_some() || v.buys + v.sells > 0,"asOfMs":as_of,
         "scope":if live_until.is_some() {"retained_sealed_and_open_hours"} else {"retained_sealed_hours"},"coverage":cov,"partial":cov["complete"]!=true,
         "sinceCreation":{"complete":complete,"createdMs":created,"reason":if complete {None}else{Some("creation, retained hours or collection coverage incomplete")}},

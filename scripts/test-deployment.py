@@ -25,7 +25,7 @@ compose = ['docker', 'compose', '-f', str(root / 'deploy/rust.compose.yml'), 'co
 env = os.environ | {'GHCR_OWNER': 'johannc-dev', 'RUST_SHA': 'abc1234', 'INTERNAL_TOKEN': 'test'}
 config = json.loads(subprocess.check_output(compose + ['--format', 'json'], env=env, text=True))
 services = config['services']
-assert sorted(services) == ['thp2-live', 'thp2-order', 'token-api']
+assert sorted(services) == ['thp2-derived', 'thp2-live', 'thp2-order', 'token-api']
 for name in services:
     assert services[name]['image'] == 'ghcr.io/johannc-dev/token-history-rust:abc1234'
 # Un seul écrivain : le collecteur monte le volume en écriture, l'API en lecture seule.
@@ -45,6 +45,17 @@ assert order_rw['volume']['subpath'] == 'thp2/order' and not order_rw.get('read_
 assert order['read_only'] and 'thp2-live' in order['depends_on']
 assert order['restart'] == 'unless-stopped' and order.get('stop_grace_period')
 assert order['mem_limit'] and order['cpus'] and 'healthcheck' not in order
+# Colonnes pré-décodées : le magasin en lecture seule, seul thp2/derived
+# (cols.t2) en écriture ; priorité basse et plafonné comme thp2-order.
+derived = services['thp2-derived']
+assert derived['command'] == ['nice', '-n', '10', 'thp2-derived', 'fill', '/data/thp2', '--loop', '60']
+derived_mount, derived_rw = derived['volumes']
+assert derived_mount['source'] == 'thp2-data' and derived_mount['target'] == '/data' and derived_mount.get('read_only')
+assert derived_rw['source'] == 'thp2-data' and derived_rw['target'] == '/data/thp2/derived'
+assert derived_rw['volume']['subpath'] == 'thp2/derived' and not derived_rw.get('read_only')
+assert derived['read_only'] and 'thp2-live' in derived['depends_on']
+assert derived['restart'] == 'unless-stopped' and derived.get('stop_grace_period')
+assert derived['mem_limit'] and derived['cpus'] and 'healthcheck' not in derived
 assert services['token-api']['read_only']
 mount, cache = services['token-api']['volumes']
 assert mount['type'] == 'volume' and mount['source'] == 'thp2-data' and mount['read_only']
@@ -76,9 +87,13 @@ required = set(re.findall(r'\$\{([A-Z_]+)\}', compose_text))
 assert required == {'FUNRUN_SHA', 'FUNCTIONS_TOKEN', 'INTERNAL_TOKEN'}, required
 tunables = set(re.findall(r'\$\{([A-Z_]+):-', compose_text))
 assert tunables == {'FUNRUN_MAX_SANDBOXES', 'FUNRUN_MAX_RUNNING', 'FUNRUN_SANDBOX_RSS_BYTES', 'FUNRUN_SANDBOX_IDLE_MS',
+                    'FUNRUN_SANDBOX_RECYCLE_PERCENT', 'FUNRUN_SANDBOX_TRIM_PERCENT', 'FUNRUN_SANDBOX_SHED_PERCENT',
+                    'FUNRUN_MAX_PROGRAMS',
                     'FUNRUN_ACCOUNT_PARALLEL', 'FUNRUN_ACCOUNT_QUEUED', 'FUNRUN_WORKFLOW_CPU_MS', 'FUNRUN_EXEC_CPU_MS',
                     'FUNRUN_WORKFLOW_READ_MS', 'FUNRUN_WORKFLOW_READ_MB', 'FUNRUN_EXEC_READ_MS',
-                    'FUNRUN_EXEC_WALL_MS', 'FUNRUN_EXEC_EVENT_INPUT_KB', 'FUNRUN_EXEC_HEAP_MB', 'FUNRUN_MEM_LIMIT', 'FUNRUN_CPUS',
+                    'FUNRUN_EXEC_WALL_MS', 'FUNRUN_EXEC_READ_WAIT_MS', 'FUNRUN_EXEC_READ_CALL_WAIT_MS', 'FUNRUN_READ_LIMIT_MODE',
+                    'FUNRUN_METER_EXEC_READ_MB', 'FUNRUN_METER_EXEC_READ_MS', 'FUNRUN_METER_WORKFLOW_READ_MB',
+                    'FUNRUN_METER_WORKFLOW_READ_MS', 'FUNRUN_EXEC_EVENT_INPUT_KB', 'FUNRUN_EXEC_HEAP_MB', 'FUNRUN_MEM_LIMIT', 'FUNRUN_CPUS',
                     'FUNRUN_EXEC_STORAGE_MB', 'FUNRUN_STORAGE_DIR', 'FUNRUN_STORAGE_SHORT_QUOTA_MB',
                     'FUNRUN_STORAGE_SHORT_TTL_HOURS', 'FUNRUN_STORAGE_LONG_QUOTA_MB', 'FUNRUN_STORAGE_LONG_TTL_HOURS',
                     'FUNRUN_STORAGE_MAX_OBJECT_MB', 'FUNRUN_STORAGE_DURABLE_MB',
@@ -90,12 +105,13 @@ assert tunables == {'FUNRUN_MAX_SANDBOXES', 'FUNRUN_MAX_RUNNING', 'FUNRUN_SANDBO
                     'FUNRUN_REPLAY_FEED_ACCOUNT_MB', 'FUNRUN_REPLAY_FEED_WAIT_MS', 'FUNRUN_SANDBOX_HOLD_MS',
                     'FUNRUN_ACCOUNT_OPS_PER_SEC', 'FUNRUN_STORAGE_DURABLE_RESERVE_GB', 'FUNRUN_STORAGE_ACCOUNT_IO_MBPS',
                     'FUNRUN_STORAGE_HTTP_PER_ACCOUNT', 'FUNRUN_STORAGE_HTTP_GLOBAL', 'FUNRUN_STORAGE_HTTP_MIN_KBPS',
-                    'FUNRUN_EXPORT_DAILY_MB', 'FUNRUN_EXPORT_DAILY_READ_S', 'FUNRUN_EXPORT_GLOBAL',
-                    'FUNRUN_EXPORT_MAX_HOURS', 'FUNRUN_EXPORT_MAX_MB', 'FUNRUN_EXPORT_READ_MS'}, tunables
+                    'FUNRUN_EXPORT_GLOBAL',
+                    'FUNRUN_EXPORT_MAX_HOURS', 'FUNRUN_EXPORT_MAX_MB', 'FUNRUN_EXPORT_READ_MS',
+                    'FUNRUN_EXEC_COMPUTE_MS', 'FUNRUN_EXPORT_COMPUTE_GLOBAL', 'FUNRUN_COMPUTE_DAILY_S'}, tunables
 # Every tunable funrun reads (main.rs, export.rs) is in the compose, with the
 # code's default (so the compose never silently changes a limit).
 code = '\n'.join((root / f).read_text() for f in ['crates/funrun/src/main.rs', 'crates/funrun/src/export.rs'])
-read = set(re.findall(r'"(FUNRUN_(?:REPLAY|EXPORT|STORAGE|EXEC|WORKFLOW|ACCOUNT)_[A-Z_]+)"', code))
+read = set(re.findall(r'"(FUNRUN_(?:REPLAY|EXPORT|STORAGE|EXEC|WORKFLOW|ACCOUNT|COMPUTE)_[A-Z_]+)"', code))
 assert read <= tunables, sorted(read - tunables)
 defaults = dict(re.findall(r'\$\{([A-Z_]+):-([^}]*)\}', compose_text))
 expected = {'FUNRUN_REPLAY_CONCURRENT': '2', 'FUNRUN_REPLAY_GLOBAL': '3',
@@ -103,15 +119,23 @@ expected = {'FUNRUN_REPLAY_CONCURRENT': '2', 'FUNRUN_REPLAY_GLOBAL': '3',
             'FUNRUN_REPLAY_ALL_TOKENS_WINDOW_MS': '3600000', 'FUNRUN_REPLAY_MAX_MINTS': '100',
             'FUNRUN_REPLAY_CPU_MS': '600000', 'FUNRUN_REPLAY_READ_MB': '8192', 'FUNRUN_REPLAY_MAX_DELIVERIES': '250000',
             'FUNRUN_REPLAY_MAX_EVENTS': '10000000',
-            'FUNRUN_REPLAY_SOURCE_WAIT_MS': '1800000', 'FUNRUN_EXPORT_DAILY_MB': '4096',
-            'FUNRUN_EXPORT_DAILY_READ_S': '1800', 'FUNRUN_EXPORT_GLOBAL': '4', 'FUNRUN_EXPORT_MAX_HOURS': '48',
+            'FUNRUN_REPLAY_SOURCE_WAIT_MS': '1800000',
+            'FUNRUN_EXPORT_GLOBAL': '4', 'FUNRUN_EXPORT_MAX_HOURS': '48',
             'FUNRUN_EXPORT_MAX_MB': '64', 'FUNRUN_EXEC_EVENT_INPUT_KB': '128', 'FUNRUN_EXPORT_READ_MS': '8000',
             'FUNRUN_REPLAY_MAX_DURATION_MS': '1800000', 'FUNRUN_REPLAY_FEED_MB': '16',
             'FUNRUN_REPLAY_FEED_ACCOUNT_MB': '32', 'FUNRUN_REPLAY_FEED_WAIT_MS': '120000',
             'FUNRUN_SANDBOX_HOLD_MS': '120000', 'FUNRUN_ACCOUNT_OPS_PER_SEC': '2000',
+            'FUNRUN_SANDBOX_RECYCLE_PERCENT': '50', 'FUNRUN_SANDBOX_TRIM_PERCENT': '75',
+            'FUNRUN_SANDBOX_SHED_PERCENT': '95', 'FUNRUN_MAX_PROGRAMS': '32',
             'FUNRUN_STORAGE_DISK_CAP_GB': '50', 'FUNRUN_STORAGE_DURABLE_RESERVE_GB': '5',
             'FUNRUN_STORAGE_ACCOUNT_IO_MBPS': '64', 'FUNRUN_STORAGE_HTTP_PER_ACCOUNT': '4',
-            'FUNRUN_STORAGE_HTTP_GLOBAL': '32', 'FUNRUN_STORAGE_HTTP_MIN_KBPS': '64'}
+            'FUNRUN_STORAGE_HTTP_GLOBAL': '32', 'FUNRUN_STORAGE_HTTP_MIN_KBPS': '64',
+            'FUNRUN_EXEC_COMPUTE_MS': '300000', 'FUNRUN_EXPORT_COMPUTE_GLOBAL': '1',
+            'FUNRUN_COMPUTE_DAILY_S': '0',
+            'FUNRUN_EXEC_READ_WAIT_MS': '840000', 'FUNRUN_EXEC_READ_CALL_WAIT_MS': '120000',
+            'FUNRUN_READ_LIMIT_MODE': 'strict',
+            'FUNRUN_METER_EXEC_READ_MB': '16384', 'FUNRUN_METER_EXEC_READ_MS': '300000',
+            'FUNRUN_METER_WORKFLOW_READ_MB': '65536', 'FUNRUN_METER_WORKFLOW_READ_MS': '1800000'}
 assert {k: defaults[k] for k in expected} == expected, defaults
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']

@@ -2,7 +2,18 @@ import { getAuthUserId } from "@convex-dev/auth/server";
 import type { QueryCtx, MutationCtx } from "./_generated/server";
 import type { Doc } from "./_generated/dataModel";
 
-export const DEFAULT_LIMITS = { rpm: 60, daily: 10_000, ws: 2, subs: 50 };
+export const DEFAULT_LIMITS = { ws: 2, subs: 50 };
+
+// The HTTP API's one rate limit: requests per second per account (all its
+// keys), with a burst of one second. Applied by the gateway
+// (gateway/lib/gateway/rate_limit.ex, which checks this value in its tests).
+// No daily quota.
+export const RATE_LIMIT_PER_SECOND = 30;
+
+/** An account's limits as shown and edited: the old `rpm`/`daily` left out. */
+export function accountLimits(u: Doc<"users">): { ws: number; subs: number } {
+  return { ws: u.limits?.ws ?? DEFAULT_LIMITS.ws, subs: u.limits?.subs ?? DEFAULT_LIMITS.subs };
+}
 
 export async function currentUser(ctx: QueryCtx | MutationCtx): Promise<Doc<"users"> | null> {
   const id = await getAuthUserId(ctx);

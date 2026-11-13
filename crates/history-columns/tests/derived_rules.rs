@@ -1,0 +1,79 @@
+//! The derived files are a copy of what the reader gives (`allhours`): if
+//! that changes, every file written before is wrong unless
+//! `derived::RULES` changes too (files of other rules are stale, read from
+//! the blocks, rewritten). This test pins what the reader gives on a fixed
+//! store to the current rules: when it fails, the reader's output changed;
+//! bump `RULES` and add its digest below (never edit an old line).
+mod support;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use support::*;
+use token_history::serve::ops::{SOL_MINT, USDC_MINT};
+
+/// `(RULES, digest of the reader's output on the store below)`.
+/// Rules 2 added a row quoted in a mint of the decimals table to the store
+/// (rules 1's digest is of the store without it).
+const DIGESTS: &[(u32, &str)] = &[
+    (
+        1,
+        "50771dd5bb3664180dfe5f98c4a2fb1f12139d8b70545c59b9385c9e58d0b3d4",
+    ),
+    (
+        2,
+        "8826d87163e3578fd63262f8c084ddb08f6d9668c31c675fa8bade629eaf48df",
+    ),
+];
+
+fn rows(hour: i64) -> Vec<Value> {
+    let mut v = Vec::new();
+    for i in 0..48u64 {
+        let m = address("mint", i % 5);
+        let (a, b) = (address("w", i % 7), address("w", (i * 5) % 11));
+        let tok = format!("{}.{:06}", 10 + i * 17, i * 31 % 1_000_000);
+        let q = format!("0.{:09}", 1 + i * 7_717);
+        let ops: Vec<(&str, &str, &str, &str)> = match i % 6 {
+            0 => vec![("buy", &a, &tok, &q), ("sell", &b, "3", "0.001")],
+            1 => vec![("sell", &a, &tok, &q)],
+            2 => vec![("buy", &a, "1.0000001", "0.1")],
+            3 => vec![("add", &a, "1", "1")],
+            _ => vec![("buy", &b, &tok, &q)],
+        };
+        let mut r = trade(&m, hour * H + 1_000 + i as i64 * 70_000, i, &ops);
+        match i % 9 {
+            1 => r["quoteMint"] = USDC_MINT.into(),
+            2 => {
+                r["action"] = "create".into();
+                r["pool"] = "pump".into();
+            }
+            3 => r["mayhemMode"] = true.into(),
+            4 => {
+                r["tokensInPool"] = json!(1_000_000 - i);
+                r["quoteInPool"] = json!(30 + i);
+            }
+            // A quote of the decimals table, without `quoteDecimals` (rows
+            // before 2026-10-29): read at the table's decimals since rules 2.
+            5 => r["quoteMint"] = "2tAnnadRwufRnXY56LgJmNQbojoa37TNLY8EPjNwpump".into(),
+            _ => r["quoteMint"] = SOL_MINT.into(),
+        }
+        v.push(r);
+    }
+    v
+}
+
+#[test]
+fn the_reader_output_is_pinned_to_the_rules() {
+    let hours: BTreeMap<i64, Vec<Value>> = (500_000..500_002).map(|h| (h, rows(h))).collect();
+    // Small blocks: tokens over several blocks (chain checks across them).
+    let built = build(&hours, 6, 64).unwrap();
+    let digest = history_columns::testing::derived_rules_digest(built.dir.path()).unwrap();
+    let rules = history_columns::derived::RULES;
+    let pinned = DIGESTS.iter().find(|(r, _)| *r == rules).map(|(_, d)| *d);
+    assert_eq!(
+        pinned,
+        Some(digest.as_str()),
+        "what the reader gives the derived files changed (rules {rules}, digest {digest}): bump derived::RULES and add (RULES, digest) to DIGESTS"
+    );
+    // Every rules version has its own digest.
+    let mut seen = std::collections::HashSet::new();
+    assert!(DIGESTS.iter().all(|(_, d)| seen.insert(*d)));
+}

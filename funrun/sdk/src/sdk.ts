@@ -415,6 +415,12 @@ export type TokenMetadata = {
   readonly quoteName: string | null;
   readonly quoteSymbol: string | null;
   readonly quoteUri: string | null;
+  /**
+   * Decimals of `quoteMint`: the row's, else 9 for SOL and 6 for USDC, else
+   * those of the quote table (rows sent before 2026-10-29 18:15 UTC lack
+   * them), else `null` (absent from metadata saved by older exports).
+   */
+  readonly quoteDecimals?: number | null;
   /** Time, slot and signature of the row the values come from. */
   readonly asOfMs: number | null;
   readonly slot: number | null;
@@ -1028,6 +1034,250 @@ export interface StorageArea {
   writer(key: string, options?: StoragePutOptions): Promise<StorageWriter>;
 }
 
+// ---------------------------------------------------------------- compute --
+// `ctx.compute(plan)`: an aggregate over the trades of every token (or of
+// some tokens) in a window, described as data and run natively next to the
+// history, which reads each hour once for all tokens. Same trades, amounts,
+// quote rules and rejected operations as the same computation written over
+// `ctx.data.tokenTrades` (see the docs: "ctx.compute").
+
+/** Milliseconds, or text such as `"500ms"`, `"30s"`, `"15m"`, `"6h"`, `"30d"`. */
+export type ComputeDuration =
+  | number
+  | `${number}${"ms" | "s" | "m" | "h" | "d"}`;
+
+/** `[since, until)` in ms; `until` defaults to the call's time. */
+export type ComputeWindow =
+  | { readonly since: number; readonly until?: number }
+  | { readonly last: ComputeDuration; readonly until?: number };
+
+/** Fields of a trade a filter or a measure reads. */
+export type ComputeField =
+  | "side"
+  | "protocol"
+  | "token"
+  | "trader"
+  | "quoteMint"
+  | "timeMs"
+  | "ageMs"
+  | "quoteRaw"
+  | "tokenRaw"
+  | "quoteAmount"
+  | "tokenAmount"
+  | "execPrice"
+  | "isCreator"
+  | "marketFlags"
+  | "orderFlags";
+
+/** Fields measured by `sum`, `min`, `max`, `avg`, `first`, `last`, `anchor`, `asOf`. */
+export type ComputeNumericField =
+  | "timeMs"
+  | "ageMs"
+  | "quoteRaw"
+  | "tokenRaw"
+  | "quoteAmount"
+  | "tokenAmount"
+  | "execPrice";
+
+type ComputeValue = string | number | boolean;
+
+/** A comparison of one field: a value (equality), or operators (all must hold). */
+export type ComputeCondition =
+  | ComputeValue
+  | {
+      readonly eq?: ComputeValue;
+      readonly ne?: ComputeValue;
+      readonly gt?: number | string;
+      readonly gte?: number | string;
+      readonly lt?: number | string;
+      readonly lte?: number | string;
+      readonly in?: readonly ComputeValue[];
+      readonly notIn?: readonly ComputeValue[];
+      /** Flag fields (`marketFlags`, `orderFlags`): bits of the mask set. */
+      readonly hasAll?: number;
+      readonly hasAny?: number;
+      readonly hasNone?: number;
+    };
+
+/**
+ * A filter: every field listed must pass (`and`), with `and`, `or`, `not`
+ * to combine. In `where`, the fields of a trade (and `"<stage>.<measure>"`);
+ * in `having`, the measures and keys of a group. A comparison with an
+ * unknown value (no trader, a creation not seen, a missing stage value) is
+ * false, `ne` and `notIn` included.
+ */
+export interface ComputeFilter {
+  readonly and?: readonly ComputeFilter[];
+  readonly or?: readonly ComputeFilter[];
+  readonly not?: ComputeFilter;
+  readonly [field: string]:
+    | ComputeCondition
+    | ComputeFilter
+    | readonly ComputeFilter[]
+    | undefined;
+}
+
+export type ComputeKey =
+  | "token"
+  | "trader"
+  | "quoteMint"
+  | "side"
+  | "protocol"
+  /** `floor(timeMs / width) * width`. */
+  | { readonly time: ComputeDuration }
+  /** `floor(ageMs / width) * width` (tokens whose creation is known). */
+  | { readonly age: ComputeDuration };
+
+type MeasureOptions = {
+  /** Only the trades that pass it. */
+  readonly where?: ComputeFilter;
+  /** Plans with `anchors`: the token's trades in `[anchor + from, anchor + to)` ms. */
+  readonly window?: readonly [number, number];
+};
+
+export type ComputeMeasure =
+  | ({ readonly count: true } & MeasureOptions)
+  | ({
+      readonly countDistinct: "token" | "trader" | "quoteMint";
+    } & MeasureOptions)
+  | ({ readonly sum: ComputeNumericField } & MeasureOptions)
+  | ({ readonly min: ComputeNumericField } & MeasureOptions)
+  | ({ readonly max: ComputeNumericField } & MeasureOptions)
+  | ({ readonly avg: ComputeNumericField } & MeasureOptions)
+  /** In the token's trade sequence (see the docs). */
+  | ({ readonly first: ComputeNumericField } & MeasureOptions)
+  | ({ readonly last: ComputeNumericField } & MeasureOptions)
+  /** `Number(a) / Number(b)` of two other measures. */
+  | { readonly ratio: readonly [string, string] }
+  /** Plans with `anchors`: a field of the anchor trade. */
+  | { readonly anchor: ComputeNumericField }
+  /**
+   * Plans with `anchors`: `field` of the token's trade as of `anchor +
+   * offsetMs` (the last at or before it; with `direction: "after"`, the
+   * first at or after it), within `withinMs` (default and at most 1 h). An
+   * array of offsets gives one column each, `"<name>@<offset>"`.
+   */
+  | ({
+      readonly asOf: ComputeNumericField;
+      readonly offsetMs: number | readonly number[];
+      readonly direction?: "before" | "after";
+      readonly withinMs?: number;
+    } & Omit<MeasureOptions, "window">);
+
+export interface ComputePlan {
+  readonly range: ComputeWindow;
+  /** Only these mints (1 to 10 000). */
+  readonly tokens?: readonly Address[];
+  /** Only the tokens created in this window (creations seen in its hours). */
+  readonly created?: ComputeWindow;
+  /** `"SOL"` (default), a quote mint, `"auto"` (per token, as `tokenTotals`) or `"any"`. */
+  readonly quote?: "SOL" | "auto" | "any" | Address;
+  readonly where?: ComputeFilter;
+  readonly groupBy?: readonly ComputeKey[];
+  /** 1 to 16 named measures; results list them in name order. */
+  readonly measures: Readonly<Record<string, ComputeMeasure>>;
+  readonly having?: ComputeFilter;
+  /** The `n` groups with the largest `by`, per partition of the `per` keys. */
+  readonly top?: {
+    readonly by: string;
+    readonly n: number;
+    readonly per?: readonly string[];
+  };
+  readonly orderBy?: readonly (
+    | string
+    | { readonly by: string; readonly desc?: boolean }
+  )[];
+  readonly limit?: number;
+  /** Accept a window not fully covered, or rejected operations. */
+  readonly allowPartial?: boolean;
+  /** Stages: measures per token, read in `where` as `"<stage>.<measure>"`. */
+  readonly with?: Readonly<
+    Record<
+      string,
+      {
+        readonly where?: ComputeFilter;
+        readonly measures: Readonly<Record<string, ComputeMeasure>>;
+        readonly having?: ComputeFilter;
+      }
+    >
+  >;
+  /**
+   * One row per anchor: the first trade, in its token's sequence, of each
+   * group of `by` (with `token`) that passes `where`. Measures then read it
+   * (`anchor`) and its token's trades around it (`asOf`, `window`).
+   */
+  readonly anchors?: {
+    readonly by: readonly ComputeKey[];
+    readonly where?: ComputeFilter;
+    readonly pick?: "first";
+  };
+}
+
+/** A column of a result: addresses and names, numbers, or exact integers. */
+export type ComputeColumn =
+  | readonly (string | null)[]
+  | Float64Array
+  | readonly (bigint | null)[];
+
+export interface ComputeStats {
+  readonly hours: number;
+  readonly derivedHours: number;
+  readonly sealedHours: number;
+  readonly openHours: number;
+  readonly passes: number;
+  readonly trades: number;
+  readonly groups: number;
+  /** Server time of the call, every thread (the history reading; not your CPU). */
+  readonly cpuMs: number;
+  readonly wallMs: number;
+}
+
+interface ComputeSummary {
+  readonly length: number;
+  /** Key columns, in `groupBy` order. */
+  readonly keys: readonly string[];
+  /** Measure columns, in name order. */
+  readonly measures: readonly string[];
+  readonly coverage: Json;
+  /** Covered, and no rejected operation counted. */
+  readonly complete: boolean;
+  /** Operations of the tokens read that normalization rejects, in the range. */
+  readonly skipped: number;
+  readonly stats: ComputeStats;
+}
+
+export interface ComputeResult extends ComputeSummary {
+  /** One column per key and measure, `length` values each. */
+  readonly columns: Readonly<Record<string, ComputeColumn>>;
+}
+
+/** A result written to storage (`output`): JSON lines, one object per row. */
+export interface ComputeOutput extends ComputeSummary {
+  readonly output: {
+    readonly area: "short" | "long" | "durable";
+    readonly key: string;
+    readonly rows: number;
+    readonly bytes: number;
+    readonly etag: string;
+  };
+}
+
+/** The rows of a result as objects (keys and measures by name). */
+export function computeRows(
+  r: ComputeResult,
+): Record<string, string | number | bigint | null>[] {
+  const names = [...r.keys, ...r.measures];
+  const out: Record<string, string | number | bigint | null>[] = [];
+  for (let i = 0; i < r.length; i++) {
+    const row: Record<string, string | number | bigint | null> = {};
+    for (const n of names)
+      row[n] =
+        (r.columns[n] as ArrayLike<string | number | bigint | null>)[i] ?? null;
+    out.push(row);
+  }
+  return out;
+}
+
 export interface Context {
   readonly execution: ExecutionInfo;
   readonly data: {
@@ -1041,9 +1291,15 @@ export interface Context {
     /**
      * Volume of a token since its creation (`cumulativeRaw`, `buyRaw`,
      * `sellRaw`, `buys`, `sells`, `sinceCreation.complete`, `coverage`), its
-     * `creation` and `metadata`, as JSON.
+     * `creation` and `metadata`, as JSON. Amounts are in `quoteMint` at
+     * `quoteDecimals`; without `quote`: SOL; `quote: "auto"`: SOL unless the
+     * token trades in other quotes only (then its most traded one; `quotes`
+     * lists them all).
      */
-    tokenTotals(mint: Address, options?: { quote?: Address }): Promise<Json>;
+    tokenTotals(
+      mint: Address,
+      options?: { quote?: Address | "auto" },
+    ): Promise<Json>;
     /**
      * Latest known metadata and the creation, at most two blocks read (no
      * volumes).
@@ -1087,6 +1343,25 @@ export interface Context {
    * after the last write), `long` (500 MiB, 7 days after the last write) and
    * `durable` (50 MiB, never expires).
    */
+  /**
+   * Runs a plan (or up to 8 plans over one read) natively over the
+   * history: answers columns, or with `output` writes the rows to storage
+   * as JSON lines and answers a summary. Errors: `invalid_plan`,
+   * `invalid_window`, `partial_coverage`, `compute_result_limit`,
+   * `compute_memory_limit`, `compute_limit`, `compute_overflow`, and those of
+   * history reads.
+   */
+  compute(plan: ComputePlan): Promise<ComputeResult>;
+  compute(plans: readonly ComputePlan[]): Promise<ComputeResult[]>;
+  compute(
+    plan: ComputePlan,
+    options: {
+      readonly output: {
+        readonly area: "short" | "long" | "durable";
+        readonly key: string;
+      };
+    },
+  ): Promise<ComputeOutput>;
   readonly storage: {
     readonly short: StorageArea;
     readonly long: StorageArea;

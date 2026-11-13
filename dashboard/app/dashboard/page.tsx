@@ -31,7 +31,7 @@ function Active() {
   const labels = new Map(keys.map((k) => [k.keyId, k.label]));
   return (
     <>
-      <LimitsPanel limits={usage.limits} today={summary.today} activeKeys={keys.filter((k) => k.status === "active").length} totalKeys={keys.length} />
+      <LimitsPanel limits={usage.limits} ratePerSecond={usage.ratePerSecond} today={summary.today} activeKeys={keys.filter((k) => k.status === "active").length} totalKeys={keys.length} />
       <UsageChart summary={summary} />
       <KeysSection keys={keys} perKey={summary.perKey} />
       <KeyUsageTable perKey={summary.perKey} labels={labels} />

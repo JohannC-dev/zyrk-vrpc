@@ -177,6 +177,7 @@ fn context_has_the_sdk_shape() {
             "jobs": { "start": "function", "wait": "function", "result": "function", "continue": "function" },
             "subscriptions": { "set": "function", "remove": "function", "replay": "function" },
             "storage": { "short": storage_area, "long": storage_area, "durable": storage_area },
+            "compute": "function",
             "invoke": "function", "log": "function", "emit": "function",
             "webhook": { "send": "function" }
         })

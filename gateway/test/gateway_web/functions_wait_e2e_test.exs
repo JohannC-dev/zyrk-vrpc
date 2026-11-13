@@ -82,7 +82,7 @@ defmodule GatewayWeb.FunctionsWaitE2ETest do
       "accountStatus" => "active",
       "accountId" => "account-wait",
       "functionsEnabled" => true,
-      "limits" => %{"rpm" => 1000, "daily" => 10_000, "ws" => 1, "subs" => 5}
+      "limits" => %{"ws" => 1, "subs" => 5}
     }
 
     other = %{row | "keyId" => @other, "accountId" => "account-other"}
@@ -108,7 +108,7 @@ defmodule GatewayWeb.FunctionsWaitE2ETest do
 
     Keys.put_all(rows())
 
-    Gateway.RateLimit.forget(@id)
+    Gateway.RateLimit.reset()
 
     funrun =
       start_supervised!({Bandit, plug: FakeFunrun, port: 0, ip: :loopback, startup_log: false},

@@ -1,8 +1,8 @@
 /**
  * Request counts of `wait` / `waitAll` under fake timers: every GET counts
- * against the per-minute quota at the gateway (60 a minute by default, which
- * one check a second just fits), so a wait never costs more requests than it
- * did, and reports at the same time. `fetch` is stubbed and jobs advance with
+ * against the gateway's rate limit (30 a second per account, all its keys),
+ * so a wait never costs more requests than it did, and reports at the same
+ * time. `fetch` is stubbed and jobs advance with
  * the mocked clock.
  *
  * Two servers: `old` ignores `waitMs` (an older gateway or funrun, or a cap

@@ -257,8 +257,15 @@ une trame du sandbox) ; au-delà, funrun refuse de démarrer (journal
 
 | Variable | Rôle |
 | --- | --- |
-| `FUNRUN_EXPORT_DAILY_MB` (4096), `FUNRUN_EXPORT_DAILY_READ_S` (1800), `FUNRUN_EXPORT_GLOBAL` (4) | export d'historique (`zyrk export`) par compte et par jour |
+| `FUNRUN_EXPORT_GLOBAL` (4) | lectures d'export d'historique (`zyrk export`) en même temps, tous comptes (une par compte) |
 | `FUNRUN_EXPORT_MAX_HOURS` (48), `FUNRUN_EXPORT_MAX_MB` (64), `FUNRUN_EXPORT_READ_MS` (8000) | taille d'une requête d'export |
+
+**Export : plus de budget par jour.** `FUNRUN_EXPORT_DAILY_MB` et
+`FUNRUN_EXPORT_DAILY_READ_S` sont **supprimés** (plus de
+`export_budget_exhausted`) ; s'ils avaient été posés dans Coolify, les
+enlever (ils sont ignorés). Restent les limites par requête ci-dessus et une
+lecture à la fois par compte (`export_busy`). Les volumes exportés restent
+mesurés (page admin, `exportBytes`).
 
 **Coolify, gateway** : facultatif, `FUNCTIONS_STORAGE_MAX_MB` (64), à garder
 égal à `FUNRUN_STORAGE_MAX_OBJECT_MB`. Les webhooks sortants partent de la
@@ -392,6 +399,42 @@ docker compose version                          # 2.26 ou plus
 `thp2-order` n'affichent que le **nom d'hôte**, jamais l'adresse complète :
 cette PR #42 bloque les clés d'API dans les journaux.
 
+### A7b. Le nouveau service `thp2-derived` — un dossier à créer — [agent, avec ton accord] (droit Docker requis)
+
+Colonnes pré-décodées de `ctx.compute` (`derived/<heure>/cols.t2`), écrites
+par leur propre service du compose `rust`, monté comme `thp2-order` (magasin
+en lecture seule, seul `thp2/derived` en écriture). Détails :
+[DEPLOY.md](DEPLOY.md#colonnes-pré-décodées-derived).
+
+1. **Créer le dossier, en utilisateur 10001** (Docker refuse un `subpath`
+   absent, et un dossier créé par root ne serait pas écrivable par le
+   service) :
+   `docker run --rm -u 10001:10001 -v 6u5xevgcihosduqswjogl2jl_thp2-data:/data alpine mkdir -p /data/thp2/derived`,
+   puis `ls -ld /data/thp2/derived` (propriétaire 10001).
+2. Le script de vérification (A6) liste aussi `thp2-derived` : le
+   réinstaller avant le merge.
+3. **Ordre** : le collecteur de cette version d'abord (même compose). **Ne
+   plus jamais revenir à un collecteur plus ancien** sans vider
+   `derived/` avant (voir DEPLOY.md).
+4. **Rattrapage** : automatique, les heures récentes d'abord, ≈ 25 min de
+   CPU pour 30 jours (≈ 50 min pour 60), ≈ 2 Go lus par jour d'heures,
+   ≈ 12,5 Go écrits à 30 jours. **Si `upgrade-hours` (P2) n'est pas encore
+   fait, arrêter `thp2-derived` dans Coolify (*Stop*) jusqu'à la fin de P2**,
+   puis le démarrer : sinon chaque heure est construite deux fois.
+
+- **Vérifier** : journaux de `thp2-derived` (`derived` par heure écrite,
+  `derived_fill` par passe) ; `run thp2-derived status /data/thp2` donne
+  `current` qui monte jusqu'au nombre d'heures.
+- **Si un fichier est abîmé** : rien à faire (refait par `fill`, journal
+  `derived_rebuild` ; les lecteurs lisent les blocs en attendant).
+
+**Nouveaux réglages funrun** (facultatifs) : `FUNRUN_EXEC_COMPUTE_MS`
+(300000, temps service `ctx.compute` d'une exécution),
+`FUNRUN_COMPUTE_DAILY_S` (3600, par compte et par jour),
+`FUNRUN_EXPORT_COMPUTE_GLOBAL` (1, `POST /v1/compute` en même temps dans
+l'orchestrateur, ≈ 768 MiB estimés chacun : hors de la règle mémoire de
+funrun ; passer `FUNRUN_MEM_LIMIT` à `10g` pour l'y faire entrer).
+
 ### A8. Recoller les composes dans Coolify — [toi]
 
 Coolify ne lit pas les composes du dépôt : il faut les recopier à la main.
@@ -403,8 +446,8 @@ Coolify ne lit pas les composes du dépôt : il faut les recopier à la main.
    *Deploy*.
 
 - **Durée** : 5 min.
-- **Vérifier** : la ressource rust montre trois services : `thp2-live`,
-  `token-api`, `thp2-order`.
+- **Vérifier** : la ressource rust montre quatre services : `thp2-live`,
+  `token-api`, `thp2-order`, `thp2-derived`.
 - **Si tu as cliqué *Deploy* par erreur** : rien de grave, l'ancienne image
   tourne ; `thp2-order` peut redémarrer en boucle jusqu'au déploiement de la
   nouvelle image.
@@ -463,8 +506,12 @@ seuls chemins de retour arrière.
   recommencer depuis l'étape 1. Ne pas fusionner sans cette copie.
 
 **b) La base funrun (SQLite).** La nouvelle version passe la base de la
-version 2 à la version 5 ; l'ancienne image refuse ensuite de l'ouvrir
-(« schema is newer »). Sans cette copie, pas de retour arrière de funrun.
+version 2 à la version 6 (la 6 ajoute le budget de calcul `ctx.compute` par
+compte et par jour) ; l'ancienne image refuse ensuite de l'ouvrir
+(« schema is newer »). **Faire cette copie avant de déployer** : sans elle, pas
+de retour arrière de funrun une fois la nouvelle version démarrée, et même avec
+elle, revenir en arrière veut dire remettre la copie (on perd ce qui a été écrit
+depuis).
 
 ```sh
 shf 'apk add -q sqlite >/dev/null && sqlite3 /data/funrun/funrun.sqlite ".backup /data/funrun/funrun-v2-backup.sqlite" && ls -l /data/funrun/'
@@ -511,7 +558,7 @@ Cliquer *Merge* sur la PR. La CI fait, dans cet ordre :
    Coolify) redémarre bien le conteneur entier ; **ne jamais** relancer à la
    main un seul processus (`docker exec … kill`, redémarrage d'un enfant).
    Au démarrage le publieur efface les segments de l'ancien format. Au
-   démarrage, la base funrun passe en version 5 (moins d'une seconde). Tant
+   démarrage, la base funrun passe en version 6 (moins d'une seconde). Tant
    que l'index THP2 n'est pas mis à niveau par rust (étape 2 ci-dessous), les
    lectures d'historique des fonctions répondent `history_unavailable` :
    **de la fin du déploiement funrun à la fin de la mise à niveau rust**, en
@@ -644,11 +691,14 @@ qu'il tourne (même verrou : la commande s'arrête en erreur).
 
 Autres effets, sans coupure :
 
-- **Quota journalier** : compté **par compte** (toutes ses clés, révoquées
-  comprises), plus par clé ; révoquer ou régénérer une clé ne le remet pas à
-  zéro. **Le jour du déploiement seulement**, l'usage déjà compté par la
-  gateway avant le redémarrage ne s'ajoute pas au total du compte : un compte
-  peut dépasser son quota ce jour-là (une fois), sans rien casser.
+- **Plus de quota journalier** : la seule limite de l'API HTTP est **30
+  requêtes par seconde par compte** (toutes ses clés), `429 rate_limited`
+  avec `Retry-After` (voir DEPLOY.md, « Limite de débit »). L'ordre de
+  déploiement gateway / dashboard (Convex) est libre : la nouvelle gateway
+  accepte l'ancien instantané, et le nouvel instantané garde `rpm`/`daily`
+  pour une ancienne gateway (retour arrière). Tant que l'ancienne gateway
+  tourne avec le nouveau Convex, elle applique 1 800 req/min par clé et un
+  quota journalier inatteignable.
 
 - **Curseurs de liste** : un curseur déjà donné expire une fois à la
   bascule, puis une fois quand P2 redécoupe son heure (`409

@@ -15,7 +15,11 @@ export const execLimits = {
    * reads excluded: they count in `readMs`.
    */
   cpuMs: 10_000,
-  /** Wall time, waits (`ctx.jobs.wait`, host operations) included. */
+  /**
+   * Wall time, waits (`ctx.jobs.wait`, host operations, timers) included.
+   * Time spent waiting for history reads (`ctx.data.*`) does not count, up
+   * to `readWaitMs`.
+   */
   wallMs: 60_000,
   heapBytes: 256 * MIB,
   /** JSON arguments of a direct call or a job. */
@@ -38,6 +42,16 @@ export const execLimits = {
   readMs: 30_000,
   /** User storage bytes read plus written by one execution (`io_limit`). */
   storageBytes: 1024 * MIB,
+  /**
+   * History read wait not counted in `wallMs`, at most: an execution lasts
+   * `wallMs + readWaitMs` (15 minutes) at most.
+   */
+  readWaitMs: 14 * 60_000,
+  /**
+   * Of one history read call, at most this much is given back to `wallMs`:
+   * a read that hangs still ends at the wall limit.
+   */
+  readCallWaitMs: 120_000,
 } as const;
 
 /** User storage (`ctx.storage`), per account. Server defaults; operators may change them. */

@@ -9,8 +9,14 @@ use funrun_proto::ipc::{Failure, FailureKind};
 pub const CPU_LIMIT: &str = "cpu_limit";
 /// The execution ran longer than `ExecLimits::wall_ms`.
 pub const WALL_LIMIT: &str = "wall_limit";
-/// The V8 heap reached `ExecLimits::heap_bytes`.
+/// The V8 heap reached `ExecLimits::heap_bytes` (not retried: the same
+/// execution would reach it again).
 pub const MEMORY_LIMIT: &str = "memory_limit";
+/// The executions of the account together nearly filled the memory of
+/// their sandbox and this one held the most (`crate::headroom`): stopped
+/// so the others go on. Retried once by the orchestrator (the account may
+/// be calmer then).
+pub const ACCOUNT_MEMORY_LIMIT: &str = "account_memory_limit";
 /// The call stack overflowed (uncaught `RangeError`).
 pub const STACK_LIMIT: &str = "stack_limit";
 /// `args` were larger than `ExecLimits::input_bytes`.
@@ -29,6 +35,13 @@ pub const CANCELLED: &str = "cancelled";
 pub const SDK_VERSION_UNSUPPORTED: &str = "sdk_version_unsupported";
 /// A `volumeSearch`/`tokenTotals` request needed too much work. Catchable.
 pub const QUERY_WORK_LIMIT: &str = "query_work_limit";
+/// `ctx.compute` limits (`funrun_proto::compute::codes`). Catchable.
+pub const COMPUTE_LIMIT: &str = "compute_limit";
+pub const COMPUTE_RESULT_LIMIT: &str = "compute_result_limit";
+pub const COMPUTE_MEMORY_LIMIT: &str = "compute_memory_limit";
+pub const COMPUTE_OVERFLOW: &str = "compute_overflow";
+/// A `ctx.compute` plan the reader refuses (the message names the field).
+pub const INVALID_PLAN: &str = "invalid_plan";
 
 /// Uncaught exception thrown by guest code.
 pub const PROGRAM_ERROR: &str = "program_error";
@@ -66,8 +79,11 @@ pub const HISTORY_UNAVAILABLE: &str = "history_unavailable";
 /// SDK errors are tagged by the sandbox: guest code cannot forge them.
 pub fn kind_of_sdk_code(code: &str) -> FailureKind {
     match code {
-        READ_LIMIT | READ_TIME_LIMIT | OP_LIMIT | MEMORY_LIMIT | CPU_LIMIT | WALL_LIMIT
-        | OUTPUT_LIMIT | INPUT_LIMIT | STACK_LIMIT | QUERY_WORK_LIMIT => FailureKind::Limit,
+        READ_LIMIT | READ_TIME_LIMIT | OP_LIMIT | MEMORY_LIMIT | ACCOUNT_MEMORY_LIMIT
+        | CPU_LIMIT | WALL_LIMIT | OUTPUT_LIMIT | INPUT_LIMIT | STACK_LIMIT | QUERY_WORK_LIMIT
+        | COMPUTE_LIMIT | COMPUTE_RESULT_LIMIT | COMPUTE_MEMORY_LIMIT | COMPUTE_OVERFLOW => {
+            FailureKind::Limit
+        }
         CANCELLED => FailureKind::Cancelled,
         HISTORY_PREPARING | STORAGE_BUSY | HISTORY_UNAVAILABLE | SANDBOX_ERROR => {
             FailureKind::Infrastructure

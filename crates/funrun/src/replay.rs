@@ -1342,8 +1342,11 @@ async fn drive(mut guard: DriveGuard, request: ReplayRequest) {
             &[("replay", &id), ("message", &error.to_string())],
         );
     }
+    // Nothing reaches the account's storage from a replay whose program
+    // was deleted meanwhile (its record went with it).
+    let exists = matches!(engine.db.read(|s| s.replay(&account, &id)), Ok(Some(_)));
     let kept = match (&outcome, &keep) {
-        (Ok(Outcome::Finished), Some(keep)) => {
+        (Ok(Outcome::Finished), Some(keep)) if exists => {
             Some(keep_storage(&engine, &account, &id, keep).await)
         }
         _ => None,

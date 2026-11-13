@@ -100,11 +100,34 @@ impl Drop for InlineSlot {
     }
 }
 
+impl EngineState {
+    fn is_awaited(&self, job: &Job) -> bool {
+        self.awaited
+            .contains_key(&(job.account.clone(), job.id.clone()))
+    }
+
+    fn unawait(&mut self, account: &str, ids: &[String]) {
+        for id in ids {
+            let key = (account.to_string(), id.clone());
+            if let Some(count) = self.awaited.get_mut(&key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.awaited.remove(&key);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct EngineState {
     active: HashMap<String, Active>,
     /// Executions blocked in `ctx.jobs.wait`, per account.
     waiting: HashMap<String, u32>,
+    /// (account, job id) that those executions wait for (of their own
+    /// workflow, see [`WaitSlot::track`]), and how many wait for each: they
+    /// may start on a draining process ([`Pool::can_host`]).
+    awaited: HashMap<(String, String), u32>,
     stopping: bool,
     turns: RoundRobin,
 }
@@ -133,6 +156,83 @@ pub struct Engine {
     /// Programs being deployed. Its own lock, never held while taking
     /// another: event delivery reads it inside database transactions.
     deploying: Mutex<HashSet<(String, String)>>,
+    /// `ctx.compute` server time reserved by the executions running that
+    /// called it (and by `POST /v1/compute` calls), per account
+    /// ([`Engine::reserve_compute`]).
+    compute_reserved: Mutex<HashMap<String, u64>>,
+}
+
+/// Server time of an account's daily `ctx.compute` budget held by one
+/// execution from its first `ctx.compute` call until it ends (its usage
+/// recorded first): concurrent executions share what is left instead of
+/// each getting all of it. Never empty.
+pub struct ComputeReservation {
+    engine: Arc<Engine>,
+    account: String,
+    pub ms: u64,
+}
+
+impl Drop for ComputeReservation {
+    fn drop(&mut self) {
+        let mut r = self.engine.compute_reserved.lock().unwrap();
+        if let Some(held) = r.get_mut(&self.account) {
+            *held = held.saturating_sub(self.ms);
+            if *held == 0 {
+                r.remove(&self.account);
+            }
+        }
+    }
+}
+
+/// Why [`Engine::reserve_compute`] gave nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeRefusal {
+    /// The account used its day: `retry_after_ms` is until 00:00 UTC.
+    Used { retry_after_ms: u64 },
+    /// What is left of the day is held by the account's other executions
+    /// running (each holds its share from its first `ctx.compute` call
+    /// until it ends): free again when one ends.
+    Held { held_ms: u64, retry_after_ms: u64 },
+}
+
+/// Suggested wait when the budget is only held by running executions.
+pub const COMPUTE_HELD_RETRY_MS: u64 = 5_000;
+
+impl ComputeRefusal {
+    pub fn code(&self) -> &'static str {
+        "compute_limit"
+    }
+
+    pub fn retry_after_ms(&self) -> u64 {
+        match *self {
+            ComputeRefusal::Used { retry_after_ms }
+            | ComputeRefusal::Held { retry_after_ms, .. } => retry_after_ms,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match *self {
+            ComputeRefusal::Used { .. } => {
+                "This account used its daily ctx.compute budget: it resumes after 00:00 UTC".into()
+            }
+            ComputeRefusal::Held { held_ms, .. } => format!(
+                "What is left of this account's daily ctx.compute budget ({} s) is reserved by its other executions computing now: retry in a few seconds (retryAfterMs), when one of them ends",
+                held_ms.div_ceil(1000)
+            ),
+        }
+    }
+
+    /// The answer to `HostOp::ComputeAllowance`.
+    pub fn grant(&self) -> funrun_proto::ipc::ComputeGrant {
+        funrun_proto::ipc::ComputeGrant {
+            ms: 0,
+            refused: Some(funrun_proto::ipc::ComputeRefused {
+                code: self.code().into(),
+                message: self.message(),
+                retry_after_ms: Some(self.retry_after_ms()),
+            }),
+        }
+    }
 }
 
 /// Attempts running and blocked in `ctx.jobs.wait`, per account.
@@ -153,6 +253,35 @@ pub struct LiveCounts {
 pub(crate) struct WaitSlot {
     engine: Arc<Engine>,
     account: String,
+    /// The waiting execution's workflow: only jobs of it count as awaited
+    /// (its children and their continuations, not other work of the account).
+    workflow: String,
+    /// Jobs registered in [`EngineState::awaited`].
+    awaited: Vec<String>,
+}
+
+impl WaitSlot {
+    /// The jobs the execution waits for now: `(id, workflow)` of each one
+    /// not ended (the last of its continuations).
+    pub(crate) fn track(&mut self, pending: &[(String, String)]) {
+        let ids: Vec<String> = pending
+            .iter()
+            .filter(|(_, workflow)| *workflow == self.workflow)
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ids == self.awaited {
+            return;
+        }
+        let mut state = self.engine.lock();
+        state.unawait(&self.account, &self.awaited);
+        for id in &ids {
+            *state
+                .awaited
+                .entry((self.account.clone(), id.clone()))
+                .or_default() += 1;
+        }
+        self.awaited = ids;
+    }
 }
 
 impl Drop for WaitSlot {
@@ -161,6 +290,7 @@ impl Drop for WaitSlot {
         if let Some(count) = state.waiting.get_mut(&self.account) {
             *count = count.saturating_sub(1);
         }
+        state.unawait(&self.account, &self.awaited);
     }
 }
 
@@ -220,6 +350,7 @@ impl Engine {
             changed: watch::channel(0).0,
             state: Mutex::new(EngineState::default()),
             deploying: Mutex::new(HashSet::new()),
+            compute_reserved: Mutex::new(HashMap::new()),
         });
         engine.recover()?;
         let since = now_ms() - (crate::monitor::BUCKETS as i64) * crate::monitor::BUCKET_MS;
@@ -228,6 +359,62 @@ impl Engine {
         engine.save_monitor();
         crate::replay::recover(&engine)?;
         Ok(engine)
+    }
+
+    /// Reserves for one execution of `account` (at its first `ctx.compute`
+    /// call) or one `POST /v1/compute` call at most `cap_ms` of what is left
+    /// of the account's daily `ctx.compute` budget: the day's measured usage
+    /// and what the account's other executions hold are taken out. Released
+    /// when the guard drops, after the execution's usage is recorded.
+    pub fn reserve_compute(
+        self: &Arc<Self>,
+        account: &str,
+        cap_ms: u64,
+    ) -> std::result::Result<ComputeReservation, ComputeRefusal> {
+        let now = now_ms();
+        // The day's usage is read under the reservations' lock: an
+        // execution records its usage, then drops its reservation (which
+        // takes this lock), so a usage read before the lock could miss what
+        // a reservation released in between had used, and grant it twice.
+        let mut r = self.compute_reserved.lock().unwrap();
+        let used = self.db.read(|s| s.compute_ms_today(account)).unwrap_or(0.0);
+        let held = r.get(account).copied().unwrap_or(0);
+        // 0: no daily cap (the day's usage is still recorded).
+        let day_left = match self.options.account.compute_daily_ms {
+            0 => u64::MAX,
+            daily => (daily as f64 - used).max(0.0) as u64,
+        };
+        let ms = cap_ms.min(day_left.saturating_sub(held));
+        if ms == 0 {
+            const DAY_MS: i64 = 86_400_000;
+            return Err(if day_left == 0 || cap_ms == 0 {
+                ComputeRefusal::Used {
+                    retry_after_ms: ((now.div_euclid(DAY_MS) + 1) * DAY_MS - now).max(1) as u64,
+                }
+            } else {
+                ComputeRefusal::Held {
+                    held_ms: held.min(day_left),
+                    retry_after_ms: COMPUTE_HELD_RETRY_MS,
+                }
+            });
+        }
+        *r.entry(account.to_string()).or_default() += ms;
+        Ok(ComputeReservation {
+            engine: self.clone(),
+            account: account.to_string(),
+            ms,
+        })
+    }
+
+    /// `ctx.compute` time the account's executions (and compute calls)
+    /// running hold now.
+    pub fn compute_held(&self, account: &str) -> u64 {
+        self.compute_reserved
+            .lock()
+            .unwrap()
+            .get(account)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Writes the monitor's new history and this process' heartbeat (about
@@ -352,7 +539,13 @@ impl Engine {
             || replaying >= self.options.replay.parallel as usize
             || state.active.len() >= self.options.max_running
             || self.is_deploying(&job.account, &job.program)
-            || !self.pool.can_host(&job.account)
+            // A refused account asks the pool for nothing (no drain for it),
+            // as in the scheduler's rounds.
+            || matches!(
+                self.verdicts.peek(&job.account),
+                Some(Ok(false)) | Some(Err(_))
+            )
+            || !self.pool.can_host(&job.account, state.is_awaited(job))
         {
             return Ok(None);
         }
@@ -366,12 +559,26 @@ impl Engine {
                 done: done_rx,
             },
         );
-        Ok(Some(InlineSlot {
+        drop(state);
+        let slot = InlineSlot {
             engine: self.clone(),
             id: job.id.clone(),
             abort: abort_rx,
             done: done_tx,
-        }))
+        };
+        // Read once the slot is visible: a deletion of the program that
+        // commits before this read is seen here (the slot is given back);
+        // one that commits after finds the slot in `active` and stops it.
+        if let Some(replay) = &job.replay {
+            let live = self
+                .db
+                .read(|s| s.replay(&job.account, replay))?
+                .is_some_and(|r| r["status"] == "running");
+            if !live {
+                return Ok(None);
+            }
+        }
+        Ok(Some(slot))
     }
 
     /// Stops the inline attempts of a replay (its queued and running jobs
@@ -473,7 +680,11 @@ impl Engine {
     /// and fewer than half of `max_running` overall, may block in
     /// `ctx.jobs.wait`, so the jobs they wait for can always run. The slot is
     /// released when the returned guard drops (also when the wait is aborted).
-    pub(crate) fn enter_wait(engine: &Arc<Engine>, account: &str) -> Option<WaitSlot> {
+    pub(crate) fn enter_wait(
+        engine: &Arc<Engine>,
+        account: &str,
+        workflow: &str,
+    ) -> Option<WaitSlot> {
         let limit = engine.options.account.max_job_waits();
         let global = (engine.options.max_running / 2).max(1) as u32;
         let mut state = engine.lock();
@@ -486,6 +697,8 @@ impl Engine {
         Some(WaitSlot {
             engine: engine.clone(),
             account: account.to_string(),
+            workflow: workflow.to_string(),
+            awaited: Vec::new(),
         })
     }
 
@@ -753,6 +966,8 @@ impl Engine {
         let state_room = self.options.account.state_bytes_per_program + 1024 * 1024;
         let limits = ExecLimits {
             wall_ms: self.options.validation_ms,
+            // Deployment checks stay under the gateway's proxy timeout.
+            read_wait_ms: 0,
             input_bytes: state_room,
             output_bytes: state_room,
             ..self.options.exec.clone()
@@ -772,11 +987,13 @@ impl Engine {
                 args,
                 limits: limits.clone(),
             })
-            .await?;
+            .await?
+            .events;
         let grace = Duration::from_millis(self.options.kill_grace_ms);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(limits.wall_ms) + grace;
-        let outcome = {
-            match tokio::time::timeout_at(deadline, events.recv()).await {
+        let outcome = loop {
+            break match tokio::time::timeout_at(deadline, events.recv()).await {
+                Ok(Some(ExecEvent::Progress { .. })) => continue,
                 Ok(Some(ExecEvent::Op { .. })) => {
                     sandbox.cancel(&id).await;
                     sandbox.finish(&id);
@@ -793,7 +1010,7 @@ impl Engine {
                     sandbox.finish(&id);
                     return Err(fault(Kind::Limit, "execution_timeout").into());
                 }
-            }
+            };
         };
         sandbox.finish(&id);
         match outcome {
@@ -886,6 +1103,14 @@ impl Engine {
         }
     }
 
+    /// Whether the running attempt `id` was asked to stop.
+    pub(crate) fn is_aborted(&self, id: &str) -> bool {
+        self.lock()
+            .active
+            .get(id)
+            .is_some_and(|a| a.abort.borrow().is_some())
+    }
+
     pub fn acknowledge(&self, account: &str, id: &str) -> Result<()> {
         self.db.tx(|s| {
             let mut id = id.to_string();
@@ -911,6 +1136,73 @@ impl Engine {
         })?;
         self.job_changed();
         Ok(())
+    }
+
+    /// Deletes a program and everything bound to it in one transaction
+    /// ([`crate::store::Store::delete_program`]), then stops what still runs
+    /// of it and waits (at most `deploy_ms`) for those attempts to end. The
+    /// program is held as "deploying" meanwhile: no launch, deployment,
+    /// event delivery, replay slot or pause reaches it, and its name is free
+    /// once this returns. `None`: no such program.
+    pub async fn delete_program(&self, account: &str, program: &str) -> Result<Option<Value>> {
+        let key = (account.to_string(), program.to_string());
+        {
+            if self.lock().stopping {
+                return Err(fault(Kind::Infrastructure, "service_stopping").into());
+            }
+            if !self.deploying_set().insert(key.clone()) {
+                return Err(fault(Kind::Program, "deployment_in_progress").into());
+            }
+        }
+        let _guard = DeployGuard { engine: self, key };
+        let Some(deleted) = self.db.tx(|s| s.delete_program(account, program))? else {
+            return Ok(None);
+        };
+        // Collected after the commit: an inline replay slot taken before it
+        // is in `active` now; one asked for later finds its replay gone.
+        for replay in &deleted.running_replays {
+            self.abort_replay(replay);
+        }
+        let running: Vec<watch::Receiver<bool>> = {
+            let state = self.lock();
+            state
+                .active
+                .values()
+                .filter(|a| a.job.account == account && a.job.program == program)
+                .map(|a| {
+                    a.abort.send_if_modified(|r| {
+                        r.is_none() && {
+                            *r = Some(fault(Kind::Permission, "cancelled"));
+                            true
+                        }
+                    });
+                    a.done.clone()
+                })
+                .collect()
+        };
+        self.job_changed();
+        let ended = async {
+            for mut done in running {
+                let _ = done.wait_for(|d| *d).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_millis(self.options.deploy_ms), ended)
+            .await
+            .is_err()
+        {
+            // Deleted all the same: what they still write is refused.
+            self.monitor.incident(
+                "delete_wait_timeout",
+                Some(account),
+                &[("program", program)],
+            );
+        }
+        if let Err(error) = self.db.tx(|s| s.sweep_deleted_program(account, &deleted)) {
+            self.monitor
+                .incident("store_error", None, &[("message", &error.to_string())]);
+        }
+        self.unload_stale(account).await;
+        Ok(Some(deleted.to_json(program)))
     }
 
     pub fn set_paused(&self, account: &str, program: &str, paused: bool) -> Result<bool> {
@@ -987,6 +1279,14 @@ impl Engine {
             }
         }
         let ready = due.len();
+        // Only a refusal makes an account lose its drain: an answer still
+        // pending (or a failed lookup) keeps it asking, so a slow gateway
+        // cannot call a drain off and have a new one (a new window) start.
+        self.pool.settle_drains(
+            due.iter()
+                .map(|job| job.account.as_str())
+                .filter(|account| !matches!(verdict(account), Some(Ok(false)))),
+        );
         let mut queues: BTreeMap<String, Vec<Job>> = BTreeMap::new();
         for job in due {
             queues.entry(job.account.clone()).or_default().push(job);
@@ -1007,22 +1307,25 @@ impl Engine {
                     }
                 }
                 let deploying = self.deploying_set().clone();
+                let awaited: HashSet<(String, String)> = state.awaited.keys().cloned().collect();
                 let pool = self.pool.clone();
                 let replay_parallel = self.options.replay.parallel as usize;
                 state.turns.next(&mut queues, |job: &Job| {
-                    running.get(&job.account).copied().unwrap_or(0) < parallel
+                    // A failed or pending lookup counts as "not allowed" (this
+                    // round), before the pool: no drain for an account refused.
+                    matches!(verdict(&job.account), Some(Ok(true)))
+                        && running.get(&job.account).copied().unwrap_or(0) < parallel
                         // Replays (deliveries and children) share a few slots.
                         && (job.replay.is_none()
                             || replaying.get(&job.account).copied().unwrap_or(0) < replay_parallel)
                         && !deploying.contains(&(job.account.clone(), job.program.clone()))
-                        && pool.can_host(&job.account)
+                        && pool.can_host(
+                            &job.account,
+                            awaited.contains(&(job.account.clone(), job.id.clone())),
+                        )
                 })
             };
-            let Some((account, job)) = picked else { break };
-            // A failed or pending lookup counts as "not allowed" (this round).
-            if !matches!(verdict(&account), Some(Ok(true))) {
-                continue;
-            }
+            let Some((_, job)) = picked else { break };
             self.start_job(&job);
         }
         let running = self.lock().active.len();

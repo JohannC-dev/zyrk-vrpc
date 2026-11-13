@@ -174,6 +174,23 @@ export const ProgramSummary = Schema.Struct({
 });
 export type ProgramSummary = typeof ProgramSummary.Type;
 
+/** What `DELETE programs/{program}` removed (counts). */
+export const ProgramDeleted = Schema.Struct({
+  deleted: Schema.Boolean,
+  program: Schema.String,
+  removed: Schema.Struct({
+    versions: Schema.Number,
+    stateKeys: Schema.Number,
+    subscriptions: Schema.Number,
+    executions: Schema.Number,
+    cancelledExecutions: Schema.Number,
+    replays: Schema.Number,
+    cancelledReplays: Schema.Number,
+    streamEvents: Schema.Number,
+  }),
+});
+export type ProgramDeleted = typeof ProgramDeleted.Type;
+
 /** A schema that decodes without Effect services, so decoding is synchronous. */
 export type Decodable = Schema.Top & { readonly DecodingServices: never };
 

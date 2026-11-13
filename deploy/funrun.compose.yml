@@ -38,9 +38,18 @@ services:
       FUNRUN_SANDBOX_RSS_BYTES: ${FUNRUN_SANDBOX_RSS_BYTES:-2147483648}
       # An idle account sandbox is stopped after this long (ms).
       FUNRUN_SANDBOX_IDLE_MS: ${FUNRUN_SANDBOX_IDLE_MS:-300000}
-      # A sandbox busy without a break for this long (ms) goes to another
-      # account that waits for one (its executions are retried).
+      # A sandbox busy without a break for this long (ms) is drained for
+      # another account that waits for one (no new execution of its account;
+      # the running ones finish, nothing is retried).
       FUNRUN_SANDBOX_HOLD_MS: ${FUNRUN_SANDBOX_HOLD_MS:-120000}
+      # Memory of each sandbox, percent of FUNRUN_SANDBOX_RSS_BYTES (0: off):
+      # engines replaced after their result above RECYCLE, cleaned up above
+      # TRIM, and above SHED only the execution holding the most is stopped.
+      FUNRUN_SANDBOX_RECYCLE_PERCENT: ${FUNRUN_SANDBOX_RECYCLE_PERCENT:-50}
+      FUNRUN_SANDBOX_TRIM_PERCENT: ${FUNRUN_SANDBOX_TRIM_PERCENT:-75}
+      FUNRUN_SANDBOX_SHED_PERCENT: ${FUNRUN_SANDBOX_SHED_PERCENT:-95}
+      # Programs per account (DELETE frees a place at once).
+      FUNRUN_MAX_PROGRAMS: ${FUNRUN_MAX_PROGRAMS:-32}
       # --- Per account.
       # Executions of one account at once (grids), 2..64.
       FUNRUN_ACCOUNT_PARALLEL: ${FUNRUN_ACCOUNT_PARALLEL:-8}
@@ -55,12 +64,25 @@ services:
       # of one workflow.
       FUNRUN_WORKFLOW_READ_MS: ${FUNRUN_WORKFLOW_READ_MS:-180000}
       FUNRUN_WORKFLOW_READ_MB: ${FUNRUN_WORKFLOW_READ_MB:-1024}
+      # History read limits: `strict` (the limits above and
+      # FUNRUN_EXEC_READ_MS, 256 MiB per execution) or `meter` (reads only
+      # metered, under the safety caps below; docs/READ_BUDGETS.md).
+      FUNRUN_READ_LIMIT_MODE: ${FUNRUN_READ_LIMIT_MODE:-strict}
+      FUNRUN_METER_EXEC_READ_MB: ${FUNRUN_METER_EXEC_READ_MB:-16384}
+      FUNRUN_METER_EXEC_READ_MS: ${FUNRUN_METER_EXEC_READ_MS:-300000}
+      FUNRUN_METER_WORKFLOW_READ_MB: ${FUNRUN_METER_WORKFLOW_READ_MB:-65536}
+      FUNRUN_METER_WORKFLOW_READ_MS: ${FUNRUN_METER_WORKFLOW_READ_MS:-1800000}
       # --- Per execution.
       # CPU of the function itself, history reads excluded (ms).
       FUNRUN_EXEC_CPU_MS: ${FUNRUN_EXEC_CPU_MS:-10000}
       # CPU spent serving history reads of one execution (ms).
       FUNRUN_EXEC_READ_MS: ${FUNRUN_EXEC_READ_MS:-30000}
+      # Wall time of one execution (ms), time waiting for history reads
+      # excluded up to FUNRUN_EXEC_READ_WAIT_MS (so 15 min at most).
       FUNRUN_EXEC_WALL_MS: ${FUNRUN_EXEC_WALL_MS:-60000}
+      FUNRUN_EXEC_READ_WAIT_MS: ${FUNRUN_EXEC_READ_WAIT_MS:-840000}
+      # At most this much of one read call is given back (a hung read counts).
+      FUNRUN_EXEC_READ_CALL_WAIT_MS: ${FUNRUN_EXEC_READ_CALL_WAIT_MS:-120000}
       FUNRUN_EXEC_HEAP_MB: ${FUNRUN_EXEC_HEAP_MB:-256}
       # JSON arguments of one event delivery, live or replay (KiB; a replay
       # batchSize multiplies it). 32 real trade events are ~64 KB. Direct
@@ -68,6 +90,13 @@ services:
       FUNRUN_EXEC_EVENT_INPUT_KB: ${FUNRUN_EXEC_EVENT_INPUT_KB:-128}
       # User storage bytes (read + written) of one execution (MiB).
       FUNRUN_EXEC_STORAGE_MB: ${FUNRUN_EXEC_STORAGE_MB:-1024}
+      # ctx.compute : temps service d'une exécution (le jour du compte :
+      # FUNRUN_COMPUTE_DAILY_S).
+      FUNRUN_EXEC_COMPUTE_MS: ${FUNRUN_EXEC_COMPUTE_MS:-300000}
+      # ctx.compute : temps service d'un compte par jour UTC (s) ; une
+      # exécution en réserve sa part à son premier appel. 0 : pas de plafond
+      # journalier (seulement FUNRUN_EXEC_COMPUTE_MS par exécution).
+      FUNRUN_COMPUTE_DAILY_S: ${FUNRUN_COMPUTE_DAILY_S:-0}
       # --- User storage (ctx.storage), on the funrun-data volume, only
       # reachable by the orchestrator (docs/DEPLOY.md, « Stockage utilisateur »).
       # Empty: disabled (ops fail with storage_disabled).
@@ -122,15 +151,16 @@ services:
       FUNRUN_REPLAY_FEED_MB: ${FUNRUN_REPLAY_FEED_MB:-16}
       FUNRUN_REPLAY_FEED_ACCOUNT_MB: ${FUNRUN_REPLAY_FEED_ACCOUNT_MB:-32}
       FUNRUN_REPLAY_FEED_WAIT_MS: ${FUNRUN_REPLAY_FEED_WAIT_MS:-120000}
-      # --- History export for local runs (zyrk export). Per account and UTC
-      # day: bytes (MiB) and read time (s); reads at once, all accounts.
-      FUNRUN_EXPORT_DAILY_MB: ${FUNRUN_EXPORT_DAILY_MB:-4096}
-      FUNRUN_EXPORT_DAILY_READ_S: ${FUNRUN_EXPORT_DAILY_READ_S:-1800}
+      # --- History export for local runs (zyrk export). No daily budget:
+      # reads at once, all accounts (one per account).
       FUNRUN_EXPORT_GLOBAL: ${FUNRUN_EXPORT_GLOBAL:-4}
       # One request: hours scanned, largest hour (MiB), read time (ms, < 15 s).
       FUNRUN_EXPORT_MAX_HOURS: ${FUNRUN_EXPORT_MAX_HOURS:-48}
       FUNRUN_EXPORT_MAX_MB: ${FUNRUN_EXPORT_MAX_MB:-64}
       FUNRUN_EXPORT_READ_MS: ${FUNRUN_EXPORT_READ_MS:-8000}
+      # POST /v1/compute en cours à la fois dans l'orchestrateur (768 Mio
+      # estimés et 2 fils chacun).
+      FUNRUN_EXPORT_COMPUTE_GLOBAL: ${FUNRUN_EXPORT_COMPUTE_GLOBAL:-1}
     volumes:
       - type: volume
         source: funrun-data
@@ -159,11 +189,11 @@ services:
       # Ubuntu 26.04 refuses user namespaces to profiles without it.
       - apparmor=funrun
     cgroup: private
-    # ~ FUNRUN_MAX_SANDBOXES x (FUNRUN_ACCOUNT_PARALLEL + 4 + TOKEN_HISTORY_READ_DEPTH + 1)
+    # ~ FUNRUN_MAX_SANDBOXES x (FUNRUN_ACCOUNT_PARALLEL + 5 + TOKEN_HISTORY_READ_DEPTH + 1)
     # threads: each sandbox's history reader starts, only as cold reads need
     # them, up to TOKEN_HISTORY_READ_DEPTH (8) I/O threads and one read-ahead
-    # thread (docs/READ_PATH.md). Worst case with the defaults 4 x 21 = 84; with
-    # TOKEN_HISTORY_READ_DEPTH=64, 4 x 77 = 308. Raise it with them.
+    # thread (docs/READ_PATH.md). Worst case with the defaults 4 x 22 = 88; with
+    # TOKEN_HISTORY_READ_DEPTH=64, 4 x 78 = 312. Raise it with them.
     pids_limit: 512
     # Descriptors of the orchestrator: 64 + FUNRUN_WAIT_MAX_HELD (80) HTTP
     # connections, storage files, the database, the live index. Explicit, so

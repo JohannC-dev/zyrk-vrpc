@@ -181,7 +181,7 @@ fn main() {
                 args: json!({ "since": since, "until": until, "scopes": scopes }),
                 limits: limits.clone(),
             };
-            write_frame(&mut stream, &ToSandbox::Run(request)).unwrap();
+            write_frame(&mut stream, &ToSandbox::Run(Box::new(request))).unwrap();
             sent.push(id);
         }
         let mut done = Vec::new();

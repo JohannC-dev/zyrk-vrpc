@@ -1,0 +1,1256 @@
+//! Pre-decoded columns of a sealed hour: `derived/<name>/cols.t2`, written
+//! once after the hour is published by its own service (`thp2-derived fill
+//! --loop`, the store read-only and only `derived/` writable, as
+//! `thp2-order` writes `order/`), read by `ctx.compute` instead of
+//! decompressing and decoding the hour's blocks
+//! (`docs/research/derived-columns.md`). Until the file exists, the hour is
+//! read from its blocks: nothing waits for it.
+//!
+//! What it holds: exactly the trades a token read of each mint returns from
+//! the hour (every timestamp), in the columns `ctx.compute` reads (time,
+//! side, protocol, quote mint, raw amounts, decimals, provider line and
+//! operation, trader, `market.flags` — chain bits over the token's whole
+//! hour, as a read computes them —, row in its block, slot), the time of each
+//! rejected operation, and the hour's creations (`create` rows: time, line,
+//! signer). The price is not stored: the execution price comes from the two
+//! raw amounts, exactly. `order.flags` are not stored either: `order.t2`
+//! arrives after the seal and can change; plans join it at read time by the
+//! row in the block, when it is current (its own revision). The pieces come
+//! from the same reading as the hour's fallback (`crate::allhours`): for any
+//! hour, the pieces read here equal the pieces read from the blocks
+//! (tested on real hours, `thp2-derived verify`).
+//!
+//! Layout: `chunks | keys | texts | table | creates | footer`.
+//! - one chunk per block of the hour (zstd 3, CRC32 in the table): its runs
+//!   (mint, trades, rejected times), then one stream per column, LEB128
+//!   varints, zigzag deltas within a run for time, line, row and slot;
+//! - keys: the addresses of the hour, 32 bytes each (fixed width: one can be
+//!   read alone); texts: addresses that are not base58 of 32 bytes;
+//! - table (zstd): per chunk its block id, length, CRC32, trades, runs and
+//!   time bounds;
+//! - creates (zstd): mint, time, line and creator, addresses inline (a pass
+//!   that needs only the creations reads the tail);
+//! - footer: what the file was derived from (the hour's content revision,
+//!   a digest of its block layout, its **content hash**), version and rules,
+//!   a CRC32 of the creates section alone (the pass that reads only it
+//!   checks it: zstd frames carry no checksum, and a flipped byte decoded
+//!   to other addresses), and a CRC32 of keys, texts, table, creates and
+//!   footer.
+//!
+//! Tied to the exact sealed hour. A reader uses a file only when it is
+//! current ([`DerivedHour::check`]): same `content_hash` (`hours.content_hash`:
+//! SHA-256 of the hour's rows as stored, computed by every writer that
+//! inserts the hour's row; `content_revision` is not a content hash: two
+//! seals with the same name, rows, blocks and receipt share it) **and** same
+//! revision **and** same block layout, same rules and version. Anything
+//! else (missing, stale, a CRC or decode error) and the hour is read from
+//! its blocks, with the same result. Hours sealed by a writer older than
+//! content hashes have none: their files record none, and any later seal of
+//! the hour records one, which makes them stale.
+//!
+//! Writers remove `derived/<name>/` with the hour's rows: seal and repair
+//! (`seal_hour`), `remove-hours`, retention, as they remove `order.t2`.
+use crate::allhours::{AllHours, Hour};
+use crate::compute::hour::{Create, Key, Keys, Piece, Run};
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension};
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use token_history::thp2::{BlockLoc, HourFiles, hour_row, rename_durable};
+
+pub const FILE: &str = "cols.t2";
+/// Column streams of a chunk: time, side and protocol, quote, quote raw,
+/// token raw, token decimals, quote decimals, line, op, trader, market
+/// flags, row in the block, slot.
+const STREAMS: usize = 13;
+/// Name of a file being written (removed by the collector's start sweep
+/// once stale, `history2` `sweep_hours`).
+pub const BUILDING: &str = token_history::thp2::DERIVED_BUILDING;
+const MAGIC: &[u8; 4] = b"THDC";
+/// 2: the creates section's own CRC in the footer.
+pub const VERSION: u32 = 2;
+/// Version of the row rules the file was derived with: bumped whenever what
+/// a token read returns from the same blocks changes (`flat::select`,
+/// `Scan`, `allhours`), so that every file derived before is stale.
+/// `tests/derived_rules.rs` pins what the reader gives on a test store to
+/// each value of this: it fails when the output changes without it.
+/// 2: rows without `quoteDecimals` in a quote of the decimals table are
+/// read at the table's decimals (they were rejected before).
+pub const RULES: u32 = 2;
+const HOUR_MS: i64 = 3_600_000;
+const FOOTER: usize =
+    4 + 4 + 4 + 4 + 8 + 32 + 32 + 32 + 8 + 8 + 8 + 4 + 4 + 8 + (8 + 4) * 3 + 4 + 4;
+const LEVEL: i32 = 3;
+/// Largest chunk once decompressed.
+const MAX_CHUNK: usize = 256 << 20;
+
+/// Where the derived file of an hour lives.
+pub fn path(dir: &Path, name: &str) -> PathBuf {
+    hour_dir(dir, name).join(FILE)
+}
+
+/// `derived/<name>/`, removed by the writers with the hour's rows.
+pub fn hour_dir(dir: &Path, name: &str) -> PathBuf {
+    dir.join(token_history::thp2::DERIVED_DIR).join(name)
+}
+
+/// The hour's content hash.
+pub type Content = Option<[u8; 32]>;
+
+/// `hours.content_hash` of an hour (`None` without the column, or NULL).
+pub fn content_hash(db: &Connection, hour: i64) -> Result<Content> {
+    let has: bool = db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hours') WHERE name='content_hash')",
+        )?
+        .query_row([], |r| r.get(0))?;
+    if !has {
+        return Ok(None);
+    }
+    let v: Option<Option<Vec<u8>>> = db
+        .prepare_cached("SELECT content_hash FROM hours WHERE hour=?1")?
+        .query_row([hour], |r| r.get(0))
+        .optional()?;
+    Ok(v.flatten()
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()))
+}
+
+/// The plan of an hour's files and its content hash, from one read
+/// transaction: read apart, a seal committed in between would pair the
+/// blocks of one seal with the content hash of another.
+pub(crate) fn files_and_seal(all: &AllHours, hour: i64) -> Result<Option<(HourFiles, Content)>> {
+    let db = &all.store.db;
+    let own = db.is_autocommit();
+    if own {
+        db.execute_batch("BEGIN DEFERRED")?;
+    }
+    let read = (|| -> Result<Option<(HourFiles, Content)>> {
+        let Some(files) = all.files(hour)? else {
+            return Ok(None);
+        };
+        let seal = content_hash(db, hour)?;
+        Ok(Some((files, seal)))
+    })();
+    if own {
+        let end = db.execute_batch(if read.is_ok() { "COMMIT" } else { "ROLLBACK" });
+        // Never left inside the transaction (later reads would see this
+        // snapshot): a failed end is rolled back.
+        if end.is_err() && !db.is_autocommit() {
+            let _ = db.execute_batch("ROLLBACK");
+        }
+        // A failed read keeps its own error.
+        if read.is_ok() {
+            end?;
+        }
+    }
+    read
+}
+
+/// The block layout of an hour (ids, rows, first row): what a derived file
+/// was cut along. Recompression keeps it; a new seal of the hour need not.
+pub fn layout_digest(rows: u64, blocks: &[BlockLoc]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(rows.to_le_bytes());
+    for b in blocks {
+        h.update(b.id.to_le_bytes());
+        h.update(b.rows.to_le_bytes());
+        h.update(b.row_start.to_le_bytes());
+    }
+    h.finalize().into()
+}
+
+// ---- varints -------------------------------------------------------------------
+
+fn put(out: &mut Vec<u8>, mut v: u64) {
+    while v >= 0x80 {
+        out.push(v as u8 | 0x80);
+        v >>= 7;
+    }
+    out.push(v as u8);
+}
+fn zz(v: i64) -> u64 {
+    ((v << 1) ^ (v >> 63)) as u64
+}
+fn unzz(u: u64) -> i64 {
+    (u >> 1) as i64 ^ -((u & 1) as i64)
+}
+
+struct Cur<'a>(&'a [u8]);
+impl<'a> Cur<'a> {
+    #[inline]
+    fn uint(&mut self) -> Result<u64> {
+        let mut v = 0u64;
+        let mut shift = 0;
+        loop {
+            let (&b, rest) = self.0.split_first().context("truncated")?;
+            self.0 = rest;
+            ensure!(shift < 64, "varint too long");
+            v |= u64::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return Ok(v);
+            }
+            shift += 7;
+        }
+    }
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        ensure!(self.0.len() >= n, "truncated");
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn byte(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn stream(&mut self) -> Result<Cur<'a>> {
+        let n = self.uint()? as usize;
+        Ok(Cur(self.take(n)?))
+    }
+    fn done(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+fn put_key(out: &mut Vec<u8>, k: &Key) -> Result<()> {
+    match k {
+        Key::Bin(b) => {
+            out.push(0);
+            out.extend_from_slice(b);
+        }
+        Key::Text(s) => {
+            ensure!(!s.is_empty() && s.len() <= 255, "address text length");
+            out.push(s.len() as u8);
+            out.extend_from_slice(s.as_bytes());
+        }
+    }
+    Ok(())
+}
+fn take_key(c: &mut Cur<'_>) -> Result<Key> {
+    let l = c.byte()? as usize;
+    Ok(if l == 0 {
+        Key::Bin(c.take(32)?.try_into()?)
+    } else {
+        Key::Text(std::str::from_utf8(c.take(l)?)?.into())
+    })
+}
+
+// ---- writing -------------------------------------------------------------------
+
+/// What a write produced.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct WriteStats {
+    pub trades: u64,
+    pub runs: u64,
+    pub chunks: u64,
+    pub creates: u64,
+    pub keys: u64,
+    pub bytes: u64,
+    /// Trades a token spanning blocks held twice (dropped, as a read does).
+    pub duplicates: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ChunkLoc {
+    block: u32,
+    offset: u64,
+    length: u32,
+    crc: u32,
+    trades: u32,
+    runs: u32,
+    /// Times as offsets from the hour start (`i64::MAX`, `i64::MIN`: empty).
+    t_min: i64,
+    t_max: i64,
+}
+
+/// The stored ids of an hour's keys: base58 addresses first (fixed width),
+/// then texts.
+fn key_order(keys: &Keys) -> (Vec<u32>, u32) {
+    let mut ids = vec![0u32; keys.len()];
+    let mut next = 0u32;
+    for (i, k) in keys.list.iter().enumerate() {
+        if matches!(k, Key::Bin(_)) {
+            ids[i] = next;
+            next += 1;
+        }
+    }
+    let nbin = next;
+    for (i, k) in keys.list.iter().enumerate() {
+        if matches!(k, Key::Text(_)) {
+            ids[i] = next;
+            next += 1;
+        }
+    }
+    (ids, nbin)
+}
+
+fn encode_piece(p: &Piece, ids: &[u32], base: i64) -> Result<(Vec<u8>, i64, i64)> {
+    let mut out = Vec::with_capacity(p.len() * 16 + 64);
+    put(&mut out, p.runs.len() as u64);
+    for r in &p.runs {
+        put(&mut out, ids[r.mint as usize] as u64);
+        put(&mut out, r.n as u64);
+        put(&mut out, r.skipped.len() as u64);
+        for t in &r.skipped {
+            put(&mut out, t.map_or(0, |t| zz(t - base) + 1));
+        }
+    }
+    let n = p.len();
+    let mut s: [Vec<u8>; STREAMS] = Default::default();
+    let (mut t_min, mut t_max) = (i64::MAX, i64::MIN);
+    let mut at = 0usize;
+    for r in &p.runs {
+        let (mut pt, mut pl, mut pp, mut ps) = (base, 0i64, 0i64, 0i64);
+        for i in at..at + r.n as usize {
+            let t = p.time[i];
+            t_min = t_min.min(t - base);
+            t_max = t_max.max(t - base);
+            put(&mut s[0], zz(t - pt));
+            pt = t;
+            ensure!(p.side[i] < 4 && p.protocol[i] < 64, "side or protocol");
+            s[1].push(p.side[i] | (p.protocol[i] << 2));
+            put(&mut s[2], ids[p.quote[i] as usize] as u64);
+            put(&mut s[3], p.quote_raw[i]);
+            put(&mut s[4], p.token_raw[i]);
+            s[5].push(p.token_decimals[i]);
+            s[6].push(p.quote_decimals[i]);
+            let l = p.line[i] as i64;
+            put(&mut s[7], zz(l - pl));
+            pl = l;
+            put(&mut s[8], p.op[i] as u64);
+            let tr = p.trader[i];
+            put(
+                &mut s[9],
+                if tr == crate::compute::hour::NONE {
+                    0
+                } else {
+                    ids[tr as usize] as u64 + 1
+                },
+            );
+            put(&mut s[10], p.market_flags[i] as u64);
+            // Rows of a run mostly follow its lines: deltas.
+            let pos = if p.pos[i] == crate::compute::hour::NONE {
+                -1
+            } else {
+                p.pos[i] as i64
+            };
+            put(&mut s[11], zz(pos - pp));
+            pp = pos;
+            let sl = p.slot[i] as i64;
+            put(&mut s[12], zz(sl - ps));
+            ps = sl;
+        }
+        at += r.n as usize;
+    }
+    ensure!(at == n, "runs and trades");
+    for x in &s {
+        put(&mut out, x.len() as u64);
+        out.extend_from_slice(x);
+    }
+    Ok((out, t_min, t_max))
+}
+
+/// Writes the derived file of `hour` (read from the blocks that `files`
+/// planned) at `path`, synced.
+fn write(path: &Path, files: &HourFiles, seal: Content, hour: &Hour) -> Result<WriteStats> {
+    ensure!(
+        hour.pieces.len() == files.blocks.len(),
+        "one piece per block"
+    );
+    let base = files.hour * HOUR_MS;
+    let (ids, nbin) = key_order(&hour.keys);
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, File::create(path)?);
+    let mut offset = 0u64;
+    let mut table = Vec::with_capacity(hour.pieces.len());
+    let mut st = WriteStats {
+        duplicates: hour.duplicates,
+        ..Default::default()
+    };
+    for (p, b) in hour.pieces.iter().zip(&files.blocks) {
+        ensure!(p.block == b.id, "pieces in block order");
+        let (raw, t_min, t_max) = encode_piece(p, &ids, base)?;
+        let z = zstd::bulk::compress(&raw, LEVEL)?;
+        out.write_all(&z)?;
+        table.push(ChunkLoc {
+            block: b.id,
+            offset,
+            length: u32::try_from(z.len())?,
+            crc: crc32fast::hash(&z),
+            trades: p.len() as u32,
+            runs: p.runs.len() as u32,
+            t_min,
+            t_max,
+        });
+        offset += z.len() as u64;
+        st.trades += p.len() as u64;
+        st.runs += p.runs.len() as u64;
+    }
+    st.chunks = table.len() as u64;
+    // Keys, in stored order.
+    let mut order = vec![0usize; hour.keys.len()];
+    for (i, &id) in ids.iter().enumerate() {
+        order[id as usize] = i;
+    }
+    let mut bins = Vec::with_capacity(nbin as usize * 32);
+    let mut texts = Vec::new();
+    put(&mut texts, (hour.keys.len() as u32 - nbin) as u64);
+    for &i in &order {
+        match &hour.keys.list[i] {
+            Key::Bin(b) => bins.extend_from_slice(b),
+            k @ Key::Text(_) => put_key(&mut texts, k)?,
+        }
+    }
+    st.keys = hour.keys.len() as u64;
+    let mut t = Vec::with_capacity(table.len() * 16);
+    for c in &table {
+        put(&mut t, c.block as u64);
+        put(&mut t, c.length as u64);
+        t.extend_from_slice(&c.crc.to_le_bytes());
+        put(&mut t, c.trades as u64);
+        put(&mut t, c.runs as u64);
+        put(&mut t, zz(c.t_min));
+        put(&mut t, zz(c.t_max));
+    }
+    let table_z = zstd::bulk::compress(&t, LEVEL)?;
+    let mut cr = Vec::new();
+    put(&mut cr, hour.creates.len() as u64);
+    for c in &hour.creates {
+        put_key(&mut cr, &hour.keys.list[c.mint as usize])?;
+        put(&mut cr, zz(c.time - base));
+        put(&mut cr, c.line as u64);
+        match c.creator {
+            Some(k) => {
+                cr.push(1);
+                put_key(&mut cr, &hour.keys.list[k as usize])?;
+            }
+            None => cr.push(0),
+        }
+    }
+    st.creates = hour.creates.len() as u64;
+    let creates_z = zstd::bulk::compress(&cr, LEVEL)?;
+    let dict_off = offset;
+    out.write_all(&bins)?;
+    offset += bins.len() as u64;
+    let texts_off = offset;
+    out.write_all(&texts)?;
+    offset += texts.len() as u64;
+    let table_off = offset;
+    out.write_all(&table_z)?;
+    offset += table_z.len() as u64;
+    let creates_off = offset;
+    out.write_all(&creates_z)?;
+    offset += creates_z.len() as u64;
+    let mut f = Vec::with_capacity(FOOTER);
+    f.extend_from_slice(MAGIC);
+    f.extend_from_slice(&VERSION.to_le_bytes());
+    f.extend_from_slice(&RULES.to_le_bytes());
+    f.extend_from_slice(&u32::from(seal.is_some()).to_le_bytes());
+    f.extend_from_slice(&files.hour.to_le_bytes());
+    f.extend_from_slice(&files.revision);
+    f.extend_from_slice(&layout_digest(files.row.rows, &files.blocks));
+    f.extend_from_slice(&seal.unwrap_or([0; 32]));
+    f.extend_from_slice(&files.row.rows.to_le_bytes());
+    f.extend_from_slice(&st.trades.to_le_bytes());
+    f.extend_from_slice(&st.duplicates.to_le_bytes());
+    f.extend_from_slice(&u32::try_from(table.len())?.to_le_bytes());
+    f.extend_from_slice(&nbin.to_le_bytes());
+    f.extend_from_slice(&dict_off.to_le_bytes());
+    for (off, len) in [
+        (texts_off, texts.len()),
+        (table_off, table_z.len()),
+        (creates_off, creates_z.len()),
+    ] {
+        f.extend_from_slice(&off.to_le_bytes());
+        f.extend_from_slice(&u32::try_from(len)?.to_le_bytes());
+    }
+    f.extend_from_slice(&crc32fast::hash(&creates_z).to_le_bytes());
+    let mut h = crc32fast::Hasher::new();
+    h.update(&bins);
+    h.update(&texts);
+    h.update(&table_z);
+    h.update(&creates_z);
+    h.update(&f);
+    f.extend_from_slice(&h.finalize().to_le_bytes());
+    ensure!(f.len() == FOOTER, "footer length {}", f.len());
+    out.write_all(&f)?;
+    offset += f.len() as u64;
+    let file = out.into_inner().map_err(|e| e.into_error())?;
+    file.sync_all()?;
+    st.bytes = offset;
+    Ok(st)
+}
+
+// ---- reading -------------------------------------------------------------------
+
+/// Derived files readers found corrupt (a CRC, a length, the decoding) since
+/// the process started: each is logged once (`derived_corrupt`), read from
+/// its blocks, and rebuilt by `thp2-derived fill` (which checks every file
+/// in full, a few per pass).
+pub static CORRUPT_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Reports what a reader found about hour `name`'s file: a corrupt one is
+/// counted and logged (once per hour and process); missing or stale ones
+/// are the normal course.
+pub fn report(name: &str, u: &Unusable) {
+    use std::sync::{Mutex, OnceLock};
+    let Unusable::Corrupt(why) = u else { return };
+    CORRUPT_SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    if SEEN
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(name.to_owned())
+    {
+        eprintln!(
+            "{}",
+            serde_json::json!({"derived_corrupt": name, "why": why, "hint": "read from its blocks; thp2-derived fill rebuilds it"})
+        );
+    }
+}
+
+/// Where the sections of hour `name`'s file lie (`creates`, `table`,
+/// `texts`: offset and length), from its footer (tests).
+#[doc(hidden)]
+pub fn sections(dir: &Path, name: &str) -> Result<Vec<(&'static str, u64, u32)>, Unusable> {
+    let (_, _, f) = tail(dir, name)?;
+    Ok(vec![
+        ("texts", f.texts.0, f.texts.1),
+        ("table", f.table.0, f.table.1),
+        ("creates", f.creates.0, f.creates.1),
+    ])
+}
+
+/// Drops the page cache of a file read once (a backfill reads every hour:
+/// what token-api reads stays cached).
+fn drop_cache(file: &File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: a valid descriptor, the whole file; advice only.
+    unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+}
+
+/// Why a derived file is not used (the hour is read from its blocks).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unusable {
+    Missing,
+    /// Built from another content, layout, rules or version.
+    Stale(&'static str),
+    /// A CRC, a length or the decoding failed.
+    Corrupt(String),
+}
+impl std::error::Error for Unusable {}
+impl std::fmt::Display for Unusable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Unusable::Missing => write!(f, "missing"),
+            Unusable::Stale(w) => write!(f, "stale ({w})"),
+            Unusable::Corrupt(e) => write!(f, "corrupt ({e})"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Footer {
+    version: u32,
+    rules: u32,
+    seal: Content,
+    hour: i64,
+    revision: [u8; 32],
+    layout: [u8; 32],
+    rows: u64,
+    trades: u64,
+    chunks: u32,
+    nbin: u32,
+    dict_off: u64,
+    texts: (u64, u32),
+    table: (u64, u32),
+    creates: (u64, u32),
+    creates_crc: u32,
+}
+
+/// The last [`FOOTER`] bytes of a file of an older version, whose footer
+/// is 4 bytes shorter (version 1): stale, not corrupt.
+fn older_footer(b: &[u8]) -> bool {
+    b.len() == FOOTER && &b[4..8] == MAGIC && b[8..12] != VERSION.to_le_bytes()
+}
+
+fn footer(b: &[u8]) -> Result<Footer> {
+    ensure!(b.len() == FOOTER && &b[..4] == MAGIC, "footer");
+    let mut c = Cur(&b[4..]);
+    let u32_ = |c: &mut Cur| -> Result<u32> { Ok(u32::from_le_bytes(c.take(4)?.try_into()?)) };
+    let u64_ = |c: &mut Cur| -> Result<u64> { Ok(u64::from_le_bytes(c.take(8)?.try_into()?)) };
+    let version = u32_(&mut c)?;
+    let rules = u32_(&mut c)?;
+    let has_seal = u32_(&mut c)? == 1;
+    let hour = u64_(&mut c)? as i64;
+    let revision: [u8; 32] = c.take(32)?.try_into()?;
+    let layout: [u8; 32] = c.take(32)?.try_into()?;
+    let seal: [u8; 32] = c.take(32)?.try_into()?;
+    let rows = u64_(&mut c)?;
+    let trades = u64_(&mut c)?;
+    let _duplicates = u64_(&mut c)?;
+    let chunks = u32_(&mut c)?;
+    let nbin = u32_(&mut c)?;
+    let dict_off = u64_(&mut c)?;
+    let mut sec = || -> Result<(u64, u32)> { Ok((u64_(&mut c)?, u32_(&mut c)?)) };
+    let texts = sec()?;
+    let table = sec()?;
+    let creates = sec()?;
+    let creates_crc = u32_(&mut c)?;
+    Ok(Footer {
+        version,
+        rules,
+        seal: has_seal.then_some(seal),
+        hour,
+        revision,
+        layout,
+        rows,
+        trades,
+        chunks,
+        nbin,
+        dict_off,
+        texts,
+        table,
+        creates,
+        creates_crc,
+    })
+}
+
+/// A derived file read whole (one hour: about 10 MB on a real hour).
+pub struct DerivedHour {
+    data: Vec<u8>,
+    f: Footer,
+    table: Vec<ChunkLoc>,
+}
+
+fn read_all(file: &File) -> std::io::Result<Vec<u8>> {
+    let len = file.metadata()?.len();
+    let mut data = vec![0u8; len as usize];
+    token_history::pread::read_exact_at(file, &mut data, 0)?;
+    Ok(data)
+}
+
+impl DerivedHour {
+    /// Reads and checks the file of hour `name` (its CRCs, not whether it
+    /// is current: [`DerivedHour::check`]).
+    pub fn open(dir: &Path, name: &str) -> Result<DerivedHour, Unusable> {
+        let file = match File::open(path(dir, name)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Unusable::Missing),
+            Err(e) => return Err(Unusable::Corrupt(e.to_string())),
+        };
+        let data = read_all(&file).map_err(|e| Unusable::Corrupt(e.to_string()))?;
+        Self::parse(data).map_err(|e| match e.downcast::<Unusable>() {
+            Ok(u) => u,
+            Err(e) => Unusable::Corrupt(format!("{e:#}")),
+        })
+    }
+
+    fn parse(data: Vec<u8>) -> Result<DerivedHour> {
+        ensure!(data.len() >= FOOTER, "shorter than its footer");
+        let fb = &data[data.len() - FOOTER..];
+        if older_footer(fb) {
+            return Err(Unusable::Stale("version").into());
+        }
+        if &fb[..4] != MAGIC {
+            bail!("not a derived file");
+        }
+        let f = footer(fb)?;
+        if f.version != VERSION {
+            return Err(Unusable::Stale("version").into());
+        }
+        if f.rules != RULES {
+            return Err(Unusable::Stale("rules").into());
+        }
+        let end = (data.len() - FOOTER) as u64;
+        let range = |(off, len): (u64, u32)| -> Result<std::ops::Range<usize>> {
+            let e = off.checked_add(len as u64).context("section")?;
+            ensure!(e <= end, "section past the footer");
+            Ok(off as usize..e as usize)
+        };
+        let dict = range((f.dict_off, f.nbin.checked_mul(32).context("keys")?))?;
+        ensure!(dict.end as u64 == f.texts.0, "keys then texts");
+        let (texts, table, creates) = (range(f.texts)?, range(f.table)?, range(f.creates)?);
+        ensure!(
+            texts.end == table.start && table.end == creates.start && creates.end as u64 == end,
+            "sections"
+        );
+        let mut h = crc32fast::Hasher::new();
+        h.update(&data[dict.start..creates.end]);
+        h.update(&fb[..FOOTER - 4]);
+        ensure!(h.finalize().to_le_bytes() == fb[FOOTER - 4..], "footer CRC");
+        let t = zstd::bulk::decompress(&data[table], (f.chunks as usize) * 48 + 64)?;
+        let mut c = Cur(&t);
+        let mut chunks = Vec::with_capacity(f.chunks as usize);
+        let mut offset = 0u64;
+        for _ in 0..f.chunks {
+            let block = u32::try_from(c.uint()?)?;
+            let length = u32::try_from(c.uint()?)?;
+            let crc = u32::from_le_bytes(c.take(4)?.try_into()?);
+            let trades = u32::try_from(c.uint()?)?;
+            let runs = u32::try_from(c.uint()?)?;
+            let t_min = unzz(c.uint()?);
+            let t_max = unzz(c.uint()?);
+            chunks.push(ChunkLoc {
+                block,
+                offset,
+                length,
+                crc,
+                trades,
+                runs,
+                t_min,
+                t_max,
+            });
+            offset += length as u64;
+        }
+        ensure!(c.done() && offset == f.dict_off, "chunk table");
+        // Every chunk checked now: a corrupt one makes the hour fall back
+        // before any of its trades is counted.
+        for (i, c) in chunks.iter().enumerate() {
+            let z = &data[c.offset as usize..(c.offset + c.length as u64) as usize];
+            ensure!(crc32fast::hash(z) == c.crc, "chunk {i} CRC");
+        }
+        Ok(DerivedHour {
+            data,
+            f,
+            table: chunks,
+        })
+    }
+
+    /// `Ok(())` when the file is current for the hour `files` planned,
+    /// whose `hours.content_hash` is `seal`.
+    pub fn check(&self, files: &HourFiles, seal: Content) -> Result<(), Unusable> {
+        check_footer(&self.f, files, seal)?;
+        for (c, b) in self.table.iter().zip(&files.blocks) {
+            if c.block != b.id {
+                return Err(Unusable::Stale("layout"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn trades(&self) -> u64 {
+        self.f.trades
+    }
+    pub fn chunks(&self) -> usize {
+        self.table.len()
+    }
+    pub fn bytes(&self) -> usize {
+        self.data.len()
+    }
+
+    /// The hour's addresses, ids as the chunks store them.
+    pub(crate) fn keys(&self) -> Result<Keys> {
+        let mut keys = Keys::default();
+        let d = &self.data[self.f.dict_off as usize..self.f.texts.0 as usize];
+        for k in d.chunks_exact(32) {
+            keys.push_unique(Key::Bin(k.try_into().unwrap()));
+        }
+        let t =
+            &self.data[self.f.texts.0 as usize..(self.f.texts.0 + self.f.texts.1 as u64) as usize];
+        let mut c = Cur(t);
+        let n = c.uint()?;
+        for _ in 0..n {
+            keys.push_unique(take_key(&mut c)?);
+        }
+        ensure!(c.done(), "texts");
+        keys.index();
+        Ok(keys)
+    }
+
+    /// The hour's creations, addresses interned in `keys`.
+    pub(crate) fn creates(&self, keys: &mut Keys) -> Result<Vec<Create>> {
+        let (off, len) = self.f.creates;
+        creates(
+            &self.data[off as usize..(off + len as u64) as usize],
+            &self.f,
+            keys,
+        )
+    }
+
+    /// Chunk `i` (block `i` of the hour), checked against its CRC.
+    pub(crate) fn piece(&self, i: usize, keys: &Keys) -> Result<Piece> {
+        let c = self.table.get(i).context("chunk")?;
+        let z = &self.data[c.offset as usize..(c.offset + c.length as u64) as usize];
+        let raw = zstd::bulk::decompress(z, MAX_CHUNK)?;
+        decode_piece(&raw, c, self.f.hour * HOUR_MS, keys.len() as u64)
+    }
+}
+
+/// The footer of a file (`len`: the file's length).
+fn tail(dir: &Path, name: &str) -> Result<(File, u64, Footer), Unusable> {
+    let corrupt = |e: anyhow::Error| Unusable::Corrupt(format!("{e:#}"));
+    let file = match File::open(path(dir, name)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Unusable::Missing),
+        Err(e) => return Err(Unusable::Corrupt(e.to_string())),
+    };
+    let len = file.metadata().map_err(|e| corrupt(e.into()))?.len();
+    if len < FOOTER as u64 {
+        return Err(Unusable::Corrupt("shorter than its footer".into()));
+    }
+    let mut fb = vec![0u8; FOOTER];
+    token_history::pread::read_exact_at(&file, &mut fb, len - FOOTER as u64)
+        .map_err(|e| corrupt(e.into()))?;
+    if older_footer(&fb) {
+        return Err(Unusable::Stale("version"));
+    }
+    let f = footer(&fb).map_err(corrupt)?;
+    if f.version != VERSION {
+        return Err(Unusable::Stale("version"));
+    }
+    if f.rules != RULES {
+        return Err(Unusable::Stale("rules"));
+    }
+    Ok((file, len, f))
+}
+
+/// Whether a footer was written for the hour `files` planned, whose
+/// content hash is `seal`.
+fn check_footer(f: &Footer, files: &HourFiles, seal: Content) -> Result<(), Unusable> {
+    if f.hour != files.hour {
+        return Err(Unusable::Stale("hour"));
+    }
+    if f.revision != files.revision {
+        return Err(Unusable::Stale("revision"));
+    }
+    if f.seal != seal {
+        return Err(Unusable::Stale("seal"));
+    }
+    if f.rows != files.row.rows
+        || f.chunks as usize != files.blocks.len()
+        || f.layout != layout_digest(files.row.rows, &files.blocks)
+    {
+        return Err(Unusable::Stale("layout"));
+    }
+    Ok(())
+}
+
+/// Whether the hour's file is current, from its footer alone (its CRCs are
+/// checked when it is read).
+pub fn current(dir: &Path, files: &HourFiles, seal: Content) -> Result<(), Unusable> {
+    let (_, _, f) = tail(dir, &files.name)?;
+    check_footer(&f, files, seal)
+}
+
+/// The creations of a current file, from its tail only (footer, creates):
+/// the pass that needs only them reads a few KB per hour.
+pub(crate) fn read_creates(
+    dir: &Path,
+    name: &str,
+    files: &HourFiles,
+    seal: Content,
+    keys: &mut Keys,
+) -> Result<Vec<Create>, Unusable> {
+    let corrupt = |e: anyhow::Error| Unusable::Corrupt(format!("{e:#}"));
+    let (file, len, f) = tail(dir, name)?;
+    check_footer(&f, files, seal)?;
+    if f.creates.0 + f.creates.1 as u64 + FOOTER as u64 != len {
+        return Err(Unusable::Corrupt("creates section".into()));
+    }
+    let mut z = vec![0u8; f.creates.1 as usize];
+    token_history::pread::read_exact_at(&file, &mut z, f.creates.0)
+        .map_err(|e| corrupt(e.into()))?;
+    // Its own CRC: zstd frames are written without checksum, and a flipped
+    // byte can decode (to other addresses).
+    if crc32fast::hash(&z) != f.creates_crc {
+        return Err(Unusable::Corrupt("creates CRC".into()));
+    }
+    creates(&z, &f, keys).map_err(corrupt)
+}
+
+fn creates(z: &[u8], f: &Footer, keys: &mut Keys) -> Result<Vec<Create>> {
+    let raw = zstd::bulk::decompress(z, 64 << 20)?;
+    let mut c = Cur(&raw);
+    let n = c.uint()? as usize;
+    ensure!(n <= raw.len(), "creates count");
+    let base = f.hour * HOUR_MS;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mint = keys.take(take_key(&mut c)?);
+        let time = base + unzz(c.uint()?);
+        let line = u32::try_from(c.uint()?)?;
+        let creator = match c.byte()? {
+            0 => None,
+            1 => Some(keys.take(take_key(&mut c)?)),
+            _ => bail!("creator flag"),
+        };
+        out.push(Create {
+            mint,
+            time,
+            line,
+            creator,
+        });
+    }
+    ensure!(c.done(), "creates trailing bytes");
+    Ok(out)
+}
+
+fn decode_piece(raw: &[u8], c: &ChunkLoc, base: i64, nkeys: u64) -> Result<Piece> {
+    let mut cur = Cur(raw);
+    let nruns = cur.uint()? as usize;
+    ensure!(nruns as u32 == c.runs, "runs");
+    let mut p = Piece::new(c.block);
+    p.runs.reserve_exact(nruns);
+    let mut total = 0usize;
+    for _ in 0..nruns {
+        let mint = cur.uint()?;
+        ensure!(mint < nkeys, "mint id");
+        let n = u32::try_from(cur.uint()?)?;
+        let ns = cur.uint()? as usize;
+        ensure!(ns <= raw.len(), "rejected count");
+        let mut skipped = Vec::with_capacity(ns);
+        for _ in 0..ns {
+            let v = cur.uint()?;
+            skipped.push((v != 0).then(|| base + unzz(v - 1)));
+        }
+        total += n as usize;
+        p.runs.push(Run {
+            mint: mint as u32,
+            n,
+            skipped,
+        });
+    }
+    ensure!(total == c.trades as usize, "trades");
+    let mut s: Vec<Cur> = (0..STREAMS).map(|_| cur.stream()).collect::<Result<_>>()?;
+    ensure!(cur.done(), "chunk trailing bytes");
+    let n = total;
+    p.time.reserve_exact(n);
+    p.side.reserve_exact(n);
+    p.protocol.reserve_exact(n);
+    p.quote.reserve_exact(n);
+    p.quote_raw.reserve_exact(n);
+    p.token_raw.reserve_exact(n);
+    p.line.reserve_exact(n);
+    p.op.reserve_exact(n);
+    p.trader.reserve_exact(n);
+    let flags = s[1].take(n)?;
+    let tdec = s[5].take(n)?;
+    let qdec = s[6].take(n)?;
+    for &f in flags {
+        p.side.push(f & 3);
+        p.protocol.push(f >> 2);
+    }
+    p.token_decimals.extend_from_slice(tdec);
+    p.quote_decimals.extend_from_slice(qdec);
+    p.market_flags.reserve_exact(n);
+    p.pos.reserve_exact(n);
+    p.slot.reserve_exact(n);
+    for r in &p.runs {
+        let (mut pt, mut pl, mut pp, mut ps) = (base, 0i64, 0i64, 0i64);
+        for _ in 0..r.n {
+            pt += unzz(s[0].uint()?);
+            p.time.push(pt);
+            pl += unzz(s[7].uint()?);
+            p.line.push(u32::try_from(pl)?);
+            pp += unzz(s[11].uint()?);
+            p.pos.push(if pp < 0 {
+                crate::compute::hour::NONE
+            } else {
+                u32::try_from(pp)?
+            });
+            p.market_flags.push(u16::try_from(s[10].uint()?)?);
+            ps += unzz(s[12].uint()?);
+            p.slot.push(u64::try_from(ps)?);
+        }
+    }
+    for _ in 0..n {
+        let q = s[2].uint()?;
+        ensure!(q < nkeys, "quote id");
+        p.quote.push(q as u32);
+        p.quote_raw.push(s[3].uint()?);
+        p.token_raw.push(s[4].uint()?);
+        p.op.push(u16::try_from(s[8].uint()?)?);
+        let t = s[9].uint()?;
+        ensure!(t <= nkeys, "trader id");
+        p.trader.push(if t == 0 {
+            crate::compute::hour::NONE
+        } else {
+            (t - 1) as u32
+        });
+    }
+    for x in &s {
+        ensure!(x.done(), "stream trailing bytes");
+    }
+    if let (Some(&a), Some(&b)) = (p.time.iter().min(), p.time.iter().max()) {
+        ensure!(a - base == c.t_min && b - base == c.t_max, "time bounds");
+    }
+    Ok(p)
+}
+
+// ---- building ------------------------------------------------------------------
+
+/// What [`build_hour`] did.
+#[derive(Clone, Debug, serde::Serialize)]
+pub enum Built {
+    Written(WriteStats),
+    /// Already current.
+    Current,
+    /// Not stored, or changed while being read: nothing installed.
+    Skipped(&'static str),
+}
+
+/// Writes and checks the derived files of a store (one per thread).
+pub struct Builder {
+    dir: PathBuf,
+    all: AllHours,
+    /// Hours before this one are read once (a backfill): their blocks and
+    /// files leave the page cache after a build or a full check.
+    cold_before: i64,
+}
+
+/// What [`Builder::verify`] found.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum Verified {
+    /// The file holds exactly what the blocks give.
+    Same,
+    /// No usable file (missing, stale, corrupt).
+    Unusable(String),
+    /// The file is current but differs from the blocks (a builder or
+    /// reader bug): the first difference.
+    Differs(String),
+    /// The hour is not stored.
+    NotStored,
+}
+
+impl Builder {
+    pub fn open(dir: &Path) -> Result<Builder> {
+        Ok(Builder {
+            dir: dir.to_owned(),
+            all: AllHours::open(dir)?,
+            cold_before: i64::MIN,
+        })
+    }
+
+    /// Hours before `hour` are cold: their pages are dropped once read
+    /// ([`Builder::build`], [`Builder::check_full`]).
+    pub fn set_cold_before(&mut self, hour: i64) {
+        self.cold_before = hour;
+    }
+
+    /// The state of an hour's file, every CRC checked (the whole file read):
+    /// `None` when the hour is not stored.
+    pub fn check_full(&self, hour: i64) -> Result<Option<Result<(), Unusable>>> {
+        let Some((files, seal)) = files_and_seal(&self.all, hour)? else {
+            return Ok(None);
+        };
+        let r = DerivedHour::open(&self.dir, &files.name).and_then(|d| d.check(&files, seal));
+        if hour < self.cold_before
+            && let Ok(f) = File::open(path(&self.dir, &files.name))
+        {
+            drop_cache(&f);
+        }
+        Ok(Some(r))
+    }
+
+    /// The sealed hours of the store, newest first.
+    pub fn hours(&self) -> Result<Vec<i64>> {
+        let mut st = self
+            .all
+            .store
+            .db
+            .prepare("SELECT hour FROM hours ORDER BY hour DESC")?;
+        let v = st
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(v)
+    }
+
+    /// The state of an hour's file: `None` when the hour is not stored.
+    pub fn status(&self, hour: i64) -> Result<Option<Result<(), Unusable>>> {
+        let Some((files, seal)) = files_and_seal(&self.all, hour)? else {
+            return Ok(None);
+        };
+        Ok(Some(current(&self.dir, &files, seal)))
+    }
+
+    /// Bytes of the hour's file (0 without one).
+    pub fn bytes(&self, name: &str) -> u64 {
+        std::fs::metadata(path(&self.dir, name)).map_or(0, |m| m.len())
+    }
+
+    /// The name of a stored hour.
+    pub fn name(&self, hour: i64) -> Result<Option<String>> {
+        Ok(hour_row(&self.all.store.db, hour)?.map(|r| r.name))
+    }
+
+    /// Builds the hour's file unless it is current (or with `force`).
+    pub fn build(&mut self, hour: i64, force: bool) -> Result<Built> {
+        build_hour(
+            &self.dir,
+            &mut self.all,
+            hour,
+            force,
+            hour < self.cold_before,
+        )
+    }
+
+    /// Reads the hour from its blocks and compares with its current file.
+    pub fn verify(&mut self, hour: i64) -> Result<Verified> {
+        let Some((files, seal)) = files_and_seal(&self.all, hour)? else {
+            return Ok(Verified::NotStored);
+        };
+        let (keys, pieces, creates) = match read_hour(&self.dir, &files, seal) {
+            Ok(x) => x,
+            Err(u) => return Ok(Verified::Unusable(u.to_string())),
+        };
+        let Some(h) = self.all.read(&files, &|| false)? else {
+            return Ok(Verified::NotStored);
+        };
+        Ok(
+            match compare(&h.keys, &h.pieces, &h.creates, &keys, &pieces, &creates) {
+                None => Verified::Same,
+                Some(d) => Verified::Differs(d),
+            },
+        )
+    }
+}
+
+/// The first difference between two readings of an hour, addresses
+/// compared by value (their ids differ).
+fn compare(
+    ka: &Keys,
+    pa: &[Piece],
+    ca: &[Create],
+    kb: &Keys,
+    pb: &[Piece],
+    cb: &[Create],
+) -> Option<String> {
+    if pa.len() != pb.len() {
+        return Some(format!("pieces {} != {}", pa.len(), pb.len()));
+    }
+    let key =
+        |k: &Keys, id: u32| (id != crate::compute::hour::NONE).then(|| k.list[id as usize].clone());
+    for (i, (a, b)) in pa.iter().zip(pb).enumerate() {
+        if a.block != b.block || a.runs.len() != b.runs.len() || a.len() != b.len() {
+            return Some(format!("piece {i}: shape"));
+        }
+        for (r, s) in a.runs.iter().zip(&b.runs) {
+            if key(ka, r.mint) != key(kb, s.mint) || r.n != s.n || r.skipped != s.skipped {
+                return Some(format!("piece {i}: run"));
+            }
+        }
+        for j in 0..a.len() {
+            let same = a.time[j] == b.time[j]
+                && a.side[j] == b.side[j]
+                && a.protocol[j] == b.protocol[j]
+                && key(ka, a.quote[j]) == key(kb, b.quote[j])
+                && a.quote_raw[j] == b.quote_raw[j]
+                && a.token_raw[j] == b.token_raw[j]
+                && a.token_decimals[j] == b.token_decimals[j]
+                && a.quote_decimals[j] == b.quote_decimals[j]
+                && a.line[j] == b.line[j]
+                && a.op[j] == b.op[j]
+                && key(ka, a.trader[j]) == key(kb, b.trader[j])
+                && a.market_flags[j] == b.market_flags[j]
+                && a.pos[j] == b.pos[j]
+                && a.slot[j] == b.slot[j];
+            if !same {
+                return Some(format!("piece {i}: trade {j}"));
+            }
+        }
+    }
+    let creates = |k: &Keys, c: &[Create]| -> Vec<_> {
+        c.iter()
+            .map(|c| {
+                (
+                    key(k, c.mint),
+                    c.time,
+                    c.line,
+                    c.creator.and_then(|x| key(k, x)),
+                )
+            })
+            .collect()
+    };
+    if creates(ka, ca) != creates(kb, cb) {
+        return Some("creations".into());
+    }
+    None
+}
+
+/// Builds the derived file of sealed `hour` (unless current, every CRC
+/// checked, or with `force`),
+/// installs it (rename) only if the hour still has the revision and content hash
+/// it was read at, checked before and after the rename.
+fn build_hour(
+    dir: &Path,
+    scan: &mut AllHours,
+    hour: i64,
+    force: bool,
+    cold: bool,
+) -> Result<Built> {
+    let Some((files, seal)) = files_and_seal(scan, hour)? else {
+        return Ok(Built::Skipped("not stored"));
+    };
+    // The whole file checked (every CRC): a corrupt chunk is rebuilt.
+    if !force
+        && DerivedHour::open(dir, &files.name)
+            .and_then(|d| d.check(&files, seal))
+            .is_ok()
+    {
+        return Ok(Built::Current);
+    }
+    let read = scan.read(&files, &|| false);
+    if cold {
+        drop_cache(&files.file);
+    }
+    let Some(h) = read? else {
+        return Ok(Built::Skipped("stopped"));
+    };
+    let hdir = hour_dir(dir, &files.name);
+    std::fs::create_dir_all(&hdir)?;
+    let tmp = hdir.join(BUILDING);
+    let st = match write(&tmp, &files, seal, &h) {
+        Ok(st) => st,
+        Err(e) => {
+            std::fs::remove_file(&tmp).ok();
+            return Err(e);
+        }
+    };
+    let current = |db: &Connection| -> Result<bool> {
+        Ok(
+            hour_row(db, hour)?.is_some_and(|r| r.revision() == files.revision)
+                && content_hash(db, hour)? == seal,
+        )
+    };
+    if !current(&scan.store.db)? {
+        std::fs::remove_file(&tmp).ok();
+        return Ok(Built::Skipped("changed while read"));
+    }
+    let target = path(dir, &files.name);
+    rename_durable(&tmp, &target)?;
+    if cold && let Ok(f) = File::open(&target) {
+        drop_cache(&f);
+    }
+    // A re-seal in between leaves a file readers reject (its content hash is not
+    // the hour's); removed here all the same.
+    if !current(&scan.store.db)? {
+        std::fs::remove_file(&target).ok();
+        return Ok(Built::Skipped("changed while installed"));
+    }
+    Ok(Built::Written(st))
+}
+
+/// Removes the derived file of an hour (and a build left over).
+pub fn remove(dir: &Path, name: &str) {
+    std::fs::remove_dir_all(hour_dir(dir, name)).ok();
+}
+
+/// Reads the derived file of `files`' hour back into pieces (every chunk),
+/// with its keys and creations (checks).
+fn read_hour(
+    dir: &Path,
+    files: &HourFiles,
+    seal: Content,
+) -> Result<(Keys, Vec<Piece>, Vec<Create>), Unusable> {
+    let d = DerivedHour::open(dir, &files.name)?;
+    d.check(files, seal)?;
+    let corrupt = |e: anyhow::Error| Unusable::Corrupt(format!("{e:#}"));
+    let mut keys = d.keys().map_err(corrupt)?;
+    let mut pieces = Vec::with_capacity(d.chunks());
+    for i in 0..d.chunks() {
+        pieces.push(d.piece(i, &keys).map_err(corrupt)?);
+    }
+    let creates = d.creates(&mut keys).map_err(corrupt)?;
+    Ok((keys, pieces, creates))
+}

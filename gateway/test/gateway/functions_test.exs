@@ -17,14 +17,14 @@ defmodule Gateway.FunctionsTest do
         "accountStatus" => "active",
         "accountId" => "account1",
         "functionsEnabled" => enabled,
-        "limits" => %{"rpm" => 100, "daily" => 1000, "ws" => 1, "subs" => 5}
+        "limits" => %{"ws" => 1, "subs" => 5}
       }
     ]
   end
 
   setup do
     Keys.put_all(snapshot(true))
-    Gateway.RateLimit.forget(@id)
+    Gateway.RateLimit.reset()
     Application.put_env(:gateway, :functions_token, @token)
     Application.put_env(:gateway, :functions_url, "http://runtime")
 
@@ -111,6 +111,56 @@ defmodule Gateway.FunctionsTest do
       |> GatewayWeb.Router.call(GatewayWeb.Router.init([]))
 
     assert denied.status == 403
+  end
+
+  test "DELETE of a program is proxied with the key's account, and its 404 passes" do
+    parent = self()
+
+    Application.put_env(:gateway, :functions_req_options,
+      plug: fn req ->
+        send(
+          parent,
+          {:seen, req.method, req.request_path, get_req_header(req, "x-functions-account")}
+        )
+
+        case req.request_path do
+          "/v1/programs/old" ->
+            req
+            |> put_resp_content_type("application/json")
+            |> resp(200, ~s({"deleted":true,"program":"old","removed":{"executions":3}}))
+
+          _ ->
+            req
+            |> put_resp_content_type("application/json")
+            |> resp(404, ~s({"error":"program_not_found"}))
+        end
+      end
+    )
+
+    delete = fn path ->
+      conn(:delete, path)
+      |> put_req_header("authorization", "Bearer " <> @raw)
+      |> put_req_header("x-functions-account", "someone-else")
+      |> GatewayWeb.Router.call(GatewayWeb.Router.init([]))
+    end
+
+    deleted = delete.("/v1/functions/programs/old")
+    assert deleted.status == 200
+
+    assert %{"deleted" => true, "removed" => %{"executions" => 3}} =
+             Jason.decode!(deleted.resp_body)
+
+    assert_received {:seen, "DELETE", "/v1/programs/old", ["account1"]}
+
+    missing = delete.("/v1/functions/programs/gone")
+    assert missing.status == 404
+    assert Jason.decode!(missing.resp_body) == %{"error" => "program_not_found"}
+    assert_received {:seen, "DELETE", "/v1/programs/gone", ["account1"]}
+
+    # Without the functions flag it never reaches the service.
+    Keys.put_all(snapshot(false))
+    assert delete.("/v1/functions/programs/old").status == 403
+    refute_received {:seen, _, _, _}
   end
 
   test "the user proxy cannot reach funrun's admin snapshot" do
@@ -351,7 +401,7 @@ defmodule Gateway.FunctionsTest do
     assert storage_call(:post, "/v1/functions/storage/durable/pos?touch").status == 405
   end
 
-  test "history exports pass through undecoded and cost one request per MiB" do
+  test "history exports pass through undecoded and cost one request, whatever their size" do
     body = "ZXH1" <> <<0, 0, 0, 0>> <> :binary.copy(<<7>>, 3 * 1_048_576 + 10)
 
     Application.put_env(:gateway, :functions_req_options,
@@ -382,8 +432,8 @@ defmodule Gateway.FunctionsTest do
     assert result.resp_body == body
     assert get_resp_header(result, "content-type") == ["application/vnd.zyrk.hour"]
     assert get_resp_header(result, "x-zyrk-export-usage") == ["bytes=1"]
-    # The request itself, plus 3 MiB.
-    assert Gateway.Usage.today(@id, :requests) == before + 4
+    # One request: no size surcharge (3 MiB here).
+    assert Gateway.Usage.today(@id, :requests) == before + 1
   end
 
   test "JSON errors of the export route stay JSON" do
@@ -402,8 +452,6 @@ defmodule Gateway.FunctionsTest do
 
     assert result.status == 429
     assert Jason.decode!(result.resp_body)["error"]["code"] == "export_busy"
-    assert GatewayWeb.FunctionsController.export_cost(1_048_575) == 0
-    assert GatewayWeb.FunctionsController.export_cost(2 * 1_048_576) == 2
   end
 
   @mint "3pc8Smp5Cg6xbAPe4NfBhQgE6dJe77DTFBJEJPiRpump"
@@ -505,9 +553,12 @@ defmodule Gateway.FunctionsTest do
     end
   end
 
-  test "ctx.data reads count against the key's rate limit" do
+  test "ctx.data reads count against the account's rate limit" do
+    # 2 a second here (30 in production): a burst of 2, then 429.
+    Application.put_env(:gateway, :rate_per_second, 2)
+    on_exit(fn -> Application.delete_env(:gateway, :rate_per_second) end)
     [key] = snapshot(true)
-    Keys.put_all([put_in(key, ["limits", "rpm"], 2)])
+    Keys.put_all([key])
 
     Application.put_env(:gateway, :functions_req_options,
       plug: fn req -> req |> put_resp_content_type("application/json") |> resp(200, "{}") end
@@ -517,7 +568,8 @@ defmodule Gateway.FunctionsTest do
     assert get_data("/v1/functions/volume/search?since=60&until=120").status == 200
     limited = get_data("/v1/functions/info/#{@mint}")
     assert limited.status == 429
-    assert get_resp_header(limited, "retry-after") != []
+    assert Jason.decode!(limited.resp_body)["error"] == "rate_limited"
+    assert get_resp_header(limited, "retry-after") == ["1"]
   end
 
   test "funrun unreachable: 503, and the request is not counted" do
@@ -545,7 +597,7 @@ defmodule Gateway.FunctionsTest do
     assert Gateway.Usage.today(@id, :requests) == before
   end
 
-  test "storage transfers cost one request per whole MiB, as exports" do
+  test "storage transfers cost one request, whatever their size" do
     Application.put_env(:gateway, :functions_req_options,
       plug: fn req ->
         case req.method do
@@ -570,11 +622,9 @@ defmodule Gateway.FunctionsTest do
       ])
 
     assert put.status == 201
-    assert Gateway.Usage.today(@id, :requests) == before + 1 + 3
+    assert Gateway.Usage.today(@id, :requests) == before + 1
     get = storage_call(:get, "/v1/functions/storage/short/k")
     assert get.status == 200
-    assert Gateway.Usage.today(@id, :requests) == before + 4 + 1 + 2
-    # Under a MiB: the request only.
-    assert GatewayWeb.FunctionsController.export_cost(1_048_575) == 0
+    assert Gateway.Usage.today(@id, :requests) == before + 2
   end
 end

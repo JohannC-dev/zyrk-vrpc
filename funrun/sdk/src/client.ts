@@ -14,6 +14,7 @@ import {
   decode,
   Job,
   Json,
+  ProgramDeleted,
   ProgramSummary,
   Started,
   toJobResult,
@@ -32,7 +33,12 @@ import {
 } from "./errors.js";
 
 export * from "./errors.js";
-export type { Job, JobResult, ProgramSummary } from "./contracts.js";
+export type {
+  Job,
+  JobResult,
+  ProgramDeleted,
+  ProgramSummary,
+} from "./contracts.js";
 import type { ReplayFeedItem, ReplayRecord, ReplayRequest } from "./sdk.js";
 export type { ReplayFeedItem, ReplayRecord, ReplayRequest } from "./sdk.js";
 
@@ -91,6 +97,13 @@ export interface ZyrkClientService {
   programs(): Effect.Effect<readonly ProgramSummary[], RequestError>;
   inspect(program: string): Effect.Effect<Json, RequestError>;
   pause(program: string, paused?: boolean): Effect.Effect<Json, RequestError>;
+  /**
+   * Deletes the program and everything bound to it (versions, state,
+   * subscriptions, executions, replays); what runs of it is cancelled.
+   * The account's storage stays. Fails with `program_not_found` (404) when
+   * there is no such program, also when a retried call already deleted it.
+   */
+  delete(program: string): Effect.Effect<ProgramDeleted, RequestError>;
   /** Recent executions of a program (summaries). */
   executions(program: string): Effect.Effect<Json, RequestError>;
   /** Starts an execution and returns its id. */
@@ -307,7 +320,8 @@ const planFor = (
 /**
  * What a crash-restart of the service (or a gateway losing it) answers:
  * a held check that fails so gets one plain check before the wait fails
- * (`recover`). Quotas (429) and every other 4xx are never retried.
+ * (`recover`). A 429 (the gateway's rate limit, 30 requests a second per
+ * account) and every other 4xx are never retried.
  */
 const transient = (error: RequestError): boolean =>
   error instanceof NetworkError ||
@@ -1217,6 +1231,10 @@ export const make = (config: ClientConfig): ZyrkClientService => {
     inspect: (program) => request("GET", `programs/${segment(program)}`),
     pause: (program, paused = true) =>
       request("POST", `programs/${segment(program)}/pause`, { paused }),
+    delete: (program) =>
+      request("DELETE", `programs/${segment(program)}`).pipe(
+        Effect.flatMap(decode(ProgramDeleted, "delete response")),
+      ),
     executions: (program) =>
       request("GET", `programs/${segment(program)}/executions`),
     start,
@@ -1335,6 +1353,10 @@ export class FunctionsClient {
   }
   pause(program: string, paused = true, signal?: AbortSignal): Promise<Json> {
     return runPromise(this.client.pause(program, paused), signal);
+  }
+  /** See {@link ZyrkClientService.delete}. */
+  delete(program: string, signal?: AbortSignal): Promise<ProgramDeleted> {
+    return runPromise(this.client.delete(program), signal);
   }
   executions(program: string, signal?: AbortSignal): Promise<Json> {
     return runPromise(this.client.executions(program), signal);
