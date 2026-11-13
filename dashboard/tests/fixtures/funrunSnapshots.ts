@@ -206,7 +206,7 @@ export function snapshot(kind: Kind): Snapshot {
     },
     replays: { limits: { concurrent: 2, global: 8, cpuMs: 1_800_000, readBytes: 8 * 2 ** 30, maxDeliveries: 100_000 }, active: degraded ? 8 : empty ? 0 : busy ? 3 : 1, startedToday: degraded ? 31 : empty ? 0 : 6,
       accounts: busy ? [{ account: id(0), active: 2, startedToday: 4, failedToday: 0 }] : [] },
-    exports: { enabled: true, limits: { dailyBytes: 2 * 2 ** 30, dailyReadMs: 600_000 }, accounts: kind === "empty" ? 0 : 9, requests: kind === "empty" ? 0 : 212, bytes: kind === "empty" ? 0 : (degraded ? 5.1 : 1.3) * 2 ** 30,
+    exports: { enabled: true, limits: { maxHours: 48, maxBytes: 64 * 2 ** 20, readMs: 8_000, global: 4 }, accounts: kind === "empty" ? 0 : 9, requests: kind === "empty" ? 0 : 212, bytes: kind === "empty" ? 0 : (degraded ? 5.1 : 1.3) * 2 ** 30,
       readMs: 200_000, top: kind === "empty" ? [] : [{ account: id(8), requests: 90, bytes: (degraded ? 1.9 : 0.6) * 2 ** 30, readMs: 120_000 }, { account: id(9), requests: 20, bytes: 0.2 * 2 ** 30, readMs: 30_000 }] },
   };
   return s;

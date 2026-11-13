@@ -4,6 +4,7 @@ import { defineTestApp } from "convex-test";
 import schema from "../convex/schema.ts";
 import * as gateway from "../convex/gateway.ts";
 import { GATEWAY_JWT_ISSUER, GATEWAY_JWT_SUBJECT } from "../convex/gatewayAuth.ts";
+import { DEFAULT_LIMITS, RATE_LIMIT_PER_SECOND } from "../convex/lib.ts";
 
 const app = defineTestApp({ schema }).defineModules({ gateway });
 const sessionId = "abcdefghijklmnopqrstuv";
@@ -52,51 +53,36 @@ test("function access follows the account flag and suspension", async () => {
   assert.equal((await gw.query(app.api.gateway.subscription, { sessionId, day })).keys.length, 0);
 });
 
-test("subscription reads usage for its explicit UTC day", async () => {
+test("the snapshot carries no usage, whatever the day; the day is optional and checked", async () => {
   const t = await setup();
   await t.run(async ({ db }) => {
     const key = await db.query("apiKeys").unique();
     assert.ok(key);
-    for (const [usageDay, requests] of [["2026-11-05", 10], ["2026-11-06", 20]] as const) {
-      await db.insert("usageDaily", { keyId: key.keyId, userId: key.userId, day: usageDay, requests, wsMessages: 0, rejected: 0 });
-      await db.insert("usageSessions", { sessionId, keyId: key.keyId, day: usageDay, kind: "requests", count: requests - 1 });
-    }
+    await db.insert("usageDaily", { keyId: key.keyId, userId: key.userId, day, requests: 10, wsMessages: 0, rejected: 0 });
+    await db.insert("usageSessions", { sessionId, keyId: key.keyId, day, kind: "requests", count: 9 });
   });
   const gw = t.withIdentity({ issuer: GATEWAY_JWT_ISSUER, subject: GATEWAY_JWT_SUBJECT });
-  for (const [usageDay, requests] of [["2026-11-05", 10], ["2026-11-06", 20]] as const) {
-    const result = await gw.query(app.api.gateway.subscription, { sessionId, day: usageDay });
-    assert.equal(result.keys[0].usageDay, usageDay);
-    assert.equal(result.keys[0].usageToday, requests);
-    assert.equal(result.keys[0].usageSessionToday, requests - 1);
-  }
+  const withDay = await gw.query(app.api.gateway.subscription, { sessionId, day });
+  const withoutDay = await gw.query(app.api.gateway.subscription, { sessionId });
+  assert.deepEqual(withDay, withoutDay);
+  const k = withDay.keys[0] as Record<string, unknown>;
+  for (const field of ["usageDay", "usageToday", "usageSessionToday", "accountUsageToday", "accountUsageSessionToday"])
+    assert.equal(field in k, false, field);
   await assert.rejects(gw.query(app.api.gateway.subscription, { sessionId, day: "2026-02-30" }), /invalid day/);
 });
 
-test("the daily quota is the account's: every key, revoked ones included", async () => {
+test("limits: the account's ws and subs, plus the old rpm/daily an older gateway requires", async () => {
   const t = await setup();
-  await t.run(async ({ db }) => {
-    const key = await db.query("apiKeys").unique();
-    assert.ok(key);
-    // A revoked key and a second active key of the same account.
-    await db.insert("apiKeys", { userId: key.userId, keyId: "old", hash: "h2", label: "old", status: "revoked", createdAt: 0, revokedAt: 1 });
-    await db.insert("apiKeys", { userId: key.userId, keyId: "key2", hash: "h3", label: "two", status: "active", createdAt: 0 });
-    for (const [keyId, requests, mine] of [["key", 3, 1], ["old", 5, 5], ["key2", 2, 0]] as const) {
-      await db.insert("usageDaily", { keyId, userId: key.userId, day, requests, wsMessages: 0, rejected: 0 });
-      if (mine) await db.insert("usageSessions", { sessionId, keyId, day, kind: "requests", count: mine });
-    }
-    // Another account's usage does not count.
-    const other = await db.insert("users", { googleId: "g2", email: "b@example.com", role: "user", status: "active" });
-    await db.insert("apiKeys", { userId: other, keyId: "other", hash: "h4", label: "x", status: "active", createdAt: 0 });
-    await db.insert("usageDaily", { keyId: "other", userId: other, day, requests: 100, wsMessages: 0, rejected: 0 });
-  });
   const gw = t.withIdentity({ issuer: GATEWAY_JWT_ISSUER, subject: GATEWAY_JWT_SUBJECT });
-  const result = await gw.query(app.api.gateway.subscription, { sessionId, day });
-  const byId = Object.fromEntries(result.keys.map((k) => [k.keyId, k]));
-  assert.deepEqual(Object.keys(byId).sort(), ["key", "key2", "other"]);
-  for (const id of ["key", "key2"]) {
-    assert.equal(byId[id].accountUsageToday, 10);
-    assert.equal(byId[id].accountUsageSessionToday, 6);
-  }
-  assert.equal(byId.key.usageToday, 3, "per key kept for display");
-  assert.equal(byId.other.accountUsageToday, 100);
+  // No limits stored: the defaults.
+  assert.deepEqual((await gw.query(app.api.gateway.subscription, { sessionId })).keys[0].limits,
+    { ws: DEFAULT_LIMITS.ws, subs: DEFAULT_LIMITS.subs, rpm: RATE_LIMIT_PER_SECOND * 60, daily: 1_000_000_000 });
+  // An existing document with the old rpm/daily: they are not passed on.
+  await t.run(async ({ db }) => {
+    const user = await db.query("users").unique();
+    assert.ok(user);
+    await db.patch(user._id, { limits: { rpm: 60, daily: 10_000, ws: 3, subs: 7 } });
+  });
+  assert.deepEqual((await gw.query(app.api.gateway.subscription, { sessionId })).keys[0].limits,
+    { ws: 3, subs: 7, rpm: RATE_LIMIT_PER_SECOND * 60, daily: 1_000_000_000 });
 });

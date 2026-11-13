@@ -166,14 +166,12 @@ export type ReplaySummary = {
   accounts: { account: string; active: number; startedToday: number; failedToday: number }[];
 };
 export type ExportSummary = {
-  enabled: boolean; limits: { dailyBytes: number; dailyReadMs: number } | null;
+  // Limites par requête (pas de budget quotidien). Un funrun plus ancien
+  // envoie à la place `dailyBytes`/`dailyReadMs` : champs alors absents.
+  enabled: boolean; limits: { maxHours?: number; maxBytes?: number; readMs?: number; global?: number } | null;
   accounts: number; requests: number; bytes: number; readMs: number;
   top: { account: string; requests: number; bytes: number; readMs: number }[];
 };
-
-/** Part d'un budget utilisée (0 à 1), `null` sans budget. */
-export const budgetShare = (used: number, limit: number | null | undefined) =>
-  limit ? Math.min(1, Math.max(0, used / limit)) : null;
 
 export const BUCKET_MS = 5 * 60_000;
 /** Rafraîchissement de la page ouverte ; au-delà de STALE_MS sans réponse, alerte rouge. */

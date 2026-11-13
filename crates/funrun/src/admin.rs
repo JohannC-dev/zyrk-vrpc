@@ -275,8 +275,8 @@ pub fn snapshot(engine: &Engine) -> Result<Value> {
     snapshot_at(engine, now_ms())
 }
 
-/// [`snapshot`] plus the history export's daily budgets (they live in the
-/// HTTP layer, not in the engine).
+/// [`snapshot`] plus the history export's per-request limits (they live in
+/// the HTTP layer, not in the engine; there is no daily export budget).
 pub fn snapshot_with(
     engine: &Engine,
     export: Option<&crate::export::ExportLimits>,
@@ -284,8 +284,10 @@ pub fn snapshot_with(
     let mut v = snapshot_at(engine, now_ms())?;
     if let Some(l) = export {
         v["exports"]["limits"] = json!({
-            "dailyBytes": l.daily_bytes,
-            "dailyReadMs": l.daily_read_ms,
+            "maxHours": l.max_hours,
+            "maxBytes": l.max_bytes,
+            "readMs": l.read_ms,
+            "global": l.global,
         });
         v["exports"]["enabled"] = true.into();
     }

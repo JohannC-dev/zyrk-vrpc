@@ -19,7 +19,7 @@ defmodule GatewayWeb.StreamSocketTest do
         "accountStatus" => "active",
         "accountId" => "acct-socket",
         "functionsEnabled" => true,
-        "limits" => %{"rpm" => 100, "daily" => 1000, "ws" => 2, "subs" => 4}
+        "limits" => %{"ws" => 2, "subs" => 4}
       },
       changes
     )
@@ -205,7 +205,7 @@ defmodule GatewayWeb.StreamSocketTest do
   test "the ws limit is still a 403 with on_refusal=close; a refused socket holds no slot", %{
     port: port
   } do
-    Keys.put_all([row(%{"limits" => %{"rpm" => 100, "daily" => 1000, "ws" => 1, "subs" => 4}})])
+    Keys.put_all([row(%{"limits" => %{"ws" => 1, "subs" => 4}})])
     params = %{"api_key" => @raw, "on_refusal" => "close"}
     assert {:open, held} = upgrade(port, params)
     assert upgrade(port, params) == {:refused, 403}
@@ -217,7 +217,7 @@ defmodule GatewayWeb.StreamSocketTest do
     Keys.put_all([row(%{"status" => "revoked"})])
     assert {:open, c} = upgrade(port, params)
     assert {[{:close, 4401, _} | _], _} = frames(c)
-    Keys.put_all([row(%{"limits" => %{"rpm" => 100, "daily" => 1000, "ws" => 1, "subs" => 4}})])
+    Keys.put_all([row(%{"limits" => %{"ws" => 1, "subs" => 4}})])
     assert {:open, _} = upgrade(port, params)
   end
 

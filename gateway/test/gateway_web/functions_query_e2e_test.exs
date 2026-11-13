@@ -48,11 +48,14 @@ defmodule GatewayWeb.FunctionsQueryE2ETest do
         "accountStatus" => "active",
         "accountId" => "account-query",
         "functionsEnabled" => true,
-        "limits" => %{"rpm" => 10_000, "daily" => 100_000, "ws" => 1, "subs" => 5}
+        "limits" => %{"ws" => 1, "subs" => 5}
       }
     ])
 
-    Gateway.RateLimit.forget(@id)
+    Gateway.RateLimit.reset()
+    # Many requests in a few ms: not what this test checks (30/s in production).
+    Application.put_env(:gateway, :rate_per_second, 100_000)
+    on_exit(fn -> Application.delete_env(:gateway, :rate_per_second) end)
 
     funrun =
       start_supervised!({Bandit, plug: FakeFunrun, port: 0, ip: :loopback, startup_log: false},

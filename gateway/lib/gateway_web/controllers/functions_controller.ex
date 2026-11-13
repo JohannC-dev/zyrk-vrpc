@@ -56,7 +56,7 @@ defmodule GatewayWeb.FunctionsController do
         conn
         |> request_options(key, segments, base, secret, conn.query_string)
         |> Req.request()
-        |> answer(conn, key, segments, false)
+        |> answer(conn, key, false)
     end
   end
 
@@ -110,7 +110,7 @@ defmodule GatewayWeb.FunctionsController do
   # other calls; without one, the wait is dropped and the call is an
   # ordinary one, answered at once. `waitMs=0` holds nothing: it only asks
   # funrun to say it supports waiting (`x-functions-waited`). One request
-  # against the quota, like any other.
+  # against the rate limit, like any other, however long it waits.
 
   @wait_header "x-functions-wait"
   @waited_header "x-functions-waited"
@@ -148,7 +148,7 @@ defmodule GatewayWeb.FunctionsController do
         conn
         |> held_options(key, segments, base, secret, conn.query_string, [opt_in])
         |> Req.request()
-        |> answer(conn, key, segments, true)
+        |> answer(conn, key, true)
 
       is_integer(wait) and Gateway.FunctionsWait.acquire(key.account_id) == :ok ->
         try do
@@ -163,7 +163,7 @@ defmodule GatewayWeb.FunctionsController do
           case await_held(conn, Task.async(fn -> Req.request(request) end)) do
             {conn, :client_gone} -> client_gone(conn)
             {conn, {:refused, code}} -> conn |> ApiKey.refuse(code) |> send_resp()
-            {conn, result} -> answer(result, conn, key, segments, true)
+            {conn, result} -> answer(result, conn, key, true)
           end
         after
           Gateway.FunctionsWait.release()
@@ -174,7 +174,7 @@ defmodule GatewayWeb.FunctionsController do
         conn
         |> held_options(key, segments, base, secret, without_wait(conn.query_string), [])
         |> Req.request()
-        |> answer(conn, key, segments, false)
+        |> answer(conn, key, false)
     end
   end
 
@@ -263,14 +263,12 @@ defmodule GatewayWeb.FunctionsController do
 
   defp client_gone(conn), do: send_resp(conn, 499, "")
 
-  defp answer(result, conn, key, segments, opted_in) do
+  defp answer(result, conn, key, opted_in) do
     case result do
       {:ok, %{status: status, body: body} = response} when is_binary(body) ->
         if binary_type?(response) do
           # History exports (`/functions/history/...`): passed through
-          # undecoded, and charged by size on top of the request.
-          charge_export(key, segments, byte_size(body))
-
+          # undecoded. One request, whatever its size.
           conn
           |> put_resp_header("cache-control", "no-store")
           |> pass_header(response, "x-zyrk-export-usage")
@@ -297,16 +295,15 @@ defmodule GatewayWeb.FunctionsController do
   # funrun answers an export within its 15 s request limit (a read stops
   # between hours after FUNRUN_EXPORT_READ_MS, at most 14 s, and answers
   # `resumeAfterHour`): the gateway waits a little longer, so it never gives
-  # up on an answer funrun has already charged to the account's budget.
+  # up on an answer funrun has already read.
   @export_timeout 20_000
   @export_response ~w(content-type content-length x-zyrk-export-usage retry-after)
 
   # Reads for local runs: exported hours (`history/...`), and the JSON of
   # `ctx.data.tokenTotals`, `tokenInfo` and `volumeSearch` (`totals/{mint}`,
   # `info/{mint}`, `volume/search`), relayed byte for byte: the JSON is the
-  # text a hosted call parses, never decoded and encoded again here. Only
-  # hours are charged by size (`charge_export/3`): a JSON answer is one
-  # request, under a MiB anyway (a search page holds at most 1000 items).
+  # text a hosted call parses, never decoded and encoded again here. Each
+  # one is one request, whatever its size.
   defp export_read?(["history" | _]), do: true
   defp export_read?(["totals", _]), do: true
   defp export_read?(["info", _]), do: true
@@ -314,8 +311,7 @@ defmodule GatewayWeb.FunctionsController do
   defp export_read?(_), do: false
 
   # `GET /v1/functions/history/*`: streamed to the client as funrun sends it
-  # (an hour may weigh 64 MiB: never held whole in memory), then charged by
-  # size on top of the request.
+  # (an hour may weigh 64 MiB: never held whole in memory). One request.
   defp export(conn, key, segments, base, secret) do
     request = [
       method: :get,
@@ -326,12 +322,10 @@ defmodule GatewayWeb.FunctionsController do
     ]
 
     case stream(conn, request, @export_response) do
-      {:done, conn, bytes} ->
-        charge_export(key, segments, bytes)
+      {:done, conn} ->
         conn
 
-      {:cut, conn, %{relayed: bytes}, code, started} ->
-        charge_export(key, segments, bytes)
+      {:cut, conn, code, started} ->
         cut(conn, code, started)
 
       {:not_started, conn, {:ok, response}} ->
@@ -342,8 +336,9 @@ defmodule GatewayWeb.FunctionsController do
     end
   end
 
-  # funrun could not be reached: the request admitted for it is given back
-  # (its key and its account's daily count).
+  # funrun could not be reached: the request admitted for it is taken back
+  # from the key's usage count (display only; the rate limit's token is
+  # spent).
   defp unavailable(conn, key) do
     if is_binary(key["keyId"]), do: Gateway.Usage.incr_request(key, -1)
     conn |> put_status(503) |> json(%{error: "functions_unavailable"})
@@ -366,10 +361,8 @@ defmodule GatewayWeb.FunctionsController do
                          content-security-policy content-disposition)
   @conn_key {__MODULE__, :storage_conn}
   @started_key {__MODULE__, :storage_started}
-  @relayed_key {__MODULE__, :storage_relayed}
   @forwarded_key {__MODULE__, :storage_forwarded}
   @client_gone_key {__MODULE__, :client_gone}
-  @uploaded_key {__MODULE__, :storage_uploaded}
   @cut_key {__MODULE__, :key_cut}
 
   def storage(conn, %{"path" => segments}) do
@@ -451,25 +444,20 @@ defmodule GatewayWeb.FunctionsController do
       receive_timeout: 120_000
     ]
 
-    {request, uploaded} =
+    request =
       if conn.method == "PUT",
-        do: {Keyword.put(request, :body, upload_stream()), content_length(conn) || 0},
-        else: {request, 0}
+        do: Keyword.put(request, :body, upload_stream()),
+        else: request
 
+    # One request, whatever the size of the transfer.
     case stream(conn, request, @forwarded_response) do
-      {:done, conn, bytes} ->
-        charge_bytes(key, uploaded + bytes)
+      {:done, conn} ->
         conn
 
-      {:cut, conn, %{relayed: bytes, uploaded: sent}, code, started} ->
-        # What crossed the gateway before the cut: the bytes funrun was
-        # sent (an upload cut midway is never committed: funrun sees its
-        # body interrupted) and the bytes relayed to the client.
-        charge_bytes(key, sent + bytes)
+      {:cut, conn, code, started} ->
         cut(conn, code, started)
 
       {:not_started, conn, {:ok, response}} ->
-        if response.status in 200..299, do: charge_bytes(key, uploaded)
         conn |> copy_headers(response, @forwarded_response) |> send_resp(response.status, "")
 
       {:not_started, conn, {:error, _}} ->
@@ -485,9 +473,9 @@ defmodule GatewayWeb.FunctionsController do
   end
 
   # Runs `request` with funrun's body relayed to the client as it arrives.
-  # `{:done, conn, bytes}` once relayed whole; `{:not_started, conn, result}`
-  # when no body came (the caller answers); `{:cut, conn, %{relayed:,
-  # uploaded:}, code, started}` when the key stopped granting the request
+  # `{:done, conn}` once relayed whole; `{:not_started, conn, result}`
+  # when no body came (the caller answers); `{:cut, conn, code, started}`
+  # when the key stopped granting the request
   # (`cut/3` answers); raises `UpstreamCut` when the body broke off midway.
   defp stream(conn, request, forwarded) do
     request =
@@ -507,8 +495,6 @@ defmodule GatewayWeb.FunctionsController do
       |> Keyword.merge(Application.get_env(:gateway, :functions_req_options, []))
 
     Process.put(@conn_key, conn)
-    Process.put(@relayed_key, 0)
-    Process.put(@uploaded_key, 0)
     Process.put(@forwarded_key, forwarded)
     Process.delete(@started_key)
     Process.delete(@cut_key)
@@ -525,20 +511,18 @@ defmodule GatewayWeb.FunctionsController do
 
     conn = Process.delete(@conn_key)
     started = Process.delete(@started_key)
-    bytes = Process.delete(@relayed_key)
-    uploaded = Process.delete(@uploaded_key)
     cut = Process.delete(@cut_key)
     Process.delete(@forwarded_key)
 
     case {result, started} do
       _ when cut != nil ->
         Process.delete(@client_gone_key)
-        {:cut, conn, %{relayed: bytes, uploaded: uploaded}, cut, started == true}
+        {:cut, conn, cut, started == true}
 
       {{:ok, _}, true} ->
         # Relayed whole, or the client left (then nothing is left to tell it).
         Process.delete(@client_gone_key)
-        {:done, conn, bytes}
+        {:done, conn}
 
       {{:error, _}, true} ->
         raise UpstreamCut
@@ -583,7 +567,6 @@ defmodule GatewayWeb.FunctionsController do
 
     case ApiKey.recheck(conn) do
       :ok ->
-        Process.put(@uploaded_key, Process.get(@uploaded_key, 0) + byte_size(data))
         data
 
       {:refused, code} ->
@@ -632,7 +615,6 @@ defmodule GatewayWeb.FunctionsController do
     case chunk(conn, data) do
       {:ok, conn} ->
         Process.put(@conn_key, conn)
-        Process.put(@relayed_key, Process.get(@relayed_key, 0) + byte_size(data))
         {:cont, {req, response}}
 
       {:error, _} ->
@@ -678,25 +660,6 @@ defmodule GatewayWeb.FunctionsController do
         do: put_resp_header(conn, name, Enum.join(List.wrap(values), ", ")),
         else: conn
     end)
-  end
-
-  # One extra request per **whole** MiB (rounded down) of an export answer
-  # or of a storage transfer (bytes uploaded plus bytes downloaded): an hour
-  # of a busy token costs what it weighs, while the many small answers (under
-  # 1 MiB) cost just their request. Rounded down rather than "per MiB
-  # started": a 10 KiB object would otherwise cost twice a plain request.
-  @export_unit 1_048_576
-
-  @doc false
-  def export_cost(bytes), do: div(bytes, @export_unit)
-
-  defp charge_export(key, ["history" | _], bytes), do: charge_bytes(key, bytes)
-  defp charge_export(_, _, _), do: :ok
-
-  defp charge_bytes(key, bytes) do
-    extra = export_cost(bytes)
-    if extra > 0 and is_binary(key["keyId"]), do: Gateway.Usage.incr_request(key, extra)
-    :ok
   end
 
   defp content_type(response) do

@@ -1,6 +1,7 @@
 defmodule GatewayWeb.Plugs.ApiKey do
   @moduledoc """
-  Authentifie la clé (cache local) puis applique les quotas.
+  Authentifie la clé (cache local) puis applique la limite de débit
+  (`Gateway.RateLimit` : 30 requêtes par seconde par compte).
 
   A response is decided against the key table as it is when the response
   goes out, not only when the request came in: `recheck/1` runs before

@@ -2,46 +2,91 @@ defmodule Gateway.RateLimitTest do
   use ExUnit.Case, async: false
   alias Gateway.{RateLimit, Usage}
 
-  test "daily admission is atomic and remains consumed after a flush boundary" do
-    id = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+  @t0 1_800_000_000_000
 
-    key = %{
-      "keyId" => id,
-      "limits" => %{"rpm" => 100, "daily" => 5},
-      "usageDay" => Usage.day(),
-      "usageToday" => 0
-    }
+  defp id, do: Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
 
-    results =
-      1..20
-      |> Task.async_stream(fn _ -> RateLimit.hit(key) end, max_concurrency: 20, timeout: 30_000)
-      |> Enum.map(fn {:ok, result} -> result end)
+  defp key(extra \\ %{}),
+    do: Map.merge(%{"keyId" => id(), "limits" => %{"ws" => 1, "subs" => 1}}, extra)
 
-    assert Enum.count(results, &(&1 == :ok)) == 5
-    assert Usage.today(id, :requests) == 5
-    assert {:error, :daily_quota, _} = RateLimit.hit(%{key | "usageToday" => 5})
+  defp account_key(account), do: key(%{"accountId" => account})
+
+  defp account, do: "acct-#{System.unique_integer([:positive])}"
+
+  test "30 per second with a burst of one second, then refused with a Retry-After of 1 s" do
+    k = key()
+    for _ <- 1..30, do: assert(:ok = RateLimit.hit(k, @t0))
+    assert {:error, :rate_limited, 1} = RateLimit.hit(k, @t0)
+    assert {:error, :rate_limited, 1} = RateLimit.hit(k, @t0 + 20)
+    # One more every 1/30 s.
+    assert :ok = RateLimit.hit(k, @t0 + 34)
+    assert {:error, :rate_limited, 1} = RateLimit.hit(k, @t0 + 34)
+    # A full second later the bucket is full again.
+    for _ <- 1..30, do: assert(:ok = RateLimit.hit(k, @t0 + 2_000))
+    assert {:error, :rate_limited, _} = RateLimit.hit(k, @t0 + 2_000)
+    # Refusals are not counted as requests.
+    assert Usage.today(k["keyId"], :requests) == 61
   end
 
-  test "quota uses the session count from the same remote snapshot" do
-    id = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+  test "a steady 30 per second is never refused" do
+    k = key()
 
-    key = %{
-      "keyId" => id,
-      "limits" => %{"rpm" => 100, "daily" => 10},
-      "usageDay" => Usage.day(),
-      "usageToday" => 4,
-      "usageSessionToday" => 2
-    }
+    for i <- 0..299 do
+      assert :ok = RateLimit.hit(k, @t0 + div(i * 1000, 30)), "request #{i}"
+    end
+  end
 
-    Usage.incr(id, :requests, 5)
-    assert :ok = RateLimit.hit(key)
-    assert :ok = RateLimit.hit(key)
-    assert :ok = RateLimit.hit(key)
-    assert {:error, :daily_quota, _} = RateLimit.hit(key)
+  test "admission is atomic under concurrency" do
+    k = key()
+
+    results =
+      1..60
+      |> Task.async_stream(fn _ -> RateLimit.hit(k, @t0) end, max_concurrency: 60)
+      |> Enum.map(fn {:ok, result} -> result end)
+
+    assert Enum.count(results, &(&1 == :ok)) == 30
+    assert Usage.today(k["keyId"], :requests) == 30
+  end
+
+  test "the keys of one account share its limit; usage stays per key" do
+    acct = account()
+    a = account_key(acct)
+    b = account_key(acct)
+    for _ <- 1..20, do: assert(:ok = RateLimit.hit(a, @t0))
+    for _ <- 1..10, do: assert(:ok = RateLimit.hit(b, @t0))
+    assert {:error, :rate_limited, _} = RateLimit.hit(b, @t0)
+    assert {:error, :rate_limited, _} = RateLimit.hit(a, @t0)
+    # Another account and a key without account have their own.
+    assert :ok = RateLimit.hit(account_key(account()), @t0)
+    assert :ok = RateLimit.hit(key(), @t0)
+    assert Usage.today(a["keyId"], :requests) == 20
+    assert Usage.today(b["keyId"], :requests) == 10
+  end
+
+  test "revoking a key and making a new one never resets the account's limit" do
+    acct = account()
+    old = account_key(acct)
+    for _ <- 1..30, do: assert(:ok = RateLimit.hit(old, @t0))
+    # Revoked: the key leaves the snapshot (Keys.replace forgets it).
+    RateLimit.forget(old["keyId"])
+    assert {:error, :rate_limited, _} = RateLimit.hit(account_key(acct), @t0)
+  end
+
+  test "no daily quota: far more than the old 10 000 a day pass" do
+    k = key()
+    # 20 000 requests over ~11 minutes, at 30 per second.
+    for i <- 0..19_999, do: :ok = RateLimit.hit(k, @t0 + div(i * 1000, 30))
+    assert Usage.today(k["keyId"], :requests) == 20_000
+  end
+
+  test "the old limits a snapshot may still carry change nothing" do
+    k = key(%{"limits" => %{"ws" => 1, "subs" => 1}})
+    for _ <- 1..30, do: assert(:ok = RateLimit.hit(k, @t0))
+    assert {:error, :rate_limited, _} = RateLimit.hit(k, @t0)
   end
 
   test "usage and session survive worker restart" do
-    id = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
+    id = id()
     session = Usage.session()
     Usage.incr(id, :requests, 3)
     :ok = Supervisor.terminate_child(Gateway.Supervisor, Usage)
@@ -50,74 +95,8 @@ defmodule Gateway.RateLimitTest do
     assert Usage.today(id, :requests) == 3
   end
 
-  test "stale snapshots cannot lower the remote baseline and rollover resets it" do
-    id = Base.encode16(:crypto.strong_rand_bytes(8), case: :lower)
-    now = System.system_time(:millisecond)
-
-    key = %{
-      "keyId" => id,
-      "limits" => %{"rpm" => 100, "daily" => 4},
-      "usageDay" => Usage.day(now),
-      "usageToday" => 3,
-      "usageSessionToday" => 0
-    }
-
-    assert :ok = RateLimit.hit(key, now)
-    assert {:error, :daily_quota, _} = RateLimit.hit(%{key | "usageToday" => 0}, now)
-    assert :ok = RateLimit.hit(key, now + 86_400_000)
-  end
-
-  defp account_key(account, id, extra \\ %{}) do
-    Map.merge(
-      %{
-        "keyId" => id,
-        "accountId" => account,
-        "limits" => %{"rpm" => 100, "daily" => 6},
-        "usageDay" => Usage.day(),
-        "usageToday" => 0,
-        "accountUsageToday" => 0,
-        "accountUsageSessionToday" => 0
-      },
-      extra
-    )
-  end
-
-  test "two keys of one account share its daily quota" do
-    account = "acct-#{System.unique_integer([:positive])}"
-    a = account_key(account, Base.encode16(:crypto.strong_rand_bytes(8), case: :lower))
-    b = account_key(account, Base.encode16(:crypto.strong_rand_bytes(8), case: :lower))
-    for _ <- 1..4, do: assert(:ok = RateLimit.hit(a))
-    assert :ok = RateLimit.hit(b)
-    assert :ok = RateLimit.hit(b)
-    assert {:error, :daily_quota, _} = RateLimit.hit(b)
-    assert {:error, :daily_quota, _} = RateLimit.hit(a)
-    # Usage per key is kept for display.
-    assert Usage.today(a["keyId"], :requests) == 4
-    assert Usage.today(b["keyId"], :requests) == 2
-  end
-
-  test "a revoked key then a new one never reset the account's quota" do
-    account = "acct-#{System.unique_integer([:positive])}"
-    old = account_key(account, Base.encode16(:crypto.strong_rand_bytes(8), case: :lower))
-    for _ <- 1..5, do: assert(:ok = RateLimit.hit(old))
-    # Revoked: the key leaves the snapshot (Keys.replace forgets it).
-    RateLimit.forget(old["keyId"])
-    new = account_key(account, Base.encode16(:crypto.strong_rand_bytes(8), case: :lower))
-    assert :ok = RateLimit.hit(new)
-    assert {:error, :daily_quota, _} = RateLimit.hit(new)
-  end
-
-  test "the account's usage reported by other sessions counts" do
-    account = "acct-#{System.unique_integer([:positive])}"
-    # 7 today in Convex for the account, 2 of them from this session.
-    key =
-      account_key(account, Base.encode16(:crypto.strong_rand_bytes(8), case: :lower), %{
-        "accountUsageToday" => 7,
-        "accountUsageSessionToday" => 2,
-        "limits" => %{"rpm" => 100, "daily" => 8}
-      })
-
-    for _ <- 1..3, do: assert(:ok = RateLimit.hit(key))
-    assert {:error, :daily_quota, _} = RateLimit.hit(key)
+  test "the rate is the one the dashboard shows" do
+    ts = File.read!(Path.expand("../../../dashboard/convex/lib.ts", __DIR__))
+    assert ts =~ "RATE_LIMIT_PER_SECOND = #{RateLimit.default_per_second()};"
   end
 end

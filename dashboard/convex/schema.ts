@@ -11,14 +11,16 @@ export const accountStatus = v.union(
   v.literal("suspended"),
 );
 
-// Per account (`users.limits`): `daily` is the account's quota over all its
-// keys, revoked ones included (convex/gateway.ts, accountUsageToday); `rpm`
-// is per key.
+// Per account (`users.limits`): WebSocket connections and subscriptions per
+// connection. The HTTP API has one rate limit, the same for every account and
+// not stored here: RATE_LIMIT_PER_SECOND (convex/lib.ts, applied by the
+// gateway). There is no daily quota. `rpm` and `daily` are the old limits,
+// still in existing documents: accepted, never read.
 export const limits = v.object({
-  rpm: v.number(),
-  daily: v.number(),
   ws: v.number(),
   subs: v.number(),
+  rpm: v.optional(v.number()),
+  daily: v.optional(v.number()),
 });
 
 export default defineSchema({

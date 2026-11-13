@@ -272,12 +272,14 @@ defmodule Gateway.UsageTest do
     :ets.delete(:gateway_usage, {id, old_day, :requests})
   end
 
-  test "account rows count the quota and are never reported to Convex" do
+  test "requests count per key only; old account rows are never reported to Convex" do
     key = %{"keyId" => "acct-key-1", "accountId" => "acct-#{System.unique_integer([:positive])}"}
     Usage.incr_request(key, 2)
     Usage.incr_request(%{key | "keyId" => "acct-key-2"}, 3)
-    assert Usage.today({:account, key["accountId"]}, :requests) == 5
+    assert Usage.today({:account, key["accountId"]}, :requests) == 0
     assert Usage.today("acct-key-1", :requests) >= 2
+    # An account row as older versions wrote it (the daily quota's).
+    Usage.incr({:account, key["accountId"]}, :requests, 5)
     parent = self()
 
     saved =

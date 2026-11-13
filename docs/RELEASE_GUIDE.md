@@ -257,8 +257,15 @@ une trame du sandbox) ; au-delà, funrun refuse de démarrer (journal
 
 | Variable | Rôle |
 | --- | --- |
-| `FUNRUN_EXPORT_DAILY_MB` (4096), `FUNRUN_EXPORT_DAILY_READ_S` (1800), `FUNRUN_EXPORT_GLOBAL` (4) | export d'historique (`zyrk export`) par compte et par jour |
+| `FUNRUN_EXPORT_GLOBAL` (4) | lectures d'export d'historique (`zyrk export`) en même temps, tous comptes (une par compte) |
 | `FUNRUN_EXPORT_MAX_HOURS` (48), `FUNRUN_EXPORT_MAX_MB` (64), `FUNRUN_EXPORT_READ_MS` (8000) | taille d'une requête d'export |
+
+**Export : plus de budget par jour.** `FUNRUN_EXPORT_DAILY_MB` et
+`FUNRUN_EXPORT_DAILY_READ_S` sont **supprimés** (plus de
+`export_budget_exhausted`) ; s'ils avaient été posés dans Coolify, les
+enlever (ils sont ignorés). Restent les limites par requête ci-dessus et une
+lecture à la fois par compte (`export_busy`). Les volumes exportés restent
+mesurés (page admin, `exportBytes`).
 
 **Coolify, gateway** : facultatif, `FUNCTIONS_STORAGE_MAX_MB` (64), à garder
 égal à `FUNRUN_STORAGE_MAX_OBJECT_MB`. Les webhooks sortants partent de la
@@ -684,11 +691,14 @@ qu'il tourne (même verrou : la commande s'arrête en erreur).
 
 Autres effets, sans coupure :
 
-- **Quota journalier** : compté **par compte** (toutes ses clés, révoquées
-  comprises), plus par clé ; révoquer ou régénérer une clé ne le remet pas à
-  zéro. **Le jour du déploiement seulement**, l'usage déjà compté par la
-  gateway avant le redémarrage ne s'ajoute pas au total du compte : un compte
-  peut dépasser son quota ce jour-là (une fois), sans rien casser.
+- **Plus de quota journalier** : la seule limite de l'API HTTP est **30
+  requêtes par seconde par compte** (toutes ses clés), `429 rate_limited`
+  avec `Retry-After` (voir DEPLOY.md, « Limite de débit »). L'ordre de
+  déploiement gateway / dashboard (Convex) est libre : la nouvelle gateway
+  accepte l'ancien instantané, et le nouvel instantané garde `rpm`/`daily`
+  pour une ancienne gateway (retour arrière). Tant que l'ancienne gateway
+  tourne avec le nouveau Convex, elle applique 1 800 req/min par clé et un
+  quota journalier inatteignable.
 
 - **Curseurs de liste** : un curseur déjà donné expire une fois à la
   bascule, puis une fois quand P2 redécoupe son heure (`409

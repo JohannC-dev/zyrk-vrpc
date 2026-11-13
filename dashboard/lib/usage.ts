@@ -1,5 +1,6 @@
 export type UsageRow = { keyId: string; day: string; requests: number; wsMessages: number; rejected: number };
-export type Limits = { rpm: number; daily: number; ws: number; subs: number };
+/** Limites WebSocket d'un compte (le débit HTTP est le même pour tous : `ratePerSecond`). */
+export type Limits = { ws: number; subs: number };
 export type Counts = { requests: number; ws: number; rejected: number };
 export type UsageSummary = {
   days: { day: string; counts: Counts }[];

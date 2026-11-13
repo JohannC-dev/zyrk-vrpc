@@ -7,7 +7,7 @@
 import { useMemo, useState } from "react";
 import { fmt } from "@/lib/format";
 import {
-  BUCKET_MS, REFRESH_MS, budgetShare, failed, fmtAgo, fmtBytes, fmtClock, fmtDuration, fmtMs, fmtPct, fmtTime, gaps, trendSlots,
+  BUCKET_MS, REFRESH_MS, failed, fmtAgo, fmtBytes, fmtClock, fmtDuration, fmtMs, fmtPct, fmtTime, gaps, trendSlots,
   HELD_BY_LABELS, codeLabel,
   type Account, type CallStats, type Snapshot, type Usage,
 } from "@/lib/funrun";
@@ -218,7 +218,6 @@ function Indicators({ s }: { s: Snapshot }) {
   const st = s.storage, wh = s.webhooks, rp = s.replays, ex = s.exports;
   const stx = storageShare(st);
   const exportTop = ex?.top[0];
-  const exportShare = ex?.limits ? budgetShare(exportTop?.bytes ?? 0, ex.limits.dailyBytes) : null;
   const throttle = cpuThrottle(cg);
   const up = s.health.upstream, gw = up?.gateway;
   const mem = cg ? memoryUse(cg) : null;
@@ -301,10 +300,9 @@ function Indicators({ s }: { s: Snapshot }) {
           tone={rp ? shareTone(rp.active, rp.limits.global) : "na"} sub={rp ? `${fmt(rp.startedToday)} lancé(s) aujourd'hui · ${rp.limits.concurrent} max par compte` : undefined}
           help="Rejeux d'historique (replay). Au plafond, les suivants attendent." />
         <Kpi label="Exports : compte le plus gros" value={ex ? (ex.enabled ? fmtBytes(exportTop?.bytes ?? 0) : "route désactivée") : NA_OLD}
-          limit={ex?.limits ? fmtBytes(ex.limits.dailyBytes) : undefined} meter={ex?.limits ? [exportTop?.bytes ?? 0, ex.limits.dailyBytes] : undefined}
           tone="muted"
-          sub={ex ? `${exportShare != null ? `${fmtPct(exportShare)} de son budget · ` : ""}${fmtBytes(ex.bytes)} exportés aujourd'hui, ${fmt(ex.requests)} requête(s), ${fmt(ex.accounts)} compte(s)` : undefined}
-          help="Budget quotidien d'export par compte : un compte au budget est refusé jusqu'à minuit UTC (son affaire, pas une panne)." />
+          sub={ex ? `${fmtBytes(ex.bytes)} exportés aujourd'hui, ${fmt(ex.requests)} requête(s), ${fmt(ex.accounts)} compte(s)` : undefined}
+          help="Pas de budget quotidien d'export : seules les limites par requête (taille d'une heure, heures lues, temps de lecture) et une lecture à la fois par compte s'appliquent." />
       </div>
     </section>
   );
@@ -552,10 +550,10 @@ function Others({ s, name }: { s: Snapshot; name: Name }) {
         <details>
           <summary>Exports d'aujourd'hui par compte <span className="muted">— {ex.top.length} compte(s)</span></summary>
           <div className="fr-scroll"><table className="fr-table">
-            <thead><tr><th>Compte</th><th className="num">Requêtes</th><th className="num">Volume</th><th className="num">Part du budget</th><th className="num">Temps de lecture</th></tr></thead>
+            <thead><tr><th>Compte</th><th className="num">Requêtes</th><th className="num">Volume</th><th className="num">Temps de lecture</th></tr></thead>
             <tbody>{ex.top.map((a) => (
               <tr key={a.account}><td><AccountCell id={a.account} name={name} /></td><td className="num">{fmt(a.requests)}</td><td className="num">{fmtBytes(a.bytes)}</td>
-                <td className="num">{ex.limits ? fmtPct(budgetShare(a.bytes, ex.limits.dailyBytes)) : "—"}</td><td className="num">{fmtDuration(a.readMs)}</td></tr>
+                <td className="num">{fmtDuration(a.readMs)}</td></tr>
             ))}</tbody>
           </table></div>
         </details>
@@ -634,7 +632,8 @@ function Settings({ s }: { s: Snapshot }) {
     ["Lectures en attente", cfg.heldReadsMax != null ? fmt(cfg.heldReadsMax) : NA_OLD, cfg.heldReadsPerAccount != null ? `${cfg.heldReadsPerAccount} par compte` : ""],
   ];
   if (s.replays) rows.push(["Replays", `${s.replays.limits.global} en même temps`, `${s.replays.limits.concurrent} par compte, CPU ${fmtMs(s.replays.limits.cpuMs)}, lecture ${fmtBytes(s.replays.limits.readBytes)}`]);
-  if (s.exports?.limits) rows.push(["Exports", `${fmtBytes(s.exports.limits.dailyBytes)} par jour et compte`, `temps de lecture ${fmtMs(s.exports.limits.dailyReadMs)} par jour`]);
+  const xl = s.exports?.limits;
+  if (xl?.maxBytes != null) rows.push(["Exports", `${fmtBytes(xl.maxBytes)} par heure exportée`, `par requête : ${xl.maxHours ?? "?"} h lues, ${xl.readMs != null ? fmtMs(xl.readMs) : "?"} de lecture ; ${xl.global ?? "?"} lectures à la fois (une par compte) ; pas de budget quotidien`]);
   if (s.storage?.enabled) rows.push(["Stockage des comptes", fmtBytes(s.storage.diskCapBytes), "tous comptes ; au-delà, les écritures échouent"]);
   return (
     <section id="reglages">

@@ -1,14 +1,22 @@
 defmodule Gateway.RateLimit do
   @moduledoc """
-  Admission limits for a single gateway node: requests per minute per key,
-  and the daily quota **per account** (all its keys, revoked ones included,
-  over the UTC day: revoking or regenerating a key never resets it). The
-  account's total is its count on this node (`Gateway.Usage`, account row)
-  plus what other sessions reported to Convex (`accountUsageToday` minus
-  this session's share, `accountUsageSessionToday`). A key without account
-  keeps its own quota.
+  The one admission limit of the HTTP API, on a single gateway node:
+  30 requests per second **per account** (all its keys, revoked ones
+  included: revoking or regenerating a key never resets it), with a burst
+  of one second (a token bucket of 30 tokens, refilled at 30 per second).
+  A key without account has its own bucket. Every admitted request costs
+  1, whatever its size or how long it waits (long-polls included). There
+  is no daily quota.
+
+  The bucket is kept as a GCRA "theoretical arrival time" in units of
+  1/30 ms (integers only): a request moves it 1 000 units forward, and is
+  refused when that would put it more than one second (30 000 units) ahead
+  of now. A refusal is `{:error, :rate_limited, retry_after_s}`, rounded
+  up, at least 1.
   """
   @table :gateway_ratelimit
+  @per_second 30
+
   def init_table do
     if :ets.whereis(@table) == :undefined,
       do: :ets.new(@table, [:named_table, :public, write_concurrency: true])
@@ -16,70 +24,58 @@ defmodule Gateway.RateLimit do
     :ok
   end
 
+  @doc "Requests per second (and burst) allowed per account: 30."
+  def default_per_second, do: @per_second
+
+  # `:rate_per_second` only for tests (a low rate checked over HTTP).
+  defp per_second, do: Application.get_env(:gateway, :rate_per_second, @per_second)
+
   def limit(key, name), do: Map.fetch!(key["limits"], name)
 
   def hit(key, now_ms \\ System.system_time(:millisecond)) do
-    id = key["keyId"]
+    bucket = bucket(key)
 
-    # One admission at a time per account (its keys share the quota).
-    lock = if is_binary(key["accountId"]), do: {:account, key["accountId"]}, else: id
+    # One admission at a time per bucket (an account's keys share it).
+    :global.trans({{__MODULE__, bucket}, self()}, fn ->
+      rate = per_second()
+      now = now_ms * rate
+      burst = rate * 1000
 
-    :global.trans({{__MODULE__, lock}, self()}, fn ->
-      minute = div(now_ms, 60_000)
-      day = Gateway.Usage.day(now_ms)
-
-      rpm =
-        case :ets.lookup(@table, {:rpm, id}) do
-          [{{:rpm, ^id}, ^minute, n}] -> n + 1
-          _ -> 1
+      tat =
+        case :ets.lookup(@table, {:bucket, bucket}) do
+          [{_, ^rate, t}] -> max(t, now)
+          _ -> now
         end
 
-      :ets.insert(@table, {{:rpm, id}, minute, rpm})
+      next = tat + 1000
 
-      {counter, remote, remote_session} =
-        case key["accountId"] do
-          account when is_binary(account) ->
-            {{:account, account}, key["accountUsageToday"], key["accountUsageSessionToday"]}
-
-          _ ->
-            {id, key["usageToday"], key["usageSessionToday"]}
-        end
-
-      local = Gateway.Usage.today(counter, :requests, day)
-      remote = if key["usageDay"] == day, do: remote || 0, else: 0
-      baseline_key = {:daily, counter}
-
-      previous =
-        case :ets.lookup(@table, baseline_key) do
-          [{_, ^day, n}] -> n
-          _ -> 0
-        end
-
-      baseline =
-        max(
-          previous,
-          max(0, remote - if(key["usageDay"] == day, do: remote_session || 0, else: 0))
-        )
-
-      :ets.insert(@table, {baseline_key, day, baseline})
-
-      cond do
-        rpm > limit(key, "rpm") ->
-          {:error, :rate_limited, 60 - rem(div(now_ms, 1000), 60)}
-
-        baseline + local >= limit(key, "daily") ->
-          {:error, :daily_quota, 86_400 - rem(div(now_ms, 1000), 86_400)}
-
-        true ->
-          Gateway.Usage.incr_request(key, 1, day)
-          :ok
+      if next - now > burst do
+        wait_ms = div(next - now - burst + rate - 1, rate)
+        {:error, :rate_limited, max(1, div(wait_ms + 999, 1000))}
+      else
+        :ets.insert(@table, {{:bucket, bucket}, rate, next})
+        Gateway.Usage.incr_request(key, 1)
+        :ok
       end
     end)
   end
 
+  defp bucket(key) do
+    case key["accountId"] do
+      account when is_binary(account) -> {:account, account}
+      _ -> key["keyId"]
+    end
+  end
+
+  @doc "Drops the bucket of a key without account (it left the snapshot)."
   def forget(id) do
-    :ets.delete(@table, {:rpm, id})
-    :ets.delete(@table, {:daily, id})
+    :ets.delete(@table, {:bucket, id})
+    :ok
+  end
+
+  @doc "Drops every bucket (tests)."
+  def reset do
+    :ets.match_delete(@table, {{:bucket, :_}, :_, :_})
     :ok
   end
 end

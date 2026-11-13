@@ -376,8 +376,10 @@ async fn the_snapshot_counts_storage_webhooks_replays_and_exports() {
     assert_eq!(e["enabled"], true);
     assert_eq!(e["bytes"], 2048);
     assert_eq!(e["top"][0]["account"], "bob");
-    assert_eq!(e["limits"]["dailyBytes"], limits.daily_bytes);
-    // Without the export route, its budgets are absent.
+    assert_eq!(e["limits"]["maxBytes"], limits.max_bytes);
+    assert_eq!(e["limits"]["maxHours"], limits.max_hours);
+    assert_eq!(e["limits"]["dailyBytes"], Value::Null);
+    // Without the export route, its limits are absent.
     let plain = funrun::admin::snapshot(&h.engine).unwrap();
     assert_eq!(plain["exports"]["enabled"], false);
     h.close().await;

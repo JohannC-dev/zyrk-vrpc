@@ -29,14 +29,23 @@ et, pour les clés, par le WebSocket de synchronisation Convex (`CONVEX_URL`).
 * **Fail closed** : sans instantané valide ni ping serveur depuis 5 min, toutes
   les clés sont refusées.
 * **Usage** : un envoi par heure (`usage_flush_interval_ms`), par lots de 100
-  enchaînés. Les compteurs sont durables sur disque ; les quotas sont appliqués
-  localement en temps réel. Le quota journalier (`daily`) est **par compte** :
-  toutes ses clés, révoquées comprises (`accountUsageToday` de l'instantané,
-  plus le compteur local du compte) ; révoquer ou régénérer une clé ne le
-  remet pas à zéro. `rpm` reste par clé. L'usage par clé est gardé pour
-  l'affichage. Le jour du déploiement de ce changement, ce que la session
-  avait compté avant ne compte pas dans le total du compte (une fois). Le dashboard affiche l'usage avec jusqu'à 1 h de
-  retard.
+  enchaînés. Les compteurs sont durables sur disque, par clé, pour
+  l'affichage seulement : **aucun quota journalier**. Le dashboard affiche
+  l'usage avec jusqu'à 1 h de retard.
+* **Limite de débit** (`Gateway.RateLimit`) : **30 requêtes par seconde par
+  compte** (toutes ses clés, révoquées comprises ; une clé sans compte a son
+  propre compteur), rafale d'une seconde (seau de 30 jetons rempli à 30/s).
+  Au-delà : `429 {"error":"rate_limited"}` avec `Retry-After` en secondes
+  (arrondi au-dessus, au moins 1). Chaque requête compte 1, quelle que soit
+  sa taille (export, stockage) ou son attente (`waitMs`). Compteur en
+  mémoire, par nœud : un redémarrage de la gateway le remet à zéro (sans
+  effet notable à cette échelle). La valeur est la même pour tous les comptes
+  (constante du code, `RATE_LIMIT_PER_SECOND` dans `dashboard/convex/lib.ts`,
+  vérifiée par un test de la gateway) ; seules les limites WebSocket (`ws`,
+  `subs`) se règlent par compte dans l'admin. Convex garde dans les anciens
+  documents `rpm`/`daily`, acceptés et ignorés ; l'instantané envoie encore
+  `rpm: 1800, daily: 1000000000` pour qu'une ancienne gateway (retour
+  arrière) accepte les clés.
 
 Mise en place de la clé de signature (une fois) :
 

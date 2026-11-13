@@ -12,9 +12,12 @@
  * An error these calls throw for their arguments (an invalid window, a
  * search too large for one call...) is saved too, in `errors/`: the same
  * call in a local run throws it. Every hour is written before the progress
- * file, so an interrupted export resumes where it stopped. 429 (rate limit,
- * busy) and 503 are retried after `Retry-After`, for a few minutes at most;
- * a daily quota stops the export, to be resumed the next day.
+ * file, so an interrupted export resumes where it stopped. 429 (the
+ * gateway's rate limit, 30 requests a second per account, or `export_busy`)
+ * and 503 are retried after `Retry-After`, for a few minutes at most. There
+ * is no daily quota nor daily export budget; a 429 asking for a longer wait
+ * than `maxWaitMs` (an older server's daily quota, `daily_quota` or
+ * `export_budget_exhausted`) stops the export, to be resumed later.
  */
 import {
   existsSync,
@@ -52,11 +55,11 @@ export interface ExportConnection {
   readonly url: string;
   /** API key (`TH_API_KEY`) of an account with hosted functions. */
   readonly apiKey: string;
-  /** At most this many requests per minute (default: as fast as the server allows). */
+  /** At most this many requests per minute (default: as fast as the server allows, 30 a second per account). Optional pacing only. */
   readonly rpm?: number;
   /** Network failures, 502, 503 and 504 tolerated in a row before giving up (default 8); another 5xx is retried once. */
   readonly maxRetries?: number;
-  /** Longest wait accepted on 429s in a row before stopping (default 5 minutes): a daily quota stops the export. */
+  /** Longest wait accepted on 429s in a row before stopping (default 5 minutes): a longer one (an older server's daily quota) stops the export. */
   readonly maxWaitMs?: number;
   readonly fetch?: typeof fetch;
   readonly signal?: AbortSignal;
@@ -155,7 +158,8 @@ const MAX_SERVER_ERRORS = 1;
 
 /**
  * GETs with the API key. 429 waits `Retry-After` (or `retryAfterMs`), longer
- * at each 429 in a row, and tries again, unless the wait is a daily quota or
+ * at each 429 in a row, and tries again, unless the wait asked is longer than
+ * `maxWaitMs` (an older server's daily quota or daily export budget) or
  * the 429s in a row went over `maxWaitMs` or {@link MAX_BUSY_ATTEMPTS}; 502,
  * 503, 504 and network failures are retried with backoff, except
  * `history_timeout`: the server already spent a whole request on one hour,

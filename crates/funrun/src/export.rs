@@ -2,11 +2,8 @@
 //! (`zyrk export`), one hour per request, read as the sandbox reads it
 //! (`history_columns::export`).
 //!
-//! Guards, all tunable ([`ExportLimits::from_env`]):
-//! - a daily budget per account, in raw bytes sent and in read time
-//!   (`export_budget_exhausted`, 429, retry at the next UTC midnight),
-//!   counted in the account's measurements (`exportBytes`, `exportReadMs`,
-//!   `exportRequests`);
+//! Guards, all per request or per read in progress (no daily budget), all
+//! tunable ([`ExportLimits::from_env`]):
 //! - one read at a time per account and a few for every account
 //!   (`export_busy`, 429): a read runs on a blocking thread, which holds its
 //!   slot until the read really ends, even after the HTTP answer gave up;
@@ -16,10 +13,13 @@
 //! - one exported hour holds at most `max_bytes` raw bytes
 //!   (`export_too_large`, 413).
 //!
+//! What each account exports is still measured (`exportRequests`,
+//! `exportBytes`, `exportReadMs` of its measurements), for display only.
+//!
 //! `GET /v1/totals/{mint}`, `/v1/info/{mint}` and `/v1/volume/search`
 //! ([`DataCall`]) answer what `ctx.data.tokenTotals`, `tokenInfo` and one
 //! page of `volumeSearch` return in the sandbox, as JSON, for the same local
-//! runs: same reader, same guards (budget counted in JSON bytes).
+//! runs: same reader, same guards (measured in JSON bytes).
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -36,14 +36,9 @@ use history_columns::ColumnsReader;
 use history_columns::export::{self, ExportBounds};
 
 const MIB: u64 = 1024 * 1024;
-const DAY_MS: i64 = 86_400_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExportLimits {
-    /// Raw bytes exported per account and UTC day (`FUNRUN_EXPORT_DAILY_MB`).
-    pub daily_bytes: u64,
-    /// Read time per account and UTC day (`FUNRUN_EXPORT_DAILY_READ_S`).
-    pub daily_read_ms: u64,
     /// Reads in progress for every account (`FUNRUN_EXPORT_GLOBAL`).
     pub global: usize,
     /// Hours scanned by one request (`FUNRUN_EXPORT_MAX_HOURS`).
@@ -63,8 +58,6 @@ pub struct ExportLimits {
 impl Default for ExportLimits {
     fn default() -> Self {
         ExportLimits {
-            daily_bytes: 4096 * MIB,
-            daily_read_ms: 30 * 60_000,
             global: 4,
             max_hours: 48,
             max_bytes: 64 * MIB,
@@ -84,8 +77,6 @@ impl ExportLimits {
                 .unwrap_or(default)
         };
         ExportLimits {
-            daily_bytes: get("FUNRUN_EXPORT_DAILY_MB", d.daily_bytes / MIB) * MIB,
-            daily_read_ms: get("FUNRUN_EXPORT_DAILY_READ_S", d.daily_read_ms / 1000) * 1000,
             global: get("FUNRUN_EXPORT_GLOBAL", d.global as u64).max(1) as usize,
             max_hours: get("FUNRUN_EXPORT_MAX_HOURS", d.max_hours as u64).clamp(1, 744) as u32,
             max_bytes: get("FUNRUN_EXPORT_MAX_MB", d.max_bytes / MIB).max(1) * MIB,
@@ -186,41 +177,9 @@ impl HistoryExport {
         })
     }
 
-    /// Today's usage and a slot, or the refusal: the daily budget
-    /// (`export_budget_exhausted`) or another read in progress (`export_busy`).
-    fn admit(
-        self: &Arc<Self>,
-        engine: &Engine,
-        account: &str,
-    ) -> Result<(i64, ExportUsage, Slot), Box<Response>> {
+    /// A slot, or the refusal: another read in progress (`export_busy`).
+    fn admit(self: &Arc<Self>, account: &str) -> Result<(i64, Slot), Box<Response>> {
         let now = now_ms();
-        let midnight = (now.div_euclid(DAY_MS) + 1) * DAY_MS;
-        let used = match engine.db.read(|s| s.export_today(account, now)) {
-            Ok(u) => u,
-            Err(_) => {
-                return Err(Box::new(error(
-                    503,
-                    "infrastructure",
-                    "history_unavailable",
-                    "Export usage unavailable",
-                    Some(5000),
-                )));
-            }
-        };
-        let l = self.limits;
-        if used.bytes >= l.daily_bytes || used.read_ms >= l.daily_read_ms as f64 {
-            return Err(Box::new(error(
-                429,
-                "limit",
-                "export_budget_exhausted",
-                &format!(
-                    "This account exported its daily budget ({} MiB, {} s of reads): the export resumes after 00:00 UTC",
-                    l.daily_bytes / MIB,
-                    l.daily_read_ms / 1000
-                ),
-                Some(midnight - now),
-            )));
-        }
         let Some(slot) = self.try_slot(account) else {
             return Err(Box::new(error(
                 429,
@@ -230,7 +189,7 @@ impl HistoryExport {
                 Some(1000),
             )));
         };
-        Ok((now, used, slot))
+        Ok((now, slot))
     }
 
     /// One [`DataCall`], answered as the sandbox's natives answer it: the
@@ -240,8 +199,8 @@ impl HistoryExport {
     /// `retryAfterMs`. The arguments are not checked here: the reader checks
     /// them for both (window, limit, cursor, amounts), and bounds the work of
     /// one call (`query_work_limit`), as in the sandbox. Guarded like an
-    /// exported hour: daily budget (JSON bytes and read time), one read at a
-    /// time per account, on a blocking thread.
+    /// exported hour: one read at a time per account, on a blocking thread,
+    /// measured (JSON bytes and read time).
     pub async fn data(
         self: &Arc<Self>,
         engine: &Engine,
@@ -249,7 +208,7 @@ impl HistoryExport {
         call: DataCall,
         deadline: Instant,
     ) -> Response {
-        let (now, used, slot) = match self.admit(engine, account) {
+        let (now, slot) = match self.admit(account) {
             Ok(admitted) => admitted,
             Err(refused) => return *refused,
         };
@@ -311,14 +270,7 @@ impl HistoryExport {
             HeaderValue::from_static("application/json"),
         );
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        let l = self.limits;
-        let usage = format!(
-            "bytes={bytes};readMs={ms:.0};dayBytes={};dayReadMs={:.0};budgetBytes={};budgetReadMs={}",
-            used.bytes + bytes,
-            used.read_ms + ms,
-            l.daily_bytes,
-            l.daily_read_ms
-        );
+        let usage = format!("bytes={bytes};readMs={ms:.0}");
         if let Ok(v) = HeaderValue::from_str(&usage) {
             h.insert("x-zyrk-export-usage", v);
         }
@@ -330,7 +282,7 @@ impl HistoryExport {
     /// (`ComputeResult::to_json`, an array for an array of plans), from the
     /// same reader and engine, for local runs (`zyrk export --compute`).
     /// Charged to the account's daily `ctx.compute` budget (server time) and
-    /// to its export budget (bytes); stopped at the request's deadline
+    /// measured as an export (bytes); stopped at the request's deadline
     /// (`history_timeout`: split the plan, or run it hosted).
     pub async fn compute(
         self: &Arc<Self>,
@@ -341,7 +293,7 @@ impl HistoryExport {
     ) -> Response {
         use funrun_proto::compute::{self as pc, Budget, ComputeResult, Control};
         use std::sync::atomic::{AtomicU64, Ordering};
-        let (now, _used, slot) = match self.admit(engine, account) {
+        let (now, slot) = match self.admit(account) {
             Ok(admitted) => admitted,
             Err(refused) => return *refused,
         };
@@ -491,7 +443,7 @@ impl HistoryExport {
             Ok(r) => r,
             Err(e) => return error(export::status_of(&e), "program", &e.code, &e.message, None),
         };
-        let (now, used, slot) = match self.admit(engine, account) {
+        let (now, slot) = match self.admit(account) {
             Ok(admitted) => admitted,
             Err(refused) => return *refused,
         };
@@ -549,15 +501,7 @@ impl HistoryExport {
             HeaderValue::from_static(export::CONTENT_TYPE),
         );
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        let usage = format!(
-            "bytes={};readMs={:.0};dayBytes={};dayReadMs={:.0};budgetBytes={};budgetReadMs={}",
-            answer.raw_bytes,
-            ms,
-            used.bytes + answer.raw_bytes,
-            used.read_ms + ms,
-            l.daily_bytes,
-            l.daily_read_ms
-        );
+        let usage = format!("bytes={};readMs={ms:.0}", answer.raw_bytes);
         if let Ok(v) = HeaderValue::from_str(&usage) {
             h.insert("x-zyrk-export-usage", v);
         }
@@ -566,7 +510,7 @@ impl HistoryExport {
 }
 
 /// The measurement of one read, recorded by the read itself when it ends:
-/// charged to the day's budget even when the request gave up on it first
+/// counted in the day's measurements even when the request gave up on it first
 /// (`history_timeout`), its work done all the same.
 struct Charge {
     db: Arc<crate::store::Db>,
@@ -664,7 +608,7 @@ fn data_failure(code: &str) -> (u16, &'static str) {
     }
 }
 
-/// Today's export usage of an account.
+/// Today's export usage of an account (measured, for display: no limit reads it).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ExportUsage {
     pub requests: u64,
