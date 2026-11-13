@@ -1037,6 +1037,15 @@ quittent le cache de pages une fois lues, pour ne pas chasser ce que lit
 `thp2-derived` dans Coolify en attendant (*Stop*) : un redécoupage change le
 découpage en blocs, chaque fichier écrit avant serait périmé et refait.
 
+**Changement de format** : une version qui change le format des fichiers
+(`derived::VERSION`) ou les règles du lecteur (`derived::RULES`) rend tous
+les fichiers écrits avant périmés : `thp2-derived` les refait tous, les plus
+récents d'abord, comme au premier rattrapage (≈ 45 min de CPU pour 30 jours
+mesurés en prod le 13/11, à basse priorité), et en attendant chaque heure
+se lit depuis ses blocs (même résultat). Le format 3 ajoute aussi
+`summary.t2` (résumé de l'heure pour `volumeSearch` et `tokenTotals`).
+Rien à faire à la main.
+
 **Fichiers abîmés** : `fill` relit en entier (tous les CRC) quelques fichiers
 à jour par passe (`--check-hours`, 4 par défaut, ≈ 10 Mo lus chacun), les
 plus récents d'abord : un fichier dont un morceau s'est abîmé après son
