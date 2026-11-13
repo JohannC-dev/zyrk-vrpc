@@ -9,7 +9,7 @@ healthchecks, webhooks, proxy WebSocket) **doivent être vérifiées avant confi
 
 | VPS | Services | Exposition |
 | --- | --- | --- |
-| Contabo | compose **rust** (`thp2-live` + `thp2-order` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
+| Contabo | compose **rust** (`thp2-live` + `thp2-order` + `thp2-derived` + `token-api`, conteneurs) et application **gateway** | seul `gateway` via le proxy HTTPS/WSS de Coolify |
 | Hetzner | `dashboard` (Next) | HTTPS |
 | Convex cloud | fonctions `dashboard/convex` | `*.convex.cloud` / `*.convex.site` |
 
@@ -124,8 +124,8 @@ publiées par la CI, uniquement pour les services modifiés.
      `/usr/local/bin/zyrk-deploy-status`, propriétaire root, mode 755. Autoriser
      la clé publique dédiée dans `~zyrk/.ssh/authorized_keys` avec le préfixe
      `restrict,command="/usr/local/bin/zyrk-deploy-status"`. Cette clé ne peut
-     exécuter que la lecture des versions et états des trois conteneurs Rust
-     (`thp2-live`, `thp2-order`, `token-api`).
+     exécuter que la lecture des versions et états des quatre conteneurs Rust
+     (`thp2-live`, `thp2-order`, `thp2-derived`, `token-api`).
      Elle ne permet ni shell, ni tunnel, ni lecture des variables d'environnement.
    - Au niveau du dépôt, définir le secret `CONVEX_DEV_DEPLOY_KEY` : le job
      dashboard ne dépend pas de l'environnement `production`.
@@ -305,13 +305,21 @@ pour ne jamais déployer rust sans funrun).
    | `FUNRUN_REPLAY_MAX_DURATION_MS` (1800000) | durée réelle maximale d'un replay, attentes comprises |
    | `FUNRUN_REPLAY_FEED_MB` (16), `FUNRUN_REPLAY_FEED_ACCOUNT_MB` (32), `FUNRUN_REPLAY_FEED_WAIT_MS` (120000) | emits et résultats d'un replay en attente de lecture, par replay et par compte ; sans lecture pendant ce délai, le replay échoue (`replay_feed_full`) |
    | `FUNRUN_MEM_LIMIT` (9g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |
+   | `FUNRUN_EXEC_COMPUTE_MS` (300000) | temps service `ctx.compute` d'une exécution (tous les fils) |
+   | `FUNRUN_COMPUTE_DAILY_S` (3600) | temps service `ctx.compute` d'un compte par jour UTC ; les exécutions en cours en réservent chacune leur part |
+   | `FUNRUN_EXPORT_COMPUTE_GLOBAL` (1) | `POST /v1/compute` (exports `zyrk export --compute`) en cours à la fois dans l'orchestrateur ; chacun peut tenir ≈ 768 MiB estimés et 2 fils |
 
    **Règle mémoire** : garder `FUNRUN_MEM_LIMIT` ≥ `FUNRUN_MAX_SANDBOXES` ×
    `FUNRUN_SANDBOX_RSS_BYTES` + les tmpfs (0,5 Gio d'index du direct + 16 Mio
    de `/tmp`, comptés dans la mémoire du conteneur) + 256 Mio pour
    l'orchestrateur. Par défaut : 4 × 2 Gio + 0,53 Gio + 0,25 Gio ≤ 9 Go (le serveur a
    23 Go). Pour 2 comptes seulement : `FUNRUN_MAX_SANDBOXES=2` et
-   `FUNRUN_MEM_LIMIT=6g`. funrun vérifie
+   `FUNRUN_MEM_LIMIT=6g`. Hors de cette règle : un `POST /v1/compute` en
+   cours (`FUNRUN_EXPORT_COMPUTE_GLOBAL`, 1 par défaut) peut tenir jusqu'à
+   ≈ 0,9 Gio de plus dans l'orchestrateur ; si toutes les sandboxes sont à
+   leur plafond en même temps, le noyau tue une sandbox d'abord (voir plus
+   bas). Pour l'y faire entrer, passer `FUNRUN_MEM_LIMIT` à `10g` (le
+   serveur a 23 Go). funrun vérifie
    cette règle au démarrage (il lit `memory.max` de son cgroup) et **refuse de
    démarrer** si elle est fausse (journal `fatal` avec la valeur à changer).
    Le compose pose `oom_score_adj: -900` sur le conteneur et chaque sandbox
@@ -949,6 +957,80 @@ Cohabitation, vérifiée dans le code :
   tourne** : la commande prend le même verrou (`order/order-hours.lock`) et
   s'arrête aussitôt en erreur. Pour recalculer une heure (`--force`,
   `--hours`), arrêter d'abord `thp2-order` dans Coolify, puis le redémarrer.
+
+### Colonnes pré-décodées (`derived/`)
+
+Service `thp2-derived` du compose `rust` :
+`nice -n 10 thp2-derived fill /data/thp2 --loop 60`. Il écrit, pour chaque
+heure scellée, `derived/<heure>/cols.t2` (≈ 10 Mo par heure, ≈ 12,5 Go à
+30 jours, ≈ 25 Go à 60 jours), que `ctx.compute` lit au lieu de décoder les
+blocs de l'heure. Rien n'attend ces fichiers : sans eux, l'heure est lue
+depuis ses blocs, avec le même résultat. Même montage que `thp2-order` :
+le magasin **en lecture seule**, seul le sous-dossier `thp2/derived` en
+écriture (`subpath`), conteneur `read_only`, `cpus: 1.0`,
+`mem_limit: 768m` (≈ 300 Mo mesurés), pas de healthcheck, sous son verrou
+`derived/fill.lock` (une seule passe à la fois, service ou commande à la
+main).
+
+**Avant le premier déploiement qui contient ce service** :
+
+1. Créer le dossier une fois, **en utilisateur 10001** (propriétaire du
+   volume, l'utilisateur `app` de l'image) : Docker refuse un `subpath` qui
+   n'existe pas, et `thp2-derived` peut démarrer avant que `thp2-live` le
+   crée. Un dossier créé par root resterait illisible en écriture pour lui.
+   `docker run --rm -u 10001:10001 -v 6u5xevgcihosduqswjogl2jl_thp2-data:/data alpine mkdir -p /data/thp2/derived`
+   puis `ls -ld /data/thp2/derived` (propriétaire 10001).
+2. Réinstaller `scripts/coolify-service-status.sh` sur Contabo
+   (`/usr/local/bin/zyrk-deploy-status`, root, 755) : sa liste « rust »
+   inclut maintenant `thp2-derived` ; avec l'ancien script la CI ne le voit
+   jamais et le déploiement rust échoue par délai dépassé, sans rien casser.
+
+**Ordre** : le collecteur (`thp2-live`) de cette version **d'abord** (c'est le
+cas dans le même compose : `depends_on`). C'est lui qui calcule
+`hours.content_hash` à chaque scellement et qui efface `derived/<heure>/`
+quand il réécrit ou retire une heure (scellement, réparation,
+`remove-hours`, rétention, fichier de blocs retrouvé) ; son balayage de
+démarrage retire les dossiers d'heures disparues et les `cols.build.t2`
+abandonnés. **Ne jamais revenir à un collecteur plus ancien** tant que
+`derived/` existe : il ne sait ni effacer ces fichiers ni écrire le
+`content_hash`, et une heure qu'il rescellerait avec le même nom, le même
+nombre de lignes, les mêmes blocs et le même reçu mais d'autres lignes
+garderait un fichier que les lecteurs croiraient à jour. Pour revenir en
+arrière quand même : arrêter `thp2-derived`, vider le dossier
+(`rm -rf /data/thp2/derived/*`, en 10001), puis démarrer l'ancien
+collecteur.
+
+**Heures scellées avant ce changement** : elles n'ont pas de
+`content_hash` (NULL) ; leurs fichiers n'en enregistrent pas non plus. Ce qui
+les protège : un fichier n'est lu que si la révision de l'heure, son
+découpage en blocs, la version du format et celle des règles du lecteur sont
+celles du fichier ; tout nouveau scellement d'une telle heure par ce
+collecteur écrit un `content_hash`, ce qui rend le fichier périmé (il est
+refait) ; et elles sortent de la rétention en 30 à 60 jours. Le seul risque
+est le retour à un ancien collecteur ci-dessus. Pas de remplissage de fond
+du `content_hash` : il faudrait relire et rehacher toutes les lignes de chaque
+heure comme le scellement (une lecture complète du magasin, par le seul
+écrivain de l'index) pour un risque que la règle ci-dessus écarte déjà.
+
+**Rattrapage** : au premier démarrage, `thp2-derived` écrit les fichiers de
+toutes les heures, les plus récentes d'abord : ≈ 1,8 s de CPU par heure
+(un cœur, `nice`), ≈ 2 Go de blocs lus par jour d'heures : **≈ 25 min de
+CPU pour 30 jours, ≈ 50 min pour 60 jours**, quelques heures en tout à
+basse priorité ; ≈ 12,5 Go écrits à 30 jours. Les heures de plus de 3 h
+quittent le cache de pages une fois lues, pour ne pas chasser ce que lit
+`token-api`. **Si `upgrade-hours` (redécoupage des blocs) n'a pas encore
+été passé sur toutes les heures, le passer d'abord** et arrêter
+`thp2-derived` dans Coolify en attendant (*Stop*) : un redécoupage change le
+découpage en blocs, chaque fichier écrit avant serait périmé et refait.
+
+**Fichiers abîmés** : `fill` relit en entier (tous les CRC) quelques fichiers
+à jour par passe (`--check-hours`, 4 par défaut, ≈ 10 Mo lus chacun), les
+plus récents d'abord : un fichier dont un morceau s'est abîmé après son
+écriture est refait (journal `derived_rebuild`) en quelques heures pour
+60 jours d'heures. Un lecteur qui tombe sur un fichier abîmé le journalise
+une fois (`derived_corrupt`) et lit l'heure depuis ses blocs en attendant.
+`thp2-derived status /data/thp2 [--full]` : fichiers à jour, manquants,
+périmés, abîmés (`--full` : chaque fichier lu en entier).
 
 ### Ordre des déploiements
 

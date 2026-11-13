@@ -371,10 +371,14 @@ export default defineProgram({
   with `partial_coverage` or `history_preparing` as a read does.
 - `with`: stages, measures per token readable from the plan's `where` as
   `"<stage>.<measure>"` (a join by token; one more pass over the hours).
+  A stage measures each token over the range: no `anchor`, `asOf` nor
+  `window` there.
 - `anchors`: windows around a trade (below).
 
 **An array of plans** (up to 8) is one read for all: `ctx.compute([p1, p2])`
-answers `[r1, r2]` (a parameter grid costs about one plan).
+answers `[r1, r2]` (a parameter grid costs about one plan). Their windows
+together span 31 days at most (`invalid_window`). Measure names have no `.`
+nor `@`; each column name appears once.
 
 **The answer**: `{length, keys, measures, columns, coverage, complete,
 skipped, stats}`. `columns[name]` holds `length` values: addresses and names
@@ -416,7 +420,8 @@ const r = await ctx.compute({
 
 - One row per **anchor**: the first trade, in its token's sequence, of each
   group of `anchors.by` (which includes `token`) among the trades kept by the
-  plan (`quote`, `where`) and `anchors.where`.
+  plan (`quote`, `where`) and `anchors.where` (`pick: "first"`, the only
+  choice: `"last"` is refused).
 - **Time along a token's sequence**: each trade's `timeMs` (provider time,
   ms), raised to the largest `timeMs` before it in the sequence, so that time
   never goes back. Offsets and windows use this time `t` of the anchor; the
@@ -450,8 +455,10 @@ so `hasNone: OrderFlag.notFinalized` keeps them (require
 **Writing to storage.** `ctx.compute(plan, { output: { area, key } })` writes
 the rows to `ctx.storage[area]` as JSON lines (`application/x-ndjson`): one
 object per row, keys then measures by name, exact integers as decimal text,
-NaN and infinities as `null`. Same quotas, object sizes and pacing as
-`ctx.storage`; up to 2 000 000 rows; one plan per call. Answer: the summary
+NaN and infinities as `null`. Same quotas and pacing as `ctx.storage`; one
+storage object: up to 64 MiB of JSON lines (about 250 000 rows of the copy
+trading plan above) and 2 000 000 rows, checked before anything is written
+(`compute_result_limit`: split the range); one plan per call. Answer: the summary
 (`length`, `keys`, `measures`, `coverage`, `complete`, `skipped`, `stats`)
 and `output: {area, key, rows, bytes, etag}`.
 
@@ -491,10 +498,15 @@ await ctx.compute([5, 10, 50].map((t) => ({ range: { since: now - day, until: no
 nor your read time: it is counted apart (`computeMs` in `GET measurements`).
 Per execution: 5 minutes of the service's time and 4 billion trades read
 (`compute_limit`); per account: 1 hour a day (`compute_limit`, resumes at
-00:00 UTC). One call: 100 000 result rows (2 000 000 with `output`,
-`compute_result_limit`), about 512 MiB for its groups and distinct values
-(`compute_memory_limit`: group less finely, narrow the range, or filter
-more). An account's calls run one at a time, on a few cores. The result's
+00:00 UTC); executions running at once share what is left of the day. One
+call: 100 000 result rows (2 000 000 with `output`, `compute_result_limit`,
+checked before the rows are built), about 768 MiB of memory (estimated:
+hours being read, groups, distinct values, rows of the result;
+`compute_memory_limit`: group less finely, narrow the range, or filter
+more): a day grouped by `[trader, token]` (4 M groups) does not fit. The
+calls of one sandbox process (your account's executions there) run one at a
+time, on a few cores; an execution waiting its turn is stopped at its wall
+time like any other. The result's
 size counts in the history read limit (256 MiB) unless written to storage.
 A call is stopped with its execution (wall time, cancellation). All these
 can be caught. About 3 s of the service's time per day of every token (a

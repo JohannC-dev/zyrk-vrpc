@@ -628,11 +628,13 @@ Format exact et messages d'erreur : `crates/funrun-proto/src/compute.rs`
 | `measures` | 1 à 16, nommées, rendues **dans l'ordre des noms** : `count`, `countDistinct`, `sum`, `min`, `max`, `avg`, `first`, `last`, `ratio`, et avec `anchors` : `anchor`, `asOf`, `window` ; chacune peut avoir son `where` |
 | `having`, `top`, `orderBy`, `limit` | filtre des groupes, les `n` plus grands (par partition `per`), tri, limite |
 | `allowPartial` | accepte une fenêtre incomplète ou des opérations rejetées (comptées dans `skipped`) ; sinon `partial_coverage` / `history_preparing` comme une lecture |
-| `with` | étapes : mesures par token, lues dans `where` du plan en `"<étape>.<mesure>"` (jointure par token ; une passe de plus) |
-| `anchors` | `{by, where?}` : fenêtres autour d'un trade (ci-dessous) |
+| `with` | étapes : mesures par token sur toute la fenêtre, lues dans `where` du plan en `"<étape>.<mesure>"` (jointure par token ; une passe de plus) ; ni `anchor`, ni `asOf`, ni `window` dans une étape |
+| `anchors` | `{by, where?, pick?}` : fenêtres autour d'un trade (ci-dessous) ; `pick: "first"` seulement (`"last"` est refusé) |
 
 Un **tableau de plans** (8 au plus) se lit en une fois : une grille de
-paramètres coûte à peu près un plan.
+paramètres coûte à peu près un plan. Leurs fenêtres couvrent ensemble 31
+jours au plus (`invalid_window`). Noms de mesures sans `.` ni `@` ; chaque
+nom de colonne une seule fois (un décalage `asOf` répété est refusé).
 
 **Réponse** : `{length, keys, measures, columns, coverage, complete, skipped,
 stats}` ; `columns[nom]` : chaînes (adresses, `side`, `protocol` ; `null` =
@@ -686,6 +688,12 @@ séquence de l'ancre :
   temps `≥ t + n`. `withinMs` (défaut et maximum 1 h) borne l'écart avec
   `t + n` ; rien trouvé : `NaN` / `null`. `offsetMs` en tableau : une colonne
   par décalage, `"<nom>@<décalage>"`.
+- Mémoire : pour les décalages négatifs, l'historique récent de chaque token
+  est gardé, et oublié au fil des heures lues (une heure de marge : un
+  fichier horaire peut contenir des trades de l'heure d'avant) ; les ancres
+  dont la fenêtre est passée sont réglées au fil des heures aussi. Une
+  journée de tous les tokens tient donc, même avec des tokens qui ne
+  tradent qu'une fois.
 - `{sum | count | … : champ, window: [a, b]}` : sur les trades du token de
   temps dans `[t + a, t + b)` (`a ≥ 0` : à partir de l'ancre), à moins d'une
   heure de l'ancre.
@@ -736,8 +744,10 @@ garde, `hasAny: OrderFlag.known` ne garde que les vérifiés.
 ligne, clés puis mesures par nom, entiers exacts en texte décimal, NaN et
 infinis en `null`, nombres écrits comme `JSON.stringify`. Par un writer de
 stockage : mêmes quotas, tailles d'objet (64 MiB) et rythme que
-`ctx.storage` ; 2 000 000 lignes au plus ; un seul plan. Réponse : le résumé
-et `output: {area, key, rows, bytes, etag}`.
+`ctx.storage` ; un seul objet : 64 MiB de JSON lines au plus (≈ 250 000
+lignes du plan de copy trading ci-dessus) et 2 000 000 lignes, vérifiés
+**avant** toute écriture (`compute_result_limit` : découper la fenêtre) ;
+un seul plan. Réponse : le résumé et `output: {area, key, rows, bytes, etag}`.
 
 ### Les cas d'usage, en plans
 
@@ -788,10 +798,26 @@ protéger le service :
 | --- | --- | --- |
 | temps service par exécution (tous les fils) | 5 min (`FUNRUN_EXEC_COMPUTE_MS`) | `compute_limit` |
 | trades lus par exécution (toutes passes) | 4 milliards | `compute_limit` |
-| temps service par compte et par jour UTC | 1 h (`FUNRUN_COMPUTE_DAILY_S`) | `compute_limit` |
-| lignes d'un résultat | 100 000 (2 000 000 avec `output`) | `compute_result_limit` |
-| mémoire des groupes et valeurs distinctes | ≈ 512 MiB estimés | `compute_memory_limit` |
-| fils d'un appel | 2 (`FUNRUN_COMPUTE_THREADS`), un appel à la fois par compte | — |
+| temps service par compte et par jour UTC | 1 h (`FUNRUN_COMPUTE_DAILY_S`) ; chaque exécution en cours en réserve sa part (au plus 5 min), les suivantes ont le reste | `compute_limit` |
+| lignes d'un résultat | 100 000 (2 000 000 avec `output`), vérifiées avant de construire les lignes | `compute_result_limit` |
+| mémoire d'un appel (heures en lecture, groupes, valeurs distinctes, lignes du résultat) | ≈ 768 MiB estimés (`COMPUTE_MEMORY_BYTES`) | `compute_memory_limit` |
+| fils d'un appel | 2 (`FUNRUN_COMPUTE_THREADS`), un appel à la fois par processus sandbox du compte | — |
+
+**Mémoire.** L'estimation compte les tables et vecteurs à leur capacité
+réelle (seaux de hashbrown, accumulateurs de 64 octets), avec un facteur de
+croissance de 1,25, 160 MiB par fil qui lit une heure scellée depuis ses
+blocs (sans fichier pré-décodé), les heures lues en avance et les lignes et
+textes du résultat avant de les construire. Mesurée sur une vraie journée
+(22 M trades, depuis les blocs) : elle reste au-dessus de la mémoire résidente
+qu'elle cause (RSS moins ≈ 150 MiB du processus), à 20 % près en général
+(`docs/research/compute-memory.md`). Une journée groupée par `[trader,
+token]` (4,2 M groupes, ≈ 2,3 GiB réels) est refusée.
+
+**Tour de calcul.** Un appel attend le précédent du même processus sandbox
+par pas de 5 ms en regardant si son exécution est arrêtée (durée, annulation) :
+elle s'arrête alors aussitôt, sans attendre la fin de l'autre appel. Le temps
+service d'un appel est envoyé à l'orchestrateur chaque seconde : il est
+compté dans la journée même si le processus meurt pendant l'appel.
 
 Le résultat compte dans les octets lus (256 MiB) sauf s'il va au stockage.
 Un appel s'arrête avec son exécution (durée, annulation, arrêt) entre deux
@@ -837,7 +863,12 @@ besoin le joignent à la lecture, par la ligne dans le bloc, s'il est à jour
 du service pour ce plan (`POST /v1/functions/compute`, même moteur, dans le
 temps d'une requête : découper les longues fenêtres ; les fenêtres relatives
 sont résolues à l'export) ; `zyrk dev` répond `ctx.compute` avec (même plan,
-même JSON ; sinon `local_data_missing` avec la commande).
+même JSON ; sinon `local_data_missing` avec la commande). La requête compte
+dans le budget quotidien de `ctx.compute` du compte (moins ce que ses
+exécutions en cours réservent) et dans celui de l'export ; une à la fois par
+compte (`export_busy`), et une seule à la fois dans tout l'orchestrateur par
+défaut (`FUNRUN_EXPORT_COMPUTE_GLOBAL`, 768 MiB estimés chacune) ; à son
+échéance : `history_timeout`, le travail fait étant compté quand même.
 
 ## Aides de lecture
 

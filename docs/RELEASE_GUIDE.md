@@ -392,6 +392,42 @@ docker compose version                          # 2.26 ou plus
 `thp2-order` n'affichent que le **nom d'hôte**, jamais l'adresse complète :
 cette PR #42 bloque les clés d'API dans les journaux.
 
+### A7b. Le nouveau service `thp2-derived` — un dossier à créer — [agent, avec ton accord] (droit Docker requis)
+
+Colonnes pré-décodées de `ctx.compute` (`derived/<heure>/cols.t2`), écrites
+par leur propre service du compose `rust`, monté comme `thp2-order` (magasin
+en lecture seule, seul `thp2/derived` en écriture). Détails :
+[DEPLOY.md](DEPLOY.md#colonnes-pré-décodées-derived).
+
+1. **Créer le dossier, en utilisateur 10001** (Docker refuse un `subpath`
+   absent, et un dossier créé par root ne serait pas écrivable par le
+   service) :
+   `docker run --rm -u 10001:10001 -v 6u5xevgcihosduqswjogl2jl_thp2-data:/data alpine mkdir -p /data/thp2/derived`,
+   puis `ls -ld /data/thp2/derived` (propriétaire 10001).
+2. Le script de vérification (A6) liste aussi `thp2-derived` : le
+   réinstaller avant le merge.
+3. **Ordre** : le collecteur de cette version d'abord (même compose). **Ne
+   plus jamais revenir à un collecteur plus ancien** sans vider
+   `derived/` avant (voir DEPLOY.md).
+4. **Rattrapage** : automatique, les heures récentes d'abord, ≈ 25 min de
+   CPU pour 30 jours (≈ 50 min pour 60), ≈ 2 Go lus par jour d'heures,
+   ≈ 12,5 Go écrits à 30 jours. **Si `upgrade-hours` (P2) n'est pas encore
+   fait, arrêter `thp2-derived` dans Coolify (*Stop*) jusqu'à la fin de P2**,
+   puis le démarrer : sinon chaque heure est construite deux fois.
+
+- **Vérifier** : journaux de `thp2-derived` (`derived` par heure écrite,
+  `derived_fill` par passe) ; `run thp2-derived status /data/thp2` donne
+  `current` qui monte jusqu'au nombre d'heures.
+- **Si un fichier est abîmé** : rien à faire (refait par `fill`, journal
+  `derived_rebuild` ; les lecteurs lisent les blocs en attendant).
+
+**Nouveaux réglages funrun** (facultatifs) : `FUNRUN_EXEC_COMPUTE_MS`
+(300000, temps service `ctx.compute` d'une exécution),
+`FUNRUN_COMPUTE_DAILY_S` (3600, par compte et par jour),
+`FUNRUN_EXPORT_COMPUTE_GLOBAL` (1, `POST /v1/compute` en même temps dans
+l'orchestrateur, ≈ 768 MiB estimés chacun : hors de la règle mémoire de
+funrun ; passer `FUNRUN_MEM_LIMIT` à `10g` pour l'y faire entrer).
+
 ### A8. Recoller les composes dans Coolify — [toi]
 
 Coolify ne lit pas les composes du dépôt : il faut les recopier à la main.
@@ -403,8 +439,8 @@ Coolify ne lit pas les composes du dépôt : il faut les recopier à la main.
    *Deploy*.
 
 - **Durée** : 5 min.
-- **Vérifier** : la ressource rust montre trois services : `thp2-live`,
-  `token-api`, `thp2-order`.
+- **Vérifier** : la ressource rust montre quatre services : `thp2-live`,
+  `token-api`, `thp2-order`, `thp2-derived`.
 - **Si tu as cliqué *Deploy* par erreur** : rien de grave, l'ancienne image
   tourne ; `thp2-order` peut redémarrer en boucle jusqu'au déploiement de la
   nouvelle image.
