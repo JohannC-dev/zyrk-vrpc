@@ -48,7 +48,11 @@ Les créations de tokens ne sont pas des opérations : l'API HTTP ne les rend
 pas (l'achat initial du créateur, lui, est un achat). Les fonctions les lisent
 avec `walletTrades(wallet, { withEvents: true })` (voir
 [FUNCTIONS.md](FUNCTIONS.md)). Les opérations d'un token coté hors SOL (USDC
-ou un autre token) sont rendues comme les autres, à `quote.decimals`.
+ou un autre token) sont rendues comme les autres, à `quote.decimals`. Les
+opérations d'un token sont celles de ce mint seulement (ses propres pools) :
+les trades des tokens cotés dans ce token sont dans leurs propres lectures,
+et `GET /v1/volume/search?quote=<mint>` les liste. Une devise qui ne s'échange
+ni sur pump.fun ni sur PumpSwap n'a aucune opération.
 
 ## Recherche de tokens par volume
 

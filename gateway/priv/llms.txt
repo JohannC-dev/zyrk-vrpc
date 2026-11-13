@@ -199,11 +199,20 @@ measurements | webhook …` (`zyrk <command> --help`). Client in code:
   `market.event` 5 (create), its `trader` -1 and `market.signer` the wallet,
   with or without an initial buy. The initial buy is the buy row of the same
   `line` (flag `creatorInitialBuy`). Without `withEvents` only that buy is
-  there (about 15 % of tokens are created without one), and `side: "buy"`
-  leaves the creation rows out.
+  there (about 15 % of tokens are created without one, and most tokens
+  quoted in another token: 58 %), and `side: "buy"` leaves the creation rows
+  out.
 - **Any quote.** Tokens quoted in USDC or in another token (about a fifth of
   the tokens traded in an hour) read like SOL-quoted ones: their trades
   carry `quoteMint` and `quoteDecimals` (the quote's decimals).
+- **Reading a quote.** A token read returns the rows of that mint only: its
+  own trades (in its own pools and their quote) and its events. Trades of
+  tokens priced in it are in the reads of those tokens;
+  `ctx.data.volumeSearch({since, until, quote: mint})` lists them with their
+  volume in that quote. Only pump.fun and PumpSwap are covered: a quote that
+  trades on neither (tokenized stocks, most tokens launched elsewhere: a
+  quarter to 40 % of the quotes seen in an hour) has no rows, its read is
+  empty.
 - `ctx.data.tokenTotals(mint, {quote?})`: the token's volume since creation
   in the quote: `{mint, quoteMint, quoteDecimals, quotes, cumulativeRaw,
   buyRaw, sellRaw, buys, sells, known, asOfMs, scope, coverage, partial,
