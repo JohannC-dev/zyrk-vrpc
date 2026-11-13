@@ -866,7 +866,23 @@ fn now_ms() -> i64 {
 /// granted already). The orchestrator reserves it only now
 /// (`HostOp::ComputeAllowance`), so executions that never compute hold
 /// none. Not counted as a context operation.
-fn compute_ask(scope: &mut v8::PinScope, _args: v8::FunctionCallbackArguments, mut rv: Rv) {
+fn compute_ask(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    // The plan is checked before any share is asked: an invalid plan
+    // reserves nothing (and says `invalid_plan`, not `compute_limit`).
+    if let Some(text) = string_arg(scope, args.get(0)) {
+        let checked = serde_json::from_str::<serde_json::Value>(&text)
+            .map_err(|e| (codes::INVALID_PLAN, format!("The plan is not JSON: {e}")))
+            .and_then(|value| {
+                funrun_proto::compute::parse(&value, now_ms())
+                    .map(|_| ())
+                    .map_err(|e| (e.code, e.message))
+            });
+        if let Err((code, message)) = checked {
+            let p = rejected(scope, code, &message);
+            rv.set(p);
+            return;
+        }
+    }
     let slot = state(scope);
     let mut s = slot.borrow_mut();
     if s.mode == Mode::Load {

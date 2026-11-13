@@ -494,7 +494,7 @@
     }
     // The execution's share of the account's daily budget, reserved at its
     // first call (not at its start).
-    await N.computeAsk();
+    await N.computeAsk(text);
     if (output === undefined) return N.compute(text, false);
     const r = N.compute(text, true);
     let w;

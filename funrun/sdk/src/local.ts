@@ -1117,6 +1117,9 @@ export class LocalRunner {
           `No exported info for ${mint} (exports by older versions saved only its totals): zyrk export --totals ${mint}`,
         );
       },
+      // The service reserves the execution's share of the daily budget at
+      // the first ctx.compute; local runs have no daily budget.
+      computeAsk: () => realm.Promise.resolve(),
       compute: (text: unknown, toStorage: unknown) => {
         readAllowed();
         e.usage.readCalls++;

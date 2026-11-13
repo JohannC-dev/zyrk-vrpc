@@ -169,6 +169,11 @@ fn compute_time_is_asked_for_at_the_first_call() {
         "p",
         &program(
             r#"none: async (ctx) => { await ctx.state.get("k"); return 1; },
+            bad: async (ctx) => {
+                try { await ctx.compute({ range: { last: "15m" }, measures: { n: { nope: true } } }); }
+                catch (e) { return e.code; }
+                return "ran";
+            },
             twice: async (ctx, a) => {
                 const plan = { range: { since: a.since, until: a.until }, allowPartial: true, measures: { n: { count: true } } };
                 const out = [];
@@ -190,6 +195,10 @@ fn compute_time_is_asked_for_at_the_first_call() {
     assert_eq!(r.ok(), &json!(1));
     assert_eq!(asks(&r), 0, "no compute, no reservation");
     assert_eq!(r.usage.host_ops, 1);
+    // An invalid plan says so and reserves nothing.
+    let r = fake.run("p", "bad", json!({}));
+    assert_eq!(r.ok(), &json!("invalid_plan"));
+    assert_eq!(asks(&r), 0, "an invalid plan asks for no share");
     let args = json!({"since": H0 * H, "until": (H0 + 2) * H});
     let r = fake.run("p", "twice", args.clone());
     let v = r.ok().as_array().unwrap().clone();
