@@ -950,8 +950,8 @@ lignes identiques à la référence) : 24 s de temps service, 19 s de durée
 murale ; 3,7 s sur 3 heures. L'évaluation des ancres se fait dans un seul
 fil (le fil de fusion) : c'est le poste le plus cher de ces plans, et ce qui
 borne leur fenêtre en pratique (la durée murale d'un appel est rendue aux
-60 s de l'exécution, au plus 2 min par appel ; le temps service compte dans
-les 5 min d'une exécution).
+60 s de l'exécution en entier ; le temps service compte dans les 5 min d'une
+exécution).
 
 **Drapeaux.** `marketFlags` = `market.flags` d'une lecture (`MarketFlag`),
 `chainBreak` et `chainUnchecked` compris, tels qu'une lecture sans
@@ -1072,12 +1072,16 @@ service d'un appel est envoyé à l'orchestrateur chaque seconde : il est
 compté dans la journée même si le processus meurt pendant l'appel.
 
 **Durée murale.** La durée d'un appel et son attente du tour sont rendues aux
-60 s de l'exécution, comme les attentes de lecture : au plus 2 min chacune, au
-plus 14 min en tout avec les lectures (une exécution dure 15 min au plus). Une
-exécution qui attend derrière le long calcul d'une autre ne s'arrête donc pas
-en `wall_limit` pendant qu'elle attend. Un seul appel de plus de 3 min environ
-(2 min rendues plus les 60 s) s'arrête en revanche en `wall_limit`, même s'il
-reste du temps service : découper la période en plusieurs appels.
+60 s de l'exécution **en entier** (pas plafonnées à 2 min comme un appel de
+lecture : `ReadClock::measure_whole`), au plus 14 min en tout avec les
+lectures (une exécution dure 15 min au plus). La limite d'un appel est son
+temps service (5 min par exécution). Une attente du tour qui épuiserait ces
+14 min s'arrête avec `compute_limit`, `retryAfterMs` 5000 et un message qui
+le dit (lancer moins de calculs à la fois : un appel groupé par wallet plutôt
+qu'une exécution par wallet, ou une exécution après l'autre), au lieu d'un
+`wall_limit` trompeur. Constaté le 13/11 en prod : 16 exécutions lancées
+ensemble, chacune un `ctx.compute` de 30 jours ; 11 ont fini en
+`wall_limit` à 180 s (60 s + 2 min rendues) en attendant leur tour.
 
 **Demandes de temps refusées.** Refusée (budget du jour pris ou réservé par les
 autres exécutions du compte), la part n'est pas redemandée avant

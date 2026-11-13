@@ -87,6 +87,8 @@ struct Elapsed {
     done_ns: AtomicU64,
     /// Clock at the start of the span in progress, 0 when none.
     started_ns: AtomicU64,
+    /// The span in progress is counted whole (not up to `span_cap_ns`).
+    whole: std::sync::atomic::AtomicBool,
 }
 
 impl Elapsed {
@@ -96,19 +98,27 @@ impl Elapsed {
             span_cap_ns,
             done_ns: AtomicU64::new(0),
             started_ns: AtomicU64::new(0),
+            whole: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
-    fn start(&self) -> u64 {
+    fn cap(&self) -> u64 {
+        if self.whole.load(Ordering::SeqCst) {
+            u64::MAX
+        } else {
+            self.span_cap_ns
+        }
+    }
+
+    fn start(&self, whole: bool) -> u64 {
         let start = clock_ns(self.clock).max(1);
+        self.whole.store(whole, Ordering::SeqCst);
         self.started_ns.store(start, Ordering::SeqCst);
         start
     }
 
     fn end(&self, start: u64) {
-        let spent = clock_ns(self.clock)
-            .saturating_sub(start)
-            .min(self.span_cap_ns);
+        let spent = clock_ns(self.clock).saturating_sub(start).min(self.cap());
         self.done_ns.fetch_add(spent, Ordering::SeqCst);
         self.started_ns.store(0, Ordering::SeqCst);
     }
@@ -123,9 +133,7 @@ impl Elapsed {
         if self.started_ns.load(Ordering::SeqCst) != started {
             return self.done_ns.load(Ordering::SeqCst);
         }
-        done + clock_ns(self.clock)
-            .saturating_sub(started)
-            .min(self.span_cap_ns)
+        done + clock_ns(self.clock).saturating_sub(started).min(self.cap())
     }
 }
 
@@ -147,8 +155,19 @@ impl ReadClock {
     /// Runs `read` (on the thread of [`Self::new`]) and accounts its CPU
     /// and wall time.
     pub fn measure<T>(&self, read: impl FnOnce() -> T) -> T {
-        let wall = self.wall.start();
-        let cpu = self.cpu.start();
+        self.measure_span(false, read)
+    }
+
+    /// [`Self::measure`], its wall time counted whole, not up to
+    /// `read_call_wait_ms`: a `ctx.compute` call and the wait for its turn
+    /// (service time, bounded by the compute limits and `read_wait_ms`).
+    pub fn measure_whole<T>(&self, read: impl FnOnce() -> T) -> T {
+        self.measure_span(true, read)
+    }
+
+    fn measure_span<T>(&self, whole: bool, read: impl FnOnce() -> T) -> T {
+        let wall = self.wall.start(whole);
+        let cpu = self.cpu.start(whole);
         let result = read();
         self.cpu.end(cpu);
         self.wall.end(wall);
@@ -327,6 +346,11 @@ impl Running {
     /// `read_wait_ms`.
     pub fn read_wait_ns(&self) -> u64 {
         self.reads.wall_ns().min(self.read_wait_limit_ns)
+    }
+
+    /// Read wait that can still be given back to the wall limit.
+    pub fn read_wait_left_ns(&self) -> u64 {
+        self.read_wait_limit_ns.saturating_sub(self.reads.wall_ns())
     }
 
     /// The read wait the orchestrator knows about.
@@ -519,5 +543,28 @@ impl Watchdog {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Registry> {
         self.registry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReadClock;
+    use std::time::Duration;
+
+    /// A read counts its wall time up to `read_call_wait_ms`; a compute call
+    /// (and the wait for its turn) counts it whole.
+    #[test]
+    fn compute_spans_count_their_wall_time_whole() {
+        let c = ReadClock::with_call_wall_cap(20);
+        c.measure(|| std::thread::sleep(Duration::from_millis(60)));
+        let capped = c.wall_ns();
+        assert!(capped <= 20_000_000, "{capped}");
+        c.measure_whole(|| std::thread::sleep(Duration::from_millis(60)));
+        let whole = c.wall_ns() - capped;
+        assert!(whole >= 60_000_000, "{whole}");
+        // The next read is capped again.
+        let before = c.wall_ns();
+        c.measure(|| std::thread::sleep(Duration::from_millis(60)));
+        assert!(c.wall_ns() - before <= 20_000_000);
     }
 }

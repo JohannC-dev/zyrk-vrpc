@@ -928,17 +928,32 @@ pub struct Output {
 /// orchestrator kills the whole process.
 static COMPUTE_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The compute turn, or `None` once `stopped` says so.
-fn compute_turn(stopped: &dyn Fn() -> bool) -> Option<std::sync::MutexGuard<'static, ()>> {
+/// Why a wait for the compute turn ended without it.
+#[derive(Debug, PartialEq)]
+enum NoTurn {
+    /// The execution was stopped.
+    Stopped,
+    /// The execution has no wait left to give back to its wall limit.
+    Busy,
+}
+
+/// The compute turn, unless `stopped` or `no_wait_left` says so first.
+fn compute_turn(
+    stopped: &dyn Fn() -> bool,
+    no_wait_left: &dyn Fn() -> bool,
+) -> Result<std::sync::MutexGuard<'static, ()>, NoTurn> {
     use std::sync::TryLockError;
     loop {
         match COMPUTE_TURN.try_lock() {
-            Ok(g) => return Some(g),
-            Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Ok(g) => return Ok(g),
+            Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
             Err(TryLockError::WouldBlock) => {}
         }
         if stopped() {
-            return None;
+            return Err(NoTurn::Stopped);
+        }
+        if no_wait_left() {
+            return Err(NoTurn::Busy);
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -1177,18 +1192,34 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
     };
     // No guest code runs while the state is not borrowed either: the call
     // blocks this isolate's thread, its workers do the work. The wait for
-    // the turn is time spent serving another execution: given back to the
-    // wall limit like a read wait (its own call, `read_call_wait_ms` at
-    // most, within `read_wait_ms`), reported to the orchestrator by the
-    // same `ReadWait` frames so that both deadlines move together.
-    let Some(turn) = reads.measure(|| compute_turn(&cancelled)) else {
-        throw(
-            scope,
-            codes::CANCELLED,
-            "The execution was stopped while its ctx.compute call waited for its turn",
-            None,
-        );
-        return;
+    // the turn (time spent serving another execution of the account) and
+    // the call itself are service time, not the program's: given back to
+    // the wall limit whole (not up to `read_call_wait_ms`), within the
+    // execution's `read_wait_ms`, reported to the orchestrator by the same
+    // `ReadWait` frames so that both deadlines move together. A wait that
+    // would use up the rest of `read_wait_ms` ends with a clear error
+    // instead of a `wall_limit`.
+    let no_wait_left = || running.as_ref().is_some_and(|r| r.read_wait_left_ns() == 0);
+    let turn = match reads.measure_whole(|| compute_turn(&cancelled, &no_wait_left)) {
+        Ok(turn) => turn,
+        Err(NoTurn::Stopped) => {
+            throw(
+                scope,
+                codes::CANCELLED,
+                "The execution was stopped while its ctx.compute call waited for its turn",
+                None,
+            );
+            return;
+        }
+        Err(NoTurn::Busy) => {
+            throw(
+                scope,
+                codes::COMPUTE_LIMIT,
+                "This ctx.compute call waited for its turn as long as an execution may wait: an account runs one ctx.compute call at a time and its other executions held it. Run fewer compute calls at once (e.g. one call for many wallets, or one execution after another) and retry",
+                Some(5_000),
+            );
+            return;
+        }
     };
     let done = std::sync::atomic::AtomicBool::new(false);
     let result = std::thread::scope(|threads| {
@@ -1217,7 +1248,7 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
                 }
             }
         });
-        let r = reads.measure(|| reader.compute(&plans, &control));
+        let r = reads.measure_whole(|| reader.compute(&plans, &control));
         done.store(true, Ordering::Relaxed);
         r
     });
@@ -1652,13 +1683,19 @@ mod tests {
         let stop = AtomicBool::new(false);
         let t = std::time::Instant::now();
         std::thread::scope(|s| {
-            let waiter = s.spawn(|| compute_turn(&|| stop.load(Ordering::Relaxed)).is_some());
+            let waiter =
+                s.spawn(|| compute_turn(&|| stop.load(Ordering::Relaxed), &|| false).err());
             std::thread::sleep(std::time::Duration::from_millis(50));
             stop.store(true, Ordering::Relaxed);
-            assert!(!waiter.join().unwrap());
+            assert_eq!(waiter.join().unwrap(), Some(super::NoTurn::Stopped));
         });
         assert!(t.elapsed() < std::time::Duration::from_millis(500));
+        // No wait left: busy, at once.
+        assert_eq!(
+            compute_turn(&|| false, &|| true).err(),
+            Some(super::NoTurn::Busy)
+        );
         drop(held);
-        assert!(compute_turn(&|| false).is_some());
+        assert!(compute_turn(&|| false, &|| true).is_ok());
     }
 }

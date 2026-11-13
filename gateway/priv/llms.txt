@@ -317,8 +317,9 @@ may tune them. The values are exported by `@johannc-dev/zyrk/limits`.
 and `ctx.compute` (its call and its wait for its turn) is given back to the
 60 s wall limit (in steps of about 0.2 s). Your code, `ctx.jobs.wait`, the
 other `ctx` calls (not `ctx.compute`) and `ctx.storage` still count. One
-read call gives back at most 2 minutes (a read that hangs ends up counting),
-and at most 14 minutes in all: an execution lasts 15 minutes at most, then
+read call gives back at most 2 minutes (a read that hangs ends up counting);
+a `ctx.compute` call and its wait for its turn are given back whole; at most
+14 minutes in all: an execution lasts 15 minutes at most, then
 `wall_limit`, or `execution_timeout` when the service stops it itself (also
 kind `limit`, not retried). `ctx.jobs.wait` returns at the latest at the
 limit known when it was called (reads made while it waits do not extend it);
@@ -900,13 +901,15 @@ counted apart (`computeMs` in `GET measurements`).
   or filter more): a day grouped by `[trader, token]` (4 M groups) does not
   fit. The result's size counts in the history read limit (256 MiB) unless
   written to storage.
-- The calls of one sandbox process (your account's executions there) run one
-  at a time, on a few cores. The wall time of a call, and the time it waits
-  for its turn behind another call, are given back to the 60 s wall limit
-  like history read waits: at most 2 minutes each, at most 14 minutes in all
-  with the read waits. So one call longer than about 3 minutes (2 given back
-  plus the 60 s) stops in `wall_limit` even with service time left: split
-  the range into several calls.
+- Your account runs **one `ctx.compute` call at a time**, on a few cores:
+  calls of executions running at once wait for their turn. The wall time of
+  a call and of its wait for its turn do not count in the 60 s wall limit
+  (given back whole, within the execution's 14 minutes of waits, shared
+  with the history read waits); the call's own limit is its 5 minutes of
+  service time. A wait for the turn that would use up those 14 minutes ends
+  with `compute_limit`, `retryAfterMs` 5000 and a message that says so:
+  start fewer compute calls at once (one call grouped by wallet rather than
+  one execution per wallet, or one execution after another).
 - A call is stopped with its execution (wall time, cancellation). All these
   can be caught.
 - About 3 s of the service's time per day of every token (a whole day of
