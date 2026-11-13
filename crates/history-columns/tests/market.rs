@@ -1402,3 +1402,95 @@ fn rows_without_quote_decimals_read_at_the_quote_table_decimals() -> Result<()> 
     assert_eq!((o.len(), skipped), (0, 1));
     Ok(())
 }
+
+/// The sequence of [`multi_operation_rows_of_inverted_pools_chain`], the
+/// reserves of its last row moved by `token`/`sol` raw units.
+fn inverted_multi_rows(token: i64, sol: i64) -> (String, Vec<Value>) {
+    let b = bot();
+    let pool = address("amm", 11);
+    let m = address("mint", 11);
+    let extra = json!({"mint": m, "poolCreatedBy": "custom", "poolFeeRate": n("0.003"),
+        "solRouteFeeRate": n("0.003"), "virtualTokensInPool": n("-1.5")});
+    let tok = |r: u64| format!("{}.{:06}", r / 1_000_000, r % 1_000_000);
+    let sol_s = |r: u64| format!("{}.{:09}", r / 1_000_000_000, r % 1_000_000_000);
+    let moved = |r: u64, by: i64| (r as i64 + by) as u64;
+    let rows = vec![
+        row(
+            H0,
+            80,
+            "buy",
+            "pump-amm",
+            &pool,
+            &[("buy", &b, &tok(2_313_715_623_095), &sol_s(1_187_110_519))],
+            (&tok(185_902_090_686_026), &sol_s(96_568_895_975)),
+            extra.clone(),
+        ),
+        row(
+            H0,
+            81,
+            "buy",
+            "pump-amm",
+            &pool,
+            &[
+                ("buy", &b, &tok(9_397_304_660_155), &sol_s(5_141_263_412)),
+                ("sell", &b, &tok(9_195_023_329_107), &sol_s(5_021_120_323)),
+            ],
+            (&tok(185_729_086_905_687), &sol_s(96_689_039_064)),
+            extra.clone(),
+        ),
+        row(
+            H0,
+            82,
+            "buy",
+            "pump-amm",
+            &pool,
+            &[
+                ("buy", &b, &tok(7_498_863_526_259), &sol_s(4_068_202_031)),
+                ("sell", &b, &tok(7_402_644_325_182), &sol_s(4_006_138_961)),
+            ],
+            (
+                &tok(moved(185_647_031_103_042, token)),
+                &sol_s(moved(96_751_102_134, sol)),
+            ),
+            extra,
+        ),
+    ];
+    (m, rows)
+}
+
+/// The fee values `chain()` accepts on inverted multi-operation rows hide
+/// no real jump: a token reserve off by more than any fee is still
+/// `CHAIN_BREAK`; a SOL reserve off by a few thousand lamports (far below
+/// the 0.3 % fee tolerance of normal pools) is `QUOTE_CHAIN_BREAK`, as the
+/// SOL side of an inverted pool takes no fee.
+#[test]
+fn real_jumps_of_inverted_multi_operation_rows_still_show() -> Result<()> {
+    let flags_of_82 = |token: i64, sol: i64| -> Result<Vec<u16>> {
+        let (m, rows) = inverted_multi_rows(token, sol);
+        let hours: BTreeMap<i64, Vec<Value>> = [(H0, rows)].into();
+        let built = build(&hours, 7, 64)?;
+        let reader = ColumnsReader::open(built.dir.path(), Live::Off)?;
+        let got = market_rows(&read(&reader, req(Scope::Token(m), true, false)));
+        Ok(got
+            .iter()
+            .filter(|r| r["line"] == 82)
+            .map(|r| r["flags"].as_u64().unwrap() as u16)
+            .collect())
+    };
+    let token = mf::CHAIN_BREAK | mf::CHAIN_UNCHECKED;
+    let quote = mf::QUOTE_CHAIN_BREAK | mf::QUOTE_CHAIN_UNCHECKED;
+    // Unchanged: chains on both sides.
+    for f in flags_of_82(0, 0)? {
+        assert_eq!(f & (token | quote), 0);
+    }
+    // 50 000 tokens (raw 6 decimals) more than the provider's: no fee value
+    // of the row explains it.
+    for f in flags_of_82(50_000_000_000, 0)? {
+        assert_eq!(f & token, mf::CHAIN_BREAK);
+    }
+    // 5 000 lamports more on the SOL side only.
+    for f in flags_of_82(0, 5_000)? {
+        assert_eq!(f & (token | quote), mf::QUOTE_CHAIN_BREAK);
+    }
+    Ok(())
+}

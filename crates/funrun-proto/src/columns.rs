@@ -335,8 +335,10 @@ pub mod market_flags {
     /// amounts, does not give this trade's **token** reserve (token reads
     /// only; the quote reserve is [`QUOTE_CHAIN_BREAK`]'s).
     pub const CHAIN_BREAK: u16 = 8;
-    /// No earlier trade of this pool in the batch to check against (first of
-    /// the pool in the hour, or a wallet read).
+    /// No token reserve check: no earlier trade of this pool in the batch to
+    /// check against (first of the pool in the hour, or a wallet read), an
+    /// earlier inverted-pool row without fee rate, or an inverted-pool row of
+    /// so many operations that its possible fees make more than 256 sums.
     pub const CHAIN_UNCHECKED: u16 = 16;
     /// The creator's initial buy, made by the `create` of the token.
     pub const CREATOR_INITIAL_BUY: u16 = 32;
@@ -369,8 +371,11 @@ pub mod market_flags {
     /// `virtualQuoteInPool`, which is the value before the trade) differs
     /// from the previous row's plus that row's quote flow by more than that
     /// row's possible fees (`quote_raw × max(pool fee, route fee)`, rounded
-    /// up, + 2). Pump.fun curve: `quote_reserve` differs from the previous
-    /// row's plus this row's quote flow.
+    /// up, + 2), plus this row's own fees but its last trade's on a
+    /// multi-operation row, plus the float rounding of reserves above 2^53.
+    /// Inverted pools take no fee on the SOL side: no fee tolerance. Pump.fun
+    /// curve: `quote_reserve` differs from the previous row's plus this
+    /// row's quote flow.
     pub const QUOTE_CHAIN_BREAK: u16 = 4096;
     /// No quote reserve check: every row with [`CHAIN_UNCHECKED`], and rows
     /// whose virtual quote reserve is given on one side of the pair only, or

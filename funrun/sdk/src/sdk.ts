@@ -383,7 +383,12 @@ export const MarketFlag = {
    * did not send) or the provider order differs from the chain order.
    */
   chainBreak: 8,
-  /** No earlier trade of this pool in the batch to check against. */
+  /**
+   * No token reserve check: no earlier trade of this pool in the batch (first
+   * of the pool in the hour, a wallet read), an earlier inverted-pool row
+   * without fee rate, or an inverted-pool row of so many operations that its
+   * possible fees make more than 256 sums.
+   */
   chainUnchecked: 16,
   /** The creator's initial buy, made by the `create` of the token. */
   creatorInitialBuy: 32,
@@ -423,7 +428,9 @@ export const MarketFlag = {
    * (`quoteReserve − quote flow of the row + virtualQuoteReserveSigned`)
    * differs from the previous row's plus that row's quote flow by more than
    * that row's possible fees (`quoteRaw × max(poolFeeBps, routeFeeBps) /
-   * 10 000`, rounded up, + 2). Pump.fun: `quoteReserve` differs from the
+   * 10 000`, rounded up, + 2, plus the row's own fees but its last trade's
+   * on a multi-operation row; none on inverted pools, whose SOL side takes no
+   * fee). Pump.fun: `quoteReserve` differs from the
    * previous row's plus this row's quote flow. Quote flow: buys and
    * liquidity added count `+quoteRaw`, sells and liquidity removed
    * `−quoteRaw`.

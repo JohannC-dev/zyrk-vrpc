@@ -850,12 +850,24 @@ fn quote_side(row: &[Entry]) -> Option<QuotePrev> {
                     Some((i128::from(e.quote_raw) * bps + 9_999) / 10_000)
                 })
                 .collect();
-            let fees = trade_fees.iter().copied().sum::<Option<i128>>();
-            let fees_but_last = trade_fees
+            // The SOL side of an inverted pool takes no fee (fees are taken
+            // in tokens there): no fee tolerance, so that a small missing
+            // SOL flow still shows.
+            let inverted = row
                 .iter()
-                .take(trade_fees.len().saturating_sub(1))
-                .copied()
-                .sum::<Option<i128>>();
+                .any(|e| e.market.as_ref().is_some_and(|m| m.inverted));
+            let (fees, fees_but_last) = if inverted {
+                (Some(0), Some(0))
+            } else {
+                (
+                    trade_fees.iter().copied().sum::<Option<i128>>(),
+                    trade_fees
+                        .iter()
+                        .take(trade_fees.len().saturating_sub(1))
+                        .copied()
+                        .sum::<Option<i128>>(),
+                )
+            };
             Some(QuotePrev {
                 protocol: 1,
                 effective: i128::from(q) - flow + i128::from(m.virtual_quote_signed.unwrap_or(0)),

@@ -624,7 +624,9 @@ réserve effective d'avant chaque ligne (voir plus haut) : elle doit valoir
 celle de la ligne précédente du pool plus son flux quote, à ses frais
 possibles près (`quoteRaw × max(poolFeeBps, routeFeeBps) / 10 000`, arrondi
 au-dessus, + 2 ; plus les frais des opérations de la ligne sauf la dernière
-pour une ligne à plusieurs opérations). Sur la courbe pump.fun, `quoteReserve`
+pour une ligne à plusieurs opérations ; aucune tolérance de frais sur un pool
+inversé, dont le côté SOL ne paie pas de frais : 0 % de sauts sur l'heure
+12 h). Sur la courbe pump.fun, `quoteReserve`
 doit valoir celle de la ligne précédente plus le flux quote de la ligne, sans
 tolérance (100 % des paires de l'heure 12 h). Flux quote : achat et liquidité
 ajoutée `+quoteRaw`, vente et liquidité retirée `−quoteRaw`. Même portée que
@@ -646,7 +648,7 @@ colonne ; à l'intérieur d'une colonne, aucun bit n'est partagé.
 | `market.flags` | `virtualReserves`   |      2 | les **deux** réserves virtuelles présentes (les fichiers exportés avant les bits 1024/2048 n'ont que celui-ci ; le SDK leur ajoute les deux bits, mais un pool à un seul côté n'y a aucun bit : `zyrk export` télécharge à nouveau ces heures, et un test local qui les lit avertit) |
 | `market.flags` | `multiOpRow`        |      4 | ligne à plusieurs opérations (achat + vente…) : réserves après **toute** la ligne          |
 | `market.flags` | `chainBreak`        |      8 | lecture de token : la ligne précédente du pool, plus ce trade, ne donne pas cette réserve **en tokens** (la réserve SOL : `quoteChainBreak`) |
-| `market.flags` | `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, lecture de wallet, événement, ligne après une ligne de pool inversé sans `poolFeeRate`) |
+| `market.flags` | `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, lecture de wallet, événement, ligne après une ligne de pool inversé sans `poolFeeRate`), ou ligne de pool inversé à tant d'opérations que ses frais possibles font plus de 256 sommes |
 | `market.flags` | `creatorInitialBuy` |     32 | achat initial du créateur, fait par la ligne `create` du token                             |
 | `market.flags` | `cashback`, `mayhem`| 64, 128 | `cashbackEnabled`, `mayhemMode` de la ligne                                               |
 | `market.flags` | `feeWithoutToken`   |    256 | distribution de frais **sans token** (frais créateur du coffre, `mint` vide) ; aucune lecture ne rend ces lignes aujourd'hui : bit réservé à une lecture des destinataires de frais |

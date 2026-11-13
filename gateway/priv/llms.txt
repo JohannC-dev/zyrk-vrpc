@@ -521,7 +521,7 @@ feeWithoutToken 256, invertedPool 512: PumpSwap pool inverted on-chain, fees
 in tokens, a buy receives 0.30 % less than tokenRaw, virtualTokenReserve
 1024, virtualQuoteReserve 2048, quoteChainBreak 4096, quoteChainUnchecked
 8192), `event` (`MarketEvent`, 0 for a trade). Without `withMarket` none of
-these is read or sent.
+these is read or sent, unless named in `columns`.
 
 Signed virtual reserves: `virtualTokenReserveSigned`/`virtualQuoteReserveSigned`
 (BigInt64, `0n` when absent) hold the provider's value **with its sign**.
@@ -568,7 +568,9 @@ curve), signed values: a provider price, not the pool's price after the
 trade. The service publishes no computed effective reserve or pool price.
 
 Chain checks (token reads with every side only; other reads, and the first
-row of a pool in the batch, are `chainUnchecked` and `quoteChainUnchecked`):
+row of a pool in the batch, are `chainUnchecked` and `quoteChainUnchecked`;
+so is an inverted-pool row of so many operations that its possible fees make
+more than 256 combinations):
 - `chainBreak` checks the **token** reserve only: the previous row of the
   pool, minus tokens bought, plus tokens sold (and liquidity) does not give
   this row's. Inverted pools: the provider's reserve leaves out the token fee
@@ -579,7 +581,8 @@ row of a pool in the batch, are `chainUnchecked` and `quoteChainUnchecked`):
   before this row differs from the previous row's plus its quote flow by more
   than that row's possible fees (`quoteRaw * max(poolFeeBps, routeFeeBps) /
   10000`, rounded up, + 2; plus the row's own fees but its last trade's on a
-  multi-operation row). Pump.fun: `quoteReserve` differs from the previous
+  multi-operation row; no fee tolerance on inverted pools, whose SOL side
+  takes no fee). Pump.fun: `quoteReserve` differs from the previous
   row's plus this row's quote flow. Quote flow: buys and liquidity added
   `+quoteRaw`, sells and liquidity removed `-quoteRaw`. 24 h: 0.19 % of
   normal-pool rows (real jumps: `SweepPoolFee`/`BoostBuyAndBurn` the provider
