@@ -1338,14 +1338,12 @@ pub fn recompress(dir: &Path, a: &Args) -> Result<()> {
 /// Temporary names in an hour directory, left by an interrupted recompression,
 /// seal or `build-wallet-files`, that do not end in `.tmp` (every `*.tmp`
 /// file is temporary: [`is_temp`]); never the name of a live file.
-const STALE_TEMPS: [&str; 6] = [
+const STALE_TEMPS: [&str; 5] = [
     "wallets.prev.t2",
     "wallets.recompress.t2",
     "wallets.upgrade.t2",
     "wallets.build.t2",
     "wallets.verify.t2",
-    // `thp2-derived` building an hour's pre-decoded columns.
-    "cols.build.t2",
 ];
 /// A temporary file of an hour directory: `*.tmp` (`order.t2.tmp`,
 /// `tx.t2.tmp`, `tokens.t2.tmp`, `wallets.*.tmp`, `blocks*.t2.tmp`, spills)
@@ -1725,83 +1723,6 @@ pub fn fill_hour_bounds(dir: &Path, a: &Args) -> Result<()> {
         "seconds": started.elapsed().as_secs_f64()})
     );
     Ok(())
-}
-
-/// The pre-decoded columns of sealed hours (`hours/<name>/cols.t2`, read by
-/// `ctx.compute`): a `thp2-derived fill DIR --max-hours 6` child process
-/// (a binary of `history-columns`, which holds the reader's row rules this
-/// file is derived with), started by the sealing loop when it has nothing
-/// to seal, at most every [`DerivedFill::EVERY`], never waited for. Newest
-/// hours first: the hour just sealed gets its file within a minute, then
-/// the backlog a few hours a pass. The child lowers its own CPU and I/O
-/// priority. Off with `HISTORY2_DERIVED=0`; the binary is
-/// `HISTORY2_DERIVED_BIN`, else `thp2-derived` next to this executable,
-/// else on the `PATH`. Readers read an hour from its blocks until its file
-/// is there: nothing waits for it.
-#[derive(Default)]
-pub struct DerivedFill {
-    child: Option<std::process::Child>,
-    last: Option<std::time::Instant>,
-    /// The binary could not be started: said once.
-    missing: bool,
-}
-impl DerivedFill {
-    pub const EVERY: std::time::Duration = std::time::Duration::from_secs(30);
-    pub fn enabled() -> bool {
-        std::env::var("HISTORY2_DERIVED").map_or(true, |v| v != "0")
-    }
-    fn binary() -> std::path::PathBuf {
-        if let Ok(b) = std::env::var("HISTORY2_DERIVED_BIN") {
-            return b.into();
-        }
-        if let Ok(exe) = std::env::current_exe()
-            && let Some(d) = exe.parent()
-            && d.join("thp2-derived").exists()
-        {
-            return d.join("thp2-derived");
-        }
-        "thp2-derived".into()
-    }
-    /// Starts a pass unless one runs or the last started less than
-    /// [`Self::EVERY`] ago; returns whether it did.
-    pub fn start(&mut self, dir: &Path) -> bool {
-        if let Some(c) = self.child.as_mut() {
-            match c.try_wait() {
-                Ok(None) => return false,
-                Ok(Some(st)) if !st.success() => {
-                    eprintln!("{}", json!({"derived_fill_exit": st.code()}));
-                }
-                _ => {}
-            }
-            self.child = None;
-        }
-        if self.missing || self.last.is_some_and(|t| t.elapsed() < Self::EVERY) {
-            return false;
-        }
-        self.last = Some(std::time::Instant::now());
-        let bin = Self::binary();
-        match std::process::Command::new(&bin)
-            .arg("fill")
-            .arg(dir)
-            .args(["--max-hours", "6"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-        {
-            Ok(c) => {
-                self.child = Some(c);
-                true
-            }
-            Err(e) => {
-                self.missing = true;
-                eprintln!(
-                    "{}",
-                    json!({"derived_fill_unavailable": bin.display().to_string(), "error": e.to_string()})
-                );
-                false
-            }
-        }
-    }
 }
 
 /// The collector's fill of the hours' row stats ([`fill_hour_bounds`]), on a

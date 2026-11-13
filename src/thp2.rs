@@ -35,7 +35,7 @@ pub const INDEX_VERSION: i64 = 2;
 pub const MIN_READ_VERSION: i64 = 1;
 pub const SCHEMA: &str = "PRAGMA journal_mode=DELETE; PRAGMA page_size=4096; PRAGMA user_version=2;
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE hours(hour INTEGER PRIMARY KEY, name TEXT NOT NULL, rows INTEGER NOT NULL, blocks INTEGER NOT NULL, data_bytes INTEGER NOT NULL, sig_bytes INTEGER NOT NULL, receipt TEXT NOT NULL, blocks_file TEXT NOT NULL DEFAULT 'blocks.t2', ts_min INTEGER, ts_max INTEGER, norm_skips INTEGER, seal_id BLOB);
+CREATE TABLE hours(hour INTEGER PRIMARY KEY, name TEXT NOT NULL, rows INTEGER NOT NULL, blocks INTEGER NOT NULL, data_bytes INTEGER NOT NULL, sig_bytes INTEGER NOT NULL, receipt TEXT NOT NULL, blocks_file TEXT NOT NULL DEFAULT 'blocks.t2', ts_min INTEGER, ts_max INTEGER, norm_skips INTEGER, content_hash BLOB);
 CREATE TABLE blocks(hour INTEGER NOT NULL, id INTEGER NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL, rows INTEGER NOT NULL, row_start INTEGER NOT NULL, PRIMARY KEY(hour,id)) WITHOUT ROWID;
 CREATE TABLE keys(addr BLOB PRIMARY KEY, id INTEGER NOT NULL) WITHOUT ROWID;
 CREATE TABLE token_blocks(mint INTEGER NOT NULL, day INTEGER NOT NULL, hod INTEGER NOT NULL, blocks BLOB NOT NULL, PRIMARY KEY(mint,day,hod)) WITHOUT ROWID;
@@ -83,19 +83,45 @@ pub fn store_id(db: &Connection) -> Option<[u8; 16]> {
 /// unknown) in the same statement. Writers of an older version name only
 /// the first seven columns: their rows get NULL stats.
 ///
-/// `seal_id`: 16 random bytes drawn by every insertion of an hour's row (a
-/// seal, a re-seal after `remove-hours`, a repair, an archive import), kept
-/// by the rewrites that keep its rows (recompression, block cuts, dropped
-/// signatures). Files derived from an hour's rows (`cols.t2`, the
-/// pre-decoded columns of `history-columns`) record it: a new seal makes
-/// them stale even when its name, rows, blocks and receipt, hence its
-/// [`content_revision`], are the same. NULL for rows of older writers.
-pub const HOURS_INSERT: &str = "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt,ts_min,ts_max,norm_skips,seal_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,randomblob(16))";
-/// Files of an hour directory derived from its rows by `thp2-derived`
-/// (`history_columns::derived`): removed with the rows they were derived
-/// from (re-seal, repair) and with the hour's directory (`remove-hours`,
-/// retention).
-pub const DERIVED_FILES: [&str; 2] = ["cols.t2", "cols.build.t2"];
+/// `content_hash` (?11): SHA-256 of the hour's rows as stored, in stored
+/// order (each row's `sha256(JSON)` as the seal verifies it, block after
+/// block), computed by the seal ([`content_hash`]); kept by the rewrites
+/// that keep the rows (recompression, block cuts, dropped signatures). Files
+/// derived from an hour's rows (`derived/<name>/cols.t2`, the pre-decoded
+/// columns of `history-columns`) record it: they are stale once the hour's
+/// content changes, which [`content_revision`] alone does not tell (two seals
+/// with the same name, rows, blocks and receipt share it). NULL for rows of
+/// older writers.
+pub const HOURS_INSERT: &str = "INSERT INTO hours(hour,name,rows,blocks,data_bytes,sig_bytes,receipt,ts_min,ts_max,norm_skips,content_hash) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)";
+
+/// [`HOURS_INSERT`]'s `content_hash` of rows given in stored order by
+/// their `sha256(JSON)` (the seal's own check of each block row).
+#[derive(Default)]
+pub struct ContentHash(sha2::Sha256);
+impl ContentHash {
+    pub fn row(&mut self, row_sha256: &[u8; 32]) {
+        use sha2::Digest;
+        self.0.update(row_sha256);
+    }
+    pub fn finish(self, rows: u64) -> [u8; 32] {
+        use sha2::Digest;
+        let mut h = self.0;
+        h.update(rows.to_le_bytes());
+        h.finalize().into()
+    }
+}
+/// Directory of the files derived from the hours' rows by `thp2-derived`
+/// (`history_columns::derived`): `derived/<name>/`, written by its own
+/// service (the store read-only, this directory writable, as `order/`).
+pub const DERIVED_DIR: &str = "derived";
+
+/// Removes what `thp2-derived` derived from an hour's rows: every writer
+/// that replaces or removes the hour does (seal, repair, `remove-hours`,
+/// retention), as it removes `order.t2`. Readers also check the hour's
+/// `content_hash`, so a file written in between is never used.
+pub fn remove_derived(dir: &Path, name: &str) {
+    std::fs::remove_dir_all(dir.join(DERIVED_DIR).join(name)).ok();
+}
 /// Tables of index version 0 that `wallets.t2` replaces.
 pub const OLD_WALLET_TABLES: [&str; 4] = [
     "wallet_trades",
@@ -381,16 +407,16 @@ pub fn delete_token_rows(
 pub fn migrate_index(db: &Connection) -> Result<()> {
     migrate_version(db)?;
     crate::hour_bounds::ensure_columns(db)?;
-    ensure_seal_id(db)
+    ensure_content_hash(db)
 }
 
-/// Adds `hours.seal_id` ([`HOURS_INSERT`]) to an index without it (one
+/// Adds `hours.content_hash` ([`HOURS_INSERT`]) to an index without it (one
 /// short transaction, idempotent): additive and nullable, readers that do
 /// not know it never select it.
-pub fn ensure_seal_id(db: &Connection) -> Result<()> {
+pub fn ensure_content_hash(db: &Connection) -> Result<()> {
     let has = |db: &Connection| -> Result<bool> {
         Ok(db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hours') WHERE name='seal_id')",
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hours') WHERE name='content_hash')",
             [],
             |r| r.get(0),
         )?)
@@ -400,7 +426,7 @@ pub fn ensure_seal_id(db: &Connection) -> Result<()> {
     }
     let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
     if !has(&tx)? {
-        tx.execute_batch("ALTER TABLE hours ADD COLUMN seal_id BLOB")?;
+        tx.execute_batch("ALTER TABLE hours ADD COLUMN content_hash BLOB")?;
     }
     tx.commit()?;
     Ok(())

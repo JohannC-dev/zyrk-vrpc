@@ -380,6 +380,11 @@ export async function runFunction(
         throw new Error("no replay in the in-memory runner");
       },
     },
+    // Plans run in the service (or from `zyrk export --compute`): this
+    // in-memory context has none.
+    compute: (async () => {
+      throw Object.assign(new Error("ctx.compute is not simulated here"), { code: "local_data_missing" });
+    }) as Context["compute"],
     invoke: async (name, a) =>
       json(await program.functions[name]!(ctx, json(a))),
     log: async () => {},

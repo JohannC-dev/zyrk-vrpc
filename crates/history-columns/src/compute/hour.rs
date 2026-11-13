@@ -239,6 +239,20 @@ impl Piece {
         skipped: Vec<Option<i64>>,
         pos: &dyn Fn(u32) -> Option<u32>,
     ) -> anyhow::Result<()> {
+        let all: Vec<usize> = (0..b.len).collect();
+        self.push_rows(keys, mint, b, &all, skipped, pos)
+    }
+
+    /// [`Piece::push_batch`] of rows `rows` of the batch only.
+    pub fn push_rows(
+        &mut self,
+        keys: &mut Keys,
+        mint: u32,
+        b: &HourBatch,
+        rows: &[usize],
+        skipped: Vec<Option<i64>>,
+        pos: &dyn Fn(u32) -> Option<u32>,
+    ) -> anyhow::Result<()> {
         let bits = funrun_proto::compute::MARKET_FLAG_BITS as u16;
         let mut quote_ids = vec![NONE; b.addresses.len()];
         let ids = |a: usize, keys: &mut Keys, memo: &mut Vec<u32>| -> u32 {
@@ -249,7 +263,7 @@ impl Piece {
         };
         let mut trader_ids = vec![NONE; b.addresses.len()];
         let mut n = 0u32;
-        for i in 0..b.len {
+        for &i in rows {
             if b.side[i] > 1 {
                 continue;
             }
@@ -308,105 +322,6 @@ pub(crate) struct Create {
     pub creator: Option<u32>,
 }
 
-/// Removes, for tokens whose trades span several blocks, the trades whose
-/// `(line, op)` an earlier block already holds (a token read keeps the last
-/// one read, after sorting the hour: same rows). Pieces are in block order.
-/// Answers the trades removed.
-pub(crate) fn dedup_blocks(pieces: &mut [Piece]) -> u64 {
-    // Mints with runs in more than one piece.
-    let mut seen: FxMap<u32, u32> = FxMap::default();
-    let mut multi: FxSet<u32> = FxSet::default();
-    for (p, piece) in pieces.iter().enumerate() {
-        for r in &piece.runs {
-            match seen.get(&r.mint) {
-                Some(&q) if q != p as u32 => {
-                    multi.insert(r.mint);
-                }
-                None => {
-                    seen.insert(r.mint, p as u32);
-                }
-                _ => {}
-            }
-        }
-    }
-    if multi.is_empty() {
-        return 0;
-    }
-    // Last place of each (mint, line, op).
-    let mut last: FxMap<(u32, u32, u16), (u32, u32)> = FxMap::default();
-    for (p, piece) in pieces.iter().enumerate() {
-        let mut at = 0usize;
-        for r in &piece.runs {
-            if multi.contains(&r.mint) {
-                for i in at..at + r.n as usize {
-                    last.insert((r.mint, piece.line[i], piece.op[i]), (p as u32, i as u32));
-                }
-            }
-            at += r.n as usize;
-        }
-    }
-    let mut removed = 0u64;
-    for (p, piece) in pieces.iter_mut().enumerate() {
-        let mut keep = vec![true; piece.len()];
-        let mut any = false;
-        let mut at = 0usize;
-        for r in &piece.runs {
-            if multi.contains(&r.mint) {
-                for (i, k) in keep.iter_mut().enumerate().skip(at).take(r.n as usize) {
-                    if last[&(r.mint, piece.line[i], piece.op[i])] != (p as u32, i as u32) {
-                        *k = false;
-                        any = true;
-                    }
-                }
-            }
-            at += r.n as usize;
-        }
-        if !any {
-            continue;
-        }
-        let old = std::mem::replace(piece, Piece::new(piece.block));
-        let mut at = 0usize;
-        for r in old.runs {
-            let mut n = 0u32;
-            for i in at..at + r.n as usize {
-                if !keep[i] {
-                    removed += 1;
-                    continue;
-                }
-                piece.time.push(old.time[i]);
-                piece.side.push(old.side[i]);
-                piece.protocol.push(old.protocol[i]);
-                piece.quote.push(old.quote[i]);
-                piece.quote_raw.push(old.quote_raw[i]);
-                piece.token_raw.push(old.token_raw[i]);
-                piece.token_decimals.push(old.token_decimals[i]);
-                piece.quote_decimals.push(old.quote_decimals[i]);
-                piece.line.push(old.line[i]);
-                piece.op.push(old.op[i]);
-                piece.trader.push(old.trader[i]);
-                piece.market_flags.push(old.market_flags[i]);
-                piece.pos.push(old.pos[i]);
-                piece.slot.push(old.slot[i]);
-                if !old.order_flags.is_empty() {
-                    piece.order_flags.push(old.order_flags[i]);
-                    piece.order_tx.push(old.order_tx[i]);
-                    piece.order_event.push(old.order_event[i]);
-                }
-                n += 1;
-            }
-            at += r.n as usize;
-            if n > 0 || !r.skipped.is_empty() {
-                piece.runs.push(Run {
-                    mint: r.mint,
-                    n,
-                    skipped: r.skipped,
-                });
-            }
-        }
-    }
-    removed
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,39 +337,5 @@ mod tests {
         let a = keys.text_id(sol);
         assert_eq!(keys.id(&Key::of(sol)), a);
         assert_eq!(keys.text_id("x"), 1);
-    }
-
-    #[test]
-    fn duplicates_across_blocks_keep_the_last_block() {
-        let piece = |block: u32, lines: &[u32]| {
-            let mut p = Piece::new(block);
-            for &l in lines {
-                p.time.push(l as i64);
-                p.side.push(0);
-                p.protocol.push(0);
-                p.quote.push(0);
-                p.quote_raw.push(l as u64);
-                p.token_raw.push(1);
-                p.token_decimals.push(6);
-                p.quote_decimals.push(9);
-                p.line.push(l);
-                p.op.push(0);
-                p.trader.push(NONE);
-                p.market_flags.push(0);
-                p.pos.push(l);
-                p.slot.push(l as u64);
-            }
-            p.runs.push(Run {
-                mint: 7,
-                n: lines.len() as u32,
-                skipped: vec![],
-            });
-            p
-        };
-        let mut v = vec![piece(0, &[1, 2, 3]), piece(1, &[3, 4])];
-        assert_eq!(dedup_blocks(&mut v), 1);
-        assert_eq!(v[0].line, [1, 2]);
-        assert_eq!(v[0].runs[0].n, 2);
-        assert_eq!(v[1].line, [3, 4]);
     }
 }

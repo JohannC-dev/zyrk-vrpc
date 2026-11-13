@@ -633,7 +633,7 @@ impl ColumnsReader {
         let Some(files) = all.files(hour)? else {
             return Ok(None);
         };
-        let seal = derived::seal_id(&all.store.db, hour)?;
+        let seal = derived::content_hash(&all.store.db, hour)?;
         let with_hour = |v: Vec<Create>| v.into_iter().map(|c| (hour, c)).collect();
         if creations_only {
             let mut keys = Keys::default();

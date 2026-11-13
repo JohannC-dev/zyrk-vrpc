@@ -1,5 +1,5 @@
 //! `thp2-derived`: the pre-decoded columns of sealed hours
-//! (`history_columns::derived`, `hours/<name>/cols.t2`), read by
+//! (`history_columns::derived`, `derived/<name>/cols.t2`), read by
 //! `ctx.compute` instead of the hours' blocks.
 //!
 //! ```text
@@ -10,12 +10,13 @@
 //! ```
 //!
 //! - `fill`: writes the file of every sealed hour without a current one,
-//!   newest first (the hour the collector just sealed, then the backlog),
-//!   at most `--max-hours` per pass; with `--loop`, a pass every SECS. The
-//!   collector (`history2 live`) starts `fill DIR --max-hours 6` when it has
-//!   nothing to seal: new hours get their file within a minute of their
-//!   seal, existing ones are backfilled a few at a time. Low CPU and I/O
-//!   priority (nice 19, idle I/O class), one thread, about 150 MB.
+//!   newest first (the hour just sealed, then the backlog), at most
+//!   `--max-hours` per pass; with `--loop`, a pass every SECS. Run as its own
+//!   service (`deploy/rust.compose.yml`, `thp2-derived`: the store mounted
+//!   read-only, only `derived/` writable, as `thp2-order`): sealing is never
+//!   delayed, and an hour is read from its blocks until its file exists.
+//!   Low CPU and I/O priority (nice 19, idle I/O class), one thread, about
+//!   300 MB; one fill at a time (`derived/fill.lock`).
 //! - `build`: those hours (`--force`: even when current).
 //! - `status`: files current, missing, stale or corrupt, and their bytes
 //!   (JSON on stdout). Like `fill`, it reads only each file's footer: a
@@ -28,9 +29,9 @@
 //!
 //! Safe beside the collector and readers: reads the index in short
 //! transactions, writes `cols.build.t2` then renames it only if the hour
-//! still has the revision and seal id it was read at (checked before and
-//! after). A file that went stale meanwhile is never used: readers check
-//! the same things.
+//! still has the revision and content hash it was read at (checked before
+//! and after). A file that went stale meanwhile is never used: readers
+//! check the same things. Writers remove `derived/<name>/` with the hour.
 use anyhow::{Context, Result, bail};
 use history_columns::derived::{Builder, Built, Unusable, Verified};
 use serde_json::json;
@@ -72,6 +73,16 @@ fn hours_of(args: &[String]) -> Result<Option<Vec<i64>>> {
 
 fn fill(dir: &Path, args: &[String]) -> Result<()> {
     lower_priority();
+    // One fill at a time (the service and a manual run).
+    let derived = dir.join(token_history::thp2::DERIVED_DIR);
+    std::fs::create_dir_all(&derived)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(derived.join("fill.lock"))?;
+    lock.try_lock()
+        .map_err(|_| anyhow::anyhow!("another thp2-derived fill holds derived/fill.lock"))?;
     let max = num(args, "--max-hours", u64::MAX)?;
     let oldest = flag(args, "--oldest-first");
     let every = opt(args, "--loop").map(str::parse::<u64>).transpose()?;

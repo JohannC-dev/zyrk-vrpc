@@ -437,9 +437,11 @@ const r = await ctx.compute({
   "timeMs", where: {side: "buy"}}`, `{first: "quoteAmount", where: {side:
   "buy"}}`… with the same `where` describe the same trade (the first buy).
 
-**Flags.** `marketFlags` is `market.flags` of a read (`MarketFlag`) but
-`chainBreak` and `chainUnchecked`, which depend on what a read returns
-together. `orderFlags` is `order.flags` (`OrderFlag`): `notFinalized`
+**Flags.** `marketFlags` is `market.flags` of a read (`MarketFlag`), with
+`chainBreak` and `chainUnchecked` as a read without `withOrder` of the
+token's whole hour sets them (in provider order, whatever the plan's range:
+a read whose window starts within an hour sees each pool's first trade there
+unchecked). `orderFlags` is `order.flags` (`OrderFlag`): `notFinalized`
 (128) marks a trade of an abandoned block; for the open hour and hours whose
 on-chain order is not known yet, every trade has `unknownNotCovered` (32),
 so `hasNone: OrderFlag.notFinalized` keeps them (require

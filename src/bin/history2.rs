@@ -86,6 +86,8 @@ struct HourResult {
     /// Row stats of the hour (`hours.ts_min`, `ts_max`, `norm_skips`),
     /// computed in pass 1 from the rows as stored.
     stats: token_history::hour_bounds::HourStats,
+    /// `hours.content_hash`: the rows as stored, in stored order.
+    content_hash: [u8; 32],
 }
 
 /// A mint and its blocks of the hour `(block, first row, rows)`.
@@ -184,10 +186,8 @@ fn seal_hour(
     token_history::order::remove_order(out, name);
     fs::remove_file(hdir.join(token_history::tx::TX_FILE)).ok();
     // The pre-decoded columns of the rows being replaced (`thp2-derived`
-    // writes the new ones; readers already refuse these: new seal id).
-    for f in token_history::thp2::DERIVED_FILES {
-        fs::remove_file(hdir.join(f)).ok();
-    }
+    // writes the new ones; readers refuse these anyway: another content hash).
+    token_history::thp2::remove_derived(out, name);
     fs::create_dir_all(&tmp)?;
     // Pass 1: spill compact JSON lines into hash buckets (zstd level 1).
     let mut spills = (0..BUCKETS)
@@ -237,6 +237,7 @@ fn seal_hour(
         ..Default::default()
     };
     let mut out_hashes = Vec::with_capacity(expected as usize);
+    let mut content = token_history::thp2::ContentHash::default();
     let mut roles = Vec::new();
     let mut wallets = wallet_file::Builder::new(&tmp.join("wallets.spill"), hour_id(name)?)?;
     let mut wallet_id = |w: &str| Ok(dict_id(dict, address_key(w)));
@@ -334,7 +335,9 @@ fn seal_hour(
                     e == as_stored(orig, w)?,
                     "block roundtrip mismatch in {name}"
                 );
-                out_hashes.push(row_hash(&e)?);
+                let h = row_hash(&e)?;
+                content.row(&h.1);
+                out_hashes.push(h);
             }
             data.write_all(&compressed)?;
             sigs.write_all(&block_sigs)?;
@@ -373,6 +376,7 @@ fn seal_hour(
     token_history::thp2::sync_dir(&out.join("hours"))?;
     fs::remove_dir(&tmp)?;
     source_hashes.sort_unstable();
+    r.content_hash = content.finish(r.rows);
     out_hashes.sort_unstable();
     ensure!(
         source_hashes == out_hashes,
@@ -468,7 +472,8 @@ fn build(src: &Path, out: &Path, o: Opts) -> Result<()> {
                         r.receipt,
                         ts_min,
                         ts_max,
-                        norm_skips
+                        norm_skips,
+                        r.content_hash.as_slice()
                     ],
                 )?;
                 {
@@ -1112,7 +1117,8 @@ fn append_hour(
             r.receipt,
             ts_min,
             ts_max,
-            norm_skips
+            norm_skips,
+            r.content_hash.as_slice()
         ],
     )?;
     {
@@ -1706,6 +1712,7 @@ fn prune_days(dir: &Path, db: &Connection, dict: &Dict, first_day: i64) -> Resul
         delete_token_hour(db, hour.div_euclid(24), hour.rem_euclid(24))?;
         let _ = fs::remove_dir_all(dir.join("hours").join(name));
         token_history::order::remove_order(dir, name);
+        token_history::thp2::remove_derived(dir, name);
     }
     // Whole days of an index version 0 (outside the window by now).
     while delete_token_rows(db, "day < ?1", [first_day], TOKEN_ROWS_PER_COMMIT)? > 0 {}
@@ -2452,6 +2459,7 @@ fn remove_hours(dir: &Path, names: &[String]) -> Result<()> {
         let _ = token_history::wallet_day_index::invalidate(dir, hour);
         remove_hour_dir(&dir.join("hours").join(name))?;
         token_history::order::remove_order(dir, name);
+        token_history::thp2::remove_derived(dir, name);
     }
     println!("{}", json!({"removed_hours": names}));
     Ok(())
@@ -3440,7 +3448,8 @@ mod storage_v2_tests {
                 "{}",
                 None::<i64>,
                 None::<i64>,
-                None::<i64>
+                None::<i64>,
+                None::<Vec<u8>>
             ],
         )?;
         let t = Instant::now();

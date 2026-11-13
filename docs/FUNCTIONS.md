@@ -716,9 +716,12 @@ premières lignes vérifiées contre la référence) : 4 s de temps service.
 L'évaluation des ancres se fait dans un seul fil (le fil de fusion) : c'est
 le poste le plus cher de ces plans.
 
-**Drapeaux.** `marketFlags` = `market.flags` d'une lecture (`MarketFlag`)
-sauf `chainBreak` et `chainUnchecked`, qui dépendent de ce qu'une lecture
-rend ensemble (refusés dans un masque). `orderFlags` = `order.flags`
+**Drapeaux.** `marketFlags` = `market.flags` d'une lecture (`MarketFlag`),
+`chainBreak` et `chainUnchecked` compris, tels qu'une lecture sans
+`withOrder` de **l'heure entière** du token les pose (ordre du fournisseur),
+quelle que soit la fenêtre du plan : une lecture `ctx.data` dont la fenêtre
+commence dans une heure voit le premier trade de chaque pool `chainUnchecked`,
+pas `ctx.compute`. `orderFlags` = `order.flags`
 (`OrderFlag`), joint à `order.t2` par ligne au moment du calcul ; pour l'heure
 ouverte et les heures dont l'ordre on-chain n'est pas encore connu, chaque
 trade a `unknownNotCovered` (32) : `hasNone: OrderFlag.notFinalized` les
@@ -796,19 +799,35 @@ quand le service le fait). Tous ces codes peuvent être attrapés.
 
 ### Colonnes pré-décodées
 
-Chaque heure scellée a, à côté de ses blocs, un fichier `cols.t2`
+Chaque heure scellée a son fichier `derived/<heure>/cols.t2`
 (`history_columns::derived`) : ses trades déjà décodés (temps, côté,
 protocole, quote, montants bruts, décimales, ligne et opération, trader,
-drapeaux market, ligne dans le bloc, slot), ses opérations rejetées et ses
-créations. Écrit après le scellement par `thp2-derived fill` (lancé par le
-collecteur quand il n'a rien à sceller, priorité basse ; rattrapage des
-anciennes heures au même rythme), lié à l'heure exacte : révision **et**
-découpage en blocs **et** `hours.seal_id` (16 octets tirés à chaque insertion
-de la ligne d'heure). Manquant, périmé ou abîmé : l'heure est lue depuis ses
-blocs, même résultat (testé). Effacé avec l'heure (rescellement, réparation,
-`remove-hours`, rétention). ≈ 19 octets par trade (≈ 420 Mo par jour au
-rythme d'une vraie journée de 22 M trades : ≈ 12,5 Go à 30 jours, ≈ 25 Go à
-60 jours). `thp2-derived status|verify|build` pour l'exploitation.
+`market.flags` — bits de chaîne compris, calculés sur l'heure entière du
+token comme une lecture —, ligne dans le bloc, slot), ses opérations
+rejetées et ses créations. Le prix n'y est pas : le prix d'exécution se
+recalcule exactement depuis les deux montants bruts. `order.flags` non plus :
+`order.t2` arrive après le scellement et peut changer ; les plans qui en ont
+besoin le joignent à la lecture, par la ligne dans le bloc, s'il est à jour
+(sa propre révision).
+
+- **Écrit** par un service à part, `thp2-derived fill --loop 60`
+  (`deploy/rust.compose.yml`, comme `thp2-order` : magasin en lecture seule,
+  seul `thp2/derived` en écriture, priorité basse, un cœur) : les heures
+  scellées sans fichier à jour, les plus récentes d'abord (≈ 1,8 s de CPU par
+  heure). Le scellement n'attend rien : tant qu'une heure n'a pas son
+  fichier, elle est lue depuis ses blocs (même résultat).
+- **Lié à l'heure exacte** : `hours.content_hash` (SHA-256 des lignes telles
+  que stockées, calculé par le scellement ; `content_revision` n'en est pas
+  une) **et** révision **et** découpage en blocs **et** version des règles
+  du lecteur (`RULES`, figée par `tests/derived_rules.rs`). Manquant, périmé
+  ou abîmé (CRC) : l'heure est lue depuis ses blocs (testé).
+- **Effacé** par les écrivains avec les lignes de l'heure : scellement,
+  réparation, `remove-hours`, rétention (comme `order.t2`).
+- **Taille** : ≈ 19 octets par trade avec un dictionnaire de traders par
+  heure (≈ 420 Mo par jour au rythme d'une vraie journée de 22 M trades :
+  ≈ 12,5 Go à 30 jours, ≈ 25 Go à 60 jours ; des numéros globaux de traders
+  feraient ≈ 14 o, option pour plus tard).
+- `thp2-derived status|verify|build` pour l'exploitation.
 
 ### En local
 

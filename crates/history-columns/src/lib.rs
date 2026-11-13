@@ -59,6 +59,70 @@ pub mod snapshot;
 /// Test knobs.
 #[doc(hidden)]
 pub mod testing {
+    /// SHA-256 (hex) of what every sealed hour of the store gives the
+    /// derived files (`allhours`: every column of every trade, rejected
+    /// times, creations, addresses by text), hours in order: the reader's
+    /// output that `derived::RULES` versions (`tests/derived_rules.rs`).
+    pub fn derived_rules_digest(dir: &std::path::Path) -> anyhow::Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut a = crate::allhours::AllHours::open(dir)?;
+        let mut hours: Vec<i64> = a.store.hours.keys().copied().collect();
+        hours.sort_unstable();
+        let mut h = Sha256::new();
+        let none = crate::compute::hour::NONE;
+        for hour in hours {
+            let Some(files) = a.files(hour)? else {
+                continue;
+            };
+            let x = a.read(&files, &|| false)?.unwrap();
+            let k = |id: u32| {
+                if id == none {
+                    String::new()
+                } else {
+                    x.keys.list[id as usize].text()
+                }
+            };
+            h.update(hour.to_le_bytes());
+            for p in &x.pieces {
+                h.update(format!("piece {} {}\n", p.block, p.runs.len()));
+                let mut at = 0usize;
+                for r in &p.runs {
+                    h.update(format!("run {} {} {:?}\n", k(r.mint), r.n, r.skipped));
+                    for i in at..at + r.n as usize {
+                        h.update(format!(
+                            "{} {} {} {} {} {} {} {} {} {} {} {} {} {}\n",
+                            p.time[i],
+                            p.side[i],
+                            p.protocol[i],
+                            k(p.quote[i]),
+                            p.quote_raw[i],
+                            p.token_raw[i],
+                            p.token_decimals[i],
+                            p.quote_decimals[i],
+                            p.line[i],
+                            p.op[i],
+                            k(p.trader[i]),
+                            p.market_flags[i],
+                            p.pos[i],
+                            p.slot[i]
+                        ));
+                    }
+                    at += r.n as usize;
+                }
+            }
+            for c in &x.creates {
+                h.update(format!(
+                    "create {} {} {} {:?}\n",
+                    k(c.mint),
+                    c.time,
+                    c.line,
+                    c.creator.map(k)
+                ));
+            }
+        }
+        Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    }
+
     /// The trades of `mint` in sealed `hour` as the all-tokens reading
     /// (`allhours`) gives them: `(line, op, time, side, quote raw, token
     /// raw, trader)` (debugging).
@@ -66,7 +130,7 @@ pub mod testing {
         dir: &std::path::Path,
         hour: i64,
         mint: &str,
-    ) -> anyhow::Result<Vec<(u32, u16, i64, u8, u64, u64, Option<String>)>> {
+    ) -> anyhow::Result<Vec<(u32, u16, i64, u8, u64, u64, Option<String>, u16, u32)>> {
         let mut a = crate::allhours::AllHours::open(dir)?;
         let files = a.files(hour)?.ok_or_else(|| anyhow::anyhow!("no hour"))?;
         let h = a.read(&files, &|| false)?.unwrap();
@@ -86,6 +150,8 @@ pub mod testing {
                             p.token_raw[i],
                             (t != crate::compute::hour::NONE)
                                 .then(|| h.keys.list[t as usize].text()),
+                            p.market_flags[i],
+                            p.block,
                         ));
                     }
                 }

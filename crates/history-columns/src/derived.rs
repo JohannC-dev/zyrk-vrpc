@@ -1,20 +1,29 @@
-//! Pre-decoded columns of a sealed hour: `hours/<name>/cols.t2`, written
-//! once after the hour is sealed (`thp2-derived`, started by the
-//! collector), read by `ctx.compute` instead of decompressing and decoding
-//! the hour's blocks (×9 less CPU, `docs/research/derived-columns.md`).
+//! Pre-decoded columns of a sealed hour: `derived/<name>/cols.t2`, written
+//! once after the hour is published by its own service (`thp2-derived fill
+//! --loop`, the store read-only and only `derived/` writable, as
+//! `thp2-order` writes `order/`), read by `ctx.compute` instead of
+//! decompressing and decoding the hour's blocks
+//! (`docs/research/derived-columns.md`). Until the file exists, the hour is
+//! read from its blocks: nothing waits for it.
 //!
 //! What it holds: exactly the trades a token read of each mint returns from
-//! the hour (every timestamp; the columns `ctx.compute` reads: time, side,
-//! protocol, quote mint, raw amounts, decimals, provider line and operation,
-//! trader), the time of each rejected operation, and the hour's creations
-//! (`create` rows: time, line, signer). They come from the same reading as
-//! the hour's fallback (`crate::allhours`): for any hour, the pieces read
-//! here equal the pieces read from the blocks (tested on real hours).
+//! the hour (every timestamp), in the columns `ctx.compute` reads (time,
+//! side, protocol, quote mint, raw amounts, decimals, provider line and
+//! operation, trader, `market.flags` — chain bits over the token's whole
+//! hour, as a read computes them —, row in its block, slot), the time of each
+//! rejected operation, and the hour's creations (`create` rows: time, line,
+//! signer). The price is not stored: the execution price comes from the two
+//! raw amounts, exactly. `order.flags` are not stored either: `order.t2`
+//! arrives after the seal and can change; plans join it at read time by the
+//! row in the block, when it is current (its own revision). The pieces come
+//! from the same reading as the hour's fallback (`crate::allhours`): for any
+//! hour, the pieces read here equal the pieces read from the blocks
+//! (tested on real hours, `thp2-derived verify`).
 //!
 //! Layout: `chunks | keys | texts | table | creates | footer`.
 //! - one chunk per block of the hour (zstd 3, CRC32 in the table): its runs
 //!   (mint, trades, rejected times), then one stream per column, LEB128
-//!   varints, zigzag deltas within a run for time and line;
+//!   varints, zigzag deltas within a run for time, line, row and slot;
 //! - keys: the addresses of the hour, 32 bytes each (fixed width: one can be
 //!   read alone); texts: addresses that are not base58 of 32 bytes;
 //! - table (zstd): per chunk its block id, length, CRC32, trades, runs and
@@ -22,23 +31,22 @@
 //! - creates (zstd): mint, time, line and creator, addresses inline (a pass
 //!   that needs only the creations reads the tail);
 //! - footer: what the file was derived from (the hour's content revision,
-//!   a digest of its block layout, its seal id), version and rules, and a
-//!   CRC32 of keys, texts, table, creates and footer.
+//!   a digest of its block layout, its **content hash**), version and rules,
+//!   and a CRC32 of keys, texts, table, creates and footer.
 //!
 //! Tied to the exact sealed hour. A reader uses a file only when it is
-//! current ([`DerivedHour::check`]): same revision **and** same block layout
-//! **and** same seal id (`hours.seal_id`, 16 random bytes drawn by every
-//! writer that inserts the hour's row: a re-seal, a repair, an import; kept
-//! by rewrites that keep the rows, such as recompression), same rules and
-//! version. `content_revision` alone is not trusted as a content hash: two
-//! seals of the same name, rows, blocks and receipt share it, never a seal
-//! id. Anything else (missing, stale, a CRC or decode error) and the hour is
-//! read from its blocks, with the same result. Hours sealed by a writer
-//! older than seal ids have none: their files record none, and a later seal
-//! of the hour draws one, which makes them stale.
+//! current ([`DerivedHour::check`]): same `content_hash` (`hours.content_hash`:
+//! SHA-256 of the hour's rows as stored, computed by every writer that
+//! inserts the hour's row; `content_revision` is not a content hash: two
+//! seals with the same name, rows, blocks and receipt share it) **and** same
+//! revision **and** same block layout, same rules and version. Anything
+//! else (missing, stale, a CRC or decode error) and the hour is read from
+//! its blocks, with the same result. Hours sealed by a writer older than
+//! content hashes have none: their files record none, and any later seal of
+//! the hour records one, which makes them stale.
 //!
-//! Writers remove the file with its hour: re-seal and repair
-//! (`seal_hour`), `remove-hours` and retention (the hour's directory).
+//! Writers remove `derived/<name>/` with the hour's rows: seal and repair
+//! (`seal_hour`), `remove-hours`, retention, as they remove `order.t2`.
 use crate::allhours::{AllHours, Hour};
 use crate::compute::hour::{Create, Key, Keys, Piece, Run};
 use anyhow::{Context, Result, bail, ensure};
@@ -61,36 +69,44 @@ pub const VERSION: u32 = 1;
 /// Version of the row rules the file was derived with: bumped whenever what
 /// a token read returns from the same blocks changes (`flat::select`,
 /// `Scan`, `allhours`), so that every file derived before is stale.
-/// `tests/derived.rs` holds a digest of the files of a test store: it fails
-/// when they change without this changing.
+/// `tests/derived_rules.rs` pins what the reader gives on a test store to
+/// each value of this: it fails when the output changes without it.
 pub const RULES: u32 = 1;
 const HOUR_MS: i64 = 3_600_000;
-const FOOTER: usize = 4 + 4 + 4 + 4 + 8 + 32 + 32 + 16 + 8 + 8 + 8 + 4 + 4 + 8 + (8 + 4) * 3 + 4;
+const FOOTER: usize = 4 + 4 + 4 + 4 + 8 + 32 + 32 + 32 + 8 + 8 + 8 + 4 + 4 + 8 + (8 + 4) * 3 + 4;
 const LEVEL: i32 = 3;
 /// Largest chunk once decompressed.
 const MAX_CHUNK: usize = 256 << 20;
 
 /// Where the derived file of an hour lives.
 pub fn path(dir: &Path, name: &str) -> PathBuf {
-    dir.join("hours").join(name).join(FILE)
+    hour_dir(dir, name).join(FILE)
 }
 
-/// `hours.seal_id` of an hour (`None` without the column, or NULL).
-pub fn seal_id(db: &Connection, hour: i64) -> Result<Option<[u8; 16]>> {
+/// `derived/<name>/`, removed by the writers with the hour's rows.
+pub fn hour_dir(dir: &Path, name: &str) -> PathBuf {
+    dir.join(token_history::thp2::DERIVED_DIR).join(name)
+}
+
+/// The hour's content hash.
+pub type Content = Option<[u8; 32]>;
+
+/// `hours.content_hash` of an hour (`None` without the column, or NULL).
+pub fn content_hash(db: &Connection, hour: i64) -> Result<Content> {
     let has: bool = db
         .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hours') WHERE name='seal_id')",
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hours') WHERE name='content_hash')",
         )?
         .query_row([], |r| r.get(0))?;
     if !has {
         return Ok(None);
     }
     let v: Option<Option<Vec<u8>>> = db
-        .prepare_cached("SELECT seal_id FROM hours WHERE hour=?1")?
+        .prepare_cached("SELECT content_hash FROM hours WHERE hour=?1")?
         .query_row([hour], |r| r.get(0))
         .optional()?;
     Ok(v.flatten()
-        .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok()))
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()))
 }
 
 /// The block layout of an hour (ids, rows, first row): what a derived file
@@ -297,12 +313,7 @@ fn encode_piece(p: &Piece, ids: &[u32], base: i64) -> Result<(Vec<u8>, i64, i64)
 
 /// Writes the derived file of `hour` (read from the blocks that `files`
 /// planned) at `path`, synced.
-fn write(
-    path: &Path,
-    files: &HourFiles,
-    seal: Option<[u8; 16]>,
-    hour: &Hour,
-) -> Result<WriteStats> {
+fn write(path: &Path, files: &HourFiles, seal: Content, hour: &Hour) -> Result<WriteStats> {
     ensure!(
         hour.pieces.len() == files.blocks.len(),
         "one piece per block"
@@ -398,7 +409,7 @@ fn write(
     f.extend_from_slice(&files.hour.to_le_bytes());
     f.extend_from_slice(&files.revision);
     f.extend_from_slice(&layout_digest(files.row.rows, &files.blocks));
-    f.extend_from_slice(&seal.unwrap_or([0; 16]));
+    f.extend_from_slice(&seal.unwrap_or([0; 32]));
     f.extend_from_slice(&files.row.rows.to_le_bytes());
     f.extend_from_slice(&st.trades.to_le_bytes());
     f.extend_from_slice(&st.duplicates.to_le_bytes());
@@ -435,7 +446,7 @@ fn write(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unusable {
     Missing,
-    /// Built from another content, layout, seal, rules or version.
+    /// Built from another content, layout, rules or version.
     Stale(&'static str),
     /// A CRC, a length or the decoding failed.
     Corrupt(String),
@@ -455,7 +466,7 @@ impl std::fmt::Display for Unusable {
 struct Footer {
     version: u32,
     rules: u32,
-    seal: Option<[u8; 16]>,
+    seal: Content,
     hour: i64,
     revision: [u8; 32],
     layout: [u8; 32],
@@ -480,7 +491,7 @@ fn footer(b: &[u8]) -> Result<Footer> {
     let hour = u64_(&mut c)? as i64;
     let revision: [u8; 32] = c.take(32)?.try_into()?;
     let layout: [u8; 32] = c.take(32)?.try_into()?;
-    let seal: [u8; 16] = c.take(16)?.try_into()?;
+    let seal: [u8; 32] = c.take(32)?.try_into()?;
     let rows = u64_(&mut c)?;
     let trades = u64_(&mut c)?;
     let _duplicates = u64_(&mut c)?;
@@ -608,8 +619,8 @@ impl DerivedHour {
     }
 
     /// `Ok(())` when the file is current for the hour `files` planned,
-    /// whose `hours.seal_id` is `seal`.
-    pub fn check(&self, files: &HourFiles, seal: Option<[u8; 16]>) -> Result<(), Unusable> {
+    /// whose `hours.content_hash` is `seal`.
+    pub fn check(&self, files: &HourFiles, seal: Content) -> Result<(), Unusable> {
         check_footer(&self.f, files, seal)?;
         for (c, b) in self.table.iter().zip(&files.blocks) {
             if c.block != b.id {
@@ -692,9 +703,9 @@ fn tail(dir: &Path, name: &str) -> Result<(File, u64, Footer), Unusable> {
     Ok((file, len, f))
 }
 
-/// Whether a footer was written for the hour `files` planned, whose seal
-/// id is `seal`.
-fn check_footer(f: &Footer, files: &HourFiles, seal: Option<[u8; 16]>) -> Result<(), Unusable> {
+/// Whether a footer was written for the hour `files` planned, whose
+/// content hash is `seal`.
+fn check_footer(f: &Footer, files: &HourFiles, seal: Content) -> Result<(), Unusable> {
     if f.hour != files.hour {
         return Err(Unusable::Stale("hour"));
     }
@@ -715,7 +726,7 @@ fn check_footer(f: &Footer, files: &HourFiles, seal: Option<[u8; 16]>) -> Result
 
 /// Whether the hour's file is current, from its footer alone (its CRCs are
 /// checked when it is read).
-pub fn current(dir: &Path, files: &HourFiles, seal: Option<[u8; 16]>) -> Result<(), Unusable> {
+pub fn current(dir: &Path, files: &HourFiles, seal: Content) -> Result<(), Unusable> {
     let (_, _, f) = tail(dir, &files.name)?;
     check_footer(&f, files, seal)
 }
@@ -726,7 +737,7 @@ pub(crate) fn read_creates(
     dir: &Path,
     name: &str,
     files: &HourFiles,
-    seal: Option<[u8; 16]>,
+    seal: Content,
     keys: &mut Keys,
 ) -> Result<Vec<Create>, Unusable> {
     let corrupt = |e: anyhow::Error| Unusable::Corrupt(format!("{e:#}"));
@@ -920,7 +931,7 @@ impl Builder {
         let Some(files) = self.all.files(hour)? else {
             return Ok(None);
         };
-        let seal = seal_id(&self.all.store.db, hour)?;
+        let seal = content_hash(&self.all.store.db, hour)?;
         Ok(Some(current(&self.dir, &files, seal)))
     }
 
@@ -944,7 +955,7 @@ impl Builder {
         let Some(files) = self.all.files(hour)? else {
             return Ok(Verified::NotStored);
         };
-        let seal = seal_id(&self.all.store.db, hour)?;
+        let seal = content_hash(&self.all.store.db, hour)?;
         let (keys, pieces, creates) = match read_hour(&self.dir, &files, seal) {
             Ok(x) => x,
             Err(u) => return Ok(Verified::Unusable(u.to_string())),
@@ -1025,13 +1036,13 @@ fn compare(
 
 /// Builds the derived file of sealed `hour` (unless current, every CRC
 /// checked, or with `force`),
-/// installs it (rename) only if the hour still has the revision and seal id
+/// installs it (rename) only if the hour still has the revision and content hash
 /// it was read at, checked before and after the rename.
 fn build_hour(dir: &Path, scan: &mut AllHours, hour: i64, force: bool) -> Result<Built> {
     let Some(files) = scan.files(hour)? else {
         return Ok(Built::Skipped("not stored"));
     };
-    let seal = seal_id(&scan.store.db, hour)?;
+    let seal = content_hash(&scan.store.db, hour)?;
     // The whole file checked (every CRC): a corrupt chunk is rebuilt.
     if !force
         && DerivedHour::open(dir, &files.name)
@@ -1043,7 +1054,8 @@ fn build_hour(dir: &Path, scan: &mut AllHours, hour: i64, force: bool) -> Result
     let Some(h) = scan.read(&files, &|| false)? else {
         return Ok(Built::Skipped("stopped"));
     };
-    let hdir = dir.join("hours").join(&files.name);
+    let hdir = hour_dir(dir, &files.name);
+    std::fs::create_dir_all(&hdir)?;
     let tmp = hdir.join(BUILDING);
     let st = match write(&tmp, &files, seal, &h) {
         Ok(st) => st,
@@ -1055,7 +1067,7 @@ fn build_hour(dir: &Path, scan: &mut AllHours, hour: i64, force: bool) -> Result
     let current = |db: &Connection| -> Result<bool> {
         Ok(
             hour_row(db, hour)?.is_some_and(|r| r.revision() == files.revision)
-                && seal_id(db, hour)? == seal,
+                && content_hash(db, hour)? == seal,
         )
     };
     if !current(&scan.store.db)? {
@@ -1064,7 +1076,7 @@ fn build_hour(dir: &Path, scan: &mut AllHours, hour: i64, force: bool) -> Result
     }
     let target = path(dir, &files.name);
     rename_durable(&tmp, &target)?;
-    // A re-seal in between leaves a file readers reject (its seal id is not
+    // A re-seal in between leaves a file readers reject (its content hash is not
     // the hour's); removed here all the same.
     if !current(&scan.store.db)? {
         std::fs::remove_file(&target).ok();
@@ -1075,9 +1087,7 @@ fn build_hour(dir: &Path, scan: &mut AllHours, hour: i64, force: bool) -> Result
 
 /// Removes the derived file of an hour (and a build left over).
 pub fn remove(dir: &Path, name: &str) {
-    let hdir = dir.join("hours").join(name);
-    std::fs::remove_file(hdir.join(FILE)).ok();
-    std::fs::remove_file(hdir.join(BUILDING)).ok();
+    std::fs::remove_dir_all(hour_dir(dir, name)).ok();
 }
 
 /// Reads the derived file of `files`' hour back into pieces (every chunk),
@@ -1085,7 +1095,7 @@ pub fn remove(dir: &Path, name: &str) {
 fn read_hour(
     dir: &Path,
     files: &HourFiles,
-    seal: Option<[u8; 16]>,
+    seal: Content,
 ) -> Result<(Keys, Vec<Piece>, Vec<Create>), Unusable> {
     let d = DerivedHour::open(dir, &files.name)?;
     d.check(files, seal)?;

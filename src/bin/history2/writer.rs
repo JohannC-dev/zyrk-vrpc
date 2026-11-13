@@ -98,8 +98,10 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
     lock.try_lock()
         .context("another materializer holds writer.lock")?;
     let workers = archive_workers(args)?;
-    // The order files' directory exists before thp2-order mounts it.
+    // The order files' directory exists before thp2-order mounts it, the
+    // derived files' before thp2-derived does.
     fs::create_dir_all(dir.join(token_history::order::ORDER_DIR))?;
+    fs::create_dir_all(dir.join(token_history::thp2::DERIVED_DIR))?;
     // Nothing in tmp/ is in use before this process starts: archive
     // preparations, downloads and seal spills of an interrupted run.
     let freed = maintenance::sweep_tmp(dir, 0)?;
@@ -115,8 +117,6 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
     let mut wallet_days = maintenance::WalletDays::default();
     let mut hour_bounds = maintenance::BoundsFill::default();
     let fill_bounds = maintenance::BoundsFill::enabled();
-    let mut derived = maintenance::DerivedFill::default();
-    let fill_derived = maintenance::DerivedFill::enabled();
     let handoff = fs::read_to_string(dir.join("live/handoff_ms"))?
         .trim()
         .parse()?;
@@ -271,11 +271,6 @@ pub fn run(dir: &Path, args: &Args) -> Result<()> {
             // or by an older writer): read back at low priority.
             if fill_bounds {
                 hour_bounds.start(dir);
-            }
-            // Pre-decoded columns of the hours just sealed, then of the
-            // older ones: a child process at low priority.
-            if fill_derived {
-                derived.start(dir);
             }
         }
         // A version 1 index is split by short transactions, a slice at a

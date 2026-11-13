@@ -327,7 +327,10 @@ impl HistoryExport {
             Err(refused) => return *refused,
         };
         let options = &engine.options;
-        let used = engine.db.read(|s| s.compute_ms_today(account)).unwrap_or(0.0);
+        let used = engine
+            .db
+            .read(|s| s.compute_ms_today(account))
+            .unwrap_or(0.0);
         let left = (options.account.compute_daily_ms as f64 - used).max(0.0) as u64;
         let cpu_ms = options.exec.compute_ms.min(left);
         if cpu_ms == 0 {
@@ -368,7 +371,9 @@ impl HistoryExport {
             };
             let result = export.reader.compute(&plans, &control);
             let ms = cpu.load(Ordering::Relaxed) as f64 / 1e6;
-            if let Err(e) = db.tx(|s| s.measure_compute(&account, now, ms, trades.load(Ordering::Relaxed))) {
+            if let Err(e) =
+                db.tx(|s| s.measure_compute(&account, now, ms, trades.load(Ordering::Relaxed)))
+            {
                 crate::error::log_event("compute_measure_failed", &[("message", &e.to_string())]);
             }
             let text = result.map(|r: Vec<ComputeResult>| {
@@ -398,18 +403,36 @@ impl HistoryExport {
             }
             Ok(Err(e)) => {
                 let (status, kind) = match e.code.as_str() {
-                    "compute_limit" | "compute_result_limit" | "compute_memory_limit" | "compute_overflow" => (400, "limit"),
+                    "compute_limit"
+                    | "compute_result_limit"
+                    | "compute_memory_limit"
+                    | "compute_overflow" => (400, "limit"),
                     c => data_failure(c),
                 };
-                return error(status, kind, &e.code, &e.message, e.retry_after_ms.map(|ms| ms as i64));
+                return error(
+                    status,
+                    kind,
+                    &e.code,
+                    &e.message,
+                    e.retry_after_ms.map(|ms| ms as i64),
+                );
             }
             Err(_) => {
-                return error(503, "infrastructure", "history_unavailable", "History read failed", Some(5000));
+                return error(
+                    503,
+                    "infrastructure",
+                    "history_unavailable",
+                    "History read failed",
+                    Some(5000),
+                );
             }
         };
         let mut response = (StatusCode::OK, text).into_response();
         let h = response.headers_mut();
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         response
     }

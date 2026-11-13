@@ -857,7 +857,12 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
     let value: serde_json::Value = match serde_json::from_str(&text) {
         Ok(v) => v,
         Err(e) => {
-            throw(scope, codes::INVALID_PLAN, &format!("The plan is not JSON: {e}"), None);
+            throw(
+                scope,
+                codes::INVALID_PLAN,
+                &format!("The plan is not JSON: {e}"),
+                None,
+            );
             return;
         }
     };
@@ -870,7 +875,12 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
         }
     };
     if to_storage && plans.len() != 1 {
-        throw(scope, codes::INVALID_PLAN, "output writes the result of one plan", None);
+        throw(
+            scope,
+            codes::INVALID_PLAN,
+            "output writes the result of one plan",
+            None,
+        );
         return;
     }
     let (reader, reads, running, cpu_left, trades_left) = {
@@ -880,7 +890,10 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
             s.reader.clone(),
             s.reads.clone(),
             s.running.clone(),
-            s.limits.compute_ms.saturating_mul(1_000_000).saturating_sub(s.compute_ns),
+            s.limits
+                .compute_ms
+                .saturating_mul(1_000_000)
+                .saturating_sub(s.compute_ns),
             s.limits.compute_trades.saturating_sub(s.compute_trades),
         )
     };
@@ -928,7 +941,9 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
         Ok(r) => r,
         Err(e) => {
             drop(s);
-            let code = if e.code == "cancelled" && running.as_ref().is_some_and(|r| r.reason().is_some()) {
+            let code = if e.code == "cancelled"
+                && running.as_ref().is_some_and(|r| r.reason().is_some())
+            {
                 // The watchdog stops the execution with its own reason.
                 codes::CANCELLED.to_string()
             } else {
@@ -1044,7 +1059,12 @@ fn compute_chunk(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, 
     let mut s = slot.borrow_mut();
     let Some(o) = handle.and_then(|h| s.outputs.get_mut(&h)) else {
         drop(s);
-        throw(scope, codes::INVALID_ARGUMENT, "Unknown compute output", None);
+        throw(
+            scope,
+            codes::INVALID_ARGUMENT,
+            "Unknown compute output",
+            None,
+        );
         return;
     };
     if o.row >= o.result.length {

@@ -1,0 +1,72 @@
+{
+  "jsonl": "{\"token\":\"A\",\"p\":0.30000000000000004,\"s\":\"18446744073709551615\"}\n{\"token\":\"B\",\"p\":null,\"s\":null}\n{\"token\":null,\"p\":1e+21,\"s\":\"7\"}\n",
+  "plan": {
+    "groupBy": [
+      "token"
+    ],
+    "measures": {
+      "p": {
+        "last": "execPrice"
+      },
+      "s": {
+        "sum": "quoteRaw"
+      }
+    },
+    "range": {
+      "since": 0,
+      "until": 3600000
+    }
+  },
+  "result": {
+    "columns": {
+      "p": {
+        "type": "f64",
+        "values": [
+          0.30000000000000004,
+          "NaN",
+          1e+21
+        ]
+      },
+      "s": {
+        "type": "int",
+        "values": [
+          "18446744073709551615",
+          null,
+          "7"
+        ]
+      },
+      "token": {
+        "type": "text",
+        "values": [
+          "A",
+          "B",
+          null
+        ]
+      }
+    },
+    "complete": true,
+    "coverage": {
+      "complete": true
+    },
+    "keys": [
+      "token"
+    ],
+    "length": 3,
+    "measures": [
+      "p",
+      "s"
+    ],
+    "skipped": 0,
+    "stats": {
+      "cpuMs": 0.0,
+      "derivedHours": 0,
+      "groups": 0,
+      "hours": 0,
+      "openHours": 0,
+      "passes": 0,
+      "sealedHours": 0,
+      "trades": 0,
+      "wallMs": 0.0
+    }
+  }
+}

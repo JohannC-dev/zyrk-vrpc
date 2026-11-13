@@ -47,6 +47,33 @@ services:
     stop_grace_period: 30s
     restart: unless-stopped
 
+  # Colonnes pré-décodées de chaque heure scellée (derived/<heure>/cols.t2),
+  # lues par ctx.compute au lieu de décoder les blocs (×9 de moins de CPU).
+  # Les plus récentes d'abord (l'heure qui vient d'être scellée, puis le
+  # rattrapage) ; tant qu'une heure n'a pas son fichier, elle est lue depuis
+  # ses blocs (même résultat) : rien n'attend ce service. Comme thp2-order :
+  # magasin en lecture seule, seul thp2/derived en écriture (créé par
+  # thp2-live à son démarrage), priorité basse, un cœur.
+  thp2-derived:
+    image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
+    command: ["nice", "-n", "10", "thp2-derived", "fill", "/data/thp2", "--loop", "60"]
+    depends_on: [thp2-live]
+    volumes:
+      - type: volume
+        source: thp2-data
+        target: /data
+        read_only: true
+      - type: volume
+        source: thp2-data
+        target: /data/thp2/derived
+        volume:
+          subpath: thp2/derived
+    read_only: true
+    mem_limit: 768m
+    cpus: 1.0
+    stop_grace_period: 30s
+    restart: unless-stopped
+
   token-api:
     image: ghcr.io/${GHCR_OWNER:?set lowercase GHCR_OWNER}/token-history-rust:${RUST_SHA:?}
     command: ["token-api", "run", "--thp2", "/data/thp2", "--listen", "0.0.0.0:8787"]

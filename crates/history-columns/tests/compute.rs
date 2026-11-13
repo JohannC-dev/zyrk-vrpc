@@ -582,16 +582,16 @@ fn derived_files_give_the_same_results_and_fall_back() -> Result<()> {
     }
     // Corrupt one, make one stale (a new seal id), remove one.
     let name = |h: i64| token_history::thp2::hour_name(h * H);
-    let corrupt = f.dir.join("hours").join(name(H0)).join("cols.t2");
+    let corrupt = f.dir.join("derived").join(name(H0)).join("cols.t2");
     let mut bytes = std::fs::read(&corrupt)?;
     bytes[100] ^= 0x55;
     std::fs::write(&corrupt, bytes)?;
     let db = rusqlite::Connection::open(f.dir.join("index.sqlite"))?;
     db.execute(
-        "UPDATE hours SET seal_id=randomblob(16) WHERE hour=?1",
+        "UPDATE hours SET content_hash=randomblob(32) WHERE hour=?1",
         [H0 + 1],
     )?;
-    std::fs::remove_file(f.dir.join("hours").join(name(H0 + 2)).join("cols.t2"))?;
+    std::fs::remove_file(f.dir.join("derived").join(name(H0 + 2)).join("cols.t2"))?;
     assert!(matches!(b.verify(H0)?, Verified::Unusable(_)));
     assert!(matches!(b.verify(H0 + 1)?, Verified::Unusable(_)));
     for (p, want) in plans.iter().zip(&before) {

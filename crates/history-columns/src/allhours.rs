@@ -22,7 +22,7 @@
 use crate::{
     Target,
     batch::Scan,
-    compute::hour::{Create, Keys, Piece, dedup_blocks},
+    compute::hour::{Create, Keys, Piece},
     flat::{self, Flat, Val},
     row::{self, Row},
 };
@@ -103,6 +103,12 @@ impl AllHours {
 
     /// Every token of the hour `files` planned. `stop` is asked between
     /// groups of blocks (`true`: give up, `Ok(None)`).
+    ///
+    /// One `Scan` per mint for the whole hour, as a token read: a mint in
+    /// several blocks (the index's postings say which; they need not follow
+    /// each other) is read until its last block, its trades then sorted,
+    /// deduplicated and chain-checked (`market.flags`) over the hour, and
+    /// cut back into one run per block.
     pub fn read(&mut self, files: &HourFiles, stop: &dyn Fn() -> bool) -> Result<Option<Hour>> {
         let hour = files.hour;
         let mut out = Hour {
@@ -113,6 +119,8 @@ impl AllHours {
             bytes: 0,
             duplicates: 0,
         };
+        let multi = self.multi_block_mints(hour)?;
+        let mut open: HashMap<String, Carry> = HashMap::new();
         let groups = groups(&files.blocks, GROUP_BYTES);
         for (k, group) in groups.iter().enumerate() {
             if stop() {
@@ -147,27 +155,82 @@ impl AllHours {
                 .collect();
             flat::resolve(&self.store, &mut ids, &mut self.external)?;
             for ((b, raw), f) in group.iter().zip(&raws).zip(flats) {
-                let piece = match f {
-                    Some(f) => self.flat_block(hour, b, &f, &mut out)?,
-                    None => self.full_block(hour, b, raw, &mut out)?,
-                };
-                out.pieces.push(piece);
+                out.pieces.push(Piece::new(b.id));
+                let at = out.pieces.len() - 1;
+                match f {
+                    Some(f) => self.flat_block(hour, b, at, &f, &multi, &mut open, &mut out)?,
+                    None => self.full_block(hour, b, at, raw, &multi, &mut open, &mut out)?,
+                }
             }
         }
-        out.duplicates = dedup_blocks(&mut out.pieces);
+        // Mints the postings said were in more blocks than they are.
+        let mut rest: Vec<(String, Carry)> = open.into_iter().collect();
+        rest.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, c) in rest {
+            c.finish(hour, &mut out)?;
+        }
         Ok(Some(out))
     }
 
-    fn flat_block(&self, hour: i64, b: &BlockLoc, f: &Flat, out: &mut Hour) -> Result<Piece> {
+    /// The mints of `hour` in more than one block, and their last block,
+    /// from the index's postings (`token_blocks`, or the day's rows of an
+    /// older index).
+    fn multi_block_mints(&self, hour: i64) -> Result<HashMap<String, u32>> {
+        let db = &self.store.db;
+        let (day, hod) = (hour.div_euclid(24), hour.rem_euclid(24) as u64);
+        let mut blocks: HashMap<u32, (u32, u32, u32)> = HashMap::new();
+        token_history::thp2::in_read_tx(db, || {
+            let mut st = db.prepare_cached(&format!(
+                "SELECT mint,blocks FROM {} WHERE day=?1 AND hod IN (-1, ?2)",
+                token_history::thp2::TokenLayout::of(db)?.blocks()
+            ))?;
+            let mut q = st.query(rusqlite::params![day, hod as i64])?;
+            while let Some(r) = q.next()? {
+                let mint: u32 = r.get(0)?;
+                for e in token_history::thp2::parse_entries(&r.get::<_, Vec<u8>>(1)?, 4)? {
+                    if e[0] == hod {
+                        let b = u32::try_from(e[1])?;
+                        let x = blocks.entry(mint).or_insert((b, b, 0));
+                        x.0 = x.0.min(b);
+                        x.1 = x.1.max(b);
+                        x.2 += 1;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        let ids: Vec<u32> = blocks
+            .iter()
+            .filter(|(_, x)| x.0 != x.1)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut out = HashMap::with_capacity(ids.len());
+        for (id, text) in self.store.addresses(&ids)? {
+            out.insert(text, blocks[&id].1);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flat_block(
+        &self,
+        hour: i64,
+        b: &BlockLoc,
+        at: usize,
+        f: &Flat,
+        multi: &HashMap<String, u32>,
+        open: &mut HashMap<String, Carry>,
+        out: &mut Hour,
+    ) -> Result<()> {
         let w = f.words(&self.external)?;
         // Mints in the order of their first row; create rows apart.
         let mut order: Vec<(u32, Vec<u32>)> = Vec::new();
-        let mut at: HashMap<u32, usize> = HashMap::new();
+        let mut index: HashMap<u32, usize> = HashMap::new();
         let mut creates: Vec<u32> = Vec::new();
         for pos in 0..b.rows {
             let j = f.object(pos)?;
             if let Val::Word(id) = f.get(row::MINT, j) {
-                let i = *at.entry(id).or_insert_with(|| {
+                let i = *index.entry(id).or_insert_with(|| {
                     order.push((id, Vec::new()));
                     order.len() - 1
                 });
@@ -179,12 +242,11 @@ impl AllHours {
                 }
             }
         }
-        let mut piece = Piece::new(b.id);
         for (id, positions) in &order {
             let key = w.text(*id).map_err(|_| anyhow::anyhow!("mint word"))?;
+            let mut c = open.remove(key).unwrap_or_else(|| Carry::new(key));
             let t = target(key);
-            let mut scan = Scan::new(&t);
-            scan.block_start(b.id, b.row_start);
+            c.scan.block_start(b.id, b.row_start);
             flat::select(
                 &t,
                 hour,
@@ -193,14 +255,8 @@ impl AllHours {
                 f,
                 &w,
                 &|_| None,
-                &mut scan,
+                &mut c.scan,
             )?;
-            let skipped = scan.skipped_times();
-            let batch = scan.finish(hour, BatchSource::Sealed, true);
-            let mint = out.keys.text_id(key);
-            // Rows of the mint by provider line (a line held twice: the
-            // last, as the read keeps it).
-            let mut rows: HashMap<u32, u32> = HashMap::with_capacity(positions.len());
             for &pos in positions {
                 let j = f.object(pos)?;
                 let archive = f.get(row::ARCHIVE_LINE, j);
@@ -210,22 +266,31 @@ impl AllHours {
                     archive
                 });
                 if let Some(l) = line.and_then(|l| u32::try_from(l).ok()) {
-                    rows.insert(l, pos);
+                    c.rows.insert(l, (at, pos));
                 }
             }
-            piece.push_batch(&mut out.keys, mint, &batch, skipped, &|l| {
-                rows.get(&l).copied()
-            })?;
+            c.pieces.push(at);
+            c.done(b.id, multi, open, hour, out)?;
         }
         for pos in creates {
             let j = f.object(pos)?;
             let r = f.row(j, &w)?;
             self.push_create(&r, out)?;
         }
-        Ok(piece)
+        Ok(())
     }
 
-    fn full_block(&self, hour: i64, b: &BlockLoc, raw: &[u8], out: &mut Hour) -> Result<Piece> {
+    #[allow(clippy::too_many_arguments)]
+    fn full_block(
+        &self,
+        hour: i64,
+        b: &BlockLoc,
+        at: usize,
+        raw: &[u8],
+        multi: &HashMap<String, u32>,
+        open: &mut HashMap<String, Carry>,
+        out: &mut Hour,
+    ) -> Result<()> {
         let (store, external) = (&self.store, &self.external);
         let decoded = packed2::decode_with(raw, &|e| match external.get(&e) {
             Some(s) => Ok(s.clone()),
@@ -249,34 +314,22 @@ impl AllHours {
                 positions[i].push(pos);
             }
         }
-        let mut piece = Piece::new(b.id);
         for (mint, ps) in order.iter().zip(&positions) {
+            let mut c = open.remove(mint).unwrap_or_else(|| Carry::new(mint));
             let t = target(mint);
-            let mut scan = Scan::new(&t);
-            scan.block_start(b.id, b.row_start);
+            c.scan.block_start(b.id, b.row_start);
             for &pos in ps {
                 let r = row::from_value(&values[pos])?;
-                scan.row(&t, hour, &r, (b.id, pos as u32), None)?;
-            }
-            let skipped = scan.skipped_times();
-            let batch = scan.finish(hour, BatchSource::Sealed, true);
-            let id = out.keys.text_id(mint);
-            let mut rows: HashMap<u32, u32> = HashMap::with_capacity(ps.len());
-            for &pos in ps {
-                let r = row::from_value(&values[pos])?;
+                c.scan.row(&t, hour, &r, (b.id, pos as u32), None)?;
                 if let Some(l) = r.provider_line().and_then(|l| u32::try_from(l).ok()) {
-                    rows.insert(l, pos as u32);
+                    c.rows.insert(l, (at, pos as u32));
                 }
-            }
-            piece.push_batch(&mut out.keys, id, &batch, skipped, &|l| {
-                rows.get(&l).copied()
-            })?;
-            for &pos in ps {
-                let r = row::from_value(&values[pos])?;
                 self.push_create(&r, out)?;
             }
+            c.pieces.push(at);
+            c.done(b.id, multi, open, hour, out)?;
         }
-        Ok(piece)
+        Ok(())
     }
 
     fn push_create(&self, r: &Row<'_>, out: &mut Hour) -> Result<()> {
@@ -292,6 +345,75 @@ impl AllHours {
                 line: u32::try_from(line).context("provider line")?,
                 creator,
             });
+        }
+        Ok(())
+    }
+}
+
+/// The read of one mint over the hour's blocks it is in.
+struct Carry {
+    mint: String,
+    scan: Scan,
+    /// The pieces (blocks) it is in, in order.
+    pieces: Vec<usize>,
+    /// Piece and row of each of its provider lines (a line twice: the last).
+    rows: HashMap<u32, (usize, u32)>,
+}
+
+impl Carry {
+    fn new(mint: &str) -> Carry {
+        Carry {
+            mint: mint.to_owned(),
+            scan: Scan::new(&target(mint)),
+            pieces: Vec::new(),
+            rows: HashMap::new(),
+        }
+    }
+
+    /// After block `block`: finished unless the mint has a later block.
+    fn done(
+        self,
+        block: u32,
+        multi: &HashMap<String, u32>,
+        open: &mut HashMap<String, Carry>,
+        hour: i64,
+        out: &mut Hour,
+    ) -> Result<()> {
+        match multi.get(&self.mint) {
+            Some(&last) if block < last => {
+                open.insert(self.mint.clone(), self);
+                Ok(())
+            }
+            _ => self.finish(hour, out),
+        }
+    }
+
+    /// The mint's trades of the hour, one run per block (rejected times on
+    /// its first).
+    fn finish(self, hour: i64, out: &mut Hour) -> Result<()> {
+        let skipped = self.scan.skipped_times();
+        let batch = self.scan.finish(hour, BatchSource::Sealed, true);
+        let mint = out.keys.text_id(&self.mint);
+        let mut by_piece: Vec<Vec<usize>> = vec![Vec::new(); self.pieces.len()];
+        for i in 0..batch.len {
+            let p = self
+                .rows
+                .get(&batch.line[i])
+                .and_then(|(p, _)| self.pieces.iter().position(|x| x == p))
+                .unwrap_or(0);
+            by_piece[p].push(i);
+        }
+        let mut skipped = Some(skipped);
+        for (k, rows) in by_piece.iter().enumerate() {
+            let s = if k == 0 {
+                skipped.take().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let lines = &self.rows;
+            out.pieces[self.pieces[k]].push_rows(&mut out.keys, mint, &batch, rows, s, &|l| {
+                lines.get(&l).map(|x| x.1)
+            })?;
         }
         Ok(())
     }

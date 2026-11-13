@@ -69,6 +69,30 @@ fn read_once(
     w: Window,
     events: bool,
 ) -> (Vec<T>, Vec<(i64, u32, i64, Option<String>)>, u64) {
+    if events {
+        return read_raw(reader, m, w, true, false);
+    }
+    // The sequence and `order.flags` from a read `withOrder`; `market.flags`
+    // from a plain read (its chain bits follow the provider order).
+    let (mut trades, creates, skipped) = read_raw(reader, m, w, false, true);
+    let (plain, _, _) = read_raw(reader, m, w, false, false);
+    let flags: HashMap<(i64, u32, u16), u16> = plain
+        .iter()
+        .map(|t| ((t.hour, t.line, t.op), t.market_flags))
+        .collect();
+    for t in &mut trades {
+        t.market_flags = flags[&(t.hour, t.line, t.op)];
+    }
+    (trades, creates, skipped)
+}
+
+fn read_raw(
+    reader: &dyn HistoryReader,
+    m: &str,
+    w: Window,
+    events: bool,
+    order: bool,
+) -> (Vec<T>, Vec<(i64, u32, i64, Option<String>)>, u64) {
     let (mut trades, mut creates, mut skipped) = (Vec::new(), Vec::new(), 0u64);
     let mut after = None;
     loop {
@@ -84,7 +108,7 @@ fn read_once(
             // order of `withOrder` is each token's sequence).
             with_market: true,
             with_events: events,
-            with_order: !events,
+            with_order: order,
             with_tx: false,
         };
         let Some(b) = reader.read_hour(&r).unwrap() else {
@@ -127,9 +151,9 @@ fn read_once(
                 quote_amount: b.quote_amount[i],
                 token_amount: b.token_amount[i],
                 slot: b.slot[i] as u64,
-                tx: b.order.as_ref().unwrap().tx_index[i],
-                event: b.order.as_ref().unwrap().event_index[i],
-                order_flags: b.order.as_ref().unwrap().flags[i],
+                tx: b.order.as_ref().map_or(u32::MAX, |o| o.tx_index[i]),
+                event: b.order.as_ref().map_or(u16::MAX, |o| o.event_index[i]),
+                order_flags: b.order.as_ref().map_or(32, |o| o.flags[i]),
                 market_flags: b.market.as_ref().unwrap().flags[i] & pc::MARKET_FLAG_BITS as u16,
             });
         }
@@ -571,7 +595,16 @@ pub fn reference(
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(m) = tokens.get(i) else { break };
-                        let (trades, _, skipped) = read_once(reader, m, plan.range, false);
+                        // Trades read over whole hour files (an hour around
+                        // the range): `market.flags`' chain bits are those
+                        // of the token's whole hour; the range is applied
+                        // when measuring. Rejected operations: the range's.
+                        let wide = Window {
+                            since: (plan.range.since - 3_600_000).max(0),
+                            until: plan.range.until + 3_600_000,
+                        };
+                        let (trades, _, _) = read_once(reader, m, wide, false);
+                        let (_, _, skipped) = read_once(reader, m, plan.range, false);
                         let creates = if plan.needs_creations() {
                             read_once(reader, m, cw, true).1
                         } else {
