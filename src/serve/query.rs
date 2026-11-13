@@ -1487,28 +1487,107 @@ impl<'a> RowReader<'a> {
     }
 }
 
-/// Reads, in one overlapped batch, the addresses of the token ids of
-/// `kept` whose amount passes `which`.
+/// A token of a search not named yet: its id in the index, or its
+/// address's key (`history::address_key`, from an hour's summary).
+#[derive(Debug)]
+enum Unnamed {
+    Id(u32),
+    Key(Vec<u8>),
+}
+type Name = Result<String, Unnamed>;
+
+/// Reads, in one overlapped batch, the addresses of the tokens of `kept`
+/// whose amount passes `which`.
 fn resolve(
     s: &Store,
-    kept: &mut [(i128, Result<String, u32>, Volume)],
+    kept: &mut [(i128, Name, Volume)],
     which: impl Fn(i128) -> bool,
 ) -> Result<()> {
     let ids: Vec<u32> = kept
         .iter()
         .filter(|k| which(k.0))
-        .filter_map(|k| k.1.as_ref().err().copied())
+        .filter_map(|k| match &k.1 {
+            Err(Unnamed::Id(id)) => Some(*id),
+            _ => None,
+        })
         .collect();
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let names: HashMap<u32, String> = s.addresses(&ids)?.into_iter().collect();
+    let names: HashMap<u32, String> = if ids.is_empty() {
+        HashMap::new()
+    } else {
+        s.addresses(&ids)?.into_iter().collect()
+    };
     for k in kept.iter_mut().filter(|k| which(k.0)) {
-        if let Err(id) = k.1 {
-            k.1 = Ok(names.get(&id).context("token address")?.clone());
+        match &k.1 {
+            Err(Unnamed::Id(id)) => k.1 = Ok(names.get(id).context("token address")?.clone()),
+            Err(Unnamed::Key(key)) => k.1 = Ok(key_text(key)?),
+            Ok(_) => {}
         }
     }
     Ok(())
+}
+
+/// The address of a key (`history::address_key`).
+fn key_text(key: &[u8]) -> Result<String> {
+    Ok(if key.len() == 32 {
+        bs58::encode(key).into_string()
+    } else {
+        String::from_utf8(key.to_vec())?
+    })
+}
+
+impl Volume {
+    /// The minutes of `[since, until)` of an hour's summary of a token in
+    /// `quote` (its key), and its rejected operations, as [`Volume::add`]
+    /// adds them from the token's row.
+    fn add_summary(
+        &mut self,
+        t: &crate::derived_summary::Token,
+        quote: &[u8],
+        since: i64,
+        until: i64,
+    ) -> Result<()> {
+        self.skipped += t.skipped;
+        for (q, minutes) in &t.quotes {
+            if q.as_slice() != quote {
+                continue;
+            }
+            for m in minutes {
+                let at = (m.minute as i64) * 60_000;
+                if at < since || at >= until {
+                    continue;
+                }
+                self.buy = self
+                    .buy
+                    .checked_add(m.buy_quote)
+                    .context("volume overflow")?;
+                self.sell = self
+                    .sell
+                    .checked_add(m.sell_quote)
+                    .context("volume overflow")?;
+                self.buys += m.buys;
+                self.sells += m.sells;
+            }
+        }
+        Ok(())
+    }
+    fn merge(&mut self, v: Volume) -> Result<()> {
+        self.buy = self.buy.checked_add(v.buy).context("volume overflow")?;
+        self.sell = self.sell.checked_add(v.sell).context("volume overflow")?;
+        self.buys += v.buys;
+        self.sells += v.sells;
+        self.skipped += v.skipped;
+        Ok(())
+    }
+}
+
+/// Hours of a search read from their summaries (`derived_summary`) so far
+/// (measurement and tests).
+pub static SUMMARY_HOURS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// `TOKEN_HISTORY_DERIVED_READS=off`: searches and `/totals` read the
+/// index and blocks only.
+fn summaries_on() -> bool {
+    !std::env::var("TOKEN_HISTORY_DERIVED_READS")
+        .is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false"))
 }
 
 fn scaled(s: &str) -> Result<i128> {
@@ -1610,8 +1689,41 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
     let whole = until - since >= 86400;
     let first_hour = since / 3600 - 1;
     let end_hour = (until / 3600).saturating_add(i64::from(until % 3600 != 0)) + 1;
+    // Tokens of the hours read from their summaries, by address key.
+    let mut by_key: HashMap<Vec<u8>, Volume> = HashMap::new();
+    let quote_key = crate::history::address_key(quote);
     in_read_tx(&s.db, || {
         let layout = TokenLayout::of(&s.db)?;
+        // The hours whose token rows (`hod >= 0`) are read: from their
+        // summary when current (the rows' curves, copied), in the same read
+        // transaction as the rows.
+        let hours = if whole {
+            days[0] * 24..(days[1] + 1) * 24
+        } else {
+            first_hour..end_hour
+        };
+        let mut summarized: HashSet<i64> = HashSet::new();
+        if summaries_on() {
+            for h in hours.filter(|h| s.hours.contains_key(h)) {
+                budget.check()?;
+                let Some(sm) = crate::derived_summary::current(s.directory(), &s.db, h) else {
+                    continue;
+                };
+                for t in &sm.tokens {
+                    by_key.entry(t.key.clone()).or_default().add_summary(
+                        t,
+                        &quote_key,
+                        since * 1000,
+                        until * 1000,
+                    )?;
+                }
+                summarized.insert(h);
+            }
+        }
+        SUMMARY_HOURS.fetch_add(
+            summarized.len() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         let mut reader = RowReader::new(s, &budget)?;
         for place in layout.places() {
             for day in days[0]..=days[1] {
@@ -1630,7 +1742,7 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
                 for (mint, hod) in reader.keys(place, day, lo, hi)? {
                     budget.check()?;
                     count_work(|w| w.rows_scanned += 1);
-                    if !s.published(day, hod) {
+                    if !s.published(day, hod) || summarized.contains(&(day * 24 + hod)) {
                         continue;
                     }
                     reader.push((mint, day, hod));
@@ -1654,23 +1766,51 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
         })?;
         by_address.retain(|_, v| v.buys + v.sells + v.skipped > 0);
     }
-    let merged: Vec<(Result<String, u32>, Volume)> = if by_address.is_empty() {
-        by_mint.into_iter().map(|(id, v)| (Err(id), v)).collect()
-    } else {
+    let merged: Vec<(Name, Volume)> = if by_address.is_empty() && by_key.is_empty() {
+        by_mint
+            .into_iter()
+            .map(|(id, v)| (Err(Unnamed::Id(id)), v))
+            .collect()
+    } else if by_key.is_empty() {
         let ids: Vec<u32> = by_mint.keys().copied().collect();
         let names: HashMap<u32, String> = s.addresses(&ids)?.into_iter().collect();
         for (id, v) in by_mint {
             budget.check()?;
-            let e = by_address
+            by_address
                 .entry(names.get(&id).context("token address")?.clone())
-                .or_default();
-            e.buy = e.buy.checked_add(v.buy).context("volume overflow")?;
-            e.sell = e.sell.checked_add(v.sell).context("volume overflow")?;
-            e.buys += v.buys;
-            e.sells += v.sells;
-            e.skipped += v.skipped;
+                .or_default()
+                .merge(v)?;
         }
         by_address.into_iter().map(|(m, v)| (Ok(m), v)).collect()
+    } else {
+        // Summaries name tokens by key: the rows' ids and the open hours'
+        // addresses are merged by key too.
+        let ids: Vec<u32> = by_mint.keys().copied().collect();
+        let keys: HashMap<u32, [u8; 32]> = if ids.is_empty() {
+            HashMap::new()
+        } else {
+            crate::pread::records::<32>(&s.addrs, &ids)?
+                .into_iter()
+                .collect()
+        };
+        for (id, v) in by_mint {
+            budget.check()?;
+            by_key
+                .entry(keys.get(&id).context("token address")?.to_vec())
+                .or_default()
+                .merge(v)?;
+        }
+        for (m, v) in by_address {
+            budget.check()?;
+            by_key
+                .entry(crate::history::address_key(&m))
+                .or_default()
+                .merge(v)?;
+        }
+        by_key
+            .into_iter()
+            .map(|(k, v)| (Err(Unnamed::Key(k)), v))
+            .collect()
     };
     let mut cov = coverage_live(s, &live, since * 1000, until * 1000)?;
     let skipped: u64 = merged.iter().map(|v| v.1.skipped).sum();
@@ -1703,7 +1843,7 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
     // are read only for the tokens that can be in this page: those of the
     // cursor's amount (ordered by mint against it), then those of an amount
     // at least the `lim + 1`-th largest left (one overlapped batch each).
-    let mut kept: Vec<(i128, Result<String, u32>, Volume)> = Vec::new();
+    let mut kept: Vec<(i128, Name, Volume)> = Vec::new();
     for (key, v) in merged {
         let amount = v.total()?;
         if v.buys + v.sells == 0 || amount < min || amount > max {
@@ -2039,10 +2179,21 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
             check_work(start, s.blocks_read)?;
             sealed.push(Curves::decode(&data)?);
         }
+        let key = crate::history::address_key(mint);
+        let summaries = summaries_on();
         'find: for (hour, source) in sealed_sources(s, mint, false, since, until)? {
             let Source::Blocks(blocks) = source else {
                 continue;
             };
+            // An hour whose summary has no `create` row of the token: its
+            // blocks have none either.
+            if summaries
+                && crate::derived_summary::current_creates(s.directory(), &s.db, hour)
+                    .is_some_and(|c| !c.contains(&key))
+            {
+                SUMMARY_HOURS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             for block in blocks {
                 check_work(start, s.blocks_read)?;
                 for row in s.block(hour, block)?.1 {

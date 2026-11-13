@@ -89,6 +89,7 @@ fn requests(scope: &Scope, since: i64, until: i64, quick: bool) -> Vec<ReadReque
                 with_events: bits & 4 != 0,
                 with_order: bits & 8 != 0,
                 with_tx: bits & 16 != 0,
+                columns: None,
             });
         }
     }

@@ -33,6 +33,7 @@ fn read(
         with_events: mode == 2,
         with_order: mode == 2,
         with_tx: false,
+        columns: None,
     };
     let t = Instant::now();
     let mut out = Vec::new();

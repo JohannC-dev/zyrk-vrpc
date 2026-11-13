@@ -224,7 +224,7 @@ fn filter(batch: &HourBatch, request: &ReadRequest) -> HourBatch {
         out.quote_price_usd.push(batch.quote_price_usd[i]);
         out.usd_value.push(batch.usd_value[i]);
     }
-    if let (true, Some(m)) = (request.with_market, &batch.market) {
+    if let (true, Some(m)) = (request.reads_market(), &batch.market) {
         let mut o = MarketColumns::with_capacity(keep.len());
         for &i in &keep {
             o.token_reserve.push(m.token_reserve[i]);
@@ -270,7 +270,10 @@ fn filter(batch: &HourBatch, request: &ReadRequest) -> HourBatch {
             .map(|all| keep.iter().map(|&i| all[i].clone()).collect());
     }
     out.shrink();
-    out
+    match request.batch_columns() {
+        Some(mask) => out.select(mask),
+        None => out,
+    }
 }
 
 /// A batch of `rows` synthetic trades in `hour`, for tests: trader `trader`,
@@ -380,6 +383,7 @@ pub fn sample_batch(hour: i64, rows: usize, trader: &str, mint: &str) -> HourBat
                 .map(|i| if i + 1 == rows { 16 } else { 1 | 8 })
                 .collect(),
         }),
+        columns: None,
     }
 }
 

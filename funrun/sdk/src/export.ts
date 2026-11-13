@@ -87,6 +87,13 @@ export interface ExportRead {
   readonly withEvents?: boolean;
   readonly withOrder?: boolean;
   readonly withTx?: boolean;
+  /**
+   * Only these columns of each batch (names of `HourBatch` columns, e.g.
+   * `timeMs`, `market.flags`): smaller files, and reads of pre-decoded
+   * columns only are served faster. A local read with `columns` uses an
+   * export of these columns or more, or one without `columns`.
+   */
+  readonly columns?: readonly string[];
   /** Download every hour again, even those of a finished export. */
   readonly refresh?: boolean;
 }
@@ -464,6 +471,7 @@ async function exportPart(
       with_order: String(s.withOrder),
       with_tx: String(!!s.withTx),
     };
+    if (s.columns) query.columns = s.columns.join(",");
     if (meta.afterHour !== null) query.after_hour = String(meta.afterHour);
     const answer = await http.raw(
       `/v1/functions/history/${s.scope}/${encodeURIComponent(s.key)}`,

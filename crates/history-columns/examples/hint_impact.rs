@@ -58,6 +58,7 @@ fn main() -> Result<()> {
         with_events: false,
         with_order: false,
         with_tx: false,
+        columns: None,
     };
     let mut all: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
     let mut first: [Vec<f64>; 2] = [Vec::new(), Vec::new()];

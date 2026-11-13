@@ -888,3 +888,65 @@ fn compute_reservations_racing_with_releases_stay_within_the_day() {
     assert!(granted <= DAY_MS, "{granted} ms granted out of {DAY_MS}");
     assert!(granted >= DAY_MS - 3, "{granted}");
 }
+
+/// The header of an exported hour (`ZHB1`).
+fn hour_header(file: &[u8]) -> Value {
+    let raw = zstd::stream::decode_all(file).unwrap();
+    assert_eq!(&raw[..4], b"ZHB1");
+    let n = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+    serde_json::from_slice(&raw[8..8 + n]).unwrap()
+}
+
+#[tokio::test]
+async fn an_export_with_columns_holds_those_columns() {
+    let built = store();
+    let h = Harness::new();
+    let s = serve(&h, Some(export(&built, ExportLimits::default()))).await;
+    let mint = address("mint", 0);
+    let base = path("token", &mint, None);
+    let full = s.get(&base, "acct", Some(TOKEN)).await;
+    assert_eq!(full.status, 200, "{}", full.meta);
+    let all = hour_header(&full.file);
+    assert!(all.get("columnSet").is_none());
+    let some = s
+        .get(
+            &format!("{base}&columns=timeMs,trader,market.flags"),
+            "acct",
+            Some(TOKEN),
+        )
+        .await;
+    assert_eq!(some.status, 200, "{}", some.meta);
+    let head = hour_header(&some.file);
+    // `with_market=true` in the path: every market column comes too.
+    let names: Vec<&str> = head["columns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c[0].as_str().unwrap())
+        .collect();
+    assert_eq!(&names[..2], ["timeMs", "trader"]);
+    assert!(
+        names
+            .iter()
+            .all(|n| *n == "timeMs" || *n == "trader" || n.starts_with("market."))
+    );
+    assert_eq!(head["columnSet"].as_array().unwrap().len(), 2 + 12);
+    assert_eq!(head["length"], all["length"]);
+    assert!(some.file.len() < full.file.len());
+    let without_market = s
+        .get(
+            &format!("{}&columns=timeMs", base.replace("&with_market=true", "")),
+            "acct",
+            Some(TOKEN),
+        )
+        .await;
+    assert_eq!(
+        hour_header(&without_market.file)["columnSet"],
+        json!(["timeMs"])
+    );
+    let bad = s
+        .get(&format!("{base}&columns=nope"), "acct", Some(TOKEN))
+        .await;
+    assert_eq!(bad.status, 400, "{}", bad.meta);
+    h.close().await;
+}

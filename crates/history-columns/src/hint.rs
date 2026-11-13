@@ -168,6 +168,8 @@ impl ColumnsReader {
                     && r.until_ms - r.since_ms <= token_history::serve::query::MAX_WINDOW_MS
                     && scan(r).0 <= scan(r).1
                     && !self.ahead.reads_ahead(r)
+                    // Hints read blocks: not for reads of derived files.
+                    && !self.reads_derived(r)
                     && seen.insert(ident(r))
             })
             .take(MAX_HINTED)

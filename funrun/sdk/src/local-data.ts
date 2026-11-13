@@ -35,6 +35,8 @@ import {
   type Realm,
   nodeRealm,
   COLUMNS,
+  COLUMN_NAMES,
+  columnBytes,
   MARKET_COLUMNS,
   ORDER_COLUMNS,
   TX_COLUMNS,
@@ -57,6 +59,11 @@ export interface ReadSpec {
   readonly withOrder: boolean;
   /** Absent from exports written before transaction ids (false). */
   readonly withTx?: boolean;
+  /**
+   * `columns` of the read, in {@link COLUMN_NAMES} order; absent: every
+   * column. An export with columns serves reads of some of them.
+   */
+  readonly columns?: readonly string[];
 }
 
 /** `coverage` of the export window, as the server computed it. */
@@ -97,9 +104,21 @@ export function spec(input: {
   withEvents?: boolean | undefined;
   withOrder?: boolean | undefined;
   withTx?: boolean | undefined;
+  columns?: readonly string[] | null | undefined;
 }): ReadSpec {
   const withEvents = !!input.withEvents;
+  const columns = input.columns ?? undefined;
+  if (columns)
+    for (const c of columns)
+      if (!COLUMN_NAMES.includes(c))
+        throw failed(
+          "invalid_argument",
+          `Unknown column in columns (names of HourBatch columns, e.g. "timeMs", "market.flags"): ${c}`,
+        );
   return {
+    ...(columns
+      ? { columns: COLUMN_NAMES.filter((c) => columns.includes(c)) }
+      : {}),
     scope: input.scope,
     key: input.key,
     side: input.side ?? "any",
@@ -116,7 +135,11 @@ const flagsOf = (s: ReadSpec) =>
   (s.withMarket ? "m" : "") +
   (s.withEvents ? "e" : "") +
   (s.withOrder ? "o" : "") +
-  (s.withTx ? "t" : "");
+  (s.withTx ? "t" : "") +
+  (s.columns
+    ? "c" +
+      createHash("sha256").update(s.columns.join(",")).digest("hex").slice(0, 8)
+    : "");
 
 /** Directory name of an exported read. */
 export function readId(s: ReadSpec, sinceMs: number, untilMs: number): string {
@@ -133,6 +156,24 @@ const sameSpec = (a: ReadSpec, b: ReadSpec) =>
   a.withEvents === b.withEvents &&
   a.withOrder === b.withOrder &&
   !!a.withTx === !!b.withTx;
+
+/** An export of `have`'s columns serves a read of `want`'s. */
+const holds = (have: ReadSpec, want: ReadSpec) =>
+  have.columns === undefined
+    ? have.withMarket ||
+      !(want.columns ?? []).some((c) => c.startsWith("market."))
+    : want.columns !== undefined &&
+      want.columns.every((c) => have.columns!.includes(c));
+
+/** The columns of a read's batches: `columns`, and every market one with `withMarket`. */
+export const batchColumns = (s: ReadSpec): readonly string[] | undefined =>
+  s.columns === undefined
+    ? undefined
+    : s.withMarket
+      ? COLUMN_NAMES.filter(
+          (c) => s.columns!.includes(c) || c.startsWith("market."),
+        )
+      : s.columns;
 
 /** The `zyrk export` command that would produce a read. */
 export function exportCommand(
@@ -152,6 +193,7 @@ export function exportCommand(
     s.withEvents ? "--with-events" : "",
     s.withOrder ? "--with-order" : "",
     s.withTx ? "--with-tx" : "",
+    s.columns ? `--columns ${s.columns.join(",") || '""'}` : "",
     refresh ? "--refresh" : "",
   ]
     .filter(Boolean)
@@ -317,6 +359,102 @@ function recut(raw: RawHour, keep: readonly number[]): RawHour {
   return parseHour(encodeHour(next as unknown as HourBatch));
 }
 
+/**
+ * The batch of a read with `columns`: those columns only, and a dictionary
+ * of the addresses they name, in order of first use (trade by trade:
+ * `mint`, `pool`, `trader`, `quoteMint`, `market.creatorFeeRecipient`,
+ * `market.signer`), as the service builds it.
+ */
+export function selectColumns(raw: RawHour, names: readonly string[]): RawHour {
+  const b = batchOf(raw);
+  const h = raw.header;
+  const has = (n: string) => names.includes(n);
+  const dict = new Map<string, number>();
+  const addresses: string[] = [];
+  const map = (index: number) => {
+    if (index < 0 || index >= b.addresses.length) return index;
+    const a = b.addresses[index]!;
+    let i = dict.get(a);
+    if (i === undefined) {
+      i = addresses.length;
+      addresses.push(a);
+      dict.set(a, i);
+    }
+    return i;
+  };
+  const cols = b as unknown as Record<string, ArrayLike<number> | undefined>;
+  const m = b.market as unknown as
+    | Record<string, ArrayLike<number> | undefined>
+    | undefined;
+  const marketNames = MARKET_COLUMNS.map(([n]) => n).filter((n) =>
+    has(`market.${n}`),
+  );
+  const refs: [ArrayLike<number>, Int32Array][] = [];
+  const ref = (source: ArrayLike<number> | undefined) => {
+    if (!source) throw new Error("column missing from the export");
+    const out = new Int32Array(b.length);
+    refs.push([source, out]);
+    return out;
+  };
+  const remapped = new Map<string, Int32Array>();
+  for (const f of ["mint", "pool", "trader", "quoteMint"])
+    if (has(f)) remapped.set(f, ref(cols[f]));
+  for (const f of ["creatorFeeRecipient", "signer"])
+    if (m && has(`market.${f}`)) remapped.set(`market.${f}`, ref(m[f]));
+  for (let i = 0; i < b.length; i++)
+    for (const [source, out] of refs) out[i] = map(source[i]!);
+  const next: Record<string, unknown> = {
+    hour: h.hour,
+    source: h.source,
+    complete: h.complete,
+    skipped: h.skipped,
+    length: b.length,
+    addresses,
+  };
+  const typed = (name: string, v: ArrayLike<number> | undefined) => {
+    const r = remapped.get(name);
+    if (!r) return v;
+    // The column's own type (Uint32Array or Int32Array).
+    const Ctor = (
+      v as unknown as { constructor: new (x: Int32Array) => unknown }
+    ).constructor;
+    return new Ctor(r);
+  };
+  for (const [name] of COLUMNS)
+    if (has(name)) {
+      if (cols[name] === undefined)
+        throw new Error(`column ${name} missing from the export`);
+      next[name] = typed(name, cols[name]);
+    }
+  if (b.signatures) next.signatures = b.signatures;
+  if (marketNames.length > 0) {
+    if (m)
+      next.market = Object.fromEntries(
+        marketNames.map((n) => {
+          if (m[n] === undefined)
+            throw new Error(`column market.${n} missing from the export`);
+          return [n, typed(`market.${n}`, m[n])];
+        }),
+      );
+    // An empty batch has the market columns asked for, empty.
+    else if (b.length === 0) next.market = {};
+    else throw new Error("market columns missing from the export");
+  }
+  if (b.order) next.order = b.order;
+  if (b.tx) next.tx = b.tx;
+  const encoded = parseHour(encodeHour(next as unknown as HourBatch));
+  // Always the set asked for (`encodeHour` writes one only when columns
+  // are missing).
+  return {
+    header: {
+      ...encoded.header,
+      columnSet: names,
+      ...(h.skippedTimes ? { skippedTimes: h.skippedTimes } : {}),
+    },
+    bytes: encoded.bytes,
+  };
+}
+
 const withComplete = (raw: RawHour, complete: boolean): RawHour =>
   raw.header.complete === complete
     ? raw
@@ -326,13 +464,11 @@ const withComplete = (raw: RawHour, complete: boolean): RawHour =>
 
 /** What a batch costs against `readBytes`, as the service counts it. */
 export function batchBytes(h: HourHeader): number {
+  const set = h.columnSet;
   const perRow =
-    4 +
-    2 +
-    14 * 8 +
-    4 +
-    4 * 4 +
-    (h.market ? 75 : 0) +
+    (set
+      ? set.reduce((n, c) => n + columnBytes(c), 0)
+      : 4 + 2 + 14 * 8 + 4 + 4 * 4 + (h.market ? 75 : 0)) +
     (h.order ? 15 : 0) +
     (h.tx ? 7 : 0);
   let strings = 0;
@@ -391,7 +527,13 @@ export class LocalData {
   /** The narrowest export with these options whose window holds `[since, until)`. */
   find(s: ReadSpec, since: number, until: number): ReadMeta | undefined {
     return this.reads()
-      .filter((r) => sameSpec(r, s) && r.sinceMs <= since && until <= r.untilMs)
+      .filter(
+        (r) =>
+          sameSpec(r, s) &&
+          holds(r, s) &&
+          r.sinceMs <= since &&
+          until <= r.untilMs,
+      )
       .sort((a, b) => a.untilMs - a.sinceMs - (b.untilMs - b.sinceMs))[0];
   }
 
@@ -526,7 +668,9 @@ export class LocalData {
             ...(s.withSignatures ? { signatures: [] } : {}),
           };
           for (const [name] of COLUMNS) empty[name] = new Uint8Array(0);
-          const parsed = parseHour(encodeHour(empty as unknown as HourBatch));
+          let parsed = parseHour(encodeHour(empty as unknown as HourBatch));
+          const only = batchColumns(s);
+          if (only) parsed = selectColumns(parsed, only);
           return {
             batch: batchOf(parsed, realm),
             bytes: 0,
@@ -541,6 +685,18 @@ export class LocalData {
           "partial_coverage",
           `hour ${hour} holds ${raw.header.skipped} operation(s) of this scope that normalization rejects; retry with allowPartial`,
         );
+      const only = batchColumns(s);
+      if (only) {
+        try {
+          raw = selectColumns(raw, only);
+        } catch (e) {
+          throw corrupt(
+            `An hour of ${readId(meta, meta.sinceMs, meta.untilMs)}`,
+            e,
+            exportCommand(meta, meta.sinceMs, meta.untilMs, true),
+          );
+        }
+      }
       return {
         batch: batchOf(raw, realm),
         bytes: batchBytes(raw.header),

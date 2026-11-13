@@ -162,6 +162,7 @@ Les fenêtres de lecture `q` :
   withEvents?: boolean;     // ajouter les événements de pool (side 2), implique withMarket
   withOrder?: boolean;      // ordre réel on-chain : batch.order, lot trié dans cet ordre
   withTx?: boolean;         // transaction de chaque trade : batch.tx (7 octets par trade), ordre du lot inchangé
+  columns?: Column[];       // seulement ces colonnes du lot (voir « Ne lire que certaines colonnes »)
 }
 ```
 
@@ -174,6 +175,11 @@ Un lot `live` peut encore changer une fois l'heure scellée.
 **secondes** (multiples de 60), `min`/`max` en montants décimaux de la quote
 (chaînes), `quote`, `currency`, `limit`, `allow_partial`. Pas de `cursor` :
 l'itérateur s'en charge.
+Une page couvrant une heure coûte environ 35 ms au service, une page de 24 h
+environ 0,25 s (mesuré sur une vraie journée ; 0,28 s et 1,3 s avant les
+résumés d'heure). `tokenTotals` d'un token créé avant la période conservée
+ne relit plus ses blocs pour chercher une création absente (150 ms → 15 ms
+sur 24 h de données ; l'écart grandit avec la période conservée).
 
 ## L'historique en colonnes
 
@@ -217,6 +223,96 @@ valides pendant toute l'exécution. Les nombres absents valent `NaN`.
 | `signatures?`                                       | `(string \| null)[]`         | seulement avec `withSignatures: true` ; `null` si non conservée            |
 | `order?`                                            | `OrderColumns`               | seulement avec `withOrder: true` : ordre réel dans la chaîne (ci-dessous)  |
 | `tx?`                                               | `TxColumns`                  | seulement avec `withTx: true` : transaction du trade et rang dans celle-ci (ci-dessous) |
+
+### Ne lire que certaines colonnes (`columns`)
+
+`columns` liste les colonnes du lot dont votre code a besoin, par leur nom
+(`"timeMs"`, `"quoteRaw"`, `"trader"`, `"market.flags"`…). Le lot ne porte
+alors que celles-là (les autres valent `undefined`), plus toujours `hour`,
+`source`, `complete`, `skipped`, `length` et `addresses`. Sans `columns`,
+rien ne change.
+
+- **Mêmes valeurs** qu'une lecture sans `columns`, trade pour trade, dans le
+  même ordre, avec le même `skipped` et le même `complete`. Une seule
+  différence : `addresses` ne garde que les adresses que vos colonnes
+  nomment (dans l'ordre où elles apparaissent, trade après trade : `mint`,
+  `pool`, `trader`, `quoteMint`, `market.creatorFeeRecipient`,
+  `market.signer`) ; les index changent donc, pas les adresses
+  (`addressAt(batch, batch.trader[i])` donne la même adresse). Une liste vide
+  (`columns: []`) ne lit que les longueurs.
+- **Colonnes rapides.** `line`, `op`, `slot`, `timeMs`, `side`, `protocol`,
+  `mint`, `trader`, `quoteMint`, `tokenRaw`, `tokenDecimals`, `quoteRaw`,
+  `quoteDecimals`, `tokenAmount`, `quoteAmount` et `market.flags` sont gardées
+  déjà décodées pour chaque heure scellée. Une lecture `tokenTrades` qui ne
+  demande **que** celles-là, sans option `with*`, est servie depuis elles :
+  mêmes valeurs, beaucoup moins de travail. Les autres colonnes (`price`,
+  `pool`, `receivedMs`, prix du fournisseur, autres colonnes de `market`) et
+  les options `with*` se lisent comme sans `columns`. Le prix d'exécution
+  est `quoteAmount[i] / tokenAmount[i]` (exact depuis `quoteRaw` et
+  `tokenRaw`) ; `price` est le prix donné par le fournisseur.
+- `market.flags` seul (sans `withMarket`) donne `batch.market.flags` et rien
+  d'autre de `market`. Ses bits de chaîne (`chainBreak`, `chainUnchecked`)
+  dépendent du lot : quand votre fenêtre coupe les trades d'un token dans une
+  heure, cette heure se lit depuis les données complètes (même résultat,
+  plus lent). Fenêtres en heures entières : toujours rapide.
+- `walletTrades` accepte `columns` (mêmes règles, lot réduit, moins d'octets
+  comptés) mais n'est pas servi depuis les colonnes rapides.
+- **Limite de lecture.** Un lot compte les octets de ses colonnes
+  seulement (`readBytes`) : 4 colonnes de 8 octets au lieu de 138 octets par
+  trade, environ 4 fois plus de trades lus pour la même limite.
+- Un nom inconnu, ou `columns` qui n'est pas un tableau de chaînes :
+  `invalid_argument`.
+
+Mesuré sur une vraie journée (22 M trades), 500 tokens les plus actifs lus
+sur 24 h, 4 fils, `columns: ["timeMs", "side", "trader", "tokenRaw",
+"quoteRaw", "quoteMint"]` contre une lecture complète : CPU du service
+7,4 s → 2,7 s à chaud (2,5 fois moins), durée 1,9 s → 0,8 s ; à froid
+(cache disque vide) CPU 8,2 s → 3,3 s, durée 3,4 s → 1,9 s ; 3,7 fois moins
+d'octets comptés.
+
+Exemple : un backtest sur les tokens les plus actifs d'une journée.
+
+```js
+const COLS = ["timeMs", "side", "tokenRaw", "quoteRaw", "quoteMint"];
+const SOL = "So11111111111111111111111111111111111111112";
+
+export default defineProgram({
+  functions: {
+    backtest: async (ctx, { sinceMs, untilMs }) => {
+      // Les 200 tokens au plus gros volume SOL de la fenêtre.
+      const mints = [];
+      for await (const page of ctx.data.volumeSearch({
+        since: sinceMs / 1000, until: untilMs / 1000, limit: 200,
+      })) {
+        for (const item of page.items) mints.push(item.mint);
+        break;
+      }
+      const results = [];
+      for (const mint of mints) {
+        let position = 0n, cost = 0n, pnl = 0n, last = null;
+        const trades = ctx.data.tokenTrades(mint, { sinceMs, untilMs, allowPartial: true, columns: COLS });
+        for await (const b of trades) {
+          const sol = b.addresses.indexOf(SOL);
+          for (let i = 0; i < b.length; i++) {
+            if (b.quoteMint[i] !== sol) continue;
+            // Prix d'exécution : quoteRaw / tokenRaw (montants exacts).
+            last = [b.quoteRaw[i], b.tokenRaw[i]];
+            if (b.side[i] === 0 && position === 0n) {
+              position = b.tokenRaw[i]; cost = b.quoteRaw[i];
+            } else if (b.side[i] === 1 && position > 0n) {
+              pnl += (position * b.quoteRaw[i]) / b.tokenRaw[i] - cost;
+              position = 0n;
+            }
+          }
+        }
+        results.push({ mint, pnlLamports: String(pnl), open: position > 0n });
+      }
+      results.sort((a, b) => (BigInt(b.pnlLamports) > BigInt(a.pnlLamports) ? 1 : -1));
+      return results.slice(0, 20);
+    },
+  },
+});
+```
 
 ### Ordre réel on-chain (`withOrder`)
 
@@ -895,6 +991,27 @@ besoin le joignent à la lecture, par la ligne dans le bloc, s'il est à jour
   ≈ 12,5 Go à 30 jours, ≈ 25 Go à 60 jours ; des numéros globaux de traders
   feraient ≈ 14 o, option pour plus tard).
 - `thp2-derived status|verify|build` pour l'exploitation.
+- **Lus aussi par `ctx.data`** : une lecture `tokenTrades` avec `columns`
+  rapides lit, pour chaque heure scellée, seulement les morceaux des blocs du
+  token (et les pages d'adresses qu'ils nomment), chacun vérifié par son CRC
+  (version 3 du fichier : un CRC par page de 4 Kio d'adresses, plus ceux de
+  la table et des textes). Testé contre la lecture des blocs sur 300 vrais
+  tokens (4 050 lectures, 6 044 heures) : aucune différence.
+- **Résumé de l'heure** : `derived/<heure>/summary.t2`, écrit en même temps
+  (`thp2-derived fill`, `token_history::derived_summary`) : les minutes de
+  volume de chaque token de l'heure par quote, et ses opérations rejetées,
+  **recopiées des courbes de l'index** (lignes `hod` de l'heure), plus les
+  mints qui ont une ligne `create` dans ses blocs. `volumeSearch` le lit à la
+  place des lignes de l'heure (une recherche d'une heure lit 3 petits
+  fichiers au lieu de milliers de lignes), `tokenTotals` saute les blocs des
+  heures où le token n'a pas de création. Mêmes réponses (testé, et sur une
+  vraie journée : 755 pages identiques). ≈ 16 Mo par jour (≈ 0,5 Go à
+  30 jours, ≈ 1 Go à 60 jours). Mêmes règles que `cols.t2` : lié à la
+  révision et au `content_hash` de l'heure, ignoré s'il manque, est périmé
+  ou abîmé, effacé avec l'heure. Les lignes « journée entière » (`hod = -1`,
+  index version 0) se lisent comme avant.
+- `TOKEN_HISTORY_DERIVED_READS=off` : les lectures n'utilisent ni les
+  colonnes pré-décodées ni les résumés (comparaisons, secours).
 
 ### En local
 
@@ -2170,6 +2287,12 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   lecture depuis un export **fait avec les mêmes options** (`side` et les
   `with*`) dont la fenêtre contient celle demandée ; sinon la lecture échoue
   avec `local_data_missing` et le message donne la commande d'export.
+- `--columns timeMs,side,quoteRaw` : un export de ces colonnes seulement
+  (fichiers plus petits). Il sert les lectures locales de ces colonnes ou
+  d'une partie d'entre elles ; un export sans `--columns` sert toutes les
+  lectures, avec ou sans `columns` (les colonnes de `market` seulement avec
+  `--with-market`). Une lecture locale avec `columns` rend le même lot que
+  le service (mêmes colonnes, même dictionnaire `addresses`).
 - Les heures viennent de `GET /v1/functions/history/{token|wallet}/{clé}`
   (fonctions activées sur le compte, même clé d'API) : **une heure au plus
   par requête**, lue côté service par le même lecteur de colonnes que le
