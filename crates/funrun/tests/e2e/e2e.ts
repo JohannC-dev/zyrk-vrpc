@@ -87,6 +87,18 @@ export default defineProgram({
       return args as Json;
     },
 
+    /** `ctx.compute`: the trades of one token, counted natively. */
+    async computeCount(ctx, args) {
+      const { mint, sinceMs, untilMs } = args as Args;
+      const r = await ctx.compute({
+        range: { since: sinceMs, until: untilMs },
+        tokens: [mint],
+        allowPartial: true,
+        measures: { n: { count: true } },
+      });
+      return { n: r.columns.n![0] as number };
+    },
+
     /** Writes a `mb` MiB object (a byte pattern) and a JSON summary to storage. */
     async storagePut(ctx, args) {
       const { mb } = args as Args;

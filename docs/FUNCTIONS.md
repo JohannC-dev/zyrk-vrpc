@@ -798,16 +798,37 @@ protéger le service :
 | --- | --- | --- |
 | temps service par exécution (tous les fils) | 5 min (`FUNRUN_EXEC_COMPUTE_MS`) | `compute_limit` |
 | trades lus par exécution (toutes passes) | 4 milliards | `compute_limit` |
-| temps service par compte et par jour UTC | 1 h (`FUNRUN_COMPUTE_DAILY_S`) ; chaque exécution en cours en réserve sa part (au plus 5 min), les suivantes ont le reste | `compute_limit` |
+| temps service par compte et par jour UTC | 1 h (`FUNRUN_COMPUTE_DAILY_S`) ; une exécution réserve sa part (au plus 5 min) à son **premier** appel de `ctx.compute`, jusqu'à sa fin ; les suivantes ont le reste | `compute_limit` (voir ci-dessous) |
 | lignes d'un résultat | 100 000 (2 000 000 avec `output`), vérifiées avant de construire les lignes | `compute_result_limit` |
 | mémoire d'un appel (heures en lecture, groupes, valeurs distinctes, lignes du résultat) | ≈ 768 MiB estimés (`COMPUTE_MEMORY_BYTES`) | `compute_memory_limit` |
 | fils d'un appel | 2 (`FUNRUN_COMPUTE_THREADS`), un appel à la fois par processus sandbox du compte | — |
+
+**Budget du jour : utilisé ou seulement réservé.** Une exécution qui
+n'appelle pas `ctx.compute` (un gestionnaire d'abonnement, une exécution
+dans `ctx.jobs.wait`) ne réserve rien. Quand un appel ne trouve plus de
+temps, l'erreur `compute_limit` dit pourquoi :
+
+- la journée est **utilisée** : message « This account used its daily
+  ctx.compute budget: it resumes after 00:00 UTC », `retryAfterMs` = le
+  temps jusqu'à minuit UTC ;
+- ce qui reste est seulement **réservé** par d'autres exécutions du compte
+  en train de calculer : message « What is left of this account's daily
+  ctx.compute budget (N s) is reserved by its other executions computing
+  now: retry in a few seconds… », `retryAfterMs` = 5000. Réessayer après ce
+  délai (la part revient dès qu'une de ces exécutions se termine, même
+  annulée ou arrêtée par une panne) ; un appel suivant de la même exécution
+  redemande sa part.
+
+Même réponse pour `POST /v1/functions/compute` (HTTP 429, `retryAfterMs`
+dans le corps).
 
 **Mémoire.** L'estimation compte les tables et vecteurs à leur capacité
 réelle (seaux de hashbrown, accumulateurs de 64 octets), avec un facteur de
 croissance de 1,25, 160 MiB par fil qui lit une heure scellée depuis ses
 blocs (sans fichier pré-décodé), les heures lues en avance et les lignes et
-textes du résultat avant de les construire. Mesurée sur une vraie journée
+textes du résultat avant de les construire ; un token lu sur toute la
+fenêtre (`tokens`) compte ce qu'il a déjà lu après chaque heure, et une heure
+ouverte tous les 256 tokens : la limite l'arrête en route. Mesurée sur une vraie journée
 (22 M trades, depuis les blocs) : elle reste au-dessus de la mémoire résidente
 qu'elle cause (RSS moins ≈ 150 MiB du processus), à 20 % près en général
 (`docs/research/compute-memory.md`). Une journée groupée par `[trader,
@@ -865,7 +886,9 @@ temps d'une requête : découper les longues fenêtres ; les fenêtres relatives
 sont résolues à l'export) ; `zyrk dev` répond `ctx.compute` avec (même plan,
 même JSON ; sinon `local_data_missing` avec la commande). La requête compte
 dans le budget quotidien de `ctx.compute` du compte (moins ce que ses
-exécutions en cours réservent) et dans celui de l'export ; une à la fois par
+exécutions en cours réservent : `compute_limit` avec `retryAfterMs` de 5 s
+si ce n'est que réservé, jusqu'à minuit UTC si la journée est utilisée) et
+dans celui de l'export ; une à la fois par
 compte (`export_busy`), et une seule à la fois dans tout l'orchestrateur par
 défaut (`FUNRUN_EXPORT_COMPUTE_GLOBAL`, 768 MiB estimés chacune) ; à son
 échéance : `history_timeout`, le travail fait étant compté quand même.

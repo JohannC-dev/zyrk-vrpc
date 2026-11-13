@@ -103,11 +103,11 @@ assert tunables == {'FUNRUN_MAX_SANDBOXES', 'FUNRUN_MAX_RUNNING', 'FUNRUN_SANDBO
                     'FUNRUN_STORAGE_HTTP_PER_ACCOUNT', 'FUNRUN_STORAGE_HTTP_GLOBAL', 'FUNRUN_STORAGE_HTTP_MIN_KBPS',
                     'FUNRUN_EXPORT_DAILY_MB', 'FUNRUN_EXPORT_DAILY_READ_S', 'FUNRUN_EXPORT_GLOBAL',
                     'FUNRUN_EXPORT_MAX_HOURS', 'FUNRUN_EXPORT_MAX_MB', 'FUNRUN_EXPORT_READ_MS',
-                    'FUNRUN_EXEC_COMPUTE_MS', 'FUNRUN_EXPORT_COMPUTE_GLOBAL'}, tunables
+                    'FUNRUN_EXEC_COMPUTE_MS', 'FUNRUN_EXPORT_COMPUTE_GLOBAL', 'FUNRUN_COMPUTE_DAILY_S'}, tunables
 # Every tunable funrun reads (main.rs, export.rs) is in the compose, with the
 # code's default (so the compose never silently changes a limit).
 code = '\n'.join((root / f).read_text() for f in ['crates/funrun/src/main.rs', 'crates/funrun/src/export.rs'])
-read = set(re.findall(r'"(FUNRUN_(?:REPLAY|EXPORT|STORAGE|EXEC|WORKFLOW|ACCOUNT)_[A-Z_]+)"', code))
+read = set(re.findall(r'"(FUNRUN_(?:REPLAY|EXPORT|STORAGE|EXEC|WORKFLOW|ACCOUNT|COMPUTE)_[A-Z_]+)"', code))
 assert read <= tunables, sorted(read - tunables)
 defaults = dict(re.findall(r'\$\{([A-Z_]+):-([^}]*)\}', compose_text))
 expected = {'FUNRUN_REPLAY_CONCURRENT': '2', 'FUNRUN_REPLAY_GLOBAL': '3',
@@ -124,7 +124,8 @@ expected = {'FUNRUN_REPLAY_CONCURRENT': '2', 'FUNRUN_REPLAY_GLOBAL': '3',
             'FUNRUN_STORAGE_DISK_CAP_GB': '50', 'FUNRUN_STORAGE_DURABLE_RESERVE_GB': '5',
             'FUNRUN_STORAGE_ACCOUNT_IO_MBPS': '64', 'FUNRUN_STORAGE_HTTP_PER_ACCOUNT': '4',
             'FUNRUN_STORAGE_HTTP_GLOBAL': '32', 'FUNRUN_STORAGE_HTTP_MIN_KBPS': '64',
-            'FUNRUN_EXEC_COMPUTE_MS': '300000', 'FUNRUN_EXPORT_COMPUTE_GLOBAL': '1'}
+            'FUNRUN_EXEC_COMPUTE_MS': '300000', 'FUNRUN_EXPORT_COMPUTE_GLOBAL': '1',
+            'FUNRUN_COMPUTE_DAILY_S': '3600'}
 assert {k: defaults[k] for k in expected} == expected, defaults
 assert not runtime.get('ports')
 assert runtime['read_only'] and runtime['cap_drop'] == ['ALL']

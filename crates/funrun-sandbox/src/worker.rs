@@ -565,6 +565,9 @@ pub enum Mode {
 
 pub struct PendingOp {
     pub resolver: v8::Global<v8::PromiseResolver>,
+    /// `HostOp::ComputeAllowance` (`N.computeAsk`): its answer sets the
+    /// execution's `ctx.compute` budget, then settles the promise.
+    pub allowance: bool,
 }
 
 /// Per-execution state reachable from native callbacks (isolate slot).
@@ -595,6 +598,9 @@ pub struct ExecState {
     pub compute_ns: u64,
     pub compute_trades: u64,
     pub compute_calls: u64,
+    /// The orchestrator granted this execution its `ctx.compute` time
+    /// (`limits.compute_ms` is then the grant, at most the execution's cap).
+    pub compute_granted: bool,
     /// Results written to storage, streamed by the bootstrap (`N.computeChunk`).
     pub outputs: HashMap<u32, crate::natives::Output>,
     pub next_output: u32,
@@ -685,6 +691,7 @@ fn run_execution(
         compute_ns: 0,
         compute_trades: 0,
         compute_calls: 0,
+        compute_granted: false,
         outputs: HashMap::new(),
         next_output: 0,
         running: None,
@@ -841,6 +848,7 @@ fn load_bundle(
         compute_ns: 0,
         compute_trades: 0,
         compute_calls: 0,
+        compute_granted: false,
         outputs: HashMap::new(),
         next_output: 0,
         running: None,
@@ -1138,6 +1146,10 @@ fn drive(
                 let pending = state.borrow_mut().pending.remove(&call);
                 let Some(pending) = pending else { continue };
                 let resolver = v8::Local::new(tc, &pending.resolver);
+                if pending.allowance {
+                    settle_allowance(tc, state, resolver, result);
+                    continue;
+                }
                 match result {
                     Ok(value) => {
                         let text = value.to_string();
@@ -1177,6 +1189,51 @@ fn drive(
             }
         }
     }
+}
+
+/// The orchestrator's answer to `HostOp::ComputeAllowance`: the grant
+/// becomes the execution's `ctx.compute` budget (never more than its cap);
+/// a refusal (or an answer that is not a grant) rejects the call.
+fn settle_allowance(
+    scope: &mut v8::PinScope<'_, '_>,
+    state: &ExecSlot,
+    resolver: v8::Local<'_, v8::PromiseResolver>,
+    result: Result<serde_json::Value, funrun_proto::ipc::OpError>,
+) {
+    use funrun_proto::ipc::ComputeGrant;
+    let refused = match result {
+        Ok(value) => match serde_json::from_value::<ComputeGrant>(value) {
+            Ok(grant) if grant.ms > 0 => {
+                let mut s = state.borrow_mut();
+                if !s.compute_granted {
+                    s.compute_granted = true;
+                    s.limits.compute_ms = s.limits.compute_ms.min(grant.ms);
+                }
+                drop(s);
+                let undefined = v8::undefined(scope);
+                resolver.resolve(scope, undefined.into());
+                return;
+            }
+            Ok(grant) => {
+                let r = grant.refused.unwrap_or(funrun_proto::ipc::ComputeRefused {
+                    code: codes::COMPUTE_LIMIT.into(),
+                    message: "No ctx.compute time is left for this execution".into(),
+                    retry_after_ms: None,
+                });
+                natives::sdk_error(scope, &r.code, &r.message, r.retry_after_ms)
+            }
+            Err(_) => natives::sdk_error(
+                scope,
+                codes::SANDBOX_ERROR,
+                "invalid ctx.compute allowance",
+                None,
+            ),
+        },
+        Err(error) => {
+            natives::sdk_error_of_kind(scope, error.kind, &error.code, &error.message, None)
+        }
+    };
+    resolver.reject(scope, refused);
 }
 
 pub fn stop_failure(reason: StopReason, limits: &ExecLimits) -> Failure {

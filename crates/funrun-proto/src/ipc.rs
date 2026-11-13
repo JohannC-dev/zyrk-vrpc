@@ -362,6 +362,31 @@ pub enum HostOp {
         #[serde(default)]
         drop_if_full: bool,
     },
+    /// Sent by the sandbox itself (never by guest code) before the first
+    /// `ctx.compute` call of an execution: the orchestrator reserves then,
+    /// not at the start, at most `ExecLimits::compute_ms` of what is left of
+    /// the account's daily `ctx.compute` budget, held until the execution
+    /// ends. Answered with a [`ComputeGrant`]; asked again, the same grant.
+    /// Not counted as a context operation.
+    ComputeAllowance,
+}
+
+/// The answer to [`HostOp::ComputeAllowance`]: `ms` of server time this
+/// execution may use, or (`ms` 0) why none is left.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ComputeGrant {
+    pub ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<ComputeRefused>,
+}
+
+/// Why no `ctx.compute` time is left: thrown to the guest as is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ComputeRefused {
+    pub code: String,
+    pub message: String,
+    #[serde(default)]
+    pub retry_after_ms: Option<u64>,
 }
 
 /// Lakebed's `StoragePutOptions`.

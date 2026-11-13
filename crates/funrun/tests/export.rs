@@ -789,7 +789,7 @@ async fn compute_route_answers_charges_and_refuses() {
     );
     drop(held);
     // What the account's running executions hold is not given again.
-    let all = h.engine.reserve_compute("acct", u64::MAX);
+    let all = h.engine.reserve_compute("acct", u64::MAX).unwrap();
     assert!(all.ms > 0 && all.ms <= 60_000);
     let (status, got) = s
         .post("/v1/compute", "acct", json!({"plan": compute_plan()}))
@@ -799,7 +799,13 @@ async fn compute_route_answers_charges_and_refuses() {
         (429, json!("compute_limit")),
         "{got}"
     );
-    assert!(got["retryAfterMs"].as_i64().unwrap() > 0);
+    // Only held, not used: a retry in seconds, not at midnight.
+    assert_eq!(got["retryAfterMs"], 5000, "{got}");
+    let message = got["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("reserved by its other executions") && !message.contains("00:00"),
+        "{got}"
+    );
     // Another account is not affected; released, the account computes again.
     assert_eq!(
         s.post("/v1/compute", "other", json!({"plan": compute_plan()}))
@@ -829,6 +835,14 @@ async fn compute_route_answers_charges_and_refuses() {
             got["error"]["kind"].clone()
         ),
         (429, json!("compute_limit"), json!("limit"))
+    );
+    assert!(
+        got["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("00:00 UTC")
+            && got["retryAfterMs"].as_i64().unwrap() > 5000,
+        "{got}"
     );
     // Without an export on this server.
     let off = serve(&h, None).await;

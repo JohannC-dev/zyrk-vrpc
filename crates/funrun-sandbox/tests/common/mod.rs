@@ -68,6 +68,8 @@ pub fn default_answer(op: &HostOp) -> Result<Value, OpError> {
             code: "state_missing".into(),
             message: "no such key".into(),
         }),
+        // All of the execution's cap (`ExecLimits::compute_ms`).
+        HostOp::ComputeAllowance => Ok(serde_json::json!({"ms": u64::MAX})),
         _ => Ok(Value::Null),
     }
 }

@@ -1067,3 +1067,62 @@ fn chain_bits_span_blocks_that_are_not_adjacent() -> Result<()> {
     same(&plans[0], &got[0], &want, "from the derived file");
     Ok(())
 }
+
+/// A token read over the whole window counts its memory as it reads, hour
+/// after hour: the memory limit stops it part of the way, not after every
+/// hour is in memory. Over budgets from 1 KiB up, some budget stops the
+/// call after it read some of the token's trades but not all of them
+/// (before, a refused call had read either none or all).
+#[test]
+fn a_token_read_counts_its_memory_as_it_reads() -> Result<()> {
+    let f = fixture()?;
+    let reader = ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?;
+    let now = OPEN * H + 50 * MIN;
+    let p = pc::parse(
+        &json!({"range": {"since": H0 * H, "until": now}, "allowPartial": true, "tokens": [mint(0)],
+            "measures": {"n": {"count": true}}}),
+        now,
+    )
+    .unwrap();
+    let never = || false;
+    let call = |memory_bytes: u64| {
+        let (cpu, trades) = (AtomicU64::new(0), AtomicU64::new(0));
+        let c = Control {
+            budget: Budget {
+                memory_bytes,
+                threads: 1,
+                ..Budget::default()
+            },
+            cancelled: &never,
+            cpu_ns: &cpu,
+            trades: &trades,
+            now_ms: now,
+        };
+        let r = reader.compute_plans(&p, &c).map(|_| ());
+        (r, trades.into_inner())
+    };
+    let (ok, total) = call(u64::MAX);
+    ok.unwrap();
+    assert!(total > 0);
+    let mut budget = 1024u64;
+    let mut part_way = Vec::new();
+    loop {
+        let (r, read) = call(budget);
+        match r {
+            Ok(()) => break,
+            Err(e) => {
+                assert_eq!(e.code, pc::codes::MEMORY_LIMIT, "{e:?}");
+                if read > 0 && read < total {
+                    part_way.push((budget, read));
+                }
+            }
+        }
+        budget = budget * 5 / 4;
+        assert!(budget < 1 << 30, "never fits");
+    }
+    assert!(
+        !part_way.is_empty(),
+        "stopped only before or after reading all {total} trades"
+    );
+    Ok(())
+}

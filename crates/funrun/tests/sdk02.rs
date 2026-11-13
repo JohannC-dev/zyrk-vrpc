@@ -711,3 +711,143 @@ async fn a_subscription_batch_keeps_its_place_through_retries_and_continuations(
     );
     h.close().await;
 }
+
+/// An execution's share of the daily `ctx.compute` budget is reserved at its
+/// first call (`HostOp::ComputeAllowance`), not when it starts: executions
+/// that never compute (here sleeping, as in `ctx.jobs.wait` or a
+/// subscription handler) hold none, and a compute call gets its full cap.
+#[tokio::test]
+async fn executions_that_never_compute_hold_no_compute_budget() {
+    let h = Harness::with(|o| {
+        o.exec.compute_ms = 1_000;
+        o.account.compute_daily_ms = 2_000;
+        o.account.parallel_executions = 8;
+    });
+    let code = program(json!({
+        "idle": [{"sleep": 1500}, ret(json!("idle"))],
+        "computes": [{"op": "ComputeAllowance", "as": "g"}, ret(var("g"))],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    let idle: Vec<_> = (0..3)
+        .map(|n| h.launch("alice", "p", "idle", json!(n), &format!("i{n}")))
+        .collect();
+    for job in &idle {
+        h.until_running("alice", &job.id).await;
+    }
+    // Before: 3 × 1 s held at their start, so nothing left for a computer.
+    assert_eq!(h.engine.compute_held("alice"), 0);
+    let c = h.launch("alice", "p", "computes", json!(null), "c");
+    let c = h.settle_live("alice", &c.id).await;
+    assert_eq!(c.result, Some(json!({"ms": 1000})), "{:?}", c.error);
+    for job in &idle {
+        assert_eq!(
+            h.settle_live("alice", &job.id).await.status,
+            JobStatus::Succeeded
+        );
+    }
+    assert_eq!(h.engine.compute_held("alice"), 0, "released at the end");
+    h.close().await;
+}
+
+/// Budget only held by the account's other executions computing: a short
+/// retry and a message that says so; the day used up: until 00:00 UTC.
+#[tokio::test]
+async fn compute_budget_held_by_others_is_not_reported_as_used() {
+    let h = Harness::with(|o| {
+        o.exec.compute_ms = 1_000;
+        o.account.compute_daily_ms = 1_000;
+        o.account.parallel_executions = 4;
+    });
+    let code = program(json!({
+        "holds": [{"op": "ComputeAllowance", "as": "g"}, {"sleep": 3000}, ret(var("g"))],
+        "computes": [{"op": "ComputeAllowance", "as": "g"}, {"op": "ComputeAllowance", "as": "again"}, ret(json!([var("g"), var("again")]))],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    let holder = h.launch("alice", "p", "holds", json!(null), "h");
+    h.until_running("alice", &holder.id).await;
+    for _ in 0..300 {
+        if h.engine.compute_held("alice") > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(h.engine.compute_held("alice"), 1_000);
+    let c = h.launch("alice", "p", "computes", json!(null), "c1");
+    let c = h.settle_live("alice", &c.id).await;
+    let got = c.result.expect("result");
+    let refused = &got[0]["refused"];
+    assert_eq!(got[0]["ms"], 0, "{got}");
+    assert_eq!(refused["code"], "compute_limit", "{got}");
+    assert_eq!(refused["retry_after_ms"], 5000, "{got}");
+    let message = refused["message"].as_str().unwrap();
+    assert!(
+        message.contains("reserved by its other executions") && !message.contains("00:00"),
+        "{got}"
+    );
+    h.engine.cancel("alice", &holder.id).unwrap();
+    h.settle_live("alice", &holder.id).await;
+    // Released when its attempt ends (the cancel is recorded first).
+    h.engine.drain().await;
+    assert_eq!(h.engine.compute_held("alice"), 0);
+    // Free again: granted, and the same grant when asked twice.
+    let c = h.launch("alice", "p", "computes", json!(null), "c2");
+    let got = h.settle_live("alice", &c.id).await.result.unwrap();
+    assert_eq!(got, json!([{"ms": 1000}, {"ms": 1000}]));
+    // The day used up.
+    h.db.tx(|s| s.measure_compute("alice", now_ms(), 1_000.0, 0))
+        .unwrap();
+    let c = h.launch("alice", "p", "computes", json!(null), "c3");
+    let got = h.settle_live("alice", &c.id).await.result.unwrap();
+    let refused = &got[0]["refused"];
+    assert!(
+        refused["message"].as_str().unwrap().contains("00:00 UTC")
+            && refused["retry_after_ms"].as_u64().unwrap() > 5000,
+        "{got}"
+    );
+    h.close().await;
+}
+
+/// The share is given back however the execution ends: cancelled while it
+/// holds it, or its sandbox process crashing.
+#[tokio::test]
+async fn compute_budget_is_released_on_cancel_and_crash() {
+    let h = Harness::with(|o| {
+        o.exec.compute_ms = 1_000;
+        o.account.compute_daily_ms = 10_000;
+        o.account.retry_attempts = 0;
+        o.account.retry_backoff_ms = 10;
+    });
+    let code = program(json!({
+        "holds": [{"op": "ComputeAllowance"}, {"sleep": 5000}, ret(json!(null))],
+        "crashes": [{"op": "ComputeAllowance"}, {"sleep": 200}, {"crash": true}],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    let until_held = || async {
+        for _ in 0..300 {
+            if h.engine.compute_held("alice") > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("never reserved");
+    };
+    let job = h.launch("alice", "p", "holds", json!(null), "h");
+    h.until_running("alice", &job.id).await;
+    until_held().await;
+    h.engine.cancel("alice", &job.id).unwrap();
+    assert_eq!(
+        h.settle_live("alice", &job.id).await.status,
+        JobStatus::Cancelled
+    );
+    h.engine.drain().await;
+    assert_eq!(h.engine.compute_held("alice"), 0, "released on cancel");
+    let job = h.launch("alice", "p", "crashes", json!(null), "c");
+    h.until_running("alice", &job.id).await;
+    until_held().await;
+    assert_eq!(
+        h.settle_live("alice", &job.id).await.status,
+        JobStatus::Failed
+    );
+    assert_eq!(h.engine.compute_held("alice"), 0, "released on crash");
+    h.close().await;
+}

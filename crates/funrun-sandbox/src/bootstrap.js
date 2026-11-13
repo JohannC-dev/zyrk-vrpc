@@ -492,6 +492,9 @@
     } catch {
       throw fail("invalid_plan", "The plan is not JSON (write integers beyond 2^53 as decimal strings)");
     }
+    // The execution's share of the account's daily budget, reserved at its
+    // first call (not at its start).
+    await N.computeAsk();
     if (output === undefined) return N.compute(text, false);
     const r = N.compute(text, true);
     let w;

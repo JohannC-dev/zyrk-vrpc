@@ -347,18 +347,19 @@ impl HistoryExport {
         };
         let options = &engine.options;
         // What is left of the day, less what the account's executions hold.
-        let reservation = engine.reserve_compute(account, options.exec.compute_ms);
+        let reservation = match engine.reserve_compute(account, options.exec.compute_ms) {
+            Ok(r) => r,
+            Err(refused) => {
+                return error(
+                    429,
+                    "limit",
+                    refused.code(),
+                    &refused.message(),
+                    Some(refused.retry_after_ms() as i64),
+                );
+            }
+        };
         let cpu_ms = reservation.ms;
-        if cpu_ms == 0 {
-            let midnight = (now.div_euclid(DAY_MS) + 1) * DAY_MS;
-            return error(
-                429,
-                "limit",
-                "compute_limit",
-                "This account used its daily ctx.compute budget: it resumes after 00:00 UTC",
-                Some(midnight - now),
-            );
-        }
         let plans = match pc::parse(&plan, now) {
             Ok(p) => p,
             Err(e) => return error(400, "program", e.code, &e.message, None),

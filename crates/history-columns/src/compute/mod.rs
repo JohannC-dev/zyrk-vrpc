@@ -192,6 +192,16 @@ const GROWTH_16THS: u64 = 20;
 /// growth factor applied to this as to the rest.
 const SEALED_READ_BYTES: u64 = 160 << 20;
 
+/// Tokens of an open hour read between two memory checks of its load.
+const LOAD_CHECK_MINTS: usize = 256;
+/// Bytes of one creation held by a load (hour, mint, time, line, creator).
+const CREATE_BYTES: u64 = std::mem::size_of::<(i64, Create)>() as u64;
+
+/// What a load holds so far: its dictionary, pieces and creations.
+fn loading_bytes(keys: &Keys, pieces: &[Piece], creates: usize) -> u64 {
+    keys.bytes() + pieces.iter().map(Piece::bytes).sum::<u64>() + creates as u64 * CREATE_BYTES
+}
+
 /// Largest estimate a call of this process reached (tests, benches).
 #[doc(hidden)]
 pub static PEAK_ESTIMATE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -647,7 +657,7 @@ impl ColumnsReader {
                             Ordering::Relaxed,
                         );
                         let out = self
-                            .load(&mut all, job, hull, creations_only, run)
+                            .load(&mut all, job, hull, creations_only, run, slot)
                             .and_then(|input| input.map(|i| work.work(i, run, slot)).transpose())
                             .and_then(|o| run.charge(&mut cpu).map(|_| o));
                         match out {
@@ -730,11 +740,14 @@ impl ColumnsReader {
         hull: Window,
         creations_only: bool,
         run: &Run,
+        slot: &AtomicU64,
     ) -> Result<Option<Input>> {
         match job {
             Job::Sealed(h) => self.load_sealed(all, *h, creations_only, run),
-            Job::Open(h) => self.load_open(*h, run).map(Some),
-            Job::Token(m) => self.load_token(m, hull, creations_only, run).map(Some),
+            Job::Open(h) => self.load_open(*h, run, slot).map(Some),
+            Job::Token(m) => self
+                .load_token(m, hull, creations_only, run, slot)
+                .map(Some),
         }
     }
 
@@ -817,8 +830,11 @@ impl ColumnsReader {
         }))
     }
 
-    /// Every token of an open hour, as `live_hour` reads each one.
-    fn load_open(&self, hour: i64, run: &Run) -> Result<Input> {
+    /// Every token of an open hour, as `live_hour` reads each one. What it
+    /// holds so far is published in `slot` as it grows (every
+    /// [`LOAD_CHECK_MINTS`] tokens), so the memory limit stops it before it
+    /// has read everything.
+    fn load_open(&self, hour: i64, run: &Run, slot: &AtomicU64) -> Result<Input> {
         let mut keys = Keys::default();
         let mut creates = Vec::new();
         let mut pieces = vec![Piece::new(u32::MAX)];
@@ -828,8 +844,17 @@ impl ColumnsReader {
             None => Vec::new(),
         };
         for (n, mint) in mints.iter().enumerate() {
-            if n % 256 == 0 && run.stopped() {
-                break;
+            if n % LOAD_CHECK_MINTS == 0 {
+                if run.stopped() {
+                    break;
+                }
+                if n > 0 {
+                    slot.store(
+                        loading_bytes(&keys, &pieces, creates.len()),
+                        Ordering::Relaxed,
+                    );
+                    run.memory(0)?;
+                }
             }
             let t = all_target(mint);
             let mut scan = Scan::new(&t);
@@ -907,18 +932,22 @@ impl ColumnsReader {
 
     /// One token over the call's window, read as `ctx.data` reads it: one
     /// piece per hour (plain reads), or its creations (reads with events).
+    /// What it holds so far is published in `slot` after every hour read,
+    /// so the memory limit stops a long window before it is all in memory.
     fn load_token(
         &self,
         mint: &str,
         hull: Window,
         creations_only: bool,
         run: &Run,
+        slot: &AtomicU64,
     ) -> Result<Input> {
         let mut keys = Keys::default();
         let mut creates = Vec::new();
         let mut pieces = Vec::new();
         let id = keys.text_id(mint);
         let mut after = None;
+        let mut held = 0u64;
         let far = Instant::now() + Duration::from_secs(365 * 86_400);
         while !run.stopped() {
             let r = ReadRequest {
@@ -963,8 +992,14 @@ impl ColumnsReader {
                 let mut p = Piece::new(u32::MAX);
                 p.push_batch(&mut keys, id, &b, got.skipped_times, &|_| None)?;
                 run.trades(p.len() as u64);
+                held += p.bytes();
                 pieces.push((b.hour, p));
             }
+            slot.store(
+                held + keys.bytes() + creates.len() as u64 * CREATE_BYTES,
+                Ordering::Relaxed,
+            );
+            run.memory(0)?;
         }
         Ok(Input {
             hour: None,

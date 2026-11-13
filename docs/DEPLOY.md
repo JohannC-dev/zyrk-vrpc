@@ -306,7 +306,7 @@ pour ne jamais déployer rust sans funrun).
    | `FUNRUN_REPLAY_FEED_MB` (16), `FUNRUN_REPLAY_FEED_ACCOUNT_MB` (32), `FUNRUN_REPLAY_FEED_WAIT_MS` (120000) | emits et résultats d'un replay en attente de lecture, par replay et par compte ; sans lecture pendant ce délai, le replay échoue (`replay_feed_full`) |
    | `FUNRUN_MEM_LIMIT` (9g), `FUNRUN_CPUS` (4) | mémoire et cœurs du conteneur |
    | `FUNRUN_EXEC_COMPUTE_MS` (300000) | temps service `ctx.compute` d'une exécution (tous les fils) |
-   | `FUNRUN_COMPUTE_DAILY_S` (3600) | temps service `ctx.compute` d'un compte par jour UTC ; les exécutions en cours en réservent chacune leur part |
+   | `FUNRUN_COMPUTE_DAILY_S` (3600) | temps service `ctx.compute` d'un compte par jour UTC (passé par `deploy/funrun.compose.yml`) ; une exécution en réserve sa part (au plus `FUNRUN_EXEC_COMPUTE_MS`) à son premier appel de `ctx.compute`, jusqu'à sa fin |
    | `FUNRUN_EXPORT_COMPUTE_GLOBAL` (1) | `POST /v1/compute` (exports `zyrk export --compute`) en cours à la fois dans l'orchestrateur ; chacun peut tenir ≈ 768 MiB estimés et 2 fils |
 
    **Règle mémoire** : garder `FUNRUN_MEM_LIMIT` ≥ `FUNRUN_MAX_SANDBOXES` ×

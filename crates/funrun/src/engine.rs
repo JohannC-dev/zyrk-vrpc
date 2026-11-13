@@ -133,14 +133,16 @@ pub struct Engine {
     /// Programs being deployed. Its own lock, never held while taking
     /// another: event delivery reads it inside database transactions.
     deploying: Mutex<HashSet<(String, String)>>,
-    /// `ctx.compute` server time reserved by the executions (and
-    /// `POST /v1/compute` calls) running, per account ([`Engine::reserve_compute`]).
+    /// `ctx.compute` server time reserved by the executions running that
+    /// called it (and by `POST /v1/compute` calls), per account
+    /// ([`Engine::reserve_compute`]).
     compute_reserved: Mutex<HashMap<String, u64>>,
 }
 
 /// Server time of an account's daily `ctx.compute` budget held by one
-/// execution until it ends (its usage recorded first): concurrent
-/// executions share what is left instead of each getting all of it.
+/// execution from its first `ctx.compute` call until it ends (its usage
+/// recorded first): concurrent executions share what is left instead of
+/// each getting all of it. Never empty.
 pub struct ComputeReservation {
     engine: Arc<Engine>,
     account: String,
@@ -149,15 +151,63 @@ pub struct ComputeReservation {
 
 impl Drop for ComputeReservation {
     fn drop(&mut self) {
-        if self.ms == 0 {
-            return;
-        }
         let mut r = self.engine.compute_reserved.lock().unwrap();
         if let Some(held) = r.get_mut(&self.account) {
             *held = held.saturating_sub(self.ms);
             if *held == 0 {
                 r.remove(&self.account);
             }
+        }
+    }
+}
+
+/// Why [`Engine::reserve_compute`] gave nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComputeRefusal {
+    /// The account used its day: `retry_after_ms` is until 00:00 UTC.
+    Used { retry_after_ms: u64 },
+    /// What is left of the day is held by the account's other executions
+    /// running (each holds its share from its first `ctx.compute` call
+    /// until it ends): free again when one ends.
+    Held { held_ms: u64, retry_after_ms: u64 },
+}
+
+/// Suggested wait when the budget is only held by running executions.
+pub const COMPUTE_HELD_RETRY_MS: u64 = 5_000;
+
+impl ComputeRefusal {
+    pub fn code(&self) -> &'static str {
+        "compute_limit"
+    }
+
+    pub fn retry_after_ms(&self) -> u64 {
+        match *self {
+            ComputeRefusal::Used { retry_after_ms }
+            | ComputeRefusal::Held { retry_after_ms, .. } => retry_after_ms,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match *self {
+            ComputeRefusal::Used { .. } => {
+                "This account used its daily ctx.compute budget: it resumes after 00:00 UTC".into()
+            }
+            ComputeRefusal::Held { held_ms, .. } => format!(
+                "What is left of this account's daily ctx.compute budget ({} s) is reserved by its other executions computing now: retry in a few seconds (retryAfterMs), when one of them ends",
+                held_ms.div_ceil(1000)
+            ),
+        }
+    }
+
+    /// The answer to `HostOp::ComputeAllowance`.
+    pub fn grant(&self) -> funrun_proto::ipc::ComputeGrant {
+        funrun_proto::ipc::ComputeGrant {
+            ms: 0,
+            refused: Some(funrun_proto::ipc::ComputeRefused {
+                code: self.code().into(),
+                message: self.message(),
+                retry_after_ms: Some(self.retry_after_ms()),
+            }),
         }
     }
 }
@@ -258,25 +308,52 @@ impl Engine {
         Ok(engine)
     }
 
-    /// Reserves for one execution of `account` (or one `POST /v1/compute`
-    /// call) at most `cap_ms` of what is left of the account's daily
-    /// `ctx.compute` budget: the day's measured usage and what the
-    /// executions running hold are taken out. Released when the guard drops,
-    /// after the execution's usage is recorded.
-    pub fn reserve_compute(self: &Arc<Self>, account: &str, cap_ms: u64) -> ComputeReservation {
+    /// Reserves for one execution of `account` (at its first `ctx.compute`
+    /// call) or one `POST /v1/compute` call at most `cap_ms` of what is left
+    /// of the account's daily `ctx.compute` budget: the day's measured usage
+    /// and what the account's other executions hold are taken out. Released
+    /// when the guard drops, after the execution's usage is recorded.
+    pub fn reserve_compute(
+        self: &Arc<Self>,
+        account: &str,
+        cap_ms: u64,
+    ) -> std::result::Result<ComputeReservation, ComputeRefusal> {
+        let now = now_ms();
         let used = self.db.read(|s| s.compute_ms_today(account)).unwrap_or(0.0);
         let mut r = self.compute_reserved.lock().unwrap();
-        let held = r.get(account).copied().unwrap_or(0) as f64;
-        let left = (self.options.account.compute_daily_ms as f64 - used - held).max(0.0) as u64;
-        let ms = cap_ms.min(left);
-        if ms > 0 {
-            *r.entry(account.to_string()).or_default() += ms;
+        let held = r.get(account).copied().unwrap_or(0);
+        let day_left = (self.options.account.compute_daily_ms as f64 - used).max(0.0) as u64;
+        let ms = cap_ms.min(day_left.saturating_sub(held));
+        if ms == 0 {
+            const DAY_MS: i64 = 86_400_000;
+            return Err(if day_left == 0 || cap_ms == 0 {
+                ComputeRefusal::Used {
+                    retry_after_ms: ((now.div_euclid(DAY_MS) + 1) * DAY_MS - now).max(1) as u64,
+                }
+            } else {
+                ComputeRefusal::Held {
+                    held_ms: held.min(day_left),
+                    retry_after_ms: COMPUTE_HELD_RETRY_MS,
+                }
+            });
         }
-        ComputeReservation {
+        *r.entry(account.to_string()).or_default() += ms;
+        Ok(ComputeReservation {
             engine: self.clone(),
             account: account.to_string(),
             ms,
-        }
+        })
+    }
+
+    /// `ctx.compute` time the account's executions (and compute calls)
+    /// running hold now.
+    pub fn compute_held(&self, account: &str) -> u64 {
+        self.compute_reserved
+            .lock()
+            .unwrap()
+            .get(account)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Writes the monitor's new history and this process' heartbeat (about

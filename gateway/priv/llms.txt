@@ -498,7 +498,13 @@ await ctx.compute([5, 10, 50].map((t) => ({ range: { since: now - day, until: no
 nor your read time: it is counted apart (`computeMs` in `GET measurements`).
 Per execution: 5 minutes of the service's time and 4 billion trades read
 (`compute_limit`); per account: 1 hour a day (`compute_limit`, resumes at
-00:00 UTC); executions running at once share what is left of the day. One
+00:00 UTC, `retryAfterMs` until then). An execution reserves its share (at
+most 5 minutes) at its first `ctx.compute` call, until it ends; executions
+that never call it reserve nothing. When what is left of the day is only
+reserved by the account's other executions computing now, the error is
+still `compute_limit` but its message says so and `retryAfterMs` is 5000:
+retry after a few seconds (the share comes back as soon as one of them
+ends). `POST /v1/functions/compute` answers the same (HTTP 429). One
 call: 100 000 result rows (2 000 000 with `output`, `compute_result_limit`,
 checked before the rows are built), about 768 MiB of memory (estimated:
 hours being read, groups, distinct values, rows of the result;

@@ -132,7 +132,16 @@ pub(crate) fn files_and_seal(all: &AllHours, hour: i64) -> Result<Option<(HourFi
         Ok(Some((files, seal)))
     })();
     if own {
-        db.execute_batch(if read.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+        let end = db.execute_batch(if read.is_ok() { "COMMIT" } else { "ROLLBACK" });
+        // Never left inside the transaction (later reads would see this
+        // snapshot): a failed end is rolled back.
+        if end.is_err() && !db.is_autocommit() {
+            let _ = db.execute_batch("ROLLBACK");
+        }
+        // A failed read keeps its own error.
+        if read.is_ok() {
+            end?;
+        }
     }
     read
 }

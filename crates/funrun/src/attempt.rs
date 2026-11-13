@@ -129,8 +129,9 @@ struct Attempt {
     /// times `ExecLimits`' (a replay delivery `scale` times larger than
     /// live's); 1 otherwise.
     scale: u64,
-    /// Its share of the account's daily `ctx.compute` budget, held until
-    /// the attempt (and its recorded usage) is done.
+    /// Its share of the account's daily `ctx.compute` budget, reserved at
+    /// its first `ctx.compute` call and held until the attempt (and its
+    /// recorded usage) is done: dropped with the attempt, however it ends.
     compute: Option<crate::engine::ComputeReservation>,
 }
 
@@ -527,16 +528,10 @@ impl Attempt {
             },
             output_bytes: options.exec.output_bytes.saturating_mul(self.scale),
             host_ops: options.exec.host_ops.saturating_mul(self.scale),
-            // What is left of the account's daily ctx.compute budget, less
-            // what the account's other executions running hold.
-            compute_ms: {
-                let r = self
-                    .engine
-                    .reserve_compute(&self.job.account, options.exec.compute_ms);
-                let ms = r.ms;
-                self.compute = Some(r);
-                ms
-            },
+            // The execution's cap: its share of the account's daily budget
+            // is reserved at its first ctx.compute call
+            // (`HostOp::ComputeAllowance`), not now.
+            compute_ms: options.exec.compute_ms,
             ..options.exec.clone()
         };
         let end = self.execute(&sandbox, limits, abort).await;
@@ -644,6 +639,17 @@ impl Attempt {
         wait_deadline: Instant,
         waits: &mut JoinSet<()>,
     ) -> std::result::Result<(), Fault> {
+        // Asked by the sandbox, not guest code: no context operation.
+        if matches!(op, HostOp::ComputeAllowance) {
+            let result = match self.compute_allowance() {
+                Ok(grant) => Ok(serde_json::to_value(grant).map_err(|e| {
+                    fault_msg(Kind::Infrastructure, "internal_error", &e.to_string())
+                })?),
+                Err(error) => Err(op_reply(error)?),
+            };
+            sandbox.op_result(exec, call, result).await;
+            return Ok(());
+        }
         self.usage.rpc_calls += 1;
         if self.usage.rpc_calls > self.engine.options.exec.host_ops.saturating_mul(self.scale) {
             return Err(fault(Kind::Limit, "rpc_limit"));
@@ -692,6 +698,32 @@ impl Attempt {
         };
         sandbox.op_result(exec, call, result).await;
         Ok(())
+    }
+
+    /// `HostOp::ComputeAllowance`: reserves the execution's share of the
+    /// account's daily `ctx.compute` budget at its first call; asked again,
+    /// the same grant (a refusal is not kept: a later call may get one).
+    fn compute_allowance(&mut self) -> Result<funrun_proto::ipc::ComputeGrant> {
+        if self.engine.is_aborted(&self.job.id) {
+            return Err(fault(Kind::Permission, "cancelled").into());
+        }
+        if let Some(r) = &self.compute {
+            return Ok(funrun_proto::ipc::ComputeGrant {
+                ms: r.ms,
+                refused: None,
+            });
+        }
+        match self
+            .engine
+            .reserve_compute(&self.job.account, self.engine.options.exec.compute_ms)
+        {
+            Ok(r) => {
+                let ms = r.ms;
+                self.compute = Some(r);
+                Ok(funrun_proto::ipc::ComputeGrant { ms, refused: None })
+            }
+            Err(refused) => Ok(refused.grant()),
+        }
     }
 
     async fn op(&mut self, op: HostOp) -> Result<Value> {
@@ -764,6 +796,7 @@ impl Attempt {
                 Ok(Value::Null)
             }
             HostOp::JobWait { .. } => unreachable!("handled by start_wait"),
+            HostOp::ComputeAllowance => unreachable!("handled by handle"),
             storage => {
                 let started = Instant::now();
                 self.io_waited_ms = 0.0;

@@ -153,6 +153,80 @@ fn compute_equals_javascript_over_ctx_data() {
     fake.shutdown();
 }
 
+/// The execution's share of the account's daily budget is asked for at its
+/// first `ctx.compute` call only (`HostOp::ComputeAllowance`, not counted
+/// as a context operation), never by an execution that does not compute; a
+/// refusal reaches the guest as `compute_limit` with its message and
+/// `retryAfterMs`, and a later call asks again.
+#[test]
+fn compute_time_is_asked_for_at_the_first_call() {
+    let (built, index) = store();
+    let dir = built.dir.path();
+    let reader: Arc<dyn HistoryReader> =
+        Arc::new(ColumnsReader::open(dir, Live::Snapshot(index.path().to_owned())).unwrap());
+    let mut fake = Fake::with_reader(reader, 2);
+    fake.load(
+        "p",
+        &program(
+            r#"none: async (ctx) => { await ctx.state.get("k"); return 1; },
+            twice: async (ctx, a) => {
+                const plan = { range: { since: a.since, until: a.until }, allowPartial: true, measures: { n: { count: true } } };
+                const out = [];
+                for (let i = 0; i < 3; i++)
+                  try { const r = await ctx.compute(plan); out.push(r.columns.n[0]); }
+                  catch (e) { out.push([e.code, e.message, e.retryAfterMs]); }
+                return out;
+            }"#,
+        ),
+    )
+    .unwrap();
+    let asks = |r: &Ran| {
+        r.ops
+            .iter()
+            .filter(|o| matches!(o, HostOp::ComputeAllowance))
+            .count()
+    };
+    let r = fake.run("p", "none", json!({}));
+    assert_eq!(r.ok(), &json!(1));
+    assert_eq!(asks(&r), 0, "no compute, no reservation");
+    assert_eq!(r.usage.host_ops, 1);
+    let args = json!({"since": H0 * H, "until": (H0 + 2) * H});
+    let r = fake.run("p", "twice", args.clone());
+    let v = r.ok().as_array().unwrap().clone();
+    assert!(v.iter().all(|n| n.as_u64().unwrap() > 0), "{v:?}");
+    assert_eq!(asks(&r), 1, "asked once per execution");
+    assert_eq!(r.usage.host_ops, 0, "not a context operation");
+    // Refused (held by the account's other executions), then granted.
+    let request = fake.request("p", "twice", args, ExecLimits::default());
+    let exec = fake.start(request);
+    let mut n = 0;
+    let r = fake.finish_with(&exec, |op| {
+        Some(match op {
+            HostOp::ComputeAllowance => {
+                n += 1;
+                Ok(if n == 1 {
+                    json!({"ms": 0, "refused": {"code": "compute_limit", "message": "held by others", "retry_after_ms": 5000}})
+                } else {
+                    json!({"ms": 60_000})
+                })
+            }
+            other => default_answer(other),
+        })
+    });
+    let v = r.ok().as_array().unwrap().clone();
+    assert_eq!(
+        v[0],
+        json!(["compute_limit", "held by others", 5000]),
+        "{v:?}"
+    );
+    assert!(
+        v[1].as_u64().unwrap() > 0 && v[2].as_u64().unwrap() > 0,
+        "{v:?}"
+    );
+    assert_eq!(asks(&r), 2);
+    fake.shutdown();
+}
+
 #[test]
 fn a_result_is_written_to_storage_as_json_lines() {
     let (built, index) = store();
@@ -188,6 +262,7 @@ fn a_result_is_written_to_storage_as_json_lines() {
                 json!({"key": "r.jsonl", "size": body.len(), "contentType": "application/x-ndjson",
                 "metadata": {}, "lastModified": "x", "writtenAt": 1, "expiresAt": 2, "etag": "e1"}),
             ),
+            HostOp::ComputeAllowance => default_answer(op),
             other => Err(OpError {
                 kind: funrun_proto::ipc::FailureKind::User,
                 code: "unexpected".into(),

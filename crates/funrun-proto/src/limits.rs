@@ -34,8 +34,10 @@ pub struct ExecLimits {
     pub storage_bytes: u64,
     /// Server CPU time (every thread) of the `ctx.compute` calls of one
     /// execution: the history reading done for the guest, not its own
-    /// computation (not in `cpu_ms` nor `read_ms`). The orchestrator passes
-    /// the smaller of this and what is left of the account's daily budget.
+    /// computation (not in `cpu_ms` nor `read_ms`). The sandbox uses at
+    /// most this and what the orchestrator grants at the first call
+    /// (`ipc::HostOp::ComputeAllowance`: what is left of the account's daily
+    /// budget, less what its other executions hold).
     #[serde(default = "default_compute_ms")]
     pub compute_ms: u64,
     /// Trades the `ctx.compute` calls of one execution read, every pass.
@@ -115,8 +117,9 @@ pub struct AccountLimits {
     /// Resident memory of one account sandbox process.
     pub sandbox_rss_bytes: u64,
     /// Server CPU time of the `ctx.compute` calls of one account per UTC
-    /// day (every execution): an attempt gets the smaller of
-    /// `ExecLimits::compute_ms` and what is left of it.
+    /// day (every execution): at its first `ctx.compute` call, an attempt
+    /// reserves the smaller of `ExecLimits::compute_ms` and what is left of
+    /// it (less what the account's other executions hold).
     #[serde(default = "default_compute_daily_ms")]
     pub compute_daily_ms: u64,
 }

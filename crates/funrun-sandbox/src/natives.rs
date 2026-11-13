@@ -32,7 +32,7 @@ fn state(scope: &mut v8::PinScope<'_, '_>) -> ExecSlot {
 /// The natives object passed to the bootstrap.
 pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Local<'s, v8::Object> {
     let natives = v8::Object::new(scope);
-    let functions: [(&str, v8::FunctionCallback); 15] = [
+    let functions: [(&str, v8::FunctionCallback); 16] = [
         ("fail", fail.map_fn_to()),
         ("op", op.map_fn_to()),
         ("read", read.map_fn_to()),
@@ -41,6 +41,7 @@ pub fn install<'s>(scope: &mut v8::PinScope<'s, '_>, max_depth: u32) -> v8::Loca
         ("info", info.map_fn_to()),
         ("volume", volume.map_fn_to()),
         ("compute", compute.map_fn_to()),
+        ("computeAsk", compute_ask.map_fn_to()),
         ("computeChunk", compute_chunk.map_fn_to()),
         ("computeDrop", compute_drop.map_fn_to()),
         ("encode", encode.map_fn_to()),
@@ -291,6 +292,7 @@ fn op(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv)
             call,
             PendingOp {
                 resolver: v8::Global::new(scope, resolver),
+                allowance: false,
             },
         );
         rv.set(resolver.get_promise(scope).into());
@@ -859,6 +861,50 @@ fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// `N.computeAsk()`: before a `ctx.compute` call, a promise settled once
+/// the execution has its share of the account's daily budget (at once when
+/// granted already). The orchestrator reserves it only now
+/// (`HostOp::ComputeAllowance`), so executions that never compute hold
+/// none. Not counted as a context operation.
+fn compute_ask(scope: &mut v8::PinScope, _args: v8::FunctionCallbackArguments, mut rv: Rv) {
+    let slot = state(scope);
+    let mut s = slot.borrow_mut();
+    if s.mode == Mode::Load {
+        drop(s);
+        let p = rejected(
+            scope,
+            codes::INVALID_PROGRAM,
+            "ctx.compute is not available at load",
+        );
+        rv.set(p);
+        return;
+    }
+    let Some(resolver) = v8::PromiseResolver::new(scope) else {
+        return;
+    };
+    rv.set(resolver.get_promise(scope).into());
+    if s.compute_granted {
+        drop(s);
+        let undefined = v8::undefined(scope);
+        resolver.resolve(scope, undefined.into());
+        return;
+    }
+    let call = s.next_call;
+    s.next_call += 1;
+    s.pending.insert(
+        call,
+        PendingOp {
+            resolver: v8::Global::new(scope, resolver),
+            allowance: true,
+        },
+    );
+    s.out.send(&FromSandbox::Op {
+        exec: s.exec.clone(),
+        call,
+        op: HostOp::ComputeAllowance,
+    });
+}
+
 /// `N.compute(planJson, toStorage)`: runs the plan (or plans) natively over
 /// the history; answers the result(s), or with `toStorage` a handle and a
 /// summary for `N.computeChunk`.
@@ -902,10 +948,22 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
         );
         return;
     }
-    let (reader, reads, running, cpu_left, trades_left, out, exec, ns_before, trades_before) = {
+    let (
+        granted,
+        reader,
+        reads,
+        running,
+        cpu_left,
+        trades_left,
+        out,
+        exec,
+        ns_before,
+        trades_before,
+    ) = {
         let slot = state(scope);
         let s = slot.borrow();
         (
+            s.compute_granted,
             s.reader.clone(),
             s.reads.clone(),
             s.running.clone(),
@@ -920,6 +978,16 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
             s.compute_trades,
         )
     };
+    if !granted {
+        // The bootstrap always asks first (`N.computeAsk`).
+        throw(
+            scope,
+            codes::SANDBOX_ERROR,
+            "ctx.compute ran before its allowance",
+            None,
+        );
+        return;
+    }
     if cpu_left == 0 || trades_left == 0 {
         throw(
             scope,
