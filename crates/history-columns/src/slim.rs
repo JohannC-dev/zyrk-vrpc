@@ -53,6 +53,8 @@ pub(crate) struct Slim {
     /// Times of the rejected operations counted (`None`: unknown).
     skipped_times: Vec<Option<i64>>,
     market_flags: bool,
+    /// The columns asked for: the others are left empty.
+    mask: u64,
 }
 
 /// What one hour of a read gives, from its blocks or its derived file.
@@ -100,8 +102,12 @@ pub(crate) fn token_hour(p: &Partial, t: &Target, mask: u64, blocks: &[u32]) -> 
     let mut skipped_times = Vec::new();
     // Every trade of the token in the hour is in the window.
     let mut whole = true;
-    for &b in blocks {
-        let i = p.chunk_of(b).context("block without chunk")?;
+    let chunks: Vec<usize> = blocks
+        .iter()
+        .map(|&b| p.chunk_of(b).context("block without chunk"))
+        .collect::<Result<_>>()?;
+    p.will_need(&chunks);
+    for &i in &chunks {
         let piece = p.piece(i)?;
         if mine.is_none() {
             let mut ids: Vec<u32> = piece
@@ -185,9 +191,10 @@ pub(crate) fn token_hour(p: &Partial, t: &Target, mask: u64, blocks: &[u32]) -> 
         }
         kept.push(x);
     }
+    let (traders, quotes) = (mask & column::TRADER != 0, mask & column::QUOTE_MINT != 0);
     let mut ids: Vec<u32> = kept
         .iter()
-        .flat_map(|x| [x.trader, x.quote])
+        .flat_map(|x| [if traders { x.trader } else { NONE }, if quotes { x.quote } else { NONE }])
         .filter(|&i| i != NONE)
         .collect();
     ids.sort_unstable();
@@ -203,14 +210,16 @@ pub(crate) fn token_hour(p: &Partial, t: &Target, mask: u64, blocks: &[u32]) -> 
         names,
         skipped_times,
         market_flags,
+        mask,
     }))
 }
 
 impl Slim {
-    /// The batch with every column the file holds (the caller keeps those
-    /// asked for, [`HourBatch::select`]).
+    /// The batch with the columns asked for (the caller then applies
+    /// [`HourBatch::select`], which leaves the others empty).
     fn finish(self, hour: i64, source: BatchSource, complete: bool) -> HourBatch {
         let n = self.trades.len();
+        let has = |bit: u64| self.mask & bit != 0;
         let mut addresses = vec![self.mint];
         let mut index: HashMap<u32, u32> = HashMap::new();
         let mut at = |id: u32, addresses: &mut Vec<String>| -> u32 {
@@ -227,36 +236,51 @@ impl Slim {
             len: n,
             ..Default::default()
         };
-        let mut flags = Vec::with_capacity(if self.market_flags { n } else { 0 });
-        for x in &self.trades {
-            b.line.push(x.line);
-            b.op.push(x.op);
-            b.slot.push(x.slot as f64);
-            b.time_ms.push(x.time as f64);
-            b.side.push(x.side);
-            b.protocol.push(x.protocol);
-            b.mint.push(0);
-            b.trader.push(if x.trader == NONE {
-                -1
-            } else {
-                at(x.trader, &mut addresses) as i32
-            });
-            b.quote_mint.push(at(x.quote, &mut addresses));
-            b.token_raw.push(x.token_raw);
-            b.token_decimals.push(x.token_decimals);
-            b.quote_raw.push(x.quote_raw);
-            b.quote_decimals.push(x.quote_decimals);
-            b.token_amount
-                .push(crate::row::decimal_f64(x.token_raw.into(), x.token_decimals.into()));
-            b.quote_amount
-                .push(crate::row::decimal_f64(x.quote_raw.into(), x.quote_decimals.into()));
-            if self.market_flags {
-                flags.push(x.flags);
-            }
+        let t = &self.trades;
+        macro_rules! fill {
+            ($bit:ident, $f:ident, $e:expr) => {
+                if has(column::$bit) {
+                    b.$f = t.iter().map($e).collect();
+                }
+            };
+        }
+        fill!(LINE, line, |x| x.line);
+        fill!(OP, op, |x| x.op);
+        fill!(SLOT, slot, |x| x.slot as f64);
+        fill!(TIME_MS, time_ms, |x| x.time as f64);
+        fill!(SIDE, side, |x| x.side);
+        fill!(PROTOCOL, protocol, |x| x.protocol);
+        fill!(MINT, mint, |_| 0);
+        fill!(TOKEN_RAW, token_raw, |x| x.token_raw);
+        fill!(TOKEN_DECIMALS, token_decimals, |x| x.token_decimals);
+        fill!(QUOTE_RAW, quote_raw, |x| x.quote_raw);
+        fill!(QUOTE_DECIMALS, quote_decimals, |x| x.quote_decimals);
+        fill!(TOKEN_AMOUNT, token_amount, |x| crate::row::decimal_f64(
+            x.token_raw.into(),
+            x.token_decimals.into()
+        ));
+        fill!(QUOTE_AMOUNT, quote_amount, |x| crate::row::decimal_f64(
+            x.quote_raw.into(),
+            x.quote_decimals.into()
+        ));
+        if has(column::TRADER) {
+            b.trader = t
+                .iter()
+                .map(|x| {
+                    if x.trader == NONE {
+                        -1
+                    } else {
+                        at(x.trader, &mut addresses) as i32
+                    }
+                })
+                .collect();
+        }
+        if has(column::QUOTE_MINT) {
+            b.quote_mint = t.iter().map(|x| at(x.quote, &mut addresses)).collect();
         }
         if self.market_flags {
             b.market = Some(MarketColumns {
-                flags,
+                flags: t.iter().map(|x| x.flags).collect(),
                 ..Default::default()
             });
         }

@@ -994,6 +994,19 @@ impl Partial {
         self.by_block.get(&id).copied()
     }
 
+    /// Asks the kernel to read chunks `chunks` now (a cold read then waits
+    /// on the disk once for all of them, not once per chunk).
+    pub(crate) fn will_need(&self, chunks: &[usize]) {
+        if chunks.len() < 2 {
+            return;
+        }
+        for &i in chunks {
+            if let Some(c) = self.table.get(i) {
+                token_history::pread::will_need(&self.file, c.offset, c.length as u64);
+            }
+        }
+    }
+
     /// Chunk `i`, read and checked against its CRC.
     pub(crate) fn piece(&self, i: usize) -> Result<Piece> {
         let c = self.table.get(i).context("chunk")?;
@@ -1010,6 +1023,19 @@ impl Partial {
         let nbin = self.f.nbin;
         let mut out = Vec::with_capacity(ids.len());
         let mut page: Option<(usize, Vec<u8>)> = None;
+        // The pages, asked for at once.
+        let mut last = usize::MAX;
+        for &id in ids.iter().filter(|&&id| id < nbin) {
+            let p = id as usize * 32 / PAGE;
+            if p != last && ids.len() > 1 {
+                token_history::pread::will_need(
+                    &self.file,
+                    self.f.dict_off + (p * PAGE) as u64,
+                    PAGE as u64,
+                );
+                last = p;
+            }
+        }
         for &id in ids {
             if id >= nbin {
                 out.push(
