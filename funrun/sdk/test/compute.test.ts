@@ -117,3 +117,50 @@ test("a plan without an exported answer says how to export it", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a result over one storage object (64 MiB of JSON lines) is refused before any write", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "zyrk-compute-"));
+  mkdirSync(join(dir, "compute"), { recursive: true });
+  // 700 000 rows of a 100-byte address: about 90 MiB of JSON lines.
+  const n = 700_000;
+  const big = {
+    length: n,
+    keys: ["token"],
+    measures: ["n"],
+    columns: {
+      token: {
+        type: "text",
+        values: Array.from({ length: n }, (_, i) =>
+          String(i).padStart(100, "x"),
+        ),
+      },
+      n: { type: "f64", values: Array.from({ length: n }, () => 1) },
+    },
+    coverage: {},
+    complete: true,
+    skipped: 0,
+    stats: {},
+  };
+  writeFileSync(
+    join(dir, "compute", `${computeName(fixture.plan)}.json`),
+    JSON.stringify({ plan: fixture.plan, result: big }),
+  );
+  try {
+    const run = await runLocal(
+      bundle(`w: async (ctx) => {
+        try { await ctx.compute(${PLAN}, { output: { area: "short", key: "big.jsonl" } }); return "written"; }
+        catch (e) { return { code: e.code, message: e.message, stored: await ctx.storage.short.head("big.jsonl") }; }
+      }`),
+      "w",
+      {},
+      { data: dir },
+    );
+    assert.equal(run.status, "succeeded", JSON.stringify(run.error));
+    const r = run.result as { code: string; message: string; stored: unknown };
+    assert.equal(r.code, "compute_result_limit");
+    assert.match(r.message, /more than the 64 MiB of one storage object/);
+    assert.equal(r.stored, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

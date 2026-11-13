@@ -108,7 +108,6 @@ fn call(
             // of a call (estimate against RSS: `peak_estimate_mib`).
             memory_bytes: env_u64("COMPUTE_BENCH_MEMORY_MB").map_or(4 << 30, |m| m << 20),
             result_rows: env_u64("COMPUTE_BENCH_ROWS").map_or(pc::MAX_RESULT_ROWS, |r| r as usize),
-            ..Budget::default()
         },
         cancelled: &never,
         cpu_ns: &cpu,
