@@ -47,8 +47,11 @@ pub const WRITE_QUEUE: usize = 1024;
 /// account again (the account waiting got another place, or left).
 const DRAIN_UNCLAIMED: Duration = Duration::from_secs(2);
 /// A drain is called off when the account it was for has not asked for a
-/// place this long (a scheduling round runs at least every 250 ms).
+/// place this long (a scheduling round runs at least every 250 ms) and in
+/// [`DRAIN_STALE_ROUNDS`] scheduling rounds: a round slower than that under
+/// load, or a check outside the rounds, never calls it off on its own.
 const DRAIN_STALE: Duration = Duration::from_secs(1);
+const DRAIN_STALE_ROUNDS: u64 = 2;
 
 /// Variables of the orchestrator passed on, as they are, to every sandbox
 /// (whose environment is otherwise cleared: [`PoolConfig::env`]), so that
@@ -298,13 +301,18 @@ struct Route {
     /// [`ReadWait::own_ns`].
     own_stall_ns: Arc<AtomicU64>,
     /// Its wall deadline when it started (read waits, in `read_wait`, push
-    /// it back).
+    /// it back, by at most `read_wait_cap` ms: `ExecLimits::read_wait_ms`).
     ends: Instant,
+    read_wait_cap: u64,
 }
 
 impl Route {
     fn time_left(&self) -> Duration {
-        let ends = self.ends + Duration::from_millis(self.read_wait.load(Ordering::Relaxed));
+        let wait = self
+            .read_wait
+            .load(Ordering::Relaxed)
+            .min(self.read_wait_cap);
+        let ends = self.ends + Duration::from_millis(wait);
         ends.saturating_duration_since(Instant::now())
     }
 }
@@ -314,6 +322,13 @@ struct Drain {
     /// The account waiting: the drain is called off once it got a place
     /// or stopped asking ([`Pool::settle_drains`]).
     for_account: String,
+    /// The executions (and attempts) running when the drain began. The jobs
+    /// one of its executions waits for may start on the process only while
+    /// one of these still runs within its limit: at most one wall limit
+    /// (and the read waits given back) after the drain began. Otherwise
+    /// executions waiting for each other (each one starting the next) would
+    /// keep the process from ever draining.
+    before: Vec<(ExecId, u32)>,
 }
 
 /// A failure reported by the sandbox, in the orchestrator's kinds. The code
@@ -409,6 +424,29 @@ impl Sandbox {
             shared.draining = None;
         }
         shared.draining.is_some()
+    }
+
+    /// The account a drain is for, if it drains ([`Self::draining`]).
+    fn drained_for(&self) -> Option<String> {
+        if !self.draining() {
+            return None;
+        }
+        self.lock().draining.as_ref().map(|d| d.for_account.clone())
+    }
+
+    /// While it drains, whether a job awaited by one of its executions may
+    /// still start on it ([`Drain::before`]).
+    fn awaited_may_start(&self) -> bool {
+        let shared = self.lock();
+        let Some(drain) = &shared.draining else {
+            return true;
+        };
+        drain.before.iter().any(|(id, attempt)| {
+            shared
+                .routes
+                .get(id)
+                .is_some_and(|r| r.attempt == *attempt && !r.time_left().is_zero())
+        })
     }
 
     /// Executions currently routed to this process.
@@ -524,6 +562,7 @@ impl Sandbox {
                     read_wait: reported_ms.clone(),
                     own_stall_ns: own_ns.clone(),
                     ends: Instant::now() + Duration::from_millis(run.limits.wall_ms),
+                    read_wait_cap: run.limits.read_wait_ms,
                 },
             );
             shared.last_used = Instant::now();
@@ -813,6 +852,20 @@ pub fn rss_bytes(pid: u32) -> u64 {
         .unwrap_or(0)
 }
 
+/// Accounts refused a place: when last, and in which scheduling round
+/// ([`Pool::settle_drains`] counts them).
+#[derive(Default)]
+struct Wanted {
+    round: u64,
+    accounts: HashMap<String, (Instant, u64)>,
+}
+
+/// Whether `sandbox` may be given to `account`: not while it drains for
+/// another account.
+fn free_for(sandbox: &Sandbox, account: &str) -> bool {
+    sandbox.drained_for().is_none_or(|a| a == account)
+}
+
 /// A process handed out by [`Pool::get`]; it is not evicted or reaped while
 /// the lease lives.
 pub struct Lease {
@@ -854,7 +907,7 @@ pub struct Pool {
     monitor: OnceLock<Arc<Monitor>>,
     procs: Mutex<HashMap<String, Arc<Sandbox>>>,
     /// Accounts refused a place, and when last ([`DRAIN_STALE`]).
-    wanted: Mutex<HashMap<String, Instant>>,
+    wanted: Mutex<Wanted>,
     spawning: tokio::sync::Mutex<()>,
     serial: AtomicU64,
     /// Processes started since the pool was created (tests check restarts).
@@ -874,7 +927,7 @@ impl Pool {
             config,
             monitor: OnceLock::new(),
             procs: Mutex::new(HashMap::new()),
-            wanted: Mutex::new(HashMap::new()),
+            wanted: Mutex::new(Wanted::default()),
             spawning: tokio::sync::Mutex::new(()),
             serial: AtomicU64::new(0),
             spawned: AtomicU64::new(0),
@@ -928,16 +981,22 @@ impl Pool {
     ///
     /// `awaited`: a running execution of the account waits for this job
     /// (`ctx.jobs.wait`): it may start on its own process even while that
-    /// one drains. Otherwise the parent would hold the process to its
-    /// deadline, waiting for a child that cannot start, and the drain would
-    /// gain nothing.
+    /// one drains, for a while ([`Drain::before`]). Otherwise the parent
+    /// would hold the process to its deadline, waiting for a child that
+    /// cannot start, and the drain would gain nothing.
+    ///
+    /// An idle process drained for another account is kept for that one.
     pub fn can_host(&self, account: &str, awaited: bool) -> bool {
         let procs = self.procs();
         self.settle(&procs);
         if let Some(own) = procs.get(account) {
-            return awaited || !own.draining();
+            return !own.draining() || (awaited && own.awaited_may_start());
         }
-        if procs.len() < self.config.max_processes || procs.values().any(|s| s.active() == 0) {
+        if procs.len() < self.config.max_processes
+            || procs
+                .values()
+                .any(|s| s.active() == 0 && free_for(s, account))
+        {
             return true;
         }
         self.want(account);
@@ -952,9 +1011,11 @@ impl Pool {
         {
             let now = Instant::now();
             let mut wanted = self.wanted();
+            wanted.round += 1;
+            let round = wanted.round;
             for account in due {
-                if let Some(at) = wanted.get_mut(account) {
-                    *at = now;
+                if let Some(at) = wanted.accounts.get_mut(account) {
+                    *at = (now, round);
                 }
             }
         }
@@ -962,18 +1023,26 @@ impl Pool {
         self.settle(&procs);
     }
 
-    fn wanted(&self) -> MutexGuard<'_, HashMap<String, Instant>> {
+    fn wanted(&self) -> MutexGuard<'_, Wanted> {
         self.wanted.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn want(&self, account: &str) {
-        self.wanted().insert(account.to_string(), Instant::now());
+        let mut wanted = self.wanted();
+        let round = wanted.round;
+        wanted
+            .accounts
+            .insert(account.to_string(), (Instant::now(), round));
     }
 
     /// Calls off the drains whose account got a process or stopped asking.
     fn settle(&self, procs: &HashMap<String, Arc<Sandbox>>) {
-        let mut wanted = self.wanted();
-        wanted.retain(|_, at| at.elapsed() < DRAIN_STALE);
+        let mut guard = self.wanted();
+        let round = guard.round;
+        guard.accounts.retain(|_, (at, asked)| {
+            at.elapsed() < DRAIN_STALE || round - *asked < DRAIN_STALE_ROUNDS
+        });
+        let wanted = &guard.accounts;
         for sandbox in procs.values() {
             let Some(for_account) = sandbox
                 .lock()
@@ -1009,9 +1078,17 @@ impl Pool {
             return;
         }
         if let Some(hog) = self.hogging(procs, account) {
-            hog.lock().draining = Some(Drain {
+            let mut shared = hog.lock();
+            let before = shared
+                .routes
+                .iter()
+                .map(|(id, route)| (id.clone(), route.attempt))
+                .collect();
+            shared.draining = Some(Drain {
                 for_account: account.to_string(),
+                before,
             });
+            drop(shared);
             self.incident("sandbox_draining", &hog.account, &[("for", account)]);
         }
     }
@@ -1057,10 +1134,11 @@ impl Pool {
             procs.retain(|_, s| s.is_alive());
             if procs.len() >= self.config.max_processes {
                 // A drained process first (it was given up for an account
-                // waiting), then the least recently used.
+                // waiting, and is kept for that one), then the least
+                // recently used.
                 let idle = procs
                     .values()
-                    .filter(|s| s.active() == 0)
+                    .filter(|s| s.active() == 0 && free_for(s, account))
                     .min_by_key(|s| {
                         let shared = s.lock();
                         (shared.draining.is_none(), shared.last_used)
@@ -1072,6 +1150,7 @@ impl Pool {
                         Some(idle)
                     }
                     None => {
+                        self.want(account);
                         self.drain_hog(&procs, account);
                         return Err(fault(Kind::Infrastructure, "sandbox_capacity"));
                     }
@@ -1468,6 +1547,7 @@ mod tests {
                         read_wait: Arc::default(),
                         own_stall_ns: Arc::default(),
                         ends: Instant::now() + left,
+                        read_wait_cap: 0,
                     },
                 );
             }
@@ -1531,6 +1611,80 @@ mod tests {
         // No new execution of Carol's, but the jobs one of hers waits for.
         assert!(!pool.can_host("carol", false));
         assert!(pool.can_host("carol", true));
+        // Only while an execution running when the drain began still runs
+        // within its limit: one started since does not count.
+        let (tx, _rx) = mpsc::channel(1);
+        let started_since = Route {
+            events: tx,
+            attempt: 1,
+            read_wait: Arc::default(),
+            own_stall_ns: Arc::default(),
+            ends: Instant::now() + s(60),
+            read_wait_cap: 0,
+        };
+        {
+            let mut shared = soonest.lock();
+            shared.routes.remove("x");
+            shared.routes.insert("y".into(), started_since);
+        }
+        assert!(!pool.can_host("carol", true));
+        // The same one past its limit (read waits given back included,
+        // capped) does not either.
+        let (tx, _rx) = mpsc::channel(1);
+        soonest.lock().routes.insert(
+            "x".into(),
+            Route {
+                events: tx,
+                attempt: 1,
+                read_wait: Arc::new(AtomicU64::new(60_000)),
+                own_stall_ns: Arc::default(),
+                ends: Instant::now() - s(2),
+                read_wait_cap: 1_000,
+            },
+        );
+        assert!(!pool.can_host("carol", true));
+        soonest.lock().routes.get_mut("x").unwrap().read_wait_cap = 5_000;
+        assert!(pool.can_host("carol", true));
+        // Nor another attempt of it.
+        soonest.lock().routes.get_mut("x").unwrap().attempt = 2;
+        assert!(!pool.can_host("carol", true));
+    }
+
+    #[tokio::test]
+    async fn a_drain_asked_by_a_refused_get_is_not_called_off_at_the_next_round() {
+        let alice = busy(
+            "alice",
+            Duration::from_secs(60),
+            Some(Duration::from_secs(5)),
+        );
+        let pool = pool(1, std::slice::from_ref(&alice));
+        let refused = pool.get("bob").await.err().unwrap();
+        assert_eq!(refused.0.code, "sandbox_capacity");
+        assert_eq!(drain_for(&alice).as_deref(), Some("bob"));
+        pool.settle_drains(std::iter::empty());
+        assert_eq!(drain_for(&alice).as_deref(), Some("bob"));
+    }
+
+    #[test]
+    fn an_idle_process_drained_for_an_account_is_kept_for_it() {
+        let s = Duration::from_secs;
+        let alice = busy("alice", s(60), Some(s(5)));
+        let pool = pool(1, std::slice::from_ref(&alice));
+        assert!(!pool.can_host("bob", false));
+        assert_eq!(drain_for(&alice).as_deref(), Some("bob"));
+        {
+            let mut shared = alice.lock();
+            shared.routes.clear();
+            shared.leases = 0;
+            shared.busy_since = None;
+            shared.last_used = Instant::now();
+        }
+        // Idle now: Bob's, not Carol's (she asks after him).
+        assert!(!pool.can_host("carol", false));
+        assert!(pool.can_host("bob", false));
+        // Nobody took it in time: free for anyone again.
+        alice.lock().last_used = Instant::now() - DRAIN_UNCLAIMED;
+        assert!(pool.can_host("carol", false));
     }
 
     #[test]
@@ -1558,8 +1712,14 @@ mod tests {
         pool.procs().insert("bob".into(), bob);
         assert!(!pool.can_host("erin", false));
         assert_eq!(drain_for(&alice).as_deref(), Some("erin"));
-        pool.wanted()
-            .insert("erin".into(), Instant::now() - DRAIN_STALE);
+        let stale = Instant::now() - DRAIN_STALE;
+        let round = pool.wanted().round;
+        pool.wanted().accounts.insert("erin".into(), (stale, round));
+        // Old, but no round has passed (a check outside the rounds, or one
+        // slow round): the drain stays.
+        assert!(!pool.can_host("frank", false));
+        pool.settle_drains(std::iter::empty());
+        assert_eq!(drain_for(&alice).as_deref(), Some("erin"));
         pool.settle_drains(std::iter::empty());
         assert_eq!(drain_for(&alice), None);
         // Then another account waiting can have a drain at once.
@@ -1579,6 +1739,7 @@ mod tests {
                 read_wait: Arc::default(),
                 own_stall_ns: Arc::default(),
                 ends: Instant::now(),
+                read_wait_cap: 0,
             },
         );
         for call in 0..EXEC_EVENTS as u64 {
@@ -1626,6 +1787,7 @@ mod tests {
                 read_wait: reported_ms.clone(),
                 own_stall_ns: own_ns.clone(),
                 ends: Instant::now(),
+                read_wait_cap: 0,
             },
         );
         let wait = ReadWait {

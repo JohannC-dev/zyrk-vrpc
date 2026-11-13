@@ -1791,8 +1791,6 @@ impl Attempt {
     }
 }
 
-/// Records of the listed jobs (`JobRecord`), each followed through its
-/// continuations, and whether they are all final.
 fn io_limit() -> Error {
     crate::storage::storage_error(
         crate::storage::StorageCode::IoLimit,
@@ -1803,10 +1801,11 @@ fn io_limit() -> Error {
 /// `(id, workflow)` of jobs not ended yet.
 type Pending = Vec<(String, String)>;
 
-/// Only the jobs of the same context are visible: a replay's from that
-/// replay, live work's from live work (`replay`: the caller's).
-/// The records of `ids` (each one followed to its last continuation), and
-/// `(id, workflow)` of those last continuations still to end.
+/// The records of `ids` (`JobRecord`, each one followed to its last
+/// continuation), whether they are all final, and `(id, workflow)` of those
+/// last continuations still to end. Only the jobs of the same context are
+/// visible: a replay's from that replay, live work's from live work
+/// (`replay`: the caller's).
 fn snapshot(
     engine: &Engine,
     account: &str,

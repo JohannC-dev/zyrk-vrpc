@@ -1138,8 +1138,12 @@ impl Engine {
             }
         }
         let ready = due.len();
-        self.pool
-            .settle_drains(due.iter().map(|job| job.account.as_str()));
+        // Only an account allowed to run keeps a drain for itself.
+        self.pool.settle_drains(
+            due.iter()
+                .map(|job| job.account.as_str())
+                .filter(|account| matches!(verdict(account), Some(Ok(true)))),
+        );
         let mut queues: BTreeMap<String, Vec<Job>> = BTreeMap::new();
         for job in due {
             queues.entry(job.account.clone()).or_default().push(job);

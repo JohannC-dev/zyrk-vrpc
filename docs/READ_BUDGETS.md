@@ -69,27 +69,39 @@ relancée plusieurs fois sans jamais finir. Règle choisie (`Pool::can_host`,
   place va au compte qui attend (un processus vidé passe avant les autres
   processus inactifs) ;
 - les jobs qu'une exécution en cours de ce processus attend dans
-  `ctx.jobs.wait` (ses enfants, et leurs `continue`, du même workflow)
-  démarrent quand même sur ce processus vidé : sinon le parent garde la
-  place jusqu'à sa limite en attendant un enfant qui ne peut pas partir, et
-  le compte qui attend n'y gagne rien. Seul ce qui est attendu par une
-  exécution déjà lancée passe ; les autres jobs du compte (y compris les
-  `onComplete`) attendent. L'exception dure au plus jusqu'à la limite du
-  parent, et la profondeur des enfants est bornée (`max_depth`) ;
+  `ctx.jobs.wait` (ses enfants, et leurs `continue`, du même workflow
+  qu'elle : `WaitSlot::track`) démarrent quand même sur ce processus vidé :
+  sinon le parent garde la place jusqu'à sa limite en attendant un enfant
+  qui ne peut pas partir, et le compte qui attend n'y gagne rien. Les autres
+  jobs du compte (autres workflows, `onComplete`) attendent ;
+- cette exception est bornée dans le temps (`Drain::before`) : elle ne vaut
+  que tant qu'une des exécutions **déjà en cours au début du vidage** tourne
+  encore dans sa limite (durée, repoussée par les attentes de lecture
+  accordées, au plus `read_wait_ms`). Donc au plus une limite d'exécution
+  après le début du vidage ; ensuite plus rien ne démarre, et ce qui a
+  démarré entre-temps finit dans sa propre limite. Sans cette borne, des
+  exécutions qui s'attendent l'une l'autre (A attend B un court instant puis
+  fait `continue`, B attend A et suit ses `continue`, etc.) feraient
+  démarrer chacune la suivante et le processus ne se viderait jamais (seule
+  limite : les 256 tentatives du workflow, soit des heures) ;
 - on vide le processus dont les exécutions en cours finissent le plus tôt
   (limite de durée, repoussée par les attentes de lecture), à égalité celui
   occupé depuis le plus longtemps : la place se libère plus vite ;
 - un seul processus est vidé à la fois, pour un compte précis : plusieurs
   comptes qui attendent sont servis un vidage après l'autre. Le vidage est
-  annulé dès que ce compte a eu une place ailleurs, ou n'a plus rien en
-  file depuis 1 s (une ronde du planificateur passe au moins toutes les
-  250 ms) : le processus sert de nouveau son compte, et un autre compte qui
-  attend peut faire vider un processus aussitôt. Un processus vidé que
-  personne ne prend dans les 2 s qui suivent sa dernière exécution sert aussi
-  de nouveau son compte ;
+  annulé dès que ce compte a eu une place ailleurs, ou n'a plus rien de
+  lançable en file (compte autorisé) depuis 1 s **et** depuis deux rondes du
+  planificateur (une ronde passe au moins toutes les 250 ms ; compter les
+  rondes évite d'annuler sur une ronde lente sous charge, ou sur une
+  vérification hors ronde) : le processus sert de nouveau son compte, et un
+  autre compte qui attend peut faire vider un processus aussitôt. Une fois
+  vide, le processus est gardé pour le compte pour lequel il a été vidé (un
+  troisième compte ne le prend pas). Un processus vidé que personne ne prend
+  dans les 2 s qui suivent sa dernière exécution sert de nouveau à tous ;
 - coût pour le compte qui attend : il attend la fin des exécutions en cours,
-  au plus leur limite (60 s sans lectures, 15 min avec), au lieu d'avoir la
-  place tout de suite. C'est le choix le moins surprenant pour les deux
+  au plus leur limite (60 s sans lectures, 15 min avec), plus celle des jobs
+  attendus démarrés pendant ce temps (donc au plus deux limites), au lieu
+  d'avoir la place tout de suite. C'est le choix le moins surprenant pour les deux
   côtés : aucune exécution ne recommence, et le compte qui occupe la place
   ne peut pas la garder en enchaînant de nouvelles exécutions.
 
