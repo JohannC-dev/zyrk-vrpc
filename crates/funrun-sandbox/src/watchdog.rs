@@ -4,11 +4,20 @@
 //! The CPU time the worker thread spends inside `HistoryReader` calls is
 //! accounted apart ([`ReadClock`]): guest CPU is the thread CPU minus read
 //! time, and each has its own limit.
+//!
+//! The wall time spent inside those calls (CPU and disk waits alike) does
+//! not count in the wall limit either, up to `ExecLimits::read_wait_ms`: the
+//! reporter thread ([`Watchdog::report_read_waits`]) tells the orchestrator
+//! how long each execution has waited for reads, and only then the watchdog
+//! pushes the wall deadline back by as much.
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use funrun_proto::ipc::FromSandbox;
+
+use crate::frame::Outbox;
 use crate::headroom::{Headroom, Slot};
 use crate::worker::WorkerMsg;
 
@@ -16,6 +25,13 @@ use crate::worker::WorkerMsg;
 /// orchestrator's kill grace (`kill_grace_ms`, 2 s), with room for the
 /// sandbox to stop the execution itself.
 pub const MAX_SQUEEZE_EXTENSION: Duration = Duration::from_secs(1);
+
+/// Read waits are reported to the orchestrator (and given back to the wall
+/// limit) in steps of this much at least.
+pub const READ_WAIT_STEP: Duration = Duration::from_millis(200);
+
+/// How often the reporter thread looks at the read waits.
+const REPORT_TICK: Duration = Duration::from_millis(50);
 
 /// Why an execution was stopped from outside.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,49 +70,100 @@ pub fn clock_ns(clock: libc::clockid_t) -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
-/// CPU time of one worker thread spent inside history reads, shared by the
-/// worker (which measures it) and the watchdog (which reads it).
+/// CPU and wall time of one worker thread spent inside history reads,
+/// shared by the worker (which measures it) and the watchdog (which reads
+/// it).
 pub struct ReadClock {
+    cpu: Elapsed,
+    wall: Elapsed,
+}
+
+/// Time of finished spans plus the span in progress, on one clock, each
+/// span counted up to `span_cap_ns`.
+struct Elapsed {
     clock: libc::clockid_t,
-    /// Reads already finished.
+    span_cap_ns: u64,
+    /// Spans already finished.
     done_ns: AtomicU64,
-    /// Thread clock at the start of the read in progress, 0 when none.
+    /// Clock at the start of the span in progress, 0 when none.
     started_ns: AtomicU64,
 }
 
-impl ReadClock {
-    /// For reads made on the calling thread.
-    pub fn new() -> Self {
+impl Elapsed {
+    fn new(clock: libc::clockid_t, span_cap_ns: u64) -> Self {
         Self {
-            clock: current_thread_clock(),
+            clock,
+            span_cap_ns,
             done_ns: AtomicU64::new(0),
             started_ns: AtomicU64::new(0),
         }
     }
 
-    /// Runs `read` (on the thread of [`Self::new`]) and accounts its CPU time.
-    pub fn measure<T>(&self, read: impl FnOnce() -> T) -> T {
+    fn start(&self) -> u64 {
         let start = clock_ns(self.clock).max(1);
         self.started_ns.store(start, Ordering::SeqCst);
-        let result = read();
-        let spent = clock_ns(self.clock).saturating_sub(start);
-        self.done_ns.fetch_add(spent, Ordering::SeqCst);
-        self.started_ns.store(0, Ordering::SeqCst);
-        result
+        start
     }
 
-    /// Read time so far, the read in progress included.
-    pub fn ns(&self) -> u64 {
+    fn end(&self, start: u64) {
+        let spent = clock_ns(self.clock)
+            .saturating_sub(start)
+            .min(self.span_cap_ns);
+        self.done_ns.fetch_add(spent, Ordering::SeqCst);
+        self.started_ns.store(0, Ordering::SeqCst);
+    }
+
+    fn ns(&self) -> u64 {
         let started = self.started_ns.load(Ordering::SeqCst);
         let done = self.done_ns.load(Ordering::SeqCst);
         if started == 0 {
             return done;
         }
-        // A read that ended between the two loads is counted in `done`.
+        // A span that ended between the two loads is counted in `done`.
         if self.started_ns.load(Ordering::SeqCst) != started {
             return self.done_ns.load(Ordering::SeqCst);
         }
-        done + clock_ns(self.clock).saturating_sub(started)
+        done + clock_ns(self.clock)
+            .saturating_sub(started)
+            .min(self.span_cap_ns)
+    }
+}
+
+impl ReadClock {
+    /// For reads made on the calling thread.
+    pub fn new() -> Self {
+        Self::with_call_wall_cap(u64::MAX)
+    }
+
+    /// Wall time of one read counted up to `cap_ms` (`read_call_wait_ms`);
+    /// CPU time is always counted whole.
+    pub fn with_call_wall_cap(cap_ms: u64) -> Self {
+        Self {
+            cpu: Elapsed::new(current_thread_clock(), u64::MAX),
+            wall: Elapsed::new(libc::CLOCK_MONOTONIC, cap_ms.saturating_mul(1_000_000)),
+        }
+    }
+
+    /// Runs `read` (on the thread of [`Self::new`]) and accounts its CPU
+    /// and wall time.
+    pub fn measure<T>(&self, read: impl FnOnce() -> T) -> T {
+        let wall = self.wall.start();
+        let cpu = self.cpu.start();
+        let result = read();
+        self.cpu.end(cpu);
+        self.wall.end(wall);
+        result
+    }
+
+    /// CPU read time so far, the read in progress included.
+    pub fn ns(&self) -> u64 {
+        self.cpu.ns()
+    }
+
+    /// Wall time spent in reads so far (CPU, disk and read-queue waits),
+    /// the read in progress included.
+    pub fn wall_ns(&self) -> u64 {
+        self.wall.ns()
     }
 }
 
@@ -109,12 +176,19 @@ impl Default for ReadClock {
 /// One running execution, as seen by the watchdog.
 pub struct Running {
     pub exec: String,
+    /// `ExecutionMeta::attempt`, sent with the read waits.
+    attempt: Option<u32>,
     clock: libc::clockid_t,
     cpu_start_ns: u64,
     cpu_limit_ns: u64,
     reads: Arc<ReadClock>,
     read_limit_ns: u64,
     deadline: Instant,
+    /// Most read wait given back to the wall limit (`read_wait_ms`).
+    read_wait_limit_ns: u64,
+    /// Read wait the orchestrator has been told about (at most
+    /// `read_wait_limit_ns`): the wall deadline is pushed back by it.
+    read_wait_sent_ns: AtomicU64,
     isolate: v8::IsolateHandle,
     wake: Sender<WorkerMsg>,
     reason: OnceLock<StopReason>,
@@ -150,12 +224,15 @@ impl Running {
         let clock = current_thread_clock();
         Self {
             exec,
+            attempt: None,
             clock,
             cpu_start_ns: clock_ns(clock),
             cpu_limit_ns: limits.cpu_ms.saturating_mul(1_000_000),
             reads,
             read_limit_ns: limits.read_ms.saturating_mul(1_000_000),
             deadline: Instant::now() + Duration::from_millis(limits.wall_ms),
+            read_wait_limit_ns: limits.read_wait_ms.saturating_mul(1_000_000),
+            read_wait_sent_ns: AtomicU64::new(0),
             isolate,
             wake,
             reason: OnceLock::new(),
@@ -172,6 +249,12 @@ impl Running {
         self.upkeep_start_ns = squeeze.slot.upkeep().ns();
         self.squeeze_wall_start_ns = squeeze.slot.squeeze_wall_ns();
         self.squeeze = Some(squeeze);
+        self
+    }
+
+    /// The attempt the read waits are reported for.
+    pub fn with_attempt(mut self, attempt: u32) -> Self {
+        self.attempt = Some(attempt);
         self
     }
 
@@ -240,18 +323,47 @@ impl Running {
         self.read_ns() > self.read_limit_ns
     }
 
-    /// The wall-clock deadline, pushed back by the time the worker spent
-    /// in squeezes (forced GCs of the headroom) during the execution, at
-    /// most [`MAX_SQUEEZE_EXTENSION`]: the orchestrator's own deadline is
-    /// the wall limit plus its kill grace (2 s by default) and is not pushed
-    /// back, so the sandbox must still end the execution itself before it.
+    /// Wall time spent waiting for history reads since the start, at most
+    /// `read_wait_ms`.
+    pub fn read_wait_ns(&self) -> u64 {
+        self.reads.wall_ns().min(self.read_wait_limit_ns)
+    }
+
+    /// The read wait the orchestrator knows about.
+    pub fn read_wait_sent_ns(&self) -> u64 {
+        self.read_wait_sent_ns.load(Ordering::SeqCst)
+    }
+
+    /// The wall-clock deadline, pushed back by:
+    /// - the read wait sent to the orchestrator (which pushes its own
+    ///   deadline back by as much), at most `read_wait_ms`;
+    /// - the time the worker spent in squeezes (forced GCs of the headroom)
+    ///   during the execution, at most [`MAX_SQUEEZE_EXTENSION`]: the
+    ///   orchestrator's deadline is the wall limit plus the read wait plus
+    ///   its kill grace (2 s by default) and does not know about squeezes,
+    ///   so the sandbox must still end the execution itself before it.
     pub fn deadline(&self) -> Instant {
         let squeezed = self.squeeze.as_ref().map_or(0, |s| {
             s.slot
                 .squeeze_wall_ns()
                 .saturating_sub(self.squeeze_wall_start_ns)
         });
-        self.deadline + Duration::from_nanos(squeezed).min(MAX_SQUEEZE_EXTENSION)
+        self.deadline
+            + Duration::from_nanos(self.read_wait_sent_ns())
+            + Duration::from_nanos(squeezed).min(MAX_SQUEEZE_EXTENSION)
+    }
+
+    /// The read wait to send now, if it grew by a step since the last one
+    /// (or reached `read_wait_ms`). `None` once the execution is stopping.
+    fn read_wait_to_send(&self) -> Option<u64> {
+        if self.reason.get().is_some() {
+            return None;
+        }
+        let wait = self.read_wait_ns();
+        let sent = self.read_wait_sent_ns();
+        let step = READ_WAIT_STEP.as_nanos() as u64;
+        (wait >= sent.saturating_add(step) || (wait == self.read_wait_limit_ns && wait > sent))
+            .then_some(wait)
     }
 
     fn check(&self, now: Instant) {
@@ -274,6 +386,8 @@ pub struct Limits {
     pub cpu_ms: u64,
     pub read_ms: u64,
     pub wall_ms: u64,
+    /// Read wait given back to `wall_ms`, at most (`ExecLimits::read_wait_ms`).
+    pub read_wait_ms: u64,
 }
 
 #[derive(Default)]
@@ -351,6 +465,37 @@ impl Watchdog {
     /// The worker finished `exec` (possibly without registering it).
     pub fn forget(&self, exec: &str) {
         self.lock().early.retain(|(e, _)| e != exec);
+    }
+
+    /// Starts the thread that sends the read waits of the running
+    /// executions to the orchestrator (`FromSandbox::ReadWait`), on its own
+    /// thread: a write blocked on a full socket must not hold up the
+    /// limits. While it is blocked, deadlines are not pushed back.
+    pub fn report_read_waits(self: &Arc<Self>, out: Arc<Outbox>) -> std::io::Result<()> {
+        let weak = Arc::downgrade(self);
+        std::thread::Builder::new()
+            .name("read-waits".into())
+            .spawn(move || {
+                while let Some(watchdog) = weak.upgrade() {
+                    let running = watchdog.lock().running.clone();
+                    drop(watchdog);
+                    for r in running {
+                        if let Some(wait) = r.read_wait_to_send() {
+                            out.send(&FromSandbox::ReadWait {
+                                exec: r.exec.clone(),
+                                attempt: r.attempt,
+                                wait_ms: wait / 1_000_000,
+                            });
+                            // What was sent, in whole milliseconds: never
+                            // more than the orchestrator knows.
+                            r.read_wait_sent_ns
+                                .store(wait / 1_000_000 * 1_000_000, Ordering::SeqCst);
+                        }
+                    }
+                    std::thread::sleep(REPORT_TICK);
+                }
+            })?;
+        Ok(())
     }
 
     pub fn stop_all(&self, reason: StopReason) {

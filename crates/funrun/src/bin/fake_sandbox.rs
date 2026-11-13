@@ -24,6 +24,13 @@ trait Host {
     fn cancelled(&self) -> bool;
     /// `FromSandbox::Progress` (a `ctx.compute` call running).
     fn progress(&mut self, _compute_ms: f64, _compute_trades: u64) {}
+    /// Reports the time waited for history reads so far
+    /// (`FromSandbox::ReadWait`).
+    fn read_wait(&mut self, _total_ms: u64) {}
+    /// Sends an op without waiting for its answer (an unawaited ctx call).
+    fn fire(&mut self, op: HostOp) {
+        let _ = self.op(op);
+    }
 }
 
 /// Why a block stopped early.
@@ -124,6 +131,8 @@ struct Interp<'a, H: Host> {
     vars: HashMap<String, Value>,
     usage: Usage,
     started: Instant,
+    /// `readWait` steps so far, reported.
+    read_wait_ms: u64,
 }
 
 impl<'a, H: Host> Interp<'a, H> {
@@ -246,7 +255,10 @@ impl<'a, H: Host> Interp<'a, H> {
         if self.host.cancelled() {
             return Err(fail(FailureKind::User, "cancelled"));
         }
-        if self.started.elapsed().as_millis() as u64 > self.limits.wall_ms {
+        // Reported read waits are given back, without the `read_wait_ms`
+        // cap: the orchestrator's own cap is what tests check.
+        let counted = (self.started.elapsed().as_millis() as u64).saturating_sub(self.read_wait_ms);
+        if counted > self.limits.wall_ms {
             return Err(fail(FailureKind::Limit, "wall_limit"));
         }
         Ok(())
@@ -292,6 +304,14 @@ impl<'a, H: Host> Interp<'a, H> {
             }
             let value = self.host.op(op)?;
             self.assign(s, value);
+        } else if let Some(op) = s.get("fire") {
+            let op: HostOp = serde_json::from_value(self.eval(op)?)
+                .map_err(|e| thrown("type_error", format!("invalid op: {e}")))?;
+            self.usage.host_ops += 1;
+            if self.usage.host_ops > self.limits.host_ops {
+                return Err(fail(FailureKind::Limit, "rpc_limit"));
+            }
+            self.host.fire(op);
         } else if let Some(v) = s.get("return") {
             return Err(Stop::Return(self.eval(v)?));
         } else if let Some(v) = s.get("throw") {
@@ -342,6 +362,20 @@ impl<'a, H: Host> Interp<'a, H> {
         } else if let Some(ms) = s.get("sleep") {
             let ms = as_f64(&self.eval(ms)?)?.max(0.0) as u64;
             self.wait(Some(Instant::now() + Duration::from_millis(ms)))?;
+        } else if let Some(ms) = s.get("readWait") {
+            // Waits as for a history read, reported every 100 ms like the
+            // real sandbox reports its read waits.
+            let ms = as_f64(&self.eval(ms)?)?.max(0.0) as u64;
+            let (begun, before) = (Instant::now(), self.read_wait_ms);
+            let end = begun + Duration::from_millis(ms);
+            loop {
+                self.wait(Some((Instant::now() + Duration::from_millis(100)).min(end)))?;
+                self.read_wait_ms = before + (begun.elapsed().as_millis() as u64).min(ms);
+                self.host.read_wait(self.read_wait_ms);
+                if Instant::now() >= end {
+                    break;
+                }
+            }
         } else if s.contains_key("crash") {
             std::process::exit(1);
         } else if let Some(n) = s.get("crashIfAttempt") {
@@ -444,6 +478,7 @@ fn execute<H: Host>(host: &mut H, program: &Value, run: &RunRequest) -> (Outcome
         vars: HashMap::new(),
         usage: Usage::default(),
         started,
+        read_wait_ms: 0,
     };
     let failed = |kind, code: &str, message: &str| {
         Outcome::Failed(Failure {
@@ -509,6 +544,7 @@ struct RunSlot {
 
 struct SocketHost {
     exec: ExecId,
+    attempt: u32,
     writer: Writer,
     next_call: CallId,
     cancelled: Arc<AtomicBool>,
@@ -559,6 +595,28 @@ impl Host for SocketHost {
     }
     fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+    fn fire(&mut self, op: HostOp) {
+        let call = self.next_call;
+        self.next_call += 1;
+        send(
+            &self.writer,
+            &FromSandbox::Op {
+                exec: self.exec.clone(),
+                call,
+                op,
+            },
+        );
+    }
+    fn read_wait(&mut self, total_ms: u64) {
+        send(
+            &self.writer,
+            &FromSandbox::ReadWait {
+                exec: self.exec.clone(),
+                attempt: Some(self.attempt),
+                wait_ms: total_ms,
+            },
+        );
     }
 }
 
@@ -662,6 +720,7 @@ fn main() {
                 std::thread::spawn(move || {
                     let mut host = SocketHost {
                         exec: exec.clone(),
+                        attempt: run.execution.attempt,
                         writer: writer.clone(),
                         next_call: 0,
                         cancelled,

@@ -945,7 +945,8 @@ Un `JobResult` vaut :
   d'erreur si un travail échoue : regardez `status`.
 - À `timeoutMs`, `wait` rend la main avec les statuts du moment. Attendre ne
   consomme pas de CPU mais compte dans les **60 s de durée** de l'exécution qui
-  attend.
+  attend (seule l'attente des lectures d'historique n'y compte pas, voir
+  [Limites](#limites)).
 - Les reprises (`ctx.jobs.continue`) sont suivies : `id` reste celui que vous
   avez reçu, le statut est celui de la dernière exécution de la chaîne.
 - 32 travaux au plus par exécution, profondeur 16. Les travaux partagent le
@@ -1793,7 +1794,7 @@ Mêmes valeurs que `crates/funrun-proto/src/limits.rs`, exportées par
 | -------------------------- | ----------------------------------------------------- |
 | CPU d'une exécution        | 10 s de temps CPU réel (pas un compte d'instructions), lectures d'historique non comprises |
 | Temps de lecture           | 30 s par exécution, 180 s par workflow (CPU passé par le service à servir `ctx.data.*`) |
-| Durée d'une exécution      | 60 s, attentes comprises (`jobs.wait`, appels `ctx`)  |
+| Durée d'une exécution      | 60 s, attentes comprises (`jobs.wait`, appels `ctx`, stockage), **attente des lectures d'historique non comprise** ; 15 min au plus en tout (voir plus bas) |
 | Mémoire JavaScript         | 256 MiB                                               |
 | Arguments                  | 32 KiB (appel direct, travail) ; 128 KiB par livraison d'événements, direct ou replay (32 vrais trades ≈ 64 Ko ; × ⌈`batchSize`/32⌉ en replay) |
 | Résultat + logs + emits    | 64 KiB par exécution                                  |
@@ -1826,7 +1827,50 @@ compté dans le CPU de l'exécution (`cpuMs`, limite de 10 s) mais à part, dans
 d'un wallet actif ne fait plus échouer une fonction dont le code ne prend que
 quelques centaines de millisecondes. Au-delà de 30 s, l'exécution s'arrête
 avec `read_time_limit` (`limit`) ; une lecture déjà commencée se termine
-d'abord. La durée (60 s) borne toujours le tout.
+d'abord.
+
+**Durée et lectures.** Le temps passé à **attendre** l'historique
+(`walletTrades`, `tokenTrades`, `tokenTotals`, `tokenInfo`, `volumeSearch` :
+décompression, disque, file de lecture du compte) ne compte pas non plus dans
+les 60 s de durée : la limite est repoussée d'autant. Une exécution qui lit
+pendant 3 minutes et calcule 10 s se termine ; une exécution qui calcule ou
+attend autre chose pendant 60 s s'arrête toujours en `wall_limit`. Ce qui
+compte toujours dans les 60 s : votre code, `ctx.jobs.wait`, les autres
+appels `ctx` (état, emits, webhooks) et **`ctx.storage`** (vos propres objets,
+lus et écrits par le service hors de l'historique, avec leur propre budget).
+Garde-fous : un seul appel de lecture rend au plus 2 minutes (une lecture
+bloquée finit par compter), et 14 minutes d'attente de lecture au plus sont
+rendues en tout, donc une exécution dure **15 minutes au plus** ; au-delà
+elle s'arrête en `wall_limit`, ou en `execution_timeout` quand le service
+l'arrête lui-même (même type `limit`, pas réessayée). Le temps rendu l'est
+par pas d'environ 0,2 s. `ctx.jobs.wait` rend la main au plus tard à la
+limite connue au moment de l'appel : des lectures faites pendant qu'il
+attend ne l'allongent pas, et les travaux pas encore finis sont renvoyés
+`queued` ou `running`, comme avec `timeoutMs`. Rien ne change
+dans les mesures : `wallMs` reste la durée réelle (lectures comprises),
+`readMs` le CPU des lectures. Les limites de lecture (30 s de lecture, 256 MiB
+par exécution ; 180 s, 1 GiB par workflow) s'appliquent comme avant.
+
+**Partage entre comptes.** Quand toutes les places du service sont prises et
+qu'un autre compte attend, un compte qui occupe la sienne sans pause depuis
+2 minutes ne démarre plus de nouvelle exécution : celles en cours finissent
+normalement, dans leurs limites (elles ne sont ni arrêtées ni relancées),
+puis la place passe au compte qui attend ; ses exécutions suivantes partent
+ensuite, dès qu'une place se libère. Une exception : les jobs du même
+workflow (ses enfants et leurs `continue`) qu'une de ses exécutions attend
+avec `ctx.jobs.wait` démarrent quand même, pour qu'un parent qui attend ses
+enfants les reçoive ; cela vaut seulement tant qu'une des exécutions qui
+tournaient déjà quand le partage a commencé tourne encore, donc au plus
+pendant une limite de durée d'exécution (repoussée par ses attentes de
+lecture) ; ensuite plus rien ne démarre jusqu'à ce que la place soit rendue.
+Les autres jobs du compte (autres workflows, `onComplete`) attendent. Si
+plusieurs comptes attendent, ils sont servis l'un après l'autre ; si le compte
+qui attendait a eu une autre place ou n'a plus rien à lancer, le compte qui
+occupait la place repart normalement. Une place ainsi libérée est gardée
+2 s pour le compte qui attendait : pendant ce temps, un déploiement ou un
+devis d'un autre compte peut répondre `sandbox_capacity` (réessayer). Un
+replay garde sa durée maximale de
+30 minutes en tout : des lectures longues ne l'allongent pas.
 
 ## Webhooks
 

@@ -742,12 +742,68 @@ pub struct Program {
     pub state_rev: i64,
 }
 
+/// How history reads are limited (`FUNRUN_READ_LIMIT_MODE`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadLimitMode {
+    /// The read limits of `funrun_proto::limits` (256 MiB and 30 s of read
+    /// time per execution, 1 GiB and 180 s per workflow).
+    #[default]
+    Strict,
+    /// Reads are metered (`readBytes`, `readMs` in usage, as always) and
+    /// bounded only by the safety caps of [`MeterCaps`].
+    Meter,
+}
+
+impl ReadLimitMode {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "" | "strict" => Some(Self::Strict),
+            "meter" => Some(Self::Meter),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Meter => "meter",
+        }
+    }
+}
+
+/// Safety caps of history reads in [`ReadLimitMode::Meter`]. Defaults sized
+/// in docs/READ_BUDGETS.md (measured 2026-11-12): 30 days of the busiest
+/// token with market columns (~1.8 GiB, ~12 s of read CPU) fit one execution
+/// about 9 times; 300 s of read CPU is ~3 days of every token, and bounds
+/// what a runaway read loop costs (one core for 5 minutes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeterCaps {
+    pub exec_read_bytes: u64,
+    pub exec_read_ms: u64,
+    pub workflow_read_bytes: u64,
+    pub workflow_read_ms: u64,
+}
+
+impl Default for MeterCaps {
+    fn default() -> Self {
+        const GIB: u64 = 1 << 30;
+        Self {
+            exec_read_bytes: 16 * GIB,
+            exec_read_ms: 300_000,
+            workflow_read_bytes: 64 * GIB,
+            workflow_read_ms: 1_800_000,
+        }
+    }
+}
+
 /// Every limit the orchestrator applies. Defaults: `funrun_proto::limits`
 /// plus the v1 values that are not part of the shared contract.
 #[derive(Clone, Debug)]
 pub struct Options {
     pub exec: ExecLimits,
     pub account: AccountLimits,
+    /// Set by [`Options::set_read_limits`]; shown by the admin snapshot.
+    pub read_limit_mode: ReadLimitMode,
     /// Deployment checks (manifest extraction, migration), like v1.
     pub validation_ms: u64,
     /// Wait for a `Loaded` answer. The sandbox bounds a load itself (1.5 s
@@ -803,6 +859,7 @@ impl Default for Options {
         Self {
             exec: ExecLimits::default(),
             account: AccountLimits::default(),
+            read_limit_mode: ReadLimitMode::Strict,
             validation_ms: 1_500,
             load_ms: 8_000,
             max_replay_events: 1_000,
@@ -826,10 +883,75 @@ impl Default for Options {
     }
 }
 
+impl Options {
+    /// Puts the read limits of `mode` in place: `Strict` keeps those set
+    /// (defaults or `FUNRUN_EXEC_READ_MS`…); `Meter` raises each to its
+    /// safety cap, never lowers one (a call that works in `Strict` works in
+    /// `Meter`).
+    pub fn set_read_limits(&mut self, mode: ReadLimitMode, caps: &MeterCaps) {
+        self.read_limit_mode = mode;
+        if mode == ReadLimitMode::Strict {
+            return;
+        }
+        let (exec, account) = (&mut self.exec, &mut self.account);
+        exec.read_bytes = exec.read_bytes.max(caps.exec_read_bytes);
+        exec.read_ms = exec.read_ms.max(caps.exec_read_ms);
+        account.workflow_read_bytes = account.workflow_read_bytes.max(caps.workflow_read_bytes);
+        account.workflow_read_ms = account.workflow_read_ms.max(caps.workflow_read_ms);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn read_limits_stay_strict_by_default_and_meter_only_raises_them() {
+        let strict = Options::default();
+        assert_eq!(strict.read_limit_mode, ReadLimitMode::Strict);
+        assert_eq!(ReadLimitMode::parse(""), Some(ReadLimitMode::Strict));
+        assert_eq!(ReadLimitMode::parse("meter"), Some(ReadLimitMode::Meter));
+        assert_eq!(ReadLimitMode::parse("loose"), None);
+        let mut same = Options::default();
+        same.set_read_limits(ReadLimitMode::Strict, &MeterCaps::default());
+        assert_eq!(
+            (same.exec.read_bytes, same.exec.read_ms),
+            (256 << 20, 30_000)
+        );
+        assert_eq!(
+            (
+                same.account.workflow_read_bytes,
+                same.account.workflow_read_ms
+            ),
+            (1 << 30, 180_000)
+        );
+
+        let mut meter = Options::default();
+        meter.set_read_limits(ReadLimitMode::Meter, &MeterCaps::default());
+        assert_eq!(meter.read_limit_mode, ReadLimitMode::Meter);
+        assert_eq!(
+            (meter.exec.read_bytes, meter.exec.read_ms),
+            (16 << 30, 300_000)
+        );
+        assert_eq!(
+            (
+                meter.account.workflow_read_bytes,
+                meter.account.workflow_read_ms
+            ),
+            (64 << 30, 1_800_000)
+        );
+        // Every other limit is the same.
+        assert_eq!(meter.exec.wall_ms, strict.exec.wall_ms);
+        assert_eq!(meter.exec.read_wait_ms, strict.exec.read_wait_ms);
+        assert_eq!(meter.exec.cpu_ms, strict.exec.cpu_ms);
+
+        // A cap below a strict limit raised by the operator lowers nothing.
+        let mut raised = Options::default();
+        raised.exec.read_ms = 400_000;
+        raised.set_read_limits(ReadLimitMode::Meter, &MeterCaps::default());
+        assert_eq!(raised.exec.read_ms, 400_000);
+    }
 
     #[test]
     fn job_round_trips_with_null_result() {

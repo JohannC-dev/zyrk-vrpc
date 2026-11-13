@@ -583,8 +583,9 @@ pub struct ExecState {
     pub read_bytes: u64,
     pub read_calls: u64,
     pub read_over: bool,
-    /// CPU time spent inside `HistoryReader` calls (shared with the
-    /// watchdog): it counts in `read_ms`, not in `cpu_ms`.
+    /// CPU and wall time spent inside `HistoryReader` calls (shared with
+    /// the watchdog): the CPU counts in `read_ms`, not in `cpu_ms`; the wall
+    /// time is given back to `wall_ms` (up to `read_wait_ms`).
     pub reads: Arc<ReadClock>,
     /// Array buffer budget of the isolate: natives charge the buffers they
     /// hand to the guest (history columns, `TextEncoder`) to it.
@@ -671,7 +672,7 @@ fn run_execution(
     .to_string();
 
     let engine_ref = Engine::ready(engine, limits.heap_bytes, slot, shared);
-    let reads = Arc::new(ReadClock::new());
+    let reads = Arc::new(ReadClock::with_call_wall_cap(limits.read_call_wait_ms));
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Run,
         exec: request.execution.id.clone(),
@@ -703,11 +704,13 @@ fn run_execution(
                 cpu_ms: limits.cpu_ms,
                 read_ms: limits.read_ms,
                 wall_ms: limits.wall_ms,
+                read_wait_ms: limits.read_wait_ms,
             },
             reads,
             engine_ref.isolate.thread_safe_handle(),
             tx.clone(),
         )
+        .with_attempt(request.execution.attempt)
         .with_squeeze(Squeeze {
             slot: slot.clone(),
             callback: squeeze_interrupt,
@@ -828,7 +831,7 @@ fn load_bundle(
     limits: &ExecLimits,
 ) -> Result<Manifest, Failure> {
     let engine_ref = Engine::ready(engine, limits.heap_bytes, slot, shared);
-    let reads = Arc::new(ReadClock::new());
+    let reads = Arc::new(ReadClock::with_call_wall_cap(limits.read_call_wait_ms));
     let state: ExecSlot = Rc::new(RefCell::new(ExecState {
         mode: Mode::Load,
         exec: String::new(),
@@ -860,6 +863,7 @@ fn load_bundle(
             // Reads are refused at load.
             read_ms: 0,
             wall_ms: limits.wall_ms.min(LOAD_CPU_MS * 4),
+            read_wait_ms: 0,
         },
         reads,
         engine_ref.isolate.thread_safe_handle(),
@@ -1125,6 +1129,11 @@ fn drive(
             match rx.recv_timeout(running.deadline().saturating_duration_since(Instant::now())) {
                 Ok(message) => message,
                 Err(RecvTimeoutError::Timeout) => {
+                    // The deadline may have moved meanwhile (read waits
+                    // reported by another thread, squeezes): wait again.
+                    if Instant::now() < running.deadline() {
+                        continue;
+                    }
                     running.stop(StopReason::Wall);
                     continue;
                 }

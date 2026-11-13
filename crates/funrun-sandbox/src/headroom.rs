@@ -876,6 +876,7 @@ mod tests {
                 cpu_ms: 1000,
                 read_ms: 1000,
                 wall_ms: 100,
+                read_wait_ms: 0,
             },
             Arc::new(ReadClock::new()),
             isolate.thread_safe_handle(),

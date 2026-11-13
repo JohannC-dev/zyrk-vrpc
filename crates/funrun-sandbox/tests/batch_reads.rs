@@ -344,8 +344,10 @@ fn read_time_and_wall_limits_stop_a_batch_the_same_way() {
         read_ms: 60,
         ..ExecLimits::default()
     };
+    // Read waits counted in the wall time (they are given back by default).
     let wall = ExecLimits {
         wall_ms: 250,
+        read_wait_ms: 0,
         ..ExecLimits::default()
     };
     for (limits, sleep, burn, code) in [

@@ -24,7 +24,7 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use crate::engine::Engine;
+use crate::engine::{Engine, WaitSlot};
 use crate::error::{Error, Failure, Fault, Kind, Result, fault, fault_msg, invalid, kinds};
 use crate::model::{
     Job, JobStatus, NewJob, Program, StoredSubscription, Usage, decode_subscription, derived_id,
@@ -566,13 +566,24 @@ impl Attempt {
         };
         let started = sandbox.start(&run).await;
         self.job.args = run.args;
-        let mut events = match started {
-            Ok(events) => events,
+        let (mut events, read_wait) = match started {
+            Ok(started) => (started.events, started.read_wait),
             Err(reason) => return End::Failed(reason, None),
         };
         let grace = Duration::from_millis(self.engine.options.kill_grace_ms);
-        let mut deadline = Instant::now() + Duration::from_millis(limits.wall_ms) + grace;
-        let wait_deadline = Instant::now() + Duration::from_millis(limits.wall_ms);
+        // The wall limit, pushed back by the time spent waiting for history
+        // reads as the sandbox reports it (`FromSandbox::ReadWait`), plus
+        // the time its reports could not be read (`sandbox::ReadWait`), at
+        // most `read_wait_ms`: the sandbox pushes its own deadline back only
+        // by what it has reported, so this one never comes first.
+        let wall_start = Instant::now();
+        let wall_end = || {
+            let wait = read_wait
+                .get()
+                .min(Duration::from_millis(limits.read_wait_ms));
+            wall_start + Duration::from_millis(limits.wall_ms) + wait
+        };
+        let mut deadline = wall_end() + grace;
         let mut aborting: Option<Fault> = None;
         let mut killed = false;
         let mut waits: JoinSet<()> = JoinSet::new();
@@ -583,7 +594,9 @@ impl Attempt {
                         if aborting.is_some() {
                             continue;
                         }
-                        if let Err(reason) = self.handle(sandbox, &exec, call, op, wait_deadline, &mut waits).await {
+                        // A `ctx.jobs.wait` ends by the deadline known now
+                        // (reads made while it waits only push it back later).
+                        if let Err(reason) = self.handle(sandbox, &exec, call, op, wall_end(), &mut waits).await {
                             aborting = Some(reason);
                             sandbox.cancel(&exec).await;
                             deadline = Instant::now() + grace;
@@ -609,7 +622,11 @@ impl Attempt {
                     }
                 }
                 _ = tokio::time::sleep_until(deadline) => {
-                    if aborting.is_none() {
+                    let pushed = wall_end() + grace;
+                    if aborting.is_none() && pushed > Instant::now() {
+                        // Reads were reported since: not over yet.
+                        deadline = pushed;
+                    } else if aborting.is_none() {
                         aborting = Some(fault_msg(Kind::Limit, "execution_timeout", "The execution exceeded its wall-clock limit"));
                         sandbox.cancel(&exec).await;
                         deadline = Instant::now() + grace;
@@ -760,7 +777,7 @@ impl Attempt {
                 if !is_execution_id(&id) {
                     return Err(invalid("id", "invalid execution id"));
                 }
-                let (_, records) = snapshot(
+                let (_, records, _) = snapshot(
                     &self.engine,
                     &self.job.account,
                     self.job.replay.as_deref(),
@@ -1401,7 +1418,9 @@ impl Attempt {
         if let Some(bad) = ids.iter().find(|id| !is_execution_id(id)) {
             return Err(invalid("ids", format!("invalid execution id {bad}")));
         }
-        let Some(slot) = Engine::enter_wait(&self.engine, &self.job.account) else {
+        let Some(mut slot) =
+            Engine::enter_wait(&self.engine, &self.job.account, &self.job.workflow)
+        else {
             return Err(fault_msg(
                 Kind::Program,
                 "job_wait_limit",
@@ -1419,7 +1438,15 @@ impl Attempt {
         let account = self.job.account.clone();
         let replay = self.job.replay.clone();
         waits.spawn(async move {
-            let answer = wait_for_jobs(&engine, &account, replay.as_deref(), &ids, deadline).await;
+            let answer = wait_for_jobs(
+                &engine,
+                &account,
+                replay.as_deref(),
+                &ids,
+                deadline,
+                Some(&mut slot),
+            )
+            .await;
             drop(slot);
             let reply = answer.map_err(|error| match op_reply(error) {
                 Ok(reply) => reply,
@@ -1841,8 +1868,6 @@ impl Attempt {
     }
 }
 
-/// Records of the listed jobs (`JobRecord`), each followed through its
-/// continuations, and whether they are all final.
 fn io_limit() -> Error {
     crate::storage::storage_error(
         crate::storage::StorageCode::IoLimit,
@@ -1850,19 +1875,26 @@ fn io_limit() -> Error {
     )
 }
 
-/// Only the jobs of the same context are visible: a replay's from that
-/// replay, live work's from live work (`replay`: the caller's).
+/// `(id, workflow)` of jobs not ended yet.
+type Pending = Vec<(String, String)>;
+
+/// The records of `ids` (`JobRecord`, each one followed to its last
+/// continuation), whether they are all final, and `(id, workflow)` of those
+/// last continuations still to end. Only the jobs of the same context are
+/// visible: a replay's from that replay, live work's from live work
+/// (`replay`: the caller's).
 fn snapshot(
     engine: &Engine,
     account: &str,
     replay: Option<&str>,
     ids: &[String],
-) -> Result<(bool, Vec<JobRecord>)> {
+) -> Result<(bool, Vec<JobRecord>, Pending)> {
     #[cfg(test)]
     tests::SNAPSHOTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     engine.db.read(|s| {
         let mut all_final = true;
         let mut out = Vec::with_capacity(ids.len());
+        let mut pending = Vec::new();
         for id in ids {
             let mut job = s
                 .job(account, id)?
@@ -1880,9 +1912,12 @@ fn snapshot(
             }
             let record = job.record(id);
             all_final &= record.status.is_final();
+            if !record.status.is_final() {
+                pending.push((job.id.clone(), job.workflow.clone()));
+            }
             out.push(record);
         }
-        Ok((all_final, out))
+        Ok((all_final, out, pending))
     })
 }
 
@@ -1917,11 +1952,16 @@ async fn wait_for_jobs(
     replay: Option<&str>,
     ids: &[String],
     deadline: Instant,
+    mut slot: Option<&mut WaitSlot>,
 ) -> Result<Value> {
     let mut changes = engine.subscribe_changes();
     loop {
         changes.borrow_and_update();
-        let (all_final, jobs) = snapshot(engine, account, replay, ids)?;
+        let (all_final, jobs, pending) = snapshot(engine, account, replay, ids)?;
+        // What it waits for may start on a draining process (and only that).
+        if let Some(slot) = slot.as_deref_mut() {
+            slot.track(&pending);
+        }
         if all_final || Instant::now() >= deadline {
             return Ok(serde_json::to_value(&jobs)?);
         }
@@ -2016,6 +2056,7 @@ pub(crate) mod tests {
             None,
             std::slice::from_ref(&job.id),
             deadline,
+            None,
         )
         .await
         .unwrap();
@@ -2028,7 +2069,7 @@ pub(crate) mod tests {
         let id = job.id.clone();
         let waiting = tokio::spawn(async move {
             let deadline = Instant::now() + Duration::from_secs(10);
-            wait_for_jobs(&engine2, "alice", None, &[id], deadline).await
+            wait_for_jobs(&engine2, "alice", None, &[id], deadline, None).await
         });
         tokio::time::sleep(Duration::from_millis(50)).await;
         engine.cancel("alice", &job.id).unwrap();

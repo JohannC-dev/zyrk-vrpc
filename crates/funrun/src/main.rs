@@ -268,6 +268,8 @@ async fn main() {
     exec.wall_ms = number("FUNRUN_EXEC_WALL_MS", exec.wall_ms);
     exec.read_ms = number("FUNRUN_EXEC_READ_MS", exec.read_ms);
     exec.compute_ms = number("FUNRUN_EXEC_COMPUTE_MS", exec.compute_ms);
+    exec.read_wait_ms = number("FUNRUN_EXEC_READ_WAIT_MS", exec.read_wait_ms);
+    exec.read_call_wait_ms = number("FUNRUN_EXEC_READ_CALL_WAIT_MS", exec.read_call_wait_ms);
     exec.event_input_bytes =
         number("FUNRUN_EXEC_EVENT_INPUT_KB", exec.event_input_bytes >> 10) << 10;
     // A replay delivery multiplies it by up to ⌈1000 / 32⌉ = 32: it must
@@ -283,6 +285,43 @@ async fn main() {
         ));
     }
     exec.heap_bytes = number("FUNRUN_EXEC_HEAP_MB", exec.heap_bytes >> 20) << 20;
+    // History read limits: `strict` (default) or `meter` (safety caps only).
+    let Some(read_mode) = funrun::model::ReadLimitMode::parse(&var("FUNRUN_READ_LIMIT_MODE", ""))
+    else {
+        fatal("FUNRUN_READ_LIMIT_MODE must be strict or meter");
+    };
+    let caps = funrun::model::MeterCaps::default();
+    let caps = funrun::model::MeterCaps {
+        exec_read_bytes: number("FUNRUN_METER_EXEC_READ_MB", caps.exec_read_bytes >> 20) << 20,
+        exec_read_ms: number("FUNRUN_METER_EXEC_READ_MS", caps.exec_read_ms),
+        workflow_read_bytes: number(
+            "FUNRUN_METER_WORKFLOW_READ_MB",
+            caps.workflow_read_bytes >> 20,
+        ) << 20,
+        workflow_read_ms: number("FUNRUN_METER_WORKFLOW_READ_MS", caps.workflow_read_ms),
+    };
+    options.set_read_limits(read_mode, &caps);
+    log_event(
+        "read_limits",
+        &[
+            ("mode", read_mode.as_str()),
+            ("execReadBytes", &options.exec.read_bytes.to_string()),
+            ("execReadMs", &options.exec.read_ms.to_string()),
+            (
+                "workflowReadBytes",
+                &options.account.workflow_read_bytes.to_string(),
+            ),
+            (
+                "workflowReadMs",
+                &options.account.workflow_read_ms.to_string(),
+            ),
+            ("execReadWaitMs", &options.exec.read_wait_ms.to_string()),
+            (
+                "execReadCallWaitMs",
+                &options.exec.read_call_wait_ms.to_string(),
+            ),
+        ],
+    );
     // User storage (`ctx.storage`): one directory on the data volume, only
     // the orchestrator's (sandboxes never see it). Empty: disabled.
     let storage = &mut options.storage;

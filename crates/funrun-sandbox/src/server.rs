@@ -92,10 +92,13 @@ impl Workers {
         let (senders, receivers): (Vec<_>, Vec<_>) =
             (0..=config.workers.max(1)).map(|_| mpsc::channel()).unzip();
         let headroom = Headroom::new(config.memory.clone(), senders.clone(), config.stats.clone());
+        let out = Arc::new(Outbox::new(stream.try_clone()?));
+        let watchdog = Watchdog::start(Some(headroom.clone()));
+        watchdog.report_read_waits(out.clone())?;
         let shared = Arc::new(Shared {
             reader,
-            out: Arc::new(Outbox::new(stream.try_clone()?)),
-            watchdog: Watchdog::start(Some(headroom.clone())),
+            out,
+            watchdog,
             events: events_tx,
             batch_reads: config.batch_reads,
             headroom,

@@ -12,6 +12,9 @@ pub struct ExecLimits {
     /// CPU time of the isolate thread (not instructions), history reads
     /// excluded: they count in `read_ms`.
     pub cpu_ms: u64,
+    /// Wall-clock time, waits (`ctx.jobs.wait`, host operations, timers)
+    /// included and time spent waiting for history reads excluded, up to
+    /// `read_wait_ms`.
     pub wall_ms: u64,
     pub heap_bytes: u64,
     /// JSON arguments of a direct call or a job (`ctx.jobs.start`, launches).
@@ -43,6 +46,18 @@ pub struct ExecLimits {
     /// Trades the `ctx.compute` calls of one execution read, every pass.
     #[serde(default = "default_compute_trades")]
     pub compute_trades: u64,
+    /// Wall time spent waiting for history reads (`HistoryReader` calls:
+    /// `ctx.data.*`, totals, info, volume search) given back to `wall_ms`,
+    /// at most: an execution never runs longer than `wall_ms +
+    /// read_wait_ms` (plus the forced-GC extension of the sandbox, under
+    /// the orchestrator's kill grace). 0: reads count in `wall_ms`.
+    #[serde(default = "default_read_wait_ms")]
+    pub read_wait_ms: u64,
+    /// Of one history read call, at most this much wall time is given back
+    /// (the rest counts in `wall_ms`): a read that hangs is stopped by the
+    /// wall limit long before `read_wait_ms` is used up.
+    #[serde(default = "default_read_call_wait_ms")]
+    pub read_call_wait_ms: u64,
 }
 
 fn default_compute_ms() -> u64 {
@@ -50,6 +65,22 @@ fn default_compute_ms() -> u64 {
 }
 fn default_compute_trades() -> u64 {
     ExecLimits::default().compute_trades
+}
+
+/// Default of [`ExecLimits::read_call_wait_ms`]: two minutes, well above a
+/// cold read of the largest wallet under load.
+pub const READ_CALL_WAIT_MS: u64 = 120_000;
+
+fn default_read_call_wait_ms() -> u64 {
+    READ_CALL_WAIT_MS
+}
+
+/// Default of [`ExecLimits::read_wait_ms`]: with the 60 s wall limit, an
+/// execution lasts 15 minutes at most.
+pub const READ_WAIT_MS: u64 = 14 * 60_000;
+
+fn default_read_wait_ms() -> u64 {
+    ExecLimits::default().read_wait_ms
 }
 
 fn default_storage_bytes() -> u64 {
@@ -85,6 +116,8 @@ impl Default for ExecLimits {
             // takes about 1.5 minutes with pre-decoded columns.
             compute_ms: 300_000,
             compute_trades: 4_000_000_000,
+            read_wait_ms: READ_WAIT_MS,
+            read_call_wait_ms: READ_CALL_WAIT_MS,
         }
     }
 }
