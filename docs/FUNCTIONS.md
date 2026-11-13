@@ -228,6 +228,7 @@ Les fenêtres de lecture `q` :
   withEvents?: boolean;     // ajouter les événements de pool (side 2), implique withMarket
   withOrder?: boolean;      // ordre réel on-chain : batch.order, lot trié dans cet ordre
   withTx?: boolean;         // transaction de chaque trade : batch.tx (7 octets par trade), ordre du lot inchangé
+  columns?: Column[];       // seulement ces colonnes du lot (voir « Ne lire que certaines colonnes »)
 }
 ```
 
@@ -240,6 +241,11 @@ Un lot `live` peut encore changer une fois l'heure scellée.
 **secondes** (multiples de 60), `min`/`max` en montants décimaux de la quote
 (chaînes), `quote`, `currency`, `limit`, `allow_partial`. Pas de `cursor` :
 l'itérateur s'en charge.
+Une page couvrant une heure coûte environ 35 ms au service, une page de 24 h
+environ 0,25 s (mesuré sur une vraie journée ; 0,28 s et 1,3 s avant les
+résumés d'heure). `tokenTotals` d'un token créé avant la période conservée
+ne relit plus ses blocs pour chercher une création absente (150 ms → 15 ms
+sur 24 h de données ; l'écart grandit avec la période conservée).
 
 ## L'historique en colonnes
 
@@ -297,6 +303,97 @@ L'historique est gardé un nombre entier de jours UTC : 30 par défaut
 heure avant l'horizon n'est pas complète : sans `allowPartial`, une fenêtre
 qui commence avant échoue en `partial_coverage`. La doc publique dit
 « entre 30 et 60 jours selon l'hôte » : lire `retentionHorizonMs`.
+
+### Ne lire que certaines colonnes (`columns`)
+
+`columns` liste les colonnes du lot dont votre code a besoin, par leur nom
+(`"timeMs"`, `"quoteRaw"`, `"trader"`, `"market.flags"`…). Le lot ne porte
+alors que celles-là (les autres valent `undefined`), plus toujours `hour`,
+`source`, `complete`, `skipped`, `length` et `addresses`. Sans `columns`,
+rien ne change.
+
+- **Mêmes valeurs** qu'une lecture sans `columns`, trade pour trade, dans le
+  même ordre, avec le même `skipped` et le même `complete`. Une seule
+  différence : `addresses` ne garde que les adresses que vos colonnes
+  nomment (dans l'ordre où elles apparaissent, trade après trade : `mint`,
+  `pool`, `trader`, `quoteMint`, `market.creatorFeeRecipient`,
+  `market.signer`) ; les index changent donc, pas les adresses
+  (`addressAt(batch, batch.trader[i])` donne la même adresse). Une liste vide
+  (`columns: []`) ne lit que les longueurs.
+- **Colonnes rapides.** `line`, `op`, `slot`, `timeMs`, `side`, `protocol`,
+  `mint`, `trader`, `quoteMint`, `tokenRaw`, `tokenDecimals`, `quoteRaw`,
+  `quoteDecimals`, `tokenAmount`, `quoteAmount` et `market.flags` sont gardées
+  déjà décodées pour chaque heure scellée. Une lecture `tokenTrades` qui ne
+  demande **que** celles-là, sans option `with*`, est servie depuis elles :
+  mêmes valeurs, beaucoup moins de travail. Les autres colonnes (`price`,
+  `pool`, `receivedMs`, prix du fournisseur, autres colonnes de `market`) et
+  les options `with*` se lisent comme sans `columns`. Le prix d'exécution
+  est `quoteAmount[i] / tokenAmount[i]` (exact depuis `quoteRaw` et
+  `tokenRaw`) ; `price` est le prix donné par le fournisseur.
+- `market.flags` seul (sans `withMarket`) donne `batch.market.flags` et rien
+  d'autre de `market`. Ses bits de chaîne (`chainBreak`, `chainUnchecked`,
+  `quoteChainBreak`, `quoteChainUnchecked`)
+  dépendent du lot : quand votre fenêtre coupe les trades d'un token dans une
+  heure, cette heure se lit depuis les données complètes (même résultat,
+  plus lent). Fenêtres en heures entières : toujours rapide.
+- `walletTrades` accepte `columns` (mêmes règles, lot réduit, moins d'octets
+  comptés) mais n'est pas servi depuis les colonnes rapides.
+- **Limite de lecture.** Un lot compte les octets de ses colonnes
+  seulement (`readBytes`) : 4 colonnes de 8 octets au lieu de 138 octets par
+  trade, environ 4 fois plus de trades lus pour la même limite.
+- Un nom inconnu, ou `columns` qui n'est pas un tableau de chaînes :
+  `invalid_argument`.
+
+Mesuré sur une vraie journée (22 M trades), 500 tokens les plus actifs lus
+sur 24 h, 4 fils, `columns: ["timeMs", "side", "trader", "tokenRaw",
+"quoteRaw", "quoteMint"]` contre une lecture complète : CPU du service
+7,4 s → 2,7 s à chaud (2,5 fois moins), durée 1,9 s → 0,8 s ; à froid
+(cache disque vide) CPU 8,2 s → 3,3 s, durée 3,4 s → 1,9 s ; 3,7 fois moins
+d'octets comptés.
+
+Exemple : un backtest sur les tokens les plus actifs d'une journée.
+
+```js
+const COLS = ["timeMs", "side", "tokenRaw", "quoteRaw", "quoteMint"];
+const SOL = "So11111111111111111111111111111111111111112";
+
+export default defineProgram({
+  functions: {
+    backtest: async (ctx, { sinceMs, untilMs }) => {
+      // Les 200 tokens au plus gros volume SOL de la fenêtre.
+      const mints = [];
+      for await (const page of ctx.data.volumeSearch({
+        since: sinceMs / 1000, until: untilMs / 1000, limit: 200,
+      })) {
+        for (const item of page.items) mints.push(item.mint);
+        break;
+      }
+      const results = [];
+      for (const mint of mints) {
+        let position = 0n, cost = 0n, pnl = 0n, last = null;
+        const trades = ctx.data.tokenTrades(mint, { sinceMs, untilMs, allowPartial: true, columns: COLS });
+        for await (const b of trades) {
+          const sol = b.addresses.indexOf(SOL);
+          for (let i = 0; i < b.length; i++) {
+            if (b.quoteMint[i] !== sol) continue;
+            // Prix d'exécution : quoteRaw / tokenRaw (montants exacts).
+            last = [b.quoteRaw[i], b.tokenRaw[i]];
+            if (b.side[i] === 0 && position === 0n) {
+              position = b.tokenRaw[i]; cost = b.quoteRaw[i];
+            } else if (b.side[i] === 1 && position > 0n) {
+              pnl += (position * b.quoteRaw[i]) / b.tokenRaw[i] - cost;
+              position = 0n;
+            }
+          }
+        }
+        results.push({ mint, pnlLamports: String(pnl), open: position > 0n });
+      }
+      results.sort((a, b) => (BigInt(b.pnlLamports) > BigInt(a.pnlLamports) ? 1 : -1));
+      return results.slice(0, 20);
+    },
+  },
+});
+```
 
 ### Ordre réel on-chain (`withOrder`)
 
@@ -416,12 +513,69 @@ envoyés : une lecture normale ne coûte rien de plus.
 | Champ                                         | Type             | Sens                                                                     |
 | --------------------------------------------- | ---------------- | ------------------------------------------------------------------------ |
 | `tokenReserve`, `quoteReserve`                | `BigUint64Array` | réserves réelles du pool, entiers bruts, **après la ligne** du trade     |
-| `virtualTokenReserve`, `virtualQuoteReserve`  | `BigUint64Array` | pumpfun : réserves virtuelles totales de la courbe (celles du produit constant) ; pumpswap : montant **ajouté** à la réserve réelle (quote effective = `quoteReserve + virtualQuoteReserve`), souvent un seul côté ; chaque côté vaut 0 si son bit est absent |
+| `virtualTokenReserve`, `virtualQuoteReserve`  | `BigUint64Array` | pumpfun : réserves virtuelles totales de la courbe (celles du produit constant), après la ligne ; pumpswap : montant **ajouté** à la réserve réelle, valeur **d'avant** le trade, souvent un seul côté (voir la réserve effective plus bas) ; chaque côté vaut 0 si son bit est absent, y compris quand le fournisseur l'envoie **négatif** |
 | `poolFeeBps`, `routeFeeBps`, `holderRewardsBps` | `Float64Array` | `poolFeeRate`, `solRouteFeeRate`, `holderRewardsRate` × 10 000           |
 | `creatorFeeRecipient`, `signer`               | `Int32Array`     | index dans `addresses` (créateur payé par la courbe, signataire), `-1`   |
 | `priorityFeeRaw`                              | `BigUint64Array` | frais de priorité en lamports (`2n**64n-1n` si absent)                   |
 | `flags`                                       | `Uint16Array`    | bits `MarketFlag` (ci-dessous)                                           |
 | `event`                                       | `Uint8Array`     | `MarketEvent` : `0` pour un trade                                        |
+| `virtualTokenReserveSigned`, `virtualQuoteReserveSigned` | `BigInt64Array` | les mêmes réserves virtuelles **avec leur signe**, `0n` si absentes. **Seulement si la lecture les nomme dans `columns`** (`withMarket` seul ne les envoie pas : aucune lecture existante ne coûte plus). Un côté est présent si son bit est posé (même valeur que la colonne sans signe) ou s'il est négatif (la colonne sans signe vaut alors `0n`, bit absent) |
+
+**Réserves virtuelles négatives.** Le fournisseur envoie des réserves
+virtuelles négatives : on-chain, PumpSwap « gare » une partie des frais dans
+le coffre SOL et baisse d'autant `virtual_quote_reserves`. Sur 24 heures
+locales (2026-11-06 16 h → 11-07 15 h, 22,0 millions de trades),
+`virtualQuoteInPool` est négatif sur 342 752 trades et `virtualTokensInPool`
+sur 4 876 310 (la plupart des trades des pools inversés). Les colonnes sans
+signe et leurs bits ne changent pas (valeur absente, comme avant) ; la valeur
+se lit dans `market.virtualTokenReserveSigned` / `virtualQuoteReserveSigned` :
+
+```ts
+for await (const b of ctx.data.tokenTrades(mint, {
+  sinceMs, untilMs, withMarket: true,
+  // `columns` limite aussi les colonnes de base : nommez celles qu'il vous faut.
+  columns: ["side", "quoteRaw", "market.virtualQuoteReserveSigned"],
+})) { /* b.market.virtualQuoteReserveSigned[i] : bigint, peut être < 0n */ }
+```
+
+Les opérations (livraisons, `operation.market`) portent
+`virtualTokenReserveSignedRaw` / `virtualQuoteReserveSignedRaw` (texte,
+négatif possible, `null` si absent ; absents des serveurs plus anciens et des
+rejeux locaux d'exports sans les colonnes signées). Les exports locaux les
+gardent quand l'export les nomme (`--columns`).
+
+**Ce que valent les champs PumpSwap** (heure 2026-11-07 12 h jointe à la
+chaîne, 340 294 trades des pools normaux, `research/pumpswap-chain`) :
+
+- `quoteRaw` : achat = **total payé, frais compris** (`quote_amount_in`,
+  224 101 sur 224 101) ; vente = montant **brut, avant frais**
+  (`quote_amount_out`, 116 193 sur 116 193) : le vendeur reçoit moins.
+- `quoteReserve` : réserve on-chain **d'avant** le trade + `quoteRaw` (achat)
+  ou − `quoteRaw` (vente), 98,3 % : l'état **après** le trade, **frais
+  ignorés**. La ligne suivante repart de la vraie réserve : l'écart entre
+  deux lignes = les frais du trade précédent.
+- `virtualQuoteReserve` (et sa version signée) : valeur **d'avant** le trade
+  (égale à l'événement on-chain, 331 603 sur 331 603), peut être négative.
+- La répartition des frais (LP / protocole / créateur / buyback, frais
+  « garés » ou non) n'est pas fournie : aucune réserve exacte d'après le
+  trade ne se calcule depuis la seule ligne.
+
+**Réserve SOL effective (réelle + virtuelle).** C'est elle qui s'enchaîne
+on-chain (667 579 paires sur 667 579). Avant un trade :
+`quoteReserve − quoteRaw (achat) / + quoteRaw (vente) + virtualQuoteReserveSigned`
+(ligne à plusieurs opérations : moins tout le flux quote de la ligne). Après
+le trade : c'est la réserve effective **d'avant** la ligne suivante du même
+pool (exacte sur 98,85 % des trades de l'heure 12 h ; inconnue pour le
+dernier trade d'un pool tant qu'il n'y en a pas d'autre). L'ancienne formule
+`quoteReserve + virtualQuoteReserve` mélange deux instants : elle n'est
+juste que sur 1,2 % des trades (erreur ≤ les frais du trade). Le prix du
+fournisseur (`price`) est exactement `(quoteReserve + virtualQuoteReserve) /
+tokenReserve` (pools normaux), `quoteReserve / (tokenReserve +
+virtualTokenReserve)` (inversés), `virtualQuoteReserve / virtualTokenReserve`
+(courbe pump.fun), avec les valeurs signées : c'est un prix « fournisseur »
+(frais ignorés, virtuelle d'avant), pas le prix du pool après le trade. Ce
+service ne publie pas de réserve effective ni de prix du pool calculés :
+calculez-les comme ci-dessus.
 
 **Convention unique : les réserves sont l'état du pool après la ligne du
 fournisseur.** Mesuré sur une heure réelle (812 567 lignes) en enchaînant les
@@ -447,6 +601,42 @@ pools ne s'enchaînent toujours pas), et l'ensemble de pumpswap de 57 % à
 90–92 %. La réserve publiée reste celle du fournisseur : la vraie réserve après
 un achat est `tokenReserve + ceil(X × 25 / 10 000)`.
 
+Depuis (`research/pumpswap-chain`, jointure à la chaîne) : la réserve du
+fournisseur d'une ligne à plusieurs opérations inclut les frais de toutes ses
+opérations **sauf la dernière** ; une vente vaut soit le total payé (`x`,
+instruction `buy_exact_quote_in` : les frais protocole sortent), soit le
+montant avant frais (instruction `buy` : les frais LP de `x` restent) ; et
+quand le pool n'a pas de destinataire des frais protocole, la moitié de ces
+frais (le « buyback ») reste dans le pool. Le fournisseur ne dit ni
+l'instruction ni le destinataire : `chainBreak` accepte chacune de ces
+valeurs (±2 unités par frais), et l'arrondi des réserves au-delà de 2^53 (le
+fournisseur les écrit en flottants 64 bits). Sur les 24 heures locales
+(21,2 millions de lignes avec réserves) : `chainBreak` passe de 5,21 % à
+0,095 % des lignes vérifiées ; pools inversés à une opération 7,25 % → 0,16 %,
+à plusieurs opérations 100 % → 1,52 %, pools normaux 0,060 % → 0,001 %,
+courbe pump.fun 0,003 % (inchangé).
+
+**`chainBreak` ne contrôle que la réserve en tokens.** La réserve SOL est
+vérifiée à part (`quoteChainBreak`) : sur PumpSwap, `quoteReserve` ignore les
+frais, donc la réserve SOL réelle « ne s'enchaîne pas » sur 97,9 % des paires
+des pools normaux sans que rien ne manque. `quoteChainBreak` contrôle la
+réserve effective d'avant chaque ligne (voir plus haut) : elle doit valoir
+celle de la ligne précédente du pool plus son flux quote, à ses frais
+possibles près (`quoteRaw × max(poolFeeBps, routeFeeBps) / 10 000`, arrondi
+au-dessus, + 2 ; plus les frais des opérations de la ligne sauf la dernière
+pour une ligne à plusieurs opérations ; aucune tolérance de frais sur un pool
+inversé, dont le côté SOL ne paie pas de frais : 0 % de sauts sur l'heure
+12 h). Sur la courbe pump.fun, `quoteReserve`
+doit valoir celle de la ligne précédente plus le flux quote de la ligne, sans
+tolérance (100 % des paires de l'heure 12 h). Flux quote : achat et liquidité
+ajoutée `+quoteRaw`, vente et liquidité retirée `−quoteRaw`. Même portée que
+`chainBreak` (lectures de token, tous côtés). Sur les 24 heures :
+`quoteChainBreak` sur 0,190 % des lignes des pools normaux à une opération
+(au lieu de 97,9 % de réserves SOL « fausses »), 0,27 % à plusieurs
+opérations, 0,001 à 0,002 % des pools inversés, 0,011 % de la courbe ; ce
+sont les vrais sauts (`SweepPoolFee`, `BoostBuyAndBurn` que le fournisseur ne
+transmet pas, lignes manquantes).
+
 **Tous les indicateurs, les deux colonnes.** Deux colonnes `flags` distinctes :
 `market.flags` (`Uint16Array`, `MarketFlag`) et `order.flags` (`Uint8Array`,
 `OrderFlag`, mêmes valeurs que `order.t2`). Une valeur n'a de sens que dans sa
@@ -457,14 +647,16 @@ colonne ; à l'intérieur d'une colonne, aucun bit n'est partagé.
 | `market.flags` | `reserves`          |      1 | `tokenReserve`/`quoteReserve` présents                                                     |
 | `market.flags` | `virtualReserves`   |      2 | les **deux** réserves virtuelles présentes (les fichiers exportés avant les bits 1024/2048 n'ont que celui-ci ; le SDK leur ajoute les deux bits, mais un pool à un seul côté n'y a aucun bit : `zyrk export` télécharge à nouveau ces heures, et un test local qui les lit avertit) |
 | `market.flags` | `multiOpRow`        |      4 | ligne à plusieurs opérations (achat + vente…) : réserves après **toute** la ligne          |
-| `market.flags` | `chainBreak`        |      8 | lecture de token : la ligne précédente du pool, plus ce trade, ne donne pas cette réserve  |
-| `market.flags` | `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, lecture de wallet, événement, ligne après une ligne de pool inversé sans `poolFeeRate`) |
+| `market.flags` | `chainBreak`        |      8 | lecture de token : la ligne précédente du pool, plus ce trade, ne donne pas cette réserve **en tokens** (la réserve SOL : `quoteChainBreak`) |
+| `market.flags` | `chainUnchecked`    |     16 | rien avant dans le lot pour vérifier (premier du pool dans l'heure, lecture de wallet, événement, ligne après une ligne de pool inversé sans `poolFeeRate`), ou ligne de pool inversé à tant d'opérations que ses frais possibles font plus de 256 sommes |
 | `market.flags` | `creatorInitialBuy` |     32 | achat initial du créateur, fait par la ligne `create` du token                             |
 | `market.flags` | `cashback`, `mayhem`| 64, 128 | `cashbackEnabled`, `mayhemMode` de la ligne                                               |
 | `market.flags` | `feeWithoutToken`   |    256 | distribution de frais **sans token** (frais créateur du coffre, `mint` vide) ; aucune lecture ne rend ces lignes aujourd'hui : bit réservé à une lecture des destinataires de frais |
 | `market.flags` | `invertedPool`      |    512 | pool pumpswap inversé on-chain (token en quote) : frais pris en tokens, achat reçu −0,30 % |
 | `market.flags` | `virtualTokenReserve` |  1024 | `virtualTokenReserve` présent (même sans l'autre côté)                                   |
-| `market.flags` | `virtualQuoteReserve` |  2048 | `virtualQuoteReserve` présent (même sans l'autre côté ; pumpswap des pools créés par pump.fun) |
+| `market.flags` | `virtualQuoteReserve` |  2048 | `virtualQuoteReserve` présent (même sans l'autre côté ; pumpswap des pools créés par pump.fun) ; absent quand la valeur est négative |
+| `market.flags` | `quoteChainBreak`   |   4096 | lecture de token : la réserve SOL effective ne suit pas la ligne précédente du pool (voir plus haut) |
+| `market.flags` | `quoteChainUnchecked` | 8192 | pas de contrôle SOL : toute ligne `chainUnchecked`, réserve virtuelle quote donnée d'un seul côté de la paire, ligne PumpSwap précédente sans taux de frais ; lignes des exports faits avant ce bit |
 | `order.flags`  | `known`             |      1 | `txIndex` et `eventIndex` connus                                                           |
 | `order.flags`  | `bySignature`       |      2 | joint par la signature (heure récente)                                                     |
 | `order.flags`  | `ambiguous`         |      4 | une ligne identique est dans une autre transaction du slot                                 |
@@ -481,10 +673,9 @@ colonne plus large (nouvelle version d'`order.t2`).
 qui entre dans la courbe (achat) ou en sort (vente), **frais non compris** :
 la réserve en quote varie exactement de `quoteAmount` et le produit constant
 des réserves virtuelles tombe juste sans frais (98 à 99 % des lignes). Sur les pools
-pumpswap créés par pump, un achat inclut les frais de `poolFeeRate` dans 55 %
-des lignes et pas dans 34 % ; une vente donne le montant brut sorti du pool
-(avant frais) dans 90 % des lignes. Calculez donc votre prix d'exécution
-depuis les réserves avec `poolFeeBps`, pas depuis `quoteAmount`. Le
+pumpswap créés par pump, un achat donne le **total payé, frais compris**, une
+vente le montant **brut avant frais** (jointure à la chaîne, voir plus haut ;
+une mesure plus ancienne sans la chaîne trouvait 55 % / 90 %). Le
 fournisseur ne donne qu'un taux total (`poolFeeRate`) : la répartition
 protocole / créateur / LP n'est pas stockée.
 
@@ -854,11 +1045,11 @@ lignes identiques à la référence) : 24 s de temps service, 19 s de durée
 murale ; 3,7 s sur 3 heures. L'évaluation des ancres se fait dans un seul
 fil (le fil de fusion) : c'est le poste le plus cher de ces plans, et ce qui
 borne leur fenêtre en pratique (la durée murale d'un appel est rendue aux
-60 s de l'exécution, au plus 2 min par appel ; le temps service compte dans
-les 5 min d'une exécution).
+60 s de l'exécution en entier ; le temps service compte dans les 5 min d'une
+exécution).
 
 **Drapeaux.** `marketFlags` = `market.flags` d'une lecture (`MarketFlag`),
-`chainBreak` et `chainUnchecked` compris, tels qu'une lecture sans
+`chainBreak`, `chainUnchecked`, `quoteChainBreak` et `quoteChainUnchecked` compris, tels qu'une lecture sans
 `withOrder` de **l'heure entière** du token les pose (ordre du fournisseur),
 quelle que soit la fenêtre du plan : une lecture `ctx.data` dont la fenêtre
 commence dans une heure voit le premier trade de chaque pool `chainUnchecked`,
@@ -976,12 +1167,16 @@ service d'un appel est envoyé à l'orchestrateur chaque seconde : il est
 compté dans la journée même si le processus meurt pendant l'appel.
 
 **Durée murale.** La durée d'un appel et son attente du tour sont rendues aux
-60 s de l'exécution, comme les attentes de lecture : au plus 2 min chacune, au
-plus 14 min en tout avec les lectures (une exécution dure 15 min au plus). Une
-exécution qui attend derrière le long calcul d'une autre ne s'arrête donc pas
-en `wall_limit` pendant qu'elle attend. Un seul appel de plus de 3 min environ
-(2 min rendues plus les 60 s) s'arrête en revanche en `wall_limit`, même s'il
-reste du temps service : découper la période en plusieurs appels.
+60 s de l'exécution **en entier** (pas plafonnées à 2 min comme un appel de
+lecture : `ReadClock::measure_whole`), au plus 14 min en tout avec les
+lectures (une exécution dure 15 min au plus). La limite d'un appel est son
+temps service (5 min par exécution). Une attente du tour qui épuiserait ces
+14 min s'arrête avec `compute_limit`, `retryAfterMs` 5000 et un message qui
+le dit (lancer moins de calculs à la fois : un appel groupé par wallet plutôt
+qu'une exécution par wallet, ou une exécution après l'autre), au lieu d'un
+`wall_limit` trompeur. Constaté le 13/11 en prod : 16 exécutions lancées
+ensemble, chacune un `ctx.compute` de 30 jours ; 11 ont fini en
+`wall_limit` à 180 s (60 s + 2 min rendues) en attendant leur tour.
 
 **Demandes de temps refusées.** Refusée (budget du jour pris ou réservé par les
 autres exécutions du compte), la part n'est pas redemandée avant
@@ -1029,6 +1224,27 @@ besoin le joignent à la lecture, par la ligne dans le bloc, s'il est à jour
   ≈ 12,5 Go à 30 jours, ≈ 25 Go à 60 jours ; des numéros globaux de traders
   feraient ≈ 14 o, option pour plus tard).
 - `thp2-derived status|verify|build` pour l'exploitation.
+- **Lus aussi par `ctx.data`** : une lecture `tokenTrades` avec `columns`
+  rapides lit, pour chaque heure scellée, seulement les morceaux des blocs du
+  token (et les pages d'adresses qu'ils nomment), chacun vérifié par son CRC
+  (version 3 du fichier : un CRC par page de 4 Kio d'adresses, plus ceux de
+  la table et des textes). Testé contre la lecture des blocs sur 300 vrais
+  tokens (4 050 lectures, 6 044 heures) : aucune différence.
+- **Résumé de l'heure** : `derived/<heure>/summary.t2`, écrit en même temps
+  (`thp2-derived fill`, `token_history::derived_summary`) : les minutes de
+  volume de chaque token de l'heure par quote, et ses opérations rejetées,
+  **recopiées des courbes de l'index** (lignes `hod` de l'heure), plus les
+  mints qui ont une ligne `create` dans ses blocs. `volumeSearch` le lit à la
+  place des lignes de l'heure (une recherche d'une heure lit 3 petits
+  fichiers au lieu de milliers de lignes), `tokenTotals` saute les blocs des
+  heures où le token n'a pas de création. Mêmes réponses (testé, et sur une
+  vraie journée : 755 pages identiques). ≈ 16 Mo par jour (≈ 0,5 Go à
+  30 jours, ≈ 1 Go à 60 jours). Mêmes règles que `cols.t2` : lié à la
+  révision et au `content_hash` de l'heure, ignoré s'il manque, est périmé
+  ou abîmé, effacé avec l'heure. Les lignes « journée entière » (`hod = -1`,
+  index version 0) se lisent comme avant.
+- `TOKEN_HISTORY_DERIVED_READS=off` : les lectures n'utilisent ni les
+  colonnes pré-décodées ni les résumés (comparaisons, secours).
 
 ### En local
 
@@ -1104,11 +1320,13 @@ Un `JobResult` vaut :
   **budget du workflow** de leur parent (60 s de CPU, 1 GiB lu, 180 s de
   lecture d'historique, 256 tentatives au total). Chaque exécution réserve en
   démarrant une **part** de ce qui reste du budget : sa limite normale (10 s
-  de CPU, 256 MiB, 30 s de lecture) quand il en reste beaucoup, sinon le reste
-  divisé par 8 (les exécutions parallèles d'un compte), jamais moins d'un
-  quart de sa limite normale tant qu'il en reste. Un parent et 7 enfants
-  peuvent donc tourner en même temps ; leurs limites sont alors un peu plus
-  basses. À la fin de chaque exécution, la part non consommée est rendue au
+  de CPU, 256 MiB, 30 s de lecture) quand ce qui reste le permet, sinon ce qui
+  reste divisé entre elle et les autres exécutions du workflow **en cours**,
+  jamais moins d'un quart de sa limite normale tant qu'il en reste. Une
+  exécution seule a donc toujours sa limite entière (avant le 13/11, le reste
+  était toujours divisé par 8 : 128 MiB, 7,5 s et 22,5 s au lieu de 256 MiB,
+  10 s et 30 s). Un parent et 7 enfants peuvent tourner en même temps ; leurs
+  limites sont alors un peu plus basses. À la fin de chaque exécution, la part non consommée est rendue au
   workflow. Une exécution n'est refusée (`workflow_budget_exhausted`) que
   quand un des budgets est épuisé.
 - Un travail **démarre tout de suite**, sans attendre la fin de son parent.
@@ -2333,6 +2551,12 @@ tourne alors avec les globaux de Node). Le résultat donne `status`, `result`,
   lecture depuis un export **fait avec les mêmes options** (`side` et les
   `with*`) dont la fenêtre contient celle demandée ; sinon la lecture échoue
   avec `local_data_missing` et le message donne la commande d'export.
+- `--columns timeMs,side,quoteRaw` : un export de ces colonnes seulement
+  (fichiers plus petits). Il sert les lectures locales de ces colonnes ou
+  d'une partie d'entre elles ; un export sans `--columns` sert toutes les
+  lectures, avec ou sans `columns` (les colonnes de `market` seulement avec
+  `--with-market`). Une lecture locale avec `columns` rend le même lot que
+  le service (mêmes colonnes, même dictionnaire `addresses`).
 - Les heures viennent de `GET /v1/functions/history/{token|wallet}/{clé}`
   (fonctions activées sur le compte, même clé d'API) : **une heure au plus
   par requête**, lue côté service par le même lecteur de colonnes que le
@@ -2520,9 +2744,13 @@ donne `local_data_corrupt`, avec la commande d'export à relancer
 - **Fenêtre plus étroite que l'export.** Les heures du bord sont recoupées
   localement : les valeurs et `skipped` sont ceux du service, mais les index
   du dictionnaire `addresses` et `market.flags` (`chainBreak`,
-  `chainUnchecked`) d'une heure recoupée peuvent différer (un `warning` le
-  signale). Exportez exactement la fenêtre lue pour des lots identiques à
-  l'octet.
+  `chainUnchecked`, `quoteChainBreak`, `quoteChainUnchecked`) d'une heure
+  recoupée peuvent différer (un `warning` le signale). Exportez exactement
+  la fenêtre lue pour des lots identiques à l'octet.
+- **Exports faits avant le contrôle SOL.** Leurs lignes se lisent
+  `quoteChainUnchecked` et gardent l'ancien `chainBreak` (faux positifs des
+  pools inversés) et aucune réserve virtuelle négative ; refaites l'export
+  (`--refresh`) pour les valeurs actuelles.
 - **Données figées.** Pas d'heure ouverte : les lots sont ceux du moment de
   l'export (`source` reste celle d'alors) ; une lecture qui touche une heure
   qui pouvait encore changer donne un `warning` (relancez `zyrk export`).

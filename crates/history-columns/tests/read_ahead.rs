@@ -156,6 +156,7 @@ fn reads_are_the_same_with_and_without_read_ahead() -> Result<()> {
         index_prefetch: false,
         wallet_days: false,
         read_ahead: None,
+        derived_reads: true,
     });
     for scope in [
         Scope::Token(mint()),
@@ -320,6 +321,7 @@ fn interleaved_token_reads_are_each_read_ahead_from_their_second_hour() -> Resul
         index_prefetch: false,
         read_ahead: None,
         wallet_days: false,
+        derived_reads: true,
     });
     for round in 0..5 {
         for (k, r) in reqs.iter_mut().enumerate() {
@@ -372,6 +374,7 @@ fn a_plan_cut_by_its_block_cap_is_kept_until_the_read_passes_it() -> Result<()> 
         index_prefetch: false,
         read_ahead: None,
         wallet_days: false,
+        derived_reads: true,
     });
     for ahead in [Some(ReadAhead::default()), None] {
         let capped = reader(dir, ahead)?.with_planned_blocks(3 * blocks_per_hour);

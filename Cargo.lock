@@ -2235,6 +2235,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bs58",
+ "crc32fast",
  "funrun-proto",
  "history-columns",
  "libc",

@@ -334,6 +334,16 @@ fn read_request(
     } else {
         Some(ms_arg(after).ok_or(invalid("Invalid read cursor"))?)
     };
+    let names = args.get(12);
+    let columns = if names.is_null_or_undefined() {
+        None
+    } else {
+        let text =
+            string_arg(scope, names).ok_or(invalid("columns must be an array of column names"))?;
+        Some(column_mask(&text).ok_or(invalid(
+            "Unknown column in columns (names of HourBatch columns, e.g. \"timeMs\", \"market.flags\")",
+        ))?)
+    };
     Ok(ReadRequest {
         scope: scope_kind,
         since_ms,
@@ -346,10 +356,21 @@ fn read_request(
         with_events: args.get(9).is_true(),
         with_order: args.get(10).is_true(),
         with_tx: args.get(11).is_true(),
+        columns,
     })
 }
 
-/// `N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx)`:
+/// The column set of `columns` names joined by `,` (`""`: none).
+fn column_mask(text: &str) -> Option<u64> {
+    if text.is_empty() {
+        return Some(0);
+    }
+    text.split(',').try_fold(0u64, |m, name| {
+        Some(m | funrun_proto::columns::column::of(name)?)
+    })
+}
+
+/// `N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx, columns)`:
 /// one hour of history, or `null` after the last one.
 fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: Rv) {
     let request = match read_request(scope, &args) {
@@ -416,7 +437,7 @@ fn read(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv: R
 pub const MAX_HINTED: usize = 64;
 
 /// `N.hint(kind, key, since, until, side, allowPartial, withSignatures,
-/// after, withMarket, withEvents, withOrder, withTx)`: adds a read of the
+/// after, withMarket, withEvents, withOrder, withTx, columns)`: adds a read of the
 /// batch about to be read (`FUNRUN_BATCH_READS`); `N.hint()` (no argument)
 /// hands the batch to [`HistoryReader::hint_reads`] (two reads or more). A hint only: never
 /// throws, reads nothing for the guest, not a read call; its CPU time is
@@ -457,18 +478,29 @@ fn hint(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, _rv: Rv) 
 
 /// Bytes a batch costs against `ExecLimits::read_bytes`.
 pub fn batch_bytes(b: &HourBatch) -> u64 {
-    // u32 line, u16 op, 14 × 8-byte columns, 4 × u8, 4 × 4-byte addresses.
-    let per_row = 4 + 2 + 14 * 8 + 4 + 4 * 4;
+    // Without `columns`: u32 line, u16 op, 14 × 8-byte columns, 4 × u8,
+    // 4 × 4-byte addresses (unchanged); with: the columns it holds.
+    let per_row = match b.columns {
+        None => 4 + 2 + 14 * 8 + 4 + 4 * 4,
+        Some(mask) => {
+            funrun_proto::columns::column::row_bytes(mask & funrun_proto::columns::column::BASE)
+        }
+    };
     let strings: usize = b.addresses.iter().map(|a| a.len() + 16).sum::<usize>()
         + b.signatures.as_ref().map_or(0, |s| {
             s.iter()
                 .map(|x| x.as_ref().map_or(0, String::len) + 16)
                 .sum()
         });
-    let market = b
-        .market
-        .as_ref()
-        .map_or(0, |_| funrun_proto::columns::MarketColumns::ROW_BYTES);
+    let market = match (&b.market, b.columns) {
+        (None, _) => 0,
+        (Some(_), None) => funrun_proto::columns::MarketColumns::ROW_BYTES,
+        // The signed reserves count only in reads that name them.
+        (Some(_), Some(mask)) => funrun_proto::columns::column::row_bytes(
+            mask & (funrun_proto::columns::column::MARKET
+                | funrun_proto::columns::column::MARKET_SIGNED),
+        ),
+    };
     let order = b
         .order
         .as_ref()
@@ -501,6 +533,11 @@ fn batch_object<'s>(
     b: HourBatch,
 ) -> Option<v8::Local<'s, v8::Object>> {
     let object = v8::Object::new(scope);
+    // A read with `columns` gets those columns only.
+    let mask = b.columns;
+    let has = |name: &str| {
+        mask.is_none_or(|m| funrun_proto::columns::column::of(name).is_some_and(|bit| m & bit != 0))
+    };
     let put = |scope: &mut v8::PinScope<'s, '_>, name: &str, value: v8::Local<'s, v8::Value>| {
         let key =
             v8::String::new_from_utf8(scope, name.as_bytes(), v8::NewStringType::Internalized)
@@ -522,50 +559,94 @@ fn batch_object<'s>(
     put(scope, "length", length.into());
     let addresses = strings(scope, b.addresses.iter().map(|a| Some(a.as_str())));
     put(scope, "addresses", addresses.into());
-    let v = column!(scope, budget, b.line, Uint32Array)?;
-    put(scope, "line", v.into());
-    let v = column!(scope, budget, b.op, Uint16Array)?;
-    put(scope, "op", v.into());
-    let v = column!(scope, budget, b.slot, Float64Array)?;
-    put(scope, "slot", v.into());
-    let v = column!(scope, budget, b.time_ms, Float64Array)?;
-    put(scope, "timeMs", v.into());
-    let v = column!(scope, budget, b.received_ms, Float64Array)?;
-    put(scope, "receivedMs", v.into());
-    let v = column!(scope, budget, b.side, Uint8Array)?;
-    put(scope, "side", v.into());
-    let v = column!(scope, budget, b.protocol, Uint8Array)?;
-    put(scope, "protocol", v.into());
-    let v = column!(scope, budget, b.mint, Uint32Array)?;
-    put(scope, "mint", v.into());
-    let v = column!(scope, budget, b.pool, Int32Array)?;
-    put(scope, "pool", v.into());
-    let v = column!(scope, budget, b.trader, Int32Array)?;
-    put(scope, "trader", v.into());
-    let v = column!(scope, budget, b.quote_mint, Uint32Array)?;
-    put(scope, "quoteMint", v.into());
-    let v = column!(scope, budget, b.token_raw, BigUint64Array)?;
-    put(scope, "tokenRaw", v.into());
-    let v = column!(scope, budget, b.token_decimals, Uint8Array)?;
-    put(scope, "tokenDecimals", v.into());
-    let v = column!(scope, budget, b.quote_raw, BigUint64Array)?;
-    put(scope, "quoteRaw", v.into());
-    let v = column!(scope, budget, b.quote_decimals, Uint8Array)?;
-    put(scope, "quoteDecimals", v.into());
-    let v = column!(scope, budget, b.token_amount, Float64Array)?;
-    put(scope, "tokenAmount", v.into());
-    let v = column!(scope, budget, b.quote_amount, Float64Array)?;
-    put(scope, "quoteAmount", v.into());
-    let v = column!(scope, budget, b.price, Float64Array)?;
-    put(scope, "price", v.into());
-    let v = column!(scope, budget, b.price_sol, Float64Array)?;
-    put(scope, "priceSol", v.into());
-    let v = column!(scope, budget, b.price_usd, Float64Array)?;
-    put(scope, "priceUsd", v.into());
-    let v = column!(scope, budget, b.quote_price_usd, Float64Array)?;
-    put(scope, "quotePriceUsd", v.into());
-    let v = column!(scope, budget, b.usd_value, Float64Array)?;
-    put(scope, "usdValue", v.into());
+    if has("line") {
+        let v = column!(scope, budget, b.line, Uint32Array)?;
+        put(scope, "line", v.into());
+    }
+    if has("op") {
+        let v = column!(scope, budget, b.op, Uint16Array)?;
+        put(scope, "op", v.into());
+    }
+    if has("slot") {
+        let v = column!(scope, budget, b.slot, Float64Array)?;
+        put(scope, "slot", v.into());
+    }
+    if has("timeMs") {
+        let v = column!(scope, budget, b.time_ms, Float64Array)?;
+        put(scope, "timeMs", v.into());
+    }
+    if has("receivedMs") {
+        let v = column!(scope, budget, b.received_ms, Float64Array)?;
+        put(scope, "receivedMs", v.into());
+    }
+    if has("side") {
+        let v = column!(scope, budget, b.side, Uint8Array)?;
+        put(scope, "side", v.into());
+    }
+    if has("protocol") {
+        let v = column!(scope, budget, b.protocol, Uint8Array)?;
+        put(scope, "protocol", v.into());
+    }
+    if has("mint") {
+        let v = column!(scope, budget, b.mint, Uint32Array)?;
+        put(scope, "mint", v.into());
+    }
+    if has("pool") {
+        let v = column!(scope, budget, b.pool, Int32Array)?;
+        put(scope, "pool", v.into());
+    }
+    if has("trader") {
+        let v = column!(scope, budget, b.trader, Int32Array)?;
+        put(scope, "trader", v.into());
+    }
+    if has("quoteMint") {
+        let v = column!(scope, budget, b.quote_mint, Uint32Array)?;
+        put(scope, "quoteMint", v.into());
+    }
+    if has("tokenRaw") {
+        let v = column!(scope, budget, b.token_raw, BigUint64Array)?;
+        put(scope, "tokenRaw", v.into());
+    }
+    if has("tokenDecimals") {
+        let v = column!(scope, budget, b.token_decimals, Uint8Array)?;
+        put(scope, "tokenDecimals", v.into());
+    }
+    if has("quoteRaw") {
+        let v = column!(scope, budget, b.quote_raw, BigUint64Array)?;
+        put(scope, "quoteRaw", v.into());
+    }
+    if has("quoteDecimals") {
+        let v = column!(scope, budget, b.quote_decimals, Uint8Array)?;
+        put(scope, "quoteDecimals", v.into());
+    }
+    if has("tokenAmount") {
+        let v = column!(scope, budget, b.token_amount, Float64Array)?;
+        put(scope, "tokenAmount", v.into());
+    }
+    if has("quoteAmount") {
+        let v = column!(scope, budget, b.quote_amount, Float64Array)?;
+        put(scope, "quoteAmount", v.into());
+    }
+    if has("price") {
+        let v = column!(scope, budget, b.price, Float64Array)?;
+        put(scope, "price", v.into());
+    }
+    if has("priceSol") {
+        let v = column!(scope, budget, b.price_sol, Float64Array)?;
+        put(scope, "priceSol", v.into());
+    }
+    if has("priceUsd") {
+        let v = column!(scope, budget, b.price_usd, Float64Array)?;
+        put(scope, "priceUsd", v.into());
+    }
+    if has("quotePriceUsd") {
+        let v = column!(scope, budget, b.quote_price_usd, Float64Array)?;
+        put(scope, "quotePriceUsd", v.into());
+    }
+    if has("usdValue") {
+        let v = column!(scope, budget, b.usd_value, Float64Array)?;
+        put(scope, "usdValue", v.into());
+    }
     if let Some(signatures) = &b.signatures {
         let v = strings(scope, signatures.iter().map(Option::as_deref));
         put(scope, "signatures", v.into());
@@ -580,30 +661,68 @@ fn batch_object<'s>(
                     .unwrap();
             market.set(scope, key.into(), value);
         };
-        let v = column!(scope, budget, m.token_reserve, BigUint64Array)?;
-        mput(scope, "tokenReserve", v.into());
-        let v = column!(scope, budget, m.quote_reserve, BigUint64Array)?;
-        mput(scope, "quoteReserve", v.into());
-        let v = column!(scope, budget, m.virtual_token_reserve, BigUint64Array)?;
-        mput(scope, "virtualTokenReserve", v.into());
-        let v = column!(scope, budget, m.virtual_quote_reserve, BigUint64Array)?;
-        mput(scope, "virtualQuoteReserve", v.into());
-        let v = column!(scope, budget, m.pool_fee_bps, Float64Array)?;
-        mput(scope, "poolFeeBps", v.into());
-        let v = column!(scope, budget, m.route_fee_bps, Float64Array)?;
-        mput(scope, "routeFeeBps", v.into());
-        let v = column!(scope, budget, m.holder_rewards_bps, Float64Array)?;
-        mput(scope, "holderRewardsBps", v.into());
-        let v = column!(scope, budget, m.creator_fee_recipient, Int32Array)?;
-        mput(scope, "creatorFeeRecipient", v.into());
-        let v = column!(scope, budget, m.signer, Int32Array)?;
-        mput(scope, "signer", v.into());
-        let v = column!(scope, budget, m.priority_fee_raw, BigUint64Array)?;
-        mput(scope, "priorityFeeRaw", v.into());
-        let v = column!(scope, budget, m.flags, Uint16Array)?;
-        mput(scope, "flags", v.into());
-        let v = column!(scope, budget, m.event, Uint8Array)?;
-        mput(scope, "event", v.into());
+        if has("market.tokenReserve") {
+            let v = column!(scope, budget, m.token_reserve, BigUint64Array)?;
+            mput(scope, "tokenReserve", v.into());
+        }
+        if has("market.quoteReserve") {
+            let v = column!(scope, budget, m.quote_reserve, BigUint64Array)?;
+            mput(scope, "quoteReserve", v.into());
+        }
+        if has("market.virtualTokenReserve") {
+            let v = column!(scope, budget, m.virtual_token_reserve, BigUint64Array)?;
+            mput(scope, "virtualTokenReserve", v.into());
+        }
+        if has("market.virtualQuoteReserve") {
+            let v = column!(scope, budget, m.virtual_quote_reserve, BigUint64Array)?;
+            mput(scope, "virtualQuoteReserve", v.into());
+        }
+        if has("market.poolFeeBps") {
+            let v = column!(scope, budget, m.pool_fee_bps, Float64Array)?;
+            mput(scope, "poolFeeBps", v.into());
+        }
+        if has("market.routeFeeBps") {
+            let v = column!(scope, budget, m.route_fee_bps, Float64Array)?;
+            mput(scope, "routeFeeBps", v.into());
+        }
+        if has("market.holderRewardsBps") {
+            let v = column!(scope, budget, m.holder_rewards_bps, Float64Array)?;
+            mput(scope, "holderRewardsBps", v.into());
+        }
+        if has("market.creatorFeeRecipient") {
+            let v = column!(scope, budget, m.creator_fee_recipient, Int32Array)?;
+            mput(scope, "creatorFeeRecipient", v.into());
+        }
+        if has("market.signer") {
+            let v = column!(scope, budget, m.signer, Int32Array)?;
+            mput(scope, "signer", v.into());
+        }
+        if has("market.priorityFeeRaw") {
+            let v = column!(scope, budget, m.priority_fee_raw, BigUint64Array)?;
+            mput(scope, "priorityFeeRaw", v.into());
+        }
+        if has("market.flags") {
+            let v = column!(scope, budget, m.flags, Uint16Array)?;
+            mput(scope, "flags", v.into());
+        }
+        if has("market.event") {
+            let v = column!(scope, budget, m.event, Uint8Array)?;
+            mput(scope, "event", v.into());
+        }
+        // Only when named in `columns` (not part of `withMarket`).
+        let named = |name: &str| {
+            mask.is_some_and(|m| {
+                funrun_proto::columns::column::of(name).is_some_and(|bit| m & bit != 0)
+            })
+        };
+        if named("market.virtualTokenReserveSigned") {
+            let v = column!(scope, budget, m.virtual_token_reserve_signed, BigInt64Array)?;
+            mput(scope, "virtualTokenReserveSigned", v.into());
+        }
+        if named("market.virtualQuoteReserveSigned") {
+            let v = column!(scope, budget, m.virtual_quote_reserve_signed, BigInt64Array)?;
+            mput(scope, "virtualQuoteReserveSigned", v.into());
+        }
         put(scope, "market", market.into());
     }
     if let Some(o) = b.order {
@@ -825,17 +944,32 @@ pub struct Output {
 /// orchestrator kills the whole process.
 static COMPUTE_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// The compute turn, or `None` once `stopped` says so.
-fn compute_turn(stopped: &dyn Fn() -> bool) -> Option<std::sync::MutexGuard<'static, ()>> {
+/// Why a wait for the compute turn ended without it.
+#[derive(Debug, PartialEq)]
+enum NoTurn {
+    /// The execution was stopped.
+    Stopped,
+    /// The execution has no wait left to give back to its wall limit.
+    Busy,
+}
+
+/// The compute turn, unless `stopped` or `no_wait_left` says so first.
+fn compute_turn(
+    stopped: &dyn Fn() -> bool,
+    no_wait_left: &dyn Fn() -> bool,
+) -> Result<std::sync::MutexGuard<'static, ()>, NoTurn> {
     use std::sync::TryLockError;
     loop {
         match COMPUTE_TURN.try_lock() {
-            Ok(g) => return Some(g),
-            Err(TryLockError::Poisoned(p)) => return Some(p.into_inner()),
+            Ok(g) => return Ok(g),
+            Err(TryLockError::Poisoned(p)) => return Ok(p.into_inner()),
             Err(TryLockError::WouldBlock) => {}
         }
         if stopped() {
-            return None;
+            return Err(NoTurn::Stopped);
+        }
+        if no_wait_left() {
+            return Err(NoTurn::Busy);
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
@@ -1074,18 +1208,34 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
     };
     // No guest code runs while the state is not borrowed either: the call
     // blocks this isolate's thread, its workers do the work. The wait for
-    // the turn is time spent serving another execution: given back to the
-    // wall limit like a read wait (its own call, `read_call_wait_ms` at
-    // most, within `read_wait_ms`), reported to the orchestrator by the
-    // same `ReadWait` frames so that both deadlines move together.
-    let Some(turn) = reads.measure(|| compute_turn(&cancelled)) else {
-        throw(
-            scope,
-            codes::CANCELLED,
-            "The execution was stopped while its ctx.compute call waited for its turn",
-            None,
-        );
-        return;
+    // the turn (time spent serving another execution of the account) and
+    // the call itself are service time, not the program's: given back to
+    // the wall limit whole (not up to `read_call_wait_ms`), within the
+    // execution's `read_wait_ms`, reported to the orchestrator by the same
+    // `ReadWait` frames so that both deadlines move together. A wait that
+    // would use up the rest of `read_wait_ms` ends with a clear error
+    // instead of a `wall_limit`.
+    let no_wait_left = || running.as_ref().is_some_and(|r| r.read_wait_left_ns() == 0);
+    let turn = match reads.measure_whole(|| compute_turn(&cancelled, &no_wait_left)) {
+        Ok(turn) => turn,
+        Err(NoTurn::Stopped) => {
+            throw(
+                scope,
+                codes::CANCELLED,
+                "The execution was stopped while its ctx.compute call waited for its turn",
+                None,
+            );
+            return;
+        }
+        Err(NoTurn::Busy) => {
+            throw(
+                scope,
+                codes::COMPUTE_LIMIT,
+                "This ctx.compute call waited for its turn as long as an execution may wait: an account runs one ctx.compute call at a time and its other executions held it. Run fewer compute calls at once (e.g. one call for many wallets, or one execution after another) and retry",
+                Some(5_000),
+            );
+            return;
+        }
     };
     let done = std::sync::atomic::AtomicBool::new(false);
     let result = std::thread::scope(|threads| {
@@ -1114,7 +1264,7 @@ fn compute(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mut rv
                 }
             }
         });
-        let r = reads.measure(|| reader.compute(&plans, &control));
+        let r = reads.measure_whole(|| reader.compute(&plans, &control));
         done.store(true, Ordering::Relaxed);
         r
     });
@@ -1549,13 +1699,19 @@ mod tests {
         let stop = AtomicBool::new(false);
         let t = std::time::Instant::now();
         std::thread::scope(|s| {
-            let waiter = s.spawn(|| compute_turn(&|| stop.load(Ordering::Relaxed)).is_some());
+            let waiter =
+                s.spawn(|| compute_turn(&|| stop.load(Ordering::Relaxed), &|| false).err());
             std::thread::sleep(std::time::Duration::from_millis(50));
             stop.store(true, Ordering::Relaxed);
-            assert!(!waiter.join().unwrap());
+            assert_eq!(waiter.join().unwrap(), Some(super::NoTurn::Stopped));
         });
         assert!(t.elapsed() < std::time::Duration::from_millis(500));
+        // No wait left: busy, at once.
+        assert_eq!(
+            compute_turn(&|| false, &|| true).err(),
+            Some(super::NoTurn::Busy)
+        );
         drop(held);
-        assert!(compute_turn(&|| false).is_some());
+        assert!(compute_turn(&|| false, &|| true).is_ok());
     }
 }

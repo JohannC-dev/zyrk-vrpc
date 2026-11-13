@@ -214,6 +214,10 @@ const exportCommand = Command.make(
       "with-tx",
       "Export batch.tx (transaction of each trade, place in it)",
     ),
+    columns: optionalString(
+      "columns",
+      "Only these batch columns, comma-separated (e.g. timeMs,side,quoteRaw,trader)",
+    ),
     refresh: flag(
       "refresh",
       "Download every hour again (a finished export only re-downloads the hours that were open or not sealed, or exported by an older version)",
@@ -283,6 +287,14 @@ const exportCommand = Command.make(
           withEvents: input["with-events"],
           withOrder: input["with-order"],
           withTx: input["with-tx"],
+          ...(value(input.columns) !== undefined
+            ? {
+                columns: value(input.columns)!
+                  .split(",")
+                  .map((c) => c.trim())
+                  .filter(Boolean),
+              }
+            : {}),
           refresh: input.refresh,
         });
         process.stderr.write(

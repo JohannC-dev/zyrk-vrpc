@@ -1444,6 +1444,15 @@ impl Store {
 
     // ---- workflows ------------------------------------------------------
 
+    /// Attempts of workflow `id` running now, job `except` left out.
+    pub fn running_in_workflow(&self, id: &str, except: &str) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM jobs WHERE workflow=?1 AND id<>?2 AND status='running'",
+            params![id, except],
+            |r| r.get::<_, u32>(0),
+        )?)
+    }
+
     pub fn workflow_usage(&self, id: &str) -> Result<WorkflowUsage> {
         Ok(self
             .conn

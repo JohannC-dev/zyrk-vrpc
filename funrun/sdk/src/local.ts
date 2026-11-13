@@ -1035,6 +1035,7 @@ export class LocalRunner {
         withEvents: unknown,
         withOrder: unknown,
         withTx: unknown,
+        columns: unknown,
       ) => {
         if (typeof key !== "string")
           throw sdkError(
@@ -1074,6 +1075,12 @@ export class LocalRunner {
               withEvents: withEvents === true,
               withOrder: withOrder === true,
               withTx: withTx === true,
+              columns:
+                typeof columns === "string"
+                  ? columns === ""
+                    ? []
+                    : columns.split(",")
+                  : null,
             }),
             sinceMs,
             untilMs,
@@ -2057,7 +2064,7 @@ function loadContext(
 ): Guest {
   const context = vm.createContext({});
   const realm = vm.runInContext(
-    "({ Uint8Array, Uint16Array, Uint32Array, Int32Array, BigUint64Array, Float64Array, Array, Object, Error, Promise, JSON })",
+    "({ Uint8Array, Uint16Array, Uint32Array, Int32Array, BigUint64Array, BigInt64Array, Float64Array, Array, Object, Error, Promise, JSON })",
     context,
   ) as GuestRealm;
   let mode: "load" | "run" = "load";

@@ -78,7 +78,66 @@ export interface Window {
 export interface TradeQuery extends Window {
   /** Only buys or only sells. Default: both. */
   readonly side?: "buy" | "sell";
+  /**
+   * Only these columns of each {@link HourBatch} (the others are
+   * `undefined`; `hour`, `source`, `complete`, `skipped`, `length` and
+   * `addresses` are always there, and the groups `withMarket`, `withOrder`,
+   * `withTx`, `withSignatures` ask for come whole). Same values as without
+   * `columns`, but `addresses` holds only the addresses these columns name,
+   * so their indexes differ. Token reads of {@link FastColumn}s only (no
+   * `with*` option) are served from pre-decoded columns: several times
+   * faster for backtests over many tokens. Fewer columns also count less
+   * against the read limit.
+   */
+  readonly columns?: readonly Column[];
 }
+
+/** A column of {@link HourBatch} a read can ask for (`columns`). */
+export type Column =
+  | FastColumn
+  | "receivedMs"
+  | "pool"
+  | "price"
+  | "priceSol"
+  | "priceUsd"
+  | "quotePriceUsd"
+  | "usdValue"
+  | "market.tokenReserve"
+  | "market.quoteReserve"
+  | "market.virtualTokenReserve"
+  | "market.virtualQuoteReserve"
+  | "market.poolFeeBps"
+  | "market.routeFeeBps"
+  | "market.holderRewardsBps"
+  | "market.creatorFeeRecipient"
+  | "market.signer"
+  | "market.priorityFeeRaw"
+  | "market.event"
+  | "market.virtualTokenReserveSigned"
+  | "market.virtualQuoteReserveSigned";
+
+/**
+ * Columns kept pre-decoded: a token read asking for these only is served
+ * from them. The execution price is `quoteAmount[i] / tokenAmount[i]` (or
+ * exactly, from `quoteRaw` and `tokenRaw`).
+ */
+export type FastColumn =
+  | "line"
+  | "op"
+  | "slot"
+  | "timeMs"
+  | "side"
+  | "protocol"
+  | "mint"
+  | "trader"
+  | "quoteMint"
+  | "tokenRaw"
+  | "tokenDecimals"
+  | "quoteRaw"
+  | "quoteDecimals"
+  | "tokenAmount"
+  | "quoteAmount"
+  | "market.flags";
 
 /** `HourBatch.side` values. */
 export const Side = { buy: 0, sell: 1, event: 2 } as const;
@@ -318,12 +377,18 @@ export const MarketFlag = {
   multiOpRow: 4,
   /**
    * Token reads only: the previous trade of this pool in the batch, with
-   * this trade's token amount, does not give this trade's token reserve. An
+   * this trade's token amount, does not give this trade's **token**
+   * reserve (the SOL side is {@link MarketFlag.quoteChainBreak}'s). An
    * event between them is missing (liquidity, migration, a row the provider
    * did not send) or the provider order differs from the chain order.
    */
   chainBreak: 8,
-  /** No earlier trade of this pool in the batch to check against. */
+  /**
+   * No token reserve check: no earlier trade of this pool in the batch (first
+   * of the pool in the hour, a wallet read), an earlier inverted-pool row
+   * without fee rate, or an inverted-pool row of so many operations that its
+   * possible fees make more than 256 sums.
+   */
   chainUnchecked: 16,
   /** The creator's initial buy, made by the `create` of the token. */
   creatorInitialBuy: 32,
@@ -340,19 +405,43 @@ export const MarketFlag = {
   feeWithoutToken: 256,
   /**
    * PumpSwap pool inverted on-chain (token is the on-chain quote): fees are
-   * taken in tokens. The reserve is the provider's, which leaves them out: a
-   * buy of X leaves `ceil(X * 25 / 10000)` more tokens in the pool, and the
-   * trader receives 0.30 % less than `tokenRaw`. `chainBreak` accounts for it.
+   * taken in tokens. The reserve is the provider's, which leaves out the
+   * token fee of the row's last trade: a buy of X leaves
+   * `ceil(X * 25 / 10000)` more tokens in the pool, and the trader receives
+   * 0.30 % less than `tokenRaw`. `chainBreak` accounts for it.
    */
   invertedPool: 512,
-  /** `virtualTokenReserve` is set. */
+  /** `virtualTokenReserve` is set (a negative provider value is not). */
   virtualTokenReserve: 1024,
   /**
-   * `virtualQuoteReserve` is set. On PumpSwap (pools created by pump.fun)
-   * it is added to the real reserve: the effective quote reserve is
-   * `quoteReserve + virtualQuoteReserve`.
+   * `virtualQuoteReserve` is set (a negative provider value is not: see
+   * `market.virtualQuoteReserveSigned`). On PumpSwap (pools created by
+   * pump.fun) it is the virtual reserve **before** the trade, while
+   * `quoteReserve` is after it: see {@link MarketColumns} for the effective
+   * reserve.
    */
   virtualQuoteReserve: 2048,
+  /**
+   * Token reads only (as {@link MarketFlag.chainBreak}): the SOL (quote)
+   * reserve does not follow from the previous row of the pool. PumpSwap:
+   * the effective reserve before this row
+   * (`quoteReserve − quote flow of the row + virtualQuoteReserveSigned`)
+   * differs from the previous row's plus that row's quote flow by more than
+   * that row's possible fees (`quoteRaw × max(poolFeeBps, routeFeeBps) /
+   * 10 000`, rounded up, + 2, plus the row's own fees but its last trade's
+   * on a multi-operation row; none on inverted pools, whose SOL side takes no
+   * fee). Pump.fun: `quoteReserve` differs from the
+   * previous row's plus this row's quote flow. Quote flow: buys and
+   * liquidity added count `+quoteRaw`, sells and liquidity removed
+   * `−quoteRaw`.
+   */
+  quoteChainBreak: 4096,
+  /**
+   * No SOL reserve check: every row with {@link MarketFlag.chainUnchecked},
+   * a virtual quote reserve given on one side of the pair only, a previous
+   * PumpSwap row without fee rate; rows of exports written before this bit.
+   */
+  quoteChainUnchecked: 8192,
 } as const;
 
 /**
@@ -368,11 +457,23 @@ export interface MarketColumns {
   readonly quoteReserve: BigUint64Array;
   /**
    * Pumpfun: the total virtual reserves of the bonding curve, the ones its
-   * constant product uses. Pumpswap: a virtual amount added to the real
-   * reserve (effective quote reserve = `quoteReserve + virtualQuoteReserve`),
-   * usually on one side only. Each side is set when its flag is
+   * constant product uses (after the row, as the real ones). Pumpswap: a
+   * virtual amount added to the real reserve, usually on one side only, and
+   * the value **before** the trade (on-chain `virtual_quote_reserves` of the
+   * swap event). Each side is set when its flag is
    * ({@link MarketFlag.virtualTokenReserve},
-   * {@link MarketFlag.virtualQuoteReserve}), `0` otherwise.
+   * {@link MarketFlag.virtualQuoteReserve}), `0` otherwise: a negative
+   * provider value too (see the signed columns).
+   *
+   * PumpSwap's `quoteReserve` is the on-chain reserve before the trade plus
+   * `quoteRaw` (buy) or minus it (sell): fees ignored. So the effective
+   * quote reserve **before** a trade is
+   * `quoteReserve − quoteRaw (buy) / + quoteRaw (sell) +
+   * virtualQuoteReserveSigned`; the one after it is that of the pool's next
+   * row (no formula from the row alone: the split of the fees is not
+   * given). The provider's `price` is
+   * `(quoteReserve + virtualQuoteReserve) / tokenReserve` (normal pools),
+   * `quoteReserve / (tokenReserve + virtualTokenReserve)` (inverted pools).
    */
   readonly virtualTokenReserve: BigUint64Array;
   readonly virtualQuoteReserve: BigUint64Array;
@@ -392,6 +493,17 @@ export interface MarketColumns {
   readonly flags: Uint16Array;
   /** {@link MarketEvent}: `0` for a trade. */
   readonly event: Uint8Array;
+  /**
+   * The provider's virtual reserves with their sign, `0n` when absent. Only
+   * when the read names them in `columns` (`withMarket` alone does not send
+   * them). A side is set when its flag is set (then equal to the unsigned
+   * column) or when it is negative (the unsigned column then holds `0n` and
+   * its flag is unset). PumpSwap sends negative ones: fees parked in the
+   * SOL vault (`virtualQuoteReserveSigned`), most inverted pools
+   * (`virtualTokenReserveSigned`).
+   */
+  readonly virtualTokenReserveSigned?: BigInt64Array;
+  readonly virtualQuoteReserveSigned?: BigInt64Array;
 }
 
 /**
@@ -649,6 +761,13 @@ export interface PoolEvent {
     readonly quoteReserveRaw: string | null;
     readonly virtualTokenReserveRaw: string | null;
     readonly virtualQuoteReserveRaw: string | null;
+    /**
+     * The same with their sign (negative ones are `null` above). Absent
+     * from older servers and from local replays of exports without the
+     * signed columns.
+     */
+    readonly virtualTokenReserveSignedRaw?: string | null;
+    readonly virtualQuoteReserveSignedRaw?: string | null;
     readonly signer: Address | null;
     readonly [field: string]: unknown;
   };

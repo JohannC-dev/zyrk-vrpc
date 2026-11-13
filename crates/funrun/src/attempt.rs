@@ -313,7 +313,10 @@ pub async fn run_inline(
         m.attempt_emits = m.emits.len();
         let workflow = m.workflows.entry(job.workflow.clone()).or_default();
         let before = *workflow;
-        policy::reserve(workflow, &options)
+        // Inline attempts of a replay: as many as may run at once are
+        // assumed running (their workflows live in memory only).
+        let others = options.account.parallel_executions.saturating_sub(1);
+        policy::reserve(workflow, &options, others)
             .inspect(|r| workflow.add(&r.charge()))
             .map(|r| (r, before))
     };

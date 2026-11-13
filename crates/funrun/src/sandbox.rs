@@ -83,6 +83,7 @@ pub const FORWARDED_ENV: &[&str] = &[
     "TOKEN_HISTORY_READ_AHEAD_INFLIGHT_KB",
     "TOKEN_HISTORY_READ_AHEAD_ASSUMED_MBPS",
     "TOKEN_HISTORY_WALLET_DAYS",
+    "TOKEN_HISTORY_DERIVED_READS",
     // `ctx.compute` worker threads per sandbox (one call at a time each).
     "FUNRUN_COMPUTE_THREADS",
 ];

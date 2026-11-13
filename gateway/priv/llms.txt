@@ -230,6 +230,10 @@ and remember that history before `coverage.retentionHorizonMs` is gone
 - **Tokens ranked by volume in a window.** `ctx.data.volumeSearch({since,
   until, min?, quote?})` (seconds, minute-aligned). One quote per ranking:
   SOL by default, `quote: "<mint>"` for another; `quote: "auto"` is refused.
+- **Read many tokens fast.** `tokenTrades(mint, {sinceMs, untilMs, columns: [...]})`
+  with only the columns you use ("Only some columns", section 6): about
+  2.5x less service time, and about 4x more trades under the same read
+  limit. To aggregate over every token at once, `ctx.compute` (section 7).
 - **Tokens traded against a given quote** (e.g. tokens priced in USDC):
   `volumeSearch({since, until, quote: "<quote mint>"})`. A read of the quote
   mint itself does not return them.
@@ -313,8 +317,9 @@ may tune them. The values are exported by `@johannc-dev/zyrk/limits`.
 and `ctx.compute` (its call and its wait for its turn) is given back to the
 60 s wall limit (in steps of about 0.2 s). Your code, `ctx.jobs.wait`, the
 other `ctx` calls (not `ctx.compute`) and `ctx.storage` still count. One
-read call gives back at most 2 minutes (a read that hangs ends up counting),
-and at most 14 minutes in all: an execution lasts 15 minutes at most, then
+read call gives back at most 2 minutes (a read that hangs ends up counting);
+a `ctx.compute` call and its wait for its turn are given back whole; at most
+14 minutes in all: an execution lasts 15 minutes at most, then
 `wall_limit`, or `execution_timeout` when the service stops it itself (also
 kind `limit`, not retried). `ctx.jobs.wait` returns at the latest at the
 limit known when it was called (reads made while it waits do not extend it);
@@ -323,7 +328,10 @@ Usage is unchanged: `wallMs` is the real duration, reads included.
 
 **Per workflow** (one invocation or delivery with all its `continue` hops,
 children and `onComplete` functions): 60 s CPU, 1 GiB of history reads,
-180 s of read time, 256 attempts; then `workflow_budget_exhausted`.
+180 s of read time, 256 attempts; then `workflow_budget_exhausted`. An
+execution alone in its workflow always has its own limits above; executions
+of one workflow running at once share what is left of its budget (each at
+least a quarter of its own limits while some is left).
 
 **Per account**
 
@@ -383,7 +391,7 @@ long reads do not extend it.
 `ctx.data.walletTrades(wallet, q)` and `ctx.data.tokenTrades(mint, q)` are
 async iterators of `HourBatch`, one hour per batch, oldest first (break out
 of the loop to stop reading), with
-`q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?, withTx?}`.
+`q = {sinceMs, untilMs, side?, allowPartial?, withSignatures?, withMarket?, withEvents?, withOrder?, withTx?, columns?}`.
 
 | Option | Default | Effect |
 | --- | --- | --- |
@@ -395,6 +403,7 @@ of the loop to stop reading), with
 | `withEvents` | false | event rows (`side` 2); implies `withMarket` |
 | `withOrder` | false | `batch.order` and on-chain sort |
 | `withTx` | false | `batch.tx` (transaction of each trade); order unchanged |
+| `columns` | all | only these batch columns, by name; see "Only some columns" below |
 
 **What a read contains.**
 
@@ -444,6 +453,61 @@ only change an hour can still get: on-chain order added to it later (its
 trades then switch from provider to chain order, visible in `order.flags`
 and `orderFallback`).
 
+### Only some columns (`columns`)
+
+`q.columns` lists the batch columns your code uses, by name (`"timeMs"`,
+`"quoteRaw"`, `"trader"`, `"market.flags"`…). The batch then holds only
+those (the others are `undefined`), plus always `hour`, `source`,
+`complete`, `skipped`, `length` and `addresses`. Without `columns` nothing
+changes.
+
+- **Same values** as a read without `columns`: same trades, same order,
+  same `skipped` and `complete`. One difference: `addresses` keeps only the
+  addresses your columns name (in order of first use, trade by trade:
+  `mint`, `pool`, `trader`, `quoteMint`, `market.creatorFeeRecipient`,
+  `market.signer`), so indexes differ but `addressAt(batch,
+  batch.trader[i])` is the same address. `columns: []` reads lengths only.
+- **Fast columns**: `line`, `op`, `slot`, `timeMs`, `side`, `protocol`,
+  `mint`, `trader`, `quoteMint`, `tokenRaw`, `tokenDecimals`, `quoteRaw`,
+  `quoteDecimals`, `tokenAmount`, `quoteAmount`, `market.flags`. A
+  `tokenTrades` read of these only, with no `with*` option, is served from
+  pre-decoded data (measured, the 500 busiest tokens over 24 h: about 2.5x
+  less service CPU, 2x faster). Other columns and `with*` options read as
+  without `columns`. Execution price = `quoteRaw / tokenRaw` (`price` is the
+  provider's).
+- `market.flags` alone gives `batch.market.flags` only. Its chain bits
+  depend on the batch: an hour whose trades of the token the window cuts is
+  read the slow way (same result). Whole-hour windows are always fast.
+- `walletTrades` accepts `columns` (smaller batch) but is not served fast.
+- **Read limit**: a batch counts the bytes of its columns only
+  (`readBytes`), so the same limit reads about 4x more trades with 4
+  columns.
+- An unknown name, or `columns` that is not an array of strings:
+  `invalid_argument`.
+- Local runs: `zyrk export --columns timeMs,side,quoteRaw` exports those
+  columns only and serves local reads of those columns or fewer; an export
+  without `--columns` serves every read (market columns only with
+  `--with-market`).
+
+```js
+// Backtest over the 200 busiest SOL tokens of a window.
+const COLS = ["timeMs", "side", "tokenRaw", "quoteRaw", "quoteMint"];
+const mints = [];
+for await (const page of ctx.data.volumeSearch({ since: sinceMs / 1000, until: untilMs / 1000, limit: 200 })) {
+  for (const item of page.items) mints.push(item.mint);
+  break;
+}
+for (const mint of mints) {
+  for await (const b of ctx.data.tokenTrades(mint, { sinceMs, untilMs, allowPartial: true, columns: COLS })) {
+    const sol = b.addresses.indexOf(SOL_MINT);
+    for (let i = 0; i < b.length; i++) {
+      if (b.quoteMint[i] !== sol) continue;
+      // b.side[i], b.timeMs[i], execution price b.quoteRaw[i] / b.tokenRaw[i] ...
+    }
+  }
+}
+```
+
 ### Market fields (`withMarket`)
 
 `batch.market`: `tokenReserve`/`quoteReserve` (BigUint64, raw, pool state
@@ -455,18 +519,77 @@ virtualReserves 2 (both virtual sides), multiOpRow 4, chainBreak 8,
 chainUnchecked 16, creatorInitialBuy 32, cashback 64, mayhem 128,
 feeWithoutToken 256, invertedPool 512: PumpSwap pool inverted on-chain, fees
 in tokens, a buy receives 0.30 % less than tokenRaw, virtualTokenReserve
-1024, virtualQuoteReserve 2048), `event` (`MarketEvent`, 0 for a trade).
-Without `withMarket` none of these is read or sent.
+1024, virtualQuoteReserve 2048, quoteChainBreak 4096, quoteChainUnchecked
+8192), `event` (`MarketEvent`, 0 for a trade). Without `withMarket` none of
+these is read or sent, unless named in `columns`.
+
+Signed virtual reserves: `virtualTokenReserveSigned`/`virtualQuoteReserveSigned`
+(BigInt64, `0n` when absent) hold the provider's value **with its sign**.
+They are sent only when named in `columns` (e.g. `{withMarket: true,
+columns: ["side", "quoteRaw", "market.virtualQuoteReserveSigned"]}`; remember
+`columns` also limits the base columns), never by `withMarket` alone. PumpSwap
+sends negative virtual reserves (fees parked in the SOL vault: 342 752 trades
+in 24 h; `virtualTokensInPool` on most inverted-pool trades: 4.9 M): the
+unsigned columns keep them absent (`0`, flag unset) as before. A signed side
+is set when its flag is set (same value) or when it is negative. Operations
+(deliveries) carry `virtualTokenReserveSignedRaw`/`virtualQuoteReserveSignedRaw`
+(text, may be negative, `null` when absent).
 
 Virtual reserves mean two different things. On pump.fun (bonding curve)
-they are the curve's total virtual reserves, the ones its constant product
-uses (they already include the real ones). On PumpSwap they are an amount
-added to the real reserve: effective quote reserve = `quoteReserve +
-virtualQuoteReserve` (in operations: `quoteReserveRaw +
-virtualQuoteReserveRaw`). A PumpSwap trade usually has one side only (pools
-created by pump.fun: the quote side); each side is set when its own flag is
-(`virtualTokenReserve`, `virtualQuoteReserve`), else it is 0 (in operations:
-`null`). Test the side you need, not `virtualReserves`.
+they are the curve's total virtual reserves after the row, the ones its
+constant product uses (they already include the real ones). On PumpSwap they
+are an amount added to the real reserve, and the value **before** the trade.
+A PumpSwap trade usually has one side only (pools created by pump.fun: the
+quote side); each side is set when its own flag is (`virtualTokenReserve`,
+`virtualQuoteReserve`), else it is 0 (in operations: `null`). Test the side
+you need, not `virtualReserves`.
+
+What PumpSwap values are (hour 2026-11-07 12h joined to the chain):
+- `quoteRaw`: a buy is the **total paid, fees included**; a sell is the
+  **gross amount before fees** (the seller receives less).
+- `quoteReserve`: the on-chain reserve before the trade `+ quoteRaw` (buy)
+  or `- quoteRaw` (sell): after the trade, **fees ignored**.
+- `virtualQuoteReserve`: the value **before** the trade; may be negative
+  (signed column).
+- The fee split (LP / protocol / creator / buyback) is not given: no exact
+  reserve after a trade can be computed from its row alone.
+
+Effective quote (SOL) reserve = real + virtual, the one that follows
+on-chain. Before a trade: `quoteReserve - quoteRaw` (buy) or `+ quoteRaw`
+(sell) `+ virtualQuoteReserveSigned` (a multi-operation row: minus its whole
+quote flow). After a trade: the "before" value of the pool's next row (exact
+on 98.85 % of trades; unknown for a pool's last trade until another one).
+`quoteReserve + virtualQuoteReserve` mixes two instants (right on 1.2 % of
+trades, off by up to the trade's fees): do not use it. The provider's
+`price` is exactly `(quoteReserve + virtualQuoteReserve) / tokenReserve`
+(normal pools), `quoteReserve / (tokenReserve + virtualTokenReserve)`
+(inverted pools), `virtualQuoteReserve / virtualTokenReserve` (pump.fun
+curve), signed values: a provider price, not the pool's price after the
+trade. The service publishes no computed effective reserve or pool price.
+
+Chain checks (token reads with every side only; other reads, and the first
+row of a pool in the batch, are `chainUnchecked` and `quoteChainUnchecked`;
+so is an inverted-pool row of so many operations that its possible fees make
+more than 256 combinations):
+- `chainBreak` checks the **token** reserve only: the previous row of the
+  pool, minus tokens bought, plus tokens sold (and liquidity) does not give
+  this row's. Inverted pools: the provider's reserve leaves out the token fee
+  of the row's last trade; every possible fee is accepted (a sell's depends on
+  the on-chain instruction, and half the protocol fee stays without a fee
+  recipient). 24 h: 0.095 % of checked rows.
+- `quoteChainBreak` checks the **SOL** side. PumpSwap: the effective reserve
+  before this row differs from the previous row's plus its quote flow by more
+  than that row's possible fees (`quoteRaw * max(poolFeeBps, routeFeeBps) /
+  10000`, rounded up, + 2; plus the row's own fees but its last trade's on a
+  multi-operation row; no fee tolerance on inverted pools, whose SOL side
+  takes no fee). Pump.fun: `quoteReserve` differs from the previous
+  row's plus this row's quote flow. Quote flow: buys and liquidity added
+  `+quoteRaw`, sells and liquidity removed `-quoteRaw`. 24 h: 0.19 % of
+  normal-pool rows (real jumps: `SweepPoolFee`/`BoostBuyAndBurn` the provider
+  does not send, missing rows). `quoteChainUnchecked`: no SOL check (every
+  `chainUnchecked` row, a virtual quote reserve on one side of the pair only,
+  a previous PumpSwap row without fee rate, local exports made before this
+  bit).
 
 ### Event rows (`withEvents`)
 
@@ -772,7 +895,8 @@ const r = await ctx.compute({
   "buy"}}`… with the same `where` describe the same trade (the first buy).
 
 **Flags.** `marketFlags` is `market.flags` of a read (`MarketFlag`), with
-`chainBreak` and `chainUnchecked` as a read without `withOrder` of the
+the chain bits (`chainBreak`, `chainUnchecked`, `quoteChainBreak`,
+`quoteChainUnchecked`) as a read without `withOrder` of the
 token's whole hour sets them (in provider order, whatever the plan's range:
 a read whose window starts within an hour sees each pool's first trade there
 unchecked). `orderFlags` is `order.flags` (`OrderFlag`): `notFinalized`
@@ -840,13 +964,15 @@ counted apart (`computeMs` in `GET measurements`).
   or filter more): a day grouped by `[trader, token]` (4 M groups) does not
   fit. The result's size counts in the history read limit (256 MiB) unless
   written to storage.
-- The calls of one sandbox process (your account's executions there) run one
-  at a time, on a few cores. The wall time of a call, and the time it waits
-  for its turn behind another call, are given back to the 60 s wall limit
-  like history read waits: at most 2 minutes each, at most 14 minutes in all
-  with the read waits. So one call longer than about 3 minutes (2 given back
-  plus the 60 s) stops in `wall_limit` even with service time left: split
-  the range into several calls.
+- Your account runs **one `ctx.compute` call at a time**, on a few cores:
+  calls of executions running at once wait for their turn. The wall time of
+  a call and of its wait for its turn do not count in the 60 s wall limit
+  (given back whole, within the execution's 14 minutes of waits, shared
+  with the history read waits); the call's own limit is its 5 minutes of
+  service time. A wait for the turn that would use up those 14 minutes ends
+  with `compute_limit`, `retryAfterMs` 5000 and a message that says so:
+  start fewer compute calls at once (one call grouped by wallet rather than
+  one execution per wallet, or one execution after another).
 - A call is stopped with its execution (wall time, cancellation). All these
   can be caught.
 - About 3 s of the service's time per day of every token (a whole day of
@@ -943,7 +1069,7 @@ same JSON) and throws `local_data_missing` with the command otherwise.
    "time":{"ms":0,"receivedMs":0},"order":{"slot":0,"ord":"hour:line:op"},"tx":{"id":0,"index":0,"flags":["bySignature"]},
    "prices":{"priceSol":{"value":"…","kind":"provider_reported_unvalidated"}},"usdValue":{"amount":"…","validated":false},
    "market":{"tokenReserveRaw":"…|null","quoteReserveRaw":"…|null","virtualTokenReserveRaw":"…|null","virtualQuoteReserveRaw":"…|null",
-     "reserveConvention":"after_row","poolFeeBps":"…","routeFeeBps":"…","signer":"…"},
+     "virtualTokenReserveSignedRaw":"…|null","virtualQuoteReserveSignedRaw":"-…|null","reserveConvention":"after_row","poolFeeBps":"…","routeFeeBps":"…","signer":"…"},
    "publishSeq":0,"cumulativeQuoteRawAfter":"…|null","sinceCreationComplete":true,"signalEligible":true}
   ```
 

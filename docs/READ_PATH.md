@@ -20,6 +20,7 @@ Chacune a un interrupteur.
 | `TOKEN_HISTORY_READ_AHEAD_INFLIGHT_KB` | 128 | Octets indiqués et pas encore lus au plus, pour tout le processus (Kio). |
 | `TOKEN_HISTORY_READ_AHEAD_ASSUMED_MBPS` | 100 | Débit du disque supposé (Mo/s), quand la fin d'une indication ne peut pas se voir. |
 | `TOKEN_HISTORY_WALLET_DAYS` | on | `off` : un wallet ouvre chaque heure de la fenêtre, comme avant (l'index par jour n'est pas lu). |
+| `TOKEN_HISTORY_DERIVED_READS` | on | `off` : les lectures `ctx.data` avec `columns` rapides, `volumeSearch` et `tokenTotals` n'utilisent ni les colonnes pré-décodées (`derived/<heure>/cols.t2`) ni les résumés d'heure (`summary.t2`) : index et blocs seulement, comme avant (mêmes résultats). Lu aussi par token-api. |
 | `TOKEN_HISTORY_BUILD_WALLET_DAYS` | on | Collecteur (`history2 materialize`) : `off` : il ne construit plus les index par jour (ceux déjà là restent lus tant qu'ils sont à jour). |
 | `FUNRUN_BATCH_READS` | off | `on` (ou `1`, `true`) : lectures en lot dans le sandbox (section 5) ; aussi `SandboxConfig::batch_reads`. Lu aussi par le lanceur local du SDK. |
 

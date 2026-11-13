@@ -218,6 +218,9 @@ fn status(dir: &Path, args: &[String]) -> Result<()> {
                 corrupt += 1;
                 u.to_string()
             }
+            // Not a fault of the file (an I/O error now): neither counted
+            // corrupt nor rebuilt.
+            Err(u @ Unusable::Unreadable(_)) => u.to_string(),
         };
         if verbose {
             println!("{}", json!({"hour": name, "state": state}));

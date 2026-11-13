@@ -463,6 +463,40 @@ fn market_columns_only_when_asked() {
 }
 
 #[test]
+fn signed_virtual_reserves_only_when_named() {
+    let mut fake = sandbox(&format!(
+        r#"read: async (ctx) => {{
+            const w = {w};
+            const out = [];
+            for await (const b of ctx.data.tokenTrades("{MINT}", {{ ...w, withMarket: true, columns: ["line"] }}))
+                out.push({{ signed: b.market.virtualQuoteReserveSigned === undefined, plain: b.market.virtualQuoteReserve.constructor.name }});
+            for await (const b of ctx.data.tokenTrades("{MINT}", {{ ...w, withMarket: true, columns: ["line", "market.virtualQuoteReserveSigned"] }})) {{
+                const m = b.market;
+                out.push({{
+                    kind: m.virtualQuoteReserveSigned.constructor.name, first: String(m.virtualQuoteReserveSigned[0]),
+                    token: m.virtualTokenReserveSigned === undefined, flags: m.flags[0],
+                    len: m.virtualQuoteReserveSigned.length === b.length,
+                }});
+            }}
+            return out;
+        }}"#,
+        w = window(4)
+    ));
+    let ran = fake.run("p", "read", json!({}));
+    let out = ran.ok().as_array().unwrap();
+    assert!(
+        out[..3]
+            .iter()
+            .all(|b| b["signed"] == true && b["plain"] == "BigUint64Array"),
+        "{out:?}"
+    );
+    assert_eq!(out[3]["kind"], "BigInt64Array");
+    assert_eq!(out[3]["first"], "30000000000");
+    assert_eq!(out[3]["token"], true, "only the column named");
+    assert_eq!(out[3]["len"], true);
+}
+
+#[test]
 fn partial_hours_need_allow_partial() {
     let since = H0 * 3_600_000;
     let mut fake = sandbox(&format!(

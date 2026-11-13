@@ -1583,7 +1583,7 @@ pub fn sweep_hours(dir: &Path, db: &Connection) -> Result<Swept> {
     }
     // `derived/<hour>/` (written by thp2-derived, which runs beside: only
     // once stale): the directories of hours gone, and a build left over
-    // (`cols.build.t2` of a fill stopped while writing).
+    // (`cols.build.t2` or `summary.t2.building` of a fill stopped while writing).
     if let Ok(rd) = fs::read_dir(dir.join(token_history::thp2::DERIVED_DIR)) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().into_owned();
@@ -1596,9 +1596,14 @@ pub fn sweep_hours(dir: &Path, db: &Connection) -> Result<Swept> {
                 }
                 continue;
             }
-            let building = e.path().join(token_history::thp2::DERIVED_BUILDING);
-            if age_ms(&building) >= STALE_AFTER_MS && fs::remove_file(&building).is_ok() {
-                out.files += 1;
+            for b in [
+                token_history::thp2::DERIVED_BUILDING,
+                token_history::derived_summary::BUILDING,
+            ] {
+                let building = e.path().join(b);
+                if age_ms(&building) >= STALE_AFTER_MS && fs::remove_file(&building).is_ok() {
+                    out.files += 1;
+                }
             }
         }
     }

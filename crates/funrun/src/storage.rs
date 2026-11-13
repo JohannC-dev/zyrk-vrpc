@@ -2971,7 +2971,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = open(dir.path(), |o| {
             o.short.quota_bytes = 100;
-            o.short.ttl_ms = Some(50);
+            // Long enough that a loaded machine still writes the 4 objects
+            // and the refused fifth before the first expires.
+            o.short.ttl_ms = Some(1_000);
         });
         let a = StorageArea::Short;
         for k in ["a", "b", "c", "d"] {
@@ -2981,7 +2983,7 @@ mod tests {
             code(put(&s, "acc", a, "e", &[0; 24]).unwrap_err()),
             "quota_exceeded"
         );
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(Duration::from_millis(1_100));
         // No sweep ran: the write drops the expired objects (to `deleting`,
         // their files still there) and passes.
         put(&s, "acc", a, "e", &[0; 24]).unwrap();

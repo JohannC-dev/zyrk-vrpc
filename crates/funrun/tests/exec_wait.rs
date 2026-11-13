@@ -135,8 +135,10 @@ fn set(h: &Harness, account: &str, id: &str, change: impl FnOnce(&mut Job)) {
     .unwrap();
 }
 
+/// Up to 10 s: 2000 waiters register in well under a second, except on a
+/// loaded CI runner (1892 of 2000 after 2.5 s seen).
 async fn until_held(h: &Harness, n: usize) {
-    for _ in 0..500 {
+    for _ in 0..2000 {
         if h.db.watchers().held() == n {
             return;
         }

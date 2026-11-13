@@ -1405,6 +1405,10 @@ impl<'a> Flat<'a> {
     /// `row::raw_units`, in `i64` when exact.
     #[inline]
     pub(crate) fn raw_units(&self, v: Val, decimals: u8, w: &Words) -> W<Option<i64>> {
+        Ok(self.signed_raw_units(v, decimals, w)?.filter(|r| *r >= 0))
+    }
+    /// `row::signed_raw_units`.
+    pub(crate) fn signed_raw_units(&self, v: Val, decimals: u8, w: &Words) -> W<Option<i64>> {
         if let Val::Dec(n, s) = v
             && s <= 30
         {
@@ -1412,13 +1416,11 @@ impl<'a> Flat<'a> {
             // Same result as in i128: a product or quotient beyond i64 is
             // rejected there too.
             if s <= d && d - s <= 18 {
-                let r = n.checked_mul(10i64.pow(d - s));
-                return Ok(r.filter(|r| *r >= 0));
+                return Ok(n.checked_mul(10i64.pow(d - s)));
             }
             if s > d && s - d <= 18 {
                 let p = 10i64.pow(s - d);
-                let r = n / p;
-                return Ok((n % p == 0 && r >= 0).then_some(r));
+                return Ok((n % p == 0).then_some(n / p));
             }
         }
         let Some((n, scale)) = self.dec(v, w)? else {
@@ -1432,7 +1434,7 @@ impl<'a> Flat<'a> {
                 .checked_pow(scale - d)
                 .and_then(|p| (n % p == 0).then(|| n / p))
         };
-        Ok(r.filter(|r| *r >= 0).and_then(|r| i64::try_from(r).ok()))
+        Ok(r.and_then(|r| i64::try_from(r).ok()))
     }
     /// `row::mul_micro`, with the rounding sum wrapped as release builds of
     /// `row::mul_micro` wrap it (a product near `i128::MAX`), instead of
@@ -1847,7 +1849,9 @@ pub fn batch_difference(
                     signer,
                     priority_fee_raw,
                     flags,
-                    event
+                    event,
+                    virtual_token_reserve_signed,
+                    virtual_quote_reserve_signed
                 ],
                 [pool_fee_bps, route_fee_bps, holder_rewards_bps]
             );
@@ -2549,6 +2553,7 @@ mod tests {
             events: false,
             order: false,
             tx: false,
+            signed_virtual: false,
         };
         let mut scan = Scan::new(&t);
         let ext = HashMap::new();

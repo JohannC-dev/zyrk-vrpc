@@ -87,6 +87,7 @@ fn main() -> Result<()> {
                     with_events: false,
                     with_order: false,
                     with_tx: false,
+                    columns: None,
                 };
                 let t = Instant::now();
                 let mut out = Vec::new();
