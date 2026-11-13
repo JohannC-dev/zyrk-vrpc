@@ -4,7 +4,8 @@
 mod support;
 use anyhow::Result;
 use funrun_proto::columns::{
-    HistoryReader, HourBatch, ReadRequest, SIDE_EVENT, Scope, SideFilter, market_flags as mf,
+    HistoryReader, HourBatch, ReadRequest, SIDE_EVENT, Scope, SideFilter, column,
+    market_flags as mf,
 };
 use history_columns::{ColumnsReader, Live};
 use serde_json::{Value, json};
@@ -90,6 +91,8 @@ fn hour_rows(hour: i64) -> Vec<Value> {
         let t = format!("{}.{:06}", tokens / 1_000_000, tokens % 1_000_000);
         let vt = tokens + 279_900_000_000_000;
         let vt = format!("{}.{:06}", vt / 1_000_000, vt % 1_000_000);
+        // The curve's quote reserve grows by each buy's quote amount.
+        let q = format!("0.{:09}", 197_530_863 + 1_000_000 * (i + 1));
         v.push(row(
             hour,
             2 + i,
@@ -97,7 +100,7 @@ fn hour_rows(hour: i64) -> Vec<Value> {
             "pump",
             &curve(),
             &[("buy", &b, "1000.0", "0.001")],
-            (&t, "1.0"),
+            (&t, &q),
             json!({"vTokensInBondingCurve": n(&vt), "vQuoteInBondingCurve": n("31.0")}),
         ));
     }
@@ -298,12 +301,17 @@ fn market_columns_give_the_pool_state_after_each_row() -> Result<()> {
                 | mf::CREATOR_INITIAL_BUY
                 | mf::MAYHEM
                 | mf::CHAIN_UNCHECKED
+                | mf::QUOTE_CHAIN_UNCHECKED
         );
-        // The bot's buys chain with the row before.
+        // The bot's buys chain with the row before, on both sides.
         for line in 2..26 {
             let f = of(hour, l(line))["flags"].as_u64().unwrap() as u16;
             assert_eq!(
-                f & (mf::CHAIN_BREAK | mf::CHAIN_UNCHECKED | mf::CREATOR_INITIAL_BUY),
+                f & (mf::CHAIN_BREAK
+                    | mf::CHAIN_UNCHECKED
+                    | mf::CREATOR_INITIAL_BUY
+                    | mf::QUOTE_CHAIN_BREAK
+                    | mf::QUOTE_CHAIN_UNCHECKED),
                 0,
                 "{hour} {line}"
             );
@@ -348,6 +356,15 @@ fn market_columns_give_the_pool_state_after_each_row() -> Result<()> {
         assert_eq!(
             of(hour, l(53))["flags"].as_u64().unwrap() as u16 & mf::CHAIN_BREAK,
             mf::CHAIN_BREAK
+        );
+        // The quote side: the effective reserve before the buy (85.59 − 0.4
+        // + 17.5) is the add's (85.19 − 0.2 + 17.5) plus its 0.2; the sell's
+        // (85.0 + 0.004 + 17.5) misses 0.586 SOL, far beyond its fees.
+        let quote = mf::QUOTE_CHAIN_BREAK | mf::QUOTE_CHAIN_UNCHECKED;
+        assert_eq!(of(hour, l(52))["flags"].as_u64().unwrap() as u16 & quote, 0);
+        assert_eq!(
+            of(hour, l(53))["flags"].as_u64().unwrap() as u16 & quote,
+            mf::QUOTE_CHAIN_BREAK
         );
     }
 
@@ -428,7 +445,12 @@ fn market_columns_give_the_pool_state_after_each_row() -> Result<()> {
     let strip = |v: &Value| {
         let mut v = v.clone();
         v["flags"] = (v["flags"].as_u64().unwrap()
-            & !u64::from(mf::CHAIN_BREAK | mf::CHAIN_UNCHECKED))
+            & !u64::from(
+                mf::CHAIN_BREAK
+                    | mf::CHAIN_UNCHECKED
+                    | mf::QUOTE_CHAIN_BREAK
+                    | mf::QUOTE_CHAIN_UNCHECKED,
+            ))
         .into();
         v
     };
@@ -439,11 +461,10 @@ fn market_columns_give_the_pool_state_after_each_row() -> Result<()> {
         .collect();
     let theirs: Vec<Value> = market_rows(&wallet).iter().map(strip).collect();
     assert_eq!(theirs, mine);
-    assert!(
-        market_rows(&wallet)
-            .iter()
-            .all(|r| r["flags"].as_u64().unwrap() as u16 & mf::CHAIN_UNCHECKED != 0)
-    );
+    assert!(market_rows(&wallet).iter().all(|r| {
+        let f = r["flags"].as_u64().unwrap() as u16;
+        f & mf::CHAIN_UNCHECKED != 0 && f & mf::QUOTE_CHAIN_UNCHECKED != 0
+    }));
     // Same through the block scan of the hour.
     std::fs::remove_file(
         dir.join("hours")
@@ -733,13 +754,14 @@ fn inverted_pools_chain_with_their_token_fees_and_fee_rows_are_events() -> Resul
 
 /// PumpSwap rows carry one virtual side, both or none: each side is kept on
 /// its own, as the live and HTTP operations give it (`ops::row_market`), a
-/// negative one absent.
+/// negative one absent from the unsigned columns and kept with its sign in
+/// the signed ones (only sent when named in `columns`).
 #[test]
 fn pumpswap_virtual_reserves_keep_each_side() -> Result<()> {
     let b = bot();
     let pool = address("amm", 10);
     let m = address("mint", 10);
-    let cases: [(u64, Value, Option<u64>, Option<u64>); 5] = [
+    let cases: [(u64, Value, Option<u64>, Option<u64>); 6] = [
         (
             70,
             json!({"virtualQuoteInPool": n("17.58277295")}),
@@ -760,6 +782,22 @@ fn pumpswap_virtual_reserves_keep_each_side() -> Result<()> {
             Some(1_000_000_000),
         ),
         (74, json!({"virtualTokensInPool": 0}), Some(0), None),
+        // Fees parked in the pool's SOL vault (research/pumpswap-chain).
+        (
+            75,
+            json!({"virtualQuoteInPool": n("-0.154247351")}),
+            None,
+            None,
+        ),
+    ];
+    // The provider's values with their sign, `0` when absent.
+    let signed: [(u64, i64, i64); 6] = [
+        (70, 0, 17_582_772_950),
+        (71, 12_500_000, 3_000_000_000),
+        (72, 0, 0),
+        (73, -5_000_000, 1_000_000_000),
+        (74, 0, 0),
+        (75, 0, -154_247_351),
     ];
     let rows: Vec<Value> = cases
         .iter()
@@ -783,7 +821,35 @@ fn pumpswap_virtual_reserves_keep_each_side() -> Result<()> {
     let hours: BTreeMap<i64, Vec<Value>> = [(H0, rows.clone())].into();
     let built = build(&hours, 7, 64)?;
     let reader = ColumnsReader::open(built.dir.path(), Live::Off)?;
-    let got = market_rows(&read(&reader, req(Scope::Token(m), true, false)));
+    let plain = read(&reader, req(Scope::Token(m.clone()), true, false));
+    let got = market_rows(&plain);
+    // Not asked for: not filled, not sent.
+    for mk in plain.iter().filter_map(|b| b.market.as_ref()) {
+        assert!(mk.virtual_token_reserve_signed.is_empty());
+        assert!(mk.virtual_quote_reserve_signed.is_empty());
+    }
+    // Named in `columns`: with every market column of `with_market`.
+    let mut r = req(Scope::Token(m), true, false);
+    r.columns = Some(column::LINE | column::MARKET_SIGNED);
+    let named = read(&reader, r);
+    let mut seen = 0;
+    for b in &named {
+        assert!(b.consistent());
+        let Some(mk) = b.market.as_ref() else {
+            continue;
+        };
+        for i in 0..b.len {
+            let &(_, t, q) = signed.iter().find(|s| s.0 == u64::from(b.line[i])).unwrap();
+            assert_eq!(mk.virtual_token_reserve_signed[i], t, "line {}", b.line[i]);
+            assert_eq!(mk.virtual_quote_reserve_signed[i], q, "line {}", b.line[i]);
+            // Same flags and unsigned values as without them.
+            let r = got.iter().find(|r| r["line"] == b.line[i]).unwrap();
+            assert_eq!(r["flags"], mk.flags[i]);
+            assert_eq!(r["vQuote"], mk.virtual_quote_reserve[i]);
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, signed.len());
     let v = mf::VIRTUAL_RESERVES | mf::VIRTUAL_TOKEN_RESERVE | mf::VIRTUAL_QUOTE_RESERVE;
     for ((line, _, token, quote), provider) in cases.iter().zip(&rows) {
         let r = got.iter().find(|r| r["line"] == *line).unwrap();
@@ -820,6 +886,110 @@ fn pumpswap_virtual_reserves_keep_each_side() -> Result<()> {
             side(mf::VIRTUAL_QUOTE_RESERVE, "vQuote"),
             "line {line}"
         );
+        // The signed values: present when given, negative ones included.
+        let &(_, t, q) = signed.iter().find(|s| s.0 == *line).unwrap();
+        let given = |k: &str, v: i64| -> Value {
+            if provider.get(k).is_some() {
+                v.to_string().into()
+            } else {
+                Value::Null
+            }
+        };
+        assert_eq!(
+            live["virtualTokenReserveSignedRaw"],
+            given("virtualTokensInPool", t),
+            "line {line}"
+        );
+        assert_eq!(
+            live["virtualQuoteReserveSignedRaw"],
+            given("virtualQuoteInPool", q),
+            "line {line}"
+        );
+    }
+    Ok(())
+}
+
+/// A real sequence of an inverted PumpSwap pool (pool `D3kW6XcE…`, mint
+/// `5QrY7AtzW…`, 2026-11-07 12h, slots 466510728 to 466510736): a buy, then
+/// two rows of a buy and a sell each. The provider's token reserve after a
+/// multi-operation row leaves out the token fee of its last trade only;
+/// `CHAIN_BREAK` flagged both rows before. The sells are on-chain `buy`
+/// (amount before fees, the LP fee stays).
+#[test]
+fn multi_operation_rows_of_inverted_pools_chain() -> Result<()> {
+    let b = bot();
+    let pool = address("amm", 11);
+    let m = address("mint", 11);
+    let extra = json!({"mint": m, "poolCreatedBy": "custom", "poolFeeRate": n("0.003"),
+        "solRouteFeeRate": n("0.003"), "virtualTokensInPool": n("-1.5")});
+    let tok = |r: u64| format!("{}.{:06}", r / 1_000_000, r % 1_000_000);
+    let sol = |r: u64| format!("{}.{:09}", r / 1_000_000_000, r % 1_000_000_000);
+    let rows = vec![
+        row(
+            H0,
+            80,
+            "buy",
+            "pump-amm",
+            &pool,
+            &[("buy", &b, &tok(2_313_715_623_095), &sol(1_187_110_519))],
+            (&tok(185_902_090_686_026), &sol(96_568_895_975)),
+            extra.clone(),
+        ),
+        row(
+            H0,
+            81,
+            "buy",
+            "pump-amm",
+            &pool,
+            &[
+                ("buy", &b, &tok(9_397_304_660_155), &sol(5_141_263_412)),
+                ("sell", &b, &tok(9_195_023_329_107), &sol(5_021_120_323)),
+            ],
+            (&tok(185_729_086_905_687), &sol(96_689_039_064)),
+            extra.clone(),
+        ),
+        row(
+            H0,
+            82,
+            "buy",
+            "pump-amm",
+            &pool,
+            &[
+                ("buy", &b, &tok(7_498_863_526_259), &sol(4_068_202_031)),
+                ("sell", &b, &tok(7_402_644_325_182), &sol(4_006_138_961)),
+            ],
+            (&tok(185_647_031_103_042), &sol(96_751_102_134)),
+            extra,
+        ),
+    ];
+    let hours: BTreeMap<i64, Vec<Value>> = [(H0, rows)].into();
+    let built = build(&hours, 7, 64)?;
+    let reader = ColumnsReader::open(built.dir.path(), Live::Off)?;
+    let got = market_rows(&read(&reader, req(Scope::Token(m), true, false)));
+    let flags = |line: u64| -> Vec<u16> {
+        got.iter()
+            .filter(|r| r["line"] == line)
+            .map(|r| r["flags"].as_u64().unwrap() as u16)
+            .collect()
+    };
+    let token = mf::CHAIN_BREAK | mf::CHAIN_UNCHECKED;
+    let quote = mf::QUOTE_CHAIN_BREAK | mf::QUOTE_CHAIN_UNCHECKED;
+    assert_eq!(
+        flags(80)[0] & (token | quote),
+        mf::CHAIN_UNCHECKED | mf::QUOTE_CHAIN_UNCHECKED,
+        "first of the pool"
+    );
+    for line in [81, 82] {
+        let f = flags(line);
+        assert_eq!(f.len(), 2);
+        for f in f {
+            assert_eq!(
+                f & (mf::INVERTED_POOL | mf::MULTI_OP_ROW),
+                mf::INVERTED_POOL | mf::MULTI_OP_ROW
+            );
+            // The SOL side of inverted pools takes no fee: it chains too.
+            assert_eq!(f & (token | quote), 0, "line {line}");
+        }
     }
     Ok(())
 }

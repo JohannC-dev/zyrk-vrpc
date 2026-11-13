@@ -495,9 +495,11 @@ pub fn batch_bytes(b: &HourBatch) -> u64 {
     let market = match (&b.market, b.columns) {
         (None, _) => 0,
         (Some(_), None) => funrun_proto::columns::MarketColumns::ROW_BYTES,
-        (Some(_), Some(mask)) => {
-            funrun_proto::columns::column::row_bytes(mask & funrun_proto::columns::column::MARKET)
-        }
+        // The signed reserves count only in reads that name them.
+        (Some(_), Some(mask)) => funrun_proto::columns::column::row_bytes(
+            mask & (funrun_proto::columns::column::MARKET
+                | funrun_proto::columns::column::MARKET_SIGNED),
+        ),
     };
     let order = b
         .order
@@ -706,6 +708,20 @@ fn batch_object<'s>(
         if has("market.event") {
             let v = column!(scope, budget, m.event, Uint8Array)?;
             mput(scope, "event", v.into());
+        }
+        // Only when named in `columns` (not part of `withMarket`).
+        let named = |name: &str| {
+            mask.is_some_and(|m| {
+                funrun_proto::columns::column::of(name).is_some_and(|bit| m & bit != 0)
+            })
+        };
+        if named("market.virtualTokenReserveSigned") {
+            let v = column!(scope, budget, m.virtual_token_reserve_signed, BigInt64Array)?;
+            mput(scope, "virtualTokenReserveSigned", v.into());
+        }
+        if named("market.virtualQuoteReserveSigned") {
+            let v = column!(scope, budget, m.virtual_quote_reserve_signed, BigInt64Array)?;
+            mput(scope, "virtualQuoteReserveSigned", v.into());
         }
         put(scope, "market", market.into());
     }

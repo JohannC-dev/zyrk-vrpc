@@ -59,6 +59,11 @@ pub fn row_market(row: &Value, protocol: &str, dec_t: u8, dec_q: u8) -> Value {
             .and_then(|v| raw_units(v, d))
             .map(|n| n.to_string())
     };
+    let signed = |k: &str, d: u8| {
+        row.get(k)
+            .and_then(|v| signed_raw_units(v, d))
+            .map(|n| n.to_string())
+    };
     let bps = |k: &str| {
         row.get(k)
             .and_then(dec)
@@ -78,6 +83,9 @@ pub fn row_market(row: &Value, protocol: &str, dec_t: u8, dec_q: u8) -> Value {
         "quoteReserveRaw": raw("quoteInPool", dec_q),
         "virtualTokenReserveRaw": raw(vt, dec_t),
         "virtualQuoteReserveRaw": raw(vq, dec_q),
+        // With their sign: PumpSwap sends negative ones, absent above.
+        "virtualTokenReserveSignedRaw": signed(vt, dec_t),
+        "virtualQuoteReserveSignedRaw": signed(vq, dec_q),
         "reserveConvention": "after_row",
         "poolFeeBps": bps("poolFeeRate"),
         "routeFeeBps": bps("solRouteFeeRate"),
@@ -106,8 +114,13 @@ fn num_text(v: Option<&Value>) -> Option<String> {
 }
 
 /// Montant décimal exact -> unités brutes entières à `decimals`, refusé si
-/// la conversion n'est pas exacte ou ne tient pas sur i64.
+/// la conversion n'est pas exacte, est négative ou ne tient pas sur i64.
 pub fn raw_units(v: &Value, decimals: u8) -> Option<i64> {
+    signed_raw_units(v, decimals).filter(|r| *r >= 0)
+}
+
+/// [`raw_units`], valeurs négatives comprises (réserves virtuelles PumpSwap).
+pub fn signed_raw_units(v: &Value, decimals: u8) -> Option<i64> {
     let (n, scale) = dec(v)?;
     let d = decimals as u32;
     let r = if scale <= d {
@@ -119,9 +132,6 @@ pub fn raw_units(v: &Value, decimals: u8) -> Option<i64> {
         }
         n / p
     };
-    if r < 0 {
-        return None;
-    }
     i64::try_from(r).ok()
 }
 

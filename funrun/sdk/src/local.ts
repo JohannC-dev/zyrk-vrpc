@@ -2064,7 +2064,7 @@ function loadContext(
 ): Guest {
   const context = vm.createContext({});
   const realm = vm.runInContext(
-    "({ Uint8Array, Uint16Array, Uint32Array, Int32Array, BigUint64Array, Float64Array, Array, Object, Error, Promise, JSON })",
+    "({ Uint8Array, Uint16Array, Uint32Array, Int32Array, BigUint64Array, BigInt64Array, Float64Array, Array, Object, Error, Promise, JSON })",
     context,
   ) as GuestRealm;
   let mode: "load" | "run" = "load";

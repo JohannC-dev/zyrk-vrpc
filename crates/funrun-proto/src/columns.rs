@@ -66,7 +66,9 @@ impl ReadRequest {
     pub fn reads_market(&self) -> bool {
         self.with_market
             || self.with_events
-            || self.columns.is_some_and(|m| m & column::MARKET != 0)
+            || self
+                .columns
+                .is_some_and(|m| m & (column::MARKET | column::MARKET_SIGNED) != 0)
     }
     /// The columns of the batch answered ([`HourBatch::select`]): those of
     /// `columns`, and every market one with `with_market`.
@@ -130,6 +132,16 @@ pub mod column {
         ("market.priorityFeeRaw", M_PRIORITY_FEE_RAW, 8),
         ("market.flags", M_FLAGS, 2),
         ("market.event", M_EVENT, 1),
+        (
+            "market.virtualTokenReserveSigned",
+            M_VIRTUAL_TOKEN_RESERVE_SIGNED,
+            8,
+        ),
+        (
+            "market.virtualQuoteReserveSigned",
+            M_VIRTUAL_QUOTE_RESERVE_SIGNED,
+            8,
+        ),
     ];
     pub const LINE: u64 = 1 << 0;
     pub const OP: u64 = 1 << 1;
@@ -165,11 +177,20 @@ pub mod column {
     pub const M_PRIORITY_FEE_RAW: u64 = 1 << 31;
     pub const M_FLAGS: u64 = 1 << 32;
     pub const M_EVENT: u64 = 1 << 33;
+    /// The virtual reserves with their sign: only sent when named in
+    /// `columns` (in no `with_*` group, not in [`EVERY`]).
+    pub const M_VIRTUAL_TOKEN_RESERVE_SIGNED: u64 = 1 << 34;
+    pub const M_VIRTUAL_QUOTE_RESERVE_SIGNED: u64 = 1 << 35;
     /// Every top-level column.
     pub const BASE: u64 = (1 << 22) - 1;
-    /// Every column of `market`.
+    /// Every column of `market` a read without `columns` gets (`with_market`).
     pub const MARKET: u64 = ((1 << 34) - 1) & !BASE;
+    /// The `market` columns sent only when named in `columns`.
+    pub const MARKET_SIGNED: u64 = M_VIRTUAL_TOKEN_RESERVE_SIGNED | M_VIRTUAL_QUOTE_RESERVE_SIGNED;
+    /// Every column a read without `columns` gets.
     pub const EVERY: u64 = BASE | MARKET;
+    /// Every column a read can name.
+    pub const NAMED: u64 = EVERY | MARKET_SIGNED;
     /// The columns pre-decoded files hold (the price is not one of them:
     /// `quoteAmount / tokenAmount` is the execution price).
     pub const FAST: u64 = LINE
@@ -311,7 +332,8 @@ pub mod market_flags {
     /// are the state after the whole row, not after this operation.
     pub const MULTI_OP_ROW: u16 = 4;
     /// The previous trade of this pool in the batch, with this trade's
-    /// amounts, does not give this trade's reserves (token reads only).
+    /// amounts, does not give this trade's **token** reserve (token reads
+    /// only; the quote reserve is [`QUOTE_CHAIN_BREAK`]'s).
     pub const CHAIN_BREAK: u16 = 8;
     /// No earlier trade of this pool in the batch to check against (first of
     /// the pool in the hour, or a wallet read).
@@ -340,6 +362,20 @@ pub mod market_flags {
     pub const VIRTUAL_TOKEN_RESERVE: u16 = 1024;
     /// `virtual_quote_reserve` is set, whether or not the token side is.
     pub const VIRTUAL_QUOTE_RESERVE: u16 = 2048;
+    /// The quote (SOL) reserve does not follow from the previous row of the
+    /// pool in the batch (token reads with every side, as [`CHAIN_BREAK`]).
+    /// PumpSwap: the effective quote reserve before the row
+    /// (`quote_reserve` ∓ the row's quote flow + its signed
+    /// `virtualQuoteInPool`, which is the value before the trade) differs
+    /// from the previous row's plus that row's quote flow by more than that
+    /// row's possible fees (`quote_raw × max(pool fee, route fee)`, rounded
+    /// up, + 2). Pump.fun curve: `quote_reserve` differs from the previous
+    /// row's plus this row's quote flow.
+    pub const QUOTE_CHAIN_BREAK: u16 = 4096;
+    /// No quote reserve check: every row with [`CHAIN_UNCHECKED`], and rows
+    /// whose virtual quote reserve is given on one side of the pair only, or
+    /// after a PumpSwap row without fee rate.
+    pub const QUOTE_CHAIN_UNCHECKED: u16 = 8192;
 
     /// [`super::MarketColumns::event`] values: a trade, or a pool event.
     pub const EVENT_NONE: u8 = 0;
@@ -442,6 +478,15 @@ pub struct MarketColumns {
     pub flags: Vec<u16>,
     /// `market_flags::EVENT_*`: 0 for a trade.
     pub event: Vec<u8>,
+    /// The provider's virtual reserves with their sign, `0` when absent:
+    /// PumpSwap sends negative ones (`virtual_*_reserve` then holds `0` and
+    /// its flag bit is unset). A side is set when its flag bit is, or when
+    /// it is negative. Only filled when named in `ReadRequest::columns`
+    /// ([`column::MARKET_SIGNED`]), empty otherwise.
+    #[serde(default)]
+    pub virtual_token_reserve_signed: Vec<i64>,
+    #[serde(default)]
+    pub virtual_quote_reserve_signed: Vec<i64>,
 }
 
 impl MarketColumns {
@@ -459,9 +504,11 @@ impl MarketColumns {
             priority_fee_raw: Vec::with_capacity(n),
             flags: Vec::with_capacity(n),
             event: Vec::with_capacity(n),
+            virtual_token_reserve_signed: Vec::new(),
+            virtual_quote_reserve_signed: Vec::new(),
         }
     }
-    fn lens(&self) -> [usize; 12] {
+    fn lens(&self) -> [usize; 14] {
         [
             self.token_reserve.len(),
             self.quote_reserve.len(),
@@ -475,6 +522,8 @@ impl MarketColumns {
             self.priority_fee_raw.len(),
             self.flags.len(),
             self.event.len(),
+            self.virtual_token_reserve_signed.len(),
+            self.virtual_quote_reserve_signed.len(),
         ]
     }
     pub fn shrink(&mut self) {
@@ -490,8 +539,10 @@ impl MarketColumns {
         self.priority_fee_raw.shrink_to_fit();
         self.flags.shrink_to_fit();
         self.event.shrink_to_fit();
+        self.virtual_token_reserve_signed.shrink_to_fit();
+        self.virtual_quote_reserve_signed.shrink_to_fit();
     }
-    /// Bytes per trade sent to the guest.
+    /// Bytes per trade sent to the guest (without [`column::MARKET_SIGNED`]).
     pub const ROW_BYTES: usize = 4 * 8 + 3 * 8 + 2 * 4 + 8 + 2 + 1;
 }
 
@@ -673,13 +724,18 @@ impl HourBatch {
             .all(|(i, &l)| l == want(1 << i));
         let market = match &self.market {
             // Without `columns`, a market is whole when present.
-            None => self.columns.is_none() || mask & column::MARKET == 0,
+            None => self.columns.is_none() || mask & (column::MARKET | column::MARKET_SIGNED) == 0,
             Some(m) => {
-                (self.columns.is_none() || mask & column::MARKET != 0)
-                    && m.lens()
-                        .iter()
-                        .enumerate()
-                        .all(|(i, &l)| l == want(1 << (22 + i)))
+                (self.columns.is_none() || mask & (column::MARKET | column::MARKET_SIGNED) != 0)
+                    && m.lens().iter().enumerate().all(|(i, &l)| {
+                        let bit = 1 << (22 + i);
+                        // Before `select`, the signed reserves are filled
+                        // or not, as the read named them.
+                        l == want(bit)
+                            || (self.columns.is_none()
+                                && bit & column::MARKET_SIGNED != 0
+                                && l == n)
+                    })
             }
         };
         base && market
@@ -715,7 +771,7 @@ impl HourBatch {
     /// beyond `mask`: a read with `columns` does not depend on where it was
     /// served from. `signatures`, `order` and `tx` are kept as they are.
     pub fn select(mut self, mask: u64) -> HourBatch {
-        let mask = mask & column::EVERY;
+        let mask = mask & column::NAMED;
         let n = self.len;
         let old = std::mem::take(&mut self.addresses);
         let mut new_of: Vec<u32> = vec![u32::MAX; old.len()];
@@ -734,10 +790,11 @@ impl HourBatch {
         let has = |bit: u64| mask & bit != 0;
         // An empty batch has the market columns asked for, empty, as any
         // other (a reader leaves them out when it has no trade).
-        if n == 0 && self.market.is_none() && mask & column::MARKET != 0 {
+        let any_market = column::MARKET | column::MARKET_SIGNED;
+        if n == 0 && self.market.is_none() && mask & any_market != 0 {
             self.market = Some(MarketColumns::default());
         }
-        let market_cols = self.market.is_some() && mask & column::MARKET != 0;
+        let market_cols = self.market.is_some() && mask & any_market != 0;
         for i in 0..n {
             if has(column::MINT) {
                 self.mint[i] = map(self.mint[i] as i64) as u32;
@@ -781,10 +838,12 @@ impl HourBatch {
                 M_VIRTUAL_QUOTE_RESERVE => virtual_quote_reserve, M_POOL_FEE_BPS => pool_fee_bps,
                 M_ROUTE_FEE_BPS => route_fee_bps, M_HOLDER_REWARDS_BPS => holder_rewards_bps,
                 M_CREATOR_FEE_RECIPIENT => creator_fee_recipient, M_SIGNER => signer,
-                M_PRIORITY_FEE_RAW => priority_fee_raw, M_FLAGS => flags, M_EVENT => event);
+                M_PRIORITY_FEE_RAW => priority_fee_raw, M_FLAGS => flags, M_EVENT => event,
+                M_VIRTUAL_TOKEN_RESERVE_SIGNED => virtual_token_reserve_signed,
+                M_VIRTUAL_QUOTE_RESERVE_SIGNED => virtual_quote_reserve_signed);
         } else {
             self.market = None;
-            mask &= !column::MARKET;
+            mask &= !any_market;
         }
         self.columns = Some(mask);
         self.shrink();

@@ -519,18 +519,74 @@ virtualReserves 2 (both virtual sides), multiOpRow 4, chainBreak 8,
 chainUnchecked 16, creatorInitialBuy 32, cashback 64, mayhem 128,
 feeWithoutToken 256, invertedPool 512: PumpSwap pool inverted on-chain, fees
 in tokens, a buy receives 0.30 % less than tokenRaw, virtualTokenReserve
-1024, virtualQuoteReserve 2048), `event` (`MarketEvent`, 0 for a trade).
-Without `withMarket` none of these is read or sent.
+1024, virtualQuoteReserve 2048, quoteChainBreak 4096, quoteChainUnchecked
+8192), `event` (`MarketEvent`, 0 for a trade). Without `withMarket` none of
+these is read or sent.
+
+Signed virtual reserves: `virtualTokenReserveSigned`/`virtualQuoteReserveSigned`
+(BigInt64, `0n` when absent) hold the provider's value **with its sign**.
+They are sent only when named in `columns` (e.g. `{withMarket: true,
+columns: ["side", "quoteRaw", "market.virtualQuoteReserveSigned"]}`; remember
+`columns` also limits the base columns), never by `withMarket` alone. PumpSwap
+sends negative virtual reserves (fees parked in the SOL vault: 342 752 trades
+in 24 h; `virtualTokensInPool` on most inverted-pool trades: 4.9 M): the
+unsigned columns keep them absent (`0`, flag unset) as before. A signed side
+is set when its flag is set (same value) or when it is negative. Operations
+(deliveries) carry `virtualTokenReserveSignedRaw`/`virtualQuoteReserveSignedRaw`
+(text, may be negative, `null` when absent).
 
 Virtual reserves mean two different things. On pump.fun (bonding curve)
-they are the curve's total virtual reserves, the ones its constant product
-uses (they already include the real ones). On PumpSwap they are an amount
-added to the real reserve: effective quote reserve = `quoteReserve +
-virtualQuoteReserve` (in operations: `quoteReserveRaw +
-virtualQuoteReserveRaw`). A PumpSwap trade usually has one side only (pools
-created by pump.fun: the quote side); each side is set when its own flag is
-(`virtualTokenReserve`, `virtualQuoteReserve`), else it is 0 (in operations:
-`null`). Test the side you need, not `virtualReserves`.
+they are the curve's total virtual reserves after the row, the ones its
+constant product uses (they already include the real ones). On PumpSwap they
+are an amount added to the real reserve, and the value **before** the trade.
+A PumpSwap trade usually has one side only (pools created by pump.fun: the
+quote side); each side is set when its own flag is (`virtualTokenReserve`,
+`virtualQuoteReserve`), else it is 0 (in operations: `null`). Test the side
+you need, not `virtualReserves`.
+
+What PumpSwap values are (hour 2026-11-07 12h joined to the chain):
+- `quoteRaw`: a buy is the **total paid, fees included**; a sell is the
+  **gross amount before fees** (the seller receives less).
+- `quoteReserve`: the on-chain reserve before the trade `+ quoteRaw` (buy)
+  or `- quoteRaw` (sell): after the trade, **fees ignored**.
+- `virtualQuoteReserve`: the value **before** the trade; may be negative
+  (signed column).
+- The fee split (LP / protocol / creator / buyback) is not given: no exact
+  reserve after a trade can be computed from its row alone.
+
+Effective quote (SOL) reserve = real + virtual, the one that follows
+on-chain. Before a trade: `quoteReserve - quoteRaw` (buy) or `+ quoteRaw`
+(sell) `+ virtualQuoteReserveSigned` (a multi-operation row: minus its whole
+quote flow). After a trade: the "before" value of the pool's next row (exact
+on 98.85 % of trades; unknown for a pool's last trade until another one).
+`quoteReserve + virtualQuoteReserve` mixes two instants (right on 1.2 % of
+trades, off by up to the trade's fees): do not use it. The provider's
+`price` is exactly `(quoteReserve + virtualQuoteReserve) / tokenReserve`
+(normal pools), `quoteReserve / (tokenReserve + virtualTokenReserve)`
+(inverted pools), `virtualQuoteReserve / virtualTokenReserve` (pump.fun
+curve), signed values: a provider price, not the pool's price after the
+trade. The service publishes no computed effective reserve or pool price.
+
+Chain checks (token reads with every side only; other reads, and the first
+row of a pool in the batch, are `chainUnchecked` and `quoteChainUnchecked`):
+- `chainBreak` checks the **token** reserve only: the previous row of the
+  pool, minus tokens bought, plus tokens sold (and liquidity) does not give
+  this row's. Inverted pools: the provider's reserve leaves out the token fee
+  of the row's last trade; every possible fee is accepted (a sell's depends on
+  the on-chain instruction, and half the protocol fee stays without a fee
+  recipient). 24 h: 0.095 % of checked rows.
+- `quoteChainBreak` checks the **SOL** side. PumpSwap: the effective reserve
+  before this row differs from the previous row's plus its quote flow by more
+  than that row's possible fees (`quoteRaw * max(poolFeeBps, routeFeeBps) /
+  10000`, rounded up, + 2; plus the row's own fees but its last trade's on a
+  multi-operation row). Pump.fun: `quoteReserve` differs from the previous
+  row's plus this row's quote flow. Quote flow: buys and liquidity added
+  `+quoteRaw`, sells and liquidity removed `-quoteRaw`. 24 h: 0.19 % of
+  normal-pool rows (real jumps: `SweepPoolFee`/`BoostBuyAndBurn` the provider
+  does not send, missing rows). `quoteChainUnchecked`: no SOL check (every
+  `chainUnchecked` row, a virtual quote reserve on one side of the pair only,
+  a previous PumpSwap row without fee rate, local exports made before this
+  bit).
 
 ### Event rows (`withEvents`)
 
@@ -836,7 +892,8 @@ const r = await ctx.compute({
   "buy"}}`… with the same `where` describe the same trade (the first buy).
 
 **Flags.** `marketFlags` is `market.flags` of a read (`MarketFlag`), with
-`chainBreak` and `chainUnchecked` as a read without `withOrder` of the
+the chain bits (`chainBreak`, `chainUnchecked`, `quoteChainBreak`,
+`quoteChainUnchecked`) as a read without `withOrder` of the
 token's whole hour sets them (in provider order, whatever the plan's range:
 a read whose window starts within an hour sees each pool's first trade there
 unchecked). `orderFlags` is `order.flags` (`OrderFlag`): `notFinalized`
@@ -1009,7 +1066,7 @@ same JSON) and throws `local_data_missing` with the command otherwise.
    "time":{"ms":0,"receivedMs":0},"order":{"slot":0,"ord":"hour:line:op"},"tx":{"id":0,"index":0,"flags":["bySignature"]},
    "prices":{"priceSol":{"value":"…","kind":"provider_reported_unvalidated"}},"usdValue":{"amount":"…","validated":false},
    "market":{"tokenReserveRaw":"…|null","quoteReserveRaw":"…|null","virtualTokenReserveRaw":"…|null","virtualQuoteReserveRaw":"…|null",
-     "reserveConvention":"after_row","poolFeeBps":"…","routeFeeBps":"…","signer":"…"},
+     "virtualTokenReserveSignedRaw":"…|null","virtualQuoteReserveSignedRaw":"-…|null","reserveConvention":"after_row","poolFeeBps":"…","routeFeeBps":"…","signer":"…"},
    "publishSeq":0,"cumulativeQuoteRawAfter":"…|null","sinceCreationComplete":true,"signalEligible":true}
   ```
 

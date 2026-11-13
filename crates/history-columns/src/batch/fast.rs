@@ -423,8 +423,11 @@ impl Scan {
         } else {
             (row::X_V_TOKENS_POOL, row::X_V_QUOTE_POOL)
         };
-        let virtual_token = f.raw_units(x(vt), ctx.decimals, w)?.map(|r| r as u64);
-        let virtual_quote = f.raw_units(x(vq), ctx.quote_decimals, w)?.map(|r| r as u64);
+        let virtual_token_signed = f.signed_raw_units(x(vt), ctx.decimals, w)?;
+        let virtual_quote_signed = f.signed_raw_units(x(vq), ctx.quote_decimals, w)?;
+        let unsigned = |v: Option<i64>| v.and_then(|r| u64::try_from(r).ok());
+        let virtual_token = unsigned(virtual_token_signed);
+        let virtual_quote = unsigned(virtual_quote_signed);
         let mut flags = virtual_flags(virtual_token.is_some(), virtual_quote.is_some());
         if reserves.is_some() {
             flags |= mf::RESERVES;
@@ -452,6 +455,8 @@ impl Scan {
             reserves,
             virtual_token,
             virtual_quote,
+            virtual_token_signed,
+            virtual_quote_signed,
             pool_fee_bps: f.bps(x(row::X_POOL_FEE), w)?,
             route_fee_bps: f.bps(x(row::X_ROUTE_FEE), w)?,
             holder_rewards_bps: f.bps(x(row::X_HOLDER_REWARDS), w)?,

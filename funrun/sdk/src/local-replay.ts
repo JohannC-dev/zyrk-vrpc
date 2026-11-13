@@ -185,10 +185,27 @@ function poolEventOf(
       virtualQuoteReserveRaw: vQuote
         ? m.virtualQuoteReserve[i]!.toString()
         : null,
+      // With their sign, when the export holds them.
+      ...(m.virtualTokenReserveSigned && m.virtualQuoteReserveSigned
+        ? {
+            virtualTokenReserveSignedRaw: signedSide(
+              vToken,
+              m.virtualTokenReserveSigned[i]!,
+            ),
+            virtualQuoteReserveSignedRaw: signedSide(
+              vQuote,
+              m.virtualQuoteReserveSigned[i]!,
+            ),
+          }
+        : {}),
       signer: addressAt(b, m.signer[i]),
     },
   };
 }
+
+/** A signed virtual side: set when its flag is, or when negative. */
+const signedSide = (flag: boolean, v: bigint): string | null =>
+  flag || v < 0n ? v.toString() : null;
 
 /** Rows of one hour file in replay order: chain position, then provider order. */
 function hourRows(b: HourBatch, since: number, until: number): number[] {

@@ -1,10 +1,14 @@
-//! Reserve chain rate of PumpSwap trades over every mint of one hour (token
-//! reads, every side): rows checked, `CHAIN_BREAK`, split by
-//! `INVERTED_POOL` (audits/custom-pools).
+//! Reserve chain checks over every mint of one hour (token reads, every
+//! side, with events), one count per provider row with reserves: rows
+//! checked and `CHAIN_BREAK` (token side), `QUOTE_CHAIN_BREAK` (quote side),
+//! by protocol, inverted pool (audits/custom-pools) and multi-operation row;
+//! and trades whose provider virtual reserve is negative.
 //!
 //!   cargo run --release -p history-columns --example chain_rate -- STORE HOUR...
 use anyhow::Result;
-use funrun_proto::columns::{HistoryReader, ReadRequest, Scope, SideFilter, market_flags as mf};
+use funrun_proto::columns::{
+    HistoryReader, ReadRequest, Scope, SideFilter, column, market_flags as mf,
+};
 use history_columns::{ColumnsReader, Live};
 use rusqlite::Connection;
 use serde_json::json;
@@ -41,16 +45,39 @@ fn mints(dir: &Path, hour: i64) -> Result<BTreeSet<String>> {
     Ok(out)
 }
 
+/// Counts of one group of provider rows: rows checked on the token side,
+/// `CHAIN_BREAK`, checked on the quote side, `QUOTE_CHAIN_BREAK`.
+#[derive(Default, Clone, Copy)]
+struct Count {
+    rows: u64,
+    token_checked: u64,
+    token_break: u64,
+    quote_checked: u64,
+    quote_break: u64,
+}
+
+impl Count {
+    fn json(&self) -> serde_json::Value {
+        let pct = |a: u64, b: u64| (a as f64 * 1e6 / b.max(1) as f64).round() / 1e4;
+        json!({
+            "rows": self.rows,
+            "token_checked": self.token_checked,
+            "chainBreak_pct": pct(self.token_break, self.token_checked),
+            "quote_checked": self.quote_checked,
+            "quoteChainBreak_pct": pct(self.quote_break, self.quote_checked),
+        })
+    }
+}
+
 fn main() -> Result<()> {
     let a: Vec<String> = std::env::args().collect();
     let dir = Path::new(&a[1]);
     let reader = ColumnsReader::open(dir, Live::Off)?;
     for h in &a[2..] {
         let hour: i64 = h.parse()?;
-        // [inverted, other] x [checked, break]; pumpfun separately.
-        let mut amm = [[0u64; 2]; 2];
-        let mut pump = [0u64; 2];
-        let mut by_fee: std::collections::BTreeMap<String, [u64; 2]> = Default::default();
+        let mut groups: std::collections::BTreeMap<&str, Count> = Default::default();
+        // Trades whose provider virtual reserve is negative, by side.
+        let (mut neg_token, mut neg_quote, mut trades) = (0u64, 0u64, 0u64);
         for m in &mints(dir, hour)? {
             let q = ReadRequest {
                 scope: Scope::Token(m.clone()),
@@ -61,10 +88,12 @@ fn main() -> Result<()> {
                 allow_partial: true,
                 after_hour: Some(hour - 1),
                 with_market: true,
-                with_events: false,
+                with_events: true,
                 with_order: false,
                 with_tx: false,
-                columns: None,
+                columns: Some(
+                    column::LINE | column::SIDE | column::PROTOCOL | column::MARKET_SIGNED,
+                ),
             };
             let Some(b) = reader.read_hour(&q).map_err(|e| anyhow::anyhow!("{e:?}"))? else {
                 continue;
@@ -76,40 +105,47 @@ fn main() -> Result<()> {
                 continue;
             };
             for i in 0..b.len {
-                let f = mk.flags[i];
-                if f & mf::CHAIN_UNCHECKED != 0 || f & mf::RESERVES == 0 {
+                if b.side[i] > 1 {
                     continue;
                 }
-                let broke = u64::from(f & mf::CHAIN_BREAK != 0);
-                if f & mf::INVERTED_POOL != 0 {
-                    let k = format!(
-                        "fee{}_side{}_multi{}",
-                        mk.pool_fee_bps[i],
-                        b.side[i],
-                        f & mf::MULTI_OP_ROW != 0
-                    );
-                    let c = by_fee.entry(k).or_default();
-                    c[0] += 1;
-                    c[1] += broke;
+                trades += 1;
+                neg_token += u64::from(mk.virtual_token_reserve_signed[i] < 0);
+                neg_quote += u64::from(mk.virtual_quote_reserve_signed[i] < 0);
+                // One count per provider row: its first trade.
+                if i > 0 && b.line[i - 1] == b.line[i] {
+                    continue;
                 }
-                let c = if b.protocol[i] == 0 {
-                    &mut pump
-                } else {
-                    &mut amm[usize::from(f & mf::INVERTED_POOL == 0)]
+                let f = mk.flags[i];
+                if f & mf::RESERVES == 0 {
+                    continue;
+                }
+                let multi = f & mf::MULTI_OP_ROW != 0;
+                let group = match (b.protocol[i], f & mf::INVERTED_POOL != 0, multi) {
+                    (0, _, _) => "pumpfun",
+                    (_, false, false) => "amm_normal_single",
+                    (_, false, true) => "amm_normal_multi",
+                    (_, true, false) => "amm_inverted_single",
+                    (_, true, true) => "amm_inverted_multi",
                 };
-                c[0] += 1;
-                c[1] += broke;
+                for g in [group, "all"] {
+                    let c = groups.entry(g).or_default();
+                    c.rows += 1;
+                    if f & mf::CHAIN_UNCHECKED == 0 {
+                        c.token_checked += 1;
+                        c.token_break += u64::from(f & mf::CHAIN_BREAK != 0);
+                    }
+                    if f & mf::QUOTE_CHAIN_UNCHECKED == 0 {
+                        c.quote_checked += 1;
+                        c.quote_break += u64::from(f & mf::QUOTE_CHAIN_BREAK != 0);
+                    }
+                }
             }
         }
-        let rate = |c: [u64; 2]| 1.0 - c[1] as f64 / c[0].max(1) as f64;
-        let all = [amm[0][0] + amm[1][0], amm[0][1] + amm[1][1]];
         println!(
             "{}",
-            json!({"hour": hour, "pumpfun": {"checked": pump[0], "chain": rate(pump)},
-                "amm_inverted": {"checked": amm[0][0], "chain": rate(amm[0])},
-                "amm_other": {"checked": amm[1][0], "chain": rate(amm[1])},
-                "amm_all": {"checked": all[0], "chain": rate(all)},
-                "inverted_by_fee_side": by_fee.iter().filter(|(_, c)| c[0] > 500).map(|(k, c)| (k.clone(), json!([c[0], rate(*c)]))).collect::<serde_json::Map<_, _>>()})
+            json!({"hour": hour, "trades": trades,
+                "negative_virtual_token": neg_token, "negative_virtual_quote": neg_quote,
+                "groups": groups.iter().map(|(k, c)| (k.to_string(), c.json())).collect::<serde_json::Map<_, _>>()})
         );
     }
     Ok(())

@@ -12,7 +12,8 @@ use token_history::serve::ops::{SOL_MINT, USDC_MINT};
 
 /// `(RULES, digest of the reader's output on the store below)`.
 /// Rules 2 added a row quoted in a mint of the decimals table to the store
-/// (rules 1's digest is of the store without it).
+/// (rules 1's digest is of the store without it). Rules 3: the quote chain
+/// bits of `market.flags`.
 const DIGESTS: &[(u32, &str)] = &[
     (
         1,
@@ -21,6 +22,10 @@ const DIGESTS: &[(u32, &str)] = &[
     (
         2,
         "8826d87163e3578fd63262f8c084ddb08f6d9668c31c675fa8bade629eaf48df",
+    ),
+    (
+        3,
+        "a64d8109da75966133ca8858a39792ce9f82e95051b8e270d4b63f49d12eb417",
     ),
 ];
 

@@ -1026,6 +1026,7 @@ fn all_target(key: &str) -> Target<'_> {
         events: false,
         order: false,
         tx: false,
+        signed_virtual: false,
     }
 }
 

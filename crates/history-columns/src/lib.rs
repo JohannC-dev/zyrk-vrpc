@@ -681,6 +681,9 @@ impl ColumnsReader {
             events: r.with_events,
             order: r.with_order,
             tx: r.with_tx,
+            signed_virtual: r
+                .columns
+                .is_some_and(|m| m & funrun_proto::columns::column::MARKET_SIGNED != 0),
         };
         let mut c = self.conn(Some(key)).map_err(read_error)?;
         let out = self.read_with(&mut c, &t, r, stop, ahead);
@@ -1069,6 +1072,9 @@ pub(crate) struct Target<'a> {
     pub order: bool,
     /// `ReadRequest::with_tx`.
     pub tx: bool,
+    /// `ReadRequest::columns` names a `column::MARKET_SIGNED` column: the
+    /// batch's market holds the signed virtual reserves.
+    pub signed_virtual: bool,
 }
 impl Target<'_> {
     /// Side code: 0 buy, 1 sell.

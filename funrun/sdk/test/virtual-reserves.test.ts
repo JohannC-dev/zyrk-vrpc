@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { batchOf, decompressHour, compressHour } from "../dist/hourfile.js";
 import { MarketFlag, type HourBatch } from "../dist/sdk.js";
+import { batchColumns, spec } from "../dist/local-data.js";
 import { makeBatch } from "./helpers.ts";
 
 const MINT = "78oUjGKTgHiFGqsKE4BiVdK6CPqB6nm7kZvWdpd2ka7E";
@@ -53,4 +54,66 @@ test("exported hours: each virtual side has its own bit, older files get both", 
     both | token | quote,
     MarketFlag.reserves,
   ]);
+});
+
+test("exported hours: the signed virtual reserves, only in files that name them", () => {
+  const rows = [1, 2].map((line) => ({
+    line,
+    timeMs: 3_600_000 + line,
+    side: "buy" as const,
+    mint: MINT,
+    trader: null,
+    tokenAmount: 1,
+    quoteAmount: 1,
+  }));
+  const { virtualQuoteReserve: quote } = MarketFlag;
+  const plain = withFlags(makeBatch(1, rows), [quote, MarketFlag.reserves]);
+  const signed = {
+    ...plain,
+    market: {
+      ...plain.market!,
+      virtualTokenReserveSigned: BigInt64Array.from([0n, -5_000_000n]),
+      virtualQuoteReserveSigned: BigInt64Array.from([
+        17_500_000_000n,
+        -154_247_351n,
+      ]),
+    },
+  };
+  const raw = decompressHour(compressHour(signed));
+  assert.ok(raw.header.columnSet?.includes("market.virtualQuoteReserveSigned"));
+  assert.equal(raw.header.quoteChain, true);
+  const b = batchOf(raw);
+  assert.deepEqual(Array.from(b.market!.virtualQuoteReserveSigned!), [
+    17_500_000_000n,
+    -154_247_351n,
+  ]);
+  assert.deepEqual(Array.from(b.market!.virtualTokenReserveSigned!), [
+    0n,
+    -5_000_000n,
+  ]);
+  // The other market columns as without them.
+  assert.deepEqual(Array.from(b.market!.flags), [quote, MarketFlag.reserves]);
+  // Without them: not in the batch.
+  const without = batchOf(decompressHour(compressHour(plain)));
+  assert.equal(without.market!.virtualQuoteReserveSigned, undefined);
+  // A file written before the quote chain bits: its rows are not checked.
+  const old = decompressHour(compressHour(plain));
+  const { quoteChain: _, ...header } = old.header;
+  const before = batchOf({ header, bytes: old.bytes });
+  assert.deepEqual(Array.from(before.market!.flags), [
+    quote | MarketFlag.quoteChainUnchecked,
+    MarketFlag.reserves | MarketFlag.quoteChainUnchecked,
+  ]);
+});
+
+test("withMarket does not bring the signed columns: a read names them", () => {
+  const base = { scope: "token" as const, key: MINT, withMarket: true };
+  const some = batchColumns(spec({ ...base, columns: ["timeMs"] }))!;
+  assert.ok(some.includes("market.virtualQuoteReserve"));
+  assert.ok(!some.includes("market.virtualQuoteReserveSigned"));
+  const named = batchColumns(
+    spec({ ...base, columns: ["timeMs", "market.virtualQuoteReserveSigned"] }),
+  )!;
+  assert.ok(named.includes("market.virtualQuoteReserveSigned"));
+  assert.ok(!named.includes("market.virtualTokenReserveSigned"));
 });

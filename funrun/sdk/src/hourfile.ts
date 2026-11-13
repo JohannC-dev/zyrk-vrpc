@@ -18,7 +18,7 @@ import { type HourBatch, MarketFlag } from "./sdk.js";
 
 export const HOUR_MAGIC = "ZHB1";
 
-export type ColumnType = "u8" | "u16" | "u32" | "i32" | "u64" | "f64";
+export type ColumnType = "u8" | "u16" | "u32" | "i32" | "u64" | "i64" | "f64";
 
 export interface HourHeader {
   readonly hour: number;
@@ -33,6 +33,12 @@ export interface HourHeader {
   readonly market: boolean;
   /** Market flags with one bit per virtual side; absent from older files. */
   readonly virtualSides?: boolean;
+  /**
+   * Market flags with the quote chain bits (`quoteChainBreak`,
+   * `quoteChainUnchecked`); absent from older files, whose rows read
+   * `quoteChainUnchecked`.
+   */
+  readonly quoteChain?: boolean;
   readonly order: boolean;
   /** Absent from files written before transaction ids. */
   readonly tx?: boolean;
@@ -51,6 +57,7 @@ export interface Realm {
   readonly Uint32Array: Uint32ArrayConstructor;
   readonly Int32Array: Int32ArrayConstructor;
   readonly BigUint64Array: BigUint64ArrayConstructor;
+  readonly BigInt64Array: BigInt64ArrayConstructor;
   readonly Float64Array: Float64ArrayConstructor;
   readonly Array: ArrayConstructor;
   readonly Object: ObjectConstructor;
@@ -61,6 +68,7 @@ export const nodeRealm: Realm = {
   Uint32Array,
   Int32Array,
   BigUint64Array,
+  BigInt64Array,
   Float64Array,
   Array,
   Object,
@@ -105,6 +113,19 @@ export const MARKET_COLUMNS: readonly (readonly [string, ColumnType])[] = [
   ["flags", "u16"],
   ["event", "u8"],
 ];
+/**
+ * Market columns sent only when a read names them in `columns` (not part
+ * of `withMarket`): the provider's virtual reserves with their sign.
+ */
+export const MARKET_SIGNED_COLUMNS: readonly (readonly [string, ColumnType])[] =
+  [
+    ["virtualTokenReserveSigned", "i64"],
+    ["virtualQuoteReserveSigned", "i64"],
+  ];
+/** Names (`market.…`) of {@link MARKET_SIGNED_COLUMNS}. */
+export const SIGNED_COLUMN_NAMES: readonly string[] = MARKET_SIGNED_COLUMNS.map(
+  ([n]) => `market.${n}`,
+);
 export const ORDER_COLUMNS: readonly (readonly [string, ColumnType])[] = [
   ["txIndex", "u32"],
   ["eventIndex", "u16"],
@@ -121,6 +142,7 @@ export const TX_COLUMNS: readonly (readonly [string, ColumnType])[] = [
 export const COLUMN_NAMES: readonly string[] = [
   ...COLUMNS.map(([n]) => n),
   ...MARKET_COLUMNS.map(([n]) => `market.${n}`),
+  ...SIGNED_COLUMN_NAMES,
 ];
 /** Columns of the pre-decoded files: a read of these only is served from them. */
 export const FAST_COLUMNS: readonly string[] = [
@@ -144,7 +166,9 @@ export const FAST_COLUMNS: readonly string[] = [
 /** Bytes per trade of each column (what the service counts against `readBytes`). */
 export function columnBytes(name: string): number {
   const base = COLUMNS.find(([n]) => n === name);
-  const market = MARKET_COLUMNS.find(([n]) => `market.${n}` === name);
+  const market = [...MARKET_COLUMNS, ...MARKET_SIGNED_COLUMNS].find(
+    ([n]) => `market.${n}` === name,
+  );
   const t = (base ?? market)?.[1];
   return t === undefined ? 0 : SIZE[t];
 }
@@ -155,6 +179,7 @@ const SIZE: Record<ColumnType, number> = {
   u32: 4,
   i32: 4,
   u64: 8,
+  i64: 8,
   f64: 8,
 };
 
@@ -170,6 +195,8 @@ function ctor(realm: Realm, type: ColumnType) {
       return realm.Int32Array;
     case "u64":
       return realm.BigUint64Array;
+    case "i64":
+      return realm.BigInt64Array;
     case "f64":
       return realm.Float64Array;
   }
@@ -267,6 +294,12 @@ export function parseHour(bytes: Uint8Array): RawHour {
       ? MARKET_COLUMNS.map(([k, t]) => [`market.${k}`, t] as const).filter(
           ([k]) => holds(k),
         )
+      : []),
+    // Only in a file whose `columnSet` names them.
+    ...(header.market
+      ? MARKET_SIGNED_COLUMNS.map(
+          ([k, t]) => [`market.${k}`, t] as const,
+        ).filter(([k]) => header.columnSet?.includes(k))
       : []),
     ...(header.order
       ? ORDER_COLUMNS.map(([k, t]) => [`order.${k}`, t] as const)
@@ -371,6 +404,9 @@ export function batchOf(raw: RawHour, realm: Realm = nodeRealm): HourBatch {
     const m = new realm.Object() as Record<string, unknown>;
     for (const [name, type] of MARKET_COLUMNS)
       if (holds(`market.${name}`)) m[name] = column(`market.${name}`, type);
+    for (const [name, type] of MARKET_SIGNED_COLUMNS)
+      if (header.columnSet?.includes(`market.${name}`))
+        m[name] = column(`market.${name}`, type);
     // Files written before the one-side bits have only `virtualReserves`
     // (both sides): give them the one-side bits too.
     const flags = m.flags as Uint16Array | undefined;
@@ -379,6 +415,10 @@ export function batchOf(raw: RawHour, realm: Realm = nodeRealm): HourBatch {
         if ((flags[i]! & MarketFlag.virtualReserves) !== 0)
           flags[i]! |=
             MarketFlag.virtualTokenReserve | MarketFlag.virtualQuoteReserve;
+    // Files written before the quote chain check: not checked.
+    if (flags && !header.quoteChain)
+      for (let i = 0; i < flags.length; i++)
+        flags[i]! |= MarketFlag.quoteChainUnchecked;
     batch.market = m;
   }
   if (header.order) {
@@ -424,12 +464,20 @@ export function encodeHour(batch: HourBatch): Uint8Array {
     string,
     ArrayBufferView | undefined
   >;
-  if (m)
+  if (m) {
     for (const [name, type] of MARKET_COLUMNS)
       if (m[name] !== undefined) {
         add(`market.${name}`, type, m[name]);
         set.push(`market.${name}`);
       } else partial = true;
+    // Read only from a file whose `columnSet` names them.
+    for (const [name, type] of MARKET_SIGNED_COLUMNS)
+      if (m[name] !== undefined) {
+        add(`market.${name}`, type, m[name]);
+        set.push(`market.${name}`);
+        partial = true;
+      }
+  }
   const o = batch.order as unknown as Record<string, ArrayBufferView>;
   if (o)
     for (const [name, type] of ORDER_COLUMNS)
@@ -453,6 +501,7 @@ export function encodeHour(batch: HourBatch): Uint8Array {
       length: batch.length,
       addresses: batch.addresses,
       market: !!batch.market,
+      ...(batch.market ? { quoteChain: true } : {}),
       order: !!batch.order,
       ...(batch.tx ? { tx: true } : {}),
       columns,

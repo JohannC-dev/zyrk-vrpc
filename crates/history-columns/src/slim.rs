@@ -181,9 +181,12 @@ pub(crate) fn token_hour(
             }
         } else {
             // A read of one side checks no chain (`batch::chain`).
+            let chain = mf::CHAIN_BREAK
+                | mf::CHAIN_UNCHECKED
+                | mf::QUOTE_CHAIN_BREAK
+                | mf::QUOTE_CHAIN_UNCHECKED;
             for x in &mut trades {
-                x.flags =
-                    (x.flags & !(mf::CHAIN_BREAK | mf::CHAIN_UNCHECKED)) | mf::CHAIN_UNCHECKED;
+                x.flags = (x.flags & !chain) | mf::CHAIN_UNCHECKED | mf::QUOTE_CHAIN_UNCHECKED;
             }
         }
     }

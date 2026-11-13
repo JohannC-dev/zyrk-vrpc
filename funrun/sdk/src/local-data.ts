@@ -38,6 +38,8 @@ import {
   COLUMN_NAMES,
   columnBytes,
   MARKET_COLUMNS,
+  MARKET_SIGNED_COLUMNS,
+  SIGNED_COLUMN_NAMES,
   ORDER_COLUMNS,
   TX_COLUMNS,
 } from "./hourfile.js";
@@ -160,18 +162,25 @@ const sameSpec = (a: ReadSpec, b: ReadSpec) =>
 /** An export of `have`'s columns serves a read of `want`'s. */
 const holds = (have: ReadSpec, want: ReadSpec) =>
   have.columns === undefined
-    ? have.withMarket ||
-      !(want.columns ?? []).some((c) => c.startsWith("market."))
+    ? (have.withMarket ||
+        !(want.columns ?? []).some((c) => c.startsWith("market."))) &&
+      // Only in exports that named them.
+      !(want.columns ?? []).some((c) => SIGNED_COLUMN_NAMES.includes(c))
     : want.columns !== undefined &&
       want.columns.every((c) => have.columns!.includes(c));
 
-/** The columns of a read's batches: `columns`, and every market one with `withMarket`. */
+/**
+ * The columns of a read's batches: `columns`, and every market one with
+ * `withMarket` (but the signed ones, only sent when named).
+ */
 export const batchColumns = (s: ReadSpec): readonly string[] | undefined =>
   s.columns === undefined
     ? undefined
     : s.withMarket
       ? COLUMN_NAMES.filter(
-          (c) => s.columns!.includes(c) || c.startsWith("market."),
+          (c) =>
+            s.columns!.includes(c) ||
+            (c.startsWith("market.") && !SIGNED_COLUMN_NAMES.includes(c)),
         )
       : s.columns;
 
@@ -332,10 +341,12 @@ function recut(raw: RawHour, keep: readonly number[]): RawHour {
       ArrayLike<number> & { constructor: unknown }
     >;
     next.market = Object.fromEntries(
-      MARKET_COLUMNS.map(([name]) => [
-        name,
-        pick(m[name]!, remap.has(name) ? name : undefined),
-      ]),
+      [...MARKET_COLUMNS, ...MARKET_SIGNED_COLUMNS]
+        .filter(([name]) => m[name] !== undefined)
+        .map(([name]) => [
+          name,
+          pick(m[name]!, remap.has(name) ? name : undefined),
+        ]),
     );
   }
   if (b.order) {
@@ -386,9 +397,9 @@ export function selectColumns(raw: RawHour, names: readonly string[]): RawHour {
   const m = b.market as unknown as
     | Record<string, ArrayLike<number> | undefined>
     | undefined;
-  const marketNames = MARKET_COLUMNS.map(([n]) => n).filter((n) =>
-    has(`market.${n}`),
-  );
+  const marketNames = [...MARKET_COLUMNS, ...MARKET_SIGNED_COLUMNS]
+    .map(([n]) => n)
+    .filter((n) => has(`market.${n}`));
   const refs: [ArrayLike<number>, Int32Array][] = [];
   const ref = (source: ArrayLike<number> | undefined) => {
     if (!source) throw new Error("column missing from the export");

@@ -12,7 +12,7 @@
 //! `skipped`, `length`), its `addresses` dictionary, `signatures` when the
 //! read asked for them, and `columns`: `[name, type, offset]` for every typed
 //! column, with the JavaScript names of the SDK (`market.tokenReserve`,
-//! `order.txIndex`). `type` is `u8`, `u16`, `u32`, `i32`, `u64` or `f64`; the
+//! `order.txIndex`). `type` is `u8`, `u16`, `u32`, `i32`, `u64`, `i64` or `f64`; the
 //! byte length is `length × size`. A reader maps each column onto a typed
 //! array of that type without parsing anything: the arrays are the bytes the
 //! sandbox would hand to V8 (`NaN` payloads included).
@@ -59,7 +59,7 @@ macro_rules! le {
         }
     )*};
 }
-le!(u8 => "u8", u16 => "u16", u32 => "u32", i32 => "i32", u64 => "u64", f64 => "f64");
+le!(u8 => "u8", u16 => "u16", u32 => "u32", i32 => "i32", u64 => "u64", i64 => "i64", f64 => "f64");
 
 struct Writer {
     data: Vec<u8>,
@@ -146,6 +146,9 @@ pub fn encode_hour_with(b: &HourBatch, skipped_times: Option<&[Option<i64>]>) ->
         // Market flags carry one bit per virtual side: files without this
         // mark lost the one-side reserves and are downloaded again.
         header["virtualSides"] = json!(true);
+        // And the quote chain bits: files without this mark have none (the
+        // SDK reads their rows `quoteChainUnchecked`).
+        header["quoteChain"] = json!(true);
     }
     if let Some(s) = &b.signatures {
         header["signatures"] = json!(s);
@@ -195,6 +198,17 @@ fn market(w: &mut Writer, m: &MarketColumns) {
     w.column("market.priorityFeeRaw", &m.priority_fee_raw);
     w.column("market.flags", &m.flags);
     w.column("market.event", &m.event);
+    // Only in a read that named them (`columns`), listed in `columnSet`.
+    if !m.virtual_token_reserve_signed.is_empty() || !m.virtual_quote_reserve_signed.is_empty() {
+        w.column(
+            "market.virtualTokenReserveSigned",
+            &m.virtual_token_reserve_signed,
+        );
+        w.column(
+            "market.virtualQuoteReserveSigned",
+            &m.virtual_quote_reserve_signed,
+        );
+    }
 }
 
 fn order(w: &mut Writer, o: &OrderColumns) {

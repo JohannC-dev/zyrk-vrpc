@@ -287,6 +287,11 @@ pub(crate) fn dec(v: Option<&V<'_>>) -> Option<(i128, u32)> {
 
 /// `ops::raw_units`.
 pub(crate) fn raw_units(v: Option<&V<'_>>, decimals: u8) -> Option<i64> {
+    signed_raw_units(v, decimals).filter(|r| *r >= 0)
+}
+
+/// [`raw_units`], negative values kept (PumpSwap virtual reserves).
+pub(crate) fn signed_raw_units(v: Option<&V<'_>>, decimals: u8) -> Option<i64> {
     let (n, scale) = dec(v)?;
     let d = decimals as u32;
     let r = if scale <= d {
@@ -298,9 +303,6 @@ pub(crate) fn raw_units(v: Option<&V<'_>>, decimals: u8) -> Option<i64> {
         }
         n / p
     };
-    if r < 0 {
-        return None;
-    }
     i64::try_from(r).ok()
 }
 
