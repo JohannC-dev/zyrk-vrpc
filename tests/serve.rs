@@ -920,6 +920,43 @@ fn volume_search_reads_whole_day_rows_next_to_a_summarized_hour() -> Result<()> 
     Ok(())
 }
 
+/// The margin hour of the day before (23:00) is not read for a window of
+/// day `d`, from its summary either: its skipped operations do not mark the
+/// window partial (a summary would otherwise turn a 200 into a 409).
+#[test]
+fn volume_search_ignores_the_summary_of_a_margin_hour_of_another_day() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    let d = HOUR / 24 + 1;
+    let h0 = d * 24;
+    let m = bs58::encode([41u8; 32]).into_string();
+    let mut bad = trade(&m, (h0 - 1) * 3_600_000 + 30 * 60_000);
+    bad["breakdown"][0]["tokenAmount"] = "invalid".into();
+    add_token(dir.path(), &m, (d - 1, 23), &[23], Some(&[bad]))?;
+    // The window's own hour (00:00 of day `d`), with a trade.
+    let n = bs58::encode([42u8; 32]).into_string();
+    add_token(
+        dir.path(),
+        &n,
+        (d, 0),
+        &[0],
+        Some(&[trade(&n, h0 * 3_600_000 + 60_000)]),
+    )?;
+    let s = Store::snapshot(dir.path())?;
+    let query = parse_query(&format!("since={}&until={}", h0 * 3600, (h0 + 1) * 3600));
+    // Without the summary: complete.
+    let before = query::volume_search(&s, &query)?;
+    assert_eq!(before["coverage"]["normalizationSkipped"], 0, "{before}");
+    let name23 = token_history::thp2::hour_row(&s.db, h0 - 1)?.unwrap().name;
+    let sm = token_history::derived_summary::of_index(&s, h0 - 1, Default::default())?.unwrap();
+    token_history::derived_summary::write(dir.path(), &name23, &sm)?;
+    let s = Store::snapshot(dir.path())?;
+    assert!(token_history::derived_summary::current(dir.path(), &s.db, h0 - 1).is_some());
+    let v = query::volume_search(&s, &query)?;
+    assert_eq!(v["coverage"], before["coverage"], "{v}");
+    assert_eq!(v["items"], before["items"], "{v}");
+    Ok(())
+}
+
 /// `volume_search` of `[since_h, until_h)` hours, `until` moved back by
 /// `early` seconds.
 fn volume_search_err(s: &Store, since_h: i64, until_h: i64, early: i64) -> Result<Value> {

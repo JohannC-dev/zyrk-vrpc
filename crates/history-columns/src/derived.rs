@@ -1286,7 +1286,9 @@ impl Builder {
         let Some((files, seal)) = files_and_seal(&self.all, hour)? else {
             return Ok(None);
         };
-        let r = DerivedHour::open(&self.dir, &files.name).and_then(|d| d.check(&files, seal));
+        let r = DerivedHour::open(&self.dir, &files.name)
+            .and_then(|d| d.check(&files, seal))
+            .and_then(|()| self.summary_state(hour, &files, true));
         if hour < self.cold_before
             && let Ok(f) = File::open(path(&self.dir, &files.name))
         {
@@ -1313,7 +1315,28 @@ impl Builder {
         let Some((files, seal)) = files_and_seal(&self.all, hour)? else {
             return Ok(None);
         };
-        Ok(Some(current(&self.dir, &files, seal)))
+        Ok(Some(
+            current(&self.dir, &files, seal).and_then(|()| self.summary_state(hour, &files, false)),
+        ))
+    }
+
+    /// The hour's `summary.t2`: its head and creations (`full`: the whole
+    /// file decoded), current for the hour's revision and content hash. A
+    /// missing, stale or corrupt summary makes the hour due for `build`,
+    /// which rewrites the summary alone when `cols.t2` is current.
+    fn summary_state(&self, hour: i64, files: &HourFiles, full: bool) -> Result<(), Unusable> {
+        use token_history::derived_summary as summary;
+        let db = &self.all.store.db;
+        let r = if full {
+            summary::read(&self.dir, db, hour, &files.row).map(|_| ())
+        } else {
+            summary::read_creates(&self.dir, db, hour, &files.row).map(|_| ())
+        };
+        r.map_err(|u| match u {
+            summary::Unusable::Missing => Unusable::Missing,
+            summary::Unusable::Stale => Unusable::Stale("summary"),
+            summary::Unusable::Corrupt(e) => Unusable::Corrupt(format!("summary: {e}")),
+        })
     }
 
     /// Bytes of the hour's file (0 without one).
@@ -1464,6 +1487,14 @@ fn build_hour(
         match token_history::derived_summary::of_index(&scan.store, hour, creates)? {
             Some(sm) if sm.revision == files.revision && sm.seal == seal => {
                 token_history::derived_summary::write(dir, &files.name, &sm)?;
+                // A re-seal between the index read and the rename (its
+                // directory removed, then recreated by this write) leaves a
+                // summary readers reject; removed all the same.
+                if !current(&scan.store.db)? {
+                    std::fs::remove_file(token_history::derived_summary::path(dir, &files.name))
+                        .ok();
+                    return Ok(Built::Skipped("changed while installed"));
+                }
             }
             _ => return Ok(Built::Skipped("changed while read")),
         }

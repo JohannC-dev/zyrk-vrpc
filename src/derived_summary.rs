@@ -40,7 +40,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const FILE: &str = "summary.t2";
-const BUILDING: &str = "summary.t2.building";
+/// A summary being written (renamed into place once synced).
+pub const BUILDING: &str = "summary.t2.building";
 const MAGIC: &[u8; 4] = b"THDS";
 pub const VERSION: u32 = 1;
 const HEAD: usize = 4 + 4 + 8 + 32 + 4 + 32 + 4 + 4 + 4;
@@ -422,7 +423,11 @@ pub fn current_creates(dir: &Path, db: &Connection, hour: i64) -> Option<BTreeSe
 /// with `creates` (mints with a `create` row in its blocks). `None` when the
 /// hour is not stored. One read transaction.
 pub fn of_index(s: &Store, hour: i64, creates: BTreeSet<Vec<u8>>) -> Result<Option<Summary>> {
-    crate::thp2::in_read_tx(&s.db, || {
+    // The rows, their addresses and the hour's identity in one short read
+    // transaction; the curves decoded after it (the index is in journal
+    // mode: a reader held during the decoding would delay the collector's
+    // commits, and the readers queued behind them).
+    let read = crate::thp2::in_read_tx(&s.db, || {
         let Some(row) = hour_row(&s.db, hour)? else {
             return Ok(None);
         };
@@ -441,19 +446,23 @@ pub fn of_index(s: &Store, hour: i64, creates: BTreeSet<Vec<u8>>) -> Result<Opti
             crate::pread::records::<32>(&s.addrs, &ids)?
                 .into_iter()
                 .collect();
-        let mut tokens = Vec::with_capacity(rows.len());
-        for (id, blob) in rows {
-            let key = keys.get(&id).context("token address")?.to_vec();
-            tokens.push(token_of(key, &Curves::decode(&blob)?));
-        }
-        Ok(Some(Summary {
-            hour,
-            revision: row.revision(),
-            seal,
-            creates,
-            tokens,
-        }))
-    })
+        Ok(Some((row, seal, rows, keys)))
+    })?;
+    let Some((row, seal, rows, keys)) = read else {
+        return Ok(None);
+    };
+    let mut tokens = Vec::with_capacity(rows.len());
+    for (id, blob) in rows {
+        let key = keys.get(&id).context("token address")?.to_vec();
+        tokens.push(token_of(key, &Curves::decode(&blob)?));
+    }
+    Ok(Some(Summary {
+        hour,
+        revision: row.revision(),
+        seal,
+        creates,
+        tokens,
+    }))
 }
 
 /// Writes `summary` for hour `name` (synced, renamed into place).

@@ -641,3 +641,26 @@ fn an_unopenable_derived_file_is_unreadable_and_reads_use_the_blocks() -> Result
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))?;
     Ok(())
 }
+
+/// A summary missing beside a current `cols.t2` makes the hour due (status
+/// not current) and `build` rewrites the summary alone.
+#[test]
+fn a_missing_summary_is_due_and_rebuilt_alone() -> Result<()> {
+    let f = fixture()?;
+    let mut b = Builder::open(&f.dir)?;
+    assert!(matches!(b.build(H0, false)?, Built::Written(_)));
+    assert!(matches!(b.status(H0)?, Some(Ok(()))));
+    let name = token_history::thp2::hour_name(H0 * H);
+    let summary = token_history::derived_summary::path(&f.dir, &name);
+    let cols = history_columns::derived::path(&f.dir, &name);
+    let cols_before = std::fs::metadata(&cols)?.modified()?;
+    std::fs::remove_file(&summary)?;
+    assert!(matches!(b.status(H0)?, Some(Err(_))));
+    assert!(matches!(b.check_full(H0)?, Some(Err(_))));
+    assert!(matches!(b.build(H0, false)?, Built::Current));
+    assert!(summary.exists());
+    assert_eq!(std::fs::metadata(&cols)?.modified()?, cols_before);
+    assert!(matches!(b.status(H0)?, Some(Ok(()))));
+    assert!(matches!(b.check_full(H0)?, Some(Ok(()))));
+    Ok(())
+}

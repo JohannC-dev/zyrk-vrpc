@@ -1697,10 +1697,13 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
         // The hours whose token rows (`hod >= 0`) are read: from their
         // summary when current (the rows' curves, copied), in the same read
         // transaction as the rows.
+        // Within the days read, as the rows below (`lo`/`hi`): the margin
+        // hour of a neighbouring day is not read, so its summary must not
+        // be either (its skipped operations would mark the window partial).
         let hours = if whole {
             days[0] * 24..(days[1] + 1) * 24
         } else {
-            first_hour..end_hour
+            first_hour.max(days[0] * 24)..end_hour.min((days[1] + 1) * 24)
         };
         let mut summarized: HashSet<i64> = HashSet::new();
         if summaries_on() {
