@@ -845,13 +845,16 @@ compté dans la journée même si le processus meurt pendant l'appel.
 60 s de l'exécution, comme les attentes de lecture : au plus 2 min chacune, au
 plus 14 min en tout avec les lectures (une exécution dure 15 min au plus). Une
 exécution qui attend derrière le long calcul d'une autre ne s'arrête donc pas
-en `wall_limit` pendant qu'elle attend.
+en `wall_limit` pendant qu'elle attend. Un seul appel de plus de 3 min environ
+(2 min rendues plus les 60 s) s'arrête en revanche en `wall_limit`, même s'il
+reste du temps service : découper la période en plusieurs appels.
 
 **Demandes de temps refusées.** Refusée (budget du jour pris ou réservé par les
 autres exécutions du compte), la part n'est pas redemandée avant
 `retryAfterMs` : les appels de l'intervalle reçoivent la même erreur, avec le
-temps qui reste. Après la première, chaque nouvelle demande compte comme une
-opération de contexte (`op_limit`).
+temps qui reste. Après un refus, chaque nouvelle demande compte comme une
+opération de contexte (`op_limit`) ; des appels lancés ensemble avant toute
+réponse ne comptent pas.
 
 **Une sortie à la fois.** Une exécution écrit une seule sortie (`output`) à la
 fois : avec plusieurs appels en même temps (`Promise.all`), le suivant calcule

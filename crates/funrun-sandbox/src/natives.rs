@@ -921,9 +921,9 @@ fn compute_ask(scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, mu
         }
         s.compute_refused = None;
     }
-    // The first ask is free; asking again (after a refusal) is a context
-    // operation, under the same limit.
-    if s.compute_asks > 0 {
+    // Asking again after a refusal is a context operation, under the same
+    // limit (asks sent together before any answer are free).
+    if s.compute_was_refused {
         if s.host_ops >= s.limits.host_ops {
             let message = format!("More than {} context operations", s.limits.host_ops);
             drop(s);

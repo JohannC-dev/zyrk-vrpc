@@ -505,7 +505,7 @@ reserved by the account's other executions computing now, the error is
 still `compute_limit` but its message says so and `retryAfterMs` is 5000:
 retry after a few seconds (the share comes back as soon as one of them
 ends; calls made before `retryAfterMs` get the same error at once, and each
-ask after the first counts as a context operation). `POST /v1/functions/compute` answers the same (HTTP 429). One
+ask after a refusal counts as a context operation). `POST /v1/functions/compute` answers the same (HTTP 429). One
 call: 100 000 result rows (2 000 000 with `output`, `compute_result_limit`,
 checked before the rows are built), about 768 MiB of memory (estimated:
 hours being read, groups, distinct values, rows of the result;
@@ -515,7 +515,9 @@ calls of one sandbox process (your account's executions there) run one at a
 time, on a few cores. The wall time of a call, and the time it waits for
 its turn behind another call, are given back to the 60 s wall limit like
 history read waits: at most 2 minutes each, at most 14 minutes in all with
-the read waits (an execution lasts 15 minutes at most). The result's
+the read waits (an execution lasts 15 minutes at most). So one call longer
+than about 3 minutes (2 given back plus the 60 s) stops in `wall_limit`
+even with service time left: split the range into several calls. The result's
 size counts in the history read limit (256 MiB) unless written to storage.
 A call is stopped with its execution (wall time, cancellation). All these
 can be caught. About 3 s of the service's time per day of every token (a

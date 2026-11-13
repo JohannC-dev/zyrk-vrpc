@@ -605,9 +605,12 @@ pub struct ExecState {
     /// The orchestrator's last refusal, kept until its `retryAfterMs`: the
     /// calls in between are refused here, without asking again.
     pub compute_refused: Option<(Instant, funrun_proto::ipc::ComputeRefused)>,
-    /// `HostOp::ComputeAllowance` sent: those after the first count as
-    /// context operations (`host_ops`), so refused asks stay bounded.
+    /// `HostOp::ComputeAllowance` sent.
     pub compute_asks: u64,
+    /// The orchestrator refused an ask in this execution: asks from then on
+    /// count as context operations (`host_ops`), so refused asks stay
+    /// bounded; asks sent together before any answer do not.
+    pub compute_was_refused: bool,
     /// Results written to storage, streamed by the bootstrap (`N.computeChunk`).
     pub outputs: HashMap<u32, crate::natives::Output>,
     pub next_output: u32,
@@ -701,6 +704,7 @@ fn run_execution(
         compute_granted: false,
         compute_refused: None,
         compute_asks: 0,
+        compute_was_refused: false,
         outputs: HashMap::new(),
         next_output: 0,
         running: None,
@@ -862,6 +866,7 @@ fn load_bundle(
         compute_granted: false,
         compute_refused: None,
         compute_asks: 0,
+        compute_was_refused: false,
         outputs: HashMap::new(),
         next_output: 0,
         running: None,
@@ -1240,6 +1245,7 @@ fn settle_allowance(
                     retry_after_ms: None,
                 });
                 let error = natives::sdk_error(scope, &r.code, &r.message, r.retry_after_ms);
+                state.borrow_mut().compute_was_refused = true;
                 if let Some(ms) = r.retry_after_ms.filter(|ms| *ms > 0) {
                     state.borrow_mut().compute_refused =
                         Some((Instant::now() + std::time::Duration::from_millis(ms), r));
