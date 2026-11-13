@@ -2110,6 +2110,8 @@ fn totals(s: &mut Store, open: Option<&dyn LiveCurves>, mint: &str, p: &Params) 
                 .and_then(|m| m["quoteDecimals"].as_u64())
                 .and_then(|d| u8::try_from(d).ok())
         })
+        // Rows sent before `ops::QUOTE_DECIMALS_SINCE_MS` lack them.
+        .or_else(|| ops::archived_quote_decimals(quote))
         .filter(|d| *d <= 18);
     let scale = quote_decimals.unwrap_or(18) as u32;
     if let Some(summary) = &summary

@@ -478,7 +478,8 @@ impl<'a> Row<'a> {
         };
         let quote_decimals = match as_u64(self.get(QUOTE_DECIMALS)) {
             Some(d) => u8::try_from(d).ok(),
-            None => known_quote_decimals(quote),
+            None => known_quote_decimals(quote)
+                .or_else(|| token_history::serve::ops::archived_quote_decimals(quote)),
         };
         let (Some(decimals), Some(quote_decimals)) = (
             as_u64(self.get(DECIMALS)).and_then(|d| u8::try_from(d).ok()),

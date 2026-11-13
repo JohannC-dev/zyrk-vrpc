@@ -916,3 +916,80 @@ fn a_day_window_counts_skipped_operations_of_every_row_of_its_days() -> Result<(
     assert_eq!(v["coverage"]["normalizationSkipped"], 0);
     Ok(())
 }
+
+/// Rows sent before 2026-10-29 18:15 UTC: the provider gave no
+/// `quoteDecimals` for any quote (archives and live alike, checked on the
+/// archive of 2026-10-18 15h: 0 of its 39 583 rows quoted outside SOL/USDC
+/// have them). A token quoted in ZEC (`A7bdi…`, 8 decimals) reads its trades
+/// at the decimals of the quote table (`ops::archived_quote_decimals`), like
+/// rows carrying them; totals too. A quote not in the table stays rejected
+/// (`normalizationSkipped`). Before: every trade rejected, the read refused
+/// without `allow_partial`.
+#[test]
+fn rows_without_quote_decimals_read_at_the_quote_table_decimals() -> Result<()> {
+    const ZEC: &str = "A7bdiYdS5GjqGFtxf17ppRHtDKPkkRqbKtR27dxvQXaS";
+    const UNKNOWN: &str = "Unknownquote11111111111111111111111111111111";
+    let quoted = |mut r: Value, q: &str| {
+        r["quoteMint"] = q.into();
+        r
+    };
+    let mut create = quoted(row(0, true), ZEC);
+    create["action"] = "create".into();
+    create["initialBuy"] = 1000.5.into();
+    create["txSigner"] = WALLET.into();
+    let rows = [
+        create,
+        quoted(row(1, true), ZEC),
+        quoted(row(2, false), ZEC),
+    ];
+    let dir = fixture(&rows)?;
+    let mut s = Store::snapshot(dir.path())?;
+    let p = params();
+    let mut p = p.clone();
+    p.insert("limit".into(), "10".into());
+    let r = query::token_operations(&mut s, MINT, &p)?;
+    let items = r["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "{r}");
+    for it in items {
+        assert_eq!(it["quote"]["mint"], ZEC);
+        assert_eq!(it["quote"]["decimals"], 8);
+        assert_eq!(it["quote"]["raw"], "125000000", "{it}");
+    }
+    assert_eq!(r["coverage"]["normalizationSkipped"], 0, "{r}");
+    // The same rows carrying `quoteDecimals` read the same.
+    let with: Vec<Value> = rows
+        .iter()
+        .cloned()
+        .map(|mut r| {
+            r["quoteDecimals"] = 8.into();
+            r
+        })
+        .collect();
+    let dir2 = fixture(&with)?;
+    let mut s2 = Store::snapshot(dir2.path())?;
+    assert_eq!(
+        query::token_operations(&mut s2, MINT, &p)?["items"],
+        r["items"]
+    );
+    let w = query::wallet_operations(&mut s, WALLET, &p)?;
+    assert_eq!(w["items"].as_array().unwrap().len(), 3, "{w}");
+    let mut t = query::Params::new();
+    t.insert("quote".into(), "auto".into());
+    let t = query::token_totals(&mut s, MINT, &t)?;
+    assert_eq!(
+        (&t["quoteMint"], &t["quoteDecimals"], &t["cumulativeRaw"]),
+        (&json!(ZEC), &json!(8), &json!("375000000")),
+        "{t}"
+    );
+    assert_eq!(t["sinceCreation"]["complete"], true, "{t}");
+    assert_eq!(t["metadata"]["quoteDecimals"], 8, "{t}");
+    // A quote missing from the table: rejected as before.
+    let dir3 = fixture(&[quoted(row(1, true), UNKNOWN)])?;
+    let mut s3 = Store::snapshot(dir3.path())?;
+    let mut partial = p.clone();
+    partial.insert("allow_partial".into(), "true".into());
+    let u = query::token_operations(&mut s3, MINT, &partial)?;
+    assert_eq!(u["items"].as_array().unwrap().len(), 0, "{u}");
+    assert_eq!(u["coverage"]["normalizationSkipped"], 1);
+    Ok(())
+}

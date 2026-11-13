@@ -488,7 +488,7 @@ fn normalize(
 ) -> Result<(Option<FastCtx>, usize)> {
     ops.clear();
     let n = elements.len();
-    let Some(ctx) = ctx(f, m, j, ts, n) else {
+    let Some(ctx) = ctx(f, w, m, j, ts, n) else {
         return Ok((None, n));
     };
     let qpu = f.get(row::QUOTE_PRICE_USD, j);
@@ -535,7 +535,7 @@ fn normalize(
 }
 
 /// `Row::ctx` of a trade row (`Row::fee_ctx` rows take `Scan::row`).
-fn ctx(f: &Flat, m: &Memo, j: usize, ts: i64, ops_in_row: usize) -> Option<FastCtx> {
+fn ctx(f: &Flat, w: &Words, m: &Memo, j: usize, ts: i64, ops_in_row: usize) -> Option<FastCtx> {
     let word = |s: usize| match f.get(s, j) {
         Val::Word(id) => Some(id),
         _ => None,
@@ -557,7 +557,11 @@ fn ctx(f: &Flat, m: &Memo, j: usize, ts: i64, ops_in_row: usize) -> Option<FastC
         None => match m.class(Val::Word(quote)) & (SOL | USDC) {
             SOL => Some(9),
             USDC => Some(6),
-            _ => None,
+            // Rows sent before `ops::QUOTE_DECIMALS_SINCE_MS` only.
+            _ => w
+                .text(quote)
+                .ok()
+                .and_then(token_history::serve::ops::archived_quote_decimals),
         },
     };
     let (Some(decimals), Some(quote_decimals)) = (

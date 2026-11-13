@@ -48,7 +48,14 @@ Les créations de tokens ne sont pas des opérations : l'API HTTP ne les rend
 pas (l'achat initial du créateur, lui, est un achat). Les fonctions les lisent
 avec `walletTrades(wallet, { withEvents: true })` (voir
 [FUNCTIONS.md](FUNCTIONS.md)). Les opérations d'un token coté hors SOL (USDC
-ou un autre token) sont rendues comme les autres, à `quote.decimals`.
+ou un autre token) sont rendues comme les autres, à `quote.decimals` (pour
+les lignes d'avant le 29 octobre 2026 18 h 15 UTC, qui n'ont pas
+`quoteDecimals`, celles d'une table de 2 012 devises ; une devise absente
+garde ses opérations rejetées, `normalizationSkipped`). Les
+opérations d'un token sont celles de ce mint seulement (ses propres pools) :
+les trades des tokens cotés dans ce token sont dans leurs propres lectures,
+et `GET /v1/volume/search?quote=<mint>` les liste. Une devise qui ne s'échange
+ni sur pump.fun ni sur PumpSwap n'a aucune opération.
 
 ## Recherche de tokens par volume
 
@@ -98,7 +105,8 @@ Devise : `quote=<mint>`, sinon SOL. `quote=auto` : SOL, sauf pour un token
 qui n'a de trades que dans d'autres devises (alors celle qui en a le plus ;
 égalité : l'ordre alphabétique de l'adresse). La réponse donne `quoteMint` (la devise comptée), `quoteDecimals`
 (décimales des montants bruts : 9 pour SOL, 6 pour USDC, sinon celles de la
-ligne `create` ou de la dernière ligne du token dans cette devise) et `quotes`
+ligne `create` ou de la dernière ligne du token dans cette devise, sinon de la
+table des devises) et `quotes`
 (`[{quoteMint, buys, sells}]`, toutes les devises du token, le plus de trades
 d'abord). Sans décimales connues (`quoteDecimals: null`), l'échelle est 18 et
 le cumul n'est pas déclaré complet. `metadata.quoteDecimals` : décimales de
