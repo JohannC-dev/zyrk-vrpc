@@ -900,3 +900,115 @@ pub trait HistoryReader: Send + Sync {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn batch() -> HourBatch {
+        let n = 3;
+        let mut b = HourBatch {
+            hour: 1,
+            len: n,
+            addresses: ["pool", "mint", "w1", "sol", "w2"].map(String::from).to_vec(),
+            line: vec![1, 2, 3],
+            op: vec![0; n],
+            slot: vec![1.0; n],
+            time_ms: vec![1.0, 2.0, 3.0],
+            received_ms: vec![f64::NAN; n],
+            side: vec![0, 1, 0],
+            protocol: vec![0; n],
+            mint: vec![1; n],
+            pool: vec![0; n],
+            trader: vec![4, -1, 2],
+            quote_mint: vec![3; n],
+            token_raw: vec![1; n],
+            token_decimals: vec![6; n],
+            quote_raw: vec![2; n],
+            quote_decimals: vec![9; n],
+            token_amount: vec![1.0; n],
+            quote_amount: vec![2.0; n],
+            price: vec![2.0; n],
+            price_sol: vec![2.0; n],
+            price_usd: vec![f64::NAN; n],
+            quote_price_usd: vec![f64::NAN; n],
+            usd_value: vec![f64::NAN; n],
+            ..Default::default()
+        };
+        let mut m = MarketColumns::with_capacity(n);
+        for i in 0..n {
+            m.token_reserve.push(i as u64);
+            m.quote_reserve.push(0);
+            m.virtual_token_reserve.push(0);
+            m.virtual_quote_reserve.push(0);
+            m.pool_fee_bps.push(f64::NAN);
+            m.route_fee_bps.push(f64::NAN);
+            m.holder_rewards_bps.push(f64::NAN);
+            m.creator_fee_recipient.push(-1);
+            m.signer.push(2);
+            m.priority_fee_raw.push(0);
+            m.flags.push(16);
+            m.event.push(0);
+        }
+        b.market = Some(m);
+        b
+    }
+
+    #[test]
+    fn select_keeps_the_columns_and_rebuilds_the_dictionary() {
+        let b = batch();
+        assert!(b.consistent());
+        let s = b.clone().select(column::TRADER | column::TIME_MS | column::M_FLAGS);
+        assert!(s.consistent());
+        assert_eq!(s.columns, Some(column::TRADER | column::TIME_MS | column::M_FLAGS));
+        // Traders only, in order of first use: w2, w1.
+        assert_eq!(s.addresses, ["w2", "w1"]);
+        assert_eq!(s.trader, [0, -1, 1]);
+        assert_eq!(s.time_ms, b.time_ms);
+        assert!(s.line.is_empty() && s.mint.is_empty() && s.price.is_empty());
+        let m = s.market.as_ref().unwrap();
+        assert_eq!(m.flags, [16, 16, 16]);
+        assert!(m.token_reserve.is_empty() && m.signer.is_empty());
+        assert_eq!(s.row_bytes(), 4 + 8 + 2);
+        // Without market columns, no market; an empty batch keeps the ones asked for.
+        assert!(b.clone().select(column::LINE).market.is_none());
+        let e = HourBatch::empty(1, BatchSource::Sealed, false).select(column::M_FLAGS);
+        assert!(e.consistent() && e.market.is_some());
+        // A column missing from a batch that claims it is inconsistent.
+        let mut bad = b.select(column::LINE | column::OP);
+        bad.op.pop();
+        assert!(!bad.consistent());
+        assert_eq!(column::of("market.flags"), Some(column::M_FLAGS));
+        assert_eq!(column::of("nope"), None);
+        assert_eq!(column::names(column::FAST).len(), 16);
+    }
+
+    #[test]
+    fn only_fast_columns_without_groups_are_fast() {
+        let mut r = ReadRequest {
+            scope: Scope::Token("m".into()),
+            since_ms: 0,
+            until_ms: 1,
+            side: SideFilter::Any,
+            with_signatures: false,
+            allow_partial: false,
+            after_hour: None,
+            with_market: false,
+            with_events: false,
+            with_order: false,
+            with_tx: false,
+            columns: None,
+        };
+        assert!(!r.fast());
+        r.columns = Some(column::FAST);
+        assert!(r.fast() && r.reads_market());
+        r.columns = Some(column::LINE | column::PRICE);
+        assert!(!r.fast());
+        r.columns = Some(column::LINE);
+        r.with_order = true;
+        assert!(!r.fast());
+        r.with_order = false;
+        r.with_market = true;
+        assert_eq!(r.batch_columns(), Some(column::LINE | column::MARKET));
+    }
+}

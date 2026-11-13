@@ -55,7 +55,7 @@
 use crate::allhours::{AllHours, Hour};
 use crate::compute::hour::{Create, Key, Keys, Piece, Run};
 use anyhow::{Context, Result, bail, ensure};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Write;
@@ -105,20 +105,7 @@ pub type Content = Option<[u8; 32]>;
 
 /// `hours.content_hash` of an hour (`None` without the column, or NULL).
 pub fn content_hash(db: &Connection, hour: i64) -> Result<Content> {
-    let has: bool = db
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hours') WHERE name='content_hash')",
-        )?
-        .query_row([], |r| r.get(0))?;
-    if !has {
-        return Ok(None);
-    }
-    let v: Option<Option<Vec<u8>>> = db
-        .prepare_cached("SELECT content_hash FROM hours WHERE hour=?1")?
-        .query_row([hour], |r| r.get(0))
-        .optional()?;
-    Ok(v.flatten()
-        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok()))
+    token_history::derived_summary::content_hash(db, hour)
 }
 
 /// The plan of an hour's files and its content hash, from one read
@@ -1408,20 +1395,42 @@ fn build_hour(
         return Ok(Built::Skipped("not stored"));
     };
     // The whole file checked (every CRC): a corrupt chunk is rebuilt.
-    if !force
+    let cols_ok = !force
         && DerivedHour::open(dir, &files.name)
             .and_then(|d| d.check(&files, seal))
-            .is_ok()
-    {
+            .is_ok();
+    let summary_ok = !force
+        && token_history::derived_summary::read(dir, &scan.store.db, hour, &files.row).is_ok();
+    if cols_ok && summary_ok {
         return Ok(Built::Current);
     }
     let read = scan.read(&files, &|| false);
     if cold {
         drop_cache(&files.file);
     }
-    let Some(h) = read? else {
+    let Some(mut h) = read? else {
         return Ok(Built::Skipped("stopped"));
     };
+    let current = |db: &Connection| -> Result<bool> {
+        Ok(
+            hour_row(db, hour)?.is_some_and(|r| r.revision() == files.revision)
+                && content_hash(db, hour)? == seal,
+        )
+    };
+    // The summary: the hour's token rows (its curves) as the index holds
+    // them now, written for this revision and content hash only.
+    if !summary_ok {
+        let creates = std::mem::take(&mut h.create_rows);
+        match token_history::derived_summary::of_index(&scan.store, hour, creates)? {
+            Some(sm) if sm.revision == files.revision && sm.seal == seal => {
+                token_history::derived_summary::write(dir, &files.name, &sm)?;
+            }
+            _ => return Ok(Built::Skipped("changed while read")),
+        }
+    }
+    if cols_ok {
+        return Ok(Built::Current);
+    }
     let hdir = hour_dir(dir, &files.name);
     std::fs::create_dir_all(&hdir)?;
     let tmp = hdir.join(BUILDING);
@@ -1431,12 +1440,6 @@ fn build_hour(
             std::fs::remove_file(&tmp).ok();
             return Err(e);
         }
-    };
-    let current = |db: &Connection| -> Result<bool> {
-        Ok(
-            hour_row(db, hour)?.is_some_and(|r| r.revision() == files.revision)
-                && content_hash(db, hour)? == seal,
-        )
     };
     if !current(&scan.store.db)? {
         std::fs::remove_file(&tmp).ok();

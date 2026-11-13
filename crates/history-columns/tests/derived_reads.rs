@@ -473,3 +473,139 @@ fn columns_reads_hold_the_columns_asked_for() -> Result<()> {
 fn every_mint() -> Vec<String> {
     (0..8).map(mint).collect()
 }
+
+// ---- volumeSearch and tokenTotals from the hours' summaries -----------------------
+
+/// Every page of every search of `searches`, cursors followed, as JSON (or
+/// the error), and every `/totals` of the fixture's tokens (with and
+/// without `quote`).
+fn search_and_totals(f: &Fixture) -> Vec<String> {
+    use token_history::serve::query;
+    let mut out = Vec::new();
+    let s = token_history::thp2::Store::open(&f.dir).unwrap();
+    let sec = |ms: i64| (ms / 1000).to_string();
+    let mut searches: Vec<Vec<(&str, String)>> = Vec::new();
+    for (since, until) in [
+        (H0 * H, (H0 + 1) * H),
+        (H0 * H + 20 * MIN, (H0 + 2) * H + 40 * MIN),
+        ((H0 + 1) * H + 7 * MIN, (H0 + 1) * H + 8 * MIN),
+        ((H0 - 2) * H, (H0 + 23) * H),
+        (H0 * H, OPEN * H + H),
+        ((H0 + 4) * H, OPEN * H + H),
+    ] {
+        for quote in [None, Some(USDC_MINT), Some("auto"), Some("unknown-quote")] {
+            for (min, limit) in [(None, None), (Some("0.3"), Some("2")), (None, Some("1"))] {
+                let mut p = vec![("since", sec(since)), ("until", sec(until))];
+                if let Some(q) = quote {
+                    p.push(("quote", q.into()));
+                }
+                if let Some(m) = min {
+                    p.push(("min", m.into()));
+                }
+                if let Some(l) = limit {
+                    p.push(("limit", l.into()));
+                }
+                searches.push(p);
+            }
+        }
+    }
+    for p in searches {
+        let mut params: query::Params = p.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        params.insert("allowPartial".into(), "true".into());
+        for _ in 0..50 {
+            match query::volume_search_live(&s, f.open.as_ref(), &params) {
+                Ok(v) => {
+                    out.push(v.to_string());
+                    match v["nextCursor"].as_str() {
+                        Some(c) => {
+                            params.insert("cursor".into(), c.into());
+                        }
+                        None => break,
+                    }
+                }
+                Err(e) => {
+                    out.push(format!("error {e:#}"));
+                    break;
+                }
+            }
+        }
+    }
+    let mut s = token_history::thp2::Store::open(&f.dir).unwrap();
+    for m in every_mint().iter().chain([&address("mint", 99)]) {
+        for quote in [None, Some("auto"), Some(USDC_MINT)] {
+            let mut p = query::Params::new();
+            if let Some(q) = quote {
+                p.insert("quote".into(), q.into());
+            }
+            out.push(match query::token_totals_live(&mut s, f.open.as_ref(), m, &p) {
+                Ok(mut v) => {
+                    // Times of the open hour's edge move with the clock.
+                    v["asOfMs"] = Value::Null;
+                    v["coverage"] = Value::Null;
+                    v.to_string()
+                }
+                Err(e) => format!("error {e:#}"),
+            });
+        }
+    }
+    out
+}
+
+/// `volumeSearch` (every page) and `/totals` answer the same from the
+/// hours' summaries as from the index's rows and blocks; summaries corrupt,
+/// stale or missing are read the old way, same answers.
+#[test]
+fn searches_and_totals_from_summaries_equal_reads_of_the_index() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use token_history::serve::query::SUMMARY_HOURS;
+    let f = fixture()?;
+    let before = search_and_totals(&f);
+    assert!(before.iter().filter(|v| v.contains("\"items\":[{")).count() > 20);
+    let mut b = Builder::open(&f.dir)?;
+    for h in HOURS {
+        b.build(h, false)?;
+        assert!(matches!(b.build(h, false)?, Built::Current));
+    }
+    let used = SUMMARY_HOURS.load(Relaxed);
+    let after = search_and_totals(&f);
+    assert!(SUMMARY_HOURS.load(Relaxed) > used + 100);
+    assert_eq!(before.len(), after.len());
+    for (a, b) in before.iter().zip(&after) {
+        assert_eq!(a, b);
+    }
+    // A summary rebuilt from a changed row would differ: the file is the row.
+    let name = |h: i64| token_history::thp2::hour_name(h * H);
+    let summary = |h: i64| f.dir.join("derived").join(name(h)).join("summary.t2");
+    let mut bytes = std::fs::read(summary(H0))?;
+    let n = bytes.len();
+    bytes[n - 10] ^= 0x55;
+    std::fs::write(summary(H0), bytes)?;
+    std::fs::remove_file(summary(H0 + 2))?;
+    let db = rusqlite::Connection::open(f.dir.join("index.sqlite"))?;
+    let has_hash: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('hours') WHERE name='content_hash')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_hash {
+        db.execute_batch("ALTER TABLE hours ADD COLUMN content_hash BLOB")?;
+    }
+    db.execute(
+        "UPDATE hours SET content_hash=randomblob(32) WHERE hour=?1",
+        [H0 + 1],
+    )?;
+    let seen = token_history::derived_summary::CORRUPT_SEEN.load(Relaxed);
+    let damaged = search_and_totals(&f);
+    assert!(token_history::derived_summary::CORRUPT_SEEN.load(Relaxed) > seen);
+    for (a, b) in before.iter().zip(&damaged) {
+        assert_eq!(a, b);
+    }
+    // Rebuilt: from the summaries again, same answers.
+    for h in HOURS {
+        b.build(h, false)?;
+    }
+    for (a, b) in before.iter().zip(&search_and_totals(&f)) {
+        assert_eq!(a, b);
+    }
+    Ok(())
+}
