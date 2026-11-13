@@ -375,7 +375,9 @@ Limits (defaults; the service may tune them):
   given up. Other jobs of the account (other workflows, `onComplete`) wait.
   Several accounts waiting are served one after another; if the account
   waiting got another place or has nothing left to run, the busy account
-  carries on as before. A replay keeps its 30-minute maximum in all: long
+  carries on as before. A place freed this way is kept 2 s for the account
+  waiting: meanwhile a deploy or quote of another account may answer
+  `sandbox_capacity` (retry). A replay keeps its 30-minute maximum in all: long
   reads do not extend it.
 - Per workflow (one invocation or delivery with all its `continue` hops,
   children and `onComplete` functions): 60 s CPU, 1 GiB of history reads,

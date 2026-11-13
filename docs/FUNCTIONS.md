@@ -1572,7 +1572,10 @@ lecture) ; ensuite plus rien ne démarre jusqu'à ce que la place soit rendue.
 Les autres jobs du compte (autres workflows, `onComplete`) attendent. Si
 plusieurs comptes attendent, ils sont servis l'un après l'autre ; si le compte
 qui attendait a eu une autre place ou n'a plus rien à lancer, le compte qui
-occupait la place repart normalement. Un replay garde sa durée maximale de
+occupait la place repart normalement. Une place ainsi libérée est gardée
+2 s pour le compte qui attendait : pendant ce temps, un déploiement ou un
+devis d'un autre compte peut répondre `sandbox_capacity` (réessayer). Un
+replay garde sa durée maximale de
 30 minutes en tout : des lectures longues ne l'allongent pas.
 
 ## Webhooks

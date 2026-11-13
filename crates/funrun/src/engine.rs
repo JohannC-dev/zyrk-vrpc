@@ -405,6 +405,12 @@ impl Engine {
             || replaying >= self.options.replay.parallel as usize
             || state.active.len() >= self.options.max_running
             || self.is_deploying(&job.account, &job.program)
+            // A refused account asks the pool for nothing (no drain for it),
+            // as in the scheduler's rounds.
+            || matches!(
+                self.verdicts.peek(&job.account),
+                Some(Ok(false)) | Some(Err(_))
+            )
             || !self.pool.can_host(&job.account, state.is_awaited(job))
         {
             return Ok(None);
@@ -1138,11 +1144,13 @@ impl Engine {
             }
         }
         let ready = due.len();
-        // Only an account allowed to run keeps a drain for itself.
+        // Only a refusal makes an account lose its drain: an answer still
+        // pending (or a failed lookup) keeps it asking, so a slow gateway
+        // cannot call a drain off and have a new one (a new window) start.
         self.pool.settle_drains(
             due.iter()
                 .map(|job| job.account.as_str())
-                .filter(|account| matches!(verdict(account), Some(Ok(true)))),
+                .filter(|account| !matches!(verdict(account), Some(Ok(false)))),
         );
         let mut queues: BTreeMap<String, Vec<Job>> = BTreeMap::new();
         for job in due {
