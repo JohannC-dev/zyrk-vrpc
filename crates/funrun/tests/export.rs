@@ -223,7 +223,12 @@ async fn frames_cursors_and_measurements() {
             assert_eq!(a.file.len() as u64, b["zstdBytes"].as_u64().unwrap());
             let raw = zstd::stream::decode_all(&a.file[..]).unwrap();
             assert_eq!(&raw[..4], b"ZHB1");
-            assert!(a.usage.as_deref().unwrap().contains("dayBytes="));
+            let usage = a.usage.as_deref().unwrap();
+            assert!(
+                usage.starts_with("bytes=") && usage.contains(";readMs="),
+                "{usage}"
+            );
+            assert!(!usage.contains("dayBytes"), "no daily budget: {usage}");
             hours.push(hour);
             after = Some(hour);
         } else if let Some(c) = a.meta["resumeAfterHour"].as_i64() {
@@ -267,31 +272,27 @@ async fn a_read_stops_between_hours_at_its_deadline() {
     h.close().await;
 }
 
+/// No daily budget: an account that already exported a lot today (far more
+/// than the old 4 GiB / 30 min budget, in its measurements) still exports.
 #[tokio::test]
-async fn the_daily_budget_is_enforced_and_clear() {
+async fn there_is_no_daily_budget() {
     let built = store();
     let h = Harness::new();
-    let limits = ExportLimits {
-        daily_bytes: 1,
-        ..ExportLimits::default()
-    };
-    let s = serve(&h, Some(export(&built, limits))).await;
+    let s = serve(&h, Some(export(&built, ExportLimits::default()))).await;
+    let now = funrun::model::now_ms();
+    h.engine
+        .db
+        .tx(|st| st.measure_export("acct", now, 1 << 40, 86_400_000.0))
+        .unwrap();
     let mint = address("mint", 0);
-    let first = s
-        .get(&path("token", &mint, None), "acct", Some(TOKEN))
-        .await;
-    assert_eq!(first.status, 200);
-    let over = s
-        .get(&path("token", &mint, Some(H0)), "acct", Some(TOKEN))
-        .await;
-    assert_eq!(over.status, 429);
-    assert_eq!(over.meta["error"]["code"], "export_budget_exhausted");
-    assert!(over.meta["retryAfterMs"].as_i64().unwrap() > 0);
-    // Another account has its own budget.
-    let other = s
-        .get(&path("token", &mint, None), "other", Some(TOKEN))
-        .await;
-    assert_eq!(other.status, 200);
+    for after in [None, Some(H0)] {
+        let r = s
+            .get(&path("token", &mint, after), "acct", Some(TOKEN))
+            .await;
+        assert_eq!(r.status, 200, "{}", r.meta);
+    }
+    let (status, _, _, _) = s.json(&format!("/v1/info/{mint}"), "acct").await;
+    assert_eq!(status, 200);
     h.close().await;
 }
 
@@ -536,7 +537,6 @@ async fn data_routes_have_the_guards_of_the_export() {
     }
     // The funrun token.
     let limits = ExportLimits {
-        daily_bytes: 1,
         global: 2,
         ..ExportLimits::default()
     };
@@ -551,17 +551,14 @@ async fn data_routes_have_the_guards_of_the_export() {
         (429, json!("export_busy"))
     );
     drop(held);
-    // The daily budget, in the bytes of the answers: spent by the first.
+    // No daily budget: the reads that follow all pass.
     assert_eq!(s.json(&totals, "acct").await.0, 200);
-    let (status, body, _, _) = s.json(&format!("/v1/info/{mint}"), "acct").await;
-    assert_eq!(status, 429);
-    assert_eq!(body["error"]["code"], "export_budget_exhausted");
-    assert!(body["retryAfterMs"].as_i64().unwrap() > 0);
-    let (status, body, _, _) = s.json(&path("token", &mint, None), "acct").await;
-    assert_eq!(
-        (status, body["error"]["code"].clone()),
-        (429, json!("export_budget_exhausted"))
-    );
+    let (status, _, _, _) = s.json(&format!("/v1/info/{mint}"), "acct").await;
+    assert_eq!(status, 200);
+    let hour = s
+        .get(&path("token", &mint, None), "acct", Some(TOKEN))
+        .await;
+    assert_eq!(hour.status, 200, "{}", hour.meta);
     assert_eq!(s.json(&totals, "other").await.0, 200);
     // Not URL-encoded UTF-8.
     let (status, body, _, _) = s.json("/v1/volume/search?since=%ff", "other").await;
@@ -573,8 +570,8 @@ async fn data_routes_have_the_guards_of_the_export() {
 }
 
 /// A read the request gave up on (its deadline passed: `history_timeout`)
-/// still does its work on its blocking thread: it is charged to the day's
-/// budget when it ends, as any other read.
+/// still does its work on its blocking thread: it is counted in the day's
+/// measurements when it ends, as any other read.
 #[tokio::test]
 async fn a_read_the_request_gave_up_on_is_charged_all_the_same() {
     use funrun::export::DataCall;

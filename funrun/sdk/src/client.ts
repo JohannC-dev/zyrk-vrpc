@@ -320,7 +320,8 @@ const planFor = (
 /**
  * What a crash-restart of the service (or a gateway losing it) answers:
  * a held check that fails so gets one plain check before the wait fails
- * (`recover`). Quotas (429) and every other 4xx are never retried.
+ * (`recover`). A 429 (the gateway's rate limit, 30 requests a second per
+ * account) and every other 4xx are never retried.
  */
 const transient = (error: RequestError): boolean =>
   error instanceof NetworkError ||

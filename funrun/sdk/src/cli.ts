@@ -232,7 +232,9 @@ const exportCommand = Command.make(
       "Also save every page of ctx.data.volumeSearch(<json params>)",
     ),
     rpm: Flag.Int("rpm").pipe(
-      Flag.withDescription("At most this many requests per minute"),
+      Flag.withDescription(
+        "At most this many requests per minute (optional: the server allows 30 a second per account)",
+      ),
       Flag.optional,
     ),
     out: Flag.String("out").pipe(

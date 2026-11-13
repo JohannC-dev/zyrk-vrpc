@@ -22,7 +22,7 @@ defmodule GatewayWeb.KeyRecheckTest do
           "status" => "active",
           "accountStatus" => "active",
           "accountId" => "account-recheck",
-          "limits" => %{"rpm" => 1000, "daily" => 10_000, "ws" => 1, "subs" => 5}
+          "limits" => %{"ws" => 1, "subs" => 5}
         },
         changes
       )
@@ -46,7 +46,7 @@ defmodule GatewayWeb.KeyRecheckTest do
     end)
 
     Keys.put_all(rows())
-    Gateway.RateLimit.forget(@id)
+    Gateway.RateLimit.reset()
     :ok
   end
 
@@ -87,7 +87,7 @@ defmodule GatewayWeb.KeyRecheckTest do
   test "a history answer goes out unchanged when the key's rights did not change" do
     result =
       totals(fn ->
-        Keys.put_all(rows(%{"limits" => %{"rpm" => 1, "daily" => 1, "ws" => 0, "subs" => 0}}))
+        Keys.put_all(rows(%{"limits" => %{"ws" => 0, "subs" => 0}}))
       end)
 
     assert result.status == 200

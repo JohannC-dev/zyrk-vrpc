@@ -340,7 +340,7 @@ test("export: history_timeout is not retried in a loop; 503 is, a few times", as
   rmSync(out, { recursive: true });
 });
 
-test("export: a daily budget stops the export with a clear error; export_busy waits", async () => {
+test("export: a long wait (an older server's daily budget) stops the export with a clear error; export_busy and rate_limited wait", async () => {
   const out = mkdtempSync(join(tmpdir(), "zyrk-export-"));
   const budget = asFetch(async () =>
     Response.json(
@@ -374,6 +374,23 @@ test("export: a daily budget stops the export with a clear error; export_busy wa
   );
   await exportHistory(
     { url: "http://api.test", apiKey: "k", fetch: busy },
+    out,
+    read,
+  );
+  assert.equal(calls, 2);
+  // The gateway's rate limit: 429 with Retry-After in seconds, then retried.
+  calls = 0;
+  const limited = asFetch(async () =>
+    ++calls === 1
+      ? Response.json(
+          { error: "rate_limited" },
+          { status: 429, headers: { "retry-after": "1" } },
+        )
+      : answer(null),
+  );
+  rmSync(out, { recursive: true });
+  await exportHistory(
+    { url: "http://api.test", apiKey: "k", fetch: limited },
     out,
     read,
   );

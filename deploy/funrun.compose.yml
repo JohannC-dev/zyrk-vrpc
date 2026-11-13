@@ -150,10 +150,8 @@ services:
       FUNRUN_REPLAY_FEED_MB: ${FUNRUN_REPLAY_FEED_MB:-16}
       FUNRUN_REPLAY_FEED_ACCOUNT_MB: ${FUNRUN_REPLAY_FEED_ACCOUNT_MB:-32}
       FUNRUN_REPLAY_FEED_WAIT_MS: ${FUNRUN_REPLAY_FEED_WAIT_MS:-120000}
-      # --- History export for local runs (zyrk export). Per account and UTC
-      # day: bytes (MiB) and read time (s); reads at once, all accounts.
-      FUNRUN_EXPORT_DAILY_MB: ${FUNRUN_EXPORT_DAILY_MB:-4096}
-      FUNRUN_EXPORT_DAILY_READ_S: ${FUNRUN_EXPORT_DAILY_READ_S:-1800}
+      # --- History export for local runs (zyrk export). No daily budget:
+      # reads at once, all accounts (one per account).
       FUNRUN_EXPORT_GLOBAL: ${FUNRUN_EXPORT_GLOBAL:-4}
       # One request: hours scanned, largest hour (MiB), read time (ms, < 15 s).
       FUNRUN_EXPORT_MAX_HOURS: ${FUNRUN_EXPORT_MAX_HOURS:-48}

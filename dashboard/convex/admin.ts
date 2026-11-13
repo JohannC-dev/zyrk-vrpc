@@ -1,7 +1,7 @@
 import { v } from "convex/values";
 import { mutation, query } from "./_generated/server";
-import { accountStatus, limits } from "./schema";
-import { DEFAULT_LIMITS, bumpAuthVersion, requireAdmin } from "./lib";
+import { accountStatus } from "./schema";
+import { accountLimits, bumpAuthVersion, requireAdmin } from "./lib";
 
 export const users = query({
   args: {},
@@ -14,7 +14,7 @@ export const users = query({
       name: u.name,
       role: u.role,
       status: u.status,
-      limits: u.limits ?? DEFAULT_LIMITS,
+      limits: accountLimits(u),
       functionsEnabled: u.functionsEnabled ?? false,
       createdAt: u._creationTime,
       reviewedAt: u.reviewedAt,
@@ -33,14 +33,17 @@ export const setStatus = mutation({
   },
 });
 
+// WebSocket limits only: the HTTP rate limit is the same for every account
+// (RATE_LIMIT_PER_SECOND) and there is no daily quota. Saving drops the old
+// `rpm`/`daily` of the document.
 export const setLimits = mutation({
-  args: { userId: v.id("users"), limits },
+  args: { userId: v.id("users"), limits: v.object({ ws: v.number(), subs: v.number() }) },
   handler: async (ctx, { userId, limits: l }) => {
     await requireAdmin(ctx);
-    for (const n of [l.rpm, l.daily, l.ws, l.subs]) {
+    for (const n of [l.ws, l.subs]) {
       if (!Number.isInteger(n) || n < 0 || n > 10_000_000) throw new Error("invalid_limit");
     }
-    await ctx.db.patch(userId, { limits: l });
+    await ctx.db.patch(userId, { limits: { ws: l.ws, subs: l.subs } });
     await bumpAuthVersion(ctx);
   },
 });
