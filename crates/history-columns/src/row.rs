@@ -329,7 +329,8 @@ pub(crate) const POW10: [f64; 23] = [
 pub(crate) const EXACT: i128 = 1 << 53;
 /// `n / 10^scale` rounded once, as parsing its decimal text would.
 pub(crate) fn decimal_f64(n: i128, scale: u32) -> f64 {
-    if n.abs() < EXACT && (scale as usize) < POW10.len() {
+    // `unsigned_abs`: `abs` overflows on `i128::MIN` (a fuzzed value).
+    if n.unsigned_abs() < EXACT.unsigned_abs() && (scale as usize) < POW10.len() {
         // Both operands are exact: IEEE division rounds correctly.
         return n as f64 / POW10[scale as usize];
     }
@@ -1160,6 +1161,8 @@ mod tests {
             (1 << 60, 9),
             (3, 25),
             (999_999_999_999, 12),
+            (i128::MIN, 9),
+            (i128::MAX, 0),
         ] {
             let text = history::dec_text(n, s);
             assert_eq!(decimal_f64(n, s), text.parse::<f64>().unwrap(), "{text}");
