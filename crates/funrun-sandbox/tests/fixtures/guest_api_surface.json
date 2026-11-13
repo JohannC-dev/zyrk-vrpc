@@ -172,7 +172,7 @@
               "name"
             ],
             "proto": "Function.prototype",
-            "src": "(key, w) => {\n    if (typeof key !== \"string\") throw fail(\"invalid_argument\", \"Expected an address string\");\n    const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx } = checkWindow(w);\n    return freeze({\n      [asyncIterator]() {\n        let after = null;\n        let done = false;\n        return {\n          async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          },\n          async return(value) {\n            done = true;\n            return { done: true, value };\n          },\n          [asyncIterator]() {\n            return this;\n          },\n        };\n      },\n    });\n  }"
+            "src": "(key, w) => {\n    if (typeof key !== \"string\") throw fail(\"invalid_argument\", \"Expected an address string\");\n    const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx, columns } =\n      checkWindow(w);\n    return freeze({\n      [asyncIterator]() {\n        let after = null;\n        let done = false;\n        return {\n          async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx, columns);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          },\n          async return(value) {\n            done = true;\n            return { done: true, value };\n          },\n          [asyncIterator]() {\n            return this;\n          },\n        };\n      },\n    });\n  }"
           },
           "writable": false
         }
@@ -191,7 +191,7 @@
               "name"
             ],
             "proto": "Function.prototype",
-            "src": "(key, w) => {\n    if (typeof key !== \"string\") throw fail(\"invalid_argument\", \"Expected an address string\");\n    const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx } = checkWindow(w);\n    return freeze({\n      [asyncIterator]() {\n        let after = null;\n        let done = false;\n        return {\n          async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          },\n          async return(value) {\n            done = true;\n            return { done: true, value };\n          },\n          [asyncIterator]() {\n            return this;\n          },\n        };\n      },\n    });\n  }"
+            "src": "(key, w) => {\n    if (typeof key !== \"string\") throw fail(\"invalid_argument\", \"Expected an address string\");\n    const { since, until, side, allowPartial, withSignatures, withMarket, withEvents, withOrder, withTx, columns } =\n      checkWindow(w);\n    return freeze({\n      [asyncIterator]() {\n        let after = null;\n        let done = false;\n        return {\n          async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx, columns);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          },\n          async return(value) {\n            done = true;\n            return { done: true, value };\n          },\n          [asyncIterator]() {\n            return this;\n          },\n        };\n      },\n    });\n  }"
           },
           "writable": false
         }
@@ -267,7 +267,7 @@
         "stack",
         "message"
       ],
-      "stack": "TypeError: guest\n    at program.js:121:36\n    at Object.surface (program.js:121:62)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "TypeError: guest\n    at program.js:121:36\n    at Object.surface (program.js:121:62)\n    at async invoke (funrun:bootstrap:546:16)\n    at async funrun:bootstrap:620:21"
     },
     "guestInLoop": {
       "ctor": "Error",
@@ -277,7 +277,7 @@
         "stack",
         "message"
       ],
-      "stack": "Error: inside 498192\n    at Object.surface (program.js:119:67)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "Error: inside 498192\n    at Object.surface (program.js:119:67)\n    at async invoke (funrun:bootstrap:546:16)\n    at async funrun:bootstrap:620:21"
     },
     "info": {
       "code": "invalid_argument",
@@ -289,7 +289,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: Expected a mint address\n    at Object.tokenInfo (funrun:bootstrap:555:47)\n    at Object.surface (program.js:116:36)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "Error: Expected a mint address\n    at Object.tokenInfo (funrun:bootstrap:570:47)\n    at Object.surface (program.js:116:36)\n    at async invoke (funrun:bootstrap:546:16)\n    at async funrun:bootstrap:620:21"
     },
     "side": {
       "code": "invalid_argument",
@@ -301,7 +301,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: side must be \"buy\" or \"sell\"\n    at checkWindow (funrun:bootstrap:202:13)\n    at Object.walletTrades (funrun:bootstrap:207:109)\n    at Object.surface (program.js:114:18)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "Error: side must be \"buy\" or \"sell\"\n    at checkWindow (funrun:bootstrap:216:13)\n    at Object.walletTrades (funrun:bootstrap:222:7)\n    at Object.surface (program.js:114:18)\n    at async invoke (funrun:bootstrap:546:16)\n    at async funrun:bootstrap:620:21"
     },
     "totals": {
       "code": "invalid_argument",
@@ -313,7 +313,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: Expected a mint address\n    at Object.tokenTotals (funrun:bootstrap:549:47)\n    at Object.surface (program.js:115:38)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "Error: Expected a mint address\n    at Object.tokenTotals (funrun:bootstrap:564:47)\n    at Object.surface (program.js:115:38)\n    at async invoke (funrun:bootstrap:546:16)\n    at async funrun:bootstrap:620:21"
     },
     "tradesKey": {
       "code": "invalid_argument",
@@ -325,7 +325,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: Expected an address string\n    at Object.tokenTrades (funrun:bootstrap:206:40)\n    at Object.surface (program.js:112:18)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "Error: Expected an address string\n    at Object.tokenTrades (funrun:bootstrap:220:40)\n    at Object.surface (program.js:112:18)\n    at async invoke (funrun:bootstrap:546:16)\n    at async funrun:bootstrap:620:21"
     },
     "tradesWindow": {
       "code": "invalid_argument",
@@ -337,7 +337,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: sinceMs and untilMs must be numbers (ms since epoch)\n    at checkWindow (funrun:bootstrap:199:13)\n    at Object.tokenTrades (funrun:bootstrap:207:109)\n    at Object.surface (program.js:113:18)\n    at async invoke (funrun:bootstrap:531:16)\n    at async funrun:bootstrap:605:21"
+      "stack": "Error: sinceMs and untilMs must be numbers (ms since epoch)\n    at checkWindow (funrun:bootstrap:213:13)\n    at Object.tokenTrades (funrun:bootstrap:222:7)\n    at Object.surface (program.js:113:18)\n    at async invoke (funrun:bootstrap:546:16)\n    at async funrun:bootstrap:620:21"
     },
     "volume": {
       "done": false,
@@ -443,7 +443,7 @@
               "name"
             ],
             "proto": "Function.prototype",
-            "src": "[asyncIterator]() {\n        let after = null;\n        let done = false;\n        return {\n          async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          },\n          async return(value) {\n            done = true;\n            return { done: true, value };\n          },\n          [asyncIterator]() {\n            return this;\n          },\n        };\n      }"
+            "src": "[asyncIterator]() {\n        let after = null;\n        let done = false;\n        return {\n          async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx, columns);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          },\n          async return(value) {\n            done = true;\n            return { done: true, value };\n          },\n          [asyncIterator]() {\n            return this;\n          },\n        };\n      }"
           },
           "writable": false
         }
@@ -470,7 +470,7 @@
               "name"
             ],
             "proto": "[object AsyncFunction]:constructor,Symbol(Symbol.toStringTag)",
-            "src": "async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          }"
+            "src": "async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx, columns);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          }"
           },
           "writable": true
         }
@@ -1061,7 +1061,7 @@
               "name"
             ],
             "proto": "Function.prototype",
-            "src": "[asyncIterator]() {\n        let after = null;\n        let done = false;\n        return {\n          async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          },\n          async return(value) {\n            done = true;\n            return { done: true, value };\n          },\n          [asyncIterator]() {\n            return this;\n          },\n        };\n      }"
+            "src": "[asyncIterator]() {\n        let after = null;\n        let done = false;\n        return {\n          async next() {\n            if (done) return { done: true, value: undefined };\n            const batch = N.read(kind, key, since, until, side, allowPartial, withSignatures, after, withMarket, withEvents, withOrder, withTx, columns);\n            if (batch === null) {\n              done = true;\n              return { done: true, value: undefined };\n            }\n            after = batch.hour;\n            return { done: false, value: batch };\n          },\n          async return(value) {\n            done = true;\n            return { done: true, value };\n          },\n          [asyncIterator]() {\n            return this;\n          },\n        };\n      }"
           },
           "writable": false
         }
