@@ -884,6 +884,42 @@ fn volume_search_reads_the_hours_around_the_window_and_whole_days_only() -> Resu
     Ok(())
 }
 
+/// A whole-day row (`hod` -1) is never covered by an hour's summary: with a
+/// summary of 23:00 of the day before (the margin hour of a window at 00:00),
+/// the day's tokens are still found.
+#[test]
+fn volume_search_reads_whole_day_rows_next_to_a_summarized_hour() -> Result<()> {
+    let dir = fixture(&[row(1, true)])?;
+    let d = HOUR / 24 + 1;
+    let h0 = d * 24;
+    let name = |n: u8| bs58::encode([n; 32]).into_string();
+    let (b, f) = (name(31), name(32));
+    let ms = |h: i64, min: i64| h * 3_600_000 + min * 60_000;
+    add_token(
+        dir.path(),
+        &b,
+        (d - 1, 23),
+        &[23],
+        Some(&[trade(&b, ms(h0 - 1, 30))]),
+    )?;
+    add_token(
+        dir.path(),
+        &f,
+        (d, -1),
+        &[0],
+        Some(&[trade(&f, ms(h0, 20))]),
+    )?;
+    let s = Store::snapshot(dir.path())?;
+    let name23 = token_history::thp2::hour_row(&s.db, h0 - 1)?.unwrap().name;
+    let sm = token_history::derived_summary::of_index(&s, h0 - 1, Default::default())?.unwrap();
+    token_history::derived_summary::write(dir.path(), &name23, &sm)?;
+    let s = Store::snapshot(dir.path())?;
+    assert!(token_history::derived_summary::current(dir.path(), &s.db, h0 - 1).is_some());
+    assert_eq!(volume_mints(&s, h0, h0 + 1)?, vec![f.clone()]);
+    assert_eq!(volume_mints(&s, h0 - 1, h0)?, vec![b.clone()]);
+    Ok(())
+}
+
 /// `volume_search` of `[since_h, until_h)` hours, `until` moved back by
 /// `early` seconds.
 fn volume_search_err(s: &Store, since_h: i64, until_h: i64, early: i64) -> Result<Value> {

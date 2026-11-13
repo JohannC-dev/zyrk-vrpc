@@ -614,3 +614,30 @@ fn searches_and_totals_from_summaries_equal_reads_of_the_index() -> Result<()> {
     }
     Ok(())
 }
+
+/// A derived file that cannot be opened now (here: no permission) is
+/// `Unreadable`, not corrupt, and reads fall back to the blocks.
+#[test]
+fn an_unopenable_derived_file_is_unreadable_and_reads_use_the_blocks() -> Result<()> {
+    use history_columns::derived::{DerivedHour, Unusable};
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture()?;
+    let (with, without) = readers(&f)?;
+    let n = same_reads(&with, &without);
+    let mut b = Builder::open(&f.dir)?;
+    b.build(H0, false)?;
+    let name = token_history::thp2::hour_name(H0 * H);
+    let p = history_columns::derived::path(&f.dir, &name);
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000))?;
+    if std::fs::File::open(&p).is_ok() {
+        return Ok(()); // root ignores permissions
+    }
+    assert!(matches!(
+        DerivedHour::open(&f.dir, &name),
+        Err(Unusable::Unreadable(_))
+    ));
+    assert_eq!(same_reads(&with, &without), n);
+    assert_eq!(with.derived_hours(), 0);
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644))?;
+    Ok(())
+}

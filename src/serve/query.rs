@@ -1742,7 +1742,10 @@ fn search(s: &Store, open: Option<&dyn LiveCurves>, p: &Params) -> Result<Value>
                 for (mint, hod) in reader.keys(place, day, lo, hi)? {
                     budget.check()?;
                     count_work(|w| w.rows_scanned += 1);
-                    if !s.published(day, hod) || summarized.contains(&(day * 24 + hod)) {
+                    // A whole-day row (`hod` -1) is never covered by an hour's summary.
+                    if !s.published(day, hod)
+                        || (hod >= 0 && summarized.contains(&(day * 24 + hod)))
+                    {
                         continue;
                     }
                     reader.push((mint, day, hod));

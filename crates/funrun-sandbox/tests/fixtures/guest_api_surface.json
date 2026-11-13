@@ -267,7 +267,7 @@
         "stack",
         "message"
       ],
-      "stack": "TypeError: guest\n    at program.js:121:36\n    at Object.surface (program.js:121:62)\n    at async invoke (funrun:bootstrap:563:16)\n    at async funrun:bootstrap:637:21"
+      "stack": "TypeError: guest\n    at program.js:121:36\n    at Object.surface (program.js:121:62)\n    at async invoke (funrun:bootstrap:570:16)\n    at async funrun:bootstrap:644:21"
     },
     "guestInLoop": {
       "ctor": "Error",
@@ -277,7 +277,7 @@
         "stack",
         "message"
       ],
-      "stack": "Error: inside 498192\n    at Object.surface (program.js:119:67)\n    at async invoke (funrun:bootstrap:563:16)\n    at async funrun:bootstrap:637:21"
+      "stack": "Error: inside 498192\n    at Object.surface (program.js:119:67)\n    at async invoke (funrun:bootstrap:570:16)\n    at async funrun:bootstrap:644:21"
     },
     "info": {
       "code": "invalid_argument",
@@ -289,7 +289,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: Expected a mint address\n    at Object.tokenInfo (funrun:bootstrap:587:47)\n    at Object.surface (program.js:116:36)\n    at async invoke (funrun:bootstrap:563:16)\n    at async funrun:bootstrap:637:21"
+      "stack": "Error: Expected a mint address\n    at Object.tokenInfo (funrun:bootstrap:594:47)\n    at Object.surface (program.js:116:36)\n    at async invoke (funrun:bootstrap:570:16)\n    at async funrun:bootstrap:644:21"
     },
     "side": {
       "code": "invalid_argument",
@@ -301,7 +301,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: side must be \"buy\" or \"sell\"\n    at checkWindow (funrun:bootstrap:216:13)\n    at Object.walletTrades (funrun:bootstrap:222:7)\n    at Object.surface (program.js:114:18)\n    at async invoke (funrun:bootstrap:563:16)\n    at async funrun:bootstrap:637:21"
+      "stack": "Error: side must be \"buy\" or \"sell\"\n    at checkWindow (funrun:bootstrap:223:13)\n    at Object.walletTrades (funrun:bootstrap:229:7)\n    at Object.surface (program.js:114:18)\n    at async invoke (funrun:bootstrap:570:16)\n    at async funrun:bootstrap:644:21"
     },
     "totals": {
       "code": "invalid_argument",
@@ -313,7 +313,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: Expected a mint address\n    at Object.tokenTotals (funrun:bootstrap:581:47)\n    at Object.surface (program.js:115:38)\n    at async invoke (funrun:bootstrap:563:16)\n    at async funrun:bootstrap:637:21"
+      "stack": "Error: Expected a mint address\n    at Object.tokenTotals (funrun:bootstrap:588:47)\n    at Object.surface (program.js:115:38)\n    at async invoke (funrun:bootstrap:570:16)\n    at async funrun:bootstrap:644:21"
     },
     "tradesKey": {
       "code": "invalid_argument",
@@ -325,7 +325,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: Expected an address string\n    at Object.tokenTrades (funrun:bootstrap:220:40)\n    at Object.surface (program.js:112:18)\n    at async invoke (funrun:bootstrap:563:16)\n    at async funrun:bootstrap:637:21"
+      "stack": "Error: Expected an address string\n    at Object.tokenTrades (funrun:bootstrap:227:40)\n    at Object.surface (program.js:112:18)\n    at async invoke (funrun:bootstrap:570:16)\n    at async funrun:bootstrap:644:21"
     },
     "tradesWindow": {
       "code": "invalid_argument",
@@ -337,7 +337,7 @@
         "message",
         "code"
       ],
-      "stack": "Error: sinceMs and untilMs must be numbers (ms since epoch)\n    at checkWindow (funrun:bootstrap:213:13)\n    at Object.tokenTrades (funrun:bootstrap:222:7)\n    at Object.surface (program.js:113:18)\n    at async invoke (funrun:bootstrap:563:16)\n    at async funrun:bootstrap:637:21"
+      "stack": "Error: sinceMs and untilMs must be numbers (ms since epoch)\n    at checkWindow (funrun:bootstrap:220:13)\n    at Object.tokenTrades (funrun:bootstrap:229:7)\n    at Object.surface (program.js:113:18)\n    at async invoke (funrun:bootstrap:570:16)\n    at async funrun:bootstrap:644:21"
     },
     "volume": {
       "done": false,

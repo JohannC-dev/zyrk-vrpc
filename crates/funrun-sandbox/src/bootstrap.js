@@ -205,6 +205,13 @@
       for (let i = 0; i < n; i++) {
         const c = rawColumns[i];
         if (typeof c !== "string") throw fail("invalid_argument", "columns must be an array of column names");
+        // Names are joined by "," for the reader: a name that is empty or
+        // holds one is not a column (as the local runner says).
+        if (c === "" || c.includes(","))
+          throw fail(
+            "invalid_argument",
+            'Unknown column in columns (names of HourBatch columns, e.g. "timeMs", "market.flags")',
+          );
         text = i === 0 ? c : text + "," + c;
       }
       columns = text;

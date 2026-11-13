@@ -550,6 +550,9 @@ pub enum Unusable {
     Stale(&'static str),
     /// A CRC, a length or the decoding failed.
     Corrupt(String),
+    /// The file could not be opened or read now (too many open files, an
+    /// I/O error): read from blocks, not reported as corrupt.
+    Unreadable(String),
 }
 impl std::error::Error for Unusable {}
 impl std::fmt::Display for Unusable {
@@ -558,6 +561,7 @@ impl std::fmt::Display for Unusable {
             Unusable::Missing => write!(f, "missing"),
             Unusable::Stale(w) => write!(f, "stale ({w})"),
             Unusable::Corrupt(e) => write!(f, "corrupt ({e})"),
+            Unusable::Unreadable(e) => write!(f, "unreadable ({e})"),
         }
     }
 }
@@ -650,7 +654,7 @@ impl DerivedHour {
         let file = match File::open(path(dir, name)) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Unusable::Missing),
-            Err(e) => return Err(Unusable::Corrupt(e.to_string())),
+            Err(e) => return Err(Unusable::Unreadable(e.to_string())),
         };
         let data = read_all(&file).map_err(|e| Unusable::Corrupt(e.to_string()))?;
         Self::parse(data).map_err(|e| match e.downcast::<Unusable>() {
@@ -807,7 +811,7 @@ fn tail(dir: &Path, name: &str) -> Result<(File, u64, Footer), Unusable> {
     let file = match File::open(path(dir, name)) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Unusable::Missing),
-        Err(e) => return Err(Unusable::Corrupt(e.to_string())),
+        Err(e) => return Err(Unusable::Unreadable(e.to_string())),
     };
     let len = file.metadata().map_err(|e| corrupt(e.into()))?.len();
     if len < FOOTER as u64 {

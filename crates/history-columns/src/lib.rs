@@ -396,8 +396,9 @@ pub struct ColumnsReader {
 }
 
 const POOL: usize = 16;
-/// Derived files a reader keeps open for reads of a few chunks.
-const DERIVED_OPEN: usize = 512;
+/// Derived files a reader keeps open for reads of a few chunks: well under
+/// a sandbox's open-file limit (256), whatever the window read.
+const DERIVED_OPEN: usize = 32;
 
 impl ColumnsReader {
     pub fn open(dir: &Path, live: Live) -> Result<Self> {
@@ -602,9 +603,12 @@ impl ColumnsReader {
             .ok_or(derived::Unusable::Stale("revision"))?;
         let p = Arc::new(derived::Partial::open(&self.dir, &files, seal)?);
         let mut cache = self.derived.lock().unwrap();
-        // Bounded (each holds a file open): dropped whole when full.
-        if cache.len() >= DERIVED_OPEN {
-            cache.clear();
+        // Bounded (each holds a file open): the oldest hour goes first.
+        while cache.len() >= DERIVED_OPEN {
+            let Some(&oldest) = cache.keys().min() else {
+                break;
+            };
+            cache.remove(&oldest);
         }
         cache.insert(hour, p.clone());
         Ok(p)
