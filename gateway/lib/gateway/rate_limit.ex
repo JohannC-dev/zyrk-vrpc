@@ -16,6 +16,8 @@ defmodule Gateway.RateLimit do
   """
   @table :gateway_ratelimit
   @per_second 30
+  # One admitted request in this many sweeps the buckets that are full.
+  @sweep_every 1024
 
   def init_table do
     if :ets.whereis(@table) == :undefined,
@@ -32,32 +34,60 @@ defmodule Gateway.RateLimit do
 
   def limit(key, name), do: Map.fetch!(key["limits"], name)
 
-  def hit(key, now_ms \\ System.system_time(:millisecond)) do
-    bucket = bucket(key)
+  # `now_ms` only for tests; otherwise a monotonic clock (a wall clock
+  # moved back would refuse every active account for that long).
+  def hit(key, at_ms \\ nil) do
+    now_ms = at_ms || System.monotonic_time(:millisecond)
 
-    # One admission at a time per bucket (an account's keys share it).
-    :global.trans({{__MODULE__, bucket}, self()}, fn ->
-      rate = per_second()
-      now = now_ms * rate
-      burst = rate * 1000
-
-      tat =
-        case :ets.lookup(@table, {:bucket, bucket}) do
-          [{_, ^rate, t}] -> max(t, now)
-          _ -> now
-        end
-
-      next = tat + 1000
-
-      if next - now > burst do
-        wait_ms = div(next - now - burst + rate - 1, rate)
-        {:error, :rate_limited, max(1, div(wait_ms + 999, 1000))}
-      else
-        :ets.insert(@table, {{:bucket, bucket}, rate, next})
+    # Lock-free: a compare-and-swap on the bucket's row, retried when another
+    # request of the account changed it meanwhile (a lock would make a burst
+    # of the account's requests sleep on it, up to hundreds of ms).
+    case admit({:bucket, bucket(key)}, per_second(), now_ms) do
+      :ok ->
+        # Not with a test's clock: it would not compare with the real one.
+        if at_ms == nil and :rand.uniform(@sweep_every) == 1, do: sweep(now_ms)
         Gateway.Usage.incr_request(key, 1)
         :ok
-      end
-    end)
+
+      refused ->
+        refused
+    end
+  end
+
+  defp admit(id, rate, now_ms) do
+    now = now_ms * rate
+    burst = rate * 1000
+
+    case :ets.lookup(@table, id) do
+      [] ->
+        if :ets.insert_new(@table, {id, rate, now + 1000}),
+          do: :ok,
+          else: admit(id, rate, now_ms)
+
+      [{^id, r, t} = old] ->
+        tat = if r == rate, do: max(t, now), else: now
+        next = tat + 1000
+
+        if next - now > burst do
+          wait_ms = div(next - now - burst + rate - 1, rate)
+          {:error, :rate_limited, max(1, div(wait_ms + 999, 1000))}
+        else
+          swap = [{old, [], [{:const, {id, rate, next}}]}]
+
+          if :ets.select_replace(@table, swap) == 1,
+            do: :ok,
+            else: admit(id, rate, now_ms)
+        end
+    end
+  end
+
+  # A bucket whose time is past is full: dropping it changes nothing, and
+  # buckets of accounts gone or idle do not pile up.
+  @doc false
+  def sweep(now_ms) do
+    :ets.select_delete(@table, [
+      {{{:bucket, :_}, :"$1", :"$2"}, [{:<, :"$2", {:*, now_ms, :"$1"}}], [true]}
+    ])
   end
 
   defp bucket(key) do

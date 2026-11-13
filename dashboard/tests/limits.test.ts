@@ -42,8 +42,8 @@ test("an admin edits ws and subs only; saving drops the old rpm/daily", async ()
   assert.deepEqual(doc?.limits, { ws: 4, subs: 9 });
   const listed = (await admin.query(app.api.admin.users, {})).find((u) => u.id === ids.alice);
   assert.deepEqual(listed?.limits, { ws: 4, subs: 9 });
-  await assert.rejects(
-    admin.mutation(app.api.admin.setLimits, { userId: ids.alice, limits: { ws: 4, subs: 9, rpm: 1, daily: 1 } as never }),
-  );
+  // An older admin page still sends rpm/daily: accepted, ignored, never stored.
+  await admin.mutation(app.api.admin.setLimits, { userId: ids.alice, limits: { ws: 5, subs: 9, rpm: 1, daily: 1 } });
+  assert.deepEqual((await t.run(({ db }) => db.get(ids.alice)))?.limits, { ws: 5, subs: 9 });
   await assert.rejects(admin.mutation(app.api.admin.setLimits, { userId: ids.alice, limits: { ws: -1, subs: 9 } }), /invalid_limit/);
 });

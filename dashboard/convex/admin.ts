@@ -37,7 +37,12 @@ export const setStatus = mutation({
 // (RATE_LIMIT_PER_SECOND) and there is no daily quota. Saving drops the old
 // `rpm`/`daily` of the document.
 export const setLimits = mutation({
-  args: { userId: v.id("users"), limits: v.object({ ws: v.number(), subs: v.number() }) },
+  // `rpm`/`daily` still accepted (and ignored) from an admin page older than
+  // this Convex, for the minutes the two are not deployed together.
+  args: {
+    userId: v.id("users"),
+    limits: v.object({ ws: v.number(), subs: v.number(), rpm: v.optional(v.number()), daily: v.optional(v.number()) }),
+  },
   handler: async (ctx, { userId, limits: l }) => {
     await requireAdmin(ctx);
     for (const n of [l.ws, l.subs]) {

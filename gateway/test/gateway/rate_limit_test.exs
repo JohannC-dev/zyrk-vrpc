@@ -95,6 +95,31 @@ defmodule Gateway.RateLimitTest do
     assert Usage.today(id, :requests) == 3
   end
 
+  test "a burst of 30 concurrent requests of an account is admitted at once" do
+    k = account_key(account())
+    started = System.monotonic_time(:millisecond)
+
+    results =
+      1..30
+      |> Task.async_stream(fn _ -> RateLimit.hit(k) end, max_concurrency: 30)
+      |> Enum.map(fn {:ok, result} -> result end)
+
+    assert Enum.all?(results, &(&1 == :ok))
+    # No lock to sleep on (a global lock made such a burst wait 100-400 ms).
+    assert System.monotonic_time(:millisecond) - started < 100
+  end
+
+  test "the sweep drops full buckets only" do
+    idle = account_key(account())
+    busy = account_key(account())
+    assert :ok = RateLimit.hit(idle, @t0)
+    for _ <- 1..30, do: assert(:ok = RateLimit.hit(busy, @t0 + 5_000))
+    RateLimit.sweep(@t0 + 5_000)
+    assert :ets.lookup(:gateway_ratelimit, {:bucket, {:account, idle["accountId"]}}) == []
+    # The busy one is still empty: still refused.
+    assert {:error, :rate_limited, _} = RateLimit.hit(busy, @t0 + 5_000)
+  end
+
   test "the rate is the one the dashboard shows" do
     ts = File.read!(Path.expand("../../../dashboard/convex/lib.ts", __DIR__))
     assert ts =~ "RATE_LIMIT_PER_SECOND = #{RateLimit.default_per_second()};"
