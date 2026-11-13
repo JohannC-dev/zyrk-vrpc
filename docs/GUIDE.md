@@ -16,8 +16,10 @@ hébergées et leur WebSocket ; elle suit le découpage ci-dessous.
 (§ 1) portent sur les requêtes envoyées à la passerelle. Les limites des
 **fonctions hébergées** (§ 2) portent sur le code qui tourne sur le service.
 L'une ne dépend pas de l'autre : une exécution, une livraison ou un webhook
-n'est pas une requête, et une limite de fonction ne refuse jamais une
-requête HTTP.
+n'est pas une requête. Mais une requête qui dépasserait une limite du
+compte est refusée par cette limite, avec son propre code (déploiement :
+`program_count_limit` ; `POST compute` : `compute_limit` ; stockage :
+`quota_exceeded`) : ce n'est pas un `rate_limited`.
 
 ---
 
@@ -257,7 +259,7 @@ Exemples complets : [`funrun/sdk/examples/`](../funrun/sdk/examples/).
 Par exécution : 10 s de CPU, 60 s de durée (attente des lectures
 d'historique non comprise, 15 min au plus en tout), 256 Mio de mémoire,
 256 Mio et 30 s de lectures, 64 Kio de sortie. Par compte : 8 exécutions en
-même temps, 1 000 en file, 2 Gio de mémoire, 1 h de `ctx.compute` par jour,
+même temps, 1 000 en file, 2 Gio de mémoire, pas de plafond journalier de `ctx.compute`,
 32 programmes. Tableau complet : [FUNCTIONS.md](FUNCTIONS.md#limites-des-fonctions-hébergées).
 Ces limites ne changent pas avec la limite de débit de l'API HTTP.
 

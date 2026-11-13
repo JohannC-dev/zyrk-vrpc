@@ -94,8 +94,9 @@ services:
       # FUNRUN_COMPUTE_DAILY_S).
       FUNRUN_EXEC_COMPUTE_MS: ${FUNRUN_EXEC_COMPUTE_MS:-300000}
       # ctx.compute : temps service d'un compte par jour UTC (s) ; une
-      # exécution en réserve sa part à son premier appel.
-      FUNRUN_COMPUTE_DAILY_S: ${FUNRUN_COMPUTE_DAILY_S:-3600}
+      # exécution en réserve sa part à son premier appel. 0 : pas de plafond
+      # journalier (seulement FUNRUN_EXEC_COMPUTE_MS par exécution).
+      FUNRUN_COMPUTE_DAILY_S: ${FUNRUN_COMPUTE_DAILY_S:-0}
       # --- User storage (ctx.storage), on the funrun-data volume, only
       # reachable by the orchestrator (docs/DEPLOY.md, « Stockage utilisateur »).
       # Empty: disabled (ops fail with storage_disabled).

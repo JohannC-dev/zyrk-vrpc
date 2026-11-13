@@ -152,7 +152,8 @@ pub struct AccountLimits {
     /// Server CPU time of the `ctx.compute` calls of one account per UTC
     /// day (every execution): at its first `ctx.compute` call, an attempt
     /// reserves the smaller of `ExecLimits::compute_ms` and what is left of
-    /// it (less what the account's other executions hold).
+    /// it (less what the account's other executions hold). 0 (the
+    /// default): no daily cap, only `ExecLimits::compute_ms` per execution.
     #[serde(default = "default_compute_daily_ms")]
     pub compute_daily_ms: u64,
 }
@@ -185,7 +186,7 @@ impl Default for AccountLimits {
             sandbox_rss_bytes: 2048 * MIB,
             // One hour of server time a day: about 40 calls over 30 days of
             // every token with pre-decoded columns.
-            compute_daily_ms: 3_600_000,
+            compute_daily_ms: 0,
         }
     }
 }

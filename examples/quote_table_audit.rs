@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Write};
 
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use token_history::serve::ops;
 
@@ -126,7 +126,10 @@ fn measure(observed: &str) -> Result<()> {
 }
 
 fn note(seen: &mut HashMap<String, u8>, mint: &str, d: u64) -> Result<()> {
-    let d = u8::try_from(d).ok().filter(|d| *d <= 18).context("decimals > 18")?;
+    let d = u8::try_from(d)
+        .ok()
+        .filter(|d| *d <= 18)
+        .context("decimals > 18")?;
     match seen.insert(mint.to_owned(), d) {
         Some(old) if old != d => bail!("{mint}: decimals {old} and {d}"),
         _ => Ok(()),

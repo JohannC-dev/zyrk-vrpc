@@ -379,7 +379,11 @@ impl Engine {
         let mut r = self.compute_reserved.lock().unwrap();
         let used = self.db.read(|s| s.compute_ms_today(account)).unwrap_or(0.0);
         let held = r.get(account).copied().unwrap_or(0);
-        let day_left = (self.options.account.compute_daily_ms as f64 - used).max(0.0) as u64;
+        // 0: no daily cap (the day's usage is still recorded).
+        let day_left = match self.options.account.compute_daily_ms {
+            0 => u64::MAX,
+            daily => (daily as f64 - used).max(0.0) as u64,
+        };
         let ms = cap_ms.min(day_left.saturating_sub(held));
         if ms == 0 {
             const DAY_MS: i64 = 86_400_000;

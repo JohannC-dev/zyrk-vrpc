@@ -33,10 +33,14 @@ envoyées à la passerelle) a une seule limite de débit : 30 requêtes/s par
 compte, sans quota journalier (voir [Limites de l'API
 HTTP](#limites-de-lapi-http)). Les **fonctions hébergées** ont leurs propres
 limites (CPU, durée, mémoire, lectures, `ctx.compute`, stockage, replays :
-voir [Limites des fonctions](#limites-des-fonctions-hébergées)). Une limite
-de fonction ne refuse jamais une requête HTTP, et la limite de débit n'arrête
+voir [Limites des fonctions](#limites-des-fonctions-hébergées)). Les limites
+des fonctions ne comptent pas les requêtes, et la limite de débit n'arrête
 jamais une exécution : exécutions, livraisons et webhooks ne sont pas des
-requêtes. La doc publique (`gateway/priv/llms.txt`, servie à `/llms.txt`)
+requêtes. Mais une requête qui dépasserait une limite du compte est refusée
+par cette limite, avec son propre code : déploiement
+(`program_count_limit`, `stored_code_limit`), `POST compute`
+(`compute_limit`), écriture de stockage (`quota_exceeded`). Ce ne sont pas
+des `rate_limited` : réessayer vite n'y change rien. La doc publique (`gateway/priv/llms.txt`, servie à `/llms.txt`)
 suit le même découpage.
 
 ## Démarrer
@@ -139,10 +143,13 @@ rétention](#couverture-et-rétention)).
 - **Tokens cotés dans une devise** (par exemple en USDC) :
   `volumeSearch({ since, until, quote: <mint de la devise> })` ; la lecture
   du mint de la devise ne les rend pas.
-- **Premiers acheteurs d'un token.** `ctx.compute({ range: { since:
-  createdMs, until }, tokens: [mint], quote: "auto", where: { side: "buy" },
+- **Premiers acheteurs d'un token.** `ctx.compute({ range: { since,
+  until }, tokens: [mint], quote: "auto", where: { side: "buy" },
   groupBy: ["token", "trader"], measures: { firstBuy: { first: "timeMs" } },
-  orderBy: ["firstBuy"], limit: 50 })` (`createdMs` de `tokenInfo`), ou
+  orderBy: ["firstBuy"], limit: 50 })` avec `since = Math.max(createdMs,
+  until - 31 * 86_400_000)` (31 jours au plus par plage) et `createdMs` de
+  `tokenInfo` : il vaut `null` pour un token créé avant la rétention (ses
+  premiers acheteurs ne sont plus gardés), à tester d'abord ; ou
   `tokenTrades(mint, { …, withOrder: true })` et les premiers `trader`
   distincts des achats.
 - **Nom, offre, création d'un token** : `tokenInfo(mint)` (quelques ms).
@@ -288,8 +295,8 @@ L'historique est gardé un nombre entier de jours UTC : 30 par défaut
 (`live/retention_days`, plafonné à 60, `src/ingestion.rs`) ;
 `retentionHorizonMs` est un minuit UTC qui avance d'un jour chaque jour. Une
 heure avant l'horizon n'est pas complète : sans `allowPartial`, une fenêtre
-qui commence avant échoue en `partial_coverage`. La doc publique ne promet
-pas de durée fixe : lire `retentionHorizonMs`.
+qui commence avant échoue en `partial_coverage`. La doc publique dit
+« entre 30 et 60 jours selon l'hôte » : lire `retentionHorizonMs`.
 
 ### Ordre réel on-chain (`withOrder`)
 
@@ -893,9 +900,11 @@ await ctx.compute({ range: { since: now - 7 * day, until: now }, created: { sinc
   where: { side: "buy", ageMs: { lt: 30_000 } }, groupBy: ["trader"],
   measures: { sniped: { countDistinct: "token" }, winners: { countDistinct: "token", where: { "outcome.vol1h": { gt: 100 } } } },
   having: { sniped: { gte: 5 } }, orderBy: [{ by: "winners", desc: true }], limit: 1000, allowPartial: true });
-// 4. Bougies 1 min d'un token depuis sa création.
+// 4. Bougies 1 min d'un token depuis sa création (31 jours au plus ;
+// createdMs vaut null pour un token créé avant la rétention).
 const info = await ctx.data.tokenInfo(mint);
-await ctx.compute({ range: { since: info.createdMs, until: now }, tokens: [mint], groupBy: [{ time: "1m" }], allowPartial: true,
+const since = Math.max(info.createdMs ?? now - 31 * day, now - 31 * day);
+await ctx.compute({ range: { since, until: now }, tokens: [mint], groupBy: [{ time: "1m" }], allowPartial: true,
   measures: { open: { first: "execPrice" }, high: { max: "execPrice" }, low: { min: "execPrice" },
               close: { last: "execPrice" }, volume: { sum: "quoteAmount" } }, orderBy: ["time"] });
 // 5. Rugs : le créateur a revendu 80 % ou plus de ce qu'il a acheté en 10 min.
@@ -922,12 +931,14 @@ protéger le service :
 | --- | --- | --- |
 | temps service par exécution (tous les fils) | 5 min (`FUNRUN_EXEC_COMPUTE_MS`) | `compute_limit` |
 | trades lus par exécution (toutes passes) | 4 milliards | `compute_limit` |
-| temps service par compte et par jour UTC | 1 h (`FUNRUN_COMPUTE_DAILY_S`) ; une exécution réserve sa part (au plus 5 min) à son **premier** appel de `ctx.compute`, jusqu'à sa fin ; les suivantes ont le reste | `compute_limit` (voir ci-dessous) |
+| temps service par compte et par jour UTC | aucun plafond par défaut (`FUNRUN_COMPUTE_DAILY_S` = 0) ; s'il est réglé : une exécution réserve sa part (au plus 5 min) à son **premier** appel de `ctx.compute`, jusqu'à sa fin ; les suivantes ont le reste | `compute_limit` (voir ci-dessous) |
 | lignes d'un résultat | 100 000 (2 000 000 avec `output`), vérifiées avant de construire les lignes | `compute_result_limit` |
 | mémoire d'un appel (heures en lecture, groupes, valeurs distinctes, lignes du résultat) | ≈ 768 MiB estimés (`COMPUTE_MEMORY_BYTES`) | `compute_memory_limit` |
 | fils d'un appel | 2 (`FUNRUN_COMPUTE_THREADS`), un appel à la fois par processus sandbox du compte | — |
 
-**Budget du jour : utilisé ou seulement réservé.** Une exécution qui
+**Budget du jour (seulement si `FUNRUN_COMPUTE_DAILY_S` est réglé ; par
+défaut il n'y en a pas, et la doc publique ne le mentionne pas) : utilisé
+ou seulement réservé.** Une exécution qui
 n'appelle pas `ctx.compute` (un gestionnaire d'abonnement, une exécution
 dans `ctx.jobs.wait`) ne réserve rien. Quand un appel ne trouve plus de
 temps, l'erreur `compute_limit` dit pourquoi :
@@ -944,7 +955,7 @@ temps, l'erreur `compute_limit` dit pourquoi :
   redemande sa part.
 
 Même réponse pour `POST /v1/functions/compute` (HTTP 429, `retryAfterMs`
-dans le corps).
+dans le corps), quand un plafond journalier est réglé.
 
 **Mémoire.** L'estimation compte les tables et vecteurs à leur capacité
 réelle (seaux de hashbrown, accumulateurs de 64 octets), avec un facteur de
@@ -1025,10 +1036,8 @@ besoin le joignent à la lecture, par la ligne dans le bloc, s'il est à jour
 du service pour ce plan (`POST /v1/functions/compute`, même moteur, dans le
 temps d'une requête : découper les longues fenêtres ; les fenêtres relatives
 sont résolues à l'export) ; `zyrk dev` répond `ctx.compute` avec (même plan,
-même JSON ; sinon `local_data_missing` avec la commande). La requête compte
-dans le budget quotidien de `ctx.compute` du compte (moins ce que ses
-exécutions en cours réservent : `compute_limit` avec `retryAfterMs` de 5 s
-si ce n'est que réservé, jusqu'à minuit UTC si la journée est utilisée) et
+même JSON ; sinon `local_data_missing` avec la commande). Elle a les
+limites d'un appel de `ctx.compute` (pas de plafond journalier par défaut) et
 compte 1 dans la limite de débit de l'API HTTP (plus de budget
 d'export journalier) ; une à la fois par
 compte (`export_busy`), et une seule à la fois dans tout l'orchestrateur par
@@ -1953,8 +1962,8 @@ défaut, ajustables par un admin pour un compte.
   10 000 ms et 1 à 100 ids pour `POST executions/wait` ; stockage : objet
   ≤ 64 Mio, 4 requêtes de stockage d'un compte à la fois (`429
   storage_busy`), transfert coupé sous 64 Kio/s après 10 s.
-  `POST compute` consomme le temps `ctx.compute` du compte (limite de
-  fonction, 1 h par jour).
+  `POST compute` a les limites d'un appel de `ctx.compute` (limites de
+  fonction, sans plafond journalier).
 - **WebSocket** : 2 connexions par clé, 50 abonnements par connexion.
 
 ## Limites des fonctions hébergées

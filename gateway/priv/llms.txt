@@ -19,9 +19,14 @@ Two separate things have limits here, and they do not depend on each other:
 - **The HTTP API** (your requests to this host): keys, errors and the
   request rate limit. See sections 1 and 2.
 - **Hosted functions** (code that runs on the service): CPU, wall time,
-  memory, reads, `ctx.compute`, storage, replays. See section 5. A function
-  limit never refuses an HTTP request, and the HTTP rate limit never stops a
+  memory, reads, `ctx.compute`, storage, replays. See section 5. Function
+  limits do not count your requests, and the HTTP rate limit never stops a
   running function: executions, deliveries and webhooks are not requests.
+  But a request that would exceed a limit of your account is refused by
+  that limit, with its own code: deploying (`program_count_limit`,
+  `stored_code_limit`), `POST compute` (`compute_limit`), storage writes
+  (`quota_exceeded`). Those are not `rate_limited`: retrying soon does not
+  help.
 
 1. Access, keys and errors
 2. HTTP API limits
@@ -114,8 +119,8 @@ administrator may change them for an account.
     rule covers `totals/…`, `info/…`, `volume/search` and `compute`;
   - `volume/search` and `totals/…`: a page or call that needs too much work
     fails with `query_work_limit`;
-  - `POST compute` runs within one request (split long ranges) and uses the
-    account's `ctx.compute` time (section 7): that is a function limit;
+  - `POST compute` runs within one request (split long ranges), with the
+    limits of one `ctx.compute` call (section 7): those are function limits;
   - held reads: `waitMs` at most 10000 ms; `POST executions/wait` takes
     1 to 100 ids;
   - storage over HTTP: objects ≤ 64 MiB, at most 4 storage requests of an
@@ -194,7 +199,7 @@ and remember that history before `coverage.retentionHorizonMs` is gone
   Do not look for the wallet in `creation.creator` of `tokenTotals` /
   `tokenInfo`, nor in `market.creatorFeeRecipient`: those name the creator
   fee recipient, which differs from the signer for about 17 % of
-  creations and is then almost always a program address, not a wallet;
+  creations and is then often a program address, not a wallet;
   `creation.signer` is the wallet that signed.
 
   ```ts
@@ -228,10 +233,13 @@ and remember that history before `coverage.retentionHorizonMs` is gone
 - **Tokens traded against a given quote** (e.g. tokens priced in USDC):
   `volumeSearch({since, until, quote: "<quote mint>"})`. A read of the quote
   mint itself does not return them.
-- **First buyers of a token.** `ctx.compute({range: {since: createdMs, until},
+- **First buyers of a token.** `ctx.compute({range: {since, until},
   tokens: [mint], quote: "auto", where: {side: "buy"}, groupBy: ["token", "trader"],
   measures: {firstBuy: {first: "timeMs"}}, orderBy: ["firstBuy"],
-  limit: 50})`, with `createdMs` from `tokenInfo(mint)`; or read
+  limit: 50})`, with `since = Math.max(createdMs, until - 31 * 86_400_000)`
+  (a range spans 31 days at most) and `createdMs` from `tokenInfo(mint)`:
+  it is `null` for a token created before retention (its first buyers are
+  no longer kept), so test it first; or read
   `tokenTrades(mint, {sinceMs: createdMs, untilMs, withOrder: true})` and
   keep the first distinct traders of buy rows (`withOrder` sorts each hour
   in on-chain order where it is known).
@@ -319,7 +327,7 @@ children and `onComplete` functions): 60 s CPU, 1 GiB of history reads,
 
 **Per account**
 
-- 8 executions running at once (replays use 2 of them), 1000 queued
+- 8 executions running at once (replays share at most 2 of them), 1000 queued
   (`service_capacity` beyond).
 - 2 GiB of memory shared by its executions. Near that, the one holding the
   most memory fails with `account_memory_limit` (kind `limit`, its message
@@ -328,8 +336,8 @@ children and `onComplete` functions): 60 s CPU, 1 GiB of history reads,
   execution of the account fails with `process_memory_limit` (retried). Keep
   less data alive at once in parallel executions. Nothing to configure: the
   service reclaims memory between executions by itself.
-- `ctx.compute`: 1 hour of the service's time a day (`compute_limit`,
-  resumes at 00:00 UTC), shared with `POST compute` (section 7).
+- `ctx.compute`: no daily limit; 5 minutes of the service's time per
+  execution (section 7).
 - 32 programs (`program_count_limit`; delete one to free a slot), 32 MiB of
   stored code (`stored_code_limit`), bundle ≤ 1 MiB (`bundle_too_large`).
 - 64 subscriptions per program (`subscription_limit`), 8 price
@@ -462,7 +470,7 @@ created by pump.fun: the quote side); each side is set when its own flag is
 
 ### Event rows (`withEvents`)
 
-`withEvents: true` (implies `withMarket`; needs no `side`) adds pool events
+`withEvents: true` (implies `withMarket`; only without `side`) adds pool events
 as rows with `side` 2 (`Side.event`) and `op` 65535, their kind in
 `market.event`: migrate 1 (new pool in `pool`), createPool 2, add 3, remove
 4, create 5, and fee distributions of the token: feeHolders 6,
@@ -532,9 +540,9 @@ longer kept), `beforeRetention`, `availableFromMs`, `sealedUntilMs`,
 each page of `volumeSearch`, in each `ctx.compute` answer and, after
 `zyrk export`, in `data/reads/<id>/read.json`.
 
-History is kept for a whole number of UTC days (30 by default, never more
-than 60): `retentionHorizonMs` is a UTC midnight that moves forward one day
-each day. Read it rather than assuming a value. A window that starts before
+History is kept for a whole number of UTC days, between 30 and 60
+depending on the host: `retentionHorizonMs` is a UTC midnight that moves
+forward one day each day. Read it rather than assuming a value. A window that starts before
 it fails with `partial_coverage` unless partial results are allowed.
 
 ### `tokenTotals`
@@ -576,6 +584,8 @@ UTF-8 bytes, with `namesAsOfMs`/`namesTruncated`), plus `asOfMs`, `slot`,
 `signature` of that row and `source` (`"open"` or `"sealed"`). `null`
 without any row. `creation` (and `createdMs`) is only looked for in the
 token's first retained row: `null` for a token created before retention.
+For a token created in the open (current) hour, `createdMs` is already set
+while `creation` stays `null` until that hour is sealed.
 
 ### `volumeSearch`
 
@@ -656,7 +666,8 @@ export default defineProgram({
   span 31 days at most.
 - `quote`: which trades count, by quote mint: `"SOL"` (default), a mint,
   `"auto"` (per token: SOL when it has a SOL trade in the range, else its
-  quote with the most trades, as `tokenTotals`; needs `token` in `groupBy`)
+  quote with the most trades, as `tokenTotals`; needs `token` in `groupBy`;
+  not with `anchors`: pick a quote there)
   or `"any"` (then quote amounts are measured only with `quoteMint` in
   `groupBy`).
 - `where`: a filter on trade fields: `side` (`"buy"`, `"sell"`), `protocol`
@@ -732,6 +743,7 @@ const r = await ctx.compute({
     price: { asOf: "execPrice", offsetMs: [3000, 10000] }, // columns "price@3000", "price@10000"
     volume10s: { sum: "quoteAmount", window: [0, 10000] },
   },
+  allowPartial: true, // over every token, one skipped operation would fail the call
 }, { output: { area: "short", key: "copy/2026-11-07.jsonl" } }); // large: written to storage
 ```
 
@@ -797,9 +809,11 @@ await ctx.compute({ range: { since: now - 7 * day, until: now }, created: { sinc
   where: { side: "buy", ageMs: { lt: 30_000 } }, groupBy: ["trader"],
   measures: { sniped: { countDistinct: "token" }, winners: { countDistinct: "token", where: { "outcome.vol1h": { gt: 100 } } } },
   having: { sniped: { gte: 5 } }, orderBy: [{ by: "winners", desc: true }], limit: 1000, allowPartial: true });
-// One-minute candles of a token since its creation.
+// One-minute candles of a token since its creation (31 days at most;
+// createdMs is null for a token created before retention).
 const info = await ctx.data.tokenInfo(mint);
-await ctx.compute({ range: { since: info.createdMs, until: now }, tokens: [mint], groupBy: [{ time: "1m" }],
+const since = Math.max(info.createdMs ?? now - 31 * day, now - 31 * day);
+await ctx.compute({ range: { since, until: now }, tokens: [mint], groupBy: [{ time: "1m" }],
   measures: { open: { first: "execPrice" }, high: { max: "execPrice" }, low: { min: "execPrice" },
               close: { last: "execPrice" }, volume: { sum: "quoteAmount" } }, orderBy: ["time"], allowPartial: true });
 // Rugs: the creator sold 80 % or more of what it bought within 10 minutes.
@@ -818,17 +832,7 @@ for `ctx.compute` is not your CPU (`cpuMs`) nor your read time: it is
 counted apart (`computeMs` in `GET measurements`).
 
 - Per execution: 5 minutes of the service's time and 4 billion trades read
-  (`compute_limit`). Per account: 1 hour a day (`compute_limit`, resumes at
-  00:00 UTC, `retryAfterMs` until then).
-- An execution reserves its share (at most 5 minutes) at its first
-  `ctx.compute` call, until it ends; executions that never call it reserve
-  nothing. When what is left of the day is only reserved by the account's
-  other executions computing now, the error is still `compute_limit` but
-  its message says so and `retryAfterMs` is 5000: retry after a few seconds
-  (the share comes back as soon as one of them ends; calls made before
-  `retryAfterMs` get the same error at once, and each ask after a refusal
-  counts as a context operation). `POST /v1/functions/compute` answers the
-  same (HTTP 429).
+  (`compute_limit`). No daily limit per account.
 - One call: 100 000 result rows (2 000 000 with `output`,
   `compute_result_limit`, checked before the rows are built), about 768 MiB
   of memory (estimated: hours being read, groups, distinct values, rows of
