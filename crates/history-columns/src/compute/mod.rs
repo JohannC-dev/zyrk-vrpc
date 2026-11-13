@@ -965,6 +965,7 @@ impl ColumnsReader {
                 with_events: creations_only,
                 with_order: run.order && !creations_only,
                 with_tx: false,
+                columns: None,
             };
             let got = self.read_export(&r, u32::MAX, far).map_err(ReadErrorBox)?;
             let Some(b) = got.batch else { break };

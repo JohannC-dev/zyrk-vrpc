@@ -346,6 +346,7 @@ fn read_request(
         with_events: args.get(9).is_true(),
         with_order: args.get(10).is_true(),
         with_tx: args.get(11).is_true(),
+        columns: None,
     })
 }
 

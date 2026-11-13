@@ -1,0 +1,475 @@
+//! Reads with `columns` (`ReadRequest::columns`): served from derived files
+//! when every column is pre-decoded, from the blocks otherwise or when a
+//! file is missing, stale or corrupt; the same batches either way, and the
+//! same values as a read without `columns` (its batch kept to those
+//! columns, `HourBatch::select`). The fixture is `compute.rs`'s: rejected
+//! operations, tokens over several blocks, other quotes, creations,
+//! migrations, trades filed in a neighbouring hour, an open hour.
+mod support;
+use anyhow::Result;
+use funrun_proto::columns::{
+    HourBatch, ReadError, Scope, SideFilter, column,
+};
+use history_columns::derived::{Builder, Built, Verified};
+use history_columns::{ColumnsReader, Live, ReadOptions};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use support::*;
+use token_history::serve::{
+    open::OpenHours,
+    ops::{SOL_MINT, USDC_MINT},
+};
+
+const H0: i64 = 500_000;
+/// Sealed hours `H0..OPEN`, then one open hour.
+const OPEN: i64 = H0 + 5;
+const MIN: i64 = 60_000;
+
+fn mint(i: u64) -> String {
+    address("mint", i)
+}
+fn wallet(i: u64) -> String {
+    address("wallet", i)
+}
+
+fn n(s: &str) -> Value {
+    serde_json::from_str(s).unwrap()
+}
+
+/// A trade row (`trade`), quoted in `quote`.
+fn row(m: &str, ts: i64, line: u64, quote: &str, ops: &[(&str, &str, &str, &str)]) -> Value {
+    let mut r = trade(m, ts, line, ops);
+    r["quoteMint"] = quote.into();
+    if quote == USDC_MINT {
+        r["quoteDecimals"] = 6.into();
+    }
+    r
+}
+
+/// The rows stored in `hour`. Mints: 0 busy (spans blocks), 1..=4 created
+/// in the window (creator `wallet(10 + k)`, who buys at creation and sells
+/// later), 5 quoted in USDC only, 6 in SOL and USDC, 7 quiet.
+fn rows(hour: i64, journal: bool) -> Vec<Value> {
+    let mut v = Vec::new();
+    let mut line = 0u64;
+    let mut push = |v: &mut Vec<Value>, mut r: Value| {
+        if journal {
+            r = live(r, line);
+        } else {
+            r["_archiveLine"] = line.into();
+        }
+        line += 1;
+        v.push(r);
+    };
+    let k = (hour - H0) as u64;
+    // A creation per sealed hour (mints 1..=4), in the hour's first minutes.
+    if (1..=4).contains(&(k + 1)) && !journal {
+        let m = mint(k + 1);
+        let creator = wallet(10 + k + 1);
+        let mut r = row(
+            &m,
+            hour * H + 30_000,
+            0,
+            SOL_MINT,
+            &[("buy", &creator, "1000000", "0.5")],
+        );
+        r["action"] = "create".into();
+        r["txSigner"] = creator.clone().into();
+        r["pool"] = "pump".into();
+        r["initialBuy"] = n("1000000");
+        push(&mut v, r);
+        // Snipers, seconds after the creation.
+        for (j, w) in [wallet(20), wallet(21 + k % 2)].iter().enumerate() {
+            let r = row(
+                &m,
+                hour * H + 38_000 + j as i64 * 4_000,
+                0,
+                SOL_MINT,
+                &[("buy", w, "50000", "0.05")],
+            );
+            push(&mut v, r);
+        }
+    }
+    for i in 0..120u64 {
+        let ts = hour * H + 45_000 + i as i64 * 29_000 + (i as i64 % 7) * 13;
+        let (m, quote) = match i % 12 {
+            0..=4 => (mint(0), SOL_MINT),
+            5 => (mint(1 + i % 4), SOL_MINT),
+            6 => (mint(1 + (i / 12) % 4), SOL_MINT),
+            7 => (mint(5), USDC_MINT),
+            8 => (mint(6), if i % 24 == 8 { USDC_MINT } else { SOL_MINT }),
+            9 => (mint(7), SOL_MINT),
+            _ => (mint(i % 8), SOL_MINT),
+        };
+        let (a, b) = (wallet(i % 9), wallet((i * 7 + 3) % 9));
+        let tok = format!("{}.{:06}", 1000 + i * 37, i * 101 % 1_000_000);
+        let q = format!("0.{:09}", 1 + i * 7_919 % 999_999_999);
+        let q2 = format!("{}.{:09}", i % 3, 17 * i + 1);
+        let ops: Vec<(&str, &str, &str, &str)> = match i % 10 {
+            0 => vec![("buy", &a, &tok, &q), ("sell", &b, "20", &q2)],
+            1 => vec![("sell", &a, &tok, &q)],
+            // Not exact at 6 decimals: rejected.
+            2 if i % 20 == 2 => vec![("buy", &a, "1.0000001", "0.1")],
+            // Not a trade: rejected for the token.
+            3 if i % 30 == 3 => vec![("add", &a, "1", "1")],
+            _ => vec![("buy", &b, &tok, &q)],
+        };
+        let mut r = row(&m, ts, 0, quote, &ops);
+        if m == mint(7) {
+            r["mayhemMode"] = true.into();
+        }
+        if i % 13 == 4 {
+            r["pool"] = "pump".into();
+            r.as_object_mut().unwrap().remove("poolId");
+        }
+        push(&mut v, r);
+    }
+    // The creators sell back part (mints 1 and 3) or most (2 and 4) of
+    // their initial buy, minutes after creation.
+    for c in 1..=4u64 {
+        let created_hour = H0 + c as i64 - 1;
+        if hour == created_hour && !journal {
+            let amount = if c % 2 == 0 { "900000" } else { "100000" };
+            let r = row(
+                &mint(c),
+                hour * H + 4 * MIN,
+                0,
+                SOL_MINT,
+                &[("sell", &wallet(10 + c), amount, "0.4")],
+            );
+            push(&mut v, r);
+        }
+    }
+    // A migration whose row carries a buy: a trade for a plain read (an
+    // event, not a trade, for a read with events).
+    let mut r = row(
+        &mint(6),
+        hour * H + 33 * MIN,
+        0,
+        SOL_MINT,
+        &[("buy", &wallet(4), "11457801.717386", "4.982561036")],
+    );
+    r["action"] = "migrate".into();
+    push(&mut v, r);
+    // Filed here, timestamped in the neighbouring hours.
+    push(
+        &mut v,
+        row(
+            &mint(0),
+            hour * H - 20_000,
+            0,
+            SOL_MINT,
+            &[("buy", &wallet(1), "5", "0.25")],
+        ),
+    );
+    push(
+        &mut v,
+        row(
+            &mint(7),
+            (hour + 1) * H + 5_000,
+            0,
+            SOL_MINT,
+            &[("sell", &wallet(2), "7", "0.5")],
+        ),
+    );
+    // A row with a big raw amount (exact sums beyond 2^53).
+    push(
+        &mut v,
+        row(
+            &mint(0),
+            hour * H + 50 * MIN,
+            0,
+            SOL_MINT,
+            &[("buy", &wallet(3), "9999999999.999999", "123.456789012")],
+        ),
+    );
+    v
+}
+
+struct Fixture {
+    _built: support::Built,
+    dir: std::path::PathBuf,
+    open: Arc<OpenHours>,
+}
+
+fn fixture() -> Result<Fixture> {
+    let hours: BTreeMap<i64, Vec<Value>> = (H0..OPEN).map(|h| (h, rows(h, false))).collect();
+    // Small blocks: mint 0 spans several in every hour.
+    let built = build(&hours, 16, 64)?;
+    let dir = built.dir.path().to_owned();
+    append(&dir, OPEN, &rows(OPEN, true))?;
+    set_rx(&dir, OPEN * H + 50 * MIN)?;
+    order_file(&dir, H0 + 1)?;
+    let open = Arc::new(OpenHours::new());
+    open.tick(&dir, token_history::serve::query::now_ms())?;
+    Ok(Fixture {
+        _built: built,
+        dir,
+        open,
+    })
+}
+
+/// An on-chain order for `hour`: transactions in an order unlike the
+/// provider's, some rows of abandoned blocks (`notFinalized`).
+fn order_file(dir: &std::path::Path, hour: i64) -> Result<()> {
+    use token_history::order::{RowOrder, flags, order_hour_dir, order_revision, write_order_file};
+    let name = token_history::thp2::hour_name(hour * H);
+    let rows = token_history::thp2::Store::open(dir)?
+        .hour_files(hour)?
+        .unwrap()
+        .row
+        .rows as u32;
+    let orders: Vec<RowOrder> = (0..rows)
+        .map(|r| RowOrder {
+            flags: if r % 11 == 3 {
+                flags::NOT_FINALIZED
+            } else {
+                flags::KNOWN | flags::BY_SIGNATURE
+            },
+            // Reversed within each group of 7 rows.
+            tx: (r / 7) * 7 + (6 - r % 7),
+            events: vec![1, 0],
+        })
+        .collect();
+    let hdir = order_hour_dir(dir, &name);
+    std::fs::create_dir_all(&hdir)?;
+    write_order_file(
+        &hdir,
+        order_revision(&name, rows as u64, "fixture"),
+        &orders,
+        &[],
+        &[],
+        &json!({}),
+    )?;
+    Ok(())
+}
+
+const HOURS: std::ops::Range<i64> = H0..OPEN;
+
+fn exact(r: Result<Vec<HourBatch>, ReadError>) -> Result<Vec<String>, ReadError> {
+    r.map(|bs| {
+        bs.iter()
+            .map(|b| {
+                assert!(b.consistent(), "{b:?}");
+                serde_json::to_string(b).unwrap()
+            })
+            .collect()
+    })
+}
+
+/// Column sets: pre-decoded ones (all, without `market.flags`, a backtest's
+/// few, addresses only, none) and others (read from the blocks).
+fn masks() -> Vec<u64> {
+    use column::*;
+    vec![
+        FAST,
+        FAST & !M_FLAGS,
+        LINE | OP | TIME_MS | SIDE | QUOTE_RAW | TOKEN_RAW,
+        TRADER | QUOTE_MINT | M_FLAGS,
+        0,
+        PRICE | LINE | OP | QUOTE_AMOUNT,
+        POOL | M_SIGNER | M_FLAGS | MINT,
+    ]
+}
+
+fn windows() -> Vec<(i64, i64)> {
+    vec![
+        ((H0 - 1) * H, (OPEN + 1) * H),
+        (H0 * H, (H0 + 1) * H),
+        (H0 * H + 20 * MIN, (H0 + 2) * H + 40 * MIN),
+        ((H0 + 1) * H + 7 * MIN, (H0 + 1) * H + 8 * MIN),
+        ((H0 + 3) * H, (OPEN + 1) * H),
+    ]
+}
+
+fn scopes() -> Vec<Scope> {
+    let mut v: Vec<Scope> = every_mint().into_iter().map(Scope::Token).collect();
+    v.push(Scope::Token(address("mint", 99)));
+    v.push(Scope::Wallet(wallet(1)));
+    v.push(Scope::Wallet(wallet(4)));
+    v
+}
+
+/// Every read with `columns` (scopes, sides, windows, partial or not,
+/// column sets) gives the same batches (or error) from `with` as from
+/// `without`, and as a read without `columns` kept to those columns.
+/// Returns the reads that had batches.
+fn same_reads(with: &ColumnsReader, without: &ColumnsReader) -> usize {
+    let mut n = 0;
+    for scope in scopes() {
+        for side in [SideFilter::Any, SideFilter::Buy, SideFilter::Sell] {
+            for (since, until) in windows() {
+                for partial in [false, true] {
+                    for mask in masks() {
+                        let mut r = request(&scope, side, since, until, partial, false);
+                        r.columns = Some(mask);
+                        let a = exact(batches(with, r.clone()));
+                        let b = exact(batches(without, r.clone()));
+                        assert_eq!(a, b, "{r:?}");
+                        let mut full = r.clone();
+                        full.columns = None;
+                        full.with_market = mask & column::MARKET != 0;
+                        let c = exact(
+                            batches(without, full)
+                                .map(|bs| bs.into_iter().map(|b| b.select(mask)).collect()),
+                        );
+                        assert_eq!(a, c, "{r:?}");
+                        if a.as_ref().is_ok_and(|v| !v.is_empty()) {
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    n
+}
+
+fn readers(f: &Fixture) -> Result<(ColumnsReader, ColumnsReader)> {
+    let with = ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?;
+    let without = ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?.with_options(
+        ReadOptions {
+            derived_reads: false,
+            ..ReadOptions::default()
+        },
+    );
+    Ok((with, without))
+}
+
+/// Reads with pre-decoded columns come from the derived files, with the
+/// same batches as from the blocks; files corrupt (a chunk, a page of
+/// addresses), stale or missing are read from the blocks, same batches.
+#[test]
+fn columns_reads_from_derived_files_equal_reads_from_blocks() -> Result<()> {
+    let f = fixture()?;
+    let (with, without) = readers(&f)?;
+    // No derived file yet: from the blocks.
+    let n = same_reads(&with, &without);
+    assert!(n > 300, "{n}");
+    assert_eq!(with.derived_hours(), 0);
+    let mut b = Builder::open(&f.dir)?;
+    for h in HOURS {
+        assert!(matches!(b.build(h, false)?, Built::Written(_)));
+        assert_eq!(b.verify(h)?, Verified::Same, "hour {h}");
+    }
+    assert_eq!(same_reads(&with, &without), n);
+    let used = with.derived_hours();
+    assert!(used > 1000, "{used}");
+    assert_eq!(without.derived_hours(), 0);
+    // A whole-window read of the busiest token: every sealed hour from its file.
+    let mut r = request(
+        &Scope::Token(mint(0)),
+        SideFilter::Any,
+        H0 * H,
+        OPEN * H,
+        true,
+        false,
+    );
+    r.columns = Some(column::FAST);
+    let before = with.derived_hours();
+    let got = batches(&with, r.clone()).unwrap();
+    assert!(got.iter().all(|b| b.columns == Some(column::FAST) && b.market.is_some()));
+    // `market.flags`: hour H0 holds a trade of the token timestamped before
+    // the window, so its chain bits come from the blocks.
+    assert_eq!(with.derived_hours() - before, HOURS.count() as u64 - 1);
+    r.columns = Some(column::FAST & !column::M_FLAGS);
+    let before = with.derived_hours();
+    batches(&with, r).unwrap();
+    assert_eq!(with.derived_hours() - before, HOURS.count() as u64);
+
+    // Corrupt: chunk bytes (hour H0), a key byte (H0 + 3); stale (H0 + 1,
+    // a new content hash); missing (H0 + 2).
+    let name = |h: i64| token_history::thp2::hour_name(h * H);
+    let file = |h: i64| f.dir.join("derived").join(name(h)).join("cols.t2");
+    let flip = |h: i64, at: u64| -> Result<()> {
+        let mut bytes = std::fs::read(file(h))?;
+        bytes[at as usize] ^= 0x55;
+        std::fs::write(file(h), bytes)?;
+        Ok(())
+    };
+    // Every chunk of H0.
+    let chunks_end = history_columns::derived::sections(&f.dir, &name(H0)).unwrap()[0].1;
+    for at in (3..chunks_end).step_by(97) {
+        flip(H0, at)?;
+    }
+    let keys = history_columns::derived::sections(&f.dir, &name(H0 + 3)).unwrap()[0];
+    assert_eq!(keys.0, "keys");
+    flip(H0 + 3, keys.1 + 5)?;
+    let db = rusqlite::Connection::open(f.dir.join("index.sqlite"))?;
+    db.execute(
+        "UPDATE hours SET content_hash=randomblob(32) WHERE hour=?1",
+        [H0 + 1],
+    )?;
+    std::fs::remove_file(file(H0 + 2))?;
+    let seen = history_columns::derived::CORRUPT_SEEN.load(std::sync::atomic::Ordering::Relaxed);
+    // A new reader: nothing opened before the damage.
+    let (with, without) = readers(&f)?;
+    assert_eq!(same_reads(&with, &without), n);
+    assert!(
+        history_columns::derived::CORRUPT_SEEN.load(std::sync::atomic::Ordering::Relaxed)
+            >= seen + 2
+    );
+    // Only H0 + 4 is still read from its file.
+    let mut r = request(
+        &Scope::Token(mint(0)),
+        SideFilter::Any,
+        H0 * H,
+        OPEN * H,
+        true,
+        false,
+    );
+    r.columns = Some(column::FAST & !column::M_FLAGS);
+    let before = with.derived_hours();
+    batches(&with, r).unwrap();
+    assert_eq!(with.derived_hours() - before, 1);
+    Ok(())
+}
+
+/// A read with `columns` holds those columns only, and its dictionary only
+/// the addresses they name; without `columns` nothing changes.
+#[test]
+fn columns_reads_hold_the_columns_asked_for() -> Result<()> {
+    let f = fixture()?;
+    let (with, _) = readers(&f)?;
+    let mut b = Builder::open(&f.dir)?;
+    for h in HOURS {
+        b.build(h, false)?;
+    }
+    let mut r = request(
+        &Scope::Token(mint(0)),
+        SideFilter::Any,
+        H0 * H,
+        OPEN * H + H,
+        true,
+        false,
+    );
+    let full = batches(&with, r.clone()).unwrap();
+    assert!(full.iter().all(|b| b.columns.is_none() && b.price.len() == b.len));
+    r.columns = Some(column::TIME_MS | column::QUOTE_RAW | column::TRADER);
+    let some = batches(&with, r).unwrap();
+    assert_eq!(full.len(), some.len());
+    for (a, b) in full.iter().zip(&some) {
+        assert_eq!(b.len, a.len);
+        assert_eq!(b.time_ms, a.time_ms);
+        assert_eq!(b.quote_raw, a.quote_raw);
+        assert!(b.line.is_empty() && b.price.is_empty() && b.mint.is_empty());
+        assert!(b.market.is_none());
+        let names = |x: &HourBatch| -> Vec<Option<String>> {
+            x.trader
+                .iter()
+                .map(|&i| (i >= 0).then(|| x.addresses[i as usize].clone()))
+                .collect()
+        };
+        assert_eq!(names(a), names(b));
+        // Traders only: no mint, pool or quote in the dictionary.
+        let used: std::collections::BTreeSet<i32> =
+            b.trader.iter().copied().filter(|&i| i >= 0).collect();
+        assert_eq!(used.len(), b.addresses.len());
+    }
+    Ok(())
+}
+
+fn every_mint() -> Vec<String> {
+    (0..8).map(mint).collect()
+}

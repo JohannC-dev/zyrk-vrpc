@@ -273,6 +273,7 @@ pub fn request_from_query(
         with_events,
         with_order: flag("with_order", false)?,
         with_tx: flag("with_tx", false)?,
+        columns: None,
     })
 }
 

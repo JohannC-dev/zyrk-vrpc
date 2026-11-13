@@ -18,6 +18,7 @@ use crate::{
     Target,
     batch::Scan,
     row::{self, Row},
+    slim::HourScan,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -490,6 +491,12 @@ fn token_plan(
 }
 
 /// The scan of one sealed hour; `None` when the hour is no longer stored.
+/// What reads a token's hour from its derived file instead of its blocks
+/// (`crate::slim`): given the index, the hour's row and the token's planned
+/// block ids, `None` when the file cannot serve it.
+pub(crate) type FromDerived<'a> =
+    &'a dyn Fn(&Connection, &HourRow, &[u32]) -> Option<crate::slim::Slim>;
+
 pub(crate) fn hour(
     c: &mut crate::Conn,
     dir: &Path,
@@ -497,13 +504,14 @@ pub(crate) fn hour(
     hour: i64,
     id: Option<u32>,
     external: &mut HashMap<u32, String>,
-) -> Result<Option<Scan>> {
+    derived: Option<FromDerived<'_>>,
+) -> Result<Option<HourScan>> {
     let Some(id) = id else {
-        return Ok(Some(Scan::new(t)));
+        return Ok(Some(HourScan::Blocks(Scan::new(t))));
     };
     crate::profile::hour();
     if t.wallet {
-        return wallet_hour(c, dir, t, hour, id, external);
+        return Ok(wallet_hour(c, dir, t, hour, id, external)?.map(HourScan::Blocks));
     }
     // Attempt 0 takes the window's plan, valid while the index is at its
     // version; the others (or when it cannot tell) plan the hour alone.
@@ -533,6 +541,23 @@ pub(crate) fn hour(
             return Ok(None);
         };
         crate::profile::add(2, t0);
+        if let Some(from) = derived
+            && let Some(slim) = from(
+                &c.store.db,
+                &row,
+                &blocks.iter().map(|b| b.loc.id).collect::<Vec<_>>(),
+            )
+        {
+            // As for blocks: what was read is the planned revision's.
+            let same = match window {
+                Some(w) => w.current(&c.store.db)?,
+                None => hour_row(&c.store.db, hour)?.as_ref() == Some(&row),
+            };
+            if !same {
+                continue;
+            }
+            return Ok(Some(HourScan::Derived(slim)));
+        }
         let t0 = std::time::Instant::now();
         crate::test_hooks::before_open(dir, hour);
         let Some(files) = open_files(dir, t, &row)? else {
@@ -562,7 +587,7 @@ pub(crate) fn hour(
             external,
             &mut scan,
         )?;
-        return Ok(Some(scan));
+        return Ok(Some(HourScan::Blocks(scan)));
     }
     Err(Changed.into())
 }

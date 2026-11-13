@@ -20,12 +20,14 @@
 //! hour, the pieces read here equal the pieces read from the blocks
 //! (tested on real hours, `thp2-derived verify`).
 //!
-//! Layout: `chunks | keys | texts | table | creates | footer`.
+//! Layout: `chunks | keys | checks | texts | table | creates | footer`.
 //! - one chunk per block of the hour (zstd 3, CRC32 in the table): its runs
 //!   (mint, trades, rejected times), then one stream per column, LEB128
 //!   varints, zigzag deltas within a run for time, line, row and slot;
 //! - keys: the addresses of the hour, 32 bytes each (fixed width: one can be
-//!   read alone); texts: addresses that are not base58 of 32 bytes;
+//!   read alone); checks: CRC32 of the table, of the texts, then of each
+//!   4 KiB page of the keys (a read of a few addresses checks the pages it
+//!   reads); texts: addresses that are not base58 of 32 bytes;
 //! - table (zstd): per chunk its block id, length, CRC32, trades, runs and
 //!   time bounds;
 //! - creates (zstd): mint, time, line and creator, addresses inline (a pass
@@ -69,8 +71,12 @@ const STREAMS: usize = 13;
 /// once stale, `history2` `sweep_hours`).
 pub const BUILDING: &str = token_history::thp2::DERIVED_BUILDING;
 const MAGIC: &[u8; 4] = b"THDC";
-/// 2: the creates section's own CRC in the footer.
-pub const VERSION: u32 = 2;
+/// 2: the creates section's own CRC in the footer. 3: the checks section
+/// (CRCs of the table, the texts and each page of the keys), for reads of
+/// a few chunks and addresses ([`Partial`]).
+pub const VERSION: u32 = 3;
+/// Bytes of a page of keys with its own CRC.
+const PAGE: usize = 4096;
 /// Version of the row rules the file was derived with: bumped whenever what
 /// a token read returns from the same blocks changes (`flat::select`,
 /// `Scan`, `allhours`), so that every file derived before is stale.
@@ -429,6 +435,9 @@ fn write(path: &Path, files: &HourFiles, seal: Content, hour: &Hour) -> Result<W
     let dict_off = offset;
     out.write_all(&bins)?;
     offset += bins.len() as u64;
+    let checks = checks_of(&bins, &texts, &table_z);
+    out.write_all(&checks)?;
+    offset += checks.len() as u64;
     let texts_off = offset;
     out.write_all(&texts)?;
     offset += texts.len() as u64;
@@ -464,6 +473,7 @@ fn write(path: &Path, files: &HourFiles, seal: Content, hour: &Hour) -> Result<W
     f.extend_from_slice(&crc32fast::hash(&creates_z).to_le_bytes());
     let mut h = crc32fast::Hasher::new();
     h.update(&bins);
+    h.update(&checks);
     h.update(&texts);
     h.update(&table_z);
     h.update(&creates_z);
@@ -476,6 +486,23 @@ fn write(path: &Path, files: &HourFiles, seal: Content, hour: &Hour) -> Result<W
     file.sync_all()?;
     st.bytes = offset;
     Ok(st)
+}
+
+/// The checks section: CRC32 of the table, of the texts, then of each
+/// [`PAGE`] of the keys.
+fn checks_of(bins: &[u8], texts: &[u8], table_z: &[u8]) -> Vec<u8> {
+    let mut c = Vec::with_capacity(8 + bins.len().div_ceil(PAGE) * 4);
+    c.extend_from_slice(&crc32fast::hash(table_z).to_le_bytes());
+    c.extend_from_slice(&crc32fast::hash(texts).to_le_bytes());
+    for p in bins.chunks(PAGE) {
+        c.extend_from_slice(&crc32fast::hash(p).to_le_bytes());
+    }
+    c
+}
+
+/// Length of the checks section of `nbin` keys.
+fn checks_len(nbin: u32) -> u64 {
+    8 + (nbin as u64 * 32).div_ceil(PAGE as u64) * 4
 }
 
 // ---- reading -------------------------------------------------------------------
@@ -507,12 +534,13 @@ pub fn report(name: &str, u: &Unusable) {
     }
 }
 
-/// Where the sections of hour `name`'s file lie (`creates`, `table`,
-/// `texts`: offset and length), from its footer (tests).
+/// Where the sections of hour `name`'s file lie (`keys`, `texts`, `table`,
+/// `creates`: offset and length), from its footer (tests).
 #[doc(hidden)]
 pub fn sections(dir: &Path, name: &str) -> Result<Vec<(&'static str, u64, u32)>, Unusable> {
     let (_, _, f) = tail(dir, name)?;
     Ok(vec![
+        ("keys", f.dict_off, f.nbin * 32),
         ("texts", f.texts.0, f.texts.1),
         ("table", f.table.0, f.table.1),
         ("creates", f.creates.0, f.creates.1),
@@ -667,7 +695,13 @@ impl DerivedHour {
             Ok(off as usize..e as usize)
         };
         let dict = range((f.dict_off, f.nbin.checked_mul(32).context("keys")?))?;
-        ensure!(dict.end as u64 == f.texts.0, "keys then texts");
+        let checks = range((dict.end as u64, u32::try_from(checks_len(f.nbin))?))?;
+        ensure!(checks.end as u64 == f.texts.0, "keys, checks then texts");
+        ensure!(
+            data[checks.clone()]
+                == checks_of(&data[dict.clone()], &data[range(f.texts)?], &data[range(f.table)?])[..],
+            "checks"
+        );
         let (texts, table, creates) = (range(f.texts)?, range(f.table)?, range(f.creates)?);
         ensure!(
             texts.end == table.start && table.end == creates.start && creates.end as u64 == end,
@@ -740,7 +774,8 @@ impl DerivedHour {
     /// The hour's addresses, ids as the chunks store them.
     pub(crate) fn keys(&self) -> Result<Keys> {
         let mut keys = Keys::default();
-        let d = &self.data[self.f.dict_off as usize..self.f.texts.0 as usize];
+        let d = &self.data
+            [self.f.dict_off as usize..(self.f.dict_off + self.f.nbin as u64 * 32) as usize];
         for k in d.chunks_exact(32) {
             keys.push_unique(Key::Bin(k.try_into().unwrap()));
         }
@@ -829,6 +864,198 @@ fn check_footer(f: &Footer, files: &HourFiles, seal: Content) -> Result<(), Unus
 pub fn current(dir: &Path, files: &HourFiles, seal: Content) -> Result<(), Unusable> {
     let (_, _, f) = tail(dir, &files.name)?;
     check_footer(&f, files, seal)
+}
+
+/// A current file opened for reads of a few chunks and addresses (a token's
+/// blocks of the hour, its traders): its footer, chunk table, texts and
+/// checks read once (a few KB to a few hundred KB), each chunk and page of
+/// keys read and checked when asked for. The file stays open: a rebuild
+/// (rename) does not change what this one reads.
+pub struct Partial {
+    file: File,
+    f: Footer,
+    table: Vec<ChunkLoc>,
+    by_block: std::collections::HashMap<u32, usize>,
+    /// Keys stored as text (ids from `f.nbin`).
+    texts: Vec<Key>,
+    /// CRC32 of each page of the keys.
+    pages: Vec<u32>,
+    /// What it was checked against: the hour's revision and content hash.
+    pub revision: [u8; 32],
+    pub seal: Content,
+}
+
+impl Partial {
+    /// The footer of hour `row`'s file, checked against its revision and
+    /// content hash `seal` (not its layout: [`Partial::open`]).
+    pub fn probe(
+        dir: &Path,
+        row: &token_history::thp2::HourRow,
+        hour: i64,
+        seal: Content,
+    ) -> Result<(), Unusable> {
+        let (_, _, f) = tail(dir, &row.name)?;
+        if f.hour != hour {
+            return Err(Unusable::Stale("hour"));
+        }
+        if f.revision != row.revision() {
+            return Err(Unusable::Stale("revision"));
+        }
+        if f.seal != seal {
+            return Err(Unusable::Stale("seal"));
+        }
+        Ok(())
+    }
+
+    /// Opens the file of the hour `files` planned, current for it and its
+    /// content hash `seal`.
+    pub fn open(dir: &Path, files: &HourFiles, seal: Content) -> Result<Partial, Unusable> {
+        let corrupt = |e: anyhow::Error| Unusable::Corrupt(format!("{e:#}"));
+        let (file, len, f) = tail(dir, &files.name)?;
+        check_footer(&f, files, seal)?;
+        let keys_end = f
+            .dict_off
+            .checked_add(f.nbin as u64 * 32)
+            .ok_or_else(|| Unusable::Corrupt("keys".into()))?;
+        let end = len - FOOTER as u64;
+        let (tx, tl) = f.texts;
+        let (ta, tal) = f.table;
+        let (ca, _) = f.creates;
+        if keys_end + checks_len(f.nbin) != tx
+            || tx + tl as u64 != ta
+            || ta + tal as u64 != ca
+            || ca > end
+        {
+            return Err(Unusable::Corrupt("sections".into()));
+        }
+        // Checks, texts and table: one read.
+        let mut b = vec![0u8; (ca - keys_end) as usize];
+        token_history::pread::read_exact_at(&file, &mut b, keys_end)
+            .map_err(|e| corrupt(e.into()))?;
+        let nc = checks_len(f.nbin) as usize;
+        let (checks, rest) = b.split_at(nc);
+        let (texts_b, table_z) = rest.split_at(tl as usize);
+        let u32_at = |i: usize| u32::from_le_bytes(checks[i * 4..i * 4 + 4].try_into().unwrap());
+        if crc32fast::hash(table_z) != u32_at(0) {
+            return Err(Unusable::Corrupt("table CRC".into()));
+        }
+        if crc32fast::hash(texts_b) != u32_at(1) {
+            return Err(Unusable::Corrupt("texts CRC".into()));
+        }
+        let pages: Vec<u32> = (2..nc / 4).map(u32_at).collect();
+        let read = || -> Result<(Vec<ChunkLoc>, Vec<Key>)> {
+            let t = zstd::bulk::decompress(table_z, (f.chunks as usize) * 48 + 64)?;
+            let mut c = Cur(&t);
+            let mut table = Vec::with_capacity(f.chunks as usize);
+            let mut offset = 0u64;
+            for _ in 0..f.chunks {
+                let block = u32::try_from(c.uint()?)?;
+                let length = u32::try_from(c.uint()?)?;
+                let crc = u32::from_le_bytes(c.take(4)?.try_into()?);
+                let trades = u32::try_from(c.uint()?)?;
+                let runs = u32::try_from(c.uint()?)?;
+                let t_min = unzz(c.uint()?);
+                let t_max = unzz(c.uint()?);
+                table.push(ChunkLoc {
+                    block,
+                    offset,
+                    length,
+                    crc,
+                    trades,
+                    runs,
+                    t_min,
+                    t_max,
+                });
+                offset += length as u64;
+            }
+            ensure!(c.done() && offset == f.dict_off, "chunk table");
+            let mut c = Cur(texts_b);
+            let n = c.uint()?;
+            let mut texts = Vec::new();
+            for _ in 0..n {
+                texts.push(take_key(&mut c)?);
+            }
+            ensure!(c.done(), "texts");
+            Ok((table, texts))
+        };
+        let (table, texts) = read().map_err(corrupt)?;
+        for (c, b) in table.iter().zip(&files.blocks) {
+            if c.block != b.id {
+                return Err(Unusable::Stale("layout"));
+            }
+        }
+        let by_block = table.iter().enumerate().map(|(i, c)| (c.block, i)).collect();
+        Ok(Partial {
+            file,
+            revision: f.revision,
+            f,
+            table,
+            by_block,
+            texts,
+            pages,
+            seal,
+        })
+    }
+
+    /// Ids of the hour's addresses: `0..keys()`.
+    pub(crate) fn keys(&self) -> u64 {
+        self.f.nbin as u64 + self.texts.len() as u64
+    }
+
+    /// The chunk of block `id`.
+    pub(crate) fn chunk_of(&self, id: u32) -> Option<usize> {
+        self.by_block.get(&id).copied()
+    }
+
+    /// Chunk `i`, read and checked against its CRC.
+    pub(crate) fn piece(&self, i: usize) -> Result<Piece> {
+        let c = self.table.get(i).context("chunk")?;
+        let mut z = vec![0u8; c.length as usize];
+        token_history::pread::read_exact_at(&self.file, &mut z, c.offset)?;
+        ensure!(crc32fast::hash(&z) == c.crc, "chunk {i} CRC");
+        let raw = zstd::bulk::decompress(&z, MAX_CHUNK)?;
+        decode_piece(&raw, c, self.f.hour * HOUR_MS, self.keys())
+    }
+
+    /// The addresses of `ids` (sorted, unique), each page of keys read once
+    /// and checked.
+    pub(crate) fn addresses(&self, ids: &[u32]) -> Result<Vec<Key>> {
+        let nbin = self.f.nbin;
+        let mut out = Vec::with_capacity(ids.len());
+        let mut page: Option<(usize, Vec<u8>)> = None;
+        for &id in ids {
+            if id >= nbin {
+                out.push(
+                    self.texts
+                        .get((id - nbin) as usize)
+                        .context("address id")?
+                        .clone(),
+                );
+                continue;
+            }
+            let at = id as usize * 32;
+            let p = at / PAGE;
+            if page.as_ref().is_none_or(|(q, _)| *q != p) {
+                let start = p * PAGE;
+                let end = (start + PAGE).min(nbin as usize * 32);
+                let mut b = vec![0u8; end - start];
+                token_history::pread::read_exact_at(
+                    &self.file,
+                    &mut b,
+                    self.f.dict_off + start as u64,
+                )?;
+                ensure!(
+                    self.pages.get(p) == Some(&crc32fast::hash(&b)),
+                    "keys page {p} CRC"
+                );
+                page = Some((p, b));
+            }
+            let (q, b) = page.as_ref().unwrap();
+            let o = at - q * PAGE;
+            out.push(Key::Bin(b[o..o + 32].try_into().unwrap()));
+        }
+        Ok(out)
+    }
 }
 
 /// The creations of a current file, from its tail only (footer, creates):

@@ -529,6 +529,7 @@ mod tests {
             with_events: false,
             with_order: false,
             with_tx: false,
+            columns: None,
         }
     }
 

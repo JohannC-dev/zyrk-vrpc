@@ -80,6 +80,7 @@ fn main() -> Result<()> {
         with_events: false,
         with_order: false,
         with_tx: false,
+        columns: None,
     };
     if std::env::var("CYCLE").is_ok_and(|v| v == "1") {
         let t = Instant::now();

@@ -64,6 +64,7 @@ fn main() -> Result<()> {
                 with_events: false,
                 with_order: false,
                 with_tx: false,
+                columns: None,
             };
             let Some(b) = reader.read_hour(&q).map_err(|e| anyhow::anyhow!("{e:?}"))? else {
                 continue;
