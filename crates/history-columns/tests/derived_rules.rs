@@ -11,10 +11,18 @@ use support::*;
 use token_history::serve::ops::{SOL_MINT, USDC_MINT};
 
 /// `(RULES, digest of the reader's output on the store below)`.
-const DIGESTS: &[(u32, &str)] = &[(
-    1,
-    "50771dd5bb3664180dfe5f98c4a2fb1f12139d8b70545c59b9385c9e58d0b3d4",
-)];
+/// Rules 2 added a row quoted in a mint of the decimals table to the store
+/// (rules 1's digest is of the store without it).
+const DIGESTS: &[(u32, &str)] = &[
+    (
+        1,
+        "50771dd5bb3664180dfe5f98c4a2fb1f12139d8b70545c59b9385c9e58d0b3d4",
+    ),
+    (
+        2,
+        "8826d87163e3578fd63262f8c084ddb08f6d9668c31c675fa8bade629eaf48df",
+    ),
+];
 
 fn rows(hour: i64) -> Vec<Value> {
     let mut v = Vec::new();
@@ -42,6 +50,9 @@ fn rows(hour: i64) -> Vec<Value> {
                 r["tokensInPool"] = json!(1_000_000 - i);
                 r["quoteInPool"] = json!(30 + i);
             }
+            // A quote of the decimals table, without `quoteDecimals` (rows
+            // before 2026-10-29): read at the table's decimals since rules 2.
+            5 => r["quoteMint"] = "2tAnnadRwufRnXY56LgJmNQbojoa37TNLY8EPjNwpump".into(),
             _ => r["quoteMint"] = SOL_MINT.into(),
         }
         v.push(r);
