@@ -940,3 +940,67 @@ fn copy_trading() -> Result<()> {
     );
     Ok(())
 }
+
+/// A token whose rows sit in blocks that are not next to each other (blocks
+/// 0 and 5 of its hour, other tokens between): the chain check of its pool
+/// runs over the whole hour, as a plain read of the token does. Reading the
+/// blocks one after the other restarted it at block 5 (a real hour's
+/// `chainUnchecked` counts differed so).
+#[test]
+fn chain_bits_span_blocks_that_are_not_adjacent() -> Result<()> {
+    let a = mint(100);
+    let mut v = Vec::new();
+    for i in 0..48u64 {
+        let ts = H0 * H + 10_000 + i as i64 * 60_000;
+        let r = if i < 4 || (40..44).contains(&i) {
+            // A buys 10 tokens per row: its pool's reserve after each row
+            // follows from the one before.
+            let k = if i < 4 { i } else { i - 36 };
+            let mut r = trade(&a, ts, i, &[("buy", &wallet(i % 5), "10", "0.01")]);
+            r["poolId"] = address("pool", 99).into();
+            r["tokensInPool"] = json!(1_000_000 - 10 * (k + 1));
+            r["quoteInPool"] = json!(30 + k);
+            r
+        } else {
+            trade(
+                &mint(101 + i % 9),
+                ts,
+                i,
+                &[("sell", &wallet(7), "3", "0.002")],
+            )
+        };
+        v.push(r);
+    }
+    let hours: BTreeMap<i64, Vec<Value>> = [(H0, v)].into_iter().collect();
+    let built = build(&hours, 8, 64)?;
+    let dir = built.dir.path();
+    let reader = ColumnsReader::open(dir, Live::Off)?;
+    let plan = json!({"range": {"since": H0 * H, "until": (H0 + 1) * H}, "quote": "any", "allowPartial": true,
+        "groupBy": ["token"],
+        "measures": {"all": {"count": true}, "breaks": {"count": true, "where": {"marketFlags": {"hasAny": 8}}},
+                     "unchecked": {"count": true, "where": {"marketFlags": {"hasAny": 16}}}}});
+    let plans = pc::parse(&plan, OPEN * H + 50 * MIN).unwrap();
+    let all: Vec<String> = std::iter::once(a.clone())
+        .chain((101..110).map(mint))
+        .collect();
+    let want = reference(&reader, &plans[0], &all, 2)?;
+    // The reference checks A's chain: only its first row is unchecked.
+    let row = want
+        .0
+        .iter()
+        .find(|(k, _)| k[0] == KV::Text(Some(a.clone())))
+        .expect("A in the result");
+    assert_eq!(
+        row.1,
+        vec![V::Count(8), V::Count(0), V::Count(1)],
+        "{row:?}"
+    );
+    let got = run(&reader, &plans, 2).unwrap();
+    same(&plans[0], &got[0], &want, "from blocks");
+    let mut b = Builder::open(dir)?;
+    assert!(matches!(b.build(H0, false)?, Built::Written(_)));
+    let got = run(&reader, &plans, 2).unwrap();
+    assert_eq!(got[0].stats.derived_hours, 1);
+    same(&plans[0], &got[0], &want, "from the derived file");
+    Ok(())
+}
