@@ -3,9 +3,9 @@
 //! `ctx.compute` instead of the hours' blocks.
 //!
 //! ```text
-//! thp2-derived fill DIR [--max-hours N] [--oldest-first] [--loop SECS]
+//! thp2-derived fill DIR [--max-hours N] [--oldest-first] [--loop SECS] [--check-hours N]
 //! thp2-derived build DIR --hours NAME,... [--force]
-//! thp2-derived status DIR [--verbose]
+//! thp2-derived status DIR [--verbose] [--full]
 //! thp2-derived verify DIR [--hours NAME,...] [--sample N]
 //! ```
 //!
@@ -16,13 +16,19 @@
 //!   read-only, only `derived/` writable, as `thp2-order`): sealing is never
 //!   delayed, and an hour is read from its blocks until its file exists.
 //!   Low CPU and I/O priority (nice 19, idle I/O class), one thread, about
-//!   300 MB; one fill at a time (`derived/fill.lock`).
+//!   300 MB; one fill at a time (`derived/fill.lock`). A file current by
+//!   its footer is also read whole (every CRC) once per cycle,
+//!   `--check-hours` (4) per pass, newest first: a file whose chunks went
+//!   bad after it was written is rebuilt (`derived_rebuild` logged), within
+//!   a few hours of a 60 s loop for 60 days of hours (≈ 10 MB read per
+//!   check). Readers that meet a corrupt file log it (`derived_corrupt`)
+//!   and read the hour from its blocks meanwhile. Hours older than 3 hours
+//!   leave the page cache once read (a backfill does not evict what
+//!   token-api reads).
 //! - `build`: those hours (`--force`: even when current).
 //! - `status`: files current, missing, stale or corrupt, and their bytes
-//!   (JSON on stdout). Like `fill`, it reads only each file's footer: a
-//!   file whose chunks went bad after it was written is seen by `verify`
-//!   and `build` (every CRC), and by readers, which read that hour from
-//!   its blocks.
+//!   (JSON on stdout), from each file's footer; `--full` reads every file
+//!   whole (every CRC).
 //! - `verify`: reads hours from their blocks and compares with their files
 //!   (all, or `--sample N` hours drawn evenly); exit status 1 on a
 //!   difference.
@@ -86,21 +92,48 @@ fn fill(dir: &Path, args: &[String]) -> Result<()> {
     let max = num(args, "--max-hours", u64::MAX)?;
     let oldest = flag(args, "--oldest-first");
     let every = opt(args, "--loop").map(str::parse::<u64>).transpose()?;
+    let check = num(args, "--check-hours", 4)?;
+    // Hours read whole this cycle (a new cycle once all were).
+    let mut checked: std::collections::HashSet<i64> = Default::default();
     loop {
         let t = Instant::now();
         let mut b = Builder::open(dir)?;
+        let now_hour = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis() as i64
+            / HOUR_MS;
+        b.set_cold_before(now_hour - 3);
         let mut hours = b.hours()?;
         if oldest {
             hours.reverse();
         }
+        checked.retain(|h| hours.contains(h));
+        if checked.len() >= hours.len() {
+            checked.clear();
+        }
         let (mut built, mut current, mut failed, mut bytes) = (0u64, 0u64, 0u64, 0u64);
+        let mut checks = 0u64;
         for h in hours {
             if built >= max {
                 break;
             }
             if matches!(b.status(h)?, Some(Ok(()))) {
-                current += 1;
-                continue;
+                if checks >= check || checked.contains(&h) {
+                    current += 1;
+                    continue;
+                }
+                checks += 1;
+                checked.insert(h);
+                match b.check_full(h)? {
+                    Some(Ok(())) | None => {
+                        current += 1;
+                        continue;
+                    }
+                    Some(Err(u)) => eprintln!(
+                        "{}",
+                        json!({"derived_rebuild": hour_name(h * HOUR_MS), "why": u.to_string()})
+                    ),
+                }
             }
             let t0 = Instant::now();
             match b.build(h, false) {
@@ -132,7 +165,7 @@ fn fill(dir: &Path, args: &[String]) -> Result<()> {
         println!(
             "{}",
             json!({"derived_fill": {"built": built, "current": current, "failed": failed,
-                "bytes": bytes, "seconds": t.elapsed().as_secs_f64()}})
+                "checked": checks, "bytes": bytes, "seconds": t.elapsed().as_secs_f64()}})
         );
         match every {
             Some(s) => std::thread::sleep(std::time::Duration::from_secs(s.max(1))),
@@ -158,12 +191,14 @@ fn build(dir: &Path, args: &[String]) -> Result<()> {
 
 fn status(dir: &Path, args: &[String]) -> Result<()> {
     let verbose = flag(args, "--verbose");
+    let full = flag(args, "--full");
     let b = Builder::open(dir)?;
     let (mut current, mut missing, mut stale, mut corrupt, mut bytes) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
     let hours = b.hours()?;
     for &h in &hours {
-        let Some(st) = b.status(h)? else { continue };
+        let st = if full { b.check_full(h)? } else { b.status(h)? };
+        let Some(st) = st else { continue };
         let name = b.name(h)?.unwrap_or_default();
         let state = match &st {
             Ok(()) => {
@@ -237,9 +272,9 @@ fn main() -> Result<()> {
         (Some("status"), Some(d)) => status(d, &args[3..]),
         (Some("verify"), Some(d)) => verify(d, &args[3..]),
         _ => bail!(
-            "usage: thp2-derived fill DIR [--max-hours N] [--oldest-first] [--loop SECS]\n\
+            "usage: thp2-derived fill DIR [--max-hours N] [--oldest-first] [--loop SECS] [--check-hours N]\n\
              | build DIR --hours NAME,... [--force]\n\
-             | status DIR [--verbose]\n\
+             | status DIR [--verbose] [--full]\n\
              | verify DIR [--hours NAME,...] [--sample N]"
         ),
     }

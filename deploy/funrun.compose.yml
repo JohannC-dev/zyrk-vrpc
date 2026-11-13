@@ -68,6 +68,9 @@ services:
       FUNRUN_EXEC_EVENT_INPUT_KB: ${FUNRUN_EXEC_EVENT_INPUT_KB:-128}
       # User storage bytes (read + written) of one execution (MiB).
       FUNRUN_EXEC_STORAGE_MB: ${FUNRUN_EXEC_STORAGE_MB:-1024}
+      # ctx.compute : temps service d'une exécution (le jour du compte :
+      # FUNRUN_COMPUTE_DAILY_S).
+      FUNRUN_EXEC_COMPUTE_MS: ${FUNRUN_EXEC_COMPUTE_MS:-300000}
       # --- User storage (ctx.storage), on the funrun-data volume, only
       # reachable by the orchestrator (docs/DEPLOY.md, « Stockage utilisateur »).
       # Empty: disabled (ops fail with storage_disabled).
@@ -131,6 +134,9 @@ services:
       FUNRUN_EXPORT_MAX_HOURS: ${FUNRUN_EXPORT_MAX_HOURS:-48}
       FUNRUN_EXPORT_MAX_MB: ${FUNRUN_EXPORT_MAX_MB:-64}
       FUNRUN_EXPORT_READ_MS: ${FUNRUN_EXPORT_READ_MS:-8000}
+      # POST /v1/compute en cours à la fois dans l'orchestrateur (768 Mio
+      # estimés et 2 fils chacun).
+      FUNRUN_EXPORT_COMPUTE_GLOBAL: ${FUNRUN_EXPORT_COMPUTE_GLOBAL:-1}
     volumes:
       - type: volume
         source: funrun-data

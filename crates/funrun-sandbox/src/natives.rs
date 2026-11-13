@@ -1408,4 +1408,26 @@ mod tests {
         drop(store);
         assert_eq!(budget.used(), 0);
     }
+
+    /// An execution waiting for the compute turn behind a long call ends
+    /// as soon as it is stopped (it used to wait the whole call, past its
+    /// wall time, until the orchestrator killed the process), and the turn
+    /// goes to the next one once free.
+    #[test]
+    fn a_stopped_execution_stops_waiting_for_the_compute_turn() {
+        use super::{COMPUTE_TURN, compute_turn};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let held = COMPUTE_TURN.lock().unwrap();
+        let stop = AtomicBool::new(false);
+        let t = std::time::Instant::now();
+        std::thread::scope(|s| {
+            let waiter = s.spawn(|| compute_turn(&|| stop.load(Ordering::Relaxed)).is_some());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            stop.store(true, Ordering::Relaxed);
+            assert!(!waiter.join().unwrap());
+        });
+        assert!(t.elapsed() < std::time::Duration::from_millis(500));
+        drop(held);
+        assert!(compute_turn(&|| false).is_some());
+    }
 }

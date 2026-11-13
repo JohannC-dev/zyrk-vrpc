@@ -651,3 +651,193 @@ fn without_the_open_hours_index_the_start_says_so() {
     assert!(matches!(live, Live::Snapshot(_)));
     assert_eq!(warning, None);
 }
+
+impl Server {
+    async fn post(&self, path: &str, account: &str, body: Value) -> (u16, Value) {
+        let response = self
+            .client
+            .post(format!("{}{path}", self.url))
+            .header("x-functions-account", account)
+            .header("authorization", format!("Bearer {TOKEN}"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        let text = response.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+}
+
+fn compute_plan() -> Value {
+    json!({"range": {"since": H0 * H, "until": (H0 + 6) * H}, "groupBy": ["token"], "allowPartial": true,
+        "measures": {"n": {"count": true}, "v": {"sum": "quoteAmount"}, "buyers": {"countDistinct": "trader"}}})
+}
+
+/// Without the timings of a run.
+fn timeless(mut v: Value) -> Value {
+    if let Some(a) = v.as_array_mut() {
+        return Value::Array(a.drain(..).map(timeless).collect());
+    }
+    v["stats"]["cpuMs"] = Value::Null;
+    v["stats"]["wallMs"] = Value::Null;
+    v
+}
+
+/// `POST /v1/compute`: what `ctx.compute` answers (same reader and engine),
+/// its errors with their codes and kinds, the account's daily budget (less
+/// what its running executions hold), the request's deadline, and the
+/// measurements of a day with only compute calls.
+#[tokio::test]
+async fn compute_route_answers_charges_and_refuses() {
+    use funrun_proto::columns::HistoryReader;
+    use funrun_proto::compute::{self as pc, Budget, Control};
+    use std::sync::atomic::AtomicU64;
+    let built = store();
+    let h = Harness::with(|o| o.account.compute_daily_ms = 60_000);
+    let e = export(&built, ExportLimits::default());
+    let s = serve(&h, Some(e.clone())).await;
+    // The answer, as the engine gives it to a function.
+    let now = (H0 + 7) * H;
+    let reader = ColumnsReader::open(built.dir.path(), Live::Off).unwrap();
+    let want = {
+        let (cpu, trades) = (AtomicU64::new(0), AtomicU64::new(0));
+        let never = || false;
+        let plans = pc::parse(&compute_plan(), now).unwrap();
+        let control = Control {
+            budget: Budget::default(),
+            cancelled: &never,
+            cpu_ns: &cpu,
+            trades: &trades,
+            now_ms: now,
+        };
+        reader.compute(&plans, &control).unwrap()[0].to_json()
+    };
+    let (status, got) = s
+        .post("/v1/compute", "acct", json!({"plan": compute_plan()}))
+        .await;
+    assert_eq!(status, 200, "{got}");
+    assert_eq!(timeless(got.clone()), timeless(want), "{got}");
+    assert_eq!(got["length"], 1);
+    // An array of plans answers an array.
+    let (status, got) = s
+        .post(
+            "/v1/compute",
+            "acct",
+            json!({"plan": [compute_plan(), compute_plan()]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(got.as_array().unwrap().len(), 2);
+    // Errors: a plan the parser refuses, plans spanning more than 31 days.
+    let (status, got) = s
+        .post(
+            "/v1/compute",
+            "acct",
+            json!({"plan": {"range": {"last": "1h"}}}),
+        )
+        .await;
+    assert_eq!(
+        (
+            status,
+            got["error"]["code"].clone(),
+            got["error"]["kind"].clone()
+        ),
+        (400, json!("invalid_plan"), json!("program")),
+        "{got}"
+    );
+    let far = json!({"range": {"since": H0 * H - 40 * 24 * H, "until": H0 * H - 39 * 24 * H},
+        "measures": {"n": {"count": true}}});
+    let (status, got) = s
+        .post(
+            "/v1/compute",
+            "acct",
+            json!({"plan": [far, compute_plan()]}),
+        )
+        .await;
+    assert_eq!(
+        (status, got["error"]["code"].clone()),
+        (400, json!("invalid_window")),
+        "{got}"
+    );
+    // Not a JSON body of {plan}.
+    let (status, _) = s.post("/v1/compute", "acct", json!({"plans": 1})).await;
+    assert_eq!(status, 400);
+    // A day with only compute calls shows in the measurements (the calls
+    // that ran: refused plans are not charged).
+    let m = h.engine.db.read(|st| st.measurements("acct")).unwrap();
+    assert_eq!(m[0]["attempts"], 0, "{m}");
+    assert_eq!(m[0]["computeCalls"], 2, "{m}");
+    // The request's deadline: answered history_timeout, charged all the same.
+    let past = std::time::Instant::now() - Duration::from_secs(1);
+    let r = e.compute(&h.engine, "acct", compute_plan(), past).await;
+    assert_eq!(r.status(), 503);
+    let body: Value =
+        serde_json::from_slice(&axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap())
+            .unwrap();
+    assert_eq!(body["error"]["code"], "history_timeout", "{body}");
+    let m = h.engine.db.read(|st| st.measurements("acct")).unwrap();
+    assert_eq!(m[0]["computeCalls"], 3, "{m}");
+    // One read at a time per account (shared with exports).
+    let held = e.try_slot("acct").unwrap();
+    let (status, got) = s
+        .post("/v1/compute", "acct", json!({"plan": compute_plan()}))
+        .await;
+    assert_eq!(
+        (status, got["error"]["code"].clone()),
+        (429, json!("export_busy"))
+    );
+    drop(held);
+    // What the account's running executions hold is not given again.
+    let all = h.engine.reserve_compute("acct", u64::MAX);
+    assert!(all.ms > 0 && all.ms <= 60_000);
+    let (status, got) = s
+        .post("/v1/compute", "acct", json!({"plan": compute_plan()}))
+        .await;
+    assert_eq!(
+        (status, got["error"]["code"].clone()),
+        (429, json!("compute_limit")),
+        "{got}"
+    );
+    assert!(got["retryAfterMs"].as_i64().unwrap() > 0);
+    // Another account is not affected; released, the account computes again.
+    assert_eq!(
+        s.post("/v1/compute", "other", json!({"plan": compute_plan()}))
+            .await
+            .0,
+        200
+    );
+    drop(all);
+    assert_eq!(
+        s.post("/v1/compute", "acct", json!({"plan": compute_plan()}))
+            .await
+            .0,
+        200
+    );
+    // The day's budget used up: refused until midnight.
+    h.engine
+        .db
+        .tx(|st| st.measure_compute("acct", funrun::model::now_ms(), 60_000.0, 0))
+        .unwrap();
+    let (status, got) = s
+        .post("/v1/compute", "acct", json!({"plan": compute_plan()}))
+        .await;
+    assert_eq!(
+        (
+            status,
+            got["error"]["code"].clone(),
+            got["error"]["kind"].clone()
+        ),
+        (429, json!("compute_limit"), json!("limit"))
+    );
+    // Without an export on this server.
+    let off = serve(&h, None).await;
+    let (status, got) = off
+        .post("/v1/compute", "acct", json!({"plan": compute_plan()}))
+        .await;
+    assert_eq!(
+        (status, got["error"]["code"].clone()),
+        (503, json!("history_unavailable"))
+    );
+    h.close().await;
+}

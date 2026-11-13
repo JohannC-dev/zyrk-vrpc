@@ -1982,6 +1982,39 @@ mod tests {
         }
     }
 
+    /// The size a storage output is checked against is the bytes it writes.
+    #[test]
+    fn jsonl_bytes_are_the_lines_written() {
+        let n = 30_000;
+        let r = ComputeResult {
+            length: n,
+            columns: vec![
+                (
+                    "token".into(),
+                    Column::Text((0..n).map(|i| Some(format!("mint{i:040}"))).collect()),
+                ),
+                (
+                    "v".into(),
+                    Column::F64((0..n).map(|i| i as f64 / 7.0).collect()),
+                ),
+                (
+                    "raw".into(),
+                    Column::Int((0..n).map(|i| (i % 3 > 0).then_some(i as u64)).collect()),
+                ),
+            ],
+            keys: vec!["token".into()],
+            measures: vec!["raw".into(), "v".into()],
+            coverage: Value::Null,
+            complete: true,
+            skipped: 0,
+            stats: Stats::default(),
+        };
+        let mut all = Vec::new();
+        assert_eq!(r.jsonl(0, usize::MAX, &mut all), n);
+        assert!(all.len() > 2 << 20);
+        assert_eq!(r.jsonl_bytes(), all.len() as u64);
+    }
+
     #[test]
     fn review_refusals() {
         let anchored = |extra: Value| {

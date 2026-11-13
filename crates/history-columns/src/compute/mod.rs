@@ -745,16 +745,17 @@ impl ColumnsReader {
         creations_only: bool,
         run: &Run,
     ) -> Result<Option<Input>> {
-        let Some(files) = all.files(hour)? else {
+        let Some((files, seal)) = derived::files_and_seal(all, hour)? else {
             return Ok(None);
         };
-        let seal = derived::content_hash(&all.store.db, hour)?;
         let with_hour = |v: Vec<Create>| v.into_iter().map(|c| (hour, c)).collect();
         if creations_only {
             let mut keys = Keys::default();
-            if let Ok(creates) =
-                derived::read_creates(&self.dir, &files.name, &files, seal, &mut keys)
-            {
+            let read = derived::read_creates(&self.dir, &files.name, &files, seal, &mut keys);
+            if let Err(u) = &read {
+                derived::report(&files.name, u);
+            }
+            if let Ok(creates) = read {
                 run.count.lock().unwrap().derived += 1;
                 return Ok(Some(Input {
                     hour: Some(hour),
@@ -766,9 +767,14 @@ impl ColumnsReader {
                 }));
             }
         } else if let Ok(d) = derived::DerivedHour::open(&self.dir, &files.name)
-            && d.check(&files, seal).is_ok()
-            && let Ok(mut keys) = d.keys()
-            && let Ok(creates) = d.creates(&mut keys)
+            .and_then(|d| d.check(&files, seal).map(|_| d))
+            .inspect_err(|u| derived::report(&files.name, u))
+            && let Ok(mut keys) = d.keys().inspect_err(|e| {
+                derived::report(&files.name, &derived::Unusable::Corrupt(format!("{e:#}")))
+            })
+            && let Ok(creates) = d.creates(&mut keys).inspect_err(|e| {
+                derived::report(&files.name, &derived::Unusable::Corrupt(format!("{e:#}")))
+            })
         {
             run.count.lock().unwrap().derived += 1;
             run.trades(d.trades());

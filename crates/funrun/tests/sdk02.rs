@@ -306,6 +306,31 @@ async fn an_unresponsive_sandbox_is_killed_past_the_wall_time() {
     h.close().await;
 }
 
+/// A process killed while its execution's `ctx.compute` call runs still
+/// charges what the call reported so far (`FromSandbox::Progress`) to the
+/// account's day: it no longer goes uncounted with the lost `Done`.
+#[tokio::test]
+async fn compute_time_reported_before_a_kill_is_charged() {
+    let h = Harness::with(|o| {
+        o.exec.wall_ms = 300;
+        o.kill_grace_ms = 200;
+        o.account.retry_backoff_ms = 10;
+        o.account.retry_attempts = 0;
+    });
+    let code = program(json!({
+        "stuck": [{"sleep": 100}, {"computeProgress": 250}, {"hang": true}],
+    }));
+    h.deploy_ok("alice", "p", &code).await;
+    let stuck = h.launch("alice", "p", "stuck", json!(null), "stuck");
+    let stuck = h.settle("alice", &stuck.id).await;
+    assert_eq!(stuck.status, JobStatus::Failed);
+    let m = h.engine.db.read(|s| s.measurements("alice")).unwrap();
+    assert!(m[0]["computeMs"].as_f64().unwrap() >= 250.0, "{m}");
+    assert!(m[0]["computeCalls"].as_u64().unwrap() >= 1, "{m}");
+    assert!(h.engine.db.read(|s| s.compute_ms_today("alice")).unwrap() >= 250.0);
+    h.close().await;
+}
+
 #[tokio::test]
 async fn a_sibling_killed_with_a_stuck_execution_is_retried() {
     let h = Harness::with(|o| {

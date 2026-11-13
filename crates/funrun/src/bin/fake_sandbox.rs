@@ -22,6 +22,8 @@ use serde_json::{Map, Value, json};
 trait Host {
     fn op(&mut self, op: HostOp) -> Result<Value, Stop>;
     fn cancelled(&self) -> bool;
+    /// `FromSandbox::Progress` (a `ctx.compute` call running).
+    fn progress(&mut self, _compute_ms: f64, _compute_trades: u64) {}
 }
 
 /// Why a block stopped early.
@@ -329,6 +331,10 @@ impl<'a, H: Host> Interp<'a, H> {
             }
         } else if s.contains_key("spin") {
             self.wait(None)?;
+        } else if let Some(ms) = s.get("computeProgress") {
+            // What a long ctx.compute call reports as it runs.
+            let ms = as_f64(&self.eval(ms)?)?;
+            self.host.progress(ms, 1000);
         } else if s.contains_key("hang") {
             loop {
                 std::thread::sleep(Duration::from_secs(3600));
@@ -540,6 +546,16 @@ impl Host for SocketHost {
                 }
             }
         }
+    }
+    fn progress(&mut self, compute_ms: f64, compute_trades: u64) {
+        send(
+            &self.writer,
+            &FromSandbox::Progress {
+                exec: self.exec.clone(),
+                compute_ms,
+                compute_trades,
+            },
+        );
     }
     fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)

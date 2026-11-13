@@ -1581,6 +1581,27 @@ pub fn sweep_hours(dir: &Path, db: &Connection) -> Result<Swept> {
             }
         }
     }
+    // `derived/<hour>/` (written by thp2-derived, which runs beside: only
+    // once stale): the directories of hours gone, and a build left over
+    // (`cols.build.t2` of a fill stopped while writing).
+    if let Ok(rd) = fs::read_dir(dir.join(token_history::thp2::DERIVED_DIR)) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().into_owned();
+            if hour_id(&n).is_err() || !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if !names.contains(n.as_str()) {
+                if age_ms(&e.path()) >= STALE_AFTER_MS && fs::remove_dir_all(e.path()).is_ok() {
+                    out.orphan_dirs += 1;
+                }
+                continue;
+            }
+            let building = e.path().join(token_history::thp2::DERIVED_BUILDING);
+            if age_ms(&building) >= STALE_AFTER_MS && fs::remove_file(&building).is_ok() {
+                out.files += 1;
+            }
+        }
+    }
     Ok(out)
 }
 
@@ -1650,6 +1671,9 @@ pub fn relocate_blocks(dir: &Path, db: &Connection, hour: i64, file: &str) -> Re
         )?;
     }
     t.commit()?;
+    // The file found need not hold the rows the derived columns were read
+    // from: thp2-derived derives them again from it.
+    token_history::thp2::remove_derived(dir, &row.name);
     Ok(true)
 }
 

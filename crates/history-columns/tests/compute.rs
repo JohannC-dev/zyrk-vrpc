@@ -601,6 +601,61 @@ fn derived_files_give_the_same_results_and_fall_back() -> Result<()> {
     Ok(())
 }
 
+/// A byte flipped in the creations section of a derived file (read alone
+/// by the creations pass) never gives other creations: the section's own
+/// CRC sends the hour to its blocks (zstd frames carry no checksum: most
+/// flips decoded to other addresses before). A chunk gone bad is not seen
+/// by the footer alone: the full check sees it, and a build rebuilds it.
+#[test]
+fn corrupt_derived_sections_fall_back_and_are_rebuilt() -> Result<()> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let f = fixture()?;
+    let reader = ColumnsReader::open(&f.dir, Live::Shared(f.open.clone()))?;
+    let now = OPEN * H + 50 * MIN;
+    let plan = pc::parse(
+        &json!({"range": {"since": H0 * H, "until": now}, "created": {"since": H0 * H, "until": OPEN * H},
+            "groupBy": ["token"], "allowPartial": true,
+            "measures": {"early": {"sum": "quoteAmount", "where": {"ageMs": {"lt": 300_000}}},
+                "creatorTrades": {"count": true, "where": {"isCreator": true}}}}),
+        now,
+    )?;
+    let want = run(&reader, &plan, 2).unwrap();
+    assert!(want[0].length > 0);
+    let mut b = Builder::open(&f.dir)?;
+    for h in H0..OPEN {
+        b.build(h, false)?;
+    }
+    let name = token_history::thp2::hour_name(H0 * H);
+    let file = f.dir.join("derived").join(&name).join("cols.t2");
+    let clean = std::fs::read(&file)?;
+    let secs = history_columns::derived::sections(&f.dir, &name).unwrap();
+    let (_, off, len) = secs.iter().find(|s| s.0 == "creates").copied().unwrap();
+    assert!(len > 16, "{len}");
+    let mut g = Rng(0x5eed_c0de);
+    let seen = history_columns::derived::CORRUPT_SEEN.load(Relaxed);
+    for _ in 0..24 {
+        let mut bytes = clean.clone();
+        let at = off as usize + g.below(len as u64) as usize;
+        bytes[at] ^= 1 << g.below(8);
+        std::fs::write(&file, &bytes)?;
+        let got = run(&reader, &plan, 2).unwrap();
+        assert!(bits(&got[0].columns, &want[0].columns), "flip at {at}");
+    }
+    assert!(history_columns::derived::CORRUPT_SEEN.load(Relaxed) >= seen + 24);
+    // A chunk gone bad: current by its footer, corrupt read whole, rebuilt.
+    let mut bytes = clean.clone();
+    bytes[10] ^= 0x10;
+    std::fs::write(&file, &bytes)?;
+    assert!(matches!(b.status(H0)?, Some(Ok(()))));
+    assert!(matches!(
+        b.check_full(H0)?,
+        Some(Err(history_columns::derived::Unusable::Corrupt(_)))
+    ));
+    assert!(matches!(b.build(H0, false)?, Built::Written(_)));
+    assert!(matches!(b.check_full(H0)?, Some(Ok(()))));
+    Ok(())
+}
+
 /// The six use cases, as plans, against the reference.
 #[test]
 fn use_cases() -> Result<()> {
