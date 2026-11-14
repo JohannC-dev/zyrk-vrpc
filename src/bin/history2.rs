@@ -953,6 +953,16 @@ const LIVE_SCHEMA: &str = "CREATE TABLE IF NOT EXISTS gaps(from_ms INTEGER NOT N
 /// truncates `addrs.bin` to the committed keys (an interrupted append may have
 /// written ids that no committed block references).
 fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
+    let db = open_index(dir)?;
+    let (dict, n) = load_dict(dir, &db)?;
+    Ok((db, dict, n))
+}
+
+/// Creates or upgrades the index, without loading the dictionary: the
+/// collector only needs the schema (`gaps`), and loading every key holds a
+/// read lock for over a minute on a large store, during which the writer's
+/// commits wait.
+fn open_index(dir: &Path) -> Result<Connection> {
     let fresh = !dir.join("index.sqlite").exists();
     fs::create_dir_all(dir.join("hours"))?;
     let db = Connection::open(dir.join("index.sqlite"))?;
@@ -978,6 +988,10 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
             "note": "incremental store; sizes are those of the files on disk"});
         fs::write(dir.join("report.json"), serde_json::to_vec_pretty(&r)?)?;
     }
+    Ok(db)
+}
+
+fn load_dict(dir: &Path, db: &Connection) -> Result<(Dict, usize)> {
     let mut map = HashMap::new();
     let mut list: Vec<Vec<u8>>;
     {
@@ -1015,7 +1029,7 @@ fn open_rw(dir: &Path) -> Result<(Connection, Dict, usize)> {
     );
     f.set_len(n as u64 * 32)?;
     f.sync_all()?;
-    Ok((db, Mutex::new((map, list)), n))
+    Ok((Mutex::new((map, list)), n))
 }
 
 /// Adds one sealed hour to the store. Its files, `wallets.t2` included, are
@@ -2059,7 +2073,14 @@ fn save_rx(dir: &Path, rx: Option<i64>) -> Result<()> {
     Ok(())
 }
 
-fn record_gap(dir: &Path, db: &Connection, from: i64, to: i64, reason: &str) -> Result<()> {
+fn record_gap(
+    dir: &Path,
+    db: &Connection,
+    pending: &mut PendingGaps,
+    from: i64,
+    to: i64,
+    reason: &str,
+) -> Result<()> {
     if to > from {
         // Ask the writer to replace the touched hours by their archives.
         let mut fd = fs::OpenOptions::new()
@@ -2070,16 +2091,107 @@ fn record_gap(dir: &Path, db: &Connection, from: i64, to: i64, reason: &str) -> 
             writeln!(fd, "{h}")?;
         }
         fd.sync_all()?;
-        db.execute(
-            "INSERT INTO gaps VALUES(?1,?2,?3)",
-            params![from, to, reason],
-        )?;
+        pending.add(from, to, reason)?;
+        pending.write(db)?;
         eprintln!(
             "{}",
             json!({"gap_ms": to - from, "from_ms": from, "to_ms": to, "reason": reason})
         );
     }
     Ok(())
+}
+
+/// How long the collector waits for the index lock per attempt. The
+/// materializer's start (its dictionary load) or a seal can hold it for
+/// minutes: waiting stopped the reception, and the busy timeout ended the
+/// process (`database is locked`), then every restart again.
+const GAP_LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Gaps not yet in `gaps`, also in `live/pending_gaps.jsonl` until they are,
+/// so that a stop before the write keeps them. Written once the index lock
+/// is free, retried every second, never waited for.
+struct PendingGaps {
+    path: std::path::PathBuf,
+    gaps: Vec<(i64, i64, String)>,
+}
+
+impl PendingGaps {
+    fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join("live").join("pending_gaps.jsonl");
+        let mut gaps = Vec::new();
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                // A stop while appending can leave a torn last line.
+                for v in text
+                    .lines()
+                    .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                {
+                    if let (Some(from), Some(to), Some(reason)) = (
+                        v["from_ms"].as_i64(),
+                        v["to_ms"].as_i64(),
+                        v["reason"].as_str(),
+                    ) {
+                        gaps.push((from, to, reason.to_string()));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(Self { path, gaps })
+    }
+
+    fn add(&mut self, from: i64, to: i64, reason: &str) -> Result<()> {
+        let mut fd = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)?;
+        // On its own line even after a torn one.
+        writeln!(
+            fd,
+            "\n{}",
+            json!({"from_ms": from, "to_ms": to, "reason": reason})
+        )?;
+        fd.sync_all()?;
+        self.gaps.push((from, to, reason.to_string()));
+        Ok(())
+    }
+
+    /// Writes the pending gaps in one transaction; the index busy leaves them
+    /// pending (`Ok`). A gap already there (written before a stop that kept
+    /// the file) is not added twice.
+    fn write(&mut self, db: &Connection) -> Result<()> {
+        if self.gaps.is_empty() {
+            return Ok(());
+        }
+        let result = (|| -> rusqlite::Result<()> {
+            db.execute_batch("BEGIN IMMEDIATE")?;
+            for (from, to, reason) in &self.gaps {
+                db.execute(
+                    "INSERT INTO gaps SELECT ?1,?2,?3 WHERE NOT EXISTS
+                     (SELECT 1 FROM gaps WHERE from_ms=?1 AND to_ms=?2 AND reason=?3)",
+                    params![from, to, reason],
+                )?;
+            }
+            db.execute_batch("COMMIT")
+        })();
+        if let Err(error) = result {
+            // A failed COMMIT leaves the transaction open: never kept.
+            if !db.is_autocommit() {
+                db.execute_batch("ROLLBACK")?;
+            }
+            let error = anyhow::Error::from(error);
+            if live_archives::is_busy(&error) {
+                return Ok(());
+            }
+            return Err(error.context("recording a live gap"));
+        }
+        self.gaps.clear();
+        match fs::remove_file(&self.path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
 }
 
 struct Journals {
@@ -2131,7 +2243,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     _lock
         .try_lock()
         .map_err(|_| anyhow::anyhow!("another live ingester holds {}", lock.display()))?;
-    let (db, dict, persisted) = open_rw(dir)?;
+    let db = open_index(dir)?;
     // Handoff fixed once: next full hour with at least 2 minutes of margin.
     let hp = dir.join("live").join("handoff_ms");
     let handoff: i64 = match fs::read_to_string(&hp) {
@@ -2167,7 +2279,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     // Live data covers from the handoff; before it, the archives do. A gap is
     // only recorded once live data exists.
     let mut last_rx = journal_rx.max(saved_rx);
-    drop((db, dict, persisted));
+    drop(db);
     let mut writer = live_writer::Process::spawn(dir, a)?;
     let term = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, term.clone())?;
@@ -2182,7 +2294,9 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     };
     writer.send(&open_list(&js))?;
     let gdb = Connection::open(dir.join("index.sqlite"))?;
-    gdb.busy_timeout(std::time::Duration::from_secs(60))?;
+    gdb.busy_timeout(GAP_LOCK_WAIT)?;
+    let mut pending = PendingGaps::load(dir)?;
+    pending.write(&gdb)?;
     let (mut received, mut kept, mut duplicates, mut before_handoff, mut late) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut recent: HashMap<[u8; 32], i64> = HashMap::new();
@@ -2225,6 +2339,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
                 writer.check()?;
                 js.flush_all()?;
                 save_rx(dir, last_rx)?;
+                pending.write(&gdb)?;
                 last_flush = Instant::now();
                 if js.close_expired(now_ms())? {
                     writer.send(&open_list(&js))?;
@@ -2273,7 +2388,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
                 // Only a gap inside the live period matters; before the handoff
                 // the archives cover the data.
                 if let Some(l) = last_rx.filter(|l| *l >= handoff - HANDOFF_WINDOW_MS) {
-                    record_gap(dir, &gdb, l, rx, &reason)?;
+                    record_gap(dir, &gdb, &mut pending, l, rx, &reason)?;
                 }
                 first = false;
             }
@@ -2349,6 +2464,7 @@ fn live(dir: &Path, a: &Args) -> Result<()> {
     // The time until the next run is recorded as a gap by that run.
     js.flush_all()?;
     save_rx(dir, last_rx)?;
+    pending.write(&gdb)?;
     drop(writer);
     println!(
         "{}",
@@ -5260,6 +5376,95 @@ mod storage_v2_tests {
         assert!(fill.start(d));
         fill.wait();
         assert_eq!(stats_of(d, base)?, read_back(d, base)?);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod gap_tests {
+    use super::*;
+
+    fn gaps(db: &Connection) -> Vec<(i64, i64, String)> {
+        db.prepare("SELECT from_ms,to_ms,reason FROM gaps ORDER BY from_ms")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    /// A reader holding the index (the materializer loading its dictionary
+    /// at start) no longer stops the collector: the gap waits in
+    /// `pending_gaps.jsonl`, survives a restart, and is written once.
+    #[test]
+    fn a_gap_waits_out_a_long_reader_without_blocking_or_failing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let d = dir.path();
+        fs::create_dir_all(d.join("live"))?;
+        drop(open_index(d)?);
+        let db = Connection::open(d.join("index.sqlite"))?;
+        db.busy_timeout(GAP_LOCK_WAIT)?;
+        let reader = Connection::open(d.join("index.sqlite"))?;
+        reader.execute_batch("BEGIN")?;
+        let _: i64 = reader.query_row("SELECT count(*) FROM gaps", [], |r| r.get(0))?;
+
+        let mut pending = PendingGaps::load(d)?;
+        let t = Instant::now();
+        record_gap(d, &db, &mut pending, 1_000, 5_000, "ingester not running")?;
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(pending.gaps.len(), 1);
+        assert!(db.is_autocommit());
+        assert!(fs::read_to_string(d.join("live/repair_requests"))?.contains('0'));
+
+        // A stop now: the next run loads it; a torn last line is skipped.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(d.join("live/pending_gaps.jsonl"))?
+            .write_all(b"{\"from_ms\":7")?;
+        let mut pending = PendingGaps::load(d)?;
+        assert_eq!(pending.gaps.len(), 1);
+        pending.add(6_000, 8_000, "read error")?;
+        assert_eq!(PendingGaps::load(d)?.gaps.len(), 2);
+        pending.write(&db)?;
+        assert_eq!(
+            pending.gaps.len(),
+            2,
+            "still pending while the reader holds the index"
+        );
+
+        reader.execute_batch("COMMIT")?;
+        pending.write(&db)?;
+        assert!(pending.gaps.is_empty());
+        assert!(!d.join("live/pending_gaps.jsonl").exists());
+        let want = vec![
+            (1_000, 5_000, "ingester not running".to_string()),
+            (6_000, 8_000, "read error".to_string()),
+        ];
+        assert_eq!(gaps(&db), want);
+
+        // Written, then stopped before the file went: not added twice.
+        let mut again = PendingGaps::load(d)?;
+        again.add(1_000, 5_000, "ingester not running")?;
+        again.write(&db)?;
+        assert_eq!(gaps(&db), want);
+        Ok(())
+    }
+
+    /// The collector's start no longer loads the dictionary.
+    #[test]
+    fn open_index_creates_the_schema_without_the_dictionary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = open_index(dir.path())?;
+        let n: i64 = db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('gaps','keys','hours')",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(n, 3);
+        assert!(!dir.path().join("addrs.bin").exists());
+        drop(db);
+        let (_, _, persisted) = open_rw(dir.path())?;
+        assert_eq!(persisted, 0);
         Ok(())
     }
 }
