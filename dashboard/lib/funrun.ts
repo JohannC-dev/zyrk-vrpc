@@ -77,6 +77,8 @@ export type Account = {
   ready?: number; oldestReadyAt?: number | null; heldBy?: HeldBy | null;
   sandbox: { rssBytes: number; idleMs: number; active: number; startedAt: number; bundles: number } | null;
   today: Usage; month: Usage;
+  /** Résultats par jour UTC sur 30 jours (absent d'un funrun plus ancien). */
+  daily?: { day: string; outcomes: Outcomes }[];
 };
 export type Entry = { id: string; at: number; updatedAt: number; kind: string; code: string; account?: string; program?: string; execution?: string; message?: string; count: number };
 export type Bucket = { t: number; attempts: number; ok: number; failed: number; serviceFailed: number; cancelled: number; refused: number; cpuMs: number; readMs: number; maxRunning: number; maxReady: number; maxSandboxes: number;
@@ -298,4 +300,29 @@ export function displayedAccounts(s: Snapshot | null, max = 300): string[] {
   const storage = s.storage && "accounts" in s.storage ? s.storage.accounts : [];
   for (const a of [...storage, ...(s.webhooks?.accounts ?? []), ...(s.replays?.accounts ?? []), ...(s.exports?.top ?? []), ...(s.programs?.top ?? [])]) ids.add(a.account);
   return [...ids].sort().slice(0, max);
+}
+
+/** Échecs dus au service (mémoire, sandbox, panne interne). */
+export const serviceFailed = (o: Outcomes) => SERVICE_OUTCOMES.reduce((n, k) => n + (o[k] ?? 0), 0);
+
+/** Cause d'échec à montrer : la plus fréquente due au service s'il y en a, sinon la plus fréquente ; null sans échec. */
+export function mainCause(o: Outcomes): { kind: OutcomeName; n: number; service: boolean } | null {
+  let best: { kind: OutcomeName; n: number; service: boolean } | null = null;
+  for (const k of OUTCOMES) {
+    if (k === "ok" || k === "cancelled" || k === "refused" || !o[k]) continue;
+    const service = SERVICE_OUTCOMES.includes(k);
+    if (!best || (service && !best.service) || (service === best.service && o[k] > best.n)) best = { kind: k, n: o[k], service };
+  }
+  return best;
+}
+
+/** Les 30 jours UTC finissant aujourd'hui, jours sans activité à zéro (refus non comptés comme exécutions). */
+export function dailySeries(daily: { day: string; outcomes: Outcomes }[] | undefined, now: number, n = 30): { day: string; attempts: number; failed: number; service: number }[] {
+  const byDay = new Map((daily ?? []).map((d) => [d.day, d.outcomes]));
+  return Array.from({ length: n }, (_, i) => {
+    const day = new Date(now - (n - 1 - i) * 86_400_000).toISOString().slice(0, 10);
+    const o = byDay.get(day);
+    if (!o) return { day, attempts: 0, failed: 0, service: 0 };
+    return { day, attempts: OUTCOMES.reduce((k, x) => (x === "refused" ? k : k + (o[x] ?? 0)), 0), failed: failed(o), service: serviceFailed(o) };
+  });
 }

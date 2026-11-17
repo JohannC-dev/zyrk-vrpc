@@ -92,6 +92,8 @@ export function snapshot(kind: Kind): Snapshot {
       heldBy: greedy || hot ? "accountParallel" : null,
       sandbox: i < (kind === "degraded" ? 15 : 7) ? { rssBytes: Math.round((hot ? 0.93 : 0.2 + 0.4 * r()) * 512 * 2 ** 20), idleMs: i < 3 ? 0 : Math.round(60_000 * r()), active: i < 3 ? 2 : 0, startedAt: NOW - Math.round(5 * HOUR * r()), bundles: 1 + Math.round(3 * r()) } : null,
       today: usage(r, scale / 4, hot ? 0.3 : 0.03, hot ? 0.12 : 0), month: usage(r, scale * 20),
+      // Son propre tirage, pour ne pas décaler les autres valeurs du fixture.
+      daily: ((rd) => Array.from({ length: 30 }, (_, k) => ({ day: new Date(NOW - (29 - k) * DAY).toISOString().slice(0, 10), outcomes: usage(rd, k === 29 ? scale / 4 : scale * (0.6 + 0.4 * Math.sin(k / 4 + i)), hot && k > 26 ? 0.3 : 0.03, hot && k === 29 ? 0.12 : 0).outcomes })))(rng(100 + i)),
     };
   });
   const days: (Usage & { day: string })[] = kind === "empty" ? [] : Array.from({ length: 31 }, (_, i) => {
@@ -222,7 +224,7 @@ export function oldSnapshot(): Snapshot {
   for (const k of ["oldestReadyAt", "sandboxesStarted", "runnable", "heldBack"]) delete copy.capacity[k];
   for (const k of ["memoryAnonBytes", "memoryInactiveFileBytes", "cpuPeriods", "cpuThrottledPeriods"]) delete copy.capacity.cgroup[k];
   for (const b of copy.trend) { delete b.wallMs; delete b.ranAttempts; }
-  for (const a of copy.accounts) { delete a.ready; delete a.oldestReadyAt; delete a.heldBy; }
+  for (const a of copy.accounts) { delete a.ready; delete a.oldestReadyAt; delete a.heldBy; delete a.daily; }
   for (const k of ["nearCap", "usedFraction"]) delete copy.storage[k];
   return copy as Snapshot;
 }

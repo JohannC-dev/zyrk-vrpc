@@ -114,6 +114,9 @@ async fn outcomes_refusals_and_incidents_are_counted_without_guest_content() {
     assert_eq!(outcomes["refused"], 3, "{outcomes}");
     assert_eq!(alice["today"]["attempts"], 5);
     assert_eq!(alice["month"]["attempts"], 5);
+    let daily = alice["daily"].as_array().unwrap();
+    assert_eq!(daily.len(), 1, "{daily:?}");
+    assert_eq!(daily[0]["outcomes"]["sandbox"], 3);
     assert!(alice["sandbox"]["rssBytes"].as_u64().is_some());
     assert_eq!(snapshot["days"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["totals"]["sandbox"], 3);
