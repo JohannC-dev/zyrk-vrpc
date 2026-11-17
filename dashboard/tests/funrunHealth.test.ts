@@ -4,7 +4,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { BUCKET_MS, type Bucket, type Snapshot } from "../lib/funrun.ts";
 import { assess, avgWall, group, recent, shareTone, sinceWhen, timeline, topCauses, type Reason } from "../lib/funrunHealth.ts";
-import { Series } from "../components/funrun/chart.tsx";
+import { MetricGrid } from "../components/funrun/chart.tsx";
 import { FunrunView } from "../components/funrun/view.tsx";
 import { EMAILS, NOW, oldSnapshot, snapshot } from "./fixtures/funrunSnapshots.ts";
 
@@ -160,15 +160,20 @@ test("durée moyenne : sur les exécutions qui ont tourné ; une période sans r
   assert.ok(values.every((v) => v == null || v > 0));
 });
 
-test("courbe de durée : l'échelle suit les données, une limite loin au-dessus est dite en texte", () => {
-  const starts = [0, 1, 2], xLabels: { at: number; text: string }[] = [];
-  const html = renderToStaticMarkup(createElement(Series, { title: "Durée", what: "", unit: "ms", window: "24 h", bucket: "5 min", starts, xLabels,
-    lines: [{ label: "durée", color: "red", values: [900, 1100, 1000] }], limit: { value: 60_000, label: "limite 1 min" }, format: (v: number) => `${Math.round(v)}`, empty: "vide", scaleToData: true }));
-  assert.match(html, /limite 1 min, hors échelle/);
-  assert.ok(!html.includes(">60000<"), "l'axe ne monte pas jusqu'à la limite");
-  const fixed = renderToStaticMarkup(createElement(Series, { title: "Durée", what: "", unit: "ms", window: "24 h", bucket: "5 min", starts, xLabels,
-    lines: [{ label: "durée", color: "red", values: [900, 1100, 1000] }], limit: { value: 60_000, label: "limite 1 min" }, format: (v: number) => `${Math.round(v)}`, empty: "vide" }));
-  assert.ok(!fixed.includes("hors échelle"));
+test("petits graphes : une limite loin au-dessus des valeurs est dite « hors échelle », une limite proche est tracée", () => {
+  const grid = (limit: number) => renderToStaticMarkup(createElement(MetricGrid, {
+    metrics: [{ label: "Durée", color: "red", values: [900, 1100, null, 1000], format: (v: number) => `${Math.round(v)}`, limit: { value: limit, label: "limite X" } }],
+    pointLabel: (i: number) => `point ${i}`, axis: [], off: [false, false, true, false], current: "dernier",
+  }));
+  const far = grid(60_000);
+  assert.match(far, /limite X \(hors échelle\)/);
+  assert.ok(!far.includes("fr-limit\""), "pas de trait de limite");
+  assert.match(far, /max 1100/);
+  assert.match(far, />1000</, "chiffre en grand : la dernière valeur mesurée");
+  assert.match(far, /class="fr-off"/, "point sans mesure : zone grise");
+  const near = grid(2_000);
+  assert.ok(!near.includes("hors échelle"));
+  assert.match(near, /class="fr-limit"/);
 });
 
 test("santé : un déploiement neuf et vide n'est pas en alerte ; un funrun ancien non plus pour des champs absents", () => {

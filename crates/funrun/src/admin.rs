@@ -249,6 +249,8 @@ struct Account {
     sandbox: Option<SandboxInfo>,
     today: Usage,
     month: Usage,
+    /// Outcomes per UTC day over the 30 days (the dashboard's sparklines).
+    daily: Vec<(String, EndingCounts)>,
 }
 
 impl Account {
@@ -491,6 +493,7 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
         let a = accounts.entry(id.clone()).or_default();
         for day in days {
             a.month.add(day);
+            a.daily.push((day.day.clone(), day.outcomes));
             if day.day == today {
                 a.today.add(day);
             }
@@ -536,6 +539,7 @@ pub fn snapshot_at(engine: &Engine, now: i64) -> Result<Value> {
                 })),
                 "today": a.today.to_json(),
                 "month": a.month.to_json(),
+                "daily": a.daily.iter().map(|(day, o)| json!({ "day": day, "outcomes": o.to_json() })).collect::<Vec<_>>(),
             })
         })
         .collect();

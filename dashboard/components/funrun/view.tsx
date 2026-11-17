@@ -4,18 +4,18 @@
 // quand ? quelles limites sont proches ? qui consomme ? que s'est-il passé ?
 // quels réglages ? Sans Convex : la page lui passe l'instantané et les
 // e-mails, ce qui permet aussi de l'afficher avec des données d'exemple.
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { fmt } from "@/lib/format";
 import {
-  BUCKET_MS, REFRESH_MS, failed, fmtAgo, fmtBytes, fmtClock, fmtDuration, fmtMs, fmtPct, fmtTime, gaps, trendSlots,
-  HELD_BY_LABELS, codeLabel,
+  BUCKET_MS, OUTCOMES, OUTCOME_LABELS, REFRESH_MS, SERVICE_OUTCOMES, dailySeries, downtimes, failed, fmtAgo, fmtBytes, fmtClock, fmtDuration, fmtMs, fmtPct, fmtTime, gaps, mainCause,
+  serviceFailed, trendSlots, HELD_BY_LABELS, codeLabel,
   type Account, type CallStats, type Snapshot, type Usage,
 } from "@/lib/funrun";
 import {
   T, assess, avgWall, cpuThrottle, latencyText, memoryTone, memoryUse, queueTone, recent, runnableAge, shareTone, storageShare, storageTone, timeline, topCauses, topCodes,
   type Reason, type Tone,
 } from "@/lib/funrunHealth";
-import { Series } from "./chart";
+import { MetricGrid, Sparkline, type Metric } from "./chart";
 
 type Name = (account?: string) => string;
 const NA = <span className="muted">non disponible</span>;
@@ -34,12 +34,12 @@ function Kpi({ label, value, limit, tone = "muted", meter, help, sub }: {
   label: string; value: React.ReactNode; limit?: React.ReactNode; tone?: Tone; meter?: [number, number]; help: string; sub?: React.ReactNode;
 }) {
   return (
-    <div className={`fr-kpi fr-${tone}`}>
-      <span className="fr-kpi-label">{label}{tone === "na" && <span className="fr-na"> · non évalué</span>}</span>
+    <div className={`fr-kpi fr-${tone}`} title={help}>
+      <span className="fr-kpi-label">{label}{tone === "na" && <span className="fr-na"> · non évalué</span>} <span className="fr-help" aria-hidden>?</span></span>
       <strong className={tone === "muted" ? undefined : tone}>{value}{limit != null && <span className="fr-limit-of"> / {limit}</span>}</strong>
       {meter && <Meter value={meter[0]} max={meter[1]} tone={tone} />}
-      {sub && <span className="fr-kpi-sub">{sub}</span>}
-      <span className="fr-kpi-help muted">{help}</span>
+      {sub && <span className="fr-kpi-sub muted">{sub}</span>}
+      <span className="fr-sr">{help}</span>
     </div>
   );
 }
@@ -87,10 +87,10 @@ function Body({ s, now, name }: { s: Snapshot; now: number; name: Name }) {
   return (
     <>
       <nav className="fr-toc" aria-label="Sections">
-        <a href="#sante">Santé</a><a href="#capacite">Indicateurs</a><a href="#courbes">24 heures</a><a href="#qui">Qui consomme</a><a href="#evenements">Événements</a><a href="#reglages">Réglages</a>
+        <a href="#sante">Santé</a><a href="#capacite">Indicateurs</a><a href="#courbes">Activité</a><a href="#qui">Comptes</a><a href="#evenements">Événements</a><a href="#reglages">Réglages</a>
       </nav>
       <HealthCard s={s} health={health} now={now} name={name} />
-      <Indicators s={s} />
+      <Indicators s={s} health={health} />
       <Charts s={s} now={now} />
       <Consumers s={s} name={name} />
       <Events s={s} name={name} now={now} />
@@ -124,7 +124,7 @@ function HealthCard({ s, health, now, name }: { s: Snapshot; health: ReturnType<
       <div className="fr-health-top">
         <Dot tone={health.level} />
         <div>
-          <h2>{label}</h2>
+          <h2 title="Statut calculé par cette page à partir de l'instantané (seuils dans « Réglages »). Seule une gêne du service change la couleur. Pas d'alerte automatique : un problème n'apparaît qu'ici et dans les journaux.">{label}</h2>
           <span className="muted">
             {health.level === "good" ? "Aucun problème du service détecté" : [nb ? `${nb} point(s) rouge(s)` : "", nw ? `${nw} point(s) orange(s)` : ""].filter(Boolean).join(", ")} depuis {fmtDuration(s.now - health.since)} ({fmtClock(health.since, now)})
             {" "}· version <code>{s.version.slice(0, 12)}</code> · en marche depuis {fmtDuration(s.uptimeMs)}{h.stopping ? " · arrêt en cours" : ""}
@@ -158,7 +158,6 @@ function HealthCard({ s, health, now, name }: { s: Snapshot; health: ReturnType<
         </div>
       )}
       <p className="fr-health-parts">{parts.map((p, i) => <span key={i}><Dot tone={p.tone} />{p.text}</span>)}</p>
-      <p className="muted fr-small">Statut calculé par cette page à partir de l'instantané (règles et seuils en bas, dans « Réglages »). Seule une gêne du service change la couleur. Pas d'alerte automatique : un problème n'apparaît qu'ici et dans les journaux.</p>
     </section>
   );
 }
@@ -202,7 +201,7 @@ function feedText(s: Snapshot): string {
 // ---------------------------------------------------------------------------
 // (b) Indicateurs clés
 
-function Indicators({ s }: { s: Snapshot }) {
+function Indicators({ s, health }: { s: Snapshot; health: ReturnType<typeof assess> }) {
   const c = s.capacity, cfg = s.config, cg = c.cgroup;
   const w = recent(s.trend, s.now);
   const lat = s.latency?.[0];
@@ -226,20 +225,31 @@ function Indicators({ s }: { s: Snapshot }) {
   return (
     <section id="capacite">
       <h2>Indicateurs clés</h2>
-      <p className="muted fr-small">Vert = normal, orange = à partir de {fmtPct(T.busyWarn)} d'une limite (ou du seuil indiqué), rouge = limite atteinte ou problème, gris = sans seuil, hachuré « non évalué » = funrun trop ancien pour évaluer ce seuil. « 15 min » = les trois dernières périodes de 5 min.</p>
-      <h3>Exécutions</h3>
-      <div className="fr-kpis">
+      <div className="fr-kpis fr-kpis-main">
         <Kpi label="Exécutions en cours" value={fmt(c.running)} limit={fmt(cfg.maxRunning)} meter={[c.running, cfg.maxRunning]} tone={shareTone(c.running, cfg.maxRunning)}
           sub={`${c.runningAccounts} compte(s)`} help="Programmes qui tournent en ce moment. À la limite, les suivants attendent dans la file." />
         <Kpi label="File : jobs qui pourraient démarrer" value={c.runnable ? fmt(c.runnable.jobs) : fmt(c.queued)} tone={queueTone(s)}
           sub={age === undefined ? <>{fmt(c.queued)} jobs en file : non évalué (funrun trop ancien pour séparer ceux que leur compte retient)</>
             : <>{age == null ? "aucun n'attend" : `le plus ancien attend depuis ${fmtDuration(age)}`} · {fmt(c.queued)} en file au total{held ? `, dont ${fmt(held)} retenus par leur compte (normal)` : ""}</>}
           help={`Jobs prêts que rien ne retient côté compte : s'ils attendent, le service manque de place. Orange après ${fmtDuration(T.queueAgeWarnMs)}, rouge après ${fmtDuration(T.queueAgeBadMs)}.`} />
-        <Kpi label="Attendent d'autres jobs" value={fmt(c.waiting)} limit={fmt(cfg.maxWaiting)} meter={[c.waiting, cfg.maxWaiting]} tone={shareTone(c.waiting, cfg.maxWaiting)}
-          help="Exécutions en pause qui attendent la fin de leurs jobs enfants." />
         <Kpi label="Échecs dus au service (15 min)" value={w.attempts ? fmtPct(svcShare) : "—"} tone={errTone}
           sub={`${fmt(w.serviceFailed)} dus au service · ${fmt(progFailed)} dus aux programmes · sur ${fmt(w.attempts)} exécutions`}
           help={`Mémoire, sandbox ou panne interne : la faute du service, pas des utilisateurs. Orange dès ${fmtPct(T.serviceFailWarn)}, rouge dès ${fmtPct(T.serviceFailBad)}.`} />
+        <Kpi label={mem?.cache != null ? "Mémoire du conteneur (sans cache)" : "Mémoire du conteneur (cache compris)"} value={cg && mem ? fmtBytes(mem.used) : NA} limit={cg ? (cg.memoryMaxBytes ? fmtBytes(cg.memoryMaxBytes) : "illimitée") : undefined}
+          meter={cg?.memoryMaxBytes && mem ? [mem.used, cg.memoryMaxBytes] : undefined} tone={memoryTone(cg)}
+          sub={cg ? <>{mem?.cache != null ? `+ ${fmtBytes(mem.cache)} de cache que le noyau libère seul · ` : ""}pic {fmtBytes(cg.memoryPeakBytes)} · <span className={cg.oomKills ? "bad" : undefined}>{fmt(cg.oomKills ?? 0)} processus tué(s) faute de mémoire</span> depuis la création du conteneur</> : undefined}
+          help={mem?.cache != null ? `Tout funrun : orchestrateur (${fmtBytes(c.processRssBytes)}) et sandboxes, sans le cache de fichiers. Orange dès ${fmtPct(T.memoryWarn)}, rouge dès ${fmtPct(T.memoryBad)}.`
+            : `Tout funrun, cache de fichiers compris (le noyau en libère une partie seul) : funrun trop ancien pour l'en séparer. Seuil relevé : orange dès ${fmtPct(T.memoryWithCacheWarn)}, jamais rouge.`} />
+        <Kpi label="Sandboxes (un processus par compte)" value={fmt(c.sandboxes)} limit={fmt(cfg.maxSandboxes)} meter={[c.sandboxes, cfg.maxSandboxes]} tone={shareTone(c.sandboxes, cfg.maxSandboxes)}
+          sub={`${fmtBytes(c.sandboxesRssBytes)} de mémoire au total${c.sandboxesStarted != null ? ` · ${fmt(c.sandboxesStarted)} démarrées depuis le lancement` : ""}`}
+          help={`Processus isolés qui exécutent le code des comptes, ${fmtBytes(cfg.sandboxRssBytes)} max chacun, arrêtés après ${fmtDuration(cfg.sandboxIdleMs)} sans travail.`} />
+      </div>
+      <details className="fr-fold" open={health.level !== "good"}>
+        <summary>Tous les indicateurs <span className="muted fr-small">— survolez un indicateur pour son explication et ses seuils · bordure : vert normal, orange à surveiller, rouge problème, hachuré non évalué (funrun trop ancien)</span></summary>
+      <h3>Exécutions</h3>
+      <div className="fr-kpis">
+        <Kpi label="Attendent d'autres jobs" value={fmt(c.waiting)} limit={fmt(cfg.maxWaiting)} meter={[c.waiting, cfg.maxWaiting]} tone={shareTone(c.waiting, cfg.maxWaiting)}
+          help="Exécutions en pause qui attendent la fin de leurs jobs enfants." />
         <Kpi label="Refus, file du compte pleine (15 min)" value={fmt(w.refused)} tone="muted"
           help={`Lancements refusés parce que le compte avait déjà ${fmt(cfg.accountQueued)} jobs en file (sa limite). Ne change pas le statut : voir « Qui consomme ».`} />
         <Kpi label="Échecs d'aujourd'hui dus au service" value={causes.length ? fmt(serviceToday) : "aucun échec"} tone={serviceToday ? "warn" : "muted"}
@@ -257,16 +267,8 @@ function Indicators({ s }: { s: Snapshot }) {
           sub={hr ? `pic ${fmt(hr.peak)} · ${fmt(hr.refused)} refusée(s) sur ${fmt(hr.granted + hr.refused)} depuis le démarrage` : undefined}
           help={`Clients qui attendent la fin d'une exécution sur une connexion ouverte (${cfg.heldReadsPerAccount ?? "?"} max par compte). Au plafond, ils reçoivent une réponse immédiate.`} />
       </div>
-      <h3>Ressources</h3>
+      <h3 id="ressources">Ressources</h3>
       <div className="fr-kpis">
-        <Kpi label="Sandboxes (un processus par compte)" value={fmt(c.sandboxes)} limit={fmt(cfg.maxSandboxes)} meter={[c.sandboxes, cfg.maxSandboxes]} tone={shareTone(c.sandboxes, cfg.maxSandboxes)}
-          sub={`${fmtBytes(c.sandboxesRssBytes)} de mémoire au total${c.sandboxesStarted != null ? ` · ${fmt(c.sandboxesStarted)} démarrées depuis le lancement` : ""}`}
-          help={`Processus isolés qui exécutent le code des comptes, ${fmtBytes(cfg.sandboxRssBytes)} max chacun, arrêtés après ${fmtDuration(cfg.sandboxIdleMs)} sans travail.`} />
-        <Kpi label={mem?.cache != null ? "Mémoire du conteneur (sans cache)" : "Mémoire du conteneur (cache compris)"} value={cg && mem ? fmtBytes(mem.used) : NA} limit={cg ? (cg.memoryMaxBytes ? fmtBytes(cg.memoryMaxBytes) : "illimitée") : undefined}
-          meter={cg?.memoryMaxBytes && mem ? [mem.used, cg.memoryMaxBytes] : undefined} tone={memoryTone(cg)}
-          sub={cg ? <>{mem?.cache != null ? `+ ${fmtBytes(mem.cache)} de cache que le noyau libère seul · ` : ""}pic {fmtBytes(cg.memoryPeakBytes)} · <span className={cg.oomKills ? "bad" : undefined}>{fmt(cg.oomKills ?? 0)} processus tué(s) faute de mémoire</span> depuis la création du conteneur</> : undefined}
-          help={mem?.cache != null ? `Tout funrun : orchestrateur (${fmtBytes(c.processRssBytes)}) et sandboxes, sans le cache de fichiers. Orange dès ${fmtPct(T.memoryWarn)}, rouge dès ${fmtPct(T.memoryBad)}.`
-            : `Tout funrun, cache de fichiers compris (le noyau en libère une partie seul) : funrun trop ancien pour l'en séparer. Seuil relevé : orange dès ${fmtPct(T.memoryWithCacheWarn)}, jamais rouge.`} />
         <Kpi label="Processus" value={cg?.pids != null ? fmt(cg.pids) : NA} limit={cg?.pidsMax ? fmt(cg.pidsMax) : undefined}
           meter={cg?.pidsMax && cg.pids != null ? [cg.pids, cg.pidsMax] : undefined} tone={cg?.pidsMax ? shareTone(cg.pids, cg.pidsMax) : "muted"}
           help="Processus et fils du conteneur. Au plafond, plus aucune sandbox ne peut démarrer." />
@@ -304,6 +306,7 @@ function Indicators({ s }: { s: Snapshot }) {
           sub={ex ? `${fmtBytes(ex.bytes)} exportés aujourd'hui, ${fmt(ex.requests)} requête(s), ${fmt(ex.accounts)} compte(s)` : undefined}
           help="Pas de budget quotidien d'export : seules les limites par requête (taille d'une heure, heures lues, temps de lecture) et une lecture à la fois par compte s'appliquent." />
       </div>
+      </details>
     </section>
   );
 }
@@ -317,90 +320,95 @@ function assessTone(s: Snapshot, id: string): Tone {
 // ---------------------------------------------------------------------------
 // Courbes
 
-function hourLabels(starts: number[], now: number) {
-  const out: { at: number; text: string }[] = [];
-  starts.forEach((t, i) => { if (t % (6 * 3_600_000) === 0) out.push({ at: i, text: fmtClock(t, now) }); });
-  return out;
-}
+const dayLabel = (day: string) => new Date(`${day}T00:00:00Z`).toLocaleDateString("fr-FR", { day: "numeric", month: "short", timeZone: "UTC" });
+const int = (v: number) => fmt(Math.round(v));
+const hours = (ms: number) => `${(ms / 3_600_000).toLocaleString("fr-FR", { maximumFractionDigits: ms < 36_000_000 ? 2 : 1 })} h`;
 
+/** Petits graphes sur un même axe de temps : 24 h par 5 min, ou 30 jours. */
 function Charts({ s, now }: { s: Snapshot; now: number }) {
-  const slots = useMemo(() => trendSlots(s.trend, s.now), [s.trend, s.now]);
-  const end = s.now - (s.now % BUCKET_MS);
-  const starts = slots.map((_, i) => end - (slots.length - 1 - i) * BUCKET_MS);
-  const present = slots.map((b, i) => (b ? starts[i] : null));
-  // Avant le premier enregistrement (déploiement neuf) : pas une panne, pas de zone grise.
-  const first = present.findIndex((t) => t != null);
-  const shaded = present.map((t, i) => (t == null && first >= 0 && i < first ? starts[i] : t));
-  const x = hourLabels(starts, now);
-  const holes = gaps(slots, s.now);
-  const cfg = s.config;
-  const val = (f: (b: NonNullable<(typeof slots)[number]>) => number) => slots.map((b) => (b ? f(b) : null));
-  // Une période enregistrée avant `ranAttempts` n'a pas de durée mesurée : trou, pas zéro.
-  const hasWall = s.trend.some((b) => b.ranAttempts != null);
-  const common = { window: "24 dernières heures", bucket: "période de 5 min", starts: shaded, xLabels: x };
-  const int = (v: number) => fmt(Math.round(v));
+  const [range, setRange] = useState<"24h" | "30d">("24h");
   return (
     <section id="courbes">
-      <h2>Dernières 24 heures</h2>
-      <div className="fr-charts">
-        <Series {...common} title="Exécutions terminées" unit="nombre par période" format={int}
-          what="Activité du service. Un creux brutal sans raison peut venir d'une panne."
-          lines={[{ label: "terminées", color: "var(--accent)", values: val((b) => b.attempts) }, { label: "en échec", color: "var(--bad)", values: val((b) => b.failed) }, { label: "refusées (file du compte pleine)", color: "var(--warn)", values: val((b) => b.refused), dashed: true }]}
-          empty="Aucune exécution sur les 24 dernières heures : rien à tracer." />
-        <Series {...common} title="Part des exécutions en échec" unit="% des exécutions terminées" format={(v) => `${Math.round(v * 100)} %`}
-          what="Rouge : échecs dus au service (doit rester proche de 0). Orange pointillé : échecs des programmes eux-mêmes."
-          lines={[{ label: "dus au service", color: "var(--bad)", values: slots.map((b) => (b && b.attempts ? b.serviceFailed / b.attempts : null)) },
-            { label: "dus aux programmes", color: "var(--warn)", values: slots.map((b) => (b && b.attempts ? (b.failed - b.serviceFailed) / b.attempts : null)), dashed: true }]}
-          limit={{ value: T.serviceFailBad, label: `seuil rouge (service) ${fmtPct(T.serviceFailBad)}` }}
-          empty="Aucun échec sur les 24 dernières heures." />
-        <Series {...common} title="Exécutions simultanées (maximum)" unit="nombre, maximum de la période" format={int}
-          what="Charge comparée à la limite : collée à la limite, des jobs attendent."
-          lines={[{ label: "en cours", color: "var(--accent)", values: val((b) => b.maxRunning) }]}
-          limit={{ value: cfg.maxRunning, label: `limite ${cfg.maxRunning}` }} empty="Aucune exécution n'a tourné sur les 24 dernières heures." />
-        <Series {...common} title="File d'attente (maximum)" unit="jobs prêts, maximum de la période" format={int}
-          what="Jobs prêts, y compris ceux que leur compte retient (ses exécutions en parallèle prises) : une file haute n'est un problème que si l'indicateur « File » l'est."
-          lines={[{ label: "en file", color: "var(--warn)", values: val((b) => b.maxReady) }]} empty="La file est restée vide sur les 24 dernières heures." />
-        <Series {...common} title="Sandboxes ouvertes (maximum)" unit="processus, maximum de la période" format={int}
-          what="Comptes avec un processus actif. À la limite, un compte attend qu'un autre libère le sien."
-          lines={[{ label: "sandboxes", color: "var(--accent)", values: val((b) => b.maxSandboxes) }]}
-          limit={{ value: cfg.maxSandboxes, label: `limite ${cfg.maxSandboxes}` }} empty="Aucune sandbox ouverte sur les 24 dernières heures." />
-        {hasWall
-          ? <Series {...common} title="Durée moyenne d'une exécution" unit="temps réel par exécution" format={(v) => fmtMs(v)}
-              what="Moyenne des exécutions qui ont vraiment tourné. Trou : période non mesurée (enregistrée par un funrun plus ancien) ou sans exécution."
-              lines={[{ label: "durée moyenne", color: "var(--accent)", values: slots.map(avgWall) }]} scaleToData
-              limit={{ value: cfg.execWallMs, label: `limite ${fmtMs(cfg.execWallMs)}` }} empty="Aucune exécution mesurée sur les 24 dernières heures." />
-          : <figure className="fr-chart"><figcaption><strong>Durée moyenne d'une exécution</strong></figcaption><p className="fr-empty muted">{NA_OLD}.</p></figure>}
+      <div className="fr-section-head">
+        <h2>Activité</h2>
+        <span className="fr-tabs" role="group" aria-label="Période">
+          <button aria-pressed={range === "24h"} onClick={() => setRange("24h")}>24 dernières heures</button>
+          <button aria-pressed={range === "30d"} onClick={() => setRange("30d")}>30 derniers jours</button>
+        </span>
       </div>
-      {holes.length > 0 && <p className="warn fr-small">funrun ne tournait pas (zones grises) : {holes.map((g) => `${fmtTime(g.from)} → ${g.to > s.now ? "maintenant" : fmtTime(g.to)} (${fmtDuration(g.to - g.from)})`).join(" · ")}</p>}
-      <Days s={s} />
+      <p className="muted fr-small">Une valeur par {range === "24h" ? "période de 5 min" : "jour (UTC)"}. Survolez un graphe : même instant sur tous, toutes les valeurs dans l'info-bulle. Pointillé rouge : limite ; zone grise : funrun arrêté ; trait vertical : redémarrage.</p>
+      {range === "24h" ? <Day s={s} now={now} /> : <Month s={s} />}
     </section>
   );
 }
 
-function Days({ s }: { s: Snapshot }) {
-  const days = s.days.slice(-30);
-  const starts = days.map((d) => Date.parse(`${d.day}T00:00:00Z`));
-  const x = starts.flatMap((t, i) => ((days.length - 1 - i) % 7 === 0 ? [{ at: i, text: new Date(t).toLocaleDateString("fr-FR", { day: "numeric", month: "short" }) }] : []));
-  const common = { window: "30 derniers jours", bucket: "jour (UTC)", starts, xLabels: x };
+function Day({ s, now }: { s: Snapshot; now: number }) {
+  const slots = useMemo(() => trendSlots(s.trend, s.now), [s.trend, s.now]);
+  const end = s.now - (s.now % BUCKET_MS);
+  const start = end - (slots.length - 1) * BUCKET_MS;
+  // Avant le premier enregistrement (déploiement neuf) : pas une panne, pas de zone grise.
+  const first = slots.findIndex((b) => b != null);
+  const off = slots.map((b, i) => b == null && first >= 0 && i > first);
+  const holes = gaps(slots, s.now);
+  const cfg = s.config;
+  const val = (f: (b: NonNullable<(typeof slots)[number]>) => number | null) => slots.map((b) => (b ? f(b) : null));
+  const hasWall = s.trend.some((b) => b.ranAttempts != null);
+  const last = slots.findLast((b) => b != null) ?? null;
+  const metrics: Metric[] = [
+    { label: "Exécutions terminées", values: val((b) => b.attempts), color: "var(--accent)", format: int },
+    { label: "Échecs dus au service", values: val((b) => b.serviceFailed), color: "var(--bad)", format: int, tone: last?.serviceFailed ? "bad" : undefined },
+    { label: "Échecs des programmes", values: val((b) => b.failed - b.serviceFailed), color: "var(--warn)", format: int },
+    { label: "Refus (file du compte pleine)", values: val((b) => b.refused), color: "var(--ref)", format: int },
+    { label: "Exécutions simultanées (max)", values: val((b) => b.maxRunning), color: "var(--accent)", format: int, limit: { value: cfg.maxRunning, label: `limite ${cfg.maxRunning}` } },
+    { label: "File d'attente (max)", values: val((b) => b.maxReady), color: "var(--ref)", format: int },
+    { label: "Sandboxes ouvertes (max)", values: val((b) => b.maxSandboxes), color: "var(--good)", format: int, limit: { value: cfg.maxSandboxes, label: `limite ${cfg.maxSandboxes}` } },
+    ...(hasWall ? [{ label: "Durée moyenne d'une exécution", values: slots.map(avgWall), color: "var(--good)", format: (v: number) => fmtMs(v), limit: { value: cfg.execWallMs, label: `limite ${fmtMs(cfg.execWallMs)}` } }] : []),
+  ];
+  const hhmm = (t: number) => new Date(t).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
+  const axis: [number, string][] = [];
+  slots.forEach((_, i) => { const t = start + i * BUCKET_MS; if (t % (6 * 3_600_000) === 0) axis.push([i, fmtClock(t, now)]); });
+  axis.push([slots.length - 1, "maintenant"]);
+  const markers = downtimes(s.starts)
+    .map((d) => ({ i: Math.round((d.to - start) / BUCKET_MS), tone: d.clean ? "muted" as const : "bad" as const, text: `${d.clean ? "Redémarrage" : "Redémarrage après un arrêt brutal"} à ${hhmm(d.to)} (${fmtDuration(d.to - d.from)} d'arrêt)` }))
+    .filter((m) => m.i >= 0 && m.i < slots.length);
+  if (!s.trend.some((b) => b.attempts > 0 || b.maxRunning > 0 || b.maxReady > 0 || b.maxSandboxes > 0)) return <p className="fr-empty muted">Aucune exécution sur les 24 dernières heures : rien à tracer.</p>;
   return (
-    <div className="fr-charts">
-      <Series {...common} title="Exécutions par jour" unit="nombre par jour" format={(v) => fmt(Math.round(v))}
-        what="Tendance de fond, tous comptes ; le dernier point est la journée en cours."
-        lines={[{ label: "terminées", color: "var(--accent)", values: days.map((d) => d.attempts) }, { label: "en échec", color: "var(--bad)", values: days.map((d) => failed(d.outcomes)) }]}
-        empty="Aucune exécution enregistrée sur les 30 derniers jours." />
-      <Series {...common} title="Temps de calcul par jour" unit="heures par jour" format={(v) => `${v.toLocaleString("fr-FR", { maximumFractionDigits: 1 })} h`}
-        what="CPU des programmes et temps de lecture de l'historique, tous comptes."
-        lines={[{ label: "CPU", color: "var(--accent)", values: days.map((d) => d.cpuMs / 3_600_000) }, { label: "lecture", color: "var(--warn)", values: days.map((d) => d.readMs / 3_600_000), dashed: true }]}
-        empty="Aucun temps de calcul sur les 30 derniers jours." />
-    </div>
+    <>
+      <MetricGrid metrics={metrics} off={off} axis={axis} markers={markers} current="dernière période de 5 min"
+        pointLabel={(i) => `${hhmm(start + i * BUCKET_MS)} – ${hhmm(start + (i + 1) * BUCKET_MS)}`} />
+      {!hasWall && <p className="muted fr-small">Durée moyenne d'une exécution : {NA_OLD}.</p>}
+      {holes.length > 0 && <p className="warn fr-small">funrun ne tournait pas : {holes.map((g) => `${fmtTime(g.from)} → ${g.to > s.now ? "maintenant" : fmtTime(g.to)} (${fmtDuration(g.to - g.from)})`).join(" · ")}</p>}
+    </>
+  );
+}
+
+function Month({ s }: { s: Snapshot }) {
+  const days = dailySeries(undefined, s.now).map((d) => d.day);
+  const byDay = new Map(s.days.map((d) => [d.day, d]));
+  const col = (f: (u: Usage) => number) => days.map((d) => { const u = byDay.get(d); return u ? f(u) : 0; });
+  const metrics: Metric[] = [
+    { label: "Exécutions terminées", values: col((u) => u.attempts), color: "var(--accent)", format: int },
+    { label: "Échecs dus au service", values: col((u) => serviceFailed(u.outcomes)), color: "var(--bad)", format: int },
+    { label: "Échecs des programmes", values: col((u) => failed(u.outcomes) - serviceFailed(u.outcomes)), color: "var(--warn)", format: int },
+    { label: "Refus (file du compte pleine)", values: col((u) => u.outcomes.refused ?? 0), color: "var(--ref)", format: int },
+    { label: "Temps CPU", values: col((u) => u.cpuMs), color: "var(--good)", format: hours },
+    { label: "Temps de lecture", values: col((u) => u.readMs), color: "var(--good)", format: hours },
+    { label: "Données lues", values: col((u) => u.readBytes), color: "var(--accent)", format: (v) => fmtBytes(v) },
+    { label: "Sorties", values: col((u) => u.outputBytes), color: "var(--accent)", format: (v) => fmtBytes(v) },
+  ];
+  if (!s.days.some((d) => d.attempts > 0 || d.outcomes.refused)) return <p className="fr-empty muted">Aucune exécution enregistrée sur les 30 derniers jours.</p>;
+  return (
+    <MetricGrid metrics={metrics} off={days.map(() => false)} current="aujourd'hui (journée en cours)"
+      axis={[[0, dayLabel(days[0])], [10, dayLabel(days[10])], [20, dayLabel(days[20])], [days.length - 1, "aujourd'hui"]]}
+      pointLabel={(i) => `${dayLabel(days[i])} (UTC)${i === days.length - 1 ? ", en cours" : ""}`} />
   );
 }
 
 // ---------------------------------------------------------------------------
 // (c) Qui consomme
 
-type Metric = "cpu" | "read" | "attempts" | "failed" | "output";
-const METRICS: Record<Metric, { label: string; of: (u: Usage) => number }> = {
+type SortBy = "cpu" | "read" | "attempts" | "failed" | "output";
+const METRICS: Record<SortBy, { label: string; of: (u: Usage) => number }> = {
   cpu: { label: "CPU", of: (u) => u.cpuMs },
   read: { label: "temps de lecture", of: (u) => u.readMs },
   attempts: { label: "exécutions", of: (u) => u.attempts },
@@ -411,52 +419,94 @@ const ROWS = 10;
 
 function Consumers({ s, name }: { s: Snapshot; name: Name }) {
   const [period, setPeriod] = useState<"today" | "month">("today");
-  const [metric, setMetric] = useState<Metric>("cpu");
+  const [metric, setMetric] = useState<SortBy | "attention">("attention");
   const [all, setAll] = useState(false);
-  const m = METRICS[metric];
-  const accounts = useMemo(() => [...s.accounts].sort((a, b) => m.of(b[period]) - m.of(a[period])), [s.accounts, m, period]);
-  // Part de chaque compte dans le total (listés + autres).
-  const sum = accounts.reduce((n, a) => n + m.of(a[period]), 0) + (s.otherAccounts ? m.of(s.otherAccounts[period]) : 0);
+  const [open, setOpen] = useState<string | null>(null);
+  const cap = s.config.sandboxRssBytes;
+  const by = metric === "attention" ? null : METRICS[metric];
+  const accounts = useMemo(() => {
+    // « À surveiller » : échecs dus au service, puis sandbox presque pleine, puis taux d'échec ; à égalité, l'ordre de funrun.
+    const key = (a: Account): number[] => by ? [by.of(a[period])]
+      : [serviceFailed(a[period].outcomes), a.sandbox && a.sandbox.rssBytes >= cap * 0.8 ? 1 : 0, a[period].attempts ? failed(a[period].outcomes) / a[period].attempts : 0];
+    return s.accounts.map((a, i) => ({ a, i, k: key(a) })).sort((x, y) => {
+      for (let j = 0; j < x.k.length; j++) if (x.k[j] !== y.k[j]) return y.k[j] - x.k[j];
+      return x.i - y.i;
+    }).map((x) => x.a);
+  }, [s.accounts, by, period, cap]);
   const shown = all ? accounts : accounts.slice(0, ROWS);
   const o = s.otherAccounts;
+  const hasDaily = s.accounts.some((a) => a.daily);
+  const cause = (u: Usage) => {
+    const c = mainCause(u.outcomes);
+    return c ? <span className={c.service ? "bad" : "warn"}>{OUTCOME_LABELS[c.kind]} ×{fmt(c.n)}</span> : <span className="muted">—</span>;
+  };
+  const Th = ({ k, children }: { k: SortBy; children: React.ReactNode }) => (
+    <th className="num fr-sort" aria-sort={metric === k ? "descending" : undefined} onClick={() => setMetric(k)} title="Trier par cette colonne">{children}{metric === k ? " ▾" : ""}</th>
+  );
   return (
     <section id="qui">
-      <h2>Qui consomme</h2>
-      <h3>Comptes</h3>
-      <div className="row fr-small">
-        <label>Période <select value={period} onChange={(e) => setPeriod(e.target.value as "today" | "month")}><option value="today">aujourd'hui (UTC)</option><option value="month">30 derniers jours</option></select></label>
-        <label>Trier par <select value={metric} onChange={(e) => setMetric(e.target.value as Metric)}>{(Object.keys(METRICS) as Metric[]).map((k) => <option key={k} value={k}>{METRICS[k].label}</option>)}</select></label>
-        <span className="muted">{fmt(s.accountCount)} compte(s) actifs ou mesurés ; les {s.accounts.length} plus occupés sont listés{o ? `, les ${fmt(o.accounts)} autres regroupés en bas` : ""}.</span>
+      <div className="fr-section-head">
+        <h2>Comptes</h2>
+        <span className="fr-tabs" role="group" aria-label="Période">
+          <button aria-pressed={period === "today"} onClick={() => setPeriod("today")}>Aujourd'hui (UTC)</button>
+          <button aria-pressed={period === "month"} onClick={() => setPeriod("month")}>30 jours</button>
+        </span>
       </div>
+      <p className="muted fr-small">
+        {fmt(s.accountCount)} compte(s) actifs ou mesurés, les {s.accounts.length} plus occupés listés{o ? `, ${fmt(o.accounts)} autres regroupés en bas` : ""}.
+        {" "}Tri : <button className="fr-link" aria-pressed={metric === "attention"} onClick={() => setMetric("attention")}>à surveiller d'abord</button> ou cliquer un titre de colonne. Cliquer une ligne pour le détail.
+      </p>
       {accounts.length === 0 ? <p className="muted">Aucun compte actif.</p> : (
         <div className="fr-scroll">
           <table className="fr-table">
-            <thead><tr><th>Compte</th><th className="num">Part ({m.label})</th><th className="num">En cours / en file</th><th className="num">Exécutions</th><th className="num">Échecs</th><th className="num">CPU</th><th className="num">Lecture</th><th className="num">Sorties</th><th className="num">Sandbox</th></tr></thead>
+            <thead><tr><th>Compte</th><th>30 jours</th><Th k="attempts">Exécutions</Th><Th k="failed">Échecs</Th><th>Cause principale</th><Th k="cpu">CPU</Th><th>Sandbox</th><th className="num">En cours / file</th></tr></thead>
             <tbody>
               {shown.map((a: Account) => {
-                const u = a[period], f = failed(u.outcomes);
-                const svc = (u.outcomes.memory ?? 0) + (u.outcomes.sandbox ?? 0) + (u.outcomes.infra ?? 0);
+                const u = a[period], f = failed(u.outcomes), svc = serviceFailed(u.outcomes);
+                const days = dailySeries(a.daily, s.now);
+                const isOpen = open === a.account;
                 return (
-                  <tr key={a.account}>
-                    <td><AccountCell id={a.account} name={name} /></td>
-                    <td className="num">{sum > 0 ? fmtPct(m.of(u) / sum, 0) : "—"}</td>
-                    <td className="num">{a.running} / {fmt(a.queued)}{a.waiting ? <span className="muted"> (+{a.waiting} attendent)</span> : null}
-                      {a.heldBy && a.ready ? <><br /><span className="muted fr-small" title={`Le plus ancien attend depuis ${a.oldestReadyAt ? fmtDuration(s.now - a.oldestReadyAt) : "?"}`}>{fmt(a.ready)} prêts retenus : {HELD_BY_LABELS[a.heldBy]}</span></> : null}</td>
-                    <td className="num">{fmt(u.attempts)}{u.outcomes.refused ? <><br /><span className="muted">{fmt(u.outcomes.refused)} refus (file pleine)</span></> : null}</td>
-                    <td className={`num ${svc ? "bad" : f ? "warn" : "muted"}`}>{fmt(f)}{u.attempts && f ? <span className="muted"> ({fmtPct(f / u.attempts, 0)})</span> : null}{svc ? <><br /><span>{fmt(svc)} dus au service</span></> : null}</td>
-                    <td className="num">{fmtDuration(u.cpuMs)}</td>
-                    <td className="num">{fmtDuration(u.readMs)}<br /><span className="muted">{fmtBytes(u.readBytes)}</span></td>
-                    <td className="num">{fmtBytes(u.outputBytes)}</td>
-                    <td className="num">{a.sandbox ? <>{fmtBytes(a.sandbox.rssBytes)}<Meter value={a.sandbox.rssBytes} max={s.config.sandboxRssBytes} tone={shareTone(a.sandbox.rssBytes, s.config.sandboxRssBytes, 0.8)} /></> : <span className="muted">—</span>}</td>
-                  </tr>
+                  <Fragment key={a.account}>
+                    <tr className={`fr-row${isOpen ? " fr-open" : ""}`} onClick={() => setOpen(isOpen ? null : a.account)} aria-expanded={isOpen}>
+                      <td><AccountCell id={a.account} name={name} /></td>
+                      <td onClick={(e) => e.stopPropagation()}>{a.daily
+                        ? <Sparkline values={days.map((d) => d.attempts)} label={`Exécutions par jour sur 30 jours, ${name(a.account)}`}
+                            tip={(i) => <><b>{dayLabel(days[i].day)}</b><br />{fmt(days[i].attempts)} exécutions<br />
+                              <span className={days[i].service ? "bad" : days[i].failed ? "warn" : "muted"}>{fmt(days[i].failed)} échec(s){days[i].service ? `, dont ${fmt(days[i].service)} dus au service` : ""}</span></>} />
+                        : <span className="muted" title={hasDaily ? undefined : NA_OLD}>—</span>}</td>
+                      <td className="num">{fmt(u.attempts)}</td>
+                      <td className={`num ${svc ? "bad" : f ? "warn" : "muted"}`} title={`${fmt(f)} échec(s), dont ${fmt(svc)} dus au service`}>{u.attempts ? fmtPct(f / u.attempts) : "—"}</td>
+                      <td>{cause(u)}</td>
+                      <td className="num">{fmtDuration(u.cpuMs)}</td>
+                      <td className="fr-sbx" title={a.sandbox ? `${fmtBytes(a.sandbox.rssBytes)} sur ${fmtBytes(cap)} permis` : undefined}>{a.sandbox
+                        ? <><Meter value={a.sandbox.rssBytes} max={cap} tone={shareTone(a.sandbox.rssBytes, cap, 0.8)} /><span className="muted fr-small">{fmtBytes(a.sandbox.rssBytes)} · {a.sandbox.active ? `${a.sandbox.active} active(s)` : `inactive ${fmtDuration(a.sandbox.idleMs)}`}</span></>
+                        : <span className="muted">aucune</span>}</td>
+                      <td className="num">{a.running}{a.waiting ? <span className="muted"> +{a.waiting}</span> : null} / {fmt(a.queued)}
+                        {a.heldBy && a.ready ? <><br /><span className="muted fr-small" title={a.oldestReadyAt ? `Le plus ancien attend depuis ${fmtDuration(s.now - a.oldestReadyAt)}` : undefined}>{fmt(a.ready)} prêts retenus : {HELD_BY_LABELS[a.heldBy]}</span></> : null}</td>
+                    </tr>
+                    {isOpen && (
+                      <tr className="fr-open"><td colSpan={8}>
+                        <div className="fr-detail">
+                          <div><span className="muted">Résultats</span><br /><Outcomes o={u.outcomes} /></div>
+                          <div><span className="muted">Lecture</span><br />{fmtDuration(u.readMs)} · {fmtBytes(u.readBytes)}</div>
+                          <div><span className="muted">Sorties</span><br />{fmtBytes(u.outputBytes)}</div>
+                          <div><span className="muted">Workflows actifs</span><br />{fmt(a.workflows)}</div>
+                          {a.sandbox && <div><span className="muted">Sandbox</span><br />démarrée {fmtTime(a.sandbox.startedAt)} · {a.sandbox.bundles} programme(s) chargé(s)</div>}
+                        </div>
+                      </td></tr>
+                    )}
+                  </Fragment>
                 );
               })}
               {o && (all || accounts.length <= ROWS) && (
                 <tr className="muted">
-                  <td>{fmt(o.accounts)} autres comptes</td><td className="num">{sum > 0 ? fmtPct(m.of(o[period]) / sum, 0) : "—"}</td><td className="num">{o.running} / {fmt(o.queued)}</td>
-                  <td className="num">{fmt(o[period].attempts)}</td><td className="num">{fmt(failed(o[period].outcomes))}</td>
-                  <td className="num">{fmtDuration(o[period].cpuMs)}</td><td className="num">{fmtDuration(o[period].readMs)}</td>
-                  <td className="num">{fmtBytes(o[period].outputBytes)}</td><td className="num">{o.sandboxes} sandbox(es)</td>
+                  <td>{fmt(o.accounts)} autres comptes</td><td />
+                  <td className="num">{fmt(o[period].attempts)}</td>
+                  <td className="num">{o[period].attempts ? fmtPct(failed(o[period].outcomes) / o[period].attempts) : "—"}</td>
+                  <td>{cause(o[period])}</td>
+                  <td className="num">{fmtDuration(o[period].cpuMs)}</td>
+                  <td>{o.sandboxes} sandbox(es)</td>
+                  <td className="num">{o.running} / {fmt(o.queued)}</td>
                 </tr>
               )}
             </tbody>
@@ -470,13 +520,21 @@ function Consumers({ s, name }: { s: Snapshot; name: Name }) {
   );
 }
 
+/** Tous les résultats d'une période, échecs dus au service en rouge. */
+function Outcomes({ o }: { o: Usage["outcomes"] }) {
+  const parts = OUTCOMES.filter((k) => o[k]).map((k) => (
+    <span key={k} className={`nowrap ${k === "ok" ? "good" : SERVICE_OUTCOMES.includes(k) ? "bad" : k === "refused" || k === "cancelled" ? "muted" : "warn"}`}>{OUTCOME_LABELS[k]} {fmt(o[k])}</span>
+  ));
+  return parts.length ? <span className="fr-outcomes">{parts}</span> : <span className="muted">aucune exécution</span>;
+}
+
 function Programs({ s, name }: { s: Snapshot; name: Name }) {
   const p = s.programs;
   const [by, setBy] = useState<"cpu" | "failed">("cpu");
   const rows = useMemo(() => (p ? [...p.top].sort((a, b) => (by === "cpu" ? b.cpuMs - a.cpuMs : b.failed + b.refused - (a.failed + a.refused))).slice(0, ROWS) : []), [p, by]);
   return (
     <>
-      <h3>Programmes (dernière heure environ)</h3>
+      <h3>Programmes <span className="muted fr-small">(dernière heure environ)</span></h3>
       {!p ? <p className="muted">{NA_OLD}.</p> : (
         <>
           <div className="row fr-small">
@@ -637,7 +695,8 @@ function Settings({ s }: { s: Snapshot }) {
   if (s.storage?.enabled) rows.push(["Stockage des comptes", fmtBytes(s.storage.diskCapBytes), "tous comptes ; au-delà, les écritures échouent"]);
   return (
     <section id="reglages">
-      <h2>Réglages en vigueur</h2>
+      <details className="fr-fold">
+      <summary><h2 className="fr-inline">Réglages en vigueur</h2> <span className="muted fr-small">— limites, chemin de lecture, seuils des couleurs, version</span></summary>
       <div className="fr-scroll"><table className="fr-table fr-settings"><tbody>{rows.map(([k, v, d]) => <tr key={k}><th>{k}</th><td>{v}</td><td className="muted">{d}</td></tr>)}</tbody></table></div>
       <h3>Chemin de lecture des sandboxes</h3>
       {sw === undefined ? <p className="muted">{NA_OLD}.</p> : Object.keys(sw).length === 0
@@ -665,6 +724,7 @@ function Settings({ s }: { s: Snapshot }) {
         </ul>
       </details>
       <p className="muted fr-small">Version <code>{s.version}</code>, démarrée le {fmtTime(s.startedAt)}. Instantané pris à {fmtTime(s.now)} (funrun le garde 10 s en cache).</p>
+      </details>
     </section>
   );
 }
