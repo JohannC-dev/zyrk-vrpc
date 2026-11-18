@@ -1115,6 +1115,15 @@ quelques secondes pour une heure récente, jusqu'à ≈ 40 min pour une heure
 vieille de 60 jours. `thp2-snapshots status /data/thp2` : heures construites
 et octets.
 
+**Pendant un rattrapage SQD** (`order-hours --source sqd`, une heure
+réordonnée toutes les ≈ 5,5 min pendant des jours) : chaque heure réécrite
+relance la reconstruction de toutes les suivantes, et les lectures restent
+arrêtées à l'heure en cours de rattrapage (`complete: false`) pendant tout le
+rattrapage. Arrêter `thp2-snapshots` avant le rattrapage et le relancer
+après : une seule reconstruction (≈ 40 min pour 60 jours), pendant laquelle
+les instantanés déjà écrits restent servis jusqu'à la première heure
+réordonnée.
+
 **Avant le premier déploiement qui contient ce service** : réinstaller
 `scripts/coolify-service-status.sh` sur Contabo (sa liste « rust » inclut
 `thp2-snapshots`), et recoller `deploy/rust.compose.yml` dans Coolify (la CI

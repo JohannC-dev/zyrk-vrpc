@@ -1199,7 +1199,10 @@ réponse du service (`POST /v1/functions/snapshots`) ; `zyrk dev` répond avec
 pour la même requête (mêmes clés, dans n'importe quel ordre ; sinon
 `local_data_missing` avec la commande). Pour `creatorHistory(wallet, o)`, la
 requête est `{"creator": wallet, ...o}`. Une requête sans `untilMs` est celle
-du moment de l'export.
+du moment de l'export. Le service construit une seule réponse à la fois, dans
+l'ordre d'arrivée : au-delà de 5 s d'attente, `429 export_busy` (réessayer).
+La lecture du wallet d'une requête `creator` est bornée comme dans une
+fonction (256 MiB, `read_limit`) et comptée dans les octets exportés.
 
 **Construction** (exploitation). `thp2-snapshots fill DIR [--loop 60]
 [--idle-hours 6] [--order-wait-min 180] [--cols-wait-min 20]`, `thp2-snapshots

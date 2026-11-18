@@ -972,6 +972,37 @@ async fn snapshots_route_answers_as_the_reader() {
     assert_eq!(status, 200, "{got}");
     assert_eq!(want["coverage"]["snapshotsUntilMs"], json!((H0 + 6) * H));
     assert_eq!(timeless(got), timeless(want));
+    // Marked so that the gateway passes it on undecoded.
+    let raw = s
+        .client
+        .post(format!("{}/v1/snapshots", s.url))
+        .header("x-functions-account", "acct")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .json(&json!({ "query": query }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        raw.headers()["content-type"],
+        funrun::export::SNAPSHOTS_CONTENT_TYPE
+    );
+    // Several accounts at once: they wait for their turn (one answer built
+    // at a time), none is refused.
+    let many = futures_util::future::join_all((0..4).map(|i| {
+        let s = &s;
+        let query = query.clone();
+        async move {
+            s.post(
+                "/v1/snapshots",
+                &format!("acct{i}"),
+                json!({ "query": query }),
+            )
+            .await
+            .0
+        }
+    }))
+    .await;
+    assert_eq!(many, vec![200; 4]);
     let (status, got) = s
         .post("/v1/snapshots", "acct", json!({"query": {"mints": []}}))
         .await;

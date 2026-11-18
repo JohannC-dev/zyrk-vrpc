@@ -1426,7 +1426,10 @@ parameters of `volumeSearch`, one page per request): the JSON a deployed
 function's call returns, with the same checks and errors; `--snapshots`
 reads `POST /v1/functions/snapshots` `{query}` (the query of
 `tokenSnapshots`, or `{"creator": wallet, ...options}` for
-`creatorHistory`; one at a time on the service: `429 export_busy`, retry).
+`creatorHistory`; answered as `application/vnd.zyrk.snapshots`, a JSON
+body; one answer built at a time on the service, in arrival order:
+`429 export_busy` after 5 s of waiting, retry; a creator query's wallet read
+is bounded like a function's, 256 MiB, `read_limit`).
 Each request
 counts 1 in the HTTP rate limit; per-request limits (64 MiB per hour, one
 read at a time per account) are in section 2. Usage is in `measurements`
