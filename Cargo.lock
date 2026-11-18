@@ -2237,6 +2237,7 @@ dependencies = [
  "bs58",
  "crc32fast",
  "funrun-proto",
+ "hashbrown 0.17.1",
  "history-columns",
  "libc",
  "pump-decode",

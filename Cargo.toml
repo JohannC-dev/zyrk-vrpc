@@ -16,6 +16,8 @@ rusqlite = { version = "0.32", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 zstd = "0.13"
+# Address dictionary: a table of ids over one flat array (no copy per key).
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 crc32fast = "1"
 sha2 = "0.10"
 solana-pubkey = { version = "4", features = ["curve25519"] }
