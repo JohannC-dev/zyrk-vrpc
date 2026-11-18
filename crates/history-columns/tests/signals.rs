@@ -716,10 +716,8 @@ fn a_long_lived_builder_sees_a_replaced_index() -> Result<()> {
     // index.sqlite replaced by a renamed copy, then H0+2 sealed again in it.
     let index = f.dir.join("index.sqlite");
     let copy = f.dir.join("index.sqlite.new");
-    rusqlite::Connection::open(&index)?.execute_batch(&format!(
-        "VACUUM INTO '{}'",
-        copy.display()
-    ))?;
+    rusqlite::Connection::open(&index)?
+        .execute_batch(&format!("VACUUM INTO '{}'", copy.display()))?;
     std::fs::rename(&copy, &index)?;
     reseal_from(&f.dir, src.path(), H0 + 2, true, Some("again"))?;
     assert_eq!(pass(&mut b)?.written, 2);
