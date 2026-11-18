@@ -247,7 +247,8 @@ fn switch_on_surface_differs_only_where_documented() {
         "",
         &mut diff,
     );
-    // next/return/tokenTotals/tokenInfo: plain functions (`constructor`
+    // next/return/tokenTotals/tokenInfo/tokenSnapshots/creatorHistory:
+    // plain functions (`constructor`
     // Function and prototype Function.prototype), not async functions.
     let allowed = |d: &String| {
         d.ends_with(".ctor: \"AsyncFunction\" -> \"Function\"")
@@ -266,6 +267,8 @@ fn switch_on_surface_differs_only_where_documented() {
         [
             ".data.props[2][1]",
             ".data.props[3][1]",
+            ".data.props[5][1]",
+            ".data.props[6][1]",
             ".iterator.props[0][1]",
             ".iterator.props[1][1]"
         ],
