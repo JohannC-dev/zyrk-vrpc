@@ -470,6 +470,12 @@ const webhook = Command.make("webhook").pipe(
           ),
           Flag.withDefault(""),
         ),
+        raw: Flag.Boolean("raw").pipe(
+          Flag.withDescription(
+            "Send the payload alone, no envelope (Discord, Telegram)",
+          ),
+          Flag.withDefault(false),
+        ),
         disabled: Flag.Boolean("disabled").pipe(
           Flag.withDescription("Keep the configuration but deliver nothing"),
           Flag.withDefault(false),
@@ -484,6 +490,7 @@ const webhook = Command.make("webhook").pipe(
               .map((e) => e.trim())
               .filter((e) => e !== ""),
             enabled: !input.disabled,
+            format: input.raw ? "raw" : "envelope",
           }),
         ),
     ).pipe(

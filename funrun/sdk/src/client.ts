@@ -165,6 +165,11 @@ export interface WebhookConfig {
   /** Automatic alerts: `failed`, `limit` or failure codes like `cpu_limit`. */
   events?: readonly string[];
   enabled?: boolean;
+  /**
+   * `envelope` (default): `{id, seq, type, …, data}`. `raw`: the body is
+   * `data` alone, for Discord or Telegram (`ctx.webhook.send({ content })`).
+   */
+  format?: "envelope" | "raw";
 }
 
 const ServerError = Schema.Struct({
